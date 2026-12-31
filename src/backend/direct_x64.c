@@ -364,6 +364,17 @@ typedef struct Cg {
   size_t lbl_trap_contract;
   size_t lbl_trap_oom;
   size_t lbl_trap_null;
+  /* Automatic shadow-frame descriptors and inline frame-stack state. */
+  int *frame_desc;
+  size_t n_frame_desc;
+  int ds_shadow_count;
+  int ds_shadow_frames;
+  int ds_bt_prefix;
+  int ds_bt_modsep;
+  int ds_bt_open;
+  int ds_bt_colon;
+  int ds_bt_close;
+  int ds_bt_null;
   /* Data section base offsets in the merged executable data segment. */
   size_t sec_base[SEC_COUNT];
   /* DWARF .debug_line source rows, recorded as code is emitted. */
@@ -2022,7 +2033,11 @@ static int cg_literal(Cg *cg, const char *name, const char *bytes,
   return id;
 }
 
+static uint32_t fn_decl_line(const LangIrFunction *fn);
+static const char *cg_debug_source_name(Cg *cg, char *buf, size_t cap);
+
 static void cg_init_data(Cg *cg, const LangIrModule *mod) {
+  cg->source_path = mod != NULL ? mod->source_path : NULL;
   cg->n_strings = mod->n_strings;
   cg->n_globals = mod->n_globals;
   cg->str_data = (int *)malloc((mod->n_strings == 0 ? 1u : mod->n_strings) *
@@ -2104,7 +2119,61 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
     cg->ds_code_r0005 = cg_literal(cg, "lang_code_R0005", k_code_r0005,
                                    sizeof(k_code_r0005) - 1u);
   }
-  cg->source_path = mod != NULL ? mod->source_path : NULL;
+  /* Per-function shadow-frame descriptors.  Strings live in .rodata and the
+   * descriptor pointer fields are resolved by the object/executable writer. */
+  cg->n_frame_desc = mod->n_funcs;
+  cg->frame_desc = (int *)calloc(mod->n_funcs == 0u ? 1u : mod->n_funcs,
+                                 sizeof(int));
+  if (cg->frame_desc == NULL) {
+    cg_fail(cg, "out of memory");
+    return;
+  }
+  for (size_t i = 0; i < mod->n_funcs; i++) {
+    cg->frame_desc[i] = -1;
+    const LangIrFunction *fn = &mod->funcs[i];
+    if (fn->is_extern) {
+      continue;
+    }
+    const char *fname = fn->name != NULL ? fn->name : "?";
+    char nm[64];
+    (void)snprintf(nm, sizeof(nm), "__lang_fname_%zu", i);
+    int flit = cg_literal(cg, nm, fname, strlen(fname) + 1u);
+    char fbuf[512];
+    const char *file = cg_debug_source_name(cg, fbuf, sizeof(fbuf));
+    (void)snprintf(nm, sizeof(nm), "__lang_ffile_%zu", i);
+    int fl = cg_literal(cg, nm, file, strlen(file) + 1u);
+    (void)snprintf(nm, sizeof(nm), "__lang_frame_%zu", i);
+    int desc = cg_data_alloc(cg, SEC_DATA, 40u, 8u, nm);
+    if (flit < 0 || fl < 0 || desc < 0) {
+      return;
+    }
+    cg->frame_desc[i] = desc;
+    size_t off = cg->dsyms[desc].off;
+    cg_add_dreloc(cg, SEC_DATA, off, flit, 0);
+    cg_add_dreloc(cg, SEC_DATA, off + 8u, fl, 0);
+    uint32_t line = fn_decl_line(fn);
+    uint32_t col = 1u;
+    for (size_t k = 0; k < fn->n_instrs; k++) {
+      if (fn->instrs[k].line == line && fn->instrs[k].col != 0u) {
+        col = fn->instrs[k].col;
+        break;
+      }
+    }
+    cg_data_patch64(cg, SEC_DATA, off + 24u,
+                    ((uint64_t)col << 32) | (uint64_t)line);
+  }
+  if (!cg->shared_runtime) {
+    cg->ds_shadow_count =
+        cg_data_alloc(cg, SEC_BSS, 8u, 8u, "__lang_shadow_count");
+    cg->ds_shadow_frames =
+        cg_data_alloc(cg, SEC_BSS, 2048u, 8u, "__lang_shadow_frames");
+    cg->ds_bt_prefix = cg_literal(cg, "__lang_bt_prefix", "  at ", 6u);
+    cg->ds_bt_modsep = cg_literal(cg, "__lang_bt_modsep", "::", 3u);
+    cg->ds_bt_open = cg_literal(cg, "__lang_bt_open", " (", 3u);
+    cg->ds_bt_colon = cg_literal(cg, "__lang_bt_colon", ":", 2u);
+    cg->ds_bt_close = cg_literal(cg, "__lang_bt_close", ")\n", 3u);
+    cg->ds_bt_null = cg_literal(cg, "__lang_bt_null", "?", 2u);
+  }
   cg->lbl_trap_r0001 = cg_label_new(cg);
   cg->lbl_trap_r0002 = cg_label_new(cg);
   cg->lbl_trap_cast = cg_label_new(cg);
@@ -5500,6 +5569,23 @@ static void vec_emit_loop(FnGen *g, const VecLoopMatch *m) {
   x_mov_mr(cg, RBP, fn_local_off(g, m->iv), RAX);
 }
 
+static void emit_frame_push(Cg *cg, size_t fi) {
+  if (cg->failed || fi >= cg->n_frame_desc || cg->frame_desc[fi] < 0) {
+    return;
+  }
+  x_lea_rip(cg, RDI, cg->frame_desc[fi], 0);
+  x_call_name(cg, cg->shared_runtime ? "lang_rt_frame_push"
+                                     : "__lang_frame_push");
+}
+
+static void emit_frame_pop(Cg *cg) {
+  if (cg->failed) {
+    return;
+  }
+  x_call_name(cg, cg->shared_runtime ? "lang_rt_frame_pop"
+                                     : "__lang_frame_pop");
+}
+
 static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
                                 size_t **out_low, size_t **out_high) {
   const LangIrFunction *fn = &mod->funcs[fi];
@@ -5596,6 +5682,7 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
       }
     }
   }
+  emit_frame_push(cg, fi);
   for (size_t pos = 0; pos < fn->n_instrs; pos++) {
     size_t d = g.an.depth[pos];
     if (d == SIZE_MAX) {
@@ -6136,6 +6223,7 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
         emit_builtin_call(&g, in, d);
         break;
       case LIR_RET:
+        emit_frame_pop(cg);
         if (in->type != LIR_T_VOID) {
           emit_load_slot(&g, d - 1u, RAX);
           if (in->type == LIR_T_F64) {
@@ -6167,6 +6255,7 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
   }
   if (!cg->failed) {
     /* Default fallthrough return value (0 / 0.0). */
+    emit_frame_pop(cg);
     if (fn->ret_type == LIR_T_F64) {
       x_alu_rr(cg, ALU_XOR, 0, RAX, RAX);
       x_movq_gpr_xmm(cg, RAX, 0);
@@ -8358,6 +8447,7 @@ static void emit_function_ssa(Cg *cg, const LangIrModule *mod, size_t fi,
       x_mov_mr(cg, RBP, (int32_t)disp, RAX);
     }
   }
+  emit_frame_push(cg, fi);
   for (size_t b = 0u; b < sf->n_blocks && !cg->failed; b++) {
     const LangSsaBlock *blk = &sf->blocks[b];
     cg_label_def(cg, p->block_labels[b]);
@@ -8406,6 +8496,7 @@ static void emit_function_ssa(Cg *cg, const LangIrModule *mod, size_t fi,
         x_jmp_label(cg, p->block_labels[taken]);
         terminated = 1;
       } else if (in->op == LIR_RET) {
+        emit_frame_pop(cg);
         if (in->type != LIR_T_VOID) {
           ssa_load_vreg(p, cg, in->uses[0], RAX);
           if (in->type == LIR_T_F64) {
@@ -8459,6 +8550,7 @@ static void emit_function_ssa(Cg *cg, const LangIrModule *mod, size_t fi,
     return;
   }
   cg_label_def(cg, default_label);
+  emit_frame_pop(cg);
   if (fn->ret_type == LIR_T_F64) {
     x_alu_rr(cg, ALU_XOR, 0, RAX, RAX);
     x_movq_gpr_xmm(cg, RAX, 0);
@@ -8972,8 +9064,189 @@ static void emit_rt_str_concat(Cg *cg) {
   x_ret(cg);
 }
 
+static void emit_inline_bt_cstr(Cg *cg) {
+  (void)cg_begin_code(cg, "__lang_bt_cstr", 0, 1);
+  size_t ret = cg_label_new(cg);
+  size_t loop = cg_label_new(cg);
+  size_t have = cg_label_new(cg);
+  x_test_rr(cg, 1, RSI, RSI);
+  x_jcc_label(cg, CC_E, ret);
+  x_mov_rr(cg, RDX, RSI);
+  cg_label_def(cg, loop);
+  x_movzx_rm8(cg, RAX, RDX, 0);
+  x_test_rr(cg, 0, RAX, RAX);
+  x_jcc_label(cg, CC_E, have);
+  x_alu_imm(cg, ALU_ADD, 1, RDX, 1);
+  x_jmp_label(cg, loop);
+  cg_label_def(cg, have);
+  x_alu_rr(cg, ALU_SUB, 1, RDX, RSI);
+  x_mov_imm32(cg, RAX, 1u);
+  x_syscall(cg);
+  cg_label_def(cg, ret);
+  x_ret(cg);
+}
+
+static void emit_inline_bt_dec(Cg *cg) {
+  (void)cg_begin_code(cg, "__lang_bt_dec", 0, 1);
+  size_t loop = cg_label_new(cg);
+  x_push(cg, RBX);
+  x_push(cg, R12);
+  x_push(cg, R13);
+  x_alu_imm(cg, ALU_SUB, 1, RSP, 32);
+  x_mov_rr32(cg, R12, RDI);
+  x_mov_rr(cg, RAX, RSI);
+  x_lea(cg, R13, RSP, 32);
+  x_mov_rr(cg, RBX, R13);
+  x_mov_imm32(cg, RCX, 10u);
+  cg_label_def(cg, loop);
+  x_alu_rr(cg, ALU_XOR, 0, RDX, RDX);
+  x_div_rr(cg, 1, 0, RCX);
+  x_alu_imm(cg, ALU_ADD, 1, RDX, 48);
+  x_alu_imm(cg, ALU_SUB, 1, RBX, 1);
+  x_mov_mr8(cg, RBX, 0, RDX);
+  x_test_rr(cg, 1, RAX, RAX);
+  x_jcc_label(cg, CC_NE, loop);
+  x_mov_rr32(cg, RDI, R12);
+  x_mov_rr(cg, RSI, RBX);
+  x_mov_rr(cg, RDX, R13);
+  x_alu_rr(cg, ALU_SUB, 1, RDX, RBX);
+  x_mov_imm32(cg, RAX, 1u);
+  x_syscall(cg);
+  x_alu_imm(cg, ALU_ADD, 1, RSP, 32);
+  x_pop(cg, R13);
+  x_pop(cg, R12);
+  x_pop(cg, RBX);
+  x_ret(cg);
+}
+
+static void emit_inline_frame_helpers(Cg *cg) {
+  /* __lang_frame_push(rdi) */
+  (void)cg_begin_code(cg, "__lang_frame_push", 0, 1);
+  size_t push_ret = cg_label_new(cg);
+  x_test_rr(cg, 1, RDI, RDI);
+  x_jcc_label(cg, CC_E, push_ret);
+  x_lea_rip(cg, RCX, cg->ds_shadow_count, 0);
+  x_mov_rm(cg, RAX, RCX, 0);
+  x_alu_imm(cg, ALU_CMP, 1, RAX, 256);
+  x_jcc_label(cg, CC_AE, push_ret);
+  x_lea_rip(cg, RDX, cg->ds_shadow_frames, 0);
+  x_mov_rr(cg, R8, RAX);
+  x_shift_imm(cg, SH_SHL, 1, R8, 3u);
+  x_alu_rr(cg, ALU_ADD, 1, RDX, R8);
+  x_mov_mr(cg, RDX, 0, RDI);
+  x_alu_imm(cg, ALU_ADD, 1, RAX, 1);
+  x_mov_mr(cg, RCX, 0, RAX);
+  cg_label_def(cg, push_ret);
+  x_ret(cg);
+
+  /* __lang_frame_pop() */
+  (void)cg_begin_code(cg, "__lang_frame_pop", 0, 1);
+  size_t pop_ret = cg_label_new(cg);
+  x_lea_rip(cg, RCX, cg->ds_shadow_count, 0);
+  x_mov_rm(cg, RAX, RCX, 0);
+  x_test_rr(cg, 1, RAX, RAX);
+  x_jcc_label(cg, CC_E, pop_ret);
+  x_alu_imm(cg, ALU_SUB, 1, RAX, 1);
+  x_mov_mr(cg, RCX, 0, RAX);
+  cg_label_def(cg, pop_ret);
+  x_ret(cg);
+
+  emit_inline_bt_cstr(cg);
+  emit_inline_bt_dec(cg);
+
+  /* __lang_bt_print(edi=fd): print shadow frames innermost-first. */
+  (void)cg_begin_code(cg, "__lang_bt_print", 0, 1);
+  size_t lloop = cg_label_new(cg);
+  size_t ldone = cg_label_new(cg);
+  size_t lno_mod = cg_label_new(cg);
+  size_t lhave_func = cg_label_new(cg);
+  size_t lhave_file = cg_label_new(cg);
+  x_push(cg, RBP);
+  x_mov_rr(cg, RBP, RSP);
+  x_push(cg, RBX);
+  x_push(cg, R12);
+  x_push(cg, R13);
+  x_push(cg, R14);
+  x_push(cg, R15);
+  x_alu_imm(cg, ALU_SUB, 1, RSP, 8);
+  x_mov_rr32(cg, R12, RDI);
+  x_lea_rip(cg, R13, cg->ds_shadow_count, 0);
+  x_mov_rm(cg, RBX, R13, 0);
+  x_test_rr(cg, 1, RBX, RBX);
+  x_jcc_label(cg, CC_E, ldone);
+  x_lea_rip(cg, R14, cg->ds_shadow_frames, 0);
+  cg_label_def(cg, lloop);
+  x_alu_imm(cg, ALU_SUB, 1, RBX, 1);
+  x_mov_rr(cg, R15, RBX);
+  x_shift_imm(cg, SH_SHL, 1, R15, 3u);
+  x_alu_rr(cg, ALU_ADD, 1, R15, R14);
+  x_mov_rm(cg, R15, R15, 0);
+  x_mov_rr32(cg, RDI, R12);
+  x_lea_rip(cg, RSI, cg->ds_bt_prefix, 0);
+  x_call_name(cg, "__lang_bt_cstr");
+  x_mov_rm(cg, RAX, R15, 16);
+  x_test_rr(cg, 1, RAX, RAX);
+  x_jcc_label(cg, CC_E, lno_mod);
+  x_movzx_rm8(cg, RAX, RAX, 0);
+  x_test_rr(cg, 0, RAX, RAX);
+  x_jcc_label(cg, CC_E, lno_mod);
+  x_mov_rr32(cg, RDI, R12);
+  x_mov_rm(cg, RSI, R15, 16);
+  x_call_name(cg, "__lang_bt_cstr");
+  x_mov_rr32(cg, RDI, R12);
+  x_lea_rip(cg, RSI, cg->ds_bt_modsep, 0);
+  x_call_name(cg, "__lang_bt_cstr");
+  cg_label_def(cg, lno_mod);
+  x_mov_rm(cg, RSI, R15, 0);
+  x_test_rr(cg, 1, RSI, RSI);
+  x_jcc_label(cg, CC_NE, lhave_func);
+  x_lea_rip(cg, RSI, cg->ds_bt_null, 0);
+  cg_label_def(cg, lhave_func);
+  x_mov_rr32(cg, RDI, R12);
+  x_call_name(cg, "__lang_bt_cstr");
+  x_mov_rr32(cg, RDI, R12);
+  x_lea_rip(cg, RSI, cg->ds_bt_open, 0);
+  x_call_name(cg, "__lang_bt_cstr");
+  x_mov_rm(cg, RSI, R15, 8);
+  x_test_rr(cg, 1, RSI, RSI);
+  x_jcc_label(cg, CC_NE, lhave_file);
+  x_lea_rip(cg, RSI, cg->ds_bt_null, 0);
+  cg_label_def(cg, lhave_file);
+  x_mov_rr32(cg, RDI, R12);
+  x_call_name(cg, "__lang_bt_cstr");
+  x_mov_rr32(cg, RDI, R12);
+  x_lea_rip(cg, RSI, cg->ds_bt_colon, 0);
+  x_call_name(cg, "__lang_bt_cstr");
+  x_mov_rr32(cg, RDI, R12);
+  x_mov_rm(cg, RSI, R15, 24);
+  x_mov_rr32(cg, RSI, RSI);
+  x_call_name(cg, "__lang_bt_dec");
+  x_mov_rr32(cg, RDI, R12);
+  x_lea_rip(cg, RSI, cg->ds_bt_colon, 0);
+  x_call_name(cg, "__lang_bt_cstr");
+  x_mov_rr32(cg, RDI, R12);
+  x_mov_rm(cg, RSI, R15, 28);
+  x_mov_rr32(cg, RSI, RSI);
+  x_call_name(cg, "__lang_bt_dec");
+  x_mov_rr32(cg, RDI, R12);
+  x_lea_rip(cg, RSI, cg->ds_bt_close, 0);
+  x_call_name(cg, "__lang_bt_cstr");
+  x_test_rr(cg, 1, RBX, RBX);
+  x_jcc_label(cg, CC_NE, lloop);
+  cg_label_def(cg, ldone);
+  x_alu_imm(cg, ALU_ADD, 1, RSP, 8);
+  x_pop(cg, R15);
+  x_pop(cg, R14);
+  x_pop(cg, R13);
+  x_pop(cg, R12);
+  x_pop(cg, RBX);
+  x_pop(cg, RBP);
+  x_ret(cg);
+}
+
 static void emit_runtime_helpers(Cg *cg) {
   if (!cg->shared_runtime) {
+    emit_inline_frame_helpers(cg);
     emit_rt_alloc(cg);
     emit_rt_print_u64(cg);
     emit_rt_print_i64(cg);
@@ -8998,6 +9271,8 @@ static void emit_trap_block(Cg *cg, size_t label, int dsym, size_t len,
   x_mov_imm32(cg, RDI, 2u);
   x_mov_imm32(cg, RAX, 1u);
   x_syscall(cg);
+  x_mov_imm32(cg, RDI, 2u);
+  x_call_name(cg, "__lang_bt_print");
   x_mov_imm32(cg, RAX, 231u);
   x_mov_imm32(cg, RDI, (uint32_t)exit_code);
   x_syscall(cg);
@@ -9136,6 +9411,7 @@ static void cg_free(Cg *cg) {
   free(cg->global_sym);
   free(cg->dline_rows);
   free(cg->dline_ends);
+  free(cg->frame_desc);
   if (cg->type_pool != NULL && dwarf_type_pool_free != NULL) {
     dwarf_type_pool_free(cg->type_pool);
   }
