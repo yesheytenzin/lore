@@ -103,7 +103,11 @@ enum {
      * and relocations are rewritten to the surviving representative.  The
      * `lang link --min-size` CLI flag enables GC + ICF and
      * `lang link --icf` enables ICF alone.  Ignored for relocatable output. */
-    LANG_LINK_FLAG_ICF = 1u << 2
+    LANG_LINK_FLAG_ICF = 1u << 2,
+    /* Lazy PLT binding for x86-64 dynamic/shared output: omit DT_BIND_NOW /
+     * DF_BIND_NOW / DF_1_NOW and emit resolver-style PLT stubs.  The default
+     * (flag clear) is eager BIND_NOW binding. */
+    LANG_LINK_FLAG_LAZY_BIND = 1u << 3
 };
 
 /* Optional deterministic debug-line row.  `offset` is a byte offset into

@@ -7358,6 +7358,15 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
 {
     int rc = ELF_EXEC_OK;
     int arm = ctx->arch == (int)EM_AARCH64;
+    int lazy = (opts->link_flags & ELF_LINK_FLAG_LAZY_BIND) != 0u;
+    if (lazy && arm) {
+        if (opts->error_info != NULL) {
+            opts->error_info->detail =
+                "lazy binding is only supported for x86-64 dynamic/shared "
+                "output";
+        }
+        return ELF_EXEC_ERR_UNSUPPORTED;
+    }
     uint64_t base = 0u;
     if (is_dyn) {
         if (opts->base_vaddr != 0u &&
@@ -7436,7 +7445,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     memset(&plts, 0, sizeof plts);
     uint64_t got_area_size = 0u;
     uint64_t plt_got_area = 0u;
-    uint64_t plt_stub_size = 0u;
+    uint64_t plt_stub_size = lazy ? 16u : 0u;
     size_t rel_dyn_rel = 0u;
     size_t rel_dyn_sym = 0u;
     size_t rel_plt_jump = 0u;
@@ -7694,6 +7703,10 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         }
     }
 
+    if (lazy && rc == ELF_EXEC_OK && plts.count == 0u) {
+        plt_stub_size = 0u;
+    }
+
     /* Count dynamic relocations implied by discovered GOT/PLT entries. */
     for (size_t i = 0; rc == ELF_EXEC_OK && i < gots.count; i++) {
         const ResolvedSym *gr = &gots.items[i].res;
@@ -7933,8 +7946,9 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     size_t plt_size = rc == ELF_EXEC_OK ? (size_t)plt_stub_size : 0u;
     size_t got_size = rc == ELF_EXEC_OK ? (size_t)got_area_size : 0u;
     size_t got_plt_size = rc == ELF_EXEC_OK ? (size_t)plt_got_area : 0u;
-    size_t dynamic_entries = 9u + opts->needed_library_count;
-    if (dynamic_entries < 9u ||
+    size_t dynamic_entries =
+        (lazy ? 6u : 9u) + opts->needed_library_count;
+    if (dynamic_entries < 6u ||
         dynamic_entries > SIZE_MAX - 8u) {
         rc = ELF_EXEC_ERR_TOO_LARGE;
     }
@@ -8170,6 +8184,35 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         }
     }
 
+    /* Lazy binding reserves GOT.PLT[0..2] for the dynamic loader:
+     * [0] = .dynamic, [1] = link_map, [2] = resolver.  The loader fills
+     * [1]/[2] at startup when DT_BIND_NOW is absent. */
+    if (lazy && got_plt_size >= 24u) {
+        wr_u64(got_plt_buf, lay.dynamic_vaddr);
+        wr_u64(got_plt_buf + 8u, 0u);
+        wr_u64(got_plt_buf + 16u, 0u);
+    }
+    /* Lazy PLT0: pushq GOT.PLT[1]; jmpq *GOT.PLT[2]. */
+    if (lazy && plt_size >= 16u) {
+        uint64_t got1 = lay.got_plt_vaddr + 8u;
+        uint64_t got2 = lay.got_plt_vaddr + 16u;
+        uint64_t plt0 = lay.plt_vaddr;
+        if (got1 < plt0 + 6u || got2 < plt0 + 12u ||
+            got1 - (plt0 + 6u) > (uint64_t)INT32_MAX ||
+            got2 - (plt0 + 12u) > (uint64_t)INT32_MAX) {
+            rc = ELF_EXEC_ERR_RELOC;
+        } else {
+            uint8_t *p = plt_buf;
+            p[0] = 0xffu;
+            p[1] = 0x35u;
+            wr_u32(p + 2u, (uint32_t)(got1 - (plt0 + 6u)));
+            p[6] = 0xffu;
+            p[7] = 0x25u;
+            wr_u32(p + 8u, (uint32_t)(got2 - (plt0 + 12u)));
+            memset(p + 12u, 0x90, 4u);
+        }
+    }
+    size_t plt_reloc_idx = 0u;
     /* Fill PLT GOT slots, .rela.plt JUMP_SLOT entries and PLT stubs. */
     for (size_t i = 0; rc == ELF_EXEC_OK && i < plts.count; i++) {
         const PltEntry *pe = &plts.items[i];
@@ -8187,6 +8230,11 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         }
         uint64_t slot_vaddr = 0u;
         rc = add_u64(lay.got_plt_vaddr, slot_off, &slot_vaddr);
+        if (rc != ELF_EXEC_OK) {
+            break;
+        }
+        uint64_t stub_vaddr = 0u;
+        rc = add_u64(lay.plt_vaddr, pe->off, &stub_vaddr);
         if (rc != ELF_EXEC_OK) {
             break;
         }
@@ -8215,7 +8263,9 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
                 }
             }
         } else {
-            wr_u64(slot, 0u);
+            /* In lazy mode the initial GOT.PLT slot points back at the
+             * entry's push instruction (stub+6) until the resolver runs. */
+            wr_u64(slot, lazy ? stub_vaddr + 6u : 0u);
             uint32_t di = global_dynsym[pe->key.global_index];
             if (di == UINT32_MAX) {
                 rc = ELF_EXEC_ERR_BAD_ELF;
@@ -8233,9 +8283,45 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             rc = ELF_EXEC_ERR_RELOC;
             break;
         }
-        uint64_t stub_vaddr = 0u;
-        rc = add_u64(lay.plt_vaddr, pe->off, &stub_vaddr);
-        if (rc == ELF_EXEC_OK && arm) {
+        if (lazy && !arm && !pg->defined) {
+            /* pushq reloc_index; jmp PLT0 */
+            uint64_t next = stub_vaddr + 16u;
+            if (lay.plt_vaddr > next) {
+                rc = ELF_EXEC_ERR_RELOC;
+                break;
+            }
+            uint64_t back = next - lay.plt_vaddr;
+            if (back > (uint64_t)INT32_MAX || plt_reloc_idx > UINT32_MAX) {
+                rc = ELF_EXEC_ERR_RELOC;
+                break;
+            }
+            uint32_t disp = 0u;
+            rc = calc_s32(slot_vaddr, 0u, stub_vaddr + 6u, &disp);
+            if (rc != ELF_EXEC_OK) {
+                break;
+            }
+            uint8_t *p = plt_buf + (size_t)pe->off;
+            p[0] = 0xffu;
+            p[1] = 0x25u;
+            wr_u32(p + 2u, disp);
+            p[6] = 0x68u;
+            wr_u32(p + 7u, (uint32_t)plt_reloc_idx);
+            p[11] = 0xe9u;
+            wr_u32(p + 12u, (uint32_t)(int32_t)(-(int64_t)back));
+            plt_reloc_idx++;
+        } else if (lazy && !arm && pg->defined) {
+            /* Defined symbol: slot is resolved eagerly via R_RELATIVE. */
+            uint32_t disp = 0u;
+            rc = calc_s32(slot_vaddr, 0u, stub_vaddr + 6u, &disp);
+            if (rc != ELF_EXEC_OK) {
+                break;
+            }
+            uint8_t *p = plt_buf + (size_t)pe->off;
+            p[0] = 0xffu;
+            p[1] = 0x25u;
+            wr_u32(p + 2u, disp);
+            memset(p + 6u, 0x90, 10u);
+        } else if (rc == ELF_EXEC_OK && arm) {
             rc = arm64_build_plt_stub(plt_buf + (size_t)pe->off,
                                       stub_vaddr, slot_vaddr);
         } else if (rc == ELF_EXEC_OK && slot_vaddr > stub_vaddr + 6u) {
@@ -8681,22 +8767,22 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
                 rc = buf_u64(&dynbuf, lay.rela_plt_vaddr);
             }
         }
-        if (rc == ELF_EXEC_OK) {
+        if (rc == ELF_EXEC_OK && !lazy) {
             rc = buf_u64(&dynbuf, DT_BIND_NOW);
         }
-        if (rc == ELF_EXEC_OK) {
+        if (rc == ELF_EXEC_OK && !lazy) {
             rc = buf_u64(&dynbuf, 0u);
         }
-        if (rc == ELF_EXEC_OK) {
+        if (rc == ELF_EXEC_OK && !lazy) {
             rc = buf_u64(&dynbuf, DT_FLAGS);
         }
-        if (rc == ELF_EXEC_OK) {
+        if (rc == ELF_EXEC_OK && !lazy) {
             rc = buf_u64(&dynbuf, DF_BIND_NOW);
         }
-        if (rc == ELF_EXEC_OK) {
+        if (rc == ELF_EXEC_OK && !lazy) {
             rc = buf_u64(&dynbuf, DT_FLAGS_1);
         }
-        if (rc == ELF_EXEC_OK) {
+        if (rc == ELF_EXEC_OK && !lazy) {
             rc = buf_u64(&dynbuf, DF_1_NOW);
         }
         if (rc == ELF_EXEC_OK) {

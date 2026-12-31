@@ -253,7 +253,10 @@ enum {
      * address and relocations in folded duplicates are dropped.  Writable
      * data sections are never folded.  Relocatable output ignores this
      * flag, like GC. */
-    ELF_LINK_FLAG_ICF_SECTIONS = 1u << 2
+    ELF_LINK_FLAG_ICF_SECTIONS = 1u << 2,
+    /* Lazy PLT binding for x86-64 dynamic/shared output: omit BIND_NOW and
+     * emit resolver-style PLT0/PLT entries with initialized GOT.PLT slots. */
+    ELF_LINK_FLAG_LAZY_BIND = 1u << 3
 };
 
 /* Detailed context for the most recent link failure.  All string pointers

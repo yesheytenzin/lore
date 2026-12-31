@@ -118,7 +118,7 @@ static void print_help(FILE *out) {
           "                                   lower, verify, emit/compile\n"
           "  link [-o PATH] [--relocatable|--pie|--shared|--dynamic]\n"
           "       [--dynamic-linker PATH] [--needed LIB]... [--crt PATH]...\n"
-          "       [--entry SYM] [--force-plt] [--gc-sections] [--icf]\n"
+          "       [--lazy] [--entry SYM] [--force-plt] [--gc-sections] [--icf]\n"
           "       [--min-size] [--json] <object.o|lib.a|lib.so>...\n"
           "                                   link ELF64 x86-64/AArch64 objects/\n"
           "                                   archives (built-in linker; --pie emits\n"
@@ -130,11 +130,15 @@ static void print_help(FILE *out) {
           "                                   --dynamic emits an ET_EXEC dynamic\n"
           "                                   executable with PT_INTERP (default\n"
           "                                   /lib/ld-linux-aarch64.so.1 on AArch64),\n"
-          "                                   DT_NEEDED (default libc.so.6), PLT/GOT\n"
+          "                                   DT_NEEDED (default libc.so.6), PLT/GOT;\n"
+          "                                   --lazy uses lazy PLT binding instead of\n"
+          "                                   the default eager BIND_NOW;\n"
           "                                   and libc-symbol resolution;\n"
           "                                   --crt adds a CRT ET_REL object; --icf\n"
           "                                   folds identical sections via size_pass,\n"
-          "                                   --min-size enables GC + ICF)\n"
+          "                                   --min-size enables GC + ICF)\n",
+          LANG_VERSION);
+  fprintf(out,
           "  verify [--list] [--json] [--waivers FILE] <file>\n"
           "                                   contract/refinement obligations\n"
           "  fmt [--check] [--write] [--json] [--config FILE] [--width N]\n"
@@ -159,8 +163,7 @@ static void print_help(FILE *out) {
           "                                   whose source/import receipt is unchanged\n"
           "  test [--json] [dirs...]          conformance runner (delegates)\n"
           "  qe-demo [--json]                 query-engine smoke demo\n"
-          "  help                             show this help\n",
-          LANG_VERSION);
+          "  help                             show this help\n");
 }
 
 /* ---- query-engine demo ----------------------------------------------- */
@@ -2629,6 +2632,7 @@ static int cmd_link(int argc, char **argv) {
   int min_size = 0;
   int json = 0;
   int dynamic = 0;
+  int lazy = 0;
   const char *dynamic_linker = NULL;
   int explicit_needed = 0;
   const char **objs = (const char **)malloc((size_t)(argc + 1) * sizeof(char *));
@@ -2659,6 +2663,8 @@ static int cmd_link(int argc, char **argv) {
       shared = 1;
     } else if (strcmp(a, "--dynamic") == 0) {
       dynamic = 1;
+    } else if (strcmp(a, "--lazy") == 0) {
+      lazy = 1;
     } else if (strcmp(a, "--dynamic-linker") == 0 && i + 1 < argc) {
       dynamic = 1;
       dynamic_linker = argv[++i];
@@ -2698,6 +2704,14 @@ static int cmd_link(int argc, char **argv) {
     } else {
       objs[nobjs++] = a;
     }
+  }
+  if (lazy && !shared && !dynamic) {
+    fprintf(stderr,
+            "lang: error: --lazy requires --shared or --dynamic output\n");
+    free(objs);
+    free(crts);
+    free(needed);
+    return 2;
   }
   if (dynamic_linker != NULL && dynamic_linker[0] == '\0') {
     fprintf(stderr, "lang: error: --dynamic-linker requires a path\n");
@@ -2801,6 +2815,9 @@ static int cmd_link(int argc, char **argv) {
   }
   if (icf || min_size) {
     opts.link_flags |= LANG_LINK_FLAG_ICF;
+  }
+  if (lazy) {
+    opts.link_flags |= LANG_LINK_FLAG_LAZY_BIND;
   }
   LinkDiagState dstate;
   dstate.json = json;
