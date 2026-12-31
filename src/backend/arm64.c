@@ -3215,6 +3215,178 @@ size_t a64_executable_code_offset(size_t data_len, size_t bss_size,
     return 64u + (size_t)(has_rw ? 2u : 1u) * 56u;
 }
 
+/* ------------------------------------------------------------------ */
+/* .eh_frame_hdr builder for executable metadata                      */
+/* ------------------------------------------------------------------ */
+
+typedef struct {
+    uint64_t low;
+    uint64_t fde_addr;
+} ArmEhHdrEnt;
+
+static uint32_t arm_eh_read_u32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t arm_eh_read_u64(const uint8_t *p)
+{
+    uint64_t v = 0u;
+    for (size_t i = 0u; i < 8u; i++) {
+        v |= (uint64_t)p[i] << (8u * i);
+    }
+    return v;
+}
+
+static int arm_eh_ent_cmp(const void *a, const void *b)
+{
+    const ArmEhHdrEnt *ea = (const ArmEhHdrEnt *)a;
+    const ArmEhHdrEnt *eb = (const ArmEhHdrEnt *)b;
+    if (ea->low < eb->low) {
+        return -1;
+    }
+    if (ea->low > eb->low) {
+        return 1;
+    }
+    if (ea->fde_addr < eb->fde_addr) {
+        return -1;
+    }
+    if (ea->fde_addr > eb->fde_addr) {
+        return 1;
+    }
+    return 0;
+}
+
+static int arm_eh_collect(const uint8_t *eh, size_t eh_len,
+                          ArmEhHdrEnt **out_entries, size_t *out_count)
+{
+    *out_entries = NULL;
+    *out_count = 0u;
+    if (eh == NULL || eh_len == 0u) {
+        return A64_ERR_INVALID;
+    }
+    ArmEhHdrEnt *entries = NULL;
+    size_t count = 0u;
+    size_t cap = 0u;
+    size_t off = 0u;
+    while (off + 4u <= eh_len) {
+        uint32_t length = arm_eh_read_u32(eh + off);
+        if (length == 0u) {
+            break;
+        }
+        if ((size_t)length > eh_len - off - 4u || length < 4u) {
+            free(entries);
+            return A64_ERR_INVALID;
+        }
+        uint32_t cie_id = arm_eh_read_u32(eh + off + 4u);
+        if (cie_id != 0u) {
+            if (length < 20u) {
+                free(entries);
+                return A64_ERR_INVALID;
+            }
+            uint64_t low = arm_eh_read_u64(eh + off + 8u);
+            uint64_t range = arm_eh_read_u64(eh + off + 16u);
+            if (range > 0u) {
+                if (count == cap) {
+                    size_t nc = cap == 0u ? 8u : cap * 2u;
+                    ArmEhHdrEnt *grown = (ArmEhHdrEnt *)realloc(
+                        entries, nc * sizeof(ArmEhHdrEnt));
+                    if (grown == NULL) {
+                        free(entries);
+                        return A64_ERR_NOMEM;
+                    }
+                    entries = grown;
+                    cap = nc;
+                }
+                entries[count].low = low;
+                entries[count].fde_addr = (uint64_t)off;
+                count++;
+            }
+        }
+        off += 4u + (size_t)length;
+    }
+    if (count > 1u) {
+        qsort(entries, count, sizeof(ArmEhHdrEnt), arm_eh_ent_cmp);
+    }
+    *out_entries = entries;
+    *out_count = count;
+    return A64_OK;
+}
+
+static int arm_eh_delta_s32(uint64_t target, uint64_t base, uint32_t *out)
+{
+    int64_t delta = (int64_t)(target - base);
+    if (delta < INT32_MIN || delta > INT32_MAX) {
+        return A64_ERR_RANGE;
+    }
+    *out = (uint32_t)(int32_t)delta;
+    return A64_OK;
+}
+
+static int arm_eh_hdr_build(const uint8_t *eh, size_t eh_len,
+                            uint64_t eh_vaddr, uint64_t hdr_vaddr,
+                            uint8_t **out_buf, size_t *out_len)
+{
+    *out_buf = NULL;
+    *out_len = 0u;
+    ArmEhHdrEnt *entries = NULL;
+    size_t count = 0u;
+    int rc = arm_eh_collect(eh, eh_len, &entries, &count);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    OutBuf b;
+    memset(&b, 0, sizeof b);
+    rc = out_put_u8(&b, 1u);            /* version */
+    if (rc == A64_OK) rc = out_put_u8(&b, 0x1bu); /* pcrel|sdata4 */
+    if (rc == A64_OK) rc = out_put_u8(&b, 0x03u); /* udata4 */
+    if (rc == A64_OK) rc = out_put_u8(&b, 0x3bu); /* datarel|sdata4 */
+    uint32_t rel_ptr = 0u;
+    if (rc == A64_OK) {
+        rc = arm_eh_delta_s32(eh_vaddr, hdr_vaddr + 4u, &rel_ptr);
+    }
+    if (rc == A64_OK) rc = out_put_u32(&b, rel_ptr);
+    if (rc == A64_OK) rc = out_put_u32(&b, (uint32_t)count);
+    for (size_t i = 0u; rc == A64_OK && i < count; i++) {
+        uint32_t low_rel = 0u, fde_rel = 0u;
+        rc = arm_eh_delta_s32(entries[i].low, hdr_vaddr, &low_rel);
+        if (rc == A64_OK) {
+            rc = arm_eh_delta_s32((uint64_t)entries[i].fde_addr + eh_vaddr,
+                                  hdr_vaddr, &fde_rel);
+        }
+        if (rc == A64_OK) rc = out_put_u32(&b, low_rel);
+        if (rc == A64_OK) rc = out_put_u32(&b, fde_rel);
+    }
+    free(entries);
+    if (rc != A64_OK || b.len != 12u + 8u * count) {
+        free(b.data);
+        return rc != A64_OK ? rc : A64_ERR_TOO_LARGE;
+    }
+    *out_buf = b.data;
+    *out_len = b.len;
+    return A64_OK;
+}
+
+/* Compute only the .eh_frame_hdr byte length (12 + 8*FDE count). */
+static int arm_eh_hdr_length(const uint8_t *eh, size_t eh_len,
+                             size_t *out_len)
+{
+    *out_len = 0u;
+    ArmEhHdrEnt *entries = NULL;
+    size_t count = 0u;
+    int rc = arm_eh_collect(eh, eh_len, &entries, &count);
+    free(entries);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    if (count > (SIZE_MAX - 12u) / 8u) {
+        return A64_ERR_TOO_LARGE;
+    }
+    *out_len = 12u + 8u * count;
+    return A64_OK;
+}
+
 int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
                         size_t *out_len)
 {
@@ -3395,12 +3567,12 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
                               spec->debug_abbrev_len, spec->debug_str_len,
                               spec->eh_frame_len};
     size_t meta_src_align[5] = {1u, 1u, 1u, 1u, 8u};
-    const char *meta_name[5];
-    const uint8_t *meta_data[5];
-    size_t meta_len[5];
-    size_t meta_align[5];
-    size_t meta_off[5];
-    uint32_t meta_shname[5];
+    const char *meta_name[6];
+    const uint8_t *meta_data[6];
+    size_t meta_len[6];
+    size_t meta_align[6];
+    size_t meta_off[6];
+    uint32_t meta_shname[6];
     size_t meta_count = 0u;
     for (size_t i = 0u; i < 5u; i++) {
         if (meta_src_len[i] == 0u) {
@@ -3414,6 +3586,31 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
         meta_shname[meta_count] = 0u;
         meta_count++;
     }
+    size_t eh_meta_idx = SIZE_MAX;
+    for (size_t i = 0u; i < meta_count; i++) {
+        if (strcmp(meta_name[i], ".eh_frame") == 0) {
+            eh_meta_idx = i;
+        }
+    }
+    size_t eh_hdr_idx = SIZE_MAX;
+    if (eh_meta_idx != SIZE_MAX) {
+        size_t hdr_len = 0u;
+        rc = arm_eh_hdr_length(meta_data[eh_meta_idx], meta_len[eh_meta_idx],
+                               &hdr_len);
+        if (rc != A64_OK) {
+            free(text_copy);
+            return rc;
+        }
+        meta_name[meta_count] = ".eh_frame_hdr";
+        meta_data[meta_count] = NULL;
+        meta_len[meta_count] = hdr_len;
+        meta_align[meta_count] = 8u;
+        meta_off[meta_count] = 0u;
+        meta_shname[meta_count] = 0u;
+        eh_hdr_idx = meta_count;
+        meta_count++;
+    }
+    uint8_t *eh_hdr_bytes = NULL;
     int have_meta = meta_count > 0u;
     OutBuf shstr;
     OutBuf shdrs;
@@ -3523,6 +3720,26 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
             shoff = al;
             final_len = shoff + nshdr * 64u;
         }
+        if (eh_hdr_idx != SIZE_MAX) {
+            uint64_t eh_vaddr = base + (uint64_t)meta_off[eh_meta_idx];
+            uint64_t hdr_vaddr = base + (uint64_t)meta_off[eh_hdr_idx];
+            size_t built_len = 0u;
+            rc = arm_eh_hdr_build(meta_data[eh_meta_idx],
+                                  meta_len[eh_meta_idx], eh_vaddr,
+                                  hdr_vaddr, &eh_hdr_bytes, &built_len);
+            if (rc != A64_OK) {
+                free(shstr.data);
+                free(text_copy);
+                return rc;
+            }
+            if (built_len != meta_len[eh_hdr_idx]) {
+                free(eh_hdr_bytes);
+                free(shstr.data);
+                free(text_copy);
+                return A64_ERR_TOO_LARGE;
+            }
+            meta_data[eh_hdr_idx] = eh_hdr_bytes;
+        }
         size_t bss_off = has_rw
                              ? rw_off + (data_in_rw ? spec->data_len : 0u)
                              : 0u;
@@ -3546,7 +3763,10 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
             rc = put_shdr_addr(&shdrs, n_bss, 8u, UINT64_C(0x3), bss_vaddr,
                                bss_off, spec->bss_size, 0u, 0u, 8u, 0u);
         for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
-            rc = put_shdr_addr(&shdrs, meta_shname[i], 1u, 0u, 0u,
+            uint64_t maddr = (i == eh_meta_idx || i == eh_hdr_idx)
+                                 ? base + (uint64_t)meta_off[i]
+                                 : 0u;
+            rc = put_shdr_addr(&shdrs, meta_shname[i], 1u, 0u, maddr,
                                meta_off[i], meta_len[i], 0u, 0u,
                                meta_align[i], 0u);
         }
@@ -3554,6 +3774,7 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
             rc = put_shdr_addr(&shdrs, n_shstr, 3u, 0u, 0u, shstr_off,
                                shstr.len, 0u, 0u, 1u, 0u);
         if (rc != A64_OK) {
+            free(eh_hdr_bytes);
             free(shstr.data);
             free(shdrs.data);
             free(text_copy);
@@ -3607,6 +3828,7 @@ int a64_emit_executable(const A64ExecSpec *spec, uint8_t **out_buf,
     }
     free(shstr.data);
     free(shdrs.data);
+    free(eh_hdr_bytes);
     if (rc != A64_OK || file.len != final_len) {
         if (rc == A64_OK) {
             rc = A64_ERR_TOO_LARGE;

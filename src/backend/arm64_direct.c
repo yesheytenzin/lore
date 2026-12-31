@@ -153,6 +153,11 @@ typedef struct DFunc {
   uint32_t decl_line;
   size_t body_off;
   uint32_t frame_size;
+  DwarfType ret_type;
+  DwarfVarInfo *params;
+  size_t n_params;
+  DwarfVarInfo *locals;
+  size_t n_locals;
 } DFunc;
 
 typedef struct Cg {
@@ -280,7 +285,10 @@ static void cg_end_debug_sequence(Cg *cg) {
 
 static void cg_add_dfunc(Cg *cg, const char *name, size_t low_off,
                          size_t high_off, uint32_t decl_line,
-                         size_t body_off, uint32_t frame_size) {
+                         size_t body_off, uint32_t frame_size,
+                         DwarfType ret_type, const DwarfVarInfo *params,
+                         size_t n_params, const DwarfVarInfo *locals,
+                         size_t n_locals) {
   if (cg->failed || high_off <= low_off) {
     return;
   }
@@ -300,6 +308,31 @@ static void cg_add_dfunc(Cg *cg, const char *name, size_t low_off,
     cg_fail(cg, "out of memory recording debug functions");
     return;
   }
+  DwarfVarInfo *pcopy = NULL;
+  DwarfVarInfo *lcopy = NULL;
+  if (n_params > 0u && params != NULL) {
+    pcopy = (DwarfVarInfo *)calloc(n_params, sizeof(DwarfVarInfo));
+    if (pcopy == NULL) {
+      free(copy);
+      cg_fail(cg, "out of memory recording debug functions");
+      return;
+    }
+    memcpy(pcopy, params, n_params * sizeof(DwarfVarInfo));
+  } else {
+    n_params = 0u;
+  }
+  if (n_locals > 0u && locals != NULL) {
+    lcopy = (DwarfVarInfo *)calloc(n_locals, sizeof(DwarfVarInfo));
+    if (lcopy == NULL) {
+      free(copy);
+      free(pcopy);
+      cg_fail(cg, "out of memory recording debug functions");
+      return;
+    }
+    memcpy(lcopy, locals, n_locals * sizeof(DwarfVarInfo));
+  } else {
+    n_locals = 0u;
+  }
   DFunc *df = &cg->dfuncs[cg->n_dfuncs++];
   df->name = copy;
   df->low_off = low_off;
@@ -307,6 +340,11 @@ static void cg_add_dfunc(Cg *cg, const char *name, size_t low_off,
   df->decl_line = decl_line;
   df->body_off = body_off;
   df->frame_size = frame_size;
+  df->ret_type = ret_type;
+  df->params = pcopy;
+  df->n_params = n_params;
+  df->locals = lcopy;
+  df->n_locals = n_locals;
 }
 
 static int cg_add_dsym(Cg *cg, const char *name, int sec, size_t off,
@@ -2189,12 +2227,169 @@ static void fn_symbol_name(const LangIrModule *mod, size_t fi, char *buf,
 }
 
 static uint32_t fn_decl_line(const LangIrFunction *fn) {
+  if (fn->decl_line != 0u) {
+    return fn->decl_line;
+  }
   for (size_t i = 0u; i < fn->n_instrs; i++) {
     if (fn->instrs[i].line != 0u) {
       return fn->instrs[i].line;
     }
   }
   return 1u;
+}
+
+static DwarfType dwarf_type_for_ir(const LangIrModule *mod, uint32_t type) {
+  DwarfType dt;
+  memset(&dt, 0, sizeof(dt));
+  dt.kind = DWARF_TYPE_NONE;
+  if (mod == NULL || type == LANG_IR_NO_INDEX || (size_t)type >= mod->n_types) {
+    return dt;
+  }
+  switch (mod->types[type].kind) {
+  case LIR_T_VOID:
+    dt.kind = DWARF_TYPE_VOID;
+    break;
+  case LIR_T_BOOL:
+    dt.kind = DWARF_TYPE_BOOL;
+    break;
+  case LIR_T_I32:
+    dt.kind = DWARF_TYPE_I32;
+    break;
+  case LIR_T_I64:
+    dt.kind = DWARF_TYPE_I64;
+    break;
+  case LIR_T_U32:
+    dt.kind = DWARF_TYPE_U32;
+    break;
+  case LIR_T_U64:
+    dt.kind = DWARF_TYPE_U64;
+    break;
+  case LIR_T_F64:
+    dt.kind = DWARF_TYPE_F64;
+    break;
+  case LIR_T_STR:
+    dt.kind = DWARF_TYPE_STR;
+    break;
+  case LIR_T_ARRAY:
+    dt.kind = DWARF_TYPE_ARRAY;
+    break;
+  case LIR_T_STRUCT:
+    dt.kind = DWARF_TYPE_STRUCT;
+    dt.name = mod->types[type].name;
+    break;
+  case LIR_T_ENUM:
+    dt.kind = DWARF_TYPE_ENUM;
+    dt.name = mod->types[type].name;
+    break;
+  default:
+    dt.kind = DWARF_TYPE_OPAQUE;
+    break;
+  }
+  return dt;
+}
+
+static uint32_t fn_local_decl_line(const LangIrFunction *fn, uint32_t idx,
+                                   uint32_t fallback) {
+  for (size_t i = 0u; i < fn->n_instrs; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if ((in->op == LIR_LOAD_LOCAL || in->op == LIR_STORE_LOCAL) &&
+        in->a == idx && in->line != 0u) {
+      return in->line;
+    }
+  }
+  return fallback;
+}
+
+static DwarfType fn_param_dwarf_type(const LangIrModule *mod,
+                                     const LangIrFunction *fn, size_t k) {
+  if (fn->locals != NULL && k < fn->n_locals) {
+    return dwarf_type_for_ir(mod, fn->locals[k].type);
+  }
+  if (fn->param_types != NULL && k < fn->n_params) {
+    return dwarf_type_for_ir(mod, fn->param_types[k]);
+  }
+  return dwarf_type_for_ir(mod, LANG_IR_NO_INDEX);
+}
+
+static DwarfType fn_local_dwarf_type(const LangIrModule *mod,
+                                     const LangIrFunction *fn, size_t k) {
+  if (fn->locals != NULL && k < fn->n_locals) {
+    return dwarf_type_for_ir(mod, fn->locals[k].type);
+  }
+  return dwarf_type_for_ir(mod, LANG_IR_NO_INDEX);
+}
+
+static const char *fn_local_name(const LangIrFunction *fn, size_t k) {
+  if (fn->locals != NULL && k < fn->n_locals) {
+    return fn->locals[k].name;
+  }
+  return NULL;
+}
+
+/* ARM64 locals live at sp + outbytes + 8*idx; CFA = sp + 16 + framesize.
+ * Express each home slot as DW_OP_fbreg relative to DW_OP_call_frame_cfa. */
+static void cg_build_arm64_vars(Cg *cg, const LangIrModule *mod,
+                                const LangIrFunction *fn, size_t outbytes,
+                                size_t framesize, uint32_t decl_line,
+                                DwarfVarInfo **out_params,
+                                size_t *out_nparams,
+                                DwarfVarInfo **out_locals,
+                                size_t *out_nlocals) {
+  *out_params = NULL;
+  *out_nparams = 0u;
+  *out_locals = NULL;
+  *out_nlocals = 0u;
+  if (framesize > (size_t)INT64_MAX - 16u) {
+    cg_fail(cg, "debug frame offset overflow");
+    return;
+  }
+  int64_t cfa_off = (int64_t)framesize + (int64_t)16u;
+  size_t np = fn->n_params;
+  size_t start = fn->n_params;
+  size_t nl = fn->n_locals > start ? fn->n_locals - start : 0u;
+  if (np > 0u) {
+    DwarfVarInfo *vars =
+        (DwarfVarInfo *)calloc(np, sizeof(DwarfVarInfo));
+    if (vars == NULL) {
+      cg_fail(cg, "out of memory recording debug variables");
+      return;
+    }
+    for (size_t k = 0u; k < np; k++) {
+      vars[k].name = fn_local_name(fn, k);
+      vars[k].type = fn_param_dwarf_type(mod, fn, k);
+      vars[k].decl_line = decl_line;
+      if (k < fn->n_locals) {
+        int64_t slot = (int64_t)(outbytes + 8u * k);
+        vars[k].loc.kind = DWARF_LOC_FBREG;
+        vars[k].loc.offset = slot - cfa_off;
+      }
+    }
+    *out_params = vars;
+    *out_nparams = np;
+  }
+  if (nl > 0u) {
+    DwarfVarInfo *vars =
+        (DwarfVarInfo *)calloc(nl, sizeof(DwarfVarInfo));
+    if (vars == NULL) {
+      free(*out_params);
+      *out_params = NULL;
+      *out_nparams = 0u;
+      cg_fail(cg, "out of memory recording debug variables");
+      return;
+    }
+    for (size_t j = 0u; j < nl; j++) {
+      size_t idx = start + j;
+      vars[j].name = fn_local_name(fn, idx);
+      vars[j].type = fn_local_dwarf_type(mod, fn, idx);
+      vars[j].decl_line =
+          fn_local_decl_line(fn, (uint32_t)idx, decl_line);
+      int64_t slot = (int64_t)(outbytes + 8u * idx);
+      vars[j].loc.kind = DWARF_LOC_FBREG;
+      vars[j].loc.offset = slot - cfa_off;
+    }
+    *out_locals = vars;
+    *out_nlocals = nl;
+  }
 }
 
 static const A64Reg k_arg_reg[8] = {
@@ -3280,8 +3475,19 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
   if (!cg->failed) {
     uint64_t fsz = (uint64_t)g.framesize;
     uint32_t frame_size = fsz > UINT32_MAX ? UINT32_MAX : (uint32_t)fsz;
-    cg_add_dfunc(cg, fn->name, func_start, a64_code_size(cg->code),
-                 decl_line, body_off, frame_size);
+    DwarfVarInfo *params = NULL;
+    DwarfVarInfo *locals = NULL;
+    size_t n_params = 0u, n_locals = 0u;
+    cg_build_arm64_vars(cg, mod, fn, g.outbytes, g.framesize, decl_line,
+                        &params, &n_params, &locals, &n_locals);
+    if (!cg->failed) {
+      cg_add_dfunc(cg, fn->name, func_start, a64_code_size(cg->code),
+                   decl_line, body_off, frame_size,
+                   dwarf_type_for_ir(mod, fn->ret_type), params, n_params,
+                   locals, n_locals);
+    }
+    free(params);
+    free(locals);
   }
 cleanup:
   free(g.ulabels);
@@ -3747,6 +3953,8 @@ static void cg_free(Cg *cg) {
   free(cg->csyms);
   for (size_t i = 0; i < cg->n_dfuncs; i++) {
     free(cg->dfuncs[i].name);
+    free(cg->dfuncs[i].params);
+    free(cg->dfuncs[i].locals);
   }
   free(cg->dfuncs);
   free(cg->dline_rows);
@@ -4138,6 +4346,11 @@ static int cg_build_dwarf_sections(Cg *cg, int for_exec, size_t code_file_off,
       fi[i].decl_line = df->decl_line == 0u ? 1u : df->decl_line;
       fi[i].body_pc = base + (uint64_t)df->body_off;
       fi[i].frame_size = df->frame_size;
+      fi[i].ret_type = df->ret_type;
+      fi[i].params = df->params;
+      fi[i].n_params = df->n_params;
+      fi[i].locals = df->locals;
+      fi[i].n_locals = df->n_locals;
     }
   }
   char rel_buf[512];

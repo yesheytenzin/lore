@@ -5205,6 +5205,7 @@ static int fn_add_header(Lower *L, const LangItem *it, int is_extern,
     return 1;
   }
   fn->is_extern = is_extern;
+  fn->decl_line = it->span.line;
   size_t n_params = 0;
   const LangParam *params = ir_item_params(it, &n_params);
   const LangType *ret = ir_item_return_type(it);

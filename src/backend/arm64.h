@@ -24,7 +24,9 @@
  *      .text/.data/.bss/.symtab/.strtab/.shstrtab/.rela.text.
  *      a64_emit_executable() serialises a tiny freestanding ET_EXEC image
  *      (one R+X PT_LOAD, plus an optional page-aligned R+W PT_LOAD for
- *      writable data/bss) with all fixups resolved.
+ *      writable data/bss) with all fixups resolved.  When metadata is
+ *      supplied, an `.eh_frame_hdr` binary-search table matching
+ *      `.eh_frame` is emitted automatically.
  *
  * Supported instruction surface (all 64-bit X registers unless noted):
  *   movz/movk/movn/mov (register and pseudo-immediate),

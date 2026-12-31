@@ -299,7 +299,7 @@ parallel binary encoder and AT&T GAS textual emitter:
 - `direct_x64_emit_executable` emits a deterministic freestanding x86-64
   Linux `ET_EXEC` executable with `_start`, R+X code, R+W data, no
   interpreter/CRT/libc, entry `_start`, and non-alloc DWARF v4 line/info
-  sections plus `.eh_frame`;
+  sections plus `.eh_frame` and `.eh_frame_hdr`;
 - `direct_x64_emit_executable_min_size_ex` (used by `lang build --min-size`
   and `--emit=elf`, with `direct_x64_emit_executable_min_size` as a
   no-stats wrapper) feeds the direct per-function/constant sections and
@@ -314,23 +314,45 @@ parallel binary encoder and AT&T GAS textual emitter:
   `direct_x64_emit_executable` with zero stats;
 - `direct_x64_free` releases emitter buffers.
 
-`src/backend/dwarf_info.{h,c}` builds deterministic minimal DWARF v4
-compile-unit metadata (one `DW_TAG_compile_unit` with
-`DW_TAG_subprogram` children carrying `DW_AT_name`,
+`src/backend/dwarf_info.{h,c}` builds deterministic DWARF v4 compile-unit
+metadata: one `DW_TAG_compile_unit` followed by deterministic `DW_TAG_base_type`
+DIEs (built-in scalar types plus opaque 8-byte address-encoded base types for
+`str` and aggregate values, which the backends represent as words) and one
+`DW_TAG_subprogram` per source function. Subprograms carry `DW_AT_name`,
 `DW_AT_low_pc`/`DW_AT_high_pc`, `DW_AT_decl_file` (file 1 of `.debug_line`),
-`DW_AT_decl_line` (first real IR instruction line, 1 when empty), and
-`DW_AT_frame_base` = `DW_OP_call_frame_cfa`) together with `.debug_abbrev`,
-a deduplicated sorted `.debug_str`, and `.eh_frame` CIE/FDE records. The
+`DW_AT_decl_line` (exact declaration line from `LangIrFunction.decl_line`,
+falling back to the first real IR instruction line or 1 for synthetic/empty
+bodies), `DW_AT_frame_base` = `DW_OP_call_frame_cfa`, and `DW_AT_type` for
+non-void return types. Formal parameters and local variables are emitted as
+`DW_TAG_formal_parameter`/`DW_TAG_variable` DIEs with names, source lines,
+type references and location expressions; locals are grouped in a function
+body `DW_TAG_lexical_block` with the function PC range. Locations are
+`DW_OP_fbreg` offsets relative to the CFA for both ARM64 stack slots and the
+direct x86-64 frame/SSA debug home slots (which are maintained on
+prologue parameter initialization and local stores); the builder API also
+supports register location expressions. The builder emits `.debug_abbrev`, a
+deduplicated sorted `.debug_str`, and `.eh_frame` CIE/FDE records. The
 x86-64 CFI uses `rsp+8` at entry with `rip` at CFA-8 and the standard
 `push rbp; mov rsp,rbp` prologue (`rbp+16` body rule); the AArch64 CFI uses
 `sp+0` at entry and the `stp x29,x30,[sp,#-16]!` + stack-adjustment
 prologue (`sp+16`..`sp+16+framesize`, `x29` at CFA-16, `x30` at CFA-8).
-Both emit one FDE with a PC range per source function. Addresses follow the
-`.debug_line` convention (`.text`-relative for objects, final virtual
-addresses for executables) and no relocations are emitted; `.eh_frame` and
-the debug sections are non-alloc `SHT_PROGBITS` metadata. `.eh_frame_hdr`
-is intentionally not emitted because these freestanding images have no
-loaded dynamic unwinder. The new sections are ignored by the Lang linker,
+Both emit one FDE with a PC range per source function.
+
+Addresses follow the `.debug_line` convention (`.text`-relative for objects,
+final virtual addresses for executables) and no relocations are emitted;
+`.eh_frame` and the debug sections are non-alloc `SHT_PROGBITS` metadata.
+Direct x86-64 and ARM64 **executables** additionally carry a non-alloc
+`.eh_frame_hdr` section built by `dwarf_eh_frame_hdr_build()` (and the
+equivalent ARM64 writer helper): version 1 with
+`eh_frame_ptr_enc = DW_EH_PE_pcrel|sdata4 (0x1b)`,
+`fde_count_enc = DW_EH_PE_udata4 (0x03)`,
+`table_enc = DW_EH_PE_datarel|sdata4 (0x3b)`, and a binary-search table
+sorted by FDE initial location whose entries point at the matching FDE
+records in `.eh_frame`. `.eh_frame`/`.eh_frame_hdr` executable section
+headers carry their final virtual addresses so the PC/data-relative encoding
+is self-consistent; the sections remain non-alloc and are not mapped by a
+PT_LOAD, matching the freestanding no-dynamic-unwinder design. Relocatable
+objects omit `.eh_frame_hdr`; the Lang linker ignores debug/unwind sections,
 so object round-trip/link behavior is unchanged.
 
 Debug-line rows are recorded only for instructions that actually emit code:
@@ -557,11 +579,11 @@ lowers functions reachable from `main`.
   direct and ARM64 objects/executables carry `.debug_line`, `.debug_info`,
   `.debug_abbrev`, `.debug_str`, and `.eh_frame` using the attached source
   path (relative paths are normalized; absolute host directories are stripped
-  to the source filename). Modules without an attached path fall back to
-  `input.lore`. ARM64 objects also carry `.note.GNU-stack`; ARM64
-  executables carry section metadata only when debug/meta sections are
-  present, and ARM64 objects have no `.rela.data` (`.data` stores no absolute
-  addresses).
+  to the source filename), and executables also carry `.eh_frame_hdr`.
+  Modules without an attached path fall back to `input.lore`. ARM64 objects
+  also carry `.note.GNU-stack`; ARM64 executables carry section metadata only
+  when debug/meta sections are present, and ARM64 objects have no `.rela.data`
+  (`.data` stores no absolute addresses).
   LLVM builds assemble the shared runtime to a fixed-name object inside the
   build work directory so temp object names do not leak into symbol tables.
 - `src/runtime/librt` ABI v5 is linked into every LLVM backend executable
@@ -597,8 +619,9 @@ Backend foundations have dedicated Python test suites under `tests/backend/`
 and `tests/runtime/` (including `test_librt_arm64.py` for the AArch64 shared
 runtime, which skips cleanly without an AArch64 toolchain/QEMU); in
 particular `test_direct_ssa_dwarf.py` covers SSA
-allocation, `.debug_line` zero-code/end clamping, `.debug_info`/`.eh_frame`
-`readelf` and `llvm-readelf --unwind` validation, deterministic debug bytes,
-XMM8..XMM15 encoding execution, malformed-IR diagnostics, runtime allocator
-overflow/mmap traps, and `test_fast_dev.py` covers copy-and-patch parity plus
-OOM fault injection.
+allocation, `.debug_line` zero-code/end clamping, richer `.debug_info`
+(types, parameters, locals, declarations, lexical blocks), `.eh_frame`/
+`.eh_frame_hdr` `readelf`, `llvm-readelf --unwind`, `llvm-dwarfdump --verify`
+and `dwarfdump` validation, deterministic debug bytes, XMM8..XMM15 encoding
+execution, malformed-IR diagnostics, runtime allocator overflow/mmap traps,
+and `test_fast_dev.py` covers copy-and-patch parity plus OOM fault injection.

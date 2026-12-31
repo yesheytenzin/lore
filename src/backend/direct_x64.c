@@ -49,6 +49,12 @@ extern int dwarf_info_build(const DwarfInfoModule *mod,
                             uint8_t **out_str, size_t *out_str_len,
                             uint8_t **out_eh_frame,
                             size_t *out_eh_frame_len) __attribute__((weak));
+extern int dwarf_eh_frame_hdr_build(const uint8_t *eh_frame,
+                                    size_t eh_frame_len,
+                                    uint64_t eh_frame_vaddr,
+                                    uint64_t hdr_vaddr,
+                                    uint8_t **out_buf,
+                                    size_t *out_len) __attribute__((weak));
 /* Standalone direct-backend drivers/tests may link direct_x64.c without
  * size_pass.c; weak references let the min-size emitter fall back cleanly. */
 extern int size_pass_run(const SpInput *input, SpResult *out)
@@ -239,6 +245,11 @@ typedef struct DFunc {
   uint32_t decl_line;
   size_t body_off;
   uint32_t frame_size;
+  DwarfType ret_type;
+  DwarfVarInfo *params;
+  size_t n_params;
+  DwarfVarInfo *locals;
+  size_t n_locals;
 } DFunc;
 
 /* One emitted code segment.  Every function (and each runtime helper, trap
@@ -936,7 +947,10 @@ static void dwarf_sections_free(DwarfSections *d) {
 
 static void cg_add_dfunc(Cg *cg, const char *name, size_t low_off,
                          size_t high_off, uint32_t decl_line,
-                         size_t body_off, uint32_t frame_size) {
+                         size_t body_off, uint32_t frame_size,
+                         DwarfType ret_type, const DwarfVarInfo *params,
+                         size_t n_params, const DwarfVarInfo *locals,
+                         size_t n_locals) {
   if (cg->failed || high_off <= low_off) {
     return;
   }
@@ -957,6 +971,31 @@ static void cg_add_dfunc(Cg *cg, const char *name, size_t low_off,
     return;
   }
   memcpy(copy, src, strlen(src) + 1u);
+  DwarfVarInfo *pcopy = NULL;
+  DwarfVarInfo *lcopy = NULL;
+  if (n_params > 0u && params != NULL) {
+    pcopy = (DwarfVarInfo *)calloc(n_params, sizeof(DwarfVarInfo));
+    if (pcopy == NULL) {
+      free(copy);
+      cg_fail(cg, "out of memory recording debug functions");
+      return;
+    }
+    memcpy(pcopy, params, n_params * sizeof(DwarfVarInfo));
+  } else {
+    n_params = 0u;
+  }
+  if (n_locals > 0u && locals != NULL) {
+    lcopy = (DwarfVarInfo *)calloc(n_locals, sizeof(DwarfVarInfo));
+    if (lcopy == NULL) {
+      free(copy);
+      free(pcopy);
+      cg_fail(cg, "out of memory recording debug functions");
+      return;
+    }
+    memcpy(lcopy, locals, n_locals * sizeof(DwarfVarInfo));
+  } else {
+    n_locals = 0u;
+  }
   DFunc *df = &cg->dfuncs[cg->n_dfuncs++];
   df->name = copy;
   df->low_off = low_off;
@@ -964,6 +1003,11 @@ static void cg_add_dfunc(Cg *cg, const char *name, size_t low_off,
   df->decl_line = decl_line;
   df->body_off = body_off;
   df->frame_size = frame_size;
+  df->ret_type = ret_type;
+  df->params = pcopy;
+  df->n_params = n_params;
+  df->locals = lcopy;
+  df->n_locals = n_locals;
 }
 
 /* Build deterministic .debug_info/.debug_abbrev/.debug_str/.eh_frame images
@@ -998,6 +1042,11 @@ static int cg_build_dwarf_sections(Cg *cg, int for_exec, size_t code_file_off,
       fi[i].decl_line = df->decl_line == 0u ? 1u : df->decl_line;
       fi[i].body_pc = base + (uint64_t)df->body_off;
       fi[i].frame_size = df->frame_size;
+      fi[i].ret_type = df->ret_type;
+      fi[i].params = df->params;
+      fi[i].n_params = df->n_params;
+      fi[i].locals = df->locals;
+      fi[i].n_locals = df->n_locals;
     }
   }
   char rel_buf[512];
@@ -2808,16 +2857,169 @@ static void fn_symbol_name(const LangIrModule *mod, size_t fi, char *buf,
   (void)snprintf(buf, cap, "lang_fn_%zu_%s", fi, san);
 }
 
-/* The IR carries source lines on instructions but not on the function
- * declaration itself; use the first real instruction line as decl_line,
- * falling back to line 1 for empty/synthetic bodies. */
+/* Prefer the IR function declaration line; fall back to the first real
+ * instruction line and then line 1 for empty/synthetic bodies. */
 static uint32_t fn_decl_line(const LangIrFunction *fn) {
+  if (fn->decl_line != 0u) {
+    return fn->decl_line;
+  }
   for (size_t i = 0u; i < fn->n_instrs; i++) {
     if (fn->instrs[i].line != 0u) {
       return fn->instrs[i].line;
     }
   }
   return 1u;
+}
+
+static DwarfType dwarf_type_for_ir(const LangIrModule *mod, uint32_t type) {
+  DwarfType dt;
+  memset(&dt, 0, sizeof(dt));
+  dt.kind = DWARF_TYPE_NONE;
+  if (mod == NULL || type == LANG_IR_NO_INDEX || (size_t)type >= mod->n_types) {
+    return dt;
+  }
+  switch (mod->types[type].kind) {
+  case LIR_T_VOID:
+    dt.kind = DWARF_TYPE_VOID;
+    break;
+  case LIR_T_BOOL:
+    dt.kind = DWARF_TYPE_BOOL;
+    break;
+  case LIR_T_I32:
+    dt.kind = DWARF_TYPE_I32;
+    break;
+  case LIR_T_I64:
+    dt.kind = DWARF_TYPE_I64;
+    break;
+  case LIR_T_U32:
+    dt.kind = DWARF_TYPE_U32;
+    break;
+  case LIR_T_U64:
+    dt.kind = DWARF_TYPE_U64;
+    break;
+  case LIR_T_F64:
+    dt.kind = DWARF_TYPE_F64;
+    break;
+  case LIR_T_STR:
+    dt.kind = DWARF_TYPE_STR;
+    break;
+  case LIR_T_ARRAY:
+    dt.kind = DWARF_TYPE_ARRAY;
+    break;
+  case LIR_T_STRUCT:
+    dt.kind = DWARF_TYPE_STRUCT;
+    dt.name = mod->types[type].name;
+    break;
+  case LIR_T_ENUM:
+    dt.kind = DWARF_TYPE_ENUM;
+    dt.name = mod->types[type].name;
+    break;
+  default:
+    dt.kind = DWARF_TYPE_OPAQUE;
+    break;
+  }
+  return dt;
+}
+
+static uint32_t fn_local_decl_line(const LangIrFunction *fn, uint32_t idx,
+                                   uint32_t fallback) {
+  for (size_t i = 0u; i < fn->n_instrs; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if ((in->op == LIR_LOAD_LOCAL || in->op == LIR_STORE_LOCAL) &&
+        in->a == idx && in->line != 0u) {
+      return in->line;
+    }
+  }
+  return fallback;
+}
+
+static DwarfType fn_param_dwarf_type(const LangIrModule *mod,
+                                     const LangIrFunction *fn, size_t k) {
+  if (fn->locals != NULL && k < fn->n_locals) {
+    return dwarf_type_for_ir(mod, fn->locals[k].type);
+  }
+  if (fn->param_types != NULL && k < fn->n_params) {
+    return dwarf_type_for_ir(mod, fn->param_types[k]);
+  }
+  return dwarf_type_for_ir(mod, LANG_IR_NO_INDEX);
+}
+
+static DwarfType fn_local_dwarf_type(const LangIrModule *mod,
+                                     const LangIrFunction *fn, size_t k) {
+  if (fn->locals != NULL && k < fn->n_locals) {
+    return dwarf_type_for_ir(mod, fn->locals[k].type);
+  }
+  return dwarf_type_for_ir(mod, LANG_IR_NO_INDEX);
+}
+
+static const char *fn_local_name(const LangIrFunction *fn, size_t k) {
+  if (fn->locals != NULL && k < fn->n_locals) {
+    return fn->locals[k].name;
+  }
+  return NULL;
+}
+
+static DwarfLoc dwarf_loc_fbreg(int64_t offset) {
+  DwarfLoc loc;
+  memset(&loc, 0, sizeof(loc));
+  loc.kind = DWARF_LOC_FBREG;
+  loc.offset = offset;
+  return loc;
+}
+
+/* Stack-slot lowering keeps every local at rbp-8*(idx+1); with the dwarf
+ * frame base defined as CFA = rbp+16, that is DW_OP_fbreg -(8*idx+24). */
+static void cg_build_stack_vars(Cg *cg, const LangIrModule *mod,
+                                const LangIrFunction *fn, uint32_t decl_line,
+                                DwarfVarInfo **out_params, size_t *out_nparams,
+                                DwarfVarInfo **out_locals, size_t *out_nlocals) {
+  *out_params = NULL;
+  *out_nparams = 0u;
+  *out_locals = NULL;
+  *out_nlocals = 0u;
+  size_t np = fn->n_params;
+  size_t start = fn->n_params;
+  size_t nl = fn->n_locals > start ? fn->n_locals - start : 0u;
+  if (np > 0u) {
+    DwarfVarInfo *vars =
+        (DwarfVarInfo *)calloc(np, sizeof(DwarfVarInfo));
+    if (vars == NULL) {
+      cg_fail(cg, "out of memory recording debug variables");
+      return;
+    }
+    for (size_t k = 0u; k < np; k++) {
+      vars[k].name = fn_local_name(fn, k);
+      vars[k].type = fn_param_dwarf_type(mod, fn, k);
+      vars[k].decl_line = decl_line;
+      if (k < fn->n_locals) {
+        vars[k].loc = dwarf_loc_fbreg(
+            -(int64_t)(8u * (k + 1u)) - (int64_t)16u);
+      }
+    }
+    *out_params = vars;
+    *out_nparams = np;
+  }
+  if (nl > 0u) {
+    DwarfVarInfo *vars =
+        (DwarfVarInfo *)calloc(nl, sizeof(DwarfVarInfo));
+    if (vars == NULL) {
+      free(*out_params);
+      *out_params = NULL;
+      *out_nparams = 0u;
+      cg_fail(cg, "out of memory recording debug variables");
+      return;
+    }
+    for (size_t j = 0u; j < nl; j++) {
+      size_t idx = start + j;
+      vars[j].name = fn_local_name(fn, idx);
+      vars[j].type = fn_local_dwarf_type(mod, fn, idx);
+      vars[j].decl_line = fn_local_decl_line(fn, (uint32_t)idx, decl_line);
+      vars[j].loc =
+          dwarf_loc_fbreg(-(int64_t)(8u * (idx + 1u)) - (int64_t)16u);
+    }
+    *out_locals = vars;
+    *out_nlocals = nl;
+  }
 }
 
 typedef struct FnGen {
@@ -3952,6 +4154,8 @@ typedef struct SsaFnPlan {
   size_t max_out_stack;
   size_t edge_bytes;
   size_t out_bytes;
+  size_t debug_base;
+  size_t debug_bytes;
   size_t frame_bytes;
   size_t max_phis;
   uint32_t *cfg_to_ssa;
@@ -4540,8 +4744,18 @@ static SsaPlanResult ssa_plan_prepare(const LangIrModule *mod, size_t fi,
   }
   plan->edge_bytes = 8u * plan->max_phis;
   plan->out_bytes = 8u * plan->max_out_stack;
-  size_t total = plan->save_bytes + plan->spill_bytes + plan->edge_bytes +
-                 plan->out_bytes;
+  plan->debug_base = plan->save_bytes + plan->spill_bytes + plan->edge_bytes;
+  if (fn->n_locals > (SIZE_MAX - plan->debug_base) / 8u) {
+    ssa_plan_free(plan);
+    return ssa_plan_malformed(issues, fn, "SSA frame size overflow");
+  }
+  plan->debug_bytes = 8u * fn->n_locals;
+  if (plan->debug_base > SIZE_MAX - plan->debug_bytes ||
+      plan->debug_base + plan->debug_bytes > SIZE_MAX - plan->out_bytes) {
+    ssa_plan_free(plan);
+    return ssa_plan_malformed(issues, fn, "SSA frame size overflow");
+  }
+  size_t total = plan->debug_base + plan->debug_bytes + plan->out_bytes;
   if (total > (size_t)INT32_MAX - 15u) {
     ssa_plan_free(plan);
     return ssa_plan_malformed(issues, fn, "SSA frame size overflow");
@@ -5165,6 +5379,56 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
   }
 }
 
+/* After an SSA value instruction, materialize any source-level local
+ * stores that immediately follow its originating IR instruction into the
+ * dedicated debug home slots addressed by DW_AT_location. */
+static void ssa_emit_debug_stores(Cg *cg, const LangIrFunction *fn,
+                                  const SsaFnPlan *p, const LangSsaBlock *blk,
+                                  size_t k, const LangSsaInstr *in) {
+  if (cg->failed || in->dest == LANG_SSA_NONE || fn->n_locals == 0u) {
+    return;
+  }
+  const LangSsaFunction *sf = &p->sf;
+  size_t block_n = blk->n_instrs;
+  for (size_t j = k + 1u; j < block_n; j++) {
+    const LangSsaInstr *next = &sf->instrs[(size_t)blk->first_instr + j];
+    if (next->src_instr == in->src_instr) {
+      return; /* a later SSA instruction completes this source instr */
+    }
+    if (next->src_instr > in->src_instr) {
+      break;
+    }
+  }
+  size_t block_end = fn->n_instrs;
+  if ((size_t)blk->cfg_block < sf->cfg.n_blocks) {
+    const LangSsaCfgBlock *cb = &sf->cfg.blocks[blk->cfg_block];
+    if (cb->end < block_end) {
+      block_end = cb->end;
+    }
+  }
+  size_t start = (size_t)in->src_instr + 1u;
+  size_t stop = block_end;
+  for (size_t j = k + 1u; j < block_n; j++) {
+    const LangSsaInstr *next = &sf->instrs[(size_t)blk->first_instr + j];
+    if (next->src_instr > in->src_instr) {
+      if ((size_t)next->src_instr < stop) {
+        stop = (size_t)next->src_instr;
+      }
+      break;
+    }
+  }
+  for (size_t pos = start; pos < stop && pos < fn->n_instrs; pos++) {
+    const LangIrInstr *orig = &fn->instrs[pos];
+    if (orig->op != LIR_STORE_LOCAL || orig->a >= fn->n_locals) {
+      continue;
+    }
+    ssa_load_vreg(p, cg, in->dest, RAX);
+    int64_t disp =
+        -(int64_t)(p->debug_base + 8u * ((size_t)orig->a + 1u));
+    x_mov_mr(cg, RBP, (int32_t)disp, RAX);
+  }
+}
+
 static void emit_function_ssa(Cg *cg, const LangIrModule *mod, size_t fi,
                               SsaFnPlan *p) {
   const LangIrFunction *fn = &mod->funcs[fi];
@@ -5218,6 +5482,11 @@ static void emit_function_ssa(Cg *cg, const LangIrModule *mod, size_t fi,
       spill++;
     }
     ssa_store_vreg(p, cg, pv, RAX);
+    if (k < fn->n_locals) {
+      int64_t disp =
+          -(int64_t)(p->debug_base + 8u * (k + 1u));
+      x_mov_mr(cg, RBP, (int32_t)disp, RAX);
+    }
   }
   for (size_t b = 0u; b < sf->n_blocks && !cg->failed; b++) {
     const LangSsaBlock *blk = &sf->blocks[b];
@@ -5277,6 +5546,7 @@ static void emit_function_ssa(Cg *cg, const LangIrModule *mod, size_t fi,
         terminated = 1;
       } else {
         ssa_emit_value_instr(cg, mod, p, in);
+        ssa_emit_debug_stores(cg, fn, p, blk, k, in);
       }
       if (!cg->failed && cg->code.len > line_off) {
         cg_record_line(cg, line_off, in->line, in->col);
@@ -5320,6 +5590,60 @@ static void emit_function_ssa(Cg *cg, const LangIrModule *mod, size_t fi,
   x_ret(cg);
 }
 
+static void cg_build_ssa_vars(Cg *cg, const LangIrModule *mod,
+                              const LangIrFunction *fn, const SsaFnPlan *plan,
+                              uint32_t decl_line, DwarfVarInfo **out_params,
+                              size_t *out_nparams, DwarfVarInfo **out_locals,
+                              size_t *out_nlocals) {
+  *out_params = NULL;
+  *out_nparams = 0u;
+  *out_locals = NULL;
+  *out_nlocals = 0u;
+  size_t np = fn->n_params;
+  size_t start = fn->n_params;
+  size_t nl = fn->n_locals > start ? fn->n_locals - start : 0u;
+  if (np > 0u) {
+    DwarfVarInfo *vars =
+        (DwarfVarInfo *)calloc(np, sizeof(DwarfVarInfo));
+    if (vars == NULL) {
+      cg_fail(cg, "out of memory recording debug variables");
+      return;
+    }
+    for (size_t k = 0u; k < np; k++) {
+      vars[k].name = fn_local_name(fn, k);
+      vars[k].type = fn_param_dwarf_type(mod, fn, k);
+      vars[k].decl_line = decl_line;
+      if (k < fn->n_locals) {
+        vars[k].loc = dwarf_loc_fbreg(
+            -(int64_t)(plan->debug_base + 8u * (k + 1u)) - (int64_t)16u);
+      }
+    }
+    *out_params = vars;
+    *out_nparams = np;
+  }
+  if (nl > 0u) {
+    DwarfVarInfo *vars =
+        (DwarfVarInfo *)calloc(nl, sizeof(DwarfVarInfo));
+    if (vars == NULL) {
+      free(*out_params);
+      *out_params = NULL;
+      *out_nparams = 0u;
+      cg_fail(cg, "out of memory recording debug variables");
+      return;
+    }
+    for (size_t j = 0u; j < nl; j++) {
+      size_t idx = start + j;
+      vars[j].name = fn_local_name(fn, idx);
+      vars[j].type = fn_local_dwarf_type(mod, fn, idx);
+      vars[j].decl_line = fn_local_decl_line(fn, (uint32_t)idx, decl_line);
+      vars[j].loc = dwarf_loc_fbreg(
+          -(int64_t)(plan->debug_base + 8u * (idx + 1u)) - (int64_t)16u);
+    }
+    *out_locals = vars;
+    *out_nlocals = nl;
+  }
+}
+
 static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
   const LangIrFunction *fn = &mod->funcs[fi];
   uint32_t decl_line = fn_decl_line(fn);
@@ -5329,11 +5653,21 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
   if (sr == SSA_PLAN_OK) {
     emit_function_ssa(cg, mod, fi, &plan);
     cg_end_debug_sequence(cg);
-    ssa_plan_free(&plan);
+    DwarfVarInfo *params = NULL;
+    DwarfVarInfo *locals = NULL;
+    size_t n_params = 0u, n_locals = 0u;
     if (!cg->failed) {
-      cg_add_dfunc(cg, fn->name, start_off, cg->code.len, decl_line,
-                   start_off, 0u);
+      cg_build_ssa_vars(cg, mod, fn, &plan, decl_line, &params, &n_params,
+                        &locals, &n_locals);
+      if (!cg->failed) {
+        cg_add_dfunc(cg, fn->name, start_off, cg->code.len, decl_line,
+                     start_off, 0u, dwarf_type_for_ir(mod, fn->ret_type),
+                     params, n_params, locals, n_locals);
+      }
     }
+    free(params);
+    free(locals);
+    ssa_plan_free(&plan);
     return;
   }
   if (sr == SSA_PLAN_ERROR) {
@@ -5348,8 +5682,18 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
   emit_function_stack(cg, mod, fi);
   cg_end_debug_sequence(cg);
   if (!cg->failed) {
-    cg_add_dfunc(cg, fn->name, start_off, cg->code.len, decl_line,
-                 start_off, 0u);
+    DwarfVarInfo *params = NULL;
+    DwarfVarInfo *locals = NULL;
+    size_t n_params = 0u, n_locals = 0u;
+    cg_build_stack_vars(cg, mod, fn, decl_line, &params, &n_params, &locals,
+                        &n_locals);
+    if (!cg->failed) {
+      cg_add_dfunc(cg, fn->name, start_off, cg->code.len, decl_line, start_off,
+                   0u, dwarf_type_for_ir(mod, fn->ret_type), params, n_params,
+                   locals, n_locals);
+    }
+    free(params);
+    free(locals);
   }
 }
 
@@ -5695,6 +6039,8 @@ static void cg_free(Cg *cg) {
   free(cg->csyms);
   for (size_t i = 0; i < cg->n_dfuncs; i++) {
     free(cg->dfuncs[i].name);
+    free(cg->dfuncs[i].params);
+    free(cg->dfuncs[i].locals);
   }
   free(cg->dfuncs);
   for (size_t i = 0; i < cg->n_csegs; i++) {
@@ -7055,6 +7401,33 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     size_t str_off = place_section(&out, dw.str, dw.str_len, 1u);
     size_t eh_off =
         place_section(&out, dw.eh_frame, dw.eh_frame_len, 8u);
+    uint8_t *hdr_data = NULL;
+    size_t hdr_len = 0u;
+    size_t hdr_off = 0u;
+    int have_hdr = 0;
+    if (dw.eh_frame_len > 0u && dwarf_info_build != NULL) {
+      if (dwarf_eh_frame_hdr_build == NULL) {
+        cg_fail(cg, "failed to build .eh_frame_hdr section");
+      } else {
+        hdr_off = align_up(out.len, 8u);
+        uint64_t eh_vaddr = base + (uint64_t)eh_off;
+        uint64_t hdr_vaddr = base + (uint64_t)hdr_off;
+        if (dwarf_eh_frame_hdr_build(dw.eh_frame, dw.eh_frame_len, eh_vaddr,
+                                     hdr_vaddr, &hdr_data, &hdr_len) != 0 ||
+            hdr_data == NULL) {
+          cg_fail(cg, "failed to build .eh_frame_hdr section");
+        } else {
+          size_t placed = place_section(&out, hdr_data, hdr_len, 8u);
+          free(hdr_data);
+          hdr_data = NULL;
+          if (placed != hdr_off) {
+            cg_fail(cg, "internal .eh_frame_hdr layout mismatch");
+          } else {
+            have_hdr = 1;
+          }
+        }
+      }
+    }
     Buf shstr;
     memset(&shstr, 0, sizeof(shstr));
     (void)buf_u8(&shstr, 0);
@@ -7067,6 +7440,7 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     uint32_t n_abbrev = strtab_add(&shstr, ".debug_abbrev");
     uint32_t n_str = strtab_add(&shstr, ".debug_str");
     uint32_t n_eh = strtab_add(&shstr, ".eh_frame");
+    uint32_t n_hdr = strtab_add(&shstr, ".eh_frame_hdr");
     uint32_t n_shstr = strtab_add(&shstr, ".shstrtab");
     if (shstr.oom) {
       cg_fail(cg, "out of memory writing ELF executable");
@@ -7076,8 +7450,9 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     if (shoff > out.len) {
       (void)buf_zeros(&out, shoff - out.len);
     }
-    shnum = 11u;
-    shstrndx = 10u;
+    uint16_t shstr_index = have_hdr ? 11u : 10u;
+    shnum = (uint16_t)(shstr_index + 1u);
+    shstrndx = shstr_index;
     (void)buf_zeros(&out, (size_t)shnum * 64u);
     write_shdr(&out, shoff + 1u * 64u, n_text, 1u, 6u, code_off, code_len,
                0u, 0u, 16u, 0u);
@@ -7100,8 +7475,12 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
                dw.str_len, 0u, 0u, 1u, 0u);
     write_shdr(&out, shoff + 9u * 64u, n_eh, 1u, 0u, eh_off,
                dw.eh_frame_len, 0u, 0u, 8u, 0u);
-    write_shdr(&out, shoff + 10u * 64u, n_shstr, 3u, 0u, shstr_off,
-               shstr.len, 0u, 0u, 1u, 0u);
+    if (have_hdr) {
+      write_shdr(&out, shoff + 10u * 64u, n_hdr, 1u, 0u, hdr_off, hdr_len, 0u,
+                 0u, 8u, 0u);
+    }
+    write_shdr(&out, shoff + (size_t)shstr_index * 64u, n_shstr, 3u, 0u,
+               shstr_off, shstr.len, 0u, 0u, 1u, 0u);
     /* Populate section virtual addresses after write_shdr. */
     buf_patch64(&out, shoff + 1u * 64u + 16u, base + (uint64_t)code_off);
     buf_patch64(&out, shoff + 2u * 64u + 16u,
@@ -7110,6 +7489,11 @@ static int cg_write_executable(Cg *cg, uint8_t **out_buf, size_t *out_len) {
                 base + (uint64_t)(data_off + cg->sec_base[SEC_DATA]));
     buf_patch64(&out, shoff + 4u * 64u + 16u,
                 base + (uint64_t)(data_off + cg->sec_base[SEC_BSS]));
+    buf_patch64(&out, shoff + 9u * 64u + 16u, base + (uint64_t)eh_off);
+    if (have_hdr) {
+      buf_patch64(&out, shoff + 10u * 64u + 16u,
+                  base + (uint64_t)hdr_off);
+    }
     buf_free(&shstr);
   }
   if (debug_data != NULL) {

@@ -202,8 +202,9 @@ executable foundation. The production ARM64 backend now lives in
 `src/backend/arm64_direct.{h,c}` (selectable with `lang build --backend=arm64`)
 and builds on this foundation: it lowers verified Lang IR, uses the AAPCS64
 call/stack conventions, supports integers/floats (hardware scalar FP/SIMD)
-/aggregates/strings/traps, emits `.debug_line`/`.debug_info`/`.eh_frame`,
-`.note.GNU-stack`, objects and freestanding executables, and is covered by
+/aggregates/strings/traps, emits `.debug_line`/`.debug_info`/`.eh_frame`
+plus executable `.eh_frame_hdr`, `.note.GNU-stack`, objects and freestanding
+executables, and is covered by
 the direct-vs-ARM64 QEMU parity suite. See
 `docs/arm64-direct.md` and `docs/build.md` for the current feature set and
 limitations.

@@ -6,6 +6,7 @@ import os
 import re
 import resource
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -144,6 +145,104 @@ def parse_decoded_rows(path: Path):
     return res.stdout, rows
 
 
+def parse_elf_sections(path: Path):
+    data = path.read_bytes()
+    if len(data) < 64 or data[:4] != b"\x7fELF":
+        raise AssertionError(f"not an ELF file: {path}")
+    fields = struct.unpack_from("<HHIQQQIHHHHHH", data, 16)
+    (e_type, e_machine, e_version, e_entry, e_phoff, e_shoff, e_flags,
+     e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum,
+     e_shstrndx) = fields
+    sections = []
+    for i in range(e_shnum):
+        off = e_shoff + i * e_shentsize
+        vals = struct.unpack_from("<IIQQQQIIQQ", data, off)
+        (sh_name, sh_type, sh_flags, sh_addr, sh_offset, sh_size,
+         sh_link, sh_info, sh_align, sh_entsize) = vals
+        sections.append({
+            "name_off": sh_name, "type": sh_type, "flags": sh_flags,
+            "addr": sh_addr, "offset": sh_offset, "size": sh_size,
+            "align": sh_align, "entsize": sh_entsize,
+        })
+    shstr = sections[e_shstrndx]
+    blob = data[shstr["offset"]:shstr["offset"] + shstr["size"]]
+    for sec in sections:
+        end = blob.find(b"\x00", sec["name_off"])
+        if end < 0:
+            raise AssertionError(f"unterminated section name in {path}")
+        sec["name"] = blob[sec["name_off"]:end].decode("utf-8", "replace")
+    return data, sections
+
+
+def parse_eh_frame_fdes(eh: bytes):
+    fdes = []
+    off = 0
+    while off + 4 <= len(eh):
+        length = struct.unpack_from("<I", eh, off)[0]
+        if length == 0:
+            break
+        if length < 4 or off + 4 + length > len(eh):
+            raise AssertionError(f"malformed .eh_frame record at {off:#x}")
+        cie_id = struct.unpack_from("<I", eh, off + 4)[0]
+        if cie_id != 0:
+            if length < 20:
+                raise AssertionError(f"short FDE at {off:#x}")
+            low, rng = struct.unpack_from("<QQ", eh, off + 8)
+            if rng > 0:
+                fdes.append((low, off))
+        off += 4 + length
+    return fdes
+
+
+def check_eh_frame_hdr(path: Path, label: str):
+    data, sections = parse_elf_sections(path)
+    by_name = {sec["name"]: sec for sec in sections}
+    for need in (".eh_frame", ".eh_frame_hdr"):
+        if need not in by_name:
+            raise AssertionError(f"{label}: missing {need} section")
+    eh = by_name[".eh_frame"]
+    hdr = by_name[".eh_frame_hdr"]
+    if hdr["type"] != 1 or hdr["flags"] != 0 or hdr["align"] != 8:
+        raise AssertionError(f"{label}: bad .eh_frame_hdr metadata: {hdr}")
+    if hdr["addr"] == 0 or eh["addr"] == 0:
+        raise AssertionError(f"{label}: unwind sections lack addresses")
+    if hdr["addr"] != 0x400000 + hdr["offset"]:
+        raise AssertionError(f"{label}: .eh_frame_hdr addr/offset mismatch: "
+                             f"{hdr}")
+    if eh["addr"] != 0x400000 + eh["offset"]:
+        raise AssertionError(f"{label}: .eh_frame addr/offset mismatch: {eh}")
+    b = data[hdr["offset"]:hdr["offset"] + hdr["size"]]
+    if len(b) < 12:
+        raise AssertionError(f"{label}: short .eh_frame_hdr")
+    if b[0] != 1 or b[1] != 0x1b or b[2] != 0x03 or b[3] != 0x3b:
+        raise AssertionError(f"{label}: unexpected .eh_frame_hdr encoding "
+                             f"{list(b[:4])}")
+    rel_ptr = struct.unpack_from("<i", b, 4)[0]
+    if hdr["addr"] + 4 + rel_ptr != eh["addr"]:
+        raise AssertionError(
+            f"{label}: eh_frame_ptr {rel_ptr} -> {hdr['addr'] + 4 + rel_ptr:#x}"
+            f" does not match .eh_frame {eh['addr']:#x}")
+    count = struct.unpack_from("<I", b, 8)[0]
+    eh_bytes = data[eh["offset"]:eh["offset"] + eh["size"]]
+    fdes = parse_eh_frame_fdes(eh_bytes)
+    if count != len(fdes):
+        raise AssertionError(f"{label}: .eh_frame_hdr count {count} != "
+                             f"{len(fdes)} FDEs")
+    if len(b) != 12 + 8 * count:
+        raise AssertionError(f"{label}: .eh_frame_hdr size {len(b)} != "
+                             f"{12 + 8 * count}")
+    entries = []
+    for i in range(count):
+        low_rel, fde_rel = struct.unpack_from("<ii", b, 12 + 8 * i)
+        entries.append((hdr["addr"] + low_rel, hdr["addr"] + fde_rel))
+    if [e[0] for e in entries] != sorted(e[0] for e in entries):
+        raise AssertionError(f"{label}: .eh_frame_hdr table not sorted by PC")
+    want = sorted((low, eh["addr"] + off) for low, off in fdes)
+    if entries != want:
+        raise AssertionError(f"{label}: .eh_frame_hdr table {entries} != "
+                             f"expected {want}")
+
+
 def build_emit(src: Path, out: Path, emit: str):
     res = subprocess.run([str(LANG), "build", "-O0", f"--emit={emit}",
                           str(src)], stdout=subprocess.PIPE,
@@ -165,14 +264,26 @@ def check_debug_info_and_unwind(path: Path, executable: bool, label: str):
     info = res.stdout
     for marker in ("Version:       4",
                    "DW_TAG_compile_unit", "DW_TAG_subprogram",
+                   "DW_TAG_base_type", "DW_TAG_formal_parameter",
+                   "DW_TAG_variable", "DW_TAG_lexical_block",
                    "DW_AT_name", "DW_AT_low_pc", "DW_AT_high_pc",
-                   "DW_AT_decl_file", "DW_AT_decl_line",
+                   "DW_AT_decl_file", "DW_AT_decl_line", "DW_AT_type",
+                   "DW_AT_location", "DW_OP_fbreg",
                    "DW_AT_frame_base", "DW_OP_call_frame_cfa"):
         check(marker in info,
               f"{label}: .debug_info missing {marker!r}:\n{info[:2000]}")
     for fn in ("mix", "main"):
         check(f": {fn}" in info or f" {fn}\n" in info,
               f"{label}: .debug_info missing subprogram {fn!r}:\n{info}")
+    for var in ("a", "b", "x", "y", "z", "s", "i"):
+        check(f": {var}\n" in info,
+              f"{label}: .debug_info missing variable/parameter {var!r}:\n"
+              f"{info[:2000]}")
+    check(": i32\n" in info, f"{label}: missing i32 return/type DIE")
+    # mix is declared on line 1, main on line 8 of SAMPLE.
+    check("DW_AT_decl_line   : 1" in info and
+          "DW_AT_decl_line   : 8" in info,
+          f"{label}: function declaration lines missing:\n{info[:2000]}")
     check("sample.lore" in info,
           f"{label}: .debug_info missing source file name:\n{info}")
     check("/" not in info.split("DW_AT_name")[1].splitlines()[0],
@@ -229,6 +340,24 @@ def check_debug_info_and_unwind(path: Path, executable: bool, label: str):
         check(vres.returncode == 0,
               f"{label}: llvm-dwarfdump --verify failed: {vres.stdout}"
               f"{vres.stderr}")
+    dd = shutil.which("dwarfdump")
+    if dd:
+        dres = run([dd, "-i", "-l", "-F", str(path)])
+        check(dres.returncode == 0,
+              f"{label}: dwarfdump failed: {dres.stderr}")
+        for marker in ("DW_TAG_formal_parameter", "DW_TAG_variable",
+                       "DW_TAG_lexical_block", "DW_OP_fbreg", "fde:"):
+            check(marker in dres.stdout,
+                  f"{label}: dwarfdump missing {marker!r}:\n"
+                  f"{dres.stdout[:2000]}")
+    if executable:
+        check_eh_frame_hdr(path, label)
+        frames = run(["readelf", "--debug-dump=frames", str(path)]).stdout
+        if "Contents of the .eh_frame_hdr section:" in frames:
+            check("Entries in search table:" in frames and
+                  "sdata4, datarel" in frames,
+                  f"{label}: readelf did not decode .eh_frame_hdr:\n"
+                  f"{frames[-2000:]}")
 
 
 def main() -> int:
@@ -267,6 +396,8 @@ def main() -> int:
         for sec in (".debug_line", ".debug_info", ".debug_abbrev",
                     ".debug_str", ".eh_frame"):
             check(sec in secs, f"object missing {sec}:\n{secs}")
+        check(".eh_frame_hdr" not in secs,
+              f"relocatable object should not have .eh_frame_hdr:\n{secs}")
         info = run(["readelf", "--debug-dump=info", str(obj)])
         check(info.returncode == 0, info.stderr)
         dec = decoded_lines(obj)
@@ -298,7 +429,7 @@ def main() -> int:
         os.chmod(exe, 0o755)
         eh = run(["readelf", "-S", str(exe)]).stdout
         for sec in (".debug_line", ".debug_info", ".debug_abbrev",
-                    ".debug_str", ".eh_frame"):
+                    ".debug_str", ".eh_frame", ".eh_frame_hdr"):
             check(sec in eh, f"executable missing {sec}:\n{eh}")
         edec = decoded_lines(exe)
         addrs = [int(a, 16) for a in re.findall(r"\s(0x[0-9a-fA-F]+)\s", edec)]

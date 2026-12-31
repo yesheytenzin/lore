@@ -164,6 +164,68 @@ def parse_sections(data: bytes, hdr):
     return sections
 
 
+def parse_eh_frame_fdes(eh: bytes):
+    fdes = []
+    off = 0
+    while off + 4 <= len(eh):
+        length = struct.unpack_from("<I", eh, off)[0]
+        if length == 0:
+            break
+        if length < 4 or off + 4 + length > len(eh):
+            fail(f"malformed .eh_frame record at {off:#x}")
+        cie_id = struct.unpack_from("<I", eh, off + 4)[0]
+        if cie_id != 0:
+            if length < 20:
+                fail(f"short FDE at {off:#x}")
+            low, rng = struct.unpack_from("<QQ", eh, off + 8)
+            if rng > 0:
+                fdes.append((low, off))
+        off += 4 + length
+    return fdes
+
+
+def check_eh_frame_hdr(data: bytes, label: str):
+    hdr = parse_ehdr(data)
+    sections = parse_sections(data, hdr)
+    by_name = {s["name"]: s for s in sections}
+    for need in (".eh_frame", ".eh_frame_hdr"):
+        if need not in by_name:
+            fail(f"{label}: missing {need}")
+    eh = by_name[".eh_frame"]
+    ehdr = by_name[".eh_frame_hdr"]
+    if ehdr["type"] != 1 or ehdr["flags"] != 0 or ehdr["align"] != 8:
+        fail(f"{label}: bad .eh_frame_hdr metadata: {ehdr}")
+    if ehdr["addr"] == 0 or eh["addr"] == 0:
+        fail(f"{label}: unwind sections lack virtual addresses")
+    if ehdr["addr"] != 0x400000 + ehdr["offset"]:
+        fail(f"{label}: .eh_frame_hdr addr/offset mismatch: {ehdr}")
+    if eh["addr"] != 0x400000 + eh["offset"]:
+        fail(f"{label}: .eh_frame addr/offset mismatch: {eh}")
+    b = data[ehdr["offset"]:ehdr["offset"] + ehdr["size"]]
+    if len(b) < 12 or b[0] != 1 or b[1] != 0x1b or b[2] != 0x03 or \
+            b[3] != 0x3b:
+        fail(f"{label}: bad .eh_frame_hdr header bytes {list(b[:4])}")
+    rel_ptr = struct.unpack_from("<i", b, 4)[0]
+    if ehdr["addr"] + 4 + rel_ptr != eh["addr"]:
+        fail(f"{label}: .eh_frame_hdr eh_frame_ptr mismatch")
+    count = struct.unpack_from("<I", b, 8)[0]
+    eh_bytes = data[eh["offset"]:eh["offset"] + eh["size"]]
+    fdes = parse_eh_frame_fdes(eh_bytes)
+    if count != len(fdes):
+        fail(f"{label}: .eh_frame_hdr count {count} != {len(fdes)} FDEs")
+    if len(b) != 12 + 8 * count:
+        fail(f"{label}: .eh_frame_hdr size {len(b)} != {12 + 8 * count}")
+    entries = []
+    for i in range(count):
+        low_rel, fde_rel = struct.unpack_from("<ii", b, 12 + 8 * i)
+        entries.append((ehdr["addr"] + low_rel, ehdr["addr"] + fde_rel))
+    if [e[0] for e in entries] != sorted(e[0] for e in entries):
+        fail(f"{label}: .eh_frame_hdr table not sorted by PC")
+    want = sorted((low, eh["addr"] + off) for low, off in fdes)
+    if entries != want:
+        fail(f"{label}: .eh_frame_hdr table {entries} != expected {want}")
+
+
 def check_object(data: bytes):
     hdr = parse_ehdr(data)
     if hdr["type"] != ET_REL:
@@ -178,6 +240,8 @@ def check_object(data: bytes):
                  ".debug_str", ".eh_frame"):
         if want not in names:
             fail(f"object missing section {want!r}: {names}")
+    if ".eh_frame_hdr" in names:
+        fail(f"relocatable object should not have .eh_frame_hdr: {names}")
     by_name = {s["name"]: s for s in sections}
     note = by_name[".note.GNU-stack"]
     if note["type"] != 1 or note["flags"] != 0 or note["size"] != 0 or \
@@ -219,7 +283,7 @@ def check_executable(data: bytes):
         fail(f"exe e_type={hdr['type']}, expected ET_EXEC")
     if hdr["phoff"] != 64 or hdr["shentsize"] != 64:
         fail("freestanding executable header layout unexpected")
-    if hdr["shoff"] == 0 or hdr["shnum"] != 11 or hdr["shstrndx"] != 10:
+    if hdr["shoff"] == 0 or hdr["shnum"] != 12 or hdr["shstrndx"] != 11:
         fail(f"executable section metadata unexpected: "
              f"shoff={hdr['shoff']} shnum={hdr['shnum']} "
              f"shstrndx={hdr['shstrndx']}")
@@ -227,7 +291,7 @@ def check_executable(data: bytes):
     names = [s["name"] for s in sections]
     want_names = ["", ".text", ".rodata", ".data", ".bss", ".debug_line",
                   ".debug_info", ".debug_abbrev", ".debug_str", ".eh_frame",
-                  ".shstrtab"]
+                  ".eh_frame_hdr", ".shstrtab"]
     if names != want_names:
         fail(f"executable section names {names}, expected {want_names}")
     by_name = {s["name"]: s for s in sections}
@@ -242,6 +306,10 @@ def check_executable(data: bytes):
             by_name[".eh_frame"]["size"] == 0 or \
             by_name[".eh_frame"]["align"] != 8:
         fail(f"bad executable .eh_frame: {by_name['.eh_frame']}")
+    ehdr = by_name[".eh_frame_hdr"]
+    if ehdr["type"] != 1 or ehdr["flags"] != 0 or ehdr["size"] == 0 or \
+            ehdr["align"] != 8:
+        fail(f"bad executable .eh_frame_hdr: {ehdr}")
     if by_name[".text"]["flags"] != 0x6 or by_name[".text"]["size"] == 0:
         fail(f"bad executable .text: {by_name['.text']}")
     phdrs = parse_phdrs(data, hdr)
@@ -335,8 +403,11 @@ def check_dwarf_info_unwind(path: Path, executable: bool):
         return
     info = readelf_info_frames_fail(path, "info")
     for marker in ("Version:       4", "DW_TAG_compile_unit",
-                   "DW_TAG_subprogram", "DW_AT_name", "DW_AT_low_pc",
+                   "DW_TAG_subprogram", "DW_TAG_base_type",
+                   "DW_TAG_formal_parameter", "DW_TAG_variable",
+                   "DW_TAG_lexical_block", "DW_AT_name", "DW_AT_low_pc",
                    "DW_AT_high_pc", "DW_AT_decl_file", "DW_AT_decl_line",
+                   "DW_AT_type", "DW_AT_location", "DW_OP_fbreg",
                    "DW_AT_frame_base", "DW_OP_call_frame_cfa"):
         if marker not in info:
             fail(f"{path.name}: .debug_info missing {marker!r}:\n"
@@ -345,6 +416,14 @@ def check_dwarf_info_unwind(path: Path, executable: bool):
         if f": {fn}" not in info:
             fail(f"{path.name}: .debug_info missing subprogram {fn!r}:\n"
                  f"{info}")
+    for var in ("a", "b", "x", "y"):
+        if f": {var}\n" not in info:
+            fail(f"{path.name}: .debug_info missing parameter/local {var!r}:"
+                 f"\n{info[:2000]}")
+    if "DW_AT_decl_line   : 1" not in info or \
+            "DW_AT_decl_line   : 5" not in info:
+        fail(f"{path.name}: function declaration lines missing:\n"
+             f"{info[:2000]}")
     if "debug-sample.lore" not in info:
         fail(f"{path.name}: .debug_info missing file name:\n{info}")
     addrs = [int(a, 16) for a in
@@ -407,6 +486,24 @@ def check_dwarf_info_unwind(path: Path, executable: bool):
         if vres.returncode != 0:
             fail(f"{path.name}: llvm-dwarfdump --verify failed: "
                  f"{vres.stdout}{vres.stderr}")
+    dd = shutil.which("dwarfdump")
+    if dd:
+        dres = run([dd, "-i", "-l", "-F", str(path)])
+        if dres.returncode != 0:
+            fail(f"{path.name}: dwarfdump failed: {dres.stderr}")
+        for marker in ("DW_TAG_formal_parameter", "DW_TAG_variable",
+                       "DW_TAG_lexical_block", "DW_OP_fbreg", "fde:"):
+            if marker not in dres.stdout:
+                fail(f"{path.name}: dwarfdump missing {marker!r}:\n"
+                     f"{dres.stdout[:2000]}")
+    if executable:
+        check_eh_frame_hdr(path.read_bytes(), path.name)
+        frames = readelf_info_frames_fail(path, "frames")
+        if "Contents of the .eh_frame_hdr section:" in frames and \
+                ("Entries in search table:" not in frames or
+                 "sdata4, datarel" not in frames):
+            fail(f"{path.name}: readelf did not decode .eh_frame_hdr:\n"
+                 f"{frames[-2000:]}")
 
 
 def check_debug_lines(tmp: Path, harness: Path):

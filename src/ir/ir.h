@@ -179,6 +179,7 @@ typedef struct LangIrFunction {
   char *name;
   int is_extern;
   uint32_t ret_type;
+  uint32_t decl_line; /* 1-based source declaration line; 0 when unknown */
   uint32_t *param_types;
   size_t n_params;
   LangIrLocal *locals; /* parameters are locals 0..n_params-1 */

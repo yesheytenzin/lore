@@ -269,10 +269,12 @@ x86-64 direct backend:
   data, with `e_entry` pointing at `_start`;
 - page-aligned R+W segment containing zero-initialised BSS (no file bytes);
 - non-alloc section headers for `.text`, `.rodata`, `.data`, `.bss`,
-  `.debug_line`, `.debug_info`, `.debug_abbrev`, `.debug_str`, `.eh_frame`
-  and `.shstrtab` (debug/eht metadata uses final virtual addresses);
-- no `PT_INTERP`, no W+X segment, no `.eh_frame_hdr` (metadata is non-alloc
-  and not mapped into the loadable segments; there is no dynamic unwinder).
+  `.debug_line`, `.debug_info`, `.debug_abbrev`, `.debug_str`, `.eh_frame`,
+  `.eh_frame_hdr` and `.shstrtab` (debug/eht metadata uses final virtual
+  addresses; `.eh_frame_hdr` is a sorted binary-search table matching
+  `.eh_frame`);
+- no `PT_INTERP`, no W+X segment (metadata remains non-alloc and is not
+  mapped into the loadable segments; there is no dynamic unwinder).
 
 Non-alloc section payloads and headers are placed in the unused page padding
 between the RX payload and the page-aligned RW segment when they fit, so the
@@ -304,30 +306,46 @@ ELF section headers. ARM64 objects always carry a zero-sized
 executables in `tests/backend/test_arm64_direct.py`.
 
 `src/backend/dwarf_info.{h,c}` (shared with the direct x86-64 backend)
-additionally emits deterministic minimal DWARF v4 `.debug_info`,
-`.debug_abbrev`, `.debug_str` and `.eh_frame` metadata:
+additionally emits deterministic DWARF v4 `.debug_info`, `.debug_abbrev`,
+`.debug_str`, `.eh_frame` and (executables only) `.eh_frame_hdr` metadata:
 
 - `.debug_info` carries one compile unit with `DW_AT_name`,
-  `DW_AT_low_pc`/`DW_AT_high_pc`, and one `DW_TAG_subprogram` per source
-  function with `DW_AT_name`, `DW_AT_low_pc`/`DW_AT_high_pc`,
-  `DW_AT_decl_file` (file 1 of `.debug_line`), `DW_AT_decl_line` (first IR
-  instruction line), and `DW_AT_frame_base` = `DW_OP_call_frame_cfa`;
+  `DW_AT_low_pc`/`DW_AT_high_pc`, deterministic base-type DIEs for scalar
+  types (aggregate/string values use opaque 8-byte address-encoded base
+  types), and one `DW_TAG_subprogram` per source function with
+  `DW_AT_name`, `DW_AT_low_pc`/`DW_AT_high_pc`, `DW_AT_decl_file` (file 1 of
+  `.debug_line`), exact `DW_AT_decl_line` from the IR declaration line,
+  `DW_AT_frame_base` = `DW_OP_call_frame_cfa`, and `DW_AT_type` for non-void
+  returns. Parameters are `DW_TAG_formal_parameter` children and locals are
+  `DW_TAG_variable` children inside a function-body `DW_TAG_lexical_block`;
+  every parameter/local has a `DW_OP_fbreg` location relative to the CFA
+  pointing at its ARM64 frame slot (`sp + outbytes + 8*idx`), plus its type
+  and declaration line;
 - `.debug_str` is deduplicated and sorted (no timestamps, PIDs, host paths,
   or build IDs); `.debug_abbrev` is a fixed table;
 - `.eh_frame` has one CIE (`sp+0` entry CFA, return address column `x30`) and
   one FDE per function with its PC range, the prologue `stp x29,x30` rule
   (`sp+16`, `x29` at CFA-16, `x30` at CFA-8), and the post-stack-adjustment
   `sp+16+framesize` rule.
-- All four sections are `SHT_PROGBITS`, non-alloc, with alignment 1 (8 for
-  `.eh_frame`). No relocations are emitted and `.eh_frame_hdr` is omitted;
-  addresses are `.text`-relative in objects and final virtual addresses in
-  executables. They are packed with the page-gap layout above.
+- ARM64 **executables** also carry a non-alloc `.eh_frame_hdr` (version 1,
+  `0x1b` pcrel/sdata4 `eh_frame_ptr`, `0x03` udata4 count, `0x3b`
+  datarel/sdata4 binary-search table sorted by FDE initial location and
+  pointing at matching `.eh_frame` FDEs). `.eh_frame`/`.eh_frame_hdr` section
+  headers carry their deterministic virtual addresses (`0x400000 + file
+  offset`) while remaining non-alloc metadata; relocatable objects omit
+  `.eh_frame_hdr`.
+- All sections are `SHT_PROGBITS`, non-alloc, with alignment 1 (8 for
+  `.eh_frame` and `.eh_frame_hdr`). No relocations are emitted; addresses are
+  `.text`-relative in objects and final virtual addresses in executables.
+  They are packed with the page-gap layout above.
 
 Tests validate `readelf --debug-dump=info,decodedline`, `readelf
---debug-dump=frames`, and `readelf --unwind` (plus `llvm-readelf --unwind`
-and `llvm-dwarfdump --verify` where available) on real compiled objects and
-executables, including the relative/leaf/`input.lore` filename policy and
-byte-for-byte determinism.
+--debug-dump=frames` (including `.eh_frame_hdr` decoding), `readelf
+--unwind`, `llvm-readelf --unwind`, `llvm-dwarfdump --verify`, and
+`dwarfdump -i -l -F`, plus a structural `.eh_frame_hdr` binary-search table
+validation against `.eh_frame`, on real compiled objects and executables,
+including the relative/leaf/`input.lore` filename policy and byte-for-byte
+determinism.
 
 ## Tests
 
@@ -402,10 +420,13 @@ The Python test:
   future lowering stored pointers in `.data`.
 - ARM64 objects carry `.note.GNU-stack` and DWARF v4
   `.debug_line/.debug_info/.debug_abbrev/.debug_str` plus `.eh_frame`;
-  executables carry the same debug/eht sections in section metadata. The
-  `.eh_frame` section is non-alloc metadata (no `.eh_frame_hdr`, no
-  `.ARM.exidx`), and `arm64.h` still has no `.data` writable descriptors or
-  per-function sections.
+  executables carry the same debug/eht sections plus `.eh_frame_hdr` in
+  section metadata. `.eh_frame`/`.eh_frame_hdr` remain non-alloc metadata
+  (not mapped by a PT_LOAD and no `.ARM.exidx`), and `arm64.h` still has no
+  `.data` writable descriptors or per-function sections. DWARF locals use
+  CFA-relative frame-slot locations; there are no location lists, no nested
+  source scopes beyond the function-body lexical block, and aggregate types
+  are opaque 8-byte base types rather than full struct/array/enum DIEs.
 - The direct ARM64 backend's inline runtime is single-threaded with a simple
   bump allocator and does not free; no atomics/threads/channels are
   implemented. The full ABI v5 runtime for AArch64 (atomics, futex, threads,
