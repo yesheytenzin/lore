@@ -702,6 +702,8 @@ static void emit_runtime(FILE *out) {
       "declare void @lang_rt_print_nl()\n"
       "declare void @lang_rt_eprint_str(%lang.str)\n"
       "declare void @lang_rt_eprint_nl()\n"
+      "declare void @lang_rt_frame_push(ptr)\n"
+      "declare void @lang_rt_frame_pop()\n"
       "\n",
       out);
 
@@ -1442,6 +1444,69 @@ static void emit_cast_at(EmitFn *E, size_t d, size_t rdepth,
   (void)rdepth;
 }
 
+static const char *llvm_frame_file(const LangIrModule *m, char *buf,
+                                    size_t cap) {
+  const char *fallback = "input.lore";
+  if (m == NULL || m->source_path == NULL || m->source_path[0] == '\0' ||
+      cap == 0u) {
+    return fallback;
+  }
+  const char *leaf = m->source_path;
+  for (const char *q = m->source_path; *q != '\0'; q++) {
+    if (*q == '/' || *q == '\\') {
+      leaf = q + 1;
+    }
+  }
+  if (*leaf == '\0' || strlen(leaf) >= cap) {
+    return fallback;
+  }
+  (void)snprintf(buf, cap, "%s", leaf);
+  return buf;
+}
+
+static void emit_frame_data(const LangIrModule *m, FILE *out) {
+  char filebuf[512];
+  const char *file = llvm_frame_file(m, filebuf, sizeof(filebuf));
+  for (size_t i = 0; i < m->n_funcs; i++) {
+    const LangIrFunction *fn = &m->funcs[i];
+    if (fn->is_extern) {
+      continue;
+    }
+    const char *fname = fn->name != NULL ? fn->name : "?";
+    char nm[96];
+    (void)snprintf(nm, sizeof(nm), "__lang_fname_%zu", i);
+    emit_named_global_cstr(out, nm, (const unsigned char *)fname,
+                           strlen(fname));
+    (void)snprintf(nm, sizeof(nm), "__lang_ffile_%zu", i);
+    emit_named_global_cstr(out, nm, (const unsigned char *)file,
+                           strlen(file));
+    uint32_t line = fn->decl_line;
+    if (line == 0u) {
+      line = 1u;
+      for (size_t k = 0; k < fn->n_instrs; k++) {
+        if (fn->instrs[k].line != 0u) {
+          line = fn->instrs[k].line;
+          break;
+        }
+      }
+    }
+    uint32_t col = 1u;
+    for (size_t k = 0; k < fn->n_instrs; k++) {
+      if (fn->instrs[k].line == line && fn->instrs[k].col != 0u) {
+        col = fn->instrs[k].col;
+        break;
+      }
+    }
+    fprintf(out,
+            "@__lang_frame_%zu = private unnamed_addr constant "
+            "{ ptr, ptr, ptr, i32, i32 } "
+            "{ ptr @__lang_fname_%zu, ptr @__lang_ffile_%zu, ptr null, "
+            "i32 %u, i32 %u }, align 8\n",
+            i, i, i, (unsigned)line, (unsigned)col);
+  }
+  fputc('\n', out);
+}
+
 static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
                          size_t fi, FILE *out, LangIrIssueList *issues) {
   FnInfo info;
@@ -1528,6 +1593,8 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
     type_text(m, fn->param_types[p], tb, sizeof(tb));
     fprintf(out, "  store %s %%a%zu, ptr %%l%zu\n", tb, p, p);
   }
+  fprintf(out, "  call void @lang_rt_frame_push(ptr @__lang_frame_%zu)\n",
+          fi);
   if (n > 0) {
     fputs("  br label %bb0\n", out);
   } else {
@@ -2791,6 +2858,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         break;
       }
       case LIR_RET: {
+        fputs("  call void @lang_rt_frame_pop()\n", out);
         if (in->type == LIR_T_VOID) {
           fputs("  ret void\n", out);
         } else {
@@ -2829,6 +2897,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
   }
   /* Fallback return block (normally unreachable after verified IR). */
   fputs("bb.default:\n", out);
+  fputs("  call void @lang_rt_frame_pop()\n", out);
   if (fn->ret_type == LIR_T_VOID) {
     fputs("  ret void\n", out);
   } else {
@@ -2880,6 +2949,7 @@ int lang_emit_llvm(const LangIrModule *mod, FILE *out, int opt_level,
   fputc('\n', out);
   emit_type_defs(mod, out);
   emit_string_data(mod, out);
+  emit_frame_data(mod, out);
   emit_runtime(out);
   emit_globals(mod, out);
   emit_extern_decls(mod, out);
