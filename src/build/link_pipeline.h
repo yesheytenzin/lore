@@ -157,6 +157,14 @@ typedef struct {
      * filenames) emitted before names derived from `.so` input files. */
     const char *const *needed_libraries;
     size_t needed_library_count;
+    /* Shared/dynamic output metadata: DT_SONAME value (`--soname`),
+     * DT_RPATH (`--rpath --disable-new-dtags`) and DT_RUNPATH (`--rpath`
+     * with default new dtags, or `--runpath`).  NULL omits the tag; empty
+     * strings and rpath+runpath together are rejected, as is any of them
+     * for executable/PIE/relocatable output. */
+    const char *soname;
+    const char *rpath;
+    const char *runpath;
     /* Optional GNU ld linker script path for the supported subset:
      * ENTRY(sym), `. = ADDR;` base address, `.text ADDR` / `.text ALIGN(n)`
      * placement, SECTIONS grouping entries for .text/.rodata/.data/.bss, and

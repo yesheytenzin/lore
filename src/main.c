@@ -121,7 +121,10 @@ static void print_help(FILE *out) {
           "                                   lower, verify, emit/compile\n"
           "  link [-o PATH] [--relocatable|--pie|--shared|--dynamic]\n"
           "       [--dynamic-linker PATH] [--needed LIB]... [--crt PATH]...\n"
-          "       [--lazy] [-T SCRIPT|--script=SCRIPT] [--entry SYM]\n"
+          "       [--soname NAME] [--rpath DIRS|--runpath DIRS]\n"
+          "       [--enable-new-dtags|--disable-new-dtags]\n"
+          "       [--start-group | --end-group] [--lazy]\n"
+          "       [-T SCRIPT|--script=SCRIPT] [--entry SYM]\n"
           "       [--force-plt] [--gc-sections] [--icf]\n"
           "       [--min-size] [--json] <object.o|lib.a|lib.so>...\n"
           "                                   link ELF64 x86-64/AArch64 objects/\n"
@@ -135,6 +138,9 @@ static void print_help(FILE *out) {
           "                                   executable with PT_INTERP (default\n"
           "                                   /lib/ld-linux-aarch64.so.1 on AArch64),\n"
           "                                   DT_NEEDED (default libc.so.6), PLT/GOT;\n"
+          "                                   --soname sets DT_SONAME, --rpath emits\n"
+          "                                   DT_RUNPATH (DT_RPATH with\n"
+          "                                   --disable-new-dtags);\n"
           "                                   --lazy uses lazy PLT binding instead of\n"
           "                                   the default eager BIND_NOW;\n"
           "                                   and libc-symbol resolution;\n"
@@ -2717,6 +2723,11 @@ static int cmd_link(int argc, char **argv) {
   int lazy = 0;
   const char *linker_script = NULL;
   const char *dynamic_linker = NULL;
+  const char *soname = NULL;
+  const char *rpath = NULL;
+  const char *runpath = NULL;
+  int old_dtags = 0;
+  int group_depth = 0;
   int explicit_needed = 0;
   const char **objs = (const char **)malloc((size_t)(argc + 1) * sizeof(char *));
   const char **crts = (const char **)malloc((size_t)(argc + 1) * sizeof(char *));
@@ -2768,6 +2779,22 @@ static int cmd_link(int argc, char **argv) {
     } else if (strncmp(a, "--needed=", 9) == 0) {
       explicit_needed = 1;
       needed[nneeded++] = a + 9;
+    } else if (strcmp(a, "--soname") == 0 && i + 1 < argc) {
+      soname = argv[++i];
+    } else if (strncmp(a, "--soname=", 9) == 0) {
+      soname = a + 9;
+    } else if (strcmp(a, "--rpath") == 0 && i + 1 < argc) {
+      rpath = argv[++i];
+    } else if (strncmp(a, "--rpath=", 8) == 0) {
+      rpath = a + 8;
+    } else if (strcmp(a, "--runpath") == 0 && i + 1 < argc) {
+      runpath = argv[++i];
+    } else if (strncmp(a, "--runpath=", 10) == 0) {
+      runpath = a + 10;
+    } else if (strcmp(a, "--disable-new-dtags") == 0) {
+      old_dtags = 1;
+    } else if (strcmp(a, "--enable-new-dtags") == 0) {
+      old_dtags = 0;
     } else if (strcmp(a, "--crt") == 0 && i + 1 < argc) {
       crts[ncrts++] = argv[++i];
     } else if (strncmp(a, "--crt=", 6) == 0) {
@@ -2786,6 +2813,22 @@ static int cmd_link(int argc, char **argv) {
       min_size = 1;
     } else if (strcmp(a, "--json") == 0) {
       json = 1;
+    } else if (strcmp(a, "--start-group") == 0 ||
+               strcmp(a, "-(") == 0) {
+      /* Archive rescanning in the built-in linker is unconditional, so a
+       * group only needs balanced-delimiter validation here. */
+      group_depth++;
+    } else if (strcmp(a, "--end-group") == 0 ||
+               strcmp(a, "-)") == 0) {
+      if (group_depth == 0) {
+        fprintf(stderr,
+                "lang: error: --end-group without --start-group\n");
+        free(objs);
+        free(crts);
+        free(needed);
+        return 2;
+      }
+      group_depth--;
     } else if (a[0] == '-') {
       fprintf(stderr, "lang: error: unknown option '%s' for link\n", a);
       free(objs);
@@ -2798,6 +2841,13 @@ static int cmd_link(int argc, char **argv) {
   }
   if (linker_script != NULL && linker_script[0] == '\0') {
     fprintf(stderr, "lang: error: -T/--script requires a script path\n");
+    free(objs);
+    free(crts);
+    free(needed);
+    return 2;
+  }
+  if (group_depth != 0) {
+    fprintf(stderr, "lang: error: --start-group without --end-group\n");
     free(objs);
     free(crts);
     free(needed);
@@ -2817,6 +2867,52 @@ static int cmd_link(int argc, char **argv) {
     free(crts);
     free(needed);
     return 2;
+  }
+  if ((soname != NULL || rpath != NULL || runpath != NULL) &&
+      !shared && !dynamic) {
+    fprintf(stderr,
+            "lang: error: --soname/--rpath/--runpath require --shared or "
+            "--dynamic output\n");
+    free(objs);
+    free(crts);
+    free(needed);
+    return 2;
+  }
+  if (soname != NULL && soname[0] == '\0') {
+    fprintf(stderr, "lang: error: --soname requires a non-empty name\n");
+    free(objs);
+    free(crts);
+    free(needed);
+    return 2;
+  }
+  if (rpath != NULL && rpath[0] == '\0') {
+    fprintf(stderr, "lang: error: --rpath requires a non-empty path list\n");
+    free(objs);
+    free(crts);
+    free(needed);
+    return 2;
+  }
+  if (runpath != NULL && runpath[0] == '\0') {
+    fprintf(stderr, "lang: error: --runpath requires a non-empty path list\n");
+    free(objs);
+    free(crts);
+    free(needed);
+    return 2;
+  }
+  if (rpath != NULL && runpath != NULL) {
+    fprintf(stderr, "lang: error: --rpath and --runpath cannot be combined\n");
+    free(objs);
+    free(crts);
+    free(needed);
+    return 2;
+  }
+  if (rpath != NULL) {
+    if (old_dtags) {
+      runpath = NULL;
+    } else {
+      runpath = rpath;
+      rpath = NULL;
+    }
   }
   for (int i = 0; i < nneeded; i++) {
     if (needed[i][0] == '\0') {
@@ -2899,6 +2995,9 @@ static int cmd_link(int argc, char **argv) {
     opts.output_kind = LANG_LINK_OUTPUT_EXECUTABLE;
   }
   opts.dynamic_linker = dynamic_linker;
+  opts.soname = soname;
+  opts.rpath = rpath;
+  opts.runpath = runpath;
   opts.linker_script_path = linker_script;
   opts.needed_libraries = nneeded > 0 ? needed : NULL;
   opts.needed_library_count = (size_t)nneeded;

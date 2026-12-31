@@ -208,7 +208,8 @@ enum {
      * absolute data/GOT pointers and a self-relocating startup. */
     ELF_LINK_OUTPUT_PIE = 2,
     /* Shared object: deterministic ET_DYN shared library with PT_DYNAMIC,
-     * `.dynsym`/`.dynstr`/`.hash`, `.rela.dyn`/`.rela.plt`, `.plt`,
+     * `.dynsym`/`.dynstr`/`.hash`, optional DT_SONAME/DT_RPATH/DT_RUNPATH,
+     * `.rela.dyn`/`.rela.plt`, `.plt`,
      * `.got`/`.got.plt`, exported defined global symbols, and dynamic
      * relocations for PIC data/GOT/PLT references.  Undefined symbols in
      * inputs become dynamic undefined symbols resolved by the loader. */
@@ -303,6 +304,15 @@ typedef struct {
     /* Dynamic executable output only: PT_INTERP interpreter path.  NULL
      * selects the Linux x86-64 default "/lib64/ld-linux-x86-64.so.2". */
     const char *dynamic_linker;
+    /* Shared/dynamic output metadata.  `soname` emits DT_SONAME (the
+     * library name consumers record as DT_NEEDED); `rpath` emits DT_RPATH
+     * (deprecated search path consulted before LD_LIBRARY_PATH); `runpath`
+     * emits DT_RUNPATH (search path consulted after LD_LIBRARY_PATH).  A
+     * NULL pointer omits the corresponding tag; empty strings are rejected.
+     * All three are rejected for non-shared/non-dynamic output. */
+    const char *soname;
+    const char *rpath;
+    const char *runpath;
     /* Optional linker-script subset: exact .text VMA (0 = unspecified) and
      * minimum .text alignment (0/1 = natural), absolute symbol assignments. */
     uint64_t script_text_vaddr;

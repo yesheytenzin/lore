@@ -456,6 +456,41 @@ static int lp_validate_options(const LangLinkOptions *opts) {
                      opts->line_count);
         return LANG_LINK_ERR_INVALID;
     }
+    if (opts->soname != NULL || opts->rpath != NULL ||
+        opts->runpath != NULL) {
+        if (opts->output_kind != LANG_LINK_OUTPUT_SHARED &&
+            opts->output_kind != LANG_LINK_OUTPUT_DYNAMIC) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_INVALID, SIZE_MAX, NULL,
+                         "--soname/--rpath/--runpath require shared or "
+                         "dynamic output");
+            return LANG_LINK_ERR_INVALID;
+        }
+        if (opts->soname != NULL && opts->soname[0] == '\0') {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_INVALID, SIZE_MAX, NULL,
+                         "--soname value must not be empty");
+            return LANG_LINK_ERR_INVALID;
+        }
+        if (opts->rpath != NULL && opts->rpath[0] == '\0') {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_INVALID, SIZE_MAX, NULL,
+                         "--rpath value must not be empty");
+            return LANG_LINK_ERR_INVALID;
+        }
+        if (opts->runpath != NULL && opts->runpath[0] == '\0') {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_INVALID, SIZE_MAX, NULL,
+                         "--runpath value must not be empty");
+            return LANG_LINK_ERR_INVALID;
+        }
+        if (opts->rpath != NULL && opts->runpath != NULL) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_INVALID, SIZE_MAX, NULL,
+                         "--rpath and --runpath are mutually exclusive");
+            return LANG_LINK_ERR_INVALID;
+        }
+    }
     if (opts->file_mode != 0u && (opts->file_mode & ~0777u) != 0u) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
                      SIZE_MAX, NULL, "invalid output file mode 0%o",
@@ -3979,6 +4014,9 @@ static int lp_link_objects_core(const LangLinkInput *objects,
     eopts.needed_libraries = needed;
     eopts.needed_library_count = needed_count;
     eopts.dynamic_linker = opts->dynamic_linker;
+    eopts.soname = opts->soname;
+    eopts.rpath = opts->rpath;
+    eopts.runpath = opts->runpath;
     eopts.script_text_vaddr = script_text_vaddr;
     eopts.script_text_align = script_text_align;
     eopts.script_symbols = script_syms;

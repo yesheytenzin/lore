@@ -108,6 +108,29 @@ def main():
             print("PASS: GNU thin archive parsing and resolution + missing-"
                   "member diagnostic")
 
+            # ---- 1b. --start-group/--end-group archive rescanning ----
+            gexe = tmp / "group.exe"
+            run_cmd([LANG, "link", "--start-group", tmp / "libthin.a",
+                     "--end-group", "-o", gexe, tmp / "m.o"])
+            run_prog(gexe, 42)
+            run_cmd([LANG, "link", "-(", tmp / "libthin.a", "-)", "-o",
+                     tmp / "group2.exe", tmp / "m.o"])
+            run_prog(tmp / "group2.exe", 42)
+            res = run_cmd([LANG, "link", "--start-group", tmp / "libthin.a",
+                           "-o", tmp / "group3.exe", tmp / "m.o"],
+                          expect=None)
+            if res.returncode != 2 or \
+                    "--start-group without --end-group" not in res.stderr:
+                fail(f"unbalanced --start-group diagnostic wrong:\n"
+                     f"{res.stderr}")
+            res = run_cmd([LANG, "link", "--end-group", "-o",
+                           tmp / "group4.exe", tmp / "m.o"], expect=None)
+            if res.returncode != 2 or \
+                    "--end-group without --start-group" not in res.stderr:
+                fail(f"stray --end-group diagnostic wrong:\n{res.stderr}")
+            print("PASS: --start-group/--end-group validation and archive "
+                  "rescanning")
+
         # ---- 2. Linker script subset ----
         (tmp / "p.c").write_text(
             "extern char answer[]; extern char provided[];\n"
@@ -227,6 +250,81 @@ def main():
             fail(f"symbol versioning diagnostic wrong:\n{res.stdout}\n"
                  f"{res.stderr}")
         print("PASS: symbol versioning structured diagnostics")
+
+        # ---- 5. DT_SONAME / DT_RPATH / DT_RUNPATH metadata ----
+        (tmp / "answ.c").write_text("int answer(void) { return 42; }\n")
+        (tmp / "use.c").write_text(
+            '#include <stdio.h>\nextern int answer(void);\n'
+            'int main(void){printf("%d\\n", answer());return 0;}\n')
+        run_cmd([cc, "-c", "-fPIC", "-fno-asynchronous-unwind-tables", "-O0",
+                 str(tmp / "answ.c"), "-o", str(tmp / "answ.o")])
+        run_cmd([cc, "-c", "-fPIE", "-fno-asynchronous-unwind-tables", "-O0",
+                 str(tmp / "use.c"), "-o", str(tmp / "use.o")])
+        so = tmp / "libansw.so"
+        run_cmd([LANG, "link", "--shared", "--soname", "libansw.so.1",
+                 "--rpath", "$ORIGIN/../lib", "-o", so, tmp / "answ.o"])
+        info, tags = parse_dynamic_tags(so.read_bytes())
+        if info["type"] != 3 or 14 not in tags or 29 not in tags or \
+                15 in tags:
+            fail(f"shared SONAME/RUNPATH tags wrong: {tags}")
+        data = so.read_bytes()
+        dynstr = [s for s in info["sections"]
+                  if s["type"] == 3 and s["name"] == ".dynstr"][0]
+
+        def dynstr_at(off):
+            b = data[dynstr["offset"] + off:]
+            return b[:b.index(b"\0")].decode()
+
+        if dynstr_at(tags[14]) != "libansw.so.1" or \
+                dynstr_at(tags[29]) != "$ORIGIN/../lib":
+            fail("shared SONAME/RUNPATH strings mismatch")
+
+        # The library's DT_SONAME is what consumers record as DT_NEEDED,
+        # and --rpath defaults to DT_RUNPATH while --disable-new-dtags
+        # selects the legacy DT_RPATH.
+        prog = tmp / "use.exe"
+        run_cmd([LANG, "link", "--dynamic", "--soname", "use-prog",
+                 "--rpath", "/opt/lib:/tmp", "-o", prog, tmp / "use.o", so])
+        pinfo, ptags = parse_dynamic_tags(prog.read_bytes())
+        pdata = prog.read_bytes()
+        pdynstr = [s for s in pinfo["sections"]
+                   if s["type"] == 3 and s["name"] == ".dynstr"][0]
+
+        def pdynstr_at(off):
+            b = pdata[pdynstr["offset"] + off:]
+            return b[:b.index(b"\0")].decode()
+
+        if pinfo["type"] != 2 or 14 not in ptags or 29 not in ptags or \
+                15 in ptags or 1 not in ptags:
+            fail(f"dynamic metadata tags wrong: {ptags}")
+        if pdynstr_at(ptags[1]) != "libansw.so.1":
+            fail("dynamic DT_NEEDED did not use the .so DT_SONAME")
+        if pdynstr_at(ptags[14]) != "use-prog" or \
+                pdynstr_at(ptags[29]) != "/opt/lib:/tmp":
+            fail("dynamic SONAME/RUNPATH strings mismatch")
+        prog_old = tmp / "use-old.exe"
+        run_cmd([LANG, "link", "--dynamic", "--disable-new-dtags",
+                 "--rpath", "/opt/old", "-o", prog_old, tmp / "use.o", so])
+        _, otags = parse_dynamic_tags(prog_old.read_bytes())
+        if 15 not in otags or 29 in otags:
+            fail(f"--disable-new-dtags should emit DT_RPATH: {otags}")
+
+        # Validation: metadata requires shared/dynamic, rpath+runpath clash.
+        res = run_cmd([LANG, "link", "--soname", "x", "-o",
+                       tmp / "nope.exe", tmp / "answ.o"], expect=None)
+        if res.returncode != 2 or "require --shared or --dynamic" not in \
+                res.stderr:
+            fail(f"--soname static rejection wrong:\n{res.stderr}")
+        res = run_cmd([LANG, "link", "--shared", "--rpath", "/a",
+                       "--runpath", "/b", "-o", tmp / "nope.so",
+                       tmp / "answ.o"], expect=None)
+        if res.returncode != 2 or "cannot be combined" not in res.stderr:
+            fail(f"--rpath/--runpath clash wrong:\n{res.stderr}")
+        res = run_cmd([LANG, "link", "--shared", "--soname", "", "-o",
+                       tmp / "nope2.so", tmp / "answ.o"], expect=None)
+        if res.returncode == 0:
+            fail("empty --soname unexpectedly accepted")
+        print("PASS: DT_SONAME / DT_RPATH / DT_RUNPATH metadata and validation")
 
         print("ALL LINKER GAP TESTS PASSED")
     finally:

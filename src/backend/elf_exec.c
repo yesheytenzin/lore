@@ -62,9 +62,12 @@
 #define DT_RELAENT 9u
 #define DT_STRSZ 10u
 #define DT_SYMENT 11u
+#define DT_SONAME 14u
+#define DT_RPATH 15u
 #define DT_PLTREL 20u
 #define DT_JMPREL 23u
 #define DT_BIND_NOW 24u
+#define DT_RUNPATH 29u
 #define DT_FLAGS 30u
 #define DT_RELACOUNT 0x6ffffff9u
 #define DT_FLAGS_1 0x6ffffffbu
@@ -7413,6 +7416,31 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     int rc = ELF_EXEC_OK;
     int arm = ctx->arch == (int)EM_AARCH64;
     int lazy = (opts->link_flags & ELF_LINK_FLAG_LAZY_BIND) != 0u;
+    if (opts->soname != NULL && opts->soname[0] == '\0') {
+        if (opts->error_info != NULL) {
+            opts->error_info->detail = "DT_SONAME value must not be empty";
+        }
+        return ELF_EXEC_ERR_INVALID;
+    }
+    if (opts->rpath != NULL && opts->rpath[0] == '\0') {
+        if (opts->error_info != NULL) {
+            opts->error_info->detail = "DT_RPATH value must not be empty";
+        }
+        return ELF_EXEC_ERR_INVALID;
+    }
+    if (opts->runpath != NULL && opts->runpath[0] == '\0') {
+        if (opts->error_info != NULL) {
+            opts->error_info->detail = "DT_RUNPATH value must not be empty";
+        }
+        return ELF_EXEC_ERR_INVALID;
+    }
+    if (opts->rpath != NULL && opts->runpath != NULL) {
+        if (opts->error_info != NULL) {
+            opts->error_info->detail =
+                "DT_RPATH and DT_RUNPATH are mutually exclusive";
+        }
+        return ELF_EXEC_ERR_INVALID;
+    }
     if (lazy && arm) {
         if (opts->error_info != NULL) {
             opts->error_info->detail =
@@ -7833,6 +7861,12 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     uint32_t *global_dynsym = NULL;
     uint32_t *needed_off = NULL;
     Buf dynstr = { NULL, 0u, 0u };
+    uint32_t soname_off = 0u;
+    uint32_t rpath_off = 0u;
+    uint32_t runpath_off = 0u;
+    int have_soname = opts->soname != NULL ? 1 : 0;
+    int have_rpath = opts->rpath != NULL ? 1 : 0;
+    int have_runpath = opts->runpath != NULL ? 1 : 0;
     Buf dynsym = { NULL, 0u, 0u };
     Buf hash = { NULL, 0u, 0u };
     Buf rela_dyn = { NULL, 0u, 0u };
@@ -7957,6 +7991,32 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         needed_off[i] = (uint32_t)dynstr.len;
         rc = buf_put(&dynstr, nm, strlen(nm) + 1u);
     }
+    /* Append DT_SONAME / DT_RPATH / DT_RUNPATH strings to .dynstr. */
+    if (rc == ELF_EXEC_OK && have_soname) {
+        if (dynstr.len > (size_t)UINT32_MAX) {
+            rc = ELF_EXEC_ERR_TOO_LARGE;
+        } else {
+            soname_off = (uint32_t)dynstr.len;
+            rc = buf_put(&dynstr, opts->soname, strlen(opts->soname) + 1u);
+        }
+    }
+    if (rc == ELF_EXEC_OK && have_rpath) {
+        if (dynstr.len > (size_t)UINT32_MAX) {
+            rc = ELF_EXEC_ERR_TOO_LARGE;
+        } else {
+            rpath_off = (uint32_t)dynstr.len;
+            rc = buf_put(&dynstr, opts->rpath, strlen(opts->rpath) + 1u);
+        }
+    }
+    if (rc == ELF_EXEC_OK && have_runpath) {
+        if (dynstr.len > (size_t)UINT32_MAX) {
+            rc = ELF_EXEC_ERR_TOO_LARGE;
+        } else {
+            runpath_off = (uint32_t)dynstr.len;
+            rc = buf_put(&dynstr, opts->runpath,
+                         strlen(opts->runpath) + 1u);
+        }
+    }
 
     size_t user_text_size =
         rc == ELF_EXEC_OK ? (size_t)ctx->group_size[GRP_TEXT] : 0u;
@@ -8001,7 +8061,9 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     size_t got_size = rc == ELF_EXEC_OK ? (size_t)got_area_size : 0u;
     size_t got_plt_size = rc == ELF_EXEC_OK ? (size_t)plt_got_area : 0u;
     size_t dynamic_entries =
-        (lazy ? 6u : 9u) + opts->needed_library_count;
+        (lazy ? 6u : 9u) + opts->needed_library_count +
+        (have_soname ? 1u : 0u) + (have_rpath ? 1u : 0u) +
+        (have_runpath ? 1u : 0u);
     if (dynamic_entries < 6u ||
         dynamic_entries > SIZE_MAX - 8u) {
         rc = ELF_EXEC_ERR_TOO_LARGE;
@@ -8771,6 +8833,24 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             rc = buf_u64(&dynbuf, DT_NEEDED);
             if (rc == ELF_EXEC_OK) {
                 rc = buf_u64(&dynbuf, (uint64_t)needed_off[i]);
+            }
+        }
+        if (rc == ELF_EXEC_OK && have_soname) {
+            rc = buf_u64(&dynbuf, DT_SONAME);
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_u64(&dynbuf, (uint64_t)soname_off);
+            }
+        }
+        if (rc == ELF_EXEC_OK && have_rpath) {
+            rc = buf_u64(&dynbuf, DT_RPATH);
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_u64(&dynbuf, (uint64_t)rpath_off);
+            }
+        }
+        if (rc == ELF_EXEC_OK && have_runpath) {
+            rc = buf_u64(&dynbuf, DT_RUNPATH);
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_u64(&dynbuf, (uint64_t)runpath_off);
             }
         }
         if (rc == ELF_EXEC_OK && (rel_dyn_rel > 0u || rel_dyn_sym > 0u)) {
@@ -10015,6 +10095,17 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
         return ELF_EXEC_ERR_INVALID;
     }
     if (opts->script_symbol_count != 0u && opts->script_symbols == NULL) {
+        return ELF_EXEC_ERR_INVALID;
+    }
+    if ((opts->soname != NULL || opts->rpath != NULL ||
+         opts->runpath != NULL) &&
+        opts->output_kind != ELF_LINK_OUTPUT_SHARED &&
+        opts->output_kind != ELF_LINK_OUTPUT_DYNAMIC) {
+        if (opts->error_info != NULL) {
+            opts->error_info->detail =
+                "DT_SONAME/DT_RPATH/DT_RUNPATH require shared or dynamic "
+                "output";
+        }
         return ELF_EXEC_ERR_INVALID;
     }
     ElfArchiveExpansion expansion;

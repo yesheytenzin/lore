@@ -385,7 +385,9 @@ inputs:
 - **Dynamic tables**: `.dynsym`/`.dynstr`/`.hash` (SysV ELF hash),
   `.rela.dyn`, `.rela.plt`, `.plt`, `.got`, `.got.plt`, `.dynamic`; the
   dynamic section contains `DT_HASH`, `DT_STRTAB`, `DT_SYMTAB`, `DT_STRSZ`,
-  `DT_SYMENT`, `DT_NEEDED` entries, `DT_RELA`/`DT_RELASZ`/`DT_RELAENT`/
+  `DT_SYMENT`, `DT_NEEDED` entries, optional `DT_SONAME` (14),
+  `DT_RPATH` (15) / `DT_RUNPATH` (29) metadata, `DT_RELA`/`DT_RELASZ`/
+  `DT_RELAENT`/
   `DT_RELACOUNT` when needed, `DT_PLTGOT`/`DT_PLTRELSZ`/`DT_PLTREL`/
   `DT_JMPREL` when `JUMP_SLOT` entries exist, and eager-binding
   `DT_BIND_NOW`/`DT_FLAGS(DF_BIND_NOW)`/`DT_FLAGS_1(DF_1_NOW)` plus
@@ -393,6 +395,19 @@ inputs:
   undefined globals (for example `puts`, `printf`, `exit`,
   `__libc_start_main`) become undefined dynamic symbols resolved by the
   loader.
+- **Emitted metadata** (`--soname NAME`, `--rpath DIRS`, `--runpath DIRS`,
+  `--enable-new-dtags` / `--disable-new-dtags`; library fields
+  `LangLinkOptions.soname` / `.rpath` / `.runpath` and
+  `ElfLinkOptions.soname` / `.rpath` / `.runpath`): `--soname` emits
+  `DT_SONAME` with that string, which consumers record as the `DT_NEEDED`
+  name when they link against the `.so`.  `--rpath DIRS` emits
+  `DT_RUNPATH` by default (matching modern `--enable-new-dtags`); adding
+  `--disable-new-dtags` selects the legacy `DT_RPATH`.  `--runpath DIRS`
+  always selects `DT_RUNPATH`.  The strings are appended to `.dynstr` and
+  the tags are emitted after `DT_NEEDED`.  They are accepted only for
+  `--shared`/`--dynamic` output, empty values are rejected, and `rpath` +
+  `runpath` together are rejected (exit code 2 from the CLI, structured
+  `LANG_LINK_ERR_INVALID` diagnostics from the library).
 - **Libraries**: `--needed LIB` (repeatable) or `LinkOptions.needed_libraries`
   adds explicit `DT_NEEDED` names; `.so` positional inputs are accepted for
   dynamic output and add their `DT_SONAME` (or input basename) as
@@ -605,8 +620,9 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   `DT_NEEDED`, `PT_DYNAMIC`, PLT/GOT and CRT object inputs.  Dynamic
   executables are fixed-base `ET_EXEC` (no dynamic `ET_DYN`/PIE executable
   mode), default to eager `BIND_NOW` binding (x86-64 `--lazy` selects lazy
-  PLT resolution; AArch64 lazy binding is not implemented), and do not emit
-  `DT_SONAME`, `DT_RPATH`/`DT_RUNPATH`, symbol versioning (`DT_VERSYM`/
+  PLT resolution; AArch64 lazy binding is not implemented), emit optional
+  `DT_SONAME`/`DT_RPATH`/`DT_RUNPATH` (see "Emitted metadata" above), and do
+  not emit symbol versioning (`DT_VERSYM`/
   `DT_VERNEED`), GNU hash, `DT_INIT_ARRAY`/CTORS or TLS relocations.
   `.so` positional inputs are x86-64 only and accepted only for
   `--shared`/`--dynamic` output, and
@@ -616,10 +632,15 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   locally via `RELATIVE`).
 - **Archive/linker-script limits**: ordinary and GNU thin `ar` archives are
   supported for ELF64 ET_REL members, but 32-bit/big-endian/non-ELF members,
-  BSD extended names inside thin archives, `--start-group` semantics and
-  archive symbol tables (members are scanned) are not.  Thin archive members
-  are read eagerly from disk when the archive is parsed, so a missing member
-  fails even if it would not be selected.  Linker scripts support only the
+  BSD extended names inside thin archives and archive symbol tables (members
+  are scanned) are not.  `--start-group`/`--end-group` (and the `-(` / `-)`
+  short forms) are accepted and validated (unbalanced delimiters are
+  rejected with exit code 2), but the built-in linker already rescans every
+  archive to a fixed point, so group delimiters do not change resolution
+  order; there is no single-pass positional archive semantics.  Thin archive
+  members are read eagerly from disk when the archive is parsed, so a
+  missing member fails even if it would not be selected.  Linker scripts
+  support only the
   subset listed above (no explicit non-`.text` section VMAs, `AT>`, `MEMORY`,
   `OVERLAY`, `INCLUDE`, `ASSERT`, pattern wildcard matching semantics or
   expression arithmetic beyond integer constants).

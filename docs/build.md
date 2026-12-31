@@ -72,7 +72,9 @@ FFI ABI target and benchmark competitor.
   failure.
 
 `lang link [-o PATH] [--relocatable|--pie|--shared|--dynamic]
-[--dynamic-linker PATH] [--needed LIB]... [--crt PATH]... [--entry SYM]
+[--dynamic-linker PATH] [--needed LIB]... [--crt PATH]... [--soname NAME]
+[--rpath DIRS|--runpath DIRS] [--enable-new-dtags|--disable-new-dtags]
+[--start-group|--end-group] [--lazy] [--entry SYM]
 [--force-plt] [--gc-sections] [--icf] [--min-size] [--json]
 <object.o|lib.a|lib.so>...` links ELF64 x86-64 relocatable objects and Unix
 `ar` archives (`.a`, ELF64 ET_REL members extracted on demand) with the
@@ -91,14 +93,20 @@ while executable/PIE/relocatable output rejects `.so` inputs.  `--dynamic`
 `/lib64/ld-linux-x86-64.so.2`), `PT_DYNAMIC`, `.dynsym`/`.dynstr`/`.hash`,
 `.rela.dyn`/`.rela.plt`, `.plt`/`.got`/`.got.plt`, eager `BIND_NOW`, and
 `DT_NEEDED` (`libc.so.6` by default, `--needed LIB` explicit, or positional
-`.so` inputs' SONAME/basename); undefined symbols such as libc `puts`/`exit`
+`.so` inputs' SONAME/basename); `--soname NAME` emits `DT_SONAME`, and
+`--rpath DIRS` emits `DT_RUNPATH` by default or legacy `DT_RPATH` with
+`--disable-new-dtags` (`--runpath DIRS` always emits `DT_RUNPATH`).
+`--start-group`/`--end-group` (and `-(`/`-)`) are accepted and
+balanced-delimiter-checked; archive rescanning is already unconditional, so
+unbalanced delimiters are rejected with exit code 2 while groups do not
+change resolution order.  Undefined symbols such as libc `puts`/`exit`
 are resolved by the dynamic linker through PLT/GOT/`JUMP_SLOT`/`GLOB_DAT`.
 A generated `_start` calls `main` and libc `exit` when no input defines
 `_start`; `--crt PATH` (repeatable) adds a CRT ET_REL object (for example
 `/usr/lib/crt1.o`) before positional inputs, whose `_start` is then used.
 Dynamic executables are `ET_EXEC` only (no dynamic ET_DYN PIE), ignore
-GC/ICF, and do not emit symbol versioning, GNU hash, `DT_RPATH`/`DT_RUNPATH`,
-init arrays or lazy PLT binding; see `docs/link-pipeline.md` for details.
+GC/ICF, and do not emit symbol versioning, GNU hash, `DT_INIT_ARRAY` or
+AArch64 lazy PLT binding; see `docs/link-pipeline.md` for details.
 `--shared`/`--dynamic` cannot be combined with `--pie` or `--relocatable`;
 GC/ICF are currently ignored for shared and dynamic output (as for
 relocatable output).  Relocation failures report type, section, offset and
