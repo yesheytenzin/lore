@@ -298,7 +298,7 @@ as executable linking:
     fixed-base dynamic executables.
 - **Shared object inputs (`.so`)**: with `--shared`, the pipeline
   (`lang link --shared`, `lang_link_objects`) recognizes ET_DYN x86-64 inputs
-  (AArch64 `.so` positional inputs are not yet parsed by the pipeline)
+  (AArch64 `.so` positional inputs are accepted like x86-64 shared objects)
   and parses them from their program headers/`PT_DYNAMIC` segment (no section
   headers required); the lower-level `ElfLinkOptions.needed_libraries` field
   lets `elf_link()`/`elf_link_shared()` callers supply `DT_NEEDED` names
@@ -604,8 +604,8 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   is rejected with a diagnostic).  32-bit objects, big-endian files, and
   non-ET_REL inputs are rejected.  AArch64 supports static ET_EXEC, static
   PIE ET_DYN, `--shared`, `--dynamic`, merged relocatable output, archives,
-  GC and ICF; AArch64 `.so` positional inputs are not yet parsed (x86-64
-  retains full shared/dynamic/CRT/.so/archive/GC/ICF behavior).
+  GC and ICF; AArch64 `.so` positional inputs are accepted for `--shared`/
+  `--dynamic` output (x86-64 retains CRT/archive/GC/ICF behavior).
 - **RELA only**: `SHT_REL` relocation sections targeting allocated sections are
   rejected as unsupported.
 - **Fixed relocation set**: only the relocation types listed above are

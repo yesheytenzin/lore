@@ -651,6 +651,15 @@ def main() -> int:
                    so_o], timeout=10)
         if res.returncode != 0 or so_so2.read_bytes() != so_so.read_bytes():
             fail("AArch64 shared output is not deterministic")
+        # AArch64 .so positional input: parsed as a shared dependency.
+        with_so = tmp / "libarm_dep.so"
+        res = run([harness, "link-shared", with_so, so_o, so_so],
+                  timeout=10)
+        if res.returncode != 0:
+            fail(f"AArch64 shared input link failed: {res.stderr}")
+        sp2 = parse_dynamic_arm64(with_so.read_bytes())
+        if "libarm.so" not in sp2["needed"]:
+            fail(f"AArch64 shared input not in DT_NEEDED: {sp2['needed']}")
         print("ARM64 --shared ET_DYN output/dyn tables/PLT/GOT: OK")
 
         # 7c. AArch64 dynamic executable (--dynamic): PT_INTERP, DT_NEEDED,

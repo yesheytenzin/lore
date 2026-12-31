@@ -2518,11 +2518,14 @@ static int lp_shared_need_name(const LangLinkInput *in, size_t index,
                      index, in->name, "malformed shared object ELF header");
         return LANG_LINK_ERR_BAD_ELF;
     }
-    if (lp_rd16(data + 18) != (uint16_t)LP_EM_X86_64) {
+    uint16_t shared_machine = lp_rd16(data + 18);
+    if (shared_machine != (uint16_t)LP_EM_X86_64 &&
+        shared_machine != (uint16_t)LP_EM_AARCH64) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNSUPPORTED,
                      index, in->name,
-                     "shared object input must be x86-64 (e_machine %u)",
-                     (unsigned)lp_rd16(data + 18));
+                     "shared object input must be x86-64 or AArch64 "
+                     "(e_machine %u)",
+                     (unsigned)shared_machine);
         return LANG_LINK_ERR_UNSUPPORTED;
     }
     if (lp_rd32(data + 20) != 1u ||
@@ -2738,6 +2741,8 @@ static int lp_collect_shared_inputs(const LangLinkInput *objects, size_t count,
         needed[ncount++] = copy;
     }
     size_t fcount = 0u;
+    uint16_t shared_machine = 0u;
+    size_t shared_machine_index = 0u;
     for (size_t i = 0u; i < count && rc == LANG_LINK_OK; i++) {
         if (!lp_input_is_shared_elf(objects[i].data, objects[i].size)) {
             if (filtered != NULL) {
@@ -2745,12 +2750,33 @@ static int lp_collect_shared_inputs(const LangLinkInput *objects, size_t count,
             }
             continue;
         }
+        if (shared_machine == 0u && objects[i].size >= (size_t)LP_ELF_HDR_SIZE) {
+            shared_machine = lp_rd16(objects[i].data + 18);
+            shared_machine_index = i;
+        }
         char *name = NULL;
         rc = lp_shared_need_name(&objects[i], i, opts, &name);
         if (rc != LANG_LINK_OK) {
             break;
         }
         needed[ncount++] = name;
+    }
+    if (rc == LANG_LINK_OK && shared_machine != 0u && fcount > 0u) {
+        uint16_t obj_machine = 0u;
+        for (size_t i = 0u; i < fcount; i++) {
+            if (filtered[i].size >= (size_t)LP_ELF_HDR_SIZE) {
+                obj_machine = lp_rd16(filtered[i].data + 18);
+                break;
+            }
+        }
+        if (obj_machine != 0u && obj_machine != shared_machine) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNSUPPORTED,
+                         shared_machine_index,
+                         objects[shared_machine_index].name,
+                         "cannot mix x86-64 and AArch64 input objects in one "
+                         "link");
+            rc = LANG_LINK_ERR_UNSUPPORTED;
+        }
     }
     if (rc == LANG_LINK_OK && shared_count > 0u && fcount == 0u) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
