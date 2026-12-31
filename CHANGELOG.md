@@ -352,6 +352,27 @@ scaffold version and date.
   pipeline unchanged.
 - Gate fixes (`9c05826`, `8dd3993`) and fast template count docs updated.
 
+### Shared-runtime, generics, runtime allocation/channel, and optimizer pass
+
+- Shared runtime linking (`ba907e4`): `lang build --runtime=shared` /
+  `--link-runtime` for direct x86-64, ARM64, and fast assembles
+  `librt_x64.S`/`librt_arm64.S` into deterministic fixed-name objects, links
+  via built-in linker/adapters, and exposes all 143 ABI v5 symbols while
+  preserving inline defaults/fallback.
+- Monomorphization (`2b3a937`): generic functions, structs, enums,
+  `Option[T]`/`Result[T,E]`-style instantiation, inferred/explicit type
+  arguments, recursion, payload construction/matching, concrete re-validation,
+  diagnostics, and VM/IR/native parity tests.
+- Runtime (`c4224fb`): boundary-tagged coalescing allocator, Vyukov lock-free
+  bounded MPMC channels on x64/ARM64 with active-sender close barrier,
+  250 µs cancellation polls, and dynamically growable per-subsystem handle
+  tables (65536 → 1,048,576 slots) preserving 143-symbol ABI v5.
+- Optimizer (`08a6f64`): bounded canonical loop unrolling at -O2/-O3,
+  proof-backed strength reduction for power-of-two div/mod, zero/one folding,
+  same-kind cast removal, and min-size jump threading/fallthrough cleanup.
+- Test-driver fixes (`9c05826`, `8dd3993`, `2e93f0a`) wire ssa.c/mono.c into
+  harness builds; full gate green.
+
 ### Linus-style backend/codegen review fixes
 
 - Source paths now attach to `LangIrModule` and flow into deterministic
