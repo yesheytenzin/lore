@@ -24,9 +24,10 @@ Covers the direct x86-64, fast x86-64 and direct AArch64 backends:
     GNU `as`; `LANG_RUNTIME_AS` diagnostics are clear;
   * CLI validation (`--runtime=bad`, `--emit=obj --runtime=shared`,
     missing runtime source) and the `--link-runtime` synonym;
-  * AArch64 shared-runtime build + symbol resolution + QEMU execution when an
-    AArch64 assembler, linker and QEMU are available; otherwise skipped
-    cleanly.
+  * AArch64 shared-runtime build (assembled with clang/aarch64-as, linked by
+    the built-in AArch64 static linker with no external `ld`/`lld`), symbol
+    resolution, determinism and QEMU execution when an AArch64 assembler and
+    QEMU are available; otherwise skipped cleanly.
 
 Standard library only; no readelf/nm required (uses a small ELF64 parser).
 Usage:
@@ -381,13 +382,12 @@ def test_x64_backends(tmp: Path):
                      f"inline={ti.stdout!r}\nshared={ts.stdout!r}")
 
         # --min-size + shared runtime still links and runs.
-        if backend == "direct":
-            ms = tmp / "min_shared"
-            must_run([LANG, "build", "--backend=direct", "--runtime=shared",
-                      "--min-size", hello, "-o", ms])
-            check_shared_executable(ms, EM_X86_64)
-            if must_run([ms]).stdout != r_inline.stdout:
-                fail("min-size shared output mismatch")
+        ms = tmp / f"{backend}_min_shared"
+        must_run([LANG, "build", f"--backend={backend}",
+                  "--runtime=shared", "--min-size", hello, "-o", ms])
+        check_shared_executable(ms, EM_X86_64)
+        if must_run([ms]).stdout != r_inline.stdout:
+            fail(f"{backend}: min-size shared output mismatch")
 
 
 def test_cli_validation(tmp: Path):
@@ -525,41 +525,35 @@ def test_clang_assembler_fallback(tmp: Path):
     (bindir / "clang").symlink_to(os.path.realpath(clang))
     src = tmp / "fallback.lore"
     src.write_text(HELLO_SRC)
-    out = tmp / "fallback_out"
     env = dict(os.environ)
     env["PATH"] = str(bindir)
     env.pop("LANG_RUNTIME_AS", None)
-    res = run([LANG, "build", "--backend=direct", "--runtime=shared", src,
-               "-o", out], env=env)
-    if res.returncode != 0:
-        fail(f"clang-only assembler fallback failed: {res.stderr}")
-    check_shared_executable(out, EM_X86_64)
-    rr = must_run([out])
-    if "hello shared" not in rr.stdout:
-        fail(f"clang-only fallback output mismatch: {rr.stdout!r}")
-    print("PASS: shared runtime assembler fallback via clang")
+    for backend in ("direct", "fast"):
+        out = tmp / f"fallback_out_{backend}"
+        res = run([LANG, "build", f"--backend={backend}", "--runtime=shared",
+                   src, "-o", out], env=env)
+        if res.returncode != 0:
+            fail(f"{backend}: clang-only assembler fallback failed: "
+                 f"{res.stderr}")
+        check_shared_executable(out, EM_X86_64)
+        rr = must_run([out])
+        if "hello shared" not in rr.stdout:
+            fail(f"{backend}: clang-only fallback output mismatch: "
+                 f"{rr.stdout!r}")
+    print("PASS: shared runtime assembler fallback via clang (direct/fast)")
 
 
 def arm64_tools():
     asm = (shutil.which("aarch64-linux-gnu-as") or shutil.which("clang"))
-    env_ld = os.environ.get("LANG_RUNTIME_LD")
-    ld = (env_ld if env_ld and Path(env_ld).is_file() else None)
-    if ld is None:
-        ld = (shutil.which("aarch64-linux-gnu-ld") or shutil.which("ld.lld")
-              or shutil.which("lld"))
     qemu = (shutil.which("qemu-aarch64-static")
             or shutil.which("qemu-aarch64"))
-    return asm, ld, qemu
+    return asm, qemu
 
 
 def test_arm64(tmp: Path):
-    asm, ld, qemu = arm64_tools()
+    asm, qemu = arm64_tools()
     if not asm:
         print("skip: AArch64 shared-runtime test (no AArch64 assembler/clang)")
-        return
-    if not ld:
-        print("skip: AArch64 shared-runtime test (no aarch64-linux-gnu-ld/"
-              "ld.lld linker)")
         return
     if not qemu:
         print("skip: AArch64 shared-runtime test (no qemu-aarch64 emulator)")
@@ -584,6 +578,24 @@ def test_arm64(tmp: Path):
     res = build_shared(hello, shared, "arm64")
     if res.returncode != 0:
         fail(f"arm64 shared build failed: {res.stderr}")
+    # The built-in AArch64 static linker must not need an external
+    # aarch64-linux-gnu-ld/ld.lld: build with only clang (or the cross GNU
+    # assembler) reachable in PATH.
+    asm_name = Path(asm).name
+    bindir = tmp / "arm64-no-ld"
+    bindir.mkdir()
+    (bindir / asm_name).symlink_to(os.path.realpath(asm))
+    env = dict(os.environ)
+    env["PATH"] = str(bindir)
+    env.pop("LANG_RUNTIME_AS", None)
+    env.pop("LANG_RUNTIME_LD", None)
+    no_ld = tmp / "arm64_shared_no_ld"
+    res = run([LANG, "build", "--backend=arm64", "--runtime=shared", hello,
+               "-o", no_ld], env=env)
+    if res.returncode != 0:
+        fail(f"arm64 shared build without external ld failed: {res.stderr}")
+    if no_ld.read_bytes() != shared.read_bytes():
+        fail("arm64: built-in shared link differs without external tools")
     check_shared_executable(shared, EM_AARCH64)
     out_inline = must_run([qemu, inline])
     out_shared = must_run([qemu, shared])

@@ -453,13 +453,14 @@ The Python test:
   standalone under QEMU. `lang build --backend=arm64 --runtime=shared` (or
   `--link-runtime`) opts into linking that shared runtime plus a fixed-name
   adapter object (`src/runtime/librt_arm64.S` and the string-concat shim
-  assembled with `aarch64-linux-gnu-as`/`clang`, linked by probing
-  `aarch64-linux-gnu-ld`/`ld.lld`/`lld`/`aarch64-linux-gnu-gcc`/`clang`, or
-  `LANG_RUNTIME_LD`) and exposes all 143 `lang_rt_*` symbols; print, alloc,
-  assert, bounds, trap, checked-arithmetic and `str_len` call sites target
-  `lang_rt_*` directly, while `__lang_rt_init` and the memory-only
-  `__lang_rt_str_eq/cmp` helpers stay inline. The default remains the
-  self-contained inline runtime and `tests/runtime/test_shared_runtime.py`
-  skips AArch64 execution cleanly without cross-tools and QEMU.
+  assembled with `aarch64-linux-gnu-as`/`clang`) and links them with the
+  object through the built-in AArch64 static ELF linker, so no external
+  `aarch64-linux-gnu-ld`/`ld.lld` is needed; it exposes all 143 `lang_rt_*`
+  symbols and prints, alloc, assert, bounds, trap, checked-arithmetic and
+  `str_len` call sites target `lang_rt_*` directly, while `__lang_rt_init`
+  and the memory-only `__lang_rt_str_eq/cmp` helpers stay inline. The output
+  is deterministic byte-for-byte. The default remains the self-contained
+  inline runtime and `tests/runtime/test_shared_runtime.py` skips AArch64
+  execution cleanly when no AArch64 assembler/QEMU is available.
 - Features not lowered by the shared frontend/IR (generics, defer, array
   returns, etc.) have the same limitations as the direct x86-64 backend.

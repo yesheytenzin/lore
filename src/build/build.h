@@ -41,9 +41,11 @@ int lang_build_llvm_file(const char *path, const char *out_path, int opt_level,
  * call sites directly to the shared ABI v5 lang_rt_* surface, assembles the
  * target shared librt (src/runtime/librt_x64.S or librt_arm64.S) to a
  * fixed-name object, links it plus a fixed-name adapter (only the
- * descriptor<->LangStr string-concat shim) into the executable and exposes
- * all 143 runtime symbols.  Assembler/linker selection probes GNU, clang and
- * cross/gcc drivers in order (LANG_RUNTIME_AS/LANG_RUNTIME_LD override). */
+ * descriptor<->LangStr string-concat shim) into the executable through the
+ * built-in ELF linker (including the built-in AArch64 static executable
+ * linker, so no external ld/lld is needed) and exposes all 143 runtime
+ * symbols.  Assembler selection probes GNU, clang and cross/gcc drivers in
+ * order (LANG_RUNTIME_AS overrides). */
 #define LANG_RUNTIME_INLINE 0
 #define LANG_RUNTIME_SHARED 1
 int lang_build_direct_file_runtime(const char *path, const char *out_path,

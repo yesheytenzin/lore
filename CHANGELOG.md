@@ -33,6 +33,7 @@ scaffold version and date.
   `OptionI32`/`ResultI32` shims remain for source compatibility.
 
 - AArch64 linker (`0723e86`): built-in linker accepts homogeneous EM_AARCH64 ET_REL inputs and supports common AArch64 relocations, GOT/PLT, static ET_EXEC and self-relocating static PIE, merged relocatable output, QEMU tests and `test_arm64_link.py` wired into gate.
+- AArch64 shared runtime wiring: `lang build --backend=arm64 --runtime=shared` (and direct/fast equivalents) assemble `librt_arm64.S` with clang or `aarch64-linux-gnu-as`, link runtime + adapter + object through the built-in AArch64 static linker with no external `ld`/`ld.lld`, and produce deterministic QEMU-verified executables; `test_shared_runtime.py` covers the no-external-ld build and x86-64/fast shared-mode parity/min-size checks.
 - Fast allocator/PIE (`a2662b6`): liveness-driven callee-saved RBX/R12/R13 register homes with prologue/epilogue preservation and early-return handling; fast objects now emit writable string descriptors with `.rela.data` so `lang link --pie`/`--shared` work (600 templates; slot traffic and copy receipts updated).
 - Optimizer/`-Oz` (`304781c`): bounded 2x partial loop unrolling, conservative SSA range analysis and broader proof elision (bounds/divisor/overflow), min-size local peepholes, direct `-Oz` short-encoding peepholes and byte receipts.
 - Runtime timers/cancel (`9097697`, `06db89a`): dedicated timer thread on x64/ARM64, targeted cancellation futex wakes, bounded worker growth up to 64 when parked workers block pending work, new timer/cancel/growth tests.

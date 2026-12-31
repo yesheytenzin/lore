@@ -1076,38 +1076,6 @@ static int rt_append_text_file(const char *path, const char *text) {
   return close(fd) == 0 ? 0 : 2;
 }
 
-static int rt_write_binary_file(const char *path, const uint8_t *data,
-                                size_t len) {
-  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-  if (fd < 0) {
-    fprintf(stderr, "lang: error: cannot create '%s': %s\n", path,
-            strerror(errno));
-    return 2;
-  }
-  size_t off = 0;
-  while (off < len) {
-    ssize_t n = write(fd, data + off, len - off);
-    if (n < 0) {
-      if (errno == EINTR) {
-        continue;
-      }
-      fprintf(stderr, "lang: error: failed writing '%s': %s\n", path,
-              strerror(errno));
-      (void)close(fd);
-      (void)unlink(path);
-      return 2;
-    }
-    off += (size_t)n;
-  }
-  if (close(fd) != 0) {
-    fprintf(stderr, "lang: error: failed closing '%s': %s\n", path,
-            strerror(errno));
-    (void)unlink(path);
-    return 2;
-  }
-  return 0;
-}
-
 static int rt_make_workdir(char **out) {
   const char *base = temp_dir();
   static const char suffix[] = "lang-rt-XXXXXX";
@@ -1128,13 +1096,6 @@ static int rt_make_workdir(char **out) {
   }
   *out = tmpl;
   return 0;
-}
-
-static void rt_remove_workfile(const char *dir, const char *name) {
-  char path[LANG_RT_PATH_MAX];
-  if (rt_join_path(dir, name, path, sizeof(path)) == 0) {
-    (void)unlink(path);
-  }
 }
 
 /* Fixed-name adapter object sources.  Shared mode routes print/alloc/
@@ -1459,131 +1420,6 @@ static int rt_assemble_file(int arm64, const char *src, const char *obj,
   return saw_exec_error ? 2 : 1;
 }
 
-static int rt_collect_arm64_linkers(RtToolList *list) {
-  memset(list, 0, sizeof(*list));
-  const char *ld_env = getenv("LANG_RUNTIME_LD");
-  if (ld_env != NULL && ld_env[0] != '\0') {
-    char *p = rt_find_executable(ld_env);
-    if (p == NULL) {
-      fprintf(stderr, "lang: error: LANG_RUNTIME_LD='%s' is not executable\n",
-              ld_env);
-      return 0;
-    }
-    int kind = strstr(ld_env, "lld") != NULL
-                   ? 2
-                   : (rt_is_clang(p) ? 3 : (rt_is_gcc_driver(p) ? 4 : 1));
-    rt_tool_list_add(list, p, kind);
-    return 1;
-  }
-  static const struct {
-    const char *name;
-    int kind;
-  } defaults[] = {
-      {"aarch64-linux-gnu-ld", 1}, {"ld.lld", 2},   {"lld", 2},
-      {"aarch64-linux-gnu-gcc", 4}, {"aarch64-linux-gnu-g++", 4},
-      {"clang", 3},
-  };
-  for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
-    char *p = rt_find_executable(defaults[i].name);
-    if (p != NULL) {
-      rt_tool_list_add(list, p, defaults[i].kind);
-    }
-  }
-  return list->n > 0;
-}
-
-static int rt_link_arm64_external(const char *dir, const char *prog_obj,
-                                  const char *rt_obj, const char *wrap_obj,
-                                  const char *out_path) {
-  char out_tmp[LANG_RT_PATH_MAX];
-  char prog_path[LANG_RT_PATH_MAX];
-  char rt_path[LANG_RT_PATH_MAX];
-  char wrap_path[LANG_RT_PATH_MAX];
-  if (rt_join_path(dir, "linked.bin", out_tmp, sizeof(out_tmp)) != 0 ||
-      rt_join_path(dir, prog_obj, prog_path, sizeof(prog_path)) != 0 ||
-      rt_join_path(dir, rt_obj, rt_path, sizeof(rt_path)) != 0 ||
-      rt_join_path(dir, wrap_obj, wrap_path, sizeof(wrap_path)) != 0) {
-    fprintf(stderr, "lang: error: temporary path too long\n");
-    return 2;
-  }
-  RtToolList tools;
-  if (!rt_collect_arm64_linkers(&tools)) {
-    if (getenv("LANG_RUNTIME_LD") == NULL ||
-        getenv("LANG_RUNTIME_LD")[0] == '\0') {
-      fprintf(stderr,
-              "lang: error: no AArch64 linker available for shared-runtime "
-              "link (need aarch64-linux-gnu-ld, ld.lld, lld or a clang/gcc "
-              "cross driver; set LANG_RUNTIME_LD)\n");
-    }
-    return 1;
-  }
-  int saw_exec_error = 0;
-  for (size_t i = 0; i < tools.n; i++) {
-    const char *tool = tools.v[i].path;
-    int kind = tools.v[i].kind;
-    (void)unlink(out_tmp);
-    RtArgs a;
-    memset(&a, 0, sizeof(a));
-    rt_args_add(&a, tool);
-    if (kind == 1) {
-      rt_args_add(&a, "--build-id=none");
-      rt_args_add(&a, "-z");
-      rt_args_add(&a, "noexecstack");
-      rt_args_add(&a, "-e");
-      rt_args_add(&a, "_start");
-    } else if (kind == 2) {
-      rt_args_add(&a, "-m");
-      rt_args_add(&a, "aarch64linux");
-      rt_args_add(&a, "--build-id=none");
-      rt_args_add(&a, "-z");
-      rt_args_add(&a, "noexecstack");
-      rt_args_add(&a, "-e");
-      rt_args_add(&a, "_start");
-    } else {
-      if (kind == 3) {
-        rt_args_add(&a, "--target=aarch64-linux-gnu");
-      }
-      rt_args_add(&a, "-nostdlib");
-      rt_args_add(&a, "-ffreestanding");
-      rt_args_add(&a, "-static");
-      rt_args_add(&a, "-Wl,--build-id=none");
-      rt_args_add(&a, "-Wl,-z,noexecstack");
-      rt_args_add(&a, "-Wl,-e,_start");
-    }
-    rt_args_add(&a, "-o");
-    rt_args_add(&a, out_tmp);
-    rt_args_add(&a, prog_path);
-    rt_args_add(&a, rt_path);
-    rt_args_add(&a, wrap_path);
-    int rc = a.oom ? 2 : rt_run_tool(a.v);
-    rt_args_free(&a);
-    if (rc == 0 && rt_path_readable(out_tmp)) {
-      rt_tool_list_free(&tools);
-      char *data = NULL;
-      size_t len = 0;
-      if (read_whole_file(out_tmp, &data, &len) != 0) {
-        fprintf(stderr, "lang: error: cannot read AArch64 linker output: %s\n",
-                strerror(errno));
-        return 2;
-      }
-      int wrc = atomic_write_buffer(out_path, (const uint8_t *)data, len,
-                                    0755u, "executable");
-      free(data);
-      return wrc;
-    }
-    if (rc == 2) {
-      saw_exec_error = 1;
-    }
-  }
-  fprintf(stderr, "lang: error: AArch64 shared-runtime link failed (tried");
-  for (size_t i = 0; i < tools.n; i++) {
-    fprintf(stderr, " %s", tools.v[i].path);
-  }
-  fprintf(stderr, "; set LANG_RUNTIME_LD to override)\n");
-  rt_tool_list_free(&tools);
-  return saw_exec_error ? 2 : 1;
-}
-
 /* Emit a selected backend object with shared-runtime helper suppression and
  * link it with the target librt assembly object plus the fixed-name adapter
  * shim.  Returns 0/1/2 matching the build API convention. */
@@ -1632,15 +1468,12 @@ static int rt_emit_and_link_shared(const LangIrModule *mod,
   const char *rt_obj_name = arm64 ? "librt_arm64.o" : "librt_x64.o";
   const char *wrap_src_name = "librt_wrap.S";
   const char *wrap_obj_name = "librt_wrap.o";
-  const char *prog_obj_name = "prog.o";
   char rt_obj[LANG_RT_PATH_MAX];
   char wrap_src[LANG_RT_PATH_MAX];
   char wrap_obj[LANG_RT_PATH_MAX];
-  char prog_obj[LANG_RT_PATH_MAX];
   if (rt_join_path(workdir, rt_obj_name, rt_obj, sizeof(rt_obj)) != 0 ||
       rt_join_path(workdir, wrap_src_name, wrap_src, sizeof(wrap_src)) != 0 ||
-      rt_join_path(workdir, wrap_obj_name, wrap_obj, sizeof(wrap_obj)) != 0 ||
-      rt_join_path(workdir, prog_obj_name, prog_obj, sizeof(prog_obj)) != 0) {
+      rt_join_path(workdir, wrap_obj_name, wrap_obj, sizeof(wrap_obj)) != 0) {
     fprintf(stderr, "lang: error: temporary path too long\n");
     (void)rmdir(workdir);
     free(workdir);
@@ -1670,16 +1503,6 @@ static int rt_emit_and_link_shared(const LangIrModule *mod,
   arc = rt_assemble_file(arm64, wrap_src, wrap_obj, wrap_obj_name);
   if (arc != 0) {
     result = arc;
-    goto cleanup;
-  }
-  if (arm64) {
-    int pwc = rt_write_binary_file(prog_obj, prog, prog_len);
-    if (pwc != 0) {
-      result = pwc;
-      goto cleanup;
-    }
-    result = rt_link_arm64_external(workdir, prog_obj_name, rt_obj_name,
-                                    wrap_obj_name, out_path);
     goto cleanup;
   }
   char *rt_data = NULL;
@@ -1735,8 +1558,6 @@ cleanup:
   (void)unlink(rt_obj);
   (void)unlink(wrap_src);
   (void)unlink(wrap_obj);
-  (void)unlink(prog_obj);
-  rt_remove_workfile(workdir, "linked.bin");
   (void)rmdir(workdir);
   free(workdir);
   if (backend_kind == 1) {

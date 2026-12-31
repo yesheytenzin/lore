@@ -44,14 +44,13 @@ FFI ABI target and benchmark competitor.
   `__lang_rt_init` for BSS string descriptors). The runtime and adapter are
   assembled with deterministic fixed names: GNU `as`/`aarch64-linux-gnu-as`,
   `clang`'s integrated assembler, or a gcc/clang driver (first working tool
-  wins; `LANG_RUNTIME_AS` overrides and must be executable). x86-64 linking
-  uses the built-in ELF linker; AArch64 shared linking probes
-  `aarch64-linux-gnu-ld`, `ld.lld`, `lld`, `aarch64-linux-gnu-gcc` and
-  `clang --target=aarch64-linux-gnu` in order (`LANG_RUNTIME_LD` overrides).
-  The flag is rejected for `--emit` builds and invalid with `--runtime=inline`
-  for `--backend=llvm`; missing tools/sources fail cleanly with a diagnostic
-  naming the missing tool, `LANG_RUNTIME_AS`/`LANG_RUNTIME_LD`, or
-  `LANG_RUNTIME_SRC`;
+  wins; `LANG_RUNTIME_AS` overrides and must be executable). Both x86-64 and
+  AArch64 linking use the built-in ELF linker (the AArch64 static ET_EXEC
+  path), so no external `ld`/`ld.lld` or `aarch64-linux-gnu-ld` is required
+  and output is deterministic byte-for-byte. The flag is rejected for
+  `--emit` builds and invalid with `--runtime=inline` for `--backend=llvm`;
+  missing tools/sources fail cleanly with a diagnostic naming the missing
+  tool, `LANG_RUNTIME_AS`, or `LANG_RUNTIME_SRC`;
 - `-O0..-O3` (IR optimizer for `-O1+`; LLVM optimization level for the
   `llvm` backend). `--emit=ir` defaults to `-O1` when no `-O` flag is given;
   other emit/build modes default to `-O0`;
@@ -578,10 +577,12 @@ to a fixed-name object.
   is wired into `scripts/gate.sh`. The direct ARM64 backend defaults to its
   inline syscall helpers and selects this runtime with
   `lang build --backend=arm64 --runtime=shared` when an AArch64 assembler
-  and linker are available; the LLVM pipeline selects its target runtime
-  automatically. `tests/runtime/test_shared_runtime.py` covers the x86-64
-  and AArch64 shared-runtime build modes and skips AArch64 cleanly without
-  cross-tools/QEMU.
+  (`aarch64-linux-gnu-as` or `clang`) is available; linking needs only the
+  built-in AArch64 static ELF linker. The LLVM pipeline selects its target
+  runtime automatically. `tests/runtime/test_shared_runtime.py` covers the
+  x86-64 and AArch64 shared-runtime build modes (including a no-external-ld
+  AArch64 build) and skips AArch64 execution cleanly without an AArch64
+  assembler/QEMU.
 - `src/backend/arm64_direct.{h,c}` is the direct AArch64 backend
   (`direct_arm64_emit_asm/object/executable` and
   `direct_arm64_analyze_module`) used by `--backend=arm64`, with Linux
@@ -756,12 +757,14 @@ lowers functions reachable from `main`.
   `__lang_rt_str_concat` shim; memory-only string equality/ordering loops
   (`__lang_rt_str_eq`/`__lang_rt_str_cmp`) stay inline because the shared
   ABI has no matching symbols (ARM64 also keeps `__lang_rt_init` to populate
-  BSS descriptors). x86-64 shared builds assemble with GNU `as` or `clang`
-  (fallback on failure) plus the built-in linker; AArch64 shared builds probe
-  GNU/cross `as`, clang, and GNU/cross/clang linker drivers, and
-  `tests/runtime/test_shared_runtime.py` verifies object symbol references,
-  trap/assert parity, clang-only assembler fallback, and AArch64 execution
-  under QEMU (skipping cleanly when tools/QEMU are unavailable). Lang source
+  BSS descriptors). Both x86-64 and AArch64 shared builds assemble with GNU
+  `as`/`aarch64-linux-gnu-as` or `clang` (fallback on failure) and link with
+  the built-in ELF linker (the AArch64 static executable linker for AArch64),
+  requiring no external `ld`/`ld.lld`. `tests/runtime/test_shared_runtime.py`
+  verifies object symbol references, trap/assert parity, clang-only assembler
+  fallback, an AArch64 build with only `clang` in `PATH`, and AArch64
+  execution under QEMU (skipping cleanly when an assembler/QEMU is
+  unavailable). Lang source
   syntax for concurrency remains a frontend item (`#76`-`#81`).
 - Signed shift/overflow corner cases follow checked semantics where
   implemented; floating-point fast-math is never enabled.

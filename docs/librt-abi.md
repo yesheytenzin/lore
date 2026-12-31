@@ -833,7 +833,10 @@ qemu-aarch64-static ./prog
 Both assembly files include `.note.GNU-stack` (no executable stack).
 `librt_x64.S` accepts normal SysV callers and `librt_arm64.S` accepts
 AAPCS64 callers; generated machine code or LLVM IR (for the matching
-target) can call any symbol directly. `src/runtime/librt_llvm.ll` can be
+target) can call any symbol directly. `lang build --runtime=shared` links
+both runtime objects with the compiler's built-in ELF linker (including the
+AArch64 static ET_EXEC linker), so external cross linkers are only needed
+for manual links such as the snippets above. `src/runtime/librt_llvm.ll` can be
 verified with `llvm-as -o /dev/null src/runtime/librt_llvm.ll`.
 
 ## Self-test
@@ -1141,11 +1144,13 @@ supply the TSan runtime.
   shim is `__lang_rt_str_concat` (print/alloc/assert/bounds/trap/checked
   arithmetic/`str_len` call sites use `lang_rt_*` directly; the inline
   descriptor-pointer string ABI does not match the shared by-value `LangStr`
-  ABI, and the shared ABI has no string equality/ordering symbols).
+  ABI, and the shared ABI has no string equality/ordering symbols). Both
+  targets are linked by the built-in ELF linker (AArch64 through the built-in
+  static executable path, so no external `ld`/`ld.lld` is required).
   `tests/runtime/test_shared_runtime.py` covers object symbol references,
-  trap/assert parity, assembler fallback and execution for both x86-64
-  backends and AArch64 under QEMU; AArch64 toolchain/QEMU availability
-  controls whether it executes or skips cleanly.
+  trap/assert parity, assembler fallback, a no-external-ld AArch64 build and
+  execution for both x86-64 backends and AArch64 under QEMU; AArch64
+  assembler/QEMU availability controls whether it executes or skips cleanly.
 
 ## Remaining runtime work (follow-up checklist items)
 
