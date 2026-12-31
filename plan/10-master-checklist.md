@@ -18,7 +18,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [x] 7. `lang build` uses direct backend; no C generation, no cc dependency
 - [x] 8. CLI backend selection `direct|arm64|fast|llvm`; remove `--backend=c` / `--emit=c`
 - [x] 9. `--emit=ir|asm|obj|elf` only
-- [x] 10. TPDE-style/copy-and-patch fast dev backend (`--backend=fast`, 234 templates, deterministic ELF)
+- [x] 10. TPDE-style/copy-and-patch fast dev backend (`--backend=fast`, 249 templates, deterministic ELF/object/asm)
 - [x] 11. LLVM release backend: LLVM IR, LTO, PGO/AutoFDO, BOLT (deterministic pipeline + CLI flags; BOLT gracefully skipped if tool absent)
 - [x] 12. Linker integration (wild/mold or built-in static linker; relocs/PLT/GOT) (`lang link` CLI around built-in static linker)
 - [x] 13. Shared ABI-versioned `librt`: alloc, strings, traps/frames, atomics, threads, channels, tasks (ABI v5 x64/LLVM and AArch64 Linux assembly; LLVM links shared `librt_x64.S`; direct/ARM64/fast use equivalent self-contained helpers; refcounted handles + guarded thread stacks; ARM64 full 143-symbol parity tested under QEMU)

@@ -480,8 +480,9 @@ lowers functions reachable from `main`.
   cache/stats. Package-directory checking keeps per-file checking without
   cross-module name rewriting; use single-file `lang check`/`run`/`build` or
   the loader for cross-module linking and privacy enforcement.
-- No generics/monomorphization, traits, impls, views/references/pointers,
-  `test` declarations, or `for` over non-array/str iterables. `goto`/arbitrary
+- No generics/monomorphization, traits, impls, views/references/pointers, or
+  `for` over non-array/str iterables (in-language `test` declarations and
+  `lang test` are implemented). `goto`/arbitrary
   statement labels remain deferred (`spec/05-statements.md` §05.11).
 - True generic enum instantiation/monomorphization (`Option[T]`,
   `Result[T, E]` constructor and payload-type instantiation across IR/native
