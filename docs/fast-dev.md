@@ -717,9 +717,12 @@ indirection.
 
 Fast dev consults the shared conservative range-proof analysis
 (`lang_ir_range_proof_compute` in `src/ir/ssa.c`) per function and elides
-provably redundant array/string bounds checks, divide-by-zero checks, and
-signed overflow checks (including immediate/RAX-RDX operand paths). The
+provably redundant array/string bounds checks, divide-by-zero checks,
+signed overflow checks (including immediate/RAX-RDX operand paths), and
+assert/contract checks whose condition is proven true. Facts flow across the
+function CFG with interval joins (and widening for loop-carried values), so
+cross-block and loop-invariant facts are preserved. The
 `proof_checks_elided` stats counter reports removed checks; unknown values,
-control-flow joins, aliasing pointer writes, and allocation failures leave
+unconverged joins, aliasing pointer writes, and allocation failures leave
 checks emitted (fail-closed). Dynamic out-of-bounds and divide-by-zero traps
 retain their exact runtime diagnostics and parity with direct/VM.
