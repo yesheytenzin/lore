@@ -373,6 +373,27 @@ scaffold version and date.
 - Test-driver fixes (`9c05826`, `8dd3993`, `2e93f0a`) wire ssa.c/mono.c into
   harness builds; full gate green.
 
+### Traits, dynamic linking, shared-runtime callsites, and -Oz pass
+
+- Traits/impls (`502a3f3`): trait declarations with required/default methods,
+  supertraits and cycle checks, `impl Trait for Type` signature/extra/missing
+  checks, `(trait,type)` coherence, static method dispatch, generic bounds and
+  monomorphization rejection, VM/IR/native parity tests.
+- Dynamic executable profile (`746ea0d`): `lang link --dynamic`,
+  `--dynamic-linker PATH`, `--needed LIB`, `--crt PATH`; deterministic ET_EXEC
+  with `PT_INTERP`/`PT_DYNAMIC`, dynsym/dynstr/hash, eager PLT/GOT
+  `JUMP_SLOT`/`GLOB_DAT`, libc resolution, CRT objects and custom `.so` inputs;
+  dynamic-link test suite added to gate.
+- Shared runtime callsites (`329897e`): direct x64/ARM64/fast shared mode now
+  calls `lang_rt_*` directly for print/alloc/assert/string length/traps/checked
+  arithmetic/bounds/div-zero, removes duplicate inline definitions, improves
+  assembler/linker probing/fallback, and adds object-symbol/QEMU tests.
+- Cold layout/proof elision (`34e587b`): min-size hot/cold block layout and
+  branch inversion; optimizer constant-cast folding, strength identities, and
+  direct-backend proof elision for bounds/asserts/contracts/divisors with trap
+  receipts/stats and differential/trap parity tests.
+- Gate test-driver fixes (`9c05826`, `8dd3993`, `2e93f0a`) and full gate green.
+
 ### Linus-style backend/codegen review fixes
 
 - Source paths now attach to `LangIrModule` and flow into deterministic

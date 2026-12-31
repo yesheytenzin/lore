@@ -235,12 +235,14 @@ step "backend foundation suites"
 "$PYTHON" tests/backend/test_min_size.py
 "$PYTHON" tests/build/test_link_pipeline.py
 "$PYTHON" tests/build/test_shared_link.py
+"$PYTHON" tests/build/test_dynamic_link.py
 "$PYTHON" tests/backend/test_size_pass_link.py
 "$PYTHON" tests/build/test_llvm_pipeline.py
 "$PYTHON" tests/unit/test_llvm_emit.py
 "$PYTHON" tests/runtime/test_librt.py
 "$PYTHON" tests/runtime/test_tsan.py
 "$PYTHON" tests/runtime/test_librt_arm64.py
+"$PYTHON" tests/runtime/test_shared_runtime.py
 cc -std=c11 -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
   -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wcast-qual \
   -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wformat=2 -fno-common \
