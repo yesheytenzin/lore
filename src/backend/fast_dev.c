@@ -269,6 +269,7 @@ typedef enum FastPatchKind {
   X(MOV_R8_TO_RBP, PATCH_DISP32, 3, 0x4C, 0x89, 0x85, 0x00, 0x00, 0x00, 0x00) \
   X(MOV_R9_TO_RBP, PATCH_DISP32, 3, 0x4C, 0x89, 0x8D, 0x00, 0x00, 0x00, 0x00) \
   /* --- RIP-relative LEA --- */                                              \
+  X(LEA_RAX_RBP_DISP, PATCH_DISP32, 3, 0x48, 0x8D, 0x85, 0x00, 0x00, 0x00, 0x00) \
   X(LEA_RIP_RAX, PATCH_REL32, 3, 0x48, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00) \
   X(LEA_RIP_RCX, PATCH_REL32, 3, 0x48, 0x8D, 0x0D, 0x00, 0x00, 0x00, 0x00) \
   X(LEA_RIP_RDX, PATCH_REL32, 3, 0x48, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00) \
@@ -368,6 +369,7 @@ typedef enum FastPatchKind {
   X(MOV_RSI_DISP8_8_TO_R11, PATCH_NONE, 0, 0x4C, 0x8B, 0x5E, 0x08)             \
   X(MOV_RDI_MEM_TO_R8, PATCH_NONE, 0, 0x4C, 0x8B, 0x07)                       \
   X(MOV_RSI_MEM_TO_R9, PATCH_NONE, 0, 0x4C, 0x8B, 0x0E)                       \
+  X(MOV_R8_MEM_TO_RCX, PATCH_NONE, 0, 0x49, 0x8B, 0x08)                       \
   X(MOV_R8_MEM_TO_R9, PATCH_NONE, 0, 0x4D, 0x8B, 0x08)                        \
   X(MOV_R8_MEM_TO_RSI, PATCH_NONE, 0, 0x49, 0x8B, 0x30)                       \
   X(MOV_R8_DISP8_8_TO_RCX, PATCH_NONE, 0, 0x49, 0x8B, 0x48, 0x08)              \
@@ -1814,6 +1816,30 @@ static void instr_slot_rw(const LangIrModule *mod, const LangIrFunction *fn,
         live_set_range(writes, words, d - 1u, 1u);
       }
       break;
+    case LIR_LADDR_LOCAL:
+    case LIR_LADDR_GLOBAL:
+      live_set_range(writes, words, d, 1u);
+      break;
+    case LIR_LFIELD_ADDR:
+    case LIR_PTR_LOAD:
+    case LIR_VIEW_NEW:
+    case LIR_VIEW_GET:
+    case LIR_VIEW_TARGET:
+      live_set_range(reads, words, d - 1u, 1u);
+      live_set_range(writes, words, d - 1u, 1u);
+      break;
+    case LIR_LARRAY_ADDR:
+    case LIR_PTR_STORE:
+    case LIR_VIEW_SET:
+    case LIR_VIEW_INDEX_ADDR:
+    case LIR_VIEW_INDEX_GET:
+      live_set_range(reads, words, d - 2u, 2u);
+      live_set_range(writes, words, d - 2u, 1u);
+      break;
+    case LIR_VIEW_INDEX_SET:
+      live_set_range(reads, words, d - 3u, 3u);
+      live_set_range(writes, words, d - 3u, 1u);
+      break;
     case LIR_STRUCT_GET:
     case LIR_ENUM_TAG:
     case LIR_ENUM_PAYLOAD:
@@ -2271,6 +2297,87 @@ static int analyze_function(Fd *fd, const LangIrModule *mod,
         break;
       case LIR_BOX_FREE:
         if (tstate_pop(&cur, 1u) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_LADDR_LOCAL:
+        if (in->a >= fn->n_locals || tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_LADDR_GLOBAL:
+        if (in->a >= mod->n_globals || tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_LFIELD_ADDR:
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_STRUCT ||
+            in->a >= mod->types[in->type].n_fields ||
+            tstate_pop(&cur, 1u) != 0 ||
+            tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_LARRAY_ADDR:
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ARRAY ||
+            tstate_pop(&cur, 2u) != 0 ||
+            tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_PTR_LOAD:
+        if (tstate_pop(&cur, 1u) != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_PTR_STORE:
+        if (tstate_pop(&cur, 2u) != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_VIEW_NEW:
+        if (tstate_pop(&cur, 1u) != 0 ||
+            tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_VIEW_GET:
+        if (tstate_pop(&cur, 1u) != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_VIEW_SET:
+        if (tstate_pop(&cur, 2u) != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_VIEW_TARGET:
+        if (tstate_pop(&cur, 1u) != 0 ||
+            tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_VIEW_INDEX_ADDR:
+        if (tstate_pop(&cur, 2u) != 0 ||
+            tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_VIEW_INDEX_GET:
+        if (tstate_pop(&cur, 2u) != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_VIEW_INDEX_SET:
+        if (tstate_pop(&cur, 3u) != 0 ||
+            tstate_push(&cur, in->type) != 0) {
           rc = 1;
         }
         break;
@@ -2997,6 +3104,7 @@ static int instr_clobbers_pins(const LangIrInstr *in) {
     case LIR_BOX_SET:
     case LIR_BOX_FREE:
     case LIR_ENUM_NEW:
+    case LIR_VIEW_NEW:
     case LIR_CAST:
     case LIR_NEG:
       return 1;
@@ -6907,6 +7015,137 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           fd_emit_call(fd, "lang_rt_free");
         }
         break;
+      case LIR_LADDR_LOCAL:
+        preflush_canonical(&g, pos);
+        cache_drop(&g);
+        fd_disp(fd, TPL_LEA_RAX_RBP_DISP, fn_local_off(&g, in->a));
+        cache_set_result(&g, d);
+        break;
+      case LIR_LADDR_GLOBAL:
+        if (in->a >= mod->n_globals) {
+          fd_fail(fd, "global index out of range");
+          break;
+        }
+        preflush_canonical(&g, pos);
+        cache_drop(&g);
+        fd_emit_rip(fd, TPL_LEA_RIP_RAX, fd->global_off[in->a]);
+        cache_set_result(&g, d);
+        break;
+      case LIR_LFIELD_ADDR:
+        preflush_canonical(&g, pos);
+        cache_drop(&g);
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
+        fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+        if (in->a != 0u) {
+          fd_imm32(fd, TPL_ADD_RAX_IMM32, 8u * (uint32_t)in->a);
+        }
+        cache_set_result(&g, d - 1u);
+        break;
+      case LIR_LARRAY_ADDR: {
+        const LangIrType *t = &mod->types[in->type];
+        uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+        preflush_canonical(&g, pos);
+        cache_drop(&g);
+        fd_disp(fd, TPL_MOV_RBP_TO_RCX, fn_slot_off(&g, d - 2u));
+        fd_plain(fd, TPL_MOV_RCX_PTR_TO_RCX);
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
+        fd_imm64(fd, TPL_MOV_IMM64_RDX, len);
+        fd_plain(fd, TPL_CMP_RAX_RDX);
+        fd_emit_label(fd, TPL_JAE_REL32, fd->lbl_trap_r0001);
+        fd_imm8(fd, TPL_SHL_RAX_IMM8, 3u);
+        fd_plain(fd, TPL_ADD_RAX_RCX);
+        cache_set_result(&g, d - 2u);
+        break;
+      }
+      case LIR_PTR_LOAD:
+        preflush_canonical(&g, pos);
+        cache_drop(&g);
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
+        fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+        cache_set_result(&g, d - 1u);
+        break;
+      case LIR_PTR_STORE:
+        preflush_canonical(&g, pos);
+        cache_drop(&g);
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 2u));
+        fd_disp(fd, TPL_MOV_RBP_TO_RDX, fn_slot_off(&g, d - 1u));
+        fd_plain(fd, TPL_MOV_RDX_TO_RAX_MEM);
+        fd_plain(fd, TPL_MOV_RAX_RDX);
+        cache_set_result(&g, d - 2u);
+        break;
+      case LIR_VIEW_NEW:
+        preflush_canonical(&g, pos);
+        cache_drop(&g);
+        fd_imm64(fd, TPL_MOV_IMM64_RDI, 24u);
+        fd_emit_alloc_call(fd);
+        fd_plain(fd, TPL_MOV_R8_RAX);
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
+        fd_plain(fd, TPL_MOV_RAX_TO_R8_MEM);
+        fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)in->a);
+        fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, 8);
+        fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)in->b);
+        fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, 16);
+        fd_plain(fd, TPL_MOV_RAX_R8);
+        cache_set_result(&g, d - 1u);
+        break;
+      case LIR_VIEW_GET:
+        preflush_canonical(&g, pos);
+        cache_drop(&g);
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
+        fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+        fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+        cache_set_result(&g, d - 1u);
+        break;
+      case LIR_VIEW_SET:
+        preflush_canonical(&g, pos);
+        cache_drop(&g);
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 2u));
+        fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+        fd_plain(fd, TPL_MOV_RAX_RCX);
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
+        fd_plain(fd, TPL_MOV_RAX_TO_RCX_MEM);
+        cache_set_result(&g, d - 2u);
+        break;
+      case LIR_VIEW_TARGET:
+        preflush_canonical(&g, pos);
+        cache_drop(&g);
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
+        fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+        cache_set_result(&g, d - 1u);
+        break;
+      case LIR_VIEW_INDEX_ADDR:
+      case LIR_VIEW_INDEX_GET:
+      case LIR_VIEW_INDEX_SET: {
+        size_t hslot = d - 2u;
+        size_t islot = d - 1u;
+        if (in->op == LIR_VIEW_INDEX_SET) {
+          hslot = d - 3u;
+          islot = d - 2u;
+        }
+        preflush_canonical(&g, pos);
+        cache_drop(&g);
+        fd_disp(fd, TPL_MOV_RBP_TO_R8, fn_slot_off(&g, hslot));
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, islot));
+        fd_plain(fd, TPL_MOV_R8_DISP8_8_TO_RCX);
+        fd_plain(fd, TPL_CMP_RAX_RCX);
+        fd_emit_label(fd, TPL_JAE_REL32, fd->lbl_trap_r0001);
+        fd_plain(fd, TPL_MOV_R8_MEM_TO_RCX);
+        fd_plain(fd, TPL_MOV_RCX_PTR_TO_RCX);
+        fd_imm8(fd, TPL_SHL_RAX_IMM8, 3u);
+        fd_plain(fd, TPL_ADD_RAX_RCX);
+        if (in->op == LIR_VIEW_INDEX_ADDR) {
+          cache_set_result(&g, hslot);
+        } else if (in->op == LIR_VIEW_INDEX_GET) {
+          fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+          cache_set_result(&g, hslot);
+        } else {
+          fd_disp(fd, TPL_MOV_RBP_TO_RDX, fn_slot_off(&g, d - 1u));
+          fd_plain(fd, TPL_MOV_RDX_TO_RAX_MEM);
+          fd_plain(fd, TPL_MOV_RAX_RDX);
+          cache_set_result(&g, hslot);
+        }
+        break;
+      }
       case LIR_ENUM_NEW: {
         preflush_canonical(&g, pos);
         uint32_t variant = in->a;

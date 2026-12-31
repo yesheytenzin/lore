@@ -2719,6 +2719,151 @@ static int analyze_function(const LangIrModule *mod,
           type_ok = 0;
         }
         break;
+      case LIR_LADDR_LOCAL:
+        if (in->a >= fn->n_locals) {
+          analysis_issue(issues, fn, pos, "local index out of range");
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_I64) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_LADDR_GLOBAL:
+        if (in->a >= mod->n_globals) {
+          analysis_issue(issues, fn, pos, "global index out of range");
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_I64) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct x64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_LFIELD_ADDR:
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_STRUCT ||
+            in->a >= mod->types[in->type].n_fields) {
+          analysis_issue(issues, fn, pos, "invalid lfield.addr");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                       "lfield.addr") != 0 ||
+                   tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_LARRAY_ADDR: {
+        uint32_t idx_t = LANG_IR_NO_INDEX;
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ARRAY) {
+          analysis_issue(issues, fn, pos, "invalid larray.addr");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_any(fn, &cur, pos, issues, "larray.addr",
+                                    &idx_t) != 0 ||
+                   !lang_ir_type_is_integer(mod, idx_t) ||
+                   analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                       "larray.addr") != 0 ||
+                   tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      }
+      case LIR_PTR_LOAD:
+        if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "ptr.load") != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_PTR_STORE:
+        if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "ptr.store") != 0 ||
+            analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "ptr.store") != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_VIEW_NEW:
+        if (in->type >= mod->n_types || in->type == LIR_T_VOID) {
+          analysis_issue(issues, fn, pos, "invalid view.new type");
+          rc = 1;
+          type_ok = 0;
+        } else if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                       "view.new") != 0 ||
+                   tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_VIEW_GET:
+        if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "view.get") != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_VIEW_SET:
+        if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "view.set") != 0 ||
+            analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "view.set") != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_VIEW_TARGET:
+        if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "view.target") != 0 ||
+            tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_VIEW_INDEX_ADDR:
+      case LIR_VIEW_INDEX_GET:
+      case LIR_VIEW_INDEX_SET: {
+        uint32_t idx_t = LANG_IR_NO_INDEX;
+        int bad = 0;
+        if (in->op == LIR_VIEW_INDEX_SET &&
+            analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "view.index.set") != 0) {
+          bad = 1;
+        }
+        if (!bad && analysis_pop_any(fn, &cur, pos, issues,
+                                     "view.index", &idx_t) != 0) {
+          bad = 1;
+        }
+        if (!bad && !lang_ir_type_is_integer(mod, idx_t)) {
+          analysis_issue(issues, fn, pos, "view index must be an integer");
+          bad = 1;
+        }
+        if (!bad && analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos,
+                                        issues, "view.index") != 0) {
+          bad = 1;
+        }
+        uint32_t push_t =
+            in->op == LIR_VIEW_INDEX_ADDR ? LIR_T_I64 : in->type;
+        if (!bad && tstate_push(&cur, push_t) != 0) {
+          bad = 1;
+        }
+        if (bad) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      }
       case LIR_ENUM_NEW: {
         if (in->type >= mod->n_types ||
             mod->types[in->type].kind != LIR_T_ENUM ||
@@ -5661,6 +5806,107 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
           x_call_name(cg, "lang_rt_free");
         }
         break;
+      case LIR_LADDR_LOCAL:
+        x_lea(cg, RAX, RBP, fn_local_off(&g, in->a));
+        emit_store_slot(&g, d, RAX);
+        break;
+      case LIR_LADDR_GLOBAL:
+        if (in->a >= mod->n_globals) {
+          cg_fail(cg, "global index out of range");
+          break;
+        }
+        x_lea_rip(cg, RAX, cg->global_sym[in->a], 0);
+        emit_store_slot(&g, d, RAX);
+        break;
+      case LIR_LFIELD_ADDR:
+        emit_load_slot(&g, d - 1u, RAX);
+        x_mov_rm(cg, RAX, RAX, 0);
+        x_lea(cg, RAX, RAX, (int32_t)(8u * (size_t)in->a));
+        emit_store_slot(&g, d - 1u, RAX);
+        break;
+      case LIR_LARRAY_ADDR: {
+        const LangIrType *t = &mod->types[in->type];
+        uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+        emit_load_slot(&g, d - 2u, RCX);
+        x_mov_rm(cg, RCX, RCX, 0);
+        emit_load_slot(&g, d - 1u, RAX);
+        emit_bounds_check_imm(cg, len);
+        x_shift_imm(cg, SH_SHL, 1, RAX, 3u);
+        x_alu_rr(cg, ALU_ADD, 1, RAX, RCX);
+        emit_store_slot(&g, d - 2u, RAX);
+        break;
+      }
+      case LIR_PTR_LOAD:
+        emit_load_slot(&g, d - 1u, RAX);
+        x_mov_rm(cg, RAX, RAX, 0);
+        emit_store_slot(&g, d - 1u, RAX);
+        break;
+      case LIR_PTR_STORE:
+        emit_load_slot(&g, d - 2u, RAX);
+        emit_load_slot(&g, d - 1u, RDX);
+        x_mov_mr(cg, RAX, 0, RDX);
+        emit_store_slot(&g, d - 2u, RDX);
+        break;
+      case LIR_VIEW_NEW:
+        x_mov_imm64(cg, RDI, 24u);
+        x_emit_alloc_call(cg);
+        x_mov_rr(cg, R8, RAX);
+        emit_load_slot(&g, d - 1u, RCX);
+        x_mov_mr(cg, R8, 0, RCX);
+        x_mov_imm64(cg, RCX, (uint64_t)in->a);
+        x_mov_mr(cg, R8, 8, RCX);
+        x_mov_imm64(cg, RCX, (uint64_t)in->b);
+        x_mov_mr(cg, R8, 16, RCX);
+        emit_store_slot(&g, d - 1u, R8);
+        break;
+      case LIR_VIEW_GET:
+        emit_load_slot(&g, d - 1u, RAX);
+        x_mov_rm(cg, RAX, RAX, 0);
+        x_mov_rm(cg, RAX, RAX, 0);
+        emit_store_slot(&g, d - 1u, RAX);
+        break;
+      case LIR_VIEW_SET:
+        emit_load_slot(&g, d - 2u, RAX);
+        x_mov_rm(cg, RAX, RAX, 0);
+        emit_load_slot(&g, d - 1u, RDX);
+        x_mov_mr(cg, RAX, 0, RDX);
+        emit_store_slot(&g, d - 2u, RDX);
+        break;
+      case LIR_VIEW_TARGET:
+        emit_load_slot(&g, d - 1u, RAX);
+        x_mov_rm(cg, RAX, RAX, 0);
+        emit_store_slot(&g, d - 1u, RAX);
+        break;
+      case LIR_VIEW_INDEX_ADDR:
+      case LIR_VIEW_INDEX_GET:
+      case LIR_VIEW_INDEX_SET: {
+        size_t hslot = d - 3u;
+        size_t islot = d - 2u;
+        if (in->op != LIR_VIEW_INDEX_SET) {
+          hslot = d - 2u;
+          islot = d - 1u;
+        }
+        emit_load_slot(&g, islot, RAX);
+        emit_load_slot(&g, hslot, RCX);
+        x_mov_rm(cg, RDX, RCX, 8);
+        emit_bounds_check_rdx(cg);
+        emit_load_slot(&g, hslot, RCX);
+        x_mov_rm(cg, RCX, RCX, 0);
+        x_mov_rm(cg, RCX, RCX, 0);
+        x_shift_imm(cg, SH_SHL, 1, RAX, 3u);
+        x_alu_rr(cg, ALU_ADD, 1, RAX, RCX);
+        if (in->op == LIR_VIEW_INDEX_ADDR) {
+          emit_store_slot(&g, hslot, RAX);
+        } else if (in->op == LIR_VIEW_INDEX_GET) {
+          x_mov_rm(cg, RAX, RAX, 0);
+          emit_store_slot(&g, hslot, RAX);
+        } else {
+          emit_load_slot(&g, d - 1u, RDX);
+          x_mov_mr(cg, RAX, 0, RDX);
+          emit_store_slot(&g, hslot, RDX);
+        }
+        break;
+      }
       case LIR_ENUM_NEW: {
         uint32_t variant = in->a;
         uint32_t payload = in->b;
@@ -6342,7 +6588,8 @@ static SsaPlanResult ssa_plan_prepare(const LangIrModule *mod, size_t fi,
   for (size_t i = 0; i < fn->n_instrs; i++) {
     LangIrOp op = fn->instrs[i].op;
     if (op == LIR_BOX_NEW || op == LIR_BOX_GET || op == LIR_BOX_SET ||
-        op == LIR_BOX_FREE) {
+        op == LIR_BOX_FREE || op >= LIR_LADDR_LOCAL ||
+        op == LIR_VIEW_INDEX_SET) {
       return SSA_PLAN_UNSUPPORTED;
     }
   }

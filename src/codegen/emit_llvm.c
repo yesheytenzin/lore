@@ -442,6 +442,58 @@ static int analyze_function(const LangIrModule *m, const LangIrFunction *fn,
       case LIR_BOX_FREE:
         estate_pop(&cur, 1);
         break;
+      case LIR_LADDR_LOCAL:
+      case LIR_LADDR_GLOBAL:
+        if (estate_push(&cur, LIR_T_I64) != 0 ||
+            info_add_slot(info, cur.depth, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_LFIELD_ADDR:
+      case LIR_VIEW_NEW:
+      case LIR_VIEW_TARGET:
+      case LIR_LARRAY_ADDR:
+      case LIR_VIEW_INDEX_ADDR:
+        estate_pop(&cur, in->op == LIR_LFIELD_ADDR ||
+                               in->op == LIR_VIEW_NEW ||
+                               in->op == LIR_VIEW_TARGET
+                           ? 1
+                           : 2);
+        if (estate_push(&cur, LIR_T_I64) != 0 ||
+            info_add_slot(info, cur.depth, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_PTR_LOAD:
+      case LIR_VIEW_GET:
+        estate_pop(&cur, 1);
+        if (estate_push(&cur, in->type) != 0 ||
+            info_add_slot(info, cur.depth, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_PTR_STORE:
+      case LIR_VIEW_SET:
+        estate_pop(&cur, 2);
+        if (estate_push(&cur, in->type) != 0 ||
+            info_add_slot(info, cur.depth, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_VIEW_INDEX_GET:
+        estate_pop(&cur, 2);
+        if (estate_push(&cur, in->type) != 0 ||
+            info_add_slot(info, cur.depth, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_VIEW_INDEX_SET:
+        estate_pop(&cur, 3);
+        if (estate_push(&cur, in->type) != 0 ||
+            info_add_slot(info, cur.depth, in->type) != 0) {
+          rc = 1;
+        }
+        break;
       case LIR_CAST:
       case LIR_NEG:
       case LIR_NOT:
@@ -927,9 +979,21 @@ static int op_pops(const LangIrModule *m, const LangIrInstr *in) {
     case LIR_BOX_NEW:
     case LIR_BOX_GET:
     case LIR_BOX_FREE:
+    case LIR_LFIELD_ADDR:
+    case LIR_PTR_LOAD:
+    case LIR_VIEW_NEW:
+    case LIR_VIEW_GET:
+    case LIR_VIEW_TARGET:
       return 1;
     case LIR_BOX_SET:
+    case LIR_LARRAY_ADDR:
+    case LIR_PTR_STORE:
+    case LIR_VIEW_SET:
+    case LIR_VIEW_INDEX_ADDR:
+    case LIR_VIEW_INDEX_GET:
       return 2;
+    case LIR_VIEW_INDEX_SET:
+      return 3;
     case LIR_ENUM_NEW:
       return (int)in->b;
     case LIR_CALL:
@@ -964,6 +1028,19 @@ static int op_has_result(const LangIrInstr *in) {
     case LIR_BOX_NEW:
     case LIR_BOX_GET:
     case LIR_BOX_SET:
+    case LIR_LADDR_LOCAL:
+    case LIR_LADDR_GLOBAL:
+    case LIR_LFIELD_ADDR:
+    case LIR_LARRAY_ADDR:
+    case LIR_PTR_LOAD:
+    case LIR_PTR_STORE:
+    case LIR_VIEW_NEW:
+    case LIR_VIEW_GET:
+    case LIR_VIEW_SET:
+    case LIR_VIEW_TARGET:
+    case LIR_VIEW_INDEX_ADDR:
+    case LIR_VIEW_INDEX_GET:
+    case LIR_VIEW_INDEX_SET:
     case LIR_ENUM_NEW:
     case LIR_ENUM_TAG:
     case LIR_ENUM_PAYLOAD:
@@ -1026,6 +1103,13 @@ static uint32_t result_type(const LangIrModule *m, const LangIrInstr *in,
       return LIR_T_U32;
     case LIR_BOX_NEW:
     case LIR_BOX_SET:
+    case LIR_LADDR_LOCAL:
+    case LIR_LADDR_GLOBAL:
+    case LIR_LFIELD_ADDR:
+    case LIR_LARRAY_ADDR:
+    case LIR_VIEW_NEW:
+    case LIR_VIEW_TARGET:
+    case LIR_VIEW_INDEX_ADDR:
       return LIR_T_I64;
     case LIR_CALL_BUILTIN:
       return lang_ir_builtin_ret_type(in->a);
@@ -1774,6 +1858,229 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         new_temp(&E, raw, sizeof(raw));
         fprintf(out, "  %s = inttoptr i64 %s to ptr\n", raw, handle);
         fprintf(out, "  call void @lang_rt_free(ptr %s)\n", raw);
+        break;
+      }
+      case LIR_LADDR_LOCAL: {
+        char r[32];
+        new_temp(&E, r, sizeof(r));
+        fprintf(out, "  %s = ptrtoint ptr %%l%u to i64\n", r,
+                (unsigned)in->a);
+        emit_store_slot(&E, rdepth, LIR_T_I64, r);
+        break;
+      }
+      case LIR_LADDR_GLOBAL: {
+        char gname[160];
+        char r[32];
+        global_symbol_name(&m->globals[in->a], in->a, gname,
+                           sizeof(gname));
+        new_temp(&E, r, sizeof(r));
+        fprintf(out, "  %s = ptrtoint ptr @%s to i64\n", r, gname);
+        emit_store_slot(&E, rdepth, LIR_T_I64, r);
+        break;
+      }
+      case LIR_LFIELD_ADDR: {
+        char sty[128];
+        type_text(m, in->type, sty, sizeof(sty));
+        char pin[32];
+        emit_load_slot(&E, d, LIR_T_I64, pin, sizeof(pin));
+        char bp[32];
+        new_temp(&E, bp, sizeof(bp));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", bp, pin);
+        char fp[32];
+        new_temp(&E, fp, sizeof(fp));
+        fprintf(out, "  %s = getelementptr %s, ptr %s, i32 0, i32 %u\n",
+                fp, sty, bp, (unsigned)in->a);
+        char r[32];
+        new_temp(&E, r, sizeof(r));
+        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", r, fp);
+        emit_store_slot(&E, rdepth, LIR_T_I64, r);
+        break;
+      }
+      case LIR_LARRAY_ADDR: {
+        const LangIrType *t = &m->types[in->type];
+        char arrty[128];
+        type_text(m, in->type, arrty, sizeof(arrty));
+        char idx[32];
+        emit_index_i64(&E, d, top1, idx, sizeof(idx));
+        char pin[32];
+        emit_load_slot(&E, d - 1u, LIR_T_I64, pin, sizeof(pin));
+        long long alen = (long long)(t->len < 0 ? 0 : t->len);
+        fprintf(out, "  call void @lang_rt_bounds(i64 %s, i64 %lld)\n",
+                idx, alen);
+        char bp[32];
+        new_temp(&E, bp, sizeof(bp));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", bp, pin);
+        char gp[32];
+        new_temp(&E, gp, sizeof(gp));
+        fprintf(out,
+                "  %s = getelementptr %s, ptr %s, i32 0, i32 0, i64 %s\n",
+                gp, arrty, bp, idx);
+        char r[32];
+        new_temp(&E, r, sizeof(r));
+        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", r, gp);
+        emit_store_slot(&E, rdepth, LIR_T_I64, r);
+        break;
+      }
+      case LIR_PTR_LOAD: {
+        char vy[128];
+        type_text(m, in->type, vy, sizeof(vy));
+        char pin[32];
+        emit_load_slot(&E, d, LIR_T_I64, pin, sizeof(pin));
+        char pp[32];
+        new_temp(&E, pp, sizeof(pp));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", pp, pin);
+        char v[32];
+        new_temp(&E, v, sizeof(v));
+        fprintf(out, "  %s = load %s, ptr %s\n", v, vy, pp);
+        emit_store_slot(&E, rdepth, in->type, v);
+        break;
+      }
+      case LIR_PTR_STORE: {
+        char vy[128];
+        type_text(m, in->type, vy, sizeof(vy));
+        char val[32];
+        emit_load_slot(&E, d, in->type, val, sizeof(val));
+        char pin[32];
+        emit_load_slot(&E, d - 1u, LIR_T_I64, pin, sizeof(pin));
+        char pp[32];
+        new_temp(&E, pp, sizeof(pp));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", pp, pin);
+        fprintf(out, "  store %s %s, ptr %s\n", vy, val, pp);
+        emit_store_slot(&E, rdepth, in->type, val);
+        break;
+      }
+      case LIR_VIEW_NEW: {
+        char pin[32];
+        emit_load_slot(&E, d, LIR_T_I64, pin, sizeof(pin));
+        char raw[32];
+        new_temp(&E, raw, sizeof(raw));
+        fprintf(out, "  %s = call ptr @lang_rt_alloc(i64 24)\n", raw);
+        for (unsigned k = 0; k < 3u; k++) {
+          char ep[32];
+          new_temp(&E, ep, sizeof(ep));
+          fprintf(out, "  %s = getelementptr i64, ptr %s, i64 %u\n",
+                  ep, raw, k);
+          if (k == 0u) {
+            fprintf(out, "  store i64 %s, ptr %s\n", pin, ep);
+          } else {
+            fprintf(out, "  store i64 %llu, ptr %s\n",
+                    (unsigned long long)(k == 1u ? in->a : in->b), ep);
+          }
+        }
+        char h[32];
+        new_temp(&E, h, sizeof(h));
+        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", h, raw);
+        emit_store_slot(&E, rdepth, LIR_T_I64, h);
+        break;
+      }
+      case LIR_VIEW_GET: {
+        char vy[128];
+        type_text(m, in->type, vy, sizeof(vy));
+        char h[32];
+        emit_load_slot(&E, d, LIR_T_I64, h, sizeof(h));
+        char hp[32];
+        new_temp(&E, hp, sizeof(hp));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", hp, h);
+        char tp[32];
+        new_temp(&E, tp, sizeof(tp));
+        fprintf(out, "  %s = load i64, ptr %s\n", tp, hp);
+        char pp[32];
+        new_temp(&E, pp, sizeof(pp));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", pp, tp);
+        char v[32];
+        new_temp(&E, v, sizeof(v));
+        fprintf(out, "  %s = load %s, ptr %s\n", v, vy, pp);
+        emit_store_slot(&E, rdepth, in->type, v);
+        break;
+      }
+      case LIR_VIEW_SET: {
+        char vy[128];
+        type_text(m, in->type, vy, sizeof(vy));
+        char val[32];
+        emit_load_slot(&E, d, in->type, val, sizeof(val));
+        char h[32];
+        emit_load_slot(&E, d - 1u, LIR_T_I64, h, sizeof(h));
+        char hp[32];
+        new_temp(&E, hp, sizeof(hp));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", hp, h);
+        char tp[32];
+        new_temp(&E, tp, sizeof(tp));
+        fprintf(out, "  %s = load i64, ptr %s\n", tp, hp);
+        char pp[32];
+        new_temp(&E, pp, sizeof(pp));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", pp, tp);
+        fprintf(out, "  store %s %s, ptr %s\n", vy, val, pp);
+        emit_store_slot(&E, rdepth, in->type, val);
+        break;
+      }
+      case LIR_VIEW_TARGET: {
+        char h[32];
+        emit_load_slot(&E, d, LIR_T_I64, h, sizeof(h));
+        char hp[32];
+        new_temp(&E, hp, sizeof(hp));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", hp, h);
+        char tp[32];
+        new_temp(&E, tp, sizeof(tp));
+        fprintf(out, "  %s = load i64, ptr %s\n", tp, hp);
+        emit_store_slot(&E, rdepth, LIR_T_I64, tp);
+        break;
+      }
+      case LIR_VIEW_INDEX_ADDR:
+      case LIR_VIEW_INDEX_GET:
+      case LIR_VIEW_INDEX_SET: {
+        size_t hslot = d - 1u;
+        size_t islot = d;
+        if (in->op == LIR_VIEW_INDEX_SET) {
+          hslot = d - 2u;
+          islot = d - 1u;
+        }
+        char ety[128];
+        type_text(m, in->type, ety, sizeof(ety));
+        char h[32];
+        emit_load_slot(&E, hslot, LIR_T_I64, h, sizeof(h));
+        char hp[32];
+        new_temp(&E, hp, sizeof(hp));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", hp, h);
+        char tptr[32];
+        new_temp(&E, tptr, sizeof(tptr));
+        fprintf(out, "  %s = load i64, ptr %s\n", tptr, hp);
+        char lptr[32];
+        new_temp(&E, lptr, sizeof(lptr));
+        fprintf(out, "  %s = getelementptr i64, ptr %s, i64 1\n", lptr,
+                hp);
+        char len[32];
+        new_temp(&E, len, sizeof(len));
+        fprintf(out, "  %s = load i64, ptr %s\n", len, lptr);
+        char idx[32];
+        emit_index_i64(&E, islot, in->op == LIR_VIEW_INDEX_SET
+                                          ? top2
+                                          : top1,
+                       idx, sizeof(idx));
+        fprintf(out, "  call void @lang_rt_bounds(i64 %s, i64 %s)\n", idx,
+                len);
+        char bp[32];
+        new_temp(&E, bp, sizeof(bp));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", bp, tptr);
+        char ep[32];
+        new_temp(&E, ep, sizeof(ep));
+        fprintf(out, "  %s = getelementptr %s, ptr %s, i64 %s\n", ep, ety,
+                bp, idx);
+        if (in->op == LIR_VIEW_INDEX_ADDR) {
+          char r[32];
+          new_temp(&E, r, sizeof(r));
+          fprintf(out, "  %s = ptrtoint ptr %s to i64\n", r, ep);
+          emit_store_slot(&E, rdepth, LIR_T_I64, r);
+        } else if (in->op == LIR_VIEW_INDEX_GET) {
+          char v[32];
+          new_temp(&E, v, sizeof(v));
+          fprintf(out, "  %s = load %s, ptr %s\n", v, ety, ep);
+          emit_store_slot(&E, rdepth, in->type, v);
+        } else {
+          char val[32];
+          emit_load_slot(&E, d, in->type, val, sizeof(val));
+          fprintf(out, "  store %s %s, ptr %s\n", ety, val, ep);
+          emit_store_slot(&E, rdepth, in->type, val);
+        }
         break;
       }
       case LIR_ENUM_NEW: {

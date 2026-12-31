@@ -1939,6 +1939,137 @@ static int analyze_function(const LangIrModule *mod,
           type_ok = 0;
         }
         break;
+      case LIR_LADDR_LOCAL:
+        if (in->a >= fn->n_locals) {
+          analysis_issue(issues, fn, pos, "local index out of range");
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_LADDR_GLOBAL:
+        if (in->a >= mod->n_globals) {
+          analysis_issue(issues, fn, pos, "global index out of range");
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_LFIELD_ADDR:
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_STRUCT ||
+            in->a >= mod->types[in->type].n_fields ||
+            analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "lfield.addr") != 0 ||
+            tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_LARRAY_ADDR: {
+        uint32_t idx_t = LANG_IR_NO_INDEX;
+        if (in->type >= mod->n_types ||
+            mod->types[in->type].kind != LIR_T_ARRAY ||
+            analysis_pop_any(fn, &cur, pos, issues, "larray.addr",
+                             &idx_t) != 0 ||
+            !lang_ir_type_is_integer(mod, idx_t) ||
+            analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "larray.addr") != 0 ||
+            tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      }
+      case LIR_PTR_LOAD:
+        if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "ptr.load") != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_PTR_STORE:
+        if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "ptr.store") != 0 ||
+            analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "ptr.store") != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_VIEW_NEW:
+        if (in->type >= mod->n_types || in->type == LIR_T_VOID ||
+            analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "view.new") != 0 ||
+            tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_VIEW_GET:
+        if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "view.get") != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_VIEW_SET:
+        if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "view.set") != 0 ||
+            analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "view.set") != 0 ||
+            tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_VIEW_TARGET:
+        if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "view.target") != 0 ||
+            tstate_push(&cur, LIR_T_I64) != 0) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      case LIR_VIEW_INDEX_ADDR:
+      case LIR_VIEW_INDEX_GET:
+      case LIR_VIEW_INDEX_SET: {
+        uint32_t idx_t = LANG_IR_NO_INDEX;
+        int bad = 0;
+        if (in->op == LIR_VIEW_INDEX_SET &&
+            analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                "view.index.set") != 0) {
+          bad = 1;
+        }
+        if (!bad && analysis_pop_any(fn, &cur, pos, issues, "view.index",
+                                     &idx_t) != 0) {
+          bad = 1;
+        }
+        if (!bad && !lang_ir_type_is_integer(mod, idx_t)) {
+          bad = 1;
+        }
+        if (!bad && analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos,
+                                        issues, "view.index") != 0) {
+          bad = 1;
+        }
+        uint32_t push_t = in->op == LIR_VIEW_INDEX_ADDR ? LIR_T_I64
+                                                        : in->type;
+        if (!bad && tstate_push(&cur, push_t) != 0) {
+          bad = 1;
+        }
+        if (bad) {
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      }
       case LIR_ENUM_NEW: {
         if (in->type >= mod->n_types ||
             mod->types[in->type].kind != LIR_T_ENUM ||
@@ -3911,6 +4042,113 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
           e_bl_symbol(cg, "lang_rt_free");
         }
         break;
+      case LIR_LADDR_LOCAL:
+        emit_addr_off(cg, A64_X9, A64_SP,
+                      (int64_t)fn_local_off(&g, in->a));
+        emit_store_stack(&g, d, A64_X9);
+        break;
+      case LIR_LADDR_GLOBAL: {
+        if (in->a >= mod->n_globals) {
+          cg_fail(cg, "global index out of range");
+          break;
+        }
+        char nm[64];
+        (void)snprintf(nm, sizeof(nm), "lang_global_%u",
+                       (unsigned)in->a);
+        e_adrp_add_symbol(cg, A64_X9, nm);
+        emit_store_stack(&g, d, A64_X9);
+        break;
+      }
+      case LIR_LFIELD_ADDR:
+        emit_load_stack(&g, d - 1u, A64_X9);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_addr_off(cg, A64_X9, A64_X9,
+                      (int64_t)(8u * (size_t)in->a));
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      case LIR_LARRAY_ADDR: {
+        const LangIrType *t = &mod->types[in->type];
+        uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+        emit_load_stack(&g, d - 2u, A64_X9);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_load_stack(&g, d - 1u, A64_X10);
+        emit_bounds_imm(cg, A64_X10, len, cg->trap_r0001);
+        e_lsl_imm(cg, A64_X10, A64_X10, 3u);
+        e_add_reg(cg, A64_X9, A64_X9, A64_X10);
+        emit_store_stack(&g, d - 2u, A64_X9);
+        break;
+      }
+      case LIR_PTR_LOAD:
+        emit_load_stack(&g, d - 1u, A64_X9);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      case LIR_PTR_STORE:
+        emit_load_stack(&g, d - 2u, A64_X9);
+        emit_load_stack(&g, d - 1u, A64_X10);
+        TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+        emit_store_stack(&g, d - 2u, A64_X10);
+        break;
+      case LIR_VIEW_NEW:
+        e_mov_imm(cg, A64_X0, 24u);
+        emit_rt_alloc_call(cg);
+        e_mov_reg(cg, A64_X9, A64_X0);
+        emit_load_stack(&g, d - 1u, A64_X10);
+        TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+        e_mov_imm(cg, A64_X11, (uint64_t)in->a);
+        emit_st_off(cg, A64_X11, A64_X9, 8);
+        e_mov_imm(cg, A64_X11, (uint64_t)in->b);
+        emit_st_off(cg, A64_X11, A64_X9, 16);
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      case LIR_VIEW_GET:
+        emit_load_stack(&g, d - 1u, A64_X9);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      case LIR_VIEW_SET:
+        emit_load_stack(&g, d - 2u, A64_X9);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_load_stack(&g, d - 1u, A64_X10);
+        TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+        emit_store_stack(&g, d - 2u, A64_X10);
+        break;
+      case LIR_VIEW_TARGET:
+        emit_load_stack(&g, d - 1u, A64_X9);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        emit_store_stack(&g, d - 1u, A64_X9);
+        break;
+      case LIR_VIEW_INDEX_ADDR:
+      case LIR_VIEW_INDEX_GET:
+      case LIR_VIEW_INDEX_SET: {
+        size_t hslot = d - 3u;
+        size_t islot = d - 2u;
+        if (in->op != LIR_VIEW_INDEX_SET) {
+          hslot = d - 2u;
+          islot = d - 1u;
+        }
+        emit_load_stack(&g, hslot, A64_X9);
+        emit_load_stack(&g, islot, A64_X10);
+        emit_ld_off(cg, A64_X11, A64_X9, 8);
+        e_cmp_reg(cg, A64_X10, A64_X11);
+        emit_trap_if(cg, A64_COND_CS, cg->trap_r0001);
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+        e_lsl_imm(cg, A64_X10, A64_X10, 3u);
+        e_add_reg(cg, A64_X9, A64_X9, A64_X10);
+        if (in->op == LIR_VIEW_INDEX_ADDR) {
+          emit_store_stack(&g, hslot, A64_X9);
+        } else if (in->op == LIR_VIEW_INDEX_GET) {
+          TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+          emit_store_stack(&g, hslot, A64_X9);
+        } else {
+          emit_load_stack(&g, d - 1u, A64_X11);
+          TRY(cg, a64_str_imm(cg->code, A64_X11, A64_X9, 0u));
+          emit_store_stack(&g, hslot, A64_X11);
+        }
+        break;
+      }
       case LIR_ENUM_NEW: {
         uint32_t variant = in->a;
         uint32_t payload = in->b;

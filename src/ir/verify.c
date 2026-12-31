@@ -892,6 +892,131 @@ static int check_function_dataflow(VerifyCtx *c) {
           ok = -1;
         }
         break;
+      case LIR_LADDR_LOCAL:
+        if (in->a >= n_locals) {
+          v_issue(c, pos, "local index out of range");
+          ok = -1;
+        } else if (!v_push(c, &cur, LIR_T_I64, pos)) {
+          ok = -1;
+        }
+        break;
+      case LIR_LADDR_GLOBAL:
+        if (in->a >= m->n_globals) {
+          v_issue(c, pos, "global index out of range");
+          ok = -1;
+        } else if (!v_push(c, &cur, LIR_T_I64, pos)) {
+          ok = -1;
+        }
+        break;
+      case LIR_LFIELD_ADDR:
+        if (in->type == LANG_IR_NO_INDEX || in->type >= m->n_types ||
+            m->types[in->type].kind != LIR_T_STRUCT ||
+            in->a >= m->types[in->type].n_fields) {
+          v_issue(c, pos, "lfield.addr requires a valid struct field");
+          ok = -1;
+        } else if (!v_pop(c, &cur, LIR_T_I64, pos) ||
+                   !v_push(c, &cur, LIR_T_I64, pos)) {
+          ok = -1;
+        }
+        break;
+      case LIR_LARRAY_ADDR: {
+        uint32_t idx_t = 0;
+        if (in->type == LANG_IR_NO_INDEX || in->type >= m->n_types ||
+            m->types[in->type].kind != LIR_T_ARRAY) {
+          v_issue(c, pos, "larray.addr requires an array type");
+          ok = -1;
+          break;
+        }
+        if (!v_pop_any(c, &cur, pos, &idx_t)) {
+          ok = -1;
+          break;
+        }
+        if (!lang_ir_type_is_integer(m, idx_t)) {
+          v_issue(c, pos, "array index must be an integer");
+          ok = -1;
+          break;
+        }
+        if (!v_pop(c, &cur, LIR_T_I64, pos) ||
+            !v_push(c, &cur, LIR_T_I64, pos)) {
+          ok = -1;
+        }
+        break;
+      }
+      case LIR_PTR_LOAD:
+        if (!v_pop(c, &cur, LIR_T_I64, pos) ||
+            !v_push(c, &cur, in->type, pos)) {
+          ok = -1;
+        }
+        break;
+      case LIR_PTR_STORE:
+        if (!v_pop(c, &cur, in->type, pos) ||
+            !v_pop(c, &cur, LIR_T_I64, pos) ||
+            !v_push(c, &cur, in->type, pos)) {
+          ok = -1;
+        }
+        break;
+      case LIR_VIEW_NEW:
+        if (in->type == LANG_IR_NO_INDEX || in->type >= m->n_types ||
+            m->types[in->type].kind == LIR_T_VOID) {
+          v_issue(c, pos, "view.new requires a non-void pointee type");
+          ok = -1;
+        } else if (!v_pop(c, &cur, LIR_T_I64, pos) ||
+                   !v_push(c, &cur, LIR_T_I64, pos)) {
+          ok = -1;
+        }
+        break;
+      case LIR_VIEW_GET:
+      case LIR_VIEW_SET:
+        if (in->type == LANG_IR_NO_INDEX || in->type >= m->n_types) {
+          v_issue(c, pos, "view access requires a pointee type");
+          ok = -1;
+        } else if (in->op == LIR_VIEW_GET) {
+          if (!v_pop(c, &cur, LIR_T_I64, pos) ||
+              !v_push(c, &cur, in->type, pos)) {
+            ok = -1;
+          }
+        } else if (!v_pop(c, &cur, in->type, pos) ||
+                   !v_pop(c, &cur, LIR_T_I64, pos) ||
+                   !v_push(c, &cur, in->type, pos)) {
+          ok = -1;
+        }
+        break;
+      case LIR_VIEW_TARGET:
+        if (!v_pop(c, &cur, LIR_T_I64, pos) ||
+            !v_push(c, &cur, LIR_T_I64, pos)) {
+          ok = -1;
+        }
+        break;
+      case LIR_VIEW_INDEX_ADDR:
+      case LIR_VIEW_INDEX_GET:
+      case LIR_VIEW_INDEX_SET: {
+        uint32_t idx_t = 0;
+        if (in->op == LIR_VIEW_INDEX_SET) {
+          if (!v_pop(c, &cur, in->type, pos)) {
+            ok = -1;
+            break;
+          }
+        }
+        if (!v_pop_any(c, &cur, pos, &idx_t)) {
+          ok = -1;
+          break;
+        }
+        if (!lang_ir_type_is_integer(m, idx_t)) {
+          v_issue(c, pos, "view index must be an integer");
+          ok = -1;
+          break;
+        }
+        if (!v_pop(c, &cur, LIR_T_I64, pos)) {
+          ok = -1;
+          break;
+        }
+        uint32_t push_t = in->op == LIR_VIEW_INDEX_ADDR ? LIR_T_I64
+                                                        : in->type;
+        if (!v_push(c, &cur, push_t, pos)) {
+          ok = -1;
+        }
+        break;
+      }
       case LIR_STR_LEN:
         if (!v_pop(c, &cur, LIR_T_STR, pos) ||
             !v_push(c, &cur, LIR_T_U32, pos)) {

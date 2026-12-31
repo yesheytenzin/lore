@@ -160,6 +160,21 @@ typedef enum LangIrOp {
   LIR_BOX_GET,     /* type = element type; pop Box handle, push element */
   LIR_BOX_SET,     /* type = element type; pop Box handle + element, push Box */
   LIR_BOX_FREE,    /* pop Box handle; frees the cell, pushes nothing */
+  /* Borrowed-view / lvalue addressing operations.  View values are opaque
+   * non-null heap descriptors [target_ptr, len, mut] represented as I64. */
+  LIR_LADDR_LOCAL,   /* a = local index; pushes I64 address of local slot */
+  LIR_LADDR_GLOBAL,  /* a = global index; pushes I64 address of global */
+  LIR_LFIELD_ADDR,   /* type = struct, a = field; ptr -> ptr to field */
+  LIR_LARRAY_ADDR,   /* type = array; [ptr, idx] -> ptr to element */
+  LIR_PTR_LOAD,      /* type = value; [ptr] -> value */
+  LIR_PTR_STORE,     /* type = value; [ptr, value] -> value */
+  LIR_VIEW_NEW,      /* type = pointee, a = len, b = mut; [ptr] -> handle */
+  LIR_VIEW_GET,      /* type = pointee; [handle] -> value */
+  LIR_VIEW_SET,      /* type = pointee; [handle, value] -> value */
+  LIR_VIEW_TARGET,   /* type = pointee; [handle] -> target I64 ptr */
+  LIR_VIEW_INDEX_ADDR, /* type = elem; [handle, idx] -> ptr */
+  LIR_VIEW_INDEX_GET,  /* type = elem; [handle, idx] -> value */
+  LIR_VIEW_INDEX_SET,  /* type = elem; [handle, idx, value] -> value */
   LIR_OP_COUNT
 } LangIrOp;
 

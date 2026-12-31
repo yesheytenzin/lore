@@ -3818,6 +3818,19 @@ static int run_cleanup_rounds(LangIrModule *mod, LangIrIssueList *issues,
   return 0;
 }
 
+static int module_has_view_ops(const LangIrModule *mod) {
+  for (size_t f = 0; mod != NULL && f < mod->n_funcs; f++) {
+    const LangIrFunction *fn = &mod->funcs[f];
+    for (size_t i = 0; i < fn->n_instrs; i++) {
+      LangIrOp op = fn->instrs[i].op;
+      if (op >= LIR_LADDR_LOCAL && op <= LIR_VIEW_INDEX_SET) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
 int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
                                   LangIrIssueList *issues,
                                   LangIrOptimizeStats *stats) {
@@ -3826,6 +3839,16 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
   }
   if (issues == NULL) {
     return 1;
+  }
+  if (module_has_view_ops(mod)) {
+    /* Address-taken locals and view handles are kept conservative until the
+     * optimizer models aliasing through view descriptors. */
+    if (stats != NULL) {
+      size_t n = count_module_instrs(mod);
+      stats->instrs_before = n;
+      stats->instrs_after = n;
+    }
+    return 0;
   }
   if (opt_level <= 0) {
     if (stats != NULL) {

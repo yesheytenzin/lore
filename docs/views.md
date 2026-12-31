@@ -46,13 +46,18 @@ view i32 e = &arr[1];        // element reference
   through views, view parameters/returns, and slice indexing with bounds
   checks. Invalid/dangling handles report `E0305`; mutation through a read
   view reports `E0302` at runtime as a second line of defense.
-- IR/native: view types are currently rejected with `E0200`
-  (`view types are not supported by the native backend`) by direct x86-64,
-  fast-dev, ARM64, and LLVM pipelines. Lowering non-null reference/slice
-  handles (pointer + length, lvalue addresses) on native backends remains
-  future work.
+- IR/native: borrowed views and slice views lower through opaque non-null
+  runtime descriptors (`[target, len, mut]` handles) on direct x86-64,
+  fast-dev, ARM64, and LLVM. Lvalue addressing, field/index paths, view
+  parameters/returns and mutable slice element writes are supported; slice
+  indexing performs the same `R0001` bounds trap as VM execution. Sema and
+  ownership continue to enforce compile-time `E0302`/`E0305` rejection.
+  Runtime dangling-handle validation and the read-only runtime defense are
+  not replicated natively because ownership rejects those programs earlier.
 - `ptr[T]` raw pointers, nullable pointers, pointer arithmetic, and `unsafe`
   gating remain deferred.
+- Native optimizer passes skip modules containing view/address operations
+  for now (conservative aliasing).
 
 ## Tests
 

@@ -1549,6 +1549,32 @@ static const char *op_name(LangIrOp op) {
       return "box.set";
     case LIR_BOX_FREE:
       return "box.free";
+    case LIR_LADDR_LOCAL:
+      return "laddr.local";
+    case LIR_LADDR_GLOBAL:
+      return "laddr.global";
+    case LIR_LFIELD_ADDR:
+      return "lfield.addr";
+    case LIR_LARRAY_ADDR:
+      return "larray.addr";
+    case LIR_PTR_LOAD:
+      return "ptr.load";
+    case LIR_PTR_STORE:
+      return "ptr.store";
+    case LIR_VIEW_NEW:
+      return "view.new";
+    case LIR_VIEW_GET:
+      return "view.get";
+    case LIR_VIEW_SET:
+      return "view.set";
+    case LIR_VIEW_TARGET:
+      return "view.target";
+    case LIR_VIEW_INDEX_ADDR:
+      return "view.index.addr";
+    case LIR_VIEW_INDEX_GET:
+      return "view.index.get";
+    case LIR_VIEW_INDEX_SET:
+      return "view.index.set";
     default:
       return "?";
   }
@@ -1702,6 +1728,15 @@ int lang_ir_emit_text(const LangIrModule *mod, FILE *out) {
           break;
         case LIR_ENUM_PAYLOAD:
           fprintf(out, " variant=%u payload=%u", (unsigned)in->a,
+                  (unsigned)in->b);
+          break;
+        case LIR_LADDR_LOCAL:
+        case LIR_LADDR_GLOBAL:
+        case LIR_LFIELD_ADDR:
+          fprintf(out, " %u", (unsigned)in->a);
+          break;
+        case LIR_VIEW_NEW:
+          fprintf(out, " len=%u mut=%u", (unsigned)in->a,
                   (unsigned)in->b);
           break;
         default:
@@ -2183,8 +2218,9 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
     return 1;
   }
   if (t->is_view) {
-    mod_issue(L, "E0200", "view types are not supported by the native backend");
-    return 1;
+    /* Borrowed views/slices are opaque non-null runtime handles. */
+    *out = LIR_T_I64;
+    return 0;
   }
   switch (t->kind) {
     case LANG_TYPE_VOID:
@@ -5074,6 +5110,223 @@ static int collect_assign_path(FnLower *F, const LangExpr *e,
   return 1;
 }
 
+
+/* Lower the underlying (non-view) IR type of a Lang view type. */
+static int lower_view_underlying_ir(FnLower *F, const LangType *view_t,
+                                    uint32_t *out) {
+  if (view_t == NULL || !view_t->is_view) {
+    fn_issue(F, SIZE_MAX, "E0000", "expected view type in lowering");
+    return 1;
+  }
+  LangType copy = *view_t;
+  copy.is_view = 0;
+  copy.view_mut = 0;
+  return lower_type(F->L, &copy, out);
+}
+
+static int lvalue_uses_view(const LangExpr *e) {
+  if (e == NULL) {
+    return 0;
+  }
+  if (e->kind == LANG_EXPR_UNARY && e->as.unary.op == LANG_UN_DEREF) {
+    const LangType *ot = e->as.unary.operand != NULL
+                             ? e->as.unary.operand->type
+                             : NULL;
+    if (ot != NULL && ot->is_view) {
+      return 1;
+    }
+    return lvalue_uses_view(e->as.unary.operand);
+  }
+  if (e->kind == LANG_EXPR_FIELD) {
+    return lvalue_uses_view(e->as.field.base);
+  }
+  if (e->kind == LANG_EXPR_INDEX) {
+    if (e->as.index.base != NULL && e->as.index.base->type != NULL &&
+        e->as.index.base->type->is_view) {
+      return 1;
+    }
+    return lvalue_uses_view(e->as.index.base);
+  }
+  if (e->kind == LANG_EXPR_UNARY &&
+      (e->as.unary.op == LANG_UN_MUT || e->as.unary.op == LANG_UN_MOVE)) {
+    return lvalue_uses_view(e->as.unary.operand);
+  }
+  return 0;
+}
+
+/* Push the I64 storage address of lvalue `e` according to the native value
+ * layout (x64/arm64 holes store handles, LLVM backends translate their own
+ * aggregate layouts through the same IR ops). */
+static int lower_lvalue_addr(FnLower *F, const LangExpr *e) {
+  if (e == NULL || F->failed) {
+    return 1;
+  }
+  if (e->kind == LANG_EXPR_IDENT) {
+    uint32_t slot = 0;
+    uint32_t gidx = 0;
+    if (fn_find_local(F, e->as.ident.name, &slot)) {
+      size_t idx = fn_emit(F, LIR_LADDR_LOCAL, LIR_T_I64, e->span);
+      if (idx == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[idx].a = slot;
+      return 0;
+    }
+    if (fn_find_global(F->L, e->as.ident.name, &gidx)) {
+      size_t idx = fn_emit(F, LIR_LADDR_GLOBAL, LIR_T_I64, e->span);
+      if (idx == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[idx].a = gidx;
+      return 0;
+    }
+    fn_issue(F, SIZE_MAX, "E0100", "unresolved name '%s'",
+             e->as.ident.name);
+    return 1;
+  }
+  if (e->kind == LANG_EXPR_UNARY &&
+      (e->as.unary.op == LANG_UN_MUT || e->as.unary.op == LANG_UN_MOVE)) {
+    return lower_lvalue_addr(F, e->as.unary.operand);
+  }
+  if (e->kind == LANG_EXPR_UNARY && e->as.unary.op == LANG_UN_DEREF) {
+    const LangType *ot = e->as.unary.operand != NULL
+                             ? e->as.unary.operand->type
+                             : NULL;
+    if (ot == NULL || !ot->is_view) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "dereference lvalue requires a view in the native backend");
+      return 1;
+    }
+    uint32_t ut = 0;
+    if (ot->kind == LANG_TYPE_ARRAY && ot->array_len < 0) {
+      ut = LIR_T_I64;
+    } else if (lower_view_underlying_ir(F, ot, &ut) != 0) {
+      return 1;
+    }
+    if (lower_expr(F, e->as.unary.operand) != 0) {
+      return 1;
+    }
+    return fn_emit(F, LIR_VIEW_TARGET, ut, e->span) == SIZE_MAX ? 1 : 0;
+  }
+  if (e->kind == LANG_EXPR_FIELD) {
+    const LangExpr *base = e->as.field.base;
+    const LangType *bt = base != NULL ? base->type : NULL;
+    if (bt == NULL || bt->kind != LANG_TYPE_NAMED) {
+      fn_issue(F, SIZE_MAX, "E0200", "field address on non-struct value");
+      return 1;
+    }
+    LangType stcopy = *bt;
+    stcopy.is_view = 0;
+    stcopy.view_mut = 0;
+    uint32_t stype = 0;
+    if (lower_type(F->L, &stcopy, &stype) != 0) {
+      return 1;
+    }
+    if (stype >= F->L->irm->n_types ||
+        F->L->irm->types[stype].kind != LIR_T_STRUCT) {
+      fn_issue(F, SIZE_MAX, "E0200", "field address on non-struct value");
+      return 1;
+    }
+    int fi = ir_field_index(F->L->irm, stype, e->as.field.field);
+    if (fi < 0) {
+      fn_issue(F, SIZE_MAX, "E0100", "struct has no field '%s'",
+               e->as.field.field);
+      return 1;
+    }
+    if (bt->is_view) {
+      /* `view_struct.field`: obtain the target storage of the view. */
+      uint32_t ut = 0;
+      if (lower_view_underlying_ir(F, bt, &ut) != 0) {
+        return 1;
+      }
+      if (lower_expr(F, base) != 0) {
+        return 1;
+      }
+      if (fn_emit(F, LIR_VIEW_TARGET, ut, base->span) == SIZE_MAX) {
+        return 1;
+      }
+    } else if (lower_lvalue_addr(F, base) != 0) {
+      return 1;
+    }
+    size_t idx = fn_emit(F, LIR_LFIELD_ADDR, stype, e->span);
+    if (idx == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[idx].a = (uint32_t)fi;
+    return 0;
+  }
+  if (e->kind == LANG_EXPR_INDEX) {
+    const LangExpr *base = e->as.index.base;
+    const LangType *bt = base != NULL ? base->type : NULL;
+    if (bt == NULL || bt->kind != LANG_TYPE_ARRAY) {
+      fn_issue(F, SIZE_MAX, "E0200", "index address on non-array value");
+      return 1;
+    }
+    uint32_t elem = 0;
+    if (lower_type(F->L, bt->elem, &elem) != 0) {
+      return 1;
+    }
+    if (bt->is_view) {
+      if (lower_expr(F, base) != 0 ||
+          lower_expr(F, e->as.index.index) != 0) {
+        return 1;
+      }
+      return fn_emit(F, LIR_VIEW_INDEX_ADDR, elem, e->span) == SIZE_MAX
+                 ? 1
+                 : 0;
+    }
+    uint32_t atype = 0;
+    if (lower_type(F->L, bt, &atype) != 0) {
+      return 1;
+    }
+    if (lower_lvalue_addr(F, base) != 0 ||
+        lower_expr(F, e->as.index.index) != 0) {
+      return 1;
+    }
+    return fn_emit(F, LIR_LARRAY_ADDR, atype, e->span) == SIZE_MAX ? 1 : 0;
+  }
+  fn_issue(F, SIZE_MAX, "E0200",
+           "expression is not an addressable lvalue");
+  return 1;
+}
+
+/* Lower `&place` / `&mut place` into a freshly allocated view descriptor. */
+static int lower_view_new(FnLower *F, const LangExpr *e) {
+  const LangExpr *operand = e->as.unary.operand;
+  const LangType *ot = operand != NULL ? operand->type : NULL;
+  if (ot == NULL) {
+    fn_issue(F, SIZE_MAX, "E0200", "missing address operand type");
+    return 1;
+  }
+  uint32_t mut = e->as.unary.op == LANG_UN_ADDR_MUT ? 1u : 0u;
+  if (ot->is_view) {
+    /* Reborrowing an existing view aliases the same handle. */
+    return lower_expr(F, operand);
+  }
+  uint32_t vt = 0;
+  uint32_t len = 0;
+  if (ot->kind == LANG_TYPE_ARRAY) {
+    if (lower_type(F->L, ot, &vt) != 0) {
+      return 1;
+    }
+    len = ot->array_len >= 0 ? (uint32_t)ot->array_len : 0u;
+  } else {
+    if (lower_view_underlying_ir(F, e->type, &vt) != 0) {
+      return 1;
+    }
+  }
+  if (lower_lvalue_addr(F, operand) != 0) {
+    return 1;
+  }
+  size_t idx = fn_emit(F, LIR_VIEW_NEW, vt, e->span);
+  if (idx == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[idx].a = len;
+  F->fn->instrs[idx].b = mut;
+  return 0;
+}
+
 /* Push the value of the lvalue rooted at `root` after applying the first
  * `count` segments (all index operands are read from saved temp slots). */
 static int lower_path_load_prefix(FnLower *F, const char *root,
@@ -5198,6 +5451,9 @@ static int collect_box_assign_path(FnLower *F, const LangExpr *target,
     AssignSeg sg;
     memset(&sg, 0, sizeof(sg));
     if (cur->kind == LANG_EXPR_FIELD) {
+      if (base != NULL && base->type != NULL && base->type->is_view) {
+        return 0;
+      }
       uint32_t stype = 0;
       if (lower_expr_type(F, base, &stype) != 0) {
         return -1;
@@ -5224,6 +5480,9 @@ static int collect_box_assign_path(FnLower *F, const LangExpr *target,
       sg.value_type = ftype;
       sg.field_index = (uint32_t)fi;
     } else {
+      if (base != NULL && base->type != NULL && base->type->is_view) {
+        return 0;
+      }
       uint32_t atype = 0;
       if (lower_expr_type(F, base, &atype) != 0) {
         return -1;
@@ -5258,10 +5517,7 @@ static int collect_box_assign_path(FnLower *F, const LangExpr *target,
   const LangExpr *box = cur->as.unary.operand;
   const LangType *bt = box != NULL ? box->type : NULL;
   if (bt == NULL || !lang_type_is_box(bt, NULL)) {
-    fn_issue(F, SIZE_MAX, "E0200",
-             "nested assignment through a view is not supported by the "
-             "native backend");
-    return -1;
+    return 0;
   }
   uint32_t elem_ir = 0;
   if (lower_type(F->L, bt->generic_args[0], &elem_ir) != 0) {
@@ -5525,6 +5781,37 @@ static int lower_assign(FnLower *F, const LangExpr *e) {
       return 1;
     }
     F->fn->instrs[lres].a = tmp_result;
+    return 0;
+  }
+  if (lvalue_uses_view(target)) {
+    uint32_t target_type = 0;
+    if (lower_expr_type(F, target, &target_type) != 0) {
+      return 1;
+    }
+    uint32_t tmp_result = 0;
+    if (fn_add_local(F, "$vassign_result", target_type, &tmp_result) != 0) {
+      return 1;
+    }
+    /* Evaluate the RHS first, matching the VM's assignment order. */
+    if (lower_expr(F, value) != 0) {
+      return 1;
+    }
+    size_t str = fn_emit(F, LIR_STORE_LOCAL, target_type, value->span);
+    if (str == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[str].a = tmp_result;
+    if (lower_lvalue_addr(F, target) != 0) {
+      return 1;
+    }
+    size_t ld = fn_emit(F, LIR_LOAD_LOCAL, target_type, target->span);
+    if (ld == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[ld].a = tmp_result;
+    if (fn_emit(F, LIR_PTR_STORE, target_type, e->span) == SIZE_MAX) {
+      return 1;
+    }
     return 0;
   }
   const char *root = NULL;
@@ -6296,14 +6583,24 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
           }
           return fn_emit(F, LIR_BOX_GET, et, e->span) == SIZE_MAX ? 1 : 0;
         }
+        if (ot != NULL && ot->is_view) {
+          uint32_t et = 0;
+          if (ot->kind == LANG_TYPE_ARRAY && ot->array_len < 0) {
+            et = LIR_T_I64;
+          } else if (lower_view_underlying_ir(F, ot, &et) != 0) {
+            return 1;
+          }
+          if (lower_expr(F, e->as.unary.operand) != 0) {
+            return 1;
+          }
+          return fn_emit(F, LIR_VIEW_GET, et, e->span) == SIZE_MAX ? 1 : 0;
+        }
         fn_issue(F, SIZE_MAX, "E0200",
-                 "only Box[T] dereference is supported by the native backend");
+                 "dereference requires a view or Box handler operand");
         return 1;
       }
       if (op == LANG_UN_ADDR || op == LANG_UN_ADDR_MUT) {
-        fn_issue(F, SIZE_MAX, "E0200",
-                 "references/views are not supported by the native backend");
-        return 1;
+        return lower_view_new(F, e);
       }
       if (op == LANG_UN_MUT || op == LANG_UN_MOVE) {
         return lower_expr(F, e->as.unary.operand);
@@ -6465,6 +6762,19 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
                  "backend");
         return 1;
       }
+      if (e->as.index.base->type->is_view) {
+        uint32_t elem = 0;
+        if (lower_type(F->L, e->as.index.base->type->elem, &elem) != 0) {
+          return 1;
+        }
+        if (lower_expr(F, e->as.index.base) != 0 ||
+            lower_expr(F, e->as.index.index) != 0) {
+          return 1;
+        }
+        return fn_emit(F, LIR_VIEW_INDEX_GET, elem, e->span) == SIZE_MAX
+                   ? 1
+                   : 0;
+      }
       if (lower_expr(F, e->as.index.base) != 0) {
         return 1;
       }
@@ -6475,8 +6785,15 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
                                                                       : 0;
     }
     case LANG_EXPR_FIELD: {
+      const LangType *bt = e->as.field.base != NULL
+                               ? e->as.field.base->type
+                               : NULL;
       uint32_t stype = 0;
-      if (lower_expr_type(F, e->as.field.base, &stype) != 0) {
+      if (bt != NULL && bt->is_view) {
+        if (lower_view_underlying_ir(F, bt, &stype) != 0) {
+          return 1;
+        }
+      } else if (lower_expr_type(F, e->as.field.base, &stype) != 0) {
         return 1;
       }
       if (stype >= F->L->irm->n_types ||
@@ -6492,6 +6809,12 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
       }
       if (lower_expr(F, e->as.field.base) != 0) {
         return 1;
+      }
+      if (bt != NULL && bt->is_view) {
+        if (fn_emit(F, LIR_VIEW_GET, stype, e->as.field.base->span) ==
+            SIZE_MAX) {
+          return 1;
+        }
       }
       size_t idx = fn_emit(F, LIR_STRUCT_GET, stype, e->span);
       if (idx != SIZE_MAX) {
