@@ -266,6 +266,27 @@ scaffold version and date.
   runtime precondition (`R0004`), and non-`lang` extern/FFI calls outside
   `unchecked` rejected; remaining raw-pointer/unchecked-impl items documented.
 
+### Backend optimization and completeness pass
+
+- Fast backend (`d9dfbee`): per-instruction slot liveness and deferred
+  accumulator dead-store elimination, RAX+RDX straight-line value/constant
+  cache, consuming loads, fused compare-branch / load-op-store / local-copy /
+  immediate-memory / ALU templates, constant division/modulo fast paths, and
+  deterministic benchmark receipts (`fast_dev_bench.py` and 11-fixture parity
+  tests).
+- IR optimizer (`0418535`): CFG liveness dead local-store cleanup, dead-block
+  and jump threading, constant branch folding, algebraic identity cleanup, and
+  safe `-O2`/`-O3` loop-invariant pure-expression hoisting with stats/tests.
+- DWARF/unwind (`e9bb7c2`): base types, typed return/parameters/locals with
+  `DW_OP_fbreg` locations, function-body lexical blocks, exact declaration
+  lines, and executable `.eh_frame_hdr` binary-search tables for direct x64 and
+  ARM64; validated with readelf/dwarfdump/llvm-unwind.
+- Runtime (`eb104e4`): per-worker FIFO queues with round-robin submission and
+  peer work stealing (preserving single-worker FIFO), test-and-test-and-set
+  spinlocks with pause/yield, 2 ms cancellation poll slices, and compatible
+  65536-slot handle tables with slot-hint search; x64 + ARM64 parity and
+  repeat stress verified.
+
 ### Linus-style backend/codegen review fixes
 
 - Source paths now attach to `LangIrModule` and flow into deterministic

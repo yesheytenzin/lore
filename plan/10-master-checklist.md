@@ -98,7 +98,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 
 - [ ] 76. `chan[T]`, `mutex[T]`, `atomic[T]` types/runtime
 - [ ] 77. `spawn`, `scope`, structured tasks, timers, cancellation
-- [~] 78. Lock-free bounded channels, futex waits, work-stealing M:N runtime (bounded futex M:N worker-pool tasks, channels, timers delivered in ABI v5; work-stealing scheduling remains)
+- [~] 78. Lock-free bounded channels, futex waits, work-stealing M:N runtime (futex M:N per-worker-queue work-stealing scheduler, bounded/try/timed channels, timers, pooled stacks, 65536-slot handle hinting in ABI v5; channel internals still use the runtime spinlock rather than a strictly lock-free queue)
 - [ ] 79. `Send`/`Share` checks and race-freedom enforcement
 - [~] 80. TSan concurrency suite in CI/gate (pthread/TSan ABI v5 protocol harness wired into gate with skip-when-unavailable; raw assembly not instrumented)
 - [ ] 81. `sync/tasks` stdlib
