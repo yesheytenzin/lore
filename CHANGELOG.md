@@ -74,6 +74,19 @@ scaffold version and date.
   register round trip through the operand cache. Reported by the new
   `local_register_moves_elided` counter.
 
+- Fast x86-64 constant rematerialisation and precise extern fallback:
+  operand-stack constants live across a call or fused template are kept as
+  compile-time rematerialisation records (`rematerialized_constants` /
+  `rematerialized_reads`) and re-materialised with an immediate move at each
+  use instead of being moved into a callee-saved register or spilled to a
+  frame slot, which frees callee-saved registers and shrinks code (constants
+  live across a call lose the `movabs` + prologue-save pair). Unresolved
+  `extern "C"` symbols in freestanding executables now fail with a precise
+  diagnostic that names the symbol and the supported workaround (emit
+  `--emit=obj --backend=fast` and link with `lang link`). Covered by new
+  cases in `tests/backend/test_fast_dev.py`; `docs/fast-dev.md` documents
+  both.
+
 - Standard library slice 2 (no compiler/backend changes): extended
   `stdlib/encoding.lore` with raw `byte_to_str`, `hex_decode`,
   `base64_{encode,decode,is_valid}` and URL percent

@@ -79,6 +79,11 @@ typedef struct FastDevStats {
   size_t callee_register_preserves; /* live values moved into callee-saved regs
                                        across a call instead of a frame spill */
   size_t callee_register_spills; /* RBX/R12/R13 cache values stored to slots */
+  size_t rematerialized_constants; /* constant operand values kept as a
+                                      rematerialisation record instead of a
+                                      callee-saved move or frame spill */
+  size_t rematerialized_reads; /* operand reads materialised from a
+                                  rematerialisation record instead of a slot load */
   size_t slot_stores;        /* canonical frame-slot stores emitted */
   size_t slot_loads;         /* canonical operand-slot loads emitted */
   size_t slot_stores_elided; /* deferred stores dropped by liveness DSE */

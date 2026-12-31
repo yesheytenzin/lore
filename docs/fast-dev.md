@@ -688,6 +688,39 @@ The allocation fault-injection sweep is a test-build feature: add
 commands. Normal compiler builds do not define the hook or use allocator
 indirection.
 
+## Constant rematerialisation
+
+Operand-stack constants that are still live when a call or a fused template
+preserves lower slots are kept as *rematerialisation records* rather than
+being moved into a callee-saved register (`RBX`/`R12`/`R13`) or stored to a
+frame slot.  The record maps the operand slot to its compile-time value and
+the emitter re-materialises it with an immediate move (`movabs`/`mov imm32`)
+at each use, so no register is tied up across the call and no `movabs` plus
+prologue save is emitted at the boundary.  The records follow the same
+liveness/flush discipline as the virtual constant cache:
+
+- they are created only at straight-line preservation points
+  (`cache_prepare_call` and fused-template `cache_preserve_below_to_cs`) for
+  slots that are live below the boundary and whose cached value is a known
+  constant (deferred accumulator constant or virtual constant);
+- every use is served from the record (`force_rax_slot`, `emit_load_slot`,
+  `emit_load_binop_operands`) and consumes it; non-constant values and
+  remat-capacity overflow fall back to the existing callee-saved move;
+- any write to the slot or a lower slot, a control-flow boundary
+  (`cache_flush`/`cache_flush_below` store live records, `cache_drop` drops
+  them) and the function epilogue discard the records, so the canonical slot
+  ABI is preserved and stale slots are never read.
+
+`rematerialized_constants` counts records created (callee-saved moves or
+spills avoided) and `rematerialized_reads` counts uses materialised from a
+record instead of a slot load.  On a fixture with constants live across
+calls (`40 + bump(2)`, `bump(3) + 100`, `7 + bump(3) + bump(4)`) the two
+counters are balanced, slot store/load traffic stays at zero, and template
+copies, code bytes and `callee_register_preserves` all drop (460 -> 458
+copies, 2404 -> 2398 code bytes, 3 -> 1 callee-saved preserves on that
+fixture).  Constants held in a *pinned local* (rather than on the operand
+stack) are not rematerialised; the local keeps its register home.
+
 ## Limitations / next steps
 
 - **CLI emit targets:** `lang build --backend=fast` supports executables and
@@ -727,7 +760,11 @@ indirection.
   or `lang link --shared` into static PIE / ET_DYN outputs. No ARM64
   counterpart. External `C` functions are supported as relocations in
   objects/asm (and resolved by PIE/shared links when linked against another
-  object), but remain unresolved errors in freestanding executables.
+  object), but cannot be resolved in freestanding executables: there is no
+  dynamic loader/CRT, so executable emission fails with a precise diagnostic
+  naming the symbol and the supported workaround (`lang build --emit=obj
+  --backend=fast` / `fast_dev_emit_object()` followed by `lang link` against
+  a definition object, or the shared-runtime build).
   Concurrency (`chan`/spawn/mutex/atomic/Box) uses the shared runtime on fast
   x86-64 via the same adapter shims as direct; `fn.addr` lowers to a
   RIP-relative code-symbol load and process exit uses `exit_group(231)` so
@@ -739,13 +776,16 @@ indirection.
   callee-saved + two caller-saved colors, deterministic Chaitin-Briggs
   simplify/select, spill priority by loop-weighted hotness, copy coalescing
   for non-interfering candidates, clobber spill/reload fallback).  Local
-  coloring has no live-range splitting, SSA phi/join operand coloring or
-  rematerialisation; each colored local keeps a single stable home across all blocks, so joins/phi edges and early returns
-  need no parallel-copy resolution.  Operand-stack values live across
-  control-flow joins are still canonicalised into frame slots at
-  labels/branches, and globals remain canonical memory words, so extending
-  graph coloring/SSA splitting to operand values and globals is the next
-  step for further reducing memory traffic.
+  coloring has no live-range splitting or SSA phi/join operand coloring; each
+  colored local keeps a single stable home across all blocks, so joins/phi
+  edges and early returns need no parallel-copy resolution.  Operand-stack
+  values live across control-flow joins are still canonicalised into frame
+  slots at labels/branches, and globals remain canonical memory words, so
+  extending graph coloring/SSA splitting to operand values and globals is the
+  next step for further reducing memory traffic.  Operand-stack *constants*
+  live across calls/fused templates are rematerialised instead of occupying a
+  callee-saved register or frame slot (see "Constant rematerialisation"
+  below); pinned local constants are not yet rematerialised.
 - **Heap model:** bump allocator via `mmap`; no free/GC/RC, and aggregate
   updates copy entire arrays/structs (matches direct backend value
   semantics but is `O(n)` per update). Large copy loops are emitted inline.
@@ -757,8 +797,9 @@ indirection.
   exercising emitted binaries, known-byte checks and disassembly during
   development; upstream should keep a stub-level golden/asm cross-check when
   new templates are added.
-- **Expected platform gaps:** extern `C` calls are rejected as unresolved
-  functions in executables; generators,
+- **Expected platform gaps:** extern `C` calls are rejected in freestanding
+  executables with a named-symbol diagnostic (objects/asm still carry the
+  undefined symbol relocation, resolvable with `lang link`); generators,
   traits/monomorphization, closures, variadics, or stdlib full corpus parity
   beyond the fixtures above (frontend-lowered `defer`/labeled loops are
   covered by the parity fixtures).

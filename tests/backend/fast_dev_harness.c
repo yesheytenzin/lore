@@ -273,6 +273,9 @@ static int print_stats(LangIrModule *irm, const char *path, int compact) {
          res.stats.callee_register_preserves);
   printf("callee_register_spills=%zu\n",
          res.stats.callee_register_spills);
+  printf("rematerialized_constants=%zu\n",
+         res.stats.rematerialized_constants);
+  printf("rematerialized_reads=%zu\n", res.stats.rematerialized_reads);
   printf("slot_stores=%zu\n", res.stats.slot_stores);
   printf("slot_loads=%zu\n", res.stats.slot_loads);
   printf("slot_stores_elided=%zu\n", res.stats.slot_stores_elided);

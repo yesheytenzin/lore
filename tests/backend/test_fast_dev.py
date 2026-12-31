@@ -968,6 +968,43 @@ fn main() -> i32 {
             fail(f"coalesced copy was not elided: {gckv}")
         print("parity: local_graph_coloring: OK")
 
+        # Constant rematerialisation: operand-stack constants live across a
+        # call are recomputed from their immediate at every use instead of
+        # occupying a callee-saved register or a frame slot, preserving
+        # fast/direct execution parity and deterministic stats.
+        remat_src = tmp / "remat.lore"
+        write_lore(remat_src, """extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_nl();
+fn bump(x: i32) -> i32 { return x + 1; }
+fn main() -> i32 {
+  print_i32(40 + bump(2));
+  print_nl();
+  print_i32(bump(3) + 100);
+  print_nl();
+  print_i32(7 + bump(3) + bump(4));
+  print_nl();
+  return 0;
+}
+""")
+        compare_case(harness, remat_src, tmp, "remat", "43\n104\n16\n", 0,
+                     None, env=env)
+        rmstats = run([harness, "stats", remat_src], env=env)
+        if rmstats.returncode != 0:
+            fail(f"remat stats failed: {rmstats.stderr}")
+        rmstats2 = run([harness, "stats", remat_src], env=env)
+        if rmstats2.stdout != rmstats.stdout:
+            fail("remat stats not deterministic")
+        rmkv = parse_kv(rmstats.stdout)
+        if int(rmkv["rematerialized_constants"]) <= 0 or \
+           int(rmkv["rematerialized_reads"]) <= 0:
+            fail(f"constant rematerialisation did not trigger: {rmkv}")
+        if int(rmkv["rematerialized_reads"]) != \
+           int(rmkv["rematerialized_constants"]):
+            fail(f"remat records/reads unbalanced: {rmkv}")
+        if int(rmkv["slot_stores"]) != 0 or int(rmkv["slot_loads"]) != 0:
+            fail(f"rematerialised constants still hit the frame: {rmkv}")
+        print("parity: constant_rematerialization: OK")
+
         # Compact (no-section-table) fast executables: the section header
         # table, symbol/string tables and all DWARF/unwind metadata are
         # omitted, .rodata is folded into the R+X text segment and an
@@ -1178,6 +1215,8 @@ fn main() -> i32 {
                          "callee_register_writes", "callee_register_reads",
                          "callee_register_preserves",
                          "callee_register_spills",
+                         "rematerialized_constants",
+                         "rematerialized_reads",
                          "slot_stores", "slot_loads", "slot_stores_elided",
                          "entry_vaddr", "code_offset", "rodata_offset",
                          "data_offset"):
@@ -1805,6 +1844,19 @@ fn main() -> i32 {
   return 0;
 }
 """)
+        # Freestanding executables have no dynamic loader/CRT, so extern "C"
+        # symbols stay unresolved; the failure must name the symbol and point
+        # at the supported object emission + `lang link` workaround.
+        ext_bad_exe = tmp / "extern_fn.fast"
+        bad_exe = run([harness, "emit-fast", ext_src, ext_bad_exe], env=env)
+        if bad_exe.returncode == 0:
+            fail("extern emit-fast executable unexpectedly succeeded")
+        if "helper" not in bad_exe.stderr or \
+           "lang link" not in bad_exe.stderr or \
+           "extern \"C\"" not in bad_exe.stderr:
+            fail(f"extern executable diagnostic not precise: "
+                 f"{bad_exe.stderr!r}")
+        print("fast executable extern fallback diagnostic: OK")
         ext_obj = tmp / "extern_fn.fast.o"
         res = run([harness, "emit-fast-obj", ext_src, ext_obj], env=env)
         if res.returncode != 0:
@@ -1975,7 +2027,9 @@ fn main() -> i32 {
                               "callee_register_writes",
                               "callee_register_reads",
                               "callee_register_preserves",
-                              "callee_register_spills"):
+                              "callee_register_spills",
+                              "rematerialized_constants",
+                              "rematerialized_reads"):
                 if extra_key not in bkv:
                     fail(f"benchmark {name}: missing stats field {extra_key}")
             slots = bkv["slot_stores"] + bkv["slot_loads"]

@@ -2832,7 +2832,64 @@ typedef struct EmitCtx {
   const unsigned char *live_row;
   size_t live_words;
   size_t live_max_depth;
+  /* Constant rematerialisation table for operand slots.  remat_valid[s]
+   * records that slot s currently holds the compile-time constant
+   * remat_val[s], whose canonical frame slot was deliberately NOT written:
+   * the value is re-materialised with an immediate move at every use
+   * instead of occupying a callee-saved register or a frame slot.  Entries
+   * are created only at straight-line call/fused-stub preservation points
+   * and follow the same flush/invalidate discipline as vconst (flushed
+   * before control-flow boundaries and fused templates, dropped on any
+   * write to the slot or a lower slot). */
+  size_t remat_cap;
+  unsigned char *remat_valid;
+  uint64_t *remat_val;
 } EmitCtx;
+
+/* Look up a rematerialisation record for operand slot `slot`. */
+static int remat_lookup(const EmitCtx *g, size_t slot, uint64_t *out) {
+  if (g->remat_valid == NULL || slot >= g->remat_cap ||
+      g->remat_valid[slot] == 0u) {
+    return 0;
+  }
+  if (out != NULL) {
+    *out = g->remat_val[slot];
+  }
+  return 1;
+}
+
+/* Record slot -> constant as rematerialisable.  Returns 1 when recorded. */
+static int remat_set(EmitCtx *g, size_t slot, uint64_t value) {
+  if (g->remat_valid == NULL || slot >= g->remat_cap) {
+    return 0;
+  }
+  if (g->remat_valid[slot] != 0u && g->remat_val[slot] == value) {
+    return 1;
+  }
+  g->remat_valid[slot] = 1u;
+  g->remat_val[slot] = value;
+  g->fd->stats.rematerialized_constants++;
+  return 1;
+}
+
+/* Forget every rematerialisation record for slots >= `slot`. */
+static void remat_clear_from(EmitCtx *g, size_t slot) {
+  if (g->remat_valid == NULL) {
+    return;
+  }
+  for (size_t s = slot; s < g->remat_cap; s++) {
+    g->remat_valid[s] = 0u;
+  }
+}
+
+static void remat_clear_all(EmitCtx *g) {
+  if (g->remat_valid == NULL) {
+    return;
+  }
+  for (size_t s = 0; s < g->remat_cap; s++) {
+    g->remat_valid[s] = 0u;
+  }
+}
 
 static unsigned fd_proof_bits(const EmitCtx *g, const LangIrInstr *in) {
   if (g == NULL || g->proof.flags == NULL || g->fn == NULL ||
@@ -3419,6 +3476,7 @@ static void cache_drop_caller_keep_cs(EmitCtx *g, size_t base) {
       g->cs_valid[i] = 0;
     }
   }
+  remat_clear_from(g, base);
 }
 
 static void cache_preserve_below_to_cs(EmitCtx *g, size_t boundary,
@@ -3477,6 +3535,18 @@ static void cache_preserve_below_to_cs(EmitCtx *g, size_t boundary,
       } else {
         g->vconst_valid = 0;
       }
+      continue;
+    }
+    /* A known constant below the boundary is rematerialised at its uses
+     * instead of occupying a callee-saved register across the stub. */
+    if (pass == 0 && g->rax_valid && g->rax_const_valid &&
+        remat_set(g, slot, g->rax_const)) {
+      g->rax_valid = 0;
+      g->rax_const_valid = 0;
+      continue;
+    }
+    if (pass == 4 && g->vconst_valid && remat_set(g, slot, g->vconst)) {
+      g->vconst_valid = 0;
       continue;
     }
     int existed = 0;
@@ -3704,6 +3774,19 @@ static void cache_flush(EmitCtx *g) {
     }
     g->vconst_valid = 0;
   }
+  if (g->remat_valid != NULL) {
+    for (size_t s = 0; s < g->remat_cap; s++) {
+      if (g->remat_valid[s] == 0u) {
+        continue;
+      }
+      if (slot_must_store(g, s)) {
+        emit_const_store_slot(g, s, g->remat_val[s]);
+      } else {
+        g->fd->stats.slot_stores_elided++;
+      }
+      g->remat_valid[s] = 0u;
+    }
+  }
 }
 
 /* Drop all cached metadata without emitting stores (values dead/consumed). */
@@ -3717,10 +3800,12 @@ static void cache_drop(EmitCtx *g) {
   for (size_t i = 0; i < FD_CS_REGS; i++) {
     g->cs_valid[i] = 0;
   }
+  remat_clear_all(g);
 }
 
 /* Consume a single slot's cached value without storing it to the frame. */
 static void cache_discard_slot(EmitCtx *g, size_t slot) {
+  remat_clear_from(g, slot);
   if (g->vconst_valid && g->vconst_slot == slot) {
     g->vconst_valid = 0;
   }
@@ -3803,7 +3888,9 @@ static void cache_prepare_call(EmitCtx *g, size_t base) {
   }
   if (g->rax_valid) {
     if (g->rax_slot < base && slot_must_store(g, g->rax_slot)) {
-      if (cs_find_slot(g, g->rax_slot) >= 0) {
+      if (g->rax_const_valid && remat_set(g, g->rax_slot, g->rax_const)) {
+        /* Rematerialised at its uses instead of a callee-saved move. */
+      } else if (cs_find_slot(g, g->rax_slot) >= 0) {
         g->fd->stats.callee_register_preserves++;
       } else {
         int idx = cache_place_in_cs(g, g->rax_slot);
@@ -3823,7 +3910,9 @@ static void cache_prepare_call(EmitCtx *g, size_t base) {
   if (g->vconst_valid) {
     if (g->vconst_slot < base) {
       if (slot_must_store(g, g->vconst_slot)) {
-        if (cs_find_slot(g, g->vconst_slot) >= 0) {
+        if (remat_set(g, g->vconst_slot, g->vconst)) {
+          /* Rematerialised at its uses instead of a callee-saved move. */
+        } else if (cs_find_slot(g, g->vconst_slot) >= 0) {
           g->fd->stats.callee_register_preserves++;
         } else {
           int idx = cache_place_in_cs(g, g->vconst_slot);
@@ -3858,6 +3947,7 @@ static void cache_set_result(EmitCtx *g, size_t slot) {
       g->cs_valid[i] = 0;
     }
   }
+  remat_clear_from(g, slot);
   g->rax_valid = 1;
   g->rax_slot = slot;
   g->rax_const_valid = 0;
@@ -3893,6 +3983,7 @@ static void set_vconst(EmitCtx *g, size_t slot, uint64_t value) {
     g->r9_valid = 0;
   }
   cache_drop_cs_slot(g, slot);
+  remat_clear_from(g, slot);
   g->vconst_valid = 1;
   g->vconst_slot = slot;
   g->vconst = value;
@@ -3964,6 +4055,21 @@ static void force_rax_slot(EmitCtx *g, size_t slot) {
       return;
     }
   }
+  {
+    uint64_t rv = 0;
+    if (remat_lookup(g, slot, &rv)) {
+      g->remat_valid[slot] = 0u;
+      make_rax_free(g);
+      emit_imm_rax(g, rv);
+      g->rax_valid = 1;
+      g->rax_slot = slot;
+      g->rax_const_valid = 1;
+      g->rax_const = rv;
+      g->fd->stats.accumulator_reads++;
+      g->fd->stats.rematerialized_reads++;
+      return;
+    }
+  }
   make_rax_free(g);
   fd_disp(g->fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(g, slot));
   g->fd->stats.slot_loads++;
@@ -3988,6 +4094,8 @@ static void emit_load_slot(EmitCtx *g, size_t slot, FastTpl tpl) {
   int was_r8 = g->r8_valid && g->r8_slot == slot;
   int was_r9 = g->r9_valid && g->r9_slot == slot;
   int was_cs = cs_find_slot(g, slot);
+  uint64_t remat_v = 0;
+  int was_remat = remat_lookup(g, slot, &remat_v);
   if (tpl == TPL_MOV_RBP_TO_RDX && !was_rdx) {
     evict_rdx(g); /* destination RDX clobbers any unrelated cached value */
   }
@@ -4031,6 +4139,12 @@ static void emit_load_slot(EmitCtx *g, size_t slot, FastTpl tpl) {
       g->cs_valid[was_cs] = 0;
       g->fd->stats.accumulator_reads++;
       g->fd->stats.callee_register_reads++;
+    } else if (was_remat) {
+      g->remat_valid[slot] = 0u;
+      make_rax_free(g);
+      emit_imm_rax(g, remat_v);
+      g->fd->stats.accumulator_reads++;
+      g->fd->stats.rematerialized_reads++;
     } else {
       make_rax_free(g);
       fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(g, slot));
@@ -4129,6 +4243,19 @@ static void emit_load_slot(EmitCtx *g, size_t slot, FastTpl tpl) {
     g->cs_valid[was_cs] = 0;
     return;
   }
+  if (was_remat) {
+    FastTpl imm_tpl = imm_to_dest(tpl);
+    g->remat_valid[slot] = 0u;
+    if (imm_tpl != TPL_COUNT) {
+      fd_imm64(fd, imm_tpl, remat_v);
+    } else {
+      fd_disp(fd, tpl, fn_slot_off(g, slot));
+      g->fd->stats.slot_loads++;
+    }
+    g->fd->stats.accumulator_reads++;
+    g->fd->stats.rematerialized_reads++;
+    return;
+  }
   fd_disp(fd, tpl, fn_slot_off(g, slot));
   g->fd->stats.slot_loads++;
 }
@@ -4186,6 +4313,17 @@ static void emit_load_binop_operands(EmitCtx *g, size_t lhs_slot,
       g->cs_valid[ci] = 0;
       g->fd->stats.accumulator_reads++;
       g->fd->stats.callee_register_reads++;
+      return;
+    }
+  }
+  {
+    uint64_t rv = 0;
+    if (remat_lookup(g, rhs_slot, &rv)) {
+      g->remat_valid[rhs_slot] = 0u;
+      fd_imm64(fd, TPL_MOV_IMM64_RCX, rv);
+      g->fd->stats.accumulator_reads++;
+      g->fd->stats.rematerialized_reads++;
+      force_rax_slot(g, lhs_slot);
       return;
     }
   }
@@ -6027,6 +6165,20 @@ static void cache_flush_below(EmitCtx *g, size_t boundary,
   }
   const unsigned char *saved = g->live_row;
   g->live_row = row;
+  if (g->remat_valid != NULL) {
+    for (size_t s = 0; s < boundary && s < g->remat_cap; s++) {
+      if (g->remat_valid[s] == 0u) {
+        continue;
+      }
+      if (slot_must_store(g, s)) {
+        emit_const_store_slot(g, s, g->remat_val[s]);
+      } else {
+        g->fd->stats.slot_stores_elided++;
+      }
+      g->remat_valid[s] = 0u;
+    }
+    remat_clear_from(g, boundary);
+  }
   for (size_t i = 0; i < FD_CS_REGS; i++) {
     if (g->cs_valid[i] && g->cs_slot[i] < boundary) {
       evict_cs(g, i);
@@ -6960,6 +7112,13 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
   }
   g.live_words = g.an.live_words;
   g.live_max_depth = g.an.max_depth;
+  g.remat_cap = g.an.max_depth + 2u;
+  g.remat_valid = (unsigned char *)FD_CALLOC(g.remat_cap, 1u);
+  g.remat_val = (uint64_t *)FD_CALLOC(g.remat_cap, sizeof(uint64_t));
+  if (g.remat_valid == NULL || g.remat_val == NULL) {
+    fd_fail(fd, "out of memory");
+    goto cleanup;
+  }
   size_t n_in = fn->n_instrs;
   size_t nl_lbl = fn->n_labels == 0 ? 1u : (size_t)fn->n_labels;
   if (n_in > 0) {
@@ -8320,6 +8479,8 @@ cleanup:
   free(is_target);
   free(skip);
   free(g.local_pin);
+  free(g.remat_valid);
+  free(g.remat_val);
   free(g.ulabels);
   free(g.ulabel_def);
   analysis_free(&g.an);
@@ -9168,8 +9329,26 @@ static int fd_resolve(Fd *fd, size_t code_off, size_t ro_off,
       }
       target = (int64_t)fd->label_off[f->id];
     } else if (f->kind == FIX_CSYM) {
-      if (f->id >= fd->n_csyms || !fd->csyms[f->id].defined) {
-        fd_fail(fd, "unresolved external function in executable");
+      if (f->id >= fd->n_csyms) {
+        fd_fail(fd, "invalid code symbol fixup");
+        return 1;
+      }
+      if (!fd->csyms[f->id].defined) {
+        /* Precise fallback: a freestanding executable has no dynamic loader
+         * or linker, so an extern "C" function cannot be resolved here.
+         * Name the symbol and the supported workarounds instead of failing
+         * with a generic message. */
+        const char *sname = fd->csyms[f->id].name != NULL
+                                ? fd->csyms[f->id].name
+                                : "<unnamed>";
+        char msg[384];
+        (void)snprintf(msg, sizeof(msg),
+                       "unresolved external function \"%s\" in freestanding "
+                       "executable: extern \"C\" is link-time only (no "
+                       "dynamic loader/CRT); emit `lang build --emit=obj "
+                       "--backend=fast` and link with `lang link`",
+                       sname);
+        fd_fail(fd, msg);
         return 1;
       }
       target = (int64_t)fd->csyms[f->id].off;
@@ -10239,6 +10418,7 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
   }
   int rc = 1;
   const char *err = NULL;
+  char unresolved_msg[256];
   size_t *data_idx = NULL;
   size_t *code_idx = NULL;
   Buf rela_text;
@@ -10381,7 +10561,13 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
         continue;
       }
       if (code_idx[f->id] == SIZE_MAX) {
-        err = "unresolved external symbol";
+        (void)snprintf(unresolved_msg, sizeof(unresolved_msg),
+                       "unresolved external symbol \"%s\" in object "
+                       "emission (no symbol table entry was created)",
+                       fd->csyms[f->id].name != NULL
+                           ? fd->csyms[f->id].name
+                           : "<unnamed>");
+        err = unresolved_msg;
         goto cleanup;
       }
       if (fdo_rela_add(&rela_text, (uint64_t)f->off,
