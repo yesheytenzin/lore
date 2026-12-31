@@ -55,6 +55,11 @@ scaffold version and date.
 - Concurrency syntax (`1d6b673`, `2c14dfa`): `chan[T]`, `mutex[T]`, `atomic[T]`, `rwlock[T]`, `Task[T]`; spawn/join/cancel/scope, blocking/try/timed channel ops, sync/atomic built-ins, timing built-ins, VM + x64 shared-runtime lowering, diagnostics/tests/docs.
 - Sema fix (`2c14dfa`): concurrency call arity guard no longer rejects unrelated generic constructors with multiple type arguments.
 
+- Array returns/outer lvalues (`115b387`): fixed-size array return types work across VM/IR/direct/ARM64/fast/LLVM, nested array/field lvalue assignment with single evaluation order, array diagnostics for extern-C/unsized/void arrays, recursive-by-value rejection, stdlib swap/reverse native coverage; recursive indirection still blocked by absent pointers/Box.
+- AArch64 shared-runtime linking (`f8f196f`): `--backend=arm64 --runtime=shared` now assembles with clang/aarch64-as and links runtime+adapter+program through the built-in AArch64 static linker (no external ld/lld); QEMU shared-runtime execution and deterministic no-ld clang-only build tests pass.
+- Concurrency follow-up (`c05dea7`): task return values/multi-arg spawn support in VM/native shared lowering and `stdlib/sync.lore` + `stdlib/tasks.lore` wrappers.
+- Fast callee-saved liveness allocator (`a2662b6`), AArch64 static/PIE linker (`0723e86`), optimizer 2x unroll/range proofs/Oz peepholes (`304781c`), dedicated timer thread/targeted cancel/worker growth (`9097697`) and concurrency core syntax (`1d6b673`, `2c14dfa`) documented above; gate green with new suites.
+
 ## [0.0.1-scaffold] — 2026-12-29
 
 ### Added

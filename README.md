@@ -175,7 +175,8 @@ suites on every push and pull request (`.github/workflows/ci.yml`).
 - [x] Direct per-function/constant ELF sections and `size_pass` compact `--min-size` executable layout
 - [x] Optional shared `librt` linking for direct/ARM64/fast (`--runtime=shared`) with direct `lang_rt_*` calls, lock-free bounded channels, coalescing allocator, growable handle tables, dedicated timer thread, targeted cancellation wakeups, and worker growth
 - [x] Generic/trait monomorphization and concurrency source syntax (`chan[T]`, spawn/scope, mutex/atomic/rwlock, Task[T]) across VM and native useful paths
-- [x] AArch64 built-in linker (ET_REL, static EXEC/PIE, GOT/PLT, QEMU tests) and fast PIE/shared objects with callee-saved liveness allocator
+- [x] AArch64 built-in linker (ET_REL, static EXEC/PIE, GOT/PLT, QEMU tests), built-in AArch64 shared-runtime linking (no external ld), and fast PIE/shared objects with callee-saved liveness allocator
+- [x] Fixed-size array return types and nested array/field lvalue assignment across VM/IR/native backends; task return values + `stdlib/sync` + `stdlib/tasks`
 - [x] Dynamic executable/CRT/libc linking (`lang link --dynamic`, PT_INTERP/DT_NEEDED/PLT/GOT, system libc and CRT tests), cold `--min-size` layout, and proof-based check elision
 - [x] LLVM ARM64 target builds (`--target=aarch64`, shared `librt_arm64.S`, freestanding clang/lld startup, QEMU tests)
 - [x] Full aggregate DWARF type DIEs, lexical block ranges, richer CFI and `.eh_frame_hdr`
