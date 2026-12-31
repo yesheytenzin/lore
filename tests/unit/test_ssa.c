@@ -1783,6 +1783,100 @@ static void test_range_proof_cfg_facts(void) {
   lang_ir_module_free(irm);
 }
 
+static void test_range_proof_branch_refinement(void) {
+  const char *src =
+      "fn counted() -> i32 {\n"
+      "  i32[4] a = [1, 2, 3, 4];\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < 4 {\n"
+      "    s = s + a[i];\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn nested() -> i32 {\n"
+      "  i32[4] a = [1, 2, 3, 4];\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < 4 {\n"
+      "    i32 j = 0;\n"
+      "    while j < 2 {\n"
+      "      s = s + a[i] + a[j];\n"
+      "      j = j + 1;\n"
+      "    }\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn guarded(v: i32) -> i32 {\n"
+      "  i32[8] a = [0, 0, 0, 0, 0, 0, 0, 0];\n"
+      "  if v >= 0 {\n"
+      "    if v < 8 {\n"
+      "      return a[v];\n"
+      "    }\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"
+      "fn unbounded(v: i32) -> i32 {\n"
+      "  i32[4] a = [1, 2, 3, 4];\n"
+      "  if v < 4 {\n"
+      "    return a[v];\n"
+      "  }\n"
+      "  return 0;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  return counted() + nested() + guarded(1) + unbounded(-1);\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "branch-refinement fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  int c_bounds = 0, n_bounds = 0, g_bounds = 0, u_bounds = 0;
+  size_t c_ref = 0, n_ref = 0, g_ref = 0;
+  for (size_t fi = 0; fi < irm->n_funcs; fi++) {
+    const LangIrFunction *fn = &irm->funcs[fi];
+    LangIrRangeProof proof;
+    check(lang_ir_range_proof_compute(irm, fn, &proof) == 0,
+          "branch-refinement proof computation succeeds");
+    for (size_t i = 0; i < proof.n_instrs; i++) {
+      if (fn->instrs[i].op != LIR_ARRAY_GET ||
+          (proof.flags[i] & LANG_IR_PROOF_INDEX_BOUNDS) == 0u) {
+        continue;
+      }
+      if (fn->name == NULL) continue;
+      if (strcmp(fn->name, "counted") == 0) c_bounds++;
+      if (strcmp(fn->name, "nested") == 0) n_bounds++;
+      if (strcmp(fn->name, "guarded") == 0) g_bounds++;
+      if (strcmp(fn->name, "unbounded") == 0) u_bounds++;
+    }
+    if (fn->name != NULL && strcmp(fn->name, "counted") == 0) {
+      c_ref = proof.branch_refined_blocks;
+    } else if (fn->name != NULL && strcmp(fn->name, "nested") == 0) {
+      n_ref = proof.branch_refined_blocks;
+    } else if (fn->name != NULL && strcmp(fn->name, "guarded") == 0) {
+      g_ref = proof.branch_refined_blocks;
+    }
+    lang_ir_range_proof_free(&proof);
+  }
+  check(c_bounds >= 1,
+        "counted loop induction variable bounds proven from branch guard");
+  check(n_bounds >= 2,
+        "nested counted loops prove both induction variables' index bounds");
+  check(g_bounds >= 1,
+        "guarded branch refinement proves a dynamic index in [0,len)");
+  check(u_bounds == 0,
+        "single-sided guard leaves the index proof unproven (fail-closed)");
+  check(c_ref >= 1 && n_ref >= 2 && g_ref >= 2,
+        "branch-refined conditional blocks are counted");
+  lang_ir_module_free(irm);
+}
+
 int main(void) {
   test_register_metadata();
   test_manual_loop();
@@ -1791,6 +1885,7 @@ int main(void) {
   test_lowered_programs();
   test_manual_misc_ops();
   test_range_proof_cfg_facts();
+  test_range_proof_branch_refinement();
   test_malformed_and_unreachable();
   printf("test_ssa: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

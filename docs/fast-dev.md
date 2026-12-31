@@ -780,3 +780,28 @@ cross-block and loop-invariant facts are preserved. The
 unconverged joins, aliasing pointer writes, and allocation failures leave
 checks emitted (fail-closed). Dynamic out-of-bounds and divide-by-zero traps
 retain their exact runtime diagnostics and parity with direct/VM.
+
+### Branch-refined induction intervals
+
+The analysis also refines local intervals along conditional CFG edges. When a
+block ends in `LOAD_LOCAL L; PUSH k; CMP [; NOT]; JZ/JNZ` (operands in either
+stack order; the optimizer's `NOT`-inverted branch pattern is folded in), the
+edge that establishes `L CMP k` narrows `L`'s interval and the edge that
+refutes it narrows the complement:
+
+- taken/fallthrough edges are distinguished per CFG edge, so the `i < 4` guard
+  of a counted loop gives the loop body `i` in `[0, 3]`;
+- the initial `i = 0` store and the back-edge `i = i + 1` join to a stable
+  `[0, 4]` interval at the loop header, so nested counted loops prove both
+  induction variables independently (nested outer/inner guards);
+- consecutive guards accumulate (`if v >= 0 { if v < 8 { a[v] } }` proves the
+  index in `[0, len)`), while a single-sided guard stays fail-closed;
+- facts are derived in the local's own signed/unsigned domain, clamped to the
+  declared width; disequalities, mixed-domain comparisons, non-constant or
+  non-local operands, float comparisons and comparisons whose taken target is
+  the fallthrough block yield no fact.
+
+Because the facts are produced by `lang_ir_range_proof_compute`, the direct
+x86-64/AArch64, fast and LLVM consumers pick them up without emitter changes.
+`LangIrRangeProof.branch_refined_blocks` reports how many conditional blocks
+supplied an edge fact (diagnostics/tests only).

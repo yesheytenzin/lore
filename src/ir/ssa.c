@@ -5017,6 +5017,278 @@ static int rp_state_merge(RpState *dst, const RpVal *locals,
   return 0;
 }
 
+/* ---------------------------------------------------------------------- */
+/* Branch-refined induction/interval facts                                */
+/* ---------------------------------------------------------------------- */
+
+/* A normalized relation `local cmp k` derived from the comparison feeding a
+ * conditional terminator. `local cmp k` is true exactly when the branch
+ * condition value is true (any NOT in front of the branch is folded into
+ * `cmp`). Intervals are derived in the local's own domain. */
+typedef struct RpBranchRef {
+  uint32_t local;
+  LangIrOp cmp;
+  uint32_t type;
+  int is_uns;
+  int64_t ks;
+  uint64_t ku;
+} RpBranchRef;
+
+typedef struct RpBranchFact {
+  int valid; /* pattern matched and comparison has an interval meaning */
+  RpBranchRef ref;
+} RpBranchFact;
+
+static int rp_is_cmp_op(LangIrOp op) {
+  return op == LIR_EQ || op == LIR_NE || op == LIR_LT || op == LIR_LE ||
+         op == LIR_GT || op == LIR_GE;
+}
+
+static LangIrOp rp_swap_cmp(LangIrOp op) {
+  switch (op) {
+    case LIR_LT: return LIR_GT;
+    case LIR_LE: return LIR_GE;
+    case LIR_GT: return LIR_LT;
+    case LIR_GE: return LIR_LE;
+    default: return op; /* EQ/NE are symmetric */
+  }
+}
+
+static LangIrOp rp_negate_cmp(LangIrOp op) {
+  switch (op) {
+    case LIR_LT: return LIR_GE;
+    case LIR_LE: return LIR_GT;
+    case LIR_GT: return LIR_LE;
+    case LIR_GE: return LIR_LT;
+    case LIR_EQ: return LIR_NE;
+    case LIR_NE: return LIR_EQ;
+    default: return LIR_NOP;
+  }
+}
+
+/* Decode a constant-producing push that matches the comparison domain. */
+static int rp_push_const(const LangIrInstr *in, int is_uns, int64_t *ks,
+                         uint64_t *ku) {
+  if (is_uns) {
+    if (in->op == LIR_PUSH_U32) {
+      *ku = (uint64_t)(uint32_t)in->u64;
+      return 1;
+    }
+    if (in->op == LIR_PUSH_U64) {
+      *ku = in->u64;
+      return 1;
+    }
+    if (in->op == LIR_PUSH_BOOL) {
+      *ku = in->u64 != 0u ? 1u : 0u;
+      return 1;
+    }
+    return 0;
+  }
+  if (in->op == LIR_PUSH_I32) {
+    *ks = (int64_t)(int32_t)in->i64;
+    return 1;
+  }
+  if (in->op == LIR_PUSH_I64) {
+    *ks = in->i64;
+    return 1;
+  }
+  return 0;
+}
+
+/* Match `LOAD_LOCAL L; PUSH k; CMP [; NOT] ; JZ/JNZ` at the end of the block
+ * `[start, end)`. The stack-machine operand order is left = first pushed, so
+ * `PUSH k; LOAD_LOCAL L; CMP` yields the mirrored relation. A single adjacent
+ * NOT in front of the branch (the optimizer's branch-inversion pattern) is
+ * folded in. Any intervening instruction, non-constant operand, aggregate or
+ * float comparison, or NaN-ordered float case fails the match (fail-closed). */
+static RpBranchFact rp_branch_fact(const LangIrModule *mod,
+                                   const LangIrFunction *fn, size_t start,
+                                   size_t end) {
+  RpBranchFact fact;
+  memset(&fact, 0, sizeof(fact));
+  if (end < start + 4u) {
+    return fact;
+  }
+  size_t term = end - 1u;
+  LangIrOp termop = fn->instrs[term].op;
+  if (termop != LIR_JZ && termop != LIR_JNZ) {
+    return fact;
+  }
+  size_t p = term;
+  int inverted = 0;
+  if (p > start && fn->instrs[p - 1u].op == LIR_NOT) {
+    inverted = 1;
+    p--;
+  }
+  if (p < start + 3u) {
+    return fact;
+  }
+  const LangIrInstr *cmp = &fn->instrs[p - 1u];
+  if (!rp_is_cmp_op(cmp->op)) {
+    return fact;
+  }
+  /* Stack-machine operand order: the deeper (earlier pushed) operand is the
+   * left operand of the comparison. */
+  const LangIrInstr *deep = &fn->instrs[p - 3u];
+  const LangIrInstr *top = &fn->instrs[p - 2u];
+  const LangIrInstr *ld = NULL;
+  const LangIrInstr *cs = NULL;
+  int swap = 0;
+  if (deep->op == LIR_LOAD_LOCAL && top->op != LIR_LOAD_LOCAL) {
+    ld = deep;
+    cs = top;
+  } else if (top->op == LIR_LOAD_LOCAL && deep->op != LIR_LOAD_LOCAL) {
+    ld = top;
+    cs = deep;
+    swap = 1;
+  } else {
+    return fact;
+  }
+  (void)mod;
+  if ((size_t)ld->a >= fn->n_locals) {
+    return fact;
+  }
+  uint32_t lt = fn->locals[ld->a].type;
+  int is_uns = 0;
+  if (!rp_type_domain(lt, &is_uns)) {
+    return fact;
+  }
+  /* The comparison operand type must agree with the local's domain so the
+   * constant decode below is unambiguous. */
+  if (cmp->type != lt) {
+    return fact;
+  }
+  int64_t ks = 0;
+  uint64_t ku = 0;
+  if (!rp_push_const(cs, is_uns, &ks, &ku)) {
+    return fact;
+  }
+  LangIrOp op = swap ? rp_swap_cmp(cmp->op) : cmp->op;
+  if (inverted) {
+    op = rp_negate_cmp(op);
+    if (op == LIR_NOP) {
+      return fact;
+    }
+  }
+  fact.valid = 1;
+  fact.ref.local = ld->a;
+  fact.ref.cmp = op;
+  fact.ref.type = lt;
+  fact.ref.is_uns = is_uns;
+  fact.ref.ks = ks;
+  fact.ref.ku = ku;
+  return fact;
+}
+
+static void rp_type_limits(uint32_t t, int is_uns, int64_t *lo_s,
+                           int64_t *hi_s, uint64_t *lo_u, uint64_t *hi_u) {
+  if (is_uns) {
+    *lo_u = 0u;
+    switch (t) {
+      case LIR_T_BOOL: *hi_u = 1u; break;
+      case LIR_T_U32: *hi_u = (uint64_t)UINT32_MAX; break;
+      default: *hi_u = UINT64_MAX; break;
+    }
+    return;
+  }
+  *hi_s = t == LIR_T_I32 ? (int64_t)INT32_MAX : INT64_MAX;
+  *lo_s = t == LIR_T_I32 ? (int64_t)INT32_MIN : INT64_MIN;
+}
+
+/* Refine `locals[local]` with the interval implied by `local cmp k` holding
+ * (`cond_true`) or not holding. Facts that cannot be expressed as an interval
+ * (disequality, an unknown/other-domain range, or an empty intersection) are
+ * dropped conservatively: the previous range is kept unchanged. */
+static void rp_apply_branch_fact(const LangIrFunction *fn, RpVal *locals,
+                                 size_t n_locals, const RpBranchFact *fact,
+                                 int cond_true, int *applied) {
+  if (!fact->valid) {
+    return;
+  }
+  const RpBranchRef *ref = &fact->ref;
+  if ((size_t)ref->local >= n_locals ||
+      (size_t)ref->local >= fn->n_locals) {
+    return;
+  }
+  LangIrOp op = cond_true ? ref->cmp : rp_negate_cmp(ref->cmp);
+  if (op == LIR_NE || op == LIR_NOP) {
+    return;
+  }
+  RpVal cur = locals[ref->local];
+  if (cur.range_valid && cur.is_uns != ref->is_uns) {
+    return;
+  }
+  RpVal next;
+  if (!ref->is_uns) {
+    int64_t lo = 0, hi = 0, lo_t = 0, hi_t = 0, k = ref->ks;
+    rp_type_limits(ref->type, 0, &lo_t, &hi_t, NULL, NULL);
+    lo = cur.range_valid ? cur.slo : lo_t;
+    hi = cur.range_valid ? cur.shi : hi_t;
+    switch (op) {
+      case LIR_EQ:
+        if (k > lo) lo = k;
+        if (k < hi) hi = k;
+        break;
+      case LIR_LT:
+        if (k <= lo_t) return;
+        if (k - 1 < hi) hi = k - 1;
+        break;
+      case LIR_LE:
+        if (k < hi) hi = k;
+        break;
+      case LIR_GT:
+        if (k >= hi_t) return;
+        if (k + 1 > lo) lo = k + 1;
+        break;
+      case LIR_GE:
+        if (k > lo) lo = k;
+        break;
+      default:
+        return;
+    }
+    if (lo <= lo_t) lo = lo_t;
+    if (hi >= hi_t) hi = hi_t;
+    if (lo > hi) return;
+    next = rp_signed(lo, hi);
+  } else {
+    uint64_t lo = 0, hi = 0, lo_t = 0, hi_t = 0, k = ref->ku;
+    rp_type_limits(ref->type, 1, NULL, NULL, &lo_t, &hi_t);
+    lo = cur.range_valid ? cur.ulo : lo_t;
+    hi = cur.range_valid ? cur.uhi : hi_t;
+    switch (op) {
+      case LIR_EQ:
+        if (k > lo) lo = k;
+        if (k < hi) hi = k;
+        break;
+      case LIR_LT:
+        if (k <= 1u) return;
+        if (k - 1u < hi) hi = k - 1u;
+        break;
+      case LIR_LE:
+        if (k < hi) hi = k;
+        break;
+      case LIR_GT:
+        if (k >= hi_t) return;
+        if (k + 1u > lo) lo = k + 1u;
+        break;
+      case LIR_GE:
+        if (k > lo) lo = k;
+        break;
+      default:
+        return;
+    }
+    if (hi >= hi_t) hi = hi_t;
+    if (lo > hi) return;
+    next = rp_unsigned(lo, hi);
+  }
+  if (!rp_val_same(&next, &cur)) {
+    if (applied != NULL) {
+      (*applied)++;
+    }
+  }
+  locals[ref->local] = next;
+}
+
 static void rp_states_free(RpState *states, size_t n) {
   for (size_t i = 0; i < n; i++) {
     free(states[i].locals);
@@ -5061,13 +5333,47 @@ static int rp_compute_cfg(const LangIrModule *mod,
   size_t rounds = 0;
   int base_taken = rp_has_local_addr(fn);
   RpVal *tmp_locals = NULL;
+  RpVal *ref_locals = NULL;
   RpVal *tmp_stack = NULL;
   size_t tmp_cap = 0;
+  RpBranchFact *bfact = NULL;
+  int32_t *taken_blk = NULL;
   if (nl > 0u) {
     tmp_locals = (RpVal *)calloc(nl, sizeof(RpVal));
-    if (tmp_locals == NULL) {
+    ref_locals = (RpVal *)calloc(nl, sizeof(RpVal));
+    if (tmp_locals == NULL || ref_locals == NULL) {
       failed = 1;
     }
+  }
+  bfact = (RpBranchFact *)calloc(nb, sizeof(RpBranchFact));
+  taken_blk = (int32_t *)malloc(nb * sizeof(int32_t));
+  if (bfact == NULL || taken_blk == NULL) {
+    failed = 1;
+  }
+  for (size_t b = 0; b < nb && !failed; b++) {
+    const LangSsaCfgBlock *blk = &cfg.blocks[b];
+    taken_blk[b] = -1;
+    if (!blk->has_terminator ||
+        (blk->terminator != LIR_JZ && blk->terminator != LIR_JNZ)) {
+      continue;
+    }
+    bfact[b] = rp_branch_fact(mod, fn, blk->start, blk->end);
+    if (!bfact[b].valid) {
+      continue;
+    }
+    if (blk->n_succs == 2u) {
+      taken_blk[b] = (int32_t)(blk->succs[0] == (uint32_t)(b + 1u)
+                                   ? blk->succs[1]
+                                   : blk->succs[0]);
+    } else if (blk->n_succs == 1u && blk->succs[0] != (uint32_t)(b + 1u)) {
+      taken_blk[b] = (int32_t)blk->succs[0];
+    } else {
+      /* Taken target coincides with the fallthrough block: the single edge
+       * carries both outcomes, so no per-edge fact is valid. */
+      bfact[b].valid = 0;
+      continue;
+    }
+    out->branch_refined_blocks++;
   }
   if (!failed) {
     states[cfg.entry_block].seen = 1;
@@ -5125,8 +5431,18 @@ static int rp_compute_cfg(const LangIrModule *mod,
       }
       for (size_t e = 0; e < blk->n_succs; e++) {
         uint32_t s = blk->succs[e];
+        const RpVal *edge_locals = tmp_locals;
+        if (bfact[b].valid && nl > 0u) {
+          int cond_true = (int32_t)s == taken_blk[b]
+                              ? blk->terminator == LIR_JNZ
+                              : blk->terminator == LIR_JZ;
+          memcpy(ref_locals, tmp_locals, nl * sizeof(RpVal));
+          rp_apply_branch_fact(fn, ref_locals, nl, &bfact[b], cond_true,
+                               NULL);
+          edge_locals = ref_locals;
+        }
         int ch = 0;
-        int rc = rp_state_merge(&states[s], tmp_locals, nl, tmp_stack,
+        int rc = rp_state_merge(&states[s], edge_locals, nl, tmp_stack,
                                 depth, widen, &ch);
         if (rc < 0) {
           failed = 1;
@@ -5194,13 +5510,17 @@ static int rp_compute_cfg(const LangIrModule *mod,
     }
   }
   free(tmp_locals);
+  free(ref_locals);
   free(tmp_stack);
+  free(bfact);
+  free(taken_blk);
   rp_states_free(states, nb);
   lang_ssa_cfg_free(&cfg);
   if (failed == 1) {
     return -1;
   }
   if (failed == 2) {
+    out->branch_refined_blocks = 0u;
     /* Unconverged loop analysis: clear all flags for a conservative result. */
     memset(out->flags, 0, fn->n_instrs);
     memset(out->str_len, 0, fn->n_instrs * sizeof(uint64_t));

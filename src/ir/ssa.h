@@ -350,6 +350,9 @@ typedef struct LangIrRangeProof {
   size_t n_instrs;
   uint8_t *flags;    /* one entry per LangIrFunction instruction */
   uint64_t *str_len; /* known literal byte length for STR_GET proofs */
+  /* Conditional blocks whose terminator comparison fed a branch-refined
+   * interval fact for a local (diagnostics / tests only). */
+  size_t branch_refined_blocks;
 } LangIrRangeProof;
 
 /* Compute proof flags for one function. Returns 0 on success (including
