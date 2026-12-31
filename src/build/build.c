@@ -8,6 +8,7 @@
 #include "../backend/direct_x64.h"
 #include "../backend/arm64_direct.h"
 #include "../backend/fast_dev.h"
+#include "../backend/fast_arm64.h"
 #include "../frontend/frontend.h"
 #include "../frontend/loader.h"
 #include "../ir/ir.h"
@@ -1746,7 +1747,10 @@ static int rt_emit_and_link_shared(const LangIrModule *mod,
   uint8_t *prog = NULL;
   size_t prog_len = 0;
   int erc;
-  if (backend_kind == 1) { /* fast */
+  if (backend_kind == 1 && arm64) { /* fast arm64 slice */
+    erc = fast_arm64_emit_object_runtime(mod, 1, 1, &prog, &prog_len,
+                                         issues);
+  } else if (backend_kind == 1) { /* fast x86-64 */
     erc = fast_dev_emit_object_runtime(mod, 1, 1, &prog, &prog_len, issues);
   } else if (arm64) {
     erc = direct_arm64_emit_object_runtime(mod, 1, 1, &prog, &prog_len,
@@ -1759,7 +1763,9 @@ static int rt_emit_and_link_shared(const LangIrModule *mod,
   }
   char rt_src[LANG_RT_PATH_MAX];
   if (!resolve_shared_runtime_source(arm64, rt_src, sizeof(rt_src))) {
-    if (backend_kind == 1) {
+    if (backend_kind == 1 && arm64) {
+      fast_arm64_free(prog);
+    } else if (backend_kind == 1) {
       fast_dev_free(prog);
     } else if (arm64) {
       direct_arm64_free(prog);
@@ -1772,7 +1778,9 @@ static int rt_emit_and_link_shared(const LangIrModule *mod,
   if (rt_make_workdir(&workdir) != 0) {
     fprintf(stderr, "lang: error: cannot create shared-runtime work dir: %s\n",
             strerror(errno));
-    if (backend_kind == 1) {
+    if (backend_kind == 1 && arm64) {
+      fast_arm64_free(prog);
+    } else if (backend_kind == 1) {
       fast_dev_free(prog);
     } else if (arm64) {
       direct_arm64_free(prog);
@@ -1793,7 +1801,9 @@ static int rt_emit_and_link_shared(const LangIrModule *mod,
     fprintf(stderr, "lang: error: temporary path too long\n");
     (void)rmdir(workdir);
     free(workdir);
-    if (backend_kind == 1) {
+    if (backend_kind == 1 && arm64) {
+      fast_arm64_free(prog);
+    } else if (backend_kind == 1) {
       fast_dev_free(prog);
     } else if (arm64) {
       direct_arm64_free(prog);
@@ -1881,7 +1891,9 @@ cleanup:
   (void)unlink(wrap_obj);
   (void)rmdir(workdir);
   free(workdir);
-  if (backend_kind == 1) {
+  if (backend_kind == 1 && arm64) {
+    fast_arm64_free(prog);
+  } else if (backend_kind == 1) {
     fast_dev_free(prog);
   } else if (arm64) {
     direct_arm64_free(prog);
@@ -1933,6 +1945,11 @@ static int write_arm64_asm(FILE *out, void *ctx) {
 static int write_fast_asm(FILE *out, void *ctx) {
   const AsmEmitCtx *c = (const AsmEmitCtx *)ctx;
   return fast_dev_emit_asm(c->irm, out, c->issues);
+}
+
+static int write_fast_arm64_asm(FILE *out, void *ctx) {
+  const AsmEmitCtx *c = (const AsmEmitCtx *)ctx;
+  return fast_arm64_emit_asm(c->irm, out, c->issues);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2584,6 +2601,151 @@ int lang_emit_fast_elf_file_opts_path(const char *path, int opt_level,
   lang_ir_issues_free(&issues);
   lang_ir_module_free(irm);
   return wrc;
+}
+
+
+/* ---------------------------------------------------------------------- */
+/* Public API: fast AArch64 backend slice                                 */
+/* ---------------------------------------------------------------------- */
+
+int lang_build_fast_arm64_file_runtime(const char *path, const char *out_path,
+                                       int opt_level, int json, int min_size,
+                                       int runtime_mode) {
+  if (path == NULL || out_path == NULL) {
+    fprintf(stderr, "lang: error: missing input or output path\n");
+    return 2;
+  }
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  if (runtime_mode != LANG_RUNTIME_INLINE &&
+      runtime_mode != LANG_RUNTIME_SHARED) {
+    fprintf(stderr, "lang: error: unknown runtime mode %d\n", runtime_mode);
+    return 2;
+  }
+  int same = reject_same_path(path, out_path);
+  if (same != 0) {
+    return same;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  if (runtime_mode == LANG_RUNTIME_INLINE &&
+      ir_requires_shared_runtime(irm)) {
+    runtime_mode = LANG_RUNTIME_SHARED;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  int result = 0;
+  if (runtime_mode == LANG_RUNTIME_SHARED) {
+    int erc = rt_emit_and_link_shared(irm, out_path, 1, 1, min_size, &issues);
+    if (erc != 0) {
+      int drc = print_issues(&issues, path, json);
+      result = drc != 0 ? drc : erc;
+    }
+  } else {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    int erc = fast_arm64_emit_executable(irm, &buf, &len, &issues);
+    if (erc != 0) {
+      int drc = print_issues(&issues, path, json);
+      result = drc != 0 ? drc : 1;
+    } else {
+      result = atomic_write_buffer(out_path, buf, len, 0755u, "executable");
+    }
+    fast_arm64_free(buf);
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  return result;
+}
+
+int lang_emit_fast_arm64_asm_file_opts_path(const char *path, int opt_level,
+                                            int json, int min_size,
+                                            const char *out_path) {
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  int same = reject_same_path(path, out_path);
+  if (same != 0) {
+    return same;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  AsmEmitCtx ctx = {irm, &issues};
+  int erc = write_stream_output(out_path, 0644u, write_fast_arm64_asm, &ctx,
+                                "assembly");
+  if (erc == 1) {
+    int drc = print_issues(&issues, path, json);
+    if (drc != 0) {
+      erc = drc;
+    }
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  return erc;
+}
+
+static int emit_fast_arm64_binary_to(const char *path, int opt_level, int json,
+                                     int want_obj, int min_size,
+                                     const char *out_path) {
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  int same = reject_same_path(path, out_path);
+  if (same != 0) {
+    return same;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int erc = want_obj
+                ? fast_arm64_emit_object(irm, &buf, &len, &issues)
+                : fast_arm64_emit_executable(irm, &buf, &len, &issues);
+  int wrc = 0;
+  if (erc != 0) {
+    int drc = print_issues(&issues, path, json);
+    wrc = drc != 0 ? drc : 1;
+  } else if (out_path == NULL) {
+    wrc = write_stdout_bytes(buf, len, want_obj ? "object" : "executable");
+  } else {
+    wrc = atomic_write_buffer(out_path, buf, len, want_obj ? 0644u : 0755u,
+                              want_obj ? "object" : "executable");
+  }
+  fast_arm64_free(buf);
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  return wrc;
+}
+
+int lang_emit_fast_arm64_obj_file_opts_path(const char *path, int opt_level,
+                                            int json, int min_size,
+                                            const char *out_path) {
+  return emit_fast_arm64_binary_to(path, opt_level, json, 1, min_size,
+                                   out_path);
+}
+
+int lang_emit_fast_arm64_elf_file_opts_path(const char *path, int opt_level,
+                                            int json, int min_size,
+                                            const char *out_path) {
+  return emit_fast_arm64_binary_to(path, opt_level, json, 0, min_size,
+                                   out_path);
 }
 
 /* ---------------------------------------------------------------------- */

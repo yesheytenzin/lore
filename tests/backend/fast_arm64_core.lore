@@ -1,0 +1,48 @@
+struct Pair { a: i32, b: i32 }
+global g: i32 = 3;
+
+fn add8(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, h: i32, i: i32) -> i32 {
+  return a + b + c + d + e + f + h + i;
+}
+
+fn sum10(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32, i: i32, j: i32) -> i32 {
+  return a + b + c + d + e + f + g + h + i + j;
+}
+
+fn main() -> i32 {
+  i32 acc = 0;
+  i32 i = 0;
+  while i < 5 {
+    acc += i;
+    i += 1;
+  }
+  print_i32(acc);
+  print_nl();
+  print_i32(add8(1, 2, 3, 4, 5, 6, 7, 8));
+  print_nl();
+  print_i32(sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10));
+  print_nl();
+  i32[3] xs = [10, 20, 30];
+  i32[3] ys = xs;
+  ys[1] = 99;
+  print_i32(xs[1]);
+  print_i32(ys[1]);
+  print_nl();
+  Pair p = Pair(7, 9);
+  p.b = 11;
+  print_i32(p.a + p.b);
+  print_nl();
+  bool ok = (g == 3) && (xs[0] < ys[1]);
+  print_bool(ok);
+  print_nl();
+  str s = "ab" + "cd";
+  print_i32(str_len(s) as i32);
+  print_i32(s[2] as i32);
+  print_bool(s == "abcd");
+  print_nl();
+  u16 small = 300 as u16;
+  print_i32(small as i32);
+  print_nl();
+  assert(acc == 10);
+  return 0;
+}

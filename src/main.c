@@ -106,6 +106,7 @@ static void print_help(FILE *out) {
           "  own [--json] <file>              ownership/origin/linearity check\n"
           "  run [--json] <file>              execute on the VM (traps exit 101)\n"
           "  build [-O0..-O3] [--backend=direct|arm64|fast|llvm] [--emit=ir|asm|obj|elf|pie]\n"
+          "        (fast accepts --target=x86_64|aarch64; aarch64 selects the fast ARM64 slice)\n"
           "        [--min-size] [--layout=decl|compact]\n"
           "        [--runtime=inline|shared] [--link-runtime]\n"
           "        [--target=x86_64|aarch64] [--lto]\n"
@@ -897,6 +898,9 @@ static int cmd_build(int argc, char **argv) {
     return 2;
   }
   int is_llvm = strcmp(be, "llvm") == 0;
+  int fast_arm64 = strcmp(be, "fast") == 0 && llvm_target_seen &&
+                   llvm_target != NULL &&
+                   strcmp(llvm_target, "aarch64") == 0;
   if (bolt_profile_seen && !bolt_seen) {
     fprintf(stderr, "lang: error: --bolt-profile requires --bolt\n");
     return 2;
@@ -937,7 +941,7 @@ static int cmd_build(int argc, char **argv) {
       bad = "--bolt-profile";
     } else if (llvm_report_seen) {
       bad = "--llvm-report";
-    } else if (llvm_target_seen) {
+    } else if (llvm_target_seen && strcmp(be, "fast") != 0) {
       bad = llvm_target_flag;
     } else if (keep_temps_seen) {
       bad = "--keep-temps";
@@ -996,7 +1000,23 @@ static int cmd_build(int argc, char **argv) {
                                                    out);
         }
       } else if (strcmp(be, "fast") == 0) {
-        if (strcmp(emit, "asm") == 0) {
+        if (fast_arm64) {
+          if (strcmp(emit, "asm") == 0) {
+            erc = lang_emit_fast_arm64_asm_file_opts_path(path, opt, json,
+                                                          min_size, out);
+          } else if (strcmp(emit, "obj") == 0) {
+            erc = lang_emit_fast_arm64_obj_file_opts_path(path, opt, json,
+                                                          min_size, out);
+          } else if (strcmp(emit, "pie") == 0) {
+            fprintf(stderr,
+                    "lang: error: --emit=pie is not supported with "
+                    "--backend=fast --target=aarch64 yet\n");
+            return 2;
+          } else {
+            erc = lang_emit_fast_arm64_elf_file_opts_path(path, opt, json,
+                                                          min_size, out);
+          }
+        } else if (strcmp(emit, "asm") == 0) {
           erc = lang_emit_fast_asm_file_opts_path(path, opt, json, min_size,
                                                   out);
         } else if (strcmp(emit, "obj") == 0) {
@@ -1127,6 +1147,9 @@ static int cmd_build(int argc, char **argv) {
         rc = wrc;
       }
     }
+  } else if (strcmp(be, "fast") == 0 && fast_arm64) {
+    rc = lang_build_fast_arm64_file_runtime(path, out, opt, json, min_size,
+                                            runtime_mode);
   } else if (strcmp(be, "fast") == 0) {
     rc = lang_build_fast_file_runtime(path, out, opt, json, min_size,
                                       runtime_mode);

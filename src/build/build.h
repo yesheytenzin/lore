@@ -89,6 +89,18 @@ int lang_emit_arm64_elf_file_opts_path(const char *path, int opt_level,
                                        const char *out_path);
 int lang_build_arm64_file(const char *path, const char *out_path, int opt_level,
                           int json, int min_size);
+int lang_build_fast_arm64_file_runtime(const char *path, const char *out_path,
+                                       int opt_level, int json, int min_size,
+                                       int runtime_mode);
+int lang_emit_fast_arm64_asm_file_opts_path(const char *path, int opt_level,
+                                            int json, int min_size,
+                                            const char *out_path);
+int lang_emit_fast_arm64_obj_file_opts_path(const char *path, int opt_level,
+                                            int json, int min_size,
+                                            const char *out_path);
+int lang_emit_fast_arm64_elf_file_opts_path(const char *path, int opt_level,
+                                            int json, int min_size,
+                                            const char *out_path);
 int lang_emit_asm_file_opt(const char *path, int opt_level, int json);
 int lang_emit_obj_file_opt(const char *path, int opt_level, int json);
 int lang_emit_elf_file_opt(const char *path, int opt_level, int json);
