@@ -3345,6 +3345,7 @@ static void emit_int_cast_range_check(Cg *cg, LangTypeKind src_kind,
   lang_type_kind_int_bounds(dst_kind, &min_s, &max_u, &dst_signed);
   if (src_signed) {
     if (!dst_signed) {
+      e_cmp_imm(cg, A64_X9, 0u, 0u);
       emit_trap_if(cg, A64_COND_MI, cg->trap_cast);
       if (max_u != UINT64_MAX && max_u <= (uint64_t)INT64_MAX) {
         e_mov_imm(cg, A64_X10, max_u);

@@ -39,6 +39,10 @@ scaffold version and date.
 
 ### Added
 
+- Direct AArch64 signed-to-unsigned integer casts now compare the source before
+  trapping negatives, fixing spurious `R0002` traps (e.g. `i64 -> u64` and
+  f64 formatter helpers) and matching the other backends.
+
 - LLVM pipeline gap closure: new `lang_llvm_pipeline_link` (alias
   `lang_llvm_pipeline_build_multi`) entry point links caller-ordered `.o`,
   static `.a`, `.so` and textual LLVM IR inputs with optional `-flto`
