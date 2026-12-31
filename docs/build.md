@@ -258,11 +258,17 @@ cleanup fixpoint runs:
   constant operands: unsigned `x / 2^k` becomes `x >> k`, unsigned
   `x % 2^k` becomes `x & (2^k-1)` (the literal non-zero power-of-two divisor
   proves R0003 cannot fire and removes the division entirely), integer
-  `x * 0` materialises a literal 0 after dropping the already-evaluated
-  operand, integer `x % 1` materialises literal 0, and same-kind casts are
-  removed without losing constant facts. Operations whose overflow or
-  truncation behavior is not identical are left untouched (in particular
-  signed division/shift and checked narrowing casts);
+  `x * 0` / `x & 0` materialise a literal 0 after dropping the already-evaluated
+  operand, `x | ~0` materialises all-ones, `x ^ ~0` becomes `BITNOT`, integer
+  `x % 1` materialises literal 0, and same-kind casts are removed without
+  losing constant facts. In-range constant checked casts (including narrow
+  integer targets such as `u8`/`u16` and checked `u32 -> i32`) fold to typed
+  literal pushes using the exact VM bounds; an out-of-range constant cast is
+  deliberately left in place so its R0002 trap is preserved. Trapping
+  algebraic identities (`x + 0`, `x - 0`, `x * 1`, `x / 1`, shifts by 0) also
+  count their eliminated overflow/divide/shift checks; operations whose
+  overflow or truncation behavior is not identical are left untouched (in
+  particular signed division/shift and out-of-range checked casts);
 - dead pure-instruction elimination (`PUSH`/`LOAD_LOCAL`/`LOAD_GLOBAL`/`DUP`
   immediately discarded by `POP`);
 - constant conditional-branch folding (`PUSH_BOOL; JZ/JNZ`), NOT-feed branch
@@ -674,7 +680,14 @@ lowers functions reachable from `main`.
   GC/ICF aliases and compact per-section layout, emits a stripped compact
   freestanding executable (no `.eh_frame`/debug/section table) and fills
   `DirectX64SizeStats`; if `size_pass.c` is absent it falls back to the
-  normal direct emitter.  Direct objects are emitted with per-function
+  normal direct emitter. The direct SSA emitter also elides provably
+  redundant runtime checks from IR literal facts (constant in-range array and
+  string-literal indices, constant-true `assert`/contract conditions,
+  constant non-zero or non-`-1` divisors, and `x+0` / `x*0` / `x*1` overflow
+  checks) while keeping every dynamic check and trap path intact; the count
+  is reported as `DirectX64SizeStats.proof_checks_elided`, and shared outlined
+  `lang_trap_*` cold stubs are reported by `outlined_trap_functions` /
+  `outlined_trap_bytes`.  Direct objects are emitted with per-function
   `.text.<sanitized>` and per-constant `.rodata.<name>`/`.data.<name>`
   sections, so link-time minimization (`lang link --icf` / `lang link
   --min-size`, `ELF_LINK_FLAG_ICF_SECTIONS` / `LANG_LINK_FLAG_ICF`) folds

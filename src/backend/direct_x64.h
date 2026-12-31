@@ -110,6 +110,14 @@ typedef struct DirectX64SizeStats {
   size_t output_data_bytes;
   size_t output_payload_bytes;
   size_t output_image_bytes;
+  /* Outlined cold runtime trap/assert/contract stubs (shared lang_trap_*
+   * code items that survive size-pass GC/ICF); deterministic byte receipt. */
+  size_t outlined_trap_functions;
+  size_t outlined_trap_bytes;
+  /* Provably redundant runtime checks removed by IR-constant proofs
+   * (constant in-range bounds, constant true assert/contract conditions,
+   * provably non-zero/non-overflowing integer division and arithmetic). */
+  size_t proof_checks_elided;
 } DirectX64SizeStats;
 
 /* Emit a compact freestanding ELF64 executable via the section-level

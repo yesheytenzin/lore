@@ -42,10 +42,15 @@ void lang_ir_min_size_stats_init(LangIrMinSizeStats *stats);
 | `strings_deduped` | Equal live strings merged. |
 | `types_before/after/removed` | Type table size and unused non-primitive aggregate types compacted away. Primitives `0..7` are always kept. |
 | `locals_before/after/removed` | Total local-table entries (including parameters) before/after and total decrease (locals of dead/folded functions plus pruned unused locals in surviving functions). |
-| `instrs_before/after/removed` | Total instructions across functions (includes unreachable-block removal, branch/jump cleanup, dead-stack cleanup and dead-store lowering). |
+| `instrs_before/after/removed` | Total instructions across functions (includes unreachable-block removal, branch/jump cleanup, dead-stack cleanup and dead-store lowering). `instrs_removed` is the net reduction (0 if cold layout added more synthetic labels than it removed). |
+| `instrs_added` | Net instruction increase from synthetic cold-layout labels (`after - before` when positive, otherwise 0). |
 | `jumps_threaded` | Jumps retargeted past label-only trampoline blocks. |
 | `jumps_removed` | Unconditional jumps removed because their target is the fallthrough label. |
 | `conditionals_folded` | Conditional branches to the fallthrough lowered to a stack-balancing `POP`. |
+| `branches_inverted` | `NOT; JZ/JNZ` sequences rewritten to the opposite branch with `NOT` deleted. |
+| `cold_blocks_moved` | Terminated cold blocks relocated after the hot code (early-return arms and skipped `else` arms). |
+| `cold_branch_inversions` | Hot-fallthrough branch inversions that target a newly outlined cold arm (each adds one synthetic `LABEL`). |
+| `cold_instrs_moved` | Instructions relocated by hot/cold layout. |
 
 The pass is deterministic: it is a pure function of the input IR, with no
 timestamps, pointer ordering, randomness or host-endianness dependence.
@@ -65,7 +70,10 @@ running `min_size` after the optimizer cleans up any newly unreachable code,
 unused labels, strings or locals introduced by those transforms while keeping
 the optimized execution hot path. The optimizer and `min_size` both re-verify
 their input/output and are deterministic, so the combined pipeline is
-deterministic for a fixed source and opt level.
+deterministic for a fixed source and opt level. The IR min-size pass also
+performs deterministic hot/cold block layout (moving early-return and
+skipped-else cold arms after hot code) and branch inversion, with stats
+documented below.
 
 ## Pass pipeline
 
@@ -99,7 +107,30 @@ fixed point:
 
 All three preserve evaluation order, trap behavior and stack shapes, and
 threading can expose now-unreachable trampoline blocks that the re-run
-reachability phase collects.
+reachability phase collects. In addition, a `NOT; JZ/JNZ` pair becomes the
+opposite branch on the original boolean (the `NOT` is deleted; the branch is
+the sole consumer of the boolean).
+
+### 1c. Deterministic hot/cold layout
+
+The pass then lays out cold basic blocks after the hot code, alternating with
+branch cleanup and reachability to a bounded fixed point:
+
+- A terminated (`RET`/`JMP`) cold block that is the forward target of a
+  conditional branch and sits immediately after an unconditional `JMP` (the
+  skipped `else` arm) is moved to the end of the function; the now-fallthrough
+  `JMP` that skipped it is deleted by branch cleanup.
+- A terminated unlabeled block immediately after a conditional branch, just
+  before the branch target (the early-return cold arm), is moved to the end
+  with a fresh `LABEL` while the conditional branch is inverted to target it.
+  The hot continuation now falls through without taking a branch.
+- A block is only considered cold when it is branch-free apart from its final
+  `RET`/`JMP`, and the function tail is terminated, so reordering never changes
+  fallthrough semantics. The transform drains cold blocks out of the hot
+  region (a cold block with no hot block after it is left alone), which makes
+  the layout idempotent; labels are compacted afterwards. Runtime
+  trap/assert/contract error paths themselves stay as shared outlined
+  `lang_trap_*` backend stubs (reported by `DirectX64SizeStats`).
 
 ### 2. Dead-stack cleanup, dead globals and strings (fixed point)
 
@@ -248,7 +279,11 @@ or cross-module layout exports, that must become a GC root in
   - function folding requires exact signature/body equivalence modulo
     recursive call classes and keeps `main`;
   - unused type removal preserves primitives, transitively keeps every type
-    referenced by surviving entities and rewrites all type references.
+    referenced by surviving entities and rewrites all type references;
+  - hot/cold layout only moves whole branch-free `RET`/`JMP` blocks that are
+    reachable branch targets, preserves explicit labels/edges, and adds at
+    most one synthetic `LABEL` per early-return cold arm so the condition can
+    branch to the outlined cold path while the hot path falls through.
 - OOM or internal errors return nonzero with `E0000`. `stats` is zeroed on
   entry and only published on success, so failures never leave stale or
   partial statistics. Instruction totals and report subtractions are
@@ -366,7 +401,10 @@ python3 tests/backend/test_min_size.py
   direct/ARM64/fast/LLVM emitters and `--emit=ir|asm|obj|elf`; for direct
   x86-64 executable/`--emit=elf` output the section-level `size_pass` then
   runs GC/ICF/compact layout (`direct_x64_emit_executable_min_size_ex`,
-  `DirectX64SizeStats`), and direct objects plus `lang link --gc-sections` /
+  `DirectX64SizeStats`, including `outlined_trap_functions` /
+  `outlined_trap_bytes` receipts for surviving shared cold `lang_trap_*`
+  stubs and `proof_checks_elided` for redundant checks removed by IR constant
+  proofs), and direct objects plus `lang link --gc-sections` /
   `--icf` / `--min-size` provide per-function/per-constant link-time
   collection and folding.  Other backends do not consume `size_pass` yet.
   The direct min-size executable path keeps `.bss` symbols unmerged via

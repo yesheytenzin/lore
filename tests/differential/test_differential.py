@@ -245,14 +245,16 @@ def main() -> int:
         assert "failed=0" in res.stdout, res.stdout
         checks += 1
 
-        for opt in range(4):
-            res = run_check(
-                [sys.executable, str(RUN_DIFF), "--bin", str(REAL_LANG),
-                 "--pair", "direct-llvm", "--opt", str(opt),
-                 str(ROOT / "tests" / "differential" / "corpus" /
-                     "optimizer_pipeline.lore")])
-            assert "differential: OK" in res.stdout, res.stdout
-            checks += 1
+        for corpus_file in ("optimizer_pipeline.lore",
+                            "optimizer_proof_cold.lore"):
+            for opt in range(4):
+                res = run_check(
+                    [sys.executable, str(RUN_DIFF), "--bin", str(REAL_LANG),
+                     "--pair", "direct-llvm", "--opt", str(opt),
+                     str(ROOT / "tests" / "differential" / "corpus" /
+                         corpus_file)])
+                assert "differential: OK" in res.stdout, res.stdout
+                checks += 1
 
         res = run_check(
             [sys.executable, str(RUN_DIFF), "--bin", str(REAL_LANG),

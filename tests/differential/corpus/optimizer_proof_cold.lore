@@ -1,0 +1,39 @@
+// Differential corpus: conservative proof-backed check elision (constant
+// casts, x&0 / x|~0 / x^~0, identities, constant array/string indices and
+// divisors) plus min-size hot-cold layout for early returns and if/else.
+fn order(x: i32, y: i32) -> i32 {
+  if x < 0 { return 0; }
+  if x == 5 { return 10; }
+  if !(x == 7) { return x + y; }
+  return 42;
+}
+
+fn calc(x: i32, u: u32) -> i32 {
+  u32 a = 7u32;
+  i32 b = a as i32;
+  i32 z = x | -1;
+  i32 q = x & 0;
+  i32 n = x ^ -1;
+  i32 s = x + 0;
+  u32 m = u / 8u32;
+  u32 r = u % 8u32;
+  assert(true);
+  i32[4] arr = [3, 4, 5, 6];
+  str txt = "xy";
+  return (arr[1] + (txt[1] as i32)) + (m as i32) + (r as i32) + b +
+         (z + q + n + s);
+}
+
+fn main() -> i32 {
+  print_i32(order(-1, 2));
+  print_nl();
+  print_i32(order(5, 2));
+  print_nl();
+  print_i32(order(8, 2));
+  print_nl();
+  print_i32(order(7, 2));
+  print_nl();
+  print_i32(calc(3, 100u32));
+  print_nl();
+  return 0;
+}

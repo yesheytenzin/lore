@@ -391,6 +391,21 @@ static int phase_branch_layout(LangIrModule *mod, LangIrMinSizeStats *st,
       }
     }
     int changed = 0;
+    /* NOT; JZ/JNZ only uses the inverted boolean in the branch; consume the
+     * original boolean with the opposite branch and drop the NOT. */
+    for (size_t i = 1; i < n; i++) {
+      LangIrInstr *br = &fn->instrs[i];
+      if ((br->op != LIR_JZ && br->op != LIR_JNZ) ||
+          fn->instrs[i - 1u].op != LIR_NOT) {
+        continue;
+      }
+      br->op = br->op == LIR_JZ ? LIR_JNZ : LIR_JZ;
+      remove[i - 1u] = 1u;
+      changed = 1;
+      if (st != NULL) {
+        st->branches_inverted++;
+      }
+    }
     /* Thread jumps whose target lands on a label-only trampoline. */
     for (size_t i = 0; i < n; i++) {
       LangIrInstr *in = &fn->instrs[i];
@@ -504,6 +519,251 @@ static int phase_branch_layout(LangIrModule *mod, LangIrMinSizeStats *st,
     free(label_pos);
     free(remove);
     if (changed) {
+      *out_changed = 1;
+    }
+  }
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Deterministic hot/cold block layout                                    */
+/* ---------------------------------------------------------------------- */
+
+typedef struct MsLayoutBlock {
+  size_t start;
+  size_t end;
+  int starts_label;
+  uint32_t label;
+  int terminated;    /* ends in RET/JMP with no earlier control transfer */
+  int cold;
+  int cold_needs_label; /* cold fallthrough block after a conditional */
+} MsLayoutBlock;
+
+static int ms_op_is_terminator(LangIrOp op) {
+  return op == LIR_RET || op == LIR_JMP || op == LIR_JZ || op == LIR_JNZ;
+}
+
+static int ms_fn_tail_terminated(const LangIrFunction *fn) {
+  for (size_t i = fn->n_instrs; i > 0u; i--) {
+    LangIrOp op = fn->instrs[i - 1u].op;
+    if (op == LIR_NOP) {
+      continue;
+    }
+    return op == LIR_RET || op == LIR_JMP;
+  }
+  return 0;
+}
+
+/* Split a function into maximal straight-line blocks delimited by LABEL
+ * definitions. A movable cold block must contain no control transfer except
+ * a single RET/JMP at its end (so reordering it cannot change branch
+ * direction inside the block). */
+static int ms_build_layout_blocks(const LangIrFunction *fn,
+                                  MsLayoutBlock **out_blocks,
+                                  size_t *out_n) {
+  size_t n = fn->n_instrs;
+  size_t cap = n + 1u;
+  MsLayoutBlock *bs =
+      (MsLayoutBlock *)ms_malloc(cap, sizeof(MsLayoutBlock));
+  if (bs == NULL) {
+    return 1;
+  }
+  size_t nb = 0u;
+  size_t start = 0u;
+  for (size_t i = 1u; i <= n; i++) {
+    int boundary = (i == n);
+    if (!boundary) {
+      LangIrOp cur = fn->instrs[i].op;
+      LangIrOp prev = fn->instrs[i - 1u].op;
+      if (cur == LIR_LABEL || ms_op_is_terminator(prev)) {
+        boundary = 1;
+      }
+    }
+    if (!boundary) {
+      continue;
+    }
+    MsLayoutBlock *b = &bs[nb++];
+    b->start = start;
+    b->end = i;
+    b->starts_label = fn->instrs[start].op == LIR_LABEL;
+    b->label = b->starts_label ? fn->instrs[start].a : LANG_IR_NO_INDEX;
+    b->terminated = 0;
+    b->cold = 0;
+    b->cold_needs_label = 0;
+    int ctl = 0;
+    LangIrOp last_op = LIR_NOP;
+    for (size_t k = start; k < i; k++) {
+      LangIrOp op = fn->instrs[k].op;
+      if (op == LIR_LABEL || op == LIR_NOP) {
+        continue;
+      }
+      last_op = op;
+      if (ms_op_is_terminator(op)) {
+        ctl++;
+        if (k + 1u < i) {
+          ctl = 2; /* terminator before block end: never movably cold */
+        }
+      }
+    }
+    if (ctl == 1 && (last_op == LIR_RET || last_op == LIR_JMP)) {
+      b->terminated = 1;
+    }
+    start = i;
+  }
+  *out_blocks = bs;
+  *out_n = nb;
+  return 0;
+}
+
+static int phase_cold_layout(LangIrModule *mod, LangIrMinSizeStats *st,
+                             LangIrIssueList *issues, int *out_changed) {
+  *out_changed = 0;
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    LangIrFunction *fn = &mod->funcs[fi];
+    if (fn->is_extern || fn->n_instrs < 2u ||
+        !ms_fn_tail_terminated(fn)) {
+      continue;
+    }
+    for (size_t round = 0; round < fn->n_instrs + 2u; round++) {
+      MsLayoutBlock *bs = NULL;
+      size_t nb = 0u;
+      if (ms_build_layout_blocks(fn, &bs, &nb) != 0) {
+        ms_issue_oom(issues);
+        return 1;
+      }
+      size_t n = fn->n_instrs;
+      size_t nl = (size_t)fn->n_labels;
+      /* Classify cold terminated blocks: label-targeted RET/JMP blocks that
+       * are forward targets of a conditional branch, plus unlabeled
+       * fallthrough blocks after a conditional that end in RET/JMP right
+       * before the branch target (the classic early-return cold arm). */
+      for (size_t b = 0; b < nb; b++) {
+        MsLayoutBlock *blk = &bs[b];
+        if (!blk->terminated) {
+          continue;
+        }
+        if (blk->starts_label) {
+          uint32_t lab = blk->label;
+          int fwd_cond = 0;
+          for (size_t i = 0; i < blk->start && i < n; i++) {
+            LangIrOp op = fn->instrs[i].op;
+            if ((op == LIR_JZ || op == LIR_JNZ) &&
+                fn->instrs[i].a == lab) {
+              fwd_cond = 1;
+              break;
+            }
+          }
+          /* An else/exception arm sits after an unconditional jump that
+           * skips it; a hot skip-target after an early return is preceded
+           * by RET instead and stays hot. */
+          int after_jmp = blk->start > 0u &&
+                          fn->instrs[blk->start - 1u].op == LIR_JMP;
+          blk->cold = fwd_cond && after_jmp;
+        } else if (blk->start > 0u && blk->end < n &&
+                   (fn->instrs[blk->start - 1u].op == LIR_JZ ||
+                    fn->instrs[blk->start - 1u].op == LIR_JNZ) &&
+                   fn->instrs[blk->end].op == LIR_LABEL &&
+                   fn->instrs[blk->end].a ==
+                       fn->instrs[blk->start - 1u].a) {
+          blk->cold = 1;
+          blk->cold_needs_label = 1;
+        }
+        (void)nl;
+      }
+      size_t pick = SIZE_MAX;
+      for (size_t b = 0; b < nb; b++) {
+        if (!bs[b].cold) {
+          continue;
+        }
+        int hot_after = 0;
+        for (size_t c = b + 1u; c < nb; c++) {
+          if (!bs[c].cold) {
+            hot_after = 1;
+            break;
+          }
+        }
+        if (hot_after) {
+          pick = b;
+          break;
+        }
+      }
+      if (pick == SIZE_MAX) {
+        free(bs);
+        break;
+      }
+      MsLayoutBlock blk = bs[pick];
+      size_t start = blk.start;
+      size_t end = blk.end;
+      size_t blen = end - start;
+      size_t add = blk.cold_needs_label ? 1u : 0u;
+      if (blk.cold_needs_label && fn->n_labels == UINT32_MAX) {
+        free(bs);
+        ms_issue_internal(issues, "label table overflow in cold layout");
+        return 1;
+      }
+      if (n > SIZE_MAX - add) {
+        free(bs);
+        ms_issue_internal(issues, "instruction count overflow in cold layout");
+        return 1;
+      }
+      size_t new_n = n + add;
+      LangIrInstr *ni =
+          (LangIrInstr *)ms_malloc(new_n, sizeof(LangIrInstr));
+      if (ni == NULL) {
+        free(bs);
+        ms_issue_oom(issues);
+        return 1;
+      }
+      size_t out = 0u;
+      for (size_t i = 0; i < start; i++) {
+        ni[out++] = fn->instrs[i];
+      }
+      for (size_t i = end; i < n; i++) {
+        ni[out++] = fn->instrs[i];
+      }
+      if (blk.cold_needs_label) {
+        uint32_t new_label = fn->n_labels;
+        size_t branch_pos = start - 1u;
+        const LangIrInstr *orig_br = &fn->instrs[branch_pos];
+        LangIrInstr lab;
+        memset(&lab, 0, sizeof(lab));
+        lab.op = LIR_LABEL;
+        lab.type = LANG_IR_NO_INDEX;
+        lab.a = new_label;
+        lab.b = LANG_IR_NO_INDEX;
+        lab.line = orig_br->line;
+        lab.col = orig_br->col;
+        ni[out++] = lab;
+        for (size_t i = start; i < end; i++) {
+          ni[out++] = fn->instrs[i];
+        }
+        /* The branch moved in the output array to the same prefix index
+         * (branch_pos) because only [start,end) was removed after it. */
+        ni[branch_pos].op = orig_br->op == LIR_JZ ? LIR_JNZ : LIR_JZ;
+        ni[branch_pos].a = new_label;
+        fn->n_labels = new_label + 1u;
+        if (st != NULL) {
+          st->cold_branch_inversions++;
+        }
+      } else {
+        for (size_t i = start; i < end; i++) {
+          ni[out++] = fn->instrs[i];
+        }
+      }
+      if (out != new_n) {
+        free(ni);
+        free(bs);
+        ms_issue_internal(issues, "cold layout length mismatch");
+        return 1;
+      }
+      free(fn->instrs);
+      fn->instrs = ni;
+      fn->n_instrs = new_n;
+      free(bs);
+      if (st != NULL) {
+        st->cold_blocks_moved++;
+        st->cold_instrs_moved += blen;
+      }
       *out_changed = 1;
     }
   }
@@ -2085,12 +2345,16 @@ int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
   if (phase_unreachable_blocks(mod, issues) != 0) {
     return 1;
   }
-  for (int round = 0; round < 8; round++) {
+  for (int round = 0; round < 16; round++) {
+    int cold_changed = 0;
     int branch_changed = 0;
+    if (phase_cold_layout(mod, &st, issues, &cold_changed) != 0) {
+      return 1;
+    }
     if (phase_branch_layout(mod, &st, issues, &branch_changed) != 0) {
       return 1;
     }
-    if (!branch_changed) {
+    if (!cold_changed && !branch_changed) {
       break;
     }
     if (phase_unreachable_blocks(mod, issues) != 0) {
@@ -2240,8 +2504,7 @@ int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
       st.globals_after > st.globals_before ||
       st.strings_after > st.strings_before ||
       st.types_after > st.types_before ||
-      st.locals_after > st.locals_before ||
-      instrs_after > instrs_before) {
+      st.locals_after > st.locals_before) {
     ms_issue_internal(issues, "size report underflow");
     return 1;
   }
@@ -2251,7 +2514,13 @@ int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
   st.types_removed = st.types_before - st.types_after;
   st.locals_removed = st.locals_before - st.locals_after;
   st.instrs_after = instrs_after;
-  st.instrs_removed = instrs_before - instrs_after;
+  if (instrs_after > instrs_before) {
+    st.instrs_added = instrs_after - instrs_before;
+    st.instrs_removed = 0u;
+  } else {
+    st.instrs_added = 0u;
+    st.instrs_removed = instrs_before - instrs_after;
+  }
   if (stats != NULL) {
     *stats = st;
   }

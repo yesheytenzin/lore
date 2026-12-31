@@ -157,7 +157,11 @@ static void print_stats(const LangIrMinSizeStats *st) {
          "strings_dead=%zu strings_deduped=%zu "
          "types_before=%zu types_after=%zu types_removed=%zu "
          "locals_before=%zu locals_after=%zu locals_removed=%zu "
-         "instrs_before=%zu instrs_after=%zu instrs_removed=%zu\n",
+         "instrs_before=%zu instrs_after=%zu instrs_removed=%zu "
+         "instrs_added=%zu branches_inverted=%zu cold_blocks_moved=%zu "
+         "cold_branch_inversions=%zu cold_instrs_moved=%zu "
+         "jumps_threaded=%zu jumps_removed=%zu "
+         "conditionals_folded=%zu\n",
          st->functions_before, st->functions_after, st->functions_removed,
          st->functions_dead, st->functions_folded, st->globals_before,
          st->globals_after, st->globals_removed, st->dead_global_stores,
@@ -165,7 +169,11 @@ static void print_stats(const LangIrMinSizeStats *st) {
          st->strings_dead, st->strings_deduped, st->types_before,
          st->types_after, st->types_removed, st->locals_before,
          st->locals_after, st->locals_removed, st->instrs_before,
-         st->instrs_after, st->instrs_removed);
+         st->instrs_after, st->instrs_removed, st->instrs_added,
+         st->branches_inverted, st->cold_blocks_moved,
+         st->cold_branch_inversions, st->cold_instrs_moved,
+         st->jumps_threaded, st->jumps_removed,
+         st->conditionals_folded);
 }
 
 int main(int argc, char **argv) {

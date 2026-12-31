@@ -272,6 +272,129 @@ static int fold_unary(const LangIrInstr *in, const CVal *a, CVal *out) {
   return 0;
 }
 
+/* Constant-fold a checked/unchecked primitive cast when the source value is
+ * a known constant and the destination range proof succeeds. A checked cast
+ * whose constant operand is out of range is deliberately NOT folded so the
+ * runtime R0002 trap is preserved exactly. */
+static uint64_t cast_mask_bits(unsigned bits) {
+  return bits >= 64u ? UINT64_MAX : ((UINT64_C(1) << bits) - 1u);
+}
+
+static int64_t cast_sign_extend(uint64_t v, unsigned bits) {
+  if (bits == 0u) {
+    return 0;
+  }
+  if (bits >= 64u) {
+    return (int64_t)v;
+  }
+  uint64_t mask = cast_mask_bits(bits);
+  v &= mask;
+  uint64_t sign = UINT64_C(1) << (bits - 1u);
+  if ((v & sign) != 0u) {
+    v |= ~mask;
+  }
+  return (int64_t)v;
+}
+
+static int cast_store_result(uint32_t ir_type, uint64_t bits, CVal *out) {
+  out->type = ir_type;
+  switch (ir_type) {
+    case LIR_T_I32:
+      out->i64 = (int64_t)(int32_t)(uint32_t)bits;
+      return 1;
+    case LIR_T_I64:
+      out->i64 = (int64_t)bits;
+      return 1;
+    case LIR_T_U32:
+      out->u64 = (uint64_t)(uint32_t)bits;
+      return 1;
+    case LIR_T_U64:
+      out->u64 = bits;
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+static int fold_cast_const(const LangIrModule *m, const LangIrInstr *in,
+                           const CVal *a, CVal *out) {
+  memset(out, 0, sizeof(*out));
+  out->known = 1;
+  LangTypeKind src = lang_ir_cast_kind(m, a->type, in->b);
+  LangTypeKind dst = lang_ir_cast_kind(m, in->type, in->a);
+  int unchecked = (in->b & LANG_IR_CAST_UNCHECKED) != 0;
+  if (dst == LANG_TYPE_BOOL) {
+    if (src != LANG_TYPE_BOOL) {
+      return 0;
+    }
+    out->type = LIR_T_BOOL;
+    out->u64 = a->u64 != 0u ? 1u : 0u;
+    return 1;
+  }
+  if (!lang_type_kind_is_integer(dst) || lang_type_kind_int_bits(dst) == 0u) {
+    return 0;
+  }
+  unsigned dbits = lang_type_kind_int_bits(dst);
+  int dsigned = lang_type_kind_is_signed_integer(dst);
+  uint64_t bits = 0u;
+  if (src == LANG_TYPE_BOOL) {
+    bits = a->u64 != 0u ? 1u : 0u;
+  } else {
+    if (!lang_type_kind_is_integer(src)) {
+      return 0;
+    }
+    unsigned sbits = lang_type_kind_int_bits(src);
+    if (sbits == 0u) {
+      return 0;
+    }
+    int ssigned = lang_type_kind_is_signed_integer(src);
+    uint64_t raw = 0u;
+    if (is_signed_type(a->type)) {
+      raw = (uint64_t)cval_i64(a);
+    } else {
+      raw = cval_u64(a);
+    }
+    int64_t sval = 0;
+    uint64_t uval = 0;
+    if (ssigned) {
+      sval = cast_sign_extend(raw, sbits);
+      uval = (uint64_t)sval;
+    } else {
+      uval = raw & cast_mask_bits(sbits);
+      sval = (int64_t)uval;
+    }
+    if (!unchecked && !lang_integer_cast_lossless(src, dst)) {
+      int64_t min_s = 0;
+      uint64_t max_u = 0;
+      int dst_is_signed = 0;
+      lang_type_kind_int_bounds(dst, &min_s, &max_u, &dst_is_signed);
+      int bad = 0;
+      if (ssigned) {
+        if (dst_is_signed) {
+          int64_t max_s = (int64_t)max_u;
+          bad = sval < min_s || sval > max_s;
+        } else {
+          bad = sval < 0 || (uint64_t)sval > max_u;
+        }
+      } else {
+        bad = uval > max_u;
+      }
+      if (bad) {
+        return 0; /* keep runtime R0002 trap */
+      }
+    }
+    bits = ssigned ? (uint64_t)sval : uval;
+  }
+  if (dbits < 64u) {
+    uint64_t mask = cast_mask_bits(dbits);
+    bits &= mask;
+    if (dsigned && (bits & (UINT64_C(1) << (dbits - 1u))) != 0u) {
+      bits |= ~mask;
+    }
+  }
+  return cast_store_result(in->type, bits, out);
+}
+
 static int fold_str_cmp(const LangIrModule *m, const CVal *a, const CVal *b,
                         int *cmp) {
   if (a->str >= m->n_strings || b->str >= m->n_strings) {
@@ -848,7 +971,34 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
           }
           sim_push(&sim, a);
         } else {
-          sim_push(&sim, cval_unknown(in->type));
+          uint32_t dst_kind = in->a & LANG_IR_CAST_SRC_MASK;
+          LangTypeKind sk = lang_ir_cast_kind(m, a.type, src_kind);
+          LangTypeKind dk = lang_ir_cast_kind(m, in->type, dst_kind);
+          int checked_elim = (in->b & LANG_IR_CAST_UNCHECKED) == 0u &&
+                             lang_type_kind_is_integer(sk) &&
+                             lang_type_kind_is_integer(dk) &&
+                             !lang_integer_cast_lossless(sk, dk);
+          CVal res;
+          memset(&res, 0, sizeof(res));
+          if (a.known && a.owns_prod &&
+              fold_cast_const(m, in, &a, &res)) {
+            res.owns_prod = 1;
+            res.prod = i;
+            nop_producer(fn, &a);
+            LangIrInstr repl;
+            set_const_instr(&repl, &res, in);
+            *in = repl;
+            changed = 1;
+            if (st != NULL) {
+              st->constants_folded++;
+              if (checked_elim) {
+                st->checks_elided++;
+              }
+            }
+            sim_push(&sim, res);
+          } else {
+            sim_push(&sim, cval_unknown(in->type));
+          }
         }
         break;
       }
@@ -2006,6 +2156,52 @@ static int strength_pass(LangIrFunction *fn, int *out_changed,
       i++;
       continue;
     }
+    /* Integer x & 0 is exactly zero and x | ~0 is exactly all-ones; both
+     * preserve evaluation of x via POP and cannot trap. */
+    if (op->op == LIR_BITAND && push_is_int_zero(rhs)) {
+      LangIrInstr orig = *op;
+      CVal z = cval_unknown(t);
+      z.known = 1;
+      set_pop(rhs);
+      set_const_instr(op, &z, &orig);
+      changed = 1;
+      if (st != NULL) {
+        st->strength_reductions++;
+        st->algebraic_simplifications++;
+      }
+      i++;
+      continue;
+    }
+    if (op->op == LIR_BITOR && push_is_int_allones(rhs, t)) {
+      LangIrInstr orig = *op;
+      CVal ones = cval_unknown(t);
+      ones.known = 1;
+      if (is_signed_type(t)) {
+        ones.i64 = -1;
+      } else {
+        ones.u64 = t == LIR_T_U32 ? (uint64_t)UINT32_MAX : UINT64_MAX;
+      }
+      set_pop(rhs);
+      set_const_instr(op, &ones, &orig);
+      changed = 1;
+      if (st != NULL) {
+        st->strength_reductions++;
+        st->algebraic_simplifications++;
+      }
+      i++;
+      continue;
+    }
+    /* Integer x ^ ~0 is exactly bitwise NOT; evaluate x and invert it. */
+    if (op->op == LIR_BITXOR && push_is_int_allones(rhs, t)) {
+      op->op = LIR_BITNOT;
+      (void)set_nop(rhs);
+      changed = 1;
+      if (st != NULL) {
+        st->strength_reductions++;
+      }
+      i++;
+      continue;
+    }
     /* Integer x % 1 is exactly zero without any possible overflow/trap. */
     if (op->op == LIR_MOD && push_is_int_one(rhs)) {
       LangIrInstr orig = *op;
@@ -2045,11 +2241,17 @@ static int strength_pass(LangIrFunction *fn, int *out_changed,
     if (!identity) {
       continue;
     }
+    LangIrOp ident_op = op->op;
     (void)set_nop(rhs);
     (void)set_nop(op);
     changed = 1;
     if (st != NULL) {
       st->algebraic_simplifications++;
+      if (ident_op == LIR_ADD || ident_op == LIR_SUB || ident_op == LIR_MUL ||
+          ident_op == LIR_DIV || ident_op == LIR_MOD || ident_op == LIR_SHL ||
+          ident_op == LIR_SHR) {
+        st->checks_elided++;
+      }
     }
     i++;
   }

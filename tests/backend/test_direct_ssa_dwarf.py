@@ -634,6 +634,66 @@ def main() -> int:
               (p2.returncode, p2.stdout) == (p1.returncode, p1.stdout),
               f"dup min parity mismatch: {p1!r} vs {p2!r}")
 
+        # 7d. Proof-backed backend check elision and outlined cold trap
+        #     receipt: constant array/string indices, constant-true assert,
+        #     constant nonzero divisor and x+0 elide checks while dynamic
+        #     traps stay live and execute with exact parity.
+        proof_src = tmpd / "proof_min.lore"
+        proof_src.write_text(
+            "fn keep(v: i32) -> i32\n"
+            "  requires v > 0\n"
+            "{\n"
+            "  if v < 0 { assert(false); }\n"
+            "  return 100 / v;\n"
+            "}\n"
+            "fn dyn(v: i32) -> i32 {\n"
+            "  i32[2] b = [7, 8];\n"
+            "  return b[v];\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "  i32[4] a = [1, 2, 3, 4];\n"
+            "  i32 i = a[2];\n"
+            "  str s = \"abc\";\n"
+            "  u32 c = s[1] as u32;\n"
+            "  assert(true);\n"
+            "  i32 d = i / 2;\n"
+            "  i32 z = i + 0;\n"
+            "  print_i32(i + (c as i32) + d + z);\n"
+            "  print_nl();\n"
+            "  print_i32(keep(5));\n"
+            "  print_nl();\n"
+            "  print_i32(dyn(1));\n"
+            "  print_nl();\n"
+            "  return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        proof_min1 = tmpd / "proof_min1"
+        proof_min2 = tmpd / "proof_min2"
+        envp = dict(os.environ)
+        envp["DIRECT_MINSIZE_STATS"] = "1"
+        pr1 = run([str(harness), "emit-exe-min", str(proof_src),
+                   str(proof_min1), "0"], env=envp)
+        check(pr1.returncode == 0, f"proof min emit failed: {pr1.stderr!r}")
+        pr2 = run([str(harness), "emit-exe-min", str(proof_src),
+                   str(proof_min2), "0"], env=envp)
+        check(pr2.returncode == 0 and pr2.stdout == pr1.stdout and
+              proof_min2.read_bytes() == proof_min1.read_bytes(),
+              "proof min output/stats not deterministic")
+        PST = parse_kv(pr1.stdout)
+        check(PST.get("proof_checks_elided", 0) >= 4,
+              f"expected proof checks elided: {PST}")
+        check(PST.get("outlined_trap_functions", 0) >= 4,
+              f"expected outlined trap stubs: {PST}")
+        check(PST.get("outlined_trap_bytes", 0) > 0,
+              f"expected outlined trap byte receipt: {PST}")
+        for p in (proof_min1,):
+            os.chmod(p, 0o755)
+        ppr = run([str(proof_min1)])
+        check(ppr.returncode == 0 and ppr.stdout == "105\n20\n8\n",
+              f"proof min run mismatch: rc={ppr.returncode} "
+              f"out={ppr.stdout!r} err={ppr.stderr!r}")
+
         # 8. Runtime allocator hardening: a synthetic executable calls
         #    __lang_rt_alloc with a size that wraps the +7/-8 alignment
         #    ("wrap") or cannot be mapped ("mmap"); both must trap with the

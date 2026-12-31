@@ -118,7 +118,8 @@ the production executable consumer of this pass (selected by `lang build
 --min-size` and `--emit=elf` for the direct x86-64 backend):
 
 - The direct encoder's emitted code segments (functions, runtime helpers,
-  trap blocks, startup) and data constants become `SpFunction` /
+  shared cold `lang_trap_*` assert/contract/bounds/overflow/divzero/OOM trap
+  stubs, startup) and data constants become `SpFunction` /
   `SpConstant` items in one `CODE`, `RODATA` and `DATA` section; code fixups
   become PC32 relocations and data descriptor pointers become ABS64
   relocations.  `_start` is `entry_function`.  Mutable `.bss` symbols are
@@ -140,7 +141,10 @@ the production executable consumer of this pass (selected by `lang build
   ELF header and 1-2 `PT_LOAD` program headers are emitted.  The deterministic
   `SpSizeReport` is exposed as `DirectX64SizeStats` (function/constant
   counts, dead/folded/merged counts, input/live/output bytes, dead/ICF/merge
-  savings, packed image size).  Verified by the direct harness
+  savings, packed image size, plus `outlined_trap_functions` /
+  `outlined_trap_bytes` byte receipts for surviving outlined cold trap stubs
+  and `proof_checks_elided` from the direct SSA proof-check elimination
+  pass).  Verified by the direct harness
   `emit-sections-exe-min`, `test_direct_ssa_dwarf.py`, `test_direct.py` and
   `test_min_size.py`.
 

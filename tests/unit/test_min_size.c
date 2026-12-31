@@ -251,7 +251,13 @@ static void check_stats_invariants(const LangIrMinSizeStats *st) {
   CHECK(st->types_removed == st->types_before - st->types_after);
   CHECK(st->types_after >= LANG_IR_PRIM_COUNT);
   CHECK(st->locals_removed == st->locals_before - st->locals_after);
-  CHECK(st->instrs_removed == st->instrs_before - st->instrs_after);
+  if (st->instrs_after >= st->instrs_before) {
+    CHECK(st->instrs_added == st->instrs_after - st->instrs_before);
+    CHECK(st->instrs_removed == 0u);
+  } else {
+    CHECK(st->instrs_added == 0u);
+    CHECK(st->instrs_removed == st->instrs_before - st->instrs_after);
+  }
 }
 
 static char *dup_cstr(const char *s) {
@@ -993,7 +999,8 @@ static void test_unreachable_block_removal(void) {
   CHECK(cls_after >= 0);
   if (cls_after >= 0) {
     const LangIrFunction *c2 = &m->funcs[(size_t)cls_after];
-    CHECK(c2->n_labels == old_labels);
+    /* The early-return cold arm is outlined with one synthetic label. */
+    CHECK(c2->n_labels == old_labels + 1u);
   }
   size_t lb = 0u;
   size_t lm = 0u;
@@ -1509,6 +1516,65 @@ static void test_branch_layout_cleanup(void) {
   lang_ir_module_free(m);
 }
 
+static void test_cold_layout_and_branch_stats(void) {
+  const char *src =
+      "fn pick(x: i32) -> i32 {\n"
+      "  if x < 0 { return 0; }\n"
+      "  if x == 5 { return 10; }\n"
+      "  if !(x == 7) { return x + 1; }\n"
+      "  return 42;\n"
+      "}\n"
+      "fn branchy(a: i32, b: i32) -> i32 {\n"
+      "  if a == 0 { return b + 1; } else { return b * 3; }\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(pick(-1) + pick(5) + pick(8) + pick(7));\n"
+      "  print_nl();\n"
+      "  print_i32(branchy(0, 4) + branchy(1, 4));\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrModule *m = NULL;
+  CHECK(lower_source(src, &m) == 0 && m != NULL);
+  if (m == NULL) {
+    return;
+  }
+  LangIrMinSizeStats st;
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  int rc = lang_ir_min_size_module(m, &st, &issues);
+  CHECK(rc == 0 && issues.count == 0);
+  lang_ir_issues_free(&issues);
+  if (rc != 0) {
+    lang_ir_module_free(m);
+    return;
+  }
+  check_stats_invariants(&st);
+  CHECK(st.cold_blocks_moved >= 1u);
+  CHECK(st.cold_instrs_moved >= 1u);
+  CHECK(st.cold_branch_inversions >= 1u);
+  CHECK(st.branches_inverted >= 1u);
+  CHECK(st.instrs_after <= st.instrs_before + st.cold_branch_inversions);
+  lang_ir_issues_init(&issues);
+  CHECK(lang_ir_verify_module(m, &issues) == 0 && issues.count == 0);
+  lang_ir_issues_free(&issues);
+
+  /* Idempotence: a second min-size run must not reorder anything. */
+  LangIrMinSizeStats st2;
+  lang_ir_issues_init(&issues);
+  rc = lang_ir_min_size_module(m, &st2, &issues);
+  CHECK(rc == 0 && issues.count == 0);
+  lang_ir_issues_free(&issues);
+  check_stats_invariants(&st2);
+  CHECK(st2.cold_blocks_moved == 0u);
+  CHECK(st2.cold_branch_inversions == 0u);
+  CHECK(st2.branches_inverted == 0u);
+  CHECK(st2.instrs_added == 0u);
+  CHECK(st2.instrs_removed == 0u);
+  CHECK(st2.jumps_removed == 0u);
+  lang_ir_module_free(m);
+}
+
 int main(void) {
   test_reachability_and_gc();
   test_folding_and_remapping();
@@ -1521,6 +1587,7 @@ int main(void) {
   test_local_compaction_and_renumbering();
   test_type_compaction_and_renumbering();
   test_branch_layout_cleanup();
+  test_cold_layout_and_branch_stats();
   test_determinism();
   test_invalid_ir_fails_closed();
   test_missing_main_fails_closed();

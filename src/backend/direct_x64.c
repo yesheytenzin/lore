@@ -340,6 +340,8 @@ typedef struct Cg {
   size_t len_assert;
   size_t len_contract;
   size_t len_oom;
+  /* Count of provably redundant checks elided using IR constant facts. */
+  size_t proof_checks_elided;
   /* Reserved code labels for traps. */
   size_t lbl_trap_r0001;
   size_t lbl_trap_r0002;
@@ -3680,9 +3682,12 @@ static void emit_cast_value(FnGen *g, const LangIrInstr *in,
   emit_cast_core(g->cg, g->mod, in->type, in->a, src_type, in->b);
 }
 
-/* Integer binary operation with lhs in RAX, rhs in RCX, result in RAX. */
-static void emit_int_binop_core(Cg *cg, const LangIrModule *mod,
-                                LangIrOp op, uint32_t type) {
+/* Integer binary operation with lhs in RAX, rhs in RCX, result in RAX.
+ * skip_divzero/skip_overflow elide checks proven impossible by IR constant
+ * facts; the arithmetic operation itself is unchanged. */
+static void emit_int_binop_core_flags(Cg *cg, const LangIrModule *mod,
+                                      LangIrOp op, uint32_t type,
+                                      int skip_divzero, int skip_overflow) {
   int is64 = type == LIR_T_I64 || type == LIR_T_U64;
   int is_signed = lang_ir_type_is_signed(mod, type);
   switch (op) {
@@ -3690,7 +3695,11 @@ static void emit_int_binop_core(Cg *cg, const LangIrModule *mod,
     case LIR_SUB:
       x_alu_rr(cg, op == LIR_ADD ? ALU_ADD : ALU_SUB, is64, RAX, RCX);
       if (is_signed) {
-        x_jcc_label(cg, CC_O, cg->lbl_trap_r0002);
+        if (!skip_overflow) {
+          x_jcc_label(cg, CC_O, cg->lbl_trap_r0002);
+        } else if (cg != NULL) {
+          cg->proof_checks_elided++;
+        }
       }
       if (!is64 && is_signed) {
         x_movsxd(cg, RAX, RAX);
@@ -3699,7 +3708,11 @@ static void emit_int_binop_core(Cg *cg, const LangIrModule *mod,
     case LIR_MUL:
       x_imul_rr(cg, is64, RAX, RCX);
       if (is_signed) {
-        x_jcc_label(cg, CC_O, cg->lbl_trap_r0002);
+        if (!skip_overflow) {
+          x_jcc_label(cg, CC_O, cg->lbl_trap_r0002);
+        } else if (cg != NULL) {
+          cg->proof_checks_elided++;
+        }
       }
       if (!is64 && is_signed) {
         x_movsxd(cg, RAX, RAX);
@@ -3707,19 +3720,27 @@ static void emit_int_binop_core(Cg *cg, const LangIrModule *mod,
       break;
     case LIR_DIV:
     case LIR_MOD: {
-      x_test_rr(cg, 1, RCX, RCX);
-      x_jcc_label(cg, CC_E, cg->lbl_trap_r0003);
+      if (!skip_divzero) {
+        x_test_rr(cg, 1, RCX, RCX);
+        x_jcc_label(cg, CC_E, cg->lbl_trap_r0003);
+      } else if (cg != NULL) {
+        cg->proof_checks_elided++;
+      }
       if (is_signed) {
-        size_t lbl_ok = cg_label_new(cg);
-        uint64_t minv = is64 ? (uint64_t)INT64_MIN
-                             : (uint64_t)(int64_t)INT32_MIN;
-        x_mov_imm64(cg, RDX, minv);
-        x_alu_rr(cg, ALU_CMP, 1, RAX, RDX);
-        x_jcc_label(cg, CC_NE, lbl_ok);
-        x_alu_imm(cg, ALU_CMP, 1, RCX, -1);
-        x_jcc_label(cg, CC_NE, lbl_ok);
-        x_jmp_label(cg, cg->lbl_trap_r0002);
-        cg_label_def(cg, lbl_ok);
+        if (!skip_overflow) {
+          size_t lbl_ok = cg_label_new(cg);
+          uint64_t minv = is64 ? (uint64_t)INT64_MIN
+                               : (uint64_t)(int64_t)INT32_MIN;
+          x_mov_imm64(cg, RDX, minv);
+          x_alu_rr(cg, ALU_CMP, 1, RAX, RDX);
+          x_jcc_label(cg, CC_NE, lbl_ok);
+          x_alu_imm(cg, ALU_CMP, 1, RCX, -1);
+          x_jcc_label(cg, CC_NE, lbl_ok);
+          x_jmp_label(cg, cg->lbl_trap_r0002);
+          cg_label_def(cg, lbl_ok);
+        } else if (cg != NULL) {
+          cg->proof_checks_elided++;
+        }
         emit_cqto(cg, is64);
         x_div_rr(cg, is64, 1, RCX);
       } else {
@@ -3763,6 +3784,11 @@ static void emit_int_binop_core(Cg *cg, const LangIrModule *mod,
     default:
       break;
   }
+}
+
+static void emit_int_binop_core(Cg *cg, const LangIrModule *mod,
+                                LangIrOp op, uint32_t type) {
+  emit_int_binop_core_flags(cg, mod, op, type, 0, 0);
 }
 
 static void emit_int_binop(FnGen *g, const LangIrInstr *in, size_t lhs_slot,
@@ -5322,6 +5348,96 @@ static void ssa_emit_write_fd_literal(Cg *cg, int dsym, size_t len, int fd) {
   x_syscall(cg);
 }
 
+/* Return the single defining SSA instruction for vreg `v`, or NULL when it
+ * is a parameter/phi/no definition. */
+static const LangSsaInstr *ssa_vreg_def(const LangSsaFunction *sf,
+                                        uint32_t v) {
+  if (sf == NULL || v >= sf->n_vregs) {
+    return NULL;
+  }
+  uint32_t di = sf->vregs[v].def_instr;
+  if (di == LANG_SSA_NONE || (size_t)di >= sf->n_instrs) {
+    return NULL;
+  }
+  return &sf->instrs[di];
+}
+
+/* Constant integer/literal facts for an SSA vreg. Returns 1 only for literal
+ * push definitions; out_signed selects the signedness of the stored bits. */
+static int ssa_vreg_int_const(const LangSsaFunction *sf, uint32_t v,
+                              int64_t *out_i, uint64_t *out_u,
+                              int *out_signed) {
+  const LangSsaInstr *d = ssa_vreg_def(sf, v);
+  if (d == NULL) {
+    return 0;
+  }
+  switch (d->op) {
+    case LIR_PUSH_I32:
+      if (out_i != NULL) *out_i = (int64_t)(int32_t)d->i64;
+      if (out_u != NULL) *out_u = (uint64_t)(int64_t)(int32_t)d->i64;
+      if (out_signed != NULL) *out_signed = 1;
+      return 1;
+    case LIR_PUSH_I64:
+      if (out_i != NULL) *out_i = d->i64;
+      if (out_u != NULL) *out_u = (uint64_t)d->i64;
+      if (out_signed != NULL) *out_signed = 1;
+      return 1;
+    case LIR_PUSH_U32:
+      if (out_u != NULL) *out_u = (uint64_t)(uint32_t)d->u64;
+      if (out_i != NULL) *out_i = (int64_t)(uint64_t)(uint32_t)d->u64;
+      if (out_signed != NULL) *out_signed = 0;
+      return 1;
+    case LIR_PUSH_U64:
+      if (out_u != NULL) *out_u = d->u64;
+      if (out_i != NULL) *out_i = (int64_t)d->u64;
+      if (out_signed != NULL) *out_signed = 0;
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/* True when SSA vreg `idx` is a literal constant provably inside [0,len). */
+static int ssa_index_in_bounds(const LangSsaFunction *sf, uint32_t idx,
+                               uint64_t len) {
+  int64_t sv = 0;
+  uint64_t uv = 0;
+  int is_signed = 0;
+  if (!ssa_vreg_int_const(sf, idx, &sv, &uv, &is_signed)) {
+    return 0;
+  }
+  if (is_signed) {
+    if (sv < 0) {
+      return 0;
+    }
+    return (uint64_t)sv < len;
+  }
+  return uv < len;
+}
+
+/* True when SSA vreg `v` is PUSH_STR with a valid module string index and
+ * `idx` is a literal inside its byte length. */
+static int ssa_str_index_in_bounds(const LangIrModule *mod,
+                                   const LangSsaFunction *sf, uint32_t strv,
+                                   uint32_t idxv, uint64_t *out_len) {
+  const LangSsaInstr *d = ssa_vreg_def(sf, strv);
+  if (d == NULL || d->op != LIR_PUSH_STR ||
+      (size_t)d->a >= mod->n_strings) {
+    return 0;
+  }
+  uint64_t len = (uint64_t)mod->strings[d->a].len;
+  if (out_len != NULL) {
+    *out_len = len;
+  }
+  return ssa_index_in_bounds(sf, idxv, len);
+}
+
+/* Constant-true bool vreg proof for assert/contract elision. */
+static int ssa_bool_const_true(const LangSsaFunction *sf, uint32_t v) {
+  const LangSsaInstr *d = ssa_vreg_def(sf, v);
+  return d != NULL && d->op == LIR_PUSH_BOOL && d->u64 != 0u;
+}
+
 static void ssa_emit_user_call(Cg *cg, const LangIrModule *mod,
                                const SsaFnPlan *p,
                                const LangSsaInstr *in) {
@@ -5420,11 +5536,19 @@ static void ssa_emit_builtin_call(Cg *cg, const SsaFnPlan *p,
       ssa_emit_write_fd_literal(cg, cg->ds_nl, cg->len_nl, 2);
       break;
     case LIR_B_ASSERT:
+      if (ssa_bool_const_true(&p->sf, u0)) {
+        cg->proof_checks_elided++;
+        break;
+      }
       ssa_load_vreg(p, cg, u0, RAX);
       x_test_rr(cg, 1, RAX, RAX);
       x_jcc_label(cg, CC_E, cg->lbl_trap_assert);
       break;
     case LIR_B_CONTRACT:
+      if (ssa_bool_const_true(&p->sf, u0)) {
+        cg->proof_checks_elided++;
+        break;
+      }
       ssa_load_vreg(p, cg, u0, RAX);
       x_test_rr(cg, 1, RAX, RAX);
       x_jcc_label(cg, CC_E, cg->lbl_trap_contract);
@@ -5531,7 +5655,11 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
       uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
       ssa_load_vreg(p, cg, u0, RCX);
       ssa_load_vreg(p, cg, u1, RAX);
-      emit_bounds_check_imm(cg, len);
+      if (ssa_index_in_bounds(&p->sf, u1, len)) {
+        cg->proof_checks_elided++;
+      } else {
+        emit_bounds_check_imm(cg, len);
+      }
       x_shift_imm(cg, SH_SHL, 1, RAX, 3u);
       x_alu_rr(cg, ALU_ADD, 1, RAX, RCX);
       x_mov_rm(cg, RAX, RAX, 0);
@@ -5542,7 +5670,11 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
       const LangIrType *t = &mod->types[in->type];
       uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
       ssa_load_vreg(p, cg, u1, RAX);
-      emit_bounds_check_imm(cg, len);
+      if (ssa_index_in_bounds(&p->sf, u1, len)) {
+        cg->proof_checks_elided++;
+      } else {
+        emit_bounds_check_imm(cg, len);
+      }
       uint64_t bytes = 8u * (len == 0u ? 1u : len);
       x_mov_imm64(cg, RDI, bytes);
       x_call_name(cg, "__lang_rt_alloc");
@@ -5636,8 +5768,12 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
     case LIR_STR_GET:
       ssa_load_vreg(p, cg, u0, RCX);
       ssa_load_vreg(p, cg, u1, RAX);
-      x_mov_rm(cg, RDX, RCX, 8);
-      emit_bounds_check_rdx(cg);
+      if (ssa_str_index_in_bounds(mod, &p->sf, u0, u1, NULL)) {
+        cg->proof_checks_elided++;
+      } else {
+        x_mov_rm(cg, RDX, RCX, 8);
+        emit_bounds_check_rdx(cg);
+      }
       x_mov_rm(cg, RCX, RCX, 0);
       x_alu_rr(cg, ALU_ADD, 1, RAX, RCX);
       x_movzx_rm8(cg, RAX, RAX, 0);
@@ -5696,7 +5832,12 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
       } else {
         ssa_load_vreg(p, cg, u0, RAX);
         ssa_load_vreg(p, cg, u1, RCX);
-        emit_int_binop_core(cg, mod, LIR_ADD, in->type);
+        int64_t li = 0;
+        int64_t ri = 0;
+        int have_l = ssa_vreg_int_const(&p->sf, u0, &li, NULL, NULL);
+        int have_r = ssa_vreg_int_const(&p->sf, u1, &ri, NULL, NULL);
+        int skip_ovf = (have_l && li == 0) || (have_r && ri == 0);
+        emit_int_binop_core_flags(cg, mod, LIR_ADD, in->type, 0, skip_ovf);
       }
       ssa_store_vreg(p, cg, in->dest, RAX);
       break;
@@ -5710,7 +5851,48 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
       } else {
         ssa_load_vreg(p, cg, u0, RAX);
         ssa_load_vreg(p, cg, u1, RCX);
-        emit_int_binop_core(cg, mod, in->op, in->type);
+        int skip_zero = 0;
+        int skip_ovf = 0;
+        if (in->op == LIR_DIV) {
+          int64_t ri = 0;
+          uint64_t ru = 0;
+          int rs = 0;
+          if (ssa_vreg_int_const(&p->sf, u1, &ri, &ru, &rs)) {
+            if (ru != 0u) {
+              skip_zero = 1;
+              if (rs && lang_ir_type_is_signed(mod, in->type) && ri != -1) {
+                skip_ovf = 1;
+              } else if (rs && lang_ir_type_is_signed(mod, in->type) &&
+                         ri == -1) {
+                int64_t li = 0;
+                int ls = 0;
+                if (ssa_vreg_int_const(&p->sf, u0, &li, NULL, &ls) &&
+                    ls) {
+                  int64_t minv = in->type == LIR_T_I64
+                                     ? INT64_MIN
+                                     : (int64_t)INT32_MIN;
+                  if (li != minv) {
+                    skip_ovf = 1;
+                  }
+                }
+              }
+            }
+          }
+        } else if (in->op == LIR_MUL) {
+          int64_t li = 0;
+          int64_t ri = 0;
+          int have_l = ssa_vreg_int_const(&p->sf, u0, &li, NULL, NULL);
+          int have_r = ssa_vreg_int_const(&p->sf, u1, &ri, NULL, NULL);
+          skip_ovf = (have_l && (li == 0 || li == 1)) ||
+                     (have_r && (ri == 0 || ri == 1));
+        } else {
+          int64_t ri = 0;
+          if (ssa_vreg_int_const(&p->sf, u1, &ri, NULL, NULL) && ri == 0) {
+            skip_ovf = 1;
+          }
+        }
+        emit_int_binop_core_flags(cg, mod, in->op, in->type, skip_zero,
+                                  skip_ovf);
       }
       ssa_store_vreg(p, cg, in->dest, RAX);
       break;
@@ -5722,7 +5904,35 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
     case LIR_SHR:
       ssa_load_vreg(p, cg, u0, RAX);
       ssa_load_vreg(p, cg, u1, RCX);
-      emit_int_binop_core(cg, mod, in->op, in->type);
+      if (in->op == LIR_MOD) {
+        uint64_t ru = 0;
+        int rs = 0;
+        int skip_zero = 0;
+        int skip_ovf = 0;
+        if (ssa_vreg_int_const(&p->sf, u1, NULL, &ru, &rs) && ru != 0u) {
+          skip_zero = 1;
+          if (rs && lang_ir_type_is_signed(mod, in->type)) {
+            int64_t ri = (int64_t)ru;
+            if (ri != -1) {
+              skip_ovf = 1;
+            } else {
+              int64_t li = 0;
+              int ls = 0;
+              if (ssa_vreg_int_const(&p->sf, u0, &li, NULL, &ls) && ls) {
+                int64_t minv = in->type == LIR_T_I64 ? INT64_MIN
+                                                     : (int64_t)INT32_MIN;
+                if (li != minv) {
+                  skip_ovf = 1;
+                }
+              }
+            }
+          }
+        }
+        emit_int_binop_core_flags(cg, mod, LIR_MOD, in->type, skip_zero,
+                                  skip_ovf);
+      } else {
+        emit_int_binop_core(cg, mod, in->op, in->type);
+      }
       ssa_store_vreg(p, cg, in->dest, RAX);
       break;
     case LIR_EQ:
@@ -8238,11 +8448,13 @@ int direct_x64_analyze_module(const LangIrModule *mod,
 /* Section-level `--min-size` executable lowering (size_pass-backed)      */
 /* ---------------------------------------------------------------------- */
 
-static void min_size_stats_fill(const SpSizeReport *r,
+static void min_size_stats_fill(const SpResult *res,
+                                size_t proof_checks_elided,
                                 DirectX64SizeStats *st) {
-  if (st == NULL || r == NULL) {
+  if (st == NULL || res == NULL) {
     return;
   }
+  const SpSizeReport *r = &res->report;
   memset(st, 0, sizeof(*st));
   st->input_functions = r->input_function_count;
   st->output_functions = r->output_function_count;
@@ -8265,6 +8477,16 @@ static void min_size_stats_fill(const SpSizeReport *r,
   st->output_data_bytes = r->output_data_bytes;
   st->output_payload_bytes = r->output_payload_bytes;
   st->output_image_bytes = r->output_image_bytes;
+  st->proof_checks_elided = proof_checks_elided;
+  for (size_t i = 0; i < res->function_count; i++) {
+    const SpOutputFunction *of = &res->functions[i];
+    if (of->name != NULL && strncmp(of->name, "lang_trap_", 10u) == 0) {
+      st->outlined_trap_functions++;
+      if (of->size <= SIZE_MAX - st->outlined_trap_bytes) {
+        st->outlined_trap_bytes += of->size;
+      }
+    }
+  }
 }
 
 /* Translate one direct code fixup into a size_pass PC32 relocation. */
@@ -8892,7 +9114,7 @@ int direct_x64_emit_executable_min_size_ex(const LangIrModule *mod,
     goto min_done;
   }
   if (stats != NULL) {
-    min_size_stats_fill(&res.report, stats);
+    min_size_stats_fill(&res, cg.proof_checks_elided, stats);
   }
   *out_buf = out.data;
   *out_len = out.len;

@@ -234,6 +234,62 @@ def main() -> int:
         check("main" in asm_opt1.stdout and "add_a" in asm_opt1.stdout,
               "expected representative/main symbols missing from assembly")
 
+        # Hot-cold layout: early-return and if/else cold arms are moved out
+        # of the hot fallthrough path, with deterministic stats and exact
+        # execution parity.
+        cold_src = tmp / "cold.lore"
+        cold_src.write_text(
+            "fn order(x: i32, y: i32) -> i32 {\n"
+            "  if x < 0 { return 0; }\n"
+            "  if x == 5 { return 10; }\n"
+            "  if !(x == 7) { return x + y; }\n"
+            "  return 42;\n"
+            "}\n"
+            "fn pick(a: i32, b: i32) -> i32 {\n"
+            "  if a == 0 { return b + 1; } else { return b * 3; }\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "  print_i32(order(-1, 2)); print_nl();\n"
+            "  print_i32(order(5, 2)); print_nl();\n"
+            "  print_i32(order(8, 2)); print_nl();\n"
+            "  print_i32(order(7, 2)); print_nl();\n"
+            "  print_i32(pick(0, 4)); print_nl();\n"
+            "  print_i32(pick(1, 4)); print_nl();\n"
+            "  return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        cold_want = "0\n10\n10\n42\n5\n12\n"
+        cr = run_cmd([harness, "stats", cold_src, 1, 0])
+        check(cr.returncode == 0, f"cold stats failed: {cr.stderr}")
+        cst = parse_stats(cr.stdout)
+        check(cst.get("cold_blocks_moved", 0) >= 1,
+              f"expected cold blocks moved: {cst}")
+        check(cst.get("cold_branch_inversions", 0) >= 1,
+              f"expected cold branch inversions: {cst}")
+        check(cst.get("branches_inverted", 0) >= 1,
+              f"expected NOT;JZ inversion: {cst}")
+        cr2 = run_cmd([harness, "stats", cold_src, 1, 0])
+        check(cr.returncode == 0 and cr2.stdout == cr.stdout,
+              "cold-layout stats not deterministic")
+        cold_orig = tmp / "cold_orig.elf"
+        cold_min = tmp / "cold_min.elf"
+        r = run_cmd([harness, "emit-exe", cold_src, cold_orig, 0, 0])
+        check(r.returncode == 0, f"cold orig emit failed: {r.stderr}")
+        r = run_cmd([harness, "emit-exe", cold_src, cold_min, 1, 0])
+        check(r.returncode == 0, f"cold min emit failed: {r.stderr}")
+        if platform.system() == "Linux" and platform.machine() in (
+            "x86_64", "AMD64"
+        ):
+            os.chmod(cold_orig, 0o755)
+            os.chmod(cold_min, 0o755)
+            co = run_cmd([cold_orig])
+            cm = run_cmd([cold_min])
+            check(co.returncode == 0 and co.stdout == cold_want,
+                  f"cold orig output: {co.returncode} {co.stdout!r}")
+            check(cm.returncode == co.returncode and cm.stdout == co.stdout,
+                  f"cold min parity mismatch: {cm!r} vs {co!r}")
+
         # No-op safety on a normal program with nothing to fold.
         fib_src = ROOT / "tests" / "vm" / "fib.lore"
         if fib_src.exists():

@@ -1669,6 +1669,83 @@ static void test_optimizer_all_levels_execution_parity(void) {
 }
 #endif
 
+static void test_optimizer_proof_check_elision(void) {
+  const char *src =
+      "fn ops(x: i32, y: i32) -> i32 {\n"
+      "  i32 z = x | -1;\n"
+      "  i32 q = x & 0;\n"
+      "  i32 n = x ^ -1;\n"
+      "  i32 s = y + 0;\n"
+      "  i32 m = y * 1;\n"
+      "  i32 d = y / 1;\n"
+      "  return z + q + n + s + m + d;\n"
+      "}\n"
+      "fn casts() -> i32 {\n"
+      "  u32 a = 7u32;\n"
+      "  i32 b = a as i32;\n"
+      "  i64 c = b as i64;\n"
+      "  i32 d = 100 as u16 as i32;\n"
+      "  return (c as i32) + d;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(ops(5, 3));\n"
+      "  print_nl();\n"
+      "  print_i32(casts());\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *irm = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "proof-check fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm != NULL) {
+    LangIrOptimizeStats st;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(irm, 1, &issues, &st) == 0 &&
+              issues.count == 0,
+          "proof-check fixture optimizes at -O1");
+    lang_ir_issues_free(&issues);
+    check(st.strength_reductions >= 3u,
+          "x|~0, x&0 and x^~0 are strength reduced");
+    check(st.algebraic_simplifications >= 3u,
+          "identity ops are algebraically simplified");
+    check(st.constants_folded >= 3u,
+          "in-range constant casts fold to literal pushes");
+    check(st.checks_elided >= 5u,
+          "proof-backed casts and identities elide runtime checks");
+    size_t alen = 0;
+    char *text = emit_ir_to_string(irm, &alen);
+    check(text != NULL, "proof-check optimized IR dumps");
+    if (text != NULL) {
+      check(strstr(text, "bitnot") != NULL,
+            "x ^ ~0 becomes bitnot");
+      check(strstr(text, "107") != NULL,
+            "constant checked casts fold into the final literal");
+      free(text);
+    }
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+          "proof-check optimized IR verifies");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "2\n107\n");
+  const char *trap_src =
+      "fn narrow(v: i32) -> i32 { return (v as u8) as i32; }\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(narrow(200));\n"
+      "  print_nl();\n"
+      "  print_i32(narrow(300));\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(trap_src, 101, "200\n");
+#endif
+}
+
 static void test_try_coalesce_drop_lower(void) {
   const char *src =
       "enum A { Bad }\n"
@@ -1941,6 +2018,7 @@ int main(void) {
   test_optimizer_loop_hoist_stats();
   test_optimizer_unroll_and_strength_stats();
   test_optimizer_all_levels_execution_parity();
+  test_optimizer_proof_check_elision();
   test_lower_test_module();
   test_generics_lower();
   printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);

@@ -98,10 +98,15 @@ typedef struct LangIrMinSizeStats {
   size_t locals_removed;  /* total decrease: dead/folded + pruned locals */
   size_t instrs_before;
   size_t instrs_after;
-  size_t instrs_removed;
+  size_t instrs_removed;   /* net reduction (0 when layout added labels) */
+  size_t instrs_added;     /* synthetic cold-layout label instructions */
   size_t jumps_threaded;     /* jumps retargeted past trampoline labels */
   size_t jumps_removed;      /* unconditional jumps dropped (fallthrough) */
   size_t conditionals_folded;/* conditional branch-to-fallthrough -> POP */
+  size_t branches_inverted;  /* NOT;JZ/JNZ -> inverted branch, NOT removed */
+  size_t cold_blocks_moved;  /* cold RET/JMP blocks laid out after hot code */
+  size_t cold_branch_inversions; /* hot fallthrough branches retargeted cold */
+  size_t cold_instrs_moved;  /* instructions relocated by cold layout */
 } LangIrMinSizeStats;
 
 /* Zero-initialize a stats record. Safe on NULL. */
