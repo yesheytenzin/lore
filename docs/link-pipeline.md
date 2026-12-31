@@ -295,6 +295,69 @@ same ET_REL/archive inputs as executable linking:
   and needed library names: no timestamps, paths, build IDs, or randomized
   ordering; repeated links are byte-identical.
 
+## Dynamic executables (`lang link --dynamic`)
+
+`LANG_LINK_OUTPUT_DYNAMIC` / `lang link --dynamic` / `--dynamic-linker PATH`
+(and `elf_link_dynamic()`) emits a deterministic Linux x86-64 dynamic
+executable (`ET_EXEC`) from the same ET_REL/archive inputs:
+
+- **Layout**: base virtual address defaults to `0x400000` (page-aligned
+  override allowed) with two `PT_LOAD` segments (R+X headers/text/`rodata`/
+  dynamic read-only tables and a separate R+W data/GOT/`dynamic`/`bss`
+  segment), `PT_DYNAMIC`, a non-executable `PT_GNU_STACK`, and a `PT_INTERP`
+  program header selecting the dynamic linker.  The interpreter defaults to
+  `/lib64/ld-linux-x86-64.so.2` and is overridden by `--dynamic-linker PATH`
+  or `LinkOptions.dynamic_linker`; an `.interp` section is emitted for the
+  interpreter string.  There is no RWX segment.
+- **Entry and startup**: entry selection follows the executable rules.
+  `--entry SYM` uses that symbol directly.  With AUTO, an input-defined
+  `_start` (for example from `--crt /usr/lib/crt1.o` or `crti.o`) is the entry
+  point; otherwise a generated `_start` aligns the stack, passes `argc`,
+  `argv`, and `envp` to `main`, calls `main`, and then calls libc `exit`
+  through a generated PLT slot.  `--crt PATH` (repeatable, `--crt=PATH`)
+  adds a CRT object file to the link before positional inputs; CRT objects
+  are ordinary ET_REL inputs (their `.text`/`.rodata`/`.data`/`.bss`
+  sections participate in the normal merge, and system `crt1.o` works with
+  its `_start`/`__libc_start_main` GOT references).  `.init`/`.fini`/
+  `.init_array` sections are not merged.
+- **Dynamic tables**: `.dynsym`/`.dynstr`/`.hash` (SysV ELF hash),
+  `.rela.dyn`, `.rela.plt`, `.plt`, `.got`, `.got.plt`, `.dynamic`; the
+  dynamic section contains `DT_HASH`, `DT_STRTAB`, `DT_SYMTAB`, `DT_STRSZ`,
+  `DT_SYMENT`, `DT_NEEDED` entries, `DT_RELA`/`DT_RELASZ`/`DT_RELAENT`/
+  `DT_RELACOUNT` when needed, `DT_PLTGOT`/`DT_PLTRELSZ`/`DT_PLTREL`/
+  `DT_JMPREL` when `JUMP_SLOT` entries exist, and eager-binding
+  `DT_BIND_NOW`/`DT_FLAGS(DF_BIND_NOW)`/`DT_FLAGS_1(DF_1_NOW)` plus
+  `DT_NULL`.  Defined globals are exported in `.dynsym`; referenced
+  undefined globals (for example `puts`, `printf`, `exit`,
+  `__libc_start_main`) become undefined dynamic symbols resolved by the
+  loader.
+- **Libraries**: `--needed LIB` (repeatable) or `LinkOptions.needed_libraries`
+  adds explicit `DT_NEEDED` names; `.so` positional inputs are accepted for
+  dynamic output and add their `DT_SONAME` (or input basename) as
+  `DT_NEEDED` entries while being removed from the ET_REL merge.  With the
+  CLI, `--dynamic` defaults to `DT_NEEDED libc.so.6` unless `--needed` is
+  given or a `.so` positional input is present; `--needed` values precede
+  `.so`-derived names.  A custom `.so` stub can therefore satisfy all
+  undefined symbols without pulling in system libc (for example with
+  `LD_LIBRARY_PATH` at runtime).
+- **Relocations/PLT/GOT**: `GOTPCREL`-family relocations allocate writable
+  `.got` slots (defined section targets get `R_X86_64_RELATIVE`, undefined
+  targets get `R_X86_64_GLOB_DAT`); undefined `PLT32` calls allocate a
+  16-byte `.plt` stub and `.got.plt` `R_X86_64_JUMP_SLOT` entry in
+  `.rela.plt`; `R_X86_64_64` in writable data targeting a defined section is
+  resolved statically (ET_EXEC fixed base, no dynamic relocation), targeting
+  an undefined symbol gets a dynamic `R_X86_64_64` entry; PC-relative
+  relocations against defined section symbols are resolved at link time;
+  `R_X86_64_32`/`32S` are accepted for absolute symbols and, in dynamic
+  ET_EXEC mode, for defined section symbols too.  `--force-plt` routes
+  defined global function calls through PLT stubs as in shared output.
+  Failures use the same structured relocation diagnostics as other modes.
+- **GC/ICF**: dynamic output currently ignores `--gc-sections`/`--icf`
+  (all allocated input sections are preserved), like shared output.
+- **Determinism**: output is a pure function of input bytes, options,
+  dynamic linker path and needed-library names/order; repeated links are
+  byte-identical.
+
 ## Atomic output
 
 `lang_link_files` and `lang_link_write_file_atomic` create a temporary file
@@ -341,9 +404,11 @@ For `--emit=obj`-style merged output, set
 `opts.output_kind = LANG_LINK_OUTPUT_RELOCATABLE` and pass the merged object
 as output.  Set `LANG_LINK_OUTPUT_SHARED` (or call `elf_link_shared()` for
 the lower-level API) for a shared object; `.so` inputs are accepted in that
-mode and become `DT_NEEDED` dependencies automatically.  Diagnostics can be
-routed to JSON by installing `on_diagnostic` and calling
-`lang_link_render_diagnostic(..., 1)`.
+mode and become `DT_NEEDED` dependencies automatically.  Set
+`LANG_LINK_OUTPUT_DYNAMIC` with `opts.dynamic_linker` and
+`opts.needed_libraries` (or call `elf_link_dynamic()`) for a dynamic
+executable.  Diagnostics can be routed to JSON by installing
+`on_diagnostic` and calling `lang_link_render_diagnostic(..., 1)`.
 
 ## Tests
 
@@ -385,6 +450,7 @@ Run:
 ```sh
 python3 tests/build/test_link_pipeline.py
 python3 tests/build/test_shared_link.py
+python3 tests/build/test_dynamic_link.py
 ```
 
 `tests/build/test_shared_link.py` compiles `tests/build/shared_link_harness.c`
@@ -396,6 +462,19 @@ consistency (including ELF hash lookup), `.dynamic` tags and targets,
 handling, optional `.symtab` emission, and `dlopen`/`ctypes` smoke tests for
 exported functions/data, `RELATIVE` pointers, `GLOB_DAT`, `JUMP_SLOT`/PLT,
 dynamic `R_X86_64_64` and forced PLT.
+
+`tests/build/test_dynamic_link.py` compiles
+`tests/build/dynamic_link_harness.c` (and the shared harness to build a
+stub `.so`) and checks `--dynamic`/`--dynamic-linker`/`--needed`/`--crt`
+CLI and API output: `ET_EXEC` + `PT_INTERP`/`PT_DYNAMIC`/two `PT_LOAD`
+invariants, `DT_NEEDED`, `.dynsym` undefined `puts`, `.rela.plt`
+`JUMP_SLOT` for `puts`/`exit`, `BIND_NOW` tags, determinism across
+`elf_link_dynamic`/pipeline/CLI, execution of a handcrafted object against
+system libc (including piped stdout and exit status), a C program compiled
+with the system compiler when available, a `--crt` object supplying
+`_start` (plus system `crt1.o` when present), a custom `.so` stub used as a
+`DT_NEEDED` dependency without libc, `readelf -h/-l/-S/-d/-r/-s` diagnostics
+when `readelf` is present, and CLI validation/diagnostic errors.
 
 ## Static PIE
 
@@ -414,15 +493,22 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
 
 ## Limitations
 
-- **Freestanding executables/PIE**: `--pie` / `--emit=pie` emits a
+- **Freestanding vs dynamic**: default executables and `--pie`/`--emit=pie`
+  remain freestanding (no `PT_INTERP`, CRT or libc); `--emit=pie` emits a
   self-relocating static PIE (`ET_DYN` with `PT_DYNAMIC` and
-  `R_X86_64_RELATIVE` entries) at base 0, but executables still have no
-  dynamic linking, `PT_INTERP`, CRT startup files, libc, or runtime library
-  search.  `--shared` emits loadable shared libraries (`DT_NEEDED` inputs
-  are supported for `--shared` output only), but no dynamic executable
-  output, lazy binding, symbol interposition, rpath/soname generation,
-  symbol versioning, TLS, or `.so` input diagnostics beyond dynamic symbol
-  resolution are provided.
+  `R_X86_64_RELATIVE` entries) at base 0.  `--dynamic` / `--dynamic-linker`
+  / `--crt` emit a dynamic `ET_EXEC` executable with `PT_INTERP`,
+  `DT_NEEDED`, `PT_DYNAMIC`, PLT/GOT and CRT object inputs.  Dynamic
+  executables are fixed-base `ET_EXEC` (no dynamic `ET_DYN`/PIE executable
+  mode), always use eager `BIND_NOW` binding (no lazy PLT resolver,
+  `DT_JMPREL` without `BIND_NOW` is not generated), and do not emit
+  `DT_SONAME`, `DT_RPATH`/`DT_RUNPATH`, symbol versioning (`DT_VERSYM`/
+  `DT_VERNEED`), GNU hash, `DT_INIT_ARRAY`/CTORS or TLS relocations.
+  `.so` inputs are accepted only for `--shared`/`--dynamic` output, and
+  `.init`/`.fini` CRT sections are ignored (CRT objects work through their
+  `.text` code and normal relocations).  `--shared` emits loadable shared
+  libraries without symbol interposition (defined symbols are bound
+  locally via `RELATIVE`).
 - **Archive/linker-script limits**: `ar` archives are supported for ordinary
   ELF64 ET_REL members, but thin archives, 32-bit/big-endian members,
   non-ELF members, linker scripts and `--start-group` semantics are not.

@@ -61,22 +61,38 @@ FFI ABI target and benchmark competitor.
   check `fflush(stdout)`/`ferror(stdout)` and return exit 2 on stdout write
   failure.
 
-`lang link [-o PATH] [--relocatable|--pie|--shared] [--entry SYM] [--force-plt]
-[--gc-sections] [--icf] [--min-size] [--json] <object.o|lib.a|lib.so>...` links
-ELF64 x86-64 relocatable objects and Unix `ar` archives (`.a`, ELF64 ET_REL
-members extracted on demand) with the built-in linker
-(sections/symbols/relocations/PLT/GOT, optional executable section GC,
-optional `--pie` static ET_DYN PIE, optional `--icf` identical-section folding
-backed by `src/backend/size_pass.c`, `--min-size` = GC + ICF, deterministic
-atomic output).  `--shared` emits a deterministic ET_DYN shared object with
-`.dynsym`/`.dynstr`/`.hash`, `.rela.dyn`/`.rela.plt`, `.plt`, `.got`/`.got.plt`,
-exported global symbols, dynamic `RELATIVE`/`GLOB_DAT`/`JUMP_SLOT`/`R_X86_64_64`
-relocations and eager `BIND_NOW` binding; with `--shared`, `.so` inputs are
-accepted and become `DT_NEEDED` dependencies (resolved to `DT_SONAME` or the
-input basename), while executable/PIE/relocatable output rejects `.so` inputs.
-`--shared` cannot be combined with `--pie` or `--relocatable`; GC/ICF are
-currently ignored for shared output (as for relocatable output).  Relocation
-failures report type, section, offset and symbol.
+`lang link [-o PATH] [--relocatable|--pie|--shared|--dynamic]
+[--dynamic-linker PATH] [--needed LIB]... [--crt PATH]... [--entry SYM]
+[--force-plt] [--gc-sections] [--icf] [--min-size] [--json]
+<object.o|lib.a|lib.so>...` links ELF64 x86-64 relocatable objects and Unix
+`ar` archives (`.a`, ELF64 ET_REL members extracted on demand) with the
+built-in linker (sections/symbols/relocations/PLT/GOT, optional executable
+section GC, optional `--pie` static ET_DYN PIE, optional `--icf`
+identical-section folding backed by `src/backend/size_pass.c`, `--min-size` =
+GC + ICF, deterministic atomic output).  `--shared` emits a deterministic
+ET_DYN shared object with `.dynsym`/`.dynstr`/`.hash`, `.rela.dyn`/`.rela.plt`,
+`.plt`, `.got`/`.got.plt`, exported global symbols, dynamic
+`RELATIVE`/`GLOB_DAT`/`JUMP_SLOT`/`R_X86_64_64` relocations and eager
+`BIND_NOW` binding; with `--shared`, `.so` inputs are accepted and become
+`DT_NEEDED` dependencies (resolved to `DT_SONAME` or the input basename),
+while executable/PIE/relocatable output rejects `.so` inputs.  `--dynamic`
+(or `--dynamic-linker PATH`) emits a deterministic fixed-base (`0x400000`)
+`ET_EXEC` dynamic executable with `PT_INTERP` (default
+`/lib64/ld-linux-x86-64.so.2`), `PT_DYNAMIC`, `.dynsym`/`.dynstr`/`.hash`,
+`.rela.dyn`/`.rela.plt`, `.plt`/`.got`/`.got.plt`, eager `BIND_NOW`, and
+`DT_NEEDED` (`libc.so.6` by default, `--needed LIB` explicit, or positional
+`.so` inputs' SONAME/basename); undefined symbols such as libc `puts`/`exit`
+are resolved by the dynamic linker through PLT/GOT/`JUMP_SLOT`/`GLOB_DAT`.
+A generated `_start` calls `main` and libc `exit` when no input defines
+`_start`; `--crt PATH` (repeatable) adds a CRT ET_REL object (for example
+`/usr/lib/crt1.o`) before positional inputs, whose `_start` is then used.
+Dynamic executables are `ET_EXEC` only (no dynamic ET_DYN PIE), ignore
+GC/ICF, and do not emit symbol versioning, GNU hash, `DT_RPATH`/`DT_RUNPATH`,
+init arrays or lazy PLT binding; see `docs/link-pipeline.md` for details.
+`--shared`/`--dynamic` cannot be combined with `--pie` or `--relocatable`;
+GC/ICF are currently ignored for shared and dynamic output (as for
+relocatable output).  Relocation failures report type, section, offset and
+symbol.
 
 `lang run` uses the bytecode VM interpreter for conformance/development.
 `lang build` produces freestanding native x86-64 ELF executables with raw
@@ -503,8 +519,10 @@ to a fixed-name object.
   ICF path (`lang link --icf` / `lang link --min-size`).
 - `src/build/link_pipeline.{h,c}` wraps `src/backend/elf_exec.{h,c}` with the
   CLI-ready linker pipeline used by `lang link`, including executable, static
-  PIE, relocatable and shared-object (`ET_DYN` with dynamic tables, PLT/GOT
-  and `DT_NEEDED` shared-object inputs) output.
+  PIE, relocatable, shared-object (`ET_DYN` with dynamic tables, PLT/GOT and
+  `DT_NEEDED` shared-object inputs) and dynamic-executable (`ET_EXEC` with
+  `PT_INTERP`, `DT_NEEDED`, libc-symbol PLT/GOT resolution and optional CRT
+  object inputs) output.
 - `src/runtime/librt.h` ABI v5 provides 8/16/32/64-bit atomics (including
   fetch-and/or/xor), futex, threads, mutexes, rwlock/condvar/once, bounded
   channels with try/timeout-send/recv, bounded M:N worker-pool tasks with

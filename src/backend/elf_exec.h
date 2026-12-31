@@ -189,7 +189,16 @@ enum {
      * `.got`/`.got.plt`, exported defined global symbols, and dynamic
      * relocations for PIC data/GOT/PLT references.  Undefined symbols in
      * inputs become dynamic undefined symbols resolved by the loader. */
-    ELF_LINK_OUTPUT_SHARED = 3
+    ELF_LINK_OUTPUT_SHARED = 3,
+    /* Dynamic executable: deterministic ET_EXEC image (base_vaddr default
+     * 0x400000) with PT_INTERP, PT_DYNAMIC, PT_LOAD segments, `.dynsym`/
+     * `.dynstr`/`.hash`, `.rela.dyn`/`.rela.plt`, `.plt`/`.got`/`.got.plt`
+     * and DT_NEEDED libraries.  Undefined globals are resolved by the
+     * dynamic loader through PLT/GOT/dynamic relocations (for example libc
+     * `puts`/`exit`).  A generated `_start` calls `main` and then libc
+     * `exit` when no input defines `_start`; CRT objects passed as ordinary
+     * ET_REL inputs (for example `crt1.o`) are linked normally. */
+    ELF_LINK_OUTPUT_DYNAMIC = 4
 };
 
 /* How the executable entry point is chosen. */
@@ -253,11 +262,14 @@ typedef struct {
     const ElfExecLineEntry *lines;
     size_t line_count;
     const char *debug_file;
-    /* Shared output only: DT_NEEDED library names (for example a `.so`
-     * filename or SONAME) emitted in order into `.dynamic`/`.dynstr`, so
-     * undefined dynamic symbols can be resolved from those dependencies. */
+    /* Shared/dynamic output only: DT_NEEDED library names (for example a
+     * `.so` filename or SONAME) emitted in order into `.dynamic`/`.dynstr`,
+     * so undefined dynamic symbols can be resolved from those dependencies. */
     const char *const *needed_libraries;
     size_t needed_library_count;
+    /* Dynamic executable output only: PT_INTERP interpreter path.  NULL
+     * selects the Linux x86-64 default "/lib64/ld-linux-x86-64.so.2". */
+    const char *dynamic_linker;
     /* Optional: filled with relocation/symbol context on failure. */
     ElfLinkErrorInfo *error_info;
 } ElfLinkOptions;
@@ -285,6 +297,9 @@ int elf_link_pie(const ElfLinkObject *objects, size_t object_count,
 int elf_link_shared(const ElfLinkObject *objects, size_t object_count,
                     const ElfLinkOptions *options, uint8_t **out_buf,
                     size_t *out_len);
+int elf_link_dynamic(const ElfLinkObject *objects, size_t object_count,
+                     const ElfLinkOptions *options, uint8_t **out_buf,
+                     size_t *out_len);
 
 #ifdef __cplusplus
 }

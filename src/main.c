@@ -116,15 +116,20 @@ static void print_help(FILE *out) {
           "                                   arm64/fast executables; --link-runtime\n"
           "                                   is a synonym (default --runtime=inline)\n"
           "                                   lower, verify, emit/compile\n"
-          "  link [-o PATH] [--relocatable|--pie|--shared] [--entry SYM]\n"
-          "       [--force-plt] [--gc-sections] [--icf] [--min-size] [--json]\n"
-          "       <object.o|lib.a>...\n"
+          "  link [-o PATH] [--relocatable|--pie|--shared|--dynamic]\n"
+          "       [--dynamic-linker PATH] [--needed LIB]... [--crt PATH]...\n"
+          "       [--entry SYM] [--force-plt] [--gc-sections] [--icf]\n"
+          "       [--min-size] [--json] <object.o|lib.a|lib.so>...\n"
           "                                   link ELF64 x86-64 objects/archives\n"
           "                                   (built-in linker; --pie emits a static\n"
           "                                   ET_DYN PIE with self-relocating _start,\n"
           "                                   --shared emits a deterministic ET_DYN\n"
           "                                   shared library with dynsym/dynstr/hash,\n"
-          "                                   rela.dyn/rela.plt, PLT and GOT; --icf\n"
+          "                                   rela.dyn/rela.plt, PLT and GOT; --dynamic\n"
+          "                                   emits an ET_EXEC dynamic executable with\n"
+          "                                   PT_INTERP, DT_NEEDED (default libc.so.6),\n"
+          "                                   PLT/GOT and libc-symbol resolution;\n"
+          "                                   --crt adds a CRT ET_REL object; --icf\n"
           "                                   folds identical sections via size_pass,\n"
           "                                   --min-size enables GC + ICF)\n"
           "  verify [--list] [--json] [--waivers FILE] <file>\n"
@@ -2580,12 +2585,23 @@ static int cmd_link(int argc, char **argv) {
   int icf = 0;
   int min_size = 0;
   int json = 0;
+  int dynamic = 0;
+  const char *dynamic_linker = NULL;
+  int explicit_needed = 0;
   const char **objs = (const char **)malloc((size_t)(argc + 1) * sizeof(char *));
-  if (objs == NULL) {
+  const char **crts = (const char **)malloc((size_t)(argc + 1) * sizeof(char *));
+  const char **needed = (const char **)malloc((size_t)(argc + 1) * sizeof(char *));
+  const char **allobjs = NULL;
+  if (objs == NULL || crts == NULL || needed == NULL) {
+    free(objs);
+    free(crts);
+    free(needed);
     fprintf(stderr, "lang: error: out of memory\n");
     return 2;
   }
   int nobjs = 0;
+  int ncrts = 0;
+  int nneeded = 0;
   for (int i = 0; i < argc; i++) {
     const char *a = argv[i];
     if (strcmp(a, "-o") == 0 && i + 1 < argc) {
@@ -2598,6 +2614,24 @@ static int cmd_link(int argc, char **argv) {
       pie = 1;
     } else if (strcmp(a, "--shared") == 0) {
       shared = 1;
+    } else if (strcmp(a, "--dynamic") == 0) {
+      dynamic = 1;
+    } else if (strcmp(a, "--dynamic-linker") == 0 && i + 1 < argc) {
+      dynamic = 1;
+      dynamic_linker = argv[++i];
+    } else if (strncmp(a, "--dynamic-linker=", 17) == 0) {
+      dynamic = 1;
+      dynamic_linker = a + 17;
+    } else if (strcmp(a, "--needed") == 0 && i + 1 < argc) {
+      explicit_needed = 1;
+      needed[nneeded++] = argv[++i];
+    } else if (strncmp(a, "--needed=", 9) == 0) {
+      explicit_needed = 1;
+      needed[nneeded++] = a + 9;
+    } else if (strcmp(a, "--crt") == 0 && i + 1 < argc) {
+      crts[ncrts++] = argv[++i];
+    } else if (strncmp(a, "--crt=", 6) == 0) {
+      crts[ncrts++] = a + 6;
     } else if (strcmp(a, "--entry") == 0 && i + 1 < argc) {
       entry = argv[++i];
     } else if (strncmp(a, "--entry=", 8) == 0) {
@@ -2615,31 +2649,85 @@ static int cmd_link(int argc, char **argv) {
     } else if (a[0] == '-') {
       fprintf(stderr, "lang: error: unknown option '%s' for link\n", a);
       free(objs);
+      free(crts);
+      free(needed);
       return 2;
     } else {
       objs[nobjs++] = a;
     }
   }
-  if (nobjs == 0) {
-    fprintf(stderr, "lang: error: link requires at least one input object\n");
+  if (dynamic_linker != NULL && dynamic_linker[0] == '\0') {
+    fprintf(stderr, "lang: error: --dynamic-linker requires a path\n");
     free(objs);
+    free(crts);
+    free(needed);
     return 2;
   }
-  if ((pie ? 1 : 0) + (relocatable ? 1 : 0) + (shared ? 1 : 0) > 1) {
-    fprintf(stderr,
-            "lang: error: --pie, --relocatable and --shared cannot be "
-            "combined\n");
+  for (int i = 0; i < nneeded; i++) {
+    if (needed[i][0] == '\0') {
+      fprintf(stderr, "lang: error: --needed requires a library name\n");
+      free(objs);
+      free(crts);
+      free(needed);
+      return 2;
+    }
+  }
+  if (nobjs + ncrts == 0) {
+    fprintf(stderr, "lang: error: link requires at least one input object\n");
     free(objs);
+    free(crts);
+    free(needed);
+    return 2;
+  }
+  if ((pie ? 1 : 0) + (relocatable ? 1 : 0) + (shared ? 1 : 0) +
+          (dynamic ? 1 : 0) > 1) {
+    fprintf(stderr,
+            "lang: error: --pie, --relocatable, --shared and --dynamic "
+            "cannot be combined\n");
+    free(objs);
+    free(crts);
+    free(needed);
     return 2;
   }
   if (out == NULL) {
     out = "a.out";
   }
+  allobjs = (const char **)malloc((size_t)(nobjs + ncrts) * sizeof(char *));
+  if (allobjs == NULL) {
+    fprintf(stderr, "lang: error: out of memory\n");
+    free(objs);
+    free(crts);
+    free(needed);
+    return 2;
+  }
+  int nall = 0;
+  for (int i = 0; i < ncrts; i++) {
+    allobjs[nall++] = crts[i];
+  }
   for (int i = 0; i < nobjs; i++) {
-    int same = check_distinct_io(objs[i], out);
+    allobjs[nall++] = objs[i];
+  }
+  for (int i = 0; i < nall; i++) {
+    int same = check_distinct_io(allobjs[i], out);
     if (same != 0) {
       free(objs);
+      free(crts);
+      free(needed);
+      free(allobjs);
       return same;
+    }
+  }
+  if (dynamic && !explicit_needed) {
+    int has_so_input = 0;
+    for (int i = 0; i < nobjs; i++) {
+      size_t len = strlen(objs[i]);
+      if (len >= 3 && strcmp(objs[i] + len - 3, ".so") == 0) {
+        has_so_input = 1;
+        break;
+      }
+    }
+    if (!has_so_input) {
+      needed[nneeded++] = "libc.so.6";
     }
   }
   LangLinkOptions opts;
@@ -2650,9 +2738,14 @@ static int cmd_link(int argc, char **argv) {
     opts.output_kind = LANG_LINK_OUTPUT_PIE;
   } else if (shared) {
     opts.output_kind = LANG_LINK_OUTPUT_SHARED;
+  } else if (dynamic) {
+    opts.output_kind = LANG_LINK_OUTPUT_DYNAMIC;
   } else {
     opts.output_kind = LANG_LINK_OUTPUT_EXECUTABLE;
   }
+  opts.dynamic_linker = dynamic_linker;
+  opts.needed_libraries = nneeded > 0 ? needed : NULL;
+  opts.needed_library_count = (size_t)nneeded;
   if (entry != NULL) {
     opts.entry_mode = LANG_LINK_ENTRY_SYMBOL;
     opts.entry_symbol = entry;
@@ -2671,8 +2764,11 @@ static int cmd_link(int argc, char **argv) {
   dstate.write_failed = 0;
   opts.on_diagnostic = link_diag_cb;
   opts.diag_user_data = &dstate;
-  int rc = lang_link_files(objs, (size_t)nobjs, &opts, out);
+  int rc = lang_link_files(allobjs, (size_t)nall, &opts, out);
   free(objs);
+  free(crts);
+  free(needed);
+  free(allobjs);
   if (dstate.write_failed) {
     fprintf(stderr, "lang: error: failed to write link diagnostics to stdout\n");
     return 2;

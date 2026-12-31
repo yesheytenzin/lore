@@ -64,7 +64,13 @@ typedef enum {
     /* Shared object: deterministic ET_DYN shared library with dynamic
      * symbol/string/hash tables, dynamic relocations, PLT/GOT support and
      * exported defined global symbols.  Selected by `lang link --shared`. */
-    LANG_LINK_OUTPUT_SHARED = 3
+    LANG_LINK_OUTPUT_SHARED = 3,
+    /* Dynamic executable: deterministic ET_EXEC executable with PT_INTERP,
+     * PT_DYNAMIC, `.dynsym`/`.dynstr`/`.hash`, `.rela.dyn`/`.rela.plt`,
+     * PLT/GOT, DT_NEEDED and undefined symbols resolved by the dynamic
+     * loader (for example libc `puts`/`exit`).  Selected by
+     * `lang link --dynamic` or `--dynamic-linker PATH`. */
+    LANG_LINK_OUTPUT_DYNAMIC = 4
 } LangLinkOutputKind;
 
 typedef enum {
@@ -140,8 +146,16 @@ typedef struct {
     const LangLinkLineEntry *lines;
     size_t line_count;
     const char *debug_file; /* source name for .debug_line */
+    /* Dynamic executable only: PT_INTERP interpreter path; NULL selects the
+     * Linux x86-64 default "/lib64/ld-linux-x86-64.so.2". */
+    const char *dynamic_linker;
+    /* Shared/dynamic output: extra DT_NEEDED library names (SONAMEs or
+     * filenames) emitted before names derived from `.so` input files. */
+    const char *const *needed_libraries;
+    size_t needed_library_count;
     /* Output file mode for lang_link_files(); 0 picks 0755 for executables,
-     * PIE and shared objects, and 0644 for relocatable objects. */
+     * dynamic executables, PIE and shared objects, and 0644 for relocatable
+     * objects. */
     unsigned file_mode;
     /* If on_diagnostic is NULL, diagnostics are rendered to stderr. */
     LangLinkDiagnosticFn on_diagnostic;
