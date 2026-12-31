@@ -1430,6 +1430,89 @@ static void test_optimizer_unroll_and_strength_stats(void) {
   lang_ir_module_free(o2b);
 }
 
+static void test_optimizer_partial_unroll_stats(void) {
+  const char *src =
+      "fn loops() -> i32 {\n"
+      "  i32 s = 0; i32 i = 0;\n"
+      "  while i < 11 { s = s + i; i = i + 1; }\n"
+      "  i32 j = 0;\n"
+      "  while j < 12 { s = s + j; j = j + 1; }\n"
+      "  return s + i + j;\n"
+      "}\n"
+      "fn main() -> i32 { print_i32(loops()); print_nl(); return 0; }\n";
+  LangIrModule *o1 = NULL;
+  LangIrModule *o2 = NULL;
+  LangIrModule *o2b = NULL;
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o1, &issues) == 0 && o1 != NULL,
+        "partial-unroll O1 fixture lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o2, &issues) == 0 && o2 != NULL,
+        "partial-unroll O2 fixture lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o2b, &issues) == 0 && o2b != NULL,
+        "partial-unroll O2 determinism fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (o1 == NULL || o2 == NULL || o2b == NULL) {
+    lang_ir_module_free(o1);
+    lang_ir_module_free(o2);
+    lang_ir_module_free(o2b);
+    return;
+  }
+  LangIrOptimizeStats st1;
+  LangIrOptimizeStats st2;
+  LangIrOptimizeStats st2b;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o1, 1, &issues, &st1) == 0 &&
+            issues.count == 0,
+        "partial-unroll fixture optimizes at -O1");
+  lang_ir_issues_free(&issues);
+  check(st1.loops_partially_unrolled == 0 &&
+            st1.loop_partial_unroll_pairs == 0,
+        "-O1 does not partially unroll counted loops");
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o2, 2, &issues, &st2) == 0 &&
+            issues.count == 0,
+        "partial-unroll fixture optimizes at -O2");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o2b, 2, &issues, &st2b) == 0 &&
+            issues.count == 0,
+        "partial-unroll determinism fixture optimizes at -O2");
+  lang_ir_issues_free(&issues);
+  check(st2.loops_partially_unrolled == 2,
+        "-O2 2x-unrolls loops whose literal trip count exceeds full-unroll cap");
+  check(st2.loop_partial_unroll_pairs == 11,
+        "2x unrolling reports cloned pair counts (5 + 6)");
+  check(st2.loop_partial_unroll_instrs_added > 0,
+        "2x unrolling reports deterministic added instruction count");
+  check(st2.loops_partially_unrolled == st2b.loops_partially_unrolled &&
+            st2.loop_partial_unroll_pairs ==
+                st2b.loop_partial_unroll_pairs &&
+            st2.loop_partial_unroll_instrs_added ==
+                st2b.loop_partial_unroll_instrs_added,
+        "2x-unroll stats are deterministic across runs");
+  size_t alen = 0;
+  size_t blen = 0;
+  char *air = emit_ir_to_string(o2, &alen);
+  char *bir = emit_ir_to_string(o2b, &blen);
+  check(air != NULL && bir != NULL && alen == blen &&
+            memcmp(air, bir, blen) == 0,
+        "2x-unrolled IR is deterministic across runs");
+  free(air);
+  free(bir);
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(o2, &issues) == 0 && issues.count == 0,
+        "2x-unrolled IR verifies");
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(o1);
+  lang_ir_module_free(o2);
+  lang_ir_module_free(o2b);
+}
+
 #if defined(__linux__) && defined(__x86_64__)
 static void check_optimizer_execution_parity(const char *src,
                                              int expect_exit,
@@ -1662,6 +1745,51 @@ static void test_optimizer_all_levels_execution_parity(void) {
       "  return 0;\n"
       "}\n";
   check_optimizer_execution_parity(unroll_bounds_trap_src, 101, "");
+
+  const char *partial_ok_src =
+      "fn loops() -> i32 {\n"
+      "  i32 s = 0; i32 i = 0;\n"
+      "  while i < 11 { s = s + i; i = i + 1; }\n"
+      "  i32 j = 0;\n"
+      "  while j < 12 { s = s + j; j = j + 1; }\n"
+      "  return s + i + j;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(loops()); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(partial_ok_src, 0, "144\n");
+
+  /* 2x unrolling keeps every body/increment trap at its exact position. */
+  const char *partial_div_trap_src =
+      "fn main() -> i32 {\n"
+      "  i32 i = 0; i32 s = 0;\n"
+      "  while i < 11 {\n"
+      "    print_i32(i); print_nl();\n"
+      "    s = s + (10 / (i - 10));\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  print_i32(s); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(partial_div_trap_src, 101,
+                                   "0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
+
+  /* A >8 trip-count loop whose latch increment overflows is not 2x-unrolled;
+   * the R0002 trap still fires after the same ten printed iterations. */
+  const char *partial_ovf_trap_src =
+      "fn main() -> i32 {\n"
+      "  i32 i = 2147483638; i32 s = 0;\n"
+      "  while i <= 2147483647 {\n"
+      "    s = s + 1;\n"
+      "    print_i32(s); print_nl();\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  print_i32(s); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(partial_ovf_trap_src, 101,
+                                   "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n");
 }
 #else
 static void test_optimizer_all_levels_execution_parity(void) {
@@ -2017,6 +2145,7 @@ int main(void) {
   test_optimizer_cross_block_stats();
   test_optimizer_loop_hoist_stats();
   test_optimizer_unroll_and_strength_stats();
+  test_optimizer_partial_unroll_stats();
   test_optimizer_all_levels_execution_parity();
   test_optimizer_proof_check_elision();
   test_lower_test_module();

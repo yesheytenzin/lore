@@ -246,7 +246,8 @@ def main() -> int:
         checks += 1
 
         for corpus_file in ("optimizer_pipeline.lore",
-                            "optimizer_proof_cold.lore"):
+                            "optimizer_proof_cold.lore",
+                            "optimizer_unroll2_range.lore"):
             for opt in range(4):
                 res = run_check(
                     [sys.executable, str(RUN_DIFF), "--bin", str(REAL_LANG),

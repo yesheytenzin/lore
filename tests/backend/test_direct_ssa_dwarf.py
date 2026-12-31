@@ -694,6 +694,83 @@ def main() -> int:
               f"proof min run mismatch: rc={ppr.returncode} "
               f"out={ppr.stdout!r} err={ppr.stderr!r}")
 
+        # 7e. Range-fact proofs: masked/narrowed indices and bounded
+        #     divisors elide bounds/overflow/div checks, -Oz ISel peepholes
+        #     report a byte receipt, and execution matches the VM/plain path.
+        proof_range_src = tmpd / "proof_range.lore"
+        proof_range_src.write_text(
+            "fn masked_index(v: i32) -> i32 {\n"
+            "  i32[5] a = [10, 20, 30, 40, 50];\n"
+            "  i32 idx = v & 3;\n"
+            "  i32 idx2 = idx + 1;\n"
+            "  return a[idx2];\n"
+            "}\n"
+            "fn safe_arith(v: i32) -> i32 {\n"
+            "  i32 d = (v & 7) + 1;\n"
+            "  i32 q = v / d;\n"
+            "  i32 r = v % d;\n"
+            "  return q + r + d;\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "  print_i32(masked_index(7)); print_nl();\n"
+            "  print_i32(masked_index(-1)); print_nl();\n"
+            "  print_i32(safe_arith(100)); print_nl();\n"
+            "  print_i32(safe_arith(-100)); print_nl();\n"
+            "  return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        pr1 = tmpd / "proof_range1"
+        pr2 = tmpd / "proof_range2"
+        envr = dict(os.environ)
+        envr["DIRECT_MINSIZE_STATS"] = "1"
+        rr1 = run([str(harness), "emit-exe-min", str(proof_range_src),
+                   str(pr1), "0"], env=envr)
+        check(rr1.returncode == 0,
+              f"range proof min emit failed: {rr1.stderr!r}")
+        rr2 = run([str(harness), "emit-exe-min", str(proof_range_src),
+                   str(pr2), "0"], env=envr)
+        check(rr2.returncode == 0 and rr2.stdout == rr1.stdout and
+              pr2.read_bytes() == pr1.read_bytes(),
+              "range proof output/stats not deterministic")
+        RST = parse_kv(rr1.stdout)
+        check(RST.get("proof_checks_elided", 0) >= 7,
+              f"expected range-based proof checks elided: {RST}")
+        check(RST.get("isel_peepholes", 0) > 0,
+              f"expected -Oz ISel peepholes: {RST}")
+        check(RST.get("isel_peephole_saved_bytes", 0) > 0,
+              f"expected -Oz ISel byte receipt: {RST}")
+        os.chmod(pr1, 0o755)
+        rpr = run([str(pr1)])
+        check(rpr.returncode == 0 and
+              rpr.stdout == "50\n50\n25\n-15\n",
+              f"range proof run mismatch: rc={rpr.returncode} "
+              f"out={rpr.stdout!r} err={rpr.stderr!r}")
+        # Dynamic (unprovable) bounds/division still trap with exact parity.
+        dyn_trap_src = tmpd / "range_dyn_trap.lore"
+        dyn_trap_src.write_text(
+            "fn idx(v: i32) -> i32 {\n"
+            "  i32[3] a = [1, 2, 3];\n"
+            "  return a[v & 7];\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "  i32[3] a = [1, 2, 3];\n"
+            "  print_i32(a[1]); print_nl();\n"
+            "  print_i32(idx(7)); print_nl();\n"
+            "  return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        dyn_exe = tmpd / "range_dyn_trap"
+        dr = run([str(harness), "emit-exe-min", str(dyn_trap_src),
+                  str(dyn_exe), "0"])
+        check(dr.returncode == 0, f"dyn trap emit failed: {dr.stderr!r}")
+        os.chmod(dyn_exe, 0o755)
+        dpr = run([str(dyn_exe)])
+        check(dpr.returncode == 101 and dpr.stdout == "2\n",
+              f"dynamic bounds trap regressed: rc={dpr.returncode} "
+              f"out={dpr.stdout!r} err={dpr.stderr!r}")
+
         # 8. Runtime allocator hardening: a synthetic executable calls
         #    __lang_rt_alloc with a size that wraps the +7/-8 alignment
         #    ("wrap") or cannot be mapped ("mmap"); both must trap with the

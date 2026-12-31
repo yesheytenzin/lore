@@ -2605,6 +2605,298 @@ static int loop_unroll_pass(LangIrModule *mod, LangIrOptimizeStats *st) {
 }
 
 /* ---------------------------------------------------------------------- */
+/* 2x partial counted-loop unrolling (-O2/-O3)                            */
+/* ---------------------------------------------------------------------- */
+
+/* Loops whose trip count is a literal constant too large for full unrolling
+ * are unrolled by a factor of two instead. The transformation clones the
+ * straight-line body and latch increment twice and keeps one header
+ * comparison per pair (an odd prologue iteration is peeled before the loop
+ * header). Every intermediate increment remains present at its original
+ * position, so exact R0002/R0003 trap order is preserved; only provably true
+ * intermediate loop conditions are removed. */
+
+#define LOOP_UNROLL2_MAX_TRIP 1024u
+
+/* Returns 1 and applies 2x unrolling, 0 when no eligible loop, -1 on OOM. */
+static int loop_unroll2_once(LangIrModule *m, LangIrFunction *fn,
+                             LangIrOptimizeStats *st) {
+  size_t n = fn->n_instrs;
+  if (n < 8u || fn->n_labels == 0u) {
+    return 0;
+  }
+  size_t nl = fn->n_locals;
+  for (size_t h = 0; h < n; h++) {
+    const LangIrInstr *hdr = &fn->instrs[h];
+    if (hdr->op != LIR_LABEL || hdr->a >= fn->n_labels) {
+      continue;
+    }
+    uint32_t loop_label = hdr->a;
+    if (h + 7u >= n) {
+      continue;
+    }
+    size_t p = h + 1u;
+    if (fn->instrs[p].op != LIR_LOAD_LOCAL) {
+      continue;
+    }
+    uint32_t iv = fn->instrs[p].a;
+    if (iv >= nl) {
+      continue;
+    }
+    uint32_t t = fn->locals[iv].type;
+    if (!is_integer_type(t) || fn->instrs[p].type != t) {
+      continue;
+    }
+    CVal limit;
+    if (!unroll_int_literal(&fn->instrs[p + 1u], t, &limit)) {
+      continue;
+    }
+    LangIrOp cmp = fn->instrs[p + 2u].op;
+    if ((cmp != LIR_LT && cmp != LIR_LE && cmp != LIR_GT &&
+         cmp != LIR_GE && cmp != LIR_EQ && cmp != LIR_NE) ||
+        fn->instrs[p + 2u].type != t) {
+      continue;
+    }
+    LangIrOp cond_op = fn->instrs[p + 3u].op;
+    if (cond_op != LIR_JZ && cond_op != LIR_JNZ) {
+      continue;
+    }
+    uint32_t exit_label = fn->instrs[p + 3u].a;
+    size_t cond_end = p + 3u;
+    size_t body_start = cond_end + 1u;
+    size_t latch = SIZE_MAX;
+    int bad_backedge = 0;
+    for (size_t i = 0; i < n; i++) {
+      LangIrOp op = fn->instrs[i].op;
+      if ((op == LIR_JMP || op == LIR_JZ || op == LIR_JNZ) &&
+          fn->instrs[i].a == loop_label && i != latch) {
+        if (latch != SIZE_MAX || i <= h) {
+          bad_backedge = 1;
+          break;
+        }
+        if (op != LIR_JMP) {
+          bad_backedge = 1;
+          break;
+        }
+        latch = i;
+      }
+    }
+    if (bad_backedge || latch == SIZE_MAX) {
+      continue;
+    }
+    for (size_t i = h + 1u; i < latch; i++) {
+      LangIrOp op = fn->instrs[i].op;
+      if ((op == LIR_JMP || op == LIR_JZ || op == LIR_JNZ) &&
+          fn->instrs[i].a == loop_label) {
+        bad_backedge = 1;
+        break;
+      }
+    }
+    if (bad_backedge || latch <= cond_end + 6u) {
+      continue;
+    }
+    if (latch + 1u >= n || fn->instrs[latch + 1u].op != LIR_LABEL ||
+        fn->instrs[latch + 1u].a != exit_label) {
+      continue;
+    }
+    size_t q = latch;
+    while (q > body_start && fn->instrs[q - 1u].op == LIR_NOP) {
+      q--;
+    }
+    if (q < body_start + 6u) {
+      continue;
+    }
+    size_t inc_start = q - 6u;
+    const LangIrInstr *inc = &fn->instrs[inc_start];
+    const LangIrInstr *step_push = &fn->instrs[inc_start + 1u];
+    const LangIrInstr *step_op = &fn->instrs[inc_start + 2u];
+    const LangIrInstr *dup = &fn->instrs[inc_start + 3u];
+    const LangIrInstr *store = &fn->instrs[inc_start + 4u];
+    const LangIrInstr *pop = &fn->instrs[inc_start + 5u];
+    CVal step;
+    if (inc->op != LIR_LOAD_LOCAL || inc->a != iv || inc->type != t ||
+        !unroll_int_literal(step_push, t, &step) ||
+        (step_op->op != LIR_ADD && step_op->op != LIR_SUB) ||
+        step_op->type != t || dup->op != LIR_DUP ||
+        store->op != LIR_STORE_LOCAL || store->a != iv || store->type != t ||
+        pop->op != LIR_POP) {
+      continue;
+    }
+    int body_ok = 1;
+    size_t per_iter = 0u;
+    for (size_t i = body_start; i < inc_start; i++) {
+      LangIrOp op = fn->instrs[i].op;
+      if (op == LIR_LABEL || op == LIR_JMP || op == LIR_JZ ||
+          op == LIR_JNZ || op == LIR_RET) {
+        body_ok = 0;
+        break;
+      }
+      if (op == LIR_STORE_LOCAL && fn->instrs[i].a == iv) {
+        body_ok = 0;
+        break;
+      }
+      if (op != LIR_NOP) {
+        per_iter++;
+      }
+    }
+    if (!body_ok || per_iter == 0u || per_iter > LOOP_UNROLL_MAX_BODY) {
+      continue;
+    }
+    size_t pre_start = h;
+    while (pre_start > 0) {
+      LangIrOp op = fn->instrs[pre_start - 1u].op;
+      if (op == LIR_LABEL || op == LIR_JMP || op == LIR_JZ ||
+          op == LIR_JNZ || op == LIR_RET) {
+        break;
+      }
+      pre_start--;
+    }
+    if (pre_start >= h) {
+      continue;
+    }
+    size_t sp = SIZE_MAX;
+    for (size_t i = h; i > pre_start; i--) {
+      const LangIrInstr *in_i = &fn->instrs[i - 1u];
+      if (in_i->op == LIR_STORE_LOCAL && in_i->a == iv) {
+        sp = i - 1u;
+        break;
+      }
+    }
+    if (sp == SIZE_MAX) {
+      continue;
+    }
+    CVal init;
+    int have_init = 0;
+    if (sp > pre_start && unroll_int_literal(&fn->instrs[sp - 1u], t, &init)) {
+      have_init = 1;
+    } else if (sp >= pre_start + 2u && sp + 1u < h &&
+               fn->instrs[sp - 1u].op == LIR_DUP &&
+               fn->instrs[sp + 1u].op == LIR_POP &&
+               unroll_int_literal(&fn->instrs[sp - 2u], t, &init)) {
+      have_init = 1;
+    }
+    if (!have_init) {
+      continue;
+    }
+    CVal cur = init;
+    size_t count = 0u;
+    int reject = 0;
+    for (;;) {
+      int cmp_true = 0;
+      if (!unroll_eval_cmp(m, cmp, t, &cur, &limit, &cmp_true)) {
+        reject = 1;
+        break;
+      }
+      int enter = cond_op == LIR_JZ ? cmp_true : !cmp_true;
+      if (!enter) {
+        break;
+      }
+      if (count >= LOOP_UNROLL2_MAX_TRIP) {
+        reject = 1;
+        break;
+      }
+      CVal next;
+      if (!unroll_eval_step(m, step_op->op, t, &cur, &step, &next)) {
+        reject = 1;
+        break;
+      }
+      count++;
+      cur = next;
+    }
+    if (reject || count <= LOOP_UNROLL_MAX_ITERS || count < 2u) {
+      continue;
+    }
+    size_t peel = count & 1u;
+    size_t pairs = count / 2u;
+    size_t peeled_len = peel != 0u ? per_iter + 6u : 0u;
+    size_t pair_body_len = per_iter * 2u + 12u;
+    size_t kept_cond = cond_end - h + 1u;
+    size_t repl_len = peeled_len + kept_cond + pair_body_len + 1u;
+    size_t removed = latch - h + 1u;
+    if (removed > n || n - removed > SIZE_MAX - repl_len) {
+      continue;
+    }
+    size_t new_n = n - removed + repl_len;
+    if (new_n > LOOP_UNROLL_MAX_FUNC) {
+      continue;
+    }
+    LangIrInstr *ni =
+        (LangIrInstr *)malloc(new_n * sizeof(LangIrInstr));
+    if (ni == NULL) {
+      return -1;
+    }
+    size_t out = 0u;
+    for (size_t i = 0; i < h; i++) {
+      ni[out++] = fn->instrs[i];
+    }
+    /* Peel one leading iteration when the trip count is odd. The header
+     * comparison is statically true here and has no side effects. */
+    if (peel != 0u) {
+      for (size_t i = body_start; i < inc_start; i++) {
+        if (fn->instrs[i].op != LIR_NOP) {
+          ni[out++] = fn->instrs[i];
+        }
+      }
+      for (size_t i = inc_start; i < inc_start + 6u; i++) {
+        ni[out++] = fn->instrs[i];
+      }
+    }
+    for (size_t i = h; i <= cond_end; i++) {
+      ni[out++] = fn->instrs[i];
+    }
+    for (int pair_half = 0; pair_half < 2; pair_half++) {
+      for (size_t i = body_start; i < inc_start; i++) {
+        if (fn->instrs[i].op != LIR_NOP) {
+          ni[out++] = fn->instrs[i];
+        }
+      }
+      for (size_t i = inc_start; i < inc_start + 6u; i++) {
+        ni[out++] = fn->instrs[i];
+      }
+    }
+    ni[out++] = fn->instrs[latch];
+    for (size_t i = latch + 1u; i < n; i++) {
+      ni[out++] = fn->instrs[i];
+    }
+    if (out != new_n) {
+      free(ni);
+      return -1;
+    }
+    free(fn->instrs);
+    fn->instrs = ni;
+    fn->n_instrs = new_n;
+    if (st != NULL) {
+      st->loops_partially_unrolled++;
+      st->loop_partial_unroll_pairs += pairs;
+      if (new_n > n) {
+        st->loop_partial_unroll_instrs_added += new_n - n;
+      }
+    }
+    return 1;
+  }
+  return 0;
+}
+
+static int loop_unroll2_pass(LangIrModule *mod, LangIrOptimizeStats *st) {
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    LangIrFunction *fn = &mod->funcs[fi];
+    if (fn->is_extern) {
+      continue;
+    }
+    for (int attempt = 0; attempt < 16; attempt++) {
+      int rc = loop_unroll2_once(mod, fn, st);
+      if (rc < 0) {
+        return -1;
+      }
+      if (rc == 0) {
+        break;
+      }
+    }
+  }
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
 /* Safe loop-invariant pure-expression hoisting (-O2/-O3)                 */
 /* ---------------------------------------------------------------------- */
 
@@ -3516,6 +3808,23 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
       return 1;
     }
     if (local.loops_unrolled != unroll_before) {
+      if (run_cleanup_rounds(mod, issues, &local, 6) != 0) {
+        return 1;
+      }
+    }
+    if (verify_pass_boundary(mod, issues) != 0) {
+      return 1;
+    }
+    size_t partial_before = local.loops_partially_unrolled;
+    if (loop_unroll2_pass(mod, &local) != 0) {
+      (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                              "out of memory in optimizer 2x loop unrolling");
+      return 1;
+    }
+    if (verify_pass_boundary(mod, issues) != 0) {
+      return 1;
+    }
+    if (local.loops_partially_unrolled != partial_before) {
       if (run_cleanup_rounds(mod, issues, &local, 6) != 0) {
         return 1;
       }

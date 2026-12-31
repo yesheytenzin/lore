@@ -142,9 +142,10 @@ the production executable consumer of this pass (selected by `lang build
   `SpSizeReport` is exposed as `DirectX64SizeStats` (function/constant
   counts, dead/folded/merged counts, input/live/output bytes, dead/ICF/merge
   savings, packed image size, plus `outlined_trap_functions` /
-  `outlined_trap_bytes` byte receipts for surviving outlined cold trap stubs
-  and `proof_checks_elided` from the direct SSA proof-check elimination
-  pass).  Verified by the direct harness
+  `outlined_trap_bytes` byte receipts for surviving outlined cold trap stubs,
+  `proof_checks_elided` from the direct SSA constant/range proof-check
+  elimination pass, and `isel_peepholes` / `isel_peephole_saved_bytes` for
+  the `-Oz` encoder instruction-selection peepholes).  Verified by the direct harness
   `emit-sections-exe-min`, `test_direct_ssa_dwarf.py`, `test_direct.py` and
   `test_min_size.py`.
 

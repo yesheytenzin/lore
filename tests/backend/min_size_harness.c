@@ -161,7 +161,8 @@ static void print_stats(const LangIrMinSizeStats *st) {
          "instrs_added=%zu branches_inverted=%zu cold_blocks_moved=%zu "
          "cold_branch_inversions=%zu cold_instrs_moved=%zu "
          "jumps_threaded=%zu jumps_removed=%zu "
-         "conditionals_folded=%zu\n",
+         "conditionals_folded=%zu peepholes_applied=%zu "
+         "peephole_estimated_bytes_saved=%zu\n",
          st->functions_before, st->functions_after, st->functions_removed,
          st->functions_dead, st->functions_folded, st->globals_before,
          st->globals_after, st->globals_removed, st->dead_global_stores,
@@ -173,7 +174,8 @@ static void print_stats(const LangIrMinSizeStats *st) {
          st->branches_inverted, st->cold_blocks_moved,
          st->cold_branch_inversions, st->cold_instrs_moved,
          st->jumps_threaded, st->jumps_removed,
-         st->conditionals_folded);
+         st->conditionals_folded, st->peepholes_applied,
+         st->peephole_estimated_bytes_saved);
 }
 
 int main(int argc, char **argv) {

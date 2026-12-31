@@ -291,6 +291,9 @@ typedef struct CodeSeg {
 
 typedef struct Cg {
   int shared_runtime; /* call shared librt ABI helpers instead of inline ones */
+  int size_mode;      /* -Oz size-oriented instruction selection peepholes */
+  size_t isel_peepholes;
+  size_t isel_peephole_saved_bytes;
   Buf code;
   Buf text;
   Buf secs[SEC_COUNT];
@@ -1362,8 +1365,23 @@ static void x_mov_rr32(Cg *cg, Reg dst, Reg src) {
   cg_textf(cg, "\tmovl %s, %s\n", k_reg32[src], k_reg32[dst]);
 }
 
-/* movabsq $imm64, reg */
+/* movabsq $imm64, reg (or shorter movl for zero-extended 32-bit values in
+ * -Oz size mode; movl zero-extends to 64 bits, so the value is identical). */
 static void x_mov_imm64(Cg *cg, Reg dst, uint64_t imm) {
+  if (cg->size_mode && imm <= UINT32_MAX) {
+    size_t before = cg->code.len;
+    emit_rex(cg, 0, 0, 0, (int)dst, 0);
+    emit8(cg, (uint8_t)(0xB8u + ((unsigned)dst & 7u)));
+    emit32(cg, (uint32_t)imm);
+    size_t after = cg->code.len;
+    if (after >= before && after - before < 10u) {
+      cg->isel_peepholes++;
+      cg->isel_peephole_saved_bytes += 10u - (after - before);
+    }
+    cg_textf(cg, "\tmovl $0x%x, %s\n", (unsigned)(uint32_t)imm,
+             k_reg32[dst]);
+    return;
+  }
   emit_rex(cg, 1, 0, 0, (int)dst, 0);
   emit8(cg, (uint8_t)(0xB8u + ((unsigned)dst & 7u)));
   for (int i = 0; i < 2; i++) {
@@ -1514,12 +1532,21 @@ static void x_alu_rr(Cg *cg, Alu op, int is64, Reg dst, Reg src) {
   }
 }
 
-/* ALU imm32, reg. */
+/* ALU imm32, reg (sign-extended imm8 form in -Oz size mode when it fits). */
 static void x_alu_imm(Cg *cg, Alu op, int is64, Reg dst, int32_t imm) {
+  int use_imm8 = cg->size_mode && imm >= -128 && imm <= 127;
   emit_rex(cg, is64 ? 1 : 0, 0, 0, (int)dst, 0);
-  emit8(cg, 0x81u);
-  emit_modrm_reg(cg, (int)op, (int)dst);
-  emit32(cg, (uint32_t)imm);
+  if (use_imm8) {
+    emit8(cg, 0x83u);
+    emit_modrm_reg(cg, (int)op, (int)dst);
+    emit8(cg, (uint8_t)(int8_t)imm);
+    cg->isel_peepholes++;
+    cg->isel_peephole_saved_bytes += 3u;
+  } else {
+    emit8(cg, 0x81u);
+    emit_modrm_reg(cg, (int)op, (int)dst);
+    emit32(cg, (uint32_t)imm);
+  }
   const char *mn = op == ALU_ADD   ? "add"
                    : op == ALU_OR  ? "or"
                    : op == ALU_AND ? "and"
@@ -1597,13 +1624,20 @@ static void x_shift_cl(Cg *cg, ShiftOp op, int is64, Reg dst) {
   }
 }
 
-/* shift by imm8 */
+/* shift by imm8 (implicit count 1 form in -Oz size mode) */
 static void x_shift_imm(Cg *cg, ShiftOp op, int is64, Reg dst,
                         uint8_t imm) {
   emit_rex(cg, is64 ? 1 : 0, 0, 0, (int)dst, 0);
-  emit8(cg, 0xC1u);
-  emit_modrm_reg(cg, (int)op, (int)dst);
-  emit8(cg, imm);
+  if (cg->size_mode && imm == 1u) {
+    emit8(cg, 0xD1u);
+    emit_modrm_reg(cg, (int)op, (int)dst);
+    cg->isel_peepholes++;
+    cg->isel_peephole_saved_bytes += 1u;
+  } else {
+    emit8(cg, 0xC1u);
+    emit_modrm_reg(cg, (int)op, (int)dst);
+    emit8(cg, imm);
+  }
   const char *mn = op == SH_SHL ? "shl" : (op == SH_SHR ? "shr" : "sar");
   if (is64) {
     cg_textf(cg, "\t%sq $%u, %s\n", mn, (unsigned)imm, k_reg64[dst]);
@@ -5481,22 +5515,530 @@ static int ssa_vreg_int_const(const LangSsaFunction *sf, uint32_t v,
   }
 }
 
-/* True when SSA vreg `idx` is a literal constant provably inside [0,len). */
-static int ssa_index_in_bounds(const LangSsaFunction *sf, uint32_t idx,
-                               uint64_t len) {
-  int64_t sv = 0;
-  uint64_t uv = 0;
-  int is_signed = 0;
-  if (!ssa_vreg_int_const(sf, idx, &sv, &uv, &is_signed)) {
+/* Conservative integer range/constant analysis for SSA vregs. Ranges are
+ * derived only from literal definitions and safe arithmetic/bitwise facts
+ * (masking, shifts, bounded add/sub/mul, acyclic phi joins). Every proof
+ * below is fail-closed: an unknown or cyclic value yields valid == 0 and the
+ * corresponding runtime check stays emitted. */
+typedef struct SsaRange {
+  int valid;
+  int is_unsigned;
+  int64_t slo;
+  int64_t shi;
+  uint64_t ulo;
+  uint64_t uhi;
+} SsaRange;
+
+static SsaRange ssa_range_unknown(void) {
+  SsaRange r;
+  memset(&r, 0, sizeof(r));
+  return r;
+}
+
+static SsaRange ssa_range_signed(int64_t lo, int64_t hi) {
+  SsaRange r;
+  memset(&r, 0, sizeof(r));
+  r.valid = 1;
+  r.is_unsigned = 0;
+  r.slo = lo;
+  r.shi = hi;
+  return r;
+}
+
+static SsaRange ssa_range_unsigned(uint64_t lo, uint64_t hi) {
+  SsaRange r;
+  memset(&r, 0, sizeof(r));
+  r.valid = 1;
+  r.is_unsigned = 1;
+  r.ulo = lo;
+  r.uhi = hi;
+  return r;
+}
+
+static int ssa_int_type_domain(uint32_t t, int *is_unsigned) {
+  switch (t) {
+    case LIR_T_I32:
+    case LIR_T_I64:
+      *is_unsigned = 0;
+      return 1;
+    case LIR_T_U32:
+    case LIR_T_U64:
+    case LIR_T_BOOL:
+      *is_unsigned = 1;
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+static int ssa_i64_add_ovf(int64_t a, int64_t b, int64_t *r) {
+#if defined(__GNUC__)
+  return __builtin_add_overflow(a, b, r);
+#else
+  if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) {
+    return 1;
+  }
+  *r = a + b;
+  return 0;
+#endif
+}
+
+static int ssa_i64_sub_ovf(int64_t a, int64_t b, int64_t *r) {
+#if defined(__GNUC__)
+  return __builtin_sub_overflow(a, b, r);
+#else
+  if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) {
+    return 1;
+  }
+  *r = a - b;
+  return 0;
+#endif
+}
+
+static int ssa_i64_mul_ovf(int64_t a, int64_t b, int64_t *r) {
+#if defined(__GNUC__)
+  return __builtin_mul_overflow(a, b, r);
+#else
+  (void)a;
+  (void)b;
+  (void)r;
+  return 1;
+#endif
+}
+
+static int ssa_u64_add_ovf(uint64_t a, uint64_t b, uint64_t *r) {
+#if defined(__GNUC__)
+  return __builtin_add_overflow(a, b, r);
+#else
+  if (a > UINT64_MAX - b) {
+    return 1;
+  }
+  *r = a + b;
+  return 0;
+#endif
+}
+
+static int ssa_u64_mul_ovf(uint64_t a, uint64_t b, uint64_t *r) {
+#if defined(__GNUC__)
+  return __builtin_mul_overflow(a, b, r);
+#else
+  (void)a;
+  (void)b;
+  (void)r;
+  return 1;
+#endif
+}
+
+static int ssa_range_fits_type(uint32_t t, const SsaRange *r) {
+  if (!r->valid) {
     return 0;
   }
-  if (is_signed) {
-    if (sv < 0) {
+  if (!r->is_unsigned) {
+    if (t == LIR_T_I32) {
+      return r->slo >= INT32_MIN && r->shi <= INT32_MAX;
+    }
+    return t == LIR_T_I64 || t == LIR_T_I32;
+  }
+  if (t == LIR_T_U32) {
+    return r->uhi <= UINT32_MAX;
+  }
+  if (t == LIR_T_BOOL) {
+    return r->uhi <= 1u;
+  }
+  return t == LIR_T_U64 || t == LIR_T_U32 || t == LIR_T_BOOL;
+}
+
+static int ssa_range_binop(LangIrOp op, uint32_t t, const SsaRange *a,
+                           const SsaRange *b, SsaRange *out) {
+  int is_u = 0;
+  if (!ssa_int_type_domain(t, &is_u) || !a->valid || !b->valid ||
+      a->is_unsigned != is_u || b->is_unsigned != is_u) {
+    return 0;
+  }
+  SsaRange r;
+  memset(&r, 0, sizeof(r));
+  if (!is_u) {
+    if (op == LIR_ADD) {
+      int64_t lo = 0;
+      int64_t hi = 0;
+      if (ssa_i64_add_ovf(a->slo, b->slo, &lo) ||
+          ssa_i64_add_ovf(a->shi, b->shi, &hi)) {
+        return 0;
+      }
+      r = ssa_range_signed(lo, hi);
+    } else if (op == LIR_SUB) {
+      int64_t lo = 0;
+      int64_t hi = 0;
+      if (ssa_i64_sub_ovf(a->slo, b->shi, &lo) ||
+          ssa_i64_sub_ovf(a->shi, b->slo, &hi)) {
+        return 0;
+      }
+      r = ssa_range_signed(lo, hi);
+    } else if (op == LIR_MUL) {
+      int64_t c[4];
+      int64_t lo = 0;
+      int64_t hi = 0;
+      if (ssa_i64_mul_ovf(a->slo, b->slo, &c[0]) ||
+          ssa_i64_mul_ovf(a->slo, b->shi, &c[1]) ||
+          ssa_i64_mul_ovf(a->shi, b->slo, &c[2]) ||
+          ssa_i64_mul_ovf(a->shi, b->shi, &c[3])) {
+        return 0;
+      }
+      lo = c[0];
+      hi = c[0];
+      for (int k = 1; k < 4; k++) {
+        if (c[k] < lo) lo = c[k];
+        if (c[k] > hi) hi = c[k];
+      }
+      r = ssa_range_signed(lo, hi);
+    } else {
       return 0;
     }
-    return (uint64_t)sv < len;
+  } else {
+    if (op == LIR_ADD) {
+      uint64_t lo = 0;
+      uint64_t hi = 0;
+      if (ssa_u64_add_ovf(a->ulo, b->ulo, &lo) ||
+          ssa_u64_add_ovf(a->uhi, b->uhi, &hi)) {
+        return 0;
+      }
+      r = ssa_range_unsigned(lo, hi);
+    } else if (op == LIR_SUB) {
+      if (a->ulo < b->uhi) {
+        return 0;
+      }
+      r = ssa_range_unsigned(a->ulo - b->uhi, a->uhi - b->ulo);
+    } else if (op == LIR_MUL) {
+      uint64_t lo = 0;
+      uint64_t hi = 0;
+      if (ssa_u64_mul_ovf(a->ulo, b->ulo, &lo) ||
+          ssa_u64_mul_ovf(a->uhi, b->uhi, &hi)) {
+        return 0;
+      }
+      r = ssa_range_unsigned(lo, hi);
+    } else {
+      return 0;
+    }
   }
-  return uv < len;
+  if (!ssa_range_fits_type(t, &r)) {
+    return 0;
+  }
+  *out = r;
+  return 1;
+}
+
+static SsaRange ssa_vreg_range_rec(const LangSsaFunction *sf, uint32_t v,
+                                   int depth);
+
+static int ssa_range_const_operand(const LangSsaFunction *sf, uint32_t v,
+                                   uint32_t op_type, int want_unsigned,
+                                   uint64_t *out_u, int64_t *out_s) {
+  int64_t iv = 0;
+  uint64_t uv = 0;
+  int is_signed = 0;
+  if (!ssa_vreg_int_const(sf, v, &iv, &uv, &is_signed)) {
+    return 0;
+  }
+  if (want_unsigned) {
+    if (is_signed) {
+      return 0;
+    }
+    if (op_type == LIR_T_U32) {
+      uv = (uint64_t)(uint32_t)uv;
+    } else if (op_type == LIR_T_BOOL) {
+      uv = uv != 0u ? 1u : 0u;
+    }
+    if (out_u != NULL) *out_u = uv;
+    return 1;
+  }
+  if (!is_signed) {
+    return 0;
+  }
+  if (op_type == LIR_T_I32) {
+    iv = (int64_t)(int32_t)iv;
+  }
+  if (out_s != NULL) *out_s = iv;
+  return 1;
+}
+
+static SsaRange ssa_vreg_range_rec(const LangSsaFunction *sf, uint32_t v,
+                                   int depth) {
+  if (sf == NULL || depth <= 0 || v >= sf->n_vregs) {
+    return ssa_range_unknown();
+  }
+  uint32_t vt = sf->vregs[v].type;
+  int domain_u = 0;
+  if (!ssa_int_type_domain(vt, &domain_u)) {
+    return ssa_range_unknown();
+  }
+  const LangSsaVReg *vr = &sf->vregs[v];
+  if (vr->kind == LANG_SSA_VALUE_PHI) {
+    if (vr->def_phi == LANG_SSA_NONE || (size_t)vr->def_phi >= sf->n_phis) {
+      return ssa_range_unknown();
+    }
+    const LangSsaPhi *ph = &sf->phis[vr->def_phi];
+    if (ph->n_args == 0u) {
+      return ssa_range_unknown();
+    }
+    SsaRange acc = ssa_range_unknown();
+    for (size_t k = 0; k < ph->n_args; k++) {
+      SsaRange r = ssa_vreg_range_rec(sf, ph->operands[k], depth - 1);
+      if (!r.valid || r.is_unsigned != domain_u) {
+        return ssa_range_unknown();
+      }
+      if (!acc.valid) {
+        acc = r;
+      } else if (domain_u) {
+        if (r.ulo < acc.ulo) acc.ulo = r.ulo;
+        if (r.uhi > acc.uhi) acc.uhi = r.uhi;
+      } else {
+        if (r.slo < acc.slo) acc.slo = r.slo;
+        if (r.shi > acc.shi) acc.shi = r.shi;
+      }
+    }
+    return acc;
+  }
+  const LangSsaInstr *d = ssa_vreg_def(sf, v);
+  if (d == NULL) {
+    return ssa_range_unknown();
+  }
+  switch (d->op) {
+    case LIR_PUSH_I32:
+      if (domain_u) return ssa_range_unknown();
+      return ssa_range_signed((int64_t)(int32_t)d->i64,
+                              (int64_t)(int32_t)d->i64);
+    case LIR_PUSH_I64:
+      if (domain_u) return ssa_range_unknown();
+      return ssa_range_signed(d->i64, d->i64);
+    case LIR_PUSH_U32:
+      if (!domain_u) return ssa_range_unknown();
+      return ssa_range_unsigned((uint64_t)(uint32_t)d->u64,
+                                (uint64_t)(uint32_t)d->u64);
+    case LIR_PUSH_U64:
+      if (!domain_u) return ssa_range_unknown();
+      return ssa_range_unsigned(d->u64, d->u64);
+    case LIR_PUSH_BOOL:
+      if (vt != LIR_T_BOOL) return ssa_range_unknown();
+      return ssa_range_unsigned(d->u64 != 0u ? 1u : 0u,
+                                d->u64 != 0u ? 1u : 0u);
+    case LIR_ADD:
+    case LIR_SUB:
+    case LIR_MUL: {
+      if (d->n_uses != 2u) {
+        return ssa_range_unknown();
+      }
+      SsaRange a = ssa_vreg_range_rec(sf, d->uses[0], depth - 1);
+      SsaRange b = ssa_vreg_range_rec(sf, d->uses[1], depth - 1);
+      SsaRange out;
+      if (ssa_range_binop(d->op, d->type, &a, &b, &out)) {
+        return out;
+      }
+      return ssa_range_unknown();
+    }
+    case LIR_BITAND: {
+      if (d->n_uses != 2u) {
+        return ssa_range_unknown();
+      }
+      uint32_t t = d->type;
+      if (!domain_u) {
+        for (int k = 0; k < 2; k++) {
+          int64_t mask = 0;
+          uint32_t cv = d->uses[k];
+          uint32_t ov = d->uses[1 - k];
+          if (ssa_range_const_operand(sf, cv, t, 0, NULL, &mask) &&
+              mask >= 0) {
+            SsaRange other =
+                ssa_vreg_range_rec(sf, ov, depth - 1);
+            int64_t hi = mask;
+            if (other.valid && !other.is_unsigned && other.slo >= 0 &&
+                other.shi < hi) {
+              hi = other.shi;
+            }
+            return ssa_range_signed(0, hi);
+          }
+        }
+        return ssa_range_unknown();
+      }
+      for (int k = 0; k < 2; k++) {
+        uint64_t mask = 0;
+        uint32_t cv = d->uses[k];
+        uint32_t ov = d->uses[1 - k];
+        if (ssa_range_const_operand(sf, cv, t, 1, &mask, NULL)) {
+          SsaRange other = ssa_vreg_range_rec(sf, ov, depth - 1);
+          uint64_t hi = mask;
+          if (other.valid && other.is_unsigned && other.uhi < hi) {
+            hi = other.uhi;
+          }
+          return ssa_range_unsigned(0, hi);
+        }
+      }
+      return ssa_range_unknown();
+    }
+    case LIR_SHR: {
+      if (d->n_uses != 2u) {
+        return ssa_range_unknown();
+      }
+      uint64_t sh = 0;
+      if (!ssa_range_const_operand(sf, d->uses[1], d->type, 1, &sh, NULL)) {
+        return ssa_range_unknown();
+      }
+      uint64_t width = d->type == LIR_T_U64 ? 64u : 32u;
+      if (sh >= width) {
+        return ssa_range_unknown();
+      }
+      if (domain_u) {
+        SsaRange a = ssa_vreg_range_rec(sf, d->uses[0], depth - 1);
+        if (!a.valid || !a.is_unsigned) return ssa_range_unknown();
+        return ssa_range_unsigned(a.ulo >> sh, a.uhi >> sh);
+      }
+      SsaRange a = ssa_vreg_range_rec(sf, d->uses[0], depth - 1);
+      if (!a.valid || a.is_unsigned || a.slo < 0) {
+        return ssa_range_unknown();
+      }
+      return ssa_range_signed(a.slo >> sh, a.shi >> sh);
+    }
+    case LIR_SHL: {
+      if (!domain_u || d->n_uses != 2u) {
+        return ssa_range_unknown();
+      }
+      uint64_t sh = 0;
+      uint64_t width = d->type == LIR_T_U64 ? 64u : 32u;
+      uint64_t max = d->type == LIR_T_U64 ? UINT64_MAX : (uint64_t)UINT32_MAX;
+      if (!ssa_range_const_operand(sf, d->uses[1], d->type, 1, &sh, NULL) ||
+          sh >= width || sh >= 64u) {
+        return ssa_range_unknown();
+      }
+      SsaRange a = ssa_vreg_range_rec(sf, d->uses[0], depth - 1);
+      if (!a.valid || !a.is_unsigned || a.uhi > (max >> sh)) {
+        return ssa_range_unknown();
+      }
+      return ssa_range_unsigned(a.ulo << sh, a.uhi << sh);
+    }
+    case LIR_DIV:
+    case LIR_MOD: {
+      if (d->n_uses != 2u) {
+        return ssa_range_unknown();
+      }
+      if (d->op == LIR_MOD && domain_u) {
+        uint64_t dv = 0;
+        if (ssa_range_const_operand(sf, d->uses[1], d->type, 1, &dv, NULL) &&
+            dv != 0u) {
+          return ssa_range_unsigned(0, dv - 1u);
+        }
+      }
+      if (d->op == LIR_DIV && domain_u) {
+        uint64_t dv = 0;
+        SsaRange a = ssa_vreg_range_rec(sf, d->uses[0], depth - 1);
+        if (ssa_range_const_operand(sf, d->uses[1], d->type, 1, &dv, NULL) &&
+            dv != 0u && a.valid && a.is_unsigned) {
+          return ssa_range_unsigned(a.ulo / dv, a.uhi / dv);
+        }
+      }
+      return ssa_range_unknown();
+    }
+    case LIR_NEG: {
+      if (domain_u || d->n_uses != 1u) {
+        return ssa_range_unknown();
+      }
+      SsaRange a = ssa_vreg_range_rec(sf, d->uses[0], depth - 1);
+      if (!a.valid || a.is_unsigned || a.slo == INT64_MIN) {
+        return ssa_range_unknown();
+      }
+      int64_t lo = 0;
+      int64_t hi = 0;
+      if (ssa_i64_sub_ovf(0, a.shi, &lo) ||
+          ssa_i64_sub_ovf(0, a.slo, &hi)) {
+        return ssa_range_unknown();
+      }
+      SsaRange r = ssa_range_signed(lo, hi);
+      return ssa_range_fits_type(d->type, &r) ? r : ssa_range_unknown();
+    }
+    case LIR_NOT:
+    case LIR_EQ:
+    case LIR_NE:
+    case LIR_LT:
+    case LIR_LE:
+    case LIR_GT:
+    case LIR_GE:
+      if (vt == LIR_T_BOOL) {
+        return ssa_range_unsigned(0, 1);
+      }
+      return ssa_range_unknown();
+    default:
+      return ssa_range_unknown();
+  }
+}
+
+static SsaRange ssa_vreg_range(const LangSsaFunction *sf, uint32_t v) {
+  return ssa_vreg_range_rec(sf, v, 8);
+}
+
+/* True when SSA vreg `idx` is provably inside [0,len) using constant or range
+ * facts. */
+static int ssa_index_in_bounds(const LangSsaFunction *sf, uint32_t idx,
+                               uint64_t len) {
+  SsaRange r = ssa_vreg_range(sf, idx);
+  if (!r.valid) {
+    return 0;
+  }
+  if (r.is_unsigned) {
+    return r.uhi < len;
+  }
+  if (r.slo < 0) {
+    return 0;
+  }
+  return (uint64_t)r.shi < len;
+}
+
+static int ssa_vreg_nonzero(const LangSsaFunction *sf, uint32_t v) {
+  SsaRange r = ssa_vreg_range(sf, v);
+  if (!r.valid) {
+    return 0;
+  }
+  if (r.is_unsigned) {
+    return r.ulo > 0u;
+  }
+  return r.slo > 0 || r.shi < 0;
+}
+
+static int ssa_vreg_excludes_min_signed(const LangSsaFunction *sf, uint32_t v,
+                                        uint32_t t) {
+  SsaRange r = ssa_vreg_range(sf, v);
+  if (!r.valid || r.is_unsigned) {
+    return 0;
+  }
+  int64_t minv = t == LIR_T_I64 ? INT64_MIN : (int64_t)INT32_MIN;
+  return r.slo > minv;
+}
+
+static int ssa_vreg_excludes_minus_one(const LangSsaFunction *sf, uint32_t v) {
+  SsaRange r = ssa_vreg_range(sf, v);
+  if (!r.valid || r.is_unsigned) {
+    return 0;
+  }
+  return r.shi < -1 || r.slo > -1;
+}
+
+static int ssa_vreg_no_signed_overflow(const LangSsaFunction *sf,
+                                       LangIrOp op, uint32_t t, uint32_t a,
+                                       uint32_t b) {
+  if (t != LIR_T_I32 && t != LIR_T_I64) {
+    return 0;
+  }
+  SsaRange ra = ssa_vreg_range(sf, a);
+  SsaRange rb = ssa_vreg_range(sf, b);
+  SsaRange out;
+  return ssa_range_binop(op, t, &ra, &rb, &out);
+}
+
+static int ssa_vreg_div_no_signed_overflow(const LangSsaFunction *sf,
+                                           uint32_t t, uint32_t num,
+                                           uint32_t den) {
+  if (t != LIR_T_I32 && t != LIR_T_I64) {
+    return 0;
+  }
+  return ssa_vreg_excludes_minus_one(sf, den) ||
+         ssa_vreg_excludes_min_signed(sf, num, t);
 }
 
 /* True when SSA vreg `v` is PUSH_STR with a valid module string index and
@@ -5933,7 +6475,9 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
         int64_t ri = 0;
         int have_l = ssa_vreg_int_const(&p->sf, u0, &li, NULL, NULL);
         int have_r = ssa_vreg_int_const(&p->sf, u1, &ri, NULL, NULL);
-        int skip_ovf = (have_l && li == 0) || (have_r && ri == 0);
+        int skip_ovf = (have_l && li == 0) || (have_r && ri == 0) ||
+                       ssa_vreg_no_signed_overflow(&p->sf, LIR_ADD, in->type,
+                                                   u0, u1);
         emit_int_binop_core_flags(cg, mod, LIR_ADD, in->type, 0, skip_ovf);
       }
       ssa_store_vreg(p, cg, in->dest, RAX);
@@ -5975,16 +6519,28 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
               }
             }
           }
+          if (!skip_zero && ssa_vreg_nonzero(&p->sf, u1)) {
+            skip_zero = 1;
+          }
+          if (!skip_ovf &&
+              ssa_vreg_div_no_signed_overflow(&p->sf, in->type, u0, u1)) {
+            skip_ovf = 1;
+          }
         } else if (in->op == LIR_MUL) {
           int64_t li = 0;
           int64_t ri = 0;
           int have_l = ssa_vreg_int_const(&p->sf, u0, &li, NULL, NULL);
           int have_r = ssa_vreg_int_const(&p->sf, u1, &ri, NULL, NULL);
           skip_ovf = (have_l && (li == 0 || li == 1)) ||
-                     (have_r && (ri == 0 || ri == 1));
+                     (have_r && (ri == 0 || ri == 1)) ||
+                     ssa_vreg_no_signed_overflow(&p->sf, LIR_MUL, in->type,
+                                                 u0, u1);
         } else {
           int64_t ri = 0;
           if (ssa_vreg_int_const(&p->sf, u1, &ri, NULL, NULL) && ri == 0) {
+            skip_ovf = 1;
+          } else if (ssa_vreg_no_signed_overflow(&p->sf, LIR_SUB, in->type,
+                                                 u0, u1)) {
             skip_ovf = 1;
           }
         }
@@ -6024,6 +6580,13 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
               }
             }
           }
+        }
+        if (!skip_zero && ssa_vreg_nonzero(&p->sf, u1)) {
+          skip_zero = 1;
+        }
+        if (!skip_ovf &&
+            ssa_vreg_div_no_signed_overflow(&p->sf, in->type, u0, u1)) {
+          skip_ovf = 1;
         }
         emit_int_binop_core_flags(cg, mod, LIR_MOD, in->type, skip_zero,
                                   skip_ovf);
@@ -6986,10 +7549,11 @@ static int cg_find_main(const LangIrModule *mod) {
  * the linked shared librt adapter object. */
 static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
                     Cg *cg, int need_main, int emit_startup,
-                    int shared_runtime) {
+                    int shared_runtime, int size_mode) {
   memset(cg, 0, sizeof(*cg));
   cg->issues = issues;
   cg->shared_runtime = shared_runtime;
+  cg->size_mode = size_mode;
   int main_idx = cg_find_main(mod);
   if ((need_main || emit_startup) && main_idx < 0) {
     (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
@@ -8587,6 +9151,8 @@ int direct_x64_analyze_module(const LangIrModule *mod,
 
 static void min_size_stats_fill(const SpResult *res,
                                 size_t proof_checks_elided,
+                                size_t isel_peepholes,
+                                size_t isel_peephole_saved_bytes,
                                 DirectX64SizeStats *st) {
   if (st == NULL || res == NULL) {
     return;
@@ -8615,6 +9181,8 @@ static void min_size_stats_fill(const SpResult *res,
   st->output_payload_bytes = r->output_payload_bytes;
   st->output_image_bytes = r->output_image_bytes;
   st->proof_checks_elided = proof_checks_elided;
+  st->isel_peepholes = isel_peepholes;
+  st->isel_peephole_saved_bytes = isel_peephole_saved_bytes;
   for (size_t i = 0; i < res->function_count; i++) {
     const SpOutputFunction *of = &res->functions[i];
     if (of->name != NULL && strncmp(of->name, "lang_trap_", 10u) == 0) {
@@ -8781,7 +9349,7 @@ int direct_x64_emit_executable_min_size_ex(const LangIrModule *mod,
   }
 #endif
   Cg cg;
-  if (cg_build(mod, issues, &cg, 1, 1, 0) != 0) {
+  if (cg_build(mod, issues, &cg, 1, 1, 0, 1) != 0) {
     return 1;
   }
   int rc = 1;
@@ -9251,7 +9819,8 @@ int direct_x64_emit_executable_min_size_ex(const LangIrModule *mod,
     goto min_done;
   }
   if (stats != NULL) {
-    min_size_stats_fill(&res, cg.proof_checks_elided, stats);
+    min_size_stats_fill(&res, cg.proof_checks_elided, cg.isel_peepholes,
+                        cg.isel_peephole_saved_bytes, stats);
   }
   *out_buf = out.data;
   *out_len = out.len;
@@ -9308,7 +9877,7 @@ int direct_x64_emit_asm(const LangIrModule *mod, FILE *out,
     return 1;
   }
   Cg cg;
-  if (cg_build(mod, issues, &cg, 1, 1, 0) != 0) {
+  if (cg_build(mod, issues, &cg, 1, 1, 0, 0) != 0) {
     return 1;
   }
   int rc = cg_write_asm(&cg, out);
@@ -9330,7 +9899,7 @@ int direct_x64_emit_object_ex(const LangIrModule *mod, int include_startup,
   *out_len = 0;
   Cg cg;
   if (cg_build(mod, issues, &cg, include_startup ? 1 : 0,
-               include_startup ? 1 : 0, 0) != 0) {
+               include_startup ? 1 : 0, 0, 0) != 0) {
     return 1;
   }
   int rc = cg_write_object(&cg, out_buf, out_len);
@@ -9354,7 +9923,7 @@ int direct_x64_emit_object_runtime(const LangIrModule *mod,
   *out_len = 0;
   Cg cg;
   if (cg_build(mod, issues, &cg, include_startup ? 1 : 0,
-               include_startup ? 1 : 0, shared_runtime ? 1 : 0) != 0) {
+               include_startup ? 1 : 0, shared_runtime ? 1 : 0, 0) != 0) {
     return 1;
   }
   int rc = cg_write_object(&cg, out_buf, out_len);
@@ -9370,7 +9939,7 @@ int direct_x64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
   *out_buf = NULL;
   *out_len = 0;
   Cg cg;
-  if (cg_build(mod, issues, &cg, 1, 1, 0) != 0) {
+  if (cg_build(mod, issues, &cg, 1, 1, 0, 0) != 0) {
     return 1;
   }
   int rc = cg_write_executable(&cg, out_buf, out_len);

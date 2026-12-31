@@ -771,6 +771,163 @@ static int phase_cold_layout(LangIrModule *mod, LangIrMinSizeStats *st,
 }
 
 /* ---------------------------------------------------------------------- */
+/* Size-oriented local peepholes (-Oz / --min-size)                       */
+/* ---------------------------------------------------------------------- */
+
+/* Conservative per-instruction code-size estimate (x86-64 bytes) used only
+ * for deterministic size receipts, never for correctness decisions. */
+static size_t ms_estimate_instr_bytes(const LangIrInstr *in) {
+  switch (in->op) {
+    case LIR_PUSH_I32:
+    case LIR_PUSH_U32:
+    case LIR_PUSH_BOOL:
+      return 5u;
+    case LIR_PUSH_I64:
+    case LIR_PUSH_U64:
+    case LIR_PUSH_F64:
+      return 10u;
+    case LIR_PUSH_STR:
+      return 7u;
+    case LIR_LOAD_LOCAL:
+    case LIR_STORE_LOCAL:
+    case LIR_DUP:
+    case LIR_POP:
+    case LIR_NOT:
+      return 4u;
+    case LIR_JMP:
+      return 5u;
+    case LIR_JZ:
+    case LIR_JNZ:
+      return 9u;
+    default:
+      return 4u;
+  }
+}
+
+/* Local, semantics-preserving size peepholes that run even at -O0 --min-size
+ * (where the optimizer is skipped):
+ *  - DUP; STORE_LOCAL x; POP      -> STORE_LOCAL x (common compound-assign
+ *                                    tail; stack result discarded);
+ *  - LOAD_LOCAL x; STORE_LOCAL x  -> nothing (identity round trip);
+ *  - DUP; POP                     -> nothing (duplicate immediately dropped);
+ *  - NOT; NOT (bool)              -> nothing (double boolean negation);
+ *  - PUSH_BOOL c; NOT             -> PUSH_BOOL !c;
+ *  - PUSH_BOOL c; JZ/JNZ L        -> JMP L (taken) or removed (fallthrough).
+ * Each rewrite preserves stack shape, local values, evaluation order and all
+ * side effects; none can move or remove a trap. */
+static int phase_peepholes(LangIrModule *mod, LangIrMinSizeStats *st,
+                           LangIrIssueList *issues, int *out_changed) {
+  *out_changed = 0;
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    LangIrFunction *fn = &mod->funcs[fi];
+    if (fn->is_extern || fn->n_instrs < 2u) {
+      continue;
+    }
+    size_t n = fn->n_instrs;
+    LangIrInstr *ni = (LangIrInstr *)ms_malloc(n, sizeof(LangIrInstr));
+    if (ni == NULL) {
+      ms_issue_oom(issues);
+      return 1;
+    }
+    size_t out = 0u;
+    int changed = 0;
+    size_t applied = 0u;
+    size_t saved = 0u;
+    for (size_t i = 0; i < n;) {
+      int matched = 0;
+      if (i + 2u < n) {
+        const LangIrInstr *a = &fn->instrs[i];
+        const LangIrInstr *b = &fn->instrs[i + 1u];
+        const LangIrInstr *c = &fn->instrs[i + 2u];
+        if (a->op == LIR_DUP && b->op == LIR_STORE_LOCAL &&
+            c->op == LIR_POP) {
+          ni[out++] = *b;
+          saved += ms_estimate_instr_bytes(a) +
+                   ms_estimate_instr_bytes(c);
+          applied++;
+          changed = 1;
+          i += 3u;
+          matched = 1;
+        }
+      }
+      if (!matched && i + 1u < n) {
+        const LangIrInstr *a = &fn->instrs[i];
+        const LangIrInstr *b = &fn->instrs[i + 1u];
+        if (a->op == LIR_LOAD_LOCAL && b->op == LIR_STORE_LOCAL &&
+            a->a == b->a && a->type == b->type) {
+          saved += ms_estimate_instr_bytes(a) +
+                   ms_estimate_instr_bytes(b);
+          applied++;
+          changed = 1;
+          i += 2u;
+          matched = 1;
+        } else if (a->op == LIR_DUP && b->op == LIR_POP) {
+          saved += ms_estimate_instr_bytes(a) +
+                   ms_estimate_instr_bytes(b);
+          applied++;
+          changed = 1;
+          i += 2u;
+          matched = 1;
+        } else if (a->op == LIR_NOT && b->op == LIR_NOT &&
+                   a->type == LIR_T_BOOL && b->type == LIR_T_BOOL) {
+          saved += ms_estimate_instr_bytes(a) +
+                   ms_estimate_instr_bytes(b);
+          applied++;
+          changed = 1;
+          i += 2u;
+          matched = 1;
+        } else if (a->op == LIR_PUSH_BOOL && b->op == LIR_NOT &&
+                   b->type == LIR_T_BOOL) {
+          LangIrInstr repl = *a;
+          repl.u64 = a->u64 != 0u ? 0u : 1u;
+          ni[out++] = repl;
+          saved += ms_estimate_instr_bytes(b);
+          applied++;
+          changed = 1;
+          i += 2u;
+          matched = 1;
+        } else if (a->op == LIR_PUSH_BOOL &&
+                   (b->op == LIR_JZ || b->op == LIR_JNZ)) {
+          int cond = a->u64 != 0;
+          int taken = b->op == LIR_JNZ ? cond : !cond;
+          saved += ms_estimate_instr_bytes(a) +
+                   ms_estimate_instr_bytes(b);
+          if (taken) {
+            LangIrInstr jmp = *b;
+            jmp.op = LIR_JMP;
+            jmp.type = LANG_IR_NO_INDEX;
+            jmp.b = LANG_IR_NO_INDEX;
+            ni[out++] = jmp;
+            saved -= ms_estimate_instr_bytes(&jmp);
+          }
+          applied++;
+          changed = 1;
+          i += 2u;
+          matched = 1;
+        }
+      }
+      if (!matched) {
+        ni[out++] = fn->instrs[i];
+        i++;
+      }
+    }
+    if (changed) {
+      free(fn->instrs);
+      fn->instrs = ni;
+      fn->n_instrs = out;
+      *out_changed = 1;
+      if (st != NULL) {
+        st->peepholes_applied += applied;
+        st->peephole_estimated_bytes_saved += saved;
+      }
+    } else {
+      free(ni);
+    }
+  }
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
 /* Dead pure stack-expression cleanup                                     */
 /* ---------------------------------------------------------------------- */
 
@@ -2346,15 +2503,19 @@ int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
     return 1;
   }
   for (int round = 0; round < 16; round++) {
+    int peephole_changed = 0;
     int cold_changed = 0;
     int branch_changed = 0;
+    if (phase_peepholes(mod, &st, issues, &peephole_changed) != 0) {
+      return 1;
+    }
     if (phase_cold_layout(mod, &st, issues, &cold_changed) != 0) {
       return 1;
     }
     if (phase_branch_layout(mod, &st, issues, &branch_changed) != 0) {
       return 1;
     }
-    if (!cold_changed && !branch_changed) {
+    if (!peephole_changed && !cold_changed && !branch_changed) {
       break;
     }
     if (phase_unreachable_blocks(mod, issues) != 0) {

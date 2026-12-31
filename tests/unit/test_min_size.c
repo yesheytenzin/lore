@@ -1575,6 +1575,52 @@ static void test_cold_layout_and_branch_stats(void) {
   lang_ir_module_free(m);
 }
 
+static void test_peephole_cleanup_and_stats(void) {
+  const char *src =
+      "fn main() -> i32 {\n"
+      "  i32 x = 5;\n"
+      "  x = x;\n"
+      "  bool b = true;\n"
+      "  b = !b;\n"
+      "  bool c = !(!b);\n"
+      "  if b { print_i32(x); print_nl(); }\n"
+      "  if false { print_i32(99); }\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrModule *m = NULL;
+  CHECK(lower_source(src, &m) == 0 && m != NULL);
+  if (m == NULL) {
+    return;
+  }
+  LangIrMinSizeStats st;
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  int rc = lang_ir_min_size_module(m, &st, &issues);
+  CHECK(rc == 0 && issues.count == 0);
+  lang_ir_issues_free(&issues);
+  if (rc != 0) {
+    lang_ir_module_free(m);
+    return;
+  }
+  check_stats_invariants(&st);
+  CHECK(st.peepholes_applied >= 4u);
+  CHECK(st.peephole_estimated_bytes_saved >= 10u);
+  lang_ir_issues_init(&issues);
+  CHECK(lang_ir_verify_module(m, &issues) == 0 && issues.count == 0);
+  lang_ir_issues_free(&issues);
+  /* Idempotence: second run applies no peephole and saves no bytes. */
+  LangIrMinSizeStats st2;
+  lang_ir_issues_init(&issues);
+  rc = lang_ir_min_size_module(m, &st2, &issues);
+  CHECK(rc == 0 && issues.count == 0);
+  lang_ir_issues_free(&issues);
+  check_stats_invariants(&st2);
+  CHECK(st2.peepholes_applied == 0u);
+  CHECK(st2.peephole_estimated_bytes_saved == 0u);
+  CHECK(st2.instrs_removed == 0u);
+  lang_ir_module_free(m);
+}
+
 int main(void) {
   test_reachability_and_gc();
   test_folding_and_remapping();
@@ -1588,6 +1634,7 @@ int main(void) {
   test_type_compaction_and_renumbering();
   test_branch_layout_cleanup();
   test_cold_layout_and_branch_stats();
+  test_peephole_cleanup_and_stats();
   test_determinism();
   test_invalid_ir_fails_closed();
   test_missing_main_fails_closed();

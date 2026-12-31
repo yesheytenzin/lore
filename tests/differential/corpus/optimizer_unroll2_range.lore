@@ -1,0 +1,35 @@
+// Differential corpus: 2x partial loop unrolling for >8-trip counted loops,
+// range-masked contiguous array indices / bounded divisors, and -Oz
+// peephole stats preserve exact direct/LLVM/VM semantics.
+fn sum_loops() -> i32 {
+  i32 s = 0;
+  i32 i = 0;
+  while i < 11 {
+    s = s + i;
+    i = i + 1;
+  }
+  i32 j = 0;
+  while j < 12 {
+    s = s + j;
+    j = j + 1;
+  }
+  return s + i + j;
+}
+
+fn masked(v: i32) -> i32 {
+  i32[5] a = [10, 20, 30, 40, 50];
+  i32 idx = v & 3;
+  i32 idx2 = idx + 1;
+  i32 d = (v & 7) + 1;
+  return a[idx2] + (v / d) + (v % d) + d;
+}
+
+fn main() -> i32 {
+  print_i32(sum_loops());
+  print_nl();
+  print_i32(masked(7));
+  print_nl();
+  print_i32(masked(-1));
+  print_nl();
+  return 0;
+}

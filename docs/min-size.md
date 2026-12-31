@@ -51,6 +51,8 @@ void lang_ir_min_size_stats_init(LangIrMinSizeStats *stats);
 | `cold_blocks_moved` | Terminated cold blocks relocated after the hot code (early-return arms and skipped `else` arms). |
 | `cold_branch_inversions` | Hot-fallthrough branch inversions that target a newly outlined cold arm (each adds one synthetic `LABEL`). |
 | `cold_instrs_moved` | Instructions relocated by hot/cold layout. |
+| `peepholes_applied` | Local size peepholes applied (`DUP;STORE;POP -> STORE`, identity local round-trip removal, `DUP;POP`, `NOT;NOT`, constant bool/branch folds). |
+| `peephole_estimated_bytes_saved` | Deterministic conservative x86-64 byte-estimate receipt for the peephole rewrites above. |
 
 The pass is deterministic: it is a pure function of the input IR, with no
 timestamps, pointer ordering, randomness or host-endianness dependence.
@@ -90,6 +92,29 @@ are densely renumbered with all `LABEL`/`JMP`/`JZ`/`JNZ` operands rewritten.
 This deterministic cold-block removal runs before function reachability, so a
 call that only existed in an unreachable block no longer keeps its callee
 alive. Extern declarations have no body and are untouched.
+
+### 1a. Local `-Oz` instruction-peepholes
+
+Before layout cleanup (and even at `-O0 --min-size`, where the optimizer is a
+no-op), each function is rewritten by semantics-preserving local peepholes:
+
+- `DUP; STORE_LOCAL x; POP` becomes `STORE_LOCAL x` (the common compound
+  assignment tail whose stack result is discarded; stack shape and local write
+  are identical);
+- `LOAD_LOCAL x; STORE_LOCAL x` is removed (round-trip identity on the same
+  local);
+- `DUP; POP` and `NOT; NOT` (bool) are removed;
+- `PUSH_BOOL c; NOT` folds to `PUSH_BOOL !c`;
+- `PUSH_BOOL c; JZ/JNZ L` folds to `JMP L` or is removed when the branch is
+  statically not taken (condition evaluation is a literal push, so no side
+  effect or trap is skipped).
+
+The loop alternates these peepholes with cold layout, branch cleanup and
+unreachable-block removal to a bounded fixed point, so removing a tail can
+expose another local identity or branch cleanup in the same invocation. The
+per-rewrite size receipt uses a fixed conservative x86-64 byte table
+(`peephole_estimated_bytes_saved`) and is deterministic; it is an estimate
+only, never used for correctness decisions.
 
 ### 1b. Branch layout / jump cleanup
 
@@ -403,8 +428,11 @@ python3 tests/backend/test_min_size.py
   runs GC/ICF/compact layout (`direct_x64_emit_executable_min_size_ex`,
   `DirectX64SizeStats`, including `outlined_trap_functions` /
   `outlined_trap_bytes` receipts for surviving shared cold `lang_trap_*`
-  stubs and `proof_checks_elided` for redundant checks removed by IR constant
-  proofs), and direct objects plus `lang link --gc-sections` /
+  stubs, `proof_checks_elided` for redundant checks removed by IR
+  constant/range proofs, and `isel_peepholes` / `isel_peephole_saved_bytes`
+  for `-Oz` encoder peepholes: zero-extended 32-bit `movl` immediates, int8
+  ALU immediates via `0x83`, and count-1 shift encodings via `0xD1`), and
+  direct objects plus `lang link --gc-sections` /
   `--icf` / `--min-size` provide per-function/per-constant link-time
   collection and folding.  Other backends do not consume `size_pass` yet.
   The direct min-size executable path keeps `.bss` symbols unmerged via

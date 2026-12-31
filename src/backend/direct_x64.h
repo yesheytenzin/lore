@@ -117,10 +117,14 @@ typedef struct DirectX64SizeStats {
    * code items that survive size-pass GC/ICF); deterministic byte receipt. */
   size_t outlined_trap_functions;
   size_t outlined_trap_bytes;
-  /* Provably redundant runtime checks removed by IR-constant proofs
-   * (constant in-range bounds, constant true assert/contract conditions,
-   * provably non-zero/non-overflowing integer division and arithmetic). */
+  /* Provably redundant runtime checks removed by IR constant/range proofs
+   * (in-range bounds, true assert/contract conditions, non-zero/non-overflow
+   * division and bounded arithmetic). */
   size_t proof_checks_elided;
+  /* -Oz instruction-selection peepholes (short imm32 mov, imm8 ALU, count-1
+   * shift encodings) and their deterministic saved-byte receipt. */
+  size_t isel_peepholes;
+  size_t isel_peephole_saved_bytes;
 } DirectX64SizeStats;
 
 /* Emit a compact freestanding ELF64 executable via the section-level

@@ -587,7 +587,8 @@ static void print_size_stats(const DirectX64SizeStats *st) {
          "output_rodata_bytes=%zu output_data_bytes=%zu "
          "output_payload_bytes=%zu output_image_bytes=%zu "
          "outlined_trap_functions=%zu outlined_trap_bytes=%zu "
-         "proof_checks_elided=%zu\n",
+         "proof_checks_elided=%zu isel_peepholes=%zu "
+         "isel_peephole_saved_bytes=%zu\n",
          st->input_functions, st->output_functions, st->dead_functions,
          st->folded_functions, st->input_constants, st->output_constants,
          st->dead_constants, st->merged_constants, st->input_code_bytes,
@@ -597,7 +598,8 @@ static void print_size_stats(const DirectX64SizeStats *st) {
          st->output_rodata_bytes, st->output_data_bytes,
          st->output_payload_bytes, st->output_image_bytes,
          st->outlined_trap_functions, st->outlined_trap_bytes,
-         st->proof_checks_elided);
+         st->proof_checks_elided, st->isel_peepholes,
+         st->isel_peephole_saved_bytes);
 }
 
 static int run_section_synth(const char *out_path, int as_exe, int as_min,

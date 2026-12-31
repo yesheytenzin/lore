@@ -291,7 +291,7 @@ cleanup fixpoint runs:
   fallthrough-jump removal, and CFG unreachable-block cleanup with dense label
   compaction.
 
-At `-O2`/`-O3` three additional deterministic passes run between cleanup
+At `-O2`/`-O3` four additional deterministic passes run between cleanup
 fixpoints:
 
 - **Bounded counted-loop unrolling** for canonical straight-line loops
@@ -307,6 +307,16 @@ fixpoints:
   R0002/R0003 trap order is preserved. Each cloned body substitutes the
   iteration's constant for `iv` and the final constant is stored back so
   post-loop uses observe the same value.
+- **Bounded 2x counted-loop unrolling** for the same canonical loops when the
+  literal trip count is larger than the full-unroll cap but at most
+  `LOOP_UNROLL2_MAX_TRIP=1024` and every intermediate increment is proven
+  non-trapping. The straight-line body and latch increment are cloned twice
+  per iteration with one header comparison per pair; an odd trip count peels
+  one leading iteration before the preserved loop header. Every intermediate
+  increment stays at its original position so exact R0002/R0003 trap order is
+  preserved, while statically true intermediate loop conditions (which have
+  no side effects) are dropped. Stats report `loops_partially_unrolled`,
+  `loop_partial_unroll_pairs` and `loop_partial_unroll_instrs_added`.
 - **Small-function inlining**, only for non-extern callees. Argument
   evaluation order, source line metadata and all tracing/trapping instruction
   order are preserved; callee `ret` points become jumps to a fresh
@@ -334,7 +344,8 @@ folded constants, copy propagations, cross-block propagated constants/copies,
 redundant/dead local stores, constant branch folds, NOT-branch inversions,
 jump threading, unreachable instructions removed, algebraic simplifications,
 proof-backed strength reductions and elided trap checks, unrolled loops /
-cloned iterations / instructions added by unrolling, loop-invariant hoists,
+cloned iterations / instructions added by unrolling, 2x partially unrolled
+loops / cloned pairs / instructions added, loop-invariant hoists,
 and inlined sites/added instructions plus recursive/budget/depth rejections. Cross-block rewrites also increment the
 aggregate folded-constant / copy-propagation counters. Stats are zeroed on
 entry and only published on success. Dead-global/string/local-table cleanup
@@ -694,13 +705,19 @@ lowers functions reachable from `main`.
   freestanding executable (no `.eh_frame`/debug/section table) and fills
   `DirectX64SizeStats`; if `size_pass.c` is absent it falls back to the
   normal direct emitter. The direct SSA emitter also elides provably
-  redundant runtime checks from IR literal facts (constant in-range array and
-  string-literal indices, constant-true `assert`/contract conditions,
-  constant non-zero or non-`-1` divisors, and `x+0` / `x*0` / `x*1` overflow
-  checks) while keeping every dynamic check and trap path intact; the count
-  is reported as `DirectX64SizeStats.proof_checks_elided`, and shared outlined
-  `lang_trap_*` cold stubs are reported by `outlined_trap_functions` /
-  `outlined_trap_bytes`.  Direct objects are emitted with per-function
+  redundant runtime checks from IR constant/range facts (in-range array and
+  string-literal indices including masked/bounded ranges such as `v & 3` or
+  `(v & 7) + 1`, constant-true `assert`/contract conditions, non-zero or
+  non-`-1` divisors and dividends excluding signed-min where proved by a
+  range, and bounded add/sub/mul overflow checks) while keeping every
+  dynamic check and trap path intact; the count is reported as
+  `DirectX64SizeStats.proof_checks_elided`, and shared outlined `lang_trap_*`
+  cold stubs are reported by `outlined_trap_functions` /
+  `outlined_trap_bytes`. In the `--min-size` (`-Oz`) executable path the
+  encoder also applies size-only ISel peepholes (zero-extended 32-bit values
+  use `movl` encoding, ALU immediates fitting int8 use the `0x83` form, and
+  count-1 shifts use the implicit `0xD1` form), reported deterministically as
+  `isel_peepholes` / `isel_peephole_saved_bytes`.  Direct objects are emitted with per-function
   `.text.<sanitized>` and per-constant `.rodata.<name>`/`.data.<name>`
   sections, so link-time minimization (`lang link --icf` / `lang link
   --min-size`, `ELF_LINK_FLAG_ICF_SECTIONS` / `LANG_LINK_FLAG_ICF`) folds

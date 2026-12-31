@@ -290,6 +290,53 @@ def main() -> int:
             check(cm.returncode == co.returncode and cm.stdout == co.stdout,
                   f"cold min parity mismatch: {cm!r} vs {co!r}")
 
+        # Local -Oz IR peepholes (compound-assign tail, identity local
+        # round-trip, double NOT, constant branch) shrink code with a
+        # deterministic byte-estimate receipt and exact execution parity.
+        peep_src = tmp / "peep.lore"
+        peep_src.write_text(
+            "fn main() -> i32 {\n"
+            "  i32 x = 5;\n"
+            "  x = x;\n"
+            "  bool b = true;\n"
+            "  b = !b;\n"
+            "  bool c = !(!b);\n"
+            "  if b { print_i32(x); print_nl(); }\n"
+            "  if false { print_i32(99); }\n"
+            "  return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        pr = run_cmd([harness, "stats", peep_src, 1, 0])
+        check(pr.returncode == 0, f"peephole stats failed: {pr.stderr}")
+        pst = parse_stats(pr.stdout)
+        check(pst.get("peepholes_applied", 0) >= 4,
+              f"expected local peepholes applied: {pst}")
+        check(pst.get("peephole_estimated_bytes_saved", 0) >= 10,
+              f"expected deterministic byte receipt: {pst}")
+        pr2 = run_cmd([harness, "stats", peep_src, 1, 0])
+        check(pr2.returncode == 0 and pr2.stdout == pr.stdout,
+              "peephole stats not deterministic")
+        peep_plain = tmp / "peep_plain.elf"
+        peep_min = tmp / "peep_min.elf"
+        r = run_cmd([harness, "emit-exe", peep_src, peep_plain, 0, 0])
+        check(r.returncode == 0, f"peephole plain emit failed: {r.stderr}")
+        r = run_cmd([harness, "emit-exe", peep_src, peep_min, 1, 0])
+        check(r.returncode == 0, f"peephole min emit failed: {r.stderr}")
+        check(len(peep_min.read_bytes()) <= len(peep_plain.read_bytes()),
+              "peephole min executable grew")
+        if platform.system() == "Linux" and platform.machine() in (
+            "x86_64", "AMD64"
+        ):
+            for p in (peep_plain, peep_min):
+                os.chmod(p, 0o755)
+            pp = run_cmd([peep_plain])
+            pm = run_cmd([peep_min])
+            check(pp.returncode == 0 and pp.stdout == "",
+                  f"peephole plain output wrong: {pp.returncode} {pp.stdout!r}")
+            check(pm.returncode == pp.returncode and pm.stdout == pp.stdout,
+                  f"peephole min parity mismatch: {pm!r} vs {pp!r}")
+
         # No-op safety on a normal program with nothing to fold.
         fib_src = ROOT / "tests" / "vm" / "fib.lore"
         if fib_src.exists():

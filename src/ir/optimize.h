@@ -44,6 +44,9 @@ typedef struct LangIrOptimizeStats {
   size_t loops_unrolled;           /* small counted loops unrolled (-O2+) */
   size_t loop_unrolled_iterations; /* total cloned loop-body iterations */
   size_t loop_unroll_instrs_added; /* net instructions added at unroll time */
+  size_t loops_partially_unrolled; /* counted loops 2x-unrolled (-O2+) */
+  size_t loop_partial_unroll_pairs; /* pair bodies cloned by 2x unrolling */
+  size_t loop_partial_unroll_instrs_added; /* net instrs added by 2x unroll */
   size_t loop_invariant_hoisted;   /* pure non-trapping exprs hoisted (-O2+) */
 } LangIrOptimizeStats;
 

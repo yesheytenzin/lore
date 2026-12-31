@@ -107,6 +107,8 @@ typedef struct LangIrMinSizeStats {
   size_t cold_blocks_moved;  /* cold RET/JMP blocks laid out after hot code */
   size_t cold_branch_inversions; /* hot fallthrough branches retargeted cold */
   size_t cold_instrs_moved;  /* instructions relocated by cold layout */
+  size_t peepholes_applied;  /* local size-oriented peephole rewrites */
+  size_t peephole_estimated_bytes_saved; /* deterministic size estimate */
 } LangIrMinSizeStats;
 
 /* Zero-initialize a stats record. Safe on NULL. */
