@@ -2302,6 +2302,51 @@ static void test_compact_layout_reorder(void) {
   lang_ir_module_free(irm);
 }
 
+static void test_optimizer_scalar_replacement_stats(void) {
+  const char *src =
+      "struct Pair { a: i32, b: i64 }\n"
+      "fn sum_pair(p: Pair) -> i32 { return p.a + (p.b as i32); }\n"
+      "fn work(x: i32) -> i32 {\n"
+      "  Pair p = Pair(x + 1, 7 as i64);\n"
+      "  i32 y = p.a + (p.b as i32);\n"
+      "  return y;\n"
+      "}\n"
+      "fn escaped(x: i32) -> i32 {\n"
+      "  Pair p = Pair(x + 1, 9 as i64);\n"
+      "  return sum_pair(p);\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(work(4)); print_nl();\n"
+      "  print_i32(escaped(4)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "scalar replacement fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm != NULL) {
+    LangIrOptimizeStats st1, st2;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(irm, 1, &issues, &st1) == 0 &&
+              issues.count == 0,
+          "scalar replacement fixture optimizes");
+    check(st1.scalar_replacements >= 1u && st1.scalar_locals_added >= 2u,
+          "local struct split into scalar field locals");
+    check(lang_ir_verify_module(irm, &issues) == 0,
+          "scalar replacement keeps IR verifier-valid");
+    check(lang_ir_optimize_module_stats(irm, 1, &issues, &st2) == 0 &&
+              st2.scalar_replacements == 0u,
+          "scalar replacement is idempotent");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "12\n14\n");
+#endif
+}
+
 int main(void) {
   test_lower_and_verify();
   test_verifier_rejects_corruption();
@@ -2315,6 +2360,7 @@ int main(void) {
   test_traits_dispatch_lower();
   test_payload_string_patterns_lower();
   test_optimizer_passes();
+  test_optimizer_scalar_replacement_stats();
   test_optimizer_copy_propagation_stats();
   test_optimizer_inlining_stats();
   test_optimizer_inlining_depth_guard();

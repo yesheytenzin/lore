@@ -48,6 +48,8 @@ typedef struct LangIrOptimizeStats {
   size_t loop_partial_unroll_pairs; /* pair bodies cloned by 2x unrolling */
   size_t loop_partial_unroll_instrs_added; /* net instrs added by 2x unroll */
   size_t loop_invariant_hoisted;   /* pure non-trapping exprs hoisted (-O2+) */
+  size_t scalar_replacements;      /* aggregate locals split into fields */
+  size_t scalar_locals_added;      /* scalar locals created by replacement */
 } LangIrOptimizeStats;
 
 /* Zero-initialize an optimizer stats record. Safe on NULL. */
