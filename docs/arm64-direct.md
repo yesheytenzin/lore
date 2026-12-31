@@ -425,11 +425,12 @@ The Python test:
 - Wired into the CLI as `lang build --backend=arm64` (asm/object/ELF emit and
   executable build); tests cover both the harness and CLI paths.
 - `f64` arithmetic, negation, comparisons and conversions are hardware
-  scalar FP/SIMD instructions, but values still live in stack slots and are
-  passed/returned as raw bits in `x` registers instead of AAPCS64 `v`
-  registers (so a foreign AAPCS64 callee cannot receive `f64` parameters
-  directly); `d0..d2` are used as caller-saved scratch and `d8..d15` are
-  never touched.
+  scalar FP/SIMD instructions. AAPCS64 parameter passing is used for calls
+  and returns: `f64` arguments occupy the FP bank `v0..v7` (`d0..d7`) and
+  `f64` results return in `d0`, independent of the integer/pointer bank
+  `x0..x7`; arguments beyond an exhausted bank spill to the stack in order.
+  Values still live in 8-byte stack slots internally; `d0..d2` are used as
+  caller-saved scratch and `d8..d15` are never touched.
 - The relocatable object supports calls to undefined external functions via
   relocations, but standalone executables cannot resolve external symbols.
   Linking an object into a non-Lang caller must enter through `_start` (or

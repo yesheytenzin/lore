@@ -9,6 +9,13 @@ scaffold version and date.
 
 ### Added
 
+- ARM64 AAPCS64 floating-point calling convention: `f64` parameters are
+  passed in `v0..v7` (`d0..d7`) and return in `d0`, with an independent
+  integer bank (`x0..x7`) and ordered stack spills when either bank is
+  exhausted (prologue, user calls and returns updated; QEMU/CLI parity
+  suites green). Object/assembly emit (`--emit=obj|asm`) was added to the
+  LLVM release pipeline, and fast now supports `--emit=ir|elf|pie` plus
+  arm64 `--emit=ir`.
 - Backend concurrency/optimizer completion: x86-64 fast and AArch64 native
   shared-runtime builds now lower `fn.addr` (RIP-relative code-symbol load /
   `adrp`+`:lo12:`), AArch64 gained channel/Box/atomic adapter wrappers, and

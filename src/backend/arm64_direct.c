@@ -1437,6 +1437,47 @@ static int analysis_merge(TState *states, size_t target, const TState *cur,
   return 2; /* consistent join, no enqueue */
 }
 
+
+/* AAPCS64 argument classification for the two Lang parameter banks.  Returns
+ * the number of parameters that must be passed on the stack (order kept). */
+static size_t arm64_call_spill_count(const LangIrModule *mod,
+                                     const LangIrFunction *callee) {
+  if (callee == NULL) {
+    return 0;
+  }
+  size_t gi = 0, fi = 0, spill = 0;
+  int spilled = 0;
+  for (size_t k = 0; k < callee->n_params; k++) {
+    uint32_t pt = callee->param_types != NULL ? callee->param_types[k]
+                                               : LIR_T_I64;
+    int is_fp = pt == LIR_T_F64;
+    if (spilled) {
+      spill++;
+      continue;
+    }
+    if (is_fp) {
+      if (fi < 8u) {
+        fi++;
+      } else {
+        spill++;
+        spilled = 1;
+      }
+    } else {
+      if (gi < 8u) {
+        gi++;
+      } else {
+        spill++;
+        spilled = 1;
+      }
+    }
+  }
+  (void)mod;
+  return spill;
+}
+
+/* True when a parameter of this IR type is passed in the FP register bank. */
+static int arm64_param_is_fp(uint32_t type) { return type == LIR_T_F64; }
+
 static int analyze_function(const LangIrModule *mod,
                             const LangIrFunction *fn, FnAnalysis *out,
                             LangIrIssueList *issues) {
@@ -2373,8 +2414,9 @@ static int analyze_function(const LangIrModule *mod,
     return 1;
   }
   /* Compute maximum outgoing stack arguments for user calls.  AAPCS64
-   * integer/pointer convention used here: x0..x7 carry all argument kinds
-   * (f64 as raw bits), every extra argument spills to the stack. */
+   * parameter passing: x0..x7 carry integer/pointer arguments and v0..v7
+   * (low 64 bits of d0..d7) carry f64 arguments; once a bank is exhausted
+   * (or an argument already spilled) remaining arguments go on the stack. */
   for (size_t i = 0; i < n; i++) {
     if (out->depth[i] == SIZE_MAX || fn->instrs[i].op != LIR_CALL) {
       continue;
@@ -2383,7 +2425,7 @@ static int analyze_function(const LangIrModule *mod,
       continue;
     }
     const LangIrFunction *callee = &mod->funcs[fn->instrs[i].a];
-    size_t spill = callee->n_params > 8u ? callee->n_params - 8u : 0u;
+    size_t spill = arm64_call_spill_count(mod, callee);
     if (spill > out->max_spill) {
       out->max_spill = spill;
     }
@@ -3361,21 +3403,38 @@ static void emit_user_call(FnGen *g, const LangIrInstr *in, size_t d) {
   size_t n = callee->n_params;
   size_t base = d - n;
   size_t gi = 0;
+  size_t fi = 0;
   size_t spill = 0;
+  int spilled = 0;
   for (size_t k = 0; k < n; k++) {
-    if (gi < 8u) {
-      emit_load_stack(g, base + k, k_arg_reg[gi]);
-      gi++;
-    } else {
-      emit_load_stack(g, base + k, A64_X9);
-      emit_st_off(cg, A64_X9, A64_SP, (int64_t)(8u * spill));
-      spill++;
+    uint32_t pt = callee->param_types != NULL ? callee->param_types[k]
+                                               : LIR_T_I64;
+    if (!spilled && arm64_param_is_fp(pt)) {
+      if (fi < 8u) {
+        emit_load_d_stack(g, base + k, (A64DReg)fi);
+        fi++;
+        continue;
+      }
+      spilled = 1;
+    } else if (!spilled) {
+      if (gi < 8u) {
+        emit_load_stack(g, base + k, k_arg_reg[gi]);
+        gi++;
+        continue;
+      }
+      spilled = 1;
     }
+    emit_load_stack(g, base + k, A64_X9);
+    emit_st_off(cg, A64_X9, A64_SP, (int64_t)(8u * spill));
+    spill++;
   }
   char name[160];
   fn_symbol_name(g->mod, in->a, name, sizeof(name));
   e_bl_symbol(cg, name);
   if (callee->ret_type != LIR_T_VOID) {
+    if (callee->ret_type == LIR_T_F64) {
+      e_fmov_x_from_d(cg, A64_X0, A64_D0);
+    }
     emit_store_stack(g, base, A64_X0);
   }
 }
@@ -3621,16 +3680,30 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
   emit_adjust_sp(cg, g.framesize, 1);
   size_t body_off = a64_code_size(cg->code);
   size_t gi = 0;
+  size_t fpi = 0;
   size_t spill = 0;
+  int spilled = 0;
   for (size_t k = 0; k < fn->n_params; k++) {
-    if (gi < 8u) {
-      emit_store_local(&g, (uint32_t)k, k_arg_reg[gi]);
-      gi++;
-    } else {
-      emit_ld_off(cg, A64_X9, A64_SP, (int64_t)fn_incoming_off(&g, spill));
-      emit_store_local(&g, (uint32_t)k, A64_X9);
-      spill++;
+    uint32_t pt = fn->param_types != NULL ? fn->param_types[k] : LIR_T_I64;
+    if (!spilled && arm64_param_is_fp(pt)) {
+      if (fpi < 8u) {
+        e_fmov_x_from_d(cg, A64_X9, (A64DReg)fpi);
+        emit_store_local(&g, (uint32_t)k, A64_X9);
+        fpi++;
+        continue;
+      }
+      spilled = 1;
+    } else if (!spilled) {
+      if (gi < 8u) {
+        emit_store_local(&g, (uint32_t)k, k_arg_reg[gi]);
+        gi++;
+        continue;
+      }
+      spilled = 1;
     }
+    emit_ld_off(cg, A64_X9, A64_SP, (int64_t)fn_incoming_off(&g, spill));
+    emit_store_local(&g, (uint32_t)k, A64_X9);
+    spill++;
   }
   for (size_t pos = 0; pos < fn->n_instrs && !cg->failed; pos++) {
     size_t d = g.an.depth[pos];
@@ -4027,7 +4100,10 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         emit_builtin_call(&g, in, d);
         break;
       case LIR_RET:
-        if (in->type != LIR_T_VOID) {
+        if (in->type == LIR_T_F64) {
+          emit_load_stack(&g, d - 1u, A64_X9);
+          e_fmov_d_from_x(cg, A64_D0, A64_X9);
+        } else if (in->type != LIR_T_VOID) {
           emit_load_stack(&g, d - 1u, A64_X0);
         }
         e_b(cg, g.epi_label);
@@ -4053,6 +4129,9 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
   if (!cg->failed) {
     if (fn->ret_type == LIR_T_VOID) {
       /* leave x0 unspecified like the direct x86-64 backend */
+    } else if (fn->ret_type == LIR_T_F64) {
+      e_mov_imm(cg, A64_X9, 0u);
+      e_fmov_d_from_x(cg, A64_D0, A64_X9);
     } else {
       e_mov_imm(cg, A64_X0, 0u);
     }
