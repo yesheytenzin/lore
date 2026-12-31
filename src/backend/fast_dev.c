@@ -296,6 +296,11 @@ typedef enum FastPatchKind {
   X(LEA_RIP_R8, PATCH_REL32, 3, 0x4C, 0x8D, 0x05, 0x00, 0x00, 0x00, 0x00) \
   X(LEA_RIP_R9, PATCH_REL32, 3, 0x4C, 0x8D, 0x0D, 0x00, 0x00, 0x00, 0x00) \
   X(LEA_RIP_R10, PATCH_REL32, 3, 0x4C, 0x8D, 0x15, 0x00, 0x00, 0x00, 0x00) \
+  /* --- RIP-relative direct global memory access --- */                    \
+  X(MOV_RIP_TO_RAX, PATCH_REL32, 3, 0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RIP_TO_RDX, PATCH_REL32, 3, 0x48, 0x8B, 0x15, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RAX_TO_RIP, PATCH_REL32, 3, 0x48, 0x89, 0x05, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RDX_TO_RIP, PATCH_REL32, 3, 0x48, 0x89, 0x15, 0x00, 0x00, 0x00, 0x00) \
   /* --- ALU reg,reg (64-bit) --- */                                          \
   X(ADD_RAX_RCX, PATCH_NONE, 0, 0x48, 0x01, 0xC8)                             \
   X(SUB_RAX_RCX, PATCH_NONE, 0, 0x48, 0x29, 0xC8)                             \
@@ -561,6 +566,10 @@ typedef enum FastPatchKind {
     0x48, 0x8B, 0x85, 0x00, 0x00, 0x00, 0x00, 0x48, 0xC1, opb, 0x00, 0x48, 0x63, 0xC0)
 
 #define FAST_DEV_FUSED_TEMPLATE_LIST(X)                                      \
+  /* --- RIP-relative immediate store to a global slot --- */                \
+  X(MOV_IMM32_TO_RIP, PATCH_REL32, 3, PATCH_IMM32, 7, PATCH_NONE, 0,        \
+    PATCH_NONE, 0, 0x48, 0xC7, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,   \
+    0x00, 0x00)                                                             \
   /* --- fused memory compare/branch, local ops and compare-set --- */       \
   FD_TPL_CMP_M32_IMM32_BR(CMP_M32_IMM32_JE_REL32, 0x84) \
   FD_TPL_CMP_M32_IMM32_BR(CMP_M32_IMM32_JNE_REL32, 0x85) \
@@ -1482,6 +1491,20 @@ static void fd_emit_alloc_call(Fd *fd) {
 
 static void fd_emit_rip(Fd *fd, FastTpl tpl, size_t data_off) {
   size_t start = fd_emit_raw(fd, tpl, 0);
+  fd_add_fixup(fd, FIX_DATA_RIP,
+               start + (size_t)k_templates[(size_t)tpl].patch_off[0], data_off,
+               0);
+}
+
+/* RIP-relative memory store of a 32-bit sign-extended immediate (fused
+ * two-hole stub: hole 0 is the RIP displacement, hole 1 the immediate). */
+static void fd_emit_rip_imm32(Fd *fd, FastTpl tpl, size_t data_off,
+                              uint32_t imm) {
+  if (fd->failed) {
+    return;
+  }
+  uint64_t imms[4] = {0, (uint64_t)imm, 0, 0};
+  size_t start = fd_emit_raw4(fd, tpl, imms);
   fd_add_fixup(fd, FIX_DATA_RIP,
                start + (size_t)k_templates[(size_t)tpl].patch_off[0], data_off,
                0);
@@ -7428,15 +7451,13 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         if (g.rax_valid && g.rax_slot != d && !g.rdx_valid &&
             !g.vconst_valid && slot_must_store(&g, g.rax_slot) &&
             fd_next_prefers_rdx(fn, &g.an, pos)) {
-          fd_emit_rip(fd, TPL_LEA_RIP_RCX, fd->global_off[in->a]);
-          fd_plain(fd, TPL_MOV_RCX_PTR_TO_RDX);
+          fd_emit_rip(fd, TPL_MOV_RIP_TO_RDX, fd->global_off[in->a]);
           g.rdx_valid = 1;
           g.rdx_slot = d;
           fd->stats.accumulator_writes++;
         } else {
           evict_rax(&g);
-          fd_emit_rip(fd, TPL_LEA_RIP_RCX, fd->global_off[in->a]);
-          fd_plain(fd, TPL_MOV_RCX_PTR_TO_RAX);
+          fd_emit_rip(fd, TPL_MOV_RIP_TO_RAX, fd->global_off[in->a]);
           g.rax_valid = 1;
           g.rax_slot = d;
           g.rax_const_valid = 0;
@@ -7454,22 +7475,20 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           g.vconst_valid = 0;
           g.fd->stats.accumulator_reads++;
           if (fd_const_fits_simm32(v)) {
-            fd_emit_rip(fd, TPL_LEA_RIP_RCX, fd->global_off[in->a]);
-            fd_imm32(fd, TPL_MOV_IMM32_TO_RCX_MEM,
-                     (uint32_t)v & 0xffffffffu);
+            fd_emit_rip_imm32(fd, TPL_MOV_IMM32_TO_RIP,
+                              fd->global_off[in->a],
+                              (uint32_t)v & 0xffffffffu);
             fd->stats.slot_stores++;
           } else {
             evict_rax(&g);
             emit_imm_rax(&g, v);
-            fd_emit_rip(fd, TPL_LEA_RIP_RCX, fd->global_off[in->a]);
-            fd_plain(fd, TPL_MOV_RAX_TO_RCX_MEM);
+            fd_emit_rip(fd, TPL_MOV_RAX_TO_RIP, fd->global_off[in->a]);
             fd->stats.slot_stores++;
           }
         } else if (g.rdx_valid && g.rdx_slot == src) {
           g.rdx_valid = 0;
           g.fd->stats.accumulator_reads++;
-          fd_emit_rip(fd, TPL_LEA_RIP_RCX, fd->global_off[in->a]);
-          fd_plain(fd, TPL_MOV_RDX_TO_RCX_MEM);
+          fd_emit_rip(fd, TPL_MOV_RDX_TO_RIP, fd->global_off[in->a]);
           fd->stats.slot_stores++;
         } else {
           emit_load_slot_rax(&g, src);
@@ -7481,8 +7500,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           if (g.rdx_valid && g.rdx_slot == src) {
             g.rdx_valid = 0;
           }
-          fd_emit_rip(fd, TPL_LEA_RIP_RCX, fd->global_off[in->a]);
-          fd_plain(fd, TPL_MOV_RAX_TO_RCX_MEM);
+          fd_emit_rip(fd, TPL_MOV_RAX_TO_RIP, fd->global_off[in->a]);
           fd->stats.slot_stores++;
         }
         cache_drop_cs_slot(&g, src);
