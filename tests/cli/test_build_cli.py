@@ -385,6 +385,23 @@ def test_fast_emit_targets() -> None:
                   f"out={ran.stdout!r} err={ran.stderr!r}")
             check(stat.S_IMODE(out.stat().st_mode) == 0o755,
                   f"fast emit={emit} output mode is not 0755")
+        qemu = (shutil.which("qemu-aarch64-static") or
+                shutil.which("qemu-aarch64"))
+        for emit, want_type in (("elf", "EXEC"), ("pie", "DYN")):
+            out = tmp / f"arm64.{emit}"
+            res = run([LANG, "build", "--backend=arm64", f"--emit={emit}",
+                       src, "-o", out], tmp)
+            check(res.returncode == 0,
+                  f"arm64 emit={emit} failed: rc={res.returncode} "
+                  f"err={res.stderr!r}")
+            hdr = run(["readelf", "-h", out], tmp)
+            check(want_type in hdr.stdout and "AArch64" in hdr.stdout,
+                  hdr.stdout)
+            if qemu:
+                ran = run([qemu, out], tmp)
+                check(ran.returncode == 0 and ran.stdout == "ok\n",
+                      f"arm64 emit={emit} run failed: rc={ran.returncode} "
+                      f"out={ran.stdout!r} err={ran.stderr!r}")
         check_no_temp_files(tmp)
 
 

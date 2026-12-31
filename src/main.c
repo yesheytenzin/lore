@@ -511,7 +511,7 @@ static int cmd_run(int argc, char **argv) {
  * temporary file, then link it into a deterministic static PIE executable
  * with the built-in linker. */
 static int emit_pie_to(const char *path, int opt_level, int json,
-                       int min_size, const char *out_path, int fast) {
+                       int min_size, const char *out_path, int backend) {
   char tmpl[] = "/tmp/lang-pie-XXXXXX";
   int fd = mkstemp(tmpl);
   if (fd < 0) {
@@ -526,11 +526,17 @@ static int emit_pie_to(const char *path, int opt_level, int json,
             strerror(saved));
     return 1;
   }
-  int erc = fast
-                ? lang_emit_fast_obj_file_opts_path(path, opt_level, json,
-                                                    min_size, tmpl)
-                : lang_emit_obj_file_opts_path(path, opt_level, json,
-                                                min_size, tmpl);
+  int erc;
+  if (backend == 1) {
+    erc = lang_emit_fast_obj_file_opts_path(path, opt_level, json, min_size,
+                                            tmpl);
+  } else if (backend == 2) {
+    erc = lang_emit_arm64_obj_file_opts_path(path, opt_level, json, min_size,
+                                             tmpl);
+  } else {
+    erc = lang_emit_obj_file_opts_path(path, opt_level, json, min_size,
+                                       tmpl);
+  }
   if (erc != 0) {
     (void)unlink(tmpl);
     return erc;
@@ -916,12 +922,6 @@ static int cmd_build(int argc, char **argv) {
               emit);
       return 2;
     }
-    if (strcmp(be, "arm64") == 0 && strcmp(emit, "pie") == 0) {
-      fprintf(stderr,
-              "lang: error: --emit=pie is not supported with --backend=arm64 "
-              "(PIE output is x86-64 only)\n");
-      return 2;
-    }
     if (out != NULL) {
       int same = check_distinct_io(path, out);
       if (same != 0) {
@@ -941,6 +941,8 @@ static int cmd_build(int argc, char **argv) {
         } else if (strcmp(emit, "obj") == 0) {
           erc = lang_emit_arm64_obj_file_opts_path(path, opt, json, min_size,
                                                    out);
+        } else if (strcmp(emit, "pie") == 0) {
+          erc = emit_pie_to(path, opt, json, min_size, out, 2);
         } else {
           erc = lang_emit_arm64_elf_file_opts_path(path, opt, json, min_size,
                                                    out);

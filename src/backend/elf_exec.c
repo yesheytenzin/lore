@@ -156,7 +156,7 @@
 #define R_AARCH64_RELATIVE 1027u
 
 #define ELF_AARCH64_STARTUP_LEN 28u
-#define ELF_AARCH64_PIE_STARTUP_LEN 140u
+#define ELF_AARCH64_PIE_STARTUP_LEN 168u
 #define ELF_AARCH64_DYN_STARTUP_LEN 32u
 
 /* Section group indices used by the linker. */
@@ -1254,7 +1254,7 @@ static int aarch64_startup_build(uint8_t *out, const ExecLayout *lay,
  * entry function and exit with its return value.  All 35 instructions are
  * emitted unconditionally so the startup length is a fixed constant. */
 static int aarch64_pie_startup_build(uint8_t *out, const ExecLayout *lay,
-                                     uint64_t main_addr)
+                                     uint64_t main_addr, uint64_t init_addr)
 {
     size_t k = 0u;
     uint64_t rela_end = lay->rela_vaddr + lay->rela_size;
@@ -1276,11 +1276,16 @@ static int aarch64_pie_startup_build(uint8_t *out, const ExecLayout *lay,
     wr_u32(out + (k++) * 4u, a64_insn_add_imm(20u, 20u, 24u));
     wr_u32(out + (k++) * 4u, a64_insn_cmp_reg(20u, 21u));
     wr_u32(out + (k++) * 4u, a64_insn_bcond(3u, -7)); /* b.lo loop */
-    /* done (index 26): */
+    /* done (index 26): optional runtime initializer, then main. */
+    a64_put_movabs(out, &k, 9u, init_addr);
+    wr_u32(out + (k++) * 4u,
+           0xB4000000u | (3u << 5) | 9u); /* cbz x9, +3 (skip add/blr) */
+    wr_u32(out + (k++) * 4u, a64_insn_add_reg(9u, 9u, 19u));
+    wr_u32(out + (k++) * 4u, 0xd63f0120u); /* blr x9 */
     a64_put_movabs(out, &k, 9u, main_addr);
     wr_u32(out + (k++) * 4u, a64_insn_add_reg(9u, 9u, 19u));
     wr_u32(out + (k++) * 4u, 0xd63f0120u); /* blr x9 */
-    wr_u32(out + (k++) * 4u, a64_insn_movz(8u, 93u));
+    wr_u32(out + (k++) * 4u, a64_insn_movz(8u, 94u));
     wr_u32(out + (k++) * 4u, 0xd4000001u); /* svc #0 */
     wr_u32(out + (k++) * 4u, 0x14000000u); /* b . */
     return k * 4u == (size_t)ELF_AARCH64_PIE_STARTUP_LEN
@@ -1334,6 +1339,9 @@ static int validate_image(const ElfExecImage *image)
     }
     if (image->entry_mode == ELF_EXEC_ENTRY_STARTUP_MAIN) {
         if (image->text_size == 0u || image->main_offset >= image->text_size) {
+            return ELF_EXEC_ERR_RANGE;
+        }
+        if (image->init_defined && image->init_offset >= image->text_size) {
             return ELF_EXEC_ERR_RANGE;
         }
     } else if (image->entry_mode == ELF_EXEC_ENTRY_EXPLICIT) {
@@ -1934,7 +1942,12 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
             uint64_t main_addr =
                 lay.text_vaddr + (uint64_t)image->main_offset;
             if (image->pie) {
-                rc = aarch64_pie_startup_build(st, &lay, main_addr);
+                uint64_t init_addr =
+                    image->init_defined
+                        ? lay.text_vaddr + (uint64_t)image->init_offset
+                        : 0u;
+                rc = aarch64_pie_startup_build(st, &lay, main_addr,
+                                               init_addr);
             } else {
                 rc = aarch64_startup_build(st, &lay, main_addr);
             }
@@ -3703,6 +3716,29 @@ typedef struct {
     int group;
     uint64_t value;
 } ResolvedSym;
+
+/* Locate a defined local function symbol (e.g. __lang_rt_init) in linked
+ * text and return its group offset.  Local symbol values are remapped by
+ * GC/ICF before this is called. */
+static int find_defined_text_sym_offset(const LinkCtx *ctx, const char *name,
+                                        uint64_t *out)
+{
+    for (size_t oi = 0; oi < ctx->obj_count; oi++) {
+        const LinkObj *obj = &ctx->objs[oi];
+        for (size_t si = 0; si < obj->sym_count; si++) {
+            const LinkSym *ls = &obj->syms[si];
+            if (ls->name == NULL || strcmp(ls->name, name) != 0) {
+                continue;
+            }
+            if (ls->is_undef || ls->group != GRP_TEXT) {
+                continue;
+            }
+            *out = ls->value;
+            return 1;
+        }
+    }
+    return 0;
+}
 
 static int find_global_named(const LinkCtx *ctx, const char *name,
                              size_t *out_idx)
@@ -6906,6 +6942,14 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         img.entry_mode = use_startup ? ELF_EXEC_ENTRY_STARTUP_MAIN
                                      : ELF_EXEC_ENTRY_EXPLICIT;
         img.main_offset = use_startup ? (size_t)entry_off : 0u;
+        if (use_startup && arm) {
+            uint64_t init_off = 0;
+            if (find_defined_text_sym_offset(ctx, "__lang_rt_init",
+                                             &init_off)) {
+                img.init_defined = 1;
+                img.init_offset = (size_t)init_off;
+            }
+        }
         img.entry_offset = use_startup ? 0u : (size_t)entry_off;
         img.symbols = exec_syms;
         img.symbol_count = exec_sym_count;

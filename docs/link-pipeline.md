@@ -539,7 +539,7 @@ versioning remain unimplemented.
 
 ## Static PIE
 
-`lang link --pie` (and `lang build --emit=pie` for direct x86-64 sources)
+`lang link --pie` (and `lang build --emit=pie` for direct, fast, and arm64 sources)
 emits a deterministic `ET_DYN` static PIE based at virtual address 0:
 
 - load segments are position-independent and a generated `_start` recovers the

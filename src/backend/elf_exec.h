@@ -154,6 +154,10 @@ typedef struct {
     int entry_mode; /* ELF_EXEC_ENTRY_* */
     size_t entry_offset; /* EXPLICIT: offset into user text */
     size_t main_offset; /* STARTUP_MAIN: offset into user text */
+    /* Optional runtime initializer called by the static-PIE startup before
+     * main (AArch64 __lang_rt_init); ignored when init_defined == 0. */
+    int init_defined;
+    size_t init_offset;
     const ElfExecSymbol *symbols;
     size_t symbol_count;
     const char *debug_file; /* source name for .debug_line */
