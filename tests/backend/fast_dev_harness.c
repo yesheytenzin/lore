@@ -265,6 +265,13 @@ static int print_stats(LangIrModule *irm, const char *path) {
   printf("local_register_stores=%zu\n", res.stats.local_register_stores);
   printf("local_register_spills=%zu\n", res.stats.local_register_spills);
   printf("local_register_reloads=%zu\n", res.stats.local_register_reloads);
+  printf("local_register_graph_nodes=%zu\n",
+         res.stats.local_register_graph_nodes);
+  printf("local_register_graph_edges=%zu\n",
+         res.stats.local_register_graph_edges);
+  printf("local_register_coalesces=%zu\n", res.stats.local_register_coalesces);
+  printf("local_register_spill_candidates=%zu\n",
+         res.stats.local_register_spill_candidates);
   printf("entry_vaddr=%zu\n", res.entry_vaddr);
   printf("code_offset=%zu\n", res.code_offset);
   printf("rodata_offset=%zu\n", res.rodata_offset);

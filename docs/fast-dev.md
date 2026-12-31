@@ -69,6 +69,10 @@ typedef struct FastDevStats {
   size_t local_register_stores;  /* pinned-local writes kept in a register */
   size_t local_register_spills;  /* caller-saved pinned locals saved to slots */
   size_t local_register_reloads; /* caller-saved pinned locals reloaded */
+  size_t local_register_graph_nodes; /* locals in interference-graph coloring */
+  size_t local_register_graph_edges; /* interference edges built */
+  size_t local_register_coalesces; /* copy-related locals coalesced */
+  size_t local_register_spill_candidates; /* groups left unpinned by coloring */
 } FastDevStats;
 
 typedef struct FastDevResult {
@@ -206,27 +210,41 @@ until needed.  Four independent deferred representations are tracked in
   no save bytes).  `callee_register_{writes,reads,preserves,spills}` report
   this activity.  For example fib(n-1) moves into RBX across the second
   recursive call, eliminating fib's remaining slot store/load pair.
-- **Cross-block local-variable register allocator:** a second backward
-  dataflow pass computes per-instruction local-variable liveness
-  (`local_live_in`/`local_live_out` bitsets, `LOAD_LOCAL` reads and
-  `STORE_LOCAL` kills) over the reachable CFG, including loop backedges.  The
-  allocator combines live-at-label/cross-block flags with a backward-branch
-  loop-weight score to pin hot scalar locals for the whole function: locals
-  whose live range crosses a call/syscall/aggregate-helper clobber get up to
-  two callee-saved homes (reserving at least one of RBX/R12/R13 for the
-  operand cache); loop/branch-carried locals that do not cross a clobber use
-  caller-saved R10/R11 first (no prologue cost), and extra cross-call locals
-  fall back to R10/R11 with spill/reload around clobbering instructions.
-  Local loads/stores move between the pinned register and the operand cache
-  with pre-encoded register-move/imm64 templates instead of touching the
+- **Cross-block local-variable register allocator (interference-graph
+  coloring):** a second backward dataflow pass computes per-instruction
+  local-variable liveness (`local_live_in`/`local_live_out` bitsets,
+  `LOAD_LOCAL` reads and `STORE_LOCAL` kills) over the reachable CFG,
+  including loop backedges.  Eligible scalar locals (hot/loop-carried or
+  cross-block, with reads and writes) form an interference graph: a clique
+  over simultaneously live candidates at every live-in/live-out point, a
+  store-definition edge from each `STORE_LOCAL` target to every live-out
+  local, an entry clique over all parameters and entry-live locals, and a
+  per-node cross-clobber flag for calls/syscalls/aggregate helpers.  A
+  deterministic union-find pass coalesces copy-related (`LOAD_LOCAL x;
+  STORE_LOCAL y`) candidates whose groups do not interfere.  The merged
+  graph is simplified with the Chaitin-Briggs degree rule over four
+  physical colors (two callee-saved homes RBX/R12, leaving R13 for the
+  operand cache, plus caller-saved R10/R11): nodes with degree < 4 are
+  pushed first, otherwise the lowest-hotness group is selected as a
+  potential spill, and colors are selected in reverse stack order.  Colors
+  are reused by disjoint live ranges, so more than four locals can be pinned
+  per function.  Cross-clobber groups prefer callee-saved colors and fall
+  back to R10/R11 with spill/reload around clobbering instructions;
+  non-clobber groups prefer caller-saved colors (no prologue cost).  Local
+  loads/stores move between the colored home and the operand cache with
+  pre-encoded register-move/imm64 templates instead of touching the
   canonical local slot; fused local-memory patterns are skipped for pinned
   locals so semantics, trap order and debug rows are unchanged.  Because
-  every pinned local has one stable home on every path, joins/branches need
-  no phi moves; callee-saved pins reuse the existing prologue save/epilogue
-  restore splice (covering early returns), and caller-saved pins are dead at
-  return.  `local_register_{pins,loads,stores,spills,reloads}` report this
+  every pinned local keeps one stable home on every path, joins/branches
+  need no phi moves; callee-saved pins reuse the existing prologue
+  save/epilogue restore splice (covering early returns), and caller-saved
+  pins are dead at return.  `local_register_{pins,loads,stores,spills,
+  reloads,graph_nodes,graph_edges,coalesces,spill_candidates}` report this
   activity and `slot_stores`/`slot_loads` drop accordingly for loop-heavy
-  fixtures.
+  fixtures.  This is local-value graph coloring over the stack-machine IR,
+  not a full Chaitin-Briggs SSA allocator: there is no live-range splitting,
+  SSA phi/join operand coloring, rematerialisation or move elimination for
+  coalesced copies (coalesced copies still lower through the cache).
 
 Per-instruction **operand-slot liveness** (`live_in`/`live_out` bitsets over
 the reachable CFG, computed backward from exact read/write sets for every
@@ -547,7 +565,10 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
   remaining slot stores/loads), cross-block local allocation receipts
   (loop-carried locals exercise `local_register_{pins,loads,stores}` and
   caller-saved pins spill/reload across calls in the generated `localreg`
-  program) and reduced template-copy counts (`fib`
+  program), interference-graph coloring receipts (`graphcol` builds nonzero
+  graph nodes/edges, reuses colors to pin more than four locals, coalesces
+  copy-related locals deterministically and preserves fast/direct parity)
+  and reduced template-copy counts (`fib`
   below the pre-accumulator 312, pre-peephole 307, pre-fusion 304 and
   previous-release 285 baselines); benchmark receipts over 11 corpus fixtures
   assert per-fixture and aggregate copy reductions and aggregate slot-traffic
@@ -653,18 +674,21 @@ indirection.
   x86-64 via the same adapter shims as direct; `fn.addr` lowers to a
   RIP-relative code-symbol load and process exit uses `exit_group(231)` so
   worker threads are terminated deterministically.
-- **Cross-block register allocator is pin-based, not graph-coloring SSA:**
-  the emitter combines liveness-driven operand caching (RAX/RDX/R8/R9 plus
-  callee-saved RBX/R12/R13 with victim spill/reload) and whole-function
-  pinned scalar locals (up to four: two callee-saved plus caller-saved
-  R10/R11 with clobber spill/reload).  Pinned locals have a single stable
-  home across all blocks, so joins/phi edges and early returns need no
-  parallel-copy resolution; there is no live-range splitting, coalescing,
-  rematerialisation or interference-graph coloring.  Operand-stack values
-  live across control-flow joins are still canonicalised into frame slots at
+- **Cross-block register allocator is graph-colored locals, not full SSA
+  allocation:** the emitter combines liveness-driven operand caching
+  (RAX/RDX/R8/R9 plus callee-saved RBX/R12/R13 with victim spill/reload) and
+  whole-function local homes colored from a local interference graph (two
+  callee-saved + two caller-saved colors, deterministic Chaitin-Briggs
+  simplify/select, spill priority by loop-weighted hotness, copy coalescing
+  for non-interfering candidates, clobber spill/reload fallback).  Local
+  coloring has no live-range splitting, SSA phi/join operand coloring,
+  rematerialisation or coalesced-move elimination; each colored local keeps a
+  single stable home across all blocks, so joins/phi edges and early returns
+  need no parallel-copy resolution.  Operand-stack values live across
+  control-flow joins are still canonicalised into frame slots at
   labels/branches, and globals remain canonical memory words, so extending
-  graph coloring/SSA splitting to globals and join-spanning operand values
-  is the next step for further reducing memory traffic.
+  graph coloring/SSA splitting to operand values and globals is the next
+  step for further reducing memory traffic.
 - **Heap model:** bump allocator via `mmap`; no free/GC/RC, and aggregate
   updates copy entire arrays/structs (matches direct backend value
   semantics but is `O(n)` per update). Large copy loops are emitted inline.

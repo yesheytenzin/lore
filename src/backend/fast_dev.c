@@ -6118,18 +6118,34 @@ typedef struct LocalStat {
   unsigned char loop_ref;
 } LocalStat;
 
-/* Per-function cross-block local-variable register allocator.
+static int local_uf_find(int *parent, int x) {
+  int r = x;
+  while (parent[r] != r) {
+    parent[r] = parent[parent[r]];
+    r = parent[r];
+  }
+  return r;
+}
+
+/* Per-function cross-block local-variable register allocator using
+ * interference-graph coloring over local live ranges.
  *
- * Uses the backward local liveness bitsets and a simple loop-depth weight to
- * pick up to four scalar locals to keep in registers for the whole function:
- * callee-saved homes (at most two of RBX/R12/R13, leaving the rest for the
- * operand cache) for values whose live ranges cross calls, and caller-saved
- * R10/R11 homes for loop/branch-carried values that do not.  Caller-saved
- * assignments that do cross a clobbering instruction are spilled to their
- * canonical local slot before it and reloaded after.  Because every local
- * has a stable home across all blocks, control-flow joins need no phi moves;
- * early returns rely on the existing callee-saved prologue save/epilogue
- * restore sequence (and caller-saved locals are dead at return). */
+ * The backward local liveness bitsets yield an interference graph over the
+ * eligible scalar locals (simultaneous liveness at every program point plus
+ * store-definition against live-out, entry parameter clique, and clobber
+ * constraints).  Copy-related non-interfering locals are coalesced with a
+ * deterministic union-find pass.  The merged graph is simplified with the
+ * Chaitin-Briggs degree rule (K = 2 callee-saved + 2 caller-saved colors;
+ * one callee-saved register stays reserved for the operand cache), spilling
+ * the lowest-hotness group when every remaining node has degree >= K, then
+ * selected in reverse stack order.  Cross-clobber groups prefer callee-saved
+ * colors first and fall back to caller-saved R10/R11 with the existing
+ * spill-before/reload-after clobber sequence.  Non-clobber groups prefer
+ * caller-saved colors so callee-saved homes stay available for hot
+ * cross-call values.  Colors may be reused by disjoint live ranges, so more
+ * than four locals can be pinned per function.  Every local still has one
+ * stable home across all blocks, so joins need no phi moves and early returns
+ * restore dirty callee-saved registers through the shared epilogue. */
 static int allocate_local_registers(EmitCtx *g, const size_t *label_pos) {
   const LangIrFunction *fn = g->fn;
   const FnAnalysis *an = &g->an;
@@ -6142,13 +6158,19 @@ static int allocate_local_registers(EmitCtx *g, const size_t *label_pos) {
   LocalStat *stat = (LocalStat *)FD_CALLOC(nl, sizeof(LocalStat));
   LocalCand *cand = (LocalCand *)FD_MALLOC(nl * sizeof(LocalCand));
   unsigned char *pin = (unsigned char *)FD_CALLOC(nl, 1u);
-  if (diff == NULL || stat == NULL || cand == NULL || pin == NULL) {
+  int *lmap = (int *)FD_MALLOC(nl * sizeof(int));
+  if (diff == NULL || stat == NULL || cand == NULL || pin == NULL ||
+      lmap == NULL) {
     free(diff);
     free(stat);
     free(cand);
     free(pin);
+    free(lmap);
     fd_fail(g->fd, "out of memory allocating local registers");
     return 1;
+  }
+  for (size_t a = 0; a < nl; a++) {
+    lmap[a] = -1;
   }
   /* Loop weight: every backward branch marks [target, branch] with +1. */
   for (size_t i = 0; i < n; i++) {
@@ -6220,60 +6242,414 @@ static int allocate_local_registers(EmitCtx *g, const size_t *label_pos) {
     cand[pos].score = stat[a].score;
     cand[pos].idx = (uint32_t)a;
   }
-  size_t cs_used = 0;
-  size_t caller_used = 0;
+  if (ncand == 0u) {
+    g->local_pin = pin;
+    free(diff);
+    free(stat);
+    free(cand);
+    free(lmap);
+    return 0;
+  }
+  for (size_t c = 0; c < ncand; c++) {
+    lmap[cand[c].idx] = (int)c;
+  }
+  size_t cwords = (ncand + 63u) / 64u;
+  if (ncand > SIZE_MAX / cwords) {
+    free(diff);
+    free(stat);
+    free(cand);
+    free(pin);
+    free(lmap);
+    fd_fail(g->fd, "out of memory allocating local interference graph");
+    return 1;
+  }
+  uint64_t *adj = (uint64_t *)FD_CALLOC(ncand * cwords, sizeof(uint64_t));
+  unsigned char *cross = (unsigned char *)FD_CALLOC(ncand, 1u);
+  size_t *live_ids = (size_t *)FD_MALLOC(ncand * sizeof(size_t));
+  int *parent = (int *)FD_MALLOC(ncand * sizeof(int));
+  size_t *stack = (size_t *)FD_MALLOC(ncand * sizeof(size_t));
+  unsigned char *removed = (unsigned char *)FD_CALLOC(ncand, 1u);
+  unsigned char *gcolor = (unsigned char *)FD_MALLOC(ncand);
+  if (adj == NULL || cross == NULL || live_ids == NULL || parent == NULL ||
+      stack == NULL || removed == NULL || gcolor == NULL) {
+    free(diff);
+    free(stat);
+    free(cand);
+    free(pin);
+    free(lmap);
+    free(adj);
+    free(cross);
+    free(live_ids);
+    free(parent);
+    free(stack);
+    free(removed);
+    free(gcolor);
+    fd_fail(g->fd, "out of memory allocating local interference graph");
+    return 1;
+  }
+  size_t n_edges = 0;
+#define FD_LOCAL_ADD_EDGE(x, y)                                               \
+  do {                                                                        \
+    size_t ex_ = (x);                                                         \
+    size_t ey_ = (y);                                                         \
+    if (ex_ != ey_) {                                                         \
+      if ((adj[ex_ * cwords + (ey_ >> 6)] &                                 \
+           (UINT64_C(1) << (ey_ & 63u))) == 0u) {                             \
+        adj[ex_ * cwords + (ey_ >> 6)] |= UINT64_C(1) << (ey_ & 63u);         \
+        adj[ey_ * cwords + (ex_ >> 6)] |= UINT64_C(1) << (ex_ & 63u);         \
+        n_edges++;                                                            \
+      }                                                                       \
+    }                                                                         \
+  } while (0)
+  /* Clique every simultaneously live candidate set (excluding self). */
+  for (size_t pos = 0; pos < n; pos++) {
+    if (an->depth[pos] == SIZE_MAX) {
+      continue;
+    }
+    for (int which = 0; which < 2; which++) {
+      const unsigned char *row =
+          (which == 0 ? an->local_live_in : an->local_live_out) +
+          pos * an->local_words;
+      size_t cnt = 0;
+      for (size_t wd = 0; wd < an->local_words; wd++) {
+        unsigned v = (unsigned)row[wd];
+        while (v != 0u) {
+          unsigned b = (unsigned)__builtin_ctz(v);
+          size_t li = wd * 8u + b;
+          if (li < nl && lmap[li] >= 0) {
+            live_ids[cnt++] = (size_t)lmap[li];
+          }
+          v &= v - 1u;
+        }
+      }
+      for (size_t i = 0; i < cnt; i++) {
+        for (size_t j = i + 1u; j < cnt; j++) {
+          FD_LOCAL_ADD_EDGE(live_ids[i], live_ids[j]);
+        }
+      }
+    }
+    const LangIrInstr *in = &fn->instrs[pos];
+    if (in->op == LIR_STORE_LOCAL && in->a < nl && lmap[in->a] >= 0) {
+      size_t dc = (size_t)lmap[in->a];
+      const unsigned char *row =
+          an->local_live_out + pos * an->local_words;
+      for (size_t wd = 0; wd < an->local_words; wd++) {
+        unsigned v = (unsigned)row[wd];
+        while (v != 0u) {
+          unsigned b = (unsigned)__builtin_ctz(v);
+          size_t li = wd * 8u + b;
+          if (li < nl && lmap[li] >= 0) {
+            FD_LOCAL_ADD_EDGE(dc, (size_t)lmap[li]);
+          }
+          v &= v - 1u;
+        }
+      }
+    }
+  }
+  /* Parameters are written in prologue order before the body, so every
+   * parameter interferes with every other parameter and with locals live at
+   * entry. */
+  for (size_t a = 0; a < fn->n_params && a < nl; a++) {
+    if (lmap[a] < 0) {
+      continue;
+    }
+    for (size_t b = a + 1u; b < fn->n_params && b < nl; b++) {
+      if (lmap[b] >= 0) {
+        FD_LOCAL_ADD_EDGE((size_t)lmap[a], (size_t)lmap[b]);
+      }
+    }
+    for (size_t pos = 0; pos < n; pos++) {
+      if (an->depth[pos] == SIZE_MAX) {
+        continue;
+      }
+      size_t li = 0;
+      for (; li < nl; li++) {
+        if ((an->local_live_in[pos * an->local_words + (li >> 3)] &
+             (1u << (li & 7u))) != 0u && lmap[li] >= 0) {
+          FD_LOCAL_ADD_EDGE((size_t)lmap[a], (size_t)lmap[li]);
+        }
+      }
+      break;
+    }
+  }
+  /* Clobber constraint: mark locals live across a clobbering instruction so
+   * selection prefers callee-saved colors for them. */
   for (size_t c = 0; c < ncand; c++) {
     uint32_t a = cand[c].idx;
-    int crosses = 0;
-    for (size_t i = 0; i < n && !crosses; i++) {
+    for (size_t i = 0; i < n; i++) {
       if (an->depth[i] == SIZE_MAX) {
         continue;
       }
       if (instr_clobbers_pins(&fn->instrs[i]) &&
           local_live_bit(an->local_live_out, an, i, a)) {
-        crosses = 1;
+        cross[c] = 1u;
+        break;
       }
-    }
-    unsigned char assigned = FD_PIN_NONE;
-    if (crosses) {
-      if (cs_used < FD_CS_REGS - 1u) {
-        for (size_t k = 0; k < FD_CS_REGS; k++) {
-          if (!g->cs_reserved[k]) {
-            g->cs_reserved[k] = 1;
-            assigned = (unsigned char)(k + 1u);
-            cs_used++;
-            break;
-          }
-        }
-      } else if (caller_used < 2u) {
-        assigned = (unsigned char)(FD_PIN_R10 + caller_used);
-        caller_used++;
-      }
-    } else {
-      if (caller_used < 2u) {
-        assigned = (unsigned char)(FD_PIN_R10 + caller_used);
-        caller_used++;
-      } else if (cs_used < FD_CS_REGS - 1u) {
-        for (size_t k = 0; k < FD_CS_REGS; k++) {
-          if (!g->cs_reserved[k]) {
-            g->cs_reserved[k] = 1;
-            assigned = (unsigned char)(k + 1u);
-            cs_used++;
-            break;
-          }
-        }
-      }
-    }
-    if (assigned != FD_PIN_NONE) {
-      pin[a] = assigned;
-      g->fd->stats.local_register_pins++;
     }
   }
+  /* Coalesce copy-related non-interfering candidates (union-find). */
+  for (size_t i = 0; i < ncand; i++) {
+    parent[i] = (int)i;
+  }
+  size_t n_coalesced = 0;
+  for (size_t i = 0; i + 1u < n; i++) {
+    if (an->depth[i] == SIZE_MAX) {
+      continue;
+    }
+    const LangIrInstr *ld = &fn->instrs[i];
+    if (ld->op != LIR_LOAD_LOCAL || ld->a >= nl || lmap[ld->a] < 0) {
+      continue;
+    }
+    const LangIrInstr *st = NULL;
+    if (fn->instrs[i + 1u].op == LIR_STORE_LOCAL &&
+        fn->instrs[i + 1u].a < nl) {
+      st = &fn->instrs[i + 1u];
+    } else if (i + 3u < n && fn->instrs[i + 1u].op == LIR_DUP &&
+               fn->instrs[i + 2u].op == LIR_STORE_LOCAL &&
+               fn->instrs[i + 2u].a < nl &&
+               fn->instrs[i + 3u].op == LIR_POP) {
+      st = &fn->instrs[i + 2u];
+    }
+    if (st == NULL || st->a >= nl || lmap[st->a] < 0 ||
+        lmap[ld->a] == lmap[st->a]) {
+      continue;
+    }
+    int ra = local_uf_find(parent, lmap[ld->a]);
+    int rb = local_uf_find(parent, lmap[st->a]);
+    if (ra == rb) {
+      continue;
+    }
+    int conflict = 0;
+    for (size_t x = 0; x < ncand && !conflict; x++) {
+      if (local_uf_find(parent, (int)x) != ra) {
+        continue;
+      }
+      for (size_t y = 0; y < ncand; y++) {
+        if (local_uf_find(parent, (int)y) != rb) {
+          continue;
+        }
+        if (x == y || (adj[x * cwords + (y >> 6)] &
+                       (UINT64_C(1) << (y & 63u))) != 0u) {
+          conflict = 1;
+          break;
+        }
+      }
+    }
+    if (!conflict) {
+      parent[rb] = ra;
+      n_coalesced++;
+    }
+  }
+  /* Build merged group graph. */
+  int *gid = (int *)FD_MALLOC(ncand * sizeof(int));
+  if (gid == NULL) {
+    free(diff);
+    free(stat);
+    free(cand);
+    free(pin);
+    free(lmap);
+    free(adj);
+    free(cross);
+    free(live_ids);
+    free(parent);
+    free(stack);
+    free(removed);
+    free(gcolor);
+    fd_fail(g->fd, "out of memory allocating local interference graph");
+    return 1;
+  }
+  for (size_t i = 0; i < ncand; i++) {
+    gid[i] = -1;
+  }
+  size_t ngrp = 0;
+  int *gid_of_root = (int *)FD_MALLOC(ncand * sizeof(int));
+  if (gid_of_root == NULL) {
+    free(diff);
+    free(stat);
+    free(cand);
+    free(pin);
+    free(lmap);
+    free(adj);
+    free(cross);
+    free(live_ids);
+    free(parent);
+    free(stack);
+    free(removed);
+    free(gcolor);
+    free(gid);
+    fd_fail(g->fd, "out of memory allocating local interference graph");
+    return 1;
+  }
+  for (size_t i = 0; i < ncand; i++) {
+    gid_of_root[i] = -1;
+  }
+  for (size_t i = 0; i < ncand; i++) {
+    int r = (int)i;
+    while (parent[r] != r) {
+      parent[r] = parent[parent[r]];
+      r = parent[r];
+    }
+    if (gid_of_root[r] < 0) {
+      gid_of_root[r] = (int)ngrp++;
+    }
+    gid[i] = gid_of_root[r];
+  }
+  uint64_t *gadj = (uint64_t *)FD_CALLOC(ngrp * cwords, sizeof(uint64_t));
+  uint64_t *gcost = (uint64_t *)FD_CALLOC(ngrp, sizeof(uint64_t));
+  unsigned char *gcross = (unsigned char *)FD_CALLOC(ngrp, 1u);
+  if (gadj == NULL || gcost == NULL || gcross == NULL) {
+    free(diff);
+    free(stat);
+    free(cand);
+    free(pin);
+    free(lmap);
+    free(adj);
+    free(cross);
+    free(live_ids);
+    free(parent);
+    free(stack);
+    free(removed);
+    free(gcolor);
+    free(gid);
+    free(gid_of_root);
+    free(gadj);
+    free(gcost);
+    free(gcross);
+    fd_fail(g->fd, "out of memory allocating local interference graph");
+    return 1;
+  }
+  for (size_t i = 0; i < ncand; i++) {
+    size_t gi = (size_t)gid[i];
+    gcost[gi] += cand[i].score;
+    if (cross[i]) {
+      gcross[gi] = 1u;
+    }
+    for (size_t wd = 0; wd < cwords; wd++) {
+      uint64_t bits = adj[i * cwords + wd];
+      while (bits != 0u) {
+        unsigned b = (unsigned)__builtin_ctzll(bits);
+        size_t j = wd * 64u + b;
+        if (j < ncand && gid[j] != gid[i]) {
+          size_t gj = (size_t)gid[j];
+          gadj[gi * cwords + (gj >> 6)] |= UINT64_C(1) << (gj & 63u);
+        }
+        bits &= bits - 1u;
+      }
+    }
+  }
+  /* Chaitin-Briggs simplify: degree < K nodes first, otherwise spill the
+   * lowest-hotness group.  K = 4 physical local colors. */
+  const size_t K = 4u;
+  size_t nstack = 0;
+  for (size_t done = 0; done < ngrp; done++) {
+    size_t pick = SIZE_MAX;
+    size_t pick_deg = 0;
+    for (size_t gi = 0; gi < ngrp; gi++) {
+      if (removed[gi]) {
+        continue;
+      }
+      size_t deg = 0;
+      for (size_t wd = 0; wd < cwords; wd++) {
+        uint64_t bits = gadj[gi * cwords + wd];
+        while (bits != 0u) {
+          unsigned b = (unsigned)__builtin_ctzll(bits);
+          size_t gj = wd * 64u + b;
+          if (gj < ngrp && !removed[gj]) {
+            deg++;
+          }
+          bits &= bits - 1u;
+        }
+      }
+      if (deg < K) {
+        pick = gi;
+        pick_deg = deg;
+        break;
+      }
+      if (pick == SIZE_MAX || gcost[gi] < gcost[pick] ||
+          (gcost[gi] == gcost[pick] && deg > pick_deg)) {
+        pick = gi;
+        pick_deg = deg;
+      }
+    }
+    if (pick == SIZE_MAX) {
+      break;
+    }
+    removed[pick] = 1u;
+    stack[nstack++] = pick;
+  }
+  /* Select colors in reverse simplify order. */
+  for (size_t i = 0; i < ngrp; i++) {
+    gcolor[i] = 0xffu;
+  }
+  static const unsigned char k_pref_cross[4] = {0u, 1u, 2u, 3u};
+  static const unsigned char k_pref_plain[4] = {2u, 3u, 0u, 1u};
+  size_t n_spilled = 0;
+  for (size_t si = nstack; si-- > 0;) {
+    size_t gi = stack[si];
+    unsigned used = 0u;
+    for (size_t wd = 0; wd < cwords; wd++) {
+      uint64_t bits = gadj[gi * cwords + wd];
+      while (bits != 0u) {
+        unsigned b = (unsigned)__builtin_ctzll(bits);
+        size_t gj = wd * 64u + b;
+        if (gj < ngrp && gcolor[gj] != 0xffu) {
+          used |= 1u << gcolor[gj];
+        }
+        bits &= bits - 1u;
+      }
+    }
+    const unsigned char *pref =
+        gcross[gi] ? k_pref_cross : k_pref_plain;
+    for (size_t k = 0; k < K; k++) {
+      unsigned col = pref[k];
+      if ((used & (1u << col)) == 0u) {
+        gcolor[gi] = (unsigned char)col;
+        break;
+      }
+    }
+    if (gcolor[gi] == 0xffu) {
+      n_spilled++;
+    }
+  }
+  /* Map colors to stable pin codes: 0/1 -> RBX/R12 (callee-saved, leaving
+   * R13 for the operand cache), 2/3 -> R10/R11 (caller-saved). */
+  static const unsigned char k_color_pin[4] = {1u, 2u, FD_PIN_R10,
+                                              FD_PIN_R11};
+  for (size_t i = 0; i < ncand; i++) {
+    unsigned char col = gcolor[(size_t)gid[i]];
+    if (col >= 4u) {
+      continue;
+    }
+    unsigned char pc = k_color_pin[col];
+    pin[cand[i].idx] = pc;
+    if (pin_is_cs(pc)) {
+      g->cs_reserved[pin_cs_index(pc)] = 1;
+    }
+    g->fd->stats.local_register_pins++;
+  }
+  g->fd->stats.local_register_graph_nodes += ncand;
+  g->fd->stats.local_register_graph_edges += n_edges;
+  g->fd->stats.local_register_coalesces += n_coalesced;
+  g->fd->stats.local_register_spill_candidates += n_spilled;
   g->local_pin = pin;
   free(diff);
   free(stat);
   free(cand);
+  free(lmap);
+  free(adj);
+  free(cross);
+  free(live_ids);
+  free(parent);
+  free(stack);
+  free(removed);
+  free(gcolor);
+  free(gid);
+  free(gid_of_root);
+  free(gadj);
+  free(gcost);
+  free(gcross);
   return 0;
+#undef FD_LOCAL_ADD_EDGE
 }
 
 /* Spill caller-saved pinned locals that are live across a clobbering

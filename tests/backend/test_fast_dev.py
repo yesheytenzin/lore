@@ -892,6 +892,80 @@ fn main() -> i32 {
             fail(f"caller-saved pin spill/reload did not trigger: {lrkv}")
         print("parity: cross_block_locals: OK")
 
+        # Interference-graph local coloring: disjoint live ranges reuse colors
+        # so more than four locals are pinned in one function, copy-related
+        # non-interfering locals coalesce, and the colored homes preserve
+        # fast/direct parity and deterministic stats.
+        graphcol_src = tmp / "graphcol.lore"
+        write_lore(graphcol_src, """extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_nl();
+fn two_loops(n: i32) -> i32 {
+  i32 a = 1;
+  i32 b = 2;
+  i32 c = 3;
+  i32 d = 4;
+  i32 i = 0;
+  while i < n {
+    a = a + i;
+    b = b + a;
+    c = c + b;
+    d = d + c;
+    i = i + 1;
+  }
+  i32 s = a + b + c + d;
+  i32 e = 5;
+  i32 f = 6;
+  i32 g = 7;
+  i32 k = 8;
+  i32 j = 0;
+  while j < n {
+    e = e + j;
+    f = f + e;
+    g = g + f;
+    k = k + g;
+    j = j + 1;
+  }
+  return s + e + f + g + k;
+}
+fn copies(n: i32) -> i32 {
+  i32 x = 0;
+  i32 y = 0;
+  i32 m = 0;
+  i32 acc = 0;
+  while m < n {
+    y = m + 1;
+    x = y;
+    acc = acc + x;
+    m = m + 1;
+  }
+  return acc;
+}
+fn main() -> i32 {
+  print_i32(two_loops(3));
+  print_nl();
+  print_i32(copies(7));
+  print_nl();
+  return 0;
+}
+""")
+        compare_case(harness, graphcol_src, tmp, "graphcol",
+                     "288\n28\n", 0, None, env=env)
+        gcstats = run([harness, "stats", graphcol_src], env=env)
+        if gcstats.returncode != 0:
+            fail(f"graphcol stats failed: {gcstats.stderr}")
+        gckv = parse_kv(gcstats.stdout)
+        gcstats2 = run([harness, "stats", graphcol_src], env=env)
+        if gcstats2.stdout != gcstats.stdout:
+            fail("graphcol stats not deterministic")
+        if int(gckv["local_register_pins"]) <= 4:
+            fail(f"graph coloring did not reuse colors: {gckv}")
+        if int(gckv["local_register_graph_nodes"]) <= 0 or \
+           int(gckv["local_register_graph_edges"]) <= 0:
+            fail(f"interference graph not built: {gckv}")
+        if int(gckv["local_register_coalesces"]) <= 0:
+            fail(f"copy coalescing did not trigger: {gckv}")
+        print("parity: local_graph_coloring: OK")
+
         # Writable globals live in .bss (NOBITS) inside the R+W segment and
         # remain readable/writable at runtime; allocator state uses .data.
         globals_src = tmp / "globals.lore"

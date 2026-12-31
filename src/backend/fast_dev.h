@@ -89,6 +89,10 @@ typedef struct FastDevStats {
   size_t local_register_stores;  /* pinned-local writes kept in a register */
   size_t local_register_spills;  /* caller-saved pinned locals saved to slots */
   size_t local_register_reloads; /* caller-saved pinned locals reloaded */
+  size_t local_register_graph_nodes; /* locals in interference-graph coloring */
+  size_t local_register_graph_edges; /* interference edges built */
+  size_t local_register_coalesces; /* copy-related locals coalesced */
+  size_t local_register_spill_candidates; /* groups left unpinned by coloring */
 } FastDevStats;
 
 /* A fully linked executable plus layout metadata. */
