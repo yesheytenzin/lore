@@ -182,6 +182,34 @@ typedef enum FastPatchKind {
   X(MOV_IMM64_RBX, PATCH_IMM64, 2, 0x48, 0xBB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
   X(MOV_IMM64_R12, PATCH_IMM64, 2, 0x49, 0xBC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
   X(MOV_IMM64_R13, PATCH_IMM64, 2, 0x49, 0xBD, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
+  /* --- caller-saved local-pin moves (R10, R11) --- */                       \
+  X(MOV_RAX_R10, PATCH_NONE, 0, 0x4C, 0x89, 0xD0)                             \
+  X(MOV_RDX_R10, PATCH_NONE, 0, 0x4C, 0x89, 0xD2)                             \
+  X(MOV_R8_R10, PATCH_NONE, 0, 0x4D, 0x89, 0xD0)                              \
+  X(MOV_R9_R10, PATCH_NONE, 0, 0x4D, 0x89, 0xD1)                              \
+  X(MOV_R10_RAX, PATCH_NONE, 0, 0x49, 0x89, 0xC2)                             \
+  X(MOV_R10_RDX, PATCH_NONE, 0, 0x49, 0x89, 0xD2)                             \
+  X(MOV_R10_R8, PATCH_NONE, 0, 0x4D, 0x89, 0xC2)                              \
+  X(MOV_R10_R9, PATCH_NONE, 0, 0x4D, 0x89, 0xCA)                              \
+  X(MOV_R10_RDI, PATCH_NONE, 0, 0x49, 0x89, 0xFA)                             \
+  X(MOV_R10_RSI, PATCH_NONE, 0, 0x49, 0x89, 0xF2)                             \
+  X(MOV_R10_RCX, PATCH_NONE, 0, 0x49, 0x89, 0xCA)                             \
+  X(MOV_RAX_R11, PATCH_NONE, 0, 0x4C, 0x89, 0xD8)                             \
+  X(MOV_RDX_R11, PATCH_NONE, 0, 0x4C, 0x89, 0xDA)                             \
+  X(MOV_R8_R11, PATCH_NONE, 0, 0x4D, 0x89, 0xD8)                              \
+  X(MOV_R9_R11, PATCH_NONE, 0, 0x4D, 0x89, 0xD9)                              \
+  X(MOV_R11_RAX, PATCH_NONE, 0, 0x49, 0x89, 0xC3)                             \
+  X(MOV_R11_RDX, PATCH_NONE, 0, 0x49, 0x89, 0xD3)                             \
+  X(MOV_R11_R8, PATCH_NONE, 0, 0x4D, 0x89, 0xC3)                              \
+  X(MOV_R11_R9, PATCH_NONE, 0, 0x4D, 0x89, 0xCB)                              \
+  X(MOV_R11_RDI, PATCH_NONE, 0, 0x49, 0x89, 0xFB)                             \
+  X(MOV_R11_RSI, PATCH_NONE, 0, 0x49, 0x89, 0xF3)                             \
+  X(MOV_R11_RCX, PATCH_NONE, 0, 0x49, 0x89, 0xCB)                             \
+  X(MOV_IMM64_R11, PATCH_IMM64, 2, 0x49, 0xBB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_R10_TO_RBP, PATCH_DISP32, 3, 0x4C, 0x89, 0x95, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_R11_TO_RBP, PATCH_DISP32, 3, 0x4C, 0x89, 0x9D, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RBP_TO_R10, PATCH_DISP32, 3, 0x4C, 0x8B, 0x95, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RBP_TO_R11, PATCH_DISP32, 3, 0x4C, 0x8B, 0x9D, 0x00, 0x00, 0x00, 0x00) \
   /* --- 64-bit immediates --- */                                             \
   X(MOV_IMM64_RAX, PATCH_IMM64, 2, 0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
   X(MOV_IMM64_RCX, PATCH_IMM64, 2, 0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
@@ -1044,6 +1072,12 @@ typedef struct FdLineRow {
 } FdLineRow;
 
 #define FD_CS_REGS 3u
+/* Local-variable pin register codes (0 = not pinned).  1..FD_CS_REGS map to
+ * RBX/R12/R13; the remaining codes are caller-saved R10/R11. */
+#define FD_PIN_NONE 0u
+#define FD_PIN_R10 4u
+#define FD_PIN_R11 5u
+#define FD_PIN_MAX 5u
 
 typedef struct FdInsert {
   size_t off;
@@ -1691,6 +1725,11 @@ typedef struct FnAnalysis {
   size_t live_words;
   unsigned char *live_in;
   unsigned char *live_out;
+  /* Local-variable liveness (bitsets indexed by local slot, one row per
+   * instruction) for the cross-block local register allocator. */
+  size_t local_words;
+  unsigned char *local_live_in;
+  unsigned char *local_live_out;
 } FnAnalysis;
 
 static void live_set_range(unsigned char *row, size_t words, size_t base,
@@ -1902,6 +1941,82 @@ static int compute_liveness(const LangIrModule *mod,
   return 0;
 }
 
+/* Backward liveness over local variables (`LOAD_LOCAL` reads, `STORE_LOCAL`
+ * kills).  Control flow mirrors compute_liveness so loop-carried locals are
+ * live across backedges and branch targets.  Returns 0 on success. */
+static int compute_local_liveness(const LangIrModule *mod,
+                                  const LangIrFunction *fn, FnAnalysis *out,
+                                  const size_t *label_pos) {
+  (void)mod;
+  size_t n = fn->n_instrs;
+  size_t nl = fn->n_locals;
+  out->local_words = 0;
+  if (n == 0u || nl == 0u) {
+    return 0;
+  }
+  size_t words = (nl + 7u) / 8u;
+  if (n > SIZE_MAX / words) {
+    return 1;
+  }
+  size_t total = n * words;
+  out->local_words = words;
+  out->local_live_in = (unsigned char *)FD_CALLOC(total, 1u);
+  out->local_live_out = (unsigned char *)FD_CALLOC(total, 1u);
+  unsigned char *prev = (unsigned char *)FD_MALLOC(words);
+  if (out->local_live_in == NULL || out->local_live_out == NULL ||
+      prev == NULL) {
+    free(prev);
+    return 1;
+  }
+  int changed = 1;
+  while (changed) {
+    changed = 0;
+    for (size_t pi = n; pi-- > 0;) {
+      if (out->depth[pi] == SIZE_MAX) {
+        continue;
+      }
+      unsigned char *lo = out->local_live_out + pi * words;
+      unsigned char *li = out->local_live_in + pi * words;
+      memset(lo, 0, words);
+      const LangIrInstr *in = &fn->instrs[pi];
+      int fallthrough = in->op != LIR_JMP && in->op != LIR_RET;
+      int jump = in->op == LIR_JMP || in->op == LIR_JZ || in->op == LIR_JNZ;
+      if (fallthrough && pi + 1u < n && out->depth[pi + 1u] != SIZE_MAX) {
+        const unsigned char *sl = out->local_live_in + (pi + 1u) * words;
+        for (size_t w = 0; w < words; w++) {
+          lo[w] = (unsigned char)(lo[w] | sl[w]);
+        }
+      }
+      if (jump && label_pos != NULL && (uint32_t)in->a < fn->n_labels) {
+        size_t target = label_pos[(uint32_t)in->a];
+        if (target != SIZE_MAX && target < n &&
+            out->depth[target] != SIZE_MAX) {
+          const unsigned char *sl = out->local_live_in + target * words;
+          for (size_t w = 0; w < words; w++) {
+            lo[w] = (unsigned char)(lo[w] | sl[w]);
+          }
+        }
+      }
+      memcpy(prev, li, words);
+      memcpy(li, lo, words);
+      if (in->op == LIR_STORE_LOCAL && in->a < nl) {
+        li[in->a >> 3] =
+            (unsigned char)(li[in->a >> 3] &
+                            (unsigned char)~(1u << (in->a & 7u)));
+      } else if (in->op == LIR_LOAD_LOCAL && in->a < nl) {
+        li[in->a >> 3] =
+            (unsigned char)(li[in->a >> 3] |
+                            (unsigned char)(1u << (in->a & 7u)));
+      }
+      if (memcmp(prev, li, words) != 0) {
+        changed = 1;
+      }
+    }
+  }
+  free(prev);
+  return 0;
+}
+
 typedef struct TState {
   int seen;
   uint32_t *types;
@@ -1972,6 +2087,8 @@ static void analysis_free(FnAnalysis *a) {
   free(a->top);
   free(a->live_in);
   free(a->live_out);
+  free(a->local_live_in);
+  free(a->local_live_out);
   memset(a, 0, sizeof(*a));
 }
 
@@ -2273,6 +2390,12 @@ static int analyze_function(Fd *fd, const LangIrModule *mod,
     fd_fail(fd, "out of memory computing slot liveness");
     return 1;
   }
+  if (compute_local_liveness(mod, fn, out, label_pos) != 0) {
+    free(label_pos);
+    analysis_free(out);
+    fd_fail(fd, "out of memory computing local liveness");
+    return 1;
+  }
   free(label_pos);
   /* Upper bound on outgoing stack arguments across all calls. */
   for (size_t i = 0; i < n; i++) {
@@ -2378,6 +2501,12 @@ typedef struct EmitCtx {
   int cs_valid[FD_CS_REGS];
   size_t cs_slot[FD_CS_REGS];
   int cs_dirty[FD_CS_REGS];
+  /* Cross-block local-variable allocation: local_pin[i] is the pin register
+   * code (FD_PIN_*) for local i, or FD_PIN_NONE.  cs_reserved marks the
+   * callee-saved registers owned by pinned locals so the operand-slot cache
+   * never reuses them. */
+  unsigned char *local_pin;
+  int cs_reserved[FD_CS_REGS];
   int in_call_args; /* ABI arg registers may already hold values */
   /* Liveness row used by store-elision decisions (NULL = store always). */
   const unsigned char *live_row;
@@ -2579,6 +2708,251 @@ static void cs_note_write(EmitCtx *g, size_t idx) {
   g->cs_dirty[idx] = 1;
 }
 
+/* ---- cross-block local-variable pin register helpers ---- */
+static int pin_is_cs(unsigned char pin) {
+  return pin >= 1u && pin <= (unsigned char)FD_CS_REGS;
+}
+
+static size_t pin_cs_index(unsigned char pin) { return (size_t)(pin - 1u); }
+
+static int pin_is_caller(unsigned char pin) {
+  return pin == FD_PIN_R10 || pin == FD_PIN_R11;
+}
+
+static int fn_local_is_pinned(const EmitCtx *g, uint32_t idx) {
+  return g->local_pin != NULL && idx < g->n_locals &&
+         g->local_pin[idx] != FD_PIN_NONE;
+}
+
+static unsigned char fn_local_pin_code(const EmitCtx *g, uint32_t idx) {
+  return fn_local_is_pinned(g, idx) ? g->local_pin[idx] : FD_PIN_NONE;
+}
+
+static void pin_note_write(EmitCtx *g, unsigned char pin) {
+  if (pin_is_cs(pin)) {
+    cs_note_write(g, pin_cs_index(pin));
+  }
+}
+
+/* Load a pinned local into an operand destination (base template named after
+ * the rbp-relative destination form). */
+static FastTpl pin_to_dest_tpl(unsigned char pin, FastTpl dest) {
+  if (pin_is_cs(pin)) {
+    return cs_to_dest(pin_cs_index(pin), dest);
+  }
+  if (pin == FD_PIN_R10) {
+    switch (dest) {
+      case TPL_MOV_RBP_TO_RAX:
+        return TPL_MOV_RAX_R10;
+      case TPL_MOV_RBP_TO_RDX:
+        return TPL_MOV_RDX_R10;
+      case TPL_MOV_RBP_TO_R8:
+        return TPL_MOV_R8_R10;
+      case TPL_MOV_RBP_TO_R9:
+        return TPL_MOV_R9_R10;
+      default:
+        return TPL_COUNT;
+    }
+  }
+  if (pin == FD_PIN_R11) {
+    switch (dest) {
+      case TPL_MOV_RBP_TO_RAX:
+        return TPL_MOV_RAX_R11;
+      case TPL_MOV_RBP_TO_RDX:
+        return TPL_MOV_RDX_R11;
+      case TPL_MOV_RBP_TO_R8:
+        return TPL_MOV_R8_R11;
+      case TPL_MOV_RBP_TO_R9:
+        return TPL_MOV_R9_R11;
+      default:
+        return TPL_COUNT;
+    }
+  }
+  return TPL_COUNT;
+}
+
+static FastTpl pin_from_rax_tpl(unsigned char pin) {
+  if (pin_is_cs(pin)) {
+    return cs_from_rax_tpl(pin_cs_index(pin));
+  }
+  if (pin == FD_PIN_R10) {
+    return TPL_MOV_R10_RAX;
+  }
+  if (pin == FD_PIN_R11) {
+    return TPL_MOV_R11_RAX;
+  }
+  return TPL_COUNT;
+}
+
+static FastTpl pin_from_rdx_tpl(unsigned char pin) {
+  if (pin_is_cs(pin)) {
+    return cs_from_rdx_tpl(pin_cs_index(pin));
+  }
+  if (pin == FD_PIN_R10) {
+    return TPL_MOV_R10_RDX;
+  }
+  if (pin == FD_PIN_R11) {
+    return TPL_MOV_R11_RDX;
+  }
+  return TPL_COUNT;
+}
+
+static FastTpl pin_from_r8_tpl(unsigned char pin) {
+  if (pin_is_cs(pin)) {
+    return cs_from_r8_tpl(pin_cs_index(pin));
+  }
+  if (pin == FD_PIN_R10) {
+    return TPL_MOV_R10_R8;
+  }
+  if (pin == FD_PIN_R11) {
+    return TPL_MOV_R11_R8;
+  }
+  return TPL_COUNT;
+}
+
+static FastTpl pin_from_r9_tpl(unsigned char pin) {
+  if (pin_is_cs(pin)) {
+    return cs_from_r9_tpl(pin_cs_index(pin));
+  }
+  if (pin == FD_PIN_R10) {
+    return TPL_MOV_R10_R9;
+  }
+  if (pin == FD_PIN_R11) {
+    return TPL_MOV_R11_R9;
+  }
+  return TPL_COUNT;
+}
+
+static FastTpl pin_imm_tpl(unsigned char pin) {
+  if (pin_is_cs(pin)) {
+    return cs_imm_tpl(pin_cs_index(pin));
+  }
+  if (pin == FD_PIN_R10) {
+    return TPL_MOV_IMM64_R10;
+  }
+  if (pin == FD_PIN_R11) {
+    return TPL_MOV_IMM64_R11;
+  }
+  return TPL_COUNT;
+}
+
+static FastTpl pin_load_mem_tpl(unsigned char pin) {
+  if (pin_is_cs(pin)) {
+    return cs_load_tpl(pin_cs_index(pin));
+  }
+  if (pin == FD_PIN_R10) {
+    return TPL_MOV_RBP_TO_R10;
+  }
+  if (pin == FD_PIN_R11) {
+    return TPL_MOV_RBP_TO_R11;
+  }
+  return TPL_COUNT;
+}
+
+static FastTpl pin_store_mem_tpl(unsigned char pin) {
+  if (pin_is_cs(pin)) {
+    return cs_store_tpl(pin_cs_index(pin));
+  }
+  if (pin == FD_PIN_R10) {
+    return TPL_MOV_R10_TO_RBP;
+  }
+  if (pin == FD_PIN_R11) {
+    return TPL_MOV_R11_TO_RBP;
+  }
+  return TPL_COUNT;
+}
+
+static FastTpl pin_from_arg_tpl(unsigned char pin, size_t gi) {
+  /* gi: 0 RDI, 1 RSI, 2 RDX, 3 RCX, 4 R8, 5 R9 */
+  if (pin_is_cs(pin)) {
+    size_t idx = pin_cs_index(pin);
+    if (gi == 0) {
+      static const FastTpl k[FD_CS_REGS] = {TPL_MOV_RBX_RDI, TPL_MOV_R12_RDI,
+                                            TPL_MOV_R13_RDI};
+      return k[idx];
+    }
+    if (gi == 1) {
+      static const FastTpl k[FD_CS_REGS] = {TPL_MOV_RBX_RSI, TPL_MOV_R12_RSI,
+                                            TPL_MOV_R13_RSI};
+      return k[idx];
+    }
+    if (gi == 2) {
+      return cs_from_rdx_tpl(idx);
+    }
+    if (gi == 3) {
+      static const FastTpl k[FD_CS_REGS] = {TPL_MOV_RBX_RCX, TPL_MOV_R12_RCX,
+                                            TPL_MOV_R13_RCX};
+      return k[idx];
+    }
+    if (gi == 4) {
+      return cs_from_r8_tpl(idx);
+    }
+    if (gi == 5) {
+      return cs_from_r9_tpl(idx);
+    }
+    return TPL_COUNT;
+  }
+  if (pin == FD_PIN_R10) {
+    switch (gi) {
+      case 0:
+        return TPL_MOV_R10_RDI;
+      case 1:
+        return TPL_MOV_R10_RSI;
+      case 2:
+        return TPL_MOV_R10_RDX;
+      case 3:
+        return TPL_MOV_R10_RCX;
+      case 4:
+        return TPL_MOV_R10_R8;
+      case 5:
+        return TPL_MOV_R10_R9;
+      default:
+        return TPL_COUNT;
+    }
+  }
+  if (pin == FD_PIN_R11) {
+    switch (gi) {
+      case 0:
+        return TPL_MOV_R11_RDI;
+      case 1:
+        return TPL_MOV_R11_RSI;
+      case 2:
+        return TPL_MOV_R11_RDX;
+      case 3:
+        return TPL_MOV_R11_RCX;
+      case 4:
+        return TPL_MOV_R11_R8;
+      case 5:
+        return TPL_MOV_R11_R9;
+      default:
+        return TPL_COUNT;
+    }
+  }
+  return TPL_COUNT;
+}
+
+/* True for instructions that may clobber caller-saved registers (calls,
+ * syscalls, aggregate allocation helpers, string concat and shared-runtime
+ * checked helpers). */
+static int instr_clobbers_pins(const LangIrInstr *in) {
+  switch (in->op) {
+    case LIR_CALL:
+    case LIR_CALL_BUILTIN:
+    case LIR_ARRAY_NEW:
+    case LIR_STRUCT_NEW:
+    case LIR_ARRAY_SET:
+    case LIR_STRUCT_SET:
+    case LIR_ENUM_NEW:
+    case LIR_CAST:
+    case LIR_NEG:
+      return 1;
+    case LIR_ADD:
+      return in->type == LIR_T_STR;
+    default:
+      return 0;
+  }
+}
+
 static void evict_cs(EmitCtx *g, size_t idx) {
   if (idx >= FD_CS_REGS || !g->cs_valid[idx]) {
     return;
@@ -2595,7 +2969,7 @@ static void evict_cs(EmitCtx *g, size_t idx) {
 
 static int cs_find_slot(const EmitCtx *g, size_t slot) {
   for (size_t i = 0; i < FD_CS_REGS; i++) {
-    if (g->cs_valid[i] && g->cs_slot[i] == slot) {
+    if (!g->cs_reserved[i] && g->cs_valid[i] && g->cs_slot[i] == slot) {
       return (int)i;
     }
   }
@@ -2604,7 +2978,7 @@ static int cs_find_slot(const EmitCtx *g, size_t slot) {
 
 static int cs_find_free(const EmitCtx *g) {
   for (size_t i = 0; i < FD_CS_REGS; i++) {
-    if (!g->cs_valid[i]) {
+    if (!g->cs_reserved[i] && !g->cs_valid[i]) {
       return (int)i;
     }
   }
@@ -2632,7 +3006,16 @@ static int cache_place_in_cs(EmitCtx *g, size_t slot) {
   }
   int idx = cs_find_free(g);
   if (idx < 0) {
-    idx = 0; /* deterministic victim: lowest-numbered callee reg */
+    /* deterministic victim: lowest-numbered non-reserved callee reg */
+    for (size_t i = 0; i < FD_CS_REGS; i++) {
+      if (!g->cs_reserved[i]) {
+        idx = (int)i;
+        break;
+      }
+    }
+    if (idx < 0) {
+      return -1;
+    }
     evict_cs(g, (size_t)idx);
   }
   cache_assign_cs(g, (size_t)idx, slot);
@@ -5306,7 +5689,8 @@ static int try_fused_local_start(EmitCtx *g, size_t pos, size_t n_in,
     return 0;
   }
   const LangIrInstr *ld = &fn->instrs[pos];
-  if (ld->op != LIR_LOAD_LOCAL || ld->a >= fn->n_locals) {
+  if (ld->op != LIR_LOAD_LOCAL || ld->a >= fn->n_locals ||
+      fn_local_is_pinned(g, ld->a)) {
     return 0;
   }
   if (is_target[pos + 1u] != 0u || skip[pos + 1u] != 0u ||
@@ -5374,7 +5758,7 @@ static int try_fused_local_start(EmitCtx *g, size_t pos, size_t n_in,
       uint64_t imms[4] = {(uint64_t)(uint32_t)d_lhs, 0, 0, 0};
       int fused_kind = 0;
       if (op1->op == LIR_LOAD_LOCAL && op1->a < fn->n_locals &&
-          op1->type == cmp->type) {
+          !fn_local_is_pinned(g, op1->a) && op1->type == cmp->type) {
         tpl = fused_cmp_mem_mem_tpl(is64, cc);
         imms[1] = (uint64_t)(uint32_t)fn_local_off(g, op1->a);
         fused_kind = 1;
@@ -5416,7 +5800,7 @@ static int try_fused_local_start(EmitCtx *g, size_t pos, size_t n_in,
       uint64_t imms[4] = {(uint64_t)(uint32_t)d_lhs, 0, 0, 0};
       int fused_kind = 0;
       if (op1->op == LIR_LOAD_LOCAL && op1->a < fn->n_locals &&
-          op1->type == cmp->type) {
+          !fn_local_is_pinned(g, op1->a) && op1->type == cmp->type) {
         tpl = fused_cmp_loc_mem_set_tpl(is64, cc);
         imms[1] = (uint64_t)(uint32_t)fn_local_off(g, op1->a);
         fused_kind = 1;
@@ -5515,6 +5899,229 @@ static int try_fused_local_start(EmitCtx *g, size_t pos, size_t n_in,
   return 0;
 }
 
+static int local_live_bit(const unsigned char *base, const FnAnalysis *an,
+                          size_t pos, size_t local) {
+  if (base == NULL || an->local_words == 0u || pos >= an->n_instrs ||
+      local >= an->local_words * 8u) {
+    return 0;
+  }
+  const unsigned char *row = base + pos * an->local_words;
+  return (int)((row[local >> 3] >> (unsigned)(local & 7u)) & 1u);
+}
+
+typedef struct LocalCand {
+  uint64_t score;
+  uint32_t idx;
+} LocalCand;
+
+typedef struct LocalStat {
+  uint64_t loads;
+  uint64_t writes;
+  uint64_t score;
+  unsigned char cross_block;
+  unsigned char loop_ref;
+} LocalStat;
+
+/* Per-function cross-block local-variable register allocator.
+ *
+ * Uses the backward local liveness bitsets and a simple loop-depth weight to
+ * pick up to four scalar locals to keep in registers for the whole function:
+ * callee-saved homes (at most two of RBX/R12/R13, leaving the rest for the
+ * operand cache) for values whose live ranges cross calls, and caller-saved
+ * R10/R11 homes for loop/branch-carried values that do not.  Caller-saved
+ * assignments that do cross a clobbering instruction are spilled to their
+ * canonical local slot before it and reloaded after.  Because every local
+ * has a stable home across all blocks, control-flow joins need no phi moves;
+ * early returns rely on the existing callee-saved prologue save/epilogue
+ * restore sequence (and caller-saved locals are dead at return). */
+static int allocate_local_registers(EmitCtx *g, const size_t *label_pos) {
+  const LangIrFunction *fn = g->fn;
+  const FnAnalysis *an = &g->an;
+  size_t n = fn->n_instrs;
+  size_t nl = fn->n_locals;
+  if (nl == 0u || n == 0u || an->local_words == 0u) {
+    return 0;
+  }
+  int *diff = (int *)FD_CALLOC(n + 1u, sizeof(int));
+  LocalStat *stat = (LocalStat *)FD_CALLOC(nl, sizeof(LocalStat));
+  LocalCand *cand = (LocalCand *)FD_MALLOC(nl * sizeof(LocalCand));
+  unsigned char *pin = (unsigned char *)FD_CALLOC(nl, 1u);
+  if (diff == NULL || stat == NULL || cand == NULL || pin == NULL) {
+    free(diff);
+    free(stat);
+    free(cand);
+    free(pin);
+    fd_fail(g->fd, "out of memory allocating local registers");
+    return 1;
+  }
+  /* Loop weight: every backward branch marks [target, branch] with +1. */
+  for (size_t i = 0; i < n; i++) {
+    if (an->depth[i] == SIZE_MAX) {
+      continue;
+    }
+    const LangIrInstr *in = &fn->instrs[i];
+    if ((in->op == LIR_JMP || in->op == LIR_JZ || in->op == LIR_JNZ) &&
+        label_pos != NULL && in->a < fn->n_labels) {
+      size_t target = label_pos[in->a];
+      if (target != SIZE_MAX && target < i) {
+        diff[target]++;
+        diff[i + 1u]--;
+      }
+    }
+  }
+  int loopw = 0;
+  for (size_t i = 0; i < n; i++) {
+    loopw += diff[i];
+    if (an->depth[i] == SIZE_MAX) {
+      continue;
+    }
+    const LangIrInstr *in = &fn->instrs[i];
+    uint64_t w = (uint64_t)(1 + 4 * loopw);
+    if (in->op == LIR_LOAD_LOCAL && in->a < nl) {
+      stat[in->a].loads++;
+      stat[in->a].score += w;
+      if (loopw > 0) {
+        stat[in->a].loop_ref = 1u;
+      }
+    } else if (in->op == LIR_STORE_LOCAL && in->a < nl) {
+      stat[in->a].writes++;
+      stat[in->a].score += w;
+      if (loopw > 0) {
+        stat[in->a].loop_ref = 1u;
+      }
+    } else if (in->op == LIR_LABEL) {
+      const unsigned char *row =
+          an->local_live_in + i * an->local_words;
+      for (size_t wd = 0; wd < an->local_words; wd++) {
+        unsigned v = (unsigned)row[wd];
+        for (unsigned b = 0; b < 8u; b++) {
+          if ((v & (1u << b)) == 0u) {
+            continue;
+          }
+          size_t li = wd * 8u + b;
+          if (li < nl) {
+            stat[li].cross_block = 1u;
+          }
+        }
+      }
+    }
+  }
+  size_t ncand = 0;
+  for (size_t a = 0; a < nl; a++) {
+    if (stat[a].loads == 0u || stat[a].writes == 0u ||
+        (stat[a].cross_block == 0u && stat[a].loop_ref == 0u) ||
+        (stat[a].loop_ref == 0u && stat[a].score < 8u)) {
+      continue;
+    }
+    size_t pos = ncand++;
+    while (pos > 0u &&
+           (cand[pos - 1u].score < stat[a].score ||
+            (cand[pos - 1u].score == stat[a].score &&
+             cand[pos - 1u].idx > (uint32_t)a))) {
+      cand[pos] = cand[pos - 1u];
+      pos--;
+    }
+    cand[pos].score = stat[a].score;
+    cand[pos].idx = (uint32_t)a;
+  }
+  size_t cs_used = 0;
+  size_t caller_used = 0;
+  for (size_t c = 0; c < ncand; c++) {
+    uint32_t a = cand[c].idx;
+    int crosses = 0;
+    for (size_t i = 0; i < n && !crosses; i++) {
+      if (an->depth[i] == SIZE_MAX) {
+        continue;
+      }
+      if (instr_clobbers_pins(&fn->instrs[i]) &&
+          local_live_bit(an->local_live_out, an, i, a)) {
+        crosses = 1;
+      }
+    }
+    unsigned char assigned = FD_PIN_NONE;
+    if (crosses) {
+      if (cs_used < FD_CS_REGS - 1u) {
+        for (size_t k = 0; k < FD_CS_REGS; k++) {
+          if (!g->cs_reserved[k]) {
+            g->cs_reserved[k] = 1;
+            assigned = (unsigned char)(k + 1u);
+            cs_used++;
+            break;
+          }
+        }
+      } else if (caller_used < 2u) {
+        assigned = (unsigned char)(FD_PIN_R10 + caller_used);
+        caller_used++;
+      }
+    } else {
+      if (caller_used < 2u) {
+        assigned = (unsigned char)(FD_PIN_R10 + caller_used);
+        caller_used++;
+      } else if (cs_used < FD_CS_REGS - 1u) {
+        for (size_t k = 0; k < FD_CS_REGS; k++) {
+          if (!g->cs_reserved[k]) {
+            g->cs_reserved[k] = 1;
+            assigned = (unsigned char)(k + 1u);
+            cs_used++;
+            break;
+          }
+        }
+      }
+    }
+    if (assigned != FD_PIN_NONE) {
+      pin[a] = assigned;
+      g->fd->stats.local_register_pins++;
+    }
+  }
+  g->local_pin = pin;
+  free(diff);
+  free(stat);
+  free(cand);
+  return 0;
+}
+
+/* Spill caller-saved pinned locals that are live across a clobbering
+ * instruction to their canonical local slots before lowering it; reload
+ * them right after. */
+static int spill_caller_pins_before(EmitCtx *g, size_t pos,
+                                    const LangIrInstr *in) {
+  if (!instr_clobbers_pins(in) || g->local_pin == NULL) {
+    return 0;
+  }
+  int any = 0;
+  for (size_t a = 0; a < g->n_locals; a++) {
+    unsigned char pin = g->local_pin[a];
+    if (!pin_is_caller(pin)) {
+      continue;
+    }
+    if (!local_live_bit(g->an.local_live_out, &g->an, pos, a)) {
+      continue;
+    }
+    fd_disp(g->fd, pin_store_mem_tpl(pin), fn_local_off(g, (uint32_t)a));
+    g->fd->stats.local_register_spills++;
+    any = 1;
+  }
+  return any;
+}
+
+static void reload_caller_pins_after(EmitCtx *g, size_t pos,
+                                     const LangIrInstr *in) {
+  if (!instr_clobbers_pins(in) || g->local_pin == NULL) {
+    return;
+  }
+  for (size_t a = 0; a < g->n_locals; a++) {
+    unsigned char pin = g->local_pin[a];
+    if (!pin_is_caller(pin)) {
+      continue;
+    }
+    if (!local_live_bit(g->an.local_live_out, &g->an, pos, a)) {
+      continue;
+    }
+    fd_disp(g->fd, pin_load_mem_tpl(pin), fn_local_off(g, (uint32_t)a));
+    g->fd->stats.local_register_reloads++;
+  }
+}
+
 static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
   const LangIrFunction *fn = &mod->funcs[fi];
   EmitCtx g;
@@ -5563,6 +6170,9 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       }
     }
   }
+  if (allocate_local_registers(&g, label_pos) != 0) {
+    goto cleanup;
+  }
   if (fn->n_locals > SIZE_MAX - g.an.max_depth ||
       fn->n_locals + g.an.max_depth > SIZE_MAX - FD_CS_REGS ||
       fn->n_locals + g.an.max_depth + FD_CS_REGS > SIZE_MAX / 8u ||
@@ -5606,30 +6216,49 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
    * lowering (see fd_apply_inserts) so early returns restore correctly and
    * functions that never touch RBX/R12/R13 pay zero code bytes. */
   size_t cs_insert_off = fd->code.len;
-  /* Spill incoming arguments into local slots. */
+  /* Spill incoming arguments into local slots, or directly into the pinned
+   * register home when the parameter local was allocated one. */
   size_t gi = 0;
   size_t xi = 0;
   size_t spill = 0;
   for (size_t k = 0; k < fn->n_params; k++) {
     int32_t ldisp = fn_local_off(&g, (uint32_t)k);
+    unsigned char kp = fn_local_pin_code(&g, (uint32_t)k);
     if (fn->param_types[k] == LIR_T_F64) {
       if (xi < 8u) {
         fd_plain(fd, k_fp_param_load[xi]);
-        fd_disp(fd, TPL_MOV_RAX_TO_RBP, ldisp);
         xi++;
       } else {
         fd_disp(fd, TPL_MOV_RBP_TO_RAX, (int32_t)(16u + 8u * spill));
-        fd_disp(fd, TPL_MOV_RAX_TO_RBP, ldisp);
         spill++;
+      }
+      if (kp != FD_PIN_NONE) {
+        fd_plain(fd, pin_from_rax_tpl(kp));
+        pin_note_write(&g, kp);
+        fd->stats.local_register_stores++;
+      } else {
+        fd_disp(fd, TPL_MOV_RAX_TO_RBP, ldisp);
       }
     } else {
       if (gi < 6u) {
-        fd_disp(fd, k_arg_store[gi], ldisp);
+        if (kp != FD_PIN_NONE) {
+          fd_plain(fd, pin_from_arg_tpl(kp, gi));
+          pin_note_write(&g, kp);
+          fd->stats.local_register_stores++;
+        } else {
+          fd_disp(fd, k_arg_store[gi], ldisp);
+        }
         gi++;
       } else {
         fd_disp(fd, TPL_MOV_RBP_TO_RAX, (int32_t)(16u + 8u * spill));
-        fd_disp(fd, TPL_MOV_RAX_TO_RBP, ldisp);
         spill++;
+        if (kp != FD_PIN_NONE) {
+          fd_plain(fd, pin_from_rax_tpl(kp));
+          pin_note_write(&g, kp);
+          fd->stats.local_register_stores++;
+        } else {
+          fd_disp(fd, TPL_MOV_RAX_TO_RBP, ldisp);
+        }
       }
     }
   }
@@ -5644,16 +6273,19 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
     const LangIrInstr *in = &fn->instrs[pos];
     g.live_row = live_row_for(&g.an, g.an.live_out, pos);
     size_t line_off = fd->code.len;
+    int clobber_spills = spill_caller_pins_before(&g, pos, in);
 
     /* Pattern 0: plain local-to-local copy (or assignment expression
      * statement), emitted as a single copy-local template. */
-    if (in->op == LIR_LOAD_LOCAL && in->a < fn->n_locals) {
+    if (in->op == LIR_LOAD_LOCAL && in->a < fn->n_locals &&
+        !fn_local_is_pinned(&g, in->a)) {
       const LangIrInstr *st = NULL;
       size_t last = 0;
       if (pos + 1u < n_in && !is_target[pos + 1u] && !skip[pos + 1u] &&
           g.an.depth[pos + 1u] == d + 1u &&
           fn->instrs[pos + 1u].op == LIR_STORE_LOCAL &&
-          fn->instrs[pos + 1u].a < fn->n_locals) {
+          fn->instrs[pos + 1u].a < fn->n_locals &&
+          !fn_local_is_pinned(&g, fn->instrs[pos + 1u].a)) {
         st = &fn->instrs[pos + 1u];
         last = pos + 1u;
       } else if (pos + 3u < n_in && !is_target[pos + 1u] &&
@@ -5665,6 +6297,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
                  fn->instrs[pos + 1u].op == LIR_DUP &&
                  fn->instrs[pos + 2u].op == LIR_STORE_LOCAL &&
                  fn->instrs[pos + 2u].a < fn->n_locals &&
+                 !fn_local_is_pinned(&g, fn->instrs[pos + 2u].a) &&
                  fn->instrs[pos + 3u].op == LIR_POP) {
         st = &fn->instrs[pos + 2u];
         last = pos + 3u;
@@ -5685,13 +6318,15 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
     /* Pattern 1 family: load-local source expression plus an assignment
      * store, either directly (`... STORE_LOCAL`) or as an expression
      * statement (`... DUP; STORE_LOCAL; POP`). */
-    if (in->op == LIR_LOAD_LOCAL && in->a < fn->n_locals) {
+    if (in->op == LIR_LOAD_LOCAL && in->a < fn->n_locals &&
+        !fn_local_is_pinned(&g, in->a)) {
       const LangIrInstr *st = NULL;
       size_t last = 0;
       if (pos + 3u < n_in && !is_target[pos + 3u] &&
           !skip[pos + 3u] && g.an.depth[pos + 3u] == d + 1u &&
           fn->instrs[pos + 3u].op == LIR_STORE_LOCAL &&
-          fn->instrs[pos + 3u].a < fn->n_locals) {
+          fn->instrs[pos + 3u].a < fn->n_locals &&
+          !fn_local_is_pinned(&g, fn->instrs[pos + 3u].a)) {
         st = &fn->instrs[pos + 3u];
         last = pos + 3u;
       } else if (pos + 5u < n_in && !is_target[pos + 3u] &&
@@ -5703,6 +6338,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
                  fn->instrs[pos + 3u].op == LIR_DUP &&
                  fn->instrs[pos + 4u].op == LIR_STORE_LOCAL &&
                  fn->instrs[pos + 4u].a < fn->n_locals &&
+                 !fn_local_is_pinned(&g, fn->instrs[pos + 4u].a) &&
                  fn->instrs[pos + 5u].op == LIR_POP) {
         st = &fn->instrs[pos + 4u];
         last = pos + 5u;
@@ -5721,7 +6357,8 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           fused = emit_fused_load_op_store(&g, in, &fn->instrs[pos + 1u],
                                            &fn->instrs[pos + 2u], st);
         } else if (fn->instrs[pos + 1u].op == LIR_LOAD_LOCAL &&
-                   fn->instrs[pos + 1u].a < fn->n_locals) {
+                   fn->instrs[pos + 1u].a < fn->n_locals &&
+                   !fn_local_is_pinned(&g, fn->instrs[pos + 1u].a)) {
           fused = emit_fused_llos(&g, in, &fn->instrs[pos + 1u],
                                   &fn->instrs[pos + 2u], st, d, after_live);
         }
@@ -5739,7 +6376,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
 
     /* Pattern 1b: straight-line sequences starting at LOAD_LOCAL fused
      * into single memory-operand/compare/op/deref templates. */
-    if (in->op == LIR_LOAD_LOCAL) {
+    if (in->op == LIR_LOAD_LOCAL && !fn_local_is_pinned(&g, in->a)) {
       size_t last = pos;
       if (try_fused_local_start(&g, pos, n_in, is_target, skip, d, &last)) {
         for (size_t k = pos + 1u; k <= last; k++) {
@@ -5832,6 +6469,46 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           fd_fail(fd, "local index out of range");
           break;
         }
+        if (fn_local_is_pinned(&g, in->a)) {
+          unsigned char pin = g.local_pin[in->a];
+          cache_discard_slot(&g, d);
+          if (g.rax_valid && g.rax_slot != d &&
+              slot_must_store(&g, g.rax_slot)) {
+            if (!g.rdx_valid) {
+              fd_plain(fd, pin_to_dest_tpl(pin, TPL_MOV_RBP_TO_RDX));
+              g.rdx_valid = 1;
+              g.rdx_slot = d;
+            } else if (!g.r8_valid) {
+              fd_plain(fd, pin_to_dest_tpl(pin, TPL_MOV_RBP_TO_R8));
+              g.r8_valid = 1;
+              g.r8_slot = d;
+              fd->stats.extra_register_writes++;
+            } else if (!g.r9_valid) {
+              fd_plain(fd, pin_to_dest_tpl(pin, TPL_MOV_RBP_TO_R9));
+              g.r9_valid = 1;
+              g.r9_slot = d;
+              fd->stats.extra_register_writes++;
+            } else {
+              evict_rax(&g);
+              fd_plain(fd, pin_to_dest_tpl(pin, TPL_MOV_RBP_TO_RAX));
+              g.rax_valid = 1;
+              g.rax_slot = d;
+              g.rax_const_valid = 0;
+            }
+          } else {
+            evict_rax(&g);
+            fd_plain(fd, pin_to_dest_tpl(pin, TPL_MOV_RBP_TO_RAX));
+            g.rax_valid = 1;
+            g.rax_slot = d;
+            g.rax_const_valid = 0;
+          }
+          fd->stats.local_register_loads++;
+          if (pin_is_cs(pin)) {
+            fd->stats.callee_register_reads++;
+          }
+          fd->stats.accumulator_writes++;
+          break;
+        }
         cache_discard_slot(&g, d);
         if (g.rax_valid && g.rax_slot != d &&
             slot_must_store(&g, g.rax_slot)) {
@@ -5878,6 +6555,54 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           break;
         }
         size_t src = d - 1u;
+        if (fn_local_is_pinned(&g, in->a)) {
+          unsigned char pin = g.local_pin[in->a];
+          if (g.vconst_valid && g.vconst_slot == src) {
+            uint64_t v = g.vconst;
+            g.vconst_valid = 0;
+            fd_imm64(fd, pin_imm_tpl(pin), v);
+            fd->stats.accumulator_reads++;
+          } else if (g.rdx_valid && g.rdx_slot == src) {
+            g.rdx_valid = 0;
+            fd_plain(fd, pin_from_rdx_tpl(pin));
+            fd->stats.accumulator_reads++;
+          } else if (g.r8_valid && g.r8_slot == src) {
+            g.r8_valid = 0;
+            fd_plain(fd, pin_from_r8_tpl(pin));
+            fd->stats.accumulator_reads++;
+            fd->stats.extra_register_reads++;
+          } else if (g.r9_valid && g.r9_slot == src) {
+            g.r9_valid = 0;
+            fd_plain(fd, pin_from_r9_tpl(pin));
+            fd->stats.accumulator_reads++;
+            fd->stats.extra_register_reads++;
+          } else if (g.rax_valid && g.rax_slot == src) {
+            g.rax_valid = 0;
+            g.rax_const_valid = 0;
+            fd_plain(fd, pin_from_rax_tpl(pin));
+            fd->stats.accumulator_reads++;
+          } else {
+            int ci = cs_find_slot(&g, src);
+            if (ci >= 0) {
+              /* Move callee-saved cache value into the pin register without
+               * clobbering a live cached RAX value. */
+              fd_plain(fd, TPL_PUSH_RAX);
+              fd_plain(fd, cs_to_dest((size_t)ci, TPL_MOV_RBP_TO_RAX));
+              fd_plain(fd, pin_from_rax_tpl(pin));
+              fd_plain(fd, TPL_POP_RAX);
+              g.cs_valid[ci] = 0;
+              fd->stats.accumulator_reads++;
+              fd->stats.callee_register_reads++;
+            } else {
+              fd_disp(fd, pin_load_mem_tpl(pin), fn_slot_off(&g, src));
+              fd->stats.slot_loads++;
+            }
+          }
+          cache_discard_slot(&g, src);
+          pin_note_write(&g, pin);
+          fd->stats.local_register_stores++;
+          break;
+        }
         int32_t ldisp = fn_local_off(&g, in->a);
         if (g.vconst_valid && g.vconst_slot == src) {
           uint64_t v = g.vconst;
@@ -6433,6 +7158,9 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         fd_fail(fd, "unsupported instruction in fast dev x64 backend");
         break;
     }
+    if (!fd->failed && clobber_spills) {
+      reload_caller_pins_after(&g, pos, in);
+    }
     if (!fd->failed && fd->code.len > line_off) {
       fd_record_line(fd, line_off, in->line, in->col);
     }
@@ -6512,6 +7240,7 @@ cleanup:
   free(label_pos);
   free(is_target);
   free(skip);
+  free(g.local_pin);
   free(g.ulabels);
   free(g.ulabel_def);
   analysis_free(&g.an);

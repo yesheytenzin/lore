@@ -82,6 +82,12 @@ typedef struct FastDevStats {
   size_t slot_stores;        /* canonical frame-slot stores emitted */
   size_t slot_loads;         /* canonical operand-slot loads emitted */
   size_t slot_stores_elided; /* deferred stores dropped by liveness DSE */
+  /* Cross-block local-variable register allocation (pinned locals). */
+  size_t local_register_pins;    /* locals assigned a register for the function */
+  size_t local_register_loads;   /* pinned-local reads served from a register */
+  size_t local_register_stores;  /* pinned-local writes kept in a register */
+  size_t local_register_spills;  /* caller-saved pinned locals saved to slots */
+  size_t local_register_reloads; /* caller-saved pinned locals reloaded */
 } FastDevStats;
 
 /* A fully linked executable plus layout metadata. */

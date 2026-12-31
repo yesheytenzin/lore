@@ -820,6 +820,78 @@ fn main() -> i32 {
             fail(f"regcache unexpectedly spilled extras: {rgkv}")
         print("parity: register_cache_r8_r9: OK")
 
+        # Cross-block local-variable register allocation: loop-carried locals
+        # are pinned into callee-saved/caller-saved homes across branches and
+        # joins, caller-saved pins spill/reload around calls, and early returns
+        # through the shared epilogue still restore callee-saved registers.
+        localreg_src = tmp / "localreg.lore"
+        write_lore(localreg_src, """extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_nl();
+fn twice(x: i32) -> i32 {
+  return x * 2 + 1;
+}
+fn work(n: i32) -> i32 {
+  i32 a = 1;
+  i32 b = 2;
+  i32 c = 3;
+  i32 d = 4;
+  i32 i = 0;
+  while i < n {
+    a = a + i;
+    b = b + a;
+    c = c + b;
+    d = d + c;
+    a = twice(a);
+    b = twice(b);
+    i = i + 1;
+  }
+  return a * 3 + b * 5 + c * 7 + d * 11;
+}
+fn early(n: i32) -> i32 {
+  i32 i = 0;
+  i32 acc = 7;
+  while i < n {
+    acc = acc + i;
+    i = i + 1;
+    if i == 4 {
+      acc = acc + 100;
+      return acc;
+    }
+  }
+  return acc;
+}
+fn main() -> i32 {
+  print_i32(work(1));
+  print_nl();
+  print_i32(work(7));
+  print_nl();
+  print_i32(early(10));
+  print_nl();
+  print_i32(early(3));
+  print_nl();
+  return 0;
+}
+""")
+        compare_case(harness, localreg_src, tmp, "localreg",
+                     "196\n79103\n113\n10\n", 0, None, env=env)
+        lrstats = run([harness, "stats", localreg_src], env=env)
+        if lrstats.returncode != 0:
+            fail(f"localreg stats failed: {lrstats.stderr}")
+        lrkv = parse_kv(lrstats.stdout)
+        for req in ("local_register_pins", "local_register_loads",
+                    "local_register_stores", "local_register_spills",
+                    "local_register_reloads"):
+            if req not in lrkv:
+                fail(f"localreg stats missing {req}")
+        if lrkv["local_register_pins"] <= 0 or \
+           lrkv["local_register_loads"] <= 0 or \
+           lrkv["local_register_stores"] <= 0:
+            fail(f"cross-block local allocation did not trigger: {lrkv}")
+        if lrkv["local_register_spills"] <= 0 or \
+           lrkv["local_register_reloads"] <= 0:
+            fail(f"caller-saved pin spill/reload did not trigger: {lrkv}")
+        print("parity: cross_block_locals: OK")
+
         # Writable globals live in .bss (NOBITS) inside the R+W segment and
         # remain readable/writable at runtime; allocator state uses .data.
         globals_src = tmp / "globals.lore"

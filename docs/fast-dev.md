@@ -64,6 +64,11 @@ typedef struct FastDevStats {
   size_t slot_stores;        /* canonical frame-slot stores emitted */
   size_t slot_loads;         /* canonical operand-slot loads emitted */
   size_t slot_stores_elided; /* deferred stores dropped by liveness DSE */
+  size_t local_register_pins;    /* locals assigned a register for the function */
+  size_t local_register_loads;   /* pinned-local reads served from a register */
+  size_t local_register_stores;  /* pinned-local writes kept in a register */
+  size_t local_register_spills;  /* caller-saved pinned locals saved to slots */
+  size_t local_register_reloads; /* caller-saved pinned locals reloaded */
 } FastDevStats;
 
 typedef struct FastDevResult {
@@ -106,7 +111,7 @@ and must be released with `fast_dev_free()`.
 ### 1. Template table
 
 `FAST_DEV_TEMPLATE_LIST(X)` (single-patch stubs) and
-`FAST_DEV_FUSED_TEMPLATE_LIST(X)` (multi-hole fused stubs) define **600
+`FAST_DEV_FUSED_TEMPLATE_LIST(X)` (multi-hole fused stubs) define **627
 pre-encoded x86-64 stubs** as static byte arrays. Each entry records:
 
 - a stable name (`MOV_IMM64_RAX`, `MOV_RBP_TO_RAX`, `CALL_REL32`, `JE_REL32`,
@@ -201,6 +206,27 @@ until needed.  Four independent deferred representations are tracked in
   no save bytes).  `callee_register_{writes,reads,preserves,spills}` report
   this activity.  For example fib(n-1) moves into RBX across the second
   recursive call, eliminating fib's remaining slot store/load pair.
+- **Cross-block local-variable register allocator:** a second backward
+  dataflow pass computes per-instruction local-variable liveness
+  (`local_live_in`/`local_live_out` bitsets, `LOAD_LOCAL` reads and
+  `STORE_LOCAL` kills) over the reachable CFG, including loop backedges.  The
+  allocator combines live-at-label/cross-block flags with a backward-branch
+  loop-weight score to pin hot scalar locals for the whole function: locals
+  whose live range crosses a call/syscall/aggregate-helper clobber get up to
+  two callee-saved homes (reserving at least one of RBX/R12/R13 for the
+  operand cache); loop/branch-carried locals that do not cross a clobber use
+  caller-saved R10/R11 first (no prologue cost), and extra cross-call locals
+  fall back to R10/R11 with spill/reload around clobbering instructions.
+  Local loads/stores move between the pinned register and the operand cache
+  with pre-encoded register-move/imm64 templates instead of touching the
+  canonical local slot; fused local-memory patterns are skipped for pinned
+  locals so semantics, trap order and debug rows are unchanged.  Because
+  every pinned local has one stable home on every path, joins/branches need
+  no phi moves; callee-saved pins reuse the existing prologue save/epilogue
+  restore splice (covering early returns), and caller-saved pins are dead at
+  return.  `local_register_{pins,loads,stores,spills,reloads}` report this
+  activity and `slot_stores`/`slot_loads` drop accordingly for loop-heavy
+  fixtures.
 
 Per-instruction **operand-slot liveness** (`live_in`/`live_out` bitsets over
 the reachable CFG, computed backward from exact read/write sets for every
@@ -273,14 +299,14 @@ emit):
 `fused_local_copies` count template-copy fusions; `peephole_immediates`
 counts folded immediate binary/compare operands.  All fused paths preserve
 canonicalisation, overflow and divide-by-zero traps, debug rows and
-determinism; the checked-in corpus reduces aggregate `template_copies` by
-28.0% against the pre-optimization baselines (e.g. `driver_math.lore`
-2314 -> 1407, `payload_patterns.lore` 1284 -> 833,
-`idioms_loops_recursion.lore` 547 -> 385, `idioms_arrays_strings.lore`
-601 -> 468, `string_patterns.lore` 927 -> 668, `driver_prelude.lore`
-874 -> 600, `fib.lore` 304 -> 278) with identical fast/direct runtime
-output.  Relative to the previous 350-template release the corpus drops
-from 7808 to 7125 copies (-683 copies / 8.7% fewer copies).
+determinism; together with the cross-block local allocator the checked-in
+11-fixture benchmark corpus reduces aggregate `template_copies` by 26.1%
+against the pre-optimization baselines (e.g. `driver_math.lore`
+2314 -> 1505, `payload_patterns.lore` 1284 -> 888,
+`idioms_loops_recursion.lore` 547 -> 428, `idioms_arrays_strings.lore`
+601 -> 496, `string_patterns.lore` 927 -> 701, `driver_prelude.lore`
+874 -> 600, `fib.lore` 304 -> 280) and cuts aggregate slot traffic by
+16.6% (332 -> 277), with identical fast/direct runtime output.
 
 ### 3. Supported IR coverage
 
@@ -516,7 +542,10 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
   cache exercise (`extra_register_writes`/`reads` > 0, no spills on the
   six-argument `regcache` fixture), callee-saved allocation receipts (`fib`
   has `callee_register_writes`/`callee_register_preserves` > 0 and zero
-  remaining slot stores/loads) and reduced template-copy counts (`fib`
+  remaining slot stores/loads), cross-block local allocation receipts
+  (loop-carried locals exercise `local_register_{pins,loads,stores}` and
+  caller-saved pins spill/reload across calls in the generated `localreg`
+  program) and reduced template-copy counts (`fib`
   below the pre-accumulator 312, pre-peephole 307, pre-fusion 304 and
   previous-release 285 baselines); benchmark receipts over 11 corpus fixtures
   assert per-fixture and aggregate copy reductions and aggregate slot-traffic
@@ -617,17 +646,18 @@ indirection.
   counterpart. External `C` functions are supported as relocations in
   objects/asm (and resolved by PIE/shared links when linked against another
   object), but remain unresolved errors in freestanding executables.
-- **Liveness-driven cache allocator, not a full SSA local allocator:** the
-  emitter now allocates up to seven physical homes (RAX/RDX/R8/R9 plus
-  callee-saved RBX/R12/R13) with liveness-based dead-store elimination,
-  victim spill/reload, cross-call preservation and fused-region preservation,
-  and fused memory-compare-branch/local-op/local-deref/compare-set/
-  load-op-store/local-copy templates. Values live across control-flow joins
-  are still canonicalised into frame slots at labels/branches; locals and
-  globals remain canonical memory words (only operand-stack slots are
-  cached), so a cross-block SSA/local-variable allocator that keeps
-  loop-carried locals in registers is the next step for further reducing
-  local memory traffic.
+- **Cross-block register allocator is pin-based, not graph-coloring SSA:**
+  the emitter combines liveness-driven operand caching (RAX/RDX/R8/R9 plus
+  callee-saved RBX/R12/R13 with victim spill/reload) and whole-function
+  pinned scalar locals (up to four: two callee-saved plus caller-saved
+  R10/R11 with clobber spill/reload).  Pinned locals have a single stable
+  home across all blocks, so joins/phi edges and early returns need no
+  parallel-copy resolution; there is no live-range splitting, coalescing,
+  rematerialisation or interference-graph coloring.  Operand-stack values
+  live across control-flow joins are still canonicalised into frame slots at
+  labels/branches, and globals remain canonical memory words, so extending
+  graph coloring/SSA splitting to globals and join-spanning operand values
+  is the next step for further reducing memory traffic.
 - **Heap model:** bump allocator via `mmap`; no free/GC/RC, and aggregate
   updates copy entire arrays/structs (matches direct backend value
   semantics but is `O(n)` per update). Large copy loops are emitted inline.
