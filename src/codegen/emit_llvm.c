@@ -1878,7 +1878,7 @@ static uint32_t dbg_alloc_type_uncached(DbgInfo *dbg, const LangIrModule *m,
                        ", file: !1, line: 0, baseType: !%u", fty);
         }
         if (rc == 0 && ty->layout_valid && ty->field_offsets != NULL) {
-          rc = sb_addf(&line, &llen, &lcap, ", dataOffset: %llu",
+          rc = sb_addf(&line, &llen, &lcap, ", offset: %llu",
                        (unsigned long long)(ty->field_offsets[f] * 8u));
         }
         if (rc == 0) {
