@@ -54,8 +54,8 @@ view i32 e = &arr[1];        // element reference
   ownership continue to enforce compile-time `E0302`/`E0305` rejection.
   Runtime dangling-handle validation and the read-only runtime defense are
   not replicated natively because ownership rejects those programs earlier.
-- `ptr[T]` raw pointers, nullable pointers, pointer arithmetic, and `unsafe`
-  gating remain deferred.
+- Raw pointers (`ptr[T]`, nullable pointers, pointer arithmetic) are now
+  implemented with `unchecked` gating; see `docs/pointers.md`.
 - Native optimizer passes skip modules containing view/address operations
   for now (conservative aliasing).
 

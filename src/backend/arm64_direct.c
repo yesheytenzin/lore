@@ -204,6 +204,7 @@ typedef struct Cg {
   A64Label trap_assert;
   A64Label trap_contract;
   A64Label trap_oom;
+  A64Label trap_null;
   /* DWARF .debug_line source rows, recorded as code is emitted. */
   DLineRow *dline_rows;
   size_t n_dline_rows;
@@ -1207,6 +1208,9 @@ static const char k_msg_oom[] =
     "lang: runtime error: out of memory\n";
 static const char k_code_r0002[] = "R0002";
 static const char k_code_r0004[] = "R0004";
+static const char k_code_r0005[] = "R0005";
+static const char k_msg_null[] =
+    "lang: runtime error [R0005]: null pointer dereference\n";
 
 static int cg_literal(Cg *cg, const char *name, const char *bytes,
                       size_t len) {
@@ -1299,11 +1303,15 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
                    sizeof(k_msg_contract) - 1u);
   (void)cg_literal(cg, "lang_msg_oom", k_msg_oom,
                    sizeof(k_msg_oom) - 1u);
+  (void)cg_literal(cg, "lang_msg_R0005", k_msg_null,
+                   sizeof(k_msg_null) - 1u);
   if (cg->shared_runtime) {
     (void)cg_literal(cg, "lang_code_R0002", k_code_r0002,
                      sizeof(k_code_r0002) - 1u);
     (void)cg_literal(cg, "lang_code_R0004", k_code_r0004,
                      sizeof(k_code_r0004) - 1u);
+    (void)cg_literal(cg, "lang_code_R0005", k_code_r0005,
+                     sizeof(k_code_r0005) - 1u);
   }
 }
 
@@ -3283,6 +3291,15 @@ static void canon_result(Cg *cg, IntTypes it, A64Reg rd) {
 /* Emit a binary integer operation.  Result in x11; inputs already in x9,x10. */
 static void emit_int_binop_regs(Cg *cg, const LangIrModule *mod,
                                 const LangIrInstr *in) {
+  if (in->a == 1u && (in->op == LIR_ADD || in->op == LIR_SUB)) {
+    e_lsl_imm(cg, A64_X10, A64_X10, 3u);
+    if (in->op == LIR_ADD) {
+      e_add_reg(cg, A64_X11, A64_X9, A64_X10);
+    } else {
+      e_sub_reg(cg, A64_X11, A64_X9, A64_X10);
+    }
+    return;
+  }
   uint32_t type = in->type;
   IntTypes it = int_types(mod, type);
   int is64 = it.is64;
@@ -4146,11 +4163,13 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
       }
       case LIR_PTR_LOAD:
         emit_load_stack(&g, d - 1u, A64_X9);
+        e_cbz(cg, A64_X9, cg->trap_null);
         TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
         emit_store_stack(&g, d - 1u, A64_X9);
         break;
       case LIR_PTR_STORE:
         emit_load_stack(&g, d - 2u, A64_X9);
+        e_cbz(cg, A64_X9, cg->trap_null);
         emit_load_stack(&g, d - 1u, A64_X10);
         TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
         emit_store_stack(&g, d - 2u, A64_X10);
@@ -4914,6 +4933,8 @@ static void emit_traps(Cg *cg) {
                            "lang_msg_cast_range");
     emit_shared_trap_block(cg, cg->trap_contract, "lang_code_R0004",
                            "lang_msg_contract");
+    emit_shared_trap_block(cg, cg->trap_null, "lang_code_R0005",
+                           "lang_msg_R0005");
     return;
   }
   emit_trap_block(cg, cg->trap_r0001, "lang_msg_R0001",
@@ -4930,6 +4951,8 @@ static void emit_traps(Cg *cg) {
                   (uint64_t)(sizeof(k_msg_contract) - 1u), 101u);
   emit_trap_block(cg, cg->trap_oom, "lang_msg_oom",
                   (uint64_t)(sizeof(k_msg_oom) - 1u), 1u);
+  emit_trap_block(cg, cg->trap_null, "lang_msg_R0005",
+                  (uint64_t)(sizeof(k_msg_null) - 1u), 101u);
 }
 
 static void emit_start(Cg *cg, const LangIrModule *mod, size_t main_idx) {
@@ -5030,6 +5053,7 @@ static int cg_build(const LangIrModule *mod, LangIrIssueList *issues,
   cg->trap_assert = cg_new_label(cg);
   cg->trap_contract = cg_new_label(cg);
   cg->trap_oom = cg_new_label(cg);
+  cg->trap_null = cg_new_label(cg);
   cg_init_data(cg, mod);
   cg_init_type_pool(cg, mod);
   if (cg->failed) {

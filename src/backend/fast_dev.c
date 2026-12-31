@@ -238,6 +238,7 @@ typedef enum FastPatchKind {
   X(IMUL_RAX_IMM32, PATCH_IMM32, 3, 0x48, 0x69, 0xC0, 0x00, 0x00, 0x00, 0x00) \
   X(IMUL_EAX_IMM32, PATCH_IMM32, 2, 0x69, 0xC0, 0x00, 0x00, 0x00, 0x00) \
   X(ADD_RCX_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xC1, 0x00, 0x00, 0x00, 0x00) \
+  X(ADD_RCX_RCX, PATCH_NONE, 0, 0x48, 0x01, 0xC9)                             \
   X(AND_RCX_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xE1, 0x00, 0x00, 0x00, 0x00) \
   X(SUB_RCX_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xE9, 0x00, 0x00, 0x00, 0x00) \
   X(CMP_RCX_IMM32, PATCH_IMM32, 3, 0x48, 0x81, 0xF9, 0x00, 0x00, 0x00, 0x00) \
@@ -1151,8 +1152,11 @@ typedef struct Fd {
   size_t len_contract;
   size_t off_msg_oom;
   size_t len_oom;
+  size_t off_msg_null;
+  size_t len_null;
   size_t off_code_r0002;
   size_t off_code_r0004;
+  size_t off_code_r0005;
   size_t lbl_trap_r0001;
   size_t lbl_trap_r0002;
   size_t lbl_trap_cast;
@@ -1160,6 +1164,7 @@ typedef struct Fd {
   size_t lbl_trap_assert;
   size_t lbl_trap_contract;
   size_t lbl_trap_oom;
+  size_t lbl_trap_null;
   /* DWARF .debug_line row collection. */
   const char *source_path;
   FdLineRow *dline_rows;
@@ -1505,6 +1510,9 @@ static const char k_msg_oom[] =
     "lang: runtime error: out of memory\n";
 static const char k_code_r0002[] = "R0002";
 static const char k_code_r0004[] = "R0004";
+static const char k_code_r0005[] = "R0005";
+static const char k_msg_null[] =
+    "lang: runtime error [R0005]: null pointer dereference\n";
 
 static size_t fd_data_append(Fd *fd, const void *bytes, size_t len) {
   if (fd->failed) {
@@ -1655,11 +1663,15 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
       sizeof(k_msg_contract) - 1u, &fd->len_contract);
   fd->off_msg_oom = fd_data_literal(fd, "lang_msg_oom", k_msg_oom,
                                     sizeof(k_msg_oom) - 1u, &fd->len_oom);
+  fd->off_msg_null = fd_data_literal(fd, "lang_msg_R0005", k_msg_null,
+                                     sizeof(k_msg_null) - 1u, &fd->len_null);
   if (fd->shared_runtime) {
     fd->off_code_r0002 = fd_data_literal(fd, "lang_code_R0002", k_code_r0002,
                                          sizeof(k_code_r0002) - 1u, NULL);
     fd->off_code_r0004 = fd_data_literal(fd, "lang_code_R0004", k_code_r0004,
                                          sizeof(k_code_r0004) - 1u, NULL);
+    fd->off_code_r0005 = fd_data_literal(fd, "lang_code_R0005", k_code_r0005,
+                                         sizeof(k_code_r0005) - 1u, NULL);
   }
   if (fd->failed) {
     return 1;
@@ -4543,6 +4555,14 @@ static int emit_int_binop_rax_rdx(EmitCtx *g, const LangIrInstr *in) {
 static void emit_int_binop_operands(EmitCtx *g, const LangIrInstr *in,
                                     size_t lhs_slot, size_t rhs_slot) {
   Fd *fd = g->fd;
+  if (in->a == 1u && (in->op == LIR_ADD || in->op == LIR_SUB)) {
+    emit_load_binop_operands(g, lhs_slot, rhs_slot);
+    fd_plain(fd, TPL_ADD_RCX_RCX);
+    fd_plain(fd, TPL_ADD_RCX_RCX);
+    fd_plain(fd, TPL_ADD_RCX_RCX);
+    fd_plain(fd, in->op == LIR_ADD ? TPL_ADD_RAX_RCX : TPL_SUB_RAX_RCX);
+    return;
+  }
   if (fd->shared_runtime) {
     int is64 = in->type == LIR_T_I64 || in->type == LIR_T_U64;
     int is_signed = lang_ir_type_is_signed(g->mod, in->type);
@@ -7475,6 +7495,8 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         preflush_canonical(&g, pos);
         cache_drop(&g);
         fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
+        fd_plain(fd, TPL_TEST_RAX_RAX);
+        fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_null);
         fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
         cache_set_result(&g, d - 1u);
         break;
@@ -7482,6 +7504,8 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         preflush_canonical(&g, pos);
         cache_drop(&g);
         fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 2u));
+        fd_plain(fd, TPL_TEST_RAX_RAX);
+        fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_null);
         fd_disp(fd, TPL_MOV_RBP_TO_RDX, fn_slot_off(&g, d - 1u));
         fd_plain(fd, TPL_MOV_RDX_TO_RAX_MEM);
         fd_plain(fd, TPL_MOV_RAX_RDX);
@@ -8332,6 +8356,8 @@ static void emit_traps(Fd *fd) {
                              fd->off_msg_cast_range);
     emit_shared_generic_trap(fd, fd->lbl_trap_contract, fd->off_code_r0004,
                              fd->off_msg_contract);
+    emit_shared_generic_trap(fd, fd->lbl_trap_null, fd->off_code_r0005,
+                             fd->off_msg_null);
     return;
   }
   emit_trap_block(fd, fd->lbl_trap_r0001, fd->off_msg_r0001, fd->len_r0001,
@@ -8347,6 +8373,7 @@ static void emit_traps(Fd *fd) {
   emit_trap_block(fd, fd->lbl_trap_contract, fd->off_msg_contract,
                   fd->len_contract, 101);
   emit_fatal_block(fd, fd->lbl_trap_oom, fd->off_msg_oom, fd->len_oom, 1);
+  emit_trap_block(fd, fd->lbl_trap_null, fd->off_msg_null, fd->len_null, 101);
 }
 
 static void emit_start(Fd *fd, const LangIrModule *mod, size_t main_idx) {
@@ -8496,6 +8523,7 @@ static int fd_build_ex(const LangIrModule *mod, LangIrIssueList *issues,
   fd->lbl_trap_assert = fd_label_new(fd);
   fd->lbl_trap_contract = fd_label_new(fd);
   fd->lbl_trap_oom = fd_label_new(fd);
+  fd->lbl_trap_null = fd_label_new(fd);
   for (size_t i = 0; i < mod->n_funcs; i++) {
     if (mod->funcs[i].is_extern) {
       continue;

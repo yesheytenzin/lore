@@ -564,6 +564,30 @@ static LangType *sema_resolve_type(Sema *s, LangType *t) {
           t->path.parts = NULL;
           return t;
         }
+        if (strcmp(t->path.parts[0], "ptr") == 0) {
+          if (t->n_generic_args != 1) {
+            sema_error(s, t->span, "E0201",
+                       "type 'ptr' expects exactly 1 type argument");
+            return NULL;
+          }
+          LangType *arg = sema_resolve_type(s, t->generic_args[0]);
+          if (arg == NULL) {
+            return NULL;
+          }
+          if (arg->kind == LANG_TYPE_VOID) {
+            sema_error(s, t->span, "E0200",
+                       "ptr[void] is not a valid pointer type");
+            return NULL;
+          }
+          if (arg->is_view) {
+            sema_error(s, t->span, "E0200",
+                       "ptr of a view type is not allowed");
+            return NULL;
+          }
+          t->generic_args[0] = arg;
+          t->is_ptr = 1;
+          return t;
+        }
         if (strcmp(t->path.parts[0], "Box") == 0 &&
             !sema_user_declares_box(s)) {
           if (t->n_generic_args != 1) {
@@ -1457,6 +1481,32 @@ static int sema_type_is_box(const LangType *t, const LangType **elem) {
 static LangType *sema_check_box_call(Sema *s, LangExpr *e, const char *name,
                                      LangType *expected) {
   size_t n = e->as.call.n_args;
+  if (strcmp(name, "ptr_null") == 0) {
+    if (e->as.call.n_type_args != 1 || e->as.call.type_args == NULL) {
+      sema_error(s, e->span, "E0201",
+                 "'ptr_null' expects exactly 1 type argument");
+      return NULL;
+    }
+    if (n != 0) {
+      sema_error(s, e->span, "E0201", "'ptr_null' expects 0 arguments");
+      return NULL;
+    }
+    LangType *arg = sema_resolve_type(s, e->as.call.type_args[0]);
+    if (arg == NULL) {
+      return NULL;
+    }
+    if (arg->kind == LANG_TYPE_VOID || arg->is_view) {
+      sema_error(s, e->span, "E0200",
+                 "ptr_null requires a non-void non-view element type");
+      return NULL;
+    }
+    e->as.call.type_args[0] = arg;
+    LangType *pt = sema_special_named(s, "ptr", arg, e->span);
+    if (pt != NULL) {
+      pt->is_ptr = 1;
+    }
+    return pt;
+  }
   if (strcmp(name, "box") == 0) {
     if (n != 1) {
       sema_error(s, e->span, "E0201", "'box' expects 1 argument");
@@ -2563,9 +2613,37 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         }
         result = ot;
       } else if (op == LANG_UN_ADDR || op == LANG_UN_ADDR_MUT) {
-        LangType *ot = check_expr(s, operand, NULL);
+        int want_ptr = expected != NULL && expected->is_ptr &&
+                       expected->n_generic_args == 1 &&
+                       expected->generic_args != NULL;
+        LangType *exp_elem = want_ptr ? expected->generic_args[0] : NULL;
+        LangType *ot = check_expr(s, operand, exp_elem);
         if (ot == NULL) {
           return NULL;
+        }
+        if (want_ptr) {
+          if (s->unchecked_depth == 0) {
+            sema_error(s, e->span, "E0207",
+                       "taking a raw pointer with '&' requires an unchecked "
+                       "block");
+            return NULL;
+          }
+          if (!sema_type_equal(exp_elem, ot)) {
+            char eb[128];
+            char ab[128];
+            lang_type_format(exp_elem, eb, sizeof(eb));
+            lang_type_format(ot, ab, sizeof(ab));
+            sema_error(s, e->span, "E0200",
+                       "pointer target mismatch: expected '%s', found '%s'",
+                       eb, ab);
+            return NULL;
+          }
+          LangType *pcopy = sema_copy_type(s, expected);
+          if (pcopy == NULL) {
+            return NULL;
+          }
+          result = pcopy;
+          break;
         }
         LangType *copy = sema_copy_type(s, ot);
         if (copy == NULL) {
@@ -2578,6 +2656,21 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         LangType *ot = check_expr(s, operand, NULL);
         if (ot == NULL) {
           return NULL;
+        }
+        if (lang_type_is_ptr(ot, NULL)) {
+          if (s->unchecked_depth == 0) {
+            sema_error(s, e->span, "E0207",
+                       "raw pointer dereference requires an unchecked block");
+            return NULL;
+          }
+          LangType *copy = sema_copy_type(s, ot->generic_args[0]);
+          if (copy == NULL) {
+            return NULL;
+          }
+          copy->is_view = 0;
+          copy->view_mut = 0;
+          result = copy;
+          break;
         }
         if (!ot->is_view && lang_type_is_box(ot, NULL)) {
           result = ot->generic_args[0];
@@ -2624,13 +2717,14 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       int is_log = op == LANG_BIN_AND || op == LANG_BIN_OR;
       LangType *sub_expected = NULL;
       if (!is_cmp && !is_log && expected != NULL &&
-          lang_type_is_numeric(expected)) {
+          (lang_type_is_numeric(expected) ||
+           (expected->is_ptr && (op == LANG_BIN_ADD || op == LANG_BIN_SUB)))) {
         sub_expected = expected;
       }
       LangType *lt = NULL;
       LangType *rt = NULL;
       if (expr_is_int_literal(lhs) && !expr_is_int_literal(rhs)) {
-        rt = check_expr(s, rhs, NULL);
+        rt = check_expr(s, rhs, sub_expected);
         if (rt == NULL) {
           return NULL;
         }
@@ -2640,7 +2734,7 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
           return NULL;
         }
       } else if (expr_is_int_literal(rhs) && !expr_is_int_literal(lhs)) {
-        lt = check_expr(s, lhs, NULL);
+        lt = check_expr(s, lhs, sub_expected);
         if (lt == NULL) {
           return NULL;
         }
@@ -2661,7 +2755,26 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       }
       int lt_gen = sema_type_contains_generic(s, lt);
       int rt_gen = sema_type_contains_generic(s, rt);
-      if (is_arith) {
+      if (is_arith && !lt_gen && !rt_gen &&
+          lang_type_is_ptr(lt, NULL) &&
+          (op == LANG_BIN_ADD || op == LANG_BIN_SUB) &&
+          lang_type_is_integer(rt)) {
+        if (s->unchecked_depth == 0) {
+          sema_error(s, e->span, "E0207",
+                     "raw pointer arithmetic requires an unchecked block");
+          return NULL;
+        }
+        result = lt;
+      } else if (is_arith && !lt_gen && !rt_gen && op == LANG_BIN_ADD &&
+                 lang_type_is_ptr(rt, NULL) &&
+                 lang_type_is_integer(lt)) {
+        if (s->unchecked_depth == 0) {
+          sema_error(s, e->span, "E0207",
+                     "raw pointer arithmetic requires an unchecked block");
+          return NULL;
+        }
+        result = rt;
+      } else if (is_arith) {
         if (!lt_gen && !rt_gen &&
             (!lang_type_is_numeric(lt) || !lang_type_is_numeric(rt) ||
              !sema_type_equal(lt, rt))) {

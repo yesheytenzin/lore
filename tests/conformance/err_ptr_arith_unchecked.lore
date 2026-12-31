@@ -1,0 +1,9 @@
+// test: raw pointer arithmetic requires unchecked
+// expect-error: E0207
+fn main() -> i32 {
+  i32[2] a = [1, 2];
+  ptr[i32] p = ptr_null[i32]();
+  unchecked "take address" { p = &a[0]; }
+  ptr[i32] q = p + 1;
+  return 0;
+}

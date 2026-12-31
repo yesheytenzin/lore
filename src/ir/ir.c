@@ -2222,6 +2222,11 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
     *out = LIR_T_I64;
     return 0;
   }
+  if (t->is_ptr) {
+    /* Raw nullable pointers are plain 64-bit addresses (0 is null). */
+    *out = LIR_T_I64;
+    return 0;
+  }
   switch (t->kind) {
     case LANG_TYPE_VOID:
       *out = LIR_T_VOID;
@@ -4815,6 +4820,18 @@ static int lower_call(FnLower *F, const LangExpr *e) {
   }
   const char *name = callee->as.ident.name;
   int box_user_fn = mod_find_item(F->L->mod, LANG_ITEM_FN, name) != NULL;
+  if (!box_user_fn && strcmp(name, "ptr_null") == 0) {
+    if (e->as.call.n_args != 0) {
+      fn_issue(F, SIZE_MAX, "E0201", "'ptr_null' expects 0 arguments");
+      return 1;
+    }
+    size_t zi = fn_emit(F, LIR_PUSH_I64, LIR_T_I64, e->span);
+    if (zi == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[zi].i64 = 0;
+    return 0;
+  }
   if (!box_user_fn && strcmp(name, "box") == 0) {
     if (e->as.call.n_args != 1 || e->as.call.args[0] == NULL) {
       fn_issue(F, SIZE_MAX, "E0201", "'box' expects 1 argument");
@@ -5132,7 +5149,7 @@ static int lvalue_uses_view(const LangExpr *e) {
     const LangType *ot = e->as.unary.operand != NULL
                              ? e->as.unary.operand->type
                              : NULL;
-    if (ot != NULL && ot->is_view) {
+    if (ot != NULL && (ot->is_view || ot->is_ptr)) {
       return 1;
     }
     return lvalue_uses_view(e->as.unary.operand);
@@ -5192,6 +5209,10 @@ static int lower_lvalue_addr(FnLower *F, const LangExpr *e) {
     const LangType *ot = e->as.unary.operand != NULL
                              ? e->as.unary.operand->type
                              : NULL;
+    if (ot != NULL && ot->is_ptr) {
+      /* `*p` lvalue uses the raw address stored in `p` directly. */
+      return lower_expr(F, e->as.unary.operand);
+    }
     if (ot == NULL || !ot->is_view) {
       fn_issue(F, SIZE_MAX, "E0200",
                "dereference lvalue requires a view in the native backend");
@@ -6583,6 +6604,17 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
           }
           return fn_emit(F, LIR_BOX_GET, et, e->span) == SIZE_MAX ? 1 : 0;
         }
+        if (ot != NULL && ot->is_ptr) {
+          const LangType *elem = ot->generic_args[0];
+          uint32_t et = 0;
+          if (lower_type(F->L, elem, &et) != 0) {
+            return 1;
+          }
+          if (lower_expr(F, e->as.unary.operand) != 0) {
+            return 1;
+          }
+          return fn_emit(F, LIR_PTR_LOAD, et, e->span) == SIZE_MAX ? 1 : 0;
+        }
         if (ot != NULL && ot->is_view) {
           uint32_t et = 0;
           if (ot->kind == LANG_TYPE_ARRAY && ot->array_len < 0) {
@@ -6600,6 +6632,9 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
         return 1;
       }
       if (op == LANG_UN_ADDR || op == LANG_UN_ADDR_MUT) {
+        if (e->type != NULL && e->type->is_ptr) {
+          return lower_lvalue_addr(F, e->as.unary.operand);
+        }
         return lower_view_new(F, e);
       }
       if (op == LANG_UN_MUT || op == LANG_UN_MOVE) {
@@ -6662,6 +6697,58 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
           return 1;
         }
         F->fn->instrs[lab2].a = end_label;
+        return 0;
+      }
+      const LangType *blt = e->as.binary.lhs != NULL
+                               ? e->as.binary.lhs->type
+                               : NULL;
+      const LangType *brt = e->as.binary.rhs != NULL
+                               ? e->as.binary.rhs->type
+                               : NULL;
+      if ((op == LANG_BIN_ADD || op == LANG_BIN_SUB) &&
+          ((blt != NULL && blt->is_ptr && lang_type_is_integer(brt)) ||
+           (op == LANG_BIN_ADD && brt != NULL && brt->is_ptr &&
+            lang_type_is_integer(blt)))) {
+        const LangExpr *ptr_e = (blt != NULL && blt->is_ptr)
+                                    ? e->as.binary.lhs
+                                    : e->as.binary.rhs;
+        const LangExpr *idx_e = ptr_e == e->as.binary.lhs
+                                   ? e->as.binary.rhs
+                                   : e->as.binary.lhs;
+        if (lower_expr(F, ptr_e) != 0) {
+          return 1;
+        }
+        uint32_t it = 0;
+        if (lower_expr_type(F, idx_e, &it) != 0) {
+          return 1;
+        }
+        if (lower_expr(F, idx_e) != 0) {
+          return 1;
+        }
+        if (it != LIR_T_I64) {
+          size_t ci = fn_emit(F, LIR_CAST, LIR_T_I64, idx_e->span);
+          if (ci == SIZE_MAX) {
+            return 1;
+          }
+          F->fn->instrs[ci].a = (uint32_t)LANG_TYPE_I64;
+          F->fn->instrs[ci].b = (uint32_t)idx_e->type->kind;
+        }
+        uint32_t elem_ir = 0;
+        if (ptr_e->type == NULL || ptr_e->type->n_generic_args != 1 ||
+            lower_type(F->L, ptr_e->type->generic_args[0], &elem_ir) != 0) {
+          fn_issue(F, SIZE_MAX, "E0200", "invalid pointer arithmetic type");
+          return 1;
+        }
+        size_t ai = fn_emit(F, op == LANG_BIN_ADD ? LIR_ADD : LIR_SUB,
+                            LIR_T_I64, e->span);
+        if (ai == SIZE_MAX) {
+          return 1;
+        }
+        /* Pointer arithmetic marker: a=1 tells backends to scale the index
+         * by the element stride (b = element IR type) instead of trapping
+         * signed overflow. */
+        F->fn->instrs[ai].a = 1u;
+        F->fn->instrs[ai].b = elem_ir;
         return 0;
       }
       uint32_t pt = 0;

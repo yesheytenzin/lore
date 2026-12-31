@@ -1,0 +1,8 @@
+// expect-exit: 0
+// Raw pointers are plain copyable handles; unchecked gates their operations.
+fn main() -> i32 {
+  i32 x = 1;
+  ptr[i32] p = ptr_null[i32]();
+  unchecked "raw pointer" { p = &x; }
+  return 0;
+}

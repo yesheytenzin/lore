@@ -333,8 +333,10 @@ typedef struct Cg {
   int ds_msg_assert;
   int ds_msg_contract;
   int ds_msg_oom;
+  int ds_msg_null;
   int ds_code_r0002;
   int ds_code_r0004;
+  int ds_code_r0005;
   size_t len_nl;
   size_t len_true;
   size_t len_false;
@@ -345,6 +347,7 @@ typedef struct Cg {
   size_t len_assert;
   size_t len_contract;
   size_t len_oom;
+  size_t len_null;
   /* Count of provably redundant checks elided using IR constant facts. */
   size_t proof_checks_elided;
   /* Deterministic safe vectorization receipts. */
@@ -360,6 +363,7 @@ typedef struct Cg {
   size_t lbl_trap_assert;
   size_t lbl_trap_contract;
   size_t lbl_trap_oom;
+  size_t lbl_trap_null;
   /* Data section base offsets in the merged executable data segment. */
   size_t sec_base[SEC_COUNT];
   /* DWARF .debug_line source rows, recorded as code is emitted. */
@@ -2004,6 +2008,9 @@ static const char k_msg_oom[] =
     "lang: runtime error: out of memory\n";
 static const char k_code_r0002[] = "R0002";
 static const char k_code_r0004[] = "R0004";
+static const char k_code_r0005[] = "R0005";
+static const char k_msg_null[] =
+    "lang: runtime error [R0005]: null pointer dereference\n";
 
 static int cg_literal(Cg *cg, const char *name, const char *bytes,
                       size_t len) {
@@ -2086,11 +2093,16 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
   cg->ds_msg_oom = cg_literal(cg, "lang_msg_oom", k_msg_oom,
                               sizeof(k_msg_oom) - 1u);
   cg->len_oom = sizeof(k_msg_oom) - 1u;
+  cg->ds_msg_null = cg_literal(cg, "lang_msg_R0005", k_msg_null,
+                               sizeof(k_msg_null) - 1u);
+  cg->len_null = sizeof(k_msg_null) - 1u;
   if (cg->shared_runtime) {
     cg->ds_code_r0002 = cg_literal(cg, "lang_code_R0002", k_code_r0002,
                                    sizeof(k_code_r0002) - 1u);
     cg->ds_code_r0004 = cg_literal(cg, "lang_code_R0004", k_code_r0004,
                                    sizeof(k_code_r0004) - 1u);
+    cg->ds_code_r0005 = cg_literal(cg, "lang_code_R0005", k_code_r0005,
+                                   sizeof(k_code_r0005) - 1u);
   }
   cg->source_path = mod != NULL ? mod->source_path : NULL;
   cg->lbl_trap_r0001 = cg_label_new(cg);
@@ -2100,6 +2112,7 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
   cg->lbl_trap_assert = cg_label_new(cg);
   cg->lbl_trap_contract = cg_label_new(cg);
   cg->lbl_trap_oom = cg_label_new(cg);
+  cg->lbl_trap_null = cg_label_new(cg);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -4248,6 +4261,13 @@ static void emit_int_binop(FnGen *g, const LangIrInstr *in, size_t lhs_slot,
   Cg *cg = g->cg;
   emit_load_slot(g, lhs_slot, RAX);
   emit_load_slot(g, rhs_slot, RCX);
+  if (in->a == 1u && (in->op == LIR_ADD || in->op == LIR_SUB)) {
+    /* Raw pointer arithmetic: scale element index by 8-byte native slots. */
+    x_shift_imm(cg, SH_SHL, 1, RCX, 3u);
+    x_alu_rr(cg, in->op == LIR_ADD ? ALU_ADD : ALU_SUB, 1, RAX, RCX);
+    emit_store_slot(g, res_slot, RAX);
+    return;
+  }
   emit_int_binop_core(cg, g->mod, in->op, in->type);
   emit_store_slot(g, res_slot, RAX);
 }
@@ -5838,11 +5858,15 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
       }
       case LIR_PTR_LOAD:
         emit_load_slot(&g, d - 1u, RAX);
+        x_test_rr(cg, 1, RAX, RAX);
+        x_jcc_label(cg, CC_E, cg->lbl_trap_null);
         x_mov_rm(cg, RAX, RAX, 0);
         emit_store_slot(&g, d - 1u, RAX);
         break;
       case LIR_PTR_STORE:
         emit_load_slot(&g, d - 2u, RAX);
+        x_test_rr(cg, 1, RAX, RAX);
+        x_jcc_label(cg, CC_E, cg->lbl_trap_null);
         emit_load_slot(&g, d - 1u, RDX);
         x_mov_mr(cg, RAX, 0, RDX);
         emit_store_slot(&g, d - 2u, RDX);
@@ -8914,7 +8938,7 @@ static void emit_traps(Cg *cg) {
     int dsym;
     size_t len;
     int code;
-  } traps[7] = {
+  } traps[8] = {
       {"lang_trap_r0001", cg->lbl_trap_r0001, cg->ds_msg_r0001,
        cg->len_r0001, 101},
       {"lang_trap_r0002", cg->lbl_trap_r0002, cg->ds_msg_r0002,
@@ -8928,8 +8952,9 @@ static void emit_traps(Cg *cg) {
       {"lang_trap_contract", cg->lbl_trap_contract, cg->ds_msg_contract,
        cg->len_contract, 101},
       {"lang_trap_oom", cg->lbl_trap_oom, cg->ds_msg_oom, cg->len_oom, 1},
+      {"lang_trap_null", cg->lbl_trap_null, cg->ds_msg_null, cg->len_null, 101},
   };
-  for (size_t i = 0; i < 7u; i++) {
+  for (size_t i = 0; i < 8u; i++) {
     cg_code_seg_add(cg, traps[i].name, -1);
     if (!cg->shared_runtime) {
       emit_trap_block(cg, traps[i].label, traps[i].dsym, traps[i].len,
@@ -8954,6 +8979,9 @@ static void emit_traps(Cg *cg) {
       emit_shared_fatal_block(cg, traps[i].label, traps[i].dsym);
     } else if (traps[i].label == cg->lbl_trap_cast) {
       emit_shared_trap_block(cg, traps[i].label, cg->ds_code_r0002,
+                             traps[i].dsym);
+    } else if (traps[i].label == cg->lbl_trap_null) {
+      emit_shared_trap_block(cg, traps[i].label, cg->ds_code_r0005,
                              traps[i].dsym);
     } else {
       emit_shared_trap_block(cg, traps[i].label, cg->ds_code_r0004,

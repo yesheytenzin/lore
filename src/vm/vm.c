@@ -37,7 +37,8 @@ typedef enum VKind {
   VK_STRUCT,
   VK_ENUM,
   VK_BOX,
-  VK_REF
+  VK_REF,
+  VK_PTR
 } VKind;
 
 typedef struct VmBox VmBox;
@@ -73,6 +74,10 @@ struct Value {
       Value *place;
       int is_mut;
     } ref;
+    struct {
+      Value *base;
+      int64_t off;
+    } ptr;
   } as;
 };
 
@@ -294,6 +299,8 @@ static const char *vkind_name(VKind k) {
       return "Box";
     case VK_REF:
       return "view";
+    case VK_PTR:
+      return "ptr";
   }
   return "value";
 }
@@ -761,6 +768,18 @@ static int vm_is_box_type(const LangVm *vm, const LangType *t) {
   return 1;
 }
 
+static int vm_type_is_ptr(const LangType *t) {
+  if (t == NULL) {
+    return 0;
+  }
+  if (t->is_ptr) {
+    return 1;
+  }
+  return t->kind == LANG_TYPE_NAMED && t->path.count == 1 &&
+         t->path.parts != NULL && t->path.parts[0] != NULL &&
+         strcmp(t->path.parts[0], "ptr") == 0 && t->n_generic_args == 1;
+}
+
 static int langtype_to_vkind(const LangType *t, VKind *out) {
   switch (t->kind) {
     case LANG_TYPE_VOID:
@@ -812,6 +831,10 @@ static int langtype_to_vkind(const LangType *t, VKind *out) {
       *out = VK_ARRAY;
       return 1;
     case LANG_TYPE_NAMED: {
+      if (vm_type_is_ptr(t)) {
+        *out = VK_PTR;
+        return 1;
+      }
       if (t->is_box) {
         *out = VK_BOX;
         return 1;
@@ -881,6 +904,16 @@ static int vm_coerce(LangVm *vm, Value *v, const LangType *raw_t,
   }
   if (t->is_view) {
     if (v->kind == VK_REF && v->as.ref.place != NULL) {
+      return 0;
+    }
+    char vb[128];
+    lang_type_format(raw_t, vb, sizeof(vb));
+    vm_error(vm, "E0200", span, "type mismatch: expected %s, found %s", vb,
+             vkind_name(v->kind));
+    return -1;
+  }
+  if (vm_type_is_ptr(t)) {
+    if (v->kind == VK_PTR) {
       return 0;
     }
     char vb[128];
@@ -1192,6 +1225,12 @@ static const LangType *static_target_type(LangVm *vm, const LangExpr *e) {
     ot = resolve_type(vm, ot);
     if (vm_is_box_type(vm, ot)) {
       return ot->generic_args[0];
+    }
+    if (vm_type_is_ptr(ot)) {
+      return ot->generic_args[0];
+    }
+    if (vm_type_is_ptr(e->type)) {
+      return e->type->generic_args[0];
     }
     return e->type;
   }
@@ -2796,6 +2835,14 @@ static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
     if (rc != EVAL_OK) {
       return -1;
     }
+    if (boxv.kind == VK_PTR) {
+      if (boxv.as.ptr.base == NULL) {
+        vm_trap(vm, "R0005", "null pointer dereference", e->span);
+        return -1;
+      }
+      *out = boxv.as.ptr.base + boxv.as.ptr.off;
+      return 0;
+    }
     if (boxv.kind == VK_REF) {
       if (boxv.as.ref.place == NULL) {
         vm_error(vm, "E0305", e->span, "dangling view reference");
@@ -3042,6 +3089,13 @@ static int eval_unary(LangVm *vm, const LangExpr *e, const LangType *expect,
       if (rc != EVAL_OK) {
         return rc == EVAL_FLOW ? EVAL_FLOW : -1;
       }
+      if (bv.kind == VK_PTR) {
+        if (bv.as.ptr.base == NULL) {
+          vm_trap(vm, "R0005", "null pointer dereference", e->span);
+          return -1;
+        }
+        return value_copy(vm, bv.as.ptr.base + bv.as.ptr.off, out);
+      }
       if (bv.kind == VK_REF) {
         if (bv.as.ref.place == NULL) {
           vm_error(vm, "E0305", e->span, "dangling view reference");
@@ -3072,6 +3126,12 @@ static int eval_unary(LangVm *vm, const LangExpr *e, const LangType *expect,
         return -1;
       }
       memset(out, 0, sizeof(*out));
+      if (vm_type_is_ptr(e->type) || vm_type_is_ptr(expect)) {
+        out->kind = VK_PTR;
+        out->as.ptr.base = place;
+        out->as.ptr.off = 0;
+        return 0;
+      }
       out->kind = VK_REF;
       out->as.ref.place = place;
       out->as.ref.is_mut = e->as.unary.op == LANG_UN_ADDR_MUT ? 1 : 0;
@@ -3231,6 +3291,58 @@ static int eval_binary(LangVm *vm, const LangExpr *e, const LangType *expect,
       return -1;
     }
     return 0;
+  }
+
+  if (l.kind == VK_PTR || r.kind == VK_PTR) {
+    if (op == LANG_BIN_EQ || op == LANG_BIN_NE) {
+      int eq = 0;
+      if (l.kind == VK_PTR && r.kind == VK_PTR) {
+        eq = l.as.ptr.base == r.as.ptr.base &&
+             (l.as.ptr.base == NULL || l.as.ptr.off == r.as.ptr.off);
+      } else if (l.kind == VK_PTR && r.kind == VK_U64 && r.as.u == 0) {
+        eq = l.as.ptr.base == NULL;
+      } else if (r.kind == VK_PTR && l.kind == VK_U64 && l.as.u == 0) {
+        eq = r.as.ptr.base == NULL;
+      } else {
+        vm_error(vm, "E0200", span,
+                 "type mismatch in binary operator: %s and %s",
+                 vkind_name(l.kind), vkind_name(r.kind));
+        return -1;
+      }
+      *out = bool_value(op == LANG_BIN_EQ ? eq : !eq);
+      return 0;
+    }
+    if (op == LANG_BIN_ADD || op == LANG_BIN_SUB) {
+      const Value *pv = &l;
+      const Value *iv = &r;
+      int sub = op == LANG_BIN_SUB;
+      if (l.kind != VK_PTR && op == LANG_BIN_ADD) {
+        pv = &r;
+        iv = &l;
+      }
+      if (pv->kind != VK_PTR || iv->kind == VK_PTR ||
+          !(vk_is_int(iv->kind) || iv->kind == VK_INT_ANY)) {
+        vm_error(vm, "E0200", span,
+                 "pointer arithmetic requires pointer and integer");
+        return -1;
+      }
+      if (pv->as.ptr.base == NULL) {
+        vm_trap(vm, "R0005", "null pointer dereference", span);
+        return -1;
+      }
+      int64_t delta = (int64_t)iv->as.u;
+      int64_t off = sub ? pv->as.ptr.off - delta : pv->as.ptr.off + delta;
+      memset(out, 0, sizeof(*out));
+      out->kind = VK_PTR;
+      out->as.ptr.base = pv->as.ptr.base;
+      out->as.ptr.off = off;
+      return 0;
+    }
+    if (op == LANG_BIN_ADD && l.kind == VK_STR) {
+      /* unreachable */
+    }
+    vm_error(vm, "E0200", span, "operator not supported for ptr");
+    return -1;
   }
 
   int is_cmp = op == LANG_BIN_EQ || op == LANG_BIN_NE || op == LANG_BIN_LT ||
@@ -3882,6 +3994,17 @@ static int eval_call(LangVm *vm, const LangExpr *e, const LangType *expect,
     return invoke_function(vm, fn, e, args, nargs, out);
   }
 
+  if (strcmp(name, "ptr_null") == 0) {
+    if (nargs != 0) {
+      vm_error(vm, "E0201", e->span, "'ptr_null' expects 0 arguments");
+      return -1;
+    }
+    memset(out, 0, sizeof(*out));
+    out->kind = VK_PTR;
+    out->as.ptr.base = NULL;
+    out->as.ptr.off = 0;
+    return 0;
+  }
   if (strcmp(name, "box") == 0) {
     if (nargs != 1) {
       vm_error(vm, "E0201", e->span, "'box' expects 1 argument");

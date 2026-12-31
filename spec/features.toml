@@ -49,6 +49,9 @@ tests = [
   "tests/conformance/trap_overflow.lore",
   "tests/conformance/trap_divide_by_zero.lore",
   "tests/conformance/trap_contract_requires.lore",
+  "tests/conformance/err_ptr_deref_unchecked.lore",
+  "tests/conformance/err_ptr_arith_unchecked.lore",
+  "tests/conformance/trap_ptr_null.lore",
   "tests/conformance/err_effect_missing.lore",
   "tests/conformance/codes/privacy_error.lore",
   "tests/conformance/codes/private_wildcard_error.lore",
@@ -433,5 +436,20 @@ tests = [
   "tests/ownership/err_borrow_mutation.lore",
   "tests/unit/test_check.c",
   "tests/unit/test_frontend.c",
+  "tests/unit/test_vm.c",
+]
+
+[[feature]]
+id = "nullable-raw-pointers"
+status = "accepted"
+spec = "spec/07-memory.md"
+section = "§07.3"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/ptr_pointer.lore",
+  "tests/conformance/err_ptr_deref_unchecked.lore",
+  "tests/conformance/err_ptr_arith_unchecked.lore",
+  "tests/conformance/trap_ptr_null.lore",
+  "tests/ownership/valid_ptr.lore",
   "tests/unit/test_vm.c",
 ]

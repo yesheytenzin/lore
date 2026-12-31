@@ -1,0 +1,34 @@
+// test: nullable raw pointers execute with null checks under unchecked
+// expect: 41
+// expect: 30
+// expect: 60
+// expect: true
+// expect: true
+struct P { x: i32, y: i32 }
+fn main() -> i32 {
+  i32 x = 10;
+  P p = P(1, 2);
+  i32[3] arr = [5, 6, 7];
+  ptr[i32] xp = ptr_null[i32]();
+  ptr[P] pp = ptr_null[P]();
+  ptr[i32] ap = ptr_null[i32]();
+  ptr[i32] q = ptr_null[i32]();
+  i32 xv = 0;
+  unchecked "raw pointers" {
+    xp = &x;
+    *xp = 41;
+    xv = *xp;
+    pp = &p;
+    (*pp).x = 10;
+    (*pp).y = 20;
+    ap = &arr[0] + 1;
+    *ap = 60;
+    q = xp;
+  }
+  print_i32(xv); print_nl();
+  print_i32(p.x + p.y); print_nl();
+  print_i32(arr[1]); print_nl();
+  print_bool(xp == q); print_nl();
+  print_bool(xp != ptr_null[i32]()); print_nl();
+  return 0;
+}

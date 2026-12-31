@@ -22,6 +22,7 @@ runtime traps), `2` usage error.
 | `E0100` | `undefined_name` | Name not found in scope or imports. |
 | `E0200` | `type_mismatch` | Operand/return/initializer type mismatch. |
 | `E0201` | `arity_mismatch` | Wrong number of arguments/parameters. |
+| `E0207` | `unsafe_pointer_operation` | Raw pointer dereference, address-taking into `ptr[T]`, or pointer arithmetic outside `unchecked`. |
 | `E0301` | `use_after_move` | Use of a value after it was moved (including possibly-moved paths). |
 | `E0302` | `borrow_conflict` | Mutation or conflicting borrow while a view/loan is live; mutation through read view. |
 | `E0303` | `linear_unconsumed` | Linear value not consumed on some exit path (normal, return, break, continue, overwrite). |
@@ -44,6 +45,7 @@ runtime traps), `2` usage error.
 | `R0002` | `overflow` | Checked arithmetic overflow/underflow and out-of-range integer/float-to-int casts. |
 | `R0003` | `divide_by_zero` | Division or remainder by zero. |
 | `R0004` | `contract_violation` | Runtime contract check failed (`requires`/`ensures`/`invariant`/`decreases`, including `unchecked requires`). |
+| `R0005` | `null_pointer` | Null `ptr[T]` dereference or null pointer arithmetic. |
 
 (Reserved for later phases: unwrap error, invalid cast, allocation failure,
 unreachable, concurrency boundary.)

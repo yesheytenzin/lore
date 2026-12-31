@@ -130,9 +130,14 @@ direct or mutual recursive aggregates without indirection remain errors
   reads/writes, view parameters/returns and bounds-checked slice indexing
   (`R0001`); runtime checks reject null/dangling handles (`E0305`) and
   mutation through a read-only view (`E0302`). Native backends (direct
-  x86-64, fast-dev, ARM64, LLVM) currently reject view types with `E0200`;
-  raw `ptr[T]`, nullable pointers, pointer arithmetic, and native view
-  lowering remain deferred. See `docs/views.md`.
+  x86-64, fast-dev, ARM64, LLVM) lower views and pointer operations; native
+  runtime dangling/read-only validation remains deferred. See
+  `docs/views.md`.
+- Implementation status: nullable raw pointers `ptr[T]` with
+  `ptr_null[T]()`, `&place` coerced to `ptr[T]`, `*p` load/store and
+  field/index paths, and `p +/- n` arithmetic (inside `unchecked` only).
+  Raw pointer operations outside `unchecked` are `E0207`; null dereference
+  traps `R0005` on the VM and all native backends. See `docs/pointers.md`.
 
 ## §07.4 Linear types
 

@@ -9,6 +9,12 @@ scaffold version and date.
 
 ### Added
 
+- Nullable raw pointers `ptr[T]`: `ptr_null[T]()`, `&place` coerced to
+  `ptr[T]`, `*p` load/store and field/index paths, and scaled `p +/- n`
+  arithmetic; raw pointer operations require `unchecked` (`E0207`), null
+  dereference traps `R0005` on VM/direct/fast/ARM64/LLVM, and `ptr[T]` is a
+  copyable handle in ownership checking. See `docs/pointers.md`.
+
 - Runtime gap closure (ABI v6, 147 symbols unchanged): `lang_rt_backtrace_print`
   now falls back to a bounded frame-pointer chain walk (`rbp` on x86-64,
   `x29`/`x30` on AArch64) when no shadow frames are active, emitting raw

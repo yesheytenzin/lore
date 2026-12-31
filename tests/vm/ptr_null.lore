@@ -1,0 +1,6 @@
+// Null pointer dereference traps in the VM.
+fn main() -> i32 {
+  ptr[i32] p = ptr_null[i32]();
+  unchecked "null" { return *p; }
+  return 0;
+}

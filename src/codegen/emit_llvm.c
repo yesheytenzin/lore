@@ -705,6 +705,24 @@ static void emit_runtime(FILE *out) {
       "\n",
       out);
 
+  fputs(
+      "; Null-pointer check helper: traps R0005 on null dereference.\n"
+      "@.null_code = private unnamed_addr constant [6 x i8] "
+      "c\"R0005\\00\"\n"
+      "@.null_msg = private unnamed_addr constant [25 x i8] "
+      "c\"null pointer dereference\\00\"\n"
+      "define private void @__lang_llvm_null_check(i64 %p) {\n"
+      "entry:\n"
+      "  %isnull = icmp eq i64 %p, 0\n"
+      "  br i1 %isnull, label %fail, label %ok\n"
+      "fail:\n"
+      "  call void @lang_rt_trap(ptr @.null_code, ptr @.null_msg)\n"
+      "  unreachable\n"
+      "ok:\n"
+      "  ret void\n"
+      "}\n"
+      "\n",
+      out);
   /* Private LLVM-only contract helper (string comparison calls the shared
    * runtime lang_rt_str_eq/cmp ABI). */
   fputs(
@@ -1936,6 +1954,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         type_text(m, in->type, vy, sizeof(vy));
         char pin[32];
         emit_load_slot(&E, d, LIR_T_I64, pin, sizeof(pin));
+        fprintf(out, "  call void @__lang_llvm_null_check(i64 %s)\n", pin);
         char pp[32];
         new_temp(&E, pp, sizeof(pp));
         fprintf(out, "  %s = inttoptr i64 %s to ptr\n", pp, pin);
@@ -1952,6 +1971,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         emit_load_slot(&E, d, in->type, val, sizeof(val));
         char pin[32];
         emit_load_slot(&E, d - 1u, LIR_T_I64, pin, sizeof(pin));
+        fprintf(out, "  call void @__lang_llvm_null_check(i64 %s)\n", pin);
         char pp[32];
         new_temp(&E, pp, sizeof(pp));
         fprintf(out, "  %s = inttoptr i64 %s to ptr\n", pp, pin);
@@ -2273,6 +2293,28 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         emit_load_slot(&E, d - 1u, in->type, lhs, sizeof(lhs));
         emit_load_slot(&E, d, in->type, rhs, sizeof(rhs));
         new_temp(&E, r, sizeof(r));
+        if (in->a == 1u && (in->op == LIR_ADD || in->op == LIR_SUB) &&
+            in->b < m->n_types) {
+          char ety[128];
+          type_text(m, in->b, ety, sizeof(ety));
+          char bp[32];
+          char ip[32];
+          new_temp(&E, bp, sizeof(bp));
+          fprintf(out, "  %s = inttoptr i64 %s to ptr\n", bp, lhs);
+          if (in->op == LIR_SUB) {
+            new_temp(&E, ip, sizeof(ip));
+            fprintf(out, "  %s = sub i64 0, %s\n", ip, rhs);
+          } else {
+            snprintf(ip, sizeof(ip), "%s", rhs);
+          }
+          char gp[32];
+          new_temp(&E, gp, sizeof(gp));
+          fprintf(out, "  %s = getelementptr %s, ptr %s, i64 %s\n", gp,
+                  ety, bp, ip);
+          fprintf(out, "  %s = ptrtoint ptr %s to i64\n", r, gp);
+          emit_store_slot(&E, rdepth, in->type, r);
+          break;
+        }
         if (in->op == LIR_ADD && in->type == LIR_T_STR) {
           fprintf(out,
                   "  %s = call %%lang.str @lang_rt_str_concat(%%lang.str "

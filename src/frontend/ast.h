@@ -62,6 +62,7 @@ struct LangType {
   int is_linear; /* `linear T` marker (native AST flag) */
   int is_copy;   /* `copy T` marker (native AST flag) */
   int is_box;    /* resolved built-in Box[T] heap indirection */
+  int is_ptr;    /* resolved built-in ptr[T] nullable raw pointer */
   LangNamePath path; /* LANG_TYPE_NAMED */
   LangType *elem;    /* LANG_TYPE_ARRAY */
   int64_t array_len; /* -1 means unsized */
@@ -509,6 +510,8 @@ LangBuiltinGeneric lang_builtin_generic_kind(const char *name);
 int lang_type_is_builtin_generic(const LangType *t, LangBuiltinGeneric *out);
 /* True when `t` is the built-in non-null heap indirection Box[T]. */
 int lang_type_is_box(const LangType *t, const LangType **elem);
+/* True when `t` is the built-in nullable raw pointer ptr[T]. */
+int lang_type_is_ptr(const LangType *t, const LangType **elem);
 
 /* Builtin (prelude) function surface shared by the frontend type checker and
  * IR lowering. The declaration order matches LangIrBuiltin in ir.h. */

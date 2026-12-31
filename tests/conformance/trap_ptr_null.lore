@@ -1,0 +1,9 @@
+// test: null raw pointer dereference traps R0005
+// expect-trap: R0005
+fn main() -> i32 {
+  ptr[i32] p = ptr_null[i32]();
+  unchecked "null deref" {
+    print_i32(*p);
+  }
+  return 0;
+}

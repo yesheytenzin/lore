@@ -1,0 +1,8 @@
+// test: raw pointer dereference requires unchecked
+// expect-error: E0207
+fn main() -> i32 {
+  i32 x = 1;
+  ptr[i32] p = ptr_null[i32]();
+  unchecked "take address" { p = &x; }
+  return *p;
+}

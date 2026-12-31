@@ -551,6 +551,14 @@ static int type_is_copy_raw(const Analysis *a, const LangType *t) {
   if (t->is_view) {
     return 0;
   }
+  if (t->is_ptr) {
+    /* Raw pointers are plain copyable nullable handles. */
+    return 1;
+  }
+  if (t->kind == LANG_TYPE_NAMED && t->n_generic_args == 1 &&
+      type_named_name(t) != NULL && strcmp(type_named_name(t), "ptr") == 0) {
+    return 1;
+  }
   if (t->is_linear) {
     return 0;
   }
