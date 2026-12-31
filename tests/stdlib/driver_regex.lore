@@ -1,0 +1,25 @@
+import std::regex;
+
+fn main() -> i32 {
+  print_bool(regex::matches("^a.c$", "abc"));
+  print_nl();
+  print_bool(regex::matches("^a.c$", "abcd"));
+  print_nl();
+  print_bool(regex::matches("[0-9]+", "x123y"));
+  print_nl();
+  print_bool(regex::matches("^[^a-z]+$", "123"));
+  print_nl();
+  print_bool(regex::matches("ab*c", "ac"));
+  print_nl();
+  print_bool(regex::matches("ab*c", "abbbc"));
+  print_nl();
+  print_bool(regex::full_match("a?b+", "abbb"));
+  print_nl();
+  print_bool(regex::full_match("a?b+", "b"));
+  print_nl();
+  print_bool(regex::matches("\\.", "a.b"));
+  print_nl();
+  print_bool(regex::matches("z", "abc"));
+  print_nl();
+  return 0;
+}

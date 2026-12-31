@@ -1,0 +1,23 @@
+import std::crypto;
+import std::encoding;
+
+fn main() -> i32 {
+  print_str(crypto::sha256_hex(""));
+  print_nl();
+  print_str(crypto::sha256_hex("abc"));
+  print_nl();
+  print_str(crypto::sha256_hex(
+    "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"));
+  print_nl();
+  print_bool(encoding::hex_encode(crypto::sha256_raw("abc")) ==
+             crypto::sha256_hex("abc"));
+  print_nl();
+  print_str(crypto::hmac_sha256_hex(
+    "key", "The quick brown fox jumps over the lazy dog"));
+  print_nl();
+  print_str(crypto::hmac_sha256_hex(
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "hello"));
+  print_nl();
+  return 0;
+}

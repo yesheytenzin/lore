@@ -1,0 +1,221 @@
+// Lang standard library: small regular-expression matcher subset.
+//
+// Supported syntax: literals, `.` (any byte), `^` and `$` anchors, character
+// classes `[abc]`, ranges `[a-z]`, negated classes `[^...]`, escapes `\x`
+// (``\n``, ``\t``, ``\r`` and literal punctuation), and the quantifiers
+// `*`, `+`, `?` applied to the preceding atom. There is no alternation,
+// grouping, back-reference or Unicode class support yet; matching is
+// byte-oriented and backtracking is recursive (bounded by pattern/text size).
+
+extern "lang" fn str_len(s: str) -> usize;
+
+fn pat_byte(pat: str, i: i32) -> u8 {
+  return pat[i as usize];
+}
+
+fn escape_byte(e: u8) -> u8 {
+  if e == 110u8 { return 10u8; }
+  if e == 116u8 { return 9u8; }
+  if e == 114u8 { return 13u8; }
+  return e;
+}
+
+// Index just past the character class starting at `open` (`[`), or -1.
+fn class_end(pat: str, open: i32) -> i32 {
+  i32 pn = str_len(pat) as i32;
+  i32 i = open + 1;
+  while i < pn {
+    if pat[i as usize] == 92u8 {
+      i = i + 2;
+    } else if pat[i as usize] == 93u8 {
+      return i + 1;
+    } else {
+      i = i + 1;
+    }
+  }
+  return -1;
+}
+
+fn class_match(pat: str, open: i32, c: u8) -> bool {
+  i32 pn = str_len(pat) as i32;
+  i32 end = class_end(pat, open);
+  if end < 0 {
+    return false;
+  }
+  i32 i = open + 1;
+  bool neg = false;
+  if i < end - 1 && pat[i as usize] == 94u8 {
+    neg = true;
+    i = i + 1;
+  }
+  bool hit = false;
+  while i < end - 1 {
+    u8 a = pat[i as usize];
+    if a == 92u8 && i + 1 < end - 1 {
+      i = i + 1;
+      a = escape_byte(pat[i as usize]);
+    }
+    i = i + 1;
+    if i + 1 < end - 1 && pat[i as usize] == 45u8 {
+      i = i + 1;
+      u8 b = pat[i as usize];
+      if b == 92u8 && i + 1 < end - 1 {
+        i = i + 1;
+        b = escape_byte(pat[i as usize]);
+      }
+      i = i + 1;
+      if c >= a && c <= b {
+        hit = true;
+      }
+    } else if c == a {
+      hit = true;
+    }
+  }
+  if neg {
+    return !hit;
+  }
+  return hit;
+}
+
+// End offset of the atom starting at `p`, or -1 when malformed.
+fn atom_end(pat: str, p: i32) -> i32 {
+  i32 pn = str_len(pat) as i32;
+  if p >= pn {
+    return -1;
+  }
+  u8 c = pat[p as usize];
+  if c == 92u8 {
+    if p + 1 >= pn {
+      return -1;
+    }
+    return p + 2;
+  }
+  if c == 91u8 {
+    return class_end(pat, p);
+  }
+  return p + 1;
+}
+
+fn atom_matches(pat: str, p: i32, c: u8) -> bool {
+  i32 pn = str_len(pat) as i32;
+  if p >= pn {
+    return false;
+  }
+  u8 a = pat[p as usize];
+  if a == 92u8 {
+    if p + 1 >= pn {
+      return false;
+    }
+    return c == escape_byte(pat[(p + 1) as usize]);
+  }
+  if a == 91u8 {
+    return class_match(pat, p, c);
+  }
+  if a == 46u8 {
+    return true;
+  }
+  return c == a;
+}
+
+fn is_quant(c: u8) -> bool {
+  return c == 42u8 || c == 43u8 || c == 63u8;
+}
+
+fn match_from(pat: str, p: i32, txt: str, t: i32, whole: bool) -> bool {
+  i32 pn = str_len(pat) as i32;
+  i32 tn = str_len(txt) as i32;
+  if p >= pn {
+    if whole {
+      return t == tn;
+    }
+    return true;
+  }
+  u8 c = pat[p as usize];
+  if c == 94u8 {
+    if t != 0 {
+      return false;
+    }
+    return match_from(pat, p + 1, txt, t, whole);
+  }
+  if c == 36u8 {
+    if t != tn {
+      return false;
+    }
+    return match_from(pat, p + 1, txt, t, whole);
+  }
+  i32 ae = atom_end(pat, p);
+  if ae < 0 {
+    return false;
+  }
+  i32 after = ae;
+  u8 q = 0u8;
+  if ae < pn && is_quant(pat[ae as usize]) {
+    q = pat[ae as usize];
+    after = ae + 1;
+  }
+  if q == 42u8 {
+    i32 max = t;
+    while max < tn && atom_matches(pat, p, txt[max as usize]) {
+      max = max + 1;
+    }
+    i32 k = max;
+    while k >= t {
+      if match_from(pat, after, txt, k, whole) {
+        return true;
+      }
+      k = k - 1;
+    }
+    return false;
+  }
+  if q == 43u8 {
+    if t >= tn || !atom_matches(pat, p, txt[t as usize]) {
+      return false;
+    }
+    i32 max = t + 1;
+    while max < tn && atom_matches(pat, p, txt[max as usize]) {
+      max = max + 1;
+    }
+    i32 k = max;
+    while k > t {
+      if match_from(pat, after, txt, k, whole) {
+        return true;
+      }
+      k = k - 1;
+    }
+    return false;
+  }
+  if q == 63u8 {
+    if t < tn && atom_matches(pat, p, txt[t as usize]) {
+      if match_from(pat, after, txt, t + 1, whole) {
+        return true;
+      }
+    }
+    return match_from(pat, after, txt, t, whole);
+  }
+  if t >= tn || !atom_matches(pat, p, txt[t as usize]) {
+    return false;
+  }
+  return match_from(pat, ae, txt, t + 1, whole);
+}
+
+/// True when `pattern` matches anywhere in `text` (leading `^` restricts the
+/// match to the start).
+pub fn matches(pattern: str, text: str) -> bool {
+  i32 tn = str_len(text) as i32;
+  if str_len(pattern) > 0usize && pat_byte(pattern, 0) == 94u8 {
+    return match_from(pattern, 0, text, 0, false);
+  }
+  i32 t = 0;
+  while t <= tn {
+    if match_from(pattern, 0, text, t, false) {
+      return true;
+    }
+    t = t + 1;
+  }
+  return false;
+}
+
+/// True when `pattern` matches the entire `text` (anchors are still honored).
+pub fn full_match(pattern: str, text: str) -> bool {
+  return match_from(pattern, 0, text, 0, true);
+}

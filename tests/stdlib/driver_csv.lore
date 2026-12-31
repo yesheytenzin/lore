@@ -1,0 +1,23 @@
+import std::csv;
+
+fn main() -> i32 {
+  print_i32(csv::row_count("a,b\n1,2\n"));
+  print_nl();
+  print_i32(csv::row_count("a,b\n1,2"));
+  print_nl();
+  print_str(csv::row_at("a,b\r\n1,2\n", 1));
+  print_nl();
+  print_i32(csv::field_count("a,\"b,c\",d"));
+  print_nl();
+  print_str(csv::field_at("a,\"b,c\",d", 1));
+  print_nl();
+  print_str(csv::field_at("a,\"b\"\"c\",d", 1));
+  print_nl();
+  print_str(csv::row_field("x,y\n\"a,b\",c\n", 1, 0));
+  print_nl();
+  print_str(csv::format_row3("a", "b,c", "d\"e"));
+  print_nl();
+  print_str(csv::format_row2("plain", "q\"q"));
+  print_nl();
+  return 0;
+}

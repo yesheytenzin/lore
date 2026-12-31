@@ -1,0 +1,400 @@
+// Lang standard library: JSON tokenizer, validator and compact serializer
+// for the RFC 8259 subset: null, booleans, numbers, strings, arrays and
+// objects.
+//
+// The current frontend has no generic/dynamically allocated AST (no generic
+// enum payload construction or growable `Vec[str]`), so the parser exposes
+// structural validation plus a tokenizer-style scanner, while serialization
+// is provided as composable builders over already-encoded value strings.
+// Positions are `i32` offsets; `-1` signals malformed input.
+
+import std::format;
+import std::encoding;
+
+extern "lang" fn str_len(s: str) -> usize;
+extern "lang" fn str_concat(a: str, b: str) -> str;
+
+fn is_ws(c: u8) -> bool {
+  return c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8;
+}
+
+fn skip_ws(s: str, pos: i32) -> i32 {
+  i32 n = str_len(s) as i32;
+  i32 p = pos;
+  while p < n && is_ws(s[p as usize]) {
+    p = p + 1;
+  }
+  return p;
+}
+
+/// Scan a JSON string token starting at the opening quote `start`.
+/// Returns the offset just after the closing quote, or `-1` when malformed.
+pub fn scan_string(s: str, start: i32) -> i32 {
+  i32 n = str_len(s) as i32;
+  if start < 0 || start >= n || s[start as usize] != 34u8 {
+    return -1;
+  }
+  i32 i = start + 1;
+  while i < n {
+    u8 c = s[i as usize];
+    if c == 34u8 {
+      return i + 1;
+    }
+    if c < 32u8 {
+      return -1;
+    }
+    if c == 92u8 {
+      if i + 1 >= n {
+        return -1;
+      }
+      u8 e = s[(i + 1) as usize];
+      if e == 34u8 || e == 92u8 || e == 47u8 || e == 98u8 ||
+         e == 102u8 || e == 110u8 || e == 114u8 || e == 116u8 {
+        i = i + 2;
+      } else if e == 117u8 {
+        if i + 5 >= n {
+          return -1;
+        }
+        i32 k = 0;
+        while k < 4 {
+          u8 h = s[(i + 2 + k) as usize];
+          bool ok = (h >= 48u8 && h <= 57u8) || (h >= 65u8 && h <= 70u8) ||
+                    (h >= 97u8 && h <= 102u8);
+          if !ok {
+            return -1;
+          }
+          k = k + 1;
+        }
+        i = i + 6;
+      } else {
+        return -1;
+      }
+    } else {
+      i = i + 1;
+    }
+  }
+  return -1;
+}
+
+/// Scan a JSON number token starting at `start`; returns end offset or `-1`.
+pub fn scan_number(s: str, start: i32) -> i32 {
+  i32 n = str_len(s) as i32;
+  i32 i = start;
+  if i < n && s[i as usize] == 45u8 {
+    i = i + 1;
+  }
+  if i >= n {
+    return -1;
+  }
+  u8 c = s[i as usize];
+  if c == 48u8 {
+    i = i + 1;
+  } else if c >= 49u8 && c <= 57u8 {
+    i = i + 1;
+    while i < n && s[i as usize] >= 48u8 && s[i as usize] <= 57u8 {
+      i = i + 1;
+    }
+  } else {
+    return -1;
+  }
+  if i < n && s[i as usize] == 46u8 {
+    i = i + 1;
+    if i >= n || s[i as usize] < 48u8 || s[i as usize] > 57u8 {
+      return -1;
+    }
+    while i < n && s[i as usize] >= 48u8 && s[i as usize] <= 57u8 {
+      i = i + 1;
+    }
+  }
+  if i < n && (s[i as usize] == 101u8 || s[i as usize] == 69u8) {
+    i = i + 1;
+    if i < n && (s[i as usize] == 43u8 || s[i as usize] == 45u8) {
+      i = i + 1;
+    }
+    if i >= n || s[i as usize] < 48u8 || s[i as usize] > 57u8 {
+      return -1;
+    }
+    while i < n && s[i as usize] >= 48u8 && s[i as usize] <= 57u8 {
+      i = i + 1;
+    }
+  }
+  return i;
+}
+
+fn match_word(s: str, start: i32, word: str) -> i32 {
+  i32 n = str_len(s) as i32;
+  i32 w = str_len(word) as i32;
+  if start < 0 || start + w > n {
+    return -1;
+  }
+  i32 i = 0;
+  while i < w {
+    if s[(start + i) as usize] != word[i as usize] {
+      return -1;
+    }
+    i = i + 1;
+  }
+  return start + w;
+}
+
+fn parse_array(s: str, start: i32) -> i32 {
+  i32 n = str_len(s) as i32;
+  i32 p = skip_ws(s, start + 1);
+  if p >= n {
+    return -1;
+  }
+  if s[p as usize] == 93u8 {
+    return p + 1;
+  }
+  while true {
+    p = parse_value(s, p);
+    if p < 0 {
+      return -1;
+    }
+    p = skip_ws(s, p);
+    if p >= n {
+      return -1;
+    }
+    if s[p as usize] == 44u8 {
+      p = skip_ws(s, p + 1);
+      continue;
+    }
+    if s[p as usize] == 93u8 {
+      return p + 1;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+fn parse_object(s: str, start: i32) -> i32 {
+  i32 n = str_len(s) as i32;
+  i32 p = skip_ws(s, start + 1);
+  if p >= n {
+    return -1;
+  }
+  if s[p as usize] == 125u8 {
+    return p + 1;
+  }
+  while true {
+    p = skip_ws(s, p);
+    if p >= n || s[p as usize] != 34u8 {
+      return -1;
+    }
+    p = scan_string(s, p);
+    if p < 0 {
+      return -1;
+    }
+    p = skip_ws(s, p);
+    if p >= n || s[p as usize] != 58u8 {
+      return -1;
+    }
+    p = parse_value(s, p + 1);
+    if p < 0 {
+      return -1;
+    }
+    p = skip_ws(s, p);
+    if p >= n {
+      return -1;
+    }
+    if s[p as usize] == 44u8 {
+      p = p + 1;
+      continue;
+    }
+    if s[p as usize] == 125u8 {
+      return p + 1;
+    }
+    return -1;
+  }
+  return -1;
+}
+
+/// Parse one JSON value starting at `start` (leading whitespace allowed).
+/// Returns the offset just past the value, or `-1` on syntax error.
+pub fn parse_value(s: str, start: i32) -> i32 {
+  i32 n = str_len(s) as i32;
+  i32 p = skip_ws(s, start);
+  if p < 0 || p >= n {
+    return -1;
+  }
+  u8 c = s[p as usize];
+  if c == 34u8 {
+    return scan_string(s, p);
+  }
+  if c == 123u8 {
+    return parse_object(s, p);
+  }
+  if c == 91u8 {
+    return parse_array(s, p);
+  }
+  if c == 116u8 {
+    return match_word(s, p, "true");
+  }
+  if c == 102u8 {
+    return match_word(s, p, "false");
+  }
+  if c == 110u8 {
+    return match_word(s, p, "null");
+  }
+  if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+    return scan_number(s, p);
+  }
+  return -1;
+}
+
+/// True when `s` is exactly one well-formed JSON value (surrounding
+/// whitespace allowed; no trailing content).
+pub fn validate(s: str) -> bool {
+  i32 end = parse_value(s, 0);
+  if end < 0 {
+    return false;
+  }
+  i32 n = str_len(s) as i32;
+  return skip_ws(s, end) == n;
+}
+
+/// Escape `s` for inclusion inside JSON quotes (no surrounding quotes).
+pub fn escape_string(s: str) -> str {
+  str out = "";
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    u8 c = s[i];
+    if c == 34u8 {
+      out = str_concat(out, "\\\"");
+    } else if c == 92u8 {
+      out = str_concat(out, "\\\\");
+    } else if c == 10u8 {
+      out = str_concat(out, "\\n");
+    } else if c == 13u8 {
+      out = str_concat(out, "\\r");
+    } else if c == 9u8 {
+      out = str_concat(out, "\\t");
+    } else if c == 8u8 {
+      out = str_concat(out, "\\b");
+    } else if c == 12u8 {
+      out = str_concat(out, "\\f");
+    } else if c < 32u8 {
+      out = format::concat3(out, "\\u00", format::hex_byte(c));
+    } else {
+      out = str_concat(out, encoding::byte_to_str(c));
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Quote and escape `s` as a JSON string value.
+pub fn quote(s: str) -> str {
+  return format::concat3("\"", escape_string(s), "\"");
+}
+
+/// JSON string literal for `s` (alias of `quote`).
+pub fn string(s: str) -> str {
+  return quote(s);
+}
+
+/// JSON number literal for an `i64`.
+pub fn number_i64(x: i64) -> str {
+  return format::i64_to_str(x);
+}
+
+/// JSON number literal for an `i32`.
+pub fn number_i32(x: i32) -> str {
+  return format::i32_to_str(x);
+}
+
+/// JSON number literal for a `u64`.
+pub fn number_u64(x: u64) -> str {
+  return format::u64_to_str(x);
+}
+
+/// `"true"` / `"false"`.
+pub fn boolean(b: bool) -> str {
+  return format::bool_to_str(b);
+}
+
+/// `"null"`.
+pub fn null() -> str {
+  return "null";
+}
+
+/// Empty JSON array literal `"[]"`.
+pub fn array_empty() -> str {
+  return "[]";
+}
+
+/// JSON array from one already-encoded value string.
+pub fn array1(a: str) -> str {
+  return format::concat3("[", a, "]");
+}
+
+/// JSON array from two already-encoded value strings.
+pub fn array2(a: str, b: str) -> str {
+  str out = format::concat3("[", a, ",");
+  out = str_concat(out, b);
+  return str_concat(out, "]");
+}
+
+/// JSON array from three already-encoded value strings.
+pub fn array3(a: str, b: str, c: str) -> str {
+  str out = format::concat3("[", a, ",");
+  out = format::concat3(out, b, ",");
+  out = str_concat(out, c);
+  return str_concat(out, "]");
+}
+
+/// Empty JSON object literal `"{}"`.
+pub fn object_empty() -> str {
+  return "{}";
+}
+
+/// JSON object from one key/value pair; `value` must be encoded JSON.
+pub fn object1(key: str, value: str) -> str {
+  str out = format::concat3("{", quote(key), ":");
+  out = str_concat(out, value);
+  return str_concat(out, "}");
+}
+
+/// JSON object from two key/value pairs; values must be encoded JSON.
+pub fn object2(k1: str, v1: str, k2: str, v2: str) -> str {
+  str out = format::concat3("{", quote(k1), ":");
+  out = str_concat(out, v1);
+  out = format::concat3(out, ",", quote(k2));
+  out = format::concat3(out, ":", v2);
+  return str_concat(out, "}");
+}
+
+/// Remove insignificant whitespace from valid JSON. Returns `""` when the
+/// input is not valid JSON. Whitespace inside strings is preserved, and
+/// escapes are copied verbatim.
+pub fn compact(s: str) -> str {
+  if !validate(s) {
+    return "";
+  }
+  str out = "";
+  usize n = str_len(s);
+  usize i = 0;
+  bool in_str = false;
+  bool esc = false;
+  while i < n {
+    u8 c = s[i];
+    if in_str {
+      out = str_concat(out, encoding::byte_to_str(c));
+      if esc {
+        esc = false;
+      } else if c == 92u8 {
+        esc = true;
+      } else if c == 34u8 {
+        in_str = false;
+      }
+    } else if c == 34u8 {
+      in_str = true;
+      out = str_concat(out, "\"");
+    } else if !is_ws(c) {
+      out = str_concat(out, encoding::byte_to_str(c));
+    }
+    i = i + 1;
+  }
+  return out;
+}

@@ -1,0 +1,27 @@
+import std::json;
+
+fn main() -> i32 {
+  print_bool(json::validate("{\"a\": [1, -2.5e+3, true, false, null, \"x\\n\\u0041\"]}"));
+  print_nl();
+  print_bool(json::validate("{\"a\": [1,]}"));
+  print_nl();
+  print_bool(json::validate("01"));
+  print_nl();
+  print_bool(json::validate("  [1, 2]  "));
+  print_nl();
+  print_bool(json::validate("[1] x"));
+  print_nl();
+  print_i32(json::scan_number("-12.5e2", 0));
+  print_nl();
+  print_str(json::compact("{ \"a\" : [ 1 , 2 ] , \"b\" : \"x y\" }"));
+  print_nl();
+  print_str(json::quote("a\"b\\c\n"));
+  print_nl();
+  print_str(json::object2("name", json::quote("a\"b\n"),
+                          "n", json::number_i32(-7)));
+  print_nl();
+  print_str(json::array3(json::boolean(true), json::null(),
+                         json::number_i64(123i64)));
+  print_nl();
+  return 0;
+}

@@ -1,10 +1,10 @@
-// Lang standard library: byte-oriented encodings (hex).
+// Lang standard library: byte-oriented encodings.
 //
-// Lang strings are immutable byte strings without a `u8` -> `str` primitive,
-// so encoders build output by concatenating one-character string literals
-// produced by `format` helpers. Decoders expose validated byte values as
-// integers (`hex_value`) because constructing arbitrary byte strings is not
-// yet possible; `base64` and binary decoders are tracked in docs/stdlib.md.
+// Lang strings are immutable byte strings. There is no `u8` -> `str`
+// builtin, so `byte_to_str` maps every byte value (including NUL and
+// non-UTF-8 bytes) to a one-byte string literal. That makes hex, Base64 and
+// percent decoders able to return real byte strings; callers that need to
+// validate input first can use the `*_is_valid` predicates.
 
 import std::format;
 
@@ -53,4 +53,495 @@ pub fn is_hex_string(s: str) -> bool {
     i = i + 1;
   }
   return true;
+}
+
+/// One-byte string containing raw byte `b` (0..=255, including NUL).
+pub fn byte_to_str(b: u8) -> str {
+  if b == 0u8 { return "\x00"; }
+  if b == 1u8 { return "\x01"; }
+  if b == 2u8 { return "\x02"; }
+  if b == 3u8 { return "\x03"; }
+  if b == 4u8 { return "\x04"; }
+  if b == 5u8 { return "\x05"; }
+  if b == 6u8 { return "\x06"; }
+  if b == 7u8 { return "\x07"; }
+  if b == 8u8 { return "\x08"; }
+  if b == 9u8 { return "\x09"; }
+  if b == 10u8 { return "\x0a"; }
+  if b == 11u8 { return "\x0b"; }
+  if b == 12u8 { return "\x0c"; }
+  if b == 13u8 { return "\x0d"; }
+  if b == 14u8 { return "\x0e"; }
+  if b == 15u8 { return "\x0f"; }
+  if b == 16u8 { return "\x10"; }
+  if b == 17u8 { return "\x11"; }
+  if b == 18u8 { return "\x12"; }
+  if b == 19u8 { return "\x13"; }
+  if b == 20u8 { return "\x14"; }
+  if b == 21u8 { return "\x15"; }
+  if b == 22u8 { return "\x16"; }
+  if b == 23u8 { return "\x17"; }
+  if b == 24u8 { return "\x18"; }
+  if b == 25u8 { return "\x19"; }
+  if b == 26u8 { return "\x1a"; }
+  if b == 27u8 { return "\x1b"; }
+  if b == 28u8 { return "\x1c"; }
+  if b == 29u8 { return "\x1d"; }
+  if b == 30u8 { return "\x1e"; }
+  if b == 31u8 { return "\x1f"; }
+  if b == 32u8 { return "\x20"; }
+  if b == 33u8 { return "\x21"; }
+  if b == 34u8 { return "\x22"; }
+  if b == 35u8 { return "\x23"; }
+  if b == 36u8 { return "\x24"; }
+  if b == 37u8 { return "\x25"; }
+  if b == 38u8 { return "\x26"; }
+  if b == 39u8 { return "\x27"; }
+  if b == 40u8 { return "\x28"; }
+  if b == 41u8 { return "\x29"; }
+  if b == 42u8 { return "\x2a"; }
+  if b == 43u8 { return "\x2b"; }
+  if b == 44u8 { return "\x2c"; }
+  if b == 45u8 { return "\x2d"; }
+  if b == 46u8 { return "\x2e"; }
+  if b == 47u8 { return "\x2f"; }
+  if b == 48u8 { return "\x30"; }
+  if b == 49u8 { return "\x31"; }
+  if b == 50u8 { return "\x32"; }
+  if b == 51u8 { return "\x33"; }
+  if b == 52u8 { return "\x34"; }
+  if b == 53u8 { return "\x35"; }
+  if b == 54u8 { return "\x36"; }
+  if b == 55u8 { return "\x37"; }
+  if b == 56u8 { return "\x38"; }
+  if b == 57u8 { return "\x39"; }
+  if b == 58u8 { return "\x3a"; }
+  if b == 59u8 { return "\x3b"; }
+  if b == 60u8 { return "\x3c"; }
+  if b == 61u8 { return "\x3d"; }
+  if b == 62u8 { return "\x3e"; }
+  if b == 63u8 { return "\x3f"; }
+  if b == 64u8 { return "\x40"; }
+  if b == 65u8 { return "\x41"; }
+  if b == 66u8 { return "\x42"; }
+  if b == 67u8 { return "\x43"; }
+  if b == 68u8 { return "\x44"; }
+  if b == 69u8 { return "\x45"; }
+  if b == 70u8 { return "\x46"; }
+  if b == 71u8 { return "\x47"; }
+  if b == 72u8 { return "\x48"; }
+  if b == 73u8 { return "\x49"; }
+  if b == 74u8 { return "\x4a"; }
+  if b == 75u8 { return "\x4b"; }
+  if b == 76u8 { return "\x4c"; }
+  if b == 77u8 { return "\x4d"; }
+  if b == 78u8 { return "\x4e"; }
+  if b == 79u8 { return "\x4f"; }
+  if b == 80u8 { return "\x50"; }
+  if b == 81u8 { return "\x51"; }
+  if b == 82u8 { return "\x52"; }
+  if b == 83u8 { return "\x53"; }
+  if b == 84u8 { return "\x54"; }
+  if b == 85u8 { return "\x55"; }
+  if b == 86u8 { return "\x56"; }
+  if b == 87u8 { return "\x57"; }
+  if b == 88u8 { return "\x58"; }
+  if b == 89u8 { return "\x59"; }
+  if b == 90u8 { return "\x5a"; }
+  if b == 91u8 { return "\x5b"; }
+  if b == 92u8 { return "\x5c"; }
+  if b == 93u8 { return "\x5d"; }
+  if b == 94u8 { return "\x5e"; }
+  if b == 95u8 { return "\x5f"; }
+  if b == 96u8 { return "\x60"; }
+  if b == 97u8 { return "\x61"; }
+  if b == 98u8 { return "\x62"; }
+  if b == 99u8 { return "\x63"; }
+  if b == 100u8 { return "\x64"; }
+  if b == 101u8 { return "\x65"; }
+  if b == 102u8 { return "\x66"; }
+  if b == 103u8 { return "\x67"; }
+  if b == 104u8 { return "\x68"; }
+  if b == 105u8 { return "\x69"; }
+  if b == 106u8 { return "\x6a"; }
+  if b == 107u8 { return "\x6b"; }
+  if b == 108u8 { return "\x6c"; }
+  if b == 109u8 { return "\x6d"; }
+  if b == 110u8 { return "\x6e"; }
+  if b == 111u8 { return "\x6f"; }
+  if b == 112u8 { return "\x70"; }
+  if b == 113u8 { return "\x71"; }
+  if b == 114u8 { return "\x72"; }
+  if b == 115u8 { return "\x73"; }
+  if b == 116u8 { return "\x74"; }
+  if b == 117u8 { return "\x75"; }
+  if b == 118u8 { return "\x76"; }
+  if b == 119u8 { return "\x77"; }
+  if b == 120u8 { return "\x78"; }
+  if b == 121u8 { return "\x79"; }
+  if b == 122u8 { return "\x7a"; }
+  if b == 123u8 { return "\x7b"; }
+  if b == 124u8 { return "\x7c"; }
+  if b == 125u8 { return "\x7d"; }
+  if b == 126u8 { return "\x7e"; }
+  if b == 127u8 { return "\x7f"; }
+  if b == 128u8 { return "\x80"; }
+  if b == 129u8 { return "\x81"; }
+  if b == 130u8 { return "\x82"; }
+  if b == 131u8 { return "\x83"; }
+  if b == 132u8 { return "\x84"; }
+  if b == 133u8 { return "\x85"; }
+  if b == 134u8 { return "\x86"; }
+  if b == 135u8 { return "\x87"; }
+  if b == 136u8 { return "\x88"; }
+  if b == 137u8 { return "\x89"; }
+  if b == 138u8 { return "\x8a"; }
+  if b == 139u8 { return "\x8b"; }
+  if b == 140u8 { return "\x8c"; }
+  if b == 141u8 { return "\x8d"; }
+  if b == 142u8 { return "\x8e"; }
+  if b == 143u8 { return "\x8f"; }
+  if b == 144u8 { return "\x90"; }
+  if b == 145u8 { return "\x91"; }
+  if b == 146u8 { return "\x92"; }
+  if b == 147u8 { return "\x93"; }
+  if b == 148u8 { return "\x94"; }
+  if b == 149u8 { return "\x95"; }
+  if b == 150u8 { return "\x96"; }
+  if b == 151u8 { return "\x97"; }
+  if b == 152u8 { return "\x98"; }
+  if b == 153u8 { return "\x99"; }
+  if b == 154u8 { return "\x9a"; }
+  if b == 155u8 { return "\x9b"; }
+  if b == 156u8 { return "\x9c"; }
+  if b == 157u8 { return "\x9d"; }
+  if b == 158u8 { return "\x9e"; }
+  if b == 159u8 { return "\x9f"; }
+  if b == 160u8 { return "\xa0"; }
+  if b == 161u8 { return "\xa1"; }
+  if b == 162u8 { return "\xa2"; }
+  if b == 163u8 { return "\xa3"; }
+  if b == 164u8 { return "\xa4"; }
+  if b == 165u8 { return "\xa5"; }
+  if b == 166u8 { return "\xa6"; }
+  if b == 167u8 { return "\xa7"; }
+  if b == 168u8 { return "\xa8"; }
+  if b == 169u8 { return "\xa9"; }
+  if b == 170u8 { return "\xaa"; }
+  if b == 171u8 { return "\xab"; }
+  if b == 172u8 { return "\xac"; }
+  if b == 173u8 { return "\xad"; }
+  if b == 174u8 { return "\xae"; }
+  if b == 175u8 { return "\xaf"; }
+  if b == 176u8 { return "\xb0"; }
+  if b == 177u8 { return "\xb1"; }
+  if b == 178u8 { return "\xb2"; }
+  if b == 179u8 { return "\xb3"; }
+  if b == 180u8 { return "\xb4"; }
+  if b == 181u8 { return "\xb5"; }
+  if b == 182u8 { return "\xb6"; }
+  if b == 183u8 { return "\xb7"; }
+  if b == 184u8 { return "\xb8"; }
+  if b == 185u8 { return "\xb9"; }
+  if b == 186u8 { return "\xba"; }
+  if b == 187u8 { return "\xbb"; }
+  if b == 188u8 { return "\xbc"; }
+  if b == 189u8 { return "\xbd"; }
+  if b == 190u8 { return "\xbe"; }
+  if b == 191u8 { return "\xbf"; }
+  if b == 192u8 { return "\xc0"; }
+  if b == 193u8 { return "\xc1"; }
+  if b == 194u8 { return "\xc2"; }
+  if b == 195u8 { return "\xc3"; }
+  if b == 196u8 { return "\xc4"; }
+  if b == 197u8 { return "\xc5"; }
+  if b == 198u8 { return "\xc6"; }
+  if b == 199u8 { return "\xc7"; }
+  if b == 200u8 { return "\xc8"; }
+  if b == 201u8 { return "\xc9"; }
+  if b == 202u8 { return "\xca"; }
+  if b == 203u8 { return "\xcb"; }
+  if b == 204u8 { return "\xcc"; }
+  if b == 205u8 { return "\xcd"; }
+  if b == 206u8 { return "\xce"; }
+  if b == 207u8 { return "\xcf"; }
+  if b == 208u8 { return "\xd0"; }
+  if b == 209u8 { return "\xd1"; }
+  if b == 210u8 { return "\xd2"; }
+  if b == 211u8 { return "\xd3"; }
+  if b == 212u8 { return "\xd4"; }
+  if b == 213u8 { return "\xd5"; }
+  if b == 214u8 { return "\xd6"; }
+  if b == 215u8 { return "\xd7"; }
+  if b == 216u8 { return "\xd8"; }
+  if b == 217u8 { return "\xd9"; }
+  if b == 218u8 { return "\xda"; }
+  if b == 219u8 { return "\xdb"; }
+  if b == 220u8 { return "\xdc"; }
+  if b == 221u8 { return "\xdd"; }
+  if b == 222u8 { return "\xde"; }
+  if b == 223u8 { return "\xdf"; }
+  if b == 224u8 { return "\xe0"; }
+  if b == 225u8 { return "\xe1"; }
+  if b == 226u8 { return "\xe2"; }
+  if b == 227u8 { return "\xe3"; }
+  if b == 228u8 { return "\xe4"; }
+  if b == 229u8 { return "\xe5"; }
+  if b == 230u8 { return "\xe6"; }
+  if b == 231u8 { return "\xe7"; }
+  if b == 232u8 { return "\xe8"; }
+  if b == 233u8 { return "\xe9"; }
+  if b == 234u8 { return "\xea"; }
+  if b == 235u8 { return "\xeb"; }
+  if b == 236u8 { return "\xec"; }
+  if b == 237u8 { return "\xed"; }
+  if b == 238u8 { return "\xee"; }
+  if b == 239u8 { return "\xef"; }
+  if b == 240u8 { return "\xf0"; }
+  if b == 241u8 { return "\xf1"; }
+  if b == 242u8 { return "\xf2"; }
+  if b == 243u8 { return "\xf3"; }
+  if b == 244u8 { return "\xf4"; }
+  if b == 245u8 { return "\xf5"; }
+  if b == 246u8 { return "\xf6"; }
+  if b == 247u8 { return "\xf7"; }
+  if b == 248u8 { return "\xf8"; }
+  if b == 249u8 { return "\xf9"; }
+  if b == 250u8 { return "\xfa"; }
+  if b == 251u8 { return "\xfb"; }
+  if b == 252u8 { return "\xfc"; }
+  if b == 253u8 { return "\xfd"; }
+  if b == 254u8 { return "\xfe"; }
+  if b == 255u8 { return "\xff"; }
+  return "\x00";
+}
+
+// ---- lowercase hex decoding --------------------------------------------
+
+/// Decode an even-length ASCII hex string into raw bytes. Returns `""` when
+/// `s` is not a valid hex string (use `is_hex_string` before decoding when an
+/// empty result is ambiguous).
+pub fn hex_decode(s: str) -> str {
+  if !is_hex_string(s) {
+    return "";
+  }
+  str out = "";
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    i32 v = hex_pair_value(s[i], s[i + 1usize]);
+    out = str_concat(out, byte_to_str(v as u8));
+    i = i + 2usize;
+  }
+  return out;
+}
+
+// ---- Base64 (RFC 4648, standard alphabet with `=` padding) -------------
+
+fn base64_value(c: u8) -> i32 {
+  if c >= 65u8 && c <= 90u8 { return (c as i32) - 65; }
+  if c >= 97u8 && c <= 122u8 { return (c as i32) - 97 + 26; }
+  if c >= 48u8 && c <= 57u8 { return (c as i32) - 48 + 52; }
+  if c == 43u8 { return 62; }
+  if c == 47u8 { return 63; }
+  return -1;
+}
+
+fn base64_digit(v: u32) -> u8 {
+  str alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  return alpha[v as usize];
+}
+
+/// True when `s` is well-formed padded Base64 (empty string is valid).
+pub fn base64_is_valid(s: str) -> bool {
+  usize n = str_len(s);
+  if n % 4usize != 0usize {
+    return false;
+  }
+  usize pad = 0usize;
+  if n >= 1usize && s[n - 1usize] == 61u8 { pad = pad + 1usize; }
+  if n >= 2usize && s[n - 2usize] == 61u8 { pad = pad + 1usize; }
+  if pad > 2usize {
+    return false;
+  }
+  usize i = 0;
+  while i < n - pad {
+    if base64_value(s[i]) < 0 {
+      return false;
+    }
+    i = i + 1;
+  }
+  while i < n {
+    if s[i] != 61u8 {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+/// Base64-encode the raw bytes of `s` with standard alphabet and padding.
+pub fn base64_encode(s: str) -> str {
+  usize n = str_len(s);
+  str out = "";
+  usize i = 0;
+  while i + 3usize <= n {
+    u32 b0 = s[i] as u32;
+    u32 b1 = s[i + 1usize] as u32;
+    u32 b2 = s[i + 2usize] as u32;
+    u32 v0 = b0 >> 2u32;
+    u32 v1 = ((b0 & 3u32) << 4u32) | (b1 >> 4u32);
+    u32 v2 = ((b1 & 15u32) << 2u32) | (b2 >> 6u32);
+    u32 v3 = b2 & 63u32;
+    out = format::concat3(out,
+                          byte_to_str(base64_digit(v0)),
+                          byte_to_str(base64_digit(v1)));
+    out = format::concat3(out,
+                          byte_to_str(base64_digit(v2)),
+                          byte_to_str(base64_digit(v3)));
+    i = i + 3usize;
+  }
+  usize rem = n - i;
+  if rem == 1usize {
+    u32 b0 = s[i] as u32;
+    u32 v0 = b0 >> 2u32;
+    u32 v1 = (b0 & 3u32) << 4u32;
+    out = format::concat3(out,
+                          byte_to_str(base64_digit(v0)),
+                          byte_to_str(base64_digit(v1)));
+    out = str_concat(out, "==");
+  } else if rem == 2usize {
+    u32 b0 = s[i] as u32;
+    u32 b1 = s[i + 1usize] as u32;
+    u32 v0 = b0 >> 2u32;
+    u32 v1 = ((b0 & 3u32) << 4u32) | (b1 >> 4u32);
+    u32 v2 = (b1 & 15u32) << 2u32;
+    out = format::concat3(out,
+                          byte_to_str(base64_digit(v0)),
+                          byte_to_str(base64_digit(v1)));
+    out = format::concat3(out,
+                          byte_to_str(base64_digit(v2)),
+                          "=");
+  }
+  return out;
+}
+
+/// Decode padded Base64 into raw bytes. Returns `""` for invalid input; use
+/// `base64_is_valid` to distinguish invalid input from an empty decoded value.
+pub fn base64_decode(s: str) -> str {
+  if !base64_is_valid(s) {
+    return "";
+  }
+  usize n = str_len(s);
+  usize pad = 0usize;
+  if n >= 1usize && s[n - 1usize] == 61u8 { pad = pad + 1usize; }
+  if n >= 2usize && s[n - 2usize] == 61u8 { pad = pad + 1usize; }
+  str out = "";
+  usize i = 0;
+  while i + 4usize <= n {
+    u32 v0 = base64_value(s[i]) as u32;
+    u32 v1 = base64_value(s[i + 1usize]) as u32;
+    bool last = i + 4usize == n;
+    if last && pad == 2usize {
+      u8 b0 = ((v0 << 2u32) | (v1 >> 4u32)) as u8;
+      out = str_concat(out, byte_to_str(b0));
+    } else if last && pad == 1usize {
+      u32 v2 = base64_value(s[i + 2usize]) as u32;
+      u8 b0 = ((v0 << 2u32) | (v1 >> 4u32)) as u8;
+      u8 b1 = (((v1 & 15u32) << 4u32) | (v2 >> 2u32)) as u8;
+      out = str_concat(out, byte_to_str(b0));
+      out = str_concat(out, byte_to_str(b1));
+    } else {
+      u32 v2 = base64_value(s[i + 2usize]) as u32;
+      u32 v3 = base64_value(s[i + 3usize]) as u32;
+      u8 b0 = ((v0 << 2u32) | (v1 >> 4u32)) as u8;
+      u8 b1 = (((v1 & 15u32) << 4u32) | (v2 >> 2u32)) as u8;
+      u8 b2 = (((v2 & 3u32) << 6u32) | v3) as u8;
+      out = format::concat3(out, byte_to_str(b0), byte_to_str(b1));
+      out = str_concat(out, byte_to_str(b2));
+    }
+    i = i + 4usize;
+  }
+  return out;
+}
+
+// ---- URL / percent encoding --------------------------------------------
+
+fn is_url_unreserved(c: u8) -> bool {
+  return (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+         (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 ||
+         c == 46u8 || c == 126u8;
+}
+
+fn upper_hex_byte(b: u8) -> str {
+  str digits = "0123456789ABCDEF";
+  u32 wide = b as u32;
+  return format::concat3(byte_to_str(digits[(wide / 16u32) as usize]),
+                         byte_to_str(digits[(wide % 16u32) as usize]),
+                         "");
+}
+
+/// Percent-encode bytes outside the RFC 3986 unreserved set
+/// (`A-Z a-z 0-9 - _ . ~`) using uppercase hex escapes.
+pub fn url_encode(s: str) -> str {
+  str out = "";
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    u8 c = s[i];
+    if is_url_unreserved(c) {
+      out = str_concat(out, byte_to_str(c));
+    } else {
+      out = format::concat3(out, "%", upper_hex_byte(c));
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+/// True when `s` is valid percent-encoding (`%` followed by two hex digits;
+/// all other bytes pass through). `+` is treated literally by `url_decode`.
+pub fn url_is_valid(s: str) -> bool {
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    if s[i] == 37u8 {
+      if i + 2usize >= n {
+        return false;
+      }
+      if hex_value(s[i + 1usize]) < 0 || hex_value(s[i + 2usize]) < 0 {
+        return false;
+      }
+      i = i + 3usize;
+    } else {
+      i = i + 1;
+    }
+  }
+  return true;
+}
+
+/// Decode percent escapes into raw bytes. `+` is decoded as a space (form
+/// encoding); use `url_is_valid` first when invalid input must be rejected.
+pub fn url_decode(s: str) -> str {
+  if !url_is_valid(s) {
+    return "";
+  }
+  str out = "";
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    u8 c = s[i];
+    if c == 37u8 {
+      i32 v = hex_pair_value(s[i + 1usize], s[i + 2usize]);
+      out = str_concat(out, byte_to_str(v as u8));
+      i = i + 3usize;
+    } else if c == 43u8 {
+      out = str_concat(out, " ");
+      i = i + 1;
+    } else {
+      out = str_concat(out, byte_to_str(c));
+      i = i + 1;
+    }
+  }
+  return out;
 }

@@ -38,8 +38,12 @@ and `lang build` load and link the full program.
 | text | `stdlib/text.lore` | length/concat, byte access, prefix/suffix/contains/search/count, repeat, ASCII predicates |
 | collections | `stdlib/collections.lore` | fixed-capacity `i32[4]`, `i32[8]`, `i64[4]` helpers plus monomorphic `VecI32`/`MapI32`/`SetI32` (capacity 16) and their functional update APIs |
 | format | `stdlib/format.lore` | integer/unsigned/bool decimal formatting, zero-padded hex, `hex_byte`, left padding, 3-way concat |
-| hash | `stdlib/hash.lore` | FNV-1a 32/64, DJB2, CRC-32, Adler-32, `mix_u64`, explicit wrapping (`add/sub/mul_wrap_u64`) |
-| encoding | `stdlib/encoding.lore` | lowercase hex encoding, hex digit/pair decoding, hex string validation |
+| hash | `stdlib/hash.lore` | FNV-1a 32/64, DJB2, CRC-32, Adler-32, `mix_u64`, explicit wrapping (`add/sub/mul_wrap_u64`, `add_wrap_u32_wide`) |
+| encoding | `stdlib/encoding.lore` | raw `byte_to_str`, hex/Base64/percent encoding and decoding, validation predicates |
+| crypto | `stdlib/crypto.lore` | pure-Lang SHA-256 and HMAC-SHA256 (raw and lowercase hex) |
+| json | `stdlib/json.lore` | JSON tokenizer/scanner, validator, string escaping, compact serializer, value builders |
+| csv | `stdlib/csv.lore` | CSV record/field counting and access, quoting/unquoting, row formatters |
+| regex | `stdlib/regex.lore` | byte-oriented regex subset matcher (literals, `.`, anchors, classes, `*`/`+`/`?`) |
 | io | `stdlib/io.lore` | stdout/stderr wrappers over the VM/native print builtins |
 | testing | `stdlib/testing.lore` | assertion helpers over the `assert` builtin |
 | sync | `stdlib/sync.lore` | ordering constants, `chan`/`mutex`/`rwlock`/`atomic` monomorphic wrappers |
@@ -216,18 +220,90 @@ intermediates that always fit in `u64`:
 - `mix_u64(x)` -> splitmix64 finalizer mix for hash-table bucketing
 
 These are non-cryptographic hashes for tables, checksums and fingerprinting.
-Cryptographic digests (SHA-256, BLAKE3) are not implemented yet.
+Cryptographic digests live in `stdlib/crypto.lore`; BLAKE3 is not implemented.
 
 ## `stdlib/encoding.lore`
 
-- `hex_encode(s) -> str` (lowercase, two digits per byte)
+- `byte_to_str(b) -> str`: one-byte string for any raw byte `0..=255`
+  (including NUL/non-UTF-8 bytes) via `\xNN` literals
+- `hex_encode(s) -> str` (lowercase, two digits per byte), `hex_decode(s) -> str`
+  (raw bytes; `""` on invalid input)
 - `hex_value(c) -> i32` (0..15 for `0-9`/`a-f`/`A-F`, `-1` otherwise)
 - `is_hex_digit(c)`, `hex_pair_value(hi, lo)` (0..255 or `-1`),
   `is_hex_string(s)` (even length, all hex digits)
+- `base64_encode(s)`, `base64_decode(s)` (RFC 4648 standard alphabet with `=`
+  padding; `""` on invalid input), `base64_is_valid(s)`
+- `url_encode(s)`, `url_decode(s)` (percent-encoding over the RFC 3986
+  unreserved set; `+` decodes to space), `url_is_valid(s)`
 
-Hex decoding returns validated numeric byte values because the language has
-no primitive to construct arbitrary byte strings from integers. Base64, URL
-encoding and binary decoders are still planned.
+`hex_decode`, `base64_decode` and `url_decode` return raw byte strings now that
+`byte_to_str` exists; use the `*_is_valid` predicates when an empty decoded
+value is ambiguous with invalid input. There is no streaming/binary-buffer API
+yet.
+
+## `stdlib/crypto.lore`
+
+Pure-Lang SHA-256 and HMAC-SHA256 over the raw bytes of strings, using the
+wrapping helper `hash::add_wrap_u32_wide` so no operation can trap `R0002`:
+
+- `sha256_raw(s) -> str` (32 raw digest bytes)
+- `sha256_hex(s) -> str` (64 lowercase hex digits)
+- `hmac_sha256_raw(key, msg) -> str` (32 raw bytes; keys longer than the
+  64-byte block size are hashed first)
+- `hmac_sha256_hex(key, msg) -> str`
+
+Vectors for the empty message, `"abc"`, the 56-byte NIST message, and HMAC
+(RFC 4231-style key/message and an 80-byte key) are checked in
+`tests/stdlib/driver_crypto.lore` against Python `hashlib`/`hmac`. The code is
+pure Lang and works identically on VM and native backends; it is not
+constant-time and BLAKE3 is not implemented.
+
+## `stdlib/json.lore`
+
+Subset: `null`, booleans, numbers (leading-zero and exponent checks), strings
+with `\" \\ \/ \b \f \n \r \t \uXXXX` escapes, arrays and objects.
+
+- Tokenizer/scanner: `scan_string(s, start) -> i32`, `scan_number(s, start) ->
+  i32` (end offset or `-1`), `parse_value(s, start) -> i32`
+- Validation: `validate(s) -> bool` (exactly one value, optional surrounding
+  whitespace, no trailing content)
+- Serializer: `escape_string`, `quote`/`string`, `number_i64`/`number_i32`/
+  `number_u64`, `boolean`, `null`, `array_empty`/`array1`/`array2`/`array3`,
+  `object_empty`/`object1`/`object2`, and `compact(s)` (validates, then
+  removes insignificant whitespace while preserving string contents)
+- Value builders accept already-encoded JSON strings
+
+There is no generic/dynamically allocated JSON AST or pretty-printer yet, and
+`\uXXXX` surrogate pairs are validated lexically but not decoded/re-encoded
+(surrogate escapes pass through verbatim). Serialization of arbitrary
+descending structures is left to caller composition of the builders.
+
+## `stdlib/csv.lore`
+
+RFC 4180 subset for single-line records:
+
+- `row_count(text)`, `row_at(text, row)` (LF/CRLF records; trailing LF does
+  not add an empty row), `row_field(text, row, col)`
+- `field_count(line)`, `field_at(line, col)` (quoted fields, `""` escapes,
+  commas inside quotes)
+- `format_field(s)`, `format_row1`/`format_row2`/`format_row3` (quote only
+  when the field contains `,`, `"`, CR or LF)
+
+Quoted fields containing embedded newlines are not supported (records are
+split on LF before field parsing), and there is no streaming reader/writer.
+
+## `stdlib/regex.lore`
+
+Byte-oriented matcher subset:
+
+- `matches(pattern, text) -> bool` (search; leading `^` anchors to start)
+- `full_match(pattern, text) -> bool` (whole string)
+
+Syntax: literal bytes, `.`, `^`, `$`, `[abc]` classes, ranges `[a-z]`,
+negated classes `[^...]`, escapes (`\n`, `\t`, `\r`, literal punctuation),
+and `*`, `+`, `?` quantifiers over one atom. No alternation, grouping,
+backreferences, Unicode classes, or capture extraction; matching uses
+recursive backtracking bounded by pattern/text length (exponential worst case).
 
 ## `stdlib/io.lore`
 
@@ -275,15 +351,16 @@ python3 tests/stdlib/test_stdlib.py
 The harness (`tests/stdlib/test_stdlib.py`, Python stdlib `unittest`) checks:
 
 1. Every `stdlib/*.lore` file passes `build/lang check` and `build/lang own`
-   with exit 0 (and the expected twelve modules exist).
+   with exit 0 (and the expected sixteen modules exist).
 2. Each driver (`tests/stdlib/driver_*.lore`) is a standalone program that
    imports its stdlib module (`import std::math;`, `math::gcd_i32(...)`) and is
    executed with `build/lang run`; stdout is compared exactly.
-3. Every driver (including `format`, `hash`, `encoding` and `containers`) is
-   also built with `build/lang build` and the resulting native binaries are
-   checked for byte-identical stdout and exit status. The `containers` driver
-   exercises `VecI32`/`MapI32`/`SetI32`; `sync`/`tasks` are not part of this
-   deterministic driver table because they depend on threads/timing.
+3. Every driver (including `format`, `hash`, `encoding`, `containers`,
+   `crypto`, `json`, `csv` and `regex`) is also built with `build/lang build`
+   and the resulting native binaries are checked for byte-identical stdout and
+   exit status. The `containers` driver exercises `VecI32`/`MapI32`/`SetI32`;
+   `sync`/`tasks` are not part of this deterministic driver table because they
+   depend on threads/timing.
 4. Module-linking tests cover local relative imports (`import util;`), nested
    imports, aliases/wildcards/`pub` re-exports, `self::`/`super::` prefixes,
    missing-import `E0341`, cycle `E0340`, privacy `E0371`, and alias collision
@@ -351,13 +428,24 @@ the project does not have yet:
   `f64` formatting (fixed/precision/scientific), width/alignment specifiers
   other than left zero/space padding, and `Display` trait integration are not
   implemented.
-- **Hashes**: non-cryptographic FNV-1a/DJB2/CRC-32/Adler-32 and wrapping
-  arithmetic exist (`stdlib/hash.lore`); SHA-256/BLAKE3 and HMAC are not
-  implemented.
+- **Hashes / crypto**: non-cryptographic FNV-1a/DJB2/CRC-32/Adler-32 and
+  wrapping arithmetic exist (`stdlib/hash.lore`); pure-Lang SHA-256 and
+  HMAC-SHA256 exist (`stdlib/crypto.lore`). BLAKE3, constant-time compares and
+  streaming hash state are not implemented.
+- **Encodings**: hex, Base64 and percent encodings plus raw `byte_to_str`
+  exist (`stdlib/encoding.lore`); binary-buffer/streaming APIs and other radix
+  encodings are not implemented.
+- **Data formats**: JSON validation/scanning/escaping/compact serialization and
+  CSV single-line records exist (`stdlib/json.lore`, `stdlib/csv.lore`).
+  Generic JSON AST parsing/serialization, pretty-printing, TOML, and CSV
+  multi-line quoted fields are not implemented.
+- **Regex**: subset matcher exists (`stdlib/regex.lore`); alternation,
+  grouping, backreferences, Unicode classes, captures and linear-time engines
+  are not implemented.
+- **Property testing**: blocked because function values `fn(T) -> R` are not
+  callable yet; generators/shrinking remain unimplemented.
 - **Planned stdlib areas** still unimplemented: growable/generic collections,
   `fs`/`os`/`process` (no libc linkage or VM extern-C dispatch), file and
   buffered I/O, wall-clock/calendar `time` helpers (only monotonic `now_ns`
-  via `tasks`), JSON/TOML/CSV parsers, regex, compression, cryptographic
-  hashes, base64/binary encodings, property-testing generators/shrinking
-  (function values `fn(T) -> R` are not callable yet), `verify` helpers, and
-  generics-based combinators.
+  via `tasks`), TOML, JSON AST/pretty printer, compression, BLAKE3/streaming
+  crypto, `verify` helpers, and generics-based combinators.

@@ -54,12 +54,16 @@ class StdlibFilesTest(unittest.TestCase):
             [
                 "collections.lore",
                 "core.lore",
+                "crypto.lore",
+                "csv.lore",
                 "encoding.lore",
                 "format.lore",
                 "hash.lore",
                 "io.lore",
+                "json.lore",
                 "math.lore",
                 "prelude.lore",
+                "regex.lore",
                 "sync.lore",
                 "tasks.lore",
                 "testing.lore",
@@ -118,7 +122,40 @@ class StdlibExecutionTest(unittest.TestCase):
         ),
         "encoding": (
             "driver_encoding.lore",
-            "486921\n\n15\n-1\n-1\n66\ntrue\nfalse\nfalse\n",
+            "486921\n\n15\n-1\n-1\n66\ntrue\nfalse\nfalse\n"
+            "SGkh\nTWFu\nTWE=\nTQ==\nHi!\ntrue\nfalse\n"
+            "a%20b%2Fc%3Fd%3De%26f~\na b/c?d=e&f~\nfalse\ntrue\n"
+            "Hi\n3\n",
+            0,
+        ),
+        "crypto": (
+            "driver_crypto.lore",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n"
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1\n"
+            "true\n"
+            "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8\n"
+            "36513f3430b514e4a3f6cbee14a858f04bdeff3691a21ceb0da7a94cf64c870f\n",
+            0,
+        ),
+        "json": (
+            "driver_json.lore",
+            "true\nfalse\nfalse\ntrue\nfalse\n7\n"
+            "{\"a\":[1,2],\"b\":\"x y\"}\n"
+            "\"a\\\"b\\\\c\\n\"\n"
+            "{\"name\":\"a\\\"b\\n\",\"n\":-7}\n"
+            "[true,null,123]\n",
+            0,
+        ),
+        "csv": (
+            "driver_csv.lore",
+            "2\n2\n1,2\n3\nb,c\nb\"c\na,b\n"
+            "a,\"b,c\",\"d\"\"e\"\nplain,\"q\"\"q\"\n",
+            0,
+        ),
+        "regex": (
+            "driver_regex.lore",
+            "true\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\n",
             0,
         ),
         "containers": (
@@ -146,7 +183,7 @@ class StdlibExecutionTest(unittest.TestCase):
         # array-returning helpers (fixed-size array returns landed).
         buildable = ["math", "text", "io", "prelude", "testing",
                      "core", "collections", "format", "hash", "encoding",
-                     "containers"]
+                     "containers", "crypto", "json", "csv", "regex"]
         with make_temp_dir() as tmp:
             for module in buildable:
                 driver_name, expected_out, expected_rc = self.DRIVERS[module]

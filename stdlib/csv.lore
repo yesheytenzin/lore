@@ -1,0 +1,223 @@
+// Lang standard library: CSV tokenizer/formatter helpers (RFC 4180 subset).
+//
+// Parsing exposes counted access (`row_count`, `row_at`, `field_count`,
+// `field_at`, `row_field`) instead of a growable `Vec[str]`/AST because
+// generic collections and slices are not executable yet. Fields may be
+// quoted, with `""` representing a literal quote inside a quoted field.
+// Formatting quotes only fields containing `,`, `"`, CR or LF.
+
+import std::encoding;
+import std::format;
+
+extern "lang" fn str_len(s: str) -> usize;
+extern "lang" fn str_concat(a: str, b: str) -> str;
+
+fn byte_str(b: u8) -> str {
+  return encoding::byte_to_str(b);
+}
+
+fn is_trailing_cr(c: u8) -> bool {
+  return c == 13u8;
+}
+
+/// Number of fields in one CSV record. An empty record has 0 fields.
+pub fn field_count(line: str) -> i32 {
+  usize n = str_len(line);
+  if n == 0usize {
+    return 0;
+  }
+  i32 count = 1;
+  usize i = 0;
+  bool in_quotes = false;
+  bool field_start = true;
+  while i < n {
+    u8 c = line[i];
+    if in_quotes {
+      if c == 34u8 {
+        if i + 1usize < n && line[i + 1usize] == 34u8 {
+          i = i + 2usize;
+        } else {
+          in_quotes = false;
+          i = i + 1usize;
+        }
+      } else {
+        i = i + 1usize;
+      }
+      field_start = false;
+    } else if c == 34u8 && field_start {
+      in_quotes = true;
+      field_start = false;
+      i = i + 1usize;
+    } else if c == 44u8 {
+      count = count + 1;
+      field_start = true;
+      i = i + 1usize;
+    } else {
+      field_start = false;
+      i = i + 1usize;
+    }
+  }
+  return count;
+}
+
+/// Field at zero-based `index` in one CSV record, with quotes removed and
+/// doubled quotes unescaped. Returns `""` when `index` is out of range.
+pub fn field_at(line: str, index: i32) -> str {
+  if index < 0 {
+    return "";
+  }
+  usize n = str_len(line);
+  usize i = 0;
+  i32 idx = 0;
+  while i <= n {
+    str field = "";
+    bool quoted = i < n && line[i] == 34u8;
+    if quoted {
+      i = i + 1usize;
+      while i < n {
+        u8 c = line[i];
+        if c == 34u8 {
+          if i + 1usize < n && line[i + 1usize] == 34u8 {
+            field = str_concat(field, "\"");
+            i = i + 2usize;
+          } else {
+            i = i + 1usize;
+            break;
+          }
+        } else {
+          field = str_concat(field, byte_str(c));
+          i = i + 1usize;
+        }
+      }
+      while i < n && line[i] != 44u8 {
+        i = i + 1usize;
+      }
+    } else {
+      while i < n && line[i] != 44u8 {
+        field = str_concat(field, byte_str(line[i]));
+        i = i + 1usize;
+      }
+    }
+    if idx == index {
+      return field;
+    }
+    if i < n && line[i] == 44u8 {
+      i = i + 1usize;
+      idx = idx + 1;
+    } else {
+      return "";
+    }
+  }
+  return "";
+}
+
+/// Number of records in `text` (split on LF; a trailing LF does not create an
+/// extra empty record, CR before LF is dropped by `row_at`).
+pub fn row_count(text: str) -> i32 {
+  usize n = str_len(text);
+  if n == 0usize {
+    return 0;
+  }
+  i32 count = 0;
+  usize i = 0;
+  while i < n {
+    if text[i] == 10u8 {
+      count = count + 1;
+    }
+    i = i + 1usize;
+  }
+  if text[n - 1usize] != 10u8 {
+    count = count + 1;
+  }
+  return count;
+}
+
+/// Record at zero-based `index` without its terminating LF/CRLF. Returns `""`
+/// when out of range.
+pub fn row_at(text: str, index: i32) -> str {
+  if index < 0 {
+    return "";
+  }
+  usize n = str_len(text);
+  i32 row = 0;
+  usize start = 0;
+  usize i = 0;
+  while i <= n {
+    bool at_end = i == n;
+    if at_end || text[i] == 10u8 {
+      if row == index {
+        usize stop = i;
+        if stop > start && is_trailing_cr(text[stop - 1usize]) {
+          stop = stop - 1usize;
+        }
+        str out = "";
+        usize k = start;
+        while k < stop {
+          out = str_concat(out, byte_str(text[k]));
+          k = k + 1usize;
+        }
+        return out;
+      }
+      if at_end {
+        return "";
+      }
+      row = row + 1;
+      start = i + 1usize;
+    }
+    i = i + 1usize;
+  }
+  return "";
+}
+
+/// Field at (`row`, `col`) in multi-record CSV text.
+pub fn row_field(text: str, row: i32, col: i32) -> str {
+  return field_at(row_at(text, row), col);
+}
+
+/// Format one field, quoting it when it contains `,`, `"`, CR or LF and
+/// doubling embedded quotes.
+pub fn format_field(s: str) -> str {
+  usize n = str_len(s);
+  bool need = false;
+  usize i = 0;
+  while i < n {
+    u8 c = s[i];
+    if c == 44u8 || c == 34u8 || c == 10u8 || c == 13u8 {
+      need = true;
+    }
+    i = i + 1usize;
+  }
+  if !need {
+    return s;
+  }
+  str out = "\"";
+  i = 0;
+  while i < n {
+    u8 c = s[i];
+    if c == 34u8 {
+      out = str_concat(out, "\"\"");
+    } else {
+      out = str_concat(out, byte_str(c));
+    }
+    i = i + 1usize;
+  }
+  return str_concat(out, "\"");
+}
+
+/// Format a one-field record.
+pub fn format_row1(a: str) -> str {
+  return format_field(a);
+}
+
+/// Format a two-field record separated by commas.
+pub fn format_row2(a: str, b: str) -> str {
+  str out = str_concat(format_field(a), ",");
+  return str_concat(out, format_field(b));
+}
+
+/// Format a three-field record separated by commas.
+pub fn format_row3(a: str, b: str, c: str) -> str {
+  str out = str_concat(format_field(a), ",");
+  out = format::concat3(out, format_field(b), ",");
+  return str_concat(out, format_field(c));
+}

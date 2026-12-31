@@ -9,6 +9,23 @@ scaffold version and date.
 
 ### Added
 
+- Standard library slice 2 (no compiler/backend changes): extended
+  `stdlib/encoding.lore` with raw `byte_to_str`, `hex_decode`,
+  `base64_{encode,decode,is_valid}` and URL percent
+  `url_{encode,decode,is_valid}`; added `stdlib/crypto.lore` (pure-Lang
+  SHA-256 and HMAC-SHA256, raw and hex, verified against Python
+  `hashlib`/`hmac` vectors), `stdlib/json.lore` (JSON tokenizer/scanner,
+  validator, escaping, compact serializer and value builders),
+  `stdlib/csv.lore` (record/field access, quoting/unquoting and row
+  formatters), and `stdlib/regex.lore` (byte-oriented regex subset:
+  literals, `.`, `^`/`$`, classes/ranges/negation, escapes, `*`/`+`/`?`).
+  Added `tests/stdlib/driver_{crypto,json,csv,regex}.lore`, extended
+  `driver_encoding.lore`, updated `tests/stdlib/test_stdlib.py` (sixteen
+  modules; all new drivers run on VM and native build), and documented the
+  APIs and remaining gaps in `docs/stdlib.md` (BLAKE3, constant-time crypto,
+  streaming hash/encoding state, generic JSON AST/pretty printer, TOML,
+  CSV multi-line quoted fields, regex alternation/grouping/captures, and
+  property testing blocked on callable function values).
 - Standard library expansion (no compiler/backend changes): new
   `stdlib/format.lore` (`u64_to_str`, `u32_to_str`, `i64_to_str`,
   `i32_to_str`, `bool_to_str`, zero-padded `hex_u32`/`hex_u64`/`hex_byte`,
