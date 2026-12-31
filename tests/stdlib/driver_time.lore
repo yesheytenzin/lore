@@ -1,0 +1,42 @@
+import std::time;
+import std::format;
+
+fn main() -> i32 {
+  print_bool(time::is_leap_year(2000i64));
+  print_nl();
+  print_bool(time::is_leap_year(1900i64));
+  print_nl();
+  print_i32(time::days_in_month(2024i64, 2));
+  print_nl();
+  print_i32(time::day_of_year(2024i64, 3, 1));
+  print_nl();
+  print_str(time::format_date(1970i64, 1, 1));
+  print_nl();
+  print_str(time::format_date(2024i64, 2, 29));
+  print_nl();
+  print_i32(time::weekday_from_days(0i64));
+  print_nl();
+  print_i32(time::iso_weekday_from_days(0i64));
+  print_nl();
+  print_str(time::format_datetime(0i64));
+  print_nl();
+  print_str(time::format_datetime(-1i64));
+  print_nl();
+  print_str(time::format_datetime(1709164800i64));
+  print_nl();
+  print_str(time::format_date_from_days(-1i64));
+  print_nl();
+  time::Date d = time::civil_from_days(time::days_from_civil(2000i64, 3, 1));
+  print_str(format::concat3(format::i64_to_str(d.year), "/",
+                            format::i32_to_str(d.month)));
+  print_nl();
+  time::DateTime dt = time::datetime_from_epoch_seconds(86399i64);
+  print_i32(dt.hour);
+  print_nl();
+  i64 t0 = time::clock_ns();
+  print_bool(time::sleep_nanoseconds(0i64));
+  print_nl();
+  print_bool(time::elapsed_since_ns(t0) >= 0i64);
+  print_nl();
+  return 0;
+}

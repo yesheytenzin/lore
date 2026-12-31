@@ -11,6 +11,21 @@
   `tests/conformance/patterns_struct_float.lore` plus error fixtures and
   frontend/VM unit tests; `err_pattern_float.lore` retired (float patterns
   now accepted). `goto`/arbitrary statement labels remain deferred (§05.11).
+## Unreleased
+
+- stdlib breadth (pure Lang, VM + native, no libc): new `stdlib/time.lore`
+  with proleptic Gregorian calendar conversions/formatting, UTC epoch-seconds
+  formatting, and monotonic clock/sleep wrappers; `stdlib/io.lore` gains the
+  functional buffered `StringWriter` and immutable `StringReader`
+  (`read_line`/`read_until`/`parse_i32`) helpers; `stdlib/compress.lore` gains
+  a bounded-window LZ77/LZSS token codec (documented as not DEFLATE);
+  `stdlib/unicode.lore` gains UTF-8 error offsets, simple Latin-1/Greek/
+  Cyrillic case mapping and approximate UAX #29 grapheme helpers;
+  `stdlib/hash.lore` gains incremental init/update/final state for
+  FNV-1a/DJB2/CRC-32/Adler-32; `stdlib/collections.lore` gains `VecI64`;
+  drivers (`driver_time.lore`, plus io/hash/compress/unicode/containers
+  extensions), docs/stdlib.md limitations and the expected 22-module list are
+  updated and covered by `tests/stdlib/test_stdlib.py` on VM and native.
 
 - String interpolation format specifiers and f64 holes: `{expr:spec}` with
   `[<|>|^][0][width][.precision][d|x|X|b|o|f]` (alignment, sign-aware zero

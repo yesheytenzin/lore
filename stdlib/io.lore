@@ -4,6 +4,9 @@
 // module declares them as `extern "lang"` declarations (which typecheck and
 // resolve to the VM builtins at run time) and exposes documented wrappers.
 
+import std::format;
+import std::text;
+
 extern "lang" fn print_str(s: str);
 extern "lang" fn print_i32(x: i32);
 extern "lang" fn print_i64(x: i64);
@@ -94,4 +97,251 @@ pub fn write_err_str(s: str) {
 pub fn write_err_line(s: str) {
   eprint_str(s);
   eprint_nl();
+}
+
+
+// ---- in-memory buffered writer ------------------------------------------
+//
+// Lang has no mutable string buffer or trait objects yet. `StringWriter` is a
+// functional copy-and-return accumulator that batches formatted output and
+// flushes it through the stdout builtin in one write. `w = io::sw_write(w, s)`
+// assigns the returned value back, matching the `collections` container style.
+
+/// In-memory buffered text writer; `writes` counts appended chunks.
+pub struct StringWriter {
+  data: str,
+  writes: i32,
+}
+
+/// Empty buffered writer.
+pub fn sw_new() -> StringWriter {
+  return StringWriter("", 0);
+}
+
+/// Append raw text to the buffer.
+pub fn sw_write(w: StringWriter, s: str) -> StringWriter {
+  str data = w.data;
+  i32 writes = w.writes;
+  return StringWriter(format::concat3(data, s, ""), writes + 1);
+}
+
+/// Append text followed by `\n`.
+pub fn sw_write_line(w: StringWriter, s: str) -> StringWriter {
+  return sw_write(w, format::concat3(s, "\n", ""));
+}
+
+/// Append the decimal form of an `i32`.
+pub fn sw_write_i32(w: StringWriter, x: i32) -> StringWriter {
+  return sw_write(w, format::i32_to_str(x));
+}
+
+/// Append `i32` and newline.
+pub fn sw_write_i32_line(w: StringWriter, x: i32) -> StringWriter {
+  return sw_write_line(w, format::i32_to_str(x));
+}
+
+/// Append the decimal form of an `i64`.
+pub fn sw_write_i64(w: StringWriter, x: i64) -> StringWriter {
+  return sw_write(w, format::i64_to_str(x));
+}
+
+/// Append `i64` and newline.
+pub fn sw_write_i64_line(w: StringWriter, x: i64) -> StringWriter {
+  return sw_write_line(w, format::i64_to_str(x));
+}
+
+/// Append `true`/`false`.
+pub fn sw_write_bool(w: StringWriter, b: bool) -> StringWriter {
+  return sw_write(w, format::bool_to_str(b));
+}
+
+/// Append `bool` and newline.
+pub fn sw_write_bool_line(w: StringWriter, b: bool) -> StringWriter {
+  return sw_write_line(w, format::bool_to_str(b));
+}
+
+/// Append lowercase hex of one byte.
+pub fn sw_write_hex_byte(w: StringWriter, b: u8) -> StringWriter {
+  return sw_write(w, format::hex_byte(b));
+}
+
+/// Buffered bytes so far.
+pub fn sw_len(w: StringWriter) -> usize {
+  return str_len(w.data);
+}
+
+/// Number of write calls accumulated.
+pub fn sw_writes(w: StringWriter) -> i32 {
+  return w.writes;
+}
+
+/// True when nothing has been written.
+pub fn sw_is_empty(w: StringWriter) -> bool {
+  return w.writes == 0;
+}
+
+/// Buffered text without flushing.
+pub fn sw_contents(w: StringWriter) -> str {
+  return w.data;
+}
+
+/// Drop buffered text and reset the write counter.
+pub fn sw_clear(w: StringWriter) -> StringWriter {
+  return StringWriter("", 0);
+}
+
+/// Write the whole buffer to stdout in one call and return the byte count.
+pub fn sw_flush(w: StringWriter) -> usize {
+  print_str(w.data);
+  return str_len(w.data);
+}
+
+// ---- in-memory string reader --------------------------------------------
+//
+// Readers are immutable cursors: each operation reads at `r.pos` without
+// mutating, and returns the number of bytes consumed so callers advance with
+// `r = io::sr_advance(r, n)`. This keeps helpers usable with value-passing
+// parameters on the VM and native backends.
+
+/// Immutable cursor over a byte string.
+pub struct StringReader {
+  data: str,
+  pos: usize,
+}
+
+/// Result of a delimiter-bounded read (`read_line` / `read_until`).
+pub struct ReadSpan {
+  text: str,
+  consumed: usize,
+  found: bool,
+  eof: bool,
+}
+
+/// Reader positioned at byte 0.
+pub fn sr_new(s: str) -> StringReader {
+  return StringReader(s, 0usize);
+}
+
+/// Current byte offset.
+pub fn sr_pos(r: StringReader) -> usize {
+  return r.pos;
+}
+
+/// Remaining byte count.
+pub fn sr_remaining(r: StringReader) -> usize {
+  usize n = str_len(r.data);
+  if r.pos >= n { return 0usize; }
+  return n - r.pos;
+}
+
+/// True when the cursor is at or past end of input.
+pub fn sr_eof(r: StringReader) -> bool {
+  return sr_remaining(r) == 0usize;
+}
+
+/// Advance by up to `count` bytes (clamped at end of input).
+pub fn sr_advance(r: StringReader, count: usize) -> StringReader {
+  usize n = str_len(r.data);
+  usize next = r.pos + count;
+  if next > n { next = n; }
+  return StringReader(r.data, next);
+}
+
+/// Byte at the cursor, or `-1` at end of input.
+pub fn sr_peek_i32(r: StringReader) -> i32 {
+  if sr_eof(r) { return -1; }
+  return r.data[r.pos] as i32;
+}
+
+/// True when the remaining input starts with `prefix`.
+pub fn sr_starts_with(r: StringReader, prefix: str) -> bool {
+  usize k = str_len(prefix);
+  if k > sr_remaining(r) { return false; }
+  usize i = 0usize;
+  while i < k {
+    if r.data[r.pos + i] != prefix[i] { return false; }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+/// Read from the cursor up to (but not including) the next `sep` byte.
+/// `consumed` includes `sep` when `found`; at EOF the rest of the input is
+/// returned with `eof = true` and `consumed = remaining`.
+pub fn sr_read_until(r: StringReader, sep: u8) -> ReadSpan {
+  usize n = str_len(r.data);
+  usize i = r.pos;
+  while i < n && r.data[i] != sep {
+    i = i + 1usize;
+  }
+  if i < n {
+    str text = "";
+    if i > r.pos { text = text::substr(r.data, r.pos, i); }
+    return ReadSpan(text, i - r.pos + 1usize, true, false);
+  }
+  str text = "";
+  usize rem = n - r.pos;
+  if rem > 0usize { text = text::substr(r.data, r.pos, n); }
+  return ReadSpan(text, rem, false, true);
+}
+
+/// Read one line delimited by `\n`. A trailing `\r` before the newline is
+/// stripped from `text` (CRLF handled) but still counted in `consumed`.
+/// Returns `eof = true` and empty text at end of input.
+pub fn sr_read_line(r: StringReader) -> ReadSpan {
+  ReadSpan span = sr_read_until(r, 10u8);
+  if span.eof {
+    if span.consumed == 0usize {
+      return ReadSpan("", 0usize, false, true);
+    }
+    return span;
+  }
+  usize tlen = str_len(span.text);
+  if tlen > 0usize && span.text[tlen - 1usize] == 13u8 {
+    str trimmed = text::substr(span.text, 0usize, tlen - 1usize);
+    return ReadSpan(trimmed, span.consumed, true, false);
+  }
+  return span;
+}
+
+/// Parse a decimal `i32` at the cursor (optional leading `-`/`+`, ASCII
+/// digits only). On success `consumed` covers the parsed token; on failure
+/// `ok = false` and `consumed = 0`. Overflow fails the parse.
+pub struct ParseI32 {
+  ok: bool,
+  value: i32,
+  consumed: usize,
+}
+
+/// Parse an `i32` at the reader cursor. Leading ASCII spaces/tabs are skipped
+/// (and counted in `consumed`). Fails on empty/non-numeric input or overflow.
+pub fn sr_parse_i32(r: StringReader) -> ParseI32 {
+  usize n = str_len(r.data);
+  usize i = r.pos;
+  while i < n && (r.data[i] == 32u8 || r.data[i] == 9u8) {
+    i = i + 1usize;
+  }
+  usize start = r.pos;
+  bool neg = false;
+  if i < n && (r.data[i] == 45u8 || r.data[i] == 43u8) {
+    neg = r.data[i] == 45u8;
+    i = i + 1usize;
+  }
+  usize digits_start = i;
+  i64 acc = 0i64;
+  while i < n && r.data[i] >= 48u8 && r.data[i] <= 57u8 {
+    acc = acc * 10i64 + ((r.data[i] as i64) - 48i64);
+    if acc > 2147483648i64 {
+      return ParseI32(false, 0, 0usize);
+    }
+    i = i + 1usize;
+  }
+  if i == digits_start {
+    return ParseI32(false, 0, 0usize);
+  }
+  if neg { acc = 0i64 - acc; }
+  if acc > 2147483647i64 || acc < -2147483648i64 {
+    return ParseI32(false, 0, 0usize);
+  }
+  return ParseI32(true, acc as i32, i - start);
 }

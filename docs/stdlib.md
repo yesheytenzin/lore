@@ -36,23 +36,24 @@ and `lang build` load and link the full program.
 | core | `stdlib/core.lore` | min/max/abs/clamp/sign, copy/swap-pair helpers, integer limits |
 | math | `stdlib/math.lore` | gcd/lcm, integer powers, overflow-safe modular arithmetic, integer sqrt, f64 helpers |
 | text | `stdlib/text.lore` | length/concat, byte access, prefix/suffix/contains/search/count, repeat, slice/substr/trim/split fields, ASCII predicates |
-| collections | `stdlib/collections.lore` | fixed-capacity `i32[4]`, `i32[8]`, `i64[4]` helpers plus monomorphic `VecI32`/`MapI32`/`SetI32` (capacity 16) and their functional update APIs |
+| collections | `stdlib/collections.lore` | fixed-capacity `i32[4]`, `i32[8]`, `i64[4]` helpers plus monomorphic `VecI32`/`VecI64`/`MapI32`/`SetI32` (capacity 16) and their functional update APIs |
 | format | `stdlib/format.lore` | integer/unsigned/bool decimal formatting, zero-padded hex, `hex_byte`, left padding, 3-way concat |
-| hash | `stdlib/hash.lore` | FNV-1a 32/64, DJB2, CRC-32, Adler-32, `mix_u64`, explicit wrapping (`add/sub/mul_wrap_u64`, `add_wrap_u32_wide`) |
+| hash | `stdlib/hash.lore` | FNV-1a 32/64, DJB2, CRC-32, Adler-32 (one-shot and streaming init/update/final), `mix_u64`, explicit wrapping |
 | encoding | `stdlib/encoding.lore` | raw `byte_to_str`, hex/Base64/percent encoding and decoding, validation predicates |
 | crypto | `stdlib/crypto.lore` | pure-Lang SHA-256 and HMAC-SHA256 (raw and lowercase hex) |
 | blake3 | `stdlib/blake3.lore` | pure-Lang BLAKE3 single-chunk (<= 1024 bytes) raw/hex digests |
-| compress | `stdlib/compress.lore` | PackBits-style RLE encode/decode/validate/roundtrip helpers |
-| unicode | `stdlib/unicode.lore` | UTF-8 validation/decode/encode, codepoint counting/slicing, ASCII case mapping, `U+` formatting |
+| compress | `stdlib/compress.lore` | PackBits-style RLE and bounded-window LZ77/LZSS encode/decode/validate/roundtrip helpers |
+| unicode | `stdlib/unicode.lore` | UTF-8 validation/error offsets/decode/encode, codepoint counting/slicing, simple Latin-1/Greek/Cyrillic case mapping, approximate grapheme helpers, `U+` formatting |
 | json | `stdlib/json.lore` | JSON tokenizer/scanner, validator, string escaping, compact serializer, value builders |
 | csv | `stdlib/csv.lore` | CSV record/field counting and access, quoting/unquoting, row formatters |
 | toml | `stdlib/toml.lore` | TOML subset validator, table/key lookup, typed getters, serialization helpers |
 | regex | `stdlib/regex.lore` | byte-oriented regex subset matcher (literals, `.`, anchors, classes, `*`/`+`/`?`) |
-| io | `stdlib/io.lore` | stdout/stderr wrappers over the VM/native print builtins |
+| io | `stdlib/io.lore` | stdout/stderr wrappers plus in-memory buffered `StringWriter` and immutable `StringReader`/parse helpers |
 | testing | `stdlib/testing.lore` | assertion helpers over the `assert` builtin |
 | proptest | `stdlib/proptest.lore` | deterministic SplitMix64 sample generators, shrinking helpers, `PropStats` accumulator |
 | sync | `stdlib/sync.lore` | ordering constants, `chan`/`mutex`/`rwlock`/`atomic` monomorphic wrappers |
 | tasks | `stdlib/tasks.lore` | `yield_now`, cancellation, sleeps, `now_ns`, typed join/cancel wrappers |
+| time | `stdlib/time.lore` | proleptic Gregorian calendar conversions/formatting, UTC epoch-seconds formatting, monotonic clock/sleep wrappers |
 
 Public names are short inside each module; callers qualify them with the module
 name (`core::min_i32`, `math::gcd_i32`, `text::contains`,
@@ -166,7 +167,7 @@ The `reverse_*` helpers (and `core::swap_pair_*`) return fixed-size arrays;
 array return types are supported across the VM, IR and all native backends, so
 these helpers are native-buildable (`tests/stdlib/test_stdlib.py`).
 
-### Fixed-capacity containers (`VecI32`, `MapI32`, `SetI32`)
+### Fixed-capacity containers (`VecI32`, `VecI64`, `MapI32`, `SetI32`)
 
 Generic structs require explicit type arguments and generic struct constructors
 are rejected (`E0201`), and the runtime has no growable heap vector, so the
@@ -182,6 +183,10 @@ helper copies it; assigning one local container to another is a move checked by
   `vec_i32_push` (no-op when full), `vec_i32_pop`, `vec_i32_clear`,
   `vec_i32_index_of` (-1 when absent), `vec_i32_contains`, `vec_i32_sum`,
   `vec_i32_reverse`
+- `VecI64 { data: i64[16], len: i32 }`: `vec_i64_new`, `vec_i64_len`,
+  `vec_i64_is_empty`, `vec_i64_is_full`, `vec_i64_get`, `vec_i64_set`,
+  `vec_i64_push` (no-op when full), `vec_i64_pop`, `vec_i64_clear`,
+  `vec_i64_index_of` (-1 when absent), `vec_i64_contains`, `vec_i64_sum`
 - `MapI32 { keys: i32[16], vals: i32[16], states: i32[16], len: i32 }`
   (open addressing with linear probing; `states` 0 = empty, 1 = occupied,
   2 = tombstone): `map_i32_new`, `map_i32_len`, `map_i32_contains`,
@@ -244,6 +249,10 @@ intermediates that always fit in `u64`:
 - `fnv1a_32(s)`, `fnv1a_64(s)`, `djb2_32(s)`, `crc32(s)`, `adler32(s)`
   (standard IEEE/adler parameters; vectors checked in `driver_hash.lore`)
 - `mix_u64(x)` -> splitmix64 finalizer mix for hash-table bucketing
+- Streaming state triples: `fnv1a_32_init/update/final`,
+  `fnv1a_64_init/update/final`, `djb2_32_init/update/final`,
+  `crc32_init/update/final`, `adler32_init/update/final` (states are plain
+  integers; folding chunks in any split reproduces the one-shot digest)
 
 These are non-cryptographic hashes for tables, checksums and fingerprinting.
 Cryptographic digests live in `stdlib/crypto.lore` (SHA-256/HMAC) and
@@ -311,8 +320,22 @@ PackBits/TN1023-style run-length coding over raw byte strings:
 - `rle_roundtrips(s) -> bool`, `rle_savings(s) -> i64` (compressed minus raw
   length; negative means smaller)
 
-There is no DEFLATE/zlib framing, Huffman coding, LZ77/LZSS back-reference or
-streaming interface; this module only provides the documented RLE subset.
+Also provides a bounded-window LZ77/LZSS token codec (a real LZ77 subset,
+but **not** DEFLATE):
+
+- `lz77_encode(s) -> str`: 4-byte little-endian token count header, then
+  groups of up to 8 tokens prefixed by a flag byte (bit `i`, LSB first, 1 =
+  match); literal = 1 byte, match = 1 byte `length - 3` (3..=258) plus 1 byte
+  `distance - 1` (1..=256), overlapping copies allowed
+- `lz77_decode(s) -> str`: inverse; malformed input returns the prefix decoded
+  before the error
+- `lz77_is_valid(s) -> bool`: complete stream with exact length, no trailing
+  bytes and in-range back-references
+- `lz77_roundtrips(s) -> bool`, `lz77_savings(s) -> i64`
+
+There is still no RFC 1950/1951 DEFLATE/zlib framing, Huffman coding,
+deflate dynamic blocks or streaming compression interface; the RLE and LZ77
+subset formats above are the implemented compression breadth.
 
 ## `stdlib/unicode.lore`
 
@@ -324,12 +347,28 @@ UTF-8 utilities over byte strings (no Unicode tables or libc):
 - `codepoint_count(s) -> i32` (`-1` for invalid UTF-8)
 - `utf8_encode(cp) -> str` (`""` for surrogates/out-of-range),
   `utf8_slice(s, start_cp, count_cp) -> str`
+- `utf8_error_offset(s) -> i32` (byte offset of first malformed byte, `-1`
+  when valid), `utf8_valid_prefix(s) -> usize` (longest valid byte prefix)
 - `ascii_lower(s)`, `ascii_upper(s)` (bytes >= 128 unchanged)
+- `to_lower(s)`, `to_upper(s)`: simple one-to-one mappings for ASCII,
+  Latin-1 letters (U+00C0..U+00DE / U+00E0..U+00FE, excluding U+00D7/U+00F7
+  and expansion U+00DF), basic Greek (U+0391..U+03AB / U+03B1..U+03CB; final
+  sigma U+03C2 uppercases to U+03A3, U+03A3 lowercases to U+03C3) and basic
+  Cyrillic (U+0410..U+044F, U+0400..U+040F / U+0450..U+045F); invalid UTF-8
+  input is returned unchanged
+- `is_combining_mark(cp)`, `is_regional_indicator(cp)`
+- Approximate UAX #29 grapheme clusters: `grapheme_byte_len_at`,
+  `grapheme_count` (`-1` invalid UTF-8), `grapheme_offset`,
+  `grapheme_slice`. Handles CRLF, common combining/variation-selector/emoji-
+  modifier ranges, ZWJ joins and paired regional-indicator flags; it does not
+  implement the full UAX #29 property tables (Hangul jamo, Indic conjuncts,
+  spacing marks, prepend/control classes)
 - `format_codepoint(cp) -> str` (`U+00E9`, uppercase hex, at least 4 digits)
 
 Validation rejects overlong encodings, UTF-16 surrogates, truncated sequences
-and code points above U+10FFFF. Full Unicode case mapping, normalization, and
-grapheme segmentation are not implemented.
+and code points above U+10FFFF. Full Unicode case mapping (expansions such as
+U+00DF -> `SS`, U+0130, titlecase, other scripts), normalization, and exact
+grapheme segmentation/collation are not implemented.
 
 ## `stdlib/json.lore`
 
@@ -415,13 +454,56 @@ Thin wrappers over the builtin print functions:
 - `write_nl`
 - `write_err_str`, `write_err_line`
 
-The VM and native build provide structured file/reader/writer I/O only through
-these print wrappers so far. `extern "C"` declarations check and own clean, but
+In-memory buffered output and byte-string reading are also provided without
+any runtime extension:
+
+- `StringWriter { data: str, writes: i32 }`: `sw_new`, `sw_write`,
+  `sw_write_line`, `sw_write_i32`, `sw_write_i32_line`, `sw_write_i64`,
+  `sw_write_i64_line`, `sw_write_bool`, `sw_write_bool_line`,
+  `sw_write_hex_byte`, `sw_len`, `sw_writes`, `sw_is_empty`, `sw_contents`,
+  `sw_clear`, `sw_flush` (writes the accumulated buffer to stdout in one
+  call and returns its byte count). Functional copy-and-return update style:
+  `w = io::sw_write(w, s)`.
+- `StringReader { data: str, pos: usize }`: immutable cursor `sr_new`,
+  `sr_pos`, `sr_remaining`, `sr_eof`, `sr_advance`, `sr_peek_i32` (`-1` at
+  EOF), `sr_starts_with`, `sr_read_until(r, sep) -> ReadSpan`,
+  `sr_read_line(r) -> ReadSpan` (CRLF-aware, `ReadSpan { text, consumed,
+  found, eof }`), and `sr_parse_i32(r) -> ParseI32` (`{ ok, value, consumed }`,
+  skips leading spaces/tabs, rejects overflow).
+
+There is still no OS file/console/pipe I/O: the VM and native build only
+expose the print builtins, `extern "C"` declarations check and own clean but
 the native link pipeline is freestanding (libc symbols fail with
-`unresolved external function in executable [E0000]`) and the VM has no extern
-C dispatch (`E0100` on call), so file/`fs`/`os`/`process` APIs cannot be built
-on libc yet. Buffered writers and `Read`/`Write` traits remain planned per
+`unresolved external function in executable [E0000]`) and the VM has no
+extern-C dispatch (`E0100` on call), so file/`fs`/`os`/`process` APIs cannot
+be built on libc yet. Trait-based `Read`/`Write` interfaces remain planned per
 `spec/stdlib.md` §18.4.
+
+## `stdlib/time.lore`
+
+Pure calendar arithmetic plus thin wrappers over the existing timer builtins;
+no libc `time`/timezone database is used:
+
+- `is_leap_year(year) -> bool`, `days_in_month(year, month) -> i32`,
+  `days_in_year(year) -> i32`, `day_of_year(year, month, day) -> i32`
+- Proleptic Gregorian conversions (Howard Hinnant algorithms):
+  `days_from_civil(year, month, day) -> i64`, `civil_from_days(days) -> Date`
+  (`Date { year: i64, month: i32, day: i32 }`), `weekday_from_days(days) -> i32`
+  (0 = Sunday; day 0 = 1970-01-01 was Thursday), `iso_weekday_from_days`
+  (1 = Monday .. 7 = Sunday)
+- Formatting: `format_date(year, month, day)`, `format_date_from_days(days)`
+  (`YYYY-MM-DD`), `datetime_from_epoch_seconds(secs) -> DateTime`,
+  `format_datetime(secs)` (`YYYY-MM-DDTHH:MM:SSZ`, UTC only, floor semantics
+  for negative seconds so `-1` is `1969-12-31T23:59:59Z`)
+- Clock wrappers: `clock_ns()` (monotonic nanoseconds via `monotonic_ns`),
+  `sleep_nanoseconds(ns)`, `sleep_microseconds(us)`, `sleep_milliseconds(ms)`
+  (return false if interrupted/cancelled), `elapsed_since_ns(start_ns)`
+  (clamped at 0)
+
+Limitations: no wall-clock epoch source, timezone/offset conversion, civil
+timezone-aware date arithmetic beyond epoch days, calendar parsing, or
+duration formatting/ZonedDateTime APIs; `clock_ns` is monotonic and unrelated
+to Unix epoch time.
 
 ## `stdlib/testing.lore`
 
@@ -468,15 +550,17 @@ python3 tests/stdlib/test_stdlib.py
 The harness (`tests/stdlib/test_stdlib.py`, Python stdlib `unittest`) checks:
 
 1. Every `stdlib/*.lore` file passes `build/lang check` and `build/lang own`
-   with exit 0 (and the expected twenty-one modules exist).
+   with exit 0 (and the expected twenty-two modules exist).
 2. Each driver (`tests/stdlib/driver_*.lore`) is a standalone program that
    imports its stdlib module (`import std::math;`, `math::gcd_i32(...)`) and is
    executed with `build/lang run`; stdout is compared exactly.
 3. Every driver (including `format`, `float`, `hash`, `encoding`,
    `containers`, `crypto`, `blake3`, `compress`, `unicode`, `toml`, `proptest`,
-   `json`, `csv` and `regex`) is also built with `build/lang build` and the
-   resulting native binaries are checked for byte-identical stdout and exit
-   status. The `containers` driver exercises `VecI32`/`MapI32`/`SetI32`;
+   `json`, `csv`, `regex` and `time`) is also built with `build/lang build` and
+   the resulting native binaries are checked for byte-identical stdout and exit
+   status. The `containers` driver exercises `VecI32`/`VecI64`/`MapI32`/`SetI32`;
+   `time` exercises the deterministic calendar/formatting helpers plus
+   `clock_ns`/`sleep_ns(0)` completion;
    `sync`/`tasks` are not part of this deterministic driver table because they
    depend on threads/timing.
 4. Module-linking tests cover local relative imports (`import util;`), nested
@@ -537,11 +621,11 @@ the project does not have yet:
 - **Mutation**: VM parameters are passed by value, so `mut` parameter helpers
   such as in-place swap are deferred until reference/place semantics reach the
   VM.
-- **Containers**: `VecI32`/`MapI32`/`SetI32` are fixed-capacity (16)
+- **Containers**: `VecI32`/`VecI64`/`MapI32`/`SetI32` are fixed-capacity (16)
   monomorphic structs with functional copy-and-return updates. Growable
   heap-backed generic `Vec[T]`/`Map[K, V]`/`Set[T]` need generic struct
-  constructors (`E0201`) and dynamic allocation/slices. `f64`/`str`/`u64`
-  container variants and iteration helpers are not implemented.
+  constructors (`E0201`) and dynamic allocation/slices. `f64`/`str`/`u32`
+  container variants and iteration/callback helpers are not implemented.
 - **Formatting**: integer/bool/hex formatting and deterministic `f64_to_str`
   / `f64_fixed` exist (`stdlib/format.lore`); shortest-roundtrip float
   formatting, width/alignment specifiers other than left zero/space padding,
@@ -549,9 +633,11 @@ the project does not have yet:
 - **Hashes / crypto**: non-cryptographic FNV-1a/DJB2/CRC-32/Adler-32 and
   wrapping arithmetic exist (`stdlib/hash.lore`); pure-Lang SHA-256 and
   HMAC-SHA256 exist (`stdlib/crypto.lore`); pure-Lang BLAKE3 hash mode exists
-  for single-chunk inputs <= 1024 bytes (`stdlib/blake3.lore`). BLAKE3
-  multi-chunk tree hashing/keyed/derive modes, constant-time compares and
-  streaming hash state are not implemented.
+  for single-chunk inputs <= 1024 bytes (`stdlib/blake3.lore`). The
+  non-cryptographic hashes have incremental init/update/final state;
+  cryptographic streaming state (SHA-256/HMAC/BLAKE3 chunk state), BLAKE3
+  multi-chunk tree hashing/keyed/derive modes and constant-time compares are
+  not implemented.
 - **Encodings**: hex, Base64 and percent encodings plus raw `byte_to_str`
   exist (`stdlib/encoding.lore`); binary-buffer/streaming APIs and other radix
   encodings are not implemented.
@@ -561,11 +647,15 @@ the project does not have yet:
   AST parsing/serialization, pretty-printing, full TOML (floats, dates,
   inline/multi-line values), and CSV multi-line quoted fields are not
   implemented.
-- **Compression**: PackBits-style RLE exists (`stdlib/compress.lore`);
-  DEFLATE/zlib, Huffman/LZ77, and streaming compression are not implemented.
-- **Unicode**: UTF-8 validation/decoding/encoding, codepoint slicing and
-  ASCII case mapping exist (`stdlib/unicode.lore`); full Unicode case mapping,
-  normalization, grapheme segmentation and collation are not implemented.
+- **Compression**: PackBits-style RLE and a bounded-window LZ77/LZSS token
+  codec exist (`stdlib/compress.lore`); RFC 1950/1951 DEFLATE/zlib framing,
+  Huffman coding, dynamic blocks and streaming compression are not
+  implemented.
+- **Unicode**: UTF-8 validation/error offsets/decoding/encoding, codepoint
+  slicing, ASCII plus simple Latin-1/Greek/Cyrillic case mapping and
+  approximate UAX #29 grapheme clusters exist (`stdlib/unicode.lore`); full
+  Unicode case mapping (expansions, titlecase, other scripts), the complete
+  grapheme property table, normalization and collation are not implemented.
 - **Regex**: subset matcher exists (`stdlib/regex.lore`); alternation,
   grouping, backreferences, Unicode classes, captures and linear-time engines
   are not implemented.
@@ -577,7 +667,9 @@ the project does not have yet:
   (no heap container allocation or generic constructors), `fs`/`os`/`process`
   helpers (no pure-Lang path: the native link pipeline is freestanding with no
   libc symbols and the VM has no extern-C dispatch; see the `io` section),
-  file and buffered I/O, wall-clock/calendar `time` helpers (only monotonic
-  `now_ns` via `tasks`), full TOML, JSON AST/pretty printer, DEFLATE/zlib,
-  multi-chunk BLAKE3/streaming crypto, `verify` helpers, and generics-based
+  file/pipe/network I/O and trait-based readers/writers, wall-clock epoch
+  access, timezone conversion and calendar parsing (the deterministic
+  calendar/formatting and monotonic clock helpers exist in `stdlib/time.lore`),
+  full TOML, JSON AST/pretty printer, DEFLATE/zlib/Huffman, multi-chunk
+  BLAKE3 and streaming crypto, `verify` helpers, and generics-based
   combinators.

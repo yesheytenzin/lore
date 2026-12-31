@@ -69,5 +69,24 @@ fn main() -> i32 {
   print_nl();
   print_i32(collections::set_i32_len(s));
   print_nl();
+  collections::VecI64 v64 = collections::vec_i64_new();
+  v64 = collections::vec_i64_push(v64, 10000000000i64);
+  v64 = collections::vec_i64_push(v64, -3i64);
+  v64 = collections::vec_i64_push(v64, 7i64);
+  print_i32(collections::vec_i64_len(v64));
+  print_nl();
+  print_i64(collections::vec_i64_sum(v64));
+  print_nl();
+  print_i32(collections::vec_i64_index_of(v64, -3i64));
+  print_nl();
+  print_bool(collections::vec_i64_contains(v64, 99i64));
+  print_nl();
+  v64 = collections::vec_i64_set(v64, 2, 8i64);
+  v64 = collections::vec_i64_pop(v64);
+  print_i64(collections::vec_i64_sum(v64));
+  print_nl();
+  v64 = collections::vec_i64_clear(v64);
+  print_bool(collections::vec_i64_is_empty(v64));
+  print_nl();
   return 0;
 }

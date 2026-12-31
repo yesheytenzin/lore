@@ -71,6 +71,7 @@ class StdlibFilesTest(unittest.TestCase):
                 "tasks.lore",
                 "testing.lore",
                 "text.lore",
+                "time.lore",
                 "toml.lore",
                 "unicode.lore",
             ],
@@ -107,7 +108,7 @@ class StdlibExecutionTest(unittest.TestCase):
         "collections": ("driver_collections.lore", "12\n11\n25\ntrue\n", 0),
         "io": (
             "driver_io.lore",
-            "ab\nline\n42\n-7\n9\n10\ntrue\n",
+            'ab\nline\n42\n-7\n9\n10\ntrue\n8\n3\nfalse\nx=7\ntrue\nx=7\ntrue8\ntrue\none\n5\n-42 99\ntrue\nlast\ntrue\ntrue\n-1\ntrue\n-42\n5\nfalse\n',
             0,
         ),
         "testing": ("driver_testing.lore", "testing-ok\n", 0),
@@ -120,9 +121,7 @@ class StdlibExecutionTest(unittest.TestCase):
         ),
         "hash": (
             "driver_hash.lore",
-            "811c9dc5\ne40c292c\nbf9cf968\n1a47e90b\n"
-            "af63dc4c8601ec8c\n85944171f73967e8\n00001505\nfde460be\n"
-            "cbf43926\n11e60398\ntrue\n",
+            '811c9dc5\ne40c292c\nbf9cf968\n1a47e90b\naf63dc4c8601ec8c\n85944171f73967e8\n00001505\nfde460be\ncbf43926\n11e60398\ntrue\n8618312879776256743\n3582672807\n193485963\n3421780262\n436929629\ntrue\n',
             0,
         ),
         "encoding": (
@@ -165,14 +164,12 @@ class StdlibExecutionTest(unittest.TestCase):
         ),
         "containers": (
             "driver_containers.lore",
-            "3\n60\n1\n-1\n30,10\n2\nfalse\ntrue\n3\n71\n300\n"
-            "true\nfalse\n2\n44\n3\ntrue\nfalse\n2\n",
+            '3\n60\n1\n-1\n30,10\n2\nfalse\ntrue\n3\n71\n300\ntrue\nfalse\n2\n44\n3\ntrue\nfalse\n2\n3\n10000000004\n1\nfalse\n9999999997\ntrue\n',
             0,
         ),
         "unicode": (
             "driver_unicode.lore",
-            "true\n5\n233\nf09f9880\nfalse\nfalse\n"
-            "\u00e9llo\nABC\u00e9\nabc\n-1\nhi\nbcd\n2\n4\n\nU+00E9\n",
+            'true\n5\n233\nf09f9880\nfalse\nfalse\néllo\nABCé\nabc\n-1\nhi\nbcd\n2\n4\n\nU+00E9\n-1\n0\n1\n1\nàé\nÉ\ntrue\ntrue\ntrue\n1\n2\n3\n1\n1\n-1\n3\né\nx\n',
             0,
         ),
         "float": (
@@ -183,8 +180,7 @@ class StdlibExecutionTest(unittest.TestCase):
         ),
         "compress": (
             "driver_compress.lore",
-            "fa61fe62fe630064\naaaaaaabbbcccd\ntrue\ntrue\ntrue\ntrue\n"
-            "true\nfalse\nfalse\n-30\n0\n",
+            'fa61fe62fe630064\naaaaaaabbbcccd\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\nfalse\n-30\n0\ntrue\ntrue\ntrue\nfalse\nabracadabra abracadabra abracadabra\n0200000002610200\n-17\n',
             0,
         ),
         "blake3": (
@@ -208,6 +204,11 @@ class StdlibExecutionTest(unittest.TestCase):
             "1\n100\n3\n0\n8\ntrue\n",
             0,
         ),
+        "time": (
+            "driver_time.lore",
+            'true\nfalse\n29\n61\n1970-01-01\n2024-02-29\n4\n4\n1970-01-01T00:00:00Z\n1969-12-31T23:59:59Z\n2024-02-29T00:00:00Z\n1969-12-31\n2000/3\n23\ntrue\ntrue\n',
+            0,
+        ),
     }
 
     def test_namespaced_drivers_vm(self):
@@ -229,7 +230,7 @@ class StdlibExecutionTest(unittest.TestCase):
                      "core", "collections", "format", "hash", "encoding",
                      "containers", "crypto", "json", "csv", "regex",
                      "unicode", "float", "compress", "blake3", "toml",
-                     "proptest"]
+                     "proptest", "time"]
         with make_temp_dir() as tmp:
             for module in buildable:
                 driver_name, expected_out, expected_rc = self.DRIVERS[module]

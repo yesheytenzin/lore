@@ -462,3 +462,99 @@ pub fn set_i32_remove(s: SetI32, key: i32) -> SetI32 {
   out.len = out.len - 1;
   return out;
 }
+
+// ---- fixed-capacity VecI64 ----------------------------------------------
+//
+// `i64` counterpart of `VecI32` (capacity 16, functional update API);
+// `VecI32` is monomorphic, so 64-bit helpers are provided separately.
+
+/// Fixed-capacity (16) `i64` vector. `len` entries of `data` are live.
+pub struct VecI64 {
+  data: i64[16],
+  len: i32,
+}
+
+fn zero_i64_16() -> i64[16] {
+  return [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+          0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+}
+
+/// Empty `i64` vector.
+pub fn vec_i64_new() -> VecI64 {
+  return VecI64(zero_i64_16(), 0);
+}
+
+/// Number of live elements.
+pub fn vec_i64_len(v: VecI64) -> i32 { return v.len; }
+
+/// True when the vector has no live elements.
+pub fn vec_i64_is_empty(v: VecI64) -> bool { return v.len == 0; }
+
+/// True when the vector is at capacity.
+pub fn vec_i64_is_full(v: VecI64) -> bool { return v.len == 16; }
+
+/// Element at `idx`; out-of-range indices trap `R0001`.
+pub fn vec_i64_get(v: VecI64, idx: i32) -> i64 { return v.data[idx]; }
+
+/// Return a copy with `idx` set to `value`; out-of-range leaves a copy.
+pub fn vec_i64_set(v: VecI64, idx: i32, value: i64) -> VecI64 {
+  if idx < 0 || idx >= v.len {
+    i64[16] keep = v.data;
+    return VecI64(keep, v.len);
+  }
+  VecI64 out = v;
+  out.data[idx] = value;
+  return out;
+}
+
+/// Append `value`; when full the input is returned unchanged.
+pub fn vec_i64_push(v: VecI64, value: i64) -> VecI64 {
+  if v.len >= 16 {
+    i64[16] keep = v.data;
+    return VecI64(keep, v.len);
+  }
+  VecI64 out = v;
+  out.data[out.len] = value;
+  out.len = out.len + 1;
+  return out;
+}
+
+/// Remove the last element; empty input is returned unchanged.
+pub fn vec_i64_pop(v: VecI64) -> VecI64 {
+  if v.len == 0 { return v; }
+  VecI64 out = v;
+  out.len = out.len - 1;
+  return out;
+}
+
+/// Sum of all live elements.
+pub fn vec_i64_sum(v: VecI64) -> i64 {
+  i64 total = 0i64;
+  i32 i = 0;
+  while i < v.len {
+    total = total + v.data[i];
+    i = i + 1;
+  }
+  return total;
+}
+
+/// Index of the first `target`, or -1.
+pub fn vec_i64_index_of(v: VecI64, target: i64) -> i32 {
+  i32 i = 0;
+  while i < v.len {
+    if v.data[i] == target { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// True when `target` is present.
+pub fn vec_i64_contains(v: VecI64, target: i64) -> bool {
+  return vec_i64_index_of(v, target) >= 0;
+}
+
+/// Drop every element.
+pub fn vec_i64_clear(v: VecI64) -> VecI64 {
+  i64[16] keep = v.data;
+  return VecI64(keep, 0);
+}

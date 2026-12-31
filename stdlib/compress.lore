@@ -125,3 +125,178 @@ pub fn rle_savings(s: str) -> i64 {
   i64 b = str_len(rle_encode(s)) as i64;
   return b - a;
 }
+
+// ---- LZSS-style LZ77 token codec (not DEFLATE) ---------------------------
+//
+// A bounded-window LZ77 subset using a simple byte-aligned token format:
+//   header: 4-byte little-endian token count
+//   groups: one flag byte (bit i, LSB first, 1 = match for token i in the
+//           group) followed by up to 8 token payloads
+//   literal payload: 1 byte
+//   match payload:   1 byte (length - 3, 0..=255 => length 3..=258)
+//                    followed by 1 byte (distance - 1, 0..=255 => 1..=256)
+// Overlapping matches (distance < length) are permitted; the decoder copies
+// byte-by-byte from the growing output. This is a real LZ77 codec, but it is
+// not RFC 1950/1951 DEFLATE: there are no Huffman codes or zlib headers.
+
+fn min_usize(a: usize, b: usize) -> usize {
+  if a < b { return a; }
+  return b;
+}
+
+fn lzss_flush_group(out: str, flags: i32, body: str, count: i32) -> str {
+  str t = str_concat(out, encoding::byte_to_str(flags as u8));
+  return str_concat(t, body);
+}
+
+/// Encode `s` with the bounded-window LZ77 (LZSS-style) token format.
+pub fn lz77_encode(s: str) -> str {
+  usize n = str_len(s);
+  str out = "";
+  str group_body = "";
+  i32 group_flags = 0;
+  i32 group_count = 0;
+  i32 tokens = 0;
+  usize i = 0usize;
+  while i < n {
+    usize max_len = min_usize(258usize, n - i);
+    usize best_len = 0usize;
+    usize best_dist = 0usize;
+    if i > 0usize && max_len >= 3usize {
+      usize d = 1usize;
+      while d <= 256usize && d <= i {
+        if s[i - d] == s[i] {
+          usize len = 0usize;
+          while len < max_len && s[i - d + len] == s[i + len] {
+            len = len + 1usize;
+          }
+          if len >= 3usize && len > best_len {
+            best_len = len;
+            best_dist = d;
+            if len == max_len { break; }
+          }
+        }
+        d = d + 1usize;
+      }
+    }
+    if best_len >= 3usize {
+      str tok = encoding::byte_to_str((best_len - 3usize) as u8);
+      tok = str_concat(tok, encoding::byte_to_str((best_dist - 1usize) as u8));
+      group_body = str_concat(group_body, tok);
+      group_flags = group_flags | (1 << group_count);
+      group_count = group_count + 1;
+      tokens = tokens + 1;
+      i = i + best_len;
+    } else {
+      group_body = str_concat(group_body, encoding::byte_to_str(s[i]));
+      group_count = group_count + 1;
+      tokens = tokens + 1;
+      i = i + 1usize;
+    }
+    if group_count == 8 {
+      out = lzss_flush_group(out, group_flags, group_body, group_count);
+      group_body = "";
+      group_flags = 0;
+      group_count = 0;
+    }
+  }
+  if group_count > 0 {
+    out = lzss_flush_group(out, group_flags, group_body, group_count);
+  }
+  u32 tc = tokens as u32;
+  str header = encoding::byte_to_str((tc & 255u32) as u8);
+  header = str_concat(header, encoding::byte_to_str((tc >> 8u32 & 255u32) as u8));
+  header = str_concat(header, encoding::byte_to_str((tc >> 16u32 & 255u32) as u8));
+  header = str_concat(header, encoding::byte_to_str((tc >> 24u32 & 255u32) as u8));
+  return str_concat(header, out);
+}
+
+/// Decode the LZ77 token stream produced by `lz77_encode`. Well-formed input
+/// round-trips exactly; malformed input returns the prefix decoded before the
+/// error.
+pub fn lz77_decode(s: str) -> str {
+  usize n = str_len(s);
+  if n < 4usize { return ""; }
+  i32 tokens = (s[0] as i32) | ((s[1] as i32) << 8) |
+               ((s[2] as i32) << 16) | ((s[3] as i32) << 24);
+  usize pos = 4usize;
+  str out = "";
+  i32 t = 0;
+  i32 flags = 0;
+  while t < tokens {
+    if (t % 8) == 0 {
+      if pos >= n { return out; }
+      flags = s[pos] as i32;
+      pos = pos + 1usize;
+    }
+    bool is_match = ((flags >> (t % 8)) & 1) != 0;
+    if !is_match {
+      if pos >= n { return out; }
+      out = str_concat(out, encoding::byte_to_str(s[pos]));
+      pos = pos + 1usize;
+    } else {
+      if pos + 2usize > n { return out; }
+      usize len = (s[pos] as usize) + 3usize;
+      usize dist = (s[pos + 1usize] as usize) + 1usize;
+      pos = pos + 2usize;
+      usize produced = str_len(out);
+      if dist > produced { return out; }
+      usize k = 0usize;
+      while k < len {
+        usize src = str_len(out) - dist;
+        out = str_concat(out, encoding::byte_to_str(out[src]));
+        k = k + 1usize;
+      }
+    }
+    t = t + 1;
+  }
+  return out;
+}
+
+/// True when `s` is a complete, structurally valid LZ77 token stream with no
+/// trailing bytes and no out-of-range back-references.
+pub fn lz77_is_valid(s: str) -> bool {
+  usize n = str_len(s);
+  if n < 4usize { return false; }
+  i32 tokens = (s[0] as i32) | ((s[1] as i32) << 8) |
+               ((s[2] as i32) << 16) | ((s[3] as i32) << 24);
+  if tokens < 0 { return false; }
+  usize pos = 4usize;
+  usize produced = 0usize;
+  i32 t = 0;
+  i32 flags = 0;
+  while t < tokens {
+    if (t % 8) == 0 {
+      if pos >= n { return false; }
+      flags = s[pos] as i32;
+      pos = pos + 1usize;
+    }
+    bool is_match = ((flags >> (t % 8)) & 1) != 0;
+    if !is_match {
+      if pos >= n { return false; }
+      pos = pos + 1usize;
+      produced = produced + 1usize;
+    } else {
+      if pos + 2usize > n { return false; }
+      usize len = (s[pos] as usize) + 3usize;
+      usize dist = (s[pos + 1usize] as usize) + 1usize;
+      pos = pos + 2usize;
+      if dist > produced { return false; }
+      produced = produced + len;
+    }
+    t = t + 1;
+  }
+  return pos == n;
+}
+
+/// True when `lz77_decode(lz77_encode(s))` reproduces `s` byte-for-byte.
+pub fn lz77_roundtrips(s: str) -> bool {
+  return lz77_decode(lz77_encode(s)) == s;
+}
+
+/// Encoded byte length minus input length (negative = smaller).
+pub fn lz77_savings(s: str) -> i64 {
+  i64 a = str_len(s) as i64;
+  i64 b = str_len(lz77_encode(s)) as i64;
+  return b - a;
+}

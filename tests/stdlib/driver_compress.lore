@@ -25,5 +25,20 @@ fn main() -> i32 {
   print_nl();
   print_i64(compress::rle_savings(""));
   print_nl();
+  str lz = compress::lz77_encode("abracadabra abracadabra abracadabra");
+  print_bool(compress::lz77_roundtrips(""));
+  print_nl();
+  print_bool(compress::lz77_roundtrips(lz));
+  print_nl();
+  print_bool(compress::lz77_is_valid(lz));
+  print_nl();
+  print_bool(compress::lz77_is_valid("\x00\x00\x00\x00\x00"));
+  print_nl();
+  print_str(compress::lz77_decode(lz));
+  print_nl();
+  print_str(encoding::hex_encode(compress::lz77_encode("aaaaaa")));
+  print_nl();
+  print_i64(compress::lz77_savings("abracadabra abracadabra abracadabra"));
+  print_nl();
   return 0;
 }

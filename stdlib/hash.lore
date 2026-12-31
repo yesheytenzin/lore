@@ -136,3 +136,115 @@ pub fn mix_u64(x: u64) -> u64 {
   z = mul_wrap_u64(z ^ (z >> 27u64), 10723151780598845931u64);
   return z ^ (z >> 31u64);
 }
+
+// ---- incremental (streaming) hash state ----------------------------------
+//
+// Each hash exposes an init/update/final triple so callers can hash data
+// incrementally without concatenating large strings. `*_update` takes the
+// previous state and a chunk and returns the new state; `*_final` returns the
+// same digest value as the one-shot function. All states are plain integers.
+
+/// Initial FNV-1a 32-bit state.
+pub fn fnv1a_32_init() -> u64 { return 2166136261u64; }
+
+/// Fold one chunk into an FNV-1a 32-bit state.
+pub fn fnv1a_32_update(state: u64, s: str) -> u64 {
+  u64 h = state & 4294967295u64;
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    u64 b = s[i] as u64;
+    h = ((h ^ b) * 16777619u64) & 4294967295u64;
+    i = i + 1;
+  }
+  return h;
+}
+
+/// Finalize an FNV-1a 32-bit state.
+pub fn fnv1a_32_final(state: u64) -> u32 { return (state & 4294967295u64) as u32; }
+
+/// Initial FNV-1a 64-bit state.
+pub fn fnv1a_64_init() -> u64 { return 14695981039346656037u64; }
+
+/// Fold one chunk into an FNV-1a 64-bit state.
+pub fn fnv1a_64_update(state: u64, s: str) -> u64 {
+  u64 h = state;
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    h = h ^ (s[i] as u64);
+    h = mul_wrap_u64(h, 1099511628211u64);
+    i = i + 1;
+  }
+  return h;
+}
+
+/// Finalize an FNV-1a 64-bit state.
+pub fn fnv1a_64_final(state: u64) -> u64 { return state; }
+
+/// Initial DJB2 32-bit state.
+pub fn djb2_32_init() -> u64 { return 5381u64; }
+
+/// Fold one chunk into a DJB2 32-bit state.
+pub fn djb2_32_update(state: u64, s: str) -> u64 {
+  u64 h = state & 4294967295u64;
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    h = (((h << 5u64) & 4294967295u64) + h + (s[i] as u64)) & 4294967295u64;
+    i = i + 1;
+  }
+  return h;
+}
+
+/// Finalize a DJB2 32-bit state.
+pub fn djb2_32_final(state: u64) -> u32 { return (state & 4294967295u64) as u32; }
+
+/// Initial CRC-32 state (post-inversion accumulator).
+pub fn crc32_init() -> u32 { return 4294967295u32; }
+
+/// Fold one chunk into a CRC-32 state.
+pub fn crc32_update(state: u32, s: str) -> u32 {
+  u32 crc = state;
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    crc = crc ^ (s[i] as u32);
+    i32 bit = 0;
+    while bit < 8 {
+      u32 low = crc & 1u32;
+      crc = crc >> 1u32;
+      if low == 1u32 { crc = crc ^ 3988292384u32; }
+      bit = bit + 1;
+    }
+    i = i + 1;
+  }
+  return crc;
+}
+
+/// Finalize a CRC-32 state (applies the final XOR).
+pub fn crc32_final(state: u32) -> u32 { return state ^ 4294967295u32; }
+
+/// Combined Adler-32 streaming state: low 32 bits are `a`, high 32 bits `b`.
+pub fn adler32_init() -> u64 { return 1u64; }
+
+/// Fold one chunk into an Adler-32 streaming state.
+pub fn adler32_update(state: u64, s: str) -> u64 {
+  u64 a = state & 4294967295u64;
+  u64 b = (state >> 32u64) & 4294967295u64;
+  usize n = str_len(s);
+  usize i = 0;
+  while i < n {
+    a = (a + (s[i] as u64)) % 65521u64;
+    b = (b + a) % 65521u64;
+    i = i + 1;
+  }
+  return (b << 32u64) | a;
+}
+
+/// Finalize an Adler-32 streaming state to the standard 32-bit checksum.
+pub fn adler32_final(state: u64) -> u32 {
+  u64 a = state & 4294967295u64;
+  u64 b = (state >> 32u64) & 4294967295u64;
+  return ((b << 16u64) | a) as u32;
+}

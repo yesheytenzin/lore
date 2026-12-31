@@ -1,0 +1,216 @@
+// Lang standard library: deterministic calendar arithmetic and thin clock
+// wrappers over the available timer builtins.
+//
+// No libc or timezone database is available in the freestanding native build
+// and the VM has no extern-C dispatch, so this module provides pure proleptic
+// Gregorian calendar conversions (Howard Hinnant's civil/days algorithms)
+// plus monotonic clock/sleep wrappers around `monotonic_ns`/`sleep_ns`.
+// Wall-clock epoch access, timezone conversion and calendar parsing remain
+// documented gaps in docs/stdlib.md.
+
+import std::format;
+
+/// Civil calendar date (proleptic Gregorian).
+pub struct Date {
+  year: i64,
+  month: i32,
+  day: i32,
+}
+
+/// Seconds since the Unix epoch split into UTC calendar fields
+/// (1970-01-01T00:00:00Z is day 0, second 0).
+pub struct DateTime {
+  year: i64,
+  month: i32,
+  day: i32,
+  hour: i32,
+  minute: i32,
+  second: i32,
+}
+
+
+/// True when `year` is a leap year in the proleptic Gregorian calendar.
+pub fn is_leap_year(year: i64) -> bool {
+  if (year % 4i64) != 0i64 { return false; }
+  if (year % 100i64) != 0i64 { return true; }
+  return (year % 400i64) == 0i64;
+}
+
+/// Number of days in `month` (1..12) of `year`; 0 for an invalid month.
+pub fn days_in_month(year: i64, month: i32) -> i32 {
+  if month == 1 { return 31; }
+  if month == 2 {
+    if is_leap_year(year) { return 29; }
+    return 28;
+  }
+  if month == 3 { return 31; }
+  if month == 4 { return 30; }
+  if month == 5 { return 31; }
+  if month == 6 { return 30; }
+  if month == 7 { return 31; }
+  if month == 8 { return 31; }
+  if month == 9 { return 30; }
+  if month == 10 { return 31; }
+  if month == 11 { return 30; }
+  if month == 12 { return 31; }
+  return 0;
+}
+
+/// Number of days in `year` (365 or 366).
+pub fn days_in_year(year: i64) -> i32 {
+  if is_leap_year(year) { return 366; }
+  return 365;
+}
+
+fn floor_div_i64(a: i64, b: i64) -> i64 {
+  i64 q = a / b;
+  i64 r = a % b;
+  if r != 0i64 && ((r < 0i64) != (b < 0i64)) {
+    q = q - 1i64;
+  }
+  return q;
+}
+
+fn floor_mod_i64(a: i64, b: i64) -> i64 {
+  i64 r = a % b;
+  if r != 0i64 && ((r < 0i64) != (b < 0i64)) {
+    r = r + b;
+  }
+  return r;
+}
+
+/// Days since 1970-01-01 for a Gregorian civil date (`month` 1..12, `day`
+/// 1..31). Out-of-range months/days are normalized arithmetically, matching
+/// the algorithm's mathematical extension rather than rejecting input.
+pub fn days_from_civil(year: i64, month: i32, day: i32) -> i64 {
+  i64 y = year;
+  i64 m = month as i64;
+  if m <= 2i64 { y = y - 1i64; }
+  i64 era = floor_div_i64(y, 400i64);
+  i64 yoe = y - era * 400i64;
+  i64 mp = m + 9i64;
+  if m > 2i64 { mp = m - 3i64; }
+  i64 doy = (153i64 * mp + 2i64) / 5i64 + (day as i64) - 1i64;
+  i64 doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy;
+  return era * 146097i64 + doe - 719468i64;
+}
+
+/// Inverse of `days_from_civil`.
+pub fn civil_from_days(days: i64) -> Date {
+  i64 z = days + 719468i64;
+  i64 era = floor_div_i64(z, 146097i64);
+  i64 doe = z - era * 146097i64;
+  i64 yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) /
+            365i64;
+  i64 y = yoe + era * 400i64;
+  i64 doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64);
+  i64 mp = (5i64 * doy + 2i64) / 153i64;
+  i64 d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64;
+  i64 m = mp + 3i64;
+  if mp >= 10i64 { m = mp - 9i64; }
+  if m <= 2i64 { y = y + 1i64; }
+  return Date(y, m as i32, d as i32);
+}
+
+/// Day of year in 1..=366 for a civil date.
+pub fn day_of_year(year: i64, month: i32, day: i32) -> i32 {
+  i32 total = day;
+  i32 m = 1;
+  while m < month {
+    total = total + days_in_month(year, m);
+    m = m + 1;
+  }
+  return total;
+}
+
+/// Weekday for an epoch day: 0 = Sunday, 1 = Monday, ..., 6 = Saturday.
+/// 1970-01-01 (day 0) was a Thursday.
+pub fn weekday_from_days(days: i64) -> i32 {
+  i64 w = floor_mod_i64(days + 4i64, 7i64);
+  return w as i32;
+}
+
+/// ISO weekday for an epoch day: 1 = Monday ... 7 = Sunday.
+pub fn iso_weekday_from_days(days: i64) -> i32 {
+  i32 w = weekday_from_days(days);
+  if w == 0 { return 7; }
+  return w;
+}
+
+fn pad2(x: i32) -> str {
+  return format::pad_zero_left(format::i32_to_str(x), 2usize);
+}
+
+fn pad4(x: i64) -> str {
+  return format::pad_zero_left(format::i64_to_str(x), 4usize);
+}
+
+/// Format an epoch day as `YYYY-MM-DD`.
+pub fn format_date_from_days(days: i64) -> str {
+  Date d = civil_from_days(days);
+  str out = pad4(d.year);
+  out = format::concat3(out, "-", pad2(d.month));
+  out = format::concat3(out, "-", pad2(d.day));
+  return out;
+}
+
+/// Format a Gregorian civil date as `YYYY-MM-DD`.
+pub fn format_date(year: i64, month: i32, day: i32) -> str {
+  return format_date_from_days(days_from_civil(year, month, day));
+}
+
+/// Split Unix-epoch seconds into UTC calendar fields (floor semantics for
+/// negative values, so seconds = -1 is 1969-12-31T23:59:59Z).
+pub fn datetime_from_epoch_seconds(secs: i64) -> DateTime {
+  i64 day = floor_div_i64(secs, 86400i64);
+  i64 rem = secs - day * 86400i64;
+  Date d = civil_from_days(day);
+  i64 hour = rem / 3600i64;
+  i64 minute = (rem % 3600i64) / 60i64;
+  i64 second = rem % 60i64;
+  return DateTime(d.year, d.month, d.day, hour as i32,
+                  minute as i32, second as i32);
+}
+
+/// Format Unix-epoch seconds as `YYYY-MM-DDTHH:MM:SSZ` (UTC, no timezone
+/// conversion).
+pub fn format_datetime(secs: i64) -> str {
+  DateTime dt = datetime_from_epoch_seconds(secs);
+  str out = pad4(dt.year);
+  out = format::concat3(out, "-", pad2(dt.month));
+  out = format::concat3(out, "-", pad2(dt.day));
+  out = format::concat3(out, "T", pad2(dt.hour));
+  out = format::concat3(out, ":", pad2(dt.minute));
+  out = format::concat3(out, ":", pad2(dt.second));
+  return format::concat3(out, "Z", "");
+}
+
+/// Current monotonic clock reading in nanoseconds (wraps `monotonic_ns`).
+/// Monotonic only; it has no wall-clock epoch relationship.
+pub fn clock_ns() -> i64 {
+  return monotonic_ns();
+}
+
+/// Sleep for `ns` nanoseconds (wraps `sleep_ns`). Returns false when
+/// interrupted/cancelled.
+pub fn sleep_nanoseconds(ns: i64) -> bool {
+  return sleep_ns(ns);
+}
+
+/// Sleep for `us` microseconds.
+pub fn sleep_microseconds(us: i64) -> bool {
+  return sleep_ns(us * 1000i64);
+}
+
+/// Sleep for `ms` milliseconds.
+pub fn sleep_milliseconds(ms: i64) -> bool {
+  return sleep_ns(ms * 1000000i64);
+}
+
+/// Non-negative elapsed nanoseconds since `start_ns` (clamped at 0).
+pub fn elapsed_since_ns(start_ns: i64) -> i64 {
+  i64 now = monotonic_ns();
+  i64 d = now - start_ns;
+  if d < 0i64 { return 0i64; }
+  return d;
+}

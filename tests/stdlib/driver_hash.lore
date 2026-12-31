@@ -28,5 +28,18 @@ fn main() -> i32 {
   bool mul_big = hash::mul_wrap_u64(10000000000000000000u64, 10000000000000000000u64) == 687399551400673280u64;
   print_bool(wrap_ok && sub_ok && mul_ok && mul_big);
   print_nl();
+  u64 s64 = hash::fnv1a_64_update(hash::fnv1a_64_update(hash::fnv1a_64_init(), "hello"), " world");
+  print_u64(hash::fnv1a_64_final(s64));
+  print_nl();
+  print_u32(hash::fnv1a_32_final(hash::fnv1a_32_update(hash::fnv1a_32_init(), "hello world")));
+  print_nl();
+  print_u32(hash::djb2_32_final(hash::djb2_32_update(hash::djb2_32_update(hash::djb2_32_init(), "ab"), "c")));
+  print_nl();
+  print_u32(hash::crc32_final(hash::crc32_update(hash::crc32_update(hash::crc32_init(), "1234"), "56789")));
+  print_nl();
+  print_u32(hash::adler32_final(hash::adler32_update(hash::adler32_update(hash::adler32_init(), "hello"), " world")));
+  print_nl();
+  print_bool(hash::fnv1a_64_final(hash::fnv1a_64_update(hash::fnv1a_64_init(), "hello world")) == hash::fnv1a_64("hello world"));
+  print_nl();
   return 0;
 }
