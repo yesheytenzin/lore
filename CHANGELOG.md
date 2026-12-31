@@ -72,6 +72,20 @@
   builtins and all compact enum layouts (`PACK_BOOL`/`PACK_WORD32`/
   `PACK_FIELDS`), with qemu parity vs direct AArch64 under decl/compact/
   min-size and expanded conformance fixtures; docs updated.
+- Direct x86-64 packed `u64` multiply vectorization: SSE2 `pmuludq` cross
+  terms (`a_lo*b_lo + ((a_hi*b_lo + a_lo*b_hi) << 32)` modulo 2^64) plus a
+  matching scalar-tail `imulq`, with O0/O1/O2 differential parity and
+  odd-tail coverage in `tests/backend/test_vectorize.py`. Signed `i64`
+  multiply overflow checks still stay scalar.
+
+- Direct x86-64 `-Oz` mask/divmod identity folds (`x & -1`, `x | -1`,
+  `x / 1`, `x % 1`) are counted in `isel_peepholes` /
+  `isel_peephole_saved_bytes` with min-size execution parity in
+  `tests/backend/test_direct_ssa_dwarf.py`; direct ARM64 encoder peepholes
+  also elide same-operand `and`/`orr`/`eor`, `and #-1`, `and #0`, and
+  `eor #0`, covered by the expanded `tests/backend/test_arm64_direct.py`
+  QEMU/x86-64 parity fixture.
+
 - Direct x86-64 packed `i32` multiply and `shl` vectorization: `pmuludq`
   plus sign-correction terms computes signed 32x32->64 products per lane and
   a `pcmpeqd`/`movmskpd` range check traps `R0002` on overflow (scalar tail

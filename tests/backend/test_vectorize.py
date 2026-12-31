@@ -369,6 +369,17 @@ def main() -> int:
                         [0] * 16, "a[i] >> 5", ["psrlq"])
         packed_int_case("u32_shl_wrap", "u32", [4000000000 + v for v in n16],
                         [0] * 16, "a[i] << 3", ["psllq", "pand"])
+        # Packed u64 multiply wraps modulo 2^64 and must match the scalar
+        # imulq path, including cross-term carries into high 32 bits.
+        packed_int_case("u64_mul", "u64",
+                        [(1 << 33) + v * 12345 for v in n16],
+                        [(1 << 34) + v * 54321 for v in n16], "a[i] * b[i]",
+                        ["pmuludq", "psrlq", "paddq"])
+        packed_int_case("u64_mul_odd", "u64",
+                        [(1 << 63) - 97 + v * 7919 for v in range(17)],
+                        [(1 << 40) + v * 104729 for v in range(17)],
+                        "a[i] * b[i]", ["pmuludq", "psrlq", "paddq"],
+                        tail=True)
         packed_int_case("i64_shl", "i64", [-(1 << 40) + v for v in n16],
                         [0] * 16, "a[i] << 7", ["psllq"])
         packed_int_case("u64_shr", "u64", [(1 << 60) + v for v in n16],

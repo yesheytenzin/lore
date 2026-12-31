@@ -1235,6 +1235,24 @@ def main() -> int:
         f64asm = emit(harness, ["emit-asm", str(f64src)]).stdout
         hwfpasma = emit(harness, ["emit-asm", str(hwfp)]).stdout
         hwfpaggasm = emit(harness, ["emit-asm", str(hwfpagg)]).stdout
+        peeph = tmp / "peeph_ids.lore"
+        peeph.write_text('''\
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_nl();
+fn bitids(x: i64) -> i64 {
+  i64 a = x & x;
+  i64 b = x | x;
+  i64 c = x ^ x;
+  i64 d = x & -1i64;
+  i64 e = x ^ 0i64;
+  return a + b + c + d + e;
+}
+fn main() -> i32 {
+  print_i64(bitids(5)); print_nl();
+  return 0;
+}
+''')
+        peephasm = emit(harness, ["emit-asm", str(peeph)]).stdout
         if "__lang_rt_f64" in hwfpaggasm:
             fail("aggregate f64 assembly uses software float helpers")
         if "__lang_rt_f64" in f64asm or "__lang_rt_f64" in hwfpasma:
@@ -1255,12 +1273,17 @@ def main() -> int:
                 fail(f"integer-only assembly unexpectedly contains {marker}")
         # Encoder peepholes elide self-moves and zero add/sub/shift-immediate
         # instructions across generated assembly.
-        allasm = asm1 + f64asm + hwfpasma + hwfpaggasm
+        allasm = asm1 + f64asm + hwfpasma + hwfpaggasm + peephasm
         for pat in (r"\bmov (x\d+), \1\b", r"\badd (x\d+), \1, #0\b",
                     r"\bsub (x\d+), \1, #0\b",
                     r"\blsl (x\d+), \1, #0\b",
                     r"\blsr (x\d+), \1, #0\b",
-                    r"\basr (x\d+), \1, #0\b"):
+                    r"\basr (x\d+), \1, #0\b",
+                    r"\band (x\d+), \1, \1\b",
+                    r"\borr (x\d+), \1, \1\b",
+                    r"\beor (x\d+), \1, \1\b",
+                    r"\band (x\d+), \1, #0x(?:0|ffffffffffffffff)\b",
+                    r"\beor (x\d+), \1, #0x0\b"):
             if re.search(pat, allasm):
                 fail(f"arm64 peephole missed redundant instruction {pat!r}")
         # Hardware-FP object and executable emission stay deterministic.
@@ -1381,6 +1404,7 @@ def main() -> int:
             (hwfp, b"3\n15000000000000000000\nfalse\ntrue\n", 0, b""),
             (hwfpagg, b"6\ntrue\n", 0, b""),
             (aggsrc, b"789\n1158\ntrue\n", 0, b""),
+            (peeph, b"20\n", 0, b""),
             (abort, b"", 1, b"assertion failed"),
         ]
         for trap_src in ctraps:

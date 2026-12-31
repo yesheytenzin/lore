@@ -510,14 +510,16 @@ The Python test:
 ## Encoder peepholes and aggregate coverage
 
 The direct ARM64 emitter drops semantically no-op instructions at codegen:
-self-moves (`mov xN, xN`), zero add/sub immediates, and zero-count immediate
-shifts become either nothing or a move (`add/sub/lsl/lsr/asr #0`). These are
-flag-neutral on AArch64 (comparisons are separate `cmp` instructions), so
-trap and range-proof sequences are unchanged. `tests/backend/test_arm64_direct.py`
-checks their absence across generated assembly and adds a large-aggregate
-QEMU/x86-64 parity fixture (12-element array copy, nested struct value
-copy/field update through parameters and returns, and a 10-field struct copy
-that exercises the looped word-copy path).
+self-moves (`mov xN, xN`), zero add/sub immediates, zero-count immediate
+shifts (`add/sub/lsl/lsr/asr #0`), same-operand `and`/`orr`/`eor` (`x & x`,
+`x | x` become moves; `x ^ x` becomes zero), `and #-1` / `and #0`, and
+`eor #0`. These are flag-neutral on AArch64 (comparisons are separate `cmp`
+instructions), so trap and range-proof sequences are unchanged.
+`tests/backend/test_arm64_direct.py` checks their absence across generated
+assembly and adds a large-aggregate QEMU/x86-64 parity fixture (12-element
+array copy, nested struct value copy/field update through parameters and
+returns, a 10-field struct copy that exercises the looped word-copy path,
+and a bitwise-identity fixture covering the new encoder peepholes).
 
 ## Range-proof check elision
 

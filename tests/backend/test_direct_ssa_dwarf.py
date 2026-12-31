@@ -795,6 +795,56 @@ def main() -> int:
               (ar2.returncode, ar2.stdout) == (0, "14\n"),
               f"same-operand identity parity mismatch: {ar1!r} vs {ar2!r}")
 
+        # 7d4. -Oz all-ones masks and divide/modulo-by-one identities:
+        # x & -1 -> x, x | -1 -> canonical all-ones, x / 1 -> x, x % 1 -> 0,
+        # each folding with a receipt and exact O0 min-size parity.
+        mask_on = tmpd / "mask_on.lore"
+        mask_off = tmpd / "mask_off.lore"
+        mask_on.write_text(
+            "fn h(n: i32) -> u32 {\n"
+            "  u32 u = n as u32;\n"
+            "  u32 a = u & 4294967295;\n"
+            "  u32 b = u | 4294967295;\n"
+            "  u32 c = (n / 1) as u32;\n"
+            "  u32 d = (n % 1) as u32;\n"
+            "  return (b ^ 4294967295) + a + c + d;\n"
+            "}\n"
+            "fn main() -> i32 { print_u32(h(7)); print_nl(); return 0; }\n",
+            encoding="utf-8")
+        mask_off.write_text(
+            "fn h(n: i32) -> u32 {\n"
+            "  u32 u = n as u32;\n"
+            "  u32 a = u;\n"
+            "  u32 b = 4294967295;\n"
+            "  u32 c = u;\n"
+            "  u32 d = 0;\n"
+            "  return (b ^ 4294967295) + a + c + d;\n"
+            "}\n"
+            "fn main() -> i32 { print_u32(h(7)); print_nl(); return 0; }\n",
+            encoding="utf-8")
+        mon = tmpd / "mask_on.exe"
+        moff = tmpd / "mask_off.exe"
+        rmon = run([str(harness), "emit-exe-min", str(mask_on), str(mon),
+                    "0"], env=env_i)
+        rmoff = run([str(harness), "emit-exe-min", str(mask_off), str(moff),
+                     "0"], env=env_i)
+        check(rmon.returncode == 0 and rmoff.returncode == 0,
+              f"mask identity min emit failed: {rmon.stderr!r} "
+              f"{rmoff.stderr!r}")
+        monst = parse_kv(rmon.stdout)
+        moffst = parse_kv(rmoff.stdout)
+        check(monst.get("isel_peepholes", 0) >=
+              moffst.get("isel_peepholes", 0) + 4,
+              f"all-ones/divmod identity folds not counted: "
+              f"on={monst} off={moffst}")
+        for pth in (mon, moff):
+            os.chmod(pth, 0o755)
+        mr1 = run([str(mon)])
+        mr2 = run([str(moff)])
+        check((mr1.returncode, mr1.stdout) == (0, "14\n") and
+              (mr2.returncode, mr2.stdout) == (0, "14\n"),
+              f"all-ones/divmod identity parity mismatch: {mr1!r} vs {mr2!r}")
+
         # 7e. Range-fact proofs: masked/narrowed indices and bounded
         #     divisors elide bounds/overflow/div checks, -Oz ISel peepholes
         #     report a byte receipt, and execution matches the VM/plain path.

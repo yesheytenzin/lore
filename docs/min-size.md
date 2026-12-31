@@ -437,7 +437,9 @@ python3 tests/backend/test_min_size.py
   stubs, `proof_checks_elided` for redundant checks removed by IR
   constant/range proofs, `isel_peepholes` / `isel_peephole_saved_bytes`
   for `-Oz` encoder peepholes: zero-extended 32-bit `movl` immediates, int8
-  ALU immediates via `0x83`, and count-1 shift encodings via `0xD1`, and
+  ALU immediates via `0x83`, count-1 shift encodings via `0xD1`, and SSA
+  identity folds (`+0`, `-1` masks, `x^x`/`x-x`, `*0`/`*1`, `/1`, `%1`,
+  shift-by-0), and
   `loops_vectorized` / `vector_packed_elements` / `vector_tail_elements` /
   `vector_loop_bytes` for safe SSE2 packed loop vectorization documented in
   `docs/vectorize.md`), and

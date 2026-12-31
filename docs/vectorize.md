@@ -31,9 +31,10 @@ A loop header `LABEL L0` is vectorized only when all of the following hold:
   `PUSH_F64`/`PUSH_I32`/`PUSH_U32`/`PUSH_I64`/`PUSH_U64` leaves, array
   elements at `i`, and:
   - `f64`: `add`, `sub`, `mul`, `div` (SSE2 `addpd`/`subpd`/`mulpd`/`divpd`);
-  - `u64`: `add`, `sub`, bitwise `and`/`or`/`xor`, and constant-count `shl`/
-    `shr` (SSE2 `paddq`/`psubq`/`pand`/`por`/`pxor`/`psllq`/`psrlq`, exact
-    wrapping semantics);
+  - `u64`: `add`, `sub`, `mul`, bitwise `and`/`or`/`xor`, and constant-count
+    `shl`/`shr` (SSE2 `paddq`/`psubq`/`pand`/`por`/`pxor`/`psllq`/`psrlq`,
+    exact wrapping semantics; `mul` uses `pmuludq` cross terms
+    `a_lo*b_lo + ((a_hi*b_lo + a_lo*b_hi) << 32)` modulo 2^64);
   - `i64`: `add`, `sub` (SSE2 `paddq`/`psubq` plus a packed signed-overflow
     check using `pxor`/`pand`/`movmskpd`, trapping `R0002`), bitwise
     `and`/`or`/`xor`, constant-count `shl`, and constant-count arithmetic
@@ -51,8 +52,8 @@ A loop header `LABEL L0` is vectorized only when all of the following hold:
   operands are leaves (array element at `i` or a literal), and shift counts
   must be literals strictly narrower than the element type (`< 32` for 32-bit
   types, `< 64` for 64-bit types) because the scalar lowering masks the count
-  by 31/63. 64-bit multiply still needs wider SSE2
-  emulation and stays scalar.
+  by 31/63. Signed `i64` multiply still needs a packed 128-bit overflow
+  check and stays scalar; unsigned `u64` multiply wraps and is vectorized.
 - Sub-word packed integer lanes are normalized once per loaded leaf (u32
   masks with `pand`, i32 sign-extends with `psrad`/`pand`/`por`) so the packed
   result is independent of unused upper bits left by a 32-bit producer; the
@@ -62,8 +63,8 @@ A loop header `LABEL L0` is vectorized only when all of the following hold:
 - Element copies work for any primitive array element type (`movdqu` copies
   the 64-bit IR element words).
 
-Anything else — dynamic bounds, chained integer expressions, i32/i64
-multiply, signed right shifts, min/max or other operations, calls, globals,
+Anything else — dynamic bounds, chained integer expressions, signed `i64`
+multiply overflow checks, min/max or other operations, calls, globals,
 strings, nested branches, unknown temporaries, or an unproven array length —
 is rejected before emission and runs the exact scalar code.
 
@@ -126,8 +127,9 @@ and covers:
 
 - execution across `-O0/-O1/-O2` compared with VM output (including odd tail
   and `-O2` paired-lane unrolled loops);
-- `f64` add/sub/mul/div and constant broadcast, `u64` sub, i64 overflow trap
-  parity, element copies and alias snapshots;
+- `f64` add/sub/mul/div and constant broadcast, `u64` sub/mul (including
+  wrapping high-bit products and odd tails), i64 overflow trap parity,
+  element copies and alias snapshots;
 - broader packed integer ops: `i32` add/sub/mul/bitwise/`shl` with checked
   overflow, `u32` add/sub/mul/bitwise/shift, `i64` `shl`,
   `u64` bitwise/`shl`/`shr`, odd-count scalar tails for integer element

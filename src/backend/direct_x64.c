@@ -5240,9 +5240,11 @@ static int vec_expr_collect_sources(const VecExprNode *nodes, int idx,
 static int vec_int_op_supported(uint32_t t, LangIrOp op) {
   switch (t) {
     case LIR_T_U64:
-      return op == LIR_ADD || op == LIR_SUB || op == LIR_BITAND ||
-             op == LIR_BITOR || op == LIR_BITXOR || op == LIR_SHL ||
-             op == LIR_SHR;
+      /* Unsigned 64-bit multiply wraps modulo 2^64, matching pmuludq
+       * cross-term emulation exactly (no overflow check/trap). */
+      return op == LIR_ADD || op == LIR_SUB || op == LIR_MUL ||
+             op == LIR_BITAND || op == LIR_BITOR || op == LIR_BITXOR ||
+             op == LIR_SHL || op == LIR_SHR;
     case LIR_T_I64:
       /* Arithmetic right shift is emulated with psrlq + pshufd sign mask;
        * left shift matches the scalar 64-bit shift exactly. */
@@ -5695,7 +5697,7 @@ static void vec_norm_subword(Cg *cg, int xmm, int is_signed) {
 
 /* Emit a packed integer binary root op into xmm0, or the scalar tail variant
  * when `scalar` is set (result in R8, store address in R11).  Supported:
- * i64/u64 add/sub/bitwise, i64 shl, u64 shl/shr (constant counts);
+ * i64/u64 add/sub/bitwise, i64 shl, u64 shl/shr/mul (constant counts);
  * i32 add/sub/bitwise; u32 add/sub/mul/bitwise and constant shifts.
  * Signed add/sub trap R0002 on any lane overflow; unsigned ops wrap exactly.
  * The matcher already restricted the tree to a single binary op over leaves. */
@@ -5760,6 +5762,8 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
           x_imul_rr(cg, 0, R8, R9);
           x_jcc_label(cg, CC_O, cg->lbl_trap_r0002);
           x_movsxd(cg, R8, R8);
+        } else if (t == LIR_T_U64) {
+          x_imul_rr(cg, 1, R8, R9);
         } else {
           return 0;
         }
@@ -5840,6 +5844,23 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
       if (t == LIR_T_U32) {
         /* Low 32 bits of the unsigned 32x32 product per lane. */
         x_sse_packed_int(cg, 0xF4u, "pmuludq", 0, 1);
+      } else if (t == LIR_T_U64) {
+        /* Low 64 bits of each unsigned 64x64 lane product, wrapping modulo
+         * 2^64:
+         *   a*b = a_lo*b_lo + ((a_hi*b_lo + a_lo*b_hi) << 32)  (mod 2^64)
+         * pmuludq multiplies the low 32 bits of each 64-bit lane, so the
+         * three partial products are exact unsigned 32x32->64 terms and
+         * only the low 32 bits of the cross sum survive the <<32. */
+        x_movapd(cg, 3, 0);
+        x_sse_shift_imm(cg, 2, "psrlq", 3, 32u);   /* a_hi */
+        x_movapd(cg, 4, 1);
+        x_sse_shift_imm(cg, 2, "psrlq", 4, 32u);   /* b_hi */
+        x_sse_packed_int(cg, 0xF4u, "pmuludq", 0, 1); /* a_lo*b_lo */
+        x_sse_packed_int(cg, 0xF4u, "pmuludq", 3, 1); /* a_hi*b_lo */
+        x_sse_packed_int(cg, 0xF4u, "pmuludq", 2, 4); /* a_lo*b_hi */
+        x_sse_packed_int(cg, 0xD4u, "paddq", 3, 2);
+        x_sse_shift_imm(cg, 6, "psllq", 3, 32u);
+        x_sse_packed_int(cg, 0xD4u, "paddq", 0, 3);
       } else if (t == LIR_T_I32) {
         /* Signed 32x32->64 product per lane from the unsigned low-word
          * product pmuludq plus two correction terms:
@@ -8411,10 +8432,11 @@ static int ssa_try_mul_pow2(Cg *cg, const LangIrModule *mod,
   return 1;
 }
 
-/* -Oz identity binary-op peephole: +0, -0, |0, ^0, &0 (when the zero is the
- * left operand for &/|/^, or either operand for +), *1 and shifts by 0 are
- * value-preserving and cannot trap for canonical integer types.  The kept
- * operand is loaded into RAX; the caller stores it to the destination. */
+/* -Oz identity binary-op peephole: +0, -0, |0, ^0, &0, &-1, |-1, ^x/x-x,
+ * *0, *1, /1, %1, shifts by 0, and same-operand folds are value-preserving
+ * and cannot trap for canonical integer types.  The kept operand is loaded
+ * into RAX (or a constant materialized); the caller stores it to the
+ * destination. */
 static int ssa_try_identity_binop(Cg *cg, const SsaFnPlan *p,
                                   const LangSsaInstr *in, uint32_t u0,
                                   uint32_t u1) {
@@ -8423,10 +8445,18 @@ static int ssa_try_identity_binop(Cg *cg, const SsaFnPlan *p,
   }
   int64_t lv = 0;
   int64_t rv = 0;
-  int hl = ssa_vreg_int_const(&p->sf, u0, &lv, NULL, NULL);
-  int hr = ssa_vreg_int_const(&p->sf, u1, &rv, NULL, NULL);
+  uint64_t lu = 0;
+  uint64_t ru = 0;
+  int hl = ssa_vreg_int_const(&p->sf, u0, &lv, &lu, NULL);
+  int hr = ssa_vreg_int_const(&p->sf, u1, &rv, &ru, NULL);
   uint32_t keep = LANG_SSA_NONE;
   int make_zero = 0;
+  int make_const = 0;
+  uint64_t const_bits = 0u;
+  int is64 = in->type == LIR_T_I64 || in->type == LIR_T_U64;
+  uint64_t width_mask = is64 ? ~0ULL : 0xffffffffULL;
+  int l_allones = hl && (lu & width_mask) == width_mask;
+  int r_allones = hr && (ru & width_mask) == width_mask;
   size_t saved = 4u;
   switch (in->op) {
     case LIR_ADD:
@@ -8449,6 +8479,10 @@ static int ssa_try_identity_binop(Cg *cg, const SsaFnPlan *p,
         keep = u0;
       } else if (hl && lv == 0) {
         keep = u1;
+      } else if (r_allones) {
+        keep = u0;
+      } else if (l_allones) {
+        keep = u1;
       } else if (u0 == u1) {
         keep = u0;
       }
@@ -8458,6 +8492,16 @@ static int ssa_try_identity_binop(Cg *cg, const SsaFnPlan *p,
         keep = u0;
       } else if (hl && lv == 0) {
         keep = u1;
+      } else if (r_allones || l_allones) {
+        /* x | -1 is the canonical all-ones value of the result type. */
+        if (in->type == LIR_T_U32) {
+          make_const = 1;
+          const_bits = 0xffffffffULL;
+        } else {
+          make_zero = 0;
+          make_const = 1;
+          const_bits = ~0ULL;
+        }
       } else if (u0 == u1) {
         keep = u0;
       }
@@ -8482,6 +8526,19 @@ static int ssa_try_identity_binop(Cg *cg, const SsaFnPlan *p,
         make_zero = 1;
       }
       break;
+    case LIR_DIV:
+      /* x / 1 is value-preserving for every canonical integer type and
+       * cannot trigger the div-by-zero or MIN/-1 overflow traps. */
+      if (hr && ru == 1u) {
+        keep = u0;
+      }
+      break;
+    case LIR_MOD:
+      /* x % 1 is exactly zero (divisor is nonzero, so no trap). */
+      if (hr && ru == 1u) {
+        make_zero = 1;
+      }
+      break;
     case LIR_SHL:
     case LIR_SHR:
       if (hr && rv == 0) {
@@ -8492,10 +8549,12 @@ static int ssa_try_identity_binop(Cg *cg, const SsaFnPlan *p,
     default:
       return 0;
   }
-  if (keep == LANG_SSA_NONE && !make_zero) {
+  if (keep == LANG_SSA_NONE && !make_zero && !make_const) {
     return 0;
   }
-  if (make_zero) {
+  if (make_const) {
+    x_mov_imm64(cg, RAX, const_bits);
+  } else if (make_zero) {
     x_alu_rr(cg, ALU_XOR, 0, RAX, RAX);
   } else {
     ssa_load_vreg(p, cg, keep, RAX);
@@ -8854,9 +8913,8 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
         ssa_load_vreg(p, cg, u0, RAX);
         ssa_load_vreg(p, cg, u1, RCX);
         emit_f64_binop_core(cg, in->op);
-      } else if (in->op != LIR_DIV &&
-                 ssa_try_identity_binop(cg, p, in, u0, u1)) {
-        /* -Oz identity sub/mul folded */
+      } else if (ssa_try_identity_binop(cg, p, in, u0, u1)) {
+        /* -Oz identity sub/mul/div folded */
       } else if (in->op == LIR_MUL &&
                  ssa_try_mul_pow2(cg, mod, p, in, u0, u1)) {
         /* strength-reduced to a shift */
@@ -8926,8 +8984,7 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
     case LIR_BITXOR:
     case LIR_SHL:
     case LIR_SHR:
-      if (in->op != LIR_MOD &&
-          ssa_try_identity_binop(cg, p, in, u0, u1)) {
+      if (ssa_try_identity_binop(cg, p, in, u0, u1)) {
         ssa_store_vreg(p, cg, in->dest, RAX);
         break;
       }

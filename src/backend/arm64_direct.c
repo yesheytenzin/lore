@@ -778,11 +778,19 @@ static void e_and_reg(Cg *cg, A64Reg rd, A64Reg rn, A64Reg rm) {
   if (cg->failed) {
     return;
   }
+  if (rn == rm) {
+    e_mov_reg(cg, rd, rn); /* x & x is x */
+    return;
+  }
   TRY(cg, a64_and_reg(cg->code, rd, rn, rm));
 }
 
 static void e_orr_reg(Cg *cg, A64Reg rd, A64Reg rn, A64Reg rm) {
   if (cg->failed) {
+    return;
+  }
+  if (rn == rm) {
+    e_mov_reg(cg, rd, rn); /* x | x is x */
     return;
   }
   TRY(cg, a64_orr_reg(cg->code, rd, rn, rm));
@@ -792,6 +800,10 @@ static void e_eor_reg(Cg *cg, A64Reg rd, A64Reg rn, A64Reg rm) {
   if (cg->failed) {
     return;
   }
+  if (rn == rm) {
+    e_mov_imm(cg, rd, 0u); /* x ^ x is exactly zero */
+    return;
+  }
   TRY(cg, a64_eor_reg(cg->code, rd, rn, rm));
 }
 
@@ -799,11 +811,23 @@ static void e_and_imm(Cg *cg, A64Reg rd, A64Reg rn, uint64_t imm) {
   if (cg->failed) {
     return;
   }
+  if (imm == ~UINT64_C(0)) {
+    e_mov_reg(cg, rd, rn); /* and #-1 is a plain move */
+    return;
+  }
+  if (imm == 0u) {
+    e_mov_imm(cg, rd, 0u); /* and #0 clears the register */
+    return;
+  }
   TRY(cg, a64_and_imm(cg->code, rd, rn, imm));
 }
 
 static void e_eor_imm(Cg *cg, A64Reg rd, A64Reg rn, uint64_t imm) {
   if (cg->failed) {
+    return;
+  }
+  if (imm == 0u) {
+    e_mov_reg(cg, rd, rn); /* eor #0 is a plain move */
     return;
   }
   TRY(cg, a64_eor_imm(cg->code, rd, rn, imm));
