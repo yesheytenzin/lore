@@ -124,18 +124,26 @@ and traps are defined in `04-expressions.md`.
 - `match scrutinee { arm* }` evaluates `scrutinee` once and selects the first
   matching arm in source order. Arms have syntax
   `pattern [if guard] => (block | expr) [,]` (`grammar.ebnf`).
-- Patterns: wildcard `_`; binding identifier; integer/bool/string literals
-  (string escapes are decoded; equality is deterministic byte length and byte
-  content); and path/variant patterns `Enum::Variant` optionally followed by a
-  parenthesized payload pattern list `Enum::Variant(p1, ..., pn)` with nested
-  sub-patterns. A path pattern without `(...)` matches only the variant tag;
-  with `(...)` the sub-pattern count MUST equal the variant's payload arity
-  (`E0201`) and each sub-pattern is checked against the corresponding payload
-  type (`E0200`). Payload bindings are immutable fresh locals scoped to the
-  arm guard/body; duplicate bindings in one pattern are rejected (`E0100`) and
-  linear payload bindings must be consumed on every arm exit (`E0303`/
-  `E0304`). Float literal patterns and struct patterns are rejected clearly
-  (`E0001`). A binding pattern moves or borrows the matched value according to
+- Patterns: wildcard `_`; binding identifier; integer, float, bool and string
+  literals (string escapes are decoded; equality is deterministic byte length
+  and byte content); path/variant patterns `Enum::Variant` optionally followed
+  by a parenthesized payload pattern list `Enum::Variant(p1, ..., pn)`; and
+  positional struct patterns `Struct(p1, ..., pn)` naming the struct and its
+  fields in declaration order. All forms nest arbitrarily (including struct
+  patterns inside enum payloads and vice versa). A path pattern without
+  `(...)` matches only the variant tag; with `(...)` the sub-pattern count
+  MUST equal the variant's payload arity (`E0201`) and each sub-pattern is
+  checked against the corresponding payload type (`E0200`). A struct pattern
+  MUST supply exactly one sub-pattern per declared field (`E0201`), each
+  checked against the field type (`E0200`), and the struct name must resolve
+  to a visible struct (`E0100`). Float literal patterns compare with IEEE
+  equality (`NaN` never matches; `-0.0` equals `0.0`); an `f32` suffix narrows
+  the literal to `f32` before comparison, and float patterns require an
+  `f32`/`f64` scrutinee (`E0200`). Payload and struct-field bindings are
+  immutable fresh locals scoped to the arm guard/body; duplicate bindings in
+  one pattern are rejected (`E0100`) and linear payload bindings must be
+  consumed on every arm exit (`E0303`/`E0304`). A binding pattern moves or
+  borrows the matched value according to
   the scrutinee's ownership mode; binding by value of a non-`Copy` scrutinee
   moves it and is valid only when no later arm can observe it. Concrete
   Option/Result-shaped enums (`Option::Some(x)`, `Result::Ok(x)`,

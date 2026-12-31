@@ -1,0 +1,11 @@
+// test: struct pattern field arity mismatch is rejected with E0201
+// expect-error: E0201
+struct Point { x: i32, y: i32 }
+
+fn code(p: Point) -> i32 {
+  match p {
+    Point(x) => { return x; },
+    _ => { return 0; },
+  }
+  return -1;
+}

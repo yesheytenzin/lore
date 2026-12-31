@@ -49,7 +49,8 @@ decl_stmt   := type IDENT ("=" expr)? ";"
 return_stmt := "return" expr? ";"
 match_stmt  := "match" expr "{" match_arm* "}"
 match_arm   := pattern ("if" expr)? "=>" (block | expr) ","?
-pattern     := "_" | IDENT | path ("(" pattern_list? ")")? | literal
+pattern     := "_" | IDENT | IDENT "(" pattern_list? ")"
+             | path ("(" pattern_list? ")")? | literal
 pattern_list:= pattern ("," pattern)* ","?
 ```
 

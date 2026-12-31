@@ -1,5 +1,17 @@
 ## Unreleased
 
+- Match patterns: float literal patterns (`1.5`, `2.25f32`) and nested
+  positional struct patterns (`Point(x, 0)`, including inside enum payloads)
+  across parser/sema/mono/IR/VM; lowered through existing IR F64 equality and
+  `struct.get` ops so direct/ARM64/fast/LLVM inherit parity with no emitter
+  changes. Float comparisons use IEEE equality (NaN never matches, `-0.0 ==
+  0.0`, `f32` suffix narrows); struct patterns require one sub-pattern per
+  field in declaration order (`E0201`), type-checked per field (`E0200`),
+  with unknown structs `E0100`. Spec §05.8, grammar, docs, features, new
+  `tests/conformance/patterns_struct_float.lore` plus error fixtures and
+  frontend/VM unit tests; `err_pattern_float.lore` retired (float patterns
+  now accepted). `goto`/arbitrary statement labels remain deferred (§05.11).
+
 - String interpolation format specifiers and f64 holes: `{expr:spec}` with
   `[<|>|^][0][width][.precision][d|x|X|b|o|f]` (alignment, sign-aware zero
   padding, width, digit/fraction precision, decimal/hex/binary/octal

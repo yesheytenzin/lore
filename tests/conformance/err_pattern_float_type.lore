@@ -1,0 +1,9 @@
+// test: float literal pattern against an integer scrutinee is rejected E0200
+// expect-error: E0200
+fn code(x: i32) -> i32 {
+  match x {
+    1.5 => { return 1; },
+    _ => { return 0; },
+  }
+  return -1;
+}

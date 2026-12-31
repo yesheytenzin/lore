@@ -562,6 +562,51 @@ int main(void) {
          "}\n",
          "1\n2\n3\n4\n5\n6\n9\nhello\n");
 
+  /* Float literal patterns and nested positional struct patterns. */
+  run_ok("float_struct_patterns",
+         "struct Point { x: i32, y: i32 }\n"
+         "struct Rect { a: Point, b: Point }\n"
+         "enum Shape { Dot(Point), Empty }\n"
+         "fn fval(x: f64) -> i32 {\n"
+         "  match x { 1.5 => { return 1; }, 2.25 => { return 2; }, "
+         "_ => { return 0; } }\n"
+         "  return -1;\n"
+         "}\n"
+         "fn f32val(x: f32) -> i32 {\n"
+         "  match x { 1.5f32 => { return 11; }, _ => { return 10; } }\n"
+         "  return -1;\n"
+         "}\n"
+         "fn rect(r: Rect) -> i32 {\n"
+         "  match r {\n"
+         "    Rect(Point(1, 2), Point(3, 4)) => { return 1234; },\n"
+         "    Rect(a, Point(0, 0)) => { return a.x + a.y + 50; },\n"
+         "    Rect(_, _) => { return 7; },\n"
+         "  }\n"
+         "  return -1;\n"
+         "}\n"
+         "fn shape(s: Shape) -> i32 {\n"
+         "  match s {\n"
+         "    Shape::Empty => { return 0; },\n"
+         "    Shape::Dot(Point(5, 6)) => { return 56; },\n"
+         "    Shape::Dot(p) => { return p.x + p.y; },\n"
+         "  }\n"
+         "  return -1;\n"
+         "}\n"
+         "fn main() -> i32 {\n"
+         "  print_i32(fval(1.5)); print_nl();\n"
+         "  print_i32(fval(2.25)); print_nl();\n"
+         "  print_i32(fval(3.5)); print_nl();\n"
+         "  print_i32(f32val(1.5)); print_nl();\n"
+         "  print_i32(rect(Rect(Point(1, 2), Point(3, 4)))); print_nl();\n"
+         "  print_i32(rect(Rect(Point(2, 3), Point(0, 0)))); print_nl();\n"
+         "  print_i32(rect(Rect(Point(2, 3), Point(4, 5)))); print_nl();\n"
+         "  print_i32(shape(Shape::Dot(Point(5, 6)))); print_nl();\n"
+         "  print_i32(shape(Shape::Dot(Point(1, 2)))); print_nl();\n"
+         "  print_i32(shape(Shape::Empty)); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "1\n2\n0\n11\n1234\n55\n7\n56\n3\n0\n");
+
   /* Floating-point arithmetic (IEEE; division by zero is not a trap). */
   run_ok("floats",
          "fn main() -> i32 {\n"

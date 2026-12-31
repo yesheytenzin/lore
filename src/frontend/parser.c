@@ -2628,8 +2628,27 @@ static LangPattern parse_pattern(Parser *p) {
     return pat;
   }
   if (tok->kind == LANG_TOK_FLOAT) {
-    parse_error_at(p, tok, "E0001",
-                   "float literal patterns are not supported");
+    advance(p);
+    pat.kind = LANG_PAT_FLOAT;
+    pat.span = tok_span(tok);
+    pat.float_suffix = tok->float_suffix;
+    size_t off = (size_t)tok->offset;
+    size_t len = (size_t)tok->length;
+    if (p->src != NULL && off <= p->src_len && len <= p->src_len - off &&
+        len < 128u) {
+      char buf[128];
+      size_t out = 0;
+      for (size_t i = 0; i < len; i++) {
+        if (p->src[off + i] != '_') {
+          buf[out++] = p->src[off + i];
+        }
+      }
+      buf[out] = '\0';
+      pat.float_value = strtod(buf, NULL);
+      if (tok->float_suffix == LANG_FLOAT_SUFFIX_F32) {
+        pat.float_value = (double)(float)pat.float_value;
+      }
+    }
     return pat;
   }
   if (tok->kind == LANG_TOK_STRING) {
@@ -2672,9 +2691,25 @@ static LangPattern parse_pattern(Parser *p) {
       return pat;
     }
     if (peek_at(p, 1)->kind == LANG_TOK_LPAREN) {
-      parse_error_at(p, tok, "E0001",
-                     "struct patterns are not supported; use a binding or "
-                     "an enum 'Type::Variant(...)' pattern");
+      advance(p); /* struct name */
+      const char *sname = copy_token_text(p, tok);
+      if (sname == NULL) {
+        return pat;
+      }
+      advance(p); /* '(' */
+      LangPattern *subs = NULL;
+      size_t n_subs = 0;
+      if (!parse_pattern_list(p, &subs, &n_subs)) {
+        return pat;
+      }
+      pat.kind = LANG_PAT_STRUCT;
+      pat.name = sname;
+      pat.span = tok_span(tok);
+      if (n_subs > 0) {
+        pat.span = span_join(pat.span, subs[n_subs - 1u].span);
+      }
+      pat.subpatterns = subs;
+      pat.n_subpatterns = n_subs;
       return pat;
     }
     advance(p);

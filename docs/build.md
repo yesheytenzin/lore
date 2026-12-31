@@ -711,7 +711,9 @@ lowers functions reachable from `main`.
   labels remain deferred (`spec/05-statements.md` §05.11).
 - Generic functions/structs/enums (`Option[T]`, `Result[T, E]`, user generics)
   are monomorphized on demand across IR/native backends; float literal
-  patterns and struct patterns are rejected with `E0001`.
+  patterns and nested positional struct patterns (`Point(x, 0)`) lower to
+  existing IR comparisons and `struct.get` ops shared by VM/direct/ARM64/
+  fast/LLVM, with arity/type mismatches rejected as `E0201`/`E0200`/`E0100`.
 - Recursive aggregate types by value are rejected in the frontend with
   `E0200` across VM/native (including mutual and generic-substitution cycles);
   explicit indirection (`Box[T]`/raw pointer) is not implemented yet, so

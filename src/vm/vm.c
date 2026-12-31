@@ -5274,6 +5274,42 @@ static int match_pattern(LangVm *vm, const LangPattern *pat, const Value *val,
         }
       }
       return 0;
+    case LANG_PAT_FLOAT:
+      if (val->kind == VK_F32 || val->kind == VK_F64) {
+        double actual = val->as.f;
+        if (val->kind == VK_F32) {
+          actual = (double)(float)actual;
+        }
+        *matched = actual == pat->float_value;
+      }
+      return 0;
+    case LANG_PAT_STRUCT: {
+      if (val->kind != VK_STRUCT || val->as.st.decl == NULL) {
+        return 0;
+      }
+      const LangItem *decl = val->as.st.decl;
+      if (!str_eq(decl->name, pat->name)) {
+        return 0;
+      }
+      if (pat->n_subpatterns != decl->as.struct_decl.n_fields) {
+        return 0;
+      }
+      for (size_t i = 0; i < pat->n_subpatterns; i++) {
+        int sub = 0;
+        const Value *fv =
+            val->as.st.fields != NULL ? &val->as.st.fields[i] : NULL;
+        if (fv == NULL ||
+            match_pattern(vm, &pat->subpatterns[i], fv, &sub) != 0) {
+          return -1;
+        }
+        if (!sub) {
+          *matched = 0;
+          return 0;
+        }
+      }
+      *matched = 1;
+      return 0;
+    }
     case LANG_PAT_STRING: {
       if (val->kind != VK_STR) {
         return 0;

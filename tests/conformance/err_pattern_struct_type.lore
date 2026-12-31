@@ -1,0 +1,12 @@
+// test: nested struct pattern field type mismatch is rejected with E0200
+// expect-error: E0200
+struct Point { x: i32, y: i32 }
+struct Rect { a: Point, b: Point }
+
+fn code(r: Rect) -> i32 {
+  match r {
+    Rect(Point(1, true), Point(0, 0)) => { return 1; },
+    _ => { return 0; },
+  }
+  return -1;
+}

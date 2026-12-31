@@ -276,17 +276,21 @@ typedef enum LangPatternKind {
   LANG_PAT_IDENT,
   LANG_PAT_PATH,
   LANG_PAT_INT,
+  LANG_PAT_FLOAT,
   LANG_PAT_BOOL,
-  LANG_PAT_STRING
+  LANG_PAT_STRING,
+  LANG_PAT_STRUCT
 } LangPatternKind;
 
 struct LangPattern {
   LangPatternKind kind;
   LangSpan span;
-  const char *name; /* binding for LANG_PAT_IDENT */
+  const char *name; /* binding for LANG_PAT_IDENT, struct name for STRUCT */
   LangNamePath path;
   uint64_t int_value;
   LangIntSuffix int_suffix;
+  double float_value;
+  LangFloatSuffix float_suffix;
   int bool_value;
   /* Decoded literal bytes for LANG_PAT_STRING (escapes resolved). */
   const char *string_data;

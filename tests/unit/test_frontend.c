@@ -796,6 +796,51 @@ static void test_pattern_ast_and_sema(void) {
       "match m { Msg::Text(\"hi\") => { return 4; }, "
       "Msg::Text(t) => { return str_len(t) as i32; }, "
       "Msg::Empty => { return 5; } } return -1; }\n"));
+  /* Float literal patterns and nested positional struct patterns. */
+  CHECK(expect_ok(
+      "struct Point { x: i32, y: i32 }\n"
+      "struct Rect { a: Point, b: Point }\n"
+      "enum Shape { Dot(Point), Empty }\n"
+      "fn f(x: f64, y: f32, r: Rect, s: Shape) -> i32 { "
+      "match x { 1.5 => { return 1; }, 0.0 => { return 0; }, _ => { return 2; } } "
+      "match y { 1.5f32 => { return 3; }, _ => { return 4; } } "
+      "match r { Rect(Point(1, 2), Point(3, 4)) => { return 5; }, "
+      "Rect(a, Point(0, 0)) => { return a.x + a.y; }, "
+      "Rect(_, _) => { return 6; } } "
+      "match s { Shape::Dot(Point(0, 0)) => { return 7; }, "
+      "Shape::Dot(Point(a, b)) => { return a + b; }, "
+      "Shape::Empty => { return 8; } } return -1; }\n"));
+  /* Float and struct pattern AST shapes. */
+  {
+    const char *psrc =
+        "struct Point { x: i32, y: i32 }\n"
+        "fn f(x: f64, p: Point) {\n"
+        "  match x { 1.5 => { },\n"
+        "    _ => { } }\n"
+        "  match p { Point(1, y) => { },\n"
+        "    _ => { } }\n"
+        "}\n";
+    LangModule *pmod = parse_module_ok(psrc);
+    CHECK(pmod != NULL);
+    if (pmod != NULL) {
+      LangStmt *mf = pmod->items[1]->as.fn.body->stmts[0];
+      LangStmt *mp = pmod->items[1]->as.fn.body->stmts[1];
+      LangPattern *fp = &mf->as.match_stmt.arms[0].pattern;
+      CHECK(fp->kind == LANG_PAT_FLOAT);
+      CHECK(fp->float_value == 1.5);
+      LangPattern *sp = &mp->as.match_stmt.arms[0].pattern;
+      CHECK(sp->kind == LANG_PAT_STRUCT);
+      CHECK_STR(sp->name, "Point");
+      CHECK_EQ_U64(sp->n_subpatterns, 2);
+      if (sp->n_subpatterns == 2) {
+        CHECK(sp->subpatterns[0].kind == LANG_PAT_INT);
+        CHECK(sp->subpatterns[0].int_value == 1);
+        CHECK(sp->subpatterns[1].kind == LANG_PAT_IDENT);
+        CHECK_STR(sp->subpatterns[1].name, "y");
+      }
+      lang_module_free(pmod);
+    }
+  }
 
   /* Pattern diagnostics: arity, type, enum mismatch, duplicate bindings,
    * and unsupported forms. */
@@ -816,11 +861,16 @@ static void test_pattern_ast_and_sema(void) {
   expect_error("enum E { B(i32, i32) }\n"
                "fn f(e: E) { match e { E::B(x, x) => { }, _ => { } } }",
                "E0100");
-  expect_error("fn f(x: f64) { match x { 1.5 => { }, _ => { } } }",
-               "E0001");
+  expect_error("fn f(x: i32) { match x { 1.5 => { }, _ => { } } }",
+               "E0200");
   expect_error("struct P { x: i32 }\n"
-               "fn f(p: P) { match p { P(x) => { } } }",
-               "E0001");
+               "fn f(p: P) { match p { P(x, 0) => { } } }",
+               "E0201");
+  expect_error("struct P { x: i32, y: i32 }\n"
+               "fn f(p: P) { match p { P(true, 0) => { }, _ => { } } }",
+               "E0200");
+  expect_error("fn f(x: i32) { match x { Unknown(x) => { }, _ => { } } }",
+               "E0100");
   expect_error("enum E { B(i32) }\n"
                "fn f(e: E) { match e { E::B(x) => { }, E::Z => { } } }",
                "E0100");

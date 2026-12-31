@@ -2258,7 +2258,56 @@ static void rewrite_pattern(Mono *m, Env *env, LangPattern *pat,
       }
       break;
     }
+    case LANG_PAT_STRUCT: {
+      const char *sname = pat->name;
+      const LangItem *tmpl = NULL;
+      LangType **args = NULL;
+      size_t n_args = 0;
+      const LangItem *inst_item = NULL;
+      const char *scrut_name = NULL;
+      if (scrut_type != NULL && scrut_type->kind == LANG_TYPE_NAMED &&
+          scrut_type->path.count > 0 && scrut_type->path.parts != NULL) {
+        scrut_name =
+            scrut_type->path.parts[scrut_type->path.count - 1u];
+        MonoInst *smi = find_inst_by_name(m, scrut_name);
+        if (smi != NULL && smi->tmpl != NULL && smi->tmpl->name != NULL &&
+            sname != NULL && strcmp(smi->tmpl->name, sname) == 0) {
+          tmpl = smi->tmpl;
+          args = smi->args;
+          n_args = smi->n_args;
+          inst_item = smi->inst;
+        }
+      }
+      if (tmpl == NULL) {
+        tmpl = find_struct_named(m, sname);
+        if (tmpl != NULL && tmpl->n_generics == 0) {
+          inst_item = tmpl;
+        }
+      }
+      if (tmpl != NULL) {
+        if (inst_item != NULL && inst_item->name != NULL) {
+          pat->name = inst_item->name;
+        }
+        size_t nf = tmpl->as.struct_decl.n_fields;
+        for (size_t i = 0; i < pat->n_subpatterns; i++) {
+          LangType *ft = i < nf ? tmpl->as.struct_decl.fields[i].type : NULL;
+          if (ft != NULL && args != NULL && n_args > 0) {
+            ft = subst_type(m, ft, tmpl, args, n_args, 0);
+          }
+          if (ft != NULL) {
+            ft = map_type(m, ft);
+          }
+          rewrite_pattern(m, env, &pat->subpatterns[i], ft);
+        }
+      } else {
+        for (size_t i = 0; i < pat->n_subpatterns; i++) {
+          rewrite_pattern(m, env, &pat->subpatterns[i], NULL);
+        }
+      }
+      break;
+    }
     case LANG_PAT_INT:
+    case LANG_PAT_FLOAT:
     case LANG_PAT_BOOL:
     case LANG_PAT_STRING:
       break;

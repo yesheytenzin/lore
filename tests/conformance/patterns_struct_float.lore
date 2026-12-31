@@ -1,0 +1,67 @@
+// test: float literal patterns and nested positional struct patterns
+// expect-exit: 0
+struct Point { x: i32, y: i32 }
+struct Rect { a: Point, b: Point }
+enum Shape { Empty, Dot(Point), Boxed(Rect) }
+
+fn classify(x: f64) -> i32 {
+  match x {
+    1.5 => { return 1; },
+    2.25 => { return 2; },
+    _ => { return 0; },
+  }
+  return -1;
+}
+
+fn classify32(x: f32) -> i32 {
+  match x {
+    1.5f32 => { return 11; },
+    _ => { return 10; },
+  }
+  return -1;
+}
+
+fn point_code(p: Point) -> i32 {
+  match p {
+    Point(0, 0) => { return 100; },
+    Point(x, 0) => { return x; },
+    Point(x, y) => { return x * 10 + y; },
+  }
+  return -1;
+}
+
+fn rect_code(r: Rect) -> i32 {
+  match r {
+    Rect(Point(1, 2), Point(3, 4)) => { return 1234; },
+    Rect(a, Point(0, 0)) => { return a.x + a.y + 50; },
+    Rect(_, _) => { return 7; },
+  }
+  return -1;
+}
+
+fn shape_code(s: Shape) -> i32 {
+  match s {
+    Shape::Empty => { return 0; },
+    Shape::Dot(Point(5, 6)) => { return 56; },
+    Shape::Dot(p) => { return p.x + p.y; },
+    Shape::Boxed(Rect(Point(x, _), Point(_, y))) => { return x + y + 200; },
+  }
+  return -1;
+}
+
+fn main() -> i32 {
+  print_i32(classify(1.5)); print_nl();
+  print_i32(classify(2.25)); print_nl();
+  print_i32(classify(3.5)); print_nl();
+  print_i32(classify32(1.5)); print_nl();
+  print_i32(point_code(Point(0, 0))); print_nl();
+  print_i32(point_code(Point(4, 0))); print_nl();
+  print_i32(point_code(Point(4, 5))); print_nl();
+  print_i32(rect_code(Rect(Point(1, 2), Point(3, 4)))); print_nl();
+  print_i32(rect_code(Rect(Point(2, 3), Point(0, 0)))); print_nl();
+  print_i32(rect_code(Rect(Point(2, 3), Point(4, 5)))); print_nl();
+  print_i32(shape_code(Shape::Dot(Point(5, 6)))); print_nl();
+  print_i32(shape_code(Shape::Dot(Point(1, 2)))); print_nl();
+  print_i32(shape_code(Shape::Boxed(Rect(Point(9, 8), Point(7, 6))))); print_nl();
+  return 0;
+}

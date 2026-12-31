@@ -4505,6 +4505,75 @@ static int check_pattern(Sema *s, const LangPattern *pat, LangType *scrut) {
       }
       return 1;
     }
+    case LANG_PAT_STRUCT: {
+      SemaSymbol *sym = find_type_symbol(s, pat->name);
+      if (sym == NULL || sym->kind != SYM_STRUCT || sym->item == NULL) {
+        sema_error(s, pat->span, "E0100", "undefined name '%s'", pat->name);
+        return 0;
+      }
+      LangItem *sitem = sym->item;
+      int same_generic_struct = 0;
+      if (scrut != NULL && scrut->kind == LANG_TYPE_NAMED &&
+          scrut->path.count == 1 && scrut->path.parts != NULL &&
+          scrut->path.parts[0] != NULL &&
+          strcmp(scrut->path.parts[0], sym->name) == 0) {
+        if (scrut->n_generic_args == sitem->n_generics) {
+          same_generic_struct = 1;
+        } else {
+          sema_error(s, pat->span, "E0201",
+                     "type '%s' expects %zu type argument(s), got %zu",
+                     sym->name, sitem->n_generics, scrut->n_generic_args);
+          return 0;
+        }
+      }
+      if (!same_generic_struct) {
+        LangType *stype = sema_make_named(s, sym->name, pat->span);
+        if (stype == NULL) {
+          return 0;
+        }
+        if (!sema_check_expected(s, scrut, stype, pat->span,
+                                 "match pattern type mismatch")) {
+          return 0;
+        }
+      }
+      if (pat->n_subpatterns != sitem->as.struct_decl.n_fields) {
+        sema_error(s, pat->span, "E0201",
+                   "struct '%s' expects %zu field pattern(s), got %zu",
+                   sym->name, sitem->as.struct_decl.n_fields,
+                   pat->n_subpatterns);
+        return 0;
+      }
+      for (size_t i = 0; i < pat->n_subpatterns; i++) {
+        LangType *ft = sitem->as.struct_decl.fields[i].type;
+        if (ft == NULL) {
+          sema_error(s, pat->span, "E0200",
+                     "struct '%s' field has unknown type", sym->name);
+          return 0;
+        }
+        if (same_generic_struct && scrut->n_generic_args > 0) {
+          ft = sema_subst_type(s, ft, sitem, scrut->generic_args,
+                               scrut->n_generic_args, 0);
+          if (ft == NULL) {
+            return 0;
+          }
+        }
+        if (!check_pattern(s, &pat->subpatterns[i], ft)) {
+          return 0;
+        }
+      }
+      return 1;
+    }
+    case LANG_PAT_FLOAT: {
+      if (scrut != NULL &&
+          (scrut->kind == LANG_TYPE_F32 || scrut->kind == LANG_TYPE_F64)) {
+        return 1;
+      }
+      LangType *pt = sema_prim(
+          s, pat->float_suffix == LANG_FLOAT_SUFFIX_F32 ? LANG_TYPE_F32
+                                                       : LANG_TYPE_F64);
+      return sema_check_expected(s, scrut, pt, pat->span,
+                                 "match pattern type mismatch");
+    }
     case LANG_PAT_INT: {
       if (lang_type_is_integer(scrut)) {
         return 1;

@@ -873,6 +873,23 @@ static void strscope_push_pattern(const LangModule *mod, StrScope *sc,
                   lang_type_is_str_resolved(mod, type, 0));
     return;
   }
+  if (pat->kind == LANG_PAT_STRUCT) {
+    LangItemKind kinds[1] = {LANG_ITEM_STRUCT};
+    const LangItem *st =
+        pat->name != NULL
+            ? find_item_by_name(mod, pat->name, kinds, 1)
+            : NULL;
+    if (st == NULL) {
+      return;
+    }
+    for (size_t i = 0; i < pat->n_subpatterns &&
+                       i < st->as.struct_decl.n_fields;
+         i++) {
+      strscope_push_pattern(mod, sc, &pat->subpatterns[i],
+                            st->as.struct_decl.fields[i].type);
+    }
+    return;
+  }
   if (pat->kind != LANG_PAT_PATH || pat->n_subpatterns == 0) {
     return;
   }
@@ -7187,6 +7204,81 @@ static int lower_pattern_match(FnLower *F, const LangPattern *pat,
         return 1;
       }
       return lower_pattern_jz(F, fail_label, pat->span);
+    }
+    case LANG_PAT_FLOAT: {
+      if (src_type != LIR_T_F64) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "float pattern used with non-float scrutinee");
+        return 1;
+      }
+      size_t l0 = fn_emit(F, LIR_LOAD_LOCAL, src_type, pat->span);
+      if (l0 == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[l0].a = src_slot;
+      size_t pf = fn_emit(F, LIR_PUSH_F64, LIR_T_F64, pat->span);
+      if (pf == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[pf].f64 = pat->float_value;
+      if (fn_emit(F, LIR_EQ, LIR_T_F64, pat->span) == SIZE_MAX) {
+        return 1;
+      }
+      return lower_pattern_jz(F, fail_label, pat->span);
+    }
+    case LANG_PAT_STRUCT: {
+      if (src_type >= F->L->irm->n_types ||
+          F->L->irm->types[src_type].kind != LIR_T_STRUCT) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "struct pattern used with non-struct scrutinee");
+        return 1;
+      }
+      const LangIrType *st = &F->L->irm->types[src_type];
+      if (pat->name == NULL || st->name == NULL ||
+          strcmp(st->name, pat->name) != 0) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "struct pattern '%s' does not match scrutinee struct '%s'",
+                 pat->name != NULL ? pat->name : "?",
+                 st->name != NULL ? st->name : "?");
+        return 1;
+      }
+      if (pat->n_subpatterns != (size_t)st->n_fields) {
+        fn_issue(F, SIZE_MAX, "E0201",
+                 "struct '%s' expects %u field pattern(s), got %zu",
+                 st->name != NULL ? st->name : "?", (unsigned)st->n_fields,
+                 pat->n_subpatterns);
+        return 1;
+      }
+      for (size_t i = 0; i < pat->n_subpatterns; i++) {
+        const LangPattern *sub = &pat->subpatterns[i];
+        if (sub->kind == LANG_PAT_WILD) {
+          continue;
+        }
+        uint32_t ftype = st->fields[i].type;
+        uint32_t fslot = 0;
+        if (fn_add_local(F, "$patf", ftype, &fslot) != 0) {
+          return 1;
+        }
+        size_t lp = fn_emit(F, LIR_LOAD_LOCAL, src_type, sub->span);
+        if (lp == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[lp].a = src_slot;
+        size_t fg = fn_emit(F, LIR_STRUCT_GET, src_type, sub->span);
+        if (fg == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[fg].a = (uint32_t)i;
+        size_t stf = fn_emit(F, LIR_STORE_LOCAL, ftype, sub->span);
+        if (stf == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[stf].a = fslot;
+        if (lower_pattern_match(F, sub, ftype, fslot, fail_label) != 0) {
+          return 1;
+        }
+      }
+      return 0;
     }
     case LANG_PAT_STRING: {
       if (src_type != LIR_T_STR) {
