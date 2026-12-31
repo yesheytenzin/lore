@@ -11,6 +11,10 @@
 # Build/run is driven by tests/runtime/test_librt.py.
 
 .equ SYS_EXIT, 60
+.equ SYS_RT_SIGACTION, 13
+.equ SIGUSR1, 10
+.equ SA_RESTORER, 0x04000000
+.equ SA_RESTART, 0x10000000
 
 .macro FAIL
     jmp .Lfail
@@ -1060,6 +1064,25 @@ c_once_wait_worker:
     testq %rax, %rax
     jnz .Lfail
 
+    /* 8. cancellation installed the runtime SIGUSR1 handler (no SA_RESTART
+     *    so blocking waits return EINTR) with an x86-64 SA_RESTORER stub. */
+    movl $SIGUSR1, %edi
+    xorl %esi, %esi
+    leaq c_sigact(%rip), %rdx
+    movl $8, %r10d
+    movl $SYS_RT_SIGACTION, %eax
+    syscall
+    testq %rax, %rax
+    js .Lfail
+    movq c_sigact(%rip), %rax
+    cmpq $1, %rax
+    jbe .Lfail
+    movq c_sigact+8(%rip), %rax
+    testq $SA_RESTORER, %rax
+    jz .Lfail
+    testq $SA_RESTART, %rax
+    jnz .Lfail
+
     leaq .Lstr_cancel_ok(%rip), %rdi
     movl $10, %esi
     call lang_rt_print_str
@@ -1176,6 +1199,7 @@ c_once:           .zero 8
 c_once_count:     .zero 8
 c_once_gate:      .zero 8
 c_init_ready:     .zero 8
+c_sigact:         .zero 32
 .align 8
 h_handles:        .zero 5000 * 8
 

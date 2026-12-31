@@ -14,10 +14,10 @@ their signatures and behavior, and two reclamation entry points are added:
 such as `lang_rt_str_concat` results) and `lang_rt_heap_stats` (fixed
 80-byte allocator/reclamation snapshot). The allocator now keeps a chunk
 range registry, records coalescing/alloc/free/double-free statistics, makes
-double `lang_rt_free` a safe counted no-op, and string/task cancellation
-hardening lowers the cancellable-wait fallback slice to 50 us with a bounded
-targeted re-wake handshake. ABI v6 adds reclamation inspection/ownership
-APIs only; existing programs linked against v5 semantics continue to work.
+double `lang_rt_free` a safe counted no-op, and string/task cancellation is
+signal-assisted (SIGUSR1 + targeted futex wake handshake) with no periodic
+polling fallback. ABI v6 adds reclamation inspection/ownership APIs only;
+existing programs linked against v5 semantics continue to work.
 
 ABI v5 adds a bounded M:N task scheduler and concurrency support surface:
 tasks no longer map one dedicated OS thread each. The runtime lazily starts
@@ -273,17 +273,28 @@ noreturn; terminates all threads in the process).
   `clock_gettime`. On expiry the operation returns `-ETIMEDOUT` without
   consuming/acquiring the resource.
 - Cancellation convention: every blocking mutex/RwLock/condvar/channel/once
-  wait and thread/task join polls the current thread/task cancellation flag
-  at least every `WAIT_POLL_NS` (50 us fallback slice in ABI v6) by bounding
-  each `futex_wait` slice. Cancellable waits also publish their futex address
-  in the cancellation TCB; `thread_cancel`/`task_cancel` sets the flag and
-  performs a bounded targeted re-wake handshake (up to 64 wake/yield rounds)
-  to close the publish/check vs futex-entry race without waiting for the
-  fallback slice. When the flag is observed while blocked, the wait returns
-  `-ECANCELED`.
-  Cancellation is cooperative: no signals are sent and a non-blocking
-  operation that completes without waiting can still succeed after a
-  cancellation request.
+  wait and thread/task join is cancellation-aware and publishes its futex
+  address in the cancellation TCB. `thread_cancel`/`task_cancel` sets the
+  flag, sends `SIGUSR1` to the target OS thread with `tgkill` (the running
+  worker's tid for a task) so any blocking syscall returns `-EINTR`, and
+  performs a targeted `futex_wake` handshake until the published wait
+  address clears. There is no periodic `futex_wait` timeout/polling slice in
+  ABI v6: infinite waits block with an infinite timeout and still wake
+  immediately on cancellation. When the flag is observed while blocked, the
+  wait returns `-ECANCELED`.
+  Cancellation remains cooperative (no forced termination): signals are used
+  only to interrupt a blocked syscall, and a non-blocking operation that
+  completes without waiting can still succeed after a cancellation request.
+  The signal handler is a bare return with no memory accesses, locks,
+  allocation or errno writes, so it is async-signal-safe and reentrant; the
+  x86-64 action uses an `SA_RESTORER` `rt_sigreturn` trampoline and no
+  `SA_RESTART`, and AArch64 uses an `rt_sigreturn` stub. The handler is
+  installed lazily on the first cancellation (normal context, serialized by
+  an internal spinlock), saving the previous `SIGUSR1` disposition, and
+  restored in `lang_rt_exit` before `exit_group`; while cancellation is in
+  use the runtime reserves `SIGUSR1`. Programs that install their own
+  `SIGUSR1` handler after the first cancellation, or block `SIGUSR1`, are
+  outside the supported contract.
 
 ### Heap (thread-safe, ABI v6 reclamation stats)
 `lang_rt_alloc`, `lang_rt_free`, `lang_rt_realloc`, `lang_rt_heap_stats`,
@@ -515,8 +526,8 @@ Semantics:
   after every join/cancel reference is released.
 - `thread_cancel(handle)` atomically sets the target thread's cancellation
   flag (`xchg`) and returns 0, or `-EINVAL` for an invalid/stale handle. It
-  is cooperative (no signal/forced termination): blocked waits are woken
-  by a targeted futex wake handshake (with a 50 us fallback slice) and return
+  is cooperative (no forced termination): blocked waits are woken by a
+  targeted futex wake plus `SIGUSR1` EINTR (no polling slice) and return
   `-ECANCELED`, and the thread observes
   its own flag via `thread_cancelled()` (1 if set, 0 otherwise; the main
   thread starts and remains uncancelled). If the cancelled thread's entry
@@ -638,7 +649,7 @@ Semantics:
   (0 -> 1)`. The winning caller invokes `init(arg)` **without holding any
   lock**, then release-stores done (2) with `xchg` and wakes all waiters.
   Callers that observe running (1) sleep with `futex_wait` until the state
-  changes (with a bounded cancellation poll slice) and retry;
+  changes (cancellation-woken) and retry;
   callers that observe done (2) return 0 immediately. A waiting caller
   whose thread/task is cancelled returns `-ECANCELED` while `init` continues
   to completion exactly once. Destroyed or invalid handles return
@@ -786,9 +797,9 @@ Semantics:
   handle. It does not forcibly terminate the task; a task observes
   cancellation by polling `task_cancelled()`, and any task blocked in a
   mutex/RwLock/condvar/channel/once wait or join is woken immediately by a
-  targeted `futex_wake` on its published wait address (and returns
-  `-ECANCELED`), with a bounded 50 us fallback poll slice plus a re-wake handshake retained as a wake/cancel
-  race safety net. While a worker runs a
+  targeted `futex_wake` on its published wait address plus `SIGUSR1` EINTR
+  on the runner worker (and returns `-ECANCELED`), with no polling fallback
+  slice. While a worker runs a
   task, cancellation polls and blocking waits observe that task's flag;
   `thread_cancelled()` has the same task-aware behavior inside a task and
   the worker/main TLS cancel flag otherwise.
@@ -1162,14 +1173,13 @@ supply the TSan runtime.
   Shutdown drains worker stacks/TCBs and reuse pools but does not destroy
   finished unjoined task handles or armed timers; armed timers fire after
   the next scheduler start.
-- Cancellation is cooperative and flag-based (no signals, forced thread
-  termination, or cancellation masks): blocked mutex/RwLock/condvar/channel/
-  once waits and joins publish their futex address and are woken by a
-  targeted `futex_wake` from cancel, so the common wakeup is immediate
-  while preserving cooperative semantics; a bounded 50 us `futex_wait`
-  safety slice remains for the wake/cancel entry race (e.g. no signal is
-  delivered to force early EINTR), and operations that complete without
-  blocking can still succeed after a cancellation request. `sleep_ns`, raw futex
+- Cancellation is cooperative and flag-based (no forced thread termination
+  or cancellation masks): blocked mutex/RwLock/condvar/channel/once waits
+  and joins publish their futex address and are woken immediately by a
+  targeted `futex_wake` plus a `SIGUSR1` delivered with `tgkill` (handler is
+  an async-signal-safe bare return; see the cancellation convention above),
+  with no periodic polling slice. Operations that complete without blocking
+  can still succeed after a cancellation request. `sleep_ns`, raw futex
   waits, `once` init bodies, timer callbacks, and user code are not
   cancellation points. There are no scope cancellation trees or
   continuation tasks; timer callbacks cannot be cancelled while running.
@@ -1246,12 +1256,10 @@ supply the TSan runtime.
 
 - Lock-free/relaxed per-worker deques for work stealing (current stealing
   shares the scheduler spinlock), stackful task suspension so tasks can
-  suspend on channels/timers/mutexes without blocking workers, structured
-  scopes, and signal-based cancellation wakeups to eliminate the 50 us
-  fallback safety slice entirely (the common path already uses a targeted
-  futex wake from `lang_rt_thread_cancel`/`lang_rt_task_cancel` plus a
-  bounded re-wake handshake; lock-free Vyukov channel rings are implemented
-  on both architectures). Worker growth covers cancellable waits and `sleep_ns`
+  suspend on channels/timers/mutexes without blocking workers, and
+  structured scopes (signal-based cancellation wakeups with a targeted
+  futex handshake now eliminate the former 50 us polling fallback slice;
+  lock-free Vyukov channel rings are implemented on both architectures). Worker growth covers cancellable waits and `sleep_ns`
   when runnable work is pending (bounded by `TASK_MAX_WORKERS`), but a
   cyclic multi-task wait graph can still deadlock when no runnable work is
   queued; dedicated wait-cycle detection remains future work. Timer

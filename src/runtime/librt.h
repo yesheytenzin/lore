@@ -250,9 +250,11 @@ int64_t lang_rt_sleep_ns(uint64_t ns);
  *   timeout_ns == 0 : attempt once; return -ETIMEDOUT if unavailable
  *   timeout_ns > 0  : relative CLOCK_MONOTONIC timeout, -ETIMEDOUT on expiry
  * Cancellation convention for blocking waits: if the current thread/task
- * cancellation flag is observed while waiting, the wait returns -ECANCELED
- * (blocking waits poll the flag in short WAIT_POLL slices, so a blocked
- * thread/task wakes without requiring another object event). */
+ * cancellation flag is observed while waiting, the wait returns -ECANCELED.
+ * Cancellation wakes blocked waits immediately via a targeted futex wake and
+ * SIGUSR1 (tgkill; async-signal-safe bare handler), with no polling slice.
+ * The runtime saves the previous SIGUSR1 action on first use and restores it
+ * in lang_rt_exit; SIGUSR1 is reserved while cancellation is active. */
 
 /* ---------------------------------------------------------------------- */
 /* Heap allocator (mmap bump + segregated size-class free lists, 16B)     */
@@ -489,8 +491,8 @@ int64_t lang_rt_thread_join_timeout(int64_t handle, int64_t timeout_ns);
 /* Requests cooperative cancellation of the thread; sets its cancellation
  * flag (observed by blocking waits and thread_cancelled()) and returns 0,
  * or -EINVAL for an invalid/stale handle.  Blocking waits already in
- * progress are woken via a targeted futex wake and return -ECANCELED
- * (with a bounded 50 us fallback slice + targeted re-wake handshake). */
+ * progress are woken immediately via a targeted futex wake handshake and
+ * SIGUSR1 EINTR, and return -ECANCELED (no polling timeout). */
 int64_t lang_rt_thread_cancel(int64_t handle);
 /* Polls the current thread's cancellation flag: 1 if requested else 0. */
 int64_t lang_rt_thread_cancelled(void);

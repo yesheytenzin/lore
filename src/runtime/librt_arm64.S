@@ -28,6 +28,12 @@
 .equ SYS_CLOCK_NANOSLEEP, 115
 .equ SYS_GETTID, 178
 .equ SYS_FUTEX, 98
+.equ SYS_RT_SIGACTION, 134
+.equ SYS_TGKILL, 131
+.equ SYS_GETPID, 172
+.equ SIGUSR1, 10
+.equ SA_RESTORER, 0x04000000
+.equ SIGSET_BYTES, 8
 
 .equ PROT_NONE, 0
 .equ PROT_READ_WRITE, 3
@@ -60,10 +66,11 @@
 .equ FUTEX_WAIT, 0
 .equ FUTEX_WAKE, 1
 
-/* Monotonic clock + cancellable wait polling constants. */
+/* Monotonic clock + cancellable wait constants.  Cancellation no longer
+ * polls on a timer: a targeted SIGUSR1 plus the TCB futex address handshake
+ * wakes blocked waits immediately (see .Lcancel_common). */
 .equ CLOCK_MONOTONIC, 1
 .equ TIMER_ABSTIME, 1
-.equ WAIT_POLL_NS, 50000 /* 50 us fallback cancellation poll slice */
 
 /* Raw Linux clone(2) flags for a shared-VM OS thread with a private TLS. */
 .equ CLONE_VM, 0x00000100
@@ -293,6 +300,13 @@ lang_rt_heap_lock:
     .zero 4
 lang_rt_tls_ready:
     .zero 4
+lang_rt_cancel_sig_lock:
+    .zero 4
+lang_rt_cancel_sig_installed:
+    .zero 4
+.balign 8
+lang_rt_cancel_sig_old:
+    .zero 32
 .balign 8
 lang_rt_heap_cur:
     .zero 8
@@ -440,6 +454,9 @@ DEFUN lang_rt_abi_version
 ENDF lang_rt_abi_version
 
 DEFUN lang_rt_exit
+    mov x19, x0
+    bl .Lrestore_cancel_signal
+    mov x0, x19
     mov x8, #SYS_EXIT_GROUP
     svc #0
     b .
@@ -2382,12 +2399,99 @@ ENDF lang_rt_sleep_ns
     ldp x29, x30, [sp], #16
     ret
 
-/* .Lwait_deadline: one bounded futex wait cycle.
+/* Cancellation signal machinery.
+ *
+ * The cancel path sends SIGUSR1 to the target OS thread with tgkill so a
+ * futex_wait / any other blocking syscall returns -EINTR immediately; the
+ * runtime then re-checks the cancellation flag.  The handler is a bare
+ * `ret` (zero memory accesses, no locks, no allocation, errno untouched),
+ * so it is fully async-signal-safe and reentrant.  The kernel returns via
+ * the sa_restorer trampoline which invokes rt_sigreturn.
+ *
+ * The handler is installed lazily on the first cancel (normal context,
+ * not signal context), saving the previous SIGUSR1 action, and restored
+ * in lang_rt_exit before exit_group.  SIGUSR1 is reserved for the runtime
+ * while cancellation is in use. */
+.Lcancel_sig_handler:
+    ret
+.Lcancel_sig_restorer:
+    mov x8, #139              /* __NR_rt_sigreturn */
+    svc #0
+
+/* Lazily install the SIGUSR1 handler.  Returns x0 = 0 or negative errno. */
+.Lensure_cancel_signal:
+    LOAD_ADDR x1, lang_rt_cancel_sig_installed
+    ldr w2, [x1]
+    cmp w2, #1
+    b.eq .Lecs_ok
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x0, lang_rt_cancel_sig_lock
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_cancel_sig_installed
+    ldr w2, [x1]
+    cmp w2, #1
+    b.eq .Lecs_unlock_ok
+    sub sp, sp, #32
+    LOAD_ADDR x9, .Lcancel_sig_handler
+    str x9, [sp, #0]
+    ldr x9, =SA_RESTORER
+    str x9, [sp, #8]
+    LOAD_ADDR x9, .Lcancel_sig_restorer
+    str x9, [sp, #16]
+    str xzr, [sp, #24]
+    mov x0, #SIGUSR1
+    mov x1, sp
+    LOAD_ADDR x2, lang_rt_cancel_sig_old
+    mov x3, #SIGSET_BYTES
+    mov x8, #SYS_RT_SIGACTION
+    svc #0
+    add sp, sp, #32
+    tbnz x0, #63, .Lecs_unlock
+    LOAD_ADDR x1, lang_rt_cancel_sig_installed
+    mov w2, #1
+    str w2, [x1]
+    mov x0, #0
+    b .Lecs_unlock
+.Lecs_unlock_ok:
+    mov x0, #0
+.Lecs_unlock:
+    mov x19, x0
+    LOAD_ADDR x0, lang_rt_cancel_sig_lock
+    bl .Lspin_unlock
+    mov x0, x19
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lecs_ok:
+    mov x0, #0
+    ret
+
+/* Restore the pre-runtime SIGUSR1 action (called only from lang_rt_exit). */
+.Lrestore_cancel_signal:
+    LOAD_ADDR x1, lang_rt_cancel_sig_installed
+    ldr w2, [x1]
+    cmp w2, #1
+    b.ne .Lrcs_ret
+    mov x0, #SIGUSR1
+    LOAD_ADDR x1, lang_rt_cancel_sig_old
+    mov x2, #0
+    mov x3, #SIGSET_BYTES
+    mov x8, #SYS_RT_SIGACTION
+    svc #0
+    LOAD_ADDR x1, lang_rt_cancel_sig_installed
+    str wzr, [x1]
+.Lrcs_ret:
+    ret
+
+/* .Lwait_deadline: one futex wait cycle.
  * x0 = futex address, w1 = expected u32, x2 = absolute monotonic deadline
  * (0x7fff... infinite), w3 = cancellable.  Returns 0 to retry predicate,
  * -ECANCELED, -ETIMEDOUT, or another negative errno.  Cancellable waits
- * publish their futex address in the cancellation TCB for a targeted wake
- * by lang_rt_*_cancel, retaining a bounded poll slice as a safety net. */
+ * publish their futex address in the cancellation TCB; lang_rt_*_cancel
+ * signals the owner and performs a targeted futex wake, so infinite waits
+ * need no polling timeout. */
 .Lwait_deadline:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
@@ -2424,17 +2528,8 @@ ENDF lang_rt_sleep_ns
     b.hs .Lwd_timedout
     mov x2, x21
     sub x2, x2, x0
-    cbz w22, .Lwd_wait
-    ldr x3, =WAIT_POLL_NS
-    cmp x2, x3
-    b.ls .Lwd_wait
-    mov x2, x3
     b .Lwd_wait
 .Lwd_infinite:
-    cbz w22, .Lwd_inf_block
-    ldr x2, =WAIT_POLL_NS
-    b .Lwd_wait
-.Lwd_inf_block:
     mov x2, #-1
 .Lwd_wait:
     cbz w22, .Lwd_do_wait
@@ -5010,18 +5105,29 @@ ENDF lang_rt_task_yield
     add x0, x19, #TCB_CANCEL
     mov w1, #1
     bl .Lxchg32
-    mov x20, #0
+    /* Deliver SIGUSR1 to the target OS thread (active task runner tid for
+     * tasks, own tid for threads) so any blocking syscall returns EINTR.
+     * The handler is a bare ret; installation is lazy and process-wide. */
+    ldr w20, [x19, #TCB_TID]
+    cbz w20, .Lcancel_wake_loop
+    bl .Lensure_cancel_signal
+    tbnz x0, #63, .Lcancel_wake_loop
+    mov x8, #SYS_GETPID
+    svc #0
+    mov w0, w0
+    mov w1, w20
+    mov w2, #SIGUSR1
+    mov x8, #SYS_TGKILL
+    svc #0
+    /* Targeted futex wake + handshake closes the register/check vs
+     * futex_wait-entry race: keep waking while the target still has a
+     * wait address published.  The target clears it as soon as the wake
+     * (or signal EINTR) returns to the predicate loop. */
 .Lcancel_wake_loop:
     add x0, x19, #TCB_WAIT_ADDR
     ldar x0, [x0]
     cbz x0, .Lcancel_no_wake
     bl .Lfutex_wake_all
-    add x20, x20, #1
-    cmp x20, #64
-    b.hs .Lcancel_no_wake
-    add x0, x19, #TCB_WAIT_ADDR
-    ldar x0, [x0]
-    cbz x0, .Lcancel_no_wake
     mov x8, #SYS_SCHED_YIELD
     svc #0
     b .Lcancel_wake_loop
@@ -5864,6 +5970,8 @@ ENDF lang_rt_task_cancelled
     mov x21, #0
 .Lwrt_have_stack:
     str x20, [x19, #TCB_TASK_CUR]
+    ldr w9, [x19, #TCB_TID]    /* runner tid for signal-based cancellation */
+    str w9, [x20, #TCB_TID]
     str xzr, [x19, #TCB_FRAME_COUNT]
     mov x22, sp
     cbz x21, .Lwrt_same_stack
@@ -5882,6 +5990,9 @@ ENDF lang_rt_task_cancelled
     blr x1
 .Lwrt_after_entry:
     str xzr, [x19, #TCB_TASK_CUR]
+    add x0, x20, #TCB_TID
+    mov w1, #0
+    bl .Lxchg32
     str xzr, [x19, #TCB_FRAME_COUNT]
     cbz x21, .Lwrt_no_release
     mov x0, x21
