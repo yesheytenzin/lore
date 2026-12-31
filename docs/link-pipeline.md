@@ -178,11 +178,16 @@ The pipeline preserves the behavior of the built-in linker:
   `SECTIONS` `. = ADDR;` base placement (page-aligned; also accepted as
   `.text ADDR` exact VMA with automatic header padding), `.text ALIGN(n)`
   (`n` a power of two up to 4096), `SECTIONS` entries for `.text`,
-  `.rodata`, `.data`, `.bss` with `*(.section*)` bodies, and absolute symbol
-  assignments `sym = 0x...;` plus `PROVIDE(sym = 0x...);` (integers and
-  `0x` hex only).  Explicit addresses/alignment for non-`.text` sections,
-  non-integer expressions, and unknown directives produce structured
-  `LANG_LINK_ERR_UNSUPPORTED` diagnostics with script path and line.
+  `.rodata`, `.data`, `.bss` with `*(.section*)` bodies, absolute symbol
+  assignments `sym = 0x...;` plus `PROVIDE(sym = 0x...);` and top-level
+  `ASSERT(expr, "message")` (a zero expression fails the link with the
+  message as a `LANG_LINK_ERR_INVALID` diagnostic).  Assignment/ASSERT
+  values may use integer expression arithmetic on integer/hex constants:
+  `+ - * / % << >> & | ~`, unary minus and parentheses (division by zero is
+  rejected).  Explicit addresses/alignment for non-`.text` sections,
+  symbol/`.`-relative expressions, comparison operators, and unknown
+  directives produce structured `LANG_LINK_ERR_UNSUPPORTED` diagnostics
+  with script path and line.
 - **Lazy binding** (`--lazy` / `LANG_LINK_FLAG_LAZY_BIND`, x86-64 dynamic
   and shared output): omits `DT_BIND_NOW`, `DF_BIND_NOW` and `DF_1_NOW`,
   emits the standard PLT0 resolver stub plus `push reloc_index; jmp PLT0`
@@ -642,8 +647,9 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   missing member fails even if it would not be selected.  Linker scripts
   support only the
   subset listed above (no explicit non-`.text` section VMAs, `AT>`, `MEMORY`,
-  `OVERLAY`, `INCLUDE`, `ASSERT`, pattern wildcard matching semantics or
-  expression arithmetic beyond integer constants).
+  `OVERLAY`, `INCLUDE`, pattern wildcard matching semantics, symbol or
+  `.`-relative expressions, or comparison operators; expressions cover
+  integer/hex constants with `+ - * / % << >> & | ~` and parentheses).
 - **GC/ICF limits**: `--gc-sections` and `--icf` are section-granular
   (functions in one shared `.text` section stay together; use `.text.*`
   input sections to collect or fold functions individually), retain `.bss`,

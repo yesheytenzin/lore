@@ -204,6 +204,41 @@ def main():
         print("PASS: linker script ENTRY/address/alignment/symbols + "
               "structured unsupported diagnostics")
 
+        # ---- 2b. Linker script expression arithmetic and ASSERT ----
+        escript2 = tmp / "expr.ld"
+        # Comparison operators are not part of the expression subset, so use
+        # a plain arithmetic ASSERT that must pass.
+        escript2.write_text(
+            ". = 0x400000;\n"
+            "SECTIONS { .text 0x401000 : { *(.text*) }\n"
+            "           .rodata : { *(.rodata*) } }\n"
+            "answer = 0x10 * 4;\n"
+            "PROVIDE(provided = (1 << 1) | 0);\n"
+            "ASSERT(0x1000 - 0x1000 + 2 * 3, \"must hold\");\n")
+        eexe2 = tmp / "expr.exe"
+        run_cmd([LANG, "link", "-T", escript2, "-o", eexe2, tmp / "p.o"])
+        run_prog(eexe2, 0x42)
+        bad_assert = tmp / "assert.ld"
+        bad_assert.write_text(
+            ". = 0x400000;\n"
+            "SECTIONS { .text 0x401000 : { *(.text*) } }\n"
+            "ASSERT(7 - 7, \"bad layout\");\n")
+        res = run_cmd([LANG, "link", "-T", bad_assert, "-o",
+                       tmp / "assert.exe", tmp / "p.o"], expect=None)
+        if res.returncode == 0 or "ASSERT failed: bad layout" not in \
+                res.stderr:
+            fail(f"ASSERT failure diagnostic wrong:\n{res.stderr}")
+        dup = tmp / "dup.ld"
+        dup.write_text(
+            ". = 0x400000;\n"
+            "SECTIONS { .text 0x401000 : { *(.text*) } }\n"
+            "answer = 4 / (2 - 2);\n")
+        res = run_cmd([LANG, "link", "-T", dup, "-o",
+                       tmp / "dup.exe", tmp / "p.o"], expect=None)
+        if res.returncode == 0:
+            fail("division by zero in script expression unexpectedly linked")
+        print("PASS: linker script expression arithmetic and ASSERT")
+
         # ---- 3. Lazy binding (--lazy vs default BIND_NOW) ----
         (tmp / "lz.c").write_text(
             '#include <stdio.h>\nint main(void){puts("lazy-ok");'

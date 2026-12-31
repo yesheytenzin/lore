@@ -3419,6 +3419,175 @@ static int lp_sp_u64(LpScriptParser *p, uint64_t *out) {
     return 0;
 }
 
+/* Integer expression arithmetic for linker-script assignments:
+ *   expr    := and ('|' and)*
+ *   and     := add ('&' add)*
+ *   add     := term (('+'|'-') term)*
+ *   term    := unary (('*'|'/'|'%'|'<<'|'>>') unary)*
+ *   unary   := ('-'|'~'|'+') unary | '(' expr ')' | integer
+ * Integer/hex constants only; bare symbol names, AT> and section-address
+ * functions are still rejected. */
+static int lp_sp_expr(LpScriptParser *p, uint64_t *out, int depth);
+
+static int lp_sp_expr_unary(LpScriptParser *p, uint64_t *out, int depth) {
+    if (depth > 32) {
+        return -1;
+    }
+    lp_sp_skip_ws(p);
+    if (p->pos >= p->len) {
+        return -1;
+    }
+    uint8_t c = p->src[p->pos];
+    if (c == '(') {
+        p->pos++;
+        uint64_t v = 0u;
+        if (lp_sp_expr(p, &v, depth + 1) != 0) {
+            return -1;
+        }
+        if (!lp_sp_expect_char(p, ')')) {
+            return -1;
+        }
+        *out = v;
+        return 0;
+    }
+    if (c == '-' || c == '~' || c == '+') {
+        p->pos++;
+        uint64_t v = 0u;
+        if (lp_sp_expr_unary(p, &v, depth + 1) != 0) {
+            return -1;
+        }
+        if (c == '-') {
+            *out = (uint64_t)0u - v;
+        } else if (c == '~') {
+            *out = ~v;
+        } else {
+            *out = v;
+        }
+        return 0;
+    }
+    return lp_sp_u64(p, out);
+}
+
+static int lp_sp_expr_term(LpScriptParser *p, uint64_t *out, int depth) {
+    uint64_t v = 0u;
+    if (lp_sp_expr_unary(p, &v, depth) != 0) {
+        return -1;
+    }
+    for (;;) {
+        lp_sp_skip_ws(p);
+        if (p->pos >= p->len) {
+            break;
+        }
+        char c = (char)p->src[p->pos];
+        char n = p->pos + 1u < p->len ? (char)p->src[p->pos + 1u] : '\0';
+        char op = 0;
+        size_t adv = 1u;
+        if (c == '*' || c == '/' || c == '%') {
+            op = c;
+        } else if (c == '<' && n == '<') {
+            op = 'l';
+            adv = 2u;
+        } else if (c == '>' && n == '>') {
+            op = 'r';
+            adv = 2u;
+        } else {
+            break;
+        }
+        p->pos += adv;
+        uint64_t rhs = 0u;
+        if (lp_sp_expr_unary(p, &rhs, depth) != 0) {
+            return -1;
+        }
+        switch (op) {
+        case '*':
+            v = v * rhs;
+            break;
+        case '/':
+        case '%':
+            if (rhs == 0u) {
+                return -1;
+            }
+            v = op == '/' ? v / rhs : v % rhs;
+            break;
+        case 'l':
+            v = rhs >= 64u ? 0u : (v << rhs);
+            break;
+        default:
+            v = rhs >= 64u ? 0u : (v >> rhs);
+            break;
+        }
+    }
+    *out = v;
+    return 0;
+}
+
+static int lp_sp_expr_add(LpScriptParser *p, uint64_t *out, int depth) {
+    uint64_t v = 0u;
+    if (lp_sp_expr_term(p, &v, depth) != 0) {
+        return -1;
+    }
+    for (;;) {
+        lp_sp_skip_ws(p);
+        if (p->pos >= p->len) {
+            break;
+        }
+        char c = (char)p->src[p->pos];
+        if (c != '+' && c != '-') {
+            break;
+        }
+        p->pos++;
+        uint64_t rhs = 0u;
+        if (lp_sp_expr_term(p, &rhs, depth) != 0) {
+            return -1;
+        }
+        v = c == '+' ? v + rhs : v - rhs;
+    }
+    *out = v;
+    return 0;
+}
+
+static int lp_sp_expr_and(LpScriptParser *p, uint64_t *out, int depth) {
+    uint64_t v = 0u;
+    if (lp_sp_expr_add(p, &v, depth) != 0) {
+        return -1;
+    }
+    for (;;) {
+        lp_sp_skip_ws(p);
+        if (p->pos >= p->len || p->src[p->pos] != '&') {
+            break;
+        }
+        p->pos++;
+        uint64_t rhs = 0u;
+        if (lp_sp_expr_add(p, &rhs, depth) != 0) {
+            return -1;
+        }
+        v &= rhs;
+    }
+    *out = v;
+    return 0;
+}
+
+static int lp_sp_expr(LpScriptParser *p, uint64_t *out, int depth) {
+    uint64_t v = 0u;
+    if (lp_sp_expr_and(p, &v, depth) != 0) {
+        return -1;
+    }
+    for (;;) {
+        lp_sp_skip_ws(p);
+        if (p->pos >= p->len || p->src[p->pos] != '|') {
+            break;
+        }
+        p->pos++;
+        uint64_t rhs = 0u;
+        if (lp_sp_expr_and(p, &rhs, depth) != 0) {
+            return -1;
+        }
+        v |= rhs;
+    }
+    *out = v;
+    return 0;
+}
+
 static void lp_sp_skip_braces(LpScriptParser *p) {
     int depth = 0;
     while (p->pos < p->len) {
@@ -3482,10 +3651,10 @@ static int lp_sp_parse_sections(LpScriptParser *p, LpScript *out) {
         if (lp_sp_peek_char(p, '=')) {
             p->pos++; /* '=' */
             uint64_t val = 0u;
-            if (lp_sp_u64(p, &val) != 0) {
+            if (lp_sp_expr(p, &val, 0) != 0) {
                 lp_sp_diag(p, LANG_LINK_ERR_UNSUPPORTED,
-                           "unsupported expression for '%s' (only integer "
-                           "constants are supported)", word);
+                           "unsupported expression for '%s' (integer "
+                           "arithmetic on constants only)", word);
                 return LANG_LINK_ERR_UNSUPPORTED;
             }
             if (strcmp(word, ".") == 0) {
@@ -3678,6 +3847,59 @@ static int lp_script_parse_buffer(const uint8_t *data, size_t len,
                     return LANG_LINK_ERR_NOMEM;
                 }
             }
+        } else if (strcmp(word, "ASSERT") == 0) {
+            /* ASSERT(expr, "message"): fails the link when expr is 0. */
+            if (!lp_sp_expect_char(&p, '(')) {
+                lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                           "expected '(' after ASSERT");
+                lp_script_free(out);
+                return LANG_LINK_ERR_INVALID;
+            }
+            uint64_t val = 0u;
+            if (lp_sp_expr(&p, &val, 0) != 0) {
+                lp_sp_diag(&p, LANG_LINK_ERR_UNSUPPORTED,
+                           "unsupported ASSERT expression (integer "
+                           "arithmetic on constants only)");
+                lp_script_free(out);
+                return LANG_LINK_ERR_UNSUPPORTED;
+            }
+            char msg[160];
+            msg[0] = '\0';
+            if (lp_sp_peek_char(&p, ',')) {
+                p.pos++;
+                lp_sp_skip_ws(&p);
+                if (p.pos < p.len && p.src[p.pos] == '"') {
+                    p.pos++;
+                    size_t n = 0u;
+                    while (p.pos < p.len && p.src[p.pos] != '"') {
+                        if (p.src[p.pos] == '\n') {
+                            p.line++;
+                        }
+                        if (n + 1u < sizeof msg) {
+                            msg[n++] = (char)p.src[p.pos];
+                        }
+                        p.pos++;
+                    }
+                    msg[n] = '\0';
+                    if (p.pos < p.len) {
+                        p.pos++;
+                    }
+                }
+            }
+            if (!lp_sp_expect_char(&p, ')')) {
+                lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                           "malformed ASSERT(...) directive");
+                lp_script_free(out);
+                return LANG_LINK_ERR_INVALID;
+            }
+            (void)lp_sp_expect_char(&p, ';');
+            if (val == 0u) {
+                lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                           "ASSERT failed: %s",
+                           msg[0] != '\0' ? msg : "assertion is false");
+                lp_script_free(out);
+                return LANG_LINK_ERR_INVALID;
+            }
         } else if (strcmp(word, "SECTIONS") == 0) {
             int rc = lp_sp_parse_sections(&p, out);
             if (rc != LANG_LINK_OK) {
@@ -3701,11 +3923,11 @@ static int lp_script_parse_buffer(const uint8_t *data, size_t len,
                 return LANG_LINK_ERR_INVALID;
             }
             uint64_t val = 0u;
-            if (lp_sp_u64(&p, &val) != 0 ||
+            if (lp_sp_expr(&p, &val, 0) != 0 ||
                 !lp_sp_expect_char(&p, ')')) {
                 lp_sp_diag(&p, LANG_LINK_ERR_UNSUPPORTED,
-                           "unsupported %s value expression (only integer "
-                           "constants are supported)", word);
+                           "unsupported %s value expression (integer "
+                           "arithmetic on constants only)", word);
                 lp_script_free(out);
                 return LANG_LINK_ERR_UNSUPPORTED;
             }
@@ -3743,10 +3965,10 @@ static int lp_script_parse_buffer(const uint8_t *data, size_t len,
         } else if (lp_sp_peek_char(&p, '=')) {
             p.pos++;
             uint64_t val = 0u;
-            if (lp_sp_u64(&p, &val) != 0) {
+            if (lp_sp_expr(&p, &val, 0) != 0) {
                 lp_sp_diag(&p, LANG_LINK_ERR_UNSUPPORTED,
                            "unsupported assignment expression for '%s' "
-                           "(only integer constants are supported)", word);
+                           "(integer arithmetic on constants only)", word);
                 lp_script_free(out);
                 return LANG_LINK_ERR_UNSUPPORTED;
             }
