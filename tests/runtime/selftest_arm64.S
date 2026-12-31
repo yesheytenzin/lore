@@ -101,6 +101,9 @@
 .Lg_ring_done:    .zero 8
 .Lg_ring_handles: .zero 24
 .Lg_ring_results: .zero 24
+.Lg_cyc_a:       .zero 48
+.Lg_cyc_b:       .zero 48
+.Lg_cyc_h:       .zero 16
 .Lgb_chan:         .zero 8
 .Lgb_recv_buf:     .zero 8
 .Lgb_recv_ready:   .zero 8
@@ -868,6 +871,47 @@ fp_bt_outer:
     bl lang_rt_exit
 
 /* ---- Concurrency entry points ---------------------------------------- */
+
+/* Cross-thread mutex wait-cycle worker: lock own, handshake, lock peer,
+ * record result (-EDEADLK on detection, 0 on acquisition). */
+.Lmutex_cycle_worker:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    ldr x0, [x19, #0]
+    bl lang_rt_mutex_lock
+    mov x1, #0
+    ASSERT_EQ 340
+    mov x1, #1
+    str x1, [x19, #16]
+    ldr x20, [x19, #24]
+.Lcycw_spin:
+    ldr x1, [x20]
+    cbnz x1, .Lcycw_go
+    bl lang_rt_thread_yield
+    b .Lcycw_spin
+.Lcycw_go:
+    ldr x0, [x19, #8]
+    bl lang_rt_mutex_lock
+    str x0, [x19, #32]
+    cbnz x0, .Lcycw_dead
+    ldr x0, [x19, #8]
+    bl lang_rt_mutex_unlock
+    mov x1, #0
+    ASSERT_EQ 341
+    b .Lcycw_unlock_own
+.Lcycw_dead:
+    mov x1, #-35
+    ASSERT_EQ 342
+.Lcycw_unlock_own:
+    ldr x0, [x19, #0]
+    bl lang_rt_mutex_unlock
+    mov x1, #0
+    ASSERT_EQ 343
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
 
 /* Thread: increment .Lg_counter 1000 times under .Lg_mutex. */
 .Lthread_counter:
@@ -2887,6 +2931,92 @@ fp_bt_outer:
     bl lang_rt_mutex_lock
     mov x1, #-22
     ASSERT_EQ 329
+
+    /* ---- Cross-thread mutex wait-cycle detection -------------------- */
+    bl lang_rt_mutex_create
+    mov x19, x0             /* m1 */
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 344
+    bl lang_rt_mutex_create
+    mov x20, x0             /* m2 */
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 345
+    LOAD_ADDR x21, .Lg_cyc_a
+    str x19, [x21, #0]
+    str x20, [x21, #8]
+    str xzr, [x21, #16]
+    LOAD_ADDR x22, .Lg_cyc_b
+    add x22, x22, #16
+    str x22, [x21, #24]
+    str xzr, [x21, #32]
+    LOAD_ADDR x21, .Lg_cyc_b
+    str x20, [x21, #0]
+    str x19, [x21, #8]
+    str xzr, [x21, #16]
+    LOAD_ADDR x22, .Lg_cyc_a
+    add x22, x22, #16
+    str x22, [x21, #24]
+    str xzr, [x21, #32]
+    LOAD_ADDR x0, .Lmutex_cycle_worker
+    LOAD_ADDR x1, .Lg_cyc_a
+    bl lang_rt_thread_spawn
+    LOAD_ADDR x23, .Lg_cyc_h
+    str x0, [x23, #0]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 346
+    LOAD_ADDR x0, .Lmutex_cycle_worker
+    LOAD_ADDR x1, .Lg_cyc_b
+    bl lang_rt_thread_spawn
+    LOAD_ADDR x23, .Lg_cyc_h
+    str x0, [x23, #8]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 347
+    LOAD_ADDR x23, .Lg_cyc_h
+    ldr x0, [x23, #0]
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 348
+    LOAD_ADDR x23, .Lg_cyc_h
+    ldr x0, [x23, #8]
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 349
+    mov x23, #0             /* any -EDEADLK observed? */
+    LOAD_ADDR x21, .Lg_cyc_a
+    ldr x0, [x21, #32]
+    cbz x0, 1f
+    mov x1, #-35
+    ASSERT_EQ 350
+    mov x23, #1
+1:
+    LOAD_ADDR x21, .Lg_cyc_b
+    ldr x0, [x21, #32]
+    cbz x0, 2f
+    mov x1, #-35
+    ASSERT_EQ 351
+    mov x23, #1
+2:
+    cbnz x23, 3f
+    mov x0, #1
+    mov x1, #0
+    ASSERT_EQ 352
+3:
+    mov x0, x19
+    bl lang_rt_mutex_destroy
+    mov x1, #0
+    ASSERT_EQ 353
+    mov x0, x20
+    bl lang_rt_mutex_destroy
+    mov x1, #0
+    ASSERT_EQ 354
 
     LOAD_ADDR x0, .Ls_conc_ok
     mov x1, #15

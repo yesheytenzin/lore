@@ -870,6 +870,81 @@ _start:
     call lang_rt_mutex_destroy
     testq %rax, %rax
     jnz .Lfail
+    /* Cross-thread wait-cycle detection: A owns m1, B owns m2, then each
+     * tries to lock the other's mutex.  At least one waiter must observe
+     * the cycle and return -EDEADLK instead of hanging; the other either
+     * also detects it or acquires after the detector releases its own lock. */
+    call lang_rt_mutex_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r13            /* m1 */
+    call lang_rt_mutex_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r14            /* m2 */
+    movq %r13, cycle_arg_a(%rip)
+    movq %r14, cycle_arg_a+8(%rip)
+    movq $0, cycle_arg_a+16(%rip)
+    leaq cycle_arg_b+16(%rip), %rax
+    movq %rax, cycle_arg_a+24(%rip)
+    movq $0, cycle_arg_a+32(%rip)
+    movq %r14, cycle_arg_b(%rip)
+    movq %r13, cycle_arg_b+8(%rip)
+    movq $0, cycle_arg_b+16(%rip)
+    leaq cycle_arg_a+16(%rip), %rax
+    movq %rax, cycle_arg_b+24(%rip)
+    movq $0, cycle_arg_b+32(%rip)
+    leaq mutex_cycle_worker(%rip), %rdi
+    leaq cycle_arg_a(%rip), %rsi
+    call lang_rt_thread_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r15
+    leaq mutex_cycle_worker(%rip), %rdi
+    leaq cycle_arg_b(%rip), %rsi
+    call lang_rt_thread_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %rbx
+    movq %r15, %rdi
+    call lang_rt_thread_join
+    testq %rax, %rax
+    jnz .Lfail
+    movq %rbx, %rdi
+    call lang_rt_thread_join
+    testq %rax, %rax
+    jnz .Lfail
+    movq cycle_arg_a+32(%rip), %rax
+    testq %rax, %rax
+    jz .Lcyc_a_ok
+    cmpq $-35, %rax
+    jne .Lfail
+    movq $1, %rcx
+    jmp .Lcyc_a_done
+.Lcyc_a_ok:
+    xorl %ecx, %ecx
+.Lcyc_a_done:
+    movq cycle_arg_b+32(%rip), %rax
+    testq %rax, %rax
+    jz .Lcyc_b_ok
+    cmpq $-35, %rax
+    jne .Lfail
+    movq $1, %rdx
+    jmp .Lcyc_b_done
+.Lcyc_b_ok:
+    xorl %edx, %edx
+.Lcyc_b_done:
+    orq %rdx, %rcx
+    testq %rcx, %rcx
+    jz .Lfail                 /* neither waiter detected the cycle */
+    movq %r13, %rdi
+    call lang_rt_mutex_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r14, %rdi
+    call lang_rt_mutex_destroy
+    testq %rax, %rax
+    jnz .Lfail
     leaq .Lstr_selfdl_ok(%rip), %rdi
     movl $12, %esi
     call lang_rt_print_str
@@ -1102,6 +1177,50 @@ thread_inc_worker:
     popq %r14
     popq %r13
     popq %r12
+    ret
+
+/* Cross-thread wait-cycle worker: lock own mutex, handshake with peer,
+ * then lock peer's mutex and record the result.  A detector releases only
+ * its own lock; a successful acquirer releases both. */
+mutex_cycle_worker:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %rbx
+    movq 0(%rbx), %rdi
+    call lang_rt_mutex_lock
+    testq %rax, %rax
+    jnz .Lfail
+    movq $1, 16(%rbx)
+    movq 24(%rbx), %r12
+.Lmcw_spin:
+    movq (%r12), %rax
+    testq %rax, %rax
+    jnz .Lmcw_go
+    call lang_rt_thread_yield
+    jmp .Lmcw_spin
+.Lmcw_go:
+    movq 8(%rbx), %rdi
+    call lang_rt_mutex_lock
+    movq %rax, 32(%rbx)
+    testq %rax, %rax
+    jnz .Lmcw_dead
+    movq 8(%rbx), %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    jmp .Lmcw_unlock_own
+.Lmcw_dead:
+    cmpq $-35, %rax
+    jne .Lfail
+.Lmcw_unlock_own:
+    movq 0(%rbx), %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    popq %r13
+    popq %r12
+    popq %rbx
     ret
 
 mutex_worker:
@@ -2613,6 +2732,11 @@ test_handles:
     .zero 8 * 16
 test_mutex_arg:
     .zero 16
+.align 8
+cycle_arg_a:
+    .zero 48
+cycle_arg_b:
+    .zero 48
 rw_handle:
     .zero 8
 rw_counter:

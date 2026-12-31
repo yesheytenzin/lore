@@ -115,6 +115,7 @@
 .equ TCB_BLOCKED, 132       /* u32: worker TCB currently blocked in a wait */
 .equ TCB_WAIT_ADDR, 136     /* u64: futex address currently parked on */
 .equ TCB_JOIN_TARGET, 144   /* u64: TCB joined without a timeout (graph lock) */
+.equ TCB_WAIT_MUTEX, 152    /* u64: mutex this thread is blocked on (wait graph) */
 .equ TCB_TASK_STRUCT_BYTES, 160
 .equ TCB_FRAMES, 192        /* must not overlap the wait fields above */
 .equ TCB_PAGE_BYTES, 4096
@@ -186,6 +187,7 @@
 .equ MUTEX_REF, 0
 .equ MUTEX_WORD, 8
 .equ MUTEX_OWNER, 16        /* u32: tid of the owning thread (0 = none) */
+.equ MUTEX_OWNER_TCB, 24    /* u64: owning thread TCB (0 = none); wait graph */
 .equ MUTEX_STRUCT_BYTES, 32
 .equ MUTEX_WAITER, 2
 .equ MUTEX_DESTROYED, 0x80000000
@@ -2936,6 +2938,7 @@ DEFUN lang_rt_mutex_create
     str x1, [x19, #OBJ_REF]
     str wzr, [x19, #MUTEX_WORD]
     str wzr, [x19, #MUTEX_OWNER]
+    str xzr, [x19, #MUTEX_OWNER_TCB]
     LOAD_ADDR x0, lang_rt_mutex_handles
     mov x1, x19
     bl .Lhandle_insert
@@ -3033,11 +3036,24 @@ ENDF lang_rt_mutex_lock_timeout
     bl .Lcas32
     cmp w0, w23
     b.ne .Lml_contend
+    /* Cross-thread wait cycle detection for untimed waits. */
+    cbz w26, .Lml_do_wait
+    mov x0, x19
+    bl .Lmutex_cycle_check
+    cbnz w0, .Lml_selfdead
+.Lml_do_wait:
     add x0, x19, #MUTEX_WORD
     mov w1, w24
     mov x2, x20
     mov w3, w21
     bl .Lwait_deadline
+    mov x9, x0
+    bl .Lensure_tls
+    mrs x1, tpidr_el0
+    cbz x1, .Lml_wait_cleared
+    str xzr, [x1, #TCB_WAIT_MUTEX]
+.Lml_wait_cleared:
+    mov x0, x9
     cbnz x0, .Lml_wait_err
     ldr w0, [x19, #MUTEX_WORD]
     b .Lml_contend
@@ -3050,6 +3066,9 @@ ENDF lang_rt_mutex_lock_timeout
     b .Lml_contend
 .Lml_owned:
     str w25, [x19, #MUTEX_OWNER]
+    bl .Lensure_tls
+    mrs x1, tpidr_el0
+    str x1, [x19, #MUTEX_OWNER_TCB]
     b .Lml_release
 .Lml_selfdead:
     mov x22, #-ERR_EDEADLK
@@ -3082,6 +3101,41 @@ ENDF lang_rt_mutex_lock_timeout
     ldp x29, x30, [sp], #16
     ret
 
+/* .Lmutex_cycle_check: x0 = mutex about to be waited on (untimed).
+ * Publishes x0 in the current thread TCB wait edge, then walks owner TCBs
+ * through their wait edges.  Returns w0 = 1 and clears the edge if the
+ * walk reaches the current TCB (a wait cycle), else w0 = 0 and keeps the
+ * edge published for the caller's futex wait. */
+.Lmutex_cycle_check:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Lensure_tls
+    mrs x1, tpidr_el0
+    cbz x1, .Lmcc_none
+    str x0, [x1, #TCB_WAIT_MUTEX]
+    mov x2, x1             /* starting TCB */
+    mov x3, x1             /* current TCB in walk */
+    mov w4, #64            /* bounded walk */
+.Lmcc_loop:
+    ldr x5, [x3, #TCB_WAIT_MUTEX]
+    cbz x5, .Lmcc_none
+    ldr x5, [x5, #MUTEX_OWNER_TCB]
+    cbz x5, .Lmcc_none
+    cmp x5, x2
+    b.eq .Lmcc_cycle
+    mov x3, x5
+    subs w4, w4, #1
+    b.ne .Lmcc_loop
+.Lmcc_none:
+    mov w0, #0
+    ldp x29, x30, [sp], #16
+    ret
+.Lmcc_cycle:
+    str xzr, [x2, #TCB_WAIT_MUTEX]
+    mov w0, #1
+    ldp x29, x30, [sp], #16
+    ret
+
 /* int64_t lang_rt_mutex_trylock(int64_t mutex) */
 DEFUN lang_rt_mutex_trylock
     stp x29, x30, [sp, #-16]!
@@ -3105,6 +3159,9 @@ DEFUN lang_rt_mutex_trylock
     mov x8, #SYS_GETTID
     svc #0
     str w0, [x19, #MUTEX_OWNER]
+    bl .Lensure_tls
+    mrs x1, tpidr_el0
+    str x1, [x19, #MUTEX_OWNER_TCB]
     mov x20, #0
     b .Lmt_release
 .Lmt_destroyed:
@@ -3138,6 +3195,7 @@ DEFUN lang_rt_mutex_unlock
     tbnz w20, #31, .Lmu_destroyed
     /* Clear ownership before publishing the unlocked word. */
     str wzr, [x19, #MUTEX_OWNER]
+    str xzr, [x19, #MUTEX_OWNER_TCB]
     add x0, x19, #MUTEX_WORD
     mov w1, w20
     mov w2, #0
@@ -5895,6 +5953,7 @@ ENDF lang_rt_task_cancelled
     str wzr, [x19, #TCB_JOIN_WAITERS]
     str wzr, [x19, #TCB_BLOCKED]
     str xzr, [x19, #TCB_WAIT_ADDR]
+    str xzr, [x19, #TCB_WAIT_MUTEX]
     add x23, x20, #THREAD_STACK_TOTAL
     mov x1, #-16
     and x23, x23, x1
@@ -6535,6 +6594,7 @@ ENDF lang_rt_task_spawn_delayed
     str wzr, [x22, #TCB_BLOCKED]
     str xzr, [x22, #TCB_WAIT_ADDR]
     str xzr, [x22, #TCB_JOIN_TARGET]
+    str xzr, [x22, #TCB_WAIT_MUTEX]
     cbz x21, .Ltsc_no_deadline
     bl .Lmonotonic_ns
     tbnz x0, #63, .Ltsc_time_err

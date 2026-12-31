@@ -607,8 +607,17 @@ Semantics:
   operation reference drops. A `lock`/`trylock` that raced a successful
   destroy observes the sentinel or stale handle and returns `-EINVAL`; an
   already-locked mutex is never destroyed out from under a waiter.
-- Unlocking an unlocked mutex is undefined behavior. No poisoning/owner
-  tracking yet.
+- Untimed `lock`/`lock_timeout(timeout<0)` also diagnose cross-thread wait
+  cycles: each blocked waiter publishes its wait edge (mutex object) in its
+  TCB, and an untimed lock walks the owning threads' wait edges (bounded to
+  64 hops) before parking. If the walk reaches the caller, lock returns
+  `-EDEADLK` instead of blocking forever. Timed waits keep their
+  `-ETIMEDOUT` contract and do not run cycle detection. Only mutex wait
+  edges participate in the graph today (rwlock/channel/condvar/once waits
+  are not tracked).
+- Unlocking an unlocked mutex is undefined behavior. Mutexes track an
+  advisory owner tid and owner TCB; there is no poisoning, recursion
+  detection, or strict fairness yet.
 
 ### RwLocks
 `lang_rt_rwlock_create`, `lang_rt_rwlock_read_lock`,
@@ -1253,11 +1262,12 @@ supply the TSan runtime.
   pthread/TSan harness validates ABI header invariants and a protocol model;
   it cannot instrument `librt_x64.S` or `librt_arm64.S` itself. Objects must
   be naturally aligned for guaranteed atomicity.
-- Mutexes track an advisory owner tid for self-deadlock diagnostics
-  (`-EDEADLK` on untimed recursive lock) and RwLocks have best-effort writer
-  preference; neither has poisoning, recursion detection, strict fairness,
-  or cross-wait-type deadlock diagnostics (only untimed task join cycles are
-  currently detected). Condvar waits can wake spuriously
+- Mutexes track an advisory owner tid/TCB and diagnose untimed self- and
+  cross-thread mutex wait cycles (`-EDEADLK`) by walking a bounded wait-for
+  graph; RwLocks have best-effort writer preference. Neither has poisoning,
+  recursion detection, strict fairness, or cross-wait-type deadlock
+  diagnostics (rwlock/condvar/channel/once waits do not join the wait graph;
+  untimed task/thread join cycles are also detected). Condvar waits can wake spuriously
   (callers must loop on their predicate); timed waits exist but are built
   on relative monotonic deadlines and bounded futex slices rather than
   kernel hrtimers. `once_call` is not reentrant and concurrent destroy
@@ -1326,7 +1336,8 @@ supply the TSan runtime.
   lock-free Vyukov channel rings are implemented on both architectures). Worker growth covers cancellable waits and `sleep_ns`
   when runnable work is pending (bounded by `TASK_MAX_WORKERS`), but a
   cyclic wait through mutexes, channels, condvars, rwlocks or `once` can
-  still deadlock; only untimed join cycles are detected (`-EDEADLK`). Timer
+  still deadlock; untimed join cycles and untimed mutex-only wait cycles are
+  detected (`-EDEADLK`), while mixed-type/timed cycles are not. Timer
   callbacks are dispatched to a detached helper thread per fire (inline
   fallback on `clone` failure), so a blocking callback no longer serializes
   later timers; dispatching callbacks onto pooled scheduler workers (so a
@@ -1341,7 +1352,9 @@ supply the TSan runtime.
   (LLVM uses a symbol-only table with frame-pointer unwinding). Remaining
   limits are frame-pointer dependence, no inlined-frame reconstruction, and
   no symbolization for external/system frames without metadata.
-- RwLock strict fairness/deadlock diagnostics, poisoning and owner tracking;
+- RwLock strict fairness/deadlock diagnostics, poisoning and owner tracking
+  (including extending the mutex wait-cycle graph across rwlocks/condvars/
+  channels/once); mutex robustness/poisoning and fair handoff;
   sparse/dynamic handle tables if workloads need more than 65536 live handles
   per subsystem (the fixed 65536-slot tables are already extended from 4096
   compatibly in v5).

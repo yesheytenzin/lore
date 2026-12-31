@@ -121,6 +121,7 @@
 .equ TCB_BLOCKED, 132       /* u32: worker TCB currently blocked in a wait */
 .equ TCB_WAIT_ADDR, 136     /* u64: futex address currently parked on */
 .equ TCB_JOIN_TARGET, 144   /* u64: TCB joined without a timeout (graph lock) */
+.equ TCB_WAIT_MUTEX, 152    /* u64: mutex this thread is blocked on (wait graph) */
 .equ TCB_TASK_STRUCT_BYTES, 160
 .equ TCB_FRAMES, 192        /* 256 * 8 pointer entries (thread/worker TCB);
                              * must not overlap the wait fields above */
@@ -198,6 +199,7 @@
                              * 0x80000000 destroyed sentinel */
 .equ MUTEX_OWNER, 16        /* u32: tid of the owning thread (0 = none);
                              * self-deadlock diagnostics only */
+.equ MUTEX_OWNER_TCB, 24     /* u64: owning thread TCB (0 = none); wait graph */
 .equ MUTEX_STRUCT_BYTES, 32
 .equ MUTEX_WAITER, 2
 .equ MUTEX_DESTROYED, 0x80000000
@@ -3038,6 +3040,7 @@ lang_rt_mutex_create:
     movq $1, OBJ_REF(%rbx)
     movl $0, MUTEX_WORD(%rbx)
     movl $0, MUTEX_OWNER(%rbx)
+    movq $0, MUTEX_OWNER_TCB(%rbx)
     leaq lang_rt_mutex_handles(%rip), %rdi
     movq %rbx, %rsi
     call .Lhandle_insert
@@ -3148,11 +3151,31 @@ lang_rt_mutex_lock_timeout:
     orl $MUTEX_WAITER, %edx
     lock cmpxchgl %edx, MUTEX_WORD(%rbx)
     jne .Lml_contend
+    /* Cross-thread wait cycle detection for untimed waits: register this
+     * thread's wait edge and walk owner TCBs through their own wait edges.
+     * A cycle reports -EDEADLK instead of blocking forever. */
+    btq $32, %r15
+    jnc .Lml_do_wait
+    movl %edx, %r12d          /* preserve expected waiter word across call */
+    movq %rbx, %rdi
+    call .Lmutex_cycle_check
+    movl %r12d, %edx
+    testl %eax, %eax
+    jnz .Lml_selfdead
+.Lml_do_wait:
     leaq MUTEX_WORD(%rbx), %rdi
     movl %edx, %esi
     movq %r13, %rdx
     movl %r14d, %ecx
     call .Lwait_deadline
+    movq %rax, %r12
+    call .Lensure_tls
+    movq %gs:8, %rax
+    testq %rax, %rax
+    jz .Lml_wait_cleared
+    movq $0, TCB_WAIT_MUTEX(%rax)
+.Lml_wait_cleared:
+    movq %r12, %rax
     testq %rax, %rax
     jnz .Lml_wait_err
     movl MUTEX_WORD(%rbx), %eax
@@ -3162,6 +3185,9 @@ lang_rt_mutex_lock_timeout:
     jmp .Lml_release
 .Lml_owned:
     movl %r15d, MUTEX_OWNER(%rbx)
+    call .Lensure_tls
+    movq %gs:8, %rax
+    movq %rax, MUTEX_OWNER_TCB(%rbx)
     jmp .Lml_release
 .Lml_selfdead:
     movq $-ERR_EDEADLK, %r12
@@ -3191,6 +3217,43 @@ lang_rt_mutex_lock_timeout:
     popq %rbx
     ret
 
+/* .Lmutex_cycle_check: rdi = mutex about to be waited on (untimed).
+ * Publishes rdi in the current thread TCB's wait edge, then walks owner
+ * TCBs through their wait edges.  Returns eax = 1 and clears the edge if
+ * the walk reaches the current TCB (a wait cycle), else eax = 0 and keeps
+ * the edge published for the caller's futex wait.  Preserves callee-saved
+ * registers; clobbers caller-saved. */
+.Lmutex_cycle_check:
+    pushq %rdi
+    call .Lensure_tls
+    popq %rdi
+    movq %gs:8, %rax
+    testq %rax, %rax
+    jz .Lmcc_none
+    movq %rdi, TCB_WAIT_MUTEX(%rax)
+    movq %rax, %r8            /* starting TCB */
+    movq %rax, %r9            /* current TCB in walk */
+    movl $64, %ecx            /* bounded walk */
+.Lmcc_loop:
+    movq TCB_WAIT_MUTEX(%r9), %rdx
+    testq %rdx, %rdx
+    jz .Lmcc_none
+    movq MUTEX_OWNER_TCB(%rdx), %rdx
+    testq %rdx, %rdx
+    jz .Lmcc_none
+    cmpq %r8, %rdx
+    je .Lmcc_cycle
+    movq %rdx, %r9
+    decl %ecx
+    jnz .Lmcc_loop
+.Lmcc_none:
+    xorl %eax, %eax
+    ret
+.Lmcc_cycle:
+    movq $0, TCB_WAIT_MUTEX(%r8)
+    movl $1, %eax
+    ret
+
 /* int64_t lang_rt_mutex_trylock(int64_t mutex) */
 .globl lang_rt_mutex_trylock
 .type lang_rt_mutex_trylock, @function
@@ -3218,6 +3281,9 @@ lang_rt_mutex_trylock:
     jmp .Lmt_release
 .Lmt_ok:
     movl %r8d, MUTEX_OWNER(%rbx)
+    call .Lensure_tls
+    movq %gs:8, %rax
+    movq %rax, MUTEX_OWNER_TCB(%rbx)
     xorl %r12d, %r12d
     jmp .Lmt_release
 .Lmt_destroyed:
@@ -3257,6 +3323,7 @@ lang_rt_mutex_unlock:
     jnz .Lmu_destroyed
     /* Clear ownership before publishing the unlocked word. */
     movl $0, MUTEX_OWNER(%rbx)
+    movq $0, MUTEX_OWNER_TCB(%rbx)
     xorl %edx, %edx
     lock cmpxchgl %edx, MUTEX_WORD(%rbx)
     jne .Lmu_retry
@@ -6705,6 +6772,7 @@ lang_rt_task_cancelled:
     movl $0, TCB_BLOCKED(%r15)
     movq $0, TCB_WAIT_ADDR(%r15)
     movq $0, TCB_JOIN_TARGET(%r15)
+    movq $0, TCB_WAIT_MUTEX(%r15)
     testq %r14, %r14
     jz .Ltsc_no_deadline
     call .Lmonotonic_ns
