@@ -475,7 +475,17 @@ def main():
         if res.stderr:
             fail(f"mode 'c': unexpected stderr={res.stderr!r}")
 
-        total_modes = 1 + len(trap_cases) + 1
+        # Bounded-pool blocked worker / dedicated timer / cancel mode.
+        res = run_mode("q", timeout=90)
+        if res.returncode != 0:
+            fail(f"mode 'q': exit {res.returncode}\n"
+                 f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+        if res.stdout != b"bounded-ok\n":
+            fail(f"mode 'q': stdout={res.stdout!r}")
+        if res.stderr:
+            fail(f"mode 'q': unexpected stderr={res.stderr!r}")
+
+        total_modes = 1 + len(trap_cases) + 2
         print(f"test_librt_arm64: OK — {total_modes} modes, ABI "
               f"v{hdr_version}, {len(exported)} exported symbols "
               f"(assembler={os.path.basename(as_cmd[0])}, "

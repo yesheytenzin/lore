@@ -432,7 +432,8 @@ int64_t lang_rt_thread_join_timeout(int64_t handle, int64_t timeout_ns);
 /* Requests cooperative cancellation of the thread; sets its cancellation
  * flag (observed by blocking waits and thread_cancelled()) and returns 0,
  * or -EINVAL for an invalid/stale handle.  Blocking waits already in
- * progress return -ECANCELED within the cancellation poll interval. */
+ * progress are woken via a targeted futex wake and return -ECANCELED
+ * (with a bounded 250 us poll safety slice for entry races). */
 int64_t lang_rt_thread_cancel(int64_t handle);
 /* Polls the current thread's cancellation flag: 1 if requested else 0. */
 int64_t lang_rt_thread_cancelled(void);
@@ -589,7 +590,8 @@ int64_t lang_rt_task_join(int64_t handle);
  * finished; handle stays joinable), or -EINVAL. */
 int64_t lang_rt_task_join_timeout(int64_t handle, int64_t timeout_ns);
 /* Requests cooperative cancellation of the task; wakes blocked waits
- * (within the poll interval) with -ECANCELED.  Returns 0, or -EINVAL for an
+ * (targeted futex wake plus bounded poll safety slice) with -ECANCELED.
+ * Returns 0, or -EINVAL for an
  * invalid/stale handle. */
 int64_t lang_rt_task_cancel(int64_t handle);
 /* sched_yield(2); returns 0. */

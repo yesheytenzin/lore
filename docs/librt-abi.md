@@ -443,8 +443,9 @@ Semantics:
   after every join/cancel reference is released.
 - `thread_cancel(handle)` atomically sets the target thread's cancellation
   flag (`xchg`) and returns 0, or `-EINVAL` for an invalid/stale handle. It
-  is cooperative (no signal/forced termination): blocked waits wake within
-  the 1 ms poll interval and return `-ECANCELED`, and the thread observes
+  is cooperative (no signal/forced termination): blocked waits are woken
+  by a targeted futex wake (with a 250 us safety slice) and return
+  `-ECANCELED`, and the thread observes
   its own flag via `thread_cancelled()` (1 if set, 0 otherwise; the main
   thread starts and remains uncancelled). If the cancelled thread's entry
   returns, thread join still returns 0 (task join reports `-ECANCELED`).
@@ -565,7 +566,7 @@ Semantics:
   (0 -> 1)`. The winning caller invokes `init(arg)` **without holding any
   lock**, then release-stores done (2) with `xchg` and wakes all waiters.
   Callers that observe running (1) sleep with `futex_wait` until the state
-  changes (or in 1 ms poll slices to observe cancellation) and retry;
+  changes (with a bounded cancellation poll slice) and retry;
   callers that observe done (2) return 0 immediately. A waiting caller
   whose thread/task is cancelled returns `-ECANCELED` while `init` continues
   to completion exactly once. Destroyed or invalid handles return
@@ -666,8 +667,10 @@ Semantics:
   1..64) executes `M` submitted tasks. Immediate submissions are appended
   round-robin to per-worker FIFO local queues protected by the scheduler
   spinlock; each worker pops its own local FIFO first, then steals from peer
-  queues round-robin (oldest-first), then services due delayed tasks/timers,
-  and parks on a futex wake word when fully idle. A single-worker pool keeps
+  queues round-robin (oldest-first), and parks on a futex wake word when
+  fully idle. A dedicated timer thread services armed timer callbacks and
+  promotes due delayed tasks to the run queues (workers no longer poll
+  timer/delayed deadlines). A single-worker pool keeps
   strict submission FIFO; multi-worker completion order is naturally
   concurrent, while round-robin + work stealing prevents a busy/blocked
   worker's queued tasks from stranding behind it. Workers publish a sleeper
@@ -692,9 +695,12 @@ Semantics:
   a deadline-sorted delayed list and becomes runnable after `delay_ns`
   monotonic nanoseconds (`delay_ns < 0` returns `-EINVAL`). Handles are
   immediately valid for join/cancel; shutdown drain counts delayed tasks as
-  pending. Timer/delayed deadlines are serviced by the same bounded worker
-  pool: if all workers are blocked inside user tasks, expiry waits until a
-  worker is free (no dedicated timer thread or kernel hrtimer).
+  pending. Delayed-task expiry is serviced by the dedicated timer thread,
+  which promotes due tasks into the worker run queues independent of worker
+  progress. If all live workers are parked in cancellable runtime waits
+  with runnable work queued, the scheduler grows one helper worker (up to
+  the 64-worker cap) so promoted/submitted work can proceed while those
+  waits remain blocked.
 - Each executing task switches the worker `%rsp` onto a guarded task stack
   acquired from a bounded stack pool (`THREAD_STACK_TOTAL = 4 KiB
   PROT_NONE guard + 512 KiB usable`, reuse cached up to 64 stacks; excess
@@ -707,8 +713,10 @@ Semantics:
   after releasing the reference. Returns 0, or `-EINVAL` for a bad/stale
   handle. It does not forcibly terminate the task; a task observes
   cancellation by polling `task_cancelled()`, and any task blocked in a
-  mutex/RwLock/condvar/channel/once wait or join wakes within the 1 ms
-  cancellation poll interval and returns `-ECANCELED`. While a worker runs a
+  mutex/RwLock/condvar/channel/once wait or join is woken immediately by a
+  targeted `futex_wake` on its published wait address (and returns
+  `-ECANCELED`), with a bounded 250 us poll slice retained as a wake/cancel
+  race safety net. While a worker runs a
   task, cancellation polls and blocking waits observe that task's flag;
   `thread_cancelled()` has the same task-aware behavior inside a task and
   the worker/main TLS cancel flag otherwise.
@@ -756,15 +764,16 @@ Semantics:
   in handle tables, and armed timer handles are not destroyed by shutdown;
   armed timers remain armed and fire after the next start.
 - Because tasks are whole-run entry functions without stackful suspension,
-  a bounded pool still requires enough workers for the maximum number of
-  tasks that block simultaneously (e.g. a task that blocks joining another
-  task that is itself blocked can deadlock when `N` is too small). Work
-  stealing removes head-of-line starvation from a blocked worker's local
-  queue, but cannot preempt a task that is already blocked on an OS futex or
-  grow the pool beyond the configured `N`; there are no user-space task
-  stacks for suspension/migration.
+  tasks block OS workers while blocked in runtime waits. The scheduler
+  mitigates the bounded-pool caveat by growing helper workers (up to the
+  64-worker hard cap) when every live worker is parked in a cancellable
+  wait and runnable work is pending; work stealing also removes
+  head-of-line starvation. Tasks blocked in raw user-space waits (e.g.
+  `sleep_ns`, raw `futex_wait`, spinning) are not detected as blocked, so a
+  pathological workload can still exhaust the cap or deadlock on nested
+  waits; there are no user-space task stacks for suspension/migration.
 
-### Timers (ABI v5, worker-pool dispatched)
+### Timers (ABI v5, dedicated timer-thread dispatched)
 `lang_rt_timer_create`, `lang_rt_timer_arm`, `lang_rt_timer_cancel`,
 `lang_rt_timer_destroy`.
 
@@ -778,14 +787,18 @@ Semantics:
   replaces its deadline. Returns 0, `-EINVAL` for a bad/stale/destroyed
   handle, `-EBUSY` while the callback is running or the scheduler is
   shutting down.
-- Idle workers scan the armed timer list, wait on the scheduler wake futex
-  with a relative timeout to the nearest timer/delayed-task deadline, claim
-  a due timer (state armed -> running, extra reference, `timers_armed`
-  decremented), and run `callback(arg)` on the worker stack without holding
-  the scheduler spinlock. The callback may call scheduler/task/timer APIs
-  (except destroying/arming/cancelling itself while running). Callbacks are
-  not cancellation points and execute on a worker (so a blocking callback
-  occupies one worker).
+- The scheduler lazily starts a dedicated timer thread alongside the worker
+  pool. The timer thread waits on a timer wake word with the relative
+  timeout to the nearest timer/delayed-task deadline (or indefinitely when
+  none), promotes due delayed tasks into the worker run queues, claims a
+  due timer (state armed -> running, extra reference, `timers_armed`
+  decremented), and runs `callback(arg)` on its own stack without holding
+  the scheduler spinlock. Timers therefore fire even when every worker is
+  busy or blocked, and arming/re-arming wakes the timer thread immediately.
+  The callback may call scheduler/task/timer APIs (except
+  destroying/arming/cancelling itself while running). Callbacks are not
+  cancellation points and execute on the timer thread (so a blocking
+  callback delays subsequent timers, not worker task execution).
 - `timer_cancel(handle)` disarms a pending armed timer, or is idempotent on
   an idle timer; returns `-EBUSY` while the callback is running (running
   callbacks cannot be forcibly stopped), `-EINVAL` for bad/stale handles.
@@ -1044,15 +1057,16 @@ supply the TSan runtime.
   stealing are protected by one scheduler spinlock (not lock-free per-worker
   deques; spawn/timer wake syscalls and task-completion join wakeups are
   gated on sleeper/joiner counters), and there is no stackful task suspension or migration of an
-  already-blocked task; tasks block OS workers while waiting. A bounded pool
-  can still deadlock if more tasks block simultaneously (e.g. nested task
-  joins/channel waits) than the configured worker count; work stealing only
-  prevents runnable work from being stranded in a blocked worker's queue.
-  Threads (`lang_rt_thread_spawn`) remain 1:1 clone-backed OS threads with
-  no detached/daemon mode or thread-local destructors; timer/delayed
-  deadlines are serviced by worker polling/timed futex waits, not kernel
-  hrtimers or a dedicated timer thread, and can be delayed by busy/blocked
-  workers. Handle tables are fixed 65536 slots per subsystem (4096-slot base
+  already-blocked task; tasks block OS workers while waiting. The pool
+  grows helper workers up to the 64-worker cap when all live workers are
+  parked in cancellable runtime waits with queued work, but tasks blocked
+  in raw syscalls/spins are not detected, so nested waits or >64 blocked
+  tasks can still stack up. Threads (`lang_rt_thread_spawn`) remain 1:1
+  clone-backed OS threads with no detached/daemon mode or thread-local
+  destructors. Timers and delayed-task deadlines are serviced by a
+  dedicated timer thread (not worker polling; callbacks run on the timer
+  thread, not a worker, and a blocking callback stalls later timers).
+  Handle tables are fixed 65536 slots per subsystem (4096-slot base
   encoding compatibly extended in v5; no dynamic growth beyond 65536).
 - Task and worker stacks have a 4 KiB `PROT_NONE` guard plus 512 KiB usable;
   task stacks are pooled up to 64 (and TCBs up to 256) before excess is
@@ -1068,10 +1082,12 @@ supply the TSan runtime.
   the next scheduler start.
 - Cancellation is cooperative and flag-based (no signals, forced thread
   termination, or cancellation masks): blocked mutex/RwLock/condvar/channel/
-  once waits and joins observe a request by polling in 1 ms `futex_wait`
-  slices, so wakeup latency is bounded by that poll interval (not an
-  immediate cross-futex wake) and operations that complete without blocking
-  can still succeed after a cancellation request. `sleep_ns`, raw futex
+  once waits and joins publish their futex address and are woken by a
+  targeted `futex_wake` from cancel, so the common wakeup is immediate
+  while preserving cooperative semantics; a bounded 250 us `futex_wait`
+  safety slice remains for the wake/cancel entry race (e.g. no signal is
+  delivered to force early EINTR), and operations that complete without
+  blocking can still succeed after a cancellation request. `sleep_ns`, raw futex
   waits, `once` init bodies, timer callbacks, and user code are not
   cancellation points. There are no scope cancellation trees or
   continuation tasks; timer callbacks cannot be cancelled while running.
@@ -1135,11 +1151,12 @@ supply the TSan runtime.
 
 - Lock-free (or per-worker sharded) channel ring operations, lock-free/
   relaxed per-worker deques for work stealing (current stealing shares the
-  scheduler spinlock), stackful task suspension so tasks can
-  suspend on channels/timers/mutexes without blocking workers, structured
-  scopes, and signal-based immediate cancellation wakeups (instead of 1 ms
-  poll slices). Timer/deadline handling is currently worker poll-driven, not
-  hrtimer/dedicated-timer-thread based.
+  scheduler spinlock), stackful task suspension so tasks can suspend on
+  channels/timers/mutexes without blocking workers, structured scopes, and
+  signal-based cancellation wakeups to eliminate the 250 us safety slice
+  entirely. Timer callbacks run on the dedicated timer thread, so a
+  blocking callback serializes later timers (dispatching callbacks to
+  workers or per-timer threads is future work).
 - Weak CAS, non-lock-free fallbacks, ARM64 stress/race parity and
   memory-model litmus tests, and either TSan-instrumented C implementations
   of the concurrency primitives or a validated sanitizer integration path

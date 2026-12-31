@@ -33,6 +33,7 @@
 .Ls_arm:        .ascii "arm"
 .Ls_basic_ok:   .ascii "basic-ok\n"
 .Ls_conc_ok:    .ascii "concurrency-ok\n"
+.Ls_bounded_ok: .ascii "bounded-ok\n"
 .Ls_fail:       .ascii "FAIL "
 .Ls_got:        .ascii " got="
 .Ls_want:       .ascii " want="
@@ -96,6 +97,15 @@
 .Lg_ws_handles: .zero 64
 .Lg_cap_handles: .zero 4200 * 8
 .Lg_alloc_ptrs: .zero 64 * 8
+.Lgb_chan:         .zero 8
+.Lgb_recv_buf:     .zero 8
+.Lgb_recv_ready:   .zero 8
+.Lgb_recv_result:  .zero 8
+.Lgb_timer_counter:.zero 8
+.Lgb_block_mutex:  .zero 8
+.Lgb_block_ready:  .zero 8
+.Lgb_block_result: .zero 8
+.Lgb_grow_counter: .zero 8
 
 .section .text
 
@@ -123,6 +133,8 @@ _start:
     b.eq .Lmode_custom_trap
     cmp w0, #99             /* 'c' */
     b.eq .Lmode_concurrency
+    cmp w0, #113            /* 'q' bounded/blocked/timer/cancel */
+    b.eq .Lmode_bounded
     b .Lmode_basic
 .size _start, .-_start
 
@@ -1069,6 +1081,317 @@ _start:
     mov x1, #1
     mov w2, #0
     b lang_rt_atomic_fetch_add_i64
+
+/* ---- Bounded/blocked/timer/cancel mode helpers ---------------------- */
+
+/* x0 = qword pointer, x1 = target; waits up to ~2s (1 ms slices). x0=1 ok. */
+.Lcb_wait_ge:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    mov x21, #2000
+.Lcb_wg_loop:
+    ldr x2, [x19]
+    cmp x2, x20
+    b.hs .Lcb_wg_ok
+    ldr x0, =1000000
+    bl lang_rt_sleep_ns
+    subs x21, x21, #1
+    b.ne .Lcb_wg_loop
+    mov x0, #0
+    b .Lcb_wg_done
+.Lcb_wg_ok:
+    mov x0, #1
+.Lcb_wg_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+.Lcb_recv_worker:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    LOAD_ADDR x1, .Lgb_recv_ready
+    mov x2, #1
+    str x2, [x1]
+    LOAD_ADDR x1, .Lgb_chan
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lgb_recv_buf
+    mov x2, #8
+    bl lang_rt_chan_recv
+    LOAD_ADDR x1, .Lgb_recv_result
+    str x0, [x1]
+    ldp x29, x30, [sp], #16
+    ret
+
+.Lcb_timer_cb:
+    LOAD_ADDR x1, .Lgb_timer_counter
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    ret
+
+.Lcb_block_mutex_worker:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    LOAD_ADDR x1, .Lgb_block_ready
+    mov x2, #1
+    str x2, [x1]
+    LOAD_ADDR x1, .Lgb_block_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_lock
+    LOAD_ADDR x1, .Lgb_block_result
+    str x0, [x1]
+    cbnz x0, .Lcb_bmw_done
+    LOAD_ADDR x1, .Lgb_block_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_unlock
+.Lcb_bmw_done:
+    ldp x29, x30, [sp], #16
+    ret
+
+.Lcb_grow_inc_worker:
+    LOAD_ADDR x1, .Lgb_grow_counter
+    ldr x2, [x1]
+    add x2, x2, #1
+    str x2, [x1]
+    ret
+
+/* ---- Bounded pool / blocked worker / timer / cancel mode ------------ */
+.Lmode_bounded:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+
+    /* Phase 1: timer fires on dedicated timer thread while the only
+     * worker is blocked in chan_recv. */
+    mov x0, #1
+    bl lang_rt_task_scheduler_init
+    mov x1, #0
+    ASSERT_EQ 400
+    mov x0, #1
+    bl lang_rt_chan_create
+    LOAD_ADDR x1, .Lgb_chan
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 401
+    LOAD_ADDR x1, .Lgb_recv_ready
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lgb_recv_result
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lgb_timer_counter
+    str xzr, [x1]
+    LOAD_ADDR x0, .Lcb_recv_worker
+    mov x1, #0
+    bl lang_rt_task_spawn
+    mov x19, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 402
+    LOAD_ADDR x0, .Lgb_recv_ready
+    mov x1, #1
+    bl .Lcb_wait_ge
+    mov x1, #1
+    ASSERT_EQ 403
+    ldr x0, =15000000
+    bl lang_rt_sleep_ns
+    LOAD_ADDR x0, .Lcb_timer_cb
+    mov x1, #0
+    bl lang_rt_timer_create
+    mov x20, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 404
+    mov x0, x20
+    ldr x1, =15000000
+    bl lang_rt_timer_arm
+    mov x1, #0
+    ASSERT_EQ 405
+    LOAD_ADDR x0, .Lgb_timer_counter
+    mov x1, #1
+    bl .Lcb_wait_ge
+    mov x1, #1
+    ASSERT_EQ 406
+    LOAD_ADDR x1, .Lgb_recv_ready
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 407
+    LOAD_ADDR x1, .Lgb_chan
+    ldr x0, [x1]
+    bl lang_rt_chan_close
+    mov x1, #0
+    ASSERT_EQ 408
+    mov x0, x19
+    bl lang_rt_task_join
+    mov x1, #0
+    ASSERT_EQ 409
+    LOAD_ADDR x1, .Lgb_chan
+    ldr x0, [x1]
+    bl lang_rt_chan_destroy
+    mov x1, #0
+    ASSERT_EQ 410
+    mov x0, x20
+    bl lang_rt_timer_destroy
+    mov x1, #0
+    ASSERT_EQ 411
+
+    /* Phase 2: cancelled blocked task returns -ECANCELED promptly. */
+    bl lang_rt_mutex_create
+    LOAD_ADDR x1, .Lgb_block_mutex
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 412
+    LOAD_ADDR x1, .Lgb_block_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_lock
+    mov x1, #0
+    ASSERT_EQ 413
+    LOAD_ADDR x1, .Lgb_block_ready
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lgb_block_result
+    str xzr, [x1]
+    LOAD_ADDR x0, .Lcb_block_mutex_worker
+    mov x1, #0
+    bl lang_rt_task_spawn
+    mov x19, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 414
+    LOAD_ADDR x0, .Lgb_block_ready
+    mov x1, #1
+    bl .Lcb_wait_ge
+    mov x1, #1
+    ASSERT_EQ 415
+    ldr x0, =5000000
+    bl lang_rt_sleep_ns
+    mov x0, x19
+    bl lang_rt_task_cancel
+    mov x1, #0
+    ASSERT_EQ 416
+    mov x0, x19
+    bl lang_rt_task_join
+    mov x1, #-125
+    ASSERT_EQ 417
+    LOAD_ADDR x1, .Lgb_block_result
+    ldr x0, [x1]
+    mov x1, #-125
+    ASSERT_EQ 418
+    LOAD_ADDR x1, .Lgb_block_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_unlock
+    mov x1, #0
+    ASSERT_EQ 419
+    LOAD_ADDR x1, .Lgb_block_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_destroy
+    mov x1, #0
+    ASSERT_EQ 420
+
+    /* Phase 3: worker growth lets runnable work proceed while all
+     * configured workers are blocked in waits. */
+    bl lang_rt_mutex_create
+    LOAD_ADDR x1, .Lgb_block_mutex
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 421
+    LOAD_ADDR x1, .Lgb_block_ready
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lgb_block_result
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lgb_grow_counter
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lgb_block_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_lock
+    mov x1, #0
+    ASSERT_EQ 422
+    LOAD_ADDR x0, .Lcb_block_mutex_worker
+    mov x1, #0
+    bl lang_rt_task_spawn
+    mov x19, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 423
+    LOAD_ADDR x0, .Lgb_block_ready
+    mov x1, #1
+    bl .Lcb_wait_ge
+    mov x1, #1
+    ASSERT_EQ 424
+    ldr x0, =5000000
+    bl lang_rt_sleep_ns
+    LOAD_ADDR x0, .Lcb_grow_inc_worker
+    mov x1, #0
+    bl lang_rt_task_spawn
+    mov x20, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 425
+    LOAD_ADDR x0, .Lgb_grow_counter
+    mov x1, #1
+    bl .Lcb_wait_ge
+    mov x1, #1
+    ASSERT_EQ 426
+    LOAD_ADDR x0, .Lstats
+    mov x1, #96
+    bl lang_rt_task_scheduler_stats
+    mov x1, #0
+    ASSERT_EQ 427
+    LOAD_ADDR x1, .Lstats
+    ldr x2, [x1, #8]
+    cmp x2, #2
+    cset x0, hs
+    mov x1, #1
+    ASSERT_EQ 428
+    LOAD_ADDR x1, .Lstats
+    ldr x2, [x1, #8]
+    cmp x2, #64
+    cset x0, ls
+    mov x1, #1
+    ASSERT_EQ 429
+    LOAD_ADDR x1, .Lgb_block_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_unlock
+    mov x1, #0
+    ASSERT_EQ 430
+    mov x0, x19
+    bl lang_rt_task_join
+    mov x1, #0
+    ASSERT_EQ 431
+    mov x0, x20
+    bl lang_rt_task_join
+    mov x1, #0
+    ASSERT_EQ 432
+    LOAD_ADDR x1, .Lgb_block_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_destroy
+    mov x1, #0
+    ASSERT_EQ 433
+    mov x0, #0
+    bl lang_rt_task_scheduler_shutdown
+    mov x1, #0
+    ASSERT_EQ 434
+
+    LOAD_ADDR x0, .Ls_bounded_ok
+    mov x1, #11
+    bl lang_rt_print_str
+    mov x0, #0
+    bl lang_rt_exit
 
 /* ---- Concurrency mode ------------------------------------------------ */
 
