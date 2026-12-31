@@ -445,11 +445,14 @@ The Python test:
   `src/runtime/librt_arm64.S`, documented in `docs/librt-abi.md` and tested
   standalone under QEMU. `lang build --backend=arm64 --runtime=shared` (or
   `--link-runtime`) opts into linking that shared runtime plus a fixed-name
-  adapter object (`src/runtime/librt_arm64.S` assembled with
-  `aarch64-linux-gnu-as`/`clang`, linked with `aarch64-linux-gnu-ld`/`ld.lld`
-  or `LANG_RUNTIME_LD`) and exposes all 143 `lang_rt_*` symbols; the default
-  remains the self-contained inline runtime and `tests/runtime/
-  test_shared_runtime.py` skips AArch64 execution cleanly without cross-tools
-  and QEMU.
+  adapter object (`src/runtime/librt_arm64.S` and the string-concat shim
+  assembled with `aarch64-linux-gnu-as`/`clang`, linked by probing
+  `aarch64-linux-gnu-ld`/`ld.lld`/`lld`/`aarch64-linux-gnu-gcc`/`clang`, or
+  `LANG_RUNTIME_LD`) and exposes all 143 `lang_rt_*` symbols; print, alloc,
+  assert, bounds, trap, checked-arithmetic and `str_len` call sites target
+  `lang_rt_*` directly, while `__lang_rt_init` and the memory-only
+  `__lang_rt_str_eq/cmp` helpers stay inline. The default remains the
+  self-contained inline runtime and `tests/runtime/test_shared_runtime.py`
+  skips AArch64 execution cleanly without cross-tools and QEMU.
 - Features not lowered by the shared frontend/IR (generics, defer, array
   returns, etc.) have the same limitations as the direct x86-64 backend.

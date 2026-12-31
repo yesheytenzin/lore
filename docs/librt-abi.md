@@ -75,9 +75,10 @@ protocols, timer/delayed-task ordering, and cooperative cancellation match
 the x86-64 implementation and `librt.h`. `librt_x64.S` is unchanged and
 remains the implementation linked by the existing build/LLVM pipelines; the
 ARM64 runtime is validated standalone under `qemu-aarch64-static` (or
-`qemu-aarch64`) because the current direct ARM64 backend still emits its own
-inline syscall helpers and the build pipeline does not yet assemble
-`librt_arm64.S` into ARM64 executables.
+`qemu-aarch64`) and is also linked into direct ARM64 executables by
+`lang build --backend=arm64 --runtime=shared` (with the same
+`tests/runtime/test_shared_runtime.py` parity checks when an AArch64
+assembler/linker and QEMU are available).
 
 ## Versioning and ABI identity
 
@@ -1035,9 +1036,9 @@ supply the TSan runtime.
 ## Known limitations (ABI v5)
 
 - Supported targets are x86-64 Linux (`librt_x64.S`) and AArch64 Linux
-  (`librt_arm64.S`, validated standalone under QEMU; not yet wired into the
-  direct ARM64/LLVM build pipelines). Freestanding only (no libc-linked
-  dynamic profile or CRT/entry glue).
+  (`librt_arm64.S`, validated standalone under QEMU and wired into the
+  direct ARM64/LLVM shared-runtime build pipelines). Freestanding only (no
+  libc-linked dynamic profile or CRT/entry glue).
 - Tasks use a bounded worker pool (1..64 workers) with per-worker FIFO
   local queues and round-robin work stealing, but queue operations and
   stealing are protected by one scheduler spinlock (not lock-free per-worker
@@ -1119,11 +1120,16 @@ supply the TSan runtime.
   ARM64 backends keep their self-contained inline helpers by default and opt
   into the shared runtime with `--runtime=shared`/`--link-runtime`, which
   exposes the full 143-symbol ABI v5 surface (concurrency, allocator, trap,
-  print, string and checked-arithmetic entry points) through a fixed-name
-  adapter object plus `librt_x64.S`/`librt_arm64.S`.
-  `tests/runtime/test_shared_runtime.py` covers both x86-64 backends and
-  AArch64 under QEMU; AArch64 toolchain/QEMU availability controls whether it
-  executes or skips cleanly.
+  print, string and checked-arithmetic entry points) via
+  `librt_x64.S`/`librt_arm64.S` plus a fixed-name adapter object whose only
+  shim is `__lang_rt_str_concat` (print/alloc/assert/bounds/trap/checked
+  arithmetic/`str_len` call sites use `lang_rt_*` directly; the inline
+  descriptor-pointer string ABI does not match the shared by-value `LangStr`
+  ABI, and the shared ABI has no string equality/ordering symbols).
+  `tests/runtime/test_shared_runtime.py` covers object symbol references,
+  trap/assert parity, assembler fallback and execution for both x86-64
+  backends and AArch64 under QEMU; AArch64 toolchain/QEMU availability
+  controls whether it executes or skips cleanly.
 
 ## Remaining runtime work (follow-up checklist items)
 
@@ -1151,10 +1157,10 @@ supply the TSan runtime.
   tracking, leak tracking.
 - Broader string/buffer helpers (eq/cmp/index/slices/formatted output) and
   stdlib formatting primitives.
-- Codegen integration: emit `LangRtFrame` descriptors, push/pop calls, trap
-  call sites and runtime header hash in cache keys/object metadata; verify
-  direct-vs-LLVM parity; route remaining inline trap/checked-arithmetic guard
-  sites and memory-only string comparison helpers through shared runtime
-  entry points once the ABI grows matching symbols (the optional
-  `--runtime=shared` linkage already resolves and exposes the full 143-symbol
-  ABI v5 surface for x86-64 direct/fast and AArch64 direct builds).
+- Codegen integration: emit `LangRtFrame` descriptors, push/pop calls and
+  runtime header hash in cache keys/object metadata; verify direct-vs-LLVM
+  parity; add shared string equality/ordering and `str_len`/descriptor
+  helpers to the ABI so the remaining inline `__lang_rt_str_eq/cmp` loops
+  and the `__lang_rt_str_concat` adapter shim can be retired (direct/fast/
+  ARM64 `--runtime=shared` now call the existing `lang_rt_*` print/alloc/
+  assert/bounds/trap/checked-arithmetic/`str_len` entries directly).

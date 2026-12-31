@@ -114,9 +114,12 @@ int fast_dev_emit_object_ex(const LangIrModule *mod, int include_startup,
                             LangIrIssueList *issues);
 
 /* Object emission with an explicit runtime linkage choice.  With
- * `shared_runtime != 0` the inline alloc/print/string-concat helpers are
- * omitted and resolved through the shared librt adapter object linked by the
- * build pipeline; `shared_runtime == 0` is the inline default. */
+ * `shared_runtime != 0` inline alloc/print helpers are omitted and
+ * print/alloc/assert/checked-arithmetic/str_len/trap sites reference the
+ * shared lang_rt_* ABI directly; only string concatenation uses the adapter
+ * object linked by the build pipeline and memory-only string equality/
+ * ordering helpers stay inline; `shared_runtime == 0` is the inline default.
+ */
 int fast_dev_emit_object_runtime(const LangIrModule *mod,
                                  int include_startup, int shared_runtime,
                                  uint8_t **out_buf, size_t *out_len,

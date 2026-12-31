@@ -1025,6 +1025,30 @@ static void emit_zext32(Cg *cg, A64Reg rd, A64Reg rn) {
   e_lsr_imm(cg, rd, rd, 32u);
 }
 
+/* Shared-runtime entry wrappers for helpers whose ABI differs only in
+ * register setup (alloc OOM check) or descriptor passing (str_len). */
+static void emit_rt_alloc_call(Cg *cg) {
+  if (cg->shared_runtime) {
+    e_bl_symbol(cg, "lang_rt_alloc");
+    e_cbz(cg, A64_X0, cg->trap_oom);
+  } else {
+    e_bl_symbol(cg, "__lang_rt_alloc");
+  }
+}
+
+static void emit_str_len_call(Cg *cg, A64Reg desc, A64Reg result) {
+  if (cg->shared_runtime) {
+    e_mov_reg(cg, A64_X14, desc);
+    emit_ld_off(cg, A64_X0, A64_X14, 0);
+    emit_ld_off(cg, A64_X1, A64_X14, 8);
+    e_bl_symbol(cg, "lang_rt_str_len");
+    e_mov_reg(cg, result, A64_X0);
+  } else {
+    emit_ld_off(cg, result, desc, 8);
+  }
+  emit_zext32(cg, result, result);
+}
+
 static A64Cond invert_cond(A64Cond cond) {
   switch (cond) {
     case A64_COND_EQ:
@@ -1155,6 +1179,8 @@ static const char k_msg_contract[] =
     "lang: runtime error [R0004]: contract violation\n";
 static const char k_msg_oom[] =
     "lang: runtime error: out of memory\n";
+static const char k_code_r0002[] = "R0002";
+static const char k_code_r0004[] = "R0004";
 
 static int cg_literal(Cg *cg, const char *name, const char *bytes,
                       size_t len) {
@@ -1247,6 +1273,12 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
                    sizeof(k_msg_contract) - 1u);
   (void)cg_literal(cg, "lang_msg_oom", k_msg_oom,
                    sizeof(k_msg_oom) - 1u);
+  if (cg->shared_runtime) {
+    (void)cg_literal(cg, "lang_code_R0002", k_code_r0002,
+                     sizeof(k_code_r0002) - 1u);
+    (void)cg_literal(cg, "lang_code_R0004", k_code_r0004,
+                     sizeof(k_code_r0004) - 1u);
+  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2971,6 +3003,29 @@ static void emit_int_binop_regs(Cg *cg, const LangIrModule *mod,
   IntTypes it = int_types(mod, type);
   int is64 = it.is64;
   int is_signed = it.is_signed;
+  if (cg->shared_runtime) {
+    const char *sym = NULL;
+    if (is_signed && in->op == LIR_ADD) {
+      sym = is64 ? "lang_rt_add_i64" : "lang_rt_add_i32";
+    } else if (is_signed && in->op == LIR_SUB) {
+      sym = is64 ? "lang_rt_sub_i64" : "lang_rt_sub_i32";
+    } else if (is_signed && in->op == LIR_MUL) {
+      sym = is64 ? "lang_rt_mul_i64" : "lang_rt_mul_i32";
+    } else if (in->op == LIR_DIV) {
+      sym = is_signed ? (is64 ? "lang_rt_div_i64" : "lang_rt_div_i32")
+                      : (is64 ? "lang_rt_div_u64" : "lang_rt_div_u32");
+    } else if (in->op == LIR_MOD) {
+      sym = is_signed ? (is64 ? "lang_rt_mod_i64" : "lang_rt_mod_i32")
+                      : (is64 ? "lang_rt_mod_u64" : "lang_rt_mod_u32");
+    }
+    if (sym != NULL) {
+      e_mov_reg(cg, A64_X0, A64_X9);
+      e_mov_reg(cg, A64_X1, A64_X10);
+      e_bl_symbol(cg, sym);
+      e_mov_reg(cg, A64_X11, A64_X0);
+      return;
+    }
+  }
   switch (in->op) {
     case LIR_ADD:
       e_add_reg(cg, A64_X11, A64_X9, A64_X10);
@@ -3270,23 +3325,28 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
       break;
     case LIR_B_PRINT_I32:
       emit_load_stack(g, base, A64_X0);
-      e_bl_symbol(cg, "__lang_rt_print_i32");
+      e_bl_symbol(cg, cg->shared_runtime ? "lang_rt_print_i32"
+                                         : "__lang_rt_print_i32");
       break;
     case LIR_B_PRINT_I64:
       emit_load_stack(g, base, A64_X0);
-      e_bl_symbol(cg, "__lang_rt_print_i64");
+      e_bl_symbol(cg, cg->shared_runtime ? "lang_rt_print_i64"
+                                         : "__lang_rt_print_i64");
       break;
     case LIR_B_PRINT_U32:
       emit_load_stack(g, base, A64_X0);
-      e_bl_symbol(cg, "__lang_rt_print_u32");
+      e_bl_symbol(cg, cg->shared_runtime ? "lang_rt_print_u32"
+                                         : "__lang_rt_print_u32");
       break;
     case LIR_B_PRINT_U64:
       emit_load_stack(g, base, A64_X0);
-      e_bl_symbol(cg, "__lang_rt_print_u64");
+      e_bl_symbol(cg, cg->shared_runtime ? "lang_rt_print_u64"
+                                         : "__lang_rt_print_u64");
       break;
     case LIR_B_PRINT_BOOL:
       emit_load_stack(g, base, A64_X0);
-      e_bl_symbol(cg, "__lang_rt_print_bool");
+      e_bl_symbol(cg, cg->shared_runtime ? "lang_rt_print_bool"
+                                         : "__lang_rt_print_bool");
       break;
     case LIR_B_PRINT_NL:
       emit_write_literal(cg, "lang_lit_nl", 1u, 1u);
@@ -3298,9 +3358,14 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
       emit_write_literal(cg, "lang_lit_nl", 1u, 2u);
       break;
     case LIR_B_ASSERT:
-      emit_load_stack(g, base, A64_X9);
-      e_cmp_imm(cg, A64_X9, 0u, 0u);
-      emit_trap_if(cg, A64_COND_EQ, cg->trap_assert);
+      if (cg->shared_runtime) {
+        emit_load_stack(g, base, A64_X0);
+        e_bl_symbol(cg, "lang_rt_assert");
+      } else {
+        emit_load_stack(g, base, A64_X9);
+        e_cmp_imm(cg, A64_X9, 0u, 0u);
+        emit_trap_if(cg, A64_COND_EQ, cg->trap_assert);
+      }
       break;
     case LIR_B_CONTRACT:
       emit_load_stack(g, base, A64_X9);
@@ -3308,9 +3373,8 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
       emit_trap_if(cg, A64_COND_EQ, cg->trap_contract);
       break;
     case LIR_B_STR_LEN:
-      emit_load_stack(g, base, A64_X0);
-      emit_ld_off(cg, A64_X0, A64_X0, 8);
-      emit_zext32(cg, A64_X0, A64_X0);
+      emit_load_stack(g, base, A64_X9);
+      emit_str_len_call(cg, A64_X9, A64_X0);
       break;
     case LIR_B_STR_CONCAT:
       emit_load_stack(g, base, A64_X0);
@@ -3328,6 +3392,14 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
 
 static void emit_bounds_imm(Cg *cg, A64Reg idx, uint64_t len,
                             A64Label trap) {
+  if (cg->shared_runtime) {
+    /* lang_rt_bounds(index, len) traps R0001 and preserves x0/x1, so the
+     * caller's index register stays live. */
+    e_mov_reg(cg, A64_X0, idx);
+    e_mov_imm(cg, A64_X1, len);
+    e_bl_symbol(cg, "lang_rt_bounds");
+    return;
+  }
   e_mov_imm(cg, A64_X16, len);
   e_cmp_reg(cg, idx, A64_X16);
   emit_trap_if(cg, A64_COND_CS, trap);
@@ -3570,7 +3642,7 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         uint32_t count = in->a;
         uint64_t bytes = 8u * (uint64_t)(count == 0u ? 1u : count);
         e_mov_imm(cg, A64_X0, bytes);
-        e_bl_symbol(cg, "__lang_rt_alloc");
+        emit_rt_alloc_call(cg);
         e_mov_reg(cg, A64_X9, A64_X0);
         for (uint32_t k = 0; k < count; k++) {
           emit_load_stack(&g, d - (size_t)count + (size_t)k, A64_X10);
@@ -3598,7 +3670,7 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         emit_bounds_imm(cg, A64_X10, len, cg->trap_r0001);
         uint64_t bytes = 8u * (len == 0u ? 1u : len);
         e_mov_imm(cg, A64_X0, bytes);
-        e_bl_symbol(cg, "__lang_rt_alloc");
+        emit_rt_alloc_call(cg);
         e_mov_reg(cg, A64_X8, A64_X0);
         emit_load_stack(&g, d - 3u, A64_X9);
         e_mov_reg(cg, A64_X10, A64_X8);
@@ -3615,7 +3687,7 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         uint32_t count = in->a;
         uint64_t bytes = 8u * (uint64_t)(count == 0u ? 1u : count);
         e_mov_imm(cg, A64_X0, bytes);
-        e_bl_symbol(cg, "__lang_rt_alloc");
+        emit_rt_alloc_call(cg);
         e_mov_reg(cg, A64_X9, A64_X0);
         for (uint32_t k = 0; k < count; k++) {
           emit_load_stack(&g, d - (size_t)count + (size_t)k, A64_X10);
@@ -3633,7 +3705,7 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         const LangIrType *t = &mod->types[in->type];
         uint64_t bytes = 8u * (uint64_t)(t->n_fields == 0u ? 1u : t->n_fields);
         e_mov_imm(cg, A64_X0, bytes);
-        e_bl_symbol(cg, "__lang_rt_alloc");
+        emit_rt_alloc_call(cg);
         e_mov_reg(cg, A64_X8, A64_X0);
         emit_load_stack(&g, d - 2u, A64_X9);
         e_mov_reg(cg, A64_X10, A64_X8);
@@ -3651,7 +3723,7 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         uint32_t prefix = enum_variant_prefix(mod, in->type, variant);
         uint64_t bytes = 8u * (uint64_t)(1u + total_p);
         e_mov_imm(cg, A64_X0, bytes);
-        e_bl_symbol(cg, "__lang_rt_alloc");
+        emit_rt_alloc_call(cg);
         e_mov_reg(cg, A64_X9, A64_X0);
         e_mov_imm(cg, A64_X10, (uint64_t)variant);
         TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
@@ -3679,8 +3751,7 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
       }
       case LIR_STR_LEN:
         emit_load_stack(&g, d - 1u, A64_X9);
-        emit_ld_off(cg, A64_X9, A64_X9, 8);
-        emit_zext32(cg, A64_X9, A64_X9);
+        emit_str_len_call(cg, A64_X9, A64_X9);
         emit_store_stack(&g, d - 1u, A64_X9);
         break;
       case LIR_STR_GET: {
@@ -3719,7 +3790,11 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         {
           uint32_t ty = in->type;
           IntTypes it = int_types(mod, ty);
-          if (it.is_signed) {
+          if (cg->shared_runtime && it.is_signed) {
+            e_mov_reg(cg, A64_X0, A64_X9);
+            e_bl_symbol(cg, it.is64 ? "lang_rt_neg_i64" : "lang_rt_neg_i32");
+            e_mov_reg(cg, A64_X9, A64_X0);
+          } else if (it.is_signed) {
             if (it.is64) {
               e_mov_imm(cg, A64_X10, UINT64_C(0x8000000000000000));
               e_cmp_reg(cg, A64_X9, A64_X10);
@@ -4297,7 +4372,38 @@ static void emit_trap_block(Cg *cg, A64Label label, const char *msg_symbol,
   e_svc(cg, 0u);
 }
 
+static void emit_shared_fatal_block(Cg *cg, A64Label label,
+                                    const char *msg_symbol) {
+  bind_label(cg, label);
+  e_adrp_add_symbol(cg, A64_X0, msg_symbol);
+  e_b_symbol(cg, "lang_rt_fatal");
+}
+
+static void emit_shared_trap_block(Cg *cg, A64Label label,
+                                   const char *code_symbol,
+                                   const char *msg_symbol) {
+  bind_label(cg, label);
+  e_adrp_add_symbol(cg, A64_X0, code_symbol);
+  e_adrp_add_symbol(cg, A64_X1, msg_symbol);
+  e_b_symbol(cg, "lang_rt_trap");
+}
+
 static void emit_traps(Cg *cg) {
+  if (cg->shared_runtime) {
+    bind_label(cg, cg->trap_r0001);
+    e_b_symbol(cg, "lang_rt_trap_bounds");
+    bind_label(cg, cg->trap_r0002);
+    e_b_symbol(cg, "lang_rt_trap_overflow");
+    bind_label(cg, cg->trap_r0003);
+    e_b_symbol(cg, "lang_rt_trap_divzero");
+    emit_shared_fatal_block(cg, cg->trap_assert, "lang_msg_assert");
+    emit_shared_fatal_block(cg, cg->trap_oom, "lang_msg_oom");
+    emit_shared_trap_block(cg, cg->trap_cast, "lang_code_R0002",
+                           "lang_msg_cast_range");
+    emit_shared_trap_block(cg, cg->trap_contract, "lang_code_R0004",
+                           "lang_msg_contract");
+    return;
+  }
   emit_trap_block(cg, cg->trap_r0001, "lang_msg_R0001",
                   (uint64_t)(sizeof(k_msg_r0001) - 1u), 101u);
   emit_trap_block(cg, cg->trap_r0002, "lang_msg_R0002",

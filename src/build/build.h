@@ -37,10 +37,13 @@ int lang_build_llvm_file(const char *path, const char *out_path, int opt_level,
 /* Runtime linkage mode for executable builds of the direct x86-64, AArch64
  * and fast backends.  LANG_RUNTIME_INLINE (0) keeps the default self-contained
  * inline syscall helpers and emits the standalone output unchanged.
- * LANG_RUNTIME_SHARED (1) suppresses those helpers, assembles the target
- * shared librt (src/runtime/librt_x64.S or librt_arm64.S) to a fixed-name
- * object, links the shared ABI v5 lang_rt_* surface plus a fixed-name adapter
- * object into the executable and exposes all 143 runtime symbols. */
+ * LANG_RUNTIME_SHARED (1) suppresses those helpers and routes equivalent
+ * call sites directly to the shared ABI v5 lang_rt_* surface, assembles the
+ * target shared librt (src/runtime/librt_x64.S or librt_arm64.S) to a
+ * fixed-name object, links it plus a fixed-name adapter (only the
+ * descriptor<->LangStr string-concat shim) into the executable and exposes
+ * all 143 runtime symbols.  Assembler/linker selection probes GNU, clang and
+ * cross/gcc drivers in order (LANG_RUNTIME_AS/LANG_RUNTIME_LD override). */
 #define LANG_RUNTIME_INLINE 0
 #define LANG_RUNTIME_SHARED 1
 int lang_build_direct_file_runtime(const char *path, const char *out_path,

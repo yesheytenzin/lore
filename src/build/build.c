@@ -837,8 +837,81 @@ static int rt_is_clang(const char *path) {
   return strstr(base, "clang") != NULL;
 }
 
-/* Resolve an assembler: kind 1 = GNU as, kind 2 = clang integrated. */
-static char *rt_resolve_assembler(int arm64, int *kind) {
+/* Tool candidates.  Assembler kinds: 1 = GNU as, 2 = clang integrated,
+ * 3 = gcc-style compiler driver.  Linker kinds: 1 = GNU ld, 2 = lld
+ * direct, 3 = clang driver, 4 = gcc driver. */
+typedef struct RtToolCand {
+  char *path;
+  int kind;
+} RtToolCand;
+
+typedef struct RtToolList {
+  RtToolCand v[10];
+  size_t n;
+} RtToolList;
+
+static void rt_tool_list_free(RtToolList *list) {
+  for (size_t i = 0; i < list->n; i++) {
+    free(list->v[i].path);
+  }
+  memset(list, 0, sizeof(*list));
+}
+
+static void rt_tool_list_add(RtToolList *list, char *path, int kind) {
+  if (path == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < list->n; i++) {
+    if (strcmp(list->v[i].path, path) == 0) {
+      free(path);
+      return;
+    }
+  }
+  if (list->n >= sizeof(list->v) / sizeof(list->v[0])) {
+    free(path);
+    return;
+  }
+  list->v[list->n].path = path;
+  list->v[list->n].kind = kind;
+  list->n++;
+}
+
+static int rt_is_gcc_driver(const char *path) {
+  const char *base = strrchr(path, '/');
+  base = base != NULL ? base + 1 : path;
+  return strstr(base, "gcc") != NULL || strstr(base, "g++") != NULL ||
+         strcmp(base, "cc") == 0;
+}
+
+static void rt_add_env_or_primary(RtToolList *list, const char *env_name,
+                                  const char *const *defaults,
+                                  size_t n_defaults) {
+  const char *env = env_name != NULL ? getenv(env_name) : NULL;
+  if (env != NULL && env[0] != '\0') {
+    char *p = rt_find_executable(env);
+    if (p != NULL) {
+      int kind = rt_is_clang(p) ? 2 : (rt_is_gcc_driver(p) ? 3 : 1);
+      rt_tool_list_add(list, p, kind);
+    }
+    return;
+  }
+  for (size_t i = 0; i < n_defaults; i++) {
+    char *p = rt_find_executable(defaults[i]);
+    if (p == NULL) {
+      continue;
+    }
+    int kind = rt_is_clang(p) ? 2 : (rt_is_gcc_driver(p) ? 3 : 1);
+    rt_tool_list_add(list, p, kind);
+  }
+}
+
+/* Collect assembler candidates in preference order.  An explicit
+ * LANG_RUNTIME_AS is authoritative (and must be executable); otherwise we
+ * fall back from the native assembler to clang/gcc drivers so x86-64 works
+ * with either GNU as or clang, and AArch64 works with whichever cross/GNU
+ * or clang integrated assembler is installed. */
+static int rt_collect_assemblers(int arm64, RtToolList *list) {
+  memset(list, 0, sizeof(*list));
   const char *explicit_env = getenv("LANG_RUNTIME_AS");
   if (explicit_env != NULL && explicit_env[0] != '\0') {
     char *p = rt_find_executable(explicit_env);
@@ -846,46 +919,39 @@ static char *rt_resolve_assembler(int arm64, int *kind) {
       fprintf(stderr,
               "lang: error: LANG_RUNTIME_AS='%s' is not executable\n",
               explicit_env);
-      return NULL;
+      return 0;
     }
-    *kind = rt_is_clang(p) ? 2 : 1;
-    return p;
+    int kind = rt_is_clang(p) ? 2 : (rt_is_gcc_driver(p) ? 3 : 1);
+    rt_tool_list_add(list, p, kind);
+    return 1;
   }
   if (!arm64) {
+    static const char *const defaults[] = {"as"};
+    rt_add_env_or_primary(list, "AS", defaults, 1u);
+  } else {
     const char *as_env = getenv("AS");
     if (as_env != NULL && as_env[0] != '\0') {
       char *p = rt_find_executable(as_env);
       if (p != NULL) {
-        *kind = rt_is_clang(p) ? 2 : 1;
-        return p;
+        int kind = rt_is_clang(p) ? 2 : (rt_is_gcc_driver(p) ? 3 : 1);
+        rt_tool_list_add(list, p, kind);
       }
     }
-    char *p = rt_find_executable("as");
-    if (p != NULL && !rt_is_clang(p)) {
-      *kind = 1;
-      return p;
-    }
-    free(p);
-  } else {
     char *p = rt_find_executable("aarch64-linux-gnu-as");
     if (p != NULL) {
-      *kind = 1;
-      return p;
+      rt_tool_list_add(list, p, 1);
     }
   }
   const char *clang_env = getenv("CLANG");
-  char *clang = NULL;
   if (clang_env != NULL && clang_env[0] != '\0') {
-    clang = rt_find_executable(clang_env);
+    rt_tool_list_add(list, rt_find_executable(clang_env), 2);
   }
-  if (clang == NULL) {
-    clang = rt_find_executable("clang");
+  rt_tool_list_add(list, rt_find_executable("clang"), 2);
+  if (arm64) {
+    rt_tool_list_add(list, rt_find_executable("aarch64-linux-gnu-gcc"), 3);
+    rt_tool_list_add(list, rt_find_executable("aarch64-linux-gnu-cc"), 3);
   }
-  if (clang != NULL) {
-    *kind = 2;
-    return clang;
-  }
-  return NULL;
+  return list->n > 0;
 }
 
 typedef struct RtArgs {
@@ -1050,49 +1116,13 @@ static void rt_remove_workfile(const char *dir, const char *name) {
   }
 }
 
-/* Fixed-name adapter object sources: the backends keep inline memory-only
- * helpers but forward alloc/print/string helpers through these shims into
- * the shared ABI v5 runtime (lang_rt_*). */
+/* Fixed-name adapter object sources.  Shared mode routes print/alloc/
+ * assert/bounds/checked-arithmetic/trap calls directly to the lang_rt_*
+ * ABI; the only genuinely ABI-specific shim is string concatenation, whose
+ * inline descriptor-pointer convention differs from the shared ABI's
+ * by-value LangStr arguments and return. */
 static const char kRtWrapX64[] =
     ".text\n"
-    ".globl __lang_rt_alloc\n"
-    ".type __lang_rt_alloc,@function\n"
-    "__lang_rt_alloc:\n"
-    "  subq $8, %rsp\n"
-    "  call lang_rt_alloc\n"
-    "  addq $8, %rsp\n"
-    "  testq %rax, %rax\n"
-    "  jnz .L__rt_alloc_ok\n"
-    "  leaq .L__rt_msg_oom(%rip), %rdi\n"
-    "  jmp lang_rt_fatal\n"
-    ".L__rt_alloc_ok:\n"
-    "  ret\n"
-    ".size __lang_rt_alloc, .-__lang_rt_alloc\n"
-    ".globl __lang_rt_print_u64\n"
-    ".type __lang_rt_print_u64,@function\n"
-    "__lang_rt_print_u64:\n"
-    "  jmp lang_rt_print_u64\n"
-    ".size __lang_rt_print_u64, .-__lang_rt_print_u64\n"
-    ".globl __lang_rt_print_i64\n"
-    ".type __lang_rt_print_i64,@function\n"
-    "__lang_rt_print_i64:\n"
-    "  jmp lang_rt_print_i64\n"
-    ".size __lang_rt_print_i64, .-__lang_rt_print_i64\n"
-    ".globl __lang_rt_print_u32\n"
-    ".type __lang_rt_print_u32,@function\n"
-    "__lang_rt_print_u32:\n"
-    "  jmp lang_rt_print_u32\n"
-    ".size __lang_rt_print_u32, .-__lang_rt_print_u32\n"
-    ".globl __lang_rt_print_i32\n"
-    ".type __lang_rt_print_i32,@function\n"
-    "__lang_rt_print_i32:\n"
-    "  jmp lang_rt_print_i32\n"
-    ".size __lang_rt_print_i32, .-__lang_rt_print_i32\n"
-    ".globl __lang_rt_print_bool\n"
-    ".type __lang_rt_print_bool,@function\n"
-    "__lang_rt_print_bool:\n"
-    "  jmp lang_rt_print_bool\n"
-    ".size __lang_rt_print_bool, .-__lang_rt_print_bool\n"
     ".globl __lang_rt_str_concat\n"
     ".type __lang_rt_str_concat,@function\n"
     "__lang_rt_str_concat:\n"
@@ -1130,51 +1160,6 @@ static const char kRtWrapX64[] =
 
 static const char kRtWrapArm64[] =
     ".text\n"
-    ".globl __lang_rt_alloc\n"
-    ".type __lang_rt_alloc,%function\n"
-    "__lang_rt_alloc:\n"
-    "  stp x29, x30, [sp, #-16]!\n"
-    "  mov x29, sp\n"
-    "  bl lang_rt_alloc\n"
-    "  cbz x0, .L__rt_alloc_oom\n"
-    "  ldp x29, x30, [sp], #16\n"
-    "  ret\n"
-    ".L__rt_alloc_oom:\n"
-    "  adrp x0, .L__rt_msg_oom\n"
-    "  add x0, x0, :lo12:.L__rt_msg_oom\n"
-    "  bl lang_rt_fatal\n"
-    "  brk #0\n"
-    ".size __lang_rt_alloc, .-__lang_rt_alloc\n"
-    ".globl __lang_rt_memcpy\n"
-    ".type __lang_rt_memcpy,%function\n"
-    "__lang_rt_memcpy:\n"
-    "  b lang_rt_memcpy\n"
-    ".size __lang_rt_memcpy, .-__lang_rt_memcpy\n"
-    ".globl __lang_rt_print_u64\n"
-    ".type __lang_rt_print_u64,%function\n"
-    "__lang_rt_print_u64:\n"
-    "  b lang_rt_print_u64\n"
-    ".size __lang_rt_print_u64, .-__lang_rt_print_u64\n"
-    ".globl __lang_rt_print_i64\n"
-    ".type __lang_rt_print_i64,%function\n"
-    "__lang_rt_print_i64:\n"
-    "  b lang_rt_print_i64\n"
-    ".size __lang_rt_print_i64, .-__lang_rt_print_i64\n"
-    ".globl __lang_rt_print_u32\n"
-    ".type __lang_rt_print_u32,%function\n"
-    "__lang_rt_print_u32:\n"
-    "  b lang_rt_print_u32\n"
-    ".size __lang_rt_print_u32, .-__lang_rt_print_u32\n"
-    ".globl __lang_rt_print_i32\n"
-    ".type __lang_rt_print_i32,%function\n"
-    "__lang_rt_print_i32:\n"
-    "  b lang_rt_print_i32\n"
-    ".size __lang_rt_print_i32, .-__lang_rt_print_i32\n"
-    ".globl __lang_rt_print_bool\n"
-    ".type __lang_rt_print_bool,%function\n"
-    "__lang_rt_print_bool:\n"
-    "  b lang_rt_print_bool\n"
-    ".size __lang_rt_print_bool, .-__lang_rt_print_bool\n"
     ".globl __lang_rt_str_concat\n"
     ".type __lang_rt_str_concat,%function\n"
     "__lang_rt_str_concat:\n"
@@ -1211,55 +1196,96 @@ static const char kRtWrapArm64[] =
 
 static int rt_assemble_file(int arm64, const char *src, const char *obj,
                             const char *label) {
-  int kind = 0;
-  char *tool = rt_resolve_assembler(arm64, &kind);
-  if (tool == NULL) {
+  RtToolList tools;
+  if (!rt_collect_assemblers(arm64, &tools)) {
     fprintf(stderr,
             "lang: error: no assembler available for shared runtime '%s' "
-            "(need %s or clang)\n",
+            "(need %s or clang; set LANG_RUNTIME_AS)\n",
             label, arm64 ? "aarch64-linux-gnu-as" : "as");
     return 1;
   }
-  RtArgs a;
-  memset(&a, 0, sizeof(a));
-  rt_args_add(&a, tool);
-  if (kind == 1) {
-    if (!arm64) {
-      rt_args_add(&a, "--64");
+  int saw_exec_error = 0;
+  for (size_t i = 0; i < tools.n; i++) {
+    char *tool = tools.v[i].path;
+    int kind = tools.v[i].kind;
+    RtArgs a;
+    memset(&a, 0, sizeof(a));
+    rt_args_add(&a, tool);
+    if (kind == 1) {
+      if (!arm64) {
+        rt_args_add(&a, "--64");
+      }
+      rt_args_add(&a, "--fatal-warnings");
+      rt_args_add(&a, "-o");
+      rt_args_add(&a, obj);
+      rt_args_add(&a, src);
+    } else {
+      if (kind == 2 && arm64) {
+        rt_args_add(&a, "--target=aarch64-linux-gnu");
+        rt_args_add(&a, "-nostdlib");
+        rt_args_add(&a, "-ffreestanding");
+      }
+      rt_args_add(&a, "-c");
+      rt_args_add(&a, "-x");
+      rt_args_add(&a, "assembler-with-cpp");
+      if (kind == 2) {
+        rt_args_add(&a, "-fno-ident");
+      }
+      rt_args_add(&a, "-o");
+      rt_args_add(&a, obj);
+      rt_args_add(&a, src);
     }
-    rt_args_add(&a, "--fatal-warnings");
-    rt_args_add(&a, "-o");
-    rt_args_add(&a, obj);
-    rt_args_add(&a, src);
-  } else {
-    if (arm64) {
-      rt_args_add(&a, "--target=aarch64-linux-gnu");
-      rt_args_add(&a, "-nostdlib");
-      rt_args_add(&a, "-ffreestanding");
+    int rc = a.oom ? 2 : rt_run_tool(a.v);
+    rt_args_free(&a);
+    if (rc == 0 && rt_path_readable(obj)) {
+      rt_tool_list_free(&tools);
+      return 0;
     }
-    rt_args_add(&a, "-c");
-    rt_args_add(&a, "-x");
-    rt_args_add(&a, "assembler-with-cpp");
-    rt_args_add(&a, "-fno-ident");
-    rt_args_add(&a, "-o");
-    rt_args_add(&a, obj);
-    rt_args_add(&a, src);
+    if (rc == 2) {
+      saw_exec_error = 1;
+    }
+    (void)unlink(obj);
   }
-  int rc = a.oom ? 2 : rt_run_tool(a.v);
-  rt_args_free(&a);
-  if (rc != 0) {
-    fprintf(stderr, "lang: error: failed to assemble %s with '%s'\n", label,
-            tool);
-    free(tool);
-    return rc == 2 ? 2 : 1;
+  fprintf(stderr, "lang: error: failed to assemble %s (tried", label);
+  for (size_t i = 0; i < tools.n; i++) {
+    fprintf(stderr, " %s", tools.v[i].path);
   }
-  free(tool);
-  if (!rt_path_readable(obj)) {
-    fprintf(stderr, "lang: error: assembler produced no object for %s\n",
-            label);
+  fprintf(stderr, "; set LANG_RUNTIME_AS to override)\n");
+  rt_tool_list_free(&tools);
+  return saw_exec_error ? 2 : 1;
+}
+
+static int rt_collect_arm64_linkers(RtToolList *list) {
+  memset(list, 0, sizeof(*list));
+  const char *ld_env = getenv("LANG_RUNTIME_LD");
+  if (ld_env != NULL && ld_env[0] != '\0') {
+    char *p = rt_find_executable(ld_env);
+    if (p == NULL) {
+      fprintf(stderr, "lang: error: LANG_RUNTIME_LD='%s' is not executable\n",
+              ld_env);
+      return 0;
+    }
+    int kind = strstr(ld_env, "lld") != NULL
+                   ? 2
+                   : (rt_is_clang(p) ? 3 : (rt_is_gcc_driver(p) ? 4 : 1));
+    rt_tool_list_add(list, p, kind);
     return 1;
   }
-  return 0;
+  static const struct {
+    const char *name;
+    int kind;
+  } defaults[] = {
+      {"aarch64-linux-gnu-ld", 1}, {"ld.lld", 2},   {"lld", 2},
+      {"aarch64-linux-gnu-gcc", 4}, {"aarch64-linux-gnu-g++", 4},
+      {"clang", 3},
+  };
+  for (size_t i = 0; i < sizeof(defaults) / sizeof(defaults[0]); i++) {
+    char *p = rt_find_executable(defaults[i].name);
+    if (p != NULL) {
+      rt_tool_list_add(list, p, defaults[i].kind);
+    }
+  }
+  return list->n > 0;
 }
 
 static int rt_link_arm64_external(const char *dir, const char *prog_obj,
@@ -1276,88 +1302,82 @@ static int rt_link_arm64_external(const char *dir, const char *prog_obj,
     fprintf(stderr, "lang: error: temporary path too long\n");
     return 2;
   }
-  const char *ld_env = getenv("LANG_RUNTIME_LD");
-  char *ld = NULL;
-  int lld_kind = 0;
-  if (ld_env != NULL && ld_env[0] != '\0') {
-    ld = rt_find_executable(ld_env);
-    if (ld == NULL) {
-      fprintf(stderr, "lang: error: LANG_RUNTIME_LD='%s' is not executable\n",
-              ld_env);
-      return 1;
+  RtToolList tools;
+  if (!rt_collect_arm64_linkers(&tools)) {
+    if (getenv("LANG_RUNTIME_LD") == NULL ||
+        getenv("LANG_RUNTIME_LD")[0] == '\0') {
+      fprintf(stderr,
+              "lang: error: no AArch64 linker available for shared-runtime "
+              "link (need aarch64-linux-gnu-ld, ld.lld, lld or a clang/gcc "
+              "cross driver; set LANG_RUNTIME_LD)\n");
     }
-    lld_kind = strstr(ld_env, "lld") != NULL ? 1 : 0;
-  }
-  if (ld == NULL) {
-    ld = rt_find_executable("aarch64-linux-gnu-ld");
-    if (ld != NULL) {
-      lld_kind = 0;
-    }
-  }
-  if (ld == NULL) {
-    ld = rt_find_executable("ld.lld");
-    if (ld != NULL) {
-      lld_kind = 1;
-    }
-  }
-  if (ld == NULL) {
-    ld = rt_find_executable("lld");
-    if (ld != NULL) {
-      lld_kind = 1;
-    }
-  }
-  if (ld == NULL) {
-    fprintf(stderr,
-            "lang: error: no AArch64 linker available for shared-runtime "
-            "link (need aarch64-linux-gnu-ld or ld.lld; set LANG_RUNTIME_LD)\n");
     return 1;
   }
-  RtArgs a;
-  memset(&a, 0, sizeof(a));
-  rt_args_add(&a, ld);
-  if (lld_kind) {
-    if (rt_is_clang(ld)) {
-      rt_args_add(&a, "--target=aarch64-linux-gnu");
+  int saw_exec_error = 0;
+  for (size_t i = 0; i < tools.n; i++) {
+    const char *tool = tools.v[i].path;
+    int kind = tools.v[i].kind;
+    (void)unlink(out_tmp);
+    RtArgs a;
+    memset(&a, 0, sizeof(a));
+    rt_args_add(&a, tool);
+    if (kind == 1) {
+      rt_args_add(&a, "--build-id=none");
+      rt_args_add(&a, "-z");
+      rt_args_add(&a, "noexecstack");
+      rt_args_add(&a, "-e");
+      rt_args_add(&a, "_start");
+    } else if (kind == 2) {
+      rt_args_add(&a, "-m");
+      rt_args_add(&a, "aarch64linux");
+      rt_args_add(&a, "--build-id=none");
+      rt_args_add(&a, "-z");
+      rt_args_add(&a, "noexecstack");
+      rt_args_add(&a, "-e");
+      rt_args_add(&a, "_start");
+    } else {
+      if (kind == 3) {
+        rt_args_add(&a, "--target=aarch64-linux-gnu");
+      }
       rt_args_add(&a, "-nostdlib");
       rt_args_add(&a, "-ffreestanding");
       rt_args_add(&a, "-static");
-    } else {
-      rt_args_add(&a, "-m");
-      rt_args_add(&a, "aarch64linux");
+      rt_args_add(&a, "-Wl,--build-id=none");
+      rt_args_add(&a, "-Wl,-z,noexecstack");
+      rt_args_add(&a, "-Wl,-e,_start");
+    }
+    rt_args_add(&a, "-o");
+    rt_args_add(&a, out_tmp);
+    rt_args_add(&a, prog_path);
+    rt_args_add(&a, rt_path);
+    rt_args_add(&a, wrap_path);
+    int rc = a.oom ? 2 : rt_run_tool(a.v);
+    rt_args_free(&a);
+    if (rc == 0 && rt_path_readable(out_tmp)) {
+      rt_tool_list_free(&tools);
+      char *data = NULL;
+      size_t len = 0;
+      if (read_whole_file(out_tmp, &data, &len) != 0) {
+        fprintf(stderr, "lang: error: cannot read AArch64 linker output: %s\n",
+                strerror(errno));
+        return 2;
+      }
+      int wrc = atomic_write_buffer(out_path, (const uint8_t *)data, len,
+                                    0755u, "executable");
+      free(data);
+      return wrc;
+    }
+    if (rc == 2) {
+      saw_exec_error = 1;
     }
   }
-  rt_args_add(&a, "--build-id=none");
-  rt_args_add(&a, "-z");
-  rt_args_add(&a, "noexecstack");
-  rt_args_add(&a, "-e");
-  rt_args_add(&a, "_start");
-  rt_args_add(&a, "-o");
-  rt_args_add(&a, out_tmp);
-  rt_args_add(&a, prog_path);
-  rt_args_add(&a, rt_path);
-  rt_args_add(&a, wrap_path);
-  int rc = a.oom ? 2 : rt_run_tool(a.v);
-  rt_args_free(&a);
-  free(ld);
-  if (rc != 0) {
-    fprintf(stderr, "lang: error: AArch64 shared-runtime link failed\n");
-    return rc == 2 ? 2 : 1;
+  fprintf(stderr, "lang: error: AArch64 shared-runtime link failed (tried");
+  for (size_t i = 0; i < tools.n; i++) {
+    fprintf(stderr, " %s", tools.v[i].path);
   }
-  if (!rt_path_readable(out_tmp)) {
-    fprintf(stderr, "lang: error: AArch64 linker produced no output\n");
-    return 1;
-  }
-  char *data = NULL;
-  size_t len = 0;
-  if (read_whole_file(out_tmp, &data, &len) != 0) {
-    fprintf(stderr, "lang: error: cannot read AArch64 linker output: %s\n",
-            strerror(errno));
-    return 2;
-  }
-  int wrc = atomic_write_buffer(out_path, (const uint8_t *)data, len, 0755u,
-                                "executable");
-  free(data);
-  return wrc;
+  fprintf(stderr, "; set LANG_RUNTIME_LD to override)\n");
+  rt_tool_list_free(&tools);
+  return saw_exec_error ? 2 : 1;
 }
 
 /* Emit a selected backend object with shared-runtime helper suppression and

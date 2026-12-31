@@ -11,8 +11,10 @@ emission.
 
 The implementation exposes an in-process C API and is selectable from the CLI
 with `lang build --backend=fast` (executables),
-`lang build --backend=fast --runtime=shared` (executables linked with the
-shared ABI v5 `librt_x64.S` runtime via the fixed-name adapter object), and
+`lang build --backend=fast --runtime=shared` (executables whose
+print/alloc/assert/`str_len`/checked-arithmetic/trap sites call the shared ABI
+v5 `librt_x64.S` runtime directly, with only the string-concat shim supplied
+by the fixed-name adapter object), and
 `lang build --backend=fast --emit=obj|asm` (objects/assembly). It is covered
 by `make gate`.
 

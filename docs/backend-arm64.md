@@ -214,7 +214,8 @@ limitations.
 Remaining ARM64 limitations are tracked in `docs/arm64-direct.md`: inline
 codegen does not implement atomics/threads/channels (the optional
 `lang build --backend=arm64 --runtime=shared` mode links
-`src/runtime/librt_arm64.S` and exposes the ABI v5 concurrency surface), no
+`src/runtime/librt_arm64.S`, routes helper call sites to `lang_rt_*`
+directly, and exposes the ABI v5 concurrency surface), no
 dynamic linking/PIE, and an internal call convention that still passes `f64`
 values as raw bits in `x` registers rather than AAPCS64 `v` registers (the
 arithmetic itself is hardware scalar FP/SIMD).

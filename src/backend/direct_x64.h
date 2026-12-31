@@ -71,10 +71,13 @@ int direct_x64_emit_object_ex(const LangIrModule *mod, int include_startup,
                               LangIrIssueList *issues);
 
 /* Object emission with an explicit runtime linkage choice.  With
- * `shared_runtime != 0` the inline alloc/print/string-concat helpers are not
- * emitted; callers resolve `__lang_rt_*` through the shared librt adapter
- * object linked by the build pipeline (the default 0 emits self-contained
- * inline helpers exactly like direct_x64_emit_object_ex). */
+ * `shared_runtime != 0` inline alloc/print helpers are not emitted and
+ * print/alloc/assert/bounds/trap/checked-arithmetic/str_len call sites
+ * reference the shared lang_rt_* ABI directly; only the string-concat shim
+ * (`__lang_rt_str_concat`) is supplied by the adapter object linked by the
+ * build pipeline, and memory-only string equality/ordering helpers stay
+ * inline (the default 0 emits self-contained inline helpers exactly like
+ * direct_x64_emit_object_ex). */
 int direct_x64_emit_object_runtime(const LangIrModule *mod,
                                    int include_startup, int shared_runtime,
                                    uint8_t **out_buf, size_t *out_len,

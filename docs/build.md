@@ -27,18 +27,30 @@ FFI ABI target and benchmark competitor.
   `--emit=obj` emits per-function/per-constant sections so `lang link
   --gc-sections` / `--icf` / `--min-size` can collect/fold them;
 - `--runtime=inline|shared` (executable builds with `--backend=direct`,
-  `arm64`, or `fast`; default `inline`). `--runtime=shared` (synonym
-  `--link-runtime`) suppresses the inline allocator/print/string-concat
-  helpers and links the shared ABI v5 runtime (`src/runtime/librt_x64.S` or
-  `src/runtime/librt_arm64.S`) plus a fixed-name adapter object into the
-  executable, exposing all 143 `lang_rt_*` symbols including concurrency,
-  allocation, trap, print, string and checked-arithmetic entry points. The
-  runtime and adapter are assembled/installed with deterministic fixed names
-  through `as`/`clang` (`LANG_RUNTIME_AS` overrides) and, for x86-64, the
-  built-in ELF linker; AArch64 shared linking uses `aarch64-linux-gnu-ld` or
-  `ld.lld` (`LANG_RUNTIME_LD` overrides). The flag is rejected for `--emit`
-  builds and invalid with `--runtime=inline` for `--backend=llvm`; missing
-  tools/sources fail cleanly with a diagnostic naming the missing tool or
+  `arm64`, or `fast`; default `inline`, selected explicitly; shared mode is
+  not auto-enabled). `--runtime=shared` (synonym `--link-runtime`) suppresses
+  the inline allocator/print helpers and routes print, alloc, assert, bounds
+  checks, trap blocks, `str_len` and checked arithmetic/div/mod calls directly
+  to the shared ABI v5 `lang_rt_*` symbols (the fast backend keeps its inline
+  arithmetic/bounds instruction templates where caching is involved but
+  routes traps/assert/print/alloc/str_len through the shared ABI). It links
+  `src/runtime/librt_x64.S` or `src/runtime/librt_arm64.S` plus a fixed-name
+  adapter object whose only shim is `__lang_rt_str_concat` (the inline
+  descriptor-pointer string convention differs from the shared by-value
+  `LangStr` ABI); all 143 `lang_rt_*` symbols are exposed, including
+  concurrency, allocation, trap, print, string and checked-arithmetic entry
+  points. Local memory-only `__lang_rt_str_eq`/`__lang_rt_str_cmp` loops stay
+  inline because the shared ABI has no equivalent symbols (and ARM64 keeps
+  `__lang_rt_init` for BSS string descriptors). The runtime and adapter are
+  assembled with deterministic fixed names: GNU `as`/`aarch64-linux-gnu-as`,
+  `clang`'s integrated assembler, or a gcc/clang driver (first working tool
+  wins; `LANG_RUNTIME_AS` overrides and must be executable). x86-64 linking
+  uses the built-in ELF linker; AArch64 shared linking probes
+  `aarch64-linux-gnu-ld`, `ld.lld`, `lld`, `aarch64-linux-gnu-gcc` and
+  `clang --target=aarch64-linux-gnu` in order (`LANG_RUNTIME_LD` overrides).
+  The flag is rejected for `--emit` builds and invalid with `--runtime=inline`
+  for `--backend=llvm`; missing tools/sources fail cleanly with a diagnostic
+  naming the missing tool, `LANG_RUNTIME_AS`/`LANG_RUNTIME_LD`, or
   `LANG_RUNTIME_SRC`;
 - `-O0..-O3` (IR optimizer for `-O1+`; LLVM optimization level for the
   `llvm` backend). `--emit=ir` defaults to `-O1` when no `-O` flag is given;
@@ -187,8 +199,9 @@ source file
   -> direct x86-64 backend        (default: asm/obj/freestanding ELF64)
      or LLVM pipeline             (--backend=llvm: emit IR, assemble
                                    src/runtime/librt_x64.S, clang -O<n>)
-     or --runtime=shared          (direct/arm64/fast: emit object, assemble
-                                   librt_x64.S/librt_arm64.S, link adapter)
+     or --runtime=shared          (direct/arm64/fast: emit shared-ABI object,
+                                   assemble librt_x64.S/librt_arm64.S and the
+                                   string-concat adapter, link)
 ```
 
 ## Typed IR
@@ -718,17 +731,20 @@ lowers functions reachable from `main`.
   inline syscall helpers as the default so standalone ELF output needs no
   external runtime object; `lang build --runtime=shared` (or
   `--link-runtime`) opts into linking the shared runtime instead. In shared
-  mode allocator/print/string-concat helpers are served by `librt` through a
-  deterministic fixed-name adapter object and all 143 ABI v5 symbols
-  (including concurrency/tasks/threads, trap, string and checked-arithmetic
-  entry points) are resolved in the final executable. Inline memory-only
-  string equality/ordering loops and trap/checked-arithmetic guard sites
-  remain in the emitted code for exact standalone semantics, while the
-  equivalent `lang_rt_*` symbols are linked and callable. x86-64 shared
-  builds use GNU `as` or `clang` plus the built-in linker; AArch64 shared
-  builds additionally need an AArch64 linker (`aarch64-linux-gnu-ld` or
-  `ld.lld`), and `tests/runtime/test_shared_runtime.py` skips AArch64
-  execution cleanly when those tools or QEMU are unavailable. Lang source
+  mode print/alloc/assert/bounds/trap/checked-arithmetic/`str_len` calls are
+  rewritten to the shared `lang_rt_*` ABI directly, and all 143 ABI v5
+  symbols (including concurrency/tasks/threads, trap, string and
+  checked-arithmetic entry points) are resolved in the final executable. The
+  fixed-name adapter object only provides the ABI-specific
+  `__lang_rt_str_concat` shim; memory-only string equality/ordering loops
+  (`__lang_rt_str_eq`/`__lang_rt_str_cmp`) stay inline because the shared
+  ABI has no matching symbols (ARM64 also keeps `__lang_rt_init` to populate
+  BSS descriptors). x86-64 shared builds assemble with GNU `as` or `clang`
+  (fallback on failure) plus the built-in linker; AArch64 shared builds probe
+  GNU/cross `as`, clang, and GNU/cross/clang linker drivers, and
+  `tests/runtime/test_shared_runtime.py` verifies object symbol references,
+  trap/assert parity, clang-only assembler fallback, and AArch64 execution
+  under QEMU (skipping cleanly when tools/QEMU are unavailable). Lang source
   syntax for concurrency remains a frontend item (`#76`-`#81`).
 - Signed shift/overflow corner cases follow checked semantics where
   implemented; floating-point fast-math is never enabled.

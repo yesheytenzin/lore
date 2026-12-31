@@ -7,11 +7,21 @@ Covers the direct x86-64, fast x86-64 and direct AArch64 backends:
   * shared mode links the ABI v5 `librt_x64.S` / `librt_arm64.S` runtime
     surface (all 143 `lang_rt_*` symbols) plus the fixed-name adapter object
     and runs programs using print/alloc/string helpers identically to inline;
+  * object emission (`*_emit_object_runtime(..., shared=1)`) references
+    `lang_rt_*` directly for print/alloc/assert/bounds/traps/checked
+    arithmetic/str_len and defines no duplicate inline strong helpers (only
+    the local memory-only `__lang_rt_str_eq/cmp` code and AArch64
+    `__lang_rt_init` remain, with `__lang_rt_str_concat` supplied by the
+    ABI-specific adapter object);
+  * final shared executables contain no inline print/alloc wrapper
+    definitions and have no duplicate strong symbol definitions;
   * explicit `extern "C"` calls into the shared ABI (`lang_rt_abi_version`,
     `lang_rt_add_i64`, `lang_rt_task_scheduler_workers`) execute; runtime
     concurrency symbols (tasks/threads/atomics) resolve in the final ELF;
   * shared-runtime builds are deterministic byte-for-byte across temp dirs;
-  * traps still match inline output and exit 101;
+  * bounds/overflow/div-by-zero/assert traps match inline output and exit;
+  * assembler fallback works with `clang` alone (no `as` in PATH) as well as
+    GNU `as`; `LANG_RUNTIME_AS` diagnostics are clear;
   * CLI validation (`--runtime=bad`, `--emit=obj --runtime=shared`,
     missing runtime source) and the `--link-runtime` synonym;
   * AArch64 shared-runtime build + symbol resolution + QEMU execution when an
@@ -34,11 +44,21 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 LANG = ROOT / "build" / "lang"
 
+ET_REL = 1
 ET_EXEC = 2
 EM_X86_64 = 62
 EM_AARCH64 = 183
 SHT_SYMTAB = 2
 SHN_UNDEF = 0
+
+INLINE_HELPER_SYMBOLS = [
+    "__lang_rt_alloc",
+    "__lang_rt_print_i32",
+    "__lang_rt_print_i64",
+    "__lang_rt_print_u32",
+    "__lang_rt_print_u64",
+    "__lang_rt_print_bool",
+]
 
 CONCURRENCY_SYMBOLS = [
     "lang_rt_task_spawn",
@@ -106,6 +126,8 @@ def parse_elf64_symbols(path: Path):
         sh = struct.unpack_from("<IIQQQQIIQQ", data, off)
         sections.append(sh)
     symbols = {}
+    defined_any = set()
+    defined_strong = set()
     for sh in sections:
         sh_type, sh_offset, sh_size, sh_link, sh_entsize = (
             sh[1], sh[4], sh[5], sh[6], sh[9])
@@ -125,6 +147,17 @@ def parse_elf64_symbols(path: Path):
             name = strtab[st_name:end].decode("utf-8", "replace")
             if not name:
                 continue
+            bind = st_info >> 4
+            if st_shndx != SHN_UNDEF:
+                if name.startswith("__lang_rt_") and name in defined_any:
+                    fail(f"{path.name}: duplicate inline helper definition "
+                         f"{name!r}")
+                defined_any.add(name)
+                if (bind == 1 or bind == 2) and name in defined_strong:
+                    fail(f"{path.name}: duplicate strong definition "
+                         f"{name!r}")
+                if bind == 1 or bind == 2:
+                    defined_strong.add(name)
             symbols[name] = (st_shndx, st_info)
     return e_type, e_machine, symbols
 
@@ -148,6 +181,14 @@ fn main() -> i32 {
     print_nl();
     print_bool(s == "abcd");
     print_nl();
+    u64 n = str_len(s) as u64;
+    print_u64(n);
+    print_nl();
+    i64 x = 20;
+    i64 y = 22;
+    print_i64(x + y);
+    print_nl();
+    assert(x + y == 42);
     i32[3] a = [1, 2, 3];
     print_i32(a[1]);
     print_nl();
@@ -186,6 +227,37 @@ fn main() -> i32 {
 }
 """
 
+TRAP_OVERFLOW_SRC = """
+fn main() -> i32 {
+    i64 max = 9223372036854775807;
+    i64 wrapped = max + 1;
+    print_i64(wrapped);
+    return 0;
+}
+"""
+
+TRAP_DIVZERO_SRC = """
+fn main() -> i32 {
+    i32 a = 9;
+    i32 b = 0;
+    return a / b;
+}
+"""
+
+TRAP_ASSERT_SRC = """
+fn main() -> i32 {
+    assert(false);
+    return 0;
+}
+"""
+
+TRAP_CASES = [
+    ("bounds", TRAP_SRC, 101),
+    ("overflow", TRAP_OVERFLOW_SRC, 101),
+    ("divzero", TRAP_DIVZERO_SRC, 101),
+    ("assert", TRAP_ASSERT_SRC, 1),
+]
+
 
 def build_shared(src: Path, out: Path, backend: str, extra=()):
     return run([LANG, "build", f"--backend={backend}", "--runtime=shared",
@@ -209,13 +281,33 @@ def check_elf_symbols(path: Path, machine: int, expect_runtime=True):
     return syms
 
 
+def check_shared_executable(path: Path, machine: int):
+    syms = check_elf_symbols(path, machine)
+    for name in INLINE_HELPER_SYMBOLS:
+        if name in syms and syms[name][0] != SHN_UNDEF:
+            fail(f"{path.name}: inline helper {name} still defined in "
+                 f"shared executable")
+    # The only ABI-specific adapter symbol is the descriptor<->LangStr
+    # string-concat shim; the backend's local string equality/ordering
+    # helpers stay because the shared ABI has no equivalent symbols.
+    if "__lang_rt_str_concat" not in syms:
+        fail(f"{path.name}: missing ABI-specific __lang_rt_str_concat shim")
+    allowed_local = {"__lang_rt_str_eq", "__lang_rt_str_cmp"}
+    if machine == EM_AARCH64:
+        allowed_local.add("__lang_rt_init")
+    for name, (shndx, _info) in syms.items():
+        if shndx == SHN_UNDEF or not name.startswith("__lang_rt_"):
+            continue
+        if name not in allowed_local and name != "__lang_rt_str_concat":
+            fail(f"{path.name}: unexpected __lang_rt_* definition {name}")
+    return syms
+
+
 def test_x64_backends(tmp: Path):
     hello = tmp / "hello.lore"
     hello.write_text(HELLO_SRC)
     abi = tmp / "abi.lore"
     abi.write_text(ABI_SRC)
-    trap = tmp / "trap.lore"
-    trap.write_text(TRAP_SRC)
 
     for backend in ("direct", "fast"):
         # Default inline build and explicit --runtime=inline are identical.
@@ -235,7 +327,7 @@ def test_x64_backends(tmp: Path):
         shared = tmp / f"{backend}_shared"
         must_run([LANG, "build", f"--backend={backend}", "--runtime=shared",
                   hello, "-o", shared])
-        check_elf_symbols(shared, EM_X86_64)
+        check_shared_executable(shared, EM_X86_64)
         r_inline = must_run([inline])
         r_shared = must_run([shared])
         if r_shared.stdout != r_inline.stdout:
@@ -250,7 +342,7 @@ def test_x64_backends(tmp: Path):
                    "--link-runtime", abi, "-o", abi_out])
         if res.returncode != 0:
             fail(f"{backend}: --link-runtime build failed: {res.stderr}")
-        check_elf_symbols(abi_out, EM_X86_64)
+        check_shared_executable(abi_out, EM_X86_64)
         rr = must_run([abi_out])
         if rr.stdout != "5\n42\n4\n":
             fail(f"{backend}: ABI probe stdout {rr.stdout!r}")
@@ -265,28 +357,35 @@ def test_x64_backends(tmp: Path):
         if shared.read_bytes() != shared2.read_bytes():
             fail(f"{backend}: shared runtime build is not deterministic")
 
-        # Traps keep identical message and exit code.
-        trap_inline = tmp / f"{backend}_trap_inline"
-        trap_shared = tmp / f"{backend}_trap_shared"
-        must_run([LANG, "build", f"--backend={backend}", trap, "-o",
-                  trap_inline])
-        must_run([LANG, "build", f"--backend={backend}", "--runtime=shared",
-                  trap, "-o", trap_shared])
-        ti = run([trap_inline])
-        ts = run([trap_shared])
-        if ti.returncode != 101 or ts.returncode != 101:
-            fail(f"{backend}: trap exit mismatch inline={ti.returncode} "
-                 f"shared={ts.returncode}")
-        if ti.stderr != ts.stderr:
-            fail(f"{backend}: trap stderr mismatch\ninline={ti.stderr!r}\n"
-                 f"shared={ts.stderr!r}")
+        # Traps/asserts keep identical message, stream output and exit code.
+        for tname, tsrc, expect_rc in TRAP_CASES:
+            trap_file = tmp / f"{backend}_{tname}.lore"
+            trap_file.write_text(tsrc)
+            trap_inline = tmp / f"{backend}_{tname}_inline"
+            trap_shared = tmp / f"{backend}_{tname}_shared"
+            must_run([LANG, "build", f"--backend={backend}", trap_file, "-o",
+                      trap_inline])
+            must_run([LANG, "build", f"--backend={backend}",
+                      "--runtime=shared", trap_file, "-o", trap_shared])
+            ti = run([trap_inline])
+            ts = run([trap_shared])
+            if ti.returncode != expect_rc or ts.returncode != expect_rc:
+                fail(f"{backend} {tname}: trap exit mismatch "
+                     f"inline={ti.returncode} shared={ts.returncode} "
+                     f"expected={expect_rc}")
+            if ti.stderr != ts.stderr:
+                fail(f"{backend} {tname}: trap stderr mismatch\n"
+                     f"inline={ti.stderr!r}\nshared={ts.stderr!r}")
+            if ti.stdout != ts.stdout:
+                fail(f"{backend} {tname}: trap stdout mismatch\n"
+                     f"inline={ti.stdout!r}\nshared={ts.stdout!r}")
 
         # --min-size + shared runtime still links and runs.
         if backend == "direct":
             ms = tmp / "min_shared"
             must_run([LANG, "build", "--backend=direct", "--runtime=shared",
                       "--min-size", hello, "-o", ms])
-            check_elf_symbols(ms, EM_X86_64)
+            check_shared_executable(ms, EM_X86_64)
             if must_run([ms]).stdout != r_inline.stdout:
                 fail("min-size shared output mismatch")
 
@@ -314,11 +413,140 @@ def test_cli_validation(tmp: Path):
     if "LANG_RUNTIME_SRC" not in r.stderr or "does_not_exist.S" not in r.stderr:
         fail(f"missing runtime source diagnostic unclear: {r.stderr!r}")
 
+    env = dict(os.environ)
+    env["LANG_RUNTIME_AS"] = str(tmp / "no_such_assembler")
+    r = run([LANG, "build", "--runtime=shared", src, "-o", out], env=env)
+    if r.returncode == 0:
+        fail("missing LANG_RUNTIME_AS unexpectedly built")
+    if "LANG_RUNTIME_AS" not in r.stderr or "no_such_assembler" not in r.stderr:
+        fail(f"missing assembler diagnostic unclear: {r.stderr!r}")
+
+
+OBJECT_PROBE_SRC = """
+fn add(a: i64, b: i64) -> i64 { return a + b; }
+fn main() -> i32 {
+    print_str("probe");
+    print_nl();
+    i32 n = 0 - 42;
+    print_i32(n);
+    print_nl();
+    print_i64(add(40, 2));
+    print_nl();
+    str s = "ab" + "cd";
+    u64 len = str_len(s) as u64;
+    print_u64(len);
+    print_nl();
+    assert(len == 4);
+    i32[2] arr = [1, 2];
+    print_i32(arr[1]);
+    print_nl();
+    return 0;
+}
+"""
+
+
+def compile_object_harness(tmp: Path):
+    cc = os.environ.get("CC") or shutil.which("cc") or shutil.which("clang")
+    if not cc:
+        return None
+    harness = ROOT / "tests" / "runtime" / "shared_obj_harness.c"
+    out = tmp / "shared_obj_harness"
+    cmd = [cc, "-std=c11", f"-I{ROOT / 'src'}", "-D_POSIX_C_SOURCE=200809L",
+           "-D_DEFAULT_SOURCE=1", "-pthread", str(harness),
+           *[str(p) for p in sorted((ROOT / "src" / "frontend").glob("*.c"))],
+           *[str(p) for p in sorted((ROOT / "src" / "ir").glob("*.c"))],
+           *[str(p) for p in sorted((ROOT / "src" / "backend").glob("*.c"))],
+           "-o", str(out)]
+    res = run(cmd)
+    if res.returncode != 0:
+        print("skip: object symbol test (harness compile failed)")
+        if res.stderr:
+            print(res.stderr[:400])
+        return None
+    return out
+
+
+def test_object_symbols(tmp: Path):
+    harness = compile_object_harness(tmp)
+    if harness is None:
+        return
+    src = tmp / "object_probe.lore"
+    src.write_text(OBJECT_PROBE_SRC)
+    required = {
+        "lang_rt_assert",
+        "lang_rt_add_i64",
+        "lang_rt_print_i32",
+        "lang_rt_print_u64",
+        "lang_rt_str_len",
+        "lang_rt_trap",
+        "lang_rt_trap_bounds",
+        "lang_rt_trap_divzero",
+        "lang_rt_trap_overflow",
+        "lang_rt_fatal",
+    }
+    for backend, machine in (("direct", EM_X86_64),
+                             ("fast", EM_X86_64),
+                             ("arm64", EM_AARCH64)):
+        obj = tmp / f"probe_{backend}.o"
+        must_run([harness, backend, src, obj])
+        e_type, e_machine, syms = parse_elf64_symbols(obj)
+        if e_type != ET_REL or e_machine != machine:
+            fail(f"{backend} object: bad ELF type/machine {e_type}/{e_machine}")
+        defined = {n for n, (shndx, _info) in syms.items()
+                   if shndx != SHN_UNDEF}
+        for name in INLINE_HELPER_SYMBOLS:
+            if name in defined:
+                fail(f"{backend} object: inline helper {name} defined")
+        allowed = {"__lang_rt_str_eq", "__lang_rt_str_cmp"}
+        if backend == "arm64":
+            allowed.add("__lang_rt_init")
+        bad = sorted(n for n in defined
+                     if n.startswith("__lang_rt_") and n not in allowed)
+        if bad:
+            fail(f"{backend} object: unexpected inline helper defs {bad}")
+        missing = sorted(n for n in required
+                         if n not in syms or syms[n][0] != SHN_UNDEF)
+        if missing:
+            fail(f"{backend} object: missing direct lang_rt_* references: "
+                 f"{missing}")
+        if "__lang_rt_str_concat" in defined:
+            fail(f"{backend} object: string-concat shim should live in the "
+                 f"adapter object")
+    print("PASS: shared object symbols reference lang_rt_* directly")
+
+
+def test_clang_assembler_fallback(tmp: Path):
+    clang = shutil.which("clang")
+    if not clang or not sys.platform.startswith("linux"):
+        print("skip: clang-only assembler fallback (clang unavailable)")
+        return
+    bindir = tmp / "clang-only"
+    bindir.mkdir()
+    (bindir / "clang").symlink_to(os.path.realpath(clang))
+    src = tmp / "fallback.lore"
+    src.write_text(HELLO_SRC)
+    out = tmp / "fallback_out"
+    env = dict(os.environ)
+    env["PATH"] = str(bindir)
+    env.pop("LANG_RUNTIME_AS", None)
+    res = run([LANG, "build", "--backend=direct", "--runtime=shared", src,
+               "-o", out], env=env)
+    if res.returncode != 0:
+        fail(f"clang-only assembler fallback failed: {res.stderr}")
+    check_shared_executable(out, EM_X86_64)
+    rr = must_run([out])
+    if "hello shared" not in rr.stdout:
+        fail(f"clang-only fallback output mismatch: {rr.stdout!r}")
+    print("PASS: shared runtime assembler fallback via clang")
+
 
 def arm64_tools():
     asm = (shutil.which("aarch64-linux-gnu-as") or shutil.which("clang"))
-    ld = (shutil.which("aarch64-linux-gnu-ld") or shutil.which("ld.lld")
-          or shutil.which("lld"))
+    env_ld = os.environ.get("LANG_RUNTIME_LD")
+    ld = (env_ld if env_ld and Path(env_ld).is_file() else None)
+    if ld is None:
+        ld = (shutil.which("aarch64-linux-gnu-ld") or shutil.which("ld.lld")
+              or shutil.which("lld"))
     qemu = (shutil.which("qemu-aarch64-static")
             or shutil.which("qemu-aarch64"))
     return asm, ld, qemu
@@ -356,7 +584,7 @@ def test_arm64(tmp: Path):
     res = build_shared(hello, shared, "arm64")
     if res.returncode != 0:
         fail(f"arm64 shared build failed: {res.stderr}")
-    check_elf_symbols(shared, EM_AARCH64)
+    check_shared_executable(shared, EM_AARCH64)
     out_inline = must_run([qemu, inline])
     out_shared = must_run([qemu, shared])
     if out_shared.stdout != out_inline.stdout:
@@ -366,7 +594,7 @@ def test_arm64(tmp: Path):
     abi_out = tmp / "arm64_abi"
     must_run([LANG, "build", "--backend=arm64", "--runtime=shared", abi,
               "-o", abi_out])
-    check_elf_symbols(abi_out, EM_AARCH64)
+    check_shared_executable(abi_out, EM_AARCH64)
     rr = must_run([qemu, abi_out])
     if rr.stdout != "5\n42\n4\n":
         fail(f"arm64 ABI probe stdout {rr.stdout!r}")
@@ -376,6 +604,26 @@ def test_arm64(tmp: Path):
               "-o", shared2])
     if shared.read_bytes() != shared2.read_bytes():
         fail("arm64: shared runtime build is not deterministic")
+
+    for tname, tsrc, expect_rc in TRAP_CASES:
+        trap_file = tmp / f"arm64_{tname}.lore"
+        trap_file.write_text(tsrc)
+        ti_path = tmp / f"arm64_{tname}_inline"
+        ts_path = tmp / f"arm64_{tname}_shared"
+        must_run([LANG, "build", "--backend=arm64", trap_file, "-o", ti_path])
+        must_run([LANG, "build", "--backend=arm64", "--runtime=shared",
+                  trap_file, "-o", ts_path])
+        ti = run([qemu, ti_path])
+        ts = run([qemu, ts_path])
+        if ti.returncode != expect_rc or ts.returncode != expect_rc:
+            fail(f"arm64 {tname}: trap exit mismatch inline={ti.returncode} "
+                 f"shared={ts.returncode} expected={expect_rc}")
+        if ti.stderr != ts.stderr:
+            fail(f"arm64 {tname}: trap stderr mismatch\ninline={ti.stderr!r}"
+                 f"\nshared={ts.stderr!r}")
+        if ti.stdout != ts.stdout:
+            fail(f"arm64 {tname}: trap stdout mismatch\ninline={ti.stdout!r}"
+                 f"\nshared={ts.stdout!r}")
 
 
 def main():
@@ -388,8 +636,10 @@ def main():
         if sys.platform.startswith("linux") and \
                 platform.machine().lower() in ("x86_64", "amd64"):
             test_x64_backends(tmp)
+            test_clang_assembler_fallback(tmp)
         else:
             print("skip: x86-64 shared-runtime execution checks (not x86-64)")
+        test_object_symbols(tmp)
         test_arm64(tmp)
     print("shared runtime tests: OK")
     return 0
