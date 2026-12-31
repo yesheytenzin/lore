@@ -1,0 +1,117 @@
+// test: fixed-size array returns, array locals/params/copies/index/assignment across engines
+// expect-exit: 0
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+
+struct Pair { a: i32, b: i32 }
+struct Holder { xs: i32[3], tag: str }
+enum Opt { None, Some(i32[2]) }
+
+global logv: i32 = 0;
+
+fn make() -> i32[3] {
+  return [1, 2, 3];
+}
+fn if_return(n: i32) -> i32[3] {
+  if n < 0 { return [9, 8, 7]; }
+  return [n, n + 1, n + 2];
+}
+fn swap_ends(xs: i32[3]) -> i32[3] {
+  i32[3] ys = xs;
+  ys[0] = xs[2];
+  ys[2] = xs[0];
+  return ys;
+}
+fn sum3(xs: i32[3]) -> i32 { return xs[0] + xs[1] + xs[2]; }
+fn nested() -> i32[2][2] {
+  i32[2][2] m = [[1, 2], [3, 4]];
+  m[1][0] = 30;
+  return m;
+}
+fn strings() -> str[2] {
+  str[2] s = ["ab", "cde"];
+  return s;
+}
+fn wrap_struct() -> Pair {
+  Pair[2] p = [Pair(1, 2), Pair(3, 4)];
+  return p[1];
+}
+fn wrap_opt(flag: bool) -> Opt {
+  if flag { return Opt::Some([8, 9]); }
+  return Opt::None;
+}
+fn make_holder() -> Holder {
+  Holder h = Holder([5, 6, 7], "hi");
+  h.xs[1] = 60;
+  return h;
+}
+fn holders() -> Holder[2] {
+  Holder[2] hs = [Holder([1, 2, 3], "a"), Holder([4, 5, 6], "b")];
+  hs[1].xs[2] = 6;
+  hs[0].tag = "z";
+  return hs;
+}
+fn with_defer(x: i32) -> i32[2] {
+  i32[2] out = [x, x + 1];
+  defer { print_i32(99); print_nl(); }
+  return out;
+}
+fn generic_id[T](x: T) -> T { return x; }
+fn bump(v: i32) -> i32 { logv = logv * 10 + v; return v; }
+
+fn main() -> i32 {
+  i32[3] a = make();
+  assert(a[0] == 1 && a[2] == 3);
+  i32[3] b = swap_ends(a);
+  assert(a[0] == 1 && a[2] == 3 && b[0] == 3 && b[2] == 1);
+  i32[3] c = b;
+  c[0] = 100;
+  assert(b[0] == 3 && c[0] == 100 && sum3(c) == 103);
+  assert(sum3(if_return(-1)) == 24);
+
+  i32[2][2] m = nested();
+  assert(m[0][0] == 1 && m[1][0] == 30 && m[1][1] == 4);
+  m[0][1] += 10;
+  assert(m[0][1] == 12);
+
+  str[2] ss = strings();
+  assert(ss[0] == "ab" && ss[1] == "cde");
+  Pair p = wrap_struct();
+  assert(p.a == 3 && p.b == 4);
+
+  Opt o = wrap_opt(true);
+  match o {
+    Opt::Some(v) => { assert(v[0] == 8 && v[1] == 9); },
+    Opt::None => { assert(false); },
+  }
+
+  Holder h = make_holder();
+  assert(h.xs[0] == 5 && h.xs[1] == 60 && h.xs[2] == 7 && h.tag == "hi");
+  Holder[2] hs = holders();
+  assert(hs[0].tag == "z" && hs[1].xs[2] == 6);
+
+  i32[2] w = with_defer(7);
+  assert(w[0] == 7 && w[1] == 8);
+
+  i32[3] g = generic_id[i32[3]](a);
+  assert(g[1] == 2);
+
+  i32[2] x = [1, 2];
+  x[bump(1)] = bump(7);
+  assert(x[0] == 1 && x[1] == 7);
+  i32[2][2] mm = [[1, 2], [3, 4]];
+  mm[bump(1)][bump(0)] = bump(9);
+  assert(mm[1][0] == 9 && mm[0][0] == 1);
+  assert(logv == 71910);
+
+  print_i32(sum3(b));
+  print_nl();
+  print_i32(m[1][0]);
+  print_nl();
+  print_i32(h.xs[1]);
+  print_nl();
+  print_i32(logv);
+  print_nl();
+  return 0;
+}

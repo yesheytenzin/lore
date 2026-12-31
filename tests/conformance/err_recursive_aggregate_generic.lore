@@ -1,0 +1,5 @@
+// test: generic by-value recursive aggregate expansion is rejected with E0200
+// expect-error: E0200
+struct Wrap[T] { value: T }
+struct Loop { w: Wrap[Loop] }
+fn main() -> i32 { return 0; }

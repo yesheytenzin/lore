@@ -112,9 +112,10 @@ class StdlibExecutionTest(unittest.TestCase):
                 self.assertEqual(proc.stdout, expected_out)
 
     def test_namespaced_drivers_build(self):
-        # core/collections expose array-returning helpers that the native backend
-        # does not support yet; the other modules are fully native-buildable.
-        buildable = ["math", "text", "io", "prelude", "testing"]
+        # Every stdlib module is native-buildable, including core/collections
+        # array-returning helpers (fixed-size array returns landed).
+        buildable = ["math", "text", "io", "prelude", "testing",
+                     "core", "collections"]
         with make_temp_dir() as tmp:
             for module in buildable:
                 driver_name, expected_out, expected_rc = self.DRIVERS[module]

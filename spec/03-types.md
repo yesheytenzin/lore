@@ -10,6 +10,11 @@ typing rules are added with each feature and linked from `features.toml`.
   inline small-string ≤ 23 bytes in release layout).
 - Aggregates: structs, enums (tagged unions with niche packing where
   possible), fixed arrays `T[N]`, tuples (planned), generic aggregate types.
+  Fixed arrays are first-class values: locals, parameters, copies, indexing,
+  nested array/field assignment and returns are supported; mutation uses
+  value semantics (copy-on-write on native, copy on assignment in the VM).
+  Unsized array types and extern-C fixed-array parameters/returns are rejected
+  with `E0200`.
 - Views: `view T`, `view mut T`; slices `view [T]`; owned buffers
   `buf[T]`/`Vec[T]` (stdlib).
 - References in function signatures use borrow modes: `x: T` read borrow,

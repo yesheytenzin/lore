@@ -462,5 +462,8 @@ The Python test:
   is deterministic byte-for-byte. The default remains the self-contained
   inline runtime and `tests/runtime/test_shared_runtime.py` skips AArch64
   execution cleanly when no AArch64 assembler/QEMU is available.
-- Features not lowered by the shared frontend/IR (generics, defer, array
-  returns, etc.) have the same limitations as the direct x86-64 backend.
+- Fixed-size array returns, array locals/params/copies/index/assignment with
+  nested array/field lvalues, generics and defer are shared frontend/IR
+  features and work identically on ARM64 (QEMU parity is covered by
+  `tests/backend/test_array_returns.py` and the differential corpus). Other
+  frontend/backend limitations match the direct x86-64 backend.

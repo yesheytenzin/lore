@@ -9,6 +9,21 @@ scaffold version and date.
 
 ### Added
 
+- Array return types (checklist #24): fixed-size arrays can now be returned
+  from functions across VM, IR, direct x86-64, ARM64, fast-dev and LLVM;
+  array locals/params/copies/indexing/assignment and nested array/field
+  lvalues lower through a generalized lvalue path that evaluates index
+  expressions once in root-to-leaf order after the RHS (matching VM value
+  semantics and side-effect order). Adds conformance/error/differential/VM/IR/
+  frontend/backend/stdlib tests and docs. Extern-C fixed-array parameters and
+  returns, unsized arrays and `void` arrays report `E0200`; `IR` array type
+  entries are now zero-initialized on intern (fixes garbage `name`/field
+  pointers on free). Recursive by-value aggregate types (direct, mutual and
+  generic-substitution cycles) are rejected in the frontend with `E0200`
+  consistently across VM/native (#23); explicit indirection (`Box[T]`/raw
+  pointer) remains blocked on pointer/box type support (documented in
+  `docs/array-returns.md`). Native stdlib `core::swap_pair_*` and
+  `collections::reverse_*` array-returning helpers now build natively (#88).
 - Concurrency core slice (checklist #76/#77/#79/#81): built-in `chan[T]`,
   `mutex[T]`, `atomic[T]`, `rwlock[T]`, and `Task[T]` source types;
   `spawn`/`join`/`cancel`/`scope` structured tasks; blocking/try/timed channel

@@ -386,3 +386,33 @@ tests = [
   "tests/conformance/err_concurrency_non_send.lore",
   "tests/runtime/test_concurrency.py",
 ]
+
+[[feature]]
+id = "array-return-types"
+status = "accepted"
+spec = "spec/03-types.md"
+section = "§03.1"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/array_returns.lore",
+  "tests/conformance/err_array_extern_return.lore",
+  "tests/conformance/err_array_extern_param.lore",
+  "tests/conformance/err_unsized_array_return.lore",
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+  "tests/backend/test_array_returns.py",
+  "tests/stdlib/test_stdlib.py",
+]
+
+[[feature]]
+id = "recursive-aggregate-rejection"
+status = "accepted"
+spec = "spec/06-declarations.md"
+section = "§06.5"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/err_recursive_aggregate.lore",
+  "tests/conformance/err_recursive_aggregate_generic.lore",
+  "tests/unit/test_frontend.c",
+]

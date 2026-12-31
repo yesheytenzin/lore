@@ -698,6 +698,35 @@ int main(void) {
          "}\n",
          "17\n");
 
+  /* Array returns, array locals/params/copies, nested lvalues and order. */
+  run_ok("array_returns_nested_lvalues",
+         "struct Pair { a: i32, b: i32 }\n"
+         "struct Holder { xs: i32[2], tag: i32 }\n"
+         "global logv: i32 = 0;\n"
+         "fn make(n: i32) -> i32[2] { return [n, n + 1]; }\n"
+         "fn swap(xs: i32[2]) -> i32[2] {\n"
+         "  i32[2] ys = xs; ys[0] = xs[1]; ys[1] = xs[0]; return ys;\n"
+         "}\n"
+         "fn bump(v: i32) -> i32 { logv = logv * 10 + v; return v; }\n"
+         "fn main() -> i32 {\n"
+         "  i32[2] a = make(3);\n"
+         "  i32[2] b = swap(a);\n"
+         "  i32[2][2] m = [[1, 2], [3, 4]];\n"
+         "  m[0][1] += 10;\n"
+         "  Holder h = Holder([5, 6], 1);\n"
+         "  h.xs[1] = 60;\n"
+         "  Pair[2] ps = [Pair(1, 2), Pair(3, 4)];\n"
+         "  ps[1].b = 40;\n"
+         "  i32[2] side = [1, 2];\n"
+         "  side[bump(1)] = bump(7);\n"
+         "  print_i32(a[1]); print_i32(b[0]); print_i32(m[0][1]);\n"
+         "  print_str(\":\"); print_i32(h.xs[1]); print_str(\":\");\n"
+         "  print_i32(ps[1].b); print_str(\":\"); print_i32(logv);\n"
+         "  print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "4412:60:40:71\n");
+
   /* Module constants and globals load and evaluate before main. */
   run_case_ex("const_globals_repro",
               "const X: i32 = 5;\n"

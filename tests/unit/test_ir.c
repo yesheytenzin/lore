@@ -357,6 +357,60 @@ static void test_compound_assignment_lowers(void) {
   lang_ir_module_free(irm);
 }
 
+static void test_array_returns_lower(void) {
+  const char *src =
+      "struct Holder { xs: i32[2], tag: i32 }\n"
+      "fn make() -> i32[2] { return [3, 4]; }\n"
+      "fn nested() -> i32[2][2] {\n"
+      "  i32[2][2] m = [[1, 2], [3, 4]];\n"
+      "  m[1][0] = 30;\n"
+      "  return m;\n"
+      "}\n"
+      "fn holder() -> Holder {\n"
+      "  Holder h = Holder([5, 6], 7);\n"
+      "  h.xs[1] = 60;\n"
+      "  return h;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  i32[2] a = make();\n"
+      "  i32[2][2] m = nested();\n"
+      "  Holder h = holder();\n"
+      "  return a[0] + m[1][0] + h.xs[1];\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  int rc = parse_check_lower(src, &irm, &issues);
+  check(rc == 0 && irm != NULL, "array return program lowers");
+  check(issues.count == 0, "array return lowering has no issues");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  int array_ret_fns = 0;
+  for (size_t f = 0; f < irm->n_funcs; f++) {
+    const LangIrFunction *fn = &irm->funcs[f];
+    if (fn->ret_type < irm->n_types &&
+        irm->types[fn->ret_type].kind == LIR_T_ARRAY) {
+      array_ret_fns++;
+    }
+  }
+  check(array_ret_fns >= 2, "IR keeps array return types");
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+        "array return IR verifies");
+  lang_ir_issues_free(&issues);
+  size_t clen = 0;
+  char *c = emit_asm_to_string(irm, &clen);
+  check(c != NULL, "array return direct asm emits");
+  free(c);
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module(irm, 2, &issues) == 0 && issues.count == 0,
+        "array return IR optimizes");
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+}
+
 static void test_contracts_lower(void) {
   const char *src =
       "fn bump(x: i32) -> i32\n"
@@ -2132,6 +2186,7 @@ int main(void) {
   test_deterministic_dumps();
   test_struct_enum_strings_lower();
   test_compound_assignment_lowers();
+  test_array_returns_lower();
   test_contracts_lower();
   test_try_coalesce_drop_lower();
   test_traits_dispatch_lower();

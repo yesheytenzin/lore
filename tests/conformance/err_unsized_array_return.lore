@@ -1,0 +1,4 @@
+// test: unsized array return type is rejected with E0200
+// expect-error: E0200
+fn unsized() -> i32[] { return [1, 2]; }
+fn main() -> i32 { return 0; }

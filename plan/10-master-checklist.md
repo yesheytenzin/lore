@@ -34,8 +34,8 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [x] 20. Generic structs/enums + monomorphization in IR/direct/LLVM (generic struct/enum templates instantiated into concrete IR/VM/native aggregate items keyed by `(template, canonical args)` with shared instances, nested generic types, fields/payload substitution and concrete instantiation diagnostics; recursive by-value recursion rejection remains tracked by #23)
 - [x] 21. Generic enum payload construction/matching + destructuring (`Option::Some(x)`) (concrete + generic Option/Result-shaped enums, generic payload construction with explicit/expected/inferred type arguments, generic payload-binding patterns and nested patterns across parser/sema/mono/ownership/IR/VM/direct/ARM64/fast/LLVM, including `Option[T]`/`Result[T,E]` and retained prelude shims)
 - [x] 22. Payload-binding patterns (`Shape::Circle(r)`); string literal patterns (nested payload sub-patterns with `_`/identifier/int/bool/decoded-string literals, immutable arm-scoped bindings with type/scope/linearity/ownership checks, IR lowering to existing enum.tag/enum.payload/STR-equality ops inherited by VM/direct/ARM64/fast/LLVM; unsupported float/struct patterns and arity/type/enum mismatches rejected with E0001/E0201/E0200/E0100)
-- [ ] 23. Recursive aggregate types by value
-- [ ] 24. Array return types in IR/direct/LLVM
+- [~] 23. Recursive aggregate types by value (blocked: no pointer/Box indirection representation yet; frontend now rejects direct/mutual/generic-substitution by-value recursive structs and enums with `E0200` consistently across VM/native — see `docs/array-returns.md`)
+- [x] 24. Array return types in IR/direct/LLVM (fixed-size array returns + array locals/params/copies/index/assignment and nested array/field lvalues across VM/IR/direct/ARM64/fast/LLVM; generalized lvalue lowering evaluates index operands once in root-to-leaf order after RHS; extern-C fixed-array params/returns, unsized/void arrays rejected with `E0200`; conformance/differential/VM/IR/frontend/backend/stdlib tests and docs)
 - [ ] 25. Unsized arrays/slices unifying with fixed arrays
 - [~] 26. Traits/impls checking, static dispatch, coherence, bounds, associated types, default methods (implemented: trait method signatures + default bodies, supertraits with method search/impl requirements, `impl Trait for Type` required/extra/signature checks, per-`(trait,type)` coherence conflicts, static method dispatch on receiver concrete types and generic bounds lowered to hidden per-impl functions in IR/VM/direct/ARM64/fast/LLVM, generic bounds on fns/structs/enums validated at template and monomorphization including through supertraits; remaining: associated types/projections, generic trait/impl declarations, orphan/foreign rules, exclusive-borrow receiver checking)
 - [x] 27. Fix `impl Trait for Type` parsing collision with `for`
@@ -111,7 +111,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 85. `fs/os/time/process`
 - [ ] 86. json, toml, csv, regex, compress (deflate/zstd), hash (BLAKE3/SHA)
 - [ ] 87. sync, tasks, property testing, verify stdlib
-- [ ] 88. Native-build array-returning helpers (`swap_pair_*`, `reverse_*`)
+- [x] 88. Native-build array-returning helpers (`swap_pair_*`, `reverse_*`) (array return types #24; `tests/stdlib/test_stdlib.py` builds and runs `core` and `collections` drivers natively)
 - [ ] 89. Replace limit functions with const/global where semantics allow
 - [ ] 90. Reduce remaining width/arity-suffixed stdlib APIs
 - [ ] 91. Optional web/network/UI stdlib scopes per spec

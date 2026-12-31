@@ -304,7 +304,9 @@ All `LangIrOp` operations currently emitted by the frontend are lowered:
   `str_len`, `str_concat`;
 - aggregates (value semantics, immutable heap blocks copied on update):
   `array_new/get/set` (with `R0001` bounds trap), `struct_new/get/set`,
-  `enum_new/tag/payload`.
+  `enum_new/tag/payload`; fixed-size array values are pointers, so array
+  parameters, locals/copies, nested array/field lvalues and array returns
+  follow the same calling/return convention (`tests/backend/test_array_returns.py`).
 
 Runtime helpers are themselves emitted from the same templates:
 

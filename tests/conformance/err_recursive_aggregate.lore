@@ -1,0 +1,4 @@
+// test: by-value recursive aggregate types are rejected with E0200
+// expect-error: E0200
+struct Node { next: Node, value: i32 }
+fn main() -> i32 { return 0; }

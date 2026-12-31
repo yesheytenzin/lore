@@ -694,9 +694,20 @@ lowers functions reachable from `main`.
 - Generic functions/structs/enums (`Option[T]`, `Result[T, E]`, user generics)
   are monomorphized on demand across IR/native backends; float literal
   patterns and struct patterns are rejected with `E0001`.
-- Recursive aggregate types (by value) are rejected with `E0200`.
-- No array return types or struct/enum generic instances; zero-length arrays
-  have IR length 0 for bounds checks; empty structs have a placeholder field.
+- Recursive aggregate types by value are rejected in the frontend with
+  `E0200` across VM/native (including mutual and generic-substitution cycles);
+  explicit indirection (`Box[T]`/raw pointer) is not implemented yet, so
+  recursive aggregates remain unsupported (#23 blocker: no pointer/box type or
+  indirection representation in the type/ownership/layout/IR pipeline).
+- Fixed-size array return types (#24) are supported across IR, VM, direct
+  x86-64, ARM64, fast-dev and LLVM, along with array locals/parameters/copies,
+  indexing, assignment and nested array/field lvalues (copy-on-write value
+  semantics on native, value copies in the VM; index expressions are evaluated
+  once in root-to-leaf order after the RHS, matching the VM). Arrays work
+  inside generic instances, structs and enums. Fixed-array extern-C parameters
+  and returns are rejected with `E0200`; unsized array types and `void` arrays
+  are rejected with `E0200`; zero-length arrays have IR length 0 for bounds
+  checks; empty structs have a placeholder field. See `docs/array-returns.md`.
 - Generated string concatenation allocates heap memory and does not free it.
 - Build-time `lang build --min-size` uses the IR pass `src/ir/min_size.c`,
   and direct x86-64 builds (`--min-size` / `--emit=elf`) then run the

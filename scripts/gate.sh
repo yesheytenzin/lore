@@ -23,7 +23,8 @@ step "python syntax check"
   benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
   tests/lsp/test_lsp.py tests/release/test_release.py \
   tests/editors/test_tree_sitter.py tests/backend/test_direct.py \
-  tests/cli/test_build_cli.py tests/runtime/test_tsan.py \
+  tests/cli/test_build_cli.py tests/backend/test_array_returns.py \
+  tests/runtime/test_tsan.py \
   tests/runtime/test_librt_arm64.py tests/runtime/test_concurrency.py
 
 step "tree-sitter grammar validation"
@@ -220,6 +221,7 @@ test "$rc_unknown" -eq 2
 
 step "direct x86-64 backend (asm/obj/elf, LLVM parity)"
 "$PYTHON" tests/backend/test_direct.py
+"$PYTHON" tests/backend/test_array_returns.py
 "$PYTHON" tests/cli/test_build_cli.py
 
 step "backend foundation suites"

@@ -1,0 +1,4 @@
+// test: extern ABI cannot return a fixed-size array
+// expect-error: E0200
+extern "C" fn c_array() -> i32[2];
+fn main() -> i32 { return 0; }

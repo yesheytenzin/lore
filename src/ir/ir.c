@@ -2493,6 +2493,7 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
         L->irm->cap_types = nc;
       }
       LangIrType *nt = &L->irm->types[L->irm->n_types];
+      memset(nt, 0, sizeof(*nt));
       nt->kind = LIR_T_ARRAY;
       nt->elem = elem;
       nt->len = t->array_len;
@@ -4339,34 +4340,6 @@ static int lower_call(FnLower *F, const LangExpr *e) {
   return idx == SIZE_MAX ? 1 : 0;
 }
 
-static int lower_index_addr(FnLower *F, const LangExpr *target,
-                            uint32_t *out_base_slot, int *out_is_global,
-                            uint32_t *out_base_type) {
-  const LangExpr *base = target->as.index.base;
-  if (base == NULL || base->kind != LANG_EXPR_IDENT) {
-    fn_issue(F, SIZE_MAX, "E0200",
-             "indexed assignment base must be a local or global name");
-    return 1;
-  }
-  const char *bn = base->as.ident.name;
-  uint32_t slot = 0;
-  if (fn_find_local(F, bn, &slot)) {
-    *out_is_global = 0;
-    *out_base_slot = slot;
-    *out_base_type = F->fn->locals[slot].type;
-    return 0;
-  }
-  uint32_t gidx = 0;
-  if (fn_find_global(F->L, bn, &gidx)) {
-    *out_is_global = 1;
-    *out_base_slot = gidx;
-    *out_base_type = F->L->irm->globals[gidx].type;
-    return 0;
-  }
-  fn_issue(F, SIZE_MAX, "E0100", "unresolved name '%s'", bn);
-  return 1;
-}
-
 static int ir_field_index(const LangIrModule *m, uint32_t stype,
                           const char *name) {
   if (m == NULL || stype >= m->n_types ||
@@ -4382,22 +4355,58 @@ static int ir_field_index(const LangIrModule *m, uint32_t stype,
   return -1;
 }
 
-static int lower_lvalue_load(FnLower *F, const LangExpr *e) {
+#define LIR_MAX_ASSIGN_PATH 64u
+
+typedef struct AssignSeg {
+  int is_index;
+  const LangExpr *index_expr;
+  LangSpan span;
+  uint32_t container_type;
+  uint32_t value_type;
+  uint32_t field_index;
+  uint32_t idx_type;
+  uint32_t idx_slot;
+} AssignSeg;
+
+/* Decompose an assignable lvalue into its root local/global name and a
+ * root-to-leaf path of field/index segments. */
+static int collect_assign_path(FnLower *F, const LangExpr *e,
+                               const char **out_root, uint32_t *out_root_type,
+                               AssignSeg *segs, size_t *out_nsegs) {
   if (e == NULL) {
-    fn_issue(F, SIZE_MAX, "E0000", "missing lvalue");
+    fn_issue(F, SIZE_MAX, "E0000", "missing assignment target");
     return 1;
   }
   if (e->kind == LANG_EXPR_IDENT) {
-    return lower_ident_load(F, e->as.ident.name, e->span);
+    const char *name = e->as.ident.name;
+    uint32_t slot = 0;
+    if (fn_find_local(F, name, &slot)) {
+      *out_root = name;
+      *out_root_type = F->fn->locals[slot].type;
+      return 0;
+    }
+    uint32_t gidx = 0;
+    if (fn_find_global(F->L, name, &gidx)) {
+      *out_root = name;
+      *out_root_type = F->L->irm->globals[gidx].type;
+      return 0;
+    }
+    fn_issue(F, SIZE_MAX, "E0200",
+             "cannot assign to '%s' in lowerer", name);
+    return 1;
   }
   if (e->kind == LANG_EXPR_FIELD) {
+    if (collect_assign_path(F, e->as.field.base, out_root, out_root_type,
+                            segs, out_nsegs) != 0) {
+      return 1;
+    }
     uint32_t stype = 0;
     if (lower_expr_type(F, e->as.field.base, &stype) != 0) {
       return 1;
     }
     if (stype >= F->L->irm->n_types ||
         F->L->irm->types[stype].kind != LIR_T_STRUCT) {
-      fn_issue(F, SIZE_MAX, "E0200", "field access on non-struct value");
+      fn_issue(F, SIZE_MAX, "E0200", "field assignment on non-struct value");
       return 1;
     }
     int fi = ir_field_index(F->L->irm, stype, e->as.field.field);
@@ -4406,101 +4415,166 @@ static int lower_lvalue_load(FnLower *F, const LangExpr *e) {
                e->as.field.field);
       return 1;
     }
-    if (lower_lvalue_load(F, e->as.field.base) != 0) {
+    uint32_t ftype = 0;
+    if (lower_expr_type(F, e, &ftype) != 0) {
       return 1;
     }
-    size_t idx = fn_emit(F, LIR_STRUCT_GET, stype, e->span);
-    if (idx == SIZE_MAX) {
+    if (*out_nsegs >= LIR_MAX_ASSIGN_PATH) {
+      fn_issue(F, SIZE_MAX, "E0200", "assignment target path too deep");
       return 1;
     }
-    F->fn->instrs[idx].a = (uint32_t)fi;
+    AssignSeg *sg = &segs[*out_nsegs];
+    memset(sg, 0, sizeof(*sg));
+    sg->is_index = 0;
+    sg->span = e->span;
+    sg->container_type = stype;
+    sg->value_type = ftype;
+    sg->field_index = (uint32_t)fi;
+    (*out_nsegs)++;
+    return 0;
+  }
+  if (e->kind == LANG_EXPR_INDEX) {
+    if (collect_assign_path(F, e->as.index.base, out_root, out_root_type,
+                            segs, out_nsegs) != 0) {
+      return 1;
+    }
+    uint32_t atype = 0;
+    if (lower_expr_type(F, e->as.index.base, &atype) != 0) {
+      return 1;
+    }
+    if (atype >= F->L->irm->n_types ||
+        F->L->irm->types[atype].kind != LIR_T_ARRAY) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "indexed assignment requires an array");
+      return 1;
+    }
+    uint32_t etype = 0;
+    if (lower_expr_type(F, e, &etype) != 0) {
+      return 1;
+    }
+    if (*out_nsegs >= LIR_MAX_ASSIGN_PATH) {
+      fn_issue(F, SIZE_MAX, "E0200", "assignment target path too deep");
+      return 1;
+    }
+    AssignSeg *sg = &segs[*out_nsegs];
+    memset(sg, 0, sizeof(*sg));
+    sg->is_index = 1;
+    sg->index_expr = e->as.index.index;
+    sg->span = e->span;
+    sg->container_type = atype;
+    sg->value_type = etype;
+    (*out_nsegs)++;
     return 0;
   }
   fn_issue(F, SIZE_MAX, "E0200",
-           "expression is not a loadable local/field lvalue");
+           "expression is not a storable local/field/index lvalue");
   return 1;
 }
 
-/* Consume a value already on the operand stack and store it into `e`. */
-static int lower_lvalue_store(FnLower *F, const LangExpr *e, uint32_t type) {
-  if (e == NULL) {
-    fn_issue(F, SIZE_MAX, "E0000", "missing lvalue");
+/* Push the value of the lvalue rooted at `root` after applying the first
+ * `count` segments (all index operands are read from saved temp slots). */
+static int lower_path_load_prefix(FnLower *F, const char *root,
+                                  const AssignSeg *segs, size_t count) {
+  if (lower_ident_load(F, root, (LangSpan){0}) != 0) {
     return 1;
   }
-  if (e->kind == LANG_EXPR_IDENT) {
-    const char *name = e->as.ident.name;
+  for (size_t i = 0; i < count; i++) {
+    const AssignSeg *sg = &segs[i];
+    if (sg->is_index) {
+      size_t li = fn_emit(F, LIR_LOAD_LOCAL, sg->idx_type, sg->span);
+      if (li == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[li].a = sg->idx_slot;
+      if (fn_emit(F, LIR_ARRAY_GET, sg->container_type, sg->span) ==
+          SIZE_MAX) {
+        return 1;
+      }
+    } else {
+      size_t gi = fn_emit(F, LIR_STRUCT_GET, sg->container_type, sg->span);
+      if (gi == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[gi].a = sg->field_index;
+    }
+  }
+  return 0;
+}
+
+/* Consume a value for segment `k` from the stack and write it through the
+ * root. Produces no stack result. */
+static int lower_path_store(FnLower *F, const char *root, uint32_t root_type,
+                            const AssignSeg *segs, size_t k) {
+  const AssignSeg *sg = &segs[k];
+  uint32_t tmp = 0;
+  char nm[32];
+  (void)snprintf(nm, sizeof(nm), "$wv%zu", k);
+  if (fn_add_local(F, nm, sg->value_type, &tmp) != 0) {
+    return 1;
+  }
+  size_t st = fn_emit(F, LIR_STORE_LOCAL, sg->value_type, sg->span);
+  if (st == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[st].a = tmp;
+  if (lower_path_load_prefix(F, root, segs, k) != 0) {
+    return 1;
+  }
+  if (sg->is_index) {
+    size_t li = fn_emit(F, LIR_LOAD_LOCAL, sg->idx_type, sg->span);
+    if (li == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[li].a = sg->idx_slot;
+  }
+  size_t ld = fn_emit(F, LIR_LOAD_LOCAL, sg->value_type, sg->span);
+  if (ld == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[ld].a = tmp;
+  if (sg->is_index) {
+    if (fn_emit(F, LIR_ARRAY_SET, sg->container_type, sg->span) ==
+        SIZE_MAX) {
+      return 1;
+    }
+  } else {
+    size_t si = fn_emit(F, LIR_STRUCT_SET, sg->container_type, sg->span);
+    if (si == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[si].a = sg->field_index;
+  }
+  if (k == 0) {
     uint32_t slot = 0;
     uint32_t gidx = 0;
-    if (fn_find_local(F, name, &slot)) {
-      if (F->fn->locals[slot].type != type) {
+    if (fn_find_local(F, root, &slot)) {
+      if (F->fn->locals[slot].type != root_type) {
         fn_issue(F, SIZE_MAX, "E0000", "local store type mismatch");
         return 1;
       }
-      size_t si = fn_emit(F, LIR_STORE_LOCAL, type, e->span);
+      size_t si = fn_emit(F, LIR_STORE_LOCAL, root_type, sg->span);
       if (si == SIZE_MAX) {
         return 1;
       }
       F->fn->instrs[si].a = slot;
       return 0;
     }
-    if (fn_find_global(F->L, name, &gidx)) {
-      if (F->L->irm->globals[gidx].type != type) {
+    if (fn_find_global(F->L, root, &gidx)) {
+      if (F->L->irm->globals[gidx].type != root_type) {
         fn_issue(F, SIZE_MAX, "E0000", "global store type mismatch");
         return 1;
       }
-      size_t si = fn_emit(F, LIR_STORE_GLOBAL, type, e->span);
+      size_t si = fn_emit(F, LIR_STORE_GLOBAL, root_type, sg->span);
       if (si == SIZE_MAX) {
         return 1;
       }
       F->fn->instrs[si].a = gidx;
       return 0;
     }
-    fn_issue(F, SIZE_MAX, "E0100", "unresolved name '%s'", name);
+    fn_issue(F, SIZE_MAX, "E0100", "unresolved name '%s'", root);
     return 1;
   }
-  if (e->kind == LANG_EXPR_FIELD) {
-    uint32_t stype = 0;
-    if (lower_expr_type(F, e->as.field.base, &stype) != 0) {
-      return 1;
-    }
-    if (stype >= F->L->irm->n_types ||
-        F->L->irm->types[stype].kind != LIR_T_STRUCT) {
-      fn_issue(F, SIZE_MAX, "E0200", "field store on non-struct value");
-      return 1;
-    }
-    int fi = ir_field_index(F->L->irm, stype, e->as.field.field);
-    if (fi < 0) {
-      fn_issue(F, SIZE_MAX, "E0100", "struct has no field '%s'",
-               e->as.field.field);
-      return 1;
-    }
-    uint32_t tmp = 0;
-    if (fn_add_local(F, "$fval", type, &tmp) != 0) {
-      return 1;
-    }
-    size_t st = fn_emit(F, LIR_STORE_LOCAL, type, e->span);
-    if (st == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[st].a = tmp;
-    if (lower_lvalue_load(F, e->as.field.base) != 0) {
-      return 1;
-    }
-    size_t ld = fn_emit(F, LIR_LOAD_LOCAL, type, e->span);
-    if (ld == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[ld].a = tmp;
-    size_t set = fn_emit(F, LIR_STRUCT_SET, stype, e->span);
-    if (set == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[set].a = (uint32_t)fi;
-    return lower_lvalue_store(F, e->as.field.base, stype);
-  }
-  fn_issue(F, SIZE_MAX, "E0200",
-           "expression is not a storable local/field lvalue");
-  return 1;
+  return lower_path_store(F, root, root_type, segs, k - 1u);
 }
 
 static int lower_assign(FnLower *F, const LangExpr *e) {
@@ -4539,153 +4613,105 @@ static int lower_assign(FnLower *F, const LangExpr *e) {
     F->fn->instrs[sidx].a = is_local ? slot : gidx;
     return 0;
   }
-  if (target->kind == LANG_EXPR_INDEX) {
-    uint32_t base_slot = 0;
-    uint32_t base_type = 0;
-    int is_global = 0;
-    if (lower_index_addr(F, target, &base_slot, &is_global, &base_type) !=
-        0) {
+  const char *root = NULL;
+  uint32_t root_type = 0;
+  AssignSeg segs[LIR_MAX_ASSIGN_PATH];
+  size_t nsegs = 0;
+  if (collect_assign_path(F, target, &root, &root_type, segs, &nsegs) != 0) {
+    return 1;
+  }
+  uint32_t target_type = 0;
+  if (lower_expr_type(F, target, &target_type) != 0) {
+    return 1;
+  }
+  uint32_t tmp_result = 0;
+  if (fn_add_local(F, "$assign_result", target_type, &tmp_result) != 0) {
+    return 1;
+  }
+  /* Evaluate the RHS first, matching the VM's assignment order. */
+  if (lower_expr(F, value) != 0) {
+    return 1;
+  }
+  size_t str = fn_emit(F, LIR_STORE_LOCAL, target_type, value->span);
+  if (str == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[str].a = tmp_result;
+  /* Evaluate index operands root-to-leaf once and keep them in temporaries
+   * so nested updates never re-execute index expressions. */
+  for (size_t i = 0; i < nsegs; i++) {
+    AssignSeg *sg = &segs[i];
+    if (!sg->is_index) {
+      continue;
+    }
+    if (sg->index_expr == NULL ||
+        lower_expr_type(F, sg->index_expr, &sg->idx_type) != 0) {
       return 1;
     }
-    if (F->L->irm->types[base_type].kind != LIR_T_ARRAY) {
-      fn_issue(F, SIZE_MAX, "E0200",
-               "indexed assignment requires an array");
-      return 1;
-    }
-    uint32_t elem_type = F->L->irm->types[base_type].elem;
-    uint32_t idx_type = 0;
-    if (lower_expr_type(F, target->as.index.index, &idx_type) != 0) {
-      return 1;
-    }
-    if (!lang_ir_type_is_integer(F->L->irm, idx_type)) {
+    if (!lang_ir_type_is_integer(F->L->irm, sg->idx_type)) {
       fn_issue(F, SIZE_MAX, "E0200", "array index must be an integer");
       return 1;
     }
-    uint32_t tmp_arr = 0;
-    uint32_t tmp_idx = 0;
-    uint32_t tmp_val = 0;
-    if (fn_add_local(F, "$arr", base_type, &tmp_arr) != 0 ||
-        fn_add_local(F, "$idx", idx_type, &tmp_idx) != 0 ||
-        fn_add_local(F, "$val", elem_type, &tmp_val) != 0) {
+    char nm[32];
+    (void)snprintf(nm, sizeof(nm), "$idx%zu", i);
+    if (fn_add_local(F, nm, sg->idx_type, &sg->idx_slot) != 0) {
       return 1;
     }
-    /* Evaluate base, index, value left-to-right into temporaries. */
-    const LangExpr *base_expr = target->as.index.base;
-    if (lower_ident_load(F, base_expr->as.ident.name, base_expr->span) !=
-        0) {
+    if (lower_expr(F, sg->index_expr) != 0) {
       return 1;
     }
-    size_t st1 = fn_emit(F, LIR_STORE_LOCAL, base_type, base_expr->span);
-    if (st1 == SIZE_MAX) {
+    size_t sti = fn_emit(F, LIR_STORE_LOCAL, sg->idx_type,
+                         sg->index_expr->span);
+    if (sti == SIZE_MAX) {
       return 1;
     }
-    F->fn->instrs[st1].a = tmp_arr;
-    if (lower_expr(F, target->as.index.index) != 0) {
-      return 1;
-    }
-    size_t st2 = fn_emit(F, LIR_STORE_LOCAL, idx_type,
-                         target->as.index.index->span);
-    if (st2 == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[st2].a = tmp_idx;
-    if (lower_expr(F, value) != 0) {
-      return 1;
-    }
-    size_t dup = fn_emit(F, LIR_DUP, LANG_IR_NO_INDEX, value->span);
-    if (dup == SIZE_MAX) {
-      return 1;
-    }
-    size_t st3 = fn_emit(F, LIR_STORE_LOCAL, elem_type, value->span);
-    if (st3 == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[st3].a = tmp_val;
-    /* value stays on the stack as the assignment expression result */
-    size_t l1 = fn_emit(F, LIR_LOAD_LOCAL, base_type, target->span);
-    if (l1 == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[l1].a = tmp_arr;
-    size_t l2 = fn_emit(F, LIR_LOAD_LOCAL, idx_type, target->span);
-    if (l2 == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[l2].a = tmp_idx;
-    size_t l3 = fn_emit(F, LIR_LOAD_LOCAL, elem_type, target->span);
-    if (l3 == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[l3].a = tmp_val;
-    size_t set = fn_emit(F, LIR_ARRAY_SET, base_type, target->span);
-    if (set == SIZE_MAX) {
-      return 1;
-    }
-    size_t store = fn_emit(F,
-                           is_global ? LIR_STORE_GLOBAL : LIR_STORE_LOCAL,
-                           base_type, target->span);
-    if (store == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[store].a = base_slot;
-    return 0;
+    F->fn->instrs[sti].a = sg->idx_slot;
   }
-  if (target->kind == LANG_EXPR_FIELD) {
-    uint32_t ftype = 0;
-    uint32_t stype = 0;
-    if (lower_expr_type(F, target, &ftype) != 0 ||
-        lower_expr_type(F, target->as.field.base, &stype) != 0) {
+  if (nsegs == 0) {
+    size_t ld = fn_emit(F, LIR_LOAD_LOCAL, root_type, target->span);
+    if (ld == SIZE_MAX) {
       return 1;
     }
-    if (stype >= F->L->irm->n_types ||
-        F->L->irm->types[stype].kind != LIR_T_STRUCT) {
-      fn_issue(F, SIZE_MAX, "E0200", "field assignment on non-struct value");
+    F->fn->instrs[ld].a = tmp_result;
+    uint32_t slot = 0;
+    uint32_t gidx = 0;
+    if (fn_find_local(F, root, &slot)) {
+      size_t si = fn_emit(F, LIR_STORE_LOCAL, root_type, target->span);
+      if (si == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[si].a = slot;
+    } else if (fn_find_global(F->L, root, &gidx)) {
+      size_t si = fn_emit(F, LIR_STORE_GLOBAL, root_type, target->span);
+      if (si == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[si].a = gidx;
+    } else {
+      fn_issue(F, SIZE_MAX, "E0100", "unresolved name '%s'", root);
       return 1;
     }
-    int fi = ir_field_index(F->L->irm, stype, target->as.field.field);
-    if (fi < 0) {
-      fn_issue(F, SIZE_MAX, "E0100", "struct has no field '%s'",
-               target->as.field.field);
+  } else {
+    if (segs[nsegs - 1u].value_type != target_type) {
+      fn_issue(F, SIZE_MAX, "E0000", "assignment path type mismatch");
       return 1;
     }
-    uint32_t tmp_val = 0;
-    if (fn_add_local(F, "$fval", ftype, &tmp_val) != 0) {
+    size_t ld = fn_emit(F, LIR_LOAD_LOCAL, target_type, target->span);
+    if (ld == SIZE_MAX) {
       return 1;
     }
-    if (lower_expr(F, value) != 0) {
+    F->fn->instrs[ld].a = tmp_result;
+    if (lower_path_store(F, root, root_type, segs, nsegs - 1u) != 0) {
       return 1;
     }
-    size_t stv = fn_emit(F, LIR_STORE_LOCAL, ftype, value->span);
-    if (stv == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[stv].a = tmp_val;
-    if (lower_lvalue_load(F, target->as.field.base) != 0) {
-      return 1;
-    }
-    size_t ldv = fn_emit(F, LIR_LOAD_LOCAL, ftype, value->span);
-    if (ldv == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[ldv].a = tmp_val;
-    size_t set = fn_emit(F, LIR_STRUCT_SET, stype, target->span);
-    if (set == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[set].a = (uint32_t)fi;
-    if (lower_lvalue_store(F, target->as.field.base, stype) != 0) {
-      return 1;
-    }
-    size_t res = fn_emit(F, LIR_LOAD_LOCAL, ftype, target->span);
-    if (res == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[res].a = tmp_val;
-    return 0;
   }
-  fn_issue(F, SIZE_MAX, "E0200",
-           "assignment target is not supported by the native backend");
-  return 1;
+  /* The assignment expression evaluates to the assigned value. */
+  size_t lres = fn_emit(F, LIR_LOAD_LOCAL, target_type, e->span);
+  if (lres == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[lres].a = tmp_result;
+  return 0;
 }
 
 static int lower_for_str(FnLower *F, const LangStmt *st) {
@@ -6333,14 +6359,6 @@ static int fn_add_header(Lower *L, const LangItem *it, int is_extern,
     fn->ret_type = LIR_T_VOID;
   } else {
     if (lower_type(L, ret, &fn->ret_type) != 0) {
-      free(fn->name);
-      fn->name = NULL;
-      return 1;
-    }
-    if (fn->ret_type < m->n_types &&
-        m->types[fn->ret_type].kind == LIR_T_ARRAY) {
-      mod_issue(L, "E0200",
-                "array return types are not supported by the native backend");
       free(fn->name);
       fn->name = NULL;
       return 1;

@@ -1587,6 +1587,50 @@ static void test_traits_and_impls(void) {
                "E0100");
 }
 
+static void test_array_returns_and_recursive_aggregates(void) {
+  CHECK(expect_ok(
+      "struct Pair { a: i32, b: i32 }\n"
+      "struct Holder { xs: i32[2], tag: str }\n"
+      "fn make() -> i32[2] { return [1, 2]; }\n"
+      "fn swap(xs: i32[2]) -> i32[2] {\n"
+      "  i32[2] ys = xs; ys[0] = xs[1]; ys[1] = xs[0]; return ys;\n"
+      "}\n"
+      "fn nested() -> i32[2][2] {\n"
+      "  i32[2][2] m = [[1, 2], [3, 4]]; m[1][0] = 5; return m;\n"
+      "}\n"
+      "fn main() -> i32 { return 0; }\n"));
+  /* By-value recursive aggregates are infinitely sized and rejected. */
+  CHECK(expect_error("struct Node { next: Node, v: i32 }\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0200"));
+  CHECK(expect_error("enum List { Nil, Cons(i32, List) }\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0200"));
+  CHECK(expect_error("struct A { b: B }\nstruct B { a: A }\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0200"));
+  CHECK(expect_error("struct Wrap[T] { v: T }\n"
+                     "struct Loop { w: Wrap[Loop] }\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0200"));
+  /* Recursion through an uninstantiated generic parameter is not a cycle. */
+  CHECK(expect_ok("struct Box[T] { value: T }\n"
+                  "struct Holder { xs: i32[2] }\n"
+                  "struct Ph[T] { y: i32 }\n"
+                  "struct Fine { p: Ph[Fine], h: Holder }\n"
+                  "fn main() -> i32 { return 0; }\n"));
+  /* Fixed arrays are not part of the extern C ABI; unsized are unsupported. */
+  CHECK(expect_error("extern \"C\" fn f() -> i32[2];\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0200"));
+  CHECK(expect_error("extern \"C\" fn f(xs: i32[2]) -> i32;\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0200"));
+  CHECK(expect_error("fn f() -> i32[] { return [1]; }\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0200"));
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     g_fixture_dir = argv[1];
@@ -1604,6 +1648,7 @@ int main(int argc, char **argv) {
   test_json_and_cli();
   test_import_forms();
   test_traits_and_impls();
+  test_array_returns_and_recursive_aggregates();
   if (g_failures != 0) {
     fprintf(stderr, "%d/%d checks failed\n", g_failures, g_checks);
     return 1;

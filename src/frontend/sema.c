@@ -624,6 +624,15 @@ static LangType *sema_resolve_type(Sema *s, LangType *t) {
         sema_error(s, t->span, "E0200", "invalid array length");
         return NULL;
       }
+      if (t->array_len < 0) {
+        sema_error(s, t->span, "E0200",
+                   "unsized array types are not supported");
+        return NULL;
+      }
+      if (elem->kind == LANG_TYPE_VOID) {
+        sema_error(s, t->span, "E0200", "array of void is not valid");
+        return NULL;
+      }
       t->elem = elem;
       return t;
     }
@@ -3581,6 +3590,11 @@ static int resolve_fn_signature(Sema *s, LangItem *it) {
     sema_leave_scope(s);
     return 1;
   }
+  int reject_extern_arrays =
+      it->kind == LANG_ITEM_EXTERN &&
+      (it->name == NULL ||
+       (strncmp(it->name, "__lang_ctor_", 12u) != 0 &&
+        strncmp(it->name, "__lang_str_", 11u) != 0));
   for (size_t i = 0; i < n_params; i++) {
     for (size_t j = 0; j < i; j++) {
       if (strcmp(params[i].name, params[j].name) == 0) {
@@ -3595,11 +3609,23 @@ static int resolve_fn_signature(Sema *s, LangItem *it) {
       sema_leave_scope(s);
       return 0;
     }
+    if (reject_extern_arrays && pt->kind == LANG_TYPE_ARRAY) {
+      sema_error(s, params[i].span, "E0200",
+                 "extern function parameter cannot be a fixed array");
+      sema_leave_scope(s);
+      return 0;
+    }
     params[i].type = pt;
   }
   if (*ret_ptr != NULL) {
     LangType *rt = sema_resolve_type(s, *ret_ptr);
     if (rt == NULL) {
+      sema_leave_scope(s);
+      return 0;
+    }
+    if (reject_extern_arrays && rt->kind == LANG_TYPE_ARRAY) {
+      sema_error(s, (*ret_ptr)->span, "E0200",
+                 "extern function return type cannot be a fixed array");
       sema_leave_scope(s);
       return 0;
     }
@@ -4385,6 +4411,162 @@ static void sema_check_pub_interface(Sema *s) {
 }
 
 
+/* ---------------------------------------------------------------------- */
+/* By-value recursive aggregate detection                                   */
+/* ---------------------------------------------------------------------- */
+
+#define SEMA_RECURSION_MAX_DEPTH 64u
+#define SEMA_RECURSION_MAX_BINDS 64u
+
+typedef struct SemaCycleBind {
+  const char *name;
+  const LangType *type; /* NULL when an unbound template parameter */
+} SemaCycleBind;
+
+typedef struct SemaCycleCtx {
+  Sema *s;
+  LangItem *active[64];
+  size_t n_active;
+  SemaCycleBind binds[SEMA_RECURSION_MAX_BINDS];
+  size_t n_binds;
+} SemaCycleCtx;
+
+static const LangType *sema_cycle_lookup_bind(const SemaCycleCtx *ctx,
+                                              const char *name) {
+  for (size_t i = ctx->n_binds; i > 0; i--) {
+    if (ctx->binds[i - 1u].name != NULL &&
+        strcmp(ctx->binds[i - 1u].name, name) == 0) {
+      return ctx->binds[i - 1u].type;
+    }
+  }
+  return NULL;
+}
+
+static int sema_cycle_type(SemaCycleCtx *ctx, const LangType *t,
+                           unsigned depth, int in_generic_bind);
+
+static int sema_cycle_item(SemaCycleCtx *ctx, LangItem *item,
+                           const LangType *occurrence) {
+  if (item == NULL ||
+      (item->kind != LANG_ITEM_STRUCT && item->kind != LANG_ITEM_ENUM)) {
+    return 0;
+  }
+  for (size_t i = 0; i < ctx->n_active; i++) {
+    if (ctx->active[i] == item) {
+      return 1;
+    }
+  }
+  if (ctx->n_active >= sizeof(ctx->active) / sizeof(ctx->active[0])) {
+    return 0;
+  }
+  size_t saved_binds = ctx->n_binds;
+  if (item->n_generics > 0) {
+    size_t nargs = occurrence != NULL ? occurrence->n_generic_args : 0;
+    for (size_t i = 0; i < item->n_generics; i++) {
+      if (ctx->n_binds >= SEMA_RECURSION_MAX_BINDS) {
+        break;
+      }
+      ctx->binds[ctx->n_binds].name = item->generics[i].name;
+      ctx->binds[ctx->n_binds].type = i < nargs ? occurrence->generic_args[i]
+                                                : NULL;
+      ctx->n_binds++;
+    }
+  }
+  ctx->active[ctx->n_active++] = item;
+  int found = 0;
+  if (item->kind == LANG_ITEM_STRUCT) {
+    for (size_t i = 0; i < item->as.struct_decl.n_fields && !found; i++) {
+      found = sema_cycle_type(ctx, item->as.struct_decl.fields[i].type, 0u,
+                              0);
+    }
+  } else {
+    for (size_t v = 0; v < item->as.enum_decl.n_variants && !found; v++) {
+      const LangVariant *var = &item->as.enum_decl.variants[v];
+      for (size_t p = 0; p < var->n_payload && !found; p++) {
+        found = sema_cycle_type(ctx, var->payload[p], 0u, 0);
+      }
+    }
+  }
+  ctx->n_active--;
+  ctx->n_binds = saved_binds;
+  return found;
+}
+
+/* Returns 1 when `t` contains a by-value reference back to an active
+ * aggregate item. Generic parameters are substituted through `ctx->binds`
+ * so `struct A[T] { x: T }; struct B { a: A[B] }` is detected too. */
+static int sema_cycle_type(SemaCycleCtx *ctx, const LangType *t,
+                           unsigned depth, int in_generic_bind) {
+  if (t == NULL || depth > SEMA_RECURSION_MAX_DEPTH) {
+    return 0;
+  }
+  switch (t->kind) {
+    case LANG_TYPE_ARRAY:
+      return sema_cycle_type(ctx, t->elem, depth + 1u, in_generic_bind);
+    case LANG_TYPE_FN: {
+      /* Function values do not store captures by value in the current ABI. */
+      return 0;
+    }
+    case LANG_TYPE_NAMED: {
+      if (t->path.count != 1 || t->path.parts == NULL ||
+          t->path.parts[0] == NULL) {
+        return 0;
+      }
+      const char *name = t->path.parts[0];
+      const LangType *bound = sema_cycle_lookup_bind(ctx, name);
+      if (bound != NULL) {
+        if (!in_generic_bind) {
+          return sema_cycle_type(ctx, bound, depth + 1u, 1);
+        }
+        return 0;
+      }
+      if (in_generic_bind) {
+        /* Unknown generic parameter inside a substituted argument: stop. */
+        SemaSymbol *gsym = find_type_symbol(ctx->s, name);
+        if (gsym != NULL && gsym->kind == SYM_GENERIC_PARAM) {
+          return 0;
+        }
+      }
+      SemaSymbol *sym = find_type_symbol(ctx->s, name);
+      if (sym == NULL || sym->item == NULL) {
+        return 0;
+      }
+      if (sym->item->kind != LANG_ITEM_STRUCT &&
+          sym->item->kind != LANG_ITEM_ENUM) {
+        return 0;
+      }
+      return sema_cycle_item(ctx, sym->item, t);
+    }
+    default:
+      return 0;
+  }
+}
+
+static void sema_check_recursive_aggregates(Sema *s) {
+  if (s == NULL || s->mod == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < s->mod->n_items && !s->failed; i++) {
+    LangItem *it = s->mod->items[i];
+    if (it == NULL || it->name == NULL ||
+        (it->kind != LANG_ITEM_STRUCT && it->kind != LANG_ITEM_ENUM)) {
+      continue;
+    }
+    SemaCycleCtx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.s = s;
+    if (sema_cycle_item(&ctx, it, NULL)) {
+      s->cur_path = it->src_path;
+      sema_error(s, it->name_span, "E0200",
+                 "recursive aggregate type '%s' has infinite size; "
+                 "by-value recursion requires explicit indirection "
+                 "(Box/pointer), which is not yet implemented",
+                 it->name);
+      return;
+    }
+  }
+}
+
 static int sema_check_once(LangModule *module, LangDiag *diag) {
   if (module == NULL) {
     return 0;
@@ -4593,6 +4775,10 @@ static int sema_check_once(LangModule *module, LangDiag *diag) {
       default:
         break;
     }
+  }
+
+  if (!s.failed) {
+    sema_check_recursive_aggregates(&s);
   }
 
   /* Pass 2b: normalize impl receivers, validate trait impls and coherence. */

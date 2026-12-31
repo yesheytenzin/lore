@@ -1,0 +1,60 @@
+// Differential corpus: fixed-size array returns, copies, params and nested lvalues.
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+
+struct Pair { a: i32, b: i32 }
+struct Holder { xs: i32[3], tag: str }
+
+global logv: i32 = 0;
+
+fn make(n: i32) -> i32[3] { return [n, n + 1, n + 2]; }
+fn reverse3(xs: i32[3]) -> i32[3] {
+  i32[3] out = xs;
+  out[0] = xs[2];
+  out[2] = xs[0];
+  return out;
+}
+fn sum3(xs: i32[3]) -> i32 { return xs[0] + xs[1] + xs[2]; }
+fn matrix(seed: i32) -> i32[2][2] {
+  i32[2][2] m = [[seed, seed + 1], [seed + 2, seed + 3]];
+  m[1][0] += 10;
+  return m;
+}
+fn holder(seed: i32) -> Holder {
+  Holder h = Holder([seed, seed + 1, seed + 2], "tag");
+  h.xs[2] = 60;
+  return h;
+}
+fn bump(v: i32) -> i32 { logv = logv * 10 + v; return v; }
+
+fn main() -> i32 {
+  i32[3] a = make(3);
+  i32[3] b = reverse3(a);
+  assert(a[0] == 3 && b[0] == 5 && sum3(b) == 12);
+  i32[2][2] m = matrix(1);
+  assert(m[0][0] == 1 && m[1][0] == 13);
+  Holder h = holder(4);
+  assert(h.xs[0] == 4 && h.xs[2] == 60 && h.tag == "tag");
+  Pair p = Pair(7, 8);
+  Pair[2] ps = [Pair(1, 2), p];
+  ps[1].b = 9;
+  assert(ps[0].a == 1 && ps[1].b == 9);
+  i32[2] side = [1, 2];
+  side[bump(1)] = bump(7);
+  i32[2][2] nested = [[1, 2], [3, 4]];
+  nested[bump(1)][bump(0)] = bump(9);
+  assert(side[1] == 7 && nested[1][0] == 9 && logv == 71910);
+  print_i32(sum3(b));
+  print_nl();
+  print_i32(m[1][0]);
+  print_nl();
+  print_i32(h.xs[2]);
+  print_nl();
+  print_i32(logv);
+  print_nl();
+  print_bool(true);
+  print_nl();
+  return 0;
+}
