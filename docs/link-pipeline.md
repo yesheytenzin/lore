@@ -162,9 +162,11 @@ The pipeline preserves the behavior of the built-in linker:
   thin members produce a structured `LANG_LINK_ERR_IO` diagnostic naming the
   member and archive; malformed thin headers/terminators/sizes/long-name
   tables are reported as malformed archives (`LANG_LINK_ERR_BAD_ELF`).
-  BSD `#1/<len>` extended names are not supported in thin archives (rejected
-  with a structured diagnostic); archive symbol tables are not required
-  because members are scanned.  The lower-level `elf_link()` API performs
+  BSD `#1/<len>` extended member names are supported in thin archives (name
+  bytes inline after the header; external file data still read from the
+  referenced path); archive symbol tables are not required because members
+  are scanned. Failures during eager member reading release all owned buffers
+  and leave the output untouched.  The lower-level `elf_link()` API performs
   the same archive detection/on-demand expansion for direct in-memory
   callers and rejects thin archives with an `ElfLinkErrorInfo` detail (use
   the file pipeline for thin archives).
@@ -174,11 +176,14 @@ The pipeline preserves the behavior of the built-in linker:
 - **Linker script subset** (`-T script.ld` / `--script=script.ld`,
   `LangLinkOptions.linker_script_path`): supports `ENTRY(sym)` (used when no
   explicit entry mode was configured), `OUTPUT_FORMAT`/`OUTPUT_ARCH`/
-  `OUTPUT`/`SEARCH_DIR`/`INPUT`/`GROUP` accepted as no-ops, top-level and
+  `OUTPUT`/`SEARCH_DIR`/`INPUT`/`GROUP` accepted as no-ops, `MEMORY { name
+  (attrs) : ORIGIN = ..., LENGTH = ... }` (first ORIGIN supplies the base
+  when no `.`/base is set), `INCLUDE("file")` (relative to the including
+  script, merged into the current script), top-level and
   `SECTIONS` `. = ADDR;` base placement (page-aligned; also accepted as
   `.text ADDR` exact VMA with automatic header padding), `.text ALIGN(n)`
   (`n` a power of two up to 4096), `SECTIONS` entries for `.text`,
-  `.rodata`, `.data`, `.bss` with `*(.section*)` bodies, absolute symbol
+  `.rodata`, `.data`, `.bss` with wildcard `*(.section*)` bodies, absolute symbol
   assignments `sym = 0x...;` plus `PROVIDE(sym = 0x...);` and top-level
   `ASSERT(expr, "message")` (a zero expression fails the link with the
   message as a `LANG_LINK_ERR_INVALID` diagnostic).  Assignment/ASSERT
@@ -188,20 +193,37 @@ The pipeline preserves the behavior of the built-in linker:
   symbol/`.`-relative expressions, comparison operators, and unknown
   directives produce structured `LANG_LINK_ERR_UNSUPPORTED` diagnostics
   with script path and line.
-- **Lazy binding** (`--lazy` / `LANG_LINK_FLAG_LAZY_BIND`, x86-64 dynamic
-  and shared output): omits `DT_BIND_NOW`, `DF_BIND_NOW` and `DF_1_NOW`,
-  emits the standard PLT0 resolver stub plus `push reloc_index; jmp PLT0`
-  entries, initializes `.got.plt` slots to `stub+6`, and reserves
-  `.got.plt[0..2]` for the dynamic loader.  Default output remains eager
-  `BIND_NOW`.  `--lazy` with AArch64 output is rejected with a structured
-  unsupported diagnostic.
+- **Lazy binding** (`--lazy` / `LANG_LINK_FLAG_LAZY_BIND`, x86-64 and
+  AArch64 dynamic/shared output): omits `DT_BIND_NOW`, `DF_BIND_NOW` and
+  `DF_1_NOW`, reserves `.got.plt[0..2]` for the loader, and emits resolver
+  stubs.  x86-64 uses the standard PLT0 plus `push reloc_index; jmp PLT0`
+  entries with `.got.plt` slots initialized to `stub+6`; AArch64 uses the
+  32-byte PLT0 (`stp x16,x30; adrp/ldr x17/ldr x16; br x17`) and 16-byte
+  `adrp x16; ldr x17; add x16; br x17` stubs with slots initialized to PLT0
+  so the resolver receives the slot address in x16.  Default output remains
+  eager `BIND_NOW`.
 - **Symbol versioning**: shared-object `.so` inputs are passed through as
   `DT_NEEDED` dependencies with their `.gnu.version*` sections intact for
   the runtime loader; the linker does not rewrite version metadata or emit
   `.gnu.version*` itself.  Relocatable inputs containing `.gnu.version*`
   sections or `name@VERSION` symbol names are rejected with structured
   `LANG_LINK_ERR_UNSUPPORTED` diagnostics instead of being silently
-  mislinked.
+  mislinked.  GNU `versym`/`verdef` output emission remains unimplemented.
+- **GNU hash**: dynamic/shared output emits a valid `.gnu.hash` section
+  (`SHT_GNU_HASH`, 64-bit bloom filter, one bucket preserving the existing
+  `.dynsym` order, chain end-of-bucket LSB markers) and `DT_GNU_HASH` in
+  addition to the SysV `.hash`/`DT_HASH` tables.
+- **TLS**: thread-local relocations (x86-64 `DTPMOD/DTPOFF/TPOFF/TLSGD/
+  TLSLD/GOTTPOFF/TLSDESC`, AArch64 `TLSDESC`/`TLSGD`/`TLSLD`/`DTPMOD`/
+  `DTPREL`/`TPREL` ranges) are not implemented; they produce a structured
+  `LANG_LINK_ERR_UNSUPPORTED` diagnostic naming the TLS relocation type,
+  section, offset and symbol.
+- **Interposition** (`--interpose` / `LANG_LINK_FLAG_INTERPOSE`): shared
+  output routes calls to defined default-visibility functions through PLT
+  stubs backed by `JUMP_SLOT` relocations (instead of direct/`RELATIVE`
+  binding), so a preloaded or earlier-loaded definition can interpose them.
+  Default shared output keeps local direct binding for internal calls.
+  Hidden/protected symbols are never interposed.
 - **Section GC** (`--gc-sections` / `LANG_LINK_FLAG_GC_SECTIONS`): for
   executable output, allocated `.text`/`.rodata`/`.data` input sections are
   marked reachable from the entry symbol (including generated startup calling

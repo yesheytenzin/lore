@@ -268,7 +268,11 @@ enum {
     ELF_LINK_FLAG_ICF_SECTIONS = 1u << 2,
     /* Lazy PLT binding for x86-64 dynamic/shared output: omit BIND_NOW and
      * emit resolver-style PLT0/PLT entries with initialized GOT.PLT slots. */
-    ELF_LINK_FLAG_LAZY_BIND = 1u << 3
+    ELF_LINK_FLAG_LAZY_BIND = 1u << 3,
+    /* Shared-library interposition: route calls to defined default-
+     * visibility functions through PLT JUMP_SLOT relocations so a
+     * preloaded/preempting definition can override them at runtime. */
+    ELF_LINK_FLAG_INTERPOSE = 1u << 4
 };
 
 /* Detailed context for the most recent link failure.  All string pointers

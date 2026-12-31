@@ -127,7 +127,7 @@ static void print_help(FILE *out) {
           "       [--dynamic-linker PATH] [--needed LIB]... [--crt PATH]...\n"
           "       [--soname NAME] [--rpath DIRS|--runpath DIRS]\n"
           "       [--enable-new-dtags|--disable-new-dtags]\n"
-          "       [--start-group | --end-group] [--lazy]\n"
+          "       [--start-group | --end-group] [--lazy] [--interpose]\n"
           "       [-T SCRIPT|--script=SCRIPT] [--entry SYM]\n"
           "       [--force-plt] [--gc-sections] [--icf]\n"
           "       [--min-size] [--json] <object.o|lib.a|lib.so>...\n"
@@ -2820,6 +2820,7 @@ static int cmd_link(int argc, char **argv) {
   int dynamic_pie = 0;
   int want_dyn_linker = 0;
   int lazy = 0;
+  int interpose = 0;
   const char *linker_script = NULL;
   const char *dynamic_linker = NULL;
   const char *soname = NULL;
@@ -2860,6 +2861,8 @@ static int cmd_link(int argc, char **argv) {
       dynamic_pie = 1;
     } else if (strcmp(a, "--lazy") == 0) {
       lazy = 1;
+    } else if (strcmp(a, "--interpose") == 0) {
+      interpose = 1;
     } else if (strcmp(a, "-T") == 0 && i + 1 < argc) {
       linker_script = argv[++i];
     } else if (strncmp(a, "-T", 2) == 0 && a[2] != '\0') {
@@ -3122,6 +3125,9 @@ static int cmd_link(int argc, char **argv) {
   }
   if (lazy) {
     opts.link_flags |= LANG_LINK_FLAG_LAZY_BIND;
+  }
+  if (interpose) {
+    opts.link_flags |= LANG_LINK_FLAG_INTERPOSE;
   }
   LinkDiagState dstate;
   dstate.json = json;

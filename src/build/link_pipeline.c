@@ -149,7 +149,8 @@
                 LANG_LINK_OPT_SYMBOL_TABLE | LANG_LINK_OPT_DEBUG_LINE))
 #define LP_KNOWN_LINK_FLAGS                                             \
     ((unsigned)(LANG_LINK_FLAG_FORCE_PLT | LANG_LINK_FLAG_GC_SECTIONS | \
-                LANG_LINK_FLAG_ICF | LANG_LINK_FLAG_LAZY_BIND))
+                LANG_LINK_FLAG_ICF | LANG_LINK_FLAG_LAZY_BIND | \
+                LANG_LINK_FLAG_INTERPOSE))
 
 enum {
     LP_GRP_NONE = -1,
@@ -1628,14 +1629,26 @@ static void lp_diag_unsupported_relocs(const LangLinkOptions *opts,
                     lp_reloc_width(obj->machine, type) != 0u) {
                     continue;
                 }
+                int is_tls = 0;
+                if (obj->machine == (uint16_t)LP_EM_AARCH64) {
+                    is_tls = (type >= 541u && type <= 573u);
+                } else {
+                    is_tls = ((type >= 16u && type <= 23u) ||
+                              (type >= 34u && type <= 36u));
+                }
                 total++;
                 if (shown >= LP_MAX_DIAG_PER_KIND) {
                     continue;
                 }
                 lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
                              LANG_LINK_ERR_UNSUPPORTED, oi, obj->name,
-                             "unsupported relocation type %u in section '%s' "
-                             "at offset 0x%llx",
+                             is_tls
+                                 ? "TLS relocation type %u in section '%s' "
+                                   "at offset 0x%llx is not supported "
+                                   "(thread-local storage is not implemented "
+                                   "by the built-in linker)"
+                                 : "unsupported relocation type %u in "
+                                   "section '%s' at offset 0x%llx",
                              type, sec_name, (unsigned long long)r_offset);
                 shown++;
             }
@@ -2084,14 +2097,6 @@ static int lp_thin_archive_parse(const LangLinkInput *in, size_t input_index,
                    namebuf[1] == '/') {
             inline_member = 1;
             skip = 1;
-        } else if (field_len >= 3u && namebuf[0] == '#' &&
-                   namebuf[1] == '1' && namebuf[2] == '/') {
-            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
-                         LANG_LINK_ERR_UNSUPPORTED, input_index, in->name,
-                         "malformed or unsupported thin archive: BSD "
-                         "extended member names are not supported");
-            fail_rc = LANG_LINK_ERR_UNSUPPORTED;
-            goto fail;
         } else if (field_len >= 7u &&
                    memcmp(namebuf, "/SYM64/", 7u) == 0) {
             inline_member = 1;
@@ -2119,8 +2124,30 @@ static int lp_thin_archive_parse(const LangLinkInput *in, size_t input_index,
         }
         const uint8_t *member_name = NULL;
         size_t member_name_len = 0u;
+        size_t bsd_name_len = 0u;
         if (!skip) {
-            if (field_len > 1u && namebuf[0] == '/') {
+            if (field_len > 3u && namebuf[0] == '#' &&
+                namebuf[1] == '1' && namebuf[2] == '/') {
+                uint64_t ext_len = 0u;
+            if (!lp_parse_ar_decimal((const uint8_t *)namebuf + 3u,
+                                     field_len - 3u, &ext_len) ||
+                ext_len == 0u ||
+                ext_len > (uint64_t)size - off - 60u) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_BAD_ELF, input_index, in->name,
+                             "malformed thin archive: bad BSD extended name "
+                             "at offset %llu",
+                             (unsigned long long)hdr_off);
+                goto fail;
+            }
+            member_name = data + (size_t)(off + 60u);
+            member_name_len = (size_t)ext_len;
+            while (member_name_len > 0u &&
+                   member_name[member_name_len - 1u] == '\0') {
+                member_name_len--;
+            }
+                bsd_name_len = (size_t)ext_len;
+            } else if (field_len > 1u && namebuf[0] == '/') {
                 uint64_t long_off = 0u;
                 if (!lp_parse_ar_decimal((const uint8_t *)namebuf + 1u,
                                          field_len - 1u, &long_off)) {
@@ -2271,7 +2298,10 @@ static int lp_thin_archive_parse(const LangLinkInput *in, size_t input_index,
                 off++;
             }
         } else {
-            off += 60u;
+            off += 60u + bsd_name_len;
+            if ((off & 1u) != 0u && off < (uint64_t)size) {
+                off++;
+            }
         }
     }
     return LANG_LINK_OK;
@@ -2795,13 +2825,34 @@ static void lp_diag_unsupported_info(const LangLinkOptions *opts,
         oi = SIZE_MAX;
         oname = NULL;
     }
-    lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNSUPPORTED, oi,
-                 oname,
-                 "unsupported relocation %s (type %u) in section '%s' at "
-                 "offset 0x%llx for symbol '%s': %s",
-                 lp_reloc_name(views, count, oi, info->reloc_type),
-                 info->reloc_type, sec,
-                 (unsigned long long)info->section_offset, sym, info->detail);
+    int is_tls = 0;
+    if (oi < count) {
+        uint32_t t = info->reloc_type;
+        if (views[oi].machine == (uint16_t)LP_EM_AARCH64) {
+            is_tls = (t >= 541u && t <= 573u);
+        } else {
+            is_tls = ((t >= 16u && t <= 23u) ||
+                      (t >= 34u && t <= 36u));
+        }
+    }
+    if (is_tls) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                     LANG_LINK_ERR_UNSUPPORTED, oi, oname,
+                     "TLS relocation type %u in section '%s' at offset "
+                     "0x%llx for symbol '%s' is not supported (thread-local "
+                     "storage is not implemented by the built-in linker)",
+                     info->reloc_type, sec,
+                     (unsigned long long)info->section_offset, sym);
+    } else {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                     LANG_LINK_ERR_UNSUPPORTED, oi, oname,
+                     "unsupported relocation %s (type %u) in section '%s' at "
+                     "offset 0x%llx for symbol '%s': %s",
+                     lp_reloc_name(views, count, oi, info->reloc_type),
+                     info->reloc_type, sec,
+                     (unsigned long long)info->section_offset, sym,
+                     info->detail);
+    }
     *emitted = 1;
 }
 
@@ -3217,6 +3268,8 @@ typedef struct {
     char *entry;
     uint64_t base;
     int has_base;
+    uint64_t mem_origin;
+    int has_mem_origin;
     uint64_t text_vaddr;
     uint64_t text_align;
     LpScriptSymbol *syms;
@@ -3907,6 +3960,173 @@ static int lp_script_parse_buffer(const uint8_t *data, size_t len,
                 lp_script_free(out);
                 return LANG_LINK_ERR_INVALID;
             }
+        } else if (strcmp(word, "INCLUDE") == 0) {
+            int paren = lp_sp_expect_char(&p, '(');
+            lp_sp_skip_ws(&p);
+            char inc[512];
+            size_t n = 0u;
+            int quoted = 0;
+            if (p.pos < p.len && (p.src[p.pos] == '"' ||
+                                  p.src[p.pos] == '\'')) {
+                uint8_t q = p.src[p.pos++];
+                quoted = 1;
+                while (p.pos < p.len && p.src[p.pos] != q) {
+                    if (n + 1u < sizeof inc) {
+                        inc[n++] = (char)p.src[p.pos];
+                    }
+                    p.pos++;
+                }
+                if (p.pos < p.len) {
+                    p.pos++;
+                }
+            } else if (lp_sp_word(&p, inc, sizeof inc) != 0) {
+                lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                           "malformed INCLUDE directive");
+                lp_script_free(out);
+                return LANG_LINK_ERR_INVALID;
+            } else {
+                n = strlen(inc);
+            }
+            inc[n] = '\0';
+            (void)quoted;
+            if (paren) {
+                (void)lp_sp_expect_char(&p, ')');
+            }
+            (void)lp_sp_expect_char(&p, ';');
+            char pathbuf[1024];
+            if (inc[0] != '/' && p.path != NULL) {
+                const char *sl = strrchr(p.path, '/');
+                if (sl != NULL) {
+                    size_t dl = (size_t)(sl - p.path) + 1u;
+                    if (dl + n + 1u < sizeof pathbuf) {
+                        memcpy(pathbuf, p.path, dl);
+                        memcpy(pathbuf + dl, inc, n + 1u);
+                    } else {
+                        (void)snprintf(pathbuf, sizeof pathbuf, "%s", inc);
+                    }
+                } else {
+                    (void)snprintf(pathbuf, sizeof pathbuf, "%s", inc);
+                }
+            } else {
+                (void)snprintf(pathbuf, sizeof pathbuf, "%s", inc);
+            }
+            uint8_t *ibuf = NULL;
+            size_t ilen = 0u;
+            if (lp_read_file(pathbuf, &ibuf, &ilen) != 0) {
+                int saved = errno;
+                lp_sp_diag(&p, LANG_LINK_ERR_IO,
+                           "cannot read INCLUDE file '%s': %s", pathbuf,
+                           strerror(saved));
+                lp_script_free(out);
+                return LANG_LINK_ERR_IO;
+            }
+            LpScript incs;
+            int irc = lp_script_parse_buffer(ibuf, ilen, pathbuf, p.opts,
+                                             &incs);
+            free(ibuf);
+            if (irc != LANG_LINK_OK) {
+                lp_script_free(out);
+                return irc;
+            }
+            if (out->entry == NULL && incs.entry != NULL) {
+                out->entry = incs.entry;
+                incs.entry = NULL;
+            }
+            if (incs.has_base && !out->has_base) {
+                out->base = incs.base;
+                out->has_base = 1;
+            }
+            if (incs.has_mem_origin && !out->has_mem_origin) {
+                out->mem_origin = incs.mem_origin;
+                out->has_mem_origin = 1;
+            }
+            if (incs.text_vaddr != 0u && out->text_vaddr == 0u) {
+                out->text_vaddr = incs.text_vaddr;
+            }
+            if (incs.text_align > out->text_align) {
+                out->text_align = incs.text_align;
+            }
+            for (size_t si = 0u; si < incs.sym_count; si++) {
+                int src = lp_script_add_sym(out, incs.syms[si].name,
+                                            incs.syms[si].value,
+                                            incs.syms[si].provide);
+                if (src != LANG_LINK_OK) {
+                    lp_script_free(&incs);
+                    lp_script_free(out);
+                    return src;
+                }
+            }
+            lp_script_free(&incs);
+        } else if (strcmp(word, "MEMORY") == 0) {
+            if (!lp_sp_expect_char(&p, '{')) {
+                lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                           "expected '{' after MEMORY");
+                lp_script_free(out);
+                return LANG_LINK_ERR_INVALID;
+            }
+            for (;;) {
+                lp_sp_skip_ws(&p);
+                if (p.pos >= p.len) {
+                    lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                               "unterminated MEMORY block");
+                    lp_script_free(out);
+                    return LANG_LINK_ERR_INVALID;
+                }
+                if (p.src[p.pos] == '}') {
+                    p.pos++;
+                    break;
+                }
+                char rname[96];
+                if (lp_sp_word(&p, rname, sizeof rname) != 0) {
+                    lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                               "malformed MEMORY region");
+                    lp_script_free(out);
+                    return LANG_LINK_ERR_INVALID;
+                }
+                if (lp_sp_expect_char(&p, '(')) {
+                    while (p.pos < p.len && p.src[p.pos] != ')') {
+                        p.pos++;
+                    }
+                    (void)lp_sp_expect_char(&p, ')');
+                }
+                if (!lp_sp_expect_char(&p, ':')) {
+                    lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                               "expected ':' in MEMORY region '%s'",
+                               rname);
+                    lp_script_free(out);
+                    return LANG_LINK_ERR_INVALID;
+                }
+                for (int field = 0; field < 2; field++) {
+                    char key[48];
+                    if (lp_sp_word(&p, key, sizeof key) != 0 ||
+                        !lp_sp_expect_char(&p, '=')) {
+                        lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                                   "malformed MEMORY region '%s'", rname);
+                        lp_script_free(out);
+                        return LANG_LINK_ERR_INVALID;
+                    }
+                    uint64_t val = 0u;
+                    if (lp_sp_expr(&p, &val, 0) != 0) {
+                        lp_sp_diag(&p, LANG_LINK_ERR_UNSUPPORTED,
+                                   "unsupported MEMORY expression for "
+                                   "'%s'", rname);
+                        lp_script_free(out);
+                        return LANG_LINK_ERR_UNSUPPORTED;
+                    }
+                    if ((strcmp(key, "ORIGIN") == 0 ||
+                         strcmp(key, "org") == 0 ||
+                         strcmp(key, "o") == 0) &&
+                        !out->has_mem_origin) {
+                        out->mem_origin = val;
+                        out->has_mem_origin = 1;
+                    }
+                    if (field == 0) {
+                        (void)lp_sp_expect_char(&p, ',');
+                    }
+                }
+                (void)lp_sp_expect_char(&p, ';');
+            }
+            (void)lp_sp_expect_char(&p, ';');
         } else if (strcmp(word, "SECTIONS") == 0) {
             int rc = lp_sp_parse_sections(&p, out);
             if (rc != LANG_LINK_OK) {
@@ -4309,6 +4529,10 @@ int lang_link_objects(const LangLinkInput *objects, size_t object_count,
         rc = lp_script_load(opts->linker_script_path, opts, &script);
         if (rc != LANG_LINK_OK) {
             return rc;
+        }
+        if (!script.has_base && script.has_mem_origin) {
+            script.base = script.mem_origin;
+            script.has_base = 1;
         }
         if (script.has_base) {
             if (opts->base_vaddr != 0u && opts->base_vaddr != script.base) {

@@ -115,7 +115,11 @@ enum {
     /* Lazy PLT binding for x86-64 dynamic/shared output: omit DT_BIND_NOW /
      * DF_BIND_NOW / DF_1_NOW and emit resolver-style PLT stubs.  The default
      * (flag clear) is eager BIND_NOW binding. */
-    LANG_LINK_FLAG_LAZY_BIND = 1u << 3
+    LANG_LINK_FLAG_LAZY_BIND = 1u << 3,
+    /* Shared-library semantics: calls to defined default-visibility
+     * functions use PLT JUMP_SLOT relocations so runtime interposition
+     * (LD_PRELOAD / earlier DSO) can override them. */
+    LANG_LINK_FLAG_INTERPOSE = 1u << 4
 };
 
 /* Optional deterministic debug-line row.  `offset` is a byte offset into

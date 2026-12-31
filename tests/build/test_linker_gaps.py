@@ -361,6 +361,138 @@ def main():
             fail("empty --soname unexpectedly accepted")
         print("PASS: DT_SONAME / DT_RPATH / DT_RUNPATH metadata and validation")
 
+        # ---- 6. GNU hash (.gnu.hash) table emission ----
+        if 0x6ffffef5 not in tags:
+            fail(f"missing DT_GNU_HASH: {tags}")
+        gsec = [s for s in info["sections"] if s["name"] == ".gnu.hash"]
+        if not gsec:
+            fail("missing .gnu.hash section")
+        gsec = gsec[0]
+        if tags[0x6ffffef5] != gsec["addr"]:
+            fail("DT_GNU_HASH does not point at .gnu.hash")
+        gh = data[gsec["offset"]:gsec["offset"] + gsec["size"]]
+        nb, symoff, maskw, shift = struct.unpack_from("<4I", gh, 0)
+        if nb == 0 or maskw == 0 or (maskw & (maskw - 1)) != 0:
+            fail(f"bad .gnu.hash header: {nb} {maskw}")
+        chain_off = 16 + maskw * 8 + nb * 4
+        if len(gh) < chain_off + 4:
+            fail("truncated .gnu.hash chains")
+        last_chain = struct.unpack_from("<I", gh, len(gh) - 4)[0]
+        if (last_chain & 1) == 0:
+            fail(".gnu.hash last chain entry lacks end-of-chain bit")
+        print("PASS: GNU hash (.gnu.hash) emission and DT_GNU_HASH linkage")
+
+        # ---- 7. AArch64 lazy PLT binding (structural + link success) ----
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import test_arm64_link as A  # noqa: E402
+        al = A.Arm64Obj()
+        al.text = struct.pack(
+            "<IIIIIII",
+            0xA9BF7BFD, 0x94000000, 0xA8C17BFD,
+            0x90000009, 0xF9400129, 0xB9400120, 0xD65F03C0)
+        al.sym("main", "text", 0, 28, "global", "func")
+        al.sym("ext", "undef", 0, 0, "global", "func")
+        al.reloc("text", 4, "ext", A.R_AARCH64_CALL26)
+        alo = tmp / "arm_lazy.o"
+        alo.write_bytes(al.build())
+        arm_lazy = tmp / "arm_lazy.exe"
+        run_cmd([LANG, "link", "--dynamic", "--lazy", "--needed",
+                 "libc.so.6", "-o", arm_lazy, alo])
+        _, atags = parse_dynamic_tags(arm_lazy.read_bytes())
+        if 24 in atags or (atags.get(30, 0) & 0x8):
+            fail(f"AArch64 lazy output still BIND_NOW: {atags}")
+        for tag in (3, 2, 23):
+            if tag not in atags:
+                fail(f"AArch64 lazy output missing PLT tag {tag}")
+        ainfo = T.parse_elf(arm_lazy.read_bytes())
+        plt = [s for s in ainfo["sections"] if s["name"] == ".plt"][0]
+        if plt["size"] < 48:
+            fail(f"AArch64 lazy PLT too small: {plt['size']}")
+        adata = arm_lazy.read_bytes()
+        if struct.unpack_from("<I", adata, plt["offset"])[0] != 0xA9BF7BF0:
+            fail("AArch64 lazy PLT0 does not start with stp x16,x30")
+        print("PASS: AArch64 lazy PLT binding structure/tags")
+
+        # ---- 8. TLS relocations: structured unsupported diagnostic ----
+        to = T.Obj()
+        to.text = b"\xe8\x00\x00\x00\x00\xc3"
+        to.sym("main", "text", 0, 6, "global", "func")
+        to.sym("tlsvar", "undef", 0, 0, "global", "object")
+        to.reloc("text", 1, "tlsvar", 19, -4)  # R_X86_64_TLSGD
+        tobj = tmp / "tls.o"
+        tobj.write_bytes(to.build())
+        res = run_cmd([LANG, "link", "--json", "-o", tmp / "tls.exe",
+                       tobj], expect=None)
+        if res.returncode == 0 or '"code":-5' not in res.stdout or \
+                "TLS relocation type 19" not in res.stdout:
+            fail(f"TLS diagnostic wrong:\n{res.stdout}\n{res.stderr}")
+        print("PASS: TLS relocation structured unsupported diagnostic")
+
+        # ---- 9. Thin archive BSD extended member names ----
+        (tmp / "long_member_name.o").write_bytes(
+            (tmp / "a.o").read_bytes())
+        a_data = (tmp / "a.o").read_bytes()
+        nm = b"long_member_name.o\0"
+        hdr = ("#1/%-13d" % len(nm)).encode()
+        hdr = hdr + b" " * (16 - len(hdr))
+        hdr += b"0           " + b"0     " + b"0     " + \
+            b"644     " + ("%-10d" % len(a_data)).encode() + b"`\n"
+        assert len(hdr) == 60
+        thin2 = tmp / "libbsdthin.a"
+        body = b"!<thin>\n" + hdr + nm
+        if len(body) % 2:
+            body += b"\n"
+        thin2.write_bytes(body)
+        bsd_exe = tmp / "bsdthin.exe"
+        (tmp / "callfoo.c").write_text(
+            "extern int foo(void); int main(void){return foo()+2;}\n")
+        run_cmd([cc, "-c", "-fno-pie", "-fno-asynchronous-unwind-tables",
+                 "-O0", tmp / "callfoo.c", "-o", tmp / "callfoo.o"])
+        run_cmd([LANG, "link", "-o", bsd_exe, tmp / "callfoo.o", thin2])
+        run_prog(bsd_exe, 42)
+        print("PASS: thin archive BSD extended member names")
+
+        # ---- 10. Shared-library interposition semantics ----
+        io = T.Obj()
+        io.text = (b"\xb8\x05\x00\x00\x00\xc3" +
+                   b"\xe8\x00\x00\x00\x00\xc3")
+        io.sym("foo", "text", 0, 6, "global", "func")
+        io.sym("call_foo", "text", 6, 6, "global", "func")
+        io.reloc("text", 7, "foo", T.R_X86_64_PLT32, -4)
+        iobj = tmp / "interpose.o"
+        iobj.write_bytes(io.build())
+        ishared = tmp / "libinterpose.so"
+        run_cmd([LANG, "link", "--shared", "--interpose", "-o", ishared,
+                 iobj])
+        iinfo = T.parse_elf(ishared.read_bytes())
+        iplt = [s for s in iinfo["sections"] if s["name"] == ".rela.plt"]
+        if not iplt or iplt[0]["size"] < 24:
+            fail("--interpose did not emit JUMP_SLOT relocations")
+        idata = ishared.read_bytes()
+        rinfo = struct.unpack_from("<Q", idata, iplt[0]["offset"] + 8)[0]
+        if (rinfo & 0xffffffff) != 7:  # R_X86_64_JUMP_SLOT
+            fail("--interpose .rela.plt entry is not JUMP_SLOT")
+        print("PASS: shared-library interposition JUMP_SLOT semantics")
+
+        # ---- 11. Linker script INCLUDE / MEMORY / wildcards ----
+        inc_body = tmp / "include_body.ld"
+        inc_body.write_text(
+            "SECTIONS { .text 0x401000 : { *(.text*) } "
+            ".rodata : { *(.rodata*) } .data : { *(.data*) } "
+            ".bss : { *(.bss*) } }\n"
+            "answer = 0x40;\nPROVIDE(provided = 2);\n")
+        inc_main = tmp / "include_main.ld"
+        inc_main.write_text(
+            'MEMORY { rom (rx) : ORIGIN = 0x400000, LENGTH = 0x100000 }\n'
+            'INCLUDE("%s")\n' % inc_body)
+        inc_exe = tmp / "include.exe"
+        run_cmd([LANG, "link", "-T", inc_main, "-o", inc_exe, tmp / "p.o"])
+        run_prog(inc_exe, 0x42)
+        ientry = T.parse_elf(inc_exe.read_bytes())["entry"]
+        if ientry < 0x401000 or ientry >= 0x402000:
+            fail(f"INCLUDE .text placement ignored: {hex(ientry)}")
+        print("PASS: linker script INCLUDE/MEMORY/wildcards")
+
         print("ALL LINKER GAP TESTS PASSED")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

@@ -43,6 +43,18 @@ scaffold version and date.
   `DW_TAG_variable` children, reducing block DIEs while keeping child PC
   ranges inside their parents. Object/executable debug metadata layout and
   `.eh_frame` remain unchanged.
+- Built-in ELF linker gap closure: `--lazy` now supports AArch64 dynamic/
+  shared output with a 32-byte PLT0 and `adrp/ldr/add/br` stubs; dynamic and
+  shared output emits GNU hash (`.gnu.hash` + `DT_GNU_HASH`) alongside SysV
+  `.hash`; shared output adds `--interpose`/`LANG_LINK_FLAG_INTERPOSE` to
+  route defined default-visibility calls through PLT `JUMP_SLOT` entries for
+  runtime interposition; TLS relocations now produce structured
+  `LANG_LINK_ERR_UNSUPPORTED` diagnostics naming type/section/offset/symbol;
+  thin archives parse BSD `#1/<len>` extended member names and fail cleanly
+  when members cannot be read; linker scripts add `MEMORY` (ORIGIN as
+  fallback base) and recursive `INCLUDE("file")` with wildcard section bodies.
+  Added regression coverage in `tests/build/test_linker_gaps.py` and updated
+  `docs/link-pipeline.md` / `docs/build.md`.
 
 - Range-proof soundness and optimizer elision: shared `lang_ir_range_proof_compute`
   now joins incoming intervals on CFG edges (hull) instead of intersecting them,

@@ -74,7 +74,7 @@ FFI ABI target and benchmark competitor.
 `lang link [-o PATH] [--relocatable|--pie|--shared|--dynamic]
 [--dynamic-linker PATH] [--needed LIB]... [--crt PATH]... [--soname NAME]
 [--rpath DIRS|--runpath DIRS] [--enable-new-dtags|--disable-new-dtags]
-[--start-group|--end-group] [--lazy] [--entry SYM]
+[--start-group|--end-group] [--lazy] [--interpose] [--entry SYM]
 [--force-plt] [--gc-sections] [--icf] [--min-size] [--json]
 <object.o|lib.a|lib.so>...` links ELF64 x86-64 relocatable objects and Unix
 `ar` archives (`.a`, ELF64 ET_REL members extracted on demand) with the
@@ -105,8 +105,12 @@ A generated `_start` calls `main` and libc `exit` when no input defines
 `_start`; `--crt PATH` (repeatable) adds a CRT ET_REL object (for example
 `/usr/lib/crt1.o`) before positional inputs, whose `_start` is then used.
 Dynamic executables are `ET_EXEC` only (no dynamic ET_DYN PIE), ignore
-GC/ICF, and do not emit symbol versioning, GNU hash, `DT_INIT_ARRAY` or
-AArch64 lazy PLT binding; see `docs/link-pipeline.md` for details.
+GC/ICF.  GNU hash (`.gnu.hash`/`DT_GNU_HASH`), AArch64 lazy PLT binding,
+shared-library interposition (`--interpose`), thin-archive BSD long names,
+and linker-script `MEMORY`/`INCLUDE`/wildcards are supported; symbol-version
+metadata emission (`versym`/`verdef`), TLS relocations and `DT_INIT_ARRAY`
+remain unimplemented (structured diagnostics where applicable); see
+`docs/link-pipeline.md` for details.
 `--shared`/`--dynamic` cannot be combined with `--pie` or `--relocatable`;
 GC/ICF are currently ignored for shared and dynamic output (as for
 relocatable output).  Relocation failures report type, section, offset and

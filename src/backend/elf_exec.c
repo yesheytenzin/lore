@@ -49,6 +49,7 @@
 #define SHT_NOBITS 8u
 #define SHT_REL 9u
 #define SHT_DYNSYM 11u
+#define SHT_GNU_HASH 0x6ffffff6u
 
 /* Dynamic section tags used by shared-object output. */
 #define DT_NULL 0u
@@ -56,6 +57,7 @@
 #define DT_PLTRELSZ 2u
 #define DT_PLTGOT 3u
 #define DT_HASH 4u
+#define DT_GNU_HASH 0x6ffffef5u
 #define DT_STRTAB 5u
 #define DT_SYMTAB 6u
 #define DT_RELA 7u
@@ -4594,6 +4596,35 @@ static int arm64_build_plt_stub(uint8_t *out, uint64_t stub_addr,
     return ELF_EXEC_OK;
 }
 
+/* AArch64 lazy PLT stub: adrp/ldr/add/br so x16 holds the GOT.PLT slot
+ * address on entry to PLT0 for the dynamic resolver. */
+static int arm64_build_plt_stub_lazy(uint8_t *out, uint64_t stub_addr,
+                                     uint64_t slot_addr)
+{
+    uint64_t target_page = slot_addr & ~UINT64_C(0xfff);
+    uint64_t stub_page = stub_addr & ~UINT64_C(0xfff);
+    int64_t delta = (int64_t)target_page - (int64_t)stub_page;
+    if ((delta % INT64_C(4096)) != 0) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    int64_t pages = delta / INT64_C(4096);
+    if (pages < -INT64_C(1048576) || pages > INT64_C(1048575)) {
+        return ELF_EXEC_ERR_RELOC;
+    }
+    uint32_t u = (uint32_t)((uint64_t)pages & UINT64_C(0x1fffff));
+    uint32_t adrp = 0x90000000u | ((u & 3u) << 29) |
+                    (((u >> 2) & 0x7ffffu) << 5) | 16u;
+    uint32_t lo = (uint32_t)(slot_addr & UINT64_C(0xfff));
+    uint32_t ldr = 0xf9400000u | ((lo >> 3) << 10) |
+                   (16u << 5) | 17u;
+    uint32_t add = 0x91000210u | (lo << 10);
+    wr_u32(out + 0u, adrp);
+    wr_u32(out + 4u, ldr);
+    wr_u32(out + 8u, add);
+    wr_u32(out + 12u, 0xd61f0220u); /* br x17 */
+    return ELF_EXEC_OK;
+}
+
 static int build_exec_symbols(const LinkCtx *ctx,
                               const uint64_t group_vaddr[GRP_COUNT],
                               ElfExecSymbol **out_syms, size_t *out_count)
@@ -7145,6 +7176,8 @@ typedef struct {
     uint64_t dynstr_vaddr;
     uint64_t hash_off;
     uint64_t hash_vaddr;
+    uint64_t gnu_hash_off;
+    uint64_t gnu_hash_vaddr;
     uint64_t rela_dyn_off;
     uint64_t rela_dyn_vaddr;
     uint64_t rela_plt_off;
@@ -7172,6 +7205,7 @@ static int shared_layout_compute(SharedLayout *lay, unsigned phnum,
                                  size_t text_size, size_t plt_size,
                                  size_t rodata_size, size_t dynsym_size,
                                  size_t dynstr_size, size_t hash_size,
+                                 size_t gnu_hash_size,
                                  size_t rela_dyn_size, size_t rela_plt_size,
                                  size_t data_size, size_t got_size,
                                  size_t got_plt_size, size_t dynamic_size,
@@ -7224,6 +7258,13 @@ static int shared_layout_compute(SharedLayout *lay, unsigned phnum,
     }
     lay->hash_vaddr = lay->hash_off;
     cur = lay->hash_off + (uint64_t)hash_size;
+
+    rc = align_up_u64(cur, 8u, &lay->gnu_hash_off);
+    if (rc != ELF_EXEC_OK) {
+        return rc;
+    }
+    lay->gnu_hash_vaddr = lay->gnu_hash_off;
+    cur = lay->gnu_hash_off + (uint64_t)gnu_hash_size;
 
     rc = align_up_u64(cur, 8u, &lay->rela_dyn_off);
     if (rc != ELF_EXEC_OK) {
@@ -7437,6 +7478,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     int rc = ELF_EXEC_OK;
     int arm = ctx->arch == (int)EM_AARCH64;
     int lazy = (opts->link_flags & ELF_LINK_FLAG_LAZY_BIND) != 0u;
+    int interpose = (opts->link_flags & 16u) != 0u;
     if (opts->soname != NULL && opts->soname[0] == '\0') {
         if (opts->error_info != NULL) {
             opts->error_info->detail = "DT_SONAME value must not be empty";
@@ -7461,14 +7503,6 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
                 "DT_RPATH and DT_RUNPATH are mutually exclusive";
         }
         return ELF_EXEC_ERR_INVALID;
-    }
-    if (lazy && arm) {
-        if (opts->error_info != NULL) {
-            opts->error_info->detail =
-                "lazy binding is only supported for x86-64 dynamic/shared "
-                "output";
-        }
-        return ELF_EXEC_ERR_UNSUPPORTED;
     }
     uint64_t base = 0u;
     if (is_dyn && pie) {
@@ -7559,7 +7593,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     memset(&plts, 0, sizeof plts);
     uint64_t got_area_size = 0u;
     uint64_t plt_got_area = 0u;
-    uint64_t plt_stub_size = lazy ? 16u : 0u;
+    uint64_t plt_stub_size = lazy ? (arm ? 32u : 16u) : 0u;
     size_t rel_dyn_rel = 0u;
     size_t rel_dyn_sym = 0u;
     size_t rel_plt_jump = 0u;
@@ -7624,8 +7658,11 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
                     need_plt = 1;
                 } else if (res.defined && res.kind == 1 &&
                            res.is_global && res.group == GRP_TEXT &&
-                           (opts->link_flags & ELF_LINK_FLAG_FORCE_PLT) !=
-                               0u) {
+                           ((opts->link_flags & ELF_LINK_FLAG_FORCE_PLT) !=
+                                0u ||
+                            (interpose &&
+                             ((ctx->globals.items[res.global_index].other &
+                               3u) == 0u)))) {
                     need_plt = 1;
                 }
                 if (is_abs) {
@@ -7863,14 +7900,18 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             break;
         }
         const GlobalSym *pg = &ctx->globals.items[pk->global_index];
-        if (pg->defined) {
+        int interp_sym = interpose && pg->defined &&
+                         ((pg->other & 3u) == 0u);
+        if (pg->defined && !interp_sym) {
             if (pg->kind == 1) {
                 rel_dyn_rel++;
             } else if (pg->kind != 2) {
                 rc = ELF_EXEC_ERR_BAD_ELF;
             }
         } else {
-            referenced_undef[pk->global_index] = 1u;
+            if (!pg->defined) {
+                referenced_undef[pk->global_index] = 1u;
+            }
             rel_plt_jump++;
         }
     }
@@ -7923,6 +7964,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     int have_runpath = opts->runpath != NULL ? 1 : 0;
     Buf dynsym = { NULL, 0u, 0u };
     Buf hash = { NULL, 0u, 0u };
+    Buf gnu_hash = { NULL, 0u, 0u };
     Buf rela_dyn = { NULL, 0u, 0u };
     Buf rela_plt = { NULL, 0u, 0u };
     Buf dynbuf = { NULL, 0u, 0u };
@@ -8115,7 +8157,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     size_t got_size = rc == ELF_EXEC_OK ? (size_t)got_area_size : 0u;
     size_t got_plt_size = rc == ELF_EXEC_OK ? (size_t)plt_got_area : 0u;
     size_t dynamic_entries =
-        (lazy ? (6u + (pie ? 1u : 0u)) : 9u) +
+        (lazy ? (7u + (pie ? 1u : 0u)) : 10u) +
         opts->needed_library_count + (have_soname ? 1u : 0u) +
         (have_rpath ? 1u : 0u) + (have_runpath ? 1u : 0u);
     if (dynamic_entries < 6u ||
@@ -8137,6 +8179,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     size_t rela_plt_size = 0u;
     size_t dynamic_size = 0u;
     size_t hash_size = 0u;
+    size_t gnu_hash_size = 0u;
     size_t nbucket = 0u;
     if (rc == ELF_EXEC_OK) {
         if (dynsym_count > SIZE_MAX / (size_t)ELF_SYM_SIZE ||
@@ -8161,6 +8204,11 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
                 rc = ELF_EXEC_ERR_TOO_LARGE;
             } else {
                 hash_size = (2u + nbucket + dynsym_count) * 4u;
+                if (dynsym_count <= SIZE_MAX / 4u) {
+                    /* 16-byte header, one 64-bit bloom word, one bucket,
+                     * and one chain word per symbol from index 1. */
+                    gnu_hash_size = 28u + (dynsym_count - 1u) * 4u;
+                }
             }
         }
     }
@@ -8171,7 +8219,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         rc = shared_layout_compute(&lay, is_dyn ? (pie ? 6u : 5u) : 4u,
                                    text_size,
                                    plt_size, rodata_size, dynsym_size,
-                                   dynstr.len, hash_size, rela_dyn_size,
+                                   dynstr.len, hash_size, gnu_hash_size, rela_dyn_size,
                                    rela_plt_size, data_size, got_size,
                                    got_plt_size, dynamic_size, bss_size,
                                    bss_align);
@@ -8186,6 +8234,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         lay.dynsym_vaddr += base;
         lay.dynstr_vaddr += base;
         lay.hash_vaddr += base;
+        lay.gnu_hash_vaddr += base;
         lay.rela_dyn_vaddr += base;
         lay.rela_plt_vaddr += base;
         lay.data_vaddr += base;
@@ -8363,8 +8412,40 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         wr_u64(got_plt_buf + 8u, 0u);
         wr_u64(got_plt_buf + 16u, 0u);
     }
+    /* AArch64 lazy PLT0: save slot address/x30, load link_map/resolver. */
+    if (lazy && arm && plt_size >= 32u) {
+        uint64_t plt0 = lay.plt_vaddr;
+        if ((lay.got_plt_vaddr & 0xfffu) + 24u > 0x1000u) {
+            rc = ELF_EXEC_ERR_RELOC;
+        } else {
+            uint64_t page = lay.got_plt_vaddr & ~UINT64_C(0xfff);
+            int64_t delta = (int64_t)page - (int64_t)((plt0 + 4u) &
+                                                       ~UINT64_C(0xfff));
+            int64_t pages = delta / 4096;
+            if (pages < -1048576 || pages > 1048575) {
+                rc = ELF_EXEC_ERR_RELOC;
+            } else {
+                uint32_t u = (uint32_t)((uint64_t)pages & 0x1fffffu);
+                uint32_t adrp = 0x90000000u | ((u & 3u) << 29) |
+                                (((u >> 2) & 0x7ffffu) << 5) | 16u;
+                uint32_t lo1 = (uint32_t)((lay.got_plt_vaddr + 8u) & 0xfffu);
+                uint32_t lo2 = (uint32_t)((lay.got_plt_vaddr + 16u) & 0xfffu);
+                uint8_t *p = plt_buf;
+                wr_u32(p + 0u, 0xa9bf7bf0u); /* stp x16,x30,[sp,#-16]! */
+                wr_u32(p + 4u, adrp);
+                wr_u32(p + 8u, 0xf9400000u | ((lo1 >> 3) << 10) |
+                               (16u << 5) | 17u);
+                wr_u32(p + 12u, 0xf9400000u | ((lo2 >> 3) << 10) |
+                                (16u << 5) | 16u);
+                wr_u32(p + 16u, 0xd61f0220u); /* br x17 */
+                wr_u32(p + 20u, 0xd503201fu);
+                wr_u32(p + 24u, 0xd503201fu);
+                wr_u32(p + 28u, 0xd503201fu);
+            }
+        }
+    }
     /* Lazy PLT0: pushq GOT.PLT[1]; jmpq *GOT.PLT[2]. */
-    if (lazy && plt_size >= 16u) {
+    if (lazy && !arm && plt_size >= 16u) {
         uint64_t got1 = lay.got_plt_vaddr + 8u;
         uint64_t got2 = lay.got_plt_vaddr + 16u;
         uint64_t plt0 = lay.plt_vaddr;
@@ -8410,7 +8491,9 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             break;
         }
         uint8_t *slot = got_plt_buf + (size_t)slot_off;
-        if (pg->defined) {
+        int interp_sym = interpose && pg->defined &&
+                         ((pg->other & 3u) == 0u);
+        if (pg->defined && !interp_sym) {
             uint64_t S = 0u;
             if (pg->kind == 2) {
                 S = pg->value;
@@ -8436,7 +8519,8 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         } else {
             /* In lazy mode the initial GOT.PLT slot points back at the
              * entry's push instruction (stub+6) until the resolver runs. */
-            wr_u64(slot, lazy ? stub_vaddr + 6u : 0u);
+            wr_u64(slot, lazy ? (arm ? lay.plt_vaddr : stub_vaddr + 6u)
+                              : 0u);
             uint32_t di = global_dynsym[pe->key.global_index];
             if (di == UINT32_MAX) {
                 rc = ELF_EXEC_ERR_BAD_ELF;
@@ -8454,7 +8538,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             rc = ELF_EXEC_ERR_RELOC;
             break;
         }
-        if (lazy && !arm && !pg->defined) {
+        if (lazy && !arm && (!pg->defined || interp_sym)) {
             /* pushq reloc_index; jmp PLT0 */
             uint64_t next = stub_vaddr + 16u;
             if (lay.plt_vaddr > next) {
@@ -8480,7 +8564,7 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             p[11] = 0xe9u;
             wr_u32(p + 12u, (uint32_t)(int32_t)(-(int64_t)back));
             plt_reloc_idx++;
-        } else if (lazy && !arm && pg->defined) {
+        } else if (lazy && !arm && pg->defined && !interp_sym) {
             /* Defined symbol: slot is resolved eagerly via R_RELATIVE. */
             uint32_t disp = 0u;
             rc = calc_s32(slot_vaddr, 0u, stub_vaddr + 6u, &disp);
@@ -8493,8 +8577,13 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             wr_u32(p + 2u, disp);
             memset(p + 6u, 0x90, 10u);
         } else if (rc == ELF_EXEC_OK && arm) {
-            rc = arm64_build_plt_stub(plt_buf + (size_t)pe->off,
-                                      stub_vaddr, slot_vaddr);
+            if (lazy) {
+                rc = arm64_build_plt_stub_lazy(plt_buf + (size_t)pe->off,
+                                               stub_vaddr, slot_vaddr);
+            } else {
+                rc = arm64_build_plt_stub(plt_buf + (size_t)pe->off,
+                                          stub_vaddr, slot_vaddr);
+            }
         } else if (rc == ELF_EXEC_OK && slot_vaddr > stub_vaddr + 6u) {
             uint64_t delta = slot_vaddr - (stub_vaddr + 6u);
             if (delta > (uint64_t)INT32_MAX) {
@@ -8727,16 +8816,17 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     uint32_t sh_dynsym = 4u;
     uint32_t sh_dynstr = 5u;
     uint32_t sh_hash = 6u;
-    uint32_t sh_rela_dyn = 7u;
-    uint32_t sh_rela_plt = 8u;
-    uint32_t sh_data = 9u;
-    uint32_t sh_got = 10u;
-    uint32_t sh_got_plt = 11u;
-    uint32_t sh_dynamic = 12u;
-    uint32_t sh_bss = 13u;
+    uint32_t sh_gnu_hash = 7u;
+    uint32_t sh_rela_dyn = 8u;
+    uint32_t sh_rela_plt = 9u;
+    uint32_t sh_data = 10u;
+    uint32_t sh_got = 11u;
+    uint32_t sh_got_plt = 12u;
+    uint32_t sh_dynamic = 13u;
+    uint32_t sh_bss = 14u;
     uint32_t sh_interp = 0u;
     uint32_t sh_symtab = 0u, sh_strtab = 0u, sh_debug = 0u;
-    uint32_t nsh = 14u;
+    uint32_t nsh = 15u;
     if (is_dyn) {
         sh_interp = nsh++;
     }
@@ -8853,11 +8943,70 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         rc = ELF_EXEC_ERR_INVALID;
     }
 
+    /* Build GNU .gnu.hash table (single bucket preserves the existing dynsym
+     * order while giving loaders a valid DT_GNU_HASH lookup structure). */
+    if (rc == ELF_EXEC_OK) {
+        uint32_t *gh_hashes = (uint32_t *)calloc(
+            dynsym_count == 0u ? 1u : dynsym_count, sizeof *gh_hashes);
+        if (gh_hashes == NULL) {
+            rc = ELF_EXEC_ERR_NOMEM;
+        } else {
+            uint64_t bloom = 0u;
+            for (size_t i = 1u; i < dynsym_count; i++) {
+                const char *nm = ctx->globals.items[dyn_global[i]].name;
+                uint32_t h = 5381u;
+                const unsigned char *np = (const unsigned char *)nm;
+                while (*np != 0u) {
+                    h = h * 33u + (uint32_t)*np++;
+                }
+                gh_hashes[i] = h;
+                bloom |= (uint64_t)1u << (h % 64u);
+                bloom |= (uint64_t)1u << ((h >> 6u) % 64u);
+            }
+            rc = buf_u32(&gnu_hash, 1u);          /* nbuckets */
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_u32(&gnu_hash, dynsym_count > 1u ? 1u : 0u);
+            }
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_u32(&gnu_hash, 1u);      /* bloom_size */
+            }
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_u32(&gnu_hash, 6u);      /* bloom_shift */
+            }
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_u64(&gnu_hash, bloom);
+            }
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_u32(&gnu_hash, dynsym_count > 1u ? 1u : 0u);
+            }
+            for (size_t i = 1u; rc == ELF_EXEC_OK && i < dynsym_count;
+                 i++) {
+                uint32_t v = gh_hashes[i];
+                if (i + 1u < dynsym_count) {
+                    v &= ~1u; /* more entries follow in this bucket */
+                } else {
+                    v |= 1u;  /* last entry in bucket */
+                }
+                rc = buf_u32(&gnu_hash, v);
+            }
+            free(gh_hashes);
+        }
+    }
+    if (rc == ELF_EXEC_OK && gnu_hash.len != gnu_hash_size) {
+        rc = ELF_EXEC_ERR_INVALID;
+    }
+
     /* Build .dynamic. */
     if (rc == ELF_EXEC_OK) {
         rc = buf_u64(&dynbuf, DT_HASH);
         if (rc == ELF_EXEC_OK) {
             rc = buf_u64(&dynbuf, lay.hash_vaddr);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynbuf, DT_GNU_HASH);
+        }
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_u64(&dynbuf, lay.gnu_hash_vaddr);
         }
         if (rc == ELF_EXEC_OK) {
             rc = buf_u64(&dynbuf, DT_STRTAB);
@@ -9035,6 +9184,8 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
             nm = ".dynstr";
         } else if (idx == sh_hash) {
             nm = ".hash";
+        } else if (idx == sh_gnu_hash) {
+            nm = ".gnu.hash";
         } else if (idx == sh_rela_dyn) {
             nm = ".rela.dyn";
         } else if (idx == sh_rela_plt) {
@@ -9113,6 +9264,16 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
     sh[sh_hash].info = 0u;
     sh[sh_hash].addralign = 4u;
     sh[sh_hash].entsize = 4u;
+
+    sh[sh_gnu_hash].type = SHT_GNU_HASH;
+    sh[sh_gnu_hash].flags = SHF_ALLOC;
+    sh[sh_gnu_hash].addr = lay.gnu_hash_vaddr;
+    sh[sh_gnu_hash].offset = lay.gnu_hash_off;
+    sh[sh_gnu_hash].size = (uint64_t)gnu_hash_size;
+    sh[sh_gnu_hash].link = sh_dynsym;
+    sh[sh_gnu_hash].info = 0u;
+    sh[sh_gnu_hash].addralign = 8u;
+    sh[sh_gnu_hash].entsize = 0u;
 
     sh[sh_rela_dyn].type = SHT_RELA;
     sh[sh_rela_dyn].flags = SHF_ALLOC;
@@ -9488,6 +9649,12 @@ static int link_dynamic_impl(LinkCtx *ctx, const ElfLinkOptions *opts,
         rc = buf_put(&out, hash.data, hash_size);
     }
     if (rc == ELF_EXEC_OK) {
+        rc = buf_pad_to(&out, lay.gnu_hash_off);
+    }
+    if (rc == ELF_EXEC_OK && gnu_hash_size > 0u) {
+        rc = buf_put(&out, gnu_hash.data, gnu_hash_size);
+    }
+    if (rc == ELF_EXEC_OK) {
         rc = buf_pad_to(&out, lay.rela_dyn_off);
     }
     if (rc == ELF_EXEC_OK && rela_dyn_size > 0u) {
@@ -9574,6 +9741,7 @@ done:
     buf_free(&dynstr);
     buf_free(&dynsym);
     buf_free(&hash);
+    buf_free(&gnu_hash);
     buf_free(&rela_dyn);
     buf_free(&rela_plt);
     buf_free(&dynbuf);
