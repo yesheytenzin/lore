@@ -17,6 +17,13 @@
   no backend changes. Spec §01.5, `tests/conformance/byte_strings.lore`, and
   frontend/VM unit tests added.
 
+- `runtime`: ABI v6 unbuffered rendezvous channels (`capacity == 0`) on both
+  x86-64 and AArch64 (`chan_create(0)`/`chan_create_typed(0, n)` now hand off
+  sender/receiver directly through a single in-flight ring slot, with
+  blocking send, parked-receiver `try_send`, atomic retraction on
+  timeout/cancel/close, and close waking rendezvous senders before draining
+  active claims). Added `rendezvous` coverage to `tests/runtime/v5_x64.S`
+  (run by `test_librt.py`) and updated the ABI docs; 147 exports unchanged.
 - `ir/layout`: enable `LANG_IR_ENUM_PACK_FIELDS` bit-field encoding for
   multi-payload `bool`/`i32`/`u32` enums when payload bits plus tag bits fit in
   64 bits; expose payload width/shift/tag-shift metadata and lower FIELDS in

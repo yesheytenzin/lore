@@ -1783,12 +1783,21 @@ fp_bt_outer:
     testq %rax, %rax
     jnz .Lfail
 
-    /* typed channel creation errors */
+    /* typed channel creation errors; capacity 0 is unbuffered rendezvous */
     xorl %edi, %edi
     movl $4, %esi
     call lang_rt_chan_create_typed
-    cmpq $-22, %rax
-    jne .Lfail
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    call lang_rt_chan_close
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_chan_destroy
+    testq %rax, %rax
+    jnz .Lfail
     movl $2, %edi
     xorl %esi, %esi
     call lang_rt_chan_create_typed

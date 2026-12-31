@@ -404,6 +404,7 @@ def main():
             ("s", b"shutdown-ok\n"),
             ("w", b"worksteal-ok\n"),
             ("b", b"bounded-ok\n"),
+            ("r", b"rendezvous-ok\n"),
         ]
         for mode, want_out in v5_cases:
             # Repeat the work-stealing/stress mode to catch scheduling races

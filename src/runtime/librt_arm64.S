@@ -174,7 +174,9 @@
 .equ CHAN_SLOTS, 56
 .equ CHAN_ELEM_SIZE, 64
 .equ CHAN_WAITERS, 72
-.equ CHAN_STRUCT_BYTES, 80
+.equ CHAN_RING_CAP, 80       /* internal ring capacity max(cap,1) */
+.equ CHAN_RECV_WAITERS, 88   /* parked receivers (rendezvous try_send) */
+.equ CHAN_STRUCT_BYTES, 96
 .equ CHAN_SLOT_BYTES, 32
 .equ CHAN_SLOT_PTR, 0
 .equ CHAN_SLOT_LEN, 8
@@ -3248,7 +3250,6 @@ ENDF lang_rt_chan_create_typed
     stp x21, x22, [sp, #-16]!
     mov x19, x0
     mov x20, x1
-    cbz x19, .Lcc_inval
     ldr x2, =0x7fffffff
     cmp x19, x2
     b.hi .Lcc_inval
@@ -3270,14 +3271,20 @@ ENDF lang_rt_chan_create_typed
     str xzr, [x21, #CHAN_SLOTS]
     str x20, [x21, #CHAN_ELEM_SIZE]
     str wzr, [x21, #CHAN_WAITERS]
-    mov x0, x19
+    str wzr, [x21, #CHAN_RECV_WAITERS]
+    mov x22, x19
+    cbnz x22, .Lcc_ring_cap_ok
+    mov x22, #1
+.Lcc_ring_cap_ok:
+    str x22, [x21, #CHAN_RING_CAP]
+    mov x0, x22
     lsl x0, x0, #5
     bl lang_rt_alloc
     cbz x0, .Lcc_slots_nomem
     str x0, [x21, #CHAN_SLOTS]
     mov x1, #0
 .Lcc_init_slots:
-    cmp x1, x19
+    cmp x1, x22
     b.hs .Lcc_slots_ready
     mov x2, x1
     lsl x2, x2, #5
@@ -3416,7 +3423,7 @@ ENDF lang_rt_chan_try_send
     ldr x26, [x19, #CHAN_HEAD]
     ldr x27, [x19, #CHAN_TAIL]
     sub x26, x26, x27
-    ldr x27, [x19, #CHAN_CAP]
+    ldr x27, [x19, #CHAN_RING_CAP]
     cmp x26, x27
     b.hs .Lcs_full
     mov x0, x21
@@ -3436,9 +3443,9 @@ ENDF lang_rt_chan_try_send
 .Lcs_prod_retry:
     add x4, x19, #CHAN_HEAD
     ldar x26, [x4]                /* production position */
-    ldr x1, [x19, #CHAN_CAP]
+    ldr x1, [x19, #CHAN_RING_CAP]
     udiv x2, x26, x1
-    msub x2, x2, x1, x26          /* pos % cap */
+    msub x2, x2, x1, x26          /* pos % ring cap */
     ldr x3, [x19, #CHAN_SLOTS]
     add x27, x3, x2, lsl #5       /* slot */
     add x4, x27, #CHAN_SLOT_SEQ
@@ -3459,6 +3466,65 @@ ENDF lang_rt_chan_try_send
     add x0, x26, #1
     add x3, x27, #CHAN_SLOT_SEQ
     stlr x0, [x3]                  /* release slot */
+    ldr x0, [x19, #CHAN_CAP]
+    cbnz x0, .Lcs_buffered_done
+    /* Unbuffered rendezvous: stay active until recv consumes (TAIL
+     * advances) or retract on timeout/cancel/close. */
+    mov x0, x19
+    bl .Lchan_bump_wake
+    cbnz w22, .Lcs_rv_try
+.Lcs_rv_loop:
+    add x0, x19, #CHAN_TAIL
+    ldar x0, [x0]
+    cmp x0, x26
+    b.hi .Lcs_rv_done
+    ldr w0, [x19, #CHAN_STATE]
+    cbnz w0, .Lcs_rv_retract_epipe
+    ldr w27, [x19, #CHAN_EPOCH]
+    add x0, x19, #CHAN_WAITERS
+    bl .Latomic_inc32
+    add x0, x19, #CHAN_EPOCH
+    mov w1, w27
+    mov x2, x23
+    mov w3, #1
+    bl .Lwait_deadline
+    mov x27, x0
+    add x0, x19, #CHAN_WAITERS
+    bl .Latomic_dec32
+    cbz x27, .Lcs_rv_loop
+    mov x28, x27
+    b .Lcs_rv_retract
+.Lcs_rv_try:
+    ldr w0, [x19, #CHAN_RECV_WAITERS]
+    cbnz w0, .Lcs_rv_done
+    mov x28, #-ERR_EAGAIN
+    b .Lcs_rv_retract
+.Lcs_rv_retract_epipe:
+    mov x28, #-ERR_EPIPE
+.Lcs_rv_retract:
+    add x0, x19, #CHAN_TAIL
+    mov x1, x26
+    add x2, x26, #1
+    bl .Lcas64
+    cmp x0, x26
+    b.eq .Lcs_rv_retracted
+.Lcs_rv_done:
+    mov x25, #0
+    add x0, x19, #CHAN_ACTIVE
+    bl .Latomic_dec32
+    mov x24, #0
+    b .Lcs_release
+.Lcs_rv_retracted:
+    add x0, x19, #CHAN_ACTIVE
+    bl .Latomic_dec32
+    cbz x25, .Lcs_rv_ret_err
+    mov x0, x25
+    bl lang_rt_free
+    mov x25, #0
+.Lcs_rv_ret_err:
+    mov x24, x28
+    b .Lcs_release
+.Lcs_buffered_done:
     mov x25, #0
     add x0, x19, #CHAN_ACTIVE
     bl .Latomic_dec32
@@ -3585,7 +3651,7 @@ ENDF lang_rt_chan_try_recv
 .Lcr_loop:
     add x4, x19, #CHAN_TAIL
     ldar x26, [x4]                /* consumption position */
-    ldr x1, [x19, #CHAN_CAP]
+    ldr x1, [x19, #CHAN_RING_CAP]
     udiv x2, x26, x1
     msub x2, x2, x1, x26
     ldr x3, [x19, #CHAN_SLOTS]
@@ -3608,7 +3674,7 @@ ENDF lang_rt_chan_try_recv
     cmp x0, x26
     b.ne .Lcr_loop
     ldr x25, [x27, #CHAN_SLOT_PTR]
-    ldr x0, [x19, #CHAN_CAP]
+    ldr x0, [x19, #CHAN_RING_CAP]
     add x0, x26, x0
     add x3, x27, #CHAN_SLOT_SEQ
     stlr x0, [x3]
@@ -3633,6 +3699,8 @@ ENDF lang_rt_chan_try_recv
     ldr w26, [x19, #CHAN_EPOCH]
     add x0, x19, #CHAN_WAITERS
     bl .Latomic_inc32
+    add x0, x19, #CHAN_RECV_WAITERS
+    bl .Latomic_inc32
     add x0, x19, #CHAN_EPOCH
     mov w1, w26
     mov x2, x23
@@ -3640,6 +3708,8 @@ ENDF lang_rt_chan_try_recv
     bl .Lwait_deadline
     mov x26, x0
     add x0, x19, #CHAN_WAITERS
+    bl .Latomic_dec32
+    add x0, x19, #CHAN_RECV_WAITERS
     bl .Latomic_dec32
     cbz x26, .Lcr_loop
     mov x24, x26
@@ -3691,14 +3761,14 @@ DEFUN lang_rt_chan_close
     mov w1, #1
     bl .Lxchg32
     dmb ish
+    mov x0, x19
+    bl .Lchan_bump_wake
 .Lch_wait_active:
     ldr w0, [x19, #CHAN_ACTIVE]
     cbz w0, .Lch_active_drained
     yield
     b .Lch_wait_active
 .Lch_active_drained:
-    mov x0, x19
-    bl .Lchan_bump_wake
     mov x0, x19
     LOAD_ADDR x1, .Lfree_chan_obj
     bl .Lobj_release
@@ -3736,7 +3806,7 @@ DEFUN lang_rt_chan_destroy
 .Lcd_drain_loop:
     add x4, x20, #CHAN_TAIL
     ldar x22, [x4]
-    ldr x1, [x20, #CHAN_CAP]
+    ldr x1, [x20, #CHAN_RING_CAP]
     udiv x2, x22, x1
     msub x2, x2, x1, x22
     ldr x3, [x20, #CHAN_SLOTS]
@@ -3754,7 +3824,7 @@ DEFUN lang_rt_chan_destroy
     cmp x0, x22
     b.ne .Lcd_drain_loop
     ldr x24, [x23, #CHAN_SLOT_PTR]
-    ldr x0, [x20, #CHAN_CAP]
+    ldr x0, [x20, #CHAN_RING_CAP]
     add x0, x22, x0
     add x3, x23, #CHAN_SLOT_SEQ
     stlr x0, [x3]

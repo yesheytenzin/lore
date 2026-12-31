@@ -184,7 +184,9 @@
 .equ CHAN_SLOTS, 56         /* pointer to ring of {ptr,len,seq} slots */
 .equ CHAN_ELEM_SIZE, 64     /* u64 fixed element size, 0 = untyped */
 .equ CHAN_WAITERS, 72       /* u32 atomic parked waiters on CHAN_EPOCH */
-.equ CHAN_STRUCT_BYTES, 80
+.equ CHAN_RING_CAP, 80      /* u64 internal ring capacity (max(cap,1)) */
+.equ CHAN_RECV_WAITERS, 88  /* u32 parked receivers (rendezvous try_send) */
+.equ CHAN_STRUCT_BYTES, 96
 .equ CHAN_SLOT_BYTES, 32
 .equ CHAN_SLOT_PTR, 0
 .equ CHAN_SLOT_LEN, 8
@@ -3372,8 +3374,6 @@ lang_rt_chan_create_typed:
     pushq %r13
     movq %rdi, %r12           /* capacity */
     movq %rsi, %r13           /* elem_size */
-    testq %r12, %r12
-    jz .Lcc_inval
     movq $0x7fffffff, %rax
     cmpq %rax, %r12
     ja .Lcc_inval
@@ -3395,7 +3395,16 @@ lang_rt_chan_create_typed:
     movq $0, CHAN_SLOTS(%rbx)
     movq %r13, CHAN_ELEM_SIZE(%rbx)
     movl $0, CHAN_WAITERS(%rbx)
-    movq %r12, %rdi
+    movl $0, CHAN_RECV_WAITERS(%rbx)
+    /* Capacity 0 is an unbuffered rendezvous channel: the internal ring
+     * holds one in-flight slot and send blocks until recv consumes it. */
+    movq %r12, %rax
+    testq %rax, %rax
+    jnz .Lcc_ring_cap_ok
+    movl $1, %eax
+.Lcc_ring_cap_ok:
+    movq %rax, CHAN_RING_CAP(%rbx)
+    movq %rax, %rdi
     shlq $5, %rdi
     call lang_rt_alloc
     testq %rax, %rax
@@ -3403,7 +3412,7 @@ lang_rt_chan_create_typed:
     movq %rax, CHAN_SLOTS(%rbx)
     xorl %eax, %eax
 .Lcc_init_slots:
-    cmpq %r12, %rax
+    cmpq CHAN_RING_CAP(%rbx), %rax
     jae .Lcc_slots_ready
     movq %rax, %rdx
     shlq $5, %rdx
@@ -3559,7 +3568,7 @@ lang_rt_chan_try_send:
     jnz .Lcs_attempt
     movq CHAN_HEAD(%r12), %rax
     subq CHAN_TAIL(%r12), %rax
-    cmpq CHAN_CAP(%r12), %rax
+    cmpq CHAN_RING_CAP(%r12), %rax
     jae .Lcs_full
     movq %r14, %rdi
     call lang_rt_alloc
@@ -3579,7 +3588,7 @@ lang_rt_chan_try_send:
     movq CHAN_HEAD(%r12), %rbx /* production position */
     movq %rbx, %rax
     xorl %edx, %edx
-    divq CHAN_CAP(%r12)        /* rdx = pos % capacity */
+    divq CHAN_RING_CAP(%r12)   /* rdx = pos % ring capacity */
     shlq $5, %rdx
     addq CHAN_SLOTS(%r12), %rdx /* rdx = slot */
     movq CHAN_SLOT_SEQ(%rdx), %rax
@@ -3596,11 +3605,70 @@ lang_rt_chan_try_send:
     movq %r14, CHAN_SLOT_LEN(%rdx)
     leaq 1(%rbx), %rax
     movq %rax, CHAN_SLOT_SEQ(%rdx) /* release slot (x86 TSO) */
+    cmpq $0, CHAN_CAP(%r12)
+    je .Lcs_rv_wait
     xorl %r15d, %r15d          /* ownership transferred */
     lock decl CHAN_ACTIVE(%r12)
     movq %r12, %rdi
     call .Lchan_bump_wake
     xorl %ebx, %ebx
+    jmp .Lcs_release
+.Lcs_rv_wait:
+    /* Unbuffered rendezvous: the sender stays active until a receiver
+     * consumes the slot (TAIL advances) or the operation is retracted on
+     * timeout/cancel/close. */
+    movq %r12, %rdi
+    call .Lchan_bump_wake
+    testl %ebp, %ebp
+    jnz .Lcs_rv_try
+.Lcs_rv_loop:
+    movq CHAN_TAIL(%r12), %rax
+    cmpq %rbx, %rax
+    ja .Lcs_rv_done
+    cmpl $0, CHAN_STATE(%r12)
+    jne .Lcs_rv_retract_epipe
+    movl CHAN_EPOCH(%r12), %eax
+    lock incl CHAN_WAITERS(%r12)
+    leaq CHAN_EPOCH(%r12), %rdi
+    movl %eax, %esi
+    movq 0(%rsp), %rdx
+    movl $1, %ecx
+    call .Lwait_deadline
+    lock decl CHAN_WAITERS(%r12)
+    testq %rax, %rax
+    jz .Lcs_rv_loop
+    movq %rax, %rbp
+    jmp .Lcs_rv_retract
+.Lcs_rv_try:
+    /* try_send succeeds only if a receiver is already parked (or won the
+     * consume race), otherwise retract and return -EAGAIN. */
+    cmpl $0, CHAN_RECV_WAITERS(%r12)
+    jne .Lcs_rv_done
+    movq $-ERR_EAGAIN, %rbp
+    jmp .Lcs_rv_retract
+.Lcs_rv_retract_epipe:
+    movq $-ERR_EPIPE, %rbp
+.Lcs_rv_retract:
+    /* Retract only if no receiver consumed: CAS TAIL pos -> pos+1. */
+    movq %rbx, %rax
+    leaq 1(%rbx), %rcx
+    lock cmpxchgq %rcx, CHAN_TAIL(%r12)
+    je .Lcs_rv_retracted
+.Lcs_rv_done:
+    /* Receiver won the race: rendezvous completed successfully. */
+    xorl %r15d, %r15d
+    lock decl CHAN_ACTIVE(%r12)
+    xorl %ebx, %ebx
+    jmp .Lcs_release
+.Lcs_rv_retracted:
+    lock decl CHAN_ACTIVE(%r12)
+    testq %r15, %r15
+    jz .Lcs_rv_ret_err
+    movq %r15, %rdi
+    call lang_rt_free
+    xorl %r15d, %r15d
+.Lcs_rv_ret_err:
+    movq %rbp, %rbx
     jmp .Lcs_release
 .Lcs_claim_full:
     lock decl CHAN_ACTIVE(%r12)
@@ -3732,7 +3800,7 @@ lang_rt_chan_try_recv:
     movq CHAN_TAIL(%r12), %rbx /* consumption position */
     movq %rbx, %rax
     xorl %edx, %edx
-    divq CHAN_CAP(%r12)
+    divq CHAN_RING_CAP(%r12)
     shlq $5, %rdx
     addq CHAN_SLOTS(%r12), %rdx /* rdx = slot */
     movq CHAN_SLOT_SEQ(%rdx), %rax
@@ -3749,7 +3817,7 @@ lang_rt_chan_try_recv:
     lock cmpxchgq %rcx, CHAN_TAIL(%r12)
     jne .Lcr_loop
     movq CHAN_SLOT_PTR(%rdx), %r15
-    movq CHAN_CAP(%r12), %rax
+    movq CHAN_RING_CAP(%r12), %rax
     addq %rbx, %rax
     movq %rax, CHAN_SLOT_SEQ(%rdx) /* release slot to producers */
     movq %r12, %rdi
@@ -3776,12 +3844,14 @@ lang_rt_chan_try_recv:
     jnz .Lcr_empty_nonblock
     movl CHAN_EPOCH(%r12), %ebx
     lock incl CHAN_WAITERS(%r12)
+    lock incl CHAN_RECV_WAITERS(%r12)
     leaq CHAN_EPOCH(%r12), %rdi
     movl %ebx, %esi
     movq 0(%rsp), %rdx
     movl $1, %ecx
     call .Lwait_deadline
     lock decl CHAN_WAITERS(%r12)
+    lock decl CHAN_RECV_WAITERS(%r12)
     testq %rax, %rax
     jz .Lcr_loop
     movq %rax, %rbx
@@ -3835,14 +3905,14 @@ lang_rt_chan_close:
     movq %rax, %rbx
     movl $1, %eax
     xchgl %eax, CHAN_STATE(%rbx) /* seq-cst close linearization */
+    movq %rbx, %rdi
+    call .Lchan_bump_wake        /* wake rendezvous/blocked senders first */
 .Lch_wait_active:
     cmpl $0, CHAN_ACTIVE(%rbx)
     je .Lch_active_drained
     pause
     jmp .Lch_wait_active
 .Lch_active_drained:
-    movq %rbx, %rdi
-    call .Lchan_bump_wake
     movq %rbx, %rdi
     leaq .Lfree_chan_obj(%rip), %rsi
     call .Lobj_release
@@ -3885,7 +3955,7 @@ lang_rt_chan_destroy:
     movq CHAN_TAIL(%rbx), %r14
     movq %r14, %rax
     xorl %edx, %edx
-    divq CHAN_CAP(%rbx)
+    divq CHAN_RING_CAP(%rbx)
     shlq $5, %rdx
     addq CHAN_SLOTS(%rbx), %rdx
     movq CHAN_SLOT_SEQ(%rdx), %rax
@@ -3898,7 +3968,7 @@ lang_rt_chan_destroy:
     lock cmpxchgq %rcx, CHAN_TAIL(%rbx)
     jne .Lcd_drain_loop
     movq CHAN_SLOT_PTR(%rdx), %r15
-    movq CHAN_CAP(%rbx), %rax
+    movq CHAN_RING_CAP(%rbx), %rax
     addq %r14, %rax
     movq %rax, CHAN_SLOT_SEQ(%rdx)
     testq %r15, %r15

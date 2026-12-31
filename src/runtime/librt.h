@@ -522,7 +522,11 @@ int64_t lang_rt_mutex_destroy(int64_t mutex);
 /* Bounded channels (FIFO, heap-owned messages, futex wait/wake)          */
 /* ---------------------------------------------------------------------- */
 
-/* capacity is the maximum number of queued messages (1..2^31-1).
+/* capacity is the maximum number of queued messages (0..2^31-1).
+ * capacity 0 creates an unbuffered rendezvous channel: blocking send waits
+ * until a receiver consumes the value (sender/receiver handoff), try_send
+ * succeeds only if a receiver is ready, and timed/cancelled/closed sends
+ * retract atomically so no message remains queued.
  * create() is untyped: send/recv carry arbitrary size and recv size must
  * equal the queued message size (otherwise -EINVAL and the message stays
  * queued).  create_typed(capacity, elem_size) creates a channel with a

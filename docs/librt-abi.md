@@ -708,14 +708,22 @@ Semantics:
 `lang_rt_chan_recv_timeout`, `lang_rt_chan_try_send`,
 `lang_rt_chan_try_recv`, `lang_rt_chan_close`, `lang_rt_chan_destroy`.
 
-- `create(capacity)` takes a message count bound `1..2^31-1` (capacity 0 is
-  rejected with `-EINVAL`; unbuffered rendezvous is not implemented) and
-  creates an **untyped** channel: send/recv may carry arbitrary sizes and
-  recv requires `size` to equal the queued message's size. The
-  reference-counted channel struct and a ring of `capacity` `{ptr,len}`
-  slots are allocated from the thread-safe heap.
+- `create(capacity)` takes a message count bound `0..2^31-1` and creates
+  an **untyped** channel: send/recv may carry arbitrary sizes and recv
+  requires `size` to equal the queued message's size. `capacity == 0`
+  creates an unbuffered rendezvous channel: an internal single-slot ring
+  carries one in-flight message and matching `send` blocks until the
+  receiver claims the value (sender/receiver handoff), while `try_send`
+  succeeds only when a receiver is already parked or consumes the value;
+  otherwise it retracts and returns `-EAGAIN`. A timed-out/cancelled/closed
+  rendezvous send atomically retracts its unclaimed slot (CAS on the
+  consume position) and returns `-ETIMEDOUT`/`-ECANCELED`/`-EPIPE`, so no
+  message is left behind. The reference-counted channel struct and a ring
+  of `max(capacity, 1)` `{ptr,len}` slots are allocated from the
+  thread-safe heap.
 - `create_typed(capacity, elem_size)` creates a channel with a fixed element
-  size `1..2^31-1` (invalid capacity/element size returns `-EINVAL`). Every
+  size `1..2^31-1` (invalid capacity/element size returns `-EINVAL`;
+  capacity 0 is the same rendezvous channel as `create(0)`). Every
   `send`/`recv`/`try_send`/`try_recv` on a typed channel requires
   `size == elem_size`; a mismatch returns `-EINVAL` before queueing,
   blocking, or checking closed state, leaving buffered messages untouched.
@@ -1245,18 +1253,22 @@ supply the TSan runtime.
   pthread/TSan harness validates ABI header invariants and a protocol model;
   it cannot instrument `librt_x64.S` or `librt_arm64.S` itself. Objects must
   be naturally aligned for guaranteed atomicity.
-- Mutexes/RwLocks/condvars have no poisoning, owner tracking, recursion
-  detection, or self-deadlock diagnostics. RwLock writer preference is
-  best-effort (not strict fairness). Condvar waits can wake spuriously
+- Mutexes track an advisory owner tid for self-deadlock diagnostics
+  (`-EDEADLK` on untimed recursive lock) and RwLocks have best-effort writer
+  preference; neither has poisoning, recursion detection, strict fairness,
+  or cross-wait-type deadlock diagnostics (only untimed task join cycles are
+  currently detected). Condvar waits can wake spuriously
   (callers must loop on their predicate); timed waits exist but are built
   on relative monotonic deadlines and bounded futex slices rather than
   kernel hrtimers. `once_call` is not reentrant and concurrent destroy
   racing blocked callers can cause those callers to return `-EINVAL`.
   A mutex waiter that times out/cancels can leave the waiter bit set until
   the next unlock (a harmless extra wakeup).
-- Channels allocate one heap message per send, require capacity >= 1, and
-  have no unbuffered rendezvous. The bounded ring is lock-free MPMC (Vyukov
-  bounded queue) on both x86-64 and AArch64: message preparation/copy is
+- Channels allocate one heap message per send. Capacity >= 1 uses the
+  bounded lock-free MPMC ring; capacity 0 is an unbuffered rendezvous
+  handoff layered on the same single-slot ring (send stays active until
+  consume or retracts atomically on timeout/cancel/close). On both x86-64
+  and AArch64 the ring is lock-free MPMC (Vyukov bounded queue): message preparation/copy is
   outside the claim window, per-channel spinlocks are gone from the
   send/recv data path, and the multi-threaded 4-producer/4-consumer
   contention stress in `tests/runtime/bench_librt.c` checks exact FIFO
@@ -1333,8 +1345,8 @@ supply the TSan runtime.
   sparse/dynamic handle tables if workloads need more than 65536 live handles
   per subsystem (the fixed 65536-slot tables are already extended from 4096
   compatibly in v5).
-- Unbuffered rendezvous channels and language-level channel element typing
-  integration.
+- Language-level channel element typing integration (unbuffered rendezvous
+  capacity-0 channels are implemented on both architectures).
 - Startup/entry glue (`_start` stack/args/env, global init/fini ordering,
   cleanup/flush, `main` call) and dynamic-profile (libc-linked) librt variant.
 - Allocator refinement: per-thread arenas/caches and lock sharding, chunk

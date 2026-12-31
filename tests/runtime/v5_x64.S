@@ -33,6 +33,8 @@
     .ascii "worksteal-ok\n"
 .Lstr_bounded_ok:
     .ascii "bounded-ok\n"
+.Lstr_rendezvous_ok:
+    .ascii "rendezvous-ok\n"
 
 .section .text
 .globl _start
@@ -55,6 +57,8 @@ _start:
     je .Lmode_worksteal
     cmpl $0x62, %eax           /* 'b' bounded/blocked/timer/cancel */
     je .Lmode_bounded
+    cmpl $0x72, %eax           /* 'r' unbuffered rendezvous channels */
+    je .Lmode_rendezvous
     jmp .Lusage
 
 .Lsuccess:
@@ -1589,8 +1593,141 @@ timer_block_cb:
     popq %rbx
     jmp .Lsuccess
 
+/* Rendezvous channel test helpers. */
+rv_recv_task:
+    pushq %rbx
+    movq rv_chan(%rip), %rdi
+    leaq rv_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_recv
+    movq %rax, rv_recv_res(%rip)
+    movq $1, rv_got(%rip)
+    popq %rbx
+    ret
+rv_close_task:
+    movl $20000000, %edi
+    call lang_rt_sleep_ns
+    movq rv_chan(%rip), %rdi
+    call lang_rt_chan_close
+    ret
+rv_try_recv_task:
+    movq rv_chan(%rip), %rdi
+    leaq rv_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_try_recv
+    movq %rax, rv_recv_res(%rip)
+    movq $1, rv_got(%rip)
+    ret
+
+.Lmode_rendezvous:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    /* capacity 0 succeeds and reports elem_size 8 for typed channel */
+    xorl %edi, %edi
+    movl $8, %esi
+    call lang_rt_chan_create_typed
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, rv_chan(%rip)
+    movq %rax, %rdi
+    call lang_rt_chan_elem_size
+    cmpq $8, %rax
+    jne .Lfail
+    movq rv_chan(%rip), %rdi
+    leaq rv_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_try_recv
+    cmpq $-11, %rax
+    jne .Lfail
+    movq $123, rv_val(%rip)
+    movq rv_chan(%rip), %rdi
+    leaq rv_val(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_try_send
+    cmpq $-11, %rax
+    jne .Lfail
+    /* Handoff: task receives, main send returns only after consume. */
+    movq $0, rv_got(%rip)
+    movq $0, rv_recv_res(%rip)
+    leaq rv_recv_task(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq $456, rv_val(%rip)
+    movq rv_chan(%rip), %rdi
+    leaq rv_val(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_send
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $1, rv_got(%rip)
+    jne .Lfail
+    cmpq $0, rv_recv_res(%rip)
+    jne .Lfail
+    cmpq $456, rv_out(%rip)
+    jne .Lfail
+    /* Timed send with no receiver times out and retracts cleanly. */
+    movq rv_chan(%rip), %rdi
+    leaq rv_val(%rip), %rsi
+    movl $8, %edx
+    movl $2000000, %ecx
+    call lang_rt_chan_send_timeout
+    cmpq $-110, %rax
+    jne .Lfail
+    movq rv_chan(%rip), %rdi
+    leaq rv_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_try_recv
+    cmpq $-11, %rax
+    jne .Lfail
+    /* Close wakes a blocked rendezvous sender with -EPIPE. */
+    movq $0, rv_val(%rip)
+    leaq rv_close_task(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq rv_chan(%rip), %rdi
+    leaq rv_val(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_chan_send
+    cmpq $-32, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
+    movq rv_chan(%rip), %rdi
+    call lang_rt_chan_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    leaq .Lstr_rendezvous_ok(%rip), %rdi
+    movl $14, %esi
+    call lang_rt_print_str
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    jmp .Lsuccess
+
 .section .bss
 .align 8
+rv_chan:           .zero 8
+rv_val:            .zero 8
+rv_out:            .zero 8
+rv_got:            .zero 8
+rv_recv_res:       .zero 8
 steal_counter:     .zero 8
 steal_handles:     .zero 64 * 8
 gate_ready:        .zero 8
