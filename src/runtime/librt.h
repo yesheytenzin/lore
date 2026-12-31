@@ -5,7 +5,7 @@
  * port.  Freestanding implementations: src/runtime/librt_x64.S (x86-64,
  * System V AMD64) and src/runtime/librt_arm64.S (AArch64 Linux, AAPCS64).
  * Both use only raw Linux syscalls and have no libc/CRT or C++ runtime
- * dependency, and both export the same 145 lang_rt_* symbols.  ABI v6 is
+ * dependency, and both export the same 147 lang_rt_* symbols.  ABI v6 is
  * a backward-compatible extension of v5: it adds explicit heap/string
  * reclamation support (lang_rt_str_free) and allocator statistics
  * (lang_rt_heap_stats) without changing any v1-v5 signature or layout.
@@ -352,6 +352,11 @@ uint64_t lang_rt_str_len(LangStr s);
  * (exit 1). The returned data pointer is caller-owned (lang_rt_free or
  * lang_rt_str_free). */
 LangStr lang_rt_str_concat(LangStr a, LangStr b);
+
+/* Byte-wise equality (1 equal, 0 not) and lexicographic unsigned-byte
+ * ordering (-1/0/1, length tie-break), matching the inline backend helpers. */
+int64_t lang_rt_str_eq(LangStr a, LangStr b);
+int64_t lang_rt_str_cmp(LangStr a, LangStr b);
 
 /* Explicitly reclaim a heap-owned string buffer (ABI v6).  Validates that
  * s.data is the exact start of a live heap allocation (e.g. returned by

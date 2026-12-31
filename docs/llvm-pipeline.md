@@ -45,13 +45,12 @@ ABI v6, declared in `src/runtime/librt.h` and `src/runtime/librt_llvm.ll`).
 
 - shared ABI helpers (`lang_rt_trap`, `lang_rt_fatal`, `lang_rt_assert`,
   `lang_rt_bounds`, checked arithmetic, `lang_rt_str_len`,
-  `lang_rt_str_concat`, and all `lang_rt_print_*`/`lang_rt_eprint_*` helpers)
-  are emitted as LLVM `declare` directives only;
-- LLVM-only helpers (string equality/ordering byte loops and the contract
-  check helper `__lang_llvm_contract_check`) are emitted with private
-  `internal` linkage under the `__lang_llvm_*` prefix (`__lang_llvm_str_eq`,
-  `__lang_llvm_str_cmp`), so they cannot collide with the shared runtime
-  symbol namespace;
+  `lang_rt_str_concat`, `lang_rt_str_eq`, `lang_rt_str_cmp`, and all
+  `lang_rt_print_*`/`lang_rt_eprint_*` helpers) are emitted as LLVM
+  `declare` directives only;
+- the LLVM-only contract check helper `__lang_llvm_contract_check` is emitted
+  with private `internal` linkage under the `__lang_llvm_*` prefix, so it
+  cannot collide with the shared runtime symbol namespace;
 - the emitted IR has no libc helper definitions of its own; traps, printing,
   string allocation, and checked arithmetic have the same messages, exit codes
   (`R0001`/`R0002`/`R0003`/`R0004` exit `101`, fatal/assert exit `1`), and ABI semantics

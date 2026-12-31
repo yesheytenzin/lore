@@ -9,6 +9,14 @@ scaffold version and date.
 
 ### Added
 
+- Shared string comparison ABI: added `lang_rt_str_eq` and `lang_rt_str_cmp`
+  (147-symbol ABI v6 surface) to `librt_x64.S`/`librt_arm64.S`, declared in
+  `librt.h`/`librt_llvm.ll`; direct/fast/ARM64 `--runtime=shared` build no
+  longer embeds inline comparison loops and LLVM string equality/ordering
+  calls the shared helpers directly (private `__lang_llvm_str_*` loops
+  removed). Adapter shims convert inline descriptor strings to by-value
+  `LangStr`. Runtime self-tests, shared-runtime/LLVM emitter tests and docs
+  updated.
 - ARM64 AAPCS64 floating-point calling convention: `f64` parameters are
   passed in `v0..v7` (`d0..d7`) and return in `d0`, with an independent
   integer bank (`x0..x7`) and ordered stack spills when either bank is

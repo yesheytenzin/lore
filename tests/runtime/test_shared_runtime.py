@@ -5,12 +5,12 @@ Covers the direct x86-64, fast x86-64 and direct AArch64 backends:
 
   * default inline output is unchanged (`--runtime=inline` byte-identical);
   * shared mode links the ABI v6 `librt_x64.S` / `librt_arm64.S` runtime
-    surface (all 145 `lang_rt_*` symbols) plus the fixed-name adapter object
+    surface (all 147 `lang_rt_*` symbols) plus the fixed-name adapter object
     and runs programs using print/alloc/string helpers identically to inline;
   * object emission (`*_emit_object_runtime(..., shared=1)`) references
     `lang_rt_*` directly for print/alloc/assert/bounds/traps/checked
     arithmetic/str_len and defines no duplicate inline strong helpers (only
-    the local memory-only `__lang_rt_str_eq/cmp` code and AArch64
+    the adapter string-equality/ordering shims and AArch64
     `__lang_rt_init` remain, with `__lang_rt_str_concat` supplied by the
     ABI-specific adapter object);
   * final shared executables contain no inline print/alloc wrapper

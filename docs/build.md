@@ -35,13 +35,12 @@ FFI ABI target and benchmark competitor.
   arithmetic/bounds instruction templates where caching is involved but
   routes traps/assert/print/alloc/str_len through the shared ABI). It links
   `src/runtime/librt_x64.S` or `src/runtime/librt_arm64.S` plus a fixed-name
-  adapter object whose only shim is `__lang_rt_str_concat` (the inline
-  descriptor-pointer string convention differs from the shared by-value
-  `LangStr` ABI); all 145 `lang_rt_*` symbols are exposed, including
-  concurrency, allocation, trap, print, string and checked-arithmetic entry
-  points. Local memory-only `__lang_rt_str_eq`/`__lang_rt_str_cmp` loops stay
-  inline because the shared ABI has no equivalent symbols (and ARM64 keeps
-  `__lang_rt_init` for BSS string descriptors). The runtime and adapter are
+  adapter object converting the inline descriptor-pointer string convention
+  to the shared by-value `LangStr` ABI (`__lang_rt_str_concat`,
+  `__lang_rt_str_eq`, `__lang_rt_str_cmp`); all 147 `lang_rt_*` symbols are
+  exposed, including concurrency, allocation, trap, print, string equality/
+  ordering and checked-arithmetic entry points. On ARM64 the adapter also
+  keeps `__lang_rt_init` for BSS string descriptors. The runtime and adapter are
   assembled with deterministic fixed names: GNU `as`/`aarch64-linux-gnu-as`,
   `clang`'s integrated assembler, or a gcc/clang driver (first working tool
   wins; `LANG_RUNTIME_AS` overrides and must be executable). Both x86-64 and
@@ -513,8 +512,9 @@ SSE2-compatible scalar arithmetic, traps/asserts). It does not define runtime
 helpers: the single shared runtime ABI v6 (`src/runtime/librt_x64.S`, with
 headers `src/runtime/librt.h` and `src/runtime/librt_llvm.ll`) owns every strong
 `lang_rt_*` symbol. Emitted IR declares the shared `lang_rt_*` helpers, and
-LLVM-only helpers use private `internal` linkage under `__lang_llvm_*`
-(`__lang_llvm_str_eq`, `__lang_llvm_str_cmp`), so linking generated IR with
+string equality/ordering calls the shared `lang_rt_str_eq`/`lang_rt_str_cmp`
+symbols, and the remaining internal helper (`__lang_llvm_contract_check`) uses
+private `internal` linkage under `__lang_llvm_*`, so linking generated IR with
 `librt_x64.S` cannot create duplicate definitions or contradictory trap/print
 semantics.
 
@@ -564,7 +564,7 @@ to a fixed-name object.
   executable; the direct/fast/ARM64 backends default to inline syscall
   helpers and can opt into the shared runtime with `--runtime=shared`.
 - `src/runtime/librt_arm64.S` is the AArch64 Linux implementation of the
-  same ABI v6 surface (all 145 symbols, no undefined symbols): freestanding
+  same ABI v6 surface (all 147 symbols, no undefined symbols): freestanding
   GNU-as-compatible AArch64 assembly using raw Linux syscalls, `tpidr_el0`
   thread-local TCBs, LL/SC spinlocks/atomics, the AArch64 raw `clone`
   argument order, and AAPCS64 calling convention. It mirrors the x86-64
@@ -760,20 +760,19 @@ lowers functions reachable from `main`.
   build work directory so temp object names do not leak into symbol tables.
 - `src/runtime/librt` ABI v6 is linked into every LLVM backend executable
   and tested standalone by `tests/runtime/`. `librt_x64.S` targets x86-64
-  Linux and `librt_arm64.S` implements the same 145-symbol surface for
+  Linux and `librt_arm64.S` implements the same 147-symbol surface for
   AArch64 Linux. The direct, ARM64 and fast backends keep self-contained
   inline syscall helpers as the default so standalone ELF output needs no
   external runtime object; `lang build --runtime=shared` (or
   `--link-runtime`) opts into linking the shared runtime instead. In shared
   mode print/alloc/assert/bounds/trap/checked-arithmetic/`str_len` calls are
-  rewritten to the shared `lang_rt_*` ABI directly, and all 145 ABI v6
+  rewritten to the shared `lang_rt_*` ABI directly, and all 147 ABI v6
   symbols (including concurrency/tasks/threads, trap, string and
   checked-arithmetic entry points) are resolved in the final executable. The
-  fixed-name adapter object only provides the ABI-specific
-  `__lang_rt_str_concat` shim; memory-only string equality/ordering loops
-  (`__lang_rt_str_eq`/`__lang_rt_str_cmp`) stay inline because the shared
-  ABI has no matching symbols (ARM64 also keeps `__lang_rt_init` to populate
-  BSS descriptors). Both x86-64 and AArch64 shared builds assemble with GNU
+  fixed-name adapter object provides ABI-specific descriptor-to-`LangStr`
+  shims for `__lang_rt_str_concat`, `__lang_rt_str_eq` and
+  `__lang_rt_str_cmp` (ARM64 also keeps `__lang_rt_init` to populate BSS
+  descriptors). Both x86-64 and AArch64 shared builds assemble with GNU
   `as`/`aarch64-linux-gnu-as` or `clang` (fallback on failure) and link with
   the built-in ELF linker (the AArch64 static executable linker for AArch64),
   requiring no external `ld`/`ld.lld`. `tests/runtime/test_shared_runtime.py`

@@ -612,7 +612,7 @@ def check_shared_runtime_link(ll: Path, tmp: Path, name: str) -> None:
             )
     text = ll.read_text()
     for needle in ("@lang_rt_print_str", "@lang_rt_assert", "@lang_rt_bounds",
-                   "@__lang_llvm_str_eq", "@__lang_llvm_str_cmp"):
+                   "@lang_rt_str_eq", "@lang_rt_str_cmp"):
         if needle not in text:
             raise AssertionError(f"{name}: missing {needle!r} in emitted IR")
 
@@ -730,10 +730,9 @@ def main() -> int:
                 raise AssertionError(
                     f"emitted IR defines shared runtime symbol: {stripped}"
                 )
-        if "define internal i1 @__lang_llvm_str_eq" not in text:
-            raise AssertionError("private __lang_llvm_str_eq helper missing")
-        if "define internal i32 @__lang_llvm_str_cmp" not in text:
-            raise AssertionError("private __lang_llvm_str_cmp helper missing")
+        for needle in ("@lang_rt_str_eq", "@lang_rt_str_cmp"):
+            if needle not in text:
+                raise AssertionError(f"shared runtime string helper missing: {needle}")
         checks += 1
 
         # Symbol-level checks: no duplicate strong lang_rt_* definitions when

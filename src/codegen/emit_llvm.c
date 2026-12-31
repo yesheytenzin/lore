@@ -637,6 +637,8 @@ static void emit_runtime(FILE *out) {
       "\n"
       "declare i64 @lang_rt_str_len(%lang.str)\n"
       "declare %lang.str @lang_rt_str_concat(%lang.str, %lang.str)\n"
+      "declare i64 @lang_rt_str_eq(%lang.str, %lang.str)\n"
+      "declare i64 @lang_rt_str_cmp(%lang.str, %lang.str)\n"
       "\n"
       "declare void @lang_rt_print_str(%lang.str)\n"
       "declare void @lang_rt_print_i32(i32)\n"
@@ -650,79 +652,9 @@ static void emit_runtime(FILE *out) {
       "\n",
       out);
 
-  /* LLVM-only helpers.  Byte comparison is open-coded so generated IR needs
-   * no libc symbol of its own beyond the shared runtime. */
+  /* Private LLVM-only contract helper (string comparison calls the shared
+   * runtime lang_rt_str_eq/cmp ABI). */
   fputs(
-      "define internal i1 @__lang_llvm_str_eq(%lang.str %a, %lang.str %b) {\n"
-      "entry:\n"
-      "  %ad = extractvalue %lang.str %a, 0\n"
-      "  %al = extractvalue %lang.str %a, 1\n"
-      "  %bd = extractvalue %lang.str %b, 0\n"
-      "  %bl = extractvalue %lang.str %b, 1\n"
-      "  %ne = icmp ne i64 %al, %bl\n"
-      "  br i1 %ne, label %false, label %loop\n"
-      "loop:\n"
-      "  %i = phi i64 [ 0, %entry ], [ %next, %cont ]\n"
-      "  %done = icmp uge i64 %i, %al\n"
-      "  br i1 %done, label %true, label %cmp\n"
-      "cmp:\n"
-      "  %ap = getelementptr i8, ptr %ad, i64 %i\n"
-      "  %bp = getelementptr i8, ptr %bd, i64 %i\n"
-      "  %ab = load i8, ptr %ap\n"
-      "  %bb = load i8, ptr %bp\n"
-      "  %diff = icmp ne i8 %ab, %bb\n"
-      "  br i1 %diff, label %false, label %cont\n"
-      "cont:\n"
-      "  %next = add i64 %i, 1\n"
-      "  br label %loop\n"
-      "false:\n"
-      "  ret i1 false\n"
-      "true:\n"
-      "  ret i1 true\n"
-      "}\n"
-      "\n"
-      "define internal i32 @__lang_llvm_str_cmp(%lang.str %a, "
-      "%lang.str %b) {\n"
-      "entry:\n"
-      "  %ad = extractvalue %lang.str %a, 0\n"
-      "  %al = extractvalue %lang.str %a, 1\n"
-      "  %bd = extractvalue %lang.str %b, 0\n"
-      "  %bl = extractvalue %lang.str %b, 1\n"
-      "  %lt = icmp ult i64 %al, %bl\n"
-      "  %n = select i1 %lt, i64 %al, i64 %bl\n"
-      "  br label %loop\n"
-      "loop:\n"
-      "  %i = phi i64 [ 0, %entry ], [ %next, %cont ]\n"
-      "  %done = icmp uge i64 %i, %n\n"
-      "  br i1 %done, label %lencheck, label %cmp\n"
-      "cmp:\n"
-      "  %ap = getelementptr i8, ptr %ad, i64 %i\n"
-      "  %bp = getelementptr i8, ptr %bd, i64 %i\n"
-      "  %ab = load i8, ptr %ap\n"
-      "  %bb = load i8, ptr %bp\n"
-      "  %same = icmp eq i8 %ab, %bb\n"
-      "  br i1 %same, label %cont, label %diff\n"
-      "diff:\n"
-      "  %abz = zext i8 %ab to i32\n"
-      "  %bbz = zext i8 %bb to i32\n"
-      "  %res = sub i32 %abz, %bbz\n"
-      "  ret i32 %res\n"
-      "cont:\n"
-      "  %next = add i64 %i, 1\n"
-      "  br label %loop\n"
-      "lencheck:\n"
-      "  %eqlen = icmp eq i64 %al, %bl\n"
-      "  br i1 %eqlen, label %ret_zero, label %len_lt\n"
-      "len_lt:\n"
-      "  br i1 %lt, label %ret_neg, label %ret_pos\n"
-      "ret_neg:\n"
-      "  ret i32 -1\n"
-      "ret_pos:\n"
-      "  ret i32 1\n"
-      "ret_zero:\n"
-      "  ret i32 0\n"
-      "}\n"
-      "\n"
       "; Contract check helper (internal): traps R0004 on false.\n"
       "@.contract_code = private unnamed_addr constant [6 x i8] "
       "c\"R0004\\00\"\n"
@@ -2131,12 +2063,15 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         LangIrTypeKind k = m->types[in->type].kind;
         if (k == LIR_T_STR) {
           if (in->op == LIR_EQ || in->op == LIR_NE) {
+            char eq64[32];
             char eq[32];
-            new_temp(&E, eq, sizeof(eq));
+            new_temp(&E, eq64, sizeof(eq64));
             fprintf(out,
-                    "  %s = call i1 @__lang_llvm_str_eq(%%lang.str %s, "
+                    "  %s = call i64 @lang_rt_str_eq(%%lang.str %s, "
                     "%%lang.str %s)\n",
-                    eq, lhs, rhs);
+                    eq64, lhs, rhs);
+            new_temp(&E, eq, sizeof(eq));
+            fprintf(out, "  %s = icmp ne i64 %s, 0\n", eq, eq64);
             if (in->op == LIR_EQ) {
               fprintf(out, "  %s = xor i1 %s, false\n", r, eq);
             } else {
@@ -2146,14 +2081,14 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
             char cmp[32];
             new_temp(&E, cmp, sizeof(cmp));
             fprintf(out,
-                    "  %s = call i32 @__lang_llvm_str_cmp(%%lang.str %s, "
+                    "  %s = call i64 @lang_rt_str_cmp(%%lang.str %s, "
                     "%%lang.str %s)\n",
                     cmp, lhs, rhs);
             const char *pred = in->op == LIR_LT   ? "slt"
                                : in->op == LIR_LE ? "sle"
                                : in->op == LIR_GT ? "sgt"
                                                   : "sge";
-            fprintf(out, "  %s = icmp %s i32 %s, 0\n", r, pred, cmp);
+            fprintf(out, "  %s = icmp %s i64 %s, 0\n", r, pred, cmp);
           }
         } else if (k == LIR_T_F64) {
           const char *pred = "oeq";

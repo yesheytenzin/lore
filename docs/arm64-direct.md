@@ -458,10 +458,11 @@ The Python test:
   adapter object (`src/runtime/librt_arm64.S` and the string-concat shim
   assembled with `aarch64-linux-gnu-as`/`clang`) and links them with the
   object through the built-in AArch64 static ELF linker, so no external
-  `aarch64-linux-gnu-ld`/`ld.lld` is needed; it exposes all 145 `lang_rt_*`
+  `aarch64-linux-gnu-ld`/`ld.lld` is needed; it exposes all 147 `lang_rt_*`
   symbols and prints, alloc, assert, bounds, trap, checked-arithmetic and
   `str_len` call sites target `lang_rt_*` directly, while `__lang_rt_init`
-  and the memory-only `__lang_rt_str_eq/cmp` helpers stay inline. AArch64
+  stays inline and string equality/ordering route through AArch64 adapter
+  wrappers to `lang_rt_str_eq/cmp`. AArch64
   adapter wrappers mirror the x86-64 concurrency/Box shims
   (`__lang_chan_*`, `__lang_box_*`, `__lang_atomic_new_i64`), `fn.addr`
   lowers through `adrp`/`:lo12:` symbol addressing, and `_start`/trap paths

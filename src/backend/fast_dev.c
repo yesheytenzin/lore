@@ -7607,10 +7607,12 @@ static void emit_runtime_helpers(Fd *fd) {
     emit_rt_print_bool(fd);
     emit_rt_str_concat(fd);
   }
-  /* Memory-only string comparison helpers have no shared ABI counterpart
-   * and stay inline in both modes. */
-  emit_rt_str_eq(fd);
-  emit_rt_str_cmp(fd);
+  /* Shared mode routes string equality/ordering through the runtime ABI via
+   * adapter wrappers; inline mode keeps the self-contained loops. */
+  if (!fd->shared_runtime) {
+    emit_rt_str_eq(fd);
+    emit_rt_str_cmp(fd);
+  }
 }
 
 static void emit_trap_block(Fd *fd, size_t label, size_t msg_off, size_t len,

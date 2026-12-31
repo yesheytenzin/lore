@@ -1926,6 +1926,66 @@ lang_rt_str_len:
     ret
 .size lang_rt_str_len, .-lang_rt_str_len
 
+/* int64_t lang_rt_str_eq(LangStr a, LangStr b)
+ * Args: rdi=a.data, rsi=a.len, rdx=b.data, rcx=b.len; result 1/0. */
+.globl lang_rt_str_eq
+.type lang_rt_str_eq, @function
+lang_rt_str_eq:
+    cmpq %rsi, %rcx
+    jne .Lstr_eq_false
+    testq %rsi, %rsi
+    jz .Lstr_eq_true
+    xorl %r8d, %r8d
+.Lstr_eq_loop:
+    movzbl (%rdi,%r8), %eax
+    cmpb (%rdx,%r8), %al
+    jne .Lstr_eq_false
+    incq %r8
+    cmpq %rsi, %r8
+    jb .Lstr_eq_loop
+.Lstr_eq_true:
+    movl $1, %eax
+    ret
+.Lstr_eq_false:
+    xorl %eax, %eax
+    ret
+.size lang_rt_str_eq, .-lang_rt_str_eq
+
+/* int64_t lang_rt_str_cmp(LangStr a, LangStr b)
+ * Lexicographic unsigned-byte comparison, then length; returns -1/0/1. */
+.globl lang_rt_str_cmp
+.type lang_rt_str_cmp, @function
+lang_rt_str_cmp:
+    movq %rsi, %r8
+    cmpq %rcx, %r8
+    jbe .Lstr_cmp_min
+    movq %rcx, %r8
+.Lstr_cmp_min:
+    xorq %r9, %r9
+.Lstr_cmp_loop:
+    cmpq %r8, %r9
+    jae .Lstr_cmp_tail
+    movzbl (%rdi,%r9), %eax
+    movzbl (%rdx,%r9), %r10d
+    cmpl %r10d, %eax
+    jb .Lstr_cmp_less
+    ja .Lstr_cmp_greater
+    incq %r9
+    jmp .Lstr_cmp_loop
+.Lstr_cmp_tail:
+    cmpq %rcx, %rsi
+    jb .Lstr_cmp_less
+    ja .Lstr_cmp_greater
+    xorl %eax, %eax
+    ret
+.Lstr_cmp_less:
+    movq $-1, %rax
+    ret
+.Lstr_cmp_greater:
+    movl $1, %eax
+    ret
+.size lang_rt_str_cmp, .-lang_rt_str_cmp
+
 /* LangStr lang_rt_str_concat(LangStr a, LangStr b) */
 .globl lang_rt_str_concat
 .type lang_rt_str_concat, @function

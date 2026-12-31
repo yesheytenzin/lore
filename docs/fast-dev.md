@@ -344,7 +344,9 @@ Runtime helpers are themselves emitted from the same templates:
   treating an error code as an allocated pointer;
 - `__lang_rt_print_u64/i64/u32/i32/bool`: decimal formatting using a stack
   buffer and raw `write` (syscall 1);
-- `__lang_rt_str_eq/cmp/concat`: byte-wise comparison and concatenation via
+- `__lang_rt_str_eq/cmp/concat`: byte-wise comparison and concatenation (in
+  shared-runtime mode string equality/ordering call the ABI
+  `lang_rt_str_eq/cmp` through adapter wrappers) via
   `rep movsb`;
 - trap blocks for `R0001`/`R0002`/`R0003`/`R0004` (exit 101),
   cast-out-of-range (`R0002`, exit 101), out-of-memory (exit 1) and assertion

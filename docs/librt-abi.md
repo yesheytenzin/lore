@@ -6,7 +6,7 @@ There are two freestanding, raw-syscall assembly implementations of that
 surface: `src/runtime/librt_x64.S` (x86-64, used by the direct x86-64 and
 LLVM backends) and `src/runtime/librt_arm64.S` (AArch64 Linux). Both are
 GNU-as-compatible assembly with no libc, no CRT, no C compiler or C codegen
-path, and both export the same 145 symbols with no undefined symbols.
+path, and both export the same 147 symbols with no undefined symbols.
 
 ABI v6 is a backward-compatible extension of v5: all 143 v5 symbols keep
 their signatures and behavior, and two reclamation entry points are added:
@@ -57,7 +57,7 @@ thread-aware.
 ## ARM64 implementation status
 
 `src/runtime/librt_arm64.S` implements the complete ABI v6 surface for
-AArch64 Linux with full symbol parity (145/145 exported symbols, verified by
+AArch64 Linux with full symbol parity (147/147 exported symbols, verified by
 `tests/runtime/test_librt_arm64.py` against `librt.h`):
 
 | Group | Symbols | Status |
@@ -251,7 +251,7 @@ zero-extended `i1` from LLVM); only bit 0 is inspected.
 | `+64` | `chunk_count` | heap chunks mmap'd since process start |
 | `+72` | `reserved` | always zero |
 
-## Exported symbols (145)
+## Exported symbols (147)
 
 ### Identity / process control
 `lang_rt_abi_version`, `lang_rt_exit` (raw `exit_group(2)` syscall,
@@ -928,7 +928,7 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    object statically with `librt.o` via `ld`;
 2. checks the linked binaries are `ET_EXEC` x86-64 with no `PT_INTERP` /
    `PT_DYNAMIC`;
-3. checks `librt.o` exports exactly the 145 functions declared in `librt.h`
+3. checks `librt.o` exports exactly the 147 functions declared in `librt.h`
    and has zero undefined symbols;
 4. checks header/assembly/runtime ABI version agreement (v5), deterministic
    ABI v5 constants/declarations (`LANG_RT_TASK_*`, `LangRtTaskStats`
@@ -1038,7 +1038,7 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    `librt_x64.S`, compiles `tests/runtime/bench_librt.c` against it, executes
    the fixed-iteration allocator/channel benchmark twice, asserts
    byte-identical stdout/checksum, and emits an optional JSON receipt with
-   source digests, the 145-symbol export list, deterministic bench output,
+   source digests, the 147-symbol export list, deterministic bench output,
    non-gating elapsed timings, and the x64/ARM64-QEMU/TSan suite summaries.
 
 The concurrency/stress/timed modes compile and run as freestanding static ELF
@@ -1055,10 +1055,10 @@ QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
    as available; reports the tools used;
 2. checks the `librt.h` ABI version and the `.equ LANG_RT_ABI_VERSION` in
    `librt_arm64.S` agree (v5), and that the header declares exactly the
-   expected 145-symbol ABI surface;
+   expected 147-symbol ABI surface;
 3. assembles `librt_arm64.S` and `tests/runtime/selftest_arm64.S` and uses
    `nm` plus `readelf` (llvm-nm/llvm-readelf or GNU cross tools) to verify
-   the object is `EM_AARCH64` `ET_REL`, exports exactly the 145 expected
+   the object is `EM_AARCH64` `ET_REL`, exports exactly the 147 expected
    `lang_rt_*` functions with no undefined symbols, and that the linked
    static executable is `EM_AARCH64` `ET_EXEC` with no `PT_INTERP` /
    `PT_DYNAMIC`;
@@ -1206,13 +1206,13 @@ supply the TSan runtime.
   and the full x86-64 race/guard harness is not duplicated on ARM64. The direct x86-64, fast and
   ARM64 backends keep their self-contained inline helpers by default and opt
   into the shared runtime with `--runtime=shared`/`--link-runtime`, which
-  exposes the full 145-symbol ABI v6 surface (concurrency, allocator, trap,
+  exposes the full 147-symbol ABI v6 surface (concurrency, allocator, trap,
   print, string and checked-arithmetic entry points) via
-  `librt_x64.S`/`librt_arm64.S` plus a fixed-name adapter object whose only
-  shim is `__lang_rt_str_concat` (print/alloc/assert/bounds/trap/checked
-  arithmetic/`str_len` call sites use `lang_rt_*` directly; the inline
-  descriptor-pointer string ABI does not match the shared by-value `LangStr`
-  ABI, and the shared ABI has no string equality/ordering symbols). Both
+  `librt_x64.S`/`librt_arm64.S` plus a fixed-name adapter object whose
+  descriptor-to-`LangStr` shims cover `__lang_rt_str_concat`,
+  `__lang_rt_str_eq` and `__lang_rt_str_cmp` (print/alloc/assert/bounds/trap/
+  checked arithmetic/`str_len`/`lang_rt_str_eq|cmp` call sites use `lang_rt_*`
+  directly). Both
   targets are linked by the built-in ELF linker (AArch64 through the built-in
   static executable path, so no external `ld`/`ld.lld` is required).
   `tests/runtime/test_shared_runtime.py` covers object symbol references,
@@ -1252,12 +1252,11 @@ supply the TSan runtime.
   emission of `lang_rt_str_free`/`lang_rt_free` for temporary strings and
   boxes (the v6 API/hook and stress tests are in place, but codegen does
   not yet auto-release temporaries).
-- Broader string/buffer helpers (eq/cmp/index/slices/formatted output) and
+- Broader string/buffer helpers (indexing/slices/formatted output) and
   stdlib formatting primitives.
 - Codegen integration: emit `LangRtFrame` descriptors, push/pop calls and
   runtime header hash in cache keys/object metadata; verify direct-vs-LLVM
-  parity; add shared string equality/ordering and `str_len`/descriptor
-  helpers to the ABI so the remaining inline `__lang_rt_str_eq/cmp` loops
-  and the `__lang_rt_str_concat` adapter shim can be retired (direct/fast/
-  ARM64 `--runtime=shared` now call the existing `lang_rt_*` print/alloc/
-  assert/bounds/trap/checked-arithmetic/`str_len` entries directly).
+  parity; retire the inline AST-descriptor ABI shims (`__lang_rt_str_concat`,
+  `__lang_rt_str_eq/cmp`) in favour of direct by-value `LangStr` calls
+  (shared string equality/ordering and `str_len` are now in the ABI and used
+  by all backends).

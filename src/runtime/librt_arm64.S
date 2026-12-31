@@ -1869,6 +1869,59 @@ DEFUN lang_rt_str_len
     ret
 ENDF lang_rt_str_len
 
+/* int64_t lang_rt_str_eq(LangStr a, LangStr b)
+ * x0/x1 = a.data/a.len, x2/x3 = b.data/b.len; result 1/0. */
+DEFUN lang_rt_str_eq
+    cmp x1, x3
+    b.ne .Lrt_str_eq_false
+    cbz x1, .Lrt_str_eq_true
+    mov x4, #0
+.Lrt_str_eq_loop:
+    ldrb w5, [x0, x4]
+    ldrb w6, [x2, x4]
+    cmp w5, w6
+    b.ne .Lrt_str_eq_false
+    add x4, x4, #1
+    cmp x4, x1
+    b.lo .Lrt_str_eq_loop
+.Lrt_str_eq_true:
+    mov x0, #1
+    ret
+.Lrt_str_eq_false:
+    mov x0, #0
+    ret
+ENDF lang_rt_str_eq
+
+/* int64_t lang_rt_str_cmp(LangStr a, LangStr b)
+ * Lexicographic unsigned-byte comparison, then length; returns -1/0/1. */
+DEFUN lang_rt_str_cmp
+    cmp x1, x3
+    csel x4, x1, x3, ls
+    mov x5, #0
+.Lrt_str_cmp_loop:
+    cmp x5, x4
+    b.hs .Lrt_str_cmp_tail
+    ldrb w6, [x0, x5]
+    ldrb w7, [x2, x5]
+    cmp w6, w7
+    b.lo .Lrt_str_cmp_less
+    b.hi .Lrt_str_cmp_greater
+    add x5, x5, #1
+    b .Lrt_str_cmp_loop
+.Lrt_str_cmp_tail:
+    cmp x1, x3
+    b.lo .Lrt_str_cmp_less
+    b.hi .Lrt_str_cmp_greater
+    mov x0, #0
+    ret
+.Lrt_str_cmp_less:
+    mov x0, #-1
+    ret
+.Lrt_str_cmp_greater:
+    mov x0, #1
+    ret
+ENDF lang_rt_str_cmp
+
 /* LangStr lang_rt_str_concat(LangStr a, LangStr b)
  * x0/x1 = a.data/a.len, x2/x3 = b.data/b.len; returns x0/x1. */
 DEFUN lang_rt_str_concat

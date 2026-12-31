@@ -85,6 +85,8 @@ declare i64 @lang_rt_mod_u64(i64, i64)
 ; Strings
 declare i64 @lang_rt_str_len(%LangStr)
 declare %LangStr @lang_rt_str_concat(%LangStr, %LangStr)
+declare i64 @lang_rt_str_eq(%LangStr, %LangStr)
+declare i64 @lang_rt_str_cmp(%LangStr, %LangStr)
 declare i64 @lang_rt_str_free(%LangStr)
 
 ; Frame / backtrace hook
