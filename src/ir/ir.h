@@ -318,6 +318,12 @@ unsigned lang_ir_enum_payload_shift(const LangIrModule *mod, uint32_t type,
  * out of range. */
 int lang_ir_layout_field_offset(const LangIrModule *mod, uint32_t struct_type,
                                 uint32_t field, uint64_t *out_offset);
+/* Extended compact field metadata: byte offset plus the field type's natural
+ * size/alignment (for native byte-addressable consumers). Returns 0 when the
+ * struct has valid layout metadata and `field` is in range, -1 otherwise. */
+int lang_ir_layout_field_span(const LangIrModule *mod, uint32_t struct_type,
+                              uint32_t field, uint64_t *out_offset,
+                              uint64_t *out_size, uint64_t *out_align);
 int lang_ir_layout_type_meta(const LangIrModule *mod, uint32_t type,
                              uint64_t *out_size, uint64_t *out_align,
                              uint64_t *out_stride);

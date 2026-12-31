@@ -1055,7 +1055,7 @@ static void test_dead_stack_cleanup_and_traps(void) {
     lang_ir_module_free(m);
     return;
   }
-  LangIrInstr seq[28];
+  LangIrInstr seq[44];
   memset(seq, 0, sizeof(seq));
   size_t n = 0u;
 #define PUSH_I32_SEQ(v)                                                        \
@@ -1115,9 +1115,28 @@ static void test_dead_stack_cleanup_and_traps(void) {
   PUSH_I32_SEQ(1);
   SIMPLE_SEQ(LIR_ADD, LIR_T_I32);
   SIMPLE_SEQ(LIR_POP, LANG_IR_NO_INDEX);
+  /* Safe signed constant shifts: positive in-range counts (R0002 proven
+   * absent), both logical-width masking SHL and arithmetic SHR. */
+  PUSH_I32_SEQ(16);
+  PUSH_I32_SEQ(2);
+  SIMPLE_SEQ(LIR_SHR, LIR_T_I32);
+  SIMPLE_SEQ(LIR_POP, LANG_IR_NO_INDEX);
+  PUSH_I32_SEQ(3);
+  PUSH_I32_SEQ(4);
+  SIMPLE_SEQ(LIR_SHL, LIR_T_I32);
+  SIMPLE_SEQ(LIR_POP, LANG_IR_NO_INDEX);
+  /* Unsafe signed shifts: negative count and out-of-range count trap R0002. */
+  PUSH_I32_SEQ(1);
+  PUSH_I32_SEQ(-1);
+  SIMPLE_SEQ(LIR_SHL, LIR_T_I32);
+  SIMPLE_SEQ(LIR_POP, LANG_IR_NO_INDEX);
+  PUSH_I32_SEQ(1);
+  PUSH_I32_SEQ(32);
+  SIMPLE_SEQ(LIR_SHL, LIR_T_I32);
+  SIMPLE_SEQ(LIR_POP, LANG_IR_NO_INDEX);
 #undef PUSH_I32_SEQ
 #undef SIMPLE_SEQ
-  CHECK(n == 28u);
+  CHECK(n == 44u);
   CHECK(insert_instrs(m, (size_t)helper_idx, ret_pos, seq, n) == 0);
 
   LangIrIssueList issues;
@@ -1135,15 +1154,16 @@ static void test_dead_stack_cleanup_and_traps(void) {
     return;
   }
   check_stats_invariants(&st);
-  CHECK(st.instrs_removed >= 16u);
+  CHECK(st.instrs_removed >= 24u);
   int after_idx = find_function_named(m, "helper");
   CHECK(after_idx >= 0);
   if (after_idx >= 0) {
     const LangIrFunction *fn2 = &m->funcs[(size_t)after_idx];
-    /* 16 safe instructions vanish; 12 unsafe/trapping instructions stay. */
-    CHECK(fn2->n_instrs == old_instrs + 12u);
+    /* 24 safe instructions vanish; 20 unsafe/trapping instructions stay. */
+    CHECK(fn2->n_instrs == old_instrs + 20u);
     size_t ndiv = 0u;
     size_t nadd = 0u;
+    size_t nshl = 0u;
     for (size_t i = 0; i < fn2->n_instrs; i++) {
       if (fn2->instrs[i].op == LIR_DIV) {
         ndiv++;
@@ -1151,9 +1171,13 @@ static void test_dead_stack_cleanup_and_traps(void) {
       if (fn2->instrs[i].op == LIR_ADD) {
         nadd++;
       }
+      if (fn2->instrs[i].op == LIR_SHL) {
+        nshl++;
+      }
     }
     CHECK(ndiv == 1u);
     CHECK(nadd == 2u);
+    CHECK(nshl == 2u);
   }
   lang_ir_issues_init(&issues);
   CHECK(lang_ir_verify_module(m, &issues) == 0 && issues.count == 0);

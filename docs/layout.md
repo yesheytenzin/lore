@@ -140,6 +140,10 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
 `LangIrLayoutStats` reports `struct_types_total`, `struct_types_reordered`,
 `fields_reordered`, `struct_new_rewritten`, `field_refs_remapped`, and
 `locals_added`. It is zeroed on entry and only populated on success.
+`lang_ir_layout_field_span` (in `ir/ir.h`, implemented by `layout.c`) lets
+native byte-addressable consumers query a compact field's byte offset plus
+its natural size/alignment; it returns `-1` when layout metadata is absent
+or the field is out of range.
 
 ## Tests
 
@@ -159,7 +163,8 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
 SoA splitting for hot array-of-struct loops, inline small-string
 representation in runtime/IR, true compact slot/byte-offset packing for
 native structs/arrays (backends still use 8-byte-per-field/value slots),
-compact native slot/byte-offset consumption in the 8-byte-slot backends
-(the pass publishes `layout_size`/`layout_align`/`field_offsets`/`layout_stride`
-but native emitters still allocate 8-byte slots), `i64`/pointer-niche payload
-enums, and ABI/debug metadata tests for those additional representations.
+end-to-end compact native slot/byte-offset consumption in the 8-byte-slot
+backends (`lang_ir_layout_field_span` and `lang_ir_layout_field_offset` expose
+the metadata, but native emitters still allocate 8-byte slots), `i64`/pointer-
+niche payload enums, and ABI/debug metadata tests for those additional
+representations.

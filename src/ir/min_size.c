@@ -1233,23 +1233,42 @@ static int ms_eval_binary_pure(const LangIrInstr *in, const MsVal *lhs,
     return 0;
   }
   if (in->op == LIR_SHL || in->op == LIR_SHR) {
-    if (t != LIR_T_U32 && t != LIR_T_U64) {
+    if (t != LIR_T_I32 && t != LIR_T_I64 && t != LIR_T_U32 &&
+        t != LIR_T_U64) {
       return 0;
+    }
+    int is_signed = t == LIR_T_I32 || t == LIR_T_I64;
+    uint64_t bits = (t == LIR_T_I32 || t == LIR_T_U32) ? 32u : 64u;
+    uint64_t sh = 0;
+    if (is_signed) {
+      int64_t sv = ms_val_i64(rhs);
+      if (sv < 0 || (uint64_t)sv >= bits) {
+        return 0;
+      }
+      sh = (uint64_t)sv;
+    } else {
+      sh = ms_val_u64(rhs);
+      if (sh >= bits) {
+        return 0;
+      }
     }
     uint64_t a = ms_val_u64(lhs);
-    uint64_t sh = ms_val_u64(rhs);
-    uint64_t bits = t == LIR_T_U32 ? 32u : 64u;
-    if (sh >= bits) {
-      return 0;
+    uint64_t mask = bits == 32u ? 0xffffffffULL : UINT64_MAX;
+    if (in->op == LIR_SHL) {
+      uint64_t r = (a << (unsigned)sh) & mask;
+      out->u64 = r;
+      out->i64 = t == LIR_T_I32 ? (int64_t)(int32_t)r : (int64_t)r;
+      return 1;
     }
-    if (t == LIR_T_U32) {
-      uint32_t ua = (uint32_t)a;
-      uint32_t ur = in->op == LIR_SHL ? (uint32_t)(ua << (unsigned)sh)
-                                     : (uint32_t)(ua >> (unsigned)sh);
-      out->u64 = (uint64_t)ur;
+    if (is_signed) {
+      int64_t sa = ms_val_i64(lhs);
+      int64_t r = t == LIR_T_I32
+                      ? (int64_t)((int32_t)sa >> (unsigned)sh)
+                      : (sa >> (unsigned)sh);
+      out->i64 = r;
+      out->u64 = (uint64_t)r & mask;
     } else {
-      out->u64 = in->op == LIR_SHL ? (a << (unsigned)sh)
-                                   : (a >> (unsigned)sh);
+      out->u64 = (a & mask) >> (unsigned)sh;
     }
     return 1;
   }

@@ -126,10 +126,17 @@
   direct x86-64 stack+SSA, direct AArch64, fast x86-64/AArch64, and LLVM with
   matching tests.
 - `ir/optimize`: extend scalar replacement of aggregates to non-escaping local
-  fixed-size scalar arrays with constant indices, in addition to local structs.
+  fixed-size scalar arrays with constant indices, in addition to local structs;
+  now also flattens nested struct/array fields hierarchically across cleanup
+  rounds, handles direct field writes and constant-index array writes, and
+  rejects escaped/derived-struct stores conservatively.
 - `ir/min_size`: broaden the dead pure-expression trap proof with known
-  constant comparisons and integer bitwise/NOT evaluation; keep fail-closed
+  constant comparisons and integer bitwise/NOT evaluation, plus signed/unsigned
+  constant shifts with R0002 negative/out-of-range count checks; keep fail-closed
   behavior for possibly trapping ops.
+- `ir/layout`: add `lang_ir_layout_field_span` to consume compact layout
+  metadata (field byte offset plus natural size/alignment) for native
+  byte-addressable backends, with compact-layout unit tests.
 
 # Changelog
 

@@ -568,6 +568,31 @@ static int scalar_field_kind(const LangIrModule *mod, uint32_t type) {
   return 0;
 }
 
+int lang_ir_layout_field_span(const LangIrModule *mod, uint32_t struct_type,
+                                uint32_t field, uint64_t *out_offset,
+                                uint64_t *out_size, uint64_t *out_align) {
+  if (mod == NULL || struct_type >= mod->n_types) {
+    return -1;
+  }
+  const LangIrType *st = &mod->types[struct_type];
+  if (st->kind != LIR_T_STRUCT || !st->layout_valid || st->field_offsets == NULL ||
+      field >= st->n_fields) {
+    return -1;
+  }
+  uint64_t fs = 8u, fa = 8u;
+  (void)measure_rec(mod, st->fields[field].type, 0u, &fs, &fa);
+  if (out_offset != NULL) {
+    *out_offset = st->field_offsets[field];
+  }
+  if (out_size != NULL) {
+    *out_size = fs;
+  }
+  if (out_align != NULL) {
+    *out_align = fa;
+  }
+  return 0;
+}
+
 int lang_ir_layout_soa_candidate(const LangIrModule *mod, uint32_t array_type) {
   if (mod == NULL || array_type >= mod->n_types) {
     return 0;

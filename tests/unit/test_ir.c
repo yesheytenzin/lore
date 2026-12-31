@@ -2403,6 +2403,20 @@ static void test_compact_layout_reorder(void) {
               irm->types[ptype].fields[1].type == LIR_T_I32 &&
               irm->types[ptype].fields[2].type == LIR_T_BOOL,
           "compact layout orders struct fields by align/size");
+    uint64_t fo = 0, fs = 0, fa = 0;
+    check(lang_ir_layout_field_span(irm, ptype, 0u, &fo, &fs, &fa) == 0 &&
+              fo == 0u && fs == 8u && fa == 8u,
+          "field metadata exposes i64 offset 0/size 8");
+    check(lang_ir_layout_field_span(irm, ptype, 1u, &fo, &fs, &fa) == 0 &&
+              fo == 8u && fs == 4u && fa == 4u,
+          "field metadata exposes i32 offset 8/size 4");
+    check(lang_ir_layout_field_span(irm, ptype, 2u, &fo, &fs, &fa) == 0 &&
+              fo == 12u && fs == 1u && fa == 1u,
+          "field metadata exposes bool offset 12/size 1");
+    check(lang_ir_layout_field_span(irm, ptype, 3u, &fo, &fs, &fa) != 0 &&
+              lang_ir_layout_field_span(irm, LIR_T_I32, 0u, &fo, &fs,
+                                          &fa) != 0,
+          "field metadata rejects out-of-range and non-struct types");
   }
   LangIrLayoutStats st2;
   check(lang_ir_layout_module(irm, LANG_IR_LAYOUT_COMPACT, &issues, &st2) == 0,
@@ -2576,6 +2590,65 @@ static void test_compact_layout_enum_packing(void) {
   lang_ir_module_free(irm);
 }
 
+static void test_optimizer_scalar_replacement_nested_and_writes(void) {
+  const char *src =
+      "struct Pair { a: i32, b: i64 }\n"
+      "struct Inner { a: i32, b: i64 }\n"
+      "struct Outer { x: i32, inner: Inner }\n"
+      "fn take_outer(o: Outer) -> i32 { return o.x + o.inner.a; }\n"
+      "fn arr_set(v: i32) -> i32 {\n"
+      "  i32[3] a = [1, 2, 3];\n"
+      "  a[1] = v + 5;\n"
+      "  return a[0] + a[1] + a[2];\n"
+      "}\n"
+      "fn pair_set(v: i32) -> i32 {\n"
+      "  Pair p = Pair(1, 2 as i64);\n"
+      "  p.a = v + 5;\n"
+      "  return p.a + (p.b as i32);\n"
+      "}\n"
+      "fn nested_read(v: i32) -> i32 {\n"
+      "  Outer o = Outer(v + 1, Inner(7, 9 as i64));\n"
+      "  return o.x + o.inner.a + (o.inner.b as i32);\n"
+      "}\n"
+      "fn nested_escaped(v: i32) -> i32 {\n"
+      "  Outer o = Outer(v + 2, Inner(3, 4 as i64));\n"
+      "  return take_outer(o);\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(arr_set(3)); print_nl();\n"
+      "  print_i32(pair_set(3)); print_nl();\n"
+      "  print_i32(nested_read(4)); print_nl();\n"
+      "  print_i32(nested_escaped(1)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "nested scalar replacement fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm != NULL) {
+    LangIrOptimizeStats st1, st2;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(irm, 1, &issues, &st1) == 0 &&
+              issues.count == 0,
+          "nested scalar replacement fixture optimizes");
+    check(st1.scalar_replacements >= 4u &&
+              st1.scalar_locals_added >= 8u,
+          "nested fields, field writes and array writes scalar-replaced");
+    check(lang_ir_verify_module(irm, &issues) == 0,
+          "nested scalar replacement keeps IR verifier-valid");
+    check(lang_ir_optimize_module_stats(irm, 1, &issues, &st2) == 0 &&
+              st2.scalar_replacements == 0u,
+          "nested scalar replacement is idempotent");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "12\n10\n21\n6\n");
+#endif
+}
+
 static void test_optimizer_scalar_replacement_stats(void) {
   const char *src =
       "struct Pair { a: i32, b: i64 }\n"
@@ -2635,6 +2708,7 @@ int main(void) {
   test_payload_string_patterns_lower();
   test_optimizer_passes();
   test_optimizer_scalar_replacement_stats();
+  test_optimizer_scalar_replacement_nested_and_writes();
   test_optimizer_scalar_array_replacement();
   test_compact_layout_enum_packing();
   test_optimizer_copy_propagation_stats();

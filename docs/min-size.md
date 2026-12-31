@@ -177,6 +177,9 @@ The pass fails closed per operation:
   arithmetic, out-of-range shifts and casts are never removed;
 - arithmetic whose operands are not proven constants is never removed (it
   could trap on overflow/underflow);
+- constant signed and unsigned shifts are evaluated only when the count is
+  proven non-negative and within the operand width; negative or out-of-range
+  shift counts (R0002 traps) keep the expression;
 - calls, builtins, memory/aggregate/string operations, stores, local/global
   writes and everything with potential allocation or trap behavior are kept;
 - `LOAD_LOCAL`/`LOAD_GLOBAL` are pure reads, but their discarded expressions
