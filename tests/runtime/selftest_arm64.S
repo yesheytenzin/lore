@@ -97,6 +97,10 @@
 .Lg_ws_handles: .zero 64
 .Lg_cap_handles: .zero 4200 * 8
 .Lg_alloc_ptrs: .zero 64 * 8
+.Lg_ring_ready:   .zero 8
+.Lg_ring_done:    .zero 8
+.Lg_ring_handles: .zero 24
+.Lg_ring_results: .zero 24
 .Lgb_chan:         .zero 8
 .Lgb_recv_buf:     .zero 8
 .Lgb_recv_ready:   .zero 8
@@ -1073,6 +1077,35 @@ fp_bt_outer:
     LOAD_ADDR x1, .Lg_task_sleep_done
     mov x2, #1
     str x2, [x1]
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Ring member x0 = 0..2: join member (x0 + 1) % 3 with no timeout. */
+.Ltask_ring:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+.Ltask_ring_wait:
+    LOAD_ADDR x1, .Lg_ring_ready
+    ldar x2, [x1]
+    cbnz x2, .Ltask_ring_go
+    bl lang_rt_task_yield
+    b .Ltask_ring_wait
+.Ltask_ring_go:
+    add x1, x19, #1
+    cmp x1, #3
+    csel x1, xzr, x1, eq
+    LOAD_ADDR x2, .Lg_ring_handles
+    ldr x0, [x2, x1, lsl #3]
+    bl lang_rt_task_join
+    LOAD_ADDR x2, .Lg_ring_results
+    str x0, [x2, x19, lsl #3]
+    LOAD_ADDR x0, .Lg_ring_done
+    mov x1, #1
+    mov w2, #4
+    bl lang_rt_atomic_fetch_add_i64
+    ldp x19, x20, [sp], #16
     ldp x29, x30, [sp], #16
     ret
 
@@ -2425,6 +2458,55 @@ fp_bt_outer:
     ldr x0, [x1]
     mov x1, #1
     ASSERT_EQ 264
+
+    /* Three tasks joining each other in a ring: whichever join would close
+     * the cycle gets -EDEADLK, and the other two then complete with 0. */
+    LOAD_ADDR x0, .Ltask_ring
+    mov x1, #0
+    bl lang_rt_task_spawn
+    LOAD_ADDR x1, .Lg_ring_handles
+    str x0, [x1]
+    LOAD_ADDR x0, .Ltask_ring
+    mov x1, #1
+    bl lang_rt_task_spawn
+    LOAD_ADDR x1, .Lg_ring_handles
+    str x0, [x1, #8]
+    LOAD_ADDR x0, .Ltask_ring
+    mov x1, #2
+    bl lang_rt_task_spawn
+    LOAD_ADDR x1, .Lg_ring_handles
+    str x0, [x1, #16]
+    LOAD_ADDR x1, .Lg_ring_ready
+    mov x2, #1
+    stlr x2, [x1]
+    LOAD_ADDR x0, .Lg_ring_done
+    mov x1, #3
+    bl .Lcb_wait_ge
+    mov x1, #1
+    ASSERT_EQ 265
+    dmb ish
+    LOAD_ADDR x1, .Lg_ring_results
+    ldr x0, [x1]
+    ldr x2, [x1, #8]
+    add x0, x0, x2
+    ldr x2, [x1, #16]
+    add x0, x0, x2
+    mov x1, #-35
+    ASSERT_EQ 266
+    /* The refused join left its target joinable. */
+    LOAD_ADDR x2, .Lg_ring_results
+    mov x3, #0
+.Lring_find:
+    ldr x4, [x2], #8
+    add x3, x3, #1
+    cbz x4, .Lring_find
+    cmp x3, #3
+    csel x3, xzr, x3, eq
+    LOAD_ADDR x1, .Lg_ring_handles
+    ldr x0, [x1, x3, lsl #3]
+    bl lang_rt_task_join
+    mov x1, #0
+    ASSERT_EQ 267
 
     /* ---- Timers ---------------------------------------------------- */
     LOAD_ADDR x0, .Ltimer_cb

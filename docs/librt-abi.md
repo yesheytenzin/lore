@@ -544,7 +544,16 @@ Semantics:
   join references, and returns. The last reference release unmaps the full
   guard+stack mapping and the TCB page; with no concurrent reference this
   completes before join returns. Returns 0, `-EINVAL` for an
-  invalid/stale/already-joined handle, or `-EDEADLK` for self-join.
+  invalid/stale/already-joined handle, or `-EDEADLK` for self-join or a
+  join cycle.
+- **Join cycle detection** (threads and tasks, in any mix): a join without a
+  timeout publishes a waiter-to-target edge under one internal spinlock. If
+  following the edges from the target leads back to the caller, the join
+  returns `-EDEADLK` instead of blocking; the target handle stays live and
+  joinable, and the other members of the cycle finish normally once the
+  refused caller returns. Joins with a timeout are not tracked, because they
+  end by themselves. Only joins are covered: cycles through mutexes,
+  channels, condvars, rwlocks or `once` are not detected.
   `join_timeout(handle, timeout_ns)` behaves the same but returns
   `-ETIMEDOUT` if the target has not finished within the monotonic timeout;
   the handle remains live and joinable and an in-flight join reference is
@@ -794,9 +803,9 @@ Semantics:
   default; out-of-range values return `-EINVAL`; calling while running or
   shutting down returns `-EBUSY`); without init the first
   `task_spawn`/`task_spawn_delayed`/`timer_arm` starts the default pool.
-- `task_spawn(entry, arg)` allocates/reuses a 144-byte task TCB (128-byte
+- `task_spawn(entry, arg)` allocates/reuses a 160-byte task TCB (128-byte
   common TCB fields plus an atomic `TCB_JOIN_WAITERS` count used to gate
-  completion wakeups; the generation-tagged handle table now extends to
+  completion wakeups, the wait address, and the join-cycle edge; the generation-tagged handle table now extends to
   65536 slots compatibly with the v4 4096-slot base encoding), inserts the
   handle, ensures the worker pool is running, and enqueues the TCB on its
   round-robin target worker's local FIFO before waking a worker. It returns an opaque handle `>= 0`,
@@ -842,7 +851,9 @@ Semantics:
   table/join references, and returns 0, or
   `-ECANCELED` (`-125`) if cancellation was requested and observed when the
   entry function returned, or `-EINVAL` for an invalid/stale/already-joined
-  handle, or `-EDEADLK` for a task joining itself. There is no TID wait for
+  handle, or `-EDEADLK` for a task joining itself or for an untimed join
+  that would close a join cycle (see "Join cycle detection" below). There is
+  no TID wait for
   pooled tasks (their worker stack is already restored and task stack
   released before completion is published); `TCB_RUN_REF` keeps the TCB
   alive until the worker finishes its completion path.
@@ -1076,6 +1087,8 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    - `o`: single-worker FIFO task ordering, double/invalid join and cancel
      errors, `task_join_timeout` (`-ETIMEDOUT`, handle remains joinable),
      blocked-task cancel (`-ECANCELED`), task self-join (`-EDEADLK`),
+     a three-task join ring (exactly one `-EDEADLK`), shadow frames intact
+     across a blocking wait,
      delayed task deadline lower bound, and deadline-sorted delayed task
      ordering;
    - `t`: timer create/arm/rearm/cancel/destroy semantics, elapsed bounds,
@@ -1300,8 +1313,8 @@ supply the TSan runtime.
   futex handshake now eliminate the former 50 us polling fallback slice;
   lock-free Vyukov channel rings are implemented on both architectures). Worker growth covers cancellable waits and `sleep_ns`
   when runnable work is pending (bounded by `TASK_MAX_WORKERS`), but a
-  cyclic multi-task wait graph can still deadlock when no runnable work is
-  queued; dedicated wait-cycle detection remains future work. Timer
+  cyclic wait through mutexes, channels, condvars, rwlocks or `once` can
+  still deadlock; only untimed join cycles are detected (`-EDEADLK`). Timer
   callbacks are dispatched to a detached helper thread per fire (inline
   fallback on `clone` failure), so a blocking callback no longer serializes
   later timers; dispatching callbacks onto pooled scheduler workers (so a

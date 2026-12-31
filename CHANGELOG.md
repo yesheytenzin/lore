@@ -9,6 +9,12 @@ scaffold version and date.
 
 ### Added
 
+- Runtime join cycle detection (ABI v6, 147 symbols unchanged): an untimed
+  thread/task join that would close a cycle of joins now returns `-EDEADLK`
+  on x86-64 and AArch64 instead of deadlocking. Also fixed shadow frames
+  overlapping the TCB wait fields, which let a blocking wait overwrite an
+  active frame pointer, and initialized those fields for reused task TCBs.
+
 - Fast x86-64 coalesced-move elimination: a local-to-local copy whose source
   and destination were assigned the same pinned register no longer emits the
   register round trip through the operand cache. Reported by the new

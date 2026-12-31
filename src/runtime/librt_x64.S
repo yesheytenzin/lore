@@ -120,8 +120,10 @@
 .equ TCB_JOIN_WAITERS, 128  /* u32 atomic waiter count for task join */
 .equ TCB_BLOCKED, 132       /* u32: worker TCB currently blocked in a wait */
 .equ TCB_WAIT_ADDR, 136     /* u64: futex address currently parked on */
-.equ TCB_TASK_STRUCT_BYTES, 144
-.equ TCB_FRAMES, 128        /* 256 * 8 pointer entries (thread/worker TCB) */
+.equ TCB_JOIN_TARGET, 144   /* u64: TCB joined without a timeout (graph lock) */
+.equ TCB_TASK_STRUCT_BYTES, 160
+.equ TCB_FRAMES, 192        /* 256 * 8 pointer entries (thread/worker TCB);
+                             * must not overlap the wait fields above */
 .equ TCB_PAGE_BYTES, 4096
 .equ THREAD_STACK_BYTES, 524288
 .equ THREAD_STACK_TOTAL, (THREAD_STACK_BYTES + PAGE_BYTES)
@@ -356,6 +358,8 @@ lang_rt_once_handles:
 lang_rt_timer_handles:
     .zero HANDLE_DESC_BYTES
 .align 4
+lang_rt_join_graph_lock:
+    .zero 4
 lang_rt_sched_lock:
     .zero 4
 lang_rt_sched_wake:
@@ -5159,6 +5163,48 @@ lang_rt_task_spawn:
     syscall
     ud2
 
+/* Join wait-for graph.  Every join without a timeout publishes one
+ * waiter -> target edge in the waiter's TCB_JOIN_TARGET, guarded by
+ * lang_rt_join_graph_lock.  The waiter's join reference keeps the target TCB
+ * alive while the edge exists, and an edge that would close a cycle is never
+ * published, so the graph stays acyclic and every walk terminates. */
+
+/* rdi = current TCB, rsi = target TCB.  Returns eax = 0 with the edge
+ * published, or 1 if it would close a cycle.  Clobbers rax/rcx/rdx/rdi. */
+.Ljoin_edge_add:
+    movq %rdi, %rdx
+    leaq lang_rt_join_graph_lock(%rip), %rdi
+    call .Lspin_lock
+    movq %rsi, %rcx
+.Ljea_walk:
+    cmpq %rdx, %rcx
+    je .Ljea_cycle
+    movq TCB_JOIN_TARGET(%rcx), %rcx
+    testq %rcx, %rcx
+    jnz .Ljea_walk
+    movq %rsi, TCB_JOIN_TARGET(%rdx)
+    xorl %eax, %eax
+    jmp .Ljea_unlock
+.Ljea_cycle:
+    movl $1, %eax
+.Ljea_unlock:
+    call .Lspin_unlock         /* preserves rax */
+    ret
+
+/* Remove the current thread/task's edge, if any.  Must run before the join
+ * reference on the target is dropped.  Clobbers rax/rcx/rdx/rdi/r11. */
+.Ljoin_edge_clear:
+    call .Lcancel_tcb
+    cmpq $0, TCB_JOIN_TARGET(%rax)   /* only written by its owner */
+    je .Ljec_ret
+    movq %rax, %rdx
+    leaq lang_rt_join_graph_lock(%rip), %rdi
+    call .Lspin_lock
+    movq $0, TCB_JOIN_TARGET(%rdx)
+    call .Lspin_unlock
+.Ljec_ret:
+    ret
+
 /* Shared join helper: rdi=handle, rsi=table, edx=is_task,
  * rcx=timeout_ns (<0 infinite).  Waits are cancellable and wake in
  * WAIT_POLL_NS slices so the current thread/task can be cancelled. */
@@ -5191,6 +5237,15 @@ lang_rt_task_spawn:
     testq %rax, %rax
     js .Lj_badtime
     movq %rax, 8(%rsp)         /* absolute deadline */
+    movabsq $WAIT_DEADLINE_INFINITE, %rcx
+    cmpq %rcx, %rax
+    jne .Lj_wait_state         /* a timed join always ends by itself */
+    call .Lcancel_tcb
+    movq %rax, %rdi
+    movq %rbx, %rsi
+    call .Ljoin_edge_add
+    testl %eax, %eax
+    jnz .Lj_deadlk
 .Lj_wait_state:
     movl TCB_STATE(%rbx), %eax
     testl %eax, %eax
@@ -5230,6 +5285,7 @@ lang_rt_task_spawn:
     jmp .Lj_wait_exit
 .Lj_wait_error:
     movq %rax, %r15
+    call .Ljoin_edge_clear
     movq %rbx, %rdi
     leaq .Lfree_tcb_obj(%rip), %rsi
     call .Lobj_release         /* drop join reference only */
@@ -5243,6 +5299,7 @@ lang_rt_task_spawn:
     movq %r15, %rax
     jmp .Lj_done
 .Lj_exited:
+    call .Ljoin_edge_clear
     movl TCB_EXIT_CANCEL(%rbx), %eax
     movl %eax, (%rsp)
     movq %r12, %rdi
@@ -5547,7 +5604,7 @@ lang_rt_task_cancelled:
     popq %rbx
     ret
 
-/* ---- Task TCB pool (bounded cache of 128-byte TCBs) ------------------ */
+/* ---- Task TCB pool (bounded cache of 160-byte TCBs) ------------------ */
 
 .Ltask_tcb_pool_release:
     cmpl $0, lang_rt_sched_started(%rip)
@@ -6575,6 +6632,9 @@ lang_rt_task_cancelled:
     movq $0, TCB_DEADLINE(%r15)
     movq $0, TCB_DELAY_NEXT(%r15)
     movl $0, TCB_JOIN_WAITERS(%r15)
+    movl $0, TCB_BLOCKED(%r15)
+    movq $0, TCB_WAIT_ADDR(%r15)
+    movq $0, TCB_JOIN_TARGET(%r15)
     testq %r14, %r14
     jz .Ltsc_no_deadline
     call .Lmonotonic_ns

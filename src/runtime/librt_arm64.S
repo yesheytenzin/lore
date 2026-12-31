@@ -91,7 +91,7 @@
 .equ OBJ_REF, 0
 
 /* Thread/task control block layout (4 KiB mmap page for threads/workers,
- * 128-byte pooled heap object for tasks).  tpidr_el0 points at the TCB. */
+ * 160-byte pooled heap object for tasks).  tpidr_el0 points at the TCB. */
 .equ TCB_REF, 0
 .equ TCB_SELF, 8
 .equ TCB_ENTRY, 16
@@ -114,8 +114,9 @@
 .equ TCB_JOIN_WAITERS, 128
 .equ TCB_BLOCKED, 132       /* u32: worker TCB currently blocked in a wait */
 .equ TCB_WAIT_ADDR, 136     /* u64: futex address currently parked on */
-.equ TCB_TASK_STRUCT_BYTES, 144
-.equ TCB_FRAMES, 128
+.equ TCB_JOIN_TARGET, 144   /* u64: TCB joined without a timeout (graph lock) */
+.equ TCB_TASK_STRUCT_BYTES, 160
+.equ TCB_FRAMES, 192        /* must not overlap the wait fields above */
 .equ TCB_PAGE_BYTES, 4096
 .equ THREAD_STACK_BYTES, 524288
 .equ THREAD_STACK_TOTAL, (THREAD_STACK_BYTES + PAGE_BYTES)
@@ -368,6 +369,8 @@ lang_rt_once_handles:
 lang_rt_timer_handles:
     .zero HANDLE_DESC_BYTES
 .balign 4
+lang_rt_join_graph_lock:
+    .zero 4
 lang_rt_sched_lock:
     .zero 4
 lang_rt_sched_wake:
@@ -4960,6 +4963,58 @@ ENDF lang_rt_thread_spawn
     svc #0
     b .
 
+/* Join wait-for graph.  Every join without a timeout publishes one
+ * waiter -> target edge in the waiter's TCB_JOIN_TARGET, guarded by
+ * lang_rt_join_graph_lock.  The waiter's join reference keeps the target TCB
+ * alive while the edge exists, and an edge that would close a cycle is never
+ * published, so the graph stays acyclic and every walk terminates. */
+
+/* x0 = current TCB, x1 = target TCB.  Returns x0 = 0 with the edge
+ * published, or 1 if it would close a cycle.  The spinlock helpers only
+ * touch x0-x3, so x9-x12 survive the calls. */
+.Ljoin_edge_add:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    mov x9, x0
+    mov x10, x1
+    LOAD_ADDR x0, lang_rt_join_graph_lock
+    bl .Lspin_lock
+    mov x11, x10
+.Ljea_walk:
+    cmp x11, x9
+    b.eq .Ljea_cycle
+    ldr x11, [x11, #TCB_JOIN_TARGET]
+    cbnz x11, .Ljea_walk
+    str x10, [x9, #TCB_JOIN_TARGET]
+    mov x12, #0
+    b .Ljea_unlock
+.Ljea_cycle:
+    mov x12, #1
+.Ljea_unlock:
+    LOAD_ADDR x0, lang_rt_join_graph_lock
+    bl .Lspin_unlock
+    mov x0, x12
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Remove the current thread/task's edge, if any.  Must run before the join
+ * reference on the target is dropped. */
+.Ljoin_edge_clear:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Lcancel_tcb
+    mov x9, x0
+    ldr x10, [x9, #TCB_JOIN_TARGET]  /* only written by its owner */
+    cbz x10, .Ljec_ret
+    LOAD_ADDR x0, lang_rt_join_graph_lock
+    bl .Lspin_lock
+    str xzr, [x9, #TCB_JOIN_TARGET]
+    LOAD_ADDR x0, lang_rt_join_graph_lock
+    bl .Lspin_unlock
+.Ljec_ret:
+    ldp x29, x30, [sp], #16
+    ret
+
 /* Shared join helper: x0=handle, x1=table, w2=is_task, x3=timeout_ns. */
 .Ljoin_common:
     stp x29, x30, [sp, #-16]!
@@ -4986,6 +5041,13 @@ ENDF lang_rt_thread_spawn
     bl .Ltimeout_deadline
     tbnz x0, #63, .Lj_badtime
     mov x22, x0
+    ldr x1, =0x7fffffffffffffff
+    cmp x22, x1
+    b.ne .Lj_wait_state     /* a timed join always ends by itself */
+    bl .Lcancel_tcb
+    mov x1, x23
+    bl .Ljoin_edge_add
+    cbnz x0, .Lj_deadlk
 .Lj_wait_state:
     add x0, x23, #TCB_STATE
     ldar w0, [x0]
@@ -5024,6 +5086,7 @@ ENDF lang_rt_thread_spawn
     b .Lj_wait_exit
 .Lj_wait_error:
     mov x24, x0
+    bl .Ljoin_edge_clear
     mov x0, x23
     LOAD_ADDR x1, .Lfree_tcb_obj
     bl .Lobj_release
@@ -5037,6 +5100,7 @@ ENDF lang_rt_thread_spawn
     mov x0, x24
     b .Lj_done
 .Lj_exited:
+    bl .Ljoin_edge_clear
     ldr w24, [x23, #TCB_EXIT_CANCEL]
     mov x0, x19
     mov x1, x20
@@ -5307,7 +5371,7 @@ ENDF lang_rt_task_cancelled
     ldp x29, x30, [sp], #16
     ret
 
-/* ---- Task TCB pool (bounded cache of 128-byte TCBs) ------------------ */
+/* ---- Task TCB pool (bounded cache of 160-byte TCBs) ------------------ */
 
 .Ltask_tcb_pool_release:
     LOAD_ADDR x1, lang_rt_sched_started
@@ -6398,6 +6462,9 @@ ENDF lang_rt_task_spawn_delayed
     str xzr, [x22, #TCB_DEADLINE]
     str xzr, [x22, #TCB_DELAY_NEXT]
     str wzr, [x22, #TCB_JOIN_WAITERS]
+    str wzr, [x22, #TCB_BLOCKED]
+    str xzr, [x22, #TCB_WAIT_ADDR]
+    str xzr, [x22, #TCB_JOIN_TARGET]
     cbz x21, .Ltsc_no_deadline
     bl .Lmonotonic_ns
     tbnz x0, #63, .Ltsc_time_err

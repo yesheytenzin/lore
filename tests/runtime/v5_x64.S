@@ -167,6 +167,26 @@ self_join_worker:
 .Lsjw_done:
     ret
 
+/* Ring member rdi = 0..2: join member (rdi + 1) % 3 with no timeout. */
+ring_join_worker:
+    pushq %rbx
+    movq %rdi, %rbx
+    leaq ring_ready(%rip), %rdi
+    call wait_nonzero
+    leaq 1(%rbx), %rax
+    cmpq $3, %rax
+    jb .Lrjw_have_target
+    xorl %eax, %eax
+.Lrjw_have_target:
+    leaq ring_handles(%rip), %rcx
+    movq (%rcx,%rax,8), %rdi
+    call lang_rt_task_join
+    leaq ring_results(%rip), %rcx
+    movq %rax, (%rcx,%rbx,8)
+    lock addq $1, ring_done(%rip)
+    popq %rbx
+    ret
+
 recv_worker:
     movq $1, recv_ready(%rip)
     movq recv_chan(%rip), %rdi
@@ -528,11 +548,22 @@ timer_block_cb:
     call wait_nonzero
     testq %rax, %rax
     jz .Lfail
+    /* A blocking wait must not overwrite the caller's shadow frames: keep
+     * two active across the wait, then walk them (to an invalid fd, so only
+     * the frame pointers are exercised). */
+    leaq empty_frame(%rip), %rdi
+    call lang_rt_frame_push
+    leaq empty_frame(%rip), %rdi
+    call lang_rt_frame_push
     movq %r12, %rdi
     movl $20000000, %esi
     call lang_rt_task_join_timeout
     cmpq $-110, %rax
     jne .Lfail
+    movl $-1, %edi
+    call lang_rt_backtrace_print
+    call lang_rt_frame_pop
+    call lang_rt_frame_pop
     movq $1, gate_flag(%rip)
     movq %r12, %rdi
     call lang_rt_task_join
@@ -594,6 +625,51 @@ timer_block_cb:
     jnz .Lfail
     cmpq $-35, self_result(%rip)
     jne .Lfail
+
+    /* Three tasks joining each other in a ring: whichever join would close
+     * the cycle gets -EDEADLK, and the other two then complete with 0. */
+    xorl %r12d, %r12d
+.Lo_ring_spawn:
+    leaq ring_join_worker(%rip), %rdi
+    movq %r12, %rsi
+    call lang_rt_task_spawn
+    testq %rax, %rax
+    js .Lfail
+    leaq ring_handles(%rip), %rcx
+    movq %rax, (%rcx,%r12,8)
+    incq %r12
+    cmpq $3, %r12
+    jb .Lo_ring_spawn
+    movq $1, ring_ready(%rip)
+    leaq ring_done(%rip), %rdi
+    movl $3, %esi
+    call wait_ge
+    testq %rax, %rax
+    jz .Lfail
+    movq ring_results+0(%rip), %rax
+    addq ring_results+8(%rip), %rax
+    addq ring_results+16(%rip), %rax
+    cmpq $-35, %rax
+    jne .Lfail
+    /* The refused join left its target joinable. */
+    leaq ring_results(%rip), %rcx
+    xorl %eax, %eax
+.Lo_ring_find:
+    movq (%rcx,%rax,8), %rdx
+    incq %rax
+    testq %rdx, %rdx
+    jz .Lo_ring_find
+    cmpq $-35, %rdx
+    jne .Lfail
+    cmpq $3, %rax
+    jb .Lo_ring_join
+    xorl %eax, %eax
+.Lo_ring_join:
+    leaq ring_handles(%rip), %rcx
+    movq (%rcx,%rax,8), %rdi
+    call lang_rt_task_join
+    testq %rax, %rax
+    jnz .Lfail
 
     /* Delayed task: not visible before its deadline; elapsed lower bound. */
     movq $0, delayed_counter(%rip)
@@ -1527,6 +1603,11 @@ order_args:        .zero 24
 order_arr:         .zero 64
 self_handle:       .zero 8
 self_result:       .zero 8
+ring_ready:        .zero 8
+ring_done:         .zero 8
+ring_handles:      .zero 24
+ring_results:      .zero 24
+empty_frame:       .zero 32
 recv_chan:         .zero 8
 recv_ready:        .zero 8
 recv_result:       .zero 8
