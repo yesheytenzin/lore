@@ -1,10 +1,10 @@
 # Aggregate Layout Engine (`--layout=`)
 
-`src/ir/layout.{h,c}` is the first slice of checklist item 63: a
+`src/ir/layout.{h,c}` is the layout engine slice of checklist item 63: a
 deterministic IR-level aggregate layout planner with end-to-end field-index
-remapping. The default mode preserves the existing declaration-order layout
-and ABI byte-for-byte. `--layout=compact` opts into compact struct field
-reordering.
+remapping and compact enum scalar packing. The default mode preserves the
+existing declaration-order layout and ABI byte-for-byte. `--layout=compact`
+opts into compact struct field reordering and niche/tag-packed enums.
 
 ## CLI
 
@@ -51,6 +51,48 @@ fast copy-and-patch, LLVM, and the verifier. Native slot backends keep their
 consistent everywhere); the LLVM aggregate layout benefits from reduced
 padding. `--emit=ir` shows the reordered fields and remapped indices.
 
+## Niche / tag-packed enums
+
+Under `--layout=compact`, the same pass inspects every enum type and packs
+eligible enums into a single 64-bit scalar value carried in the existing
+8-byte value slot. Backends no longer allocate a heap enum cell for packed
+values and decode tag/payload arithmetically; the IR type stays `LIR_T_ENUM`,
+so typing, verifier, optimizer, SSA, calls, structs/arrays containing enums,
+and DWARF metadata keep working unchanged.
+
+Two deterministic encodings are selected (stored in `LangIrType.enum_packing`
+and queried through `lang_ir_enum_packing`):
+
+- **Bool niche** (`LANG_IR_ENUM_PACK_BOOL`): chosen when every variant has
+  zero or one `bool` payload (including tag-only enums). The value is
+  `(variant << 1) | payload_bit`; nullary variants use bit 0 = 0, and
+  `Option[bool]` maps to `Some(false)=0`, `Some(true)=1`, `None=2` (the spare
+  bool bit patterns hold the tag). Tag capacity is 2^63.
+- **Word-packed** (`LANG_IR_ENUM_PACK_WORD32`): chosen when every variant has
+  zero or one payload of type `bool`, `i32`, or `u32`, and not all payloads
+  are bool. The value is `(variant << 32) | low32(payload)`; tag extraction
+  shifts right 32 and payload extraction sign/zero-extends the low 32 bits.
+  Tag capacity is 2^31 for the i32 tag result.
+
+All other shapes safely fall back to the declaration/heap representation
+(`LANG_IR_ENUM_PACK_NONE`): any variant with more than one payload, payloads
+of `i64`/`u64`/`f64`/`str`/array/struct/enum type, zero-variant enums, or
+malformed variant tables. Fallback is per enum type, so a module can mix
+packed and heap enums freely. The pass is idempotent and restores prior
+packing flags if planning fails.
+
+The encodings are applied consistently in the direct x86-64 stack and SSA
+emitters, direct AArch64, fast x86-64 (including disabling the heap-specific
+fused `enum.tag`/`enum.payload` local templates for packed enums), and the
+LLVM emitter (packed enums are emitted as `type i64` with shift/mask/trunc
+operations). `fast --target=aarch64` still reports enums as unsupported.
+The VM executes source semantics directly and is unaffected.
+
+`LangIrLayoutStats` gains `enum_types_total`, `enum_types_packed`,
+`enum_bool_niche_packed`, and `enum_word32_packed`. Packed enums measure as
+8/8 via `lang_ir_layout_type_measure`, and struct field reordering sees the
+packed measurement.
+
 ## Semantics and compatibility
 
 - Default mode is `decl` (`LANG_IR_LAYOUT_DECL`), a no-op. Existing IR dumps,
@@ -88,14 +130,21 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
 ## Tests
 
 - `tests/unit/test_ir.c`: `test_compact_layout_reorder` (measurement, default
-  preservation, field order/remap, verifier validity, idempotence).
+  preservation, field order/remap, verifier validity, idempotence) and
+  `test_compact_layout_enum_packing` (bool niche + word32 selection, safe
+  fallback for i64/multi-payload enums, stats, measurement, idempotence,
+  verifier validity, and direct-backend execution parity).
 - `tests/cli/test_build_cli.py`: `test_compact_layout_flag` (CLI validation,
   VM independence, deterministic IR, declaration default equivalence, and
-  output parity on direct/fast/AArch64-via-QEMU/LLVM backends when available).
+  output parity on direct/fast/AArch64-via-QEMU/LLVM backends when available;
+  fixture includes struct/enum field reordering and packed bool/i32 payload
+  enums).
 
 ## Remaining for issue #63
 
-Niche/tag packing for enums (unused payload ranges/tag-width shrinking), SoA
-splitting for hot array-of-struct loops, inline small-string representation in
-runtime/IR, true compact slot packing for native backends, and ABI/debug
-metadata tests for those additional representations.
+SoA splitting for hot array-of-struct loops, inline small-string
+representation in runtime/IR, true compact slot/byte-offset packing for
+native structs/arrays (backends still use 8-byte-per-field/value slots),
+tag-width packing for enums with wider payloads (e.g. two 32-bit payloads in
+one 64-bit word, or `i64` payloads with tag folded into a pointer niche), and
+ABI/debug metadata tests for those additional representations.

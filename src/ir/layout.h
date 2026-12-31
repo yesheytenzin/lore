@@ -25,8 +25,15 @@
  * fast, and LLVM) consume aggregate fields through these IR operations and
  * the type table's field indexes, the remapping is end-to-end and preserves
  * language semantics. Native slot backends keep their 8-byte slot model; the
- * LLVM aggregate layout benefits from reduced padding. Enum niche/tag packing,
- * SoA transforms and inline small strings are future slices of issue #63. */
+ * LLVM aggregate layout benefits from reduced padding.
+ *
+ * Compact mode also selects niche/tag-packed enum scalar encodings
+ * (`LangIrEnumPacking` on LangIrType): bool-payload/tag-only enums use
+ * `(tag << 1) | payload_bit`, single bool/i32/u32 payload enums use
+ * `(tag << 32) | payload`; all other enums fall back to the heap layout.
+ * Backends decode these scalars without heap allocation while the VM keeps
+ * source semantics. SoA transforms, inline small strings, and true compact
+ * native slot packing remain future slices of issue #63. */
 
 typedef enum LangIrLayoutMode {
   LANG_IR_LAYOUT_DECL = 0,
@@ -41,6 +48,10 @@ typedef struct LangIrLayoutStats {
   size_t struct_new_rewritten;
   size_t field_refs_remapped;
   size_t locals_added;
+  size_t enum_types_total;
+  size_t enum_types_packed;
+  size_t enum_bool_niche_packed;
+  size_t enum_word32_packed;
 } LangIrLayoutStats;
 
 /* Parse "decl" / "declaration" / "compact" (case-sensitive). Returns 0 and

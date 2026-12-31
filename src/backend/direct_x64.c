@@ -5934,6 +5934,26 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
       case LIR_ENUM_NEW: {
         uint32_t variant = in->a;
         uint32_t payload = in->b;
+        int packing = lang_ir_enum_packing(mod, in->type);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          uint64_t base = packing == LANG_IR_ENUM_PACK_BOOL
+                              ? ((uint64_t)variant << 1)
+                              : ((uint64_t)variant << 32);
+          x_mov_imm64(cg, RAX, base);
+          if (payload == 1u) {
+            emit_load_slot(&g, d - 1u, RCX);
+            if (packing == LANG_IR_ENUM_PACK_BOOL ||
+                mod->types[in->type].variants[variant].payload_types[0] ==
+                    LIR_T_BOOL) {
+              x_alu_imm(cg, ALU_AND, 1, RCX, 1);
+            } else {
+              x_mov_rr32(cg, RCX, RCX);
+            }
+            x_alu_rr(cg, ALU_OR, 1, RAX, RCX);
+          }
+          emit_store_slot(&g, d - (size_t)payload, RAX);
+          break;
+        }
         uint32_t total_p = enum_total_payloads(mod, in->type);
         uint32_t prefix = enum_variant_prefix(mod, in->type, variant);
         uint64_t bytes = 8u * (uint64_t)(1u + total_p);
@@ -5949,15 +5969,38 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
         emit_store_slot(&g, d - (size_t)payload, R8);
         break;
       }
-      case LIR_ENUM_TAG:
+      case LIR_ENUM_TAG: {
+        int packing = lang_ir_enum_packing(mod, in->type);
         emit_load_slot(&g, d - 1u, RAX);
-        x_mov_rm(cg, RAX, RAX, 0);
-        x_movsxd(cg, RAX, RAX);
+        if (packing == LANG_IR_ENUM_PACK_BOOL) {
+          x_shift_imm(cg, SH_SHR, 1, RAX, 1u);
+        } else if (packing == LANG_IR_ENUM_PACK_WORD32) {
+          x_shift_imm(cg, SH_SHR, 1, RAX, 32u);
+        } else {
+          x_mov_rm(cg, RAX, RAX, 0);
+          x_movsxd(cg, RAX, RAX);
+        }
         emit_store_slot(&g, d - 1u, RAX);
         break;
+      }
       case LIR_ENUM_PAYLOAD: {
-        uint32_t prefix = enum_variant_prefix(mod, in->type, in->a);
+        int packing = lang_ir_enum_packing(mod, in->type);
         emit_load_slot(&g, d - 1u, RAX);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          uint32_t pt = mod->types[in->type]
+                            .variants[in->a]
+                            .payload_types[in->b];
+          if (packing == LANG_IR_ENUM_PACK_BOOL || pt == LIR_T_BOOL) {
+            x_alu_imm(cg, ALU_AND, 1, RAX, 1);
+          } else if (pt == LIR_T_I32) {
+            x_movsxd(cg, RAX, RAX);
+          } else {
+            x_mov_rr32(cg, RAX, RAX);
+          }
+          emit_store_slot(&g, d - 1u, RAX);
+          break;
+        }
+        uint32_t prefix = enum_variant_prefix(mod, in->type, in->a);
         x_mov_rm(cg, RAX, RAX,
                  (int32_t)(8u * (size_t)(1u + prefix + in->b)));
         emit_store_slot(&g, d - 1u, RAX);
@@ -7886,6 +7929,26 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
     case LIR_ENUM_NEW: {
       uint32_t variant = in->a;
       uint32_t payload = in->b;
+      int packing = lang_ir_enum_packing(mod, in->type);
+      if (packing != LANG_IR_ENUM_PACK_NONE) {
+        uint64_t base = packing == LANG_IR_ENUM_PACK_BOOL
+                            ? ((uint64_t)variant << 1)
+                            : ((uint64_t)variant << 32);
+        x_mov_imm64(cg, RAX, base);
+        if (payload == 1u) {
+          ssa_load_vreg(p, cg, in->uses[0], RCX);
+          if (packing == LANG_IR_ENUM_PACK_BOOL ||
+              mod->types[in->type].variants[variant].payload_types[0] ==
+                  LIR_T_BOOL) {
+            x_alu_imm(cg, ALU_AND, 1, RCX, 1);
+          } else {
+            x_mov_rr32(cg, RCX, RCX);
+          }
+          x_alu_rr(cg, ALU_OR, 1, RAX, RCX);
+        }
+        ssa_store_vreg(p, cg, in->dest, RAX);
+        break;
+      }
       uint32_t total_p = enum_total_payloads(mod, in->type);
       uint32_t prefix = enum_variant_prefix(mod, in->type, variant);
       uint64_t bytes = 8u * (uint64_t)(1u + total_p);
@@ -7901,15 +7964,38 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
       ssa_store_vreg(p, cg, in->dest, R8);
       break;
     }
-    case LIR_ENUM_TAG:
+    case LIR_ENUM_TAG: {
+      int packing = lang_ir_enum_packing(mod, in->type);
       ssa_load_vreg(p, cg, u0, RAX);
-      x_mov_rm(cg, RAX, RAX, 0);
-      x_movsxd(cg, RAX, RAX);
+      if (packing == LANG_IR_ENUM_PACK_BOOL) {
+        x_shift_imm(cg, SH_SHR, 1, RAX, 1u);
+      } else if (packing == LANG_IR_ENUM_PACK_WORD32) {
+        x_shift_imm(cg, SH_SHR, 1, RAX, 32u);
+      } else {
+        x_mov_rm(cg, RAX, RAX, 0);
+        x_movsxd(cg, RAX, RAX);
+      }
       ssa_store_vreg(p, cg, in->dest, RAX);
       break;
+    }
     case LIR_ENUM_PAYLOAD: {
-      uint32_t prefix = enum_variant_prefix(mod, in->type, in->a);
+      int packing = lang_ir_enum_packing(mod, in->type);
       ssa_load_vreg(p, cg, u0, RAX);
+      if (packing != LANG_IR_ENUM_PACK_NONE) {
+        uint32_t pt = mod->types[in->type]
+                          .variants[in->a]
+                          .payload_types[in->b];
+        if (packing == LANG_IR_ENUM_PACK_BOOL || pt == LIR_T_BOOL) {
+          x_alu_imm(cg, ALU_AND, 1, RAX, 1);
+        } else if (pt == LIR_T_I32) {
+          x_movsxd(cg, RAX, RAX);
+        } else {
+          x_mov_rr32(cg, RAX, RAX);
+        }
+        ssa_store_vreg(p, cg, in->dest, RAX);
+        break;
+      }
+      uint32_t prefix = enum_variant_prefix(mod, in->type, in->a);
       x_mov_rm(cg, RAX, RAX,
                (int32_t)(8u * (size_t)(1u + prefix + in->b)));
       ssa_store_vreg(p, cg, in->dest, RAX);

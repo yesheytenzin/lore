@@ -2302,6 +2302,111 @@ static void test_compact_layout_reorder(void) {
   lang_ir_module_free(irm);
 }
 
+static uint32_t find_enum_type(const LangIrModule *m, const char *name) {
+  for (size_t i = LANG_IR_PRIM_COUNT; i < m->n_types; i++) {
+    if (m->types[i].kind == LIR_T_ENUM && m->types[i].name != NULL &&
+        strcmp(m->types[i].name, name) == 0) {
+      return (uint32_t)i;
+    }
+  }
+  return LANG_IR_NO_INDEX;
+}
+
+static void test_compact_layout_enum_packing(void) {
+  const char *src =
+      "enum OptBool { None, Some(bool) }\n"
+      "enum OptI32 { N, S(i32) }\n"
+      "enum Big { One(i64), Two(i64) }\n"
+      "enum Pair { P(i32, i32) }\n"
+      "fn main() -> i32 {\n"
+      "  OptBool a = OptBool::Some(true);\n"
+      "  OptBool b = OptBool::None;\n"
+      "  i32 r = 0;\n"
+      "  match a { OptBool::Some(v) => { if v { r = r + 7; } },"
+      " OptBool::None => { r = 99; } }\n"
+      "  match b { OptBool::Some(v) => { r = r + 100; },"
+      " OptBool::None => { r = r + 5; } }\n"
+      "  OptI32 x = OptI32::S(-3);\n"
+      "  match x { OptI32::N => { r = r + 50; },"
+      " OptI32::S(v) => { r = r + v; } }\n"
+      "  Big g = Big::One(11i64);\n"
+      "  match g { Big::One(v) => { r = r + v as i32; },"
+      " Big::Two(_) => { r = r + 1000; } }\n"
+      "  Pair p = Pair::P(20, 30);\n"
+      "  match p { Pair::P(u, v) => { r = r + u + v; } }\n"
+      "  print_i32(r); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "enum packing fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  uint32_t ob = find_enum_type(irm, "OptBool");
+  uint32_t oi = find_enum_type(irm, "OptI32");
+  uint32_t big = find_enum_type(irm, "Big");
+  uint32_t pair = find_enum_type(irm, "Pair");
+  check(ob != LANG_IR_NO_INDEX && oi != LANG_IR_NO_INDEX &&
+            big != LANG_IR_NO_INDEX && pair != LANG_IR_NO_INDEX,
+        "enum packing fixture has expected enum types");
+  check(lang_ir_enum_packing(irm, ob) == LANG_IR_ENUM_PACK_NONE &&
+            lang_ir_enum_packing(irm, oi) == LANG_IR_ENUM_PACK_NONE,
+        "default layout keeps declaration enum representation");
+  LangIrLayoutStats st_decl;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_layout_module(irm, LANG_IR_LAYOUT_DECL, &issues, &st_decl) ==
+            0 &&
+            st_decl.enum_types_packed == 0u,
+        "decl layout does not pack enums");
+  check(lang_ir_enum_packing(irm, ob) == LANG_IR_ENUM_PACK_NONE,
+        "decl layout preserves enum tags");
+  LangIrLayoutStats st;
+  check(lang_ir_layout_module(irm, LANG_IR_LAYOUT_COMPACT, &issues, &st) ==
+            0,
+        "compact layout packs eligible enums");
+  check(lang_ir_enum_packing(irm, ob) == LANG_IR_ENUM_PACK_BOOL,
+        "bool-payload enum uses bool niche encoding");
+  check(lang_ir_enum_packing(irm, oi) == LANG_IR_ENUM_PACK_WORD32,
+        "i32-payload enum uses word-packed encoding");
+  check(lang_ir_enum_packing(irm, big) == LANG_IR_ENUM_PACK_NONE &&
+            lang_ir_enum_packing(irm, pair) == LANG_IR_ENUM_PACK_NONE,
+        "i64/multi-payload enums safely fall back to heap layout");
+  check(st.enum_types_packed == 2u && st.enum_bool_niche_packed == 1u &&
+            st.enum_word32_packed == 1u,
+        "enum packing stats count niche/word32 and fallbacks");
+  uint64_t sz = 0u, al = 0u;
+  check(lang_ir_layout_type_measure(irm, ob, &sz, &al) == 0 && sz == 8u &&
+            al == 8u,
+        "packed enum measures as one 64-bit scalar word");
+  check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+        "packed enum IR remains verifier-valid");
+  LangIrLayoutStats st2;
+  check(lang_ir_layout_module(irm, LANG_IR_LAYOUT_COMPACT, &issues, &st2) ==
+            0 &&
+            st2.enum_types_packed == 0u,
+        "enum packing is idempotent");
+  check(lang_ir_enum_packing(irm, ob) == LANG_IR_ENUM_PACK_BOOL &&
+            lang_ir_enum_packing(irm, oi) == LANG_IR_ENUM_PACK_WORD32,
+        "idempotent layout preserves packing choices");
+  check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+        "idempotent packed enum IR verifies");
+  lang_ir_issues_free(&issues);
+#if defined(__linux__) && defined(__x86_64__)
+  char *out = NULL;
+  size_t out_len = 0;
+  int exit_code = -1;
+  check(emit_and_run_module(irm, &out, &out_len, &exit_code) == 0 &&
+            exit_code == 0 && out != NULL && strcmp(out, "70\n") == 0,
+        "packed enum direct backend execution matches reference semantics");
+  free(out);
+#endif
+  lang_ir_module_free(irm);
+}
+
 static void test_optimizer_scalar_replacement_stats(void) {
   const char *src =
       "struct Pair { a: i32, b: i64 }\n"
@@ -2361,6 +2466,7 @@ int main(void) {
   test_payload_string_patterns_lower();
   test_optimizer_passes();
   test_optimizer_scalar_replacement_stats();
+  test_compact_layout_enum_packing();
   test_optimizer_copy_propagation_stats();
   test_optimizer_inlining_stats();
   test_optimizer_inlining_depth_guard();

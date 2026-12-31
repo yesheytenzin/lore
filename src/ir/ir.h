@@ -70,6 +70,17 @@ typedef struct LangIrVariant {
   uint32_t n_payload;
 } LangIrVariant;
 
+/* Compact enum value encodings selected by the layout pass. NONE keeps the
+ * declaration/heap representation; BOOL packs a single-bit bool payload and
+ * the variant tag into one 64-bit scalar ((tag << 1) | payload); WORD32 packs
+ * a bool/i32/u32 payload with the tag in the upper 32 bits
+ * ((tag << 32) | payload). */
+typedef enum LangIrEnumPacking {
+  LANG_IR_ENUM_PACK_NONE = 0,
+  LANG_IR_ENUM_PACK_BOOL = 1,
+  LANG_IR_ENUM_PACK_WORD32 = 2
+} LangIrEnumPacking;
+
 typedef struct LangIrType {
   LangIrTypeKind kind;
   uint32_t elem;   /* LIR_T_ARRAY */
@@ -79,6 +90,7 @@ typedef struct LangIrType {
   uint32_t n_fields;
   LangIrVariant *variants;  /* LIR_T_ENUM */
   uint32_t n_variants;
+  uint8_t enum_packing;     /* LangIrEnumPacking; layout pass metadata */
 } LangIrType;
 
 typedef enum LangIrBuiltin {
@@ -274,6 +286,9 @@ int lang_ir_lower_test_module(const LangModule *mod, const char *src,
 int lang_ir_emit_text(const LangIrModule *mod, FILE *out);
 
 /* Type table helpers used by verifier and backends. */
+/* Enum value packing selected by the compact layout pass (NONE when the
+ * declaration representation is in use or `type` is not an enum). */
+int lang_ir_enum_packing(const LangIrModule *mod, uint32_t type);
 int lang_ir_type_is_integer(const LangIrModule *mod, uint32_t type);
 int lang_ir_type_is_signed(const LangIrModule *mod, uint32_t type);
 int lang_ir_type_is_float(const LangIrModule *mod, uint32_t type);

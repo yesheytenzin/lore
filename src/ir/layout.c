@@ -122,6 +122,12 @@ static int measure_rec(const LangIrModule *mod, uint32_t type,
       return 0;
     }
     case LIR_T_ENUM: {
+      if (t->enum_packing != LANG_IR_ENUM_PACK_NONE) {
+        /* Compact scalar encoding: one 64-bit word carries tag + payload. */
+        *out_size = 8u;
+        *out_align = 8u;
+        return 0;
+      }
       /* Mirrors the LLVM representation: { i32 tag, payload-union }. */
       uint64_t align = 4u;
       uint64_t payload_size = 0u;
@@ -247,6 +253,51 @@ static int fn_add_locals(LangIrFunction *fn, size_t count, uint32_t *out_base) {
   fn->n_locals += count;
   *out_base = (uint32_t)base;
   return 0;
+}
+
+
+/* Decide whether an enum can be packed into one 64-bit scalar. Returns
+ * LANG_IR_ENUM_PACK_NONE to fall back to the declaration/heap layout. Safe
+ * fallback is the default: any multi-payload variant, aggregate or 64-bit
+ * payload, or malformed variant table declines packing. */
+static uint8_t plan_enum_packing(const LangIrType *t, int *malformed) {
+  *malformed = 0;
+  if (t->n_variants == 0u) {
+    return LANG_IR_ENUM_PACK_NONE;
+  }
+  if (t->variants == NULL) {
+    *malformed = 1;
+    return LANG_IR_ENUM_PACK_NONE;
+  }
+  int all_bool = 1;
+  for (uint32_t v = 0; v < t->n_variants; v++) {
+    const LangIrVariant *var = &t->variants[v];
+    if (var->n_payload > 1u) {
+      return LANG_IR_ENUM_PACK_NONE;
+    }
+    if (var->n_payload == 1u) {
+      if (var->payload_types == NULL) {
+        *malformed = 1;
+        return LANG_IR_ENUM_PACK_NONE;
+      }
+      uint32_t pt = var->payload_types[0];
+      if (pt != LIR_T_BOOL && pt != LIR_T_I32 && pt != LIR_T_U32) {
+        return LANG_IR_ENUM_PACK_NONE;
+      }
+      if (pt != LIR_T_BOOL) {
+        all_bool = 0;
+      }
+    }
+  }
+  if (all_bool) {
+    /* ((tag << 1) | bool): uint32 tag fits comfortably in 63 bits. */
+    return LANG_IR_ENUM_PACK_BOOL;
+  }
+  /* ((tag << 32) | low32): tag must stay a non-negative i32. */
+  if (t->n_variants > 0x7fffffffu) {
+    return LANG_IR_ENUM_PACK_NONE;
+  }
+  return LANG_IR_ENUM_PACK_WORD32;
 }
 
 static int rewrite_function(LangIrFunction *fn, const LangIrModule *mod,
@@ -425,9 +476,53 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
     return 1;
   }
 
+  /* Plan enum scalar packing first: struct layout measurement below sees the
+   * packed 8-byte scalar model. Original flags are restored if planning or
+   * rewriting fails so a failed pass leaves the IR untouched. */
+  uint8_t *enum_old = (uint8_t *)calloc(n_types == 0u ? 1u : n_types, 1u);
+  if (enum_old == NULL) {
+    free(maps);
+    (void)lang_ir_issue_add(issues, "E0000", "?", SIZE_MAX,
+                            "out of memory planning enum layouts");
+    return 1;
+  }
+  int failed = 0;
+  for (size_t ti = LANG_IR_PRIM_COUNT; ti < n_types && !failed; ti++) {
+    LangIrType *t = &mod->types[ti];
+    if (t->kind != LIR_T_ENUM) {
+      continue;
+    }
+    enum_old[ti] = t->enum_packing;
+    if (stats != NULL) {
+      stats->enum_types_total++;
+    }
+    if (t->enum_packing != LANG_IR_ENUM_PACK_NONE) {
+      continue;
+    }
+    int malformed = 0;
+    uint8_t pack = plan_enum_packing(t, &malformed);
+    if (malformed) {
+      (void)lang_ir_issue_add(issues, "E0000", "?", SIZE_MAX,
+                              "enum type has malformed variant table");
+      failed = 1;
+      break;
+    }
+    if (pack == LANG_IR_ENUM_PACK_NONE) {
+      continue;
+    }
+    t->enum_packing = pack;
+    if (stats != NULL) {
+      stats->enum_types_packed++;
+      if (pack == LANG_IR_ENUM_PACK_BOOL) {
+        stats->enum_bool_niche_packed++;
+      } else {
+        stats->enum_word32_packed++;
+      }
+    }
+  }
+
   /* Build all plans before mutating types so type measurements see the
    * original declaration layouts and are mutually independent. */
-  int failed = 0;
   for (size_t ti = LANG_IR_PRIM_COUNT; ti < n_types && !failed; ti++) {
     LangIrType *t = &mod->types[ti];
     if (t->kind != LIR_T_STRUCT) {
@@ -520,8 +615,15 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
   }
   free(maps);
   if (failed) {
+    for (size_t ti = LANG_IR_PRIM_COUNT; ti < n_types; ti++) {
+      if (mod->types[ti].kind == LIR_T_ENUM) {
+        mod->types[ti].enum_packing = enum_old[ti];
+      }
+    }
+    free(enum_old);
     lang_ir_layout_stats_init(stats);
     return 1;
   }
+  free(enum_old);
   return 0;
 }

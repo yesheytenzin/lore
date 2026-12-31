@@ -1021,6 +1021,8 @@ LAYOUT_PROGRAM = """\
 struct Inner { flag: bool, big: i64 }
 struct Mixed { a: i32, b: i64, c: bool, d: str, inner: Inner }
 enum Shape { Empty, Point(Mixed), Pair(i32, i64) }
+enum FlagOpt { NoFlag, HasFlag(bool) }
+enum NumOpt { NoNum, HasNum(i32) }
 fn make(n: i32) -> Mixed {
   Inner q = Inner(true, 99i64);
   return Mixed(n, 123456789i64, false, "hi", q);
@@ -1059,6 +1061,16 @@ fn main() -> i32 {
     Shape::Empty => { print_i32(-1); print_nl(); }
     Shape::Point => { print_str("point"); print_nl(); }
     Shape::Pair => { print_i32(-2); print_nl(); }
+  }
+  FlagOpt fo = FlagOpt::HasFlag(true);
+  match fo {
+    FlagOpt::NoFlag => { print_i32(-4); print_nl(); }
+    FlagOpt::HasFlag(v) => { if v { print_i32(77); print_nl(); } else { print_i32(-5); print_nl(); } }
+  }
+  NumOpt no = NumOpt::HasNum(-1234);
+  match no {
+    NumOpt::NoNum => { print_i32(-6); print_nl(); }
+    NumOpt::HasNum(v) => { print_i32(v); print_nl(); }
   }
   return 0;
 }

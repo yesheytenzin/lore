@@ -4243,6 +4243,27 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
       case LIR_ENUM_NEW: {
         uint32_t variant = in->a;
         uint32_t payload = in->b;
+        int packing = lang_ir_enum_packing(mod, in->type);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          uint64_t base = packing == LANG_IR_ENUM_PACK_BOOL
+                              ? ((uint64_t)variant << 1)
+                              : ((uint64_t)variant << 32);
+          e_mov_imm(cg, A64_X9, base);
+          if (payload == 1u) {
+            emit_load_stack(&g, d - 1u, A64_X11);
+            if (packing == LANG_IR_ENUM_PACK_BOOL ||
+                mod->types[in->type].variants[variant].payload_types[0] ==
+                    LIR_T_BOOL) {
+              e_and_imm(cg, A64_X11, A64_X11, 1u);
+            } else {
+              e_lsl_imm(cg, A64_X11, A64_X11, 32u);
+              e_lsr_imm(cg, A64_X11, A64_X11, 32u);
+            }
+            e_orr_reg(cg, A64_X9, A64_X9, A64_X11);
+          }
+          emit_store_stack(&g, d - (size_t)payload, A64_X9);
+          break;
+        }
         uint32_t total_p = enum_total_payloads(mod, in->type);
         uint32_t prefix = enum_variant_prefix(mod, in->type, variant);
         uint64_t bytes = 8u * (uint64_t)(1u + total_p);
@@ -4259,15 +4280,40 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         emit_store_stack(&g, d - (size_t)payload, A64_X9);
         break;
       }
-      case LIR_ENUM_TAG:
+      case LIR_ENUM_TAG: {
+        int packing = lang_ir_enum_packing(mod, in->type);
         emit_load_stack(&g, d - 1u, A64_X9);
-        TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
-        emit_sext32(cg, A64_X9, A64_X9);
+        if (packing == LANG_IR_ENUM_PACK_BOOL) {
+          e_lsr_imm(cg, A64_X9, A64_X9, 1u);
+        } else if (packing == LANG_IR_ENUM_PACK_WORD32) {
+          e_lsr_imm(cg, A64_X9, A64_X9, 32u);
+        } else {
+          TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
+          emit_sext32(cg, A64_X9, A64_X9);
+        }
         emit_store_stack(&g, d - 1u, A64_X9);
         break;
+      }
       case LIR_ENUM_PAYLOAD: {
-        uint32_t prefix = enum_variant_prefix(mod, in->type, in->a);
+        int packing = lang_ir_enum_packing(mod, in->type);
         emit_load_stack(&g, d - 1u, A64_X9);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          uint32_t pt = mod->types[in->type]
+                            .variants[in->a]
+                            .payload_types[in->b];
+          if (packing == LANG_IR_ENUM_PACK_BOOL || pt == LIR_T_BOOL) {
+            e_and_imm(cg, A64_X9, A64_X9, 1u);
+          } else if (pt == LIR_T_I32) {
+            e_lsl_imm(cg, A64_X9, A64_X9, 32u);
+            e_asr_imm(cg, A64_X9, A64_X9, 32u);
+          } else {
+            e_lsl_imm(cg, A64_X9, A64_X9, 32u);
+            e_lsr_imm(cg, A64_X9, A64_X9, 32u);
+          }
+          emit_store_stack(&g, d - 1u, A64_X9);
+          break;
+        }
+        uint32_t prefix = enum_variant_prefix(mod, in->type, in->a);
         emit_ld_off(cg, A64_X9, A64_X9,
                     (int64_t)(8u * (size_t)(1u + prefix + in->b)));
         emit_store_stack(&g, d - 1u, A64_X9);

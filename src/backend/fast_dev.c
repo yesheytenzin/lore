@@ -97,6 +97,7 @@ typedef enum FastPatchKind {
   X(CQO, PATCH_NONE, 0, 0x48, 0x99)                                           \
   X(CDQ, PATCH_NONE, 0, 0x99)                                                 \
   X(MOV_EAX_EAX, PATCH_NONE, 0, 0x89, 0xC0)                                   \
+  X(MOV_ECX_ECX, PATCH_NONE, 0, 0x89, 0xC9)                                   \
   X(MOV_EDI_EDI, PATCH_NONE, 0, 0x89, 0xFF)                                   \
   X(MOV_EAX_EDX, PATCH_NONE, 0, 0x89, 0xD0)                                   \
   X(MOV_EDI_EAX, PATCH_NONE, 0, 0x89, 0xC7)                                   \
@@ -5924,6 +5925,7 @@ static int try_fused_local_start(EmitCtx *g, size_t pos, size_t n_in,
 
   /* Sequence A: LOAD_LOCAL; ENUM_TAG; PUSH const; CMP; JZ/JNZ. */
   if (op1->op == LIR_ENUM_TAG && pos + 4u < n_in &&
+      lang_ir_enum_packing(g->mod, op1->type) == LANG_IR_ENUM_PACK_NONE &&
       is_target[pos + 2u] == 0u && is_target[pos + 3u] == 0u &&
       is_target[pos + 4u] == 0u && skip[pos + 2u] == 0u &&
       skip[pos + 3u] == 0u && skip[pos + 4u] == 0u &&
@@ -6086,7 +6088,9 @@ static int try_fused_local_start(EmitCtx *g, size_t pos, size_t n_in,
   }
 
   /* Sequence D: LOAD_LOCAL; STRUCT_GET / ENUM_PAYLOAD. */
-  if (op1->op == LIR_STRUCT_GET || op1->op == LIR_ENUM_PAYLOAD) {
+  if (op1->op == LIR_STRUCT_GET ||
+      (op1->op == LIR_ENUM_PAYLOAD &&
+       lang_ir_enum_packing(g->mod, op1->type) == LANG_IR_ENUM_PACK_NONE)) {
     int64_t fld = 0;
     if (op1->op == LIR_STRUCT_GET) {
       fld = 8 * (int64_t)op1->a;
@@ -6108,7 +6112,8 @@ static int try_fused_local_start(EmitCtx *g, size_t pos, size_t n_in,
   }
 
   /* Sequence C: LOAD_LOCAL; ENUM_TAG. */
-  if (op1->op == LIR_ENUM_TAG && ld->type == op1->type) {
+  if (op1->op == LIR_ENUM_TAG && ld->type == op1->type &&
+      lang_ir_enum_packing(g->mod, op1->type) == LANG_IR_ENUM_PACK_NONE) {
     fused_cache_reset(g, d,
                       live_row_for(&g->an, g->an.live_out, pos + 1u));
     uint64_t imms[4] = {(uint64_t)(uint32_t)d_lhs, 0, 0, 0};
@@ -7594,6 +7599,27 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         preflush_canonical(&g, pos);
         uint32_t variant = in->a;
         uint32_t payload = in->b;
+        int packing = lang_ir_enum_packing(mod, in->type);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          cache_drop(&g);
+          uint64_t base = packing == LANG_IR_ENUM_PACK_BOOL
+                              ? ((uint64_t)variant << 1)
+                              : ((uint64_t)variant << 32);
+          fd_imm64(fd, TPL_MOV_IMM64_RAX, base);
+          if (payload == 1u) {
+            fd_disp(fd, TPL_MOV_RBP_TO_RCX, fn_slot_off(&g, d - 1u));
+            if (packing == LANG_IR_ENUM_PACK_BOOL ||
+                mod->types[in->type].variants[variant].payload_types[0] ==
+                    LIR_T_BOOL) {
+              fd_imm32(fd, TPL_AND_RCX_IMM32, 1u);
+            } else {
+              fd_plain(fd, TPL_MOV_ECX_ECX);
+            }
+            fd_plain(fd, TPL_OR_RAX_RCX);
+          }
+          fd_disp(fd, TPL_MOV_RAX_TO_RBP, fn_slot_off(&g, d - (size_t)payload));
+          break;
+        }
         uint32_t total_p = enum_total_payloads(mod, in->type);
         uint32_t prefix = enum_variant_prefix(mod, in->type, variant);
         uint64_t bytes = 8u * (uint64_t)(1u + total_p);
@@ -7611,15 +7637,38 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         fd_disp(fd, TPL_MOV_R8_TO_RBP, fn_slot_off(&g, d - (size_t)payload));
         break;
       }
-      case LIR_ENUM_TAG:
+      case LIR_ENUM_TAG: {
+        int packing = lang_ir_enum_packing(mod, in->type);
         emit_load_slot_rax(&g, d - 1u);
-        fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
-        fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+        if (packing == LANG_IR_ENUM_PACK_BOOL) {
+          fd_imm8(fd, TPL_SHR_RAX_IMM8, 1u);
+        } else if (packing == LANG_IR_ENUM_PACK_WORD32) {
+          fd_imm8(fd, TPL_SHR_RAX_IMM8, 32u);
+        } else {
+          fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+          fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+        }
         cache_set_result(&g, d - 1u);
         break;
+      }
       case LIR_ENUM_PAYLOAD: {
-        uint32_t prefix = enum_variant_prefix(mod, in->type, in->a);
+        int packing = lang_ir_enum_packing(mod, in->type);
         emit_load_slot_rax(&g, d - 1u);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          uint32_t pt = mod->types[in->type]
+                            .variants[in->a]
+                            .payload_types[in->b];
+          if (packing == LANG_IR_ENUM_PACK_BOOL || pt == LIR_T_BOOL) {
+            fd_imm32(fd, TPL_AND_RAX_IMM32, 1u);
+          } else if (pt == LIR_T_I32) {
+            fd_plain(fd, TPL_MOVSXD_RAX_EAX);
+          } else {
+            fd_plain(fd, TPL_MOV_EAX_EAX);
+          }
+          cache_set_result(&g, d - 1u);
+          break;
+        }
+        uint32_t prefix = enum_variant_prefix(mod, in->type, in->a);
         fd_disp(fd, TPL_MOV_RAX_DISP_TO_RAX,
                 (int32_t)(8u * (size_t)(1u + prefix + in->b)));
         cache_set_result(&g, d - 1u);

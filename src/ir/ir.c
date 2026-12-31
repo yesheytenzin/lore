@@ -178,6 +178,14 @@ void lang_ir_issues_print(FILE *out, const LangIrIssueList *list,
 /* Types and builtins                                                     */
 /* ---------------------------------------------------------------------- */
 
+int lang_ir_enum_packing(const LangIrModule *mod, uint32_t type) {
+  if (mod == NULL || type >= mod->n_types ||
+      mod->types[type].kind != LIR_T_ENUM) {
+    return LANG_IR_ENUM_PACK_NONE;
+  }
+  return (int)mod->types[type].enum_packing;
+}
+
 int lang_ir_type_is_integer(const LangIrModule *mod, uint32_t type) {
   if (mod == NULL || type >= mod->n_types) {
     return 0;

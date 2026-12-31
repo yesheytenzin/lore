@@ -857,6 +857,9 @@ static void emit_type_defs(const LangIrModule *m, FILE *out) {
         fputs(fb, out);
       }
       fputs(" }\n", out);
+    } else if (t->kind == LIR_T_ENUM && t->enum_packing != 0u) {
+      fprintf(out, "%%lang.t%zu = type i64\n", i);
+      continue;
     } else if (t->kind == LIR_T_ENUM) {
       fprintf(out, "%%lang.t%zu = type { i32", i);
       if (t->n_variants == 0) {
@@ -2119,6 +2122,41 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         type_text(m, in->type, ety, sizeof(ety));
         uint32_t variant = in->a;
         uint32_t count = in->b;
+        int packing = lang_ir_enum_packing(m, in->type);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          char cur[32];
+          uint64_t base = packing == LANG_IR_ENUM_PACK_BOOL
+                              ? ((uint64_t)variant << 1)
+                              : ((uint64_t)variant << 32);
+          new_temp(&E, cur, sizeof(cur));
+          fprintf(out, "  %s = or i64 0, %llu\n", cur,
+                  (unsigned long long)base);
+          if (variant < t->n_variants && count == 1u &&
+              t->variants[variant].n_payload == 1u) {
+            uint32_t pt = t->variants[variant].payload_types[0];
+            char pv[32];
+            emit_load_slot(&E, d - (size_t)count + 1u, pt, pv, sizeof(pv));
+            char wide[32];
+            new_temp(&E, wide, sizeof(wide));
+            if (pt == LIR_T_BOOL) {
+              fprintf(out, "  %s = zext i1 %s to i64\n", wide, pv);
+            } else {
+              fprintf(out, "  %s = zext i32 %s to i64\n", wide, pv);
+            }
+            if (packing == LANG_IR_ENUM_PACK_BOOL || pt == LIR_T_BOOL) {
+              char masked[32];
+              new_temp(&E, masked, sizeof(masked));
+              fprintf(out, "  %s = and i64 %s, 1\n", masked, wide);
+              snprintf(wide, sizeof(wide), "%s", masked);
+            }
+            char next[32];
+            new_temp(&E, next, sizeof(next));
+            fprintf(out, "  %s = or i64 %s, %s\n", next, cur, wide);
+            snprintf(cur, sizeof(cur), "%s", next);
+          }
+          fprintf(out, "  store %s %s, ptr %s\n", ety, cur, resslot);
+          break;
+        }
         char cur[32];
         new_temp(&E, cur, sizeof(cur));
         fprintf(out, "  %s = insertvalue %s zeroinitializer, i32 %u, 0\n",
@@ -2149,12 +2187,22 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         char eslot[64];
         char agg[32];
         char tag[32];
+        int packing = lang_ir_enum_packing(m, in->type);
         type_text(m, in->type, ety, sizeof(ety));
         slot_ref(eslot, sizeof(eslot), d, in->type);
         new_temp(&E, agg, sizeof(agg));
         fprintf(out, "  %s = load %s, ptr %s\n", agg, ety, eslot);
         new_temp(&E, tag, sizeof(tag));
-        fprintf(out, "  %s = extractvalue %s %s, 0\n", tag, ety, agg);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          unsigned shift = packing == LANG_IR_ENUM_PACK_BOOL ? 1u : 32u;
+          fprintf(out, "  %s = lshr i64 %s, %u\n", tag, agg, shift);
+          char t32[32];
+          new_temp(&E, t32, sizeof(t32));
+          fprintf(out, "  %s = trunc i64 %s to i32\n", t32, tag);
+          snprintf(tag, sizeof(tag), "%s", t32);
+        } else {
+          fprintf(out, "  %s = extractvalue %s %s, 0\n", tag, ety, agg);
+        }
         emit_store_slot(&E, rdepth, rtype, tag);
         break;
       }
@@ -2166,14 +2214,26 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         char agg[32];
         char val[32];
         uint32_t vtype = t->variants[in->a].payload_types[in->b];
+        int packing = lang_ir_enum_packing(m, in->type);
         type_text(m, in->type, ety, sizeof(ety));
         type_text(m, vtype, pt, sizeof(pt));
         slot_ref(eslot, sizeof(eslot), d, in->type);
         new_temp(&E, agg, sizeof(agg));
         fprintf(out, "  %s = load %s, ptr %s\n", agg, ety, eslot);
         new_temp(&E, val, sizeof(val));
-        fprintf(out, "  %s = extractvalue %s %s, %u, %u\n", val, ety,
-                agg, (unsigned)(1u + in->a), (unsigned)in->b);
+        if (packing != LANG_IR_ENUM_PACK_NONE) {
+          if (packing == LANG_IR_ENUM_PACK_BOOL || vtype == LIR_T_BOOL) {
+            char masked[32];
+            new_temp(&E, masked, sizeof(masked));
+            fprintf(out, "  %s = and i64 %s, 1\n", masked, agg);
+            fprintf(out, "  %s = trunc i64 %s to i1\n", val, masked);
+          } else {
+            fprintf(out, "  %s = trunc i64 %s to i32\n", val, agg);
+          }
+        } else {
+          fprintf(out, "  %s = extractvalue %s %s, %u, %u\n", val, ety,
+                  agg, (unsigned)(1u + in->a), (unsigned)in->b);
+        }
         emit_store_slot(&E, rdepth, rtype, val);
         break;
       }
