@@ -42,7 +42,10 @@ void lang_ir_min_size_stats_init(LangIrMinSizeStats *stats);
 | `strings_deduped` | Equal live strings merged. |
 | `types_before/after/removed` | Type table size and unused non-primitive aggregate types compacted away. Primitives `0..7` are always kept. |
 | `locals_before/after/removed` | Total local-table entries (including parameters) before/after and total decrease (locals of dead/folded functions plus pruned unused locals in surviving functions). |
-| `instrs_before/after/removed` | Total instructions across functions (includes unreachable-block removal, dead-stack cleanup and dead-store lowering). |
+| `instrs_before/after/removed` | Total instructions across functions (includes unreachable-block removal, branch/jump cleanup, dead-stack cleanup and dead-store lowering). |
+| `jumps_threaded` | Jumps retargeted past label-only trampoline blocks. |
+| `jumps_removed` | Unconditional jumps removed because their target is the fallthrough label. |
+| `conditionals_folded` | Conditional branches to the fallthrough lowered to a stack-balancing `POP`. |
 
 The pass is deterministic: it is a pure function of the input IR, with no
 timestamps, pointer ordering, randomness or host-endianness dependence.
@@ -79,6 +82,24 @@ are densely renumbered with all `LABEL`/`JMP`/`JZ`/`JNZ` operands rewritten.
 This deterministic cold-block removal runs before function reachability, so a
 call that only existed in an unreachable block no longer keeps its callee
 alive. Extern declarations have no body and are untouched.
+
+### 1b. Branch layout / jump cleanup
+
+A size-oriented CFG cleanup runs even at `-O0 --min-size` (where the optimizer
+is a no-op) and is alternated with unreachable-block removal to a bounded
+fixed point:
+
+- jumps whose target label is resolved through one or more label-only
+  trampoline blocks (`L: JMP M`) are retargeted to the final target;
+- unconditional `JMP L` whose target label is in the immediate fallthrough
+  label chain after the jump is deleted;
+- a conditional `JZ/JNZ L` to that same fallthrough target is replaced with a
+  stack-balancing `POP` (the condition value is still evaluated, only the
+  branch disappears).
+
+All three preserve evaluation order, trap behavior and stack shapes, and
+threading can expose now-unreachable trampoline blocks that the re-run
+reachability phase collects.
 
 ### 2. Dead-stack cleanup, dead globals and strings (fixed point)
 
@@ -321,8 +342,12 @@ python3 tests/backend/test_min_size.py
   constant-folding pass; non-trapping proofs beyond literal constants are left
   to earlier optimization passes.
 - Unreachable-block removal is per-function CFG reachability; it does not
-  propagate constants through branches or merge/split cold blocks. All
-  surviving labels are preserved and compacted; dead labels are removed.
+  propagate constants through branches or reorder/split blocks for profile
+  layout. Branch cleanup does remove fallthrough jumps, fold
+  branch-to-fallthrough conditionals to `POP`, and thread label-only
+  trampolines, including at `-O0 --min-size`. All surviving reachable labels
+  are preserved and compacted on dead-block removal; source-order layout is
+  otherwise retained.
 - Unused locals are non-parameter local-table entries with no
   `LOAD_LOCAL`/`STORE_LOCAL` reference. Write-only locals still referenced by a
   `STORE_LOCAL` are kept because stores may evaluate trapping/side-effecting

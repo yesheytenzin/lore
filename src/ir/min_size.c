@@ -344,6 +344,173 @@ static int phase_unreachable_blocks(LangIrModule *mod,
 }
 
 /* ---------------------------------------------------------------------- */
+/* Branch layout / jump cleanup for min-size                             */
+/* ---------------------------------------------------------------------- */
+
+/* Size-oriented control-flow cleanup that runs even when the optimizer is
+ * not enabled (e.g. `--min-size` at -O0):
+ *  - thread jumps through label-only trampoline blocks (JMP chains);
+ *  - delete unconditional jumps whose target label is the fallthrough
+ *    instruction (immediately following, modulo label-only chains);
+ *  - lower conditional branches to the fallthrough into a stack-balancing
+ *    POP (the condition is still evaluated, only the branch disappears).
+ * All transformations preserve evaluation, trap order and stack shape.
+ * The surrounding driver re-runs CFG reachability afterwards so trampoline
+ * blocks made unreachable by threading are collected too. */
+static int phase_branch_layout(LangIrModule *mod, LangIrMinSizeStats *st,
+                               LangIrIssueList *issues, int *out_changed) {
+  *out_changed = 0;
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    LangIrFunction *fn = &mod->funcs[fi];
+    if (fn->is_extern || fn->n_instrs == 0u || fn->n_labels == 0u) {
+      continue;
+    }
+    size_t n = fn->n_instrs;
+    size_t nl = (size_t)fn->n_labels;
+    size_t *label_pos = (size_t *)ms_malloc(nl, sizeof(size_t));
+    uint8_t *remove = (uint8_t *)ms_calloc(n, sizeof(uint8_t));
+    if (label_pos == NULL || remove == NULL) {
+      free(label_pos);
+      free(remove);
+      ms_issue_oom(issues);
+      return 1;
+    }
+    for (size_t l = 0; l < nl; l++) {
+      label_pos[l] = SIZE_MAX;
+    }
+    for (size_t i = 0; i < n; i++) {
+      const LangIrInstr *in = &fn->instrs[i];
+      if (in->op == LIR_LABEL) {
+        if ((size_t)in->a >= nl || label_pos[in->a] != SIZE_MAX) {
+          free(label_pos);
+          free(remove);
+          ms_issue_internal(issues, "invalid label definition");
+          return 1;
+        }
+        label_pos[in->a] = i;
+      }
+    }
+    int changed = 0;
+    /* Thread jumps whose target lands on a label-only trampoline. */
+    for (size_t i = 0; i < n; i++) {
+      LangIrInstr *in = &fn->instrs[i];
+      if (in->op != LIR_JMP && in->op != LIR_JZ && in->op != LIR_JNZ) {
+        continue;
+      }
+      if ((size_t)in->a >= nl || label_pos[in->a] == SIZE_MAX) {
+        continue;
+      }
+      uint32_t orig = in->a;
+      uint32_t cur = orig;
+      for (size_t hop = 0; hop < nl; hop++) {
+        size_t pos = label_pos[cur];
+        if (pos == SIZE_MAX) {
+          break;
+        }
+        size_t scan = pos;
+        while (scan < n && fn->instrs[scan].op == LIR_LABEL) {
+          scan++;
+        }
+        if (scan >= n || fn->instrs[scan].op != LIR_JMP) {
+          break;
+        }
+        uint32_t next = fn->instrs[scan].a;
+        if ((size_t)next >= nl || next == cur || next == orig) {
+          break;
+        }
+        cur = next;
+      }
+      if (cur != orig) {
+        in->a = cur;
+        changed = 1;
+        if (st != NULL) {
+          st->jumps_threaded++;
+        }
+      }
+    }
+    /* Drop jumps (and simplify conditionals) to the fallthrough target. */
+    for (size_t i = 0; i < n; i++) {
+      LangIrInstr *in = &fn->instrs[i];
+      if (in->op != LIR_JMP && in->op != LIR_JZ && in->op != LIR_JNZ) {
+        continue;
+      }
+      if ((size_t)in->a >= nl) {
+        continue;
+      }
+      size_t pos = label_pos[in->a];
+      if (pos == SIZE_MAX || pos <= i) {
+        continue;
+      }
+      size_t scan = i + 1u;
+      while (scan < n && fn->instrs[scan].op == LIR_LABEL) {
+        scan++;
+      }
+      if (pos >= scan) {
+        continue;
+      }
+      if (in->op == LIR_JMP) {
+        remove[i] = 1u;
+        if (st != NULL) {
+          st->jumps_removed++;
+        }
+      } else {
+        uint32_t line = in->line;
+        uint32_t col = in->col;
+        memset(in, 0, sizeof(*in));
+        in->op = LIR_POP;
+        in->type = LANG_IR_NO_INDEX;
+        in->a = LANG_IR_NO_INDEX;
+        in->line = line;
+        in->col = col;
+        if (st != NULL) {
+          st->conditionals_folded++;
+        }
+      }
+      changed = 1;
+    }
+    int any_removed = 0;
+    for (size_t i = 0; i < n; i++) {
+      if (remove[i]) {
+        any_removed = 1;
+        break;
+      }
+    }
+    if (any_removed) {
+      size_t kept = 0;
+      for (size_t i = 0; i < n; i++) {
+        if (!remove[i]) {
+          kept++;
+        }
+      }
+      LangIrInstr *ni =
+          (LangIrInstr *)ms_malloc(kept == 0u ? 1u : kept,
+                                   sizeof(LangIrInstr));
+      if (ni == NULL) {
+        free(label_pos);
+        free(remove);
+        ms_issue_oom(issues);
+        return 1;
+      }
+      size_t out = 0;
+      for (size_t i = 0; i < n; i++) {
+        if (!remove[i]) {
+          ni[out++] = fn->instrs[i];
+        }
+      }
+      free(fn->instrs);
+      fn->instrs = ni;
+      fn->n_instrs = kept;
+    }
+    free(label_pos);
+    free(remove);
+    if (changed) {
+      *out_changed = 1;
+    }
+  }
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
 /* Dead pure stack-expression cleanup                                     */
 /* ---------------------------------------------------------------------- */
 
@@ -1917,6 +2084,18 @@ int lang_ir_min_size_module(LangIrModule *mod, LangIrMinSizeStats *stats,
 
   if (phase_unreachable_blocks(mod, issues) != 0) {
     return 1;
+  }
+  for (int round = 0; round < 8; round++) {
+    int branch_changed = 0;
+    if (phase_branch_layout(mod, &st, issues, &branch_changed) != 0) {
+      return 1;
+    }
+    if (!branch_changed) {
+      break;
+    }
+    if (phase_unreachable_blocks(mod, issues) != 0) {
+      return 1;
+    }
   }
 
   size_t nf = mod->n_funcs;

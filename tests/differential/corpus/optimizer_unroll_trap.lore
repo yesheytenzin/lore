@@ -1,0 +1,13 @@
+// Differential corpus: a loop unrolled at -O2 must preserve the exact R0003
+// divide-by-zero trap and prior stdout ordering.
+fn main() -> i32 {
+  i32 i = 0;
+  i32 s = 0;
+  while i < 3 {
+    s = s + (10 / (i - 2));
+    i = i + 1;
+  }
+  print_i32(s);
+  print_nl();
+  return 0;
+}

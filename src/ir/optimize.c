@@ -826,10 +826,32 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
         sim_push(&sim, cval_unknown(pt));
         break;
       }
-      case LIR_CAST:
-        (void)sim_pop(&sim);
-        sim_push(&sim, cval_unknown(in->type));
+      case LIR_CAST: {
+        CVal a = sim_pop(&sim);
+        uint32_t src_kind = in->b & LANG_IR_CAST_SRC_MASK;
+        if (in->a == src_kind && in->type != LIR_T_VOID &&
+            in->type != LANG_IR_NO_INDEX) {
+          /* Same-kind cast is an identity conversion and cannot trap. Keep
+           * the operand value (and its constant fact) on the stack. */
+          uint32_t line = in->line;
+          uint32_t col = in->col;
+          memset(in, 0, sizeof(*in));
+          in->op = LIR_NOP;
+          in->type = LANG_IR_NO_INDEX;
+          in->a = LANG_IR_NO_INDEX;
+          in->line = line;
+          in->col = col;
+          changed = 1;
+          if (st != NULL) {
+            st->algebraic_simplifications++;
+            st->checks_elided++;
+          }
+          sim_push(&sim, a);
+        } else {
+          sim_push(&sim, cval_unknown(in->type));
+        }
         break;
+      }
       case LIR_STR_LEN: {
         CVal a = sim_pop(&sim);
         if (a.known && a.owns_prod && a.type == LIR_T_STR &&
@@ -1931,6 +1953,75 @@ static int strength_pass(LangIrFunction *fn, int *out_changed,
     if (!is_integer_type(t) || rhs->type != t) {
       continue;
     }
+    /* Proof-backed strength reduction for unsigned DIV/MOD by a literal
+     * non-zero power of two. The original divisor is provably non-zero so
+     * the R0003 divide-by-zero check and R0002 signed overflow path cannot
+     * fire; exact unsigned division/remainder equals shift/mask. */
+    if ((op->op == LIR_DIV || op->op == LIR_MOD) &&
+        (t == LIR_T_U32 || t == LIR_T_U64)) {
+      int have_val = 0;
+      uint64_t val = 0;
+      if (t == LIR_T_U32 && rhs->op == LIR_PUSH_U32) {
+        val = rhs->u64;
+        have_val = 1;
+      } else if (t == LIR_T_U64 && rhs->op == LIR_PUSH_U64) {
+        val = rhs->u64;
+        have_val = 1;
+      }
+      if (have_val && val != 0u && (val & (val - 1u)) == 0u) {
+        uint64_t shift = 0u;
+        while ((val >> shift) > 1u) {
+          shift++;
+        }
+        if (op->op == LIR_DIV) {
+          rhs->u64 = shift;
+          op->op = LIR_SHR;
+        } else {
+          rhs->u64 = val - 1u;
+          op->op = LIR_BITAND;
+        }
+        changed = 1;
+        if (st != NULL) {
+          st->strength_reductions++;
+          st->checks_elided++;
+        }
+        i++;
+        continue;
+      }
+    }
+    /* Integer x * 0 is exactly zero and cannot overflow; drop the already
+     * evaluated operand with POP and materialize a typed literal zero. */
+    if (op->op == LIR_MUL && push_is_int_zero(rhs)) {
+      LangIrInstr orig = *op;
+      CVal z = cval_unknown(t);
+      z.known = 1;
+      set_pop(rhs);
+      set_const_instr(op, &z, &orig);
+      changed = 1;
+      if (st != NULL) {
+        st->strength_reductions++;
+        st->algebraic_simplifications++;
+        st->checks_elided++;
+      }
+      i++;
+      continue;
+    }
+    /* Integer x % 1 is exactly zero without any possible overflow/trap. */
+    if (op->op == LIR_MOD && push_is_int_one(rhs)) {
+      LangIrInstr orig = *op;
+      CVal z = cval_unknown(t);
+      z.known = 1;
+      set_pop(rhs);
+      set_const_instr(op, &z, &orig);
+      changed = 1;
+      if (st != NULL) {
+        st->strength_reductions++;
+        st->algebraic_simplifications++;
+        st->checks_elided++;
+      }
+      i++;
+      continue;
+    }
     int identity = 0;
     switch (op->op) {
       case LIR_ADD:
@@ -1966,6 +2057,348 @@ static int strength_pass(LangIrFunction *fn, int *out_changed,
     compact_nops(fn, &changed);
   }
   *out_changed = changed;
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Bounded counted-loop unrolling (-O2/-O3)                               */
+/* ---------------------------------------------------------------------- */
+
+/* Recognize simple canonical counted loops and fully unroll them when the
+ * trip count is statically bounded by literal constants:
+ *   label L
+ *     load iv; push limit; <cmp>; jz/jnz exit
+ *     <body without labels/jumps/returns>
+ *     load iv; push step; add/sub; dup; store iv; pop; jmp L
+ *   label exit
+ * The initial iv constant must be established in the fallthrough preheader
+ * block and L must have no other incoming jumps. Every intermediate
+ * increment is evaluated with checked constant folding; if any increment
+ * could trap or more than LOOP_UNROLL_MAX_ITERS iterations are possible the
+ * loop is left untouched so exact R0002/R0003 trap behavior is preserved. */
+
+#define LOOP_UNROLL_MAX_ITERS 8u
+#define LOOP_UNROLL_MAX_BODY 32u
+#define LOOP_UNROLL_MAX_FUNC 4096u
+
+static int unroll_int_literal(const LangIrInstr *in, uint32_t t, CVal *out) {
+  if (in->type != t) {
+    return 0;
+  }
+  if ((t == LIR_T_I32 && in->op != LIR_PUSH_I32) ||
+      (t == LIR_T_I64 && in->op != LIR_PUSH_I64) ||
+      (t == LIR_T_U32 && in->op != LIR_PUSH_U32) ||
+      (t == LIR_T_U64 && in->op != LIR_PUSH_U64)) {
+    return 0;
+  }
+  *out = cval_from_push(in);
+  out->known = 1;
+  return 1;
+}
+
+static int unroll_eval_cmp(LangIrModule *m, LangIrOp cmp, uint32_t t,
+                           const CVal *a, const CVal *b, int *out_true) {
+  LangIrInstr in;
+  memset(&in, 0, sizeof(in));
+  in.op = cmp;
+  in.type = t;
+  CVal res;
+  memset(&res, 0, sizeof(res));
+  if (!fold_binary(m, &in, a, b, &res)) {
+    return 0;
+  }
+  *out_true = res.u64 != 0;
+  return 1;
+}
+
+static int unroll_eval_step(LangIrModule *m, LangIrOp op, uint32_t t,
+                            const CVal *cur, const CVal *step, CVal *out) {
+  LangIrInstr in;
+  memset(&in, 0, sizeof(in));
+  in.op = op;
+  in.type = t;
+  CVal res;
+  memset(&res, 0, sizeof(res));
+  if (!fold_binary(m, &in, cur, step, &res) || !res.known) {
+    return 0;
+  }
+  res.type = t;
+  res.owns_prod = 0;
+  res.prod = 0;
+  res.alias_known = 0;
+  res.alias_local = 0;
+  *out = res;
+  return 1;
+}
+
+/* Returns 1 and applies unroll, 0 when no eligible loop, -1 on OOM. */
+static int loop_unroll_once(LangIrModule *m, size_t fi,
+                            LangIrFunction *fn, LangIrOptimizeStats *st) {
+  size_t n = fn->n_instrs;
+  if (n < 8u || fn->n_labels == 0) {
+    return 0;
+  }
+  size_t nl = fn->n_locals;
+  for (size_t h = 0; h < n; h++) {
+    const LangIrInstr *hdr = &fn->instrs[h];
+    if (hdr->op != LIR_LABEL || hdr->a >= fn->n_labels) {
+      continue;
+    }
+    uint32_t loop_label = hdr->a;
+    if (h + 7u >= n) {
+      continue;
+    }
+    /* Condition: load iv; push limit; cmp; jz/jnz exit. */
+    size_t p = h + 1u;
+    if (fn->instrs[p].op != LIR_LOAD_LOCAL) {
+      continue;
+    }
+    uint32_t iv = fn->instrs[p].a;
+    if (iv >= nl) {
+      continue;
+    }
+    uint32_t t = fn->locals[iv].type;
+    if (!is_integer_type(t) || fn->instrs[p].type != t) {
+      continue;
+    }
+    CVal limit;
+    if (!unroll_int_literal(&fn->instrs[p + 1u], t, &limit)) {
+      continue;
+    }
+    LangIrOp cmp = fn->instrs[p + 2u].op;
+    if ((cmp != LIR_LT && cmp != LIR_LE && cmp != LIR_GT &&
+         cmp != LIR_GE && cmp != LIR_EQ && cmp != LIR_NE) ||
+        fn->instrs[p + 2u].type != t) {
+      continue;
+    }
+    LangIrOp cond_op = fn->instrs[p + 3u].op;
+    if (cond_op != LIR_JZ && cond_op != LIR_JNZ) {
+      continue;
+    }
+    uint32_t exit_label = fn->instrs[p + 3u].a;
+    size_t cond_end = p + 3u;
+    size_t body_start = cond_end + 1u;
+    /* Find the single backedge to this header. */
+    size_t latch = SIZE_MAX;
+    int bad_backedge = 0;
+    for (size_t i = h + 1u; i < n; i++) {
+      LangIrOp op = fn->instrs[i].op;
+      if ((op == LIR_JMP || op == LIR_JZ || op == LIR_JNZ) &&
+          fn->instrs[i].a == loop_label) {
+        if (op != LIR_JMP || latch != SIZE_MAX) {
+          bad_backedge = 1;
+          break;
+        }
+        latch = i;
+      }
+    }
+    if (bad_backedge || latch == SIZE_MAX || latch <= cond_end + 6u) {
+      continue;
+    }
+    if (latch + 1u >= n || fn->instrs[latch + 1u].op != LIR_LABEL ||
+        fn->instrs[latch + 1u].a != exit_label) {
+      continue;
+    }
+    /* Parse the canonical latch increment at the end of the body. */
+    size_t q = latch;
+    while (q > body_start && fn->instrs[q - 1u].op == LIR_NOP) {
+      q--;
+    }
+    if (q < body_start + 6u) {
+      continue;
+    }
+    size_t inc_start = q - 6u;
+    const LangIrInstr *inc = &fn->instrs[inc_start];
+    const LangIrInstr *step_push = &fn->instrs[inc_start + 1u];
+    const LangIrInstr *step_op = &fn->instrs[inc_start + 2u];
+    const LangIrInstr *dup = &fn->instrs[inc_start + 3u];
+    const LangIrInstr *store = &fn->instrs[inc_start + 4u];
+    const LangIrInstr *pop = &fn->instrs[inc_start + 5u];
+    CVal step;
+    if (inc->op != LIR_LOAD_LOCAL || inc->a != iv || inc->type != t ||
+        !unroll_int_literal(step_push, t, &step) ||
+        (step_op->op != LIR_ADD && step_op->op != LIR_SUB) ||
+        step_op->type != t || dup->op != LIR_DUP ||
+        store->op != LIR_STORE_LOCAL || store->a != iv || store->type != t ||
+        pop->op != LIR_POP) {
+      continue;
+    }
+    /* Body must be structured straight-line code that writes iv only via
+     * the removed latch increment. */
+    int body_ok = 1;
+    size_t per_iter = 0u;
+    for (size_t i = body_start; i < inc_start; i++) {
+      LangIrOp op = fn->instrs[i].op;
+      if (op == LIR_LABEL || op == LIR_JMP || op == LIR_JZ ||
+          op == LIR_JNZ || op == LIR_RET) {
+        body_ok = 0;
+        break;
+      }
+      if ((op == LIR_STORE_LOCAL && fn->instrs[i].a == iv)) {
+        body_ok = 0;
+        break;
+      }
+      if (op != LIR_NOP) {
+        per_iter++;
+      }
+    }
+    if (!body_ok || per_iter > LOOP_UNROLL_MAX_BODY) {
+      continue;
+    }
+    /* Locate the preheader block and prove the initial iv value. */
+    size_t pre_start = h;
+    while (pre_start > 0) {
+      LangIrOp op = fn->instrs[pre_start - 1u].op;
+      if (op == LIR_LABEL || op == LIR_JMP || op == LIR_JZ ||
+          op == LIR_JNZ || op == LIR_RET) {
+        break;
+      }
+      pre_start--;
+    }
+    if (pre_start >= h) {
+      continue;
+    }
+    size_t sp = SIZE_MAX;
+    for (size_t i = h; i > pre_start; i--) {
+      const LangIrInstr *in_i = &fn->instrs[i - 1u];
+      if (in_i->op == LIR_STORE_LOCAL && in_i->a == iv) {
+        sp = i - 1u;
+        break;
+      }
+    }
+    if (sp == SIZE_MAX) {
+      continue;
+    }
+    CVal init;
+    int have_init = 0;
+    if (sp > pre_start && unroll_int_literal(&fn->instrs[sp - 1u], t, &init)) {
+      have_init = 1;
+    } else if (sp >= pre_start + 2u && sp + 1u < h &&
+               fn->instrs[sp - 1u].op == LIR_DUP &&
+               fn->instrs[sp + 1u].op == LIR_POP &&
+               unroll_int_literal(&fn->instrs[sp - 2u], t, &init)) {
+      have_init = 1;
+    }
+    if (!have_init) {
+      continue;
+    }
+    /* Evaluate the constant trip count. */
+    CVal iter_vals[LOOP_UNROLL_MAX_ITERS];
+    CVal cur = init;
+    size_t count = 0u;
+    int reject = 0;
+    for (;;) {
+      int cmp_true = 0;
+      if (!unroll_eval_cmp(m, cmp, t, &cur, &limit, &cmp_true)) {
+        reject = 1;
+        break;
+      }
+      int enter = cond_op == LIR_JZ ? cmp_true : !cmp_true;
+      if (!enter) {
+        break;
+      }
+      if (count >= LOOP_UNROLL_MAX_ITERS) {
+        reject = 1;
+        break;
+      }
+      CVal next;
+      if (!unroll_eval_step(m, step_op->op, t, &cur, &step, &next)) {
+        /* An increment could overflow/trap: keep the original loop so the
+         * exact runtime trap is preserved. */
+        reject = 1;
+        break;
+      }
+      iter_vals[count++] = cur;
+      cur = next;
+    }
+    if (reject) {
+      continue;
+    }
+    size_t removed = latch - h + 1u;
+    size_t repl_len = 1u + count * per_iter + (count > 0u ? 2u : 0u);
+    if (removed > n || n - removed > SIZE_MAX - repl_len) {
+      continue;
+    }
+    size_t new_n = n - removed + repl_len;
+    if (new_n > LOOP_UNROLL_MAX_FUNC) {
+      continue;
+    }
+    LangIrInstr *ni =
+        (LangIrInstr *)malloc(new_n * sizeof(LangIrInstr));
+    if (ni == NULL) {
+      return -1;
+    }
+    size_t out = 0u;
+    for (size_t i = 0; i < h; i++) {
+      ni[out++] = fn->instrs[i];
+    }
+    ni[out++] = fn->instrs[h]; /* preserve label L (dense label table) */
+    for (size_t k = 0; k < count; k++) {
+      for (size_t i = body_start; i < inc_start; i++) {
+        const LangIrInstr *src = &fn->instrs[i];
+        if (src->op == LIR_NOP) {
+          continue;
+        }
+        LangIrInstr copy = *src;
+        if (copy.op == LIR_LOAD_LOCAL && copy.a == iv) {
+          set_const_instr(&copy, &iter_vals[k], src);
+        }
+        ni[out++] = copy;
+      }
+    }
+    if (count > 0u) {
+      const LangIrInstr *orig = &fn->instrs[latch];
+      LangIrInstr push;
+      set_const_instr(&push, &cur, orig);
+      ni[out++] = push;
+      LangIrInstr st_iv;
+      memset(&st_iv, 0, sizeof(st_iv));
+      st_iv.op = LIR_STORE_LOCAL;
+      st_iv.type = t;
+      st_iv.a = iv;
+      st_iv.line = orig->line;
+      st_iv.col = orig->col;
+      ni[out++] = st_iv;
+    }
+    for (size_t i = latch + 1u; i < n; i++) {
+      ni[out++] = fn->instrs[i];
+    }
+    if (out != new_n) {
+      free(ni);
+      return -1;
+    }
+    free(fn->instrs);
+    fn->instrs = ni;
+    fn->n_instrs = new_n;
+    if (st != NULL) {
+      st->loops_unrolled++;
+      st->loop_unrolled_iterations += count;
+      if (new_n > n) {
+        st->loop_unroll_instrs_added += new_n - n;
+      }
+      (void)fi;
+    }
+    return 1;
+  }
+  return 0;
+}
+
+static int loop_unroll_pass(LangIrModule *mod, LangIrOptimizeStats *st) {
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    LangIrFunction *fn = &mod->funcs[fi];
+    if (fn->is_extern) {
+      continue;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+      int rc = loop_unroll_once(mod, fi, fn, st);
+      if (rc < 0) {
+        return -1;
+      }
+      if (rc == 0) {
+        break;
+      }
+    }
+  }
   return 0;
 }
 
@@ -2864,6 +3297,23 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
       return 1;
     }
     if (local.inline_sites != sites_before) {
+      if (run_cleanup_rounds(mod, issues, &local, 6) != 0) {
+        return 1;
+      }
+    }
+    if (verify_pass_boundary(mod, issues) != 0) {
+      return 1;
+    }
+    size_t unroll_before = local.loops_unrolled;
+    if (loop_unroll_pass(mod, &local) != 0) {
+      (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                              "out of memory in optimizer loop unrolling");
+      return 1;
+    }
+    if (verify_pass_boundary(mod, issues) != 0) {
+      return 1;
+    }
+    if (local.loops_unrolled != unroll_before) {
       if (run_cleanup_rounds(mod, issues, &local, 6) != 0) {
         return 1;
       }

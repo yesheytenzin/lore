@@ -1294,6 +1294,142 @@ static void test_optimizer_cross_block_stats(void) {
   lang_ir_module_free(b);
 }
 
+
+static void test_optimizer_unroll_and_strength_stats(void) {
+  const char *src =
+      "fn loops(n: i32, u: u32) -> i32 {\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < 4 {\n"
+      "    s = s + i + (n * 0);\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  u32 q = u / 8;\n"
+      "  u32 r = u % 8;\n"
+      "  u32 m = u * 0;\n"
+      "  return s + (q as i32) + (r as i32) + (m as i32);\n"
+      "}\n"
+      "fn main() -> i32 { return loops(9, 100); }\n";
+  LangIrIssueList issues;
+  LangIrModule *o1 = NULL;
+  LangIrModule *o2 = NULL;
+  LangIrModule *o2b = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o1, &issues) == 0 && o1 != NULL,
+        "unroll/strength O1 fixture lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o2, &issues) == 0 && o2 != NULL,
+        "unroll/strength O2 fixture lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o2b, &issues) == 0 && o2b != NULL,
+        "unroll/strength O2 determinism fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (o1 == NULL || o2 == NULL || o2b == NULL) {
+    lang_ir_module_free(o1);
+    lang_ir_module_free(o2);
+    lang_ir_module_free(o2b);
+    return;
+  }
+  LangIrOptimizeStats st1;
+  LangIrOptimizeStats st2;
+  LangIrOptimizeStats st2b;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o1, 1, &issues, &st1) == 0 &&
+            issues.count == 0,
+        "unroll/strength fixture optimizes at -O1");
+  lang_ir_issues_free(&issues);
+  check(st1.strength_reductions >= 3,
+        "-O1 lowers provably safe unsigned div/mod and x*0");
+  check(st1.checks_elided >= 3,
+        "proof-backed strength reduction elides trapping checks");
+  check(st1.loops_unrolled == 0 && st1.loop_unrolled_iterations == 0,
+        "-O1 does not unroll counted loops");
+
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o2, 2, &issues, &st2) == 0 &&
+            issues.count == 0,
+        "unroll/strength fixture optimizes at -O2");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o2b, 2, &issues, &st2b) == 0 &&
+            issues.count == 0,
+        "unroll/strength determinism fixture optimizes at -O2");
+  lang_ir_issues_free(&issues);
+  check(st2.loops_unrolled >= 1,
+        "-O2 unrolls a constant small-trip-count counted loop");
+  check(st2.loop_unrolled_iterations == 4,
+        "unrolled iteration count matches the literal trip count");
+  check(st2.loop_unroll_instrs_added > 0,
+        "unrolling reports deterministic added instruction count");
+  check(st2.strength_reductions >= 3 && st2.checks_elided >= 3,
+        "-O2 keeps proof-backed strength reductions");
+  check(st2.loops_unrolled == st2b.loops_unrolled &&
+            st2.loop_unrolled_iterations ==
+                st2b.loop_unrolled_iterations &&
+            st2.loop_unroll_instrs_added ==
+                st2b.loop_unroll_instrs_added &&
+            st2.strength_reductions == st2b.strength_reductions &&
+            st2.checks_elided == st2b.checks_elided,
+        "unroll/strength stats are deterministic across runs");
+  size_t alen = 0;
+  size_t blen = 0;
+  char *air = emit_ir_to_string(o2, &alen);
+  char *bir = emit_ir_to_string(o2b, &blen);
+  check(air != NULL && bir != NULL && alen == blen &&
+            memcmp(air, bir, blen) == 0,
+        "unrolled/strength-reduced IR is deterministic");
+  if (air != NULL) {
+    check(strstr(air, "shr") != NULL && strstr(air, "bitand") != NULL,
+          "unsigned divide/modulo by power of two become shift/mask");
+  }
+  free(air);
+  free(bir);
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(o2, &issues) == 0 && issues.count == 0,
+        "unrolled/strength-reduced IR verifies");
+  lang_ir_issues_free(&issues);
+
+  /* A loop whose constant increment would overflow must not be unrolled,
+   * so the exact runtime R0002 trap is preserved. */
+  const char *ovf_src =
+      "fn main() -> i32 {\n"
+      "  i32 i = 2147483647;\n"
+      "  i32 s = 0;\n"
+      "  while i <= 2147483647 {\n"
+      "    s = s + 1;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  print_i32(s);\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrModule *ovf = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(ovf_src, &ovf, &issues) == 0 && ovf != NULL,
+        "overflow-unroll fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (ovf != NULL) {
+    LangIrOptimizeStats ost;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(ovf, 2, &issues, &ost) == 0 &&
+              issues.count == 0,
+          "overflow-unroll fixture optimizes at -O2");
+    lang_ir_issues_free(&issues);
+    check(ost.loops_unrolled == 0,
+          "unrolling rejects loops whose increment can trap");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(ovf, &issues) == 0 && issues.count == 0,
+          "trap-preserving rejected-unroll IR verifies");
+    lang_ir_issues_free(&issues);
+  }
+  lang_ir_module_free(ovf);
+  lang_ir_module_free(o1);
+  lang_ir_module_free(o2);
+  lang_ir_module_free(o2b);
+}
+
 #if defined(__linux__) && defined(__x86_64__)
 static void check_optimizer_execution_parity(const char *src,
                                              int expect_exit,
@@ -1461,6 +1597,71 @@ static void test_optimizer_all_levels_execution_parity(void) {
       "  return 0;\n"
       "}\n";
   check_optimizer_execution_parity(dead_trap_src, 101, "5\n");
+
+  const char *unroll_ok_src =
+      "fn calc(n: i32, u: u32) -> i32 {\n"
+      "  u32 q = u / 8;\n"
+      "  u32 r = u % 8;\n"
+      "  u32 m = u * 0;\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < 4 {\n"
+      "    s = s + i + (n * 0);\n"
+      "    i += 1;\n"
+      "  }\n"
+      "  return s + (q as i32) + (r as i32) + (m as i32);\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(calc(9, 100));\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(unroll_ok_src, 0, "22\n");
+
+  /* Unrolled loop with a literal division that traps on the last iteration
+   * must still trap R0003 with identical stdout/exit status. */
+  const char *unroll_div_trap_src =
+      "fn main() -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 s = 0;\n"
+      "  while i < 3 {\n"
+      "    s = s + (10 / (i - 2));\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  print_i32(s);\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(unroll_div_trap_src, 101, "");
+
+  const char *unroll_ovf_trap_src =
+      "fn main() -> i32 {\n"
+      "  i32 i = 2147483647;\n"
+      "  i32 s = 0;\n"
+      "  while i <= 2147483647 {\n"
+      "    s = s + 1;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  print_i32(s);\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(unroll_ovf_trap_src, 101, "");
+
+  const char *unroll_bounds_trap_src =
+      "fn main() -> i32 {\n"
+      "  i32[3] a = [5, 6, 7];\n"
+      "  i32 i = 0;\n"
+      "  i32 s = 0;\n"
+      "  while i < 4 {\n"
+      "    s = s + a[i];\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  print_i32(s);\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(unroll_bounds_trap_src, 101, "");
 }
 #else
 static void test_optimizer_all_levels_execution_parity(void) {
@@ -1652,6 +1853,7 @@ int main(void) {
   test_optimizer_cfg_and_strength_stats();
   test_optimizer_cross_block_stats();
   test_optimizer_loop_hoist_stats();
+  test_optimizer_unroll_and_strength_stats();
   test_optimizer_all_levels_execution_parity();
   test_lower_test_module();
   printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);

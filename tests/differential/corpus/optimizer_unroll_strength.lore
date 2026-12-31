@@ -1,0 +1,23 @@
+// Differential corpus: counted-loop unrolling, proof-backed unsigned
+// div/mod strength reduction, x*0/x%1 elision and --min-size branch cleanup.
+fn work(n: i32, u: u32) -> i32 {
+  u32 q = u / 8;
+  u32 r = u % 8;
+  u32 z = u * 0;
+  i32 s = 0;
+  i32 i = 0;
+  while i < 6 {
+    s = s + i + (n * 0);
+    i += 1;
+  }
+  u32 d = (u / 16) + (u % 16);
+  return s + (q as i32) + (r as i32) + (z as i32) + (d as i32);
+}
+
+fn main() -> i32 {
+  print_i32(work(5, 100));
+  print_nl();
+  print_i32(work(0, 255));
+  print_nl();
+  return 0;
+}

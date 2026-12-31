@@ -238,6 +238,15 @@ cleanup fixpoint runs:
   `x / 1`, `x ^ 0`, `x | 0`, `x & ~0`, shift-by-zero on integer types only);
   operations that can trap on overflow/divide/range (including float
   identities that change signed-zero/NaN behaviour) are not rewritten;
+- proof-backed strength reduction / check elision for provably safe
+  constant operands: unsigned `x / 2^k` becomes `x >> k`, unsigned
+  `x % 2^k` becomes `x & (2^k-1)` (the literal non-zero power-of-two divisor
+  proves R0003 cannot fire and removes the division entirely), integer
+  `x * 0` materialises a literal 0 after dropping the already-evaluated
+  operand, integer `x % 1` materialises literal 0, and same-kind casts are
+  removed without losing constant facts. Operations whose overflow or
+  truncation behavior is not identical are left untouched (in particular
+  signed division/shift and checked narrowing casts);
 - dead pure-instruction elimination (`PUSH`/`LOAD_LOCAL`/`LOAD_GLOBAL`/`DUP`
   immediately discarded by `POP`);
 - constant conditional-branch folding (`PUSH_BOOL; JZ/JNZ`), NOT-feed branch
@@ -247,9 +256,22 @@ cleanup fixpoint runs:
   fallthrough-jump removal, and CFG unreachable-block cleanup with dense label
   compaction.
 
-At `-O2`/`-O3` two additional deterministic passes run between cleanup
+At `-O2`/`-O3` three additional deterministic passes run between cleanup
 fixpoints:
 
+- **Bounded counted-loop unrolling** for canonical straight-line loops
+  (`label L; load iv; push limit; cmp; jz/jnz exit; body; load iv; push step;
+  add/sub; dup; store iv; pop; jmp L; label exit`) whose initial `iv` is a
+  literal constant established in the fallthrough preheader, whose header
+  has no other incoming jumps, and whose body contains no labels, jumps,
+  returns or other `iv` stores. Iterations are evaluated by checked constant
+  folding; at most `LOOP_UNROLL_MAX_ITERS=8` iterations with at most 32 body
+  instructions are unrolled. The latch increment is removed only when every
+  intermediate increment is proven non-trapping; otherwise (larger/unbounded
+  trip counts or any possible overflow) the loop is left unchanged so exact
+  R0002/R0003 trap order is preserved. Each cloned body substitutes the
+  iteration's constant for `iv` and the final constant is stored back so
+  post-loop uses observe the same value.
 - **Small-function inlining**, only for non-extern callees. Argument
   evaluation order, source line metadata and all tracing/trapping instruction
   order are preserved; callee `ret` points become jumps to a fresh
@@ -276,8 +298,9 @@ fixpoints:
 folded constants, copy propagations, cross-block propagated constants/copies,
 redundant/dead local stores, constant branch folds, NOT-branch inversions,
 jump threading, unreachable instructions removed, algebraic simplifications,
-loop-invariant hoists, and inlined sites/added instructions plus
-recursive/budget/depth rejections. Cross-block rewrites also increment the
+proof-backed strength reductions and elided trap checks, unrolled loops /
+cloned iterations / instructions added by unrolling, loop-invariant hoists,
+and inlined sites/added instructions plus recursive/budget/depth rejections. Cross-block rewrites also increment the
 aggregate folded-constant / copy-propagation counters. Stats are zeroed on
 entry and only published on success. Dead-global/string/local-table cleanup
 is performed by the separate `--min-size` pass (`docs/min-size.md`).

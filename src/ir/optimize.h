@@ -39,6 +39,11 @@ typedef struct LangIrOptimizeStats {
   size_t branch_inversions;        /* NOT feeding JZ/JNZ removed */
   size_t cross_block_constants;    /* LOAD_LOCAL folded via cross-block facts */
   size_t cross_block_copies;       /* LOAD_LOCAL rewritten via cross-block copy */
+  size_t strength_reductions;      /* provably safe arithmetic/check rewrites */
+  size_t checks_elided;            /* trapping checks removed by proof (R0002/R0003) */
+  size_t loops_unrolled;           /* small counted loops unrolled (-O2+) */
+  size_t loop_unrolled_iterations; /* total cloned loop-body iterations */
+  size_t loop_unroll_instrs_added; /* net instructions added at unroll time */
   size_t loop_invariant_hoisted;   /* pure non-trapping exprs hoisted (-O2+) */
 } LangIrOptimizeStats;
 
@@ -56,9 +61,14 @@ void lang_ir_optimize_stats_init(LangIrOptimizeStats *stats);
  * local-store lowering to POP, CFG liveness-based dead local-store lowering to
  * POP, safe algebraic identity cleanup (x+0, x*1, x&~0, ...), dead
  * pure-instruction elimination, NOT-feed conditional-branch inversion,
- * constant conditional-branch folding, jump threading through label-only
- * trampolines, and unreachable-block cleanup.
- * At opt_level >= 2 a deterministic small-function inlining pass and a safe
+ * constant conditional-branch folding, proof-backed strength reduction /
+ * check elision (unsigned div/mod by literal power-of-two to shift/mask,
+ * integer x*0 and x%1 to literal zero, same-kind cast removal), jump
+ * threading through label-only trampolines, and unreachable-block cleanup.
+ * At opt_level >= 2 a deterministic small-function inlining pass, a bounded
+ * counted-loop unroller (canonical straight-line loops with literal initial
+ * value and at most 8 statically proven non-trapping iterations; rejected if
+ * any increment can trap or the trip count is not bounded), and a safe
  * loop-invariant pure-expression hoisting pass (only provably non-trapping
  * expressions over locals not written in the loop, hoisted to a preheader
  * temporary) additionally run between cleanup fixpoints. It inlines non-extern

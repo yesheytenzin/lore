@@ -1417,6 +1417,98 @@ static void test_type_compaction_and_renumbering(void) {
   lang_ir_module_free(inj);
 }
 
+
+static void test_branch_layout_cleanup(void) {
+  const char *src =
+      "fn main() -> i32 {\n"
+      "  i32 x = 1;\n"
+      "  if x > 0 { }\n"
+      "  return x;\n"
+      "}\n";
+  LangIrModule *m = NULL;
+  CHECK(lower_source(src, &m) == 0 && m != NULL);
+  if (m == NULL) {
+    return;
+  }
+  int fi = find_function_named(m, "main");
+  CHECK(fi >= 0);
+  if (fi < 0) {
+    lang_ir_module_free(m);
+    return;
+  }
+  LangIrFunction *fn = &m->funcs[(size_t)fi];
+  size_t jz_pos = SIZE_MAX;
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    if (fn->instrs[i].op == LIR_JZ) {
+      jz_pos = i;
+      break;
+    }
+  }
+  CHECK(jz_pos != SIZE_MAX);
+  if (jz_pos == SIZE_MAX) {
+    lang_ir_module_free(m);
+    return;
+  }
+  uint32_t old_target = fn->instrs[jz_pos].a;
+  size_t label_pos = SIZE_MAX;
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    if (fn->instrs[i].op == LIR_LABEL &&
+        fn->instrs[i].a == old_target) {
+      label_pos = i;
+      break;
+    }
+  }
+  CHECK(label_pos != SIZE_MAX && fn->n_labels < UINT32_MAX);
+  if (label_pos == SIZE_MAX || fn->n_labels == UINT32_MAX) {
+    lang_ir_module_free(m);
+    return;
+  }
+  uint32_t tramp = fn->n_labels;
+  LangIrInstr seq[2];
+  memset(seq, 0, sizeof(seq));
+  seq[0].op = LIR_LABEL;
+  seq[0].type = LANG_IR_NO_INDEX;
+  seq[0].a = tramp;
+  seq[1].op = LIR_JMP;
+  seq[1].type = LANG_IR_NO_INDEX;
+  seq[1].a = old_target;
+  CHECK(insert_instrs(m, (size_t)fi, label_pos, seq, 2u) == 0);
+  fn->n_labels = tramp + 1u;
+  fn->instrs[jz_pos].a = tramp;
+
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  CHECK(lang_ir_verify_module(m, &issues) == 0 && issues.count == 0);
+  lang_ir_issues_free(&issues);
+
+  LangIrMinSizeStats st;
+  lang_ir_issues_init(&issues);
+  int rc = lang_ir_min_size_module(m, &st, &issues);
+  CHECK(rc == 0 && issues.count == 0);
+  lang_ir_issues_free(&issues);
+  if (rc != 0) {
+    lang_ir_module_free(m);
+    return;
+  }
+  check_stats_invariants(&st);
+  CHECK(st.jumps_threaded >= 1u);
+  CHECK(st.jumps_removed + st.conditionals_folded >= 1u);
+  CHECK(st.instrs_after < st.instrs_before);
+  lang_ir_issues_init(&issues);
+  CHECK(lang_ir_verify_module(m, &issues) == 0 && issues.count == 0);
+  lang_ir_issues_free(&issues);
+
+  LangIrMinSizeStats st2;
+  lang_ir_issues_init(&issues);
+  rc = lang_ir_min_size_module(m, &st2, &issues);
+  CHECK(rc == 0 && issues.count == 0);
+  lang_ir_issues_free(&issues);
+  check_stats_invariants(&st2);
+  CHECK(st2.jumps_threaded == 0u && st2.jumps_removed == 0u &&
+        st2.conditionals_folded == 0u && st2.instrs_removed == 0u);
+  lang_ir_module_free(m);
+}
+
 int main(void) {
   test_reachability_and_gc();
   test_folding_and_remapping();
@@ -1428,6 +1520,7 @@ int main(void) {
   test_dead_store_fixed_point_and_side_effects();
   test_local_compaction_and_renumbering();
   test_type_compaction_and_renumbering();
+  test_branch_layout_cleanup();
   test_determinism();
   test_invalid_ir_fails_closed();
   test_missing_main_fails_closed();

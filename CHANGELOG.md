@@ -26,6 +26,17 @@ scaffold version and date.
   cleanup, and opt-level-controlled loop-invariant pure-expression hoisting
   at `-O2/-O3` with preheader temporaries and deterministic stats counters;
   execution/trap parity covered at `-O0..-O3` and with `--min-size`.
+- Optimizer completeness pass: proof-backed strength reduction/check elision
+  (`u32/u64` divide/modulo by literal power-of-two -> shift/mask, integer
+  `x*0`/`x%1` -> literal zero, same-kind casts), bounded canonical counted
+  loop unrolling at `-O2/-O3` (<=8 statically proven non-trapping iterations,
+  exact trap-order preservation, new deterministic `loops_unrolled`,
+  `loop_unrolled_iterations`, `loop_unroll_instrs_added`, `strength_reductions`
+  and `checks_elided` stats), and `--min-size` branch layout cleanup
+  (trampoline jump threading, fallthrough-jump deletion, conditional
+  branch-to-fallthrough lowering with `jumps_threaded`/`jumps_removed`/
+  `conditionals_folded` stats). Verified across `-O0..-O3`/`--min-size` with
+  R0001-R0004 parity tests.
 - Initial compiler scaffold: lexer, parser, diagnostics (human + JSON), module
   loader/linker, and `lang check` with persistent incremental cache.
 - Ownership/origin/linearity checker (`lang own`, E0301–E0306).

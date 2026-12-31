@@ -99,6 +99,9 @@ typedef struct LangIrMinSizeStats {
   size_t instrs_before;
   size_t instrs_after;
   size_t instrs_removed;
+  size_t jumps_threaded;     /* jumps retargeted past trampoline labels */
+  size_t jumps_removed;      /* unconditional jumps dropped (fallthrough) */
+  size_t conditionals_folded;/* conditional branch-to-fallthrough -> POP */
 } LangIrMinSizeStats;
 
 /* Zero-initialize a stats record. Safe on NULL. */
