@@ -478,6 +478,25 @@ def main():
         if res.stderr != BASIC_STDERR:
             fail(f"mode 'b': stderr={res.stderr!r}, want {BASIC_STDERR!r}")
 
+        # Raw frame-pointer walk fallback mode 'w' with no shadow frames.
+        res = run_mode("w")
+        if res.returncode != 0 or res.stderr:
+            fail(f"mode 'w': exit {res.returncode} stderr={res.stderr!r}\n"
+                 f"stdout={res.stdout!r}")
+        wlines = res.stdout.splitlines()
+        if len(wlines) != 3:
+            fail(f"mode 'w': expected 3 frame lines, got {wlines!r}")
+        waddrs = []
+        for line in wlines:
+            if re.fullmatch(rb"  at 0x[0-9a-f]{16}", line) is None:
+                fail(f"mode 'w': bad frame line {line!r}")
+            addr = int(line[-16:], 16)
+            if addr == 0:
+                fail("mode 'w': zero return address")
+            waddrs.append(addr)
+        if len(set(waddrs)) != 3:
+            fail(f"mode 'w': return addresses not distinct: {waddrs!r}")
+
         # Traps and fatal errors.
         trap_cases = [
             ("t", 101, b"",
@@ -540,7 +559,7 @@ def main():
             if res.stderr:
                 fail(f"stress mode {mode!r}: unexpected stderr={res.stderr!r}")
 
-        total_modes = 1 + len(trap_cases) + 2 + len(stress_cases)
+        total_modes = 2 + len(trap_cases) + 2 + len(stress_cases)
         print(f"test_librt_arm64: OK — {total_modes} modes, ABI "
               f"v{hdr_version}, {len(exported)} exported symbols "
               f"(assembler={os.path.basename(as_cmd[0])}, "

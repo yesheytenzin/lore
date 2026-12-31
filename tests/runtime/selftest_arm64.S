@@ -135,6 +135,8 @@ _start:
     b.eq .Lmode_concurrency
     cmp w0, #113            /* 'q' bounded/blocked/timer/cancel */
     b.eq .Lmode_bounded
+    cmp w0, #119            /* 'w' raw frame-pointer walk */
+    b.eq .Lmode_fp_backtrace
     b .Lmode_basic
 .size _start, .-_start
 
@@ -209,6 +211,28 @@ _start:
     bl lang_rt_exit
 
 /* ---- Basic helpers mode --------------------------------------------- */
+
+/* ---- Raw frame-pointer chain walk fallback ------------------------- */
+fp_bt_inner:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    mov x0, #1
+    bl lang_rt_backtrace_print
+    ldp x29, x30, [sp], #16
+    ret
+fp_bt_outer:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl fp_bt_inner
+    ldp x29, x30, [sp], #16
+    ret
+.Lmode_fp_backtrace:
+    mov x29, #0
+    bl fp_bt_outer
+    mov x0, #0
+    bl lang_rt_exit
+    mov x0, #99
+    bl lang_rt_exit
 
 .Lmode_basic:
     stp x29, x30, [sp, #-16]!

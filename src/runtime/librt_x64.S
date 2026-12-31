@@ -265,6 +265,8 @@
     .asciz ":"
 .Lbt_close:
     .asciz ")\n"
+.Lbt_raw_prefix:
+    .asciz "  at 0x"
 .Lnull_name:
     .asciz "?"
 
@@ -561,6 +563,41 @@ lang_rt_eprint_nl:
     subq %rbx, %rdx
     call lang_rt_write
     addq $32, %rsp
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* Internal: write 16-digit lowercase hex value rsi to fd edi. */
+.Lwrite_hex64_fd:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    subq $16, %rsp
+    movl %edi, %r12d
+    movq %rsi, %rax
+    leaq 16(%rsp), %rbx
+    movl $16, %ecx
+.Lhex64_loop:
+    movl %eax, %edx
+    andl $15, %edx
+    cmpl $10, %edx
+    jb .Lhex64_digit
+    addl $87, %edx            /* 'a' - 10 */
+    jmp .Lhex64_store
+.Lhex64_digit:
+    addl $48, %edx            /* '0' */
+.Lhex64_store:
+    decq %rbx
+    movb %dl, (%rbx)
+    shrq $4, %rax
+    decl %ecx
+    jnz .Lhex64_loop
+    movl %r12d, %edi
+    movq %rbx, %rsi
+    movl $16, %edx
+    call lang_rt_write
+    addq $16, %rsp
     popq %r13
     popq %r12
     popq %rbx
@@ -2086,21 +2123,32 @@ lang_rt_frame_reset:
     ret
 .size lang_rt_frame_reset, .-lang_rt_frame_reset
 
-/* void lang_rt_backtrace_print(int fd) */
+/* void lang_rt_backtrace_print(int fd)
+ *
+ * Prints the thread-local shadow frame stack innermost-first when frames
+ * are active (the compiler/runtime frame_push integration).  When no
+ * shadow frames are active it falls back to a bounded frame-pointer chain
+ * walk (x86-64 SysV rbp frames, also emitted by the direct/LLVM backends),
+ * writing raw return addresses as "  at 0x<16 hex digits>\n".  The walk
+ * validates alignment, monotonic growth, and a 1 MiB step bound so a
+ * corrupt chain terminates instead of looping. */
 .globl lang_rt_backtrace_print
 .type lang_rt_backtrace_print, @function
 lang_rt_backtrace_print:
+    pushq %rbp
+    movq %rsp, %rbp
     pushq %rbx
     pushq %r12
     pushq %r13
     pushq %r14
     pushq %r15
+    subq $8, %rsp
     movl %edi, %r12d          /* fd */
     call .Lensure_tls
     movq %gs:8, %r14
     movq TCB_FRAME_COUNT(%r14), %r13
     testq %r13, %r13
-    jz .Lbt_done
+    jz .Lbt_raw
     addq $TCB_FRAMES, %r14
     movq %r13, %rbx           /* index = count */
 .Lbt_loop:
@@ -2155,12 +2203,63 @@ lang_rt_backtrace_print:
     call .Lwrite_cstr
     testq %rbx, %rbx
     jnz .Lbt_loop
+    jmp .Lbt_done
+.Lbt_raw:
+    /* First return address is our own caller. */
+    movq 8(%rbp), %rbx
+    testq %rbx, %rbx
+    jz .Lbt_done
+    movq 0(%rbp), %r13        /* caller frame pointer */
+    movl $64, %r14d           /* bounded depth */
+.Lbt_raw_loop:
+    movl %r12d, %edi
+    leaq .Lbt_raw_prefix(%rip), %rsi
+    call .Lwrite_cstr
+    movl %r12d, %edi
+    movq %rbx, %rsi
+    call .Lwrite_hex64_fd
+    movl %r12d, %edi
+    leaq .Lnewline(%rip), %rsi
+    movl $1, %edx
+    call lang_rt_write
+    decq %r14
+    jz .Lbt_done
+    testq %r13, %r13
+    jz .Lbt_done
+    testq $7, %r13
+    jnz .Lbt_done
+    /* A valid caller frame must lie above our own frame. */
+    cmpq %rsp, %r13
+    jbe .Lbt_done
+    movq %r13, %rax
+    subq %rsp, %rax
+    cmpq $1048576, %rax
+    ja .Lbt_done
+    movq 8(%r13), %rbx        /* caller's return address */
+    testq %rbx, %rbx
+    jz .Lbt_done
+    movq 0(%r13), %rax        /* next frame pointer */
+    testq %rax, %rax
+    jz .Lbt_raw_last          /* print this frame, then stop */
+    cmpq %r13, %rax
+    jbe .Lbt_done
+    movq %rax, %rcx
+    subq %r13, %rcx
+    cmpq $1048576, %rcx
+    ja .Lbt_done
+    movq %rax, %r13
+    jmp .Lbt_raw_loop
+.Lbt_raw_last:
+    xorl %r13d, %r13d
+    jmp .Lbt_raw_loop
 .Lbt_done:
+    addq $8, %rsp
     popq %r15
     popq %r14
     popq %r13
     popq %r12
     popq %rbx
+    popq %rbp
     ret
 .size lang_rt_backtrace_print, .-lang_rt_backtrace_print
 

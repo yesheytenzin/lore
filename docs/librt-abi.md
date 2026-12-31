@@ -402,15 +402,29 @@ plus `lang_rt_memcpy`, `lang_rt_memset`.
   of `LANG_RT_MAX_FRAMES` (256) `const LangRtFrame *` entries stored in its
   thread control block; pushes beyond the cap are dropped; `push(NULL)` is a
   no-op; `pop` on empty is a no-op.
-- The runtime lazily points `%fs` (x86-64, via
-  `arch_prctl(ARCH_SET_FS, ...)`) or `tpidr_el0` (AArch64, via
-  `msr tpidr_el0, ...`) at a static main-thread TCB; child threads/workers
-  get their TLS pointer set by `clone(CLONE_SETTLS)` (on AArch64 the raw
-  clone arguments are `flags, stack, parent_tidptr, tls, child_tidptr`
-  with `tls` in `x3` and `child_tidptr` in `x4`).
-- `lang_rt_backtrace_print(fd)` writes the calling thread's active frames
-  innermost-first. `lang_rt_trap` calls it on fd 2 only when frames are
-  active, so a trap with no frames produces exactly the single error line.
+- The runtime lazily points `%gs` (x86-64, via
+  `arch_prctl(ARCH_SET_GS, ...)`, preserving glibc's `%fs` TLS in hosted
+  LLVM executables) or `tpidr_el0` (AArch64, via `msr tpidr_el0, ...`) at a
+  static main-thread TCB; child threads/workers get their TLS pointer set by
+  `clone(CLONE_SETTLS)` (on AArch64 the raw clone arguments are
+  `flags, stack, parent_tidptr, tls, child_tidptr` with `tls` in `x3` and
+  `child_tidptr` in `x4`).
+- `lang_rt_backtrace_print(fd)` writes the calling thread's active shadow
+  frames innermost-first. When no shadow frames are active it falls back to
+  a bounded frame-pointer chain walk over the standard x86-64 `rbp` or
+  AArch64 `x29`/`x30` frames emitted by the direct/LLVM backends, printing
+  raw return addresses as `  at 0x<16 lowercase hex digits>\n`. The walk
+  skips the runtime's own frame, stops at a null/unaligned/looping frame
+  link or after 64 frames, and rejects steps larger than 1 MiB so a corrupt
+  chain terminates instead of faulting or spinning. `lang_rt_trap` calls
+  `lang_rt_backtrace_print` on fd 2 only when shadow frames are active, so a
+  trap with no frames produces exactly the single error line.
+- There is no full `.eh_frame` unwinder yet: the fallback requires
+  frame-pointer-preserving code (which the direct x86-64 and AArch64
+  backends emit) and does not resolve addresses to symbols or source
+  lines. Tests cover both the shadow-frame and raw FP-walk paths on x86-64
+  (`selftest_x64.S` modes `g`/`j`) and AArch64/QEMU (`selftest_arm64.S`
+  mode `w`).
 
 ### Atomics (8/16/32/64-bit)
 For each width `W` in `i8, i16, i32, i64`:
@@ -473,7 +487,7 @@ Semantics:
   top of the usable region (16-byte aligned, with the TCB pointer pushed).
   Spawn then invokes raw `clone(2)` with
   `CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM|CLONE_SETTLS|CLONE_CHILD_CLEARTID`.
-  The `CLONE_SETTLS` argument points `%fs` at the child TCB; `child_tid`
+  The `CLONE_SETTLS` argument points `%gs` at the child TCB; `child_tid`
   points at the TCB tid word. The child publishes its kernel `gettid()`,
   calls `entry(arg)`, records cancellation state, marks completion, wakes
   joiners, and exits with `SYS_exit` (thread-only exit).
@@ -1096,7 +1110,7 @@ QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
 ### TSan/pthread concurrency validation (best-effort)
 
 `src/runtime/librt_x64.S` is freestanding raw-syscall assembly and is not
-TSan-instrumented (and its `%fs` TLS bootstrap cannot be combined with glibc
+TSan-instrumented (and its `%gs` TLS bootstrap cannot be combined with glibc
 pthreads in one process). `tests/runtime/test_tsan.py` therefore builds
 `tests/runtime/tsan_protocol_harness.c` with `-fsanitize=thread -pthread`
 and runs a pthread/condvar model of the same ABI v5 scheduler protocol plus
@@ -1179,12 +1193,16 @@ supply the TSan runtime.
   A mutex waiter that times out/cancels can leave the waiter bit set until
   the next unlock (a harmless extra wakeup).
 - Channels allocate one heap message per send, require capacity >= 1, and
-  have no unbuffered rendezvous. The bounded ring is still spinlock-based
-  (message preparation is outside the lock and uncontended wakes are gated,
-  but there is no lock-free multi-producer/multi-consumer ring yet). Typed channels enforce only an exact
-  byte-size element check; there is no runtime type-tag identity check
-  (language-level element typing integration remains). Untyped channels
-  still validate recv size against the queued message size.
+  have no unbuffered rendezvous. The bounded ring is lock-free MPMC (Vyukov
+  bounded queue) on both x86-64 and AArch64: message preparation/copy is
+  outside the claim window, per-channel spinlocks are gone from the
+  send/recv data path, and the multi-threaded 4-producer/4-consumer
+  contention stress in `tests/runtime/bench_librt.c` checks exact FIFO
+  multiset sum/count; handle-table lookup still uses the per-subsystem
+  table micro-lock. Typed channels enforce only an exact byte-size element
+  check; there is no runtime type-tag identity check (language-level element
+  typing integration remains). Untyped channels still validate recv size
+  against the queued message size.
 - Allocator remains a bump + segregated-size-class/overflow free-list design
   with boundary-tag adjacent-block coalescing and a global spinlock (no
   per-thread arenas/caches or tracing GC, so single-spinlock contention and
@@ -1194,10 +1212,14 @@ supply the TSan runtime.
   reclamation. The deterministic allocator stress covers classes, splitting,
   coalescing, realloc, canaries, multithreaded churn and string-free
   reclamation on x64 and ARM64/QEMU (`gc_x64.S`, `stress_arm64.S`).
-- Frame stacks are thread-local via `%fs` (x86-64) or `tpidr_el0` (AArch64),
-  max 256 frames each (worker TCB frame stacks are reset per task), but there
-  is no unwinding/DWARF integration and no per-thread trap exit isolation
-  (traps abort the process via `exit_group`).
+- Frame stacks are thread-local via `%gs` (x86-64) or `tpidr_el0` (AArch64),
+  max 256 frames each (worker TCB frame stacks are reset per task). The
+  runtime `lang_rt_backtrace_print` now has a bounded frame-pointer chain
+  fallback (raw addresses) when no shadow frames are active, but compiled
+  code does not yet automatically call `lang_rt_frame_push`, there is no
+  full `.eh_frame`-driven unwinder or symbol/source resolution from raw
+  addresses, and there is no per-thread trap exit isolation (traps abort the
+  process via `exit_group`).
 - The ARM64 runtime is covered by the assembly selftest plus the new
   `stress_arm64.S` allocator/GC/multithread/cancellation stress under QEMU
   and is selectable by the direct ARM64 backend via
@@ -1222,12 +1244,14 @@ supply the TSan runtime.
 
 ## Remaining runtime work (follow-up checklist items)
 
-- Lock-free (or per-worker sharded) channel ring operations, lock-free/
-  relaxed per-worker deques for work stealing (current stealing shares the
-  scheduler spinlock), stackful task suspension so tasks can suspend on
-  channels/timers/mutexes without blocking workers, structured scopes, and
-  signal-based cancellation wakeups to eliminate the 50 us fallback safety
-  slice entirely. Worker growth covers cancellable waits and `sleep_ns`
+- Lock-free/relaxed per-worker deques for work stealing (current stealing
+  shares the scheduler spinlock), stackful task suspension so tasks can
+  suspend on channels/timers/mutexes without blocking workers, structured
+  scopes, and signal-based cancellation wakeups to eliminate the 50 us
+  fallback safety slice entirely (the common path already uses a targeted
+  futex wake from `lang_rt_thread_cancel`/`lang_rt_task_cancel` plus a
+  bounded re-wake handshake; lock-free Vyukov channel rings are implemented
+  on both architectures). Worker growth covers cancellable waits and `sleep_ns`
   when runnable work is pending (bounded by `TASK_MAX_WORKERS`), but a
   cyclic multi-task wait graph can still deadlock when no runnable work is
   queued; dedicated wait-cycle detection remains future work. Timer
@@ -1238,6 +1262,10 @@ supply the TSan runtime.
   memory-model litmus tests, and either TSan-instrumented C implementations
   of the concurrency primitives or a validated sanitizer integration path
   for the assembly runtimes.
+- Full `.eh_frame`/DWARF unwinding and symbol/source resolution for raw
+  backtrace addresses, plus automatic compiler emission of
+  `lang_rt_frame_push`/`pop` scopes so compiled traps carry source frames
+  without relying on the frame-pointer fallback.
 - RwLock strict fairness/deadlock diagnostics, poisoning and owner tracking;
   sparse/dynamic handle tables if workloads need more than 65536 live handles
   per subsystem (the fixed 65536-slot tables are already extended from 4096

@@ -366,7 +366,7 @@ int64_t lang_rt_str_cmp(LangStr a, LangStr b);
 int64_t lang_rt_str_free(LangStr s);
 
 /* ---------------------------------------------------------------------- */
-/* Frame / backtrace hook (fixed shadow stack, process-global)            */
+/* Frame / backtrace hook (fixed shadow stack, thread-local)              */
 /* ---------------------------------------------------------------------- */
 
 /* Push/pop a static LangRtFrame descriptor. push(NULL) is a no-op; pushes
@@ -375,9 +375,13 @@ void lang_rt_frame_push(const LangRtFrame *frame);
 void lang_rt_frame_pop(void);
 void lang_rt_frame_reset(void);
 
-/* Write active frames innermost-first to fd as:
+/* Write active shadow frames innermost-first to fd as:
  *   "  at [module::]func (file:line:column)\n"
- * Used by lang_rt_trap on fd 2; also callable directly for diagnostics. */
+ * When no shadow frames are active, falls back to a bounded frame-pointer
+ * chain walk (x86-64 rbp / AArch64 x29, max 64 frames) printing raw return
+ * addresses as "  at 0x<16 lowercase hex digits>\n".  Used by lang_rt_trap
+ * on fd 2 only when shadow frames are active; also callable directly for
+ * diagnostics. */
 void lang_rt_backtrace_print(int fd);
 
 /* ---------------------------------------------------------------------- */

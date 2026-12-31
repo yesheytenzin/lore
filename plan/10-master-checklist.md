@@ -89,7 +89,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 69. Obligation cache, `--verify-explain`, richer predicate support
 - [ ] 70. Ownership: partial moves, view escape in aggregates, error-path `errdefer` interactions
 - [ ] 71. Waiver registry/policy (`allow_unproved_unchecked`), obligation-site binding across verify/audit
-- [ ] 72. Trap registry expansion beyond R0001–R0003 + direct/LLVM frame/backtrace parity
+- [~] 72. Trap registry expansion beyond R0001–R0003 + direct/LLVM frame/backtrace parity (runtime `lang_rt_backtrace_print` now falls back to a bounded frame-pointer chain walk with raw `  at 0x...` addresses when no shadow frames are active on x86-64 and AArch64/QEMU; full `.eh_frame`/DWARF unwinding, symbol/source resolution and automatic compiler frame-push emission remain)
 - [ ] 73. Lean/Coq proofs of type/ownership/verifier soundness
 - [ ] 74. TCB audit document
 - [~] 75. Model-checking library, property tests with shrinking, mutation/fuzz harness (deterministic fuzz smoke added)
@@ -98,7 +98,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 
 - [~] 76. `chan[T]`, `mutex[T]`, `atomic[T]` types/runtime (core built-in generic handle types + ABI v6 lowering in VM, direct x86-64 shared runtime and LLVM; channel payloads accept any non-void Send type including strings, arrays, structs and enums with heap-snapshot/pointer-slot transfer; mutex/rwlock embedded payload guards remain pending)
 - [~] 77. `spawn`, `scope`, structured tasks, timers, cancellation (spawn with up to six Send arguments, join/join_value/cancel, scope auto-join, sleep/monotonic/timed ops implemented in VM + direct x86-64 shared runtime + LLVM; task return values transfer any non-void Send type via join_value/join_timeout_value; delayed spawn, closures and timer-handle callbacks pending)
-- [~] 78. Lock-free bounded channels, futex waits, work-stealing M:N runtime (futex M:N per-worker-queue work-stealing scheduler, bounded/try/timed channels, timers, pooled stacks, 65536-slot handle hinting in ABI v5; channel internals still use the runtime spinlock rather than a strictly lock-free queue)
+- [~] 78. Lock-free bounded channels, futex waits, work-stealing M:N runtime (futex M:N per-worker-queue work-stealing scheduler, bounded/try/timed channels, timers, pooled stacks, 65536-slot handle hinting in ABI v5; channel rings are strictly lock-free Vyukov bounded MPMC queues on x86-64 and AArch64 with lock-free fast paths, close synchronized via CHAN_ACTIVE, and MPMC contention stress in the deterministic runtime bench; work-stealing queues and scheduler bookkeeping still share the scheduler spinlock)
 - [~] 79. `Send`/`Share` checks and race-freedom enforcement (recursive Send checks for chan/mutex/atomic/rwlock/Task and send-bound diagnostics; generic trait-impl Share checking pending)
 - [~] 80. TSan concurrency suite in CI/gate (pthread/TSan ABI v5 protocol harness wired into gate with skip-when-unavailable; raw assembly not instrumented)
 - [~] 81. `sync/tasks` stdlib (compiler built-in concurrency surface documented in spec/concurrency.md §10.0; stdlib modules pending)

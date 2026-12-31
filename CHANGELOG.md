@@ -9,6 +9,17 @@ scaffold version and date.
 
 ### Added
 
+- Runtime gap closure (ABI v6, 147 symbols unchanged): `lang_rt_backtrace_print`
+  now falls back to a bounded frame-pointer chain walk (`rbp` on x86-64,
+  `x29`/`x30` on AArch64) when no shadow frames are active, emitting raw
+  `  at 0x<16 hex>\n` return-address lines with alignment/monotonicity/step
+  bounds and a 64-frame cap; self-tests cover the fallback on x86-64
+  (mode `j`) and ARM64/QEMU (mode `w`). Lock-free Vyukov bounded channel
+  rings are verified under 4-producer/4-consumer contention in the
+  deterministic `bench_librt.c` receipt (exact sum/count), cancellation
+  targeted-futex wake and 50 us fallback semantics are documented precisely
+  in `docs/librt-abi.md`, and stale spinlock/no-unwinding caveats plus
+  checklist #72/#78 were corrected.
 - Shared string comparison ABI: added `lang_rt_str_eq` and `lang_rt_str_cmp`
   (147-symbol ABI v6 surface) to `librt_x64.S`/`librt_arm64.S`, declared in
   `librt.h`/`librt_llvm.ll`; direct/fast/ARM64 `--runtime=shared` build no

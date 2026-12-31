@@ -277,12 +277,42 @@ def main():
             if res.returncode != want_rc:
                 fail(f"mode {mode!r}: exit {res.returncode}, want {want_rc}\n"
                      f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
-            if res.stdout != want_out:
+            if mode == "g":
+                # First call prints the shadow frame; the call after reset
+                # falls back to a raw frame-pointer chain line.
+                glines = res.stdout.splitlines(keepends=True)
+                if (len(glines) != 2 or glines[0] != want_out or
+                        re.fullmatch(rb"  at 0x[0-9a-f]{16}\n",
+                                     glines[1]) is None):
+                    fail(f"mode 'g': stdout={res.stdout!r}")
+            elif res.stdout != want_out:
                 fail(f"mode {mode!r}: stdout={res.stdout!r}, "
                      f"want {want_out!r}")
             if res.stderr != want_err:
                 fail(f"mode {mode!r}: stderr={res.stderr!r}, "
                      f"want {want_err!r}")
+
+        # Frame-pointer walk fallback mode 'j': no shadow frames active,
+        # three nested standard rbp frames must yield three distinct raw
+        # return-address lines.
+        res = subprocess.run([str(exe), "j"], capture_output=True,
+                             timeout=30)
+        if res.returncode != 0 or res.stderr:
+            fail(f"mode 'j': exit {res.returncode} stderr={res.stderr!r}\n"
+                 f"stdout={res.stdout!r}")
+        jlines = res.stdout.splitlines()
+        if len(jlines) != 3:
+            fail(f"mode 'j': expected 3 frame lines, got {jlines!r}")
+        jaddrs = []
+        for line in jlines:
+            if re.fullmatch(rb"  at 0x[0-9a-f]{16}", line) is None:
+                fail(f"mode 'j': bad frame line {line!r}")
+            addr = int(line[-16:], 16)
+            if addr == 0:
+                fail(f"mode 'j': zero return address")
+            jaddrs.append(addr)
+        if len(set(jaddrs)) != 3:
+            fail(f"mode 'j': return addresses not distinct: {jaddrs!r}")
 
         # Stack guard-page test mode G: inspect /proc/self/maps snapshots
         # emitted before/after joining a worker thread.  The runtime must
@@ -397,7 +427,7 @@ def main():
             if res.stderr:
                 fail(f"gc mode {mode!r}: unexpected stderr={res.stderr!r}")
 
-        total_modes = (len(cases) + 1 + len(v4_cases) + len(v5_cases) +
+        total_modes = (len(cases) + 2 + len(v4_cases) + len(v5_cases) +
                        len(gc_cases))
 
         print(f"test_librt: OK — {total_modes} modes, ABI v{hdr_version}, "

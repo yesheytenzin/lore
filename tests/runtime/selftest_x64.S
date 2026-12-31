@@ -111,6 +111,8 @@ _start:
     je .Lmode_frame
     cmpl $0x67, %eax           /* 'g' frame pop/backtrace */
     je .Lmode_frame_pop
+    cmpl $0x6a, %eax           /* 'j' raw frame-pointer walk */
+    je .Lmode_fp_backtrace
     cmpl $0x46, %eax           /* 'F' fatal/assert */
     je .Lmode_fatal
     cmpl $0x78, %eax           /* 'x' exit 7 */
@@ -1146,6 +1148,29 @@ task_cancel_worker:
     call lang_rt_frame_reset
     movl $1, %edi
     call lang_rt_backtrace_print
+    jmp .Lsuccess
+
+/* ---- 'j': raw frame-pointer chain walk fallback --------------------- */
+/* Nested standard SysV rbp frames: fp_bt_inner calls backtrace_print and
+ * fp_bt_outer calls fp_bt_inner, so the walk must report three return
+ * addresses (inner, outer, mode function) and stop at the zeroed outer
+ * frame link. */
+fp_bt_inner:
+    pushq %rbp
+    movq %rsp, %rbp
+    movl $1, %edi
+    call lang_rt_backtrace_print
+    popq %rbp
+    ret
+fp_bt_outer:
+    pushq %rbp
+    movq %rsp, %rbp
+    call fp_bt_inner
+    popq %rbp
+    ret
+.Lmode_fp_backtrace:
+    xorl %ebp, %ebp
+    call fp_bt_outer
     jmp .Lsuccess
 
 /* ---- 'F': failed assert -> fatal exit 1 ----------------------------- */

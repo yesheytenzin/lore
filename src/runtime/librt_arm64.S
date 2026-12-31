@@ -278,6 +278,8 @@
     .asciz ":"
 .Lbt_close:
     .asciz ")\n"
+.Lbt_raw_prefix:
+    .asciz "  at 0x"
 .Lnull_name:
     .asciz "?"
 
@@ -554,6 +556,44 @@ ENDF lang_rt_eprint_nl
     sub x2, x20, x21
     bl lang_rt_write
     add sp, sp, #32
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Internal: write 16-digit lowercase hex value x1 to fd x0. */
+.Lwrite_hex64_fd:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    sub sp, sp, #16
+    mov x19, x0             /* fd */
+    add x20, sp, #16        /* buffer end */
+    mov x21, x20            /* cursor */
+    mov x22, x1             /* value */
+    mov x23, #16            /* remaining digits */
+.Lhex64_loop:
+    and x24, x22, #15
+    cmp x24, #10
+    b.lo .Lhex64_digit
+    add x24, x24, #87       /* 'a' - 10 */
+    b .Lhex64_store
+.Lhex64_digit:
+    add x24, x24, #48       /* '0' */
+.Lhex64_store:
+    sub x21, x21, #1
+    strb w24, [x21]
+    lsr x22, x22, #4
+    subs x23, x23, #1
+    b.ne .Lhex64_loop
+    mov x0, x19
+    mov x1, x21
+    sub x2, x20, x21
+    bl lang_rt_write
+    add sp, sp, #16
     ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x19, x20, [sp], #16
@@ -2019,7 +2059,13 @@ DEFUN lang_rt_frame_reset
     ret
 ENDF lang_rt_frame_reset
 
-/* void lang_rt_backtrace_print(int fd) */
+/* void lang_rt_backtrace_print(int fd)
+ *
+ * Prints the thread-local shadow frame stack innermost-first when frames
+ * are active.  With no active shadow frames it walks the AArch64 x29/x30
+ * frame-pointer chain (bounded to 64 frames, validating alignment,
+ * monotonic growth and a 1 MiB step bound) and prints raw return addresses
+ * as "  at 0x<16 hex digits>\n". */
 DEFUN lang_rt_backtrace_print
     stp x29, x30, [sp, #-16]!
     mov x29, sp
@@ -2030,7 +2076,7 @@ DEFUN lang_rt_backtrace_print
     bl .Lensure_tls
     mrs x20, tpidr_el0
     ldr x21, [x20, #TCB_FRAME_COUNT]
-    cbz x21, .Lbt_done
+    cbz x21, .Lbt_raw
     add x20, x20, #TCB_FRAMES
     mov x23, x21
 .Lbt_loop:
@@ -2081,6 +2127,50 @@ DEFUN lang_rt_backtrace_print
     LOAD_ADDR x1, .Lbt_close
     bl .Lwrite_cstr
     cbnz x23, .Lbt_loop
+    b .Lbt_done
+.Lbt_raw:
+    ldr x22, [x29, #8]      /* return address into our caller */
+    cbz x22, .Lbt_done
+    ldr x23, [x29]          /* caller frame pointer */
+    mov x24, #64            /* bounded depth */
+.Lbt_raw_loop:
+    mov x0, x19
+    LOAD_ADDR x1, .Lbt_raw_prefix
+    bl .Lwrite_cstr
+    mov x0, x19
+    mov x1, x22
+    bl .Lwrite_hex64_fd
+    mov x0, x19
+    LOAD_ADDR x1, .Lnewline
+    mov x2, #1
+    bl lang_rt_write
+    subs x24, x24, #1
+    b.eq .Lbt_done
+    cbz x23, .Lbt_done
+    tst x23, #7
+    b.ne .Lbt_done
+    mov x0, sp
+    cmp x23, x0
+    b.ls .Lbt_done
+    sub x0, x23, x0
+    ldr x1, =1048576
+    cmp x0, x1
+    b.hi .Lbt_done
+    ldr x22, [x23, #8]      /* caller's return address */
+    cbz x22, .Lbt_done
+    ldr x0, [x23]           /* next frame pointer */
+    cbz x0, .Lbt_raw_last
+    cmp x0, x23
+    b.ls .Lbt_done
+    sub x1, x0, x23
+    ldr x2, =1048576
+    cmp x1, x2
+    b.hi .Lbt_done
+    mov x23, x0
+    b .Lbt_raw_loop
+.Lbt_raw_last:
+    mov x23, #0
+    b .Lbt_raw_loop
 .Lbt_done:
     ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16

@@ -96,6 +96,106 @@ static int alloc_stress(void) {
   return 0;
 }
 
+#define MPMC_PRODUCERS 4
+#define MPMC_CONSUMERS 4
+#define MPMC_PER_PRODUCER 5000ull
+#define MPMC_BASE_STEP 1000000ull
+
+static int64_t g_mpmc_chan;
+static int64_t g_mpmc_sum;
+static int64_t g_mpmc_count;
+static int64_t g_mpmc_fail;
+
+static void mpmc_producer(void *arg) {
+  uint64_t base = (uint64_t)(uintptr_t)arg * MPMC_BASE_STEP;
+  for (uint64_t i = 0; i < MPMC_PER_PRODUCER; i++) {
+    uint64_t v = base + i;
+    if (lang_rt_chan_send(g_mpmc_chan, &v, sizeof(v)) != 0) {
+      lang_rt_atomic_fetch_or_i64(&g_mpmc_fail, 1, 4);
+      return;
+    }
+  }
+}
+
+static void mpmc_consumer(void *arg) {
+  (void)arg;
+  int64_t sum = 0;
+  int64_t count = 0;
+  for (;;) {
+    uint64_t v = 0;
+    int64_t rc = lang_rt_chan_recv(g_mpmc_chan, &v, sizeof(v));
+    if (rc == -LANG_RT_ENODATA) {
+      break;
+    }
+    if (rc != 0) {
+      lang_rt_atomic_fetch_or_i64(&g_mpmc_fail, 2, 4);
+      return;
+    }
+    sum += (int64_t)v;
+    count++;
+  }
+  lang_rt_atomic_fetch_add_i64(&g_mpmc_sum, sum, 4);
+  lang_rt_atomic_fetch_add_i64(&g_mpmc_count, count, 4);
+}
+
+/* Lock-free bounded MPMC ring contention: 4 producers and 4 consumers over
+ * a 64-slot typed channel; the multiset sum/count must be exact. */
+static int channel_mpmc_stress(void) {
+  const uint64_t elem = 8;
+  g_mpmc_chan = lang_rt_chan_create_typed(64, elem);
+  if (g_mpmc_chan < 0) {
+    return -30;
+  }
+  g_mpmc_sum = 0;
+  g_mpmc_count = 0;
+  g_mpmc_fail = 0;
+  int64_t consumers[MPMC_CONSUMERS];
+  int64_t producers[MPMC_PRODUCERS];
+  for (int i = 0; i < MPMC_CONSUMERS; i++) {
+    consumers[i] = lang_rt_thread_spawn(mpmc_consumer, NULL);
+    if (consumers[i] < 0) {
+      return -31;
+    }
+  }
+  for (int i = 0; i < MPMC_PRODUCERS; i++) {
+    producers[i] = lang_rt_thread_spawn(
+        mpmc_producer, (void *)(uintptr_t)i);
+    if (producers[i] < 0) {
+      return -32;
+    }
+  }
+  for (int i = 0; i < MPMC_PRODUCERS; i++) {
+    if (lang_rt_thread_join(producers[i]) != 0) {
+      return -33;
+    }
+  }
+  if (lang_rt_chan_close(g_mpmc_chan) != 0) {
+    return -34;
+  }
+  for (int i = 0; i < MPMC_CONSUMERS; i++) {
+    if (lang_rt_thread_join(consumers[i]) != 0) {
+      return -35;
+    }
+  }
+  if (lang_rt_chan_destroy(g_mpmc_chan) != 0) {
+    return -36;
+  }
+  const int64_t want_count =
+      (int64_t)(MPMC_PRODUCERS * MPMC_PER_PRODUCER);
+  const int64_t want_sum =
+      (int64_t)(MPMC_PRODUCERS * MPMC_PER_PRODUCER) *
+          (int64_t)(MPMC_PRODUCERS - 1) / 2 * (int64_t)MPMC_BASE_STEP +
+      (int64_t)MPMC_PRODUCERS *
+          (int64_t)(MPMC_PER_PRODUCER * (MPMC_PER_PRODUCER - 1) / 2);
+  if (g_mpmc_fail != 0 || g_mpmc_count != want_count ||
+      g_mpmc_sum != want_sum) {
+    return -37;
+  }
+  mix((uint64_t)g_mpmc_count);
+  mix((uint64_t)g_mpmc_sum);
+  return 0;
+}
+
 static int channel_stress(void) {
   const uint64_t elem = 8;
   int64_t ch = lang_rt_chan_create_typed(64, elem);
@@ -140,7 +240,7 @@ static int channel_stress(void) {
   if (lang_rt_chan_close(ch) != 0 || lang_rt_chan_destroy(ch) != 0) {
     return -14;
   }
-  return 0;
+  return channel_mpmc_stress();
 }
 
 static int gc_stress(void) {
