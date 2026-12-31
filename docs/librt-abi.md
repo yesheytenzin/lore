@@ -422,20 +422,35 @@ plus `lang_rt_memcpy`, `lang_rt_memset`.
   `child_tidptr` in `x4`).
 - `lang_rt_backtrace_print(fd)` writes the calling thread's active shadow
   frames innermost-first. When no shadow frames are active it falls back to
-  a bounded frame-pointer chain walk over the standard x86-64 `rbp` or
-  AArch64 `x29`/`x30` frames emitted by the direct/LLVM backends, printing
-  raw return addresses as `  at 0x<16 lowercase hex digits>\n`. The walk
-  skips the runtime's own frame, stops at a null/unaligned/looping frame
-  link or after 64 frames, and rejects steps larger than 1 MiB so a corrupt
-  chain terminates instead of faulting or spinning. `lang_rt_trap` calls
-  `lang_rt_backtrace_print` on fd 2 only when shadow frames are active, so a
-  trap with no frames produces exactly the single error line.
-- There is no full `.eh_frame` unwinder yet: the fallback requires
-  frame-pointer-preserving code (which the direct x86-64 and AArch64
-  backends emit) and does not resolve addresses to symbols or source
-  lines. Tests cover both the shadow-frame and raw FP-walk paths on x86-64
-  (`selftest_x64.S` modes `g`/`j`) and AArch64/QEMU (`selftest_arm64.S`
-  mode `w`).
+  a bounded frame-pointer + unwinding-chain walk over the standard x86-64
+  `rbp` or AArch64 `x29`/`x30` frames emitted by the direct/fast/LLVM
+  backends, printing raw return addresses as
+  `  at 0x<16 lowercase hex digits>\n`. The walk skips the runtime's own
+  frame, stops at a null/unaligned/looping frame link or after 64 frames,
+  rejects steps larger than 1 MiB, and screens non-canonical/null return
+  addresses so a corrupt chain terminates instead of faulting or spinning.
+  `lang_rt_trap` calls `lang_rt_backtrace_print` on fd 2 only when shadow
+  frames are active, so a trap with no frames produces exactly the single
+  error line.
+- Automatic shadow-frame integration: the direct x86-64, direct AArch64,
+  fast x86-64 and LLVM emitters now emit a static `LangRtFrame` descriptor
+  (source function name, logical source file, declaration line/column) per
+  non-extern function and call `lang_rt_frame_push`/`lang_rt_frame_pop`
+  (or equivalent inline shadow-stack helpers in standalone inline-runtime
+  executables) from every function prologue and every return/epilogue path.
+  The push happens after incoming parameters are homed and the pop happens
+  before the return value is materialised, so argument/return ABI and
+  optimization semantics are unchanged. Trap backtraces therefore show real
+  source functions without manual `lang_rt_frame_push` hooks on all four
+  native backends, including nested calls. Inline standalone executables
+  carry a small private `__lang_frame_push`/`__lang_frame_pop`/
+  `__lang_bt_print` shadow stack and print the same `  at ...` format.
+- The fallback still relies on frame-pointer-preserving code and does not
+  perform full `.eh_frame`/DWARF CFI interpretation or symbolization for
+  raw addresses. Tests cover the shadow-frame and raw FP-walk paths on
+  x86-64 (`selftest_x64.S` modes `g`/`j`), AArch64/QEMU
+  (`selftest_arm64.S` mode `w`), and automatic nested trap backtraces on
+  direct/fast/AArch64/LLVM (`tests/backend/test_backtrace_native.py`).
 
 ### Atomics (8/16/32/64-bit)
 For each width `W` in `i8, i16, i32, i64`:

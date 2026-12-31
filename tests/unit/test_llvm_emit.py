@@ -682,13 +682,24 @@ def main() -> int:
                 expected_stderr = (
                     f"lang: runtime error [{trap_code}]: {message}\n"
                 )
+                # Automatic shadow frames append source backtrace lines.
+                lines = res.stderr.splitlines(keepends=True)
+                ok = bool(lines) and lines[0] == expected_stderr and all(
+                    ln.startswith("  at ") and ln.endswith("\n")
+                    for ln in lines[1:]
+                )
+                if not ok:
+                    raise AssertionError(
+                        f"trap_{name}: stderr {res.stderr!r} does not start "
+                        f"with {expected_stderr!r} plus source backtrace lines"
+                    )
             else:
                 expected_stderr = f"lang: runtime error: {message}\n"
-            if res.stderr != expected_stderr:
-                raise AssertionError(
-                    f"trap_{name}: stderr {res.stderr!r} != "
-                    f"{expected_stderr!r}"
-                )
+                if res.stderr != expected_stderr:
+                    raise AssertionError(
+                        f"trap_{name}: stderr {res.stderr!r} != "
+                        f"{expected_stderr!r}"
+                    )
             checks += 1
 
         # Determinism: two independent emissions must be byte-identical.

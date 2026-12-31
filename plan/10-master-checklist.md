@@ -89,7 +89,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 69. Obligation cache, `--verify-explain`, richer predicate support
 - [ ] 70. Ownership: partial moves, view escape in aggregates, error-path `errdefer` interactions
 - [ ] 71. Waiver registry/policy (`allow_unproved_unchecked`), obligation-site binding across verify/audit
-- [~] 72. Trap registry expansion beyond R0001–R0003 + direct/LLVM frame/backtrace parity (runtime `lang_rt_backtrace_print` now falls back to a bounded frame-pointer chain walk with raw `  at 0x...` addresses when no shadow frames are active on x86-64 and AArch64/QEMU; full `.eh_frame`/DWARF unwinding, symbol/source resolution and automatic compiler frame-push emission remain)
+- [~] 72. Trap registry expansion beyond R0001–R0003 + direct/LLVM frame/backtrace parity (runtime `lang_rt_backtrace_print` uses the thread-local shadow frame stack and falls back to a bounded frame-pointer chain walk with raw `  at 0x...` addresses when no shadow frames are active on x86-64 and AArch64/QEMU; automatic compiler frame-push/pop emission and static source descriptors now cover direct x86-64, direct AArch64, fast x86-64 and LLVM prologues/epilogues/returns so nested trap backtraces show real source functions without manual hooks, with standalone inline-runtime shadow helpers; focused direct/fast/AArch64/LLVM nested-backtrace tests added; full `.eh_frame`/DWARF CFI unwinding and raw-address symbolization remain)
 - [ ] 73. Lean/Coq proofs of type/ownership/verifier soundness
 - [ ] 74. TCB audit document
 - [~] 75. Model-checking library, property tests with shrinking, mutation/fuzz harness (deterministic fuzz smoke added)
