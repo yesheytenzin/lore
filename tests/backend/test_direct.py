@@ -388,6 +388,75 @@ fn main() -> i32 { f64 x = 1.0 / 0.0; print_i64(x as i64); return 0; }
         check(pt.returncode == 101 and "R0001" in pt.stderr,
               f"min-size trap parity failed: {pt!r}")
 
+        # Instruction-selection peepholes: power-of-two multiply strength
+        # reduction (only when the signed overflow trap is proven dead),
+        # with exact scalar/VM parity and preserved traps.
+        peep_src = os.path.join(tmp, "peep.lore")
+        with open(peep_src, "w", encoding="utf-8") as fh:
+            fh.write(
+                "fn shift_mul(n: i32) -> i32 {\n"
+                "  i32 v = n & 255;\n"
+                "  return v * 8;\n"
+                "}\n"
+                "fn checked_mul(n: i32) -> i32 {\n"
+                "  return n * 8;\n"
+                "}\n"
+                "fn main() -> i32 {\n"
+                "  print_i32(shift_mul(3)); print_nl();\n"
+                "  print_i32(shift_mul(1000)); print_nl();\n"
+                "  print_i32(checked_mul(3)); print_nl();\n"
+                "  return 0;\n"
+                "}\n")
+        for flags in (("-O1",), ("-O2",), ("-O1", "--min-size")):
+            peep_exe = os.path.join(tmp, "peep_" + "_".join(flags))
+            build(peep_src, peep_exe, *flags)
+            rp = run_exe(peep_exe)
+            rv = run([LANG, "run", peep_src])
+            check((rp.returncode, rp.stdout) == (rv.returncode, rv.stdout) and
+                  rp.stdout == "24\n1856\n24\n",
+                  f"strength reduction output mismatch {flags}: {rp!r}")
+        asm = run([LANG, "build", "-O1", "--emit=asm", peep_src]).stdout
+        fn0 = asm.split("lang_fn_0_shift_mul:", 1)[1].split("\nlang_fn_", 1)[0]
+        check("shll $3" in fn0, f"expected shift strength reduction:\n{fn0}")
+        check("imull" not in fn0 and "\tjo " not in fn0,
+              f"reduced multiply kept imul/jo:\n{fn0}")
+        fn1 = asm.split("lang_fn_1_checked_mul:", 1)[1].split(
+            "\nlang_fn_", 1)[0]
+        check("imull" in fn1 and "\tjo " in fn1,
+              f"unproven signed multiply must keep trap:\n{fn1}")
+        # The unproven multiply still traps R0002 exactly like the VM.
+        trap_src = os.path.join(tmp, "peep_trap.lore")
+        with open(trap_src, "w", encoding="utf-8") as fh:
+            fh.write(
+                "fn checked_mul(n: i32) -> i32 {\n"
+                "  return n * 8;\n"
+                "}\n"
+                "fn main() -> i32 {\n"
+                "  print_i32(checked_mul(2000000000)); print_nl();\n"
+                "  return 0;\n"
+                "}\n")
+        trap_exe = os.path.join(tmp, "peep_trap")
+        build(trap_src, trap_exe, "-O1")
+        rt = run_exe(trap_exe)
+        rtv = run([LANG, "run", trap_src])
+        check(rt.returncode == 101 and "R0002" in rt.stderr and
+              rtv.returncode == 101,
+              f"multiply trap parity lost: {rt!r} vs {rtv!r}")
+        # Sign-extended imm32 constants stay exact in min-size builds.
+        neg = os.path.join(tmp, "negconst.lore")
+        with open(neg, "w", encoding="utf-8") as fh:
+            fh.write("fn main() -> i32 {\n"
+                     "  i64 x = -5;\n"
+                     "  print_i64(x); print_nl();\n"
+                     "  return 0;\n"
+                     "}\n")
+        for flags in (("-O1",), ("-O1", "--min-size")):
+            neg_exe = os.path.join(tmp, "negconst_" + "_".join(flags))
+            build(neg, neg_exe, *flags)
+            rg = run_exe(neg_exe)
+            check(rg.returncode == 0 and rg.stdout == "-5\n",
+                  f"imm32 movq constant mismatch {flags}: {rg!r}")
+
     print("direct backend tests: OK")
     return 0
 

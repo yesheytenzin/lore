@@ -205,6 +205,14 @@ scaffold version and date.
   with array sources). Adds packed/scalar differential cases and `i32`
   overflow-trap parity to `tests/backend/test_vectorize.py` and documents the
   widened grammar in `docs/vectorize.md`.
+- Direct x86-64 instruction selection: integer multiply by a positive
+  power-of-two constant is strength-reduced to a shift when existing SSA range
+  facts prove the signed result cannot overflow (`u32`/`u64` wrapping
+  multiplies are always exact), preserving the `R0002` trap and `jo` check
+  whenever overflow is still possible; `-Oz`/`--min-size` additionally encodes
+  sign-extended imm32 constants with the 7-byte `movq $imm32` form instead of
+  10-byte `movabsq`. Adds strength-reduction, trap-parity and min-size parity
+  checks to `tests/backend/test_direct.py` and updates `docs/build.md`.
 - Array return types (checklist #24): fixed-size arrays can now be returned
   from functions across VM, IR, direct x86-64, ARM64, fast-dev and LLVM;
   array locals/params/copies/indexing/assignment and nested array/field

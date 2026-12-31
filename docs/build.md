@@ -739,11 +739,17 @@ lowers functions reachable from `main`.
   `outlined_trap_bytes`. Safe SSE2 packed loop vectorization for canonical
   f64/u64/i64/copy array loops (with scalar fallback/tail and deterministic
   `loops_vectorized` / `vector_packed_elements` / `vector_tail_elements` /
-  `vector_loop_bytes` receipts) is documented in `docs/vectorize.md`. In the `--min-size` (`-Oz`) executable path the
-  encoder also applies size-only ISel peepholes (zero-extended 32-bit values
-  use `movl` encoding, ALU immediates fitting int8 use the `0x83` form, and
-  count-1 shifts use the implicit `0xD1` form), reported deterministically as
-  `isel_peepholes` / `isel_peephole_saved_bytes`.  Direct objects are emitted with per-function
+  `vector_loop_bytes` receipts) is documented in `docs/vectorize.md`. In the
+  `--min-size` (`-Oz`) executable path the encoder also applies size-only ISel
+  peepholes (zero-extended 32-bit values use `movl` encoding, sign-extended
+  imm32 constants use the 7-byte `movq $imm32` form instead of 10-byte
+  `movabsq`, ALU immediates fitting int8 use the `0x83` form, and count-1
+  shifts use the implicit `0xD1` form), reported deterministically as
+  `isel_peepholes` / `isel_peephole_saved_bytes`. Every mode additionally
+  strength-reduces an integer multiply by a positive power-of-two constant
+  into a shift when the range facts prove no signed overflow (`u32`/`u64`
+  wrapping multiplies are always exact), keeping the `R0002` trap whenever
+  signed overflow is still possible.  Direct objects are emitted with per-function
   `.text.<sanitized>` and per-constant `.rodata.<name>`/`.data.<name>`
   sections, so link-time minimization (`lang link --icf` / `lang link
   --min-size`, `ELF_LINK_FLAG_ICF_SECTIONS` / `LANG_LINK_FLAG_ICF`) folds

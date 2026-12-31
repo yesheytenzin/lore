@@ -1423,6 +1423,23 @@ static void x_mov_imm64(Cg *cg, Reg dst, uint64_t imm) {
              k_reg32[dst]);
     return;
   }
+  if (cg->size_mode && imm > UINT32_MAX &&
+      (imm | 0xFFFFFFFFULL) == 0xFFFFFFFFFFFFFFFFULL) {
+    /* movq $imm32, reg: the imm32 form sign-extends to 64 bits, exactly the
+     * value encoded by movabsq, in 7 bytes instead of 10. */
+    size_t before = cg->code.len;
+    emit_rex(cg, 1, 0, 0, (int)dst, 0);
+    emit8(cg, 0xC7u);
+    emit_modrm_reg(cg, 0, (int)dst);
+    emit32(cg, (uint32_t)imm);
+    size_t after = cg->code.len;
+    if (after > before && after - before < 10u) {
+      cg->isel_peepholes++;
+      cg->isel_peephole_saved_bytes += 10u - (after - before);
+    }
+    cg_textf(cg, "\tmovq $%d, %s\n", (int)(int32_t)imm, k_reg64[dst]);
+    return;
+  }
   emit_rex(cg, 1, 0, 0, (int)dst, 0);
   emit8(cg, (uint8_t)(0xB8u + ((unsigned)dst & 7u)));
   for (int i = 0; i < 2; i++) {
@@ -8185,6 +8202,77 @@ static void ssa_emit_builtin_call(Cg *cg, const SsaFnPlan *p,
   }
 }
 
+/* Strength-reduce an integer multiply whose one operand is a positive
+ * power-of-two constant into a shift.  Unsigned wrapping multiplies are exact
+ * for any width; signed multiplies are only rewritten when the existing range
+ * proof shows the signed result cannot overflow (so no `jo` trap is lost). */
+static int ssa_try_mul_pow2(Cg *cg, const LangIrModule *mod,
+                            const SsaFnPlan *p, const LangSsaInstr *in,
+                            uint32_t u0, uint32_t u1) {
+  uint32_t ty = in->type;
+  int is64 = ty == LIR_T_I64 || ty == LIR_T_U64;
+  int is_signed = lang_ir_type_is_signed(mod, ty);
+  uint64_t factor = 0u;
+  uint32_t regv = LANG_SSA_NONE;
+  int64_t ci = 0;
+  uint64_t cu = 0;
+  int cs = 0;
+  if (ssa_vreg_int_const(&p->sf, u1, &ci, &cu, &cs)) {
+    regv = u0;
+  } else if (ssa_vreg_int_const(&p->sf, u0, &ci, &cu, &cs)) {
+    regv = u1;
+  } else {
+    return 0;
+  }
+  if (regv == LANG_SSA_NONE) {
+    return 0;
+  }
+  if (cs) {
+    if (ty == LIR_T_I32) {
+      ci = (int64_t)(int32_t)ci;
+    }
+    if (ci <= 0) {
+      return 0;
+    }
+    factor = (uint64_t)ci;
+  } else {
+    factor = ty == LIR_T_U32 ? (uint64_t)(uint32_t)cu : cu;
+    if (factor == 0u) {
+      return 0;
+    }
+  }
+  uint32_t width = is64 ? 64u : 32u;
+  if ((factor & (factor - 1u)) != 0u) {
+    return 0;
+  }
+  uint32_t k = 0u;
+  while ((factor >> k) > 1u) {
+    k++;
+  }
+  if (k >= width) {
+    return 0;
+  }
+  if (is_signed && !ssa_vreg_no_signed_overflow(&p->sf, LIR_MUL, ty, u0, u1)) {
+    return 0;
+  }
+  size_t before = cg->code.len;
+  ssa_load_vreg(p, cg, regv, RAX);
+  if (k > 0u) {
+    x_shift_imm(cg, SH_SHL, is64, RAX, (uint8_t)k);
+  }
+  if (!is64 && is_signed) {
+    x_movsxd(cg, RAX, RAX);
+  }
+  size_t actual = cg->code.len - before;
+  /* Compared with mov imm64 (10) + imul (4) + jo (6) + movsxd (3). */
+  size_t baseline = 20u + (is_signed && !is64 ? 3u : 0u);
+  if (cg->size_mode && baseline > actual) {
+    cg->isel_peepholes++;
+    cg->isel_peephole_saved_bytes += baseline - actual;
+  }
+  return 1;
+}
+
 static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
                                  const SsaFnPlan *p,
                                  const LangSsaInstr *in) {
@@ -8517,6 +8605,9 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
         ssa_load_vreg(p, cg, u0, RAX);
         ssa_load_vreg(p, cg, u1, RCX);
         emit_f64_binop_core(cg, in->op);
+      } else if (in->op == LIR_MUL &&
+                 ssa_try_mul_pow2(cg, mod, p, in, u0, u1)) {
+        /* strength-reduced to a shift */
       } else {
         ssa_load_vreg(p, cg, u0, RAX);
         ssa_load_vreg(p, cg, u1, RCX);
