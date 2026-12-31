@@ -577,13 +577,42 @@ typedef struct {
     int64_t addend;
 } A64DataReloc;
 
+/* Optional split output section for code bytes (e.g. one ".text.<fn>"
+ * section per function/helper).  Ranges are half-open byte offsets into
+ * spec->code; they must be ordered, non-overlapping and in range.  Symbols
+ * and fixups are mapped into the containing section automatically, and
+ * cross-section branches become ELF relocations against the target section
+ * symbol so the linker can GC/ICF sections independently.  When omitted
+ * (NULL/zero) the writer keeps the legacy single ".text" section. */
+typedef struct {
+    const char *name;
+    size_t start;
+    size_t end;
+    uint64_t align;
+} A64TextSection;
+
+/* Optional split output section for constant/data bytes (e.g. one
+ * ".rodata.<name>" or ".data.<name>" section per constant).  writable == 0
+ * emits SHF_ALLOC read-only .rodata; writable != 0 emits SHF_ALLOC|SHF_WRITE
+ * .data.  Offset/size are relative to spec->data.  When omitted the writer
+ * keeps the legacy single ".data" section. */
+typedef struct {
+    const char *name;
+    int writable;
+    size_t offset;
+    size_t size;
+    uint64_t align;
+} A64DataSection;
+
 /* Input for a relocatable ET_REL object.
  *
  * .text comes from code, .data from data/data_len, .bss is bss_size zero
  * bytes.  No file bytes are emitted for .bss.  All fixups in code are
  * either resolved in place (same-section label branches) or converted to
  * entries in .rela.text referencing a section or named symbol.  Named
- * fixup targets must match one of symbols[]. */
+ * fixup targets must match one of symbols[].  Optional split text/data
+ * section lists replace the single `.text`/`.data` outputs with
+ * per-function/per-constant sections (`/rela.<section>` per target). */
 typedef struct {
     const A64Code *code;
     const uint8_t *data;
@@ -594,6 +623,13 @@ typedef struct {
     /* Optional `.rela.data` entries (4-byte aligned/8-byte fields). */
     const A64DataReloc *data_relocs;
     size_t data_reloc_count;
+    /* Optional split text/data section layout (see A64TextSection /
+     * A64DataSection).  Both must be omitted together or supplied together
+     * when data_len > 0. */
+    const A64TextSection *text_sections;
+    size_t text_section_count;
+    const A64DataSection *data_sections;
+    size_t data_section_count;
     /* Optional prebuilt deterministic DWARF v4 `.debug_line` section image
      * (built by the caller from source line/column metadata).  When
      * debug_line_len > 0 it is emitted as a non-alloc SHT_PROGBITS

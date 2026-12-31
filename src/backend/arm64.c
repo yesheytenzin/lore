@@ -2733,6 +2733,7 @@ static int put_shdr(OutBuf *b, uint32_t name, uint32_t type, uint64_t flags,
 
 typedef struct {
     size_t offset;
+    size_t sec; /* target output section (ELF section index) */
     uint32_t type;
     uint32_t sym;
     int64_t addend;
@@ -2743,6 +2744,12 @@ static int reloc_cmp(const void *a, const void *b)
 {
     const RelocEntry *ra = (const RelocEntry *)a;
     const RelocEntry *rb = (const RelocEntry *)b;
+    if (ra->sec < rb->sec) {
+        return -1;
+    }
+    if (ra->sec > rb->sec) {
+        return 1;
+    }
     if (ra->offset < rb->offset) {
         return -1;
     }
@@ -2773,6 +2780,99 @@ static int add_strtab(OutBuf *b, const char *s, uint32_t *out_off)
     return out_put(b, s, strlen(s) + 1u);
 }
 
+static int add_rela_strtab(OutBuf *b, const char *target, uint32_t *out_off)
+{
+    size_t n = strlen(target);
+    if (n > SIZE_MAX - 8u) {
+        return A64_ERR_TOO_LARGE;
+    }
+    char *buf = (char *)malloc(n + 8u);
+    if (buf == NULL) {
+        return A64_ERR_NOMEM;
+    }
+    if (target[0] == '.') {
+        (void)snprintf(buf, n + 8u, ".rela%s", target);
+    } else {
+        (void)snprintf(buf, n + 8u, ".rela.%s", target);
+    }
+    int rc = add_strtab(b, buf, out_off);
+    free(buf);
+    return rc;
+}
+
+typedef struct {
+    const char *name;
+    size_t start;
+    size_t end;
+    uint64_t align;
+    uint32_t elf_sec;
+    size_t file_off;
+    size_t rela_off;
+    size_t rela_count;
+    uint32_t sh_name;
+    uint32_t rela_sh_name;
+    int emit_rela;
+} ObjTextSec;
+
+typedef struct {
+    const char *name;
+    int writable;
+    size_t off;
+    size_t size;
+    uint64_t align;
+    uint32_t elf_sec;
+    size_t file_off;
+    size_t rela_off;
+    size_t rela_count;
+    uint32_t sh_name;
+    uint32_t rela_sh_name;
+    int emit_rela;
+} ObjDataSec;
+
+static int obj_align_valid(uint64_t align)
+{
+    if (align == 0u || align > (UINT64_C(1) << 24)) {
+        return 0;
+    }
+    return (align & (align - 1u)) == 0u;
+}
+
+static int obj_text_sec_for_off(const ObjTextSec *ts, size_t n, size_t off,
+                                size_t *out)
+{
+    for (size_t i = 0u; i < n; i++) {
+        if (off >= ts[i].start && off < ts[i].end) {
+            *out = i;
+            return A64_OK;
+        }
+    }
+    /* Empty or end-boundary label: pick the section ending at off. */
+    for (size_t i = 0u; i < n; i++) {
+        if (off == ts[i].end) {
+            *out = i;
+            return A64_OK;
+        }
+    }
+    return A64_ERR_BAD_FIXUP;
+}
+
+static int obj_data_sec_for_range(const ObjDataSec *ds, size_t n,
+                                  size_t off, size_t size, size_t *out)
+{
+    for (size_t i = 0u; i < n; i++) {
+        if (off >= ds[i].off && off <= ds[i].off + ds[i].size &&
+            size <= ds[i].off + ds[i].size - off) {
+            if (size == 0u && off == ds[i].off + ds[i].size &&
+                i + 1u < n && ds[i + 1u].off == off) {
+                continue;
+            }
+            *out = i;
+            return A64_OK;
+        }
+    }
+    return A64_ERR_BAD_SYMBOL;
+}
+
 int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
                     size_t *out_len)
 {
@@ -2796,6 +2896,10 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         (spec->eh_frame_len > 0u && spec->eh_frame == NULL)) {
         return A64_ERR_INVALID;
     }
+    if ((spec->text_section_count > 0u && spec->text_sections == NULL) ||
+        (spec->data_section_count > 0u && spec->data_sections == NULL)) {
+        return A64_ERR_INVALID;
+    }
     const A64Code *code = spec->code;
     size_t text_len = code->code_len;
     int rc = validate_symbols(spec->symbols, spec->symbol_count, text_len,
@@ -2815,36 +2919,179 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         }
     }
 
+    int split_mode = (spec->text_section_count > 0u ||
+                      spec->data_section_count > 0u);
+    size_t nT = 0u;
+    ObjTextSec *tsec = NULL;
+    if (spec->text_section_count > 0u) {
+        nT = spec->text_section_count;
+        if (nT > SIZE_MAX / sizeof(ObjTextSec)) {
+            return A64_ERR_TOO_LARGE;
+        }
+        tsec = (ObjTextSec *)calloc(nT, sizeof(ObjTextSec));
+        if (tsec == NULL) {
+            return A64_ERR_NOMEM;
+        }
+        for (size_t i = 0u; i < nT; i++) {
+            const A64TextSection *in = &spec->text_sections[i];
+            uint64_t al = in->align == 0u ? 4u : in->align;
+            if (in->name == NULL || in->name[0] == '\0' ||
+                in->start > in->end || in->end > text_len ||
+                !obj_align_valid(al) ||
+                (i > 0u && in->start < tsec[i - 1u].end)) {
+                free(tsec);
+                return A64_ERR_INVALID;
+            }
+            tsec[i].name = in->name;
+            tsec[i].start = in->start;
+            tsec[i].end = in->end;
+            tsec[i].align = al;
+            tsec[i].elf_sec = (uint32_t)(1u + i);
+        }
+    } else {
+        nT = 1u;
+        tsec = (ObjTextSec *)calloc(1u, sizeof(ObjTextSec));
+        if (tsec == NULL) {
+            return A64_ERR_NOMEM;
+        }
+        tsec[0].name = ".text";
+        tsec[0].start = 0u;
+        tsec[0].end = text_len;
+        tsec[0].align = 4u;
+        tsec[0].elf_sec = 1u;
+    }
+    size_t nD = 0u;
+    ObjDataSec *dsec = NULL;
+    if (spec->data_section_count > 0u) {
+        nD = spec->data_section_count;
+        if (nD > SIZE_MAX / sizeof(ObjDataSec)) {
+            free(tsec);
+            return A64_ERR_TOO_LARGE;
+        }
+        dsec = (ObjDataSec *)calloc(nD, sizeof(ObjDataSec));
+        if (dsec == NULL) {
+            free(tsec);
+            return A64_ERR_NOMEM;
+        }
+        for (size_t i = 0u; i < nD; i++) {
+            const A64DataSection *in = &spec->data_sections[i];
+            uint64_t al = in->align == 0u ? 8u : in->align;
+            size_t end = in->offset + in->size;
+            if (in->name == NULL || in->name[0] == '\0' ||
+                end < in->offset || end > spec->data_len ||
+                !obj_align_valid(al) ||
+                (i > 0u && in->offset <
+                               dsec[i - 1u].off + dsec[i - 1u].size)) {
+                free(dsec);
+                free(tsec);
+                return A64_ERR_INVALID;
+            }
+            dsec[i].name = in->name;
+            dsec[i].writable = in->writable != 0;
+            dsec[i].off = in->offset;
+            dsec[i].size = in->size;
+            dsec[i].align = al;
+            dsec[i].elf_sec = (uint32_t)(1u + nT + i);
+        }
+    } else {
+        nD = 1u;
+        dsec = (ObjDataSec *)calloc(1u, sizeof(ObjDataSec));
+        if (dsec == NULL) {
+            free(tsec);
+            return A64_ERR_NOMEM;
+        }
+        dsec[0].name = ".data";
+        dsec[0].writable = 1;
+        dsec[0].off = 0u;
+        dsec[0].size = spec->data_len;
+        dsec[0].align = 8u;
+        dsec[0].elf_sec = (uint32_t)(1u + nT);
+    }
+    size_t nAlloc = nT + nD + 1u;
+    uint32_t bss_sec = (uint32_t)(1u + nT + nD);
+    if (nAlloc > UINT16_MAX) {
+        free(dsec);
+        free(tsec);
+        return A64_ERR_TOO_LARGE;
+    }
+    /* Allocated section names must be unique (plus .bss). */
+    for (size_t i = 0u; i < nT; i++) {
+        for (size_t j = i + 1u; j < nT; j++) {
+            if (strcmp(tsec[i].name, tsec[j].name) == 0) {
+                free(dsec);
+                free(tsec);
+                return A64_ERR_INVALID;
+            }
+        }
+        for (size_t j = 0u; j < nD; j++) {
+            if (strcmp(tsec[i].name, dsec[j].name) == 0) {
+                free(dsec);
+                free(tsec);
+                return A64_ERR_INVALID;
+            }
+        }
+        if (strcmp(tsec[i].name, ".bss") == 0) {
+            free(dsec);
+            free(tsec);
+            return A64_ERR_INVALID;
+        }
+    }
+    for (size_t i = 0u; i < nD; i++) {
+        for (size_t j = i + 1u; j < nD; j++) {
+            if (strcmp(dsec[i].name, dsec[j].name) == 0) {
+                free(dsec);
+                free(tsec);
+                return A64_ERR_INVALID;
+            }
+        }
+        if (strcmp(dsec[i].name, ".bss") == 0) {
+            free(dsec);
+            free(tsec);
+            return A64_ERR_INVALID;
+        }
+    }
+
     uint8_t *text_copy = NULL;
     if (text_len > 0u) {
         text_copy = (uint8_t *)malloc(text_len);
         if (text_copy == NULL) {
+            free(dsec);
+            free(tsec);
             return A64_ERR_NOMEM;
         }
         memcpy(text_copy, code->code, text_len);
     }
 
-    size_t total_syms = 4u + spec->symbol_count;
+    size_t total_syms = 1u + nAlloc + spec->symbol_count;
     size_t local_count = 0u;
     for (size_t i = 0u; i < spec->symbol_count; i++) {
         if (spec->symbols[i].binding == A64_BIND_LOCAL) {
             local_count++;
         }
     }
-    uint32_t first_global = (uint32_t)(4u + local_count);
-
+    if (total_syms > UINT16_MAX) {
+        free(text_copy);
+        free(dsec);
+        free(tsec);
+        return A64_ERR_TOO_LARGE;
+    }
+    uint32_t first_global = (uint32_t)(1u + nAlloc + local_count);
     size_t *elf_index = NULL;
     if (spec->symbol_count > 0u) {
         if (spec->symbol_count > SIZE_MAX / sizeof(size_t)) {
             free(text_copy);
+            free(dsec);
+            free(tsec);
             return A64_ERR_TOO_LARGE;
         }
         elf_index = (size_t *)malloc(spec->symbol_count * sizeof(size_t));
         if (elf_index == NULL) {
             free(text_copy);
+            free(dsec);
+            free(tsec);
             return A64_ERR_NOMEM;
         }
-        size_t next_local = 4u;
+        size_t next_local = 1u + nAlloc;
         size_t next_global = (size_t)first_global;
         for (size_t i = 0u; i < spec->symbol_count; i++) {
             if (spec->symbols[i].binding == A64_BIND_LOCAL) {
@@ -2855,105 +3102,130 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         }
     }
 
+    size_t max_relocs = code->fixup_count + spec->data_reloc_count;
     RelocEntry *relocs = NULL;
-    RelocEntry *drelocs = NULL;
-    size_t reloc_count = 0u;
-    if (code->fixup_count > 0u) {
-        if (code->fixup_count > SIZE_MAX / sizeof(RelocEntry)) {
+    if (max_relocs > 0u) {
+        if (max_relocs > SIZE_MAX / sizeof(RelocEntry)) {
             rc = A64_ERR_TOO_LARGE;
-            goto obj_fail;
+            goto obj_fail_early;
         }
-        relocs = (RelocEntry *)calloc(code->fixup_count, sizeof(RelocEntry));
+        relocs = (RelocEntry *)calloc(max_relocs, sizeof(RelocEntry));
         if (relocs == NULL) {
             rc = A64_ERR_NOMEM;
-            goto obj_fail;
+            goto obj_fail_early;
         }
     }
-
+    size_t reloc_count = 0u;
     for (size_t i = 0u; i < code->fixup_count; i++) {
         const A64Fixup *f = &code->fixups[i];
         if (f->offset > text_len || text_len - f->offset < 4u ||
             (f->offset % 4u) != 0u || !fixup_kind_valid(f->kind)) {
             rc = A64_ERR_BAD_FIXUP;
-            goto obj_fail;
+            goto obj_fail_early;
         }
-        uint64_t target_value = 0u;
-        uint32_t sym_index = 0u;
-        int64_t addend = f->addend;
-        int direct_branch = 0;
+        size_t src = 0u;
+        rc = obj_text_sec_for_off(tsec, nT, f->offset, &src);
+        if (rc != A64_OK) {
+            goto obj_fail_early;
+        }
         int is_branch = (f->kind == A64_FIXUP_B26 ||
                          f->kind == A64_FIXUP_BL26 ||
                          f->kind == A64_FIXUP_B19);
+        uint32_t sym_index = 0u;
+        int64_t addend = f->addend;
         if (f->target_kind == A64_TARGET_LABEL) {
             if ((size_t)f->label >= code->label_count ||
                 !code->labels[f->label].bound) {
                 rc = A64_ERR_UNBOUND_LABEL;
-                goto obj_fail;
+                goto obj_fail_early;
             }
             size_t lab_off = code->labels[f->label].offset;
-            if (is_branch) {
-                direct_branch = 1;
+            size_t dst = 0u;
+            rc = obj_text_sec_for_off(tsec, nT, lab_off, &dst);
+            if (rc != A64_OK) {
+                goto obj_fail_early;
+            }
+            if (is_branch && src == dst) {
                 rc = apply_fixup(text_copy, text_len, f->offset, f->kind,
                                  (uint64_t)lab_off, (uint64_t)f->offset,
                                  addend);
                 if (rc != A64_OK) {
-                    goto obj_fail;
+                    goto obj_fail_early;
                 }
-            } else {
-                sym_index = 1u; /* .text section symbol */
-                target_value = (uint64_t)lab_off;
+                continue;
             }
+            sym_index = tsec[dst].elf_sec;
+            addend += (int64_t)(lab_off - tsec[dst].start);
         } else if (f->target_kind == A64_TARGET_SYMBOL) {
             size_t user_index = 0u;
             rc = find_symbol(spec->symbols, spec->symbol_count, f->symbol,
                              &user_index);
             if (rc != A64_OK) {
-                goto obj_fail;
+                goto obj_fail_early;
             }
             sym_index = (uint32_t)elf_index[user_index];
         } else {
             rc = A64_ERR_BAD_FIXUP;
-            goto obj_fail;
-        }
-        if (direct_branch) {
-            continue;
+            goto obj_fail_early;
         }
         uint32_t rtype = 0u;
         rc = reloc_type_for_fixup(f->kind, &rtype);
         if (rc != A64_OK) {
-            goto obj_fail;
+            goto obj_fail_early;
         }
-        relocs[reloc_count].offset = f->offset;
+        relocs[reloc_count].sec = tsec[src].elf_sec;
+        relocs[reloc_count].offset = f->offset - tsec[src].start;
         relocs[reloc_count].type = rtype;
         relocs[reloc_count].sym = sym_index;
-        relocs[reloc_count].addend = addend + (int64_t)target_value;
+        relocs[reloc_count].addend = addend;
+        relocs[reloc_count].seq = i;
+        reloc_count++;
+    }
+    for (size_t i = 0u; i < spec->data_reloc_count; i++) {
+        const A64DataReloc *dr = &spec->data_relocs[i];
+        size_t d = 0u;
+        rc = obj_data_sec_for_range(dsec, nD, (size_t)dr->offset, 8u, &d);
+        if (rc != A64_OK) {
+            rc = A64_ERR_BAD_FIXUP;
+            goto obj_fail_early;
+        }
+        relocs[reloc_count].sec = dsec[d].elf_sec;
+        relocs[reloc_count].offset = (size_t)dr->offset - dsec[d].off;
+        relocs[reloc_count].type = 257u; /* R_AARCH64_ABS64 */
+        relocs[reloc_count].sym = (uint32_t)elf_index[dr->symbol_index];
+        relocs[reloc_count].addend = dr->addend;
         relocs[reloc_count].seq = i;
         reloc_count++;
     }
     if (reloc_count > 1u) {
         qsort(relocs, reloc_count, sizeof(RelocEntry), reloc_cmp);
     }
-    size_t dreloc_count = spec->data_reloc_count;
-    if (dreloc_count > 0u) {
-        if (dreloc_count > SIZE_MAX / sizeof(RelocEntry)) {
-            rc = A64_ERR_TOO_LARGE;
-            goto obj_fail;
+    /* Bucket counts per allocated output section and decide which `.rela.*`
+     * sections are emitted.  Legacy single-section mode always emits
+     * `.rela.text` (even when empty) for backwards compatibility. */
+    for (size_t i = 0u; i < reloc_count; i++) {
+        uint32_t sec = (uint32_t)relocs[i].sec;
+        if (sec >= 1u && sec <= (uint32_t)nT) {
+            tsec[sec - 1u].rela_count++;
+        } else if (sec > (uint32_t)nT && sec <= (uint32_t)(nT + nD)) {
+            dsec[sec - (uint32_t)nT - 1u].rela_count++;
+        } else {
+            rc = A64_ERR_BAD_FIXUP;
+            goto obj_fail_early;
         }
-        drelocs = (RelocEntry *)calloc(dreloc_count, sizeof(RelocEntry));
-        if (drelocs == NULL) {
-            rc = A64_ERR_NOMEM;
-            goto obj_fail;
+    }
+    size_t nRelaText = 0u, nRelaData = 0u;
+    for (size_t i = 0u; i < nT; i++) {
+        tsec[i].emit_rela =
+            (tsec[i].rela_count > 0u) || (!split_mode && i == 0u);
+        if (tsec[i].emit_rela) {
+            nRelaText++;
         }
-        for (size_t i = 0u; i < dreloc_count; i++) {
-            const A64DataReloc *dr = &spec->data_relocs[i];
-            drelocs[i].offset = dr->offset;
-            drelocs[i].type = 257u; /* R_AARCH64_ABS64 */
-            drelocs[i].sym = (uint32_t)elf_index[dr->symbol_index];
-            drelocs[i].addend = dr->addend;
-            drelocs[i].seq = i;
-        }
-        if (dreloc_count > 1u) {
-            qsort(drelocs, dreloc_count, sizeof(RelocEntry), reloc_cmp);
+    }
+    for (size_t i = 0u; i < nD; i++) {
+        dsec[i].emit_rela = dsec[i].rela_count > 0u;
+        if (dsec[i].emit_rela) {
+            nRelaData++;
         }
     }
 
@@ -2961,18 +3233,16 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     OutBuf shstrtab;
     OutBuf symtab;
     OutBuf rela;
-    OutBuf rela_data;
     OutBuf file;
     memset(&strtab, 0, sizeof strtab);
     memset(&shstrtab, 0, sizeof shstrtab);
     memset(&symtab, 0, sizeof symtab);
     memset(&rela, 0, sizeof rela);
-    memset(&rela_data, 0, sizeof rela_data);
     memset(&file, 0, sizeof file);
     SymRec *syms = (SymRec *)calloc(total_syms, sizeof(SymRec));
     if (syms == NULL) {
         rc = A64_ERR_NOMEM;
-        goto obj_fail;
+        goto obj_fail_early;
     }
 
     /* Build string table and symbol table records. */
@@ -2980,12 +3250,10 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     if (rc != A64_OK) {
         goto obj_cleanup;
     }
-    syms[1].info = (uint8_t)((unsigned)A64_BIND_LOCAL << 4) | 3u;
-    syms[1].shndx = 1u;
-    syms[2].info = (uint8_t)((unsigned)A64_BIND_LOCAL << 4) | 3u;
-    syms[2].shndx = 2u;
-    syms[3].info = (uint8_t)((unsigned)A64_BIND_LOCAL << 4) | 3u;
-    syms[3].shndx = 3u;
+    for (size_t s = 1u; s <= nAlloc; s++) {
+        syms[s].info = (uint8_t)((unsigned)A64_BIND_LOCAL << 4) | 3u;
+        syms[s].shndx = (uint16_t)s;
+    }
     for (int pass = 0; pass < 2; pass++) {
         for (size_t i = 0u; i < spec->symbol_count; i++) {
             const A64Symbol *us = &spec->symbols[i];
@@ -3003,8 +3271,50 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
             syms[idx].info = (uint8_t)(((unsigned)us->binding << 4) |
                                        (unsigned)us->type);
             syms[idx].other = 0u;
-            syms[idx].shndx = (uint16_t)us->section;
-            syms[idx].value = us->section == A64_SEC_UNDEF ? 0u : us->value;
+            uint64_t value = us->value;
+            uint16_t shndx = 0u;
+            switch (us->section) {
+            case A64_SEC_TEXT: {
+                size_t ti = 0u;
+                rc = obj_text_sec_for_off(tsec, nT, (size_t)us->value, &ti);
+                if (rc != A64_OK ||
+                    us->size > (uint64_t)(tsec[ti].end - tsec[ti].start) ||
+                    (size_t)us->value < tsec[ti].start) {
+                    rc = A64_ERR_BAD_SYMBOL;
+                    goto obj_cleanup;
+                }
+                value = (uint64_t)((size_t)us->value - tsec[ti].start);
+                shndx = (uint16_t)tsec[ti].elf_sec;
+                break;
+            }
+            case A64_SEC_DATA: {
+                size_t di = 0u;
+                rc = obj_data_sec_for_range(dsec, nD, (size_t)us->value,
+                                            (size_t)us->size, &di);
+                if (rc != A64_OK) {
+                    rc = A64_ERR_BAD_SYMBOL;
+                    goto obj_cleanup;
+                }
+                value = (uint64_t)((size_t)us->value - dsec[di].off);
+                shndx = (uint16_t)dsec[di].elf_sec;
+                break;
+            }
+            case A64_SEC_BSS:
+                shndx = (uint16_t)bss_sec;
+                break;
+            case A64_SEC_ABS:
+                shndx = 0xfff1u;
+                break;
+            case A64_SEC_UNDEF:
+                shndx = 0u;
+                value = 0u;
+                break;
+            default:
+                rc = A64_ERR_BAD_SYMBOL;
+                goto obj_cleanup;
+            }
+            syms[idx].shndx = shndx;
+            syms[idx].value = value;
             syms[idx].size = us->size;
         }
     }
@@ -3020,24 +3330,14 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         }
     }
 
-    /* Build relocation section. */
+    /* Build relocation records in layout order: all text sections, then all
+     * data sections (relocs are sorted by target section index). */
     for (size_t i = 0u; i < reloc_count; i++) {
         uint64_t info = ((uint64_t)relocs[i].sym << 32) |
                         (uint64_t)relocs[i].type;
         rc = out_put_u64(&rela, (uint64_t)relocs[i].offset);
         if (rc == A64_OK) rc = out_put_u64(&rela, info);
         if (rc == A64_OK) rc = out_put_u64(&rela, (uint64_t)relocs[i].addend);
-        if (rc != A64_OK) {
-            goto obj_cleanup;
-        }
-    }
-
-    for (size_t i = 0u; i < dreloc_count; i++) {
-        uint64_t info = ((uint64_t)drelocs[i].sym << 32) |
-                        (uint64_t)drelocs[i].type;
-        rc = out_put_u64(&rela_data, drelocs[i].offset);
-        if (rc == A64_OK) rc = out_put_u64(&rela_data, info);
-        if (rc == A64_OK) rc = out_put_u64(&rela_data, (uint64_t)drelocs[i].addend);
         if (rc != A64_OK) {
             goto obj_cleanup;
         }
@@ -3075,22 +3375,34 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     }
 
     /* Build section header string table. */
-    uint32_t sh_name_text = 0u, sh_name_data = 0u, sh_name_bss = 0u;
+    uint32_t sh_name_bss = 0u;
     uint32_t sh_name_symtab = 0u, sh_name_strtab = 0u;
-    uint32_t sh_name_shstrtab = 0u, sh_name_rela = 0u;
-    uint32_t sh_name_rela_data = 0u;
+    uint32_t sh_name_shstrtab = 0u;
     uint32_t sh_name_note = 0u;
     rc = out_put_u8(&shstrtab, 0u);
-    if (rc == A64_OK) rc = add_strtab(&shstrtab, ".text", &sh_name_text);
-    if (rc == A64_OK) rc = add_strtab(&shstrtab, ".data", &sh_name_data);
+    for (size_t i = 0u; rc == A64_OK && i < nT; i++) {
+        rc = add_strtab(&shstrtab, tsec[i].name, &tsec[i].sh_name);
+    }
+    for (size_t i = 0u; rc == A64_OK && i < nD; i++) {
+        rc = add_strtab(&shstrtab, dsec[i].name, &dsec[i].sh_name);
+    }
     if (rc == A64_OK) rc = add_strtab(&shstrtab, ".bss", &sh_name_bss);
     if (rc == A64_OK) rc = add_strtab(&shstrtab, ".symtab", &sh_name_symtab);
     if (rc == A64_OK) rc = add_strtab(&shstrtab, ".strtab", &sh_name_strtab);
     if (rc == A64_OK)
         rc = add_strtab(&shstrtab, ".shstrtab", &sh_name_shstrtab);
-    if (rc == A64_OK) rc = add_strtab(&shstrtab, ".rela.text", &sh_name_rela);
-    if (rc == A64_OK && dreloc_count > 0u)
-        rc = add_strtab(&shstrtab, ".rela.data", &sh_name_rela_data);
+    for (size_t i = 0u; rc == A64_OK && i < nT; i++) {
+        if (tsec[i].emit_rela) {
+            rc = add_rela_strtab(&shstrtab, tsec[i].name,
+                                 &tsec[i].rela_sh_name);
+        }
+    }
+    for (size_t i = 0u; rc == A64_OK && i < nD; i++) {
+        if (dsec[i].emit_rela) {
+            rc = add_rela_strtab(&shstrtab, dsec[i].name,
+                                 &dsec[i].rela_sh_name);
+        }
+    }
     if (rc == A64_OK)
         rc = add_strtab(&shstrtab, ".note.GNU-stack", &sh_name_note);
     for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
@@ -3101,14 +3413,29 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     }
 
     /* Lay out the file. */
-    size_t text_off = 64u;
-    size_t data_off = 0u, bss_off = 0u, symtab_off = 0u, strtab_off = 0u;
-    size_t shstrtab_off = 0u, rela_off = 0u, rela_data_off = 0u;
-    size_t note_off = 0u, shoff = 0u;
-    size_t nshdr = 9u + meta_count + (dreloc_count > 0u ? 1u : 0u);
-    rc = align_up_size(text_off + text_len, 8u, &data_off);
-    if (rc == A64_OK) rc = align_up_size(data_off + spec->data_len, 8u,
-                                         &bss_off);
+    size_t cur = 64u;
+    for (size_t i = 0u; i < nT && rc == A64_OK; i++) {
+        rc = align_up_size(cur, (size_t)tsec[i].align, &cur);
+        tsec[i].file_off = cur;
+        size_t sz = tsec[i].end - tsec[i].start;
+        if (sz > SIZE_MAX - cur) {
+            rc = A64_ERR_TOO_LARGE;
+            break;
+        }
+        cur += sz;
+    }
+    for (size_t i = 0u; i < nD && rc == A64_OK; i++) {
+        rc = align_up_size(cur, (size_t)dsec[i].align, &cur);
+        dsec[i].file_off = cur;
+        if (dsec[i].size > SIZE_MAX - cur) {
+            rc = A64_ERR_TOO_LARGE;
+            break;
+        }
+        cur += dsec[i].size;
+    }
+    size_t bss_off = 0u, symtab_off = 0u, strtab_off = 0u;
+    size_t shstrtab_off = 0u, rela_off = 0u, note_off = 0u, shoff = 0u;
+    if (rc == A64_OK) rc = align_up_size(cur, 8u, &bss_off);
     if (rc == A64_OK) rc = align_up_size(bss_off, 8u, &symtab_off);
     size_t sym_size = total_syms * 24u;
     if (rc == A64_OK && sym_size > SIZE_MAX - symtab_off) {
@@ -3128,54 +3455,67 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     }
     if (rc == A64_OK) {
         size_t end = shstrtab_off + shstrtab.len;
-        size_t al = 0u;
-        rc = align_up_size(end, 8u, &al);
-        rela_off = al;
+        rc = align_up_size(end, 8u, &rela_off);
     }
-    if (rc == A64_OK) {
-        size_t rela_size = reloc_count * 24u;
-        if (rela_size > SIZE_MAX - rela_off) {
+    if (rc == A64_OK && rela.len > SIZE_MAX - rela_off) {
+        rc = A64_ERR_TOO_LARGE;
+    }
+    size_t rela_cur = rela_off;
+    for (size_t i = 0u; i < nT && rc == A64_OK; i++) {
+        if (!tsec[i].emit_rela) {
+            continue;
+        }
+        tsec[i].rela_off = rela_cur;
+        size_t sz = tsec[i].rela_count * 24u;
+        if (sz > SIZE_MAX - rela_cur) {
             rc = A64_ERR_TOO_LARGE;
-        } else {
-            size_t sec_end = rela_off + rela_size;
-            if (rc == A64_OK && dreloc_count > 0u) {
-                rc = align_up_size(sec_end, 8u, &rela_data_off);
-                if (rc == A64_OK) {
-                    size_t dsz = dreloc_count * 24u;
-                    if (dsz > SIZE_MAX - rela_data_off) {
-                        rc = A64_ERR_TOO_LARGE;
-                    } else {
-                        sec_end = rela_data_off + dsz;
-                    }
-                }
-            }
-            for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
-                size_t al = meta_align[i];
-                if (al > 1u) {
-                    size_t rem = sec_end % al;
-                    if (rem != 0u) {
-                        size_t pad = al - rem;
-                        if (pad > SIZE_MAX - sec_end) {
-                            rc = A64_ERR_TOO_LARGE;
-                            break;
-                        }
-                        sec_end += pad;
-                    }
-                }
-                meta_off[i] = sec_end;
-                if (meta_len[i] > SIZE_MAX - sec_end) {
+            break;
+        }
+        rela_cur += sz;
+    }
+    for (size_t i = 0u; i < nD && rc == A64_OK; i++) {
+        if (!dsec[i].emit_rela) {
+            continue;
+        }
+        dsec[i].rela_off = rela_cur;
+        size_t sz = dsec[i].rela_count * 24u;
+        if (sz > SIZE_MAX - rela_cur) {
+            rc = A64_ERR_TOO_LARGE;
+            break;
+        }
+        rela_cur += sz;
+    }
+    if (rc == A64_OK && rela_cur != rela_off + rela.len) {
+        rc = A64_ERR_BAD_FIXUP;
+    }
+    size_t sec_end = rela_cur;
+    for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
+        size_t al = meta_align[i];
+        if (al > 1u) {
+            size_t rem = sec_end % al;
+            if (rem != 0u) {
+                size_t pad = al - rem;
+                if (pad > SIZE_MAX - sec_end) {
                     rc = A64_ERR_TOO_LARGE;
                     break;
                 }
-                sec_end += meta_len[i];
-            }
-            if (rc == A64_OK) {
-                note_off = sec_end;
-                rc = align_up_size(sec_end, 8u, &shoff);
+                sec_end += pad;
             }
         }
+        meta_off[i] = sec_end;
+        if (meta_len[i] > SIZE_MAX - sec_end) {
+            rc = A64_ERR_TOO_LARGE;
+            break;
+        }
+        sec_end += meta_len[i];
     }
-    if (rc == A64_OK && shoff > SIZE_MAX - nshdr * 64u) {
+    if (rc == A64_OK) {
+        note_off = sec_end;
+        rc = align_up_size(sec_end, 8u, &shoff);
+    }
+    size_t nshdr = 1u + nAlloc + 3u + nRelaText + 1u + meta_count +
+                   nRelaData;
+    if (rc == A64_OK && (nshdr > UINT16_MAX || shoff > SIZE_MAX - nshdr * 64u)) {
         rc = A64_ERR_TOO_LARGE;
     }
     if (rc != A64_OK) {
@@ -3183,24 +3523,26 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     }
 
     rc = put_ehdr(&file, 1u, 0u, 0u, (uint64_t)shoff, 0u, 0u, 64u,
-                  (uint16_t)nshdr, 6u);
-    if (rc == A64_OK) rc = out_pad_to(&file, text_off);
-    if (rc == A64_OK && text_len > 0u)
-        rc = out_put(&file, text_copy, text_len);
-    if (rc == A64_OK) rc = out_pad_to(&file, data_off);
-    if (rc == A64_OK && spec->data_len > 0u)
-        rc = out_put(&file, spec->data, spec->data_len);
+                  (uint16_t)nshdr, (uint16_t)(nAlloc + 3u));
+    for (size_t i = 0u; i < nT && rc == A64_OK; i++) {
+        rc = out_pad_to(&file, tsec[i].file_off);
+        size_t sz = tsec[i].end - tsec[i].start;
+        if (rc == A64_OK && sz > 0u) {
+            rc = out_put(&file, text_copy + tsec[i].start, sz);
+        }
+    }
+    for (size_t i = 0u; i < nD && rc == A64_OK; i++) {
+        rc = out_pad_to(&file, dsec[i].file_off);
+        if (rc == A64_OK && dsec[i].size > 0u) {
+            rc = out_put(&file, spec->data + dsec[i].off, dsec[i].size);
+        }
+    }
     if (rc == A64_OK) rc = out_pad_to(&file, symtab_off);
     if (rc == A64_OK) rc = out_put(&file, symtab.data, symtab.len);
     if (rc == A64_OK) rc = out_put(&file, strtab.data, strtab.len);
     if (rc == A64_OK) rc = out_put(&file, shstrtab.data, shstrtab.len);
     if (rc == A64_OK) rc = out_pad_to(&file, rela_off);
     if (rc == A64_OK) rc = out_put(&file, rela.data, rela.len);
-    if (rc == A64_OK && dreloc_count > 0u) {
-        rc = out_pad_to(&file, rela_data_off);
-        if (rc == A64_OK)
-            rc = out_put(&file, rela_data.data, rela_data.len);
-    }
     for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
         rc = out_pad_to(&file, meta_off[i]);
         if (rc == A64_OK)
@@ -3208,31 +3550,43 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
     }
     if (rc == A64_OK) rc = out_pad_to(&file, shoff);
 
-    /* Section headers: null, .text, .data, .bss, .symtab, .strtab,
-     * .shstrtab, .rela.text, .note.GNU-stack[, metadata sections]. */
+    /* Section headers: null, alloc sections, .symtab/.strtab/.shstrtab,
+     * text .rela.*, .note.GNU-stack, metadata, data .rela.*. */
     if (rc == A64_OK)
         rc = put_shdr(&file, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u);
-    if (rc == A64_OK)
-        rc = put_shdr(&file, sh_name_text, 1u, UINT64_C(0x6), text_off,
-                      text_len, 0u, 0u, 4u, 0u);
-    if (rc == A64_OK)
-        rc = put_shdr(&file, sh_name_data, 1u, UINT64_C(0x3), data_off,
-                      spec->data_len, 0u, 0u, 8u, 0u);
+    for (size_t i = 0u; i < nT && rc == A64_OK; i++) {
+        size_t sz = tsec[i].end - tsec[i].start;
+        rc = put_shdr(&file, tsec[i].sh_name, 1u, UINT64_C(0x6),
+                      tsec[i].file_off, (uint64_t)sz, 0u, 0u,
+                      tsec[i].align, 0u);
+    }
+    for (size_t i = 0u; i < nD && rc == A64_OK; i++) {
+        rc = put_shdr(&file, dsec[i].sh_name, 1u,
+                      dsec[i].writable ? UINT64_C(0x3) : UINT64_C(0x2),
+                      dsec[i].file_off, (uint64_t)dsec[i].size, 0u, 0u,
+                      dsec[i].align, 0u);
+    }
     if (rc == A64_OK)
         rc = put_shdr(&file, sh_name_bss, 8u, UINT64_C(0x3), bss_off,
                       spec->bss_size, 0u, 0u, 8u, 0u);
     if (rc == A64_OK)
-        rc = put_shdr(&file, sh_name_symtab, 2u, 0u, symtab_off, sym_size, 5u,
-                      first_global, 8u, 24u);
+        rc = put_shdr(&file, sh_name_symtab, 2u, 0u, symtab_off, sym_size,
+                      (uint32_t)(nAlloc + 2u), first_global, 8u, 24u);
     if (rc == A64_OK)
         rc = put_shdr(&file, sh_name_strtab, 3u, 0u, strtab_off, strtab.len,
                       0u, 0u, 1u, 0u);
     if (rc == A64_OK)
         rc = put_shdr(&file, sh_name_shstrtab, 3u, 0u, shstrtab_off,
                       shstrtab.len, 0u, 0u, 1u, 0u);
-    if (rc == A64_OK)
-        rc = put_shdr(&file, sh_name_rela, 4u, UINT64_C(0x40), rela_off,
-                      (uint64_t)reloc_count * 24u, 4u, 1u, 8u, 24u);
+    for (size_t i = 0u; i < nT && rc == A64_OK; i++) {
+        if (!tsec[i].emit_rela) {
+            continue;
+        }
+        rc = put_shdr(&file, tsec[i].rela_sh_name, 4u, UINT64_C(0x40),
+                      tsec[i].rela_off,
+                      (uint64_t)tsec[i].rela_count * 24u,
+                      (uint32_t)(nAlloc + 1u), tsec[i].elf_sec, 8u, 24u);
+    }
     if (rc == A64_OK)
         rc = put_shdr(&file, sh_name_note, 1u, 0u, note_off, 0u, 0u, 0u, 1u,
                       0u);
@@ -3240,19 +3594,25 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         rc = put_shdr(&file, meta_shname[i], 1u, 0u, meta_off[i],
                       meta_len[i], 0u, 0u, meta_align[i], 0u);
     }
-    if (rc == A64_OK && dreloc_count > 0u) {
-        rc = put_shdr(&file, sh_name_rela_data, 4u, UINT64_C(0x40),
-                      rela_data_off, (uint64_t)dreloc_count * 24u, 4u, 2u,
-                      8u, 24u);
+    for (size_t i = 0u; i < nD && rc == A64_OK; i++) {
+        if (!dsec[i].emit_rela) {
+            continue;
+        }
+        rc = put_shdr(&file, dsec[i].rela_sh_name, 4u, UINT64_C(0x40),
+                      dsec[i].rela_off,
+                      (uint64_t)dsec[i].rela_count * 24u,
+                      (uint32_t)(nAlloc + 1u), dsec[i].elf_sec, 8u, 24u);
     }
     if (rc != A64_OK) {
         goto obj_cleanup;
     }
 
-    free(text_copy);
-    free(elf_index);
-    free(relocs);
     free(syms);
+    free(relocs);
+    free(elf_index);
+    free(text_copy);
+    free(dsec);
+    free(tsec);
     free(strtab.data);
     free(shstrtab.data);
     free(symtab.data);
@@ -3267,19 +3627,15 @@ obj_cleanup:
     free(shstrtab.data);
     free(symtab.data);
     free(rela.data);
-    free(rela_data.data);
     free(syms);
-obj_fail:
-    free(text_copy);
-    free(elf_index);
+obj_fail_early:
     free(relocs);
-    free(drelocs);
+    free(elf_index);
+    free(text_copy);
+    free(dsec);
+    free(tsec);
     return rc;
 }
-
-/* ------------------------------------------------------------------ */
-/* Freestanding ELF64 executable writer                               */
-/* ------------------------------------------------------------------ */
 
 size_t a64_executable_code_offset(size_t data_len, size_t bss_size,
                                   int data_writable)

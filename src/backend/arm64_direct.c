@@ -172,6 +172,13 @@ typedef struct CodeSym {
   int emitted;
 } CodeSym;
 
+/* Recorded start of one emitted code section (per-function/per-helper
+ * ".text.<symbol>" object split). */
+typedef struct CodeSecRec {
+  char *name;
+  size_t start;
+} CodeSecRec;
+
 typedef struct DLineRow {
   size_t off; /* offset within .text */
   uint32_t line;
@@ -210,6 +217,9 @@ typedef struct Cg {
   CodeSym *csyms;
   size_t n_csyms;
   size_t cap_csyms;
+  CodeSecRec *csecs;
+  size_t n_csecs;
+  size_t cap_csecs;
   LangIrIssueList *issues;
   int failed;
   A64Label trap_r0001;
@@ -585,6 +595,45 @@ static void cg_codesym_define(Cg *cg, int id, int global, int is_func) {
   cg->csyms[id].is_func = is_func;
 }
 
+static void cg_record_csec(Cg *cg, const char *symbol) {
+  if (cg->failed) {
+    return;
+  }
+  const char *sym = (symbol != NULL && symbol[0] != '\0') ? symbol : "code";
+  size_t n = strlen(sym);
+  char *name = (char *)malloc(n + 8u);
+  if (name == NULL) {
+    cg_fail(cg, "out of memory recording code sections");
+    return;
+  }
+  memcpy(name, ".text.", 6u);
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = (unsigned char)sym[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_') {
+      name[6u + i] = (char)c;
+    } else {
+      name[6u + i] = '_';
+    }
+  }
+  name[6u + n] = '\0';
+  if (cg->n_csecs == cg->cap_csecs) {
+    size_t nc = cg->cap_csecs == 0u ? 32u : cg->cap_csecs * 2u;
+    CodeSecRec *grown =
+        (CodeSecRec *)realloc(cg->csecs, nc * sizeof(CodeSecRec));
+    if (grown == NULL) {
+      free(name);
+      cg_fail(cg, "out of memory recording code sections");
+      return;
+    }
+    cg->csecs = grown;
+    cg->cap_csecs = nc;
+  }
+  cg->csecs[cg->n_csecs].name = name;
+  cg->csecs[cg->n_csecs].start = a64_code_size(cg->code);
+  cg->n_csecs++;
+}
+
 static int cg_begin_code(Cg *cg, const char *name, int global, int is_func) {
   int id = cg_codesym_get(cg, name);
   if (cg->failed || id < 0) {
@@ -594,6 +643,7 @@ static int cg_begin_code(Cg *cg, const char *name, int global, int is_func) {
     cg_fail(cg, "duplicate code symbol definition");
     return -1;
   }
+  cg_record_csec(cg, name);
   cg_codesym_define(cg, id, global, is_func);
   return id;
 }
@@ -5371,6 +5421,7 @@ static void emit_shared_trap_block(Cg *cg, A64Label label,
 }
 
 static void emit_traps(Cg *cg) {
+  cg_record_csec(cg, "__lang_traps");
   if (cg->shared_runtime) {
     bind_label(cg, cg->trap_r0001);
     e_b_symbol(cg, "lang_rt_trap_bounds");
@@ -5453,6 +5504,10 @@ static void cg_free(Cg *cg) {
     free(cg->csyms[i].name);
   }
   free(cg->csyms);
+  for (size_t i = 0; i < cg->n_csecs; i++) {
+    free(cg->csecs[i].name);
+  }
+  free(cg->csecs);
   for (size_t i = 0; i < cg->n_dfuncs; i++) {
     free(cg->dfuncs[i].name);
     free(cg->dfuncs[i].params);
@@ -6050,6 +6105,189 @@ static size_t cg_collect_symbols(Cg *cg, A64Symbol **out_syms) {
   return total;
 }
 
+static char *a64_split_sec_name(const char *prefix, const char *name,
+                                size_t suffix) {
+  const char *p = prefix != NULL ? prefix : "";
+  const char *n = (name != NULL && name[0] != '\0') ? name : "obj";
+  size_t plen = strlen(p);
+  size_t nlen = strlen(n);
+  char *out = (char *)malloc(plen + nlen + 24u);
+  if (out == NULL) {
+    return NULL;
+  }
+  memcpy(out, p, plen);
+  for (size_t i = 0u; i < nlen; i++) {
+    unsigned char c = (unsigned char)n[i];
+    if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+        (c >= '0' && c <= '9') || c == '_') {
+      out[plen + i] = (char)c;
+    } else {
+      out[plen + i] = '_';
+    }
+  }
+  if (suffix == 0u) {
+    out[plen + nlen] = '\0';
+  } else {
+    (void)snprintf(out + plen + nlen, 24u, "_%zu", suffix);
+  }
+  return out;
+}
+
+typedef struct SplitObjOut {
+  A64TextSection *tsec;
+  size_t n_tsec;
+  A64DataSection *dsec;
+  size_t n_dsec;
+  char **dnames;
+  size_t n_dnames;
+} SplitObjOut;
+
+static void split_obj_out_free(SplitObjOut *so) {
+  if (so == NULL) {
+    return;
+  }
+  free(so->tsec);
+  free(so->dsec);
+  for (size_t i = 0u; i < so->n_dnames; i++) {
+    free(so->dnames[i]);
+  }
+  free(so->dnames);
+  memset(so, 0, sizeof(*so));
+}
+
+static void split_obj_out_build(Cg *cg, SplitObjOut *so) {
+  memset(so, 0, sizeof(*so));
+  size_t text_len = a64_code_size(cg->code);
+  if (cg->n_csecs > 0u) {
+    A64TextSection *ts =
+        (A64TextSection *)calloc(cg->n_csecs + 1u, sizeof(A64TextSection));
+    if (ts == NULL) {
+      cg_fail(cg, "out of memory building code sections");
+      return;
+    }
+    size_t n = 0u;
+    if (cg->csecs[0].start > 0u) {
+      ts[n].name = ".text.__head";
+      ts[n].start = 0u;
+      ts[n].end = cg->csecs[0].start;
+      ts[n].align = 4u;
+      n++;
+    }
+    for (size_t i = 0u; i < cg->n_csecs; i++) {
+      size_t start = cg->csecs[i].start;
+      size_t end = (i + 1u < cg->n_csecs) ? cg->csecs[i + 1u].start
+                                          : text_len;
+      if (end <= start) {
+        continue;
+      }
+      ts[n].name = cg->csecs[i].name;
+      ts[n].start = start;
+      ts[n].end = end;
+      ts[n].align = 4u;
+      n++;
+    }
+    so->tsec = ts;
+    so->n_tsec = n;
+  }
+  /* Per-constant sections in ascending data-offset order. */
+  size_t nd = 0u;
+  for (size_t i = 0u; i < cg->n_dsyms; i++) {
+    if (cg->dsyms[i].sec == DS_DATA && cg->dsyms[i].size > 0u) {
+      nd++;
+    }
+  }
+  if (nd == 0u) {
+    return;
+  }
+  size_t *order = (size_t *)calloc(nd, sizeof(size_t));
+  char **names = (char **)calloc(nd, sizeof(char *));
+  A64DataSection *ds =
+      (A64DataSection *)calloc(nd, sizeof(A64DataSection));
+  if (order == NULL || names == NULL || ds == NULL) {
+    free(order);
+    free(names);
+    free(ds);
+    cg_fail(cg, "out of memory building data sections");
+    return;
+  }
+  size_t k = 0u;
+  for (size_t i = 0u; i < cg->n_dsyms; i++) {
+    if (cg->dsyms[i].sec == DS_DATA && cg->dsyms[i].size > 0u) {
+      order[k++] = i;
+    }
+  }
+  for (size_t i = 1u; i < nd; i++) {
+    size_t v = order[i];
+    size_t j = i;
+    while (j > 0u && (cg->dsyms[order[j - 1u]].off > cg->dsyms[v].off ||
+                      (cg->dsyms[order[j - 1u]].off == cg->dsyms[v].off &&
+                       order[j - 1u] > v))) {
+      order[j] = order[j - 1u];
+      j--;
+    }
+    order[j] = v;
+  }
+  so->dnames = names;
+  so->n_dnames = nd;
+  so->dsec = ds;
+  so->n_dsec = 0u;
+  for (size_t i = 0u; i < nd; i++) {
+    const DataSym *sym = &cg->dsyms[order[i]];
+    int writable = strcmp(sym->name, "__lang_bt_meta") == 0;
+    for (size_t r = 0u; r < cg->n_drelocs && !writable; r++) {
+      size_t roff = cg->drelocs[r].off;
+      if (roff + 8u > sym->off && roff < sym->off + sym->size) {
+        writable = 1;
+      }
+    }
+    char *nm = NULL;
+    for (size_t suffix = 0u;; suffix++) {
+      nm = a64_split_sec_name(writable ? ".data." : ".rodata.", sym->name,
+                              suffix);
+      if (nm == NULL) {
+        break;
+      }
+      int clash = 0;
+      if (strcmp(nm, ".bss") == 0) {
+        clash = 1;
+      }
+      for (size_t p2 = 0u; p2 < so->n_dsec && !clash; p2++) {
+        if (strcmp(so->dsec[p2].name, nm) == 0) {
+          clash = 1;
+        }
+      }
+      for (size_t p2 = 0u; p2 < so->n_tsec && !clash; p2++) {
+        if (strcmp(so->tsec[p2].name, nm) == 0) {
+          clash = 1;
+        }
+      }
+      if (!clash) {
+        break;
+      }
+      free(nm);
+      nm = NULL;
+      if (suffix > cg->n_dsyms + 8u) {
+        break;
+      }
+    }
+    if (nm == NULL) {
+      cg_fail(cg, "out of memory naming data sections");
+      break;
+    }
+    names[i] = nm;
+    ds[i].name = nm;
+    ds[i].writable = writable;
+    ds[i].offset = sym->off;
+    ds[i].size = sym->size;
+    ds[i].align = 8u;
+    so->n_dsec = i + 1u;
+  }
+  free(order);
+  if (cg->failed) {
+    split_obj_out_free(so);
+  }
+}
+
 static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   *out_buf = NULL;
   *out_len = 0;
@@ -6102,6 +6340,16 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
       drel[i].addend = r->addend;
     }
   }
+  SplitObjOut split;
+  split_obj_out_build(cg, &split);
+  if (cg->failed) {
+    split_obj_out_free(&split);
+    free(drel);
+    free(syms);
+    if (debug_data != NULL) dwarf_line_free_buffer(debug_data);
+    dwarf_sections_free(&dw);
+    return 1;
+  }
   A64ObjectSpec spec;
   memset(&spec, 0, sizeof(spec));
   spec.code = cg->code;
@@ -6112,6 +6360,10 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   spec.symbol_count = nsyms;
   spec.data_relocs = drel;
   spec.data_reloc_count = cg->n_drelocs;
+  spec.text_sections = split.tsec;
+  spec.text_section_count = split.n_tsec;
+  spec.data_sections = split.dsec;
+  spec.data_section_count = split.n_dsec;
   spec.debug_line = debug_data;
   spec.debug_line_len = debug_len;
   spec.debug_info = dw.info;
@@ -6123,6 +6375,7 @@ static int cg_write_object(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   spec.eh_frame = dw.eh_frame;
   spec.eh_frame_len = dw.eh_frame_len;
   int rc = a64_emit_object(&spec, out_buf, out_len);
+  split_obj_out_free(&split);
   free(drel);
   free(syms);
   if (debug_data != NULL) {

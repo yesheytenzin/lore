@@ -235,35 +235,45 @@ def check_object(data: bytes):
         fail("relocatable object has program headers")
     sections = parse_sections(data, hdr)
     names = [s["name"] for s in sections]
-    for want in ("", ".text", ".data", ".bss", ".symtab", ".strtab",
-                 ".shstrtab", ".rela.text", ".note.GNU-stack",
-                 ".debug_line", ".debug_info", ".debug_abbrev",
-                 ".debug_str", ".eh_frame"):
+    for want in ("", ".bss", ".symtab", ".strtab", ".shstrtab",
+                 ".note.GNU-stack", ".debug_line", ".debug_info",
+                 ".debug_abbrev", ".debug_str", ".eh_frame"):
         if want not in names:
             fail(f"object missing section {want!r}: {names}")
     if ".eh_frame_hdr" in names:
         fail(f"relocatable object should not have .eh_frame_hdr: {names}")
+    text_secs = [s for s in sections if s["name"].startswith(".text.")]
+    if not text_secs:
+        fail(f"object missing per-function .text.* sections: {names}")
+    ro_secs = [s for s in sections if s["name"].startswith(".rodata.")]
+    data_secs = [s for s in sections if s["name"].startswith(".data.")]
+    rela_texts = [s for s in sections if s["name"].startswith(".rela.text.")]
+    rela_datas = [s for s in sections if s["name"].startswith(".rela.data.")]
+    if not ro_secs or not data_secs:
+        fail(f"object missing split .rodata.*/.data.* sections: {names}")
+    if not rela_texts:
+        fail(f"object missing per-function .rela.text.* sections: {names}")
     by_name = {s["name"]: s for s in sections}
     note = by_name[".note.GNU-stack"]
     if note["type"] != 1 or note["flags"] != 0 or note["size"] != 0 or \
             note["align"] != 1:
         fail(f"bad .note.GNU-stack section: {note}")
-    if by_name[".text"]["size"] == 0:
-        fail("empty .text")
+    if any(s["size"] == 0 for s in text_secs):
+        fail("empty .text.* section")
     if by_name[".bss"]["type"] != 8:
         fail(".bss must be NOBITS")
-    if ".rela.data" in names:
-        # Backtrace metadata (`__lang_bt_meta`) carries absolute 64-bit
-        # relocations to function symbols; ordinary data must stay
-        # relocation-free.
-        rd = by_name[".rela.data"]
+    # Backtrace metadata lives in .data.__lang_bt_meta and carries ABS64
+    # function-symbol relocations; ordinary data sections stay relocation-free.
+    if not any(s["name"].startswith(".rela.data.") for s in rela_datas):
+        fail("missing .rela.data.__lang_bt_meta relocation section")
+    for rd in rela_datas:
         if rd["type"] != 4 or rd["entsize"] != 24:
-            fail(f"bad .rela.data metadata: {rd}")
+            fail(f"bad {rd['name']} metadata: {rd}")
         for i in range(rd["size"] // 24):
             off = rd["offset"] + i * 24
             _, r_info, _ = struct.unpack_from("<QQq", data, off)
             if (r_info & 0xffffffff) != 257:
-                fail(f"unexpected .rela.data relocation type "
+                fail(f"unexpected {rd['name']} relocation type "
                      f"{r_info & 0xffffffff}")
     for secname in (".debug_line", ".debug_info", ".debug_abbrev",
                     ".debug_str"):
@@ -274,14 +284,14 @@ def check_object(data: bytes):
     if ehf["type"] != 1 or ehf["flags"] != 0 or ehf["size"] == 0 or \
             ehf["align"] != 8:
         fail(f"bad .eh_frame section metadata: {ehf}")
-    rela = by_name[".rela.text"]
-    if rela["type"] != 4 or rela["entsize"] != 24:
-        fail("bad .rela.text")
     rtypes = set()
-    for i in range(rela["size"] // 24):
-        off = rela["offset"] + i * 24
-        _, r_info, _ = struct.unpack_from("<QQq", data, off)
-        rtypes.add(r_info & 0xffffffff)
+    for rela in rela_texts:
+        if rela["type"] != 4 or rela["entsize"] != 24:
+            fail(f"bad {rela['name']}")
+        for i in range(rela["size"] // 24):
+            off = rela["offset"] + i * 24
+            _, r_info, _ = struct.unpack_from("<QQq", data, off)
+            rtypes.add(r_info & 0xffffffff)
     want_types = {275, 277, 282, 283}  # ADRP, ADD_LO12, JUMP26, CALL26
     missing = want_types - rtypes
     if missing:
@@ -613,7 +623,7 @@ def parse_text_section(path: Path):
         fail(f"readelf -SW failed: {res.stderr}")
     for line in res.stdout.splitlines():
         m = re.search(
-            r"\]\s+\.text\s+\S+\s+([0-9a-fA-F]+)\s+"
+            r"\]\s+\.text(?:\.\S+)?\s+\S+\s+([0-9a-fA-F]+)\s+"
             r"([0-9a-fA-F]+)\s+([0-9a-fA-F]+)", line)
         if m:
             return int(m.group(1), 16), int(m.group(2), 16), int(m.group(3), 16)
