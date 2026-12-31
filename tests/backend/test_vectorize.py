@@ -353,6 +353,15 @@ def main() -> int:
                         [1] * 16, "a[i] - 7", ["psubq", "movmskpd"])
         packed_int_case("i32_bitwise", "i32", [0x1234 + v for v in n16],
                         [0xF0F0 + v for v in n16], "a[i] & b[i]", ["pand"])
+        packed_int_case("i32_mul", "i32", [-1000 + v * 37 for v in n16],
+                        [300 - v * 11 for v in n16], "a[i] * b[i]",
+                        ["pmuludq", "pcmpeqd", "psubq", "movmskpd"])
+        packed_int_case("i32_mul_odd", "i32",
+                        [-999 + v * 13 for v in range(17)],
+                        [77 - v * 5 for v in range(17)], "a[i] * b[i]",
+                        ["pmuludq", "pcmpeqd"], tail=True)
+        packed_int_case("i32_shl", "i32", [-5000 + v * 17 for v in n16],
+                        [0] * 16, "a[i] << 3", ["psllq"])
         packed_int_case("u32_mul", "u32", [1000 + v for v in n16],
                         [700 + v for v in n16], "a[i] * b[i]",
                         ["pmuludq", "pand"])
@@ -421,6 +430,32 @@ def main() -> int:
         vr = run([str(LANG), "run", str(src)])
         check(vr.returncode == 101 and "R0002" in vr.stderr,
               f"VM i32 overflow trap mismatch: {vr!r}")
+
+        # Packed i32 multiply overflow trap parity: one lane overflows
+        # (46341*46341 > INT32_MAX), so the packed pcmpeqd check must jump to
+        # the ordinary R0002 stub with the same diagnostic and exit code.
+        mul_trap = tmp / "i32_mul_trap.lore"
+        mul_trap.write_text(
+            "fn main() -> i32 {\n"
+            "  i32[16] a = [2, 3, 4, 46341, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17];\n"
+            "  i32[16] b = [5, 5, 5, 46341, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5];\n"
+            "  i32 i = 0;\n"
+            "  while i < 16 {\n"
+            "    a[i] = a[i] * b[i];\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  print_i32(a[0]); print_nl();\n"
+            "  return 0;\n"
+            "}\n")
+        mt_exe = tmp / "i32_mul_trap_o1"
+        build_direct(mul_trap, mt_exe, 1)
+        mt = run([str(mt_exe)])
+        mtv = run([str(LANG), "run", str(mul_trap)])
+        check(mt.returncode == 101 and "R0002" in mt.stderr and
+              mtv.returncode == 101 and "R0002" in mtv.stderr,
+              f"packed i32 mul trap mismatch: {mt!r} vs {mtv!r}")
+        check("pcmpeqd" in emit_asm(mul_trap, 1),
+              "expected packed i32 multiply overflow check lowering")
 
         # 6. Conservative scalar fallback: dynamic bound and non-canonical
         # i32 expression trees (the root must be a single binary op).

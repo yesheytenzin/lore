@@ -60,6 +60,24 @@
   builtins and all compact enum layouts (`PACK_BOOL`/`PACK_WORD32`/
   `PACK_FIELDS`), with qemu parity vs direct AArch64 under decl/compact/
   min-size and expanded conformance fixtures; docs updated.
+- Direct x86-64 packed `i32` multiply and `shl` vectorization: `pmuludq`
+  plus sign-correction terms computes signed 32x32->64 products per lane and
+  a `pcmpeqd`/`movmskpd` range check traps `R0002` on overflow (scalar tail
+  uses `imull`/`jo`); `i32` `shl` and masked `add`/`sub` lanes now restore
+  canonical sign-extension after the 32-bit mask. `tests/backend/test_vectorize.py`
+  covers packed multiply, odd-tail multiply, packed `shl`, and multiply trap
+  parity.
+
+- Direct x86-64 `-Oz` same-operand SSA identity folds (`x & x`, `x | x`,
+  `x ^ x`, `x - x`) and multiply-by-zero elision are counted in
+  `isel_peepholes` / `isel_peephole_saved_bytes`; `tests/backend/test_direct_ssa_dwarf.py`
+  checks receipts and execution parity.
+
+- Direct ARM64 encoder peepholes elide self-moves, zero immediate add/sub,
+  and zero-count shifts, with expanded QEMU/x86-64 parity fixtures for
+  >8-word array/struct copies and nested aggregate field updates in
+  `tests/backend/test_arm64_direct.py`.
+
 - Direct x86-64 packed signed right-shift vectorization: `i32` arithmetic
   `shr` uses packed `psrad` over canonical sign-extended slots and `i64`
   arithmetic `shr` emulates the 64-bit sign fill with `psrlq` + `pshufd

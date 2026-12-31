@@ -752,6 +752,49 @@ def main() -> int:
               (r2.returncode, r2.stdout) == (r1.returncode, r1.stdout),
               f"identity min parity mismatch: {r1!r} vs {r2!r}")
 
+        # 7d3. -Oz same-operand SSA identity folds (x&x, x|x, x^x, x-x)
+        # receive separate receipts and preserve exact values (including
+        # zero results for xor/sub) and min-size execution parity.
+        alias_src = tmpd / "alias_on.lore"
+        alias_base = tmpd / "alias_base.lore"
+        alias_src.write_text(
+            "fn g(n: i32) -> i32 {\n"
+            "  i32 a = n & n;\n"
+            "  i32 b = n | n;\n"
+            "  i32 c = n ^ n;\n"
+            "  i32 d = n - n;\n"
+            "  return a + b + c + d;\n"
+            "}\n"
+            "fn main() -> i32 { print_i32(g(7)); print_nl(); return 0; }\n",
+            encoding="utf-8")
+        alias_base.write_text(
+            "fn g(n: i32) -> i32 {\n"
+            "  return n + n;\n"
+            "}\n"
+            "fn main() -> i32 { print_i32(g(7)); print_nl(); return 0; }\n",
+            encoding="utf-8")
+        aon = tmpd / "alias_on.exe"
+        aoff = tmpd / "alias_off.exe"
+        raon = run([str(harness), "emit-exe-min", str(alias_src), str(aon),
+                    "0"], env=env_i)
+        raoff = run([str(harness), "emit-exe-min", str(alias_base), str(aoff),
+                     "0"], env=env_i)
+        check(raon.returncode == 0 and raoff.returncode == 0,
+              f"alias min emit failed: {raon.stderr!r} {raoff.stderr!r}")
+        aonst = parse_kv(raon.stdout)
+        aoffst = parse_kv(raoff.stdout)
+        check(aonst.get("isel_peepholes", 0) >=
+              aoffst.get("isel_peepholes", 0) + 4,
+              f"same-operand identity folds not counted: "
+              f"on={aonst} off={aoffst}")
+        for pth in (aon, aoff):
+            os.chmod(pth, 0o755)
+        ar1 = run([str(aon)])
+        ar2 = run([str(aoff)])
+        check((ar1.returncode, ar1.stdout) == (0, "14\n") and
+              (ar2.returncode, ar2.stdout) == (0, "14\n"),
+              f"same-operand identity parity mismatch: {ar1!r} vs {ar2!r}")
+
         # 7e. Range-fact proofs: masked/narrowed indices and bounded
         #     divisors elide bounds/overflow/div checks, -Oz ISel peepholes
         #     report a byte receipt, and execution matches the VM/plain path.

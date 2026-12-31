@@ -507,6 +507,18 @@ The Python test:
   `tests/backend/test_array_returns.py` and the differential corpus). Other
   frontend/backend limitations match the direct x86-64 backend.
 
+## Encoder peepholes and aggregate coverage
+
+The direct ARM64 emitter drops semantically no-op instructions at codegen:
+self-moves (`mov xN, xN`), zero add/sub immediates, and zero-count immediate
+shifts become either nothing or a move (`add/sub/lsl/lsr/asr #0`). These are
+flag-neutral on AArch64 (comparisons are separate `cmp` instructions), so
+trap and range-proof sequences are unchanged. `tests/backend/test_arm64_direct.py`
+checks their absence across generated assembly and adds a large-aggregate
+QEMU/x86-64 parity fixture (12-element array copy, nested struct value
+copy/field update through parameters and returns, and a 10-field struct copy
+that exercises the looped word-copy path).
+
 ## Range-proof check elision
 
 Direct ARM64 consumes the shared conservative stack-IR range analysis and

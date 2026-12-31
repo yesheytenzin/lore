@@ -692,6 +692,9 @@ static void e_mov_reg(Cg *cg, A64Reg rd, A64Reg rm) {
   if (cg->failed) {
     return;
   }
+  if (rd == rm) {
+    return; /* self-move is a no-op */
+  }
   TRY(cg, a64_mov_reg(cg->code, rd, rm));
 }
 
@@ -714,6 +717,15 @@ static void e_add_imm(Cg *cg, A64Reg rd, A64Reg rn, uint32_t imm12,
   if (cg->failed) {
     return;
   }
+  if (imm12 == 0u && lsl == 0u) {
+    if (rd == rn) {
+      return; /* add #0 to itself is a no-op */
+    }
+    if (rd != A64_SP && rn != A64_SP) {
+      e_mov_reg(cg, rd, rn); /* add #0 is a plain move */
+      return;
+    }
+  }
   TRY(cg, a64_add_imm(cg->code, rd, rn, imm12, lsl));
 }
 
@@ -721,6 +733,15 @@ static void e_sub_imm(Cg *cg, A64Reg rd, A64Reg rn, uint32_t imm12,
                       unsigned lsl) {
   if (cg->failed) {
     return;
+  }
+  if (imm12 == 0u && lsl == 0u) {
+    if (rd == rn) {
+      return; /* sub #0 from itself is a no-op */
+    }
+    if (rd != A64_SP && rn != A64_SP) {
+      e_mov_reg(cg, rd, rn); /* sub #0 is a plain move */
+      return;
+    }
   }
   TRY(cg, a64_sub_imm(cg->code, rd, rn, imm12, lsl));
 }
@@ -799,6 +820,10 @@ static void e_lsl_imm(Cg *cg, A64Reg rd, A64Reg rn, unsigned amount) {
   if (cg->failed) {
     return;
   }
+  if (amount == 0u) {
+    e_mov_reg(cg, rd, rn); /* lsl #0 is a plain move */
+    return;
+  }
   TRY(cg, a64_lsl_imm(cg->code, rd, rn, amount));
 }
 
@@ -806,11 +831,19 @@ static void e_lsr_imm(Cg *cg, A64Reg rd, A64Reg rn, unsigned amount) {
   if (cg->failed) {
     return;
   }
+  if (amount == 0u) {
+    e_mov_reg(cg, rd, rn); /* lsr #0 is a plain move */
+    return;
+  }
   TRY(cg, a64_lsr_imm(cg->code, rd, rn, amount));
 }
 
 static void e_asr_imm(Cg *cg, A64Reg rd, A64Reg rn, unsigned amount) {
   if (cg->failed) {
+    return;
+  }
+  if (amount == 0u) {
+    e_mov_reg(cg, rd, rn); /* asr #0 is a plain move */
     return;
   }
   TRY(cg, a64_asr_imm(cg->code, rd, rn, amount));

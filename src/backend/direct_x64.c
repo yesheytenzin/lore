@@ -5254,11 +5254,13 @@ static int vec_int_op_supported(uint32_t t, LangIrOp op) {
              op == LIR_BITAND || op == LIR_BITOR || op == LIR_BITXOR ||
              op == LIR_SHL || op == LIR_SHR;
     case LIR_T_I32:
-      /* Signed i32 multiply would need a 64-bit signed product emulation;
-       * add/sub are checked exactly, bitwise ops and arithmetic right shift
-       * (psrad over canonical sign-extended 64-bit slots) are lane-exact. */
-      return op == LIR_ADD || op == LIR_SUB || op == LIR_BITAND ||
-             op == LIR_BITOR || op == LIR_BITXOR || op == LIR_SHR;
+      /* Signed i32 multiply uses a packed 64-bit product with high-bit
+       * overflow detection; add/sub are checked exactly, bitwise ops,
+       * constant shl and arithmetic right shift (psrad over canonical
+       * sign-extended slots) are lane-exact. */
+      return op == LIR_ADD || op == LIR_SUB || op == LIR_MUL ||
+             op == LIR_BITAND || op == LIR_BITOR || op == LIR_BITXOR ||
+             op == LIR_SHL || op == LIR_SHR;
     default:
       return 0;
   }
@@ -5731,6 +5733,9 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
       ShiftOp sop = rn->op == LIR_SHL ? SH_SHL
                                        : (is_signed ? SH_SAR : SH_SHR);
       x_shift_imm(cg, sop, is64, R8, (uint8_t)sh);
+      if (!is64 && is_signed) {
+        x_movsxd(cg, R8, R8);
+      }
       x_mov_mr(cg, R11, 0, R8);
       return 1;
     }
@@ -5749,10 +5754,15 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
         }
         break;
       case LIR_MUL:
-        if (t != LIR_T_U32) {
+        if (t == LIR_T_U32) {
+          x_imul_rr(cg, 0, R8, R9);
+        } else if (t == LIR_T_I32) {
+          x_imul_rr(cg, 0, R8, R9);
+          x_jcc_label(cg, CC_O, cg->lbl_trap_r0002);
+          x_movsxd(cg, R8, R8);
+        } else {
           return 0;
         }
-        x_imul_rr(cg, 0, R8, R9);
         break;
       case LIR_BITAND:
       case LIR_BITOR:
@@ -5791,7 +5801,9 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
   int checked = is_signed && (rn->op == LIR_ADD || rn->op == LIR_SUB);
   int mask_result = need_mask &&
                     (rn->op == LIR_ADD || rn->op == LIR_SUB ||
-                     rn->op == LIR_MUL || (is_shift && !is_signed));
+                     (rn->op == LIR_MUL && !is_signed) ||
+                     (is_shift && !is_signed) ||
+                     (rn->op == LIR_SHL && is_signed));
   switch (rn->op) {
     case LIR_ADD:
     case LIR_SUB:
@@ -5825,11 +5837,54 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
       }
       break;
     case LIR_MUL:
-      /* u32 only: low 32 bits of the unsigned 32x32 product per lane. */
-      if (t != LIR_T_U32) {
+      if (t == LIR_T_U32) {
+        /* Low 32 bits of the unsigned 32x32 product per lane. */
+        x_sse_packed_int(cg, 0xF4u, "pmuludq", 0, 1);
+      } else if (t == LIR_T_I32) {
+        /* Signed 32x32->64 product per lane from the unsigned low-word
+         * product pmuludq plus two correction terms:
+         *   (a*b)_s = low*low - (a<0 ? low_b<<32 : 0)
+         *                       - (b<0 ? low_a<<32 : 0).
+         * a<0/b<0 masks come from psrad $31 on the canonical sign-extended
+         * slots.  The product overflows i32 iff it differs from the
+         * sign-extension of its low 32 bits, checked with pcmpeqd. */
+        x_sse_packed_int(cg, 0xF4u, "pmuludq", 0, 1);
+        x_movapd(cg, 3, 2);
+        x_sse_shift_imm_op(cg, 0x72u, 4, "psrad", 3, 31u);
+        x_movapd(cg, 4, 1);
+        x_sse_packed_int(cg, 0xDBu, "pand", 4, 6);
+        x_sse_shift_imm(cg, 6, "psllq", 4, 32u);
+        x_sse_packed_int(cg, 0xDBu, "pand", 3, 4);
+        x_sse_packed_int(cg, 0xFBu, "psubq", 0, 3);
+        x_movapd(cg, 3, 1);
+        x_sse_shift_imm_op(cg, 0x72u, 4, "psrad", 3, 31u);
+        x_movapd(cg, 4, 2);
+        x_sse_packed_int(cg, 0xDBu, "pand", 4, 6);
+        x_sse_shift_imm(cg, 6, "psllq", 4, 32u);
+        x_sse_packed_int(cg, 0xDBu, "pand", 3, 4);
+        x_sse_packed_int(cg, 0xFBu, "psubq", 0, 3);
+        /* Canonical sign-extended low 32 bits into xmm3. */
+        x_movapd(cg, 3, 0);
+        x_sse_packed_int(cg, 0xDBu, "pand", 3, 6);
+        x_movapd(cg, 4, 0);
+        x_sse_shift_imm_op(cg, 0x72u, 4, "psrad", 4, 31u);
+        x_pshufd(cg, 4, 4, 0xA0u);
+        x_sse_packed_int(cg, 0xDBu, "pand", 4, 7);
+        x_sse_packed_int(cg, 0xEBu, "por", 3, 4);
+        /* q = product ^ canonical; fold both dwords of each lane. */
+        x_movapd(cg, 4, 0);
+        x_sse_packed_int(cg, 0xEFu, "pxor", 4, 3);
+        x_pshufd(cg, 5, 4, 0xB1u);
+        x_sse_packed_int(cg, 0xEBu, "por", 4, 5);
+        x_sse_packed_int(cg, 0xEFu, "pxor", 5, 5);
+        x_sse_packed_int(cg, 0x76u, "pcmpeqd", 4, 5);
+        x_movmskpd(cg, R8, 4);
+        x_alu_imm(cg, ALU_CMP, 0, R8, 3);
+        x_jcc_label(cg, CC_NE, cg->lbl_trap_r0002);
+        x_movapd(cg, 0, 3);
+      } else {
         return 0;
       }
-      x_sse_packed_int(cg, 0xF4u, "pmuludq", 0, 1);
       break;
     case LIR_BITAND:
       x_sse_packed_int(cg, 0xDBu, "pand", 0, 1);
@@ -5841,7 +5896,9 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
       x_sse_packed_int(cg, 0xEFu, "pxor", 0, 1);
       break;
     case LIR_SHL:
-      x_sse_shift_imm(cg, 6, "psllq", 0, (uint8_t)sh);
+      if (sh != 0u) {
+        x_sse_shift_imm(cg, 6, "psllq", 0, (uint8_t)sh);
+      }
       break;
     case LIR_SHR:
       if (is_signed && !is64) {
@@ -5872,6 +5929,9 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
   }
   if (mask_result) {
     x_sse_packed_int(cg, 0xDBu, "pand", 0, 6);
+    if (is_signed) {
+      vec_norm_subword(cg, 0, 1);
+    }
   }
   x_movdqu_store(cg, RAX, 0, 0);
   return 1;
@@ -8366,6 +8426,7 @@ static int ssa_try_identity_binop(Cg *cg, const SsaFnPlan *p,
   int hl = ssa_vreg_int_const(&p->sf, u0, &lv, NULL, NULL);
   int hr = ssa_vreg_int_const(&p->sf, u1, &rv, NULL, NULL);
   uint32_t keep = LANG_SSA_NONE;
+  int make_zero = 0;
   size_t saved = 4u;
   switch (in->op) {
     case LIR_ADD:
@@ -8378,6 +8439,9 @@ static int ssa_try_identity_binop(Cg *cg, const SsaFnPlan *p,
     case LIR_SUB:
       if (hr && rv == 0) {
         keep = u0;
+      } else if (u0 == u1) {
+        /* x - x is exactly 0 for canonical integers and cannot overflow. */
+        make_zero = 1;
       }
       break;
     case LIR_BITAND:
@@ -8385,14 +8449,26 @@ static int ssa_try_identity_binop(Cg *cg, const SsaFnPlan *p,
         keep = u0;
       } else if (hl && lv == 0) {
         keep = u1;
+      } else if (u0 == u1) {
+        keep = u0;
       }
       break;
     case LIR_BITOR:
+      if (hr && rv == 0) {
+        keep = u0;
+      } else if (hl && lv == 0) {
+        keep = u1;
+      } else if (u0 == u1) {
+        keep = u0;
+      }
+      break;
     case LIR_BITXOR:
       if (hr && rv == 0) {
         keep = u0;
       } else if (hl && lv == 0) {
         keep = u1;
+      } else if (u0 == u1) {
+        make_zero = 1;
       }
       break;
     case LIR_MUL:
@@ -8400,6 +8476,10 @@ static int ssa_try_identity_binop(Cg *cg, const SsaFnPlan *p,
         keep = u0;
       } else if (hl && lv == 1) {
         keep = u1;
+      } else if ((hr && rv == 0) || (hl && lv == 0)) {
+        /* Multiplying by zero yields zero without trapping, even for the
+         * minimum signed value. */
+        make_zero = 1;
       }
       break;
     case LIR_SHL:
@@ -8412,10 +8492,14 @@ static int ssa_try_identity_binop(Cg *cg, const SsaFnPlan *p,
     default:
       return 0;
   }
-  if (keep == LANG_SSA_NONE) {
+  if (keep == LANG_SSA_NONE && !make_zero) {
     return 0;
   }
-  ssa_load_vreg(p, cg, keep, RAX);
+  if (make_zero) {
+    x_alu_rr(cg, ALU_XOR, 0, RAX, RAX);
+  } else {
+    ssa_load_vreg(p, cg, keep, RAX);
+  }
   cg->isel_peepholes++;
   cg->isel_peephole_saved_bytes += saved;
   return 1;

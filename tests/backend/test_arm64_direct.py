@@ -1165,14 +1165,63 @@ fn main() -> i32 {
             '  return 0;\n'
             '}\n')
         ctraps.append(src)
-    return core, f64, abort, hwfp, hwfpagg, ctraps
+    agg = tmp / "agg_more.lore"
+    agg.write_text('''\
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+
+struct Inner { a: i32, b: i32 }
+struct Outer { inner: Inner, flag: bool, pad: i32 }
+struct Big { f0: i64, f1: i64, f2: i64, f3: i64, f4: i64,
+             f5: i64, f6: i64, f7: i64, f8: i64, f9: i64 }
+
+fn bump(o: Outer) -> Outer {
+  o.inner.b = o.inner.b + 10;
+  return o;
+}
+fn big_sum(b: Big) -> i64 {
+  return b.f0 + b.f1 + b.f2 + b.f3 + b.f4 + b.f5 + b.f6 + b.f7 +
+         b.f8 + b.f9;
+}
+fn main() -> i32 {
+  // >8-word array copy exercises the unrolled/looped aggregate copy path.
+  i64[12] arr = [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64,
+                 9i64, 10i64, 11i64, 12i64];
+  i64[12] cp = arr;
+  cp[5] = 777i64;
+  cp[11] = -5i64;
+  assert(arr[5] == 6i64 && arr[11] == 12i64);
+  assert(cp[5] == 777i64 && cp[11] == -5i64);
+  // Nested struct value copy, field update, parameter/return copies.
+  Outer o = Outer(Inner(3, 4), true, 9);
+  Outer p = bump(o);
+  assert(o.inner.b == 4 && p.inner.b == 14);
+  assert(p.flag && p.pad == 9 && p.inner.a == 3);
+  // >8-field struct copy and field update keep value semantics.
+  Big b = Big(1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64,
+              9i64, 10i64);
+  Big c = b;
+  c.f0 = 100i64;
+  c.f9 = 1000i64;
+  assert(big_sum(b) == 55i64);
+  assert(big_sum(c) == 1144i64);
+  print_i64(cp[5] + arr[11]); print_nl();
+  print_i64(big_sum(c) + (p.inner.b as i64)); print_nl();
+  print_bool(p.flag && big_sum(b) == 55i64); print_nl();
+  return 0;
+}
+''')
+    return core, f64, abort, hwfp, hwfpagg, ctraps, agg
 
 
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="lang-arm64-direct-test-"))
     try:
         harness = compile_harness(tmp)
-        core, f64src, abort, hwfp, hwfpagg, ctraps = make_tmp_tests(tmp)
+        core, f64src, abort, hwfp, hwfpagg, ctraps, aggsrc = make_tmp_tests(tmp)
 
         # 1. Deterministic assembly and clang syntax cross-check.
         asm1 = emit(harness, ["emit-asm", str(ROOT / "tests/vm/fib.lore")]).stdout
@@ -1204,6 +1253,16 @@ def main() -> int:
         for marker in ("fadd", "fdiv", "scvtf", "fcvtzs"):
             if marker in asm1:
                 fail(f"integer-only assembly unexpectedly contains {marker}")
+        # Encoder peepholes elide self-moves and zero add/sub/shift-immediate
+        # instructions across generated assembly.
+        allasm = asm1 + f64asm + hwfpasma + hwfpaggasm
+        for pat in (r"\bmov (x\d+), \1\b", r"\badd (x\d+), \1, #0\b",
+                    r"\bsub (x\d+), \1, #0\b",
+                    r"\blsl (x\d+), \1, #0\b",
+                    r"\blsr (x\d+), \1, #0\b",
+                    r"\basr (x\d+), \1, #0\b"):
+            if re.search(pat, allasm):
+                fail(f"arm64 peephole missed redundant instruction {pat!r}")
         # Hardware-FP object and executable emission stay deterministic.
         fpobj1 = tmp / "hwfp1.o"
         fpobj2 = tmp / "hwfp2.o"
@@ -1313,6 +1372,7 @@ def main() -> int:
             (f64src, b"true\ntrue\n42\n-42\n", 0, b""),
             (hwfp, b"3\n15000000000000000000\nfalse\ntrue\n", 0, b""),
             (hwfpagg, b"6\ntrue\n", 0, b""),
+            (aggsrc, b"789\n1158\ntrue\n", 0, b""),
             (abort, b"", 1, b"assertion failed"),
         ]
         for trap_src in ctraps:

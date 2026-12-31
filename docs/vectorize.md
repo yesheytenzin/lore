@@ -39,17 +39,19 @@ A loop header `LABEL L0` is vectorized only when all of the following hold:
     `and`/`or`/`xor`, constant-count `shl`, and constant-count arithmetic
     `shr` (`psrlq` plus a per-lane sign mask built with `pshufd $0xB5`,
     `psllq` and `por`, preserving wrapping signed semantics);
-  - `i32`: `add`, `sub` (packed 64-bit lanes over sign-extended slots plus a
-    bit-31 packed signed-overflow check, trapping `R0002`), bitwise
-    `and`/`or`/`xor`, and constant-count arithmetic `shr` (`psrad` over the
-    canonical sign-extended 64-bit slots);
+  - `i32`: `add`, `sub`, `mul` (packed 64-bit product per lane from
+    `pmuludq` plus two sign-correction terms; a `pcmpeqd`/`movmskpd` check
+    traps `R0002` when either lane's product exceeds 32-bit signed range),
+    bitwise `and`/`or`/`xor`, and constant-count `shl`/`shr` (`psrad` over
+    the canonical sign-extended 64-bit slots, with canonical sign extension
+    restored after the 32-bit lane mask);
   - `u32`: `add`, `sub`, `mul` (`pmuludq`), bitwise `and`/`or`/`xor` and
     constant-count `shl`/`shr`, all masked to 32 bits per lane.
   The integer grammar is deliberately restricted to a single binary op whose
   operands are leaves (array element at `i` or a literal), and shift counts
   must be literals strictly narrower than the element type (`< 32` for 32-bit
   types, `< 64` for 64-bit types) because the scalar lowering masks the count
-  by 31/63. 64-bit/i32 multiply still needs wider SSE2
+  by 31/63. 64-bit multiply still needs wider SSE2
   emulation and stays scalar.
 - Sub-word packed integer lanes are normalized once per loaded leaf (u32
   masks with `pand`, i32 sign-extends with `psrad`/`pand`/`por`) so the packed
@@ -126,10 +128,10 @@ and covers:
   and `-O2` paired-lane unrolled loops);
 - `f64` add/sub/mul/div and constant broadcast, `u64` sub, i64 overflow trap
   parity, element copies and alias snapshots;
-- broader packed integer ops: `i32` add/sub/bitwise with checked overflow,
-  `u32` add/sub/mul/bitwise/shift, `i64` `shl`, `u64` bitwise/`shl`/`shr`,
-  odd-count scalar tails for integer element types, and packed `i32` `R0002`
-  trap parity;
+- broader packed integer ops: `i32` add/sub/mul/bitwise/`shl` with checked
+  overflow, `u32` add/sub/mul/bitwise/shift, `i64` `shl`,
+  `u64` bitwise/`shl`/`shr`, odd-count scalar tails for integer element
+  types, and packed `i32` `R0002` add/multiply trap parity;
 - conservative scalar fallback for dynamic bounds, i32 arithmetic and traps
   after observable output;
 - deterministic ELF/asm/stats and `vector_*` size receipts through both
