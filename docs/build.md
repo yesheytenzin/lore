@@ -458,7 +458,7 @@ DIE trees instead of opaque base types:
   `DW_TAG_formal_parameter` children with names, declaration lines, resolved
   types and location expressions. Locals live in nested
   `DW_TAG_lexical_block` scopes: the direct backends emit a conservative
-  nested chain whose PC ranges are suffix unions of the locals' observed
+  nested chain (ARM64 groups equal-range locals into one block) whose PC ranges are suffix unions of the locals' observed
   live-range PCs (first/last local reference in the emitted code), so every
   variable's block contains its live range while sibling blocks never overlap
   and child ranges stay inside their parent. This is range-aware scoping

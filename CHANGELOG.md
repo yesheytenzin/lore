@@ -34,6 +34,15 @@ scaffold version and date.
   now retries without failing LTO/PGO/AutoFDO stages with structured
   `fallback`/`skipped` statuses; docs and `test_llvm_pipeline.py` updated
   (multi-link, codegen fallback, cross target IR, no-lld diagnostic).
+- Direct x86-64 `-Oz` encoder peephole: `cmp reg, 0` now emits the shorter
+  `test reg, reg` (identical ZF/SF/PF/CF/OF flags) and is accounted for in
+  `isel_peepholes` / `isel_peephole_saved_bytes`.
+
+- Direct AArch64 DWARF lexical scopes coalesce locals with identical
+  suffix-union live ranges into one `DW_TAG_lexical_block` with multiple
+  `DW_TAG_variable` children, reducing block DIEs while keeping child PC
+  ranges inside their parents. Object/executable debug metadata layout and
+  `.eh_frame` remain unchanged.
 
 - Range-proof soundness and optimizer elision: shared `lang_ir_range_proof_compute`
   now joins incoming intervals on CFG edges (hull) instead of intersecting them,
