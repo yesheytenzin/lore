@@ -197,6 +197,13 @@ cleanup fixpoint runs:
 
 - constant folding and basic-block local constant/copy propagation
   (`LOAD_LOCAL` rewritten to literal pushes or the copied source local);
+- bounded cross-block CFG constant/copy propagation: a deterministic forward
+  must-analysis merges constants/aliases of locals over reachable predecessor
+  edges and rewrites a `LOAD_LOCAL` to a literal push or to the source local
+  when every reachable path agrees. The analysis is skipped (no rewrite) if
+  the fixed budget is exceeded (`n_instrs > 50000`, `n_locals > 4096`, or
+  `blocks * locals > 262144` cells) or if it does not converge within 64
+  rounds, so it can only ever run on validated converged facts;
 - redundant local-store lowering (storing a local's current constant/alias
   back is a `POP`) plus CFG liveness-based dead local-store cleanup: a
   `STORE_LOCAL` with no path to a subsequent `LOAD_LOCAL` before an overwrite
@@ -208,9 +215,12 @@ cleanup fixpoint runs:
   identities that change signed-zero/NaN behaviour) are not rewritten;
 - dead pure-instruction elimination (`PUSH`/`LOAD_LOCAL`/`LOAD_GLOBAL`/`DUP`
   immediately discarded by `POP`);
-- constant conditional-branch folding, jump threading through label-only
-  trampoline blocks, fallthrough-jump removal, and CFG unreachable-block
-  cleanup with dense label compaction.
+- constant conditional-branch folding (`PUSH_BOOL; JZ/JNZ`), NOT-feed branch
+  inversion (`NOT; JZ/JNZ` becomes the opposite branch with the `NOT`
+  removed, which is safe because the branch is the only consumer of the
+  boolean), jump threading through label-only trampoline blocks,
+  fallthrough-jump removal, and CFG unreachable-block cleanup with dense label
+  compaction.
 
 At `-O2`/`-O3` two additional deterministic passes run between cleanup
 fixpoints:
@@ -238,11 +248,14 @@ fixpoints:
   from the loop; static instruction count can grow by two per hoist.
 
 `lang_ir_optimize_module_stats()` publishes deterministic counters for
-folded constants, copy propagations, redundant/dead local stores, constant
-branch folds, jump threading, unreachable instructions removed, algebraic
-simplifications, loop-invariant hoists, and inlined sites/added instructions
-plus recursive/budget/depth rejections. Stats are zeroed on entry and only
-published on success.
+folded constants, copy propagations, cross-block propagated constants/copies,
+redundant/dead local stores, constant branch folds, NOT-branch inversions,
+jump threading, unreachable instructions removed, algebraic simplifications,
+loop-invariant hoists, and inlined sites/added instructions plus
+recursive/budget/depth rejections. Cross-block rewrites also increment the
+aggregate folded-constant / copy-propagation counters. Stats are zeroed on
+entry and only published on success. Dead-global/string/local-table cleanup
+is performed by the separate `--min-size` pass (`docs/min-size.md`).
 
 `src/ir/verify.c` fails closed with `E0000` issues: structural checks over
 types, strings, globals, functions, parameters/locals, labels, jump targets,

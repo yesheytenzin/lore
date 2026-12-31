@@ -1,5 +1,6 @@
 #include "optimize.h"
 
+#include "ssa.h"
 #include "verify.h"
 
 #include <limits.h>
@@ -1020,6 +1021,394 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
 }
 
 /* ---------------------------------------------------------------------- */
+/* Pass 1b: bounded cross-block local constant/copy propagation           */
+/* ---------------------------------------------------------------------- */
+
+/* A deterministic forward must-analysis over the function CFG. Each local
+ * maps either to a known constant, to another local whose current value it
+ * holds (copy/alias), or to "unknown". Block entry states are recomputed as
+ * the merge of predecessor exit states until a fixed point is reached. The
+ * analysis is strictly budgeted and only rewrites loads once it has
+ * converged; non-convergence simply skips the pass (no rewrite), keeping the
+ * transform sound without risking unbounded analysis time. */
+
+#define OPT_CROSS_MAX_INSTRS 50000u
+#define OPT_CROSS_MAX_LOCALS 4096u
+#define OPT_CROSS_MAX_CELLS 262144u
+#define OPT_CROSS_MAX_ROUNDS 64
+
+static int is_const_literal_type(uint32_t t) {
+  return t == LIR_T_BOOL || t == LIR_T_I32 || t == LIR_T_I64 ||
+         t == LIR_T_U32 || t == LIR_T_U64 || t == LIR_T_F64 ||
+         t == LIR_T_STR;
+}
+
+static int cb_val_equal(const CVal *a, const CVal *b) {
+  if (a->known != b->known) {
+    return 0;
+  }
+  if (a->known) {
+    return cval_same_value(a, b);
+  }
+  if (a->alias_known != b->alias_known) {
+    return 0;
+  }
+  if (!a->alias_known) {
+    return 1;
+  }
+  return a->alias_local == b->alias_local;
+}
+
+static int cb_states_equal(const CVal *a, const CVal *b, size_t nl) {
+  for (size_t i = 0; i < nl; i++) {
+    if (!cb_val_equal(&a[i], &b[i])) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static CVal cb_merge(const CVal *a, const CVal *b, uint32_t type) {
+  if (a->known && b->known && cval_same_value(a, b)) {
+    CVal r = *a;
+    r.owns_prod = 0;
+    r.prod = 0;
+    r.alias_known = 0;
+    r.alias_local = 0;
+    return r;
+  }
+  if (!a->known && !b->known && a->alias_known && b->alias_known &&
+      a->alias_local == b->alias_local) {
+    CVal r = *a;
+    r.owns_prod = 0;
+    r.prod = 0;
+    return r;
+  }
+  return cval_unknown(type);
+}
+
+static CVal cb_load_value(const CVal *locals, size_t nl, uint32_t local,
+                          uint32_t type) {
+  CVal res = cval_unknown(type);
+  if (local < nl) {
+    const CVal *lv = &locals[local];
+    if (lv->known && lv->type == type && is_const_literal_type(type)) {
+      res = *lv;
+      res.owns_prod = 0;
+      res.prod = 0;
+      res.alias_known = 0;
+      res.alias_local = 0;
+      return res;
+    }
+    res.alias_known = 1;
+    res.alias_local =
+        (lv->alias_known && lv->alias_local < nl) ? lv->alias_local : local;
+  }
+  return res;
+}
+
+static void cb_set_local(const LangIrFunction *fn, CVal *locals, Sim *sim,
+                         size_t dest, CVal v) {
+  size_t nl = fn->n_locals;
+  if (dest >= nl) {
+    return;
+  }
+  sim_kill_alias(sim, dest);
+  local_kill_alias(locals, nl, dest);
+  uint32_t ltype = fn->locals[dest].type;
+  if (v.known && v.type == ltype && is_const_literal_type(ltype)) {
+    v.owns_prod = 0;
+    v.prod = 0;
+    v.alias_known = 0;
+    v.alias_local = 0;
+    locals[dest] = v;
+    return;
+  }
+  CVal lv = cval_unknown(ltype);
+  if (v.alias_known && v.alias_local < nl &&
+      fn->locals[v.alias_local].type == ltype) {
+    lv.alias_known = 1;
+    lv.alias_local = v.alias_local;
+  }
+  locals[dest] = lv;
+}
+
+static void cb_transfer_block(const LangIrFunction *fn,
+                              const LangSsaCfgBlock *blk, const CVal *in,
+                              CVal *out) {
+  size_t nl = fn->n_locals;
+  if (nl > 0) {
+    memcpy(out, in, nl * sizeof(CVal));
+  }
+  Sim sim;
+  memset(&sim, 0, sizeof(sim));
+  for (size_t i = blk->start; i < blk->end && i < fn->n_instrs; i++) {
+    const LangIrInstr *in_i = &fn->instrs[i];
+    switch (in_i->op) {
+      case LIR_NOP:
+        break;
+      case LIR_PUSH_I32:
+      case LIR_PUSH_I64:
+      case LIR_PUSH_U32:
+      case LIR_PUSH_U64:
+      case LIR_PUSH_BOOL:
+      case LIR_PUSH_F64:
+      case LIR_PUSH_STR: {
+        CVal v = cval_from_push(in_i);
+        v.owns_prod = 0;
+        v.prod = 0;
+        v.alias_known = 0;
+        v.alias_local = 0;
+        sim_push(&sim, v);
+        break;
+      }
+      case LIR_LOAD_LOCAL:
+        sim_push(&sim, cb_load_value(out, nl, in_i->a, in_i->type));
+        break;
+      case LIR_STORE_LOCAL: {
+        CVal v = sim_pop(&sim);
+        cb_set_local(fn, out, &sim, in_i->a, v);
+        break;
+      }
+      case LIR_DUP: {
+        CVal top = sim_peek(&sim);
+        if (sim.depth > 0) {
+          sim.stack[sim.depth - 1u].owns_prod = 0;
+        }
+        top.owns_prod = 0;
+        top.prod = 0;
+        sim_push(&sim, top);
+        break;
+      }
+      case LIR_POP:
+        (void)sim_pop(&sim);
+        break;
+      default:
+        /* Unknown stack shape or side effects: keep local facts but drop
+         * abstract stack values that this instruction may consume. */
+        sim_clear(&sim);
+        break;
+    }
+  }
+}
+
+static void cb_rewrite_block(LangIrFunction *fn, const LangSsaCfgBlock *blk,
+                             const CVal *entry, CVal *locals, int *changed,
+                             LangIrOptimizeStats *st) {
+  size_t nl = fn->n_locals;
+  if (nl > 0) {
+    memcpy(locals, entry, nl * sizeof(CVal));
+  }
+  Sim sim;
+  memset(&sim, 0, sizeof(sim));
+  for (size_t i = blk->start; i < blk->end && i < fn->n_instrs; i++) {
+    LangIrInstr *in_i = &fn->instrs[i];
+    switch (in_i->op) {
+      case LIR_NOP:
+        break;
+      case LIR_PUSH_I32:
+      case LIR_PUSH_I64:
+      case LIR_PUSH_U32:
+      case LIR_PUSH_U64:
+      case LIR_PUSH_BOOL:
+      case LIR_PUSH_F64:
+      case LIR_PUSH_STR: {
+        CVal v = cval_from_push(in_i);
+        v.owns_prod = 0;
+        v.prod = 0;
+        v.alias_known = 0;
+        v.alias_local = 0;
+        sim_push(&sim, v);
+        break;
+      }
+      case LIR_LOAD_LOCAL: {
+        uint32_t a = in_i->a;
+        if (a < nl) {
+          const CVal *lv = &locals[a];
+          if (lv->known && lv->type == in_i->type &&
+              is_const_literal_type(in_i->type)) {
+            CVal res = *lv;
+            res.owns_prod = 0;
+            res.prod = 0;
+            res.alias_known = 0;
+            res.alias_local = 0;
+            LangIrInstr repl;
+            set_const_instr(&repl, &res, in_i);
+            *in_i = repl;
+            *changed = 1;
+            if (st != NULL) {
+              st->cross_block_constants++;
+              st->constants_folded++;
+            }
+            sim_push(&sim, res);
+          } else if (lv->alias_known && lv->alias_local != a &&
+                     lv->alias_local < nl &&
+                     fn->locals[lv->alias_local].type == in_i->type) {
+            uint32_t src = (uint32_t)lv->alias_local;
+            in_i->a = src;
+            *changed = 1;
+            if (st != NULL) {
+              st->cross_block_copies++;
+              st->copy_propagations++;
+            }
+            CVal res = cval_unknown(in_i->type);
+            res.alias_known = 1;
+            res.alias_local = src;
+            sim_push(&sim, res);
+          } else {
+            sim_push(&sim, cb_load_value(locals, nl, a, in_i->type));
+          }
+        } else {
+          sim_push(&sim, cval_unknown(in_i->type));
+        }
+        break;
+      }
+      case LIR_STORE_LOCAL: {
+        CVal v = sim_pop(&sim);
+        cb_set_local(fn, locals, &sim, in_i->a, v);
+        break;
+      }
+      case LIR_DUP: {
+        CVal top = sim_peek(&sim);
+        if (sim.depth > 0) {
+          sim.stack[sim.depth - 1u].owns_prod = 0;
+        }
+        top.owns_prod = 0;
+        top.prod = 0;
+        sim_push(&sim, top);
+        break;
+      }
+      case LIR_POP:
+        (void)sim_pop(&sim);
+        break;
+      default:
+        sim_clear(&sim);
+        break;
+    }
+  }
+}
+
+static int cross_block_prop_pass(const LangIrModule *mod, size_t fi,
+                                 LangIrFunction *fn, LangIrIssueList *issues,
+                                 int *out_changed,
+                                 LangIrOptimizeStats *st) {
+  *out_changed = 0;
+  size_t nl = fn->n_locals;
+  size_t n = fn->n_instrs;
+  if (fn->is_extern || n == 0 || nl == 0 || n > OPT_CROSS_MAX_INSTRS ||
+      nl > OPT_CROSS_MAX_LOCALS) {
+    return 0;
+  }
+  size_t issues_before = issues->count;
+  LangSsaCfg cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  if (lang_ssa_build_cfg(mod, fi, &cfg, issues) != 0) {
+    if (issues->count == issues_before) {
+      (void)lang_ir_issue_add(issues, "E0000",
+                              fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                              "out of memory in optimizer cross-block CFG");
+    }
+    lang_ssa_cfg_free(&cfg);
+    return -1;
+  }
+  size_t nb = cfg.n_blocks;
+  if (nb == 0 || cfg.n_rpo == 0 || nb > OPT_CROSS_MAX_CELLS / nl) {
+    lang_ssa_cfg_free(&cfg);
+    return 0;
+  }
+  size_t cells = nb * nl;
+  if (cells > SIZE_MAX / sizeof(CVal)) {
+    lang_ssa_cfg_free(&cfg);
+    return 0;
+  }
+  CVal *entry = (CVal *)calloc(cells, sizeof(CVal));
+  CVal *exits = (CVal *)calloc(cells, sizeof(CVal));
+  CVal *tmpin = (CVal *)calloc(nl, sizeof(CVal));
+  CVal *tmpout = (CVal *)calloc(nl, sizeof(CVal));
+  CVal *scratch = (CVal *)calloc(nl, sizeof(CVal));
+  if (entry == NULL || exits == NULL || tmpin == NULL || tmpout == NULL ||
+      scratch == NULL) {
+    free(entry);
+    free(exits);
+    free(tmpin);
+    free(tmpout);
+    free(scratch);
+    lang_ssa_cfg_free(&cfg);
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "out of memory in optimizer cross-block pass");
+    return -1;
+  }
+  int converged = 0;
+  for (int round = 0; round < OPT_CROSS_MAX_ROUNDS && !converged; round++) {
+    int changed = 0;
+    for (size_t ri = 0; ri < cfg.n_rpo; ri++) {
+      uint32_t b = cfg.rpo[ri];
+      if (b >= nb) {
+        continue;
+      }
+      const LangSsaCfgBlock *blk = &cfg.blocks[b];
+      if (!blk->reachable) {
+        continue;
+      }
+      memset(tmpin, 0, nl * sizeof(CVal));
+      if (b != cfg.entry_block) {
+        int have_pred = 0;
+        for (size_t p = 0; p < blk->n_preds; p++) {
+          uint32_t pi = blk->preds[p];
+          if (pi >= nb || !cfg.blocks[pi].reachable) {
+            continue;
+          }
+          const CVal *pout = &exits[(size_t)pi * nl];
+          if (!have_pred) {
+            memcpy(tmpin, pout, nl * sizeof(CVal));
+            have_pred = 1;
+          } else {
+            for (size_t k = 0; k < nl; k++) {
+              tmpin[k] = cb_merge(&tmpin[k], &pout[k],
+                                  fn->locals[k].type);
+            }
+          }
+        }
+      }
+      CVal *bentry = &entry[(size_t)b * nl];
+      if (!cb_states_equal(bentry, tmpin, nl)) {
+        memcpy(bentry, tmpin, nl * sizeof(CVal));
+        changed = 1;
+      }
+      cb_transfer_block(fn, blk, bentry, tmpout);
+      CVal *bexit = &exits[(size_t)b * nl];
+      if (!cb_states_equal(bexit, tmpout, nl)) {
+        memcpy(bexit, tmpout, nl * sizeof(CVal));
+        changed = 1;
+      }
+    }
+    if (!changed) {
+      converged = 1;
+    }
+  }
+  int changed = 0;
+  if (converged) {
+    for (size_t b = 0; b < nb; b++) {
+      const LangSsaCfgBlock *blk = &cfg.blocks[b];
+      if (!blk->reachable) {
+        continue;
+      }
+      cb_rewrite_block(fn, blk, &entry[(size_t)b * nl], scratch, &changed,
+                       st);
+    }
+  }
+  free(entry);
+  free(exits);
+  free(tmpin);
+  free(tmpout);
+  free(scratch);
+  lang_ssa_cfg_free(&cfg);
+  *out_changed = changed;
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
 /* Pass 2: dead pure-instruction elimination                              */
 /* ---------------------------------------------------------------------- */
 
@@ -1095,6 +1484,24 @@ static int jump_cleanup_pass(LangIrFunction *fn, int *out_changed,
   if (n == 0) {
     *out_changed = 0;
     return 0;
+  }
+  /* Invert NOT immediately feeding a conditional branch. The NOT result is
+   * consumed only by the branch, so removing it preserves semantics. */
+  for (size_t i = 0; i + 1u < n; i++) {
+    LangIrInstr *a = &fn->instrs[i];
+    LangIrInstr *b = &fn->instrs[i + 1u];
+    if (a->op != LIR_NOT) {
+      continue;
+    }
+    if (b->op != LIR_JZ && b->op != LIR_JNZ) {
+      continue;
+    }
+    b->op = b->op == LIR_JZ ? LIR_JNZ : LIR_JZ;
+    (void)set_nop(a);
+    changed = 1;
+    if (st != NULL) {
+      st->branch_inversions++;
+    }
   }
   /* Fold literal boolean conditional branches. */
   for (size_t i = 0; i + 1u < n; i++) {
@@ -2343,9 +2750,15 @@ static int run_cleanup_rounds(LangIrModule *mod, LangIrIssueList *issues,
         return 1;
       }
       round_change |= changed;
+      changed = 0;
+      rc = cross_block_prop_pass(mod, fi, fn, issues, &changed, local);
+      if (rc != 0) {
+        return 1;
+      }
       if (verify_pass_boundary(mod, issues) != 0) {
         return 1;
       }
+      round_change |= changed;
       changed = 0;
       rc = dead_store_pass(fn, &changed, local);
       if (rc != 0) {
@@ -2434,7 +2847,7 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
   if (verify_pass_boundary(mod, issues) != 0) {
     return 1;
   }
-  if (run_cleanup_rounds(mod, issues, &local, 4) != 0) {
+  if (run_cleanup_rounds(mod, issues, &local, 6) != 0) {
     return 1;
   }
   if (opt_level >= 2) {
@@ -2451,7 +2864,7 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
       return 1;
     }
     if (local.inline_sites != sites_before) {
-      if (run_cleanup_rounds(mod, issues, &local, 4) != 0) {
+      if (run_cleanup_rounds(mod, issues, &local, 6) != 0) {
         return 1;
       }
     }
@@ -2468,7 +2881,7 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
       return 1;
     }
     if (local.loop_invariant_hoisted != hoist_before) {
-      if (run_cleanup_rounds(mod, issues, &local, 4) != 0) {
+      if (run_cleanup_rounds(mod, issues, &local, 6) != 0) {
         return 1;
       }
     }

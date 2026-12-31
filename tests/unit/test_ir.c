@@ -1184,6 +1184,116 @@ static void test_optimizer_loop_hoist_stats(void) {
   lang_ir_module_free(o2b);
 }
 
+static void test_optimizer_cross_block_stats(void) {
+  const char *src =
+      "fn side(v: i32) -> i32 {\n"
+      "  print_i32(v);\n"
+      "  print_nl();\n"
+      "  return v;\n"
+      "}\n"
+      "fn f(c: bool, n: i32) -> i32 {\n"
+      "  i32 x = 5;\n"
+      "  i32 y = n;\n"
+      "  i32 r = 0;\n"
+      "  if c {\n"
+      "    r = side(1);\n"
+      "  } else {\n"
+      "    r = 2;\n"
+      "  }\n"
+      "  i32 z = x + 1;\n"
+      "  if !(n == 2) { r = r + z + y; }\n"
+      "  return r + y;\n"
+      "}\n"
+      "fn main() -> i32 { return f(false, 3); }\n";
+  LangIrIssueList issues;
+  LangIrModule *a = NULL;
+  LangIrModule *b = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &a, &issues) == 0 && a != NULL,
+        "cross-block fixture a lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &b, &issues) == 0 && b != NULL,
+        "cross-block fixture b lowers");
+  lang_ir_issues_free(&issues);
+  if (a == NULL || b == NULL) {
+    lang_ir_module_free(a);
+    lang_ir_module_free(b);
+    return;
+  }
+  LangIrOptimizeStats st1;
+  LangIrOptimizeStats st2;
+  size_t before = 0;
+  for (size_t f = 0; f < a->n_funcs; f++) {
+    before += a->funcs[f].n_instrs;
+  }
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(a, 1, &issues, &st1) == 0 &&
+            issues.count == 0,
+        "cross-block fixture optimizes at -O1");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(b, 1, &issues, &st2) == 0 &&
+            issues.count == 0,
+        "cross-block determinism fixture optimizes at -O1");
+  lang_ir_issues_free(&issues);
+  check(st1.cross_block_constants >= 1,
+        "cross-block constant propagation folds a joined load");
+  check(st1.cross_block_copies >= 1,
+        "cross-block copy propagation rewrites a joined load");
+  check(st1.branch_inversions >= 1,
+        "NOT feeding a conditional branch is inverted away");
+  check(st1.constants_folded >= st1.cross_block_constants,
+        "cross-block constants count toward constants_folded");
+  check(st1.copy_propagations >= st1.cross_block_copies,
+        "cross-block copies count toward copy_propagations");
+  check(st1.instrs_before == before,
+        "cross-block instrs_before matches pre-optimization total");
+  check(st1.instrs_after < st1.instrs_before,
+        "cross-block optimization removes dead stores/loads");
+  check(st1.instrs_removed == st1.instrs_before - st1.instrs_after,
+        "cross-block instrs_removed matches before-after delta");
+  check(st1.cross_block_constants == st2.cross_block_constants &&
+            st1.cross_block_copies == st2.cross_block_copies &&
+            st1.branch_inversions == st2.branch_inversions &&
+            st1.instrs_after == st2.instrs_after,
+        "cross-block optimizer stats are deterministic");
+  size_t alen = 0;
+  size_t blen = 0;
+  char *air = emit_ir_to_string(a, &alen);
+  char *bir = emit_ir_to_string(b, &blen);
+  check(air != NULL && bir != NULL && alen == blen &&
+            memcmp(air, bir, blen) == 0,
+        "cross-block optimized IR is deterministic");
+  if (air != NULL) {
+    check(strstr(air, "push.i32     i32 6") != NULL,
+          "cross-block constant folds x + 1 to 6 after a join");
+    check(strstr(air, "not") == NULL,
+          "NOT branch inversion removes the boolean NOT");
+  }
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(a, &issues) == 0 && issues.count == 0,
+        "cross-block optimized IR verifies");
+  lang_ir_issues_free(&issues);
+  /* A second -O1 run is semantically identical and idempotent on IR. */
+  LangIrOptimizeStats st3;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(a, 1, &issues, &st3) == 0 &&
+            issues.count == 0,
+        "cross-block optimized IR re-optimizes cleanly");
+  lang_ir_issues_free(&issues);
+  size_t a2len = 0;
+  char *a2 = emit_ir_to_string(a, &a2len);
+  check(a2 != NULL && air != NULL && a2len == alen &&
+            memcmp(a2, air, a2len) == 0,
+        "cross-block optimization is idempotent at -O1");
+  free(a2);
+  free(air);
+  free(bir);
+  lang_ir_module_free(a);
+  lang_ir_module_free(b);
+}
+
 #if defined(__linux__) && defined(__x86_64__)
 static void check_optimizer_execution_parity(const char *src,
                                              int expect_exit,
@@ -1309,6 +1419,48 @@ static void test_optimizer_all_levels_execution_parity(void) {
       "  return 0;\n"
       "}\n";
   check_optimizer_execution_parity(trap_src, 101, "0\n765\n");
+
+  const char *cross_src =
+      "global dead_g: i32 = 7;\n"
+      "fn tick(v: i32) -> i32 {\n"
+      "  dead_g = v;\n"
+      "  print_i32(v);\n"
+      "  print_nl();\n"
+      "  return v;\n"
+      "}\n"
+      "fn calc(flag: bool, n: i32) -> i32 {\n"
+      "  i32 base = 10;\n"
+      "  i32 alias = n;\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  if flag { s = tick(1); } else { s = 2; }\n"
+      "  if !(n == 0) { s = s + base + alias; }\n"
+      "  while i < 3 {\n"
+      "    s = s + ((base & 7) + i);\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  if !flag { dead_g = s; }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(calc(false, 4));\n"
+      "  print_nl();\n"
+      "  print_i32(calc(true, 0));\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(cross_src, 0, "25\n1\n10\n");
+
+  const char *dead_trap_src =
+      "fn main() -> i32 {\n"
+      "  i32 x = 5;\n"
+      "  if false { x = 10 / (x - 5); }\n"
+      "  if x == 5 { print_i32(x); print_nl(); }\n"
+      "  print_i32(10 / (x - 5));\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(dead_trap_src, 101, "5\n");
 }
 #else
 static void test_optimizer_all_levels_execution_parity(void) {
@@ -1498,6 +1650,7 @@ int main(void) {
   test_optimizer_inlining_depth_guard();
   test_optimizer_inlining_execution_parity();
   test_optimizer_cfg_and_strength_stats();
+  test_optimizer_cross_block_stats();
   test_optimizer_loop_hoist_stats();
   test_optimizer_all_levels_execution_parity();
   test_lower_test_module();

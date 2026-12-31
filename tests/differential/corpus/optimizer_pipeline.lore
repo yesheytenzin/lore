@@ -1,0 +1,33 @@
+// Differential corpus: cross-block constant/copy propagation, NOT branch
+// inversion, dead-global cleanup and loop-invariant hoisting at -O0..-O3.
+global dead_g: i32 = 7;
+
+fn tick(v: i32) -> i32 {
+  dead_g = v;
+  print_i32(v);
+  print_nl();
+  return v;
+}
+
+fn calc(flag: bool, n: i32) -> i32 {
+  i32 base = 10;
+  i32 alias = n;
+  i32 s = 0;
+  i32 i = 0;
+  if flag { s = tick(1); } else { s = 2; }
+  if !(n == 0) { s = s + base + alias; }
+  while i < 3 {
+    s = s + ((base & 7) + i);
+    i = i + 1;
+  }
+  if !flag { dead_g = s; }
+  return s;
+}
+
+fn main() -> i32 {
+  print_i32(calc(false, 4));
+  print_nl();
+  print_i32(calc(true, 0));
+  print_nl();
+  return 0;
+}

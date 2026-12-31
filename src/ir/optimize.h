@@ -36,6 +36,9 @@ typedef struct LangIrOptimizeStats {
   size_t jumps_threaded;           /* jumps retargeted past empty trampolines */
   size_t dead_blocks_removed;      /* unreachable instructions removed */
   size_t algebraic_simplifications;/* safe identity strength reductions */
+  size_t branch_inversions;        /* NOT feeding JZ/JNZ removed */
+  size_t cross_block_constants;    /* LOAD_LOCAL folded via cross-block facts */
+  size_t cross_block_copies;       /* LOAD_LOCAL rewritten via cross-block copy */
   size_t loop_invariant_hoisted;   /* pure non-trapping exprs hoisted (-O2+) */
 } LangIrOptimizeStats;
 
@@ -46,11 +49,15 @@ void lang_ir_optimize_stats_init(LangIrOptimizeStats *stats);
  *
  * opt_level <= 0 is a no-op (the -O0 path). At opt_level >= 1 per-function
  * deterministic fixpoint passes run: constant folding, basic-block local copy
- * propagation (rewriting loads of copied locals to their source), redundant
+ * propagation (rewriting loads of copied locals to their source), bounded
+ * cross-block CFG constant/copy propagation (LOAD_LOCAL rewritten to a literal
+ * push or source local when every reachable predecessor agrees; skipped when
+ * the analysis budget or fixpoint iteration cap is reached), redundant
  * local-store lowering to POP, CFG liveness-based dead local-store lowering to
  * POP, safe algebraic identity cleanup (x+0, x*1, x&~0, ...), dead
- * pure-instruction elimination, constant conditional-branch folding, jump
- * threading through label-only trampolines, and unreachable-block cleanup.
+ * pure-instruction elimination, NOT-feed conditional-branch inversion,
+ * constant conditional-branch folding, jump threading through label-only
+ * trampolines, and unreachable-block cleanup.
  * At opt_level >= 2 a deterministic small-function inlining pass and a safe
  * loop-invariant pure-expression hoisting pass (only provably non-trapping
  * expressions over locals not written in the loop, hoisted to a preheader
