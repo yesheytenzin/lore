@@ -1572,6 +1572,23 @@ static int analyze_function(const LangIrModule *mod,
         }
         break;
       }
+      case LIR_FN_ADDR:
+        if (in->type != LIR_T_U64) {
+          analysis_issue(issues, fn, pos, "fn.addr requires type u64");
+          rc = 1;
+          type_ok = 0;
+        } else if (in->a >= mod->n_funcs) {
+          analysis_issue(issues, fn, pos, "function index %u out of range",
+                         (unsigned)in->a);
+          rc = 1;
+          type_ok = 0;
+        } else if (tstate_push(&cur, in->type) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
       case LIR_LOAD_LOCAL:
         if (in->a >= fn->n_locals) {
           analysis_issue(issues, fn, pos, "local index %u out of range",
@@ -3672,6 +3689,17 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi) {
         emit_store_stack(&g, d, A64_X9);
         break;
       }
+      case LIR_FN_ADDR: {
+        if (in->a >= mod->n_funcs) {
+          cg_fail(cg, "function index out of range");
+          break;
+        }
+        char fname[160];
+        fn_symbol_name(mod, in->a, fname, sizeof(fname));
+        e_adrp_add_symbol(cg, A64_X9, fname);
+        emit_store_stack(&g, d, A64_X9);
+        break;
+      }
       case LIR_LOAD_LOCAL:
         emit_load_local(&g, in->a, A64_X9);
         emit_store_stack(&g, d, A64_X9);
@@ -4462,7 +4490,7 @@ static void emit_trap_block(Cg *cg, A64Label label, const char *msg_symbol,
   bind_label(cg, label);
   emit_write_literal(cg, msg_symbol, msg_len, 2u);
   e_mov_imm(cg, A64_X0, exit_code);
-  e_mov_imm(cg, A64_X8, 93u);
+  e_mov_imm(cg, A64_X8, 94u);
   e_svc(cg, 0u);
 }
 
@@ -4533,7 +4561,7 @@ static void emit_start(Cg *cg, const LangIrModule *mod, size_t main_idx) {
   if (mod->funcs[main_idx].ret_type == LIR_T_VOID) {
     e_mov_imm(cg, A64_X0, 0u);
   }
-  e_mov_imm(cg, A64_X8, 93u);
+  e_mov_imm(cg, A64_X8, 94u);
   e_svc(cg, 0u);
   A64Label halt = cg_new_label(cg);
   if (!cg->failed) {

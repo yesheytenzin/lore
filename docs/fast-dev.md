@@ -646,6 +646,10 @@ indirection.
   counterpart. External `C` functions are supported as relocations in
   objects/asm (and resolved by PIE/shared links when linked against another
   object), but remain unresolved errors in freestanding executables.
+  Concurrency (`chan`/spawn/mutex/atomic/Box) uses the shared runtime on fast
+  x86-64 via the same adapter shims as direct; `fn.addr` lowers to a
+  RIP-relative code-symbol load and process exit uses `exit_group(231)` so
+  worker threads are terminated deterministically.
 - **Cross-block register allocator is pin-based, not graph-coloring SSA:**
   the emitter combines liveness-driven operand caching (RAX/RDX/R8/R9 plus
   callee-saved RBX/R12/R13 with victim spill/reload) and whole-function

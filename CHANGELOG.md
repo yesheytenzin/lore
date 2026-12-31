@@ -9,6 +9,15 @@ scaffold version and date.
 
 ### Added
 
+- Backend concurrency/optimizer completion: x86-64 fast and AArch64 native
+  shared-runtime builds now lower `fn.addr` (RIP-relative code-symbol load /
+  `adrp`+`:lo12:`), AArch64 gained channel/Box/atomic adapter wrappers, and
+  fast/AArch64 startup and trap paths use `exit_group` (231/94) so worker
+  threads terminate deterministically. The IR optimizer no longer treats
+  pointer-like aggregate casts as same-kind identities or constant-folds
+  `str`/aggregate-to-`i64` casts (which broke `-O1+` aggregate channel/spawn
+  paths), and `test_concurrency.py` now exercises VM, direct, fast, LLVM and
+  QEMU-run AArch64 native parity including aggregate payloads.
 - Borrowed/slice views (`3ff8da5`, checklist #23): `view T` / `view mut T`
   non-null borrowed references and `view [T]` / `view mut [T]` unsized slice
   views execute in the VM with `&place` / `&mut place`, deref reads/writes,

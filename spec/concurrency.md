@@ -63,10 +63,10 @@ direct call with up to six arguments); `mutex[T]`/`rwlock[T]` embedded payload
 guards; async `race`/`parallel` combinators; runtime timer-handle callbacks
 (`lang_rt_timer_*`) and delayed spawn syntax; `sync`/`tasks` stdlib modules;
 full typer-level `Send`/`Share` trait-impl validation beyond the recursive
-built-in check; and native lowering for `fast`, AArch64, and inline-runtime
-builds (concurrency uses the shared runtime on direct x86-64 and LLVM; the
-direct adapter shim supplies the channel/atomic wrappers). The VM runs the
-same core subset with deterministic cooperative task draining.
+built-in check; and inline-runtime native builds (concurrency uses the shared
+runtime on direct x86-64, LLVM, fast x86-64, and AArch64; per-target adapter
+shims supply the channel/box/atomic wrappers). The VM runs the same core
+subset with deterministic cooperative task draining.
 
 ## §10.1 Structured concurrency model
 

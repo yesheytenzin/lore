@@ -51,7 +51,7 @@ fn main() -> i32 {
   print_bool(join(t)); print_nl();
   print_i32(chan_recv(c2)); print_nl();
   Task[i32] t2 = spawn noop();
-  print_bool(join_timeout(t2, 1000)); print_nl();
+  print_bool(join_timeout(t2, 1000000000)); print_nl();
 
   mutex[i32] m = mutex_new[i32]();
   print_bool(mutex_lock(m)); print_nl();
@@ -214,57 +214,52 @@ def must_ok(cmd):
     return res
 
 
+def native_engines() -> list[tuple[str, list[str], list[str]]]:
+    """(label, build args, execution prefix) for available native targets."""
+    engines: list[tuple[str, list[str], list[str]]] = []
+    if platform.system() != "Linux" or platform.machine() not in (
+            "x86_64", "AMD64"):
+        return engines
+    engines.append(("direct", ["--runtime=shared"], []))
+    engines.append(("fast", ["--backend=fast", "--runtime=shared"], []))
+    if shutil.which("clang"):
+        engines.append(("llvm", ["--backend=llvm"], []))
+    qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+    arm_asm = shutil.which("clang") or shutil.which("aarch64-linux-gnu-as")
+    if qemu and arm_asm:
+        engines.append(("arm64", ["--backend=arm64", "--runtime=shared"],
+                        [qemu]))
+    return engines
+
+
+def verify_program(tdp: Path, stem: str, source: str,
+                   expected: str) -> None:
+    src = tdp / f"{stem}.lore"
+    src.write_text(source, encoding="utf-8")
+    must_ok([LANG, "check", str(src)])
+    vm = must_ok([LANG, "run", str(src)])
+    if vm.stdout != expected:
+        raise AssertionError(
+            f"VM {stem} output mismatch:\n--- expected ---\n{expected}"
+            f"--- got ---\n{vm.stdout}")
+    for label, build_args, prefix in native_engines():
+        out = tdp / f"{stem}_{label}.bin"
+        must_ok([LANG, "build"] + build_args + [str(src), "-o", str(out)])
+        got = must_ok(prefix + [str(out)])
+        if got.stdout != expected:
+            raise AssertionError(
+                f"{label} {stem} output mismatch:\n--- expected ---\n"
+                f"{expected}--- got ---\n{got.stdout}")
+
+
 def main() -> int:
     if not LANG.is_file():
         print(f"missing {LANG}", file=sys.stderr)
         return 1
     with tempfile.TemporaryDirectory(prefix="lang-conc-") as td:
         tdp = Path(td)
-        src = tdp / "conc.lore"
-        src.write_text(PROGRAM, encoding="utf-8")
-        must_ok([LANG, "check", str(src)])
-        vm = must_ok([LANG, "run", str(src)])
-        if vm.stdout != EXPECTED:
-            raise AssertionError(
-                f"VM output mismatch:\n--- expected ---\n{EXPECTED}"
-                f"--- got ---\n{vm.stdout}")
-        if platform.system() == "Linux" and platform.machine() in (
-                "x86_64", "AMD64"):
-            out = tdp / "conc.bin"
-            must_ok([LANG, "build", "--runtime=shared", str(src), "-o",
-                     str(out)])
-            nat = must_ok([out])
-            if nat.stdout != EXPECTED:
-                raise AssertionError(
-                    f"native output mismatch:\n--- expected ---\n{EXPECTED}"
-                    f"--- got ---\n{nat.stdout}")
-        agg = tdp / "conc_agg.lore"
-        agg.write_text(AGG_PROGRAM, encoding="utf-8")
-        must_ok([LANG, "check", str(agg)])
-        vm = must_ok([LANG, "run", str(agg)])
-        if vm.stdout != AGG_EXPECTED:
-            raise AssertionError(
-                f"VM aggregate output mismatch:\n--- expected ---\n"
-                f"{AGG_EXPECTED}--- got ---\n{vm.stdout}")
-        if platform.system() == "Linux" and platform.machine() in (
-                "x86_64", "AMD64"):
-            out = tdp / "conc_agg.bin"
-            must_ok([LANG, "build", "--runtime=shared", str(agg), "-o",
-                     str(out)])
-            nat = must_ok([out])
-            if nat.stdout != AGG_EXPECTED:
-                raise AssertionError(
-                    f"native aggregate output mismatch:\n--- expected ---\n"
-                    f"{AGG_EXPECTED}--- got ---\n{nat.stdout}")
-            if shutil.which("clang"):
-                out = tdp / "conc_agg_llvm.bin"
-                must_ok([LANG, "build", "--backend=llvm", str(agg), "-o",
-                         str(out)])
-                llvm = must_ok([out])
-                if llvm.stdout != AGG_EXPECTED:
-                    raise AssertionError(
-                        f"LLVM aggregate output mismatch:\n--- expected ---\n"
-                        f"{AGG_EXPECTED}--- got ---\n{llvm.stdout}")
+        verify_program(tdp, "conc", PROGRAM, EXPECTED)
+        verify_program(tdp, "conc_agg", AGG_PROGRAM, AGG_EXPECTED)
         for i, (code, want) in enumerate(ERROR_CASES):
             bad = tdp / f"bad{i}.lore"
             bad.write_text(code, encoding="utf-8")

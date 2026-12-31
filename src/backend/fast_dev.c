@@ -1439,6 +1439,17 @@ static void fd_emit_rip(Fd *fd, FastTpl tpl, size_t data_off) {
                0);
 }
 
+/* RIP-relative load of a code symbol's address (function pointers). */
+static void fd_emit_csym_rip(Fd *fd, FastTpl tpl, const char *name) {
+  size_t id = fd_codesym_get(fd, name);
+  if (fd->failed) {
+    return;
+  }
+  size_t start = fd_emit_raw(fd, tpl, 0);
+  fd_add_fixup(fd, FIX_CSYM,
+               start + (size_t)k_templates[(size_t)tpl].patch_off[0], id, 0);
+}
+
 static size_t fd_label_new(Fd *fd) {
   if (fd->failed) {
     return 0;
@@ -1765,6 +1776,7 @@ static void instr_slot_rw(const LangIrModule *mod, const LangIrFunction *fn,
     case LIR_PUSH_BOOL:
     case LIR_PUSH_F64:
     case LIR_PUSH_STR:
+    case LIR_FN_ADDR:
     case LIR_LOAD_LOCAL:
     case LIR_LOAD_GLOBAL:
       live_set_range(writes, words, d, 1u);
@@ -2187,6 +2199,13 @@ static int analyze_function(Fd *fd, const LangIrModule *mod,
       case LIR_LOAD_LOCAL:
       case LIR_LOAD_GLOBAL:
         if (tstate_push(&cur, in->type) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_FN_ADDR:
+        if (in->a >= mod->n_funcs) {
+          rc = 1;
+        } else if (tstate_push(&cur, in->type) != 0) {
           rc = 1;
         }
         break;
@@ -5409,6 +5428,7 @@ static int fd_next_prefers_rdx(const LangIrFunction *fn,
     case LIR_LOAD_LOCAL:
     case LIR_LOAD_GLOBAL:
     case LIR_PUSH_STR:
+    case LIR_FN_ADDR:
     case LIR_CALL:
     case LIR_CALL_BUILTIN:
       return 1;
@@ -6499,6 +6519,22 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           fd->stats.accumulator_writes++;
         }
         break;
+      case LIR_FN_ADDR: {
+        if (in->a >= mod->n_funcs) {
+          fd_fail(fd, "function index out of range");
+          break;
+        }
+        char fname[160];
+        fn_symbol_name(mod, in->a, fname, sizeof(fname));
+        cache_discard_slot(&g, d);
+        evict_rax(&g);
+        fd_emit_csym_rip(fd, TPL_LEA_RIP_RAX, fname);
+        g.rax_valid = 1;
+        g.rax_slot = d;
+        g.rax_const_valid = 0;
+        fd->stats.accumulator_writes++;
+        break;
+      }
       case LIR_LOAD_LOCAL:
         if (in->a >= fn->n_locals) {
           fd_fail(fd, "local index out of range");
@@ -7585,7 +7621,7 @@ static void emit_trap_block(Fd *fd, size_t label, size_t msg_off, size_t len,
   fd_imm64(fd, TPL_MOV_IMM64_RDI, 2u);
   fd_imm64(fd, TPL_MOV_IMM64_RAX, 1u);
   fd_plain(fd, TPL_SYSCALL);
-  fd_imm64(fd, TPL_MOV_IMM64_RAX, 60u);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 231u);
   fd_imm64(fd, TPL_MOV_IMM64_RDI, (uint64_t)(uint32_t)exit_code);
   fd_plain(fd, TPL_SYSCALL);
   fd->stats.trap_sites++;
@@ -7599,7 +7635,7 @@ static void emit_fatal_block(Fd *fd, size_t label, size_t msg_off,
   fd_imm64(fd, TPL_MOV_IMM64_RDI, 2u);
   fd_imm64(fd, TPL_MOV_IMM64_RAX, 1u);
   fd_plain(fd, TPL_SYSCALL);
-  fd_imm64(fd, TPL_MOV_IMM64_RAX, 60u);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 231u);
   fd_imm64(fd, TPL_MOV_IMM64_RDI, (uint64_t)(uint32_t)exit_code);
   fd_plain(fd, TPL_SYSCALL);
 }
@@ -7676,7 +7712,7 @@ static void emit_start(Fd *fd, const LangIrModule *mod, size_t main_idx) {
   } else {
     fd_plain(fd, TPL_MOV_EDI_EAX);
   }
-  fd_imm64(fd, TPL_MOV_IMM64_RAX, 60u);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, 231u);
   fd_plain(fd, TPL_SYSCALL);
 }
 

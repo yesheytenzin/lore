@@ -319,6 +319,12 @@ static int cast_store_result(uint32_t ir_type, uint64_t bits, CVal *out) {
 static int fold_cast_const(const LangIrModule *m, const LangIrInstr *in,
                            const CVal *a, CVal *out) {
   memset(out, 0, sizeof(*out));
+  /* Pointer-like aggregate casts (str/array/struct/enum <-> i64) are not
+   * scalar conversions and must never be constant-folded from bit patterns
+   * or string indices. */
+  if (!(a->type == LIR_T_BOOL || lang_ir_type_is_numeric(m, a->type))) {
+    return 0;
+  }
   out->known = 1;
   LangTypeKind src = lang_ir_cast_kind(m, a->type, in->b);
   LangTypeKind dst = lang_ir_cast_kind(m, in->type, in->a);
@@ -952,8 +958,12 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
       case LIR_CAST: {
         CVal a = sim_pop(&sim);
         uint32_t src_kind = in->b & LANG_IR_CAST_SRC_MASK;
-        if (in->a == src_kind && in->type != LIR_T_VOID &&
-            in->type != LANG_IR_NO_INDEX) {
+        int src_numeric =
+            a.type == LIR_T_BOOL || lang_ir_type_is_numeric(m, a.type);
+        int dst_numeric = in->type == LIR_T_BOOL ||
+                          lang_ir_type_is_numeric(m, in->type);
+        if (in->a == src_kind && src_numeric && dst_numeric &&
+            in->type != LIR_T_VOID && in->type != LANG_IR_NO_INDEX) {
           /* Same-kind cast is an identity conversion and cannot trap. Keep
            * the operand value (and its constant fact) on the stack. */
           uint32_t line = in->line;

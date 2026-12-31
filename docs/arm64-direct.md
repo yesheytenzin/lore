@@ -460,7 +460,11 @@ The Python test:
   `aarch64-linux-gnu-ld`/`ld.lld` is needed; it exposes all 145 `lang_rt_*`
   symbols and prints, alloc, assert, bounds, trap, checked-arithmetic and
   `str_len` call sites target `lang_rt_*` directly, while `__lang_rt_init`
-  and the memory-only `__lang_rt_str_eq/cmp` helpers stay inline. The output
+  and the memory-only `__lang_rt_str_eq/cmp` helpers stay inline. AArch64
+  adapter wrappers mirror the x86-64 concurrency/Box shims
+  (`__lang_chan_*`, `__lang_box_*`, `__lang_atomic_new_i64`), `fn.addr`
+  lowers through `adrp`/`:lo12:` symbol addressing, and `_start`/trap paths
+  use `exit_group(94)` so shared-runtime worker threads terminate. The output
   is deterministic byte-for-byte. The default remains the self-contained
   inline runtime and `tests/runtime/test_shared_runtime.py` skips AArch64
   execution cleanly when no AArch64 assembler/QEMU is available.
