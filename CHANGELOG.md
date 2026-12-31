@@ -26,6 +26,22 @@ scaffold version and date.
   remaining gaps (growable generic containers, fs/os/process because libc is
   not linked and the VM has no extern-C dispatch, JSON/TOML/CSV, regex,
   compression, SHA-256/BLAKE3, base64, property testing, f64 formatting).
+- Runtime timer-callback dispatch (ABI v6, 147 symbols unchanged): due timer
+  callbacks no longer execute on the dedicated timer thread. Both
+  `src/runtime/librt_x64.S` and `src/runtime/librt_arm64.S` now hand each
+  fire to a detached helper thread (raw `clone(2)` without
+  `CLONE_CHILD_CLEARTID`, guarded 512 KiB stack, TCB as TLS, no handle; the
+  thread unmaps its own stack/TCB and exits via `SYS_EXIT`), so a callback
+  that blocks on a mutex/sleep/channel no longer stalls later timers or
+  delayed-task promotion. `clone` failure (`EAGAIN`) falls back to the
+  previous inline execution so no fire is lost. `tests/runtime/v5_x64.S`
+  mode `t` adds a deterministic check (a 10 ms callback parked in
+  `lang_rt_mutex_lock` while a 30 ms timer still fires, then the blocked
+  callback completes after unlock); it fails against the old inline
+  dispatch. `docs/librt-abi.md` timer/limitation sections updated, including
+  a correction that handle tables already grow dynamically past 65536 slots
+  up to 1048576 rather than being fixed.
+
 - Raw backtrace unwinding and symbolization: `lang_rt_backtrace_print` now
   unwinds raw machine frames through a freestanding DWARF CFI interpreter in
   `src/runtime/backtrace_impl.c` (emitted into `librt_x64.S` and

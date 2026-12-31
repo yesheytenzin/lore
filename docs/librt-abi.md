@@ -905,13 +905,19 @@ Semantics:
   timeout to the nearest timer/delayed-task deadline (or indefinitely when
   none), promotes due delayed tasks into the worker run queues, claims a
   due timer (state armed -> running, extra reference, `timers_armed`
-  decremented), and runs `callback(arg)` on its own stack without holding
-  the scheduler spinlock. Timers therefore fire even when every worker is
-  busy or blocked, and arming/re-arming wakes the timer thread immediately.
-  The callback may call scheduler/task/timer APIs (except
-  destroying/arming/cancelling itself while running). Callbacks are not
-  cancellation points and execute on the timer thread (so a blocking
-  callback delays subsequent timers, not worker task execution).
+  decremented), and hands `callback(arg)` to a **detached helper thread**
+  (raw `clone(2)` with a guarded 512 KiB stack, its own TCB as TLS, no
+  handle) instead of running user code itself. Timers therefore fire even
+  when every worker is busy or blocked, and arming/re-arming wakes the
+  timer thread immediately; a callback that blocks (mutex, sleep, I/O,
+  channel) only holds up itself and no longer delays later timers or
+  delayed-task promotion. If a helper thread cannot be created (`EAGAIN`),
+  the callback falls back to running inline on the timer thread (the ABI v6
+  behaviour) so no timer fire is lost. The callback may call
+  scheduler/task/timer APIs (except destroying/arming/cancelling itself
+  while running). Callbacks are not cancellation points; the helper thread
+  unmaps its stack and TCB and exits with `SYS_EXIT` as soon as the
+  callback returns.
 - `timer_cancel(handle)` disarms a pending armed timer, or is idempotent on
   an idle timer; returns `-EBUSY` while the callback is running (running
   callbacks cannot be forcibly stopped), `-EINVAL` for bad/stale handles.
@@ -1187,10 +1193,13 @@ supply the TSan runtime.
   tasks can still stack up. Threads (`lang_rt_thread_spawn`) remain 1:1
   clone-backed OS threads with no detached/daemon mode or thread-local
   destructors. Timers and delayed-task deadlines are serviced by a
-  dedicated timer thread (not worker polling; callbacks run on the timer
-  thread, not a worker, and a blocking callback stalls later timers).
-  Handle tables are fixed 65536 slots per subsystem (4096-slot base
-  encoding compatibly extended in v5; no dynamic growth beyond 65536).
+  dedicated timer thread (not worker polling); each due timer callback is
+  dispatched to a detached helper thread (guarded 512 KiB stack, inline
+  fallback on `clone` failure), so a blocking callback no longer stalls
+  later timers, though it still costs one short-lived OS thread per fire.
+  Handle tables start at 65536 slots per subsystem and grow dynamically on
+  demand up to 1048576 slots (the 4096-slot base encoding stays
+  v4-compatible; growth is via the table descriptor, not a fixed array).
 - Task and worker stacks have a 4 KiB `PROT_NONE` guard plus 512 KiB usable;
   task stacks are pooled up to 64 (and TCBs up to 256) before excess is
   unmapped/freed. There is no alternate signal stack or graceful
@@ -1293,9 +1302,10 @@ supply the TSan runtime.
   when runnable work is pending (bounded by `TASK_MAX_WORKERS`), but a
   cyclic multi-task wait graph can still deadlock when no runnable work is
   queued; dedicated wait-cycle detection remains future work. Timer
-  callbacks run on the dedicated timer thread, so a blocking callback
-  serializes later timers (dispatching callbacks to workers or per-timer
-  threads is future work).
+  callbacks are dispatched to a detached helper thread per fire (inline
+  fallback on `clone` failure), so a blocking callback no longer serializes
+  later timers; dispatching callbacks onto pooled scheduler workers (so a
+  fire does not create a short-lived OS thread) remains future work.
 - Weak CAS, non-lock-free fallbacks, ARM64 stress/race parity and
   memory-model litmus tests, and either TSan-instrumented C implementations
   of the concurrency primitives or a validated sanitizer integration path

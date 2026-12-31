@@ -82,6 +82,10 @@
 .equ CLONE_SETTLS, 0x00080000
 .equ CLONE_CHILD_CLEARTID, 0x00200000
 .equ CLONE_FLAGS, (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_CHILD_CLEARTID)
+/* Detached helper threads (timer callback dispatch) have no handle and
+ * unmap their own TCB before exit, so they must not request a kernel
+ * clear-on-exit write to child_tid. */
+.equ CLONE_FLAGS_DETACHED, (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS)
 
 /* All handle-backed objects begin with a 64-bit atomic reference count. */
 .equ OBJ_REF, 0
@@ -5853,7 +5857,7 @@ ENDF lang_rt_task_cancelled
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_unlock
     mov x0, x25
-    bl .Lworker_run_timer
+    bl .Ltimer_dispatch
     b .Ltl_retry
 .Ltl_no_due:
     LOAD_ADDR x1, lang_rt_sched_delay_head
@@ -5908,6 +5912,130 @@ ENDF lang_rt_task_cancelled
     ldp x19, x20, [sp], #16
     ldp x29, x30, [sp], #16
     ret
+
+/* Dispatch one timer callback off the timer thread.  x0 = timer with an
+ * extra operation reference and state TIMER_RUNNING.  The callback runs on
+ * a detached helper thread so a callback that blocks (mutex, sleep, I/O)
+ * cannot stall later timers or delayed-task promotion.  If a helper thread
+ * cannot be created the callback runs inline on the timer thread, exactly
+ * as in ABI v6. */
+.Ltimer_dispatch:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0              /* timer */
+    bl .Lensure_tls
+    mov x0, #TCB_PAGE_BYTES
+    bl .Lmmap_zero
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Ltd_inline
+    mov x20, x0              /* thread TCB */
+    mov x1, #1
+    str x1, [x20, #OBJ_REF]
+    str x20, [x20, #TCB_SELF]
+    LOAD_ADDR x1, .Ltimer_thread_entry
+    str x1, [x20, #TCB_ENTRY]
+    str x19, [x20, #TCB_ARG]
+    str wzr, [x20, #TCB_IS_TASK]
+    str wzr, [x20, #TCB_STATE]
+    str wzr, [x20, #TCB_CANCEL]
+    str wzr, [x20, #TCB_TID]
+    str wzr, [x20, #TCB_EXIT_CANCEL]
+    str xzr, [x20, #TCB_FRAME_COUNT]
+    str xzr, [x20, #TCB_STACK_MAP]
+    str xzr, [x20, #TCB_STACK_MAP_SIZE]
+    ldr x0, =THREAD_STACK_TOTAL
+    bl .Lmmap_zero
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Ltd_tcb_fail
+    mov x21, x0              /* stack map base */
+    mov x0, x21
+    mov x1, #PAGE_BYTES
+    mov w2, #PROT_NONE
+    mov x8, #SYS_MPROTECT
+    svc #0
+    mov x1, #-4095
+    cmp x0, x1
+    b.hs .Ltd_stack_fail
+    str x21, [x20, #TCB_STACK_MAP]
+    ldr x1, =THREAD_STACK_TOTAL
+    str x1, [x20, #TCB_STACK_MAP_SIZE]
+    add x1, x21, #PAGE_BYTES
+    str x1, [x20, #TCB_STACK_BASE]
+    mov x1, #THREAD_STACK_BYTES
+    str x1, [x20, #TCB_STACK_SIZE]
+    add x22, x21, #THREAD_STACK_TOTAL
+    mov x1, #-16
+    and x22, x22, x1
+    sub x22, x22, #16
+    str x20, [x22]
+    mov x1, x22              /* child stack */
+    ldr x0, =CLONE_FLAGS_DETACHED
+    mov x2, #0
+    mov x3, x20              /* tls */
+    mov x4, #0
+    mov x8, #SYS_CLONE
+    svc #0
+    cbz x0, .Ltimer_thread_entry
+    tbnz x0, #63, .Ltd_clone_fail
+    b .Ltd_return
+.Ltd_tcb_fail:
+    mov x0, x20
+    mov x1, #TCB_PAGE_BYTES
+    bl .Lmunmap
+    b .Ltd_inline
+.Ltd_stack_fail:
+    mov x0, x21
+    ldr x1, =THREAD_STACK_TOTAL
+    bl .Lmunmap
+    mov x0, x20
+    mov x1, #TCB_PAGE_BYTES
+    bl .Lmunmap
+    b .Ltd_inline
+.Ltd_clone_fail:
+    ldr x0, [x20, #TCB_STACK_MAP]
+    ldr x1, =THREAD_STACK_TOTAL
+    bl .Lmunmap
+    mov x0, x20
+    mov x1, #TCB_PAGE_BYTES
+    bl .Lmunmap
+.Ltd_inline:
+    mov x0, x19
+    bl .Lworker_run_timer
+.Ltd_return:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Detached timer-callback thread: kernel enters here on the new guarded
+ * stack with the TCB at [sp] and tpidr_el0 already set. */
+.Ltimer_thread_entry:
+    ldr x19, [sp]
+    add sp, sp, #16
+    mov x29, xzr
+    mov x8, #SYS_GETTID
+    svc #0
+    str w0, [x19, #TCB_TID]
+    ldr x0, [x19, #TCB_ARG]
+    bl .Lworker_run_timer
+    /* Nothing below may touch the stack: release it, then the TCB, then
+     * exit with raw syscalls only. */
+    ldr x0, [x19, #TCB_STACK_MAP]
+    ldr x1, =THREAD_STACK_TOTAL
+    mov x8, #SYS_MUNMAP
+    svc #0
+    mov x0, x19
+    mov x1, #TCB_PAGE_BYTES
+    mov x8, #SYS_MUNMAP
+    svc #0
+    mov x0, #0
+    mov x8, #SYS_EXIT
+    svc #0
+    b .
 
 /* Run one timer callback; x0 = timer with extra operation reference. */
 .Lworker_run_timer:

@@ -210,6 +210,15 @@ timer_cb:
     lock addq $1, timer_counter(%rip)
     ret
 
+/* Timer callback that blocks on block_mutex before counting completion. */
+timer_block_cb:
+    movq block_mutex(%rip), %rdi
+    call lang_rt_mutex_lock
+    lock addq $1, blocked_timer_counter(%rip)
+    movq block_mutex(%rip), %rdi
+    call lang_rt_mutex_unlock
+    ret
+
 /* ===================================================================== */
 /* Mode m: many tasks on few workers, concurrency, pooling, stats layout */
 /* ===================================================================== */
@@ -810,6 +819,74 @@ timer_cb:
     call lang_rt_timer_arm
     cmpq $-22, %rax
     jne .Lfail
+
+    /* A blocking timer callback must not stall later timers.  Hold a mutex
+     * so the 10ms callback parks inside lang_rt_mutex_lock, then verify the
+     * 30ms callback still fires; unlock and verify the blocked one finishes.
+     * The check is deterministic: the blocked callback cannot complete
+     * before main unlocks. */
+    movq $0, timer_counter(%rip)
+    movq $0, blocked_timer_counter(%rip)
+    call lang_rt_mutex_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r14
+    movq %r14, block_mutex(%rip)
+    movq %r14, %rdi
+    call lang_rt_mutex_lock
+    testq %rax, %rax
+    jnz .Lfail
+    leaq timer_block_cb(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_timer_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    leaq timer_cb(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_timer_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r13
+    movq %r12, %rdi
+    movl $10000000, %esi
+    call lang_rt_timer_arm
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r13, %rdi
+    movl $30000000, %esi
+    call lang_rt_timer_arm
+    testq %rax, %rax
+    jnz .Lfail
+    leaq timer_counter(%rip), %rdi
+    movl $1, %esi
+    call wait_ge
+    testq %rax, %rax
+    jz .Lfail
+    cmpq $0, blocked_timer_counter(%rip)
+    jne .Lfail
+    movq %r14, %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    leaq blocked_timer_counter(%rip), %rdi
+    movl $1, %esi
+    call wait_ge
+    testq %rax, %rax
+    jz .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r13, %rdi
+    call lang_rt_timer_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r14, %rdi
+    call lang_rt_mutex_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    movq $0, block_mutex(%rip)
 
     xorl %edi, %edi
     call lang_rt_task_scheduler_shutdown
@@ -1459,6 +1536,7 @@ shutdown_result:   .zero 8
 timer_counter:     .zero 8
 stats_buf:         .zero 96
 block_mutex:       .zero 8
+blocked_timer_counter: .zero 8
 block_ready:       .zero 8
 block_result:      .zero 8
 grow_counter:      .zero 8

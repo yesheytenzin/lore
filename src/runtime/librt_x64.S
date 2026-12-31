@@ -85,6 +85,10 @@
 .equ CLONE_SETTLS, 0x00080000
 .equ CLONE_CHILD_CLEARTID, 0x00200000
 .equ CLONE_FLAGS, (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_CHILD_CLEARTID)
+/* Detached helper threads (timer callback dispatch) have no handle and
+ * unmap their own TCB before exit, so they must not request a kernel
+ * clear-on-exit write to child_tid. */
+.equ CLONE_FLAGS_DETACHED, (CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS)
 
 .equ ARCH_SET_FS, 0x1002
 .equ ARCH_SET_GS, 0x1001
@@ -5831,6 +5835,126 @@ lang_rt_task_cancelled:
     popq %rbx
     ret
 
+/* Dispatch one timer callback off the timer thread.  rdi = timer with an
+ * extra operation reference and state TIMER_RUNNING.  The callback runs on
+ * a detached helper thread so a callback that blocks (mutex, sleep, I/O)
+ * cannot stall later timers or delayed-task promotion.  If a helper thread
+ * cannot be created the callback runs inline on the timer thread, exactly
+ * as in ABI v6. */
+.Ltimer_dispatch:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %rbx           /* timer */
+    call .Lensure_tls
+    movl $TCB_PAGE_BYTES, %edi
+    call .Lmmap_zero
+    cmpq $-4095, %rax
+    jae .Ltd_inline
+    movq %rax, %r12           /* thread TCB */
+    movq $1, OBJ_REF(%r12)
+    movq %r12, TCB_SELF(%r12)
+    leaq .Ltimer_thread_entry(%rip), %rax
+    movq %rax, TCB_ENTRY(%r12)
+    movq %rbx, TCB_ARG(%r12)
+    movl $0, TCB_IS_TASK(%r12)
+    movl $0, TCB_STATE(%r12)
+    movl $0, TCB_CANCEL(%r12)
+    movl $0, TCB_TID(%r12)
+    movl $0, TCB_EXIT_CANCEL(%r12)
+    movq $0, TCB_FRAME_COUNT(%r12)
+    movq $0, TCB_STACK_MAP(%r12)
+    movq $0, TCB_STACK_MAP_SIZE(%r12)
+    movl $THREAD_STACK_TOTAL, %edi
+    call .Lmmap_zero
+    cmpq $-4095, %rax
+    jae .Ltd_tcb_fail
+    movq %rax, %r13           /* stack map base */
+    movq %rax, %rdi
+    movl $PAGE_BYTES, %esi
+    movl $PROT_NONE, %edx
+    movl $SYS_MPROTECT, %eax
+    syscall
+    cmpq $-4095, %rax
+    jae .Ltd_stack_fail
+    movq %r13, TCB_STACK_MAP(%r12)
+    movq $THREAD_STACK_TOTAL, TCB_STACK_MAP_SIZE(%r12)
+    leaq PAGE_BYTES(%r13), %rax
+    movq %rax, TCB_STACK_BASE(%r12)
+    movq $THREAD_STACK_BYTES, TCB_STACK_SIZE(%r12)
+    leaq THREAD_STACK_TOTAL(%r13), %rsi
+    andq $-16, %rsi
+    subq $8, %rsi
+    movq %r12, (%rsi)
+    movl $CLONE_FLAGS_DETACHED, %edi
+    xorl %edx, %edx
+    leaq TCB_TID(%r12), %r10
+    movq %r12, %r8
+    movl $SYS_CLONE, %eax
+    syscall
+    testq %rax, %rax
+    js .Ltd_clone_fail
+    jz .Ltimer_thread_entry
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Ltd_tcb_fail:
+    movq %r12, %rdi
+    movl $TCB_PAGE_BYTES, %esi
+    call .Lmunmap
+    jmp .Ltd_inline
+.Ltd_stack_fail:
+    movq %r13, %rdi
+    movl $THREAD_STACK_TOTAL, %esi
+    call .Lmunmap
+    movq %r12, %rdi
+    movl $TCB_PAGE_BYTES, %esi
+    call .Lmunmap
+    jmp .Ltd_inline
+.Ltd_clone_fail:
+    movq TCB_STACK_MAP(%r12), %rdi
+    movl $THREAD_STACK_TOTAL, %esi
+    call .Lmunmap
+    movq %r12, %rdi
+    movl $TCB_PAGE_BYTES, %esi
+    call .Lmunmap
+.Ltd_inline:
+    movq %rbx, %rdi
+    call .Lworker_run_timer
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* Detached timer-callback thread: kernel enters here (the clone child
+ * branch above) on the new guarded stack with the TCB at 0(%rsp). */
+.Ltimer_thread_entry:
+    addq $8, %rsp             /* drop the TCB slot, restore 16-byte align */
+    movq %r12, %rsi
+    movl $ARCH_SET_GS, %edi
+    movl $SYS_ARCH_PRCTL, %eax
+    syscall
+    movl $SYS_GETTID, %eax
+    syscall
+    movl %eax, TCB_TID(%r12)
+    movq TCB_ARG(%r12), %rdi
+    call .Lworker_run_timer
+    /* Nothing below may touch the stack: release it, then the TCB, then
+     * exit with raw syscalls only. */
+    movq TCB_STACK_MAP(%r12), %rdi
+    movl $THREAD_STACK_TOTAL, %esi
+    movl $SYS_MUNMAP, %eax
+    syscall
+    movq %r12, %rdi
+    movl $TCB_PAGE_BYTES, %esi
+    movl $SYS_MUNMAP, %eax
+    syscall
+    xorl %edi, %edi
+    movl $SYS_EXIT, %eax
+    syscall
+    ud2
+
 /* Run one timer callback; rdi = timer with an extra operation reference. */
 .Lworker_run_timer:
     pushq %rbx
@@ -6079,7 +6203,7 @@ lang_rt_task_cancelled:
     leaq lang_rt_sched_lock(%rip), %rdi
     call .Lspin_unlock
     movq %rbx, %rdi
-    call .Lworker_run_timer
+    call .Ltimer_dispatch
     jmp .Ltl_retry
 .Ltl_no_due:
     movq lang_rt_sched_delay_head(%rip), %rax
