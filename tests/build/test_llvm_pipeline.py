@@ -545,6 +545,37 @@ def test_pgo_fake_runs(harness_exe: Path, tmp: Path) -> None:
                f"fallback raw profile missing: {raw_i}")
     expect(not prof_fb.exists(), "merged profile written without llvm-profdata")
 
+    # AArch64 PGO training wraps the instrumented binary in QEMU.
+    qemu_log = root / "qemu.log"
+    fake_qemu = write_script(
+        root / "fake-qemu",
+        "#!/bin/sh\n"
+        "printf 'QEMU:' >> \"${FAKE_QEMU_LOG:?}\"\n"
+        "for a in \"$@\"; do printf ' %s' \"$a\" >> \"$FAKE_QEMU_LOG\"; done\n"
+        "printf '\\n' >> \"$FAKE_QEMU_LOG\"\n"
+        "exec \"$@\"\n")
+    prof_arm = root / "arm.profdata"
+    env_arm = {"QEMU": str(fake_qemu), "FAKE_QEMU_LOG": str(qemu_log)}
+    _, rep, out_arm, counter_arm = run_pgo(
+        "arm", prof_arm,
+        [f"--profdata={fake_profdata}", "--target=aarch64"], env_arm)
+    check_report(rep, {
+        "pgo": "used",
+        "pgo_instrumented": True,
+        "pgo_trained": True,
+        "pgo_profile_written": True,
+        "pgo_runs": 1,
+        "pgo_trained_raws": 1,
+    }, "fake AArch64 QEMU PGO training")
+    expect(counter_arm.read_text().strip() == "1",
+           "AArch64 training did not run through QEMU wrapper")
+    expect(prof_arm.read_text() == "run-1\n",
+           f"unexpected AArch64 merged profile {prof_arm.read_text()!r}")
+    qlines = qemu_log.read_text().splitlines()
+    expect(len(qlines) == 1 and qlines[0].startswith("QEMU: ") and
+           qlines[0].endswith("/linked.bin"),
+           f"unexpected QEMU invocation log: {qlines!r}")
+
 
 def test_real_build(harness_exe: Path, tmp: Path, clang: str | None) -> None:
     if clang is None:

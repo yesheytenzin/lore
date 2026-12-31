@@ -506,10 +506,10 @@ flags, then runs:
   `--ld-path=`). If no AArch64 linker is installed the build fails cleanly
   with clang's linker error. Running the AArch64 executable requires
   `qemu-aarch64-static`/`qemu-aarch64` on an x86-64 host; tests skip execution
-  cleanly when no emulator is present. PGO training execution of an AArch64
-  binary on an x86-64 host is not wrapped in QEMU by the pipeline (use
-  `--pgo=generate` without `--pgo-train`, or run training externally under
-  QEMU). BOLT behavior is unchanged and only exercised on hosts where
+  cleanly when no emulator is present. PGO training of AArch64 binaries runs
+  the instrumented executable through `qemu-aarch64-static`/`qemu-aarch64`
+  (or the `QEMU` environment override) and fails cleanly when no emulator is
+  available. BOLT behavior is unchanged and only exercised on hosts where
   `llvm-bolt` supports the target binary.
 - The legacy `lang_build_llvm_file` entry point in `src/build/build.c` is not
   wired to this pipeline and does not link the shared runtime; it has no CLI

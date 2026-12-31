@@ -976,6 +976,26 @@ static int resolve_bolt_tool(const char *override_path, char *out,
   return resolve_tool_ex(NULL, NULL, "llvm-bolt", 1, out, out_size);
 }
 
+/* Resolve an AArch64 user-mode emulator for training cross-built binaries
+ * (QEMU env override, then qemu-aarch64-static / qemu-aarch64 on PATH). */
+static int resolve_qemu(char *out, size_t out_size) {
+  const char *env = getenv("QEMU");
+  if (env != NULL && env[0] != '\0') {
+    if (strchr(env, '/') != NULL) {
+      if (is_executable_file(env) && strlen(env) < out_size) {
+        strcpy(out, env);
+        return 1;
+      }
+    } else if (search_path_for_exact(env, out, out_size)) {
+      return 1;
+    }
+  }
+  if (search_path_for_exact("qemu-aarch64-static", out, out_size)) {
+    return 1;
+  }
+  return search_path_for_exact("qemu-aarch64", out, out_size);
+}
+
 /* Resolve an AArch64 linker for clang's `--ld-path=`. Returns 1 when found,
  * 0 when no linker is available (clang then uses its default cross linker),
  * and -1 when an explicit override names a non-executable path. */
@@ -1938,11 +1958,26 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
           goto cleanup;
         }
       }
+      char qemu_path[LANG_LLVM_TOOL_PATH_MAX];
+      qemu_path[0] = '\0';
+      if (options->target == LANG_LLVM_TARGET_AARCH64 &&
+          !resolve_qemu(qemu_path, sizeof(qemu_path))) {
+        fprintf(stderr,
+                "lang: error: AArch64 PGO training requires "
+                "qemu-aarch64-static or qemu-aarch64 (set QEMU to override)\n");
+        ctx_unlink_raw_paths(&ctx, 0);
+        rep->pgo = LANG_LLVM_STAGE_FAILED;
+        result = 1;
+        goto cleanup;
+      }
       for (int run_index = 0; run_index < runs; run_index++) {
         const char *raw_path = ctx.pgo_raw_paths[run_index];
         (void)unlink(raw_path);
         LangArgv train;
         argv_init(&train);
+        if (options->target == LANG_LLVM_TARGET_AARCH64) {
+          argv_add(&train, qemu_path);
+        }
         argv_add(&train, ctx.link_out);
         for (int i = 0; i < options->train_argc; i++) {
           argv_add(&train, options->train_argv[i]);
