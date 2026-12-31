@@ -1084,6 +1084,35 @@ int main(void) {
          "}\n",
          "42\n5\n20\n");
 
+  /* Borrowed views: &lvalue / &mut lvalue, deref read/write, field and
+   * slice indexing through views, and view parameters/returns. */
+  run_ok("views_references_slices",
+         "struct P { x: i32, y: i32 }\n"
+         "fn bump(v: view mut i32) { *v = *v + 1; }\n"
+         "fn first(xs: view [i32]) -> i32 { return xs[0]; }\n"
+         "fn ref_first(xs: view [i32]) -> view i32 { return &xs[0]; }\n"
+         "fn main() -> i32 {\n"
+         "  i32 x = 10;\n"
+         "  view mut i32 m = &mut x;\n"
+         "  bump(m); bump(m);\n"
+         "  print_i32(x); print_nl();\n"
+         "  P p = P(1, 2);\n"
+         "  view mut i32 px = &mut p.x;\n"
+         "  *px = 40;\n"
+         "  view P vp = &p;\n"
+         "  print_i32((*vp).x + (*vp).y); print_nl();\n"
+         "  i32[3] arr = [5, 6, 7];\n"
+         "  view [i32] sl = &arr;\n"
+         "  print_i32(first(sl)); print_nl();\n"
+         "  view i32 e = ref_first(sl);\n"
+         "  print_i32(*e); print_nl();\n"
+         "  i32[2] arr2 = [8, 9];\n"
+         "  view [i32] sl2 = &arr2;\n"
+         "  print_i32(sl2[1]); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "12\n42\n5\n5\n9\n");
+
   test_test_items();
 
   if (g_failures != 0) {

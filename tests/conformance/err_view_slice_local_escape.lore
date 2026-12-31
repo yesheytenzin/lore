@@ -1,0 +1,6 @@
+// test: returning a slice view of a local array escapes its origin
+// expect-error: E0305
+fn bad() -> view [i32] {
+  i32[2] a = [1, 2];
+  return &a;
+}

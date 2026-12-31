@@ -1,0 +1,67 @@
+# Borrowed Views and Slice Views
+
+Non-null borrowed views are the safe reference primitive. They borrow an
+existing place (never allocate, never carry `null`) and are checked by the
+ownership/origin checker before execution.
+
+## Syntax and operations
+
+```lore
+i32 x = 1;
+view i32 v = &x;          // shared borrow
+i32 a = *v;               // deref read
+view mut i32 m = &mut x;
+*m = a + 4;               // deref write (requires view mut)
+
+struct P { x: i32, y: i32 }
+P p = P(1, 2);
+view mut i32 px = &mut p.x;  // field lvalue
+*px = 40;
+view P vp = &p;
+print_i32((*vp).x + (*vp).y);
+
+i32[3] arr = [5, 6, 7];
+view [i32] xs = &arr;        // slice view over the whole array
+print_i32(xs[0]);            // bounds-checked index
+view i32 e = &arr[1];        // element reference
+```
+
+- `&place` / `&mut place` accept identifiers, field paths, index paths,
+  dereferences and views (reborrow). Borrowing a temporary value is rejected
+  (`E0305`).
+- `view T` / `view mut T` are non-`Copy` handles carrying an origin; the
+  ownership checker tracks last-use liveness and rejects conflicting
+  mutation/borrows (`E0302`) and escapes of a local or temporary origin
+  (`E0305`).
+- `view [T]` / `view mut [T]` are unsized slice views. A sized view of an
+  array (`&arr`, type `view [T; N]`) coerces to `view [T]`. Indexing checks
+  bounds at runtime (`R0001`).
+- Views may be passed as parameters and returned when their origin is a
+  parameter/global that outlives the return; returning a view of a local is
+  rejected (`E0305`).
+
+## Execution and backend status
+
+- VM: fully executes `&`, `&mut`, deref reads/writes, field/index lvalues
+  through views, view parameters/returns, and slice indexing with bounds
+  checks. Invalid/dangling handles report `E0305`; mutation through a read
+  view reports `E0302` at runtime as a second line of defense.
+- IR/native: view types are currently rejected with `E0200`
+  (`view types are not supported by the native backend`) by direct x86-64,
+  fast-dev, ARM64, and LLVM pipelines. Lowering non-null reference/slice
+  handles (pointer + length, lvalue addresses) on native backends remains
+  future work.
+- `ptr[T]` raw pointers, nullable pointers, pointer arithmetic, and `unsafe`
+  gating remain deferred.
+
+## Tests
+
+- `tests/conformance/views.lore` (VM execution across scalar, field, slice,
+  parameter and return views)
+- `tests/conformance/err_view_read_mutate.lore` (`E0302`)
+- `tests/conformance/err_view_slice_local_escape.lore` (`E0305`)
+- `tests/conformance/err_view_temporary.lore` (`E0305`)
+- `tests/ownership/valid_move_borrow_view.lore`,
+  `tests/ownership/err_borrow_mutation.lore`,
+  `tests/ownership/err_view_escape.lore`
+- `tests/unit/test_vm.c` (`views_references_slices`)

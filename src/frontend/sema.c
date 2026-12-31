@@ -404,7 +404,8 @@ static int sema_type_equal(const LangType *a, const LangType *b) {
   if (a == NULL || b == NULL) {
     return a == b;
   }
-  if (a->kind != b->kind) {
+  if (a->kind != b->kind || a->is_view != b->is_view ||
+      (a->is_view && a->view_mut != b->view_mut)) {
     return 0;
   }
   switch (a->kind) {
@@ -439,8 +440,13 @@ static int sema_type_equal(const LangType *a, const LangType *b) {
       }
       return 1;
     case LANG_TYPE_ARRAY:
+      /* `view [T]` is an unsized slice view that matches any sized view of
+       * the same element type (arrays and slices are bounds-checked at use). */
       if (a->array_len != b->array_len) {
-        return 0;
+        if (!(a->is_view && b->is_view &&
+              (a->array_len < 0 || b->array_len < 0))) {
+          return 0;
+        }
       }
       return sema_type_equal(a->elem, b->elem);
     case LANG_TYPE_FN: {
@@ -679,7 +685,7 @@ static LangType *sema_resolve_type(Sema *s, LangType *t) {
         sema_error(s, t->span, "E0200", "invalid array length");
         return NULL;
       }
-      if (t->array_len < 0) {
+      if (t->array_len < 0 && !t->is_view) {
         sema_error(s, t->span, "E0200",
                    "unsized array types are not supported");
         return NULL;

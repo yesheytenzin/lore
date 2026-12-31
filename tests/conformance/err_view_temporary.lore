@@ -1,0 +1,6 @@
+// test: borrowing a temporary value as a view is rejected
+// expect-error: E0305
+fn main() -> i32 {
+  view i32 v = &1;
+  return *v;
+}

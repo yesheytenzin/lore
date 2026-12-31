@@ -36,7 +36,8 @@ typedef enum VKind {
   VK_ARRAY,
   VK_STRUCT,
   VK_ENUM,
-  VK_BOX
+  VK_BOX,
+  VK_REF
 } VKind;
 
 typedef struct VmBox VmBox;
@@ -68,6 +69,10 @@ struct Value {
       size_t npayload;
     } en;
     VmBox *box;
+    struct {
+      Value *place;
+      int is_mut;
+    } ref;
   } as;
 };
 
@@ -286,6 +291,8 @@ static const char *vkind_name(VKind k) {
       return "enum";
     case VK_BOX:
       return "Box";
+    case VK_REF:
+      return "view";
   }
   return "value";
 }
@@ -870,6 +877,16 @@ static int vm_coerce(LangVm *vm, Value *v, const LangType *raw_t,
   const LangType *t = resolve_type(vm, raw_t);
   if (t == NULL) {
     return 0;
+  }
+  if (t->is_view) {
+    if (v->kind == VK_REF && v->as.ref.place != NULL) {
+      return 0;
+    }
+    char vb[128];
+    lang_type_format(raw_t, vb, sizeof(vb));
+    vm_error(vm, "E0200", span, "type mismatch: expected %s, found %s", vb,
+             vkind_name(v->kind));
+    return -1;
   }
   switch (t->kind) {
     case LANG_TYPE_VOID:
@@ -2673,6 +2690,18 @@ static int index_value(LangVm *vm, const Value *idx, size_t len,
   return 0;
 }
 
+/* Follow a view reference to the borrowed storage.  Returns NULL for a
+ * dangling/invalid view so callers can report a deterministic runtime error. */
+static Value *deref_view_place(Value *p) {
+  while (p != NULL && p->kind == VK_REF) {
+    if (p->as.ref.place == NULL) {
+      return NULL;
+    }
+    p = p->as.ref.place;
+  }
+  return p;
+}
+
 static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
   if (e->kind == LANG_EXPR_IDENT) {
     Binding *b = lookup_binding(vm, e->as.ident.name);
@@ -2694,6 +2723,11 @@ static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
     if (resolve_place(vm, e->as.field.base, &base) != 0) {
       return -1;
     }
+    base = deref_view_place(base);
+    if (base == NULL) {
+      vm_error(vm, "E0305", e->span, "dangling view reference");
+      return -1;
+    }
     if (base->kind != VK_STRUCT) {
       vm_error(vm, "E0200", e->span, "field access requires a struct, found %s",
                vkind_name(base->kind));
@@ -2711,6 +2745,11 @@ static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
   if (e->kind == LANG_EXPR_INDEX) {
     Value *base = NULL;
     if (resolve_place(vm, e->as.index.base, &base) != 0) {
+      return -1;
+    }
+    base = deref_view_place(base);
+    if (base == NULL) {
+      vm_error(vm, "E0305", e->span, "dangling view reference");
       return -1;
     }
     if (base->kind != VK_ARRAY) {
@@ -2741,6 +2780,19 @@ static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
     }
     if (rc != EVAL_OK) {
       return -1;
+    }
+    if (boxv.kind == VK_REF) {
+      if (boxv.as.ref.place == NULL) {
+        vm_error(vm, "E0305", e->span, "dangling view reference");
+        return -1;
+      }
+      if (!boxv.as.ref.is_mut) {
+        vm_error(vm, "E0302", e->span,
+                 "cannot mutate through read-only view");
+        return -1;
+      }
+      *out = boxv.as.ref.place;
+      return 0;
     }
     if (boxv.kind != VK_BOX || boxv.as.box == NULL) {
       vm_error(vm, "E0200", e->span,
@@ -2975,6 +3027,13 @@ static int eval_unary(LangVm *vm, const LangExpr *e, const LangType *expect,
       if (rc != EVAL_OK) {
         return rc == EVAL_FLOW ? EVAL_FLOW : -1;
       }
+      if (bv.kind == VK_REF) {
+        if (bv.as.ref.place == NULL) {
+          vm_error(vm, "E0305", e->span, "dangling view reference");
+          return -1;
+        }
+        return value_copy(vm, bv.as.ref.place, out);
+      }
       if (bv.kind != VK_BOX || bv.as.box == NULL) {
         vm_error(vm, "E0200", e->span,
                  "cannot dereference %s value", vkind_name(bv.kind));
@@ -2987,10 +3046,24 @@ static int eval_unary(LangVm *vm, const LangExpr *e, const LangType *expect,
       return value_copy(vm, &bv.as.box->value, out);
     }
     case LANG_UN_ADDR:
-    case LANG_UN_ADDR_MUT:
+    case LANG_UN_ADDR_MUT: {
+      Value *place = NULL;
+      if (resolve_place(vm, operand, &place) != 0) {
+        return -1;
+      }
+      if (place == NULL) {
+        vm_error(vm, "E0200", e->span,
+                 "cannot take the address of a temporary value");
+        return -1;
+      }
+      memset(out, 0, sizeof(*out));
+      out->kind = VK_REF;
+      out->as.ref.place = place;
+      out->as.ref.is_mut = e->as.unary.op == LANG_UN_ADDR_MUT ? 1 : 0;
+      return 0;
+    }
     default:
-      vm_error(vm, "E0001", e->span,
-               "references/views are not executable in the VM");
+      vm_error(vm, "E0001", e->span, "unsupported unary operator in VM");
       return -1;
   }
 }
@@ -4205,7 +4278,16 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
       return rc == EVAL_FLOW ? EVAL_FLOW : (rc == 0 ? EVAL_OK : EVAL_ABORT);
     }
     case LANG_EXPR_ASSIGN: {
+      LangType ttbuf;
       const LangType *tt = static_target_type(vm, e->as.assign.target);
+      if (tt != NULL && tt->is_view) {
+        /* Assignment through `*view` targets the viewed value, not the view
+         * handle itself. */
+        ttbuf = *tt;
+        ttbuf.is_view = 0;
+        ttbuf.view_mut = 0;
+        tt = &ttbuf;
+      }
       Value rhs;
       int rc = eval_expr(vm, e->as.assign.value, tt, &rhs);
       if (rc != EVAL_OK) {
@@ -4253,27 +4335,35 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
       if (rc != EVAL_OK) {
         return rc;
       }
-      if (base.kind == VK_ARRAY) {
-        size_t pos = 0;
-        if (index_value(vm, &idx, base.as.arr.len, e->span, &pos) != 0) {
+      const Value *bp = &base;
+      if (base.kind == VK_REF) {
+        bp = deref_view_place(&base);
+        if (bp == NULL) {
+          vm_error(vm, "E0305", e->span, "dangling view reference");
           return EVAL_ABORT;
         }
-        if (value_copy(vm, &base.as.arr.elems[pos], out) != 0) {
+      }
+      if (bp->kind == VK_ARRAY) {
+        size_t pos = 0;
+        if (index_value(vm, &idx, bp->as.arr.len, e->span, &pos) != 0) {
+          return EVAL_ABORT;
+        }
+        if (value_copy(vm, &bp->as.arr.elems[pos], out) != 0) {
           return EVAL_ABORT;
         }
         return EVAL_OK;
       }
-      if (base.kind == VK_STR) {
+      if (bp->kind == VK_STR) {
         size_t pos = 0;
-        if (index_value(vm, &idx, base.as.str.len, e->span, &pos) != 0) {
+        if (index_value(vm, &idx, bp->as.str.len, e->span, &pos) != 0) {
           return EVAL_ABORT;
         }
-        unsigned char b = (unsigned char)base.as.str.data[pos];
+        unsigned char b = (unsigned char)bp->as.str.data[pos];
         *out = int_unsigned_value(VK_U8, (uint64_t)b);
         return EVAL_OK;
       }
       vm_error(vm, "E0200", e->span, "cannot index a value of type %s",
-               vkind_name(base.kind));
+               vkind_name(bp->kind));
       return EVAL_ABORT;
     }
     case LANG_EXPR_FIELD: {
@@ -4282,19 +4372,27 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
       if (rc != EVAL_OK) {
         return rc;
       }
-      if (base.kind != VK_STRUCT) {
+      const Value *bp = &base;
+      if (base.kind == VK_REF) {
+        bp = deref_view_place(&base);
+        if (bp == NULL) {
+          vm_error(vm, "E0305", e->span, "dangling view reference");
+          return EVAL_ABORT;
+        }
+      }
+      if (bp->kind != VK_STRUCT) {
         vm_error(vm, "E0200", e->span,
                  "field access requires a struct, found %s",
-                 vkind_name(base.kind));
+                 vkind_name(bp->kind));
         return EVAL_ABORT;
       }
       size_t idx = 0;
-      if (!find_struct_field(base.as.st.decl, e->as.field.field, &idx)) {
+      if (!find_struct_field(bp->as.st.decl, e->as.field.field, &idx)) {
         vm_error(vm, "E0001", e->span, "unknown field '%s'",
                  e->as.field.field);
         return EVAL_ABORT;
       }
-      if (value_copy(vm, &base.as.st.fields[idx], out) != 0) {
+      if (value_copy(vm, &bp->as.st.fields[idx], out) != 0) {
         return EVAL_ABORT;
       }
       return EVAL_OK;

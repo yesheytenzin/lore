@@ -416,3 +416,21 @@ tests = [
   "tests/conformance/err_recursive_aggregate_generic.lore",
   "tests/unit/test_frontend.c",
 ]
+
+[[feature]]
+id = "borrowed-views"
+status = "accepted"
+spec = "spec/07-memory.md"
+section = "§07.3"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/views.lore",
+  "tests/conformance/err_view_read_mutate.lore",
+  "tests/conformance/err_view_slice_local_escape.lore",
+  "tests/conformance/err_view_temporary.lore",
+  "tests/ownership/err_view_escape.lore",
+  "tests/ownership/err_borrow_mutation.lore",
+  "tests/unit/test_check.c",
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_vm.c",
+]

@@ -1,0 +1,31 @@
+// test: borrowed views over lvalues, fields, arrays and slices execute on VM
+// expect: 12
+// expect: 42
+// expect: 5
+// expect: 5
+// expect: 9
+struct P { x: i32, y: i32 }
+fn bump(v: view mut i32) { *v = *v + 1; }
+fn first(xs: view [i32]) -> i32 { return xs[0]; }
+fn ref_first(xs: view [i32]) -> view i32 { return &xs[0]; }
+fn main() -> i32 {
+  i32 x = 10;
+  view mut i32 m = &mut x;
+  bump(m);
+  bump(m);
+  print_i32(x); print_nl();
+  P p = P(1, 2);
+  view mut i32 px = &mut p.x;
+  *px = 40;
+  view P vp = &p;
+  print_i32((*vp).x + (*vp).y); print_nl();
+  i32[3] arr = [5, 6, 7];
+  view [i32] sl = &arr;
+  print_i32(first(sl)); print_nl();
+  view i32 e = ref_first(sl);
+  print_i32(*e); print_nl();
+  i32[2] arr2 = [8, 9];
+  view [i32] sl2 = &arr2;
+  print_i32(sl2[1]); print_nl();
+  return 0;
+}

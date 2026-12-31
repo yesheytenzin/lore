@@ -2877,7 +2877,11 @@ static void analyze_stmt_into(Analysis *a, State *st, const LangStmt *stm,
             vs->origin_depth = vi.origin_depth;
             vs->creation_off = init->span.offset;
             if (vi.is_view && vi.origin_kind == ORIGIN_LOCAL &&
-                vi.origin_depth > v->scope_depth) {
+                vi.origin_id < 0) {
+              diag_at(a, "E0305", init->span,
+                      "view '%s' borrows a temporary value", v->name);
+            } else if (vi.is_view && vi.origin_kind == ORIGIN_LOCAL &&
+                       vi.origin_depth > v->scope_depth) {
               diag_at(a, "E0305", init->span,
                       "view of local origin escaped into outer view '%s'",
                       v->name);

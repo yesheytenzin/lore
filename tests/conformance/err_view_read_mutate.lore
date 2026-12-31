@@ -1,0 +1,8 @@
+// test: mutation through a read-only view is rejected
+// expect-error: E0302
+fn main() -> i32 {
+  i32 x = 1;
+  view i32 v = &x;
+  *v = 2;
+  return x;
+}
