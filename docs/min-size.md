@@ -55,6 +55,15 @@ parse -> check -> lower -> verify -> optimize (-O/-Oz) -> min_size -> verify
       -> native backend emission
 ```
 
+The optimizer is skipped at `-O0` and runs more aggressively at higher levels
+(see `docs/build.md`). In particular `-O2/-O3` inlining and loop-invariant
+hoisting can append locals, labels and preheader store/load instructions;
+running `min_size` after the optimizer cleans up any newly unreachable code,
+unused labels, strings or locals introduced by those transforms while keeping
+the optimized execution hot path. The optimizer and `min_size` both re-verify
+their input/output and are deterministic, so the combined pipeline is
+deterministic for a fixed source and opt level.
+
 ## Pass pipeline
 
 The pass runs these deterministic stages. The dead-stack/dead-global/string

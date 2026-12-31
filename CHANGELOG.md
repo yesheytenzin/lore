@@ -9,6 +9,12 @@ scaffold version and date.
 
 ### Added
 
+- IR optimizer (`src/ir/optimize.c`): CFG liveness-based dead local-store
+  lowering to `POP`, safe algebraic identity strength cleanup (`x+0`, `x*1`,
+  `x&~0`, ...), label-chain jump threading, constant branch folding/dead-block
+  cleanup, and opt-level-controlled loop-invariant pure-expression hoisting
+  at `-O2/-O3` with preheader temporaries and deterministic stats counters;
+  execution/trap parity covered at `-O0..-O3` and with `--min-size`.
 - Initial compiler scaffold: lexer, parser, diagnostics (human + JSON), module
   loader/linker, and `lang check` with persistent incremental cache.
 - Ownership/origin/linearity checker (`lang own`, E0301–E0306).

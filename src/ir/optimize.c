@@ -1023,6 +1023,26 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
 /* Pass 2: dead pure-instruction elimination                              */
 /* ---------------------------------------------------------------------- */
 
+static int set_nop(LangIrInstr *in) {
+  memset(in, 0, sizeof(*in));
+  in->op = LIR_NOP;
+  in->type = LANG_IR_NO_INDEX;
+  in->a = LANG_IR_NO_INDEX;
+  return 1;
+}
+
+/* Lower an instruction to a stack-balanced POP, preserving source position. */
+static void set_pop(LangIrInstr *in) {
+  uint32_t line = in->line;
+  uint32_t col = in->col;
+  memset(in, 0, sizeof(*in));
+  in->op = LIR_POP;
+  in->type = LANG_IR_NO_INDEX;
+  in->a = LANG_IR_NO_INDEX;
+  in->line = line;
+  in->col = col;
+}
+
 static int is_pure_zero_pop_push(LangIrOp op) {
   return is_literal_push(op) || op == LIR_LOAD_LOCAL ||
          op == LIR_LOAD_GLOBAL;
@@ -1050,16 +1070,11 @@ static int dead_pure_pass(LangIrFunction *fn, int *out_changed) {
     if (fn->instrs[i].op == LIR_NOP) {
       continue;
     }
-    if (is_pure_zero_pop_push(fn->instrs[i].op) &&
+    if ((is_pure_zero_pop_push(fn->instrs[i].op) ||
+         fn->instrs[i].op == LIR_DUP) &&
         fn->instrs[i + 1u].op == LIR_POP) {
-      memset(&fn->instrs[i], 0, sizeof(LangIrInstr));
-      fn->instrs[i].op = LIR_NOP;
-      fn->instrs[i].type = LANG_IR_NO_INDEX;
-      fn->instrs[i].a = LANG_IR_NO_INDEX;
-      memset(&fn->instrs[i + 1u], 0, sizeof(LangIrInstr));
-      fn->instrs[i + 1u].op = LIR_NOP;
-      fn->instrs[i + 1u].type = LANG_IR_NO_INDEX;
-      fn->instrs[i + 1u].a = LANG_IR_NO_INDEX;
+      (void)set_nop(&fn->instrs[i]);
+      (void)set_nop(&fn->instrs[i + 1u]);
       changed = 1;
       i++;
     }
@@ -1073,15 +1088,8 @@ static int dead_pure_pass(LangIrFunction *fn, int *out_changed) {
 /* Pass 3: trivial jump / branch / unreachable cleanup                    */
 /* ---------------------------------------------------------------------- */
 
-static int set_nop(LangIrInstr *in) {
-  memset(in, 0, sizeof(*in));
-  in->op = LIR_NOP;
-  in->type = LANG_IR_NO_INDEX;
-  in->a = LANG_IR_NO_INDEX;
-  return 1;
-}
-
-static int jump_cleanup_pass(LangIrFunction *fn, int *out_changed) {
+static int jump_cleanup_pass(LangIrFunction *fn, int *out_changed,
+                             LangIrOptimizeStats *st) {
   int changed = 0;
   size_t n = fn->n_instrs;
   if (n == 0) {
@@ -1117,6 +1125,9 @@ static int jump_cleanup_pass(LangIrFunction *fn, int *out_changed) {
       b->a = LANG_IR_NO_INDEX;
     }
     changed = 1;
+    if (st != NULL) {
+      st->branch_folds++;
+    }
   }
   compact_nops(fn, &changed);
   n = fn->n_instrs;
@@ -1154,10 +1165,15 @@ static int jump_cleanup_pass(LangIrFunction *fn, int *out_changed) {
       if (pos == LANG_IR_NO_INDEX || pos >= n) {
         break;
       }
-      if (fn->instrs[pos].op != LIR_JMP) {
+      /* Skip label-only aliases before looking for a trampoline JMP. */
+      size_t scan = pos;
+      while (scan < n && fn->instrs[scan].op == LIR_LABEL) {
+        scan++;
+      }
+      if (scan >= n || fn->instrs[scan].op != LIR_JMP) {
         break;
       }
-      uint32_t next = fn->instrs[pos].a;
+      uint32_t next = fn->instrs[scan].a;
       if (next == tgt || next >= fn->n_labels) {
         break;
       }
@@ -1166,6 +1182,9 @@ static int jump_cleanup_pass(LangIrFunction *fn, int *out_changed) {
     if (tgt != in->a) {
       in->a = tgt;
       changed = 1;
+      if (st != NULL) {
+        st->jumps_threaded++;
+      }
     }
     uint32_t pos = label_pos[in->a];
     /* A jump whose target label is among the labels immediately following
@@ -1256,6 +1275,9 @@ static int jump_cleanup_pass(LangIrFunction *fn, int *out_changed) {
         fn->instrs[i].op != LIR_NOP) {
       (void)set_nop(&fn->instrs[i]);
       changed = 1;
+      if (st != NULL) {
+        st->dead_blocks_removed++;
+      }
     }
   }
   free(reach);
@@ -1318,6 +1340,612 @@ static int jump_cleanup_pass(LangIrFunction *fn, int *out_changed) {
   }
   compact_nops(fn, &changed);
   *out_changed = changed;
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* CFG dead local-store cleanup                                           */
+/* ---------------------------------------------------------------------- */
+
+static size_t liveness_succ(const LangIrFunction *fn,
+                            const uint32_t *label_pos, size_t n, size_t idx,
+                            size_t succ[2]) {
+  size_t ns = 0;
+  const LangIrInstr *in = &fn->instrs[idx];
+  int fallthrough = 1;
+  int has_jump = 0;
+  uint32_t target_label = 0;
+  if (in->op == LIR_JMP) {
+    fallthrough = 0;
+    has_jump = 1;
+    target_label = in->a;
+  } else if (in->op == LIR_JZ || in->op == LIR_JNZ) {
+    has_jump = 1;
+    target_label = in->a;
+  } else if (in->op == LIR_RET) {
+    fallthrough = 0;
+  }
+  if (has_jump && target_label < fn->n_labels) {
+    uint32_t tp = label_pos[target_label];
+    if (tp != LANG_IR_NO_INDEX) {
+      succ[ns++] = (size_t)tp;
+    }
+  }
+  if (fallthrough && idx + 1u < n) {
+    succ[ns++] = idx + 1u;
+  }
+  return ns;
+}
+
+static int dead_store_pass(LangIrFunction *fn, int *out_changed,
+                           LangIrOptimizeStats *st) {
+  *out_changed = 0;
+  size_t n = fn->n_instrs;
+  size_t nl = fn->n_locals;
+  if (n == 0 || nl == 0 || nl > 2048u || n > 50000u) {
+    return 0;
+  }
+  size_t words = (nl + 31u) / 32u;
+  size_t nlabs = fn->n_labels == 0 ? 1u : (size_t)fn->n_labels;
+  uint32_t *label_pos = (uint32_t *)malloc(nlabs * sizeof(uint32_t));
+  if (label_pos == NULL) {
+    return -1;
+  }
+  for (size_t l = 0; l < nlabs; l++) {
+    label_pos[l] = LANG_IR_NO_INDEX;
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (fn->instrs[i].op == LIR_LABEL &&
+        fn->instrs[i].a < fn->n_labels) {
+      label_pos[fn->instrs[i].a] = (uint32_t)i;
+    }
+  }
+  if (n > SIZE_MAX / (words * sizeof(uint32_t))) {
+    free(label_pos);
+    return -1;
+  }
+  uint32_t *live = (uint32_t *)calloc(n * words, sizeof(uint32_t));
+  uint32_t *out = (uint32_t *)malloc(words * sizeof(uint32_t));
+  if (live == NULL || out == NULL) {
+    free(live);
+    free(out);
+    free(label_pos);
+    return -1;
+  }
+  int fixpoint = 0;
+  for (size_t iter = 0; iter <= n && !fixpoint; iter++) {
+    fixpoint = 1;
+    for (size_t idx = n; idx-- > 0;) {
+      size_t succ[2];
+      size_t ns = liveness_succ(fn, label_pos, n, idx, succ);
+      memset(out, 0, words * sizeof(uint32_t));
+      for (size_t s = 0; s < ns; s++) {
+        const uint32_t *src = &live[succ[s] * words];
+        for (size_t w = 0; w < words; w++) {
+          out[w] |= src[w];
+        }
+      }
+      const LangIrInstr *in = &fn->instrs[idx];
+      if (in->op == LIR_STORE_LOCAL && in->a < nl) {
+        out[in->a / 32u] &= ~(1u << (in->a % 32u));
+      } else if (in->op == LIR_LOAD_LOCAL && in->a < nl) {
+        out[in->a / 32u] |= (1u << (in->a % 32u));
+      }
+      uint32_t *dst = &live[idx * words];
+      for (size_t w = 0; w < words; w++) {
+        if (dst[w] != out[w]) {
+          dst[w] = out[w];
+          fixpoint = 0;
+        }
+      }
+    }
+  }
+  int changed = 0;
+  for (size_t idx = 0; idx < n; idx++) {
+    LangIrInstr *in = &fn->instrs[idx];
+    if (in->op != LIR_STORE_LOCAL || in->a >= nl) {
+      continue;
+    }
+    size_t succ[2];
+    size_t ns = liveness_succ(fn, label_pos, n, idx, succ);
+    memset(out, 0, words * sizeof(uint32_t));
+    for (size_t s = 0; s < ns; s++) {
+      const uint32_t *src = &live[succ[s] * words];
+      for (size_t w = 0; w < words; w++) {
+        out[w] |= src[w];
+      }
+    }
+    if ((out[in->a / 32u] & (1u << (in->a % 32u))) == 0) {
+      set_pop(in);
+      changed = 1;
+      if (st != NULL) {
+        st->dead_local_stores++;
+      }
+    }
+  }
+  free(live);
+  free(out);
+  free(label_pos);
+  *out_changed = changed;
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Safe algebraic identity strength cleanup                               */
+/* ---------------------------------------------------------------------- */
+
+static int push_is_int_zero(const LangIrInstr *p) {
+  if (p->op == LIR_PUSH_I32 || p->op == LIR_PUSH_I64) {
+    return p->i64 == 0;
+  }
+  if (p->op == LIR_PUSH_U32 || p->op == LIR_PUSH_U64) {
+    return p->u64 == 0;
+  }
+  return 0;
+}
+
+static int push_is_int_one(const LangIrInstr *p) {
+  if (p->op == LIR_PUSH_I32 || p->op == LIR_PUSH_I64) {
+    return p->i64 == 1;
+  }
+  if (p->op == LIR_PUSH_U32 || p->op == LIR_PUSH_U64) {
+    return p->u64 == 1;
+  }
+  return 0;
+}
+
+static int push_is_int_allones(const LangIrInstr *p, uint32_t t) {
+  switch (t) {
+    case LIR_T_I32:
+      return p->op == LIR_PUSH_I32 &&
+             (uint32_t)(uint64_t)p->i64 == UINT32_MAX;
+    case LIR_T_U32:
+      return p->op == LIR_PUSH_U32 && (uint32_t)p->u64 == UINT32_MAX;
+    case LIR_T_I64:
+      return p->op == LIR_PUSH_I64 && p->i64 == -1;
+    case LIR_T_U64:
+      return p->op == LIR_PUSH_U64 && p->u64 == UINT64_MAX;
+    default:
+      return 0;
+  }
+}
+
+static int strength_pass(LangIrFunction *fn, int *out_changed,
+                         LangIrOptimizeStats *st) {
+  int changed = 0;
+  size_t n = fn->n_instrs;
+  for (size_t i = 1; i < n; i++) {
+    LangIrInstr *op = &fn->instrs[i];
+    LangIrInstr *rhs = &fn->instrs[i - 1u];
+    if (op->op == LIR_NOP || rhs->op == LIR_NOP) {
+      continue;
+    }
+    uint32_t t = op->type;
+    if (!is_integer_type(t) || rhs->type != t) {
+      continue;
+    }
+    int identity = 0;
+    switch (op->op) {
+      case LIR_ADD:
+      case LIR_SUB:
+      case LIR_BITOR:
+      case LIR_BITXOR:
+      case LIR_SHL:
+      case LIR_SHR:
+        identity = push_is_int_zero(rhs);
+        break;
+      case LIR_MUL:
+      case LIR_DIV:
+        identity = push_is_int_one(rhs);
+        break;
+      case LIR_BITAND:
+        identity = push_is_int_allones(rhs, t);
+        break;
+      default:
+        break;
+    }
+    if (!identity) {
+      continue;
+    }
+    (void)set_nop(rhs);
+    (void)set_nop(op);
+    changed = 1;
+    if (st != NULL) {
+      st->algebraic_simplifications++;
+    }
+    i++;
+  }
+  if (changed) {
+    compact_nops(fn, &changed);
+  }
+  *out_changed = changed;
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Safe loop-invariant pure-expression hoisting (-O2/-O3)                 */
+/* ---------------------------------------------------------------------- */
+
+#define HOIST_STACK_MAX 512
+
+typedef struct HoistNode {
+  int valid;
+  size_t start;
+  size_t end;
+  int invariant;
+  uint32_t type;
+} HoistNode;
+
+typedef struct HoistStack {
+  HoistNode nodes[HOIST_STACK_MAX];
+  size_t depth;
+} HoistStack;
+
+static HoistNode hoist_invalid_node(void) {
+  HoistNode n;
+  memset(&n, 0, sizeof(n));
+  return n;
+}
+
+static HoistNode hoist_pop(HoistStack *s) {
+  if (s->depth == 0) {
+    return hoist_invalid_node();
+  }
+  s->depth--;
+  return s->nodes[s->depth];
+}
+
+static void hoist_push(HoistStack *s, HoistNode n) {
+  if (s->depth >= HOIST_STACK_MAX) {
+    s->depth = 0;
+    return;
+  }
+  s->nodes[s->depth++] = n;
+}
+
+static int is_nontrap_compare_type(uint32_t t) {
+  return t == LIR_T_BOOL || is_integer_type(t) || t == LIR_T_F64 ||
+         t == LIR_T_STR;
+}
+
+static int is_nontrap_pure_binop(LangIrOp op, uint32_t t) {
+  switch (op) {
+    case LIR_BITAND:
+    case LIR_BITOR:
+    case LIR_BITXOR:
+      return is_integer_type(t);
+    case LIR_EQ:
+    case LIR_NE:
+    case LIR_LT:
+    case LIR_LE:
+    case LIR_GT:
+    case LIR_GE:
+      return is_nontrap_compare_type(t);
+    default:
+      return 0;
+  }
+}
+
+/* Scan region (header_pos, region_end] for the earliest contiguous
+ * self-contained pure non-trapping loop-invariant expression of >= 2
+ * instructions. Returns 1 and fills out params when found. */
+static int hoist_find_candidate(const LangIrFunction *fn,
+                                const unsigned char *written, size_t header_pos,
+                                size_t region_end, size_t *out_start,
+                                size_t *out_end, uint32_t *out_type) {
+  HoistStack st;
+  memset(&st, 0, sizeof(st));
+  for (size_t i = header_pos + 1u; i <= region_end && i < fn->n_instrs;
+       i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if (in->op == LIR_NOP) {
+      continue;
+    }
+    if (in->op == LIR_LABEL) {
+      st.depth = 0;
+      continue;
+    }
+    if (is_literal_push(in->op)) {
+      HoistNode node;
+      memset(&node, 0, sizeof(node));
+      node.valid = 1;
+      node.start = i;
+      node.end = i;
+      node.invariant = 1;
+      node.type = in->type;
+      hoist_push(&st, node);
+      continue;
+    }
+    if (in->op == LIR_LOAD_LOCAL) {
+      HoistNode node;
+      memset(&node, 0, sizeof(node));
+      if (in->a < fn->n_locals) {
+        node.valid = 1;
+        node.start = i;
+        node.end = i;
+        node.invariant = written[in->a] == 0;
+        node.type = in->type;
+      }
+      hoist_push(&st, node);
+      continue;
+    }
+    if (in->op == LIR_NOT || in->op == LIR_BITNOT) {
+      HoistNode child = hoist_pop(&st);
+      HoistNode node;
+      memset(&node, 0, sizeof(node));
+      int ok = child.valid && child.end + 1u == i && child.invariant;
+      if (in->op == LIR_BITNOT && !is_integer_type(in->type)) {
+        ok = 0;
+      }
+      if (in->op == LIR_NOT && in->type != LIR_T_BOOL) {
+        ok = 0;
+      }
+      if (ok) {
+        node.valid = 1;
+        node.start = child.start;
+        node.end = i;
+        node.invariant = 1;
+        node.type = in->type;
+        if (node.end > node.start && node.start > header_pos &&
+            node.type != LANG_IR_NO_INDEX && node.type != LIR_T_VOID) {
+          *out_start = node.start;
+          *out_end = node.end;
+          *out_type = node.type;
+          return 1;
+        }
+      }
+      hoist_push(&st, node);
+      continue;
+    }
+    if (is_nontrap_pure_binop(in->op, in->type)) {
+      HoistNode right = hoist_pop(&st);
+      HoistNode left = hoist_pop(&st);
+      HoistNode node;
+      memset(&node, 0, sizeof(node));
+      int ok = left.valid && right.valid && left.invariant &&
+               right.invariant && left.end + 1u == right.start &&
+               right.end + 1u == i && left.type == right.type &&
+               left.type != LANG_IR_NO_INDEX && left.type != LIR_T_VOID;
+      if (ok) {
+        int is_cmp = in->op == LIR_EQ || in->op == LIR_NE ||
+                     in->op == LIR_LT || in->op == LIR_LE ||
+                     in->op == LIR_GT || in->op == LIR_GE;
+        node.valid = 1;
+        node.start = left.start;
+        node.end = i;
+        node.invariant = 1;
+        node.type = is_cmp ? LIR_T_BOOL : in->type;
+        if (node.end > node.start && node.start > header_pos &&
+            node.type != LANG_IR_NO_INDEX && node.type != LIR_T_VOID) {
+          *out_start = node.start;
+          *out_end = node.end;
+          *out_type = node.type;
+          return 1;
+        }
+      }
+      hoist_push(&st, node);
+      continue;
+    }
+    if (in->op == LIR_DUP) {
+      uint32_t ty = LANG_IR_NO_INDEX;
+      if (st.depth > 0) {
+        ty = st.nodes[st.depth - 1u].type;
+        st.nodes[st.depth - 1u].valid = 0;
+        st.nodes[st.depth - 1u].invariant = 0;
+      }
+      HoistNode node;
+      memset(&node, 0, sizeof(node));
+      node.type = ty;
+      hoist_push(&st, node);
+      continue;
+    }
+    /* Any other instruction may consume/produce an unknown stack shape or
+     * have side effects; break the expression chain conservatively. */
+    st.depth = 0;
+  }
+  return 0;
+}
+
+/* Apply one hoist: insert a fresh preheader label, copied expression and
+ * temporary store before the loop header, replace the body slice with a load
+ * of the temporary, and retarget external jumps to the header at the new
+ * preheader label (backedges keep targeting the header itself). */
+static int hoist_apply(LangIrFunction *fn, size_t header_pos,
+                       uint32_t header_label, size_t slice_start,
+                       size_t slice_end, uint32_t type) {
+  size_t n = fn->n_instrs;
+  if (fn->n_labels == UINT32_MAX || n > SIZE_MAX - 3u) {
+    return -1;
+  }
+  uint32_t new_label = fn->n_labels;
+  size_t temp_idx = fn->n_locals;
+  size_t new_n = n + 3u;
+  LangIrInstr *ni = (LangIrInstr *)malloc(new_n * sizeof(LangIrInstr));
+  if (ni == NULL) {
+    return -1;
+  }
+  size_t out = 0;
+  for (size_t i = 0; i < header_pos; i++) {
+    LangIrInstr copy = fn->instrs[i];
+    if ((copy.op == LIR_JMP || copy.op == LIR_JZ || copy.op == LIR_JNZ) &&
+        copy.a == header_label) {
+      copy.a = new_label;
+    }
+    ni[out++] = copy;
+  }
+  LangIrInstr label;
+  memset(&label, 0, sizeof(label));
+  label.op = LIR_LABEL;
+  label.type = LANG_IR_NO_INDEX;
+  label.a = new_label;
+  label.line = fn->instrs[header_pos].line;
+  label.col = fn->instrs[header_pos].col;
+  ni[out++] = label;
+  for (size_t i = slice_start; i <= slice_end; i++) {
+    ni[out++] = fn->instrs[i];
+  }
+  LangIrInstr store;
+  memset(&store, 0, sizeof(store));
+  store.op = LIR_STORE_LOCAL;
+  store.type = type;
+  store.a = (uint32_t)temp_idx;
+  store.line = fn->instrs[slice_end].line;
+  store.col = fn->instrs[slice_end].col;
+  ni[out++] = store;
+  for (size_t i = header_pos; i < slice_start; i++) {
+    ni[out++] = fn->instrs[i];
+  }
+  LangIrInstr load;
+  memset(&load, 0, sizeof(load));
+  load.op = LIR_LOAD_LOCAL;
+  load.type = type;
+  load.a = (uint32_t)temp_idx;
+  load.line = fn->instrs[slice_start].line;
+  load.col = fn->instrs[slice_start].col;
+  ni[out++] = load;
+  for (size_t i = slice_end + 1u; i < n; i++) {
+    ni[out++] = fn->instrs[i];
+  }
+  if (out != new_n) {
+    free(ni);
+    return -1;
+  }
+  char *name = (char *)malloc(32u);
+  if (name == NULL) {
+    free(ni);
+    return -1;
+  }
+  (void)snprintf(name, 32u, "$licm%zu", temp_idx);
+  LangIrLocal *nloc = (LangIrLocal *)realloc(
+      fn->locals, (fn->n_locals + 1u) * sizeof(LangIrLocal));
+  if (nloc == NULL) {
+    free(name);
+    free(ni);
+    return -1;
+  }
+  nloc[fn->n_locals].name = name;
+  nloc[fn->n_locals].type = type;
+  fn->locals = nloc;
+  fn->n_locals++;
+  free(fn->instrs);
+  fn->instrs = ni;
+  fn->n_instrs = new_n;
+  fn->n_labels++;
+  return 0;
+}
+
+/* Returns 1 when a hoist was applied, 0 when none found, -1 on allocation
+ * failure. */
+static int loop_hoist_once(LangIrFunction *fn, LangIrOptimizeStats *st) {
+  size_t n = fn->n_instrs;
+  size_t nl = fn->n_locals;
+  if (n == 0 || fn->n_labels == 0 || nl > 4096u) {
+    return 0;
+  }
+  size_t nlabs = (size_t)fn->n_labels;
+  uint32_t *label_pos = (uint32_t *)malloc(nlabs * sizeof(uint32_t));
+  unsigned char *written = (unsigned char *)calloc(nl == 0 ? 1u : nl, 1u);
+  if (label_pos == NULL || written == NULL) {
+    free(label_pos);
+    free(written);
+    return -1;
+  }
+  for (size_t l = 0; l < nlabs; l++) {
+    label_pos[l] = LANG_IR_NO_INDEX;
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (fn->instrs[i].op == LIR_LABEL &&
+        fn->instrs[i].a < fn->n_labels) {
+      label_pos[fn->instrs[i].a] = (uint32_t)i;
+    }
+  }
+  int result = 0;
+  for (uint32_t l = 0; l < fn->n_labels && result == 0; l++) {
+    uint32_t h = label_pos[l];
+    if (h == LANG_IR_NO_INDEX || h >= n) {
+      continue;
+    }
+    int has_backedge = 0;
+    size_t region_end = 0;
+    for (size_t p = (size_t)h + 1u; p < n; p++) {
+      LangIrOp op = fn->instrs[p].op;
+      if ((op == LIR_JMP || op == LIR_JZ || op == LIR_JNZ) &&
+          fn->instrs[p].a == l) {
+        has_backedge = 1;
+        if (p > region_end) {
+          region_end = p;
+        }
+      }
+    }
+    if (!has_backedge) {
+      continue;
+    }
+    int external_entry = 0;
+    for (size_t p = 0; p < n && !external_entry; p++) {
+      LangIrOp op = fn->instrs[p].op;
+      if (op != LIR_JMP && op != LIR_JZ && op != LIR_JNZ) {
+        continue;
+      }
+      uint32_t tgt = fn->instrs[p].a;
+      if (tgt >= fn->n_labels) {
+        continue;
+      }
+      uint32_t tp = label_pos[tgt];
+      if (tp == LANG_IR_NO_INDEX) {
+        continue;
+      }
+      if (tp > h && tp <= region_end && (p < h || p > region_end)) {
+        external_entry = 1;
+      }
+    }
+    if (external_entry) {
+      continue;
+    }
+    memset(written, 0, nl == 0 ? 1u : nl);
+    for (size_t p = h; p <= region_end; p++) {
+      const LangIrInstr *in = &fn->instrs[p];
+      if (in->op == LIR_STORE_LOCAL && in->a < fn->n_locals) {
+        written[in->a] = 1;
+      }
+    }
+    size_t cs = 0;
+    size_t ce = 0;
+    uint32_t ctype = LANG_IR_NO_INDEX;
+    if (hoist_find_candidate(fn, written, (size_t)h, region_end, &cs, &ce,
+                             &ctype)) {
+      int rc = hoist_apply(fn, (size_t)h, l, cs, ce, ctype);
+      if (rc != 0) {
+        free(label_pos);
+        free(written);
+        return -1;
+      }
+      if (st != NULL) {
+        st->loop_invariant_hoisted++;
+      }
+      result = 1;
+    }
+  }
+  free(label_pos);
+  free(written);
+  return result;
+}
+
+static int loop_hoist_pass(LangIrModule *mod, LangIrOptimizeStats *st) {
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    LangIrFunction *fn = &mod->funcs[fi];
+    if (fn->is_extern) {
+      continue;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+      int rc = loop_hoist_once(fn, st);
+      if (rc < 0) {
+        return -1;
+      }
+      if (rc == 0) {
+        break;
+      }
+    }
+  }
   return 0;
 }
 
@@ -1719,7 +2347,37 @@ static int run_cleanup_rounds(LangIrModule *mod, LangIrIssueList *issues,
         return 1;
       }
       changed = 0;
-      rc = jump_cleanup_pass(fn, &changed);
+      rc = dead_store_pass(fn, &changed, local);
+      if (rc != 0) {
+        (void)lang_ir_issue_add(issues, "E0000",
+                                fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                                "out of memory in optimizer dead store pass");
+        return 1;
+      }
+      if (verify_pass_boundary(mod, issues) != 0) {
+        return 1;
+      }
+      round_change |= changed;
+      if (verify_pass_boundary(mod, issues) != 0) {
+        return 1;
+      }
+      changed = 0;
+      rc = strength_pass(fn, &changed, local);
+      if (rc != 0) {
+        (void)lang_ir_issue_add(issues, "E0000",
+                                fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                                "out of memory in optimizer strength pass");
+        return 1;
+      }
+      if (verify_pass_boundary(mod, issues) != 0) {
+        return 1;
+      }
+      round_change |= changed;
+      if (verify_pass_boundary(mod, issues) != 0) {
+        return 1;
+      }
+      changed = 0;
+      rc = jump_cleanup_pass(fn, &changed, local);
       if (rc != 0) {
         (void)lang_ir_issue_add(issues, "E0000",
                                 fn->name != NULL ? fn->name : "?", SIZE_MAX,
@@ -1793,6 +2451,23 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
       return 1;
     }
     if (local.inline_sites != sites_before) {
+      if (run_cleanup_rounds(mod, issues, &local, 4) != 0) {
+        return 1;
+      }
+    }
+    if (verify_pass_boundary(mod, issues) != 0) {
+      return 1;
+    }
+    size_t hoist_before = local.loop_invariant_hoisted;
+    if (loop_hoist_pass(mod, &local) != 0) {
+      (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                              "out of memory in optimizer loop hoisting");
+      return 1;
+    }
+    if (verify_pass_boundary(mod, issues) != 0) {
+      return 1;
+    }
+    if (local.loop_invariant_hoisted != hoist_before) {
       if (run_cleanup_rounds(mod, issues, &local, 4) != 0) {
         return 1;
       }

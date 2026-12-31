@@ -190,22 +190,59 @@ pointers, timestamps, or absolute paths.
 
 ## Optimizer and verifier
 
-`src/ir/optimize.c` runs only for `opt_level >= 1`: constant folding and
-propagation, basic-block local copy propagation, redundant/dead local-store
-cleanup, dead-code elimination, jump cleanup, and unchecked fast paths where
-proven. `-O0` is a strict no-op. Every optimized module is re-verified.
+`src/ir/optimize.c` runs only for `opt_level >= 1`. `-O0` is a strict
+no-op. Every pass is bracketed by the verifier, which fails closed with
+`E0000` if any rewrite would produce invalid IR. At `-O1` the per-function
+cleanup fixpoint runs:
 
-At `-O2`/`-O3` a deterministic small-function inlining pass runs between
-cleanup fixpoints. It only inlines non-extern callees and preserves argument
-evaluation order, source line metadata and all tracing/trapping instruction
-order; callee `ret` points become jumps to a fresh continuation label and
-callee locals/labels are remapped into freshly appended slots. Budgets are
-fixed (`LANG_IR_INLINE_MAX_CALLEE_INSTRS=24`, `LANG_IR_INLINE_MAX_SITES=64`,
-`LANG_IR_INLINE_MAX_ADDED=512`, `LANG_IR_INLINE_MAX_DEPTH=2` in
-`src/ir/optimize.h`); call-graph cycles are rejected by a cycle guard.
+- constant folding and basic-block local constant/copy propagation
+  (`LOAD_LOCAL` rewritten to literal pushes or the copied source local);
+- redundant local-store lowering (storing a local's current constant/alias
+  back is a `POP`) plus CFG liveness-based dead local-store cleanup: a
+  `STORE_LOCAL` with no path to a subsequent `LOAD_LOCAL` before an overwrite
+  is lowered to a stack-balanced `POP`, preserving RHS evaluation, traps and
+  side effects;
+- safe algebraic identity strength cleanup (`x + 0`, `x - 0`, `x * 1`,
+  `x / 1`, `x ^ 0`, `x | 0`, `x & ~0`, shift-by-zero on integer types only);
+  operations that can trap on overflow/divide/range (including float
+  identities that change signed-zero/NaN behaviour) are not rewritten;
+- dead pure-instruction elimination (`PUSH`/`LOAD_LOCAL`/`LOAD_GLOBAL`/`DUP`
+  immediately discarded by `POP`);
+- constant conditional-branch folding, jump threading through label-only
+  trampoline blocks, fallthrough-jump removal, and CFG unreachable-block
+  cleanup with dense label compaction.
+
+At `-O2`/`-O3` two additional deterministic passes run between cleanup
+fixpoints:
+
+- **Small-function inlining**, only for non-extern callees. Argument
+  evaluation order, source line metadata and all tracing/trapping instruction
+  order are preserved; callee `ret` points become jumps to a fresh
+  continuation label and callee locals/labels are remapped into freshly
+  appended slots. Budgets are fixed
+  (`LANG_IR_INLINE_MAX_CALLEE_INSTRS=24`, `LANG_IR_INLINE_MAX_SITES=64`,
+  `LANG_IR_INLINE_MAX_ADDED=512`, `LANG_IR_INLINE_MAX_DEPTH=2` in
+  `src/ir/optimize.h`); call-graph cycles are rejected by a cycle guard.
+- **Loop-invariant pure-expression hoisting** for natural single-header loop
+  regions (validated so no external edge enters the loop interior). Only a
+  contiguous, self-contained expression made of literal pushes, loads of
+  locals not written anywhere in the loop region, and provably non-trapping
+  operations (bitwise ops, `not`, integer/bool/float/string comparisons) is
+  hoisted. The copied expression and a fresh `$licm<N>` temporary store are
+  placed at a new preheader label before the loop header; external entries
+  are retargeted to the preheader while backedge jumps keep targeting the
+  header, and the original body slice becomes a load of the temporary.
+  Overflowing arithmetic, division/remainder, checked casts, memory writes
+  and calls are never hoisted, so zero-trip loops cannot gain traps. Hoisting
+  adds a store+load pair and a temporary local while removing dynamic work
+  from the loop; static instruction count can grow by two per hoist.
+
 `lang_ir_optimize_module_stats()` publishes deterministic counters for
-folded constants, copy propagations, store cleanup, inlined sites/added
-instructions and recursive/budget/depth rejections.
+folded constants, copy propagations, redundant/dead local stores, constant
+branch folds, jump threading, unreachable instructions removed, algebraic
+simplifications, loop-invariant hoists, and inlined sites/added instructions
+plus recursive/budget/depth rejections. Stats are zeroed on entry and only
+published on success.
 
 `src/ir/verify.c` fails closed with `E0000` issues: structural checks over
 types, strings, globals, functions, parameters/locals, labels, jump targets,

@@ -3,6 +3,7 @@
 #include "../../src/backend/direct_x64.h"
 #include "../../src/frontend/frontend.h"
 #include "../../src/ir/ir.h"
+#include "../../src/ir/min_size.h"
 #include "../../src/ir/optimize.h"
 #include "../../src/ir/verify.h"
 
@@ -1006,6 +1007,315 @@ static void test_optimizer_inlining_execution_parity(void) {
 #endif
 }
 
+static void test_optimizer_cfg_and_strength_stats(void) {
+  const char *src =
+      "fn side(v: i32) -> i32 {\n"
+      "  print_i32(v);\n"
+      "  print_nl();\n"
+      "  return v;\n"
+      "}\n"
+      "fn f(n: i32) -> i32 {\n"
+      "  i32 a = n;\n"
+      "  a = n + 1;\n"
+      "  a = n + 2;\n"
+      "  i32 t = side(7);\n"
+      "  t = side(8);\n"
+      "  t = 9;\n"
+      "  i32 s = n + 0;\n"
+      "  i32 u = s * 1;\n"
+      "  i32 v = (u ^ 0) + (u & -1);\n"
+      "  if true {\n"
+      "    print_i32(v);\n"
+      "    print_nl();\n"
+      "  } else {\n"
+      "    print_i32(999);\n"
+      "    print_nl();\n"
+      "  }\n"
+      "  return a + t + v;\n"
+      "}\n"
+      "fn main() -> i32 { return f(3); }\n";
+  LangIrIssueList issues;
+  LangIrModule *a = NULL;
+  LangIrModule *b = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &a, &issues) == 0 && a != NULL,
+        "CFG/strength fixture a lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &b, &issues) == 0 && b != NULL,
+        "CFG/strength fixture b lowers");
+  lang_ir_issues_free(&issues);
+  if (a == NULL || b == NULL) {
+    lang_ir_module_free(a);
+    lang_ir_module_free(b);
+    return;
+  }
+  LangIrOptimizeStats st1;
+  LangIrOptimizeStats st2;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(a, 1, &issues, &st1) == 0 &&
+            issues.count == 0,
+        "CFG/strength fixture optimizes at -O1");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(b, 1, &issues, &st2) == 0 &&
+            issues.count == 0,
+        "CFG/strength fixture optimizes deterministically at -O1");
+  lang_ir_issues_free(&issues);
+  check(st1.dead_local_stores >= 2,
+        "CFG liveness lowers overwritten/dead local stores to POP");
+  check(st1.algebraic_simplifications >= 3,
+        "safe identity operations are simplified");
+  check(st1.branch_folds >= 1,
+        "constant conditional branches are folded");
+  check(st1.branch_folds == st2.branch_folds &&
+            st1.jumps_threaded == st2.jumps_threaded &&
+            st1.dead_blocks_removed == st2.dead_blocks_removed &&
+            st1.dead_local_stores == st2.dead_local_stores &&
+            st1.algebraic_simplifications == st2.algebraic_simplifications,
+        "new optimizer stats counters are deterministic");
+  check(st1.loop_invariant_hoisted == 0,
+        "-O1 does not run loop-invariant hoisting");
+  size_t alen = 0;
+  size_t blen = 0;
+  char *air = emit_ir_to_string(a, &alen);
+  char *bir = emit_ir_to_string(b, &blen);
+  check(air != NULL && bir != NULL && alen == blen &&
+            memcmp(air, bir, blen) == 0,
+        "CFG/strength optimized IR is deterministic");
+  if (air != NULL) {
+    check(strstr(air, "999") == NULL,
+          "folded false branch body is dead-code eliminated");
+  }
+  free(air);
+  free(bir);
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(a, &issues) == 0 && issues.count == 0,
+        "CFG/strength optimized IR verifies");
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(a);
+  lang_ir_module_free(b);
+}
+
+static void test_optimizer_loop_hoist_stats(void) {
+  const char *src =
+      "fn calc(n: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 s = 0;\n"
+      "  while i < 10 {\n"
+      "    s = s + ((n & 255) + i);\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 { return calc(7); }\n";
+  LangIrIssueList issues;
+  LangIrModule *o1 = NULL;
+  LangIrModule *o2 = NULL;
+  LangIrModule *o2b = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o1, &issues) == 0 && o1 != NULL,
+        "loop-hoist O1 fixture lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o2, &issues) == 0 && o2 != NULL,
+        "loop-hoist O2 fixture lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o2b, &issues) == 0 && o2b != NULL,
+        "loop-hoist O2 determinism fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (o1 == NULL || o2 == NULL || o2b == NULL) {
+    lang_ir_module_free(o1);
+    lang_ir_module_free(o2);
+    lang_ir_module_free(o2b);
+    return;
+  }
+  LangIrOptimizeStats st1;
+  LangIrOptimizeStats st2;
+  LangIrOptimizeStats st2b;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o1, 1, &issues, &st1) == 0 &&
+            issues.count == 0,
+        "loop-hoist fixture optimizes at -O1");
+  lang_ir_issues_free(&issues);
+  check(st1.loop_invariant_hoisted == 0,
+        "-O1 leaves loop-invariant expressions in place");
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o2, 2, &issues, &st2) == 0 &&
+            issues.count == 0,
+        "loop-hoist fixture optimizes at -O2");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o2b, 2, &issues, &st2b) == 0 &&
+            issues.count == 0,
+        "loop-hoist determinism fixture optimizes at -O2");
+  lang_ir_issues_free(&issues);
+  check(st2.loop_invariant_hoisted >= 1,
+        "-O2 hoists a pure non-trapping loop-invariant expression");
+  check(st2.loop_invariant_hoisted == st2b.loop_invariant_hoisted &&
+            st2.instrs_after == st2b.instrs_after,
+        "loop hoisting stats are deterministic");
+  int found_temp = 0;
+  for (size_t f = 0; f < o2->n_funcs; f++) {
+    for (size_t l = 0; l < o2->funcs[f].n_locals; l++) {
+      if (o2->funcs[f].locals[l].name != NULL &&
+          strstr(o2->funcs[f].locals[l].name, "$licm") != NULL) {
+        found_temp++;
+      }
+    }
+  }
+  check(found_temp >= 1, "loop hoisting materializes a preheader temporary");
+  size_t l2 = 0;
+  size_t l2b = 0;
+  char *t2 = emit_ir_to_string(o2, &l2);
+  char *t2b = emit_ir_to_string(o2b, &l2b);
+  check(t2 != NULL && t2b != NULL && l2 == l2b &&
+            memcmp(t2, t2b, l2b) == 0,
+        "loop-hoisted IR is deterministic across runs");
+  free(t2);
+  free(t2b);
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(o2, &issues) == 0 && issues.count == 0,
+        "loop-hoisted IR verifies");
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(o1);
+  lang_ir_module_free(o2);
+  lang_ir_module_free(o2b);
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+static void check_optimizer_execution_parity(const char *src,
+                                             int expect_exit,
+                                             const char *expect_prefix) {
+  char *ref_text = NULL;
+  size_t ref_len = 0;
+  int ref_exit = -1;
+  int have_ref = 0;
+  for (int opt = 0; opt <= 3; opt++) {
+    for (int minsize = 0; minsize <= 1; minsize++) {
+      LangIrIssueList issues;
+      LangIrModule *irm = NULL;
+      lang_ir_issues_init(&issues);
+      if (parse_check_lower(src, &irm, &issues) != 0 || irm == NULL) {
+        check(0, "parity fixture lowers");
+        lang_ir_issues_free(&issues);
+        continue;
+      }
+      lang_ir_issues_free(&issues);
+      if (opt >= 1) {
+        LangIrOptimizeStats st;
+        lang_ir_issues_init(&issues);
+        int rc = lang_ir_optimize_module_stats(irm, opt, &issues, &st);
+        check(rc == 0 && issues.count == 0,
+              "parity fixture optimizes without verifier issues");
+        lang_ir_issues_free(&issues);
+      }
+      if (minsize) {
+        lang_ir_issues_init(&issues);
+        int rc = lang_ir_min_size_module(irm, NULL, &issues);
+        check(rc == 0 && issues.count == 0,
+              "parity fixture min-size pass succeeds");
+        lang_ir_issues_free(&issues);
+      }
+      lang_ir_issues_init(&issues);
+      check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+            "parity fixture optimized IR verifies");
+      lang_ir_issues_free(&issues);
+      char *text = NULL;
+      size_t len = 0;
+      int exit_code = -1;
+      int rc = emit_and_run_module(irm, &text, &len, &exit_code);
+      check(rc == 0, "parity executable emits and runs");
+      if (rc == 0) {
+        if (!have_ref) {
+          ref_text = text;
+          ref_len = len;
+          ref_exit = exit_code;
+          have_ref = 1;
+          text = NULL;
+        } else {
+          check(exit_code == ref_exit && len == ref_len &&
+                    memcmp(text, ref_text, len) == 0,
+                "optimization levels and min-size preserve output/trap");
+        }
+        check(exit_code == expect_exit,
+              "parity exit status matches expected");
+        if (expect_prefix != NULL) {
+          check(len >= strlen(expect_prefix) &&
+                    memcmp(text != NULL ? text : ref_text, expect_prefix,
+                           strlen(expect_prefix)) == 0,
+                "parity output matches expected prefix");
+        }
+      }
+      free(text);
+      lang_ir_module_free(irm);
+    }
+  }
+  free(ref_text);
+}
+
+static void test_optimizer_all_levels_execution_parity(void) {
+  const char *ok_src =
+      "fn side(v: i32) -> i32 {\n"
+      "  print_i32(v);\n"
+      "  print_nl();\n"
+      "  return v;\n"
+      "}\n"
+      "fn calc(n: i32, lim: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 s = 0;\n"
+      "  i32 dead = side(5);\n"
+      "  dead = side(6);\n"
+      "  dead = 7;\n"
+      "  i32 k = (n * 1) + 0;\n"
+      "  i32 m = (n & 255) | 0;\n"
+      "  while i < lim {\n"
+      "    s = s + ((n & 255) + i);\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s + k + m + dead;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(calc(7, 5));\n"
+      "  print_nl();\n"
+      "  print_i32(calc(300, 3));\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(ok_src, 0,
+                                   "5\n6\n66\n5\n6\n486\n");
+
+  const char *trap_src =
+      "fn main() -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 n = -1;\n"
+      "  i32 s = 0;\n"
+      "  while i < 0 {\n"
+      "    s = s + ((n & 255) + (100 / i));\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  print_i32(s);\n"
+      "  print_nl();\n"
+      "  i32 j = 0;\n"
+      "  while j < 3 {\n"
+      "    s = s + (n & 255);\n"
+      "    j = j + 1;\n"
+      "  }\n"
+      "  print_i32(s);\n"
+      "  print_nl();\n"
+      "  print_i32(10 / (j - 3));\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(trap_src, 101, "0\n765\n");
+}
+#else
+static void test_optimizer_all_levels_execution_parity(void) {
+  check(1, "optimizer all-level execution parity skipped on non-x86-64 host");
+}
+#endif
+
 static void test_try_coalesce_drop_lower(void) {
   const char *src =
       "enum A { Bad }\n"
@@ -1187,6 +1497,9 @@ int main(void) {
   test_optimizer_inlining_stats();
   test_optimizer_inlining_depth_guard();
   test_optimizer_inlining_execution_parity();
+  test_optimizer_cfg_and_strength_stats();
+  test_optimizer_loop_hoist_stats();
+  test_optimizer_all_levels_execution_parity();
   test_lower_test_module();
   printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

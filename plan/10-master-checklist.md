@@ -74,7 +74,7 @@ implemented. Updated 2026-12-29 during the parallel implementation batch.
 - [ ] 57. Multi-module parallel emit; incremental build of one module + link
 - [x] 58. Test-selection reachability graph; `lang test` skip-unchanged (per-program module/import reachability closure hashed into per-test source/import receipts under `--cache-dir`/`$LANG_TEST_CACHE`; `--list`, `--changed`, `--all`, engine separation; 100M-scale timing remains tracked by #64)
 - [ ] 59. Store scale: 100M size/RSS, crash/torn-write, cache budgets, concurrent readers
-- [ ] 60. Optimizer: inlining, SSA/loop opts, copy/scalar replacement
+- [~] 60. Optimizer: inlining, SSA/loop opts, copy/scalar replacement (implemented: deterministic small-function inlining at -O2/-O3, constant folding/local copy propagation, CFG liveness dead-local-store and redundant-store cleanup, constant branch folding/jump threading/dead-block cleanup, safe algebraic identity cleanup, and safe non-trapping loop-invariant expression hoisting at -O2/-O3 with preheader temporaries; deterministic stats counters and -O0..-O3/min-size parity+trap tests; remaining: SSA form, scalar replacement, broader loop strength reduction/induction analysis, proof-backed overflow/check elision)
 - [ ] 61. Proof-backed bounds/overflow check elision
 - [ ] 62. Static devirtualization; PGO-driven optimization
 - [ ] 63. Layout engine: niche enums, field reorder, SoA, small strings, compact layout

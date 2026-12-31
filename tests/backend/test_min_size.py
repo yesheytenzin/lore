@@ -254,6 +254,85 @@ def main() -> int:
                       p1.stdout == p2.stdout,
                       f"fib mismatch: {p1!r} vs {p2!r}")
 
+        # Optimizer (-O0..-O3) + min-size execution parity on a fixture with
+        # dead stores, identities, constant branches and a loop-invariant
+        # pure expression; also keep a trapping loop to check trap semantics.
+        opt_src = tmp / "opt_loop.lore"
+        opt_src.write_text(
+            "fn side(v: i32) -> i32 {\n"
+            "  print_i32(v); print_nl(); return v;\n"
+            "}\n"
+            "fn calc(n: i32, lim: i32) -> i32 {\n"
+            "  i32 i = 0; i32 s = 0;\n"
+            "  i32 dead = side(5); dead = side(6); dead = 7;\n"
+            "  i32 k = (n * 1) + 0;\n"
+            "  i32 m = (n & 255) | 0;\n"
+            "  if true { print_i32(k); print_nl(); }\n"
+            "  else { print_i32(999); print_nl(); }\n"
+            "  while i < lim {\n"
+            "    s = s + ((n & 255) + i);\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  return s + k + m + dead;\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "  print_i32(calc(7, 5)); print_nl();\n"
+            "  print_i32(calc(300, 3)); print_nl();\n"
+            "  return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        trap_src = tmp / "opt_trap.lore"
+        trap_src.write_text(
+            "fn main() -> i32 {\n"
+            "  i32 i = 0; i32 n = -1; i32 s = 0;\n"
+            "  while i < 0 { s = s + ((n & 255) + (100 / i)); i = i + 1; }\n"
+            "  print_i32(s); print_nl();\n"
+            "  i32 j = 0;\n"
+            "  while j < 3 { s = s + (n & 255); j = j + 1; }\n"
+            "  print_i32(s); print_nl();\n"
+            "  print_i32(10 / (j - 3)); print_nl();\n"
+            "  return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        if platform.system() == "Linux" and platform.machine() in (
+            "x86_64", "AMD64"
+        ):
+            for label, src_path, want_rc, want_out in (
+                ("opt", opt_src, 0, "5\n6\n7\n66\n5\n6\n300\n486\n"),
+                ("trap", trap_src, 101, "0\n765\n"),
+            ):
+                ref_out = None
+                ref_rc = None
+                for opt in range(4):
+                    for minsize in (0, 1):
+                        exe = tmp / f"{label}_o{opt}_m{minsize}.elf"
+                        r = run_cmd([harness, "emit-exe", src_path, exe,
+                                     minsize, opt])
+                        check(r.returncode == 0,
+                              f"{label} emit failed opt={opt} "
+                              f"min={minsize}: {r.stderr}")
+                        os.chmod(exe, 0o755)
+                        p = run_cmd([exe])
+                        if ref_out is None:
+                            ref_out = p.stdout
+                            ref_rc = p.returncode
+                            check(ref_rc == want_rc,
+                                  f"{label} ref rc={ref_rc} want={want_rc}")
+                            check(ref_out == want_out,
+                                  f"{label} ref stdout={ref_out!r} "
+                                  f"want={want_out!r}")
+                        else:
+                            check(p.returncode == ref_rc and
+                                  p.stdout == ref_out,
+                                  f"{label} mismatch opt={opt} min={minsize}: "
+                                  f"rc={p.returncode}/{ref_rc} "
+                                  f"out={p.stdout!r}/{ref_out!r}")
+        else:
+            print(f"skipping optimizer/min-size ELF parity on "
+                  f"{platform.system()}/{platform.machine()}")
+
     print("min_size tests OK")
     return 0
 

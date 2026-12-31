@@ -13,9 +13,12 @@
  *
  * All fields are zeroed before each run and populated only on success. The
  * optimizer never removes functions. `instrs_removed` counts net instructions
- * deleted by folding/DCE/store cleanup; `inline_instrs_added` counts net
+ * deleted by folding/DCE/store cleanup (it is 0 when other passes add more
+ * instructions than they delete); `inline_instrs_added` counts net
  * instructions added by inlining (sum of argument stores plus copied callee
- * instructions) and may exceed `instrs_removed` on inlining-heavy programs. */
+ * instructions), and optional -O2/-O3 loop hoisting adds one temporary local
+ * plus a store/load pair per hoisted expression, so either transform may
+ * increase `instrs_after` relative to `instrs_before`. */
 typedef struct LangIrOptimizeStats {
   size_t instrs_before;
   size_t instrs_after;
@@ -28,7 +31,12 @@ typedef struct LangIrOptimizeStats {
   size_t copy_propagations;        /* LOAD_LOCAL rewritten to source local */
   size_t constants_folded;         /* ops/loads replaced by literal pushes */
   size_t redundant_local_stores;   /* self/duplicate stores lowered to POP */
-  size_t dead_local_stores;        /* overwritten stores lowered to POP */
+  size_t dead_local_stores;        /* CFG-dead stores lowered to POP */
+  size_t branch_folds;             /* literal conditional branches folded */
+  size_t jumps_threaded;           /* jumps retargeted past empty trampolines */
+  size_t dead_blocks_removed;      /* unreachable instructions removed */
+  size_t algebraic_simplifications;/* safe identity strength reductions */
+  size_t loop_invariant_hoisted;   /* pure non-trapping exprs hoisted (-O2+) */
 } LangIrOptimizeStats;
 
 /* Zero-initialize an optimizer stats record. Safe on NULL. */
@@ -39,10 +47,15 @@ void lang_ir_optimize_stats_init(LangIrOptimizeStats *stats);
  * opt_level <= 0 is a no-op (the -O0 path). At opt_level >= 1 per-function
  * deterministic fixpoint passes run: constant folding, basic-block local copy
  * propagation (rewriting loads of copied locals to their source), redundant
- * local-store lowering to POP, dead pure-instruction elimination and trivial
- * jump/branch/unreachable cleanup.
- * At opt_level >= 2 a deterministic small-function inlining pass additionally
- * runs between cleanup fixpoints. It inlines non-extern callees with at most
+ * local-store lowering to POP, CFG liveness-based dead local-store lowering to
+ * POP, safe algebraic identity cleanup (x+0, x*1, x&~0, ...), dead
+ * pure-instruction elimination, constant conditional-branch folding, jump
+ * threading through label-only trampolines, and unreachable-block cleanup.
+ * At opt_level >= 2 a deterministic small-function inlining pass and a safe
+ * loop-invariant pure-expression hoisting pass (only provably non-trapping
+ * expressions over locals not written in the loop, hoisted to a preheader
+ * temporary) additionally run between cleanup fixpoints. It inlines non-extern
+ * callees with at most
  * LANG_IR_INLINE_MAX_CALLEE_INSTRS instructions, at most
  * LANG_IR_INLINE_MAX_SITES sites and LANG_IR_INLINE_MAX_ADDED added
  * instructions per module, and nesting depth at most LANG_IR_INLINE_MAX_DEPTH.
