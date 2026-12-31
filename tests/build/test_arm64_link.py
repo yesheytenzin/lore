@@ -792,6 +792,91 @@ def main() -> int:
                 run_qemu(qemu, path, 14)
         print("ARM64 --icf identical function folding + qemu: OK")
 
+        def section_size(path, name):
+            return next(sh["size"] for sh in parse_elf(path.read_bytes())
+                        ["sections"] if sh["name"] == name)
+
+        def link_flags(kind, path, flags, objs):
+            res = run([harness, f"link-{kind}", path, "3", str(flags),
+                       "auto", "-", *objs], timeout=10)
+            if res.returncode != 0:
+                fail(f"AArch64 {kind} link with flags {flags} failed: "
+                     f"{res.stderr}")
+
+        # 7d2. AArch64 --icf folds identical read-only constants.
+        cmain = Arm64Obj()
+        cmain.text = struct.pack(
+            "<IIIIIIII", 0x90000009, 0x91000129, 0xB9400120, 0x9000000A,
+            0x9100014A, 0xB940014A, 0x0B0A0000, 0xD65F03C0)
+        cmain.sym("main", "text", 0, 32, "global", "func")
+        const_objs = []
+        for idx, (name, page_off) in enumerate((("const_a", 0),
+                                                ("const_b", 12))):
+            cmain.sym(name, "undef", 0, 0, "global", "object")
+            cmain.reloc("text", page_off, name, R_AARCH64_ADR_PREL_PG_HI21)
+            cmain.reloc("text", page_off + 4, name,
+                        R_AARCH64_ADD_ABS_LO12_NC)
+            cobj = Arm64Obj()
+            # Distinct code so that only the constants can fold.
+            cobj.text = struct.pack("<II", 0x52800000 | ((idx + 1) << 5),
+                                    0xD65F03C0)
+            cobj.rodata = struct.pack("<Q", 21)
+            cobj.sym(f"unused_{name}", "text", 0, 8, "global", "func")
+            cobj.sym(name, "rodata", 0, 8, "global", "object")
+            const_objs.append(write_obj(f"arm_{name}.o", cobj))
+        const_objs.insert(0, write_obj("arm_const_main.o", cmain))
+        const_plain = tmp / "arm_const_plain.bin"
+        const_fold = tmp / "arm_const_fold.bin"
+        link_flags("exe", const_plain, 0, const_objs)
+        link_flags("exe", const_fold, 4, const_objs)
+        if section_size(const_fold, ".rodata") >= \
+                section_size(const_plain, ".rodata"):
+            fail("AArch64 --icf did not fold identical constants")
+        if qemu:
+            for path in (const_plain, const_fold):
+                run_qemu(qemu, path, 42)
+        print("ARM64 --icf identical constant folding: OK")
+
+        # 7d3. The generated startup calls __lang_rt_init without a
+        # relocation: --gc-sections must keep it while dropping dead code
+        # placed before it.
+        gmain = Arm64Obj()
+        gmain.text = struct.pack("<IIII", 0x90000009, 0x91000129,
+                                 0xB9400120, 0xD65F03C0)
+        gmain.bss = 8
+        gmain.sym("main", "text", 0, 16, "global", "func")
+        gmain.sym("var", "bss", 0, 4, "global", "object")
+        gmain.reloc("text", 0, "var", R_AARCH64_ADR_PREL_PG_HI21)
+        gmain.reloc("text", 4, "var", R_AARCH64_ADD_ABS_LO12_NC)
+        gdead = Arm64Obj()
+        gdead.text = struct.pack("<16I", *([0xD503201F] * 15), 0xD65F03C0)
+        gdead.sym("dead", "text", 0, 64, "global", "func")
+        ginit = Arm64Obj()
+        ginit.text = struct.pack("<IIIII", 0x90000009, 0x91000129,
+                                 0x528000EA, 0xB900012A, 0xD65F03C0)
+        ginit.sym("__lang_rt_init", "text", 0, 20, "local", "func")
+        ginit.sym("var", "undef", 0, 0, "global", "object")
+        ginit.reloc("text", 0, "var", R_AARCH64_ADR_PREL_PG_HI21)
+        ginit.reloc("text", 4, "var", R_AARCH64_ADD_ABS_LO12_NC)
+        init_objs = [write_obj("arm_gc_main.o", gmain),
+                     write_obj("arm_gc_dead.o", gdead),
+                     write_obj("arm_gc_init.o", ginit)]
+        init_code = struct.pack("<II", 0x528000EA, 0xB900012A)
+        for kind in ("exe", "pie"):
+            sizes = {}
+            for flags in (0, 2, 6):
+                out = tmp / f"arm_gc_init_{flags}.{kind}"
+                link_flags(kind, out, flags, init_objs)
+                sizes[flags] = section_size(out, ".text")
+                if init_code not in out.read_bytes():
+                    fail(f"AArch64 {kind} flags {flags} dropped "
+                         "__lang_rt_init")
+                if qemu:
+                    run_qemu(qemu, out, 7)
+            if sizes[2] >= sizes[0] or sizes[6] > sizes[2]:
+                fail(f"AArch64 {kind} --gc-sections kept dead code: {sizes}")
+        print("ARM64 --gc-sections keeps startup __lang_rt_init: OK")
+
         # 7e. AArch64 shared diagnostic: non-PIC MOVW absolute relocation.
         bad = Arm64Obj()
         bad.text = struct.pack("<II", 0xD2800000, 0xD65F03C0)
@@ -868,6 +953,58 @@ def main() -> int:
                     fail(f"direct_arm64 object trap backtrace failed: "
                          f"rc={qres.returncode} stderr={err!r}")
             print("direct_arm64 object trap backtrace + qemu: OK")
+            # GC/ICF over real per-function/per-constant sections. Functions
+            # push distinct frame descriptors, so only constants (such as the
+            # repeated __lang_ffile_N file names) are expected to fold.
+            sec_src = tmp / "sections_prog.lore"
+            sec_src.write_text(
+                'fn dup_a(x: i32) -> i32 { return x * 3 + 1; }\n'
+                'fn dup_b(y: i32) -> i32 { return y * 3 + 1; }\n'
+                'fn main() -> i32 {\n'
+                '  print_str("sections"); print_nl();\n'
+                '  print_i32(dup_a(4)); print_nl();\n'
+                '  print_i32(dup_b(5)); print_nl();\n'
+                '  return 0;\n'
+                '}\n')
+            sec_obj = tmp / "sections_prog.o"
+            res = run([lang, "build", "--backend=arm64", "--emit=obj",
+                       sec_src, "-o", sec_obj], timeout=30)
+            if res.returncode != 0:
+                fail(f"direct_arm64 sections build failed: {res.stderr}")
+            names = {sh["name"] for sh in
+                     parse_elf(sec_obj.read_bytes())["sections"]}
+            for want in (".text.main", ".text.lang_fn_0_dup_a",
+                         ".text.lang_fn_1_dup_b", ".text.__lang_rt_init",
+                         ".rodata.lang_str_data_0"):
+                if want not in names:
+                    fail(f"direct_arm64 object missing {want}: {names}")
+            for kind in ("exe", "pie"):
+                outs = {}
+                for flags in (0, 2, 4, 6):
+                    out = tmp / f"sections_{flags}.{kind}"
+                    link_flags(kind, out, flags, [sec_obj])
+                    outs[flags] = out
+                    again = tmp / f"sections_{flags}_again.{kind}"
+                    link_flags(kind, again, flags, [sec_obj])
+                    if out.read_bytes() != again.read_bytes():
+                        fail(f"direct_arm64 {kind} flags {flags} link is "
+                             "not deterministic")
+                    if qemu:
+                        qres = subprocess.run([str(qemu), str(out)],
+                                              capture_output=True, timeout=5)
+                        if qres.returncode != 0 or \
+                                qres.stdout != b"sections\n13\n16\n":
+                            fail(f"direct_arm64 {kind} flags {flags} run "
+                                 f"failed: rc={qres.returncode} "
+                                 f"out={qres.stdout!r} err={qres.stderr!r}")
+                if section_size(outs[2], ".text") >= \
+                        section_size(outs[0], ".text"):
+                    fail(f"direct_arm64 {kind} --gc-sections kept unused "
+                         "runtime helpers")
+                if section_size(outs[4], ".rodata") >= \
+                        section_size(outs[0], ".rodata"):
+                    fail(f"direct_arm64 {kind} --icf did not fold constants")
+            print("direct_arm64 per-section GC/ICF: OK")
         else:
             print("build/lang not built: skipping direct_arm64 link test")
 

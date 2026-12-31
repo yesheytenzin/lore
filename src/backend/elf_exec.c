@@ -5973,7 +5973,8 @@ done:
  * have zero footprint in the compacted layout, keep their symbols (remapped
  * to the representative address) and drop their duplicate relocations. */
 static int sections_pass(LinkCtx *ctx, const ElfLinkOptions *opts,
-                         GlobalSym *entry_g, int do_gc, int do_icf)
+                         GlobalSym *entry_g, int root_rt_init, int do_gc,
+                         int do_icf)
 {
     if (do_gc) {
         size_t total_sections = 0u;
@@ -6012,6 +6013,26 @@ static int sections_pass(LinkCtx *ctx, const ElfLinkOptions *opts,
             }
             gc_mark_section_by_value(ctx, entry_g->group, entry_g->value,
                                      queue, &tail);
+        }
+        if (root_rt_init) {
+            /* The generated AArch64 startup calls `__lang_rt_init` without a
+             * relocation, so GC must treat its defining section as a root.
+             * Mark by section rather than by symbol value: local symbols are
+             * section-relative until the compaction/remap pass below. */
+            for (size_t oi = 0; oi < ctx->obj_count; oi++) {
+                LinkObj *obj = &ctx->objs[oi];
+                for (size_t si = 0; si < obj->sym_count; si++) {
+                    const LinkSym *ls = &obj->syms[si];
+                    if (ls->name == NULL ||
+                        strcmp(ls->name, "__lang_rt_init") != 0 ||
+                        ls->is_undef || ls->group != GRP_TEXT ||
+                        ls->section_index == UINT32_MAX) {
+                        continue;
+                    }
+                    gc_mark_section(ctx, oi, ls->section_index, queue,
+                                    &tail);
+                }
+            }
         }
         while (head < tail) {
             GcWorkItem item = queue[head++];
@@ -6062,7 +6083,6 @@ static int sections_pass(LinkCtx *ctx, const ElfLinkOptions *opts,
             return irc;
         }
     }
-
     /* Compact each collected group in deterministic input order. */
     for (int g = 0; g < GRP_BSS; g++) {
         uint64_t new_size = 0u;
@@ -6162,9 +6182,7 @@ static int sections_pass(LinkCtx *ctx, const ElfLinkOptions *opts,
                 continue;
             }
             rel.offset = src->out_off + rel.input_offset;
-            if (keep != ri) {
-                rv->items[keep] = rel;
-            }
+            rv->items[keep] = rel;
             keep++;
         }
         rv->count = keep;
@@ -6385,7 +6403,8 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         int do_gc = (opts->link_flags & ELF_LINK_FLAG_GC_SECTIONS) != 0u;
         int do_icf = (opts->link_flags & ELF_LINK_FLAG_ICF_SECTIONS) != 0u;
         if (do_gc || do_icf) {
-            rc = sections_pass(ctx, opts, entry_g, do_gc, do_icf);
+            rc = sections_pass(ctx, opts, entry_g, use_startup && arm, do_gc,
+                               do_icf);
             if (rc != ELF_EXEC_OK) {
                 return rc;
             }

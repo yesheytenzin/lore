@@ -9,6 +9,14 @@ scaffold version and date.
 
 ### Added
 
+- AArch64 `--gc-sections`: the built-in linker now keeps `__lang_rt_init`
+  when its generated startup calls it and writes compacted relocation offsets
+  back into the relocation table, so GC-compacted `.text` links relocate
+  correctly. Previously GC could drop the startup's init section or leave
+  stale pre-compaction relocation offsets. Added AArch64 GC and constant-ICF
+  link tests, and fixed a wrong block count in the direct ARM64 DWARF
+  out-of-memory cleanup path.
+
 - Runtime join cycle detection (ABI v6, 147 symbols unchanged): an untimed
   thread/task join that would close a cycle of joins now returns `-EDEADLK`
   on x86-64 and AArch64 instead of deadlocking. Also fixed shadow frames

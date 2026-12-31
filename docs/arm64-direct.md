@@ -446,11 +446,18 @@ The Python test:
   `.debug_line/.debug_info/.debug_abbrev/.debug_str` plus `.eh_frame`;
   executables carry the same debug/eht sections plus `.eh_frame_hdr` in
   section metadata. `.eh_frame`/`.eh_frame_hdr` remain non-alloc metadata
-  (not mapped by a PT_LOAD and no `.ARM.exidx`), and `arm64.h` still has no
-  `.data` writable descriptors or per-function sections. DWARF locals use
-  CFA-relative frame-slot locations; there are no location lists, no nested
-  source scopes beyond the function-body lexical block, and aggregate types
-  are opaque 8-byte base types rather than full struct/array/enum DIEs.
+  (not mapped by a PT_LOAD). `.ARM.exidx` is intentionally absent: it belongs
+  to the 32-bit ARM EHABI, and AArch64 unwinds through `.eh_frame`.
+- DWARF locals use CFA-relative frame-slot locations; there are no location
+  lists. Lexical blocks follow observed live ranges, not source scopes.
+- Object DWARF and `.eh_frame` carry no relocations: their addresses are
+  offsets into the unsplit code image, while code is emitted in `.text.*`
+  sections. They do not describe final addresses after a link that moves or
+  drops sections.
+- Objects use per-function `.text.*` and per-constant `.rodata.*`/`.data.*`
+  sections. `--gc-sections` keeps `__lang_rt_init`, which the linker startup
+  calls. `--icf` folds identical constants, but functions that push a shadow
+  frame reference their own `__lang_frame_N` descriptor and do not fold.
 - The direct ARM64 backend's default inline runtime is single-threaded with a
   simple bump allocator and does not free; no atomics/threads/channels are
   implemented inline. The full ABI v6 runtime for AArch64 (atomics, futex,

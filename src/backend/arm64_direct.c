@@ -6016,7 +6016,7 @@ static int cg_build_dwarf_sections(Cg *cg, int for_exec, size_t code_file_off,
         if (clone_lex_blocks(df->blocks, df->n_blocks, base,
                              &tblocks[i]) != 0) {
           for (size_t k = 0u; k < i; k++) {
-            free_lex_blocks(tblocks[k], df->n_blocks);
+            free_lex_blocks(tblocks[k], cg->dfuncs[k].n_blocks);
           }
           free(tblocks);
           free(fi);
