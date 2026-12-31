@@ -1224,6 +1224,8 @@ def main() -> int:
             (ROOT / "tests/stdlib/idioms_enum_match.lore", b"10\n200\n", 0, b""),
             (ROOT / "tests/conformance/payload_patterns.lore",
              b"41\n100\n12\n3\n70\n", 0, b""),
+            (ROOT / "tests/conformance/generics.lore",
+             b"11\n27\n31\n120\n", 0, b""),
             (ROOT / "tests/conformance/string_patterns.lore",
              b"1\n2\n7\n1\n5\n1\n", 0, b""),
             (ROOT / "tests/stdlib/idioms_struct.lore", b"10\n14\n", 0, b""),

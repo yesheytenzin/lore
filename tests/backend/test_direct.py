@@ -102,6 +102,20 @@ def main() -> int:
             check((pd.returncode, pd.stdout) == (pl.returncode, pl.stdout),
                   f"{name} direct/llvm mismatch: {pd!r} vs {pl!r}")
 
+        # Generic functions/structs/enums monomorphized across direct/LLVM.
+        gen_src = os.path.join(ROOT, "tests/conformance/generics.lore")
+        gen_direct = os.path.join(tmp, "generics_direct")
+        gen_llvm = os.path.join(tmp, "generics_llvm")
+        build(gen_src, gen_direct)
+        build(gen_src, gen_llvm, "--backend=llvm")
+        pd = run_exe(gen_direct)
+        pl = run_exe(gen_llvm)
+        want_gen = "11\n27\n31\n120\n"
+        check(pd.returncode == 0 and pd.stdout == want_gen,
+              f"generics direct output: {pd}")
+        check((pd.returncode, pd.stdout) == (pl.returncode, pl.stdout),
+              f"generics direct/llvm mismatch: {pd!r} vs {pl!r}")
+
         # Trap parity.
         trap = os.path.join(ROOT, "tests/conformance/trap_bounds.lore")
         trap_bin = os.path.join(tmp, "trap")

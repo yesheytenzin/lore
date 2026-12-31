@@ -90,6 +90,19 @@ rules. Syntax productions are in `grammar/grammar.ebnf`; type structure is in
   infinite expansion) is rejected by the instantiation cap, never by
   compiler stack overflow.
 - Generic arity errors are `E0201`; unknown type argument names `E0100`.
+- Implementation status: generic function/struct/enum templates are
+  monomorphized on demand by the frontend (`src/frontend/mono.c`) into
+  concrete mangled items keyed by `(template, canonical type args)` and
+  shared per module. Explicit type arguments (`id[i64](x)`, `Box[i32](v)`,
+  `Opt::Some[i32](x)`) and unique local inference from argument/expected
+  types (`id(x)`, `wrap(x)` returning `Maybe[T]`, `Opt::None` in an expected
+  `Opt[i32]` context) are supported across VM, IR, direct x86-64, ARM64,
+  fast-dev and LLVM. Generic enum payload construction/matching/patterns
+  and concrete instantiation validation (the instantiated body is checked
+  again after substitution; invalid instances report `E0200`) are included.
+  Trait bounds remain syntactically accepted and checked only as names
+  (trait/impl checking is tracked by checklist item #26); recursive
+  by-value aggregate expansion is rejected by the native backend (#23).
 
 ## §06.5 Structs
 

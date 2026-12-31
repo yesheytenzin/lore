@@ -1,4 +1,5 @@
 #include "sema.h"
+#include "mono.h"
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -699,6 +700,176 @@ static LangType *sema_subst_type(Sema *s, LangType *t, LangItem *fn,
   return t;
 }
 
+/* True when t is a bare generic parameter name in the current scope. */
+static int sema_type_is_generic_param(Sema *s, const LangType *t) {
+  if (s == NULL || t == NULL || t->kind != LANG_TYPE_NAMED ||
+      t->path.count != 1 || t->path.parts == NULL ||
+      t->path.parts[0] == NULL || t->n_generic_args != 0) {
+    return 0;
+  }
+  SemaSymbol *sym = find_type_symbol(s, t->path.parts[0]);
+  return sym != NULL && sym->kind == SYM_GENERIC_PARAM;
+}
+
+/* True when the type mentions a generic parameter anywhere. Generic
+ * templates are checked permissively for operations on parameters; the
+ * concrete monomorphized instance is checked again after instantiation. */
+static int sema_type_contains_generic(Sema *s, const LangType *t) {
+  if (s == NULL || t == NULL) {
+    return 0;
+  }
+  if (sema_type_is_generic_param(s, t)) {
+    return 1;
+  }
+  if (t->kind == LANG_TYPE_NAMED) {
+    for (size_t i = 0; i < t->n_generic_args; i++) {
+      if (sema_type_contains_generic(s, t->generic_args[i])) {
+        return 1;
+      }
+    }
+    return 0;
+  }
+  if (t->kind == LANG_TYPE_ARRAY) {
+    return sema_type_contains_generic(s, t->elem);
+  }
+  if (t->kind == LANG_TYPE_FN) {
+    for (size_t i = 0; i < t->n_param_types; i++) {
+      if (sema_type_contains_generic(s, t->param_types[i])) {
+        return 1;
+      }
+    }
+    return sema_type_contains_generic(s, t->return_type);
+  }
+  return 0;
+}
+
+static LangType *sema_named_with_args(Sema *s, const LangType *base,
+                                      LangType **args, size_t n_args,
+                                      LangSpan span) {
+  LangType *nt = (LangType *)sema_alloc(s, sizeof(LangType));
+  if (nt == NULL) {
+    return NULL;
+  }
+  memset(nt, 0, sizeof(*nt));
+  nt->kind = LANG_TYPE_NAMED;
+  nt->span = span;
+  nt->array_len = -1;
+  nt->path = base->path;
+  if (base->path.parts != NULL && base->path.count > 0) {
+    const char **parts = (const char **)sema_alloc(
+        s, sizeof(const char *) * base->path.count);
+    if (parts == NULL) {
+      return NULL;
+    }
+    for (size_t i = 0; i < base->path.count; i++) {
+      parts[i] = base->path.parts[i];
+    }
+    nt->path.parts = parts;
+  }
+  if (n_args > 0) {
+    LangType **copy =
+        (LangType **)sema_alloc(s, sizeof(LangType *) * n_args);
+    if (copy == NULL) {
+      return NULL;
+    }
+    for (size_t i = 0; i < n_args; i++) {
+      copy[i] = args[i];
+    }
+    nt->generic_args = copy;
+    nt->n_generic_args = n_args;
+  }
+  return nt;
+}
+
+/* Match a template type against a concrete actual type, binding template
+ * generic parameters of `owner` into targs. Returns 1 on success. */
+static int sema_unify_template(Sema *s, const LangType *pat,
+                               LangType *actual, const LangItem *owner,
+                               LangType **targs, size_t n_targs) {
+  if (s == NULL || pat == NULL || actual == NULL) {
+    return 0;
+  }
+  if (pat->kind == LANG_TYPE_NAMED && pat->path.count == 1 &&
+      pat->path.parts != NULL && pat->path.parts[0] != NULL &&
+      pat->n_generic_args == 0 && owner != NULL) {
+    for (size_t i = 0; i < owner->n_generics; i++) {
+      if (strcmp(pat->path.parts[0], owner->generics[i].name) == 0) {
+        if (i >= n_targs) {
+          return 0;
+        }
+        if (targs[i] == NULL) {
+          targs[i] = actual;
+          return 1;
+        }
+        return sema_type_equal(targs[i], actual);
+      }
+    }
+  }
+  if (pat->kind == LANG_TYPE_ARRAY && actual->kind == LANG_TYPE_ARRAY) {
+    if (pat->array_len >= 0 && actual->array_len >= 0 &&
+        pat->array_len != actual->array_len) {
+      return 0;
+    }
+    return sema_unify_template(s, pat->elem, actual->elem, owner, targs,
+                               n_targs);
+  }
+  if (pat->kind == LANG_TYPE_NAMED && actual->kind == LANG_TYPE_NAMED) {
+    if (!sema_path_equal(&pat->path, &actual->path) ||
+        pat->n_generic_args != actual->n_generic_args) {
+      return 0;
+    }
+    for (size_t i = 0; i < pat->n_generic_args; i++) {
+      if (!sema_unify_template(s, pat->generic_args[i],
+                               actual->generic_args[i], owner, targs,
+                               n_targs)) {
+        return 0;
+      }
+    }
+    return 1;
+  }
+  if (pat->kind == LANG_TYPE_FN && actual->kind == LANG_TYPE_FN) {
+    if (pat->n_param_types != actual->n_param_types) {
+      return 0;
+    }
+    for (size_t i = 0; i < pat->n_param_types; i++) {
+      if (!sema_unify_template(s, pat->param_types[i],
+                               actual->param_types[i], owner, targs,
+                               n_targs)) {
+        return 0;
+      }
+    }
+    if (pat->return_type == NULL || actual->return_type == NULL) {
+      return pat->return_type == actual->return_type;
+    }
+    return sema_unify_template(s, pat->return_type, actual->return_type,
+                               owner, targs, n_targs);
+  }
+  if (sema_type_contains_generic(s, pat)) {
+    return 0;
+  }
+  return sema_type_equal(pat, actual);
+}
+
+/* If expected is a concrete instance of the generic enum/struct owner, copy
+ * its type arguments; returns 1 on match. */
+static int sema_expected_generic_args(const LangType *expected,
+                                      const LangItem *owner,
+                                      LangType **targs, size_t n_targs) {
+  if (expected == NULL || owner == NULL || expected->kind != LANG_TYPE_NAMED ||
+      expected->path.count != 1 || expected->path.parts == NULL ||
+      expected->path.parts[0] == NULL || owner->name == NULL ||
+      strcmp(expected->path.parts[0], owner->name) != 0 ||
+      expected->n_generic_args != n_targs) {
+    return 0;
+  }
+  for (size_t i = 0; i < n_targs; i++) {
+    if (targs[i] == NULL) {
+      targs[i] = expected->generic_args[i];
+    }
+  }
+  return 1;
+}
+
 /* Resolve Result/Option enum shape info for a checked type. Returns 1 when
  * `t` names a concrete enum with canonical Ok/Err or Some/None variants and
  * writes the substituted payload types. */
@@ -905,7 +1076,9 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       if (e->as.int_lit.suffix != LANG_INT_SUFFIX_NONE) {
         /* An explicit suffix fixes the literal's type. */
         result = sema_prim(s, suffix_type_kind(e->as.int_lit.suffix));
-      } else if (expected != NULL && lang_type_is_integer(expected)) {
+      } else if (expected != NULL &&
+                 (lang_type_is_integer(expected) ||
+                  sema_type_contains_generic(s, expected))) {
         result = expected;
       } else {
         result = sema_prim(s, LANG_TYPE_I32);
@@ -913,7 +1086,9 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       break;
     }
     case LANG_EXPR_FLOAT: {
-      if (expected != NULL && lang_type_is_float(expected)) {
+      if (expected != NULL &&
+          (lang_type_is_float(expected) ||
+           sema_type_contains_generic(s, expected))) {
         result = expected;
       } else if (e->as.float_lit.suffix == LANG_FLOAT_SUFFIX_F32) {
         result = sema_prim(s, LANG_TYPE_F32);
@@ -923,10 +1098,16 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       break;
     }
     case LANG_EXPR_BOOL:
-      result = sema_prim(s, LANG_TYPE_BOOL);
+      result = (expected != NULL &&
+                sema_type_contains_generic(s, expected))
+                   ? expected
+                   : sema_prim(s, LANG_TYPE_BOOL);
       break;
     case LANG_EXPR_STRING:
-      result = sema_prim(s, LANG_TYPE_STR);
+      result = (expected != NULL &&
+                sema_type_contains_generic(s, expected))
+                   ? expected
+                   : sema_prim(s, LANG_TYPE_STR);
       break;
     case LANG_EXPR_IDENT: {
       SemaSymbol *sym = find_value_symbol(s, e->as.ident.name);
@@ -987,6 +1168,27 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       if (result == NULL) {
         return NULL;
       }
+      if (eitem->n_generics > 0) {
+        LangType **eargs = (LangType **)sema_alloc(
+            s, sizeof(LangType *) * eitem->n_generics);
+        if (eargs == NULL) {
+          return NULL;
+        }
+        memset(eargs, 0, sizeof(LangType *) * eitem->n_generics);
+        if (!sema_expected_generic_args(expected, eitem, eargs,
+                                        eitem->n_generics)) {
+          sema_error(s, e->span, "E0201",
+                     "cannot infer type argument(s) for enum '%s' variant "
+                     "'%s'",
+                     sym->name, path->parts[1]);
+          return NULL;
+        }
+        result = sema_named_with_args(s, result, eargs, eitem->n_generics,
+                                      e->span);
+        if (result == NULL) {
+          return NULL;
+        }
+      }
       break;
     }
     case LANG_EXPR_UNARY: {
@@ -1001,7 +1203,8 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         if (ot == NULL) {
           return NULL;
         }
-        if (!lang_type_is_numeric(ot)) {
+        if (!lang_type_is_numeric(ot) &&
+            !sema_type_contains_generic(s, ot)) {
           char ob[128];
           lang_type_format(ot, ob, sizeof(ob));
           sema_error(s, e->span, "E0200",
@@ -1027,7 +1230,8 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         if (ot == NULL) {
           return NULL;
         }
-        if (!lang_type_is_integer(ot)) {
+        if (!lang_type_is_integer(ot) &&
+            !sema_type_contains_generic(s, ot)) {
           char ob[128];
           lang_type_format(ot, ob, sizeof(ob));
           sema_error(s, e->span, "E0200",
@@ -1128,9 +1332,12 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
           return NULL;
         }
       }
+      int lt_gen = sema_type_contains_generic(s, lt);
+      int rt_gen = sema_type_contains_generic(s, rt);
       if (is_arith) {
-        if (!lang_type_is_numeric(lt) || !lang_type_is_numeric(rt) ||
-            !sema_type_equal(lt, rt)) {
+        if (!lt_gen && !rt_gen &&
+            (!lang_type_is_numeric(lt) || !lang_type_is_numeric(rt) ||
+             !sema_type_equal(lt, rt))) {
           char lb[128];
           char rb[128];
           lang_type_format(lt, lb, sizeof(lb));
@@ -1141,10 +1348,11 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
                      binop_symbol(op), lb, rb);
           return NULL;
         }
-        result = lt;
+        result = lt_gen ? lt : (rt_gen ? rt : lt);
       } else if (op == LANG_BIN_MOD) {
-        if (!lang_type_is_integer(lt) || !lang_type_is_integer(rt) ||
-            !sema_type_equal(lt, rt)) {
+        if (!lt_gen && !rt_gen &&
+            (!lang_type_is_integer(lt) || !lang_type_is_integer(rt) ||
+             !sema_type_equal(lt, rt))) {
           char lb[128];
           char rb[128];
           lang_type_format(lt, lb, sizeof(lb));
@@ -1155,10 +1363,11 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
                      lb, rb);
           return NULL;
         }
-        result = lt;
+        result = lt_gen ? lt : (rt_gen ? rt : lt);
       } else if (is_bit || is_shift) {
-        if (!lang_type_is_integer(lt) || !lang_type_is_integer(rt) ||
-            !sema_type_equal(lt, rt)) {
+        if (!lt_gen && !rt_gen &&
+            (!lang_type_is_integer(lt) || !lang_type_is_integer(rt) ||
+             !sema_type_equal(lt, rt))) {
           char lb[128];
           char rb[128];
           lang_type_format(lt, lb, sizeof(lb));
@@ -1169,10 +1378,11 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
                      binop_symbol(op), lb, rb);
           return NULL;
         }
-        result = lt;
+        result = lt_gen ? lt : (rt_gen ? rt : lt);
       } else if (is_rel) {
-        if (!lang_type_is_numeric(lt) || !lang_type_is_numeric(rt) ||
-            !sema_type_equal(lt, rt)) {
+        if (!lt_gen && !rt_gen &&
+            (!lang_type_is_numeric(lt) || !lang_type_is_numeric(rt) ||
+             !sema_type_equal(lt, rt))) {
           char lb[128];
           char rb[128];
           lang_type_format(lt, lb, sizeof(lb));
@@ -1185,7 +1395,8 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         }
         result = sema_prim(s, LANG_TYPE_BOOL);
       } else if (is_cmp) {
-        if (lt->kind == LANG_TYPE_VOID || !sema_type_equal(lt, rt)) {
+        if (lt->kind == LANG_TYPE_VOID ||
+            (!lt_gen && !rt_gen && !sema_type_equal(lt, rt))) {
           char lb[128];
           char rb[128];
           lang_type_format(lt, lb, sizeof(lb));
@@ -1198,7 +1409,8 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         }
         result = sema_prim(s, LANG_TYPE_BOOL);
       } else if (is_log) {
-        if (lt->kind != LANG_TYPE_BOOL || rt->kind != LANG_TYPE_BOOL) {
+        if ((lt->kind != LANG_TYPE_BOOL && !lt_gen) ||
+            (rt->kind != LANG_TYPE_BOOL && !rt_gen)) {
           char lb[128];
           char rb[128];
           lang_type_format(lt, lb, sizeof(lb));
@@ -1278,6 +1490,7 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       LangExpr *callee = e->as.call.callee;
       LangItem *fn_item = NULL;
       LangItem *struct_ctor = NULL;
+      LangItem *enum_item = NULL;
       LangVariant *enum_variant = NULL;
       LangType *enum_type = NULL;
       if (callee->kind == LANG_EXPR_IDENT) {
@@ -1329,6 +1542,7 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
                          cpath->parts[1]);
               return NULL;
             }
+            enum_item = eitem;
             enum_type = sema_make_named(s, sym->name, callee->span);
             if (enum_type == NULL) {
               return NULL;
@@ -1354,15 +1568,16 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         return NULL;
       }
       if (struct_ctor != NULL) {
-        if (n_targs > 0) {
+        if (struct_ctor->n_generics > 0) {
+          if (n_targs != struct_ctor->n_generics) {
+            sema_error(s, e->span, "E0201",
+                       "struct '%s' expects %zu type argument(s), got %zu",
+                       struct_ctor->name, struct_ctor->n_generics, n_targs);
+            return NULL;
+          }
+        } else if (n_targs > 0) {
           sema_error(s, e->span, "E0201",
                      "struct constructor takes no type arguments");
-          return NULL;
-        }
-        if (struct_ctor->n_generics > 0) {
-          sema_error(s, e->span, "E0201",
-                     "generic struct constructor '%s' is not supported yet",
-                     struct_ctor->name);
           return NULL;
         }
         size_t n_fields = struct_ctor->as.struct_decl.n_fields;
@@ -1378,6 +1593,10 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
             sema_error(s, e->span, "E0200", "field has unknown type");
             return NULL;
           }
+          ftype = sema_subst_type(s, ftype, struct_ctor, targs, n_targs, 0);
+          if (ftype == NULL) {
+            return NULL;
+          }
           LangType *at = check_expr(s, e->as.call.args[i], ftype);
           if (at == NULL) {
             return NULL;
@@ -1391,10 +1610,40 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         if (result == NULL) {
           return NULL;
         }
+        if (struct_ctor->n_generics > 0) {
+          result = sema_named_with_args(s, result, targs,
+                                        struct_ctor->n_generics, e->span);
+          if (result == NULL) {
+            return NULL;
+          }
+        }
         break;
       }
       if (enum_variant != NULL) {
-        if (n_targs > 0) {
+        LangType **eargs = NULL;
+        size_t n_eargs = 0;
+        if (enum_item != NULL && enum_item->n_generics > 0) {
+          n_eargs = enum_item->n_generics;
+          eargs = (LangType **)sema_alloc(s, sizeof(LangType *) * n_eargs);
+          if (eargs == NULL) {
+            return NULL;
+          }
+          memset(eargs, 0, sizeof(LangType *) * n_eargs);
+          if (n_targs > 0) {
+            if (n_targs != n_eargs) {
+              sema_error(s, e->span, "E0201",
+                         "enum '%s' expects %zu type argument(s), got %zu",
+                         enum_item->name, n_eargs, n_targs);
+              return NULL;
+            }
+            for (size_t i = 0; i < n_eargs; i++) {
+              eargs[i] = targs[i];
+            }
+          } else {
+            (void)sema_expected_generic_args(expected, enum_item, eargs,
+                                             n_eargs);
+          }
+        } else if (n_targs > 0) {
           sema_error(s, e->span, "E0201",
                      "enum variant constructor takes no type arguments");
           return NULL;
@@ -1407,12 +1656,72 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         }
         for (size_t i = 0; i < e->as.call.n_args; i++) {
           LangType *ptype = enum_variant->payload[i];
-          LangType *at = check_expr(s, e->as.call.args[i], ptype);
-          if (at == NULL) {
+          if (ptype == NULL) {
+            sema_error(s, e->span, "E0200",
+                       "enum variant payload has unknown type");
             return NULL;
           }
-          if (!sema_check_expected(s, ptype, at, e->as.call.args[i]->span,
-                                   "argument type mismatch")) {
+          LangType *at = NULL;
+          if (n_eargs > 0 && sema_type_contains_generic(s, ptype)) {
+            at = check_expr(s, e->as.call.args[i], NULL);
+            if (at == NULL) {
+              return NULL;
+            }
+            if (!sema_unify_template(s, ptype, at, enum_item, eargs,
+                                     n_eargs)) {
+              sema_error(s, e->as.call.args[i]->span, "E0200",
+                         "argument type mismatch");
+              return NULL;
+            }
+          } else {
+            if (n_eargs > 0) {
+              ptype = sema_subst_type(s, ptype, enum_item, eargs, n_eargs, 0);
+              if (ptype == NULL) {
+                return NULL;
+              }
+            }
+            at = check_expr(s, e->as.call.args[i], ptype);
+            if (at == NULL) {
+              return NULL;
+            }
+            if (!sema_check_expected(s, ptype, at, e->as.call.args[i]->span,
+                                     "argument type mismatch")) {
+              return NULL;
+            }
+          }
+        }
+        if (n_eargs > 0) {
+          for (size_t i = 0; i < n_eargs; i++) {
+            if (eargs[i] == NULL) {
+              sema_error(s, e->span, "E0201",
+                         "cannot infer type argument(s) for enum '%s'",
+                         enum_item->name);
+              return NULL;
+            }
+          }
+          /* Validate generic payload arguments against the inferred
+           * substitution. */
+          for (size_t i = 0; i < e->as.call.n_args; i++) {
+            LangType *ptype = enum_variant->payload[i];
+            if (ptype == NULL ||
+                !sema_type_contains_generic(s, ptype) ||
+                e->as.call.args[i]->type == NULL) {
+              continue;
+            }
+            LangType *sub =
+                sema_subst_type(s, ptype, enum_item, eargs, n_eargs, 0);
+            if (sub == NULL) {
+              return NULL;
+            }
+            if (!sema_check_expected(s, sub, e->as.call.args[i]->type,
+                                     e->as.call.args[i]->span,
+                                     "argument type mismatch")) {
+              return NULL;
+            }
+          }
+          enum_type = sema_named_with_args(s, enum_type, eargs, n_eargs,
+                                           e->span);
+          if (enum_type == NULL) {
             return NULL;
           }
         }
@@ -1436,32 +1745,103 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
                    fn_item->name, sig.n_params, e->as.call.n_args);
         return NULL;
       }
+      int infer = sig.n_generics > 0 && n_targs == 0;
+      LangType **inferred = NULL;
+      if (infer) {
+        inferred = (LangType **)sema_alloc(
+            s, sizeof(LangType *) * sig.n_generics);
+        if (inferred == NULL) {
+          return NULL;
+        }
+        memset(inferred, 0, sizeof(LangType *) * sig.n_generics);
+        if (expected != NULL && sig.ret != NULL) {
+          (void)sema_unify_template(s, sig.ret, expected, fn_item, inferred,
+                                    sig.n_generics);
+        }
+      }
       for (size_t i = 0; i < e->as.call.n_args; i++) {
         LangType *ptype = sig.params[i].type;
         if (ptype == NULL) {
           sema_error(s, e->span, "E0200", "parameter has unknown type");
           return NULL;
         }
-        ptype = sema_subst_type(s, ptype, fn_item, targs, n_targs, 0);
-        if (ptype == NULL) {
-          return NULL;
-        }
-        LangType *at = NULL;
-        if (sema_is_fn_generic(ptype, fn_item)) {
-          at = check_expr(s, e->as.call.args[i], NULL);
+        if (infer && sema_type_contains_generic(s, ptype)) {
+          LangType *at = check_expr(s, e->as.call.args[i], NULL);
           if (at == NULL) {
+            return NULL;
+          }
+          if (!sema_unify_template(s, ptype, at, fn_item, inferred,
+                                   sig.n_generics)) {
+            sema_error(s, e->as.call.args[i]->span, "E0200",
+                       "argument type mismatch");
             return NULL;
           }
         } else {
-          at = check_expr(s, e->as.call.args[i], ptype);
-          if (at == NULL) {
+          ptype = sema_subst_type(s, ptype, fn_item,
+                                  infer ? inferred : targs,
+                                  infer ? sig.n_generics : n_targs, 0);
+          if (ptype == NULL) {
             return NULL;
           }
-          if (!sema_check_expected(s, ptype, at, e->as.call.args[i]->span,
+          LangType *at = NULL;
+          if (sema_is_fn_generic(ptype, fn_item)) {
+            at = check_expr(s, e->as.call.args[i], NULL);
+            if (at == NULL) {
+              return NULL;
+            }
+          } else {
+            at = check_expr(s, e->as.call.args[i], ptype);
+            if (at == NULL) {
+              return NULL;
+            }
+            if (!sema_check_expected(s, ptype, at, e->as.call.args[i]->span,
+                                     "argument type mismatch")) {
+              return NULL;
+            }
+          }
+        }
+      }
+      if (infer) {
+        for (size_t i = 0; i < sig.n_generics; i++) {
+          if (inferred[i] == NULL) {
+            sema_error(s, e->span, "E0201",
+                       "cannot infer type argument(s) for function '%s'",
+                       fn_item->name);
+            return NULL;
+          }
+        }
+        /* Re-validate arguments whose template payload had generic parts
+         * once all arguments are inferred (e.g. pair(1, 2i64)). */
+        for (size_t i = 0; i < e->as.call.n_args; i++) {
+          LangType *ptype = sig.params[i].type;
+          if (ptype == NULL ||
+              !sema_type_contains_generic(s, ptype) ||
+              e->as.call.args[i]->type == NULL) {
+            continue;
+          }
+          LangType *sub = sema_subst_type(s, ptype, fn_item, inferred,
+                                          sig.n_generics, 0);
+          if (sub == NULL) {
+            return NULL;
+          }
+          if (!sema_check_expected(s, sub, e->as.call.args[i]->type,
+                                   e->as.call.args[i]->span,
                                    "argument type mismatch")) {
             return NULL;
           }
         }
+        LangType **stored = (LangType **)sema_alloc(
+            s, sizeof(LangType *) * sig.n_generics);
+        if (stored == NULL) {
+          return NULL;
+        }
+        for (size_t i = 0; i < sig.n_generics; i++) {
+          stored[i] = inferred[i];
+        }
+        e->as.call.type_args = stored;
+        e->as.call.n_type_args = sig.n_generics;
+        targs = stored;
+        n_targs = sig.n_generics;
       }
       if (fn_item != NULL && fn_item->kind == LANG_ITEM_EXTERN) {
         const char *abi = fn_item->as.extern_decl.extern_name;
@@ -2638,7 +3018,7 @@ static void sema_check_pub_interface(Sema *s) {
 }
 
 
-int lang_check_module(LangModule *module, LangDiag *diag) {
+static int sema_check_once(LangModule *module, LangDiag *diag) {
   if (module == NULL) {
     return 0;
   }
@@ -2975,4 +3355,24 @@ int lang_check_module(LangModule *module, LangDiag *diag) {
   int failed = s.failed;
   free(s.syms);
   return failed ? 1 : 0;
+}
+
+int lang_check_module(LangModule *module, LangDiag *diag) {
+  if (module == NULL) {
+    return 0;
+  }
+  LangDiag local_diag;
+  LangDiag *d = diag != NULL ? diag : &local_diag;
+  int rc = sema_check_once(module, d);
+  if (rc != 0) {
+    return rc;
+  }
+  size_t created = 0;
+  if (lang_monomorphize_module(module, 1, &created, d) != 0) {
+    return 1;
+  }
+  if (created > 0) {
+    rc = sema_check_once(module, d);
+  }
+  return rc;
 }

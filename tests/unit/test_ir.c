@@ -1754,6 +1754,42 @@ static int parse_check_lower_test(const char *src, size_t item_index,
   return rc;
 }
 
+
+static void test_generics_lower(void) {
+  const char *src =
+      "struct Box[T] { value: T }\n"
+      "enum Maybe[T] { None, Some(T) }\n"
+      "fn add[T](a: T, b: T) -> T { return a + b; }\n"
+      "fn wrap[T](x: T) -> Maybe[T] { return Maybe::Some(x); }\n"
+      "fn get[T](b: Box[T]) -> T { return b.value; }\n"
+      "fn main() -> i32 {\n"
+      "  Box[i32] b = Box[i32](4);\n"
+      "  Maybe[i32] m = wrap(add(get(b), 2));\n"
+      "  match m { Maybe::Some(v) => { return v; }, Maybe::None => { return 0; } }\n"
+      "  return -1;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  int rc = parse_check_lower(src, &irm, &issues);
+  check(rc == 0, "generic program lowers after monomorphization");
+  check(issues.count == 0, "generic lowering has no issues");
+  check(irm != NULL, "generic lowering returns IR module");
+  if (irm != NULL) {
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(irm, &issues) == 0,
+          "generic monomorphized IR verifies");
+    char *text = emit_ir_to_string(irm, NULL);
+    check(text != NULL && strstr(text, "__mono_") != NULL,
+          "IR contains concrete mangled generic instances");
+    check(irm->n_types > LANG_IR_PRIM_COUNT,
+          "IR has concrete aggregate types for generic struct/enum");
+    free(text);
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+}
+
 static void test_lower_test_module(void) {
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
@@ -1856,6 +1892,7 @@ int main(void) {
   test_optimizer_unroll_and_strength_stats();
   test_optimizer_all_levels_execution_parity();
   test_lower_test_module();
+  test_generics_lower();
   printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

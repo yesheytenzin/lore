@@ -140,8 +140,9 @@ and traps are defined in `04-expressions.md`.
   moves it and is valid only when no later arm can observe it. Concrete
   Option/Result-shaped enums (`Option::Some(x)`, `Result::Ok(x)`,
   `Result::Err(e)`) and the prelude `OptionI32`/`ResultI32` shims are
-  supported; true generic `Option[T]`/`Result[T,E]` instantiation and
-  monomorphization remain checklist item #20.
+  supported; generic `Option[T]`/`Result[T,E]` enums monomorphize to concrete
+  enum instances whose payload construction and binding patterns are checked
+  and executed across VM/direct/ARM64/fast/LLVM.
 - Guards (`if expr`) are `bool` and are evaluated only after the pattern
   matches, in arm order; a side-effecting guard is permitted but its effects
   are sequenced and deterministic.

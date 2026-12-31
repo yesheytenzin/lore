@@ -2,6 +2,7 @@
 
 #include "frontend/frontend.h"
 #include "frontend/loader.h"
+#include "frontend/mono.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -4290,6 +4291,28 @@ int lang_vm_run_source(const char *path, const char *src, size_t len,
     return 1;
   }
   LangModule *mod = lang_program_module(prog);
+  LangDiag mdiag;
+  lang_diag_init(&mdiag);
+  size_t created = 0;
+  if (lang_monomorphize_module(mod, 0, &created, &mdiag) != 0) {
+    if (mdiag.has_error) {
+      lang_diag_print(stderr, &mdiag, src, len, 0);
+    } else {
+      fprintf(stderr, "%s: error: generic instantiation failed\n", path);
+    }
+    if (out_exit_code != NULL) {
+      *out_exit_code = 1;
+    }
+    if (out_stdout != NULL) {
+      char *empty = (char *)malloc(1);
+      if (empty != NULL) {
+        empty[0] = '\0';
+      }
+      *out_stdout = empty;
+    }
+    lang_program_free(prog);
+    return 1;
+  }
   LangVm vm;
   vm_init(&vm, mod, path, src, len, 1);
   int exit_code = 0;
@@ -4386,6 +4409,24 @@ int lang_vm_run_file_ex(const char *path, int json, int *out_exit_code) {
     return 1;
   }
   LangModule *mod = lang_program_module(prog);
+  LangDiag mdiag;
+  lang_diag_init(&mdiag);
+  size_t created = 0;
+  if (lang_monomorphize_module(mod, 0, &created, &mdiag) != 0) {
+    if (mdiag.has_error) {
+      if (json) {
+        lang_diag_render_json(stdout, &mdiag);
+      } else {
+        lang_diag_print(stderr, &mdiag, src, len, 0);
+      }
+    }
+    lang_program_free(prog);
+    free(src);
+    if (out_exit_code != NULL) {
+      *out_exit_code = 1;
+    }
+    return 1;
+  }
   LangVm vm;
   vm_init(&vm, mod, path, src, len, 0);
   int exit_code = 0;

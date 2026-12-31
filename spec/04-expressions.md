@@ -213,7 +213,9 @@ Precedence is C-like, highest first:
   drop bodies and functions without a compatible return type (`E0200`).
   `??` is right-associative, lazy in its default branch, and requires the
   default to match the success payload (`E0200`). Generic `Option[T]`/
-  `Result[T, E]` instantiation remains blocked on checklist items 20/30.
+  `Result[T, E]` instantiations monomorphize to concrete enums and work with
+  `?`/`??` on VM, IR and native backends; `From` conversions remain limited
+  to declared non-generic conversions (trait checking #26).
 
 ## §04.10 Expressions in contracts and contracts on expressions
 

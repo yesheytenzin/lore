@@ -311,3 +311,16 @@ tests = [
   "tests/unit/test_vm.c",
   "tests/unit/test_ir.c",
 ]
+
+[[feature]]
+id = "generics-monomorphization"
+status = "accepted"
+spec = "spec/06-declarations.md"
+section = "§06.4"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/generics.lore",
+  "tests/conformance/err_generic_instantiation.lore",
+  "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+]

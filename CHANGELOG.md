@@ -5,6 +5,26 @@ this file. The project follows semantic versioning once it leaves the
 `0.0.1-scaffold` stage; until then, entries are grouped under the current
 scaffold version and date.
 
+## [0.0.1-scaffold] — 2026-12-31
+
+### Added
+
+- Generic monomorphization (checklist #19/#20/#21/#30): generic function,
+  struct and enum declarations are instantiated lazily by a new frontend pass
+  (`src/frontend/mono.c`) into concrete, deterministic mangled items keyed by
+  `(template, canonical type arguments)` with shared instances; explicit type
+  arguments (`id[i64](x)`, `Box[i32](v)`, `Opt::Some[i32](x)`) and unique
+  local inference from argument/expected types (`id(x)`, `wrap(x)`,
+  `Opt::None` in an `Opt[i32]` context) are supported. Generic enum payload
+  construction/matching/patterns (including `Option[T]`/`Result[T,E]`),
+  generic structs/fields, nested generic aggregates, recursive generic
+  calls, generic `?`/`??`, and string-specialized generic operations work
+  across VM, IR, direct x86-64, ARM64, fast-dev and LLVM; instantiated
+  concrete bodies are type-checked after substitution (invalid instances
+  report `E0200`, uninferable arguments `E0201`). Added conformance,
+  VM/IR/frontend/backend parity fixtures and spec/checklist updates; prelude
+  `OptionI32`/`ResultI32` shims remain for source compatibility.
+
 ## [0.0.1-scaffold] — 2026-12-29
 
 ### Added

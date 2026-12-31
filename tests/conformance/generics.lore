@@ -1,0 +1,73 @@
+// test: generic functions/structs/enums monomorphization, explicit/inferred type arguments, payload patterns
+// expect-exit: 0
+struct Box[T] { value: T }
+struct Pair[A, B] { left: A, right: B }
+enum Maybe[T] { None, Some(T) }
+enum Outcome[T, E] { Ok(T), Err(E) }
+
+fn id[T](x: T) -> T { return x; }
+fn add[T](a: T, b: T) -> T { return a + b; }
+fn max_of[T](a: T, b: T) -> T {
+  if a > b { return a; }
+  return b;
+}
+fn box_value[T](b: Box[T]) -> T { return b.value; }
+fn pair_left[A, B](p: Pair[A, B]) -> A { return p.left; }
+fn wrap[T](x: T) -> Maybe[T] { return Maybe::Some(x); }
+fn nothing[T]() -> Maybe[T] { return Maybe::None; }
+fn to_outcome[T](x: T, fail: bool, err: T) -> Outcome[T, T] {
+  if fail { return Outcome::Err(err); }
+  return Outcome::Ok(x);
+}
+fn default_or[T](m: Maybe[T], d: T) -> T { return m ?? d; }
+fn factorial[T](n: T) -> T {
+  if n <= 1 { return 1; }
+  return n * factorial[T](n - 1);
+}
+fn unwrap_or[T](m: Maybe[T], d: T) -> T {
+  match m {
+    Maybe::Some(v) => { return v; },
+    Maybe::None => { return d; },
+  }
+  return d;
+}
+fn outcome_code[T](o: Outcome[T, T]) -> T {
+  match o {
+    Outcome::Ok(v) => { return v; },
+    Outcome::Err(_) => { return 0; },
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  Box[i32] b = Box[i32](11);
+  Pair[Box[i32], str] p = Pair[Box[i32], str](b, "tag");
+  assert(id(5) == 5);
+  assert(add[i32](2, 3) == 5);
+  assert(max_of(4, 9) == 9);
+  assert(box_value[i32](p.left) == 11);
+  assert(pair_left[Box[i32], str](p).value == 11);
+  Maybe[i32] some = wrap(20);
+  Maybe[i32] none = nothing();
+  Maybe[i64] none64 = nothing();
+  assert(unwrap_or(some, 0) == 20);
+  assert(unwrap_or[i32](none, 7) == 7);
+  assert(default_or[i32](none, 8) == 8);
+  assert(default_or[i32](some, 0) == 20);
+  Outcome[i32, i32] ok = to_outcome(31, false, -1);
+  Outcome[i32, i32] bad = to_outcome(0, true, 9);
+  assert(outcome_code(ok) == 31);
+  assert(outcome_code(bad) == 0);
+  assert(factorial(5) == 120);
+
+  print_i32(box_value(b));
+  print_nl();
+  print_i32(unwrap_or(some, 0) + unwrap_or(none, 3) + default_or(none, 4));
+  print_nl();
+  print_i32(outcome_code(ok) + outcome_code(bad));
+  print_nl();
+  print_i64(factorial[i64](5));
+  print_nl();
+  if p.right == "tag" { return 0; }
+  return 1;
+}

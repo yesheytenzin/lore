@@ -966,6 +966,33 @@ int main(void) {
     free(err);
   }
 
+  /* Generic monomorphization: explicit/inferred type args, structs/enums,
+   * payload patterns and recursive generic calls. */
+  run_ok("generic_monomorphization",
+         "struct Box[T] { v: T }\n"
+         "enum Maybe[T] { None, Some(T) }\n"
+         "fn add[T](a: T, b: T) -> T { return a + b; }\n"
+         "fn wrap[T](x: T) -> Maybe[T] { return Maybe::Some(x); }\n"
+         "fn val[T](b: Box[T]) -> T { return b.v; }\n"
+         "fn fact[T](n: T) -> T {\n"
+         "  if n <= 1 { return 1; }\n"
+         "  return n * fact[T](n - 1);\n"
+         "}\n"
+         "fn main() -> i32 {\n"
+         "  Box[i32] b = Box[i32](4);\n"
+         "  i32 x = add(val(b), 3);\n"
+         "  Maybe[i32] m = wrap(x);\n"
+         "  i32 out = 0;\n"
+         "  match m {\n"
+         "    Maybe::Some(v) => { out = v; },\n"
+         "    Maybe::None => { out = 0; },\n"
+         "  }\n"
+         "  print_i32(out); print_nl();\n"
+         "  print_i32(fact(4)); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "7\n24\n");
+
   test_test_items();
 
   if (g_failures != 0) {

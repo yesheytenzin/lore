@@ -25,7 +25,10 @@ typing rules are added with each feature and linked from `features.toml`.
 (`name[i64](...)`). Static-dispatch traits only: one impl per `(trait, type)`,
 coherence by hash lookup, no blanket impls, no trait objects, no dynamic
 dispatch. Monomorphization is cached by `(template, type args)`; code-size
-mode may share instantiations via dictionaries where semantics allow.
+mode may share instantiations via dictionaries where semantics allow. The
+current implementation monomorphizes eagerly per reachable use in the
+frontend/IR pipeline into concrete IR/VM/native items shared by identical
+canonical type arguments.
 
 ## §03.3 Ownership, views, origins (summary)
 
