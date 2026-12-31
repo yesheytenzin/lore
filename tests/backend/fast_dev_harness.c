@@ -249,6 +249,13 @@ static int print_stats(LangIrModule *irm, const char *path) {
   printf("extra_register_writes=%zu\n", res.stats.extra_register_writes);
   printf("extra_register_reads=%zu\n", res.stats.extra_register_reads);
   printf("extra_register_spills=%zu\n", res.stats.extra_register_spills);
+  printf("callee_register_writes=%zu\n",
+         res.stats.callee_register_writes);
+  printf("callee_register_reads=%zu\n", res.stats.callee_register_reads);
+  printf("callee_register_preserves=%zu\n",
+         res.stats.callee_register_preserves);
+  printf("callee_register_spills=%zu\n",
+         res.stats.callee_register_spills);
   printf("slot_stores=%zu\n", res.stats.slot_stores);
   printf("slot_loads=%zu\n", res.stats.slot_loads);
   printf("slot_stores_elided=%zu\n", res.stats.slot_stores_elided);

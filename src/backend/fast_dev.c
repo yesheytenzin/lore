@@ -130,6 +130,58 @@ typedef enum FastPatchKind {
   X(MOV_RSI_R9, PATCH_NONE, 0, 0x4C, 0x89, 0xCE)                              \
   X(MOV_R8_R9, PATCH_NONE, 0, 0x4D, 0x89, 0xC8)                               \
   X(MOV_R9_R8, PATCH_NONE, 0, 0x4D, 0x89, 0xC1)                               \
+  /* --- callee-saved register moves (RBX, R12, R13) --- */                   \
+  X(MOV_RAX_RBX, PATCH_NONE, 0, 0x48, 0x89, 0xD8)                             \
+  X(MOV_RAX_R12, PATCH_NONE, 0, 0x4C, 0x89, 0xE0)                             \
+  X(MOV_RAX_R13, PATCH_NONE, 0, 0x4C, 0x89, 0xE8)                             \
+  X(MOV_RBX_RAX, PATCH_NONE, 0, 0x48, 0x89, 0xC3)                             \
+  X(MOV_R12_RAX, PATCH_NONE, 0, 0x49, 0x89, 0xC4)                             \
+  X(MOV_R13_RAX, PATCH_NONE, 0, 0x49, 0x89, 0xC5)                             \
+  X(MOV_RCX_RBX, PATCH_NONE, 0, 0x48, 0x89, 0xD9)                             \
+  X(MOV_RCX_R12, PATCH_NONE, 0, 0x4C, 0x89, 0xE1)                             \
+  X(MOV_RCX_R13, PATCH_NONE, 0, 0x4C, 0x89, 0xE9)                             \
+  X(MOV_RBX_RCX, PATCH_NONE, 0, 0x48, 0x89, 0xCB)                             \
+  X(MOV_R12_RCX, PATCH_NONE, 0, 0x49, 0x89, 0xCC)                             \
+  X(MOV_R13_RCX, PATCH_NONE, 0, 0x49, 0x89, 0xCD)                             \
+  X(MOV_RDX_RBX, PATCH_NONE, 0, 0x48, 0x89, 0xDA)                             \
+  X(MOV_RDX_R12, PATCH_NONE, 0, 0x4C, 0x89, 0xE2)                             \
+  X(MOV_RDX_R13, PATCH_NONE, 0, 0x4C, 0x89, 0xEA)                             \
+  X(MOV_RBX_RDX, PATCH_NONE, 0, 0x48, 0x89, 0xD3)                             \
+  X(MOV_R12_RDX, PATCH_NONE, 0, 0x49, 0x89, 0xD4)                             \
+  X(MOV_R13_RDX, PATCH_NONE, 0, 0x49, 0x89, 0xD5)                             \
+  X(MOV_RDI_RBX, PATCH_NONE, 0, 0x48, 0x89, 0xDF)                             \
+  X(MOV_RDI_R12, PATCH_NONE, 0, 0x4C, 0x89, 0xE7)                             \
+  X(MOV_RDI_R13, PATCH_NONE, 0, 0x4C, 0x89, 0xEF)                             \
+  X(MOV_RBX_RDI, PATCH_NONE, 0, 0x48, 0x89, 0xFB)                             \
+  X(MOV_R12_RDI, PATCH_NONE, 0, 0x49, 0x89, 0xFC)                             \
+  X(MOV_R13_RDI, PATCH_NONE, 0, 0x49, 0x89, 0xFD)                             \
+  X(MOV_RSI_RBX, PATCH_NONE, 0, 0x48, 0x89, 0xDE)                             \
+  X(MOV_RSI_R12, PATCH_NONE, 0, 0x4C, 0x89, 0xE6)                             \
+  X(MOV_RSI_R13, PATCH_NONE, 0, 0x4C, 0x89, 0xEE)                             \
+  X(MOV_RBX_RSI, PATCH_NONE, 0, 0x48, 0x89, 0xF3)                             \
+  X(MOV_R12_RSI, PATCH_NONE, 0, 0x49, 0x89, 0xF4)                             \
+  X(MOV_R13_RSI, PATCH_NONE, 0, 0x49, 0x89, 0xF5)                             \
+  X(MOV_R8_RBX, PATCH_NONE, 0, 0x49, 0x89, 0xD8)                              \
+  X(MOV_R8_R12, PATCH_NONE, 0, 0x4D, 0x89, 0xE0)                              \
+  X(MOV_R8_R13, PATCH_NONE, 0, 0x4D, 0x89, 0xE8)                              \
+  X(MOV_R9_RBX, PATCH_NONE, 0, 0x49, 0x89, 0xD9)                              \
+  X(MOV_R9_R12, PATCH_NONE, 0, 0x4D, 0x89, 0xE1)                              \
+  X(MOV_R9_R13, PATCH_NONE, 0, 0x4D, 0x89, 0xE9)                              \
+  X(MOV_RBX_R8, PATCH_NONE, 0, 0x4C, 0x89, 0xC3)                              \
+  X(MOV_R12_R8, PATCH_NONE, 0, 0x4D, 0x89, 0xC4)                              \
+  X(MOV_R13_R8, PATCH_NONE, 0, 0x4D, 0x89, 0xC5)                              \
+  X(MOV_RBX_R9, PATCH_NONE, 0, 0x4C, 0x89, 0xCB)                              \
+  X(MOV_R12_R9, PATCH_NONE, 0, 0x4D, 0x89, 0xCC)                              \
+  X(MOV_R13_R9, PATCH_NONE, 0, 0x4D, 0x89, 0xCD)                              \
+  X(MOV_RBX_TO_RBP, PATCH_DISP32, 3, 0x48, 0x89, 0x9D, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_R12_TO_RBP, PATCH_DISP32, 3, 0x4C, 0x89, 0xA5, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_R13_TO_RBP, PATCH_DISP32, 3, 0x4C, 0x89, 0xAD, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RBP_TO_RBX, PATCH_DISP32, 3, 0x48, 0x8B, 0x9D, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RBP_TO_R12, PATCH_DISP32, 3, 0x4C, 0x8B, 0xA5, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_RBP_TO_R13, PATCH_DISP32, 3, 0x4C, 0x8B, 0xAD, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_IMM64_RBX, PATCH_IMM64, 2, 0x48, 0xBB, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_IMM64_R12, PATCH_IMM64, 2, 0x49, 0xBC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV_IMM64_R13, PATCH_IMM64, 2, 0x49, 0xBD, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
   /* --- 64-bit immediates --- */                                             \
   X(MOV_IMM64_RAX, PATCH_IMM64, 2, 0x48, 0xB8, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
   X(MOV_IMM64_RCX, PATCH_IMM64, 2, 0x48, 0xB9, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00) \
@@ -991,13 +1043,25 @@ typedef struct FdLineRow {
   size_t seq; /* per-function sequence ordinal */
 } FdLineRow;
 
+#define FD_CS_REGS 3u
+
+typedef struct FdInsert {
+  size_t off;
+  uint8_t bytes[7u * FD_CS_REGS];
+  size_t len;
+} FdInsert;
+
 typedef struct Fd {
   int shared_runtime; /* resolve alloc/print/string helpers from shared librt */
+  int object_mode; /* ET_REL layout: descriptors in writable .data for PIE/so */
   Buf code;
   Buf data;
   FdFixup *fixups;
   size_t n_fixups;
   size_t cap_fixups;
+  FdInsert *inserts;
+  size_t n_inserts;
+  size_t cap_inserts;
   FdDataReloc *drelocs;
   size_t n_drelocs;
   size_t cap_drelocs;
@@ -1552,6 +1616,16 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
     return 1;
   }
   fd_data_align(fd, 8u);
+  /* Executables keep descriptors inside the read-only blob (maps to an
+   * R-only PT_LOAD).  Objects instead place descriptors in writable .data
+   * so their R_X86_64_64 string-pointer relocations are PIE/shared-safe and
+   * the linker can turn them into R_X86_64_RELATIVE dynamic relocations. */
+  if (fd->object_mode) {
+    if (fd->failed) {
+      return 1;
+    }
+    fd->rodata_len = fd->data.len;
+  }
   for (size_t i = 0; i < mod->n_strings; i++) {
     size_t off = fd_data_zeros(fd, 16u);
     fd->str_desc[i] = off;
@@ -1566,13 +1640,15 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
   if (fd->failed) {
     return 1;
   }
-  /* Seal the read-only blob before any writable state so literals, trap
-   * messages and string descriptors can be mapped into an R-only PT_LOAD. */
   fd_data_align(fd, 8u);
   if (fd->failed) {
     return 1;
   }
-  fd->rodata_len = fd->data.len;
+  if (!fd->object_mode) {
+    /* Seal the read-only blob before any writable state so literals, trap
+     * messages and string descriptors can be mapped into an R-only PT_LOAD. */
+    fd->rodata_len = fd->data.len;
+  }
   /* Writable initialized state (0 in the file, materialised by the PT_LOAD)
    * lives in .data ahead of the zero-initialised .bss globals. */
   fd->off_heap_cur = fd_data_zeros(fd, 8u);
@@ -2294,6 +2370,15 @@ typedef struct EmitCtx {
   size_t r8_slot;
   int r9_valid;
   size_t r9_slot;
+  /* Callee-saved register pool (RBX, R12, R13).  Like R8/R9 these cache
+   * live operand-stack slots, but they survive calls to user functions and
+   * runtime helpers (saved lazily into reserved frame slots on first use and
+   * restored in the epilogue).  cache_prepare_call moves live-below-call
+   * cached values here instead of spilling them to frame slots. */
+  int cs_valid[FD_CS_REGS];
+  size_t cs_slot[FD_CS_REGS];
+  int cs_dirty[FD_CS_REGS];
+  int in_call_args; /* ABI arg registers may already hold values */
   /* Liveness row used by store-elision decisions (NULL = store always). */
   const unsigned char *live_row;
   size_t live_words;
@@ -2311,6 +2396,10 @@ static int32_t fn_slot_off(const EmitCtx *g, size_t slot) {
 
 static int32_t fn_out_off(const EmitCtx *g, size_t spill) {
   return (int32_t)(-(int64_t)g->framesize + (int64_t)(8u * spill));
+}
+
+static int32_t fn_cs_save_off(const EmitCtx *g, size_t idx) {
+  return fn_slot_off(g, g->an.max_depth + idx);
 }
 
 static int slot_must_store(const EmitCtx *g, size_t slot) {
@@ -2400,6 +2489,287 @@ static FastTpl r9_to_dest(FastTpl tpl) {
     default:
       return TPL_COUNT;
   }
+}
+
+static FastTpl cs_to_dest(size_t idx, FastTpl tpl) {
+  static const FastTpl k_rax[FD_CS_REGS] = {TPL_MOV_RAX_RBX, TPL_MOV_RAX_R12,
+                                            TPL_MOV_RAX_R13};
+  static const FastTpl k_rdx[FD_CS_REGS] = {TPL_MOV_RDX_RBX, TPL_MOV_RDX_R12,
+                                            TPL_MOV_RDX_R13};
+  static const FastTpl k_rcx[FD_CS_REGS] = {TPL_MOV_RCX_RBX, TPL_MOV_RCX_R12,
+                                            TPL_MOV_RCX_R13};
+  static const FastTpl k_rdi[FD_CS_REGS] = {TPL_MOV_RDI_RBX, TPL_MOV_RDI_R12,
+                                            TPL_MOV_RDI_R13};
+  static const FastTpl k_rsi[FD_CS_REGS] = {TPL_MOV_RSI_RBX, TPL_MOV_RSI_R12,
+                                            TPL_MOV_RSI_R13};
+  static const FastTpl k_r8[FD_CS_REGS] = {TPL_MOV_R8_RBX, TPL_MOV_R8_R12,
+                                           TPL_MOV_R8_R13};
+  static const FastTpl k_r9[FD_CS_REGS] = {TPL_MOV_R9_RBX, TPL_MOV_R9_R12,
+                                           TPL_MOV_R9_R13};
+  if (idx >= FD_CS_REGS) {
+    return TPL_COUNT;
+  }
+  switch (tpl) {
+    case TPL_MOV_RBP_TO_RAX:
+      return k_rax[idx];
+    case TPL_MOV_RBP_TO_RDX:
+      return k_rdx[idx];
+    case TPL_MOV_RBP_TO_RCX:
+      return k_rcx[idx];
+    case TPL_MOV_RBP_TO_RDI:
+      return k_rdi[idx];
+    case TPL_MOV_RBP_TO_RSI:
+      return k_rsi[idx];
+    case TPL_MOV_RBP_TO_R8:
+      return k_r8[idx];
+    case TPL_MOV_RBP_TO_R9:
+      return k_r9[idx];
+    default:
+      return TPL_COUNT;
+  }
+}
+
+static FastTpl cs_from_rax_tpl(size_t idx) {
+  static const FastTpl k[FD_CS_REGS] = {TPL_MOV_RBX_RAX, TPL_MOV_R12_RAX,
+                                        TPL_MOV_R13_RAX};
+  return idx < FD_CS_REGS ? k[idx] : TPL_COUNT;
+}
+
+static FastTpl cs_from_rdx_tpl(size_t idx) {
+  static const FastTpl k[FD_CS_REGS] = {TPL_MOV_RBX_RDX, TPL_MOV_R12_RDX,
+                                        TPL_MOV_R13_RDX};
+  return idx < FD_CS_REGS ? k[idx] : TPL_COUNT;
+}
+
+static FastTpl cs_from_r8_tpl(size_t idx) {
+  static const FastTpl k[FD_CS_REGS] = {TPL_MOV_RBX_R8, TPL_MOV_R12_R8,
+                                        TPL_MOV_R13_R8};
+  return idx < FD_CS_REGS ? k[idx] : TPL_COUNT;
+}
+
+static FastTpl cs_from_r9_tpl(size_t idx) {
+  static const FastTpl k[FD_CS_REGS] = {TPL_MOV_RBX_R9, TPL_MOV_R12_R9,
+                                        TPL_MOV_R13_R9};
+  return idx < FD_CS_REGS ? k[idx] : TPL_COUNT;
+}
+
+static FastTpl cs_load_tpl(size_t idx) {
+  static const FastTpl k[FD_CS_REGS] = {TPL_MOV_RBP_TO_RBX, TPL_MOV_RBP_TO_R12,
+                                        TPL_MOV_RBP_TO_R13};
+  return idx < FD_CS_REGS ? k[idx] : TPL_COUNT;
+}
+
+static FastTpl cs_store_tpl(size_t idx) {
+  static const FastTpl k[FD_CS_REGS] = {TPL_MOV_RBX_TO_RBP, TPL_MOV_R12_TO_RBP,
+                                        TPL_MOV_R13_TO_RBP};
+  return idx < FD_CS_REGS ? k[idx] : TPL_COUNT;
+}
+
+static FastTpl cs_imm_tpl(size_t idx) {
+  static const FastTpl k[FD_CS_REGS] = {TPL_MOV_IMM64_RBX, TPL_MOV_IMM64_R12,
+                                        TPL_MOV_IMM64_R13};
+  return idx < FD_CS_REGS ? k[idx] : TPL_COUNT;
+}
+
+static void cs_note_write(EmitCtx *g, size_t idx) {
+  if (idx >= FD_CS_REGS || g->cs_dirty[idx]) {
+    return;
+  }
+  g->fd->stats.callee_register_writes++;
+  g->cs_dirty[idx] = 1;
+}
+
+static void evict_cs(EmitCtx *g, size_t idx) {
+  if (idx >= FD_CS_REGS || !g->cs_valid[idx]) {
+    return;
+  }
+  if (slot_must_store(g, g->cs_slot[idx])) {
+    g->fd->stats.slot_stores++;
+    g->fd->stats.callee_register_spills++;
+    fd_disp(g->fd, cs_store_tpl(idx), fn_slot_off(g, g->cs_slot[idx]));
+  } else {
+    g->fd->stats.slot_stores_elided++;
+  }
+  g->cs_valid[idx] = 0;
+}
+
+static int cs_find_slot(const EmitCtx *g, size_t slot) {
+  for (size_t i = 0; i < FD_CS_REGS; i++) {
+    if (g->cs_valid[i] && g->cs_slot[i] == slot) {
+      return (int)i;
+    }
+  }
+  return -1;
+}
+
+static int cs_find_free(const EmitCtx *g) {
+  for (size_t i = 0; i < FD_CS_REGS; i++) {
+    if (!g->cs_valid[i]) {
+      return (int)i;
+    }
+  }
+  return -1;
+}
+
+static void cache_drop_cs_slot(EmitCtx *g, size_t slot) {
+  for (size_t i = 0; i < FD_CS_REGS; i++) {
+    if (g->cs_valid[i] && g->cs_slot[i] == slot) {
+      g->cs_valid[i] = 0;
+    }
+  }
+}
+
+static void cache_assign_cs(EmitCtx *g, size_t idx, size_t slot) {
+  cs_note_write(g, idx);
+  g->cs_valid[idx] = 1;
+  g->cs_slot[idx] = slot;
+}
+
+static int cache_place_in_cs(EmitCtx *g, size_t slot) {
+  int existing = cs_find_slot(g, slot);
+  if (existing >= 0) {
+    return existing;
+  }
+  int idx = cs_find_free(g);
+  if (idx < 0) {
+    idx = 0; /* deterministic victim: lowest-numbered callee reg */
+    evict_cs(g, (size_t)idx);
+  }
+  cache_assign_cs(g, (size_t)idx, slot);
+  return idx;
+}
+
+/* Move a cached caller-saved/vconst slot value into a callee-saved register
+ * (allocating or spilling a victim when necessary).  Returns 1 on success;
+ * `existed` is set when the slot already had a callee-saved home. */
+static int cache_move_slot_to_cs(EmitCtx *g, size_t slot, int *existed) {
+  int ci = cs_find_slot(g, slot);
+  if (ci >= 0) {
+    if (existed != NULL) {
+      *existed = 1;
+    }
+    return ci;
+  }
+  if (existed != NULL) {
+    *existed = 0;
+  }
+  int idx = cache_place_in_cs(g, slot);
+  if (g->rax_valid && g->rax_slot == slot) {
+    if (g->rax_const_valid) {
+      fd_imm64(g->fd, cs_imm_tpl((size_t)idx), g->rax_const);
+    } else {
+      fd_plain(g->fd, cs_from_rax_tpl((size_t)idx));
+    }
+    g->rax_valid = 0;
+    g->rax_const_valid = 0;
+  } else if (g->rdx_valid && g->rdx_slot == slot) {
+    fd_plain(g->fd, cs_from_rdx_tpl((size_t)idx));
+    g->rdx_valid = 0;
+  } else if (g->r8_valid && g->r8_slot == slot) {
+    fd_plain(g->fd, cs_from_r8_tpl((size_t)idx));
+    g->r8_valid = 0;
+  } else if (g->r9_valid && g->r9_slot == slot) {
+    fd_plain(g->fd, cs_from_r9_tpl((size_t)idx));
+    g->r9_valid = 0;
+  } else if (g->vconst_valid && g->vconst_slot == slot) {
+    fd_imm64(g->fd, cs_imm_tpl((size_t)idx), g->vconst);
+    g->vconst_valid = 0;
+  }
+  return idx;
+}
+
+/* Clear caller-saved/virtual cache state but retain callee-saved homes for
+ * slots below `base` (fused stubs and helpers preserve RBX/R12/R13). */
+static void cache_drop_caller_keep_cs(EmitCtx *g, size_t base) {
+  g->rax_valid = 0;
+  g->rax_const_valid = 0;
+  g->rdx_valid = 0;
+  g->r8_valid = 0;
+  g->r9_valid = 0;
+  g->vconst_valid = 0;
+  for (size_t i = 0; i < FD_CS_REGS; i++) {
+    if (g->cs_valid[i] && g->cs_slot[i] >= base) {
+      g->cs_valid[i] = 0;
+    }
+  }
+}
+
+static void cache_preserve_below_to_cs(EmitCtx *g, size_t boundary,
+                                       const unsigned char *row) {
+  const unsigned char *saved = g->live_row;
+  g->live_row = row;
+  for (int pass = 0; pass < 5; pass++) {
+    size_t slot = 0;
+    int found = 0;
+    switch (pass) {
+      case 0:
+        if (g->rax_valid && g->rax_slot < boundary) {
+          slot = g->rax_slot;
+          found = 1;
+        }
+        break;
+      case 1:
+        if (g->rdx_valid && g->rdx_slot < boundary) {
+          slot = g->rdx_slot;
+          found = 1;
+        }
+        break;
+      case 2:
+        if (g->r8_valid && g->r8_slot < boundary) {
+          slot = g->r8_slot;
+          found = 1;
+        }
+        break;
+      case 3:
+        if (g->r9_valid && g->r9_slot < boundary) {
+          slot = g->r9_slot;
+          found = 1;
+        }
+        break;
+      default:
+        if (g->vconst_valid && g->vconst_slot < boundary) {
+          slot = g->vconst_slot;
+          found = 1;
+        }
+        break;
+    }
+    if (!found) {
+      continue;
+    }
+    if (!slot_must_store(g, slot)) {
+      g->fd->stats.slot_stores_elided++;
+      if (pass == 0) {
+        g->rax_valid = 0;
+        g->rax_const_valid = 0;
+      } else if (pass == 1) {
+        g->rdx_valid = 0;
+      } else if (pass == 2) {
+        g->r8_valid = 0;
+      } else if (pass == 3) {
+        g->r9_valid = 0;
+      } else {
+        g->vconst_valid = 0;
+      }
+      continue;
+    }
+    int existed = 0;
+    (void)cache_move_slot_to_cs(g, slot, &existed);
+    if (existed) {
+      if (pass == 0) {
+        g->rax_valid = 0;
+        g->rax_const_valid = 0;
+      } else if (pass == 1) {
+        g->rdx_valid = 0;
+      } else if (pass == 2) {
+        g->r8_valid = 0;
+      } else if (pass == 3) {
+        g->r9_valid = 0;
+      } else {
+        g->vconst_valid = 0;
+      }
+    }
+  }
+  g->live_row = saved;
 }
 
 static FastTpl imm_to_dest(FastTpl tpl) {
@@ -2513,8 +2883,80 @@ static void evict_r9(EmitCtx *g) {
   g->r9_valid = 0;
 }
 
+/* Preserve a live RAX value by moving it into a free register instead of
+ * spilling to its canonical frame slot.  Returns 1 when RAX was freed. */
+static int cache_relocate_rax(EmitCtx *g) {
+  if (!g->rax_valid) {
+    return 1;
+  }
+  if (!slot_must_store(g, g->rax_slot)) {
+    g->fd->stats.slot_stores_elided++;
+    g->rax_valid = 0;
+    g->rax_const_valid = 0;
+    return 1;
+  }
+  size_t slot = g->rax_slot;
+  if (g->in_call_args) {
+    /* Argument registers may already hold values; only a callee-saved
+     * register (never an ABI argument register) is safe to relocate to. */
+    int ci = cs_find_free(g);
+    if (ci >= 0) {
+      fd_plain(g->fd, cs_from_rax_tpl((size_t)ci));
+      cache_assign_cs(g, (size_t)ci, slot);
+      g->rax_valid = 0;
+      g->rax_const_valid = 0;
+      return 1;
+    }
+    return 0;
+  }
+  if (!g->rdx_valid) {
+    fd_plain(g->fd, TPL_MOV_RDX_RAX);
+    g->rdx_valid = 1;
+    g->rdx_slot = slot;
+    g->rax_valid = 0;
+    g->rax_const_valid = 0;
+    return 1;
+  }
+  if (!g->r8_valid) {
+    fd_plain(g->fd, TPL_MOV_R8_RAX);
+    g->r8_valid = 1;
+    g->r8_slot = slot;
+    g->rax_valid = 0;
+    g->rax_const_valid = 0;
+    g->fd->stats.extra_register_writes++;
+    return 1;
+  }
+  if (!g->r9_valid) {
+    fd_plain(g->fd, TPL_MOV_R9_RAX);
+    g->r9_valid = 1;
+    g->r9_slot = slot;
+    g->rax_valid = 0;
+    g->rax_const_valid = 0;
+    g->fd->stats.extra_register_writes++;
+    return 1;
+  }
+  int ci = cs_find_free(g);
+  if (ci >= 0) {
+    fd_plain(g->fd, cs_from_rax_tpl((size_t)ci));
+    cache_assign_cs(g, (size_t)ci, slot);
+    g->rax_valid = 0;
+    g->rax_const_valid = 0;
+    return 1;
+  }
+  return 0;
+}
+
+static void make_rax_free(EmitCtx *g) {
+  if (!cache_relocate_rax(g)) {
+    evict_rax(g);
+  }
+}
+
 /* Canonicalise every cached value (live slots only) and clear the cache. */
 static void cache_flush(EmitCtx *g) {
+  for (size_t i = 0; i < FD_CS_REGS; i++) {
+    evict_cs(g, i);
+  }
   if (g->r9_valid) {
     evict_r9(g);
   }
@@ -2545,6 +2987,9 @@ static void cache_drop(EmitCtx *g) {
   g->r8_valid = 0;
   g->r9_valid = 0;
   g->vconst_valid = 0;
+  for (size_t i = 0; i < FD_CS_REGS; i++) {
+    g->cs_valid[i] = 0;
+  }
 }
 
 /* Consume a single slot's cached value without storing it to the frame. */
@@ -2565,17 +3010,37 @@ static void cache_discard_slot(EmitCtx *g, size_t slot) {
   if (g->r9_valid && g->r9_slot == slot) {
     g->r9_valid = 0;
   }
+  cache_drop_cs_slot(g, slot);
 }
 
 /* Flush cached slots strictly below `base` (live ones stored) and drop
  * cached argument slots >= base.  Used before calls/syscalls that clobber
  * RAX and all other caller-saved registers. */
 static void cache_prepare_call(EmitCtx *g, size_t base) {
+  /* Callee-saved registers survive the call.  Keep live-below-base values
+   * already resident there; drop consumed/dead entries. */
+  for (size_t i = 0; i < FD_CS_REGS; i++) {
+    if (!g->cs_valid[i]) {
+      continue;
+    }
+    if (g->cs_slot[i] >= base) {
+      g->cs_valid[i] = 0;
+    } else if (!slot_must_store(g, g->cs_slot[i])) {
+      g->fd->stats.slot_stores_elided++;
+      g->cs_valid[i] = 0;
+    } else {
+      g->fd->stats.callee_register_preserves++;
+    }
+  }
   if (g->r9_valid) {
     if (g->r9_slot < base && slot_must_store(g, g->r9_slot)) {
-      g->fd->stats.slot_stores++;
-      g->fd->stats.extra_register_spills++;
-      fd_disp(g->fd, TPL_MOV_R9_TO_RBP, fn_slot_off(g, g->r9_slot));
+      if (cs_find_slot(g, g->r9_slot) >= 0) {
+        g->fd->stats.callee_register_preserves++;
+      } else {
+        int idx = cache_place_in_cs(g, g->r9_slot);
+        fd_plain(g->fd, cs_from_r9_tpl((size_t)idx));
+        g->fd->stats.callee_register_preserves++;
+      }
     } else if (g->r9_slot < base) {
       g->fd->stats.slot_stores_elided++;
     }
@@ -2583,9 +3048,13 @@ static void cache_prepare_call(EmitCtx *g, size_t base) {
   }
   if (g->r8_valid) {
     if (g->r8_slot < base && slot_must_store(g, g->r8_slot)) {
-      g->fd->stats.slot_stores++;
-      g->fd->stats.extra_register_spills++;
-      fd_disp(g->fd, TPL_MOV_R8_TO_RBP, fn_slot_off(g, g->r8_slot));
+      if (cs_find_slot(g, g->r8_slot) >= 0) {
+        g->fd->stats.callee_register_preserves++;
+      } else {
+        int idx = cache_place_in_cs(g, g->r8_slot);
+        fd_plain(g->fd, cs_from_r8_tpl((size_t)idx));
+        g->fd->stats.callee_register_preserves++;
+      }
     } else if (g->r8_slot < base) {
       g->fd->stats.slot_stores_elided++;
     }
@@ -2593,8 +3062,13 @@ static void cache_prepare_call(EmitCtx *g, size_t base) {
   }
   if (g->rdx_valid) {
     if (g->rdx_slot < base && slot_must_store(g, g->rdx_slot)) {
-      g->fd->stats.slot_stores++;
-      fd_disp(g->fd, TPL_MOV_RDX_TO_RBP, fn_slot_off(g, g->rdx_slot));
+      if (cs_find_slot(g, g->rdx_slot) >= 0) {
+        g->fd->stats.callee_register_preserves++;
+      } else {
+        int idx = cache_place_in_cs(g, g->rdx_slot);
+        fd_plain(g->fd, cs_from_rdx_tpl((size_t)idx));
+        g->fd->stats.callee_register_preserves++;
+      }
     } else if (g->rdx_slot < base) {
       g->fd->stats.slot_stores_elided++;
     }
@@ -2602,7 +3076,17 @@ static void cache_prepare_call(EmitCtx *g, size_t base) {
   }
   if (g->rax_valid) {
     if (g->rax_slot < base && slot_must_store(g, g->rax_slot)) {
-      emit_store_slot_rax(g, g->rax_slot);
+      if (cs_find_slot(g, g->rax_slot) >= 0) {
+        g->fd->stats.callee_register_preserves++;
+      } else {
+        int idx = cache_place_in_cs(g, g->rax_slot);
+        if (g->rax_const_valid) {
+          fd_imm64(g->fd, cs_imm_tpl((size_t)idx), g->rax_const);
+        } else {
+          fd_plain(g->fd, cs_from_rax_tpl((size_t)idx));
+        }
+        g->fd->stats.callee_register_preserves++;
+      }
     } else if (g->rax_slot < base) {
       g->fd->stats.slot_stores_elided++;
     }
@@ -2612,7 +3096,13 @@ static void cache_prepare_call(EmitCtx *g, size_t base) {
   if (g->vconst_valid) {
     if (g->vconst_slot < base) {
       if (slot_must_store(g, g->vconst_slot)) {
-        emit_const_store_slot(g, g->vconst_slot, g->vconst);
+        if (cs_find_slot(g, g->vconst_slot) >= 0) {
+          g->fd->stats.callee_register_preserves++;
+        } else {
+          int idx = cache_place_in_cs(g, g->vconst_slot);
+          fd_imm64(g->fd, cs_imm_tpl((size_t)idx), g->vconst);
+          g->fd->stats.callee_register_preserves++;
+        }
       } else {
         g->fd->stats.slot_stores_elided++;
       }
@@ -2635,6 +3125,11 @@ static void cache_set_result(EmitCtx *g, size_t slot) {
   }
   if (g->r9_valid && g->r9_slot >= slot) {
     g->r9_valid = 0;
+  }
+  for (size_t i = 0; i < FD_CS_REGS; i++) {
+    if (g->cs_valid[i] && g->cs_slot[i] >= slot) {
+      g->cs_valid[i] = 0;
+    }
   }
   g->rax_valid = 1;
   g->rax_slot = slot;
@@ -2670,6 +3165,7 @@ static void set_vconst(EmitCtx *g, size_t slot, uint64_t value) {
   if (g->r9_valid && g->r9_slot == slot) {
     g->r9_valid = 0;
   }
+  cache_drop_cs_slot(g, slot);
   g->vconst_valid = 1;
   g->vconst_slot = slot;
   g->vconst = value;
@@ -2727,7 +3223,21 @@ static void force_rax_slot(EmitCtx *g, size_t slot) {
     g->fd->stats.extra_register_reads++;
     return;
   }
-  evict_rax(g);
+  {
+    int ci = cs_find_slot(g, slot);
+    if (ci >= 0) {
+      evict_rax(g);
+      fd_plain(g->fd, cs_to_dest((size_t)ci, TPL_MOV_RBP_TO_RAX));
+      g->cs_valid[ci] = 0;
+      g->rax_valid = 1;
+      g->rax_slot = slot;
+      g->rax_const_valid = 0;
+      g->fd->stats.accumulator_reads++;
+      g->fd->stats.callee_register_reads++;
+      return;
+    }
+  }
+  make_rax_free(g);
   fd_disp(g->fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(g, slot));
   g->fd->stats.slot_loads++;
   g->rax_valid = 1;
@@ -2750,6 +3260,7 @@ static void emit_load_slot(EmitCtx *g, size_t slot, FastTpl tpl) {
   int was_rdx = g->rdx_valid && g->rdx_slot == slot;
   int was_r8 = g->r8_valid && g->r8_slot == slot;
   int was_r9 = g->r9_valid && g->r9_slot == slot;
+  int was_cs = cs_find_slot(g, slot);
   if (tpl == TPL_MOV_RBP_TO_RDX && !was_rdx) {
     evict_rdx(g); /* destination RDX clobbers any unrelated cached value */
   }
@@ -2762,7 +3273,7 @@ static void emit_load_slot(EmitCtx *g, size_t slot, FastTpl tpl) {
   if (tpl == TPL_MOV_RBP_TO_RAX) {
     if (was_vconst) {
       uint64_t val = g->vconst;
-      evict_rax(g);
+      make_rax_free(g);
       emit_imm_rax(g, val);
       g->fd->stats.accumulator_reads++;
       g->vconst_valid = 0;
@@ -2771,24 +3282,30 @@ static void emit_load_slot(EmitCtx *g, size_t slot, FastTpl tpl) {
       g->rax_valid = 0;
       g->rax_const_valid = 0;
     } else if (was_rdx) {
-      evict_rax(g);
+      make_rax_free(g);
       fd_plain(fd, TPL_MOV_RAX_RDX);
       g->rdx_valid = 0;
       g->fd->stats.accumulator_reads++;
     } else if (was_r8) {
-      evict_rax(g);
+      make_rax_free(g);
       fd_plain(fd, TPL_MOV_RAX_R8);
       g->r8_valid = 0;
       g->fd->stats.accumulator_reads++;
       g->fd->stats.extra_register_reads++;
     } else if (was_r9) {
-      evict_rax(g);
+      make_rax_free(g);
       fd_plain(fd, TPL_MOV_RAX_R9);
       g->r9_valid = 0;
       g->fd->stats.accumulator_reads++;
       g->fd->stats.extra_register_reads++;
+    } else if (was_cs >= 0) {
+      make_rax_free(g);
+      fd_plain(fd, cs_to_dest((size_t)was_cs, TPL_MOV_RBP_TO_RAX));
+      g->cs_valid[was_cs] = 0;
+      g->fd->stats.accumulator_reads++;
+      g->fd->stats.callee_register_reads++;
     } else {
-      evict_rax(g);
+      make_rax_free(g);
       fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(g, slot));
       g->fd->stats.slot_loads++;
     }
@@ -2872,6 +3389,19 @@ static void emit_load_slot(EmitCtx *g, size_t slot, FastTpl tpl) {
     g->r9_valid = 0;
     return;
   }
+  if (was_cs >= 0) {
+    FastTpl from_cs = cs_to_dest((size_t)was_cs, tpl);
+    if (from_cs != TPL_COUNT) {
+      fd_plain(fd, from_cs);
+    } else {
+      fd_disp(fd, tpl, fn_slot_off(g, slot));
+      g->fd->stats.slot_loads++;
+    }
+    g->fd->stats.accumulator_reads++;
+    g->fd->stats.callee_register_reads++;
+    g->cs_valid[was_cs] = 0;
+    return;
+  }
   fd_disp(fd, tpl, fn_slot_off(g, slot));
   g->fd->stats.slot_loads++;
 }
@@ -2920,6 +3450,17 @@ static void emit_load_binop_operands(EmitCtx *g, size_t lhs_slot,
     g->fd->stats.accumulator_reads++;
     g->fd->stats.extra_register_reads++;
     return;
+  }
+  {
+    int ci = cs_find_slot(g, rhs_slot);
+    if (ci >= 0) {
+      force_rax_slot(g, lhs_slot);
+      fd_plain(fd, cs_to_dest((size_t)ci, TPL_MOV_RBP_TO_RCX));
+      g->cs_valid[ci] = 0;
+      g->fd->stats.accumulator_reads++;
+      g->fd->stats.callee_register_reads++;
+      return;
+    }
   }
   fd_disp(fd, TPL_MOV_RBP_TO_RCX, fn_slot_off(g, rhs_slot));
   g->fd->stats.slot_loads++;
@@ -4077,6 +4618,9 @@ static void emit_compare_value(EmitCtx *g, const LangIrInstr *in,
  * compare-branch templates.  Returns 1 when emitted.  The caller has
  * already verified the pattern and that the comparison result slot is dead
  * after the branch. */
+static void cache_flush_below(EmitCtx *g, size_t boundary,
+                              const unsigned char *row, int to_cs);
+
 static int emit_compare_branch(EmitCtx *g, const LangIrInstr *cmp,
                                const LangIrInstr *br, size_t d,
                                size_t label, const unsigned char *br_live) {
@@ -4090,20 +4634,7 @@ static int emit_compare_branch(EmitCtx *g, const LangIrInstr *cmp,
   size_t rhs = d - 1u;
   /* Canonicalise cached values below the operands (live into the branch)
    * before we consume the operand registers. */
-  const unsigned char *saved_live = g->live_row;
-  g->live_row = br_live;
-  if (g->rax_valid && g->rax_slot < lhs) {
-    evict_rax(g);
-  }
-  if (g->vconst_valid && g->vconst_slot < lhs) {
-    if (slot_must_store(g, g->vconst_slot)) {
-      emit_const_store_slot(g, g->vconst_slot, g->vconst);
-    } else {
-      g->fd->stats.slot_stores_elided++;
-    }
-    g->vconst_valid = 0;
-  }
-  g->live_row = saved_live;
+  cache_flush_below(g, lhs, br_live, 0);
   Fd *fd = g->fd;
   if (g->vconst_valid && g->vconst_slot == rhs &&
       (!is64 || fd_const_fits_simm32(g->vconst))) {
@@ -4217,6 +4748,8 @@ static void emit_user_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
   size_t gi = 0;
   size_t xi = 0;
   size_t spill = 0;
+  int saved_call_args = g->in_call_args;
+  g->in_call_args = 1;
   for (size_t k = 0; k < n; k++) {
     uint32_t pt = callee->param_types[k];
     if (pt == LIR_T_F64) {
@@ -4241,6 +4774,7 @@ static void emit_user_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
     }
   }
   cache_prepare_call(g, base);
+  g->in_call_args = saved_call_args;
   char name[160];
   fn_symbol_name(g->mod, in->a, name, sizeof(name));
   fd_emit_call(fd, name);
@@ -4596,7 +5130,7 @@ static int emit_fused_load_op_store(EmitCtx *g, const LangIrInstr *ld,
 }
 
 static void cache_flush_below(EmitCtx *g, size_t boundary,
-                              const unsigned char *row);
+                              const unsigned char *row, int to_cs);
 
 /* Fuse `LOAD_LOCAL x; STORE_LOCAL y` (or its expression-statement form
  * `LOAD_LOCAL x; DUP; STORE_LOCAL y; POP`) into one copy-local stub. */
@@ -4604,8 +5138,8 @@ static int emit_fused_local_copy(EmitCtx *g, const LangIrInstr *ld,
                                  const LangIrInstr *st, size_t depth,
                                  const unsigned char *after_live) {
   (void)ld;
-  cache_flush_below(g, depth, after_live);
-  cache_drop(g);
+  cache_flush_below(g, depth, after_live, 1);
+  cache_drop_caller_keep_cs(g, depth);
   int32_t d1 = fn_local_off(g, ld->a);
   int32_t d2 = fn_local_off(g, st->a);
   uint64_t imms[4] = {(uint64_t)(uint32_t)d1, (uint64_t)(uint32_t)d2, 0, 0};
@@ -4666,8 +5200,8 @@ static int emit_fused_llos(EmitCtx *g, const LangIrInstr *ld1,
   /* Canonicalise/cache-flush everything below the operand stack depth; the
    * intermediate slots d/d+1 never reach the stack and the fused stub uses
    * RAX/RDX as scratch. */
-  cache_flush_below(g, depth, after_live);
-  cache_drop(g);
+  cache_flush_below(g, depth, after_live, 1);
+  cache_drop_caller_keep_cs(g, depth);
   int32_t d1 = fn_local_off(g, ld1->a);
   int32_t d2 = fn_local_off(g, ld2->a);
   int32_t d3 = fn_local_off(g, st->a);
@@ -4690,11 +5224,22 @@ static int emit_fused_llos(EmitCtx *g, const LangIrInstr *ld1,
 }
 
 /* Flush cached values in slots strictly below `boundary` using `row` for the
- * store-liveness decision, leaving cached operand slots >= boundary intact. */
+ * store-liveness decision, leaving cached operand slots >= boundary intact.
+ * With `to_cs` nonzero, live values are preserved in callee-saved registers
+ * instead of being written to frame slots (safe across fused stubs). */
 static void cache_flush_below(EmitCtx *g, size_t boundary,
-                              const unsigned char *row) {
+                              const unsigned char *row, int to_cs) {
+  if (to_cs) {
+    cache_preserve_below_to_cs(g, boundary, row);
+    return;
+  }
   const unsigned char *saved = g->live_row;
   g->live_row = row;
+  for (size_t i = 0; i < FD_CS_REGS; i++) {
+    if (g->cs_valid[i] && g->cs_slot[i] < boundary) {
+      evict_cs(g, i);
+    }
+  }
   if (g->r9_valid && g->r9_slot < boundary) {
     evict_r9(g);
   }
@@ -4731,8 +5276,8 @@ static void preflush_canonical(EmitCtx *g, size_t pos) {
  * cached representation and leave RAX/RDX/vconst empty. */
 static void fused_cache_reset(EmitCtx *g, size_t base,
                               const unsigned char *row) {
-  cache_flush_below(g, base, row);
-  cache_drop(g);
+  cache_flush_below(g, base, row, 1);
+  cache_drop_caller_keep_cs(g, base);
 }
 
 static int fd_int_cmp_type(uint32_t type, int *is64) {
@@ -5019,12 +5564,13 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
     }
   }
   if (fn->n_locals > SIZE_MAX - g.an.max_depth ||
-      fn->n_locals + g.an.max_depth > SIZE_MAX / 8u ||
+      fn->n_locals + g.an.max_depth > SIZE_MAX - FD_CS_REGS ||
+      fn->n_locals + g.an.max_depth + FD_CS_REGS > SIZE_MAX / 8u ||
       g.an.max_spill > SIZE_MAX / 8u) {
     fd_fail(fd, "frame size overflow");
     goto cleanup;
   }
-  size_t region = 8u * (fn->n_locals + g.an.max_depth);
+  size_t region = 8u * (fn->n_locals + g.an.max_depth + FD_CS_REGS);
   size_t outsz = 8u * g.an.max_spill;
   if (region > SIZE_MAX - outsz) {
     fd_fail(fd, "frame size overflow");
@@ -5055,6 +5601,11 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
   if (g.framesize > 0) {
     fd_imm32(fd, TPL_SUB_RSP_IMM32, (uint32_t)g.framesize);
   }
+  /* Prologue insertion point for callee-saved register saves.  Saves for
+   * registers dirtied anywhere in the function are spliced in here after
+   * lowering (see fd_apply_inserts) so early returns restore correctly and
+   * functions that never touch RBX/R12/R13 pay zero code bytes. */
+  size_t cs_insert_off = fd->code.len;
   /* Spill incoming arguments into local slots. */
   size_t gi = 0;
   size_t xi = 0;
@@ -5283,9 +5834,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         }
         cache_discard_slot(&g, d);
         if (g.rax_valid && g.rax_slot != d &&
-            slot_must_store(&g, g.rax_slot) &&
-            fd_next_prefers_rdx(fn, &g.an, pos) &&
-            (!g.rdx_valid || !g.r8_valid || !g.r9_valid)) {
+            slot_must_store(&g, g.rax_slot)) {
           if (!g.rdx_valid) {
             fd_disp(fd, TPL_MOV_RBP_TO_RDX, fn_local_off(&g, in->a));
             g.rdx_valid = 1;
@@ -5301,11 +5850,17 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
             g.r9_slot = d;
             fd->stats.extra_register_writes++;
           } else {
-            evict_rax(&g);
-            fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_local_off(&g, in->a));
-            g.rax_valid = 1;
-            g.rax_slot = d;
-            g.rax_const_valid = 0;
+            int ci = cs_find_free(&g);
+            if (ci >= 0) {
+              fd_disp(fd, cs_load_tpl((size_t)ci), fn_local_off(&g, in->a));
+              cache_assign_cs(&g, (size_t)ci, d);
+            } else {
+              evict_rax(&g);
+              fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_local_off(&g, in->a));
+              g.rax_valid = 1;
+              g.rax_slot = d;
+              g.rax_const_valid = 0;
+            }
           }
           fd->stats.accumulator_writes++;
         } else {
@@ -5345,18 +5900,28 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           fd_disp(fd, TPL_MOV_RDX_TO_RBP, ldisp);
           fd->stats.slot_stores++;
         } else {
-          emit_load_slot_rax(&g, src);
-          g.rax_valid = 0;
-          g.rax_const_valid = 0;
-          if (g.vconst_valid && g.vconst_slot == src) {
-            g.vconst_valid = 0;
+          int ci = cs_find_slot(&g, src);
+          if (ci >= 0) {
+            g.cs_valid[ci] = 0;
+            g.fd->stats.accumulator_reads++;
+            g.fd->stats.callee_register_reads++;
+            fd_disp(fd, cs_store_tpl((size_t)ci), ldisp);
+            fd->stats.slot_stores++;
+          } else {
+            emit_load_slot_rax(&g, src);
+            g.rax_valid = 0;
+            g.rax_const_valid = 0;
+            if (g.vconst_valid && g.vconst_slot == src) {
+              g.vconst_valid = 0;
+            }
+            if (g.rdx_valid && g.rdx_slot == src) {
+              g.rdx_valid = 0;
+            }
+            fd_disp(fd, TPL_MOV_RAX_TO_RBP, ldisp);
+            fd->stats.slot_stores++;
           }
-          if (g.rdx_valid && g.rdx_slot == src) {
-            g.rdx_valid = 0;
-          }
-          fd_disp(fd, TPL_MOV_RAX_TO_RBP, ldisp);
-          fd->stats.slot_stores++;
         }
+        cache_drop_cs_slot(&g, src);
         break;
       }
       case LIR_LOAD_GLOBAL:
@@ -5425,6 +5990,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           fd_plain(fd, TPL_MOV_RAX_TO_RCX_MEM);
           fd->stats.slot_stores++;
         }
+        cache_drop_cs_slot(&g, src);
         break;
       }
       case LIR_ARRAY_NEW: {
@@ -5750,6 +6316,29 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           g.r9_slot = dst;
           fd->stats.accumulator_writes++;
           fd->stats.extra_register_reads++;
+        } else if (cs_find_slot(&g, s) >= 0) {
+          int ci = cs_find_slot(&g, s);
+          if (slot_must_store(&g, s)) {
+            fd_disp(fd, cs_store_tpl((size_t)ci), fn_slot_off(&g, s));
+            fd->stats.slot_stores++;
+            fd->stats.callee_register_spills++;
+          } else {
+            fd->stats.slot_stores_elided++;
+          }
+          if (g.vconst_valid && g.vconst_slot == dst) {
+            g.vconst_valid = 0;
+          }
+          if (g.rdx_valid && g.rdx_slot == dst) {
+            g.rdx_valid = 0;
+          }
+          if (g.rax_valid && g.rax_slot == dst) {
+            g.rax_valid = 0;
+            g.rax_const_valid = 0;
+          }
+          g.cs_valid[ci] = 1;
+          g.cs_slot[ci] = dst;
+          fd->stats.accumulator_writes++;
+          fd->stats.callee_register_reads++;
         } else {
           evict_rax(&g);
           if (g.vconst_valid && g.vconst_slot == dst) {
@@ -5787,7 +6376,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         size_t cond = d - 1u;
         if (g.rdx_valid && g.rdx_slot == cond) {
           /* Condition already in RDX (straight-line second register). */
-          cache_flush_below(&g, cond, g.live_row);
+          cache_flush_below(&g, cond, g.live_row, 0);
           g.rdx_valid = 0;
           emit_test_branch(&g, 1, in->op == LIR_JZ, g.ulabels[in->a]);
           cache_drop(&g);
@@ -5796,7 +6385,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         emit_load_slot_rax(&g, cond);
         /* Canonicalise any cached lower slots before the branch; the
          * condition is consumed directly from RAX. */
-        cache_flush_below(&g, cond, g.live_row);
+        cache_flush_below(&g, cond, g.live_row, 0);
         g.rax_valid = 0;
         g.rax_const_valid = 0;
         emit_test_branch(&g, 0, in->op == LIR_JZ, g.ulabels[in->a]);
@@ -5852,6 +6441,45 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
     }
   }
   if (!fd->failed) {
+    FdInsert ins;
+    memset(&ins, 0, sizeof(ins));
+    ins.off = cs_insert_off;
+    for (size_t i = 0; i < FD_CS_REGS; i++) {
+      if (!g.cs_dirty[i]) {
+        continue;
+      }
+      FastTpl t = cs_store_tpl(i);
+      const FastTemplate *tpl = &k_templates[(size_t)t];
+      if (ins.len + tpl->len > sizeof(ins.bytes)) {
+        fd_fail(fd, "internal callee-save insertion overflow");
+        break;
+      }
+      memcpy(ins.bytes + ins.len, tpl->bytes, tpl->len);
+      uint32_t disp = (uint32_t)fn_cs_save_off(&g, i);
+      memcpy(ins.bytes + ins.len + (size_t)tpl->patch_off[0], &disp,
+             sizeof(disp));
+      ins.len += tpl->len;
+      fd->stats.template_copies++;
+      fd->stats.patched_sites++;
+    }
+    if (!fd->failed && ins.len > 0u) {
+      if (fd->n_inserts == fd->cap_inserts) {
+        size_t ncap = fd->cap_inserts == 0u ? 8u : fd->cap_inserts * 2u;
+        FdInsert *grown =
+            (FdInsert *)FD_REALLOC(fd->inserts, ncap * sizeof(FdInsert));
+        if (grown == NULL) {
+          fd_fail(fd, "out of memory");
+        } else {
+          fd->inserts = grown;
+          fd->cap_inserts = ncap;
+        }
+      }
+      if (!fd->failed) {
+        fd->inserts[fd->n_inserts++] = ins;
+      }
+    }
+  }
+  if (!fd->failed) {
     cache_drop(&g);
     int end_reachable = 0;
     if (n_in > 0 && g.an.depth[n_in - 1u] != SIZE_MAX) {
@@ -5869,6 +6497,11 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       }
     }
     fd_label_def(fd, g.epi_label);
+    for (size_t i = 0; i < FD_CS_REGS; i++) {
+      if (g.cs_dirty[i]) {
+        fd_disp(fd, cs_load_tpl(i), fn_cs_save_off(&g, i));
+      }
+    }
     fd_plain(fd, TPL_MOV_RSP_RBP);
     fd_plain(fd, TPL_POP_RBP);
     fd_plain(fd, TPL_RET);
@@ -6271,6 +6904,7 @@ static void fd_free(Fd *fd) {
   buf_free(&fd->code);
   buf_free(&fd->data);
   free(fd->fixups);
+  free(fd->inserts);
   free(fd->drelocs);
   free(fd->label_off);
   for (size_t i = 0; i < fd->n_csyms; i++) {
@@ -6293,11 +6927,71 @@ static void fd_free(Fd *fd) {
   memset(fd, 0, sizeof(*fd));
 }
 
+/* Splice callee-saved save stubs into each function prologue, shifting every
+ * recorded code offset (fixups, labels, code symbols, line rows, function
+ * ranges) that follows the insertion point.  Applied high-to-low so earlier
+ * insertion offsets remain valid. */
+static int fd_apply_inserts(Fd *fd) {
+  for (size_t k = fd->n_inserts; k-- > 0;) {
+    const FdInsert *ins = &fd->inserts[k];
+    size_t off = ins->off;
+    size_t len = ins->len;
+    if (off > fd->code.len) {
+      fd_fail(fd, "internal callee-save insertion offset out of range");
+      return 1;
+    }
+    if (buf_reserve(&fd->code, len) != 0) {
+      fd_fail(fd, "out of memory");
+      return 1;
+    }
+    memmove(fd->code.data + off + len, fd->code.data + off,
+            fd->code.len - off);
+    memcpy(fd->code.data + off, ins->bytes, len);
+    fd->code.len += len;
+    for (size_t i = 0; i < fd->n_fixups; i++) {
+      if (fd->fixups[i].off >= off) {
+        fd->fixups[i].off += len;
+      }
+    }
+    for (size_t i = 0; i < fd->n_labels; i++) {
+      if (fd->label_off[i] != SIZE_MAX && fd->label_off[i] >= off) {
+        fd->label_off[i] += len;
+      }
+    }
+    for (size_t i = 0; i < fd->n_csyms; i++) {
+      if (fd->csyms[i].off >= off) {
+        fd->csyms[i].off += len;
+      }
+    }
+    for (size_t i = 0; i < fd->n_dline_rows; i++) {
+      if (fd->dline_rows[i].off >= off) {
+        fd->dline_rows[i].off += len;
+      }
+    }
+    for (size_t i = 0; i < fd->n_dline_ends; i++) {
+      if (fd->dline_ends[i] >= off) {
+        fd->dline_ends[i] += len;
+      }
+    }
+    for (size_t i = 0; i < fd->n_dfuncs; i++) {
+      if (fd->dfuncs[i].low_off >= off) {
+        fd->dfuncs[i].low_off += len;
+      }
+      if (fd->dfuncs[i].high_off >= off) {
+        fd->dfuncs[i].high_off += len;
+      }
+    }
+  }
+  return 0;
+}
+
 static int fd_build_ex(const LangIrModule *mod, LangIrIssueList *issues,
-                       Fd *fd, int include_startup, int shared_runtime) {
+                       Fd *fd, int include_startup, int shared_runtime,
+                       int object_mode) {
   memset(fd, 0, sizeof(*fd));
   fd->issues = issues;
   fd->shared_runtime = shared_runtime;
+  fd->object_mode = object_mode;
   fd->source_path = mod->source_path;
   int main_idx = fd_find_main(mod);
   if (main_idx < 0) {
@@ -6337,12 +7031,15 @@ static int fd_build_ex(const LangIrModule *mod, LangIrIssueList *issues,
   if (fd->failed) {
     return 1;
   }
+  if (fd_apply_inserts(fd) != 0) {
+    return 1;
+  }
   return 0;
 }
 
 static int fd_build(const LangIrModule *mod, LangIrIssueList *issues,
                     Fd *fd) {
-  return fd_build_ex(mod, issues, fd, 1, 0);
+  return fd_build_ex(mod, issues, fd, 1, 0, 0);
 }
 
 static int fd_resolve(Fd *fd, size_t code_off, size_t ro_off,
@@ -7459,8 +8156,10 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
       err = "missing data relocation target symbol";
       goto cleanup;
     }
-    if (fdo_rela_add(rb, (uint64_t)dr->at, (uint32_t)data_idx[ti], 1u,
-                     0) != 0) {
+    uint64_t roff = rb == &rela_data
+                         ? (uint64_t)(dr->at - fd->rodata_len)
+                         : (uint64_t)dr->at;
+    if (fdo_rela_add(rb, roff, (uint32_t)data_idx[ti], 1u, 0) != 0) {
       err = "out of memory building ELF relocations";
       goto cleanup;
     }
@@ -8119,7 +8818,7 @@ int fast_dev_emit_object_ex(const LangIrModule *mod, int include_startup,
     return 1;
   }
   Fd fd;
-  if (fd_build_ex(mod, issues, &fd, include_startup ? 1 : 0, 0) != 0) {
+  if (fd_build_ex(mod, issues, &fd, include_startup ? 1 : 0, 0, 1) != 0) {
     fd_free(&fd);
     return 1;
   }
@@ -8156,7 +8855,7 @@ int fast_dev_emit_object_runtime(const LangIrModule *mod,
   }
   Fd fd;
   if (fd_build_ex(mod, issues, &fd, include_startup ? 1 : 0,
-                  shared_runtime ? 1 : 0) != 0) {
+                  shared_runtime ? 1 : 0, 1) != 0) {
     fd_free(&fd);
     return 1;
   }
@@ -8180,7 +8879,7 @@ int fast_dev_emit_asm(const LangIrModule *mod, FILE *out,
     return 1;
   }
   Fd fd;
-  if (fd_build_ex(mod, issues, &fd, 1, 0) != 0) {
+  if (fd_build_ex(mod, issues, &fd, 1, 0, 0) != 0) {
     fd_free(&fd);
     return 1;
   }

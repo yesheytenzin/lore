@@ -74,6 +74,11 @@ typedef struct FastDevStats {
   size_t extra_register_writes; /* values cached directly in R8/R9 */
   size_t extra_register_reads;  /* consumers reusing R8/R9 cache without load */
   size_t extra_register_spills; /* R8/R9 cache values stored to frame slots */
+  size_t callee_register_writes; /* values placed in RBX/R12/R13 cache regs */
+  size_t callee_register_reads;  /* consumers reusing RBX/R12/R13 without load */
+  size_t callee_register_preserves; /* live values moved into callee-saved regs
+                                       across a call instead of a frame spill */
+  size_t callee_register_spills; /* RBX/R12/R13 cache values stored to slots */
   size_t slot_stores;        /* canonical frame-slot stores emitted */
   size_t slot_loads;         /* canonical operand-slot loads emitted */
   size_t slot_stores_elided; /* deferred stores dropped by liveness DSE */

@@ -889,6 +889,9 @@ fn main() -> i32 {
                          "accumulator_writes", "accumulator_reads",
                          "peephole_immediates", "fused_compare_branches",
                          "fused_load_op_stores", "fused_local_copies",
+                         "callee_register_writes", "callee_register_reads",
+                         "callee_register_preserves",
+                         "callee_register_spills",
                          "slot_stores", "slot_loads", "slot_stores_elided",
                          "entry_vaddr", "code_offset", "rodata_offset",
                          "data_offset"):
@@ -921,6 +924,17 @@ fn main() -> i32 {
         if kv["template_copies"] >= 304:
             fail(f"fused/liveness lowering did not reduce template copies: "
                  f"{kv['template_copies']} >= 304")
+        # fib(n-1) is live across the second recursive call: the liveness
+        # allocator preserves it in a callee-saved register instead of a
+        # frame spill, eliminating fib's remaining slot store/load traffic
+        # while restoring it on the early-return path.
+        if kv["callee_register_writes"] <= 0 or \
+           kv["callee_register_preserves"] <= 0:
+            fail(f"callee-saved allocator did not preserve across call: {kv}")
+        if kv["slot_stores"] != 0 or kv["slot_loads"] != 0:
+            fail(f"fib should have zero slot traffic after callee-saved "
+                 f"allocation, got stores={kv['slot_stores']} "
+                 f"loads={kv['slot_loads']}")
         if kv["functions"] < 2:
             fail(f"expected at least fib and main, got {kv['functions']}")
         if kv["call_sites"] < 1:
@@ -1361,7 +1375,8 @@ fn main() -> i32 {
                 if idx >= first_global and sym["bind"] == STB_LOCAL:
                     fail(f"{name}: local symbol after sh_info: {sym}")
             # Relocations: text entries are PC32/PLT32 with -4 addend;
-            # .rodata pointer relocations are R_X86_64_64.
+            # string-descriptor pointer relocations live in writable .data
+            # as R_X86_64_64 (PIE/shared-safe) and .rodata has none.
             for r in obj["relocs"].get(".text", []):
                 if r["type"] not in (R_X86_64_PC32, R_X86_64_PLT32):
                     fail(f"{name}: unexpected .rela.text type {r['type']}")
@@ -1369,11 +1384,13 @@ fn main() -> i32 {
                     fail(f"{name}: .rela.text addend {r['addend']} != -4")
                 if r["sym"] >= len(syms):
                     fail(f"{name}: .rela.text bad symbol index")
-            for r in obj["relocs"].get(".rodata", []):
+            if obj["relocs"].get(".rodata", []):
+                fail(f"{name}: unexpected .rodata relocations")
+            for r in obj["relocs"].get(".data", []):
                 if r["type"] != R_X86_64_64 or r["addend"] != 0:
-                    fail(f"{name}: unexpected .rela.rodata {r}")
+                    fail(f"{name}: unexpected .rela.data {r}")
                 if not syms[r["sym"]]["name"].startswith("lang_str_data_"):
-                    fail(f"{name}: .rela.rodata bad target {syms[r['sym']]}")
+                    fail(f"{name}: .rela.data bad target {syms[r['sym']]}")
             text_rel_names = [syms[r["sym"]]["name"]
                               for r in obj["relocs"].get(".text", [])]
             if name == "globals":
@@ -1389,8 +1406,13 @@ fn main() -> i32 {
                            for n in text_rel_names):
                     fail(f"{name}: missing string descriptor relocation")
                 if not any(syms[r["sym"]]["name"].startswith("lang_str_data_")
-                           for r in obj["relocs"].get(".rodata", [])):
-                    fail(f"{name}: missing .rela.rodata pointer relocation")
+                           for r in obj["relocs"].get(".data", [])):
+                    fail(f"{name}: missing .rela.data pointer relocation")
+                desc = [s for s in syms
+                        if s["name"].startswith("lang_str_desc_")]
+                if not desc or any(s["shndx"] != by[".data"]["index"]
+                                   for s in desc):
+                    fail(f"{name}: string descriptors not in writable .data")
             # Section-relative DWARF debug/unwind metadata.
             text_size = by[".text"]["size"]
             dec = decoded_lines(obj1)
@@ -1423,6 +1445,35 @@ fn main() -> i32 {
                 fail(f"{name}: linked fast object mismatch: rc={lr.returncode} "
                      f"out={lr.stdout!r} err={lr.stderr!r}")
         print("fast object emission + lang link round-trip: OK")
+
+        # PIE and shared-object linking of fast objects: descriptors live in
+        # writable .data so R_X86_64_64 string pointers become RELATIVE
+        # dynamic relocations instead of rejected read-only absolute relocs.
+        for name, src, want, want_rc in obj_cases:
+            obj1 = tmp / f"{name}.fast.o"
+            pie = tmp / f"{name}.fast.pie"
+            res = run([LANG, "link", "--pie", "-o", pie, obj1], env=env)
+            if res.returncode != 0:
+                fail(f"{name}: lang link --pie object failed: {res.stderr}")
+            pie.chmod(0o755)
+            pr = run([pie], env=env, timeout=10)
+            if pr.returncode != want_rc or pr.stdout != want:
+                fail(f"{name}: PIE-linked fast object mismatch: "
+                     f"rc={pr.returncode} out={pr.stdout!r} err={pr.stderr!r}")
+            so = tmp / f"{name}.fast.so"
+            res = run([LANG, "link", "--shared", "-o", so, obj1], env=env)
+            if res.returncode != 0:
+                fail(f"{name}: lang link --shared object failed: "
+                     f"{res.stderr}")
+            sdata = so.read_bytes()
+            if len(sdata) < 64 or sdata[:4] != b"\x7fELF" or \
+               struct.unpack_from("<H", sdata, 16)[0] != 3:
+                fail(f"{name}: shared object is not ELF ET_DYN")
+            if name in ("hello", "arrays_str"):
+                rr = run(["readelf", "-r", so])
+                if rr.returncode != 0 or "R_X86_64_RELATIVE" not in rr.stdout:
+                    fail(f"{name}: shared object lacks RELATIVE data reloc")
+        print("fast object PIE/shared linking: OK")
 
         # Object with explicit startup symbol.
         startup_obj = tmp / "fib_startup.fast.o"
@@ -1579,29 +1630,31 @@ fn main() -> i32 {
         # remains identical, and repeated stats invocations are timed to
         # report a compile-time receipt.
         bench_corpus = [
-            ("hello", ROOT / "tests/vm/hello.lore", 258),
-            ("fib", ROOT / "tests/vm/fib.lore", 304),
-            ("exit7", ROOT / "tests/vm/exit7.lore", 247),
+            ("hello", ROOT / "tests/vm/hello.lore", 258, 0),
+            ("fib", ROOT / "tests/vm/fib.lore", 304, 2),
+            ("exit7", ROOT / "tests/vm/exit7.lore", 247, 0),
             ("loops_rec",
-             ROOT / "tests/stdlib/idioms_loops_recursion.lore", 547),
-            ("struct", ROOT / "tests/stdlib/idioms_struct.lore", 407),
+             ROOT / "tests/stdlib/idioms_loops_recursion.lore", 547, 22),
+            ("struct", ROOT / "tests/stdlib/idioms_struct.lore", 407, 19),
             ("arrays_str",
-             ROOT / "tests/stdlib/idioms_arrays_strings.lore", 601),
+             ROOT / "tests/stdlib/idioms_arrays_strings.lore", 601, 38),
             ("enum_match",
-             ROOT / "tests/stdlib/idioms_enum_match.lore", 577),
+             ROOT / "tests/stdlib/idioms_enum_match.lore", 577, 9),
             ("payload", ROOT / "tests/conformance/payload_patterns.lore",
-             1284),
+             1284, 99),
             ("strings", ROOT / "tests/conformance/string_patterns.lore",
-             927),
-            ("prelude", ROOT / "tests/stdlib/driver_prelude.lore", 874),
-            ("math", ROOT / "tests/stdlib/driver_math.lore", 2314),
+             927, 37),
+            ("prelude", ROOT / "tests/stdlib/driver_prelude.lore", 874, 29),
+            ("math", ROOT / "tests/stdlib/driver_math.lore", 2314, 77),
         ]
         import time as _time
         total_old = 0
         total_new = 0
+        total_slot_old = 0
+        total_slot_new = 0
         compile_times = []
         receipt = []
-        for name, path, old_copies in bench_corpus:
+        for name, path, old_copies, old_slots in bench_corpus:
             t0 = _time.perf_counter()
             bs = run([harness, "stats", path], env=env)
             compile_times.append((_time.perf_counter() - t0) * 1000.0)
@@ -1621,11 +1674,21 @@ fn main() -> i32 {
                               "fused_local_ops", "fused_local_loads",
                               "fused_compare_sets", "extra_register_writes",
                               "extra_register_reads",
-                              "extra_register_spills"):
+                              "extra_register_spills",
+                              "callee_register_writes",
+                              "callee_register_reads",
+                              "callee_register_preserves",
+                              "callee_register_spills"):
                 if extra_key not in bkv:
                     fail(f"benchmark {name}: missing stats field {extra_key}")
+            slots = bkv["slot_stores"] + bkv["slot_loads"]
+            if slots > old_slots:
+                fail(f"benchmark {name}: slot traffic {slots} regressed "
+                     f"over baseline {old_slots}")
             total_old += old_copies
             total_new += copies
+            total_slot_old += old_slots
+            total_slot_new += slots
             receipt.append((name, old_copies, copies,
                             bkv["code_bytes"],
                             bkv["fused_compare_branches"],
@@ -1651,9 +1714,14 @@ fn main() -> i32 {
         if total_new >= total_old:
             fail(f"benchmark aggregate copies did not improve: "
                  f"{total_new} >= {total_old}")
+        if total_slot_new >= total_slot_old:
+            fail(f"benchmark aggregate slot traffic did not improve: "
+                 f"{total_slot_new} >= {total_slot_old}")
         pct = 100.0 * (total_old - total_new) / total_old
+        slot_pct = 100.0 * (total_slot_old - total_slot_new) / total_slot_old
         print(f"benchmark receipt: aggregate template_copies "
-              f"{total_old} -> {total_new} (-{pct:.1f}%)")
+              f"{total_old} -> {total_new} (-{pct:.1f}%) slot_traffic "
+              f"{total_slot_old} -> {total_slot_new} (-{slot_pct:.1f}%)")
         for row in receipt:
             print("benchmark receipt: %-8s copies %4d -> %4d  bytes=%d "
                   "fused_cmp=%d flos=%d copy=%d stores=%d loads=%d elided=%d"

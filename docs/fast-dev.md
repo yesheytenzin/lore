@@ -56,6 +56,11 @@ typedef struct FastDevStats {
   size_t extra_register_writes; /* values cached directly in R8/R9 */
   size_t extra_register_reads;  /* consumers reusing R8/R9 cache without load */
   size_t extra_register_spills; /* R8/R9 cache values stored to frame slots */
+  size_t callee_register_writes; /* values placed in RBX/R12/R13 cache regs */
+  size_t callee_register_reads;  /* consumers reusing RBX/R12/R13 without load */
+  size_t callee_register_preserves; /* live values kept in callee-saved regs
+                                       across a call instead of a frame spill */
+  size_t callee_register_spills; /* RBX/R12/R13 cache values stored to slots */
   size_t slot_stores;        /* canonical frame-slot stores emitted */
   size_t slot_loads;         /* canonical operand-slot loads emitted */
   size_t slot_stores_elided; /* deferred stores dropped by liveness DSE */
@@ -101,7 +106,7 @@ and must be released with `fast_dev_free()`.
 ### 1. Template table
 
 `FAST_DEV_TEMPLATE_LIST(X)` (single-patch stubs) and
-`FAST_DEV_FUSED_TEMPLATE_LIST(X)` (multi-hole fused stubs) define **549
+`FAST_DEV_FUSED_TEMPLATE_LIST(X)` (multi-hole fused stubs) define **600
 pre-encoded x86-64 stubs** as static byte arrays. Each entry records:
 
 - a stable name (`MOV_IMM64_RAX`, `MOV_RBP_TO_RAX`, `CALL_REL32`, `JE_REL32`,
@@ -147,8 +152,9 @@ Per function, the backend performs a CFG/stack analysis:
 - maximum stack depth sizes the frame; scanning calls computes maximum
   stack-spilled argument count;
 - locals live at `[rbp - 8*(i+1)]`, operand slots at
-  `[rbp - 8*(n_locals + 1 + slot)]`, outgoing stack arguments in the
-  reserved low part of the frame.
+  `[rbp - 8*(n_locals + 1 + slot)]`, callee-saved save slots immediately
+  below the operand slots, and outgoing stack arguments in the reserved low
+  part of the frame.
 
 Lowering then selects template sequences per IR instruction. Because every IR
 operation is lowered through the same template emitter, the compiler itself
@@ -181,12 +187,29 @@ until needed.  Four independent deferred representations are tracked in
   joins or register pressure, and `extra_register_{writes,reads,spills}`
   count this four-register cache activity.  The virtual-constant
   representation remains available alongside the four physical registers.
+- **Callee-saved pool (RBX/R12/R13):** three additional register homes are
+  allocated by the liveness-driven allocator.  Live operand values that
+  cross a call, runtime-helper invocation or fused-stub boundary are moved
+  into a free callee-saved register instead of being stored to a frame slot;
+  values already resident there remain live across the call (SysV ABI
+  preservation) and are consumed directly by later register-move/ALU/arg
+  templates.  When all pool registers are live, a deterministic victim is
+  spilled to its canonical slot (`callee_register_spills`) and reloaded on
+  demand.  Registers are marked dirty on first use and saved/restored around
+  the whole function via prologue saves spliced in after lowering (so early
+  returns restore the caller value; functions that never use the pool emit
+  no save bytes).  `callee_register_{writes,reads,preserves,spills}` report
+  this activity.  For example fib(n-1) moves into RBX across the second
+  recursive call, eliminating fib's remaining slot store/load pair.
 
 Per-instruction **operand-slot liveness** (`live_in`/`live_out` bitsets over
 the reachable CFG, computed backward from exact read/write sets for every
-`LangIrOp`) drives dead-store elimination: evicting a cached value or
-canonicalising at a boundary emits a store only when the slot is live at the
-relevant program point, otherwise `slot_stores_elided` is incremented.  The
+`LangIrOp`) drives both allocation and dead-store elimination: cached values
+that are live across a call/fused region are assigned callee-saved homes or
+relocated to a free register before RAX is reused, and evicting a cached
+value or canonicalising at a boundary emits a store only when the slot is
+live at the relevant program point, otherwise `slot_stores_elided` is
+incremented.  The
 analysis is conservative at joins and calls; every control-flow boundary
 canonicalises live cached values before labels/branches so arbitrary CFG
 merges and the stack-slot ABI remain valid.  Calls and builtins use
@@ -417,7 +440,21 @@ The resulting object links with both the built-in `lang link` pipeline and
 system ELF64 linkers into a runnable executable; the object bytes are a pure
 function of the module.
 
-### 6. GAS assembly (`--emit=asm`)
+#### 5.1 PIE/shared-safe object data layout
+
+Executable images keep literals, messages and string descriptors together in
+the read-only `.rodata` PT_LOAD.  Relocatable objects instead place string
+descriptors (`lang_str_desc_*`) in writable `.data` while string bytes stay
+in `.rodata`.  Their pointer relocations therefore become `R_X86_64_64`
+entries in `.rela.data` targeting `lang_str_data_*`; `.rela.rodata` is empty.
+This satisfies the built-in linker's PIE/shared PIC check (absolute
+relocations must target writable data), so `lang link --pie` turns them into
+self-relocating `R_X86_64_RELATIVE` entries and `lang link --shared` emits
+loadable `ET_DYN` shared objects (`R_X86_64_RELATIVE` in `.rela.dyn`) from
+fast objects.  Code references remain `R_X86_64_PC32` text relocations against
+section-relative symbols.
+
+## 6. GAS assembly (`--emit=asm`)
 
 `fast_dev_emit_asm()` writes deterministic AT&T-syntax GAS assembly for the
 same module (including runtime helpers and `_start`). Internal branches and
@@ -475,10 +512,13 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
   rebuilds and repeated runner executions, including nonzero deterministic
   accumulator/peephole/fused-template statistics, four-register R8/R9
   cache exercise (`extra_register_writes`/`reads` > 0, no spills on the
-  six-argument `regcache` fixture) and reduced template-copy counts (`fib`
+  six-argument `regcache` fixture), callee-saved allocation receipts (`fib`
+  has `callee_register_writes`/`callee_register_preserves` > 0 and zero
+  remaining slot stores/loads) and reduced template-copy counts (`fib`
   below the pre-accumulator 312, pre-peephole 307, pre-fusion 304 and
   previous-release 285 baselines); benchmark receipts over 11 corpus fixtures
-  assert per-fixture and aggregate copy reductions against pre-optimization
+  assert per-fixture and aggregate copy reductions and aggregate slot-traffic
+  reductions (besides the old copy baselines) against pre-optimization
   baselines, deterministic stats, preserved fast/direct execution and a
   median compile+emit timing bound, and `tests/backend/fast_dev_bench.py`
   emits the same receipt as JSON (`--json PATH`);
@@ -504,9 +544,12 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
   links for `.text`/`.rodata`/`.data`/`.bss`/`.rela.*`/`.symtab`/`.strtab`/
   debug/unwind sections, local-before-global symbol ordering, undefined
   external symbols + `PLT32`, `PC32` data references, `R_X86_64_64` string
-  descriptor relocations, deterministic bytes, `lang link` round-trips
-  (including `emit-fast-obj-startup`), object debug lines/info/frames, and
-  linking an extern call against a second helper object;
+  descriptor relocations in writable `.rela.data` (empty `.rela.rodata`),
+  deterministic bytes, `lang link` round-trips (including
+  `emit-fast-obj-startup` and `lang link --pie` execution + `lang link
+  --shared` ET_DYN with `R_X86_64_RELATIVE` relocations), object debug
+  lines/info/frames, and linking an extern call against a second helper
+  object;
 - GAS assembly emission: deterministic text with expected sections/symbols,
   assembled with `as --64` when available and linked through both `lang link`
   and `ld` to matching executable output;
@@ -566,21 +609,23 @@ indirection.
   compact `elf_x64` emitter and the direct `--min-size` path, which these
   changes do not affect.
 - **x86-64 Linux only;** freestanding `ET_EXEC`/`ET_REL` with raw syscalls.
-  No PIE, dynamic linking or ARM64 counterpart. External `C` functions are
-  supported as relocations in objects/asm, but remain unresolved errors in
-  executables (the freestanding executable path has no dynamic loader).
-- **Straight-line four-register cache, not a global register allocator:**
-  lowering caches up to four deferred operand-stack values in RAX/RDX/R8/R9
-  plus one virtual constant, performs CFG liveness dead-store elimination
+  Fast executables remain freestanding (no dynamic loader/PIE entry), but
+  fast objects are PIE/shared-safe and can be linked with `lang link --pie`
+  or `lang link --shared` into static PIE / ET_DYN outputs. No ARM64
+  counterpart. External `C` functions are supported as relocations in
+  objects/asm (and resolved by PIE/shared links when linked against another
+  object), but remain unresolved errors in freestanding executables.
+- **Liveness-driven cache allocator, not a full SSA local allocator:** the
+  emitter now allocates up to seven physical homes (RAX/RDX/R8/R9 plus
+  callee-saved RBX/R12/R13) with liveness-based dead-store elimination,
+  victim spill/reload, cross-call preservation and fused-region preservation,
   and fused memory-compare-branch/local-op/local-deref/compare-set/
-  load-op-store/local-copy templates. It is still a stack-slot-model
-  backend: values live across control-flow joins are canonicalised into
-  their frame slots, there is no full SSA/linear-scan allocator or
-  callee-saved register allocation, and only the top straight-line window is
-  register-resident. Locals and globals remain canonical memory words (only
-  operand-stack slots are cached), so a cross-block SSA allocator with
-  callee-saved registers is the next step for reducing spills across calls
-  and loop-carried values (e.g. the `fib(n-1)` result spill).
+  load-op-store/local-copy templates. Values live across control-flow joins
+  are still canonicalised into frame slots at labels/branches; locals and
+  globals remain canonical memory words (only operand-stack slots are
+  cached), so a cross-block SSA/local-variable allocator that keeps
+  loop-carried locals in registers is the next step for further reducing
+  local memory traffic.
 - **Heap model:** bump allocator via `mmap`; no free/GC/RC, and aggregate
   updates copy entire arrays/structs (matches direct backend value
   semantics but is `O(n)` per update). Large copy loops are emitted inline.

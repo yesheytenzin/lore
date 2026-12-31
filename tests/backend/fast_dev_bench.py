@@ -45,9 +45,20 @@ STAT_FIELDS = (
     "fused_compare_branches", "fused_load_op_stores", "fused_local_copies",
     "fused_mem_compare_branches", "fused_local_ops", "fused_local_loads",
     "fused_compare_sets", "extra_register_writes", "extra_register_reads",
-    "extra_register_spills",
+    "extra_register_spills", "callee_register_writes",
+    "callee_register_reads", "callee_register_preserves",
+    "callee_register_spills",
     "slot_stores", "slot_loads", "slot_stores_elided", "debug_rows",
 )
+
+# Pre-callee-saved-pool slot traffic (slot_stores + slot_loads) baselines
+# measured on the previous four-register cache revision.
+SLOT_BASELINE = {
+    "hello": 0, "fib": 2, "exit7": 0, "defer_labeled": 41,
+    "try_coalesce": 66, "loops_rec": 22, "struct": 19, "arrays_str": 38,
+    "enum_match": 9, "payload": 99, "strings": 37, "prelude": 29,
+    "math": 77,
+}
 
 
 def main() -> int:
@@ -63,6 +74,8 @@ def main() -> int:
         rows = []
         total_old = 0
         total_new = 0
+        total_slot_old = 0
+        total_slot_new = 0
         compile_ms = []
         for name, rel, old_copies in CORPUS:
             path = ROOT / rel
@@ -100,6 +113,16 @@ def main() -> int:
             total_new += copies
             row = {"fixture": rel, "name": name, "baseline_copies": old_copies}
             row.update({k: kv[k] for k in STAT_FIELDS})
+            slot_old = SLOT_BASELINE[name]
+            slot_new = kv["slot_stores"] + kv["slot_loads"]
+            if slot_new > slot_old:
+                t.fail(f"bench {name}: slot traffic {slot_new} regressed "
+                       f"over baseline {slot_old}")
+            total_slot_old += slot_old
+            total_slot_new += slot_new
+            row["slot_baseline"] = slot_old
+            row["slot_traffic"] = slot_new
+            row["slot_traffic_saved"] = slot_old - slot_new
             row["copies_saved"] = old_copies - copies
             row["copy_reduction_pct"] = round(
                 100.0 * (old_copies - copies) / old_copies, 2)
@@ -108,6 +131,9 @@ def main() -> int:
         if total_new >= total_old:
             t.fail(f"aggregate copies did not improve: {total_new} >= "
                    f"{total_old}")
+        if total_slot_new >= total_slot_old:
+            t.fail(f"aggregate slot traffic did not improve: "
+                   f"{total_slot_new} >= {total_slot_old}")
         compile_ms.sort()
         median_ms = compile_ms[len(compile_ms) // 2]
         receipt = {
@@ -121,6 +147,12 @@ def main() -> int:
                 "copies_saved": total_old - total_new,
                 "copy_reduction_pct": round(
                     100.0 * (total_old - total_new) / total_old, 2),
+                "baseline_slot_traffic": total_slot_old,
+                "slot_traffic": total_slot_new,
+                "slot_traffic_saved": total_slot_old - total_slot_new,
+                "slot_traffic_reduction_pct": round(
+                    100.0 * (total_slot_old - total_slot_new) /
+                    total_slot_old, 2),
             },
             "compile_time_ms": {
                 "median": round(median_ms, 3),
@@ -134,6 +166,8 @@ def main() -> int:
         print(f"templates={receipt['template_count']} "
               f"aggregate_copies={total_old}->{total_new} "
               f"(-{receipt['aggregate']['copy_reduction_pct']:.1f}%) "
+              f"slot_traffic={total_slot_old}->{total_slot_new} "
+              f"(-{receipt['aggregate']['slot_traffic_reduction_pct']:.1f}%) "
               f"median_compile_ms={median_ms:.2f}")
         print(f"{'fixture':42} {'old':>5} {'new':>5} {'save':>5} "
               f"{'pct':>6} {'bytes':>6} {'fcmp':>5} {'flos':>5} "
@@ -146,7 +180,9 @@ def main() -> int:
                   f"{r['fused_load_op_stores']:5d} "
                   f"{r['fused_local_copies']:5d} "
                   f"{r['slot_stores']:4d} {r['slot_loads']:4d} "
-                  f"{r['slot_stores_elided']:4d}")
+                  f"{r['slot_stores_elided']:4d} "
+                  f"{r['callee_register_writes']:3d} "
+                  f"{r['callee_register_preserves']:3d}")
         if json_path is not None:
             json_path.parent.mkdir(parents=True, exist_ok=True)
             json_path.write_text(
