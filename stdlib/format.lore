@@ -142,3 +142,150 @@ pub fn pad_space_left(s: str, width: usize) -> str {
 pub fn concat3(a: str, b: str, c: str) -> str {
   return str_concat(str_concat(a, b), c);
 }
+
+/// True when `x` is a finite IEEE-754 double (not NaN or infinity).
+pub fn f64_is_finite(x: f64) -> bool {
+  if x != x { return false; }
+  return x <= 1.7976931348623157e308 && x >= -1.7976931348623157e308;
+}
+
+fn f64_leading_zero_digits(s: str, digits: i32) -> str {
+  str out = s;
+  usize n = str_len(out);
+  i32 len = n as i32;
+  while len < digits {
+    out = str_concat("0", out);
+    len = len + 1;
+  }
+  return out;
+}
+
+fn f64_trim_frac(s: str, keep: i32) -> str {
+  str out = "";
+  i32 i = 0;
+  while i < keep {
+    out = str_concat(out, decimal_digit(s[i as usize] as i32 - 48));
+    i = i + 1;
+  }
+  return out;
+}
+
+fn f64_frac_digits(frac: f64, max_digits: i32) -> str {
+  str digits = "";
+  i32 keep = 0;
+  f64 f = frac;
+  i32 i = 0;
+  while i < max_digits && f > 0.0 {
+    f = f * 10.0;
+    i32 d = f as i32;
+    if d < 0 { d = 0; }
+    if d > 9 { d = 9; }
+    digits = str_concat(digits, decimal_digit(d));
+    if d != 0 { keep = i + 1; }
+    f = f - (d as f64);
+    i = i + 1;
+  }
+  return f64_trim_frac(digits, keep);
+}
+
+fn f64_scientific(ax: f64, neg: bool) -> str {
+  f64 m = ax;
+  i32 exp = 0;
+  while m >= 10.0 {
+    m = m / 10.0;
+    exp = exp + 1;
+  }
+  while m < 1.0 && m > 0.0 {
+    m = m * 10.0;
+    exp = exp - 1;
+  }
+  i64 ip = m as i64;
+  str body = u64_to_str(ip as u64);
+  str frac = f64_frac_digits(m - (ip as f64), 9);
+  if frac != "" {
+    body = str_concat(body, ".");
+    body = str_concat(body, frac);
+  }
+  body = str_concat(body, "e");
+  if exp < 0 {
+    body = str_concat(body, "-");
+    body = str_concat(body, u32_to_str((0 - exp) as u32));
+  } else {
+    body = str_concat(body, u32_to_str(exp as u32));
+  }
+  if neg { return str_concat("-", body); }
+  return body;
+}
+
+/// Deterministic decimal rendering of an `f64`.
+///
+/// Specials render as `"nan"`, `"inf"` and `"-inf"`. Finite values use plain
+/// decimal notation with up to 9 fractional digits (trailing zeros dropped,
+/// at least one digit after the point: `3.0` -> `"3.0"`) and fall back to
+/// scientific notation (`1.5e20`) outside the plain range. `-0.0` renders as
+/// `"0.0"` because the language has no sign-bit predicate. This is not a
+/// shortest-roundtrip (Ryu/Grisu) formatter.
+pub fn f64_to_str(x: f64) -> str {
+  if x != x { return "nan"; }
+  if !f64_is_finite(x) {
+    if x < 0.0 { return "-inf"; }
+    return "inf";
+  }
+  bool neg = x < 0.0;
+  f64 ax = x;
+  if neg { ax = 0.0 - x; }
+  if ax >= 9000000000000000000.0 || (ax > 0.0 && ax < 0.000000001) {
+    return f64_scientific(ax, neg);
+  }
+  i64 ip = ax as i64;
+  str body = u64_to_str(ip as u64);
+  str frac = f64_frac_digits(ax - (ip as f64), 9);
+  if frac == "" {
+    body = str_concat(body, ".0");
+  } else {
+    body = str_concat(body, ".");
+    body = str_concat(body, frac);
+  }
+  if neg { return str_concat("-", body); }
+  return body;
+}
+
+/// Fixed-point rendering with exactly `digits` fractional digits (`0..=9`),
+/// rounding half away from zero. Out-of-range precision clamps to `0..=9`;
+/// magnitudes that would overflow the 64-bit scaled integer fall back to
+/// `f64_to_str`. Negative zero renders as positive zero.
+pub fn f64_fixed(x: f64, digits: i32) -> str {
+  if x != x { return "nan"; }
+  if !f64_is_finite(x) {
+    if x < 0.0 { return "-inf"; }
+    return "inf";
+  }
+  i32 d = digits;
+  if d < 0 { d = 0; }
+  if d > 9 { d = 9; }
+  bool neg = x < 0.0;
+  f64 ax = x;
+  if neg { ax = 0.0 - x; }
+  u64 scale = 1u64;
+  i32 i = 0;
+  while i < d {
+    scale = scale * 10u64;
+    i = i + 1;
+  }
+  f64 scaled = ax * (scale as f64);
+  if scaled >= 9000000000000000000.0 {
+    return f64_to_str(x);
+  }
+  i64 rounded = (scaled + 0.5) as i64;
+  u64 total = rounded as u64;
+  u64 ip = total / scale;
+  u64 fp = total % scale;
+  str body = u64_to_str(ip);
+  if d > 0 {
+    str frac = pad_zero_left(u64_to_str(fp), d as usize);
+    body = str_concat(body, ".");
+    body = str_concat(body, frac);
+  }
+  if neg && total != 0u64 { return str_concat("-", body); }
+  return body;
+}

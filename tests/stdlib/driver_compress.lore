@@ -1,0 +1,29 @@
+import std::compress;
+import std::encoding;
+
+fn main() -> i32 {
+  str enc = compress::rle_encode("aaaaaaabbbcccd");
+  print_str(encoding::hex_encode(enc));
+  print_nl();
+  print_str(compress::rle_decode(enc));
+  print_nl();
+  print_bool(compress::rle_roundtrips(""));
+  print_nl();
+  print_bool(compress::rle_roundtrips("abc"));
+  print_nl();
+  print_bool(compress::rle_roundtrips("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+  print_nl();
+  print_bool(compress::rle_roundtrips("xyzxyzxyz0123456789"));
+  print_nl();
+  print_bool(compress::rle_is_valid(enc));
+  print_nl();
+  print_bool(compress::rle_is_valid("\x80"));
+  print_nl();
+  print_bool(compress::rle_is_valid("\xfa"));
+  print_nl();
+  print_i64(compress::rle_savings("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+  print_nl();
+  print_i64(compress::rle_savings(""));
+  print_nl();
+  return 0;
+}

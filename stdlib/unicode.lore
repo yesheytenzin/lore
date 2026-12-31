@@ -1,0 +1,255 @@
+// Lang standard library: UTF-8 decoding, encoding and text utilities.
+//
+// Pure Lang over byte strings; no libc or runtime Unicode tables. Invalid
+// sequences are reported explicitly (validation false, decode sentinel
+// `invalid_codepoint()`, encode ""). Case mapping is ASCII-only; full Unicode
+// case folding is documented as a gap in docs/stdlib.md.
+
+import std::text;
+import std::encoding;
+import std::format;
+
+extern "lang" fn str_len(s: str) -> usize;
+extern "lang" fn str_concat(a: str, b: str) -> str;
+
+/// Sentinel returned by `utf8_decode_at` for malformed input (U+110000).
+pub fn invalid_codepoint() -> u32 {
+  return 1114112u32;
+}
+
+/// Expected UTF-8 sequence length for a leading byte (0 = invalid lead byte).
+pub fn char_len(lead: u8) -> i32 {
+  if lead < 128u8 { return 1; }
+  if lead >= 194u8 && lead <= 223u8 { return 2; }
+  if lead >= 224u8 && lead <= 239u8 { return 3; }
+  if lead >= 240u8 && lead <= 244u8 { return 4; }
+  return 0;
+}
+
+fn is_cont(c: u8) -> bool {
+  return c >= 128u8 && c <= 191u8;
+}
+
+/// True when `s` is well-formed UTF-8 (no overlongs, surrogates or > U+10FFFF).
+pub fn utf8_is_valid(s: str) -> bool {
+  usize n = str_len(s);
+  usize i = 0usize;
+  while i < n {
+    u8 b0 = s[i];
+    if b0 < 128u8 {
+      i = i + 1usize;
+      continue;
+    }
+    if b0 >= 194u8 && b0 <= 223u8 {
+      if i + 1usize >= n || !is_cont(s[i + 1usize]) { return false; }
+      i = i + 2usize;
+      continue;
+    }
+    if b0 >= 224u8 && b0 <= 239u8 {
+      if i + 2usize >= n { return false; }
+      u8 b1 = s[i + 1usize];
+      u8 b2 = s[i + 2usize];
+      if !is_cont(b1) || !is_cont(b2) { return false; }
+      if b0 == 224u8 && b1 < 160u8 { return false; }
+      if b0 == 237u8 && b1 > 159u8 { return false; }
+      i = i + 3usize;
+      continue;
+    }
+    if b0 >= 240u8 && b0 <= 244u8 {
+      if i + 3usize >= n { return false; }
+      u8 b1 = s[i + 1usize];
+      u8 b2 = s[i + 2usize];
+      u8 b3 = s[i + 3usize];
+      if !is_cont(b1) || !is_cont(b2) || !is_cont(b3) { return false; }
+      if b0 == 240u8 && b1 < 144u8 { return false; }
+      if b0 == 244u8 && b1 > 143u8 { return false; }
+      i = i + 4usize;
+      continue;
+    }
+    return false;
+  }
+  return true;
+}
+
+/// Decode the code point starting at byte `start`; returns `invalid_codepoint`
+/// on a malformed or truncated sequence.
+pub fn utf8_decode_at(s: str, start: usize) -> u32 {
+  usize n = str_len(s);
+  if start >= n { return invalid_codepoint(); }
+  u8 b0 = s[start];
+  if b0 < 128u8 { return b0 as u32; }
+  if b0 >= 194u8 && b0 <= 223u8 {
+    if start + 1usize >= n { return invalid_codepoint(); }
+    u8 b1 = s[start + 1usize];
+    if !is_cont(b1) { return invalid_codepoint(); }
+    return ((b0 as u32) - 192u32) * 64u32 + ((b1 as u32) - 128u32);
+  }
+  if b0 >= 224u8 && b0 <= 239u8 {
+    if start + 2usize >= n { return invalid_codepoint(); }
+    u8 b1 = s[start + 1usize];
+    u8 b2 = s[start + 2usize];
+    if !utf8_is_valid(text::slice(s, start, 3usize)) { return invalid_codepoint(); }
+    u32 cp = ((b0 as u32) - 224u32) * 4096u32 +
+             ((b1 as u32) - 128u32) * 64u32 + ((b2 as u32) - 128u32);
+    return cp;
+  }
+  if b0 >= 240u8 && b0 <= 244u8 {
+    if start + 3usize >= n { return invalid_codepoint(); }
+    u8 b1 = s[start + 1usize];
+    u8 b2 = s[start + 2usize];
+    u8 b3 = s[start + 3usize];
+    if !utf8_is_valid(text::slice(s, start, 4usize)) { return invalid_codepoint(); }
+    return ((b0 as u32) - 240u32) * 262144u32 +
+           ((b1 as u32) - 128u32) * 4096u32 +
+           ((b2 as u32) - 128u32) * 64u32 + ((b3 as u32) - 128u32);
+  }
+  return invalid_codepoint();
+}
+
+/// Decode the `index`-th code point (0-based), or `invalid_codepoint`.
+pub fn codepoint_at(s: str, index: usize) -> u32 {
+  usize n = str_len(s);
+  usize i = 0usize;
+  usize at = 0usize;
+  while i < n {
+    u32 cp = utf8_decode_at(s, i);
+    if cp == invalid_codepoint() { return invalid_codepoint(); }
+    if at == index { return cp; }
+    i = i + (char_len(s[i]) as usize);
+    at = at + 1usize;
+  }
+  return invalid_codepoint();
+}
+
+/// Number of Unicode code points, or -1 when `s` is not valid UTF-8.
+pub fn codepoint_count(s: str) -> i32 {
+  if !utf8_is_valid(s) { return -1; }
+  usize n = str_len(s);
+  usize i = 0usize;
+  i32 count = 0;
+  while i < n {
+    i = i + (char_len(s[i]) as usize);
+    count = count + 1;
+  }
+  return count;
+}
+
+/// Encode one code point as UTF-8; invalid scalars return "".
+pub fn utf8_encode(cp: u32) -> str {
+  if cp < 128u32 {
+    return encoding::byte_to_str(cp as u8);
+  }
+  if cp >= 128u32 && cp <= 2047u32 {
+    u8 b0 = (192u32 + (cp >> 6u32)) as u8;
+    u8 b1 = (128u32 + (cp & 63u32)) as u8;
+    return str_concat(encoding::byte_to_str(b0), encoding::byte_to_str(b1));
+  }
+  if cp >= 2048u32 && cp <= 65535u32 {
+    if cp >= 55296u32 && cp <= 57343u32 { return ""; }
+    u8 b0 = (224u32 + (cp >> 12u32)) as u8;
+    u8 b1 = (128u32 + ((cp >> 6u32) & 63u32)) as u8;
+    u8 b2 = (128u32 + (cp & 63u32)) as u8;
+    str out = encoding::byte_to_str(b0);
+    out = str_concat(out, encoding::byte_to_str(b1));
+    return str_concat(out, encoding::byte_to_str(b2));
+  }
+  if cp >= 65536u32 && cp <= 1114111u32 {
+    u8 b0 = (240u32 + (cp >> 18u32)) as u8;
+    u8 b1 = (128u32 + ((cp >> 12u32) & 63u32)) as u8;
+    u8 b2 = (128u32 + ((cp >> 6u32) & 63u32)) as u8;
+    u8 b3 = (128u32 + (cp & 63u32)) as u8;
+    str out = encoding::byte_to_str(b0);
+    out = str_concat(out, encoding::byte_to_str(b1));
+    out = str_concat(out, encoding::byte_to_str(b2));
+    return str_concat(out, encoding::byte_to_str(b3));
+  }
+  return "";
+}
+
+/// Byte length of the code point starting at `start` (0 for invalid/out of range).
+pub fn codepoint_byte_len(s: str, start: usize) -> usize {
+  if utf8_decode_at(s, start) == invalid_codepoint() { return 0usize; }
+  return char_len(s[start]) as usize;
+}
+
+/// Byte offset of the `index`-th code point, or `len(s)` if out of range.
+pub fn byte_offset_of(s: str, index: usize) -> usize {
+  usize n = str_len(s);
+  usize i = 0usize;
+  usize at = 0usize;
+  while i < n && at < index {
+    usize step = codepoint_byte_len(s, i);
+    if step == 0usize { return n; }
+    i = i + step;
+    at = at + 1usize;
+  }
+  return i;
+}
+
+/// Substring by code point range `[start_cp, start_cp + count_cp)`; clamps.
+pub fn utf8_slice(s: str, start_cp: usize, count_cp: usize) -> str {
+  if !utf8_is_valid(s) || count_cp == 0usize { return ""; }
+  usize b0 = byte_offset_of(s, start_cp);
+  usize b1 = byte_offset_of(s, start_cp + count_cp);
+  return text::substr(s, b0, b1);
+}
+
+/// ASCII-only lowercasing; bytes >= 128 are copied unchanged.
+pub fn ascii_lower(s: str) -> str {
+  usize n = str_len(s);
+  str out = "";
+  usize i = 0usize;
+  while i < n {
+    u8 b = s[i];
+    if b >= 65u8 && b <= 90u8 {
+      b = b + 32u8;
+    }
+    out = str_concat(out, encoding::byte_to_str(b));
+    i = i + 1usize;
+  }
+  return out;
+}
+
+/// ASCII-only uppercasing; bytes >= 128 are copied unchanged.
+pub fn ascii_upper(s: str) -> str {
+  usize n = str_len(s);
+  str out = "";
+  usize i = 0usize;
+  while i < n {
+    u8 b = s[i];
+    if b >= 97u8 && b <= 122u8 {
+      b = b - 32u8;
+    }
+    out = str_concat(out, encoding::byte_to_str(b));
+    i = i + 1usize;
+  }
+  return out;
+}
+
+fn upper_hex_digit(d: u32) -> str {
+  if d < 10u32 { return format::u32_to_str(d); }
+  if d == 10u32 { return "A"; }
+  if d == 11u32 { return "B"; }
+  if d == 12u32 { return "C"; }
+  if d == 13u32 { return "D"; }
+  if d == 14u32 { return "E"; }
+  return "F";
+}
+
+/// Format a code point as `U+XXXX` (at least 4 uppercase hex digits).
+pub fn format_codepoint(cp: u32) -> str {
+  if cp > 1114111u32 { return "U+INVALID"; }
+  str digits = "";
+  u32 v = cp;
+  i32 count = 0;
+  while v > 0u32 {
+    digits = str_concat(upper_hex_digit(v % 16u32), digits);
+    v = v / 16u32;
+    count = count + 1;
+  }
+  while count < 4 {
+    digits = str_concat("0", digits);
+    count = count + 1;
+  }
+  return str_concat("U+", digits);
+}

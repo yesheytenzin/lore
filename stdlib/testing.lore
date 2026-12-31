@@ -1,8 +1,9 @@
 // Lang standard library: assertion helpers for tests and examples.
 //
 // Assertions delegate to the VM `assert` builtin, which reports a diagnostic
-// and exits with status 1 on failure. Structured expected/actual messages and
-// property-test hooks are documented as planned in docs/stdlib.md.
+// and exits with status 1 on failure. Structured expected/actual messages are
+// documented as planned in docs/stdlib.md; property-test helpers live in
+// `std::proptest`.
 
 extern "lang" fn assert(cond: bool);
 

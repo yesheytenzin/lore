@@ -1,0 +1,46 @@
+import std::toml;
+
+fn main() -> i32 {
+  str doc = "# config\nname = \"lore\"\ncount = 1_000\nenabled = true\narr = [1, 2, 3]\n\n[server]\nhost = 'localhost'\nport = 8080\nmsg = \"a\\nb\\u00e9\"\n";
+  print_bool(toml::validate(doc));
+  print_nl();
+  print_bool(toml::validate("bad = "));
+  print_nl();
+  print_bool(toml::validate("x = 01"));
+  print_nl();
+  print_bool(toml::validate("x = 1.5"));
+  print_nl();
+  print_bool(toml::has_key(doc, "", "name"));
+  print_nl();
+  print_bool(toml::has_key(doc, "", "missing"));
+  print_nl();
+  print_str(toml::get_string(doc, "", "name"));
+  print_nl();
+  print_i64(toml::get_i64(doc, "", "count"));
+  print_nl();
+  print_bool(toml::get_bool(doc, "", "enabled"));
+  print_nl();
+  print_str(toml::get_raw(doc, "", "arr"));
+  print_nl();
+  print_str(toml::get_string(doc, "server", "host"));
+  print_nl();
+  print_i64(toml::get_i64(doc, "server", "port"));
+  print_nl();
+  print_i32(toml::section_count(doc));
+  print_nl();
+  print_str(toml::section_at(doc, 0));
+  print_nl();
+  print_str(toml::get_string(doc, "server", "msg"));
+  print_nl();
+  print_str(toml::entry_str("a b", "q\"x"));
+  print_nl();
+  print_str(toml::entry_i64("n", -7i64));
+  print_nl();
+  print_str(toml::header("t"));
+  print_nl();
+  print_str(toml::array_strings("x", "y"));
+  print_nl();
+  print_i64(toml::parse_i64("-9223372036854775808"));
+  print_nl();
+  return 0;
+}

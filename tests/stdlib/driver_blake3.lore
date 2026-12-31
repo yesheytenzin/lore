@@ -1,0 +1,17 @@
+import std::blake3;
+
+fn main() -> i32 {
+  print_str(blake3::blake3_hex(""));
+  print_nl();
+  print_str(blake3::blake3_hex("abc"));
+  print_nl();
+  print_bool(blake3::blake3_supported_len("abc"));
+  print_nl();
+  print_bool(blake3::blake3_hex("abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") != "");
+  print_nl();
+  print_bool(blake3::blake3_hex("Aa") == blake3::blake3_hex("Aa"));
+  print_nl();
+  print_bool(blake3::blake3_hex("a") != blake3::blake3_hex("b"));
+  print_nl();
+  return 0;
+}

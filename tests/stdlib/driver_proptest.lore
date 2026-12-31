@@ -1,0 +1,37 @@
+import std::proptest;
+import std::format;
+
+fn main() -> i32 {
+  print_str(format::hex_u64(proptest::sample_u64(42u64, 0)));
+  print_nl();
+  print_bool(proptest::sample_u64(42u64, 0) == proptest::sample_u64(42u64, 0));
+  print_nl();
+  print_bool(proptest::sample_u64(42u64, 0) != proptest::sample_u64(43u64, 0));
+  print_nl();
+  proptest::PropStats st = proptest::stats_new();
+  i32 i = 0;
+  while i < 64 {
+    i32 x = proptest::sample_range_i32(7u64, i, -10, 10);
+    st = proptest::stats_record(st, x >= -10 && x <= 10);
+    i = i + 1;
+  }
+  print_bool(proptest::stats_all_ok(st));
+  print_nl();
+  print_str(proptest::stats_summary(st));
+  print_nl();
+  proptest::PropStats bad = proptest::stats_record(st, false);
+  print_i32(proptest::stats_failures(bad));
+  print_nl();
+  print_i32(proptest::shrink_i32_at(100, 0));
+  print_nl();
+  print_i32(proptest::shrink_i32_at(100, 5));
+  print_nl();
+  print_i32(proptest::shrink_i32_at(100, 12));
+  print_nl();
+  str s = proptest::sample_ascii_str(9u64, 3, 8);
+  print_i32(str_len(s) as i32);
+  print_nl();
+  print_bool(proptest::sample_ascii_str(9u64, 3, 8) == s);
+  print_nl();
+  return 0;
+}

@@ -1,0 +1,171 @@
+// Lang standard library: deterministic property-testing helpers.
+//
+// Provides a reproducible SplitMix64 sample stream (indexed by seed + sample
+// number, so tests never depend on call order), bounded i32/byte/string
+// generators, simple shrinking candidates, and a `PropStats` accumulator for
+// caller-written properties. The language has no function values or closures
+// yet, so predicates are written by the caller and evaluated inside a loop
+// that records outcomes with `stats_record`; see docs/stdlib.md.
+
+import std::hash;
+import std::format;
+import std::testing;
+import std::encoding;
+
+extern "lang" fn str_len(s: str) -> usize;
+extern "lang" fn str_concat(a: str, b: str) -> str;
+
+/// SplitMix64 finalizer applied to `state`.
+pub fn splitmix64(state: u64) -> u64 {
+  u64 z = hash::add_wrap_u64(state, 11400714819323198485u64);
+  z = hash::mul_wrap_u64(z ^ (z >> 30u64), 13787848793156543929u64);
+  z = hash::mul_wrap_u64(z ^ (z >> 27u64), 10723151780598845931u64);
+  return z ^ (z >> 31u64);
+}
+
+/// Deterministic `u64` sample `index` for `seed`.
+pub fn sample_u64(seed: u64, index: i32) -> u64 {
+  u64 idx = index as u64;
+  u64 state = hash::add_wrap_u64(seed, hash::mul_wrap_u64(idx, 11400714819323198485u64));
+  return splitmix64(state);
+}
+
+/// Deterministic `u32` sample (low 32 bits of the u64 stream).
+pub fn sample_u32(seed: u64, index: i32) -> u32 {
+  return (sample_u64(seed, index) & 4294967295u64) as u32;
+}
+
+/// Deterministic signed `i32` sample covering the full i32 range.
+pub fn sample_i32(seed: u64, index: i32) -> i32 {
+  u64 raw = sample_u64(seed, index) & 4294967295u64;
+  if raw >= 2147483648u64 {
+    return ((raw as i64) - 4294967296i64) as i32;
+  }
+  return raw as i32;
+}
+
+/// Deterministic `i32` in `[lo, hi]`; returns `lo` when `hi < lo`.
+pub fn sample_range_i32(seed: u64, index: i32, lo: i32, hi: i32) -> i32 {
+  if hi < lo { return lo; }
+  u64 span = ((hi as i64) - (lo as i64)) as u64 + 1u64;
+  u64 pick = sample_u64(seed, index) % span;
+  return ((lo as i64) + (pick as i64)) as i32;
+}
+
+/// Deterministic boolean sample (one bit of the stream).
+pub fn sample_bool(seed: u64, index: i32) -> bool {
+  return (sample_u64(seed, index) & 1u64) == 1u64;
+}
+
+/// Deterministic byte sample.
+pub fn sample_byte(seed: u64, index: i32) -> u8 {
+  return (sample_u64(seed, index) & 255u64) as u8;
+}
+
+fn alphabet_byte(i: u32) -> u8 {
+  if i < 26u32 { return (97u32 + i) as u8; }
+  if i < 52u32 { return (65u32 + (i - 26u32)) as u8; }
+  if i < 62u32 { return (48u32 + (i - 52u32)) as u8; }
+  return 95u8;
+}
+
+/// Deterministic printable ASCII identifier-ish string of `len` bytes drawn
+/// from `a-zA-Z0-9_`.
+pub fn sample_ascii_str(seed: u64, index: i32, len: i32) -> str {
+  str out = "";
+  i32 count = 0;
+  while count < len {
+    u8 c = sample_byte(seed, index * 64 + count);
+    u32 pick = (c as u32) % 63u32;
+    out = str_concat(out, encoding::byte_to_str(alphabet_byte(pick)));
+    count = count + 1;
+  }
+  return out;
+}
+
+/// Next shrinking candidate for `x` (repeated halving toward zero), clamped
+/// to 0. Repeated calls enumerate a finite chain ending at 0.
+pub fn shrink_i32(x: i32) -> i32 {
+  return x / 2;
+}
+
+/// `attempt`-th shrinking candidate in the halving chain.
+pub fn shrink_i32_at(x: i32, attempt: i32) -> i32 {
+  i32 v = x;
+  i32 i = 0;
+  while i < attempt {
+    v = shrink_i32(v);
+    i = i + 1;
+  }
+  return v;
+}
+
+/// Counter of checks and failures accumulated by a property loop.
+pub struct PropStats {
+  checks: i32,
+  failures: i32
+}
+
+/// Fresh zeroed statistics.
+pub fn stats_new() -> PropStats {
+  return PropStats(0, 0);
+}
+
+/// Record one boolean property outcome.
+pub fn stats_record(stats: PropStats, ok: bool) -> PropStats {
+  PropStats out = stats;
+  out.checks = out.checks + 1;
+  if !ok {
+    out.failures = out.failures + 1;
+  }
+  return out;
+}
+
+/// Record `ok` `times` times in one call.
+pub fn stats_record_n(stats: PropStats, ok: bool, times: i32) -> PropStats {
+  PropStats out = stats;
+  if times > 0 {
+    out.checks = out.checks + times;
+    if !ok {
+      out.failures = out.failures + times;
+    }
+  }
+  return out;
+}
+
+/// Number of recorded checks.
+pub fn stats_checks(stats: PropStats) -> i32 {
+  return stats.checks;
+}
+
+/// Number of recorded failures.
+pub fn stats_failures(stats: PropStats) -> i32 {
+  return stats.failures;
+}
+
+/// True when at least one check ran and none failed.
+pub fn stats_all_ok(stats: PropStats) -> bool {
+  return stats.checks > 0 && stats.failures == 0;
+}
+
+/// Assert the property run had at least one check and zero failures.
+pub fn assert_all_ok(stats: PropStats) {
+  testing::check(stats_all_ok(stats));
+}
+
+/// Assert `value` lies in `[lo, hi]`.
+pub fn assert_in_range_i32(value: i32, lo: i32, hi: i32) {
+  testing::check(value >= lo && value <= hi);
+}
+
+/// Assert two `u64` samples match (stream reproducibility checks).
+pub fn assert_same_u64(a: u64, b: u64) {
+  testing::check(a == b);
+}
+
+/// One-line summary `"checks=<n> failures=<n>"`.
+pub fn stats_summary(stats: PropStats) -> str {
+  str out = str_concat("checks=", format::i32_to_str(stats.checks));
+  out = str_concat(out, " failures=");
+  return str_concat(out, format::i32_to_str(stats.failures));
+}

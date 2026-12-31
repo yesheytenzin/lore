@@ -1,0 +1,149 @@
+// Lang standard library: pure-Lang BLAKE3 (single-chunk subset).
+//
+// Implements the BLAKE3 compression function and hash mode for messages of
+// at most 1024 bytes (one chunk), without keyed/derive-key modes or the
+// multi-chunk Merkle tree. Messages longer than 1024 bytes return "" from
+// `blake3_raw`/`blake3_hex`; use `blake3_supported_len` to check first. The
+// gap is documented in docs/stdlib.md. Tested against the official empty and
+// "abc" BLAKE3 vectors in tests/stdlib/driver_blake3.lore.
+
+import std::hash;
+import std::encoding;
+
+extern "lang" fn str_len(s: str) -> usize;
+extern "lang" fn str_concat(a: str, b: str) -> str;
+
+fn add32(a: u32, b: u32) -> u32 {
+  return hash::add_wrap_u32_wide(a, b) as u32;
+}
+
+fn add3(a: u32, b: u32, c: u32) -> u32 {
+  return add32(add32(a, b), c);
+}
+
+fn rotr(x: u32, n: u32) -> u32 {
+  return (x >> n) | (x << (32u32 - n));
+}
+
+fn g(st: u32[16], a: i32, b: i32, c: i32, d: i32, mx: u32, my: u32) -> u32[16] {
+  st[a] = add3(st[a], st[b], mx);
+  st[d] = rotr(st[d] ^ st[a], 16u32);
+  st[c] = add32(st[c], st[d]);
+  st[b] = rotr(st[b] ^ st[c], 12u32);
+  st[a] = add3(st[a], st[b], my);
+  st[d] = rotr(st[d] ^ st[a], 8u32);
+  st[c] = add32(st[c], st[d]);
+  st[b] = rotr(st[b] ^ st[c], 7u32);
+  return st;
+}
+
+fn permute(m: u32[16]) -> u32[16] {
+  return [m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13],
+          m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8]];
+}
+
+fn compress(cv: u32[8], block: u32[16], counter: u64, block_len: u32, flags: u32) -> u32[16] {
+  u32[16] st = [cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7],
+                1779033703u32, 3144134277u32, 1013904242u32, 2773480762u32,
+                (counter & 4294967295u64) as u32, (counter >> 32u64) as u32,
+                block_len, flags];
+  u32[16] m = [block[0], block[1], block[2], block[3],
+               block[4], block[5], block[6], block[7],
+               block[8], block[9], block[10], block[11],
+               block[12], block[13], block[14], block[15]];
+  i32 r = 0;
+  while r < 7 {
+    st = g(st, 0, 4, 8, 12, m[0], m[1]);
+    st = g(st, 1, 5, 9, 13, m[2], m[3]);
+    st = g(st, 2, 6, 10, 14, m[4], m[5]);
+    st = g(st, 3, 7, 11, 15, m[6], m[7]);
+    st = g(st, 0, 5, 10, 15, m[8], m[9]);
+    st = g(st, 1, 6, 11, 12, m[10], m[11]);
+    st = g(st, 2, 7, 8, 13, m[12], m[13]);
+    st = g(st, 3, 4, 9, 14, m[14], m[15]);
+    if r < 6 {
+      m = permute(m);
+    }
+    r = r + 1;
+  }
+  i32 i = 0;
+  while i < 8 {
+    st[i] = st[i] ^ st[i + 8];
+    i = i + 1;
+  }
+  while i < 16 {
+    st[i] = st[i] ^ cv[i - 8];
+    i = i + 1;
+  }
+  return st;
+}
+
+/// True when `s` is within the implemented single-chunk limit (<= 1024 bytes).
+pub fn blake3_supported_len(s: str) -> bool {
+  return str_len(s) <= 1024usize;
+}
+
+/// Raw 32-byte BLAKE3 digest for messages up to 1024 bytes ("" otherwise).
+pub fn blake3_raw(s: str) -> str {
+  usize n = str_len(s);
+  if n > 1024usize { return ""; }
+  usize blocks = 1usize;
+  if n > 0usize { blocks = (n + 63usize) / 64usize; }
+  u32[8] cv = [1779033703u32, 3144134277u32, 1013904242u32, 2773480762u32,
+               1359893119u32, 2600822924u32, 528734635u32, 1541459225u32];
+  u32[16] out = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+  usize bi = 0usize;
+  while bi < blocks {
+    usize base = bi * 64usize;
+    usize remain = n - base;
+    usize blen = remain;
+    if blen > 64usize { blen = 64usize; }
+    u32[16] blk = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
+                   0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+    usize w = 0usize;
+    while w < 16usize {
+      usize p = w * 4usize;
+      u32 word = 0u32;
+      if p < blen { word = word | ((s[base + p] as u32) << 0u32); }
+      if p + 1usize < blen { word = word | ((s[base + p + 1usize] as u32) << 8u32); }
+      if p + 2usize < blen { word = word | ((s[base + p + 2usize] as u32) << 16u32); }
+      if p + 3usize < blen { word = word | ((s[base + p + 3usize] as u32) << 24u32); }
+      blk[w] = word;
+      w = w + 1usize;
+    }
+    u32 flags = 0u32;
+    if bi == 0usize { flags = flags | 1u32; } // CHUNK_START
+    if bi + 1usize == blocks {
+      flags = flags | 2u32; // CHUNK_END
+      flags = flags | 8u32; // ROOT (single chunk)
+    }
+    out = compress(cv, blk, 0u64, blen as u32, flags);
+    if bi + 1usize == blocks {
+      break;
+    }
+    cv = [out[0], out[1], out[2], out[3],
+          out[4], out[5], out[6], out[7]];
+    bi = bi + 1usize;
+  }
+  str hex = "";
+  i32 wi = 0;
+  while wi < 8 {
+    u32 word = out[wi];
+    u32 k = 0u32;
+    while k < 4u32 {
+      u8 b = ((word >> (k * 8u32)) & 255u32) as u8;
+      hex = str_concat(hex, encoding::byte_to_str(b));
+      k = k + 1u32;
+    }
+    wi = wi + 1;
+  }
+  return hex;
+}
+
+/// Lowercase 64-character hex BLAKE3 digest (single chunk, <= 1024 bytes).
+pub fn blake3_hex(s: str) -> str {
+  str raw = blake3_raw(s);
+  if str_len(raw) == 0usize { return ""; }
+  return encoding::hex_encode(raw);
+}

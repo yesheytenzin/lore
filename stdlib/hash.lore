@@ -6,9 +6,9 @@
 // the raw UTF-8 bytes of a `str` and are deterministic across the VM and all
 // native backends.
 //
-// Cryptographic hashes (SHA-256/BLAKE3) are documented as planned in
-// docs/stdlib.md; the mixing helpers here are for hash tables, checksums and
-// fingerprinting, not for security.
+// Cryptographic hashes live in `std::crypto` (SHA-256/HMAC) and `std::blake3`
+// (single-chunk BLAKE3); the mixing helpers here are for hash tables,
+// checksums and fingerprinting, not for security.
 
 extern "lang" fn str_len(s: str) -> usize;
 

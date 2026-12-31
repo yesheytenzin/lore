@@ -1,0 +1,33 @@
+import std::format;
+
+fn main() -> i32 {
+  print_str(format::f64_to_str(0.0));
+  print_nl();
+  print_str(format::f64_to_str(3.0));
+  print_nl();
+  print_str(format::f64_to_str(-3.5));
+  print_nl();
+  print_str(format::f64_to_str(0.1));
+  print_nl();
+  print_str(format::f64_to_str(3.141592653589793));
+  print_nl();
+  print_str(format::f64_to_str(1.0e20));
+  print_nl();
+  print_str(format::f64_to_str(1.5e-10));
+  print_nl();
+  print_str(format::f64_to_str(0.0 / 0.0));
+  print_nl();
+  print_str(format::f64_fixed(3.141592653589793, 2));
+  print_nl();
+  print_str(format::f64_fixed(2.345, 2));
+  print_nl();
+  print_str(format::f64_fixed(-0.5, 3));
+  print_nl();
+  print_str(format::f64_fixed(7.0, 0));
+  print_nl();
+  print_bool(format::f64_is_finite(3.5));
+  print_nl();
+  print_bool(format::f64_is_finite(1.0e20));
+  print_nl();
+  return 0;
+}

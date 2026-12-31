@@ -1,0 +1,127 @@
+// Lang standard library: deterministic byte compression helpers.
+//
+// Pure Lang over byte strings. Implements the PackBits run-length format
+// (Apple TN1023 subset): control byte `0..=127` introduces `ctrl+1` literal
+// bytes; control byte `129..=255` repeats the next byte `257-ctrl` times
+// (2..=128). Control byte 128 is rejected. There is no DEFLATE/zlib, Huffman
+// coding or LZ77 back-reference support; that gap is tracked in
+// docs/stdlib.md.
+
+import std::encoding;
+import std::text;
+
+extern "lang" fn str_len(s: str) -> usize;
+extern "lang" fn str_concat(a: str, b: str) -> str;
+
+fn emit_literal(out: str, s: str, start: usize, count: usize) -> str {
+  str t = str_concat(out, encoding::byte_to_str((count - 1usize) as u8));
+  usize i = 0usize;
+  while i < count {
+    t = str_concat(t, encoding::byte_to_str(s[start + i]));
+    i = i + 1usize;
+  }
+  return t;
+}
+
+fn emit_run(out: str, b: u8, count: usize) -> str {
+  str t = str_concat(out, encoding::byte_to_str((257usize - count) as u8));
+  return str_concat(t, encoding::byte_to_str(b));
+}
+
+fn run_length(s: str, start: usize) -> usize {
+  usize n = str_len(s);
+  u8 b = s[start];
+  usize r = 1usize;
+  while start + r < n && r < 128usize && s[start + r] == b {
+    r = r + 1usize;
+  }
+  return r;
+}
+
+/// PackBits-style run-length encode the bytes of `s`.
+pub fn rle_encode(s: str) -> str {
+  usize n = str_len(s);
+  str out = "";
+  usize i = 0usize;
+  while i < n {
+    usize r = run_length(s, i);
+    if r >= 3usize {
+      out = emit_run(out, s[i], r);
+      i = i + r;
+      continue;
+    }
+    usize lit_start = i;
+    usize lit_len = 0usize;
+    while i < n && lit_len < 128usize {
+      usize run = run_length(s, i);
+      if run >= 3usize { break; }
+      i = i + 1usize;
+      lit_len = lit_len + 1usize;
+    }
+    out = emit_literal(out, s, lit_start, lit_len);
+  }
+  return out;
+}
+
+/// True when `s` is a complete, well-formed PackBits stream.
+pub fn rle_is_valid(s: str) -> bool {
+  usize n = str_len(s);
+  usize i = 0usize;
+  while i < n {
+    u8 ctrl = s[i];
+    if ctrl < 128u8 {
+      usize count = (ctrl as usize) + 1usize;
+      if i + 1usize + count > n { return false; }
+      i = i + 1usize + count;
+      continue;
+    }
+    if ctrl == 128u8 { return false; }
+    if i + 2usize > n { return false; }
+    i = i + 2usize;
+  }
+  return true;
+}
+
+/// Decode a PackBits stream. Well-formed input round-trips `rle_encode`
+/// exactly; malformed input returns the prefix decoded before the error.
+pub fn rle_decode(s: str) -> str {
+  usize n = str_len(s);
+  str out = "";
+  usize i = 0usize;
+  while i < n {
+    u8 ctrl = s[i];
+    if ctrl < 128u8 {
+      usize count = (ctrl as usize) + 1usize;
+      if i + 1usize + count > n { return out; }
+      usize j = 0usize;
+      while j < count {
+        out = str_concat(out, encoding::byte_to_str(s[i + 1usize + j]));
+        j = j + 1usize;
+      }
+      i = i + 1usize + count;
+      continue;
+    }
+    if ctrl == 128u8 || i + 2usize > n { return out; }
+    usize count = 257usize - (ctrl as usize);
+    u8 b = s[i + 1usize];
+    usize j = 0usize;
+    while j < count {
+      out = str_concat(out, encoding::byte_to_str(b));
+      j = j + 1usize;
+    }
+    i = i + 2usize;
+  }
+  return out;
+}
+
+/// True when `rle_decode(rle_encode(s))` reproduces `s` byte-for-byte.
+pub fn rle_roundtrips(s: str) -> bool {
+  return rle_decode(rle_encode(s)) == s;
+}
+
+/// Compressed byte length minus uncompressed byte length (negative = smaller).
+pub fn rle_savings(s: str) -> i64 {
+  i64 a = str_len(s) as i64;
+  i64 b = str_len(rle_encode(s)) as i64;
+  return b - a;
+}

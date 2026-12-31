@@ -1,0 +1,552 @@
+// Lang standard library: TOML parser/validator and serializer subset.
+//
+// Pure Lang, line-oriented subset of TOML 1.0:
+//   - comments (`# ...` to end of line), blank lines, CRLF or LF
+//   - `[table]` headers (bare/dotted names treated as literal section names)
+//   - `key = value` with bare or quoted keys
+//   - values: basic strings with escapes (\b \t \n \f \r \" \\ \uXXXX \UXXXXXXXX),
+//     literal strings ('...'), booleans, decimal integers (with optional sign
+//     and `_` separators), and single-line arrays of those values
+// Serialization helpers emit the same subset. Floating-point values, dates and
+// times, inline tables, multi-line strings, multi-line arrays, and duplicate
+// key/table diagnostics are NOT implemented; see docs/stdlib.md.
+
+import std::text;
+import std::encoding;
+import std::format;
+import std::unicode;
+
+extern "lang" fn str_len(s: str) -> usize;
+extern "lang" fn str_concat(a: str, b: str) -> str;
+
+fn is_ws(c: u8) -> bool {
+  return c == 32u8 || c == 9u8;
+}
+
+fn skip_ws(s: str, p: i32, end: i32) -> i32 {
+  while p < end && is_ws(s[p as usize]) {
+    p = p + 1;
+  }
+  return p;
+}
+
+fn is_bare_key_char(c: u8) -> bool {
+  if c >= 65u8 && c <= 90u8 { return true; }
+  if c >= 97u8 && c <= 122u8 { return true; }
+  if c >= 48u8 && c <= 57u8 { return true; }
+  return c == 95u8 || c == 45u8;
+}
+
+fn is_hex(c: u8) -> bool {
+  return (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 70u8) ||
+         (c >= 97u8 && c <= 102u8);
+}
+
+fn hex_digit_val(c: u8) -> u32 {
+  if c >= 48u8 && c <= 57u8 { return (c - 48u8) as u32; }
+  if c >= 65u8 && c <= 70u8 { return ((c - 65u8) + 10u8) as u32; }
+  return ((c - 97u8) + 10u8) as u32;
+}
+
+fn scan_basic_string(s: str, start: i32, end: i32) -> i32 {
+  if start >= end || s[start as usize] != 34u8 { return -1; }
+  i32 p = start + 1;
+  while p < end {
+    u8 c = s[p as usize];
+    if c == 34u8 { return p + 1; }
+    if c == 92u8 {
+      p = p + 1;
+      if p >= end { return -1; }
+      u8 e = s[p as usize];
+      if e == 34u8 || e == 92u8 || e == 98u8 || e == 102u8 ||
+         e == 110u8 || e == 114u8 || e == 116u8 {
+        p = p + 1;
+        continue;
+      }
+      if e == 117u8 {
+        if p + 4 >= end { return -1; }
+        i32 k = 1;
+        while k <= 4 {
+          if !is_hex(s[(p + k) as usize]) { return -1; }
+          k = k + 1;
+        }
+        p = p + 5;
+        continue;
+      }
+      if e == 85u8 {
+        if p + 8 >= end { return -1; }
+        i32 k = 1;
+        while k <= 8 {
+          if !is_hex(s[(p + k) as usize]) { return -1; }
+          k = k + 1;
+        }
+        p = p + 9;
+        continue;
+      }
+      return -1;
+    }
+    if c < 32u8 || c == 127u8 { return -1; }
+    p = p + 1;
+  }
+  return -1;
+}
+
+fn scan_literal_string(s: str, start: i32, end: i32) -> i32 {
+  if start >= end || s[start as usize] != 39u8 { return -1; }
+  i32 p = start + 1;
+  while p < end {
+    u8 c = s[p as usize];
+    if c == 39u8 { return p + 1; }
+    if c < 32u8 || c == 127u8 { return -1; }
+    p = p + 1;
+  }
+  return -1;
+}
+
+fn scan_integer(s: str, start: i32, end: i32) -> i32 {
+  i32 p = start;
+  if p < end && (s[p as usize] == 43u8 || s[p as usize] == 45u8) {
+    p = p + 1;
+  }
+  if p >= end { return -1; }
+  u8 c = s[p as usize];
+  if c == 48u8 {
+    p = p + 1;
+    if p < end && (s[p as usize] >= 48u8 && s[p as usize] <= 57u8) {
+      return -1;
+    }
+    return p;
+  }
+  if c < 49u8 || c > 57u8 { return -1; }
+  p = p + 1;
+  bool prev_under = false;
+  while p < end {
+    u8 d = s[p as usize];
+    if d >= 48u8 && d <= 57u8 {
+      prev_under = false;
+      p = p + 1;
+      continue;
+    }
+    if d == 95u8 {
+      if prev_under { return -1; }
+      prev_under = true;
+      p = p + 1;
+      continue;
+    }
+    break;
+  }
+  if prev_under { return -1; }
+  return p;
+}
+
+fn parse_value(s: str, start: i32, end: i32) -> i32 {
+  i32 p = skip_ws(s, start, end);
+  if p >= end { return -1; }
+  u8 c = s[p as usize];
+  if c == 34u8 { return scan_basic_string(s, p, end); }
+  if c == 39u8 { return scan_literal_string(s, p, end); }
+  if c == 91u8 {
+    p = skip_ws(s, p + 1, end);
+    if p >= end { return -1; }
+    if s[p as usize] == 93u8 { return p + 1; }
+    while true {
+      p = parse_value(s, p, end);
+      if p < 0 { return -1; }
+      p = skip_ws(s, p, end);
+      if p >= end { return -1; }
+      if s[p as usize] == 44u8 {
+        p = skip_ws(s, p + 1, end);
+        if p < end && s[p as usize] == 93u8 { return p + 1; }
+        continue;
+      }
+      if s[p as usize] == 93u8 { return p + 1; }
+      return -1;
+    }
+  }
+  if c == 116u8 {
+    if p + 4 <= end && text::matches_at(s, "true", p as usize) {
+      return p + 4;
+    }
+    return -1;
+  }
+  if c == 102u8 {
+    if p + 5 <= end && text::matches_at(s, "false", p as usize) {
+      return p + 5;
+    }
+    return -1;
+  }
+  if c == 43u8 || c == 45u8 || (c >= 48u8 && c <= 57u8) {
+    return scan_integer(s, p, end);
+  }
+  return -1;
+}
+
+fn parse_key(s: str, start: i32, end: i32, allow_dots: bool) -> i32 {
+  i32 p = skip_ws(s, start, end);
+  if p >= end { return -1; }
+  u8 c = s[p as usize];
+  if c == 34u8 {
+    p = scan_basic_string(s, p, end);
+    if p < 0 { return -1; }
+    return p;
+  }
+  if c == 39u8 {
+    p = scan_literal_string(s, p, end);
+    if p < 0 { return -1; }
+    return p;
+  }
+  if !is_bare_key_char(c) { return -1; }
+  p = p + 1;
+  while p < end {
+    u8 d = s[p as usize];
+    if is_bare_key_char(d) {
+      p = p + 1;
+      continue;
+    }
+    if allow_dots && d == 46u8 {
+      p = p + 1;
+      if p >= end || !is_bare_key_char(s[p as usize]) { return -1; }
+      continue;
+    }
+    break;
+  }
+  return p;
+}
+
+fn line_bounds(s: str, start: usize) -> usize {
+  usize n = str_len(s);
+  usize i = start;
+  while i < n && s[i] != 10u8 {
+    i = i + 1usize;
+  }
+  return i;
+}
+
+fn line_end_trim(s: str, start: usize, nl: usize) -> usize {
+  usize e = nl;
+  if e > start && s[e - 1usize] == 13u8 {
+    e = e - 1usize;
+  }
+  return e;
+}
+
+/// True when `s` parses as a document in the supported TOML subset.
+pub fn validate(s: str) -> bool {
+  usize n = str_len(s);
+  usize pos = 0usize;
+  while pos < n {
+    usize nl = line_bounds(s, pos);
+    usize end = line_end_trim(s, pos, nl);
+    i32 p = skip_ws(s, pos as i32, end as i32);
+    if p < end as i32 && s[p as usize] != 35u8 {
+      if s[p as usize] == 91u8 {
+        p = p + 1;
+        p = parse_key(s, p, end as i32, true);
+        if p < 0 { return false; }
+        p = skip_ws(s, p, end as i32);
+        if p >= end as i32 || s[p as usize] != 93u8 { return false; }
+        p = skip_ws(s, p + 1, end as i32);
+        if p < end as i32 && s[p as usize] != 35u8 { return false; }
+      } else {
+        p = parse_key(s, p, end as i32, false);
+        if p < 0 { return false; }
+        p = skip_ws(s, p, end as i32);
+        if p >= end as i32 || s[p as usize] != 61u8 { return false; }
+        p = skip_ws(s, p + 1, end as i32);
+        if p >= end as i32 { return false; }
+        p = parse_value(s, p, end as i32);
+        if p < 0 { return false; }
+        p = skip_ws(s, p, end as i32);
+        if p < end as i32 && s[p as usize] != 35u8 { return false; }
+      }
+    }
+    pos = nl + 1usize;
+  }
+  return true;
+}
+
+fn decode_basic(s: str) -> str {
+  usize n = str_len(s);
+  if n < 2usize { return ""; }
+  str out = "";
+  usize i = 1usize;
+  usize stop = n - 1usize;
+  while i < stop {
+    u8 c = s[i];
+    if c != 92u8 {
+      out = str_concat(out, encoding::byte_to_str(c));
+      i = i + 1usize;
+      continue;
+    }
+    i = i + 1usize;
+    if i >= stop { return out; }
+    u8 e = s[i];
+    if e == 98u8 { out = str_concat(out, encoding::byte_to_str(8u8)); i = i + 1usize; continue; }
+    if e == 102u8 { out = str_concat(out, encoding::byte_to_str(12u8)); i = i + 1usize; continue; }
+    if e == 110u8 { out = str_concat(out, encoding::byte_to_str(10u8)); i = i + 1usize; continue; }
+    if e == 114u8 { out = str_concat(out, encoding::byte_to_str(13u8)); i = i + 1usize; continue; }
+    if e == 116u8 { out = str_concat(out, encoding::byte_to_str(9u8)); i = i + 1usize; continue; }
+    if e == 34u8 { out = str_concat(out, "\""); i = i + 1usize; continue; }
+    if e == 92u8 { out = str_concat(out, "\\"); i = i + 1usize; continue; }
+    if e == 117u8 && i + 4usize < stop + 1usize {
+      u32 cp = 0u32;
+      usize k = 1usize;
+      while k <= 4usize {
+        cp = cp * 16u32 + hex_digit_val(s[i + k]);
+        k = k + 1usize;
+      }
+      out = str_concat(out, unicode::utf8_encode(cp));
+      i = i + 5usize;
+      continue;
+    }
+    if e == 85u8 && i + 8usize < stop + 1usize {
+      u32 cp = 0u32;
+      usize k = 1usize;
+      while k <= 8usize {
+        cp = cp * 16u32 + hex_digit_val(s[i + k]);
+        k = k + 1usize;
+      }
+      out = str_concat(out, unicode::utf8_encode(cp));
+      i = i + 9usize;
+      continue;
+    }
+    out = str_concat(out, encoding::byte_to_str(e));
+    i = i + 1usize;
+  }
+  return out;
+}
+
+fn key_text(raw: str) -> str {
+  usize n = str_len(raw);
+  if n >= 2usize && raw[0] == 34u8 {
+    return decode_basic(raw);
+  }
+  if n >= 2usize && raw[0] == 39u8 {
+    return text::slice(raw, 1usize, n - 1usize);
+  }
+  return raw;
+}
+
+/// Byte offset of a value for `key` in `table` ("" = root table), or -1.
+pub fn find_value(s: str, table: str, key: str) -> i32 {
+  usize n = str_len(s);
+  usize pos = 0usize;
+  str current = "";
+  while pos < n {
+    usize nl = line_bounds(s, pos);
+    usize end = line_end_trim(s, pos, nl);
+    i32 p = skip_ws(s, pos as i32, end as i32);
+    if p < end as i32 && s[p as usize] != 35u8 {
+      if s[p as usize] == 91u8 {
+        p = p + 1;
+        i32 k0 = skip_ws(s, p, end as i32);
+        i32 k1 = parse_key(s, k0, end as i32, true);
+        if k1 < 0 { k1 = end as i32; }
+        current = text::trim(text::slice(s, k0 as usize, (k1 as usize) - (k0 as usize)));
+      } else {
+        i32 k0 = p;
+        i32 k1 = parse_key(s, k0, end as i32, false);
+        if k1 > 0 {
+          str raw_key = text::slice(s, k0 as usize, (k1 as usize) - (k0 as usize));
+          i32 q = skip_ws(s, k1, end as i32);
+          if q < end as i32 && s[q as usize] == 61u8 && current == table &&
+             key_text(raw_key) == key {
+            return skip_ws(s, q + 1, end as i32);
+          }
+        }
+      }
+    }
+    pos = nl + 1usize;
+  }
+  return -1;
+}
+
+/// True when `table` contains `key`.
+pub fn has_key(s: str, table: str, key: str) -> bool {
+  return find_value(s, table, key) >= 0;
+}
+
+/// Raw trimmed value text for `table.key`, or "" when absent.
+pub fn get_raw(s: str, table: str, key: str) -> str {
+  i32 at = find_value(s, table, key);
+  if at < 0 { return ""; }
+  usize nl = line_bounds(s, at as usize);
+  usize end = line_end_trim(s, at as usize, nl);
+  i32 p = parse_value(s, at, end as i32);
+  if p < 0 { p = end as i32; }
+  return text::trim(text::slice(s, at as usize, (p as usize) - (at as usize)));
+}
+
+/// Decoded string value for `table.key`; non-string raw values are returned
+/// trimmed as-is, missing keys yield "".
+pub fn get_string(s: str, table: str, key: str) -> str {
+  str raw = get_raw(s, table, key);
+  usize n = str_len(raw);
+  if n >= 2usize && raw[0] == 34u8 && raw[n - 1usize] == 34u8 {
+    return decode_basic(raw);
+  }
+  if n >= 2usize && raw[0] == 39u8 && raw[n - 1usize] == 39u8 {
+    return text::slice(raw, 1usize, n - 2usize);
+  }
+  return raw;
+}
+
+/// Parse a supported decimal integer, ignoring `_`; invalid/overflow -> 0.
+pub fn parse_i64(raw: str) -> i64 {
+  str t = text::trim(raw);
+  usize n = str_len(t);
+  if n == 0usize { return 0i64; }
+  bool neg = false;
+  usize i = 0usize;
+  if t[0] == 45u8 { neg = true; i = 1usize; }
+  else if t[0] == 43u8 { i = 1usize; }
+  if i >= n { return 0i64; }
+  u64 acc = 0u64;
+  while i < n {
+    u8 c = t[i];
+    if c == 95u8 { i = i + 1usize; continue; }
+    if c < 48u8 || c > 57u8 { return 0i64; }
+    u64 d = (c - 48u8) as u64;
+    if acc > 922337203685477580u64 { return 0i64; }
+    acc = acc * 10u64 + d;
+    if acc > 9223372036854775808u64 { return 0i64; }
+    i = i + 1usize;
+  }
+  if neg {
+    if acc == 9223372036854775808u64 {
+      return -9223372036854775807i64 - 1i64;
+    }
+    return (0i64 - (acc as i64));
+  }
+  if acc > 9223372036854775807u64 { return 0i64; }
+  return acc as i64;
+}
+
+/// Integer value for `table.key`, or 0 when absent or not an integer.
+pub fn get_i64(s: str, table: str, key: str) -> i64 {
+  return parse_i64(get_raw(s, table, key));
+}
+
+/// Boolean value for `table.key`; true only for literal `true`.
+pub fn get_bool(s: str, table: str, key: str) -> bool {
+  return get_raw(s, table, key) == "true";
+}
+
+fn count_header_lines(s: str) -> i32 {
+  usize n = str_len(s);
+  usize pos = 0usize;
+  i32 count = 0;
+  while pos < n {
+    usize nl = line_bounds(s, pos);
+    usize end = line_end_trim(s, pos, nl);
+    i32 p = skip_ws(s, pos as i32, end as i32);
+    if p < end as i32 && s[p as usize] == 91u8 {
+      count = count + 1;
+    }
+    pos = nl + 1usize;
+  }
+  return count;
+}
+
+/// Number of `[table]` header lines in the document.
+pub fn section_count(s: str) -> i32 {
+  return count_header_lines(s);
+}
+
+/// Name of the `index`-th `[table]` header (0-based), or "" if out of range.
+pub fn section_at(s: str, index: i32) -> str {
+  usize n = str_len(s);
+  usize pos = 0usize;
+  i32 at = 0;
+  while pos < n {
+    usize nl = line_bounds(s, pos);
+    usize end = line_end_trim(s, pos, nl);
+    i32 p = skip_ws(s, pos as i32, end as i32);
+    if p < end as i32 && s[p as usize] == 91u8 {
+      if at == index {
+        i32 k0 = skip_ws(s, p + 1, end as i32);
+        i32 k1 = parse_key(s, k0, end as i32, true);
+        if k1 < 0 { return ""; }
+        return text::trim(text::slice(s, k0 as usize, (k1 as usize) - (k0 as usize)));
+      }
+      at = at + 1;
+    }
+    pos = nl + 1usize;
+  }
+  return "";
+}
+
+/// Quote and escape a basic TOML string (including surrounding quotes).
+pub fn quote_string(s: str) -> str {
+  usize n = str_len(s);
+  str out = "\"";
+  usize i = 0usize;
+  while i < n {
+    u8 c = s[i];
+    if c == 34u8 { out = str_concat(out, "\\\""); }
+    else if c == 92u8 { out = str_concat(out, "\\\\"); }
+    else if c == 8u8 { out = str_concat(out, "\\b"); }
+    else if c == 9u8 { out = str_concat(out, "\\t"); }
+    else if c == 10u8 { out = str_concat(out, "\\n"); }
+    else if c == 12u8 { out = str_concat(out, "\\f"); }
+    else if c == 13u8 { out = str_concat(out, "\\r"); }
+    else if c < 32u8 || c == 127u8 {
+      str h = format::hex_byte(c);
+      out = str_concat(out, "\\u00");
+      out = str_concat(out, h);
+    } else {
+      out = str_concat(out, encoding::byte_to_str(c));
+    }
+    i = i + 1usize;
+  }
+  return str_concat(out, "\"");
+}
+
+/// Render a key, quoting it only when it is empty or not a bare key.
+pub fn quote_key(k: str) -> str {
+  usize n = str_len(k);
+  if n == 0usize { return quote_string(k); }
+  usize i = 0usize;
+  while i < n {
+    if !is_bare_key_char(k[i]) { return quote_string(k); }
+    i = i + 1usize;
+  }
+  return k;
+}
+
+/// `key = "value"\n`
+pub fn entry_str(key: str, value: str) -> str {
+  return str_concat(str_concat(quote_key(key), " = "),
+                    str_concat(quote_string(value), "\n"));
+}
+
+/// `key = 123\n`
+pub fn entry_i64(key: str, value: i64) -> str {
+  return str_concat(str_concat(quote_key(key), " = "),
+                    str_concat(format::i64_to_str(value), "\n"));
+}
+
+/// `key = true\n` / `key = false\n`
+pub fn entry_bool(key: str, value: bool) -> str {
+  return str_concat(str_concat(quote_key(key), " = "),
+                    str_concat(format::bool_to_str(value), "\n"));
+}
+
+/// `key = <raw>\n` (caller supplies already-valid TOML value text)
+pub fn entry_raw(key: str, raw: str) -> str {
+  return str_concat(str_concat(quote_key(key), " = "),
+                    str_concat(raw, "\n"));
+}
+
+/// `[name]\n`
+pub fn header(name: str) -> str {
+  return str_concat(str_concat("[", name), "]\n");
+}
+
+/// Single-line array of quoted strings.
+pub fn array_strings(a: str, b: str) -> str {
+  str out = str_concat("[", quote_string(a));
+  out = str_concat(out, ", ");
+  out = str_concat(out, quote_string(b));
+  return str_concat(out, "]");
+}

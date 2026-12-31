@@ -1,0 +1,43 @@
+import std::unicode;
+import std::text;
+import std::encoding;
+import std::format;
+
+fn main() -> i32 {
+  str hello = "h\xc3\xa9llo";
+  print_bool(unicode::utf8_is_valid(hello));
+  print_nl();
+  print_i32(unicode::codepoint_count(hello));
+  print_nl();
+  print_u32(unicode::codepoint_at(hello, 1usize));
+  print_nl();
+  print_str(encoding::hex_encode(unicode::utf8_encode(128512u32)));
+  print_nl();
+  print_bool(unicode::utf8_is_valid("\xc0\xaf"));
+  print_nl();
+  print_bool(unicode::utf8_is_valid("\xed\xa0\x80"));
+  print_nl();
+  print_str(unicode::utf8_slice(hello, 1usize, 4usize));
+  print_nl();
+  print_str(unicode::ascii_upper("aBc\xc3\xa9"));
+  print_nl();
+  print_str(unicode::ascii_lower("AbC"));
+  print_nl();
+  print_i32(unicode::codepoint_count("\xff") as i32);
+  print_nl();
+  str padded = "  hi \t";
+  str trimmed = text::trim(padded);
+  print_str(trimmed);
+  print_nl();
+  print_str(text::slice("abcdef", 1usize, 3usize));
+  print_nl();
+  print_i32(text::find_str("abcabc", "cab") as i32);
+  print_nl();
+  print_i32(text::field_count("a,b,,c", 44u8) as i32);
+  print_nl();
+  print_str(text::field_at("a,b,,c", 44u8, 2usize));
+  print_nl();
+  print_str(unicode::format_codepoint(233u32));
+  print_nl();
+  return 0;
+}

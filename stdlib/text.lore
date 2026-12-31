@@ -3,7 +3,10 @@
 // Strings are immutable values. The current frontend/VM supports `str`
 // indexing (yielding `u8`), iteration, comparisons, and the `str_len` /
 // `str_concat` builtins. Slicing/trimming/unicode decoding need allocation or
-// slice features and are documented as planned in docs/stdlib.md.
+// slice features are built from `encoding::byte_to_str`; Unicode decoding
+// lives in `std::unicode`.
+
+import std::encoding;
 
 extern "lang" fn str_len(s: str) -> usize;
 extern "lang" fn str_concat(a: str, b: str) -> str;
@@ -165,4 +168,95 @@ pub fn is_ascii_alphanumeric(c: u8) -> bool {
 pub fn is_ascii_space(c: u8) -> bool {
   return c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 ||
          c == 11u8 || c == 12u8;
+}
+
+/// Copy `count` bytes starting at `start` into a new string. Out-of-range
+/// spans clamp to the bytes actually available (never traps).
+pub fn slice(s: str, start: usize, count: usize) -> str {
+  usize n = str_len(s);
+  if start >= n || count == 0usize { return ""; }
+  usize end = start + count;
+  if end > n { end = n; }
+  str out = "";
+  usize i = start;
+  while i < end {
+    out = str_concat(out, encoding::byte_to_str(s[i]));
+    i = i + 1usize;
+  }
+  return out;
+}
+
+/// Copy bytes in `[start, end)`; bounds clamp and `end <= start` yields "".
+pub fn substr(s: str, start: usize, end: usize) -> str {
+  if end <= start { return ""; }
+  return slice(s, start, end - start);
+}
+
+/// Index of the first occurrence of `needle` as a byte offset, or `len(s)`.
+pub fn find_str(s: str, needle: str) -> usize {
+  usize n = str_len(s);
+  usize m = str_len(needle);
+  if m == 0usize { return 0usize; }
+  if m > n { return n; }
+  usize i = 0usize;
+  while i <= n - m {
+    if matches_at(s, needle, i) { return i; }
+    i = i + 1usize;
+  }
+  return n;
+}
+
+/// Drop leading ASCII whitespace bytes.
+pub fn trim_start(s: str) -> str {
+  usize n = str_len(s);
+  usize i = 0usize;
+  while i < n && is_ascii_space(s[i]) { i = i + 1usize; }
+  return slice(s, i, n - i);
+}
+
+/// Drop trailing ASCII whitespace bytes.
+pub fn trim_end(s: str) -> str {
+  usize n = str_len(s);
+  usize end = n;
+  while end > 0usize && is_ascii_space(s[end - 1usize]) {
+    end = end - 1usize;
+  }
+  if end == 0usize { return ""; }
+  return slice(s, 0usize, end);
+}
+
+/// Drop leading and trailing ASCII whitespace bytes.
+pub fn trim(s: str) -> str {
+  return trim_end(trim_start(s));
+}
+
+/// Number of `sep`-delimited fields; the empty string has one empty field.
+pub fn field_count(s: str, sep: u8) -> usize {
+  usize n = str_len(s);
+  usize count = 1usize;
+  usize i = 0usize;
+  while i < n {
+    if s[i] == sep { count = count + 1usize; }
+    i = i + 1usize;
+  }
+  return count;
+}
+
+/// `index`-th `sep`-delimited field, or "" when `index` is out of range.
+pub fn field_at(s: str, sep: u8, index: usize) -> str {
+  usize n = str_len(s);
+  usize field = 0usize;
+  usize start = 0usize;
+  usize i = 0usize;
+  while i <= n {
+    if i == n || s[i] == sep {
+      if field == index {
+        return substr(s, start, i);
+      }
+      field = field + 1usize;
+      start = i + 1usize;
+    }
+    i = i + 1usize;
+  }
+  return "";
 }

@@ -52,7 +52,9 @@ class StdlibFilesTest(unittest.TestCase):
         self.assertEqual(
             names,
             [
+                "blake3.lore",
                 "collections.lore",
+                "compress.lore",
                 "core.lore",
                 "crypto.lore",
                 "csv.lore",
@@ -63,11 +65,14 @@ class StdlibFilesTest(unittest.TestCase):
                 "json.lore",
                 "math.lore",
                 "prelude.lore",
+                "proptest.lore",
                 "regex.lore",
                 "sync.lore",
                 "tasks.lore",
                 "testing.lore",
                 "text.lore",
+                "toml.lore",
+                "unicode.lore",
             ],
         )
 
@@ -164,6 +169,45 @@ class StdlibExecutionTest(unittest.TestCase):
             "true\nfalse\n2\n44\n3\ntrue\nfalse\n2\n",
             0,
         ),
+        "unicode": (
+            "driver_unicode.lore",
+            "true\n5\n233\nf09f9880\nfalse\nfalse\n"
+            "\u00e9llo\nABC\u00e9\nabc\n-1\nhi\nbcd\n2\n4\n\nU+00E9\n",
+            0,
+        ),
+        "float": (
+            "driver_float.lore",
+            "0.0\n3.0\n-3.5\n0.1\n3.141592653\n1e20\n1.5e-10\nnan\n"
+            "3.14\n2.35\n-0.500\n7\ntrue\ntrue\n",
+            0,
+        ),
+        "compress": (
+            "driver_compress.lore",
+            "fa61fe62fe630064\naaaaaaabbbcccd\ntrue\ntrue\ntrue\ntrue\n"
+            "true\nfalse\nfalse\n-30\n0\n",
+            0,
+        ),
+        "blake3": (
+            "driver_blake3.lore",
+            "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262\n"
+            "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85\n"
+            "true\ntrue\ntrue\ntrue\n",
+            0,
+        ),
+        "toml": (
+            "driver_toml.lore",
+            "true\nfalse\nfalse\nfalse\ntrue\nfalse\nlore\n1000\n"
+            "true\n[1, 2, 3]\nlocalhost\n8080\n1\nserver\na\nb\u00e9\n"
+            "\"a b\" = \"q\\\"x\"\n\nn = -7\n\n[t]\n\n"
+            "[\"x\", \"y\"]\n-9223372036854775808\n",
+            0,
+        ),
+        "proptest": (
+            "driver_proptest.lore",
+            "bdd732262feb6e95\ntrue\ntrue\ntrue\nchecks=64 failures=0\n"
+            "1\n100\n3\n0\n8\ntrue\n",
+            0,
+        ),
     }
 
     def test_namespaced_drivers_vm(self):
@@ -183,7 +227,9 @@ class StdlibExecutionTest(unittest.TestCase):
         # array-returning helpers (fixed-size array returns landed).
         buildable = ["math", "text", "io", "prelude", "testing",
                      "core", "collections", "format", "hash", "encoding",
-                     "containers", "crypto", "json", "csv", "regex"]
+                     "containers", "crypto", "json", "csv", "regex",
+                     "unicode", "float", "compress", "blake3", "toml",
+                     "proptest"]
         with make_temp_dir() as tmp:
             for module in buildable:
                 driver_name, expected_out, expected_rc = self.DRIVERS[module]
