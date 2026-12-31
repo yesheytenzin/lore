@@ -417,6 +417,7 @@ def build_driver(tmp: Path) -> Path:
         str(REPO / "src/ir/ir.c"),
         str(REPO / "src/ir/verify.c"),
         str(REPO / "src/ir/optimize.c"),
+        str(REPO / "src/ir/ssa.c"),
         str(REPO / "src/codegen/emit_llvm.c"),
     ]
     exe = tmp / "emit_driver"
