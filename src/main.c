@@ -973,11 +973,38 @@ static int cmd_build(int argc, char **argv) {
   }
   if (emit != NULL) {
     if (strcmp(be, "llvm") == 0 && strcmp(emit, "obj") != 0 &&
-        strcmp(emit, "asm") != 0) {
+        strcmp(emit, "asm") != 0 && strcmp(emit, "ir") != 0) {
       fprintf(stderr,
               "lang: error: --emit=%s is not supported with --backend=llvm "
-              "(LLVM backend supports executables plus --emit=obj|asm)\n",
+              "(LLVM backend supports executables plus --emit=ir|obj|asm)\n",
               emit);
+      return 2;
+    }
+    if (is_llvm && strcmp(emit, "ir") == 0 && lto_seen) {
+      fprintf(stderr,
+              "lang: error: --lto is not supported with "
+              "--backend=llvm --emit=ir (textual LLVM IR is emitted without "
+              "running LTO; use --emit=obj or an executable build)\n");
+      return 2;
+    }
+    if (is_llvm && strcmp(emit, "ir") == 0 && autofdo_seen) {
+      fprintf(stderr,
+              "lang: error: --autofdo is not supported with "
+              "--backend=llvm --emit=ir (no clang invocation; use --emit=obj "
+              "or an executable build)\n");
+      return 2;
+    }
+    if (is_llvm && strcmp(emit, "ir") == 0 && pgo_seen) {
+      fprintf(stderr,
+              "lang: error: --pgo is not supported with "
+              "--backend=llvm --emit=ir (no clang invocation; use --emit=obj "
+              "or an executable build)\n");
+      return 2;
+    }
+    if (is_llvm && strcmp(emit, "ir") == 0 && bolt_seen) {
+      fprintf(stderr,
+              "lang: error: --bolt is not supported with "
+              "--backend=llvm --emit=ir (BOLT needs a linked executable)\n");
       return 2;
     }
     if (out != NULL) {
@@ -1074,9 +1101,13 @@ static int cmd_build(int argc, char **argv) {
     lopts.opt_level = opt;
     lopts.min_size = min_size;
     if (emit != NULL) {
-      lopts.output_kind = strcmp(emit, "asm") == 0
-                              ? LANG_LLVM_OUTPUT_ASSEMBLY
-                              : LANG_LLVM_OUTPUT_OBJECT;
+      if (strcmp(emit, "asm") == 0) {
+        lopts.output_kind = LANG_LLVM_OUTPUT_ASSEMBLY;
+      } else if (strcmp(emit, "ir") == 0) {
+        lopts.output_kind = LANG_LLVM_OUTPUT_IR;
+      } else {
+        lopts.output_kind = LANG_LLVM_OUTPUT_OBJECT;
+      }
     }
     if (llvm_target != NULL) {
       lopts.target = strcmp(llvm_target, "aarch64") == 0

@@ -93,6 +93,23 @@ scaffold version and date.
   `emit-fast-compact`/`stats-compact` coverage for layout metadata, the 4 KiB
   budget and runtime parity. The full layout, `--emit=obj`/`--emit=asm` and
   `lang build --backend=fast` defaults are unchanged.
+- LLVM backend `--emit=ir`: `lang build --backend=llvm --emit=ir` now emits
+  textual LLVM IR instead of failing. The new `LANG_LLVM_OUTPUT_IR` output kind
+  (`lang_llvm_pipeline_output_name`) installs the emitted module verbatim with
+  no external tool invocation (`clang_invocations = 0`), and `--lto`, `--pgo`,
+  `--autofdo` and `--bolt` are rejected for it with a clear error. `--emit=ir`
+  without `--backend=llvm` still emits Lang stack IR (`ir v1`), and the
+  `lang_emit_llvm*`/`--emit=llvm` APIs are unchanged. Reports now include
+  `output_kind` / JSON `"output"` (`executable|object|assembly|ir`).
+
+- LLVM DWARF debug metadata: `lang_emit_llvm` now emits a deterministic
+  `DICompileUnit`, `DIFile` (leaf source file name only), one `DISubprogram`
+  per function, and per-instruction `DILocation`s with `!dbg` attachments
+  (new `lang_emit_llvm_ex(..., flags, ...)` with `LANG_LLVM_EMIT_DEBUG_INFO`,
+  `LANG_LLVM_EMIT_NONE` to omit). Objects, assembly and executables now carry
+  a real `.debug_line` table (verified with `llvm-dwarfdump`) so AutoFDO
+  sample profiles and post-link symbolizers resolve addresses to Lang source
+  lines; emitted IR, objects and assembly remain byte-identical across runs.
 
 - Raw backtrace unwinding and symbolization: `lang_rt_backtrace_print` now
   unwinds raw machine frames through a freestanding DWARF CFI interpreter in

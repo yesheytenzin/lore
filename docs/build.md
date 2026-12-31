@@ -536,10 +536,11 @@ deterministic fallback/skip behavior documented in `docs/llvm-pipeline.md`. A
 missing runtime source fails cleanly with an error naming `librt_x64.S` and
 `LANG_LLVM_RUNTIME`. LLVM IR text emission is available through the API
 (`lang_emit_llvm_file_opts` / `lang_emit_llvm_file_opts_path`, including
-`--min-size`); `--emit=llvm` is not a CLI target (the CLI `--emit` list remains
-`ir|asm|obj|elf` and `--backend=llvm` builds native executables). Manual users
-of `--emit=llvm`-style API IR must supply `src/runtime/librt_x64.S` assembled
-to a fixed-name object.
+`--min-size`) and through `lang build --backend=llvm --emit=ir` (textual LLVM
+IR; `--emit=llvm` is not a CLI spelling). `--emit=ir` without
+`--backend=llvm` still emits Lang stack IR (`ir v1`). Manual users of the
+emitted LLVM IR must supply `src/runtime/librt_x64.S` assembled to a
+fixed-name object.
 
 ## Fast development backend, min-size, linker, and librt
 

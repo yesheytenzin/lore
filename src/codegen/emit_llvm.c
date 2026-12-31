@@ -5,6 +5,7 @@
 
 #include <stdarg.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1444,6 +1445,202 @@ static void emit_cast_at(EmitFn *E, size_t d, size_t rdepth,
   (void)rdepth;
 }
 
+/* ---------------------------------------------------------------------- */
+/* DWARF debug metadata                                                   */
+/* ---------------------------------------------------------------------- */
+/*
+ * Every emitted module carries a minimal, deterministic DWARF description:
+ * a DICompileUnit, a DIFile naming the leaf source file, one DISubprogram
+ * per emitted function, and one DILocation per distinct (line, column) pair
+ * used by that function. Instructions are annotated with `!dbg` attachments
+ * so that `clang` materialises a real `.debug_line` table; this is what
+ * AutoFDO sample profiles and post-link symbolizers need to resolve machine
+ * code back to Lang source locations.
+ *
+ * Metadata ids are assigned in a fixed order derived from the module shape
+ * (never from pointer values, timestamps, or absolute paths), so emitted IR
+ * and the objects/assembly compiled from it stay byte-for-byte reproducible.
+ */
+
+#define LANG_LLVM_DBG_ID_CU 0u
+#define LANG_LLVM_DBG_ID_FILE 1u
+#define LANG_LLVM_DBG_ID_FLAG_DWARF 2u
+#define LANG_LLVM_DBG_ID_FLAG_DEBUGINFO 3u
+#define LANG_LLVM_DBG_ID_NULL_TYPES 4u
+#define LANG_LLVM_DBG_ID_FIRST_FN 5u
+
+typedef struct DbgLoc {
+  uint32_t line;
+  uint32_t col;
+  uint32_t scope;
+  uint32_t id;
+} DbgLoc;
+
+typedef struct DbgInfo {
+  int enabled;
+  uint32_t loc_base;
+  size_t n_locs;
+  size_t cap_locs;
+  size_t last_index;
+  DbgLoc *locs;
+} DbgInfo;
+
+static uint32_t dbg_subroutine_id(size_t fi) {
+  return (uint32_t)(LANG_LLVM_DBG_ID_FIRST_FN + 2u * fi);
+}
+
+static uint32_t dbg_subprogram_id(size_t fi) {
+  return (uint32_t)(LANG_LLVM_DBG_ID_FIRST_FN + 2u * fi + 1u);
+}
+
+static void dbg_info_init(DbgInfo *dbg, int enabled, size_t n_funcs) {
+  memset(dbg, 0, sizeof(*dbg));
+  dbg->enabled = enabled;
+  dbg->loc_base = (uint32_t)(LANG_LLVM_DBG_ID_FIRST_FN + 2u * n_funcs);
+  dbg->last_index = SIZE_MAX;
+}
+
+static void dbg_info_free(DbgInfo *dbg) {
+  if (dbg == NULL) {
+    return;
+  }
+  free(dbg->locs);
+  memset(dbg, 0, sizeof(*dbg));
+  dbg->last_index = SIZE_MAX;
+}
+
+/* Return the metadata id of the DILocation for `(scope, line, col)`,
+ * allocating a fresh id on first use. Returns 0 when debug info is disabled
+ * or allocation fails (callers then emit no `!dbg` attachment). */
+static uint32_t dbg_location_id(DbgInfo *dbg, uint32_t scope, uint32_t line,
+                                uint32_t col) {
+  if (dbg == NULL || !dbg->enabled) {
+    return 0u;
+  }
+  if (line == 0u) {
+    line = 1u;
+  }
+  if (col == 0u) {
+    col = 1u;
+  }
+  if (dbg->last_index < dbg->n_locs) {
+    const DbgLoc *l = &dbg->locs[dbg->last_index];
+    if (l->scope == scope && l->line == line && l->col == col) {
+      return l->id;
+    }
+  }
+  for (size_t i = 0; i < dbg->n_locs; i++) {
+    const DbgLoc *l = &dbg->locs[i];
+    if (l->scope == scope && l->line == line && l->col == col) {
+      dbg->last_index = i;
+      return l->id;
+    }
+  }
+  if (dbg->n_locs == dbg->cap_locs) {
+    size_t cap = dbg->cap_locs == 0u ? 32u : dbg->cap_locs * 2u;
+    if (cap > (size_t)UINT32_MAX / 2u) {
+      return 0u;
+    }
+    DbgLoc *grown = (DbgLoc *)realloc(dbg->locs, cap * sizeof(DbgLoc));
+    if (grown == NULL) {
+      return 0u;
+    }
+    dbg->locs = grown;
+    dbg->cap_locs = cap;
+  }
+  DbgLoc *slot = &dbg->locs[dbg->n_locs];
+  slot->line = line;
+  slot->col = col;
+  slot->scope = scope;
+  slot->id = (uint32_t)(dbg->loc_base + dbg->n_locs);
+  dbg->last_index = dbg->n_locs;
+  dbg->n_locs++;
+  return slot->id;
+}
+
+/* Escape a string for inclusion in LLVM metadata `"..."` literals. */
+static void emit_llvm_md_string(FILE *out, const char *text) {
+  fputc('"', out);
+  for (const char *p = text != NULL ? text : ""; *p != '\0'; p++) {
+    unsigned char c = (unsigned char)*p;
+    if (c == '"' || c == '\\') {
+      fputc('\\', out);
+      fputc((int)c, out);
+    } else if (c < 0x20u || c >= 0x7fu) {
+      fprintf(out, "\\%02X", (unsigned int)c);
+    } else {
+      fputc((int)c, out);
+    }
+  }
+  fputc('"', out);
+}
+
+static uint32_t fn_decl_line_of(const LangIrFunction *fn) {
+  uint32_t line = fn->decl_line;
+  if (line == 0u) {
+    line = 1u;
+    for (size_t k = 0; k < fn->n_instrs; k++) {
+      if (fn->instrs[k].line != 0u) {
+        line = fn->instrs[k].line;
+        break;
+      }
+    }
+  }
+  return line;
+}
+
+static const char *llvm_frame_file(const LangIrModule *m, char *buf,
+                                   size_t cap);
+
+static void emit_debug_metadata(const LangIrModule *m, FILE *out,
+                                const DbgInfo *dbg) {
+  if (dbg == NULL || !dbg->enabled) {
+    return;
+  }
+  char filebuf[512];
+  const char *file = llvm_frame_file(m, filebuf, sizeof(filebuf));
+  fputs("!llvm.dbg.cu = !{!0}\n", out);
+  fputs("!llvm.module.flags = !{!2, !3}\n\n", out);
+  fputs("!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, "
+        "producer: \"lang\", isOptimized: true, runtimeVersion: 0, "
+        "emissionKind: FullDebug)\n",
+        out);
+  fputs("!1 = !DIFile(filename: ", out);
+  emit_llvm_md_string(out, file);
+  fputs(", directory: \"\")\n", out);
+  fputs("!2 = !{i32 7, !\"Dwarf Version\", i32 4}\n", out);
+  fputs("!3 = !{i32 2, !\"Debug Info Version\", i32 3}\n", out);
+  fputs("!4 = !{null}\n", out);
+  for (size_t i = 0; i < m->n_funcs; i++) {
+    const LangIrFunction *fn = &m->funcs[i];
+    if (fn->is_extern) {
+      continue;
+    }
+    uint32_t line = fn_decl_line_of(fn);
+    uint32_t sub_ty = dbg_subroutine_id(i);
+    uint32_t sp_id = dbg_subprogram_id(i);
+    char namebuf[256];
+    sanitize_ident(fn->name != NULL ? fn->name : "?", namebuf,
+                   sizeof(namebuf));
+    fprintf(out, "!%u = !DISubroutineType(types: !%u)\n", sub_ty,
+            LANG_LLVM_DBG_ID_NULL_TYPES);
+    fprintf(out, "!%u = distinct !DISubprogram(name: ", sp_id);
+    emit_llvm_md_string(out, namebuf);
+    fprintf(out,
+            ", scope: !%u, file: !%u, line: %u, type: !%u, scopeLine: %u, "
+            "spFlags: DISPFlagDefinition, unit: !%u)\n",
+            LANG_LLVM_DBG_ID_FILE, LANG_LLVM_DBG_ID_FILE, (unsigned)line,
+            sub_ty, (unsigned)line, LANG_LLVM_DBG_ID_CU);
+  }
+  for (size_t i = 0; i < dbg->n_locs; i++) {
+    const DbgLoc *l = &dbg->locs[i];
+    fprintf(out,
+            "!%u = !DILocation(line: %u, column: %u, scope: !%u)\n",
+            l->id, (unsigned)l->line, (unsigned)l->col, (unsigned)l->scope);
+  }
+  fputc('\n', out);
+}
+
 static const char *llvm_frame_file(const LangIrModule *m, char *buf,
                                     size_t cap) {
   const char *fallback = "input.lore";
@@ -1480,16 +1677,7 @@ static void emit_frame_data(const LangIrModule *m, FILE *out) {
     (void)snprintf(nm, sizeof(nm), "__lang_ffile_%zu", i);
     emit_named_global_cstr(out, nm, (const unsigned char *)file,
                            strlen(file));
-    uint32_t line = fn->decl_line;
-    if (line == 0u) {
-      line = 1u;
-      for (size_t k = 0; k < fn->n_instrs; k++) {
-        if (fn->instrs[k].line != 0u) {
-          line = fn->instrs[k].line;
-          break;
-        }
-      }
-    }
+    uint32_t line = fn_decl_line_of(fn);
     uint32_t col = 1u;
     for (size_t k = 0; k < fn->n_instrs; k++) {
       if (fn->instrs[k].line == line && fn->instrs[k].col != 0u) {
@@ -1628,8 +1816,42 @@ static void emit_bt_meta(const LangIrModule *m, FILE *out) {
   free(blob); free(name_offs); free(lines); free(cols); free(names_buf);
 }
 
+/* Append `, !dbg !<id>` to every non-empty line of a buffered function body
+ * that falls inside the statement range of an instruction. Label lines and
+ * separator blank lines live in the gaps between ranges and are untouched. */
+static void write_body_with_dbg(FILE *out, const char *body, size_t len,
+                                const size_t *r_start, const size_t *r_end,
+                                const uint32_t *r_dbg, size_t n) {
+  size_t pos = 0;
+  size_t ri = 0;
+  while (pos < len) {
+    size_t eol = pos;
+    while (eol < len && body[eol] != '\n') {
+      eol++;
+    }
+    while (ri < n && r_end[ri] <= pos) {
+      ri++;
+    }
+    uint32_t id = 0u;
+    if (ri < n && r_start[ri] <= pos && pos < r_end[ri]) {
+      id = r_dbg[ri];
+    }
+    size_t line_len = eol - pos;
+    if (id != 0u && line_len > 0u) {
+      (void)fwrite(body + pos, 1u, line_len, out);
+      fprintf(out, ", !dbg !%u\n", (unsigned)id);
+    } else if (eol < len) {
+      (void)fwrite(body + pos, 1u, line_len + 1u, out);
+    } else {
+      (void)fwrite(body + pos, 1u, line_len, out);
+    }
+    pos = eol < len ? eol + 1u : eol;
+  }
+}
+
 static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
-                         size_t fi, FILE *out, LangIrIssueList *issues) {
+                         size_t fi, FILE *out, LangIrIssueList *issues,
+                         DbgInfo *dbg) {
   FnInfo info;
   if (analyze_function(m, fn, &info, issues) != 0) {
     return 1;
@@ -1683,6 +1905,11 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
     }
     fputs(")", out);
   }
+  int use_dbg = dbg != NULL && dbg->enabled;
+  uint32_t fn_scope = use_dbg ? dbg_subprogram_id(fi) : 0u;
+  if (use_dbg) {
+    fprintf(out, " !dbg !%u", (unsigned)fn_scope);
+  }
   fputs(" {\n", out);
   fputs("entry:\n", out);
   for (size_t i = 0; i < fn->n_locals; i++) {
@@ -1723,6 +1950,39 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
   }
   fputc('\n', out);
 
+  /* With debug info enabled, instruction statements are buffered per
+   * function so each complete statement line can carry its own DILocation. */
+  FILE *fn_out = out;
+  FILE *bout = NULL;
+  char *body = NULL;
+  size_t body_len = 0u;
+  size_t *range_start = NULL;
+  size_t *range_end = NULL;
+  uint32_t *range_dbg = NULL;
+  if (use_dbg && n > 0u) {
+    bout = open_memstream(&body, &body_len);
+    if (bout != NULL) {
+      range_start = (size_t *)calloc(n, sizeof(size_t));
+      range_end = (size_t *)calloc(n, sizeof(size_t));
+      range_dbg = (uint32_t *)calloc(n, sizeof(uint32_t));
+      if (range_start == NULL || range_end == NULL || range_dbg == NULL) {
+        (void)fclose(bout);
+        free(body);
+        body = NULL;
+        free(range_start);
+        free(range_end);
+        free(range_dbg);
+        range_start = NULL;
+        range_end = NULL;
+        range_dbg = NULL;
+        bout = NULL;
+      } else {
+        out = bout;
+        E.out = bout;
+      }
+    }
+  }
+
   for (size_t pos = 0; pos < n && E.failed == 0; pos++) {
     if (info.depth_before[pos] == SIZE_MAX) {
       continue;
@@ -1749,6 +2009,10 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
       slot_ref(resslot, sizeof(resslot), rdepth, rtype);
     }
     fprintf(out, "bb%zu:\n", pos);
+    if (bout != NULL) {
+      (void)fflush(bout);
+      range_start[pos] = body_len;
+    }
     int terminated = 0;
     switch (in->op) {
       case LIR_NOP:
@@ -2998,6 +3262,16 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
                                 "unsupported IR opcode in LLVM emitter");
         break;
     }
+    if (bout != NULL) {
+      (void)fflush(bout);
+      range_end[pos] = body_len;
+      uint32_t line = in->line;
+      uint32_t col = in->col;
+      if (line == 0u) {
+        line = fn_decl_line_of(fn);
+      }
+      range_dbg[pos] = dbg_location_id(dbg, fn_scope, line, col);
+    }
     if (E.failed != 0) {
       break;
     }
@@ -3009,6 +3283,22 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
       }
     }
     fputc('\n', out);
+  }
+  if (bout != NULL) {
+    (void)fclose(bout);
+    bout = NULL;
+    write_body_with_dbg(fn_out, body, body_len, range_start, range_end,
+                        range_dbg, n);
+    free(body);
+    body = NULL;
+    free(range_start);
+    free(range_end);
+    free(range_dbg);
+    range_start = NULL;
+    range_end = NULL;
+    range_dbg = NULL;
+    out = fn_out;
+    E.out = fn_out;
   }
   if (E.failed != 0) {
     free(label_pos);
@@ -3037,8 +3327,8 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
 /* Public entry point                                                     */
 /* ---------------------------------------------------------------------- */
 
-int lang_emit_llvm(const LangIrModule *mod, FILE *out, int opt_level,
-                   LangIrIssueList *issues) {
+int lang_emit_llvm_ex(const LangIrModule *mod, FILE *out, int opt_level,
+                      unsigned flags, LangIrIssueList *issues) {
   if (issues == NULL || mod == NULL || out == NULL) {
     return 1;
   }
@@ -3075,16 +3365,20 @@ int lang_emit_llvm(const LangIrModule *mod, FILE *out, int opt_level,
   emit_runtime(out);
   emit_globals(mod, out);
   emit_extern_decls(mod, out);
+  DbgInfo dbg;
+  dbg_info_init(&dbg, (flags & LANG_LLVM_EMIT_DEBUG_INFO) != 0u,
+                mod->n_funcs);
   for (size_t i = 0; i < mod->n_funcs; i++) {
     const LangIrFunction *fn = &mod->funcs[i];
     if (fn->is_extern) {
       continue;
     }
-    if (emit_function(mod, fn, i, out, issues) != 0) {
+    if (emit_function(mod, fn, i, out, issues, &dbg) != 0) {
       (void)lang_ir_issue_add(issues, "E0000",
                               fn->name != NULL ? fn->name : "?",
                               SIZE_MAX,
                               "failed to emit LLVM IR for function");
+      dbg_info_free(&dbg);
       return 1;
     }
   }
@@ -3120,5 +3414,13 @@ int lang_emit_llvm(const LangIrModule *mod, FILE *out, int opt_level,
     }
     fputs("}\n", out);
   }
+  emit_debug_metadata(mod, out, &dbg);
+  dbg_info_free(&dbg);
   return issues->count > before ? 1 : 0;
+}
+
+int lang_emit_llvm(const LangIrModule *mod, FILE *out, int opt_level,
+                   LangIrIssueList *issues) {
+  return lang_emit_llvm_ex(mod, out, opt_level, LANG_LLVM_EMIT_DEBUG_INFO,
+                           issues);
 }

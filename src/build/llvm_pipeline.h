@@ -59,7 +59,12 @@ typedef enum LangLlvmInputKind {
 typedef enum LangLlvmOutputKind {
   LANG_LLVM_OUTPUT_EXECUTABLE = 0,
   LANG_LLVM_OUTPUT_OBJECT = 1,
-  LANG_LLVM_OUTPUT_ASSEMBLY = 2
+  LANG_LLVM_OUTPUT_ASSEMBLY = 2,
+  /* Textual LLVM IR: the emitted module (including debug metadata) is
+   * installed verbatim. No external tool runs and no optional optimization
+   * stage applies. Distinct from Lang IR (`lang build --emit=ir` with a
+   * non-LLVM backend), which emits Lang's own stack IR. */
+  LANG_LLVM_OUTPUT_IR = 3
 } LangLlvmOutputKind;
 
 typedef enum LangLlvmPgoMode {
@@ -84,9 +89,11 @@ typedef struct LangLlvmPipelineOptions {
   LangLlvmTarget target;
   /* Run the deterministic IR min-size pass before LLVM emission. */
   int min_size;
-  /* Output product: linked executable (default), relocatable object, or
-   * textual assembly.  Object/assembly outputs compile the emitted LLVM IR
-   * with `clang -c` / `clang -S` and do not link the runtime or run BOLT. */
+  /* Output product: linked executable (default), relocatable object,
+   * textual assembly, or textual LLVM IR.  Object/assembly outputs compile the
+   * emitted LLVM IR with `clang -c` / `clang -S` and do not link the runtime
+   * or run BOLT.  IR output installs the emitted textual LLVM IR verbatim
+   * without invoking any external tool. */
   LangLlvmOutputKind output_kind;
   /* Input classification for the `..._build_path` entry point. AUTO treats
    * `.ll`/`.llvm` files (and files whose header looks like LLVM IR) as IR and
@@ -161,6 +168,8 @@ typedef struct LangLlvmPipelineReport {
   LangLlvmStageStatus pgo;
   LangLlvmStageStatus autofdo;
   LangLlvmStageStatus bolt;
+  /* Output product produced by this build. */
+  LangLlvmOutputKind output_kind;
   /* Target selected for this build. */
   LangLlvmTarget target;
   /* 1 when the input was textual LLVM IR, 0 for source/module input. */
@@ -201,6 +210,10 @@ const char *lang_llvm_pipeline_stage_status_name(LangLlvmStageStatus status);
 
 /* Human/stable target names: "x86_64", "aarch64", or "unknown". */
 const char *lang_llvm_pipeline_target_name(LangLlvmTarget target);
+
+/* Human/stable output names: "executable", "object", "assembly", "ir", or
+ * "unknown". */
+const char *lang_llvm_pipeline_output_name(LangLlvmOutputKind output);
 
 /* Build a native executable from a verified `LangIrModule`. The module is not
  * modified. `out_path` is installed atomically on success. */

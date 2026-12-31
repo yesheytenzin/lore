@@ -25,6 +25,14 @@ checklist:
 - **BOLT** post-link optimization (`llvm-bolt`, discovered from an explicit
   path, environment variables, PATH including versioned `llvm-bolt-<N>` names,
   or standard LLVM install directories when available);
+- **Textual LLVM IR output**: `options->output_kind =
+  LANG_LLVM_OUTPUT_IR` (`lang build --backend=llvm --emit=ir`) installs the
+  emitted LLVM IR module directly, without invoking any external tool;
+- **DWARF debug metadata**: every emitted module carries a deterministic
+  `DICompileUnit`, `DIFile` (leaf source file name only), one `DISubprogram`
+  per function, and per-instruction `DILocation`s, so objects/assembly and
+  executables expose a real `.debug_line` table for AutoFDO sample profiles
+  and post-link symbolization;
 - deterministic flags and environment (`-frandom-seed`, `LC_ALL=C`, no
   timestamps), atomic output installation, and graceful fallback/skip when
   optional tools or profiles are unavailable.
@@ -126,6 +134,8 @@ The main entry points:
 | `void lang_llvm_pipeline_options_init(LangLlvmPipelineOptions *options)` | Deterministic defaults: `opt_level = 2`, AUTO input, all optional stages off, default seed. |
 | `void lang_llvm_pipeline_report_init(LangLlvmPipelineReport *report)` | Zero a report (all stage statuses `SKIPPED`). |
 | `const char *lang_llvm_pipeline_stage_status_name(LangLlvmStageStatus status)` | Stable status names: `skipped`, `used`, `fallback`, `failed`. |
+| `const char *lang_llvm_pipeline_target_name(LangLlvmTarget target)` | Stable target names: `x86_64`, `aarch64`, `unknown`. |
+| `const char *lang_llvm_pipeline_output_name(LangLlvmOutputKind output)` | Stable output names: `executable`, `object`, `assembly`, `ir`, `unknown`. |
 | `int lang_llvm_pipeline_build_module(const LangIrModule *mod, const char *out_path, const LangLlvmPipelineOptions *options, LangLlvmPipelineReport *report)` | Emit IR with `lang_emit_llvm` and build an executable. The module is not modified. |
 | `int lang_llvm_pipeline_build_path(const char *input_path, const char *out_path, const LangLlvmPipelineOptions *options, LangLlvmPipelineReport *report)` | Build from a Lang source file or textual LLVM IR (`input_kind`). |
 | `void lang_llvm_pipeline_report_print(FILE *out, const LangLlvmPipelineReport *report, int json)` | Print a one-line human summary or a deterministic `schema_version` 1 JSON object. |
@@ -152,6 +162,7 @@ into the final executable.
 | Field | Meaning |
 |---|---|
 | `opt_level` | LLVM optimization level `0..3`; `-O<n>` is passed to clang. For source input it also drives `lang_ir_optimize_module` (`>= 1`). |
+| `output_kind` | `LANG_LLVM_OUTPUT_EXECUTABLE` (default), `LANG_LLVM_OUTPUT_OBJECT`, `LANG_LLVM_OUTPUT_ASSEMBLY`, or `LANG_LLVM_OUTPUT_IR`. Invalid values return `2`. Object/assembly outputs run `clang -c`/`clang -S` on the emitted IR without linking the runtime or running BOLT/PGO training; IR output installs the emitted textual LLVM IR verbatim (see "Output kinds"). |
 | `target` | `LANG_LLVM_TARGET_X86_64` (default) or `LANG_LLVM_TARGET_AARCH64`. Invalid enum values return `2`. AArch64 selects `librt_arm64.S`, `--target=aarch64-linux-gnu -nostdlib -ffreestanding -static`, the generated `_start` stub, and `--ld-path=<lld>` when lld is found. |
 | `input_kind` | Input classification as above. |
 | `lto` | Pass `-flto` to clang/clang link. |
@@ -192,6 +203,8 @@ BOLT discovery additionally tries:
 `LangLlvmPipelineReport` records:
 
 - `target` (`X86_64` or `AARCH64`; stable names `x86_64` / `aarch64`);
+- `output_kind` (`EXECUTABLE`, `OBJECT`, `ASSEMBLY`, `IR`; stable names
+  `executable` / `object` / `assembly` / `ir`);
 - stage statuses `lto`, `pgo`, `autofdo`, `bolt` (`SKIPPED`, `USED`, `FALLBACK`,
   `FAILED`);
 - `input_was_ir` (`0` source/module, `1` textual IR);
@@ -212,8 +225,33 @@ BOLT discovery additionally tries:
 `lang_llvm_pipeline_report_print(..., json=1)` emits stable JSON, for example:
 
 ```json
-{"schema_version":1,"target":"x86_64","input":"source","lto":"used","pgo":"used","autofdo":"skipped","bolt":"skipped","pgo_instrumented":true,"pgo_trained":true,"pgo_profile_written":true,"pgo_runs":3,"pgo_trained_raws":3,"clang_available":true,"llvm_profdata_available":true,"llvm_bolt_available":false,"bolt_tool":"","bolt_profile_used":false,"bolt_detail":"disabled","clang_invocations":2,"retained_work_dir":""}
+{"schema_version":1,"target":"x86_64","output":"executable","input":"source","lto":"used","pgo":"used","autofdo":"skipped","bolt":"skipped","pgo_instrumented":true,"pgo_trained":true,"pgo_profile_written":true,"pgo_runs":3,"pgo_trained_raws":3,"clang_available":true,"llvm_profdata_available":true,"llvm_bolt_available":false,"bolt_tool":"","bolt_profile_used":false,"bolt_detail":"disabled","clang_invocations":2,"retained_work_dir":""}
 ```
+
+The human one-line summary starts with
+`llvm-pipeline: target=<target> output=<output> input=<input> ...`.
+
+### Output kinds
+
+- `LANG_LLVM_OUTPUT_EXECUTABLE` (`lang build --backend=llvm`): the full
+  pipeline below, ending in a linked executable installed with mode `0755`.
+- `LANG_LLVM_OUTPUT_OBJECT` (`--emit=obj`) / `LANG_LLVM_OUTPUT_ASSEMBLY`
+  (`--emit=asm`): the emitted IR (still containing debug metadata) is
+  compiled with `clang -c` / `clang -S`. The runtime is not assembled or
+  linked, BOLT is not run and PGO training is rejected (`bolt`/`pgo_train`
+  return `2`). Output files are installed with mode `0644`.
+- `LANG_LLVM_OUTPUT_IR` (`--emit=ir` with `--backend=llvm`): the emitted
+  textual LLVM IR module is installed verbatim with mode `0644`; **no**
+  external tool runs (`clang_invocations = 0`, `clang_available = false`) and
+  LTO/PGO/AutoFDO/BOLT stay `skipped`. PGO generation, PGO training and BOLT
+  are rejected with return `2` because they need a linked executable, and the
+  CLI rejects `--lto`/`--pgo`/`--autofdo` with `--emit=ir`.
+
+`lang build --emit=ir` *without* `--backend=llvm` still emits Lang's own
+stack IR (`ir v1`), which is unrelated to this pipeline's LLVM IR output.
+The pluggable-backend IR API (`lang_emit_llvm*` in `src/build/build.h`,
+sometimes called `--emit=llvm` in older notes; it is not a CLI spelling) is
+unchanged by IR output support.
 
 ## Pipeline stages
 
@@ -221,6 +259,8 @@ BOLT discovery additionally tries:
 LangIrModule OR source.lore OR input.ll
   -> compile source (frontend/loader/sema/lower/verify/optimize) if needed
   -> emit/copy deterministic textual LLVM IR (input.ll in temp work dir)
+     (+ DWARF DICompileUnit/DIFile/DISubprogram/DILocation metadata)
+  -> [output_kind == IR] chmod 0644; atomic rename input.ll into out_path; done
   -> locate target shared runtime
            x86_64:  src/runtime/librt_x64.S
            aarch64: src/runtime/librt_arm64.S
@@ -483,6 +523,29 @@ flags, then runs:
 - temp-directory cleanup and `keep_temps` reporting;
 - compile/usage error handling.
 
+## Static-library / multi-object flow (manual)
+
+Multi-module LTO and static-library archiving are **not** wrapped by this API
+(see the limitations below), but the pieces compose with `clang`/`ar`:
+
+```sh
+# 1. Compile each Lang module to a deterministic relocatable object.
+lang build --backend=llvm --emit=obj -O2 -o mod_a.o mod_a.lore
+lang build --backend=llvm --emit=obj -O2 -o mod_b.o mod_b.lore
+
+# 2. Assemble the shared runtime once under a fixed object name.
+clang -c -x assembler-with-cpp -fno-ident -o librt.o src/runtime/librt_x64.S
+
+# 3. Archive the objects and link an executable against them.
+ar rcs libmods.a mod_a.o mod_b.o librt.o
+clang -o app main.o -L. -lmods
+```
+
+Each object carries `.debug_line` metadata from the emitted IR, so the final
+link step preserves source line information. `lang build --backend=llvm
+--keep-temps` reports the temporary directory containing the pipeline's own
+`librt.o`, which can be reused instead of assembling the runtime by hand.
+
 ## Limitations
 
 - Fixed-size array values are LLVM aggregate `{ [N x T] }` values; array
@@ -513,25 +576,30 @@ flags, then runs:
 - The legacy `lang_build_llvm_file` entry point in `src/build/build.c` is not
   wired to this pipeline and does not link the shared runtime; it has no CLI
   caller and new code should use `lang_llvm_pipeline_build_*`.
-- The emitted textual IR (`--emit=llvm` API) contains runtime declarations
-  only; callers linking it manually must include `src/runtime/librt_x64.S`
-  (assembled as a fixed-name object to keep output deterministic).
-- Outputs are executables, relocatable objects (`--emit=obj`), and textual
-  assembly (`--emit=asm`). Object/assembly output compiles the emitted LLVM IR
+- The emitted textual IR (the `lang_emit_llvm*` API and
+  `--backend=llvm --emit=ir`) contains runtime declarations only; callers
+  linking it manually must include `src/runtime/librt_x64.S` (assembled as a
+  fixed-name object to keep output deterministic).
+- Outputs are executables, relocatable objects (`--emit=obj`), textual
+  assembly (`--emit=asm`), and textual LLVM IR (`--emit=ir` with
+  `--backend=llvm`). Object/assembly output compiles the emitted LLVM IR
   with `clang -c`/`-S` and does not link the runtime or run BOLT/PGO training
-  (`--bolt` and `--pgo-train` are rejected with exit 2 for those emit modes);
-  `--emit=ir` for `--backend=llvm` remains rejected because direct
-  backends use that target for Lang IR. Static-library builds and
-  multi-module LTO link steps are not part of this API; use `clang` directly
-  for those.
+  (`--bolt` and `--pgo-train` are rejected with exit 2 for those emit modes).
+  IR output is self-contained LLVM IR text (runtime helpers remain
+  `declare`d, so manual linking still needs `src/runtime/librt_x64.S`); it
+  never invokes clang, so `--lto`/`--pgo`/`--autofdo`/`--bolt` are rejected
+  for `--emit=ir`. Static-library builds and multi-module LTO link steps are
+  still not part of this API; use `clang` directly for those.
 - PGO generation aggregates `pgo_runs` training runs of the same
   instrumented binary in one build (up to 1000); it does not aggregate
   profiles from multiple binaries or across separate builds.
 - AutoFDO profile generation/collection is external (`perf` / `llvm-profgen`
   or equivalent). This module only passes `-fprofile-sample-use` and verifies
-  the profile file is readable; the emitted IR has no debug line tables, so
-  sample profiles keyed on source lines may have limited effect unless built
-  with appropriate IR/debug information.
+  the profile file is readable. Emitted modules now carry DWARF
+  `DILocation` line metadata (fine-grained per statement, column-level
+  accuracy is approximate for expressions) so symbolizers/profilers resolve
+  addresses to Lang source lines; there are still no DWARF variable/type
+  descriptions, and the source file name is the leaf file name only.
 - BOLT requires a standalone `llvm-bolt` binary (discovered from an explicit
   path/env, PATH including versioned names, or standard LLVM install
   directories). BOLT profile collection (`-instrument`/`perf2bolt`) is not

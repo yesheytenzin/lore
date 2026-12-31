@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import glob
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -715,6 +716,64 @@ def main() -> int:
         if ll_a.read_bytes() != ll_b.read_bytes():
             raise AssertionError("emitted LLVM IR is not deterministic")
         checks += 1
+
+        # DWARF debug metadata: every emitted module carries a compile unit,
+        # a file, per-function subprograms and instruction-level line
+        # locations so objects expose `.debug_line` (AutoFDO/symbolization).
+        dbg_ll = emit_ir(driver, tmp, "dbg_meta", RECURSION, opt=0)
+        dbg_text = dbg_ll.read_text()
+        for needle in ("!llvm.dbg.cu = !{!0}", "!llvm.module.flags =",
+                       "!DICompileUnit(language: DW_LANG_C99",
+                       "!DIFile(filename: \"",
+                       "!DISubprogram(name: \"fib\"",
+                       "!DISubroutineType(types: !4)", "!DILocation(line:",
+                       "spFlags: DISPFlagDefinition"):
+            if needle not in dbg_text:
+                raise AssertionError(f"debug metadata missing {needle!r}")
+        if re.search(r'!DIFile\(filename: "/', dbg_text) is not None:
+            raise AssertionError("DIFile uses an absolute source path")
+        if "!dbg !" not in dbg_text:
+            raise AssertionError("no !dbg attachments in emitted IR")
+        if not any(
+            line.startswith("define ") and "!dbg !" in line
+            for line in dbg_text.splitlines()
+        ):
+            raise AssertionError("function definitions lack !dbg scopes")
+        # Locations must reference the subprogram scope of their function.
+        if "!DILocation(line:" in dbg_text and "scope: !" not in dbg_text:
+            raise AssertionError("DILocation missing scope")
+        # Metadata must never embed absolute build paths (reproducibility).
+        if str(dbg_ll.parent) in dbg_text:
+            raise AssertionError("debug metadata leaks absolute source path")
+        checks += 1
+
+        # Debug metadata must survive into a real object's line table.
+        clang_bin = shutil.which("clang")
+        if clang_bin is not None and RUNTIME_S.is_file():
+            obj = tmp / "dbg_meta.o"
+            cr = run([clang_bin, "-c", str(dbg_ll), "-o", str(obj)])
+            if cr.returncode != 0:
+                print(cr.stderr, file=sys.stderr)
+                raise AssertionError("clang failed to compile IR with debug info")
+            readelf = shutil.which("readelf") or shutil.which("llvm-readelf")
+            dwarfdump = shutil.which("llvm-dwarfdump")
+            if readelf is not None:
+                sec = run([readelf, "-S", str(obj)])
+                if ".debug_line" not in sec.stdout:
+                    raise AssertionError(
+                        f"object missing .debug_line section: {sec.stdout}"
+                    )
+                checks += 1
+            if dwarfdump is not None:
+                dl = run([dwarfdump, "--debug-line", str(obj)])
+                if dl.returncode == 0:
+                    if not re.search(r"\.lore\"", dl.stdout.split("Address")[0]):
+                        raise AssertionError(
+                            f"line table lacks source file: {dl.stdout[:400]}"
+                        )
+                    checks += 1
+        else:
+            print("skip: clang debug_line verification (clang not found)")
 
         # The optimizer path must also emit compilable/runnable IR.
         opt_ll = check_program(

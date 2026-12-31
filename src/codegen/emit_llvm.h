@@ -3,6 +3,14 @@
 
 #include "../ir/ir.h"
 
+/* Emit options for `lang_emit_llvm_ex`. */
+typedef enum LangLlvmEmitFlags {
+  LANG_LLVM_EMIT_NONE = 0u,
+  /* Attach DWARF debug metadata (DICompileUnit/DIFile/DISubprogram and per
+   * instruction DILocations) so backends emit a `.debug_line` table. */
+  LANG_LLVM_EMIT_DEBUG_INFO = 1u << 0
+} LangLlvmEmitFlags;
+
 /* Emit deterministic textual LLVM IR for a verified stack IR module.
  *
  * The emitted module is self-contained: aggregate types, string constants,
@@ -10,6 +18,20 @@
  * and a C ABI `main` wrapper are included. `opt_level` is recorded in the
  * module header comment; IR-level optimization is performed by
  * lang_ir_optimize_module before emission.
+ *
+ * When `flags` contains `LANG_LLVM_EMIT_DEBUG_INFO` the module additionally
+ * carries deterministic DWARF metadata (line locations derived from IR
+ * instruction lines, leaf source file name only) so that objects compiled
+ * from it expose source line information to profilers and symbolizers.
+ *
+ * Returns 0 on success, 1 when diagnostics were added to `issues` (invalid
+ * IR, missing main function, unsupported construct or allocation failure).
+ */
+int lang_emit_llvm_ex(const LangIrModule *mod, FILE *out, int opt_level,
+                      unsigned flags, LangIrIssueList *issues);
+
+/* Emit deterministic textual LLVM IR for a verified stack IR module with
+ * default options (`LANG_LLVM_EMIT_DEBUG_INFO`).
  *
  * Returns 0 on success, 1 when diagnostics were added to `issues` (invalid
  * IR, missing main function, unsupported construct or allocation failure).

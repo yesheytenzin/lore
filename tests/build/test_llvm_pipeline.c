@@ -26,7 +26,8 @@ static void usage(void) {
           "       test_llvm_pipeline module <src.lore> <out> [options]\n"
           "       test_llvm_pipeline emit-ir <src.lore> <out.ll> [opt]\n"
           "options:\n"
-          "  --opt=N --input=auto|source|ir --lto --pgo=none|generate|use\n"
+          "  --opt=N --input=auto|source|ir --output=exe|obj|asm|ir\n"
+          "  --lto --pgo=none|generate|use\n"
           "  --pgo-profile=P --pgo-raw=P --pgo-train --pgo-runs=N\n"
           "  --train-arg=A\n"
           "  --autofdo=P --bolt --bolt-profile=P --clang=P --profdata=P\n"
@@ -117,6 +118,20 @@ static int parse_harness_options(int argc, char **argv, int start,
     } else if ((val = match_prefix(arg, "--input=")) != NULL) {
       if (parse_input_kind(val, &h->opts.input_kind) != 0) {
         fprintf(stderr, "invalid --input=%s\n", val);
+        return 2;
+      }
+    } else if ((val = match_prefix(arg, "--output=")) != NULL) {
+      if (strcmp(val, "exe") == 0) {
+        h->opts.output_kind = LANG_LLVM_OUTPUT_EXECUTABLE;
+      } else if (strcmp(val, "obj") == 0) {
+        h->opts.output_kind = LANG_LLVM_OUTPUT_OBJECT;
+      } else if (strcmp(val, "asm") == 0) {
+        h->opts.output_kind = LANG_LLVM_OUTPUT_ASSEMBLY;
+      } else if (strcmp(val, "ir") == 0) {
+        h->opts.output_kind = LANG_LLVM_OUTPUT_IR;
+      } else {
+        fprintf(stderr, "invalid --output=%s (expected exe|obj|asm|ir)\n",
+                val);
         return 2;
       }
     } else if ((val = match_prefix(arg, "--pgo=")) != NULL) {

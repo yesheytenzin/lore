@@ -92,6 +92,20 @@ const char *lang_llvm_pipeline_target_name(LangLlvmTarget target) {
   return "unknown";
 }
 
+const char *lang_llvm_pipeline_output_name(LangLlvmOutputKind output) {
+  switch (output) {
+  case LANG_LLVM_OUTPUT_EXECUTABLE:
+    return "executable";
+  case LANG_LLVM_OUTPUT_OBJECT:
+    return "object";
+  case LANG_LLVM_OUTPUT_ASSEMBLY:
+    return "assembly";
+  case LANG_LLVM_OUTPUT_IR:
+    return "ir";
+  }
+  return "unknown";
+}
+
 /* ---------------------------------------------------------------------- */
 /* Small file/path helpers                                                */
 /* ---------------------------------------------------------------------- */
@@ -1436,16 +1450,31 @@ static void ctx_dispose(PipelineCtx *ctx, int keep_temps,
 
 static int validate_options(const LangLlvmPipelineOptions *opts) {
   if (opts->output_kind != LANG_LLVM_OUTPUT_EXECUTABLE) {
+    const char *kind = lang_llvm_pipeline_output_name(opts->output_kind);
+    if (opts->output_kind != LANG_LLVM_OUTPUT_OBJECT &&
+        opts->output_kind != LANG_LLVM_OUTPUT_ASSEMBLY &&
+        opts->output_kind != LANG_LLVM_OUTPUT_IR) {
+      fprintf(stderr, "lang: error: invalid LLVM pipeline output kind\n");
+      return 2;
+    }
     if (opts->bolt) {
       fprintf(stderr,
               "lang: error: BOLT requires executable output (not "
-              "--emit=obj/asm)\n");
+              "--emit=obj/asm/ir)\n");
       return 2;
     }
     if (opts->pgo_train) {
       fprintf(stderr,
               "lang: error: PGO training requires executable output (not "
-              "--emit=obj/asm)\n");
+              "--emit=obj/asm/ir)\n");
+      return 2;
+    }
+    if (opts->output_kind == LANG_LLVM_OUTPUT_IR &&
+        opts->pgo_mode == LANG_LLVM_PGO_GENERATE) {
+      fprintf(stderr,
+              "lang: error: PGO generation requires executable output "
+              "(not --emit=%s)\n",
+              kind);
       return 2;
     }
   }
@@ -1572,6 +1601,7 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
     return vrc;
   }
   rep->target = options->target;
+  rep->output_kind = options->output_kind;
   snprintf(rep->bolt_detail, sizeof(rep->bolt_detail), "%s",
            options->bolt ? "not_run" : "disabled");
 
@@ -1666,6 +1696,29 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
         goto cleanup;
       }
     }
+  }
+
+  /* Textual LLVM IR output: install the emitted module verbatim. No external
+   * tool is invoked, so LTO/PGO/AutoFDO/BOLT stay "skipped" (PGO generation
+   * and BOLT are rejected by validate_options for this output kind). */
+  if (options->output_kind == LANG_LLVM_OUTPUT_IR) {
+    if (chmod(ctx.ll_path, 0644) != 0) {
+      fprintf(stderr, "lang: error: cannot chmod '%s': %s\n", ctx.ll_path,
+              strerror(errno));
+      result = 2;
+      goto cleanup;
+    }
+    if (rename(ctx.ll_path, out_path) != 0) {
+      int crc = copy_file_bytes(ctx.ll_path, out_path);
+      if (crc != 0) {
+        fprintf(stderr, "lang: error: cannot install '%s': %s\n", out_path,
+                strerror(errno));
+        result = 2;
+        goto cleanup;
+      }
+    }
+    result = 0;
+    goto cleanup;
   }
 
   /* Resolve external tools once; optional tools may be missing. */
@@ -2202,6 +2255,8 @@ void lang_llvm_pipeline_report_print(FILE *out,
   if (json) {
     fputs("{\"schema_version\":1,\"target\":", out);
     print_json_string(out, lang_llvm_pipeline_target_name(report->target));
+    fputs(",\"output\":", out);
+    print_json_string(out, lang_llvm_pipeline_output_name(report->output_kind));
     fputs(",\"input\":", out);
     print_json_string(out, report->input_was_ir ? "ir" : "source");
     fputs(",\"lto\":", out);
@@ -2240,13 +2295,14 @@ void lang_llvm_pipeline_report_print(FILE *out,
     return;
   }
   fprintf(out,
-          "llvm-pipeline: target=%s input=%s lto=%s pgo=%s autofdo=%s "
-          "bolt=%s "
+          "llvm-pipeline: target=%s output=%s input=%s lto=%s pgo=%s "
+          "autofdo=%s bolt=%s "
           "pgo_instrumented=%d pgo_trained=%d pgo_profile_written=%d "
           "pgo_runs=%d pgo_trained_raws=%d "
           "clang=%s llvm-profdata=%s llvm-bolt=%s bolt_tool=%s "
           "bolt_profile_used=%d bolt_detail=%s clang_invocations=%d",
           lang_llvm_pipeline_target_name(report->target),
+          lang_llvm_pipeline_output_name(report->output_kind),
           report->input_was_ir ? "ir" : "source",
           lang_llvm_pipeline_stage_status_name(report->lto),
           lang_llvm_pipeline_stage_status_name(report->pgo),
