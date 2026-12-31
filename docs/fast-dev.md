@@ -73,6 +73,7 @@ typedef struct FastDevStats {
   size_t local_register_graph_edges; /* interference edges built */
   size_t local_register_coalesces; /* copy-related locals coalesced */
   size_t local_register_spill_candidates; /* groups left unpinned by coloring */
+  size_t compact_image; /* 1 when the compact layout was used */
 } FastDevStats;
 
 typedef struct FastDevResult {
@@ -89,6 +90,13 @@ int fast_dev_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                              size_t *out_len, LangIrIssueList *issues);
 int fast_dev_emit_result(const LangIrModule *mod, FastDevResult *out,
                          LangIrIssueList *issues);
+/* Size-optimised executable: no section table/DWARF metadata, .rodata folded
+ * into the R+X segment, all-zero writable region demoted to NOBITS. */
+int fast_dev_emit_compact_executable(const LangIrModule *mod, uint8_t **out_buf,
+                                     size_t *out_len,
+                                     LangIrIssueList *issues);
+int fast_dev_emit_compact_result(const LangIrModule *mod, FastDevResult *out,
+                                 LangIrIssueList *issues);
 int fast_dev_emit_object(const LangIrModule *mod, uint8_t **out_buf,
                          size_t *out_len, LangIrIssueList *issues);
 int fast_dev_emit_object_ex(const LangIrModule *mod, int include_startup,
@@ -373,6 +381,35 @@ Runtime helpers are themselves emitted from the same templates:
   print helpers tail-jump so SysV stack alignment is preserved; casts follow
   the same f64/f32/u64 range and unsigned semantics as the direct backend.
 
+### 3.1 Compact (no-section-table) executable
+
+`fast_dev_emit_compact_executable()` / `fast_dev_emit_compact_result()` emit
+the same freestanding program with a size-optimised layout (the `stats.
+compact_image` counter is 1 for these images):
+
+- no section header table (`e_shoff = 0`, `e_shnum = 0`,
+  `e_shstrndx = 0`), no `.symtab`/`.strtab`/`.shstrtab` and no
+  `.debug_line`/`.debug_info`/`.debug_abbrev`/`.debug_str`/`.eh_frame`
+  metadata (all `debug_*`/`eh_frame_bytes`/`debug_rows` counters are 0);
+- `.rodata` is folded into the `PF_R|PF_X` text segment directly after the
+  code (`rodata_offset = align8(code_offset + code_bytes)`), so the ELF header
+  plus two program headers is 176 B instead of 232 B and the read-only blob
+  costs no page;
+- when every file-backed writable byte is zero (always true for executable
+  mode: the only `.data` words are `lang_heap_cur`/`lang_heap_end`), the whole
+  writable region becomes NOBITS (`p_filesz = 0`, `p_memsz` covering the
+  former `.data` plus `.bss`), so the image ends at the last readable byte;
+- an empty writable region omits its program header entirely (`e_phnum = 1`).
+
+The result stays pure W^X (at most one R+X and one R+W `PT_LOAD`, no
+interpreter) and byte-deterministic. A freestanding `hello` is 4096 bytes
+(`code_bytes` 2207 + `rodata_bytes` 480 in the text page) versus 10328 bytes
+for the full layout; `fib`, `exit7` and the trap fixtures are also 4096 bytes
+and keep exact fast/direct parity. Because there is no section table the image
+carries no DWARF/unwind/symbol metadata and cannot be stripped further; use
+the full `fast_dev_emit_executable()` path when symbols or debug sections are
+needed.
+
 ### 4. Data blob and ELF layout
 
 Data is built in one deterministic combined buffer split into three regions:
@@ -608,6 +645,13 @@ with the project's strict warnings-as-errors flags (`-std=c11 -Wall -Wextra
   --shared` ET_DYN with `R_X86_64_RELATIVE` relocations), object debug
   lines/info/frames, and linking an extern call against a second helper
   object;
+- compact no-section-table executables: `emit-fast-compact`/`stats-compact`
+  check `compact_image=1`, zero debug/unwind metadata, `e_shoff=e_shnum=0`,
+  at most two W^X `PT_LOAD`s (R+X text+`.rodata`, R+W NOBITS writable),
+  entry inside the text segment, `image_bytes <= 4096` for hello and a mixed
+  strings/globals/arrays program, byte-determinism across processes, hello
+  execution, and fast/direct parity for `fib`, `exit7`, `divzero`,
+  `trap_bounds` and the mixed program;
 - GAS assembly emission: deterministic text with expected sections/symbols,
   assembled with `as --64` when available and linked through both `lang link`
   and `ld` to matching executable output;
@@ -660,13 +704,19 @@ indirection.
   relocated when linked; system `ld` may report an `.eh_frame_hdr` warning
   when linking such an object. Executables carry the same sections with final
   virtual addresses, function PC ranges and x86-64 CFA records.
-- **No-section-table/4 KiB hello budget:** fast executables always emit their
-  section table plus DWARF/unwind metadata and use three `PT_LOAD` segments
-  (R+X text, R-only `.rodata`, R+W `.data`/`.bss`), so a hello image spans the
-  text and data pages (~8 KiB) with metadata packed into the page gap. The
-  stripped no-section-table / <=4 KiB hello budget remains the job of the
-  compact `elf_x64` emitter and the direct `--min-size` path, which these
-  changes do not affect.
+- **No-section-table/4 KiB hello budget:** the default executable path still
+  emits its section table plus DWARF/unwind metadata and three `PT_LOAD`
+  segments (R+X text, R-only `.rodata`, R+W `.data`/`.bss`), so a hello image
+  spans the text and data pages (~10 KiB) with metadata packed into the page
+  gap. The size-optimised path is now available as
+  `fast_dev_emit_compact_executable()` / `fast_dev_emit_compact_result()`
+  (no section table, no DWARF/unwind/symbol metadata, `.rodata` folded into
+  the R+X segment, all-zero writable region demoted to NOBITS), which brings
+  `hello` to exactly 4096 bytes and keeps `fib`/`exit7`/trap parity; it is
+  **not** yet wired to a CLI flag (`lang build --backend=fast --min-size` /
+  `--emit=elf` still use the full layout), and it is not the compact
+  `elf_x64` emitter used by the direct `--min-size` path. Full-layout images
+  still cannot be stripped of their section table by the backend itself.
 - **x86-64 Linux only;** freestanding `ET_EXEC`/`ET_REL` with raw syscalls.
   Fast executables remain freestanding (no dynamic loader/PIE entry), but
   fast objects are PIE/shared-safe and can be linked with `lang link --pie`

@@ -1119,6 +1119,7 @@ typedef struct FdInsert {
 typedef struct Fd {
   int shared_runtime; /* resolve alloc/print/string helpers from shared librt */
   int object_mode; /* ET_REL layout: descriptors in writable .data for PIE/so */
+  int compact; /* size-optimised executable: no section table/DWARF metadata */
   Buf code;
   Buf data;
   FdFixup *fixups;
@@ -9531,33 +9532,25 @@ static int fd_build_dwarf(Fd *fd, int for_exec, size_t code_off,
   return 0;
 }
 
+/* Write one program header (PT_LOAD) at `at`. */
+static void fd_write_phdr(Buf *out, size_t at, uint32_t flags, uint64_t off,
+                          uint64_t vaddr, uint64_t filesz, uint64_t memsz) {
+  buf_patch32(out, at + 0u, 1u); /* PT_LOAD */
+  buf_patch32(out, at + 4u, flags);
+  buf_patch64(out, at + 8u, off);
+  buf_patch64(out, at + 16u, vaddr);
+  buf_patch64(out, at + 24u, vaddr);
+  buf_patch64(out, at + 32u, filesz);
+  buf_patch64(out, at + 40u, memsz);
+  buf_patch64(out, at + 48u, 0x1000u);
+}
+
 static int fd_write_elf(Fd *fd, FastDevResult *res) {
-  size_t code_off = 64u + 3u * 56u; /* ELF header + 3 PT_LOADs */
+  int compact = fd->compact != 0;
   size_t code_len = fd->code.len;
   if (fd->rodata_len > fd->data.len || fd->bss_start < fd->rodata_len ||
       fd->bss_start > fd->data.len) {
     fd_fail(fd, "invalid data section split");
-    return 1;
-  }
-  if (code_len > SIZE_MAX - code_off) {
-    fd_fail(fd, "image layout overflow");
-    return 1;
-  }
-  size_t code_end = code_off + code_len;
-  size_t ro_off = 0;
-  if (align_up_checked(code_end, 0x1000u, &ro_off) != 0) {
-    fd_fail(fd, "image layout overflow");
-    return 1;
-  }
-  size_t ro_len = 0;
-  if (align_up_checked(fd->rodata_len, 8u, &ro_len) != 0 ||
-      ro_len > SIZE_MAX - ro_off) {
-    fd_fail(fd, "image layout overflow");
-    return 1;
-  }
-  size_t rw_off = 0;
-  if (align_up_checked(ro_off + ro_len, 0x1000u, &rw_off) != 0) {
-    fd_fail(fd, "image layout overflow");
     return 1;
   }
   size_t data_file_len = fd->bss_start - fd->rodata_len;
@@ -9570,7 +9563,52 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
     return 1;
   }
   size_t rw_memsz = 0;
-  if (align_up_checked(rw_filesz + bss_len, 8u, &rw_memsz) != 0 ||
+  if (align_up_checked(rw_filesz + bss_len, 8u, &rw_memsz) != 0) {
+    fd_fail(fd, "image layout overflow");
+    return 1;
+  }
+  /* Compact mode drops the file-backed copy of the writable data blob when
+   * it is entirely zero: the whole writable region becomes NOBITS and the
+   * image ends at the last readable byte. */
+  if (compact) {
+    int all_zero = 1;
+    for (size_t i = fd->rodata_len; i < fd->bss_start; i++) {
+      if (fd->data.data[i] != 0u) {
+        all_zero = 0;
+        break;
+      }
+    }
+    if (all_zero) {
+      rw_filesz = 0u;
+      if (align_up_checked(data_file_len + bss_len, 8u, &rw_memsz) != 0) {
+        fd_fail(fd, "image layout overflow");
+        return 1;
+      }
+    }
+  }
+  int rw_needed = rw_filesz != 0u || rw_memsz != 0u;
+  /* ELF header plus one program header per PT_LOAD: compact images fold
+   * .rodata into the R+X text segment and omit an empty R+W segment. */
+  size_t nph = compact ? (rw_needed ? 2u : 1u) : 3u;
+  size_t code_off = 64u + nph * 56u;
+  if (code_len > SIZE_MAX - code_off) {
+    fd_fail(fd, "image layout overflow");
+    return 1;
+  }
+  size_t code_end = code_off + code_len;
+  size_t ro_off = 0;
+  if (align_up_checked(code_end, compact ? 8u : 0x1000u, &ro_off) != 0) {
+    fd_fail(fd, "image layout overflow");
+    return 1;
+  }
+  size_t ro_len = 0;
+  if (align_up_checked(fd->rodata_len, 8u, &ro_len) != 0 ||
+      ro_len > SIZE_MAX - ro_off) {
+    fd_fail(fd, "image layout overflow");
+    return 1;
+  }
+  size_t rw_off = 0;
+  if (align_up_checked(ro_off + ro_len, 0x1000u, &rw_off) != 0 ||
       rw_filesz > SIZE_MAX - rw_off) {
     fd_fail(fd, "image layout overflow");
     return 1;
@@ -9589,9 +9627,95 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   uint64_t ro_vaddr = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)ro_off;
   uint64_t rw_vaddr = (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)rw_off;
   size_t image_size = rw_off + rw_filesz;
+  if (compact && !rw_needed) {
+    image_size = ro_off + ro_len;
+  }
   if (image_size < code_off || image_size < ro_off + ro_len) {
     fd_fail(fd, "image layout overflow");
     return 1;
+  }
+  if (compact) {
+    /* Size-optimised image: no section table, symbol table, DWARF or
+     * unwind metadata; .rodata shares the R+X text segment and writable
+     * state is NOBITS.  Still pure W^X and byte-deterministic. */
+    Buf out;
+    memset(&out, 0, sizeof(out));
+    int rc = 1;
+    const char *err = NULL;
+    if (buf_zeros(&out, code_off) != 0 ||
+        buf_append(&out, fd->code.data, code_len) != 0 ||
+        (out.len < ro_off && buf_zeros(&out, ro_off - out.len) != 0) ||
+        buf_append(&out, fd->data.data, fd->rodata_len) != 0 ||
+        (out.len < ro_off + ro_len &&
+         buf_zeros(&out, ro_off + ro_len - out.len) != 0) ||
+        (out.len < rw_off && buf_zeros(&out, rw_off - out.len) != 0) ||
+        (rw_filesz != 0u &&
+         buf_append(&out, fd->data.data + fd->rodata_len, rw_filesz) != 0) ||
+        (out.len < image_size &&
+         buf_zeros(&out, image_size - out.len) != 0)) {
+      err = "out of memory writing compact ELF image";
+      goto compact_cleanup;
+    }
+    if (out.oom || fd->code.oom || fd->data.oom || fd->failed ||
+        out.len != image_size) {
+      err = "out of memory writing compact ELF image";
+      goto compact_cleanup;
+    }
+    static const uint8_t ehdr[16] = {0x7f, 'E', 'L', 'F', 2, 1, 1, 0,
+                                     0,    0,   0,   0,   0, 0, 0, 0};
+    memcpy(out.data, ehdr, sizeof(ehdr));
+    buf_patch16(&out, 16u, 2u);  /* ET_EXEC */
+    buf_patch16(&out, 18u, 62u); /* EM_X86_64 */
+    buf_patch32(&out, 20u, 1u);
+    buf_patch64(&out, 24u, entry_vaddr);
+    buf_patch64(&out, 32u, 64u); /* e_phoff */
+    buf_patch64(&out, 40u, 0u);  /* no section header table */
+    buf_patch32(&out, 48u, 0u);  /* flags */
+    buf_patch16(&out, 52u, 64u);
+    buf_patch16(&out, 54u, 56u);
+    buf_patch16(&out, 56u, (uint16_t)nph);
+    buf_patch16(&out, 58u, 64u); /* e_shentsize */
+    buf_patch16(&out, 60u, 0u);  /* e_shnum */
+    buf_patch16(&out, 62u, 0u);  /* e_shstrndx */
+    fd_write_phdr(&out, 64u, 5u, 0u, (uint64_t)FAST_DEV_BASE_VADDR,
+                  (uint64_t)(ro_off + ro_len),
+                  (uint64_t)(ro_off + ro_len));
+    if (nph == 2u) {
+      fd_write_phdr(&out, 64u + 56u, 6u, (uint64_t)rw_off, rw_vaddr,
+                    (uint64_t)rw_filesz, (uint64_t)rw_memsz);
+    }
+    if (out.oom) {
+      err = "out of memory writing compact ELF image";
+      goto compact_cleanup;
+    }
+    fd->stats.code_bytes = code_len;
+    fd->stats.rodata_bytes = fd->rodata_len;
+    fd->stats.data_bytes = rw_filesz;
+    fd->stats.bss_bytes = rw_memsz - rw_filesz;
+    fd->stats.image_bytes = out.len;
+    fd->stats.debug_line_bytes = 0u;
+    fd->stats.debug_info_bytes = 0u;
+    fd->stats.debug_abbrev_bytes = 0u;
+    fd->stats.debug_str_bytes = 0u;
+    fd->stats.eh_frame_bytes = 0u;
+    fd->stats.debug_rows = 0u;
+    fd->stats.compact_image = 1u;
+    res->image = out.data;
+    res->len = out.len;
+    res->entry_vaddr = (size_t)entry_vaddr;
+    res->code_offset = code_off;
+    res->rodata_offset = ro_off;
+    res->data_offset = rw_needed ? rw_off : ro_off + ro_len;
+    res->stats = fd->stats;
+    rc = 0;
+  compact_cleanup:
+    if (rc != 0) {
+      if (!fd->failed) {
+        fd_fail(fd, err != NULL ? err : "out of memory writing compact ELF");
+      }
+      buf_free(&out);
+    }
+    return rc;
   }
   uint8_t *debug_data = NULL;
   size_t debug_len = 0u;
@@ -10846,8 +10970,8 @@ fail:
 /* Public API                                                             */
 /* ---------------------------------------------------------------------- */
 
-int fast_dev_emit_result(const LangIrModule *mod, FastDevResult *out,
-                         LangIrIssueList *issues) {
+static int fd_emit_result_ex(const LangIrModule *mod, int compact,
+                             FastDevResult *out, LangIrIssueList *issues) {
   if (out == NULL) {
     return 1;
   }
@@ -10864,12 +10988,40 @@ int fast_dev_emit_result(const LangIrModule *mod, FastDevResult *out,
     fd_free(&fd);
     return 1;
   }
+  fd.compact = compact ? 1 : 0;
   int rc = fd_write_elf(&fd, out);
   fd_free(&fd);
   if (rc != 0) {
     memset(out, 0, sizeof(*out));
     return 1;
   }
+  return 0;
+}
+
+int fast_dev_emit_result(const LangIrModule *mod, FastDevResult *out,
+                         LangIrIssueList *issues) {
+  return fd_emit_result_ex(mod, 0, out, issues);
+}
+
+int fast_dev_emit_compact_result(const LangIrModule *mod, FastDevResult *out,
+                                 LangIrIssueList *issues) {
+  return fd_emit_result_ex(mod, 1, out, issues);
+}
+
+int fast_dev_emit_compact_executable(const LangIrModule *mod, uint8_t **out_buf,
+                                     size_t *out_len,
+                                     LangIrIssueList *issues) {
+  if (out_buf == NULL || out_len == NULL) {
+    return 1;
+  }
+  *out_buf = NULL;
+  *out_len = 0;
+  FastDevResult res;
+  if (fd_emit_result_ex(mod, 1, &res, issues) != 0) {
+    return 1;
+  }
+  *out_buf = res.image;
+  *out_len = res.len;
   return 0;
 }
 

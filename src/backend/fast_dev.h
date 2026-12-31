@@ -93,6 +93,7 @@ typedef struct FastDevStats {
   size_t local_register_graph_edges; /* interference edges built */
   size_t local_register_coalesces; /* copy-related locals coalesced */
   size_t local_register_spill_candidates; /* groups left unpinned by coloring */
+  size_t compact_image; /* 1 when the compact size-optimised layout was used */
 } FastDevStats;
 
 /* A fully linked executable plus layout metadata. */
@@ -110,6 +111,22 @@ typedef struct FastDevResult {
  * *out_buf receives a malloc'd buffer released with fast_dev_free(). */
 int fast_dev_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                              size_t *out_len, LangIrIssueList *issues);
+
+/* Emit a size-optimised freestanding ELF64 executable for `mod`.  Identical
+ * runtime semantics to fast_dev_emit_executable(), but the image omits the
+ * section header table, symbol/string tables and all DWARF/unwind metadata,
+ * folds the R-only `.rodata` blob into the R+X text PT_LOAD, and turns the
+ * whole writable region into NOBITS when its file-backed bytes are zero.
+ * The result is still pure W^X (one R+X and at most one R+W PT_LOAD), has no
+ * interpreter, and is byte-deterministic; `stats.compact_image` is 1. */
+int fast_dev_emit_compact_executable(const LangIrModule *mod, uint8_t **out_buf,
+                                     size_t *out_len,
+                                     LangIrIssueList *issues);
+
+/* Compact variant of fast_dev_emit_result(): same layout and metadata
+ * omissions as fast_dev_emit_compact_executable() with full statistics. */
+int fast_dev_emit_compact_result(const LangIrModule *mod, FastDevResult *out,
+                                 LangIrIssueList *issues);
 
 /* Emit a relocatable ELF64 ET_REL object (EM_X86_64) for `mod`.  The object
  * contains `.text`, `.rodata`, `.data`, `.bss`, symbol/string tables, RELA

@@ -966,6 +966,144 @@ fn main() -> i32 {
             fail(f"copy coalescing did not trigger: {gckv}")
         print("parity: local_graph_coloring: OK")
 
+        # Compact (no-section-table) fast executables: the section header
+        # table, symbol/string tables and all DWARF/unwind metadata are
+        # omitted, .rodata is folded into the R+X text segment and an
+        # all-zero writable region becomes NOBITS, so a freestanding hello
+        # meets the 4 KiB page budget while staying W^X and deterministic.
+        compact_hello = tmp / "compact_hello"
+        cres = run([harness, "emit-fast-compact",
+                    ROOT / "tests/vm/hello.lore", compact_hello], env=env)
+        if cres.returncode != 0:
+            fail(f"compact hello emit failed: {cres.stderr}")
+        cstat = run([harness, "stats-compact", ROOT / "tests/vm/hello.lore"],
+                    env=env)
+        if cstat.returncode != 0:
+            fail(f"stats-compact failed: {cstat.stderr}")
+        ckv = parse_kv(cstat.stdout)
+        if ckv["compact_image"] != 1:
+            fail(f"compact stats did not flag compact_image=1: {ckv}")
+        for key in ("debug_line_bytes", "debug_info_bytes",
+                    "debug_abbrev_bytes", "debug_str_bytes",
+                    "eh_frame_bytes", "debug_rows"):
+            if ckv[key] != 0:
+                fail(f"compact image kept {key}={ckv[key]}")
+        if ckv["image_bytes"] > 4096:
+            fail(f"compact hello exceeds the 4 KiB budget: {ckv}")
+        cdata = compact_hello.read_bytes()
+        if len(cdata) != ckv["image_bytes"]:
+            fail("compact stats image_bytes mismatch")
+        celf = parse_elf_image(cdata)
+        if celf["e_shoff"] != 0 or celf["e_shnum"] != 0 or \
+           celf["e_shstrndx"] != 0:
+            fail("compact executable still carries a section header table")
+        if celf["e_phnum"] != len(celf["phdrs"]):
+            fail("compact e_phnum mismatch")
+        cloads = [p for p in celf["phdrs"] if p["type"] == PT_LOAD]
+        if len(cloads) != celf["e_phnum"]:
+            fail("compact image has a non-PT_LOAD program header")
+        for p in celf["phdrs"]:
+            if p["flags"] & PF_W and p["flags"] & PF_X:
+                fail("compact image has a W+X segment")
+            if p["align"] != 0x1000:
+                fail("compact segment p_align != 0x1000")
+            if (p["offset"] % 0x1000) != (p["vaddr"] % 0x1000):
+                fail("compact p_offset != p_vaddr (mod page)")
+            if p["filesz"] > p["memsz"]:
+                fail("compact segment filesz exceeds memsz")
+        if len(cloads) != 2:
+            fail(f"compact hello expected 2 PT_LOADs, got {len(cloads)}")
+        if cloads[0]["flags"] != (PF_R | PF_X):
+            fail("compact text segment is not R+X")
+        if cloads[1]["flags"] != (PF_R | PF_W):
+            fail("compact writable segment is not R+W")
+        if cloads[1]["filesz"] != 0 or cloads[1]["memsz"] <= 0:
+            fail("compact hello writable segment should be NOBITS but mapped")
+        if not (cloads[0]["vaddr"] <= celf["e_entry"] <
+                cloads[0]["vaddr"] + cloads[0]["memsz"]):
+            fail("compact entry not inside the R+X segment")
+        if b"hello" not in cdata[:cloads[0]["filesz"]]:
+            fail("compact .rodata not folded into the text segment")
+        if ckv["data_offset"] != cloads[1]["vaddr"] - 0x400000:
+            fail("compact stats data_offset mismatch")
+        compact_hello2 = tmp / "compact_hello2"
+        run([harness, "emit-fast-compact", ROOT / "tests/vm/hello.lore",
+             compact_hello2], env=env)
+        if compact_hello2.read_bytes() != cdata:
+            fail("compact executable is not byte-deterministic")
+        compact_hello.chmod(0o755)
+        chres = run([compact_hello], env=env, timeout=10)
+        if chres.returncode != 0 or chres.stdout != "hello\n":
+            fail(f"compact hello run failed: rc={chres.returncode} "
+                 f"out={chres.stdout!r} err={chres.stderr!r}")
+        # Compact images preserve trap parity: fib, exit status and the
+        # bounds/divide-by-zero traps match the direct backend.
+        for cname in ("fib", "exit7", "divzero", "trap_bounds"):
+            csrc = ROOT / "tests" / "vm" / f"{cname}.lore"
+            cfast = tmp / f"{cname}.compact"
+            cdst = tmp / f"{cname}.compact.direct"
+            c1 = run([harness, "emit-fast-compact", csrc, cfast], env=env)
+            c2 = run([harness, "emit-direct", csrc, cdst], env=env)
+            if c1.returncode != 0 or c2.returncode != 0:
+                fail(f"compact {cname} emit failed: {c1.stderr}{c2.stderr}")
+            cfast.chmod(0o755)
+            cdst.chmod(0o755)
+            r1 = run([cfast], env=env, timeout=10)
+            r2 = run([cdst], env=env, timeout=10)
+            if (r1.returncode, r1.stdout, r1.stderr) != \
+               (r2.returncode, r2.stdout, r2.stderr):
+                fail(f"compact {cname} parity mismatch: "
+                     f"compact={r1.returncode},{r1.stdout!r},{r1.stderr!r} "
+                     f"direct={r2.returncode},{r2.stdout!r},{r2.stderr!r}")
+        # Mixed strings/globals/arrays compact program stays inside one page
+        # of text+rodata and matches the direct backend.
+        compact_src = tmp / "compact_mix.lore"
+        write_lore(compact_src, """global counter: i32 = 0;
+fn main() -> i32 {
+  str s = "compact";
+  str t = s + "+strings";
+  i32 i = 0;
+  while i < 4 {
+    counter = counter + i;
+    i = i + 1;
+  }
+  print_str(t);
+  print_nl();
+  print_i32(counter);
+  print_nl();
+  i32[4] a = [1,2,3,4];
+  print_i32(a[2]);
+  print_nl();
+  return 0;
+}
+""")
+        mix_direct = tmp / "compact_mix.direct"
+        mix_compact = tmp / "compact_mix.compact"
+        m1 = run([harness, "emit-fast-compact", compact_src, mix_compact],
+                 env=env)
+        m2 = run([harness, "emit-direct", compact_src, mix_direct], env=env)
+        if m1.returncode != 0 or m2.returncode != 0:
+            fail(f"compact_mix emit failed: {m1.stderr}{m2.stderr}")
+        mix_compact.chmod(0o755)
+        mix_direct.chmod(0o755)
+        mf = run([mix_compact], env=env, timeout=10)
+        md = run([mix_direct], env=env, timeout=10)
+        if (mf.returncode, mf.stdout, mf.stderr) != \
+           (md.returncode, md.stdout, md.stderr):
+            fail(f"compact/direct mismatch: compact={mf.returncode},"
+                 f"{mf.stdout!r} direct={md.returncode},{md.stdout!r}")
+        if mf.stdout != "compact+strings\n6\n3\n":
+            fail(f"unexpected compact_mix output: {mf.stdout!r}")
+        mix_stats = run([harness, "stats-compact", compact_src], env=env)
+        if mix_stats.returncode != 0:
+            fail(f"stats-compact compact_mix failed: {mix_stats.stderr}")
+        mkv = parse_kv(mix_stats.stdout)
+        if mkv["compact_image"] != 1 or mkv["image_bytes"] > 4096:
+            fail(f"compact_mix exceeds the 4 KiB budget: {mkv}")
+        if mkv["bss_bytes"] <= 0:
+            fail(f"compact_mix should keep NOBITS globals: {mkv}")
+        print("compact no-section-table executables: OK")
+
         # Writable globals live in .bss (NOBITS) inside the R+W segment and
         # remain readable/writable at runtime; allocator state uses .data.
         globals_src = tmp / "globals.lore"

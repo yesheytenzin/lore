@@ -151,6 +151,22 @@ static int emit_fast(LangIrModule *irm, const char *path) {
   return rc;
 }
 
+static int emit_fast_compact(LangIrModule *irm, const char *path) {
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  FastDevResult res;
+  int rc = fast_dev_emit_compact_result(irm, &res, &issues);
+  if (rc == 0) {
+    rc = write_file(path, res.image, res.len);
+    fast_dev_free(res.image);
+  }
+  if (rc != 0) {
+    lang_ir_issues_print(stderr, &issues, path, 0);
+  }
+  lang_ir_issues_free(&issues);
+  return rc;
+}
+
 static int emit_direct(LangIrModule *irm, const char *path) {
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
@@ -207,11 +223,12 @@ static int emit_fast_asm(LangIrModule *irm, const char *path) {
   return rc;
 }
 
-static int print_stats(LangIrModule *irm, const char *path) {
+static int print_stats(LangIrModule *irm, const char *path, int compact) {
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
   FastDevResult res;
-  int rc = fast_dev_emit_result(irm, &res, &issues);
+  int rc = compact ? fast_dev_emit_compact_result(irm, &res, &issues)
+                   : fast_dev_emit_result(irm, &res, &issues);
   if (rc != 0) {
     lang_ir_issues_print(stderr, &issues, path, 0);
     lang_ir_issues_free(&issues);
@@ -272,6 +289,7 @@ static int print_stats(LangIrModule *irm, const char *path) {
   printf("local_register_coalesces=%zu\n", res.stats.local_register_coalesces);
   printf("local_register_spill_candidates=%zu\n",
          res.stats.local_register_spill_candidates);
+  printf("compact_image=%zu\n", res.stats.compact_image);
   printf("entry_vaddr=%zu\n", res.entry_vaddr);
   printf("code_offset=%zu\n", res.code_offset);
   printf("rodata_offset=%zu\n", res.rodata_offset);
@@ -626,7 +644,9 @@ static int run_alloc_overflow(const char *kind, const char *out_path) {
 int main(int argc, char **argv) {
   if (argc < 2) {
     fprintf(stderr, "usage: fast_dev_harness templates | "
-                    "stats <in.lore> [opt] | emit-fast <in.lore> <out> [opt] | "
+                    "stats <in.lore> [opt] | stats-compact <in.lore> [opt] | "
+                    "emit-fast <in.lore> <out> [opt] | "
+                    "emit-fast-compact <in.lore> <out> [opt] | "
                     "emit-direct <in.lore> <out> [opt] | "
                     "emit-both <in.lore> <fast-out> <direct-out> [opt] | "
                     "emit-fast-obj <in.lore> <out> [opt] | "
@@ -694,7 +714,7 @@ int main(int argc, char **argv) {
     return 2;
 #endif
   }
-  if (strcmp(cmd, "stats") == 0) {
+  if (strcmp(cmd, "stats") == 0 || strcmp(cmd, "stats-compact") == 0) {
     if (argc >= 4) {
       opt = atoi(argv[3]);
     }
@@ -703,7 +723,7 @@ int main(int argc, char **argv) {
     if (rc != 0) {
       return rc;
     }
-    rc = print_stats(irm, in);
+    rc = print_stats(irm, in, strcmp(cmd, "stats-compact") == 0);
     lang_ir_module_free(irm);
     return rc;
   }
@@ -726,7 +746,8 @@ int main(int argc, char **argv) {
     lang_ir_module_free(irm);
     return rc;
   }
-  if (strcmp(cmd, "emit-fast") == 0 || strcmp(cmd, "emit-direct") == 0 ||
+  if (strcmp(cmd, "emit-fast") == 0 || strcmp(cmd, "emit-fast-compact") == 0 ||
+      strcmp(cmd, "emit-direct") == 0 ||
       strcmp(cmd, "emit-fast-obj") == 0 ||
       strcmp(cmd, "emit-fast-obj-startup") == 0 ||
       strcmp(cmd, "emit-fast-asm") == 0) {
@@ -743,6 +764,8 @@ int main(int argc, char **argv) {
     }
     if (strcmp(cmd, "emit-fast") == 0) {
       rc = emit_fast(irm, argv[3]);
+    } else if (strcmp(cmd, "emit-fast-compact") == 0) {
+      rc = emit_fast_compact(irm, argv[3]);
     } else if (strcmp(cmd, "emit-direct") == 0) {
       rc = emit_direct(irm, argv[3]);
     } else if (strcmp(cmd, "emit-fast-obj") == 0) {

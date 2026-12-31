@@ -63,6 +63,19 @@ scaffold version and date.
   Standalone hello/min-size inline emission is unchanged.
   `tests/backend/test_arm64_direct.py` covers determinism, symbol shape and
   qemu execution parity with the direct x86-64 backend.
+- Fast x86-64 compact (no-section-table) executables:
+  `fast_dev_emit_compact_executable()` / `fast_dev_emit_compact_result()`
+  add a size-optimised freestanding layout to the copy-and-patch fast backend.
+  The image omits the section header table, `.symtab`/`.strtab`/`.shstrtab`
+  and all DWARF/unwind metadata, folds `.rodata` into the `PF_R|PF_X` text
+  segment, demotes an all-zero writable region to NOBITS (and omits its
+  program header when empty), and stays pure W^X, interpreter-free and
+  byte-deterministic. A freestanding `hello` drops from 10328 to exactly 4096
+  bytes with identical output, and `fib`/`exit7`/divide-by-zero/bounds-trap
+  fixtures keep fast/direct parity. `FastDevStats.compact_image` reports the layout; `tests/backend/test_fast_dev.py` gains
+  `emit-fast-compact`/`stats-compact` coverage for layout metadata, the 4 KiB
+  budget and runtime parity. The full layout, `--emit=obj`/`--emit=asm` and
+  `lang build --backend=fast` defaults are unchanged.
 
 - Raw backtrace unwinding and symbolization: `lang_rt_backtrace_print` now
   unwinds raw machine frames through a freestanding DWARF CFI interpreter in
