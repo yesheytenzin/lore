@@ -78,6 +78,9 @@
 #define LP_SHT_RELA 4u
 #define LP_SHT_NOBITS 8u
 #define LP_SHT_REL 9u
+#define LP_SHT_GNU_VERDEF 0x6ffffffdu
+#define LP_SHT_GNU_VERNEED 0x6ffffffeu
+#define LP_SHT_GNU_VERSYM 0x6fffffffu
 #define LP_SHN_UNDEF 0u
 #define LP_SHN_ABS 0xfff1u
 #define LP_SHN_COMMON 0xfff2u
@@ -1636,11 +1639,16 @@ typedef struct {
 typedef struct {
     LpArMember *members;
     size_t count;
+    uint8_t **owned;
+    size_t owned_count;
+    size_t owned_cap;
 } LpArchive;
 
 typedef struct {
     const LangLinkInput *view;
     LangLinkInput *owned_items;
+    uint8_t **owned_bufs;
+    size_t owned_buf_count;
     size_t count;
     LpLabels labels;
 } LpResolvedInputs;
@@ -1721,14 +1729,42 @@ static void lp_archive_free(LpArchive *ar) {
         lp_namevec_free(&ar->members[i].defs);
         lp_namevec_free(&ar->members[i].undefs);
     }
+    for (size_t i = 0u; i < ar->owned_count; i++) {
+        free(ar->owned[i]);
+    }
+    free(ar->owned);
     free(ar->members);
     memset(ar, 0, sizeof *ar);
 }
+
+static int lp_archive_own(LpArchive *ar, uint8_t *buf) {
+    if (ar->owned_count == ar->owned_cap) {
+        size_t ncap = ar->owned_cap == 0u ? 8u : ar->owned_cap * 2u;
+        if (ncap < ar->owned_cap || ncap > SIZE_MAX / sizeof *ar->owned) {
+            return LANG_LINK_ERR_NOMEM;
+        }
+        uint8_t **p = (uint8_t **)realloc(ar->owned,
+                                           ncap * sizeof *ar->owned);
+        if (p == NULL) {
+            return LANG_LINK_ERR_NOMEM;
+        }
+        ar->owned = p;
+        ar->owned_cap = ncap;
+    }
+    ar->owned[ar->owned_count++] = buf;
+    return LANG_LINK_OK;
+}
+
+static int lp_read_file(const char *path, uint8_t **out_buf, size_t *out_len);
 
 static void lp_resolved_free(LpResolvedInputs *r) {
     if (r == NULL) {
         return;
     }
+    for (size_t i = 0u; i < r->owned_buf_count; i++) {
+        free(r->owned_bufs[i]);
+    }
+    free(r->owned_bufs);
     free(r->owned_items);
     lp_labels_free(&r->labels);
     memset(r, 0, sizeof *r);
@@ -1909,9 +1945,308 @@ static int lp_scan_symbol_names(const uint8_t *data, size_t size,
     return LANG_LINK_OK;
 }
 
+
+/* GNU thin archive (`!<thin>\n`) parsing.  Special members such as the
+ * symbol table `/` and long-name table `//` are stored inline; ordinary
+ * member headers carry only metadata (including the external file size), and
+ * member data is read from the referenced file.  Relative member names are
+ * resolved against the directory containing the archive, matching GNU ld. */
+static char *lp_strdup_len(const char *s, size_t n) {
+    char *copy = (char *)malloc(n + 1u);
+    if (copy == NULL) {
+        return NULL;
+    }
+    memcpy(copy, s, n);
+    copy[n] = '\0';
+    return copy;
+}
+
+static char *lp_thin_member_path(const char *archive_name,
+                                 const uint8_t *name, size_t len) {
+    if (len > 0u && name[0] == '/') {
+        return lp_strdup_len((const char *)name, len);
+    }
+    const char *base = archive_name == NULL ? "" : archive_name;
+    const char *slash = strrchr(base, '/');
+    if (slash == NULL) {
+        return lp_strdup_len((const char *)name, len);
+    }
+    size_t dlen = (size_t)(slash - base) + 1u;
+    if (dlen > SIZE_MAX - len - 1u) {
+        return NULL;
+    }
+    char *path = (char *)malloc(dlen + len + 1u);
+    if (path == NULL) {
+        return NULL;
+    }
+    memcpy(path, base, dlen);
+    memcpy(path + dlen, name, len);
+    path[dlen + len] = '\0';
+    return path;
+}
+
+static int lp_thin_archive_parse(const LangLinkInput *in, size_t input_index,
+                                 const LangLinkOptions *opts, LpLabels *labels,
+                                 LpArchive *out) {
+    memset(out, 0, sizeof *out);
+    const char *base = (in->name != NULL && in->name[0] != '\0')
+                           ? in->name
+                           : "archive";
+    const uint8_t *data = in->data;
+    size_t size = in->size;
+    uint64_t off = 8u;
+    const uint8_t *long_data = NULL;
+    size_t long_len = 0u;
+    int have_long = 0;
+    int fail_rc = LANG_LINK_ERR_BAD_ELF;
+    while (off < (uint64_t)size) {
+        uint64_t hdr_off = off;
+        if ((uint64_t)size - off < 60u) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         input_index, in->name,
+                         "malformed thin archive: truncated member header "
+                         "at offset %llu",
+                         (unsigned long long)hdr_off);
+            goto fail;
+        }
+        const uint8_t *hdr = data + (size_t)off;
+        uint64_t msize = 0u;
+        if (!lp_parse_ar_decimal(hdr + 48, 10u, &msize)) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         input_index, in->name,
+                         "malformed thin archive: invalid member size at "
+                         "offset %llu",
+                         (unsigned long long)hdr_off);
+            goto fail;
+        }
+        if (hdr[58] != '`' || hdr[59] != '\n') {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
+                         input_index, in->name,
+                         "malformed thin archive: bad member terminator at "
+                         "offset %llu",
+                         (unsigned long long)hdr_off);
+            goto fail;
+        }
+        char namebuf[17];
+        size_t field_len = 16u;
+        while (field_len > 0u && hdr[field_len - 1u] == ' ') {
+            field_len--;
+        }
+        memcpy(namebuf, hdr, field_len);
+        namebuf[field_len] = '\0';
+        int inline_member = 0;
+        int skip = 0;
+        if (field_len == 1u && namebuf[0] == '/') {
+            inline_member = 1;
+            skip = 1;
+        } else if (field_len == 2u && namebuf[0] == '/' &&
+                   namebuf[1] == '/') {
+            inline_member = 1;
+            skip = 1;
+        } else if (field_len >= 3u && namebuf[0] == '#' &&
+                   namebuf[1] == '1' && namebuf[2] == '/') {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_UNSUPPORTED, input_index, in->name,
+                         "malformed or unsupported thin archive: BSD "
+                         "extended member names are not supported");
+            fail_rc = LANG_LINK_ERR_UNSUPPORTED;
+            goto fail;
+        } else if (field_len >= 7u &&
+                   memcmp(namebuf, "/SYM64/", 7u) == 0) {
+            inline_member = 1;
+            skip = 1;
+        }
+        const uint8_t *payload = NULL;
+        size_t payload_len = 0u;
+        if (inline_member) {
+            if (msize > (uint64_t)size - off - 60u) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_BAD_ELF, input_index, in->name,
+                             "malformed thin archive: inline member at "
+                             "offset %llu extends past end of file",
+                             (unsigned long long)hdr_off);
+                goto fail;
+            }
+            payload = data + (size_t)(off + 60u);
+            payload_len = (size_t)msize;
+            if (field_len == 2u && namebuf[0] == '/' &&
+                namebuf[1] == '/') {
+                long_data = payload;
+                long_len = payload_len;
+                have_long = 1;
+            }
+        }
+        const uint8_t *member_name = NULL;
+        size_t member_name_len = 0u;
+        if (!skip) {
+            if (field_len > 1u && namebuf[0] == '/') {
+                uint64_t long_off = 0u;
+                if (!lp_parse_ar_decimal((const uint8_t *)namebuf + 1u,
+                                         field_len - 1u, &long_off)) {
+                    lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                                 LANG_LINK_ERR_BAD_ELF, input_index,
+                                 in->name,
+                                 "malformed thin archive: invalid long-name "
+                                 "reference at offset %llu",
+                                 (unsigned long long)hdr_off);
+                    goto fail;
+                }
+                if (!have_long || long_off >= (uint64_t)long_len) {
+                    lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                                 LANG_LINK_ERR_BAD_ELF, input_index,
+                                 in->name,
+                                 "malformed thin archive: long-name offset "
+                                 "out of range at offset %llu",
+                                 (unsigned long long)hdr_off);
+                    goto fail;
+                }
+                const uint8_t *start = long_data + (size_t)long_off;
+                size_t avail = long_len - (size_t)long_off;
+                size_t nlen = 0u;
+                while (nlen < avail && start[nlen] != '\n' &&
+                       start[nlen] != '\0') {
+                    nlen++;
+                }
+                while (nlen > 0u && start[nlen - 1u] == '/') {
+                    nlen--;
+                }
+                member_name = start;
+                member_name_len = nlen;
+            } else {
+                member_name = hdr;
+                member_name_len = field_len;
+                if (member_name_len > 0u &&
+                    member_name[member_name_len - 1u] == '/') {
+                    member_name_len--;
+                }
+            }
+            if (member_name_len == 0u) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_BAD_ELF, input_index, in->name,
+                             "malformed thin archive: empty member name at "
+                             "offset %llu",
+                             (unsigned long long)hdr_off);
+                goto fail;
+            }
+            char *path = lp_thin_member_path(in->name, member_name,
+                                             member_name_len);
+            if (path == NULL) {
+                fail_rc = LANG_LINK_ERR_NOMEM;
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, fail_rc,
+                             input_index, in->name, "%s",
+                             lang_link_error_message(fail_rc));
+                goto fail;
+            }
+            uint8_t *mbuf = NULL;
+            size_t mlen = 0u;
+            int rr = lp_read_file(path, &mbuf, &mlen);
+            if (rr != 0) {
+                int saved = errno;
+                if (strchr(path, '/') != NULL ||
+                    strcmp(path, (const char *)member_name) != 0) {
+                    free(path);
+                    path = lp_strdup_len((const char *)member_name,
+                                         member_name_len);
+                    if (path != NULL) {
+                        rr = lp_read_file(path, &mbuf, &mlen);
+                    }
+                }
+                if (rr != 0) {
+                    if (path == NULL) {
+                        fail_rc = LANG_LINK_ERR_NOMEM;
+                        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, fail_rc,
+                                     input_index, in->name, "%s",
+                                     lang_link_error_message(fail_rc));
+                        goto fail;
+                    }
+                    fail_rc = rr == -2 ? LANG_LINK_ERR_TOO_LARGE
+                                       : LANG_LINK_ERR_IO;
+                    lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, fail_rc,
+                                 input_index, in->name,
+                                 "cannot read thin archive member '%.*s' "
+                                 "from '%s': %s",
+                                 (int)member_name_len,
+                                 (const char *)member_name, path,
+                                 strerror(saved));
+                    free(path);
+                    goto fail;
+                }
+            }
+            free(path);
+            int orc = lp_archive_own(out, mbuf);
+            if (orc != LANG_LINK_OK) {
+                free(mbuf);
+                fail_rc = orc;
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, fail_rc,
+                             input_index, in->name, "%s",
+                             lang_link_error_message(fail_rc));
+                goto fail;
+            }
+            LpArMember *nm = (LpArMember *)realloc(
+                out->members, (out->count + 1u) * sizeof *out->members);
+            if (nm == NULL) {
+                fail_rc = LANG_LINK_ERR_NOMEM;
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, fail_rc,
+                             input_index, in->name, "%s",
+                             lang_link_error_message(fail_rc));
+                goto fail;
+            }
+            out->members = nm;
+            LpArMember *m = &out->members[out->count];
+            memset(m, 0, sizeof *m);
+            m->data = mbuf;
+            m->size = mlen;
+            char *label = lp_member_label(base, member_name,
+                                          member_name_len);
+            if (label == NULL) {
+                fail_rc = LANG_LINK_ERR_NOMEM;
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, fail_rc,
+                             input_index, in->name, "%s",
+                             lang_link_error_message(fail_rc));
+                goto fail;
+            }
+            int lrc = lp_labels_add(labels, label);
+            if (lrc != LANG_LINK_OK) {
+                fail_rc = lrc;
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, lrc, input_index,
+                             in->name, "%s", lang_link_error_message(lrc));
+                goto fail;
+            }
+            m->label = labels->items[labels->count - 1u];
+            int src = lp_scan_symbol_names(m->data, m->size, &m->defs,
+                                           &m->undefs);
+            if (src != LANG_LINK_OK) {
+                fail_rc = src;
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, src, input_index,
+                             in->name, "%s", lang_link_error_message(src));
+                out->count++;
+                goto fail;
+            }
+            out->count++;
+        }
+        if (inline_member) {
+            off += 60u + msize;
+            if ((off & 1u) != 0u && off < (uint64_t)size) {
+                off++;
+            }
+        } else {
+            off += 60u;
+        }
+    }
+    return LANG_LINK_OK;
+
+fail:
+    lp_archive_free(out);
+    return fail_rc;
+}
+
 static int lp_archive_parse(const LangLinkInput *in, size_t input_index,
                             const LangLinkOptions *opts, LpLabels *labels,
                             LpArchive *out) {
+    if (in->data != NULL && in->size >= 8u &&
+        memcmp(in->data, "!<thin>\n", 8) == 0) {
+        return lp_thin_archive_parse(in, input_index, opts, labels, out);
+    }
     memset(out, 0, sizeof *out);
     const char *base = (in->name != NULL && in->name[0] != '\0')
                            ? in->name
@@ -2025,9 +2360,12 @@ static int lp_archive_parse(const LangLinkInput *in, size_t input_index,
             const uint8_t *start = long_data + (size_t)long_off;
             size_t avail = long_len - (size_t)long_off;
             size_t nlen = 0u;
-            while (nlen < avail && start[nlen] != '/' &&
-                   start[nlen] != '\n' && start[nlen] != '\0') {
+            while (nlen < avail && start[nlen] != '\n' &&
+                   start[nlen] != '\0') {
                 nlen++;
+            }
+            while (nlen > 0u && start[nlen - 1u] == '/') {
+                nlen--;
             }
             member_name = start;
             member_name_len = nlen;
@@ -2109,13 +2447,8 @@ static int lp_expand_inputs(const LangLinkInput *objects, size_t count,
         if (objects[i].data == NULL || objects[i].size < 8u) {
             continue;
         }
-        if (memcmp(objects[i].data, "!<thin>\n", 8) == 0) {
-            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
-                         LANG_LINK_ERR_UNSUPPORTED, i, objects[i].name,
-                         "thin ar archives are not supported");
-            return LANG_LINK_ERR_UNSUPPORTED;
-        }
-        if (memcmp(objects[i].data, "!<arch>\n", 8) == 0) {
+        if (memcmp(objects[i].data, "!<thin>\n", 8) == 0 ||
+            memcmp(objects[i].data, "!<arch>\n", 8) == 0) {
             archive_count++;
         }
     }
@@ -2147,7 +2480,8 @@ static int lp_expand_inputs(const LangLinkInput *objects, size_t count,
     int rc = LANG_LINK_OK;
     for (size_t i = 0u; i < count; i++) {
         if (objects[i].data == NULL || objects[i].size < 8u ||
-            memcmp(objects[i].data, "!<arch>\n", 8) != 0) {
+            (memcmp(objects[i].data, "!<arch>\n", 8) != 0 &&
+             memcmp(objects[i].data, "!<thin>\n", 8) != 0)) {
             continue;
         }
         slot_by_input[i] = aslot;
@@ -2303,6 +2637,29 @@ static int lp_expand_inputs(const LangLinkInput *objects, size_t count,
             pos++;
         }
     }
+    size_t total_owned = 0u;
+    for (size_t a = 0u; a < archive_count; a++) {
+        total_owned += archives[a].owned_count;
+    }
+    if (total_owned > 0u) {
+        out->owned_bufs = (uint8_t **)calloc(total_owned,
+                                             sizeof *out->owned_bufs);
+        if (out->owned_bufs == NULL) {
+            free(items);
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_NOMEM,
+                         SIZE_MAX, NULL, "%s",
+                         lang_link_error_message(LANG_LINK_ERR_NOMEM));
+            rc = LANG_LINK_ERR_NOMEM;
+            goto fail_noitems;
+        }
+        for (size_t a = 0u; a < archive_count; a++) {
+            for (size_t k = 0u; k < archives[a].owned_count; k++) {
+                out->owned_bufs[out->owned_buf_count++] =
+                    archives[a].owned[k];
+            }
+            archives[a].owned_count = 0u;
+        }
+    }
     out->owned_items = items;
     out->view = items;
     out->count = out_count;
@@ -2313,6 +2670,10 @@ static int lp_expand_inputs(const LangLinkInput *objects, size_t count,
     free(slot_by_input);
     return LANG_LINK_OK;
 
+fail_noitems:
+    free(out->owned_bufs);
+    out->owned_bufs = NULL;
+    out->owned_buf_count = 0u;
 fail:
     lp_symtab_free(&defined);
     lp_symtab_free(&unresolved);
@@ -2801,6 +3162,673 @@ static int lp_collect_shared_inputs(const LangLinkInput *objects, size_t count,
 }
 
 /* ---------------------------------------------------------------------- */
+/* GNU ld linker script subset                                            */
+/* ---------------------------------------------------------------------- */
+
+typedef struct {
+    char *name;
+    uint64_t value;
+    int provide;
+} LpScriptSymbol;
+
+typedef struct {
+    char *entry;
+    uint64_t base;
+    int has_base;
+    uint64_t text_vaddr;
+    uint64_t text_align;
+    LpScriptSymbol *syms;
+    size_t sym_count;
+    size_t sym_cap;
+} LpScript;
+
+static void lp_script_free(LpScript *s) {
+    if (s == NULL) {
+        return;
+    }
+    free(s->entry);
+    for (size_t i = 0u; i < s->sym_count; i++) {
+        free(s->syms[i].name);
+    }
+    free(s->syms);
+    memset(s, 0, sizeof *s);
+}
+
+static int lp_script_add_sym(LpScript *s, const char *name, uint64_t value,
+                             int provide) {
+    if (s->sym_count == s->sym_cap) {
+        size_t ncap = s->sym_cap == 0u ? 8u : s->sym_cap * 2u;
+        if (ncap < s->sym_cap || ncap > SIZE_MAX / sizeof *s->syms) {
+            return LANG_LINK_ERR_NOMEM;
+        }
+        LpScriptSymbol *p =
+            (LpScriptSymbol *)realloc(s->syms, ncap * sizeof *s->syms);
+        if (p == NULL) {
+            return LANG_LINK_ERR_NOMEM;
+        }
+        s->syms = p;
+        s->sym_cap = ncap;
+    }
+    char *copy = lp_strdup_len(name, strlen(name));
+    if (copy == NULL) {
+        return LANG_LINK_ERR_NOMEM;
+    }
+    LpScriptSymbol *e = &s->syms[s->sym_count++];
+    e->name = copy;
+    e->value = value;
+    e->provide = provide;
+    return LANG_LINK_OK;
+}
+
+typedef struct {
+    const uint8_t *src;
+    size_t len;
+    size_t pos;
+    int line;
+    const char *path;
+    const LangLinkOptions *opts;
+} LpScriptParser;
+
+static void lp_sp_diag(LpScriptParser *p, int code, const char *fmt, ...) {
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    (void)vsnprintf(msg, sizeof msg, fmt, ap);
+    va_end(ap);
+    if (p->opts != NULL && p->opts->on_diagnostic != NULL) {
+        char full[640];
+        (void)snprintf(full, sizeof full, "linker script %s:%d: %s",
+                       p->path, p->line, msg);
+        LangLinkDiagnostic d;
+        memset(&d, 0, sizeof d);
+        d.severity = LANG_LINK_DIAG_ERROR;
+        d.code = code;
+        d.object_index = SIZE_MAX;
+        d.object_name = p->path;
+        d.message = full;
+        p->opts->on_diagnostic(p->opts->diag_user_data, &d);
+    } else {
+        fprintf(stderr, "linker script %s:%d: error: %s\n", p->path,
+                p->line, msg);
+    }
+}
+
+static void lp_sp_skip_ws(LpScriptParser *p) {
+    for (;;) {
+        while (p->pos < p->len) {
+            uint8_t c = p->src[p->pos];
+            if (c == '\n') {
+                p->line++;
+                p->pos++;
+            } else if (c == ' ' || c == '\t' || c == '\r' ||
+                       c == '\f' || c == '\v') {
+                p->pos++;
+            } else {
+                break;
+            }
+        }
+        if (p->pos + 1u < p->len && p->src[p->pos] == '/' &&
+            p->src[p->pos + 1u] == '*') {
+            p->pos += 2u;
+            while (p->pos + 1u < p->len &&
+                   !(p->src[p->pos] == '*' &&
+                     p->src[p->pos + 1u] == '/')) {
+                if (p->src[p->pos] == '\n') {
+                    p->line++;
+                }
+                p->pos++;
+            }
+            if (p->pos + 1u < p->len) {
+                p->pos += 2u;
+            } else {
+                p->pos = p->len;
+            }
+            continue;
+        }
+        if (p->pos + 1u < p->len && p->src[p->pos] == '/' &&
+            p->src[p->pos + 1u] == '/') {
+            while (p->pos < p->len && p->src[p->pos] != '\n') {
+                p->pos++;
+            }
+            continue;
+        }
+        if (p->pos < p->len && p->src[p->pos] == '#') {
+            while (p->pos < p->len && p->src[p->pos] != '\n') {
+                p->pos++;
+            }
+            continue;
+        }
+        break;
+    }
+}
+
+static int lp_sp_word(LpScriptParser *p, char *buf, size_t cap) {
+    lp_sp_skip_ws(p);
+    size_t n = 0u;
+    while (p->pos < p->len) {
+        uint8_t c = p->src[p->pos];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' ||
+            c == '(' || c == ')' || c == '{' || c == '}' || c == ';' ||
+            c == ':' || c == '=' || c == ',') {
+            break;
+        }
+        if (n + 1u >= cap) {
+            return -1;
+        }
+        buf[n++] = (char)c;
+        p->pos++;
+    }
+    buf[n] = '\0';
+    return n == 0u ? -1 : 0;
+}
+
+static int lp_sp_peek_char(LpScriptParser *p, char c) {
+    lp_sp_skip_ws(p);
+    return p->pos < p->len && (char)p->src[p->pos] == c;
+}
+
+static int lp_sp_expect_char(LpScriptParser *p, char c) {
+    lp_sp_skip_ws(p);
+    if (p->pos < p->len && (char)p->src[p->pos] == c) {
+        p->pos++;
+        return 1;
+    }
+    return 0;
+}
+
+static int lp_sp_u64(LpScriptParser *p, uint64_t *out) {
+    lp_sp_skip_ws(p);
+    if (p->pos < p->len && p->src[p->pos] == '+') {
+        p->pos++;
+    }
+    uint64_t v = 0u;
+    int digits = 0;
+    if (p->pos + 1u < p->len && p->src[p->pos] == '0' &&
+        (p->src[p->pos + 1u] == 'x' || p->src[p->pos + 1u] == 'X')) {
+        p->pos += 2u;
+        while (p->pos < p->len) {
+            uint8_t c = p->src[p->pos];
+            uint64_t d = 0u;
+            if (c >= '0' && c <= '9') {
+                d = (uint64_t)(c - '0');
+            } else if (c >= 'a' && c <= 'f') {
+                d = (uint64_t)(c - 'a' + 10);
+            } else if (c >= 'A' && c <= 'F') {
+                d = (uint64_t)(c - 'A' + 10);
+            } else {
+                break;
+            }
+            if (v > (UINT64_MAX - d) / 16u) {
+                return -1;
+            }
+            v = v * 16u + d;
+            digits++;
+            p->pos++;
+        }
+    } else {
+        while (p->pos < p->len && p->src[p->pos] >= '0' &&
+               p->src[p->pos] <= '9') {
+            uint64_t d = (uint64_t)(p->src[p->pos] - '0');
+            if (v > (UINT64_MAX - d) / 10u) {
+                return -1;
+            }
+            v = v * 10u + d;
+            digits++;
+            p->pos++;
+        }
+    }
+    if (digits == 0) {
+        return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+static void lp_sp_skip_braces(LpScriptParser *p) {
+    int depth = 0;
+    while (p->pos < p->len) {
+        uint8_t c = p->src[p->pos];
+        if (c == '\n') {
+            p->line++;
+        }
+        if (c == '{') {
+            depth++;
+        } else if (c == '}') {
+            depth--;
+            if (depth == 0) {
+                p->pos++;
+                return;
+            }
+        } else if (c == '/' && p->pos + 1u < p->len &&
+                   p->src[p->pos + 1u] == '*') {
+            p->pos += 2u;
+            while (p->pos + 1u < p->len &&
+                   !(p->src[p->pos] == '*' &&
+                     p->src[p->pos + 1u] == '/')) {
+                if (p->src[p->pos] == '\n') {
+                    p->line++;
+                }
+                p->pos++;
+            }
+            if (p->pos + 1u < p->len) {
+                p->pos += 2u;
+            } else {
+                p->pos = p->len;
+            }
+            continue;
+        }
+        p->pos++;
+    }
+}
+
+static int lp_sp_parse_sections(LpScriptParser *p, LpScript *out) {
+    if (!lp_sp_expect_char(p, '{')) {
+        lp_sp_diag(p, LANG_LINK_ERR_INVALID,
+                   "expected '{' after SECTIONS");
+        return LANG_LINK_ERR_INVALID;
+    }
+    for (;;) {
+        lp_sp_skip_ws(p);
+        if (p->pos >= p->len) {
+            lp_sp_diag(p, LANG_LINK_ERR_INVALID,
+                       "unterminated SECTIONS block");
+            return LANG_LINK_ERR_INVALID;
+        }
+        if (p->src[p->pos] == '}') {
+            p->pos++;
+            return LANG_LINK_OK;
+        }
+        char word[128];
+        if (lp_sp_word(p, word, sizeof word) != 0) {
+            lp_sp_diag(p, LANG_LINK_ERR_INVALID,
+                       "unexpected character in SECTIONS block");
+            return LANG_LINK_ERR_INVALID;
+        }
+        if (lp_sp_peek_char(p, '=')) {
+            p->pos++; /* '=' */
+            uint64_t val = 0u;
+            if (lp_sp_u64(p, &val) != 0) {
+                lp_sp_diag(p, LANG_LINK_ERR_UNSUPPORTED,
+                           "unsupported expression for '%s' (only integer "
+                           "constants are supported)", word);
+                return LANG_LINK_ERR_UNSUPPORTED;
+            }
+            if (strcmp(word, ".") == 0) {
+                out->base = val;
+                out->has_base = 1;
+            } else {
+                int rc = lp_script_add_sym(out, word, val, 0);
+                if (rc != LANG_LINK_OK) {
+                    return rc;
+                }
+            }
+            (void)lp_sp_expect_char(p, ';');
+            continue;
+        }
+        /* Output section entry: capture optional address/ALIGN spec until
+         * the ':' at parenthesis depth 0. */
+        size_t spec_start = p->pos;
+        int depth = 0;
+        while (p->pos < p->len) {
+            uint8_t c = p->src[p->pos];
+            if (c == '\n') {
+                p->line++;
+            }
+            if (c == '(') {
+                depth++;
+            } else if (c == ')' && depth > 0) {
+                depth--;
+            } else if (c == ':' && depth == 0) {
+                break;
+            } else if (c == '}') {
+                lp_sp_diag(p, LANG_LINK_ERR_INVALID,
+                           "missing ':' after section '%s'", word);
+                return LANG_LINK_ERR_INVALID;
+            }
+            p->pos++;
+        }
+        if (p->pos >= p->len) {
+            lp_sp_diag(p, LANG_LINK_ERR_INVALID,
+                       "missing ':' after section '%s'", word);
+            return LANG_LINK_ERR_INVALID;
+        }
+        size_t spec_len = p->pos - spec_start;
+        while (spec_len > 0u &&
+               (p->src[spec_start] == ' ' ||
+                p->src[spec_start] == '\t')) {
+            spec_start++;
+            spec_len--;
+        }
+        while (spec_len > 0u &&
+               (p->src[spec_start + spec_len - 1u] == ' ' ||
+                p->src[spec_start + spec_len - 1u] == '\t')) {
+            spec_len--;
+        }
+        p->pos++; /* ':' */
+        lp_sp_skip_ws(p);
+        if (p->pos >= p->len || p->src[p->pos] != '{') {
+            lp_sp_diag(p, LANG_LINK_ERR_INVALID,
+                       "expected '{...}' body after section '%s :'", word);
+            return LANG_LINK_ERR_INVALID;
+        }
+        lp_sp_skip_braces(p);
+        if (spec_len == 0u) {
+            continue;
+        }
+        char spec[128];
+        if (spec_len >= sizeof spec) {
+            lp_sp_diag(p, LANG_LINK_ERR_UNSUPPORTED,
+                       "unsupported section spec for '%s'", word);
+            return LANG_LINK_ERR_UNSUPPORTED;
+        }
+        memcpy(spec, p->src + spec_start, spec_len);
+        spec[spec_len] = '\0';
+        uint64_t addr = 0u;
+        uint64_t align = 0u;
+        int have_addr = 0;
+        int have_align = 0;
+        if (strncmp(spec, "ALIGN", 5u) == 0) {
+            const char *q = spec + 5;
+            while (*q == ' ' || *q == '\t') {
+                q++;
+            }
+            if (*q != '(') {
+                lp_sp_diag(p, LANG_LINK_ERR_UNSUPPORTED,
+                           "unsupported section spec '%s' for '%s'", spec,
+                           word);
+                return LANG_LINK_ERR_UNSUPPORTED;
+            }
+            q++;
+            char *end = NULL;
+            errno = 0;
+            unsigned long long v = strtoull(q, &end, 0);
+            while (end != NULL && (*end == ' ' || *end == '\t')) {
+                end++;
+            }
+            if (errno != 0 || end == q || end == NULL || *end != ')') {
+                lp_sp_diag(p, LANG_LINK_ERR_UNSUPPORTED,
+                           "unsupported section spec '%s' for '%s'", spec,
+                           word);
+                return LANG_LINK_ERR_UNSUPPORTED;
+            }
+            align = (uint64_t)v;
+            have_align = 1;
+        } else {
+            char *end = NULL;
+            errno = 0;
+            unsigned long long v = strtoull(spec, &end, 0);
+            if (errno != 0 || end == spec || end == NULL || *end != '\0') {
+                lp_sp_diag(p, LANG_LINK_ERR_UNSUPPORTED,
+                           "unsupported section spec '%s' for '%s'", spec,
+                           word);
+                return LANG_LINK_ERR_UNSUPPORTED;
+            }
+            addr = (uint64_t)v;
+            have_addr = 1;
+        }
+        if (strcmp(word, ".text") == 0) {
+            if (have_addr) {
+                if (out->text_vaddr != 0u && out->text_vaddr != addr) {
+                    lp_sp_diag(p, LANG_LINK_ERR_INVALID,
+                               "conflicting .text addresses in script");
+                    return LANG_LINK_ERR_INVALID;
+                }
+                out->text_vaddr = addr;
+            }
+            if (have_align) {
+                if (align == 0u || (align & (align - 1u)) != 0u ||
+                    align > 4096u) {
+                    lp_sp_diag(p, LANG_LINK_ERR_UNSUPPORTED,
+                               "unsupported .text alignment %llu",
+                               (unsigned long long)align);
+                    return LANG_LINK_ERR_UNSUPPORTED;
+                }
+                out->text_align = align;
+            }
+        } else if (have_addr || have_align) {
+            lp_sp_diag(p, LANG_LINK_ERR_UNSUPPORTED,
+                       "explicit address/alignment for section '%s' is not "
+                       "supported (only .text placement and '. = ADDR' base "
+                       "are supported)", word);
+            return LANG_LINK_ERR_UNSUPPORTED;
+        }
+    }
+}
+
+static int lp_script_parse_buffer(const uint8_t *data, size_t len,
+                                  const char *path,
+                                  const LangLinkOptions *opts,
+                                  LpScript *out) {
+    memset(out, 0, sizeof *out);
+    LpScriptParser p;
+    memset(&p, 0, sizeof p);
+    p.src = data;
+    p.len = len;
+    p.pos = 0u;
+    p.line = 1;
+    p.path = path;
+    p.opts = opts;
+    for (;;) {
+        lp_sp_skip_ws(&p);
+        if (p.pos >= p.len) {
+            return LANG_LINK_OK;
+        }
+        char word[128];
+        if (lp_sp_word(&p, word, sizeof word) != 0) {
+            lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                       "unexpected character in linker script");
+            lp_script_free(out);
+            return LANG_LINK_ERR_INVALID;
+        }
+        if (strcmp(word, "ENTRY") == 0) {
+            if (!lp_sp_expect_char(&p, '(')) {
+                lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                           "expected '(' after ENTRY");
+                lp_script_free(out);
+                return LANG_LINK_ERR_INVALID;
+            }
+            char sym[128];
+            if (lp_sp_word(&p, sym, sizeof sym) != 0 ||
+                !lp_sp_expect_char(&p, ')')) {
+                lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                           "malformed ENTRY(...) directive");
+                lp_script_free(out);
+                return LANG_LINK_ERR_INVALID;
+            }
+            (void)lp_sp_expect_char(&p, ';');
+            if (out->entry == NULL) {
+                out->entry = lp_strdup_len(sym, strlen(sym));
+                if (out->entry == NULL) {
+                    lp_script_free(out);
+                    return LANG_LINK_ERR_NOMEM;
+                }
+            }
+        } else if (strcmp(word, "SECTIONS") == 0) {
+            int rc = lp_sp_parse_sections(&p, out);
+            if (rc != LANG_LINK_OK) {
+                lp_script_free(out);
+                return rc;
+            }
+        } else if (strcmp(word, "PROVIDE") == 0 ||
+                   strcmp(word, "PROVIDE_HIDDEN") == 0) {
+            if (!lp_sp_expect_char(&p, '(')) {
+                lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                           "expected '(' after %s", word);
+                lp_script_free(out);
+                return LANG_LINK_ERR_INVALID;
+            }
+            char sym[128];
+            if (lp_sp_word(&p, sym, sizeof sym) != 0 ||
+                !lp_sp_expect_char(&p, '=')) {
+                lp_sp_diag(&p, LANG_LINK_ERR_INVALID,
+                           "malformed %s(...) directive", word);
+                lp_script_free(out);
+                return LANG_LINK_ERR_INVALID;
+            }
+            uint64_t val = 0u;
+            if (lp_sp_u64(&p, &val) != 0 ||
+                !lp_sp_expect_char(&p, ')')) {
+                lp_sp_diag(&p, LANG_LINK_ERR_UNSUPPORTED,
+                           "unsupported %s value expression (only integer "
+                           "constants are supported)", word);
+                lp_script_free(out);
+                return LANG_LINK_ERR_UNSUPPORTED;
+            }
+            (void)lp_sp_expect_char(&p, ';');
+            int rc = lp_script_add_sym(out, sym, val, 1);
+            if (rc != LANG_LINK_OK) {
+                lp_script_free(out);
+                return rc;
+            }
+        } else if (strcmp(word, "OUTPUT_FORMAT") == 0 ||
+                   strcmp(word, "OUTPUT_ARCH") == 0 ||
+                   strcmp(word, "OUTPUT") == 0 ||
+                   strcmp(word, "SEARCH_DIR") == 0 ||
+                   strcmp(word, "INPUT") == 0 ||
+                   strcmp(word, "GROUP") == 0) {
+            lp_sp_skip_ws(&p);
+            if (p.pos < p.len && p.src[p.pos] == '(') {
+                int depth = 0;
+                while (p.pos < p.len) {
+                    uint8_t c = p.src[p.pos++];
+                    if (c == '\n') {
+                        p.line++;
+                    }
+                    if (c == '(') {
+                        depth++;
+                    } else if (c == ')') {
+                        depth--;
+                        if (depth == 0) {
+                            break;
+                        }
+                    }
+                }
+            }
+            (void)lp_sp_expect_char(&p, ';');
+        } else if (lp_sp_peek_char(&p, '=')) {
+            p.pos++;
+            uint64_t val = 0u;
+            if (lp_sp_u64(&p, &val) != 0) {
+                lp_sp_diag(&p, LANG_LINK_ERR_UNSUPPORTED,
+                           "unsupported assignment expression for '%s' "
+                           "(only integer constants are supported)", word);
+                lp_script_free(out);
+                return LANG_LINK_ERR_UNSUPPORTED;
+            }
+            if (strcmp(word, ".") == 0) {
+                out->base = val;
+                out->has_base = 1;
+            } else {
+                int rc = lp_script_add_sym(out, word, val, 0);
+                if (rc != LANG_LINK_OK) {
+                    lp_script_free(out);
+                    return rc;
+                }
+            }
+            (void)lp_sp_expect_char(&p, ';');
+        } else {
+            lp_sp_diag(&p, LANG_LINK_ERR_UNSUPPORTED,
+                       "unsupported linker script directive '%s'", word);
+            lp_script_free(out);
+            return LANG_LINK_ERR_UNSUPPORTED;
+        }
+    }
+}
+
+static int lp_script_load(const char *path, const LangLinkOptions *opts,
+                          LpScript *out) {
+    uint8_t *buf = NULL;
+    size_t len = 0u;
+    int rr = lp_read_file(path, &buf, &len);
+    if (rr != 0) {
+        int saved = errno;
+        int code = rr == -2 ? LANG_LINK_ERR_TOO_LARGE : LANG_LINK_ERR_IO;
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, code, SIZE_MAX, path,
+                     "cannot read linker script '%s': %s", path,
+                     strerror(saved));
+        return code;
+    }
+    int rc = lp_script_parse_buffer(buf, len, path, opts, out);
+    free(buf);
+    return rc;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Symbol versioning diagnostics                                          */
+/* ---------------------------------------------------------------------- */
+
+/* The built-in linker resolves dynamic symbols by name through the runtime
+ * loader and does not rewrite ELF symbol versions.  Version metadata in
+ * relocatable inputs (`.gnu.version*`) and explicit `name@VERSION` symbol
+ * names are therefore rejected with a structured diagnostic rather than
+ * silently mislinked.  Shared-object inputs (`.so`) are passed through as
+ * DT_NEEDED; their `.gnu.version*` sections remain intact for the dynamic
+ * loader to consume at runtime. */
+static int lp_check_symbol_versioning(const LpObject *obj, size_t index,
+                                      const LangLinkOptions *opts) {
+    for (uint32_t i = 1u; i < obj->shnum; i++) {
+        LpShdr sh;
+        if (lp_shdr_at(obj, i, &sh) != LANG_LINK_OK) {
+            return LANG_LINK_OK;
+        }
+        if (sh.type == LP_SHT_GNU_VERDEF ||
+            sh.type == LP_SHT_GNU_VERNEED ||
+            sh.type == LP_SHT_GNU_VERSYM) {
+            const char *sname = "";
+            (void)lp_section_name(obj, &sh, &sname);
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_UNSUPPORTED, index, obj->name,
+                         "input contains ELF symbol versioning section '%s'; "
+                         "versioned symbol resolution is not supported (link "
+                         "unversioned objects or a .so input)",
+                         sname);
+            return LANG_LINK_ERR_UNSUPPORTED;
+        }
+    }
+    uint32_t symtab_idx = 0u, strtab_idx = 0u;
+    size_t sym_count = 0u;
+    LpShdr symtab_sh;
+    memset(&symtab_sh, 0, sizeof symtab_sh);
+    int found = lp_find_symtab(obj, &symtab_idx, &strtab_idx, &sym_count,
+                               &symtab_sh);
+    if (found <= 0) {
+        return found < 0 ? LANG_LINK_ERR_BAD_ELF : LANG_LINK_OK;
+    }
+    LpShdr str_sh;
+    if (lp_shdr_at(obj, strtab_idx, &str_sh) != LANG_LINK_OK ||
+        str_sh.offset > (uint64_t)obj->size ||
+        str_sh.size > (uint64_t)obj->size - str_sh.offset) {
+        return LANG_LINK_OK;
+    }
+    const uint8_t *strdata = obj->data + (size_t)str_sh.offset;
+    size_t str_len = (size_t)str_sh.size;
+    for (size_t s = 0u; s < sym_count; s++) {
+        const uint8_t *p = obj->data + (size_t)symtab_sh.offset +
+                           s * (size_t)LP_ELF_SYM_SIZE;
+        uint32_t name_off = lp_rd32(p);
+        if (name_off == 0u) {
+            continue;
+        }
+        const char *sym_name = "";
+        if (lp_get_cstr(strdata, str_len, name_off, &sym_name) !=
+            LANG_LINK_OK) {
+            continue;
+        }
+        const char *at = strchr(sym_name, '@');
+        if (at != NULL && at != sym_name) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_UNSUPPORTED, index, obj->name,
+                         "versioned symbol '%s' is not supported; symbol "
+                         "versioning is only available through unversioned "
+                         "dynamic references resolved by the runtime loader",
+                         sym_name);
+            return LANG_LINK_ERR_UNSUPPORTED;
+        }
+    }
+    return LANG_LINK_OK;
+}
+
+/* ---------------------------------------------------------------------- */
 /* Linking                                                                 */
 /* ---------------------------------------------------------------------- */
 
@@ -2809,6 +3837,10 @@ static int lp_link_objects_core(const LangLinkInput *objects,
                                 const LangLinkOptions *opts,
                                 const char *const *needed,
                                 size_t needed_count,
+                                uint64_t script_text_vaddr,
+                                uint64_t script_text_align,
+                                const ElfLinkScriptSymbol *script_syms,
+                                size_t script_sym_count,
                                 uint8_t **out_buf, size_t *out_len) {
     int rc = LANG_LINK_OK;
     (void)object_count;
@@ -2829,6 +3861,14 @@ static int lp_link_objects_core(const LangLinkInput *objects,
     }
     for (size_t i = 0u; i < input_count; i++) {
         rc = lp_preflight_parse(&inputs[i], i, opts, &views[i]);
+        if (rc != LANG_LINK_OK) {
+            free(views);
+            lp_resolved_free(&resolved);
+            return rc;
+        }
+    }
+    for (size_t i = 0u; i < input_count; i++) {
+        rc = lp_check_symbol_versioning(&views[i], i, opts);
         if (rc != LANG_LINK_OK) {
             free(views);
             lp_resolved_free(&resolved);
@@ -2939,6 +3979,10 @@ static int lp_link_objects_core(const LangLinkInput *objects,
     eopts.needed_libraries = needed;
     eopts.needed_library_count = needed_count;
     eopts.dynamic_linker = opts->dynamic_linker;
+    eopts.script_text_vaddr = script_text_vaddr;
+    eopts.script_text_align = script_text_align;
+    eopts.script_symbols = script_syms;
+    eopts.script_symbol_count = script_sym_count;
     eopts.error_info = &einfo;
 
     int erc = elf_link(elf_objects, input_count, &eopts, out_buf, out_len);
@@ -2987,22 +4031,84 @@ int lang_link_objects(const LangLinkInput *objects, size_t object_count,
                      lang_link_error_message(LANG_LINK_ERR_UNAVAILABLE));
         return LANG_LINK_ERR_UNAVAILABLE;
     }
-    LpSharedInputs shared_inputs;
-    rc = lp_collect_shared_inputs(objects, object_count, opts,
-                                  &shared_inputs);
-    if (rc != LANG_LINK_OK) {
-        return rc;
+    LangLinkOptions eff = *opts;
+    LpScript script;
+    memset(&script, 0, sizeof script);
+    ElfLinkScriptSymbol *script_syms = NULL;
+    if (opts->linker_script_path != NULL &&
+        opts->linker_script_path[0] != '\0') {
+        rc = lp_script_load(opts->linker_script_path, opts, &script);
+        if (rc != LANG_LINK_OK) {
+            return rc;
+        }
+        if (script.has_base) {
+            if (opts->base_vaddr != 0u && opts->base_vaddr != script.base) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_INVALID, SIZE_MAX,
+                             opts->linker_script_path,
+                             "linker script base address 0x%llx conflicts "
+                             "with configured base address 0x%llx",
+                             (unsigned long long)script.base,
+                             (unsigned long long)opts->base_vaddr);
+                lp_script_free(&script);
+                return LANG_LINK_ERR_INVALID;
+            }
+            eff.base_vaddr = script.base;
+        }
+        if (script.entry != NULL) {
+            if (eff.entry_mode == LANG_LINK_ENTRY_AUTO) {
+                eff.entry_mode = LANG_LINK_ENTRY_SYMBOL;
+                eff.entry_symbol = script.entry;
+            }
+        }
+        if ((script.text_vaddr != 0u || script.text_align > 1u) &&
+            eff.output_kind != LANG_LINK_OUTPUT_EXECUTABLE) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_UNSUPPORTED, SIZE_MAX,
+                         opts->linker_script_path,
+                         "linker script .text placement is only supported "
+                         "for executable output");
+            lp_script_free(&script);
+            return LANG_LINK_ERR_UNSUPPORTED;
+        }
+        if (script.sym_count > 0u) {
+            if (script.sym_count > SIZE_MAX / sizeof *script_syms) {
+                lp_script_free(&script);
+                return LANG_LINK_ERR_TOO_LARGE;
+            }
+            script_syms = (ElfLinkScriptSymbol *)calloc(
+                script.sym_count, sizeof *script_syms);
+            if (script_syms == NULL) {
+                lp_script_free(&script);
+                return LANG_LINK_ERR_NOMEM;
+            }
+            for (size_t i = 0u; i < script.sym_count; i++) {
+                script_syms[i].name = script.syms[i].name;
+                script_syms[i].value = script.syms[i].value;
+                script_syms[i].provide = script.syms[i].provide;
+            }
+        }
     }
-    const LangLinkInput *use_objects =
-        shared_inputs.filtered != NULL ? shared_inputs.filtered : objects;
-    size_t use_count = shared_inputs.filtered != NULL
-                           ? shared_inputs.filtered_count
-                           : object_count;
-    rc = lp_link_objects_core(
-        use_objects, use_count, opts,
-        (const char *const *)shared_inputs.needed,
-        shared_inputs.needed_count, out_buf, out_len);
+    LpSharedInputs shared_inputs;
+    rc = lp_collect_shared_inputs(objects, object_count, &eff,
+                                  &shared_inputs);
+    if (rc == LANG_LINK_OK) {
+        const LangLinkInput *use_objects =
+            shared_inputs.filtered != NULL ? shared_inputs.filtered
+                                           : objects;
+        size_t use_count = shared_inputs.filtered != NULL
+                               ? shared_inputs.filtered_count
+                               : object_count;
+        rc = lp_link_objects_core(
+            use_objects, use_count, &eff,
+            (const char *const *)shared_inputs.needed,
+            shared_inputs.needed_count, script.text_vaddr,
+            script.text_align, script_syms, script.sym_count, out_buf,
+            out_len);
+    }
     lp_shared_inputs_free(&shared_inputs);
+    free(script_syms);
+    lp_script_free(&script);
     return rc;
 }
 

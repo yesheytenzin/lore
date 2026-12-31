@@ -812,13 +812,13 @@ def main():
         if rc != -4 or not any("extends past end of file" in d["message"]
                                for d in diags):
             fail(f"bad ar size diagnostics wrong: {rc} {diags}")
-        thin_ar = write_obj(tmp, "thin.a",
-                            build_ar([("helper.o", helper_obj_bytes)],
-                                     thin=True))
+        # Thin archives are supported (see test_linker_gaps.py); a truncated
+        # thin header still yields a structured malformed-thin diagnostic.
+        thin_ar = write_obj(tmp, "thin.a", b"!<thin>\n" + b"x" * 60)
         rc, diags = run_diag(harness, ["exe", "0", "0", "auto", "-",
                                        thin_ar])
-        if rc != -5 or not any("thin ar archives are not supported" in
-                               d["message"] for d in diags):
+        if rc != -4 or not any("malformed thin archive" in d["message"]
+                               for d in diags):
             fail(f"thin archive diagnostics wrong: {rc} {diags}")
         empty_ar = write_obj(tmp, "empty.a", b"!<arch>\n")
         rc, diags = run_diag(harness, ["exe", "0", "0", "auto", "-",

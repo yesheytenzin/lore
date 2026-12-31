@@ -174,6 +174,9 @@ typedef struct {
     int pie;
     const ElfExecRela *relas;
     size_t rela_count;
+    /* Optional linker-script .text placement (non-PIE executables). */
+    uint64_t script_text_vaddr;
+    uint64_t script_text_align;
 } ElfExecImage;
 
 /* Emit an ET_EXEC (or ET_DYN static PIE when image->pie is set) Linux
@@ -275,6 +278,13 @@ typedef struct {
     const char *detail;         /* static failure reason */
 } ElfLinkErrorInfo;
 
+/* Absolute symbol injected from a linker script symbol assignment. */
+typedef struct {
+    const char *name;
+    uint64_t value;
+    int provide; /* only define if not already defined by an input object */
+} ElfLinkScriptSymbol;
+
 typedef struct {
     uint64_t base_vaddr; /* 0 means ELF_EXEC_DEFAULT_BASE */
     int output_kind; /* ELF_LINK_OUTPUT_*; used by elf_link() */
@@ -293,6 +303,12 @@ typedef struct {
     /* Dynamic executable output only: PT_INTERP interpreter path.  NULL
      * selects the Linux x86-64 default "/lib64/ld-linux-x86-64.so.2". */
     const char *dynamic_linker;
+    /* Optional linker-script subset: exact .text VMA (0 = unspecified) and
+     * minimum .text alignment (0/1 = natural), absolute symbol assignments. */
+    uint64_t script_text_vaddr;
+    uint64_t script_text_align;
+    const ElfLinkScriptSymbol *script_symbols;
+    size_t script_symbol_count;
     /* Optional: filled with relocation/symbol context on failure. */
     ElfLinkErrorInfo *error_info;
 } ElfLinkOptions;

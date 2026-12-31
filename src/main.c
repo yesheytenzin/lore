@@ -118,7 +118,8 @@ static void print_help(FILE *out) {
           "                                   lower, verify, emit/compile\n"
           "  link [-o PATH] [--relocatable|--pie|--shared|--dynamic]\n"
           "       [--dynamic-linker PATH] [--needed LIB]... [--crt PATH]...\n"
-          "       [--lazy] [--entry SYM] [--force-plt] [--gc-sections] [--icf]\n"
+          "       [--lazy] [-T SCRIPT|--script=SCRIPT] [--entry SYM]\n"
+          "       [--force-plt] [--gc-sections] [--icf]\n"
           "       [--min-size] [--json] <object.o|lib.a|lib.so>...\n"
           "                                   link ELF64 x86-64/AArch64 objects/\n"
           "                                   archives (built-in linker; --pie emits\n"
@@ -2633,6 +2634,7 @@ static int cmd_link(int argc, char **argv) {
   int json = 0;
   int dynamic = 0;
   int lazy = 0;
+  const char *linker_script = NULL;
   const char *dynamic_linker = NULL;
   int explicit_needed = 0;
   const char **objs = (const char **)malloc((size_t)(argc + 1) * sizeof(char *));
@@ -2665,6 +2667,14 @@ static int cmd_link(int argc, char **argv) {
       dynamic = 1;
     } else if (strcmp(a, "--lazy") == 0) {
       lazy = 1;
+    } else if (strcmp(a, "-T") == 0 && i + 1 < argc) {
+      linker_script = argv[++i];
+    } else if (strncmp(a, "-T", 2) == 0 && a[2] != '\0') {
+      linker_script = a + 2;
+    } else if (strcmp(a, "--script") == 0 && i + 1 < argc) {
+      linker_script = argv[++i];
+    } else if (strncmp(a, "--script=", 9) == 0) {
+      linker_script = a + 9;
     } else if (strcmp(a, "--dynamic-linker") == 0 && i + 1 < argc) {
       dynamic = 1;
       dynamic_linker = argv[++i];
@@ -2704,6 +2714,13 @@ static int cmd_link(int argc, char **argv) {
     } else {
       objs[nobjs++] = a;
     }
+  }
+  if (linker_script != NULL && linker_script[0] == '\0') {
+    fprintf(stderr, "lang: error: -T/--script requires a script path\n");
+    free(objs);
+    free(crts);
+    free(needed);
+    return 2;
   }
   if (lazy && !shared && !dynamic) {
     fprintf(stderr,
@@ -2801,6 +2818,7 @@ static int cmd_link(int argc, char **argv) {
     opts.output_kind = LANG_LINK_OUTPUT_EXECUTABLE;
   }
   opts.dynamic_linker = dynamic_linker;
+  opts.linker_script_path = linker_script;
   opts.needed_libraries = nneeded > 0 ? needed : NULL;
   opts.needed_library_count = (size_t)nneeded;
   if (entry != NULL) {

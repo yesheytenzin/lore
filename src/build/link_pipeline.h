@@ -157,6 +157,13 @@ typedef struct {
      * filenames) emitted before names derived from `.so` input files. */
     const char *const *needed_libraries;
     size_t needed_library_count;
+    /* Optional GNU ld linker script path for the supported subset:
+     * ENTRY(sym), `. = ADDR;` base address, `.text ADDR` / `.text ALIGN(n)`
+     * placement, SECTIONS grouping entries for .text/.rodata/.data/.bss, and
+     * absolute symbol assignments (`sym = 0x...;`, `PROVIDE(...)`).  More
+     * elaborate placement/alignment directives produce structured
+     * LANG_LINK_ERR_UNSUPPORTED diagnostics. */
+    const char *linker_script_path;
     /* Output file mode for lang_link_files(); 0 picks 0755 for executables,
      * dynamic executables, PIE and shared objects, and 0644 for relocatable
      * objects. */

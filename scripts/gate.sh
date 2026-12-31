@@ -239,6 +239,7 @@ step "backend foundation suites"
 "$PYTHON" tests/build/test_arm64_link.py
 "$PYTHON" tests/build/test_shared_link.py
 "$PYTHON" tests/build/test_dynamic_link.py
+"$PYTHON" tests/build/test_linker_gaps.py
 "$PYTHON" tests/backend/test_size_pass_link.py
 "$PYTHON" tests/build/test_llvm_pipeline.py
 "$PYTHON" tests/unit/test_llvm_emit.py

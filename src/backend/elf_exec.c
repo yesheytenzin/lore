@@ -447,17 +447,24 @@ static int u64_to_u32(uint64_t v, uint32_t *out)
 static int compute_layout(uint64_t base, int pie, size_t startup_len,
                           size_t text_size, size_t rodata_size,
                           size_t data_size, size_t bss_size, size_t bss_align,
-                          size_t rela_size, ExecLayout *lay)
+                          size_t rela_size, uint64_t script_text_vaddr,
+                          uint64_t script_text_align, ExecLayout *lay)
 {
     memset(lay, 0, sizeof *lay);
     if (pie) {
-        if (base != 0u) {
+        if (base != 0u || script_text_vaddr != 0u ||
+            script_text_align > 1u) {
+            return ELF_EXEC_ERR_INVALID;
+        }
+    } else if (script_text_vaddr != 0u) {
+        if (script_text_vaddr < (uint64_t)ELF_PAGE_SIZE) {
             return ELF_EXEC_ERR_INVALID;
         }
     } else if (base == 0u) {
         base = (uint64_t)ELF_EXEC_DEFAULT_BASE;
     }
-    if (base % (uint64_t)ELF_PAGE_SIZE != 0u) {
+    if (script_text_vaddr == 0u &&
+        base % (uint64_t)ELF_PAGE_SIZE != 0u) {
         return ELF_EXEC_ERR_INVALID;
     }
     uint64_t bss_align_eff = bss_align == 0u ? 16u : (uint64_t)bss_align;
@@ -481,9 +488,39 @@ static int compute_layout(uint64_t base, int pie, size_t startup_len,
     lay->header_size = (uint64_t)ELF_HDR_SIZE +
                        (uint64_t)lay->phnum * (uint64_t)ELF_PHDR_SIZE;
 
-    int rc = align_up_u64(lay->header_size, 16u, &lay->text_off);
-    if (rc != ELF_EXEC_OK) {
-        return rc;
+    int rc = ELF_EXEC_OK;
+    if (!pie && script_text_vaddr != 0u) {
+        uint64_t page_base =
+            script_text_vaddr & ~(uint64_t)(ELF_PAGE_SIZE - 1);
+        uint64_t off = script_text_vaddr - page_base;
+        if (off < lay->header_size) {
+            if (page_base < (uint64_t)ELF_PAGE_SIZE) {
+                return ELF_EXEC_ERR_INVALID;
+            }
+            page_base -= (uint64_t)ELF_PAGE_SIZE;
+            off += (uint64_t)ELF_PAGE_SIZE;
+        }
+        if ((off % 16u) != 0u) {
+            return ELF_EXEC_ERR_INVALID;
+        }
+        base = page_base;
+        lay->base = base;
+        lay->text_off = off;
+    } else {
+        uint64_t text_align = 16u;
+        if (!pie && script_text_align > 1u) {
+            if (!is_power_of_two(script_text_align) ||
+                script_text_align > (uint64_t)ELF_PAGE_SIZE) {
+                return ELF_EXEC_ERR_INVALID;
+            }
+            if (script_text_align > text_align) {
+                text_align = script_text_align;
+            }
+        }
+        rc = align_up_u64(lay->header_size, text_align, &lay->text_off);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
     }
     rc = add_u64(base, lay->text_off, &lay->text_sec_vaddr);
     if (rc != ELF_EXEC_OK) {
@@ -1511,7 +1548,8 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
     rc = compute_layout(image->base_vaddr, image->pie, startup_len,
                         image->text_size, image->rodata_size,
                         image->data_size, image->bss_size, image->bss_align,
-                        rela_size, &lay);
+                        rela_size, image->script_text_vaddr,
+                        image->script_text_align, &lay);
     if (rc != ELF_EXEC_OK) {
         return rc;
     }
@@ -6618,7 +6656,9 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
     rc = compute_layout(pie ? 0u : opts->base_vaddr, pie, startup_len,
                         (size_t)text_size, (size_t)rodata_size,
                         (size_t)data_size, (size_t)bss_size,
-                        (size_t)bss_align, pie_rela_size, &lay);
+                        (size_t)bss_align, pie_rela_size,
+                        opts->script_text_vaddr, opts->script_text_align,
+                        &lay);
     if (rc != ELF_EXEC_OK) {
         free(gots.items);
         free(plts.items);
@@ -6962,6 +7002,8 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                           : ELF_EXEC_MACHINE_X86_64;
         img.relas = pie_relas.items;
         img.rela_count = pie_relas.count;
+        img.script_text_vaddr = opts->script_text_vaddr;
+        img.script_text_align = opts->script_text_align;
         rc = elf_exec_emit(&img, out_buf, out_len);
     }
     free(exec_syms);
@@ -9960,6 +10002,9 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
         opts->base_vaddr != 0u) {
         return ELF_EXEC_ERR_INVALID;
     }
+    if (opts->script_symbol_count != 0u && opts->script_symbols == NULL) {
+        return ELF_EXEC_ERR_INVALID;
+    }
     ElfArchiveExpansion expansion;
     int exp_rc = elf_expand_archives(objects, object_count, opts, &expansion);
     if (exp_rc != ELF_EXEC_OK) {
@@ -9986,7 +10031,38 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
             return rc;
         }
     }
-    rc = allocate_commons(&ctx);
+    if (rc == ELF_EXEC_OK) {
+        for (size_t i = 0; i < opts->script_symbol_count; i++) {
+            const ElfLinkScriptSymbol *ss = &opts->script_symbols[i];
+            if (ss->name == NULL || ss->name[0] == '\0') {
+                rc = ELF_EXEC_ERR_INVALID;
+                break;
+            }
+            size_t gi = 0;
+            rc = global_get_or_add(&ctx, ss->name, STB_GLOBAL, STT_NOTYPE,
+                                   0u, &gi);
+            if (rc != ELF_EXEC_OK) {
+                break;
+            }
+            GlobalSym *g = &ctx.globals.items[gi];
+            if (g->defined && ss->provide) {
+                continue;
+            }
+            g->defined = 1;
+            g->is_common = 0;
+            g->kind = 2; /* absolute */
+            g->group = -1;
+            g->value = ss->value;
+            g->size = 0u;
+            g->def_bind = STB_GLOBAL;
+            g->def_obj = SIZE_MAX;
+            g->def_section = UINT32_MAX;
+            g->alive = 1u;
+        }
+    }
+    if (rc == ELF_EXEC_OK) {
+        rc = allocate_commons(&ctx);
+    }
     if (rc == ELF_EXEC_OK) {
         rc = parse_relocations(&ctx, opts);
     }

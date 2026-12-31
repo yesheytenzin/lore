@@ -154,14 +154,49 @@ The pipeline preserves the behavior of the built-in linker:
   members defining a currently undefined symbol are selected iteratively
   until a fixed point, so unused members do not contribute definitions or
   unresolved references.  Member diagnostics use `archive.a(member.o)`
-  labels.  Thin archives (`!<thin>\n`) are rejected as unsupported; malformed
-  headers/terminators/sizes/long-name tables are reported as malformed
-  archives (`LANG_LINK_ERR_BAD_ELF`).  The lower-level `elf_link()` API
-  performs the same archive detection/on-demand expansion for direct
-  in-memory callers.
+  labels.  GNU thin archives (`!<thin>\n`) are also supported: inline
+  special members (`/`, `//`, `/SYM64/`) are parsed, `//` long-name tables
+  may contain directory-qualified or absolute member paths, and normal
+  member contents are read from the referenced files (relative names resolve
+  against the archive directory, matching GNU ld).  Missing or unreadable
+  thin members produce a structured `LANG_LINK_ERR_IO` diagnostic naming the
+  member and archive; malformed thin headers/terminators/sizes/long-name
+  tables are reported as malformed archives (`LANG_LINK_ERR_BAD_ELF`).
+  BSD `#1/<len>` extended names are not supported in thin archives (rejected
+  with a structured diagnostic); archive symbol tables are not required
+  because members are scanned.  The lower-level `elf_link()` API performs
+  the same archive detection/on-demand expansion for direct in-memory
+  callers and rejects thin archives with an `ElfLinkErrorInfo` detail (use
+  the file pipeline for thin archives).
 - **Sections**: `.text`, `.rodata`, `.data`, `.bss` plus `.text.*`,
   `.rodata.*`, `.data.*`, `.bss.*` subsections are merged in input order with
   alignment.  Non-allocated or unknown sections are ignored.
+- **Linker script subset** (`-T script.ld` / `--script=script.ld`,
+  `LangLinkOptions.linker_script_path`): supports `ENTRY(sym)` (used when no
+  explicit entry mode was configured), `OUTPUT_FORMAT`/`OUTPUT_ARCH`/
+  `OUTPUT`/`SEARCH_DIR`/`INPUT`/`GROUP` accepted as no-ops, top-level and
+  `SECTIONS` `. = ADDR;` base placement (page-aligned; also accepted as
+  `.text ADDR` exact VMA with automatic header padding), `.text ALIGN(n)`
+  (`n` a power of two up to 4096), `SECTIONS` entries for `.text`,
+  `.rodata`, `.data`, `.bss` with `*(.section*)` bodies, and absolute symbol
+  assignments `sym = 0x...;` plus `PROVIDE(sym = 0x...);` (integers and
+  `0x` hex only).  Explicit addresses/alignment for non-`.text` sections,
+  non-integer expressions, and unknown directives produce structured
+  `LANG_LINK_ERR_UNSUPPORTED` diagnostics with script path and line.
+- **Lazy binding** (`--lazy` / `LANG_LINK_FLAG_LAZY_BIND`, x86-64 dynamic
+  and shared output): omits `DT_BIND_NOW`, `DF_BIND_NOW` and `DF_1_NOW`,
+  emits the standard PLT0 resolver stub plus `push reloc_index; jmp PLT0`
+  entries, initializes `.got.plt` slots to `stub+6`, and reserves
+  `.got.plt[0..2]` for the dynamic loader.  Default output remains eager
+  `BIND_NOW`.  `--lazy` with AArch64 output is rejected with a structured
+  unsupported diagnostic.
+- **Symbol versioning**: shared-object `.so` inputs are passed through as
+  `DT_NEEDED` dependencies with their `.gnu.version*` sections intact for
+  the runtime loader; the linker does not rewrite version metadata or emit
+  `.gnu.version*` itself.  Relocatable inputs containing `.gnu.version*`
+  sections or `name@VERSION` symbol names are rejected with structured
+  `LANG_LINK_ERR_UNSUPPORTED` diagnostics instead of being silently
+  mislinked.
 - **Section GC** (`--gc-sections` / `LANG_LINK_FLAG_GC_SECTIONS`): for
   executable output, allocated `.text`/`.rodata`/`.data` input sections are
   marked reachable from the entry symbol (including generated startup calling
@@ -484,6 +519,7 @@ Run:
 python3 tests/build/test_link_pipeline.py
 python3 tests/build/test_shared_link.py
 python3 tests/build/test_dynamic_link.py
+python3 tests/build/test_linker_gaps.py
 ```
 
 `tests/build/test_shared_link.py` compiles `tests/build/shared_link_harness.c`
@@ -568,8 +604,8 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   / `--crt` emit a dynamic `ET_EXEC` executable with `PT_INTERP`,
   `DT_NEEDED`, `PT_DYNAMIC`, PLT/GOT and CRT object inputs.  Dynamic
   executables are fixed-base `ET_EXEC` (no dynamic `ET_DYN`/PIE executable
-  mode), always use eager `BIND_NOW` binding (no lazy PLT resolver,
-  `DT_JMPREL` without `BIND_NOW` is not generated), and do not emit
+  mode), default to eager `BIND_NOW` binding (x86-64 `--lazy` selects lazy
+  PLT resolution; AArch64 lazy binding is not implemented), and do not emit
   `DT_SONAME`, `DT_RPATH`/`DT_RUNPATH`, symbol versioning (`DT_VERSYM`/
   `DT_VERNEED`), GNU hash, `DT_INIT_ARRAY`/CTORS or TLS relocations.
   `.so` positional inputs are x86-64 only and accepted only for
@@ -578,10 +614,15 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   `.text` code and normal relocations).  `--shared` emits loadable shared
   libraries without symbol interposition (defined symbols are bound
   locally via `RELATIVE`).
-- **Archive/linker-script limits**: `ar` archives are supported for ordinary
-  ELF64 ET_REL members, but thin archives, 32-bit/big-endian members,
-  non-ELF members, linker scripts and `--start-group` semantics are not.
-  Archive symbol tables are not required (members are scanned).
+- **Archive/linker-script limits**: ordinary and GNU thin `ar` archives are
+  supported for ELF64 ET_REL members, but 32-bit/big-endian/non-ELF members,
+  BSD extended names inside thin archives, `--start-group` semantics and
+  archive symbol tables (members are scanned) are not.  Thin archive members
+  are read eagerly from disk when the archive is parsed, so a missing member
+  fails even if it would not be selected.  Linker scripts support only the
+  subset listed above (no explicit non-`.text` section VMAs, `AT>`, `MEMORY`,
+  `OVERLAY`, `INCLUDE`, `ASSERT`, pattern wildcard matching semantics or
+  expression arithmetic beyond integer constants).
 - **GC/ICF limits**: `--gc-sections` and `--icf` are section-granular
   (functions in one shared `.text` section stay together; use `.text.*`
   input sections to collect or fold functions individually), retain `.bss`,
@@ -620,10 +661,12 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   eager `BIND_NOW` binding.  Executable GOT slots are read-only and local to
   the linked image; shared output uses writable `.got`/`.got.plt` with
   `RELATIVE`/`GLOB_DAT`/`JUMP_SLOT` relocations and non-interposable
-  (`-Bsymbolic`-style) bindings for defined symbols.
-- **Output layout**: fixed default base `0x400000` (configurable page-aligned)
-  and simple input-order section concatenation; no linker relaxation beyond
-  the built-in emitter, no symbol versioning, no debug info beyond optional
+  (`-Bsymbolic`-style) bindings for defined symbols.  Symbol versioning is
+  not rewritten/emitted: versioned inputs are diagnosed (see above).
+- **Output layout**: default base `0x400000` (configurable page-aligned or
+  via linker script `. = ADDR` / `.text ADDR`) and simple input-order section
+  concatenation; no linker relaxation beyond
+  the built-in emitter, no symbol versioning output, no debug info beyond optional
   `.debug_line`, and no relocation/addend diagnostics beyond the reported
   section/offset/type and width overflow errors.
 - **Error detail**: relocation overflow diagnostics report the first failing
