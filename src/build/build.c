@@ -2484,6 +2484,17 @@ int lang_build_arm64_file(const char *path, const char *out_path, int opt_level,
 /* Public API: fast development backend                                   */
 /* ---------------------------------------------------------------------- */
 
+/* Emit a freestanding fast executable; --min-size selects the compact layout
+ * without a section table or debug metadata. */
+static int emit_fast_executable(const LangIrModule *irm, int min_size,
+                                uint8_t **buf, size_t *len,
+                                LangIrIssueList *issues) {
+  if (min_size != 0) {
+    return fast_dev_emit_compact_executable(irm, buf, len, issues);
+  }
+  return fast_dev_emit_executable(irm, buf, len, issues);
+}
+
 int lang_build_fast_file_runtime(const char *path, const char *out_path,
                                  int opt_level, int json, int min_size,
                                  int runtime_mode) {
@@ -2525,7 +2536,7 @@ int lang_build_fast_file_runtime(const char *path, const char *out_path,
   } else {
     uint8_t *buf = NULL;
     size_t len = 0;
-    int erc = fast_dev_emit_executable(irm, &buf, &len, &issues);
+    int erc = emit_fast_executable(irm, min_size, &buf, &len, &issues);
     if (erc != 0) {
       int drc = print_issues(&issues, path, json);
       result = drc != 0 ? drc : 1;
@@ -2633,7 +2644,7 @@ int lang_emit_fast_elf_file_opts_path(const char *path, int opt_level,
   lang_ir_issues_init(&issues);
   uint8_t *buf = NULL;
   size_t len = 0;
-  int erc = fast_dev_emit_executable(irm, &buf, &len, &issues);
+  int erc = emit_fast_executable(irm, min_size, &buf, &len, &issues);
   int wrc = 0;
   if (erc != 0) {
     int drc = print_issues(&issues, path, json);

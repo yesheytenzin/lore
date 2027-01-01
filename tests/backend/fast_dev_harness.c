@@ -276,6 +276,10 @@ static int print_stats(LangIrModule *irm, const char *path, int compact) {
   printf("rematerialized_constants=%zu\n",
          res.stats.rematerialized_constants);
   printf("rematerialized_reads=%zu\n", res.stats.rematerialized_reads);
+  printf("rematerialized_local_pins=%zu\n",
+         res.stats.rematerialized_local_pins);
+  printf("branch_register_retains=%zu\n", res.stats.branch_register_retains);
+  printf("global_loads_forwarded=%zu\n", res.stats.global_loads_forwarded);
   printf("slot_stores=%zu\n", res.stats.slot_stores);
   printf("slot_loads=%zu\n", res.stats.slot_loads);
   printf("slot_stores_elided=%zu\n", res.stats.slot_stores_elided);

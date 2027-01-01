@@ -58,6 +58,10 @@ int lang_build_direct_file_runtime(const char *path, const char *out_path,
 int lang_build_arm64_file_runtime(const char *path, const char *out_path,
                                   int opt_level, int json, int min_size,
                                   int runtime_mode);
+/* Fast x86-64 executables.  Nonzero `min_size` runs the IR min-size pass and,
+ * for inline-runtime executables (including the elf emit variant below),
+ * writes the compact image: no section table, symbols or DWARF/unwind data.
+ * Shared-runtime builds are linked and keep the linker's layout. */
 int lang_build_fast_file_runtime(const char *path, const char *out_path,
                                  int opt_level, int json, int min_size,
                                  int runtime_mode);

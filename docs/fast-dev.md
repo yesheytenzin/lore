@@ -718,8 +718,11 @@ calls (`40 + bump(2)`, `bump(3) + 100`, `7 + bump(3) + bump(4)`) the two
 counters are balanced, slot store/load traffic stays at zero, and template
 copies, code bytes and `callee_register_preserves` all drop (460 -> 458
 copies, 2404 -> 2398 code bytes, 3 -> 1 callee-saved preserves on that
-fixture).  Constants held in a *pinned local* (rather than on the operand
-stack) are not rematerialised; the local keeps its register home.
+fixture).  Caller-saved pinned locals holding compile-time constants are
+also rematerialised after clobbers instead of spilling/reloading (counted by
+`rematerialized_local_pins`); branch fallthrough retains live register copies
+(`branch_register_retains`) and simple global loads can be forwarded from a
+known register/constant (`global_loads_forwarded`).
 
 ## Limitations / next steps
 
@@ -749,11 +752,13 @@ stack) are not rematerialised; the local keeps its register home.
   `fast_dev_emit_compact_executable()` / `fast_dev_emit_compact_result()`
   (no section table, no DWARF/unwind/symbol metadata, `.rodata` folded into
   the R+X segment, all-zero writable region demoted to NOBITS), which brings
-  `hello` to exactly 4096 bytes and keeps `fib`/`exit7`/trap parity; it is
-  **not** yet wired to a CLI flag (`lang build --backend=fast --min-size` /
-  `--emit=elf` still use the full layout), and it is not the compact
-  `elf_x64` emitter used by the direct `--min-size` path. Full-layout images
-  still cannot be stripped of their section table by the backend itself.
+  `hello` to exactly 4096 bytes and keeps `fib`/`exit7`/trap parity. It is
+  wired to `lang build --backend=fast --min-size` and
+  `--backend=fast --emit=elf --min-size` for inline-runtime executables
+  (shared-runtime builds still go through the linker and keep its layout),
+  and it is not the compact `elf_x64` emitter used by the direct
+  `--min-size` path. Full-layout images still cannot be stripped of their
+  section table by the backend itself.
 - **x86-64 Linux only;** freestanding `ET_EXEC`/`ET_REL` with raw syscalls.
   Fast executables remain freestanding (no dynamic loader/PIE entry), but
   fast objects are PIE/shared-safe and can be linked with `lang link --pie`
@@ -783,9 +788,10 @@ stack) are not rematerialised; the local keeps its register home.
   slots at labels/branches, and globals remain canonical memory words, so
   extending graph coloring/SSA splitting to operand values and globals is the
   next step for further reducing memory traffic.  Operand-stack *constants*
-  live across calls/fused templates are rematerialised instead of occupying a
-  callee-saved register or frame slot (see "Constant rematerialisation"
-  below); pinned local constants are not yet rematerialised.
+  live across calls/fused templates and caller-saved pinned local constants
+  are rematerialised instead of occupying a callee-saved register or frame
+  slot (see "Constant rematerialisation" above), branch fallthrough keeps
+  live register copies valid, and simple global loads can be forwarded.
 - **Heap model:** bump allocator via `mmap`; no free/GC/RC, and aggregate
   updates copy entire arrays/structs (matches direct backend value
   semantics but is `O(n)` per update). Large copy loops are emitted inline.

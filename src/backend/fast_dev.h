@@ -84,6 +84,13 @@ typedef struct FastDevStats {
                                       callee-saved move or frame spill */
   size_t rematerialized_reads; /* operand reads materialised from a
                                   rematerialisation record instead of a slot load */
+  size_t rematerialized_local_pins; /* caller-saved pinned constants reloaded
+                                       from an immediate after a clobber
+                                       instead of a spill/reload pair */
+  size_t branch_register_retains; /* live register copies kept valid on the
+                                     fallthrough path of a branch */
+  size_t global_loads_forwarded; /* global loads served from a register or
+                                    constant instead of memory */
   size_t slot_stores;        /* canonical frame-slot stores emitted */
   size_t slot_loads;         /* canonical operand-slot loads emitted */
   size_t slot_stores_elided; /* deferred stores dropped by liveness DSE */

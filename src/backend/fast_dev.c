@@ -1891,7 +1891,7 @@ typedef struct FnAnalysis {
   uint32_t *top; /* type of stack top before instruction, or NO_INDEX */
   size_t max_depth;
   size_t max_spill;
-  /* Operand-stack slot liveness (bitsets, one word per 64 slots):
+  /* Operand-stack slot liveness (bitsets, one byte per 8 slots):
    * live_in/live_out hold one row of live_words bytes per instruction.
    * They drive dead-store elimination for deferred accumulator stores. */
   size_t n_instrs;
@@ -2081,7 +2081,8 @@ static int compute_liveness(const LangIrModule *mod,
     out->n_instrs = n;
     return 0;
   }
-  size_t words = (out->max_depth + 63u) / 64u;
+  /* Rows are byte-addressed (slot >> 3), so size them in bytes. */
+  size_t words = (out->max_depth + 7u) / 8u;
   if (n > SIZE_MAX / words || n * words > SIZE_MAX - 1u) {
     return 1;
   }
@@ -2844,7 +2845,22 @@ typedef struct EmitCtx {
   size_t remat_cap;
   unsigned char *remat_valid;
   uint64_t *remat_val;
+  /* slot_clean[s] (remat_cap entries): the canonical frame slot already
+   * holds the current value of operand slot s although a register copy is
+   * still cached, so evicting that copy needs no store.  Set when a branch
+   * canonicalises its live lower slots; cleared on any write to the slot. */
+  unsigned char *slot_clean;
+  /* Known constant values of pinned locals (n_locals entries): FD_PCONST_*
+   * state plus value, used to rematerialise caller-saved pins after a
+   * clobbering instruction instead of spilling and reloading them. */
+  unsigned char *pin_const_state;
+  uint64_t *pin_const_val;
 } EmitCtx;
+
+#define FD_PCONST_NONE 0u   /* value unknown */
+#define FD_PCONST_BLOCK 1u  /* known since the last control-flow join */
+#define FD_PCONST_FIXED 2u  /* every reachable store writes this constant */
+#define FD_PCONST_VARIED 3u /* transient state used by pin_const_init */
 
 /* Look up a rematerialisation record for operand slot `slot`. */
 static int remat_lookup(const EmitCtx *g, size_t slot, uint64_t *out) {
@@ -2872,22 +2888,28 @@ static int remat_set(EmitCtx *g, size_t slot, uint64_t value) {
   return 1;
 }
 
-/* Forget every rematerialisation record for slots >= `slot`. */
+/* Forget every rematerialisation record and clean mark for slots >= `slot`. */
 static void remat_clear_from(EmitCtx *g, size_t slot) {
-  if (g->remat_valid == NULL) {
+  if (g->remat_valid == NULL || g->slot_clean == NULL) {
     return;
   }
   for (size_t s = slot; s < g->remat_cap; s++) {
     g->remat_valid[s] = 0u;
+    g->slot_clean[s] = 0u;
   }
 }
 
-static void remat_clear_all(EmitCtx *g) {
-  if (g->remat_valid == NULL) {
-    return;
-  }
-  for (size_t s = 0; s < g->remat_cap; s++) {
-    g->remat_valid[s] = 0u;
+static void remat_clear_all(EmitCtx *g) { remat_clear_from(g, 0u); }
+
+/* True when the frame slot already holds the cached value of `slot`. */
+static int slot_is_clean(const EmitCtx *g, size_t slot) {
+  return g->slot_clean != NULL && slot < g->remat_cap &&
+         g->slot_clean[slot] != 0u;
+}
+
+static void slot_mark_clean(EmitCtx *g, size_t slot) {
+  if (g->slot_clean != NULL && slot < g->remat_cap) {
+    g->slot_clean[slot] = 1u;
   }
 }
 
@@ -2939,6 +2961,12 @@ static int slot_must_store(const EmitCtx *g, size_t slot) {
   }
   unsigned v = (unsigned)g->live_row[w];
   return (int)((v >> (unsigned)(slot & 7u)) & 1u);
+}
+
+/* True when evicting a register copy of `slot` has to write the frame: the
+ * slot is live and its canonical home does not already hold the value. */
+static int slot_needs_store(const EmitCtx *g, size_t slot) {
+  return slot_must_store(g, slot) && !slot_is_clean(g, slot);
 }
 
 static FastTpl rax_to_dest(FastTpl tpl) {
@@ -3354,11 +3382,46 @@ static int instr_clobbers_pins(const LangIrInstr *in) {
   }
 }
 
+/* Look up the known constant value of pinned local `idx`. */
+static int pin_const_lookup(const EmitCtx *g, size_t idx, uint64_t *out) {
+  if (g->pin_const_state == NULL || g->pin_const_val == NULL ||
+      idx >= g->n_locals || g->pin_const_state[idx] == FD_PCONST_NONE) {
+    return 0;
+  }
+  *out = g->pin_const_val[idx];
+  return 1;
+}
+
+/* Record the outcome of a store to pinned local `idx`. */
+static void pin_const_note(EmitCtx *g, size_t idx, int known, uint64_t value) {
+  if (g->pin_const_state == NULL || g->pin_const_val == NULL ||
+      idx >= g->n_locals || g->pin_const_state[idx] == FD_PCONST_FIXED) {
+    return;
+  }
+  g->pin_const_state[idx] = FD_PCONST_NONE;
+  if (known) {
+    g->pin_const_state[idx] = FD_PCONST_BLOCK;
+    g->pin_const_val[idx] = value;
+  }
+}
+
+/* Block-local facts do not survive a control-flow join. */
+static void pin_const_join(EmitCtx *g) {
+  if (g->pin_const_state == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < g->n_locals; i++) {
+    if (g->pin_const_state[i] == FD_PCONST_BLOCK) {
+      g->pin_const_state[i] = FD_PCONST_NONE;
+    }
+  }
+}
+
 static void evict_cs(EmitCtx *g, size_t idx) {
   if (idx >= FD_CS_REGS || !g->cs_valid[idx]) {
     return;
   }
-  if (slot_must_store(g, g->cs_slot[idx])) {
+  if (slot_needs_store(g, g->cs_slot[idx])) {
     g->fd->stats.slot_stores++;
     g->fd->stats.callee_register_spills++;
     fd_disp(g->fd, cs_store_tpl(idx), fn_slot_off(g, g->cs_slot[idx]));
@@ -3479,8 +3542,28 @@ static void cache_drop_caller_keep_cs(EmitCtx *g, size_t base) {
   remat_clear_from(g, base);
 }
 
+/* Forget caller-saved copies of slots below `base` whose frame slot already
+ * holds the value: reloading them later is cheaper than moving them into a
+ * callee-saved register across a clobber. */
+static void cache_release_clean_caller(EmitCtx *g, size_t base) {
+  if (g->rax_valid && g->rax_slot < base && slot_is_clean(g, g->rax_slot)) {
+    g->rax_valid = 0;
+    g->rax_const_valid = 0;
+  }
+  if (g->rdx_valid && g->rdx_slot < base && slot_is_clean(g, g->rdx_slot)) {
+    g->rdx_valid = 0;
+  }
+  if (g->r8_valid && g->r8_slot < base && slot_is_clean(g, g->r8_slot)) {
+    g->r8_valid = 0;
+  }
+  if (g->r9_valid && g->r9_slot < base && slot_is_clean(g, g->r9_slot)) {
+    g->r9_valid = 0;
+  }
+}
+
 static void cache_preserve_below_to_cs(EmitCtx *g, size_t boundary,
                                        const unsigned char *row) {
+  cache_release_clean_caller(g, boundary);
   const unsigned char *saved = g->live_row;
   g->live_row = row;
   for (int pass = 0; pass < 5; pass++) {
@@ -3630,7 +3713,7 @@ static void evict_rax(EmitCtx *g) {
   if (!g->rax_valid) {
     return;
   }
-  if (slot_must_store(g, g->rax_slot)) {
+  if (slot_needs_store(g, g->rax_slot)) {
     emit_store_slot_rax(g, g->rax_slot);
   } else {
     g->fd->stats.slot_stores_elided++;
@@ -3643,7 +3726,7 @@ static void evict_rdx(EmitCtx *g) {
   if (!g->rdx_valid) {
     return;
   }
-  if (slot_must_store(g, g->rdx_slot)) {
+  if (slot_needs_store(g, g->rdx_slot)) {
     g->fd->stats.slot_stores++;
     fd_disp(g->fd, TPL_MOV_RDX_TO_RBP, fn_slot_off(g, g->rdx_slot));
   } else {
@@ -3656,7 +3739,7 @@ static void evict_r8(EmitCtx *g) {
   if (!g->r8_valid) {
     return;
   }
-  if (slot_must_store(g, g->r8_slot)) {
+  if (slot_needs_store(g, g->r8_slot)) {
     g->fd->stats.slot_stores++;
     g->fd->stats.extra_register_spills++;
     fd_disp(g->fd, TPL_MOV_R8_TO_RBP, fn_slot_off(g, g->r8_slot));
@@ -3670,7 +3753,7 @@ static void evict_r9(EmitCtx *g) {
   if (!g->r9_valid) {
     return;
   }
-  if (slot_must_store(g, g->r9_slot)) {
+  if (slot_needs_store(g, g->r9_slot)) {
     g->fd->stats.slot_stores++;
     g->fd->stats.extra_register_spills++;
     fd_disp(g->fd, TPL_MOV_R9_TO_RBP, fn_slot_off(g, g->r9_slot));
@@ -3686,7 +3769,7 @@ static int cache_relocate_rax(EmitCtx *g) {
   if (!g->rax_valid) {
     return 1;
   }
-  if (!slot_must_store(g, g->rax_slot)) {
+  if (!slot_needs_store(g, g->rax_slot)) {
     g->fd->stats.slot_stores_elided++;
     g->rax_valid = 0;
     g->rax_const_valid = 0;
@@ -3787,6 +3870,7 @@ static void cache_flush(EmitCtx *g) {
       g->remat_valid[s] = 0u;
     }
   }
+  remat_clear_all(g);
 }
 
 /* Drop all cached metadata without emitting stores (values dead/consumed). */
@@ -3801,6 +3885,33 @@ static void cache_drop(EmitCtx *g) {
     g->cs_valid[i] = 0;
   }
   remat_clear_all(g);
+}
+
+/* Drop cached metadata for consumed slots >= `base` only; register copies
+ * and rematerialisation records of lower slots stay valid. */
+static void cache_drop_from(EmitCtx *g, size_t base) {
+  if (g->rax_valid && g->rax_slot >= base) {
+    g->rax_valid = 0;
+    g->rax_const_valid = 0;
+  }
+  if (g->rdx_valid && g->rdx_slot >= base) {
+    g->rdx_valid = 0;
+  }
+  if (g->r8_valid && g->r8_slot >= base) {
+    g->r8_valid = 0;
+  }
+  if (g->r9_valid && g->r9_slot >= base) {
+    g->r9_valid = 0;
+  }
+  if (g->vconst_valid && g->vconst_slot >= base) {
+    g->vconst_valid = 0;
+  }
+  for (size_t i = 0; i < FD_CS_REGS; i++) {
+    if (g->cs_valid[i] && g->cs_slot[i] >= base) {
+      g->cs_valid[i] = 0;
+    }
+  }
+  remat_clear_from(g, base);
 }
 
 /* Consume a single slot's cached value without storing it to the frame. */
@@ -3829,6 +3940,7 @@ static void cache_discard_slot(EmitCtx *g, size_t slot) {
  * cached argument slots >= base.  Used before calls/syscalls that clobber
  * RAX and all other caller-saved registers. */
 static void cache_prepare_call(EmitCtx *g, size_t base) {
+  cache_release_clean_caller(g, base);
   /* Callee-saved registers survive the call.  Keep live-below-base values
    * already resident there; drop consumed/dead entries. */
   for (size_t i = 0; i < FD_CS_REGS; i++) {
@@ -5538,7 +5650,7 @@ static int emit_compare_branch(EmitCtx *g, const LangIrInstr *cmp,
                  label, 0);
     fd->stats.fused_compare_branches++;
     fd->stats.peephole_immediates++;
-    cache_drop(g);
+    cache_drop_from(g, lhs);
     return 1;
   }
   if (g->rdx_valid && g->rdx_slot == rhs) {
@@ -5553,7 +5665,7 @@ static int emit_compare_branch(EmitCtx *g, const LangIrInstr *cmp,
                    start + (size_t)k_templates[(size_t)tpl].patch_off[0],
                    label, 0);
       fd->stats.fused_compare_branches++;
-      cache_drop(g);
+      cache_drop_from(g, lhs);
       return 1;
     }
     /* No fused RDX stub: fall back to RCX compare + branch template. */
@@ -5564,7 +5676,7 @@ static int emit_compare_branch(EmitCtx *g, const LangIrInstr *cmp,
                  start + (size_t)k_templates[(size_t)tpl].patch_off[0], label,
                  0);
     fd->stats.fused_compare_branches++;
-    cache_drop(g);
+    cache_drop_from(g, lhs);
     return 1;
   }
   emit_load_binop_operands(g, lhs, rhs);
@@ -5579,7 +5691,7 @@ static int emit_compare_branch(EmitCtx *g, const LangIrInstr *cmp,
                start + (size_t)k_templates[(size_t)tpl].patch_off[0],
                label, 0);
   fd->stats.fused_compare_branches++;
-  cache_drop(g);
+  cache_drop_from(g, lhs);
   return 1;
 }
 
@@ -5888,6 +6000,33 @@ static int fd_next_prefers_rdx(const LangIrFunction *fn,
   }
 }
 
+/* True when the instruction after a DUP consumes the copy without branching,
+ * so holding both values in RAX/RDX avoids a frame store and reload. */
+static int fd_dup_prefers_registers(const LangIrFunction *fn, size_t pos) {
+  if (pos + 1u >= fn->n_instrs) {
+    return 0;
+  }
+  switch (fn->instrs[pos + 1u].op) {
+    case LIR_ADD:
+    case LIR_SUB:
+    case LIR_MUL:
+    case LIR_BITAND:
+    case LIR_BITOR:
+    case LIR_BITXOR:
+    case LIR_EQ:
+    case LIR_NE:
+    case LIR_LT:
+    case LIR_LE:
+    case LIR_GT:
+    case LIR_GE:
+    case LIR_STORE_LOCAL:
+    case LIR_STORE_GLOBAL:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
 static const unsigned char *live_row_for(const FnAnalysis *an,
                                           const unsigned char *base,
                                           size_t pos) {
@@ -5944,7 +6083,8 @@ static int fd_push_const_value(const LangIrInstr *in, uint64_t *out) {
 static int emit_fused_load_op_store(EmitCtx *g, const LangIrInstr *ld,
                                     const LangIrInstr *pc,
                                     const LangIrInstr *op,
-                                    const LangIrInstr *st) {
+                                    const LangIrInstr *st, size_t depth,
+                                    const unsigned char *after_live) {
   if (op->op != LIR_ADD && op->op != LIR_SUB) {
     return 0;
   }
@@ -6005,6 +6145,9 @@ static int emit_fused_load_op_store(EmitCtx *g, const LangIrInstr *ld,
   if (trap_idx >= 0) {
     imms[2] = 0;
   }
+  /* The stub uses RAX as scratch: preserve live lower operand slots. */
+  cache_flush_below(g, depth, after_live, 1);
+  cache_drop_caller_keep_cs(g, depth);
   size_t start = fd_emit_raw4(g->fd, tpl, imms);
   if (trap_idx >= 0) {
     fd_add_fixup(g->fd, FIX_LABEL,
@@ -6153,10 +6296,32 @@ static int emit_fused_llos(EmitCtx *g, const LangIrInstr *ld1,
   return 1;
 }
 
-/* Flush cached values in slots strictly below `boundary` using `row` for the
+/* Decide how a branch treats one register copy of `slot`.  Returns 1 when the
+ * caller must emit the canonical store; `*valid` is cleared for dead slots and
+ * kept (with the slot marked clean) for live ones, so the fallthrough path
+ * keeps reading the register. */
+static int branch_retain_slot(EmitCtx *g, size_t slot, int *valid) {
+  if (!slot_must_store(g, slot)) {
+    g->fd->stats.slot_stores_elided++;
+    *valid = 0;
+    return 0;
+  }
+  g->fd->stats.branch_register_retains++;
+  if (slot_is_clean(g, slot)) {
+    return 0;
+  }
+  slot_mark_clean(g, slot);
+  g->fd->stats.slot_stores++;
+  return 1;
+}
+
+/* Settle cached values in slots strictly below `boundary` using `row` for the
  * store-liveness decision, leaving cached operand slots >= boundary intact.
  * With `to_cs` nonzero, live values are preserved in callee-saved registers
- * instead of being written to frame slots (safe across fused stubs). */
+ * instead of being written to frame slots; that is only valid for stubs that
+ * do not branch to user labels.  With `to_cs` zero (branches), live values
+ * are written to their canonical slots for the taken edge and their register
+ * copies stay valid, marked clean, for the fallthrough edge. */
 static void cache_flush_below(EmitCtx *g, size_t boundary,
                               const unsigned char *row, int to_cs) {
   if (to_cs) {
@@ -6180,21 +6345,33 @@ static void cache_flush_below(EmitCtx *g, size_t boundary,
     remat_clear_from(g, boundary);
   }
   for (size_t i = 0; i < FD_CS_REGS; i++) {
-    if (g->cs_valid[i] && g->cs_slot[i] < boundary) {
-      evict_cs(g, i);
+    if (g->cs_valid[i] && g->cs_slot[i] < boundary &&
+        branch_retain_slot(g, g->cs_slot[i], &g->cs_valid[i])) {
+      g->fd->stats.callee_register_spills++;
+      fd_disp(g->fd, cs_store_tpl(i), fn_slot_off(g, g->cs_slot[i]));
     }
   }
-  if (g->r9_valid && g->r9_slot < boundary) {
-    evict_r9(g);
+  if (g->r9_valid && g->r9_slot < boundary &&
+      branch_retain_slot(g, g->r9_slot, &g->r9_valid)) {
+    g->fd->stats.extra_register_spills++;
+    fd_disp(g->fd, TPL_MOV_R9_TO_RBP, fn_slot_off(g, g->r9_slot));
   }
-  if (g->r8_valid && g->r8_slot < boundary) {
-    evict_r8(g);
+  if (g->r8_valid && g->r8_slot < boundary &&
+      branch_retain_slot(g, g->r8_slot, &g->r8_valid)) {
+    g->fd->stats.extra_register_spills++;
+    fd_disp(g->fd, TPL_MOV_R8_TO_RBP, fn_slot_off(g, g->r8_slot));
   }
-  if (g->rdx_valid && g->rdx_slot < boundary) {
-    evict_rdx(g);
+  if (g->rdx_valid && g->rdx_slot < boundary &&
+      branch_retain_slot(g, g->rdx_slot, &g->rdx_valid)) {
+    fd_disp(g->fd, TPL_MOV_RDX_TO_RBP, fn_slot_off(g, g->rdx_slot));
   }
   if (g->rax_valid && g->rax_slot < boundary) {
-    evict_rax(g);
+    if (branch_retain_slot(g, g->rax_slot, &g->rax_valid)) {
+      fd_disp(g->fd, TPL_MOV_RAX_TO_RBP, fn_slot_off(g, g->rax_slot));
+    }
+    if (!g->rax_valid) {
+      g->rax_const_valid = 0;
+    }
   }
   if (g->vconst_valid && g->vconst_slot < boundary) {
     if (slot_must_store(g, g->vconst_slot)) {
@@ -6222,6 +6399,17 @@ static void fused_cache_reset(EmitCtx *g, size_t base,
                               const unsigned char *row) {
   cache_flush_below(g, base, row, 1);
   cache_drop_caller_keep_cs(g, base);
+}
+
+/* Same for a fused stub that branches to a user label: the taken edge expects
+ * canonical frame slots, so live lower slots are stored.  The compare/branch
+ * stubs clobber only RAX; other register copies survive on the fallthrough. */
+static void fused_branch_cache_reset(EmitCtx *g, size_t base,
+                                     const unsigned char *row) {
+  cache_flush_below(g, base, row, 0);
+  g->rax_valid = 0;
+  g->rax_const_valid = 0;
+  cache_drop_from(g, base);
 }
 
 static int fd_int_cmp_type(uint32_t type, int *is64) {
@@ -6284,8 +6472,8 @@ static int try_fused_local_start(EmitCtx *g, size_t pos, size_t n_in,
       int cc = fd_compare_cc(g->mod, cmp, br->op == LIR_JZ);
       FastTpl tpl = fused_enum_tag_cmp_tpl(cc);
       if (tpl != TPL_COUNT) {
-        fused_cache_reset(g, d,
-                          live_row_for(&g->an, g->an.live_out, pos + 4u));
+        fused_branch_cache_reset(
+            g, d, live_row_for(&g->an, g->an.live_out, pos + 4u));
         uint64_t imms[4] = {(uint64_t)(uint32_t)d_lhs,
                             (uint32_t)v & 0xffffffffu, 0, 0};
         size_t start = fd_emit_raw4(fd, tpl, imms);
@@ -6332,8 +6520,8 @@ static int try_fused_local_start(EmitCtx *g, size_t pos, size_t n_in,
         fused_kind = 2;
       }
       if (tpl != TPL_COUNT) {
-        fused_cache_reset(g, d,
-                          live_row_for(&g->an, g->an.live_out, pos + 3u));
+        fused_branch_cache_reset(
+            g, d, live_row_for(&g->an, g->an.live_out, pos + 3u));
         size_t start = fd_emit_raw4(fd, tpl, imms);
         fd_add_fixup(fd, FIX_LABEL,
                      start + (size_t)k_templates[(size_t)tpl].patch_off[2],
@@ -6485,6 +6673,7 @@ typedef struct LocalStat {
   uint64_t score;
   unsigned char cross_block;
   unsigned char loop_ref;
+  unsigned char addr_taken; /* LADDR_LOCAL needs the canonical frame slot */
 } LocalStat;
 
 static int local_uf_find(int *parent, int x) {
@@ -6576,6 +6765,8 @@ static int allocate_local_registers(EmitCtx *g, const size_t *label_pos) {
       if (loopw > 0) {
         stat[in->a].loop_ref = 1u;
       }
+    } else if (in->op == LIR_LADDR_LOCAL && in->a < nl) {
+      stat[in->a].addr_taken = 1u;
     } else if (in->op == LIR_LABEL) {
       const unsigned char *row =
           an->local_live_in + i * an->local_words;
@@ -6596,6 +6787,7 @@ static int allocate_local_registers(EmitCtx *g, const size_t *label_pos) {
   size_t ncand = 0;
   for (size_t a = 0; a < nl; a++) {
     if (stat[a].loads == 0u || stat[a].writes == 0u ||
+        stat[a].addr_taken != 0u ||
         (stat[a].cross_block == 0u && stat[a].loop_ref == 0u) ||
         (stat[a].loop_ref == 0u && stat[a].score < 8u)) {
       continue;
@@ -7032,9 +7224,61 @@ static int allocate_local_registers(EmitCtx *g, const size_t *label_pos) {
 #undef FD_LOCAL_ADD_EDGE
 }
 
+/* Allocate the pinned-constant table and seed it with locals whose every
+ * reachable store writes the same integer constant.  Such a local holds that
+ * constant wherever it is live, unless it is a parameter or may be read
+ * before its first store.  Returns 0 on success. */
+static int pin_const_init(EmitCtx *g) {
+  const LangIrFunction *fn = g->fn;
+  size_t nl = g->n_locals;
+  if (g->local_pin == NULL || nl == 0u) {
+    return 0;
+  }
+  g->pin_const_state = (unsigned char *)FD_CALLOC(nl, 1u);
+  g->pin_const_val = (uint64_t *)FD_CALLOC(nl, sizeof(uint64_t));
+  if (g->pin_const_state == NULL || g->pin_const_val == NULL) {
+    fd_fail(g->fd, "out of memory tracking pinned constants");
+    return 1;
+  }
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if (g->an.depth[i] == SIZE_MAX || in->op != LIR_STORE_LOCAL ||
+        in->a >= nl) {
+      continue;
+    }
+    /* `PUSH c; STORE` or `PUSH c; DUP; STORE`; only LABELs are branch
+     * targets, so adjacent instructions are always straight-line. */
+    uint64_t v = 0;
+    int known = 0;
+    if (i >= 1u && fd_push_const_value(&fn->instrs[i - 1u], &v)) {
+      known = 1;
+    } else if (i >= 2u && fn->instrs[i - 1u].op == LIR_DUP &&
+               fd_push_const_value(&fn->instrs[i - 2u], &v)) {
+      known = 1;
+    }
+    unsigned char *state = &g->pin_const_state[in->a];
+    if (!known || (*state != FD_PCONST_NONE && g->pin_const_val[in->a] != v)) {
+      *state = FD_PCONST_VARIED;
+    } else if (*state == FD_PCONST_NONE) {
+      *state = FD_PCONST_FIXED;
+      g->pin_const_val[in->a] = v;
+    }
+  }
+  for (size_t a = 0; a < nl; a++) {
+    if (g->pin_const_state[a] != FD_PCONST_FIXED || a < fn->n_params ||
+        !fn_local_is_pinned(g, (uint32_t)a) ||
+        local_live_bit(g->an.local_live_in, &g->an, 0u, a)) {
+      g->pin_const_state[a] = FD_PCONST_NONE;
+    }
+  }
+  return 0;
+}
+
 /* Spill caller-saved pinned locals that are live across a clobbering
  * instruction to their canonical local slots before lowering it; reload
- * them right after. */
+ * them right after.  Pins holding a known constant skip the spill and are
+ * rematerialised from an immediate instead.  Returns 1 when any pin needs
+ * restoring. */
 static int spill_caller_pins_before(EmitCtx *g, size_t pos,
                                     const LangIrInstr *in) {
   if (!instr_clobbers_pins(in) || g->local_pin == NULL) {
@@ -7049,9 +7293,13 @@ static int spill_caller_pins_before(EmitCtx *g, size_t pos,
     if (!local_live_bit(g->an.local_live_out, &g->an, pos, a)) {
       continue;
     }
+    any = 1;
+    uint64_t known = 0;
+    if (pin_const_lookup(g, a, &known)) {
+      continue;
+    }
     fd_disp(g->fd, pin_store_mem_tpl(pin), fn_local_off(g, (uint32_t)a));
     g->fd->stats.local_register_spills++;
-    any = 1;
   }
   return any;
 }
@@ -7067,6 +7315,12 @@ static void reload_caller_pins_after(EmitCtx *g, size_t pos,
       continue;
     }
     if (!local_live_bit(g->an.local_live_out, &g->an, pos, a)) {
+      continue;
+    }
+    uint64_t known = 0;
+    if (pin_const_lookup(g, a, &known)) {
+      fd_imm64(g->fd, pin_imm_tpl(pin), known);
+      g->fd->stats.rematerialized_local_pins++;
       continue;
     }
     fd_disp(g->fd, pin_load_mem_tpl(pin), fn_local_off(g, (uint32_t)a));
@@ -7115,7 +7369,8 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
   g.remat_cap = g.an.max_depth + 2u;
   g.remat_valid = (unsigned char *)FD_CALLOC(g.remat_cap, 1u);
   g.remat_val = (uint64_t *)FD_CALLOC(g.remat_cap, sizeof(uint64_t));
-  if (g.remat_valid == NULL || g.remat_val == NULL) {
+  g.slot_clean = (unsigned char *)FD_CALLOC(g.remat_cap, 1u);
+  if (g.remat_valid == NULL || g.remat_val == NULL || g.slot_clean == NULL) {
     fd_fail(fd, "out of memory");
     goto cleanup;
   }
@@ -7147,7 +7402,8 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       }
     }
   }
-  if (allocate_local_registers(&g, label_pos) != 0) {
+  if (allocate_local_registers(&g, label_pos) != 0 ||
+      pin_const_init(&g) != 0) {
     goto cleanup;
   }
   if (fn->n_locals > SIZE_MAX - g.an.max_depth ||
@@ -7261,6 +7517,11 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
                                &copy_last)) {
       cache_discard_slot(&g, d);
       cache_discard_slot(&g, d + 1u);
+      /* The destination local inherits the source's known constant. */
+      size_t copy_st = copy_last == pos + 1u ? pos + 1u : pos + 2u;
+      uint64_t copy_val = 0;
+      int copy_known = pin_const_lookup(&g, in->a, &copy_val);
+      pin_const_note(&g, fn->instrs[copy_st].a, copy_known, copy_val);
       for (size_t k = pos + 1u; k <= copy_last; k++) {
         skip[k] = 1u;
       }
@@ -7348,7 +7609,8 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
             fn->instrs[pos + 1u].op == LIR_PUSH_U32 ||
             fn->instrs[pos + 1u].op == LIR_PUSH_U64) {
           fused = emit_fused_load_op_store(&g, in, &fn->instrs[pos + 1u],
-                                           &fn->instrs[pos + 2u], st);
+                                           &fn->instrs[pos + 2u], st, d,
+                                           after_live);
         } else if (fn->instrs[pos + 1u].op == LIR_LOAD_LOCAL &&
                    fn->instrs[pos + 1u].a < fn->n_locals &&
                    !fn_local_is_pinned(&g, fn->instrs[pos + 1u].a)) {
@@ -7406,7 +7668,12 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_NOP:
         break;
       case LIR_LABEL:
-        cache_flush(&g);
+        /* A label no branch targets is reached only by fallthrough, so the
+         * cached state stays valid and needs no canonicalisation. */
+        if (is_target[pos] != 0u) {
+          cache_flush(&g);
+          pin_const_join(&g);
+        }
         if (in->a < fn->n_labels && g.ulabel_def[in->a] == 0u) {
           g.ulabel_def[in->a] = 1u;
           fd_label_def(fd, g.ulabels[in->a]);
@@ -7449,7 +7716,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           g.rdx_slot = d;
           fd->stats.accumulator_writes++;
         } else {
-          evict_rax(&g);
+          make_rax_free(&g);
           fd_emit_rip(fd, TPL_LEA_RIP_RAX, fd->str_desc[in->a]);
           g.rax_valid = 1;
           g.rax_slot = d;
@@ -7480,6 +7747,10 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         }
         if (fn_local_is_pinned(&g, in->a)) {
           unsigned char pin = g.local_pin[in->a];
+          /* A RAX copy of a known constant is tagged as such, so calls and
+           * fused stubs rematerialise it instead of preserving it. */
+          uint64_t known_val = 0;
+          int known = pin_const_lookup(&g, in->a, &known_val);
           cache_discard_slot(&g, d);
           if (g.rax_valid && g.rax_slot != d &&
               slot_must_store(&g, g.rax_slot)) {
@@ -7502,14 +7773,16 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
               fd_plain(fd, pin_to_dest_tpl(pin, TPL_MOV_RBP_TO_RAX));
               g.rax_valid = 1;
               g.rax_slot = d;
-              g.rax_const_valid = 0;
+              g.rax_const_valid = known;
+              g.rax_const = known_val;
             }
           } else {
             evict_rax(&g);
             fd_plain(fd, pin_to_dest_tpl(pin, TPL_MOV_RBP_TO_RAX));
             g.rax_valid = 1;
             g.rax_slot = d;
-            g.rax_const_valid = 0;
+            g.rax_const_valid = known;
+            g.rax_const = known_val;
           }
           fd->stats.local_register_loads++;
           if (pin_is_cs(pin)) {
@@ -7566,8 +7839,12 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         size_t src = d - 1u;
         if (fn_local_is_pinned(&g, in->a)) {
           unsigned char pin = g.local_pin[in->a];
+          int known = 0;
+          uint64_t known_val = 0;
           if (g.vconst_valid && g.vconst_slot == src) {
             uint64_t v = g.vconst;
+            known = 1;
+            known_val = v;
             g.vconst_valid = 0;
             fd_imm64(fd, pin_imm_tpl(pin), v);
             fd->stats.accumulator_reads++;
@@ -7586,10 +7863,19 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
             fd->stats.accumulator_reads++;
             fd->stats.extra_register_reads++;
           } else if (g.rax_valid && g.rax_slot == src) {
+            known = g.rax_const_valid;
+            known_val = g.rax_const;
             g.rax_valid = 0;
             g.rax_const_valid = 0;
             fd_plain(fd, pin_from_rax_tpl(pin));
             fd->stats.accumulator_reads++;
+          } else if (remat_lookup(&g, src, &known_val)) {
+            /* The frame slot was never written for a remat record. */
+            known = 1;
+            g.remat_valid[src] = 0u;
+            fd_imm64(fd, pin_imm_tpl(pin), known_val);
+            fd->stats.accumulator_reads++;
+            fd->stats.rematerialized_reads++;
           } else {
             int ci = cs_find_slot(&g, src);
             if (ci >= 0) {
@@ -7608,6 +7894,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
             }
           }
           cache_discard_slot(&g, src);
+          pin_const_note(&g, in->a, known, known_val);
           pin_note_write(&g, pin);
           fd->stats.local_register_stores++;
           break;
@@ -7667,12 +7954,20 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         if (g.rax_valid && g.rax_slot != d && !g.rdx_valid &&
             !g.vconst_valid && slot_must_store(&g, g.rax_slot) &&
             fd_next_prefers_rdx(fn, &g.an, pos)) {
-          fd_emit_rip(fd, TPL_MOV_RIP_TO_RDX, fd->global_off[in->a]);
+          if (pos > 0u && g.rax_slot + 1u == d &&
+              fn->instrs[pos - 1u].op == LIR_LOAD_GLOBAL &&
+              fn->instrs[pos - 1u].a == in->a) {
+            /* `g op g`: RAX already holds this global's value. */
+            fd_plain(fd, TPL_MOV_RDX_RAX);
+            fd->stats.global_loads_forwarded++;
+          } else {
+            fd_emit_rip(fd, TPL_MOV_RIP_TO_RDX, fd->global_off[in->a]);
+          }
           g.rdx_valid = 1;
           g.rdx_slot = d;
           fd->stats.accumulator_writes++;
         } else {
-          evict_rax(&g);
+          make_rax_free(&g);
           fd_emit_rip(fd, TPL_MOV_RIP_TO_RAX, fd->global_off[in->a]);
           g.rax_valid = 1;
           g.rax_slot = d;
@@ -7686,8 +7981,14 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           break;
         }
         size_t src = d - 1u;
+        /* Where the stored value still lives after the store. */
+        int stored_in_rdx = 0;
+        int stored_known = 0;
+        uint64_t stored_val = 0;
         if (g.vconst_valid && g.vconst_slot == src) {
           uint64_t v = g.vconst;
+          stored_known = 1;
+          stored_val = v;
           g.vconst_valid = 0;
           g.fd->stats.accumulator_reads++;
           if (fd_const_fits_simm32(v)) {
@@ -7703,6 +8004,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           }
         } else if (g.rdx_valid && g.rdx_slot == src) {
           g.rdx_valid = 0;
+          stored_in_rdx = 1;
           g.fd->stats.accumulator_reads++;
           fd_emit_rip(fd, TPL_MOV_RDX_TO_RIP, fd->global_off[in->a]);
           fd->stats.slot_stores++;
@@ -7720,6 +8022,35 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           fd->stats.slot_stores++;
         }
         cache_drop_cs_slot(&g, src);
+        /* Store-to-load forwarding: `STORE g; [POP;] LOAD g` reuses the value
+         * just stored.  No label can sit between the matched instructions. */
+        size_t ld = pos + 1u;
+        if (ld < n_in && fn->instrs[ld].op == LIR_POP) {
+          ld++;
+        }
+        if (ld < n_in && fn->instrs[ld].op == LIR_LOAD_GLOBAL &&
+            fn->instrs[ld].a == in->a && g.an.depth[ld] != SIZE_MAX &&
+            skip[pos + 1u] == 0u && skip[ld] == 0u) {
+          size_t dst = g.an.depth[ld];
+          cache_drop_from(&g, dst);
+          if (stored_known) {
+            set_vconst(&g, dst, stored_val);
+          } else {
+            if (stored_in_rdx) {
+              g.rdx_valid = 1;
+              g.rdx_slot = dst;
+            } else {
+              g.rax_valid = 1;
+              g.rax_slot = dst;
+              g.rax_const_valid = 0;
+            }
+            fd->stats.accumulator_writes++;
+          }
+          for (size_t k = pos + 1u; k <= ld; k++) {
+            skip[k] = 1u;
+          }
+          fd->stats.global_loads_forwarded++;
+        }
         break;
       }
       case LIR_ARRAY_NEW: {
@@ -8201,6 +8532,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_DUP: {
         size_t s = d - 1u;
         size_t dst = d;
+        uint64_t dup_val = 0;
         cache_discard_slot(&g, dst);
         if (g.vconst_valid && g.vconst_slot == s) {
           uint64_t val = g.vconst;
@@ -8236,6 +8568,15 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         } else if (g.rax_valid && g.rax_slot == s) {
           int was_const = g.rax_const_valid;
           uint64_t cval = g.rax_const;
+          if (!g.rdx_valid && slot_must_store(&g, s) &&
+              fd_dup_prefers_registers(fn, pos)) {
+            /* Keep both copies in registers instead of storing one. */
+            fd_plain(fd, TPL_MOV_RDX_RAX);
+            g.rdx_valid = 1;
+            g.rdx_slot = dst;
+            fd->stats.accumulator_writes++;
+            break;
+          }
           if (slot_must_store(&g, s)) {
             emit_store_slot_rax(&g, s);
           } else {
@@ -8299,6 +8640,9 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           g.cs_slot[ci] = dst;
           fd->stats.accumulator_writes++;
           fd->stats.callee_register_reads++;
+        } else if (remat_lookup(&g, s, &dup_val)) {
+          /* `s` has no frame copy; its record stays valid for later uses. */
+          set_vconst(&g, dst, dup_val);
         } else {
           evict_rax(&g);
           if (g.vconst_valid && g.vconst_slot == dst) {
@@ -8339,7 +8683,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           cache_flush_below(&g, cond, g.live_row, 0);
           g.rdx_valid = 0;
           emit_test_branch(&g, 1, in->op == LIR_JZ, g.ulabels[in->a]);
-          cache_drop(&g);
+          cache_drop_from(&g, cond);
           break;
         }
         emit_load_slot_rax(&g, cond);
@@ -8349,7 +8693,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         g.rax_valid = 0;
         g.rax_const_valid = 0;
         emit_test_branch(&g, 0, in->op == LIR_JZ, g.ulabels[in->a]);
-        cache_drop(&g);
+        cache_drop_from(&g, cond);
         break;
       }
       case LIR_CALL: {
@@ -8375,7 +8719,9 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         if (lang_ir_builtin_ret_type(in->a) != LIR_T_VOID) {
           cache_set_result(&g, d - (size_t)in->b);
         } else {
-          cache_drop(&g);
+          /* Only the arguments are consumed; lower slots preserved by
+           * cache_prepare_call have no frame copy and must stay cached. */
+          cache_drop_from(&g, d - (size_t)in->b);
         }
         break;
       }
@@ -8481,6 +8827,9 @@ cleanup:
   free(g.local_pin);
   free(g.remat_valid);
   free(g.remat_val);
+  free(g.slot_clean);
+  free(g.pin_const_state);
+  free(g.pin_const_val);
   free(g.ulabels);
   free(g.ulabel_def);
   analysis_free(&g.an);

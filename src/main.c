@@ -108,6 +108,7 @@ static void print_help(FILE *out) {
           "  build [-O0..-O3] [--backend=direct|arm64|fast|llvm] [--emit=ir|asm|obj|elf|pie]\n"
           "        (fast accepts --target=x86_64|aarch64; aarch64 selects the fast ARM64 slice)\n"
           "        [--min-size] [--layout=decl|compact]\n"
+          "        (--min-size fast x86-64 executables omit sections/debug info)\n"
           "        [--runtime=inline|shared] [--link-runtime]\n"
           "        [--target=x86_64|aarch64] [--lto]\n"
           "        [--pgo=generate|use] [--pgo-profile=PATH] [--pgo-train]\n"
