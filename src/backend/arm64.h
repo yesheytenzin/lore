@@ -438,6 +438,14 @@ int a64_fcvt_s_from_d(A64Code *code, A64SReg sd, A64DReg dn);
  * 0..32760 bytes). */
 int a64_ldr_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
 int a64_str_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
+/* Narrow zero-/sign-extending loads and truncating stores. The offset is
+ * unsigned and scaled by the access size: ldrsw/ldr wt/str wt take multiples
+ * of 4 in 0..16380, ldrb/strb take 0..4095. Loads define all 64 bits. */
+int a64_ldrsw_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
+int a64_ldr_w_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
+int a64_str_w_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
+int a64_ldrb_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
+int a64_strb_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
 /* ldur/stur xt, [xn, #simm9] (unscaled signed byte offset -256..255). */
 int a64_ldur(A64Code *code, A64Reg rt, A64Reg rn, int32_t offset_bytes);
 int a64_stur(A64Code *code, A64Reg rt, A64Reg rn, int32_t offset_bytes);

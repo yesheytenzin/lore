@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Compact native heap cells: `--layout=compact` now plans 1/4/8-byte native heap cells via `LangIrNativeSlot`/`lang_ir_native_*` (aliased/extern-exchanged types pinned to 8 bytes, word-rounded struct cells, packed DWARF member offsets), and the direct x86-64 backend consumes them for array/struct construction, element access, struct get/set/field-address and aggregate copies; vectorizer loops require 8-byte element cells. ARM64 encoder narrow load/store helpers added for the next slice. Layout stats, docs and `arm64_harness` encoding checks updated.
+
 - Fast x86-64 completion slice: `--min-size` now wires the compact no-section-table executable path for inline-runtime builds (`--emit=elf` too, including `lang_build_fast_file_runtime`), pinned local constants are rematerialised after clobbers instead of spilled/reloaded, branch fallthrough retains live register copies, and simple global loads are forwarded, with new receipts in `FastDevStats`; `tests/backend/test_fast_dev.py` and `docs/fast-dev.md` updated.
 
 - Direct x86-64 vectorizer: packed checked signed `i64` multiply (full 128-bit product overflow detection with R0002 parity, scalar tail), nested/chained integer expression trees up to 32 nodes with per-op trap checks, and fixes for packed `i64` right-shift on large magnitudes, negative `i32` result sign-extension, and unused trapping temporaries being dropped. `f64` reductions stay scalar with evaluation-order/NaN rationale documented; `tests/backend/test_vectorize.py` and `docs/vectorize.md` updated.

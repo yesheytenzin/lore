@@ -1523,6 +1523,68 @@ static void x_movsxd(Cg *cg, Reg dst, Reg src) {
   cg_textf(cg, "\tmovslq %s, %s\n", k_reg32[src], k_reg64[dst]);
 }
 
+/* movslq disp(base), dst64 */
+static void x_movsxd_rm(Cg *cg, Reg dst, Reg base, int32_t disp) {
+  emit_rex(cg, 1, (int)dst, 0, (int)base, 0);
+  emit8(cg, 0x63u);
+  emit_modrm_mem(cg, (int)dst, base, disp);
+  char m[48];
+  fmt_mem(m, sizeof(m), base, disp);
+  cg_textf(cg, "\tmovslq %s, %s\n", m, k_reg64[dst]);
+}
+
+/* movl disp(base), dst32 (zero-extends to 64 bits) */
+static void x_mov_rm32(Cg *cg, Reg dst, Reg base, int32_t disp) {
+  emit_rex(cg, 0, (int)dst, 0, (int)base, 0);
+  emit8(cg, 0x8Bu);
+  emit_modrm_mem(cg, (int)dst, base, disp);
+  char m[48];
+  fmt_mem(m, sizeof(m), base, disp);
+  cg_textf(cg, "\tmovl %s, %s\n", m, k_reg32[dst]);
+}
+
+/* movl src32, disp(base) */
+static void x_mov_mr32(Cg *cg, Reg base, int32_t disp, Reg src) {
+  emit_rex(cg, 0, (int)src, 0, (int)base, 0);
+  emit8(cg, 0x89u);
+  emit_modrm_mem(cg, (int)src, base, disp);
+  char m[48];
+  fmt_mem(m, sizeof(m), base, disp);
+  cg_textf(cg, "\tmovl %s, %s\n", k_reg32[src], m);
+}
+
+/* Load/store one native heap-cell slot at base + slot.offset. Loads restore
+ * the canonical 64-bit operand value. */
+static void x_load_cell(Cg *cg, LangIrNativeSlot slot, Reg dst, Reg base) {
+  int32_t disp = (int32_t)slot.offset;
+  if (slot.width == 8u) {
+    x_mov_rm(cg, dst, base, disp);
+  } else if (slot.width == 1u) {
+    x_movzx_rm8(cg, dst, base, disp);
+  } else if (slot.is_signed != 0u) {
+    x_movsxd_rm(cg, dst, base, disp);
+  } else {
+    x_mov_rm32(cg, dst, base, disp);
+  }
+}
+
+static void x_store_cell(Cg *cg, LangIrNativeSlot slot, Reg base, Reg src) {
+  int32_t disp = (int32_t)slot.offset;
+  if (slot.width == 8u) {
+    x_mov_mr(cg, base, disp, src);
+  } else if (slot.width == 1u) {
+    x_mov_mr8(cg, base, disp, src);
+  } else {
+    x_mov_mr32(cg, base, disp, src);
+  }
+}
+
+/* Slot of array element `k` relative to the start of the cell. */
+static LangIrNativeSlot array_slot_at(LangIrNativeSlot elem, uint64_t k) {
+  elem.offset = k * (uint64_t)elem.width;
+  return elem;
+}
+
 /* leaq disp(base), dst */
 static void x_lea(Cg *cg, Reg dst, Reg base, int32_t disp) {
   emit_rex(cg, 1, (int)dst, 0, (int)base, 0);
@@ -3717,7 +3779,8 @@ static DwarfTypeKind x64_ir_type_kind(LangIrTypeKind k) {
 
 /* Build a deterministic DwarfTypePool describing every IR type using the
  * runtime value layout: aggregates/strings are pointer values to 8-byte-slot
- * heap blocks (structs: 8*n_fields, arrays: 8*len, enums: tag + payloads). */
+ * heap blocks (structs: 8*n_fields, arrays: 8*len, enums: tag + payloads).
+ * Under the compact layout, struct fields use their packed byte offsets. */
 static void cg_init_type_pool(Cg *cg, const LangIrModule *mod) {
 #if defined(DIRECT_X64_WEAK_DWARF)
   if (dwarf_type_pool_new == NULL || dwarf_type_pool_free == NULL ||
@@ -3833,7 +3896,8 @@ static void cg_init_type_pool(Cg *cg, const LangIrModule *mod) {
           }
           fields[k].name = t->fields[k].name;
           fields[k].type = map[ft];
-          fields[k].byte_offset = 8u * (uint64_t)k;
+          fields[k].byte_offset =
+              lang_ir_native_field(mod, (uint32_t)i, k).offset;
         }
       }
       if (!failed &&
@@ -5524,6 +5588,11 @@ static int vec_match_loop(const LangIrModule *mod, const LangIrFunction *fn,
       mod->types[arr_type].elem != elem_type) {
     return 0;
   }
+  /* The packed loops assume 8-byte element slots. Sources need the same check
+   * below because their array types may have been pinned differently. */
+  if (lang_ir_native_elem(mod, arr_type).width != 8u) {
+    return 0;
+  }
   int root = block_root[0];
   const VecExprNode *rn = &m->nodes[root];
   if (rn->left < 0 && rn->is_const) {
@@ -5560,7 +5629,8 @@ static int vec_match_loop(const LangIrModule *mod, const LangIrFunction *fn,
     }
     uint32_t st = fn->locals[src].type;
     if (st >= mod->n_types || mod->types[st].kind != LIR_T_ARRAY ||
-        mod->types[st].len != count || mod->types[st].elem != elem_type) {
+        mod->types[st].len != count || mod->types[st].elem != elem_type ||
+        lang_ir_native_elem(mod, st).width != 8u) {
       return 0;
     }
   }
@@ -6496,13 +6566,14 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
         break;
       case LIR_ARRAY_NEW: {
         uint32_t count = in->a;
-        uint64_t bytes = 8u * (uint64_t)(count == 0u ? 1u : count);
-        x_mov_imm64(cg, RDI, bytes);
+        LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
+        uint64_t words = lang_ir_native_array_words(mod, in->type, count);
+        x_mov_imm64(cg, RDI, 8u * (words == 0u ? 1u : words));
         x_emit_alloc_call(cg);
         x_mov_rr(cg, R8, RAX);
         for (uint32_t k = 0; k < count; k++) {
           emit_load_slot(&g, d - (size_t)count + (size_t)k, RAX);
-          x_mov_mr(cg, R8, (int32_t)(8u * (size_t)k), RAX);
+          x_store_cell(cg, array_slot_at(elem, k), R8, RAX);
         }
         emit_store_slot(&g, d - (size_t)count, R8);
         break;
@@ -6510,68 +6581,73 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
       case LIR_ARRAY_GET: {
         const LangIrType *t = &mod->types[in->type];
         uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+        LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
         emit_load_slot(&g, d - 2u, RCX);
         emit_load_slot(&g, d - 1u, RAX);
         emit_bounds_check_imm(cg, len);
-        x_shift_imm(cg, SH_SHL, 1, RAX, 3u);
+        if (elem.shift > 0u) {
+          x_shift_imm(cg, SH_SHL, 1, RAX, elem.shift);
+        }
         x_alu_rr(cg, ALU_ADD, 1, RAX, RCX);
-        x_mov_rm(cg, RAX, RAX, 0);
+        x_load_cell(cg, elem, RAX, RAX);
         emit_store_slot(&g, d - 2u, RAX);
         break;
       }
       case LIR_ARRAY_SET: {
         const LangIrType *t = &mod->types[in->type];
         uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+        LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
+        uint64_t words = lang_ir_native_array_words(mod, in->type, len);
         emit_load_slot(&g, d - 2u, RAX);
         emit_bounds_check_imm(cg, len);
-        uint64_t bytes = 8u * (len == 0u ? 1u : len);
-        x_mov_imm64(cg, RDI, bytes);
+        x_mov_imm64(cg, RDI, 8u * (words == 0u ? 1u : words));
         x_emit_alloc_call(cg);
         x_mov_rr(cg, R8, RAX);
         emit_load_slot(&g, d - 3u, RCX);
-        for (uint64_t k = 0; k < len; k++) {
+        for (uint64_t k = 0; k < words; k++) {
           x_mov_rm(cg, RAX, RCX, (int32_t)(8u * (size_t)k));
           x_mov_mr(cg, R8, (int32_t)(8u * (size_t)k), RAX);
         }
         emit_load_slot(&g, d - 2u, RAX);
-        x_shift_imm(cg, SH_SHL, 1, RAX, 3u);
+        if (elem.shift > 0u) {
+          x_shift_imm(cg, SH_SHL, 1, RAX, elem.shift);
+        }
         x_alu_rr(cg, ALU_ADD, 1, RAX, R8);
         emit_load_slot(&g, d - 1u, RDX);
-        x_mov_mr(cg, RAX, 0, RDX);
+        x_store_cell(cg, elem, RAX, RDX);
         emit_store_slot(&g, d - 3u, R8);
         break;
       }
       case LIR_STRUCT_NEW: {
         uint32_t count = in->a;
-        uint64_t bytes = 8u * (uint64_t)(count == 0u ? 1u : count);
-        x_mov_imm64(cg, RDI, bytes);
+        uint64_t words = lang_ir_native_struct_words(mod, in->type);
+        x_mov_imm64(cg, RDI, 8u * (words == 0u ? 1u : words));
         x_emit_alloc_call(cg);
         x_mov_rr(cg, R8, RAX);
         for (uint32_t k = 0; k < count; k++) {
           emit_load_slot(&g, d - (size_t)count + (size_t)k, RAX);
-          x_mov_mr(cg, R8, (int32_t)(8u * (size_t)k), RAX);
+          x_store_cell(cg, lang_ir_native_field(mod, in->type, k), R8, RAX);
         }
         emit_store_slot(&g, d - (size_t)count, R8);
         break;
       }
       case LIR_STRUCT_GET:
         emit_load_slot(&g, d - 1u, RAX);
-        x_mov_rm(cg, RAX, RAX, (int32_t)(8u * (size_t)in->a));
+        x_load_cell(cg, lang_ir_native_field(mod, in->type, in->a), RAX, RAX);
         emit_store_slot(&g, d - 1u, RAX);
         break;
       case LIR_STRUCT_SET: {
-        const LangIrType *t = &mod->types[in->type];
-        uint64_t bytes = 8u * (uint64_t)(t->n_fields == 0u ? 1u : t->n_fields);
-        x_mov_imm64(cg, RDI, bytes);
+        uint64_t words = lang_ir_native_struct_words(mod, in->type);
+        x_mov_imm64(cg, RDI, 8u * (words == 0u ? 1u : words));
         x_emit_alloc_call(cg);
         x_mov_rr(cg, R8, RAX);
         emit_load_slot(&g, d - 2u, RCX);
-        for (uint32_t k = 0; k < t->n_fields; k++) {
+        for (uint64_t k = 0; k < words; k++) {
           x_mov_rm(cg, RAX, RCX, (int32_t)(8u * (size_t)k));
           x_mov_mr(cg, R8, (int32_t)(8u * (size_t)k), RAX);
         }
         emit_load_slot(&g, d - 1u, RDX);
-        x_mov_mr(cg, R8, (int32_t)(8u * (size_t)in->a), RDX);
+        x_store_cell(cg, lang_ir_native_field(mod, in->type, in->a), R8, RDX);
         emit_store_slot(&g, d - 2u, R8);
         break;
       }
@@ -6616,7 +6692,8 @@ static void emit_function_stack(Cg *cg, const LangIrModule *mod, size_t fi,
       case LIR_LFIELD_ADDR:
         emit_load_slot(&g, d - 1u, RAX);
         x_mov_rm(cg, RAX, RAX, 0);
-        x_lea(cg, RAX, RAX, (int32_t)(8u * (size_t)in->a));
+        x_lea(cg, RAX, RAX,
+              (int32_t)lang_ir_native_field(mod, in->type, in->a).offset);
         emit_store_slot(&g, d - 1u, RAX);
         break;
       case LIR_LARRAY_ADDR: {
@@ -8833,13 +8910,14 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
       break;
     case LIR_ARRAY_NEW: {
       uint32_t count = in->a;
-      uint64_t bytes = 8u * (uint64_t)(count == 0u ? 1u : count);
-      x_mov_imm64(cg, RDI, bytes);
+      LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
+      uint64_t words = lang_ir_native_array_words(mod, in->type, count);
+      x_mov_imm64(cg, RDI, 8u * (words == 0u ? 1u : words));
       x_emit_alloc_call(cg);
       x_mov_rr(cg, R8, RAX);
       for (uint32_t k = 0u; k < count; k++) {
         ssa_load_vreg(p, cg, in->uses[k], RAX);
-        x_mov_mr(cg, R8, (int32_t)(8u * (size_t)k), RAX);
+        x_store_cell(cg, array_slot_at(elem, k), R8, RAX);
       }
       ssa_store_vreg(p, cg, in->dest, R8);
       break;
@@ -8847,6 +8925,7 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
     case LIR_ARRAY_GET: {
       const LangIrType *t = &mod->types[in->type];
       uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+      LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
       ssa_load_vreg(p, cg, u0, RCX);
       ssa_load_vreg(p, cg, u1, RAX);
       if (ssa_index_in_bounds(&p->sf, u1, len)) {
@@ -8854,9 +8933,11 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
       } else {
         emit_bounds_check_imm(cg, len);
       }
-      x_shift_imm(cg, SH_SHL, 1, RAX, 3u);
+      if (elem.shift > 0u) {
+        x_shift_imm(cg, SH_SHL, 1, RAX, elem.shift);
+      }
       x_alu_rr(cg, ALU_ADD, 1, RAX, RCX);
-      x_mov_rm(cg, RAX, RAX, 0);
+      x_load_cell(cg, elem, RAX, RAX);
       ssa_store_vreg(p, cg, in->dest, RAX);
       break;
     }
@@ -8869,55 +8950,56 @@ static void ssa_emit_value_instr(Cg *cg, const LangIrModule *mod,
       } else {
         emit_bounds_check_imm(cg, len);
       }
-      uint64_t bytes = 8u * (len == 0u ? 1u : len);
-      x_mov_imm64(cg, RDI, bytes);
+      LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
+      uint64_t words = lang_ir_native_array_words(mod, in->type, len);
+      x_mov_imm64(cg, RDI, 8u * (words == 0u ? 1u : words));
       x_emit_alloc_call(cg);
       x_mov_rr(cg, R8, RAX);
       ssa_load_vreg(p, cg, u0, RCX);
-      for (uint64_t k = 0u; k < len; k++) {
+      for (uint64_t k = 0u; k < words; k++) {
         x_mov_rm(cg, RAX, RCX, (int32_t)(8u * (size_t)k));
         x_mov_mr(cg, R8, (int32_t)(8u * (size_t)k), RAX);
       }
       ssa_load_vreg(p, cg, u1, RAX);
-      x_shift_imm(cg, SH_SHL, 1, RAX, 3u);
+      if (elem.shift > 0u) {
+        x_shift_imm(cg, SH_SHL, 1, RAX, elem.shift);
+      }
       x_alu_rr(cg, ALU_ADD, 1, RAX, R8);
       ssa_load_vreg(p, cg, u2, RDX);
-      x_mov_mr(cg, RAX, 0, RDX);
+      x_store_cell(cg, elem, RAX, RDX);
       ssa_store_vreg(p, cg, in->dest, R8);
       break;
     }
     case LIR_STRUCT_NEW: {
       uint32_t count = in->a;
-      uint64_t bytes = 8u * (uint64_t)(count == 0u ? 1u : count);
-      x_mov_imm64(cg, RDI, bytes);
+      uint64_t words = lang_ir_native_struct_words(mod, in->type);
+      x_mov_imm64(cg, RDI, 8u * (words == 0u ? 1u : words));
       x_emit_alloc_call(cg);
       x_mov_rr(cg, R8, RAX);
       for (uint32_t k = 0u; k < count; k++) {
         ssa_load_vreg(p, cg, in->uses[k], RAX);
-        x_mov_mr(cg, R8, (int32_t)(8u * (size_t)k), RAX);
+        x_store_cell(cg, lang_ir_native_field(mod, in->type, k), R8, RAX);
       }
       ssa_store_vreg(p, cg, in->dest, R8);
       break;
     }
     case LIR_STRUCT_GET:
       ssa_load_vreg(p, cg, u0, RAX);
-      x_mov_rm(cg, RAX, RAX, (int32_t)(8u * (size_t)in->a));
+      x_load_cell(cg, lang_ir_native_field(mod, in->type, in->a), RAX, RAX);
       ssa_store_vreg(p, cg, in->dest, RAX);
       break;
     case LIR_STRUCT_SET: {
-      const LangIrType *t = &mod->types[in->type];
-      uint64_t bytes =
-          8u * (uint64_t)(t->n_fields == 0u ? 1u : t->n_fields);
-      x_mov_imm64(cg, RDI, bytes);
+      uint64_t words = lang_ir_native_struct_words(mod, in->type);
+      x_mov_imm64(cg, RDI, 8u * (words == 0u ? 1u : words));
       x_emit_alloc_call(cg);
       x_mov_rr(cg, R8, RAX);
       ssa_load_vreg(p, cg, u0, RCX);
-      for (uint32_t k = 0u; k < t->n_fields; k++) {
+      for (uint64_t k = 0u; k < words; k++) {
         x_mov_rm(cg, RAX, RCX, (int32_t)(8u * (size_t)k));
         x_mov_mr(cg, R8, (int32_t)(8u * (size_t)k), RAX);
       }
       ssa_load_vreg(p, cg, u1, RDX);
-      x_mov_mr(cg, R8, (int32_t)(8u * (size_t)in->a), RDX);
+      x_store_cell(cg, lang_ir_native_field(mod, in->type, in->a), R8, RDX);
       ssa_store_vreg(p, cg, in->dest, R8);
       break;
     }

@@ -24,16 +24,20 @@
  * Because all backends (VM reference semantics, direct x86-64, direct AArch64,
  * fast, and LLVM) consume aggregate fields through these IR operations and
  * the type table's field indexes, the remapping is end-to-end and preserves
- * language semantics. Native slot backends keep their 8-byte slot model; the
- * LLVM aggregate layout benefits from reduced padding.
+ * language semantics. The LLVM aggregate layout benefits from reduced padding,
+ * and the native backends pack heap cells to real byte widths: bool takes 1
+ * byte, i32/u32 take 4, and everything else (including pointers to strings and
+ * nested aggregates) takes 8. Slots that can be reached through a raw address
+ * or by external code stay 8 bytes wide, because view and pointer accesses are
+ * always 64-bit.
  *
  * Compact mode also selects niche/tag-packed enum scalar encodings
  * (`LangIrEnumPacking` on LangIrType): bool-payload/tag-only enums use
  * `(tag << 1) | payload_bit`, single bool/i32/u32 payload enums use
  * `(tag << 32) | payload`; all other enums fall back to the heap layout.
  * Backends decode these scalars without heap allocation while the VM keeps
- * source semantics. SoA transforms, inline small strings, and true compact
- * native slot packing remain future slices of issue #63. */
+ * source semantics. SoA transforms, inline small strings, and packed cells for
+ * heap enums remain future slices of issue #63. */
 
 typedef enum LangIrLayoutMode {
   LANG_IR_LAYOUT_DECL = 0,
@@ -53,14 +57,18 @@ typedef struct LangIrLayoutStats {
   size_t enum_bool_niche_packed;
   size_t enum_word32_packed;
   size_t enum_fields_packed;
-  /* Compact byte-offset metadata (IR-visible; byte-slot backends keep their
-   * 8-byte ABI unless they consume the metadata). */
+  /* Inline (LLVM model) byte-offset metadata. */
   size_t struct_types_measured;
   size_t struct_compact_bytes;
   size_t struct_slot_bytes;
   size_t array_types_measured;
   size_t soa_candidate_arrays;
   size_t soa_loop_sites;
+  /* Native heap-cell packing (direct/fast backends). */
+  size_t native_struct_bytes;    /* sum of packed struct cell sizes */
+  size_t native_fields_narrowed; /* struct fields stored in 1 or 4 bytes */
+  size_t native_arrays_narrowed; /* array types with 1 or 4 byte elements */
+  size_t native_slots_pinned;    /* narrow slots kept at 8 bytes (aliased) */
 } LangIrLayoutStats;
 
 /* Parse "decl" / "declaration" / "compact" (case-sensitive). Returns 0 and

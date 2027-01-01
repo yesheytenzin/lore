@@ -161,13 +161,21 @@ or the field is out of range.
   fixture includes struct/enum field reordering and packed bool/i32 payload
   enums).
 
+Under `--layout=compact`, the direct x86-64 backend now consumes packed
+native heap cells: struct fields and array elements of `bool`/`i32`/`u32`
+are stored in 1/4-byte cells (signed narrow loads sign-extend; aliased or
+extern-exchanged aggregates stay pinned to 8-byte slots), struct cells are
+word-rounded and copied by word, and DWARF member offsets use the packed
+offsets. New receipts in `LangIrLayoutStats`: `native_struct_bytes`,
+`native_fields_narrowed`, `native_arrays_narrowed`, `native_slots_pinned`.
+`lang_ir_native_field/elem/struct_words/array_words` expose this cell model;
+default declaration mode always returns 8-byte slots.
+
 ## Remaining for issue #63
 
 SoA splitting for hot array-of-struct loops, inline small-string
-representation in runtime/IR, true compact slot/byte-offset packing for
-native structs/arrays (backends still use 8-byte-per-field/value slots),
-end-to-end compact native slot/byte-offset consumption in the 8-byte-slot
-backends (`lang_ir_layout_field_span` and `lang_ir_layout_field_offset` expose
-the metadata, but native emitters still allocate 8-byte slots), `i64`/pointer-
-niche payload enums, and ABI/debug metadata tests for those additional
+representation in runtime/IR, native compact-cell consumption in the ARM64,
+fast x86-64 and fast ARM64 emitters (direct x86-64 consumes packed cells;
+the other native emitters still allocate 8-byte slots per field/value), `i64`/
+pointer-niche payload enums, and ABI/debug metadata tests for those additional
 representations.

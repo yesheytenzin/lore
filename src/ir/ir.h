@@ -84,6 +84,16 @@ typedef enum LangIrEnumPacking {
   LANG_IR_ENUM_PACK_FIELDS = 3
 } LangIrEnumPacking;
 
+/* One scalar cell slot of a native heap aggregate: byte offset from the cell
+ * start, access width in bytes (1, 4 or 8), log2(width), and whether a narrow
+ * load must sign-extend to recover the canonical 64-bit operand value. */
+typedef struct LangIrNativeSlot {
+  uint64_t offset;
+  uint8_t width;
+  uint8_t shift;
+  uint8_t is_signed;
+} LangIrNativeSlot;
+
 typedef struct LangIrType {
   LangIrTypeKind kind;
   uint32_t elem;   /* LIR_T_ARRAY */
@@ -103,6 +113,14 @@ typedef struct LangIrType {
   uint64_t layout_align;
   uint64_t layout_stride; /* LIR_T_ARRAY element stride in bytes */
   uint64_t *field_offsets; /* LIR_T_STRUCT: n_fields byte offsets */
+  /* Native heap-cell layout used by the direct/fast emitters, where nested
+   * aggregates and strings are 8-byte pointers (unlike layout_* above, which
+   * models inline LLVM aggregates). native_valid == 0 selects the default
+   * 8-byte-slot cells; read it only through the lang_ir_native_* helpers. */
+  uint8_t native_valid;
+  uint8_t native_elem_width;       /* LIR_T_ARRAY: 1, 4 or 8 */
+  uint64_t native_words;           /* LIR_T_STRUCT: cell size / 8 */
+  LangIrNativeSlot *native_fields; /* LIR_T_STRUCT: n_fields slots */
 } LangIrType;
 
 typedef enum LangIrBuiltin {
@@ -327,6 +345,15 @@ int lang_ir_layout_field_span(const LangIrModule *mod, uint32_t struct_type,
 int lang_ir_layout_type_meta(const LangIrModule *mod, uint32_t type,
                              uint64_t *out_size, uint64_t *out_align,
                              uint64_t *out_stride);
+/* Native heap-cell layout queries. Without compact metadata every slot is 8
+ * bytes wide, which reproduces the declaration ABI exactly. Cells are always
+ * a whole number of 8-byte words, so they can be copied word by word. */
+LangIrNativeSlot lang_ir_native_field(const LangIrModule *mod, uint32_t type,
+                                      uint32_t field);
+LangIrNativeSlot lang_ir_native_elem(const LangIrModule *mod, uint32_t type);
+uint64_t lang_ir_native_struct_words(const LangIrModule *mod, uint32_t type);
+uint64_t lang_ir_native_array_words(const LangIrModule *mod, uint32_t type,
+                                    uint64_t count);
 int lang_ir_type_is_integer(const LangIrModule *mod, uint32_t type);
 int lang_ir_type_is_signed(const LangIrModule *mod, uint32_t type);
 int lang_ir_type_is_float(const LangIrModule *mod, uint32_t type);

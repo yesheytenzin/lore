@@ -556,6 +556,253 @@ static int plan_type_metadata(LangIrModule *mod, LangIrLayoutStats *st) {
   return 0;
 }
 
+/* Natural width of a value inside a native heap cell. */
+static uint8_t native_width(uint32_t type) {
+  if (type == (uint32_t)LIR_T_BOOL) {
+    return 1u;
+  }
+  if (type == (uint32_t)LIR_T_I32 || type == (uint32_t)LIR_T_U32) {
+    return 4u;
+  }
+  return 8u;
+}
+
+static void native_mark(const LangIrModule *mod, uint8_t *mark,
+                        uint32_t type) {
+  if (type < mod->n_types) {
+    mark[type] = 1u;
+  }
+}
+
+/* Extend `mark` to every type reachable from an already marked type. */
+static void native_mark_reachable(const LangIrModule *mod, uint8_t *mark) {
+  int grew = 1;
+  while (grew) {
+    grew = 0;
+    for (size_t ti = mod->n_types; ti > 0u; ti--) {
+      const LangIrType *t = &mod->types[ti - 1u];
+      /* 1 = marked, 2 = marked and children visited. */
+      if (mark[ti - 1u] != 1u) {
+        continue;
+      }
+      mark[ti - 1u] = 2u;
+      grew = 1;
+      if (t->kind == LIR_T_ARRAY) {
+        if (t->elem < mod->n_types && mark[t->elem] == 0u) {
+          mark[t->elem] = 1u;
+        }
+      } else if (t->kind == LIR_T_STRUCT && t->fields != NULL) {
+        for (uint32_t f = 0; f < t->n_fields; f++) {
+          uint32_t ft = t->fields[f].type;
+          if (ft < mod->n_types && mark[ft] == 0u) {
+            mark[ft] = 1u;
+          }
+        }
+      } else if (t->kind == LIR_T_ENUM && t->variants != NULL) {
+        for (uint32_t v = 0; v < t->n_variants; v++) {
+          const LangIrVariant *var = &t->variants[v];
+          for (uint32_t p = 0; p < var->n_payload; p++) {
+            uint32_t pt = var->payload_types[p];
+            if (pt < mod->n_types && mark[pt] == 0u) {
+              mark[pt] = 1u;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+static void native_mark_signature(const LangIrModule *mod, uint8_t *mark,
+                                  const LangIrFunction *fn) {
+  native_mark(mod, mark, fn->ret_type);
+  for (size_t p = 0; p < fn->n_params; p++) {
+    native_mark(mod, mark, fn->param_types[p]);
+  }
+}
+
+static int native_is_word(uint32_t type) {
+  return type == (uint32_t)LIR_T_I64 || type == (uint32_t)LIR_T_U64;
+}
+
+/* Mark types whose cells external code may read or write: everything in an
+ * extern signature or in the signature of a function whose address is taken.
+ * View and Box handles are plain 64-bit integers in the IR, so once any called
+ * extern exchanges such an integer, every viewed or boxed type is assumed to
+ * escape as well. */
+static void native_mark_external(const LangIrModule *mod, uint8_t *mark) {
+  int handles_escape = 0;
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    const LangIrFunction *fn = &mod->funcs[fi];
+    if (fn->is_extern) {
+      native_mark_signature(mod, mark, fn);
+    }
+    for (size_t i = 0; i < fn->n_instrs; i++) {
+      const LangIrInstr *in = &fn->instrs[i];
+      if ((in->op != LIR_CALL && in->op != LIR_FN_ADDR) ||
+          in->a >= mod->n_funcs) {
+        continue;
+      }
+      const LangIrFunction *callee = &mod->funcs[in->a];
+      if (in->op == LIR_FN_ADDR) {
+        native_mark_signature(mod, mark, callee);
+      } else if (callee->is_extern) {
+        handles_escape |= native_is_word(callee->ret_type);
+        for (size_t p = 0; p < callee->n_params; p++) {
+          handles_escape |= native_is_word(callee->param_types[p]);
+        }
+      }
+    }
+  }
+  if (handles_escape) {
+    for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+      const LangIrFunction *fn = &mod->funcs[fi];
+      for (size_t i = 0; i < fn->n_instrs; i++) {
+        const LangIrInstr *in = &fn->instrs[i];
+        if (in->op == LIR_VIEW_NEW || in->op == LIR_BOX_NEW) {
+          native_mark(mod, mark, in->type);
+        }
+      }
+    }
+  }
+  native_mark_reachable(mod, mark);
+}
+
+/* Widen slots whose address is taken inside the module. PTR_*, VIEW_* and
+ * local/global storage always access 64 bits, so an aliased slot must too. */
+static void native_pin_addressed(LangIrModule *mod) {
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    const LangIrFunction *fn = &mod->funcs[fi];
+    for (size_t i = 0; i < fn->n_instrs; i++) {
+      const LangIrInstr *in = &fn->instrs[i];
+      if (in->type >= mod->n_types) {
+        continue;
+      }
+      LangIrType *t = &mod->types[in->type];
+      switch (in->op) {
+        case LIR_LFIELD_ADDR:
+          if (t->kind == LIR_T_STRUCT && t->native_fields != NULL &&
+              in->a < t->n_fields) {
+            t->native_fields[in->a].width = 8u;
+          }
+          break;
+        case LIR_LARRAY_ADDR:
+        case LIR_VIEW_NEW:
+          if (t->kind == LIR_T_ARRAY) {
+            t->native_elem_width = 8u;
+          }
+          break;
+        case LIR_VIEW_INDEX_ADDR:
+        case LIR_VIEW_INDEX_GET:
+        case LIR_VIEW_INDEX_SET:
+          /* Slice accesses only carry the element type. */
+          for (size_t ti = 0; ti < mod->n_types; ti++) {
+            if (mod->types[ti].kind == LIR_T_ARRAY &&
+                mod->types[ti].elem == in->type) {
+              mod->types[ti].native_elem_width = 8u;
+            }
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }
+}
+
+/* Assign struct offsets by descending slot width. Widths are powers of two,
+ * so every slot is naturally aligned and no interior padding is needed. */
+static void native_assign_offsets(LangIrType *t) {
+  static const uint8_t k_widths[3] = {8u, 4u, 1u};
+  static const uint8_t k_shifts[3] = {3u, 2u, 0u};
+  uint64_t off = 0u;
+  for (size_t w = 0; w < 3u; w++) {
+    for (uint32_t f = 0; f < t->n_fields; f++) {
+      LangIrNativeSlot *slot = &t->native_fields[f];
+      if (slot->width != k_widths[w]) {
+        continue;
+      }
+      slot->offset = off;
+      slot->shift = k_shifts[w];
+      slot->is_signed = slot->width == 4u &&
+                                t->fields[f].type == (uint32_t)LIR_T_I32
+                            ? 1u
+                            : 0u;
+      off += (uint64_t)slot->width;
+    }
+  }
+  t->native_words = layout_align_up(off, 8u) / 8u;
+}
+
+/* Plan native heap cells. native_valid is set only after every type has been
+ * planned, so a failure leaves all types on the 8-byte-slot layout. */
+static int plan_native_cells(LangIrModule *mod, LangIrLayoutStats *st) {
+  size_t n_types = mod->n_types;
+  for (size_t ti = 0; ti < n_types; ti++) {
+    LangIrType *t = &mod->types[ti];
+    t->native_valid = 0u;
+    t->native_elem_width = 0u;
+    t->native_words = 0u;
+    free(t->native_fields);
+    t->native_fields = NULL;
+  }
+  uint8_t *external = (uint8_t *)calloc(n_types == 0u ? 1u : n_types, 1u);
+  if (external == NULL) {
+    return 1;
+  }
+  native_mark_external(mod, external);
+  for (size_t ti = 0; ti < n_types; ti++) {
+    LangIrType *t = &mod->types[ti];
+    if (t->kind == LIR_T_ARRAY) {
+      t->native_elem_width =
+          external[ti] != 0u ? (uint8_t)8u : native_width(t->elem);
+    } else if (t->kind == LIR_T_STRUCT && t->n_fields > 0u) {
+      t->native_fields = (LangIrNativeSlot *)calloc((size_t)t->n_fields,
+                                                    sizeof(LangIrNativeSlot));
+      if (t->native_fields == NULL) {
+        free(external);
+        return 1;
+      }
+      for (uint32_t f = 0; f < t->n_fields; f++) {
+        t->native_fields[f].width = external[ti] != 0u
+                                        ? (uint8_t)8u
+                                        : native_width(t->fields[f].type);
+      }
+    }
+  }
+  free(external);
+  native_pin_addressed(mod);
+  for (size_t ti = 0; ti < n_types; ti++) {
+    LangIrType *t = &mod->types[ti];
+    if (t->kind == LIR_T_STRUCT) {
+      if (t->n_fields > 0u) {
+        native_assign_offsets(t);
+      }
+      t->native_valid = 1u;
+      if (st != NULL) {
+        st->native_struct_bytes += (size_t)(8u * t->native_words);
+        for (uint32_t f = 0; f < t->n_fields; f++) {
+          if (t->native_fields[f].width != 8u) {
+            st->native_fields_narrowed++;
+          } else if (native_width(t->fields[f].type) != 8u) {
+            st->native_slots_pinned++;
+          }
+        }
+      }
+    } else if (t->kind == LIR_T_ARRAY) {
+      t->native_valid = 1u;
+      if (st != NULL) {
+        if (t->native_elem_width != 8u) {
+          st->native_arrays_narrowed++;
+        } else if (native_width(t->elem) != 8u) {
+          st->native_slots_pinned++;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
 static int scalar_field_kind(const LangIrModule *mod, uint32_t type) {
   if (type == LIR_T_BOOL || type == LIR_T_I32 || type == LIR_T_U32 ||
       type == LIR_T_I64 || type == LIR_T_U64 || type == LIR_T_F64) {
@@ -843,7 +1090,8 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
     }
   }
   if (!failed) {
-    if (plan_type_metadata(mod, stats) != 0) {
+    if (plan_type_metadata(mod, stats) != 0 ||
+        plan_native_cells(mod, stats) != 0) {
       (void)lang_ir_issue_add(issues, "E0000", "?", SIZE_MAX,
                               "out of memory planning layout metadata");
       failed = 1;

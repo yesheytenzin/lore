@@ -308,6 +308,52 @@ int lang_ir_layout_type_meta(const LangIrModule *mod, uint32_t type,
   return 0;
 }
 
+LangIrNativeSlot lang_ir_native_field(const LangIrModule *mod, uint32_t type,
+                                      uint32_t field) {
+  LangIrNativeSlot slot = {8u * (uint64_t)field, 8u, 3u, 0u};
+  if (mod != NULL && type < mod->n_types) {
+    const LangIrType *t = &mod->types[type];
+    if (t->kind == LIR_T_STRUCT && t->native_valid != 0u &&
+        t->native_fields != NULL && field < t->n_fields) {
+      slot = t->native_fields[field];
+    }
+  }
+  return slot;
+}
+
+LangIrNativeSlot lang_ir_native_elem(const LangIrModule *mod, uint32_t type) {
+  LangIrNativeSlot slot = {0u, 8u, 3u, 0u};
+  if (mod != NULL && type < mod->n_types) {
+    const LangIrType *t = &mod->types[type];
+    if (t->kind == LIR_T_ARRAY && t->native_valid != 0u) {
+      if (t->native_elem_width == 4u) {
+        slot.width = 4u;
+        slot.shift = 2u;
+        slot.is_signed = t->elem == (uint32_t)LIR_T_I32 ? 1u : 0u;
+      } else if (t->native_elem_width == 1u) {
+        slot.width = 1u;
+        slot.shift = 0u;
+      }
+    }
+  }
+  return slot;
+}
+
+uint64_t lang_ir_native_struct_words(const LangIrModule *mod, uint32_t type) {
+  if (mod == NULL || type >= mod->n_types ||
+      mod->types[type].kind != LIR_T_STRUCT) {
+    return 0u;
+  }
+  const LangIrType *t = &mod->types[type];
+  return t->native_valid != 0u ? t->native_words : (uint64_t)t->n_fields;
+}
+
+uint64_t lang_ir_native_array_words(const LangIrModule *mod, uint32_t type,
+                                    uint64_t count) {
+  uint64_t per_word = 8u / (uint64_t)lang_ir_native_elem(mod, type).width;
+  return count / per_word + (count % per_word != 0u ? 1u : 0u);
+}
+
 int lang_ir_type_is_integer(const LangIrModule *mod, uint32_t type) {
   if (mod == NULL || type >= mod->n_types) {
     return 0;
@@ -1548,6 +1594,7 @@ void lang_ir_module_free(LangIrModule *mod) {
     }
     free(t->fields);
     free(t->field_offsets);
+    free(t->native_fields);
     for (uint32_t v = 0; v < t->n_variants; v++) {
       free(t->variants[v].name);
       free(t->variants[v].payload_types);

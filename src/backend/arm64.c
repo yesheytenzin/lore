@@ -1557,6 +1557,72 @@ int a64_str_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes)
     return emit_ldst_imm(code, 0, rt, rn, offset_bytes);
 }
 
+/* Narrow load/store with an unsigned offset scaled by `size` (1 or 4). */
+static int emit_ldst_narrow(A64Code *code, const char *mn, uint32_t base,
+                            uint32_t size, int x_dest, A64Reg rt, A64Reg rn,
+                            uint32_t offset_bytes)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    if ((offset_bytes % size) != 0u || offset_bytes / size > 4095u) {
+        return A64_ERR_RANGE;
+    }
+    unsigned t, n;
+    int rc = enc_x(rt, &t);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_sp(rn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    char reg[8];
+    if (t == 31u) {
+        (void)snprintf(reg, sizeof(reg), "%s", x_dest ? "xzr" : "wzr");
+    } else {
+        (void)snprintf(reg, sizeof(reg), "%c%u", x_dest ? 'x' : 'w',
+                       t & 31u);
+    }
+    uint32_t word = base | ((offset_bytes / size) << 10) | (n << 5) | t;
+    if (offset_bytes == 0u) {
+        return emit_insn(code, word, "%s %s, [%s]", mn, reg,
+                         a64_reg_name(rn));
+    }
+    return emit_insn(code, word, "%s %s, [%s, #%u]", mn, reg,
+                     a64_reg_name(rn), offset_bytes);
+}
+
+int a64_ldrsw_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes)
+{
+    return emit_ldst_narrow(code, "ldrsw", UINT32_C(0xB9800000), 4u, 1, rt,
+                            rn, offset_bytes);
+}
+
+int a64_ldr_w_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes)
+{
+    return emit_ldst_narrow(code, "ldr", UINT32_C(0xB9400000), 4u, 0, rt, rn,
+                            offset_bytes);
+}
+
+int a64_str_w_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes)
+{
+    return emit_ldst_narrow(code, "str", UINT32_C(0xB9000000), 4u, 0, rt, rn,
+                            offset_bytes);
+}
+
+int a64_ldrb_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes)
+{
+    return emit_ldst_narrow(code, "ldrb", UINT32_C(0x39400000), 1u, 0, rt, rn,
+                            offset_bytes);
+}
+
+int a64_strb_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes)
+{
+    return emit_ldst_narrow(code, "strb", UINT32_C(0x39000000), 1u, 0, rt, rn,
+                            offset_bytes);
+}
+
 static int emit_ldst_unscaled(A64Code *code, int is_load, const char *mn,
                               uint32_t base, A64Reg rt, A64Reg rn,
                               int32_t offset_bytes)

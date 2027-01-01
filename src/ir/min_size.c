@@ -78,6 +78,11 @@ static void free_type_contents(LangIrType *t) {
   }
   free(t->fields);
   t->fields = NULL;
+  free(t->field_offsets);
+  t->field_offsets = NULL;
+  free(t->native_fields);
+  t->native_fields = NULL;
+  t->native_valid = 0u;
   t->n_fields = 0u;
   for (uint32_t v = 0; v < t->n_variants; v++) {
     free(t->variants[v].name);

@@ -225,6 +225,16 @@ static int check_encodings(void)
     expect_word("ldr imm", c, idx++, 0xF9400420u);
     TRY(a64_str_imm(c, A64_X0, A64_X1, 8u));
     expect_word("str imm", c, idx++, 0xF9000420u);
+    TRY(a64_ldrsw_imm(c, A64_X0, A64_X1, 4u));
+    expect_word("ldrsw imm", c, idx++, 0xB9800420u);
+    TRY(a64_ldr_w_imm(c, A64_X0, A64_X1, 4u));
+    expect_word("ldr w imm", c, idx++, 0xB9400420u);
+    TRY(a64_str_w_imm(c, A64_X0, A64_X1, 4u));
+    expect_word("str w imm", c, idx++, 0xB9000420u);
+    TRY(a64_ldrb_imm(c, A64_X0, A64_X1, 1u));
+    expect_word("ldrb imm", c, idx++, 0x39400420u);
+    TRY(a64_strb_imm(c, A64_X0, A64_X1, 1u));
+    expect_word("strb imm", c, idx++, 0x39000420u);
     TRY(a64_ldur(c, A64_X0, A64_X1, -8));
     expect_word("ldur", c, idx++, 0xF85F8020u);
     TRY(a64_stur(c, A64_X0, A64_X1, -8));
@@ -324,6 +334,12 @@ static int check_encodings(void)
     expect_rc("add imm lsl 8", a64_add_imm(c, A64_X0, A64_X1, 1u, 8u),
               A64_ERR_RANGE);
     expect_rc("ldr unaligned", a64_ldr_imm(c, A64_X0, A64_X1, 4u),
+              A64_ERR_RANGE);
+    expect_rc("ldrsw unaligned", a64_ldrsw_imm(c, A64_X0, A64_X1, 2u),
+              A64_ERR_RANGE);
+    expect_rc("str w range", a64_str_w_imm(c, A64_X0, A64_X1, 16384u),
+              A64_ERR_RANGE);
+    expect_rc("strb range", a64_strb_imm(c, A64_X0, A64_X1, 4096u),
               A64_ERR_RANGE);
     expect_rc("stur range", a64_stur(c, A64_X0, A64_X1, 256), A64_ERR_RANGE);
     expect_rc("stp unaligned", a64_stp(c, A64_X0, A64_X1, A64_SP, 4),
