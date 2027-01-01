@@ -10,10 +10,11 @@ validation, futex wait/wake, concurrent thread/mutex/channel/task behavior,
 nonblocking and typed channels, RwLock/condvar/once primitives, handle-table
 race stress, thread stack guard-page layout/unmapping, ABI v4 compatibility monotonic
 timing/sleep, timed *_timeout waits, cancellation waking blocked waits,
-extended 65536-slot handle-table capacity, and ABI v5 bounded M:N task
+extended 65536-slot handle-table capacity, ABI v5 bounded M:N task
 scheduling with per-worker FIFO local queues and work stealing, pooled task
 stacks/TCBs, delayed tasks, timer handles, scheduler stats/ABI layout,
-graceful shutdown, restart, and repeated stress cycles.
+graceful shutdown, restart, repeated stress cycles, allocator reclamation,
+and x86-64 wait-for-graph condvar/channel cycle diagnostics.
 
 Usage:
     python3 tests/runtime/test_librt.py
@@ -38,6 +39,7 @@ STRESS = ROOT / "tests" / "runtime" / "stress_x64.S"
 V4TEST = ROOT / "tests" / "runtime" / "v4_x64.S"
 V5TEST = ROOT / "tests" / "runtime" / "v5_x64.S"
 GCTEST = ROOT / "tests" / "runtime" / "gc_x64.S"
+WFGTEST = ROOT / "tests" / "runtime" / "wfg_x64.S"
 
 ET_EXEC = 2
 EM_X86_64 = 62
@@ -166,15 +168,17 @@ def main():
         v4_obj = tmp / "v4.o"
         v5_obj = tmp / "v5.o"
         gc_obj = tmp / "gc.o"
+        wfg_obj = tmp / "wfg.o"
         exe = tmp / "selftest"
         stress_exe = tmp / "stress"
         v4_exe = tmp / "v4"
         v5_exe = tmp / "v5"
         gc_exe = tmp / "gc"
+        wfg_exe = tmp / "wfg"
 
         for src, obj in ((ASM_SRC, rt_obj), (SELFTEST, test_obj),
                          (STRESS, stress_obj), (V4TEST, v4_obj),
-                         (V5TEST, v5_obj), (GCTEST, gc_obj)):
+                         (V5TEST, v5_obj), (GCTEST, gc_obj), (WFGTEST, wfg_obj)):
             res = subprocess.run(
                 [as_bin, "--64", "--fatal-warnings", "-o", str(obj), str(src)],
                 capture_output=True, text=True)
@@ -185,7 +189,8 @@ def main():
                                     (stress_obj, stress_exe, "stress"),
                                     (v4_obj, v4_exe, "v4"),
                                     (v5_obj, v5_exe, "v5"),
-                                    (gc_obj, gc_exe, "gc")):
+                                    (gc_obj, gc_exe, "gc"),
+                                    (wfg_obj, wfg_exe, "wfg")):
             res = subprocess.run(
                 [ld_bin, "--build-id=none", "-z", "noexecstack",
                  "-o", str(out_exe), str(obj), str(rt_obj)],
@@ -440,8 +445,26 @@ def main():
             if res.stderr:
                 fail(f"gc mode {mode!r}: unexpected stderr={res.stderr!r}")
 
+        wfg_cases = [
+            ("c", b"wfg-cond-ok\n"),
+            ("h", b"wfg-send-ok\n"),
+            ("r", b"wfg-recv-ok\n"),
+            ("t", b"wfg-timed-ok\n"),
+        ]
+        for mode, want_out in wfg_cases:
+            res = subprocess.run([str(wfg_exe), mode], capture_output=True,
+                                 timeout=30)
+            if res.returncode != 0:
+                fail(f"wfg mode {mode!r}: exit {res.returncode}\n"
+                     f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+            if res.stdout != want_out:
+                fail(f"wfg mode {mode!r}: stdout={res.stdout!r}, "
+                     f"want {want_out!r}")
+            if res.stderr:
+                fail(f"wfg mode {mode!r}: unexpected stderr={res.stderr!r}")
+
         total_modes = (len(cases) + 2 + len(v4_cases) + len(v5_cases) +
-                       len(gc_cases))
+                       len(gc_cases) + len(wfg_cases))
 
         print(f"test_librt: OK — {total_modes} modes, ABI v{hdr_version}, "
               f"{len(exported)} exported symbols")

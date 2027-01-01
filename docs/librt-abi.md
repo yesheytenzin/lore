@@ -12,7 +12,8 @@ ABI v6 is a backward-compatible extension of v5: all 143 v5 symbols keep
 their signatures and behavior, and two reclamation entry points are added:
 `lang_rt_str_free` (validated explicit free of heap-owned string buffers
 such as `lang_rt_str_concat` results) and `lang_rt_heap_stats` (fixed
-80-byte allocator/reclamation snapshot). The ABI surface is further extended
+80-byte allocator/reclamation snapshot). The allocator also keeps per-thread
+small-block magazines on x86-64. The ABI surface is further extended
 additively with 13 `os_*` runtime entry points backing `stdlib/os.lore`
 (described in the Exported symbols section), bringing the current v6 surface
 to 160 symbols. The allocator now keeps a chunk
@@ -338,9 +339,15 @@ plus `lang_rt_memcpy`, `lang_rt_memset`.
   are free (using the boundary tags and unlink from their size class), then
   inserts the merged block into the resulting class/overflow list. This
   allows repeated alloc/free churn to reuse adjacent space for larger
-  requests instead of growing the heap. There is still no per-thread
-  arena/cache; the single global heap spinlock is held for the whole
-  alloc/free/realloc bookkeeping step. The deterministic receipt benchmark
+  requests instead of growing the heap. On x86-64 each OS thread also keeps
+  a small per-thread exact-size magazine for blocks up to 512 bytes (32
+  size classes, capped at 16 cached blocks per class) in its TCB, so hot
+  small alloc/free pairs avoid the global heap spinlock; cache hits/misses
+  update shared `LangRtHeapStats` counters atomically and cached blocks use
+  a distinct cached flag so double-free stays safe and `str_free` rejects
+  them; exiting threads flush magazines under the heap lock. Large/overflow
+  blocks, `realloc`, `str_free` reclamation and AArch64 still take the global
+  lock. The deterministic receipt benchmark
   (`tests/runtime/bench_librt.c`) includes an adjacent-block coalescing
   assertion in addition to the existing canary/realloc churn.
 - `alloc(0)` returns a unique non-NULL 16-byte block; allocation failure
@@ -630,8 +637,16 @@ Semantics:
   their `-ETIMEDOUT` contract and do not run cycle detection. On both x86-64
   and AArch64 the same graph covers untimed mutex, RwLock and `once_call`
   waits, plus untimed task/thread joins; a cancelled TCB breaks the chain so
-  cancellation is not reported as a deadlock. Condvar and channel waits
-  publish no edge (they have no owner).
+  cancellation is not reported as a deadlock. On x86-64 untimed condvar
+  waits (including `cond_wait_timeout` with `timeout_ns < 0`) additionally
+  publish an edge through the associated mutex owner, and untimed blocking
+  channel send/recv publish channel edges with the opposite-side parked
+  waiter; a lock waiter whose holder chain reaches such a channel waiter
+  reports `-EDEADLK` (speculative cycle detection). Finite timeouts publish
+  no edge, preserving `-ETIMEDOUT`; AArch64 still tracks only untimed
+  mutex/RwLock/once/join waits. `cond_wait` returning `-EDEADLK` without
+  blocking does not re-acquire the mutex (re-acquiring would close the same
+  cycle).
 - Unlocking a mutex not owned by the caller, or an unlocked mutex, is
   undefined behavior. Mutexes track an advisory owner tid and owner TCB;
   there is still no mutex poisoning, recursion detection, or strict fairness
@@ -707,6 +722,9 @@ Semantics:
   non-cancellable lock path before returning (so the caller still holds the
   mutex on return, unless that re-acquire fails with `-EINVAL`). The
   non-timed `cond_wait` is the infinite-timeout, cancellation-aware form.
+  On x86-64 untimed condvar waits join the wait-for graph through the
+  associated mutex object; finite `cond_wait_timeout` waits publish no graph
+  edge. `-EDEADLK` returns without re-acquiring the mutex.
 - `cond_signal` increments the sequence and wakes one waiter;
   `cond_broadcast` increments the sequence and wakes all waiters. Both
   return 0 or `-EINVAL` for invalid/stale/destroyed handles.
@@ -1121,7 +1139,9 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    ABI v6 reclamation/scheduler modes of the freestanding `gc_x64.S` binary
    (`A` allocator/coalescing/realloc/double-free/string-free/multi-chunk GC
    stress, `T` 4-thread allocator + str_free stress, `C` sleep-growth and
-   repeated cancellation-latency stress), 42 total modes:
+   repeated cancellation-latency stress), and four x86-64 wait-for-graph
+   modes of `wfg_x64.S` (`c` condvar+mutex cycle, `h`/`r` blocked channel
+   send/recv + mutex cycle, `t` timed wait non-participation), 49 total modes:
    - `m`: deterministic ABI v5 stats layout/offsets, init argument
      validation (`-1`/`65` -> `-EINVAL`, double init -> `-EBUSY`), two
      concurrent gate tasks proving both configured workers run, 100 tasks ×
@@ -1306,10 +1326,11 @@ supply the TSan runtime.
   cross-thread wait cycles (`-EDEADLK`) by walking a bounded wait-for graph;
   both architectures share the same untimed wait graph across mutexes,
   RwLocks, `once_call`, and task/thread joins, with cancelled TCBs breaking
-  the chain. RwLocks track writer/reader TCBs, poison on writer exit
-  (`-EOWNERDEAD`), and use a reader turnstile; mutexes still have no
-  poisoning, recursion detection, or fair handoff, and condvar/channel waits
-  publish no wait-graph edge. Condvar waits can wake spuriously
+  the chain; x86-64 additionally publishes condvar (through the associated
+  mutex) and untimed channel send/recv edges. RwLocks track writer/reader
+  TCBs, poison on writer exit (`-EOWNERDEAD`), and use a reader turnstile;
+  mutexes still have no poisoning, recursion detection, or fair handoff.
+  Condvar waits can wake spuriously
   (callers must loop on their predicate); timed waits exist but are built
   on relative monotonic deadlines and bounded futex slices rather than
   kernel hrtimers. `once_call` is not reentrant and concurrent destroy
@@ -1330,9 +1351,11 @@ supply the TSan runtime.
   typing integration remains). Untyped channels still validate recv size
   against the queued message size.
 - Allocator remains a bump + segregated-size-class/overflow free-list design
-  with boundary-tag adjacent-block coalescing and a global spinlock (no
-  per-thread arenas/caches or tracing GC, so single-spinlock contention and
-  some fragmentation remain possible); on both x86-64 and AArch64 freeing a
+  with boundary-tag adjacent-block coalescing and a global spinlock; x86-64
+  adds per-thread small-block magazines (<=512 bytes), while large blocks,
+  realloc, cross-thread frees and AArch64 still take the global lock (no
+  sharded arenas or tracing GC, so contention and some fragmentation remain
+  possible); on both x86-64 and AArch64 freeing a
   sufficiently large block returns its interior pages to the kernel with
   `madvise(MADV_DONTNEED)` while keeping the chunk reusable. It is not
   TSan-instrumented
@@ -1401,17 +1424,18 @@ supply the TSan runtime.
   no symbolization for external/system frames without metadata.
 - RwLock strict FIFO fairness (both runtimes have reader turnstiles and
   `-EOWNERDEAD` poisoning), mutex robustness/poisoning and fair handoff,
-  and condvar/channel wait-graph edges; sparse/dynamic handle tables if
-  workloads need more than 65536 live handles
+  and porting x86-64 condvar/channel wait-graph edges to AArch64; sparse/
+  dynamic handle tables if workloads need more than 65536 live handles
   per subsystem (the fixed 65536-slot tables are already extended from 4096
   compatibly in v5).
 - Language-level channel element typing integration (unbuffered rendezvous
   capacity-0 channels are implemented on both architectures).
 - Startup/entry glue (`_start` stack/args/env, global init/fini ordering,
   cleanup/flush, `main` call) and dynamic-profile (libc-linked) librt variant.
-- Allocator refinement: per-thread arenas/caches and lock sharding, idle
-  chunk trimming beyond the large-free `madvise` on both architectures,
-  debug poison/sentinel tracking, tracing/arena
+- Allocator refinement: AArch64 per-thread magazines/caches, sharded arenas
+  and lock sharding beyond x86-64 small-block magazines, idle chunk trimming
+  beyond the large-free `madvise` on both architectures, debug
+  poison/sentinel tracking, tracing/arena
   reclamation strategies with documented roots, and automatic compiler
   emission of `lang_rt_str_free`/`lang_rt_free` for temporary strings and
   boxes (the v6 API/hook and stress tests are in place, but codegen does
