@@ -557,6 +557,17 @@ def main():
         if res.stderr:
             fail(f"mode 'q': unexpected stderr={res.stderr!r}")
 
+        # Runtime hardening: wait graph (rwlock/mutex/once/join+cancel),
+        # rwlock poison/turnstile/owner tracking, large-free trimming.
+        res = run_mode("h", timeout=90)
+        if res.returncode != 0:
+            fail(f"mode 'h': exit {res.returncode}\n"
+                 f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+        if res.stdout != b"harden-ok\n":
+            fail(f"mode 'h': stdout={res.stdout!r}")
+        if res.stderr:
+            fail(f"mode 'h': unexpected stderr={res.stderr!r}")
+
         # ABI v6 heap reclamation / multithread / scheduler stress modes.
         stress_cases = [
             ("a", b"gc-ok\n"),
@@ -575,7 +586,7 @@ def main():
             if res.stderr:
                 fail(f"stress mode {mode!r}: unexpected stderr={res.stderr!r}")
 
-        total_modes = 2 + len(trap_cases) + 2 + len(stress_cases)
+        total_modes = 2 + len(trap_cases) + 3 + len(stress_cases)
         print(f"test_librt_arm64: OK — {total_modes} modes, ABI "
               f"v{hdr_version}, {len(exported)} exported symbols "
               f"(assembler={os.path.basename(as_cmd[0])}, "

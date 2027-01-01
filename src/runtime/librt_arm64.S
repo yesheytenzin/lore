@@ -31,6 +31,7 @@
 .equ SYS_RT_SIGACTION, 134
 .equ SYS_TGKILL, 131
 .equ SYS_GETPID, 172
+.equ SYS_MADVISE, 233
 .equ SIGUSR1, 10
 .equ SA_RESTORER, 0x04000000
 .equ SIGSET_BYTES, 8
@@ -48,6 +49,11 @@
 .equ HEAP_PREV_MASK, -16
 .equ HEAP_CHUNK_RECORDS, 4096
 .equ HEAP_STATS_BYTES, 80
+/* Freed blocks of at least HEAP_TRIM_MIN bytes return their interior pages
+ * (HEAP_TRIM_ALIGN granules, never a block header) to the kernel. */
+.equ HEAP_TRIM_MIN, 131072
+.equ HEAP_TRIM_ALIGN, 65536
+.equ MADV_DONTNEED, 4
 
 /* Linux errno values returned as negative int64 status codes. */
 .equ ERR_EINTR, 4
@@ -61,6 +67,7 @@
 .equ ERR_ENODATA, 61
 .equ ERR_ETIMEDOUT, 110
 .equ ERR_ECANCELED, 125
+.equ ERR_EOWNERDEAD, 130
 
 /* futex operations */
 .equ FUTEX_WAIT, 0
@@ -91,7 +98,7 @@
 .equ OBJ_REF, 0
 
 /* Thread/task control block layout (4 KiB mmap page for threads/workers,
- * 160-byte pooled heap object for tasks).  tpidr_el0 points at the TCB. */
+ * pooled heap object for tasks).  tpidr_el0 points at the TCB. */
 .equ TCB_REF, 0
 .equ TCB_SELF, 8
 .equ TCB_ENTRY, 16
@@ -115,8 +122,10 @@
 .equ TCB_BLOCKED, 132       /* u32: worker TCB currently blocked in a wait */
 .equ TCB_WAIT_ADDR, 136     /* u64: futex address currently parked on */
 .equ TCB_JOIN_TARGET, 144   /* u64: TCB joined without a timeout (graph lock) */
-.equ TCB_WAIT_MUTEX, 152    /* u64: mutex this thread is blocked on (wait graph) */
-.equ TCB_TASK_STRUCT_BYTES, 160
+.equ TCB_WAIT_OBJ, 152      /* u64: object waited on without timeout (graph lock) */
+.equ TCB_WAIT_KIND, 160     /* u32: WFG_* kind of TCB_WAIT_OBJ (graph lock) */
+.equ TCB_HELD, 164          /* u32: locks recorded as owned; owner-only access */
+.equ TCB_TASK_STRUCT_BYTES, 176
 .equ TCB_FRAMES, 192        /* must not overlap the wait fields above */
 .equ TCB_PAGE_BYTES, 4096
 .equ THREAD_STACK_BYTES, 524288
@@ -200,8 +209,20 @@
 .equ RW_WRITER, 20
 .equ RW_WAITERS, 24
 .equ RW_EPOCH, 28
-.equ RW_STRUCT_BYTES, 32
+.equ RW_OWNER, 32           /* u64 TCB of the active writer (0 = none) */
+.equ RW_READER, 40          /* u64 TCB of one tracked active reader (0 = none) */
+.equ RW_POISON, 48          /* u32: writer exited while holding the lock */
+.equ RW_RWAIT, 52           /* u32 waiting readers */
+.equ RW_TURN, 56            /* u32 waiting readers admitted before writers */
+.equ RW_STRUCT_BYTES, 64
 .equ RW_DESTROYED, 1
+
+/* Wait-for graph edge kinds (TCB_WAIT_KIND). */
+.equ WFG_MUTEX, 1
+.equ WFG_RW_READ, 2
+.equ WFG_RW_WRITE, 3
+.equ WFG_ONCE, 4
+.equ WFG_MAX_HOPS, 4096
 
 /* Condvar layout (allocated with lang_rt_alloc). */
 .equ COND_REF, 0
@@ -215,7 +236,8 @@
 /* Once layout (allocated with lang_rt_alloc). */
 .equ ONCE_REF, 0
 .equ ONCE_STATE, 8
-.equ ONCE_STRUCT_BYTES, 16
+.equ ONCE_RUNNER, 16        /* u64 TCB running init (0 = none) */
+.equ ONCE_STRUCT_BYTES, 32
 .equ ONCE_DESTROYED, 0x80000000
 
 /* --------------------------------------------------------------------- */
@@ -449,6 +471,11 @@ lang_rt_sched_lq_tail:
     .zero 512
 lang_rt_sched_lq_depth:
     .zero 512
+/* One spinlock per local queue, each on its own cache line.  Lock order:
+ * sched_lock -> lq_lock.  Workers pop and steal with only the lq_lock. */
+.balign 64
+lang_rt_sched_lq_lock:
+    .zero (TASK_MAX_WORKERS * 64)
 
 /* --------------------------------------------------------------------- */
 /* Code                                                                  */
@@ -1041,6 +1068,13 @@ ENDF lang_rt_memset
     sub w1, w1, #1
     stlxr w2, w1, [x0]
     cbnz w2, .Latomic_dec32
+    ret
+/* Atomic 64-bit decrement at x0; clobber x1, w2 only. */
+.Latomic_dec64:
+    ldaxr x1, [x0]
+    sub x1, x1, #1
+    stlxr w2, x1, [x0]
+    cbnz w2, .Latomic_dec64
     ret
 
 /* --------------------------------------------------------------------- */
@@ -1812,6 +1846,25 @@ ENDF lang_rt_str_free
     ldur x1, [x19, #-8]
     orr x1, x1, #HEAP_FLAG_FREE
     stur x1, [x19, #-8]
+    /* Trim: drop whole interior granules of a large block.  The header and
+     * free-list links (payload + 0..15) stay resident, so boundary tags and
+     * double-free detection keep working. */
+    cmp x20, #HEAP_TRIM_MIN
+    b.lo .Lfc_no_trim
+    mov x2, #HEAP_TRIM_ALIGN
+    add x0, x19, x2
+    add x0, x0, #15
+    lsr x0, x0, #16
+    lsl x0, x0, #16
+    add x1, x19, x20
+    lsr x1, x1, #16
+    lsl x1, x1, #16
+    sub x1, x1, x0
+    b.ls .Lfc_no_trim
+    mov x2, #MADV_DONTNEED
+    mov x8, #SYS_MADVISE
+    svc #0                  /* advisory: a failure only keeps the pages */
+.Lfc_no_trim:
     and x22, x21, #HEAP_PREV_MASK
     cbz x22, .Lfc_check_next
     sub x23, x19, x22       /* prev payload */
@@ -3528,10 +3581,13 @@ ENDF lang_rt_mutex_lock_timeout
     bl .Lcas32
     cmp w0, w23
     b.ne .Lml_contend
-    /* Cross-thread wait cycle detection for untimed waits. */
+    /* Cross-thread wait cycle detection for untimed waits: register this
+     * thread's wait edge and walk the shared wait-for graph.  A cycle
+     * reports -EDEADLK instead of blocking forever. */
     cbz w26, .Lml_do_wait
     mov x0, x19
-    bl .Lmutex_cycle_check
+    mov w1, #WFG_MUTEX
+    bl .Lwfg_add
     cbnz w0, .Lml_selfdead
 .Lml_do_wait:
     add x0, x19, #MUTEX_WORD
@@ -3539,13 +3595,6 @@ ENDF lang_rt_mutex_lock_timeout
     mov x2, x20
     mov w3, w21
     bl .Lwait_deadline
-    mov x9, x0
-    bl .Lensure_tls
-    mrs x1, tpidr_el0
-    cbz x1, .Lml_wait_cleared
-    str xzr, [x1, #TCB_WAIT_MUTEX]
-.Lml_wait_cleared:
-    mov x0, x9
     cbnz x0, .Lml_wait_err
     ldr w0, [x19, #MUTEX_WORD]
     b .Lml_contend
@@ -3558,9 +3607,12 @@ ENDF lang_rt_mutex_lock_timeout
     b .Lml_contend
 .Lml_owned:
     str w25, [x19, #MUTEX_OWNER]
-    bl .Lensure_tls
-    mrs x1, tpidr_el0
-    str x1, [x19, #MUTEX_OWNER_TCB]
+    bl .Lcancel_tcb
+    str x0, [x19, #MUTEX_OWNER_TCB]
+    ldr w1, [x0, #TCB_HELD]
+    add w1, w1, #1
+    str w1, [x0, #TCB_HELD]
+    mov x22, #0
     b .Lml_release
 .Lml_selfdead:
     mov x22, #-ERR_EDEADLK
@@ -3571,6 +3623,7 @@ ENDF lang_rt_mutex_lock_timeout
 .Lml_destroyed:
     mov x22, #-ERR_EINVAL
 .Lml_release:
+    bl .Lwfg_clear          /* before the mutex reference is dropped */
     mov x0, x19
     LOAD_ADDR x1, .Lfree_mutex_obj
     bl .Lobj_release
@@ -3593,38 +3646,228 @@ ENDF lang_rt_mutex_lock_timeout
     ldp x29, x30, [sp], #16
     ret
 
-/* .Lmutex_cycle_check: x0 = mutex about to be waited on (untimed).
- * Publishes x0 in the current thread TCB wait edge, then walks owner TCBs
- * through their wait edges.  Returns w0 = 1 and clears the edge if the
- * walk reaches the current TCB (a wait cycle), else w0 = 0 and keeps the
- * edge published for the caller's futex wait. */
-.Lmutex_cycle_check:
+/* ---- Wait-for graph --------------------------------------------------
+ *
+ * Nodes are thread/task TCBs (.Lcancel_tcb identity).  A TCB blocked without
+ * a timeout has at most one outgoing edge: TCB_JOIN_TARGET (join) or
+ * TCB_WAIT_OBJ/TCB_WAIT_KIND (mutex, rwlock, once).  Both are written only
+ * under lang_rt_join_graph_lock, and a waiter removes its edge under that
+ * lock before it returns, so no TCB seen blocked during a walk can release
+ * a lock until the walk ends.  Condvar and channel waits have no owner that
+ * must wake them and publish no edge.
+ *
+ * Lifetime: a waiter's operation reference keeps its object alive while the
+ * edge is published.  Owner TCBs are kept alive by .Lwfg_thread_exit, which
+ * removes every owner record of an exiting TCB and then passes through the
+ * graph lock before the TCB can be freed or reused. */
+
+/* x0 = object, w1 = kind.  Returns x0 = TCB the waiter depends on, or 0.
+ * Clobbers x0/x2.  A blocked reader follows only an active writer: a
+ * merely pending writer may still time out. */
+.Lwfg_holder:
+    cmp w1, #WFG_MUTEX
+    b.eq .Lwh_mutex
+    cmp w1, #WFG_ONCE
+    b.eq .Lwh_once
+    ldr x2, [x0, #RW_OWNER]
+    cbnz x2, .Lwh_ret_x2
+    cmp w1, #WFG_RW_WRITE
+    b.ne .Lwh_none
+    ldr x0, [x0, #RW_READER]
+    ret
+.Lwh_ret_x2:
+    mov x0, x2
+    ret
+.Lwh_mutex:
+    ldr x0, [x0, #MUTEX_OWNER_TCB]
+    ret
+.Lwh_once:
+    ldr x0, [x0, #ONCE_RUNNER]
+    ret
+.Lwh_none:
+    mov x0, #0
+    ret
+
+/* Graph lock held.  x0 = first TCB (or 0), x1 = waiting TCB.  Returns
+ * w0 = 1 if the chain from x0 reaches x1, else 0.  A cancelled TCB is
+ * about to leave its wait, so it breaks the chain. */
+.Lwfg_walk:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
-    bl .Lensure_tls
-    mrs x1, tpidr_el0
-    cbz x1, .Lmcc_none
-    str x0, [x1, #TCB_WAIT_MUTEX]
-    mov x2, x1             /* starting TCB */
-    mov x3, x1             /* current TCB in walk */
-    mov w4, #64            /* bounded walk */
-.Lmcc_loop:
-    ldr x5, [x3, #TCB_WAIT_MUTEX]
-    cbz x5, .Lmcc_none
-    ldr x5, [x5, #MUTEX_OWNER_TCB]
-    cbz x5, .Lmcc_none
-    cmp x5, x2
-    b.eq .Lmcc_cycle
-    mov x3, x5
-    subs w4, w4, #1
-    b.ne .Lmcc_loop
-.Lmcc_none:
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    mov w21, #WFG_MAX_HOPS
+.Lww_loop:
+    cbz x19, .Lww_none
+    /* A cancelled waiter is about to leave its wait; break the chain before
+     * treating it as a blocking cycle, including when it is the start node. */
+    ldr w0, [x19, #TCB_CANCEL]
+    cbnz w0, .Lww_none
+    cmp x19, x20
+    b.eq .Lww_cycle
+    subs w21, w21, #1
+    b.eq .Lww_none
+    ldr x0, [x19, #TCB_JOIN_TARGET]
+    cbnz x0, .Lww_follow
+    ldr w1, [x19, #TCB_WAIT_KIND]
+    ldr x0, [x19, #TCB_WAIT_OBJ]
+    cbz x0, .Lww_none
+    bl .Lwfg_holder
+.Lww_follow:
+    mov x19, x0
+    b .Lww_loop
+.Lww_none:
     mov w0, #0
+    b .Lww_done
+.Lww_cycle:
+    mov w0, #1
+.Lww_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
     ldp x29, x30, [sp], #16
     ret
-.Lmcc_cycle:
-    str xzr, [x2, #TCB_WAIT_MUTEX]
+
+/* x0 = object the caller is about to wait on without a timeout, w1 = kind.
+ * Returns w0 = 1 if the wait would close a cycle, else 0 with the edge
+ * published.  Callers must run .Lwfg_clear before dropping their object
+ * reference. */
+.Lwfg_add:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    mov w20, w1
+    bl .Lcancel_tcb
+    mov x21, x0             /* waiting TCB */
+    LOAD_ADDR x0, lang_rt_join_graph_lock
+    bl .Lspin_lock
+    mov x0, x19
+    mov w1, w20
+    bl .Lwfg_holder
+    mov x1, x21
+    bl .Lwfg_walk
+    mov w22, w0
+    cbnz w22, .Lwa_unlock
+    str w20, [x21, #TCB_WAIT_KIND]
+    str x19, [x21, #TCB_WAIT_OBJ]
+.Lwa_unlock:
+    LOAD_ADDR x0, lang_rt_join_graph_lock
+    bl .Lspin_unlock
+    mov w0, w22
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Remove the current TCB's object edge, if any. */
+.Lwfg_clear:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Lcancel_tcb
+    cbz x0, .Lwc_graph_ret
+    ldr x1, [x0, #TCB_WAIT_OBJ]  /* only written by its owner */
+    cbz x1, .Lwc_graph_ret
+    mov x4, x0
+    LOAD_ADDR x0, lang_rt_join_graph_lock
+    bl .Lspin_lock
+    str xzr, [x4, #TCB_WAIT_OBJ]
+    LOAD_ADDR x0, lang_rt_join_graph_lock
+    bl .Lspin_unlock
+.Lwc_graph_ret:
+    ldp x29, x30, [sp], #16
+    ret
+
+/* x0 = TCB whose entry function has returned.  Forgets every lock it still
+ * owns and poisons rwlocks it still holds for writing.  Runs on the exiting
+ * thread before the TCB is published as finished.  The table scan happens
+ * only when the TCB still owns something. */
+.Lwfg_thread_exit:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x19, x0
+    ldr w1, [x19, #TCB_HELD]
+    cbz w1, .Lwx_barrier
+    str wzr, [x19, #TCB_HELD]
+    LOAD_ADDR x20, lang_rt_mutex_handles
+    add x0, x20, #HANDLE_DESC_LOCK
+    bl .Lspin_lock
+    ldr x21, [x20, #HANDLE_DESC_ENTRIES]
+    ldr x22, [x20, #HANDLE_DESC_CAP]
+    cbz x21, .Lwx_mutex_done
+.Lwx_mutex_loop:
+    ldr x0, [x21]
+    cbz x0, .Lwx_mutex_next
+    add x0, x0, #MUTEX_OWNER_TCB
+    mov x1, x19
+    mov x2, #0
+    bl .Lcas64
+.Lwx_mutex_next:
+    add x21, x21, #HANDLE_ENTRY_BYTES
+    subs x22, x22, #1
+    b.ne .Lwx_mutex_loop
+.Lwx_mutex_done:
+    add x0, x20, #HANDLE_DESC_LOCK
+    bl .Lspin_unlock
+    LOAD_ADDR x20, lang_rt_rwlock_handles
+    add x0, x20, #HANDLE_DESC_LOCK
+    bl .Lspin_lock
+    ldr x21, [x20, #HANDLE_DESC_ENTRIES]
+    ldr x22, [x20, #HANDLE_DESC_CAP]
+    cbz x21, .Lwx_rw_done
+.Lwx_rw_loop:
+    ldr x23, [x21]
+    cbz x23, .Lwx_rw_next
+    ldr x0, [x23, #RW_OWNER]
+    cmp x0, x19
+    b.eq .Lwx_rw_fix
+    ldr x0, [x23, #RW_READER]
+    cmp x0, x19
+    b.ne .Lwx_rw_next
+.Lwx_rw_fix:
+    add x0, x23, #RW_LOCK
+    bl .Lspin_lock
+    ldr x0, [x23, #RW_READER]
+    cmp x0, x19
+    b.ne .Lwx_rw_writer
+    str xzr, [x23, #RW_READER]
+.Lwx_rw_writer:
+    ldr x0, [x23, #RW_OWNER]
+    cmp x0, x19
+    b.ne .Lwx_rw_unlock
+    str xzr, [x23, #RW_OWNER]
     mov w0, #1
+    str w0, [x23, #RW_POISON]
+    ldr w0, [x23, #RW_EPOCH]
+    add w0, w0, #1
+    str w0, [x23, #RW_EPOCH]
+.Lwx_rw_unlock:
+    add x0, x23, #RW_LOCK
+    bl .Lspin_unlock
+    add x0, x23, #RW_EPOCH
+    mov w1, #0x7fffffff
+    bl lang_rt_futex_wake
+.Lwx_rw_next:
+    add x21, x21, #HANDLE_ENTRY_BYTES
+    subs x22, x22, #1
+    b.ne .Lwx_rw_loop
+.Lwx_rw_done:
+    add x0, x20, #HANDLE_DESC_LOCK
+    bl .Lspin_unlock
+.Lwx_barrier:
+    /* Wait out any walk that read this TCB from an owner record. */
+    LOAD_ADDR x0, lang_rt_join_graph_lock
+    bl .Lspin_lock
+    LOAD_ADDR x0, lang_rt_join_graph_lock
+    bl .Lspin_unlock
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
     ldp x29, x30, [sp], #16
     ret
 
@@ -3651,9 +3894,11 @@ DEFUN lang_rt_mutex_trylock
     mov x8, #SYS_GETTID
     svc #0
     str w0, [x19, #MUTEX_OWNER]
-    bl .Lensure_tls
-    mrs x1, tpidr_el0
-    str x1, [x19, #MUTEX_OWNER_TCB]
+    bl .Lcancel_tcb
+    str x0, [x19, #MUTEX_OWNER_TCB]
+    ldr w1, [x0, #TCB_HELD]
+    add w1, w1, #1
+    str w1, [x0, #TCB_HELD]
     mov x20, #0
     b .Lmt_release
 .Lmt_destroyed:
@@ -3682,6 +3927,13 @@ DEFUN lang_rt_mutex_unlock
     bl .Lhandle_acquire
     cbz x0, .Lmu_invalid
     mov x19, x0
+    bl .Lcancel_tcb
+    ldr x1, [x19, #MUTEX_OWNER_TCB]
+    cmp x1, x0
+    b.ne .Lmu_retry        /* unlocked by another thread: count unknown */
+    ldr w1, [x0, #TCB_HELD]
+    sub w1, w1, #1
+    str w1, [x0, #TCB_HELD]
 .Lmu_retry:
     ldr w20, [x19, #MUTEX_WORD]
     tbnz w20, #31, .Lmu_destroyed
@@ -4435,6 +4687,10 @@ DEFUN lang_rt_rwlock_create
     str xzr, [x19, #8]
     str xzr, [x19, #16]
     str xzr, [x19, #24]
+    str xzr, [x19, #32]     /* RW_OWNER */
+    str xzr, [x19, #40]     /* RW_READER */
+    str xzr, [x19, #48]     /* RW_POISON + RW_RWAIT */
+    str xzr, [x19, #56]     /* RW_TURN */
     LOAD_ADDR x0, lang_rt_rwlock_handles
     mov x1, x19
     bl .Lhandle_insert
@@ -4468,22 +4724,82 @@ DEFUN lang_rt_rwlock_read_lock_timeout
     b .Lrw_read_lock_core
 ENDF lang_rt_rwlock_read_lock_timeout
 
+/* The helpers below take x19 = rwlock with RW_LOCK held.  RW_READER tracks
+ * one real reader (the first to arrive while none is tracked); further
+ * readers are counted but not tracked. */
+
+/* Count the current thread/task as an active reader. */
+.Lrw_reader_admit:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    ldr w0, [x19, #RW_READERS]
+    add w0, w0, #1
+    str w0, [x19, #RW_READERS]
+    ldr x0, [x19, #RW_READER]
+    cbnz x0, .Lrra_ret
+    bl .Lcancel_tcb
+    str x0, [x19, #RW_READER]
+    ldr w1, [x0, #TCB_HELD]
+    add w1, w1, #1
+    str w1, [x0, #TCB_HELD]
+.Lrra_ret:
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Forget the tracked reader when it unlocks, or when no reader is left. */
+.Lrw_reader_untrack:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Lcancel_tcb
+    ldr x1, [x19, #RW_READER]
+    cmp x1, x0
+    b.ne .Lrru_last
+    str xzr, [x19, #RW_READER]
+    ldr w1, [x0, #TCB_HELD]
+    sub w1, w1, #1
+    str w1, [x0, #TCB_HELD]
+    b .Lrru_ret
+.Lrru_last:
+    ldr w1, [x19, #RW_READERS]
+    cbnz w1, .Lrru_ret
+    str xzr, [x19, #RW_READER]
+.Lrru_ret:
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Record the current thread/task as the active writer. */
+.Lrw_writer_admit:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    mov w0, #1
+    str w0, [x19, #RW_WRITER]
+    bl .Lcancel_tcb
+    str x0, [x19, #RW_OWNER]
+    ldr w1, [x0, #TCB_HELD]
+    add w1, w1, #1
+    str w1, [x0, #TCB_HELD]
+    ldp x29, x30, [sp], #16
+    ret
+
 /* Common read lock: x0=handle, x1=timeout_ns. */
 .Lrw_read_lock_core:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     stp x19, x20, [sp, #-16]!
     stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
     mov x22, x1
     LOAD_ADDR x1, lang_rt_rwlock_handles
     bl .Lhandle_acquire
     cbz x0, .Lrl_invalid
     mov x19, x0
+    lsr x23, x22, #63       /* 1 = no timeout */
     mov x0, x22
     bl .Ltimeout_deadline
     tbnz x0, #63, .Lrl_badtime
-    mov x20, x0
-    mov x21, #0
+    mov x20, x0             /* deadline */
+    mov x21, #0             /* result */
+    mov x24, #0             /* counted in RW_RWAIT? */
 .Lrl_loop:
     add x0, x19, #RW_LOCK
     bl .Lspin_lock
@@ -4491,20 +4807,62 @@ ENDF lang_rt_rwlock_read_lock_timeout
     cmp w0, #RW_DESTROYED
     b.eq .Lrl_destroyed
     ldr w0, [x19, #RW_WRITER]
-    cbnz w0, .Lrl_wait
+    cbnz w0, .Lrl_writer
     ldr w0, [x19, #RW_WAITERS]
-    cbnz w0, .Lrl_wait
-    ldr w0, [x19, #RW_READERS]
-    add w0, w0, #1
-    str w0, [x19, #RW_READERS]
+    cbz w0, .Lrl_take
+    /* Writers are pending.  A reader that was already waiting may use a
+     * turn granted by the last write_unlock; an untimed recursive read by
+     * the tracked reader is admitted because it could never be woken. */
+    cbnz x24, .Lrl_turn_check
+    b .Lrl_recursive
+.Lrl_turn_check:
+    ldr w0, [x19, #RW_TURN]
+    cbnz w0, .Lrl_take
+.Lrl_recursive:
+    cbz x23, .Lrl_wait
+    bl .Lcancel_tcb
+    ldr x1, [x19, #RW_READER]
+    cmp x1, x0
+    b.ne .Lrl_wait
+.Lrl_take:
+    cbz x24, .Lrl_admit
+    mov x24, #0
+    ldr w0, [x19, #RW_RWAIT]
+    sub w0, w0, #1
+    str w0, [x19, #RW_RWAIT]
+    ldr w0, [x19, #RW_TURN]
+    cbz w0, .Lrl_admit
+    sub w0, w0, #1
+    str w0, [x19, #RW_TURN]
+.Lrl_admit:
+    bl .Lrw_reader_admit
     add x0, x19, #RW_LOCK
     bl .Lspin_unlock
     mov x21, #0
     b .Lrl_release
+.Lrl_writer:
+    ldr w0, [x19, #RW_POISON]
+    cbz w0, .Lrl_wait
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x21, #-ERR_EOWNERDEAD
+    b .Lrl_leave
 .Lrl_wait:
+    cbnz x24, .Lrl_counted
+    ldr w0, [x19, #RW_RWAIT]
+    add w0, w0, #1
+    str w0, [x19, #RW_RWAIT]
+    mov x24, #1
+.Lrl_counted:
     ldr w22, [x19, #RW_EPOCH]
     add x0, x19, #RW_LOCK
     bl .Lspin_unlock
+    cbz x23, .Lrl_park
+    mov x0, x19
+    mov w1, #WFG_RW_READ
+    bl .Lwfg_add
+    cbnz w0, .Lrl_deadlk
+.Lrl_park:
     add x0, x19, #RW_EPOCH
     mov w1, w22
     mov x2, x20
@@ -4512,6 +4870,30 @@ ENDF lang_rt_rwlock_read_lock_timeout
     bl .Lwait_deadline
     cbz x0, .Lrl_loop
     mov x21, x0
+    b .Lrl_leave
+.Lrl_deadlk:
+    mov x21, #-ERR_EDEADLK
+.Lrl_leave:
+    /* Stop waiting without the lock: give back any turn that no remaining
+     * waiter can use, then let writers re-check. */
+    cbz x24, .Lrl_release
+    add x0, x19, #RW_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #RW_RWAIT]
+    sub w1, w0, #1
+    str w1, [x19, #RW_RWAIT]
+    ldr w2, [x19, #RW_TURN]
+    cmp w2, w1
+    b.ls .Lrl_turn_ok
+    str w1, [x19, #RW_TURN]
+.Lrl_turn_ok:
+    ldr w0, [x19, #RW_EPOCH]
+    add w0, w0, #1
+    str w0, [x19, #RW_EPOCH]
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    add x0, x19, #RW_EPOCH
+    bl .Lfutex_wake_all
     b .Lrl_release
 .Lrl_destroyed:
     add x0, x19, #RW_LOCK
@@ -4521,6 +4903,7 @@ ENDF lang_rt_rwlock_read_lock_timeout
 .Lrl_badtime:
     mov x21, x0
 .Lrl_release:
+    bl .Lwfg_clear
     mov x0, x19
     LOAD_ADDR x1, .Lfree_rwlock_obj
     bl .Lobj_release
@@ -4529,6 +4912,7 @@ ENDF lang_rt_rwlock_read_lock_timeout
 .Lrl_invalid:
     mov x0, #-ERR_EINVAL
 .Lrl_done:
+    ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x19, x20, [sp], #16
     ldp x29, x30, [sp], #16
@@ -4553,9 +4937,7 @@ DEFUN lang_rt_rwlock_read_trylock
     cbnz w0, .Lrrt_busy
     ldr w0, [x19, #RW_WAITERS]
     cbnz w0, .Lrrt_busy
-    ldr w0, [x19, #RW_READERS]
-    add w0, w0, #1
-    str w0, [x19, #RW_READERS]
+    bl .Lrw_reader_admit
     add x0, x19, #RW_LOCK
     bl .Lspin_unlock
     mov x20, #0
@@ -4603,7 +4985,9 @@ DEFUN lang_rt_rwlock_read_unlock
     cbz w0, .Lru_inval_locked
     sub w0, w0, #1
     str w0, [x19, #RW_READERS]
+    bl .Lrw_reader_untrack
     mov x20, #0
+    ldr w0, [x19, #RW_READERS]
     cbnz w0, .Lru_unlock
     ldr w1, [x19, #RW_WAITERS]
     cbz w1, .Lru_unlock
@@ -4657,11 +5041,13 @@ ENDF lang_rt_rwlock_write_lock_timeout
     stp x19, x20, [sp, #-16]!
     stp x21, x22, [sp, #-16]!
     stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
     mov x24, x1
     LOAD_ADDR x1, lang_rt_rwlock_handles
     bl .Lhandle_acquire
     cbz x0, .Lwl_invalid
     mov x19, x0
+    lsr x25, x24, #63       /* 1 = no timeout */
     mov x0, x24
     bl .Ltimeout_deadline
     tbnz x0, #63, .Lwl_badtime
@@ -4675,11 +5061,12 @@ ENDF lang_rt_rwlock_write_lock_timeout
     cmp w0, #RW_DESTROYED
     b.eq .Lwl_destroyed
     ldr w0, [x19, #RW_WRITER]
-    cbnz w0, .Lwl_wait
+    cbnz w0, .Lwl_writer
     ldr w0, [x19, #RW_READERS]
     cbnz w0, .Lwl_wait
-    mov w0, #1
-    str w0, [x19, #RW_WRITER]
+    ldr w0, [x19, #RW_TURN]     /* waiting readers go first */
+    cbnz w0, .Lwl_wait
+    bl .Lrw_writer_admit
     cbz x22, .Lwl_acquired
     ldr w0, [x19, #RW_WAITERS]
     sub w0, w0, #1
@@ -4690,6 +5077,13 @@ ENDF lang_rt_rwlock_write_lock_timeout
     bl .Lspin_unlock
     mov x21, #0
     b .Lwl_release
+.Lwl_writer:
+    ldr w0, [x19, #RW_POISON]
+    cbz w0, .Lwl_wait
+    add x0, x19, #RW_LOCK
+    bl .Lspin_unlock
+    mov x21, #-ERR_EOWNERDEAD
+    b .Lwl_leave
 .Lwl_wait:
     cbnz x22, .Lwl_counted
     ldr w0, [x19, #RW_WAITERS]
@@ -4700,6 +5094,14 @@ ENDF lang_rt_rwlock_write_lock_timeout
     ldr w23, [x19, #RW_EPOCH]
     add x0, x19, #RW_LOCK
     bl .Lspin_unlock
+    cbz x25, .Lwl_park
+    mov x0, x19
+    mov w1, #WFG_RW_WRITE
+    bl .Lwfg_add
+    cbz w0, .Lwl_park
+    mov x21, #-ERR_EDEADLK
+    b .Lwl_leave
+.Lwl_park:
     add x0, x19, #RW_EPOCH
     mov w1, w23
     mov x2, x20
@@ -4707,7 +5109,10 @@ ENDF lang_rt_rwlock_write_lock_timeout
     bl .Lwait_deadline
     cbz x0, .Lwl_loop
     mov x21, x0
+.Lwl_leave:
     cbz x22, .Lwl_release
+    /* Leave the writer-waiting count and wake readers that were blocked
+     * behind this pending writer. */
     add x0, x19, #RW_LOCK
     bl .Lspin_lock
     ldr w0, [x19, #RW_WAITERS]
@@ -4734,6 +5139,7 @@ ENDF lang_rt_rwlock_write_lock_timeout
 .Lwl_badtime:
     mov x21, x0
 .Lwl_release:
+    bl .Lwfg_clear
     mov x0, x19
     LOAD_ADDR x1, .Lfree_rwlock_obj
     bl .Lobj_release
@@ -4742,6 +5148,7 @@ ENDF lang_rt_rwlock_write_lock_timeout
 .Lwl_invalid:
     mov x0, #-ERR_EINVAL
 .Lwl_done:
+    ldp x25, x26, [sp], #16
     ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x19, x20, [sp], #16
@@ -4768,8 +5175,7 @@ DEFUN lang_rt_rwlock_write_trylock
     cbnz w0, .Lrwt_busy
     ldr w0, [x19, #RW_WAITERS]
     cbnz w0, .Lrwt_busy
-    mov w0, #1
-    str w0, [x19, #RW_WRITER]
+    bl .Lrw_writer_admit
     add x0, x19, #RW_LOCK
     bl .Lspin_unlock
     mov x20, #0
@@ -4813,6 +5219,18 @@ DEFUN lang_rt_rwlock_write_unlock
     b.eq .Lwu_inval_locked
     ldr w0, [x19, #RW_WRITER]
     cbz w0, .Lwu_inval_locked
+    bl .Lcancel_tcb
+    ldr x1, [x19, #RW_OWNER]
+    cmp x1, x0
+    b.ne .Lwu_not_owner     /* other thread, or recovery after poison */
+    ldr w1, [x0, #TCB_HELD]
+    sub w1, w1, #1
+    str w1, [x0, #TCB_HELD]
+.Lwu_not_owner:
+    str xzr, [x19, #RW_OWNER]
+    str wzr, [x19, #RW_POISON]
+    ldr w0, [x19, #RW_RWAIT]
+    str w0, [x19, #RW_TURN]
     str wzr, [x19, #RW_WRITER]
     ldr w0, [x19, #RW_EPOCH]
     add w0, w0, #1
@@ -5249,6 +5667,7 @@ DEFUN lang_rt_once_create
     mov x1, #1
     str x1, [x19, #OBJ_REF]
     str wzr, [x19, #ONCE_STATE]
+    str xzr, [x19, #ONCE_RUNNER]
     LOAD_ADDR x0, lang_rt_once_handles
     mov x1, x19
     bl .Lhandle_insert
@@ -5301,8 +5720,11 @@ DEFUN lang_rt_once_call
     mov w2, #1
     bl .Lcas32
     cbnz w0, .Loc_retry
+    bl .Lcancel_tcb
+    str x0, [x19, #ONCE_RUNNER]
     mov x0, x21
     blr x20
+    str xzr, [x19, #ONCE_RUNNER]
     add x0, x19, #ONCE_STATE
     mov w1, #2
     bl .Lxchg32
@@ -5311,6 +5733,10 @@ DEFUN lang_rt_once_call
     mov x22, #0
     b .Loc_release
 .Loc_wait:
+    mov x0, x19
+    mov w1, #WFG_ONCE
+    bl .Lwfg_add
+    cbnz w0, .Loc_deadlk
     add x0, x19, #ONCE_STATE
     mov w1, w23
     ldr x2, =0x7fffffffffffffff
@@ -5318,6 +5744,9 @@ DEFUN lang_rt_once_call
     bl .Lwait_deadline
     tbnz x0, #63, .Loc_wait_error
     b .Loc_retry
+.Loc_deadlk:
+    mov x22, #-ERR_EDEADLK
+    b .Loc_release
 .Loc_wait_error:
     mov x22, x0
     b .Loc_release
@@ -5327,6 +5756,7 @@ DEFUN lang_rt_once_call
 .Loc_destroyed:
     mov x22, #-ERR_EINVAL
 .Loc_release:
+    bl .Lwfg_clear
     mov x0, x19
     LOAD_ADDR x1, .Lfree_once_obj
     bl .Lobj_release
@@ -5571,6 +6001,8 @@ ENDF lang_rt_thread_spawn
     ldr x20, [x19, #TCB_ENTRY]
     ldr x0, [x19, #TCB_ARG]
     blr x20
+    mov x0, x19
+    bl .Lwfg_thread_exit
     ldr w0, [x19, #TCB_CANCEL]
     str w0, [x19, #TCB_EXIT_CANCEL]
     add x0, x19, #TCB_STATE
@@ -5599,21 +6031,16 @@ ENDF lang_rt_thread_spawn
     mov x10, x1
     LOAD_ADDR x0, lang_rt_join_graph_lock
     bl .Lspin_lock
-    mov x11, x10
-.Ljea_walk:
-    cmp x11, x9
-    b.eq .Ljea_cycle
-    ldr x11, [x11, #TCB_JOIN_TARGET]
-    cbnz x11, .Ljea_walk
+    mov x0, x10
+    mov x1, x9
+    bl .Lwfg_walk            /* preserves x9/x10 */
+    mov w11, w0
+    cbnz w11, .Ljea_unlock
     str x10, [x9, #TCB_JOIN_TARGET]
-    mov x12, #0
-    b .Ljea_unlock
-.Ljea_cycle:
-    mov x12, #1
 .Ljea_unlock:
     LOAD_ADDR x0, lang_rt_join_graph_lock
     bl .Lspin_unlock
-    mov x0, x12
+    mov w0, w11
     ldp x29, x30, [sp], #16
     ret
 
@@ -5991,7 +6418,7 @@ ENDF lang_rt_task_cancelled
     ldp x29, x30, [sp], #16
     ret
 
-/* ---- Task TCB pool (bounded cache of 160-byte TCBs) ------------------ */
+/* ---- Task TCB pool (bounded cache of TCB_TASK_STRUCT_BYTES TCBs) ------ */
 
 .Ltask_tcb_pool_release:
     LOAD_ADDR x1, lang_rt_sched_started
@@ -6218,60 +6645,48 @@ ENDF lang_rt_task_cancelled
     mov x19, x0
     ldr x26, [x19, #TCB_NEXT]  /* worker index (stable in worker TCB) */
 .Lwl_retry:
+    /* Run-queue pop: own per-worker FIFO first, then steal from peers,
+     * taking only the lock of the queue being popped. */
+    mov x0, x26
+    bl .Llq_pop
+    mov x20, x0
+    cbnz x20, .Lwl_run_task
+    /* Work stealing: scan peers round-robin starting at (idx+1) % live. */
+    mov x21, #1
+.Lwl_steal_loop:
+    LOAD_ADDR x1, lang_rt_sched_live_workers
+    ldr x2, [x1]
+    cmp x21, x2
+    b.hs .Lwl_check_delay
+    add x4, x26, x21
+    cmp x4, x2
+    b.lo .Lwl_steal_idx_ok
+    sub x4, x4, x2
+.Lwl_steal_idx_ok:
+    mov x0, x4
+    bl .Llq_pop
+    mov x20, x0
+    cbnz x20, .Lwl_run_task
+    add x21, x21, #1
+    b .Lwl_steal_loop
+/* No runnable task seen: re-check under the scheduler lock, then sleep on the
+ * scheduler wake futex.  Enqueues hold the scheduler lock, so a zero
+ * queue_depth here means none can be missed.  Delayed tasks and timers are
+ * promoted/fired by the dedicated timer thread. */
+.Lwl_check_delay:
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_lock
     LOAD_ADDR x1, lang_rt_sched_shutdown
     ldr w2, [x1]
     cbnz w2, .Lwl_exit_locked
-    /* Run-queue pop: own per-worker FIFO first, then steal from peers. */
-    LOAD_ADDR x1, lang_rt_sched_lq_head
-    ldr x20, [x1, x26, lsl #3]
-    cbnz x20, .Lwl_own_pop
-    LOAD_ADDR x1, lang_rt_sched_live_workers
-    ldr x2, [x1]
-    cmp x2, #1
-    b.ls .Lwl_check_delay
-    mov x3, #1
-.Lwl_steal_loop:
-    cmp x3, x2
-    b.hs .Lwl_check_delay
-    add x4, x26, x3
-    cmp x4, x2
-    b.lo .Lwl_steal_idx_ok
-    sub x4, x4, x2
-.Lwl_steal_idx_ok:
-    LOAD_ADDR x1, lang_rt_sched_lq_head
-    ldr x20, [x1, x4, lsl #3]
-    cbnz x20, .Lwl_lq_pop
-    add x3, x3, #1
-    b .Lwl_steal_loop
-.Lwl_own_pop:
-    mov x4, x26
-.Lwl_lq_pop:
-    ldr x5, [x20, #TCB_NEXT]
-    LOAD_ADDR x1, lang_rt_sched_lq_head
-    str x5, [x1, x4, lsl #3]
-    cbnz x5, .Lwl_qpoped
-    LOAD_ADDR x1, lang_rt_sched_lq_tail
-    str xzr, [x1, x4, lsl #3]
-.Lwl_qpoped:
-    LOAD_ADDR x1, lang_rt_sched_lq_depth
-    ldr x5, [x1, x4, lsl #3]
-    sub x5, x5, #1
-    str x5, [x1, x4, lsl #3]
     LOAD_ADDR x1, lang_rt_sched_queue_depth
-    ldr x5, [x1]
-    sub x5, x5, #1
-    str x5, [x1]
-    LOAD_ADDR x1, lang_rt_sched_active
-    ldr x5, [x1]
-    add x5, x5, #1
-    str x5, [x1]
-    str xzr, [x20, #TCB_NEXT]
-    b .Lwl_run_task
-/* No runnable task: sleep on the scheduler wake futex. Delayed tasks and
-     * timers are serviced by the dedicated timer thread. */
-.Lwl_check_delay:
+    ldr x2, [x1]
+    cbz x2, .Lwl_sleep
+    LOAD_ADDR x0, lang_rt_sched_lock
+    bl .Lspin_unlock
+    yield
+    b .Lwl_retry
+.Lwl_sleep:
     LOAD_ADDR x1, lang_rt_sched_wake
     ldr w24, [x1]
     LOAD_ADDR x1, lang_rt_sched_sleepers
@@ -6290,17 +6705,13 @@ ENDF lang_rt_task_cancelled
     b .Lwl_retry
 
 .Lwl_run_task:
-    LOAD_ADDR x0, lang_rt_sched_lock
-    bl .Lspin_unlock
     mov x0, x19
     mov x1, x20
     bl .Lworker_run_task
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_lock
-    LOAD_ADDR x1, lang_rt_sched_active
-    ldr x2, [x1]
-    sub x2, x2, #1
-    str x2, [x1]
+    LOAD_ADDR x0, lang_rt_sched_active
+    bl .Latomic_dec64      /* poppers increment it unlocked */
     LOAD_ADDR x1, lang_rt_sched_tasks_completed
     ldr x2, [x1]
     add x2, x2, #1
@@ -6351,8 +6762,62 @@ ENDF lang_rt_task_cancelled
     ret
 
 /* ---- Dedicated timer thread ----------------------------------------- */
-/* r0 = task TCB; scheduler lock held. Enqueue on round-robin local FIFO. */
+/* x0 = queue index (< TASK_MAX_WORKERS).  Pop the oldest task of that local
+ * queue under its own lock; returns x0 = task or 0.  active is raised before
+ * queue_depth is lowered, so a reader that loads queue_depth first always
+ * sees a task in transit. */
+.Llq_pop:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    LOAD_ADDR x1, lang_rt_sched_lq_head
+    ldr x0, [x1, x19, lsl #3]  /* unlocked hint; sleepers re-check depth */
+    cbz x0, .Llqp_empty
+    lsl x20, x19, #6
+    LOAD_ADDR x0, lang_rt_sched_lq_lock
+    add x20, x0, x20
+    mov x0, x20
+    bl .Lspin_lock
+    LOAD_ADDR x1, lang_rt_sched_lq_head
+    ldr x21, [x1, x19, lsl #3]
+    cbz x21, .Llqp_unlock
+    ldr x0, [x21, #TCB_NEXT]
+    str x0, [x1, x19, lsl #3]
+    cbnz x0, .Llqp_count
+    LOAD_ADDR x1, lang_rt_sched_lq_tail
+    str xzr, [x1, x19, lsl #3]
+.Llqp_count:
+    LOAD_ADDR x1, lang_rt_sched_lq_depth
+    ldr x0, [x1, x19, lsl #3]
+    sub x0, x0, #1
+    str x0, [x1, x19, lsl #3]
+    LOAD_ADDR x0, lang_rt_sched_active
+    bl .Lref_inc
+    LOAD_ADDR x0, lang_rt_sched_queue_depth
+    bl .Latomic_dec64
+    str xzr, [x21, #TCB_NEXT]
+.Llqp_unlock:
+    mov x0, x20
+    bl .Lspin_unlock
+    mov x0, x21
+    b .Llqp_done
+.Llqp_empty:
+    mov x0, #0
+.Llqp_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* x0 = task TCB; scheduler lock held. Enqueue on a round-robin local FIFO. */
 .Lqueue_task_locked:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
     LOAD_ADDR x1, lang_rt_sched_rr_next
     ldr x2, [x1]
     add x3, x2, #1
@@ -6366,28 +6831,37 @@ ENDF lang_rt_task_cancelled
 .Lqtl_idx0:
     mov x2, #0
 .Lqtl_have:
-    lsl x2, x2, #3
-    str xzr, [x0, #TCB_NEXT]
+    mov x20, x2             /* queue index */
+    lsl x21, x2, #6
+    LOAD_ADDR x1, lang_rt_sched_lq_lock
+    add x21, x1, x21
+    mov x0, x21
+    bl .Lspin_lock
+    lsl x2, x20, #3
+    str xzr, [x19, #TCB_NEXT]
     LOAD_ADDR x1, lang_rt_sched_lq_tail
     ldr x3, [x1, x2]
     cbz x3, .Lqtl_empty
-    str x0, [x3, #TCB_NEXT]
-    str x0, [x1, x2]
+    str x19, [x3, #TCB_NEXT]
+    str x19, [x1, x2]
     b .Lqtl_queued
 .Lqtl_empty:
     LOAD_ADDR x1, lang_rt_sched_lq_head
-    str x0, [x1, x2]
+    str x19, [x1, x2]
     LOAD_ADDR x1, lang_rt_sched_lq_tail
-    str x0, [x1, x2]
+    str x19, [x1, x2]
 .Lqtl_queued:
     LOAD_ADDR x1, lang_rt_sched_lq_depth
     ldr x3, [x1, x2]
     add x3, x3, #1
     str x3, [x1, x2]
-    LOAD_ADDR x1, lang_rt_sched_queue_depth
-    ldr x3, [x1]
-    add x3, x3, #1
-    str x3, [x1]
+    LOAD_ADDR x0, lang_rt_sched_queue_depth
+    bl .Lref_inc
+    mov x0, x21
+    bl .Lspin_unlock
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
     ret
 
 /* Create dedicated timer thread. Scheduler lock held.
@@ -6445,7 +6919,10 @@ ENDF lang_rt_task_cancelled
     str wzr, [x19, #TCB_JOIN_WAITERS]
     str wzr, [x19, #TCB_BLOCKED]
     str xzr, [x19, #TCB_WAIT_ADDR]
-    str xzr, [x19, #TCB_WAIT_MUTEX]
+    str xzr, [x19, #TCB_JOIN_TARGET]
+    str xzr, [x19, #TCB_WAIT_OBJ]
+    str wzr, [x19, #TCB_WAIT_KIND]
+    str wzr, [x19, #TCB_HELD]
     add x23, x20, #THREAD_STACK_TOTAL
     mov x1, #-16
     and x23, x23, x1
@@ -6775,6 +7252,8 @@ ENDF lang_rt_task_cancelled
     ldr x20, [x19, #TIMER_CB]
     ldr x0, [x19, #TIMER_ARG]
     blr x20
+    bl .Lcancel_tcb
+    bl .Lwfg_thread_exit
     LOAD_ADDR x0, lang_rt_sched_lock
     bl .Lspin_lock
     str wzr, [x19, #TIMER_STATE]
@@ -6832,6 +7311,8 @@ ENDF lang_rt_task_cancelled
     mov x0, x21
     bl .Ltask_stack_release
 .Lwrt_no_release:
+    mov x0, x20
+    bl .Lwfg_thread_exit
     ldr w0, [x20, #TCB_CANCEL]
     str w0, [x20, #TCB_EXIT_CANCEL]
     ldp x23, x24, [sp], #16
@@ -7086,7 +7567,9 @@ ENDF lang_rt_task_spawn_delayed
     str wzr, [x22, #TCB_BLOCKED]
     str xzr, [x22, #TCB_WAIT_ADDR]
     str xzr, [x22, #TCB_JOIN_TARGET]
-    str xzr, [x22, #TCB_WAIT_MUTEX]
+    str xzr, [x22, #TCB_WAIT_OBJ]
+    str wzr, [x22, #TCB_WAIT_KIND]
+    str wzr, [x22, #TCB_HELD]
     cbz x21, .Ltsc_no_deadline
     bl .Lmonotonic_ns
     tbnz x0, #63, .Ltsc_time_err
@@ -7109,42 +7592,8 @@ ENDF lang_rt_task_spawn_delayed
     mov x0, x22
     bl .Lref_inc
     cbnz x21, .Ltsc_delay_insert
-    /* Select target local FIFO round-robin across live workers. */
-    LOAD_ADDR x1, lang_rt_sched_rr_next
-    ldr x24, [x1]
-    add x2, x24, #1
-    str x2, [x1]
-    LOAD_ADDR x1, lang_rt_sched_live_workers
-    ldr x2, [x1]
-    cbz x2, .Ltsc_lq_idx0
-    udiv x3, x24, x2
-    msub x24, x3, x2, x24
-    b .Ltsc_lq_have_idx
-.Ltsc_lq_idx0:
-    mov x24, #0
-.Ltsc_lq_have_idx:
-    lsl x24, x24, #3
-    str xzr, [x22, #TCB_NEXT]
-    LOAD_ADDR x1, lang_rt_sched_lq_tail
-    ldr x2, [x1, x24]
-    cbz x2, .Ltsc_queue_empty
-    str x22, [x2, #TCB_NEXT]
-    str x22, [x1, x24]
-    b .Ltsc_queue_done
-.Ltsc_queue_empty:
-    LOAD_ADDR x1, lang_rt_sched_lq_head
-    str x22, [x1, x24]
-    LOAD_ADDR x1, lang_rt_sched_lq_tail
-    str x22, [x1, x24]
-.Ltsc_queue_done:
-    LOAD_ADDR x1, lang_rt_sched_lq_depth
-    ldr x2, [x1, x24]
-    add x2, x2, #1
-    str x2, [x1, x24]
-    LOAD_ADDR x1, lang_rt_sched_queue_depth
-    ldr x2, [x1]
-    add x2, x2, #1
-    str x2, [x1]
+    mov x0, x22
+    bl .Lqueue_task_locked
     b .Ltsc_committed
 .Ltsc_delay_insert:
     str xzr, [x22, #TCB_DELAY_NEXT]

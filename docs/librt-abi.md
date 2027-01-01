@@ -627,17 +627,16 @@ Semantics:
   TCB, and an untimed lock walks the owning threads' wait edges (bounded to
   `WFG_MAX_HOPS = 4096` hops) before parking. If the walk reaches the caller,
   lock returns `-EDEADLK` instead of blocking forever. Timed waits keep
-  their `-ETIMEDOUT` contract and do not run cycle detection. On x86-64 the
-  same graph covers untimed mutex, RwLock and `once_call` waits, plus
-  untimed task/thread joins; a cancelled TCB breaks the chain so cancellation
-  is not reported as a deadlock. Condvar and channel waits publish no edge
-  (they have no owner), and the AArch64 runtime still tracks only untimed
-  mutex waits.
+  their `-ETIMEDOUT` contract and do not run cycle detection. On both x86-64
+  and AArch64 the same graph covers untimed mutex, RwLock and `once_call`
+  waits, plus untimed task/thread joins; a cancelled TCB breaks the chain so
+  cancellation is not reported as a deadlock. Condvar and channel waits
+  publish no edge (they have no owner).
 - Unlocking a mutex not owned by the caller, or an unlocked mutex, is
   undefined behavior. Mutexes track an advisory owner tid and owner TCB;
   there is still no mutex poisoning, recursion detection, or strict fairness
-  handoff (on x86-64 an exiting thread clears its owner TCB from mutexes and
-  poisons RwLocks it still holds for writing).
+  handoff (on both architectures an exiting thread clears its owner TCB from
+  mutexes and poisons RwLocks it still holds for writing).
 
 ### RwLocks
 `lang_rt_rwlock_create`, `lang_rt_rwlock_read_lock`,
@@ -662,22 +661,21 @@ Semantics:
   `-ECANCELED` if the current thread/task is cancelled while blocked; a
   cancelled/timed-out writer decrements `RW_WAITERS` and bumps/wakes the
   epoch so readers blocked behind it are not stranded. The non-timed lock
-  calls are infinite-timeout and cancellation-aware. On x86-64 the lock
-  records the writer TCB and one tracked reader TCB; untimed waits join the
-  wait-for graph, and a waiter can observe `-EOWNERDEAD` if a writer exited
-  while still holding the lock (the writer recovery path unlocks and clears
-  the poison). Reader admission uses a turnstile (`RW_TURN`): readers
-  already waiting when a writer unlocks are admitted first, then writers,
-  so neither side starves indefinitely.
+  calls are infinite-timeout and cancellation-aware. On both x86-64 and
+  AArch64 the lock records the writer TCB and one tracked reader TCB; untimed
+  waits join the wait-for graph, and a waiter can observe `-EOWNERDEAD` if a
+  writer exited while still holding the lock (the writer recovery path
+  unlocks and clears the poison). Reader admission uses a turnstile
+  (`RW_TURN`): readers already waiting when a writer unlocks are admitted
+  first, then writers, so neither side starves indefinitely.
   `read_trylock`/`write_trylock` return 0 on success, `-EBUSY` if the lock
   is unavailable (writer active, or a pending writer for read trylock), or
   `-EINVAL`.
 - Unlocks validate ownership state and return 0 or `-EINVAL` (unlocking a
-  lock not held by this side, or a destroyed/stale handle). On x86-64 an
-  exiting thread poisons RwLocks it still holds for writing so a subsequent
-  waiter observes `-EOWNERDEAD` instead of hanging; AArch64 does not yet
-  implement owner tracking, poisoning, the wait graph or the reader
-  turnstile.
+  lock not held by this side, or a destroyed/stale handle). On both
+  architectures an exiting thread poisons RwLocks it still holds for writing
+  so a subsequent waiter observes `-EOWNERDEAD` instead of hanging, and
+  writer unlock is owner-checked for tracked-lock accounting.
 - `destroy` returns 0 only when there are no active readers, no active
   writer, and no waiting writers; otherwise `-EBUSY`. A successful destroy
   claims a destroyed state under the lock, wakes any waiters, unlinks the
@@ -1187,7 +1185,7 @@ QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
    modes under QEMU (`a` allocator/coalescing/realloc/string-free stats,
    `t` 4-thread allocator + str_free stress, `c` sleep-growth and repeated
    cancellation-latency stress), in addition to the freestanding assembly
-   selftest under QEMU in seven modes:
+   selftest under QEMU in ten modes:
    - `b`: ABI version, output/print/write/eprint formatting, bounds and
      checked 32/64-bit signed/unsigned arithmetic, memcpy/memset, heap
      alloc/realloc/free, `alloc(0)` uniqueness, deterministic allocator
@@ -1212,7 +1210,17 @@ QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
      restart with persisted worker count, deterministic work stealing across
      two workers (gate task + round-robin tiny tasks + stats/stack-pool
      assertions), and extended 4200-live-handle table capacity (slots >=4096,
-     lock/unlock and stale-handle checks).
+     lock/unlock and stale-handle checks);
+   - `q`: bounded worker pool growth with blocked tasks, dedicated timer
+     thread fan-out, cancellation, and graceful shutdown/reinit;
+   - `w`: raw frame-pointer backtrace walk fallback;
+   - `h`: runtime hardening — large-free `madvise(MADV_DONTNEED)` trimming
+     (reallocated interior pages read zero), RwLock writer-exit
+     `-EOWNERDEAD` poisoning and recovery for both `write_lock` and
+     `read_lock`, reader turnstile admission ahead of a pending writer,
+     RwLock/mutex wait-graph cycle detection, recursive `once_call`
+     self-deadlock (`-EDEADLK`), and cancelled join-chain breaking so a
+     cancel+join race does not falsely report `-EDEADLK`.
 
 ### TSan/pthread concurrency validation (best-effort)
 
@@ -1242,12 +1250,12 @@ supply the TSan runtime.
   direct ARM64/LLVM shared-runtime build pipelines). Freestanding only (no
   libc-linked dynamic profile or CRT/entry glue).
 - Tasks use a bounded worker pool (1..64 workers) with per-worker FIFO
-  local queues and round-robin work stealing; on x86-64 each local queue has
-  its own cache-line spinlock (lock order `sched_lock -> lq_lock`) while
-  queue enqueue/dequeue and stealing still use spinlocks rather than
-  lock-free deques (spawn/timer wake syscalls and task-completion join
-  wakeups are gated on sleeper/joiner counters), and there is no stackful
-  task suspension or migration of an
+  local queues and round-robin work stealing; on both x86-64 and AArch64
+  each local queue has its own cache-line spinlock (lock order `sched_lock ->
+  lq_lock`) while queue enqueue/dequeue and stealing still use spinlocks
+  rather than lock-free deques (spawn/timer wake syscalls and task-completion
+  join wakeups are gated on sleeper/joiner counters), and there is no
+  stackful task suspension or migration of an
   already-blocked task; tasks block OS workers while waiting. The pool
   grows helper workers up to the 64-worker cap when all live workers are
   parked in cancellable runtime waits with queued work, but tasks blocked
@@ -1295,11 +1303,13 @@ supply the TSan runtime.
   it cannot instrument `librt_x64.S` or `librt_arm64.S` itself. Objects must
   be naturally aligned for guaranteed atomicity.
 - Mutexes track an advisory owner tid/TCB and diagnose untimed self- and
-  cross-thread mutex wait cycles (`-EDEADLK`) by walking a bounded wait-for
-  graph; RwLocks have best-effort writer preference. Neither has poisoning,
-  recursion detection, strict fairness, or cross-wait-type deadlock
-  diagnostics (rwlock/condvar/channel/once waits do not join the wait graph;
-  untimed task/thread join cycles are also detected). Condvar waits can wake spuriously
+  cross-thread wait cycles (`-EDEADLK`) by walking a bounded wait-for graph;
+  both architectures share the same untimed wait graph across mutexes,
+  RwLocks, `once_call`, and task/thread joins, with cancelled TCBs breaking
+  the chain. RwLocks track writer/reader TCBs, poison on writer exit
+  (`-EOWNERDEAD`), and use a reader turnstile; mutexes still have no
+  poisoning, recursion detection, or fair handoff, and condvar/channel waits
+  publish no wait-graph edge. Condvar waits can wake spuriously
   (callers must loop on their predicate); timed waits exist but are built
   on relative monotonic deadlines and bounded futex slices rather than
   kernel hrtimers. `once_call` is not reentrant and concurrent destroy
@@ -1322,9 +1332,10 @@ supply the TSan runtime.
 - Allocator remains a bump + segregated-size-class/overflow free-list design
   with boundary-tag adjacent-block coalescing and a global spinlock (no
   per-thread arenas/caches or tracing GC, so single-spinlock contention and
-  some fragmentation remain possible); on x86-64 freeing a sufficiently
-  large block returns its pages to the kernel with `madvise(MADV_DONTNEED)`
-  while keeping the chunk reusable. It is not TSan-instrumented
+  some fragmentation remain possible); on both x86-64 and AArch64 freeing a
+  sufficiently large block returns its interior pages to the kernel with
+  `madvise(MADV_DONTNEED)` while keeping the chunk reusable. It is not
+  TSan-instrumented
   (freestanding asm build). ABI v6 adds safe double-free handling, a chunk
   registry, `lang_rt_heap_stats`, and validated `lang_rt_str_free`
   reclamation. The deterministic allocator stress covers classes, splitting,
@@ -1338,8 +1349,9 @@ supply the TSan runtime.
   resolves source symbols via `__lang_bt_meta`, with raw-address fallback
   for frames outside metadata. There is still no per-thread trap exit
   isolation (traps abort the process via `exit_group`).
-- The ARM64 runtime is covered by the assembly selftest plus the new
-  `stress_arm64.S` allocator/GC/multithread/cancellation stress under QEMU
+- The ARM64 runtime is covered by the assembly selftest (including the `h`
+  hardening mode for wait-graph/poison/turnstile/large-free trimming) plus
+  `stress_arm64.S` allocator/GC/multithread/cancellation stress under QEMU,
   and is selectable by the direct ARM64 backend via
   `lang build --backend=arm64 --runtime=shared` (and by the LLVM AArch64
   pipeline); there is still no ARM64 litmus/formal memory model validation
@@ -1362,16 +1374,17 @@ supply the TSan runtime.
 
 ## Remaining runtime work (follow-up checklist items)
 
-- Lock-free/relaxed per-worker deques for work stealing (current stealing
-  shares the scheduler spinlock), stackful task suspension so tasks can
-  suspend on channels/timers/mutexes without blocking workers, and
-  structured scopes (signal-based cancellation wakeups with a targeted
-  futex handshake now eliminate the former 50 us polling fallback slice;
-  lock-free Vyukov channel rings are implemented on both architectures). Worker growth covers cancellable waits and `sleep_ns`
+- Lock-free/relaxed per-worker deques for work stealing (both architectures
+  now use per-queue spinlocks for enqueue/dequeue/stealing), stackful task
+  suspension so tasks can suspend on channels/timers/mutexes without blocking
+  workers, and structured scopes (signal-based cancellation wakeups with a
+  targeted futex handshake now eliminate the former 50 us polling fallback
+  slice; lock-free Vyukov channel rings are implemented on both
+  architectures). Worker growth covers cancellable waits and `sleep_ns`
   when runnable work is pending (bounded by `TASK_MAX_WORKERS`), but a
-  cyclic wait through mutexes, channels, condvars, rwlocks or `once` can
-  still deadlock; untimed join cycles and untimed mutex-only wait cycles are
-  detected (`-EDEADLK`), while mixed-type/timed cycles are not. Timer
+  cyclic wait through condvars/channels or any timed wait can still
+  deadlock; untimed mutex/rwlock/once/join cycles are detected
+  (`-EDEADLK`), while mixed/timed cycles are not. Timer
   callbacks are dispatched to a detached helper thread per fire (inline
   fallback on `clone` failure), so a blocking callback no longer serializes
   later timers; dispatching callbacks onto pooled scheduler workers (so a
@@ -1386,11 +1399,10 @@ supply the TSan runtime.
   (LLVM uses a symbol-only table with frame-pointer unwinding). Remaining
   limits are frame-pointer dependence, no inlined-frame reconstruction, and
   no symbolization for external/system frames without metadata.
-- RwLock strict FIFO fairness (x86-64 has reader/writer turnstiles and
+- RwLock strict FIFO fairness (both runtimes have reader turnstiles and
   `-EOWNERDEAD` poisoning), mutex robustness/poisoning and fair handoff,
-  condvar/channel wait-graph edges, and porting the extended wait-for graph,
-  RwLock owner/poison/Turnstile support and per-queue scheduler locks to
-  AArch64; sparse/dynamic handle tables if workloads need more than 65536 live handles
+  and condvar/channel wait-graph edges; sparse/dynamic handle tables if
+  workloads need more than 65536 live handles
   per subsystem (the fixed 65536-slot tables are already extended from 4096
   compatibly in v5).
 - Language-level channel element typing integration (unbuffered rendezvous
@@ -1398,7 +1410,8 @@ supply the TSan runtime.
 - Startup/entry glue (`_start` stack/args/env, global init/fini ordering,
   cleanup/flush, `main` call) and dynamic-profile (libc-linked) librt variant.
 - Allocator refinement: per-thread arenas/caches and lock sharding, idle
-  chunk trimming beyond the x86-64 large-free `madvise`, debug poison/sentinel tracking, tracing/arena
+  chunk trimming beyond the large-free `madvise` on both architectures,
+  debug poison/sentinel tracking, tracing/arena
   reclamation strategies with documented roots, and automatic compiler
   emission of `lang_rt_str_free`/`lang_rt_free` for temporary strings and
   boxes (the v6 API/hook and stress tests are in place, but codegen does

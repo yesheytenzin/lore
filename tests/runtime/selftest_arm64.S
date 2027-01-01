@@ -10,6 +10,8 @@
 #   r : custom lang_rt_trap (exit 101)
 #   c : concurrency: threads, mutex, channels, rwlock, cond, once,
 #       tasks/scheduler, delayed tasks, timers, shutdown (concurrency-ok)
+#   h : runtime hardening: large-free trimming, rwlock poison/turnstile,
+#       wait graph (rwlock/mutex/once/join+cancel), owner tracking (harden-ok)
 
 .equ SYS_EXIT_GROUP, 94
 
@@ -34,6 +36,7 @@
 .Ls_basic_ok:   .ascii "basic-ok\n"
 .Ls_conc_ok:    .ascii "concurrency-ok\n"
 .Ls_bounded_ok: .ascii "bounded-ok\n"
+.Ls_harden_ok:  .ascii "harden-ok\n"
 .Ls_fail:       .ascii "FAIL "
 .Ls_got:        .ascii " got="
 .Ls_want:       .ascii " want="
@@ -113,6 +116,25 @@
 .Lgb_block_ready:  .zero 8
 .Lgb_block_result: .zero 8
 .Lgb_grow_counter: .zero 8
+# Hardening-mode globals.
+.Lh_rwlock:        .zero 8
+.Lh_mutex:         .zero 8
+.Lh_once:          .zero 8
+.Lh_once_self_result: .zero 8
+.Lh_turn_writer_order: .zero 8
+.Lh_turn_reader_order: .zero 8
+.Lh_turn_writer_started: .zero 8
+.Lh_turn_reader_started: .zero 8
+.Lh_turn_next_order: .zero 8
+.Lh_cycle_ready_a: .zero 8
+.Lh_cycle_ready_b: .zero 8
+.Lh_cycle_res_a:   .zero 8
+.Lh_cycle_res_b:   .zero 8
+.Lh_cj_a_handle:   .zero 8
+.Lh_cj_a_ready:    .zero 8
+.Lh_cj_t_started:  .zero 8
+.Lh_cj_a_join_res: .zero 8
+.Lh_cj_t_join_res: .zero 8
 
 .section .text
 
@@ -142,6 +164,8 @@ _start:
     b.eq .Lmode_concurrency
     cmp w0, #113            /* 'q' bounded/blocked/timer/cancel */
     b.eq .Lmode_bounded
+    cmp w0, #104            /* 'h' hardening */
+    b.eq .Lmode_hardening
     cmp w0, #119            /* 'w' raw frame-pointer walk */
     b.eq .Lmode_fp_backtrace
     b .Lmode_basic
@@ -1490,6 +1514,587 @@ fp_bt_outer:
 
     LOAD_ADDR x0, .Ls_bounded_ok
     mov x1, #11
+    bl lang_rt_print_str
+    mov x0, #0
+    bl lang_rt_exit
+
+
+/* ---- Hardening mode workers ----------------------------------------- */
+
+/* RwLock writer that exits while still holding the write lock. */
+.Lh_poison_writer:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_lock
+    mov x1, #0
+    ASSERT_EQ 500
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Turnstile writer: publish started, take write lock, record order. */
+.Lh_turn_writer:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, .Lh_turn_writer_started
+    mov x2, #1
+    stlr x2, [x1]
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_lock
+    mov x1, #0
+    ASSERT_EQ 505
+    LOAD_ADDR x0, .Lh_turn_next_order
+    mov x1, #1
+    mov w2, #4
+    bl lang_rt_atomic_fetch_add_i64
+    LOAD_ADDR x1, .Lh_turn_writer_order
+    str x0, [x1]
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_unlock
+    mov x1, #0
+    ASSERT_EQ 506
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Turnstile reader: publish started, take read lock, hold briefly. */
+.Lh_turn_reader:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, .Lh_turn_reader_started
+    mov x2, #1
+    stlr x2, [x1]
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_lock
+    mov x1, #0
+    ASSERT_EQ 507
+    LOAD_ADDR x0, .Lh_turn_next_order
+    mov x1, #1
+    mov w2, #4
+    bl lang_rt_atomic_fetch_add_i64
+    LOAD_ADDR x1, .Lh_turn_reader_order
+    str x0, [x1]
+    ldr x0, =50000000
+    bl lang_rt_sleep_ns
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_unlock
+    mov x1, #0
+    ASSERT_EQ 508
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* RwLock/mutex wait graph cycle worker A: holds rwlock, then mutex. */
+.Lh_cycle_rw_worker:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_lock
+    mov x1, #0
+    ASSERT_EQ 530
+    LOAD_ADDR x1, .Lh_cycle_ready_a
+    mov x2, #1
+    stlr x2, [x1]
+.Lh_ca_wait_b:
+    LOAD_ADDR x1, .Lh_cycle_ready_b
+    ldar x2, [x1]
+    cbnz x2, .Lh_ca_go
+    bl lang_rt_thread_yield
+    b .Lh_ca_wait_b
+.Lh_ca_go:
+    LOAD_ADDR x1, .Lh_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_lock
+    mov x19, x0
+    cbnz x19, .Lh_ca_unlock_rw
+    LOAD_ADDR x1, .Lh_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_unlock
+    mov x1, #0
+    ASSERT_EQ 531
+.Lh_ca_unlock_rw:
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_unlock
+    mov x1, #0
+    ASSERT_EQ 532
+    LOAD_ADDR x1, .Lh_cycle_res_a
+    str x19, [x1]
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* RwLock/mutex wait graph cycle worker B: holds mutex, then rwlock. */
+.Lh_cycle_mutex_worker:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, .Lh_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_lock
+    mov x1, #0
+    ASSERT_EQ 533
+    LOAD_ADDR x1, .Lh_cycle_ready_b
+    mov x2, #1
+    stlr x2, [x1]
+.Lh_cb_wait_a:
+    LOAD_ADDR x1, .Lh_cycle_ready_a
+    ldar x2, [x1]
+    cbnz x2, .Lh_cb_go
+    bl lang_rt_thread_yield
+    b .Lh_cb_wait_a
+.Lh_cb_go:
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_lock
+    mov x19, x0
+    cbnz x19, .Lh_cb_unlock_m
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_unlock
+    mov x1, #0
+    ASSERT_EQ 534
+.Lh_cb_unlock_m:
+    LOAD_ADDR x1, .Lh_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_unlock
+    mov x1, #0
+    ASSERT_EQ 535
+    LOAD_ADDR x1, .Lh_cycle_res_b
+    str x19, [x1]
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Once init that recursively calls once_call on the same once handle. */
+.Lh_once_self_init:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, .Lh_once
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lh_once_noop_init
+    mov x2, #0
+    bl lang_rt_once_call
+    LOAD_ADDR x1, .Lh_once_self_result
+    str x0, [x1]
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+.Lh_once_noop_init:
+    ret
+
+/* Cancel+join helper A: spawns a joiner of itself, cancels then joins it. */
+.Lh_cj_thread_a:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+.Lh_cja_wait_ready:
+    LOAD_ADDR x1, .Lh_cj_a_ready
+    ldar x2, [x1]
+    cbz x2, .Lh_cja_wait_ready
+    LOAD_ADDR x0, .Lh_cj_thread_t
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    mov x19, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 560
+.Lh_cja_wait_t:
+    LOAD_ADDR x1, .Lh_cj_t_started
+    ldar x2, [x1]
+    cbnz x2, .Lh_cja_t_started
+    bl lang_rt_thread_yield
+    b .Lh_cja_wait_t
+.Lh_cja_t_started:
+    ldr x0, =15000000
+    bl lang_rt_sleep_ns
+    mov x0, x19
+    bl lang_rt_thread_cancel
+    mov x1, #0
+    ASSERT_EQ 561
+    mov x0, x19
+    bl lang_rt_thread_join
+    LOAD_ADDR x1, .Lh_cj_a_join_res
+    str x0, [x1]
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Cancel+join helper T: joins its spawner A (handle in global). */
+.Lh_cj_thread_t:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    LOAD_ADDR x1, .Lh_cj_t_started
+    mov x2, #1
+    stlr x2, [x1]
+    LOAD_ADDR x1, .Lh_cj_a_handle
+    ldar x0, [x1]
+    bl lang_rt_thread_join
+    LOAD_ADDR x1, .Lh_cj_t_join_res
+    str x0, [x1]
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* ---- Hardening mode -------------------------------------------------- */
+
+.Lmode_hardening:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+
+    /* Large free trims interior pages: reallocated block reads zero. */
+    ldr x0, =400000
+    bl lang_rt_alloc
+    mov x19, x0
+    cmp x19, #0
+    cset x0, ne
+    mov x1, #1
+    ASSERT_EQ 501
+    ldr x20, =0xa5a5a5a5a5a5a5a5
+    ldr x22, =131072
+    str x20, [x19, x22]
+    ldr x22, =196608
+    str x20, [x19, x22]
+    ldr x22, =262144
+    str x20, [x19, x22]
+    ldr x22, =327680
+    str x20, [x19, x22]
+    mov x0, x19
+    bl lang_rt_free
+    ldr x0, =400000
+    bl lang_rt_alloc
+    mov x21, x0
+    cmp x21, x19
+    cset x0, eq
+    mov x1, #1
+    ASSERT_EQ 502
+    ldr x22, =131072
+    ldr x0, [x21, x22]
+    mov x1, #0
+    ASSERT_EQ 503
+    ldr x22, =196608
+    ldr x0, [x21, x22]
+    mov x1, #0
+    ASSERT_EQ 504
+    ldr x22, =262144
+    ldr x0, [x21, x22]
+    mov x1, #0
+    ASSERT_EQ 508
+    ldr x22, =327680
+    ldr x0, [x21, x22]
+    mov x1, #0
+    ASSERT_EQ 509
+    mov x0, x21
+    bl lang_rt_free
+
+    /* RwLock writer exit poisons; write_lock/read_lock see -EOWNERDEAD;
+     * write_unlock recovers and clears the poison. */
+    bl lang_rt_rwlock_create
+    LOAD_ADDR x1, .Lh_rwlock
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 510
+    LOAD_ADDR x0, .Lh_poison_writer
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    mov x19, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 511
+    mov x0, x19
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 512
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_lock
+    mov x1, #-130
+    ASSERT_EQ 513
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_unlock
+    mov x1, #0
+    ASSERT_EQ 514
+    /* Second writer exit; a blocked reader observes the poison too. */
+    LOAD_ADDR x0, .Lh_poison_writer
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    mov x19, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 515
+    mov x0, x19
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 516
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_lock
+    mov x1, #-130
+    ASSERT_EQ 517
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_unlock
+    mov x1, #0
+    ASSERT_EQ 518
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_lock
+    mov x1, #0
+    ASSERT_EQ 519
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_unlock
+    mov x1, #0
+    ASSERT_EQ 520
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_destroy
+    mov x1, #0
+    ASSERT_EQ 521
+
+    /* Reader turnstile: queued readers are admitted before the pending
+     * writer when the active writer unlocks. */
+    bl lang_rt_rwlock_create
+    LOAD_ADDR x1, .Lh_rwlock
+    str x0, [x1]
+    LOAD_ADDR x1, .Lh_turn_writer_order
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lh_turn_reader_order
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lh_turn_writer_started
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lh_turn_reader_started
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lh_turn_next_order
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_lock
+    mov x1, #0
+    ASSERT_EQ 522
+    LOAD_ADDR x0, .Lh_turn_writer
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    mov x19, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 523
+.Lh_turn_wait_w:
+    LOAD_ADDR x1, .Lh_turn_writer_started
+    ldar x2, [x1]
+    cbnz x2, .Lh_turn_w_started
+    bl lang_rt_thread_yield
+    b .Lh_turn_wait_w
+.Lh_turn_w_started:
+    ldr x0, =20000000
+    bl lang_rt_sleep_ns
+    LOAD_ADDR x0, .Lh_turn_reader
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    mov x20, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 524
+.Lh_turn_wait_r:
+    LOAD_ADDR x1, .Lh_turn_reader_started
+    ldar x2, [x1]
+    cbnz x2, .Lh_turn_r_started
+    bl lang_rt_thread_yield
+    b .Lh_turn_wait_r
+.Lh_turn_r_started:
+    ldr x0, =20000000
+    bl lang_rt_sleep_ns
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_unlock
+    mov x1, #0
+    ASSERT_EQ 525
+    mov x0, x19
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 526
+    mov x0, x20
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 527
+    LOAD_ADDR x1, .Lh_turn_reader_order
+    ldr x0, [x1]
+    mov x1, #0
+    ASSERT_EQ 528
+    LOAD_ADDR x1, .Lh_turn_writer_order
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 529
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_destroy
+    mov x1, #0
+    ASSERT_EQ 558
+
+    /* RwLock/mutex wait graph cycle: one waiter returns -EDEADLK. */
+    bl lang_rt_mutex_create
+    LOAD_ADDR x1, .Lh_mutex
+    str x0, [x1]
+    bl lang_rt_rwlock_create
+    LOAD_ADDR x1, .Lh_rwlock
+    str x0, [x1]
+    LOAD_ADDR x1, .Lh_cycle_ready_a
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lh_cycle_ready_b
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lh_cycle_res_a
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lh_cycle_res_b
+    str xzr, [x1]
+    LOAD_ADDR x0, .Lh_cycle_rw_worker
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    mov x19, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 536
+    LOAD_ADDR x0, .Lh_cycle_mutex_worker
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    mov x20, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 537
+    mov x0, x19
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 538
+    mov x0, x20
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 539
+    mov x21, #0             /* any -EDEADLK observed? */
+    LOAD_ADDR x1, .Lh_cycle_res_a
+    ldr x0, [x1]
+    cbz x0, 1f
+    mov x1, #-35
+    ASSERT_EQ 540
+    mov x21, #1
+1:
+    LOAD_ADDR x1, .Lh_cycle_res_b
+    ldr x0, [x1]
+    cbz x0, 2f
+    mov x1, #-35
+    ASSERT_EQ 541
+    mov x21, #1
+2:
+    cbnz x21, 3f
+    mov x0, #1
+    mov x1, #0
+    ASSERT_EQ 542
+3:
+    LOAD_ADDR x1, .Lh_rwlock
+    ldr x0, [x1]
+    bl lang_rt_rwlock_destroy
+    mov x1, #0
+    ASSERT_EQ 543
+    LOAD_ADDR x1, .Lh_mutex
+    ldr x0, [x1]
+    bl lang_rt_mutex_destroy
+    mov x1, #0
+    ASSERT_EQ 544
+
+    /* Once wait graph: recursive once_call on the same handle reports
+     * -EDEADLK instead of hanging, and the outer once still completes. */
+    bl lang_rt_once_create
+    LOAD_ADDR x1, .Lh_once
+    str x0, [x1]
+    LOAD_ADDR x1, .Lh_once_self_result
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lh_once
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lh_once_self_init
+    mov x2, #0
+    bl lang_rt_once_call
+    mov x1, #0
+    ASSERT_EQ 545
+    LOAD_ADDR x1, .Lh_once_self_result
+    ldr x0, [x1]
+    mov x1, #-35
+    ASSERT_EQ 546
+    LOAD_ADDR x1, .Lh_once
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lh_once_noop_init
+    mov x2, #0
+    bl lang_rt_once_call
+    mov x1, #0
+    ASSERT_EQ 547
+    LOAD_ADDR x1, .Lh_once
+    ldr x0, [x1]
+    bl lang_rt_once_destroy
+    mov x1, #0
+    ASSERT_EQ 548
+
+    /* Cancel+join: a cancelled joiner breaks the join chain so joining it
+     * does not falsely report -EDEADLK. */
+    LOAD_ADDR x1, .Lh_cj_a_ready
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lh_cj_t_started
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lh_cj_a_join_res
+    str xzr, [x1]
+    LOAD_ADDR x1, .Lh_cj_t_join_res
+    str xzr, [x1]
+    LOAD_ADDR x0, .Lh_cj_thread_a
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    mov x19, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 550
+    LOAD_ADDR x1, .Lh_cj_a_handle
+    str x19, [x1]
+    LOAD_ADDR x1, .Lh_cj_a_ready
+    mov x2, #1
+    stlr x2, [x1]
+    mov x0, x19
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 551
+    LOAD_ADDR x1, .Lh_cj_a_join_res
+    ldr x0, [x1]
+    mov x1, #0
+    ASSERT_EQ 552
+    LOAD_ADDR x1, .Lh_cj_t_join_res
+    ldr x0, [x1]
+    mov x1, #-125
+    ASSERT_EQ 553
+
+    LOAD_ADDR x0, .Ls_harden_ok
+    mov x1, #10
     bl lang_rt_print_str
     mov x0, #0
     bl lang_rt_exit
