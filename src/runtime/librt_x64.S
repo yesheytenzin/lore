@@ -47,6 +47,19 @@
 .equ HEAP_FLAG_CACHED, 2   /* block parked in a per-thread magazine */
 .equ HEAP_FLAG_MASK, 15
 .equ HEAP_PREV_MASK, -16
+.equ HEAP_CAP_MASK, -16
+/* Sharded allocator arenas (16 cache-line-aligned arenas).  Each block
+ * header stores capacity (bits 4..63, multiple of 16) | arena_id (bits 0..3)
+ * at payload-16 so cross-thread frees, realloc, str_free, and thread-exit
+ * magazine flushes route directly to the owning arena's lock. */
+.equ HEAP_ARENA_COUNT, 16
+.equ HEAP_ARENA_MASK, 15
+.equ HEAP_ARENA_LOCK, 0
+.equ HEAP_ARENA_CUR, 8
+.equ HEAP_ARENA_END, 16
+.equ HEAP_ARENA_FREE_HEAD, 24
+.equ HEAP_ARENA_FREE_SMALL, 32
+.equ HEAP_ARENA_STRIDE, 2112 /* 32 + 256*8 = 2080, padded to 64B multiple */
 /* Per-thread exact-size magazines (blocks <= HEAP_CACHE_MAX, 16-byte
  * classes) keep hot alloc/free off the global heap spinlock.  Blocks stay
  * in their chunk (with HEAP_FLAG_CACHED) so str_free validation and chunk
@@ -67,6 +80,7 @@
 .equ MADV_DONTNEED, 4
 
 /* Linux errno values returned as negative int64 status codes. */
+.equ ERR_EPERM, 1
 .equ ERR_EINTR, 4
 .equ ERR_EAGAIN, 11
 .equ ERR_ENOMEM, 12
@@ -142,13 +156,16 @@
 .equ TCB_HELD, 164          /* u32: locks recorded as owned; owner-only access */
 .equ TCB_WAIT_AUX, 168      /* u64: per-edge auxiliary holder pointer
                              * (condvar associated mutex object, graph lock) */
-.equ TCB_TASK_STRUCT_BYTES, 176
+.equ TCB_WAIT_NEXT, 176     /* u64: next TCB in cond/chan waiter list (graph lock) */
+.equ TCB_WAIT_PREV, 184     /* u64: prev TCB in cond/chan waiter list (graph lock) */
+.equ TCB_TASK_STRUCT_BYTES, 192
 .equ TCB_FRAMES, 192        /* 256 * 8 pointer entries (thread/worker TCB);
                              * must not overlap the wait fields above */
 .equ TCB_ALLOC_HEAD, 2240   /* per-OS-thread allocator magazine heads:
                              * HEAP_CACHE_CLASSES * 8 bytes (payload ptr) */
 .equ TCB_ALLOC_NEXT, 2496   /* per-OS-thread magazine counts:
                              * HEAP_CACHE_CLASSES bytes */
+.equ TCB_ARENA_ID, 2528     /* u32: 0 = unassigned, 1..16 = home arena_id + 1 */
 .equ TCB_PAGE_BYTES, 4096
 .equ THREAD_STACK_BYTES, 524288
 .equ THREAD_STACK_TOTAL, (THREAD_STACK_BYTES + PAGE_BYTES)
@@ -219,16 +236,28 @@
 .equ CHAN_SLOT_LEN, 8
 .equ CHAN_SLOT_SEQ, 16
 
-/* Mutex layout (allocated with lang_rt_alloc). */
+/* Mutex layout (allocated with lang_rt_alloc).  Protected by MUTEX_LOCK
+ * for fair FIFO turnstile handoff, owner-checked unlock, recursion detection,
+ * and owner-death poisoning (-EOWNERDEAD). */
 .equ MUTEX_REF, 0           /* u64 atomic reference count (OBJ_REF) */
-.equ MUTEX_WORD, 8          /* u32: 0 unlocked, 1 locked, 3 locked+waiters,
-                             * 0x80000000 destroyed sentinel */
-.equ MUTEX_OWNER, 16        /* u32: tid of the owning thread (0 = none);
-                             * self-deadlock diagnostics only */
-.equ MUTEX_OWNER_TCB, 24     /* u64: owning thread TCB (0 = none); wait graph */
-.equ MUTEX_STRUCT_BYTES, 32
-.equ MUTEX_WAITER, 2
+.equ MUTEX_LOCK, 8          /* u32 internal spinlock */
+.equ MUTEX_STATE, 12        /* u32: 0 unlocked, 1 locked, 0x80000000 destroyed */
+.equ MUTEX_OWNER, 16        /* u32: tid of the owning thread (0 = none) */
+.equ MUTEX_POISON, 20       /* u32: 1 if owner exited while holding lock */
+.equ MUTEX_OWNER_TCB, 24    /* u64: owning thread TCB (0 = none); wait graph */
+.equ MUTEX_WAIT_HEAD, 32    /* u64: head of FIFO MutexWaiter queue */
+.equ MUTEX_WAIT_TAIL, 40    /* u64: tail of FIFO MutexWaiter queue */
+.equ MUTEX_WAITERS, 48      /* u32: queued FIFO waiter count */
+.equ MUTEX_STRUCT_BYTES, 64
 .equ MUTEX_DESTROYED, 0x80000000
+
+/* Stack-allocated FIFO turnstile waiter node (32 bytes, 16-byte aligned). */
+.equ MW_NEXT, 0             /* u64: next waiter node */
+.equ MW_PREV, 8             /* u64: prev waiter node */
+.equ MW_TCB, 16             /* u64: waiter .Lcancel_tcb */
+.equ MW_TID, 24             /* u32: waiter kernel tid */
+.equ MW_STATE, 28           /* u32 futex: 0 waiting, 1 handed off, 2 poisoned */
+.equ MW_BYTES, 32
 
 /* RwLock layout (allocated with lang_rt_alloc; spinlock + futex epoch). */
 .equ RW_REF, 0              /* u64 atomic reference count (OBJ_REF) */
@@ -254,6 +283,8 @@
 .equ WFG_COND, 5
 .equ WFG_CHAN_SEND, 6
 .equ WFG_CHAN_RECV, 7
+.equ WFG_KIND_MASK, 0xff
+.equ WFG_FLAG_TIMED, 0x100
 .equ WFG_MAX_HOPS, 4096
 
 /* Condvar layout (allocated with lang_rt_alloc). */
@@ -338,7 +369,9 @@
 
 .section .bss
 .align 4
-lang_rt_heap_lock:
+lang_rt_chunk_reg_lock:
+    .zero 4
+lang_rt_heap_next_arena:
     .zero 4
 lang_rt_tls_ready:
     .zero 4
@@ -349,19 +382,11 @@ lang_rt_cancel_sig_installed:
 .align 8
 lang_rt_cancel_sig_old:
     .zero 32
+.align 64
+lang_rt_heap_arenas:
+    .zero (HEAP_ARENA_COUNT * HEAP_ARENA_STRIDE)
 .align 8
-lang_rt_heap_cur:
-    .zero 8
-lang_rt_heap_end:
-    .zero 8
-lang_rt_heap_prev_total:
-    .zero 8
-lang_rt_free_head:
-    .zero 8
-.align 8
-lang_rt_free_small:
-    .zero (HEAP_SMALL_CLASSES * 8)
-/* Heap reclamation stats + chunk range registry (all under heap_lock). */
+/* Heap reclamation stats (atomic) + chunk range registry (under chunk_reg_lock). */
 lang_rt_heap_chunk_bytes:
     .zero 8
 lang_rt_heap_live_bytes:
@@ -384,6 +409,8 @@ lang_rt_heap_chunks_base:
     .zero (HEAP_CHUNK_RECORDS * 8)
 lang_rt_heap_chunks_len:
     .zero (HEAP_CHUNK_RECORDS * 8)
+lang_rt_heap_chunks_arena:
+    .zero HEAP_CHUNK_RECORDS
 .align 16
 lang_rt_main_tcb:
     .zero 4096
@@ -1469,11 +1496,50 @@ lang_rt_memset:
     addq $8, %rsp
     ret
 
+/* Compute arena struct pointer for arena_id in rdi (0..HEAP_ARENA_COUNT-1).
+ * Returns rax = &lang_rt_heap_arenas[rdi].  Clobbers rax, rcx. */
+.Lalloc_arena_ptr:
+    imulq $HEAP_ARENA_STRIDE, %rdi, %rax
+    leaq lang_rt_heap_arenas(%rip), %rcx
+    addq %rcx, %rax
+    ret
+
+/* Return the current OS thread's home arena index (0..HEAP_ARENA_COUNT-1).
+ * Main thread always uses arena 0 for deterministic single-thread layout;
+ * spawned threads/workers lazily claim round-robin arenas in TCB_ARENA_ID.
+ * Clobbers rax, rcx, rdx, r11. */
+.Lalloc_cur_arena_id:
+    call .Lalloc_cache_tcb
+    testq %rax, %rax
+    jz .Laca_zero
+    leaq lang_rt_main_tcb(%rip), %rcx
+    cmpq %rcx, %rax
+    je .Laca_zero
+    movl TCB_ARENA_ID(%rax), %edx
+    testl %edx, %edx
+    jz .Laca_assign
+    leal -1(%rdx), %eax
+    ret
+.Laca_assign:
+    movl $1, %edx
+    lock xaddl %edx, lang_rt_heap_next_arena(%rip)
+    incl %edx
+    andl $HEAP_ARENA_MASK, %edx
+    leal 1(%rdx), %ecx
+    movl %ecx, TCB_ARENA_ID(%rax)
+    movl %edx, %eax
+    ret
+.Laca_zero:
+    xorl %eax, %eax
+    ret
+
 /* void *lang_rt_alloc(uint64_t size) */
 .globl lang_rt_alloc
 .type lang_rt_alloc, @function
 lang_rt_alloc:
     pushq %rbx
+    pushq %r12
+    pushq %r13
     movq %rdi, %rbx
     /* Thread-local magazine fast path for small exact-size classes. */
     call .Lalloc_cache_tcb
@@ -1498,7 +1564,7 @@ lang_rt_alloc:
     movq (%rcx), %r9
     movq %r9, TCB_ALLOC_HEAD(%rax,%rdx,8)
     decb TCB_ALLOC_NEXT(%rax,%rdx,1)
-    andq $-3, -8(%rcx)
+    lock andq $-3, -8(%rcx)
     movq %rcx, %r9            /* payload */
     lock addq %r8, lang_rt_heap_live_bytes(%rip)
     movq lang_rt_heap_live_bytes(%rip), %rcx
@@ -1511,17 +1577,28 @@ lang_rt_alloc:
 .Lalloc_fast_stats:
     lock incq lang_rt_heap_alloc_count(%rip)
     movq %r9, %rax
+    popq %r13
+    popq %r12
     popq %rbx
     ret
 .Lalloc_global:
-    leaq lang_rt_heap_lock(%rip), %rdi
+    call .Lalloc_cur_arena_id
+    movl %eax, %r12d          /* arena_id */
+    movq %rax, %rdi
+    call .Lalloc_arena_ptr
+    movq %rax, %r13           /* arena_ptr */
+    leaq HEAP_ARENA_LOCK(%r13), %rdi
     call .Lspin_lock
     movq %rbx, %rdi
+    movq %r13, %rsi
+    movl %r12d, %edx
     call .Lalloc_core
     movq %rax, %rbx
-    leaq lang_rt_heap_lock(%rip), %rdi
+    leaq HEAP_ARENA_LOCK(%r13), %rdi
     call .Lspin_unlock
     movq %rbx, %rax
+    popq %r13
+    popq %r12
     popq %rbx
     ret
 .size lang_rt_alloc, .-lang_rt_alloc
@@ -1543,14 +1620,16 @@ lang_rt_alloc:
     jne .Lhps_loop
     ret
 
-/* Internal unlocked allocator core; caller holds lang_rt_heap_lock.
+/* Internal unlocked allocator core; caller holds arena's HEAP_ARENA_LOCK.
+ * rdi = requested size, rsi = arena_ptr, edx = arena_id (0..15).
  *
  * Block layout (boundary-tagged for coalescing):
- *   payload - 16 : capacity in bytes (multiple of 16; 0 = chunk sentinel)
+ *   payload - 16 : capacity (bits 4..63, multiple of 16; 0 = chunk sentinel)
+ *                  | arena_id (bits 0..3)
  *   payload - 8  : prev_total (previous block's 16+capacity, low 4 bits 0)
- *                  | HEAP_FLAG_FREE (bit 0 set while on a free list)
+ *                  | HEAP_FLAG_FREE (bit 0) | HEAP_FLAG_CACHED (bit 1)
  *   payload      : user data; when free, [0]=next, [8]=prev free-list links
- * Every chunk ends with a 16-byte sentinel header at lang_rt_heap_end so the
+ * Every chunk ends with a 16-byte sentinel header at HEAP_ARENA_END so the
  * next physical block header is always valid and prev_total is maintainable.
  */
 .Lalloc_core:
@@ -1559,6 +1638,11 @@ lang_rt_alloc:
     pushq %r13
     pushq %r14
     pushq %r15
+    pushq %rbp
+    subq $8, %rsp
+    movq %rsi, %rbp           /* arena_ptr */
+    movl %edx, %edx
+    movq %rdx, 0(%rsp)        /* arena_id */
     movq %rdi, %rax
     testq %rax, %rax
     jnz .Lalloc_nonzero
@@ -1580,7 +1664,7 @@ lang_rt_alloc:
     movq %r12, %r15
     shrq $4, %r15
     decq %r15                 /* class = capacity/16 - 1 */
-    leaq lang_rt_free_small(%rip), %rbx
+    leaq HEAP_ARENA_FREE_SMALL(%rbp), %rbx
 .Lalloc_small_scan:
     cmpq $HEAP_SMALL_CLASSES, %r15
     jae .Lalloc_large_search
@@ -1597,17 +1681,22 @@ lang_rt_alloc:
     movq $0, 8(%rax)
 .Lsmall_len_head:
     movq -16(%rcx), %rdx
+    andq $HEAP_CAP_MASK, %rdx
     movq %rdx, %rax
     subq %r12, %rax           /* excess capacity */
     cmpq $32, %rax            /* need 16B header + >=16B remainder */
     jb .Lalloc_return_block
     subq $16, %rax            /* remainder payload capacity */
-    movq %r12, -16(%rcx)      /* shrink taken block to requested capacity */
+    movq %r12, %rsi
+    orq 0(%rsp), %rsi
+    movq %rsi, -16(%rcx)      /* shrink taken block to requested capacity */
     andq $-2, -8(%rcx)        /* clear free flag on taken block */
     movq %rcx, %r14
     leaq (%rcx,%r12), %rdx    /* remainder header */
     leaq 16(%rdx), %rdi       /* remainder payload */
-    movq %rax, (%rdx)
+    movq %rax, %rsi
+    orq 0(%rsp), %rsi
+    movq %rsi, (%rdx)
     leaq 16(%r12), %rsi
     movq %rsi, 8(%rdx)        /* remainder prev_total = taken total */
     leaq (%rdi,%rax), %r8     /* following header */
@@ -1615,6 +1704,7 @@ lang_rt_alloc:
     movq %r8, %rdi
     call .Lhdr_prev_set       /* following prev_total = remainder total */
     leaq 16(%r14,%r12), %rdi  /* remainder payload */
+    movq %rbp, %rsi
     call .Lfree_insert_core
     movq %r14, %rax
     jmp .Lalloc_ret
@@ -1622,12 +1712,13 @@ lang_rt_alloc:
     /* Large requests: first-fit search of the overflow free list, split
      * excess into the appropriate small/overflow list. */
 .Lalloc_large_search:
-    leaq lang_rt_free_head(%rip), %rbx
+    leaq HEAP_ARENA_FREE_HEAD(%rbp), %rbx
     movq (%rbx), %rcx
 .Lalloc_search:
     testq %rcx, %rcx
     jz .Lalloc_bump
     movq -16(%rcx), %rax
+    andq $HEAP_CAP_MASK, %rax
     cmpq %r12, %rax
     jae .Lalloc_take
     movq %rcx, %rbx           /* rbx = previous node payload */
@@ -1638,7 +1729,7 @@ lang_rt_alloc:
     movq %rax, (%rbx)
     testq %rax, %rax
     jz .Ltake_unlinked
-    leaq lang_rt_free_head(%rip), %rdx
+    leaq HEAP_ARENA_FREE_HEAD(%rbp), %rdx
     cmpq %rdx, %rbx
     je .Ltake_zero_prev
     movq %rbx, 8(%rax)
@@ -1647,17 +1738,22 @@ lang_rt_alloc:
     movq $0, 8(%rax)
 .Ltake_unlinked:
     movq -16(%rcx), %rdx
+    andq $HEAP_CAP_MASK, %rdx
     movq %rdx, %rax
     subq %r12, %rax
     cmpq $32, %rax
     jb .Lalloc_return_block
     subq $16, %rax
-    movq %r12, -16(%rcx)
+    movq %r12, %rsi
+    orq 0(%rsp), %rsi
+    movq %rsi, -16(%rcx)
     andq $-2, -8(%rcx)
     movq %rcx, %r14
     leaq (%rcx,%r12), %rdx
     leaq 16(%rdx), %rdi
-    movq %rax, (%rdx)
+    movq %rax, %rsi
+    orq 0(%rsp), %rsi
+    movq %rsi, (%rdx)
     leaq 16(%r12), %rsi
     movq %rsi, 8(%rdx)
     leaq (%rdi,%rax), %r8
@@ -1665,6 +1761,7 @@ lang_rt_alloc:
     movq %r8, %rdi
     call .Lhdr_prev_set
     leaq 16(%r14,%r12), %rdi  /* remainder payload */
+    movq %rbp, %rsi
     call .Lfree_insert_core
     movq %r14, %rax
     jmp .Lalloc_ret
@@ -1674,16 +1771,18 @@ lang_rt_alloc:
     jmp .Lalloc_ret
 
 .Lalloc_bump:
-    movq lang_rt_heap_cur(%rip), %rax
-    movq lang_rt_heap_end(%rip), %rdx
+    movq HEAP_ARENA_CUR(%rbp), %rax
+    movq HEAP_ARENA_END(%rbp), %rdx
     movq %rax, %r14
     addq %r13, %r14
     jc .Lalloc_newchunk
     cmpq %rdx, %r14
     ja .Lalloc_newchunk
-    movq %r14, lang_rt_heap_cur(%rip)
+    movq %r14, HEAP_ARENA_CUR(%rbp)
     movq 8(%rax), %rcx        /* boundary sentinel prev_total */
-    movq %r12, (%rax)         /* capacity at header */
+    movq %r12, %rsi
+    orq 0(%rsp), %rsi
+    movq %rsi, (%rax)         /* capacity | arena_id at header */
     movq %rcx, 8(%rax)        /* prev_total, free bit clear */
     movq $0, (%r14)           /* new zero-cap boundary sentinel */
     movq %r13, 8(%r14)
@@ -1713,17 +1812,21 @@ lang_rt_alloc:
     jae .Lalloc_fail
     movq %rax, %r14           /* chunk base */
     leaq (%r14, %r13), %rcx
-    movq %rcx, lang_rt_heap_cur(%rip)
+    movq %rcx, HEAP_ARENA_CUR(%rbp)
     leaq -16(%r14,%rbx), %r8  /* sentinel header near end of chunk */
-    movq %r8, lang_rt_heap_end(%rip)
-    movq %r12, (%r14)
+    movq %r8, HEAP_ARENA_END(%rbp)
+    movq %r12, %rsi
+    orq 0(%rsp), %rsi
+    movq %rsi, (%r14)
     movq $0, 8(%r14)          /* first block prev_total = 0 */
     movq $0, (%r8)            /* chunk-end sentinel capacity 0 */
     movq %r13, 8(%r8)         /* chunk-end sentinel prev_total */
     leaq (%r14,%r13), %r9     /* boundary sentinel at bump frontier */
     movq $0, (%r9)
     movq %r13, 8(%r9)
-    addq %rbx, lang_rt_heap_chunk_bytes(%rip)
+    lock addq %rbx, lang_rt_heap_chunk_bytes(%rip)
+    leaq lang_rt_chunk_reg_lock(%rip), %rdi
+    call .Lspin_lock
     movq lang_rt_heap_chunk_count(%rip), %rdx
     cmpq $HEAP_CHUNK_RECORDS, %rdx
     jae .Lalloc_chunk_unrecorded
@@ -1731,8 +1834,13 @@ lang_rt_alloc:
     movq %r14, (%rax,%rdx,8)
     leaq lang_rt_heap_chunks_len(%rip), %rax
     movq %rbx, (%rax,%rdx,8)
+    leaq lang_rt_heap_chunks_arena(%rip), %rax
+    movq 0(%rsp), %rcx
+    movb %cl, (%rax,%rdx,1)
 .Lalloc_chunk_unrecorded:
     incq lang_rt_heap_chunk_count(%rip)
+    leaq lang_rt_chunk_reg_lock(%rip), %rdi
+    call .Lspin_unlock
     leaq 16(%r14), %rax
     jmp .Lalloc_ret
 
@@ -1742,6 +1850,7 @@ lang_rt_alloc:
     testq %rax, %rax
     jz .Lalloc_ret_done
     movq -16(%rax), %rdx
+    andq $HEAP_CAP_MASK, %rdx
     lock addq %rdx, lang_rt_heap_live_bytes(%rip)
     movq lang_rt_heap_live_bytes(%rip), %rcx
     movq %rax, %r9
@@ -1755,6 +1864,8 @@ lang_rt_alloc:
     movq %r9, %rax
     lock incq lang_rt_heap_alloc_count(%rip)
 .Lalloc_ret_done:
+    addq $8, %rsp
+    popq %rbp
     popq %r15
     popq %r14
     popq %r13
@@ -1769,14 +1880,19 @@ lang_rt_free:
     testq %rdi, %rdi
     jz .Lfree_pub_ret
     pushq %rbx
+    pushq %r12
+    subq $8, %rsp
     movq %rdi, %rbx
     movq -16(%rbx), %rax
+    andq $HEAP_CAP_MASK, %rax
     cmpq $HEAP_CACHE_MAX, %rax
     ja .Lfree_global
     call .Lalloc_cache_tcb
     testq %rax, %rax
     jz .Lfree_global
     movq -16(%rbx), %rdx
+    andq $HEAP_CAP_MASK, %rdx
+    movq %rdx, %r11           /* capacity */
     shrq $4, %rdx
     decq %rdx                 /* class index */
     movzbl TCB_ALLOC_NEXT(%rax,%rdx,1), %ecx
@@ -1797,29 +1913,40 @@ lang_rt_free:
     movq $0, 8(%rbx)
     movq %rbx, TCB_ALLOC_HEAD(%r8,%r10,8)
     incb TCB_ALLOC_NEXT(%r8,%r10,1)
-    movq -16(%rbx), %r11
     lock subq %r11, lang_rt_heap_live_bytes(%rip)
     lock incq lang_rt_heap_free_count(%rip)
+    addq $8, %rsp
+    popq %r12
     popq %rbx
     ret
 .Lfree_double_cached:
     lock incq lang_rt_heap_double_free_count(%rip)
+    addq $8, %rsp
+    popq %r12
     popq %rbx
     ret
 .Lfree_global:
-    leaq lang_rt_heap_lock(%rip), %rdi
+    movq -16(%rbx), %rdi
+    andq $HEAP_ARENA_MASK, %rdi
+    call .Lalloc_arena_ptr
+    movq %rax, %r12           /* owning arena_ptr */
+    leaq HEAP_ARENA_LOCK(%r12), %rdi
     call .Lspin_lock
     movq %rbx, %rdi
+    movq %r12, %rsi
     call .Lfree_core
-    leaq lang_rt_heap_lock(%rip), %rdi
+    leaq HEAP_ARENA_LOCK(%r12), %rdi
     call .Lspin_unlock
+    addq $8, %rsp
+    popq %r12
     popq %rbx
 .Lfree_pub_ret:
     ret
 .size lang_rt_free, .-lang_rt_free
 
-/* Flush one magazine-cached block (already accounted free) into the global
- * coalescing free lists.  Caller holds no heap lock; rdi = payload. */
+/* Flush one magazine-cached block (already accounted free) into its owning
+ * arena's coalescing free lists.  Caller holds arena's HEAP_ARENA_LOCK;
+ * rdi = payload, rsi = arena_ptr. */
 .Lfree_flush_core:
     testq %rdi, %rdi
     jz .Lffc_ret
@@ -1828,8 +1955,15 @@ lang_rt_free:
     pushq %r13
     pushq %r14
     pushq %r15
+    pushq %rbp
+    subq $8, %rsp
     movq %rdi, %rbx
+    movq %rsi, %rbp
     movq -16(%rbx), %r12
+    movq %r12, %rax
+    andq $HEAP_ARENA_MASK, %rax
+    movq %rax, 0(%rsp)
+    andq $HEAP_CAP_MASK, %r12
     movq -8(%rbx), %r13
     andq $-3, %r13
     jmp .Lfc_no_trim
@@ -1837,7 +1971,7 @@ lang_rt_free:
     ret
 
 /* Flush all per-thread magazines of the current OS thread TCB (%gs:8)
- * into the global heap.  Runs at thread exit before the TCB is freed. */
+ * back to their owning arenas.  Runs at thread exit before the TCB is freed. */
 .Lalloc_cache_flush_cur:
     pushq %rbx
     pushq %r12
@@ -1848,8 +1982,6 @@ lang_rt_free:
     movq %gs:8, %r12
     testq %r12, %r12
     jz .Lacf_done
-    leaq lang_rt_heap_lock(%rip), %rdi
-    call .Lspin_lock
     xorl %r13d, %r13d
 .Lacf_class:
     movq TCB_ALLOC_HEAD(%r12,%r13,8), %rbx
@@ -1859,16 +1991,23 @@ lang_rt_free:
     testq %rbx, %rbx
     jz .Lacf_next
     movq (%rbx), %r14
+    movq -16(%rbx), %rdi
+    andq $HEAP_ARENA_MASK, %rdi
+    call .Lalloc_arena_ptr
+    movq %rax, %r15           /* owning arena_ptr */
+    leaq HEAP_ARENA_LOCK(%r15), %rdi
+    call .Lspin_lock
     movq %rbx, %rdi
+    movq %r15, %rsi
     call .Lfree_flush_core
+    leaq HEAP_ARENA_LOCK(%r15), %rdi
+    call .Lspin_unlock
     movq %r14, %rbx
     jmp .Lacf_block
 .Lacf_next:
     incq %r13
     cmpq $HEAP_CACHE_CLASSES, %r13
     jb .Lacf_class
-    leaq lang_rt_heap_lock(%rip), %rdi
-    call .Lspin_unlock
 .Lacf_done:
     popq %r15
     popq %r14
@@ -1886,33 +2025,26 @@ lang_rt_heap_stats:
     jz .Lhs_einval
     cmpq $HEAP_STATS_BYTES, %rsi
     jb .Lhs_einval
-    pushq %rbx
-    movq %rdi, %rbx
-    leaq lang_rt_heap_lock(%rip), %rdi
-    call .Lspin_lock
     movq lang_rt_heap_chunk_bytes(%rip), %rax
-    movq %rax, 0(%rbx)
+    movq %rax, 0(%rdi)
     movq lang_rt_heap_live_bytes(%rip), %rax
-    movq %rax, 8(%rbx)
+    movq %rax, 8(%rdi)
     movq lang_rt_heap_peak_live_bytes(%rip), %rax
-    movq %rax, 16(%rbx)
+    movq %rax, 16(%rdi)
     movq lang_rt_heap_alloc_count(%rip), %rax
-    movq %rax, 24(%rbx)
+    movq %rax, 24(%rdi)
     movq lang_rt_heap_free_count(%rip), %rax
-    movq %rax, 32(%rbx)
+    movq %rax, 32(%rdi)
     movq lang_rt_heap_realloc_count(%rip), %rax
-    movq %rax, 40(%rbx)
+    movq %rax, 40(%rdi)
     movq lang_rt_heap_coalesce_count(%rip), %rax
-    movq %rax, 48(%rbx)
+    movq %rax, 48(%rdi)
     movq lang_rt_heap_double_free_count(%rip), %rax
-    movq %rax, 56(%rbx)
+    movq %rax, 56(%rdi)
     movq lang_rt_heap_chunk_count(%rip), %rax
-    movq %rax, 64(%rbx)
-    movq $0, 72(%rbx)
-    leaq lang_rt_heap_lock(%rip), %rdi
-    call .Lspin_unlock
+    movq %rax, 64(%rdi)
+    movq $0, 72(%rdi)
     xorl %eax, %eax
-    popq %rbx
     ret
 .Lhs_einval:
     movq $-ERR_EINVAL, %rax
@@ -1922,9 +2054,9 @@ lang_rt_heap_stats:
 /* int64_t lang_rt_str_free(LangStr s)
  * ABI v6 explicit reclamation for heap-owned string buffers (e.g. results
  * of lang_rt_str_concat).  Validates that s.data is the exact start of a
- * live heap block by walking recorded chunk block headers under the heap
- * lock; static/rodata strings and double frees return -EINVAL without
- * touching the allocator.  Returns 0 when freed. */
+ * live heap block by locating its chunk under lang_rt_chunk_reg_lock and
+ * walking the chunk headers under the owning arena's lock; static/rodata
+ * strings and double frees return -EINVAL without touching the allocator. */
 .globl lang_rt_str_free
 .type lang_rt_str_free, @function
 lang_rt_str_free:
@@ -1933,9 +2065,10 @@ lang_rt_str_free:
     pushq %rbx
     pushq %r12
     pushq %r13
-    subq $16, %rsp
+    pushq %r14
+    pushq %r15
     movq %rdi, %rbx
-    leaq lang_rt_heap_lock(%rip), %rdi
+    leaq lang_rt_chunk_reg_lock(%rip), %rdi
     call .Lspin_lock
     movq lang_rt_heap_chunk_count(%rip), %r12
     cmpq $HEAP_CHUNK_RECORDS, %r12
@@ -1945,48 +2078,66 @@ lang_rt_str_free:
     xorl %r13d, %r13d
 .Lsf_chunk_loop:
     cmpq %r12, %r13
-    jae .Lsf_not_found_unlock
+    jae .Lsf_not_found_reg
     leaq lang_rt_heap_chunks_base(%rip), %rax
-    movq (%rax,%r13,8), %rdi
+    movq (%rax,%r13,8), %r14
     leaq lang_rt_heap_chunks_len(%rip), %rax
     movq (%rax,%r13,8), %rsi
-    cmpq %rdi, %rbx
+    cmpq %r14, %rbx
     jb .Lsf_chunk_next
-    leaq (%rdi,%rsi), %rax
-    cmpq %rax, %rbx
+    leaq (%r14,%rsi), %r15    /* chunk end */
+    cmpq %r15, %rbx
     jae .Lsf_chunk_next
-    movq %rdi, %rcx           /* cur header */
+    leaq lang_rt_heap_chunks_arena(%rip), %rax
+    movzbl (%rax,%r13,1), %r12d
+    leaq lang_rt_chunk_reg_lock(%rip), %rdi
+    call .Lspin_unlock
+    /* Lock only the owning arena and walk the chunk headers. */
+    movq %r12, %rdi
+    call .Lalloc_arena_ptr
+    movq %rax, %r13           /* arena_ptr */
+    leaq HEAP_ARENA_LOCK(%r13), %rdi
+    call .Lspin_lock
+    movq %r14, %rcx           /* cur header */
 .Lsf_walk:
     leaq 16(%rcx), %rdx
-    cmpq %rax, %rdx
-    ja .Lsf_not_found_unlock
-    movq (%rcx), %rdx         /* capacity */
+    cmpq %r15, %rdx
+    ja .Lsf_not_found_arena
+    movq (%rcx), %rdx         /* capacity | arena_id */
+    andq $HEAP_CAP_MASK, %rdx
     testq %rdx, %rdx
-    jz .Lsf_not_found_unlock
+    jz .Lsf_not_found_arena
     leaq 16(%rcx), %r8        /* payload */
     cmpq %rbx, %r8
     je .Lsf_found
-    ja .Lsf_not_found_unlock
+    ja .Lsf_not_found_arena
     leaq 16(%rcx,%rdx), %rcx
     jmp .Lsf_walk
 .Lsf_found:
     testb $(HEAP_FLAG_FREE|HEAP_FLAG_CACHED), 8(%rcx)
-    jnz .Lsf_not_found_unlock
+    jnz .Lsf_not_found_arena
     movq %r8, %rdi
+    movq %r13, %rsi
     call .Lfree_core
-    leaq lang_rt_heap_lock(%rip), %rdi
+    leaq HEAP_ARENA_LOCK(%r13), %rdi
     call .Lspin_unlock
     xorl %eax, %eax
     jmp .Lsf_ret
 .Lsf_chunk_next:
     incq %r13
     jmp .Lsf_chunk_loop
-.Lsf_not_found_unlock:
-    leaq lang_rt_heap_lock(%rip), %rdi
+.Lsf_not_found_reg:
+    leaq lang_rt_chunk_reg_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, %rax
+    jmp .Lsf_ret
+.Lsf_not_found_arena:
+    leaq HEAP_ARENA_LOCK(%r13), %rdi
     call .Lspin_unlock
     movq $-ERR_EINVAL, %rax
 .Lsf_ret:
-    addq $16, %rsp
+    popq %r15
+    popq %r14
     popq %r13
     popq %r12
     popq %rbx
@@ -1996,17 +2147,17 @@ lang_rt_str_free:
     ret
 .size lang_rt_str_free, .-lang_rt_str_free
 
-/* .Lfree_unlink_core: remove free payload rdi from its class/overflow list.
- * Caller holds lang_rt_heap_lock.  Clobbers rax, rcx, rdx. */
+/* .Lfree_unlink_core: remove free payload rdi from its class/overflow list
+ * in arena rsi.  Caller holds arena's HEAP_ARENA_LOCK.  Clobbers rax, rcx, rdx. */
 .Lfree_unlink_core:
     movq -16(%rdi), %rax
-    leaq lang_rt_free_head(%rip), %rcx
+    andq $HEAP_CAP_MASK, %rax
+    leaq HEAP_ARENA_FREE_HEAD(%rsi), %rcx
     cmpq $HEAP_MAX_SMALL, %rax
     ja .Lfu_have_head
     shrq $4, %rax
     decq %rax
-    leaq lang_rt_free_small(%rip), %rcx
-    leaq (%rcx,%rax,8), %rcx
+    leaq HEAP_ARENA_FREE_SMALL(%rsi,%rax,8), %rcx
 .Lfu_have_head:
     movq 8(%rdi), %rax        /* prev */
     movq (%rdi), %rdx         /* next */
@@ -2025,28 +2176,28 @@ lang_rt_str_free:
     movq $0, 8(%rdi)
     ret
 
-/* .Lfree_insert_core: insert payload (rdi) into the segregated free lists.
- * Caller holds lang_rt_heap_lock.  Header capacity and prev_total must be
- * set.  Clobbers rax, rcx, rdx. */
+/* .Lfree_insert_core: insert payload (rdi) into arena (rsi)'s segregated
+ * free lists.  Caller holds arena's HEAP_ARENA_LOCK.  Clobbers rax, rcx, rdx. */
 .Lfree_insert_core:
     orq $HEAP_FLAG_FREE, -8(%rdi)
     movq -16(%rdi), %rax
+    andq $HEAP_CAP_MASK, %rax
     cmpq $HEAP_MAX_SMALL, %rax
     ja .Lfree_insert_large
     shrq $4, %rax
     decq %rax
-    leaq lang_rt_free_small(%rip), %rcx
-    movq (%rcx,%rax,8), %rdx
+    leaq HEAP_ARENA_FREE_SMALL(%rsi,%rax,8), %rcx
+    movq (%rcx), %rdx
     movq %rdx, (%rdi)
     movq $0, 8(%rdi)
     testq %rdx, %rdx
     jz .Lfi_store
     movq %rdi, 8(%rdx)
 .Lfi_store:
-    movq %rdi, (%rcx,%rax,8)
+    movq %rdi, (%rcx)
     ret
 .Lfree_insert_large:
-    leaq lang_rt_free_head(%rip), %rcx
+    leaq HEAP_ARENA_FREE_HEAD(%rsi), %rcx
     movq (%rcx), %rdx
     movq %rdx, (%rdi)
     movq $0, 8(%rdi)
@@ -2057,8 +2208,9 @@ lang_rt_str_free:
     movq %rdi, (%rcx)
     ret
 
-/* .Lfree_core: coalesce payload rdi with adjacent free physical blocks,
- * then insert it into the appropriate free list.  Caller holds heap lock. */
+/* .Lfree_core: coalesce payload rdi with adjacent free physical blocks in
+ * arena rsi, then insert it into the arena's free list.  Caller holds
+ * arena's HEAP_ARENA_LOCK. */
 .Lfree_core:
     testq %rdi, %rdi
     jz .Lfree_ret
@@ -2067,10 +2219,17 @@ lang_rt_str_free:
     pushq %r13
     pushq %r14
     pushq %r15
+    pushq %rbp
+    subq $8, %rsp
     movq %rdi, %rbx           /* current payload */
-    movq -16(%rbx), %r12      /* current capacity */
+    movq %rsi, %rbp           /* arena_ptr */
+    movq -16(%rbx), %r12
+    movq %r12, %rax
+    andq $HEAP_ARENA_MASK, %rax
+    movq %rax, 0(%rsp)        /* preserve arena_id */
+    andq $HEAP_CAP_MASK, %r12 /* current capacity */
     movq -8(%rbx), %r13       /* flags | prev_total */
-    testb $HEAP_FLAG_FREE, %r13b
+    testb $(HEAP_FLAG_FREE|HEAP_FLAG_CACHED), %r13b
     jz .Lfc_live
     lock incq lang_rt_heap_double_free_count(%rip)
     jmp .Lfc_pop
@@ -2101,36 +2260,45 @@ lang_rt_str_free:
     testb $HEAP_FLAG_FREE, -8(%r14)
     jz .Lfc_check_next
     movq %r14, %rdi
+    movq %rbp, %rsi
     call .Lfree_unlink_core
     lock incq lang_rt_heap_coalesce_count(%rip)
     movq %r14, %rbx           /* merged header is previous block */
     movq -16(%rbx), %rax
+    andq $HEAP_CAP_MASK, %rax
     leaq 16(%rax,%r12), %r12  /* newcap = prevcap + 16 + curcap */
     movq -8(%rbx), %r13       /* new flags | prev_total */
 .Lfc_check_next:
     leaq (%rbx,%r12), %r14    /* next header = payload + capacity */
-    movq (%r14), %rax         /* next capacity (0 = sentinel) */
+    movq (%r14), %rax         /* next capacity | arena_id (0 = sentinel) */
+    andq $HEAP_CAP_MASK, %rax
     testq %rax, %rax
     jz .Lfc_finish
     testb $HEAP_FLAG_FREE, 8(%r14)
     jz .Lfc_finish
     movq %rax, %r15           /* save next capacity */
     leaq 16(%r14), %rdi
+    movq %rbp, %rsi
     call .Lfree_unlink_core
     lock incq lang_rt_heap_coalesce_count(%rip)
     leaq 16(%r12,%r15), %r12  /* newcap = curcap + 16 + nextcap */
     jmp .Lfc_check_next
 .Lfc_finish:
     andq $HEAP_PREV_MASK, %r13
-    movq %r12, -16(%rbx)      /* merged capacity */
+    movq %r12, %rax
+    orq 0(%rsp), %rax
+    movq %rax, -16(%rbx)      /* merged capacity | arena_id */
     movq %r13, -8(%rbx)       /* prev_total; insert sets free flag */
     leaq (%rbx,%r12), %r14    /* following header */
     leaq 16(%r12), %rsi
     movq %r14, %rdi
     call .Lhdr_prev_set       /* following prev_total = merged total */
     movq %rbx, %rdi
+    movq %rbp, %rsi
     call .Lfree_insert_core
 .Lfc_pop:
+    addq $8, %rsp
+    popq %rbp
     popq %r15
     popq %r14
     popq %r13
@@ -2139,32 +2307,12 @@ lang_rt_str_free:
 .Lfree_ret:
     ret
 
-/* void *lang_rt_realloc(void *ptr, uint64_t size) */
+/* void *lang_rt_realloc(void *ptr, uint64_t size)
+ * Lock-free for shrink/copy; routes alloc to caller's arena and free to
+ * ptr's owning arena so no two arena locks are ever held simultaneously. */
 .globl lang_rt_realloc
 .type lang_rt_realloc, @function
 lang_rt_realloc:
-    pushq %rbx
-    pushq %r12
-    subq $8, %rsp
-    movq %rdi, %rbx
-    movq %rsi, %r12
-    leaq lang_rt_heap_lock(%rip), %rdi
-    call .Lspin_lock
-    movq %rbx, %rdi
-    movq %r12, %rsi
-    call .Lrealloc_core
-    movq %rax, %rbx
-    leaq lang_rt_heap_lock(%rip), %rdi
-    call .Lspin_unlock
-    movq %rbx, %rax
-    addq $8, %rsp
-    popq %r12
-    popq %rbx
-    ret
-.size lang_rt_realloc, .-lang_rt_realloc
-
-/* Internal unlocked realloc core; caller holds lang_rt_heap_lock. */
-.Lrealloc_core:
     testq %rdi, %rdi
     jz .Lrealloc_alloc
     testq %rsi, %rsi
@@ -2176,14 +2324,16 @@ lang_rt_realloc:
     movq %rdi, %rbx           /* old payload */
     movq %rsi, %r12           /* requested size */
     movq -16(%rbx), %rax
+    andq $HEAP_CAP_MASK, %rax
     cmpq %r12, %rax
     jae .Lrealloc_same
     movq %r12, %rdi
-    call .Lalloc_core
+    call lang_rt_alloc
     testq %rax, %rax
     jz .Lrealloc_fail
     movq %rax, %r13           /* new payload */
     movq -16(%rbx), %rcx
+    andq $HEAP_CAP_MASK, %rcx
     cmpq %r12, %rcx
     jbe .Lrealloc_copy
     movq %r12, %rcx
@@ -2193,7 +2343,7 @@ lang_rt_realloc:
     cld
     rep movsb
     movq %rbx, %rdi
-    call .Lfree_core
+    call lang_rt_free
     movq %r13, %rax
     jmp .Lrealloc_ret
 .Lrealloc_same:
@@ -2208,13 +2358,14 @@ lang_rt_realloc:
     ret
 .Lrealloc_alloc:
     movq %rsi, %rdi
-    jmp .Lalloc_core
+    jmp lang_rt_alloc
 .Lrealloc_free:
     subq $8, %rsp
-    call .Lfree_core
+    call lang_rt_free
     addq $8, %rsp
     xorl %eax, %eax
     ret
+.size lang_rt_realloc, .-lang_rt_realloc
 
 /* ===================================================================== */
 /* Strings                                                               */
@@ -3807,7 +3958,7 @@ lang_rt_futex_wake:
 .size lang_rt_futex_wake, .-lang_rt_futex_wake
 
 /* ===================================================================== */
-/* Mutex handles: futex-backed lock word with waiter bit                 */
+/* Mutex handles: fair FIFO turnstile, robust poisoning, owner-checked   */
 /* ===================================================================== */
 
 /* int64_t lang_rt_mutex_create(void) */
@@ -3821,9 +3972,14 @@ lang_rt_mutex_create:
     jz .Lmc_nomem
     movq %rax, %rbx
     movq $1, OBJ_REF(%rbx)
-    movl $0, MUTEX_WORD(%rbx)
+    movl $0, MUTEX_LOCK(%rbx)
+    movl $0, MUTEX_STATE(%rbx)
     movl $0, MUTEX_OWNER(%rbx)
+    movl $0, MUTEX_POISON(%rbx)
     movq $0, MUTEX_OWNER_TCB(%rbx)
+    movq $0, MUTEX_WAIT_HEAD(%rbx)
+    movq $0, MUTEX_WAIT_TAIL(%rbx)
+    movl $0, MUTEX_WAITERS(%rbx)
     leaq lang_rt_mutex_handles(%rip), %rdi
     movq %rbx, %rsi
     call .Lhandle_insert
@@ -3844,6 +4000,65 @@ lang_rt_mutex_create:
     ret
 .size lang_rt_mutex_create, .-lang_rt_mutex_create
 
+/* Internal helper: unlink waiter node rsi from mutex rdi's FIFO queue.
+ * Caller holds MUTEX_LOCK(rdi).  Clobbers rax, rcx. */
+.Lmutex_unlink_waiter_locked:
+    movq MW_PREV(%rsi), %rax
+    movq MW_NEXT(%rsi), %rcx
+    testq %rax, %rax
+    jz .Lmuw_head
+    movq %rcx, MW_NEXT(%rax)
+    jmp .Lmuw_tail
+.Lmuw_head:
+    movq %rcx, MUTEX_WAIT_HEAD(%rdi)
+.Lmuw_tail:
+    testq %rcx, %rcx
+    jz .Lmuw_is_tail
+    movq %rax, MW_PREV(%rcx)
+    jmp .Lmuw_done
+.Lmuw_is_tail:
+    movq %rax, MUTEX_WAIT_TAIL(%rdi)
+.Lmuw_done:
+    movq $0, MW_NEXT(%rsi)
+    movq $0, MW_PREV(%rsi)
+    decl MUTEX_WAITERS(%rdi)
+    ret
+
+/* Internal helper: release or hand off ownership of mutex rdi to the head
+ * of its FIFO waiter queue.  Caller holds MUTEX_LOCK(rdi); futex_wake runs
+ * while MUTEX_LOCK is still held so the stack waiter node remains valid
+ * until wake returns.  Preserves callee-saved registers. */
+.Lmutex_handoff_locked:
+    movq MUTEX_WAIT_HEAD(%rdi), %rdx
+    testq %rdx, %rdx
+    jz .Lmho_unlock
+    movq MW_NEXT(%rdx), %rax
+    movq %rax, MUTEX_WAIT_HEAD(%rdi)
+    testq %rax, %rax
+    jz .Lmho_empty
+    movq $0, MW_PREV(%rax)
+    jmp .Lmho_assign
+.Lmho_empty:
+    movq $0, MUTEX_WAIT_TAIL(%rdi)
+.Lmho_assign:
+    movq $0, MW_NEXT(%rdx)
+    movq $0, MW_PREV(%rdx)
+    decl MUTEX_WAITERS(%rdi)
+    movl $1, MUTEX_STATE(%rdi)
+    movl MW_TID(%rdx), %eax
+    movl %eax, MUTEX_OWNER(%rdi)
+    movq MW_TCB(%rdx), %rax
+    movq %rax, MUTEX_OWNER_TCB(%rdi)
+    movl $1, MW_STATE(%rdx)
+    leaq MW_STATE(%rdx), %rdi
+    movl $1, %esi
+    jmp lang_rt_futex_wake
+.Lmho_unlock:
+    movl $0, MUTEX_STATE(%rdi)
+    movl $0, MUTEX_OWNER(%rdi)
+    movq $0, MUTEX_OWNER_TCB(%rdi)
+    ret
+
 /* int64_t lang_rt_mutex_lock(int64_t mutex) */
 .globl lang_rt_mutex_lock
 .type lang_rt_mutex_lock, @function
@@ -3861,116 +4076,181 @@ lang_rt_mutex_lock_timeout:
     jmp .Lmutex_lock_core
 .size lang_rt_mutex_lock_timeout, .-lang_rt_mutex_lock_timeout
 
-/* Common mutex lock: rdi=mutex handle, rsi=timeout_ns, edx=cancellable. */
+/* Common mutex lock: rdi=mutex handle, rsi=timeout_ns, edx=cancellable.
+ * Provides fair FIFO turnstile handoff, recursive-lock detection (-EDEADLK),
+ * owner-death poisoning (-EOWNERDEAD), and timed/untimed wait-graph cycle
+ * detection. */
 .Lmutex_lock_core:
     pushq %rbx
     pushq %r12
     pushq %r13
     pushq %r14
     pushq %r15
+    pushq %rbp
+    subq $40, %rsp            /* 0..31: MutexWaiter node; 32: raw timeout */
     movl %edx, %r14d
-    movq %rsi, %r13
+    movq %rsi, 32(%rsp)
     leaq lang_rt_mutex_handles(%rip), %rsi
     call .Lhandle_acquire
     testq %rax, %rax
     jz .Lml_invalid
     movq %rax, %rbx
-    xorl %r15d, %r15d
-    testq %r13, %r13
-    jns .Lml_finite
-    movl $1, %r15d            /* infinite wait requested */
-.Lml_finite:
-    movq %r13, %rdi
+    movq 32(%rsp), %rdi
     call .Ltimeout_deadline
     testq %rax, %rax
     js .Lml_badtime
     movq %rax, %r13           /* absolute deadline */
-    xorl %r12d, %r12d
-    /* Self-deadlock diagnostics: remember this thread's tid and use it to
-     * report -EDEADLK instead of blocking forever when the mutex is already
-     * owned by the calling thread and the wait has no deadline.  Timed waits
-     * keep their documented timing contract (-ETIMEDOUT).  r15 = infinite
-     * flag in bit 32 | tid in the low 32 bits.  The owner word is advisory:
-     * it is written after a successful acquisition and cleared before
-     * release, so a stale value can only suppress the diagnostic, never
-     * create a false -EDEADLK (only the owner stores its own tid). */
-    shlq $32, %r15
+    call .Lcancel_tcb
+    movq %rax, %r15           /* self TCB */
     movl $SYS_GETTID, %eax
     syscall
-    orq %rax, %r15
-    movl MUTEX_WORD(%rbx), %eax
-    testl $MUTEX_DESTROYED, %eax
-    jnz .Lml_destroyed
-    testl $1, %eax
-    jz .Lml_try_acquire
-    cmpl %r15d, MUTEX_OWNER(%rbx)
-    jne .Lml_try_acquire
-    btq $32, %r15
-    jc .Lml_selfdead
-.Lml_try_acquire:
-    xorl %eax, %eax
-    movl $1, %edx
-    lock cmpxchgl %edx, MUTEX_WORD(%rbx)
-    jz .Lml_owned
-.Lml_contend:
-    testl $MUTEX_DESTROYED, %eax
-    jnz .Lml_destroyed
-    testl %eax, %eax
-    jnz .Lml_check_owner
-    /* Word became unlocked: acquire via the waiter path, preserving
-     * the waiter bit (state 3) so the next unlock wakes other waiters. */
-    movl $3, %edx
-    lock cmpxchgl %edx, MUTEX_WORD(%rbx)
-    jz .Lml_owned
-    jmp .Lml_contend
-.Lml_check_owner:
-    cmpl %r15d, MUTEX_OWNER(%rbx)
-    jne .Lml_mark_wait
-    btq $32, %r15
-    jc .Lml_selfdead
-    jmp .Lml_mark_wait
-.Lml_mark_wait:
-    movl %eax, %edx
-    orl $MUTEX_WAITER, %edx
-    lock cmpxchgl %edx, MUTEX_WORD(%rbx)
-    jne .Lml_contend
-    /* Cross-thread wait cycle detection for untimed waits: register this
-     * thread's wait edge and walk the shared wait-for graph.  A cycle
-     * reports -EDEADLK instead of blocking forever. */
-    btq $32, %r15
-    jnc .Lml_do_wait
-    movl %edx, %r12d          /* preserve expected waiter word across call */
-    movq %rbx, %rdi
+    movl %eax, %ebp           /* self tid */
+
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $MUTEX_DESTROYED, MUTEX_STATE(%rbx)
+    je .Lml_destroyed_locked
+    cmpl $0, MUTEX_POISON(%rbx)
+    jne .Lml_poison_locked
+    cmpl $0, MUTEX_STATE(%rbx)
+    jne .Lml_contended
+    cmpq $0, MUTEX_WAIT_HEAD(%rbx)
+    jne .Lml_contended
+    /* Fast uncontended acquisition. */
+    movl $1, MUTEX_STATE(%rbx)
+    movl %ebp, MUTEX_OWNER(%rbx)
+    movq %r15, MUTEX_OWNER_TCB(%rbx)
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    incl TCB_HELD(%r15)
+    xorl %r12d, %r12d
+    jmp .Lml_release
+
+.Lml_contended:
+    /* Self-recursion check: non-zero timeout (timed or untimed) returns
+     * -EDEADLK; timeout_ns == 0 is a non-blocking poll -> -ETIMEDOUT. */
+    cmpq $0, 32(%rsp)
+    je .Lml_zero_timeout_locked
+    cmpq %r15, MUTEX_OWNER_TCB(%rbx)
+    je .Lml_selfdead_locked
+    /* Enqueue stack-allocated FIFO waiter node before releasing MUTEX_LOCK. */
+    leaq 0(%rsp), %rcx        /* mw */
+    movq $0, MW_NEXT(%rcx)
+    movq MUTEX_WAIT_TAIL(%rbx), %rax
+    movq %rax, MW_PREV(%rcx)
+    movq %r15, MW_TCB(%rcx)
+    movl %ebp, MW_TID(%rcx)
+    movl $0, MW_STATE(%rcx)
+    testq %rax, %rax
+    jz .Lml_q_empty
+    movq %rcx, MW_NEXT(%rax)
+    jmp .Lml_q_tail
+.Lml_q_empty:
+    movq %rcx, MUTEX_WAIT_HEAD(%rbx)
+.Lml_q_tail:
+    movq %rcx, MUTEX_WAIT_TAIL(%rbx)
+    incl MUTEX_WAITERS(%rbx)
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+
+    /* Register wait-graph edge (timed or untimed) and check for cycles. */
     movl $WFG_MUTEX, %esi
+    cmpq $0, 32(%rsp)
+    jl .Lml_wfg_add
+    orl $WFG_FLAG_TIMED, %esi
+.Lml_wfg_add:
+    movq %rbx, %rdi
     xorl %edx, %edx
     call .Lwfg_add
-    movl %r12d, %edx
     testl %eax, %eax
-    jnz .Lml_selfdead
-.Lml_do_wait:
-    leaq MUTEX_WORD(%rbx), %rdi
-    movl %edx, %esi
+    jz .Lml_wait_loop
+    movq $-ERR_EDEADLK, %r12
+    jmp .Lml_abort_wait
+
+.Lml_wait_loop:
+    leaq MW_STATE(%rsp), %rdi
+    xorl %esi, %esi
     movq %r13, %rdx
     movl %r14d, %ecx
     call .Lwait_deadline
     testq %rax, %rax
-    jnz .Lml_wait_err
-    movl MUTEX_WORD(%rbx), %eax
-    jmp .Lml_contend
-.Lml_wait_err:
-    movq %rax, %r12
+    js .Lml_wait_err
+    /* Acquire MUTEX_LOCK to synchronize with handoff/poison futex_wake
+     * before inspecting MW_STATE and popping the stack node. */
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    movl MW_STATE(%rsp), %eax
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    testl %eax, %eax
+    jz .Lml_wait_loop         /* spurious wakeup: keep waiting */
+    cmpl $1, %eax
+    je .Lml_handed_off
+    cmpl $2, %eax
+    je .Lml_poison_after
+    movq $-ERR_EINVAL, %r12
     jmp .Lml_release
-.Lml_owned:
-    movl %r15d, MUTEX_OWNER(%rbx)
-    call .Lcancel_tcb
-    movq %rax, MUTEX_OWNER_TCB(%rbx)
-    incl TCB_HELD(%rax)
+
+.Lml_handed_off:
+    incl TCB_HELD(%r15)
     xorl %r12d, %r12d
     jmp .Lml_release
-.Lml_selfdead:
+
+.Lml_poison_after:
+    movq $-ERR_EOWNERDEAD, %r12
+    jmp .Lml_release
+
+.Lml_wait_err:
+    movq %rax, %r12
+.Lml_abort_wait:
+    /* Synchronize under MUTEX_LOCK before leaving: if ownership was already
+     * handed off to us concurrently, pass the baton to the next FIFO waiter
+     * (or unlock) so ownership is never leaked on timeout/cancel/deadlock. */
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    movl MW_STATE(%rsp), %eax
+    testl %eax, %eax
+    jnz .Lml_abort_woken
+    movq %rbx, %rdi
+    leaq 0(%rsp), %rsi
+    call .Lmutex_unlink_waiter_locked
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    jmp .Lml_release
+.Lml_abort_woken:
+    cmpl $1, %eax
+    jne .Lml_abort_not_owner
+    movq %rbx, %rdi
+    call .Lmutex_handoff_locked
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    jmp .Lml_release
+.Lml_abort_not_owner:
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    cmpl $2, %eax
+    jne .Lml_release
+    movq $-ERR_EOWNERDEAD, %r12
+    jmp .Lml_release
+
+.Lml_zero_timeout_locked:
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_ETIMEDOUT, %r12
+    jmp .Lml_release
+.Lml_selfdead_locked:
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
     movq $-ERR_EDEADLK, %r12
     jmp .Lml_release
-.Lml_destroyed:
+.Lml_poison_locked:
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EOWNERDEAD, %r12
+    jmp .Lml_release
+.Lml_destroyed_locked:
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
     movq $-ERR_EINVAL, %r12
 .Lml_release:
     call .Lwfg_clear          /* before the mutex reference is dropped */
@@ -3989,6 +4269,8 @@ lang_rt_mutex_lock_timeout:
 .Lml_invalid:
     movq $-ERR_EINVAL, %rax
 .Lml_done:
+    addq $40, %rsp
+    popq %rbp
     popq %r15
     popq %r14
     popq %r13
@@ -3998,27 +4280,24 @@ lang_rt_mutex_lock_timeout:
 
 /* ---- Wait-for graph --------------------------------------------------
  *
- * Nodes are thread/task TCBs (.Lcancel_tcb identity).  A TCB blocked without
- * a timeout has at most one outgoing edge: TCB_JOIN_TARGET (join) or
- * TCB_WAIT_OBJ/TCB_WAIT_KIND (mutex, rwlock, once).  Both are written only
- * under lang_rt_join_graph_lock, and a waiter removes its edge under that
- * lock before it returns, so no TCB seen blocked during a walk can release
- * a lock until the walk ends.  Condvar and channel waits have no owner that
- * must wake them and publish no edge.
+ * Nodes are thread/task TCBs (.Lcancel_tcb identity).  Every blocked wait
+ * (both untimed and timed with timeout_ns > 0) publishes at most one
+ * outgoing edge: TCB_JOIN_TARGET (join) or TCB_WAIT_OBJ/TCB_WAIT_KIND
+ * (mutex, rwlock, once, condvar, channel).  WFG_FLAG_TIMED in TCB_WAIT_KIND
+ * distinguishes finite-timeout edges from untimed edges.  All edges and
+ * multi-waiter lists (COND_WAITER_TCB, CHAN_SEND_WAIT_TCB, CHAN_RECV_WAIT_TCB
+ * linked via TCB_WAIT_NEXT/TCB_WAIT_PREV) are updated only under
+ * lang_rt_join_graph_lock, and every waiter clears its edge before leaving.
  *
  * Lifetime: a waiter's operation reference keeps its object alive while the
  * edge is published.  Owner TCBs are kept alive by .Lwfg_thread_exit, which
- * removes every owner record of an exiting TCB and then passes through the
- * graph lock before the TCB can be freed or reused. */
+ * poisons held mutexes/rwlocks, clears owner records, and passes through
+ * lang_rt_join_graph_lock before the TCB can be freed or reused. */
 
 /* Resolve the holder a blocked waiter depends on.  rdi = wait object,
- * esi = WFG_* kind, r11 = per-edge auxiliary pointer (TCB_WAIT_AUX; for a
- * condvar this is the associated mutex object).  Returns rax = TCB or 0.
- * Clobbers rax only.  A blocked reader follows only an active writer: a
- * merely pending writer may still time out.  A condvar waiter depends on
- * whoever currently owns the associated mutex (it cannot return until it
- * re-acquires that mutex), and a channel waiter follows a parked waiter on
- * the opposite side when one is registered. */
+ * esi = masked WFG_* kind, r11 = per-edge auxiliary pointer (TCB_WAIT_AUX;
+ * for a condvar this is the associated mutex object).  Returns rax = TCB
+ * or 0.  Clobbers rax only. */
 .Lwfg_holder_aux:
     cmpl $WFG_MUTEX, %esi
     je .Lwh_mutex
@@ -4059,16 +4338,64 @@ lang_rt_mutex_lock_timeout:
     xorl %eax, %eax
     ret
 
+/* Internal helper (graph lock held): unlink TCB rdx from its current
+ * condvar/channel waiter list (if any) and clear TCB_WAIT_* fields.
+ * Clobbers rax, rcx, r8, r9, r10.  Preserves rdx. */
+.Lwfg_unlink_locked:
+    movq TCB_WAIT_OBJ(%rdx), %r8
+    testq %r8, %r8
+    jz .Lwul_ret
+    movl TCB_WAIT_KIND(%rdx), %ecx
+    andl $WFG_KIND_MASK, %ecx
+    cmpl $WFG_COND, %ecx
+    jne .Lwul_chk_cs
+    leaq COND_WAITER_TCB(%r8), %r9
+    jmp .Lwul_do_unlink
+.Lwul_chk_cs:
+    cmpl $WFG_CHAN_SEND, %ecx
+    jne .Lwul_chk_cr
+    leaq CHAN_SEND_WAIT_TCB(%r8), %r9
+    jmp .Lwul_do_unlink
+.Lwul_chk_cr:
+    cmpl $WFG_CHAN_RECV, %ecx
+    jne .Lwul_zero
+    leaq CHAN_RECV_WAIT_TCB(%r8), %r9
+.Lwul_do_unlink:
+    movq TCB_WAIT_PREV(%rdx), %rax
+    movq TCB_WAIT_NEXT(%rdx), %r10
+    testq %rax, %rax
+    jz .Lwul_is_head
+    movq %r10, TCB_WAIT_NEXT(%rax)
+    jmp .Lwul_fix_next
+.Lwul_is_head:
+    cmpq %rdx, (%r9)
+    jne .Lwul_fix_next
+    movq %r10, (%r9)
+.Lwul_fix_next:
+    testq %r10, %r10
+    jz .Lwul_zero
+    movq %rax, TCB_WAIT_PREV(%r10)
+.Lwul_zero:
+    movq $0, TCB_WAIT_OBJ(%rdx)
+    movq $0, TCB_WAIT_AUX(%rdx)
+    movq $0, TCB_WAIT_NEXT(%rdx)
+    movq $0, TCB_WAIT_PREV(%rdx)
+    movl $0, TCB_WAIT_KIND(%rdx)
+.Lwul_ret:
+    ret
+
 /* Graph lock held.  rdi = first TCB (or 0), rdx = waiting TCB, r8d =
  * speculative-channel flag (set for lock-wait edge additions).  Returns
- * eax = 1 if the chain from rdi reaches rdx, else 0.  A cancelled TCB is
- * about to leave its wait, so it breaks the chain.
- * When a lock waiter's holder chain reaches a thread parked on an untimed
- * channel wait (which has no owner that must wake it), close the cycle:
- * the waiter is blocked behind a thread that cannot proceed until a channel
- * operation completes, so a true wait cycle exists.
+ * eax = 1 if the chain from rdi reaches rdx, else 0.  A cancelled TCB
+ * (either the caller or any node along the chain) breaks the chain so
+ * cancel+join races never report false deadlocks.
+ * Untimed channel waiters trigger speculative cycle detection for lock
+ * waits (r8d != 0); timed channel waiters do not trigger speculative cycles
+ * (they time out on their own unless a real cycle leads back to rdx).
  * Clobbers rax/rcx/rsi/rdi/r8/r10/r11; preserves rdx and r9. */
 .Lwfg_walk:
+    cmpl $0, TCB_CANCEL(%rdx)
+    jne .Lww_none
     movl $WFG_MAX_HOPS, %ecx
 .Lww_loop:
     testq %rdi, %rdi
@@ -4089,6 +4416,8 @@ lang_rt_mutex_lock_timeout:
     testq %r10, %r10
     jz .Lww_none
     movq TCB_WAIT_AUX(%rdi), %r11
+    movl %esi, %eax
+    andl $WFG_KIND_MASK, %esi
     movq %r10, %rdi
     cmpl $WFG_CHAN_SEND, %esi
     je .Lww_chan_node
@@ -4096,8 +4425,31 @@ lang_rt_mutex_lock_timeout:
     je .Lww_chan_node
     jmp .Lww_resolve
 .Lww_chan_node:
+    testl $WFG_FLAG_TIMED, %eax
+    jnz .Lww_chan_list
     testl %r8d, %r8d
     jnz .Lww_cycle
+.Lww_chan_list:
+    /* Scan opposite-side waiter list: direct match with rdx is a cycle;
+     * otherwise follow the first non-cancelled parked waiter. */
+    call .Lwfg_holder_aux
+    xorl %r10d, %r10d          /* first non-cancelled candidate */
+.Lww_cl_loop:
+    testq %rax, %rax
+    jz .Lww_cl_done
+    cmpq %rdx, %rax
+    je .Lww_cycle
+    testq %r10, %r10
+    jnz .Lww_cl_next
+    cmpl $0, TCB_CANCEL(%rax)
+    jne .Lww_cl_next
+    movq %rax, %r10
+.Lww_cl_next:
+    movq TCB_WAIT_NEXT(%rax), %rax
+    jmp .Lww_cl_loop
+.Lww_cl_done:
+    movq %r10, %rdi
+    jmp .Lww_loop
 .Lww_resolve:
     call .Lwfg_holder_aux
     movq %rax, %rdi
@@ -4112,11 +4464,12 @@ lang_rt_mutex_lock_timeout:
     movl $1, %eax
     ret
 
-/* rdi = object the caller is about to wait on without a timeout, esi = kind,
- * rdx = auxiliary holder pointer (associated mutex object for condvar).
- * Returns eax = 1 if the wait would close a cycle, else 0 with the edge
- * published.  Callers must run .Lwfg_clear before dropping their object
- * reference.  Clobbers caller-saved registers. */
+/* rdi = object the caller is about to wait on, esi = WFG_* kind (optionally
+ * OR'd with WFG_FLAG_TIMED), rdx = auxiliary holder pointer (associated
+ * mutex object for condvar).  Returns eax = 1 if the wait would close a
+ * cycle, else 0 with the edge published.  Idempotent across retry loops.
+ * Callers must run .Lwfg_clear before dropping their object reference.
+ * Clobbers caller-saved registers. */
 .Lwfg_add:
     pushq %rbx
     pushq %r12
@@ -4130,20 +4483,29 @@ lang_rt_mutex_lock_timeout:
     movq %rax, %r14           /* waiting TCB */
     leaq lang_rt_join_graph_lock(%rip), %rdi
     call .Lspin_lock
-    movq %rbx, %rdi
+    /* Clear any stale edge on this TCB before re-evaluating (idempotent). */
+    movq %r14, %rdx
+    call .Lwfg_unlink_locked
+    /* If caller is already cancelled, do not report a false deadlock. */
+    cmpl $0, TCB_CANCEL(%r14)
+    jne .Lwa_cancelled
     movl %r12d, %esi
+    andl $WFG_KIND_MASK, %esi
+    movq %rbx, %rdi
     movq %r13, %r11
     call .Lwfg_holder_aux
     movq %rax, %rdi
     movq %r14, %rdx
     xorl %r8d, %r8d
-    cmpl $WFG_MUTEX, %r12d
+    movl %r12d, %ecx
+    andl $WFG_KIND_MASK, %ecx
+    cmpl $WFG_MUTEX, %ecx
     je .Lwa_spec
-    cmpl $WFG_ONCE, %r12d
+    cmpl $WFG_ONCE, %ecx
     je .Lwa_spec
-    cmpl $WFG_RW_READ, %r12d
+    cmpl $WFG_RW_READ, %ecx
     je .Lwa_spec
-    cmpl $WFG_RW_WRITE, %r12d
+    cmpl $WFG_RW_WRITE, %ecx
     jne .Lwa_walk
 .Lwa_spec:
     movl $1, %r8d
@@ -4154,19 +4516,37 @@ lang_rt_mutex_lock_timeout:
     movl %r12d, TCB_WAIT_KIND(%r14)
     movq %rbx, TCB_WAIT_OBJ(%r14)
     movq %r13, TCB_WAIT_AUX(%r14)
-    cmpl $WFG_COND, %r12d
+    movq $0, TCB_WAIT_NEXT(%r14)
+    movq $0, TCB_WAIT_PREV(%r14)
+    movl %r12d, %ecx
+    andl $WFG_KIND_MASK, %ecx
+    cmpl $WFG_COND, %ecx
     jne .Lwa_chk_cs
-    movq %r14, COND_WAITER_TCB(%rbx)
-    jmp .Lwa_unlock
+    leaq COND_WAITER_TCB(%rbx), %r9
+    jmp .Lwa_link_list
 .Lwa_chk_cs:
-    cmpl $WFG_CHAN_SEND, %r12d
+    cmpl $WFG_CHAN_SEND, %ecx
     jne .Lwa_chk_cr
-    movq %r14, CHAN_SEND_WAIT_TCB(%rbx)
-    jmp .Lwa_unlock
+    leaq CHAN_SEND_WAIT_TCB(%rbx), %r9
+    jmp .Lwa_link_list
 .Lwa_chk_cr:
-    cmpl $WFG_CHAN_RECV, %r12d
-    jne .Lwa_unlock
-    movq %r14, CHAN_RECV_WAIT_TCB(%rbx)
+    cmpl $WFG_CHAN_RECV, %ecx
+    jne .Lwa_zero_ok
+    leaq CHAN_RECV_WAIT_TCB(%rbx), %r9
+.Lwa_link_list:
+    movq (%r9), %rax
+    movq %rax, TCB_WAIT_NEXT(%r14)
+    movq $0, TCB_WAIT_PREV(%r14)
+    testq %rax, %rax
+    jz .Lwa_link_head
+    movq %r14, TCB_WAIT_PREV(%rax)
+.Lwa_link_head:
+    movq %r14, (%r9)
+.Lwa_zero_ok:
+    xorl %eax, %eax
+    jmp .Lwa_unlock
+.Lwa_cancelled:
+    xorl %eax, %eax
 .Lwa_unlock:
     leaq lang_rt_join_graph_lock(%rip), %rdi
     call .Lspin_unlock        /* preserves rax */
@@ -4177,8 +4557,8 @@ lang_rt_mutex_lock_timeout:
     popq %rbx
     ret
 
-/* Remove the current TCB's object edge, if any, and clear any published
- * waiter pointer for condvar/channel objects.  Clobbers caller-saved. */
+/* Remove the current TCB's object edge, if any, and unlink it from any
+ * condvar/channel waiter list.  Clobbers caller-saved. */
 .Lwfg_clear:
     call .Lcancel_tcb
     cmpq $0, TCB_WAIT_OBJ(%rax)  /* only written by its owner */
@@ -4186,39 +4566,16 @@ lang_rt_mutex_lock_timeout:
     movq %rax, %rdx
     leaq lang_rt_join_graph_lock(%rip), %rdi
     call .Lspin_lock
-    movl TCB_WAIT_KIND(%rdx), %ecx
-    movq TCB_WAIT_OBJ(%rdx), %r8
-    cmpl $WFG_COND, %ecx
-    jne .Lwc_chk_cs
-    cmpq %rdx, COND_WAITER_TCB(%r8)
-    jne .Lwc_zero
-    movq $0, COND_WAITER_TCB(%r8)
-    jmp .Lwc_zero
-.Lwc_chk_cs:
-    cmpl $WFG_CHAN_SEND, %ecx
-    jne .Lwc_chk_cr
-    cmpq %rdx, CHAN_SEND_WAIT_TCB(%r8)
-    jne .Lwc_zero
-    movq $0, CHAN_SEND_WAIT_TCB(%r8)
-    jmp .Lwc_zero
-.Lwc_chk_cr:
-    cmpl $WFG_CHAN_RECV, %ecx
-    jne .Lwc_zero
-    cmpq %rdx, CHAN_RECV_WAIT_TCB(%r8)
-    jne .Lwc_zero
-    movq $0, CHAN_RECV_WAIT_TCB(%r8)
-.Lwc_zero:
-    movq $0, TCB_WAIT_OBJ(%rdx)
-    movq $0, TCB_WAIT_AUX(%rdx)
-    movl $0, TCB_WAIT_KIND(%rdx)
+    call .Lwfg_unlink_locked
+    leaq lang_rt_join_graph_lock(%rip), %rdi
     call .Lspin_unlock
 .Lwc_graph_ret:
     ret
 
-/* rdi = TCB whose entry function has returned.  Forgets every lock it still
- * owns and poisons rwlocks it still holds for writing.  Runs on the exiting
- * thread before the TCB is published as finished.  The table scan happens
- * only when the TCB still owns something. */
+/* rdi = TCB whose entry function has returned.  Poisons every mutex and
+ * rwlock it still owns (waking blocked waiters with -EOWNERDEAD) and clears
+ * tracked reader records.  Runs on the exiting thread before the TCB is
+ * published as finished.  The table scan happens only when TCB_HELD != 0. */
 .Lwfg_thread_exit:
     pushq %rbx
     pushq %r12
@@ -4237,12 +4594,44 @@ lang_rt_mutex_lock_timeout:
     testq %r13, %r13
     jz .Lwx_mutex_done
 .Lwx_mutex_loop:
-    movq (%r13), %rdi
-    testq %rdi, %rdi
+    movq (%r13), %r15
+    testq %r15, %r15
     jz .Lwx_mutex_next
-    movq %rbx, %rax
-    xorl %edx, %edx
-    lock cmpxchgq %rdx, MUTEX_OWNER_TCB(%rdi)
+    cmpq %rbx, MUTEX_OWNER_TCB(%r15)
+    jne .Lwx_mutex_next
+    leaq MUTEX_LOCK(%r15), %rdi
+    call .Lspin_lock
+    cmpq %rbx, MUTEX_OWNER_TCB(%r15)
+    jne .Lwx_mutex_unlock
+    movl $0, MUTEX_OWNER(%r15)
+    movq $0, MUTEX_OWNER_TCB(%r15)
+    movl $1, MUTEX_POISON(%r15)
+    /* Drain FIFO waiter queue and wake every blocked waiter with state=2
+     * (-EOWNERDEAD) while MUTEX_LOCK keeps their stack nodes alive. */
+.Lwx_mutex_drain:
+    movq MUTEX_WAIT_HEAD(%r15), %rax
+    testq %rax, %rax
+    jz .Lwx_mutex_unlock
+    movq MW_NEXT(%rax), %rcx
+    movq %rcx, MUTEX_WAIT_HEAD(%r15)
+    testq %rcx, %rcx
+    jz .Lwx_mutex_dempty
+    movq $0, MW_PREV(%rcx)
+    jmp .Lwx_mutex_dwake
+.Lwx_mutex_dempty:
+    movq $0, MUTEX_WAIT_TAIL(%r15)
+.Lwx_mutex_dwake:
+    movq $0, MW_NEXT(%rax)
+    movq $0, MW_PREV(%rax)
+    decl MUTEX_WAITERS(%r15)
+    movl $2, MW_STATE(%rax)
+    leaq MW_STATE(%rax), %rdi
+    movl $1, %esi
+    call lang_rt_futex_wake
+    jmp .Lwx_mutex_drain
+.Lwx_mutex_unlock:
+    leaq MUTEX_LOCK(%r15), %rdi
+    call .Lspin_unlock
 .Lwx_mutex_next:
     addq $HANDLE_ENTRY_BYTES, %r13
     decq %r14
@@ -4308,99 +4697,124 @@ lang_rt_mutex_lock_timeout:
 lang_rt_mutex_trylock:
     pushq %rbx
     pushq %r12
-    subq $8, %rsp
+    pushq %r13
     leaq lang_rt_mutex_handles(%rip), %rsi
     call .Lhandle_acquire
     testq %rax, %rax
     jz .Lmt_invalid
     movq %rax, %rbx
+    call .Lcancel_tcb
+    movq %rax, %r13           /* self TCB */
     movl $SYS_GETTID, %eax
     syscall
-    movl %eax, %r8d           /* syscall clobbers only rcx/r11 */
-    xorl %eax, %eax
-    movl $1, %edx
-    lock cmpxchgl %edx, MUTEX_WORD(%rbx)
-    jz .Lmt_ok
-    testl $MUTEX_DESTROYED, %eax
-    jnz .Lmt_destroyed
-    /* A non-recursive mutex reports -EBUSY even for the owning thread;
-     * lock()/lock_timeout() report -EDEADLK instead. */
-    movq $-ERR_EBUSY, %r12
-    jmp .Lmt_release
-.Lmt_ok:
-    movl %r8d, MUTEX_OWNER(%rbx)
-    call .Lcancel_tcb
-    movq %rax, MUTEX_OWNER_TCB(%rbx)
-    incl TCB_HELD(%rax)
+    movl %eax, %r12d          /* self tid */
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $MUTEX_DESTROYED, MUTEX_STATE(%rbx)
+    je .Lmt_destroyed
+    cmpl $0, MUTEX_POISON(%rbx)
+    jne .Lmt_poison
+    cmpl $0, MUTEX_STATE(%rbx)
+    jne .Lmt_busy
+    cmpq $0, MUTEX_WAIT_HEAD(%rbx)
+    jne .Lmt_busy
+    movl $1, MUTEX_STATE(%rbx)
+    movl %r12d, MUTEX_OWNER(%rbx)
+    movq %r13, MUTEX_OWNER_TCB(%rbx)
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    incl TCB_HELD(%r13)
     xorl %r12d, %r12d
     jmp .Lmt_release
+.Lmt_poison:
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EOWNERDEAD, %r12
+    jmp .Lmt_release
+.Lmt_busy:
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EBUSY, %r12
+    jmp .Lmt_release
 .Lmt_destroyed:
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
     movq $-ERR_EINVAL, %r12
 .Lmt_release:
     movq %rbx, %rdi
     leaq .Lfree_mutex_obj(%rip), %rsi
     call .Lobj_release
     movq %r12, %rax
-    addq $8, %rsp
+    popq %r13
     popq %r12
     popq %rbx
     ret
 .Lmt_invalid:
     movq $-ERR_EINVAL, %rax
-    addq $8, %rsp
+    popq %r13
     popq %r12
     popq %rbx
     ret
 .size lang_rt_mutex_trylock, .-lang_rt_mutex_trylock
 
-/* int64_t lang_rt_mutex_unlock(int64_t mutex) */
+/* int64_t lang_rt_mutex_unlock(int64_t mutex)
+ * Owner-checked unlock with poison recovery (-EOWNERDEAD -> unlock clears
+ * poison) and fair FIFO handoff to the oldest waiting thread/task. */
 .globl lang_rt_mutex_unlock
 .type lang_rt_mutex_unlock, @function
 lang_rt_mutex_unlock:
     pushq %rbx
     pushq %r12
-    subq $8, %rsp
+    pushq %r13
     leaq lang_rt_mutex_handles(%rip), %rsi
     call .Lhandle_acquire
     testq %rax, %rax
     jz .Lmu_invalid
     movq %rax, %rbx
     call .Lcancel_tcb
-    cmpq %rax, MUTEX_OWNER_TCB(%rbx)
-    jne .Lmu_retry            /* unlocked by another thread: count unknown */
-    decl TCB_HELD(%rax)
-.Lmu_retry:
-    movl MUTEX_WORD(%rbx), %eax
-    testl $MUTEX_DESTROYED, %eax
-    jnz .Lmu_destroyed
-    /* Clear ownership before publishing the unlocked word. */
-    movl $0, MUTEX_OWNER(%rbx)
-    movq $0, MUTEX_OWNER_TCB(%rbx)
-    xorl %edx, %edx
-    lock cmpxchgl %edx, MUTEX_WORD(%rbx)
-    jne .Lmu_retry
-    testl $MUTEX_WAITER, %eax
-    jz .Lmu_ok
-    leaq MUTEX_WORD(%rbx), %rdi
-    movl $1, %esi
-    call lang_rt_futex_wake
-.Lmu_ok:
+    movq %rax, %r13           /* self TCB */
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $MUTEX_DESTROYED, MUTEX_STATE(%rbx)
+    je .Lmu_destroyed
+    cmpl $0, MUTEX_STATE(%rbx)
+    je .Lmu_destroyed
+    cmpl $0, MUTEX_POISON(%rbx)
+    jne .Lmu_recover
+    cmpq %r13, MUTEX_OWNER_TCB(%rbx)
+    jne .Lmu_not_owner
+    decl TCB_HELD(%r13)
+    jmp .Lmu_handoff
+.Lmu_recover:
+    movl $0, MUTEX_POISON(%rbx)
+.Lmu_handoff:
+    movq %rbx, %rdi
+    call .Lmutex_handoff_locked
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
     xorl %r12d, %r12d
     jmp .Lmu_release
+.Lmu_not_owner:
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EPERM, %r12
+    jmp .Lmu_release
 .Lmu_destroyed:
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
     movq $-ERR_EINVAL, %r12
 .Lmu_release:
     movq %rbx, %rdi
     leaq .Lfree_mutex_obj(%rip), %rsi
     call .Lobj_release
     movq %r12, %rax
-    addq $8, %rsp
+    popq %r13
     popq %r12
     popq %rbx
     ret
 .Lmu_invalid:
     movq $-ERR_EINVAL, %rax
-    addq $8, %rsp
+    popq %r13
     popq %r12
     popq %rbx
     ret
@@ -4419,18 +4833,17 @@ lang_rt_mutex_destroy:
     testq %rax, %rax
     jz .Lmd_invalid_noref
     movq %rax, %rbx
-    xorl %eax, %eax
-    movl $MUTEX_DESTROYED, %edx
-    lock cmpxchgl %edx, MUTEX_WORD(%rbx)
-    jz .Lmd_claimed
-    cmpl $MUTEX_DESTROYED, %eax
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_lock
+    cmpl $MUTEX_DESTROYED, MUTEX_STATE(%rbx)
     je .Lmd_already
-    movq $-ERR_EBUSY, %r13
-    jmp .Lmd_release_op
-.Lmd_already:
-    movq $-ERR_EINVAL, %r13
-    jmp .Lmd_release_op
-.Lmd_claimed:
+    cmpl $0, MUTEX_STATE(%rbx)
+    jne .Lmd_busy
+    cmpl $0, MUTEX_WAITERS(%rbx)
+    jne .Lmd_busy
+    movl $MUTEX_DESTROYED, MUTEX_STATE(%rbx)
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
     movq %r12, %rdi
     leaq lang_rt_mutex_handles(%rip), %rsi
     movq %rbx, %rdx
@@ -4445,6 +4858,16 @@ lang_rt_mutex_destroy:
     call .Lobj_release         /* drop operation reference */
     xorl %eax, %eax
     jmp .Lmd_done
+.Lmd_busy:
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EBUSY, %r13
+    jmp .Lmd_release_op
+.Lmd_already:
+    leaq MUTEX_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, %r13
+    jmp .Lmd_release_op
 .Lmd_unlink_failed:
     movq $-ERR_EINVAL, %r13
 .Lmd_release_op:
@@ -4748,11 +5171,14 @@ lang_rt_chan_try_send:
     ja .Lcs_rv_done
     cmpl $0, CHAN_STATE(%r12)
     jne .Lcs_rv_retract_epipe
-    movabsq $WAIT_DEADLINE_INFINITE, %rax
-    cmpq %rax, 0(%rsp)
-    jne .Lcs_rv_noedge
-    movq %r12, %rdi
+    cmpq $0, 8(%rsp)
+    je .Lcs_rv_noedge
     movl $WFG_CHAN_SEND, %esi
+    cmpq $0, 8(%rsp)
+    jl .Lcs_rv_wfg
+    orl $WFG_FLAG_TIMED, %esi
+.Lcs_rv_wfg:
+    movq %r12, %rdi
     xorl %edx, %edx
     call .Lwfg_add
     testl %eax, %eax
@@ -4814,11 +5240,14 @@ lang_rt_chan_try_send:
     jnz .Lcs_full_nonblock
     cmpl $0, CHAN_STATE(%r12)
     jne .Lcs_closed
-    movabsq $WAIT_DEADLINE_INFINITE, %rax
-    cmpq %rax, 0(%rsp)
-    jne .Lcs_full_noedge
-    movq %r12, %rdi
+    cmpq $0, 8(%rsp)
+    je .Lcs_full_noedge
     movl $WFG_CHAN_SEND, %esi
+    cmpq $0, 8(%rsp)
+    jl .Lcs_full_wfg
+    orl $WFG_FLAG_TIMED, %esi
+.Lcs_full_wfg:
+    movq %r12, %rdi
     xorl %edx, %edx
     call .Lwfg_add
     testl %eax, %eax
@@ -4996,11 +5425,14 @@ lang_rt_chan_try_recv:
     jne .Lcr_closed_empty
     testl %ebp, %ebp
     jnz .Lcr_empty_nonblock
-    movabsq $WAIT_DEADLINE_INFINITE, %rax
-    cmpq %rax, 0(%rsp)
-    jne .Lcr_empty_noedge
-    movq %r12, %rdi
+    cmpq $0, 8(%rsp)
+    je .Lcr_empty_noedge
     movl $WFG_CHAN_RECV, %esi
+    cmpq $0, 8(%rsp)
+    jl .Lcr_empty_wfg
+    orl $WFG_FLAG_TIMED, %esi
+.Lcr_empty_wfg:
+    movq %r12, %rdi
     xorl %edx, %edx
     call .Lwfg_add
     testl %eax, %eax
@@ -5296,8 +5728,14 @@ lang_rt_rwlock_read_lock_timeout:
     jz .Lrl_invalid
     movq %rax, %rbx
     xorl %r15d, %r15d          /* counted in RW_RWAIT? */
-    movq %r13, %r14
-    shrq $63, %r14             /* 1 = no timeout */
+    /* r14d: 0 = zero timeout (poll), 1 = untimed (<0), 2 = timed (>0) */
+    xorl %r14d, %r14d
+    testq %r13, %r13
+    jz .Lrl_kind_set
+    movl $1, %r14d
+    js .Lrl_kind_set
+    movl $2, %r14d
+.Lrl_kind_set:
     movq %r13, %rdi
     call .Ltimeout_deadline
     testq %rax, %rax
@@ -5313,8 +5751,8 @@ lang_rt_rwlock_read_lock_timeout:
     cmpl $0, RW_WAITERS(%rbx)
     je .Lrl_take
     /* Writers are pending.  A reader that was already waiting may use a
-     * turn granted by the last write_unlock; an untimed recursive read by
-     * the tracked reader is admitted because it could never be woken. */
+     * turn granted by the last write_unlock; a recursive read by the
+     * tracked reader is admitted because it could never be woken. */
     testl %r15d, %r15d
     jz .Lrl_recursive
     cmpl $0, RW_TURN(%rbx)
@@ -5347,6 +5785,8 @@ lang_rt_rwlock_read_lock_timeout:
     movq $-ERR_EOWNERDEAD, %r12
     jmp .Lrl_leave
 .Lrl_wait:
+    testl %r14d, %r14d
+    jz .Lrl_zero_timeout
     testl %r15d, %r15d
     jnz .Lrl_counted
     incl RW_RWAIT(%rbx)
@@ -5355,10 +5795,12 @@ lang_rt_rwlock_read_lock_timeout:
     movl RW_EPOCH(%rbx), %r12d
     leaq RW_LOCK(%rbx), %rdi
     call .Lspin_unlock
-    testl %r14d, %r14d
-    jz .Lrl_park
-    movq %rbx, %rdi
     movl $WFG_RW_READ, %esi
+    cmpl $2, %r14d
+    jne .Lrl_wfg_add
+    orl $WFG_FLAG_TIMED, %esi
+.Lrl_wfg_add:
+    movq %rbx, %rdi
     xorl %edx, %edx
     call .Lwfg_add
     testl %eax, %eax
@@ -5372,6 +5814,11 @@ lang_rt_rwlock_read_lock_timeout:
     testq %rax, %rax
     jz .Lrl_loop
     movq %rax, %r12
+    jmp .Lrl_leave
+.Lrl_zero_timeout:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_ETIMEDOUT, %r12
     jmp .Lrl_leave
 .Lrl_deadlk:
     movq $-ERR_EDEADLK, %r12
@@ -5564,8 +6011,14 @@ lang_rt_rwlock_write_lock_timeout:
     testq %rax, %rax
     jz .Lwl_invalid
     movq %rax, %rbx
-    movq %r14, %r15
-    shrq $63, %r15             /* 1 = no timeout */
+    /* r15d: 0 = zero timeout (poll), 1 = untimed (<0), 2 = timed (>0) */
+    xorl %r15d, %r15d
+    testq %r14, %r14
+    jz .Lwl_kind_set
+    movl $1, %r15d
+    js .Lwl_kind_set
+    movl $2, %r15d
+.Lwl_kind_set:
     movq %r14, %rdi
     call .Ltimeout_deadline
     testq %rax, %rax
@@ -5601,6 +6054,8 @@ lang_rt_rwlock_write_lock_timeout:
     movq $-ERR_EOWNERDEAD, %r13
     jmp .Lwl_leave
 .Lwl_wait:
+    testl %r15d, %r15d
+    jz .Lwl_zero_timeout
     testl %r12d, %r12d
     jnz .Lwl_counted
     incl RW_WAITERS(%rbx)
@@ -5609,15 +6064,22 @@ lang_rt_rwlock_write_lock_timeout:
     movl RW_EPOCH(%rbx), %r13d
     leaq RW_LOCK(%rbx), %rdi
     call .Lspin_unlock
-    testl %r15d, %r15d
-    jz .Lwl_park
-    movq %rbx, %rdi
     movl $WFG_RW_WRITE, %esi
+    cmpl $2, %r15d
+    jne .Lwl_wfg_add
+    orl $WFG_FLAG_TIMED, %esi
+.Lwl_wfg_add:
+    movq %rbx, %rdi
     xorl %edx, %edx
     call .Lwfg_add
     testl %eax, %eax
     jz .Lwl_park
     movq $-ERR_EDEADLK, %r13
+    jmp .Lwl_leave
+.Lwl_zero_timeout:
+    leaq RW_LOCK(%rbx), %rdi
+    call .Lspin_unlock
+    movq $-ERR_ETIMEDOUT, %r13
     jmp .Lwl_leave
 .Lwl_park:
     leaq RW_EPOCH(%rbx), %rdi
@@ -6015,9 +6477,10 @@ lang_rt_cond_wait_timeout:
     pushq %r14
     pushq %r15
     pushq %rbp
-    subq $8, %rsp
+    subq $24, %rsp             /* 0: wait err, 8: raw timeout */
     xorl %ebp, %ebp           /* associated mutex object ref */
     movq %rdx, %r15            /* raw timeout */
+    movq %rdx, 8(%rsp)
     movq %rsi, %r13            /* mutex handle (must be held) */
     leaq lang_rt_cond_handles(%rip), %rsi
     call .Lhandle_acquire      /* rdi = cond handle */
@@ -6050,11 +6513,14 @@ lang_rt_cond_wait_timeout:
     testq %rax, %rax
     jnz .Lcw_unlock_mutex_failed
 .Lcw_wait_loop:
-    movabsq $WAIT_DEADLINE_INFINITE, %rax
-    cmpq %rax, %r15
-    jne .Lcw_do_wait
-    movq %rbx, %rdi
+    cmpq $0, 8(%rsp)
+    je .Lcw_do_wait
     movl $WFG_COND, %esi
+    cmpq $0, 8(%rsp)
+    jl .Lcw_wfg_add
+    orl $WFG_FLAG_TIMED, %esi
+.Lcw_wfg_add:
+    movq %rbx, %rdi
     movq %rbp, %rdx
     call .Lwfg_add
     testl %eax, %eax
@@ -6149,7 +6615,7 @@ lang_rt_cond_wait_timeout:
     call .Lobj_release
 .Lcw_release_done:
     movq %r12, %rax
-    addq $8, %rsp
+    addq $24, %rsp
     popq %rbp
     popq %r15
     popq %r14
@@ -6165,7 +6631,7 @@ lang_rt_cond_wait_timeout:
     jmp .Lcw_release
 .Lcw_invalid:
     movq $-ERR_EINVAL, %rax
-    addq $8, %rsp
+    addq $24, %rsp
     popq %rbp
     popq %r15
     popq %r14
@@ -6631,23 +7097,34 @@ lang_rt_task_spawn:
  * alive while the edge exists.  Joins share the graph (and .Lwfg_walk) with
  * mutex, rwlock and once waits. */
 
-/* rdi = current TCB, rsi = target TCB.  Returns eax = 0 with the edge
- * published, or 1 if it would close a cycle.
- * Clobbers rax/rcx/rdx/rsi/rdi/r8/r9. */
+/* rdi = current TCB, rsi = target TCB, edx = timed flag (0 or WFG_FLAG_TIMED).
+ * Returns eax = 0 with the edge published, or 1 if it would close a cycle.
+ * If current TCB is already cancelled, returns 0 without reporting a false
+ * cycle so cancel+join races resolve to -ECANCELED.
+ * Clobbers rax/rcx/rdx/rsi/rdi/r8/r9/r10/r11. */
 .Ljoin_edge_add:
+    pushq %r12
+    movl %edx, %r12d
     movq %rdi, %rdx
     movq %rsi, %r9
     leaq lang_rt_join_graph_lock(%rip), %rdi
     call .Lspin_lock
+    cmpl $0, TCB_CANCEL(%rdx)
+    jne .Ljea_cancelled
     movq %r9, %rdi
     xorl %r8d, %r8d
     call .Lwfg_walk            /* preserves rdx, r9 */
     testl %eax, %eax
     jnz .Ljea_unlock
     movq %r9, TCB_JOIN_TARGET(%rdx)
+    movl %r12d, TCB_WAIT_KIND(%rdx)
+    jmp .Ljea_unlock
+.Ljea_cancelled:
+    xorl %eax, %eax
 .Ljea_unlock:
     leaq lang_rt_join_graph_lock(%rip), %rdi
     call .Lspin_unlock         /* preserves rax */
+    popq %r12
     ret
 
 /* Remove the current thread/task's edge, if any.  Must run before the join
@@ -6660,13 +7137,14 @@ lang_rt_task_spawn:
     leaq lang_rt_join_graph_lock(%rip), %rdi
     call .Lspin_lock
     movq $0, TCB_JOIN_TARGET(%rdx)
+    movl $0, TCB_WAIT_KIND(%rdx)
     call .Lspin_unlock
 .Ljec_ret:
     ret
 
 /* Shared join helper: rdi=handle, rsi=table, edx=is_task,
- * rcx=timeout_ns (<0 infinite).  Waits are cancellable and wake in
- * WAIT_POLL_NS slices so the current thread/task can be cancelled. */
+ * rcx=timeout_ns (<0 infinite).  Both untimed and timed (timeout_ns > 0)
+ * joins publish wait-graph edges while blocked and detect cycles. */
 .Ljoin_common:
     pushq %rbx
     pushq %r12
@@ -6677,7 +7155,8 @@ lang_rt_task_spawn:
     movq %rdi, %r12
     movq %rsi, %r13
     movl %edx, %r14d
-    movq %rcx, 8(%rsp)         /* raw timeout */
+    movq %rcx, 0(%rsp)         /* raw timeout */
+    movq %rcx, 8(%rsp)         /* raw timeout (replaced with deadline) */
     call .Lhandle_acquire
     testq %rax, %rax
     jz .Lj_invalid
@@ -6696,12 +7175,16 @@ lang_rt_task_spawn:
     testq %rax, %rax
     js .Lj_badtime
     movq %rax, 8(%rsp)         /* absolute deadline */
-    movabsq $WAIT_DEADLINE_INFINITE, %rcx
-    cmpq %rcx, %rax
-    jne .Lj_wait_state         /* a timed join always ends by itself */
+    cmpq $0, 0(%rsp)
+    je .Lj_wait_state          /* timeout_ns == 0 does not block */
     call .Lcancel_tcb
     movq %rax, %rdi
     movq %rbx, %rsi
+    xorl %edx, %edx
+    cmpq $0, 0(%rsp)
+    jl .Lj_edge_add
+    movl $WFG_FLAG_TIMED, %edx
+.Lj_edge_add:
     call .Ljoin_edge_add
     testl %eax, %eax
     jnz .Lj_deadlk
@@ -8131,6 +8614,8 @@ lang_rt_task_cancelled:
     movq $0, TCB_JOIN_TARGET(%r15)
     movq $0, TCB_WAIT_OBJ(%r15)
     movq $0, TCB_WAIT_AUX(%r15)
+    movq $0, TCB_WAIT_NEXT(%r15)
+    movq $0, TCB_WAIT_PREV(%r15)
     movl $0, TCB_WAIT_KIND(%r15)
     movl $0, TCB_HELD(%r15)
     testq %r14, %r14

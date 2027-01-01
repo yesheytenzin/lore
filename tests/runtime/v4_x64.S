@@ -215,10 +215,38 @@ wait_nonzero:
     testq %rax, %rax
     js .Lfail
     movq %rax, %r12
+    movq %rax, c_mutex(%rip)
+    /* Self-recursion with positive timeout detects cycle -> -EDEADLK;
+     * zero timeout is a non-blocking poll -> -ETIMEDOUT. */
     movq %r12, %rdi
     call lang_rt_mutex_lock
     testq %rax, %rax
     jnz .Lfail
+    movq %r12, %rdi
+    movl $5000000, %esi
+    call lang_rt_mutex_lock_timeout
+    cmpq $-35, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    xorl %esi, %esi
+    call lang_rt_mutex_lock_timeout
+    cmpq $-110, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    /* Held by another thread (no cycle): times out with -ETIMEDOUT. */
+    movq $0, t_gate(%rip)
+    movq $0, t_ready(%rip)
+    leaq t_hold_mutex_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_thread_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %rbx
+    leaq t_ready(%rip), %rdi
+    call wait_nonzero
     call lang_rt_monotonic_ns
     movq %rax, %r13
     movq %r12, %rdi
@@ -237,8 +265,9 @@ wait_nonzero:
     call lang_rt_mutex_lock_timeout
     cmpq $-110, %rax
     jne .Lfail
-    movq %r12, %rdi
-    call lang_rt_mutex_unlock
+    movq $1, t_gate(%rip)
+    movq %rbx, %rdi
+    call lang_rt_thread_join
     testq %rax, %rax
     jnz .Lfail
     movq %r12, %rdi
@@ -309,6 +338,8 @@ wait_nonzero:
     testq %rax, %rax
     js .Lfail
     movq %rax, %r12
+    movq %rax, c_rw(%rip)
+    /* Self-deadlock with positive timeout -> -EDEADLK; zero -> -ETIMEDOUT. */
     movq %r12, %rdi
     call lang_rt_rwlock_write_lock
     testq %rax, %rax
@@ -316,7 +347,7 @@ wait_nonzero:
     movq %r12, %rdi
     movl $5000000, %esi
     call lang_rt_rwlock_read_lock_timeout
-    cmpq $-110, %rax
+    cmpq $-35, %rax
     jne .Lfail
     movq %r12, %rdi
     xorl %esi, %esi
@@ -327,10 +358,62 @@ wait_nonzero:
     call lang_rt_rwlock_write_unlock
     testq %rax, %rax
     jnz .Lfail
+    /* Held for writing by another thread: read_lock_timeout -> -ETIMEDOUT. */
+    movq $0, t_gate(%rip)
+    movq $0, t_ready(%rip)
+    leaq t_hold_rww_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_thread_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %rbx
+    leaq t_ready(%rip), %rdi
+    call wait_nonzero
+    movq %r12, %rdi
+    movl $5000000, %esi
+    call lang_rt_rwlock_read_lock_timeout
+    cmpq $-110, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    xorl %esi, %esi
+    call lang_rt_rwlock_read_lock_timeout
+    cmpq $-110, %rax
+    jne .Lfail
+    movq $1, t_gate(%rip)
+    movq %rbx, %rdi
+    call lang_rt_thread_join
+    testq %rax, %rax
+    jnz .Lfail
+    /* Self-upgrade with positive timeout -> -EDEADLK; zero -> -ETIMEDOUT. */
     movq %r12, %rdi
     call lang_rt_rwlock_read_lock
     testq %rax, %rax
     jnz .Lfail
+    movq %r12, %rdi
+    movl $5000000, %esi
+    call lang_rt_rwlock_write_lock_timeout
+    cmpq $-35, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    xorl %esi, %esi
+    call lang_rt_rwlock_write_lock_timeout
+    cmpq $-110, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_rwlock_read_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    /* Held for reading by another thread: write_lock_timeout -> -ETIMEDOUT. */
+    movq $0, t_gate(%rip)
+    movq $0, t_ready(%rip)
+    leaq t_hold_rwr_worker(%rip), %rdi
+    xorl %esi, %esi
+    call lang_rt_thread_spawn
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %rbx
+    leaq t_ready(%rip), %rdi
+    call wait_nonzero
     movq %r12, %rdi
     movl $5000000, %esi
     call lang_rt_rwlock_write_lock_timeout
@@ -341,8 +424,9 @@ wait_nonzero:
     call lang_rt_rwlock_write_lock_timeout
     cmpq $-110, %rax
     jne .Lfail
-    movq %r12, %rdi
-    call lang_rt_rwlock_read_unlock
+    movq $1, t_gate(%rip)
+    movq %rbx, %rdi
+    call lang_rt_thread_join
     testq %rax, %rax
     jnz .Lfail
     movq %r12, %rdi
@@ -413,6 +497,60 @@ t_gate_worker:
     call lang_rt_thread_yield
     jmp .Ltgw_loop
 .Ltgw_done:
+    addq $8, %rsp
+    ret
+
+t_hold_mutex_worker:
+    subq $8, %rsp
+    movq c_mutex(%rip), %rdi
+    call lang_rt_mutex_lock
+    testq %rax, %rax
+    jnz .Lfail
+    movq $1, t_ready(%rip)
+.Lthmw_loop:
+    cmpq $0, t_gate(%rip)
+    jne .Lthmw_done
+    call lang_rt_thread_yield
+    jmp .Lthmw_loop
+.Lthmw_done:
+    movq c_mutex(%rip), %rdi
+    call lang_rt_mutex_unlock
+    addq $8, %rsp
+    ret
+
+t_hold_rww_worker:
+    subq $8, %rsp
+    movq c_rw(%rip), %rdi
+    call lang_rt_rwlock_write_lock
+    testq %rax, %rax
+    jnz .Lfail
+    movq $1, t_ready(%rip)
+.Lthrww_loop:
+    cmpq $0, t_gate(%rip)
+    jne .Lthrww_done
+    call lang_rt_thread_yield
+    jmp .Lthrww_loop
+.Lthrww_done:
+    movq c_rw(%rip), %rdi
+    call lang_rt_rwlock_write_unlock
+    addq $8, %rsp
+    ret
+
+t_hold_rwr_worker:
+    subq $8, %rsp
+    movq c_rw(%rip), %rdi
+    call lang_rt_rwlock_read_lock
+    testq %rax, %rax
+    jnz .Lfail
+    movq $1, t_ready(%rip)
+.Lthrwr_loop:
+    cmpq $0, t_gate(%rip)
+    jne .Lthrwr_done
+    call lang_rt_thread_yield
+    jmp .Lthrwr_loop
+.Lthrwr_done:
+    movq c_rw(%rip), %rdi
+    call lang_rt_rwlock_read_unlock
     addq $8, %rsp
     ret
 

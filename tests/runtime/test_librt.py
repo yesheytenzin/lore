@@ -432,6 +432,7 @@ def main():
             ("A", b"gc-ok\n"),
             ("T", b"heapmt-ok\n"),
             ("C", b"cancel-ok\n"),
+            ("S", b"sharded-ok\n"),
         ]
         for mode, want_out in gc_cases:
             res = subprocess.run([str(gc_exe), mode], capture_output=True,
@@ -450,6 +451,8 @@ def main():
             ("h", b"wfg-send-ok\n"),
             ("r", b"wfg-recv-ok\n"),
             ("t", b"wfg-timed-ok\n"),
+            ("m", b"wfg-tcyc-ok\n"),
+            ("p", b"mutex-robust-ok\n"),
         ]
         for mode, want_out in wfg_cases:
             res = subprocess.run([str(wfg_exe), mode], capture_output=True,

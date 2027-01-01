@@ -23,6 +23,7 @@
 .Ls_gc_ok:      .ascii "gc-ok\n"
 .Ls_heapmt_ok:  .ascii "heapmt-ok\n"
 .Ls_cancel_ok:  .ascii "cancel-ok\n"
+.Ls_shard_ok:   .ascii "sharded-ok\n"
 .Ls_ro:         .ascii "static"
 .Ls_a:          .ascii "abc"
 .Ls_b:          .ascii "defghij"
@@ -46,6 +47,9 @@ block_mutex:    .zero 8
 block_ready:    .zero 8
 block_result:   .zero 8
 max_cancel_ns:  .zero 8
+shard_chan:     .zero 8
+shard_prods:    .zero 4 * 8
+shard_cons:     .zero 4 * 8
 
 .section .text
 .globl _start
@@ -62,6 +66,8 @@ _start:
     je .Lmode_heapmt
     cmpl $0x43, %eax           /* 'C' */
     je .Lmode_cancel
+    cmpl $0x53, %eax           /* 'S' sharded arenas + cross-thread free + trim */
+    je .Lmode_shard
     jmp .Lusage
 .Lsuccess:
     xorl %edi, %edi
@@ -854,6 +860,286 @@ block_mutex_task:
     movl $1, %edi
     leaq .Ls_cancel_ok(%rip), %rsi
     movl $10, %edx
+    call lang_rt_write
+    addq $8, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    jmp .Lsuccess
+
+/* --------------------------------------------------------------------- */
+/* Mode S: sharded allocator arenas, cross-thread large/small free, trim */
+/* --------------------------------------------------------------------- */
+/* Message sent from producer to consumer: {ptr, size, tag}. */
+.equ SHARD_MSG_BYTES, 24
+
+/* Producer: arg rdi = producer id (0..3).  Allocates mixed small (64..512)
+ * and large (8192..163840) blocks, realloc-grows some, writes canaries,
+ * and hands them to consumers on shard_chan for cross-thread freeing. */
+shard_producer:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $32, %rsp
+    movq %rdi, %r12
+    movl $120, %r13d
+.Lsp_loop:
+    /* Every 4th iteration allocates a large block (8 KiB..140 KiB); others
+     * allocate small blocks (64..512 B). */
+    testq $3, %r13
+    jnz .Lsp_small
+    movq %r13, %rax
+    andq $15, %rax
+    imulq $9000, %rax
+    leaq 8192(%rax), %r14
+    jmp .Lsp_do_alloc
+.Lsp_small:
+    movq %r13, %rax
+    imulq $37, %rax
+    xorl %edx, %edx
+    movl $448, %ecx
+    divq %rcx
+    leaq 64(%rdx), %r14
+.Lsp_do_alloc:
+    movq %r14, %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lsp_fail
+    movq %rax, %r15
+    movq %r12, %rbx
+    imulq $19, %rbx
+    addq %r13, %rbx
+    andq $0xff, %rbx
+    movb %bl, (%r15)
+    movq %r15, %rcx
+    addq %r14, %rcx
+    movb %bl, -1(%rcx)
+    /* Realloc-grow every 8th block across sizes. */
+    testq $7, %r13
+    jnz .Lsp_send
+    movq %r15, %rdi
+    leaq 4096(%r14), %rsi
+    call lang_rt_realloc
+    testq %rax, %rax
+    jz .Lsp_fail
+    movq %rax, %r15
+    addq $4096, %r14
+    cmpb %bl, (%r15)
+    jne .Lsp_fail
+    movq %r15, %rcx
+    addq %r14, %rcx
+    movb %bl, -1(%rcx)
+.Lsp_send:
+    movq %r15, 0(%rsp)
+    movq %r14, 8(%rsp)
+    movq %rbx, 16(%rsp)
+    movq shard_chan(%rip), %rdi
+    leaq 0(%rsp), %rsi
+    movl $SHARD_MSG_BYTES, %edx
+    call lang_rt_chan_send
+    testq %rax, %rax
+    jnz .Lsp_fail
+    decq %r13
+    jnz .Lsp_loop
+    addq $32, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Lsp_fail:
+    lock incq thread_fail(%rip)
+    addq $32, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* Consumer: receives {ptr, size, tag}, checks canaries, and frees across
+ * arenas (including str_concat + str_free interleaved). */
+shard_consumer:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    subq $32, %rsp
+.Lsc_loop:
+    movq shard_chan(%rip), %rdi
+    leaq 0(%rsp), %rsi
+    movl $SHARD_MSG_BYTES, %edx
+    call lang_rt_chan_recv
+    cmpq $-61, %rax            /* -ENODATA */
+    je .Lsc_done
+    testq %rax, %rax
+    jnz .Lsc_fail
+    movq 0(%rsp), %rbx         /* ptr */
+    movq 8(%rsp), %r12         /* size */
+    movq 16(%rsp), %r13        /* tag */
+    cmpb %r13b, (%rbx)
+    jne .Lsc_fail
+    movq %rbx, %rcx
+    addq %r12, %rcx
+    cmpb %r13b, -1(%rcx)
+    jne .Lsc_fail
+    /* Every 3rd message uses validated lang_rt_str_free; others lang_rt_free. */
+    testq $3, %r13
+    jnz .Lsc_free
+    movq %rbx, %rdi
+    movq %r12, %rsi
+    call lang_rt_str_free
+    testq %rax, %rax
+    jnz .Lsc_fail
+    jmp .Lsc_loop
+.Lsc_free:
+    movq %rbx, %rdi
+    call lang_rt_free
+    jmp .Lsc_loop
+.Lsc_fail:
+    lock incq thread_fail(%rip)
+.Lsc_done:
+    addq $32, %rsp
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+.Lmode_shard:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $8, %rsp
+
+    /* 1. Large-block madvise(MADV_DONTNEED) trim check on arena 0. */
+    movl $200000, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lfail
+    movq %rax, %r12
+    leaq (16 + 65536 - 1)(%r12), %r13
+    andq $-65536, %r13         /* aligned interior 64 KiB granule */
+    movb $0xaa, (%r13)
+    movb $0xbb, 4096(%r13)
+    movq %r12, %rdi
+    call lang_rt_free
+    movl $200000, %edi
+    call lang_rt_alloc
+    cmpq %r12, %rax
+    jne .Lfail
+    cmpb $0, (%r13)
+    jne .Lfail
+    cmpb $0, 4096(%r13)
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_free
+
+    /* 2. Cross-thread 4-producer / 4-consumer sharded-arena stress. */
+    leaq stats0(%rip), %rdi
+    movl $HEAP_STATS_BYTES, %esi
+    call lang_rt_heap_stats
+    testq %rax, %rax
+    jnz .Lfail
+    movq stats0+ST_LIVE(%rip), %rax
+    movq %rax, base_live(%rip)
+    movq stats0+ST_DFREE(%rip), %r14
+    movq stats0+ST_CHUNKS(%rip), %r15
+    movq $0, thread_fail(%rip)
+
+    movl $32, %edi
+    movl $SHARD_MSG_BYTES, %esi
+    call lang_rt_chan_create_typed
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, shard_chan(%rip)
+
+    xorl %r12d, %r12d
+.Lms_spawn_cons:
+    cmpq $4, %r12
+    jae .Lms_spawn_prods
+    leaq shard_consumer(%rip), %rdi
+    movq %r12, %rsi
+    call lang_rt_thread_spawn
+    testq %rax, %rax
+    js .Lfail
+    leaq shard_cons(%rip), %rcx
+    movq %rax, (%rcx,%r12,8)
+    incq %r12
+    jmp .Lms_spawn_cons
+.Lms_spawn_prods:
+    xorl %r12d, %r12d
+.Lms_spawn_prods_loop:
+    cmpq $4, %r12
+    jae .Lms_join_prods
+    leaq shard_producer(%rip), %rdi
+    movq %r12, %rsi
+    call lang_rt_thread_spawn
+    testq %rax, %rax
+    js .Lfail
+    leaq shard_prods(%rip), %rcx
+    movq %rax, (%rcx,%r12,8)
+    incq %r12
+    jmp .Lms_spawn_prods_loop
+.Lms_join_prods:
+    xorl %r12d, %r12d
+.Lms_join_prods_loop:
+    cmpq $4, %r12
+    jae .Lms_close_chan
+    leaq shard_prods(%rip), %rcx
+    movq (%rcx,%r12,8), %rdi
+    call lang_rt_thread_join
+    testq %rax, %rax
+    jnz .Lfail
+    incq %r12
+    jmp .Lms_join_prods_loop
+.Lms_close_chan:
+    movq shard_chan(%rip), %rdi
+    call lang_rt_chan_close
+    testq %rax, %rax
+    jnz .Lfail
+    xorl %r12d, %r12d
+.Lms_join_cons_loop:
+    cmpq $4, %r12
+    jae .Lms_destroy_chan
+    leaq shard_cons(%rip), %rcx
+    movq (%rcx,%r12,8), %rdi
+    call lang_rt_thread_join
+    testq %rax, %rax
+    jnz .Lfail
+    incq %r12
+    jmp .Lms_join_cons_loop
+.Lms_destroy_chan:
+    movq shard_chan(%rip), %rdi
+    call lang_rt_chan_destroy
+    testq %rax, %rax
+    jnz .Lfail
+
+    cmpq $0, thread_fail(%rip)
+    jne .Lfail
+    leaq stats1(%rip), %rdi
+    movl $HEAP_STATS_BYTES, %esi
+    call lang_rt_heap_stats
+    testq %rax, %rax
+    jnz .Lfail
+    movq base_live(%rip), %rax
+    cmpq %rax, stats1+ST_LIVE(%rip)
+    jne .Lfail
+    cmpq %r14, stats1+ST_DFREE(%rip)
+    jne .Lfail
+    movq stats1+ST_CHUNKS(%rip), %rax
+    subq %r15, %rax
+    cmpq $4, %rax              /* 4 producer arenas mapped independent chunks */
+    jb .Lfail
+
+    movl $1, %edi
+    leaq .Ls_shard_ok(%rip), %rsi
+    movl $11, %edx
     call lang_rt_write
     addq $8, %rsp
     popq %r15

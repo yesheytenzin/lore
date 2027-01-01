@@ -342,15 +342,26 @@ plus `lang_rt_memcpy`, `lang_rt_memset`.
   requests instead of growing the heap. On both x86-64 and AArch64 each OS
   thread also keeps a small per-thread exact-size magazine for blocks up to
   512 bytes (32 size classes, capped at 16 cached blocks per class) in its
-  TCB, so hot small alloc/free pairs avoid the global heap spinlock; cache
+  TCB, so hot small alloc/free pairs avoid arena locking; cache
   hits/misses update shared `LangRtHeapStats` counters atomically and cached
   blocks use a distinct cached flag so double-free stays safe and `str_free`
   rejects them; spawned threads, scheduler workers, the timer thread and
-  detached timer-callback helpers flush magazines under the heap lock on
-  exit. Large/overflow blocks, `realloc` and `str_free` reclamation still
-  take the global lock on both architectures. The deterministic receipt benchmark
-  (`tests/runtime/bench_librt.c`) includes an adjacent-block coalescing
-  assertion in addition to the existing canary/realloc churn.
+  detached timer-callback helpers flush magazines on exit. On x86-64 the
+  allocator further shards chunks, bump frontiers, and segregated/overflow
+  free lists across 16 cache-line-aligned arenas (each block header encodes
+  its 4-bit owning arena id in the low bits of `payload-16`, since block
+  capacities are multiples of 16); main uses arena 0 for deterministic
+  single-thread layout while spawned threads/workers lazily claim
+  round-robin arenas in `TCB_ARENA_ID`. Large allocations, cross-thread
+  frees, `realloc` growth/copy, `str_free` header walks, and thread-exit
+  magazine flushes therefore acquire only the owning arena's lock (never
+  holding two arena locks simultaneously), while a dedicated
+  `lang_rt_chunk_reg_lock` guards chunk registration and `lang_rt_heap_stats`
+  reads the atomic counters lock-free. On AArch64 large/overflow blocks,
+  `realloc` and `str_free` reclamation still take the global heap lock. The
+  deterministic receipt benchmark (`tests/runtime/bench_librt.c`) includes
+  an adjacent-block coalescing assertion in addition to the existing
+  canary/realloc churn.
 - `alloc(0)` returns a unique non-NULL 16-byte block; allocation failure
   returns `NULL`.
 - `free(NULL)` is a no-op. Freed blocks go on the appropriate free list
@@ -569,15 +580,18 @@ Semantics:
   completes before join returns. Returns 0, `-EINVAL` for an
   invalid/stale/already-joined handle, or `-EDEADLK` for self-join or a
   join cycle.
-- **Join cycle detection** (threads and tasks, in any mix): a join without a
-  timeout publishes a waiter-to-target edge under one internal spinlock. If
+- **Join cycle detection** (threads and tasks, in any mix): a blocking join
+  publishes a waiter-to-target edge under one internal spinlock. If
   following the edges from the target leads back to the caller, the join
   returns `-EDEADLK` instead of blocking; the target handle stays live and
   joinable, and the other members of the cycle finish normally once the
-  refused caller returns. Joins with a timeout are not tracked, because they
-  end by themselves. Untimed mutex/RwLock/once/condvar/channel waits publish
-  edges in the same graph (see the mutex wait-graph description); timed waits
-  publish no edge.
+  refused caller returns. On x86-64 both untimed (`timeout_ns < 0`) and
+  positive-timeout (`timeout_ns > 0`) joins, mutex, RwLock, once, condvar,
+  and channel waits publish wait-graph edges while blocked (distinguished by
+  `WFG_FLAG_TIMED`, with doubly-linked multi-waiter lists on condvars and
+  channels) and diagnose real cycles with `-EDEADLK` while preserving
+  `-ETIMEDOUT`, cancellation, and `timeout_ns == 0` non-blocking poll
+  semantics. On AArch64 only untimed waits publish edges.
   `join_timeout(handle, timeout_ns)` behaves the same but returns
   `-ETIMEDOUT` if the target has not finished within the monotonic timeout;
   the handle remains live and joinable and an in-flight join reference is
@@ -603,56 +617,56 @@ Semantics:
 `lang_rt_mutex_create`, `lang_rt_mutex_lock`, `lang_rt_mutex_lock_timeout`,
 `lang_rt_mutex_trylock`, `lang_rt_mutex_unlock`, `lang_rt_mutex_destroy`.
 
-- Handle-based, futex-backed lock word with a reference-counted object
-  header. Lock word values: 0 unlocked, 1 locked, 3 locked with waiters
-  (bit 1 = waiter present), `0x80000000` destroyed sentinel.
-- `lock` uses a fast `lock cmpxchg(0 -> 1)`; on contention it atomically
-  marks the waiter bit with a `cmpxchg` loop and waits on
-  `futex_wait(word, expected)` in deadline-bounded slices. If the word
-  becomes 0 after a wake it reacquires via `cmpxchg(0 -> 3)` so the waiter
-  bit is preserved until the next unlock wakes the next waiter (no lost
-  wakeups). `unlock` uses `cmpxchg(old -> 0)` and wakes one waiter only if
-  the waiter bit was set.
+- Handle-based, futex-backed mutex with a reference-counted object header.
+  On x86-64 the mutex uses an internal spinlock (`MUTEX_LOCK`) protecting
+  lock state (`0` unlocked, `1` locked, `0x80000000` destroyed), owner
+  tid/TCB, poison flag (`MUTEX_POISON`), and a FIFO turnstile queue of
+  stack-allocated waiter nodes (`MW_STATE` per-waiter futex word). Contended
+  waiters enqueue at the tail and receive direct FIFO ownership handoff on
+  `unlock` (with `futex_wake` synchronized under `MUTEX_LOCK` so stack nodes
+  remain valid); if a waiter times out, cancels, or hits `-EDEADLK` after a
+  concurrent handoff, it passes the baton to the next FIFO waiter so
+  ownership is never leaked. On AArch64 the mutex uses a futex lock word
+  with a waiter bit (`0` unlocked, `1` locked, `3` locked+waiters,
+  `0x80000000` destroyed).
 - `lock_timeout(mutex, timeout_ns)` follows the common timeout convention:
   returns 0 on acquisition, `-ETIMEDOUT` if the deadline expires before
   acquisition (mutex not acquired), `-ECANCELED` if the current thread/task
-  is cancelled while blocked, or `-EINVAL` for an invalid/stale/destroyed
-  handle. `lock` is equivalent to an infinite timeout and is likewise
-  cancellation-aware. A waiter that times out or is cancelled may leave the
-  waiter bit set; the next unlock's wake is harmless and the word returns
-  to 0.
+  is cancelled while blocked, `-EDEADLK` on self-recursion or a wait-graph
+  cycle, `-EOWNERDEAD` (`-130`) on x86-64 if the previous owner exited while
+  holding the lock, or `-EINVAL` for an invalid/stale/destroyed handle.
+  `timeout_ns == 0` performs a non-blocking poll (`-ETIMEDOUT` if locked).
+  `lock` is equivalent to an infinite timeout and is likewise
+  cancellation-aware.
 - `create` returns an opaque handle `>= 0` or `-ENOMEM`/`-EAGAIN`; `lock`
-  and `unlock` return 0 or `-EINVAL`; `trylock` returns 0, `-EBUSY`, or
-  `-EINVAL`; `destroy` returns 0, `-EBUSY` if still locked, or `-EINVAL`.
-- `destroy` first atomically claims the mutex by `cmpxchg(0 -> destroyed)`;
-  a lost race sees a non-zero word (`-EBUSY`) or the destroyed sentinel from
-  a concurrent destroy (`-EINVAL`). The winner unlinks the handle and
-  releases its references; storage is freed when the last concurrent
-  operation reference drops. A `lock`/`trylock` that raced a successful
-  destroy observes the sentinel or stale handle and returns `-EINVAL`; an
-  already-locked mutex is never destroyed out from under a waiter.
-- Untimed `lock`/`lock_timeout(timeout<0)` also diagnose cross-thread wait
-  cycles: each blocked waiter publishes its wait edge (mutex object) in its
-  TCB, and an untimed lock walks the owning threads' wait edges (bounded to
-  `WFG_MAX_HOPS = 4096` hops) before parking. If the walk reaches the caller,
-  lock returns `-EDEADLK` instead of blocking forever. Timed waits keep
-  their `-ETIMEDOUT` contract and do not run cycle detection. On both x86-64
-  and AArch64 the same graph covers untimed mutex, RwLock and `once_call`
-  waits, plus untimed task/thread joins; a cancelled TCB breaks the chain so
-  cancellation is not reported as a deadlock. On both x86-64 and AArch64
-  untimed condvar waits (including `cond_wait_timeout` with `timeout_ns < 0`)
-  additionally publish an edge through the associated mutex owner, and
-  untimed blocking channel send/recv publish channel edges with the
-  opposite-side parked waiter; a lock waiter whose holder chain reaches such
-  a channel waiter reports `-EDEADLK` (speculative cycle detection). Finite
-  timeouts publish no edge, preserving `-ETIMEDOUT`. `cond_wait` returning
-  `-EDEADLK` without blocking does not re-acquire the mutex (re-acquiring
-  would close the same cycle).
-- Unlocking a mutex not owned by the caller, or an unlocked mutex, is
-  undefined behavior. Mutexes track an advisory owner tid and owner TCB;
-  there is still no mutex poisoning, recursion detection, or strict fairness
-  handoff (on both architectures an exiting thread clears its owner TCB from
-  mutexes and poisons RwLocks it still holds for writing).
+  returns 0, `-EDEADLK`, `-ECANCELED`, `-EOWNERDEAD` (x86-64), or `-EINVAL`;
+  `trylock` returns 0, `-EBUSY` (even for the owning thread), `-EOWNERDEAD`
+  (x86-64, when poisoned), or `-EINVAL`; `destroy` returns 0, `-EBUSY` if
+  still locked or waiters are queued, or `-EINVAL`.
+- On x86-64, `unlock` is owner-checked: unlocking an unlocked or destroyed
+  mutex returns `-EINVAL`, and unlocking a mutex owned by another thread
+  returns `-EPERM` (`-1`). If a thread/task exits while still holding a
+  mutex, `.Lwfg_thread_exit` poisons the mutex (`MUTEX_POISON = 1`) and
+  wakes all queued FIFO waiters with `-EOWNERDEAD`; calling `mutex_unlock`
+  on a poisoned mutex recovers it (`MUTEX_POISON = 0`, releasing/handing off
+  ownership and returning 0), matching RwLock recovery. On AArch64 unlocking
+  a mutex not owned by the caller remains unchecked and exiting threads
+  clear `MUTEX_OWNER_TCB` without poisoning.
+- Wait-for graph cycle detection: on x86-64 both untimed (`timeout_ns < 0`)
+  and positive-timeout (`timeout_ns > 0`) mutex, RwLock, `once_call`,
+  condvar (auxiliary edge through the associated mutex owner), channel
+  send/recv, and thread/task join waits publish edges in the shared wait-for
+  graph (up to `WFG_MAX_HOPS = 4096`) and return `-EDEADLK` on cycles.
+  Condvars and channels maintain doubly-linked multi-waiter lists
+  (`TCB_WAIT_NEXT`/`TCB_WAIT_PREV`) so a single waiter timing out does not
+  erase other parked waiters' edges. Timed channel waits carry
+  `WFG_FLAG_TIMED` so they do not trigger speculative channel deadlocks when
+  no real cycle exists (preserving `-ETIMEDOUT`), while untimed channel
+  waits retain speculative cycle detection for lock waiters. Cancelled TCBs
+  (caller or chain node) break walks to prevent cancel+join false positives.
+  `cond_wait` returning `-EDEADLK` without blocking does not re-acquire the
+  mutex (re-acquiring would close the same cycle). On AArch64 only untimed
+  waits publish edges and condvar/channel objects track one waiter TCB.
 
 ### RwLocks
 `lang_rt_rwlock_create`, `lang_rt_rwlock_read_lock`,
@@ -1136,13 +1150,18 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    - `h`: 5000 simultaneous mutex handles (exercising the extended slots
      4096..4999 beyond the base 4096-slot encoding), lock/unlock spot checks
      at indices 0/4096/4999, and stale-handle rejection after destruction.
-8. runs five ABI v5 modes of the freestanding `v5_x64.S` binary, plus three
+8. runs five ABI v5 modes of the freestanding `v5_x64.S` binary, plus four
    ABI v6 reclamation/scheduler modes of the freestanding `gc_x64.S` binary
    (`A` allocator/coalescing/realloc/double-free/string-free/multi-chunk GC
    stress, `T` 4-thread allocator + str_free stress, `C` sleep-growth and
-   repeated cancellation-latency stress), and four x86-64 wait-for-graph
-   modes of `wfg_x64.S` (`c` condvar+mutex cycle, `h`/`r` blocked channel
-   send/recv + mutex cycle, `t` timed wait non-participation), 49 total modes:
+   repeated cancellation-latency stress, `S` sharded 16-arena cross-thread
+   large/small alloc/realloc/free + `madvise` trim stress), and six x86-64
+   wait-for-graph / mutex robustness modes of `wfg_x64.S` (`c` condvar+mutex
+   cycle, `h`/`r` blocked channel send/recv + mutex cycle, `t` timed channel
+   wait non-speculative timeout, `m` timed mutex/condvar/join cycles and
+   multi-waiter channel list preservation, `p` mutex owner-death poisoning
+   `-EOWNERDEAD`, owner-checked unlock `-EPERM`, recursion `-EDEADLK`, and
+   strict FIFO handoff), 52 total modes:
    - `m`: deterministic ABI v5 stats layout/offsets, init argument
      validation (`-1`/`65` -> `-EINVAL`, double init -> `-EBUSY`), two
      concurrent gate tasks proving both configured workers run, 100 tasks ×
@@ -1331,21 +1350,20 @@ supply the TSan runtime.
   pthread/TSan harness validates ABI header invariants and a protocol model;
   it cannot instrument `librt_x64.S` or `librt_arm64.S` itself. Objects must
   be naturally aligned for guaranteed atomicity.
-- Mutexes track an advisory owner tid/TCB and diagnose untimed self- and
-  cross-thread wait cycles (`-EDEADLK`) by walking a bounded wait-for graph;
-  both architectures share the same untimed wait graph across mutexes,
-  RwLocks, `once_call`, task/thread joins, condvars (through the associated
-  mutex), and untimed channel send/recv edges, with cancelled TCBs breaking
-  the chain; timed waits publish no edge. RwLocks track writer/reader TCBs,
-  poison on writer exit (`-EOWNERDEAD`), and use a reader turnstile;
-  mutexes still have no poisoning, recursion detection, or fair handoff.
-  Condvar waits can wake spuriously
-  (callers must loop on their predicate); timed waits exist but are built
-  on relative monotonic deadlines and bounded futex slices rather than
-  kernel hrtimers. `once_call` is not reentrant and concurrent destroy
-  racing blocked callers can cause those callers to return `-EINVAL`.
-  A mutex waiter that times out/cancels can leave the waiter bit set until
-  the next unlock (a harmless extra wakeup).
+- On x86-64 mutexes provide owner-death poisoning (`-EOWNERDEAD` recovery
+  via `mutex_unlock`), self-recursion detection (`-EDEADLK`), owner-checked
+  unlock (`-EPERM`), fair FIFO turnstile handoff, and timed+untimed
+  wait-for-graph cycle detection (`WFG_FLAG_TIMED`, multi-waiter lists on
+  condvars/channels, cancelled-TCB chain breaking) across mutexes, RwLocks,
+  `once_call`, condvars, channels, and thread/task joins. On AArch64 mutexes
+  still track advisory owner tid/TCB without poisoning/FIFO handoff, timed
+  waits publish no wait-graph edge, and condvar/channel objects track one
+  parked waiter TCB. RwLocks on both architectures track writer/reader TCBs,
+  poison on writer exit (`-EOWNERDEAD`), and use a reader turnstile.
+  Condvar waits can wake spuriously (callers must loop on their predicate);
+  timed waits are built on relative monotonic deadlines rather than kernel
+  hrtimers. `once_call` is not reentrant and concurrent destroy racing
+  blocked callers can cause those callers to return `-EINVAL`.
 - Channels allocate one heap message per send. Capacity >= 1 uses the
   bounded lock-free MPMC ring; capacity 0 is an unbuffered rendezvous
   handoff layered on the same single-slot ring (send stays active until
@@ -1359,20 +1377,23 @@ supply the TSan runtime.
   check; there is no runtime type-tag identity check (language-level element
   typing integration remains). Untyped channels still validate recv size
   against the queued message size.
-- Allocator remains a bump + segregated-size-class/overflow free-list design
-  with boundary-tag adjacent-block coalescing and a global spinlock; both
-  x86-64 and AArch64 add per-thread small-block magazines (<=512 bytes),
-  while large blocks, realloc and `str_free` still take the global lock (no
-  sharded arenas or tracing GC, so contention and some fragmentation remain
-  possible); on both x86-64 and AArch64 freeing a
+- Allocator uses bump + segregated-size-class/overflow free lists with
+  boundary-tag adjacent-block coalescing and per-thread small-block
+  magazines (<=512 bytes) on both x86-64 and AArch64; x86-64 further shards
+  chunks and free-list locking across 16 cache-line-aligned arenas (with
+  4-bit arena tagging in block headers for lock-sharded large allocations,
+  `realloc`, cross-thread frees, `str_free`, and thread-exit magazine
+  flushes), while AArch64 still uses a global heap lock for large blocks,
+  `realloc`, and `str_free`. On both x86-64 and AArch64 freeing a
   sufficiently large block returns its interior pages to the kernel with
   `madvise(MADV_DONTNEED)` while keeping the chunk reusable. It is not
-  TSan-instrumented
-  (freestanding asm build). ABI v6 adds safe double-free handling, a chunk
-  registry, `lang_rt_heap_stats`, and validated `lang_rt_str_free`
-  reclamation. The deterministic allocator stress covers classes, splitting,
-  coalescing, realloc, canaries, multithreaded churn and string-free
-  reclamation on x64 and ARM64/QEMU (`gc_x64.S`, `stress_arm64.S`).
+  TSan-instrumented (freestanding asm build). ABI v6 adds safe double-free
+  handling, a chunk registry, `lang_rt_heap_stats`, and validated
+  `lang_rt_str_free` reclamation. The deterministic allocator stress covers
+  classes, splitting, coalescing, realloc, canaries, multithreaded churn,
+  sharded cross-thread large/small frees, `madvise` trimming, and
+  string-free reclamation on x64 and ARM64/QEMU (`gc_x64.S`,
+  `stress_arm64.S`).
 - Frame stacks are thread-local via `%gs` (x86-64) or `tpidr_el0` (AArch64),
   max 256 frames each (worker TCB frame stacks are reset per task). Compiled
   code emits `LangRtFrame` descriptors and automatic push/pop scopes on all
@@ -1414,13 +1435,11 @@ supply the TSan runtime.
   targeted futex handshake now eliminate the former 50 us polling fallback
   slice; lock-free Vyukov channel rings are implemented on both
   architectures). Worker growth covers cancellable waits and `sleep_ns`
-  when runnable work is pending (bounded by `TASK_MAX_WORKERS`), but a
-  cyclic wait involving a timed wait can still deadlock; untimed
-  mutex/rwlock/once/condvar/channel/join cycles are detected (`-EDEADLK`,
-  with lock chains through channel waiters diagnosed speculatively), while
-  timed waits publish no edge and are not detected. Condvar/channel objects
-  remember one parked waiter TCB for graph walks; if multiple waiters are
-  parked, only the most recently published waiter is followed. Timer
+  when runnable work is pending (bounded by `TASK_MAX_WORKERS`); on x86-64
+  both untimed and positive-timeout mutex/rwlock/once/condvar/channel/join
+  cycles are detected (`-EDEADLK`, with doubly-linked multi-waiter lists on
+  condvars/channels), while AArch64 still tracks untimed waits and a single
+  waiter TCB on condvars/channels. Timer
   callbacks are dispatched to a detached helper thread per fire (inline
   fallback on `clone` failure), so a blocking callback no longer serializes
   later timers; dispatching callbacks onto pooled scheduler workers (so a
@@ -1436,17 +1455,17 @@ supply the TSan runtime.
   limits are frame-pointer dependence, no inlined-frame reconstruction, and
   no symbolization for external/system frames without metadata.
 - RwLock strict FIFO fairness (both runtimes have reader turnstiles and
-  `-EOWNERDEAD` poisoning), mutex robustness/poisoning and fair handoff, and
-  sparse/dynamic handle tables if workloads need more than 65536 live handles
-  per subsystem (the fixed 65536-slot tables are already extended from 4096
-  compatibly in v5).
+  `-EOWNERDEAD` poisoning), AArch64 parity for mutex robustness/poisoning/
+  FIFO handoff, timed wait-graph cycles, and sharded allocator arenas (all
+  implemented on x86-64), and sparse/dynamic handle tables if workloads need
+  more than 1048576 live handles per subsystem.
 - Language-level channel element typing integration (unbuffered rendezvous
   capacity-0 channels are implemented on both architectures).
 - Startup/entry glue (`_start` stack/args/env, global init/fini ordering,
   cleanup/flush, `main` call) and dynamic-profile (libc-linked) librt variant.
-- Allocator refinement: sharded arenas and lock sharding beyond the
-  per-thread small-block magazines on both architectures, idle chunk trimming
-  beyond the large-free `madvise` on both architectures, debug
+- Allocator refinement: AArch64 sharded-arena parity (x86-64 now shards
+  across 16 arenas beyond per-thread small-block magazines), idle chunk
+  trimming beyond the large-free `madvise` on both architectures, debug
   poison/sentinel tracking, tracing/arena
   reclamation strategies with documented roots, and automatic compiler
   emission of `lang_rt_str_free`/`lang_rt_free` for temporary strings and
