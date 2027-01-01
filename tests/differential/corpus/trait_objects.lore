@@ -1,0 +1,16 @@
+// test: closed-world trait objects and dynamic dispatch (conformance)
+// expect-exit: 0
+trait Show { fn show() -> i32; fn loud() -> i32 { return self.show() * 10; } }
+struct A { x: i32 }
+struct B { y: i32 }
+impl Show for A { fn show() -> i32 { return self.x; } }
+impl Show for B { fn show() -> i32 { return self.y + 100; } }
+fn render(d: dyn Show) -> i32 { return d.show(); }
+fn make(v: i32) -> dyn Show { return B(v); }
+fn main() -> i32 {
+  dyn Show a = A(7);
+  dyn Show b = make(9);
+  print_i32(render(a)); print_str(":"); print_i32(b.show()); print_str(":");
+  print_i32(a.loud()); print_str(":"); print_i32(render(A(3))); print_nl();
+  return 0;
+}

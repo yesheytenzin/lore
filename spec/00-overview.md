@@ -120,7 +120,7 @@ design-review process in `../plan/03-language.md`).
   + tests + docs + changelog together (`plan/03-language.md` §8); budgets
   changes require review; new diagnostic codes need conformance tests.
 - Explicit non-goals/deferred items (`plan/03-language.md` §7): GC/RC,
-  exceptions/unwinding, trait objects/dynamic dispatch, blanket impls,
+  exceptions/unwinding, generic/associated trait objects, blanket impls,
   macros beyond cached derive, operator overloading, dependent types beyond
   refinement, package build scripts/hooks, network at compile time, and full
   self-hosting until its dedicated fixpoint milestone (`bootstrap.md` §19).

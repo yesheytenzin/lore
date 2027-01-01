@@ -47,6 +47,7 @@ typedef struct Sema {
   unsigned defer_depth;
   unsigned drop_depth;
   LangItem *cur_fn;
+  LangItem *cur_impl;
   LangType *cur_return;
   const LangNamePath *cur_needs;
   size_t n_cur_needs;
@@ -409,7 +410,8 @@ static int sema_type_equal(const LangType *a, const LangType *b) {
     return a == b;
   }
   if (a->kind != b->kind || a->is_view != b->is_view ||
-      (a->is_view && a->view_mut != b->view_mut)) {
+      (a->is_view && a->view_mut != b->view_mut) ||
+      a->is_dyn != b->is_dyn) {
     return 0;
   }
   switch (a->kind) {
@@ -553,6 +555,50 @@ static LangType *sema_resolve_type(Sema *s, LangType *t) {
       if (t->path.count == 0 || t->path.parts == NULL) {
         sema_error(s, t->span, "E0100", "undefined type");
         return NULL;
+      }
+      if (t->is_dyn) {
+        if (t->n_generic_args != 0) {
+          sema_error(s, t->span, "E0201",
+                     "trait objects do not take type arguments here");
+          return NULL;
+        }
+        const char *tn = t->path.parts[t->path.count - 1u];
+        LangItem *trait = sema_find_trait_item(s, tn);
+        if (trait == NULL) {
+          sema_error(s, t->span, "E0100",
+                     "undefined trait '%s' in trait object",
+                     tn != NULL ? tn : "?");
+          return NULL;
+        }
+        if (trait->n_generics > 0) {
+          sema_error(s, t->span, "E0200",
+                     "trait object '%s' cannot use a generic trait",
+                     tn != NULL ? tn : "?");
+          return NULL;
+        }
+        if (trait->as.methods.n_assoc > 0) {
+          sema_error(s, t->span, "E0200",
+                     "trait object '%s' cannot use a trait with associated "
+                     "types", tn != NULL ? tn : "?");
+          return NULL;
+        }
+        if (trait->n_supertraits > 0) {
+          sema_error(s, t->span, "E0200",
+                     "trait object '%s' does not support supertraits yet",
+                     tn != NULL ? tn : "?");
+          return NULL;
+        }
+        for (size_t m = 0; m < trait->as.methods.n_methods; m++) {
+          LangItem *tm = trait->as.methods.methods[m];
+          if (tm != NULL && tm->kind == LANG_ITEM_FN && tm->n_generics > 0) {
+            sema_error(s, t->span, "E0200",
+                       "trait object '%s' cannot use generic method '%s'",
+                       tn != NULL ? tn : "?",
+                       tm->name != NULL ? tm->name : "?");
+            return NULL;
+          }
+        }
+        return t;
       }
       if (t->path.count == 2 && t->path.parts != NULL &&
           t->path.parts[0] != NULL && t->path.parts[1] != NULL) {
@@ -1541,6 +1587,49 @@ static int sema_type_coercible(const LangType *expected,
   return 1;
 }
 
+static int sema_type_implements_trait(Sema *s, const LangType *actual,
+                                      const char *trait_name) {
+  if (s == NULL || s->mod == NULL || actual == NULL || trait_name == NULL) {
+    return 0;
+  }
+  if (actual->is_dyn && actual->path.count > 0 &&
+      actual->path.parts != NULL && actual->path.parts[actual->path.count - 1u] != NULL &&
+      strcmp(actual->path.parts[actual->path.count - 1u], trait_name) == 0) {
+    return 1;
+  }
+  for (size_t i = 0; i < s->mod->n_items; i++) {
+    LangItem *it = s->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, trait_name) != 0 || it->as.methods.for_type == NULL) {
+      continue;
+    }
+    if (it->n_generics > 0) {
+      LangType **tmp =
+          (LangType **)calloc(it->n_generics, sizeof(LangType *));
+      if (tmp == NULL) {
+        continue;
+      }
+      int ok = sema_unify_pattern(s, it->as.methods.for_type, actual, it,
+                                  tmp, it->n_generics);
+      if (ok) {
+        for (size_t k = 0; k < it->n_generics; k++) {
+          if (tmp[k] == NULL) {
+            ok = 0;
+            break;
+          }
+        }
+      }
+      free(tmp);
+      if (ok) {
+        return 1;
+      }
+    } else if (sema_type_equal(it->as.methods.for_type, actual)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
 static int sema_check_expected(Sema *s, LangType *expected, LangType *actual,
                                LangSpan span, const char *what) {
   if (expected == NULL || actual == NULL) {
@@ -1550,6 +1639,13 @@ static int sema_check_expected(Sema *s, LangType *expected, LangType *actual,
     return 1;
   }
   if (sema_type_coercible(expected, actual)) {
+    return 1;
+  }
+  if (expected->is_dyn && !actual->is_dyn && expected->path.count > 0 &&
+      expected->path.parts != NULL &&
+      sema_type_implements_trait(
+          s, actual,
+          expected->path.parts[expected->path.count - 1u])) {
     return 1;
   }
   char eb[128];
@@ -2577,6 +2673,12 @@ static LangType *sema_check_method_args(Sema *s, LangExpr *e,
   }
   size_t ng = mi->n_generics;
   LangType **margs = NULL;
+  if (ng == 0 && e->as.call.n_type_args > 0) {
+    sema_error(s, e->span, "E0201",
+               "method '%s' takes no type arguments",
+               mi->name != NULL ? mi->name : "?");
+    return NULL;
+  }
   if (ng > 0) {
     if (e->as.call.n_type_args == ng && e->as.call.type_args != NULL) {
       margs = (LangType **)calloc(ng, sizeof(LangType *));
@@ -2650,6 +2752,18 @@ static LangType *sema_check_method_args(Sema *s, LangExpr *e,
                                               mi->as.fn.return_type),
                                           &mitmp, margs, ng, 0)
                         : sema_prim(s, LANG_TYPE_VOID);
+    LangType **stored = (LangType **)sema_alloc(
+        s, sizeof(LangType *) * ng);
+    if (stored == NULL) {
+      free(margs);
+      sema_oom(s);
+      return NULL;
+    }
+    for (size_t i = 0; i < ng; i++) {
+      stored[i] = margs[i];
+    }
+    e->as.call.type_args = stored;
+    e->as.call.n_type_args = ng;
     free(margs);
     return ret;
   }
@@ -2664,11 +2778,6 @@ static LangType *sema_check_method_call(Sema *s, LangExpr *e,
   LangExpr *callee = e->as.call.callee;
   LangExpr *base = callee->as.field.base;
   const char *mname = callee->as.field.field;
-  if (e->as.call.n_type_args > 0) {
-    sema_error(s, e->span, "E0201",
-               "method calls do not take explicit type arguments");
-    return NULL;
-  }
   LangType *rt = check_expr(s, base, NULL);
   if (rt == NULL) {
     return NULL;
@@ -2706,6 +2815,17 @@ static LangType *sema_check_method_call(Sema *s, LangExpr *e,
           found = bm;
           found_trait = trait;
           found_bound = bound;
+        }
+      }
+      if (found == NULL && s->cur_impl != NULL &&
+          s->cur_impl->name != NULL) {
+        LangItem *impl_trait = sema_find_trait_item(s, s->cur_impl->name);
+        if (impl_trait != NULL) {
+          LangItem *bm = sema_trait_find_method_deep(s, impl_trait, mname, 0);
+          if (bm != NULL) {
+            found = bm;
+            found_trait = impl_trait;
+          }
         }
       }
       if (found == NULL) {
@@ -2789,6 +2909,28 @@ static LangType *sema_check_method_call(Sema *s, LangExpr *e,
       }
       return sema_check_method_args(s, e, found, expected);
     }
+  }
+  if (rt->is_dyn && rt->path.count > 0 && rt->path.parts != NULL) {
+    const char *tn = rt->path.parts[rt->path.count - 1u];
+    LangItem *trait = sema_find_trait_item(s, tn);
+    if (trait == NULL) {
+      sema_error(s, e->span, "E0100", "undefined trait '%s'",
+                 tn != NULL ? tn : "?");
+      return NULL;
+    }
+    LangItem *tm = sema_trait_find_method_deep(s, trait, mname, 0);
+    if (tm == NULL) {
+      sema_error(s, e->span, "E0100",
+                 "trait object '%s' has no method '%s'",
+                 tn != NULL ? tn : "?", mname);
+      return NULL;
+    }
+    if (tm->n_generics > 0) {
+      sema_error(s, e->span, "E0200",
+                 "cannot call generic method '%s' on a trait object", mname);
+      return NULL;
+    }
+    return sema_check_method_args(s, e, tm, expected);
   }
   int ambiguous = 0;
   const LangItem *mi = sema_find_impl_method(s, rt, mname, &ambiguous);
@@ -4759,6 +4901,9 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
     return NULL;
   }
   e->type = result;
+  if (expected != NULL && expected->is_dyn && result->is_dyn == 0) {
+    e->dyn_coerce = expected;
+  }
   return result;
 }
 
@@ -5976,6 +6121,12 @@ static int sema_validate_impls(Sema *s) {
     if (it == NULL || it->kind != LANG_ITEM_IMPL) {
       continue;
     }
+    if (it->as.methods.for_type != NULL &&
+        it->as.methods.for_type->is_dyn) {
+      sema_error(s, it->span, "E0200",
+                 "cannot implement trait for a trait object type");
+      return 0;
+    }
     for (size_t m = 0; m < it->as.methods.n_methods; m++) {
       LangItem *mi = it->as.methods.methods[m];
       if (mi == NULL || mi->kind != LANG_ITEM_FN) {
@@ -6939,6 +7090,7 @@ static int sema_check_once(LangModule *module, LangDiag *diag) {
       }
       case LANG_ITEM_IMPL: {
         sema_enter_scope(&s);
+        s.cur_impl = it;
         int impl_ok = resolve_generic_scope(&s, it);
         for (size_t a = 0; impl_ok && a < it->as.methods.n_assoc; a++) {
           LangAssocType *at = &it->as.methods.assoc[a];
@@ -6955,6 +7107,7 @@ static int sema_check_once(LangModule *module, LangDiag *diag) {
                                 mi->as.fn.body, mi->as.fn.return_type);
           }
         }
+        s.cur_impl = NULL;
         sema_leave_scope(&s);
         break;
       }

@@ -1,0 +1,40 @@
+// test: associated projections, generic defaults, explicit method type args and blanket impls
+// expect-exit: 0
+trait Getter {
+  type Item;
+  fn get() -> Item;
+}
+struct Boxed[T] { v: T }
+impl[T] Getter for Boxed[T] {
+  type Item = T;
+  fn get() -> T { return self.v; }
+}
+fn read[U: Getter](b: U) -> U::Item { return b.get(); }
+
+trait Show {
+  fn show() -> i32;
+  fn twice() -> i32 { return self.show() * 2; }
+}
+impl[U] Show for U { fn show() -> i32 { return 7; } }
+struct S { x: i32 }
+
+trait Conv[T] { fn put[U](x: U) -> T; }
+struct C { z: i32 }
+impl Conv[i32] for C { fn put[U](x: U) -> i32 { return 3; } }
+
+fn ask[X: Show](x: X) -> i32 { return x.show(); }
+
+fn main() -> i32 {
+  Boxed[i32] b = Boxed[i32](4);
+  S s = S(5);
+  C c = C(0);
+  print_i32(read(b));
+  print_str(":");
+  print_i32(s.twice());
+  print_str(":");
+  print_i32(ask(s));
+  print_str(":");
+  print_i32(c.put[bool](true));
+  print_nl();
+  return 0;
+}

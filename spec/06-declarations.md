@@ -190,33 +190,35 @@ rules. Syntax productions are in `grammar/grammar.ebnf`; type structure is in
   argument/expected-result inference); traits may also be generic
   (`trait Convert[T]`) with type arguments on impls and bounds
   (`U: Convert[i32]`).
-- Associated types: a trait may declare `type Item;` (resolved as an opaque
-  associated type in trait method signatures). An impl MUST bind every
+- Associated types: a trait may declare `type Item;`. An impl MUST bind every
   declared associated type with `type Item = ConcreteType;` (`E0200` for
   missing or undeclared bindings); trait signatures are checked after
-  substituting trait type arguments and associated bindings. Associated-type
-  projections from generic bounds (`U::Item` in a generic function) are not
-  yet resolved; concrete impls and conforming signatures are checked.
-- Coherence: at most one impl per `(trait, concrete type)`, including
-  generic/concrete overlap (`impl[T] Trait for Boxed[T]` overlaps
-  `impl Trait for Boxed[i32]`); conflicts are rejected (`E0100`). Blanket
-  impls (an impl applying to all `T` via a type parameter without a
-  constraining outer type) are not accepted by the grammar/rule
-  (`plan/03-language.md` §7). Orphan/foreign impl rules for stdlib traits
-  are fixed with the modules phase.
-- Dispatch is always static and compile-time resolved; method calls
-  `value.method(args...)` resolve the unique impl method for the receiver's
-  concrete type and lower to hidden per-impl functions in IR/VM/all native
-  backends. A generic receiver requires a declared bound (including through
-  supertraits) providing the method (`E0200` otherwise); ambiguous methods
-  across multiple traits are `E0200`, and missing methods are `E0100`. There
-  are NO trait objects, no `dyn`, no vtables, and no runtime method
-  resolution.
+  substituting trait type arguments and associated bindings. Generic-bound
+  projections (`U::Item`) resolve through the bound trait and a matching impl;
+  missing/invalid projections report `E0200`/`E0100`.
+- Coherence and orphan rules: at most one impl per `(trait, concrete type)`,
+  including generic/concrete overlap (`impl[T] Trait for Boxed[T]` overlaps
+  `impl Trait for Boxed[i32]`), blanket overlap (`impl[U] Trait for U`), and
+  conflicts are rejected (`E0100`). Blanket impls are accepted; no
+  specialization override exists. An impl must be local to the module of the
+  trait or implementing nominal type (`E0200` foreign orphan impl).
+- Static dispatch resolves the unique impl method for the receiver's concrete
+  type and lowers through hidden per-impl functions. Generic receivers require
+  a declared bound (`E0200` otherwise); ambiguity is `E0200`, missing methods
+  `E0100`. Generic-trait default method bodies are attached/substituted to
+  impls, and explicit method type arguments (`c.put[bool](x)`) are checked for
+  arity (`E0201`) and threaded through monomorphization.
+- Trait objects: `dyn Trait` denotes a closed-world object-safe trait object
+  (generic traits, associated types, supertraits and generic methods are
+  rejected with `E0200`). Concrete values coerce when an impl exists (otherwise
+  `E0200`); method calls dispatch dynamically through a synthesized tagged
+  enum, giving VM/native parity without a stable vtable ABI. Trait objects
+  cannot themselves be impl targets (`E0200`).
 - Generic `From` impls: `impl[T] From for Wrap[T] { fn from(x: T) -> Wrap[T]
   { ... } }` are discovered by unifying the impl target with the destination
   error type at `?` sites, specialized into a concrete impl before IR/VM/
   native lowering, and validated by the existing `From` lookup. Foreign/
-  orphan rules and explicit generic-bound projections remain planned.
+  orphan rules and explicit generic-bound projections are implemented.
 - `Eq`, `Ord`, `Copy`, `Send`, `Share`, and formatting traits are marker or
   stdlib traits whose semantics are defined in `07-memory.md` and
   `stdlib.md`. Deriving implementations is via bounded `@derive` only

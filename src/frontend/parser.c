@@ -521,11 +521,24 @@ static LangType *parse_type(Parser *p) {
   } else if (tok->kind == LANG_TOK_IDENT) {
     if (tok_is_ident(p, tok, "dyn") &&
         peek_at(p, 1)->kind == LANG_TOK_IDENT) {
-      parse_error_at(p, tok, "E0200",
-                     "trait objects ('dyn Trait') and dynamic dispatch are "
-                     "not supported; use a static generic bound instead");
+      advance(p); /* dyn */
+      LangType *inner = parse_type(p);
+      if (inner == NULL) {
+        depth_pop(p);
+        return NULL;
+      }
+      if (inner->kind != LANG_TYPE_NAMED || inner->is_dyn) {
+        parse_error_at(p, tok, "E0200",
+                       "expected trait name after 'dyn'");
+        depth_pop(p);
+        return NULL;
+      }
+      inner->is_dyn = 1;
+      cur = inner;
+      cur->is_view = is_view;
+      cur->view_mut = view_mut;
       depth_pop(p);
-      return NULL;
+      return cur;
     }
     const char *first_name = NULL;
     LangNamePath path = parse_path_after_ident(p, NULL, &first_name);
@@ -2062,7 +2075,13 @@ static int looks_like_local_decl(Parser *p) {
   if (k != LANG_TOK_IDENT) {
     return 0;
   }
-  i++;
+  if (tok_is_ident(p, &p->tokens[i], "dyn") &&
+      i + 1u < p->n_tokens &&
+      p->tokens[i + 1u].kind == LANG_TOK_IDENT) {
+    i += 2u;
+  } else {
+    i++;
+  }
   while (i + 1u < p->n_tokens &&
          p->tokens[i].kind == LANG_TOK_COLONCOLON &&
          p->tokens[i + 1u].kind == LANG_TOK_IDENT) {

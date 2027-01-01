@@ -1,0 +1,6 @@
+// test: explicit method type arguments must match the method arity
+// expect-error: E0201
+trait Conv[T] { fn put[U](x: U) -> T; }
+struct C { z: i32 }
+impl Conv[i32] for C { fn put[U](x: U) -> i32 { return 3; } }
+fn main() -> i32 { C c = C(0); return c.put[bool, i32](true); }

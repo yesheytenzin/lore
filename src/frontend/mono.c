@@ -14,9 +14,25 @@ typedef struct MonoInst {
   const char *name;
 } MonoInst;
 
+typedef struct DynVariant {
+  LangType *type;
+  const char *vname;
+} DynVariant;
+
+typedef struct DynTrait {
+  const char *trait;
+  const char *enum_name;
+  DynVariant *vars;
+  size_t n_vars;
+  size_t cap_vars;
+} DynTrait;
+
 typedef struct Mono {
   LangModule *mod;
   LangDiag *diag;
+  DynTrait *dyns;
+  size_t n_dyns;
+  size_t cap_dyns;
   size_t n_orig;
   MonoInst *insts;
   size_t n_insts;
@@ -73,6 +89,12 @@ static void rewrite_expr(Mono *m, Env *env, LangExpr *e,
                          LangType *expected);
 static void rewrite_block(Mono *m, Env *env, LangBlock *b);
 static void rewrite_item(Mono *m, LangItem *it);
+static int type_has_generic_names(Mono *m, LangType *t, LangItem *owner,
+                                  unsigned depth);
+static const char *dyn_enum_name_for_trait(Mono *m, const char *trait);
+static const char *dyn_register_variant(Mono *m, const char *trait,
+                                        LangType *concrete, LangSpan span);
+static void dyn_finish(Mono *m);
 
 static void *m_alloc(Mono *m, size_t size) {
   void *p = lang_arena_alloc(&m->mod->arena, size);
@@ -793,6 +815,32 @@ static LangType *map_type_depth(Mono *m, LangType *t, unsigned depth) {
     return t;
   }
   if (t->kind == LANG_TYPE_NAMED) {
+    if (t->is_dyn) {
+      const char *tn = t->path.count > 0 && t->path.parts != NULL
+                           ? t->path.parts[t->path.count - 1u]
+                           : NULL;
+      if (tn == NULL) {
+        return t;
+      }
+      const char *en = dyn_enum_name_for_trait(m, tn);
+      LangType *nt = (LangType *)m_alloc(m, sizeof(LangType));
+      if (nt == NULL) {
+        return t;
+      }
+      *nt = *t;
+      nt->is_dyn = 0;
+      const char **parts =
+          (const char **)m_alloc(m, sizeof(const char *));
+      if (parts == NULL) {
+        return t;
+      }
+      parts[0] = en;
+      nt->path.parts = parts;
+      nt->path.count = 1;
+      nt->generic_args = NULL;
+      nt->n_generic_args = 0;
+      return nt;
+    }
     if (lang_type_is_box(t, NULL)) {
       LangType *ne = map_type_depth(m, t->generic_args[0], depth + 1u);
       if (ne == t->generic_args[0]) {
@@ -902,6 +950,378 @@ static LangType *map_type_depth(Mono *m, LangType *t, unsigned depth) {
 static LangType *map_type(Mono *m, LangType *t) {
   return map_type_depth(m, t, 0);
 }
+
+/* ---- trait objects (closed-world enum dispatch) ----------------------- */
+
+static DynTrait *dyn_find_trait(Mono *m, const char *trait, int create) {
+  if (m == NULL || trait == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < m->n_dyns; i++) {
+    if (m->dyns[i].trait != NULL && strcmp(m->dyns[i].trait, trait) == 0) {
+      return &m->dyns[i];
+    }
+  }
+  if (!create) {
+    return NULL;
+  }
+  if (m->n_dyns == m->cap_dyns) {
+    size_t nc = m->cap_dyns == 0 ? 4u : m->cap_dyns * 2u;
+    DynTrait *grown =
+        (DynTrait *)realloc(m->dyns, nc * sizeof(DynTrait));
+    if (grown == NULL) {
+      m->failed = 1;
+      return NULL;
+    }
+    m->dyns = grown;
+    m->cap_dyns = nc;
+  }
+  DynTrait *d = &m->dyns[m->n_dyns++];
+  memset(d, 0, sizeof(*d));
+  d->trait = m_strdup(m, trait);
+  StrBuf sb;
+  memset(&sb, 0, sizeof(sb));
+  sb_puts(&sb, "__lang_dyn_");
+  sb_puts(&sb, trait);
+  if (sb.oom || sb.data == NULL) {
+    sb_free(&sb);
+    m->failed = 1;
+    return NULL;
+  }
+  d->enum_name = m_strdup(m, sb.data);
+  sb_free(&sb);
+  return d;
+}
+
+static const char *dyn_enum_name_for_trait(Mono *m, const char *trait) {
+  DynTrait *d = dyn_find_trait(m, trait, 1);
+  return d != NULL ? d->enum_name : NULL;
+}
+
+static int dyn_impl_exists(Mono *m, const char *trait, LangType *concrete,
+                           LangSpan span) {
+  int found = 0;
+  for (size_t i = 0; i < m->n_orig && !found; i++) {
+    LangItem *it = m->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, trait) != 0 || it->as.methods.for_type == NULL) {
+      continue;
+    }
+    if (it->n_generics > 0) {
+      LangType **tmp = (LangType **)calloc(it->n_generics, sizeof(LangType *));
+      if (tmp == NULL) {
+        m->failed = 1;
+        return 0;
+      }
+      int ok = unify_template_type(m, it->as.methods.for_type, concrete, it,
+                                   tmp, it->n_generics);
+      if (ok) {
+        for (size_t k = 0; k < it->n_generics; k++) {
+          if (tmp[k] == NULL) {
+            ok = 0;
+            break;
+          }
+        }
+      }
+      if (ok) {
+        found = 1;
+        (void)instantiate(m, it, tmp, it->n_generics, span);
+      }
+      free(tmp);
+    } else if (mono_type_keys_equal(it->as.methods.for_type, concrete)) {
+      found = 1;
+    }
+  }
+  return found;
+}
+
+static const char *dyn_register_variant(Mono *m, const char *trait,
+                                        LangType *concrete, LangSpan span) {
+  if (m == NULL || trait == NULL || concrete == NULL) {
+    return NULL;
+  }
+  DynTrait *d = dyn_find_trait(m, trait, 1);
+  if (d == NULL) {
+    return NULL;
+  }
+  if (!dyn_impl_exists(m, trait, concrete, span)) {
+    char tb[128];
+    lang_type_format(concrete, tb, sizeof(tb));
+    m_error(m, span, "E0200",
+            "type '%s' does not implement trait '%s' for trait object coercion",
+            tb, trait);
+    return NULL;
+  }
+  for (size_t i = 0; i < d->n_vars; i++) {
+    if (mono_type_keys_equal(d->vars[i].type, concrete)) {
+      return d->vars[i].vname;
+    }
+  }
+  if (d->n_vars == d->cap_vars) {
+    size_t nc = d->cap_vars == 0 ? 4u : d->cap_vars * 2u;
+    DynVariant *grown =
+        (DynVariant *)realloc(d->vars, nc * sizeof(DynVariant));
+    if (grown == NULL) {
+      m->failed = 1;
+      return NULL;
+    }
+    d->vars = grown;
+    d->cap_vars = nc;
+  }
+  char vb[32];
+  (void)snprintf(vb, sizeof(vb), "V%zu", d->n_vars);
+  DynVariant *v = &d->vars[d->n_vars++];
+  v->type = concrete;
+  v->vname = m_strdup(m, vb);
+  return v->vname;
+}
+
+static LangItem *dyn_alloc_item(Mono *m) {
+  if (m->n_new == m->cap_new) {
+    size_t nc = m->cap_new == 0 ? 16u : m->cap_new * 2u;
+    LangItem **grown =
+        (LangItem **)realloc(m->new_items, nc * sizeof(LangItem *));
+    if (grown == NULL) {
+      m->failed = 1;
+      return NULL;
+    }
+    m->new_items = grown;
+    m->cap_new = nc;
+  }
+  LangItem *it = (LangItem *)m_alloc(m, sizeof(LangItem));
+  if (it == NULL) {
+    return NULL;
+  }
+  memset(it, 0, sizeof(*it));
+  it->is_mono_instance = 1;
+  m->new_items[m->n_new++] = it;
+  return it;
+}
+
+static void dyn_finish(Mono *m) {
+  if (m == NULL || m->failed) {
+    return;
+  }
+  for (size_t di = 0; di < m->n_dyns && !m->failed; di++) {
+    DynTrait *d = &m->dyns[di];
+    if (d->n_vars == 0) {
+      continue;
+    }
+    if (d->n_vars > 64u) {
+      m_error(m, (LangSpan){0}, "E0201",
+              "too many concrete types (%zu) in trait object for '%s'",
+              d->n_vars, d->trait != NULL ? d->trait : "?");
+      return;
+    }
+    LangItem *en = dyn_alloc_item(m);
+    if (en == NULL) {
+      return;
+    }
+    en->kind = LANG_ITEM_ENUM;
+    en->name = d->enum_name;
+    LangVariant *vars = (LangVariant *)m_alloc(
+        m, sizeof(LangVariant) * d->n_vars);
+    if (vars == NULL) {
+      return;
+    }
+    memset(vars, 0, sizeof(LangVariant) * d->n_vars);
+    for (size_t i = 0; i < d->n_vars; i++) {
+      vars[i].name = d->vars[i].vname;
+      LangType **pl = (LangType **)m_alloc(m, sizeof(LangType *));
+      if (pl == NULL) {
+        return;
+      }
+      pl[0] = d->vars[i].type;
+      vars[i].payload = pl;
+      vars[i].n_payload = 1;
+    }
+    en->as.enum_decl.variants = vars;
+    en->as.enum_decl.n_variants = d->n_vars;
+
+    const LangItem *trait = find_orig_item(m, LANG_ITEM_TRAIT, d->trait);
+    if (trait == NULL) {
+      m_error(m, (LangSpan){0}, "E0100", "undefined trait '%s'",
+              d->trait != NULL ? d->trait : "?");
+      return;
+    }
+    for (size_t mi = 0; mi < trait->as.methods.n_methods && !m->failed;
+         mi++) {
+      const LangItem *tm = trait->as.methods.methods[mi];
+      if (tm == NULL || tm->kind != LANG_ITEM_FN || tm->name == NULL ||
+          tm->n_generics > 0) {
+        continue;
+      }
+      size_t start = tm->as.fn.n_params > 0 && tm->as.fn.params != NULL &&
+                             tm->as.fn.params[0].name != NULL &&
+                             strcmp(tm->as.fn.params[0].name, "self") == 0
+                         ? 1u
+                         : 0u;
+      LangItem *hf = dyn_alloc_item(m);
+      if (hf == NULL) {
+        return;
+      }
+      hf->kind = LANG_ITEM_FN;
+      StrBuf hb;
+      memset(&hb, 0, sizeof(hb));
+      sb_puts(&hb, "__lang_dyn_");
+      sb_puts(&hb, d->trait);
+      sb_putc(&hb, '_');
+      sb_puts(&hb, tm->name);
+      if (hb.oom || hb.data == NULL) {
+        sb_free(&hb);
+        m->failed = 1;
+        return;
+      }
+      hf->name = m_strdup(m, hb.data);
+      sb_free(&hb);
+      hf->span = tm->span;
+      hf->name_span = tm->name_span;
+      size_t np = tm->as.fn.n_params - start + 1u;
+      LangParam *ps = (LangParam *)m_alloc(m, sizeof(LangParam) * np);
+      if (ps == NULL) {
+        return;
+      }
+      memset(ps, 0, sizeof(LangParam) * np);
+      ps[0].name = "self";
+      ps[0].span = tm->name_span;
+      LangType *self_ty = make_named_type(m, d->enum_name, tm->span);
+      ps[0].type = self_ty;
+      for (size_t p = start; p < tm->as.fn.n_params; p++) {
+        ps[1u + (p - start)] = tm->as.fn.params[p];
+        ps[1u + (p - start)].type =
+            map_type(m, tm->as.fn.params[p].type);
+      }
+      hf->as.fn.params = ps;
+      hf->as.fn.n_params = np;
+      LangType *ret = tm->as.fn.return_type != NULL
+                          ? map_type(m, tm->as.fn.return_type)
+                          : NULL;
+      hf->as.fn.return_type = ret;
+      LangBlock *body = (LangBlock *)m_alloc(m, sizeof(LangBlock));
+      LangStmt *mst = (LangStmt *)m_alloc(m, sizeof(LangStmt));
+      if (body == NULL || mst == NULL) {
+        return;
+      }
+      memset(body, 0, sizeof(*body));
+      memset(mst, 0, sizeof(*mst));
+      body->span = tm->span;
+      mst->kind = LANG_STMT_MATCH;
+      mst->span = tm->span;
+      mst->as.match_stmt.scrutinee =
+          (LangExpr *)m_alloc(m, sizeof(LangExpr));
+      if (mst->as.match_stmt.scrutinee == NULL) {
+        return;
+      }
+      memset(mst->as.match_stmt.scrutinee, 0, sizeof(LangExpr));
+      mst->as.match_stmt.scrutinee->kind = LANG_EXPR_IDENT;
+      mst->as.match_stmt.scrutinee->span = tm->span;
+      mst->as.match_stmt.scrutinee->as.ident.name = "self";
+      LangMatchArm *arms = (LangMatchArm *)m_alloc(
+          m, sizeof(LangMatchArm) * d->n_vars);
+      if (arms == NULL) {
+        return;
+      }
+      memset(arms, 0, sizeof(LangMatchArm) * d->n_vars);
+      for (size_t vi = 0; vi < d->n_vars; vi++) {
+        LangMatchArm *arm = &arms[vi];
+        arm->span = tm->span;
+        arm->pattern.kind = LANG_PAT_PATH;
+        arm->pattern.span = tm->span;
+        const char **pp =
+            (const char **)m_alloc(m, 2u * sizeof(const char *));
+        if (pp == NULL) {
+          return;
+        }
+        pp[0] = d->enum_name;
+        pp[1] = d->vars[vi].vname;
+        arm->pattern.path.parts = pp;
+        arm->pattern.path.count = 2;
+        arm->pattern.path.span = tm->span;
+        arm->pattern.subpatterns = (LangPattern *)m_alloc(
+            m, sizeof(LangPattern));
+        if (arm->pattern.subpatterns == NULL) {
+          return;
+        }
+        memset(arm->pattern.subpatterns, 0, sizeof(LangPattern));
+        arm->pattern.subpatterns[0].kind = LANG_PAT_IDENT;
+        arm->pattern.subpatterns[0].span = tm->span;
+        arm->pattern.subpatterns[0].name = "__dyn_v";
+        arm->pattern.n_subpatterns = 1;
+        LangBlock *ab = (LangBlock *)m_alloc(m, sizeof(LangBlock));
+        LangStmt *rst = (LangStmt *)m_alloc(m, sizeof(LangStmt));
+        LangExpr *recv = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+        if (ab == NULL || rst == NULL || recv == NULL) {
+          return;
+        }
+        memset(ab, 0, sizeof(*ab));
+        memset(rst, 0, sizeof(*rst));
+        memset(recv, 0, sizeof(*recv));
+        ab->span = tm->span;
+        rst->kind = LANG_STMT_RETURN;
+        rst->span = tm->span;
+        recv->kind = LANG_EXPR_IDENT;
+        recv->span = tm->span;
+        recv->as.ident.name = "__dyn_v";
+        LangExpr *mc = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+        LangExpr *fld = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+        if (mc == NULL || fld == NULL) {
+          return;
+        }
+        memset(mc, 0, sizeof(*mc));
+        memset(fld, 0, sizeof(*fld));
+        fld->kind = LANG_EXPR_FIELD;
+        fld->span = tm->span;
+        fld->as.field.base = recv;
+        fld->as.field.field = tm->name;
+        LangExpr **cargs = NULL;
+        if (tm->as.fn.n_params > start) {
+          size_t na = tm->as.fn.n_params - start;
+          cargs = (LangExpr **)m_alloc(m, sizeof(LangExpr *) * na);
+          if (cargs == NULL) {
+            return;
+          }
+          for (size_t a = 0; a < na; a++) {
+            cargs[a] = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+            if (cargs[a] == NULL) {
+              return;
+            }
+            memset(cargs[a], 0, sizeof(LangExpr));
+            cargs[a]->kind = LANG_EXPR_IDENT;
+            cargs[a]->span = tm->span;
+            cargs[a]->as.ident.name =
+                tm->as.fn.params[start + a].name;
+          }
+        }
+        mc->kind = LANG_EXPR_CALL;
+        mc->span = tm->span;
+        mc->as.call.callee = fld;
+        mc->as.call.args = cargs;
+        mc->as.call.n_args = tm->as.fn.n_params - start;
+        rst->as.return_stmt.value = mc;
+        LangStmt **ab_stmts =
+            (LangStmt **)m_alloc(m, sizeof(LangStmt *));
+        if (ab_stmts == NULL) {
+          return;
+        }
+        ab_stmts[0] = rst;
+        ab->stmts = ab_stmts;
+        ab->count = 1;
+        arm->block = ab;
+      }
+      mst->as.match_stmt.arms = arms;
+      mst->as.match_stmt.n_arms = d->n_vars;
+      LangStmt **b_stmts = (LangStmt **)m_alloc(m, sizeof(LangStmt *));
+      if (b_stmts == NULL) {
+        return;
+      }
+      b_stmts[0] = mst;
+      body->stmts = b_stmts;
+      body->count = 1;
+      hf->as.fn.body = body;
+    }
+  }
+}
+
 
 /* Resolve a named type to a concrete generic instance, creating it when the
  * type still carries template generic arguments. Returns the concrete item
@@ -2585,11 +3005,26 @@ static int infer_call_args(Mono *m, Env *env, const LangItem *fn,
 static LangExpr *rewrite_call(Mono *m, Env *env, LangExpr *e,
                               LangType *expected) {
   LangExpr *callee = e->as.call.callee;
+  LangItem *callee_tmpl = NULL;
+  if (callee != NULL && callee->kind == LANG_EXPR_IDENT &&
+      callee->as.ident.name != NULL) {
+    callee_tmpl =
+        find_orig_item_mut(m, LANG_ITEM_FN, callee->as.ident.name);
+  }
   /* Rewrite arguments first so nested generic calls expose their concrete
    * result types for inference (argument types were checked by sema on the
    * normal path; this also covers the VM's no-sema path). */
   for (size_t i = 0; i < e->as.call.n_args; i++) {
-    rewrite_expr(m, env, e->as.call.args[i], NULL);
+    LangType *arg_exp = NULL;
+    if (callee_tmpl != NULL && i < callee_tmpl->as.fn.n_params &&
+        callee_tmpl->as.fn.params != NULL) {
+      LangType *pt = callee_tmpl->as.fn.params[i].type;
+      if (pt != NULL &&
+          !type_has_generic_names(m, pt, callee_tmpl, 0)) {
+        arg_exp = map_type(m, pt);
+      }
+    }
+    rewrite_expr(m, env, e->as.call.args[i], arg_exp);
   }
   if (!m->failed && callee != NULL && callee->kind == LANG_EXPR_FIELD) {
     LangExpr *base = callee->as.field.base;
@@ -2603,6 +3038,53 @@ static LangExpr *rewrite_call(Mono *m, Env *env, LangExpr *e,
       if (base != NULL) {
         base->type = recv;
       }
+    }
+    if (recv != NULL && mname != NULL && recv->kind == LANG_TYPE_NAMED &&
+        recv->path.count > 0 && recv->path.parts != NULL &&
+        recv->path.parts[recv->path.count - 1u] != NULL &&
+        strncmp(recv->path.parts[recv->path.count - 1u], "__lang_dyn_", 11) == 0) {
+      const char *trait =
+          recv->path.parts[recv->path.count - 1u] + 11;
+      if (base != NULL) {
+        rewrite_expr(m, env, base, NULL);
+      }
+      StrBuf hb;
+      memset(&hb, 0, sizeof(hb));
+      sb_puts(&hb, "__lang_dyn_");
+      sb_puts(&hb, trait);
+      sb_putc(&hb, '_');
+      sb_puts(&hb, mname);
+      if (hb.oom || hb.data == NULL) {
+        sb_free(&hb);
+        m->failed = 1;
+        return e;
+      }
+      const char *hname = m_strdup(m, hb.data);
+      sb_free(&hb);
+      LangExpr **newargs = (LangExpr **)m_alloc(
+          m, sizeof(LangExpr *) * (e->as.call.n_args + 1u));
+      LangExpr *newcallee = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+      if (newargs == NULL || newcallee == NULL) {
+        m->failed = 1;
+        return e;
+      }
+      newargs[0] = base;
+      for (size_t a = 0; a < e->as.call.n_args; a++) {
+        newargs[1 + a] = e->as.call.args[a];
+      }
+      memset(newcallee, 0, sizeof(*newcallee));
+      newcallee->kind = LANG_EXPR_IDENT;
+      newcallee->span = callee->span;
+      newcallee->as.ident.name = hname;
+      e->as.call.callee = newcallee;
+      e->as.call.args = newargs;
+      e->as.call.n_args++;
+      e->as.call.type_args = NULL;
+      e->as.call.n_type_args = 0;
+      if (e->type != NULL) {
+        e->type = map_type(m, e->type);
+      }
+      return e;
     }
     if (recv != NULL && mname != NULL) {
       int rewritten = 0;
@@ -2638,12 +3120,36 @@ static LangExpr *rewrite_call(Mono *m, Env *env, LangExpr *e,
           free(iargs);
           continue;
         }
-        for (size_t j = 0; j < it->as.methods.n_methods && !rewritten; j++) {
-          LangItem *mm = it->as.methods.methods[j];
-          if (mm == NULL || mm->kind != LANG_ITEM_FN || mm->name == NULL ||
-              strcmp(mm->name, mname) != 0) {
-            continue;
+        LangItem *mm = NULL;
+        size_t chosen_j = 0;
+        for (size_t j = 0; j < it->as.methods.n_methods; j++) {
+          LangItem *cand = it->as.methods.methods[j];
+          if (cand != NULL && cand->kind == LANG_ITEM_FN &&
+              cand->name != NULL && strcmp(cand->name, mname) == 0) {
+            mm = cand;
+            chosen_j = j;
+            break;
           }
+        }
+        if (mm == NULL) {
+          /* VM runs mono without sema, so trait default methods are not
+           * attached to impl templates yet. Match them here so the concrete
+           * impl is instantiated and VM's trait-default fallback can run. */
+          LangItem *tr = find_orig_item_mut(m, LANG_ITEM_TRAIT, it->name);
+          if (tr != NULL) {
+            for (size_t j = 0; j < tr->as.methods.n_methods; j++) {
+              LangItem *cand = tr->as.methods.methods[j];
+              if (cand != NULL && cand->kind == LANG_ITEM_FN &&
+                  cand->name != NULL && cand->as.fn.body != NULL &&
+                  strcmp(cand->name, mname) == 0) {
+                mm = cand;
+                chosen_j = j;
+                break;
+              }
+            }
+          }
+        }
+        if (mm != NULL && !rewritten) {
           size_t pstart = 0;
           if (mm->as.fn.n_params > 0 && mm->as.fn.params != NULL &&
               mm->as.fn.params[0].name != NULL &&
@@ -2698,7 +3204,7 @@ static LangExpr *rewrite_call(Mono *m, Env *env, LangExpr *e,
             }
             if (full) {
               LangItem *inst = mono_instantiate_impl_method(
-                  m, it, i, mm, j, iargs, ni, margs, nm);
+                  m, it, i, mm, chosen_j, iargs, ni, margs, nm);
               if (inst != NULL) {
                 LangExpr **newargs = (LangExpr **)m_alloc(
                     m, sizeof(LangExpr *) * (e->as.call.n_args + 1u));
@@ -2965,8 +3471,8 @@ static LangExpr *rewrite_call(Mono *m, Env *env, LangExpr *e,
   return e;
 }
 
-static void rewrite_expr(Mono *m, Env *env, LangExpr *e,
-                         LangType *expected) {
+static void rewrite_expr_inner(Mono *m, Env *env, LangExpr *e,
+                               LangType *expected) {
   if (e == NULL || m->failed) {
     return;
   }
@@ -3071,7 +3577,9 @@ static void rewrite_expr(Mono *m, Env *env, LangExpr *e,
     }
     case LANG_EXPR_ASSIGN:
       rewrite_expr(m, env, e->as.assign.target, NULL);
-      rewrite_expr(m, env, e->as.assign.value, NULL);
+      rewrite_expr(m, env, e->as.assign.value,
+                   e->as.assign.target != NULL ? e->as.assign.target->type
+                                               : NULL);
       break;
     case LANG_EXPR_CALL:
       (void)rewrite_call(m, env, e, expected);
@@ -3130,6 +3638,109 @@ static void rewrite_expr(Mono *m, Env *env, LangExpr *e,
   }
   if (e->type != NULL) {
     e->type = map_type(m, e->type);
+  }
+}
+
+static int type_is_dyn_enum(const LangType *t) {
+  return t != NULL && t->kind == LANG_TYPE_NAMED && !t->is_dyn &&
+         t->path.count > 0 && t->path.parts != NULL &&
+         t->path.parts[t->path.count - 1u] != NULL &&
+         strncmp(t->path.parts[t->path.count - 1u], "__lang_dyn_", 11) == 0;
+}
+
+static void dyn_apply_coerce(Mono *m, Env *env, LangExpr *e,
+                             LangType *target) {
+  if (m == NULL || m->failed || e == NULL || target == NULL ||
+      (!target->is_dyn && !type_is_dyn_enum(target))) {
+    return;
+  }
+  LangType *actual = e->type;
+  if (actual == NULL) {
+    actual = infer_expr_type(m, env, e);
+  }
+  if (actual == NULL) {
+    m_error(m, e->span, "E0200", "cannot infer concrete type for trait object");
+    return;
+  }
+  actual = map_type(m, actual);
+  if (actual->is_dyn) {
+    return;
+  }
+  if (type_is_dyn_enum(target) && actual->kind == LANG_TYPE_NAMED &&
+      actual->path.count > 0 && actual->path.parts != NULL &&
+      actual->path.parts[actual->path.count - 1u] != NULL &&
+      strcmp(actual->path.parts[actual->path.count - 1u],
+             target->path.parts[target->path.count - 1u]) == 0) {
+    return;
+  }
+  const char *trait = target->path.count > 0 && target->path.parts != NULL
+                          ? target->path.parts[target->path.count - 1u]
+                          : NULL;
+  if (trait != NULL && strncmp(trait, "__lang_dyn_", 11) == 0) {
+    trait += 11;
+  }
+  if (trait == NULL) {
+    m_error(m, e->span, "E0200", "invalid trait object type");
+    return;
+  }
+  const char *enum_name = dyn_enum_name_for_trait(m, trait);
+  const char *vname = dyn_register_variant(m, trait, actual, e->span);
+  if (m->failed || enum_name == NULL || vname == NULL) {
+    return;
+  }
+  LangExpr *inner = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+  if (inner == NULL) {
+    return;
+  }
+  *inner = *e;
+  inner->dyn_coerce = NULL;
+  LangExpr *callee = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+  LangExpr **args = (LangExpr **)m_alloc(m, sizeof(LangExpr *));
+  if (callee == NULL || args == NULL) {
+    m->failed = 1;
+    return;
+  }
+  memset(callee, 0, sizeof(*callee));
+  const char **parts =
+      (const char **)m_alloc(m, 2u * sizeof(const char *));
+  if (parts == NULL) {
+    m->failed = 1;
+    return;
+  }
+  parts[0] = enum_name;
+  parts[1] = vname;
+  callee->kind = LANG_EXPR_PATH;
+  callee->span = e->span;
+  callee->as.path.path.parts = parts;
+  callee->as.path.path.count = 2;
+  callee->as.path.path.span = e->span;
+  args[0] = inner;
+  LangSpan sp = e->span;
+  memset(e, 0, sizeof(*e));
+  e->kind = LANG_EXPR_CALL;
+  e->span = sp;
+  e->as.call.callee = callee;
+  e->as.call.args = args;
+  e->as.call.n_args = 1;
+  e->type = make_named_type(m, enum_name, sp);
+}
+
+static void rewrite_expr(Mono *m, Env *env, LangExpr *e,
+                         LangType *expected) {
+  if (e == NULL || m->failed) {
+    return;
+  }
+  LangType *coerce_to = e->dyn_coerce;
+  rewrite_expr_inner(m, env, e, expected);
+  if (!m->failed && coerce_to == NULL && expected != NULL) {
+    LangType *exp = map_type(m, expected);
+    if (type_is_dyn_enum(exp)) {
+      coerce_to = exp;
+    }
+  }
+  if (!m->failed && coerce_to != NULL) {
+    e->dyn_coerce = NULL;
+    dyn_apply_coerce(m, env, e, coerce_to);
   }
 }
 
@@ -3347,6 +3958,9 @@ int lang_monomorphize_module(LangModule *module, int rewrite_str_ops,
   }
   for (size_t i = 0; i < m.n_new && !m.failed; i++) {
     rewrite_item(&m, m.new_items[i]);
+  }
+  if (!m.failed) {
+    dyn_finish(&m);
   }
   if (!m.failed && m.n_new > 0) {
     size_t total = module->n_items + m.n_new;

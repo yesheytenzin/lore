@@ -307,6 +307,16 @@ void lang_type_format(const LangType *type, char *buf, size_t cap) {
   const char *lin = type->is_linear ? "linear " : "";
   const char *cp = type->is_copy ? "copy " : "";
   const char *vw = type->is_view ? (type->view_mut ? "view mut " : "view ") : "";
+  if (type->is_dyn) {
+    snprintf(buf, cap, "%s%sdyn ", lin, cp);
+    size_t du = strlen(buf);
+    char inner[96];
+    LangType tmp = *type;
+    tmp.is_dyn = 0;
+    lang_type_format(&tmp, inner, sizeof(inner));
+    snprintf(buf + du, cap - du, "%s", inner);
+    return;
+  }
   if (prim != NULL) {
     snprintf(buf, cap, "%s%s%s%s", lin, cp,
              vw, prim);

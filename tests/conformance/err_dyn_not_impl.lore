@@ -1,0 +1,5 @@
+// test: coercing a concrete type into dyn Trait requires an impl
+// expect-error: E0200
+trait Show { fn show() -> i32; }
+struct A { x: i32 }
+fn main() -> i32 { dyn Show d = A(1); return d.show(); }

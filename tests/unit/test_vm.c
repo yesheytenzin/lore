@@ -1141,6 +1141,35 @@ int main(void) {
          "}\n",
          "6:60:6:9:20\n");
 
+  /* Closed-world trait objects, blanket impls, generic defaults and explicit
+   * method type arguments. */
+  run_ok("trait_objects_blanket_generics",
+         "trait Show {\n"
+         "  fn show() -> i32;\n"
+         "  fn loud() -> i32 { return self.show() * 10; }\n"
+         "}\n"
+         "struct A { x: i32 }\n"
+         "struct B { y: i32 }\n"
+         "impl Show for A { fn show() -> i32 { return self.x; } }\n"
+         "impl Show for B { fn show() -> i32 { return self.y + 100; } }\n"
+         "trait Tag { fn tag() -> i32 { return 7; } }\n"
+         "impl[U] Tag for U { fn tag() -> i32 { return 7; } }\n"
+         "trait Conv { fn put[U](x: U) -> i32; }\n"
+         "impl Conv for A { fn put[U](x: U) -> i32 { return 3; } }\n"
+         "fn render(d: dyn Show) -> i32 { return d.show(); }\n"
+         "fn main() -> i32 {\n"
+         "  dyn Show a = A(7);\n"
+         "  dyn Show b = B(9);\n"
+         "  A c = A(0);\n"
+         "  print_i32(render(a)); print_str(\":\");\n"
+         "  print_i32(b.show()); print_str(\":\");\n"
+         "  print_i32(a.loud()); print_str(\":\");\n"
+         "  print_i32(c.tag()); print_str(\":\");\n"
+         "  print_i32(c.put[bool](true)); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "7:109:70:7:3\n");
+
   run_ok("box_recursive_indirection",
          "enum Opt { None, Some(Box[Node]) }\n"
          "struct Node { value: i32, next: Opt }\n"

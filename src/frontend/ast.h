@@ -71,6 +71,7 @@ struct LangType {
   int is_copy;   /* `copy T` marker (native AST flag) */
   int is_box;    /* resolved built-in Box[T] heap indirection */
   int is_ptr;    /* resolved built-in ptr[T] nullable raw pointer */
+  int is_dyn;    /* `dyn Trait` object / dynamic dispatch type */
   LangNamePath path; /* LANG_TYPE_NAMED */
   LangType *elem;    /* LANG_TYPE_ARRAY */
   int64_t array_len; /* -1 means unsized */
@@ -179,6 +180,7 @@ struct LangExpr {
   LangExprKind kind;
   LangSpan span;
   LangType *type; /* filled by sema */
+  LangType *dyn_coerce; /* sema: implicit coercion to `dyn Trait` */
   union {
     struct {
       uint64_t value;

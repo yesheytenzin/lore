@@ -704,8 +704,13 @@ lowers functions reachable from `main`.
   compile to hidden per-impl functions shared by VM/IR/direct/ARM64/fast/LLVM;
   generic trait/impl declarations, associated-type declarations/bindings and
   generic `From` impls are specialized by mono before lowering (see
-  `docs/generic-traits.md`); generic-bound associated-type projections, orphan
-  rules, and trait objects remain planned. `view`/references/pointers and
+  `docs/generic-traits.md`). Associated-type projections through generic
+  bounds, generic-trait default bodies, explicit method type arguments, orphan
+  rules, blanket impls (with `E0100` overlap rejection), and closed-world
+  `dyn Trait` trait objects with dynamic dispatch lower through the same
+  shared IR path across VM/direct/fast/ARM64/LLVM. Trait objects reject
+  generic/associated-type/supertrait/generic-method forms with `E0200`, and
+  blanket specialization overrides remain rejected rather than selected. `view`/references/pointers and
   `for` over non-array/str iterables remain deferred (in-language `test`
   declarations and `lang test` are implemented). `goto`/arbitrary statement
   labels remain deferred (`spec/05-statements.md` §05.11).

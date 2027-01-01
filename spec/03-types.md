@@ -31,8 +31,9 @@ typing rules are added with each feature and linked from `features.toml`.
 
 `fn name[T, U: Trait](...) -> R`; type arguments explicit at call/type sites
 (`name[i64](...)`). Static-dispatch traits only: one impl per `(trait, type)`,
-coherence by hash lookup, no blanket impls, no trait objects, no dynamic
-dispatch. Monomorphization is cached by `(template, type args)`; code-size
+coherence and orphan checks, closed-world blanket impls, and `dyn Trait`
+trait objects with tagged dynamic dispatch (generic/associated/supertrait
+object forms rejected); no stable vtable ABI yet. Monomorphization is cached by `(template, type args)`; code-size
 mode may share instantiations via dictionaries where semantics allow. The
 current implementation monomorphizes eagerly per reachable use in the
 frontend/IR pipeline into concrete IR/VM/native items shared by identical

@@ -7534,12 +7534,16 @@ static int lower_match(FnLower *F, const LangStmt *st) {
         }
       }
     }
-    size_t jm = fn_emit(F, LIR_JMP, LANG_IR_NO_INDEX, arm->span);
-    if (jm == SIZE_MAX) {
-      F->n_entries = save_entries;
-      return 1;
+    int arm_exits =
+        arm->block != NULL && block_always_exits(arm->block);
+    if (!arm_exits) {
+      size_t jm = fn_emit(F, LIR_JMP, LANG_IR_NO_INDEX, arm->span);
+      if (jm == SIZE_MAX) {
+        F->n_entries = save_entries;
+        return 1;
+      }
+      F->fn->instrs[jm].a = end_label;
     }
-    F->fn->instrs[jm].a = end_label;
     size_t ln = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, arm->span);
     if (ln == SIZE_MAX) {
       F->n_entries = save_entries;
@@ -8070,7 +8074,8 @@ static int lower_one_function(Lower *L, uint32_t fidx, const LangItem *it) {
     if (rc == 0 && !F.failed) {
       LangIrOp last = fn->n_instrs > 0 ? fn->instrs[fn->n_instrs - 1u].op
                                        : LIR_NOP;
-      if (!exits && last != LIR_RET) {
+      (void)exits;
+      if (last != LIR_RET) {
         LangSpan sp;
         memset(&sp, 0, sizeof(sp));
         if (fn->n_instrs > 0) {
