@@ -46,7 +46,16 @@
 .equ HEAP_MAX_SMALL, 4096
 .equ HEAP_SMALL_CLASSES, 256
 .equ HEAP_FLAG_FREE, 1
+.equ HEAP_FLAG_CACHED, 2   /* block parked in a per-thread magazine */
+.equ HEAP_FLAG_MASK, 15
 .equ HEAP_PREV_MASK, -16
+/* Per-thread exact-size magazines (blocks <= HEAP_CACHE_MAX, 16-byte
+ * classes) keep hot alloc/free off the global heap spinlock.  Blocks stay
+ * in their chunk (with HEAP_FLAG_CACHED) so str_free validation and chunk
+ * coalescing on thread exit remain correct. */
+.equ HEAP_CACHE_MAX, 512
+.equ HEAP_CACHE_CLASSES, 32
+.equ HEAP_CACHE_MAX_PER, 16
 .equ HEAP_CHUNK_RECORDS, 4096
 .equ HEAP_STATS_BYTES, 80
 /* Freed blocks of at least HEAP_TRIM_MIN bytes return their interior pages
@@ -125,8 +134,14 @@
 .equ TCB_WAIT_OBJ, 152      /* u64: object waited on without timeout (graph lock) */
 .equ TCB_WAIT_KIND, 160     /* u32: WFG_* kind of TCB_WAIT_OBJ (graph lock) */
 .equ TCB_HELD, 164          /* u32: locks recorded as owned; owner-only access */
+.equ TCB_WAIT_AUX, 168      /* u64: per-edge auxiliary holder pointer
+                             * (condvar associated mutex object, graph lock) */
 .equ TCB_TASK_STRUCT_BYTES, 176
 .equ TCB_FRAMES, 192        /* must not overlap the wait fields above */
+.equ TCB_ALLOC_HEAD, 2240   /* per-OS-thread allocator magazine heads:
+                             * HEAP_CACHE_CLASSES * 8 bytes (payload ptr) */
+.equ TCB_ALLOC_NEXT, 2496   /* per-OS-thread magazine counts:
+                             * HEAP_CACHE_CLASSES bytes */
 .equ TCB_PAGE_BYTES, 4096
 .equ THREAD_STACK_BYTES, 524288
 .equ THREAD_STACK_TOTAL, (THREAD_STACK_BYTES + PAGE_BYTES)
@@ -186,7 +201,9 @@
 .equ CHAN_WAITERS, 72
 .equ CHAN_RING_CAP, 80       /* internal ring capacity max(cap,1) */
 .equ CHAN_RECV_WAITERS, 88   /* parked receivers (rendezvous try_send) */
-.equ CHAN_STRUCT_BYTES, 96
+.equ CHAN_SEND_WAIT_TCB, 96 /* u64 parked sender TCB (graph lock) */
+.equ CHAN_RECV_WAIT_TCB, 104 /* u64 parked receiver TCB (graph lock) */
+.equ CHAN_STRUCT_BYTES, 112
 .equ CHAN_SLOT_BYTES, 32
 .equ CHAN_SLOT_PTR, 0
 .equ CHAN_SLOT_LEN, 8
@@ -222,6 +239,9 @@
 .equ WFG_RW_READ, 2
 .equ WFG_RW_WRITE, 3
 .equ WFG_ONCE, 4
+.equ WFG_COND, 5
+.equ WFG_CHAN_SEND, 6
+.equ WFG_CHAN_RECV, 7
 .equ WFG_MAX_HOPS, 4096
 
 /* Condvar layout (allocated with lang_rt_alloc). */
@@ -230,6 +250,7 @@
 .equ COND_STATE, 12
 .equ COND_SEQ, 16
 .equ COND_WAITERS, 20
+.equ COND_WAITER_TCB, 24    /* u64 one parked waiter TCB (graph lock) */
 .equ COND_STRUCT_BYTES, 32
 .equ COND_DESTROYED, 1
 
@@ -1077,6 +1098,46 @@ ENDF lang_rt_memset
     cbnz w2, .Latomic_dec64
     ret
 
+/* Atomic 64-bit add: x0=addr, x1=delta -> x0=new value.
+ * Clobbers x2-x4 only. */
+.Latomic64_add:
+    mov x2, x0
+.Laa64_loop:
+    ldaxr x3, [x2]
+    add x3, x3, x1
+    stlxr w4, x3, [x2]
+    cbnz w4, .Laa64_loop
+    mov x0, x3
+    ret
+
+/* Atomic 64-bit subtract: x0=addr, x1=delta -> x0=new value. */
+.Latomic64_sub:
+    neg x1, x1
+    b .Latomic64_add
+
+/* Atomic 64-bit increment: x0=addr -> x0=new value. */
+.Latomic64_inc:
+    mov x1, #1
+    b .Latomic64_add
+
+/* Update heap peak from candidate live value x0.  Clobbers x0-x10. */
+.Lpeak_update:
+    mov x10, x30
+    mov x7, x0
+    LOAD_ADDR x8, lang_rt_heap_peak_live_bytes
+.Lpu_loop:
+    ldar x9, [x8]
+    cmp x7, x9
+    b.ls .Lpu_done
+    mov x0, x8
+    mov x1, x9
+    mov x2, x7
+    bl .Lcas64
+    b .Lpu_loop
+.Lpu_done:
+    mov x30, x10
+    ret
+
 /* --------------------------------------------------------------------- */
 /* Handle-table and object reference-count helpers                       */
 /* --------------------------------------------------------------------- */
@@ -1378,12 +1439,68 @@ ENDF lang_rt_memset
 /* Heap public API                                                       */
 /* ===================================================================== */
 
+/* Return the current OS thread's full TCB pointer (never a task TCB), or 0
+ * if TLS setup failed. */
+.Lalloc_cache_tcb:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Lensure_tls
+    mrs x0, tpidr_el0
+    ldp x29, x30, [sp], #16
+    ret
+
 /* void *lang_rt_alloc(uint64_t size) */
 DEFUN lang_rt_alloc
     stp x29, x30, [sp, #-16]!
     mov x29, sp
     stp x19, x20, [sp, #-16]!
     mov x19, x0
+    /* Thread-local magazine fast path for small exact-size classes. */
+    bl .Lalloc_cache_tcb
+    cbz x0, .Lalloc_global
+    mov x1, x19
+    cbnz x1, .Lalloc_fast_round
+    mov x1, #16
+.Lalloc_fast_round:
+    adds x2, x1, #15
+    b.cs .Lalloc_global
+    mov x3, #-16
+    and x2, x2, x3
+    cbz x2, .Lalloc_global
+    cmp x2, #HEAP_CACHE_MAX
+    b.hi .Lalloc_global
+    mov x20, x2             /* capacity */
+    lsr x3, x2, #4
+    sub x3, x3, #1          /* class index */
+    add x4, x0, #TCB_ALLOC_HEAD
+    ldr x5, [x4, x3, lsl #3]
+    cbz x5, .Lalloc_global
+    ldr x6, [x5]
+    str x6, [x4, x3, lsl #3]
+    add x4, x0, #TCB_ALLOC_NEXT
+    ldrb w6, [x4, x3]
+    sub w6, w6, #1
+    strb w6, [x4, x3]
+    /* Clear HEAP_FLAG_CACHED while preserving concurrent low flag updates. */
+    sub x4, x5, #8
+    mov x6, #-3
+.Lalloc_fast_clear:
+    ldaxr x7, [x4]
+    and x8, x7, x6
+    stlxr w9, x8, [x4]
+    cbnz w9, .Lalloc_fast_clear
+    mov x19, x5             /* payload */
+    LOAD_ADDR x0, lang_rt_heap_live_bytes
+    mov x1, x20
+    bl .Latomic64_add       /* x0 = new live bytes */
+    bl .Lpeak_update
+    LOAD_ADDR x0, lang_rt_heap_alloc_count
+    bl .Latomic64_inc
+    mov x0, x19
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lalloc_global:
     LOAD_ADDR x0, lang_rt_heap_lock
     bl .Lspin_lock
     mov x0, x19
@@ -1396,6 +1513,23 @@ DEFUN lang_rt_alloc
     ldp x29, x30, [sp], #16
     ret
 ENDF lang_rt_alloc
+
+/* Update a block header's prev_total (x0 = header, x1 = total) while
+ * preserving its low flag bits.  Uses LL/SC because the following block may
+ * be parked in another thread's allocator magazine, whose fast path
+ * concurrently updates the cached/free flags in the same header word.
+ * Clobbers x2-x6 only. */
+.Lhdr_prev_set:
+    mov x2, #-16
+    and x3, x1, x2
+    add x0, x0, #8
+.Lhps_loop:
+    ldaxr x4, [x0]
+    and x5, x4, #15
+    orr x5, x5, x3
+    stlxr w6, x5, [x0]
+    cbnz w6, .Lhps_loop
+    ret
 
 /* Internal unlocked allocator core; caller holds lang_rt_heap_lock.
  * Boundary-tagged blocks (capacity at -16; prev_total|HEAP_FLAG_FREE at -8;
@@ -1456,12 +1590,9 @@ ENDF lang_rt_alloc
     str x26, [x0]
     add x1, x19, #16
     str x1, [x0, #8]
-    add x4, x28, x26        /* following header */
-    ldr x5, [x4, #8]
-    and x5, x5, #15
-    add x6, x26, #16
-    orr x5, x5, x6
-    str x5, [x4, #8]
+    add x0, x28, x26        /* following header */
+    add x1, x26, #16
+    bl .Lhdr_prev_set
     mov x0, x28
     bl .Lfree_insert_core
     mov x0, x27
@@ -1505,12 +1636,9 @@ ENDF lang_rt_alloc
     str x26, [x0]
     add x1, x19, #16
     str x1, [x0, #8]
-    add x4, x28, x26
-    ldr x5, [x4, #8]
-    and x5, x5, #15
-    add x6, x26, #16
-    orr x5, x5, x6
-    str x5, [x4, #8]
+    add x0, x28, x26
+    add x1, x26, #16
+    bl .Lhdr_prev_set
     mov x0, x28
     bl .Lfree_insert_core
     mov x0, x27
@@ -1596,21 +1724,14 @@ ENDF lang_rt_alloc
     mov x0, #0
 .Lalloc_ret:
     cbz x0, .Lalloc_ret_done
+    mov x27, x0
     ldur x1, [x0, #-16]
-    LOAD_ADDR x2, lang_rt_heap_live_bytes
-    ldr x3, [x2]
-    add x3, x3, x1
-    str x3, [x2]
-    LOAD_ADDR x2, lang_rt_heap_peak_live_bytes
-    ldr x1, [x2]
-    cmp x3, x1
-    b.ls .Lalloc_ret_cnt
-    str x3, [x2]
-.Lalloc_ret_cnt:
-    LOAD_ADDR x2, lang_rt_heap_alloc_count
-    ldr x1, [x2]
-    add x1, x1, #1
-    str x1, [x2]
+    LOAD_ADDR x0, lang_rt_heap_live_bytes
+    bl .Latomic64_add
+    bl .Lpeak_update
+    LOAD_ADDR x0, lang_rt_heap_alloc_count
+    bl .Latomic64_inc
+    mov x0, x27
 .Lalloc_ret_done:
     ldp x27, x28, [sp], #16
     ldp x25, x26, [sp], #16
@@ -1627,6 +1748,52 @@ DEFUN lang_rt_free
     mov x29, sp
     stp x19, x20, [sp, #-16]!
     mov x19, x0
+    ldur x1, [x19, #-16]
+    cmp x1, #HEAP_CACHE_MAX
+    b.hi .Lfree_global
+    bl .Lalloc_cache_tcb
+    cbz x0, .Lfree_global
+    mov x20, x0             /* TCB */
+    ldur x1, [x19, #-16]
+    lsr x2, x1, #4
+    sub x2, x2, #1          /* class index */
+    add x3, x20, #TCB_ALLOC_NEXT
+    ldrb w4, [x3, x2]
+    cmp w4, #HEAP_CACHE_MAX_PER
+    b.hs .Lfree_global
+    sub x3, x19, #8
+.Lfree_claim_cached:
+    ldaxr x4, [x3]
+    and x5, x4, #(HEAP_FLAG_FREE|HEAP_FLAG_CACHED)
+    cbnz x5, .Lfree_double_cached
+    add x5, x4, #HEAP_FLAG_CACHED
+    stlxr w6, x5, [x3]
+    cbnz w6, .Lfree_claim_cached
+    add x3, x20, #TCB_ALLOC_HEAD
+    ldr x4, [x3, x2, lsl #3]
+    str x4, [x19]
+    str xzr, [x19, #8]
+    str x19, [x3, x2, lsl #3]
+    add x3, x20, #TCB_ALLOC_NEXT
+    ldrb w4, [x3, x2]
+    add w4, w4, #1
+    strb w4, [x3, x2]
+    ldur x1, [x19, #-16]
+    LOAD_ADDR x0, lang_rt_heap_live_bytes
+    bl .Latomic64_sub
+    LOAD_ADDR x0, lang_rt_heap_free_count
+    bl .Latomic64_inc
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lfree_double_cached:
+    clrex
+    LOAD_ADDR x0, lang_rt_heap_double_free_count
+    bl .Latomic64_inc
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Lfree_global:
     LOAD_ADDR x0, lang_rt_heap_lock
     bl .Lspin_lock
     mov x0, x19
@@ -1638,6 +1805,63 @@ DEFUN lang_rt_free
 .Lfree_pub_ret:
     ret
 ENDF lang_rt_free
+
+/* Flush one magazine-cached block (already accounted free) into the global
+ * coalescing free lists.  Caller holds lang_rt_heap_lock; x0 = payload. */
+.Lfree_flush_core:
+    cbz x0, .Lfree_ret
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    stp x25, x26, [sp, #-16]!
+    mov x19, x0
+    ldur x20, [x19, #-16]
+    ldur x21, [x19, #-8]
+    mov x2, #-4
+    and x21, x21, x2       /* clear FREE|CACHED flags */
+    b .Lfc_no_trim
+
+/* Flush all per-thread magazines of the current OS thread TCB into the
+ * global heap.  Runs on thread exit before the TCB is freed. */
+.Lalloc_cache_flush_cur:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    bl .Lensure_tls
+    mrs x19, tpidr_el0
+    cbz x19, .Lacf_done
+    LOAD_ADDR x0, lang_rt_heap_lock
+    bl .Lspin_lock
+    mov x20, #0
+.Lacf_class:
+    add x21, x19, #TCB_ALLOC_HEAD
+    ldr x22, [x21, x20, lsl #3]
+    str xzr, [x21, x20, lsl #3]
+    add x21, x19, #TCB_ALLOC_NEXT
+    strb wzr, [x21, x20]
+.Lacf_block:
+    cbz x22, .Lacf_next
+    ldr x23, [x22]
+    mov x0, x22
+    bl .Lfree_flush_core
+    mov x22, x23
+    b .Lacf_block
+.Lacf_next:
+    add x20, x20, #1
+    cmp x20, #HEAP_CACHE_CLASSES
+    b.lo .Lacf_class
+    LOAD_ADDR x0, lang_rt_heap_lock
+    bl .Lspin_unlock
+.Lacf_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
 
 /* int64_t lang_rt_heap_stats(LangRtHeapStats *out, uint64_t size) */
 DEFUN lang_rt_heap_stats
@@ -1736,7 +1960,7 @@ DEFUN lang_rt_str_free
     b .Lsf_walk
 .Lsf_found:
     ldur x1, [x22, #8]
-    tst x1, #HEAP_FLAG_FREE
+    tst x1, #(HEAP_FLAG_FREE|HEAP_FLAG_CACHED)
     b.ne .Lsf_not_found_unlock
     mov x0, x3
     bl .Lfree_core
@@ -1827,22 +2051,17 @@ ENDF lang_rt_str_free
     mov x19, x0             /* current payload */
     ldur x20, [x19, #-16]   /* capacity */
     ldur x21, [x19, #-8]    /* flags | prev_total */
-    tst x21, #HEAP_FLAG_FREE
+    tst x21, #(HEAP_FLAG_FREE|HEAP_FLAG_CACHED)
     b.eq .Lfc_live
-    LOAD_ADDR x1, lang_rt_heap_double_free_count
-    ldr x2, [x1]
-    add x2, x2, #1
-    str x2, [x1]
+    LOAD_ADDR x0, lang_rt_heap_double_free_count
+    bl .Latomic64_inc
     b .Lfc_pop
 .Lfc_live:
-    LOAD_ADDR x1, lang_rt_heap_live_bytes
-    ldr x2, [x1]
-    sub x2, x2, x20
-    str x2, [x1]
-    LOAD_ADDR x1, lang_rt_heap_free_count
-    ldr x2, [x1]
-    add x2, x2, #1
-    str x2, [x1]
+    LOAD_ADDR x0, lang_rt_heap_live_bytes
+    mov x1, x20
+    bl .Latomic64_sub
+    LOAD_ADDR x0, lang_rt_heap_free_count
+    bl .Latomic64_inc
     ldur x1, [x19, #-8]
     orr x1, x1, #HEAP_FLAG_FREE
     stur x1, [x19, #-8]
@@ -1873,10 +2092,8 @@ ENDF lang_rt_str_free
     b.eq .Lfc_check_next
     mov x0, x23
     bl .Lfree_unlink_core
-    LOAD_ADDR x1, lang_rt_heap_coalesce_count
-    ldr x2, [x1]
-    add x2, x2, #1
-    str x2, [x1]
+    LOAD_ADDR x0, lang_rt_heap_coalesce_count
+    bl .Latomic64_inc
     mov x19, x23
     ldur x24, [x19, #-16]
     add x20, x24, x20
@@ -1891,10 +2108,8 @@ ENDF lang_rt_str_free
     b.eq .Lfc_finish
     add x0, x23, #16
     bl .Lfree_unlink_core
-    LOAD_ADDR x1, lang_rt_heap_coalesce_count
-    ldr x2, [x1]
-    add x2, x2, #1
-    str x2, [x1]
+    LOAD_ADDR x0, lang_rt_heap_coalesce_count
+    bl .Latomic64_inc
     add x20, x20, x24
     add x20, x20, #16
     b .Lfc_check_next
@@ -1902,12 +2117,9 @@ ENDF lang_rt_str_free
     and x21, x21, #HEAP_PREV_MASK
     str x20, [x19, #-16]
     str x21, [x19, #-8]
-    add x23, x19, x20       /* following header */
-    ldr x24, [x23, #8]
-    and x24, x24, #15
-    add x25, x20, #16
-    orr x24, x24, x25
-    str x24, [x23, #8]
+    add x0, x19, x20        /* following header */
+    add x1, x20, #16
+    bl .Lhdr_prev_set
     mov x0, x19
     bl .Lfree_insert_core
 .Lfc_pop:
@@ -1948,10 +2160,8 @@ ENDF lang_rt_realloc
     mov x20, x1             /* requested size */
     cbz x19, .Lrealloc_alloc
     cbz x20, .Lrealloc_free
-    LOAD_ADDR x1, lang_rt_heap_realloc_count
-    ldr x2, [x1]
-    add x2, x2, #1
-    str x2, [x1]
+    LOAD_ADDR x0, lang_rt_heap_realloc_count
+    bl .Latomic64_inc
     ldur x21, [x19, #-16]   /* old capacity */
     cmp x21, x20
     b.hs .Lrealloc_same
@@ -3587,6 +3797,7 @@ ENDF lang_rt_mutex_lock_timeout
     cbz w26, .Lml_do_wait
     mov x0, x19
     mov w1, #WFG_MUTEX
+    mov x2, #0
     bl .Lwfg_add
     cbnz w0, .Lml_selfdead
 .Lml_do_wait:
@@ -3650,33 +3861,46 @@ ENDF lang_rt_mutex_lock_timeout
  *
  * Nodes are thread/task TCBs (.Lcancel_tcb identity).  A TCB blocked without
  * a timeout has at most one outgoing edge: TCB_JOIN_TARGET (join) or
- * TCB_WAIT_OBJ/TCB_WAIT_KIND (mutex, rwlock, once).  Both are written only
- * under lang_rt_join_graph_lock, and a waiter removes its edge under that
- * lock before it returns, so no TCB seen blocked during a walk can release
- * a lock until the walk ends.  Condvar and channel waits have no owner that
- * must wake them and publish no edge.
+ * TCB_WAIT_OBJ/TCB_WAIT_KIND/TCB_WAIT_AUX (mutex, rwlock, once, condvar,
+ * channel).  Both are written only under lang_rt_join_graph_lock, and a
+ * waiter removes its edge under that lock before it returns, so no TCB seen
+ * blocked during a walk can release a lock until the walk ends.  Untimed
+ * condvar waits follow the associated mutex owner; untimed blocking channel
+ * send/recv follow the opposite-side parked waiter when one is registered.
+ * A lock-type wait closing a chain through a channel waiter is reported as
+ * a speculative cycle (-EDEADLK): the channel operation cannot complete
+ * until its peer runs, which is blocked behind the lock waiter.  Finite
+ * timeouts publish no edge.
  *
  * Lifetime: a waiter's operation reference keeps its object alive while the
  * edge is published.  Owner TCBs are kept alive by .Lwfg_thread_exit, which
  * removes every owner record of an exiting TCB and then passes through the
  * graph lock before the TCB can be freed or reused. */
 
-/* x0 = object, w1 = kind.  Returns x0 = TCB the waiter depends on, or 0.
- * Clobbers x0/x2.  A blocked reader follows only an active writer: a
+/* Resolve the holder a blocked waiter depends on.  x0 = wait object,
+ * w1 = WFG_* kind, x2 = per-edge auxiliary pointer (TCB_WAIT_AUX; for a
+ * condvar this is the associated mutex object).  Returns x0 = TCB or 0.
+ * Clobbers x0/x2/x3.  A blocked reader follows only an active writer: a
  * merely pending writer may still time out. */
-.Lwfg_holder:
+.Lwfg_holder_aux:
     cmp w1, #WFG_MUTEX
     b.eq .Lwh_mutex
     cmp w1, #WFG_ONCE
     b.eq .Lwh_once
-    ldr x2, [x0, #RW_OWNER]
-    cbnz x2, .Lwh_ret_x2
+    cmp w1, #WFG_COND
+    b.eq .Lwh_cond
+    cmp w1, #WFG_CHAN_SEND
+    b.eq .Lwh_chans
+    cmp w1, #WFG_CHAN_RECV
+    b.eq .Lwh_chanr
+    ldr x3, [x0, #RW_OWNER]
+    cbnz x3, .Lwh_ret_x3
     cmp w1, #WFG_RW_WRITE
     b.ne .Lwh_none
     ldr x0, [x0, #RW_READER]
     ret
-.Lwh_ret_x2:
-    mov x0, x2
+.Lwh_ret_x3:
+    mov x0, x3
     ret
 .Lwh_mutex:
     ldr x0, [x0, #MUTEX_OWNER_TCB]
@@ -3684,13 +3908,27 @@ ENDF lang_rt_mutex_lock_timeout
 .Lwh_once:
     ldr x0, [x0, #ONCE_RUNNER]
     ret
+.Lwh_cond:
+    cbz x2, .Lwh_none
+    ldr x0, [x2, #MUTEX_OWNER_TCB]
+    ret
+.Lwh_chans:
+    ldr x0, [x0, #CHAN_RECV_WAIT_TCB]
+    ret
+.Lwh_chanr:
+    ldr x0, [x0, #CHAN_SEND_WAIT_TCB]
+    ret
 .Lwh_none:
     mov x0, #0
     ret
 
-/* Graph lock held.  x0 = first TCB (or 0), x1 = waiting TCB.  Returns
+/* Graph lock held.  x0 = first TCB (or 0), x1 = waiting TCB, w2 =
+ * speculative-channel flag (set for lock-wait edge additions).  Returns
  * w0 = 1 if the chain from x0 reaches x1, else 0.  A cancelled TCB is
- * about to leave its wait, so it breaks the chain. */
+ * about to leave its wait, so it breaks the chain.  When a lock waiter's
+ * holder chain reaches a thread parked on an untimed channel wait (which
+ * has no owner that must wake it), close the cycle: the waiter is blocked
+ * behind a thread that cannot proceed until a channel operation completes. */
 .Lwfg_walk:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
@@ -3699,6 +3937,7 @@ ENDF lang_rt_mutex_lock_timeout
     mov x19, x0
     mov x20, x1
     mov w21, #WFG_MAX_HOPS
+    mov w22, w2
 .Lww_loop:
     cbz x19, .Lww_none
     /* A cancelled waiter is about to leave its wait; break the chain before
@@ -3714,7 +3953,16 @@ ENDF lang_rt_mutex_lock_timeout
     ldr w1, [x19, #TCB_WAIT_KIND]
     ldr x0, [x19, #TCB_WAIT_OBJ]
     cbz x0, .Lww_none
-    bl .Lwfg_holder
+    ldr x2, [x19, #TCB_WAIT_AUX]
+    cmp w1, #WFG_CHAN_SEND
+    b.eq .Lww_chan_node
+    cmp w1, #WFG_CHAN_RECV
+    b.eq .Lww_chan_node
+    b .Lww_resolve
+.Lww_chan_node:
+    cbnz w22, .Lww_cycle
+.Lww_resolve:
+    bl .Lwfg_holder_aux
 .Lww_follow:
     mov x19, x0
     b .Lww_loop
@@ -3729,7 +3977,8 @@ ENDF lang_rt_mutex_lock_timeout
     ldp x29, x30, [sp], #16
     ret
 
-/* x0 = object the caller is about to wait on without a timeout, w1 = kind.
+/* x0 = object the caller is about to wait on without a timeout, w1 = kind,
+ * x2 = auxiliary holder pointer (associated mutex object for condvar).
  * Returns w0 = 1 if the wait would close a cycle, else 0 with the edge
  * published.  Callers must run .Lwfg_clear before dropping their object
  * reference. */
@@ -3738,31 +3987,62 @@ ENDF lang_rt_mutex_lock_timeout
     mov x29, sp
     stp x19, x20, [sp, #-16]!
     stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
     mov x19, x0
     mov w20, w1
+    mov x23, x2
     bl .Lcancel_tcb
     mov x21, x0             /* waiting TCB */
     LOAD_ADDR x0, lang_rt_join_graph_lock
     bl .Lspin_lock
     mov x0, x19
     mov w1, w20
-    bl .Lwfg_holder
+    mov x2, x23
+    bl .Lwfg_holder_aux
     mov x1, x21
+    mov w2, #0
+    cmp w20, #WFG_MUTEX
+    b.eq .Lwa_spec
+    cmp w20, #WFG_ONCE
+    b.eq .Lwa_spec
+    cmp w20, #WFG_RW_READ
+    b.eq .Lwa_spec
+    cmp w20, #WFG_RW_WRITE
+    b.ne .Lwa_walk
+.Lwa_spec:
+    mov w2, #1
+.Lwa_walk:
     bl .Lwfg_walk
     mov w22, w0
     cbnz w22, .Lwa_unlock
     str w20, [x21, #TCB_WAIT_KIND]
     str x19, [x21, #TCB_WAIT_OBJ]
+    str x23, [x21, #TCB_WAIT_AUX]
+    cmp w20, #WFG_COND
+    b.ne .Lwa_chk_cs
+    str x21, [x19, #COND_WAITER_TCB]
+    b .Lwa_unlock
+.Lwa_chk_cs:
+    cmp w20, #WFG_CHAN_SEND
+    b.ne .Lwa_chk_cr
+    str x21, [x19, #CHAN_SEND_WAIT_TCB]
+    b .Lwa_unlock
+.Lwa_chk_cr:
+    cmp w20, #WFG_CHAN_RECV
+    b.ne .Lwa_unlock
+    str x21, [x19, #CHAN_RECV_WAIT_TCB]
 .Lwa_unlock:
     LOAD_ADDR x0, lang_rt_join_graph_lock
     bl .Lspin_unlock
     mov w0, w22
+    ldp x23, x24, [sp], #16
     ldp x21, x22, [sp], #16
     ldp x19, x20, [sp], #16
     ldp x29, x30, [sp], #16
     ret
 
-/* Remove the current TCB's object edge, if any. */
+/* Remove the current TCB's object edge, if any, and clear any published
+ * waiter pointer for condvar/channel objects. */
 .Lwfg_clear:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
@@ -3773,7 +4053,34 @@ ENDF lang_rt_mutex_lock_timeout
     mov x4, x0
     LOAD_ADDR x0, lang_rt_join_graph_lock
     bl .Lspin_lock
+    ldr w5, [x4, #TCB_WAIT_KIND]
+    ldr x6, [x4, #TCB_WAIT_OBJ]
+    cmp w5, #WFG_COND
+    b.ne .Lwc_chk_cs
+    ldr x7, [x6, #COND_WAITER_TCB]
+    cmp x7, x4
+    b.ne .Lwc_zero
+    str xzr, [x6, #COND_WAITER_TCB]
+    b .Lwc_zero
+.Lwc_chk_cs:
+    cmp w5, #WFG_CHAN_SEND
+    b.ne .Lwc_chk_cr
+    ldr x7, [x6, #CHAN_SEND_WAIT_TCB]
+    cmp x7, x4
+    b.ne .Lwc_zero
+    str xzr, [x6, #CHAN_SEND_WAIT_TCB]
+    b .Lwc_zero
+.Lwc_chk_cr:
+    cmp w5, #WFG_CHAN_RECV
+    b.ne .Lwc_zero
+    ldr x7, [x6, #CHAN_RECV_WAIT_TCB]
+    cmp x7, x4
+    b.ne .Lwc_zero
+    str xzr, [x6, #CHAN_RECV_WAIT_TCB]
+.Lwc_zero:
     str xzr, [x4, #TCB_WAIT_OBJ]
+    str xzr, [x4, #TCB_WAIT_AUX]
+    str wzr, [x4, #TCB_WAIT_KIND]
     LOAD_ADDR x0, lang_rt_join_graph_lock
     bl .Lspin_unlock
 .Lwc_graph_ret:
@@ -4074,6 +4381,8 @@ ENDF lang_rt_chan_create_typed
     str x20, [x21, #CHAN_ELEM_SIZE]
     str wzr, [x21, #CHAN_WAITERS]
     str wzr, [x21, #CHAN_RECV_WAITERS]
+    str xzr, [x21, #CHAN_SEND_WAIT_TCB]
+    str xzr, [x21, #CHAN_RECV_WAIT_TCB]
     mov x22, x19
     cbnz x22, .Lcc_ring_cap_ok
     mov x22, #1
@@ -4282,6 +4591,15 @@ ENDF lang_rt_chan_try_send
     b.hi .Lcs_rv_done
     ldr w0, [x19, #CHAN_STATE]
     cbnz w0, .Lcs_rv_retract_epipe
+    ldr x1, =0x7fffffffffffffff
+    cmp x23, x1
+    b.ne .Lcs_rv_noedge
+    mov x0, x19
+    mov w1, #WFG_CHAN_SEND
+    mov x2, #0
+    bl .Lwfg_add
+    cbnz w0, .Lcs_rv_deadlk
+.Lcs_rv_noedge:
     ldr w27, [x19, #CHAN_EPOCH]
     add x0, x19, #CHAN_WAITERS
     bl .Latomic_inc32
@@ -4291,10 +4609,14 @@ ENDF lang_rt_chan_try_send
     mov w3, #1
     bl .Lwait_deadline
     mov x27, x0
+    bl .Lwfg_clear
     add x0, x19, #CHAN_WAITERS
     bl .Latomic_dec32
     cbz x27, .Lcs_rv_loop
     mov x28, x27
+    b .Lcs_rv_retract
+.Lcs_rv_deadlk:
+    mov x28, #-ERR_EDEADLK
     b .Lcs_rv_retract
 .Lcs_rv_try:
     ldr w0, [x19, #CHAN_RECV_WAITERS]
@@ -4344,6 +4666,15 @@ ENDF lang_rt_chan_try_send
 .Lcs_full_block:
     ldr w0, [x19, #CHAN_STATE]
     cbnz w0, .Lcs_closed
+    ldr x1, =0x7fffffffffffffff
+    cmp x23, x1
+    b.ne .Lcs_full_noedge
+    mov x0, x19
+    mov w1, #WFG_CHAN_SEND
+    mov x2, #0
+    bl .Lwfg_add
+    cbnz w0, .Lcs_full_deadlk
+.Lcs_full_noedge:
     ldr w26, [x19, #CHAN_EPOCH]
     add x0, x19, #CHAN_WAITERS
     bl .Latomic_inc32
@@ -4353,10 +4684,14 @@ ENDF lang_rt_chan_try_send
     mov w3, #1
     bl .Lwait_deadline
     mov x26, x0
+    bl .Lwfg_clear
     add x0, x19, #CHAN_WAITERS
     bl .Latomic_dec32
     cbnz x26, .Lcs_wait_fail
     b .Lcs_loop
+.Lcs_full_deadlk:
+    mov x24, #-ERR_EDEADLK
+    b .Lcs_free_fail
 .Lcs_wait_fail:
     mov x24, x26
     b .Lcs_free_fail
@@ -4383,6 +4718,7 @@ ENDF lang_rt_chan_try_send
 .Lcs_fault:
     mov x24, #-ERR_EFAULT
 .Lcs_release:
+    bl .Lwfg_clear
     mov x0, x19
     LOAD_ADDR x1, .Lfree_chan_obj
     bl .Lobj_release
@@ -4498,6 +4834,15 @@ ENDF lang_rt_chan_try_recv
     ldr w0, [x19, #CHAN_STATE]
     cbnz w0, .Lcr_closed_empty
     cbnz w22, .Lcr_empty_nonblock
+    ldr x1, =0x7fffffffffffffff
+    cmp x23, x1
+    b.ne .Lcr_empty_noedge
+    mov x0, x19
+    mov w1, #WFG_CHAN_RECV
+    mov x2, #0
+    bl .Lwfg_add
+    cbnz w0, .Lcr_empty_deadlk
+.Lcr_empty_noedge:
     ldr w26, [x19, #CHAN_EPOCH]
     add x0, x19, #CHAN_WAITERS
     bl .Latomic_inc32
@@ -4509,12 +4854,16 @@ ENDF lang_rt_chan_try_recv
     mov w3, #1
     bl .Lwait_deadline
     mov x26, x0
+    bl .Lwfg_clear
     add x0, x19, #CHAN_WAITERS
     bl .Latomic_dec32
     add x0, x19, #CHAN_RECV_WAITERS
     bl .Latomic_dec32
     cbz x26, .Lcr_loop
     mov x24, x26
+    b .Lcr_release
+.Lcr_empty_deadlk:
+    mov x24, #-ERR_EDEADLK
     b .Lcr_release
 .Lcr_empty_nonblock:
     mov x24, #-ERR_EAGAIN
@@ -4534,6 +4883,7 @@ ENDF lang_rt_chan_try_recv
 .Lcr_fault:
     mov x24, #-ERR_EFAULT
 .Lcr_release:
+    bl .Lwfg_clear
     mov x0, x19
     LOAD_ADDR x1, .Lfree_chan_obj
     bl .Lobj_release
@@ -4860,6 +5210,7 @@ ENDF lang_rt_rwlock_read_lock_timeout
     cbz x23, .Lrl_park
     mov x0, x19
     mov w1, #WFG_RW_READ
+    mov x2, #0
     bl .Lwfg_add
     cbnz w0, .Lrl_deadlk
 .Lrl_park:
@@ -5097,6 +5448,7 @@ ENDF lang_rt_rwlock_write_lock_timeout
     cbz x25, .Lwl_park
     mov x0, x19
     mov w1, #WFG_RW_WRITE
+    mov x2, #0
     bl .Lwfg_add
     cbz w0, .Lwl_park
     mov x21, #-ERR_EDEADLK
@@ -5347,6 +5699,7 @@ DEFUN lang_rt_cond_create
     str x1, [x19, #OBJ_REF]
     str xzr, [x19, #8]
     str xzr, [x19, #16]
+    str xzr, [x19, #COND_WAITER_TCB]
     LOAD_ADDR x0, lang_rt_cond_handles
     mov x1, x19
     bl .Lhandle_insert
@@ -5466,7 +5819,11 @@ DEFUN lang_rt_cond_wait_timeout
     b .Lcond_wait_core
 ENDF lang_rt_cond_wait_timeout
 
-/* Common condvar wait: x0=cond, x1=mutex, x2=timeout_ns. */
+/* Common condvar wait: x0=cond, x1=mutex, x2=timeout_ns.  Untimed waits
+ * publish a WFG_COND edge to the condvar with the associated mutex object as
+ * auxiliary holder; finite timeouts keep their -ETIMEDOUT contract and do
+ * not join the graph.  A detected wait cycle returns -EDEADLK without
+ * blocking (the mutex cannot be re-acquired without completing the cycle). */
 .Lcond_wait_core:
     stp x29, x30, [sp, #-16]!
     mov x29, sp
@@ -5475,6 +5832,7 @@ ENDF lang_rt_cond_wait_timeout
     stp x23, x24, [sp, #-16]!
     mov x20, x1
     mov x21, x2
+    mov x24, #0             /* associated mutex object ref */
     LOAD_ADDR x1, lang_rt_cond_handles
     bl .Lhandle_acquire
     cbz x0, .Lcw_invalid
@@ -5483,6 +5841,13 @@ ENDF lang_rt_cond_wait_timeout
     bl .Ltimeout_deadline
     tbnz x0, #63, .Lcw_badtime
     mov x21, x0
+    /* Keep a reference on the associated mutex object for the auxiliary
+     * wait-graph holder; the handle keeps its own table reference. */
+    mov x0, x20
+    LOAD_ADDR x1, lang_rt_mutex_handles
+    bl .Lhandle_acquire
+    cbz x0, .Lcw_badmutex
+    mov x24, x0
     add x0, x19, #COND_LOCK
     bl .Lspin_lock
     ldr w0, [x19, #COND_STATE]
@@ -5499,11 +5864,23 @@ ENDF lang_rt_cond_wait_timeout
     cbnz x0, .Lcw_unlock_mutex_failed
     mov x23, #0
 .Lcw_wait_loop:
+    ldr x1, =0x7fffffffffffffff
+    cmp x21, x1
+    b.ne .Lcw_do_wait
+    mov x0, x19
+    mov w1, #WFG_COND
+    mov x2, x24
+    bl .Lwfg_add
+    cbnz w0, .Lcw_deadlk
+.Lcw_do_wait:
     add x0, x19, #COND_SEQ
     mov w1, w22
     mov x2, x21
     mov w3, #1
     bl .Lwait_deadline
+    mov x23, x0
+    bl .Lwfg_clear          /* edge ends as soon as the wait returns */
+    mov x0, x23
     tbnz x0, #63, .Lcw_wait_error
     add x0, x19, #COND_LOCK
     bl .Lspin_lock
@@ -5516,6 +5893,18 @@ ENDF lang_rt_cond_wait_timeout
     add x0, x19, #COND_LOCK
     bl .Lspin_unlock
     b .Lcw_wait_loop
+.Lcw_deadlk:
+    /* Cycle detected: unregister and return -EDEADLK without attempting a
+     * blocking mutex re-acquire (that would close the same cycle). */
+    mov x23, #-ERR_EDEADLK
+    add x0, x19, #COND_LOCK
+    bl .Lspin_lock
+    ldr w0, [x19, #COND_WAITERS]
+    sub w0, w0, #1
+    str w0, [x19, #COND_WAITERS]
+    add x0, x19, #COND_LOCK
+    bl .Lspin_unlock
+    b .Lcw_release
 .Lcw_notified:
     ldr w0, [x19, #COND_WAITERS]
     sub w0, w0, #1
@@ -5569,10 +5958,19 @@ ENDF lang_rt_cond_wait_timeout
     b .Lcw_release
 .Lcw_badtime:
     mov x23, x0
+    b .Lcw_release
+.Lcw_badmutex:
+    mov x23, #-ERR_EINVAL
 .Lcw_release:
+    bl .Lwfg_clear
     mov x0, x19
     LOAD_ADDR x1, .Lfree_cond_obj
     bl .Lobj_release
+    cbz x24, .Lcw_release_done
+    mov x0, x24
+    LOAD_ADDR x1, .Lfree_mutex_obj
+    bl .Lobj_release
+.Lcw_release_done:
     mov x0, x23
     b .Lcw_done
 .Lcw_invalid:
@@ -5735,6 +6133,7 @@ DEFUN lang_rt_once_call
 .Loc_wait:
     mov x0, x19
     mov w1, #WFG_ONCE
+    mov x2, #0
     bl .Lwfg_add
     cbnz w0, .Loc_deadlk
     add x0, x19, #ONCE_STATE
@@ -6001,6 +6400,7 @@ ENDF lang_rt_thread_spawn
     ldr x20, [x19, #TCB_ENTRY]
     ldr x0, [x19, #TCB_ARG]
     blr x20
+    bl .Lalloc_cache_flush_cur
     mov x0, x19
     bl .Lwfg_thread_exit
     ldr w0, [x19, #TCB_CANCEL]
@@ -6033,6 +6433,7 @@ ENDF lang_rt_thread_spawn
     bl .Lspin_lock
     mov x0, x10
     mov x1, x9
+    mov w2, #0
     bl .Lwfg_walk            /* preserves x9/x10 */
     mov w11, w0
     cbnz w11, .Ljea_unlock
@@ -6624,6 +7025,7 @@ ENDF lang_rt_task_cancelled
     str w0, [x19, #TCB_TID]
     mov x0, x19
     bl .Lworker_loop
+    bl .Lalloc_cache_flush_cur
     add x0, x19, #TCB_STATE
     mov w1, #1
     bl .Lxchg32
@@ -6921,6 +7323,7 @@ ENDF lang_rt_task_cancelled
     str xzr, [x19, #TCB_WAIT_ADDR]
     str xzr, [x19, #TCB_JOIN_TARGET]
     str xzr, [x19, #TCB_WAIT_OBJ]
+    str xzr, [x19, #TCB_WAIT_AUX]
     str wzr, [x19, #TCB_WAIT_KIND]
     str wzr, [x19, #TCB_HELD]
     add x23, x20, #THREAD_STACK_TOTAL
@@ -6977,6 +7380,7 @@ ENDF lang_rt_task_cancelled
     str w0, [x19, #TCB_TID]
     mov x0, x19
     bl .Ltimer_loop
+    bl .Lalloc_cache_flush_cur
     add x0, x19, #TCB_STATE
     mov w1, #1
     bl .Lxchg32
@@ -7228,6 +7632,7 @@ ENDF lang_rt_task_cancelled
     str w0, [x19, #TCB_TID]
     ldr x0, [x19, #TCB_ARG]
     bl .Lworker_run_timer
+    bl .Lalloc_cache_flush_cur
     /* Nothing below may touch the stack: release it, then the TCB, then
      * exit with raw syscalls only. */
     ldr x0, [x19, #TCB_STACK_MAP]
@@ -7568,6 +7973,7 @@ ENDF lang_rt_task_spawn_delayed
     str xzr, [x22, #TCB_WAIT_ADDR]
     str xzr, [x22, #TCB_JOIN_TARGET]
     str xzr, [x22, #TCB_WAIT_OBJ]
+    str xzr, [x22, #TCB_WAIT_AUX]
     str wzr, [x22, #TCB_WAIT_KIND]
     str wzr, [x22, #TCB_HELD]
     cbz x21, .Ltsc_no_deadline

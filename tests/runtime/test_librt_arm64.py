@@ -30,6 +30,7 @@ HEADER = RUNTIME / "librt.h"
 ASM_SRC = RUNTIME / "librt_arm64.S"
 SELFTEST = ROOT / "tests" / "runtime" / "selftest_arm64.S"
 STRESS = ROOT / "tests" / "runtime" / "stress_arm64.S"
+WFGTEST = ROOT / "tests" / "runtime" / "wfg_arm64.S"
 
 ET_REL = 1
 ET_EXEC = 2
@@ -341,6 +342,8 @@ def main():
         exe = tmp / "selftest_arm64"
         stress_obj = tmp / "stress_arm64.o"
         stress_exe = tmp / "stress_arm64"
+        wfg_obj = tmp / "wfg_arm64.o"
+        wfg_exe = tmp / "wfg_arm64"
 
         # Assemble runtime + selftest.
         as_cmd = None
@@ -378,6 +381,15 @@ def main():
         res = run_cmd(stress_cmd, text=True)
         if res.returncode != 0:
             fail("AArch64 assembler rejected stress_arm64.S:\n"
+                 f"{res.stdout}{res.stderr}")
+        if os.path.basename(as_cmd[0]).startswith("clang"):
+            wfg_cmd = as_cmd[:as_cmd.index("-c") + 1] + [
+                str(WFGTEST), "-o", str(wfg_obj)]
+        else:
+            wfg_cmd = [as_cmd[0], "-o", str(wfg_obj), str(WFGTEST)]
+        res = run_cmd(wfg_cmd, text=True)
+        if res.returncode != 0:
+            fail("AArch64 assembler rejected wfg_arm64.S:\n"
                  f"{res.stdout}{res.stderr}")
 
         # Find nm/readelf for symbol and ELF header checks.
@@ -466,6 +478,24 @@ def main():
             fail("all AArch64 linker candidates failed for stress:\n" +
                  "\n".join(stress_errors))
         check_elf(stress_exe, ET_EXEC, EM_AARCH64)
+
+        wfg_linked = False
+        wfg_errors = []
+        for label, prefix in linkers:
+            if label in ("aarch64-linux-gnu-ld", "ld.lld", "env") or \
+                    (label.endswith("gcc")) or (label.endswith("clang")):
+                cmd = prefix + [str(wfg_exe), str(rt_obj), str(wfg_obj)]
+            else:
+                cmd = prefix + [str(rt_obj), str(wfg_obj), "-o", str(wfg_exe)]
+            res = run_cmd(cmd, text=True)
+            if res.returncode == 0 and wfg_exe.is_file():
+                wfg_linked = True
+                break
+            wfg_errors.append(f"{' '.join(cmd)}:\n{res.stdout}{res.stderr}")
+        if not wfg_linked:
+            fail("all AArch64 linker candidates failed for wfg:\n" +
+                 "\n".join(wfg_errors))
+        check_elf(wfg_exe, ET_EXEC, EM_AARCH64)
 
         # Optional execution under qemu user-mode.
         qemu = os.environ.get("QEMU_AARCH64") or which_tool(
@@ -568,6 +598,18 @@ def main():
         if res.stderr:
             fail(f"mode 'h': unexpected stderr={res.stderr!r}")
 
+        # Allocator magazines: cap/overflow, double-free, str_free rejection,
+        # deterministic stats, and thread-exit flush.
+        res = run_mode("m", timeout=90)
+        if res.returncode != 0:
+            fail(f"mode 'm': exit {res.returncode}\n"
+                 f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+        if res.stdout != b"magazines-ok\n":
+            fail(f"mode 'm': stdout={res.stdout!r}")
+        if res.stderr:
+            fail(f"mode 'm': unexpected stderr={res.stderr!r}")
+
+
         # ABI v6 heap reclamation / multithread / scheduler stress modes.
         stress_cases = [
             ("a", b"gc-ok\n"),
@@ -586,7 +628,27 @@ def main():
             if res.stderr:
                 fail(f"stress mode {mode!r}: unexpected stderr={res.stderr!r}")
 
-        total_modes = 2 + len(trap_cases) + 3 + len(stress_cases)
+        # Wait-for graph condvar/channel/mutex cycles and timed non-join.
+        wfg_cases = [
+            ("c", b"wfg-cond-ok\n"),
+            ("h", b"wfg-send-ok\n"),
+            ("r", b"wfg-recv-ok\n"),
+            ("t", b"wfg-timed-ok\n"),
+        ]
+        for mode, want_out in wfg_cases:
+            res = subprocess.run(qemu_cmd + [str(wfg_exe), mode],
+                                 capture_output=True, timeout=90)
+            if res.returncode != 0:
+                fail(f"wfg mode {mode!r}: exit {res.returncode}\n"
+                     f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+            if res.stdout != want_out:
+                fail(f"wfg mode {mode!r}: stdout={res.stdout!r}, "
+                     f"want {want_out!r}")
+            if res.stderr:
+                fail(f"wfg mode {mode!r}: unexpected stderr={res.stderr!r}")
+
+        total_modes = (2 + len(trap_cases) + 4 + len(stress_cases) +
+                       len(wfg_cases))
         print(f"test_librt_arm64: OK — {total_modes} modes, ABI "
               f"v{hdr_version}, {len(exported)} exported symbols "
               f"(assembler={os.path.basename(as_cmd[0])}, "

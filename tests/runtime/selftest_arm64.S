@@ -12,6 +12,8 @@
 #       tasks/scheduler, delayed tasks, timers, shutdown (concurrency-ok)
 #   h : runtime hardening: large-free trimming, rwlock poison/turnstile,
 #       wait graph (rwlock/mutex/once/join+cancel), owner tracking (harden-ok)
+#   m : allocator magazines: cap/overflow, double-free safety, str_free
+#       rejection, stats, thread-exit flush (magazines-ok)
 
 .equ SYS_EXIT_GROUP, 94
 
@@ -37,6 +39,7 @@
 .Ls_conc_ok:    .ascii "concurrency-ok\n"
 .Ls_bounded_ok: .ascii "bounded-ok\n"
 .Ls_harden_ok:  .ascii "harden-ok\n"
+.Ls_mag_ok:     .ascii "magazines-ok\n"
 .Ls_fail:       .ascii "FAIL "
 .Ls_got:        .ascii " got="
 .Ls_want:       .ascii " want="
@@ -135,6 +138,9 @@
 .Lh_cj_t_started:  .zero 8
 .Lh_cj_a_join_res: .zero 8
 .Lh_cj_t_join_res: .zero 8
+# Allocator-magazine mode globals.
+.Lm_ptrs:          .zero 20 * 8
+.Lm_flush_ptr:     .zero 8
 
 .section .text
 
@@ -166,6 +172,8 @@ _start:
     b.eq .Lmode_bounded
     cmp w0, #104            /* 'h' hardening */
     b.eq .Lmode_hardening
+    cmp w0, #109            /* 'm' allocator magazines */
+    b.eq .Lmode_magazines
     cmp w0, #119            /* 'w' raw frame-pointer walk */
     b.eq .Lmode_fp_backtrace
     b .Lmode_basic
@@ -2097,6 +2105,202 @@ fp_bt_outer:
     mov x1, #10
     bl lang_rt_print_str
     mov x0, #0
+    bl lang_rt_exit
+
+/* ---- Allocator magazine mode ----------------------------------------- */
+
+/* Spawned thread used to verify magazine flush on thread exit. */
+.Lm_flush_worker:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x0, #512
+    bl lang_rt_alloc
+    LOAD_ADDR x1, .Lm_flush_ptr
+    str x0, [x1]
+    cbz x0, .Lmfw_done
+    bl lang_rt_free
+.Lmfw_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+.Lmode_magazines:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+
+    /* Fresh process: 20 exact 64-byte blocks from the global heap. */
+    LOAD_ADDR x22, .Lm_ptrs
+    mov x19, #0
+.Lmag_alloc:
+    cmp x19, #20
+    b.hs .Lmag_alloc_done
+    mov x0, #64
+    bl lang_rt_alloc
+    cbz x0, .Lbasic_fail
+    str x0, [x22, x19, lsl #3]
+    mov w1, w19
+    strb w1, [x0]
+    add x19, x19, #1
+    b .Lmag_alloc
+.Lmag_alloc_done:
+    LOAD_ADDR x0, .Lstats
+    mov x1, #80
+    bl lang_rt_heap_stats
+    cmp x0, #0
+    cset x0, eq
+    mov x1, #1
+    ASSERT_EQ 601
+    LOAD_ADDR x23, .Lstats
+    ldr x0, [x23, #8]        /* live_bytes */
+    mov x1, #1280
+    ASSERT_EQ 602
+    ldr x0, [x23, #16]       /* peak_live_bytes */
+    mov x1, #1280
+    ASSERT_EQ 603
+    ldr x0, [x23, #24]       /* alloc_count */
+    mov x1, #20
+    ASSERT_EQ 604
+    ldr x0, [x23, #32]       /* free_count */
+    mov x1, #0
+    ASSERT_EQ 605
+
+    /* Free all: 16 stay in the magazine, 4 overflow to the global lists
+     * and coalesce with each other (3 merge operations). */
+    mov x19, #0
+.Lmag_free:
+    cmp x19, #20
+    b.hs .Lmag_free_done
+    ldr x0, [x22, x19, lsl #3]
+    bl lang_rt_free
+    add x19, x19, #1
+    b .Lmag_free
+.Lmag_free_done:
+    LOAD_ADDR x0, .Lstats
+    mov x1, #80
+    bl lang_rt_heap_stats
+    cmp x0, #0
+    cset x0, eq
+    mov x1, #1
+    ASSERT_EQ 606
+    ldr x0, [x23, #8]        /* live_bytes: cached blocks accounted free */
+    mov x1, #0
+    ASSERT_EQ 607
+    ldr x0, [x23, #32]       /* free_count */
+    mov x1, #20
+    ASSERT_EQ 608
+    ldr x0, [x23, #48]       /* coalesce_count: overflow blocks merged */
+    mov x1, #3
+    ASSERT_EQ 609
+    ldr x0, [x23, #56]       /* double_free_count */
+    mov x1, #0
+    ASSERT_EQ 610
+
+    /* str_free must reject a block parked in a magazine. */
+    ldr x0, [x22]            /* cached ptrs[0] */
+    bl lang_rt_str_free
+    mov x1, #-22
+    ASSERT_EQ 611
+    LOAD_ADDR x0, .Lstats
+    mov x1, #80
+    bl lang_rt_heap_stats
+    ldr x0, [x23, #56]
+    mov x1, #0
+    ASSERT_EQ 612
+
+    /* Double-free with a full magazine takes the global path; free_core
+     * must reject the cached flag. */
+    ldr x0, [x22]
+    bl lang_rt_free
+
+    /* Pop the LIFO magazine head: allocation returns ptrs[15] and updates
+     * the shared stats through the fast path. */
+    mov x0, #64
+    bl lang_rt_alloc
+    ldr x1, [x22, #(15 * 8)]
+    ASSERT_EQ 613
+    mov x20, x0
+    LOAD_ADDR x0, .Lstats
+    mov x1, #80
+    bl lang_rt_heap_stats
+    ldr x0, [x23, #8]
+    mov x1, #64
+    ASSERT_EQ 614
+    ldr x0, [x23, #24]
+    mov x1, #21
+    ASSERT_EQ 615
+    ldr x0, [x23, #56]
+    mov x1, #1
+    ASSERT_EQ 616
+
+    /* Double-free of a still-cached block with magazine room is caught by
+     * the fast-path claim check and counted too. */
+    ldr x0, [x22]
+    bl lang_rt_free
+    LOAD_ADDR x0, .Lstats
+    mov x1, #80
+    bl lang_rt_heap_stats
+    ldr x0, [x23, #56]
+    mov x1, #2
+    ASSERT_EQ 617
+    ldr x0, [x23, #8]
+    mov x1, #64
+    ASSERT_EQ 618
+
+    /* Thread-exit flush: the helper allocates and frees a 512-byte block
+     * into its own magazine.  On thread exit the magazine is flushed into
+     * the global lists, where the block coalesces with the free tail of the
+     * 64-byte run (coalesce_count 3 -> 4, free_count 20 -> 21). */
+    LOAD_ADDR x0, .Lm_flush_ptr
+    str xzr, [x0]
+    LOAD_ADDR x0, .Lm_flush_worker
+    mov x1, #0
+    bl lang_rt_thread_spawn
+    mov x19, x0
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 619
+    mov x0, x19
+    bl lang_rt_thread_join
+    mov x1, #0
+    ASSERT_EQ 620
+    LOAD_ADDR x0, .Lm_flush_ptr
+    ldr x0, [x0]
+    cmp x0, #0
+    cset x0, ne
+    mov x1, #1
+    ASSERT_EQ 621
+    LOAD_ADDR x0, .Lstats
+    mov x1, #80
+    bl lang_rt_heap_stats
+    ldr x0, [x23, #48]
+    mov x1, #4
+    ASSERT_EQ 622
+    ldr x0, [x23, #32]
+    mov x1, #21
+    ASSERT_EQ 623
+    ldr x0, [x23, #8]
+    mov x1, #64
+    ASSERT_EQ 624
+    mov x0, #512
+    bl lang_rt_alloc
+    cbz x0, .Lbasic_fail
+    mov x20, x0
+    mov x0, x20
+    bl lang_rt_free
+
+    LOAD_ADDR x0, .Ls_mag_ok
+    mov x1, #13
+    bl lang_rt_print_str
+    mov x0, #0
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
     bl lang_rt_exit
 
 /* ---- Concurrency mode ------------------------------------------------ */
