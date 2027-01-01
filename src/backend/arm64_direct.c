@@ -7,6 +7,7 @@
  * and freestanding ELF executable writer.
  */
 #include "arm64_direct.h"
+#include "ext_abi.h"
 
 #include "arm64.h"
 
@@ -3926,40 +3927,304 @@ static void emit_compare(FnGen *g, const LangIrInstr *in, size_t lhs_slot,
   emit_store_stack(g, res_slot, A64_X9);
 }
 
+
+typedef void (*ExtArmLoadArg)(void *ctx, size_t k, A64Reg r);
+
+static int arm64_ext_call_needs_marshal(const LangIrModule *mod,
+                                        const LangIrFunction *callee) {
+  if (mod == NULL || callee == NULL || !callee->is_extern) {
+    return 0;
+  }
+  if (lang_ext_abi_is_agg(mod, callee->ret_type)) {
+    return 1;
+  }
+  for (size_t k = 0u; k < callee->n_params; k++) {
+    if (lang_ext_abi_is_agg(mod, callee->param_types[k])) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void arm64_ext_st_sp(Cg *cg, A64Reg r, int64_t off, uint8_t width) {
+  if (width == 1u) {
+    if (off >= 0 && off <= 4095) {
+      TRY(cg, a64_strb_imm(cg->code, r, A64_SP, (uint32_t)off));
+    } else {
+      emit_addr_off(cg, A64_X15, A64_SP, off);
+      TRY(cg, a64_strb_imm(cg->code, r, A64_X15, 0u));
+    }
+  } else if (width == 4u) {
+    if (off >= 0 && off <= 16380 && (off & 3) == 0) {
+      TRY(cg, a64_str_w_imm(cg->code, r, A64_SP, (uint32_t)off));
+    } else {
+      emit_addr_off(cg, A64_X15, A64_SP, off);
+      TRY(cg, a64_str_w_imm(cg->code, r, A64_X15, 0u));
+    }
+  } else {
+    emit_st_off(cg, r, A64_SP, off);
+  }
+}
+
+static void arm64_ext_ld_sp(Cg *cg, A64Reg r, int64_t off, uint8_t width,
+                            int sign_ext) {
+  if (width == 1u) {
+    if (off >= 0 && off <= 4095) {
+      TRY(cg, a64_ldrb_imm(cg->code, r, A64_SP, (uint32_t)off));
+    } else {
+      emit_addr_off(cg, A64_X15, A64_SP, off);
+      TRY(cg, a64_ldrb_imm(cg->code, r, A64_X15, 0u));
+    }
+  } else if (width == 4u) {
+    if (off >= 0 && off <= 16380 && (off & 3) == 0) {
+      TRY(cg, a64_ldr_w_imm(cg->code, r, A64_SP, (uint32_t)off));
+    } else {
+      emit_addr_off(cg, A64_X15, A64_SP, off);
+      TRY(cg, a64_ldr_w_imm(cg->code, r, A64_X15, 0u));
+    }
+    if (sign_ext != 0) {
+      emit_sext32(cg, r, r);
+    }
+  } else {
+    emit_ld_off(cg, r, A64_SP, off);
+  }
+}
+
+static void arm64_ext_zero(Cg *cg, int64_t off, uint64_t bytes) {
+  e_mov_imm(cg, A64_X9, 0u);
+  uint64_t nq = (bytes + 7u) / 8u;
+  for (uint64_t i = 0u; i < nq; i++) {
+    emit_st_off(cg, A64_X9, A64_SP, off + (int64_t)(8u * i));
+  }
+}
+
+static void arm64_ext_copy_out(Cg *cg, const ExtAbiInfo *info, int64_t temp) {
+  for (uint32_t i = 0u; i < info->leaf_count; i++) {
+    const ExtAbiLeaf *lf = &info->leaves[i];
+    A64Reg cur = A64_X10;
+    for (uint8_t d = 0u; d < lf->depth; d++) {
+      emit_ld_off(cg, A64_X11, cur, lf->slot_off[d]);
+      cur = A64_X11;
+    }
+    emit_ld_off(cg, A64_X9, cur, lf->slot_off[lf->depth]);
+    arm64_ext_st_sp(cg, A64_X9, temp + (int64_t)lf->c_off, lf->width);
+  }
+}
+
+static void arm64_ext_copy_in(Cg *cg, const ExtAbiInfo *info, int64_t rtemp,
+                              int64_t nbase) {
+  for (uint32_t i = 0u; i < info->node_count; i++) {
+    const ExtAbiNode *nd = &info->nodes[i];
+    e_mov_imm(cg, A64_X0, nd->bytes);
+    emit_rt_alloc_call(cg);
+    if (nd->parent >= 0) {
+      emit_ld_off(cg, A64_X10, A64_SP,
+                  nbase + 8 * (int64_t)(uint32_t)nd->parent);
+      emit_st_off(cg, A64_X0, A64_X10, nd->parent_slot_off);
+    }
+    emit_st_off(cg, A64_X0, A64_SP, nbase + 8 * (int64_t)i);
+  }
+  for (uint32_t i = 0u; i < info->leaf_count; i++) {
+    const ExtAbiLeaf *lf = &info->leaves[i];
+    emit_ld_off(cg, A64_X10, A64_SP,
+                nbase + 8 * (int64_t)(uint32_t)lf->node);
+    arm64_ext_ld_sp(cg, A64_X9, rtemp + (int64_t)lf->c_off, lf->width,
+                    lf->sign_ext);
+    emit_st_off(cg, A64_X9, A64_X10, lf->slot_off[lf->depth]);
+  }
+  emit_ld_off(cg, A64_X0, A64_SP, nbase);
+}
+
+typedef struct ExtArmCallCtx {
+  FnGen *g;
+  size_t base;
+  size_t shift;
+} ExtArmCallCtx;
+
+static void arm64_load_frame_arg(void *ctx, size_t k, A64Reg r) {
+  ExtArmCallCtx *c = (ExtArmCallCtx *)ctx;
+  emit_ld_off(c->g->cg, r, A64_SP,
+              (int64_t)(c->shift + fn_stack_off(c->g, c->base + k)));
+}
+
+static void arm64_ext_call_core(FnGen *g, const LangIrModule *mod, size_t fi,
+                                size_t n, void *ctx, ExtArmLoadArg load) {
+  Cg *cg = g->cg;
+  const LangIrFunction *callee = &mod->funcs[fi];
+  ExtAbiInfo ret_info;
+  int ret_agg = lang_ext_abi_classify(mod, callee->ret_type, &ret_info);
+  if (ret_info.is_agg && !ret_info.supported) {
+    cg_fail(cg, "extern C aggregate return shape is not supported by the "
+                "direct AArch64 ABI marshaller (supported: integer arrays/"
+                "structs up to 16 bytes)");
+    return;
+  }
+  size_t gi = 0u, fpi = 0u, stack_slots = 0u, agg_count = 0u;
+  int spilled = 0;
+  for (size_t k = 0u; k < n; k++) {
+    uint32_t pt = callee->param_types[k];
+    ExtAbiInfo info;
+    int agg = lang_ext_abi_classify(mod, pt, &info);
+    if (info.is_agg && !info.supported) {
+      cg_fail(cg, "extern C aggregate parameter shape is not supported by "
+                  "the direct AArch64 ABI marshaller (supported: integer "
+                  "arrays/structs up to 16 bytes)");
+      return;
+    }
+    if (agg) {
+      agg_count++;
+      if (!spilled && info.kind == 1 && gi < 8u) {
+        gi++;
+      } else if (!spilled && info.kind == 2 && gi + 2u <= 8u) {
+        gi += 2u;
+      } else {
+        spilled = 1;
+        stack_slots += info.kind == 2 ? 2u : 1u;
+      }
+    } else if (pt == LIR_T_F64) {
+      if (!spilled && fpi < 8u) {
+        fpi++;
+      } else {
+        spilled = 1;
+        stack_slots++;
+      }
+    } else {
+      if (!spilled && gi < 8u) {
+        gi++;
+      } else {
+        spilled = 1;
+        stack_slots++;
+      }
+    }
+  }
+  size_t stack_bytes = 8u * stack_slots;
+  size_t tbase = stack_bytes;
+  size_t rtemp = tbase + 16u * agg_count;
+  size_t nbase = rtemp + 16u;
+  size_t scratch = (nbase + 256u + 15u) & ~(size_t)15u;
+  emit_adjust_sp(cg, scratch, 1);
+  ExtArmCallCtx *ac = (ExtArmCallCtx *)ctx;
+  ac->shift = scratch;
+
+  size_t ai = 0u;
+  for (size_t k = 0u; k < n; k++) {
+    ExtAbiInfo info;
+    if (!lang_ext_abi_classify(mod, callee->param_types[k], &info)) {
+      continue;
+    }
+    int64_t toff = (int64_t)(tbase + 16u * ai);
+    arm64_ext_zero(cg, toff, info.size);
+    load(ctx, k, A64_X10);
+    arm64_ext_copy_out(cg, &info, toff);
+    ai++;
+  }
+
+  gi = 0u;
+  fpi = 0u;
+  spilled = 0;
+  size_t stack_off = 0u;
+  ai = 0u;
+  for (size_t k = 0u; k < n; k++) {
+    uint32_t pt = callee->param_types[k];
+    ExtAbiInfo info;
+    int agg = lang_ext_abi_classify(mod, pt, &info);
+    if (agg) {
+      int64_t toff = (int64_t)(tbase + 16u * ai);
+      ai++;
+      if (!spilled && info.kind == 1 && gi < 8u) {
+        emit_ld_off(cg, k_arg_reg[gi], A64_SP, toff);
+        gi++;
+      } else if (!spilled && info.kind == 2 && gi + 2u <= 8u) {
+        emit_ld_off(cg, k_arg_reg[gi], A64_SP, toff);
+        emit_ld_off(cg, k_arg_reg[gi + 1u], A64_SP, toff + 8);
+        gi += 2u;
+      } else {
+        spilled = 1;
+        emit_ld_off(cg, A64_X9, A64_SP, toff);
+        emit_st_off(cg, A64_X9, A64_SP, (int64_t)stack_off);
+        stack_off += 8u;
+        if (info.kind == 2) {
+          emit_ld_off(cg, A64_X9, A64_SP, toff + 8);
+          emit_st_off(cg, A64_X9, A64_SP, (int64_t)stack_off);
+          stack_off += 8u;
+        }
+      }
+    } else if (pt == LIR_T_F64) {
+      if (!spilled && fpi < 8u) {
+        load(ctx, k, A64_X9);
+        e_fmov_d_from_x(cg, (A64DReg)fpi, A64_X9);
+        fpi++;
+      } else {
+        spilled = 1;
+        load(ctx, k, A64_X9);
+        emit_st_off(cg, A64_X9, A64_SP, (int64_t)stack_off);
+        stack_off += 8u;
+      }
+    } else {
+      if (!spilled && gi < 8u) {
+        load(ctx, k, k_arg_reg[gi]);
+        gi++;
+      } else {
+        spilled = 1;
+        load(ctx, k, A64_X9);
+        emit_st_off(cg, A64_X9, A64_SP, (int64_t)stack_off);
+        stack_off += 8u;
+      }
+    }
+  }
+  char name[160];
+  fn_symbol_name(mod, fi, name, sizeof(name));
+  e_bl_symbol(cg, name);
+  if (ret_agg) {
+    emit_st_off(cg, A64_X0, A64_SP, (int64_t)rtemp);
+    emit_st_off(cg, A64_X1, A64_SP, (int64_t)(rtemp + 8u));
+    arm64_ext_copy_in(cg, &ret_info, (int64_t)rtemp, (int64_t)nbase);
+  }
+  emit_adjust_sp(cg, scratch, 0);
+}
+
 static void emit_user_call(FnGen *g, const LangIrInstr *in, size_t d) {
   Cg *cg = g->cg;
   const LangIrFunction *callee = &g->mod->funcs[in->a];
   size_t n = callee->n_params;
   size_t base = d - n;
-  size_t gi = 0;
-  size_t fi = 0;
-  size_t spill = 0;
-  int spilled = 0;
-  for (size_t k = 0; k < n; k++) {
-    uint32_t pt = callee->param_types != NULL ? callee->param_types[k]
-                                               : LIR_T_I64;
-    if (!spilled && arm64_param_is_fp(pt)) {
-      if (fi < 8u) {
-        emit_load_d_stack(g, base + k, (A64DReg)fi);
-        fi++;
-        continue;
+  if (arm64_ext_call_needs_marshal(g->mod, callee)) {
+    ExtArmCallCtx ac;
+    ac.g = g;
+    ac.base = base;
+    ac.shift = 0u;
+    arm64_ext_call_core(g, g->mod, in->a, n, &ac, arm64_load_frame_arg);
+  } else {
+    size_t gi = 0;
+    size_t fi = 0;
+    size_t spill = 0;
+    int spilled = 0;
+    for (size_t k = 0; k < n; k++) {
+      uint32_t pt = callee->param_types != NULL ? callee->param_types[k]
+                                                 : LIR_T_I64;
+      if (!spilled && arm64_param_is_fp(pt)) {
+        if (fi < 8u) {
+          emit_load_d_stack(g, base + k, (A64DReg)fi);
+          fi++;
+          continue;
+        }
+        spilled = 1;
+      } else if (!spilled) {
+        if (gi < 8u) {
+          emit_load_stack(g, base + k, k_arg_reg[gi]);
+          gi++;
+          continue;
+        }
+        spilled = 1;
       }
-      spilled = 1;
-    } else if (!spilled) {
-      if (gi < 8u) {
-        emit_load_stack(g, base + k, k_arg_reg[gi]);
-        gi++;
-        continue;
-      }
-      spilled = 1;
+      emit_load_stack(g, base + k, A64_X9);
+      emit_st_off(cg, A64_X9, A64_SP, (int64_t)(8u * spill));
+      spill++;
     }
-    emit_load_stack(g, base + k, A64_X9);
-    emit_st_off(cg, A64_X9, A64_SP, (int64_t)(8u * spill));
-    spill++;
+    char name[160];
+    fn_symbol_name(g->mod, in->a, name, sizeof(name));
+    e_bl_symbol(cg, name);
   }
-  char name[160];
-  fn_symbol_name(g->mod, in->a, name, sizeof(name));
-  e_bl_symbol(cg, name);
   if (callee->ret_type != LIR_T_VOID) {
     if (callee->ret_type == LIR_T_F64) {
       e_fmov_x_from_d(cg, A64_X0, A64_D0);

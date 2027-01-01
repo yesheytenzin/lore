@@ -642,6 +642,72 @@ static int emit_pie_to(const char *path, int opt_level, int json,
   return 1;
 }
 
+/* `lang build --backend=direct|fast|arm64 lore.c extra.o...`: emit the raw
+ * backend's relocatable object to a temporary file and link it with the
+ * additional object/archive inputs through the built-in linker. */
+static int emit_raw_link_to(const char *path, const char *out_path,
+                            int opt_level, int json, int min_size,
+                            int backend, const char *const *extra,
+                            int nextra) {
+  char tmpl[] = "/tmp/lang-rawlink-XXXXXX";
+  int fd = mkstemp(tmpl);
+  if (fd < 0) {
+    fprintf(stderr, "lang: error: cannot create temporary object: %s\n",
+            strerror(errno));
+    return 1;
+  }
+  if (close(fd) != 0) {
+    int saved = errno;
+    (void)unlink(tmpl);
+    fprintf(stderr, "lang: error: cannot close temporary object: %s\n",
+            strerror(saved));
+    return 1;
+  }
+  int erc;
+  if (backend == 1) {
+    erc = lang_emit_fast_obj_file_opts_path(path, opt_level, json, min_size,
+                                            tmpl);
+  } else if (backend == 2) {
+    erc = lang_emit_arm64_obj_file_opts_path(path, opt_level, json, min_size,
+                                             tmpl);
+  } else if (backend == 3) {
+    erc = lang_emit_fast_arm64_obj_file_opts_path(path, opt_level, json,
+                                                  min_size, tmpl);
+  } else {
+    erc = lang_emit_obj_file_opts_path(path, opt_level, json, min_size,
+                                       tmpl);
+  }
+  if (erc != 0) {
+    (void)unlink(tmpl);
+    return erc;
+  }
+  const char *paths[258];
+  if (nextra > 256) {
+    (void)unlink(tmpl);
+    fprintf(stderr, "lang: error: too many build inputs\n");
+    return 2;
+  }
+  paths[0] = tmpl;
+  for (int i = 0; i < nextra; i++) {
+    paths[i + 1] = extra[i];
+  }
+  LangLinkOptions opts;
+  lang_link_options_init(&opts);
+  opts.output_kind = LANG_LINK_OUTPUT_EXECUTABLE;
+  if (min_size != 0) {
+    opts.link_flags |= LANG_LINK_FLAG_GC_SECTIONS | LANG_LINK_FLAG_ICF;
+  }
+  int rc = lang_link_files(paths, (size_t)nextra + 1u, &opts, out_path);
+  (void)unlink(tmpl);
+  if (rc == LANG_LINK_OK) {
+    return 0;
+  }
+  if (rc == LANG_LINK_ERR_IO || rc == LANG_LINK_ERR_INVALID) {
+    return 2;
+  }
+  return 1;
+}
+
 static int parse_build_llvm_target(const char *flag, const char *value,
                                    const char **out_target, int *seen) {
   if (strcmp(value, "x86_64") != 0 && strcmp(value, "aarch64") != 0) {
@@ -983,14 +1049,10 @@ static int cmd_build(int argc, char **argv) {
     return 2;
   }
   int is_llvm = strcmp(be, "llvm") == 0;
-  if (!is_llvm && extra_path_count > 0) {
-    fprintf(stderr, "lang: error: build accepts one file\n");
-    return 2;
-  }
-  if (is_llvm && extra_path_count > 0 && emit != NULL) {
+  if (extra_path_count > 0 && emit != NULL) {
     fprintf(stderr,
             "lang: error: multiple build inputs are only supported for "
-            "--backend=llvm executable output (not --emit)\n");
+            "executable output (not --emit)\n");
     return 2;
   }
   int fast_arm64 = strcmp(be, "fast") == 0 && llvm_target_seen &&
@@ -1188,6 +1250,18 @@ static int cmd_build(int argc, char **argv) {
   }
   int rc;
   char *owned_pgo_profile = NULL;
+  if (!is_llvm && extra_path_count > 0) {
+    int backend_id = 0;
+    if (strcmp(be, "arm64") == 0) {
+      backend_id = 2;
+    } else if (strcmp(be, "fast") == 0) {
+      backend_id = fast_arm64 ? 3 : 1;
+    }
+    rc = emit_raw_link_to(path, out, opt, json, min_size, backend_id,
+                          extra_paths, extra_path_count);
+    free(tmp);
+    return rc;
+  }
   if (is_llvm) {
     LangLlvmPipelineOptions lopts;
     LangLlvmPipelineReport lreport;

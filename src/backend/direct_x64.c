@@ -12,6 +12,7 @@
 #include "dwarf_line.h"
 #include "dwarf_info.h"
 #include "size_pass.h"
+#include "ext_abi.h"
 
 #include <stdarg.h>
 #include <stdint.h>
@@ -4733,40 +4734,81 @@ static void emit_compare(FnGen *g, const LangIrInstr *in, size_t lhs_slot,
   emit_store_slot(g, res_slot, RAX);
 }
 
+
+typedef void (*ExtX64LoadArg)(void *ctx, size_t k, Reg r);
+
+static int x64_ext_call_needs_marshal(const LangIrModule *mod,
+                                      const LangIrFunction *callee) {
+  if (mod == NULL || callee == NULL || !callee->is_extern) {
+    return 0;
+  }
+  ExtAbiInfo info;
+  if (lang_ext_abi_is_agg(mod, callee->ret_type)) {
+    return 1;
+  }
+  for (size_t k = 0u; k < callee->n_params; k++) {
+    if (lang_ext_abi_is_agg(mod, callee->param_types[k])) {
+      (void)info;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static void x64_ext_call_core(Cg *cg, const LangIrModule *mod, size_t fi,
+                              size_t n, void *ctx, ExtX64LoadArg load);
+
+typedef struct ExtX64StackCtx {
+  FnGen *g;
+  size_t base;
+} ExtX64StackCtx;
+
+static void x64_load_stack_arg(void *ctx, size_t k, Reg r) {
+  ExtX64StackCtx *c = (ExtX64StackCtx *)ctx;
+  emit_load_slot(c->g, c->base + k, r);
+}
+
 static void emit_user_call(FnGen *g, const LangIrInstr *in, size_t d) {
   Cg *cg = g->cg;
   const LangIrFunction *callee = &g->mod->funcs[in->a];
   size_t n = callee->n_params;
   size_t base = d - n;
-  size_t gi = 0;
-  size_t xi = 0;
-  size_t spill = 0;
-  for (size_t k = 0; k < n; k++) {
-    uint32_t pt = callee->param_types[k];
-    if (pt == LIR_T_F64) {
-      if (xi < 8u) {
-        emit_load_slot(g, base + k, RAX);
-        x_movq_gpr_xmm(cg, RAX, (int)xi);
-        xi++;
+  if (x64_ext_call_needs_marshal(g->mod, callee)) {
+    ExtX64StackCtx xc;
+    xc.g = g;
+    xc.base = base;
+    x64_ext_call_core(cg, g->mod, in->a, n, &xc, x64_load_stack_arg);
+  } else {
+    size_t gi = 0;
+    size_t xi = 0;
+    size_t spill = 0;
+    for (size_t k = 0; k < n; k++) {
+      uint32_t pt = callee->param_types[k];
+      if (pt == LIR_T_F64) {
+        if (xi < 8u) {
+          emit_load_slot(g, base + k, RAX);
+          x_movq_gpr_xmm(cg, RAX, (int)xi);
+          xi++;
+        } else {
+          emit_load_slot(g, base + k, RAX);
+          x_mov_mr(cg, RSP, (int32_t)(8u * spill), RAX);
+          spill++;
+        }
       } else {
-        emit_load_slot(g, base + k, RAX);
-        x_mov_mr(cg, RSP, (int32_t)(8u * spill), RAX);
-        spill++;
-      }
-    } else {
-      if (gi < 6u) {
-        emit_load_slot(g, base + k, k_arg_gpr[gi]);
-        gi++;
-      } else {
-        emit_load_slot(g, base + k, RAX);
-        x_mov_mr(cg, RSP, (int32_t)(8u * spill), RAX);
-        spill++;
+        if (gi < 6u) {
+          emit_load_slot(g, base + k, k_arg_gpr[gi]);
+          gi++;
+        } else {
+          emit_load_slot(g, base + k, RAX);
+          x_mov_mr(cg, RSP, (int32_t)(8u * spill), RAX);
+          spill++;
+        }
       }
     }
+    char name[160];
+    fn_symbol_name(g->mod, in->a, name, sizeof(name));
+    x_call_name(cg, name);
   }
-  char name[160];
-  fn_symbol_name(g->mod, in->a, name, sizeof(name));
-  x_call_name(cg, name);
   if (callee->ret_type != LIR_T_VOID) {
     if (callee->ret_type == LIR_T_F64) {
       x_movq_xmm_gpr(cg, 0, RAX);
@@ -8498,6 +8540,213 @@ static int ssa_bool_const_true(const LangSsaFunction *sf, uint32_t v) {
   return d != NULL && d->op == LIR_PUSH_BOOL && d->u64 != 0u;
 }
 
+
+static void x64_ext_zero(Cg *cg, int32_t disp, uint64_t bytes) {
+  x_alu_rr(cg, ALU_XOR, 0, RAX, RAX);
+  uint64_t nq = (bytes + 7u) / 8u;
+  for (uint64_t i = 0u; i < nq; i++) {
+    x_mov_mr(cg, RSP, disp + (int32_t)(8u * i), RAX);
+  }
+}
+
+static void x64_ext_copy_out(Cg *cg, const ExtAbiInfo *info, int32_t temp) {
+  for (uint32_t i = 0u; i < info->leaf_count; i++) {
+    const ExtAbiLeaf *lf = &info->leaves[i];
+    Reg cur = R10;
+    for (uint8_t d = 0u; d < lf->depth; d++) {
+      x_mov_rm(cg, R11, cur, (int32_t)lf->slot_off[d]);
+      cur = R11;
+    }
+    x_mov_rm(cg, RAX, cur, (int32_t)lf->slot_off[lf->depth]);
+    int32_t dst = temp + (int32_t)lf->c_off;
+    if (lf->width == 1u) {
+      x_mov_mr8(cg, RSP, dst, RAX);
+    } else if (lf->width == 4u) {
+      x_mov_mr32(cg, RSP, dst, RAX);
+    } else {
+      x_mov_mr(cg, RSP, dst, RAX);
+    }
+  }
+}
+
+static void x64_ext_copy_in(Cg *cg, const ExtAbiInfo *info, int32_t rtemp,
+                            int32_t nbase) {
+  for (uint32_t i = 0u; i < info->node_count; i++) {
+    const ExtAbiNode *nd = &info->nodes[i];
+    x_mov_imm64(cg, RDI, nd->bytes);
+    x_emit_alloc_call(cg);
+    if (nd->parent >= 0) {
+      x_mov_rm(cg, R10, RSP,
+               nbase + (int32_t)(8u * (uint32_t)nd->parent));
+      x_mov_mr(cg, R10, (int32_t)nd->parent_slot_off, RAX);
+    }
+    x_mov_mr(cg, RSP, nbase + (int32_t)(8u * i), RAX);
+  }
+  for (uint32_t i = 0u; i < info->leaf_count; i++) {
+    const ExtAbiLeaf *lf = &info->leaves[i];
+    x_mov_rm(cg, R10, RSP, nbase + (int32_t)(8u * (uint32_t)lf->node));
+    int32_t src = rtemp + (int32_t)lf->c_off;
+    if (lf->width == 1u) {
+      x_movzx_rm8(cg, RAX, RSP, src);
+    } else if (lf->width == 4u) {
+      x_mov_rm32(cg, RAX, RSP, src);
+      if (lf->sign_ext != 0u) {
+        x_movsxd(cg, RAX, RAX);
+      }
+    } else {
+      x_mov_rm(cg, RAX, RSP, src);
+    }
+    x_mov_mr(cg, R10, (int32_t)lf->slot_off[lf->depth], RAX);
+  }
+  x_mov_rm(cg, RAX, RSP, nbase);
+}
+
+static void x64_ext_call_core(Cg *cg, const LangIrModule *mod, size_t fi,
+                              size_t n, void *ctx, ExtX64LoadArg load) {
+  const LangIrFunction *callee = &mod->funcs[fi];
+  ExtAbiInfo ret_info;
+  int ret_agg = lang_ext_abi_classify(mod, callee->ret_type, &ret_info);
+  if (ret_info.is_agg && !ret_info.supported) {
+    cg_fail(cg, "extern C aggregate return shape is not supported by the "
+                "direct x86-64 ABI marshaller (supported: integer arrays/"
+                "structs up to 16 bytes)");
+    return;
+  }
+  size_t gi = 0u, xi = 0u, stack_bytes = 0u, agg_count = 0u;
+  for (size_t k = 0u; k < n; k++) {
+    uint32_t pt = callee->param_types[k];
+    ExtAbiInfo info;
+    int agg = lang_ext_abi_classify(mod, pt, &info);
+    if (info.is_agg && !info.supported) {
+      cg_fail(cg, "extern C aggregate parameter shape is not supported by "
+                  "the direct x86-64 ABI marshaller (supported: integer "
+                  "arrays/structs up to 16 bytes)");
+      return;
+    }
+    if (agg) {
+      agg_count++;
+      if (info.kind == 1) {
+        if (gi < 6u) {
+          gi++;
+        } else {
+          stack_bytes += 8u;
+        }
+      } else {
+        if (gi + 2u <= 6u) {
+          gi += 2u;
+        } else {
+          stack_bytes += 16u;
+        }
+      }
+    } else if (pt == LIR_T_F64) {
+      if (xi < 8u) {
+        xi++;
+      } else {
+        stack_bytes += 8u;
+      }
+    } else if (gi < 6u) {
+      gi++;
+    } else {
+      stack_bytes += 8u;
+    }
+  }
+  size_t tbase = stack_bytes;
+  size_t rtemp = tbase + 16u * agg_count;
+  size_t nbase = rtemp + 16u;
+  size_t scratch = (nbase + 256u + 15u) & ~(size_t)15u;
+  if (scratch > (size_t)INT32_MAX) {
+    cg_fail(cg, "extern C scratch frame overflow");
+    return;
+  }
+  x_alu_imm(cg, ALU_SUB, 1, RSP, (int32_t)scratch);
+
+  size_t ai = 0u;
+  for (size_t k = 0u; k < n; k++) {
+    ExtAbiInfo info;
+    if (!lang_ext_abi_classify(mod, callee->param_types[k], &info)) {
+      continue;
+    }
+    int32_t toff = (int32_t)(tbase + 16u * ai);
+    x64_ext_zero(cg, toff, info.size);
+    load(ctx, k, R10);
+    x64_ext_copy_out(cg, &info, toff);
+    ai++;
+  }
+
+  gi = 0u;
+  xi = 0u;
+  size_t stack_off = 0u;
+  ai = 0u;
+  for (size_t k = 0u; k < n; k++) {
+    uint32_t pt = callee->param_types[k];
+    ExtAbiInfo info;
+    int agg = lang_ext_abi_classify(mod, pt, &info);
+    if (agg) {
+      int32_t toff = (int32_t)(tbase + 16u * ai);
+      ai++;
+      if (info.kind == 1) {
+        if (gi < 6u) {
+          x_mov_rm(cg, k_arg_gpr[gi], RSP, toff);
+          gi++;
+        } else {
+          x_mov_rm(cg, RAX, RSP, toff);
+          x_mov_mr(cg, RSP, (int32_t)stack_off, RAX);
+          stack_off += 8u;
+        }
+      } else {
+        if (gi + 2u <= 6u) {
+          x_mov_rm(cg, k_arg_gpr[gi], RSP, toff);
+          x_mov_rm(cg, k_arg_gpr[gi + 1u], RSP, toff + 8);
+          gi += 2u;
+        } else {
+          x_mov_rm(cg, RAX, RSP, toff);
+          x_mov_mr(cg, RSP, (int32_t)stack_off, RAX);
+          x_mov_rm(cg, RAX, RSP, toff + 8);
+          x_mov_mr(cg, RSP, (int32_t)(stack_off + 8u), RAX);
+          stack_off += 16u;
+        }
+      }
+    } else if (pt == LIR_T_F64) {
+      if (xi < 8u) {
+        load(ctx, k, RAX);
+        x_movq_gpr_xmm(cg, RAX, (int)xi);
+        xi++;
+      } else {
+        load(ctx, k, RAX);
+        x_mov_mr(cg, RSP, (int32_t)stack_off, RAX);
+        stack_off += 8u;
+      }
+    } else if (gi < 6u) {
+      load(ctx, k, k_arg_gpr[gi]);
+      gi++;
+    } else {
+      load(ctx, k, RAX);
+      x_mov_mr(cg, RSP, (int32_t)stack_off, RAX);
+      stack_off += 8u;
+    }
+  }
+  char name[160];
+  fn_symbol_name(mod, fi, name, sizeof(name));
+  x_call_name(cg, name);
+  if (ret_agg) {
+    x_mov_mr(cg, RSP, (int32_t)rtemp, RAX);
+    x_mov_mr(cg, RSP, (int32_t)(rtemp + 8u), RDX);
+    x64_ext_copy_in(cg, &ret_info, (int32_t)rtemp, (int32_t)nbase);
+  }
+  x_alu_imm(cg, ALU_ADD, 1, RSP, (int32_t)scratch);
+}
+
+typedef struct ExtX64SsaCtx {
+  Cg *cg;
+  const SsaFnPlan *p;
+  const LangSsaInstr *in;
+} ExtX64SsaCtx;
+
+static void x64_load_ssa_arg(void *ctx, size_t k, Reg r) {
+  ExtX64SsaCtx *c = (ExtX64SsaCtx *)ctx;
+  ssa_load_vreg(c->p, c->cg, c->in->uses[k], r);
+}
+
 static void ssa_emit_user_call(Cg *cg, const LangIrModule *mod,
                                const SsaFnPlan *p,
                                const LangSsaInstr *in) {
@@ -8511,36 +8760,44 @@ static void ssa_emit_user_call(Cg *cg, const LangIrModule *mod,
     cg_fail(cg, "SSA call argument count mismatch");
     return;
   }
-  size_t gi = 0u;
-  size_t xi = 0u;
-  size_t spill = 0u;
-  for (size_t k = 0u; k < n; k++) {
-    uint32_t v = in->uses[k];
-    uint32_t pt = callee->param_types[k];
-    if (pt == LIR_T_F64) {
-      if (xi < 8u) {
-        ssa_load_vreg(p, cg, v, RAX);
-        x_movq_gpr_xmm(cg, RAX, (int)xi);
-        xi++;
+  if (x64_ext_call_needs_marshal(mod, callee)) {
+    ExtX64SsaCtx sc;
+    sc.cg = cg;
+    sc.p = p;
+    sc.in = in;
+    x64_ext_call_core(cg, mod, in->a, n, &sc, x64_load_ssa_arg);
+  } else {
+    size_t gi = 0u;
+    size_t xi = 0u;
+    size_t spill = 0u;
+    for (size_t k = 0u; k < n; k++) {
+      uint32_t v = in->uses[k];
+      uint32_t pt = callee->param_types[k];
+      if (pt == LIR_T_F64) {
+        if (xi < 8u) {
+          ssa_load_vreg(p, cg, v, RAX);
+          x_movq_gpr_xmm(cg, RAX, (int)xi);
+          xi++;
+        } else {
+          ssa_load_vreg(p, cg, v, RAX);
+          x_mov_mr(cg, RSP, (int32_t)(8u * spill), RAX);
+          spill++;
+        }
       } else {
-        ssa_load_vreg(p, cg, v, RAX);
-        x_mov_mr(cg, RSP, (int32_t)(8u * spill), RAX);
-        spill++;
-      }
-    } else {
-      if (gi < 6u) {
-        ssa_load_vreg(p, cg, v, k_arg_gpr[gi]);
-        gi++;
-      } else {
-        ssa_load_vreg(p, cg, v, RAX);
-        x_mov_mr(cg, RSP, (int32_t)(8u * spill), RAX);
-        spill++;
+        if (gi < 6u) {
+          ssa_load_vreg(p, cg, v, k_arg_gpr[gi]);
+          gi++;
+        } else {
+          ssa_load_vreg(p, cg, v, RAX);
+          x_mov_mr(cg, RSP, (int32_t)(8u * spill), RAX);
+          spill++;
+        }
       }
     }
+    char name[160];
+    fn_symbol_name(mod, in->a, name, sizeof(name));
+    x_call_name(cg, name);
   }
-  char name[160];
-  fn_symbol_name(mod, in->a, name, sizeof(name));
-  x_call_name(cg, name);
   if (callee->ret_type != LIR_T_VOID) {
     if (callee->ret_type == LIR_T_F64) {
       x_movq_xmm_gpr(cg, 0, RAX);

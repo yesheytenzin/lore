@@ -42,6 +42,26 @@ declarations/calls (`i64`/`i32`, `{ i64, i64 }`, `[2 x i64]`, etc.).
 Unsized array views (`T[]`, `view [T]`) are not FFI-safe and are rejected
 with `E0200`.
 
+The raw native backends (direct x86-64, fast-dev, direct ARM64 and fast
+ARM64) marshal `extern "C"` aggregate parameters/returns by converting between
+their internal heap-cell representation and the C aggregate bytes/registers at
+the call site. Supported shapes are arrays and structs containing only
+integer/bool leaves (`bool`, `i32`, `u32`, `i64`, `u64`) with a natural C size
+of at most 16 bytes, including `i32[2]`, `i64[2]`, byte (`bool[N]`) arrays,
+mixed structs and nested arrays/structs within that budget. Aggregates of 1-8
+bytes use one integer register/eightbyte; 9-16 bytes use two; spills and
+stack arguments follow SysV AMD64 (x86-64) and AAPCS64 (AArch64), including
+the AAPCS64 rule that once an argument spills all following arguments are on
+the stack. Internal Lang function calls and array value semantics are
+unchanged (heap-cell pointers); only `extern "C"` symbols cross the C ABI.
+Larger aggregates (>16 bytes, no hidden return-pointer/byval support yet) and
+aggregates with non-integer leaves (e.g. `f64`/`str` fields) are rejected on
+the raw backends with a clear unsupported-ABI diagnostic rather than being
+mis-marshalled. The LLVM emitter coerces exact 1/2/4/8/16-byte integer
+aggregates itself and leaves other aggregate sizes to LLVM's native ABI
+lowering; the raw backends also handle the intermediate integer sizes up to
+16 bytes directly.
+
 Recursive aggregate types through `Box[T]`
 
 By-value recursive aggregate types are infinitely sized and rejected with

@@ -730,11 +730,18 @@ lowers functions reachable from `main`.
   indexing, assignment and nested array/field lvalues (copy-on-write value
   semantics on native, value copies in the VM; index expressions are evaluated
   once in root-to-leaf order after the RHS, matching the VM). Arrays work
-  inside generic instances, structs and enums. Fixed-size arrays are valid
-  extern-C parameters and returns (LLVM emits C-ABI-coerced extern declarations
-  and calls); unsized array views in extern signatures and `void` arrays are
+  inside generic instances, structs and enums. Fixed-size arrays and small
+  integer structs are valid extern-C parameters and returns: LLVM emits
+  C-ABI-coerced extern declarations/calls, while direct/fast x86-64 and
+  direct/fast AArch64 marshal integer/bool aggregate parameters and returns up
+  to 16 bytes through the SysV/AAPCS64 register/stack rules (larger or
+  non-integer aggregate shapes are rejected with an explicit diagnostic on the
+  raw backends); unsized array views in extern signatures and `void` arrays are
   rejected with `E0200`; zero-length arrays have IR length 0 for bounds
-  checks; empty structs have a placeholder field. See `docs/array-returns.md`.
+  checks; empty structs have a placeholder field. Raw backends also accept
+  extra C object/archive inputs on `lang build --backend=direct|fast|arm64`
+  executable builds, linking them through the built-in linker. See
+  `docs/array-returns.md`.
 - Generated string concatenation allocates heap memory and does not free it.
 - Build-time `lang build --min-size` uses the IR pass `src/ir/min_size.c`,
   and direct x86-64 builds (`--min-size` / `--emit=elf`) then run the
