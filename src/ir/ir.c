@@ -3120,10 +3120,40 @@ static int emit_zero_value(FnLower *F, uint32_t ptype, LangSpan span) {
       }
       break;
     }
-    default:
+    default: {
+      if (ptype < F->L->irm->n_types) {
+        const LangIrType *ti = &F->L->irm->types[ptype];
+        if (ti->kind == LIR_T_STRUCT) {
+          for (size_t fi = 0; fi < ti->n_fields; fi++) {
+            if (emit_zero_value(F, ti->fields[fi].type, span) != 0) {
+              return 1;
+            }
+          }
+          idx = fn_emit(F, LIR_STRUCT_NEW, ptype, span);
+          if (idx != SIZE_MAX) {
+            F->fn->instrs[idx].a = (uint32_t)ti->n_fields;
+          }
+          return idx == SIZE_MAX ? 1 : 0;
+        }
+        if (ti->kind == LIR_T_ENUM && ti->n_variants > 0) {
+          const LangIrVariant *v = &ti->variants[0];
+          for (size_t pi = 0; pi < v->n_payload; pi++) {
+            if (emit_zero_value(F, v->payload_types[pi], span) != 0) {
+              return 1;
+            }
+          }
+          idx = fn_emit(F, LIR_ENUM_NEW, ptype, span);
+          if (idx != SIZE_MAX) {
+            F->fn->instrs[idx].a = 0;
+            F->fn->instrs[idx].b = (uint32_t)v->n_payload;
+          }
+          return idx == SIZE_MAX ? 1 : 0;
+        }
+      }
       fn_issue(F, SIZE_MAX, "E0200",
                "cannot default-initialize this return type");
       return 1;
+    }
   }
   return idx == SIZE_MAX ? 1 : 0;
 }

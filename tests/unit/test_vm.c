@@ -1170,6 +1170,54 @@ int main(void) {
          "}\n",
          "7:109:70:7:3\n");
 
+  /* Generic trait objects, dyn associated-type projections, supertrait upcasts,
+   * blanket specialization, and nested associated-type path/pattern projections. */
+  run_ok("trait_objects_advanced_specialization_assoc",
+         "trait Convert[T] { fn conv() -> T; }\n"
+         "struct Dual { n: i32, b: bool }\n"
+         "impl Convert[i32] for Dual { fn conv() -> i32 { return self.n; } }\n"
+         "impl Convert[bool] for Dual { fn conv() -> bool { return self.b; } }\n"
+         "trait Getter { type Item; fn get() -> Item; }\n"
+         "impl Getter for Dual { type Item = i32; fn get() -> i32 { return self.n + 1; } }\n"
+         "trait Base { fn bv() -> i32; }\n"
+         "trait Sub: Base { fn sv() -> i32; }\n"
+         "impl Base for Dual { fn bv() -> i32 { return self.n * 2; } }\n"
+         "impl Sub for Dual { fn sv() -> i32 { return self.n * 3; } }\n"
+         "trait Desc { fn tag() -> i32; }\n"
+         "impl[U] Desc for U { fn tag() -> i32 { return 10; } }\n"
+         "impl Desc for Dual { fn tag() -> i32 { return 99; } }\n"
+         "struct Plain { x: i32 }\n"
+         "enum Choice { Yes(i32), No }\n"
+         "enum Maybe[T] { Some(T), None }\n"
+         "trait Maker { type Out; fn make() -> Out; }\n"
+         "impl Maker for Plain { type Out = Choice; fn make() -> Choice { return Choice::Yes(self.x); } }\n"
+         "fn pull(g: dyn Getter[Item = i32]) -> dyn Getter[Item = i32]::Item { return g.get(); }\n"
+         "fn up(s: dyn Sub) -> dyn Base { return s; }\n"
+         "fn via_dyn(d: dyn Desc) -> i32 { return d.tag(); }\n"
+         "fn inspect[U: Maker](x: Maybe[U::Out]) -> i32 {\n"
+         "  match x {\n"
+         "    Maybe::Some(U::Out::Yes(v)) => { return v + 5; }\n"
+         "    Maybe::Some(U::Out::No) => { return 0; }\n"
+         "    Maybe::None => { return -1; }\n"
+         "  }\n"
+         "}\n"
+         "fn main() -> i32 {\n"
+         "  dyn Convert[i32] c1 = Dual(4, true);\n"
+         "  dyn Convert[bool] c2 = Dual(4, true);\n"
+         "  dyn Sub s = Dual(4, true);\n"
+         "  dyn Base b = up(s);\n"
+         "  print_i32(c1.conv()); print_str(\":\");\n"
+         "  if c2.conv() { print_i32(1); } else { print_i32(0); }\n"
+         "  print_str(\":\");\n"
+         "  print_i32(pull(Dual(4, true))); print_str(\":\");\n"
+         "  print_i32(s.bv() + b.bv()); print_str(\":\");\n"
+         "  print_i32(via_dyn(Plain(1))); print_str(\":\");\n"
+         "  print_i32(via_dyn(Dual(4, true))); print_str(\":\");\n"
+         "  print_i32(inspect[Plain](Maybe::Some(Choice::Yes(7)))); print_nl();\n"
+         "  return 0;\n"
+         "}\n",
+         "4:1:5:16:10:99:12\n");
+
   run_ok("box_recursive_indirection",
          "enum Opt { None, Some(Box[Node]) }\n"
          "struct Node { value: i32, next: Opt }\n"

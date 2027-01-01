@@ -26,6 +26,7 @@ void lang_arena_adopt(LangArena *dst, LangArena *src);
 #define LANG_INTERP_TO_STR "__lang_to_str"
 
 typedef struct LangType LangType;
+typedef struct LangAssocType LangAssocType;
 typedef struct LangExpr LangExpr;
 typedef struct LangStmt LangStmt;
 typedef struct LangBlock LangBlock;
@@ -72,11 +73,15 @@ struct LangType {
   int is_box;    /* resolved built-in Box[T] heap indirection */
   int is_ptr;    /* resolved built-in ptr[T] nullable raw pointer */
   int is_dyn;    /* `dyn Trait` object / dynamic dispatch type */
+  int is_deferred; /* generic-template assoc-projection pattern binding */
   LangNamePath path; /* LANG_TYPE_NAMED */
   LangType *elem;    /* LANG_TYPE_ARRAY */
   int64_t array_len; /* -1 means unsized */
   LangType **generic_args;
   size_t n_generic_args;
+  LangAssocType *assoc_bindings; /* `dyn Trait[Item = T]` bindings */
+  size_t n_assoc_bindings;
+  const char *dyn_proj_assoc; /* `dyn Trait[Item = T]::Item` projection */
   LangType **param_types; /* LANG_TYPE_FN */
   size_t n_param_types;
   LangType *return_type; /* LANG_TYPE_FN, NULL means void */
@@ -89,11 +94,11 @@ typedef struct LangBound {
   size_t n_type_args;
 } LangBound;
 
-typedef struct LangAssocType {
+struct LangAssocType {
   const char *name;
   LangSpan span;
   LangType *type; /* NULL in traits; bound type in impls */
-} LangAssocType;
+};
 
 typedef struct LangGenericParam {
   const char *name;

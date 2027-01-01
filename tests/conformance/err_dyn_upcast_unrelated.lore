@@ -1,0 +1,9 @@
+// test: upcasting a trait object to an unrelated trait is rejected as E0200
+// expect-error: E0200
+trait A { fn a() -> i32; }
+trait B { fn b() -> i32; }
+struct S { x: i32 }
+impl A for S { fn a() -> i32 { return self.x; } }
+impl B for S { fn b() -> i32 { return self.x; } }
+fn bad(x: dyn A) -> dyn B { return x; }
+fn main() -> i32 { dyn A a = S(1); dyn B b = bad(a); return b.b(); }

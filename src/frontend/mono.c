@@ -20,12 +20,23 @@ typedef struct DynVariant {
 } DynVariant;
 
 typedef struct DynTrait {
+  const char *key;
   const char *trait;
   const char *enum_name;
+  LangType **trait_args;
+  size_t n_trait_args;
+  LangAssocType *assoc_bindings;
+  size_t n_assoc_bindings;
   DynVariant *vars;
   size_t n_vars;
   size_t cap_vars;
 } DynTrait;
+
+typedef struct DynUpcast {
+  size_t src_idx;
+  size_t dst_idx;
+  const char *fn_name;
+} DynUpcast;
 
 typedef struct Mono {
   LangModule *mod;
@@ -33,6 +44,9 @@ typedef struct Mono {
   DynTrait *dyns;
   size_t n_dyns;
   size_t cap_dyns;
+  DynUpcast *upcasts;
+  size_t n_upcasts;
+  size_t cap_upcasts;
   size_t n_orig;
   MonoInst *insts;
   size_t n_insts;
@@ -85,15 +99,25 @@ static int unify_template_type(Mono *m, const LangType *pat,
                                LangType **targs, size_t n_targs);
 static LangItem *instantiate(Mono *m, LangItem *tmpl, LangType **args,
                              size_t n_args, LangSpan span);
+static LangItem *mono_instantiate_impl_method(Mono *m, LangItem *impl,
+                                              size_t impl_idx,
+                                              LangItem *mi, size_t mi_idx,
+                                              LangType **iargs, size_t ni,
+                                              LangType **margs, size_t nm);
 static void rewrite_expr(Mono *m, Env *env, LangExpr *e,
                          LangType *expected);
 static void rewrite_block(Mono *m, Env *env, LangBlock *b);
 static void rewrite_item(Mono *m, LangItem *it);
 static int type_has_generic_names(Mono *m, LangType *t, LangItem *owner,
                                   unsigned depth);
-static const char *dyn_enum_name_for_trait(Mono *m, const char *trait);
-static const char *dyn_register_variant(Mono *m, const char *trait,
-                                        LangType *concrete, LangSpan span);
+static const char *dyn_enum_name_for_type(Mono *m, const LangType *dyn_ty);
+static DynTrait *dyn_find_by_enum_name(Mono *m, const char *enum_name,
+                                       size_t *out_idx);
+static const char *dyn_register_variant_idx(Mono *m, size_t dyn_idx,
+                                            LangType *concrete, LangSpan span);
+static const char *dyn_register_upcast(Mono *m, size_t src_idx, size_t dst_idx);
+static int type_is_dyn_enum(const LangType *t);
+static void dyn_apply_coerce(Mono *m, Env *env, LangExpr *e, LangType *target);
 static void dyn_finish(Mono *m);
 
 static void *m_alloc(Mono *m, size_t size) {
@@ -575,6 +599,11 @@ static MonoInst *find_inst_by_name(Mono *m, const char *name) {
 
 static LangItem *instantiate(Mono *m, LangItem *tmpl, LangType **args,
                              size_t n_args, LangSpan span);
+static LangItem *mono_instantiate_impl_method(Mono *m, LangItem *impl,
+                                              size_t impl_idx,
+                                              LangItem *mi, size_t mi_idx,
+                                              LangType **iargs, size_t ni,
+                                              LangType **margs, size_t nm);
 
 /* ---- type substitution / mapping --------------------------------------- */
 
@@ -596,6 +625,55 @@ static LangNamePath clone_path(Mono *m, const LangNamePath *p) {
 static int unify_template_type(Mono *m, const LangType *pat,
                                LangType *actual, const LangItem *owner,
                                LangType **targs, size_t n_targs);
+
+static int mono_impl_specificity(const LangItem *impl) {
+  if (impl == NULL || impl->kind != LANG_ITEM_IMPL) {
+    return 0;
+  }
+  if (impl->n_generics == 0) {
+    return 2;
+  }
+  const LangType *ft = impl->as.methods.for_type;
+  if (ft != NULL && ft->kind == LANG_TYPE_NAMED && !ft->is_dyn &&
+      ft->n_generic_args == 0 && ft->path.count == 1 &&
+      ft->path.parts != NULL && ft->path.parts[0] != NULL) {
+    for (size_t k = 0; k < impl->n_generics; k++) {
+      if (impl->generics[k].name != NULL &&
+          strcmp(impl->generics[k].name, ft->path.parts[0]) == 0) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static const LangItem *mono_trait_find_assoc_owner(
+    const Mono *m, const LangItem *trait, const char *assoc, unsigned depth) {
+  if (trait == NULL || assoc == NULL || depth > 32u) {
+    return NULL;
+  }
+  for (size_t a = 0; a < trait->as.methods.n_assoc; a++) {
+    if (trait->as.methods.assoc[a].name != NULL &&
+        strcmp(trait->as.methods.assoc[a].name, assoc) == 0) {
+      return trait;
+    }
+  }
+  for (size_t sb = 0; sb < trait->n_supertraits; sb++) {
+    const LangNamePath *sp = &trait->supertraits[sb].path;
+    const char *sn = sp->count > 0 && sp->parts != NULL
+                         ? sp->parts[sp->count - 1u]
+                         : NULL;
+    const LangItem *sup = mono_find_trait_decl(m, sn);
+    if (sup != NULL) {
+      const LangItem *found =
+          mono_trait_find_assoc_owner(m, sup, assoc, depth + 1u);
+      if (found != NULL) {
+        return found;
+      }
+    }
+  }
+  return NULL;
+}
 
 static LangType *mono_resolve_assoc_projection(Mono *m,
                                                const LangGenericParam *gp,
@@ -620,13 +698,7 @@ static LangType *mono_resolve_assoc_projection(Mono *m,
     if (cand == NULL) {
       continue;
     }
-    for (size_t a = 0; a < cand->as.methods.n_assoc; a++) {
-      if (cand->as.methods.assoc[a].name != NULL &&
-          strcmp(cand->as.methods.assoc[a].name, assoc) == 0) {
-        trait = cand;
-        break;
-      }
-    }
+    trait = mono_trait_find_assoc_owner(m, cand, assoc, 0);
     if (trait != NULL) {
       break;
     }
@@ -634,10 +706,16 @@ static LangType *mono_resolve_assoc_projection(Mono *m,
   if (trait == NULL || trait->name == NULL) {
     return NULL;
   }
+  LangType *best = NULL;
+  int best_spec = -1;
   for (size_t i = 0; i < m->n_orig; i++) {
     LangItem *it = m->mod->items[i];
     if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
         strcmp(it->name, trait->name) != 0) {
+      continue;
+    }
+    int spec = mono_impl_specificity(it);
+    if (spec < best_spec) {
       continue;
     }
     size_t ni = it->n_generics;
@@ -678,13 +756,16 @@ static LangType *mono_resolve_assoc_projection(Mono *m,
         if (ni > 0) {
           bt = subst_type(m, bt, it, tmp, ni, depth + 1u);
         }
-        free(tmp);
-        return bt;
+        if (bt != NULL) {
+          best = bt;
+          best_spec = spec;
+        }
+        break;
       }
     }
     free(tmp);
   }
-  return NULL;
+  return best;
 }
 
 static LangType *subst_type(Mono *m, LangType *t, const LangItem *owner,
@@ -727,7 +808,7 @@ static LangType *subst_type(Mono *m, LangType *t, const LangItem *owner,
     }
   }
   if (t->kind == LANG_TYPE_NAMED) {
-    if (t->n_generic_args == 0) {
+    if (t->n_generic_args == 0 && t->n_assoc_bindings == 0) {
       return t;
     }
     LangType *nt = (LangType *)m_alloc(m, sizeof(LangType));
@@ -736,16 +817,40 @@ static LangType *subst_type(Mono *m, LangType *t, const LangItem *owner,
     }
     *nt = *t;
     nt->path = clone_path(m, &t->path);
-    LangType **ga = (LangType **)m_alloc(
-        m, sizeof(LangType *) * t->n_generic_args);
-    if (ga == NULL) {
-      return t;
+    if (t->n_generic_args > 0) {
+      LangType **ga = (LangType **)m_alloc(
+          m, sizeof(LangType *) * t->n_generic_args);
+      if (ga == NULL) {
+        return t;
+      }
+      for (size_t i = 0; i < t->n_generic_args; i++) {
+        ga[i] = subst_type(m, t->generic_args[i], owner, args, n_args,
+                           depth + 1u);
+      }
+      nt->generic_args = ga;
     }
-    for (size_t i = 0; i < t->n_generic_args; i++) {
-      ga[i] = subst_type(m, t->generic_args[i], owner, args, n_args,
-                         depth + 1u);
+    if (t->n_assoc_bindings > 0) {
+      LangAssocType *ab = (LangAssocType *)m_alloc(
+          m, sizeof(LangAssocType) * t->n_assoc_bindings);
+      if (ab == NULL) {
+        return t;
+      }
+      for (size_t i = 0; i < t->n_assoc_bindings; i++) {
+        ab[i] = t->assoc_bindings[i];
+        ab[i].type = subst_type(m, t->assoc_bindings[i].type, owner, args,
+                                n_args, depth + 1u);
+      }
+      nt->assoc_bindings = ab;
     }
-    nt->generic_args = ga;
+    if (nt->is_dyn && nt->dyn_proj_assoc != NULL) {
+      for (size_t i = 0; i < nt->n_assoc_bindings; i++) {
+        if (nt->assoc_bindings[i].name != NULL &&
+            strcmp(nt->assoc_bindings[i].name, nt->dyn_proj_assoc) == 0 &&
+            nt->assoc_bindings[i].type != NULL) {
+          return nt->assoc_bindings[i].type;
+        }
+      }
+    }
     return nt;
   }
   if (t->kind == LANG_TYPE_ARRAY) {
@@ -816,13 +921,43 @@ static LangType *map_type_depth(Mono *m, LangType *t, unsigned depth) {
   }
   if (t->kind == LANG_TYPE_NAMED) {
     if (t->is_dyn) {
-      const char *tn = t->path.count > 0 && t->path.parts != NULL
-                           ? t->path.parts[t->path.count - 1u]
-                           : NULL;
-      if (tn == NULL) {
+      if (t->dyn_proj_assoc != NULL) {
+        for (size_t i = 0; i < t->n_assoc_bindings; i++) {
+          if (t->assoc_bindings[i].name != NULL &&
+              strcmp(t->assoc_bindings[i].name, t->dyn_proj_assoc) == 0 &&
+              t->assoc_bindings[i].type != NULL) {
+            return map_type_depth(m, t->assoc_bindings[i].type, depth + 1u);
+          }
+        }
+      }
+      LangType mapped = *t;
+      if (t->n_generic_args > 0) {
+        LangType **ga = (LangType **)m_alloc(
+            m, sizeof(LangType *) * t->n_generic_args);
+        if (ga == NULL) {
+          return t;
+        }
+        for (size_t i = 0; i < t->n_generic_args; i++) {
+          ga[i] = map_type_depth(m, t->generic_args[i], depth + 1u);
+        }
+        mapped.generic_args = ga;
+      }
+      if (t->n_assoc_bindings > 0) {
+        LangAssocType *ab = (LangAssocType *)m_alloc(
+            m, sizeof(LangAssocType) * t->n_assoc_bindings);
+        if (ab == NULL) {
+          return t;
+        }
+        for (size_t i = 0; i < t->n_assoc_bindings; i++) {
+          ab[i] = t->assoc_bindings[i];
+          ab[i].type = map_type_depth(m, t->assoc_bindings[i].type, depth + 1u);
+        }
+        mapped.assoc_bindings = ab;
+      }
+      const char *en = dyn_enum_name_for_type(m, &mapped);
+      if (en == NULL) {
         return t;
       }
-      const char *en = dyn_enum_name_for_trait(m, tn);
       LangType *nt = (LangType *)m_alloc(m, sizeof(LangType));
       if (nt == NULL) {
         return t;
@@ -839,6 +974,9 @@ static LangType *map_type_depth(Mono *m, LangType *t, unsigned depth) {
       nt->path.count = 1;
       nt->generic_args = NULL;
       nt->n_generic_args = 0;
+      nt->assoc_bindings = NULL;
+      nt->n_assoc_bindings = 0;
+      nt->dyn_proj_assoc = NULL;
       return nt;
     }
     if (lang_type_is_box(t, NULL)) {
@@ -858,6 +996,35 @@ static LangType *map_type_depth(Mono *m, LangType *t, unsigned depth) {
       ga[0] = ne;
       nt->generic_args = ga;
       return nt;
+    }
+    if (t->n_generic_args == 0 && t->path.count == 2 &&
+        t->path.parts != NULL && t->path.parts[0] != NULL &&
+        t->path.parts[1] != NULL) {
+      const LangItem *alias =
+          find_orig_item(m, LANG_ITEM_TYPE, t->path.parts[0]);
+      if (alias != NULL && alias->as.type_decl.type != NULL) {
+        const LangType *dt = alias->as.type_decl.type;
+        const LangAssocType *ab = NULL;
+        size_t nab = 0;
+        if (dt->is_dyn) {
+          ab = dt->assoc_bindings;
+          nab = dt->n_assoc_bindings;
+        } else if (type_is_dyn_enum(dt)) {
+          const DynTrait *d = dyn_find_by_enum_name(
+              m, dt->path.parts[dt->path.count - 1u], NULL);
+          if (d != NULL) {
+            ab = d->assoc_bindings;
+            nab = d->n_assoc_bindings;
+          }
+        }
+        for (size_t i = 0; i < nab; i++) {
+          if (ab[i].name != NULL &&
+              strcmp(ab[i].name, t->path.parts[1]) == 0 &&
+              ab[i].type != NULL) {
+            return map_type_depth(m, ab[i].type, depth + 1u);
+          }
+        }
+      }
     }
     if (t->n_generic_args == 0 || t->path.count == 0 ||
         t->path.parts == NULL) {
@@ -953,105 +1120,293 @@ static LangType *map_type(Mono *m, LangType *t) {
 
 /* ---- trait objects (closed-world enum dispatch) ----------------------- */
 
-static DynTrait *dyn_find_trait(Mono *m, const char *trait, int create) {
-  if (m == NULL || trait == NULL) {
+static const char *dyn_make_key(Mono *m, const char *trait,
+                                LangType **trait_args, size_t n_trait_args,
+                                const LangAssocType *assoc_bindings,
+                                size_t n_assoc_bindings) {
+  if (trait == NULL) {
     return NULL;
+  }
+  if (n_trait_args == 0 && n_assoc_bindings == 0) {
+    return m_strdup(m, trait);
+  }
+  StrBuf raw;
+  memset(&raw, 0, sizeof(raw));
+  for (size_t i = 0; i < n_trait_args; i++) {
+    sb_puts(&raw, "T:");
+    type_key_into(&raw, trait_args[i]);
+    sb_putc(&raw, ';');
+  }
+  /* Sort associated-type bindings by name so `dyn T[A=i32, B=bool]` and
+   * `dyn T[B=bool, A=i32]` produce the exact same canonical key. */
+  size_t *order = NULL;
+  if (n_assoc_bindings > 0) {
+    order = (size_t *)calloc(n_assoc_bindings, sizeof(size_t));
+    if (order == NULL) {
+      sb_free(&raw);
+      m->failed = 1;
+      return NULL;
+    }
+    for (size_t i = 0; i < n_assoc_bindings; i++) {
+      order[i] = i;
+    }
+    for (size_t i = 0; i < n_assoc_bindings; i++) {
+      for (size_t j = i + 1u; j < n_assoc_bindings; j++) {
+        const char *na = assoc_bindings[order[i]].name;
+        const char *nb = assoc_bindings[order[j]].name;
+        if (na != NULL && nb != NULL && strcmp(na, nb) > 0) {
+          size_t tmp = order[i];
+          order[i] = order[j];
+          order[j] = tmp;
+        }
+      }
+    }
+    for (size_t i = 0; i < n_assoc_bindings; i++) {
+      const LangAssocType *ab = &assoc_bindings[order[i]];
+      sb_puts(&raw, "A:");
+      sb_puts(&raw, ab->name != NULL ? ab->name : "?");
+      sb_putc(&raw, '=');
+      type_key_into(&raw, ab->type);
+      sb_putc(&raw, ';');
+    }
+    free(order);
+  }
+  if (raw.oom || raw.data == NULL) {
+    sb_free(&raw);
+    m->failed = 1;
+    return NULL;
+  }
+  StrBuf mangled;
+  memset(&mangled, 0, sizeof(mangled));
+  sb_puts(&mangled, trait);
+  sb_puts(&mangled, "__m_");
+  for (const unsigned char *p = (const unsigned char *)raw.data; *p != 0; p++) {
+    char hex[3];
+    (void)snprintf(hex, sizeof(hex), "%02x", (unsigned)*p);
+    sb_puts(&mangled, hex);
+  }
+  sb_free(&raw);
+  if (mangled.oom || mangled.data == NULL) {
+    sb_free(&mangled);
+    m->failed = 1;
+    return NULL;
+  }
+  const char *res = m_strdup(m, mangled.data);
+  sb_free(&mangled);
+  return res;
+}
+
+static size_t dyn_find_or_create(Mono *m, const LangType *dyn_ty) {
+  if (m == NULL || dyn_ty == NULL || dyn_ty->path.count == 0 ||
+      dyn_ty->path.parts == NULL) {
+    return SIZE_MAX;
+  }
+  const char *trait = dyn_ty->path.parts[dyn_ty->path.count - 1u];
+  const char *key = dyn_make_key(m, trait, dyn_ty->generic_args,
+                                 dyn_ty->n_generic_args, dyn_ty->assoc_bindings,
+                                 dyn_ty->n_assoc_bindings);
+  if (key == NULL) {
+    return SIZE_MAX;
   }
   for (size_t i = 0; i < m->n_dyns; i++) {
-    if (m->dyns[i].trait != NULL && strcmp(m->dyns[i].trait, trait) == 0) {
-      return &m->dyns[i];
+    if (m->dyns[i].key != NULL && strcmp(m->dyns[i].key, key) == 0) {
+      return i;
     }
-  }
-  if (!create) {
-    return NULL;
   }
   if (m->n_dyns == m->cap_dyns) {
     size_t nc = m->cap_dyns == 0 ? 4u : m->cap_dyns * 2u;
-    DynTrait *grown =
-        (DynTrait *)realloc(m->dyns, nc * sizeof(DynTrait));
+    DynTrait *grown = (DynTrait *)realloc(m->dyns, nc * sizeof(DynTrait));
     if (grown == NULL) {
       m->failed = 1;
-      return NULL;
+      return SIZE_MAX;
     }
     m->dyns = grown;
     m->cap_dyns = nc;
   }
-  DynTrait *d = &m->dyns[m->n_dyns++];
+  size_t idx = m->n_dyns++;
+  DynTrait *d = &m->dyns[idx];
   memset(d, 0, sizeof(*d));
+  d->key = key;
   d->trait = m_strdup(m, trait);
+  if (dyn_ty->n_generic_args > 0) {
+    d->trait_args = (LangType **)m_alloc(
+        m, sizeof(LangType *) * dyn_ty->n_generic_args);
+    if (d->trait_args == NULL) {
+      return SIZE_MAX;
+    }
+    for (size_t i = 0; i < dyn_ty->n_generic_args; i++) {
+      d->trait_args[i] = dyn_ty->generic_args[i];
+    }
+    d->n_trait_args = dyn_ty->n_generic_args;
+  }
+  if (dyn_ty->n_assoc_bindings > 0) {
+    d->assoc_bindings = (LangAssocType *)m_alloc(
+        m, sizeof(LangAssocType) * dyn_ty->n_assoc_bindings);
+    if (d->assoc_bindings == NULL) {
+      return SIZE_MAX;
+    }
+    for (size_t i = 0; i < dyn_ty->n_assoc_bindings; i++) {
+      d->assoc_bindings[i] = dyn_ty->assoc_bindings[i];
+    }
+    d->n_assoc_bindings = dyn_ty->n_assoc_bindings;
+  }
   StrBuf sb;
   memset(&sb, 0, sizeof(sb));
   sb_puts(&sb, "__lang_dyn_");
-  sb_puts(&sb, trait);
+  sb_puts(&sb, key);
   if (sb.oom || sb.data == NULL) {
     sb_free(&sb);
     m->failed = 1;
-    return NULL;
+    return SIZE_MAX;
   }
   d->enum_name = m_strdup(m, sb.data);
   sb_free(&sb);
-  return d;
+  return idx;
 }
 
-static const char *dyn_enum_name_for_trait(Mono *m, const char *trait) {
-  DynTrait *d = dyn_find_trait(m, trait, 1);
-  return d != NULL ? d->enum_name : NULL;
+static DynTrait *dyn_find_by_enum_name(Mono *m, const char *enum_name,
+                                       size_t *out_idx) {
+  if (out_idx != NULL) {
+    *out_idx = SIZE_MAX;
+  }
+  if (m == NULL || enum_name == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < m->n_dyns; i++) {
+    if (m->dyns[i].enum_name != NULL &&
+        strcmp(m->dyns[i].enum_name, enum_name) == 0) {
+      if (out_idx != NULL) {
+        *out_idx = i;
+      }
+      return &m->dyns[i];
+    }
+  }
+  return NULL;
 }
 
-static int dyn_impl_exists(Mono *m, const char *trait, LangType *concrete,
+static const char *dyn_enum_name_for_type(Mono *m, const LangType *dyn_ty) {
+  size_t idx = dyn_find_or_create(m, dyn_ty);
+  return idx != SIZE_MAX ? m->dyns[idx].enum_name : NULL;
+}
+
+static int dyn_impl_exists(Mono *m, const DynTrait *d, LangType *concrete,
                            LangSpan span) {
-  int found = 0;
-  for (size_t i = 0; i < m->n_orig && !found; i++) {
+  if (m == NULL || d == NULL || d->trait == NULL || concrete == NULL) {
+    return 0;
+  }
+  LangItem *best = NULL;
+  LangType **best_args = NULL;
+  size_t best_ni = 0;
+  int best_spec = -1;
+  for (size_t i = 0; i < m->n_orig; i++) {
     LangItem *it = m->mod->items[i];
     if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
-        strcmp(it->name, trait) != 0 || it->as.methods.for_type == NULL) {
+        strcmp(it->name, d->trait) != 0 || it->as.methods.for_type == NULL) {
       continue;
     }
-    if (it->n_generics > 0) {
-      LangType **tmp = (LangType **)calloc(it->n_generics, sizeof(LangType *));
+    if (it->as.methods.n_trait_args != d->n_trait_args) {
+      continue;
+    }
+    int spec = mono_impl_specificity(it);
+    if (spec < best_spec) {
+      continue;
+    }
+    LangType **tmp = NULL;
+    size_t ni = it->n_generics;
+    int ok = 0;
+    if (ni > 0) {
+      tmp = (LangType **)calloc(ni, sizeof(LangType *));
       if (tmp == NULL) {
         m->failed = 1;
+        free(best_args);
         return 0;
       }
-      int ok = unify_template_type(m, it->as.methods.for_type, concrete, it,
-                                   tmp, it->n_generics);
+      ok = unify_template_type(m, it->as.methods.for_type, concrete, it, tmp,
+                               ni);
       if (ok) {
-        for (size_t k = 0; k < it->n_generics; k++) {
+        for (size_t k = 0; k < ni; k++) {
           if (tmp[k] == NULL) {
             ok = 0;
             break;
           }
         }
       }
-      if (ok) {
-        found = 1;
-        (void)instantiate(m, it, tmp, it->n_generics, span);
-      }
-      free(tmp);
     } else if (mono_type_keys_equal(it->as.methods.for_type, concrete)) {
-      found = 1;
+      ok = 1;
+    }
+    if (ok && d->n_trait_args > 0) {
+      for (size_t a = 0; a < d->n_trait_args && ok; a++) {
+        LangType *ta = it->as.methods.trait_args[a];
+        if (ni > 0 && ta != NULL) {
+          ta = subst_type(m, ta, it, tmp, ni, 0);
+        }
+        ta = map_type(m, ta);
+        if (ta == NULL || !mono_type_keys_equal(ta, d->trait_args[a])) {
+          ok = 0;
+        }
+      }
+    }
+    if (ok && d->n_assoc_bindings > 0) {
+      for (size_t b = 0; b < d->n_assoc_bindings && ok; b++) {
+        const char *an = d->assoc_bindings[b].name;
+        if (an == NULL) {
+          continue;
+        }
+        for (size_t ia = 0; ia < it->as.methods.n_assoc; ia++) {
+          if (it->as.methods.assoc[ia].name != NULL &&
+              strcmp(it->as.methods.assoc[ia].name, an) == 0 &&
+              it->as.methods.assoc[ia].type != NULL) {
+            LangType *have = it->as.methods.assoc[ia].type;
+            if (ni > 0) {
+              have = subst_type(m, have, it, tmp, ni, 0);
+            }
+            have = map_type(m, have);
+            if (have == NULL ||
+                !mono_type_keys_equal(have, d->assoc_bindings[b].type)) {
+              ok = 0;
+            }
+            break;
+          }
+        }
+      }
+    }
+    if (ok) {
+      free(best_args);
+      best = it;
+      best_args = tmp;
+      best_ni = ni;
+      best_spec = spec;
+    } else {
+      free(tmp);
     }
   }
-  return found;
+  if (best != NULL) {
+    if (best_ni > 0) {
+      (void)instantiate(m, best, best_args, best_ni, span);
+    }
+    free(best_args);
+    return 1;
+  }
+  free(best_args);
+  return 0;
 }
 
-static const char *dyn_register_variant(Mono *m, const char *trait,
-                                        LangType *concrete, LangSpan span) {
-  if (m == NULL || trait == NULL || concrete == NULL) {
+static const char *dyn_register_variant_idx(Mono *m, size_t dyn_idx,
+                                            LangType *concrete, LangSpan span) {
+  if (m == NULL || dyn_idx >= m->n_dyns || concrete == NULL) {
     return NULL;
   }
-  DynTrait *d = dyn_find_trait(m, trait, 1);
-  if (d == NULL) {
-    return NULL;
-  }
-  if (!dyn_impl_exists(m, trait, concrete, span)) {
+  DynTrait *d = &m->dyns[dyn_idx];
+  if (!dyn_impl_exists(m, d, concrete, span)) {
     char tb[128];
     lang_type_format(concrete, tb, sizeof(tb));
     m_error(m, span, "E0200",
             "type '%s' does not implement trait '%s' for trait object coercion",
-            tb, trait);
+            tb, d->trait != NULL ? d->trait : "?");
     return NULL;
   }
+  /* Refresh pointer in case instantiate grew m->dyns. */
+  d = &m->dyns[dyn_idx];
   for (size_t i = 0; i < d->n_vars; i++) {
     if (mono_type_keys_equal(d->vars[i].type, concrete)) {
       return d->vars[i].vname;
@@ -1076,6 +1431,139 @@ static const char *dyn_register_variant(Mono *m, const char *trait,
   return v->vname;
 }
 
+static const char *dyn_register_upcast(Mono *m, size_t src_idx,
+                                       size_t dst_idx) {
+  if (m == NULL || src_idx >= m->n_dyns || dst_idx >= m->n_dyns) {
+    return NULL;
+  }
+  for (size_t i = 0; i < m->n_upcasts; i++) {
+    if (m->upcasts[i].src_idx == src_idx && m->upcasts[i].dst_idx == dst_idx) {
+      return m->upcasts[i].fn_name;
+    }
+  }
+  if (m->n_upcasts == m->cap_upcasts) {
+    size_t nc = m->cap_upcasts == 0 ? 4u : m->cap_upcasts * 2u;
+    DynUpcast *grown =
+        (DynUpcast *)realloc(m->upcasts, nc * sizeof(DynUpcast));
+    if (grown == NULL) {
+      m->failed = 1;
+      return NULL;
+    }
+    m->upcasts = grown;
+    m->cap_upcasts = nc;
+  }
+  StrBuf fb;
+  memset(&fb, 0, sizeof(fb));
+  sb_puts(&fb, "__lang_dyn_upcast_");
+  sb_puts(&fb, m->dyns[src_idx].key);
+  sb_puts(&fb, "_to_");
+  sb_puts(&fb, m->dyns[dst_idx].key);
+  if (fb.oom || fb.data == NULL) {
+    sb_free(&fb);
+    m->failed = 1;
+    return NULL;
+  }
+  const char *fname = m_strdup(m, fb.data);
+  sb_free(&fb);
+  DynUpcast *u = &m->upcasts[m->n_upcasts++];
+  u->src_idx = src_idx;
+  u->dst_idx = dst_idx;
+  u->fn_name = fname;
+  return fname;
+}
+
+static LangType *dyn_subst_assoc(Mono *m, LangType *t,
+                                 const LangAssocType *bindings,
+                                 size_t n_bindings, unsigned depth) {
+  if (t == NULL || n_bindings == 0 || depth > 32u) {
+    return t;
+  }
+  if (t->kind == LANG_TYPE_NAMED) {
+    if (t->path.count == 1 && t->path.parts != NULL &&
+        t->path.parts[0] != NULL && t->n_generic_args == 0 && !t->is_dyn) {
+      for (size_t b = 0; b < n_bindings; b++) {
+        if (bindings[b].name != NULL &&
+            strcmp(bindings[b].name, t->path.parts[0]) == 0 &&
+            bindings[b].type != NULL) {
+          return bindings[b].type;
+        }
+      }
+      return t;
+    }
+    if (t->n_generic_args > 0 || t->n_assoc_bindings > 0) {
+      LangType *nt = (LangType *)m_alloc(m, sizeof(LangType));
+      if (nt == NULL) {
+        return t;
+      }
+      *nt = *t;
+      if (t->n_generic_args > 0) {
+        LangType **ga = (LangType **)m_alloc(
+            m, sizeof(LangType *) * t->n_generic_args);
+        if (ga == NULL) {
+          return t;
+        }
+        for (size_t i = 0; i < t->n_generic_args; i++) {
+          ga[i] = dyn_subst_assoc(m, t->generic_args[i], bindings, n_bindings,
+                                  depth + 1u);
+        }
+        nt->generic_args = ga;
+      }
+      if (t->n_assoc_bindings > 0) {
+        LangAssocType *ab = (LangAssocType *)m_alloc(
+            m, sizeof(LangAssocType) * t->n_assoc_bindings);
+        if (ab == NULL) {
+          return t;
+        }
+        for (size_t i = 0; i < t->n_assoc_bindings; i++) {
+          ab[i] = t->assoc_bindings[i];
+          ab[i].type = dyn_subst_assoc(m, t->assoc_bindings[i].type, bindings,
+                                       n_bindings, depth + 1u);
+        }
+        nt->assoc_bindings = ab;
+      }
+      return nt;
+    }
+    return t;
+  }
+  if (t->kind == LANG_TYPE_ARRAY) {
+    LangType *ne =
+        dyn_subst_assoc(m, t->elem, bindings, n_bindings, depth + 1u);
+    if (ne == t->elem) {
+      return t;
+    }
+    LangType *nt = (LangType *)m_alloc(m, sizeof(LangType));
+    if (nt == NULL) {
+      return t;
+    }
+    *nt = *t;
+    nt->elem = ne;
+    return nt;
+  }
+  if (t->kind == LANG_TYPE_FN) {
+    LangType *nt = (LangType *)m_alloc(m, sizeof(LangType));
+    if (nt == NULL) {
+      return t;
+    }
+    *nt = *t;
+    if (t->n_param_types > 0) {
+      LangType **ps = (LangType **)m_alloc(
+          m, sizeof(LangType *) * t->n_param_types);
+      if (ps == NULL) {
+        return t;
+      }
+      for (size_t i = 0; i < t->n_param_types; i++) {
+        ps[i] = dyn_subst_assoc(m, t->param_types[i], bindings, n_bindings,
+                                depth + 1u);
+      }
+      nt->param_types = ps;
+    }
+    nt->return_type =
+        dyn_subst_assoc(m, t->return_type, bindings, n_bindings, depth + 1u);
+    return nt;
+  }
+  return t;
+}
+
 static LangItem *dyn_alloc_item(Mono *m) {
   if (m->n_new == m->cap_new) {
     size_t nc = m->cap_new == 0 ? 16u : m->cap_new * 2u;
@@ -1098,10 +1586,101 @@ static LangItem *dyn_alloc_item(Mono *m) {
   return it;
 }
 
+typedef struct DynMethodEntry {
+  const LangItem *method;
+  const LangItem *owner_trait;
+  LangType **owner_args;
+  size_t n_owner_args;
+} DynMethodEntry;
+
+static void dyn_collect_methods(Mono *m, const LangItem *trait,
+                                LangType **targs, size_t ntargs,
+                                DynMethodEntry *out, size_t *n_out,
+                                size_t cap_out, unsigned depth) {
+  if (trait == NULL || depth > 32u || m->failed) {
+    return;
+  }
+  for (size_t mi = 0; mi < trait->as.methods.n_methods; mi++) {
+    const LangItem *tm = trait->as.methods.methods[mi];
+    if (tm == NULL || tm->kind != LANG_ITEM_FN || tm->name == NULL ||
+        tm->n_generics > 0) {
+      continue;
+    }
+    int dup = 0;
+    for (size_t k = 0; k < *n_out; k++) {
+      if (out[k].method->name != NULL &&
+          strcmp(out[k].method->name, tm->name) == 0) {
+        dup = 1;
+        break;
+      }
+    }
+    if (!dup && *n_out < cap_out) {
+      out[*n_out].method = tm;
+      out[*n_out].owner_trait = trait;
+      out[*n_out].owner_args = targs;
+      out[*n_out].n_owner_args = ntargs;
+      (*n_out)++;
+    }
+  }
+  for (size_t sb = 0; sb < trait->n_supertraits; sb++) {
+    const LangBound *supb = &trait->supertraits[sb];
+    const LangNamePath *sp = &supb->path;
+    const char *sn = sp->count > 0 && sp->parts != NULL
+                         ? sp->parts[sp->count - 1u]
+                         : NULL;
+    const LangItem *sup = find_orig_item(m, LANG_ITEM_TRAIT, sn);
+    if (sup == NULL) {
+      continue;
+    }
+    LangType **sargs = NULL;
+    size_t nsargs = supb->n_type_args;
+    if (nsargs > 0) {
+      sargs = (LangType **)m_alloc(m, sizeof(LangType *) * nsargs);
+      if (sargs == NULL) {
+        return;
+      }
+      for (size_t a = 0; a < nsargs; a++) {
+        LangType *st = supb->type_args[a];
+        if (ntargs > 0) {
+          st = subst_type(m, st, trait, targs, ntargs, 0);
+        }
+        sargs[a] = map_type(m, st);
+      }
+    }
+    dyn_collect_methods(m, sup, sargs, nsargs, out, n_out, cap_out, depth + 1u);
+  }
+}
+
 static void dyn_finish(Mono *m) {
   if (m == NULL || m->failed) {
     return;
   }
+  size_t pre_new = m->n_new;
+  /* Pass 1: propagate concrete variant types along all upcast edges until
+   * fixpoint so every supertrait enum covers all concrete types arriving via
+   * subtrait upcasts. */
+  int changed = 1;
+  while (changed && !m->failed) {
+    changed = 0;
+    for (size_t ui = 0; ui < m->n_upcasts && !m->failed; ui++) {
+      size_t si = m->upcasts[ui].src_idx;
+      size_t di = m->upcasts[ui].dst_idx;
+      size_t src_nv = m->dyns[si].n_vars;
+      for (size_t vi = 0; vi < src_nv && !m->failed; vi++) {
+        LangType *vt = m->dyns[si].vars[vi].type;
+        size_t before = m->dyns[di].n_vars;
+        (void)dyn_register_variant_idx(m, di, vt, (LangSpan){0});
+        if (m->dyns[di].n_vars != before) {
+          changed = 1;
+        }
+      }
+    }
+  }
+  /* Rewrite any generic/blanket impls instantiated during upcast propagation. */
+  for (size_t i = pre_new; i < m->n_new && !m->failed; i++) {
+    rewrite_item(m, m->new_items[i]);
+  }
+  /* Pass 2: emit closed-world enums and per-method dispatch functions. */
   for (size_t di = 0; di < m->n_dyns && !m->failed; di++) {
     DynTrait *d = &m->dyns[di];
     if (d->n_vars == 0) {
@@ -1144,13 +1723,15 @@ static void dyn_finish(Mono *m) {
               d->trait != NULL ? d->trait : "?");
       return;
     }
-    for (size_t mi = 0; mi < trait->as.methods.n_methods && !m->failed;
-         mi++) {
-      const LangItem *tm = trait->as.methods.methods[mi];
-      if (tm == NULL || tm->kind != LANG_ITEM_FN || tm->name == NULL ||
-          tm->n_generics > 0) {
-        continue;
-      }
+    DynMethodEntry methods[64];
+    size_t n_methods = 0;
+    dyn_collect_methods(m, trait, d->trait_args, d->n_trait_args, methods,
+                        &n_methods, 64u, 0);
+    for (size_t mi = 0; mi < n_methods && !m->failed; mi++) {
+      const LangItem *tm = methods[mi].method;
+      const LangItem *otr = methods[mi].owner_trait;
+      LangType **oargs = methods[mi].owner_args;
+      size_t noargs = methods[mi].n_owner_args;
       size_t start = tm->as.fn.n_params > 0 && tm->as.fn.params != NULL &&
                              tm->as.fn.params[0].name != NULL &&
                              strcmp(tm->as.fn.params[0].name, "self") == 0
@@ -1164,7 +1745,7 @@ static void dyn_finish(Mono *m) {
       StrBuf hb;
       memset(&hb, 0, sizeof(hb));
       sb_puts(&hb, "__lang_dyn_");
-      sb_puts(&hb, d->trait);
+      sb_puts(&hb, d->key);
       sb_putc(&hb, '_');
       sb_puts(&hb, tm->name);
       if (hb.oom || hb.data == NULL) {
@@ -1188,14 +1769,29 @@ static void dyn_finish(Mono *m) {
       ps[0].type = self_ty;
       for (size_t p = start; p < tm->as.fn.n_params; p++) {
         ps[1u + (p - start)] = tm->as.fn.params[p];
-        ps[1u + (p - start)].type =
-            map_type(m, tm->as.fn.params[p].type);
+        LangType *pt = tm->as.fn.params[p].type;
+        if (d->n_assoc_bindings > 0) {
+          pt = dyn_subst_assoc(m, pt, d->assoc_bindings, d->n_assoc_bindings,
+                               0);
+        }
+        if (noargs > 0) {
+          pt = subst_type(m, pt, otr, oargs, noargs, 0);
+        }
+        ps[1u + (p - start)].type = map_type(m, pt);
       }
       hf->as.fn.params = ps;
       hf->as.fn.n_params = np;
-      LangType *ret = tm->as.fn.return_type != NULL
-                          ? map_type(m, tm->as.fn.return_type)
-                          : NULL;
+      LangType *ret = tm->as.fn.return_type;
+      if (ret != NULL) {
+        if (d->n_assoc_bindings > 0) {
+          ret = dyn_subst_assoc(m, ret, d->assoc_bindings, d->n_assoc_bindings,
+                                0);
+        }
+        if (noargs > 0) {
+          ret = subst_type(m, ret, otr, oargs, noargs, 0);
+        }
+        ret = map_type(m, ret);
+      }
       hf->as.fn.return_type = ret;
       LangBlock *body = (LangBlock *)m_alloc(m, sizeof(LangBlock));
       LangStmt *mst = (LangStmt *)m_alloc(m, sizeof(LangStmt));
@@ -1263,40 +1859,178 @@ static void dyn_finish(Mono *m) {
         recv->span = tm->span;
         recv->as.ident.name = "__dyn_v";
         LangExpr *mc = (LangExpr *)m_alloc(m, sizeof(LangExpr));
-        LangExpr *fld = (LangExpr *)m_alloc(m, sizeof(LangExpr));
-        if (mc == NULL || fld == NULL) {
+        if (mc == NULL) {
           return;
         }
         memset(mc, 0, sizeof(*mc));
-        memset(fld, 0, sizeof(*fld));
-        fld->kind = LANG_EXPR_FIELD;
-        fld->span = tm->span;
-        fld->as.field.base = recv;
-        fld->as.field.field = tm->name;
-        LangExpr **cargs = NULL;
-        if (tm->as.fn.n_params > start) {
-          size_t na = tm->as.fn.n_params - start;
-          cargs = (LangExpr **)m_alloc(m, sizeof(LangExpr *) * na);
-          if (cargs == NULL) {
+        /* When dispatching on a generic trait (`noargs > 0`), the concrete type
+         * may implement multiple instantiations of the same trait (e.g.
+         * `Convert[i32]` and `Convert[bool]`). Dispatch directly to a
+         * per-(impl, method) standalone function so there is never method-name
+         * ambiguity in VM, second-pass sema, or IR/native lowering. */
+        const char *direct_fn = NULL;
+        if (noargs > 0 && otr != NULL && otr->name != NULL) {
+          LangItem *best_it = NULL;
+          size_t best_idx = 0;
+          LangItem *best_mm = NULL;
+          size_t best_j = 0;
+          LangType **best_iargs = NULL;
+          size_t best_ni = 0;
+          int best_spec = -1;
+          LangType *vt = d->vars[vi].type;
+          for (size_t ii = 0; ii < m->n_orig; ii++) {
+            LangItem *it = m->mod->items[ii];
+            if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+                strcmp(it->name, otr->name) != 0 ||
+                it->as.methods.for_type == NULL ||
+                it->as.methods.n_trait_args != noargs) {
+              continue;
+            }
+            int spec = mono_impl_specificity(it);
+            if (spec < best_spec) {
+              continue;
+            }
+            LangType **tmp = NULL;
+            size_t ni = it->n_generics;
+            int ok = 0;
+            if (ni > 0) {
+              tmp = (LangType **)calloc(ni, sizeof(LangType *));
+              if (tmp == NULL) {
+                m->failed = 1;
+                free(best_iargs);
+                return;
+              }
+              ok = unify_template_type(m, it->as.methods.for_type, vt, it, tmp,
+                                       ni);
+              if (ok) {
+                for (size_t k = 0; k < ni; k++) {
+                  if (tmp[k] == NULL) {
+                    ok = 0;
+                    break;
+                  }
+                }
+              }
+            } else if (mono_type_keys_equal(it->as.methods.for_type, vt)) {
+              ok = 1;
+            }
+            if (ok) {
+              for (size_t a = 0; a < noargs && ok; a++) {
+                LangType *ta = it->as.methods.trait_args[a];
+                if (ni > 0 && ta != NULL) {
+                  ta = subst_type(m, ta, it, tmp, ni, 0);
+                }
+                ta = map_type(m, ta);
+                if (ta == NULL || !mono_type_keys_equal(ta, oargs[a])) {
+                  ok = 0;
+                }
+              }
+            }
+            if (!ok) {
+              free(tmp);
+              continue;
+            }
+            LangItem *mm = NULL;
+            size_t mj = 0;
+            for (size_t j = 0; j < it->as.methods.n_methods; j++) {
+              LangItem *cand = it->as.methods.methods[j];
+              if (cand != NULL && cand->kind == LANG_ITEM_FN &&
+                  cand->name != NULL && strcmp(cand->name, tm->name) == 0) {
+                mm = cand;
+                mj = j;
+                break;
+              }
+            }
+            if (mm == NULL && tm->as.fn.body != NULL) {
+              mm = (LangItem *)(uintptr_t)tm;
+              mj = mi;
+            }
+            if (mm != NULL && spec > best_spec) {
+              free(best_iargs);
+              best_it = it;
+              best_idx = ii;
+              best_mm = mm;
+              best_j = mj;
+              best_iargs = tmp;
+              best_ni = ni;
+              best_spec = spec;
+            } else {
+              free(tmp);
+            }
+          }
+          if (best_it != NULL && best_mm != NULL &&
+              best_mm->as.fn.body != NULL) {
+            LangItem *inst_fn = mono_instantiate_impl_method(
+                m, best_it, best_idx, best_mm, best_j, best_iargs, best_ni,
+                NULL, 0);
+            if (inst_fn != NULL) {
+              direct_fn = inst_fn->name;
+              rewrite_item(m, inst_fn);
+            }
+          }
+          free(best_iargs);
+        }
+        if (direct_fn != NULL) {
+          LangExpr *callee_id = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+          size_t na = (tm->as.fn.n_params - start) + 1u;
+          LangExpr **cargs = (LangExpr **)m_alloc(m, sizeof(LangExpr *) * na);
+          if (callee_id == NULL || cargs == NULL) {
             return;
           }
-          for (size_t a = 0; a < na; a++) {
-            cargs[a] = (LangExpr *)m_alloc(m, sizeof(LangExpr));
-            if (cargs[a] == NULL) {
+          memset(callee_id, 0, sizeof(*callee_id));
+          callee_id->kind = LANG_EXPR_IDENT;
+          callee_id->span = tm->span;
+          callee_id->as.ident.name = direct_fn;
+          cargs[0] = recv;
+          for (size_t a = 0; a < tm->as.fn.n_params - start; a++) {
+            cargs[1u + a] = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+            if (cargs[1u + a] == NULL) {
               return;
             }
-            memset(cargs[a], 0, sizeof(LangExpr));
-            cargs[a]->kind = LANG_EXPR_IDENT;
-            cargs[a]->span = tm->span;
-            cargs[a]->as.ident.name =
-                tm->as.fn.params[start + a].name;
+            memset(cargs[1u + a], 0, sizeof(LangExpr));
+            cargs[1u + a]->kind = LANG_EXPR_IDENT;
+            cargs[1u + a]->span = tm->span;
+            cargs[1u + a]->as.ident.name = tm->as.fn.params[start + a].name;
           }
+          mc->kind = LANG_EXPR_CALL;
+          mc->span = tm->span;
+          mc->as.call.callee = callee_id;
+          mc->as.call.args = cargs;
+          mc->as.call.n_args = na;
+        } else {
+          LangExpr *fld = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+          if (fld == NULL) {
+            return;
+          }
+          memset(fld, 0, sizeof(*fld));
+          fld->kind = LANG_EXPR_FIELD;
+          fld->span = tm->span;
+          fld->as.field.base = recv;
+          fld->as.field.field = tm->name;
+          LangExpr **cargs = NULL;
+          if (tm->as.fn.n_params > start) {
+            size_t na = tm->as.fn.n_params - start;
+            cargs = (LangExpr **)m_alloc(m, sizeof(LangExpr *) * na);
+            if (cargs == NULL) {
+              return;
+            }
+            for (size_t a = 0; a < na; a++) {
+              cargs[a] = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+              if (cargs[a] == NULL) {
+                return;
+              }
+              memset(cargs[a], 0, sizeof(LangExpr));
+              cargs[a]->kind = LANG_EXPR_IDENT;
+              cargs[a]->span = tm->span;
+              cargs[a]->as.ident.name =
+                  tm->as.fn.params[start + a].name;
+            }
+          }
+          mc->kind = LANG_EXPR_CALL;
+          mc->span = tm->span;
+          mc->as.call.callee = fld;
+          mc->as.call.args = cargs;
+          mc->as.call.n_args = tm->as.fn.n_params - start;
         }
-        mc->kind = LANG_EXPR_CALL;
-        mc->span = tm->span;
-        mc->as.call.callee = fld;
-        mc->as.call.args = cargs;
-        mc->as.call.n_args = tm->as.fn.n_params - start;
         rst->as.return_stmt.value = mc;
         LangStmt **ab_stmts =
             (LangStmt **)m_alloc(m, sizeof(LangStmt *));
@@ -1319,6 +2053,123 @@ static void dyn_finish(Mono *m) {
       body->count = 1;
       hf->as.fn.body = body;
     }
+  }
+  /* Pass 3: emit upcast converter functions (`dyn Sub` -> `dyn Super`). */
+  for (size_t ui = 0; ui < m->n_upcasts && !m->failed; ui++) {
+    DynTrait *src = &m->dyns[m->upcasts[ui].src_idx];
+    DynTrait *dst = &m->dyns[m->upcasts[ui].dst_idx];
+    if (src->n_vars == 0 || dst->n_vars == 0) {
+      continue;
+    }
+    LangItem *uf = dyn_alloc_item(m);
+    if (uf == NULL) {
+      return;
+    }
+    uf->kind = LANG_ITEM_FN;
+    uf->name = m->upcasts[ui].fn_name;
+    LangParam *ps = (LangParam *)m_alloc(m, sizeof(LangParam));
+    if (ps == NULL) {
+      return;
+    }
+    memset(ps, 0, sizeof(*ps));
+    ps[0].name = "self";
+    ps[0].type = make_named_type(m, src->enum_name, (LangSpan){0});
+    uf->as.fn.params = ps;
+    uf->as.fn.n_params = 1;
+    uf->as.fn.return_type = make_named_type(m, dst->enum_name, (LangSpan){0});
+    LangBlock *body = (LangBlock *)m_alloc(m, sizeof(LangBlock));
+    LangStmt *mst = (LangStmt *)m_alloc(m, sizeof(LangStmt));
+    LangExpr *scrut = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+    LangMatchArm *arms =
+        (LangMatchArm *)m_alloc(m, sizeof(LangMatchArm) * src->n_vars);
+    if (body == NULL || mst == NULL || scrut == NULL || arms == NULL) {
+      return;
+    }
+    memset(body, 0, sizeof(*body));
+    memset(mst, 0, sizeof(*mst));
+    memset(scrut, 0, sizeof(*scrut));
+    memset(arms, 0, sizeof(LangMatchArm) * src->n_vars);
+    scrut->kind = LANG_EXPR_IDENT;
+    scrut->as.ident.name = "self";
+    mst->kind = LANG_STMT_MATCH;
+    mst->as.match_stmt.scrutinee = scrut;
+    for (size_t vi = 0; vi < src->n_vars; vi++) {
+      const char *dst_vname = NULL;
+      for (size_t k = 0; k < dst->n_vars; k++) {
+        if (mono_type_keys_equal(dst->vars[k].type, src->vars[vi].type)) {
+          dst_vname = dst->vars[k].vname;
+          break;
+        }
+      }
+      if (dst_vname == NULL) {
+        m->failed = 1;
+        return;
+      }
+      LangMatchArm *arm = &arms[vi];
+      arm->pattern.kind = LANG_PAT_PATH;
+      const char **pp = (const char **)m_alloc(m, 2u * sizeof(const char *));
+      if (pp == NULL) {
+        return;
+      }
+      pp[0] = src->enum_name;
+      pp[1] = src->vars[vi].vname;
+      arm->pattern.path.parts = pp;
+      arm->pattern.path.count = 2;
+      arm->pattern.subpatterns = (LangPattern *)m_alloc(m, sizeof(LangPattern));
+      if (arm->pattern.subpatterns == NULL) {
+        return;
+      }
+      memset(arm->pattern.subpatterns, 0, sizeof(LangPattern));
+      arm->pattern.subpatterns[0].kind = LANG_PAT_IDENT;
+      arm->pattern.subpatterns[0].name = "__dyn_v";
+      arm->pattern.n_subpatterns = 1;
+
+      LangBlock *ab = (LangBlock *)m_alloc(m, sizeof(LangBlock));
+      LangStmt *rst = (LangStmt *)m_alloc(m, sizeof(LangStmt));
+      LangExpr *call = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+      LangExpr *callee = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+      LangExpr *arg = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+      LangExpr **cargs = (LangExpr **)m_alloc(m, sizeof(LangExpr *));
+      const char **dp = (const char **)m_alloc(m, 2u * sizeof(const char *));
+      LangStmt **ab_stmts = (LangStmt **)m_alloc(m, sizeof(LangStmt *));
+      if (ab == NULL || rst == NULL || call == NULL || callee == NULL ||
+          arg == NULL || cargs == NULL || dp == NULL || ab_stmts == NULL) {
+        return;
+      }
+      memset(ab, 0, sizeof(*ab));
+      memset(rst, 0, sizeof(*rst));
+      memset(call, 0, sizeof(*call));
+      memset(callee, 0, sizeof(*callee));
+      memset(arg, 0, sizeof(*arg));
+      dp[0] = dst->enum_name;
+      dp[1] = dst_vname;
+      callee->kind = LANG_EXPR_PATH;
+      callee->as.path.path.parts = dp;
+      callee->as.path.path.count = 2;
+      arg->kind = LANG_EXPR_IDENT;
+      arg->as.ident.name = "__dyn_v";
+      cargs[0] = arg;
+      call->kind = LANG_EXPR_CALL;
+      call->as.call.callee = callee;
+      call->as.call.args = cargs;
+      call->as.call.n_args = 1;
+      rst->kind = LANG_STMT_RETURN;
+      rst->as.return_stmt.value = call;
+      ab_stmts[0] = rst;
+      ab->stmts = ab_stmts;
+      ab->count = 1;
+      arm->block = ab;
+    }
+    mst->as.match_stmt.arms = arms;
+    mst->as.match_stmt.n_arms = src->n_vars;
+    LangStmt **b_stmts = (LangStmt **)m_alloc(m, sizeof(LangStmt *));
+    if (b_stmts == NULL) {
+      return;
+    }
+    b_stmts[0] = mst;
+    body->stmts = b_stmts;
+    body->count = 1;
+    uf->as.fn.body = body;
   }
 }
 
@@ -1377,6 +2228,32 @@ static LangItem *resolve_generic_type(Mono *m, const LangType *t,
 
 /* ---- deep cloning with type substitution ------------------------------- */
 
+static const char *mono_resolve_assoc_type_name(Mono *m, const LangItem *owner,
+                                                LangType **args, size_t n_args,
+                                                const char *gname,
+                                                const char *assoc) {
+  if (m == NULL || owner == NULL || gname == NULL || assoc == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < owner->n_generics && i < n_args; i++) {
+    if (owner->generics[i].name != NULL &&
+        strcmp(owner->generics[i].name, gname) == 0 && args[i] != NULL) {
+      LangType *res = mono_resolve_assoc_projection(
+          m, &owner->generics[i], assoc, args[i], 0);
+      if (res == NULL) {
+        return NULL;
+      }
+      res = map_type(m, res);
+      if (res != NULL && res->kind == LANG_TYPE_NAMED && res->path.count > 0 &&
+          res->path.parts != NULL) {
+        return res->path.parts[res->path.count - 1u];
+      }
+      return NULL;
+    }
+  }
+  return NULL;
+}
+
 static LangPattern *clone_pattern(Mono *m, const LangPattern *p,
                                   const LangItem *owner, LangType **args,
                                   size_t n_args) {
@@ -1389,6 +2266,34 @@ static LangPattern *clone_pattern(Mono *m, const LangPattern *p,
   }
   *np = *p;
   np->path = clone_path(m, &p->path);
+  if (np->kind == LANG_PAT_PATH && np->path.parts != NULL && owner != NULL) {
+    if (np->path.count == 3 && np->path.parts[0] != NULL &&
+        np->path.parts[1] != NULL && np->path.parts[2] != NULL) {
+      const char *resolved = mono_resolve_assoc_type_name(
+          m, owner, args, n_args, np->path.parts[0], np->path.parts[1]);
+      if (resolved != NULL) {
+        const char **parts =
+            (const char **)m_alloc(m, 2u * sizeof(const char *));
+        if (parts == NULL) {
+          return NULL;
+        }
+        parts[0] = resolved;
+        parts[1] = np->path.parts[2];
+        np->path.parts = parts;
+        np->path.count = 2;
+      }
+    } else if (np->path.count == 2 && np->path.parts[0] != NULL &&
+               np->path.parts[1] != NULL) {
+      const char *resolved = mono_resolve_assoc_type_name(
+          m, owner, args, n_args, np->path.parts[0], np->path.parts[1]);
+      if (resolved != NULL) {
+        np->kind = LANG_PAT_STRUCT;
+        np->name = resolved;
+        np->path.parts = NULL;
+        np->path.count = 0;
+      }
+    }
+  }
   if (p->n_subpatterns > 0 && p->subpatterns != NULL) {
     LangPattern *subs =
         (LangPattern *)m_alloc(m, sizeof(LangPattern) * p->n_subpatterns);
@@ -1419,6 +2324,7 @@ static LangExpr *clone_expr(Mono *m, const LangExpr *e, const LangItem *owner,
   }
   *ne = *e;
   ne->type = subst_type(m, e->type, owner, args, n_args, 0);
+  ne->dyn_coerce = subst_type(m, e->dyn_coerce, owner, args, n_args, 0);
   switch (e->kind) {
     case LANG_EXPR_INT:
     case LANG_EXPR_FLOAT:
@@ -1428,6 +2334,26 @@ static LangExpr *clone_expr(Mono *m, const LangExpr *e, const LangItem *owner,
       break;
     case LANG_EXPR_PATH:
       ne->as.path.path = clone_path(m, &e->as.path.path);
+      if (owner != NULL && ne->as.path.path.count == 3 &&
+          ne->as.path.path.parts != NULL &&
+          ne->as.path.path.parts[0] != NULL &&
+          ne->as.path.path.parts[1] != NULL &&
+          ne->as.path.path.parts[2] != NULL) {
+        const char *resolved = mono_resolve_assoc_type_name(
+            m, owner, args, n_args, ne->as.path.path.parts[0],
+            ne->as.path.path.parts[1]);
+        if (resolved != NULL) {
+          const char **parts =
+              (const char **)m_alloc(m, 2u * sizeof(const char *));
+          if (parts == NULL) {
+            return NULL;
+          }
+          parts[0] = resolved;
+          parts[1] = ne->as.path.path.parts[2];
+          ne->as.path.path.parts = parts;
+          ne->as.path.path.count = 2;
+        }
+      }
       break;
     case LANG_EXPR_UNARY:
       ne->as.unary.operand =
@@ -1448,6 +2374,25 @@ static LangExpr *clone_expr(Mono *m, const LangExpr *e, const LangItem *owner,
     case LANG_EXPR_CALL: {
       ne->as.call.callee =
           clone_expr(m, e->as.call.callee, owner, args, n_args);
+      /* Rewrite `U::Out(args...)` struct constructor calls when `U::Out`
+       * resolves to a concrete struct name. */
+      if (owner != NULL && ne->as.call.callee != NULL &&
+          ne->as.call.callee->kind == LANG_EXPR_PATH &&
+          ne->as.call.callee->as.path.path.count == 2 &&
+          ne->as.call.callee->as.path.path.parts != NULL &&
+          ne->as.call.callee->as.path.path.parts[0] != NULL &&
+          ne->as.call.callee->as.path.path.parts[1] != NULL) {
+        const char *resolved = mono_resolve_assoc_type_name(
+            m, owner, args, n_args, ne->as.call.callee->as.path.path.parts[0],
+            ne->as.call.callee->as.path.path.parts[1]);
+        if (resolved != NULL) {
+          LangSpan csp = ne->as.call.callee->span;
+          memset(ne->as.call.callee, 0, sizeof(LangExpr));
+          ne->as.call.callee->kind = LANG_EXPR_IDENT;
+          ne->as.call.callee->span = csp;
+          ne->as.call.callee->as.ident.name = resolved;
+        }
+      }
       if (e->as.call.n_type_args > 0 && e->as.call.type_args != NULL) {
         LangType **ta = (LangType **)m_alloc(
             m, sizeof(LangType *) * e->as.call.n_type_args);
@@ -3087,11 +4032,24 @@ static LangExpr *rewrite_call(Mono *m, Env *env, LangExpr *e,
       return e;
     }
     if (recv != NULL && mname != NULL) {
-      int rewritten = 0;
-      for (size_t i = 0; i < m->n_orig && !rewritten && !m->failed; i++) {
+      /* Pick the highest-specificity matching impl (concrete > parameterized
+       * nominal > blanket) so blanket specialization works regardless of
+       * declaration order and never instantiates a shadowed blanket impl. */
+      LangItem *best_it = NULL;
+      size_t best_i = 0;
+      LangItem *best_mm = NULL;
+      size_t best_j = 0;
+      LangType **best_iargs = NULL;
+      size_t best_ni = 0;
+      int best_spec = -1;
+      for (size_t i = 0; i < m->n_orig && !m->failed; i++) {
         LangItem *it = m->mod->items[i];
         if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
             strcmp(it->name, "From") == 0) {
+          continue;
+        }
+        int spec = mono_impl_specificity(it);
+        if (spec < best_spec) {
           continue;
         }
         size_t ni = it->n_generics;
@@ -3149,51 +4107,63 @@ static LangExpr *rewrite_call(Mono *m, Env *env, LangExpr *e,
             }
           }
         }
-        if (mm != NULL && !rewritten) {
-          size_t pstart = 0;
-          if (mm->as.fn.n_params > 0 && mm->as.fn.params != NULL &&
-              mm->as.fn.params[0].name != NULL &&
-              strcmp(mm->as.fn.params[0].name, "self") == 0) {
-            pstart = 1;
-          }
-          size_t nm = mm->n_generics;
-          if (nm > 0) {
-            LangType **margs = (LangType **)calloc(nm, sizeof(LangType *));
-            if (margs == NULL) {
-              m->failed = 1;
-              break;
-            }
+        if (mm != NULL && spec > best_spec) {
+          free(best_iargs);
+          best_it = it;
+          best_i = i;
+          best_mm = mm;
+          best_j = chosen_j;
+          best_iargs = iargs;
+          best_ni = ni;
+          best_spec = spec;
+        } else {
+          free(iargs);
+        }
+      }
+      int rewritten = 0;
+      if (best_it != NULL && best_mm != NULL && !m->failed) {
+        size_t pstart = 0;
+        if (best_mm->as.fn.n_params > 0 && best_mm->as.fn.params != NULL &&
+            best_mm->as.fn.params[0].name != NULL &&
+            strcmp(best_mm->as.fn.params[0].name, "self") == 0) {
+          pstart = 1;
+        }
+        size_t nm = best_mm->n_generics;
+        if (nm > 0) {
+          LangType **margs = (LangType **)calloc(nm, sizeof(LangType *));
+          if (margs == NULL) {
+            m->failed = 1;
+          } else {
             int full = 1;
             int explicit_margs =
-                e->as.call.n_type_args == nm &&
-                e->as.call.type_args != NULL;
+                e->as.call.n_type_args == nm && e->as.call.type_args != NULL;
             if (explicit_margs) {
               for (size_t k = 0; k < nm; k++) {
                 margs[k] = map_type(m, e->as.call.type_args[k]);
               }
             } else {
               for (size_t a = 0; a < e->as.call.n_args; a++) {
-                if (pstart + a >= mm->as.fn.n_params) {
+                if (pstart + a >= best_mm->as.fn.n_params) {
                   break;
                 }
-                LangType *pt = mm->as.fn.params[pstart + a].type;
-                if (ni > 0) {
-                  pt = subst_type(m, pt, it, iargs, ni, 0);
+                LangType *pt = best_mm->as.fn.params[pstart + a].type;
+                if (best_ni > 0) {
+                  pt = subst_type(m, pt, best_it, best_iargs, best_ni, 0);
                 }
                 LangType *at = e->as.call.args[a]->type;
                 if (at == NULL) {
                   at = infer_expr_type(m, env, e->as.call.args[a]);
                 }
                 if (at != NULL && pt != NULL) {
-                  (void)unify_template_type(m, pt, at, mm, margs, nm);
+                  (void)unify_template_type(m, pt, at, best_mm, margs, nm);
                 }
               }
-              LangType *rt = mm->as.fn.return_type;
-              if (ni > 0) {
-                rt = subst_type(m, rt, it, iargs, ni, 0);
+              LangType *rt = best_mm->as.fn.return_type;
+              if (best_ni > 0) {
+                rt = subst_type(m, rt, best_it, best_iargs, best_ni, 0);
               }
               if (rt != NULL && expected != NULL) {
-                (void)unify_template_type(m, rt, expected, mm, margs, nm);
+                (void)unify_template_type(m, rt, expected, best_mm, margs, nm);
               }
             }
             for (size_t k = 0; k < nm; k++) {
@@ -3204,7 +4174,8 @@ static LangExpr *rewrite_call(Mono *m, Env *env, LangExpr *e,
             }
             if (full) {
               LangItem *inst = mono_instantiate_impl_method(
-                  m, it, i, mm, chosen_j, iargs, ni, margs, nm);
+                  m, best_it, best_i, best_mm, best_j, best_iargs, best_ni,
+                  margs, nm);
               if (inst != NULL) {
                 LangExpr **newargs = (LangExpr **)m_alloc(
                     m, sizeof(LangExpr *) * (e->as.call.n_args + 1u));
@@ -3233,17 +4204,12 @@ static LangExpr *rewrite_call(Mono *m, Env *env, LangExpr *e,
               }
             }
             free(margs);
-            break;
           }
-          if (ni > 0) {
-            (void)instantiate(m, it, iargs, ni, e->span);
-            rewritten = 0; /* dispatch still resolved by IR/VM */
-            break;
-          }
-          break;
+        } else if (best_ni > 0) {
+          (void)instantiate(m, best_it, best_iargs, best_ni, e->span);
         }
-        free(iargs);
       }
+      free(best_iargs);
       if (rewritten) {
         if (e->type != NULL) {
           e->type = map_type(m, e->type);
@@ -3605,10 +4571,24 @@ static void rewrite_expr_inner(Mono *m, Env *env, LangExpr *e,
     case LANG_EXPR_BLOCK:
       rewrite_block(m, env, e->as.block.block);
       break;
-    case LANG_EXPR_CAST:
+    case LANG_EXPR_CAST: {
+      LangType *orig_target = e->as.cast.type;
       rewrite_expr(m, env, e->as.cast.operand, NULL);
       rewrite_type_ptr(m, &e->as.cast.type);
+      if (!m->failed &&
+          ((orig_target != NULL && orig_target->is_dyn) ||
+           type_is_dyn_enum(e->as.cast.type))) {
+        LangType *dst = e->as.cast.type;
+        LangExpr *op = e->as.cast.operand;
+        if (op != NULL) {
+          *e = *op;
+          e->dyn_coerce = NULL;
+          dyn_apply_coerce(m, env, e, dst);
+          return;
+        }
+      }
       break;
+    }
     case LANG_EXPR_TRY: {
       rewrite_expr(m, env, e->as.try_expr.operand, NULL);
       LangExpr *op = e->as.try_expr.operand;
@@ -3663,29 +4643,62 @@ static void dyn_apply_coerce(Mono *m, Env *env, LangExpr *e,
     return;
   }
   actual = map_type(m, actual);
-  if (actual->is_dyn) {
-    return;
-  }
-  if (type_is_dyn_enum(target) && actual->kind == LANG_TYPE_NAMED &&
-      actual->path.count > 0 && actual->path.parts != NULL &&
-      actual->path.parts[actual->path.count - 1u] != NULL &&
-      strcmp(actual->path.parts[actual->path.count - 1u],
-             target->path.parts[target->path.count - 1u]) == 0) {
-    return;
-  }
-  const char *trait = target->path.count > 0 && target->path.parts != NULL
-                          ? target->path.parts[target->path.count - 1u]
-                          : NULL;
-  if (trait != NULL && strncmp(trait, "__lang_dyn_", 11) == 0) {
-    trait += 11;
-  }
-  if (trait == NULL) {
+  LangType *dst_mapped = map_type(m, target);
+  if (dst_mapped == NULL || !type_is_dyn_enum(dst_mapped)) {
     m_error(m, e->span, "E0200", "invalid trait object type");
     return;
   }
-  const char *enum_name = dyn_enum_name_for_trait(m, trait);
-  const char *vname = dyn_register_variant(m, trait, actual, e->span);
-  if (m->failed || enum_name == NULL || vname == NULL) {
+  const char *dst_enum =
+      dst_mapped->path.parts[dst_mapped->path.count - 1u];
+  size_t dst_idx = SIZE_MAX;
+  if (dyn_find_by_enum_name(m, dst_enum, &dst_idx) == NULL ||
+      dst_idx == SIZE_MAX) {
+    m_error(m, e->span, "E0200", "unknown trait object enum '%s'", dst_enum);
+    return;
+  }
+  /* Trait-object supertrait upcast (`dyn Sub` -> `dyn Super`). */
+  if (type_is_dyn_enum(actual)) {
+    const char *src_enum = actual->path.parts[actual->path.count - 1u];
+    if (strcmp(src_enum, dst_enum) == 0) {
+      return;
+    }
+    size_t src_idx = SIZE_MAX;
+    if (dyn_find_by_enum_name(m, src_enum, &src_idx) == NULL ||
+        src_idx == SIZE_MAX) {
+      m_error(m, e->span, "E0200", "unknown source trait object enum '%s'",
+              src_enum);
+      return;
+    }
+    const char *ufn = dyn_register_upcast(m, src_idx, dst_idx);
+    if (m->failed || ufn == NULL) {
+      return;
+    }
+    LangExpr *inner = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+    LangExpr *callee = (LangExpr *)m_alloc(m, sizeof(LangExpr));
+    LangExpr **args = (LangExpr **)m_alloc(m, sizeof(LangExpr *));
+    if (inner == NULL || callee == NULL || args == NULL) {
+      m->failed = 1;
+      return;
+    }
+    *inner = *e;
+    inner->dyn_coerce = NULL;
+    memset(callee, 0, sizeof(*callee));
+    callee->kind = LANG_EXPR_IDENT;
+    callee->span = e->span;
+    callee->as.ident.name = ufn;
+    args[0] = inner;
+    LangSpan sp = e->span;
+    memset(e, 0, sizeof(*e));
+    e->kind = LANG_EXPR_CALL;
+    e->span = sp;
+    e->as.call.callee = callee;
+    e->as.call.args = args;
+    e->as.call.n_args = 1;
+    e->type = make_named_type(m, dst_enum, sp);
+    return;
+  }
+  const char *vname = dyn_register_variant_idx(m, dst_idx, actual, e->span);
+  if (m->failed || vname == NULL) {
     return;
   }
   LangExpr *inner = (LangExpr *)m_alloc(m, sizeof(LangExpr));
@@ -3707,7 +4720,7 @@ static void dyn_apply_coerce(Mono *m, Env *env, LangExpr *e,
     m->failed = 1;
     return;
   }
-  parts[0] = enum_name;
+  parts[0] = dst_enum;
   parts[1] = vname;
   callee->kind = LANG_EXPR_PATH;
   callee->span = e->span;
@@ -3722,7 +4735,7 @@ static void dyn_apply_coerce(Mono *m, Env *env, LangExpr *e,
   e->as.call.callee = callee;
   e->as.call.args = args;
   e->as.call.n_args = 1;
-  e->type = make_named_type(m, enum_name, sp);
+  e->type = make_named_type(m, dst_enum, sp);
 }
 
 static void rewrite_expr(Mono *m, Env *env, LangExpr *e,
@@ -3758,7 +4771,8 @@ static int type_has_generic_names(Mono *m, LangType *t, LangItem *owner,
   if (t == NULL || depth > 32u) {
     return 0;
   }
-  if (t->kind == LANG_TYPE_NAMED && t->path.count == 1 &&
+  if (t->kind == LANG_TYPE_NAMED &&
+      (t->path.count == 1 || t->path.count == 2) &&
       t->path.parts != NULL && t->path.parts[0] != NULL) {
     for (size_t i = 0; i < owner->n_generics; i++) {
       if (owner->generics[i].name != NULL &&
@@ -3766,10 +4780,12 @@ static int type_has_generic_names(Mono *m, LangType *t, LangItem *owner,
         return 1;
       }
     }
-    for (size_t i = 0; i < owner->as.methods.n_assoc; i++) {
-      if (owner->as.methods.assoc[i].name != NULL &&
-          strcmp(owner->as.methods.assoc[i].name, t->path.parts[0]) == 0) {
-        return 1;
+    if (t->path.count == 1) {
+      for (size_t i = 0; i < owner->as.methods.n_assoc; i++) {
+        if (owner->as.methods.assoc[i].name != NULL &&
+            strcmp(owner->as.methods.assoc[i].name, t->path.parts[0]) == 0) {
+          return 1;
+        }
       }
     }
   }
@@ -3778,6 +4794,12 @@ static int type_has_generic_names(Mono *m, LangType *t, LangItem *owner,
   }
   for (size_t i = 0; i < t->n_generic_args; i++) {
     if (type_has_generic_names(m, t->generic_args[i], owner, depth + 1u)) {
+      return 1;
+    }
+  }
+  for (size_t i = 0; i < t->n_assoc_bindings; i++) {
+    if (type_has_generic_names(m, t->assoc_bindings[i].type, owner,
+                               depth + 1u)) {
       return 1;
     }
   }
@@ -3981,6 +5003,11 @@ int lang_monomorphize_module(LangModule *module, int rewrite_str_ops,
     }
   }
   size_t created = m.n_new;
+  for (size_t i = 0; i < m.n_dyns; i++) {
+    free(m.dyns[i].vars);
+  }
+  free(m.dyns);
+  free(m.upcasts);
   free(m.insts);
   free(m.new_items);
   if (out_created != NULL) {

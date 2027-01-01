@@ -194,26 +194,33 @@ rules. Syntax productions are in `grammar/grammar.ebnf`; type structure is in
   declared associated type with `type Item = ConcreteType;` (`E0200` for
   missing or undeclared bindings); trait signatures are checked after
   substituting trait type arguments and associated bindings. Generic-bound
-  projections (`U::Item`) resolve through the bound trait and a matching impl;
+  projections (`U::Item`, including through supertrait bounds) resolve in
+  nested type, expression path/constructor, and match pattern positions;
   missing/invalid projections report `E0200`/`E0100`.
-- Coherence and orphan rules: at most one impl per `(trait, concrete type)`,
-  including generic/concrete overlap (`impl[T] Trait for Boxed[T]` overlaps
-  `impl Trait for Boxed[i32]`), blanket overlap (`impl[U] Trait for U`), and
-  conflicts are rejected (`E0100`). Blanket impls are accepted; no
-  specialization override exists. An impl must be local to the module of the
-  trait or implementing nominal type (`E0200` foreign orphan impl).
+- Coherence and orphan rules: at most one non-blanket impl per `(trait,
+  concrete type)` (duplicate impls, duplicate blanket impls, and overlapping
+  non-blanket impls such as `impl[T] Trait for Boxed[T]` vs `impl Trait for
+  Boxed[i32]` are rejected with `E0100`). A concrete or parameterized nominal
+  impl may specialize a blanket impl (`impl[U] Trait for U`) of the same trait,
+  selected by specificity (`concrete > parameterized nominal > blanket`) across
+  direct calls, generic bounds, associated-type projections, and trait objects.
+  An impl must be local to the module of the trait or implementing nominal type
+  (`E0200` foreign orphan impl).
 - Static dispatch resolves the unique impl method for the receiver's concrete
   type and lowers through hidden per-impl functions. Generic receivers require
   a declared bound (`E0200` otherwise); ambiguity is `E0200`, missing methods
   `E0100`. Generic-trait default method bodies are attached/substituted to
   impls, and explicit method type arguments (`c.put[bool](x)`) are checked for
   arity (`E0201`) and threaded through monomorphization.
-- Trait objects: `dyn Trait` denotes a closed-world object-safe trait object
-  (generic traits, associated types, supertraits and generic methods are
-  rejected with `E0200`). Concrete values coerce when an impl exists (otherwise
-  `E0200`); method calls dispatch dynamically through a synthesized tagged
-  enum, giving VM/native parity without a stable vtable ABI. Trait objects
-  cannot themselves be impl targets (`E0200`).
+- Trait objects: `dyn Trait`, `dyn Trait[T]`, and `dyn Trait[Item = U]` denote
+  closed-world trait objects with tagged dynamic dispatch. Traits with
+  associated types require explicit bindings on the trait object (`E0200` if
+  omitted or mismatched); associated-type projections (`dyn Trait[Item =
+  U]::Item` and alias projections) resolve to the bound type. Supertrait
+  methods are callable on `dyn Sub`, and `dyn Sub` upcasts implicitly or via
+  `as dyn Super` (unrelated trait upcasts are rejected with `E0200`). Generic
+  methods remain rejected on trait objects (`E0200`), wrong trait arity is
+  `E0201`, and trait objects cannot themselves be impl targets (`E0200`).
 - Generic `From` impls: `impl[T] From for Wrap[T] { fn from(x: T) -> Wrap[T]
   { ... } }` are discovered by unifying the impl target with the destination
   error type at `?` sites, specialized into a concrete impl before IR/VM/

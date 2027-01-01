@@ -1,0 +1,6 @@
+// test: duplicate blanket impls for the same trait are rejected as E0100
+// expect-error: E0100
+trait Show { fn show() -> i32; }
+impl[U] Show for U { fn show() -> i32 { return 1; } }
+impl[V] Show for V { fn show() -> i32 { return 2; } }
+fn main() -> i32 { return 0; }

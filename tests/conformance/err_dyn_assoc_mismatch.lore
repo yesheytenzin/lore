@@ -1,0 +1,7 @@
+// test: trait object associated-type mismatch is rejected as E0200
+// expect-error: E0200
+trait Getter { type Item; fn get() -> Item; }
+struct Flag { b: bool }
+impl Getter for Flag { type Item = bool; fn get() -> bool { return self.b; } }
+fn use_it(g: dyn Getter[Item = i32]) -> i32 { return g.get(); }
+fn main() -> i32 { return use_it(Flag(true)); }

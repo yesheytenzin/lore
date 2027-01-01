@@ -30,10 +30,12 @@ typing rules are added with each feature and linked from `features.toml`.
 ## §03.2 Generic parameters and bounds
 
 `fn name[T, U: Trait](...) -> R`; type arguments explicit at call/type sites
-(`name[i64](...)`). Static-dispatch traits only: one impl per `(trait, type)`,
-coherence and orphan checks, closed-world blanket impls, and `dyn Trait`
-trait objects with tagged dynamic dispatch (generic/associated/supertrait
-object forms rejected); no stable vtable ABI yet. Monomorphization is cached by `(template, type args)`; code-size
+(`name[i64](...)`). Static-dispatch traits with coherence and orphan checks,
+blanket impls with specificity-ordered specialization (concrete > parameterized
+nominal > blanket), associated-type projections across nested type/path/pattern
+positions, and closed-world `dyn Trait` / `dyn Trait[T, Item = U]` trait
+objects with tagged dynamic dispatch, associated-type projections, and
+supertrait upcasts; no open-world vtable ABI yet. Monomorphization is cached by `(template, type args)`; code-size
 mode may share instantiations via dictionaries where semantics allow. The
 current implementation monomorphizes eagerly per reachable use in the
 frontend/IR pipeline into concrete IR/VM/native items shared by identical

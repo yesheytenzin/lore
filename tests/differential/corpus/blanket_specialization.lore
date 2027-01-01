@@ -1,0 +1,60 @@
+// test: blanket impl specialization selected by specificity across direct, generic-bound and dyn dispatch
+// expect-exit: 0
+trait Describe {
+  fn tag() -> i32;
+  fn doubled() -> i32 { return self.tag() * 2; }
+}
+
+impl[U] Describe for U {
+  fn tag() -> i32 { return 10; }
+}
+
+struct Plain { x: i32 }
+struct Special { x: i32 }
+struct Boxed[T] { v: T }
+
+impl Describe for Special {
+  fn tag() -> i32 { return self.x + 90; }
+}
+
+impl[T] Describe for Boxed[T] {
+  fn tag() -> i32 { return 50; }
+}
+
+fn via_bound[X: Describe](x: X) -> i32 { return x.tag(); }
+fn via_dyn(d: dyn Describe) -> i32 { return d.tag(); }
+
+trait Kind {
+  type Out;
+  fn val() -> Out;
+}
+impl[U] Kind for U {
+  type Out = i32;
+  fn val() -> i32 { return 1; }
+}
+struct Flag { b: bool }
+impl Kind for Flag {
+  type Out = bool;
+  fn val() -> bool { return self.b; }
+}
+fn get_kind[U: Kind](x: U) -> U::Out { return x.val(); }
+
+fn main() -> i32 {
+  Plain p = Plain(1);
+  Special s = Special(9);
+  Boxed[i32] bx = Boxed[i32](3);
+  print_i32(p.tag()); print_str(":");
+  print_i32(s.tag()); print_str(":");
+  print_i32(bx.tag()); print_str(":");
+  print_i32(s.doubled()); print_str(":");
+  print_i32(via_bound(p)); print_str(":");
+  print_i32(via_bound(s)); print_str(":");
+  print_i32(via_bound(bx)); print_str(":");
+  print_i32(via_dyn(p)); print_str(":");
+  print_i32(via_dyn(s)); print_str(":");
+  print_i32(via_dyn(bx)); print_str(":");
+  print_i32(get_kind(p)); print_str(":");
+  if get_kind(Flag(true)) { print_i32(1); } else { print_i32(0); }
+  print_nl();
+  return 0;
+}

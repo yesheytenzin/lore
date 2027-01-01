@@ -308,13 +308,61 @@ void lang_type_format(const LangType *type, char *buf, size_t cap) {
   const char *cp = type->is_copy ? "copy " : "";
   const char *vw = type->is_view ? (type->view_mut ? "view mut " : "view ") : "";
   if (type->is_dyn) {
-    snprintf(buf, cap, "%s%sdyn ", lin, cp);
-    size_t du = strlen(buf);
-    char inner[96];
-    LangType tmp = *type;
-    tmp.is_dyn = 0;
-    lang_type_format(&tmp, inner, sizeof(inner));
-    snprintf(buf + du, cap - du, "%s", inner);
+    size_t du = 0;
+    int pn = snprintf(buf, cap, "%s%s%sdyn ", lin, cp, vw);
+    if (pn > 0) {
+      du = (size_t)pn < cap ? (size_t)pn : cap - 1u;
+    }
+    for (size_t i = 0; i < type->path.count && du < cap - 1u; i++) {
+      const char *part =
+          type->path.parts[i] != NULL ? type->path.parts[i] : "?";
+      int n = snprintf(buf + du, cap - du, "%s%s", i == 0 ? "" : "::", part);
+      if (n > 0) {
+        size_t add = (size_t)n;
+        du = du + add < cap ? du + add : cap - 1u;
+      }
+    }
+    if ((type->n_generic_args > 0 || type->n_assoc_bindings > 0) &&
+        du < cap - 1u) {
+      int n = snprintf(buf + du, cap - du, "[");
+      if (n > 0) {
+        du = du + (size_t)n < cap ? du + (size_t)n : cap - 1u;
+      }
+      int first = 1;
+      for (size_t i = 0; i < type->n_generic_args && du < cap - 1u; i++) {
+        char arg[128];
+        lang_type_format(type->generic_args[i], arg, sizeof(arg));
+        n = snprintf(buf + du, cap - du, "%s%s", first ? "" : ", ", arg);
+        first = 0;
+        if (n > 0) {
+          size_t add = (size_t)n;
+          du = du + add < cap ? du + add : cap - 1u;
+        }
+      }
+      for (size_t i = 0; i < type->n_assoc_bindings && du < cap - 1u; i++) {
+        char arg[128];
+        lang_type_format(type->assoc_bindings[i].type, arg, sizeof(arg));
+        const char *an = type->assoc_bindings[i].name != NULL
+                             ? type->assoc_bindings[i].name
+                             : "?";
+        n = snprintf(buf + du, cap - du, "%s%s = %s", first ? "" : ", ", an,
+                     arg);
+        first = 0;
+        if (n > 0) {
+          size_t add = (size_t)n;
+          du = du + add < cap ? du + add : cap - 1u;
+        }
+      }
+      if (du < cap - 1u) {
+        int cn = snprintf(buf + du, cap - du, "]");
+        if (cn > 0) {
+          du = du + (size_t)cn < cap ? du + (size_t)cn : cap - 1u;
+        }
+      }
+    }
+    if (type->dyn_proj_assoc != NULL && du < cap - 1u) {
+      snprintf(buf + du, cap - du, "::%s", type->dyn_proj_assoc);
+    }
     return;
   }
   if (prim != NULL) {

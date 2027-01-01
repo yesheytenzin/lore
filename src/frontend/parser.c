@@ -522,24 +522,152 @@ static LangType *parse_type(Parser *p) {
     if (tok_is_ident(p, tok, "dyn") &&
         peek_at(p, 1)->kind == LANG_TOK_IDENT) {
       advance(p); /* dyn */
-      LangType *inner = parse_type(p);
-      if (inner == NULL) {
-        depth_pop(p);
-        return NULL;
-      }
-      if (inner->kind != LANG_TYPE_NAMED || inner->is_dyn) {
+      if (tok_is_ident(p, peek(p), "dyn")) {
         parse_error_at(p, tok, "E0200",
                        "expected trait name after 'dyn'");
         depth_pop(p);
         return NULL;
       }
-      inner->is_dyn = 1;
-      cur = inner;
+      LangNamePath tpath = parse_path(p);
+      if (p->failed) {
+        depth_pop(p);
+        return NULL;
+      }
+      cur = new_type(p, LANG_TYPE_NAMED,
+                     span_join(tok_span(tok), tpath.span));
+      if (cur == NULL) {
+        depth_pop(p);
+        return NULL;
+      }
+      cur->path = tpath;
+      cur->is_dyn = 1;
       cur->is_view = is_view;
       cur->view_mut = view_mut;
-      depth_pop(p);
-      return cur;
-    }
+      /* Optional generic arguments and/or associated-type bindings:
+       * `dyn Trait[T, Item = U]`. Distinguish from array suffixes `dyn T[N]`
+       * / `dyn T[]` by checking the token after `[`. */
+      if (check(p, LANG_TOK_LBRACKET) &&
+          peek_at(p, 1)->kind != LANG_TOK_INT &&
+          peek_at(p, 1)->kind != LANG_TOK_RBRACKET) {
+        advance(p); /* '[' */
+        LangType **gargs = NULL;
+        size_t ng = 0;
+        size_t capg = 0;
+        LangAssocType *abinds = NULL;
+        size_t na = 0;
+        size_t capa = 0;
+        while (!p->failed && !check(p, LANG_TOK_RBRACKET) &&
+               !check(p, LANG_TOK_EOF)) {
+          if (peek(p)->kind == LANG_TOK_IDENT &&
+              peek_at(p, 1)->kind == LANG_TOK_EQ) {
+            const LangToken *an_tok = advance(p);
+            const char *an = copy_token_text(p, an_tok);
+            advance(p); /* '=' */
+            LangType *at = parse_type(p);
+            if (p->failed || an == NULL || at == NULL) {
+              free(gargs);
+              free(abinds);
+              depth_pop(p);
+              return NULL;
+            }
+            if (na == capa) {
+              size_t nc = capa == 0 ? 4u : capa * 2u;
+              LangAssocType *gr = (LangAssocType *)realloc(
+                  abinds, nc * sizeof(LangAssocType));
+              if (gr == NULL) {
+                free(gargs);
+                free(abinds);
+                parse_oom(p);
+                depth_pop(p);
+                return NULL;
+              }
+              abinds = gr;
+              capa = nc;
+            }
+            abinds[na].name = an;
+            abinds[na].span = span_join(tok_span(an_tok), at->span);
+            abinds[na].type = at;
+            na++;
+          } else {
+            LangType *ga = parse_type(p);
+            if (p->failed || ga == NULL) {
+              free(gargs);
+              free(abinds);
+              depth_pop(p);
+              return NULL;
+            }
+            if (ng == capg) {
+              size_t nc = capg == 0 ? 4u : capg * 2u;
+              LangType **gr =
+                  (LangType **)realloc(gargs, nc * sizeof(LangType *));
+              if (gr == NULL) {
+                free(gargs);
+                free(abinds);
+                parse_oom(p);
+                depth_pop(p);
+                return NULL;
+              }
+              gargs = gr;
+              capg = nc;
+            }
+            gargs[ng++] = ga;
+          }
+          if (!match(p, LANG_TOK_COMMA)) {
+            break;
+          }
+        }
+        const LangToken *rb = expect_tok(p, LANG_TOK_RBRACKET, "']'");
+        if (p->failed || rb == NULL) {
+          free(gargs);
+          free(abinds);
+          depth_pop(p);
+          return NULL;
+        }
+        cur->span = span_join(cur->span, tok_span(rb));
+        if (ng > 0) {
+          LangType **ag = (LangType **)lang_arena_alloc(
+              p->arena, sizeof(LangType *) * ng);
+          if (ag == NULL) {
+            free(gargs);
+            free(abinds);
+            parse_oom(p);
+            depth_pop(p);
+            return NULL;
+          }
+          memcpy(ag, gargs, sizeof(LangType *) * ng);
+          cur->generic_args = ag;
+          cur->n_generic_args = ng;
+        }
+        if (na > 0) {
+          LangAssocType *aa = (LangAssocType *)lang_arena_alloc(
+              p->arena, sizeof(LangAssocType) * na);
+          if (aa == NULL) {
+            free(gargs);
+            free(abinds);
+            parse_oom(p);
+            depth_pop(p);
+            return NULL;
+          }
+          memcpy(aa, abinds, sizeof(LangAssocType) * na);
+          cur->assoc_bindings = aa;
+          cur->n_assoc_bindings = na;
+        }
+        free(gargs);
+        free(abinds);
+      }
+      /* Optional associated-type projection on a trait object:
+       * `dyn Getter[Item = i32]::Item`. */
+      if (!p->failed && match(p, LANG_TOK_COLONCOLON)) {
+        const LangToken *pn =
+            expect_tok(p, LANG_TOK_IDENT, "associated type name");
+        if (p->failed || pn == NULL) {
+          depth_pop(p);
+          return NULL;
+        }
+        cur->dyn_proj_assoc = copy_token_text(p, pn);
+        cur->span = span_join(cur->span, tok_span(pn));
+      }
+    } else {
     const char *first_name = NULL;
     LangNamePath path = parse_path_after_ident(p, NULL, &first_name);
     (void)first_name;
@@ -563,8 +691,9 @@ static LangType *parse_type(Parser *p) {
       }
       cur->path = path;
     }
-    cur->is_view = is_view;
-    cur->view_mut = view_mut;
+      cur->is_view = is_view;
+      cur->view_mut = view_mut;
+    }
   } else {
     parse_error_at(p, tok, "E0001", "expected type, found %s",
                    lang_token_kind_name(tok->kind));
@@ -2103,6 +2232,11 @@ static int looks_like_local_decl(Parser *p) {
     if (depth != 0) {
       return 0;
     }
+  }
+  while (i + 1u < p->n_tokens &&
+         p->tokens[i].kind == LANG_TOK_COLONCOLON &&
+         p->tokens[i + 1u].kind == LANG_TOK_IDENT) {
+    i += 2u;
   }
   if (i >= p->n_tokens) {
     return 0;

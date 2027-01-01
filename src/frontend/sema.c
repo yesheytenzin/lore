@@ -444,6 +444,32 @@ static int sema_type_equal(const LangType *a, const LangType *b) {
           return 0;
         }
       }
+      if (a->n_assoc_bindings != b->n_assoc_bindings) {
+        return 0;
+      }
+      for (size_t i = 0; i < a->n_assoc_bindings; i++) {
+        const char *an = a->assoc_bindings[i].name;
+        int matched = 0;
+        for (size_t j = 0; j < b->n_assoc_bindings; j++) {
+          if (an != NULL && b->assoc_bindings[j].name != NULL &&
+              strcmp(an, b->assoc_bindings[j].name) == 0 &&
+              sema_type_equal(a->assoc_bindings[i].type,
+                              b->assoc_bindings[j].type)) {
+            matched = 1;
+            break;
+          }
+        }
+        if (!matched) {
+          return 0;
+        }
+      }
+      if ((a->dyn_proj_assoc == NULL) != (b->dyn_proj_assoc == NULL)) {
+        return 0;
+      }
+      if (a->dyn_proj_assoc != NULL &&
+          strcmp(a->dyn_proj_assoc, b->dyn_proj_assoc) != 0) {
+        return 0;
+      }
       return 1;
     case LANG_TYPE_ARRAY:
       /* `view [T]` is an unsized slice view that matches any sized view of
@@ -529,6 +555,57 @@ static int sema_user_declares_box(Sema *s) {
   return 0;
 }
 
+static int sema_trait_check_dyn_safe(Sema *s, LangItem *trait, const char *root_tn,
+                                     const LangType *dyn_t, unsigned depth) {
+  if (trait == NULL || depth > 32u) {
+    return 1;
+  }
+  for (size_t m = 0; m < trait->as.methods.n_methods; m++) {
+    LangItem *tm = trait->as.methods.methods[m];
+    if (tm != NULL && tm->kind == LANG_ITEM_FN && tm->n_generics > 0) {
+      sema_error(s, dyn_t->span, "E0200",
+                 "trait object '%s' cannot use generic method '%s'",
+                 root_tn != NULL ? root_tn : "?",
+                 tm->name != NULL ? tm->name : "?");
+      return 0;
+    }
+  }
+  for (size_t a = 0; a < trait->as.methods.n_assoc; a++) {
+    const char *an = trait->as.methods.assoc[a].name;
+    if (an == NULL) {
+      continue;
+    }
+    int bound = 0;
+    for (size_t j = 0; j < dyn_t->n_assoc_bindings; j++) {
+      if (dyn_t->assoc_bindings[j].name != NULL &&
+          strcmp(dyn_t->assoc_bindings[j].name, an) == 0 &&
+          dyn_t->assoc_bindings[j].type != NULL) {
+        bound = 1;
+        break;
+      }
+    }
+    if (!bound) {
+      sema_error(s, dyn_t->span, "E0200",
+                 "trait object '%s' requires associated type binding '%s'",
+                 root_tn != NULL ? root_tn : "?", an);
+      return 0;
+    }
+  }
+  for (size_t sb = 0; sb < trait->n_supertraits; sb++) {
+    const char *sn = trait->supertraits[sb].path.count > 0 &&
+                             trait->supertraits[sb].path.parts != NULL
+                         ? trait->supertraits[sb]
+                               .path.parts[trait->supertraits[sb].path.count - 1u]
+                         : NULL;
+    LangItem *sup = sema_find_trait_item(s, sn);
+    if (sup != NULL &&
+        !sema_trait_check_dyn_safe(s, sup, root_tn, dyn_t, depth + 1u)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static LangType *sema_resolve_type(Sema *s, LangType *t) {
   if (s->failed || t == NULL) {
     return NULL;
@@ -557,11 +634,6 @@ static LangType *sema_resolve_type(Sema *s, LangType *t) {
         return NULL;
       }
       if (t->is_dyn) {
-        if (t->n_generic_args != 0) {
-          sema_error(s, t->span, "E0201",
-                     "trait objects do not take type arguments here");
-          return NULL;
-        }
         const char *tn = t->path.parts[t->path.count - 1u];
         LangItem *trait = sema_find_trait_item(s, tn);
         if (trait == NULL) {
@@ -570,35 +642,81 @@ static LangType *sema_resolve_type(Sema *s, LangType *t) {
                      tn != NULL ? tn : "?");
           return NULL;
         }
-        if (trait->n_generics > 0) {
-          sema_error(s, t->span, "E0200",
-                     "trait object '%s' cannot use a generic trait",
-                     tn != NULL ? tn : "?");
+        if (t->n_generic_args != trait->n_generics) {
+          sema_error(s, t->span, "E0201",
+                     "trait object '%s' expects %zu type argument(s), got %zu",
+                     tn != NULL ? tn : "?", trait->n_generics,
+                     t->n_generic_args);
           return NULL;
         }
-        if (trait->as.methods.n_assoc > 0) {
-          sema_error(s, t->span, "E0200",
-                     "trait object '%s' cannot use a trait with associated "
-                     "types", tn != NULL ? tn : "?");
+        for (size_t i = 0; i < t->n_generic_args; i++) {
+          LangType *ga = sema_resolve_type(s, t->generic_args[i]);
+          if (ga == NULL) {
+            return NULL;
+          }
+          t->generic_args[i] = ga;
+        }
+        for (size_t i = 0; i < t->n_assoc_bindings; i++) {
+          const char *an = t->assoc_bindings[i].name;
+          for (size_t prev = 0; prev < i; prev++) {
+            if (an != NULL && t->assoc_bindings[prev].name != NULL &&
+                strcmp(an, t->assoc_bindings[prev].name) == 0) {
+              sema_error(s, t->assoc_bindings[i].span, "E0100",
+                         "duplicate associated type binding '%s' in trait "
+                         "object '%s'",
+                         an, tn != NULL ? tn : "?");
+              return NULL;
+            }
+          }
+          if (!sema_trait_declares_assoc(s, trait, an)) {
+            sema_error(s, t->assoc_bindings[i].span, "E0200",
+                       "trait '%s' has no associated type '%s'",
+                       tn != NULL ? tn : "?", an != NULL ? an : "?");
+            return NULL;
+          }
+          LangType *at = sema_resolve_type(s, t->assoc_bindings[i].type);
+          if (at == NULL) {
+            return NULL;
+          }
+          t->assoc_bindings[i].type = at;
+        }
+        if (!sema_trait_check_dyn_safe(s, trait, tn, t, 0)) {
           return NULL;
         }
-        if (trait->n_supertraits > 0) {
-          sema_error(s, t->span, "E0200",
-                     "trait object '%s' does not support supertraits yet",
-                     tn != NULL ? tn : "?");
+        if (t->dyn_proj_assoc != NULL) {
+          for (size_t i = 0; i < t->n_assoc_bindings; i++) {
+            if (t->assoc_bindings[i].name != NULL &&
+                strcmp(t->assoc_bindings[i].name, t->dyn_proj_assoc) == 0) {
+              return t->assoc_bindings[i].type;
+            }
+          }
+          sema_error(s, t->span, "E0100",
+                     "trait object '%s' has no associated type '%s'",
+                     tn != NULL ? tn : "?", t->dyn_proj_assoc);
           return NULL;
         }
-        for (size_t m = 0; m < trait->as.methods.n_methods; m++) {
-          LangItem *tm = trait->as.methods.methods[m];
-          if (tm != NULL && tm->kind == LANG_ITEM_FN && tm->n_generics > 0) {
-            sema_error(s, t->span, "E0200",
-                       "trait object '%s' cannot use generic method '%s'",
-                       tn != NULL ? tn : "?",
-                       tm->name != NULL ? tm->name : "?");
+        return t;
+      }
+      if (t->path.count == 2 && t->path.parts != NULL &&
+          t->path.parts[0] != NULL && t->path.parts[1] != NULL) {
+        SemaSymbol *asym = find_type_symbol(s, t->path.parts[0]);
+        if (asym != NULL && asym->kind == SYM_TYPE_ALIAS) {
+          LangType *resolved = sema_resolve_alias_symbol(s, asym);
+          if (resolved != NULL && resolved->is_dyn) {
+            for (size_t i = 0; i < resolved->n_assoc_bindings; i++) {
+              if (resolved->assoc_bindings[i].name != NULL &&
+                  strcmp(resolved->assoc_bindings[i].name,
+                         t->path.parts[1]) == 0 &&
+                  resolved->assoc_bindings[i].type != NULL) {
+                return resolved->assoc_bindings[i].type;
+              }
+            }
+            sema_error(s, t->span, "E0100",
+                       "trait object alias '%s' has no associated type '%s'",
+                       t->path.parts[0], t->path.parts[1]);
             return NULL;
           }
         }
-        return t;
       }
       if (t->path.count == 2 && t->path.parts != NULL &&
           t->path.parts[0] != NULL && t->path.parts[1] != NULL) {
@@ -887,6 +1005,47 @@ static int sema_is_fn_generic(const LangType *t, const LangItem *fn) {
   return 0;
 }
 
+static int sema_type_mentions_owner_generic(const LangType *t,
+                                            const LangItem *owner) {
+  if (t == NULL || owner == NULL || owner->n_generics == 0) {
+    return 0;
+  }
+  if (t->kind == LANG_TYPE_NAMED) {
+    if ((t->path.count == 1 || t->path.count == 2) &&
+        t->path.parts != NULL && t->path.parts[0] != NULL) {
+      for (size_t i = 0; i < owner->n_generics; i++) {
+        if (owner->generics[i].name != NULL &&
+            strcmp(owner->generics[i].name, t->path.parts[0]) == 0) {
+          return 1;
+        }
+      }
+    }
+    for (size_t i = 0; i < t->n_generic_args; i++) {
+      if (sema_type_mentions_owner_generic(t->generic_args[i], owner)) {
+        return 1;
+      }
+    }
+    for (size_t i = 0; i < t->n_assoc_bindings; i++) {
+      if (sema_type_mentions_owner_generic(t->assoc_bindings[i].type, owner)) {
+        return 1;
+      }
+    }
+    return 0;
+  }
+  if (t->kind == LANG_TYPE_ARRAY) {
+    return sema_type_mentions_owner_generic(t->elem, owner);
+  }
+  if (t->kind == LANG_TYPE_FN) {
+    for (size_t i = 0; i < t->n_param_types; i++) {
+      if (sema_type_mentions_owner_generic(t->param_types[i], owner)) {
+        return 1;
+      }
+    }
+    return sema_type_mentions_owner_generic(t->return_type, owner);
+  }
+  return 0;
+}
+
 static int sema_unify_pattern(Sema *s, const LangType *pat,
                               const LangType *actual, const LangItem *owner,
                               LangType **targs, size_t n_targs);
@@ -951,31 +1110,58 @@ static LangType *sema_subst_type(Sema *s, LangType *t, LangItem *fn,
     if (t->path.count == 1 && t->path.parts != NULL && fn != NULL) {
       for (size_t i = 0; i < fn->n_generics; i++) {
         if (strcmp(fn->generics[i].name, t->path.parts[0]) == 0) {
-          if (i < n_targs) {
+          if (i < n_targs && targs[i] != NULL) {
             return targs[i];
           }
           return t;
         }
       }
     }
-    if (t->n_generic_args > 0) {
+    if (t->n_generic_args > 0 || t->n_assoc_bindings > 0) {
       LangType *c = sema_copy_type(s, t);
       if (c == NULL) {
         return NULL;
       }
-      LangType **args = (LangType **)sema_alloc(
-          s, sizeof(LangType *) * t->n_generic_args);
-      if (args == NULL) {
-        return NULL;
-      }
-      for (size_t i = 0; i < t->n_generic_args; i++) {
-        args[i] = sema_subst_type(s, t->generic_args[i], fn, targs, n_targs,
-                                  depth + 1u);
-        if (args[i] == NULL) {
+      if (t->n_generic_args > 0) {
+        LangType **args = (LangType **)sema_alloc(
+            s, sizeof(LangType *) * t->n_generic_args);
+        if (args == NULL) {
           return NULL;
         }
+        for (size_t i = 0; i < t->n_generic_args; i++) {
+          args[i] = sema_subst_type(s, t->generic_args[i], fn, targs, n_targs,
+                                    depth + 1u);
+          if (args[i] == NULL) {
+            return NULL;
+          }
+        }
+        c->generic_args = args;
       }
-      c->generic_args = args;
+      if (t->n_assoc_bindings > 0) {
+        LangAssocType *ab = (LangAssocType *)sema_alloc(
+            s, sizeof(LangAssocType) * t->n_assoc_bindings);
+        if (ab == NULL) {
+          return NULL;
+        }
+        for (size_t i = 0; i < t->n_assoc_bindings; i++) {
+          ab[i] = t->assoc_bindings[i];
+          ab[i].type = sema_subst_type(s, t->assoc_bindings[i].type, fn, targs,
+                                       n_targs, depth + 1u);
+          if (ab[i].type == NULL) {
+            return NULL;
+          }
+        }
+        c->assoc_bindings = ab;
+      }
+      if (c->is_dyn && c->dyn_proj_assoc != NULL) {
+        for (size_t i = 0; i < c->n_assoc_bindings; i++) {
+          if (c->assoc_bindings[i].name != NULL &&
+              strcmp(c->assoc_bindings[i].name, c->dyn_proj_assoc) == 0 &&
+              c->assoc_bindings[i].type != NULL) {
+            return c->assoc_bindings[i].type;
+          }
+        }
+      }
       return c;
     }
     return t;
@@ -1046,12 +1232,24 @@ static int sema_type_contains_generic(Sema *s, const LangType *t) {
   if (s == NULL || t == NULL) {
     return 0;
   }
-  if (sema_type_is_generic_param(s, t)) {
+  if (t->is_deferred || sema_type_is_generic_param(s, t)) {
     return 1;
   }
   if (t->kind == LANG_TYPE_NAMED) {
+    if (t->path.count == 2 && t->path.parts != NULL &&
+        t->path.parts[0] != NULL) {
+      SemaSymbol *gs = find_type_symbol(s, t->path.parts[0]);
+      if (gs != NULL && gs->kind == SYM_GENERIC_PARAM) {
+        return 1;
+      }
+    }
     for (size_t i = 0; i < t->n_generic_args; i++) {
       if (sema_type_contains_generic(s, t->generic_args[i])) {
+        return 1;
+      }
+    }
+    for (size_t i = 0; i < t->n_assoc_bindings; i++) {
+      if (sema_type_contains_generic(s, t->assoc_bindings[i].type)) {
         return 1;
       }
     }
@@ -1328,9 +1526,35 @@ static int sema_unify_pattern(Sema *s, const LangType *pat,
   return sema_type_equal(pat, actual);
 }
 
-static int sema_trait_declares_assoc(Sema *s, LangItem *trait,
-                                     const char *assoc) {
-  if (trait == NULL || assoc == NULL) {
+/* Impl specificity rank for blanket specialization:
+ *   0 = blanket impl (`impl[U] Trait for U` where `for_type` is a bare impl
+ *       generic parameter)
+ *   1 = parameterized nominal/compound impl (`impl[T] Trait for Boxed[T]`)
+ *   2 = concrete impl (`impl Trait for S`) */
+static int sema_impl_specificity(const LangItem *impl) {
+  if (impl == NULL || impl->kind != LANG_ITEM_IMPL) {
+    return 0;
+  }
+  if (impl->n_generics == 0) {
+    return 2;
+  }
+  const LangType *ft = impl->as.methods.for_type;
+  if (ft != NULL && ft->kind == LANG_TYPE_NAMED && !ft->is_dyn &&
+      ft->n_generic_args == 0 && ft->path.count == 1 &&
+      ft->path.parts != NULL && ft->path.parts[0] != NULL) {
+    for (size_t k = 0; k < impl->n_generics; k++) {
+      if (impl->generics[k].name != NULL &&
+          strcmp(impl->generics[k].name, ft->path.parts[0]) == 0) {
+        return 0;
+      }
+    }
+  }
+  return 1;
+}
+
+static int sema_trait_declares_assoc_depth(Sema *s, LangItem *trait,
+                                           const char *assoc, unsigned depth) {
+  if (trait == NULL || assoc == NULL || depth > 32u) {
     return 0;
   }
   for (size_t i = 0; i < trait->as.methods.n_assoc; i++) {
@@ -1339,13 +1563,76 @@ static int sema_trait_declares_assoc(Sema *s, LangItem *trait,
       return 1;
     }
   }
-  (void)s;
+  for (size_t sb = 0; sb < trait->n_supertraits; sb++) {
+    const char *sn = sema_bound_trait_name(&trait->supertraits[sb]);
+    LangItem *sup = sema_find_trait_item(s, sn);
+    if (sup != NULL &&
+        sema_trait_declares_assoc_depth(s, sup, assoc, depth + 1u)) {
+      return 1;
+    }
+  }
   return 0;
 }
 
+static int sema_trait_declares_assoc(Sema *s, LangItem *trait,
+                                     const char *assoc) {
+  return sema_trait_declares_assoc_depth(s, trait, assoc, 0);
+}
+
+/* Find the trait (either `trait` itself or one of its supertraits) that
+ * directly declares associated type `assoc`, computing its substituted trait
+ * type arguments relative to `trait_args`. */
+static LangItem *sema_trait_find_assoc_owner(
+    Sema *s, LangItem *trait, LangType **trait_args, size_t n_trait_args,
+    const char *assoc, LangType ***out_args, size_t *out_n_args,
+    unsigned depth) {
+  if (trait == NULL || assoc == NULL || depth > 32u) {
+    return NULL;
+  }
+  for (size_t i = 0; i < trait->as.methods.n_assoc; i++) {
+    if (trait->as.methods.assoc[i].name != NULL &&
+        strcmp(trait->as.methods.assoc[i].name, assoc) == 0) {
+      if (out_args != NULL) {
+        *out_args = trait_args;
+      }
+      if (out_n_args != NULL) {
+        *out_n_args = n_trait_args;
+      }
+      return trait;
+    }
+  }
+  for (size_t sb = 0; sb < trait->n_supertraits; sb++) {
+    LangBound *supb = &trait->supertraits[sb];
+    const char *sn = sema_bound_trait_name(supb);
+    LangItem *sup = sema_find_trait_item(s, sn);
+    if (sup == NULL) {
+      continue;
+    }
+    LangType **sargs = NULL;
+    size_t nsargs = supb->n_type_args;
+    if (nsargs > 0) {
+      sargs = (LangType **)sema_alloc(s, sizeof(LangType *) * nsargs);
+      if (sargs == NULL) {
+        return NULL;
+      }
+      for (size_t a = 0; a < nsargs; a++) {
+        sargs[a] = sema_subst_type(s, supb->type_args[a], trait, trait_args,
+                                   n_trait_args, depth + 1u);
+      }
+    }
+    LangItem *found = sema_trait_find_assoc_owner(
+        s, sup, sargs, nsargs, assoc, out_args, out_n_args, depth + 1u);
+    if (found != NULL) {
+      return found;
+    }
+  }
+  return NULL;
+}
+
 /* Resolve a generic-bound associated-type projection `U::Assoc` against the
- * concrete type substituted for `U`: find the matching impl of the bounding
- * trait and substitute its associated-type binding. */
+ * concrete type substituted for `U`: find the highest-specificity matching
+ * impl of the bounding trait (or its supertrait) and substitute its
+ * associated-type binding. */
 static LangType *sema_resolve_assoc_projection(Sema *s, LangItem *owner,
                                                size_t gidx, const char *assoc,
                                                const LangType *actual,
@@ -1361,36 +1648,44 @@ static LangType *sema_resolve_assoc_projection(Sema *s, LangItem *owner,
     LangBound *bound = &gp->bounds[b];
     const char *tn = sema_bound_trait_name(bound);
     LangItem *trait = sema_find_trait_item(s, tn);
-    if (trait == NULL || !sema_trait_declares_assoc(s, trait, assoc)) {
+    if (trait == NULL) {
       continue;
     }
+    LangType **bargs = NULL;
+    size_t nbargs = bound->n_type_args;
+    if (nbargs > 0) {
+      bargs = (LangType **)sema_alloc(s, sizeof(LangType *) * nbargs);
+      if (bargs == NULL) {
+        return NULL;
+      }
+      for (size_t a = 0; a < nbargs; a++) {
+        bargs[a] = sema_subst_type(s, bound->type_args[a], owner, owner_targs,
+                                   n_owner_targs, depth + 1u);
+      }
+    }
+    LangType **want_args = NULL;
+    size_t n_want_args = 0;
+    LangItem *decl_trait = sema_trait_find_assoc_owner(
+        s, trait, bargs, nbargs, assoc, &want_args, &n_want_args, depth + 1u);
+    if (decl_trait == NULL || decl_trait->name == NULL) {
+      continue;
+    }
+    LangType *best = NULL;
+    int best_spec = -1;
     for (size_t i = 0; i < s->mod->n_items; i++) {
       LangItem *it = s->mod->items[i];
       if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
-          strcmp(it->name, tn) != 0) {
+          strcmp(it->name, decl_trait->name) != 0) {
+        continue;
+      }
+      int spec = sema_impl_specificity(it);
+      if (spec < best_spec) {
         continue;
       }
       size_t ni = it->n_generics;
       LangType **tmp = NULL;
       int match = 0;
       if (ni > 0) {
-        if (it->as.methods.for_type->kind == LANG_TYPE_NAMED &&
-            it->as.methods.for_type->n_generic_args == 0 &&
-            it->as.methods.for_type->path.count == 1 &&
-            it->as.methods.for_type->path.parts != NULL) {
-          int is_param = 0;
-          for (size_t k = 0; k < ni; k++) {
-            if (it->generics[k].name != NULL &&
-                strcmp(it->generics[k].name,
-                       it->as.methods.for_type->path.parts[0]) == 0) {
-              is_param = 1;
-              break;
-            }
-          }
-          if (!is_param) {
-            continue;
-          }
-        }
         tmp = (LangType **)calloc(ni, sizeof(LangType *));
         if (tmp == NULL) {
           return NULL;
@@ -1412,19 +1707,16 @@ static LangType *sema_resolve_assoc_projection(Sema *s, LangItem *owner,
         free(tmp);
         continue;
       }
-      if (bound->n_type_args != it->as.methods.n_trait_args) {
+      if (n_want_args != it->as.methods.n_trait_args) {
         free(tmp);
         continue;
       }
       int args_ok = 1;
-      for (size_t a = 0; a < bound->n_type_args && args_ok; a++) {
-        LangType *want = sema_subst_type(s, bound->type_args[a], owner,
-                                         owner_targs, n_owner_targs,
-                                         depth + 1u);
+      for (size_t a = 0; a < n_want_args && args_ok; a++) {
+        LangType *want = want_args[a];
         LangType *have = sema_subst_type(s, it->as.methods.trait_args[a], it,
                                          tmp, ni, depth + 1u);
-        if (want == NULL || have == NULL ||
-            !sema_type_equal(want, have)) {
+        if (want == NULL || have == NULL || !sema_type_equal(want, have)) {
           args_ok = 0;
         }
       }
@@ -1440,11 +1732,17 @@ static LangType *sema_resolve_assoc_projection(Sema *s, LangItem *owner,
           if (ni > 0) {
             bt = sema_subst_type(s, bt, it, tmp, ni, depth + 1u);
           }
-          free(tmp);
-          return bt;
+          if (bt != NULL) {
+            best = bt;
+            best_spec = spec;
+          }
+          break;
         }
       }
       free(tmp);
+    }
+    if (best != NULL) {
+      return best;
     }
   }
   return NULL;
@@ -1587,43 +1885,239 @@ static int sema_type_coercible(const LangType *expected,
   return 1;
 }
 
-static int sema_type_implements_trait(Sema *s, const LangType *actual,
-                                      const char *trait_name) {
+/* Find the highest-specificity impl of `trait_name[want_args...]` for `actual`,
+ * optionally returning the substituted associated-type binding for `assoc`. */
+static LangItem *sema_find_best_impl(Sema *s, const LangType *actual,
+                                     const char *trait_name,
+                                     LangType **want_args, size_t n_want_args,
+                                     LangType ***out_iargs, size_t *out_ni) {
+  if (out_iargs != NULL) {
+    *out_iargs = NULL;
+  }
+  if (out_ni != NULL) {
+    *out_ni = 0;
+  }
   if (s == NULL || s->mod == NULL || actual == NULL || trait_name == NULL) {
-    return 0;
+    return NULL;
   }
-  if (actual->is_dyn && actual->path.count > 0 &&
-      actual->path.parts != NULL && actual->path.parts[actual->path.count - 1u] != NULL &&
-      strcmp(actual->path.parts[actual->path.count - 1u], trait_name) == 0) {
-    return 1;
-  }
+  LangItem *best = NULL;
+  LangType **best_args = NULL;
+  size_t best_ni = 0;
+  int best_spec = -1;
   for (size_t i = 0; i < s->mod->n_items; i++) {
     LangItem *it = s->mod->items[i];
     if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
         strcmp(it->name, trait_name) != 0 || it->as.methods.for_type == NULL) {
       continue;
     }
-    if (it->n_generics > 0) {
-      LangType **tmp =
-          (LangType **)calloc(it->n_generics, sizeof(LangType *));
+    if (it->as.methods.n_trait_args != n_want_args) {
+      continue;
+    }
+    int spec = sema_impl_specificity(it);
+    if (spec < best_spec) {
+      continue;
+    }
+    LangType **tmp = NULL;
+    size_t ni = it->n_generics;
+    int ok = 0;
+    if (ni > 0) {
+      tmp = (LangType **)calloc(ni, sizeof(LangType *));
       if (tmp == NULL) {
         continue;
       }
-      int ok = sema_unify_pattern(s, it->as.methods.for_type, actual, it,
-                                  tmp, it->n_generics);
+      ok = sema_unify_pattern(s, it->as.methods.for_type, actual, it, tmp, ni);
       if (ok) {
-        for (size_t k = 0; k < it->n_generics; k++) {
+        for (size_t k = 0; k < ni; k++) {
           if (tmp[k] == NULL) {
             ok = 0;
             break;
           }
         }
       }
+    } else if (sema_type_equal(it->as.methods.for_type, actual)) {
+      ok = 1;
+    }
+    if (ok && n_want_args > 0) {
+      for (size_t a = 0; a < n_want_args && ok; a++) {
+        LangType *have = it->as.methods.trait_args[a];
+        if (ni > 0 && have != NULL) {
+          have = sema_subst_type(s, have, it, tmp, ni, 0);
+        }
+        if (have == NULL || want_args[a] == NULL ||
+            !sema_type_equal(have, want_args[a])) {
+          ok = 0;
+        }
+      }
+    }
+    if (ok) {
+      free(best_args);
+      best = it;
+      best_args = tmp;
+      best_ni = ni;
+      best_spec = spec;
+    } else {
       free(tmp);
-      if (ok) {
+    }
+  }
+  if (best != NULL && out_iargs != NULL && out_ni != NULL) {
+    *out_iargs = best_args;
+    *out_ni = best_ni;
+  } else {
+    free(best_args);
+  }
+  return best;
+}
+
+static int sema_type_implements_dyn(Sema *s, const LangType *actual,
+                                    const LangType *dyn_ty) {
+  if (s == NULL || actual == NULL || dyn_ty == NULL || !dyn_ty->is_dyn ||
+      dyn_ty->path.count == 0 || dyn_ty->path.parts == NULL) {
+    return 0;
+  }
+  const char *tn = dyn_ty->path.parts[dyn_ty->path.count - 1u];
+  LangItem *trait = sema_find_trait_item(s, tn);
+  if (trait == NULL) {
+    return 0;
+  }
+  LangType **iargs = NULL;
+  size_t ni = 0;
+  LangItem *impl = sema_find_best_impl(s, actual, tn, dyn_ty->generic_args,
+                                       dyn_ty->n_generic_args, &iargs, &ni);
+  if (impl == NULL) {
+    return 0;
+  }
+  /* Verify every associated-type binding required by the trait object matches
+   * the concrete impl (or its supertrait impl). */
+  int ok = 1;
+  for (size_t b = 0; b < dyn_ty->n_assoc_bindings && ok; b++) {
+    const char *an = dyn_ty->assoc_bindings[b].name;
+    LangType *want = dyn_ty->assoc_bindings[b].type;
+    if (an == NULL || want == NULL) {
+      ok = 0;
+      break;
+    }
+    LangType *have = NULL;
+    for (size_t ia = 0; ia < impl->as.methods.n_assoc; ia++) {
+      if (impl->as.methods.assoc[ia].name != NULL &&
+          strcmp(impl->as.methods.assoc[ia].name, an) == 0 &&
+          impl->as.methods.assoc[ia].type != NULL) {
+        have = impl->as.methods.assoc[ia].type;
+        if (ni > 0) {
+          have = sema_subst_type(s, have, impl, iargs, ni, 0);
+        }
+        break;
+      }
+    }
+    if (have == NULL) {
+      LangType **sargs = NULL;
+      size_t nsargs = 0;
+      LangItem *owner_tr = sema_trait_find_assoc_owner(
+          s, trait, dyn_ty->generic_args, dyn_ty->n_generic_args, an, &sargs,
+          &nsargs, 0);
+      if (owner_tr != NULL && owner_tr != trait && owner_tr->name != NULL) {
+        LangType **siargs = NULL;
+        size_t sni = 0;
+        LangItem *simpl = sema_find_best_impl(
+            s, actual, owner_tr->name, sargs, nsargs, &siargs, &sni);
+        if (simpl != NULL) {
+          for (size_t ia = 0; ia < simpl->as.methods.n_assoc; ia++) {
+            if (simpl->as.methods.assoc[ia].name != NULL &&
+                strcmp(simpl->as.methods.assoc[ia].name, an) == 0 &&
+                simpl->as.methods.assoc[ia].type != NULL) {
+              have = simpl->as.methods.assoc[ia].type;
+              if (sni > 0) {
+                have = sema_subst_type(s, have, simpl, siargs, sni, 0);
+              }
+              break;
+            }
+          }
+          free(siargs);
+        }
+      }
+    }
+    if (have == NULL || !sema_type_equal(have, want)) {
+      ok = 0;
+    }
+  }
+  free(iargs);
+  return ok;
+}
+
+static int sema_dyn_is_supertrait(Sema *s, const LangType *sub_dyn,
+                                  const LangType *super_dyn, unsigned depth) {
+  if (s == NULL || sub_dyn == NULL || super_dyn == NULL || !sub_dyn->is_dyn ||
+      !super_dyn->is_dyn || depth > 32u) {
+    return 0;
+  }
+  if (sub_dyn->path.count == 0 || sub_dyn->path.parts == NULL ||
+      super_dyn->path.count == 0 || super_dyn->path.parts == NULL) {
+    return 0;
+  }
+  const char *sub_tn = sub_dyn->path.parts[sub_dyn->path.count - 1u];
+  const char *sup_tn = super_dyn->path.parts[super_dyn->path.count - 1u];
+  LangItem *sub_trait = sema_find_trait_item(s, sub_tn);
+  if (sub_trait == NULL) {
+    return 0;
+  }
+  for (size_t sb = 0; sb < sub_trait->n_supertraits; sb++) {
+    LangBound *supb = &sub_trait->supertraits[sb];
+    const char *sn = sema_bound_trait_name(supb);
+    LangItem *sup_trait = sema_find_trait_item(s, sn);
+    if (sup_trait == NULL || sn == NULL) {
+      continue;
+    }
+    LangType **sargs = NULL;
+    size_t nsargs = supb->n_type_args;
+    if (nsargs > 0) {
+      sargs = (LangType **)sema_alloc(s, sizeof(LangType *) * nsargs);
+      if (sargs == NULL) {
+        return 0;
+      }
+      for (size_t a = 0; a < nsargs; a++) {
+        sargs[a] = sema_subst_type(s, supb->type_args[a], sub_trait,
+                                   sub_dyn->generic_args,
+                                   sub_dyn->n_generic_args, depth + 1u);
+      }
+    }
+    if (strcmp(sn, sup_tn) == 0 && nsargs == super_dyn->n_generic_args) {
+      int match = 1;
+      for (size_t a = 0; a < nsargs && match; a++) {
+        if (sargs[a] == NULL || super_dyn->generic_args[a] == NULL ||
+            !sema_type_equal(sargs[a], super_dyn->generic_args[a])) {
+          match = 0;
+        }
+      }
+      for (size_t b = 0; b < super_dyn->n_assoc_bindings && match; b++) {
+        const char *an = super_dyn->assoc_bindings[b].name;
+        int found_b = 0;
+        for (size_t k = 0; k < sub_dyn->n_assoc_bindings; k++) {
+          if (an != NULL && sub_dyn->assoc_bindings[k].name != NULL &&
+              strcmp(an, sub_dyn->assoc_bindings[k].name) == 0 &&
+              sema_type_equal(super_dyn->assoc_bindings[b].type,
+                              sub_dyn->assoc_bindings[k].type)) {
+            found_b = 1;
+            break;
+          }
+        }
+        if (!found_b) {
+          match = 0;
+        }
+      }
+      if (match) {
         return 1;
       }
-    } else if (sema_type_equal(it->as.methods.for_type, actual)) {
+    }
+    /* Transitive supertrait check. */
+    LangType next_dyn;
+    memset(&next_dyn, 0, sizeof(next_dyn));
+    next_dyn.kind = LANG_TYPE_NAMED;
+    next_dyn.is_dyn = 1;
+    next_dyn.path = supb->path;
+    next_dyn.generic_args = sargs;
+    next_dyn.n_generic_args = nsargs;
+    next_dyn.assoc_bindings = sub_dyn->assoc_bindings;
+    next_dyn.n_assoc_bindings = sub_dyn->n_assoc_bindings;
+    if (sema_dyn_is_supertrait(s, &next_dyn, super_dyn, depth + 1u)) {
       return 1;
     }
   }
@@ -1635,17 +2129,21 @@ static int sema_check_expected(Sema *s, LangType *expected, LangType *actual,
   if (expected == NULL || actual == NULL) {
     return 1;
   }
+  if (expected->is_deferred || actual->is_deferred) {
+    return 1;
+  }
   if (sema_type_equal(expected, actual)) {
     return 1;
   }
   if (sema_type_coercible(expected, actual)) {
     return 1;
   }
-  if (expected->is_dyn && !actual->is_dyn && expected->path.count > 0 &&
-      expected->path.parts != NULL &&
-      sema_type_implements_trait(
-          s, actual,
-          expected->path.parts[expected->path.count - 1u])) {
+  if (expected->is_dyn && !actual->is_dyn &&
+      sema_type_implements_dyn(s, actual, expected)) {
+    return 1;
+  }
+  if (expected->is_dyn && actual->is_dyn &&
+      sema_dyn_is_supertrait(s, actual, expected, 0)) {
     return 1;
   }
   char eb[128];
@@ -2483,11 +2981,23 @@ static LangItem *sema_impl_method_view(Sema *s, LangItem *impl,
 static const LangItem *sema_find_impl_method(Sema *s, const LangType *recv,
                                              const char *name,
                                              int *out_ambiguous) {
-  const LangItem *found = NULL;
-  int found_from_generic = 0;
   if (out_ambiguous != NULL) {
     *out_ambiguous = 0;
   }
+  /* Track the best (highest-specificity) matching impl per trait name so that
+   * a concrete or parameterized impl cleanly specializes a blanket impl of the
+   * same trait, while distinct traits providing the same method name remain
+   * ambiguous. */
+  typedef struct TraitBest {
+    const char *trait_name;
+    const LangItem *method_view;
+    int spec;
+    int is_mono;
+    int tied;
+  } TraitBest;
+  TraitBest bests[16];
+  size_t n_bests = 0;
+
   for (size_t i = 0; i < s->mod->n_items; i++) {
     LangItem *it = s->mod->items[i];
     if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
@@ -2523,39 +3033,59 @@ static const LangItem *sema_find_impl_method(Sema *s, const LangType *recv,
     } else if (!sema_type_equal(it->as.methods.for_type, recv)) {
       continue;
     }
+    int spec = sema_impl_specificity(it);
     for (size_t m = 0; m < it->as.methods.n_methods; m++) {
       LangItem *mi = it->as.methods.methods[m];
       if (mi == NULL || mi->kind != LANG_ITEM_FN || mi->name == NULL ||
           strcmp(mi->name, name) != 0 || !sema_method_has_self(mi)) {
         continue;
       }
-      if (found != NULL) {
-        if (found_from_generic && ni == 0) {
-          /* A concrete specialization wins over a generic template only
-           * when the template is its monomorphized source; two distinct
-           * generic templates remain ambiguous. */
-          if (it->is_mono_instance) {
-            found = sema_impl_method_view(s, it, mi, iargs, ni);
-            found_from_generic = 0;
-            free(iargs);
-            continue;
-          }
-        } else if (!found_from_generic && ni > 0) {
-          free(iargs);
-          continue;
+      const LangItem *view =
+          ni > 0 ? sema_impl_method_view(s, it, mi, iargs, ni) : mi;
+      size_t slot = n_bests;
+      for (size_t b = 0; b < n_bests; b++) {
+        if (strcmp(bests[b].trait_name, it->name) == 0) {
+          slot = b;
+          break;
         }
-        if (out_ambiguous != NULL) {
-          *out_ambiguous = 1;
-        }
-        free(iargs);
-        return NULL;
       }
-      found = ni > 0 ? sema_impl_method_view(s, it, mi, iargs, ni) : mi;
-      found_from_generic = ni > 0;
+      if (slot == n_bests) {
+        if (n_bests < sizeof(bests) / sizeof(bests[0])) {
+          bests[n_bests].trait_name = it->name;
+          bests[n_bests].method_view = view;
+          bests[n_bests].spec = spec;
+          bests[n_bests].is_mono = it->is_mono_instance;
+          bests[n_bests].tied = 0;
+          n_bests++;
+        }
+      } else if (spec > bests[slot].spec) {
+        bests[slot].method_view = view;
+        bests[slot].spec = spec;
+        bests[slot].is_mono = it->is_mono_instance;
+        bests[slot].tied = 0;
+      } else if (spec == bests[slot].spec) {
+        if (it->is_mono_instance && !bests[slot].is_mono) {
+          /* Mono specialization of a generic template: non-mono concrete wins. */
+        } else if (!it->is_mono_instance && bests[slot].is_mono) {
+          bests[slot].method_view = view;
+          bests[slot].is_mono = 0;
+        } else {
+          bests[slot].tied = 1;
+        }
+      }
     }
     free(iargs);
   }
-  return found;
+  if (n_bests == 0) {
+    return NULL;
+  }
+  if (n_bests > 1 || bests[0].tied) {
+    if (out_ambiguous != NULL) {
+      *out_ambiguous = 1;
+    }
+    return NULL;
+  }
+  return bests[0].method_view;
 }
 
 /* Map bare associated-type names in a trait method signature to the
@@ -2773,6 +3303,188 @@ static LangType *sema_check_method_args(Sema *s, LangExpr *e,
   return mi->as.fn.return_type;
 }
 
+static LangType *sema_subst_dyn_assoc(Sema *s, LangType *t,
+                                      const LangAssocType *bindings,
+                                      size_t n_bindings, unsigned depth) {
+  if (t == NULL || n_bindings == 0 || depth > 32u) {
+    return t;
+  }
+  if (t->kind == LANG_TYPE_NAMED) {
+    if (t->path.count == 1 && t->path.parts != NULL &&
+        t->path.parts[0] != NULL && t->n_generic_args == 0 && !t->is_dyn) {
+      for (size_t b = 0; b < n_bindings; b++) {
+        if (bindings[b].name != NULL &&
+            strcmp(bindings[b].name, t->path.parts[0]) == 0 &&
+            bindings[b].type != NULL) {
+          return bindings[b].type;
+        }
+      }
+      return t;
+    }
+    if (t->n_generic_args > 0 || t->n_assoc_bindings > 0) {
+      LangType *c = sema_copy_type(s, t);
+      if (c == NULL) {
+        return NULL;
+      }
+      if (t->n_generic_args > 0) {
+        LangType **args = (LangType **)sema_alloc(
+            s, sizeof(LangType *) * t->n_generic_args);
+        if (args == NULL) {
+          return NULL;
+        }
+        for (size_t i = 0; i < t->n_generic_args; i++) {
+          args[i] = sema_subst_dyn_assoc(s, t->generic_args[i], bindings,
+                                         n_bindings, depth + 1u);
+          if (args[i] == NULL) {
+            return NULL;
+          }
+        }
+        c->generic_args = args;
+      }
+      if (t->n_assoc_bindings > 0) {
+        LangAssocType *ab = (LangAssocType *)sema_alloc(
+            s, sizeof(LangAssocType) * t->n_assoc_bindings);
+        if (ab == NULL) {
+          return NULL;
+        }
+        for (size_t i = 0; i < t->n_assoc_bindings; i++) {
+          ab[i] = t->assoc_bindings[i];
+          ab[i].type = sema_subst_dyn_assoc(s, t->assoc_bindings[i].type,
+                                            bindings, n_bindings, depth + 1u);
+          if (ab[i].type == NULL) {
+            return NULL;
+          }
+        }
+        c->assoc_bindings = ab;
+      }
+      return c;
+    }
+    return t;
+  }
+  if (t->kind == LANG_TYPE_ARRAY) {
+    LangType *ne =
+        sema_subst_dyn_assoc(s, t->elem, bindings, n_bindings, depth + 1u);
+    if (ne == NULL || ne == t->elem) {
+      return ne;
+    }
+    LangType *c = sema_copy_type(s, t);
+    if (c == NULL) {
+      return NULL;
+    }
+    c->elem = ne;
+    return c;
+  }
+  if (t->kind == LANG_TYPE_FN) {
+    LangType *c = sema_copy_type(s, t);
+    if (c == NULL) {
+      return NULL;
+    }
+    if (t->n_param_types > 0) {
+      LangType **ps = (LangType **)sema_alloc(
+          s, sizeof(LangType *) * t->n_param_types);
+      if (ps == NULL) {
+        return NULL;
+      }
+      for (size_t i = 0; i < t->n_param_types; i++) {
+        ps[i] = sema_subst_dyn_assoc(s, t->param_types[i], bindings, n_bindings,
+                                     depth + 1u);
+        if (ps[i] == NULL) {
+          return NULL;
+        }
+      }
+      c->param_types = ps;
+    }
+    if (t->return_type != NULL) {
+      c->return_type = sema_subst_dyn_assoc(s, t->return_type, bindings,
+                                            n_bindings, depth + 1u);
+      if (c->return_type == NULL) {
+        return NULL;
+      }
+    }
+    return c;
+  }
+  return t;
+}
+
+static LangType *sema_validate_generic_assoc_proj(Sema *s, const char *gname,
+                                                  const char *assoc,
+                                                  LangSpan span) {
+  if (s == NULL || gname == NULL || assoc == NULL) {
+    return NULL;
+  }
+  SemaSymbol *gsym = find_type_symbol(s, gname);
+  if (gsym == NULL || gsym->kind != SYM_GENERIC_PARAM || gsym->item == NULL) {
+    return NULL;
+  }
+  LangItem *owner = gsym->item;
+  int found = 0;
+  int saw_trait = 0;
+  for (size_t g = 0; g < owner->n_generics; g++) {
+    if (owner->generics[g].name == NULL ||
+        strcmp(owner->generics[g].name, gname) != 0) {
+      continue;
+    }
+    for (size_t b = 0; b < owner->generics[g].n_bounds; b++) {
+      LangBound *bound = &owner->generics[g].bounds[b];
+      const char *tn = sema_bound_trait_name(bound);
+      LangItem *trait = sema_find_trait_item(s, tn);
+      if (trait == NULL) {
+        continue;
+      }
+      saw_trait = 1;
+      if (sema_trait_declares_assoc(s, trait, assoc)) {
+        found = 1;
+        break;
+      }
+    }
+    break;
+  }
+  if (!found) {
+    if (saw_trait) {
+      sema_error(s, span, "E0100",
+                 "trait bound on '%s' has no associated type '%s'", gname,
+                 assoc);
+    } else {
+      sema_error(s, span, "E0200",
+                 "generic parameter '%s' has no trait bound providing "
+                 "associated type '%s'",
+                 gname, assoc);
+    }
+    return NULL;
+  }
+  LangType *nt = (LangType *)sema_alloc(s, sizeof(LangType));
+  if (nt == NULL) {
+    return NULL;
+  }
+  memset(nt, 0, sizeof(*nt));
+  nt->kind = LANG_TYPE_NAMED;
+  nt->span = span;
+  nt->array_len = -1;
+  const char **parts = (const char **)sema_alloc(s, 2u * sizeof(const char *));
+  if (parts == NULL) {
+    return NULL;
+  }
+  parts[0] = gname;
+  parts[1] = assoc;
+  nt->path.parts = parts;
+  nt->path.count = 2;
+  nt->path.span = span;
+  return nt;
+}
+
+static LangType *sema_make_deferred_type(Sema *s, LangSpan span) {
+  LangType *t = (LangType *)sema_alloc(s, sizeof(LangType));
+  if (t == NULL) {
+    return NULL;
+  }
+  memset(t, 0, sizeof(*t));
+  t->kind = LANG_TYPE_ERROR;
+  t->span = span;
+  t->array_len = -1;
+  t->is_deferred = 1;
+  return t;
+}
+
 static LangType *sema_check_method_call(Sema *s, LangExpr *e,
                                         LangType *expected) {
   LangExpr *callee = e->as.call.callee;
@@ -2918,7 +3630,73 @@ static LangType *sema_check_method_call(Sema *s, LangExpr *e,
                  tn != NULL ? tn : "?");
       return NULL;
     }
-    LangItem *tm = sema_trait_find_method_deep(s, trait, mname, 0);
+    /* Find the method on `trait` or one of its supertraits, tracking the
+     * defining trait and its substituted generic arguments. */
+    LangItem *owner_trait = trait;
+    LangType **owner_args = rt->generic_args;
+    size_t n_owner_args = rt->n_generic_args;
+    LangItem *tm = NULL;
+    for (size_t mi_i = 0; mi_i < trait->as.methods.n_methods; mi_i++) {
+      LangItem *cand = trait->as.methods.methods[mi_i];
+      if (cand != NULL && cand->kind == LANG_ITEM_FN && cand->name != NULL &&
+          strcmp(cand->name, mname) == 0) {
+        tm = cand;
+        break;
+      }
+    }
+    if (tm == NULL) {
+      /* Walk supertraits BFS/DFS up to depth 32. */
+      LangItem *stk_t[32];
+      LangType **stk_a[32];
+      size_t stk_n[32];
+      size_t top = 0;
+      stk_t[top] = trait;
+      stk_a[top] = rt->generic_args;
+      stk_n[top] = rt->n_generic_args;
+      top++;
+      while (top > 0 && tm == NULL) {
+        top--;
+        LangItem *cur = stk_t[top];
+        LangType **ca = stk_a[top];
+        size_t cn = stk_n[top];
+        for (size_t sb = 0; sb < cur->n_supertraits && tm == NULL; sb++) {
+          LangBound *supb = &cur->supertraits[sb];
+          const char *sn = sema_bound_trait_name(supb);
+          LangItem *sup = sema_find_trait_item(s, sn);
+          if (sup == NULL) {
+            continue;
+          }
+          LangType **sargs = NULL;
+          size_t nsargs = supb->n_type_args;
+          if (nsargs > 0) {
+            sargs = (LangType **)sema_alloc(s, sizeof(LangType *) * nsargs);
+            if (sargs == NULL) {
+              return NULL;
+            }
+            for (size_t a = 0; a < nsargs; a++) {
+              sargs[a] = sema_subst_type(s, supb->type_args[a], cur, ca, cn, 0);
+            }
+          }
+          for (size_t mi_i = 0; mi_i < sup->as.methods.n_methods; mi_i++) {
+            LangItem *cand = sup->as.methods.methods[mi_i];
+            if (cand != NULL && cand->kind == LANG_ITEM_FN &&
+                cand->name != NULL && strcmp(cand->name, mname) == 0) {
+              tm = cand;
+              owner_trait = sup;
+              owner_args = sargs;
+              n_owner_args = nsargs;
+              break;
+            }
+          }
+          if (tm == NULL && top < 32u) {
+            stk_t[top] = sup;
+            stk_a[top] = sargs;
+            stk_n[top] = nsargs;
+            top++;
+          }
+        }
+      }
+    }
     if (tm == NULL) {
       sema_error(s, e->span, "E0100",
                  "trait object '%s' has no method '%s'",
@@ -2929,6 +3707,49 @@ static LangType *sema_check_method_call(Sema *s, LangExpr *e,
       sema_error(s, e->span, "E0200",
                  "cannot call generic method '%s' on a trait object", mname);
       return NULL;
+    }
+    /* Substitute trait generic params and dyn associated-type bindings into
+     * the method signature. */
+    if (n_owner_args > 0 || rt->n_assoc_bindings > 0) {
+      LangItem *view = (LangItem *)sema_alloc(s, sizeof(LangItem));
+      if (view == NULL) {
+        return NULL;
+      }
+      *view = *tm;
+      /* Build a tiny fake impl item carrying trait_args and assoc_bindings so
+       * we can reuse sema_subst_type + associated-type replacement cleanly. */
+      if (tm->as.fn.n_params > 0 && tm->as.fn.params != NULL) {
+        LangParam *ps = (LangParam *)sema_alloc(
+            s, sizeof(LangParam) * tm->as.fn.n_params);
+        if (ps == NULL) {
+          return NULL;
+        }
+        for (size_t p = 0; p < tm->as.fn.n_params; p++) {
+          ps[p] = tm->as.fn.params[p];
+          LangType *pt = ps[p].type;
+          if (pt != NULL && rt->n_assoc_bindings > 0) {
+            pt = sema_subst_dyn_assoc(s, pt, rt->assoc_bindings,
+                                      rt->n_assoc_bindings, 0);
+          }
+          if (pt != NULL && n_owner_args > 0) {
+            pt = sema_subst_type(s, pt, owner_trait, owner_args, n_owner_args,
+                                 0);
+          }
+          ps[p].type = pt;
+        }
+        view->as.fn.params = ps;
+      }
+      LangType *ret_t = tm->as.fn.return_type;
+      if (ret_t != NULL && rt->n_assoc_bindings > 0) {
+        ret_t = sema_subst_dyn_assoc(s, ret_t, rt->assoc_bindings,
+                                     rt->n_assoc_bindings, 0);
+      }
+      if (ret_t != NULL && n_owner_args > 0) {
+        ret_t = sema_subst_type(s, ret_t, owner_trait, owner_args, n_owner_args,
+                                0);
+      }
+      view->as.fn.return_type = ret_t;
+      tm = view;
     }
     return sema_check_method_args(s, e, tm, expected);
   }
@@ -3730,6 +4551,18 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
     }
     case LANG_EXPR_PATH: {
       LangNamePath *path = &e->as.path.path;
+      if (path->count == 3 && path->parts != NULL && path->parts[0] != NULL &&
+          path->parts[1] != NULL && path->parts[2] != NULL) {
+        SemaSymbol *gsym = find_type_symbol(s, path->parts[0]);
+        if (gsym != NULL && gsym->kind == SYM_GENERIC_PARAM) {
+          result = sema_validate_generic_assoc_proj(
+              s, path->parts[0], path->parts[1], e->span);
+          if (result == NULL) {
+            return NULL;
+          }
+          break;
+        }
+      }
       if (path->count != 2) {
         char pbuf[160];
         format_path_lang(path, pbuf, sizeof(pbuf));
@@ -4232,6 +5065,24 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         }
       } else if (callee->kind == LANG_EXPR_PATH) {
         LangNamePath *cpath = &callee->as.path.path;
+        if ((cpath->count == 2 || cpath->count == 3) && cpath->parts != NULL &&
+            cpath->parts[0] != NULL && cpath->parts[1] != NULL) {
+          SemaSymbol *gsym = find_type_symbol(s, cpath->parts[0]);
+          if (gsym != NULL && gsym->kind == SYM_GENERIC_PARAM) {
+            LangType *proj = sema_validate_generic_assoc_proj(
+                s, cpath->parts[0], cpath->parts[1], callee->span);
+            if (proj == NULL) {
+              return NULL;
+            }
+            for (size_t i = 0; i < e->as.call.n_args; i++) {
+              if (check_expr(s, e->as.call.args[i], NULL) == NULL) {
+                return NULL;
+              }
+            }
+            result = proj;
+            break;
+          }
+        }
         if (cpath->count == 2) {
           SemaSymbol *sym = find_type_symbol(s, cpath->parts[0]);
           if (sym != NULL && sym->kind == SYM_ENUM) {
@@ -4472,7 +5323,8 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
           sema_error(s, e->span, "E0200", "parameter has unknown type");
           return NULL;
         }
-        if (infer && sema_type_contains_generic(s, ptype)) {
+        if (infer && (sema_type_contains_generic(s, ptype) ||
+                      sema_type_mentions_owner_generic(ptype, fn_item))) {
           LangType *at = check_expr(s, e->as.call.args[i], NULL);
           if (at == NULL) {
             return NULL;
@@ -4719,6 +5571,27 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       if (ot == NULL) {
         return NULL;
       }
+      if (tt->is_dyn) {
+        int dyn_ok = 0;
+        if (!ot->is_dyn && sema_type_implements_dyn(s, ot, tt)) {
+          dyn_ok = 1;
+        } else if (ot->is_dyn &&
+                   (sema_type_equal(ot, tt) ||
+                    sema_dyn_is_supertrait(s, ot, tt, 0))) {
+          dyn_ok = 1;
+        }
+        if (!dyn_ok) {
+          char sb[128];
+          char tb[128];
+          lang_type_format(ot, sb, sizeof(sb));
+          lang_type_format(tt, tb, sizeof(tb));
+          sema_error(s, e->span, "E0200",
+                     "cast from '%s' to '%s' is not supported", sb, tb);
+          return NULL;
+        }
+        result = tt;
+        break;
+      }
       int src_ok = lang_type_is_numeric(ot) || ot->kind == LANG_TYPE_BOOL;
       int dst_ok = lang_type_is_numeric(tt) || tt->kind == LANG_TYPE_BOOL;
       if (!src_ok || !dst_ok) {
@@ -4901,7 +5774,8 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
     return NULL;
   }
   e->type = result;
-  if (expected != NULL && expected->is_dyn && result->is_dyn == 0) {
+  if (expected != NULL && expected->is_dyn &&
+      !sema_type_equal(expected, result)) {
     e->dyn_coerce = expected;
   }
   return result;
@@ -4941,6 +5815,32 @@ static int check_pattern(Sema *s, const LangPattern *pat, LangType *scrut) {
     case LANG_PAT_IDENT:
       return sema_push_symbol(s, pat->name, SYM_VAR, pat->span, NULL, scrut);
     case LANG_PAT_PATH: {
+      if ((pat->path.count == 2 || pat->path.count == 3) &&
+          pat->path.parts != NULL && pat->path.parts[0] != NULL &&
+          pat->path.parts[1] != NULL) {
+        SemaSymbol *gsym = find_type_symbol(s, pat->path.parts[0]);
+        if (gsym != NULL && gsym->kind == SYM_GENERIC_PARAM) {
+          LangType *proj = sema_validate_generic_assoc_proj(
+              s, pat->path.parts[0], pat->path.parts[1], pat->span);
+          if (proj == NULL) {
+            return 0;
+          }
+          if (!sema_check_expected(s, scrut, proj, pat->span,
+                                   "match pattern type mismatch")) {
+            return 0;
+          }
+          LangType *def = sema_make_deferred_type(s, pat->span);
+          if (def == NULL) {
+            return 0;
+          }
+          for (size_t i = 0; i < pat->n_subpatterns; i++) {
+            if (!check_pattern(s, &pat->subpatterns[i], def)) {
+              return 0;
+            }
+          }
+          return 1;
+        }
+      }
       if (pat->path.count != 2) {
         char pbuf[160];
         format_path_lang(&pat->path, pbuf, sizeof(pbuf));
@@ -6170,45 +7070,86 @@ static int sema_validate_impls(Sema *s) {
           (prev->is_mono_instance && it->n_generics > 0)) {
         continue;
       }
-      int overlap = sema_type_equal(prev->as.methods.for_type,
-                                    it->as.methods.for_type);
-      if (!overlap && prev->n_generics > 0) {
-        LangType **tmp =
-            (LangType **)calloc(prev->n_generics, sizeof(LangType *));
-        if (tmp != NULL) {
-          if (sema_unify_pattern(s, prev->as.methods.for_type,
-                                 it->as.methods.for_type, prev, tmp,
-                                 prev->n_generics)) {
-            overlap = 1;
-            for (size_t k = 0; k < prev->n_generics; k++) {
-              if (tmp[k] == NULL) {
-                overlap = 0;
-                break;
-              }
+      int overlap = 0;
+      if (prev->as.methods.n_trait_args == it->as.methods.n_trait_args) {
+        if (sema_type_equal(prev->as.methods.for_type,
+                            it->as.methods.for_type)) {
+          overlap = 1;
+          for (size_t ta = 0; ta < prev->as.methods.n_trait_args; ta++) {
+            if (!sema_type_equal(prev->as.methods.trait_args[ta],
+                                 it->as.methods.trait_args[ta])) {
+              overlap = 0;
+              break;
             }
           }
-          free(tmp);
         }
-      }
-      if (!overlap && it->n_generics > 0) {
-        LangType **tmp =
-            (LangType **)calloc(it->n_generics, sizeof(LangType *));
-        if (tmp != NULL) {
-          if (sema_unify_pattern(s, it->as.methods.for_type,
-                                 prev->as.methods.for_type, it, tmp,
-                                 it->n_generics)) {
-            overlap = 1;
-            for (size_t k = 0; k < it->n_generics; k++) {
-              if (tmp[k] == NULL) {
-                overlap = 0;
-                break;
+        if (!overlap && prev->n_generics > 0) {
+          LangType **tmp =
+              (LangType **)calloc(prev->n_generics, sizeof(LangType *));
+          if (tmp != NULL) {
+            if (sema_unify_pattern(s, prev->as.methods.for_type,
+                                   it->as.methods.for_type, prev, tmp,
+                                   prev->n_generics)) {
+              overlap = 1;
+              for (size_t k = 0; k < prev->n_generics; k++) {
+                if (tmp[k] == NULL) {
+                  overlap = 0;
+                  break;
+                }
+              }
+              for (size_t ta = 0; overlap && ta < prev->as.methods.n_trait_args;
+                   ta++) {
+                LangType *pa = sema_subst_type(
+                    s, prev->as.methods.trait_args[ta], prev, tmp,
+                    prev->n_generics, 0);
+                if (pa == NULL || it->as.methods.trait_args[ta] == NULL ||
+                    !sema_type_equal(pa, it->as.methods.trait_args[ta])) {
+                  overlap = 0;
+                }
               }
             }
+            free(tmp);
           }
-          free(tmp);
+        }
+        if (!overlap && it->n_generics > 0) {
+          LangType **tmp =
+              (LangType **)calloc(it->n_generics, sizeof(LangType *));
+          if (tmp != NULL) {
+            if (sema_unify_pattern(s, it->as.methods.for_type,
+                                   prev->as.methods.for_type, it, tmp,
+                                   it->n_generics)) {
+              overlap = 1;
+              for (size_t k = 0; k < it->n_generics; k++) {
+                if (tmp[k] == NULL) {
+                  overlap = 0;
+                  break;
+                }
+              }
+              for (size_t ta = 0; overlap && ta < it->as.methods.n_trait_args;
+                   ta++) {
+                LangType *ia = sema_subst_type(
+                    s, it->as.methods.trait_args[ta], it, tmp, it->n_generics,
+                    0);
+                if (ia == NULL || prev->as.methods.trait_args[ta] == NULL ||
+                    !sema_type_equal(ia, prev->as.methods.trait_args[ta])) {
+                  overlap = 0;
+                }
+              }
+            }
+            free(tmp);
+          }
         }
       }
       if (overlap) {
+        /* Intentional blanket specialization: a concrete or parameterized
+         * nominal impl may specialize a blanket impl (`impl[U] Trait for U`)
+         * of the same trait. Two blanket impls or two overlapping non-blanket
+         * impls remain an ambiguity conflict (`E0100`). */
+        int sp_prev = sema_impl_specificity(prev);
+        int sp_it = sema_impl_specificity(it);
+        if ((sp_prev == 0 && sp_it > 0) || (sp_it == 0 && sp_prev > 0)) {
+          continue;
+        }
         char tb[128];
         lang_type_format(it->as.methods.for_type, tb, sizeof(tb));
         sema_error(s, it->span, "E0100",
@@ -6276,17 +7217,24 @@ static int sema_validate_impls(Sema *s) {
         continue;
       }
       int have = 0;
-      for (size_t j = 0; j < s->mod->n_items; j++) {
-        LangItem *other = s->mod->items[j];
-        if (other == NULL || other->kind != LANG_ITEM_IMPL ||
-            other->name == NULL || strcmp(other->name, sn) != 0) {
-          continue;
+      LangBound *supb = &trait->supertraits[sb];
+      LangType **want_sargs = NULL;
+      size_t n_want_sargs = supb->n_type_args;
+      if (n_want_sargs > 0) {
+        want_sargs = (LangType **)sema_alloc(
+            s, sizeof(LangType *) * n_want_sargs);
+        if (want_sargs == NULL) {
+          return 0;
         }
-        if (sema_type_equal(other->as.methods.for_type,
-                            it->as.methods.for_type)) {
-          have = 1;
-          break;
+        for (size_t a = 0; a < n_want_sargs; a++) {
+          want_sargs[a] = sema_subst_type(
+              s, supb->type_args[a], trait, it->as.methods.trait_args,
+              it->as.methods.n_trait_args, 0);
         }
+      }
+      if (sema_find_best_impl(s, it->as.methods.for_type, sn, want_sargs,
+                              n_want_sargs, NULL, NULL) != NULL) {
+        have = 1;
       }
       if (!have) {
         sema_error(s, it->span, "E0200",

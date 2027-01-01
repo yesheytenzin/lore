@@ -1,0 +1,77 @@
+// test: associated-type projections in nested type, path, and pattern positions
+// expect-exit: 0
+enum Choice { Yes(i32), No }
+struct Pair { a: i32, b: i32 }
+enum Maybe[T] { Some(T), None }
+
+trait Maker {
+  type Out;
+  fn make() -> Out;
+}
+trait SubMaker: Maker {}
+
+struct ChoiceMaker { v: i32 }
+impl Maker for ChoiceMaker {
+  type Out = Choice;
+  fn make() -> Choice { return Choice::Yes(self.v); }
+}
+impl SubMaker for ChoiceMaker {}
+
+struct PairMaker { a: i32, b: i32 }
+impl Maker for PairMaker {
+  type Out = Pair;
+  fn make() -> Pair { return Pair(self.a, self.b); }
+}
+
+fn make_no[U: Maker]() -> U::Out {
+  return U::Out::No;
+}
+
+fn make_yes[U: Maker](v: i32) -> U::Out {
+  return U::Out::Yes(v);
+}
+
+fn make_pair[U: Maker](a: i32, b: i32) -> U::Out {
+  return U::Out(a, b);
+}
+
+fn inspect_choice[U: Maker](x: U::Out) -> i32 {
+  match x {
+    U::Out::Yes(v) => { return v + 1; }
+    U::Out::No => { return 0; }
+  }
+}
+
+fn inspect_nested[U: SubMaker](x: Maybe[U::Out]) -> i32 {
+  match x {
+    Maybe::Some(U::Out::Yes(v)) => { return v * 2; }
+    Maybe::Some(U::Out::No) => { return 5; }
+    Maybe::None => { return -1; }
+  }
+}
+
+fn unpack_pair[U: Maker](p: U::Out) -> i32 {
+  match p {
+    U::Out(a, b) => { return a + b; }
+  }
+}
+
+fn wrap_arr[U: Maker](a: U::Out, b: U::Out) -> U::Out[2] {
+  U::Out[2] xs = [a, b];
+  return xs;
+}
+
+fn main() -> i32 {
+  Choice c1 = make_yes[ChoiceMaker](14);
+  Choice c2 = make_no[ChoiceMaker]();
+  Pair p = make_pair[PairMaker](6, 7);
+  print_i32(inspect_choice[ChoiceMaker](c1)); print_str(":");
+  print_i32(inspect_choice[ChoiceMaker](c2)); print_str(":");
+  print_i32(inspect_nested[ChoiceMaker](Maybe::Some(Choice::Yes(9)))); print_str(":");
+  print_i32(inspect_nested[ChoiceMaker](Maybe::Some(Choice::No))); print_str(":");
+  print_i32(inspect_nested[ChoiceMaker](Maybe::None)); print_str(":");
+  print_i32(unpack_pair[PairMaker](p)); print_str(":");
+  Choice[2] arr = wrap_arr[ChoiceMaker](Choice::Yes(3), Choice::No);
+  print_i32(inspect_choice[ChoiceMaker](arr[0])); print_nl();
+  return 0;
+}

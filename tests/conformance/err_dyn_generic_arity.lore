@@ -1,0 +1,5 @@
+// test: generic trait object with wrong type argument arity is rejected as E0201
+// expect-error: E0201
+trait Convert[T] { fn convert() -> T; }
+fn use_it(d: dyn Convert[i32, bool]) -> i32 { return 0; }
+fn main() -> i32 { return 0; }

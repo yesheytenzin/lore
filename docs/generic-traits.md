@@ -51,24 +51,52 @@ impl[T] From for WrapErr[T] {
 
 ## Blanket impls, orphan rules and trait objects
 
-- Blanket impls (`impl[U] Trait for U`) resolve generic bounds and method calls
-  through the normal impl template matching path. Coherence rejects a blanket
-  impl overlapping any concrete or other applicable generic impl of the same
-  trait/type with `E0100`; there is no user-facing specialization override.
+- **Blanket impl specialization**: blanket impls (`impl[U] Trait for U`)
+  resolve generic bounds, method calls, associated-type projections, and
+  trait-object coercions through specificity-ordered selection:
+  1. Concrete impl (`impl Trait for S`, specificity 2)
+  2. Parameterized nominal/compound impl (`impl[T] Trait for Boxed[T]`,
+     specificity 1)
+  3. Blanket impl (`impl[U] Trait for U`, specificity 0)
+  A concrete or parameterized nominal impl may intentionally specialize a
+  blanket impl of the same trait regardless of declaration order. Truly
+  ambiguous overlaps — duplicate impls, two blanket impls of the same trait,
+  or overlapping non-blanket impls (such as `impl[T] Convert[T] for Boxed[T]`
+  vs `impl Convert[i32] for Boxed[i32]`) — are still rejected with `E0100`.
+  Cross-trait method name collisions remain ambiguous (`E0200`).
 - Orphan checking is source-module based: an impl must be in the module that
   defines the trait or the implementing nominal type (`Box[T]` is judged by
   its element). Foreign trait/foreign type impls report `E0200`, including
   blanket impls of a foreign trait.
-- `dyn Trait` trait objects use a closed-world tagged representation:
-  monomorphization collects the concrete types coerced into the object, emits
-  a synthetic enum with one payload variant per concrete type, wraps each
-  concrete value in its variant, and rewrites `obj.method(...)` to a synthetic
-  dispatch function that matches the tag and invokes the concrete impl. This
-  lowers entirely through existing enum/match/call IR, giving VM, direct x86-64,
-  fast, ARM64 and LLVM parity and preserving static generic dispatch.
-- Object-safety is checked with `E0200`: generic traits, associated types,
-  supertraits and generic methods are rejected for `dyn Trait`; a concrete
-  value without a matching impl is rejected at coercion with `E0200`.
+- **Trait objects (`dyn Trait`, `dyn Trait[T]`, `dyn Trait[Item = U]`)** use a
+  closed-world tagged representation: monomorphization keys each distinct
+  trait-object instantiation by `(trait, canonical type args, sorted
+  associated-type bindings)`, collects the concrete types coerced into it
+  (including types propagated through supertrait upcasts), emits a synthetic
+  enum with one payload variant per concrete type, wraps each concrete value in
+  its variant, and rewrites `obj.method(...)` to a synthetic dispatch function
+  that matches the tag and invokes the concrete impl (using direct per-impl
+  dispatch functions for generic traits so a concrete type implementing both
+  `Convert[i32]` and `Convert[bool]` dispatches without ambiguity). This lowers
+  entirely through existing enum/match/call IR, giving VM, direct x86-64,
+  fast-dev, ARM64 and LLVM parity while preserving static generic dispatch.
+- **Associated types on trait objects**: traits with associated types require
+  explicit bindings in trait object types (`dyn Getter[Item = i32]`,
+  `dyn Mapper[i32, Out = i32]`; omitting a required binding reports `E0200`,
+  and coercing a concrete type whose associated-type binding disagrees reports
+  `E0200`). Associated-type projections are supported on trait objects and
+  trait-object type aliases (`dyn Getter[Item = i32]::Item`, `IntGetter::Item`).
+- **Supertrait upcasts**: calling supertrait methods directly on `dyn Sub`
+  works transitively across supertrait hierarchies (including generic
+  supertraits `trait Sub[T]: Base[T]`). `dyn Sub` coerces implicitly to
+  `dyn Super` and also supports explicit `as dyn Super` casts; monomorphization
+  propagates concrete variants along upcast edges to fixpoint and emits a
+  tagged-enum converter function `__lang_dyn_upcast_<src>_to_<dst>`. Upcasting
+  to an unrelated trait is rejected with `E0200`.
+- Object-safety is checked with `E0200`: generic methods (`fn m[U](...)`)
+  remain rejected on trait objects (including on supertraits); wrong generic
+  trait arity is `E0201`; a concrete value without a matching impl is rejected
+  at coercion with `E0200`.
 - Trait objects cannot be implemented directly (`E0200`).
 
 ## Lowering
@@ -88,7 +116,12 @@ impl[T] From for WrapErr[T] {
   impl templates (with bound type arguments) during bound checking.
 - **Associated types**: trait signatures substitute associated-type names with
   concrete impl bindings during conformance checking; impl method signatures
-  and bodies may refer to the binding type directly.
+  and bodies may refer to the binding type directly. Generic-bound associated
+  projections (`U::Item`, including through supertrait bounds) are resolved in
+  all nested type positions (`Maybe[U::Out]`, `U::Out[2]`, `Box[U::Out]`,
+  `dyn Getter[Item = U::Out]`), expression path/constructor positions
+  (`U::Out::No`, `U::Out::Yes(v)`, `U::Out(a, b)`), and nested match pattern
+  positions (`U::Out::Yes(v)`, `Maybe::Some(U::Out::Yes(v))`, `U::Out(a, b)`).
 
 ## Tests
 
@@ -102,20 +135,25 @@ impl[T] From for WrapErr[T] {
 ## Tests (complete slice)
 
 - `tests/conformance/generics_traits_complete.lore`,
-  `tests/conformance/trait_objects.lore`
+  `tests/conformance/trait_objects.lore`,
+  `tests/conformance/trait_objects_advanced.lore`,
+  `tests/conformance/blanket_specialization.lore`,
+  `tests/conformance/assoc_projections_nested.lore`
 - `tests/conformance/err_explicit_method_arity.lore`,
   `tests/conformance/err_dyn_not_impl.lore`,
-  `tests/conformance/err_dyn_assoc.lore`
-- `tests/vm/generics_traits_complete.lore`, `tests/vm/trait_objects.lore`
+  `tests/conformance/err_dyn_assoc.lore`,
+  `tests/conformance/err_dyn_assoc_mismatch.lore`,
+  `tests/conformance/err_dyn_upcast_unrelated.lore`,
+  `tests/conformance/err_dyn_generic_arity.lore`,
+  `tests/conformance/err_blanket_duplicate.lore`
+- `tests/vm/generics_traits_complete.lore`, `tests/vm/trait_objects.lore`,
+  `tests/vm/trait_objects_advanced.lore`,
+  `tests/vm/blanket_specialization.lore`,
+  `tests/vm/assoc_projections_nested.lore`
   and matching `tests/differential/corpus/*.lore` fixtures
 
 ## Limitations / remaining work
 
-- Trait objects are closed-world and object-safe only: no generic traits,
-  associated-type projections or supertrait-upcast trait objects yet; dynamic
-  dispatch uses a synthesized tag enum rather than a stable vtable ABI.
-- Blanket impl specialization overrides are rejected as overlap (`E0100`)
-  rather than selected by specificity.
-- Generic-bound associated projections (`U::Item`) are resolved for bound
-  methods and function/substitution types, but not yet for every nested
-  pattern/path position.
+- Dynamic dispatch uses a closed-world synthesized tagged enum rather than an
+  open-world stable vtable ABI; generic methods on trait objects remain
+  rejected (`E0200`).

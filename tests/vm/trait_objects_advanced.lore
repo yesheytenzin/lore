@@ -1,0 +1,100 @@
+// test: generic trait objects, associated-type projections on dyn, and supertrait upcasts
+// expect-exit: 0
+trait Convert[T] {
+  fn convert() -> T;
+}
+struct Dual { n: i32, flag: bool }
+struct Single { n: i32 }
+impl Convert[i32] for Dual { fn convert() -> i32 { return self.n; } }
+impl Convert[bool] for Dual { fn convert() -> bool { return self.flag; } }
+impl Convert[i32] for Single { fn convert() -> i32 { return self.n * 2; } }
+
+fn read_i32(d: dyn Convert[i32]) -> i32 { return d.convert(); }
+fn read_bool(d: dyn Convert[bool]) -> bool { return d.convert(); }
+
+trait Getter {
+  type Item;
+  fn get() -> Item;
+}
+struct BoxI { v: i32 }
+struct BoxI2 { v: i32 }
+impl Getter for BoxI {
+  type Item = i32;
+  fn get() -> i32 { return self.v; }
+}
+impl Getter for BoxI2 {
+  type Item = i32;
+  fn get() -> i32 { return self.v + 10; }
+}
+
+type IntGetter = dyn Getter[Item = i32];
+
+fn pull_item(g: dyn Getter[Item = i32]) -> dyn Getter[Item = i32]::Item {
+  IntGetter::Item out = g.get();
+  return out;
+}
+
+trait Mapper[T] {
+  type Out;
+  fn map_val(x: T) -> Out;
+}
+struct AddK { k: i32 }
+impl Mapper[i32] for AddK {
+  type Out = i32;
+  fn map_val(x: i32) -> i32 { return self.k + x; }
+}
+fn apply_map(m: dyn Mapper[i32, Out = i32], x: i32) -> i32 {
+  return m.map_val(x);
+}
+
+trait Base { fn base() -> i32; }
+trait Mid: Base { fn mid() -> i32; }
+trait Top: Mid { fn top() -> i32; }
+
+struct A { x: i32 }
+struct OnlyBase { x: i32 }
+impl Base for A { fn base() -> i32 { return self.x; } }
+impl Mid for A { fn mid() -> i32 { return self.x + 10; } }
+impl Top for A { fn top() -> i32 { return self.x + 100; } }
+impl Base for OnlyBase { fn base() -> i32 { return self.x * 3; } }
+
+fn call_base(b: dyn Base) -> i32 { return b.base(); }
+fn upcast_top_to_mid(t: dyn Top) -> dyn Mid { return t; }
+
+trait GenBase[T] { fn gval() -> T; }
+trait GenSub[T]: GenBase[T] { fn gsub() -> T; }
+struct G { v: i32 }
+impl GenBase[i32] for G { fn gval() -> i32 { return self.v; } }
+impl GenSub[i32] for G { fn gsub() -> i32 { return self.v + 1; } }
+
+fn call_gbase(b: dyn GenBase[i32]) -> i32 { return b.gval(); }
+
+fn main() -> i32 {
+  dyn Convert[i32] c1 = Dual(7, true);
+  dyn Convert[bool] c2 = Dual(7, true);
+  dyn Convert[i32] c3 = Single(6);
+  print_i32(read_i32(c1)); print_str(":");
+  print_i32(read_i32(c3)); print_str(":");
+  if read_bool(c2) { print_i32(1); } else { print_i32(0); }
+  print_str(":");
+
+  dyn Getter[Item = i32] g1 = BoxI(5);
+  dyn Getter[Item = i32] g2 = BoxI2(5);
+  print_i32(pull_item(g1) + pull_item(g2)); print_str(":");
+  print_i32(apply_map(AddK(4), 9)); print_str(":");
+
+  dyn Top t = A(2);
+  dyn Mid m = upcast_top_to_mid(t);
+  dyn Base b1 = m;
+  dyn Base b2 = t as dyn Base;
+  dyn Base b3 = OnlyBase(8);
+  print_i32(t.base()); print_str(":");
+  print_i32(t.mid()); print_str(":");
+  print_i32(t.top()); print_str(":");
+  print_i32(call_base(b1) + call_base(b2) + call_base(b3)); print_str(":");
+
+  dyn GenSub[i32] gs = G(30);
+  dyn GenBase[i32] gb = gs;
+  print_i32(gs.gsub() + call_gbase(gb)); print_nl();
+  return 0;
+}
