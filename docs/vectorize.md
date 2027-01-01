@@ -36,10 +36,10 @@ A loop header `LABEL L0` is vectorized only when all of the following hold:
     exact wrapping semantics; `mul` uses `pmuludq` cross terms
     `a_lo*b_lo + ((a_hi*b_lo + a_lo*b_hi) << 32)` modulo 2^64);
   - `i64`: `add`, `sub` (SSE2 `paddq`/`psubq` plus a packed signed-overflow
-    check using `pxor`/`pand`/`movmskpd`, trapping `R0002`), bitwise
-    `and`/`or`/`xor`, constant-count `shl`, and constant-count arithmetic
-    `shr` (`psrlq` plus a per-lane sign mask built with `pshufd $0xB5`,
-    `psllq` and `por`, preserving wrapping signed semantics);
+    check using `pxor`/`pand`/`movmskpd`, trapping `R0002`), `mul` (see
+    below), bitwise `and`/`or`/`xor`, constant-count `shl`, and
+    constant-count arithmetic `shr` (`psrlq` plus a per-lane sign mask built
+    with `pshufd $0xF5`/`psrad $31`, `psllq` and `por`);
   - `i32`: `add`, `sub`, `mul` (packed 64-bit product per lane from
     `pmuludq` plus two sign-correction terms; a `pcmpeqd`/`movmskpd` check
     traps `R0002` when either lane's product exceeds 32-bit signed range),
@@ -48,12 +48,17 @@ A loop header `LABEL L0` is vectorized only when all of the following hold:
     restored after the 32-bit lane mask);
   - `u32`: `add`, `sub`, `mul` (`pmuludq`), bitwise `and`/`or`/`xor` and
     constant-count `shl`/`shr`, all masked to 32 bits per lane.
-  The integer grammar is deliberately restricted to a single binary op whose
-  operands are leaves (array element at `i` or a literal), and shift counts
-  must be literals strictly narrower than the element type (`< 32` for 32-bit
-  types, `< 64` for 64-bit types) because the scalar lowering masks the count
-  by 31/63. Signed `i64` multiply still needs a packed 128-bit overflow
-  check and stays scalar; unsigned `u64` multiply wraps and is vectorized.
+  Operands may themselves be nested supported operations of the same type.
+  Shift counts must be literals strictly narrower than the element type
+  (`< 32` for 32-bit types, `< 64` for 64-bit types) because the scalar
+  lowering masks the count by 31/63.
+- Expression trees are bounded: at most 32 nodes after expanding shared
+  temporaries, 4 distinct source arrays, 8 live `f64` registers
+  (`xmm0`-`xmm7`), and 8 saved integer operands (`xmm8`-`xmm15`, used when
+  both operands of a node are nested).
+- Every signed `add`/`sub`/`mul` in the body must feed the stored value. An
+  unused trapping temporary would not be emitted by the packed lowering, so
+  such a loop stays scalar to keep its `R0002`.
 - Sub-word packed integer lanes are normalized once per loaded leaf (u32
   masks with `pand`, i32 sign-extends with `psrad`/`pand`/`por`) so the packed
   result is independent of unused upper bits left by a 32-bit producer; the
@@ -63,18 +68,57 @@ A loop header `LABEL L0` is vectorized only when all of the following hold:
 - Element copies work for any primitive array element type (`movdqu` copies
   the 64-bit IR element words).
 
-Anything else — dynamic bounds, chained integer expressions, signed `i64`
-multiply overflow checks, min/max or other operations, calls, globals,
-strings, nested branches, unknown temporaries, or an unproven array length —
-is rejected before emission and runs the exact scalar code.
+Anything else — dynamic bounds, integer division/modulo, reductions, min/max
+or other operations, calls, globals, strings, nested branches, unknown
+temporaries, or an unproven array length — is rejected before emission and
+runs the exact scalar code.
+
+### Packed `i64` multiply
+
+SSE2 has no 64-bit multiply, so each lane builds the full 128-bit product from
+four exact `pmuludq` 32x32->64 partial products:
+
+```
+t1 = a_hi*b_lo + (a_lo*b_lo >> 32)
+t2 = a_lo*b_hi + (t1 & 0xFFFFFFFF)
+hi = a_hi*b_hi + (t1 >> 32) + (t2 >> 32)
+lo = (t2 << 32) | (a_lo*b_lo & 0xFFFFFFFF)
+hi_signed = hi - (a < 0 ? b : 0) - (b < 0 ? a : 0)
+```
+
+The product fits in `i64` iff `hi_signed` equals the sign extension of `lo`,
+which is the condition under which scalar `imulq` leaves `OF` clear. A
+`pcmpeqd`/`movmskpd` check over both lanes jumps to the ordinary `R0002` stub
+otherwise. The scalar tail uses `imulq`/`jo`.
+
+### Why `f64` reductions are not vectorized
+
+Loops such as `s = s + a[i]` and `if a[i] < m { m = a[i]; }` stay scalar:
+
+- **sum**: `f64` addition is not associative. The scalar loop and the VM
+  compute the strict left fold `((s + a0) + a1) + ...`; two lanes compute two
+  partial sums and combine them at the end, which changes rounding, can
+  overflow to infinity differently, and can change the sign of zero. For
+  `[1e16, 1, -1e16, 1]` repeated four times, source order gives 1 while two
+  lanes give 8. Keeping the order means adding lanes one at a time, which
+  leaves no packed arithmetic.
+- **min/max**: the language has no `f64` min/max operation, only
+  compare-and-branch source patterns, and the matcher rejects branches in the
+  body. `minpd`/`maxpd` return the second operand for NaN inputs and for
+  `-0.0` versus `+0.0`, so the result depends on operand order and on which
+  element reaches which lane: a NaN accumulator, or equal zeros of opposite
+  sign, can give a different result from the sequential loop.
 
 ## Semantics preservation
 
 - **Bounds / arithmetic traps**: `N` is a literal equal to every array
   length, `i` starts at 0 and increments by one without overflow, so all
   packed accesses are provably in bounds and no `R0001` check can fire.
-  `f64` operations do not trap. `u64` arithmetic wraps without traps. `i64`
-  add/sub checks both lanes for signed overflow with SSE2 bit tricks and
+  `f64` operations do not trap. `u64` arithmetic wraps without traps. Signed
+  overflow is checked at every node of a chained tree, so an intermediate
+  overflow traps even if the final value would fit. The body has no other
+  side effects and `R0002` is its only possible arithmetic trap, so checking
+  two elements at once cannot be observed. `i64` add/sub checks both lanes for signed overflow with SSE2 bit tricks and
   jumps to the ordinary `R0002` trap stub if either lane overflows; both
   lanes trap with the same diagnostic and exit code as the scalar loop. The
   same check applies to `i32` add/sub, with the sign bit taken from bit 31 of
@@ -134,7 +178,13 @@ and covers:
   overflow, `u32` add/sub/mul/bitwise/shift, `i64` `shl`,
   `u64` bitwise/`shl`/`shr`, odd-count scalar tails for integer element
   types, and packed `i32` `R0002` add/multiply trap parity;
-- conservative scalar fallback for dynamic bounds, i32 arithmetic and traps
-  after observable output;
+- packed `i64` multiply at the `i64` range limits, with `R0002` parity for
+  overflow in lane 0, lane 1 and the scalar tail;
+- chained `i32`/`u32`/`i64`/`u64` trees (left-deep, right-deep and both
+  operands nested), intermediate-node traps, and `i64` `shr` of values beyond
+  32 bits. These compare with values computed in Python, because `-O0` also
+  uses the vectorizer and is not an independent scalar reference;
+- scalar fallback for dynamic bounds, i32 division, unused trapping
+  temporaries, `f64` sum/min reductions and traps after observable output;
 - deterministic ELF/asm/stats and `vector_*` size receipts through both
   ordinary and `--min-size` paths.

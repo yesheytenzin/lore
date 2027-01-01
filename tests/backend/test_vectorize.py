@@ -322,8 +322,8 @@ def main() -> int:
                 "  }\n"
                 "  return 0;\n"
                 "}\n")
-            # Direct scalar (-O0) is the reference for exact trap/wrap
-            # behaviour; -O1/-O2 must be byte-identical to it.
+            # -O1/-O2 output must match -O0.  -O0 is vectorized too, so this
+            # is a consistency check; exact_case adds independent values.
             base = tmp / f"{name}_o0"
             build_direct(csrc, base, 0)
             ref = run([str(base)])
@@ -468,8 +468,194 @@ def main() -> int:
         check("pcmpeqd" in emit_asm(mul_trap, 1),
               "expected packed i32 multiply overflow check lowering")
 
-        # 6. Conservative scalar fallback: dynamic bound and non-canonical
-        # i32 expression trees (the root must be a single binary op).
+        # 5d. Signed i64 multiply and chained integer trees.  -O0 also runs
+        # the vectorizer, so these compare with values computed in Python
+        # rather than relying on -O0 as a scalar reference.
+        def loop_stats(csrc):
+            out = tmp / (csrc.stem + ".stats")
+            first = run([str(harness), "emit-exe-stats", str(csrc), str(out),
+                         "1"])
+            again = run([str(harness), "emit-exe-stats", str(csrc), str(out),
+                         "1"])
+            check(first.returncode == 0, first.stderr)
+            check(first.stdout == again.stdout,
+                  f"{csrc.stem}: stats not deterministic")
+            return parse_kv(first.stdout)
+
+        def exact_case(name, ty, av, bv, body, fn, ops):
+            csrc = packed_int_case(name, ty, av, bv, body, ops)
+            bits = int(ty[1:])
+            lo, hi = ((-(1 << (bits - 1)), (1 << (bits - 1)) - 1)
+                      if ty[0] == "i" else (0, (1 << bits) - 1))
+            vals = [fn(x, y) for x, y in zip(av, bv)]
+            if ty[0] == "u":
+                vals = [v & hi for v in vals]
+            check(all(lo <= v <= hi for v in vals), f"{name}: bad test data")
+            want = "".join(f"{v}\n" for v in vals)
+            for opt in (0, 1, 2):
+                got = run_ok(tmp / f"{name}_o{opt}")
+                check(got == want, f"{name} O{opt}: {got!r} != {want!r}")
+            if ty[0] == "i":
+                check(vm_output(csrc) == want, f"{name}: VM mismatch")
+            st = loop_stats(csrc)
+            n = len(av)
+            check(st.get("loops_vectorized") == 1 and
+                  st.get("vector_packed_elements") == n - n % 2 and
+                  st.get("vector_tail_elements") == n % 2,
+                  f"{name} receipt: {st}")
+
+        imax = (1 << 63) - 1
+        mul_pairs = [
+            (-(1 << 32), 1 << 31),          # exactly INT64_MIN
+            (1 << 32, (1 << 31) - 1),
+            (-3037000499, 3037000499), (3037000499, 3037000499),
+            (imax, -1), (-1, imax), (1, imax), (-imax, 1), (-imax, -1),
+            (0, -imax), (-7, -9), (5, -1),
+            (123456789012, -74000000), (-123456789012, -74000000),
+            ((1 << 32) - 1, (1 << 31) - 1),
+            (-(1 << 32) + 1, -(1 << 31) + 1), (-(1 << 32), 1)]
+        mul_ops = ["pmuludq", "pcmpeqd", "movmskpd"]
+        exact_case("i64_mul", "i64", [p[0] for p in mul_pairs],
+                   [p[1] for p in mul_pairs], "a[i] * b[i]",
+                   lambda x, y: x * y, mul_ops)
+        # Same pairs shifted by one element, so each also hits the other lane.
+        rot = mul_pairs[1:] + mul_pairs[:1]
+        exact_case("i64_mul_rot", "i64", [p[0] for p in rot],
+                   [p[1] for p in rot], "a[i] * b[i]",
+                   lambda x, y: x * y, mul_ops)
+
+        def trap_case(name, ty, av, bv, stmt, expect_loops=None):
+            n = len(av)
+            csrc = tmp / f"{name}.lore"
+            csrc.write_text(
+                "fn main() -> i32 {\n"
+                f"  {ty}[{n}] a = [" + ", ".join(map(str, av)) + "];\n"
+                f"  {ty}[{n}] b = [" + ", ".join(map(str, bv)) + "];\n"
+                "  i32 i = 0;\n"
+                f"  while i < {n} {{\n"
+                f"    {stmt}\n"
+                "    i = i + 1;\n"
+                "  }\n"
+                f"  print_{ty}(a[0]); print_nl();\n"
+                "  return 0;\n"
+                "}\n")
+            runs = [("vm", run([str(LANG), "run", str(csrc)]))]
+            for opt in (0, 1, 2):
+                cexe = tmp / f"{name}_o{opt}"
+                build_direct(csrc, cexe, opt)
+                runs.append((f"O{opt}", run([str(cexe)])))
+            for who, res in runs:
+                check(res.returncode == 101 and "R0002" in res.stderr and
+                      res.stdout == "", f"{name} {who} trap: {res!r}")
+            if expect_loops is not None:
+                st = loop_stats(csrc)
+                check(st.get("loops_vectorized") == expect_loops,
+                      f"{name} receipt: {st}")
+
+        # Overflow in lane 0, lane 1 and the scalar tail.  (2^62 * 4 has a
+        # zero low half, and +2^63 only differs from INT64_MIN in the high
+        # half, so a low-half-only check would miss them.)
+        overflow_pairs = [
+            (1 << 32, 1 << 31), (3037000500, 3037000500), (1 << 62, 4),
+            (-imax, 2), (-(1 << 32), (1 << 31) + 1), (-(1 << 62), -2)]
+        for pi, (x, y) in enumerate(overflow_pairs):
+            for pos in (2, 3, 16):
+                av = [v + 1 for v in range(17)]
+                bv = [3] * 17
+                av[pos], bv[pos] = x, y
+                trap_case(f"i64_mul_trap_{pi}_{pos}", "i64", av, bv,
+                          "a[i] = a[i] * b[i];", 1)
+
+        # Chained trees: left-deep, right-deep, and both operands nested
+        # (saved operands), with negative intermediates and odd tails.
+        sa = [(-1) ** v * (v * 37 + 5) for v in range(17)]
+        sb = [(-1) ** (v // 2) * (v * 11 + 3) for v in range(17)]
+
+        def nested(x, y):
+            return (x + y) * (x - y) + ((x ^ y) - (x & y) * y)
+
+        nested_src = ("(a[i] + b[i]) * (a[i] - b[i]) + "
+                      "((a[i] ^ b[i]) - (a[i] & b[i]) * b[i])")
+        for ty in ("i32", "i64"):
+            exact_case(f"{ty}_chain_left", ty, sa, sb,
+                       "((a[i] - b[i]) * a[i] + b[i]) >> 2",
+                       lambda x, y: ((x - y) * x + y) >> 2, ["pmuludq"])
+            exact_case(f"{ty}_chain_right", ty, sa, sb,
+                       "a[i] - (b[i] - (a[i] * b[i]))",
+                       lambda x, y: x - (y - x * y), ["pmuludq"])
+            exact_case(f"{ty}_chain_nested", ty, sa, sb, nested_src, nested,
+                       ["pmuludq", "%xmm8", "%xmm9"])
+        # VM traps on unsigned wrap-around; native code wraps (docs).
+        ua = [(1 << 32) - 1 - v * 977 for v in range(17)]
+        ub = [v * 65537 + 9 for v in range(17)]
+        for ty in ("u32", "u64"):
+            exact_case(f"{ty}_chain_nested", ty, ua, ub, nested_src, nested,
+                       ["pmuludq", "%xmm8", "%xmm9"])
+            exact_case(f"{ty}_chain_shift", ty, ua, ub,
+                       "((a[i] - b[i]) << 3) >> 5",
+                       lambda x, y, b=int(ty[1:]):
+                       (((x - y) << 3) & ((1 << b) - 1)) >> 5,
+                       ["psllq", "psrlq"])
+
+        # i64 arithmetic shift must fill with the sign, not with low bits of
+        # the high dword: needs magnitudes of at least 2^32 in both lanes.
+        big = [(-1) ** (v // 2) * ((1 << 40) + v * 123456789123)
+               for v in range(17)]
+        for sh in (1, 13, 32, 45, 63):
+            exact_case(f"i64_sar_big_{sh}", "i64", big, [0] * 17,
+                       f"a[i] >> {sh}", lambda x, _y, s=sh: x >> s,
+                       ["psrlq", "pshufd", "psrad"])
+
+        # An intermediate node traps even though the final value would fit.
+        for pos in (2, 3, 16):
+            for ty, top in (("i32", (1 << 31) - 1), ("i64", imax)):
+                av = [v + 1 for v in range(17)]
+                av[pos] = top
+                trap_case(f"{ty}_chain_trap_{pos}", ty, av, [1] * 17,
+                          "a[i] = (a[i] + b[i]) - b[i];", 1)
+        # A trapping temporary that never reaches the stored value must still
+        # trap, so that loop stays scalar.
+        av = [v + 1 for v in range(16)]
+        av[5] = imax
+        trap_case("i64_dead_trap", "i64", av, [2] * 16,
+                  "i64 t = a[i] * b[i]; a[i] = b[i];", 0)
+
+        # 5e. f64 reductions stay scalar: the sum below is 1 in source order
+        # but 8 with two independent lanes.
+        src = tmp / "f64_reduce.lore"
+        svals = ["10000000000000000.0", "1.0", "-10000000000000000.0",
+                 "1.0"] * 4
+        mvals = [f"{(v * 7) % 16 - 5}.0" for v in range(16)]
+        src.write_text(
+            "fn main() -> i32 {\n"
+            f"  f64[16] a = {f64_literal_list(svals)};\n"
+            f"  f64[16] b = {f64_literal_list(mvals)};\n"
+            "  f64 s = 0.0;\n"
+            "  i32 i = 0;\n"
+            "  while i < 16 {\n"
+            "    s = s + a[i];\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  f64 m = b[0];\n"
+            "  i32 j = 0;\n"
+            "  while j < 16 {\n"
+            "    if b[j] < m { m = b[j]; }\n"
+            "    j = j + 1;\n"
+            "  }\n"
+            "  print_i32(s as i32); print_nl();\n"
+            "  print_i32(m as i32); print_nl();\n"
+            "  return 0;\n"
+            "}\n")
+        check(vm_output(src) == "1\n-5\n", "f64 reduction VM output")
+        for opt in (0, 1, 2):
+            exe = tmp / f"f64_reduce_o{opt}"
+            build_direct(src, exe, opt)
+            check(run_ok(exe) == "1\n-5\n", f"f64 reduction O{opt} output")
+        check(loop_stats(src).get("loops_vectorized") == 0,
+              "f64 reductions must stay scalar")
+
+        # 6. Conservative scalar fallback: dynamic bound and an i32 tree
+        # containing an unsupported op (division).
         src = tmp / "fallback.lore"
         src.write_text(
             "fn work(n: i32) -> i32 {\n"
@@ -487,7 +673,7 @@ def main() -> int:
             "  i32[16] y = [2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2];\n"
             "  i32 i = 0;\n"
             "  while i < 16 {\n"
-            "    x[i] = x[i] + y[i] * y[i];\n"
+            "    x[i] = x[i] + y[i] / y[i];\n"
             "    i = i + 1;\n"
             "  }\n"
             "  print_i32(work(16)); print_nl();\n"

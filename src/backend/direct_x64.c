@@ -4801,8 +4801,11 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
  * its two identical bodies correspond to the two packed lanes.
  *
  * `expr` is either a pure element copy or a straight-line tree of
- * f64 add/sub/mul/div (SSE2 packed double), u64 add/sub (paddq/psubq), or
- * i64 add/sub with packed signed-overflow detection (movmskpd -> R0002).
+ * f64 add/sub/mul/div (SSE2 packed double) or of i32/u32/i64/u64
+ * add/sub/mul, bitwise ops and constant shifts, with packed signed-overflow
+ * detection at every signed add/sub/mul node (movmskpd -> R0002).
+ * Floating-point reductions are deliberately not recognized: two-lane
+ * accumulation would change evaluation order (see docs/vectorize.md).
  * Everything else falls back to the ordinary scalar lowering.  Each
  * vectorized loop allocates one fresh result array, reads all sources from
  * the original snapshot, writes packed pairs with movdqu, and handles the
@@ -4815,6 +4818,9 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
 #define VEC_MAX_SOURCES 4u
 #define VEC_MAX_NODES 32u
 #define VEC_MAX_XMM 8
+/* xmm8..xmm15 hold pending left operands of nested integer expressions. */
+#define VEC_SAVE_XMM 8
+#define VEC_SAVE_SLOTS 8
 
 typedef struct VecExprNode {
   int is_const;
@@ -5235,8 +5241,8 @@ static int vec_expr_collect_sources(const VecExprNode *nodes, int idx,
          vec_expr_collect_sources(nodes, n->right, src, n_src);
 }
 
-/* Is `op` supported as the single packed integer root op for element type
- * `t`?  Only exact/trappable-safe combinations are admitted. */
+/* Is `op` supported as a packed integer tree node for element type `t`?
+ * Only exact/trappable-safe combinations are admitted. */
 static int vec_int_op_supported(uint32_t t, LangIrOp op) {
   switch (t) {
     case LIR_T_U64:
@@ -5246,11 +5252,12 @@ static int vec_int_op_supported(uint32_t t, LangIrOp op) {
              op == LIR_BITAND || op == LIR_BITOR || op == LIR_BITXOR ||
              op == LIR_SHL || op == LIR_SHR;
     case LIR_T_I64:
-      /* Arithmetic right shift is emulated with psrlq + pshufd sign mask;
-       * left shift matches the scalar 64-bit shift exactly. */
-      return op == LIR_ADD || op == LIR_SUB || op == LIR_BITAND ||
-             op == LIR_BITOR || op == LIR_BITXOR || op == LIR_SHL ||
-             op == LIR_SHR;
+      /* Multiply builds the full 128-bit product to detect overflow exactly.
+       * Arithmetic right shift is emulated with psrlq + a pshufd/psrad sign
+       * mask; left shift matches the scalar 64-bit shift exactly. */
+      return op == LIR_ADD || op == LIR_SUB || op == LIR_MUL ||
+             op == LIR_BITAND || op == LIR_BITOR || op == LIR_BITXOR ||
+             op == LIR_SHL || op == LIR_SHR;
     case LIR_T_U32:
       return op == LIR_ADD || op == LIR_SUB || op == LIR_MUL ||
              op == LIR_BITAND || op == LIR_BITOR || op == LIR_BITXOR ||
@@ -5266,6 +5273,76 @@ static int vec_int_op_supported(uint32_t t, LangIrOp op) {
     default:
       return 0;
   }
+}
+
+/* Number of operand-save registers needed to evaluate an integer tree, or -1
+ * if it contains an unsupported node.  Mirrors vec_emit_int_expr. */
+static int vec_int_tree_slots(const VecExprNode *nodes, int idx) {
+  const VecExprNode *n = &nodes[idx];
+  if (n->left < 0) {
+    return 0;
+  }
+  if (n->right < 0 || !vec_int_op_supported(n->type, n->op)) {
+    return -1;
+  }
+  int l = vec_int_tree_slots(nodes, n->left);
+  if (l < 0) {
+    return -1;
+  }
+  if (n->op == LIR_SHL || n->op == LIR_SHR) {
+    return nodes[n->right].is_const ? l : -1;
+  }
+  int r = vec_int_tree_slots(nodes, n->right);
+  if (r < 0) {
+    return -1;
+  }
+  if (nodes[n->left].left >= 0 && nodes[n->right].left >= 0) {
+    r++; /* the left result is held while the right operand is evaluated */
+  }
+  return l > r ? l : r;
+}
+
+/* Reject blocks whose expression cannot be lowered faithfully as a tree:
+ *  - temporaries may share nodes, so the expanded tree is capped to keep the
+ *    emitted code (and every recursive walk) linear in VEC_MAX_NODES;
+ *  - a signed add/sub/mul that does not feed the stored value would never be
+ *    emitted, losing its R0002 trap.
+ * Children always precede their parent in `nodes`. */
+static int vec_tree_admissible(const VecExprNode *nodes, size_t n_nodes,
+                               int root) {
+  size_t size[VEC_MAX_NODES];
+  unsigned char live[VEC_MAX_NODES];
+  if (root < 0 || (size_t)root >= n_nodes || n_nodes > VEC_MAX_NODES) {
+    return 0;
+  }
+  memset(live, 0, sizeof(live));
+  for (size_t i = 0u; i < n_nodes; i++) {
+    size[i] = 1u;
+    if (nodes[i].left >= 0) {
+      size[i] += size[nodes[i].left] + size[nodes[i].right];
+      if (size[i] > VEC_MAX_NODES) {
+        size[i] = VEC_MAX_NODES + 1u;
+      }
+    }
+  }
+  if (size[root] > VEC_MAX_NODES) {
+    return 0;
+  }
+  live[root] = 1u;
+  for (size_t i = n_nodes; i-- > 0u;) {
+    const VecExprNode *n = &nodes[i];
+    if (n->left < 0) {
+      continue;
+    }
+    if (live[i]) {
+      live[n->left] = 1u;
+      live[n->right] = 1u;
+    } else if ((n->type == LIR_T_I32 || n->type == LIR_T_I64) &&
+               (n->op == LIR_ADD || n->op == LIR_SUB || n->op == LIR_MUL)) {
+      return 0;
+    }
+  }
+  return 1;
 }
 
 static int vec_match_inc(const LangIrFunction *fn, size_t pos, uint32_t iv) {
@@ -5413,7 +5490,8 @@ static int vec_match_loop(const LangIrModule *mod, const LangIrFunction *fn,
   size_t b0_end = inc_start[0];
   if (!vec_parse_block(mod, fn, b0_start, b0_end, iv, m->nodes,
                        &m->n_nodes, &block_root[0], &block_out[0],
-                       &block_arrty[0], &block_elem[0])) {
+                       &block_arrty[0], &block_elem[0]) ||
+      !vec_tree_admissible(m->nodes, m->n_nodes, block_root[0])) {
     return 0;
   }
   if (n_inc == 2u) {
@@ -5423,7 +5501,8 @@ static int vec_match_loop(const LangIrModule *mod, const LangIrFunction *fn,
     }
     if (!vec_parse_block(mod, fn, b1_start, inc_start[1], iv, block1_nodes,
                          &block1_n, &block_root[1], &block_out[1],
-                         &block_arrty[1], &block_elem[1])) {
+                         &block_arrty[1], &block_elem[1]) ||
+        !vec_tree_admissible(block1_nodes, block1_n, block_root[1])) {
       return 0;
     }
     if (block_out[1] != block_out[0] || block_arrty[1] != block_arrty[0] ||
@@ -5461,16 +5540,8 @@ static int vec_match_loop(const LangIrModule *mod, const LangIrFunction *fn,
       }
     } else if (rn->type == LIR_T_I64 || rn->type == LIR_T_U64 ||
                rn->type == LIR_T_I32 || rn->type == LIR_T_U32) {
-      /* Integer arithmetic uses dedicated packed overflow registers;
-       * restrict to a single binary op over leaves. */
-      if (m->nodes[rn->left].left >= 0 || m->nodes[rn->right].left >= 0) {
-        return 0;
-      }
-      if (!vec_int_op_supported(rn->type, rn->op)) {
-        return 0;
-      }
-      if ((rn->op == LIR_SHL || rn->op == LIR_SHR) &&
-          !m->nodes[rn->right].is_const) {
+      int slots = vec_int_tree_slots(m->nodes, root);
+      if (slots < 0 || slots > VEC_SAVE_SLOTS) {
         return 0;
       }
     } else {
@@ -5688,21 +5759,94 @@ static void vec_norm_subword(Cg *cg, int xmm, int is_signed) {
     x_sse_packed_int(cg, 0xDBu, "pand", xmm, 6);
     return;
   }
-  x_movapd(cg, 5, xmm);
+  /* Broadcast bit 31 of each lane's low dword over the high dword. */
+  x_pshufd(cg, 5, xmm, 0xA0u);
   x_sse_shift_imm_op(cg, 0x72u, 4, "psrad", 5, 31u);
   x_sse_packed_int(cg, 0xDBu, "pand", xmm, 6);
   x_sse_packed_int(cg, 0xDBu, "pand", 5, 7);
   x_sse_packed_int(cg, 0xEBu, "por", xmm, 5);
 }
 
-/* Emit a packed integer binary root op into xmm0, or the scalar tail variant
- * when `scalar` is set (result in R8, store address in R11).  Supported:
- * i64/u64 add/sub/bitwise, i64 shl, u64 shl/shr/mul (constant counts);
- * i32 add/sub/bitwise; u32 add/sub/mul/bitwise and constant shifts.
- * Signed add/sub trap R0002 on any lane overflow; unsigned ops wrap exactly.
- * The matcher already restricted the tree to a single binary op over leaves. */
-static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
-  const VecExprNode *rn = &m->nodes[m->root];
+/* dst = per-lane 64-bit sign mask of src (all ones iff bit 63 is set).
+ * pshufd $0xF5 selects dwords (1,1,3,3); psrad $31 spreads their sign. */
+static void vec_sign_mask64(Cg *cg, int dst, int src) {
+  x_pshufd(cg, dst, src, 0xF5u);
+  x_sse_shift_imm_op(cg, 0x72u, 4, "psrad", dst, 31u);
+}
+
+/* Packed checked i64 multiply.  In: xmm0 = xmm2 = a, xmm1 = b.
+ * Out: xmm0 = low 64 bits per lane; traps R0002 if either lane overflows.
+ * Clobbers xmm3..xmm6.
+ *
+ * The unsigned 128-bit product is built from four exact 32x32->64 partial
+ * products; neither intermediate sum can carry out of 64 bits:
+ *   t1 = a_hi*b_lo + (a_lo*b_lo >> 32)
+ *   t2 = a_lo*b_hi + (t1 & 0xFFFFFFFF)
+ *   hi = a_hi*b_hi + (t1 >> 32) + (t2 >> 32)
+ *   lo = (t2 << 32) | (a_lo*b_lo & 0xFFFFFFFF)
+ * The signed high half is hi - (a<0 ? b : 0) - (b<0 ? a : 0), and the
+ * product fits i64 iff that equals the sign extension of lo, which is
+ * exactly the condition under which scalar imulq leaves OF clear. */
+static void vec_emit_i64_mul_checked(Cg *cg) {
+  x_movapd(cg, 3, 2);
+  x_sse_shift_imm(cg, 2, "psrlq", 3, 32u);      /* a_hi */
+  x_movapd(cg, 4, 1);
+  x_sse_shift_imm(cg, 2, "psrlq", 4, 32u);      /* b_hi */
+  x_movapd(cg, 5, 3);
+  x_sse_packed_int(cg, 0xF4u, "pmuludq", 5, 4); /* a_hi*b_hi */
+  x_sse_packed_int(cg, 0xF4u, "pmuludq", 3, 1); /* a_hi*b_lo */
+  x_sse_packed_int(cg, 0xF4u, "pmuludq", 4, 2); /* a_lo*b_hi */
+  x_sse_packed_int(cg, 0xF4u, "pmuludq", 0, 1); /* a_lo*b_lo */
+  /* xmm3 = t1 */
+  x_movapd(cg, 6, 0);
+  x_sse_shift_imm(cg, 2, "psrlq", 6, 32u);
+  x_sse_packed_int(cg, 0xD4u, "paddq", 3, 6);
+  /* hi += t1 >> 32 */
+  x_movapd(cg, 6, 3);
+  x_sse_shift_imm(cg, 2, "psrlq", 6, 32u);
+  x_sse_packed_int(cg, 0xD4u, "paddq", 5, 6);
+  /* xmm4 = t2 */
+  x_sse_shift_imm(cg, 6, "psllq", 3, 32u);
+  x_sse_shift_imm(cg, 2, "psrlq", 3, 32u);
+  x_sse_packed_int(cg, 0xD4u, "paddq", 4, 3);
+  /* hi += t2 >> 32 */
+  x_movapd(cg, 3, 4);
+  x_sse_shift_imm(cg, 2, "psrlq", 3, 32u);
+  x_sse_packed_int(cg, 0xD4u, "paddq", 5, 3);
+  /* xmm0 = lo */
+  x_sse_shift_imm(cg, 6, "psllq", 4, 32u);
+  x_sse_shift_imm(cg, 6, "psllq", 0, 32u);
+  x_sse_shift_imm(cg, 2, "psrlq", 0, 32u);
+  x_sse_packed_int(cg, 0xEBu, "por", 0, 4);
+  /* Unsigned high half -> signed high half. */
+  vec_sign_mask64(cg, 3, 2);
+  x_sse_packed_int(cg, 0xDBu, "pand", 3, 1);
+  x_sse_packed_int(cg, 0xFBu, "psubq", 5, 3);
+  vec_sign_mask64(cg, 3, 1);
+  x_sse_packed_int(cg, 0xDBu, "pand", 3, 2);
+  x_sse_packed_int(cg, 0xFBu, "psubq", 5, 3);
+  /* Both dwords of (hi ^ sign(lo)) must be zero in both lanes. */
+  vec_sign_mask64(cg, 3, 0);
+  x_sse_packed_int(cg, 0xEFu, "pxor", 5, 3);
+  x_sse_packed_int(cg, 0xEFu, "pxor", 3, 3);
+  x_sse_packed_int(cg, 0x76u, "pcmpeqd", 5, 3);
+  x_pshufd(cg, 4, 5, 0xB1u);
+  x_sse_packed_int(cg, 0xDBu, "pand", 5, 4);
+  x_movmskpd(cg, R8, 5);
+  x_alu_imm(cg, ALU_CMP, 0, R8, 3);
+  x_jcc_label(cg, CC_NE, cg->lbl_trap_r0002);
+}
+
+/* Emit the integer expression tree rooted at node `idx`: packed result in
+ * xmm0, or the scalar tail variant when `scalar` is set (result in R8).
+ * Operands are evaluated left to right; when both are inner nodes the left
+ * result waits in xmm(8+slot).  Every node yields canonical lanes (i32
+ * sign-extended, u32 zero-extended).  Signed add/sub/mul trap R0002 on any
+ * lane overflow at every node; unsigned ops wrap exactly.  The caller stores
+ * the root result. */
+static int vec_emit_int_expr(Cg *cg, const VecLoopMatch *m, int idx,
+                             int scalar, int slot) {
+  const VecExprNode *rn = &m->nodes[idx];
   uint32_t t = m->elem_type;
   int is64 = t == LIR_T_I64 || t == LIR_T_U64;
   int is_signed = t == LIR_T_I32 || t == LIR_T_I64;
@@ -5720,6 +5864,11 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
   if (is_shift && !rr->is_const) {
     return 0;
   }
+  int l_inner = ln->left >= 0;
+  int r_inner = !is_shift && rr->left >= 0;
+  if (l_inner && r_inner && slot >= VEC_SAVE_SLOTS) {
+    return 0;
+  }
   /* Source array pointers live in RCX/RDX/RSI/RDI for both the packed loop
    * and the scalar tail (which runs after them, at the advanced cursors). */
   Reg src_regs[VEC_MAX_SOURCES];
@@ -5728,7 +5877,26 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
     src_regs[k] = k_src[k];
   }
   if (scalar) {
-    if (!vec_emit_int_leaf(cg, m, ln, src_regs, 0, 1, R8)) {
+    /* lhs -> R8, rhs -> R9. */
+    if (l_inner) {
+      if (!vec_emit_int_expr(cg, m, rn->left, 1, slot)) {
+        return 0;
+      }
+      if (r_inner) {
+        x_movq_gpr_xmm(cg, R8, VEC_SAVE_XMM + slot);
+      }
+    }
+    if (r_inner) {
+      if (!vec_emit_int_expr(cg, m, rn->right, 1,
+                             l_inner ? slot + 1 : slot)) {
+        return 0;
+      }
+      x_mov_rr(cg, R9, R8);
+      if (l_inner) {
+        x_movq_xmm_gpr(cg, VEC_SAVE_XMM + slot, R8);
+      }
+    }
+    if (!l_inner && !vec_emit_int_leaf(cg, m, ln, src_regs, 0, 1, R8)) {
       return 0;
     }
     if (is_shift) {
@@ -5738,10 +5906,9 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
       if (!is64 && is_signed) {
         x_movsxd(cg, R8, R8);
       }
-      x_mov_mr(cg, R11, 0, R8);
       return 1;
     }
-    if (!vec_emit_int_leaf(cg, m, rr, src_regs, 0, 1, R9)) {
+    if (!r_inner && !vec_emit_int_leaf(cg, m, rr, src_regs, 0, 1, R9)) {
       return 0;
     }
     switch (rn->op) {
@@ -5762,10 +5929,11 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
           x_imul_rr(cg, 0, R8, R9);
           x_jcc_label(cg, CC_O, cg->lbl_trap_r0002);
           x_movsxd(cg, R8, R8);
-        } else if (t == LIR_T_U64) {
-          x_imul_rr(cg, 1, R8, R9);
         } else {
-          return 0;
+          x_imul_rr(cg, 1, R8, R9);
+          if (is_signed) {
+            x_jcc_label(cg, CC_O, cg->lbl_trap_r0002);
+          }
         }
         break;
       case LIR_BITAND:
@@ -5782,18 +5950,39 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
       default:
         return 0;
     }
-    x_mov_mr(cg, R11, 0, R8);
     return 1;
   }
   int subword = t == LIR_T_I32 || t == LIR_T_U32;
-  int need_mask = t == LIR_T_U32 || t == LIR_T_I32;
-  if (!vec_emit_int_leaf(cg, m, ln, src_regs, 2, 0, RAX)) {
-    return 0;
+  int need_mask = subword;
+  /* lhs -> xmm2, rhs -> xmm1.  Inner results are already canonical lanes. */
+  if (l_inner) {
+    if (!vec_emit_int_expr(cg, m, rn->left, 0, slot)) {
+      return 0;
+    }
+    if (r_inner) {
+      x_movapd(cg, VEC_SAVE_XMM + slot, 0);
+    } else {
+      x_movapd(cg, 2, 0);
+    }
   }
-  if (subword && !ln->is_const) {
-    vec_norm_subword(cg, 2, is_signed);
+  if (r_inner) {
+    if (!vec_emit_int_expr(cg, m, rn->right, 0, l_inner ? slot + 1 : slot)) {
+      return 0;
+    }
+    x_movapd(cg, 1, 0);
+    if (l_inner) {
+      x_movapd(cg, 2, VEC_SAVE_XMM + slot);
+    }
   }
-  if (!is_shift) {
+  if (!l_inner) {
+    if (!vec_emit_int_leaf(cg, m, ln, src_regs, 2, 0, RAX)) {
+      return 0;
+    }
+    if (subword && !ln->is_const) {
+      vec_norm_subword(cg, 2, is_signed);
+    }
+  }
+  if (!is_shift && !r_inner) {
     if (!vec_emit_int_leaf(cg, m, rr, src_regs, 1, 0, RAX)) {
       return 0;
     }
@@ -5903,6 +6092,8 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
         x_alu_imm(cg, ALU_CMP, 0, R8, 3);
         x_jcc_label(cg, CC_NE, cg->lbl_trap_r0002);
         x_movapd(cg, 0, 3);
+      } else if (t == LIR_T_I64) {
+        vec_emit_i64_mul_checked(cg);
       } else {
         return 0;
       }
@@ -5930,14 +6121,12 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
           x_sse_shift_imm_op(cg, 0x72u, 4, "psrad", 0, (uint8_t)sh);
         }
       } else if (is_signed) {
-        /* Arithmetic 64-bit shift: logical shift plus a per-lane sign mask.
-         * pshufd $0xB5 duplicates each lane's high dword (bit 63 sign) into
-         * both dwords of that lane (1,1,3,3), then psllq places it in the top
-         * sh bits and por fills the shifted-in sign bits. */
+        /* Arithmetic 64-bit shift: logical shift plus a per-lane sign mask
+         * (see vec_sign_mask64); psllq keeps the mask's top sh bits and por
+         * fills the shifted-in sign bits. */
         if (sh != 0u) {
-          x_movapd(cg, 3, 0);
+          vec_sign_mask64(cg, 3, 0);
           x_sse_shift_imm(cg, 2, "psrlq", 0, (uint8_t)sh);
-          x_pshufd(cg, 3, 3, 0xB5u);
           x_sse_shift_imm(cg, 6, "psllq", 3, (uint8_t)(64u - sh));
           x_sse_packed_int(cg, 0xEBu, "por", 0, 3);
         }
@@ -5954,7 +6143,6 @@ static int vec_emit_int_root(Cg *cg, const VecLoopMatch *m, int scalar) {
       vec_norm_subword(cg, 0, 1);
     }
   }
-  x_movdqu_store(cg, RAX, 0, 0);
   return 1;
 }
 
@@ -5987,7 +6175,9 @@ static void vec_emit_loop(FnGen *g, const VecLoopMatch *m) {
   x_mov_imm64(cg, R11, (uint64_t)pairs);
   /* Sub-word element types operate in 64-bit lanes over canonical sign/zero
    * extended slots; broadcast the lane normalization masks once, outside the
-   * packed loop (the integer path only uses xmm0..xmm4 inside the loop). */
+   * packed loop.  Sub-word integer code uses xmm0..xmm5 as scratch and
+   * xmm8..xmm15 for saved operands; only the i64 multiply, which needs no
+   * masks, reuses xmm6. */
   if (!m->is_copy && m->elem_type != LIR_T_F64 &&
       (m->elem_type == LIR_T_I32 || m->elem_type == LIR_T_U32)) {
     vec_load_lane_mask(cg, 6, 0x00000000FFFFFFFFULL);
@@ -6016,10 +6206,12 @@ static void vec_emit_loop(FnGen *g, const VecLoopMatch *m) {
     }
     x_movdqu_store(cg, RAX, 0, 0);
   } else {
-    if (!vec_emit_int_root(cg, m, 0)) {
+    if (m->elem_type != m->nodes[m->root].type ||
+        !vec_emit_int_expr(cg, m, m->root, 0, 0)) {
       cg_fail(cg, "vector integer expression emission failed");
       return;
     }
+    x_movdqu_store(cg, RAX, 0, 0);
   }
   x_alu_imm(cg, ALU_ADD, 1, RAX, 16);
   for (size_t k = 0u; k < m->n_src; k++) {
@@ -6049,9 +6241,12 @@ static void vec_emit_loop(FnGen *g, const VecLoopMatch *m) {
         return;
       }
       x_movq_store_mem(cg, R11, 0, 0);
-    } else if (!vec_emit_int_root(cg, m, 1)) {
-      cg_fail(cg, "vector integer tail emission failed");
-      return;
+    } else {
+      if (!vec_emit_int_expr(cg, m, m->root, 1, 0)) {
+        cg_fail(cg, "vector integer tail emission failed");
+        return;
+      }
+      x_mov_mr(cg, R11, 0, R8);
     }
   }
   /* Materialize the canonical post-loop induction value i == N. */
