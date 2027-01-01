@@ -654,6 +654,8 @@ static int cmd_build(int argc, char **argv) {
   int llvm_pgo_mode = 0; /* 0 none, 1 generate, 2 use */
   const char *pgo_profile = NULL;
   int pgo_profile_seen = 0;
+  const char *pgo_extra_profiles[64];
+  int pgo_extra_profile_count = 0;
   const char *autofdo = NULL;
   int autofdo_seen = 0;
   int pgo_train_seen = 0;
@@ -733,20 +735,40 @@ static int cmd_build(int argc, char **argv) {
       }
       pgo_seen = 1;
     } else if (strncmp(a, "--pgo-profile=", 14) == 0) {
-      pgo_profile = a + 14;
-      pgo_profile_seen = 1;
-      if (pgo_profile[0] == '\0') {
+      const char *pp = a + 14;
+      if (pp[0] == '\0') {
         fprintf(stderr,
                 "lang: error: --pgo-profile requires a non-empty path\n");
         return 2;
       }
+      if (pgo_profile_seen) {
+        if (pgo_extra_profile_count >= 64) {
+          fprintf(stderr,
+                  "lang: error: at most 64 --pgo-profile inputs are allowed\n");
+          return 2;
+        }
+        pgo_extra_profiles[pgo_extra_profile_count++] = pp;
+      } else {
+        pgo_profile = pp;
+      }
+      pgo_profile_seen = 1;
     } else if (strcmp(a, "--pgo-profile") == 0) {
       if (i + 1 >= argc || argv[i + 1][0] == '\0') {
         fprintf(stderr,
                 "lang: error: --pgo-profile requires a path for build\n");
         return 2;
       }
-      pgo_profile = argv[++i];
+      const char *pp = argv[++i];
+      if (pgo_profile_seen) {
+        if (pgo_extra_profile_count >= 64) {
+          fprintf(stderr,
+                  "lang: error: at most 64 --pgo-profile inputs are allowed\n");
+          return 2;
+        }
+        pgo_extra_profiles[pgo_extra_profile_count++] = pp;
+      } else {
+        pgo_profile = pp;
+      }
       pgo_profile_seen = 1;
     } else if (strcmp(a, "--pgo-train") == 0) {
       pgo_train_seen = 1;
@@ -1199,6 +1221,10 @@ static int cmd_build(int argc, char **argv) {
     } else if (llvm_pgo_mode == 2) {
       lopts.pgo_mode = LANG_LLVM_PGO_USE;
       lopts.pgo_profile_path = pgo_profile;
+      if (pgo_extra_profile_count > 0) {
+        lopts.pgo_extra_profiles = pgo_extra_profiles;
+        lopts.pgo_extra_profile_count = pgo_extra_profile_count;
+      }
     }
     size_t path_len = strlen(path);
     int path_is_link_input =

@@ -677,8 +677,12 @@ from the emitted IR, so the final link preserves source line information.
   Lang source without `main` is accepted for shared output; functions only
   reachable from `main` are still subject to normal module reachability.
 - PGO generation aggregates `pgo_runs` training runs of the same
-  instrumented binary in one build (up to 1000); it does not aggregate
-  profiles from multiple binaries or across separate builds.
+  instrumented binary in one build (up to 1000). For linked builds, repeated
+  `--pgo-profile` flags / `options->pgo_extra_profiles` (up to 64) in
+  `--pgo=use` mode merge profiles from separate builds/binaries with
+  `llvm-profdata merge -sparse` in the work directory before applying
+  `-fprofile-instr-use`; missing/unmergeable extras fall back cleanly
+  without PGO and `llvm-profdata` absence uses the primary profile only.
 - AutoFDO profile generation/collection is external (`perf` / `llvm-profgen`
   or equivalent). This module only passes `-fprofile-sample-use` and verifies
   the profile file is readable and non-empty (missing/unreadable/empty sample

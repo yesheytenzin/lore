@@ -109,6 +109,11 @@ typedef struct LangLlvmPipelineOptions {
    * pgo_profile_path as the input `.profdata`. */
   LangLlvmPgoMode pgo_mode;
   const char *pgo_profile_path;
+  /* Additional `.profdata` inputs merged with `pgo_profile_path` when
+   * `pgo_mode == LANG_LLVM_PGO_USE` (up to 64). Supports aggregating profiles
+   * collected from separate builds/binaries via `llvm-profdata merge`. */
+  const char *const *pgo_extra_profiles;
+  int pgo_extra_profile_count;
   /* Optional raw profile base path for GENERATE. Defaults to
    * `<pgo_profile_path>.raw`. For `pgo_runs == 1` the raw profile is written
    * to this exact path; for `pgo_runs > 1` run `i` (0-based) writes

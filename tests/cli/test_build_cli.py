@@ -1258,6 +1258,46 @@ fn main() -> i32 { return foo(4) - 5; }
               "BOLT must be rejected for shared output")
 
 
+def test_llvm_pgo_profile_aggregation() -> None:
+    if shutil.which("clang") is None or shutil.which("llvm-profdata") is None:
+        print("skip: real clang/llvm-profdata PGO aggregation test")
+        return
+    with tempfile.TemporaryDirectory(prefix="lang-cli-pgo-agg-") as td:
+        tmp = Path(td)
+        src = write(tmp / "pgo.lore", """\
+fn fib(n: i32) -> i32 {
+  if n < 2 { return n; }
+  return fib(n - 1) + fib(n - 2);
+}
+fn main() -> i32 { print_i32(fib(8)); print_nl(); return 0; }
+""")
+        profs = []
+        for i in range(2):
+            prof = tmp / f"p{i}.profdata"
+            inst = tmp / f"inst{i}"
+            r = run([LANG, "build", "-O2", "--backend=llvm", "--pgo=generate",
+                     f"--pgo-profile={prof}", "--pgo-train", "-o", inst, src],
+                    tmp)
+            check(r.returncode == 0 and prof.exists(),
+                  f"PGO generate {i} failed: {r.stdout}{r.stderr}")
+            profs.append(prof)
+        out = tmp / "merged"
+        r = run([LANG, "build", "-O2", "--backend=llvm", "--pgo=use",
+                 f"--pgo-profile={profs[0]}", f"--pgo-profile={profs[1]}",
+                 "-o", out, src], tmp)
+        check(r.returncode == 0 and not r.stderr,
+              f"merged PGO use failed: {r.stdout}{r.stderr}")
+        rr = run([out], tmp)
+        check(rr.returncode == 0 and rr.stdout == "21\n",
+              f"merged PGO output mismatch: {rr.stdout!r}")
+        bad = run([LANG, "build", "-O2", "--backend=llvm", "--pgo=use",
+                   f"--pgo-profile={profs[0]}",
+                   f"--pgo-profile={tmp / 'missing.profdata'}",
+                   "-o", tmp / "bad", src], tmp)
+        check(bad.returncode == 0 and "falling back" in bad.stderr,
+              "missing extra profile should fall back cleanly")
+
+
 def main() -> int:
     if not LANG.exists():
         fail(f"{LANG} not built; run `make -s all` first")
@@ -1276,6 +1316,7 @@ def main() -> int:
         test_test_selection_and_engine_cli,
         test_compact_layout_flag,
         test_llvm_shared_output,
+        test_llvm_pgo_profile_aggregation,
     ]
     for test in tests:
         test()

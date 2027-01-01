@@ -1759,6 +1759,20 @@ static int validate_options(const LangLlvmPipelineOptions *opts) {
     fprintf(stderr, "lang: error: PGO use mode requires a profile path\n");
     return 2;
   }
+  if (opts->pgo_extra_profile_count < 0 ||
+      opts->pgo_extra_profile_count > 64) {
+    fprintf(stderr,
+            "lang: error: PGO extra profile count must be 0..64\n");
+    return 2;
+  }
+  if (opts->pgo_extra_profile_count > 0 &&
+      (opts->pgo_extra_profiles == NULL ||
+       opts->pgo_mode != LANG_LLVM_PGO_USE)) {
+    fprintf(stderr,
+            "lang: error: aggregated PGO profiles require --pgo=use and "
+            "one or more extra profiles\n");
+    return 2;
+  }
   return 0;
 }
 
@@ -1804,6 +1818,35 @@ static int invoke_clang_codegen(const char *clang_path, const char *ll_path,
   int rc = run_process(&a, NULL, NULL, verbose, 0);
   argv_free(&a);
   return rc;
+}
+
+static int merge_pgo_profiles(const char *workdir, const char *profdata_path,
+                              const char *primary,
+                              const char *const *extras, int extra_count,
+                              char *out_path, size_t out_cap, int verbose) {
+  if (snprintf(out_path, out_cap, "%s/merged.profdata", workdir) <= 0 ||
+      strlen(out_path) >= out_cap) {
+    return -1;
+  }
+  (void)unlink(out_path);
+  LangArgv merge;
+  argv_init(&merge);
+  argv_add(&merge, profdata_path);
+  argv_add(&merge, "merge");
+  argv_add(&merge, "-sparse");
+  argv_add(&merge, primary);
+  for (int i = 0; i < extra_count; i++) {
+    argv_add(&merge, extras[i]);
+  }
+  argv_add(&merge, "-o");
+  argv_add(&merge, out_path);
+  int rc = run_process(&merge, NULL, NULL, verbose, 0);
+  argv_free(&merge);
+  if (rc != 0 || !is_nonempty_file(out_path)) {
+    (void)unlink(out_path);
+    return -1;
+  }
+  return 0;
 }
 
 static int run_pipeline(const LangIrModule *mod, const char *input_path,
@@ -2348,6 +2391,48 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
                "profile_unavailable");
     }
   }
+  char merged_pgo_path[LANG_LLVM_PIPELINE_WORK_DIR_MAX + 32];
+  const char *pgo_use_path = options->pgo_profile_path;
+  if (options->pgo_mode == LANG_LLVM_PGO_USE &&
+      options->pgo_extra_profile_count > 0 && want_pgo_use) {
+    int extras_ok = 1;
+    for (int i = 0; i < options->pgo_extra_profile_count; i++) {
+      const char *ep = options->pgo_extra_profiles[i];
+      if (ep == NULL || ep[0] == '\0' || !is_regular_readable(ep) ||
+          !is_nonempty_file(ep)) {
+        extras_ok = 0;
+        break;
+      }
+    }
+    if (!extras_ok) {
+      fprintf(stderr,
+              "lang: warning: one or more extra PGO profiles are missing, "
+              "unreadable, or empty; falling back without PGO\n");
+      want_pgo_use = 0;
+      rep->pgo = LANG_LLVM_STAGE_FALLBACK;
+      snprintf(rep->pgo_detail, sizeof(rep->pgo_detail), "%s",
+               "profile_unavailable");
+    } else if (!rep->llvm_profdata_available) {
+      fprintf(stderr,
+              "lang: warning: llvm-profdata not found; cannot merge %d "
+              "extra PGO profiles, using primary profile only\n",
+              options->pgo_extra_profile_count);
+    } else if (merge_pgo_profiles(
+                   ctx.workdir, profdata_path, options->pgo_profile_path,
+                   options->pgo_extra_profiles,
+                   options->pgo_extra_profile_count, merged_pgo_path,
+                   sizeof(merged_pgo_path), options->verbose) != 0) {
+      fprintf(stderr,
+              "lang: warning: failed to merge PGO profiles; falling back "
+              "without PGO\n");
+      want_pgo_use = 0;
+      rep->pgo = LANG_LLVM_STAGE_FALLBACK;
+      snprintf(rep->pgo_detail, sizeof(rep->pgo_detail), "%s",
+               "profile_rejected");
+    } else {
+      pgo_use_path = merged_pgo_path;
+    }
+  }
   int pgo_generate = options->pgo_mode == LANG_LLVM_PGO_GENERATE;
 
   /* Compile and link with clang, retrying without optional optimization
@@ -2371,7 +2456,7 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
         compile_rc = compile_ir_input_object(
             clang_path, compile_ll, ctx.owned_objs[i], options->target,
             options->opt_level, seed, use_lto, pgo_generate,
-            use_pgo_use ? options->pgo_profile_path : NULL,
+            use_pgo_use ? pgo_use_path : NULL,
             use_autofdo ? autofdo_path : NULL, options->verbose,
             options->output_kind == LANG_LLVM_OUTPUT_SHARED, rep);
         if (compile_rc != 0) {
@@ -2385,7 +2470,7 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
             clang_path, ctx.link_inputs, ctx.link_input_count, ctx.librt_obj,
             ctx.arm64_start_obj, ctx.link_out, options->target, aarch64_lld,
             options->opt_level, seed, use_lto, pgo_generate,
-            use_pgo_use ? options->pgo_profile_path : NULL,
+            use_pgo_use ? pgo_use_path : NULL,
             use_autofdo ? autofdo_path : NULL, options->verbose,
             options->output_kind == LANG_LLVM_OUTPUT_SHARED, rep);
       }
@@ -2394,7 +2479,7 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
                               ctx.arm64_start_obj, ctx.link_out,
                               options->target, aarch64_lld, options->opt_level,
                               seed, use_lto, pgo_generate,
-                              use_pgo_use ? options->pgo_profile_path : NULL,
+                              use_pgo_use ? pgo_use_path : NULL,
                               use_autofdo ? autofdo_path : NULL,
                               options->verbose,
                               options->output_kind == LANG_LLVM_OUTPUT_SHARED,
