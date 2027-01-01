@@ -1,0 +1,30 @@
+// Integer operator coverage for the fast AArch64 slice at every IR width
+// (bitwise, shifts, remainder, unsigned compare) plus global initializers,
+// which run from __lang_rt_init before main.
+global base: i32 = 3;
+global scale: f64 = 2.5;
+
+fn bits_u32(a: u32, b: u32) -> u32 { return ((~a) & b) | (a ^ b); }
+fn not_u32(a: u32) -> u32 { return ~a; }
+fn not_i64(a: i64) -> i64 { return ~a; }
+fn not_u64(a: u64) -> u64 { return ~a; }
+fn shr_i32(a: i32, n: i32) -> i32 { return a >> n; }
+fn shr_u64(a: u64, n: u64) -> u64 { return a >> n; }
+fn shl_u32(a: u32, n: u32) -> u32 { return a << n; }
+fn rem_i32(a: i32, b: i32) -> i32 { return a % b; }
+fn rem_u64(a: u64, b: u64) -> u64 { return a % b; }
+fn less_u32(a: u32, b: u32) -> bool { return a < b; }
+
+fn main() -> i32 {
+  print_u32(bits_u32(12u32, 10u32)); print_nl();
+  print_i64(not_i64(5i64)); print_nl();
+  print_u64(shr_u64(not_u64(0u64), 63u64)); print_nl();
+  print_i32(shr_i32(-16, 2)); print_nl();
+  print_u32(shl_u32(3u32, 31u32)); print_nl();
+  print_i32(rem_i32(-7, 3)); print_nl();
+  print_u64(rem_u64(17u64, 5u64)); print_nl();
+  print_bool(less_u32(1u32, not_u32(0u32))); print_nl();
+  print_i32(base); print_nl();
+  print_i64((scale * 4.0) as i64); print_nl();
+  return 0;
+}

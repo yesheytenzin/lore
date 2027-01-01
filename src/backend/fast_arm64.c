@@ -1018,6 +1018,13 @@ static const char k_code_r0004[] = "R0004";
 static const char k_code_r0005[] = "R0005";
 static const char k_msg_null[] =
     "lang: runtime error [R0005]: null pointer dereference\n";
+/* Shared-runtime message bodies: lang_rt_trap/lang_rt_fatal add the prefix,
+ * code and trailing newline. */
+static const char k_rt_msg_cast_range[] = "cast out of range";
+static const char k_rt_msg_assert[] = "assertion failed";
+static const char k_rt_msg_contract[] = "contract violation";
+static const char k_rt_msg_oom[] = "out of memory";
+static const char k_rt_msg_null[] = "null pointer dereference";
 
 static int cg_literal(Cg *cg, const char *name, const char *bytes,
                       size_t len) {
@@ -1209,6 +1216,28 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
   (void)cg_literal(cg, "lang_lit_minus", "-", 1u);
   (void)cg_literal(cg, "lang_lit_true", "true", 4u);
   (void)cg_literal(cg, "lang_lit_false", "false", 5u);
+  if (cg->shared_runtime) {
+    /* lang_rt_trap/lang_rt_fatal take NUL-terminated C strings and add the
+     * "lang: runtime error [code]: " prefix and newline themselves, so pass
+     * the bare code and message (terminator included).  R0001-R0003 from
+     * bounds/overflow/divide use the runtime's own strings. */
+    (void)cg_literal(cg, "lang_msg_cast_range", k_rt_msg_cast_range,
+                     sizeof(k_rt_msg_cast_range));
+    (void)cg_literal(cg, "lang_msg_assert", k_rt_msg_assert,
+                     sizeof(k_rt_msg_assert));
+    (void)cg_literal(cg, "lang_msg_contract", k_rt_msg_contract,
+                     sizeof(k_rt_msg_contract));
+    (void)cg_literal(cg, "lang_msg_oom", k_rt_msg_oom, sizeof(k_rt_msg_oom));
+    (void)cg_literal(cg, "lang_msg_R0005", k_rt_msg_null,
+                     sizeof(k_rt_msg_null));
+    (void)cg_literal(cg, "lang_code_R0002", k_code_r0002,
+                     sizeof(k_code_r0002));
+    (void)cg_literal(cg, "lang_code_R0004", k_code_r0004,
+                     sizeof(k_code_r0004));
+    (void)cg_literal(cg, "lang_code_R0005", k_code_r0005,
+                     sizeof(k_code_r0005));
+    return;
+  }
   (void)cg_literal(cg, "lang_msg_R0001", k_msg_r0001,
                    sizeof(k_msg_r0001) - 1u);
   (void)cg_literal(cg, "lang_msg_R0002", k_msg_r0002,
@@ -1225,14 +1254,6 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
                    sizeof(k_msg_oom) - 1u);
   (void)cg_literal(cg, "lang_msg_R0005", k_msg_null,
                    sizeof(k_msg_null) - 1u);
-  if (cg->shared_runtime) {
-    (void)cg_literal(cg, "lang_code_R0002", k_code_r0002,
-                     sizeof(k_code_r0002) - 1u);
-    (void)cg_literal(cg, "lang_code_R0004", k_code_r0004,
-                     sizeof(k_code_r0004) - 1u);
-    (void)cg_literal(cg, "lang_code_R0005", k_code_r0005,
-                     sizeof(k_code_r0005) - 1u);
-  }
 }
 typedef struct TState {
   int seen;
@@ -2554,7 +2575,7 @@ static void emit_write_literal(Cg *cg, const char *symbol, uint64_t len, uint64_
 static void emit_rt_init(Cg *cg, const LangIrModule *mod) {
   (void)cg_begin_code(cg, "__lang_rt_init", 0, 1);
   if (mod->has_init) {
-    TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, 16));
+    TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
   }
   for (size_t i = 0; i < mod->n_strings; i++) {
     char data_name[64];
@@ -3343,6 +3364,18 @@ static const char *fast_op_name(LangIrOp op) {
     case LIR_ENUM_NEW: return "enum_new";
     case LIR_ENUM_TAG: return "enum_tag";
     case LIR_ENUM_PAYLOAD: return "enum_payload";
+    case LIR_BITNOT: return "bitnot";
+    case LIR_ADD: return "add";
+    case LIR_SUB: return "sub";
+    case LIR_MUL: return "mul";
+    case LIR_DIV: return "div";
+    case LIR_MOD: return "mod";
+    case LIR_BITAND: return "bitand";
+    case LIR_BITOR: return "bitor";
+    case LIR_BITXOR: return "bitxor";
+    case LIR_SHL: return "shl";
+    case LIR_SHR: return "shr";
+    case LIR_CALL_BUILTIN: return "call_builtin";
     default: return "unsupported_op";
   }
 }
@@ -4584,7 +4617,10 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
         break;
       case LIR_BITNOT: {
         if (in->type == LIR_T_F64) {
-          cg_unsupported(&g, in, "f64 bitnot");
+          /* Invalid IR, not a missing lowering: sema, the IR verifier and
+           * analyze_function() all require an integer type.  Kept as a
+           * defensive check so raw IEEE-754 bits are never inverted. */
+          cg_unsupported(&g, in, "f64 operand: integer type required");
           break;
         }
         FastIntTypes it = fast_int_types(mod, in->type);

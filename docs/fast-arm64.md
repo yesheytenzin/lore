@@ -75,16 +75,41 @@ Supported today:
   links).  Automatic trap backtraces use the same frame path in standalone,
   shared-runtime and `--emit=pie` images.
 
-## Remaining gaps (fail closed with structured `E0000` diagnostics)
+## Opcode coverage
 
-* shared-runtime link outputs and sectionless `--emit=pie` images do not carry
-  the standalone debug/unwind sections (the linker/PIE writer emits stripped
-  load images), though runtime trap/raw backtraces still symbolize through the
-  linked `__lang_bt_meta` table;
-* any IR instruction outside the lowered opcode set reports
-  `fast arm64 backend: unsupported <op> (...)[E0000]` with the function and
-  instruction index; it never silently falls back to the direct AArch64
-  backend.
+Every `LangIrOp` and `LangIrBuiltin` in `src/ir/ir.h` has an explicit lowering
+case, the same set as the direct AArch64 backend; the test suite compares the
+enums with the `switch` cases, so a new op without a lowering fails the test.
+The remaining `unsupported` paths are defensive:
+
+* `~` on `f64` is invalid, not unimplemented.  Sema rejects it, and the IR
+  verifier and the backend's stack analysis both require an integer type;
+* an unknown opcode or builtin reports an `E0000` issue with the function and
+  instruction index, and never falls back to the direct AArch64 backend.
+
+In shared mode, cast, contract, null and out-of-memory traps pass
+NUL-terminated bare messages to `lang_rt_trap`/`lang_rt_fatal`, which add the
+`lang: runtime error [Rxxxx]: ` prefix.  `R0001`-`R0005` therefore print the
+same first line in standalone, shared-runtime and `--emit=pie` images.
+
+## Remaining gaps
+
+* Shared-runtime and `--emit=pie` images do not carry `.debug_*`, `.eh_frame`
+  or `.eh_frame_hdr`.  The backend does put these sections in the object it
+  hands to the linker, but they cannot survive the link today:
+  * `elf_link()` (`src/backend/elf_exec.c`) only assigns `.text*`,
+    `.rodata*`, `.data*` and `.bss*` inputs to an output group and drops every
+    other section; `ElfExecImage` has no field for extra sections;
+  * object DWARF addresses are `.text`-relative values with no `.rela.debug_*`
+    or `.rela.eh_frame`.  Once the linker adds startup code, merges the
+    runtime objects or applies GC/ICF, copied sections would describe the
+    wrong addresses.
+
+  Closing this needs debug relocations in the `arm64.c` object writer plus
+  non-alloc section merging and relocation in `elf_exec.c`, which every
+  backend shares.  Until then, `__lang_bt_meta` (ordinary `.data` with
+  `R_AARCH64_ABS64` relocations) carries function ranges, names, declaration
+  lines and CFI into both kinds of image.
 
 ## Tests
 
@@ -94,14 +119,17 @@ compares stdout/stderr/exit status under `qemu-aarch64-static` when available;
 it also checks ELF headers, deterministic output, object/asm emission,
 hardware-FP-only `f64` lowering, debug/unwind section presence, compact-layout
 parity (`--layout=compact`, `--min-size`), trap backtrace parity
-(standalone/shared/PIE) and shared-runtime/PIE execution.
+(standalone/shared/PIE) and shared-runtime/PIE execution.  It also checks
+opcode coverage, `R0001`-`R0005` message lines and `__lang_bt_meta` contents in
+all three link modes, and rejection of `~` on `f64`.
 
 Fixtures: `tests/backend/fast_arm64_core.lore` (core integer/bool/str/array/
 struct subset), `tests/backend/fast_arm64_ext.lore` (`f64`, enums, `Box`,
 views and raw pointers) and `tests/backend/fast_arm64_more.lore` (nested
 fixed-size aggregates, control flow, pattern matching, strings/casts/builtins
 and all compact enum encodings), `tests/backend/fast_arm64_bt.lore` (nested
-trap shadow-frame backtrace), plus the shared VM/conformance programs
+trap shadow-frame backtrace), `tests/backend/fast_arm64_ops.lore` (integer
+operators at every width and global initializers), plus the shared VM/conformance programs
 (`tests/vm/box_recursive.lore`, `tests/vm/generic_traits.lore`,
 `tests/vm/ptr_null.lore`, `tests/conformance/views.lore`,
 `tests/conformance/ptr_pointer.lore`,

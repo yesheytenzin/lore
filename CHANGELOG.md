@@ -1,5 +1,6 @@
 ## Unreleased
 
+- Fast ARM64 parity and diagnostics: every `LangIrOp`/`LangIrBuiltin` has an explicit lowering matching direct ARM64 (new opcode-coverage tests compare enumerations against switch cases), shared-runtime trap strings and `__lang_rt_init` stack handling are fixed so R0001-R0005 first lines match standalone/shared/PIE, and remaining unsupported paths are defensive (`~` on `f64` is sema/IR rejected) with E0000 diagnostics naming the op. New `tests/backend/fast_arm64_ops.lore` and opcode/bt-meta/determinism checks expand `test_fast_arm64.py`; `docs/fast-arm64.md` documents that linked debug/unwind sections still require shared linker debug-section support.
 - stdlib breadth increments (pure Lang, VM + native): `stdlib/compress.lore`
   adds RFC 1951 fixed-Huffman DEFLATE encode, stored/fixed-Huffman decode and
   RFC 1950 zlib framing with Adler-32 checksum validation (`zlib_compress`,

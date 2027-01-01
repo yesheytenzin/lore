@@ -7,6 +7,7 @@ structured diagnostics for unsupported operations, and compares behavior
 under qemu-aarch64-static with the existing direct AArch64 backend.
 """
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -20,6 +21,7 @@ CORE = ROOT / "tests" / "backend" / "fast_arm64_core.lore"
 EXT = ROOT / "tests" / "backend" / "fast_arm64_ext.lore"
 MORE = ROOT / "tests" / "backend" / "fast_arm64_more.lore"
 BT = ROOT / "tests" / "backend" / "fast_arm64_bt.lore"
+OPS = ROOT / "tests" / "backend" / "fast_arm64_ops.lore"
 QEMU = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
 
 
@@ -78,6 +80,53 @@ def check_debug_metadata(path: Path, executable: bool):
         fail(f"{path}: executable missing .eh_frame_hdr")
 
 
+def check_lowering_coverage():
+    """Every IR op and builtin must have an explicit fast lowering case."""
+    ir = (ROOT / "src" / "ir" / "ir.h").read_text()
+    src = (ROOT / "src" / "backend" / "fast_arm64.c").read_text()
+
+    def enum_names(name):
+        body = re.search(r"typedef enum %s \{(.*?)\n\} %s;" % (name, name),
+                         ir, re.S).group(1)
+        body = re.sub(r"/\*.*?\*/", "", body, flags=re.S)
+        return [n for n in re.findall(r"\bLIR_\w+", body)
+                if not n.endswith("_COUNT")]
+
+    def region(start, end):
+        lo = src.index(start)
+        return src[lo:src.index(end, lo)]
+
+    for enum, start, end in (
+            ("LangIrOp", "static void emit_function_fast(",
+             "static void emit_runtime_helpers_fast("),
+            ("LangIrBuiltin", "static void emit_builtin_call(",
+             "static void emit_frame_push_fast(")):
+        names = enum_names(enum)
+        cases = set(re.findall(r"case (LIR_\w+):", region(start, end)))
+        missing = [n for n in names if n not in cases]
+        if not names or missing:
+            fail(f"fast arm64 has no lowering for {enum}: {missing}")
+
+
+def check_bt_meta(path: Path, want):
+    """The linked image must carry the LBT1 table naming `want` functions."""
+    data = path.read_bytes()
+    off = data.find(b"LBT1")
+    if off < 0:
+        fail(f"{path}: missing __lang_bt_meta (LBT1) table")
+    count = struct.unpack_from("<I", data, off + 8)[0]
+    names = set()
+    for i in range(count):
+        ent = off + 32 + 48 * i
+        size, name_off = struct.unpack_from("<QI", data, ent + 8)
+        if size == 0:
+            fail(f"{path}: empty function range in LBT1 entry {i}")
+        lo = off + name_off
+        names.add(data[lo:data.index(b"\0", lo)].decode())
+    if not set(want) <= names:
+        fail(f"{path}: LBT1 functions {sorted(names)} missing {want}")
+
+
 def build(src, out, backend_args):
     res = run([LANG, "build", *backend_args, src, "-o", out])
     if res.returncode != 0:
@@ -85,7 +134,70 @@ def build(src, out, backend_args):
     return res
 
 
+MODES = (("standalone", []), ("shared", ["--runtime=shared"]),
+         ("pie", ["--emit=pie"]))
+
+
+def check_ops_and_traps(tmp: Path):
+    fast = ["--backend=fast", "--target=aarch64"]
+    ops_expect = "6\n-6\n1\n-4\n2147483648\n-1\n2\ntrue\n3\n10\n"
+    for label, extra in MODES:
+        exe = tmp / f"ops.{label}"
+        again = tmp / f"ops.{label}.2"
+        build(OPS, exe, [*fast, *extra])
+        build(OPS, again, [*fast, *extra])
+        if exe.read_bytes() != again.read_bytes():
+            fail(f"fast arm64 {label} image is not deterministic")
+        if QEMU:
+            r = run([QEMU, exe])
+            if (r.returncode, r.stdout) != (0, ops_expect):
+                fail(f"ops/{label}: {r.returncode} {r.stdout!r} {r.stderr!r}")
+
+    # __lang_rt_init runs the global initializer and must save fp/lr below sp.
+    asm = tmp / "ops.s"
+    build(OPS, asm, [*fast, "--emit=asm"])
+    first = asm.read_text().split("__lang_rt_init:\n", 1)[1].split("\n", 1)[0]
+    if "stp" not in first or "#-16]!" not in first:
+        fail(f"__lang_rt_init does not push fp/lr: {first!r}")
+
+    # R0001-R0005: same exit code and message line in every link mode.
+    for name, line in (
+            ("trap_bounds", "[R0001]: index out of bounds"),
+            ("trap_overflow", "[R0002]: integer overflow"),
+            ("trap_cast_signedness", "[R0002]: cast out of range"),
+            ("trap_divide_by_zero", "[R0003]: divide by zero"),
+            ("trap_contract_requires", "[R0004]: contract violation"),
+            ("trap_ptr_null", "[R0005]: null pointer dereference")):
+        src = ROOT / "tests" / "conformance" / f"{name}.lore"
+        for label, extra in MODES:
+            exe = tmp / f"{name}.{label}"
+            build(src, exe, [*fast, *extra])
+            if QEMU:
+                r = run([QEMU, exe])
+                got = r.stderr.split("\n", 1)[0]
+                if r.returncode != 101 or \
+                        got != f"lang: runtime error {line}":
+                    fail(f"{name}/{label}: {r.returncode} {r.stderr!r}")
+
+    # Linked images have no debug sections but keep the backtrace table.
+    for label, extra in MODES:
+        exe = tmp / f"meta.{label}"
+        build(BT, exe, [*fast, *extra])
+        check_bt_meta(exe, ["inner", "middle", "main"])
+
+    # `~` on f64 is invalid: rejected with a diagnostic, no output written.
+    bad = tmp / "bad.lore"
+    bad.write_text("fn main() -> i32 {\n  f64 x = 1.5;\n  f64 y = ~x;\n"
+                   "  return y as i32;\n}\n")
+    out = tmp / "bad.out"
+    r = run([LANG, "build", *fast, bad, "-o", out])
+    if r.returncode == 0 or out.exists() or \
+            "integer operand" not in r.stdout + r.stderr:
+        fail(f"f64 bitnot not rejected: {r.returncode} {r.stderr!r}")
+
+
 def main():
+    check_lowering_coverage()
     if not LANG.exists():
         print("test_fast_arm64: build/lang missing; run make first")
         return 2
@@ -284,6 +396,8 @@ def main():
                          "main (fast_arm64_bt.lore:" not in br.stderr):
                     fail(f"fast arm64 {label} trap backtrace mismatch: "
                          f"{br.returncode} {br.stderr!r}")
+
+        check_ops_and_traps(tmp)
 
         # Shared runtime and static PIE emission are supported.
         shared = tmp / "core.shared"
