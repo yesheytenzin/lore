@@ -522,6 +522,8 @@ static int set_layout_flag(const char *value, const char *cmd) {
 static int cmd_run(int argc, char **argv) {
   int json = 0;
   const char *path = NULL;
+  const char *prog_args[256];
+  int nprog_args = 0;
   for (int i = 0; i < argc; i++) {
     if (is_flag(argv[i], "--json")) {
       json = 1;
@@ -544,8 +546,10 @@ static int cmd_run(int argc, char **argv) {
       return 2;
     } else if (!path) {
       path = argv[i];
+    } else if (nprog_args < 255) {
+      prog_args[nprog_args++] = argv[i];
     } else {
-      fprintf(stderr, "lang: error: run accepts one file\n");
+      fprintf(stderr, "lang: error: too many program arguments\n");
       return 2;
     }
   }
@@ -553,7 +557,19 @@ static int cmd_run(int argc, char **argv) {
     fprintf(stderr, "lang: error: missing input file for 'run'\n");
     return 2;
   }
-  return lang_vm_run_file(path, json);
+  if (nprog_args == 0) {
+    const char *one[1];
+    one[0] = path;
+    return lang_vm_run_file_args(path, json, 1, one);
+  }
+  {
+    const char *all[257];
+    all[0] = path;
+    for (int i = 0; i < nprog_args; i++) {
+      all[i + 1] = prog_args[i];
+    }
+    return lang_vm_run_file_args(path, json, nprog_args + 1, all);
+  }
 }
 
 /* `lang build --emit=pie`: emit a direct x86-64 relocatable object to a

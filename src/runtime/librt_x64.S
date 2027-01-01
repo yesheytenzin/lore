@@ -2152,6 +2152,564 @@ lang_rt_str_concat:
     ud2
 .size lang_rt_str_concat, .-lang_rt_str_concat
 
+
+/* ===================================================================== */
+/* Pure-Lang OS/process capability helpers                                */
+/* ===================================================================== */
+
+.equ SYS_READ, 0
+.equ SYS_CLOSE, 3
+.equ SYS_LSEEK, 8
+.equ SYS_ACCESS, 21
+.equ SYS_GETCWD, 79
+.equ SYS_CHDIR, 80
+.equ SYS_UNLINK, 87
+.equ SYS_OPENAT, 257
+.equ AT_FDCWD, -100
+.equ O_WRONLY_CREAT_TRUNC, 577
+.equ FILE_MODE_0644, 420
+.equ PROT_BUF_BYTES, 65536
+
+.section .rodata
+.Lproc_cmdline:
+    .asciz "/proc/self/cmdline"
+.Lproc_environ:
+    .asciz "/proc/self/environ"
+
+.section .text
+
+/* Internal: allocate a 16-byte LangStr descriptor pointing at raw bytes.
+ * rdi = data pointer, rsi = len; returns descriptor pointer in rax. */
+.Los_make_desc:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rdi, %rbx
+    movq %rsi, %r12
+    movq $16, %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_make_desc_oom
+    movq %rbx, 0(%rax)
+    movq %r12, 8(%rax)
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Los_make_desc_oom:
+    leaq .Lmsg_oom(%rip), %rdi
+    call lang_rt_fatal
+    ud2
+
+/* Internal: copy a LangStr descriptor to a fresh NUL-terminated allocation.
+ * rdi = descriptor pointer; returns pointer in rax. */
+.Los_cstr_alloc:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq 0(%rdi), %rbx
+    movq 8(%rdi), %r12
+    leaq 1(%r12), %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_cstr_oom
+    movq %rax, %r13
+    movq %rax, %rdi
+    movq %rbx, %rsi
+    movq %r12, %rcx
+    cld
+    rep movsb
+    movb $0, (%rdi)
+    movq %r13, %rax
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Los_cstr_oom:
+    leaq .Lmsg_oom(%rip), %rdi
+    call lang_rt_fatal
+    ud2
+
+/* Internal: read a whole file (capped at PROT_BUF_BYTES) by NUL-terminated
+ * path in rdi. Returns rax = buffer pointer (0 on error), rdx = byte count. */
+.Los_read_proc:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq $AT_FDCWD, %rdi
+    movq %r12, %rsi
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    movl $SYS_OPENAT, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_rp_error
+    movq %rax, %r13
+    movq $PROT_BUF_BYTES, %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_rp_close_error
+    movq %rax, %rbx
+    xorq %r14, %r14
+.Los_rp_loop:
+    movq %r13, %rdi
+    leaq (%rbx,%r14), %rsi
+    movq $PROT_BUF_BYTES, %rdx
+    subq %r14, %rdx
+    xorl %eax, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_rp_read_error
+    jz .Los_rp_done
+    addq %rax, %r14
+    cmpq $PROT_BUF_BYTES, %r14
+    jb .Los_rp_loop
+.Los_rp_done:
+    movq %r13, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq %rbx, %rax
+    movq %r14, %rdx
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Los_rp_read_error:
+    cmpq $-4, %rax
+    je .Los_rp_loop
+.Los_rp_close_error:
+    movq %r13, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+.Los_rp_error:
+    xorl %eax, %eax
+    xorl %edx, %edx
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* Internal: read /proc/self/environ and locate NAME=VALUE.
+ * rdi = name descriptor; returns rax=value ptr, rdx=value len, r8=found. */
+.Los_env_lookup:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq 0(%rdi), %rbx
+    movq 8(%rdi), %r12
+    leaq .Lproc_environ(%rip), %rdi
+    call .Los_read_proc
+    testq %rax, %rax
+    jz .Los_env_none
+    movq %rax, %r13
+    movq %rdx, %r14
+    xorq %r15, %r15
+.Los_env_entry:
+    cmpq %r14, %r15
+    jae .Los_env_none
+    movq %r15, %rcx
+.Los_env_end:
+    cmpq %r14, %rcx
+    jae .Los_env_have_end
+    cmpb $0, (%r13,%rcx)
+    je .Los_env_have_end
+    incq %rcx
+    jmp .Los_env_end
+.Los_env_have_end:
+    movq %rcx, %rax
+    subq %r15, %rax
+    leaq 1(%r12), %rdx
+    cmpq %rdx, %rax
+    jb .Los_env_next
+    xorq %r8, %r8
+    leaq (%r13,%r15), %r9
+.Los_env_cmp:
+    cmpq %r12, %r8
+    jae .Los_env_cmp_done
+    movzbl (%r9,%r8), %edx
+    movzbl (%rbx,%r8), %esi
+    cmpl %esi, %edx
+    jne .Los_env_next
+    incq %r8
+    jmp .Los_env_cmp
+.Los_env_cmp_done:
+    cmpb $61, (%r9,%r12)
+    jne .Los_env_next
+    leaq 1(%r9,%r12), %rax
+    movq %rcx, %rdx
+    subq %r15, %rdx
+    subq %r12, %rdx
+    decq %rdx
+    movl $1, %r8d
+    jmp .Los_env_done
+.Los_env_next:
+    leaq 1(%rcx), %r15
+    jmp .Los_env_entry
+.Los_env_none:
+    xorl %eax, %eax
+    xorl %edx, %edx
+    xorl %r8d, %r8d
+.Los_env_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* int64_t lang_rt_os_args_count(void) */
+.globl lang_rt_os_args_count
+.type lang_rt_os_args_count, @function
+lang_rt_os_args_count:
+    pushq %rbx
+    leaq .Lproc_cmdline(%rip), %rdi
+    call .Los_read_proc
+    testq %rax, %rax
+    jz .Los_argc_zero
+    xorq %rcx, %rcx
+    xorq %r8, %r8
+.Los_argc_loop:
+    cmpq %rdx, %rcx
+    jae .Los_argc_done
+    cmpb $0, (%rax,%rcx)
+    jne .Los_argc_next
+    incq %r8
+.Los_argc_next:
+    incq %rcx
+    jmp .Los_argc_loop
+.Los_argc_done:
+    movq %r8, %rax
+    popq %rbx
+    ret
+.Los_argc_zero:
+    xorl %eax, %eax
+    popq %rbx
+    ret
+.size lang_rt_os_args_count, .-lang_rt_os_args_count
+
+/* LangRtStrDesc *lang_rt_os_arg(int64_t index) */
+.globl lang_rt_os_arg
+.type lang_rt_os_arg, @function
+lang_rt_os_arg:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movslq %edi, %rbx
+    testq %rbx, %rbx
+    js .Los_arg_empty
+    leaq .Lproc_cmdline(%rip), %rdi
+    call .Los_read_proc
+    testq %rax, %rax
+    jz .Los_arg_empty
+    movq %rax, %r12
+    movq %rdx, %r13
+    xorq %rcx, %rcx
+    xorq %r8, %r8
+.Los_arg_find_start:
+    cmpq %rbx, %r8
+    je .Los_arg_found
+    cmpq %r13, %rcx
+    jae .Los_arg_empty
+    cmpb $0, (%r12,%rcx)
+    jne .Los_arg_skip
+    incq %r8
+.Los_arg_skip:
+    incq %rcx
+    jmp .Los_arg_find_start
+.Los_arg_found:
+    leaq (%r12,%rcx), %rdi
+    movq %rcx, %rsi
+.Los_arg_len:
+    cmpq %r13, %rsi
+    jae .Los_arg_have_len
+    cmpb $0, (%r12,%rsi)
+    je .Los_arg_have_len
+    incq %rsi
+    jmp .Los_arg_len
+.Los_arg_have_len:
+    subq %rcx, %rsi
+    call .Los_make_desc
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Los_arg_empty:
+    xorl %edi, %edi
+    xorl %esi, %esi
+    call .Los_make_desc
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_arg, .-lang_rt_os_arg
+
+/* LangRtStrDesc *lang_rt_os_env(const LangRtStrDesc *name) */
+.globl lang_rt_os_env
+.type lang_rt_os_env, @function
+lang_rt_os_env:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    call .Los_env_lookup
+    testb %r8b, %r8b
+    jz .Los_env_empty
+    movq %rax, %rdi
+    movq %rdx, %rsi
+    call .Los_make_desc
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Los_env_empty:
+    xorl %edi, %edi
+    xorl %esi, %esi
+    call .Los_make_desc
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_env, .-lang_rt_os_env
+
+/* int64_t lang_rt_os_env_exists(const LangRtStrDesc *name) */
+.globl lang_rt_os_env_exists
+.type lang_rt_os_env_exists, @function
+lang_rt_os_env_exists:
+    pushq %rbx
+    call .Los_env_lookup
+    movzbl %r8b, %eax
+    popq %rbx
+    ret
+.size lang_rt_os_env_exists, .-lang_rt_os_env_exists
+
+/* void lang_rt_os_exit(int32_t code) */
+.globl lang_rt_os_exit
+.type lang_rt_os_exit, @function
+lang_rt_os_exit:
+    jmp lang_rt_exit
+.size lang_rt_os_exit, .-lang_rt_os_exit
+
+/* LangRtStrDesc *lang_rt_os_cwd(void) */
+.globl lang_rt_os_cwd
+.type lang_rt_os_cwd, @function
+lang_rt_os_cwd:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq $4096, %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_cwd_empty
+    movq %rax, %rbx
+    movq %rbx, %rdi
+    movq $4096, %rsi
+    movl $SYS_GETCWD, %eax
+    syscall
+    testq %rax, %rax
+    jle .Los_cwd_empty
+    leaq -1(%rax), %rsi
+    movq %rbx, %rdi
+    call .Los_make_desc
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Los_cwd_empty:
+    xorl %edi, %edi
+    xorl %esi, %esi
+    call .Los_make_desc
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_cwd, .-lang_rt_os_cwd
+
+/* int64_t lang_rt_os_chdir(const LangRtStrDesc *path) */
+.globl lang_rt_os_chdir
+.type lang_rt_os_chdir, @function
+lang_rt_os_chdir:
+    pushq %rbx
+    call .Los_cstr_alloc
+    movq %rax, %rdi
+    movl $SYS_CHDIR, %eax
+    syscall
+    testq %rax, %rax
+    jle .Los_chdir_ret
+    xorl %eax, %eax
+.Los_chdir_ret:
+    popq %rbx
+    ret
+.size lang_rt_os_chdir, .-lang_rt_os_chdir
+
+/* int64_t lang_rt_os_file_exists(const LangRtStrDesc *path) */
+.globl lang_rt_os_file_exists
+.type lang_rt_os_file_exists, @function
+lang_rt_os_file_exists:
+    pushq %rbx
+    call .Los_cstr_alloc
+    movq %rax, %rdi
+    xorl %esi, %esi
+    movl $SYS_ACCESS, %eax
+    syscall
+    testq %rax, %rax
+    setz %al
+    movzbl %al, %eax
+    popq %rbx
+    ret
+.size lang_rt_os_file_exists, .-lang_rt_os_file_exists
+
+/* LangRtStrDesc *lang_rt_os_file_read(const LangRtStrDesc *path) */
+.globl lang_rt_os_file_read
+.type lang_rt_os_file_read, @function
+lang_rt_os_file_read:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    call .Los_cstr_alloc
+    movq %rax, %rdi
+    call .Los_read_proc
+    testq %rax, %rax
+    jz .Los_fr_empty
+    movq %rax, %rdi
+    movq %rdx, %rsi
+    call .Los_make_desc
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Los_fr_empty:
+    xorl %edi, %edi
+    xorl %esi, %esi
+    call .Los_make_desc
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_file_read, .-lang_rt_os_file_read
+
+/* int64_t lang_rt_os_file_remove(const LangRtStrDesc *path) */
+.globl lang_rt_os_file_remove
+.type lang_rt_os_file_remove, @function
+lang_rt_os_file_remove:
+    pushq %rbx
+    call .Los_cstr_alloc
+    movq %rax, %rdi
+    movl $SYS_UNLINK, %eax
+    syscall
+    testq %rax, %rax
+    jle .Los_frm_ret
+    xorl %eax, %eax
+.Los_frm_ret:
+    popq %rbx
+    ret
+.size lang_rt_os_file_remove, .-lang_rt_os_file_remove
+
+/* int64_t lang_rt_os_file_write(const LangRtStrDesc *path,
+ *                               const LangRtStrDesc *data) */
+.globl lang_rt_os_file_write
+.type lang_rt_os_file_write, @function
+lang_rt_os_file_write:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsi, %r14
+    call .Los_cstr_alloc
+    movq %rax, %r12
+    movq $AT_FDCWD, %rdi
+    movq %r12, %rsi
+    movq $O_WRONLY_CREAT_TRUNC, %rdx
+    movq $FILE_MODE_0644, %r10
+    movl $SYS_OPENAT, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_fw_ret
+    movq %rax, %r13
+    movq 0(%r14), %r15
+    movq 8(%r14), %r14
+    xorq %rbx, %rbx
+.Los_fw_loop:
+    cmpq %r14, %rbx
+    jae .Los_fw_done
+    movq %r13, %rdi
+    leaq (%r15,%rbx), %rsi
+    movq %r14, %rdx
+    subq %rbx, %rdx
+    movl $1, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_fw_werr
+    jz .Los_fw_done
+    addq %rax, %rbx
+    jmp .Los_fw_loop
+.Los_fw_werr:
+    cmpq $-4, %rax
+    je .Los_fw_loop
+    movq %rax, %r12
+    movq %r13, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq %r12, %rax
+    jmp .Los_fw_ret
+.Los_fw_done:
+    movq %r13, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq %rbx, %rax
+.Los_fw_ret:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_file_write, .-lang_rt_os_file_write
+
+/* int64_t lang_rt_os_wall_time_secs(void) */
+.globl lang_rt_os_wall_time_secs
+.type lang_rt_os_wall_time_secs, @function
+lang_rt_os_wall_time_secs:
+    subq $24, %rsp
+    xorl %edi, %edi
+    movq %rsp, %rsi
+    movl $SYS_CLOCK_GETTIME, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_wt_secs_ret
+    movq 0(%rsp), %rax
+.Los_wt_secs_ret:
+    addq $24, %rsp
+    ret
+.size lang_rt_os_wall_time_secs, .-lang_rt_os_wall_time_secs
+
+/* int64_t lang_rt_os_wall_time_ns(void) */
+.globl lang_rt_os_wall_time_ns
+.type lang_rt_os_wall_time_ns, @function
+lang_rt_os_wall_time_ns:
+    subq $24, %rsp
+    xorl %edi, %edi
+    movq %rsp, %rsi
+    movl $SYS_CLOCK_GETTIME, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_wt_ns_ret
+    movq 0(%rsp), %rax
+    imulq $1000000000, %rax, %rax
+    addq 8(%rsp), %rax
+.Los_wt_ns_ret:
+    addq $24, %rsp
+    ret
+.size lang_rt_os_wall_time_ns, .-lang_rt_os_wall_time_ns
+
 /* ===================================================================== */
 /* Frame / backtrace hook                                                */
 /* ===================================================================== */

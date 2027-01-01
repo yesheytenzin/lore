@@ -37,7 +37,7 @@ FFI ABI target and benchmark competitor.
   `src/runtime/librt_x64.S` or `src/runtime/librt_arm64.S` plus a fixed-name
   adapter object converting the inline descriptor-pointer string convention
   to the shared by-value `LangStr` ABI (`__lang_rt_str_concat`,
-  `__lang_rt_str_eq`, `__lang_rt_str_cmp`); all 147 `lang_rt_*` symbols are
+  `__lang_rt_str_eq`, `__lang_rt_str_cmp`); all 160 `lang_rt_*` symbols are
   exposed, including concurrency, allocation, trap, print, string equality/
   ordering and checked-arithmetic entry points. On ARM64 the adapter also
   keeps `__lang_rt_init` for BSS string descriptors. The runtime and adapter are
@@ -579,7 +579,7 @@ fixed-name object.
   executable; the direct/fast/ARM64 backends default to inline syscall
   helpers and can opt into the shared runtime with `--runtime=shared`.
 - `src/runtime/librt_arm64.S` is the AArch64 Linux implementation of the
-  same ABI v6 surface (all 147 symbols, no undefined symbols): freestanding
+  same ABI v6 surface (all 160 symbols, no undefined symbols): freestanding
   GNU-as-compatible AArch64 assembly using raw Linux syscalls, `tpidr_el0`
   thread-local TCBs, LL/SC spinlocks/atomics, the AArch64 raw `clone`
   argument order, and AAPCS64 calling convention. It mirrors the x86-64
@@ -786,13 +786,13 @@ and ICF, shared/dynamic output ignores GC/ICF, the linker uses the size
   build work directory so temp object names do not leak into symbol tables.
 - `src/runtime/librt` ABI v6 is linked into every LLVM backend executable
   and tested standalone by `tests/runtime/`. `librt_x64.S` targets x86-64
-  Linux and `librt_arm64.S` implements the same 147-symbol surface for
+  Linux and `librt_arm64.S` implements the same 160-symbol surface for
   AArch64 Linux. The direct, ARM64 and fast backends keep self-contained
   inline syscall helpers as the default so standalone ELF output needs no
   external runtime object; `lang build --runtime=shared` (or
   `--link-runtime`) opts into linking the shared runtime instead. In shared
   mode print/alloc/assert/bounds/trap/checked-arithmetic/`str_len` calls are
-  rewritten to the shared `lang_rt_*` ABI directly, and all 147 ABI v6
+  rewritten to the shared `lang_rt_*` ABI directly, and all 160 ABI v6
   symbols (including concurrency/tasks/threads, trap, string and
   checked-arithmetic entry points) are resolved in the final executable. The
   fixed-name adapter object provides ABI-specific descriptor-to-`LangStr`

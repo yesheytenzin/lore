@@ -514,6 +514,25 @@ const char *lang_ir_builtin_name(unsigned id) {
   return sig != NULL ? sig->name : NULL;
 }
 
+const char *lang_ir_os_builtin_symbol(unsigned id) {
+  switch (id) {
+    case LIR_B_OS_ARGS_COUNT: return "lang_rt_os_args_count";
+    case LIR_B_OS_ARG: return "lang_rt_os_arg";
+    case LIR_B_OS_ENV: return "lang_rt_os_env";
+    case LIR_B_OS_ENV_EXISTS: return "lang_rt_os_env_exists";
+    case LIR_B_OS_EXIT: return "lang_rt_os_exit";
+    case LIR_B_OS_CWD: return "lang_rt_os_cwd";
+    case LIR_B_OS_CHDIR: return "lang_rt_os_chdir";
+    case LIR_B_OS_FILE_EXISTS: return "lang_rt_os_file_exists";
+    case LIR_B_OS_FILE_READ: return "lang_rt_os_file_read";
+    case LIR_B_OS_FILE_WRITE: return "lang_rt_os_file_write";
+    case LIR_B_OS_FILE_REMOVE: return "lang_rt_os_file_remove";
+    case LIR_B_OS_WALL_TIME_SECS: return "lang_rt_os_wall_time_secs";
+    case LIR_B_OS_WALL_TIME_NS: return "lang_rt_os_wall_time_ns";
+    default: return NULL;
+  }
+}
+
 int lang_ir_builtin_lookup(const char *name) {
   if (name == NULL) {
     return -1;

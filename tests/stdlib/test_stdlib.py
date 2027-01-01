@@ -64,6 +64,7 @@ class StdlibFilesTest(unittest.TestCase):
                 "io.lore",
                 "json.lore",
                 "math.lore",
+                "os.lore",
                 "prelude.lore",
                 "proptest.lore",
                 "regex.lore",
@@ -207,6 +208,12 @@ class StdlibExecutionTest(unittest.TestCase):
             "true\nfalse\n29\n61\n1970-01-01\n2024-02-29\n4\n4\n1970-01-01T00:00:00Z\n1969-12-31T23:59:59Z\n2024-02-29T00:00:00Z\n1969-12-31\n2000/3\n23\ntrue\ntrue\n0\n1709210096\ntrue\ntrue\n",
             0,
         ),
+        "os": (
+            "driver_os.lore",
+            "true\ntrue\ntrue\ntrue\ntrue\ntrue\n9\ntrue\nhello os!\n0\nfalse\ntrue\ntrue\ntrue\n",
+            0,
+        ),
+        "os_exit": ("driver_os_exit.lore", "before-exit\n", 7),
     }
 
     def test_namespaced_drivers_vm(self):
@@ -268,7 +275,7 @@ class StdlibExecutionTest(unittest.TestCase):
                      "core", "collections", "format", "hash", "encoding",
                      "containers", "crypto", "json", "csv", "regex",
                      "unicode", "float", "compress", "blake3", "toml",
-                     "proptest", "time"]
+                     "proptest", "time", "os", "os_exit"]
         with make_temp_dir() as tmp:
             for module in buildable:
                 driver_name, expected_out, expected_rc = self.DRIVERS[module]
@@ -308,6 +315,39 @@ class StdlibExecutionTest(unittest.TestCase):
                 stderr=subprocess.PIPE,
             )
             self.assertEqual(proc.returncode, 3)
+
+    def test_program_arguments_vm_and_native(self):
+        with make_temp_dir() as tmp:
+            src = Path(tmp) / "args.lore"
+            src.write_text(
+                "import std::os;\n"
+                "import std::io;\n"
+                "fn main() -> i32 {\n"
+                "  io::write_i32_line(os::args_count());\n"
+                "  io::write_line(os::arg(1));\n"
+                "  io::write_line(os::arg(2));\n"
+                "  io::write_line(os::arg(3));\n"
+                "  return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            args = ["alpha", "beta"]
+            vm_run = subprocess.run(
+                [str(BIN), "run", str(src), *args],
+                cwd=str(LANG_DIR), text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(vm_run.returncode, 0, vm_run.stderr)
+            self.assertEqual(vm_run.stdout, "3\nalpha\nbeta\n\n")
+            exe = Path(tmp) / "args_bin"
+            bld = run_lang("build", src, "-o", exe)
+            self.assertEqual(bld.returncode, 0, f"{bld.stdout}{bld.stderr}")
+            nat_run = subprocess.run(
+                [str(exe), *args], text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            self.assertEqual(nat_run.returncode, 0, nat_run.stderr)
+            self.assertEqual(nat_run.stdout, "3\nalpha\nbeta\n\n")
 
     def test_failing_assertion_exits_nonzero(self):
         proc = run_lang("run", TESTS / "driver_testing_fail.lore")

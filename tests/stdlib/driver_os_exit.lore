@@ -1,0 +1,9 @@
+import std::os;
+import std::io;
+
+fn main() -> i32 {
+  io::write_line("before-exit");
+  os::exit(7);
+  io::write_line("unreachable");
+  return 0;
+}

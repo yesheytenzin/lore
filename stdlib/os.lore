@@ -1,0 +1,77 @@
+// Lang standard library: capability-gated OS/process wrappers.
+//
+// Thin pure-Lang wrappers over the runtime `os_*` builtins. Native builds
+// use freestanding Linux syscalls (librt_x64.S / librt_arm64.S); the VM maps
+// the same calls onto host POSIX operations. Paths/arguments use raw Linux
+// errno values as negative i32 status codes (0 on success). Argument and
+// environment inspection reads /proc/self on native builds; the VM exposes
+// the host process argv/environment directly.
+
+/// Number of process arguments, including argv[0].
+pub fn args_count() -> i32 {
+  return os_args_count();
+}
+
+/// Argument at `index`, or "" when `index` is negative/out of range.
+pub fn arg(index: i32) -> str {
+  return os_arg(index);
+}
+
+/// Value of environment variable `name`, or "" when unset (use env_exists to
+/// distinguish an unset variable from one set to the empty string).
+pub fn env(name: str) -> str {
+  return os_env(name);
+}
+
+/// True when environment variable `name` is defined.
+pub fn env_exists(name: str) -> bool {
+  return os_env_exists(name);
+}
+
+/// Terminate the process with the low 8 bits of `code` as its exit status.
+/// This is distinct from returning from main and runs no further Lang code.
+pub fn exit(code: i32) {
+  os_exit(code);
+}
+
+/// Current working directory, or "" if it cannot be read.
+pub fn cwd() -> str {
+  return os_cwd();
+}
+
+/// Change the working directory. Returns 0 or a negative errno.
+pub fn chdir(path: str) -> i32 {
+  return os_chdir(path);
+}
+
+/// True when `path` exists and is accessible.
+pub fn file_exists(path: str) -> bool {
+  return os_file_exists(path);
+}
+
+/// Read a regular file (up to 65536 bytes) as raw bytes. Returns "" on error
+/// or for an empty file; use file_exists to distinguish a missing path.
+pub fn file_read(path: str) -> str {
+  return os_file_read(path);
+}
+
+/// Create/truncate `path` and write raw bytes. Returns bytes written or a
+/// negative errno.
+pub fn file_write(path: str, data: str) -> i32 {
+  return os_file_write(path, data);
+}
+
+/// Remove a file. Returns 0 or a negative errno.
+pub fn file_remove(path: str) -> i32 {
+  return os_file_remove(path);
+}
+
+/// Wall-clock Unix epoch seconds (CLOCK_REALTIME), or negative errno.
+pub fn wall_time_secs() -> i64 {
+  return os_wall_time_secs();
+}
+
+/// Wall-clock Unix epoch nanoseconds (CLOCK_REALTIME), or negative errno.
+pub fn wall_time_ns() -> i64 {
+  return os_wall_time_ns();
+}

@@ -474,7 +474,7 @@ The Python test:
   adapter object (`src/runtime/librt_arm64.S` and the string-concat shim
   assembled with `aarch64-linux-gnu-as`/`clang`) and links them with the
   object through the built-in AArch64 static ELF linker, so no external
-  `aarch64-linux-gnu-ld`/`ld.lld` is needed; it exposes all 147 `lang_rt_*`
+  `aarch64-linux-gnu-ld`/`ld.lld` is needed; it exposes all 160 `lang_rt_*`
   symbols and prints, alloc, assert, bounds, trap, checked-arithmetic and
   `str_len` call sites target `lang_rt_*` directly, while `__lang_rt_init`
   stays inline and string equality/ordering route through AArch64 adapter

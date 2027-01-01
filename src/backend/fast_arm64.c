@@ -4093,9 +4093,21 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
       emit_load_stack(g, base + 1u, A64_X1);
       e_bl_symbol(cg, "__lang_rt_str_concat");
       break;
-    default:
+    default: {
+      const char *sym = lang_ir_os_builtin_symbol(b);
+      if (sym != NULL) {
+        if (argc > 0u) {
+          emit_load_stack(g, base, A64_X0);
+        }
+        if (argc > 1u) {
+          emit_load_stack(g, base + 1u, A64_X1);
+        }
+        e_bl_symbol(cg, sym);
+        break;
+      }
       cg_unsupported(g, in, "builtin call");
       break;
+    }
   }
   if (!cg->failed && lang_ir_builtin_ret_type(b) != LIR_T_VOID) {
     emit_store_stack(g, base, A64_X0);

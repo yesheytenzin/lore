@@ -6,13 +6,16 @@ There are two freestanding, raw-syscall assembly implementations of that
 surface: `src/runtime/librt_x64.S` (x86-64, used by the direct x86-64 and
 LLVM backends) and `src/runtime/librt_arm64.S` (AArch64 Linux). Both are
 GNU-as-compatible assembly with no libc, no CRT, no C compiler or C codegen
-path, and both export the same 147 symbols with no undefined symbols.
+path, and both export the same 160 symbols with no undefined symbols.
 
 ABI v6 is a backward-compatible extension of v5: all 143 v5 symbols keep
 their signatures and behavior, and two reclamation entry points are added:
 `lang_rt_str_free` (validated explicit free of heap-owned string buffers
 such as `lang_rt_str_concat` results) and `lang_rt_heap_stats` (fixed
-80-byte allocator/reclamation snapshot). The allocator now keeps a chunk
+80-byte allocator/reclamation snapshot). The ABI surface is further extended
+additively with 13 `os_*` runtime entry points backing `stdlib/os.lore`
+(described in the Exported symbols section), bringing the current v6 surface
+to 160 symbols. The allocator now keeps a chunk
 range registry, records coalescing/alloc/free/double-free statistics, makes
 double `lang_rt_free` a safe counted no-op, and string/task cancellation is
 signal-assisted (SIGUSR1 + targeted futex wake handshake) with no periodic
@@ -57,7 +60,7 @@ thread-aware.
 ## ARM64 implementation status
 
 `src/runtime/librt_arm64.S` implements the complete ABI v6 surface for
-AArch64 Linux with full symbol parity (147/147 exported symbols, verified by
+AArch64 Linux with full symbol parity (160/160 exported symbols, verified by
 `tests/runtime/test_librt_arm64.py` against `librt.h`):
 
 | Group | Symbols | Status |
@@ -65,6 +68,7 @@ AArch64 Linux with full symbol parity (147/147 exported symbols, verified by
 | ABI identity/control, raw write/print/eprint, traps/fatal/assert, checked bounds/integer ops, strings (incl. `str_free`), frames/backtrace | 42 | Implemented |
 | Heap allocator/realloc/free/stats and memcpy/memset | 6 | Implemented |
 | Monotonic timing and sleep (`monotonic_ns`, `sleep_ns`) | 2 | Implemented |
+| OS/process (`os_args_count`, `os_arg`, `os_env`, `os_env_exists`, `os_exit`, `os_cwd`, `os_chdir`, `os_file_exists`, `os_file_read`, `os_file_write`, `os_file_remove`, `os_wall_time_secs`, `os_wall_time_ns`) | 13 | Implemented |
 | 8/16/32/64-bit atomics (load/store/CAS/swap/fetch_add/sub/and/or/xor, ordering validation) | 36 | Implemented |
 | Raw futex wait/wake | 2 | Implemented |
 | Threads (clone-backed spawn/join/join_timeout/cancel/cancelled/yield) | 6 | Implemented |
@@ -251,11 +255,22 @@ zero-extended `i1` from LLVM); only bit 0 is inspected.
 | `+64` | `chunk_count` | heap chunks mmap'd since process start |
 | `+72` | `reserved` | always zero |
 
-## Exported symbols (147)
+## Exported symbols (160)
 
 ### Identity / process control
 `lang_rt_abi_version`, `lang_rt_exit` (raw `exit_group(2)` syscall,
 noreturn; terminates all threads in the process).
+
+### OS/process and filesystem (stdlib `std::os`)
+`lang_rt_os_args_count`, `lang_rt_os_arg`, `lang_rt_os_env`,
+`lang_rt_os_env_exists`, `lang_rt_os_exit`, `lang_rt_os_cwd`,
+`lang_rt_os_chdir`, `lang_rt_os_file_exists`, `lang_rt_os_file_read`,
+`lang_rt_os_file_write`, `lang_rt_os_file_remove`,
+`lang_rt_os_wall_time_secs`, `lang_rt_os_wall_time_ns`. Native x86-64 and
+AArch64 implementations use freestanding Linux syscalls (`/proc/self`
+for argv/environ on native, bounded 64 KiB reads; paths truncated at NUL);
+the VM maps the same builtins to host POSIX calls. These extend `std::os`
+and are additive to the 147-symbol v5/v6 concurrency/reclamation surface.
 
 ### Time (CLOCK_MONOTONIC)
 `lang_rt_monotonic_ns`, `lang_rt_sleep_ns`.
@@ -1032,7 +1047,7 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    object statically with `librt.o` via `ld`;
 2. checks the linked binaries are `ET_EXEC` x86-64 with no `PT_INTERP` /
    `PT_DYNAMIC`;
-3. checks `librt.o` exports exactly the 147 functions declared in `librt.h`
+3. checks `librt.o` exports exactly the 160 functions declared in `librt.h`
    and has zero undefined symbols;
 4. checks header/assembly/runtime ABI version agreement (v5), deterministic
    ABI v5 constants/declarations (`LANG_RT_TASK_*`, `LangRtTaskStats`
@@ -1144,7 +1159,7 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    `librt_x64.S`, compiles `tests/runtime/bench_librt.c` against it, executes
    the fixed-iteration allocator/channel benchmark twice, asserts
    byte-identical stdout/checksum, and emits an optional JSON receipt with
-   source digests, the 147-symbol export list, deterministic bench output,
+   source digests, the 160-symbol export list, deterministic bench output,
    non-gating elapsed timings, and the x64/ARM64-QEMU/TSan suite summaries.
 
 The concurrency/stress/timed modes compile and run as freestanding static ELF
@@ -1161,10 +1176,10 @@ QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
    as available; reports the tools used;
 2. checks the `librt.h` ABI version and the `.equ LANG_RT_ABI_VERSION` in
    `librt_arm64.S` agree (v5), and that the header declares exactly the
-   expected 147-symbol ABI surface;
+   expected 160-symbol ABI surface;
 3. assembles `librt_arm64.S` and `tests/runtime/selftest_arm64.S` and uses
    `nm` plus `readelf` (llvm-nm/llvm-readelf or GNU cross tools) to verify
-   the object is `EM_AARCH64` `ET_REL`, exports exactly the 147 expected
+   the object is `EM_AARCH64` `ET_REL`, exports exactly the 160 expected
    `lang_rt_*` functions with no undefined symbols, and that the linked
    static executable is `EM_AARCH64` `ET_EXEC` with no `PT_INTERP` /
    `PT_DYNAMIC`;
@@ -1331,7 +1346,7 @@ supply the TSan runtime.
   and the full x86-64 race/guard harness is not duplicated on ARM64. The direct x86-64, fast and
   ARM64 backends keep their self-contained inline helpers by default and opt
   into the shared runtime with `--runtime=shared`/`--link-runtime`, which
-  exposes the full 147-symbol ABI v6 surface (concurrency, allocator, trap,
+  exposes the full 160-symbol ABI v6 surface (concurrency, allocator, trap,
   print, string and checked-arithmetic entry points) via
   `librt_x64.S`/`librt_arm64.S` plus a fixed-name adapter object whose
   descriptor-to-`LangStr` shims cover `__lang_rt_str_concat`,

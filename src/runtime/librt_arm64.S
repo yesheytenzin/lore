@@ -2041,6 +2041,498 @@ DEFUN lang_rt_str_concat
     b .
 ENDF lang_rt_str_concat
 
+
+/* ===================================================================== */
+/* Pure-Lang OS/process capability helpers                                */
+/* ===================================================================== */
+
+.equ SYS_OS_READ, 63
+.equ SYS_OS_CLOSE, 57
+.equ SYS_OS_LSEEK, 62
+.equ SYS_OS_GETCWD, 17
+.equ SYS_OS_CHDIR, 49
+.equ SYS_OS_FACCESSAT, 48
+.equ SYS_OS_UNLINK, 35
+.equ SYS_OS_OPENAT, 56
+.equ SYS_OS_WRITE, 64
+.equ OS_AT_FDCWD, -100
+.equ OS_O_WRONLY_CREAT_TRUNC, 577
+.equ OS_FILE_MODE_0644, 420
+.equ OS_PROT_BUF_BYTES, 65536
+
+.section .rodata
+.Lproc_cmdline:
+    .asciz "/proc/self/cmdline"
+.Lproc_environ:
+    .asciz "/proc/self/environ"
+
+.section .text
+
+/* Internal: make a 16-byte descriptor for raw bytes. x0=data, x1=len. */
+.Los_make_desc:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x19, x0
+    mov x20, x1
+    mov x0, #16
+    bl lang_rt_alloc
+    cbz x0, .Los_make_desc_oom
+    str x19, [x0]
+    str x20, [x0, #8]
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Los_make_desc_oom:
+    LOAD_ADDR x0, .Lmsg_oom
+    bl lang_rt_fatal
+    b .
+
+/* Internal: copy descriptor at x0 to NUL-terminated heap string; x0=result. */
+.Los_cstr_alloc:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    ldr x19, [x0]
+    ldr x20, [x0, #8]
+    add x0, x20, #1
+    bl lang_rt_alloc
+    cbz x0, .Los_cstr_oom
+    mov x21, x0
+    mov x1, x0
+    mov x2, x19
+    mov x3, x20
+.Los_cstr_copy:
+    cbz x3, .Los_cstr_done
+    ldrb w4, [x2], #1
+    strb w4, [x1], #1
+    sub x3, x3, #1
+    b .Los_cstr_copy
+.Los_cstr_done:
+    strb wzr, [x1]
+    mov x0, x21
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Los_cstr_oom:
+    LOAD_ADDR x0, .Lmsg_oom
+    bl lang_rt_fatal
+    b .
+
+/* Internal: read whole file (capped) at NUL-terminated path x0.
+ * Returns x0=buffer (0 on error), x1=byte count. */
+.Los_read_proc:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    mov x0, #OS_AT_FDCWD
+    mov x1, x19
+    mov x2, #0
+    mov x3, #0
+    mov x8, #SYS_OS_OPENAT
+    svc #0
+    tbnz x0, #63, .Los_rp_error
+    mov x20, x0
+    mov x0, #OS_PROT_BUF_BYTES
+    bl lang_rt_alloc
+    cbz x0, .Los_rp_close_error
+    mov x21, x0
+    mov x22, #0
+.Los_rp_loop:
+    mov x0, x20
+    add x1, x21, x22
+    mov x2, #OS_PROT_BUF_BYTES
+    sub x2, x2, x22
+    mov x8, #SYS_OS_READ
+    svc #0
+    tbnz x0, #63, .Los_rp_read_error
+    cbz x0, .Los_rp_done
+    add x22, x22, x0
+    mov x1, #OS_PROT_BUF_BYTES
+    cmp x22, x1
+    b.lo .Los_rp_loop
+.Los_rp_done:
+    mov x0, x20
+    mov x8, #SYS_OS_CLOSE
+    svc #0
+    mov x0, x21
+    mov x1, x22
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+.Los_rp_read_error:
+    cmn x0, #4
+    b.eq .Los_rp_loop
+.Los_rp_close_error:
+    mov x0, x20
+    mov x8, #SYS_OS_CLOSE
+    svc #0
+.Los_rp_error:
+    mov x0, #0
+    mov x1, #0
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+/* Internal: lookup NAME=VALUE in /proc/self/environ.
+ * x0=name descriptor; returns x0=value ptr, x1=value len, x2=found. */
+.Los_env_lookup:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    ldr x19, [x0]
+    ldr x20, [x0, #8]
+    LOAD_ADDR x0, .Lproc_environ
+    bl .Los_read_proc
+    cbz x0, .Los_env_none
+    mov x21, x0
+    mov x22, x1
+    mov x23, #0
+.Los_env_entry:
+    cmp x23, x22
+    b.hs .Los_env_none
+    mov x24, x23
+.Los_env_end:
+    cmp x24, x22
+    b.hs .Los_env_have_end
+    ldrb w0, [x21, x24]
+    cbz w0, .Los_env_have_end
+    add x24, x24, #1
+    b .Los_env_end
+.Los_env_have_end:
+    sub x0, x24, x23
+    add x1, x20, #1
+    cmp x0, x1
+    b.lo .Los_env_next
+    mov x9, #0
+.Los_env_cmp:
+    cmp x9, x20
+    b.hs .Los_env_cmp_done
+    add x10, x21, x23
+    ldrb w11, [x10, x9]
+    ldrb w12, [x19, x9]
+    cmp w11, w12
+    b.ne .Los_env_next
+    add x9, x9, #1
+    b .Los_env_cmp
+.Los_env_cmp_done:
+    add x10, x21, x23
+    ldrb w11, [x10, x20]
+    cmp w11, #61
+    b.ne .Los_env_next
+    add x0, x10, x20
+    add x0, x0, #1
+    sub x1, x24, x23
+    sub x1, x1, x20
+    sub x1, x1, #1
+    mov x2, #1
+    b .Los_env_done
+.Los_env_next:
+    add x23, x24, #1
+    b .Los_env_entry
+.Los_env_none:
+    mov x0, #0
+    mov x1, #0
+    mov x2, #0
+.Los_env_done:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+
+DEFUN lang_rt_os_args_count
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    LOAD_ADDR x0, .Lproc_cmdline
+    bl .Los_read_proc
+    cbz x0, .Los_argc_zero
+    mov x2, #0
+    mov x3, #0
+.Los_argc_loop:
+    cmp x2, x1
+    b.hs .Los_argc_done
+    ldrb w4, [x0, x2]
+    cbnz w4, .Los_argc_next
+    add x3, x3, #1
+.Los_argc_next:
+    add x2, x2, #1
+    b .Los_argc_loop
+.Los_argc_done:
+    mov x0, x3
+    ldp x29, x30, [sp], #16
+    ret
+.Los_argc_zero:
+    mov x0, #0
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_os_args_count
+
+DEFUN lang_rt_os_arg
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov x19, x0
+    tbnz x19, #63, .Los_arg_empty
+    LOAD_ADDR x0, .Lproc_cmdline
+    bl .Los_read_proc
+    cbz x0, .Los_arg_empty
+    mov x20, x0
+    mov x21, x1
+    mov x2, #0
+    mov x3, #0
+.Los_arg_find_start:
+    cmp x3, x19
+    b.eq .Los_arg_found
+    cmp x2, x21
+    b.hs .Los_arg_empty
+    ldrb w4, [x20, x2]
+    cbnz w4, .Los_arg_skip
+    add x3, x3, #1
+.Los_arg_skip:
+    add x2, x2, #1
+    b .Los_arg_find_start
+.Los_arg_found:
+    add x22, x20, x2
+    mov x5, x2
+.Los_arg_len:
+    cmp x5, x21
+    b.hs .Los_arg_have_len
+    ldrb w4, [x20, x5]
+    cbz w4, .Los_arg_have_len
+    add x5, x5, #1
+    b .Los_arg_len
+.Los_arg_have_len:
+    mov x0, x22
+    sub x1, x5, x2
+    bl .Los_make_desc
+    b .Los_arg_done
+.Los_arg_empty:
+    mov x0, #0
+    mov x1, #0
+    bl .Los_make_desc
+.Los_arg_done:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_os_arg
+
+DEFUN lang_rt_os_env
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Los_env_lookup
+    cbz x2, .Los_osenv_empty
+    bl .Los_make_desc
+    ldp x29, x30, [sp], #16
+    ret
+.Los_osenv_empty:
+    mov x0, #0
+    mov x1, #0
+    bl .Los_make_desc
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_os_env
+
+DEFUN lang_rt_os_env_exists
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Los_env_lookup
+    mov x0, x2
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_os_env_exists
+
+DEFUN lang_rt_os_exit
+    b lang_rt_exit
+ENDF lang_rt_os_exit
+
+DEFUN lang_rt_os_cwd
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    mov x0, #4096
+    bl lang_rt_alloc
+    cbz x0, .Los_cwd_empty
+    mov x19, x0
+    mov x0, x19
+    mov x1, #4096
+    mov x8, #SYS_OS_GETCWD
+    svc #0
+    cmp x0, #0
+    b.le .Los_cwd_empty
+    mov x1, x0
+    sub x1, x1, #1
+    mov x0, x19
+    bl .Los_make_desc
+    b .Los_cwd_done
+.Los_cwd_empty:
+    mov x0, #0
+    mov x1, #0
+    bl .Los_make_desc
+.Los_cwd_done:
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_os_cwd
+
+DEFUN lang_rt_os_chdir
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Los_cstr_alloc
+    mov x8, #SYS_OS_CHDIR
+    svc #0
+    cmp x0, #0
+    b.le .Los_chdir_ret
+    mov x0, #0
+.Los_chdir_ret:
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_os_chdir
+
+DEFUN lang_rt_os_file_exists
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Los_cstr_alloc
+    mov x1, x0
+    mov x0, #OS_AT_FDCWD
+    mov x2, #0
+    mov x3, #0
+    mov x8, #SYS_OS_FACCESSAT
+    svc #0
+    cmp x0, #0
+    cset x0, eq
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_os_file_exists
+
+DEFUN lang_rt_os_file_read
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Los_cstr_alloc
+    bl .Los_read_proc
+    cbz x0, .Los_fr_empty
+    bl .Los_make_desc
+    ldp x29, x30, [sp], #16
+    ret
+.Los_fr_empty:
+    mov x0, #0
+    mov x1, #0
+    bl .Los_make_desc
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_os_file_read
+
+DEFUN lang_rt_os_file_remove
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    bl .Los_cstr_alloc
+    mov x1, x0
+    mov x0, #OS_AT_FDCWD
+    mov x2, #0
+    mov x8, #SYS_OS_UNLINK
+    svc #0
+    cmp x0, #0
+    b.le .Los_frm_ret
+    mov x0, #0
+.Los_frm_ret:
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_os_file_remove
+
+DEFUN lang_rt_os_file_write
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    mov x20, x1
+    bl .Los_cstr_alloc
+    mov x19, x0
+    mov x0, #OS_AT_FDCWD
+    mov x1, x19
+    mov x2, #OS_O_WRONLY_CREAT_TRUNC
+    mov x3, #OS_FILE_MODE_0644
+    mov x8, #SYS_OS_OPENAT
+    svc #0
+    tbnz x0, #63, .Los_fw_ret
+    mov x21, x0
+    ldr x22, [x20]
+    ldr x23, [x20, #8]
+    mov x24, #0
+.Los_fw_loop:
+    cmp x24, x23
+    b.hs .Los_fw_done
+    mov x0, x21
+    add x1, x22, x24
+    sub x2, x23, x24
+    mov x8, #SYS_OS_WRITE
+    svc #0
+    tbnz x0, #63, .Los_fw_werr
+    cbz x0, .Los_fw_done
+    add x24, x24, x0
+    b .Los_fw_loop
+.Los_fw_werr:
+    cmn x0, #4
+    b.eq .Los_fw_loop
+    mov x19, x0
+    mov x0, x21
+    mov x8, #SYS_OS_CLOSE
+    svc #0
+    mov x0, x19
+    b .Los_fw_ret
+.Los_fw_done:
+    mov x0, x21
+    mov x8, #SYS_OS_CLOSE
+    svc #0
+    mov x0, x24
+.Los_fw_ret:
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_os_file_write
+
+DEFUN lang_rt_os_wall_time_secs
+    sub sp, sp, #16
+    mov x0, #0
+    mov x1, sp
+    mov x8, #SYS_CLOCK_GETTIME
+    svc #0
+    tbnz x0, #63, .Los_wt_secs_ret
+    ldr x0, [sp]
+.Los_wt_secs_ret:
+    add sp, sp, #16
+    ret
+ENDF lang_rt_os_wall_time_secs
+
+DEFUN lang_rt_os_wall_time_ns
+    sub sp, sp, #16
+    mov x0, #0
+    mov x1, sp
+    mov x8, #SYS_CLOCK_GETTIME
+    svc #0
+    tbnz x0, #63, .Los_wt_ns_ret
+    ldr x0, [sp]
+    ldr x1, =1000000000
+    mul x0, x0, x1
+    ldr x2, [sp, #8]
+    add x0, x0, x2
+.Los_wt_ns_ret:
+    add sp, sp, #16
+    ret
+ENDF lang_rt_os_wall_time_ns
+
 /* ===================================================================== */
 /* Frame / backtrace hook                                                */
 /* ===================================================================== */

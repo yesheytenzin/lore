@@ -5967,9 +5967,22 @@ static void emit_builtin_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
       cache_prepare_call(g, base);
       fd_emit_call(fd, "__lang_rt_str_concat");
       break;
-    default:
+    default: {
+      const char *sym = lang_ir_os_builtin_symbol(b);
+      if (sym != NULL) {
+        if (argc > 0u) {
+          emit_load_slot(g, base, TPL_MOV_RBP_TO_RDI);
+        }
+        if (argc > 1u) {
+          emit_load_slot(g, base + 1u, TPL_MOV_RBP_TO_RSI);
+        }
+        cache_prepare_call(g, base);
+        fd_emit_call(fd, sym);
+        break;
+      }
       fd_fail(fd, "unsupported builtin in fast dev x64 backend");
       break;
+    }
   }
 }
 

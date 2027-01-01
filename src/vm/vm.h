@@ -57,6 +57,11 @@ int lang_vm_run_test_item(const struct LangModule *mod, const char *path,
  * writes the process exit code to *out_exit_code when non-NULL. */
 int lang_vm_run_file_ex(const char *path, int json, int *out_exit_code);
 
+/* Like lang_vm_run_file but exposes program argv (argv[0] is the program
+ * name) to the os_arg/os_args_count builtins. */
+int lang_vm_run_file_args(const char *path, int json, int argc,
+                          const char *const *argv);
+
 /* Parse and execute an in-memory source buffer.
  *
  * Returns the status category (0/1/101; 2 for usage error). On return,

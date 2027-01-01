@@ -706,6 +706,19 @@ static void emit_runtime(FILE *out) {
       "declare void @lang_rt_eprint_nl()\n"
       "declare void @lang_rt_frame_push(ptr)\n"
       "declare void @lang_rt_frame_pop()\n"
+      "declare i64 @lang_rt_os_args_count()\n"
+      "declare ptr @lang_rt_os_arg(i64)\n"
+      "declare ptr @lang_rt_os_env(ptr)\n"
+      "declare i64 @lang_rt_os_env_exists(ptr)\n"
+      "declare void @lang_rt_os_exit(i32) noreturn\n"
+      "declare ptr @lang_rt_os_cwd()\n"
+      "declare i64 @lang_rt_os_chdir(ptr)\n"
+      "declare i64 @lang_rt_os_file_exists(ptr)\n"
+      "declare ptr @lang_rt_os_file_read(ptr)\n"
+      "declare i64 @lang_rt_os_file_write(ptr, ptr)\n"
+      "declare i64 @lang_rt_os_file_remove(ptr)\n"
+      "declare i64 @lang_rt_os_wall_time_secs()\n"
+      "declare i64 @lang_rt_os_wall_time_ns()\n"
       "\n",
       out);
 
@@ -4294,6 +4307,60 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
           }
         }
         const char *helper = "lang_rt_print_nl";
+        const char *os_sym = lang_ir_os_builtin_symbol(in->a);
+        if (os_sym != NULL) {
+          uint32_t argc = in->b;
+          uint32_t brt = lang_ir_builtin_ret_type(in->a);
+          char av[2][64];
+          for (uint32_t k = 0; k < argc && k < 2u; k++) {
+            uint32_t at = lang_ir_builtin_arg_type(in->a, k);
+            if (at == LIR_T_STR) {
+              slot_ref(av[k], sizeof(av[k]),
+                       d - (size_t)argc + 1u + (size_t)k, at);
+            } else {
+              emit_load_slot(&E, d - (size_t)argc + 1u + (size_t)k, at,
+                             av[k], sizeof(av[k]));
+            }
+          }
+          char r[32];
+          if (brt == LIR_T_STR) {
+            new_temp(&E, r, sizeof(r));
+            fprintf(out, "  %s = call ptr @%s(", r, os_sym);
+          } else if (brt != LIR_T_VOID) {
+            char retty[128];
+            type_text(m, brt, retty, sizeof(retty));
+            new_temp(&E, r, sizeof(r));
+            fprintf(out, "  %s = call %s @%s(", r, retty, os_sym);
+          } else {
+            fprintf(out, "  call void @%s(", os_sym);
+          }
+          for (uint32_t k = 0; k < argc; k++) {
+            uint32_t at = lang_ir_builtin_arg_type(in->a, k);
+            char aty[128];
+            if (at == LIR_T_STR) {
+              fputs(k > 0 ? ", ptr " : "ptr ", out);
+            } else {
+              type_text(m, at, aty, sizeof(aty));
+              if (k > 0) {
+                fputs(", ", out);
+              }
+              fprintf(out, "%s ", aty);
+            }
+            fputs(av[k], out);
+          }
+          fputs(")\n", out);
+          if (brt == LIR_T_STR) {
+            char sslot[64];
+            slot_ref(sslot, sizeof(sslot), rdepth, brt);
+            char sv[32];
+            new_temp(&E, sv, sizeof(sv));
+            fprintf(out, "  %s = load %%lang.str, ptr %s\n", sv, r);
+            fprintf(out, "  store %%lang.str %s, ptr %s\n", sv, sslot);
+          } else if (brt != LIR_T_VOID) {
+            emit_store_slot(&E, rdepth, rtype, r);
+          }
+          break;
+        }
         switch (in->a) {
           case LIR_B_PRINT_STR:
             helper = "lang_rt_print_str";

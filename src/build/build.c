@@ -2181,12 +2181,18 @@ static int ir_requires_shared_runtime(const LangIrModule *irm) {
   }
   for (size_t i = 0; i < irm->n_funcs; i++) {
     const LangIrFunction *fn = &irm->funcs[i];
-    if (!fn->is_extern || fn->name == NULL) {
-      continue;
+    if (fn->is_extern && fn->name != NULL) {
+      if (strncmp(fn->name, "__lang_", 7u) == 0 ||
+          strncmp(fn->name, "lang_rt_", 8u) == 0) {
+        return 1;
+      }
     }
-    if (strncmp(fn->name, "__lang_", 7u) == 0 ||
-        strncmp(fn->name, "lang_rt_", 8u) == 0) {
-      return 1;
+    for (size_t j = 0; j < fn->n_instrs; j++) {
+      const LangIrInstr *in = &fn->instrs[j];
+      if (in->op == LIR_CALL_BUILTIN &&
+          lang_ir_os_builtin_symbol(in->a) != NULL) {
+        return 1;
+      }
     }
   }
   return 0;

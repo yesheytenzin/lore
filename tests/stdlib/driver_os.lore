@@ -1,0 +1,28 @@
+import std::os;
+import std::io;
+
+fn main() -> i32 {
+  io::write_bool_line(os::args_count() >= 1);
+  io::write_bool_line(os::arg(-1) == "");
+  io::write_bool_line(os::arg(9999) == "");
+  io::write_bool_line(os::env_exists("PATH"));
+  io::write_bool_line(os::env("LANG_OS_TEST_DEFINITELY_UNSET_VAR") == "");
+  io::write_bool_line(os::cwd() != "");
+
+  str path = "/tmp/lang_os_stdlib_driver.tmp";
+  i32 n = os::file_write(path, "hello os!");
+  io::write_i32_line(n);
+  io::write_bool_line(os::file_exists(path));
+  io::write_str(os::file_read(path));
+  io::write_nl();
+  i32 removed = os::file_remove(path);
+  io::write_i32_line(removed);
+  io::write_bool_line(os::file_exists(path));
+
+  i64 secs = os::wall_time_secs();
+  i64 ns = os::wall_time_ns();
+  io::write_bool_line(secs > 1600000000i64);
+  io::write_bool_line(ns / 1000000000i64 >= secs - 2i64);
+  io::write_bool_line(os::chdir("/definitely/not/a/real/lang/dir") < 0);
+  return 0;
+}

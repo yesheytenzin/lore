@@ -152,6 +152,25 @@ typedef struct LangStr {
   uint64_t len;        /* offset 8 */
 } LangStr;
 
+/* Pure-Lang OS/process builtin ABI (pointer-to-descriptor string convention).
+ * Input string arguments are LangStr descriptors passed by pointer; string
+ * results are pointers to a 16-byte descriptor allocated by the runtime.
+ * Callers must not free descriptors. Status-returning APIs return 0 / a
+ * non-negative count on success or a negative Linux errno. */
+void *lang_rt_os_arg(int64_t index);
+int64_t lang_rt_os_args_count(void);
+void *lang_rt_os_env(const LangStr *name);
+int64_t lang_rt_os_env_exists(const LangStr *name);
+void lang_rt_os_exit(int32_t code) LANG_RT_NORETURN;
+void *lang_rt_os_cwd(void);
+int64_t lang_rt_os_chdir(const LangStr *path);
+int64_t lang_rt_os_file_exists(const LangStr *path);
+void *lang_rt_os_file_read(const LangStr *path);
+int64_t lang_rt_os_file_write(const LangStr *path, const LangStr *data);
+int64_t lang_rt_os_file_remove(const LangStr *path);
+int64_t lang_rt_os_wall_time_secs(void);
+int64_t lang_rt_os_wall_time_ns(void);
+
 /* Static trap/frame descriptor emitted by codegen in read-only data.
  * Field offsets are part of ABI v1 (32 bytes, naturally aligned):
  *   func   +0   function name (NUL-terminated, required)

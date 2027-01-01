@@ -114,6 +114,19 @@ static const LangBuiltinFnSig k_builtin_fns[] = {
     {"assert", 1, LANG_TYPE_BOOL, LANG_TYPE_VOID, LANG_TYPE_VOID},
     {"str_len", 1, LANG_TYPE_STR, LANG_TYPE_VOID, LANG_TYPE_USIZE},
     {"str_concat", 2, LANG_TYPE_STR, LANG_TYPE_STR, LANG_TYPE_STR},
+    {"os_args_count", 0, LANG_TYPE_VOID, LANG_TYPE_VOID, LANG_TYPE_I32},
+    {"os_arg", 1, LANG_TYPE_I32, LANG_TYPE_VOID, LANG_TYPE_STR},
+    {"os_env", 1, LANG_TYPE_STR, LANG_TYPE_VOID, LANG_TYPE_STR},
+    {"os_env_exists", 1, LANG_TYPE_STR, LANG_TYPE_VOID, LANG_TYPE_BOOL},
+    {"os_exit", 1, LANG_TYPE_I32, LANG_TYPE_VOID, LANG_TYPE_VOID},
+    {"os_cwd", 0, LANG_TYPE_VOID, LANG_TYPE_VOID, LANG_TYPE_STR},
+    {"os_chdir", 1, LANG_TYPE_STR, LANG_TYPE_VOID, LANG_TYPE_I32},
+    {"os_file_exists", 1, LANG_TYPE_STR, LANG_TYPE_VOID, LANG_TYPE_BOOL},
+    {"os_file_read", 1, LANG_TYPE_STR, LANG_TYPE_VOID, LANG_TYPE_STR},
+    {"os_file_write", 2, LANG_TYPE_STR, LANG_TYPE_STR, LANG_TYPE_I32},
+    {"os_file_remove", 1, LANG_TYPE_STR, LANG_TYPE_VOID, LANG_TYPE_I32},
+    {"os_wall_time_secs", 0, LANG_TYPE_VOID, LANG_TYPE_VOID, LANG_TYPE_I64},
+    {"os_wall_time_ns", 0, LANG_TYPE_VOID, LANG_TYPE_VOID, LANG_TYPE_I64},
 };
 
 int lang_builtin_fn_count(void) {

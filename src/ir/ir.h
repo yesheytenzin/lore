@@ -136,6 +136,19 @@ typedef enum LangIrBuiltin {
   LIR_B_ASSERT,
   LIR_B_STR_LEN,
   LIR_B_STR_CONCAT,
+  LIR_B_OS_ARGS_COUNT,
+  LIR_B_OS_ARG,
+  LIR_B_OS_ENV,
+  LIR_B_OS_ENV_EXISTS,
+  LIR_B_OS_EXIT,
+  LIR_B_OS_CWD,
+  LIR_B_OS_CHDIR,
+  LIR_B_OS_FILE_EXISTS,
+  LIR_B_OS_FILE_READ,
+  LIR_B_OS_FILE_WRITE,
+  LIR_B_OS_FILE_REMOVE,
+  LIR_B_OS_WALL_TIME_SECS,
+  LIR_B_OS_WALL_TIME_NS,
   /* Internal: runtime contract check (R0004) on a bool condition. Not part
    * of the source-level prelude builtin table. */
   LIR_B_CONTRACT,
@@ -287,6 +300,8 @@ void lang_ir_module_set_source_path(LangIrModule *mod, const char *path);
 
 /* Builtin metadata. */
 const char *lang_ir_builtin_name(unsigned id);
+/* Runtime ABI symbol for OS/process builtins, or NULL when not one. */
+const char *lang_ir_os_builtin_symbol(unsigned id);
 int lang_ir_builtin_lookup(const char *name); /* -1 when unknown */
 int lang_ir_builtin_arity(unsigned id);
 uint32_t lang_ir_builtin_arg_type(unsigned id, unsigned arg);

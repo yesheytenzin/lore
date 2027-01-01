@@ -49,11 +49,12 @@ and `lang build` load and link the full program.
 | toml | `stdlib/toml.lore` | TOML subset validator, table/key lookup, typed getters, serialization helpers |
 | regex | `stdlib/regex.lore` | byte-oriented regex subset matcher (literals, `.`, anchors, classes, `*`/`+`/`?`) |
 | io | `stdlib/io.lore` | stdout/stderr wrappers plus in-memory buffered `StringWriter` and immutable `StringReader`/parse helpers |
+| os | `stdlib/os.lore` | process args, environment lookup, process exit, cwd/chdir, basic file exists/read/write/remove, wall-clock epoch |
 | testing | `stdlib/testing.lore` | assertion helpers over the `assert` builtin |
 | proptest | `stdlib/proptest.lore` | deterministic SplitMix64 sample generators, shrinking helpers, `PropStats` accumulator |
 | sync | `stdlib/sync.lore` | ordering constants, `chan`/`mutex`/`rwlock`/`atomic` monomorphic wrappers |
 | tasks | `stdlib/tasks.lore` | `yield_now`, cancellation, sleeps, `now_ns`, typed join/cancel wrappers |
-| time | `stdlib/time.lore` | proleptic Gregorian calendar conversions/formatting, epoch-seconds conversion/formatting, monotonic clock/sleep wrappers (no wall-clock or os/process builtins) |
+| time | `stdlib/time.lore` | proleptic Gregorian calendar conversions/formatting, epoch-seconds conversion/formatting, monotonic clock/sleep wrappers (wall-clock source lives in `std::os`) |
 
 Public names are short inside each module; callers qualify them with the module
 name (`core::min_i32`, `math::gcd_i32`, `text::contains`,
@@ -517,13 +518,48 @@ any runtime extension:
   found, eof }`), and `sr_parse_i32(r) -> ParseI32` (`{ ok, value, consumed }`,
   skips leading spaces/tabs, rejects overflow).
 
-There is still no OS file/console/pipe I/O: the VM and native build only
-expose the print builtins, `extern "C"` declarations check and own clean but
-the native link pipeline is freestanding (libc symbols fail with
-`unresolved external function in executable [E0000]`) and the VM has no
-extern-C dispatch (`E0100` on call), so file/`fs`/`os`/`process` APIs cannot
-be built on libc yet. Trait-based `Read`/`Write` interfaces remain planned per
-`spec/stdlib.md` §18.4.
+`std::io` remains limited to stdio printing and in-memory readers/writers;
+console/pipe/network I/O and trait-based `Read`/`Write` interfaces remain
+planned per `spec/stdlib.md` §18.4. Basic OS/process and file operations are
+provided separately by `std::os` through capability-gated runtime builtins
+(below).
+
+## `stdlib/os.lore`
+
+Capability-gated OS/process and basic filesystem surface over runtime `os_*`
+builtins. Native builds use freestanding Linux syscalls in the shared runtime
+(`src/runtime/librt_x64.S`, `src/runtime/librt_arm64.S`); the VM maps the same
+builtins onto host POSIX calls so VM and native builds behave equivalently.
+All `i32` status results return `0` (or a non-negative byte count) on success
+and a negative Linux errno value on failure; `bool` predicates return false
+for missing/inaccessible paths or variables.
+
+- Process arguments: `args_count() -> i32` (includes `argv[0]`),
+  `arg(index) -> str` (`""` when negative or out of range). `lang run file
+  [args...]` exposes trailing arguments to VM programs; built executables use
+  their real process argv. Native argument/environment lookup reads
+  `/proc/self/cmdline` and `/proc/self/environ`.
+- Environment: `env(name) -> str` (`""` when unset or empty),
+  `env_exists(name) -> bool` (distinguishes an unset variable from one set to
+  an empty value).
+- Process termination: `exit(code)` terminates immediately with the low 8
+  bits of `code` as the process exit status; it is distinct from returning a
+  value from `main` and runs no further Lang code (no defers/destructors).
+- Working directory: `cwd() -> str` (`""` on failure), `chdir(path) -> i32`.
+- Basic files: `file_exists(path) -> bool`, `file_read(path) -> str` (raw
+  bytes up to a 65536-byte cap; `""` on missing/error or empty file),
+  `file_write(path, data) -> i32` (create/truncate; bytes written or negative
+  errno), `file_remove(path) -> i32`.
+- Wall clock: `wall_time_secs() -> i64`, `wall_time_ns() -> i64` (Unix epoch
+  from `CLOCK_REALTIME`; negative errno on clock failure).
+
+Limitations: no file descriptors, append mode, directories/stat metadata,
+permissions/ownership, symlinks, pipes/sockets, `fork`/`exec`/`wait`, signals,
+timezone-local wall time, or Windows/macOS native syscall backends. Native
+`file_read`/arg/env buffers are bounded (64 KiB); the VM uses host libc for
+equivalent calls. Paths are byte strings passed as NUL-terminated copies, so
+embedded NUL bytes truncate the path; `extern "C"` remains unavailable to
+pure Lang and the native runtime remains freestanding.
 
 ## `stdlib/time.lore`
 
@@ -548,13 +584,11 @@ no libc `time`/timezone database is used:
   `sleep_seconds(s)` (return false if interrupted/cancelled),
   `elapsed_since_ns(start_ns)`, `elapsed_since_ms(start_ns)` (clamped at 0)
 
-Limitations: no wall-clock epoch source, timezone/offset conversion, civil
-timezone-aware date arithmetic beyond epoch days, calendar parsing, or
-duration formatting/ZonedDateTime APIs; `clock_ns` is monotonic and unrelated
-to Unix epoch time. The VM/native builtins expose only `monotonic_ns`,
-`sleep_ns`, stdout/stderr printing and concurrency primitives, so no
-`os`/`process`/environment/argument/wall-clock module is provided rather than
-faking one; `time` remains the thin honest wrapper over the timer builtins.
+Limitations: timezone/offset conversion, civil timezone-aware date arithmetic
+beyond epoch days, calendar parsing, and duration formatting/ZonedDateTime
+APIs are not implemented; `clock_ns` is monotonic and unrelated to Unix epoch
+time. Wall-clock epoch access is exposed by `std::os` as `wall_time_secs` /
+`wall_time_ns` (`CLOCK_REALTIME`), not by `std::time`.
 
 ## `stdlib/testing.lore`
 
@@ -601,7 +635,7 @@ python3 tests/stdlib/test_stdlib.py
 The harness (`tests/stdlib/test_stdlib.py`, Python stdlib `unittest`) checks:
 
 1. Every `stdlib/*.lore` file passes `build/lang check` and `build/lang own`
-   with exit 0 (and the expected twenty-two modules exist).
+   with exit 0 (and the expected twenty-three modules exist).
 2. Each driver (`tests/stdlib/driver_*.lore`) is a standalone program that
    imports its stdlib module (`import std::math;`, `math::gcd_i32(...)`) and is
    executed with `build/lang run`; stdout is compared exactly. A Python
@@ -609,11 +643,12 @@ The harness (`tests/stdlib/test_stdlib.py`, Python stdlib `unittest`) checks:
    Python and Python stored-block zlib output decodes in Lang.
 3. Every driver (including `format`, `float`, `hash`, `encoding`,
    `containers`, `crypto`, `blake3`, `compress`, `unicode`, `toml`, `proptest`,
-   `json`, `csv`, `regex` and `time`) is also built with `build/lang build` and
+   `json`, `csv`, `regex`, `time`, `os` and `os_exit`) is also built with `build/lang build` and
    the resulting native binaries are checked for byte-identical stdout and exit
    status. The `containers` driver exercises `VecI32`/`VecI64`/`MapI32`/`SetI32`;
    `time` exercises the deterministic calendar/formatting helpers plus
-   `clock_ns`/`sleep_ns(0)` completion;
+   `clock_ns`/`sleep_ns(0)` completion; `os` exercises args/env/cwd/basic
+   file round-trip/wall-clock and `os_exit` verifies process exit status 7;
    `sync`/`tasks` are not part of this deterministic driver table because they
    depend on threads/timing.
 4. Module-linking tests cover local relative imports (`import util;`), nested
@@ -721,12 +756,11 @@ the project does not have yet:
   runners and automatic shrinking are blocked because function values
   `fn(T) -> R` are not callable yet.
 - **Planned stdlib areas** still unimplemented: growable/generic collections
-  (no heap container allocation or generic constructors), `fs`/`os`/`process`
-  helpers (no pure-Lang path: the native link pipeline is freestanding with no
-  libc symbols and the VM has no extern-C dispatch; see the `io` section),
-  file/pipe/network I/O and trait-based readers/writers, wall-clock epoch
-  access, timezone conversion and calendar parsing (the deterministic
-  calendar/formatting and monotonic clock helpers exist in `stdlib/time.lore`),
+  (no heap container allocation or generic constructors),
+  file/pipe/network I/O beyond basic `std::os` files and trait-based
+  readers/writers, timezone conversion and calendar parsing (the deterministic
+  calendar/formatting and monotonic clock helpers exist in `stdlib/time.lore`,
+  and epoch wall-clock access exists in `stdlib/os.lore`),
   full TOML, JSON AST/pretty printer, dynamic-Huffman DEFLATE/zlib and
   gzip, unbounded multi-chunk BLAKE3 tree/keyed modes and streaming
   SHA-256/HMAC, `verify` helpers, and generics-based combinators.

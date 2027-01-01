@@ -4842,9 +4842,21 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
       emit_load_slot(g, base + 1u, RSI);
       x_call_name(cg, "__lang_rt_str_concat");
       break;
-    default:
+    default: {
+      const char *sym = lang_ir_os_builtin_symbol(b);
+      if (sym != NULL) {
+        if (argc > 0u) {
+          emit_load_slot(g, base, RDI);
+        }
+        if (argc > 1u) {
+          emit_load_slot(g, base + 1u, RSI);
+        }
+        x_call_name(cg, sym);
+        break;
+      }
       cg_fail(cg, "unsupported builtin in direct x64 backend");
       break;
+    }
   }
   if (lang_ir_builtin_ret_type(b) != LIR_T_VOID) {
     emit_store_slot(g, base, RAX);
@@ -8620,9 +8632,21 @@ static void ssa_emit_builtin_call(Cg *cg, const SsaFnPlan *p,
       ssa_load_vreg(p, cg, in->uses[1], RSI);
       x_call_name(cg, "__lang_rt_str_concat");
       break;
-    default:
+    default: {
+      const char *sym = lang_ir_os_builtin_symbol(b);
+      if (sym != NULL) {
+        if (argc > 0u) {
+          ssa_load_vreg(p, cg, in->uses[0], RDI);
+        }
+        if (argc > 1u) {
+          ssa_load_vreg(p, cg, in->uses[1], RSI);
+        }
+        x_call_name(cg, sym);
+        break;
+      }
       cg_fail(cg, "unsupported builtin in SSA direct x64 lowering");
       return;
+    }
   }
   if (lang_ir_builtin_ret_type(b) != LIR_T_VOID) {
     if (in->dest == LANG_SSA_NONE) {
