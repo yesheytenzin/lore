@@ -31,36 +31,50 @@ temporaries, and the value is written back bottom-up through functional
 `array.set`/`struct.set` updates. This matches VM side-effect order and avoids
 re-evaluating index expressions during nested update write-back.
 
-Extern "C" fixed-size arrays
+Extern "C" fixed-size arrays and aggregates
 
-Fixed-size arrays are valid `extern "C"` aggregate parameters and returns.
-The C ABI convention is a by-value `struct { T v[N]; }` wrapper: SysV AMD64
-and AAPCS64 aggregate classification applies to the wrapper (integer
-aggregates up to 16 bytes in registers, larger aggregates via stack/byval or
-hidden return pointer), and the LLVM backend emits matching coerced extern
-declarations/calls (`i64`/`i32`, `{ i64, i64 }`, `[2 x i64]`, etc.).
-Unsized array views (`T[]`, `view [T]`) are not FFI-safe and are rejected
-with `E0200`.
+Fixed-size arrays, structs, and `str` values are valid `extern "C"` aggregate
+parameters and returns across all five native backends (direct x86-64,
+fast-dev, direct ARM64, fast ARM64, and LLVM), sharing one C ABI classifier in
+`src/backend/ext_abi.h`:
 
-The raw native backends (direct x86-64, fast-dev, direct ARM64 and fast
-ARM64) marshal `extern "C"` aggregate parameters/returns by converting between
-their internal heap-cell representation and the C aggregate bytes/registers at
-the call site. Supported shapes are arrays and structs containing only
-integer/bool leaves (`bool`, `i32`, `u32`, `i64`, `u64`) with a natural C size
-of at most 16 bytes, including `i32[2]`, `i64[2]`, byte (`bool[N]`) arrays,
-mixed structs and nested arrays/structs within that budget. Aggregates of 1-8
-bytes use one integer register/eightbyte; 9-16 bytes use two; spills and
-stack arguments follow SysV AMD64 (x86-64) and AAPCS64 (AArch64), including
-the AAPCS64 rule that once an argument spills all following arguments are on
-the stack. Internal Lang function calls and array value semantics are
-unchanged (heap-cell pointers); only `extern "C"` symbols cross the C ABI.
-Larger aggregates (>16 bytes, no hidden return-pointer/byval support yet) and
-aggregates with non-integer leaves (e.g. `f64`/`str` fields) are rejected on
-the raw backends with a clear unsupported-ABI diagnostic rather than being
-mis-marshalled. The LLVM emitter coerces exact 1/2/4/8/16-byte integer
-aggregates itself and leaves other aggregate sizes to LLVM's native ABI
-lowering; the raw backends also handle the intermediate integer sizes up to
-16 bytes directly.
+- **Layout:** a fixed-size array `T[N]` uses the by-value `struct { T v[N]; }`
+  C layout; structs use natural C field alignment/padding; `str` uses the
+  two-word fat-pointer struct `struct { const uint8_t *data; uint64_t len; }`
+  (16 bytes, 8-byte aligned). Supported leaf types are `bool`, `i32`, `u32`,
+  `i64`, `u64`, `f64`, and `str` (including nested arrays and structs up to
+  `EXT_ABI_MAX_DEPTH` / `EXT_ABI_MAX_LEAVES` / `EXT_ABI_MAX_NODES`).
+- **SysV AMD64 (x86-64 — direct, fast, LLVM):**
+  - Aggregates `<= 16` bytes are split into 1 or 2 eightbytes, each classified
+    as `INTEGER` or `SSE` (`f64`) using SysV eightbyte merge rules, and
+    passed/returned in GPRs (`rdi..r9` / `rax, rdx`) and SSE registers
+    (`xmm0..xmm7` / `xmm0, xmm1`). If insufficient registers remain for all
+    eightbytes of an aggregate, the entire aggregate spills to the stack
+    without consuming partial registers.
+  - Aggregates `> 16` bytes use `MEMORY` class: passed on the stack (`byval`
+    in LLVM) and returned via a hidden caller-allocated `sret` pointer in
+    `rdi`.
+- **AAPCS64 (AArch64 — direct ARM64, fast ARM64, LLVM):**
+  - Homogeneous Floating-point Aggregates (HFAs) of 1..4 `f64` leaves with no
+    padding (including `f64[3]` / `f64[4]` at 24/32 bytes) are passed in
+    `d0..d7` (spilling all subsequent FP/HFA arguments once exhausted) and
+    returned in `d0..d[N-1]`.
+  - Non-HFA composites `<= 16` bytes (including mixed `f64`/integer structs
+    and `str`) are passed in 1 or 2 GPRs (`x0..x7`, spilling all subsequent
+    GPR arguments once exhausted) and returned in `x0` / `x0..x1`.
+  - Non-HFA composites `> 16` bytes (including `f64[5]` and large structs/
+    arrays) are copied into caller-allocated stack memory and passed by
+    pointer in a GPR (or on the stack if `x0..x7` are exhausted), and
+    returned via the indirect result pointer in `x8`.
+- **Internal semantics unchanged:** internal Lang function calls and array/
+  struct/string value semantics remain heap-cell pointers on the raw backends
+  and aggregate values on LLVM; marshalling happens only at `extern "C"` call
+  boundaries.
+- **Unsupported shapes:** unsized array views (`T[]`, `view [T]`) and `void`
+  arrays are rejected in sema (`E0200`). Aggregates with enum leaves, empty
+  structs, zero-length arrays, or nesting/leaf counts exceeding the classifier
+  caps are rejected on the raw backends with an explicit unsupported-ABI
+  diagnostic rather than being mis-marshalled.
 
 Recursive aggregate types through `Box[T]`
 

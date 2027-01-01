@@ -8608,34 +8608,39 @@ static void x64_ext_call_core(Cg *cg, const LangIrModule *mod, size_t fi,
   int ret_agg = lang_ext_abi_classify(mod, callee->ret_type, &ret_info);
   if (ret_info.is_agg && !ret_info.supported) {
     cg_fail(cg, "extern C aggregate return shape is not supported by the "
-                "direct x86-64 ABI marshaller (supported: integer arrays/"
-                "structs up to 16 bytes)");
+                "direct x86-64 ABI marshaller");
     return;
   }
-  size_t gi = 0u, xi = 0u, stack_bytes = 0u, agg_count = 0u;
+  int ret_sret = ret_agg && ret_info.x64_kind == EXT_X64_MEM;
+  size_t gi = ret_sret ? 1u : 0u;
+  size_t xi = 0u, stack_bytes = 0u, temp_bytes = 0u;
   for (size_t k = 0u; k < n; k++) {
     uint32_t pt = callee->param_types[k];
     ExtAbiInfo info;
     int agg = lang_ext_abi_classify(mod, pt, &info);
     if (info.is_agg && !info.supported) {
       cg_fail(cg, "extern C aggregate parameter shape is not supported by "
-                  "the direct x86-64 ABI marshaller (supported: integer "
-                  "arrays/structs up to 16 bytes)");
+                  "the direct x86-64 ABI marshaller");
       return;
     }
     if (agg) {
-      agg_count++;
-      if (info.kind == 1) {
-        if (gi < 6u) {
-          gi++;
-        } else {
-          stack_bytes += 8u;
-        }
+      temp_bytes += (size_t)info.stack_size;
+      if (info.x64_kind == EXT_X64_MEM) {
+        stack_bytes += (size_t)info.stack_size;
       } else {
-        if (gi + 2u <= 6u) {
-          gi += 2u;
+        size_t need_gpr = 0u, need_xmm = 0u;
+        for (uint8_t e = 0u; e < info.eb_count; e++) {
+          if (info.eb[e] == (uint8_t)EXT_EB_SSE) {
+            need_xmm++;
+          } else {
+            need_gpr++;
+          }
+        }
+        if (gi + need_gpr <= 6u && xi + need_xmm <= 8u) {
+          gi += need_gpr;
+          xi += need_xmm;
         } else {
-          stack_bytes += 16u;
+          stack_bytes += (size_t)info.stack_size;
         }
       }
     } else if (pt == LIR_T_F64) {
@@ -8651,59 +8656,79 @@ static void x64_ext_call_core(Cg *cg, const LangIrModule *mod, size_t fi,
     }
   }
   size_t tbase = stack_bytes;
-  size_t rtemp = tbase + 16u * agg_count;
-  size_t nbase = rtemp + 16u;
-  size_t scratch = (nbase + 256u + 15u) & ~(size_t)15u;
+  size_t rtemp = tbase + temp_bytes;
+  size_t ret_bytes = ret_agg ? (size_t)ret_info.stack_size : 0u;
+  size_t nbase = rtemp + ret_bytes;
+  size_t node_bytes = ret_agg ? 8u * (size_t)ret_info.node_count : 0u;
+  size_t scratch = (nbase + node_bytes + 15u) & ~(size_t)15u;
   if (scratch > (size_t)INT32_MAX) {
     cg_fail(cg, "extern C scratch frame overflow");
     return;
   }
   x_alu_imm(cg, ALU_SUB, 1, RSP, (int32_t)scratch);
 
-  size_t ai = 0u;
+  size_t cur_temp = tbase;
   for (size_t k = 0u; k < n; k++) {
     ExtAbiInfo info;
     if (!lang_ext_abi_classify(mod, callee->param_types[k], &info)) {
       continue;
     }
-    int32_t toff = (int32_t)(tbase + 16u * ai);
+    int32_t toff = (int32_t)cur_temp;
+    cur_temp += (size_t)info.stack_size;
     x64_ext_zero(cg, toff, info.size);
     load(ctx, k, R10);
     x64_ext_copy_out(cg, &info, toff);
-    ai++;
   }
 
-  gi = 0u;
+  if (ret_sret) {
+    x_lea(cg, RDI, RSP, (int32_t)rtemp);
+  }
+  gi = ret_sret ? 1u : 0u;
   xi = 0u;
   size_t stack_off = 0u;
-  ai = 0u;
+  cur_temp = tbase;
   for (size_t k = 0u; k < n; k++) {
     uint32_t pt = callee->param_types[k];
     ExtAbiInfo info;
     int agg = lang_ext_abi_classify(mod, pt, &info);
     if (agg) {
-      int32_t toff = (int32_t)(tbase + 16u * ai);
-      ai++;
-      if (info.kind == 1) {
-        if (gi < 6u) {
-          x_mov_rm(cg, k_arg_gpr[gi], RSP, toff);
-          gi++;
-        } else {
-          x_mov_rm(cg, RAX, RSP, toff);
-          x_mov_mr(cg, RSP, (int32_t)stack_off, RAX);
-          stack_off += 8u;
+      int32_t toff = (int32_t)cur_temp;
+      cur_temp += (size_t)info.stack_size;
+      if (info.x64_kind == EXT_X64_MEM) {
+        size_t nq = (size_t)(info.stack_size / 8u);
+        for (size_t q = 0u; q < nq; q++) {
+          x_mov_rm(cg, RAX, RSP, toff + (int32_t)(8u * q));
+          x_mov_mr(cg, RSP, (int32_t)(stack_off + 8u * q), RAX);
         }
+        stack_off += (size_t)info.stack_size;
       } else {
-        if (gi + 2u <= 6u) {
-          x_mov_rm(cg, k_arg_gpr[gi], RSP, toff);
-          x_mov_rm(cg, k_arg_gpr[gi + 1u], RSP, toff + 8);
-          gi += 2u;
+        size_t need_gpr = 0u, need_xmm = 0u;
+        for (uint8_t e = 0u; e < info.eb_count; e++) {
+          if (info.eb[e] == (uint8_t)EXT_EB_SSE) {
+            need_xmm++;
+          } else {
+            need_gpr++;
+          }
+        }
+        if (gi + need_gpr <= 6u && xi + need_xmm <= 8u) {
+          for (uint8_t e = 0u; e < info.eb_count; e++) {
+            int32_t eoff = toff + (int32_t)(8u * e);
+            if (info.eb[e] == (uint8_t)EXT_EB_SSE) {
+              x_mov_rm(cg, RAX, RSP, eoff);
+              x_movq_gpr_xmm(cg, RAX, (int)xi);
+              xi++;
+            } else {
+              x_mov_rm(cg, k_arg_gpr[gi], RSP, eoff);
+              gi++;
+            }
+          }
         } else {
-          x_mov_rm(cg, RAX, RSP, toff);
-          x_mov_mr(cg, RSP, (int32_t)stack_off, RAX);
-          x_mov_rm(cg, RAX, RSP, toff + 8);
-          x_mov_mr(cg, RSP, (int32_t)(stack_off + 8u), RAX);
-          stack_off += 16u;
+          size_t nq = (size_t)(info.stack_size / 8u);
+          for (size_t q = 0u; q < nq; q++) {
+            x_mov_rm(cg, RAX, RSP, toff + (int32_t)(8u * q));
+            x_mov_mr(cg, RSP, (int32_t)(stack_off + 8u * q), RAX);
+          }
+          stack_off += (size_t)info.stack_size;
         }
       }
     } else if (pt == LIR_T_F64) {
@@ -8729,8 +8754,22 @@ static void x64_ext_call_core(Cg *cg, const LangIrModule *mod, size_t fi,
   fn_symbol_name(mod, fi, name, sizeof(name));
   x_call_name(cg, name);
   if (ret_agg) {
-    x_mov_mr(cg, RSP, (int32_t)rtemp, RAX);
-    x_mov_mr(cg, RSP, (int32_t)(rtemp + 8u), RDX);
+    if (ret_info.x64_kind == EXT_X64_REG) {
+      size_t rg = 0u, rx = 0u;
+      for (uint8_t e = 0u; e < ret_info.eb_count; e++) {
+        if (ret_info.eb[e] == (uint8_t)EXT_EB_INT) {
+          x_mov_mr(cg, RSP, (int32_t)(rtemp + 8u * e), rg == 0u ? RAX : RDX);
+          rg++;
+        }
+      }
+      for (uint8_t e = 0u; e < ret_info.eb_count; e++) {
+        if (ret_info.eb[e] == (uint8_t)EXT_EB_SSE) {
+          x_movq_xmm_gpr(cg, (int)rx, RAX);
+          x_mov_mr(cg, RSP, (int32_t)(rtemp + 8u * e), RAX);
+          rx++;
+        }
+      }
+    }
     x64_ext_copy_in(cg, &ret_info, (int32_t)rtemp, (int32_t)nbase);
   }
   x_alu_imm(cg, ALU_ADD, 1, RSP, (int32_t)scratch);

@@ -551,7 +551,7 @@ fixed-name object.
 ## Fast development backend, min-size, linker, and librt
 
 - `src/backend/fast_dev.{h,c}` is a TPDE-style copy-and-patch x86-64
-  development backend (549 pre-encoded template stubs, deterministic ELF
+  development backend (693 pre-encoded template stubs, deterministic ELF
   executable) selected by `--backend=fast`.
 - `src/ir/min_size.{h,c}` implements the `--min-size` IR pass (CFG dead-block and
   pure dead-expression cleanup, unused local/type compaction, fixed-point dead
@@ -730,12 +730,15 @@ lowers functions reachable from `main`.
   indexing, assignment and nested array/field lvalues (copy-on-write value
   semantics on native, value copies in the VM; index expressions are evaluated
   once in root-to-leaf order after the RHS, matching the VM). Arrays work
-  inside generic instances, structs and enums. Fixed-size arrays and small
-  integer structs are valid extern-C parameters and returns: LLVM emits
-  C-ABI-coerced extern declarations/calls, while direct/fast x86-64 and
-  direct/fast AArch64 marshal integer/bool aggregate parameters and returns up
-  to 16 bytes through the SysV/AAPCS64 register/stack rules (larger or
-  non-integer aggregate shapes are rejected with an explicit diagnostic on the
+  inside generic instances, structs and enums. Fixed-size arrays, structs, and
+  `str` values are valid extern-C parameters and returns across all five
+  native backends (direct/fast x86-64, direct/fast AArch64, and LLVM) via the
+  shared `src/backend/ext_abi.h` classifier: SysV AMD64 eightbyte INTEGER/SSE
+  classification, stack/byval + `rdi` `sret` for `> 16`-byte aggregates,
+  AAPCS64 HFA (`d0..d7`), 1-2 GPR composites, and caller-copy pointer + `x8`
+  `sret` for `> 16`-byte non-HFA composites, with `str` marshalled as the
+  two-word `{ ptr, len }` C fat-pointer struct (aggregates with enum leaves or
+  exceeding classifier caps are rejected with an explicit diagnostic on the
   raw backends); unsized array views in extern signatures and `void` arrays are
   rejected with `E0200`; zero-length arrays have IR length 0 for bounds
   checks; empty structs have a placeholder field. Raw backends also accept

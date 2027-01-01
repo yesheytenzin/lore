@@ -85,8 +85,32 @@ extern "C" fn c_swap64(a: i64[2]) -> i64[2];
 extern "C" fn c_invert4(a: bool[4]) -> bool[4];
 extern "C" fn c_pair(p: Pair) -> Pair;
 extern "C" fn c_mixed(m: Mixed) -> Mixed;
+extern "C" fn c_add_arr8(a: i32[8], bias: i32) -> i32[8];
+extern "C" fn c_big_struct(b: BigStruct) -> BigStruct;
+extern "C" fn c_f2_swap(a: f64[2]) -> f64[2];
+extern "C" fn c_f3_scale(a: f64[3], s: f64) -> f64[3];
+extern "C" fn c_f4_rev(a: f64[4]) -> f64[4];
+extern "C" fn c_f5_sum(a: f64[5]) -> f64;
+extern "C" fn c_f5_make(base: f64) -> f64[5];
+extern "C" fn c_int_float(v: IntFloat) -> IntFloat;
+extern "C" fn c_float_int(v: FloatInt) -> FloatInt;
+extern "C" fn c_dot3(a: f64[3], b: f64[3]) -> f64;
+extern "C" fn c_str_tail(s: str, skip: u64) -> str;
+extern "C" fn c_named(n: Named) -> Named;
+extern "C" fn c_str_pair(p: StrPair) -> StrPair;
+extern "C" fn c_str_arr2(a: str[2]) -> str[2];
+extern "C" fn c_hfa_spill(a: f64[3], b: f64[3], c: f64[3], d: f64) -> f64;
+extern "C" fn c_spill_x64(a: i64, b: i64, c: i64, d: i64, e: i64,
+                          p: Pair, f: i64) -> i64;
+extern "C" fn c_spill_a64(a: i64, b: i64, c: i64, d: i64, e: i64,
+                          f: i64, g: i64, p: Pair, h: i64) -> i64;
 struct Pair { a: i32, b: i64 }
 struct Mixed { flag: bool, x: i32, y: i64 }
+struct BigStruct { a: i64, b: i64, c: i64, d: i32 }
+struct IntFloat { a: i32, b: f64 }
+struct FloatInt { a: f64, b: i32 }
+struct Named { label: str, id: i32 }
+struct StrPair { a: str, b: str }
 fn main() -> i32 {
   i32[2] x = [17, 25];
   i32 s = 0;
@@ -116,6 +140,74 @@ fn main() -> i32 {
   print_i32(mr.flag as i32); print_nl();
   print_i32(mr.x); print_nl();
   print_i64(mr.y); print_nl();
+  i32[8] a8 = [1, 2, 3, 4, 5, 6, 7, 8];
+  i32[8] a8r = [0, 0, 0, 0, 0, 0, 0, 0];
+  unchecked "arr8" { a8r = c_add_arr8(a8, 10); }
+  print_i32(a8r[0] + a8r[7]); print_nl();
+  BigStruct bs = BigStruct(100, 200, 300, 40);
+  BigStruct bsr = BigStruct(0, 0, 0, 0);
+  unchecked "big" { bsr = c_big_struct(bs); }
+  print_i64(bsr.a + bsr.b + bsr.c + (bsr.d as i64)); print_nl();
+  f64[2] f2 = [1.5, 4.5];
+  f64[2] f2r = [0.0, 0.0];
+  unchecked "f2" { f2r = c_f2_swap(f2); }
+  print_i64((f2r[0] * 10.0) as i64); print_nl();
+  print_i64((f2r[1] * 10.0) as i64); print_nl();
+  f64[3] f3 = [2.0, 3.0, 4.0];
+  f64[3] f3r = [0.0, 0.0, 0.0];
+  unchecked "f3" { f3r = c_f3_scale(f3, 2.5); }
+  print_i64((f3r[0] + f3r[1] + f3r[2]) as i64); print_nl();
+  f64[4] f4 = [1.0, 2.0, 3.0, 4.0];
+  f64[4] f4r = [0.0, 0.0, 0.0, 0.0];
+  unchecked "f4" { f4r = c_f4_rev(f4); }
+  print_i64((f4r[0] * 10.0 + f4r[3]) as i64); print_nl();
+  f64[5] f5 = [1.0, 2.0, 3.0, 4.0, 5.0];
+  f64 f5s = 0.0;
+  unchecked "f5s" { f5s = c_f5_sum(f5); }
+  print_i64(f5s as i64); print_nl();
+  f64[5] f5r = [0.0, 0.0, 0.0, 0.0, 0.0];
+  unchecked "f5m" { f5r = c_f5_make(10.0); }
+  print_i64((f5r[0] + f5r[4]) as i64); print_nl();
+  IntFloat ifv = IntFloat(11, 3.5);
+  IntFloat ifr = IntFloat(0, 0.0);
+  unchecked "if" { ifr = c_int_float(ifv); }
+  print_i32(ifr.a); print_nl();
+  print_i64((ifr.b * 2.0) as i64); print_nl();
+  FloatInt fiv = FloatInt(6.5, 19);
+  FloatInt fir = FloatInt(0.0, 0);
+  unchecked "fi" { fir = c_float_int(fiv); }
+  print_i64((fir.a * 2.0) as i64); print_nl();
+  print_i32(fir.b); print_nl();
+  f64 dot = 0.0;
+  unchecked "dot3" { dot = c_dot3([1.0, 2.0, 3.0], [4.0, 5.0, 6.0]); }
+  print_i64(dot as i64); print_nl();
+  str tail = "";
+  unchecked "str" { tail = c_str_tail("abcdef", 2 as u64); }
+  print_str(tail); print_nl();
+  Named nm = Named("hello", 7);
+  Named nmr = Named("", 0);
+  unchecked "named" { nmr = c_named(nm); }
+  print_str(nmr.label); print_nl();
+  print_i32(nmr.id); print_nl();
+  StrPair sp = StrPair("left", "right");
+  StrPair spr = StrPair("", "");
+  unchecked "sp" { spr = c_str_pair(sp); }
+  print_str(spr.a); print_str(":"); print_str(spr.b); print_nl();
+  str[2] sa2 = ["alpha", "beta"];
+  str[2] sa2r = ["", ""];
+  unchecked "sa2" { sa2r = c_str_arr2(sa2); }
+  print_str(sa2r[0]); print_str("/"); print_str(sa2r[1]); print_nl();
+  f64 hs = 0.0;
+  unchecked "hs" {
+    hs = c_hfa_spill([1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0], 10.0);
+  }
+  print_i64(hs as i64); print_nl();
+  i64 sx = 0;
+  unchecked "sx" { sx = c_spill_x64(1, 2, 3, 4, 5, Pair(10, 20), 6); }
+  print_i64(sx); print_nl();
+  i64 sa = 0;
+  unchecked "sa" { sa = c_spill_a64(1, 2, 3, 4, 5, 6, 7, Pair(10, 20), 8); }
+  print_i64(sa); print_nl();
   return 0;
 }
 """
@@ -127,15 +219,102 @@ typedef struct { int64_t v[2]; } L2;
 typedef struct { bool v[4]; } B4;
 typedef struct { int32_t a; int64_t b; } Pair;
 typedef struct { bool flag; int32_t x; int64_t y; } Mixed;
+typedef struct { int32_t v[8]; } A8;
+typedef struct { int64_t a; int64_t b; int64_t c; int32_t d; } BigStruct;
+typedef struct { double v[2]; } F2;
+typedef struct { double v[3]; } F3;
+typedef struct { double v[4]; } F4;
+typedef struct { double v[5]; } F5;
+typedef struct { int32_t a; double b; } IntFloat;
+typedef struct { double a; int32_t b; } FloatInt;
+typedef struct { const char *data; uint64_t len; } Str;
+typedef struct { Str label; int32_t id; } Named;
+typedef struct { Str a; Str b; } StrPair;
+typedef struct { Str v[2]; } StrArr2;
 int32_t c_sum2(A2 a) { return a.v[0] + a.v[1]; }
 A2 c_make2(int32_t a, int32_t b) { A2 r; r.v[0] = a; r.v[1] = b; return r; }
 L2 c_swap64(L2 a) { L2 r; r.v[0] = a.v[1]; r.v[1] = a.v[0]; return r; }
 B4 c_invert4(B4 a) { B4 r; for (int i = 0; i < 4; i++) r.v[i] = !a.v[i]; return r; }
 Pair c_pair(Pair p) { Pair r; r.a = p.a + 100; r.b = p.b * 3; return r; }
 Mixed c_mixed(Mixed m) { Mixed r; r.flag = !m.flag; r.x = m.x + 7; r.y = m.y - 9; return r; }
+A8 c_add_arr8(A8 a, int32_t bias) {
+  A8 r;
+  for (int i = 0; i < 8; i++) r.v[i] = a.v[i] + bias;
+  return r;
+}
+BigStruct c_big_struct(BigStruct b) {
+  BigStruct r;
+  r.a = b.a + 1; r.b = b.b + 2; r.c = b.c + 3; r.d = b.d + 4;
+  return r;
+}
+F2 c_f2_swap(F2 a) { F2 r; r.v[0] = a.v[1]; r.v[1] = a.v[0]; return r; }
+F3 c_f3_scale(F3 a, double s) {
+  F3 r;
+  for (int i = 0; i < 3; i++) r.v[i] = a.v[i] * s;
+  return r;
+}
+F4 c_f4_rev(F4 a) {
+  F4 r;
+  for (int i = 0; i < 4; i++) r.v[i] = a.v[3 - i];
+  return r;
+}
+double c_f5_sum(F5 a) {
+  double s = 0.0;
+  for (int i = 0; i < 5; i++) s += a.v[i];
+  return s;
+}
+F5 c_f5_make(double base) {
+  F5 r;
+  for (int i = 0; i < 5; i++) r.v[i] = base + (double)i;
+  return r;
+}
+IntFloat c_int_float(IntFloat v) {
+  IntFloat r; r.a = v.a + 5; r.b = v.b + 1.5; return r;
+}
+FloatInt c_float_int(FloatInt v) {
+  FloatInt r; r.a = v.a + 2.5; r.b = v.b + 6; return r;
+}
+double c_dot3(F3 a, F3 b) {
+  return a.v[0]*b.v[0] + a.v[1]*b.v[1] + a.v[2]*b.v[2];
+}
+Str c_str_tail(Str s, uint64_t skip) {
+  Str r;
+  if (skip >= s.len) { r.data = s.data; r.len = 0; return r; }
+  r.data = s.data + skip;
+  r.len = s.len - skip;
+  return r;
+}
+Named c_named(Named n) {
+  Named r;
+  r.label = c_str_tail(n.label, 1);
+  r.id = n.id * 10;
+  return r;
+}
+StrPair c_str_pair(StrPair p) {
+  StrPair r; r.a = p.b; r.b = p.a; return r;
+}
+StrArr2 c_str_arr2(StrArr2 a) {
+  StrArr2 r; r.v[0] = a.v[1]; r.v[1] = a.v[0]; return r;
+}
+double c_hfa_spill(F3 a, F3 b, F3 c, double d) {
+  return (a.v[0] + a.v[1] + a.v[2]) + (b.v[0] + b.v[1] + b.v[2]) +
+         (c.v[0] + c.v[1] + c.v[2]) + d;
+}
+int64_t c_spill_x64(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e,
+                    Pair p, int64_t f) {
+  return a + b + c + d + e + (int64_t)p.a * 100 + p.b * 10 + f;
+}
+int64_t c_spill_a64(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e,
+                    int64_t f, int64_t g, Pair p, int64_t h) {
+  return a + b + c + d + e + f + g + (int64_t)p.a * 100 + p.b * 10 + h;
+}
 """
 
-RAW_ABI_EXPECTED = ("42\n3\n4\n10\n0110\n107\n27\n0\n27\n31\n")
+RAW_ABI_EXPECTED = (
+    "42\n3\n4\n10\n0110\n107\n27\n0\n27\n31\n"
+    "29\n650\n45\n15\n22\n41\n15\n24\n16\n10\n18\n25\n32\n"
+    "cdef\nello\n70\nright:left\nbeta/alpha\n55\n1221\n1236\n"
+)
 
 
 def test_extern_c_aggregate_abi_backends() -> None:
@@ -165,9 +344,11 @@ def test_extern_c_aggregate_abi_backends() -> None:
         check(res.returncode == 0 and res.stdout == RAW_ABI_EXPECTED,
               f"llvm extern array output {res.stdout!r} rc={res.returncode}")
 
-        for be in ("direct", "fast"):
+        for be, args in (("direct", ["--backend=direct"]),
+                         ("direct-O2", ["--backend=direct", "-O2"]),
+                         ("fast", ["--backend=fast"])):
             exe = tmp / f"abi.{be}"
-            proc = run([str(LANG), "build", f"--backend={be}", str(src),
+            proc = run([str(LANG), "build", *args, str(src),
                         str(host_obj), "-o", str(exe)])
             check(proc.returncode == 0,
                   f"{be} extern array build failed: {proc.stderr}")
@@ -203,19 +384,26 @@ def test_extern_c_aggregate_abi_backends() -> None:
                           f"{be} extern array output {res.stdout!r} "
                           f"rc={res.returncode}")
 
-        # Unsupported large aggregates fail cleanly on raw backends.
-        big = tmp / "big.lore"
-        big.write_text(
-            'extern "C" fn big(a: i32[8]) -> i32;\n'
-            'fn main() -> i32 { i32[8] x = [0,0,0,0,0,0,0,0];\n'
-            '  i32 s = 0; unchecked "big" { s = big(x); }\n'
+        # Genuinely unsupported aggregate shapes (e.g. enum fields) still
+        # fail cleanly with a structured diagnostic on raw backends.
+        bad = tmp / "bad.lore"
+        bad.write_text(
+            'enum Color { Red, Blue }\n'
+            'struct Wrap { c: Color }\n'
+            'extern "C" fn bad(w: Wrap) -> i32;\n'
+            'fn main() -> i32 { Wrap x = Wrap(Color::Red);\n'
+            '  i32 s = 0; unchecked "bad" { s = bad(x); }\n'
             '  return s; }\n')
-        for be in ("direct", "fast"):
-            proc = run([str(LANG), "build", f"--backend={be}", str(big),
-                        "-o", str(tmp / f"big.{be}")])
+        for be, args in (("direct", ["--backend=direct"]),
+                         ("fast", ["--backend=fast"]),
+                         ("arm64", ["--backend=arm64"]),
+                         ("fast-arm64", ["--backend=fast",
+                                         "--target=aarch64"])):
+            proc = run([str(LANG), "build", *args, str(bad),
+                        "-o", str(tmp / f"bad.{be}")])
             check(proc.returncode != 0 and "not supported" in
                   (proc.stdout + proc.stderr),
-                  f"{be} oversized extern aggregate not rejected: "
+                  f"{be} unsupported extern aggregate not rejected: "
                   f"rc={proc.returncode} {proc.stderr}")
 
 
