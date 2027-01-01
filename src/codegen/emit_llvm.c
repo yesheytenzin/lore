@@ -939,6 +939,17 @@ static void emit_globals(const LangIrModule *m, FILE *out) {
   }
 }
 
+/* C ABI classification for fixed-size integer aggregates (arrays/structs).
+ * Returns: 0 = uncoerced, 1 = single integer register, 2 = two i64
+ * registers (x86-64), 3 = [2 x i64] aggregate (AArch64). */
+typedef struct ExtAbi {
+  int kind;
+  int size;
+} ExtAbi;
+
+static ExtAbi ext_abi_for(const LangIrModule *m, uint32_t t);
+static const char *ext_abi_int_type(int size, char *buf, size_t cap);
+
 static void emit_extern_decls(const LangIrModule *m, FILE *out) {
   int any = 0;
   for (size_t i = 0; i < m->n_funcs; i++) {
@@ -948,16 +959,41 @@ static void emit_extern_decls(const LangIrModule *m, FILE *out) {
     }
     char rb[128];
     char sym[160];
-    type_text(m, fn->ret_type, rb, sizeof(rb));
+    ExtAbi ra = ext_abi_for(m, fn->ret_type);
+    if (ra.kind == 1) {
+      ext_abi_int_type(ra.size, rb, sizeof(rb));
+    } else if (ra.kind == 2) {
+      snprintf(rb, sizeof(rb), "{ i64, i64 }");
+    } else if (ra.kind == 3) {
+      snprintf(rb, sizeof(rb), "[2 x i64]");
+    } else {
+      type_text(m, fn->ret_type, rb, sizeof(rb));
+    }
     fn_symbol_name(fn, i, sym, sizeof(sym));
     fprintf(out, "declare %s @%s(", rb, sym);
+    int first = 1;
     for (size_t p = 0; p < fn->n_params; p++) {
-      char pb[128];
-      type_text(m, fn->param_types[p], pb, sizeof(pb));
-      if (p > 0) {
-        fputs(", ", out);
+      ExtAbi pa = ext_abi_for(m, fn->param_types[p]);
+      if (pa.kind == 0) {
+        char pb[128];
+        type_text(m, fn->param_types[p], pb, sizeof(pb));
+        if (!first) fputs(", ", out);
+        fputs(pb, out);
+        first = 0;
+      } else if (pa.kind == 1) {
+        char pb[16];
+        if (!first) fputs(", ", out);
+        fputs(ext_abi_int_type(pa.size, pb, sizeof(pb)), out);
+        first = 0;
+      } else if (pa.kind == 2) {
+        if (!first) fputs(", ", out);
+        fputs("i64, i64", out);
+        first = 0;
+      } else {
+        if (!first) fputs(", ", out);
+        fputs("[2 x i64]", out);
+        first = 0;
       }
-      fputs(pb, out);
     }
     fputs(")\n", out);
     any = 1;
@@ -1190,6 +1226,192 @@ static void emit_store_slot(EmitFn *E, size_t depth, uint32_t type,
   slot_ref(slot, sizeof(slot), depth, type);
   fprintf(E->out, "  store %s %s, ptr %s\n", ty, val, slot);
 }
+
+static int g_llvm_target_aarch64;
+
+static int ext_agg_int_leaves(const LangIrModule *m, uint32_t t,
+                              unsigned depth) {
+  if (m == NULL || t >= m->n_types || depth > 32u) {
+    return 0;
+  }
+  const LangIrType *it = &m->types[t];
+  switch (it->kind) {
+    case LIR_T_BOOL:
+    case LIR_T_I32:
+    case LIR_T_U32:
+    case LIR_T_I64:
+    case LIR_T_U64:
+      return 1;
+    case LIR_T_ARRAY:
+      return ext_agg_int_leaves(m, it->elem, depth + 1u);
+    case LIR_T_STRUCT:
+      if (it->n_fields == 0u) {
+        return 0;
+      }
+      for (uint32_t f = 0; f < it->n_fields; f++) {
+        if (!ext_agg_int_leaves(m, it->fields[f].type, depth + 1u)) {
+          return 0;
+        }
+      }
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+static int ext_abi_measure(const LangIrModule *m, uint32_t t,
+                           unsigned depth, uint64_t *out_size,
+                           uint64_t *out_align) {
+  if (m == NULL || t >= m->n_types || depth > 32u) {
+    return -1;
+  }
+  const LangIrType *it = &m->types[t];
+  switch (it->kind) {
+    case LIR_T_VOID:
+      *out_size = 0u; *out_align = 1u; return 0;
+    case LIR_T_BOOL:
+      *out_size = 1u; *out_align = 1u; return 0;
+    case LIR_T_I32:
+    case LIR_T_U32:
+      *out_size = 4u; *out_align = 4u; return 0;
+    case LIR_T_I64:
+    case LIR_T_U64:
+    case LIR_T_F64:
+      *out_size = 8u; *out_align = 8u; return 0;
+    case LIR_T_STR:
+      *out_size = 16u; *out_align = 8u; return 0;
+    case LIR_T_ARRAY: {
+      uint64_t es = 0, ea = 1;
+      if (ext_abi_measure(m, it->elem, depth + 1u, &es, &ea) != 0) return -1;
+      uint64_t stride = ea > 1u && (es % ea) != 0u ? es + (ea - es % ea) : es;
+      uint64_t len = it->len > 0 ? (uint64_t)it->len : 0u;
+      *out_size = len * stride; *out_align = ea; return 0;
+    }
+    case LIR_T_STRUCT: {
+      uint64_t size = 0, align = 1;
+      for (uint32_t f = 0; f < it->n_fields; f++) {
+        uint64_t fs = 0, fa = 1;
+        if (ext_abi_measure(m, it->fields[f].type, depth + 1u, &fs, &fa) != 0)
+          return -1;
+        if (fa > align) align = fa;
+        if (fa > 1u && (size % fa) != 0u) size += fa - size % fa;
+        size += fs;
+      }
+      if (align > 1u && (size % align) != 0u) size += align - size % align;
+      *out_size = size == 0u ? 1u : size;
+      *out_align = align;
+      return 0;
+    }
+    default:
+      return -1;
+  }
+}
+
+static ExtAbi ext_abi_for(const LangIrModule *m, uint32_t t) {
+  ExtAbi a;
+  a.kind = 0;
+  a.size = 0;
+  if (m == NULL || t >= m->n_types) {
+    return a;
+  }
+  LangIrTypeKind k = m->types[t].kind;
+  if (k != LIR_T_ARRAY && k != LIR_T_STRUCT) {
+    return a;
+  }
+  if (!ext_agg_int_leaves(m, t, 0u)) {
+    return a;
+  }
+  uint64_t sz = 0u;
+  uint64_t al = 1u;
+  if (ext_abi_measure(m, t, 0u, &sz, &al) == 0 && sz <= 16u) {
+    a.size = (int)sz;
+    if (sz == 1u || sz == 2u || sz == 4u || sz == 8u) {
+      a.kind = 1;
+    } else if (sz == 16u) {
+      a.kind = g_llvm_target_aarch64 ? 3 : 2;
+    }
+  }
+  return a;
+}
+
+static const char *ext_abi_int_type(int size, char *buf, size_t cap) {
+  int bits = size * 8;
+  if (size == 1 || size == 2 || size == 4 || size == 8) {
+    snprintf(buf, cap, "i%d", bits);
+  } else {
+    snprintf(buf, cap, "void");
+  }
+  return buf;
+}
+
+static int ext_abi_emit_arg(const LangIrModule *m, EmitFn *E, uint32_t t,
+                            const char *val, char *out, size_t outcap) {
+  ExtAbi a = ext_abi_for(m, t);
+  if (a.kind == 0) {
+    char ty[128];
+    type_text(m, t, ty, sizeof(ty));
+    snprintf(out, outcap, "%s %s", ty, val);
+    return 0;
+  }
+  char aggty[128];
+  type_text(m, t, aggty, sizeof(aggty));
+  char p[32];
+  new_temp(E, p, sizeof(p));
+  fprintf(E->out, "  %s = alloca %s\n", p, aggty);
+  fprintf(E->out, "  store %s %s, ptr %s, align 1\n", aggty, val, p);
+  if (a.kind == 1) {
+    char ity[16];
+    ext_abi_int_type(a.size, ity, sizeof(ity));
+    char r[32];
+    new_temp(E, r, sizeof(r));
+    fprintf(E->out, "  %s = load %s, ptr %s, align 1\n", r, ity, p);
+    snprintf(out, outcap, "%s %s", ity, r);
+    return 0;
+  }
+  if (a.kind == 2) {
+    char p1[32], r1[32], p2[32], r2[32], g[32];
+    new_temp(E, g, sizeof(g));
+    fprintf(E->out, "  %s = getelementptr i8, ptr %s, i64 0\n", g, p);
+    new_temp(E, p1, sizeof(p1));
+    new_temp(E, r1, sizeof(r1));
+    fprintf(E->out, "  %s = load i64, ptr %s, align 1\n", r1, g);
+    new_temp(E, g, sizeof(g));
+    fprintf(E->out, "  %s = getelementptr i8, ptr %s, i64 8\n", g, p);
+    new_temp(E, p2, sizeof(p2));
+    new_temp(E, r2, sizeof(r2));
+    fprintf(E->out, "  %s = load i64, ptr %s, align 1\n", r2, g);
+    snprintf(out, outcap, "i64 %s, i64 %s", r1, r2);
+    return 1; /* expanded to two ABI arguments */
+  }
+  char r[32];
+  new_temp(E, r, sizeof(r));
+  fprintf(E->out, "  %s = load [2 x i64], ptr %s, align 1\n", r, p);
+  snprintf(out, outcap, "[2 x i64] %s", r);
+  return 0;
+}
+
+static void ext_abi_emit_ret_convert(const LangIrModule *m, EmitFn *E,
+                                     uint32_t t, const char *rval,
+                                     char *out, size_t outcap) {
+  ExtAbi a = ext_abi_for(m, t);
+  char aggty[128];
+  type_text(m, t, aggty, sizeof(aggty));
+  char p[32];
+  new_temp(E, p, sizeof(p));
+  fprintf(E->out, "  %s = alloca %s\n", p, aggty);
+  if (a.kind == 1) {
+    char ity[16];
+    ext_abi_int_type(a.size, ity, sizeof(ity));
+    fprintf(E->out, "  store %s %s, ptr %s, align 1\n", ity, rval, p);
+  } else if (a.kind == 2) {
+    fprintf(E->out, "  store { i64, i64 } %s, ptr %s, align 1\n", rval, p);
+  } else if (a.kind == 3) {
+    fprintf(E->out, "  store [2 x i64] %s, ptr %s, align 1\n", rval, p);
+  }
+  new_temp(E, out, outcap);
+  fprintf(E->out, "  %s = load %s, ptr %s\n", out, aggty, p);
+}
+
 
 static void emit_index_i64(EmitFn *E, size_t depth, uint32_t type,
                            char *out, size_t cap) {
@@ -4257,19 +4479,61 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         char cname[160];
         fn_symbol_name(callee, in->a, cname, sizeof(cname));
         size_t na = callee->n_params;
-        char *argvals = (char *)malloc((na == 0 ? 1u : na) * 40u);
+        size_t argcap = (na == 0 ? 1u : na * 2u) * 128u + 16u;
+        char *argvals = (char *)calloc(argcap, 1u);
         if (argvals == NULL) {
           E.failed = 1;
           (void)lang_ir_issue_add(issues, "E0000", fn->name, pos,
                                   "out of memory in LLVM emitter");
           break;
         }
+        size_t nargout = 0;
+        int abi_expanded = 0;
         for (size_t k = 0; k < na; k++) {
-          emit_load_slot(&E, d - na + 1u + k, callee->param_types[k],
-                         argvals + k * 40u, 40u);
+          char raw[40];
+          emit_load_slot(&E, d - na + 1u + k, callee->param_types[k], raw,
+                         sizeof(raw));
+          char piece[192];
+          ExtAbi pa = callee->is_extern
+                          ? ext_abi_for(m, callee->param_types[k])
+                          : (ExtAbi){0, 0};
+          if (pa.kind == 2) {
+            (void)ext_abi_emit_arg(m, &E, callee->param_types[k], raw,
+                                   piece, sizeof(piece));
+            abi_expanded = 1;
+            if (nargout > 0) strncat(argvals, ", ", argcap - strlen(argvals) - 1u);
+            strncat(argvals, piece, argcap - strlen(argvals) - 1u);
+            nargout++;
+          } else if (callee->is_extern && pa.kind != 0) {
+            (void)ext_abi_emit_arg(m, &E, callee->param_types[k], raw, piece,
+                                   sizeof(piece));
+            abi_expanded = 1;
+            if (nargout > 0) strncat(argvals, ", ", argcap - strlen(argvals) - 1u);
+            strncat(argvals, piece, argcap - strlen(argvals) - 1u);
+            nargout++;
+          } else {
+            char pty[128];
+            type_text(m, callee->param_types[k], pty, sizeof(pty));
+            snprintf(piece, sizeof(piece), "%s %s", pty, raw);
+            if (nargout > 0) strncat(argvals, ", ", argcap - strlen(argvals) - 1u);
+            strncat(argvals, piece, argcap - strlen(argvals) - 1u);
+            nargout++;
+          }
         }
+        (void)nargout;
+        (void)abi_expanded;
         char retty[128];
-        type_text(m, callee->ret_type, retty, sizeof(retty));
+        ExtAbi ra = callee->is_extern ? ext_abi_for(m, callee->ret_type)
+                                      : (ExtAbi){0, 0};
+        if (ra.kind == 1) {
+          ext_abi_int_type(ra.size, retty, sizeof(retty));
+        } else if (ra.kind == 2) {
+          snprintf(retty, sizeof(retty), "{ i64, i64 }");
+        } else if (ra.kind == 3) {
+          snprintf(retty, sizeof(retty), "[2 x i64]");
+        } else {
+          type_text(m, callee->ret_type, retty, sizeof(retty));
+        }
         char r[32];
         r[0] = '\0';
         if (callee->ret_type != LIR_T_VOID) {
@@ -4280,18 +4544,18 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
           fputs(cname, out);
           fputc('(', out);
         }
-        for (size_t k = 0; k < na; k++) {
-          char pty[128];
-          type_text(m, callee->param_types[k], pty, sizeof(pty));
-          if (k > 0) {
-            fputs(", ", out);
-          }
-          fprintf(out, "%s %s", pty, argvals + k * 40u);
-        }
+        fputs(argvals, out);
         fputs(")\n", out);
         free(argvals);
         if (callee->ret_type != LIR_T_VOID) {
-          emit_store_slot(&E, rdepth, rtype, r);
+          if (ra.kind != 0) {
+            char conv[32];
+            ext_abi_emit_ret_convert(m, &E, callee->ret_type, r, conv,
+                                     sizeof(conv));
+            emit_store_slot(&E, rdepth, rtype, conv);
+          } else {
+            emit_store_slot(&E, rdepth, rtype, r);
+          }
         }
         break;
       }
@@ -4531,6 +4795,17 @@ int lang_emit_llvm_ex(const LangIrModule *mod, FILE *out, int opt_level,
   }
   int shared = (flags & LANG_LLVM_EMIT_SHARED) != 0u;
   int library = shared || (flags & LANG_LLVM_EMIT_LIBRARY) != 0u;
+  if ((flags & LANG_LLVM_EMIT_TARGET_AARCH64) != 0u) {
+    g_llvm_target_aarch64 = 1;
+  } else if ((flags & LANG_LLVM_EMIT_TARGET_X86_64) != 0u) {
+    g_llvm_target_aarch64 = 0;
+  } else {
+#if defined(__aarch64__) && defined(__linux__)
+    g_llvm_target_aarch64 = 1;
+#else
+    g_llvm_target_aarch64 = 0;
+#endif
+  }
   size_t main_idx = SIZE_MAX;
   for (size_t i = 0; i < mod->n_funcs; i++) {
     if (!mod->funcs[i].is_extern && mod->funcs[i].name != NULL &&

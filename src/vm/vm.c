@@ -4857,6 +4857,20 @@ static int eval_call(LangVm *vm, const LangExpr *e, const LangType *expect,
     return -1;
   }
   const char *name = callee->as.ident.name;
+  const LangItem *ext_decl = find_item(vm, name, LANG_ITEM_EXTERN);
+  if (ext_decl != NULL) {
+    const char *abi = ext_decl->as.extern_decl.extern_name;
+    int is_lang_abi =
+        abi != NULL &&
+        (strcmp(abi, "lang") == 0 || strcmp(abi, "\"lang\"") == 0);
+    if (!is_lang_abi) {
+      vm_error(vm, "E0200", e->span,
+               "extern function '%s' has no body and cannot be called by the "
+               "VM",
+               name);
+      return -1;
+    }
+  }
   const LangItem *fn = find_item(vm, name, LANG_ITEM_FN);
   if (fn != NULL && fn->as.fn.body != NULL) {
     if (nargs != fn->as.fn.n_params) {

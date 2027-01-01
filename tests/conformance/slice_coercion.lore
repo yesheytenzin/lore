@@ -5,6 +5,7 @@
 // expect: 7
 // expect: 1
 // expect: 13
+// expect: 9
 // expect: 13
 // expect: 9
 // expect: 6
@@ -15,6 +16,7 @@ fn first(xs: view [i32]) -> i32 { return xs[0]; }
 fn pair_sum(xs: i32[]) -> i32 { return xs[0] + xs[1]; }
 fn bump(xs: view mut [i32]) { xs[1] = xs[1] + 5; }
 fn head(xs: view [i32]) -> view [i32] { return xs; }
+fn echo(xs: i32[]) -> i32[] { return xs; }
 fn read(x: view i32) -> i32 { return *x; }
 fn main() -> i32 {
   i32[3] a = [1, 2, 3];
@@ -27,7 +29,8 @@ fn main() -> i32 {
   print_i32(first(s)); print_nl();
 
   i32[2] b = [4, 9];
-  print_i32(pair_sum(&b)); print_nl();      /* sized view -> `T[]` param */
+  print_i32(pair_sum(&b)); print_nl();
+  print_i32(echo(&b)[1]); print_nl();      /* sized view -> `T[]` param */
   view [i32] w = &mut b;                    /* &mut -> read slice */
   print_i32(w[0] + w[1]); print_nl();
   view [i32] h = head(&b);                  /* returned slice view */

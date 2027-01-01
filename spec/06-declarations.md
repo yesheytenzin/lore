@@ -110,9 +110,8 @@ rules. Syntax productions are in `grammar/grammar.ebnf`; type structure is in
   instantiation checks that the concrete type argument has an impl for every
   declared bound (`E0200` if unsatisfied). By-value recursive aggregate
   expansion (direct, mutual, or through generic substitution) is rejected with
-  `E0200` by the frontend checker consistently across VM and native backends
-  (#23); explicit indirection (`Box[T]`/raw pointer) awaits pointer/box type
-  support.
+  `E0200` by the frontend checker consistently across VM and native backends;
+  recursion through explicit indirection (`Box[T]`/`ptr[T]`) is supported.
 
 ## §06.5 Structs
 
@@ -121,11 +120,10 @@ rules. Syntax productions are in `grammar/grammar.ebnf`; type structure is in
 - Layout is C-compatible by default for non-generic, non-recursive structs
   unless annotated otherwise; the layout engine is the single source of
   truth (`§12.5`). `@repr(c)` fixes C layout for FFI (`§11.2`).
-- Recursive struct types must recurse through an explicit box/indirection
-  (`Box[T]` or raw pointer in `unchecked`) or through a dynamically sized
-  field at the end; an infinitely sized by-value value type is rejected by
-  the frontend with `E0200` (direct, mutual and generic-substitution cycles),
-  since explicit indirection types are not yet implemented.
+- Recursive struct types must recurse through an explicit box/pointer
+  indirection (`Box[T]` or `ptr[T]` in `unchecked`); an infinitely sized
+  by-value value type is rejected by the frontend with `E0200` (direct,
+  mutual and generic-substitution cycles).
 - Fields are not individually `pub` in the initial grammar; construction and
   field access outside the module are controlled by the type's `pub` and by
   accessor/constructor functions. Pattern matching on fields is permitted

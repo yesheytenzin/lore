@@ -1,4 +1,4 @@
-// test: extern ABI cannot accept a fixed-size array parameter
+// test: extern ABI rejects unsized array-view parameters
 // expect-error: E0200
-extern "C" fn c_take(xs: i32[2]) -> i32;
+extern "C" fn c_take(xs: i32[]) -> i32;
 fn main() -> i32 { return 0; }

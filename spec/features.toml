@@ -409,6 +409,7 @@ section = "§03.1"
 grammar = "grammar/grammar.ebnf"
 tests = [
   "tests/conformance/array_returns.lore",
+  "tests/conformance/array_extern_abi.lore",
   "tests/conformance/err_array_extern_return.lore",
   "tests/conformance/err_array_extern_param.lore",
   "tests/conformance/err_unsized_array_return.lore",

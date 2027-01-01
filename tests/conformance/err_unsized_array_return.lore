@@ -1,4 +1,4 @@
-// test: unsized array return type is rejected with E0200
+// test: an array literal cannot be implicitly borrowed as an unsized slice return
 // expect-error: E0200
 fn unsized() -> i32[] { return [1, 2]; }
 fn main() -> i32 { return 0; }

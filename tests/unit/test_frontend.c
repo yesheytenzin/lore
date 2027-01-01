@@ -1756,13 +1756,27 @@ static void test_array_returns_and_recursive_aggregates(void) {
                   "struct Ph[T] { y: i32 }\n"
                   "struct Fine { p: Ph[Fine], h: Holder }\n"
                   "fn main() -> i32 { return 0; }\n"));
-  /* Fixed arrays are not part of the extern C ABI; unsized are unsupported. */
-  CHECK(expect_error("extern \"C\" fn f() -> i32[2];\n"
+  /* Fixed-size arrays are valid extern C aggregate parameters/returns
+   * (ABI lowering emits a C struct wrapper containing the array); unsized
+   * array views and arrays of void remain invalid. */
+  CHECK(expect_ok("extern \"C\" fn f() -> i32[2];\n"
+                  "extern \"C\" fn g(xs: i32[2]) -> i32;\n"
+                  "fn main() -> i32 { return 0; }\n"));
+  CHECK(expect_error("extern \"C\" fn f(xs: i32[]) -> i32;\n"
                      "fn main() -> i32 { return 0; }\n",
                      "E0200"));
-  CHECK(expect_error("extern \"C\" fn f(xs: i32[2]) -> i32;\n"
+  CHECK(expect_error("extern \"C\" fn f() -> i32[];\n"
                      "fn main() -> i32 { return 0; }\n",
                      "E0200"));
+  CHECK(expect_error("fn f() -> void[2] { return 0; }\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0200"));
+  /* Recursive aggregates through Box[T] are supported; by-value cycles are
+   * still rejected. */
+  CHECK(expect_ok("enum Opt { None, Some(Box[Node]) }\n"
+                  "struct Node { value: i32, next: Opt }\n"
+                  "struct Wrap[T] { inner: Box[T] }\n"
+                  "fn main() -> i32 { return 0; }\n"));
   CHECK(expect_error("fn f() -> i32[] { return [1]; }\n"
                      "fn main() -> i32 { return 0; }\n",
                      "E0200"));

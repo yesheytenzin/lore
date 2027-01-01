@@ -50,10 +50,12 @@ struct Node { value: i32, next: Opt }
 
 ## Scope
 
-This slice covers `Box[T]` plus recursive aggregates. Raw pointers
-(`ptr[T]`), borrowed references/views (`&x`, `view T`), nullable pointers, and
-structured deallocation/lifetimes remain future work; `Box[T]` is deliberately
-non-null and uniquely owned. See `tests/conformance/box_indirection.lore`,
-`tests/conformance/err_box_*.lore`, `tests/vm/box_recursive.lore`,
-`tests/differential/corpus/box_indirection.lore`, and the ownership fixtures
-`tests/ownership/valid_box.lore` / `err_box_use_after_free.lore`.
+`Box[T]` is deliberately non-null and uniquely owned; structured
+deallocation/lifetime analysis beyond use-after-free/move checks remains
+future work. Raw nullable pointers (`ptr[T]`) and borrowed views
+(`&x`, `view T`, `view [T]`/`T[]`) are implemented separately (see
+`docs/pointers.md`, `docs/views.md`). See
+`tests/conformance/box_indirection.lore`, `tests/conformance/err_box_*.lore`,
+`tests/vm/box_recursive.lore`, `tests/differential/corpus/box_indirection.lore`,
+and the ownership fixtures `tests/ownership/valid_box.lore` /
+`err_box_use_after_free.lore`.

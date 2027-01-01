@@ -624,9 +624,11 @@ from the emitted IR, so the final link preserves source line information.
   returns and nested array/field lvalues are supported across IR/VM/LLVM
   (covered by `tests/conformance/array_returns.lore` and
   `tests/backend/test_array_returns.py`). Recursive by-value aggregate types
-  are rejected by the frontend (`E0200`); explicit indirection types are not
-  yet implemented (#23 blocker). Extern-C fixed-array parameters/returns and
-  unsized array types are rejected with `E0200`.
+  are rejected by the frontend (`E0200`); recursion through `Box[T]` is
+  supported across IR/LLVM. Fixed-size arrays are valid extern-C aggregate
+  parameters/returns and the emitter coerces them to C ABI declarations/calls
+  for the selected x86-64/AArch64 target; unsized array views in extern
+  signatures are rejected with `E0200`.
 
 - `clang` is required to produce a native executable. If it is missing, the
   pipeline fails cleanly; there is no implicit fallback to the direct x86-64

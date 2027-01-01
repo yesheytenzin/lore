@@ -13,7 +13,10 @@ typing rules are added with each feature and linked from `features.toml`.
   Fixed arrays are first-class values: locals, parameters, copies, indexing,
   nested array/field assignment and returns are supported; mutation uses
   value semantics (copy-on-write on native, copy on assignment in the VM).
-  Unsized array types and extern-C fixed-array parameters/returns are rejected
+  Unsized `T[]` is accepted as the read-only slice-view spelling of
+  `view [T]` (§04.7); an owning unsized array value and arrays of `void` are
+  rejected with `E0200`. Fixed-size arrays are valid extern-C aggregate
+  parameters/returns; unsized array views in extern signatures are rejected
   with `E0200`.
 - Views: `view T`, `view mut T`; slices `view [T]`; owned buffers
   `buf[T]`/`Vec[T]` (stdlib).

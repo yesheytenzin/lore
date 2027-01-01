@@ -4963,7 +4963,7 @@ static int resolve_fn_signature(Sema *s, LangItem *it) {
     sema_leave_scope(s);
     return 1;
   }
-  int reject_extern_arrays =
+  int check_extern_arrays =
       it->kind == LANG_ITEM_EXTERN &&
       (it->name == NULL ||
        (strncmp(it->name, "__lang_ctor_", 12u) != 0 &&
@@ -4982,9 +4982,11 @@ static int resolve_fn_signature(Sema *s, LangItem *it) {
       sema_leave_scope(s);
       return 0;
     }
-    if (reject_extern_arrays && pt->kind == LANG_TYPE_ARRAY) {
+    if (check_extern_arrays && pt->kind == LANG_TYPE_ARRAY &&
+        (pt->is_view || pt->array_len < 0)) {
       sema_error(s, params[i].span, "E0200",
-                 "extern function parameter cannot be a fixed array");
+                 "extern function parameter cannot be an unsized array or "
+                 "view");
       sema_leave_scope(s);
       return 0;
     }
@@ -4996,9 +4998,11 @@ static int resolve_fn_signature(Sema *s, LangItem *it) {
       sema_leave_scope(s);
       return 0;
     }
-    if (reject_extern_arrays && rt->kind == LANG_TYPE_ARRAY) {
+    if (check_extern_arrays && rt->kind == LANG_TYPE_ARRAY &&
+        (rt->is_view || rt->array_len < 0)) {
       sema_error(s, (*ret_ptr)->span, "E0200",
-                 "extern function return type cannot be a fixed array");
+                 "extern function return type cannot be an unsized array or "
+                 "view");
       sema_leave_scope(s);
       return 0;
     }

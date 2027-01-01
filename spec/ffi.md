@@ -14,7 +14,9 @@ or documented (`07-memory.md` §07.10, `plan/06-safety.md` §4).
 - `extern` declarations are checked against the target's C ABI (System V
   AMD64 on Linux x86-64, AAPCS64 on Linux ARM64); parameter/return types MUST
   be FFI-safe: primitives with matching C sizes, `@repr(c)` structs/enums,
-  raw pointers, function pointers, and documented opaque handles. Generic
+  raw pointers, function pointers, fixed-size arrays of FFI-safe elements
+  (aggregate `struct { T v[N]; }` convention), and documented opaque handles.
+  Generic
   extern functions, non-`@repr(c)` aggregates, Lang `str`/views/linear
   resource handles, and enums without a fixed representation are rejected.
 - Calling an `extern` function MUST occur inside an `unchecked` block with a

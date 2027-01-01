@@ -31,36 +31,33 @@ temporaries, and the value is written back bottom-up through functional
 `array.set`/`struct.set` updates. This matches VM side-effect order and avoids
 re-evaluating index expressions during nested update write-back.
 
+Extern "C" fixed-size arrays
+
+Fixed-size arrays are valid `extern "C"` aggregate parameters and returns.
+The C ABI convention is a by-value `struct { T v[N]; }` wrapper: SysV AMD64
+and AAPCS64 aggregate classification applies to the wrapper (integer
+aggregates up to 16 bytes in registers, larger aggregates via stack/byval or
+hidden return pointer), and the LLVM backend emits matching coerced extern
+declarations/calls (`i64`/`i32`, `{ i64, i64 }`, `[2 x i64]`, etc.).
+Unsized array views (`T[]`, `view [T]`) are not FFI-safe and are rejected
+with `E0200`.
+
+Recursive aggregate types through `Box[T]`
+
+By-value recursive aggregate types are infinitely sized and rejected with
+`E0200` across VM and native backends (`struct Node { next: Node }`,
+mutual cycles, generic substitution cycles). Recursive aggregates through
+`Box[T]` are supported across sema/ownership/IR/VM/direct/ARM64/fast/LLVM
+because the box handle has a fixed pointer-sized representation; direct or
+mutual recursion without indirection remains an error.
+
 Diagnostics for unsupported cases (`E0200`):
 
-- `extern "C"` function parameters/returns of fixed-array type (fixed arrays
-  are not part of the C ABI);
-- unsized array types (`T[]`) anywhere in a signature/declaration;
+- unsized array types in extern signatures (`T[]`/`view [T]`) and owning
+  unsized array values;
 - arrays of `void`;
+- by-value recursive aggregates without `Box[T]`/pointer indirection;
 - `main` returning a non-integer/void type (array returns from `main` are
   rejected by existing `main` return checks).
-
-## Recursive aggregate types (#23) — blocker
-
-By-value recursive aggregate types are infinitely sized and cannot be assigned
-a finite layout. The frontend checker now detects by-value recursion across
-struct fields, enum payloads, nested arrays and generic substitution
-(`struct Node { next: Node }`, mutual `A`/`B`, `struct B { a: Wrap[B] }`) and
-reports `E0200` consistently before IR lowering, so `lang check`, VM and
-native builds all agree.
-
-Supporting legal recursive aggregates requires explicit indirection
-(`Box[T]` or a raw pointer in `unchecked`). That is not feasible in the
-current pipeline because:
-
-1. there is no pointer/`Box[T]` type constructor or ownership/borrow semantics
-   for indirection in the parser, AST, type checker or ownership checker;
-2. the layout engine currently treats structs/enums as fixed 8-byte-slot
-   blocks with pointer values representing aggregates (no boxed/inline
-   distinction);
-3. the IR has no pointer/allocate/load/store representation or ownership of
-   heap indirection in `LangIrType`, VM values or the native DWARF/runtime
-   models.
-
-Until pointer/box types land, recursive aggregate definitions are rejected
-with a clear `E0200` diagnostic naming the type and pointing at the blocker.
+- VM execution of `extern "C"` calls is not supported (clear `E0200`
+  diagnostic; native/LLVM backends execute them).

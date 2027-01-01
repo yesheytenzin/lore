@@ -715,18 +715,20 @@ lowers functions reachable from `main`.
   existing IR comparisons and `struct.get` ops shared by VM/direct/ARM64/
   fast/LLVM, with arity/type mismatches rejected as `E0201`/`E0200`/`E0100`.
 - Recursive aggregate types by value are rejected in the frontend with
-  `E0200` across VM/native (including mutual and generic-substitution cycles);
-  explicit indirection (`Box[T]`/raw pointer) is not implemented yet, so
-  recursive aggregates remain unsupported (#23 blocker: no pointer/box type or
-  indirection representation in the type/ownership/layout/IR pipeline).
+  `E0200` across VM/native (including mutual and generic-substitution cycles).
+  Explicit indirection through `Box[T]` is implemented end-to-end across
+  sema/ownership/IR/VM/direct/ARM64/fast/LLVM (see `docs/box-indirection.md`);
+  raw pointers and borrowed views are documented in `docs/pointers.md` and
+  `docs/views.md`.
 - Fixed-size array return types (#24) are supported across IR, VM, direct
   x86-64, ARM64, fast-dev and LLVM, along with array locals/parameters/copies,
   indexing, assignment and nested array/field lvalues (copy-on-write value
   semantics on native, value copies in the VM; index expressions are evaluated
   once in root-to-leaf order after the RHS, matching the VM). Arrays work
-  inside generic instances, structs and enums. Fixed-array extern-C parameters
-  and returns are rejected with `E0200`; unsized array types and `void` arrays
-  are rejected with `E0200`; zero-length arrays have IR length 0 for bounds
+  inside generic instances, structs and enums. Fixed-size arrays are valid
+  extern-C parameters and returns (LLVM emits C-ABI-coerced extern declarations
+  and calls); unsized array views in extern signatures and `void` arrays are
+  rejected with `E0200`; zero-length arrays have IR length 0 for bounds
   checks; empty structs have a placeholder field. See `docs/array-returns.md`.
 - Generated string concatenation allocates heap memory and does not free it.
 - Build-time `lang build --min-size` uses the IR pass `src/ir/min_size.c`,

@@ -1,0 +1,10 @@
+// test: fixed-size array extern C parameters/returns and Box recursive aggregates
+// expect-exit: 0
+extern "C" fn c_sum(a: i32[2]) -> i32;
+extern "C" fn c_make(a: i32, b: i32) -> i32[2];
+extern "C" fn c_sum4(a: i32[4]) -> i32;
+
+enum Opt { None, Some(Box[Node]) }
+struct Node { value: i32, next: Opt }
+
+fn main() -> i32 { return 0; }
