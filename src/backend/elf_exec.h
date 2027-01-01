@@ -90,7 +90,9 @@ enum {
     ELF_EXEC_SECTION_RODATA = 1,
     ELF_EXEC_SECTION_DATA = 2,
     ELF_EXEC_SECTION_BSS = 3,
-    ELF_EXEC_SECTION_ABS = 4
+    ELF_EXEC_SECTION_ABS = 4,
+    ELF_EXEC_SECTION_TLS_DATA = 5,
+    ELF_EXEC_SECTION_TLS_BSS = 6
 };
 
 /* Symbol bindings (ELF STB_* values). */
@@ -105,7 +107,8 @@ enum {
     ELF_EXEC_TYPE_NOTYPE = 0,
     ELF_EXEC_TYPE_OBJECT = 1,
     ELF_EXEC_TYPE_FUNC = 2,
-    ELF_EXEC_TYPE_SECTION = 3
+    ELF_EXEC_TYPE_SECTION = 3,
+    ELF_EXEC_TYPE_TLS = 6
 };
 
 /* Optional debug-line row.  `offset` is a byte offset into the user text
@@ -150,6 +153,14 @@ typedef struct {
     size_t data_size;
     size_t bss_size;
     size_t bss_align; /* 0 means 16; must be a power of two */
+    /* Optional TLS image: .tdata template bytes, trailing .tbss NOBITS
+     * size and combined alignment.  When tls_size or tls_tbss_size is
+     * nonzero the image emits PT_TLS, `.tdata`/`.tbss` sections and
+     * writable-segment storage for the template. */
+    const uint8_t *tls_data;
+    size_t tls_size;
+    size_t tls_tbss_size;
+    size_t tls_align; /* 0 means 1; must be a power of two */
     uint64_t base_vaddr; /* 0 means ELF_EXEC_DEFAULT_BASE; page aligned */
     int entry_mode; /* ELF_EXEC_ENTRY_* */
     size_t entry_offset; /* EXPLICIT: offset into user text */

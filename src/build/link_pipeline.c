@@ -95,6 +95,8 @@
 #define LP_R_X86_64_PC32 2u
 #define LP_R_X86_64_PLT32 4u
 #define LP_R_X86_64_GOTPCREL 9u
+#define LP_R_X86_64_TPOFF64 18u
+#define LP_R_X86_64_TPOFF32 23u
 #define LP_R_X86_64_32 10u
 #define LP_R_X86_64_32S 11u
 #define LP_R_X86_64_PC64 24u
@@ -131,6 +133,8 @@
 #define LP_R_AARCH64_LDST32_ABS_LO12_NC 285u
 #define LP_R_AARCH64_LDST64_ABS_LO12_NC 286u
 #define LP_R_AARCH64_LDST128_ABS_LO12_NC 299u
+#define LP_R_AARCH64_TLSLE_ADD_TPREL_HI12 549u
+#define LP_R_AARCH64_TLSLE_ADD_TPREL_LO12_NC 551u
 #define LP_R_AARCH64_MOVW_PREL_G0 287u
 #define LP_R_AARCH64_MOVW_PREL_G0_NC 288u
 #define LP_R_AARCH64_MOVW_PREL_G1 289u
@@ -157,7 +161,9 @@ enum {
     LP_GRP_TEXT = 0,
     LP_GRP_RODATA = 1,
     LP_GRP_DATA = 2,
-    LP_GRP_BSS = 3
+    LP_GRP_BSS = 3,
+    LP_GRP_TDATA = 4,
+    LP_GRP_TBSS = 5
 };
 
 /* ---------------------------------------------------------------------- */
@@ -601,6 +607,12 @@ static int lp_section_group(const char *name, uint32_t type) {
         lp_name_matches(name, ".bss")) {
         return LP_GRP_BSS;
     }
+    if (type == LP_SHT_PROGBITS && lp_name_matches(name, ".tdata")) {
+        return LP_GRP_TDATA;
+    }
+    if (type == LP_SHT_NOBITS && lp_name_matches(name, ".tbss")) {
+        return LP_GRP_TBSS;
+    }
     if (type == LP_SHT_PROGBITS) {
         if (lp_name_matches(name, ".text")) {
             return LP_GRP_TEXT;
@@ -619,6 +631,7 @@ static uint64_t lp_reloc_width_x86(uint32_t type) {
     switch (type) {
     case LP_R_X86_64_64:
     case LP_R_X86_64_PC64:
+    case LP_R_X86_64_TPOFF64:
         return 8u;
     case LP_R_X86_64_PC32:
     case LP_R_X86_64_PLT32:
@@ -627,6 +640,7 @@ static uint64_t lp_reloc_width_x86(uint32_t type) {
     case LP_R_X86_64_32S:
     case LP_R_X86_64_GOTPCRELX:
     case LP_R_X86_64_REX_GOTPCRELX:
+    case LP_R_X86_64_TPOFF32:
         return 4u;
     default:
         return 0u;
@@ -682,6 +696,8 @@ static uint64_t lp_reloc_width_arm64(uint32_t type) {
     case LP_R_AARCH64_ADR_GOT_PAGE:
     case LP_R_AARCH64_LD64_GOT_LO12_NC:
     case LP_R_AARCH64_LD64_GOTPAGE_LO15:
+    case LP_R_AARCH64_TLSLE_ADD_TPREL_HI12:
+    case LP_R_AARCH64_TLSLE_ADD_TPREL_LO12_NC:
         return 4u;
     default:
         return 0u;
@@ -1151,7 +1167,8 @@ static int lp_preflight_relocations(const LpObject *obj,
         if (target_group < 0) {
             continue;
         }
-        if (target_group == LP_GRP_BSS) {
+        if (target_group == LP_GRP_BSS &&
+            opts->output_kind != LANG_LINK_OUTPUT_RELOCATABLE) {
             lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_RELOC,
                          obj->index, obj->name,
                          "relocation section '%s' targets .bss; .bss has no "
@@ -4271,6 +4288,15 @@ static int lp_script_load(const char *path, const LangLinkOptions *opts,
  * loader to consume at runtime. */
 static int lp_check_symbol_versioning(const LpObject *obj, size_t index,
                                       const LangLinkOptions *opts) {
+    if (opts->output_kind != LANG_LINK_OUTPUT_SHARED &&
+        opts->output_kind != LANG_LINK_OUTPUT_DYNAMIC &&
+        opts->output_kind != LANG_LINK_OUTPUT_DYNAMIC_PIE) {
+        /* Relocatable/static links preserve versioned relocatable inputs:
+         * named version bindings resolve by their literal symbol name. */
+        (void)obj;
+        (void)index;
+        return LANG_LINK_OK;
+    }
     for (uint32_t i = 1u; i < obj->shnum; i++) {
         LpShdr sh;
         if (lp_shdr_at(obj, i, &sh) != LANG_LINK_OK) {

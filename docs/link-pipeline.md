@@ -119,8 +119,10 @@ With `on_diagnostic` set, the callback receives each record and may call
 Preflight mirrors the linker's structural checks so malformed inputs are tied
 to a specific object: truncated headers, bad magic/class/endianness, non-ET_REL
 or unsupported-machine inputs, bad section/symbol/relocation bounds, unsupported
-symbol bindings or alignments, `SHT_REL` relocations, and relocations that
-target `.bss`.  Linker failures are enriched where possible:
+symbol bindings or alignments, `SHT_REL` relocations, and (for
+executable/shared/dynamic output) relocations that target `.bss`; relocatable
+output accepts and preserves `.bss` relocations.  Linker failures are enriched
+where possible:
 
 - undefined strong symbols (with a referencing object) and missing/invalid
   entry points;
@@ -170,9 +172,12 @@ The pipeline preserves the behavior of the built-in linker:
   the same archive detection/on-demand expansion for direct in-memory
   callers and rejects thin archives with an `ElfLinkErrorInfo` detail (use
   the file pipeline for thin archives).
-- **Sections**: `.text`, `.rodata`, `.data`, `.bss` plus `.text.*`,
-  `.rodata.*`, `.data.*`, `.bss.*` subsections are merged in input order with
-  alignment.  Non-allocated or unknown sections are ignored.
+- **Sections**: `.text`, `.rodata`, `.data`, `.bss`, `.tdata` (SHF_TLS) and
+  `.tbss` (SHF_TLS, NOBITS) plus `.text.*`, `.rodata.*`, `.data.*`, `.bss.*`
+  subsections are merged in input order with alignment.  TLS `.tdata` is laid
+  out first, followed by `.tbss` aligned to the combined TLS alignment.
+  Non-allocated or unknown sections are ignored (version metadata sections are
+  preserved for relocatable output).
 - **Linker script subset** (`-T script.ld` / `--script=script.ld`,
   `LangLinkOptions.linker_script_path`): supports `ENTRY(sym)` (used when no
   explicit entry mode was configured), `OUTPUT_FORMAT`/`OUTPUT_ARCH`/
@@ -211,20 +216,31 @@ The pipeline preserves the behavior of the built-in linker:
   the global version index 1, so named/non-default version binding and
   per-symbol version selection are not implemented.  Shared-object `.so`
   inputs are passed through as `DT_NEEDED` dependencies with their existing
-  version metadata intact.  Relocatable inputs containing `.gnu.version*`
-  sections or `name@VERSION` symbol names are still rejected with structured
-  `LANG_LINK_ERR_UNSUPPORTED` diagnostics instead of being silently
-  mislinked.
+  version metadata intact.  Versioned ET_REL inputs are accepted for
+  relocatable and static links: `.gnu.version` entries are parsed per input
+  symbol and re-emitted for output symbols, `.gnu.version_d`/`.gnu.version_r`
+  (with their associated version string tables) are preserved in relocatable
+  output, and named `name@VERSION` bindings resolve by literal symbol name.
+  Dynamic/shared links still reject relocatable inputs carrying version
+  metadata or `name@VERSION` symbols with structured
+  `LANG_LINK_ERR_UNSUPPORTED` diagnostics instead of silently mislinking them.
 - **GNU hash**: dynamic/shared output emits a valid `.gnu.hash` section
   (`SHT_GNU_HASH`, 64-bit bloom filter, one bucket preserving the existing
   `.dynsym` order, chain end-of-bucket LSB markers) and `DT_GNU_HASH` in
   addition to the SysV `.hash`/`DT_HASH` tables.
-- **TLS**: thread-local relocations (x86-64 `DTPMOD/DTPOFF/TPOFF/TLSGD/
-  TLSLD/GOTTPOFF/TLSDESC`, AArch64 `TLSDESC`/`TLSGD`/`TLSLD`/`DTPMOD`/
-  `DTPREL`/`TPREL` ranges, including local-exec `TPOFF`/`TLSLE` forms) are
-  not executed by the linker: no `PT_TLS`/`.tdata`/`.tbss` segment is laid
-  out.  They produce a structured `LANG_LINK_ERR_UNSUPPORTED` diagnostic
-  naming the TLS relocation type, section, offset and symbol.
+- **TLS**: `.tdata`/`.tbss` inputs are merged into a unified TLS image with
+  deterministic alignment; executables emit `.tdata`/`.tbss` sections and a
+  `PT_TLS` program header (`.tdata` bytes in the writable segment, `.tbss`
+  NOBITS, `p_memsz` aligned to the TLS alignment).  Local-exec relocations
+  x86-64 `R_X86_64_TPOFF64`/`TPOFF32` (offset relative to the thread pointer:
+  TLS offset minus aligned TLS memsz) and AArch64
+  `R_AARCH64_TLSLE_ADD_TPREL_HI12`/`LO12_NC` (TLS-block-relative TPREL) are
+  applied and preserved in relocatable output (`.tdata`/`.tbss` sections and
+  `.rela.tdata`/`.rela.tbss`).  Other thread-local relocation families
+  (`DTPMOD/DTPOFF/TLSGD/TLSLD/GOTTPOFF/TLSDESC/TLSDESC`, AArch64
+  `TLSGD/TLSLD/DTPMOD/DTPREL/TPREL` beyond the local-exec forms above) still
+  produce a structured `LANG_LINK_ERR_UNSUPPORTED` diagnostic naming the TLS
+  relocation type, section, offset and symbol.
 - **Interposition** (`--interpose` / `LANG_LINK_FLAG_INTERPOSE`): shared
   output routes calls to defined default-visibility functions through PLT
   stubs backed by `JUMP_SLOT` relocations (instead of direct/`RELATIVE`
@@ -239,9 +255,12 @@ The pipeline preserves the behavior of the built-in linker:
   symbols are omitted from the output symbol table.  GC operates at input
   section granularity, so functions must live in separate `.text.*` sections
   to be collected individually.  `.bss` sections are always retained so
-  common/local-common allocation stays stable.  Relocatable output GC roots
-  every defined global symbol and collects unreferenced local-only sections
-  (`.bss` stays retained).
+  common/local-common allocation stays stable, and relocations targeting
+  `.bss`/`.tbss` are preserved for relocatable output (executable output still
+  rejects them because those sections have no file-backed bytes to patch).
+  Relocatable output GC roots every defined global symbol and collects
+  unreferenced local-only sections (`.bss` stays retained, with `.rela.bss`
+  emitted).
 - **Section ICF** (`--icf` / `LANG_LINK_FLAG_ICF`, combined by `--min-size`):
   for executable output, live allocated `.text*` sections (functions) and
   `.rodata*` sections (constants) are compared by `size_pass_run()` over an
@@ -545,7 +564,10 @@ with the project's strict warnings-as-errors flags plus
   determinism, forced PLT stub growth, and actual execution/output/exit code;
 - GOTPCREL, GOTPCRELX, and REX_GOTPCRELX resolution into read-only GOT slots;
 - merged relocatable output, deterministic rebuilds, relocation preservation,
-  and round-trip executable execution;
+  `.bss` relocation GC/relocatable handling, versioned ET_REL metadata and
+  relocations, TLS `.tdata`/`.tbss`/`PT_TLS` and local-exec relocations for
+  x86-64 and AArch64 (in `test_linker_gaps.py`), and round-trip executable
+  execution;
 - file API output modes and atomic replacement/preservation on failures;
 - structured diagnostics for undefined symbols, duplicates, missing entry
   points, malformed ELF headers, wrong type/machine, `.bss` relocation
@@ -717,14 +739,15 @@ live sections onto one representative and is deterministic.
 - **Fixed relocation set**: only the relocation types listed above are
   resolved for executables; any other type fails with a precise diagnostic.
   Relocatable output passes unknown relocation types through unchanged.
-- **No `.bss` relocations**: relocations targeting `.bss` are rejected (the
-  section has no file-backed bytes to patch).  Direct per-symbol `.bss.*`
+- **`.bss` relocations**: relocatable output preserves relocations targeting
+  `.bss` (`.rela.bss`); executable/shared/dynamic output rejects them because
+  the section has no file-backed bytes to patch.  Direct per-symbol `.bss.*`
   sections are still merged into the single output `.bss` section/group.
-- **TLS not implemented**: `.tdata`/`.tbss`/`PT_TLS` emission and x86-64
-  local-exec (`R_X86_64_TPOFF64`/`TPOFF32`) or AArch64 local-exec
-  (`R_AARCH64_TLSLE_ADD_TPREL_HI12`/`LO12_NC`) relocations are not yet
-  supported; TLS relocation types produce the structured unsupported
-  diagnostic above.
+- **TLS scope**: local-exec TLS (x86-64 `TPOFF64`/`TPOFF32`, AArch64
+  `TLSLE_ADD_TPREL_HI12`/`LO12_NC`), `.tdata`/`.tbss` merge and `PT_TLS`
+  emission are supported; general-dynamic/initial-exec/local-dynamic TLS
+  models and dynamic TLS relocations are not implemented and produce the
+  structured unsupported diagnostic above.
 - **PLT policy**: for executable output PLT stubs are only generated with
   `LANG_LINK_FLAG_FORCE_PLT`; for shared output undefined `PLT32` calls
   always use PLT stubs with `JUMP_SLOT` entries and `FORCE_PLT` also routes
@@ -735,12 +758,13 @@ live sections onto one representative and is deterministic.
   `RELATIVE`/`GLOB_DAT`/`JUMP_SLOT` relocations and non-interposable
   (`-Bsymbolic`-style) bindings for defined symbols unless `--interpose`
   routes them through `JUMP_SLOT` stubs.  Version metadata is emitted in
-  default/weak form (see "Symbol versioning"); named version bindings and
-  versioned relocatable inputs are not supported.
+  default/weak form (see "Symbol versioning"); dynamic named version bindings
+  are not supported, while versioned ET_REL inputs preserve metadata and
+  literal `name@VERSION` bindings in relocatable/static links.
 - **Output layout**: default base `0x400000` (configurable page-aligned or
   via linker script `. = ADDR` / `.text ADDR`) and simple input-order section
   concatenation; no linker relaxation beyond
-  the built-in emitter, no named symbol-version bindings, no debug info
+  the built-in emitter, no dynamic named symbol-version bindings, no debug info
   beyond optional `.debug_line`, and no relocation/addend diagnostics beyond
   the reported
   section/offset/type and width overflow errors.

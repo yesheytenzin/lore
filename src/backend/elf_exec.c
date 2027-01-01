@@ -53,6 +53,8 @@
 #define SHT_GNU_VERDEF 0x6ffffffdu
 #define SHT_GNU_VERNEED 0x6ffffffeu
 #define SHT_GNU_VERSYM 0x6fffffffu
+#define PT_TLS 7u
+#define SHF_TLS 0x400u
 
 /* Dynamic section tags used by shared-object output. */
 #define DT_NULL 0u
@@ -105,6 +107,7 @@
 #define STT_OBJECT 1u
 #define STT_FUNC 2u
 #define STT_SECTION 3u
+#define STT_TLS 6u
 
 /* x86-64 relocation types understood by the static linker. */
 #define R_X86_64_NONE 0u
@@ -112,6 +115,8 @@
 #define R_X86_64_PC32 2u
 #define R_X86_64_PLT32 4u
 #define R_X86_64_GOTPCREL 9u
+#define R_X86_64_TPOFF64 18u
+#define R_X86_64_TPOFF32 23u
 #define R_X86_64_32 10u
 #define R_X86_64_GLOB_DAT 6u
 #define R_X86_64_JUMP_SLOT 7u
@@ -153,6 +158,8 @@
 #define R_AARCH64_LDST32_ABS_LO12_NC 285u
 #define R_AARCH64_LDST64_ABS_LO12_NC 286u
 #define R_AARCH64_LDST128_ABS_LO12_NC 299u
+#define R_AARCH64_TLSLE_ADD_TPREL_HI12 549u
+#define R_AARCH64_TLSLE_ADD_TPREL_LO12_NC 551u
 #define R_AARCH64_MOVW_PREL_G0 287u
 #define R_AARCH64_MOVW_PREL_G0_NC 288u
 #define R_AARCH64_MOVW_PREL_G1 289u
@@ -180,7 +187,9 @@ enum {
     GRP_RODATA = 1,
     GRP_DATA = 2,
     GRP_BSS = 3,
-    GRP_COUNT = 4
+    GRP_TDATA = 4,
+    GRP_TBSS = 5,
+    GRP_COUNT = 6
 };
 
 typedef struct {
@@ -216,6 +225,14 @@ typedef struct {
     uint64_t dynamic_off;
     uint64_t dynamic_vaddr;
     uint64_t dynamic_size;
+    uint64_t tls_off;
+    uint64_t tls_vaddr;
+    uint64_t tls_size;
+    uint64_t tls_memsz;
+    uint64_t tls_align;
+    uint64_t tls_tbss_off;
+    uint32_t tls_tdata_idx;
+    uint32_t tls_tbss_idx;
 } ExecLayout;
 
 /* --------------------------------------------------------------------- */
@@ -463,7 +480,9 @@ static int compute_layout(uint64_t base, int pie, size_t startup_len,
                           size_t text_size, size_t rodata_size,
                           size_t data_size, size_t bss_size, size_t bss_align,
                           size_t rela_size, uint64_t script_text_vaddr,
-                          uint64_t script_text_align, ExecLayout *lay)
+                          uint64_t script_text_align, size_t tls_size,
+                          size_t tls_tbss_size, size_t tls_align_in,
+                          ExecLayout *lay)
 {
     memset(lay, 0, sizeof *lay);
     if (pie) {
@@ -486,6 +505,37 @@ static int compute_layout(uint64_t base, int pie, size_t startup_len,
     if (!is_power_of_two(bss_align_eff)) {
         return ELF_EXEC_ERR_INVALID;
     }
+    uint64_t tls_align_eff = tls_align_in == 0u ? 1u : (uint64_t)tls_align_in;
+    if (!is_power_of_two(tls_align_eff) || tls_align_eff > (1u << 24)) {
+        return ELF_EXEC_ERR_INVALID;
+    }
+    int has_tls = (tls_size > 0u || tls_tbss_size > 0u);
+    uint64_t tls_off_mem = 0u;
+    uint64_t tls_memsz = 0u;
+    if (has_tls) {
+        int rc0 = align_up_u64((uint64_t)tls_size, tls_align_eff,
+                               &tls_off_mem);
+        if (rc0 != ELF_EXEC_OK) {
+            return rc0;
+        }
+        if (tls_tbss_size > 0u) {
+            if ((uint64_t)tls_tbss_size > UINT64_MAX - tls_off_mem) {
+                return ELF_EXEC_ERR_TOO_LARGE;
+            }
+            int rrc = align_up_u64(tls_off_mem + (uint64_t)tls_tbss_size,
+                                   tls_align_eff, &tls_memsz);
+            if (rrc != ELF_EXEC_OK) {
+                return rrc;
+            }
+        } else {
+            tls_memsz = (uint64_t)tls_size;
+            tls_off_mem = tls_memsz;
+        }
+    }
+    lay->tls_size = (uint64_t)tls_size;
+    lay->tls_memsz = tls_memsz;
+    lay->tls_align = tls_align_eff;
+    lay->tls_tbss_off = tls_off_mem;
     lay->base = base;
     lay->pie = pie;
     lay->startup_len = (uint64_t)startup_len;
@@ -495,10 +545,14 @@ static int compute_layout(uint64_t base, int pie, size_t startup_len,
         /* ET_DYN always maps a writable segment for the dynamic table and
          * a PT_DYNAMIC program header alongside the PT_LOADs. */
         lay->writable = 1;
-        lay->phnum = 3u;
+        lay->phnum = 3u + (has_tls ? 1u : 0u);
     } else {
-        lay->writable = (data_size > 0u || bss_size > 0u) ? 1 : 0;
+        lay->writable =
+            (data_size > 0u || bss_size > 0u || has_tls) ? 1 : 0;
         lay->phnum = lay->writable ? 2u : 1u;
+        if (has_tls && lay->writable) {
+            lay->phnum++;
+        }
     }
     lay->header_size = (uint64_t)ELF_HDR_SIZE +
                        (uint64_t)lay->phnum * (uint64_t)ELF_PHDR_SIZE;
@@ -621,16 +675,45 @@ static int compute_layout(uint64_t base, int pie, size_t startup_len,
             if (rc != ELF_EXEC_OK) {
                 return rc;
             }
-            uint64_t bss_start = 0;
-            rc = add_u64(base, dynamic_end, &bss_start);
-            if (rc != ELF_EXEC_OK) {
-                return rc;
+            uint64_t after_file = dynamic_end;
+            if (has_tls) {
+                rc = align_up_u64(dynamic_end, tls_align_eff,
+                                  &lay->tls_off);
+                if (rc != ELF_EXEC_OK) {
+                    return rc;
+                }
+                rc = add_u64(base, lay->tls_off, &lay->tls_vaddr);
+                if (rc != ELF_EXEC_OK) {
+                    return rc;
+                }
+                if (lay->tls_size > UINT64_MAX - lay->tls_off) {
+                    return ELF_EXEC_ERR_TOO_LARGE;
+                }
+                after_file = lay->tls_off + lay->tls_size;
+                uint64_t bss_start_mem = 0;
+                rc = add_u64(lay->tls_vaddr, lay->tls_memsz,
+                             &bss_start_mem);
+                if (rc != ELF_EXEC_OK) {
+                    return rc;
+                }
+                rc = align_up_u64(bss_start_mem, bss_align_eff,
+                                  &lay->bss_vaddr);
+                if (rc != ELF_EXEC_OK) {
+                    return rc;
+                }
+            } else {
+                uint64_t bss_start = 0;
+                rc = add_u64(base, dynamic_end, &bss_start);
+                if (rc != ELF_EXEC_OK) {
+                    return rc;
+                }
+                rc = align_up_u64(bss_start, bss_align_eff,
+                                  &lay->bss_vaddr);
+                if (rc != ELF_EXEC_OK) {
+                    return rc;
+                }
             }
-            rc = align_up_u64(bss_start, bss_align_eff, &lay->bss_vaddr);
-            if (rc != ELF_EXEC_OK) {
-                return rc;
-            }
-            lay->rw_filesz = dynamic_end - lay->data_off;
+            lay->rw_filesz = after_file - lay->data_off;
             uint64_t rw_memsz = 0;
             rc = add_u64(lay->bss_vaddr - lay->data_vaddr,
                          (uint64_t)bss_size, &rw_memsz);
@@ -638,20 +721,40 @@ static int compute_layout(uint64_t base, int pie, size_t startup_len,
                 return rc;
             }
             lay->rw_memsz = rw_memsz;
-            lay->load_file_end = data_file_end;
-            /* load_file_end must cover the dynamic table too. */
-            rc = add_u64(lay->dynamic_off, lay->dynamic_size,
-                         &lay->load_file_end);
-            if (rc != ELF_EXEC_OK) {
-                return rc;
-            }
+            lay->load_file_end = after_file;
         } else {
             uint64_t data_end = 0;
             rc = add_u64(lay->data_vaddr, (uint64_t)data_size, &data_end);
             if (rc != ELF_EXEC_OK) {
                 return rc;
             }
-            rc = align_up_u64(data_end, bss_align_eff, &lay->bss_vaddr);
+            uint64_t after_file = 0;
+            rc = add_u64(lay->data_off, (uint64_t)data_size, &after_file);
+            if (rc != ELF_EXEC_OK) {
+                return rc;
+            }
+            uint64_t bss_start = data_end;
+            if (has_tls) {
+                rc = align_up_u64(after_file, tls_align_eff,
+                                  &lay->tls_off);
+                if (rc != ELF_EXEC_OK) {
+                    return rc;
+                }
+                rc = add_u64(base, lay->tls_off, &lay->tls_vaddr);
+                if (rc != ELF_EXEC_OK) {
+                    return rc;
+                }
+                if (lay->tls_size > UINT64_MAX - lay->tls_off) {
+                    return ELF_EXEC_ERR_TOO_LARGE;
+                }
+                after_file = lay->tls_off + lay->tls_size;
+                rc = add_u64(lay->tls_vaddr, lay->tls_memsz,
+                             &bss_start);
+                if (rc != ELF_EXEC_OK) {
+                    return rc;
+                }
+            }
+            rc = align_up_u64(bss_start, bss_align_eff, &lay->bss_vaddr);
             if (rc != ELF_EXEC_OK) {
                 return rc;
             }
@@ -661,13 +764,9 @@ static int compute_layout(uint64_t base, int pie, size_t startup_len,
             if (rc != ELF_EXEC_OK) {
                 return rc;
             }
-            lay->rw_filesz = (uint64_t)data_size;
+            lay->rw_filesz = after_file - lay->data_off;
             lay->rw_memsz = rw_memsz;
-            rc = add_u64(lay->data_off, (uint64_t)data_size,
-                         &lay->load_file_end);
-            if (rc != ELF_EXEC_OK) {
-                return rc;
-            }
+            lay->load_file_end = after_file;
         }
     } else {
         lay->data_off = lay->rx_end;
@@ -707,6 +806,8 @@ typedef struct {
     uint16_t shndx;
     uint64_t value;
     uint64_t size;
+    uint16_t version;
+    uint8_t has_version;
 } OutSym;
 
 typedef struct {
@@ -1374,6 +1475,7 @@ static int validate_image(const ElfExecImage *image)
     if ((image->text_size > 0u && image->text == NULL) ||
         (image->rodata_size > 0u && image->rodata == NULL) ||
         (image->data_size > 0u && image->data == NULL) ||
+        (image->tls_size > 0u && image->tls_data == NULL) ||
         (image->symbol_count > 0u && image->symbols == NULL) ||
         (image->line_count > 0u && image->lines == NULL)) {
         return ELF_EXEC_ERR_INVALID;
@@ -1381,6 +1483,9 @@ static int validate_image(const ElfExecImage *image)
     unsigned known = ELF_EXEC_OPT_SECTION_TABLE |
                      ELF_EXEC_OPT_SYMBOL_TABLE | ELF_EXEC_OPT_DEBUG_LINE;
     if ((image->options & ~known) != 0u) {
+        return ELF_EXEC_ERR_INVALID;
+    }
+    if (image->tls_align != 0u && !is_power_of_two((uint64_t)image->tls_align)) {
         return ELF_EXEC_ERR_INVALID;
     }
     if (image->pie) {
@@ -1415,13 +1520,14 @@ static int validate_image(const ElfExecImage *image)
     for (size_t i = 0; i < image->symbol_count; i++) {
         const ElfExecSymbol *s = &image->symbols[i];
         if (s->section < ELF_EXEC_SECTION_TEXT ||
-            s->section > ELF_EXEC_SECTION_ABS) {
+            s->section > ELF_EXEC_SECTION_TLS_BSS) {
             return ELF_EXEC_ERR_INVALID;
         }
         if (s->bind < ELF_EXEC_SYM_LOCAL || s->bind > ELF_EXEC_SYM_WEAK) {
             return ELF_EXEC_ERR_INVALID;
         }
-        if (s->type > ELF_EXEC_TYPE_SECTION) {
+        if (s->type > ELF_EXEC_TYPE_SECTION &&
+            s->type != ELF_EXEC_TYPE_TLS) {
             return ELF_EXEC_ERR_INVALID;
         }
         if (s->section == ELF_EXEC_SECTION_TEXT) {
@@ -1438,6 +1544,27 @@ static int validate_image(const ElfExecImage *image)
             }
         } else if (s->section == ELF_EXEC_SECTION_BSS) {
             if (s->value > (uint64_t)image->bss_size) {
+                return ELF_EXEC_ERR_RANGE;
+            }
+        } else if (s->section == ELF_EXEC_SECTION_TLS_DATA) {
+            if (s->value > (uint64_t)image->tls_size) {
+                return ELF_EXEC_ERR_RANGE;
+            }
+        } else if (s->section == ELF_EXEC_SECTION_TLS_BSS) {
+            uint64_t al = image->tls_align == 0u ? 1u
+                                                  : (uint64_t)image->tls_align;
+            uint64_t base = (uint64_t)image->tls_size;
+            if (image->tls_tbss_size > 0u) {
+                uint64_t rem = base % al;
+                if (rem != 0u) {
+                    if (base > UINT64_MAX - (al - rem)) {
+                        return ELF_EXEC_ERR_RANGE;
+                    }
+                    base += al - rem;
+                }
+                base += (uint64_t)image->tls_tbss_size;
+            }
+            if (s->value > base) {
                 return ELF_EXEC_ERR_RANGE;
             }
         }
@@ -1498,6 +1625,14 @@ static int build_exec_symtab(const ElfExecImage *image, const ExecLayout *lay,
             case ELF_EXEC_SECTION_BSS:
                 o.shndx = 4u;
                 o.value = lay->bss_vaddr + s->value;
+                break;
+            case ELF_EXEC_SECTION_TLS_DATA:
+                o.shndx = (uint16_t)lay->tls_tdata_idx;
+                o.value = lay->tls_vaddr + s->value;
+                break;
+            case ELF_EXEC_SECTION_TLS_BSS:
+                o.shndx = (uint16_t)lay->tls_tbss_idx;
+                o.value = lay->tls_vaddr + s->value;
                 break;
             default:
                 o.shndx = SHN_ABS;
@@ -1572,9 +1707,19 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
                         image->text_size, image->rodata_size,
                         image->data_size, image->bss_size, image->bss_align,
                         rela_size, image->script_text_vaddr,
-                        image->script_text_align, &lay);
+                        image->script_text_align, image->tls_size,
+                        image->tls_tbss_size, image->tls_align, &lay);
     if (rc != ELF_EXEC_OK) {
         return rc;
+    }
+    {
+        uint32_t tidx = 5u;
+        if (image->tls_size > 0u) {
+            lay.tls_tdata_idx = tidx++;
+        }
+        if (image->tls_tbss_size > 0u) {
+            lay.tls_tbss_idx = tidx++;
+        }
     }
     if (lay.load_file_end > (uint64_t)SIZE_MAX) {
         return ELF_EXEC_ERR_TOO_LARGE;
@@ -1686,6 +1831,13 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
         rodata_idx = n++;
         data_idx = n++;
         bss_idx = n++;
+        uint32_t tdata_idx = 0u, tbss_idx = 0u;
+        if (image->tls_size > 0u) {
+            tdata_idx = n++;
+        }
+        if (image->tls_tbss_size > 0u) {
+            tbss_idx = n++;
+        }
         if (image->pie) {
             rela_idx = n++;
             dynamic_idx = n++;
@@ -1715,6 +1867,10 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
                 nm = ".data";
             } else if (idx == bss_idx) {
                 nm = ".bss";
+            } else if (idx == tdata_idx) {
+                nm = ".tdata";
+            } else if (idx == tbss_idx) {
+                nm = ".tbss";
             } else if (idx == rela_idx) {
                 nm = ".rela.dyn";
             } else if (idx == dynamic_idx) {
@@ -1764,6 +1920,22 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
                          : 0u;
         sh[bss_idx].size = (uint64_t)image->bss_size;
         sh[bss_idx].addralign = lay.bss_align_eff;
+        if (tdata_idx != 0u) {
+            sh[tdata_idx].type = SHT_PROGBITS;
+            sh[tdata_idx].flags = SHF_ALLOC | SHF_WRITE | SHF_TLS;
+            sh[tdata_idx].addr = lay.tls_vaddr;
+            sh[tdata_idx].offset = lay.tls_off;
+            sh[tdata_idx].size = (uint64_t)image->tls_size;
+            sh[tdata_idx].addralign = lay.tls_align;
+        }
+        if (tbss_idx != 0u) {
+            sh[tbss_idx].type = SHT_NOBITS;
+            sh[tbss_idx].flags = SHF_ALLOC | SHF_WRITE | SHF_TLS;
+            sh[tbss_idx].addr = lay.tls_vaddr + lay.tls_tbss_off;
+            sh[tbss_idx].offset = lay.tls_off + lay.tls_tbss_off;
+            sh[tbss_idx].size = (uint64_t)image->tls_tbss_size;
+            sh[tbss_idx].addralign = lay.tls_align;
+        }
 
         if (image->pie) {
             sh[rela_idx].type = SHT_RELA;
@@ -1993,6 +2165,17 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
             rc = buf_u64(&out, 8u);
         }
     }
+    if (rc == ELF_EXEC_OK &&
+        (image->tls_size > 0u || image->tls_tbss_size > 0u)) {
+        rc = buf_u32(&out, PT_TLS);
+        if (rc == ELF_EXEC_OK) rc = buf_u32(&out, PF_R);
+        if (rc == ELF_EXEC_OK) rc = buf_u64(&out, lay.tls_off);
+        if (rc == ELF_EXEC_OK) rc = buf_u64(&out, lay.tls_vaddr);
+        if (rc == ELF_EXEC_OK) rc = buf_u64(&out, lay.tls_vaddr);
+        if (rc == ELF_EXEC_OK) rc = buf_u64(&out, lay.tls_size);
+        if (rc == ELF_EXEC_OK) rc = buf_u64(&out, lay.tls_memsz);
+        if (rc == ELF_EXEC_OK) rc = buf_u64(&out, lay.tls_align);
+    }
     if (rc == ELF_EXEC_OK) {
         rc = buf_pad_to(&out, lay.text_off);
     }
@@ -2066,6 +2249,12 @@ int elf_exec_emit(const ElfExecImage *image, uint8_t **out_buf,
             rc = buf_pad_to(&out, lay.dynamic_off);
             if (rc == ELF_EXEC_OK) {
                 rc = buf_put(&out, dynamic.data, dynamic.len);
+            }
+        }
+        if (rc == ELF_EXEC_OK && image->tls_size > 0u) {
+            rc = buf_pad_to(&out, lay.tls_off);
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_put(&out, image->tls_data, image->tls_size);
             }
         }
     }
@@ -2191,6 +2380,10 @@ const char *elf_reloc_type_name_for_machine(int machine, uint32_t type)
         return "R_AARCH64_LDST64_ABS_LO12_NC";
     case R_AARCH64_LDST128_ABS_LO12_NC:
         return "R_AARCH64_LDST128_ABS_LO12_NC";
+    case R_AARCH64_TLSLE_ADD_TPREL_HI12:
+        return "R_AARCH64_TLSLE_ADD_TPREL_HI12";
+    case R_AARCH64_TLSLE_ADD_TPREL_LO12_NC:
+        return "R_AARCH64_TLSLE_ADD_TPREL_LO12_NC";
     case R_AARCH64_TSTBR14:
         return "R_AARCH64_TSTBR14";
     case R_AARCH64_CONDBR19:
@@ -2259,6 +2452,10 @@ const char *elf_reloc_type_name(uint32_t type)
         return "R_X86_64_GOTPCRELX";
     case R_X86_64_REX_GOTPCRELX:
         return "R_X86_64_REX_GOTPCRELX";
+    case R_X86_64_TPOFF64:
+        return "R_X86_64_TPOFF64";
+    case R_X86_64_TPOFF32:
+        return "R_X86_64_TPOFF32";
     default:
         return "R_X86_64_UNKNOWN";
     }
@@ -2306,6 +2503,8 @@ typedef struct {
     uint64_t common_align;
     uint32_t section_index; /* input section index or UINT32_MAX */
     uint8_t alive;          /* GC liveness; 1 when GC is disabled */
+    uint16_t version;       /* ELF symbol version index (versym) */
+    uint8_t has_version;
 } LinkSym;
 
 typedef struct {
@@ -2341,6 +2540,8 @@ typedef struct {
     size_t def_obj;        /* object index of group definition */
     uint32_t def_section;  /* input section index of group definition */
     uint8_t alive;         /* GC liveness */
+    uint16_t version;
+    uint8_t has_version;
 } GlobalSym;
 
 typedef struct {
@@ -2374,6 +2575,10 @@ typedef struct {
     GlobalVec globals;
     RelocVec relocs[GRP_COUNT];
     int arch; /* 0 = unset, otherwise EM_X86_64 or EM_AARCH64 */
+    uint64_t tls_memsz;
+    uint64_t tls_align;
+    uint64_t tls_tbss_off;
+    uint64_t tls_tbss_size;
 } LinkCtx;
 
 static void ctx_free(LinkCtx *ctx)
@@ -2679,6 +2884,12 @@ static int parse_object(LinkCtx *ctx, const ElfLinkObject *in, LinkObj *obj)
         if ((sh.type == SHT_NOBITS || sh.type == SHT_PROGBITS) &&
             section_name_matches(name, ".bss")) {
             group = GRP_BSS;
+        } else if (sh.type == SHT_PROGBITS &&
+                   section_name_matches(name, ".tdata")) {
+            group = GRP_TDATA;
+        } else if (sh.type == SHT_NOBITS &&
+                   section_name_matches(name, ".tbss")) {
+            group = GRP_TBSS;
         } else if (sh.type == SHT_PROGBITS) {
             if (section_name_matches(name, ".text")) {
                 group = GRP_TEXT;
@@ -2816,6 +3027,23 @@ static int parse_object(LinkCtx *ctx, const ElfLinkObject *in, LinkObj *obj)
         }
     }
 
+    for (uint32_t vi = 1u; vi < shnum; vi++) {
+        LinkSection *vs = &obj->sections[vi];
+        if (vs->sh_type != SHT_GNU_VERSYM) {
+            continue;
+        }
+        if (vs->size != (uint64_t)obj->sym_count * 2u ||
+            vs->file_off > (uint64_t)size ||
+            vs->size > (uint64_t)size - vs->file_off) {
+            return ELF_EXEC_ERR_BAD_ELF;
+        }
+        for (size_t si = 0; si < obj->sym_count; si++) {
+            const uint8_t *vp = data + (size_t)vs->file_off + si * 2u;
+            obj->syms[si].version = rd_u16(vp);
+            obj->syms[si].has_version = 1u;
+        }
+    }
+
     for (size_t i = 0; i < obj->sym_count; i++) {
         LinkSym *s = &obj->syms[i];
         if (s->bind == STB_LOCAL) {
@@ -2859,6 +3087,10 @@ static int parse_object(LinkCtx *ctx, const ElfLinkObject *in, LinkObj *obj)
         }
         s->global_index = (int)gi;
         GlobalSym *g = &ctx->globals.items[gi];
+        if (s->has_version && !g->has_version) {
+            g->version = s->version;
+            g->has_version = 1u;
+        }
         if (s->is_common) {
             if (!g->defined || g->is_common) {
                 if (!is_power_of_two(s->common_align) ||
@@ -2895,6 +3127,80 @@ static int parse_object(LinkCtx *ctx, const ElfLinkObject *in, LinkObj *obj)
             }
         }
     }
+    return ELF_EXEC_OK;
+}
+
+static int finalize_tls_layout(LinkCtx *ctx)
+{
+    uint64_t tdata_size = ctx->group_size[GRP_TDATA];
+    uint64_t tbss_size = ctx->group_size[GRP_TBSS];
+    if (tdata_size == 0u && tbss_size == 0u) {
+        ctx->tls_memsz = 0u;
+        ctx->tls_align = 1u;
+        ctx->tls_tbss_off = 0u;
+        return ELF_EXEC_OK;
+    }
+    uint64_t align = ctx->group_align[GRP_TDATA];
+    if (ctx->group_align[GRP_TBSS] > align) {
+        align = ctx->group_align[GRP_TBSS];
+    }
+    if (align == 0u) {
+        align = 1u;
+    }
+    if (!is_power_of_two(align) || align > (1u << 24)) {
+        return ELF_EXEC_ERR_UNSUPPORTED;
+    }
+    uint64_t tbss_off = 0u;
+    int rc = align_up_u64(tdata_size, align, &tbss_off);
+    if (rc != ELF_EXEC_OK) {
+        return rc;
+    }
+    ctx->tls_align = align;
+    ctx->tls_tbss_off = tbss_off;
+    ctx->tls_tbss_size = tbss_size;
+    if (tbss_size == 0u) {
+        ctx->tls_memsz = tdata_size;
+        return ELF_EXEC_OK;
+    }
+    /* Shift every .tbss section, symbol and global into the unified TLS
+     * layout that starts with .tdata and is followed by .tbss. */
+    for (size_t oi = 0; oi < ctx->obj_count; oi++) {
+        LinkObj *obj = &ctx->objs[oi];
+        for (size_t si = 0; si < obj->section_count; si++) {
+            LinkSection *ls = &obj->sections[si];
+            if (ls->group != GRP_TBSS) {
+                continue;
+            }
+            if (ls->out_off > UINT64_MAX - tbss_off ||
+                ls->orig_off > UINT64_MAX - tbss_off) {
+                return ELF_EXEC_ERR_TOO_LARGE;
+            }
+            ls->out_off += tbss_off;
+            ls->orig_off += tbss_off;
+        }
+        for (size_t si = 0; si < obj->sym_count; si++) {
+            LinkSym *sym = &obj->syms[si];
+            if (sym->group == GRP_TBSS) {
+                sym->value += tbss_off;
+            }
+        }
+    }
+    for (size_t gi = 0; gi < ctx->globals.count; gi++) {
+        GlobalSym *g = &ctx->globals.items[gi];
+        if (g->defined && g->kind == 1 && g->group == GRP_TBSS) {
+            g->value += tbss_off;
+        }
+    }
+    if (tbss_size > UINT64_MAX - tbss_off) {
+        return ELF_EXEC_ERR_TOO_LARGE;
+    }
+    uint64_t rounded = 0u;
+    rc = align_up_u64(tbss_off + tbss_size, align, &rounded);
+    if (rc != ELF_EXEC_OK) {
+        return rc;
+    }
+    ctx->tls_memsz = rounded;
+    ctx->group_size[GRP_TBSS] = ctx->tls_memsz;
     return ELF_EXEC_OK;
 }
 
@@ -2947,7 +3253,10 @@ static uint64_t reloc_width(uint32_t type)
     case R_X86_64_32S:
     case R_X86_64_GOTPCRELX:
     case R_X86_64_REX_GOTPCRELX:
+    case R_X86_64_TPOFF32:
         return 4u;
+    case R_X86_64_TPOFF64:
+        return 8u;
     default:
         return 0u;
     }
@@ -3003,6 +3312,8 @@ static uint64_t arm64_reloc_width(uint32_t type)
     case R_AARCH64_ADR_GOT_PAGE:
     case R_AARCH64_LD64_GOT_LO12_NC:
     case R_AARCH64_LD64_GOTPAGE_LO15:
+    case R_AARCH64_TLSLE_ADD_TPREL_HI12:
+    case R_AARCH64_TLSLE_ADD_TPREL_LO12_NC:
         return 4u;
     default:
         return 0u;
@@ -3112,12 +3423,7 @@ static int parse_relocations(LinkCtx *ctx, const ElfLinkOptions *opts)
             if (target->group < 0) {
                 continue;
             }
-            if (target->group == GRP_BSS) {
-                record_link_error_site(
-                    ctx, opts, ELF_EXEC_ERR_RELOC, oi, target->name, 0u, 0u,
-                    NULL, 0, ".bss has no file backing");
-                return ELF_EXEC_ERR_RELOC;
-            }
+            (void)opts;
             if (!obj->has_symtab) {
                 return ELF_EXEC_ERR_BAD_ELF;
             }
@@ -4111,6 +4417,8 @@ static int calc_u32(uint64_t pos, int64_t add, uint32_t *out)
     return ELF_EXEC_OK;
 }
 
+static int calc_delta64(uint64_t pos, int64_t add, uint64_t neg, int64_t *out);
+
 static int apply_reloc(uint8_t *buf, uint64_t buf_size, uint64_t off,
                        uint32_t type, uint64_t S, int64_t A, uint64_t P,
                        int use_plt, uint64_t L, int use_got, uint64_t G)
@@ -4174,6 +4482,23 @@ static int apply_reloc(uint8_t *buf, uint64_t buf_size, uint64_t off,
             wr_u32(p, v);
         }
         return rc;
+    }
+    case R_X86_64_TPOFF64: {
+        uint64_t val = S + (uint64_t)A;
+        wr_u64(p, val);
+        return ELF_EXEC_OK;
+    }
+    case R_X86_64_TPOFF32: {
+        int64_t val = 0;
+        int rc = calc_delta64(S, A, 0u, &val);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        if (val < INT32_MIN || val > INT32_MAX) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        wr_u32(p, (uint32_t)(int32_t)val);
+        return ELF_EXEC_OK;
     }
     default:
         return ELF_EXEC_ERR_UNSUPPORTED;
@@ -4574,6 +4899,29 @@ static int apply_reloc_arm64(uint8_t *buf, uint64_t buf_size, uint64_t off,
         wr_u32(p, (uint32_t)v);
         return ELF_EXEC_OK;
     }
+    case R_AARCH64_TLSLE_ADD_TPREL_HI12: {
+        int64_t val = 0;
+        int rc = calc_delta64(S, A, 0u, &val);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        if (val < 0 || val > 0xffffff) {
+            return ELF_EXEC_ERR_RELOC;
+        }
+        uint32_t imm = ((uint32_t)val >> 12) & 0xfffu;
+        uint32_t word = rd_u32(p);
+        wr_u32(p, (word & ~0x003ffc00u) | (imm << 10));
+        return ELF_EXEC_OK;
+    }
+    case R_AARCH64_TLSLE_ADD_TPREL_LO12_NC: {
+        int64_t val = 0;
+        int rc = calc_delta64(S, A, 0u, &val);
+        if (rc != ELF_EXEC_OK) {
+            return rc;
+        }
+        uint64_t v = (uint64_t)val;
+        return arm64_patch_lo12(p, v, 0u);
+    }
     default:
         return ELF_EXEC_ERR_UNSUPPORTED;
     }
@@ -4663,7 +5011,11 @@ static int build_exec_symbols(const LinkCtx *ctx,
             e.type = s->type <= STT_SECTION ? (int)s->type
                                             : ELF_EXEC_TYPE_NOTYPE;
             if (s->group >= 0) {
-                e.section = s->group;
+                e.section = s->group == GRP_TDATA
+                                ? ELF_EXEC_SECTION_TLS_DATA
+                                : s->group == GRP_TBSS
+                                      ? ELF_EXEC_SECTION_TLS_BSS
+                                      : s->group;
                 e.value = s->value;
             } else if (s->is_abs) {
                 e.section = ELF_EXEC_SECTION_ABS;
@@ -4692,7 +5044,11 @@ static int build_exec_symbols(const LinkCtx *ctx,
             e.section = ELF_EXEC_SECTION_ABS;
             e.value = g->value;
         } else if (g->kind == 1 && g->group >= 0) {
-            e.section = g->group;
+            e.section = g->group == GRP_TDATA
+                            ? ELF_EXEC_SECTION_TLS_DATA
+                            : g->group == GRP_TBSS
+                                  ? ELF_EXEC_SECTION_TLS_BSS
+                                  : g->group;
             e.value = g->value;
         } else {
             continue;
@@ -6034,7 +6390,8 @@ static int sections_pass(LinkCtx *ctx, const ElfLinkOptions *opts,
             LinkObj *obj = &ctx->objs[oi];
             for (size_t si = 0; si < obj->section_count; si++) {
                 LinkSection *ls = &obj->sections[si];
-                if (ls->group >= 0 && ls->group != GRP_BSS) {
+                if (ls->group >= 0 && ls->group != GRP_BSS &&
+                    ls->group != GRP_TDATA && ls->group != GRP_TBSS) {
                     ls->alive = 0u;
                 } else {
                     ls->alive = 1u;
@@ -6060,7 +6417,8 @@ static int sections_pass(LinkCtx *ctx, const ElfLinkOptions *opts,
             for (size_t gi = 0; gi < ctx->globals.count; gi++) {
                 const GlobalSym *g = &ctx->globals.items[gi];
                 if (!g->defined || g->kind != 1 || g->group < 0 ||
-                    g->group == GRP_BSS) {
+                    g->group == GRP_BSS || g->group == GRP_TDATA ||
+                    g->group == GRP_TBSS) {
                     continue;
                 }
                 if (g->def_obj < ctx->obj_count &&
@@ -6142,7 +6500,10 @@ static int sections_pass(LinkCtx *ctx, const ElfLinkOptions *opts,
         }
     }
     /* Compact each collected group in deterministic input order. */
-    for (int g = 0; g < GRP_BSS; g++) {
+    for (int g = 0; g < GRP_COUNT; g++) {
+        if (g == GRP_BSS || g == GRP_TDATA || g == GRP_TBSS) {
+            continue;
+        }
         uint64_t new_size = 0u;
         uint64_t new_align = 0u;
         for (size_t oi = 0; oi < ctx->obj_count; oi++) {
@@ -6185,7 +6546,8 @@ static int sections_pass(LinkCtx *ctx, const ElfLinkOptions *opts,
         for (size_t si = 0; si < obj->sym_count; si++) {
             LinkSym *s = &obj->syms[si];
             s->alive = 1u;
-            if (s->group >= 0 && s->group != GRP_BSS) {
+            if (s->group >= 0 && s->group != GRP_BSS &&
+                s->group != GRP_TDATA && s->group != GRP_TBSS) {
                 if ((size_t)s->section_index >= obj->section_count) {
                     s->alive = 0u;
                     continue;
@@ -6204,7 +6566,8 @@ static int sections_pass(LinkCtx *ctx, const ElfLinkOptions *opts,
         GlobalSym *g = &ctx->globals.items[gi];
         g->alive = 1u;
         if (!g->defined || g->kind != 1 || g->group < 0 ||
-            g->group == GRP_BSS) {
+            g->group == GRP_BSS || g->group == GRP_TDATA ||
+            g->group == GRP_TBSS) {
             continue;
         }
         if (g->def_obj >= ctx->obj_count ||
@@ -6223,7 +6586,7 @@ static int sections_pass(LinkCtx *ctx, const ElfLinkOptions *opts,
     }
 
     /* Drop relocations from dead sections and remap live offsets. */
-    for (int g = 0; g < GRP_BSS; g++) {
+    for (int g = 0; g < GRP_COUNT; g++) {
         RelocVec *rv = &ctx->relocs[g];
         size_t keep = 0u;
         for (size_t ri = 0; ri < rv->count; ri++) {
@@ -6473,6 +6836,9 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
     uint64_t rodata_size = ctx->group_size[GRP_RODATA];
     uint64_t data_size = ctx->group_size[GRP_DATA];
     uint64_t bss_size = ctx->group_size[GRP_BSS];
+    uint64_t tdata_size = ctx->group_size[GRP_TDATA];
+    uint64_t tls_align = ctx->tls_align;
+    uint64_t tls_tbss_size = ctx->tls_tbss_size;
     if (!entry_g->alive) {
         return ELF_EXEC_ERR_UNDEFINED;
     }
@@ -6752,7 +7118,8 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                         (size_t)data_size, (size_t)bss_size,
                         (size_t)bss_align, pie_rela_size,
                         opts->script_text_vaddr, opts->script_text_align,
-                        &lay);
+                        (size_t)tdata_size, (size_t)tls_tbss_size,
+                        (size_t)tls_align, &lay);
     if (rc != ELF_EXEC_OK) {
         free(gots.items);
         free(plts.items);
@@ -6769,10 +7136,14 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         (uint8_t *)calloc(rsz == 0u ? 1u : rsz, 1u);
     uint8_t *da_buf =
         (uint8_t *)calloc(dsz == 0u ? 1u : dsz, 1u);
-    if (text_buf == NULL || ro_buf == NULL || da_buf == NULL) {
+    size_t tdsz = (size_t)tdata_size;
+    uint8_t *td_buf = (uint8_t *)calloc(tdsz == 0u ? 1u : tdsz, 1u);
+    if (text_buf == NULL || ro_buf == NULL || da_buf == NULL ||
+        td_buf == NULL) {
         free(text_buf);
         free(ro_buf);
         free(da_buf);
+        free(td_buf);
         free(gots.items);
         free(plts.items);
         free(pie_relas.items);
@@ -6793,19 +7164,20 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                 dst = ro_buf;
             } else if (ls->group == GRP_DATA) {
                 dst = da_buf;
+            } else if (ls->group == GRP_TDATA) {
+                dst = td_buf;
             } else {
                 continue;
             }
-            if (ls->out_off > (uint64_t)(ls->group == GRP_TEXT
-                                              ? tsz
-                                              : ls->group == GRP_RODATA
-                                                    ? rsz
-                                                    : dsz) ||
-                ls->size >
-                    (uint64_t)(ls->group == GRP_TEXT
-                                   ? tsz
-                                   : ls->group == GRP_RODATA ? rsz : dsz) -
-                        ls->out_off) {
+            uint64_t dstsz = (uint64_t)(ls->group == GRP_TEXT
+                                            ? tsz
+                                            : ls->group == GRP_RODATA
+                                                  ? rsz
+                                                  : ls->group == GRP_DATA
+                                                        ? dsz
+                                                        : tdsz);
+            if (ls->out_off > dstsz ||
+                ls->size > dstsz - ls->out_off) {
                 rc = ELF_EXEC_ERR_TOO_LARGE;
                 break;
             }
@@ -6821,6 +7193,8 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
     grp_vaddr[GRP_RODATA] = lay.rodata_vaddr;
     grp_vaddr[GRP_DATA] = lay.data_vaddr;
     grp_vaddr[GRP_BSS] = lay.bss_vaddr;
+    grp_vaddr[GRP_TDATA] = lay.tls_vaddr;
+    grp_vaddr[GRP_TBSS] = lay.tls_vaddr;
 
     /* Fill GOT slots. */
     for (size_t i = 0; rc == ELF_EXEC_OK && i < gots.count; i++) {
@@ -6906,7 +7280,27 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         } else if (g == GRP_DATA) {
             buf = da_buf;
             bufsz = data_size;
+        } else if (g == GRP_TDATA) {
+            buf = td_buf;
+            bufsz = tdata_size;
         } else if (ctx->relocs[g].count > 0u) {
+            if (g == GRP_BSS) {
+                record_link_error_site(ctx, opts, ELF_EXEC_ERR_RELOC,
+                                       ctx->relocs[g].items[0].obj_index,
+                                       ".bss",
+                                       ctx->relocs[g].items[0].input_offset,
+                                       ctx->relocs[g].items[0].type, NULL,
+                                       ctx->relocs[g].items[0].addend,
+                                       ".bss has no file backing");
+            } else {
+                record_link_error_site(ctx, opts, ELF_EXEC_ERR_RELOC,
+                                       ctx->relocs[g].items[0].obj_index,
+                                       ".tbss",
+                                       ctx->relocs[g].items[0].input_offset,
+                                       ctx->relocs[g].items[0].type, NULL,
+                                       ctx->relocs[g].items[0].addend,
+                                       ".tbss has no file backing");
+            }
             rc = ELF_EXEC_ERR_RELOC;
             break;
         } else {
@@ -6934,7 +7328,42 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
                 break;
             }
             uint64_t S = 0;
-            rc = sym_address(grp_vaddr, &res, &S);
+            int is_tls_reloc = arm
+                ? (rel->type == R_AARCH64_TLSLE_ADD_TPREL_HI12 ||
+                   rel->type == R_AARCH64_TLSLE_ADD_TPREL_LO12_NC)
+                : (rel->type == R_X86_64_TPOFF64 ||
+                   rel->type == R_X86_64_TPOFF32);
+            if (is_tls_reloc) {
+                if (res.defined && res.kind == 1 &&
+                    (res.group == GRP_TDATA || res.group == GRP_TBSS)) {
+                    S = res.value;
+                } else if (res.defined && res.kind == 2) {
+                    S = res.value;
+                } else {
+                    rc = ELF_EXEC_ERR_RELOC;
+                    record_reloc_error(
+                        ctx, opts, rc, rel,
+                        "TLS relocation requires a defined thread-local "
+                        "symbol");
+                    break;
+                }
+                if (!arm) {
+                    uint64_t round = 0;
+                    rc = align_up_u64(ctx->tls_memsz,
+                                      ctx->tls_align == 0u ? 1u
+                                                           : ctx->tls_align,
+                                      &round);
+                    if (rc != ELF_EXEC_OK) {
+                        record_reloc_error(ctx, opts, rc, rel,
+                                           "TLS block size overflow");
+                        break;
+                    }
+                    S = (uint64_t)((int64_t)S - (int64_t)round);
+                    rc = ELF_EXEC_OK;
+                }
+            } else {
+                rc = sym_address(grp_vaddr, &res, &S);
+            }
             if (rc != ELF_EXEC_OK) {
                 record_reloc_error(ctx, opts, rc, rel,
                                    "invalid relocation target address");
@@ -7052,6 +7481,7 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         free(text_buf);
         free(ro_buf);
         free(da_buf);
+        free(td_buf);
         free(gots.items);
         free(plts.items);
         free(pie_relas.items);
@@ -7070,6 +7500,10 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
         img.rodata_size = rsz;
         img.data = da_buf;
         img.data_size = dsz;
+        img.tls_data = td_buf;
+        img.tls_size = tdsz;
+        img.tls_tbss_size = (size_t)tls_tbss_size;
+        img.tls_align = (size_t)tls_align;
         img.bss_size = (size_t)bss_size;
         img.bss_align = (size_t)bss_align;
         img.base_vaddr = lay.base;
@@ -7104,6 +7538,7 @@ static int link_executable(LinkCtx *ctx, const ElfLinkOptions *opts,
     free(text_buf);
     free(ro_buf);
     free(da_buf);
+    free(td_buf);
     free(gots.items);
     free(plts.items);
     free(pie_relas.items);
@@ -10021,26 +10456,88 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
     memset(&syms, 0, sizeof syms);
     Buf symtab = { NULL, 0u, 0u };
     Buf strtab = { NULL, 0u, 0u };
-    Buf rela[3];
+    Buf rela[GRP_COUNT];
     memset(rela, 0, sizeof rela);
-    int has_rela[3];
+    int has_rela[GRP_COUNT];
     memset(has_rela, 0, sizeof has_rela);
     Buf shstr = { NULL, 0u, 0u };
-    /* Group data buffers. */
-    size_t gsz[GRP_COUNT];
+    Buf versym_buf = { NULL, 0u, 0u };
+    int emit_versym = 0;
+    const uint8_t *verdef_data = NULL;
+    const uint8_t *verneed_data = NULL;
+    const uint8_t *verdef_str = NULL;
+    const uint8_t *verneed_str = NULL;
+    uint64_t verdef_size = 0u, verneed_size = 0u;
+    uint64_t verdef_str_size = 0u, verneed_str_size = 0u;
+    uint64_t verdef_align = 4u, verneed_align = 4u;
+    const char *verdef_name = ".gnu.version_d";
+    const char *verneed_name = ".gnu.version_r";
+    for (size_t oi = 0; oi < ctx->obj_count; oi++) {
+        const LinkObj *obj = &ctx->objs[oi];
+        for (size_t si = 0; si < obj->section_count; si++) {
+            const LinkSection *ls = &obj->sections[si];
+            if (ls->sh_type == SHT_GNU_VERSYM) {
+                emit_versym = 1;
+            } else if (ls->sh_type == SHT_GNU_VERDEF &&
+                       verdef_data == NULL && ls->file_off <= (uint64_t)obj->size &&
+                       ls->size <= (uint64_t)obj->size - ls->file_off) {
+                verdef_data = obj->data + (size_t)ls->file_off;
+                verdef_size = ls->size;
+                verdef_align = ls->align;
+                if (ls->name != NULL && ls->name[0] != '\0') {
+                    verdef_name = ls->name;
+                }
+                if (ls->sh_link > 0u && ls->sh_link < obj->section_count) {
+                    const LinkSection *strs = &obj->sections[ls->sh_link];
+                    if (strs->file_off <= (uint64_t)obj->size &&
+                        strs->size <= (uint64_t)obj->size - strs->file_off) {
+                        verdef_str = obj->data + (size_t)strs->file_off;
+                        verdef_str_size = strs->size;
+                    }
+                }
+            } else if (ls->sh_type == SHT_GNU_VERNEED &&
+                       verneed_data == NULL && ls->file_off <= (uint64_t)obj->size &&
+                       ls->size <= (uint64_t)obj->size - ls->file_off) {
+                verneed_data = obj->data + (size_t)ls->file_off;
+                verneed_size = ls->size;
+                verneed_align = ls->align;
+                if (ls->name != NULL && ls->name[0] != '\0') {
+                    verneed_name = ls->name;
+                }
+                if (ls->sh_link > 0u && ls->sh_link < obj->section_count) {
+                    const LinkSection *strs = &obj->sections[ls->sh_link];
+                    if (strs->file_off <= (uint64_t)obj->size &&
+                        strs->size <= (uint64_t)obj->size - strs->file_off) {
+                        verneed_str = obj->data + (size_t)strs->file_off;
+                        verneed_str_size = strs->size;
+                    }
+                }
+            }
+        }
+    }
+    uint64_t tbss_base = ctx->tls_tbss_off;
+    uint64_t tdata_size64 = ctx->group_size[GRP_TDATA];
+    uint64_t tbss_size64 = ctx->tls_tbss_size;
+    int have_tdata = tdata_size64 > 0u;
+    int have_tbss = tbss_size64 > 0u;
+    uint64_t gsz[GRP_COUNT];
     for (int g = 0; g < GRP_COUNT; g++) {
-        if (ctx->group_size[g] > (uint64_t)SIZE_MAX) {
+        uint64_t v = ctx->group_size[g];
+        if (g == GRP_TBSS) {
+            v = tbss_size64;
+        }
+        if (v > (uint64_t)SIZE_MAX) {
             return ELF_EXEC_ERR_TOO_LARGE;
         }
-        gsz[g] = (size_t)ctx->group_size[g];
+        gsz[g] = v;
     }
     uint8_t *gbuf[GRP_COUNT];
     memset(gbuf, 0, sizeof gbuf);
     for (int g = 0; g < GRP_COUNT; g++) {
-        if (g == GRP_BSS || gsz[g] == 0u) {
+        if (g == GRP_BSS || g == GRP_TBSS || gsz[g] == 0u) {
             continue;
         }
-        gbuf[g] = (uint8_t *)calloc(gsz[g], 1u);
+        gbuf[g] = (uint8_t *)calloc((size_t)gsz[g], 1u);
         if (gbuf[g] == NULL) {
             rc = ELF_EXEC_ERR_NOMEM;
             goto fail;
@@ -10050,24 +10547,84 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
         const LinkObj *obj = &ctx->objs[oi];
         for (size_t si = 0; si < obj->section_count; si++) {
             const LinkSection *ls = &obj->sections[si];
-            if (ls->group < 0 || ls->data == NULL || ls->size == 0u ||
-                !ls->alive || ls->icf_folded != 0u) {
+            if (ls->group < 0 || ls->group >= GRP_COUNT ||
+                ls->data == NULL || ls->size == 0u || !ls->alive ||
+                ls->icf_folded != 0u) {
                 continue;
             }
-            if (ls->group == GRP_BSS) {
+            if (ls->group == GRP_BSS || ls->group == GRP_TBSS) {
                 continue;
             }
-            if (ls->out_off > (uint64_t)gsz[ls->group] ||
-                ls->size > (uint64_t)gsz[ls->group] - ls->out_off) {
+            uint64_t base = ls->group == GRP_TBSS ? tbss_base : 0u;
+            if (ls->out_off < base ||
+                ls->out_off - base > gsz[ls->group] ||
+                ls->size > gsz[ls->group] - (ls->out_off - base)) {
                 rc = ELF_EXEC_ERR_TOO_LARGE;
                 goto fail;
             }
-            memcpy(gbuf[ls->group] + (size_t)ls->out_off, ls->data,
-                   (size_t)ls->size);
+            memcpy(gbuf[ls->group] + (size_t)(ls->out_off - base),
+                   ls->data, (size_t)ls->size);
         }
     }
 
-    /* Symbol table: null, 4 section symbols, per-object locals, globals. */
+    /* Output section indexes: 1 .text, 2 .rodata, 3 .data, 4 .bss, then
+     * optional .tdata/.tbss, symtab, strtab, shstrtab, then .rela.*. */
+    uint32_t sh_idx[GRP_COUNT];
+    for (int g = 0; g < GRP_COUNT; g++) {
+        sh_idx[g] = 0u;
+    }
+    uint32_t next_sec = 1u;
+    sh_idx[GRP_TEXT] = next_sec++;
+    sh_idx[GRP_RODATA] = next_sec++;
+    sh_idx[GRP_DATA] = next_sec++;
+    sh_idx[GRP_BSS] = next_sec++;
+    if (have_tdata) {
+        sh_idx[GRP_TDATA] = next_sec++;
+    }
+    if (have_tbss) {
+        sh_idx[GRP_TBSS] = next_sec++;
+    }
+    uint32_t symtab_sec = next_sec++;
+    uint32_t strtab_sec = next_sec++;
+    uint32_t shstr_sec = next_sec++;
+    uint32_t versym_sec = 0u;
+    uint32_t verdef_sec = 0u;
+    uint32_t verneed_sec = 0u;
+    uint32_t verdef_str_sec = 0u;
+    uint32_t verneed_str_sec = 0u;
+    if (emit_versym) {
+        versym_sec = next_sec++;
+    }
+    if (verdef_data != NULL) {
+        verdef_sec = next_sec++;
+        if (verdef_str != NULL) {
+            verdef_str_sec = next_sec++;
+        }
+    }
+    if (verneed_data != NULL) {
+        verneed_sec = next_sec++;
+        if (verneed_str != NULL) {
+            verneed_str_sec = next_sec++;
+        }
+    }
+    uint32_t rela_sec_idx[GRP_COUNT];
+    for (int g = 0; g < GRP_COUNT; g++) {
+        rela_sec_idx[g] = 0u;
+    }
+    for (int g = 0; g < GRP_COUNT; g++) {
+        if (ctx->relocs[g].count != 0u) {
+            has_rela[g] = 1;
+            rela_sec_idx[g] = next_sec++;
+        }
+    }
+    uint32_t shnum = next_sec;
+    Shdr sh[24];
+    memset(sh, 0, sizeof sh);
+    if (shnum > sizeof sh / sizeof sh[0]) {
+        rc = ELF_EXEC_ERR_TOO_LARGE;
+        goto fail;
+    }
+
     OutSym null_sym;
     memset(&null_sym, 0, sizeof null_sym);
     rc = outsym_push(&syms, null_sym);
@@ -10076,14 +10633,16 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
     }
     uint32_t sec_sym_idx[GRP_COUNT];
     for (int g = 0; g < GRP_COUNT; g++) {
+        if (sh_idx[g] == 0u) {
+            sec_sym_idx[g] = UINT32_MAX;
+            continue;
+        }
         OutSym s;
         memset(&s, 0, sizeof s);
         s.name = "";
         s.bind = STB_LOCAL;
         s.type = STT_SECTION;
-        s.shndx = (uint16_t)(1 + g);
-        s.value = 0u;
-        s.size = 0u;
+        s.shndx = (uint16_t)sh_idx[g];
         sec_sym_idx[g] = (uint32_t)syms.count;
         rc = outsym_push(&syms, s);
         if (rc != ELF_EXEC_OK) {
@@ -10109,7 +10668,8 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
                 continue;
             }
             if (s->type == STT_SECTION) {
-                if (s->group >= 0 && s->group < GRP_COUNT) {
+                if (s->group >= 0 && s->group < GRP_COUNT &&
+                    sec_sym_idx[s->group] != UINT32_MAX) {
                     obj->sym_to_out[si] = sec_sym_idx[s->group];
                 }
                 continue;
@@ -10124,9 +10684,17 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
             o.type = s->type;
             o.other = s->other;
             o.size = s->size;
+            o.version = s->version;
+            o.has_version = s->has_version;
             if (s->group >= 0) {
-                o.shndx = (uint16_t)(1 + s->group);
+                if (sh_idx[s->group] == 0u) {
+                    continue;
+                }
+                o.shndx = (uint16_t)sh_idx[s->group];
                 o.value = s->value;
+                if (s->group == GRP_TBSS) {
+                    o.value -= tbss_base;
+                }
             } else if (s->is_abs) {
                 o.shndx = (uint16_t)SHN_ABS;
                 o.value = s->value;
@@ -10152,6 +10720,8 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
         o.type = g->type;
         o.other = g->other;
         o.size = g->size;
+        o.version = g->version;
+        o.has_version = g->has_version;
         if (g->defined) {
             if (!g->alive) {
                 continue;
@@ -10161,9 +10731,12 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
                 o.shndx = (uint16_t)SHN_ABS;
                 o.value = g->value;
             } else if (g->kind == 1 && g->group >= 0 &&
-                       g->group < GRP_COUNT) {
-                o.shndx = (uint16_t)(1 + g->group);
+                       g->group < GRP_COUNT && sh_idx[g->group] != 0u) {
+                o.shndx = (uint16_t)sh_idx[g->group];
                 o.value = g->value;
+                if (g->group == GRP_TBSS) {
+                    o.value -= tbss_base;
+                }
             } else {
                 o.shndx = (uint16_t)SHN_UNDEF;
                 o.value = 0u;
@@ -10195,7 +10768,6 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
         }
     }
 
-    /* Serialize symtab + strtab with our own name layout. */
     rc = buf_u8(&strtab, 0u);
     if (rc != ELF_EXEC_OK) {
         goto fail;
@@ -10228,34 +10800,44 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
         const OutSym *s = &syms.syms[i];
         uint8_t info = (uint8_t)((s->bind << 4) | (s->type & 0x0fu));
         rc = buf_u32(&symtab, name_offs[i]);
-        if (rc == ELF_EXEC_OK) {
-            rc = buf_u8(&symtab, info);
-        }
-        if (rc == ELF_EXEC_OK) {
-            rc = buf_u8(&symtab, s->other);
-        }
-        if (rc == ELF_EXEC_OK) {
-            rc = buf_u16(&symtab, s->shndx);
-        }
-        if (rc == ELF_EXEC_OK) {
-            rc = buf_u64(&symtab, s->value);
-        }
-        if (rc == ELF_EXEC_OK) {
-            rc = buf_u64(&symtab, s->size);
-        }
+        if (rc == ELF_EXEC_OK) rc = buf_u8(&symtab, info);
+        if (rc == ELF_EXEC_OK) rc = buf_u8(&symtab, s->other);
+        if (rc == ELF_EXEC_OK) rc = buf_u16(&symtab, s->shndx);
+        if (rc == ELF_EXEC_OK) rc = buf_u64(&symtab, s->value);
+        if (rc == ELF_EXEC_OK) rc = buf_u64(&symtab, s->size);
     }
     free(name_offs);
     if (rc != ELF_EXEC_OK) {
         goto fail;
     }
 
+    if (emit_versym) {
+        for (size_t i = 0; i < syms.count; i++) {
+            const OutSym *os = &syms.syms[i];
+            uint16_t ver = 0u;
+            if (os->has_version) {
+                ver = os->version;
+            } else if (os->bind == STB_LOCAL) {
+                ver = 0u;
+            } else {
+                ver = 1u;
+            }
+            rc = buf_u16(&versym_buf, ver);
+            if (rc != ELF_EXEC_OK) {
+                break;
+            }
+        }
+    }
+    if (rc != ELF_EXEC_OK) {
+        goto fail;
+    }
+
     /* Build .rela.<group> payloads for sections with relocations. */
-    for (int g = 0; g < 3; g++) {
+    for (int g = 0; g < GRP_COUNT; g++) {
         const RelocVec *rv = &ctx->relocs[g];
         if (rv->count == 0u) {
             continue;
         }
-        has_rela[g] = 1;
         for (size_t ri = 0; rc == ELF_EXEC_OK && ri < rv->count; ri++) {
             const LinkReloc *rel = &rv->items[ri];
             uint32_t new_sym = 0;
@@ -10271,84 +10853,156 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
                 &ctx->objs[rel->obj_index].syms[rel->sym_index];
             if (rsym->bind == STB_LOCAL && rsym->type == STT_SECTION &&
                 rsym->group >= 0) {
-                /* Section symbols are canonicalized to the merged
-                 * section base; fold the original section placement into
-                 * the addend. */
-                addend_bits += rsym->value;
+                uint64_t sv = rsym->value;
+                if (rsym->group == GRP_TBSS) {
+                    sv -= tbss_base;
+                }
+                addend_bits += sv;
             }
-            rc = buf_u64(&rela[g], rel->offset);
-            if (rc == ELF_EXEC_OK) {
-                rc = buf_u64(&rela[g], info);
+            uint64_t roff = rel->offset;
+            if (g == GRP_TBSS) {
+                if (roff < tbss_base) {
+                    rc = ELF_EXEC_ERR_BAD_ELF;
+                    break;
+                }
+                roff -= tbss_base;
             }
-            if (rc == ELF_EXEC_OK) {
-                rc = buf_u64(&rela[g], addend_bits);
-            }
+            rc = buf_u64(&rela[g], roff);
+            if (rc == ELF_EXEC_OK) rc = buf_u64(&rela[g], info);
+            if (rc == ELF_EXEC_OK) rc = buf_u64(&rela[g], addend_bits);
         }
     }
     if (rc != ELF_EXEC_OK) {
         goto fail;
     }
 
-    /* Section table and file layout. */
-    const uint32_t nrels = (uint32_t)(has_rela[0] + has_rela[1] + has_rela[2]);
-    const uint32_t shnum = 8u + nrels;
-    Shdr sh[11];
-    memset(sh, 0, sizeof sh);
     rc = buf_u8(&shstr, 0u);
     if (rc != ELF_EXEC_OK) {
         goto fail;
     }
-    const char *sec_names[11] = {
-        "", ".text", ".rodata", ".data", ".bss",
-        ".symtab", ".strtab", ".shstrtab",
-        ".rela.text", ".rela.rodata", ".rela.data"
+    const char *names[GRP_COUNT] = {
+        ".text", ".rodata", ".data", ".bss", ".tdata", ".tbss"
     };
-    uint32_t rela_sec_idx[3] = { 0u, 0u, 0u };
-    uint32_t next_sec = 8u;
-    for (int g = 0; g < 3; g++) {
+    const char *rela_names[GRP_COUNT] = {
+        ".rela.text", ".rela.rodata", ".rela.data", ".rela.bss",
+        ".rela.tdata", ".rela.tbss"
+    };
+    for (int g = 0; g < GRP_COUNT; g++) {
+        if (sh_idx[g] != 0u) {
+            rc = shstr_add(&shstr, names[g], &sh[sh_idx[g]].name);
+            if (rc != ELF_EXEC_OK) goto fail;
+        }
+    }
+    if ((rc = shstr_add(&shstr, ".symtab", &sh[symtab_sec].name)) != 0) goto fail;
+    if ((rc = shstr_add(&shstr, ".strtab", &sh[strtab_sec].name)) != 0) goto fail;
+    if ((rc = shstr_add(&shstr, ".shstrtab", &sh[shstr_sec].name)) != 0) goto fail;
+    for (int g = 0; g < GRP_COUNT; g++) {
         if (has_rela[g]) {
-            rela_sec_idx[g] = next_sec++;
+            rc = shstr_add(&shstr, rela_names[g],
+                           &sh[rela_sec_idx[g]].name);
+            if (rc != ELF_EXEC_OK) goto fail;
         }
     }
-    for (uint32_t i = 1u; i < shnum; i++) {
-        rc = shstr_add(&shstr, sec_names[i], &sh[i].name);
-        if (rc != ELF_EXEC_OK) {
-            goto fail;
-        }
+    if (versym_sec != 0u) {
+        if ((rc = shstr_add(&shstr, ".gnu.version",
+                            &sh[versym_sec].name)) != 0) goto fail;
     }
+    if (verdef_sec != 0u) {
+        if ((rc = shstr_add(&shstr, verdef_name,
+                            &sh[verdef_sec].name)) != 0) goto fail;
+        if (verdef_str_sec != 0u &&
+            (rc = shstr_add(&shstr, ".gnu.version_d.str",
+                            &sh[verdef_str_sec].name)) != 0) goto fail;
+    }
+    if (verneed_sec != 0u) {
+        if ((rc = shstr_add(&shstr, verneed_name,
+                            &sh[verneed_sec].name)) != 0) goto fail;
+        if (verneed_str_sec != 0u &&
+            (rc = shstr_add(&shstr, ".gnu.version_r.str",
+                            &sh[verneed_str_sec].name)) != 0) goto fail;
+    }
+
     uint64_t align64[GRP_COUNT];
     for (int g = 0; g < GRP_COUNT; g++) {
         align64[g] = ctx->group_align[g] == 0u ? 1u : ctx->group_align[g];
     }
-    sh[1].type = SHT_PROGBITS;
-    sh[1].flags = SHF_ALLOC | SHF_EXECINSTR;
-    sh[1].size = ctx->group_size[GRP_TEXT];
-    sh[1].addralign = align64[GRP_TEXT];
-    sh[2].type = SHT_PROGBITS;
-    sh[2].flags = SHF_ALLOC;
-    sh[2].size = ctx->group_size[GRP_RODATA];
-    sh[2].addralign = align64[GRP_RODATA];
-    sh[3].type = SHT_PROGBITS;
-    sh[3].flags = SHF_ALLOC | SHF_WRITE;
-    sh[3].size = ctx->group_size[GRP_DATA];
-    sh[3].addralign = align64[GRP_DATA];
-    sh[4].type = SHT_NOBITS;
-    sh[4].flags = SHF_ALLOC | SHF_WRITE;
-    sh[4].size = ctx->group_size[GRP_BSS];
-    sh[4].addralign = align64[GRP_BSS];
-    sh[5].type = SHT_SYMTAB;
-    sh[5].size = (uint64_t)symtab.len;
-    sh[5].link = 6u;
-    sh[5].info = (uint32_t)local_count;
-    sh[5].addralign = 8u;
-    sh[5].entsize = ELF_SYM_SIZE;
-    sh[6].type = SHT_STRTAB;
-    sh[6].size = (uint64_t)strtab.len;
-    sh[6].addralign = 1u;
-    sh[7].type = SHT_STRTAB;
-    sh[7].size = (uint64_t)shstr.len;
-    sh[7].addralign = 1u;
-    for (int g = 0; g < 3; g++) {
+    sh[sh_idx[GRP_TEXT]].type = SHT_PROGBITS;
+    sh[sh_idx[GRP_TEXT]].flags = SHF_ALLOC | SHF_EXECINSTR;
+    sh[sh_idx[GRP_TEXT]].size = ctx->group_size[GRP_TEXT];
+    sh[sh_idx[GRP_TEXT]].addralign = align64[GRP_TEXT];
+    sh[sh_idx[GRP_RODATA]].type = SHT_PROGBITS;
+    sh[sh_idx[GRP_RODATA]].flags = SHF_ALLOC;
+    sh[sh_idx[GRP_RODATA]].size = ctx->group_size[GRP_RODATA];
+    sh[sh_idx[GRP_RODATA]].addralign = align64[GRP_RODATA];
+    sh[sh_idx[GRP_DATA]].type = SHT_PROGBITS;
+    sh[sh_idx[GRP_DATA]].flags = SHF_ALLOC | SHF_WRITE;
+    sh[sh_idx[GRP_DATA]].size = ctx->group_size[GRP_DATA];
+    sh[sh_idx[GRP_DATA]].addralign = align64[GRP_DATA];
+    sh[sh_idx[GRP_BSS]].type = SHT_NOBITS;
+    sh[sh_idx[GRP_BSS]].flags = SHF_ALLOC | SHF_WRITE;
+    sh[sh_idx[GRP_BSS]].size = ctx->group_size[GRP_BSS];
+    sh[sh_idx[GRP_BSS]].addralign = align64[GRP_BSS];
+    if (have_tdata) {
+        uint32_t i = sh_idx[GRP_TDATA];
+        sh[i].type = SHT_PROGBITS;
+        sh[i].flags = SHF_ALLOC | SHF_WRITE | SHF_TLS;
+        sh[i].size = tdata_size64;
+        sh[i].addralign = align64[GRP_TDATA];
+    }
+    if (have_tbss) {
+        uint32_t i = sh_idx[GRP_TBSS];
+        sh[i].type = SHT_NOBITS;
+        sh[i].flags = SHF_ALLOC | SHF_WRITE | SHF_TLS;
+        sh[i].size = tbss_size64;
+        sh[i].addralign = align64[GRP_TBSS];
+    }
+    sh[symtab_sec].type = SHT_SYMTAB;
+    sh[symtab_sec].size = (uint64_t)symtab.len;
+    sh[symtab_sec].link = strtab_sec;
+    sh[symtab_sec].info = (uint32_t)local_count;
+    sh[symtab_sec].addralign = 8u;
+    sh[symtab_sec].entsize = ELF_SYM_SIZE;
+    sh[strtab_sec].type = SHT_STRTAB;
+    sh[strtab_sec].size = (uint64_t)strtab.len;
+    sh[strtab_sec].addralign = 1u;
+    sh[shstr_sec].type = SHT_STRTAB;
+    sh[shstr_sec].size = (uint64_t)shstr.len;
+    sh[shstr_sec].addralign = 1u;
+    if (versym_sec != 0u) {
+        sh[versym_sec].type = SHT_GNU_VERSYM;
+        sh[versym_sec].flags = SHF_ALLOC;
+        sh[versym_sec].size = (uint64_t)versym_buf.len;
+        sh[versym_sec].link = symtab_sec;
+        sh[versym_sec].addralign = 2u;
+        sh[versym_sec].entsize = 2u;
+    }
+    if (verdef_sec != 0u) {
+        sh[verdef_sec].type = SHT_GNU_VERDEF;
+        sh[verdef_sec].flags = SHF_ALLOC;
+        sh[verdef_sec].size = verdef_size;
+        sh[verdef_sec].link = verdef_str_sec != 0u ? verdef_str_sec
+                                                     : strtab_sec;
+        sh[verdef_sec].addralign = verdef_align;
+        if (verdef_str_sec != 0u) {
+            sh[verdef_str_sec].type = SHT_STRTAB;
+            sh[verdef_str_sec].size = verdef_str_size;
+            sh[verdef_str_sec].addralign = 1u;
+        }
+    }
+    if (verneed_sec != 0u) {
+        sh[verneed_sec].type = SHT_GNU_VERNEED;
+        sh[verneed_sec].flags = SHF_ALLOC;
+        sh[verneed_sec].size = verneed_size;
+        sh[verneed_sec].link = verneed_str_sec != 0u ? verneed_str_sec
+                                                      : strtab_sec;
+        sh[verneed_sec].addralign = verneed_align;
+        if (verneed_str_sec != 0u) {
+            sh[verneed_str_sec].type = SHT_STRTAB;
+            sh[verneed_str_sec].size = verneed_str_size;
+            sh[verneed_str_sec].addralign = 1u;
+        }
+    }
+    for (int g = 0; g < GRP_COUNT; g++) {
         if (!has_rela[g]) {
             continue;
         }
@@ -10356,63 +11010,86 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
         sh[idx].type = SHT_RELA;
         sh[idx].flags = SHF_INFO_LINK;
         sh[idx].size = (uint64_t)rela[g].len;
-        sh[idx].link = 5u;
-        sh[idx].info = (uint32_t)(1 + g);
+        sh[idx].link = symtab_sec;
+        sh[idx].info = sh_idx[g];
         sh[idx].addralign = 8u;
         sh[idx].entsize = ELF_RELA_SIZE;
     }
 
     uint64_t cursor = ELF_HDR_SIZE;
-    /* .text, .rodata, .data */
-    for (uint32_t s = 1u; s <= 3u; s++) {
-        rc = align_up_u64(cursor, sh[s].addralign, &cursor);
-        if (rc != ELF_EXEC_OK) {
-            goto fail;
+    const int data_groups[4] = { GRP_TEXT, GRP_RODATA, GRP_DATA, GRP_TDATA };
+    for (int k = 0; k < 4; k++) {
+        int g = data_groups[k];
+        if (sh_idx[g] == 0u) {
+            continue;
         }
-        sh[s].offset = cursor;
-        if (sh[s].size > UINT64_MAX - cursor) {
+        uint32_t si = sh_idx[g];
+        rc = align_up_u64(cursor, sh[si].addralign, &cursor);
+        if (rc != ELF_EXEC_OK) goto fail;
+        sh[si].offset = cursor;
+        if (sh[si].size > UINT64_MAX - cursor) {
             rc = ELF_EXEC_ERR_TOO_LARGE;
             goto fail;
         }
-        cursor += sh[s].size;
+        cursor += sh[si].size;
     }
-    /* .bss occupies no file bytes. */
-    rc = align_up_u64(cursor, sh[4].addralign, &cursor);
-    if (rc != ELF_EXEC_OK) {
-        goto fail;
+    {
+        uint32_t bi = sh_idx[GRP_BSS];
+        rc = align_up_u64(cursor, sh[bi].addralign, &cursor);
+        if (rc != ELF_EXEC_OK) goto fail;
+        sh[bi].offset = cursor;
     }
-    sh[4].offset = cursor;
+    if (have_tbss) {
+        uint32_t bi = sh_idx[GRP_TBSS];
+        rc = align_up_u64(cursor, sh[bi].addralign, &cursor);
+        if (rc != ELF_EXEC_OK) goto fail;
+        sh[bi].offset = cursor;
+    }
     rc = align_up_u64(cursor, 8u, &cursor);
-    if (rc != ELF_EXEC_OK) {
-        goto fail;
-    }
-    sh[5].offset = cursor;
-    if (sh[5].size > UINT64_MAX - cursor) {
+    if (rc != ELF_EXEC_OK) goto fail;
+    sh[symtab_sec].offset = cursor;
+    if (sh[symtab_sec].size > UINT64_MAX - cursor) {
         rc = ELF_EXEC_ERR_TOO_LARGE;
         goto fail;
     }
-    cursor += sh[5].size;
-    sh[6].offset = cursor;
-    if (sh[6].size > UINT64_MAX - cursor) {
+    cursor += sh[symtab_sec].size;
+    sh[strtab_sec].offset = cursor;
+    if (sh[strtab_sec].size > UINT64_MAX - cursor) {
         rc = ELF_EXEC_ERR_TOO_LARGE;
         goto fail;
     }
-    cursor += sh[6].size;
-    sh[7].offset = cursor;
-    if (sh[7].size > UINT64_MAX - cursor) {
+    cursor += sh[strtab_sec].size;
+    sh[shstr_sec].offset = cursor;
+    if (sh[shstr_sec].size > UINT64_MAX - cursor) {
         rc = ELF_EXEC_ERR_TOO_LARGE;
         goto fail;
     }
-    cursor += sh[7].size;
-    for (int g = 0; g < 3; g++) {
+    cursor += sh[shstr_sec].size;
+    {
+        uint32_t vsecs[5] = { versym_sec, verdef_sec, verdef_str_sec,
+                              verneed_sec, verneed_str_sec };
+        for (int vi = 0; vi < 5; vi++) {
+            uint32_t si = vsecs[vi];
+            if (si == 0u) {
+                continue;
+            }
+            rc = align_up_u64(cursor, sh[si].addralign, &cursor);
+            if (rc != ELF_EXEC_OK) goto fail;
+            sh[si].offset = cursor;
+            if (sh[si].size > UINT64_MAX - cursor) {
+                rc = ELF_EXEC_ERR_TOO_LARGE;
+                goto fail;
+            }
+            cursor += sh[si].size;
+        }
+    }
+    for (int g = 0; g < GRP_COUNT; g++) {
         if (!has_rela[g]) {
             continue;
         }
         uint32_t idx = rela_sec_idx[g];
         rc = align_up_u64(cursor, 8u, &cursor);
-        if (rc != ELF_EXEC_OK) {
-            goto fail;
-        }
+        if (rc != ELF_EXEC_OK) goto fail;
         sh[idx].offset = cursor;
         if (sh[idx].size > UINT64_MAX - cursor) {
             rc = ELF_EXEC_ERR_TOO_LARGE;
@@ -10422,9 +11099,7 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
     }
     uint64_t shoff64 = 0;
     rc = align_up_u64(cursor, 8u, &shoff64);
-    if (rc != ELF_EXEC_OK) {
-        goto fail;
-    }
+    if (rc != ELF_EXEC_OK) goto fail;
     uint64_t total64 = 0;
     rc = add_u64(shoff64, (uint64_t)shnum * (uint64_t)ELF_SHDR_SIZE,
                  &total64);
@@ -10436,72 +11111,71 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
     Buf out = { NULL, 0u, 0u };
     uint8_t ident[16] = { 0x7fu, 'E', 'L', 'F', 2u, 1u, 1u, 0u };
     rc = buf_put(&out, ident, sizeof ident);
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_u16(&out, (uint16_t)ET_REL);
-    }
+    if (rc == ELF_EXEC_OK) rc = buf_u16(&out, (uint16_t)ET_REL);
     if (rc == ELF_EXEC_OK) {
         rc = buf_u16(&out, ctx->arch == (int)EM_AARCH64
                               ? (uint16_t)EM_AARCH64
                               : (uint16_t)EM_X86_64);
     }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_u32(&out, 1u);
-    }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_u64(&out, 0u); /* e_entry */
-    }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_u64(&out, 0u); /* e_phoff */
-    }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_u64(&out, shoff64);
-    }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_u32(&out, 0u); /* e_flags */
-    }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_u16(&out, (uint16_t)ELF_HDR_SIZE);
-    }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_u16(&out, 0u); /* e_phentsize */
-    }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_u16(&out, 0u); /* e_phnum */
-    }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_u16(&out, (uint16_t)ELF_SHDR_SIZE);
-    }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_u16(&out, (uint16_t)shnum);
-    }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_u16(&out, 7u); /* e_shstrndx */
-    }
-    for (int g = 0; rc == ELF_EXEC_OK && g < 3; g++) {
-        rc = buf_pad_to(&out, sh[1 + g].offset);
-        if (rc == ELF_EXEC_OK && sh[1 + g].size > 0u) {
-            rc = buf_put(&out, gbuf[g], (size_t)sh[1 + g].size);
+    if (rc == ELF_EXEC_OK) rc = buf_u32(&out, 1u);
+    if (rc == ELF_EXEC_OK) rc = buf_u64(&out, 0u);
+    if (rc == ELF_EXEC_OK) rc = buf_u64(&out, 0u);
+    if (rc == ELF_EXEC_OK) rc = buf_u64(&out, shoff64);
+    if (rc == ELF_EXEC_OK) rc = buf_u32(&out, 0u);
+    if (rc == ELF_EXEC_OK) rc = buf_u16(&out, (uint16_t)ELF_HDR_SIZE);
+    if (rc == ELF_EXEC_OK) rc = buf_u16(&out, 0u);
+    if (rc == ELF_EXEC_OK) rc = buf_u16(&out, 0u);
+    if (rc == ELF_EXEC_OK) rc = buf_u16(&out, (uint16_t)ELF_SHDR_SIZE);
+    if (rc == ELF_EXEC_OK) rc = buf_u16(&out, (uint16_t)shnum);
+    if (rc == ELF_EXEC_OK) rc = buf_u16(&out, (uint16_t)shstr_sec);
+    for (int k = 0; rc == ELF_EXEC_OK && k < 4; k++) {
+        int g = data_groups[k];
+        if (sh_idx[g] == 0u) {
+            continue;
+        }
+        uint32_t si = sh_idx[g];
+        rc = buf_pad_to(&out, sh[si].offset);
+        if (rc == ELF_EXEC_OK && sh[si].size > 0u) {
+            rc = buf_put(&out, gbuf[g], (size_t)sh[si].size);
         }
     }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_pad_to(&out, sh[5].offset);
+    if (rc == ELF_EXEC_OK) rc = buf_pad_to(&out, sh[symtab_sec].offset);
+    if (rc == ELF_EXEC_OK) rc = buf_put(&out, symtab.data, symtab.len);
+    if (rc == ELF_EXEC_OK) rc = buf_pad_to(&out, sh[strtab_sec].offset);
+    if (rc == ELF_EXEC_OK) rc = buf_put(&out, strtab.data, strtab.len);
+    if (rc == ELF_EXEC_OK) rc = buf_pad_to(&out, sh[shstr_sec].offset);
+    if (rc == ELF_EXEC_OK) rc = buf_put(&out, shstr.data, shstr.len);
+    if (rc == ELF_EXEC_OK && versym_sec != 0u) {
+        rc = buf_pad_to(&out, sh[versym_sec].offset);
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_put(&out, versym_buf.data, versym_buf.len);
+        }
     }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_put(&out, symtab.data, symtab.len);
+    if (rc == ELF_EXEC_OK && verdef_sec != 0u) {
+        rc = buf_pad_to(&out, sh[verdef_sec].offset);
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_put(&out, verdef_data, (size_t)verdef_size);
+        }
+        if (rc == ELF_EXEC_OK && verdef_str_sec != 0u) {
+            rc = buf_pad_to(&out, sh[verdef_str_sec].offset);
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_put(&out, verdef_str, (size_t)verdef_str_size);
+            }
+        }
     }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_pad_to(&out, sh[6].offset);
+    if (rc == ELF_EXEC_OK && verneed_sec != 0u) {
+        rc = buf_pad_to(&out, sh[verneed_sec].offset);
+        if (rc == ELF_EXEC_OK) {
+            rc = buf_put(&out, verneed_data, (size_t)verneed_size);
+        }
+        if (rc == ELF_EXEC_OK && verneed_str_sec != 0u) {
+            rc = buf_pad_to(&out, sh[verneed_str_sec].offset);
+            if (rc == ELF_EXEC_OK) {
+                rc = buf_put(&out, verneed_str, (size_t)verneed_str_size);
+            }
+        }
     }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_put(&out, strtab.data, strtab.len);
-    }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_pad_to(&out, sh[7].offset);
-    }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_put(&out, shstr.data, shstr.len);
-    }
-    for (int g = 0; rc == ELF_EXEC_OK && g < 3; g++) {
+    for (int g = 0; rc == ELF_EXEC_OK && g < GRP_COUNT; g++) {
         if (!has_rela[g]) {
             continue;
         }
@@ -10511,9 +11185,7 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
             rc = buf_put(&out, rela[g].data, rela[g].len);
         }
     }
-    if (rc == ELF_EXEC_OK) {
-        rc = buf_pad_to(&out, shoff64);
-    }
+    if (rc == ELF_EXEC_OK) rc = buf_pad_to(&out, shoff64);
     for (uint32_t i = 0; rc == ELF_EXEC_OK && i < shnum; i++) {
         rc = buf_shdr(&out, &sh[i]);
     }
@@ -10528,8 +11200,9 @@ static int link_relocatable(LinkCtx *ctx, uint8_t **out_buf, size_t *out_len)
     *out_len = out.len;
 
 fail:
+    buf_free(&versym_buf);
     buf_free(&shstr);
-    for (int g = 0; g < 3; g++) {
+    for (int g = 0; g < GRP_COUNT; g++) {
         buf_free(&rela[g]);
     }
     buf_free(&symtab);
@@ -10619,6 +11292,9 @@ int elf_link(const ElfLinkObject *objects, size_t object_count,
             ctx_free(&ctx);
             return rc;
         }
+    }
+    if (rc == ELF_EXEC_OK) {
+        rc = finalize_tls_layout(&ctx);
     }
     if (rc == ELF_EXEC_OK) {
         for (size_t i = 0; i < opts->script_symbol_count; i++) {

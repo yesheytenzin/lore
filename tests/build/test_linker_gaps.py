@@ -62,6 +62,126 @@ def parse_dynamic_tags(data):
     return info, tags
 
 
+
+def build_custom_obj(machine, sections, symbols, relocs):
+    """Minimal ET_REL builder supporting extra sections (.tdata/.tbss,
+    .gnu.version*) for TLS and symbol-versioning tests."""
+    SHT_PROGBITS = 1
+    SHT_SYMTAB = 2
+    SHT_STRTAB = 3
+    SHT_RELA = 4
+    SHT_NOBITS = 8
+    sec_index = {sec["name"]: i + 1 for i, sec in enumerate(sections)}
+    blob = bytearray(b"\0" * 64)
+    sec_off = {}
+    for sec in sections:
+        align = sec.get("align", 1)
+        blob.extend(b"\0" * ((-len(blob)) % align))
+        sec_off[sec["name"]] = len(blob)
+        if sec.get("type", SHT_PROGBITS) != SHT_NOBITS:
+            blob.extend(sec.get("data", b""))
+    strtab = bytearray(b"\0")
+
+    def addstr(name):
+        if not name:
+            return 0
+        off = len(strtab)
+        strtab.extend(name.encode() + b"\0")
+        return off
+
+    ordered = sorted(symbols, key=lambda x: 0 if x.get("bind") == "local"
+                     else 1)
+    bindv = {"local": 0, "global": 1, "weak": 2}
+    typev = {"notype": 0, "object": 1, "func": 2, "section": 3, "tls": 6}
+    symtab = bytearray(b"\0" * 24)
+    sym_index = {}
+    for idx, sym in enumerate(ordered, 1):
+        name_off = addstr(sym["name"])
+        info = (bindv[sym.get("bind", "global")] << 4) | \
+            typev[sym.get("type", "notype")]
+        sec = sym["sec"]
+        if sec == "undef":
+            shndx, value = 0, 0
+        elif sec == "abs":
+            shndx, value = 0xFFF1, sym.get("value", 0)
+        else:
+            shndx = sec_index[sec]
+            value = sym.get("value", 0)
+        symtab.extend(struct.pack("<IBBHQQ", name_off, info, 0, shndx,
+                                  value, sym.get("size", 0)))
+        sym_index[sym["name"]] = idx
+    first_global = 1 + sum(1 for x in symbols
+                           if x.get("bind") == "local")
+    symtab_off = len(blob)
+    blob.extend(symtab)
+    strtab_off = len(blob)
+    blob.extend(strtab)
+    shstr = bytearray(b"\0")
+
+    def addsh(name):
+        off = len(shstr)
+        shstr.extend(name.encode() + b"\0")
+        return off
+
+    names = {sec["name"]: addsh(sec["name"]) for sec in sections}
+    names[".symtab"] = addsh(".symtab")
+    names[".strtab"] = addsh(".strtab")
+    names[".shstrtab"] = addsh(".shstrtab")
+    grouped = {}
+    for rel in relocs:
+        grouped.setdefault(rel["target"], []).append(rel)
+    rela_defs = []
+    for target, rels in grouped.items():
+        rname = ".rela." + target
+        names[rname] = addsh(rname)
+        payload = bytearray()
+        for rel in rels:
+            info = (sym_index[rel["sym"]] << 32) | rel["type"]
+            payload.extend(struct.pack("<QQq", rel["offset"], info,
+                                       rel.get("addend", 0)))
+        rela_defs.append((rname, target, bytes(payload)))
+    shstr_off = len(blob)
+    blob.extend(shstr)
+    rela_off = []
+    for rname, target, payload in rela_defs:
+        blob.extend(b"\0" * ((-len(blob)) % 8))
+        rela_off.append((rname, target, len(blob), len(payload)))
+        blob.extend(payload)
+    blob.extend(b"\0" * ((-len(blob)) % 8))
+    shoff = len(blob)
+    n_sec = len(sections)
+    symtab_idx = n_sec + 1
+    strtab_idx = n_sec + 2
+    shstr_idx = n_sec + 3
+    shdrs = [struct.pack("<IIQQQQIIQQ", 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)]
+    for sec in sections:
+        typ = sec.get("type", SHT_PROGBITS)
+        size = sec.get("size", len(sec.get("data", b"")))
+        shdrs.append(struct.pack(
+            "<IIQQQQIIQQ", names[sec["name"]], typ,
+            sec.get("flags", 0), 0, sec_off[sec["name"]], size, 0, 0,
+            sec.get("align", 1), sec.get("entsize", 0)))
+    shdrs.append(struct.pack(
+        "<IIQQQQIIQQ", names[".symtab"], SHT_SYMTAB, 0, 0, symtab_off,
+        len(symtab), strtab_idx, first_global, 8, 24))
+    shdrs.append(struct.pack(
+        "<IIQQQQIIQQ", names[".strtab"], SHT_STRTAB, 0, 0, strtab_off,
+        len(strtab), 0, 0, 1, 0))
+    shdrs.append(struct.pack(
+        "<IIQQQQIIQQ", names[".shstrtab"], SHT_STRTAB, 0, 0, shstr_off,
+        len(shstr), 0, 0, 1, 0))
+    for rname, target, off, size in rela_off:
+        shdrs.append(struct.pack(
+            "<IIQQQQIIQQ", names[rname], SHT_RELA, 0x40, 0, off, size,
+            symtab_idx, sec_index[target], 8, 24))
+    blob.extend(b"".join(shdrs))
+    hdr = b"\x7fELF\x02\x01\x01" + b"\0" * 9 + struct.pack(
+        "<HHIQQQIHHHHHH", 1, machine, 1, 0, 0, shoff, 0, 64, 0, 0, 64,
+        len(shdrs), shstr_idx)
+    blob[:64] = hdr
+    return bytes(blob)
+
+
 def main():
     ensure_lang()
     cc = os.environ.get("CC", "cc")
@@ -552,6 +672,177 @@ def main():
         if ientry < 0x401000 or ientry >= 0x402000:
             fail(f"INCLUDE .text placement ignored: {hex(ientry)}")
         print("PASS: linker script INCLUDE/MEMORY/wildcards")
+
+
+        # ---- 12. TLS sections / PT_TLS / local-exec relocations ----
+        SHF_ALLOC = 2
+        SHF_WRITE = 1
+        SHF_EXECINSTR = 4
+        SHF_TLS = 0x400
+        x86_tls = build_custom_obj(
+            62,
+            [{"name": ".text", "flags": SHF_ALLOC | SHF_EXECINSTR,
+              "data": b"\0" * 8, "align": 16},
+             {"name": ".tdata",
+              "flags": SHF_ALLOC | SHF_WRITE | SHF_TLS,
+              "data": struct.pack("<I", 0x12345678), "align": 8},
+             {"name": ".tbss", "type": 8,
+              "flags": SHF_ALLOC | SHF_WRITE | SHF_TLS,
+              "size": 4, "align": 8}],
+            [{"name": "_start", "sec": ".text", "value": 0, "size": 8,
+              "bind": "global", "type": "func"},
+             {"name": "tls_a", "sec": ".tdata", "value": 0, "size": 4,
+              "bind": "global", "type": "tls"},
+             {"name": "tls_b", "sec": ".tbss", "value": 0, "size": 4,
+              "bind": "global", "type": "tls"}],
+            [{"target": ".text", "offset": 0, "sym": "tls_a",
+              "type": 23, "addend": 0},
+             {"target": ".text", "offset": 4, "sym": "tls_b",
+              "type": 23, "addend": 0}])
+        x86_tls_o = tmp / "x86_tls.o"
+        x86_tls_o.write_bytes(x86_tls)
+        x86_tls_exe = tmp / "x86_tls.exe"
+        run_cmd([LANG, "link", "-o", x86_tls_exe, x86_tls_o])
+        data = x86_tls_exe.read_bytes()
+        info = T.parse_elf(data)
+        tls_ph = [p for p in info["phdrs"] if p["type"] == 7]
+        if not tls_ph:
+            fail("TLS executable missing PT_TLS")
+        tp = tls_ph[0]
+        if tp["filesz"] != 4 or tp["memsz"] != 16 or tp["align"] != 8:
+            fail(f"PT_TLS geometry wrong: {tp}")
+        if data[tp["offset"]:tp["offset"] + 4] != \
+                struct.pack("<I", 0x12345678):
+            fail("PT_TLS template bytes wrong")
+        rx = [p for p in info["phdrs"] if p["type"] == 1 and
+              p["flags"] == 5][0]
+        text_off = rx["offset"] + info["entry"] - rx["vaddr"]
+        got = struct.unpack_from("<ii", data, text_off)
+        if got != (-16, -8):
+            fail(f"x86 TPOFF32 values wrong: {got}, expected (-16, -8)")
+        x86_tls_rel = tmp / "x86_tls.rel.o"
+        run_cmd([LANG, "link", "--relocatable", "-o", x86_tls_rel,
+                 x86_tls_o])
+        rinfo = T.parse_elf(x86_tls_rel.read_bytes())
+        tdata = [x for x in rinfo["sections"] if x["name"] == ".tdata"]
+        tbss = [x for x in rinfo["sections"] if x["name"] == ".tbss"]
+        if not tdata or not tbss or not (tdata[0]["flags"] & SHF_TLS) or \
+                not (tbss[0]["flags"] & SHF_TLS):
+            fail("relocatable TLS output lacks .tdata/.tbss TLS sections")
+        if tdata[0]["size"] != 4 or tbss[0]["size"] != 4:
+            fail("relocatable TLS section sizes wrong")
+        rtypes = [r["type"] for r in rinfo["relas"].get(".rela.text", [])]
+        if rtypes != [23, 23]:
+            fail(f"relocatable TLS relocations lost: {rtypes}")
+        print("PASS: x86-64 TLS PT_TLS image and relocations")
+
+        # AArch64 local-exec TLSLE HI12/LO12_NC relocations.
+        arm_tls = build_custom_obj(
+            183,
+            [{"name": ".text", "flags": SHF_ALLOC | SHF_EXECINSTR,
+              "data": struct.pack("<II", 0x91000000, 0x91000000),
+              "align": 16},
+             {"name": ".tdata",
+              "flags": SHF_ALLOC | SHF_WRITE | SHF_TLS,
+              "data": struct.pack("<I", 9), "align": 8},
+             {"name": ".tbss", "type": 8,
+              "flags": SHF_ALLOC | SHF_WRITE | SHF_TLS,
+              "size": 4, "align": 8}],
+            [{"name": "_start", "sec": ".text", "value": 0, "size": 8,
+              "bind": "global", "type": "func"},
+             {"name": "tls_a", "sec": ".tdata", "value": 0, "size": 4,
+              "bind": "global", "type": "tls"},
+             {"name": "tls_b", "sec": ".tbss", "value": 0, "size": 4,
+              "bind": "global", "type": "tls"}],
+            [{"target": ".text", "offset": 0, "sym": "tls_a",
+              "type": 549, "addend": 0},
+             {"target": ".text", "offset": 4, "sym": "tls_b",
+              "type": 551, "addend": 0}])
+        arm_tls_o = tmp / "arm_tls.o"
+        arm_tls_o.write_bytes(arm_tls)
+        arm_tls_exe = tmp / "arm_tls.exe"
+        run_cmd([LANG, "link", "-o", arm_tls_exe, arm_tls_o])
+        adata = arm_tls_exe.read_bytes()
+        ainfo = T.parse_elf(adata)
+        atp = [p for p in ainfo["phdrs"] if p["type"] == 7]
+        if not atp or atp[0]["filesz"] != 4 or atp[0]["memsz"] != 16:
+            fail(f"AArch64 PT_TLS wrong: {atp}")
+        arx = [p for p in ainfo["phdrs"] if p["type"] == 1 and
+               p["flags"] == 5][0]
+        atoff = arx["offset"] + ainfo["entry"] - arx["vaddr"]
+        i0, i1 = struct.unpack_from("<II", adata, atoff)
+        if ((i0 >> 10) & 0xfff) != 0 or ((i1 >> 10) & 0xfff) != 8:
+            fail(f"AArch64 TLSLE immediates wrong: {i0:#x} {i1:#x}")
+        arm_tls_rel = tmp / "arm_tls.rel.o"
+        run_cmd([LANG, "link", "--relocatable", "-o", arm_tls_rel,
+                 arm_tls_o])
+        arinfo = T.parse_elf(arm_tls_rel.read_bytes())
+        artypes = [r["type"] for r in
+                   arinfo["relas"].get(".rela.text", [])]
+        if artypes != [549, 551]:
+            fail(f"AArch64 relocatable TLS relocs lost: {artypes}")
+        print("PASS: AArch64 TLSLE PT_TLS image and relocations")
+
+        # ---- 13. Versioned relocatable ET_REL input handling ----
+        SHT_GNU_VERSYM = 0x6fffffff
+        v1 = build_custom_obj(
+            62,
+            [{"name": ".text", "flags": SHF_ALLOC | SHF_EXECINSTR,
+              "data": b"\xc3" * 8, "align": 16},
+             {"name": ".gnu.version", "type": SHT_GNU_VERSYM,
+              "flags": SHF_ALLOC, "data": struct.pack("<HHH", 0, 2, 2),
+              "align": 2, "entsize": 2}],
+            [{"name": "main", "sec": ".text", "value": 0, "size": 1,
+              "bind": "global", "type": "func"},
+             {"name": "foo@V1", "sec": ".text", "value": 4, "size": 1,
+              "bind": "global", "type": "func"}],
+            [])
+        v2 = build_custom_obj(
+            62,
+            [{"name": ".text", "flags": SHF_ALLOC | SHF_EXECINSTR,
+              "data": b"\x90\x90\x90\x90\x90", "align": 16}],
+            [{"name": "call_foo", "sec": ".text", "value": 0, "size": 5,
+              "bind": "global", "type": "func"},
+             {"name": "foo@V1", "sec": "undef", "bind": "global",
+              "type": "func"}],
+            [{"target": ".text", "offset": 1, "sym": "foo@V1",
+              "type": 4, "addend": -4}])
+        v1o = tmp / "ver1.o"
+        v2o = tmp / "ver2.o"
+        v1o.write_bytes(v1)
+        v2o.write_bytes(v2)
+        vrel = tmp / "ver.rel.o"
+        run_cmd([LANG, "link", "--relocatable", "-o", vrel, v1o, v2o])
+        vinfo = T.parse_elf(vrel.read_bytes())
+        if not any(s["name"] == ".gnu.version" and
+                   s["type"] == SHT_GNU_VERSYM
+                   for s in vinfo["sections"]):
+            fail("versioned relocatable input lost .gnu.version metadata")
+        if not vinfo["relas"].get(".rela.text"):
+            fail("versioned relocatable input lost relocations")
+        v_exe = tmp / "ver.exe"
+        run_cmd([LANG, "link", "-o", v_exe, v1o, v2o])
+        print("PASS: versioned ET_REL input metadata, bindings, relocations")
+
+        # ---- 14. .bss relocations in GC/relocatable linking ----
+        bss_o = T.Obj()
+        bss_o.text = bytes([0x31, 0xc0, 0xc3])
+        bss_o.bss_size = 8
+        bss_o.sym("main", "text", 0, 3, "global", "func")
+        bss_o.sym("bss_obj", "bss", 0, 8, "global", "object")
+        bss_o.reloc("bss", 0, "main", T.R_X86_64_64, 0)
+        bss_path = tmp / "bss_ok.o"
+        bss_path.write_bytes(bss_o.build())
+        bss_rel = tmp / "bss.rel.o"
+        run_cmd([LANG, "link", "--gc-sections", "--relocatable", "-o",
+                 bss_rel, bss_path])
+        binfo = T.parse_elf(bss_rel.read_bytes())
+        if ".rela.bss" not in binfo["relas"]:
+            fail(f".bss relocation not preserved in relocatable GC: "
+                 f"{list(binfo['relas'])}")
+        if not any(s["name"] == ".bss" for s in binfo["sections"]):
+            fail(".bss removed during relocatable GC")
+        print("PASS: .bss relocation handling in GC/relocatable linking")
 
         print("ALL LINKER GAP TESTS PASSED")
     finally:
