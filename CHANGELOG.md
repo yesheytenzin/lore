@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Compact native cells on direct ARM64: array/struct construction, element/field access, copies and field/array address lowering use `LangIrNativeSlot` offsets/widths via new narrow ARM64 load/store encoders (`ldrsw`/`ldr w`/`str w`/`ldrb`/`strb`), matching direct x86-64 compact parity; `test_build_cli` compact fixture now covers signed `i32` and `bool` arrays on VM/direct/fast/ARM64/LLVM.
+
 - LLVM emitter debug fidelity: payload enums now emit a `DW_TAG_variant_part` with per-variant union/member DIEs and discriminator, non-address-taken scalar parameters/locals get `llvm.dbg.value` SSA updates, source column locations are emitted, and `LANG_LLVM_EMIT_SHARED` marks library IR for shared output with constructors; `tests/unit/test_llvm_emit.py` and `docs/llvm-pipeline.md` updated.
 
 - Compact native heap cells: `--layout=compact` now plans 1/4/8-byte native heap cells via `LangIrNativeSlot`/`lang_ir_native_*` (aliased/extern-exchanged types pinned to 8 bytes, word-rounded struct cells, packed DWARF member offsets), and the direct x86-64 backend consumes them for array/struct construction, element access, struct get/set/field-address and aggregate copies; vectorizer loops require 8-byte element cells. ARM64 encoder narrow load/store helpers added for the next slice. Layout stats, docs and `arm64_harness` encoding checks updated.

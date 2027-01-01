@@ -1135,6 +1135,12 @@ fn main() -> i32 {
     NumOpt::NoNum => { print_i32(-6); print_nl(); }
     NumOpt::HasNum(v) => { print_i32(v); print_nl(); }
   }
+  i32[3] ns = [-5, 7, -9];
+  ns[1] = ns[0] + ns[2] + 3;
+  print_i32(ns[1]); print_nl();
+  bool[3] flags = [true, false, true];
+  flags[1] = flags[0] && !flags[2];
+  print_bool(flags[1]); print_bool(flags[0]); print_nl();
   return 0;
 }
 """
