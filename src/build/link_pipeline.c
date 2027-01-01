@@ -70,6 +70,9 @@
 #define LP_DT_STRTAB 5u
 #define LP_DT_STRSZ 10u
 #define LP_DT_SONAME 14u
+#define LP_DT_VERDEF 0x6ffffffcu
+#define LP_DT_VERDEFNUM 0x6ffffffdu
+#define LP_VER_FLG_BASE 1u
 #define LP_DYN_SIZE 16u
 #define LP_PHDR_SIZE 56u
 #define LP_SHT_PROGBITS 1u
@@ -95,8 +98,16 @@
 #define LP_R_X86_64_PC32 2u
 #define LP_R_X86_64_PLT32 4u
 #define LP_R_X86_64_GOTPCREL 9u
+#define LP_R_X86_64_DTPMOD64 16u
+#define LP_R_X86_64_DTPOFF64 17u
 #define LP_R_X86_64_TPOFF64 18u
+#define LP_R_X86_64_TLSGD 19u
+#define LP_R_X86_64_TLSLD 20u
+#define LP_R_X86_64_DTPOFF32 21u
+#define LP_R_X86_64_GOTTPOFF 22u
 #define LP_R_X86_64_TPOFF32 23u
+#define LP_R_X86_64_GOTPC32_TLSDESC 34u
+#define LP_R_X86_64_TLSDESC_CALL 35u
 #define LP_R_X86_64_32 10u
 #define LP_R_X86_64_32S 11u
 #define LP_R_X86_64_PC64 24u
@@ -133,8 +144,55 @@
 #define LP_R_AARCH64_LDST32_ABS_LO12_NC 285u
 #define LP_R_AARCH64_LDST64_ABS_LO12_NC 286u
 #define LP_R_AARCH64_LDST128_ABS_LO12_NC 299u
+#define LP_R_AARCH64_TLSGD_ADR_PREL21 512u
+#define LP_R_AARCH64_TLSGD_ADR_PAGE21 513u
+#define LP_R_AARCH64_TLSGD_ADD_LO12_NC 514u
+#define LP_R_AARCH64_TLSLD_ADR_PREL21 517u
+#define LP_R_AARCH64_TLSLD_ADR_PAGE21 518u
+#define LP_R_AARCH64_TLSLD_ADD_LO12_NC 519u
+#define LP_R_AARCH64_TLSLD_LD_PREL19 522u
+#define LP_R_AARCH64_TLSLD_ADD_DTPREL_HI12 528u
+#define LP_R_AARCH64_TLSLD_ADD_DTPREL_LO12 529u
+#define LP_R_AARCH64_TLSLD_ADD_DTPREL_LO12_NC 530u
+#define LP_R_AARCH64_TLSLD_LDST8_DTPREL_LO12 531u
+#define LP_R_AARCH64_TLSLD_LDST8_DTPREL_LO12_NC 532u
+#define LP_R_AARCH64_TLSLD_LDST16_DTPREL_LO12 533u
+#define LP_R_AARCH64_TLSLD_LDST16_DTPREL_LO12_NC 534u
+#define LP_R_AARCH64_TLSLD_LDST32_DTPREL_LO12 535u
+#define LP_R_AARCH64_TLSLD_LDST32_DTPREL_LO12_NC 536u
+#define LP_R_AARCH64_TLSLD_LDST64_DTPREL_LO12 537u
+#define LP_R_AARCH64_TLSLD_LDST64_DTPREL_LO12_NC 538u
+#define LP_R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21 541u
+#define LP_R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC 542u
+#define LP_R_AARCH64_TLSIE_LD_GOTTPREL_PREL19 543u
+#define LP_R_AARCH64_TLSLE_MOVW_TPREL_G2 544u
+#define LP_R_AARCH64_TLSLE_MOVW_TPREL_G1 545u
+#define LP_R_AARCH64_TLSLE_MOVW_TPREL_G1_NC 546u
+#define LP_R_AARCH64_TLSLE_MOVW_TPREL_G0 547u
+#define LP_R_AARCH64_TLSLE_MOVW_TPREL_G0_NC 548u
 #define LP_R_AARCH64_TLSLE_ADD_TPREL_HI12 549u
+#define LP_R_AARCH64_TLSLE_ADD_TPREL_LO12 550u
 #define LP_R_AARCH64_TLSLE_ADD_TPREL_LO12_NC 551u
+#define LP_R_AARCH64_TLSLE_LDST8_TPREL_LO12 552u
+#define LP_R_AARCH64_TLSLE_LDST8_TPREL_LO12_NC 553u
+#define LP_R_AARCH64_TLSLE_LDST16_TPREL_LO12 554u
+#define LP_R_AARCH64_TLSLE_LDST16_TPREL_LO12_NC 555u
+#define LP_R_AARCH64_TLSLE_LDST32_TPREL_LO12 556u
+#define LP_R_AARCH64_TLSLE_LDST32_TPREL_LO12_NC 557u
+#define LP_R_AARCH64_TLSLE_LDST64_TPREL_LO12 558u
+#define LP_R_AARCH64_TLSLE_LDST64_TPREL_LO12_NC 559u
+#define LP_R_AARCH64_TLSDESC_LD_PREL19 560u
+#define LP_R_AARCH64_TLSDESC_ADR_PREL21 561u
+#define LP_R_AARCH64_TLSDESC_ADR_PAGE21 562u
+#define LP_R_AARCH64_TLSDESC_LD64_LO12 563u
+#define LP_R_AARCH64_TLSDESC_ADD_LO12 564u
+#define LP_R_AARCH64_TLSDESC_LDR 567u
+#define LP_R_AARCH64_TLSDESC_ADD 568u
+#define LP_R_AARCH64_TLSDESC_CALL 569u
+#define LP_R_AARCH64_TLSLE_LDST128_TPREL_LO12 570u
+#define LP_R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC 571u
+#define LP_R_AARCH64_TLSLD_LDST128_DTPREL_LO12 572u
+#define LP_R_AARCH64_TLSLD_LDST128_DTPREL_LO12_NC 573u
 #define LP_R_AARCH64_MOVW_PREL_G0 287u
 #define LP_R_AARCH64_MOVW_PREL_G0_NC 288u
 #define LP_R_AARCH64_MOVW_PREL_G1 289u
@@ -631,6 +689,8 @@ static uint64_t lp_reloc_width_x86(uint32_t type) {
     switch (type) {
     case LP_R_X86_64_64:
     case LP_R_X86_64_PC64:
+    case LP_R_X86_64_DTPMOD64:
+    case LP_R_X86_64_DTPOFF64:
     case LP_R_X86_64_TPOFF64:
         return 8u;
     case LP_R_X86_64_PC32:
@@ -640,8 +700,15 @@ static uint64_t lp_reloc_width_x86(uint32_t type) {
     case LP_R_X86_64_32S:
     case LP_R_X86_64_GOTPCRELX:
     case LP_R_X86_64_REX_GOTPCRELX:
+    case LP_R_X86_64_TLSGD:
+    case LP_R_X86_64_TLSLD:
+    case LP_R_X86_64_DTPOFF32:
+    case LP_R_X86_64_GOTTPOFF:
     case LP_R_X86_64_TPOFF32:
+    case LP_R_X86_64_GOTPC32_TLSDESC:
         return 4u;
+    case LP_R_X86_64_TLSDESC_CALL:
+        return 1u;
     default:
         return 0u;
     }
@@ -696,8 +763,55 @@ static uint64_t lp_reloc_width_arm64(uint32_t type) {
     case LP_R_AARCH64_ADR_GOT_PAGE:
     case LP_R_AARCH64_LD64_GOT_LO12_NC:
     case LP_R_AARCH64_LD64_GOTPAGE_LO15:
+    case LP_R_AARCH64_TLSGD_ADR_PREL21:
+    case LP_R_AARCH64_TLSGD_ADR_PAGE21:
+    case LP_R_AARCH64_TLSGD_ADD_LO12_NC:
+    case LP_R_AARCH64_TLSLD_ADR_PREL21:
+    case LP_R_AARCH64_TLSLD_ADR_PAGE21:
+    case LP_R_AARCH64_TLSLD_ADD_LO12_NC:
+    case LP_R_AARCH64_TLSLD_LD_PREL19:
+    case LP_R_AARCH64_TLSLD_ADD_DTPREL_HI12:
+    case LP_R_AARCH64_TLSLD_ADD_DTPREL_LO12:
+    case LP_R_AARCH64_TLSLD_ADD_DTPREL_LO12_NC:
+    case LP_R_AARCH64_TLSLD_LDST8_DTPREL_LO12:
+    case LP_R_AARCH64_TLSLD_LDST8_DTPREL_LO12_NC:
+    case LP_R_AARCH64_TLSLD_LDST16_DTPREL_LO12:
+    case LP_R_AARCH64_TLSLD_LDST16_DTPREL_LO12_NC:
+    case LP_R_AARCH64_TLSLD_LDST32_DTPREL_LO12:
+    case LP_R_AARCH64_TLSLD_LDST32_DTPREL_LO12_NC:
+    case LP_R_AARCH64_TLSLD_LDST64_DTPREL_LO12:
+    case LP_R_AARCH64_TLSLD_LDST64_DTPREL_LO12_NC:
+    case LP_R_AARCH64_TLSLD_LDST128_DTPREL_LO12:
+    case LP_R_AARCH64_TLSLD_LDST128_DTPREL_LO12_NC:
+    case LP_R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21:
+    case LP_R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC:
+    case LP_R_AARCH64_TLSIE_LD_GOTTPREL_PREL19:
+    case LP_R_AARCH64_TLSLE_MOVW_TPREL_G2:
+    case LP_R_AARCH64_TLSLE_MOVW_TPREL_G1:
+    case LP_R_AARCH64_TLSLE_MOVW_TPREL_G1_NC:
+    case LP_R_AARCH64_TLSLE_MOVW_TPREL_G0:
+    case LP_R_AARCH64_TLSLE_MOVW_TPREL_G0_NC:
     case LP_R_AARCH64_TLSLE_ADD_TPREL_HI12:
+    case LP_R_AARCH64_TLSLE_ADD_TPREL_LO12:
     case LP_R_AARCH64_TLSLE_ADD_TPREL_LO12_NC:
+    case LP_R_AARCH64_TLSLE_LDST8_TPREL_LO12:
+    case LP_R_AARCH64_TLSLE_LDST8_TPREL_LO12_NC:
+    case LP_R_AARCH64_TLSLE_LDST16_TPREL_LO12:
+    case LP_R_AARCH64_TLSLE_LDST16_TPREL_LO12_NC:
+    case LP_R_AARCH64_TLSLE_LDST32_TPREL_LO12:
+    case LP_R_AARCH64_TLSLE_LDST32_TPREL_LO12_NC:
+    case LP_R_AARCH64_TLSLE_LDST64_TPREL_LO12:
+    case LP_R_AARCH64_TLSLE_LDST64_TPREL_LO12_NC:
+    case LP_R_AARCH64_TLSLE_LDST128_TPREL_LO12:
+    case LP_R_AARCH64_TLSLE_LDST128_TPREL_LO12_NC:
+    case LP_R_AARCH64_TLSDESC_LD_PREL19:
+    case LP_R_AARCH64_TLSDESC_ADR_PREL21:
+    case LP_R_AARCH64_TLSDESC_ADR_PAGE21:
+    case LP_R_AARCH64_TLSDESC_LD64_LO12:
+    case LP_R_AARCH64_TLSDESC_ADD_LO12:
+    case LP_R_AARCH64_TLSDESC_LDR:
+    case LP_R_AARCH64_TLSDESC_ADD:
+    case LP_R_AARCH64_TLSDESC_CALL:
         return 4u;
     default:
         return 0u;
@@ -1660,10 +1774,8 @@ static void lp_diag_unsupported_relocs(const LangLinkOptions *opts,
                 lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
                              LANG_LINK_ERR_UNSUPPORTED, oi, obj->name,
                              is_tls
-                                 ? "TLS relocation type %u in section '%s' "
-                                   "at offset 0x%llx is not supported "
-                                   "(thread-local storage is not implemented "
-                                   "by the built-in linker)"
+                                 ? "unsupported TLS relocation type %u in "
+                                   "section '%s' at offset 0x%llx"
                                  : "unsupported relocation type %u in "
                                    "section '%s' at offset 0x%llx",
                              type, sec_name, (unsigned long long)r_offset);
@@ -2855,11 +2967,12 @@ static void lp_diag_unsupported_info(const LangLinkOptions *opts,
     if (is_tls) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
                      LANG_LINK_ERR_UNSUPPORTED, oi, oname,
-                     "TLS relocation type %u in section '%s' at offset "
-                     "0x%llx for symbol '%s' is not supported (thread-local "
-                     "storage is not implemented by the built-in linker)",
+                     "TLS relocation %s (type %u) in section '%s' at offset "
+                     "0x%llx for symbol '%s': %s",
+                     lp_reloc_name(views, count, oi, info->reloc_type),
                      info->reloc_type, sec,
-                     (unsigned long long)info->section_offset, sym);
+                     (unsigned long long)info->section_offset, sym,
+                     info->detail);
     } else {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
                      LANG_LINK_ERR_UNSUPPORTED, oi, oname,
@@ -2917,6 +3030,12 @@ typedef struct {
     size_t filtered_count;
     char **needed;
     size_t needed_count;
+    ElfLinkSharedVer *shared_vers;
+    size_t shared_ver_count;
+    size_t shared_ver_cap;
+    char **shared_ver_owned;
+    size_t shared_ver_owned_count;
+    size_t shared_ver_owned_cap;
 } LpSharedInputs;
 
 static void lp_shared_inputs_free(LpSharedInputs *si) {
@@ -2929,8 +3048,137 @@ static void lp_shared_inputs_free(LpSharedInputs *si) {
         }
         free(si->needed);
     }
+    if (si->shared_ver_owned != NULL) {
+        for (size_t i = 0u; i < si->shared_ver_owned_count; i++) {
+            free(si->shared_ver_owned[i]);
+        }
+        free(si->shared_ver_owned);
+    }
+    free(si->shared_vers);
     free(si->filtered);
     memset(si, 0, sizeof *si);
+}
+
+static int lp_shared_inputs_add_ver(LpSharedInputs *si, const char *library,
+                                    const char *version) {
+    if (si == NULL || library == NULL || version == NULL ||
+        version[0] == '\0') {
+        return LANG_LINK_OK;
+    }
+    for (size_t i = 0u; i < si->shared_ver_count; i++) {
+        if (strcmp(si->shared_vers[i].library, library) == 0 &&
+            strcmp(si->shared_vers[i].version, version) == 0) {
+            return LANG_LINK_OK;
+        }
+    }
+    if (si->shared_ver_owned_count == si->shared_ver_owned_cap) {
+        size_t ncap =
+            si->shared_ver_owned_cap == 0u ? 8u : si->shared_ver_owned_cap * 2u;
+        char **p = (char **)realloc(si->shared_ver_owned, ncap * sizeof *p);
+        if (p == NULL) {
+            return LANG_LINK_ERR_NOMEM;
+        }
+        si->shared_ver_owned = p;
+        si->shared_ver_owned_cap = ncap;
+    }
+    if (si->shared_ver_count == si->shared_ver_cap) {
+        size_t ncap = si->shared_ver_cap == 0u ? 8u : si->shared_ver_cap * 2u;
+        ElfLinkSharedVer *vp = (ElfLinkSharedVer *)realloc(
+            si->shared_vers, ncap * sizeof *vp);
+        if (vp == NULL) {
+            return LANG_LINK_ERR_NOMEM;
+        }
+        si->shared_vers = vp;
+        si->shared_ver_cap = ncap;
+    }
+    size_t vlen = strlen(version);
+    char *vcopy = (char *)malloc(vlen + 1u);
+    if (vcopy == NULL) {
+        return LANG_LINK_ERR_NOMEM;
+    }
+    memcpy(vcopy, version, vlen + 1u);
+    si->shared_ver_owned[si->shared_ver_owned_count++] = vcopy;
+    si->shared_vers[si->shared_ver_count].library = library;
+    si->shared_vers[si->shared_ver_count].version = vcopy;
+    si->shared_ver_count++;
+    return LANG_LINK_OK;
+}
+
+static int lp_shared_vaddr_to_off(const uint8_t *data, size_t size,
+                                  uint64_t phoff, uint16_t phentsize,
+                                  uint16_t phnum, uint64_t vaddr,
+                                  uint64_t need_len, uint64_t *out_off) {
+    for (uint16_t i = 0u; i < phnum; i++) {
+        const uint8_t *p =
+            data + (size_t)phoff + (size_t)i * (size_t)phentsize;
+        if (lp_rd32(p) != (uint32_t)LP_PT_LOAD) {
+            continue;
+        }
+        uint64_t off = lp_rd64(p + 8);
+        uint64_t seg_va = lp_rd64(p + 16);
+        uint64_t filesz = lp_rd64(p + 32);
+        if (vaddr >= seg_va && vaddr - seg_va <= filesz &&
+            need_len <= filesz - (vaddr - seg_va)) {
+            uint64_t diff = vaddr - seg_va;
+            if (diff <= UINT64_MAX - off) {
+                uint64_t foff = off + diff;
+                if (foff <= (uint64_t)size &&
+                    need_len <= (uint64_t)size - foff) {
+                    *out_off = foff;
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+static void lp_shared_parse_verdefs(const uint8_t *data, size_t size,
+                                    uint64_t phoff, uint16_t phentsize,
+                                    uint16_t phnum, uint64_t str_off,
+                                    uint64_t strsz, uint64_t verdef_va,
+                                    uint64_t verdef_num, const char *lib_name,
+                                    LpSharedInputs *si) {
+    uint64_t vd_off = 0u;
+    if (verdef_num == 0u ||
+        !lp_shared_vaddr_to_off(data, size, phoff, phentsize, phnum,
+                                verdef_va, 20u, &vd_off)) {
+        return;
+    }
+    uint64_t pos = vd_off;
+    for (uint64_t n = 0u; n < verdef_num && n < 4096u; n++) {
+        if (pos > (uint64_t)size || (uint64_t)size - pos < 20u) {
+            break;
+        }
+        const uint8_t *p = data + (size_t)pos;
+        uint16_t vd_ver = lp_rd16(p);
+        uint16_t vd_flags = lp_rd16(p + 2u);
+        uint16_t vd_cnt = lp_rd16(p + 6u);
+        uint32_t vd_aux = lp_rd32(p + 12u);
+        uint32_t vd_next = lp_rd32(p + 16u);
+        if (vd_ver != 1u || vd_cnt == 0u) {
+            break;
+        }
+        if ((vd_flags & LP_VER_FLG_BASE) == 0u &&
+            (uint64_t)vd_aux <= (uint64_t)size - pos &&
+            (uint64_t)size - (pos + (uint64_t)vd_aux) >= 8u) {
+            uint32_t vda_name = lp_rd32(data + (size_t)(pos + vd_aux));
+            if ((uint64_t)vda_name < strsz) {
+                const uint8_t *s =
+                    data + (size_t)str_off + (size_t)vda_name;
+                size_t avail = (size_t)(strsz - (uint64_t)vda_name);
+                const uint8_t *nul = (const uint8_t *)memchr(s, 0, avail);
+                if (nul != NULL && nul != s) {
+                    (void)lp_shared_inputs_add_ver(si, lib_name,
+                                                   (const char *)s);
+                }
+            }
+        }
+        if (vd_next == 0u || (uint64_t)vd_next > (uint64_t)size - pos) {
+            break;
+        }
+        pos += (uint64_t)vd_next;
+    }
 }
 
 static int lp_input_is_shared_elf(const uint8_t *data, size_t size) {
@@ -2973,7 +3221,8 @@ static int lp_shared_basename_copy(const LangLinkInput *in, size_t index,
 }
 
 static int lp_shared_need_name(const LangLinkInput *in, size_t index,
-                               const LangLinkOptions *opts, char **out_name) {
+                               const LangLinkOptions *opts, char **out_name,
+                               LpSharedInputs *ver_sink) {
     *out_name = NULL;
     const uint8_t *data = in->data;
     size_t size = in->size;
@@ -3055,9 +3304,12 @@ static int lp_shared_need_name(const LangLinkInput *in, size_t index,
     uint64_t strtab_vaddr = 0u;
     uint64_t strsz = 0u;
     uint64_t soname_off = 0u;
+    uint64_t verdef_vaddr = 0u;
+    uint64_t verdef_num = 0u;
     int have_strtab = 0;
     int have_strsz = 0;
     int have_soname = 0;
+    int have_verdef = 0;
     size_t dn = (size_t)(dyn_size / (uint64_t)LP_DYN_SIZE);
     for (size_t i = 0u; i < dn; i++) {
         const uint8_t *p = data + (size_t)dyn_off + i * (size_t)LP_DYN_SIZE;
@@ -3075,49 +3327,42 @@ static int lp_shared_need_name(const LangLinkInput *in, size_t index,
         } else if (tag == (uint64_t)LP_DT_SONAME) {
             soname_off = val;
             have_soname = 1;
+        } else if (tag == (uint64_t)LP_DT_VERDEF) {
+            verdef_vaddr = val;
+            have_verdef = 1;
+        } else if (tag == (uint64_t)LP_DT_VERDEFNUM) {
+            verdef_num = val;
         }
+    }
+    uint64_t mapped_str_off = 0u;
+    int str_mapped = 0;
+    if (have_strtab && have_strsz && strsz > 0u) {
+        str_mapped = lp_shared_vaddr_to_off(data, size, phoff, phentsize,
+                                            phnum, strtab_vaddr, strsz,
+                                            &mapped_str_off);
     }
     if (have_soname && have_strtab && have_strsz && strsz > 0u &&
         soname_off < strsz) {
-        uint64_t str_off = 0u;
-        int mapped = 0;
-        for (uint16_t i = 0u; i < phnum; i++) {
-            const uint8_t *p =
-                data + (size_t)phoff + (size_t)i * (size_t)phentsize;
-            if (lp_rd32(p) != (uint32_t)LP_PT_LOAD) {
-                continue;
-            }
-            uint64_t off = lp_rd64(p + 8);
-            uint64_t vaddr = lp_rd64(p + 16);
-            uint64_t filesz = lp_rd64(p + 32);
-            if (strtab_vaddr >= vaddr &&
-                strtab_vaddr - vaddr <= filesz &&
-                strsz <= filesz - (strtab_vaddr - vaddr)) {
-                uint64_t diff = strtab_vaddr - vaddr;
-                if (diff <= UINT64_MAX - off) {
-                    str_off = off + diff;
-                } else {
-                    continue;
-                }
-                if (str_off <= (uint64_t)size &&
-                    strsz <= (uint64_t)size - str_off) {
-                    mapped = 1;
-                    break;
-                }
-            }
-        }
-        if (!mapped) {
+        if (!str_mapped) {
             lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
                          index, in->name,
                          "shared object DT_STRTAB is not mapped by a "
                          "PT_LOAD segment");
             return LANG_LINK_ERR_BAD_ELF;
         }
-        const uint8_t *str = data + (size_t)str_off + (size_t)soname_off;
+        const uint8_t *str =
+            data + (size_t)mapped_str_off + (size_t)soname_off;
         size_t avail = (size_t)(strsz - soname_off);
         const uint8_t *nul = (const uint8_t *)memchr(str, 0, avail);
         if (nul == NULL || nul == str) {
-            return lp_shared_basename_copy(in, index, opts, out_name);
+            int brc = lp_shared_basename_copy(in, index, opts, out_name);
+            if (brc == LANG_LINK_OK && ver_sink != NULL && have_verdef &&
+                verdef_num > 0u && str_mapped) {
+                lp_shared_parse_verdefs(data, size, phoff, phentsize, phnum,
+                                        mapped_str_off, strsz, verdef_vaddr,
+                                        verdef_num, *out_name, ver_sink);
+            }
+            return brc;
         }
         size_t n = (size_t)(nul - str);
         char *copy = (char *)malloc(n + 1u);
@@ -3130,9 +3375,22 @@ static int lp_shared_need_name(const LangLinkInput *in, size_t index,
         memcpy(copy, str, n);
         copy[n] = '\0';
         *out_name = copy;
+        if (ver_sink != NULL && have_verdef && verdef_num > 0u &&
+            str_mapped) {
+            lp_shared_parse_verdefs(data, size, phoff, phentsize, phnum,
+                                    mapped_str_off, strsz, verdef_vaddr,
+                                    verdef_num, *out_name, ver_sink);
+        }
         return LANG_LINK_OK;
     }
-    return lp_shared_basename_copy(in, index, opts, out_name);
+    int brc = lp_shared_basename_copy(in, index, opts, out_name);
+    if (brc == LANG_LINK_OK && ver_sink != NULL && have_verdef &&
+        verdef_num > 0u && str_mapped) {
+        lp_shared_parse_verdefs(data, size, phoff, phentsize, phnum,
+                                mapped_str_off, strsz, verdef_vaddr,
+                                verdef_num, *out_name, ver_sink);
+    }
+    return brc;
 }
 
 static int lp_collect_shared_inputs(const LangLinkInput *objects, size_t count,
@@ -3236,18 +3494,25 @@ static int lp_collect_shared_inputs(const LangLinkInput *objects, size_t count,
             shared_machine_index = i;
         }
         char *name = NULL;
-        rc = lp_shared_need_name(&objects[i], i, opts, &name);
+        rc = lp_shared_need_name(&objects[i], i, opts, &name, out);
         if (rc != LANG_LINK_OK) {
             break;
         }
         int dup = 0;
+        const char *canon = name;
         for (size_t k = 0u; k < ncount; k++) {
             if (strcmp(needed[k], name) == 0) {
                 dup = 1;
+                canon = needed[k];
                 break;
             }
         }
         if (dup) {
+            for (size_t sv = 0u; sv < out->shared_ver_count; sv++) {
+                if (out->shared_vers[sv].library == name) {
+                    out->shared_vers[sv].library = canon;
+                }
+            }
             free(name);
             continue;
         }
@@ -4279,43 +4544,13 @@ static int lp_script_load(const char *path, const LangLinkOptions *opts,
 /* Symbol versioning diagnostics                                          */
 /* ---------------------------------------------------------------------- */
 
-/* The built-in linker resolves dynamic symbols by name through the runtime
- * loader and does not rewrite ELF symbol versions.  Version metadata in
- * relocatable inputs (`.gnu.version*`) and explicit `name@VERSION` symbol
- * names are therefore rejected with a structured diagnostic rather than
- * silently mislinked.  Shared-object inputs (`.so`) are passed through as
- * DT_NEEDED; their `.gnu.version*` sections remain intact for the dynamic
- * loader to consume at runtime. */
+/* Validate ELF symbol versioning syntax in relocatable inputs.  Both
+ * `.gnu.version*` sections and `name@VER` / `name@@VER` symbol bindings are
+ * supported across relocatable, static, shared and dynamic links; only
+ * malformed `@` suffixes (such as `foo@`, `@VER`, or `foo@@@V1`) are
+ * rejected here. */
 static int lp_check_symbol_versioning(const LpObject *obj, size_t index,
                                       const LangLinkOptions *opts) {
-    if (opts->output_kind != LANG_LINK_OUTPUT_SHARED &&
-        opts->output_kind != LANG_LINK_OUTPUT_DYNAMIC &&
-        opts->output_kind != LANG_LINK_OUTPUT_DYNAMIC_PIE) {
-        /* Relocatable/static links preserve versioned relocatable inputs:
-         * named version bindings resolve by their literal symbol name. */
-        (void)obj;
-        (void)index;
-        return LANG_LINK_OK;
-    }
-    for (uint32_t i = 1u; i < obj->shnum; i++) {
-        LpShdr sh;
-        if (lp_shdr_at(obj, i, &sh) != LANG_LINK_OK) {
-            return LANG_LINK_OK;
-        }
-        if (sh.type == LP_SHT_GNU_VERDEF ||
-            sh.type == LP_SHT_GNU_VERNEED ||
-            sh.type == LP_SHT_GNU_VERSYM) {
-            const char *sname = "";
-            (void)lp_section_name(obj, &sh, &sname);
-            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
-                         LANG_LINK_ERR_UNSUPPORTED, index, obj->name,
-                         "input contains ELF symbol versioning section '%s'; "
-                         "versioned symbol resolution is not supported (link "
-                         "unversioned objects or a .so input)",
-                         sname);
-            return LANG_LINK_ERR_UNSUPPORTED;
-        }
-    }
     uint32_t symtab_idx = 0u, strtab_idx = 0u;
     size_t sym_count = 0u;
     LpShdr symtab_sh;
@@ -4346,14 +4581,18 @@ static int lp_check_symbol_versioning(const LpObject *obj, size_t index,
             continue;
         }
         const char *at = strchr(sym_name, '@');
-        if (at != NULL && at != sym_name) {
-            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
-                         LANG_LINK_ERR_UNSUPPORTED, index, obj->name,
-                         "versioned symbol '%s' is not supported; symbol "
-                         "versioning is only available through unversioned "
-                         "dynamic references resolved by the runtime loader",
-                         sym_name);
-            return LANG_LINK_ERR_UNSUPPORTED;
+        if (at != NULL) {
+            const char *v = at + 1;
+            if (*v == '@') {
+                v++;
+            }
+            if (at == sym_name || *v == '\0' || strchr(v, '@') != NULL) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_BAD_ELF, index, obj->name,
+                             "malformed versioned symbol name '%s'",
+                             sym_name);
+                return LANG_LINK_ERR_BAD_ELF;
+            }
         }
     }
     return LANG_LINK_OK;
@@ -4368,6 +4607,8 @@ static int lp_link_objects_core(const LangLinkInput *objects,
                                 const LangLinkOptions *opts,
                                 const char *const *needed,
                                 size_t needed_count,
+                                const ElfLinkSharedVer *shared_vers,
+                                size_t shared_ver_count,
                                 uint64_t script_text_vaddr,
                                 uint64_t script_text_align,
                                 const ElfLinkScriptSymbol *script_syms,
@@ -4511,6 +4752,8 @@ static int lp_link_objects_core(const LangLinkInput *objects,
     eopts.debug_file = opts->debug_file;
     eopts.needed_libraries = needed;
     eopts.needed_library_count = needed_count;
+    eopts.shared_versions = shared_vers;
+    eopts.shared_version_count = shared_ver_count;
     eopts.dynamic_linker = opts->dynamic_linker;
     eopts.soname = opts->soname;
     eopts.rpath = opts->rpath;
@@ -4642,7 +4885,8 @@ int lang_link_objects(const LangLinkInput *objects, size_t object_count,
         rc = lp_link_objects_core(
             use_objects, use_count, &eff,
             (const char *const *)shared_inputs.needed,
-            shared_inputs.needed_count, script.text_vaddr,
+            shared_inputs.needed_count, shared_inputs.shared_vers,
+            shared_inputs.shared_ver_count, script.text_vaddr,
             script.text_align, script_syms, script.sym_count, out_buf,
             out_len);
     }

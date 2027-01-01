@@ -208,39 +208,68 @@ The pipeline preserves the behavior of the built-in linker:
   so the resolver receives the slot address in x16.  Default output remains
   eager `BIND_NOW`.
 - **Symbol versioning**: shared/dynamic output emits `.gnu.version`
-  (`SHT_GNU_VERSYM`, `DT_VERSYM`), a single base `.gnu.version_d`
-  (`SHT_GNU_VERDEF` with `VER_FLG_BASE`, `DT_VERDEF`, `DT_VERDEFNUM=1`)
-  and, when `DT_NEEDED` libraries are present, `.gnu.version_r`
-  (`SHT_GNU_VERNEED`, `DT_VERNEED`, `DT_VERNEEDNUM`) with one weak
-  (`VER_FLG_WEAK`) version record per dependency.  All dynamic symbols use
-  the global version index 1, so named/non-default version binding and
-  per-symbol version selection are not implemented.  Shared-object `.so`
-  inputs are passed through as `DT_NEEDED` dependencies with their existing
-  version metadata intact.  Versioned ET_REL inputs are accepted for
-  relocatable and static links: `.gnu.version` entries are parsed per input
-  symbol and re-emitted for output symbols, `.gnu.version_d`/`.gnu.version_r`
-  (with their associated version string tables) are preserved in relocatable
-  output, and named `name@VERSION` bindings resolve by literal symbol name.
-  Dynamic/shared links still reject relocatable inputs carrying version
-  metadata or `name@VERSION` symbols with structured
-  `LANG_LINK_ERR_UNSUPPORTED` diagnostics instead of silently mislinking them.
+  (`SHT_GNU_VERSYM`, `DT_VERSYM`), `.gnu.version_d` (`SHT_GNU_VERDEF`,
+  `DT_VERDEF`, `DT_VERDEFNUM`) with the base version (`VER_FLG_BASE`) plus
+  all merged named version definitions and parent chains, and
+  `.gnu.version_r` (`SHT_GNU_VERNEED`, `DT_VERNEED`, `DT_VERNEEDNUM`)
+  combining merged input version needs, named undefined `name@VERSION`
+  bindings, and weak (`VER_FLG_WEAK`) entries for unversioned `DT_NEEDED`
+  dependencies.  Shared-object `.so` inputs are parsed for both `DT_SONAME`
+  and `DT_VERDEF`/`DT_VERDEFNUM` so undefined `name@VERSION` references bind
+  deterministically to the matching `DT_NEEDED` library.  Versioned `ET_REL`
+  inputs (carrying `.gnu.version`, `.gnu.version_d`, `.gnu.version_r`,
+  `name@VER`, or `name@@VER`) are accepted across relocatable, static,
+  shared, and dynamic links: multiple `.gnu.version_d`/`.gnu.version_r`
+  tables are merged deterministically with remapped `.gnu.version` indices
+  and dedicated string tables (`.gnu.version_d.str`/`.gnu.version_r.str` in
+  relocatable output, `.dynstr` in shared/dynamic output); `name@@VER`
+  defines the default version (resolving unversioned `name` and explicit
+  `name@VER` references in static links, and exported as `name` without
+  `VERSYM_HIDDEN` in `.dynsym`); `name@VER` defines a non-default hidden
+  version (`VERSYM_HIDDEN` in `.gnu.version`).  Malformed `@` suffixes and
+  corrupt version tables fail with `LANG_LINK_ERR_BAD_ELF`; undefined
+  versioned symbols without any `DT_NEEDED` library fail with
+  `LANG_LINK_ERR_UNSUPPORTED`.
 - **GNU hash**: dynamic/shared output emits a valid `.gnu.hash` section
   (`SHT_GNU_HASH`, 64-bit bloom filter, one bucket preserving the existing
   `.dynsym` order, chain end-of-bucket LSB markers) and `DT_GNU_HASH` in
   addition to the SysV `.hash`/`DT_HASH` tables.
 - **TLS**: `.tdata`/`.tbss` inputs are merged into a unified TLS image with
-  deterministic alignment; executables emit `.tdata`/`.tbss` sections and a
-  `PT_TLS` program header (`.tdata` bytes in the writable segment, `.tbss`
-  NOBITS, `p_memsz` aligned to the TLS alignment).  Local-exec relocations
-  x86-64 `R_X86_64_TPOFF64`/`TPOFF32` (offset relative to the thread pointer:
-  TLS offset minus aligned TLS memsz) and AArch64
-  `R_AARCH64_TLSLE_ADD_TPREL_HI12`/`LO12_NC` (TLS-block-relative TPREL) are
-  applied and preserved in relocatable output (`.tdata`/`.tbss` sections and
-  `.rela.tdata`/`.rela.tbss`).  Other thread-local relocation families
-  (`DTPMOD/DTPOFF/TLSGD/TLSLD/GOTTPOFF/TLSDESC/TLSDESC`, AArch64
-  `TLSGD/TLSLD/DTPMOD/DTPREL/TPREL` beyond the local-exec forms above) still
-  produce a structured `LANG_LINK_ERR_UNSUPPORTED` diagnostic naming the TLS
-  relocation type, section, offset and symbol.
+  deterministic alignment; executables, PIE, shared libraries, and dynamic
+  executables emit `.tdata`/`.tbss` sections and a `PT_TLS` program header
+  (`.tdata` bytes in the writable segment, `.tbss` NOBITS, `p_memsz` aligned
+  to the TLS alignment) and preserve `STT_TLS` symbols with TLS-block
+  offsets.  Supported TLS models for both x86-64 and AArch64:
+  - **Local-exec (LE)**: x86-64 `R_X86_64_TPOFF64`/`TPOFF32`; AArch64
+    `R_AARCH64_TLSLE_ADD_TPREL_HI12`/`LO12`/`LO12_NC`,
+    `TLSLE_LDST{8,16,32,64,128}_TPREL_LO12(_NC)`, and
+    `TLSLE_MOVW_TPREL_G0..G2(_NC)`.
+  - **Initial-exec (IE)**: x86-64 `R_X86_64_GOTTPOFF`; AArch64
+    `R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21`,
+    `TLSIE_LD64_GOTTPREL_LO12_NC`, `TLSIE_LD_GOTTPREL_PREL19`.  Static/PIE
+    links write static TP offsets into the GOT slot; shared/dynamic links
+    emit `R_X86_64_TPOFF64`/`R_AARCH64_TLS_TPREL` in `.rela.dyn` (setting
+    `DF_STATIC_TLS` in `DT_FLAGS` for shared libraries).
+  - **General-dynamic (GD)**: x86-64 `R_X86_64_TLSGD` (plus direct
+    `DTPMOD64`/`DTPOFF64`); AArch64 `R_AARCH64_TLSGD_ADR_PREL21`,
+    `TLSGD_ADR_PAGE21`, `TLSGD_ADD_LO12_NC`.  Allocates a 16-byte GOT pair
+    (`[1, dtpoff]` for static/PIE; `DTPMOD` + `DTPOFF`/`DTPREL` dynamic
+    relocations in `.rela.dyn` for shared/dynamic output).
+  - **Local-dynamic (LD)**: x86-64 `R_X86_64_TLSLD`, `DTPOFF32`/`DTPOFF64`;
+    AArch64 `R_AARCH64_TLSLD_ADR_PREL21`/`ADR_PAGE21`/`ADD_LO12_NC`/
+    `LD_PREL19`, `TLSLD_ADD_DTPREL_HI12`/`LO12`/`LO12_NC`, and
+    `TLSLD_LDST{8,16,32,64,128}_DTPREL_LO12(_NC)`.  Shares one module-wide
+    16-byte GOT pair (`[1, 0]` for static/PIE; `DTPMOD` with symbol 0 in
+    `.rela.dyn` for shared/dynamic output).
+  - **TLS descriptors (TLSDESC)**: x86-64 `R_X86_64_GOTPC32_TLSDESC` /
+    `TLSDESC_CALL`; AArch64 `R_AARCH64_TLSDESC_LD_PREL19`/`ADR_PREL21`/
+    `ADR_PAGE21`/`LD64_LO12`/`ADD_LO12` and relaxation markers
+    `TLSDESC_LDR`/`ADD`/`CALL`.  Allocates a 16-byte GOT pair and emits
+    `R_X86_64_TLSDESC`/`R_AARCH64_TLSDESC` in `.rela.dyn` for
+    shared/dynamic output.
+  Impossible combinations (such as local-exec `TPOFF32`/`TLSLE_*` inside a
+  shared library, or `TLSDESC` in a static executable without a dynamic
+  loader) fail with a structured `LANG_LINK_ERR_UNSUPPORTED` diagnostic.
 - **Interposition** (`--interpose` / `LANG_LINK_FLAG_INTERPOSE`): shared
   output routes calls to defined default-visibility functions through PLT
   stubs backed by `JUMP_SLOT` relocations (instead of direct/`RELATIVE`
@@ -640,14 +669,14 @@ merged relocatables.  Relocations implemented for executable/PIE output:
 - `--force-plt` builds 16-byte AArch64 PLT stubs for defined `CALL26`/
   `JUMP26` targets.
 
-`R_AARCH64_LD64_GOTPAGE_LO15` and TLS/GOTOFF relocation forms are not
+`R_AARCH64_LD64_GOTPAGE_LO15` and GOTOFF relocation forms are not
 implemented; unsupported types fail with a structured diagnostic.  AArch64
 supports static ET_EXEC, static PIE ET_DYN, `--shared` ET_DYN shared objects,
-`--dynamic` ET_EXEC dynamic executables (with `/lib/ld-linux-aarch64.so.1`
-default `PT_INTERP` and libc symbol resolution), merged relocatable output,
-`--gc-sections` and `--icf` (relocation-aware folding via size_pass, see
-above).  AArch64 `.so` positional inputs, lazy binding, TLS and symbol
-versioning remain unimplemented.
+`--dynamic` ET_EXEC and dynamic PIE executables (with
+`/lib/ld-linux-aarch64.so.1` default `PT_INTERP` and libc symbol resolution),
+merged relocatable output, `.so` positional inputs, `--lazy` PLT binding,
+TLS (LE/IE/GD/LD/TLSDESC), symbol versioning, `--gc-sections` and `--icf`
+(relocation-aware folding via size_pass, see above).
 
 ## Static PIE
 
@@ -676,22 +705,21 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
 - **Freestanding vs dynamic**: default executables and `--pie`/`--emit=pie`
   remain freestanding (no `PT_INTERP`, CRT or libc); `--emit=pie` emits a
   self-relocating static PIE (`ET_DYN` with `PT_DYNAMIC` and
-  `R_X86_64_RELATIVE`/`R_AARCH64_RELATIVE` entries) at base 0.  `--dynamic` / `--dynamic-linker`
-  / `--crt` emit a dynamic `ET_EXEC` executable with `PT_INTERP`,
-  `DT_NEEDED`, `PT_DYNAMIC`, PLT/GOT and CRT object inputs.  Dynamic
-  executables are fixed-base `ET_EXEC` (no dynamic `ET_DYN`/PIE executable
-  mode), default to eager `BIND_NOW` binding (x86-64 `--lazy` selects lazy
-  PLT resolution; AArch64 lazy binding is not implemented), emit optional
-  `DT_SONAME`/`DT_RPATH`/`DT_RUNPATH` (see "Emitted metadata" above),
-  GNU hash and default/weak symbol-version metadata (see "Symbol
-  versioning"), but do not bind named symbol versions and do not emit
-  `DT_INIT_ARRAY`/CTORS or execute TLS relocations.
-  `.so` positional inputs are x86-64 only and accepted only for
-  `--shared`/`--dynamic` output, and
+  `R_X86_64_RELATIVE`/`R_AARCH64_RELATIVE` entries) at base 0.  `--dynamic` /
+  `--dynamic-linker` / `--crt` emit a dynamic `ET_EXEC` (or dynamic PIE
+  `ET_DYN` with `DF_1_PIE`) executable with `PT_INTERP`, `DT_NEEDED`,
+  `PT_DYNAMIC`, PLT/GOT and CRT object inputs.  Shared/dynamic outputs
+  default to eager `BIND_NOW` binding (`--lazy` selects lazy PLT resolution
+  on both x86-64 and AArch64), emit optional `DT_SONAME`/`DT_RPATH`/
+  `DT_RUNPATH`, GNU hash, `PT_TLS` and dynamic TLS relocations, and full
+  symbol-version metadata (`.gnu.version`, merged `.gnu.version_d`/
+  `.gnu.version_r`, named `@`/`@@` bindings, and versioned `.so` inputs),
+  but do not emit `DT_INIT_ARRAY`/CTORS.  `.so` positional inputs are
+  accepted for `--shared`/`--dynamic` output on both x86-64 and AArch64, and
   `.init`/`.fini` CRT sections are ignored (CRT objects work through their
-  `.text` code and normal relocations).  `--shared` emits loadable shared
-  libraries without symbol interposition (defined symbols are bound
-  locally via `RELATIVE`).
+  `.text` code and normal relocations).  `--shared` binds defined symbols
+  locally via `RELATIVE` unless `--interpose` routes them through
+  `JUMP_SLOT` stubs.
 - **Archive/linker-script limits**: ordinary and GNU thin `ar` archives are
   supported for ELF64 ET_REL members, but 32-bit/big-endian/non-ELF members,
   BSD extended names inside thin archives and archive symbol tables (members
@@ -743,11 +771,13 @@ live sections onto one representative and is deterministic.
   `.bss` (`.rela.bss`); executable/shared/dynamic output rejects them because
   the section has no file-backed bytes to patch.  Direct per-symbol `.bss.*`
   sections are still merged into the single output `.bss` section/group.
-- **TLS scope**: local-exec TLS (x86-64 `TPOFF64`/`TPOFF32`, AArch64
-  `TLSLE_ADD_TPREL_HI12`/`LO12_NC`), `.tdata`/`.tbss` merge and `PT_TLS`
-  emission are supported; general-dynamic/initial-exec/local-dynamic TLS
-  models and dynamic TLS relocations are not implemented and produce the
-  structured unsupported diagnostic above.
+- **TLS scope**: local-exec, initial-exec, general-dynamic, local-dynamic,
+  and TLSDESC TLS models (x86-64 and AArch64), `.tdata`/`.tbss` merge,
+  `PT_TLS` emission, and dynamic TLS relocations (`DTPMOD`, `DTPOFF`/
+  `DTPREL`, `TPOFF`/`TPREL`, `TLSDESC`) are supported; impossible
+  combinations (such as local-exec relocations in `--shared`, or `TLSDESC`
+  in a static executable without instruction relaxation) produce structured
+  `LANG_LINK_ERR_UNSUPPORTED` diagnostics.
 - **PLT policy**: for executable output PLT stubs are only generated with
   `LANG_LINK_FLAG_FORCE_PLT`; for shared output undefined `PLT32` calls
   always use PLT stubs with `JUMP_SLOT` entries and `FORCE_PLT` also routes
@@ -757,14 +787,14 @@ live sections onto one representative and is deterministic.
   the linked image; shared output uses writable `.got`/`.got.plt` with
   `RELATIVE`/`GLOB_DAT`/`JUMP_SLOT` relocations and non-interposable
   (`-Bsymbolic`-style) bindings for defined symbols unless `--interpose`
-  routes them through `JUMP_SLOT` stubs.  Version metadata is emitted in
-  default/weak form (see "Symbol versioning"); dynamic named version bindings
-  are not supported, while versioned ET_REL inputs preserve metadata and
-  literal `name@VERSION` bindings in relocatable/static links.
+  routes them through `JUMP_SLOT` stubs.  Symbol versioning supports
+  deterministic merging of multiple `.gnu.version_d`/`.gnu.version_r` tables,
+  named `name@VER`/`name@@VER` bindings in static and dynamic links, and
+  versioned `.so` inputs.
 - **Output layout**: default base `0x400000` (configurable page-aligned or
   via linker script `. = ADDR` / `.text ADDR`) and simple input-order section
   concatenation; no linker relaxation beyond
-  the built-in emitter, no dynamic named symbol-version bindings, no debug info
+  the built-in emitter, no debug info
   beyond optional `.debug_line`, and no relocation/addend diagnostics beyond
   the reported
   section/offset/type and width overflow errors.

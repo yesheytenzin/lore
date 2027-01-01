@@ -310,6 +310,12 @@ typedef struct {
     int provide; /* only define if not already defined by an input object */
 } ElfLinkScriptSymbol;
 
+/* Version definition exported by a shared-object (.so) input. */
+typedef struct {
+    const char *library; /* SONAME / DT_NEEDED name of the .so */
+    const char *version; /* version name from the .so's DT_VERDEF */
+} ElfLinkSharedVer;
+
 typedef struct {
     uint64_t base_vaddr; /* 0 means ELF_EXEC_DEFAULT_BASE */
     int output_kind; /* ELF_LINK_OUTPUT_*; used by elf_link() */
@@ -325,6 +331,11 @@ typedef struct {
      * so undefined dynamic symbols can be resolved from those dependencies. */
     const char *const *needed_libraries;
     size_t needed_library_count;
+    /* Optional version definitions discovered from shared-object inputs,
+     * used to bind undefined versioned symbols (`sym@VER`) to the matching
+     * DT_NEEDED library in `.gnu.version_r`. */
+    const ElfLinkSharedVer *shared_versions;
+    size_t shared_version_count;
     /* Dynamic executable output only: PT_INTERP interpreter path.  NULL
      * selects the Linux x86-64 default "/lib64/ld-linux-x86-64.so.2". */
     const char *dynamic_linker;

@@ -157,10 +157,13 @@ def build_custom_obj(machine, sections, symbols, relocs):
     for sec in sections:
         typ = sec.get("type", SHT_PROGBITS)
         size = sec.get("size", len(sec.get("data", b"")))
+        link = sec.get("link", 0)
+        if isinstance(link, str):
+            link = symtab_idx if link == ".symtab" else sec_index[link]
         shdrs.append(struct.pack(
             "<IIQQQQIIQQ", names[sec["name"]], typ,
-            sec.get("flags", 0), 0, sec_off[sec["name"]], size, 0, 0,
-            sec.get("align", 1), sec.get("entsize", 0)))
+            sec.get("flags", 0), 0, sec_off[sec["name"]], size, link,
+            sec.get("info", 0), sec.get("align", 1), sec.get("entsize", 0)))
     shdrs.append(struct.pack(
         "<IIQQQQIIQQ", names[".symtab"], SHT_SYMTAB, 0, 0, symtab_off,
         len(symtab), strtab_idx, first_global, 8, 24))
@@ -390,7 +393,7 @@ def main():
         print("PASS: --lazy PLT/GOT binding executes while default stays "
               "BIND_NOW")
 
-        # ---- 4. Symbol versioning structured diagnostic ----
+        # ---- 4. Dynamic named version bindings & malformed diagnostics ----
         vo = T.Obj()
         vo.text = b"\xe8\x00\x00\x00\x00\xc3"
         vo.sym("main", "text", 0, 6, "global", "func")
@@ -398,13 +401,52 @@ def main():
         vo.reloc("text", 1, "puts@GLIBC_2.2.5", T.R_X86_64_PLT32, -4)
         vobj = tmp / "versioned.o"
         vobj.write_bytes(vo.build())
+        vexe = tmp / "v.exe"
+        run_cmd([LANG, "link", "--dynamic", "-o", vexe, vobj])
+        vd_bytes = vexe.read_bytes()
+        vd_info, vd_tags = parse_dynamic_tags(vd_bytes)
+        vd_secs = {s["name"]: s for s in vd_info["sections"]}
+        dynstr_s = vd_secs[".dynstr"]
+
+        def rd_str(buf, sec, off):
+            tail = buf[sec["offset"] + off:]
+            return tail[:tail.index(b"\0")].decode()
+
+        dynsym_s = vd_secs[".dynsym"]
+        versym_s = vd_secs[".gnu.version"]
+        verneed_s = vd_secs[".gnu.version_r"]
+        puts_versym = None
+        for si in range(dynsym_s["size"] // 24):
+            noff = struct.unpack_from("<I", vd_bytes,
+                                      dynsym_s["offset"] + si * 24)[0]
+            sname = rd_str(vd_bytes, dynstr_s, noff)
+            if sname == "puts":
+                puts_versym = struct.unpack_from(
+                    "<H", vd_bytes, versym_s["offset"] + si * 2)[0]
+        if puts_versym is None or puts_versym < 2:
+            fail(f"puts@GLIBC_2.2.5 not bound to version index >=2: "
+                 f"{puts_versym}")
+        vn_file = struct.unpack_from("<I", vd_bytes, verneed_s["offset"] + 4)[0]
+        vna_flags, vna_other, vna_name = struct.unpack_from(
+            "<HHI", vd_bytes, verneed_s["offset"] + 20)
+        if rd_str(vd_bytes, dynstr_s, vn_file) != "libc.so.6" or \
+                rd_str(vd_bytes, dynstr_s, vna_name) != "GLIBC_2.2.5" or \
+                vna_other != puts_versym or vna_flags != 0:
+            fail("puts@GLIBC_2.2.5 .gnu.version_r entry wrong")
+        # Malformed versioned symbol name still yields structured diagnostic.
+        badv = T.Obj()
+        badv.text = b"\xc3"
+        badv.sym("main", "text", 0, 1, "global", "func")
+        badv.sym("broken@", "undef", 0, 0, "global", "func")
+        badv_o = tmp / "badver.o"
+        badv_o.write_bytes(badv.build())
         res = run_cmd([LANG, "link", "--json", "--dynamic", "-o",
-                       tmp / "v.exe", vobj], expect=None)
-        if res.returncode == 0 or '"code":-5' not in res.stdout or \
-                "versioned symbol" not in res.stdout:
-            fail(f"symbol versioning diagnostic wrong:\n{res.stdout}\n"
-                 f"{res.stderr}")
-        print("PASS: symbol versioning structured diagnostics")
+                       tmp / "badver.exe", badv_o], expect=None)
+        if res.returncode == 0 or '"code":-4' not in res.stdout or \
+                "malformed versioned symbol" not in res.stdout:
+            fail(f"malformed versioned symbol diagnostic wrong:\n"
+                 f"{res.stdout}\n{res.stderr}")
+        print("PASS: dynamic named version bindings + malformed diagnostics")
 
         # ---- 4b. Symbol versioning output metadata ----
         vso_o = T.Obj()
@@ -593,20 +635,22 @@ def main():
             fail("AArch64 lazy PLT0 does not start with stp x16,x30")
         print("PASS: AArch64 lazy PLT binding structure/tags")
 
-        # ---- 8. TLS relocations: structured unsupported diagnostic ----
+        # ---- 8. TLS impossible-case structured diagnostics ----
+        # TLSDESC in a static executable (no dynamic loader) is rejected cleanly.
         to = T.Obj()
-        to.text = b"\xe8\x00\x00\x00\x00\xc3"
-        to.sym("main", "text", 0, 6, "global", "func")
+        to.text = b"\x48\x8d\x05\x00\x00\x00\x00\xc3"
+        to.sym("main", "text", 0, 8, "global", "func")
         to.sym("tlsvar", "undef", 0, 0, "global", "object")
-        to.reloc("text", 1, "tlsvar", 19, -4)  # R_X86_64_TLSGD
-        tobj = tmp / "tls.o"
+        to.reloc("text", 3, "tlsvar", 34, -4)  # R_X86_64_GOTPC32_TLSDESC
+        tobj = tmp / "tls_desc_static.o"
         tobj.write_bytes(to.build())
         res = run_cmd([LANG, "link", "--json", "-o", tmp / "tls.exe",
                        tobj], expect=None)
         if res.returncode == 0 or '"code":-5' not in res.stdout or \
-                "TLS relocation type 19" not in res.stdout:
-            fail(f"TLS diagnostic wrong:\n{res.stdout}\n{res.stderr}")
-        print("PASS: TLS relocation structured unsupported diagnostic")
+                "TLS descriptor" not in res.stdout:
+            fail(f"TLS static TLSDESC diagnostic wrong:\n{res.stdout}\n"
+                 f"{res.stderr}")
+        print("PASS: TLS impossible-case structured diagnostics")
 
         # ---- 9. Thin archive BSD extended member names ----
         (tmp / "long_member_name.o").write_bytes(
@@ -843,6 +887,437 @@ def main():
         if not any(s["name"] == ".bss" for s in binfo["sections"]):
             fail(".bss removed during relocatable GC")
         print("PASS: .bss relocation handling in GC/relocatable linking")
+
+        # ---- 15. Dynamic/general TLS models (x86-64 shared/static) ----
+        x86_dyn_tls = build_custom_obj(
+            62,
+            [{"name": ".text", "flags": SHF_ALLOC | SHF_EXECINSTR,
+              "data": b"\x90" * 40, "align": 16},
+             {"name": ".tdata",
+              "flags": SHF_ALLOC | SHF_WRITE | SHF_TLS,
+              "data": struct.pack("<II", 0x11223344, 0x55667788),
+              "align": 8},
+             {"name": ".tbss", "type": 8,
+              "flags": SHF_ALLOC | SHF_WRITE | SHF_TLS,
+              "size": 8, "align": 8}],
+            [{"name": "tls_fn", "sec": ".text", "value": 0, "size": 40,
+              "bind": "global", "type": "func"},
+             {"name": "tls_d", "sec": ".tdata", "value": 0, "size": 4,
+              "bind": "global", "type": "tls"},
+             {"name": "tls_b", "sec": ".tbss", "value": 0, "size": 8,
+              "bind": "global", "type": "tls"},
+             {"name": "ext_tls", "sec": "undef", "bind": "global",
+              "type": "tls"}],
+            [{"target": ".text", "offset": 4, "sym": "tls_d",
+              "type": 19, "addend": -4},     # R_X86_64_TLSGD
+             {"target": ".text", "offset": 12, "sym": "tls_b",
+              "type": 20, "addend": -4},     # R_X86_64_TLSLD
+             {"target": ".text", "offset": 16, "sym": "tls_b",
+              "type": 21, "addend": 0},      # R_X86_64_DTPOFF32
+             {"target": ".text", "offset": 24, "sym": "ext_tls",
+              "type": 22, "addend": -4},     # R_X86_64_GOTTPOFF
+             {"target": ".text", "offset": 32, "sym": "tls_d",
+              "type": 34, "addend": -4},     # R_X86_64_GOTPC32_TLSDESC
+             {"target": ".text", "offset": 36, "sym": "tls_d",
+              "type": 35, "addend": 0}])     # R_X86_64_TLSDESC_CALL
+        x86_dtls_o = tmp / "x86_dtls.o"
+        x86_dtls_o.write_bytes(x86_dyn_tls)
+        x86_dtls_so = tmp / "libx86tls.so"
+        x86_dtls_so2 = tmp / "libx86tls2.so"
+        run_cmd([LANG, "link", "--shared", "-o", x86_dtls_so, x86_dtls_o])
+        run_cmd([LANG, "link", "--shared", "-o", x86_dtls_so2, x86_dtls_o])
+        if x86_dtls_so.read_bytes() != x86_dtls_so2.read_bytes():
+            fail("x86-64 shared TLS output not deterministic")
+        sd = x86_dtls_so.read_bytes()
+        sinfo, stags = parse_dynamic_tags(sd)
+        if not any(p["type"] == 7 for p in sinfo["phdrs"]):
+            fail("x86-64 shared TLS output missing PT_TLS")
+        if (stags.get(30, 0) & 0x10) == 0:  # DF_STATIC_TLS
+            fail(f"x86-64 shared GOTTPOFF missing DF_STATIC_TLS: {stags}")
+        srela = [r["type"] for r in sinfo["relas"].get(".rela.dyn", [])]
+        for expected_t in (16, 17, 18, 36):  # DTPMOD64, DTPOFF64, TPOFF64, TLSDESC
+            if expected_t not in srela:
+                fail(f"x86-64 shared TLS missing dynamic reloc {expected_t}: "
+                     f"{srela}")
+        # Verify DTPOFF32 for tls_b (at .tbss offset 8) was patched to 8.
+        stext = [s for s in sinfo["sections"] if s["name"] == ".text"][0]
+        dtpoff_val = struct.unpack_from("<i", sd, stext["offset"] + 16)[0]
+        if dtpoff_val != 8:
+            fail(f"x86-64 shared DTPOFF32 expected 8, got {dtpoff_val}")
+        # Local-exec TPOFF32 in --shared must still fail cleanly.
+        res = run_cmd([LANG, "link", "--json", "--shared", "-o",
+                       tmp / "bad_le.so", x86_tls_o], expect=None)
+        if res.returncode == 0 or '"code":-5' not in res.stdout or \
+                "local-exec TLS" not in res.stdout:
+            fail(f"x86-64 shared TPOFF32 diagnostic wrong:\n{res.stdout}")
+        # Static executable with GOTTPOFF + TLSGD + TLSLD + DTPOFF32.
+        x86_st_tls = build_custom_obj(
+            62,
+            [{"name": ".text", "flags": SHF_ALLOC | SHF_EXECINSTR,
+              "data": b"\x90" * 32, "align": 16},
+             {"name": ".tdata",
+              "flags": SHF_ALLOC | SHF_WRITE | SHF_TLS,
+              "data": struct.pack("<I", 0xdeadbeef), "align": 8},
+             {"name": ".tbss", "type": 8,
+              "flags": SHF_ALLOC | SHF_WRITE | SHF_TLS,
+              "size": 4, "align": 8}],
+            [{"name": "_start", "sec": ".text", "value": 0, "size": 32,
+              "bind": "global", "type": "func"},
+             {"name": "tls_a", "sec": ".tdata", "value": 0, "size": 4,
+              "bind": "global", "type": "tls"},
+             {"name": "tls_b", "sec": ".tbss", "value": 0, "size": 4,
+              "bind": "global", "type": "tls"}],
+            [{"target": ".text", "offset": 4, "sym": "tls_a",
+              "type": 22, "addend": -4},   # GOTTPOFF
+             {"target": ".text", "offset": 12, "sym": "tls_b",
+              "type": 19, "addend": -4},   # TLSGD
+             {"target": ".text", "offset": 20, "sym": "tls_b",
+              "type": 20, "addend": -4},   # TLSLD
+             {"target": ".text", "offset": 24, "sym": "tls_b",
+              "type": 21, "addend": 0}])   # DTPOFF32
+        x86_st_tls_o = tmp / "x86_st_tls.o"
+        x86_st_tls_o.write_bytes(x86_st_tls)
+        x86_st_tls_exe = tmp / "x86_st_tls.exe"
+        run_cmd([LANG, "link", "-o", x86_st_tls_exe, x86_st_tls_o])
+        st_bytes = x86_st_tls_exe.read_bytes()
+        st_info = T.parse_elf(st_bytes)
+        st_rx = [p for p in st_info["phdrs"] if p["type"] == 1 and
+                 p["flags"] == 5][0]
+        st_text_off = st_rx["offset"] + st_info["entry"] - st_rx["vaddr"]
+        gottpoff_disp = struct.unpack_from("<i", st_bytes, st_text_off + 4)[0]
+        got_va = st_info["entry"] + 4 + 4 + gottpoff_disp
+        got_foff = st_rx["offset"] + (got_va - st_rx["vaddr"])
+        got_tpoff = struct.unpack_from("<q", st_bytes, got_foff)[0]
+        if got_tpoff != -16:
+            fail(f"x86-64 static GOTTPOFF slot expected -16, got {got_tpoff}")
+        st_dtpoff = struct.unpack_from("<i", st_bytes, st_text_off + 24)[0]
+        if st_dtpoff != 8:
+            fail(f"x86-64 static DTPOFF32 expected 8, got {st_dtpoff}")
+        print("PASS: x86-64 GD/LD/IE/TLSDESC TLS models (static + shared)")
+
+        # ---- 16. Dynamic/general TLS models (AArch64 shared/static) ----
+        arm_dyn_tls = build_custom_obj(
+            183,
+            [{"name": ".text", "flags": SHF_ALLOC | SHF_EXECINSTR,
+              "data": struct.pack(
+                  "<11I",
+                  0x90000000, 0x91000000,  # TLSGD adrp + add
+                  0x90000000, 0x91000000, 0x91000000,  # TLSLD adrp + add + dtprel
+                  0x90000000, 0xf9400000,  # TLSIE adrp + ldr
+                  0x90000000, 0xf9400000, 0x91000000, 0xd63f0020),  # TLSDESC
+              "align": 16},
+             {"name": ".tdata",
+              "flags": SHF_ALLOC | SHF_WRITE | SHF_TLS,
+              "data": struct.pack("<II", 1, 2), "align": 8},
+             {"name": ".tbss", "type": 8,
+              "flags": SHF_ALLOC | SHF_WRITE | SHF_TLS,
+              "size": 8, "align": 8}],
+            [{"name": "arm_tls_fn", "sec": ".text", "value": 0, "size": 44,
+              "bind": "global", "type": "func"},
+             {"name": "atls_d", "sec": ".tdata", "value": 0, "size": 4,
+              "bind": "global", "type": "tls"},
+             {"name": "atls_b", "sec": ".tbss", "value": 0, "size": 8,
+              "bind": "global", "type": "tls"},
+             {"name": "aext_tls", "sec": "undef", "bind": "global",
+              "type": "tls"}],
+            [{"target": ".text", "offset": 0, "sym": "atls_d", "type": 513},
+             {"target": ".text", "offset": 4, "sym": "atls_d", "type": 514},
+             {"target": ".text", "offset": 8, "sym": "atls_b", "type": 518},
+             {"target": ".text", "offset": 12, "sym": "atls_b", "type": 519},
+             {"target": ".text", "offset": 16, "sym": "atls_b", "type": 530},
+             {"target": ".text", "offset": 20, "sym": "aext_tls", "type": 541},
+             {"target": ".text", "offset": 24, "sym": "aext_tls", "type": 542},
+             {"target": ".text", "offset": 28, "sym": "atls_d", "type": 562},
+             {"target": ".text", "offset": 32, "sym": "atls_d", "type": 563},
+             {"target": ".text", "offset": 36, "sym": "atls_d", "type": 564},
+             {"target": ".text", "offset": 40, "sym": "atls_d", "type": 569}])
+        arm_dtls_o = tmp / "arm_dtls.o"
+        arm_dtls_o.write_bytes(arm_dyn_tls)
+        arm_dtls_so = tmp / "libarmtls.so"
+        run_cmd([LANG, "link", "--shared", "-o", arm_dtls_so, arm_dtls_o])
+        asd = arm_dtls_so.read_bytes()
+        asinfo, astags = parse_dynamic_tags(asd)
+        if not any(p["type"] == 7 for p in asinfo["phdrs"]):
+            fail("AArch64 shared TLS output missing PT_TLS")
+        if (astags.get(30, 0) & 0x10) == 0:
+            fail(f"AArch64 shared TLSIE missing DF_STATIC_TLS: {astags}")
+        asrela = [r["type"] for r in asinfo["relas"].get(".rela.dyn", [])]
+        for expected_t in (1028, 1029, 1030, 1031):
+            if expected_t not in asrela:
+                fail(f"AArch64 shared TLS missing dynamic reloc {expected_t}: "
+                     f"{asrela}")
+        astext = [s for s in asinfo["sections"] if s["name"] == ".text"][0]
+        dtprel_insn = struct.unpack_from("<I", asd, astext["offset"] + 16)[0]
+        if ((dtprel_insn >> 10) & 0xfff) != 8:
+            fail(f"AArch64 TLSLD DTPREL_LO12_NC expected 8, got "
+                 f"{(dtprel_insn >> 10) & 0xfff}")
+        # AArch64 TLSLE in --shared rejected cleanly.
+        res = run_cmd([LANG, "link", "--json", "--shared", "-o",
+                       tmp / "arm_bad_le.so", arm_tls_o], expect=None)
+        if res.returncode == 0 or '"code":-5' not in res.stdout:
+            fail(f"AArch64 shared TLSLE diagnostic wrong:\n{res.stdout}")
+        # AArch64 static executable with TLSIE + TLSGD + TLSLD.
+        arm_st_tls = build_custom_obj(
+            183,
+            [{"name": ".text", "flags": SHF_ALLOC | SHF_EXECINSTR,
+              "data": struct.pack(
+                  "<7I",
+                  0x90000000, 0xf9400000,
+                  0x90000000, 0x91000000,
+                  0x90000000, 0x91000000, 0x91000000),
+              "align": 16},
+             {"name": ".tdata",
+              "flags": SHF_ALLOC | SHF_WRITE | SHF_TLS,
+              "data": struct.pack("<I", 7), "align": 8},
+             {"name": ".tbss", "type": 8,
+              "flags": SHF_ALLOC | SHF_WRITE | SHF_TLS,
+              "size": 4, "align": 8}],
+            [{"name": "_start", "sec": ".text", "value": 0, "size": 28,
+              "bind": "global", "type": "func"},
+             {"name": "atls_a", "sec": ".tdata", "value": 0, "size": 4,
+              "bind": "global", "type": "tls"},
+             {"name": "atls_b", "sec": ".tbss", "value": 0, "size": 4,
+              "bind": "global", "type": "tls"}],
+            [{"target": ".text", "offset": 0, "sym": "atls_b", "type": 541},
+             {"target": ".text", "offset": 4, "sym": "atls_b", "type": 542},
+             {"target": ".text", "offset": 8, "sym": "atls_a", "type": 513},
+             {"target": ".text", "offset": 12, "sym": "atls_a", "type": 514},
+             {"target": ".text", "offset": 16, "sym": "atls_b", "type": 518},
+             {"target": ".text", "offset": 20, "sym": "atls_b", "type": 519},
+             {"target": ".text", "offset": 24, "sym": "atls_b", "type": 530}])
+        arm_st_tls_o = tmp / "arm_st_tls.o"
+        arm_st_tls_o.write_bytes(arm_st_tls)
+        arm_st_tls_exe = tmp / "arm_st_tls.exe"
+        run_cmd([LANG, "link", "-o", arm_st_tls_exe, arm_st_tls_o])
+        print("PASS: AArch64 GD/LD/IE/TLSDESC TLS models (static + shared)")
+
+        # ---- 17. Dynamic named versions, versioned .so inputs, static @@ ----
+        # Shared library exporting foo@V1 (hidden) and foo@@V2 (default).
+        mv_o = T.Obj()
+        mv_o.text = (b"\xb8\x0b\x00\x00\x00\xc3" +  # foo@V1: return 11
+                     b"\xb8\x1f\x00\x00\x00\xc3")   # foo@@V2: return 31
+        mv_o.sym("foo@V1", "text", 0, 6, "global", "func")
+        mv_o.sym("foo@@V2", "text", 6, 6, "global", "func")
+        mv_path = tmp / "multiver.o"
+        mv_path.write_bytes(mv_o.build())
+        mv_so = tmp / "libmulti.so"
+        run_cmd([LANG, "link", "--shared", "--soname", "libmulti.so",
+                 "-o", mv_so, mv_path])
+        mv_bytes = mv_so.read_bytes()
+        mv_info, mv_tags = parse_dynamic_tags(mv_bytes)
+        if mv_tags.get(0x6ffffffd) != 3:  # DT_VERDEFNUM: base + V1 + V2
+            fail(f"libmulti.so DT_VERDEFNUM expected 3: {mv_tags}")
+        mv_secs = {s["name"]: s for s in mv_info["sections"]}
+        mv_ds = mv_secs[".dynsym"]
+        mv_str = mv_secs[".dynstr"]
+        mv_vs = mv_secs[".gnu.version"]
+        foo_vers = []
+        for si in range(mv_ds["size"] // 24):
+            noff = struct.unpack_from("<I", mv_bytes,
+                                      mv_ds["offset"] + si * 24)[0]
+            nm = rd_str(mv_bytes, mv_str, noff)
+            if nm == "foo":
+                foo_vers.append(struct.unpack_from(
+                    "<H", mv_bytes, mv_vs["offset"] + si * 2)[0])
+        if sorted(foo_vers) != [3, 0x8002]:
+            fail(f"libmulti.so foo versions expected [3, 0x8002], got "
+                 f"{[hex(x) for x in foo_vers]}")
+
+        # Second versioned .so exporting EXTRA_1.0.
+        ex_o = T.Obj()
+        ex_o.text = b"\xb8\x01\x00\x00\x00\xc3"
+        ex_o.sym("baz@@EXTRA_1.0", "text", 0, 6, "global", "func")
+        ex_path = tmp / "extra.o"
+        ex_path.write_bytes(ex_o.build())
+        ex_so = tmp / "libextra.so"
+        run_cmd([LANG, "link", "--shared", "--soname", "libextra.so",
+                 "-o", ex_so, ex_path])
+
+        # Consumer dynamic executable binding foo@V1 -> libmulti.so and
+        # baz@EXTRA_1.0 -> libextra.so via versioned .so inputs!
+        cons_o = T.Obj()
+        cons_o.text = (b"\xe8\x00\x00\x00\x00" +
+                       b"\xe8\x00\x00\x00\x00\xc3")
+        cons_o.sym("main", "text", 0, 11, "global", "func")
+        cons_o.sym("foo@V1", "undef", 0, 0, "global", "func")
+        cons_o.sym("baz@EXTRA_1.0", "undef", 0, 0, "global", "func")
+        cons_o.reloc("text", 1, "foo@V1", T.R_X86_64_PLT32, -4)
+        cons_o.reloc("text", 6, "baz@EXTRA_1.0", T.R_X86_64_PLT32, -4)
+        cons_path = tmp / "cons.o"
+        cons_path.write_bytes(cons_o.build())
+        cons_exe = tmp / "cons.exe"
+        run_cmd([LANG, "link", "--dynamic", "-o", cons_exe, cons_path,
+                 mv_so, ex_so])
+        cb = cons_exe.read_bytes()
+        cinfo, ctags = parse_dynamic_tags(cb)
+        if ctags.get(0x6fffffff) != 2:  # DT_VERNEEDNUM == 2
+            fail(f"consumer DT_VERNEEDNUM expected 2: {ctags}")
+        csecs = {s["name"]: s for s in cinfo["sections"]}
+        cstr = csecs[".dynstr"]
+        cvn = csecs[".gnu.version_r"]
+        verneed_pairs = {}
+        pos = cvn["offset"]
+        for _ in range(ctags[0x6fffffff]):
+            vn_ver, vn_cnt, vn_file, vn_aux, vn_next = struct.unpack_from(
+                "<HHIII", cb, pos)
+            fname = rd_str(cb, cstr, vn_file)
+            apos = pos + vn_aux
+            for _ in range(vn_cnt):
+                _, vna_fl, vna_oth, vna_nm, vna_nx = struct.unpack_from(
+                    "<IHHII", cb, apos)
+                verneed_pairs[fname] = (rd_str(cb, cstr, vna_nm), vna_oth)
+                apos += vna_nx
+            pos += vn_next
+        if verneed_pairs.get("libmulti.so", (None,))[0] != "V1" or \
+                verneed_pairs.get("libextra.so", (None,))[0] != "EXTRA_1.0":
+            fail(f"versioned .so DT_VERNEED bindings wrong: {verneed_pairs}")
+
+        # Static link: unversioned `foo` resolves to `foo@@V2` (31), and
+        # explicit `foo@V1` resolves to `foo@V1` (11) -> 31 + 11 = 42!
+        st_call = T.Obj()
+        # push rbx; call foo; mov ebx, eax; call foo@V1; add eax, ebx; pop rbx; ret
+        st_call.text = (b"\x53"
+                        b"\xe8\x00\x00\x00\x00"
+                        b"\x89\xc3"
+                        b"\xe8\x00\x00\x00\x00"
+                        b"\x01\xd8"
+                        b"\x5b\xc3")
+        st_call.sym("main", "text", 0, len(st_call.text), "global", "func")
+        st_call.sym("foo", "undef", 0, 0, "global", "func")
+        st_call.sym("foo@V1", "undef", 0, 0, "global", "func")
+        st_call.reloc("text", 2, "foo", T.R_X86_64_PLT32, -4)
+        st_call.reloc("text", 9, "foo@V1", T.R_X86_64_PLT32, -4)
+        st_call_path = tmp / "st_call.o"
+        st_call_path.write_bytes(st_call.build())
+        st_ver_exe = tmp / "st_ver.exe"
+        run_cmd([LANG, "link", "-o", st_ver_exe, st_call_path, mv_path])
+        run_prog(st_ver_exe, 42)
+        print("PASS: named version bindings (@/@@), versioned .so inputs, "
+              "static resolution")
+
+        # ---- 18. Deterministic merging of multiple .gnu.version_d / _r ----
+        SHT_GNU_VERDEF = 0x6ffffffd
+        SHT_GNU_VERNEED = 0x6ffffffe
+        SHT_STRTAB = 3
+
+        def make_verdef_sec(entries):
+            # entries: list of (ndx, flags, names_list)
+            st = bytearray(b"\0")
+            buf = bytearray()
+            for idx_e, (ndx, flg, nms) in enumerate(entries):
+                offs = []
+                for nm in nms:
+                    offs.append(len(st))
+                    st.extend(nm.encode() + b"\0")
+                ent_sz = 20 + len(nms) * 8
+                vd_next = ent_sz if idx_e + 1 < len(entries) else 0
+                buf.extend(struct.pack("<HHHHIII", 1, flg, ndx, len(nms),
+                                       0, 20, vd_next))
+                for j, o in enumerate(offs):
+                    buf.extend(struct.pack("<II", o, 8 if j + 1 < len(offs) else 0))
+            return bytes(buf), bytes(st)
+
+        def make_verneed_sec(files):
+            # files: list of (fname, [(vname, flags, other), ...])
+            st = bytearray(b"\0")
+            buf = bytearray()
+            for idx_f, (fn, auxes) in enumerate(files):
+                foff = len(st)
+                st.extend(fn.encode() + b"\0")
+                aoffs = []
+                for vn, _, _ in auxes:
+                    aoffs.append(len(st))
+                    st.extend(vn.encode() + b"\0")
+                ent_sz = 16 + len(auxes) * 16
+                vn_next = ent_sz if idx_f + 1 < len(files) else 0
+                buf.extend(struct.pack("<HHIII", 1, len(auxes), foff, 16, vn_next))
+                for j, (vn, flg, oth) in enumerate(auxes):
+                    buf.extend(struct.pack("<IHHII", 0, flg, oth, aoffs[j],
+                                           16 if j + 1 < len(auxes) else 0))
+            return bytes(buf), bytes(st)
+
+        vd1, vds1 = make_verdef_sec([(2, 0, ["VER_1"]),
+                                     (3, 0, ["VER_2", "VER_1"])])
+        vn1, vns1 = make_verneed_sec([("libdep.so", [("DEP_1", 0, 4)])])
+        mv1 = build_custom_obj(
+            62,
+            [{"name": ".text", "flags": SHF_ALLOC | SHF_EXECINSTR,
+              "data": b"\xc3" * 4, "align": 16},
+             {"name": ".gnu.version_d.str", "type": SHT_STRTAB, "data": vds1},
+             {"name": ".gnu.version_d", "type": SHT_GNU_VERDEF,
+              "flags": SHF_ALLOC, "data": vd1, "align": 4,
+              "link": ".gnu.version_d.str", "info": 2},
+             {"name": ".gnu.version_r.str", "type": SHT_STRTAB, "data": vns1},
+             {"name": ".gnu.version_r", "type": SHT_GNU_VERNEED,
+              "flags": SHF_ALLOC, "data": vn1, "align": 4,
+              "link": ".gnu.version_r.str", "info": 1},
+             {"name": ".gnu.version", "type": SHT_GNU_VERSYM,
+              "flags": SHF_ALLOC, "data": struct.pack("<HHH", 0, 2, 4),
+              "align": 2, "entsize": 2}],
+            [{"name": "fn_a", "sec": ".text", "value": 0, "size": 1,
+              "bind": "global", "type": "func"},
+             {"name": "dep_a", "sec": "undef", "bind": "global",
+              "type": "func"}],
+            [])
+
+        vd2, vds2 = make_verdef_sec([(2, 0, ["VER_2", "VER_1"]),
+                                     (3, 0, ["VER_3", "VER_2"])])
+        vn2, vns2 = make_verneed_sec([("libdep.so", [("DEP_2", 0, 4)]),
+                                      ("libother.so", [("OTH_1", 0, 5)])])
+        mv2 = build_custom_obj(
+            62,
+            [{"name": ".text", "flags": SHF_ALLOC | SHF_EXECINSTR,
+              "data": b"\xc3" * 4, "align": 16},
+             {"name": ".gnu.version_d.str", "type": SHT_STRTAB, "data": vds2},
+             {"name": ".gnu.version_d", "type": SHT_GNU_VERDEF,
+              "flags": SHF_ALLOC, "data": vd2, "align": 4,
+              "link": ".gnu.version_d.str", "info": 2},
+             {"name": ".gnu.version_r.str", "type": SHT_STRTAB, "data": vns2},
+             {"name": ".gnu.version_r", "type": SHT_GNU_VERNEED,
+              "flags": SHF_ALLOC, "data": vn2, "align": 4,
+              "link": ".gnu.version_r.str", "info": 2},
+             {"name": ".gnu.version", "type": SHT_GNU_VERSYM,
+              "flags": SHF_ALLOC, "data": struct.pack("<HHH", 0, 3, 5),
+              "align": 2, "entsize": 2}],
+            [{"name": "fn_b", "sec": ".text", "value": 0, "size": 1,
+              "bind": "global", "type": "func"},
+             {"name": "oth_b", "sec": "undef", "bind": "global",
+              "type": "func"}],
+            [])
+
+        mv1_p = tmp / "merge_v1.o"
+        mv2_p = tmp / "merge_v2.o"
+        mv1_p.write_bytes(mv1)
+        mv2_p.write_bytes(mv2)
+        # Relocatable merge of multiple .gnu.version_d and .gnu.version_r.
+        mrel1 = tmp / "merged_v1.rel.o"
+        mrel2 = tmp / "merged_v2.rel.o"
+        run_cmd([LANG, "link", "--relocatable", "-o", mrel1, mv1_p, mv2_p])
+        run_cmd([LANG, "link", "--relocatable", "-o", mrel2, mv1_p, mv2_p])
+        if mrel1.read_bytes() != mrel2.read_bytes():
+            fail("relocatable version merging not deterministic")
+        mrinfo = T.parse_elf(mrel1.read_bytes())
+        mrsecs = {s["name"]: s for s in mrinfo["sections"]}
+        if mrsecs[".gnu.version_d"]["info"] != 3:  # VER_1, VER_2, VER_3
+            fail(f"merged relocatable verdef count expected 3: "
+                 f"{mrsecs['.gnu.version_d']}")
+        if mrsecs[".gnu.version_r"]["info"] != 2:  # libdep.so, libother.so
+            fail(f"merged relocatable verneed count expected 2: "
+                 f"{mrsecs['.gnu.version_r']}")
+        # Shared merge of multiple .gnu.version_d and .gnu.version_r.
+        msh1 = tmp / "libmerged_v1.so"
+        msh2 = tmp / "libmerged_v2.so"
+        run_cmd([LANG, "link", "--shared", "-o", msh1, mv1_p, mv2_p])
+        run_cmd([LANG, "link", "--shared", "-o", msh2, mv1_p, mv2_p])
+        if msh1.read_bytes() != msh2.read_bytes():
+            fail("shared version merging not deterministic")
+        _, mshtags = parse_dynamic_tags(msh1.read_bytes())
+        if mshtags.get(0x6ffffffd) != 4:  # base + VER_1 + VER_2 + VER_3
+            fail(f"shared merged DT_VERDEFNUM expected 4: {mshtags}")
+        if mshtags.get(0x6fffffff) != 2:  # libdep.so + libother.so
+            fail(f"shared merged DT_VERNEEDNUM expected 2: {mshtags}")
+        print("PASS: deterministic merging of multiple .gnu.version_d / _r "
+              "(relocatable + shared)")
 
         print("ALL LINKER GAP TESTS PASSED")
     finally:
