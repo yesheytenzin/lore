@@ -1218,6 +1218,46 @@ def test_compact_layout_flag() -> None:
                   f"vm={vm.stdout!r} got={r.stdout!r} err={r.stderr!r}")
 
 
+def test_llvm_shared_output() -> None:
+    if shutil.which("clang") is None:
+        print("skip: real clang shared-library CLI test (clang not found)")
+        return
+    with tempfile.TemporaryDirectory(prefix="lang-cli-shared-") as td:
+        tmp = Path(td)
+        src = write(tmp / "libshared.lore", """\
+fn foo(x: i32) -> i32 { return x + 1; }
+fn main() -> i32 { return foo(4) - 5; }
+""")
+        lib1 = tmp / "liba.so"
+        lib2 = tmp / "libb.so"
+        b1 = run([LANG, "build", "-O0", "--backend=llvm", "--emit=shared",
+                  "-o", lib1, src], tmp)
+        check(b1.returncode == 0 and not b1.stderr,
+              f"LLVM shared build failed: {b1.stdout}{b1.stderr}")
+        data = lib1.read_bytes()
+        check(data[:4] == b"\x7fELF", "shared output is not ELF")
+        check(len(data) >= 18 and int.from_bytes(data[16:18], "little") == 3,
+              "shared output is not ET_DYN")
+        b2 = run([LANG, "build", "-O0", "--backend=llvm", "--emit=shared",
+                  "-o", lib2, src], tmp)
+        check(b2.returncode == 0 and lib2.read_bytes() == data,
+              "LLVM shared output must be deterministic")
+        import ctypes
+        lib = ctypes.CDLL(str(lib1))
+        fn = lib.lang_fn_0_foo
+        fn.argtypes = [ctypes.c_int32]
+        fn.restype = ctypes.c_int32
+        check(fn(41) == 42, "shared library Lang function call failed")
+        reject = run([LANG, "build", "--backend=direct", "--emit=shared",
+                      "-o", tmp / "x", src], tmp)
+        check(reject.returncode == 2 and "--emit=shared" in reject.stderr,
+              "non-LLVM --emit=shared must be rejected")
+        reject2 = run([LANG, "build", "-O0", "--backend=llvm",
+                       "--emit=shared", "--bolt", "-o", tmp / "x", src], tmp)
+        check(reject2.returncode == 2 and "BOLT" in reject2.stderr,
+              "BOLT must be rejected for shared output")
+
+
 def main() -> int:
     if not LANG.exists():
         fail(f"{LANG} not built; run `make -s all` first")
@@ -1235,6 +1275,7 @@ def main() -> int:
         test_in_language_test_cli,
         test_test_selection_and_engine_cli,
         test_compact_layout_flag,
+        test_llvm_shared_output,
     ]
     for test in tests:
         test()

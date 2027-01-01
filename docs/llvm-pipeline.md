@@ -645,9 +645,10 @@ from the emitted IR, so the final link preserves source line information.
   (or the `QEMU` environment override) and fails cleanly when no emulator is
   available. BOLT behavior is unchanged and only exercised on hosts where
   `llvm-bolt` supports the target binary.
-- The legacy `lang_build_llvm_file` entry point in `src/build/build.c` is not
-  wired to this pipeline and does not link the shared runtime; it has no CLI
-  caller and new code should use `lang_llvm_pipeline_build_*`.
+- The legacy `lang_build_llvm_file` entry point in `src/build/build.c` is a
+  thin wrapper over `lang_llvm_pipeline_build_path` (it links the shared
+  runtime); new code should still prefer `lang_llvm_pipeline_build_*` to set
+  options and inspect reports.
 - The emitted textual IR (the `lang_emit_llvm*` API and
   `--backend=llvm --emit=ir`) contains runtime declarations only; callers
   linking it manually must include `src/runtime/librt_x64.S` (assembled as a
@@ -666,10 +667,15 @@ from the emitted IR, so the final link preserves source line information.
   to objects in one invocation; one module may define `main`, the rest are
   library modules). Archive creation remains external (`ar`).
   `--target=aarch64 --emit=obj|asm` works without an AArch64 linker (no link
-  step) and produces AArch64 objects/assembly with DWARF metadata; there is no
-  shared-library output kind in this pipeline (`LANG_LLVM_OUTPUT_*` covers
-  executable/object/assembly/IR, and linking `.so` inputs into an executable
-  is supported).
+  step) and produces AArch64 objects/assembly with DWARF metadata;
+  `--emit=shared` / `LANG_LLVM_OUTPUT_SHARED` produces an ET_DYN shared
+  library with `-shared -fPIC` and the shared runtime object linked in.
+  Emitted Lang modules use `LANG_LLVM_EMIT_SHARED` (no C `main` wrapper,
+  globals initializer in `llvm.global_ctors`); PGO generation/training and
+  BOLT are rejected for shared output while PGO use, AutoFDO and LTO are
+  supported. Linking `.so` inputs into executables remains supported.
+  Lang source without `main` is accepted for shared output; functions only
+  reachable from `main` are still subject to normal module reachability.
 - PGO generation aggregates `pgo_runs` training runs of the same
   instrumented binary in one build (up to 1000); it does not aggregate
   profiles from multiple binaries or across separate builds.
@@ -685,9 +691,8 @@ from the emitted IR, so the final link preserves source line information.
   the compact layout pass supplies them; enum payload storage is described
   through a per-variant `DW_TAG_variant_part` and member union DIEs; objects
   and assembler do not emit full location lists for optimized spilled values
-  across all scopes). The emitter also defines `LANG_LLVM_EMIT_SHARED` for
-  shared-library IR (`PIC`/constructors), though the public pipeline/CLI
-  shared-output kind is not wired yet.
+  across all scopes). `LANG_LLVM_EMIT_SHARED` is wired through
+  `LANG_LLVM_OUTPUT_SHARED` and `lang build --backend=llvm --emit=shared`.
 - BOLT requires a standalone `llvm-bolt` binary (discovered from an explicit
   path/env, PATH including versioned names, or standard LLVM install
   directories). BOLT profile collection (`-instrument`/`perf2bolt`) is not

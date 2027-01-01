@@ -105,6 +105,8 @@ const char *lang_llvm_pipeline_output_name(LangLlvmOutputKind output) {
     return "assembly";
   case LANG_LLVM_OUTPUT_IR:
     return "ir";
+  case LANG_LLVM_OUTPUT_SHARED:
+    return "shared";
   }
   return "unknown";
 }
@@ -642,7 +644,7 @@ static int compile_source_to_module(const char *path, int opt_level,
 
 static int emit_module_ir_file(const LangIrModule *mod, const char *ll_path,
                                int opt_level, LangLlvmTarget target,
-                               int library) {
+                               int library, int shared) {
   int fd = open(ll_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
   if (fd < 0) {
     fprintf(stderr, "lang: error: cannot create temp LLVM IR '%s': %s\n",
@@ -664,6 +666,9 @@ static int emit_module_ir_file(const LangIrModule *mod, const char *ll_path,
                         : LANG_LLVM_EMIT_TARGET_X86_64);
   if (library) {
     flags |= LANG_LLVM_EMIT_LIBRARY;
+  }
+  if (shared) {
+    flags |= LANG_LLVM_EMIT_SHARED;
   }
   int erc = lang_emit_llvm_ex(mod, f, opt_level, flags, &issues);
   if (erc != 0) {
@@ -1302,7 +1307,7 @@ static int invoke_clang(const char *clang_path, const char *ll_path,
                         const char *lld_path, int opt_level, const char *seed,
                         int use_lto, int pgo_generate,
                         const char *pgo_use_profile,
-                        const char *autofdo_profile, int verbose,
+                        const char *autofdo_profile, int verbose, int shared,
                         LangLlvmPipelineReport *report) {
   LangArgv a;
   argv_init(&a);
@@ -1311,12 +1316,20 @@ static int invoke_clang(const char *clang_path, const char *ll_path,
     argv_addf(&a, "--target=%s", LANG_LLVM_TARGET_TRIPLE_AARCH64);
     argv_add(&a, "-nostdlib");
     argv_add(&a, "-ffreestanding");
-    argv_add(&a, "-static");
+    if (!shared) {
+      argv_add(&a, "-static");
+    }
     if (lld_path != NULL && lld_path[0] != '\0') {
       argv_addf(&a, "--ld-path=%s", lld_path);
     }
     argv_add(&a, "-Wl,--build-id=none");
-    argv_add(&a, "-Wl,-e,_start");
+    if (!shared) {
+      argv_add(&a, "-Wl,-e,_start");
+    }
+  }
+  if (shared) {
+    argv_add(&a, "-shared");
+    argv_add(&a, "-fPIC");
   }
   argv_add(&a, "-x");
   argv_add(&a, "ir");
@@ -1366,7 +1379,7 @@ static int invoke_clang_inputs(const char *clang_path,
                                const char *seed, int use_lto,
                                int pgo_generate, const char *pgo_use_profile,
                                const char *autofdo_profile, int verbose,
-                               LangLlvmPipelineReport *report) {
+                               int shared, LangLlvmPipelineReport *report) {
   LangArgv a;
   argv_init(&a);
   argv_add(&a, clang_path);
@@ -1374,12 +1387,20 @@ static int invoke_clang_inputs(const char *clang_path,
     argv_addf(&a, "--target=%s", LANG_LLVM_TARGET_TRIPLE_AARCH64);
     argv_add(&a, "-nostdlib");
     argv_add(&a, "-ffreestanding");
-    argv_add(&a, "-static");
+    if (!shared) {
+      argv_add(&a, "-static");
+    }
     if (lld_path != NULL && lld_path[0] != '\0') {
       argv_addf(&a, "--ld-path=%s", lld_path);
     }
     argv_add(&a, "-Wl,--build-id=none");
-    argv_add(&a, "-Wl,-e,_start");
+    if (!shared) {
+      argv_add(&a, "-Wl,-e,_start");
+    }
+  }
+  if (shared) {
+    argv_add(&a, "-shared");
+    argv_add(&a, "-fPIC");
   }
   argv_addf(&a, "-O%d", opt_level);
   argv_addf(&a, "-frandom-seed=%s", seed);
@@ -1419,7 +1440,7 @@ static int compile_ir_input_object(const char *clang_path, const char *ll_path,
                                    int opt_level, const char *seed, int use_lto,
                                    int pgo_generate, const char *pgo_use_profile,
                                    const char *autofdo_profile, int verbose,
-                                   LangLlvmPipelineReport *report) {
+                                   int pic, LangLlvmPipelineReport *report) {
   LangArgv a;
   argv_init(&a);
   argv_add(&a, clang_path);
@@ -1434,6 +1455,9 @@ static int compile_ir_input_object(const char *clang_path, const char *ll_path,
   argv_addf(&a, "-frandom-seed=%s", seed);
   argv_add(&a, "-fno-ident");
   argv_add(&a, "-fno-omit-frame-pointer");
+  if (pic) {
+    argv_add(&a, "-fPIC");
+  }
   if (use_lto) {
     argv_add(&a, "-flto");
   }
@@ -1640,11 +1664,13 @@ static void ctx_dispose(PipelineCtx *ctx, int keep_temps,
 /* ---------------------------------------------------------------------- */
 
 static int validate_options(const LangLlvmPipelineOptions *opts) {
-  if (opts->output_kind != LANG_LLVM_OUTPUT_EXECUTABLE) {
+  if (opts->output_kind != LANG_LLVM_OUTPUT_EXECUTABLE &&
+      opts->output_kind != LANG_LLVM_OUTPUT_SHARED) {
     const char *kind = lang_llvm_pipeline_output_name(opts->output_kind);
     if (opts->output_kind != LANG_LLVM_OUTPUT_OBJECT &&
         opts->output_kind != LANG_LLVM_OUTPUT_ASSEMBLY &&
-        opts->output_kind != LANG_LLVM_OUTPUT_IR) {
+        opts->output_kind != LANG_LLVM_OUTPUT_IR &&
+        opts->output_kind != LANG_LLVM_OUTPUT_SHARED) {
       fprintf(stderr, "lang: error: invalid LLVM pipeline output kind\n");
       return 2;
     }
@@ -1666,6 +1692,20 @@ static int validate_options(const LangLlvmPipelineOptions *opts) {
               "lang: error: PGO generation requires executable output "
               "(not --emit=%s)\n",
               kind);
+      return 2;
+    }
+  }
+  if (opts->output_kind == LANG_LLVM_OUTPUT_SHARED) {
+    if (opts->bolt) {
+      fprintf(stderr,
+              "lang: error: BOLT requires executable output (not "
+              "--emit=shared)\n");
+      return 2;
+    }
+    if (opts->pgo_train || opts->pgo_mode == LANG_LLVM_PGO_GENERATE) {
+      fprintf(stderr,
+              "lang: error: PGO generation/training requires executable "
+              "output (not --emit=shared)\n");
       return 2;
     }
   }
@@ -1872,10 +1912,11 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
   out_base = NULL;
 
   if (link_input_count > 0) {
-    if (options->output_kind != LANG_LLVM_OUTPUT_EXECUTABLE) {
+    if (options->output_kind != LANG_LLVM_OUTPUT_EXECUTABLE &&
+        options->output_kind != LANG_LLVM_OUTPUT_SHARED) {
       fprintf(stderr,
               "lang: error: multi-input LLVM link requires executable "
-              "output\n");
+              "or shared output\n");
       ctx_dispose(&ctx, 0, rep);
       return 2;
     }
@@ -1932,7 +1973,10 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
   /* Produce textual LLVM IR inside the work directory. */
   if (link_input_count == 0 && mod != NULL) {
     rep->input_was_ir = 0;
-    int erc = emit_module_ir_file(mod, ctx.ll_path, options->opt_level, options->target, 0);
+    int erc = emit_module_ir_file(mod, ctx.ll_path, options->opt_level,
+                                  options->target, 0,
+                                  options->output_kind ==
+                                      LANG_LLVM_OUTPUT_SHARED);
     if (erc != 0) {
       result = erc;
       goto cleanup;
@@ -1956,13 +2000,17 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
     } else {
       rep->input_was_ir = 0;
       LangIrModule *irm = NULL;
-      int crc = compile_source_to_module(input_path, options->opt_level,
-                                       options->min_size, 0, &irm);
+      int crc = compile_source_to_module(
+          input_path, options->opt_level, options->min_size,
+          options->output_kind == LANG_LLVM_OUTPUT_SHARED, &irm);
       if (crc != 0) {
         result = crc;
         goto cleanup;
       }
-      int erc = emit_module_ir_file(irm, ctx.ll_path, options->opt_level, options->target, 0);
+      int erc = emit_module_ir_file(irm, ctx.ll_path, options->opt_level,
+                                    options->target, 0,
+                                    options->output_kind ==
+                                        LANG_LLVM_OUTPUT_SHARED);
       lang_ir_module_free(irm);
       if (erc != 0) {
         result = erc;
@@ -2032,23 +2080,26 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
       if (has_main) {
         n_main++;
       }
+      int shared_out = options->output_kind == LANG_LLVM_OUTPUT_SHARED;
       int erc = emit_module_ir_file(irm, ctx.link_ll_paths[i],
                                     options->opt_level, options->target,
-                                    !has_main);
+                                    shared_out ? 1 : !has_main,
+                                    shared_out);
       lang_ir_module_free(irm);
       if (erc != 0) {
         result = erc;
         goto cleanup;
       }
     }
-    if (n_main > 1) {
+    if (n_main > 1 && options->output_kind != LANG_LLVM_OUTPUT_SHARED) {
       fprintf(stderr,
               "lang: error: multiple Lang source inputs define main\n");
       result = 1;
       goto cleanup;
     }
   }
-  if (options->output_kind != LANG_LLVM_OUTPUT_EXECUTABLE) {
+  if (options->output_kind == LANG_LLVM_OUTPUT_OBJECT ||
+      options->output_kind == LANG_LLVM_OUTPUT_ASSEMBLY) {
     int asm_out = options->output_kind == LANG_LLVM_OUTPUT_ASSEMBLY;
     int want_autofdo = 0;
     if (options->autofdo_profile_path != NULL &&
@@ -2248,7 +2299,8 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
     result = arc;
     goto cleanup;
   }
-  if (options->target == LANG_LLVM_TARGET_AARCH64) {
+  if (options->target == LANG_LLVM_TARGET_AARCH64 &&
+      options->output_kind != LANG_LLVM_OUTPUT_SHARED) {
     int src = write_arm64_startup_file(ctx.arm64_start_src);
     if (src != 0) {
       result = src;
@@ -2320,7 +2372,8 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
             clang_path, compile_ll, ctx.owned_objs[i], options->target,
             options->opt_level, seed, use_lto, pgo_generate,
             use_pgo_use ? options->pgo_profile_path : NULL,
-            use_autofdo ? autofdo_path : NULL, options->verbose, rep);
+            use_autofdo ? autofdo_path : NULL, options->verbose,
+            options->output_kind == LANG_LLVM_OUTPUT_SHARED, rep);
         if (compile_rc != 0) {
           break;
         }
@@ -2333,7 +2386,8 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
             ctx.arm64_start_obj, ctx.link_out, options->target, aarch64_lld,
             options->opt_level, seed, use_lto, pgo_generate,
             use_pgo_use ? options->pgo_profile_path : NULL,
-            use_autofdo ? autofdo_path : NULL, options->verbose, rep);
+            use_autofdo ? autofdo_path : NULL, options->verbose,
+            options->output_kind == LANG_LLVM_OUTPUT_SHARED, rep);
       }
     } else {
       build_rc = invoke_clang(clang_path, ctx.ll_path, ctx.librt_obj,
@@ -2342,7 +2396,9 @@ static int run_pipeline(const LangIrModule *mod, const char *input_path,
                               seed, use_lto, pgo_generate,
                               use_pgo_use ? options->pgo_profile_path : NULL,
                               use_autofdo ? autofdo_path : NULL,
-                              options->verbose, rep);
+                              options->verbose,
+                              options->output_kind == LANG_LLVM_OUTPUT_SHARED,
+                              rep);
     }
     if (build_rc == 0 || build_rc != 1) {
       break;

@@ -64,7 +64,12 @@ typedef enum LangLlvmOutputKind {
    * installed verbatim. No external tool runs and no optional optimization
    * stage applies. Distinct from Lang IR (`lang build --emit=ir` with a
    * non-LLVM backend), which emits Lang's own stack IR. */
-  LANG_LLVM_OUTPUT_IR = 3
+  LANG_LLVM_OUTPUT_IR = 3,
+  /* Shared library (`-shared -fPIC`). Emitted Lang modules use
+   * LANG_LLVM_EMIT_SHARED (no C main wrapper, globals initializer registered
+   * in llvm.global_ctors) and the shared runtime object is linked in.
+   * PGO training/BOLT are rejected because they need an executable. */
+  LANG_LLVM_OUTPUT_SHARED = 4
 } LangLlvmOutputKind;
 
 typedef enum LangLlvmPgoMode {

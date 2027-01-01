@@ -105,7 +105,7 @@ static void print_help(FILE *out) {
           "  check [--json] <path>            lex/parse/typecheck file or package\n"
           "  own [--json] <file>              ownership/origin/linearity check\n"
           "  run [--json] <file>              execute on the VM (traps exit 101)\n"
-          "  build [-O0..-O3] [--backend=direct|arm64|fast|llvm] [--emit=ir|asm|obj|elf|pie]\n"
+          "  build [-O0..-O3] [--backend=direct|arm64|fast|llvm] [--emit=ir|asm|obj|elf|pie|shared]\n"
           "        (fast accepts --target=x86_64|aarch64; aarch64 selects the fast ARM64 slice)\n"
           "        [--min-size] [--layout=decl|compact]\n"
           "        (--min-size fast x86-64 executables omit sections/debug info)\n"
@@ -890,9 +890,9 @@ static int cmd_build(int argc, char **argv) {
       emit = a + 7;
       if (strcmp(emit, "ir") != 0 && strcmp(emit, "asm") != 0 &&
           strcmp(emit, "obj") != 0 && strcmp(emit, "elf") != 0 &&
-          strcmp(emit, "pie") != 0) {
+          strcmp(emit, "pie") != 0 && strcmp(emit, "shared") != 0) {
         fprintf(stderr, "lang: error: unknown --emit target '%s' "
-                        "(expected ir|asm|obj|elf|pie)\n", emit);
+                        "(expected ir|asm|obj|elf|pie|shared)\n", emit);
         return 2;
       }
     } else if (strcmp(a, "--emit") == 0) {
@@ -903,9 +903,9 @@ static int cmd_build(int argc, char **argv) {
       emit = argv[++i];
       if (strcmp(emit, "ir") != 0 && strcmp(emit, "asm") != 0 &&
           strcmp(emit, "obj") != 0 && strcmp(emit, "elf") != 0 &&
-          strcmp(emit, "pie") != 0) {
+          strcmp(emit, "pie") != 0 && strcmp(emit, "shared") != 0) {
         fprintf(stderr, "lang: error: unknown --emit target '%s' "
-                        "(expected ir|asm|obj|elf|pie)\n", emit);
+                        "(expected ir|asm|obj|elf|pie|shared)\n", emit);
         return 2;
       }
     } else if (strcmp(a, "-o") == 0) {
@@ -1025,11 +1025,18 @@ static int cmd_build(int argc, char **argv) {
     return 2;
   }
   if (emit != NULL) {
+    if (!is_llvm && strcmp(emit, "shared") == 0) {
+      fprintf(stderr,
+              "lang: error: --emit=shared is only supported with "
+              "--backend=llvm\n");
+      return 2;
+    }
     if (strcmp(be, "llvm") == 0 && strcmp(emit, "obj") != 0 &&
-        strcmp(emit, "asm") != 0 && strcmp(emit, "ir") != 0) {
+        strcmp(emit, "asm") != 0 && strcmp(emit, "ir") != 0 &&
+        strcmp(emit, "shared") != 0) {
       fprintf(stderr,
               "lang: error: --emit=%s is not supported with --backend=llvm "
-              "(LLVM backend supports executables plus --emit=ir|obj|asm)\n",
+              "(LLVM backend supports executables plus --emit=ir|obj|asm|shared)\n",
               emit);
       return 2;
     }
@@ -1155,6 +1162,8 @@ static int cmd_build(int argc, char **argv) {
         lopts.output_kind = LANG_LLVM_OUTPUT_ASSEMBLY;
       } else if (strcmp(emit, "ir") == 0) {
         lopts.output_kind = LANG_LLVM_OUTPUT_IR;
+      } else if (strcmp(emit, "shared") == 0) {
+        lopts.output_kind = LANG_LLVM_OUTPUT_SHARED;
       } else {
         lopts.output_kind = LANG_LLVM_OUTPUT_OBJECT;
       }
