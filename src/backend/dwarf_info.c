@@ -17,6 +17,7 @@ typedef struct Buf {
     size_t len;
     size_t cap;
     int oom;
+    DwarfRelocList *relocs; /* relocation sink; NULL = do not record */
 } Buf;
 
 static void buf_free(Buf *b)
@@ -101,6 +102,57 @@ static int buf_u64(Buf *b, uint64_t v)
         t[i] = (uint8_t)((v >> (8u * i)) & 0xffu);
     }
     return buf_put(b, t, 8u);
+}
+
+static int reloc_list_add(DwarfRelocList *l, size_t offset, uint8_t size,
+                          DwarfRelocTarget target, uint64_t addend)
+{
+    if (l->n == l->cap) {
+        size_t nc = l->cap == 0u ? 32u : l->cap * 2u;
+        if (nc < l->cap || nc > SIZE_MAX / sizeof(DwarfReloc)) {
+            return -1;
+        }
+        DwarfReloc *grown =
+            (DwarfReloc *)realloc(l->v, nc * sizeof(DwarfReloc));
+        if (grown == NULL) {
+            return -1;
+        }
+        l->v = grown;
+        l->cap = nc;
+    }
+    DwarfReloc *r = &l->v[l->n++];
+    r->offset = offset;
+    r->size = size;
+    r->target = target;
+    r->addend = addend;
+    return 0;
+}
+
+/* 8-byte code address. */
+static int buf_addr(Buf *b, uint64_t v)
+{
+    if (b->relocs != NULL &&
+        reloc_list_add(b->relocs, b->len, 8u, DWARF_RELOC_TEXT, v) != 0) {
+        b->oom = 1;
+        return -1;
+    }
+    return buf_u64(b, v);
+}
+
+/* 4-byte offset into another debug section. */
+static int buf_secoff(Buf *b, uint32_t v, DwarfRelocTarget target)
+{
+    if (b->relocs != NULL &&
+        reloc_list_add(b->relocs, b->len, 4u, target, v) != 0) {
+        b->oom = 1;
+        return -1;
+    }
+    return buf_u32(b, v);
+}
+
+static int buf_strp(Buf *b, uint32_t v)
+{
+    return buf_secoff(b, v, DWARF_RELOC_STR);
 }
 
 static int buf_uleb(Buf *b, uint64_t v)
@@ -632,6 +684,8 @@ static int strtable_offset(const StrTable *st, const char *s, uint32_t *out)
 #define DWARF_ABBREV_ENUMERATOR 15u
 #define DWARF_ABBREV_POINTER_TYPE 16u
 #define DWARF_ABBREV_POINTER_TYPE_NO_TARGET 18u
+#define DWARF_ABBREV_CU_NO_RANGE 20u /* DWARF_INFO_RELOCATABLE only */
+#define DWARF_ABBREV_VAR_LOCLIST 21u /* DWARF_INFO_LOC_LISTS only */
 
 static const char *dwarf_type_name(const DwarfType *t)
 {
@@ -849,7 +903,7 @@ static int abbrev_end(Buf *out)
     return buf_uleb(out, 0u);
 }
 
-static int build_abbrev(Buf *out)
+static int build_abbrev(Buf *out, unsigned flags)
 {
     /* Abbrev 1: DW_TAG_compile_unit with children. */
     if (abbrev_begin(out, DWARF_ABBREV_CU, DW_TAG_COMPILE_UNIT, 1u) != 0)
@@ -1020,6 +1074,41 @@ static int build_abbrev(Buf *out)
     if (add_abbrev_attr(out, DW_AT_BYTE_SIZE, DW_FORM_UDATA) != 0) return -1;
     if (abbrev_end(out) != 0) return -1;
 
+    /* Abbrev 20: compile unit without a PC range (relocatable objects). */
+    if ((flags & (unsigned)DWARF_INFO_RELOCATABLE) != 0u) {
+        if (abbrev_begin(out, DWARF_ABBREV_CU_NO_RANGE, DW_TAG_COMPILE_UNIT,
+                         1u) != 0) {
+            return -1;
+        }
+        if (add_abbrev_attr(out, DW_AT_PRODUCER, DW_FORM_STRP) != 0)
+            return -1;
+        if (add_abbrev_attr(out, DW_AT_LANGUAGE, DW_FORM_DATA1) != 0)
+            return -1;
+        if (add_abbrev_attr(out, DW_AT_NAME, DW_FORM_STRP) != 0) return -1;
+        if (add_abbrev_attr(out, DW_AT_COMP_DIR, DW_FORM_STRP) != 0)
+            return -1;
+        if (add_abbrev_attr(out, DW_AT_STMT_LIST, DW_FORM_SEC_OFFSET) != 0)
+            return -1;
+        if (abbrev_end(out) != 0) return -1;
+    }
+
+    /* Abbrev 21: local variable with a .debug_loc location list. */
+    if ((flags & (unsigned)DWARF_INFO_LOC_LISTS) != 0u) {
+        if (abbrev_begin(out, DWARF_ABBREV_VAR_LOCLIST, DW_TAG_VARIABLE,
+                         0u) != 0) {
+            return -1;
+        }
+        if (add_abbrev_attr(out, DW_AT_NAME, DW_FORM_STRP) != 0) return -1;
+        if (add_abbrev_attr(out, DW_AT_DECL_FILE, DW_FORM_UDATA) != 0)
+            return -1;
+        if (add_abbrev_attr(out, DW_AT_DECL_LINE, DW_FORM_UDATA) != 0)
+            return -1;
+        if (add_abbrev_attr(out, DW_AT_TYPE, DW_FORM_REF4) != 0) return -1;
+        if (add_abbrev_attr(out, DW_AT_LOCATION, DW_FORM_SEC_OFFSET) != 0)
+            return -1;
+        if (abbrev_end(out) != 0) return -1;
+    }
+
     /* End of abbreviation table. */
     if (buf_u8(out, 0u) != 0) return -1;
     return out->oom ? -1 : 0;
@@ -1085,6 +1174,34 @@ static int write_location_expr(Buf *out, const DwarfLoc *loc)
     return -1;
 }
 
+/* Append one single-entry DWARF v4 location list to .debug_loc.  A base
+ * address selection entry makes the list independent of the compile unit's
+ * base address, which relocatable units do not have. */
+static int write_location_list(Buf *out, const DwarfVarInfo *v,
+                               uint64_t fn_low, uint32_t *out_off)
+{
+    if (v->loc_low < fn_low || out->len > UINT32_MAX) {
+        return -1;
+    }
+    *out_off = (uint32_t)out->len;
+    if (buf_u64(out, UINT64_MAX) != 0) return -1;
+    if (buf_addr(out, fn_low) != 0) return -1;
+    if (buf_u64(out, v->loc_low - fn_low) != 0) return -1;
+    if (buf_u64(out, v->loc_high - fn_low) != 0) return -1;
+    /* A list entry stores its expression length as a 2-byte field instead of
+     * the exprloc ULEB128; every expression built here is under 128 bytes,
+     * so the ULEB128 length is the low byte. */
+    size_t len_off = out->len;
+    if (write_location_expr(out, &v->loc) != 0) return -1;
+    size_t expr_len = out->len - len_off - 1u;
+    if (expr_len > 127u) return -1;
+    if (buf_u8(out, 0u) != 0) return -1;
+    memmove(out->data + len_off + 2u, out->data + len_off + 1u, expr_len);
+    out->data[len_off + 1u] = 0u;
+    if (buf_u64(out, 0u) != 0) return -1;
+    return buf_u64(out, 0u);
+}
+
 static void collect_var_type(DwarfTypeList *types, const DwarfType *t)
 {
     if (dwarf_type_is_emitted(t)) {
@@ -1140,6 +1257,8 @@ typedef struct {
     const uint32_t *pool_offsets; /* 1-based, size pool count + 1 */
     const DwarfTypeList *legacy;
     const uint32_t *legacy_offsets;
+    Buf *loc;        /* .debug_loc sink; NULL = exprloc only */
+    uint64_t fn_low; /* low_pc of the function being emitted */
 } TypeEmitCtx;
 
 static int type_pool_has(const TypeEmitCtx *ctx, const DwarfType *t)
@@ -1203,8 +1322,17 @@ static int emit_info_var(Buf *out, const StrTable *st,
         line = 1u;
     }
     int with_loc = v->loc.kind != DWARF_LOC_NONE;
+    int with_list = with_loc && !is_param && ctx->loc != NULL &&
+                    v->loc_high > v->loc_low;
+    uint32_t list_off = 0u;
+    if (with_list &&
+        write_location_list(ctx->loc, v, ctx->fn_low, &list_off) != 0) {
+        return -1;
+    }
     uint32_t abbrev;
-    if (is_param) {
+    if (with_list) {
+        abbrev = DWARF_ABBREV_VAR_LOCLIST;
+    } else if (is_param) {
         abbrev = with_loc ? DWARF_ABBREV_PARAM_LOC
                           : DWARF_ABBREV_PARAM_NO_LOC;
     } else {
@@ -1212,10 +1340,13 @@ static int emit_info_var(Buf *out, const StrTable *st,
                           : DWARF_ABBREV_VAR_NO_LOC;
     }
     if (buf_uleb(out, abbrev) != 0) return -1;
-    if (buf_u32(out, off_name) != 0) return -1;
+    if (buf_strp(out, off_name) != 0) return -1;
     if (buf_uleb(out, decl_file) != 0) return -1;
     if (buf_uleb(out, line) != 0) return -1;
     if (buf_u32(out, type_off) != 0) return -1;
+    if (with_list) {
+        return buf_secoff(out, list_off, DWARF_RELOC_LOC);
+    }
     if (with_loc && write_location_expr(out, &v->loc) != 0) return -1;
     return 0;
 }
@@ -1319,7 +1450,7 @@ static int emit_pool_types(const DwarfInfoModule *mod, const StrTable *st,
                                  ? 8u
                                  : 8u * (uint64_t)e->n_fields;
             if (buf_uleb(out, DWARF_ABBREV_STRUCT_TYPE) != 0 ||
-                buf_u32(out, off_name) != 0 || buf_uleb(out, bytes) != 0) {
+                buf_strp(out, off_name) != 0 || buf_uleb(out, bytes) != 0) {
                 rc = -1;
                 break;
             }
@@ -1328,7 +1459,7 @@ static int emit_pool_types(const DwarfInfoModule *mod, const StrTable *st,
                 uint32_t foff = member_name_str(st, f->name);
                 if (foff == UINT32_MAX ||
                     buf_uleb(out, DWARF_ABBREV_MEMBER) != 0 ||
-                    buf_u32(out, foff) != 0 ||
+                    buf_strp(out, foff) != 0 ||
                     emit_member_ref(out, &patches, f->type) != 0 ||
                     buf_uleb(out, f->byte_offset) != 0) {
                     rc = -1;
@@ -1373,7 +1504,7 @@ static int emit_pool_types(const DwarfInfoModule *mod, const StrTable *st,
             uint32_t abbrev = e->underlying != 0u
                                   ? DWARF_ABBREV_ENUM_TYPE
                                   : DWARF_ABBREV_ENUM_TYPE_NO_UNDER;
-            if (buf_uleb(out, abbrev) != 0 || buf_u32(out, off_name) != 0 ||
+            if (buf_uleb(out, abbrev) != 0 || buf_strp(out, off_name) != 0 ||
                 buf_uleb(out, 8u) != 0) {
                 rc = -1;
                 break;
@@ -1388,7 +1519,7 @@ static int emit_pool_types(const DwarfInfoModule *mod, const StrTable *st,
                 uint32_t evoff = member_name_str(st, ev->name);
                 if (evoff == UINT32_MAX ||
                     buf_uleb(out, DWARF_ABBREV_ENUMERATOR) != 0 ||
-                    buf_u32(out, evoff) != 0 ||
+                    buf_strp(out, evoff) != 0 ||
                     buf_sleb(out, ev->value) != 0) {
                     rc = -1;
                     break;
@@ -1422,7 +1553,7 @@ static int emit_pool_types(const DwarfInfoModule *mod, const StrTable *st,
                 break;
             }
             if (buf_uleb(out, DWARF_ABBREV_BASE_TYPE) != 0 ||
-                buf_u32(out, off_name) != 0 ||
+                buf_strp(out, off_name) != 0 ||
                 buf_u8(out, dwarf_type_encoding(e->kind)) != 0 ||
                 buf_u8(out, dwarf_type_size(e->kind)) != 0) {
                 rc = -1;
@@ -1467,7 +1598,7 @@ static int emit_legacy_types(const StrTable *st, const DwarfTypeList *types,
         }
         type_offsets[i] = (uint32_t)(die_off - unit_start);
         if (buf_uleb(out, DWARF_ABBREV_BASE_TYPE) != 0 ||
-            buf_u32(out, off_name) != 0 ||
+            buf_strp(out, off_name) != 0 ||
             buf_u8(out, dwarf_type_encoding(te->kind)) != 0 ||
             buf_u8(out, dwarf_type_size(te->kind)) != 0) {
             return -1;
@@ -1487,12 +1618,18 @@ static int emit_lex_blocks(Buf *out, const StrTable *st,
             continue;
         }
         if (buf_uleb(out, DWARF_ABBREV_LEXICAL_BLOCK) != 0 ||
-            buf_u64(out, b->low_pc) != 0 ||
+            buf_addr(out, b->low_pc) != 0 ||
             buf_u64(out, b->high_pc - b->low_pc) != 0) {
             return -1;
         }
         for (size_t k = 0u; k < b->n_vars; k++) {
-            if (emit_info_var(out, st, ctx, &b->vars[k], decl_file,
+            DwarfVarInfo var = b->vars[k];
+            if (var.loc_low <= b->low_pc && var.loc_high >= b->high_pc) {
+                /* Valid throughout the block: a plain expression is exact. */
+                var.loc_low = 0u;
+                var.loc_high = 0u;
+            }
+            if (emit_info_var(out, st, ctx, &var, decl_file,
                               decl_line, 0) != 0) {
                 return -1;
             }
@@ -1509,12 +1646,15 @@ static int emit_lex_blocks(Buf *out, const StrTable *st,
 }
 
 static int build_info(const DwarfInfoModule *mod, const StrTable *st,
-                      const DwarfTypeList *types, Buf *out)
+                      const DwarfTypeList *types, unsigned flags, Buf *out,
+                      Buf *loc)
 {
+    int relocatable = (flags & (unsigned)DWARF_INFO_RELOCATABLE) != 0u;
     size_t unit_start = out->len;
     if (buf_u32(out, 0u) != 0) return -1; /* unit_length placeholder */
     if (buf_u16(out, 4u) != 0) return -1; /* DWARF version 4 */
-    if (buf_u32(out, 0u) != 0) return -1; /* debug_abbrev_offset */
+    /* debug_abbrev_offset */
+    if (buf_secoff(out, 0u, DWARF_RELOC_ABBREV) != 0) return -1;
     if (buf_u8(out, 8u) != 0) return -1;  /* address_size */
 
     const char *source = (mod->source_name != NULL &&
@@ -1534,18 +1674,24 @@ static int build_info(const DwarfInfoModule *mod, const StrTable *st,
         return -1;
     }
 
-    /* Compile-unit DIE (abbrev 1). */
-    if (buf_uleb(out, DWARF_ABBREV_CU) != 0) return -1;
-    if (buf_u32(out, off_producer) != 0) return -1;
+    /* Compile-unit DIE (abbrev 1, or 20 without a PC range). */
+    if (buf_uleb(out, relocatable ? DWARF_ABBREV_CU_NO_RANGE
+                                  : DWARF_ABBREV_CU) != 0) {
+        return -1;
+    }
+    if (buf_strp(out, off_producer) != 0) return -1;
     if (buf_u8(out, 0x0cu) != 0) return -1; /* DW_LANG_C99 */
-    if (buf_u32(out, off_source) != 0) return -1;
-    if (buf_u32(out, off_comp) != 0) return -1;
-    if (buf_u64(out, mod->text_low) != 0) return -1;
-    uint64_t cu_len = mod->text_high > mod->text_low
-                          ? mod->text_high - mod->text_low
-                          : 0u;
-    if (buf_u64(out, cu_len) != 0) return -1;
-    if (buf_u32(out, 0u) != 0) return -1; /* stmt_list = .debug_line+0 */
+    if (buf_strp(out, off_source) != 0) return -1;
+    if (buf_strp(out, off_comp) != 0) return -1;
+    if (!relocatable) {
+        if (buf_u64(out, mod->text_low) != 0) return -1;
+        uint64_t cu_len = mod->text_high > mod->text_low
+                              ? mod->text_high - mod->text_low
+                              : 0u;
+        if (buf_u64(out, cu_len) != 0) return -1;
+    }
+    /* stmt_list = .debug_line+0 */
+    if (buf_secoff(out, 0u, DWARF_RELOC_LINE) != 0) return -1;
 
     /* Emit deterministic type DIEs and record their CU-relative offsets. */
     size_t n_pool = dwarf_type_pool_count(mod->type_pool);
@@ -1579,6 +1725,7 @@ static int build_info(const DwarfInfoModule *mod, const StrTable *st,
     ctx.pool_offsets = pool_offsets;
     ctx.legacy = types;
     ctx.legacy_offsets = type_offsets;
+    ctx.loc = (flags & (unsigned)DWARF_INFO_LOC_LISTS) != 0u ? loc : NULL;
 
     for (size_t i = 0u; rc == 0 && i < mod->n_funcs; i++) {
         const DwarfFuncInfo *f = &mod->funcs[i];
@@ -1593,6 +1740,7 @@ static int build_info(const DwarfInfoModule *mod, const StrTable *st,
             rc = -1;
             break;
         }
+        ctx.fn_low = f->low_pc;
         uint32_t decl_file = f->decl_file == 0u ? 1u : f->decl_file;
         uint32_t decl_line = f->decl_line == 0u ? 1u : f->decl_line;
         int has_ret = dwarf_type_is_emitted(&f->ret_type);
@@ -1603,8 +1751,8 @@ static int build_info(const DwarfInfoModule *mod, const StrTable *st,
         }
         if (buf_uleb(out, has_ret ? DWARF_ABBREV_SUBPROGRAM_TYPE
                                   : DWARF_ABBREV_SUBPROGRAM_NO_TYPE) != 0 ||
-            buf_u32(out, off_name) != 0 ||
-            buf_u64(out, f->low_pc) != 0 ||
+            buf_strp(out, off_name) != 0 ||
+            buf_addr(out, f->low_pc) != 0 ||
             buf_u64(out, f->high_pc - f->low_pc) != 0 ||
             buf_uleb(out, decl_file) != 0 ||
             buf_uleb(out, decl_line) != 0) {
@@ -1633,7 +1781,7 @@ static int build_info(const DwarfInfoModule *mod, const StrTable *st,
         if (f->n_locals > 0u &&
             (f->blocks == NULL || f->n_blocks == 0u)) {
             if (buf_uleb(out, DWARF_ABBREV_LEXICAL_BLOCK) != 0 ||
-                buf_u64(out, f->low_pc) != 0 ||
+                buf_addr(out, f->low_pc) != 0 ||
                 buf_u64(out, f->high_pc - f->low_pc) != 0) {
                 rc = -1;
                 break;
@@ -1853,7 +2001,7 @@ static int build_eh_frame(const DwarfInfoModule *mod, Buf *out)
         if (fde_start + 4u - cie_start > UINT32_MAX) return -1;
         if (buf_u32(out, (uint32_t)(fde_start + 4u - cie_start)) != 0)
             return -1;
-        if (buf_u64(out, f->low_pc) != 0) return -1;
+        if (buf_addr(out, f->low_pc) != 0) return -1;
         if (buf_u64(out, f->high_pc - f->low_pc) != 0) return -1;
 
         if (cfi_emit_fde_ops(f, x64, out) != 0) return -1;
@@ -2102,6 +2250,22 @@ static int strtable_add_blocks(StrTable *st, const DwarfLexBlock *blocks,
     return 0;
 }
 
+void dwarf_info_images_free(DwarfInfoImages *images)
+{
+    if (images == NULL) {
+        return;
+    }
+    free(images->info);
+    free(images->abbrev);
+    free(images->str);
+    free(images->eh_frame);
+    free(images->loc);
+    free(images->info_relocs.v);
+    free(images->eh_frame_relocs.v);
+    free(images->loc_relocs.v);
+    memset(images, 0, sizeof(*images));
+}
+
 int dwarf_info_build(const DwarfInfoModule *mod,
                      uint8_t **out_info, size_t *out_info_len,
                      uint8_t **out_abbrev, size_t *out_abbrev_len,
@@ -2121,6 +2285,29 @@ int dwarf_info_build(const DwarfInfoModule *mod,
     *out_str_len = 0u;
     *out_eh_frame = NULL;
     *out_eh_frame_len = 0u;
+    DwarfInfoImages images;
+    if (dwarf_info_build_ex(mod, 0u, &images) != 0) {
+        return -1;
+    }
+    /* flags == 0 produces neither .debug_loc nor relocation lists. */
+    *out_info = images.info;
+    *out_info_len = images.info_len;
+    *out_abbrev = images.abbrev;
+    *out_abbrev_len = images.abbrev_len;
+    *out_str = images.str;
+    *out_str_len = images.str_len;
+    *out_eh_frame = images.eh_frame;
+    *out_eh_frame_len = images.eh_frame_len;
+    return 0;
+}
+
+int dwarf_info_build_ex(const DwarfInfoModule *mod, unsigned flags,
+                        DwarfInfoImages *out)
+{
+    if (out == NULL) {
+        return -1;
+    }
+    memset(out, 0, sizeof(*out));
     if (mod == NULL || (mod->n_funcs > 0u && mod->funcs == NULL)) {
         return -1;
     }
@@ -2132,11 +2319,17 @@ int dwarf_info_build(const DwarfInfoModule *mod,
     memset(&st, 0, sizeof(st));
     DwarfTypeList types;
     memset(&types, 0, sizeof(types));
-    Buf info, abbrev, str, eh;
+    Buf info, abbrev, str, eh, loc;
     memset(&info, 0, sizeof(info));
     memset(&abbrev, 0, sizeof(abbrev));
     memset(&str, 0, sizeof(str));
     memset(&eh, 0, sizeof(eh));
+    memset(&loc, 0, sizeof(loc));
+    if ((flags & (unsigned)DWARF_INFO_RELOCATABLE) != 0u) {
+        info.relocs = &out->info_relocs;
+        eh.relocs = &out->eh_frame_relocs;
+        loc.relocs = &out->loc_relocs;
+    }
     int rc = 0;
 
     for (size_t i = 0u; i < mod->n_funcs; i++) {
@@ -2200,28 +2393,33 @@ int dwarf_info_build(const DwarfInfoModule *mod,
         }
     }
     if (rc == 0 && strtable_finalize(&st, &str) != 0) rc = -1;
-    if (rc == 0 && build_abbrev(&abbrev) != 0) rc = -1;
-    if (rc == 0 && build_info(mod, &st, &types, &info) != 0) rc = -1;
+    if (rc == 0 && build_abbrev(&abbrev, flags) != 0) rc = -1;
+    if (rc == 0 && build_info(mod, &st, &types, flags, &info, &loc) != 0)
+        rc = -1;
     if (rc == 0 && build_eh_frame(mod, &eh) != 0) rc = -1;
 
-    if (rc != 0 || info.oom || abbrev.oom || str.oom || eh.oom) {
+    if (rc != 0 || info.oom || abbrev.oom || str.oom || eh.oom || loc.oom) {
         buf_free(&info);
         buf_free(&abbrev);
         buf_free(&str);
         buf_free(&eh);
+        buf_free(&loc);
         strtable_free(&st);
         type_list_free(&types);
+        dwarf_info_images_free(out);
         return -1;
     }
 
-    *out_info = info.data;
-    *out_info_len = info.len;
-    *out_abbrev = abbrev.data;
-    *out_abbrev_len = abbrev.len;
-    *out_str = str.data;
-    *out_str_len = str.len;
-    *out_eh_frame = eh.data;
-    *out_eh_frame_len = eh.len;
+    out->info = info.data;
+    out->info_len = info.len;
+    out->abbrev = abbrev.data;
+    out->abbrev_len = abbrev.len;
+    out->str = str.data;
+    out->str_len = str.len;
+    out->eh_frame = eh.data;
+    out->eh_frame_len = eh.len;
+    out->loc = loc.data;
+    out->loc_len = loc.len;
     strtable_free(&st);
     type_list_free(&types);
     return 0;
@@ -2249,6 +2447,100 @@ static uint64_t read_u64_le(const uint8_t *p)
         v |= (uint64_t)p[i] << (8u * i);
     }
     return v;
+}
+
+static int read_uleb(const uint8_t *p, size_t end, size_t *pos,
+                     uint64_t *out)
+{
+    uint64_t v = 0u;
+    unsigned shift = 0u;
+    while (*pos < end) {
+        uint8_t byte = p[(*pos)++];
+        if (shift < 64u) {
+            v |= (uint64_t)(byte & 0x7fu) << shift;
+        }
+        shift += 7u;
+        if ((byte & 0x80u) == 0u) {
+            *out = v;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+int dwarf_line_collect_relocs(const uint8_t *line, size_t len,
+                              DwarfRelocList *out)
+{
+    if (out == NULL || (line == NULL && len > 0u)) {
+        return -1;
+    }
+    size_t unit = 0u;
+    while (unit < len) {
+        if (len - unit < 10u) {
+            return -1;
+        }
+        uint32_t unit_len = read_u32_le(line + unit);
+        if (unit_len < 6u || (size_t)unit_len > len - unit - 4u) {
+            return -1; /* also rejects the 64-bit DWARF escape */
+        }
+        size_t end = unit + 4u + (size_t)unit_len;
+        unsigned version =
+            (unsigned)line[unit + 4u] | ((unsigned)line[unit + 5u] << 8);
+        if (version < 2u || version > 4u) {
+            return -1;
+        }
+        uint32_t header_len = read_u32_le(line + unit + 6u);
+        size_t header = unit + 10u;
+        if ((size_t)header_len > end - header) {
+            return -1;
+        }
+        size_t pos = header + (size_t)header_len;
+        /* opcode_base follows min_inst_length, (v4) max_ops_per_inst,
+         * default_is_stmt, line_base and line_range. */
+        size_t base_at = header + (version >= 4u ? 5u : 4u);
+        if (base_at >= pos) {
+            return -1;
+        }
+        unsigned opcode_base = line[base_at];
+        if (opcode_base == 0u || (size_t)opcode_base > pos - base_at) {
+            return -1;
+        }
+        const uint8_t *std_lens = line + base_at; /* indexed by opcode */
+        while (pos < end) {
+            unsigned op = line[pos++];
+            uint64_t v = 0u;
+            if (op >= opcode_base) {
+                continue; /* special opcode: no operands */
+            }
+            if (op == 0u) { /* extended opcode */
+                if (read_uleb(line, end, &pos, &v) != 0 || v == 0u ||
+                    v > (uint64_t)(end - pos)) {
+                    return -1;
+                }
+                if (line[pos] == 0x02u) { /* DW_LNE_set_address */
+                    if (v != 9u ||
+                        reloc_list_add(out, pos + 1u, 8u, DWARF_RELOC_TEXT,
+                                       read_u64_le(line + pos + 1u)) != 0) {
+                        return -1;
+                    }
+                }
+                pos += (size_t)v;
+            } else if (op == 9u) { /* DW_LNS_fixed_advance_pc: uhalf */
+                if (end - pos < 2u) {
+                    return -1;
+                }
+                pos += 2u;
+            } else {
+                for (unsigned k = 0u; k < std_lens[op]; k++) {
+                    if (read_uleb(line, end, &pos, &v) != 0) {
+                        return -1;
+                    }
+                }
+            }
+        }
+        unit = end;
+    }
+    return 0;
 }
 
 static int eh_hdr_entry_cmp(const void *a, const void *b)

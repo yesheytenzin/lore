@@ -1,5 +1,7 @@
 ## Unreleased
 
+- LLVM emitter debug fidelity: payload enums now emit a `DW_TAG_variant_part` with per-variant union/member DIEs and discriminator, non-address-taken scalar parameters/locals get `llvm.dbg.value` SSA updates, source column locations are emitted, and `LANG_LLVM_EMIT_SHARED` marks library IR for shared output with constructors; `tests/unit/test_llvm_emit.py` and `docs/llvm-pipeline.md` updated.
+
 - Compact native heap cells: `--layout=compact` now plans 1/4/8-byte native heap cells via `LangIrNativeSlot`/`lang_ir_native_*` (aliased/extern-exchanged types pinned to 8 bytes, word-rounded struct cells, packed DWARF member offsets), and the direct x86-64 backend consumes them for array/struct construction, element access, struct get/set/field-address and aggregate copies; vectorizer loops require 8-byte element cells. ARM64 encoder narrow load/store helpers added for the next slice. Layout stats, docs and `arm64_harness` encoding checks updated.
 
 - Fast x86-64 completion slice: `--min-size` now wires the compact no-section-table executable path for inline-runtime builds (`--emit=elf` too, including `lang_build_fast_file_runtime`), pinned local constants are rematerialised after clobbers instead of spilled/reloaded, branch fallthrough retains live register copies, and simple global loads are forwarded, with new receipts in `FastDevStats`; `tests/backend/test_fast_dev.py` and `docs/fast-dev.md` updated.

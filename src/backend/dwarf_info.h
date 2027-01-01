@@ -27,7 +27,10 @@
  *
  * Address convention matches the `.debug_line` builder: relocatable objects
  * carry `.text`-relative offsets and freestanding executables carry final
- * virtual addresses. No relocations are emitted.
+ * virtual addresses.  dwarf_info_build() reports no relocations;
+ * dwarf_info_build_ex() additionally reports every field that depends on a
+ * section address so object writers can emit `.rela.debug_*` and
+ * `.rela.eh_frame`, and can emit `.debug_loc` location lists.
  */
 #ifndef LANG_BACKEND_DWARF_INFO_H
 #define LANG_BACKEND_DWARF_INFO_H
@@ -152,6 +155,12 @@ typedef struct {
     DwarfType type;
     uint32_t decl_line; /* 1-based declaration line; 0 treated as 1 */
     DwarfLoc loc;
+    /* Optional PC range [loc_low, loc_high) in which `loc` is valid, in the
+     * same address space as the function's low_pc.  Zero/empty means valid
+     * throughout the enclosing scope.  Only used for variables in lexical
+     * blocks when DWARF_INFO_LOC_LISTS is requested. */
+    uint64_t loc_low;
+    uint64_t loc_high;
 } DwarfVarInfo;
 
 /* Nested lexical block with a PC range and optional local variables. */
@@ -220,6 +229,71 @@ int dwarf_info_build(const DwarfInfoModule *mod,
                      uint8_t **out_abbrev, size_t *out_abbrev_len,
                      uint8_t **out_str, size_t *out_str_len,
                      uint8_t **out_eh_frame, size_t *out_eh_frame_len);
+
+/* What a relocated debug/unwind field refers to. */
+typedef enum {
+    DWARF_RELOC_TEXT = 0, /* code address; addend is the unsplit offset */
+    DWARF_RELOC_ABBREV,
+    DWARF_RELOC_STR,
+    DWARF_RELOC_LINE,
+    DWARF_RELOC_LOC,
+    DWARF_RELOC_TARGET_COUNT
+} DwarfRelocTarget;
+
+/* One absolute relocation site, `size` (4 or 8) bytes wide. */
+typedef struct {
+    size_t offset;
+    uint8_t size;
+    DwarfRelocTarget target;
+    uint64_t addend;
+} DwarfReloc;
+
+/* Relocation sites in ascending offset order. */
+typedef struct {
+    DwarfReloc *v;
+    size_t n;
+    size_t cap;
+} DwarfRelocList;
+
+typedef struct {
+    uint8_t *info;
+    size_t info_len;
+    uint8_t *abbrev;
+    size_t abbrev_len;
+    uint8_t *str;
+    size_t str_len;
+    uint8_t *eh_frame;
+    size_t eh_frame_len;
+    uint8_t *loc; /* `.debug_loc`; NULL when no list was needed */
+    size_t loc_len;
+    DwarfRelocList info_relocs;
+    DwarfRelocList eh_frame_relocs;
+    DwarfRelocList loc_relocs;
+} DwarfInfoImages;
+
+enum {
+    /* Record relocation sites.  The compile unit then omits
+     * DW_AT_low_pc/DW_AT_high_pc, because one range cannot describe
+     * functions that a linker moves or drops independently. */
+    DWARF_INFO_RELOCATABLE = 1u << 0,
+    /* Emit `.debug_loc` lists for block variables whose valid range is
+     * narrower than their lexical block. */
+    DWARF_INFO_LOC_LISTS = 1u << 1
+};
+
+/* Extended builder.  With flags == 0 the four base images are identical to
+ * dwarf_info_build().  Returns 0 on success; release the result with
+ * dwarf_info_images_free().  On failure `out` is zeroed. */
+int dwarf_info_build_ex(const DwarfInfoModule *mod, unsigned flags,
+                        DwarfInfoImages *out);
+void dwarf_info_images_free(DwarfInfoImages *images);
+
+/* Append the DW_LNE_set_address operand sites of a 32-bit DWARF v2-v4
+ * `.debug_line` image to `out` (targets are DWARF_RELOC_TEXT).  Returns
+ * nonzero on malformed input or allocation failure; the caller frees
+ * `out->v` in either case. */
+int dwarf_line_collect_relocs(const uint8_t *line, size_t len,
+                              DwarfRelocList *out);
 
 /* Runtime backtrace metadata blob (`LBT1`): function address ranges,
  * source names/locations and DWARF CFI instruction streams (the same

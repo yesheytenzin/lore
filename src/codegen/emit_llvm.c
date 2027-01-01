@@ -1455,7 +1455,9 @@ static void emit_cast_at(EmitFn *E, size_t d, size_t rdepth,
  * DISubprogram per emitted function, DIBasicType/DIDerivedType/
  * DICompositeType entries for the types of parameters and locals, one
  * DILocalVariable per parameter/local with a matching `llvm.dbg.declare`
- * intrinsic, and one DILocation per distinct (scope, line, column) pair.
+ * intrinsic (plus `llvm.dbg.value` for SSA values assigned to scalars whose
+ * address is never taken), and one DILocation per distinct (scope, line,
+ * column) triple.
  * Instructions are annotated with `!dbg` attachments so that `clang`
  * materialises real `.debug_line` and `.debug_info` sections; this is what
  * AutoFDO sample profiles, post-link symbolizers and debuggers need.
@@ -1497,6 +1499,10 @@ typedef struct DbgInfo {
   /* Per module type index -> metadata id (0 when not allocated yet). */
   uint32_t *type_root;
   size_t n_type_root;
+  /* Per module type index memoised storage layout in bytes (align 0 = not
+   * computed yet). Matches the LLVM struct types from emit_type_defs. */
+  uint64_t *type_size;
+  uint64_t *type_align;
   /* Per module function index (0 for extern functions). */
   uint32_t *fn_subprog;
   uint32_t *fn_typelist;
@@ -1774,6 +1780,436 @@ static uint32_t dbg_alloc_basic(DbgInfo *dbg, const char *name, unsigned size,
 
 static uint32_t dbg_type_id(DbgInfo *dbg, const LangIrModule *m, uint32_t t);
 
+static uint64_t dbg_align_up(uint64_t value, uint64_t align) {
+  return align <= 1u ? value : (value + align - 1u) / align * align;
+}
+
+static void dbg_type_layout(DbgInfo *dbg, const LangIrModule *m, uint32_t t,
+                            uint64_t *out_size, uint64_t *out_align);
+
+/* Append one naturally aligned member to a struct layout; returns its byte
+ * offset. */
+static uint64_t dbg_layout_add(uint64_t *size, uint64_t *align,
+                               uint64_t member_size, uint64_t member_align) {
+  uint64_t offset = dbg_align_up(*size, member_align);
+  *size = offset + member_size;
+  if (member_align > *align) {
+    *align = member_align;
+  }
+  return offset;
+}
+
+/* Storage layout of the per-variant payload struct (`{ i8 }` when empty). */
+static void dbg_variant_layout(DbgInfo *dbg, const LangIrModule *m,
+                               const LangIrVariant *var, uint64_t *out_size,
+                               uint64_t *out_align) {
+  uint64_t size = 0u;
+  uint64_t align = 1u;
+  for (uint32_t p = 0; p < var->n_payload; p++) {
+    uint64_t ps = 0u;
+    uint64_t pa = 1u;
+    dbg_type_layout(dbg, m, var->payload_types[p], &ps, &pa);
+    (void)dbg_layout_add(&size, &align, ps, pa);
+  }
+  if (var->n_payload == 0u) {
+    size = 1u;
+  }
+  *out_size = dbg_align_up(size, align);
+  *out_align = align;
+}
+
+/* Natural size/alignment in bytes of the LLVM type emitted for `t` under the
+ * x86-64/AArch64 Linux data layouts (i1 stored as one byte, pointers, i64 and
+ * double 8-byte aligned). */
+static void dbg_type_layout(DbgInfo *dbg, const LangIrModule *m, uint32_t t,
+                            uint64_t *out_size, uint64_t *out_align) {
+  *out_size = 0u;
+  *out_align = 1u;
+  if (t >= m->n_types || t >= dbg->n_type_root) {
+    return;
+  }
+  if (dbg->type_align[t] != 0u) {
+    *out_size = dbg->type_size[t];
+    *out_align = dbg->type_align[t];
+    return;
+  }
+  const LangIrType *ty = &m->types[t];
+  uint64_t size = 0u;
+  uint64_t align = 1u;
+  switch (ty->kind) {
+    case LIR_T_BOOL:
+      size = 1u;
+      break;
+    case LIR_T_I32:
+    case LIR_T_U32:
+      size = 4u;
+      align = 4u;
+      break;
+    case LIR_T_I64:
+    case LIR_T_U64:
+    case LIR_T_F64:
+      size = 8u;
+      align = 8u;
+      break;
+    case LIR_T_STR:
+      size = 16u;
+      align = 8u;
+      break;
+    case LIR_T_ARRAY: {
+      uint64_t es = 0u;
+      dbg_type_layout(dbg, m, ty->elem, &es, &align);
+      size = ty->len > 0 ? es * (uint64_t)ty->len : 0u;
+      break;
+    }
+    case LIR_T_STRUCT:
+      for (uint32_t f = 0; f < ty->n_fields; f++) {
+        uint64_t fs = 0u;
+        uint64_t fa = 1u;
+        dbg_type_layout(dbg, m, ty->fields[f].type, &fs, &fa);
+        (void)dbg_layout_add(&size, &align, fs, fa);
+      }
+      if (ty->n_fields == 0u) {
+        size = 1u;
+      }
+      size = dbg_align_up(size, align);
+      break;
+    case LIR_T_ENUM:
+      if (ty->enum_packing != 0u) {
+        size = 8u;
+        align = 8u;
+        break;
+      }
+      size = 4u;
+      align = 4u;
+      for (uint32_t v = 0; v < ty->n_variants; v++) {
+        uint64_t vs = 0u;
+        uint64_t va = 1u;
+        dbg_variant_layout(dbg, m, &ty->variants[v], &vs, &va);
+        (void)dbg_layout_add(&size, &align, vs, va);
+      }
+      if (ty->n_variants == 0u) {
+        size += 1u;
+      }
+      size = dbg_align_up(size, align);
+      break;
+    default:
+      break;
+  }
+  dbg->type_size[t] = size;
+  dbg->type_align[t] = align;
+  *out_size = size;
+  *out_align = align;
+}
+
+/* Write one DW_TAG_member node. `scope` may be 0 (omitted); `extra` is a
+ * literal attribute suffix such as `, extraData: i32 1` or "". */
+static int dbg_put_member(DbgInfo *dbg, uint32_t id, const char *name,
+                          uint32_t scope, uint32_t base, uint64_t size_bits,
+                          uint64_t offset_bits, const char *extra) {
+  char *line = NULL;
+  size_t len = 0;
+  size_t cap = 0;
+  int rc = sb_addf(&line, &len, &cap,
+                   "!%u = !DIDerivedType(tag: DW_TAG_member, name: ", id);
+  if (rc == 0) {
+    rc = sb_put_md_string(&line, &len, &cap, name);
+  }
+  if (rc == 0 && scope != 0u) {
+    rc = sb_addf(&line, &len, &cap, ", scope: !%u", scope);
+  }
+  if (rc == 0) {
+    rc = sb_addf(&line, &len, &cap,
+                 ", file: !1, line: 0, baseType: !%u, size: %llu, "
+                 "offset: %llu%s)\n",
+                 base, (unsigned long long)size_bits,
+                 (unsigned long long)offset_bits, extra);
+  }
+  if (rc == 0) {
+    rc = dbg_putf(dbg, "%s", line);
+  }
+  free(line);
+  return rc;
+}
+
+/* Write one DICompositeType node. `name` may be NULL and `scope`, `base` and
+ * `discriminator` may be 0; absent attributes are omitted. */
+static int dbg_put_composite(DbgInfo *dbg, uint32_t id, const char *tag,
+                             const char *name, uint32_t scope,
+                             uint64_t size_bits, uint32_t base,
+                             const uint32_t *elems, size_t n_elems,
+                             uint32_t discriminator) {
+  char *line = NULL;
+  size_t len = 0;
+  size_t cap = 0;
+  int rc = sb_addf(&line, &len, &cap, "!%u = !DICompositeType(tag: %s", id,
+                   tag);
+  if (rc == 0 && name != NULL) {
+    rc = sb_addf(&line, &len, &cap, ", name: ");
+    if (rc == 0) {
+      rc = sb_put_md_string(&line, &len, &cap, name);
+    }
+  }
+  if (rc == 0 && scope != 0u) {
+    rc = sb_addf(&line, &len, &cap, ", scope: !%u", scope);
+  }
+  if (rc == 0) {
+    rc = sb_addf(&line, &len, &cap, ", file: !1, line: 0");
+  }
+  if (rc == 0 && base != 0u) {
+    rc = sb_addf(&line, &len, &cap, ", baseType: !%u", base);
+  }
+  if (rc == 0) {
+    rc = sb_addf(&line, &len, &cap, ", size: %llu",
+                 (unsigned long long)size_bits);
+  }
+  if (rc == 0 && n_elems > 0u) {
+    rc = sb_addf(&line, &len, &cap, ", elements: !{");
+    for (size_t k = 0; k < n_elems && rc == 0; k++) {
+      rc = sb_addf(&line, &len, &cap, "%s!%u", k == 0u ? "" : ", ", elems[k]);
+    }
+    if (rc == 0) {
+      rc = sb_addf(&line, &len, &cap, "}");
+    }
+  }
+  if (rc == 0 && discriminator != 0u) {
+    rc = sb_addf(&line, &len, &cap, ", discriminator: !%u", discriminator);
+  }
+  if (rc == 0) {
+    rc = sb_addf(&line, &len, &cap, ")\n");
+  }
+  if (rc == 0) {
+    rc = dbg_putf(dbg, "%s", line);
+  }
+  free(line);
+  return rc;
+}
+
+static uint32_t *dbg_alloc_ids(size_t n) {
+  return (uint32_t *)calloc(n == 0u ? 1u : n, sizeof(uint32_t));
+}
+
+static int dbg_put_struct_type(DbgInfo *dbg, const LangIrModule *m,
+                               uint32_t t, uint32_t root) {
+  const LangIrType *ty = &m->types[t];
+  uint32_t *members = dbg_alloc_ids(ty->n_fields);
+  if (members == NULL) {
+    return -1;
+  }
+  uint64_t size = 0u;
+  uint64_t align = 1u;
+  int rc = 0;
+  for (uint32_t f = 0; f < ty->n_fields && rc == 0; f++) {
+    uint64_t fs = 0u;
+    uint64_t fa = 1u;
+    dbg_type_layout(dbg, m, ty->fields[f].type, &fs, &fa);
+    uint64_t offset = dbg_layout_add(&size, &align, fs, fa);
+    uint32_t base = dbg_type_id(dbg, m, ty->fields[f].type);
+    members[f] = dbg_next_id(dbg);
+    if (base == 0u || members[f] == 0u) {
+      rc = -1;
+      break;
+    }
+    rc = dbg_put_member(
+        dbg, members[f],
+        ty->fields[f].name != NULL ? ty->fields[f].name : "field", 0u, base,
+        fs * 8u, offset * 8u, "");
+  }
+  if (rc == 0) {
+    dbg_type_layout(dbg, m, t, &size, &align);
+    rc = dbg_put_composite(dbg, root, "DW_TAG_structure_type",
+                           ty->name != NULL ? ty->name : "struct", 0u,
+                           size * 8u, 0u, members, ty->n_fields, 0u);
+  }
+  free(members);
+  return rc;
+}
+
+/* Write the DW_TAG_enumeration_type describing the variant tag. */
+static int dbg_put_tag_enum(DbgInfo *dbg, const LangIrType *ty, uint32_t id,
+                            const char *name, uint32_t scope) {
+  int packed = ty->enum_packing != 0u;
+  uint32_t base = packed
+                      ? dbg_alloc_basic(dbg, "u64", 64u, "DW_ATE_unsigned")
+                      : dbg_alloc_basic(dbg, "i32", 32u, "DW_ATE_signed");
+  uint32_t *enums = dbg_alloc_ids(ty->n_variants);
+  if (base == 0u || enums == NULL) {
+    free(enums);
+    return -1;
+  }
+  int rc = 0;
+  for (uint32_t v = 0; v < ty->n_variants && rc == 0; v++) {
+    enums[v] = dbg_next_id(dbg);
+    if (enums[v] == 0u) {
+      rc = -1;
+      break;
+    }
+    char *line = NULL;
+    size_t len = 0;
+    size_t cap = 0;
+    rc = sb_addf(&line, &len, &cap, "!%u = !DIEnumerator(name: ", enums[v]);
+    if (rc == 0) {
+      rc = sb_put_md_string(&line, &len, &cap,
+                            ty->variants[v].name != NULL
+                                ? ty->variants[v].name
+                                : "variant");
+    }
+    if (rc == 0) {
+      rc = sb_addf(&line, &len, &cap, ", value: %u)\n", (unsigned)v);
+    }
+    if (rc == 0) {
+      rc = dbg_putf(dbg, "%s", line);
+    }
+    free(line);
+  }
+  if (rc == 0) {
+    rc = dbg_put_composite(dbg, id, "DW_TAG_enumeration_type", name, scope,
+                           packed ? 64u : 32u, base, enums, ty->n_variants,
+                           0u);
+  }
+  free(enums);
+  return rc;
+}
+
+/* Write the payload structure of one enum variant. Packed enums describe
+ * their payloads as bit fields of the shared 64-bit scalar. */
+static int dbg_put_variant_struct(DbgInfo *dbg, const LangIrModule *m,
+                                  uint32_t t, uint32_t v, uint32_t id,
+                                  uint32_t scope, uint64_t size_bytes) {
+  const LangIrType *ty = &m->types[t];
+  const LangIrVariant *var = &ty->variants[v];
+  int packed = ty->enum_packing != 0u;
+  uint32_t *members = dbg_alloc_ids(var->n_payload);
+  if (members == NULL) {
+    return -1;
+  }
+  size_t n_members = 0u;
+  uint64_t size = 0u;
+  uint64_t align = 1u;
+  int rc = 0;
+  for (uint32_t p = 0; p < var->n_payload && rc == 0; p++) {
+    uint32_t pt = var->payload_types[p];
+    uint64_t ps = 0u;
+    uint64_t pa = 1u;
+    dbg_type_layout(dbg, m, pt, &ps, &pa);
+    uint64_t size_bits = ps * 8u;
+    uint64_t offset_bits = dbg_layout_add(&size, &align, ps, pa) * 8u;
+    const char *extra = "";
+    if (packed) {
+      size_bits = lang_ir_enum_payload_width(m, t, v, p);
+      offset_bits = lang_ir_enum_payload_shift(m, t, v, p);
+      extra = ", flags: DIFlagBitField, extraData: i64 0";
+      if (size_bits == 0u) {
+        continue;
+      }
+    }
+    uint32_t base = dbg_type_id(dbg, m, pt);
+    uint32_t mid = dbg_next_id(dbg);
+    if (base == 0u || mid == 0u) {
+      rc = -1;
+      break;
+    }
+    char name[32];
+    (void)snprintf(name, sizeof(name), "__%u", (unsigned)p);
+    rc = dbg_put_member(dbg, mid, name, id, base, size_bits, offset_bits,
+                        extra);
+    members[n_members++] = mid;
+  }
+  if (rc == 0) {
+    rc = dbg_put_composite(dbg, id, "DW_TAG_structure_type",
+                           var->name != NULL ? var->name : "variant", scope,
+                           size_bytes * 8u, 0u, members, n_members, 0u);
+  }
+  free(members);
+  return rc;
+}
+
+/* Enums without payloads are plain enumeration types. Enums with payloads are
+ * tagged unions: a structure holding a DW_TAG_variant_part whose discriminator
+ * is the tag and whose variants each name one payload structure at its real
+ * storage offset (unpacked variants occupy disjoint storage). */
+static int dbg_put_enum_type(DbgInfo *dbg, const LangIrModule *m, uint32_t t,
+                             uint32_t root) {
+  const LangIrType *ty = &m->types[t];
+  const char *name = ty->name != NULL ? ty->name : "enum";
+  int packed = ty->enum_packing != 0u;
+  unsigned tag_shift = packed ? lang_ir_enum_tag_shift(m, t) : 0u;
+  int has_payload = 0;
+  for (uint32_t v = 0; v < ty->n_variants; v++) {
+    if (ty->variants[v].n_payload > 0u) {
+      has_payload = 1;
+      break;
+    }
+  }
+  if (!has_payload && tag_shift == 0u) {
+    return dbg_put_tag_enum(dbg, ty, root, name, 0u);
+  }
+  uint32_t part = dbg_next_id(dbg);
+  uint32_t tag_type = dbg_next_id(dbg);
+  uint32_t tag_member = 0u;
+  uint32_t *variants = dbg_alloc_ids(ty->n_variants);
+  if (part == 0u || tag_type == 0u || variants == NULL) {
+    free(variants);
+    return -1;
+  }
+  int rc = dbg_put_tag_enum(dbg, ty, tag_type, "Tag", root);
+  /* A shift of 64 means the scalar has no tag bits (the tag is always 0). */
+  if (rc == 0 && tag_shift < 64u) {
+    tag_member = dbg_next_id(dbg);
+    rc = tag_member == 0u
+             ? -1
+             : dbg_put_member(
+                   dbg, tag_member, "tag", part, tag_type,
+                   packed ? 64u - tag_shift : 32u, tag_shift,
+                   packed ? ", flags: DIFlagArtificial | DIFlagBitField, "
+                            "extraData: i64 0"
+                          : ", flags: DIFlagArtificial");
+  }
+  uint64_t size = 4u;
+  uint64_t align = 4u;
+  for (uint32_t v = 0; v < ty->n_variants && rc == 0; v++) {
+    uint64_t vs = 8u;
+    uint64_t offset = 0u;
+    if (!packed) {
+      uint64_t va = 1u;
+      dbg_variant_layout(dbg, m, &ty->variants[v], &vs, &va);
+      offset = dbg_layout_add(&size, &align, vs, va);
+    }
+    uint32_t payload = dbg_next_id(dbg);
+    variants[v] = dbg_next_id(dbg);
+    if (payload == 0u || variants[v] == 0u) {
+      rc = -1;
+      break;
+    }
+    rc = dbg_put_variant_struct(dbg, m, t, v, payload, root, vs);
+    if (rc == 0) {
+      /* extraData holds the discriminant value; it is only meaningful (and
+       * only accepted by LLVM) when the variant part has a discriminator. */
+      char extra[48];
+      extra[0] = '\0';
+      if (tag_member != 0u) {
+        (void)snprintf(extra, sizeof(extra), ", extraData: i32 %u",
+                       (unsigned)v);
+      }
+      rc = dbg_put_member(
+          dbg, variants[v],
+          ty->variants[v].name != NULL ? ty->variants[v].name : "variant",
+          part, payload, vs * 8u, offset * 8u, extra);
+    }
+  }
+  if (rc == 0) {
+    dbg_type_layout(dbg, m, t, &size, &align);
+    rc = dbg_put_composite(dbg, part, "DW_TAG_variant_part", NULL, root,
+                           size * 8u, 0u, variants, ty->n_variants,
+                           tag_member);
+  }
+  if (rc == 0) {
+    rc = dbg_put_composite(dbg, root, "DW_TAG_structure_type", name, 0u,
+                           size * 8u, 0u, &part, 1u, 0u);
+  }
+  free(variants);
+  return rc;
+}
+
 static uint32_t dbg_alloc_type_uncached(DbgInfo *dbg, const LangIrModule *m,
                                         uint32_t t) {
   const LangIrType *ty = &m->types[t];
@@ -1828,11 +2264,14 @@ static uint32_t dbg_alloc_type_uncached(DbgInfo *dbg, const LangIrModule *m,
       if (dbg_putf(dbg, "!%u = !DISubrange(count: %lld)\n", sub, len) != 0) {
         return 0u;
       }
+      uint64_t size = 0u;
+      uint64_t align = 1u;
+      dbg_type_layout(dbg, m, t, &size, &align);
       if (dbg_putf(dbg,
                    "!%u = !DICompositeType(tag: DW_TAG_array_type, "
                    "name: \"array\", file: !1, line: 0, baseType: !%u, "
-                   "elements: !{!%u})\n",
-                   root, elem, sub) != 0) {
+                   "size: %llu, elements: !{!%u})\n",
+                   root, elem, (unsigned long long)(size * 8u), sub) != 0) {
         return 0u;
       }
       return root;
@@ -1842,214 +2281,14 @@ static uint32_t dbg_alloc_type_uncached(DbgInfo *dbg, const LangIrModule *m,
       if (root == 0u) {
         return 0u;
       }
-      uint32_t *members = NULL;
-      size_t nm = 0;
-      int failed = 0;
-      if (ty->n_fields > 0u) {
-        members = (uint32_t *)calloc(ty->n_fields, sizeof(uint32_t));
-        if (members == NULL) {
-          return 0u;
-        }
-      }
-      for (uint32_t f = 0; f < ty->n_fields && !failed; f++) {
-        uint32_t fty = dbg_type_id(dbg, m, ty->fields[f].type);
-        if (fty == 0u) {
-          failed = 1;
-          break;
-        }
-        uint32_t mid = dbg_next_id(dbg);
-        if (mid == 0u) {
-          failed = 1;
-          break;
-        }
-        char *line = NULL;
-        size_t llen = 0, lcap = 0;
-        int rc = sb_addf(&line, &llen, &lcap,
-                         "!%u = !DIDerivedType(tag: DW_TAG_member, name: ",
-                         mid);
-        if (rc == 0) {
-          rc = sb_put_md_string(&line, &llen, &lcap,
-                                ty->fields[f].name != NULL
-                                    ? ty->fields[f].name
-                                    : "field");
-        }
-        if (rc == 0) {
-          rc = sb_addf(&line, &llen, &lcap,
-                       ", file: !1, line: 0, baseType: !%u", fty);
-        }
-        if (rc == 0 && ty->layout_valid && ty->field_offsets != NULL) {
-          rc = sb_addf(&line, &llen, &lcap, ", offset: %llu",
-                       (unsigned long long)(ty->field_offsets[f] * 8u));
-        }
-        if (rc == 0) {
-          rc = sb_addf(&line, &llen, &lcap, ")\n");
-        }
-        if (rc == 0) {
-          rc = dbg_putf(dbg, "%s", line);
-        }
-        free(line);
-        if (rc != 0) {
-          failed = 1;
-          break;
-        }
-        members[nm++] = mid;
-      }
-      char *elems = NULL;
-      size_t elen = 0, ecap = 0;
-      if (!failed && nm > 0u) {
-        if (sb_addf(&elems, &elen, &ecap, "!{") != 0) {
-          failed = 1;
-        }
-        for (size_t k = 0; k < nm && !failed; k++) {
-          if (sb_addf(&elems, &elen, &ecap, "%s!%u", k == 0u ? "" : ", ",
-                      members[k]) != 0) {
-            failed = 1;
-          }
-        }
-        if (!failed && sb_addf(&elems, &elen, &ecap, "}") != 0) {
-          failed = 1;
-        }
-      }
-      free(members);
-      if (failed) {
-        free(elems);
-        return 0u;
-      }
-      char *line = NULL;
-      size_t llen = 0, lcap = 0;
-      int rc = sb_addf(&line, &llen, &lcap,
-                       "!%u = !DICompositeType(tag: DW_TAG_structure_type, "
-                       "name: ",
-                       root);
-      if (rc == 0) {
-        rc = sb_put_md_string(&line, &llen, &lcap,
-                              ty->name != NULL ? ty->name : "struct");
-      }
-      if (rc == 0) {
-        rc = sb_addf(&line, &llen, &lcap, ", file: !1, line: 0");
-      }
-      if (rc == 0 && ty->layout_valid) {
-        rc = sb_addf(&line, &llen, &lcap, ", size: %llu",
-                     (unsigned long long)(ty->layout_size * 8u));
-      }
-      if (rc == 0 && elems != NULL) {
-        rc = sb_addf(&line, &llen, &lcap, ", elements: %s", elems);
-      }
-      if (rc == 0) {
-        rc = sb_addf(&line, &llen, &lcap, ")\n");
-      }
-      if (rc == 0) {
-        rc = dbg_putf(dbg, "%s", line);
-      }
-      free(line);
-      free(elems);
-      return rc == 0 ? root : 0u;
+      return dbg_put_struct_type(dbg, m, t, root) == 0 ? root : 0u;
     }
     case LIR_T_ENUM: {
       uint32_t root = dbg_next_id(dbg);
       if (root == 0u) {
         return 0u;
       }
-      int packed = ty->enum_packing != 0u;
-      uint32_t base;
-      if (packed) {
-        base = dbg_alloc_basic(dbg, "u64", 64u, "DW_ATE_unsigned");
-      } else {
-        base = dbg_alloc_basic(dbg, "i32", 32u, "DW_ATE_signed");
-      }
-      if (base == 0u) {
-        return 0u;
-      }
-      uint32_t *enums = NULL;
-      size_t ne = 0;
-      int failed = 0;
-      if (ty->n_variants > 0u) {
-        enums = (uint32_t *)calloc(ty->n_variants, sizeof(uint32_t));
-        if (enums == NULL) {
-          return 0u;
-        }
-      }
-      for (uint32_t v = 0; v < ty->n_variants && !failed; v++) {
-        uint32_t eid = dbg_next_id(dbg);
-        if (eid == 0u) {
-          failed = 1;
-          break;
-        }
-        char *line = NULL;
-        size_t llen = 0, lcap = 0;
-        int rc = sb_addf(&line, &llen, &lcap,
-                         "!%u = !DIEnumerator(name: ", eid);
-        if (rc == 0) {
-          rc = sb_put_md_string(&line, &llen, &lcap,
-                                ty->variants[v].name != NULL
-                                    ? ty->variants[v].name
-                                    : "variant");
-        }
-        if (rc == 0) {
-          rc = sb_addf(&line, &llen, &lcap, ", value: %u)\n", v);
-        }
-        if (rc == 0) {
-          rc = dbg_putf(dbg, "%s", line);
-        }
-        free(line);
-        if (rc != 0) {
-          failed = 1;
-          break;
-        }
-        enums[ne++] = eid;
-      }
-      char *elems = NULL;
-      size_t elen = 0, ecap = 0;
-      if (!failed && ne > 0u) {
-        if (sb_addf(&elems, &elen, &ecap, "!{") != 0) {
-          failed = 1;
-        }
-        for (size_t k = 0; k < ne && !failed; k++) {
-          if (sb_addf(&elems, &elen, &ecap, "%s!%u", k == 0u ? "" : ", ",
-                      enums[k]) != 0) {
-            failed = 1;
-          }
-        }
-        if (!failed && sb_addf(&elems, &elen, &ecap, "}") != 0) {
-          failed = 1;
-        }
-      }
-      free(enums);
-      if (failed) {
-        free(elems);
-        return 0u;
-      }
-      char *line = NULL;
-      size_t llen = 0, lcap = 0;
-      int rc = sb_addf(&line, &llen, &lcap,
-                       "!%u = !DICompositeType(tag: DW_TAG_enumeration_type, "
-                       "name: ",
-                       root);
-      if (rc == 0) {
-        rc = sb_put_md_string(&line, &llen, &lcap,
-                              ty->name != NULL ? ty->name : "enum");
-      }
-      if (rc == 0) {
-        rc = sb_addf(&line, &llen, &lcap, ", file: !1, line: 0");
-      }
-      if (rc == 0 && packed) {
-        rc = sb_addf(&line, &llen, &lcap, ", size: 64");
-      }
-      if (rc == 0) {
-        rc = sb_addf(&line, &llen, &lcap, ", baseType: !%u", base);
-      }
-      if (rc == 0 && elems != NULL) {
-        rc = sb_addf(&line, &llen, &lcap, ", elements: %s", elems);
-      }
-      if (rc == 0) {
-        rc = sb_addf(&line, &llen, &lcap, ")\n");
-      }
-      if (rc == 0) {
-        rc = dbg_putf(dbg, "%s", line);
-      }
-      free(line);
-      free(elems);
-      return rc == 0 ? root : 0u;
+      return dbg_put_enum_type(dbg, m, t, root) == 0 ? root : 0u;
     }
     default:
       return dbg_alloc_basic(dbg, "u8", 8u, "DW_ATE_unsigned");
@@ -2078,16 +2317,78 @@ static uint32_t dbg_subprogram_id(const DbgInfo *dbg, size_t fi) {
   return dbg != NULL && dbg->fn_subprog != NULL ? dbg->fn_subprog[fi] : 0u;
 }
 
-static uint32_t fn_local_line(const LangIrFunction *fn, size_t li) {
+/* Best known declaration position of local `li`: parameters use the function
+ * declaration line, other locals their first store (the initializer), falling
+ * back to the first other access. `out_col` is 0 when unknown. */
+static void fn_local_pos(const LangIrFunction *fn, size_t li,
+                         uint32_t *out_line, uint32_t *out_col) {
+  *out_line = fn_decl_line_of(fn);
+  *out_col = 0u;
+  if (li < fn->n_params) {
+    return;
+  }
+  int found = 0;
   for (size_t k = 0; k < fn->n_instrs; k++) {
     const LangIrInstr *in = &fn->instrs[k];
-    if ((in->op == LIR_LOAD_LOCAL || in->op == LIR_STORE_LOCAL ||
-         in->op == LIR_LADDR_LOCAL) &&
-        (size_t)in->a == li && in->line != 0u) {
-      return in->line;
+    if ((in->op != LIR_LOAD_LOCAL && in->op != LIR_STORE_LOCAL &&
+         in->op != LIR_LADDR_LOCAL) ||
+        (size_t)in->a != li || in->line == 0u) {
+      continue;
+    }
+    if (in->op == LIR_STORE_LOCAL || !found) {
+      *out_line = in->line;
+      *out_col = in->col;
+      found = 1;
+    }
+    if (in->op == LIR_STORE_LOCAL) {
+      return;
     }
   }
-  return fn_decl_line_of(fn);
+}
+
+/* Scalars whose SSA values can be described directly by `llvm.dbg.value`. */
+static int dbg_is_scalar(const LangIrModule *m, uint32_t t) {
+  if (t >= m->n_types) {
+    return 0;
+  }
+  switch (m->types[t].kind) {
+    case LIR_T_BOOL:
+    case LIR_T_I32:
+    case LIR_T_I64:
+    case LIR_T_U32:
+    case LIR_T_U64:
+    case LIR_T_F64:
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+/* Per-local DILocalVariable ids eligible for `llvm.dbg.value` (0 = not
+ * eligible): named scalars whose address is never taken, so every assignment
+ * is a visible STORE_LOCAL. Returns NULL when none or out of memory; the
+ * `llvm.dbg.declare` description then remains the only one. */
+static uint32_t *dbg_value_vars(const DbgInfo *dbg, const LangIrModule *m,
+                                const LangIrFunction *fn, size_t fi) {
+  if (dbg->var_ids == NULL || fn->n_locals == 0u) {
+    return NULL;
+  }
+  uint32_t *vars = (uint32_t *)calloc(fn->n_locals, sizeof(uint32_t));
+  if (vars == NULL) {
+    return NULL;
+  }
+  for (size_t li = 0; li < fn->n_locals; li++) {
+    if (dbg_is_scalar(m, fn->locals[li].type)) {
+      vars[li] = dbg->var_ids[dbg->fn_var_base[fi] + li];
+    }
+  }
+  for (size_t k = 0; k < fn->n_instrs; k++) {
+    const LangIrInstr *in = &fn->instrs[k];
+    if (in->op == LIR_LADDR_LOCAL && (size_t)in->a < fn->n_locals) {
+      vars[in->a] = 0u;
+    }
+  }
+  return vars;
 }
 
 static void dbg_info_init(DbgInfo *dbg, int enabled,
@@ -2105,7 +2406,10 @@ static void dbg_info_init(DbgInfo *dbg, int enabled,
   if (nt > 0u) {
     dbg->type_root = (uint32_t *)calloc(nt, sizeof(uint32_t));
     dbg->n_type_root = nt;
-    if (dbg->type_root == NULL) {
+    dbg->type_size = (uint64_t *)calloc(nt, sizeof(uint64_t));
+    dbg->type_align = (uint64_t *)calloc(nt, sizeof(uint64_t));
+    if (dbg->type_root == NULL || dbg->type_size == NULL ||
+        dbg->type_align == NULL) {
       dbg->enabled = 0;
       return;
     }
@@ -2235,9 +2539,12 @@ static void dbg_info_init(DbgInfo *dbg, int enabled,
           vrc = sb_addf(&vline, &vn, &vc, ", arg: %zu", li + 1u);
         }
         if (vrc == 0) {
+          uint32_t vline_no = 0u;
+          uint32_t vcol_no = 0u;
+          fn_local_pos(fn, li, &vline_no, &vcol_no);
           vrc = sb_addf(&vline, &vn, &vc,
                         ", scope: !%u, file: !1, line: %u, type: !%u)\n", sp,
-                        (unsigned)fn_local_line(fn, li), ty_id);
+                        (unsigned)vline_no, ty_id);
         }
         if (vrc == 0) {
           vrc = dbg_putf(dbg, "%s", vline);
@@ -2273,6 +2580,8 @@ static void dbg_info_free(DbgInfo *dbg) {
   free(dbg->locs);
   free(dbg->meta);
   free(dbg->type_root);
+  free(dbg->type_size);
+  free(dbg->type_align);
   free(dbg->fn_subprog);
   free(dbg->fn_typelist);
   free(dbg->fn_var_base);
@@ -2284,7 +2593,8 @@ static void dbg_info_free(DbgInfo *dbg) {
 
 /* Return the metadata id of the DILocation for `(scope, line, col)`,
  * allocating a fresh id on first use. Returns 0 when debug info is disabled
- * or allocation fails (callers then emit no `!dbg` attachment). */
+ * or allocation fails (callers then emit no `!dbg` attachment). Column 0 is
+ * kept as is: DWARF defines it as "unknown column". */
 static uint32_t dbg_location_id(DbgInfo *dbg, uint32_t scope, uint32_t line,
                                 uint32_t col) {
   if (dbg == NULL || !dbg->enabled) {
@@ -2292,9 +2602,7 @@ static uint32_t dbg_location_id(DbgInfo *dbg, uint32_t scope, uint32_t line,
   }
   if (line == 0u) {
     line = 1u;
-  }
-  if (col == 0u) {
-    col = 1u;
+    col = 0u;
   }
   if (dbg->last_index < dbg->n_locs) {
     const DbgLoc *l = &dbg->locs[dbg->last_index];
@@ -2647,6 +2955,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
   }
   int use_dbg = dbg != NULL && dbg->enabled;
   uint32_t fn_scope = use_dbg ? dbg_subprogram_id(dbg, fi) : 0u;
+  uint32_t *value_vars = use_dbg ? dbg_value_vars(dbg, m, fn, fi) : NULL;
   if (use_dbg) {
     fprintf(out, " !dbg !%u", (unsigned)fn_scope);
   }
@@ -2683,21 +2992,31 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
   }
   if (use_dbg && dbg->var_ids != NULL && fn->n_locals > 0u) {
     size_t vbase = dbg->fn_var_base[fi];
-    uint32_t decl_loc =
-        dbg_location_id(dbg, fn_scope, fn_decl_line_of(fn), 1u);
     for (size_t li = 0; li < fn->n_locals; li++) {
       uint32_t vid = dbg->var_ids[vbase + li];
       if (vid == 0u) {
         continue;
       }
+      uint32_t vline = 0u;
+      uint32_t vcol = 0u;
+      fn_local_pos(fn, li, &vline, &vcol);
+      uint32_t decl_loc = dbg_location_id(dbg, fn_scope, vline, vcol);
+      if (decl_loc == 0u) {
+        /* LLVM rejects debug intrinsics without a location. */
+        continue;
+      }
       fprintf(out,
               "  call void @llvm.dbg.declare(metadata ptr %%l%zu, "
-              "metadata !%u, metadata !DIExpression())",
-              li, vid);
-      if (decl_loc != 0u) {
-        fprintf(out, ", !dbg !%u", decl_loc);
+              "metadata !%u, metadata !DIExpression()), !dbg !%u\n",
+              li, vid, decl_loc);
+      if (li < fn->n_params && value_vars != NULL && value_vars[li] != 0u) {
+        char tb[128];
+        type_text(m, fn->param_types[li], tb, sizeof(tb));
+        fprintf(out,
+                "  call void @llvm.dbg.value(metadata %s %%a%zu, "
+                "metadata !%u, metadata !DIExpression()), !dbg !%u\n",
+                tb, li, vid, decl_loc);
       }
-      fputc('\n', out);
     }
   }
   fprintf(out, "  call void @lang_rt_frame_push(ptr @__lang_frame_%zu)\n",
@@ -2742,11 +3061,32 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
     }
   }
 
+  /* Instructions synthesized without a source position inherit the previous
+   * position within the same straight-line region; at region starts they fall
+   * back to the declaration line with an unknown column. */
+  uint32_t region_line = 0u;
+  uint32_t region_col = 0u;
   for (size_t pos = 0; pos < n && E.failed == 0; pos++) {
     if (info.depth_before[pos] == SIZE_MAX) {
+      region_line = 0u;
+      region_col = 0u;
       continue;
     }
     const LangIrInstr *in = &fn->instrs[pos];
+    if (in->op == LIR_LABEL) {
+      region_line = 0u;
+      region_col = 0u;
+    }
+    if (in->line != 0u) {
+      region_line = in->line;
+      region_col = in->col;
+    }
+    uint32_t dbg_id = 0u;
+    if (bout != NULL) {
+      dbg_id = dbg_location_id(
+          dbg, fn_scope,
+          region_line != 0u ? region_line : fn_decl_line_of(fn), region_col);
+    }
     size_t d = info.depth_before[pos];
     uint32_t top1 = info.top1[pos];
     uint32_t top2 = info.top2[pos];
@@ -2860,6 +3200,15 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         type_text(m, in->type, tb, sizeof(tb));
         fprintf(out, "  store %s %s, ptr %%l%u\n", tb, v,
                 (unsigned)in->a);
+        /* The `!dbg` attachment is appended by write_body_with_dbg. */
+        if (dbg_id != 0u && value_vars != NULL &&
+            (size_t)in->a < fn->n_locals && value_vars[in->a] != 0u &&
+            in->type == fn->locals[in->a].type) {
+          fprintf(out,
+                  "  call void @llvm.dbg.value(metadata %s %s, "
+                  "metadata !%u, metadata !DIExpression())\n",
+                  tb, v, (unsigned)value_vars[in->a]);
+        }
         break;
       }
       case LIR_LOAD_GLOBAL: {
@@ -4046,12 +4395,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
     if (bout != NULL) {
       (void)fflush(bout);
       range_end[pos] = body_len;
-      uint32_t line = in->line;
-      uint32_t col = in->col;
-      if (line == 0u) {
-        line = fn_decl_line_of(fn);
-      }
-      range_dbg[pos] = dbg_location_id(dbg, fn_scope, line, col);
+      range_dbg[pos] = dbg_id;
     }
     if (E.failed != 0) {
       break;
@@ -4081,6 +4425,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
     out = fn_out;
     E.out = fn_out;
   }
+  free(value_vars);
   if (E.failed != 0) {
     free(label_pos);
     info_free(&info);
@@ -4117,7 +4462,8 @@ int lang_emit_llvm_ex(const LangIrModule *mod, FILE *out, int opt_level,
   if (lang_ir_verify_module(mod, issues) != 0) {
     return 1;
   }
-  int library = (flags & LANG_LLVM_EMIT_LIBRARY) != 0u;
+  int shared = (flags & LANG_LLVM_EMIT_SHARED) != 0u;
+  int library = shared || (flags & LANG_LLVM_EMIT_LIBRARY) != 0u;
   size_t main_idx = SIZE_MAX;
   for (size_t i = 0; i < mod->n_funcs; i++) {
     if (!mod->funcs[i].is_extern && mod->funcs[i].name != NULL &&
@@ -4156,7 +4502,8 @@ int lang_emit_llvm_ex(const LangIrModule *mod, FILE *out, int opt_level,
   DbgInfo dbg;
   dbg_info_init(&dbg, (flags & LANG_LLVM_EMIT_DEBUG_INFO) != 0u, mod);
   if (dbg.enabled) {
-    fputs("declare void @llvm.dbg.declare(metadata, metadata, metadata)\n\n",
+    fputs("declare void @llvm.dbg.declare(metadata, metadata, metadata)\n"
+          "declare void @llvm.dbg.value(metadata, metadata, metadata)\n\n",
           out);
   }
   for (size_t i = 0; i < mod->n_funcs; i++) {
@@ -4175,8 +4522,18 @@ int lang_emit_llvm_ex(const LangIrModule *mod, FILE *out, int opt_level,
   }
   /* C ABI entry wrapper: run globals initializer, then language main.
    * Library modules (LANG_LLVM_EMIT_LIBRARY, no main function) omit it so
-   * several emitted modules can be linked into one program. */
-  if (main_idx == SIZE_MAX) {
+   * several emitted modules can be linked into one program. Shared-library
+   * modules always omit it and run the globals initializer at load time. */
+  if (shared && mod->has_init) {
+    char ctor_sym[160];
+    fn_symbol_name(&mod->funcs[mod->init_func], mod->init_func, ctor_sym,
+                   sizeof(ctor_sym));
+    fprintf(out,
+            "@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] "
+            "[{ i32, ptr, ptr } { i32 65535, ptr @%s, ptr null }]\n\n",
+            ctor_sym);
+  }
+  if (main_idx == SIZE_MAX || shared) {
     emit_debug_metadata(mod, out, &dbg);
     dbg_info_free(&dbg);
     return issues->count > before ? 1 : 0;

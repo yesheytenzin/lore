@@ -741,7 +741,10 @@ def main() -> int:
                        "declare void @llvm.dbg.declare(metadata, metadata, "
                        "metadata)",
                        "call void @llvm.dbg.declare(metadata ptr %l0",
-                       "!DILocation(line:", "spFlags: DISPFlagDefinition"):
+                       "!DILocation(line:", "spFlags: DISPFlagDefinition",
+                       "call void @llvm.dbg.value(metadata i32",
+                       "declare void @llvm.dbg.value(metadata, metadata, "
+                       "metadata)"):
             if needle not in dbg_text:
                 raise AssertionError(f"debug metadata missing {needle!r}")
         if re.search(r'!DIFile\(filename: "/', dbg_text) is not None:
@@ -781,6 +784,8 @@ def main() -> int:
                        "!DICompositeType(tag: DW_TAG_array_type",
                        "!DICompositeType(tag: DW_TAG_enumeration_type",
                        "!DISubrange(count:", "!DIEnumerator(name:",
+                       "DW_TAG_variant_part", "DW_TAG_member",
+                       "discriminator: !", "extraData: i32",
                        "!DILocalVariable(name:", ", type: !"):
             if needle not in agg_text:
                 raise AssertionError(

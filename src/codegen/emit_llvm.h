@@ -18,7 +18,12 @@ typedef enum LangLlvmEmitFlags {
    * `@main` wrapper is emitted, so several emitted modules can be compiled
    * to objects and linked into one executable. `__lang_bt_meta` is emitted
    * with weak linkage in every module so multiple modules can coexist. */
-  LANG_LLVM_EMIT_LIBRARY = 1u << 3
+  LANG_LLVM_EMIT_LIBRARY = 1u << 3,
+  /* Emit a module destined for a shared library. Implies LIBRARY, never emits
+   * the C ABI `@main` wrapper (even when a `main` function exists), and
+   * registers the module's global initializer in `@llvm.global_ctors` so the
+   * dynamic loader runs it when the library is loaded. */
+  LANG_LLVM_EMIT_SHARED = 1u << 4
 } LangLlvmEmitFlags;
 
 /* Emit deterministic textual LLVM IR for a verified stack IR module.
@@ -33,9 +38,12 @@ typedef enum LangLlvmEmitFlags {
  * carries deterministic DWARF metadata: a DICompileUnit, a DIFile with the
  * full source directory + leaf file name, one DISubprogram per function,
  * DIBasicType/DIDerivedType/DICompositeType nodes for parameter and local
- * types (primitives, strings as pointer types, structs, arrays, enums),
- * DILocalVariable + `llvm.dbg.declare` for every named parameter/local, and
- * per-instruction DILocations.
+ * types (primitives, strings as pointer types, structs, arrays, enums; enums
+ * with payloads are structures holding a discriminated DW_TAG_variant_part),
+ * DILocalVariable + `llvm.dbg.declare` for every named parameter/local,
+ * `llvm.dbg.value` for each SSA value assigned to a scalar parameter/local
+ * whose address is never taken, and per-instruction DILocations (column 0
+ * when the source column is unknown).
  *
  * Returns 0 on success, 1 when diagnostics were added to `issues` (invalid
  * IR, missing main function, unsupported construct or allocation failure).

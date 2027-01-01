@@ -32,11 +32,14 @@ checklist:
   `DICompileUnit`, a `DIFile` with the full source directory + leaf file name,
   one `DISubprogram` per function, type DIEs
   (`DIBasicType`/`DIDerivedType`/`DICompositeType`/`DIEnumerator`/`DISubrange`)
-  for primitive, string/pointer, struct, array and enum types, one
-  `DILocalVariable` plus `llvm.dbg.declare` intrinsic per named parameter and
-  local, and per-instruction `DILocation`s, so objects/assembly and
-  executables expose real `.debug_line` *and* `.debug_info` tables for
-  debuggers, AutoFDO sample profiles and post-link symbolization;
+  for primitive, string/pointer, struct, array and enum types (payload enums
+  use a `DW_TAG_variant_part` with per-variant union-like member DIEs and
+  discriminator), one `DILocalVariable` plus `llvm.dbg.declare` per named
+  parameter/local, `llvm.dbg.value` for SSA assignments to non-address-taken
+  scalar parameters/locals, and per-instruction `DILocation`s with source
+  columns (column 0 when unknown), so objects/assembly and executables expose
+  real `.debug_line` *and* `.debug_info` tables for debuggers, AutoFDO sample
+  profiles and post-link symbolization;
 - deterministic flags and environment (`-frandom-seed`, `LC_ALL=C`, no
   timestamps), atomic output installation, and graceful fallback/skip when
   optional tools or profiles are unavailable.
@@ -676,10 +679,15 @@ from the emitted IR, so the final link preserves source line information.
   profiles are skipped with `autofdo = skipped`,
   `autofdo_detail = profile_unavailable`). Emitted modules carry DWARF
   `DILocation` line metadata, type DIEs and `DILocalVariable`/
-  `llvm.dbg.declare` entries for named parameters and locals (column-level
-  accuracy is approximate for expressions; struct member byte offsets are
-  emitted only when the compact layout pass supplies them; enum payload
-  storage is described through the enum/base type, not per-variant unions).
+  `llvm.dbg.declare` entries for named parameters and locals plus
+  `llvm.dbg.value` for SSA scalar assignments (columns are now emitted from
+  source spans where available; struct member byte offsets are emitted when
+  the compact layout pass supplies them; enum payload storage is described
+  through a per-variant `DW_TAG_variant_part` and member union DIEs; objects
+  and assembler do not emit full location lists for optimized spilled values
+  across all scopes). The emitter also defines `LANG_LLVM_EMIT_SHARED` for
+  shared-library IR (`PIC`/constructors), though the public pipeline/CLI
+  shared-output kind is not wired yet.
 - BOLT requires a standalone `llvm-bolt` binary (discovered from an explicit
   path/env, PATH including versioned names, or standard LLVM install
   directories). BOLT profile collection (`-instrument`/`perf2bolt`) is not
