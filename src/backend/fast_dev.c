@@ -388,6 +388,18 @@ typedef enum FastPatchKind {
   X(MOV_RAX_TO_R8_MEM, PATCH_NONE, 0, 0x49, 0x89, 0x00)                       \
   X(MOV_RAX_TO_R8_DISP32, PATCH_DISP32, 3, 0x49, 0x89, 0x80, 0x00, 0x00, 0x00, 0x00) \
   X(MOV_RDX_TO_R8_DISP32, PATCH_DISP32, 3, 0x49, 0x89, 0x90, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV32_RAX_PTR_TO_RAX, PATCH_NONE, 0, 0x8B, 0x00)                          \
+  X(MOVSXD_RAX_PTR_TO_RAX, PATCH_NONE, 0, 0x48, 0x63, 0x00)                    \
+  X(MOVZX8_RAX_PTR_TO_RAX, PATCH_NONE, 0, 0x0F, 0xB6, 0x00)                    \
+  X(MOV32_RAX_DISP_TO_RAX, PATCH_DISP32, 2, 0x8B, 0x80, 0x00, 0x00, 0x00, 0x00) \
+  X(MOVSXD_RAX_DISP_TO_RAX, PATCH_DISP32, 3, 0x48, 0x63, 0x80, 0x00, 0x00, 0x00, 0x00) \
+  X(MOVZX8_RAX_DISP_TO_RAX, PATCH_DISP32, 3, 0x0F, 0xB6, 0x80, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV32_RAX_TO_R8_DISP32, PATCH_DISP32, 3, 0x41, 0x89, 0x80, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV8_RAX_TO_R8_DISP32, PATCH_DISP32, 3, 0x41, 0x88, 0x80, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV32_RDX_TO_R8_DISP32, PATCH_DISP32, 3, 0x41, 0x89, 0x90, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV8_RDX_TO_R8_DISP32, PATCH_DISP32, 3, 0x41, 0x88, 0x90, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV32_RDX_TO_RAX_MEM, PATCH_NONE, 0, 0x89, 0x10)                           \
+  X(MOV8_RDX_TO_RAX_MEM, PATCH_NONE, 0, 0x88, 0x10)                            \
   X(MOV_RDI_DISP8_8_TO_RAX, PATCH_NONE, 0, 0x48, 0x8B, 0x47, 0x08)             \
   X(MOV_RDI_DISP8_8_TO_RCX, PATCH_NONE, 0, 0x48, 0x8B, 0x4F, 0x08)             \
   X(MOV_RSI_DISP8_8_TO_RAX, PATCH_NONE, 0, 0x48, 0x8B, 0x46, 0x08)             \
@@ -1363,6 +1375,55 @@ static void fd_imm32(Fd *fd, FastTpl tpl, uint32_t v) {
 
 static void fd_imm64(Fd *fd, FastTpl tpl, uint64_t v) {
   (void)fd_emit_raw(fd, tpl, v);
+}
+
+/* Narrow compact native-cell loads/stores (direct x86-64 cell layout). */
+static void fd_load_cell_disp(Fd *fd, LangIrNativeSlot slot, int32_t disp) {
+  if (slot.width == 8u) {
+    fd_disp(fd, TPL_MOV_RAX_DISP_TO_RAX, disp);
+  } else if (slot.width == 1u) {
+    fd_disp(fd, TPL_MOVZX8_RAX_DISP_TO_RAX, disp);
+  } else if (slot.is_signed != 0u) {
+    fd_disp(fd, TPL_MOVSXD_RAX_DISP_TO_RAX, disp);
+  } else {
+    fd_disp(fd, TPL_MOV32_RAX_DISP_TO_RAX, disp);
+  }
+}
+
+static void fd_load_cell_ptr(Fd *fd, LangIrNativeSlot slot) {
+  if (slot.width == 8u) {
+    fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+  } else if (slot.width == 1u) {
+    fd_plain(fd, TPL_MOVZX8_RAX_PTR_TO_RAX);
+  } else if (slot.is_signed != 0u) {
+    fd_plain(fd, TPL_MOVSXD_RAX_PTR_TO_RAX);
+  } else {
+    fd_plain(fd, TPL_MOV32_RAX_PTR_TO_RAX);
+  }
+}
+
+static void fd_store_r8_cell(Fd *fd, int src_rdx, LangIrNativeSlot slot,
+                             int32_t disp) {
+  if (slot.width == 8u) {
+    fd_disp(fd, src_rdx ? TPL_MOV_RDX_TO_R8_DISP32
+                        : TPL_MOV_RAX_TO_R8_DISP32, disp);
+  } else if (slot.width == 1u) {
+    fd_disp(fd, src_rdx ? TPL_MOV8_RDX_TO_R8_DISP32
+                        : TPL_MOV8_RAX_TO_R8_DISP32, disp);
+  } else {
+    fd_disp(fd, src_rdx ? TPL_MOV32_RDX_TO_R8_DISP32
+                        : TPL_MOV32_RAX_TO_R8_DISP32, disp);
+  }
+}
+
+static void fd_store_rax_mem_cell(Fd *fd, LangIrNativeSlot slot) {
+  if (slot.width == 8u) {
+    fd_plain(fd, TPL_MOV_RDX_TO_RAX_MEM);
+  } else if (slot.width == 1u) {
+    fd_plain(fd, TPL_MOV8_RDX_TO_RAX_MEM);
+  } else {
+    fd_plain(fd, TPL_MOV32_RDX_TO_RAX_MEM);
+  }
 }
 
 static void fd_imm8(Fd *fd, FastTpl tpl, uint8_t v) {
@@ -6618,13 +6679,19 @@ static int try_fused_local_start(EmitCtx *g, size_t pos, size_t n_in,
       (op1->op == LIR_ENUM_PAYLOAD &&
        lang_ir_enum_packing(g->mod, op1->type) == LANG_IR_ENUM_PACK_NONE)) {
     int64_t fld = 0;
+    int fuse = 1;
     if (op1->op == LIR_STRUCT_GET) {
-      fld = 8 * (int64_t)op1->a;
+      LangIrNativeSlot slot = lang_ir_native_field(g->mod, op1->type, op1->a);
+      if (slot.width != 8u) {
+        fuse = 0;
+      } else {
+        fld = (int64_t)slot.offset;
+      }
     } else {
       uint32_t prefix = enum_variant_prefix(g->mod, op1->type, op1->a);
       fld = 8 * (int64_t)(1u + prefix + op1->b);
     }
-    if (fld >= INT32_MIN && fld <= INT32_MAX) {
+    if (fuse && fld >= INT32_MIN && fld <= INT32_MAX) {
       fused_cache_reset(g, d,
                         live_row_for(&g->an, g->an.live_out, pos + 1u));
       uint64_t imms[4] = {(uint64_t)(uint32_t)d_lhs,
@@ -8056,14 +8123,17 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_ARRAY_NEW: {
         preflush_canonical(&g, pos);
         uint32_t count = in->a;
-        uint64_t bytes = 8u * (uint64_t)(count == 0u ? 1u : count);
+        LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
+        uint64_t words = lang_ir_native_array_words(mod, in->type, count);
+        uint64_t bytes = 8u * (words == 0u ? 1u : words);
         fd_imm64(fd, TPL_MOV_IMM64_RDI, bytes);
         fd_emit_alloc_call(fd);
         fd_plain(fd, TPL_MOV_R8_RAX);
         for (uint32_t k = 0; k < count; k++) {
           emit_load_slot(&g, d - (size_t)count + (size_t)k,
                          TPL_MOV_RBP_TO_RAX);
-          fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, (int32_t)(8u * (size_t)k));
+          fd_store_r8_cell(fd, 0, elem,
+                           (int32_t)((uint64_t)k * (uint64_t)elem.width));
         }
         fd_disp(fd, TPL_MOV_R8_TO_RBP, fn_slot_off(&g, d - (size_t)count));
         break;
@@ -8071,14 +8141,17 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_ARRAY_GET: {
         const LangIrType *t = &mod->types[in->type];
         uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+        LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
         emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RCX);
         emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
         if (!fd_proof_elide(&g, in, LANG_IR_PROOF_INDEX_BOUNDS)) {
           emit_bounds_check_imm(&g, len);
         }
-        fd_imm8(fd, TPL_SHL_RAX_IMM8, 3u);
+        if (elem.shift > 0u) {
+          fd_imm8(fd, TPL_SHL_RAX_IMM8, elem.shift);
+        }
         fd_plain(fd, TPL_ADD_RAX_RCX);
-        fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+        fd_load_cell_ptr(fd, elem);
         cache_set_result(&g, d - 2u);
         break;
       }
@@ -8086,62 +8159,70 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         preflush_canonical(&g, pos);
         const LangIrType *t = &mod->types[in->type];
         uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+        LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
+        uint64_t words = lang_ir_native_array_words(mod, in->type, len);
         emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RAX);
         if (!fd_proof_elide(&g, in, LANG_IR_PROOF_INDEX_BOUNDS)) {
           emit_bounds_check_imm(&g, len);
         }
-        uint64_t bytes = 8u * (len == 0u ? 1u : len);
+        uint64_t bytes = 8u * (words == 0u ? 1u : words);
         fd_imm64(fd, TPL_MOV_IMM64_RDI, bytes);
         fd_emit_alloc_call(fd);
         fd_plain(fd, TPL_MOV_R8_RAX);
         emit_load_slot(&g, d - 3u, TPL_MOV_RBP_TO_RCX);
-        for (uint64_t k = 0; k < len; k++) {
+        for (uint64_t k = 0; k < words; k++) {
           fd_disp(fd, TPL_MOV_RCX_DISP_TO_RAX, (int32_t)(8u * (size_t)k));
           fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, (int32_t)(8u * (size_t)k));
         }
         emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RAX);
-        fd_imm8(fd, TPL_SHL_RAX_IMM8, 3u);
+        if (elem.shift > 0u) {
+          fd_imm8(fd, TPL_SHL_RAX_IMM8, elem.shift);
+        }
         fd_plain(fd, TPL_ADD_RAX_R8);
         emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RDX);
-        fd_plain(fd, TPL_MOV_RDX_TO_RAX_MEM);
+        fd_store_rax_mem_cell(fd, elem);
         fd_disp(fd, TPL_MOV_R8_TO_RBP, fn_slot_off(&g, d - 3u));
         break;
       }
       case LIR_STRUCT_NEW: {
         preflush_canonical(&g, pos);
         uint32_t count = in->a;
-        uint64_t bytes = 8u * (uint64_t)(count == 0u ? 1u : count);
+        uint64_t words = lang_ir_native_struct_words(mod, in->type);
+        uint64_t bytes = 8u * (words == 0u ? 1u : words);
         fd_imm64(fd, TPL_MOV_IMM64_RDI, bytes);
         fd_emit_alloc_call(fd);
         fd_plain(fd, TPL_MOV_R8_RAX);
         for (uint32_t k = 0; k < count; k++) {
           emit_load_slot(&g, d - (size_t)count + (size_t)k,
                          TPL_MOV_RBP_TO_RAX);
-          fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, (int32_t)(8u * (size_t)k));
+          LangIrNativeSlot slot = lang_ir_native_field(mod, in->type, k);
+          fd_store_r8_cell(fd, 0, slot, (int32_t)slot.offset);
         }
         fd_disp(fd, TPL_MOV_R8_TO_RBP, fn_slot_off(&g, d - (size_t)count));
         break;
       }
-      case LIR_STRUCT_GET:
+      case LIR_STRUCT_GET: {
+        LangIrNativeSlot slot = lang_ir_native_field(mod, in->type, in->a);
         emit_load_slot_rax(&g, d - 1u);
-        fd_disp(fd, TPL_MOV_RAX_DISP_TO_RAX, (int32_t)(8u * (size_t)in->a));
+        fd_load_cell_disp(fd, slot, (int32_t)slot.offset);
         cache_set_result(&g, d - 1u);
         break;
+      }
       case LIR_STRUCT_SET: {
         preflush_canonical(&g, pos);
-        const LangIrType *t = &mod->types[in->type];
-        uint64_t bytes = 8u * (uint64_t)(t->n_fields == 0u ? 1u : t->n_fields);
+        uint64_t words = lang_ir_native_struct_words(mod, in->type);
+        uint64_t bytes = 8u * (words == 0u ? 1u : words);
         fd_imm64(fd, TPL_MOV_IMM64_RDI, bytes);
         fd_emit_alloc_call(fd);
         fd_plain(fd, TPL_MOV_R8_RAX);
         emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RCX);
-        for (uint32_t k = 0; k < t->n_fields; k++) {
+        for (uint64_t k = 0; k < words; k++) {
           fd_disp(fd, TPL_MOV_RCX_DISP_TO_RAX, (int32_t)(8u * (size_t)k));
           fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, (int32_t)(8u * (size_t)k));
         }
         emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RDX);
-        fd_disp(fd, TPL_MOV_RDX_TO_R8_DISP32,
-                (int32_t)(8u * (size_t)in->a));
+        LangIrNativeSlot slot = lang_ir_native_field(mod, in->type, in->a);
+        fd_store_r8_cell(fd, 1, slot, (int32_t)slot.offset);
         fd_disp(fd, TPL_MOV_R8_TO_RBP, fn_slot_off(&g, d - 2u));
         break;
       }
@@ -8191,19 +8272,22 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         fd_emit_rip(fd, TPL_LEA_RIP_RAX, fd->global_off[in->a]);
         cache_set_result(&g, d);
         break;
-      case LIR_LFIELD_ADDR:
+      case LIR_LFIELD_ADDR: {
         preflush_canonical(&g, pos);
         cache_drop(&g);
         fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
         fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
-        if (in->a != 0u) {
-          fd_imm32(fd, TPL_ADD_RAX_IMM32, 8u * (uint32_t)in->a);
+        uint64_t foff = lang_ir_native_field(mod, in->type, in->a).offset;
+        if (foff != 0u) {
+          fd_imm32(fd, TPL_ADD_RAX_IMM32, (uint32_t)foff);
         }
         cache_set_result(&g, d - 1u);
         break;
+      }
       case LIR_LARRAY_ADDR: {
         const LangIrType *t = &mod->types[in->type];
         uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+        LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
         preflush_canonical(&g, pos);
         cache_drop(&g);
         fd_disp(fd, TPL_MOV_RBP_TO_RCX, fn_slot_off(&g, d - 2u));
@@ -8212,7 +8296,9 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         fd_imm64(fd, TPL_MOV_IMM64_RDX, len);
         fd_plain(fd, TPL_CMP_RAX_RDX);
         fd_emit_label(fd, TPL_JAE_REL32, fd->lbl_trap_r0001);
-        fd_imm8(fd, TPL_SHL_RAX_IMM8, 3u);
+        if (elem.shift > 0u) {
+          fd_imm8(fd, TPL_SHL_RAX_IMM8, elem.shift);
+        }
         fd_plain(fd, TPL_ADD_RAX_RCX);
         cache_set_result(&g, d - 2u);
         break;

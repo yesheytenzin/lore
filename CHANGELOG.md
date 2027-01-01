@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Compact native cells on fast ARM64 and fast x86-64: all four native backends now consume `LangIrNativeSlot` widths/offsets for array/struct construction, element/field access, copies and address lowering; fast x86-64 adds narrow load/store templates and disables the 8-byte struct-get fusion for narrow fields, while fast ARM64 uses the shared narrow ARM64 load/store encoders. Compact parity tests cover all backends.
+
 - Compact native cells on direct ARM64: array/struct construction, element/field access, copies and field/array address lowering use `LangIrNativeSlot` offsets/widths via new narrow ARM64 load/store encoders (`ldrsw`/`ldr w`/`str w`/`ldrb`/`strb`), matching direct x86-64 compact parity; `test_build_cli` compact fixture now covers signed `i32` and `bool` arrays on VM/direct/fast/ARM64/LLVM.
 
 - LLVM emitter debug fidelity: payload enums now emit a `DW_TAG_variant_part` with per-variant union/member DIEs and discriminator, non-address-taken scalar parameters/locals get `llvm.dbg.value` SSA updates, source column locations are emitted, and `LANG_LLVM_EMIT_SHARED` marks library IR for shared output with constructors; `tests/unit/test_llvm_emit.py` and `docs/llvm-pipeline.md` updated.

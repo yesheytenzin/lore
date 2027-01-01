@@ -161,8 +161,8 @@ or the field is out of range.
   fixture includes struct/enum field reordering and packed bool/i32 payload
   enums).
 
-Under `--layout=compact`, the direct x86-64 and direct ARM64 backends now
-consume packed native heap cells: struct fields and array elements of
+Under `--layout=compact`, the direct x86-64, direct ARM64, fast x86-64 and
+fast ARM64 backends now consume packed native heap cells: struct fields and array elements of
 `bool`/`i32`/`u32` are stored in 1/4-byte cells (signed narrow loads
 sign-extend; aliased or extern-exchanged aggregates stay pinned to 8-byte
 slots), struct cells are word-rounded and copied by word, and direct x86-64
@@ -175,7 +175,5 @@ default declaration mode always returns 8-byte slots.
 ## Remaining for issue #63
 
 SoA splitting for hot array-of-struct loops, inline small-string
-representation in runtime/IR, native compact-cell consumption in the fast
-x86-64 and fast ARM64 emitters (direct x86-64 and direct ARM64 consume packed
-cells), `i64`/pointer-niche payload enums, and ABI/debug metadata tests for
-those additional representations.
+representation in runtime/IR, `i64`/pointer-niche payload enums, and
+ABI/debug metadata tests for those additional representations.
