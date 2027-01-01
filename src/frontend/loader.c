@@ -1628,6 +1628,19 @@ static void rewrite_item(ModuleRec *rec, LangItem *it) {
       break;
     case LANG_ITEM_IMPL:
     case LANG_ITEM_TRAIT:
+      if (it->kind == LANG_ITEM_IMPL && it->name != NULL) {
+        LangNamePath tp;
+        memset(&tp, 0, sizeof(tp));
+        const char *one[1];
+        one[0] = it->name;
+        tp.parts = one;
+        tp.count = 1;
+        tp.span = it->name_span;
+        rewrite_named_path(rec, &tp, RW_TYPE);
+        if (tp.count == 1 && tp.parts != NULL && tp.parts[0] != NULL) {
+          it->name = tp.parts[0];
+        }
+      }
       rewrite_type(rec, it->as.methods.for_type);
       for (size_t sb = 0; sb < it->n_supertraits; sb++) {
         rewrite_named_path(rec, &it->supertraits[sb].path, RW_TYPE);

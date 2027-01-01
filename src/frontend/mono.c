@@ -571,6 +571,100 @@ static LangNamePath clone_path(Mono *m, const LangNamePath *p) {
   return out;
 }
 
+static int unify_template_type(Mono *m, const LangType *pat,
+                               LangType *actual, const LangItem *owner,
+                               LangType **targs, size_t n_targs);
+
+static LangType *mono_resolve_assoc_projection(Mono *m,
+                                               const LangGenericParam *gp,
+                                               const char *assoc,
+                                               LangType *actual,
+                                               unsigned depth) {
+  if (m == NULL || gp == NULL || assoc == NULL || actual == NULL ||
+      depth > 32u) {
+    return NULL;
+  }
+  const LangItem *trait = NULL;
+  for (size_t b = 0; b < gp->n_bounds; b++) {
+    const LangBound *bound = &gp->bounds[b];
+    const LangNamePath *bp = &bound->path;
+    const char *tn = bp->count > 0 && bp->parts != NULL
+                         ? bp->parts[bp->count - 1u]
+                         : NULL;
+    if (tn == NULL) {
+      continue;
+    }
+    const LangItem *cand = mono_find_trait_decl(m, tn);
+    if (cand == NULL) {
+      continue;
+    }
+    for (size_t a = 0; a < cand->as.methods.n_assoc; a++) {
+      if (cand->as.methods.assoc[a].name != NULL &&
+          strcmp(cand->as.methods.assoc[a].name, assoc) == 0) {
+        trait = cand;
+        break;
+      }
+    }
+    if (trait != NULL) {
+      break;
+    }
+  }
+  if (trait == NULL || trait->name == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < m->n_orig; i++) {
+    LangItem *it = m->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, trait->name) != 0) {
+      continue;
+    }
+    size_t ni = it->n_generics;
+    LangType **tmp = NULL;
+    int match = 0;
+    if (ni > 0) {
+      tmp = (LangType **)calloc(ni, sizeof(LangType *));
+      if (tmp == NULL) {
+        m->failed = 1;
+        return NULL;
+      }
+      match = unify_template_type(m, it->as.methods.for_type, actual, it,
+                                  tmp, ni);
+      if (match) {
+        for (size_t k = 0; k < ni; k++) {
+          if (tmp[k] == NULL) {
+            match = 0;
+            break;
+          }
+        }
+      }
+    } else {
+      char *ka = type_key(it->as.methods.for_type);
+      char *kb = type_key(actual);
+      match = ka != NULL && kb != NULL && strcmp(ka, kb) == 0;
+      free(ka);
+      free(kb);
+    }
+    if (!match) {
+      free(tmp);
+      continue;
+    }
+    for (size_t a = 0; a < it->as.methods.n_assoc; a++) {
+      LangAssocType *at = &it->as.methods.assoc[a];
+      if (at->name != NULL && at->type != NULL &&
+          strcmp(at->name, assoc) == 0) {
+        LangType *bt = at->type;
+        if (ni > 0) {
+          bt = subst_type(m, bt, it, tmp, ni, depth + 1u);
+        }
+        free(tmp);
+        return bt;
+      }
+    }
+    free(tmp);
+  }
+  return NULL;
+}
+
 static LangType *subst_type(Mono *m, LangType *t, const LangItem *owner,
                             LangType **args, size_t n_args, unsigned depth) {
   if (m->failed || t == NULL) {
@@ -579,6 +673,24 @@ static LangType *subst_type(Mono *m, LangType *t, const LangItem *owner,
   if (depth > 64u) {
     m_error(m, t->span, "E0201", "generic type nesting too deep");
     return t;
+  }
+  if (t->kind == LANG_TYPE_NAMED && t->path.count == 2 &&
+      t->path.parts != NULL && t->path.parts[0] != NULL &&
+      t->path.parts[1] != NULL && t->n_generic_args == 0 && owner != NULL) {
+    for (size_t i = 0; i < owner->n_generics; i++) {
+      if (owner->generics[i].name != NULL &&
+          strcmp(owner->generics[i].name, t->path.parts[0]) == 0) {
+        LangType *actual = i < n_args ? args[i] : NULL;
+        if (actual != NULL) {
+          LangType *res = mono_resolve_assoc_projection(
+              m, &owner->generics[i], t->path.parts[1], actual, depth + 1u);
+          if (res != NULL) {
+            return res;
+          }
+        }
+        return t;
+      }
+    }
   }
   if (t->kind == LANG_TYPE_NAMED && t->path.count == 1 &&
       t->path.parts != NULL && t->path.parts[0] != NULL && owner != NULL &&
@@ -1193,6 +1305,7 @@ static LangItem *instantiate(Mono *m, LangItem *tmpl, LangType **args,
   inst->name_span = tmpl->name_span;
   inst->name = name;
   inst->src_path = tmpl->src_path;
+  inst->is_mono_instance = 1;
   inst->is_pub = tmpl->is_pub;
   inst->is_linear = tmpl->is_linear;
   inst->is_copy = tmpl->is_copy;
@@ -1543,6 +1656,7 @@ static LangItem *mono_instantiate_impl_method(Mono *m, LangItem *impl,
   inst->name_span = mi->name_span;
   inst->name = name;
   inst->src_path = mi->src_path;
+  inst->is_mono_instance = 1;
   inst->n_generics = 0;
   int has_self = mi->as.fn.n_params > 0 && mi->as.fn.params != NULL &&
                  mi->as.fn.params[0].name != NULL &&
@@ -2544,28 +2658,37 @@ static LangExpr *rewrite_call(Mono *m, Env *env, LangExpr *e,
               break;
             }
             int full = 1;
-            for (size_t a = 0; a < e->as.call.n_args; a++) {
-              if (pstart + a >= mm->as.fn.n_params) {
-                break;
+            int explicit_margs =
+                e->as.call.n_type_args == nm &&
+                e->as.call.type_args != NULL;
+            if (explicit_margs) {
+              for (size_t k = 0; k < nm; k++) {
+                margs[k] = map_type(m, e->as.call.type_args[k]);
               }
-              LangType *pt = mm->as.fn.params[pstart + a].type;
+            } else {
+              for (size_t a = 0; a < e->as.call.n_args; a++) {
+                if (pstart + a >= mm->as.fn.n_params) {
+                  break;
+                }
+                LangType *pt = mm->as.fn.params[pstart + a].type;
+                if (ni > 0) {
+                  pt = subst_type(m, pt, it, iargs, ni, 0);
+                }
+                LangType *at = e->as.call.args[a]->type;
+                if (at == NULL) {
+                  at = infer_expr_type(m, env, e->as.call.args[a]);
+                }
+                if (at != NULL && pt != NULL) {
+                  (void)unify_template_type(m, pt, at, mm, margs, nm);
+                }
+              }
+              LangType *rt = mm->as.fn.return_type;
               if (ni > 0) {
-                pt = subst_type(m, pt, it, iargs, ni, 0);
+                rt = subst_type(m, rt, it, iargs, ni, 0);
               }
-              LangType *at = e->as.call.args[a]->type;
-              if (at == NULL) {
-                at = infer_expr_type(m, env, e->as.call.args[a]);
+              if (rt != NULL && expected != NULL) {
+                (void)unify_template_type(m, rt, expected, mm, margs, nm);
               }
-              if (at != NULL && pt != NULL) {
-                (void)unify_template_type(m, pt, at, mm, margs, nm);
-              }
-            }
-            LangType *rt = mm->as.fn.return_type;
-            if (ni > 0) {
-              rt = subst_type(m, rt, it, iargs, ni, 0);
-            }
-            if (rt != NULL && expected != NULL) {
-              (void)unify_template_type(m, rt, expected, mm, margs, nm);
             }
             for (size_t k = 0; k < nm; k++) {
               if (margs[k] == NULL) {

@@ -519,6 +519,14 @@ static LangType *parse_type(Parser *p) {
     cur->is_view = is_view;
     cur->view_mut = view_mut;
   } else if (tok->kind == LANG_TOK_IDENT) {
+    if (tok_is_ident(p, tok, "dyn") &&
+        peek_at(p, 1)->kind == LANG_TOK_IDENT) {
+      parse_error_at(p, tok, "E0200",
+                     "trait objects ('dyn Trait') and dynamic dispatch are "
+                     "not supported; use a static generic bound instead");
+      depth_pop(p);
+      return NULL;
+    }
     const char *first_name = NULL;
     LangNamePath path = parse_path_after_ident(p, NULL, &first_name);
     (void)first_name;
@@ -1667,7 +1675,8 @@ static LangExpr *parse_postfix(Parser *p) {
       continue;
     }
     if (check(p, LANG_TOK_LBRACKET)) {
-      if (tok_is_name_expr(expr) && looks_like_type_args(p)) {
+      if ((tok_is_name_expr(expr) || expr->kind == LANG_EXPR_FIELD) &&
+          looks_like_type_args(p)) {
         advance(p); /* '[' */
         LangType **targs = NULL;
         size_t nt = 0;
