@@ -4,6 +4,11 @@
 # callback combinators (map/and_then/or_else/filter/flatten/ok_or_else and
 # Result map/map_err/and_then/or_else/map_or/unwrap_or_else/unwrap_err_or_else);
 # see task.md #83 and docs/stdlib.md for the API budget review.
+# Harness-local pinned-host regression budgets (median/p95/variance/wall/RSS/
+# allocation-byte ratios, applied only on a host fingerprint match) live in
+# benchmarks/runtime/regression_budgets.json and
+# benchmarks/compile/regression_budgets.json; see docs/runtime-bench.md and
+# docs/compile-bench.md.
 
 schema_version = 1
 
@@ -18,11 +23,11 @@ prelude_items = 44
 
 [current]
 keywords = 35
-grammar_productions = 74
-builtins = 70
-compile_diagnostics = 26
+grammar_productions = 76
+builtins = 73
+compile_diagnostics = 27
 runtime_traps = 8
-lint_warnings = 7
+lint_warnings = 8
 prelude_items = 44
 
 # Compile-time targets. All are gates in CI on the committed corpora.

@@ -282,6 +282,110 @@ class PureTests(unittest.TestCase):
       with self.assertRaises(compile_bench.SetupError):
         compile_bench.load_scale_budgets(bad_path)
 
+  def test_host_metadata_is_deterministic_and_fingerprinted(self) -> None:
+    a = compile_bench.host_info()
+    b = compile_bench.host_info()
+    self.assertEqual(a, b)
+    self.assertEqual(len(a["fingerprint_sha256"]), 64)
+    self.assertGreater(a["cpu_count"], 0)
+    self.assertGreater(a["page_size"], 0)
+    self.assertIn("cpu_model", a)
+    self.assertIn("release", a)
+    cloned = json.loads(json.dumps(a))
+    cloned["cpu_model"] = "a different machine"
+    self.assertNotEqual(
+        compile_bench.hostmeta.host_fingerprint(cloned),
+        a["fingerprint_sha256"])
+
+  def test_compile_regression_baseline_and_gate(self) -> None:
+    budgets = compile_bench.load_regression_budgets(
+        compile_bench.DEFAULT_REGRESSION_BUDGETS)
+    host = {
+        "platform": "test", "machine": "x86_64", "cpu_count": 16,
+        "memory_gib": 32.0, "fingerprint_sha256": "a" * 64,
+    }
+
+    def summary(scale: float) -> dict:
+      return {
+          "wall_ms": {"median": 10.0 * scale, "p95": 12.0 * scale,
+                      "variance": 0.5, "stdev": 0.7, "min": 9.0, "max": 13.0},
+          "cpu_ms": {"median": 5.0 * scale, "p95": 6.0 * scale,
+                     "variance": 0.2, "stdev": 0.4, "min": 4.0, "max": 7.0},
+          "maxrss_kb": {"median": 1000.0 * scale, "p95": 1100.0 * scale,
+                        "variance": 100.0, "stdev": 10.0, "min": 990.0,
+                        "max": 1120.0},
+      }
+
+    receipt = {
+        "host": host,
+        "seed": 1,
+        "tools": {"lang": {"version": "v", "binary": "build/lang",
+                           "pinned": True},
+                  "gcc": {"version": "g", "binary": "gcc", "pinned": True}},
+        "config": {"seed": 1, "runs": 3, "warmups": 1, "modules": 4,
+                   "funcs_per_module": 2},
+        "corpus": {"single_source_sha256": {"lang": "1"},
+                   "multi_source_sha256": {"lang": "2"}},
+        "scenarios": {
+            "single_clean": {
+                "lang": {"ok": True, "summary": summary(1.0)},
+                "gcc": {"ok": True, "summary": summary(1.0)},
+            },
+        },
+        "scaling": {"curve": [
+            {"jobs": 1, "ok": True, "summary": summary(1.0)},
+            {"jobs": 2, "ok": True, "summary": summary(1.0)},
+        ]},
+    }
+    baseline = compile_bench.compile_regression_baseline_document(
+        receipt, budgets)
+    self.assertEqual(baseline["kind"], "compile-bench-regression-baseline")
+    self.assertEqual(baseline["host_fingerprint"], "a" * 64)
+    self.assertIn("single_clean/lang", baseline["metrics"])
+    self.assertIn("scaling/jobs_2", baseline["metrics"])
+    passed = compile_bench.evaluate_compile_regression(
+        receipt, baseline, budgets)
+    self.assertTrue(passed["ok"], passed)
+    self.assertTrue(passed["claimed"])
+    self.assertEqual(passed["status"], "passed")
+
+    regressed = json.loads(json.dumps(receipt))
+    regressed["scenarios"]["single_clean"]["lang"]["summary"] = summary(1.3)
+    failed = compile_bench.evaluate_compile_regression(
+        regressed, baseline, budgets)
+    self.assertFalse(failed["ok"])
+    self.assertEqual(failed["status"], "failed")
+    self.assertTrue(any("wall_ms.median" in f for f in failed["failures"]))
+
+    other_host = json.loads(json.dumps(receipt))
+    other_host["host"]["fingerprint_sha256"] = "b" * 64
+    mismatch = compile_bench.evaluate_compile_regression(
+        other_host, baseline, budgets)
+    self.assertFalse(mismatch["ok"])
+    self.assertFalse(mismatch["claimed"])
+    self.assertEqual(mismatch["status"], "not-claimed")
+    self.assertFalse(mismatch["host_match"])
+
+    unqualified = json.loads(json.dumps(receipt))
+    unqualified["host"]["cpu_count"] = 2
+    not_claim = compile_bench.evaluate_compile_regression(
+        unqualified, baseline, budgets)
+    self.assertEqual(not_claim["status"], "not-claimed")
+    self.assertFalse(not_claim["claimed"])
+
+    bad = json.loads(json.dumps(budgets))
+    bad["claim_status"] = "claimed"
+    with tempfile.TemporaryDirectory(prefix="compile_reg_budget_") as td:
+      path = Path(td) / "bad.json"
+      path.write_text(json.dumps(bad), encoding="utf-8")
+      with self.assertRaises(compile_bench.SetupError):
+        compile_bench.load_regression_budgets(path)
+      bad2 = json.loads(json.dumps(budgets))
+      bad2["thresholds"]["max_wall_median_ratio"] = 0.5
+      path.write_text(json.dumps(bad2), encoding="utf-8")
+      with self.assertRaises(compile_bench.SetupError):
+        compile_bench.load_regression_budgets(path)
+
   def test_scale_claim_evaluation_requires_qualified_host_and_thresholds(
       self) -> None:
     budgets = compile_bench.load_scale_budgets(DEFAULT_SCALE_BUDGETS)
@@ -332,10 +436,20 @@ class PureTests(unittest.TestCase):
         slow, scaling, config, budgets, host)
     self.assertFalse(failed["claimed"])
     self.assertEqual(failed["status"], "failed")
-    bad_scaling = dict(scaling, binary_identical_across_jobs=False)
-    no_identity = compile_bench.evaluate_scale_claim(
-        scenarios, bad_scaling, config, budgets, host)
-    self.assertFalse(no_identity["claimed"])
+    # Optional exact host fingerprint pins the qualification to one machine.
+    pinned_budgets = compile_bench.load_scale_budgets(DEFAULT_SCALE_BUDGETS)
+    pinned_budgets["qualified_host"] = dict(
+        pinned_budgets["qualified_host"], host_fingerprint="e" * 64)
+    pinned_host = dict(host, fingerprint_sha256="e" * 64)
+    pinned_claim = compile_bench.evaluate_scale_claim(
+        scenarios, scaling, config, pinned_budgets, pinned_host)
+    self.assertTrue(pinned_claim["claimed"], pinned_claim)
+    wrong_host = dict(host, fingerprint_sha256="f" * 64)
+    wrong_claim = compile_bench.evaluate_scale_claim(
+        scenarios, scaling, config, pinned_budgets, wrong_host)
+    self.assertFalse(wrong_claim["claimed"])
+    self.assertEqual(wrong_claim["status"], "not-claimed")
+    self.assertTrue(any("fingerprint" in r for r in wrong_claim["reasons"]))
 
 
 class IntegrationTests(unittest.TestCase):
@@ -430,6 +544,26 @@ class IntegrationTests(unittest.TestCase):
       for sc in ("single_whitespace", "multi_root_edit",
                  "multi_import_edit"):
         self.assertIn(sc, rec["scenarios"])
+
+  def test_regression_gate_refuses_wrong_host_before_running(self) -> None:
+    with tempfile.TemporaryDirectory(prefix="compile_reg_mismatch_") as td:
+      root = Path(td)
+      baseline = root / "baseline.json"
+      baseline.write_text(json.dumps({
+          "schema_version": 1,
+          "kind": "compile-bench-regression-baseline",
+          "host_fingerprint": "0" * 64,
+          "metrics": {},
+      }), encoding="utf-8")
+      proc = subprocess.run(
+          [sys.executable, str(RUNNER), "--regression-gate", str(baseline),
+           "--workdir", str(root / "work"), "--json", str(root / "out.json")],
+          cwd=str(REPO_ROOT), text=True, stdout=subprocess.PIPE,
+          stderr=subprocess.PIPE, timeout=60, check=False)
+      self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+      self.assertIn("not-claimed", proc.stderr)
+      self.assertIn("host fingerprint mismatch", proc.stderr)
+      self.assertFalse((root / "out.json").exists())
 
   def test_scale_quick_receipt_artifacts_and_claim_status(self) -> None:
     with tempfile.TemporaryDirectory(prefix="compile_scale_it_") as td:

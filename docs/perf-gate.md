@@ -27,7 +27,9 @@ exit status `0`, and finite ELF structure.
 
 The gate compares deterministic, host-independent ELF structural metrics
 against the committed baseline
-[`benchmarks/perf-gate/baselines.json`](../benchmarks/perf-gate/baselines.json):
+[`benchmarks/perf-gate/baselines.json`](../benchmarks/perf-gate/baselines.json)
+and the focused baseline
+[`benchmarks/perf-gate/loops-baselines.json`](../benchmarks/perf-gate/loops-baselines.json):
 
 - `image_size_bytes` — total executable file size;
 - `load_filesz_bytes` / `load_memsz_bytes` — sum of `PT_LOAD` file/memory sizes;
@@ -41,6 +43,28 @@ increase fails with the exact `baseline -> actual (+delta)` line. Build wall
 time is recorded in the receipt only as informational (`timing_gating: false`)
 and is **never** used as a threshold on a shared host. There are no speed
 superiority claims and no wall-time thresholds in this gate.
+
+## Refreshed baseline notes
+
+The baselines were explicitly refreshed after two measured code-generation
+changes on top of the previous committed toolchain:
+
+- direct x86-64 immediate materialization (`x_mov_imm64`) now uses the exact
+  shortest encoding: `movl $imm32, r32` for zero-extended `u32` values,
+  sign-extending `movq $imm32, r64` for negative `int32` values, and
+  `movabsq` only when the full 64-bit constant is required. The older
+  all-ones-high-bits condition was replaced by an explicit sign-extension
+  round-trip check. This reduced default fixture code bytes (`direct/O1..O3`)
+  from `2788` to `2366` and focused loops fixture code bytes (`direct/O0..O3`)
+  from `37915` to `32670` (image `55728` -> `51400`);
+- shared x86-64 string equality/ordering now uses baseline SSE2 16/32-byte
+  compare loops with scalar tails (deterministic checksum unchanged), which
+  adds 96 code bytes to the whole-runtime LLVM link.
+
+The baseline refresh also reconciled pre-existing fast/llvm entries whose
+committed values predated earlier fast-backend and shared-runtime changes in
+HEAD (`fast` image +200 B and section count 14 -> 15; LLVM image +12456 B).
+No timing field is gated here; those remain informational.
 
 ## Baseline update escape hatch
 

@@ -1,10 +1,17 @@
-lang run - execute a program on the VM
+lang run - compile and execute a program with the native direct backend
+           (or the opt-in legacy VM with --vm / LANG_ENGINE=vm)
 
-usage: lang run [--json] [--layout=decl|compact] <file> [program args...]
+usage: lang run [--json] [--native|--vm|--engine=vm|native]
+                [--layout=decl|compact] <file> [program args...]
 
 options:
   --json       print schema_version 1 JSON diagnostics
+  --native     use the native direct backend (default)
+  --vm         use the legacy VM (requires make WITH_VM=1; fail-closed)
+  --engine E   select native or vm
   --layout M   aggregate layout mode: decl or compact
   --help, -h   show this help
+
+LANG_ENGINE=native|vm selects the default engine when no flag is given.
 
 exit codes: 0 success, 1 runtime failure, 2 usage error, 101 trap

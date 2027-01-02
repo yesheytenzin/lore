@@ -25,6 +25,7 @@ step "python syntax check"
   scripts/strict-check.py scripts/agent-check.py scripts/agent-eval.py \
   scripts/report.py scripts/check-tree-sitter.py scripts/release.py \
   benchmarks/scale/gen.py benchmarks/harness/bbench.py \
+  benchmarks/harness/hostmeta.py \
   benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
   benchmarks/compile/compile_bench.py benchmarks/compile/scale_corpus.py \
   benchmarks/compile/test_compile_bench.py \
@@ -243,14 +244,14 @@ assert d["schema_version"] == 1 and d["ok"] is True, d
 assert d["counts"]["warm_files_checked"] == 0, d
 assert d["counts"]["edit_files_checked"] == 1, d
 '
-# run (VM)
+# run (native direct default; VM is opt-in legacy only)
 test "$(build/lang run tests/vm/hello.lore)" = "hello"
 set +e
 build/lang run tests/conformance/trap_bounds.lore >/dev/null 2> build/trap.err
 rc_trap=$?
 set -e
 test "$rc_trap" -eq 101
-grep -q "trap: R0001" build/trap.err
+grep -q "R0001" build/trap.err
 # build (direct x86-64 ELF) + execute
 build/lang build tests/vm/fib.lore -o build/native_fib >/dev/null
 test "$("$ROOT/build/native_fib")" = "55"
@@ -364,6 +365,7 @@ step "backend foundation suites"
 "$PYTHON" tests/runtime/test_librt.py
 "$PYTHON" tests/runtime/test_tsan.py
 "$PYTHON" tests/runtime/test_librt_arm64.py
+"$PYTHON" tests/runtime/test_librt_riscv64.py
 "$PYTHON" tests/runtime/test_runtime_opt.py
 "$PYTHON" tests/backend/test_runtime_strings.py
 "$PYTHON" tests/runtime/test_shared_runtime.py
@@ -373,7 +375,7 @@ cc -std=c11 -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
   -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wformat=2 -fno-common \
   -Werror=implicit-function-declaration -Werror \
   tests/unit/test_ssa.c src/ir/ssa.c src/ir/ir.c src/ir/optimize.c \
-  src/ir/verify.c src/frontend/*.c -o build/test_ssa
+  src/ir/verify.c src/frontend/*.c src/query/*.c src/store/*.c -o build/test_ssa
 build/test_ssa
 
 step "fuzz + property/mutation tests"

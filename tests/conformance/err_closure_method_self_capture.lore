@@ -1,0 +1,11 @@
+// test: a closure inside a method cannot capture self
+// expect-error: E0200
+trait Probe { fn probe() -> i32; }
+struct Point { x: i32 }
+impl Probe for Point {
+  fn probe() -> i32 {
+    fn() -> i32 f = || -> i32 { return self.x; };
+    return f();
+  }
+}
+fn main() -> i32 { return 0; }

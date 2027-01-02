@@ -11,6 +11,7 @@
 #include "backend/arm64_direct.h"
 #include "backend/direct_x64.h"
 #include "backend/fast_dev.h"
+#include "backend/riscv64_direct.h"
 #include "frontend/frontend.h"
 #include "ir/ir.h"
 
@@ -51,7 +52,7 @@ static char *read_text(const char *path, size_t *out_len) {
 int main(int argc, char **argv) {
   if (argc != 4) {
     fprintf(stderr,
-            "usage: %s <direct|fast|arm64> <src.lore> <out.o>\n",
+            "usage: %s <direct|fast|arm64|riscv64> <src.lore> <out.o>\n",
             argv[0]);
     return 2;
   }
@@ -100,6 +101,8 @@ int main(int argc, char **argv) {
     rc = fast_dev_emit_object_runtime(irm, 1, 1, &buf, &len, &issues);
   } else if (strcmp(argv[1], "arm64") == 0) {
     rc = direct_arm64_emit_object_runtime(irm, 1, 1, &buf, &len, &issues);
+  } else if (strcmp(argv[1], "riscv64") == 0) {
+    rc = direct_riscv64_emit_object_runtime(irm, 1, 1, &buf, &len, &issues);
   } else {
     fprintf(stderr, "unknown backend '%s'\n", argv[1]);
     rc = 2;
@@ -125,6 +128,8 @@ int main(int argc, char **argv) {
       fast_dev_free(buf);
     } else if (strcmp(argv[1], "arm64") == 0) {
       direct_arm64_free(buf);
+    } else if (strcmp(argv[1], "riscv64") == 0) {
+      direct_riscv64_free(buf);
     } else {
       direct_x64_free(buf);
     }
@@ -145,6 +150,8 @@ int main(int argc, char **argv) {
     fast_dev_free(buf);
   } else if (strcmp(argv[1], "arm64") == 0) {
     direct_arm64_free(buf);
+  } else if (strcmp(argv[1], "riscv64") == 0) {
+    direct_riscv64_free(buf);
   } else {
     direct_x64_free(buf);
   }

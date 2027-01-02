@@ -1,6 +1,8 @@
 import Std
 import IrJson
 import ValidateExtendedCore
+import ValidateAggregateCore
+import ValidateMemoryCore
 import ElfX64Core
 
 /-!
@@ -115,53 +117,67 @@ theorem header_does_not_overlap_code :
 
 /-! ## Backend support gate for the bounded IR subset -/
 
-/-- Value kinds handled by the bounded Lean x86-64 backend. -/
+/-- Value kinds handled by the bounded Lean x86-64 extended backend. -/
 def supportedKind : TypeKind → Bool
-  | .void | .bool | .i32 | .i64 | .u32 | .u64 | .str => true
+  | .void | .bool | .i32 | .i64 | .u32 | .u64 | .f64 | .str => true
   | _ => false
 
 /-- IR opcodes lowered by `ElfX64.lean` and covered by its runtime helpers. -/
 def supportedOpcode : Opcode → Bool
   | .nop | .label
-  | .pushI32 | .pushI64 | .pushU32 | .pushU64 | .pushBool | .pushStr
+  | .pushI32 | .pushI64 | .pushU32 | .pushU64 | .pushBool | .pushF64 | .pushStr
   | .loadLocal | .storeLocal | .loadGlobal | .storeGlobal
   | .neg | .not | .bitnot
   | .add | .sub | .mul | .div | .mod
   | .bitand | .bitor | .bitxor | .shl | .shr
   | .eq | .ne | .lt | .le | .gt | .ge
   | .dup | .pop | .jmp | .jz | .jnz | .call | .callBuiltin | .ret
-  | .strLen => true
+  | .strLen | .strGet | .cast
+  | .arrayNew | .arrayGet | .arraySet => true
   | _ => false
 
 /-- Builtin ids and arities implemented by the syscall-only x86-64 runtime. -/
 def supportedBuiltin (id argc : Nat) : Bool :=
   match id, argc with
   | 0, 1 | 1, 1 | 2, 1 | 3, 1 | 4, 1 | 5, 1
-  | 6, 0 | 7, 1 | 8, 0 | 9, 1 | 10, 1 | 65, 1 => true
+  | 6, 0 | 7, 1 | 8, 0 | 9, 1 | 10, 1 | 73, 1 => true
   | _, _ => false
 
 private def noTypeIndex : Nat := 4294967295
 
+private def typeIndexSupportedGo (m : Module) : Nat → Nat → Bool
+  | 0, _ => false
+  | fuel + 1, idx =>
+      if idx == noTypeIndex then true
+      else match m.types[idx]? with
+        | some t =>
+            if supportedKind t.kind then true
+            else if t.kind == .array then typeIndexSupportedGo m fuel t.elem
+            else false
+        | none => false
+
 /-- A type index is supported when it is the `no type` sentinel or denotes a
-supported scalar/string primitive.  The unused primitive type-table entries
-(including the always-present f64/array/struct/enum placeholders) are allowed;
-actual aggregate/f64 uses are rejected. -/
+supported scalar/string/f64 value or an array of supported values.  Structs,
+enums, pointers and dynamic types are rejected by the extended gate. -/
 def typeIndexSupported (m : Module) (idx : Nat) : Bool :=
-  if idx == noTypeIndex then true
-  else match m.types[idx]? with
-    | some t => supportedKind t.kind
-    | none => false
+  typeIndexSupportedGo m (m.types.size + 1) idx
+
+def castKindSupported (k : Nat) : Bool :=
+  k == 2 || k == 3 || k == 4 || k == 5 || k == 6 ||
+    k == 7 || k == 8 || k == 9 || k == 10 || k == 11
 
 def supportedInstr (m : Module) (ins : Instr) : Bool :=
   supportedOpcode ins.op &&
     typeIndexSupported m ins.type &&
     match ins.op with
     | .callBuiltin => supportedBuiltin ins.a ins.b
+    | .cast => castKindSupported ins.a &&
+        castKindSupported (ins.b % 256)
     | _ => true
 
 def supportedFunction (m : Module) (fn : Function) : Bool :=
   !fn.isExtern &&
-    fn.params.size <= 6 &&
+    fn.params.size <= 32 &&
     fn.locals.size <= 4096 &&
     typeIndexSupported m fn.retType &&
     fn.params.toList.all (typeIndexSupported m) &&
@@ -177,11 +193,190 @@ machine code. -/
 def checkX64SupportedModule (m : Module) : Bool :=
   globalsSupported m && m.functions.toList.all (supportedFunction m)
 
+/-- Value kinds handled by the aggregate (struct/array/enum) subset. -/
+def aggSupportedKind : TypeKind → Bool
+  | .void | .bool | .i32 | .i64 | .u32 | .u64 | .array | .struct | .enum => true
+  | _ => false
+
+private def aggTypeIndexSupportedGo (m : Module) : Nat → Nat → Bool
+  | 0, _ => false
+  | fuel + 1, idx =>
+      if idx == noTypeIndex then true
+      else match m.types[idx]? with
+        | some t =>
+            if t.kind == .array then aggTypeIndexSupportedGo m fuel t.elem
+            else if t.kind == .struct then
+              t.fields.all (fun f => aggTypeIndexSupportedGo m fuel f.type)
+            else if t.kind == .enum then
+              t.variants.all (fun v =>
+                v.payloadTypes.all (fun pt => aggTypeIndexSupportedGo m fuel pt))
+            else aggSupportedKind t.kind
+        | none => false
+
+def aggTypeIndexSupported (m : Module) (idx : Nat) : Bool :=
+  aggTypeIndexSupportedGo m (m.types.size + 1) idx
+
+def aggSupportedOpcode : Opcode → Bool
+  | .nop | .label
+  | .pushI32 | .pushI64 | .pushU32 | .pushU64 | .pushBool
+  | .loadLocal | .storeLocal | .loadGlobal | .storeGlobal
+  | .neg | .not | .bitnot
+  | .add | .sub | .mul | .div | .mod
+  | .bitand | .bitor | .bitxor | .shl | .shr
+  | .eq | .ne | .lt | .le | .gt | .ge
+  | .dup | .pop | .jmp | .jz | .jnz | .call | .callBuiltin | .ret
+  | .arrayNew | .arrayGet | .arraySet
+  | .structNew | .structGet | .structSet
+  | .enumNew | .enumTag | .enumPayload => true
+  | _ => false
+
+def aggSupportedInstr (m : Module) (ins : Instr) : Bool :=
+  aggSupportedOpcode ins.op &&
+    aggTypeIndexSupported m ins.type &&
+    match ins.op with
+    | .callBuiltin => ins.a == 9 && ins.b == 1
+    | .structNew | .structSet | .structGet =>
+        match m.types[ins.type]? with
+        | some t => t.kind == .struct && aggTypeIndexSupported m ins.type &&
+            t.fields.size <= 4096
+        | none => false
+    | .enumNew | .enumTag | .enumPayload =>
+        match m.types[ins.type]? with
+        | some t => t.kind == .enum && aggTypeIndexSupported m ins.type &&
+            t.variants.size <= 4096
+        | none => false
+    | _ => true
+
+def aggSupportedFunction (m : Module) (fn : Function) : Bool :=
+  !fn.isExtern &&
+    fn.params.size <= 32 &&
+    fn.locals.size <= 4096 &&
+    aggTypeIndexSupported m fn.retType &&
+    fn.params.toList.all (aggTypeIndexSupported m) &&
+    fn.locals.toList.all (fun l => aggTypeIndexSupported m l.type) &&
+    fn.instrs.toList.all (aggSupportedInstr m)
+
+def checkX64AggregateSupportedModule (m : Module) : Bool :=
+  m.globals.toList.all (fun g => aggTypeIndexSupported m g.type) &&
+    m.functions.toList.all (aggSupportedFunction m)
+
+/-- Value kinds handled by the memory (Box/pointer/view) subset. -/
+def memSupportedKind : TypeKind → Bool
+  | .void | .bool | .i32 | .i64 | .u32 | .u64 | .array | .struct => true
+  | _ => false
+
+private def memTypeIndexSupportedGo (m : Module) : Nat → Nat → Bool
+  | 0, _ => false
+  | fuel + 1, idx =>
+      if idx == noTypeIndex then true
+      else match m.types[idx]? with
+        | some t =>
+            if t.kind == .array then memTypeIndexSupportedGo m fuel t.elem
+            else if t.kind == .struct then
+              t.fields.all (fun f => memTypeIndexSupportedGo m fuel f.type)
+            else memSupportedKind t.kind
+        | none => false
+
+def memTypeIndexSupported (m : Module) (idx : Nat) : Bool :=
+  memTypeIndexSupportedGo m (m.types.size + 1) idx
+
+def memCastKindOk : Nat → Bool
+  | 4 | 5 | 8 | 9 | 10 | 11 => true
+  | _ => false
+
+def memSupportedBuiltin (id argc : Nat) : Bool :=
+  match id, argc with
+  | 1, 1 | 2, 1 | 3, 1 | 4, 1 | 5, 1 | 6, 0 | 8, 0 | 9, 1 | 73, 1 => true
+  | _, _ => false
+
+def memSupportedOpcode : Opcode → Bool
+  | .nop | .label
+  | .pushI32 | .pushI64 | .pushU32 | .pushU64 | .pushBool
+  | .loadLocal | .storeLocal | .loadGlobal | .storeGlobal
+  | .neg | .not | .bitnot
+  | .add | .sub | .mul | .div | .mod
+  | .bitand | .bitor | .bitxor | .shl | .shr
+  | .eq | .ne | .lt | .le | .gt | .ge
+  | .dup | .pop | .jmp | .jz | .jnz | .callBuiltin | .ret
+  | .arrayNew | .arrayGet | .arraySet
+  | .structNew | .structGet | .structSet
+  | .boxNew | .boxGet | .boxSet | .boxFree
+  | .laddrLocal | .laddrGlobal | .lfieldAddr | .larrayAddr
+  | .ptrLoad | .ptrStore | .cast
+  | .viewNew | .viewGet | .viewSet | .viewTarget
+  | .viewIndexAddr | .viewIndexGet | .viewIndexSet => true
+  | _ => false
+
+def memSupportedInstr (m : Module) (ins : Instr) : Bool :=
+  memSupportedOpcode ins.op &&
+    memTypeIndexSupported m ins.type &&
+    match ins.op with
+    | .callBuiltin => memSupportedBuiltin ins.a ins.b
+    | .cast => memCastKindOk ins.a && memCastKindOk (ins.b % 256)
+    | .structNew | .structSet | .structGet | .lfieldAddr =>
+        match m.types[ins.type]? with
+        | some t => t.kind == .struct && memTypeIndexSupported m ins.type &&
+            t.fields.size <= 4096
+        | none => false
+    | .arrayNew | .arrayGet | .arraySet | .larrayAddr =>
+        match m.types[ins.type]? with
+        | some t => t.kind == .array && memTypeIndexSupported m ins.type
+        | none => false
+    | _ => true
+
+def memSupportedFunction (m : Module) (fn : Function) : Bool :=
+  !fn.isExtern &&
+    fn.params.size <= 32 &&
+    fn.locals.size <= 4096 &&
+    memTypeIndexSupported m fn.retType &&
+    fn.params.toList.all (memTypeIndexSupported m) &&
+    fn.locals.toList.all (fun l => memTypeIndexSupported m l.type) &&
+    fn.instrs.toList.all (memSupportedInstr m)
+
+def checkX64MemorySupportedModule (m : Module) : Bool :=
+  m.globals.toList.all (fun g => memTypeIndexSupported m g.type) &&
+    m.functions.toList.all (memSupportedFunction m)
+
 /-- Validate a real `lore-ir` module against the formal extended IR contract
 and the bounded x86-64 backend support gate. -/
 def validateX64Module (m : Module) : Except String Lore.SemanticsExt.Program :=
   if checkX64SupportedModule m then
     Lore.ValidateExtended.validateModule m
+  else
+    .error "module uses IR features outside the bounded Lean x86-64 backend subset"
+
+/-- Which formal validator accepted the module. -/
+inductive X64Validation where
+  | extended (p : Lore.SemanticsExt.Program)
+  | aggregate (p : Lore.SemanticsAgg.Program)
+  | memory (p : Lore.MemoryIr.Program)
+
+/-- Soundness contract of the dispatched validator: the chosen formal model is
+well-typed and the module passed the corresponding bounded support gate. -/
+def X64Validated (m : Module) : Prop :=
+  (checkX64SupportedModule m = true ∧
+      ∃ p : Lore.SemanticsExt.Program,
+        validateX64Module m = .ok p ∧ p.WellTyped) ∨
+    (checkX64AggregateSupportedModule m = true ∧
+      ∃ p : Lore.SemanticsAgg.Program,
+        Lore.ValidateAggregate.validateModule m = .ok p ∧ p.WellTyped) ∨
+    (checkX64MemorySupportedModule m = true ∧
+      ∃ p : Lore.MemoryIr.Program,
+        Lore.ValidateMemory.validateModule m = .ok p ∧ p.WellTyped)
+
+def validateX64ModuleAny (m : Module) : Except String X64Validation :=
+  if checkX64SupportedModule m then
+    match validateX64Module m with
+    | .ok p => .ok (.extended p)
+    | .error e => .error e
+  else if checkX64AggregateSupportedModule m then
+    match Lore.ValidateAggregate.validateModule m with
+    | .ok p => .ok (.aggregate p)
+    | .error e => .error e
+  else if checkX64MemorySupportedModule m then
+    match Lore.ValidateMemory.validateModule m with
+    | .ok p => .ok (.memory p)
+    | .error e => .error e
   else
     .error "module uses IR features outside the bounded Lean x86-64 backend subset"
 
@@ -194,6 +389,39 @@ theorem validateX64Module_sound {m : Module}
   · simp only [hc, if_pos] at h
     exact ⟨Lore.ValidateExtended.validateModule_sound h, hc⟩
   · simp [hc] at h
+
+theorem validateX64ModuleAny_sound {m : Module} {v : X64Validation}
+    (h : validateX64ModuleAny m = .ok v) : X64Validated m := by
+  unfold validateX64ModuleAny at h
+  by_cases hc : checkX64SupportedModule m = true
+  · simp [hc] at h
+    split at h
+    · rename_i p hp
+      injection h with hv
+      subst hv
+      exact Or.inl ⟨hc, p, hp, (validateX64Module_sound hp).1⟩
+    · cases h
+  · simp [hc] at h
+    by_cases ha : checkX64AggregateSupportedModule m = true
+    · simp [ha] at h
+      split at h
+      · rename_i p hp
+        injection h with hv
+        subst hv
+        exact Or.inr (Or.inl ⟨ha, p, hp,
+          Lore.ValidateAggregate.validateModule_sound hp⟩)
+      · cases h
+    · simp [ha] at h
+      by_cases hm : checkX64MemorySupportedModule m = true
+      · simp [hm] at h
+        split at h
+        · rename_i p hp
+          injection h with hv
+          subst hv
+          exact Or.inr (Or.inr ⟨hm, p, hp,
+            Lore.ValidateMemory.validateModule_sound hp⟩)
+        · cases h
+      · simp [hm] at h
 
 private theorem all_of_bool_all {α : Type} {p : α → Bool} {as : List α}
     (h : as.all p = true) {x : α} (hx : x ∈ as) : p x = true :=
@@ -413,7 +641,7 @@ def buildExecutable (input : String) : Except String ByteArray :=
   match parseModule input with
   | .error e => .error e
   | .ok m =>
-    match validateX64Module m with
+    match validateX64ModuleAny m with
     | .error e => .error e
     | .ok _ =>
       match emitExecutable m with
@@ -448,23 +676,22 @@ theorem buildExecutable_elf {input : String} {bytes : ByteArray}
 
 theorem buildExecutable_validates {input : String} {bytes : ByteArray}
     (h : buildExecutable input = .ok bytes) :
-    ∃ m p, parseModule input = .ok m ∧
-      validateX64Module m = .ok p ∧
-      p.WellTyped ∧ checkX64SupportedModule m = true := by
+    ∃ m v, parseModule input = .ok m ∧
+      validateX64ModuleAny m = .ok v ∧ X64Validated m := by
   unfold buildExecutable at h
   split at h
   · cases h
   · rename_i m hm
     split at h
     · cases h
-    · rename_i p hp
+    · rename_i v hv
       split at h
       · cases h
       · rename_i emitted _
-        have hsound := validateX64Module_sound hp
+        have hsound := validateX64ModuleAny_sound hv
         by_cases hc : checkElf64 emitted = true
         · simp only [hc, if_pos] at h
-          exact ⟨m, p, hm, hp, hsound.1, hsound.2⟩
+          exact ⟨m, v, hm, hv, hsound⟩
         · simp [hc] at h
 
 /-! ## CLI -/

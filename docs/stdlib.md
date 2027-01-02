@@ -42,16 +42,16 @@ and `lang build` load and link the full program.
 | encoding | `stdlib/encoding.lore` | raw `byte_to_str`, hex/Base64/percent encoding and decoding, validation predicates, incremental hex/Base64/URL encoder/decoder state |
 | crypto | `stdlib/crypto.lore` | pure-Lang SHA-256 and HMAC-SHA256 (raw, hex, and incremental init/update/final state) |
 | blake3 | `stdlib/blake3.lore` | pure-Lang BLAKE3 hash, keyed and derive-key modes with bounded and unbounded Box-backed streaming states, XOF/extended output, full-tree one-shot helpers, incremental and constant-time verify helpers |
-| compress | `stdlib/compress.lore` | PackBits-style RLE, bounded-window LZ77/LZSS, RFC 1951 stored/fixed/entropy-optimal dynamic-Huffman DEFLATE with adaptive block choice, RFC 1950 zlib with Adler-32/dictionaries, RFC 1952 gzip with CRC-32, online chunked zlib/gzip encoders and true per-chunk streaming decoders, and bounded RFC 8878 zstd raw/RLE/compressed-block decoding (Huffman/treeless literals, FSE sequence tables and repeat offsets) plus compressed-block encoding (bounded-window LZ77 sequences, predefined FSE tables, Raw/RLE/Huffman literals, repeat-offset codes) with XXH64 content checksums, concatenated/skippable frame decoding, and bounded raw-content dictionary encode/decode APIs |
+| compress | `stdlib/compress.lore` | PackBits-style RLE, bounded-window LZ77/LZSS, RFC 1951 stored/fixed/entropy-optimal dynamic-Huffman DEFLATE with adaptive block choice, RFC 1950 zlib with Adler-32/dictionaries, RFC 1952 gzip with CRC-32, online chunked zlib/gzip encoders and true per-chunk streaming decoders, bounded RFC 8878 zstd raw/RLE/compressed-block decoding (Huffman/treeless literals, FSE sequence tables and repeat offsets) plus compressed-block encoding (bounded-window LZ77 sequences, predefined FSE tables, Raw/RLE/Huffman literals, repeat-offset codes) with XXH64 content checksums, concatenated/skippable frame decoding, bounded raw-content dictionary APIs, and streaming zstd encoder/decoder states |
 | unicode | `stdlib/unicode.lore` | UTF-8 validation/error offsets/streaming validator/decode/encode/replacement, chunk-boundary helpers, codepoint counting/slicing, simple Latin-1/Greek/Cyrillic case mapping/capitalization/swapcase, approximate grapheme helpers, `U+` formatting |
 | json | `stdlib/json.lore` | JSON tokenizer/scanner, validator, string escaping and token decoding, bounded fixed typed AST and bounded-but-growable Box-backed DOM parse/build/traverse/lookup, chunked streaming parsers for both trees, event-based chunked streaming writer with optional capture, tree/DOM-to-writer canonical emission, checked typed extraction with deterministic status codes, AST/DOM compact/pretty serializers, deterministic DOM equality, legacy builders |
-| csv | `stdlib/csv.lore` | CSV record/field counting and access, multiline quoted records, streaming reader cursor with configurable delimiter/quote/escape/doubling/newline/header and strict malformed-quoting byte/line/column diagnostics, streaming writer state with configurable delimiter/quote/CRLF, quoting/unquoting, row formatters |
-| toml | `stdlib/toml.lore` | TOML validator/diagnostics, values (multiline basic/literal strings, decimal and `0x`/`0o`/`0b` integers, floats/booleans/date-times, inline tables/multiline arrays), dotted keys/arrays of tables, inline/indexed lookup, typed fields/schema checks, fixed generic AST plus bounded-growable Box-backed DOM with explicit free/configurable limits/streaming parser/canonical serializer, deterministic AST/DOM serializers, incremental streaming parser with bounded pending statements, declarative multi-rule schema validation (nested tables, arrays, `*`/recursive `**` wildcard paths, map bounds/key regex, enums, integer/float/local-date/offset-datetime ranges, date kinds, lengths, regex constraints, quoted-key paths), schema policies/merge, validated canonical serialization |
-| regex | `stdlib/regex.lore` | bounded regex engine (groups/captures including named captures/backreferences, nested alternation, greedy/lazy/`{m,n}` quantifiers, anchors, word boundaries, ASCII classes plus documented Unicode property/script subset, `\u`/`\U` escapes, `(?i)` case-insensitive Unicode simple folding, positive/negative lookahead), explicit compile/runtime errors, fail-loud program/budget validation, match spans and captures |
+| csv | `stdlib/csv.lore` | CSV record/field counting and access, multiline quoted records, configured streaming reader cursor and resumable incremental chunk-feed reader with delimiter/quote/escape/doubling/newline/header and strict malformed-quoting byte/line/column diagnostics, streaming writer with delimiter/quote/CRLF and escape/quote-all policy, quoting/unquoting, row formatters |
+| toml | `stdlib/toml.lore` | TOML validator/diagnostics, values (multiline basic/literal strings, decimal and `0x`/`0o`/`0b` integers, floats/booleans/date-times, inline tables/multiline arrays), dotted keys/arrays of tables, inline/indexed lookup, typed fields/schema checks, fixed generic AST plus bounded-growable Box-backed DOM with explicit free/configurable limits/streaming parser/canonical serializer/in-place builders, deterministic AST/DOM serializers, incremental streaming parser with bounded pending statements, declarative multi-rule schema validation (nested tables, arrays, `*`/recursive `**` wildcard paths, map bounds/key regex, enums, integer/float/local-date/normalized local-date-time/local-time/offset-datetime ranges, date kinds, lengths, regex constraints, quoted-key paths), schema policies/merge, validated canonical serialization |
+| regex | `stdlib/regex.lore` | bounded regex engine (groups/captures including named captures/backreferences, nested alternation, greedy/lazy/`{m,n}` quantifiers, anchors, word boundaries, ASCII classes plus documented Unicode 16 BMP+supplementary property/script tables, `\u`/`\U` escapes, `(?i)` case-insensitive Unicode simple folding and multi-code-point expansions, positive/negative lookahead and bounded 64-byte lookbehind), explicit compile/runtime errors, fail-loud program/budget validation, match spans and captures |
 | io | `stdlib/io.lore` | stdout/stderr wrappers, `Read`/`Write` traits, in-memory buffered `StringWriter`/`StringReader`, buffered file `BufferedReader`/`BufferedWriter`, close-on-exec raw descriptor/standard-stream wrappers (`stdin_fd`/`stdout_fd`/`stderr_fd`, `stream_*`), and parse helpers |
 | os | `stdlib/os.lore` | process args/environment/exit, cwd/chdir, raw close-on-exec descriptors/open/read/write/seek/close/stat/truncate/chmod, metadata/permissions, symlink/readlink, directory listing/recursive removal, basic file/directory operations, close-on-exec pipes, process spawn/wait/run with stdio/cwd/env overrides, wall-clock epoch |
-| net | `stdlib/net.lore` | bounded numeric IPv4 and dual-stack AF_INET6 TCP/UDP sockets over explicit OS calls: `parse_ipv4`/`format_ipv4`, `parse_ipv6`/`format_ipv6`, IPv4 `socket`/`bind`/`connect`/`send_to`/`recv_from`, IPv6 `socket_v6`/`bind_v6`/`connect_v6`/`send_to_v6`/`recv_from_v6`, shared listen/accept/send/send_all/recv/close/local_port, explicit close ownership, bounded timeouts and payload sizes, fail-loud DNS/zone-ID rejection |
-| http | `stdlib/http.lore` | bounded HTTP/1.1 client and server over `std::net`: numeric-IPv4 `http://` URL parser, GET/HEAD/POST request builder, Content-Length/chunked/close-delimited response parser, header/status/body accessors, opt-in bounded redirect policy (same-host/prefix/scheme/hop limits), gzip/deflate decoding via `std::compress`, bounded cookie jar (domain/path/expiry/secure rules), explicit numeric-IPv4 HTTP proxy, bounded `multipart/form-data` parser, numeric-IPv4 listener and bounded `serve`/`serve_connection` loops, bounded request parsing (CL/chunked), deterministic response builder (CL/chunked, explicit keep-alive/close), explicit socket close, fail-loud HTTPS/TLS/IPv6/DNS |
+| net | `stdlib/net.lore` | bounded numeric IPv4 and dual-stack AF_INET6 TCP/UDP sockets over explicit OS calls: `parse_ipv4`/`format_ipv4`, `parse_ipv6`/`format_ipv6`, IPv4 `socket`/`bind`/`connect`/`send_to`/`recv_from`, IPv6 `socket_v6`/`bind_v6`/`connect_v6`/`send_to_v6`/`recv_from_v6`, shared listen/accept/send/send_all/recv/close/local_port, explicit close ownership, bounded timeouts and payload sizes, AF_UNIX stream/dgram sockets (`socket_unix`/`bind_unix`/`connect_unix`/`unix_unlink` with path bounds), bounded deterministic DNS resolution (`parse_resolv_conf`/`load_resolv_conf`, strict `dns_build_query`/`dns_parse_response`, optional hosts-file mode, search domains/timeouts/truncation fallback, explicit NXDOMAIN/SERVFAIL/truncated/protocol errors), fail-loud zone-ID/TLS rejection, explicit `pub service Net {}` capability with `needs { Net }` on socket operations |
+| http | `stdlib/http.lore` | bounded HTTP/1.1 client and server over `std::net`: numeric-IPv4 `http://` URL parser, GET/HEAD/POST request builder, Content-Length/chunked/close-delimited response parser, header/status/body accessors, opt-in bounded redirect policy (same-host/prefix/scheme/hop limits), gzip/deflate decoding via `std::compress`, bounded cookie jar (domain/path/expiry/secure rules), explicit numeric-IPv4 HTTP proxy, opt-in persistent keep-alive connection reuse and fixed-size bounded `client_pipeline`, bounded `multipart/form-data` parser, Range/HTTP-date/conditional/206/304 helpers, explicit Basic authorization helper/parser, deterministic `Date`/`Server` auto-header builder, numeric-IPv4 listener and bounded `serve`/`serve_connection` plus cooperative/threaded bounded `serve_concurrent` over `std::sync`/`std::tasks`, bounded request parsing (CL/chunked), deterministic response builder (CL/chunked, explicit keep-alive/close), explicit socket close, fail-loud HTTPS/TLS/IPv6/DNS, explicit `needs { net::Net }` network capability |
 | testing | `stdlib/testing.lore` | assertion helpers over the `assert` builtin with deterministic expected/actual/diff diagnostics (integer/unsigned/small-int/usize/isize/bool/bytes/string/f64 exact and tolerance comparisons) |
 | proptest | `stdlib/proptest.lore` | deterministic SplitMix64 sample generators (integers, full-width ranges, unit f64, bool, bytes, ASCII strings), bounded `Strategy` descriptors with kind encoders, bounded `Exhaustive` enumerators (bool/byte/range/option/strings), automatic shrink-run driver and value shrink helpers, `FailureReport` with seed/path/shrink, `PropStats` and seed `PropReceipt` summaries |
 | verify | `stdlib/verify.lore` | structured `VerifyResult`/`VerifyError` checks for ranges, contracts, refinements, bounds/monotonic/sorted/unique/linear slice views, and fixed-capacity vector/map invariants |
@@ -821,6 +821,26 @@ decoding):
   dictionary while offsets into decoded frame output still obey the frame
   window; checksum validation covers decoded content only.
 
+- Streaming zstd states: `ZstdEncoder` (`zstd_encoder_init`,
+  `zstd_encoder_init_dict(dict)`, `zstd_encoder_update`, `zstd_encoder_output`,
+  `zstd_encoder_error`, `zstd_encoder_final`) emits one deterministic
+  non-single-segment frame with a 65536-byte window descriptor: each update
+  emits one non-final 8192-byte block for every complete block available,
+  retaining a 65536-byte rolling history and repeat offsets across blocks;
+  `output` returns the complete emitted prefix and `final` appends the final
+  block (possibly empty). Streaming frames omit Frame_Content_Size and the
+  content checksum; raw dictionary prefixes trim to the last 65536 bytes and
+  dictionaries over `ZSTD_DICT_MAX` fail closed with
+  `COMPRESS_ERR_UNSUPPORTED`. `ZstdDecoder` (`zstd_decoder_init`,
+  `zstd_decoder_init_dict`, `zstd_decoder_update`, `zstd_decoder_output`,
+  `zstd_decoder_error`, `zstd_decoder_final`, `zstd_decoder_is_valid`,
+  `zstd_decoder_finish`) parses frame/skippable headers and complete
+  raw/RLE/compressed blocks incrementally, retaining frame Huffman/FSE/repeat
+  state, decoded history, checksum tracking and partial input across arbitrary
+  chunk boundaries; decoded output is exposed per completed block, and
+  malformed/truncated/trailing/dictionary/checksum failures use the same
+  `COMPRESS_ERR_*` codes as one-shot decoding.
+
 The harness cross-checks zlib/gzip streams, online encoder prefixes and
 per-chunk streaming decoder prefixes/failures with Python `zlib`/`gzip`
 (including stored/fixed/dynamic/dictionary frames and concatenated gzip
@@ -839,8 +859,8 @@ compressed-block frames through both VM and native with parity, and checks
 malformed/checksum/concatenation/skippable/dictionary-size/dictionary-id zstd
 failures. Remaining gaps: formatted/trained zstd dictionaries with dictionary
 ids or entropy tables (rejected with `COMPRESS_ERR_DICTIONARY` or
-`COMPRESS_ERR_UNSUPPORTED`), streaming zstd decoders, treeless literal
-emission by the encoder, and zstd performance benchmarks.
+`COMPRESS_ERR_UNSUPPORTED`), treeless literal emission by the encoder, and zstd
+performance benchmarks.
 
 ## `stdlib/unicode.lore`
 
@@ -855,12 +875,12 @@ UTF-8 utilities over byte strings (no Unicode tables or libc):
 - `utf8_error_offset(s) -> i32` (byte offset of first malformed byte, `-1`
   when valid), `utf8_valid_prefix(s) -> usize` (longest valid byte prefix)
 - `ascii_lower(s)`, `ascii_upper(s)` (bytes >= 128 unchanged)
-- `to_lower(s)`, `to_upper(s)`: simple one-to-one mappings for ASCII,
-  Latin-1 letters (U+00C0..U+00DE / U+00E0..U+00FE, excluding U+00D7/U+00F7
-  and expansion U+00DF), basic Greek (U+0391..U+03AB / U+03B1..U+03CB; final
-  sigma U+03C2 uppercases to U+03A3, U+03A3 lowercases to U+03C3) and basic
-  Cyrillic (U+0410..U+044F, U+0400..U+040F / U+0450..U+045F); invalid UTF-8
-  input is returned unchanged
+- `to_lower(s)`, `to_upper(s)`: deterministic Unicode 16.0 simple one-to-one
+  lower/upper mappings across BMP and supplementary-plane scripts (ASCII,
+  Latin-1/Extended, Greek, Cyrillic, Armenian, Georgian, Cherokee, Deseret,
+  Osage, Adlam, fullwidth and other cased blocks); multi-code-point
+  expansions remain outside simple mapping; invalid UTF-8 input is returned
+  unchanged
 - `is_combining_mark(cp)`, `is_regional_indicator(cp)`
 - Approximate UAX #29 grapheme clusters: `grapheme_byte_len_at`,
   `grapheme_count` (`-1` invalid UTF-8), `grapheme_offset`,
@@ -1121,13 +1141,35 @@ RFC 4180 subset with quoted fields and embedded newlines:
   writer in a sticky error state; `CSV_OK` is 0. Writer output is readable by
   the configured strict reader with matching delimiter/quote/newline settings
   (default/custom writer round-trip tests).
-- Remaining CSV limits: readers operate over immutable in-memory `str` input
-  (the `Read` loader reads all remaining bytes via `read_all`; there is no
-  incremental chunk-feed parser state machine), delimiters/quotes/escapes are
-  single bytes, the writer always uses doubled-quote minimal quoting (no
-  writer escape-byte/doubling-off mode), and field extractors do not report
-  per-field error spans (validation/errors come from the streaming reader or
-  `csv_validate`).
+- Incremental chunk-feed reader: `CsvFeedReader` (`csv_feed_new(cfg) ->
+  CsvFeedInit { ok, code, reader }`, `csv_feed_update(&mut reader, chunk) ->
+  CsvFeedStatus`, `csv_feed_next(&mut reader) -> CsvFeedRead { record,
+  available, done, ok, code, offset, line, column, header }`,
+  `csv_feed_finish(&mut reader) -> CsvFeedStatus`, accessors
+  `csv_feed_header`, `csv_feed_error`, `csv_feed_pos`, `csv_feed_eof`). The
+  resumable state machine parses bytes as chunks arrive, retains only the
+  incomplete record/pending tail, waits across chunk boundaries for quote
+  doubling, escape pairs and CRLF lookahead, enforces the same strict
+  newline/quote/escape/header policies and exact offsets/line/column as
+  `CsvReader`, emits complete records with `available = true`, reports
+  `available = false, done = false` when more input is needed, drains final
+  records/errors after `csv_feed_finish` until `done = true`, and rejects
+  non-empty updates after finish with `CSV_ERR_STATE` (8).
+- Writer escape/quoting policy: `csv_writer_configured_policy(delimiter,
+  quote, escape, double_quote, quote_all, crlf) -> CsvWriteInit` and
+  accessors `csv_writer_escape`, `csv_writer_double_quote`,
+  `csv_writer_quotes_all`. Default/doubled-quote minimal quoting is preserved;
+  `quote_all` quotes every field; `double_quote = false` requires a non-zero
+  escape byte and emits `escape + quote` for embedded quotes (with `escape`
+  collapsed in quoted fields); invalid CR/LF/equal delimiter/quote/escape or
+  missing escape when doubling is disabled fail closed with `CSV_ERR_CONFIG`.
+- Remaining CSV limits: delimiters/quotes/escapes are single bytes; the
+  original `CsvReader` cursor still operates over immutable in-memory `str`
+  input and its `Read` loader uses `read_all`, while `CsvFeedReader` provides
+  the incremental state machine; `format_field`/`format_row` legacy helpers
+  remain comma/doubled-quote only, and field extractors do not report
+  per-field error spans (validation/errors come from the streaming reader,
+  feed reader or `csv_validate`).
 
 ## `stdlib/toml.lore`
 
@@ -1213,7 +1255,15 @@ Line-oriented TOML 1.0 subset parser/validator, lookup, typed extraction and ser
   `dom_child_at`, `dom_table_get`, `dom_array_get`, and
   `dom_write_canonical(view TomlDom)` (same deterministic key-sorted canonical
   TOML as `write_canonical`, stable round-trip through `dom_parse` or
-  `parse_tree`). The growable streaming parser `TomlDomStreamParser`
+  `parse_tree`). In-place builders create or mutate any DOM:
+  `dom_new_table()`/`dom_new_table_limits(limits) -> TomlDomResult` create an
+  empty root table, `dom_table_put_{string,integer,float,bool,datetime,
+  table,array}` and `dom_array_append_{string,integer,float,bool,datetime,
+  table,array}` return `TomlDomNodeResult { ok, code, node }`, perform the
+  same node/depth/string/text limit checks as parsing, validate float/date
+  literals, reject duplicate table keys (`PARSE_ERR_DUPLICATE_KEY`) and wrong
+  parent kinds/out-of-range parents (`PARSE_ERR_CONFLICT`), and assign node
+  source offset `-1`. The growable streaming parser `TomlDomStreamParser`
   (`dom_stream_new`, `dom_stream_new_limits`, `dom_stream_status`,
   `dom_stream_update`, `dom_stream_finish -> TomlDomStreamResult`,
   `dom_stream_write_canonical`, `dom_stream_node_count`, `dom_stream_take`,
@@ -1294,7 +1344,13 @@ Line-oriented TOML 1.0 subset parser/validator, lookup, typed extraction and ser
   fractional-second comparison (bounds must be valid offset date-times with
   `min <= max`; local dates/times/date-times and strings are
   `SCHEMA_WRONG_KIND`, out-of-range is `SCHEMA_OUT_OF_RANGE`, bad bounds are
-  `SCHEMA_BAD_RULE`). `SchemaPolicy { unknown_keys, duplicate_rules }` with
+  `SCHEMA_BAD_RULE`). Local wall-clock ranges normalize fields with the same
+  exact fractional comparison: `schema_local_datetime_range` requires local
+  date-time kind 2 and `schema_local_time_range` requires local time kind 4
+  (bounds must match the kind with `min <= max`, other temporal kinds/strings
+  are `SCHEMA_WRONG_KIND`, out-of-range `SCHEMA_OUT_OF_RANGE`, bad bounds
+  `SCHEMA_BAD_RULE`, and merge-combine detects non-overlapping/different-kind
+  local ranges as `SCHEMA_CONFLICT`). `SchemaPolicy { unknown_keys, duplicate_rules }` with
   `schema_policy_new` (allow both), `schema_policy_closed` (reject unknown
   keys), constants `SCHEMA_UNKNOWN_ALLOW`/`REJECT` and
   `SCHEMA_DUP_ALLOW`/`REJECT`, and `validate_schema_with_policy(s, schema,
@@ -1334,15 +1390,16 @@ as key paths. Multi-line string content preserves LF/CRLF bytes other than the
 trimmed leading newline and folded continuations. Remaining limits: the legacy
 `TomlTree` remains fixed-capacity (128 nodes/32 levels) and the growable
 `TomlDom` is bounded (hard maxima 1024 nodes/64 levels/262144 input/
-131072 per string/262144 total text; no in-place DOM builders; streaming DOM
-still buffers at most 4096 bytes for one incomplete statement and has no
-trait/callback loader); `write_tree`, `write_canonical`, and
+131072 per string/262144 total text; builders have no remove/replace
+operation beyond constructing fresh nodes; streaming DOM still buffers at most
+4096 bytes for one incomplete statement and has no trait/callback loader); `write_tree`, `write_canonical`, and
 `dom_write_canonical` normalize inline tables/arrays of inline tables into
 standard sections when serializing (semantics/tree preserved, lexical form
 normalized); schema is capped at 32 rules and 16 enum values, `**` matching
 is recursive across tables/arrays with required recursive rules checked for
 at least one complete match, offset datetime ranges require offset date-time
-literals (no local-date/datetime chronological normalization), schema merge
+literals while local date-time/local time ranges compare normalized local
+fields, schema merge
 detects only obvious scalar conflicts and compares rule paths by exact path
 string, closed-schema key coverage does not recurse through tables/arrays
 unless explicit wildcard/fan-out segments are present, and regex constraints
@@ -1416,26 +1473,34 @@ top level and inside classes; `\P{...}` is the negation): `ASCII` (< 128),
 `graph` (33..126). Non-ASCII bytes never match these legacy ASCII classes
 (negated forms keep legacy byte semantics).
 
-Unicode property classes use deterministic BMP range tables (Unicode 16.0
-categories/name-derived scripts) plus `std::unicode` helpers; they match one
-UTF-8 code point and never match malformed UTF-8, even under negation:
+Unicode property classes use deterministic Unicode 16.0 range tables
+(categories across BMP and supplementary planes, name/script-range tables for
+practical scripts) plus `std::unicode` helpers; they match one UTF-8 code
+point and never match malformed UTF-8, even under negation:
 
 - General categories/aliases: `L`/`Letter`, `N`/`Number`, `P`/`Punctuation`,
   `S`/`Symbol`, `Z`/`Separator`, `M`/`Mark`, `Nd`/`Decimal_Number`,
-  `Zs`/`Space_Separator`, `Cc`/`Control`, and `White_Space` (via
-  `unicode::is_whitespace_codepoint`).
-- Case-category subset: `Lu`/`Uppercase_Letter` and `Ll`/`Lowercase_Letter`
-  for letters that change under `std::unicode`'s documented simple
-  lowercase/uppercase mappings (ASCII, Latin-1, basic Greek/Cyrillic);
-  uncased letters are neither, and expansions/other scripts are not
-  classified.
-- Scripts (BMP): `Latin`, `Greek`, `Cyrillic`, `Arabic`, `Hebrew`,
-  `Devanagari`, `Thai`, `Hiragana`, `Katakana`, `Hangul`, `Han`.
+  `Zs`/`Space_Separator`, `Cc`/`Control`, `Cf`/`Format`, and `White_Space`
+  (via `unicode::is_whitespace_codepoint`), including supplementary-plane
+  ranges (CJK extensions, emoji/symbol blocks, supplementary letters/marks/
+  numbers/punctuation).
+- Case categories: `Lu`/`Uppercase_Letter` and `Ll`/`Lowercase_Letter` for
+  letters that change under `std::unicode`'s Unicode 16 simple lower/upper
+  mappings (BMP and supplementary scripts including Latin, Greek, Cyrillic,
+  Armenian, Georgian, Cherokee, Deseret, Osage, Adlam); uncased letters are
+  neither, and multi-code-point expansions are not classified.
+- Scripts: BMP/supplementary practical scripts `Latin`, `Greek`, `Cyrillic`,
+  `Arabic`, `Hebrew`, `Devanagari`, `Thai`, `Hiragana`, `Katakana`, `Hangul`,
+  `Han` (including CJK supplementary ranges), `Armenian`, `Georgian`,
+  `Ethiopic`, `Runic`, `Tamil`, `Telugu`, `Kannada`, `Malayalam`, `Bengali`,
+  `Gurmukhi`, `Gujarati`, `Oriya`, `Sinhala`, `Myanmar`, `Khmer`, `Lao`,
+  `Tibetan`, `Deseret`, `Osage`, `Adlam`, `Warang_Citi`, `Old_Italic`,
+  `Gothic`, `Old_Hungarian`, `Old_Turkic`, `Linear_B`, `Cypriot`, `Cherokee`.
 - Properties are case-sensitive names. Unknown names (including other UCD
-  properties such as `Sm`, `Lt`, `Cf`, `Emoji`, or unknown scripts),
+  properties such as `Sm`, `Lt`, `Emoji`, or unknown scripts),
   `\p{}`/unterminated names, and non-identifier characters report
-  `ERROR_UNSUPPORTED` or `ERROR_MALFORMED` as documented; unicode-only
-  lookaround/conditionals remain unsupported.
+  `ERROR_UNSUPPORTED` or `ERROR_MALFORMED` as documented; conditionals remain
+  unsupported.
 - A character class containing a Unicode property, a `\u`/`\U` escape
   above U+00FF, or a raw non-ASCII UTF-8 literal becomes a code-point class:
   it decodes one UTF-8 scalar and tests literals/ranges/shorthands/properties
@@ -1448,24 +1513,34 @@ UTF-8 code point and never match malformed UTF-8, even under negation:
 Case-insensitive mode: inline `(?i)` enables and `(?-i)` disables case folding
 for the remainder of the current sequence/branch (nested groups inherit it);
 `(?i:...)` and `(?-i:...)` scope the setting to one non-capturing group.
-Folding is simple one-to-one Unicode using `std::unicode::to_lower` coverage
-(ASCII, Latin-1 letters, basic Greek, basic Cyrillic) plus simple folds for
-final sigma (`ς`/`σ`), long s (`ſ`/`s`), Kelvin sign (`K`/`k`), and dotted
-capital I (`İ`/`i`); it is applied to literals, Unicode/class literals and
-ranges, and backreferences. Multi-character expansions (`ß` vs `SS`,
-`ﬁ` vs `fi`) are not supported. Properties remain case-sensitive in the sense
-that `(?i)\p{Lu}` still tests uppercase membership rather than folding classes.
+Folding uses `std::unicode`'s Unicode 16 simple lower mappings plus simple
+folds for final sigma (`ς`/`σ`), long s (`ſ`/`s`), Kelvin sign (`K`/`k`), and
+dotted capital I (`İ`/`i`), applied to literals, Unicode/class literals and
+ranges, and backreferences. Literal atoms and backreferences also support
+multi-code-point case-folding expansions matching `ß`/`ẞ` to `ss`, dotted
+`İ` to `i` + combining dot, ligatures `ﬀ ﬁ ﬂ ﬃ ﬄ ﬅ ﬆ` to their letter
+sequences, and Armenian ligatures (e.g. `(?i)Straße` matches `STRASSE`,
+`(?i)(?<w>ß)-\k<w>` matches `ß-SS`); folded backreferences compare expanded
+folded streams on both sides. Properties remain case-sensitive in the sense
+that `(?i)\p{Lu}` still tests uppercase membership rather than relaxing
+categories, and classes remain single-code-point matches (no expansion inside
+a class atom).
 
-Lookahead: positive `(?=...)` and negative `(?!...)` are supported, are
-zero-width, run nested in a bounded sub-VM, and share the caller's instruction
-step budget (so a nested budget failure returns `ERROR_STEP_LIMIT` with
-`offset = -1`). Positive lookahead commits captures made inside its body;
-negative lookahead does not. Lookaround nesting is capped at
-`MAX_LOOKAROUND_DEPTH` = 8 (`ERROR_RESOURCE_LIMIT` beyond that); quantifiers on
-lookaround assertions are rejected as `ERROR_MALFORMED`. Lookbehind
-(`(?<=...)`/`(?<!...)`), inline flags other than case-insensitive `i`,
-conditionals, and other unrecognized constructs are recognized as
-`ERROR_UNSUPPORTED`.
+Lookaround: positive/negative lookahead `(?=...)`/`(?!...)` and positive/
+negative lookbehind `(?<=...)`/`(?<!...)` are zero-width, run nested in a
+bounded sub-VM, and share the caller's instruction step budget (so a nested
+budget failure returns `ERROR_STEP_LIMIT` with `offset = -1`). Lookahead
+matches forward to the real end of text; positive lookahead commits captures
+inside its body and negative does not. Lookbehind examines the current byte
+position against candidate start offsets within the bounded window
+`MAX_LOOKBEHIND_BYTES` = 64 (longest candidate first), requires the body match
+to end exactly at the current position, supports variable-length and nested
+bodies within that window, and commits captures from the successful positive
+match; an assertion requiring more than 64 bytes of lookbehind fails to match
+(never silently widens). Nesting is capped at `MAX_LOOKAROUND_DEPTH` = 8
+(`ERROR_RESOURCE_LIMIT` beyond that); quantifiers on assertions are rejected as
+`ERROR_MALFORMED`. Inline flags other than case-insensitive `i`, conditionals,
+and other unrecognized constructs report `ERROR_UNSUPPORTED`.
 
 Semantics are deterministic leftmost-first: search tries start byte offsets
 left to right, alternatives in written order, greedy quantifiers prefer more
@@ -1493,15 +1568,16 @@ The legacy `matches`/`full_match`/`find` APIs fail closed (no match / absent
 span) on any error.
 
 Remaining limits: raw pattern literals remain byte-oriented unless
-case-insensitive; Unicode property tables cover the documented BMP subset, not
-full UCD properties or supplementary-plane scripts; `Lu`/`Ll` follow simple
-case-mapping coverage; case folding is one-to-one without expansions, case
-fold classes such as `\p{Ll}` under `(?i)` are not relaxed; `\d`/`\w`/`\s`,
-``, and the legacy lowercase `\p{...}` subset remain ASCII-only; lookbehind,
-conditionals, and non-backtracking linear-time/ReDoS-free guarantees are not
-implemented. Backtracking is bounded by explicit step/backtrack/undo/depth
-limits (explicit bounded complexity), not a polynomial/linear-time automaton
-guarantee.
+case-insensitive; Unicode property tables cover the documented Unicode 16
+category/script subset (not every UCD property or every minor script); `Lu`/
+`Ll` follow simple case-mapping coverage; case-folding expansions apply to
+literal atoms and backreferences, not inside single-code-point class atoms,
+and case-fold classes such as `\p{Ll}` under `(?i)` are not relaxed;
+`\d`/`\w`/`\s`, `\b`, and the legacy lowercase `\p{...}` subset remain
+ASCII-only; lookbehind is bounded to 64 bytes and conditionals are not
+implemented; no polynomial/linear-time ReDoS-free automaton guarantee is
+claimed. Backtracking is bounded by explicit step/backtrack/undo/depth limits
+(explicit bounded complexity), not a non-backtracking guarantee.
 
 ## `stdlib/io.lore`
 
@@ -1691,29 +1767,42 @@ truncate the path (the `spawn_ex` cwd field rejects embedded NUL with
 
 ## `stdlib/net.lore`
 
-Bounded numeric IPv4 and dual-stack AF_INET6 TCP/UDP socket surface over
-`os_net_*` runtime builtins. Native builds use freestanding Linux syscalls
+Bounded numeric IPv4 and dual-stack AF_INET6 TCP/UDP socket surface, AF_UNIX
+stream/dgram sockets, and bounded deterministic DNS resolution over explicit
+OS calls. Native builds use freestanding Linux syscalls
 (`src/runtime/librt_x64.S`, `src/runtime/librt_arm64.S`); the VM maps the same
 builtins onto host POSIX sockets with matching semantics. Importing or building
-a module never opens a socket: only explicit user calls do. IPv4 sockets use
-AF_INET; `socket_v6` creates AF_INET6 sockets with `IPV6_V6ONLY=0`
-(dual-stack), all nonblocking internally with `SOCK_CLOEXEC` and
-`SO_REUSEADDR`. All waits use bounded timeouts in milliseconds and all
+a module never opens a socket or reads configuration: only explicit user calls
+do. IPv4 sockets use AF_INET; `socket_v6` creates AF_INET6 sockets with
+`IPV6_V6ONLY=0` (dual-stack), all nonblocking internally with `SOCK_CLOEXEC`
+and `SO_REUSEADDR`. All waits use bounded timeouts in milliseconds and all
 payloads are bounded.
 
 - Constants: `KIND_TCP` (1), `KIND_UDP` (2), `IPV4_LOOPBACK` (`127.0.0.1`),
   `IPV4_ANY` (`0.0.0.0`), `ERR_INVALID` (-22), `ERR_TIMEOUT` (-110),
-  `ERR_UNSUPPORTED` (-97), `ERR_TOO_LARGE` (-7), `TIMEOUT_MAX` (65535),
-  `IO_MAX` (1048576 bytes), `BACKLOG_MAX` (128).
+  `ERR_UNSUPPORTED` (-97), `ERR_TOO_LARGE` (-7), `ERR_IO` (-5),
+  `ERR_NAME_TOO_LONG` (-36), `UNIX_PATH_MAX` (107), `TIMEOUT_MAX` (65535),
+  `IO_MAX` (1048576 bytes), `BACKLOG_MAX` (128). DNS constants include
+  `DNS_PORT`, `DNS_MAX_SERVERS` (4), `DNS_MAX_SEARCH` (8),
+  `DNS_MAX_MESSAGE` (4096), `DNS_MAX_NAME` (253), `DNS_MAX_LABEL` (63),
+  `DNS_MAX_POINTER_DEPTH` (16), `DNS_MAX_ANSWERS` (32), `DNS_MAX_RECORDS`
+  (128), `DNS_MAX_HOSTS_BYTES` (65536), `DNS_MAX_HOSTS_ENTRIES` (512),
+  `DNS_QTYPE_A`/`DNS_QTYPE_AAAA`, `DNS_CLASS_IN`, and explicit negative DNS
+  statuses `ERR_DNS_CONFIG` (-1001), `ERR_DNS_NXDOMAIN` (-1002),
+  `ERR_DNS_SERVFAIL` (-1003), `ERR_DNS_TRUNCATED` (-1004),
+  `ERR_DNS_PROTOCOL` (-1005), `ERR_DNS_NO_DATA` (-1006),
+  `ERR_DNS_REFUSED` (-1007), `ERR_DNS_RCODE` (-1008),
+  `ERR_DNS_LIMIT` (-1009).
 - Ownership/descriptors: `Socket { fd }`, `raw(s)`, `is_open(s)`,
   `close(s) -> i32`. Callers must invoke `close` exactly once for every
-  successful `socket`, `socket_v6`, and `accept` on every success/error path;
-  `Socket` has no implicit destructor. `bind`/`bind_v6`/`listen`/`connect`/
-  `connect_v6`/`send*`/`recv*` failures leave the caller's socket open for the
-  caller to close; `socket`/`socket_v6` close the raw descriptor internally if
-  option setup fails, so a negative return never leaks an fd. Traps abort the
-  process without running implicit cleanup: the OS reclaims open descriptors
-  on process exit, but there is no panic/unwind close hook.
+  successful `socket`, `socket_v6`, `socket_unix`, and `accept` on every
+  success/error path; `Socket` has no implicit destructor.
+  `bind`/`bind_v6`/`bind_unix`/`listen`/`connect`/`connect_v6`/`connect_unix`/
+  `send*`/`recv*` failures leave the caller's socket open for the caller to
+  close; creation helpers close the raw descriptor internally if option setup
+  fails, so a negative return never leaks an fd. Traps abort the process
+  without running implicit cleanup: the OS reclaims open descriptors on process
+  exit, but there is no panic/unwind close hook.
 - IPv4 addresses: `Ipv4 { status, addr }`; `parse_ipv4(s)` accepts strict
   dotted-decimal `a.b.c.d` octets 0..255 only and returns canonical host-order
   `u32`; IPv6 literals and DNS names (letters, `:`, `-`) still fail loudly with
@@ -1750,6 +1839,61 @@ payloads are bounded.
   addr, data }`. IPv4 peers on a dual-stack listener/socket are reported as
   IPv4-mapped `Ipv6Addr` values (for example `::ffff:127.0.0.1`); sending to a
   mapped address reaches the IPv4 peer.
+- AF_UNIX sockets: `socket_unix(kind)` creates an AF_UNIX descriptor
+  (`KIND_TCP` = `SOCK_STREAM`, `KIND_UDP` = `SOCK_DGRAM`) that is nonblocking
+  internally and close-on-exec. `bind_unix(s, path)` and
+  `connect_unix(s, path, timeout_ms)` operate on filesystem paths of
+  1..`UNIX_PATH_MAX` (107) bytes with no embedded NUL (empty/embedded NUL
+  gives `ERR_INVALID`, overlong gives `ERR_NAME_TOO_LONG`; abstract namespace
+  is unsupported). Paths are never auto-unlinked and parent directories are
+  never created: callers must remove a stale path before `bind_unix` (an
+  existing path returns `-EADDRINUSE`) and call `unix_unlink(path)` after
+  close; `unix_path_valid(path)` exposes the same bounds check. Shared
+  `listen`/`accept`/`send`/`send_all`/`recv`/`close` operate on AF_UNIX
+  stream descriptors and connected datagram descriptors; `connect_unix` uses
+  bounded monotonic connect polling. `local_port` and IPv4/IPv6 endpoint
+  fields do not apply to AF_UNIX.
+- DNS configuration: `DnsConfig` holds bounded encoded nameservers/search
+  domains/hosts plus `timeout_ms`, `attempts` (1..5), and `ndots` (0..15).
+  `dns_config_default()` starts empty (1000 ms per attempt, 2 attempts,
+  ndots 1); `dns_config_add_server`/`dns_config_add_server_v6` append at most
+  `DNS_MAX_SERVERS` numeric endpoints (port 1..65535, including non-53 local
+  test ports); `dns_config_add_search` appends validated lowercase domains;
+  `dns_config_set_limits` sets the timeout/attempts/ndots bounds;
+  `dns_config_set_hosts` validates and installs an optional hosts-file text
+  (strict numeric IPv4/IPv6 first token, one or more validated names per
+  line, `#` comments, alias records bounded by `DNS_MAX_HOSTS_ENTRIES`, no
+  partial update on error). `parse_resolv_conf(text)` strictly parses
+  comments, exactly one numeric `nameserver` token per line (port 53,
+  IPv4/IPv6 literals only), at most one `search`/`domain` directive, and
+  `options timeout:1..30` (seconds), `attempts:1..5`, `ndots:0..15`, failing
+  closed with `ERR_DNS_CONFIG` (or `ERR_TOO_LARGE` over 64 KiB) on unknown
+  directives/options or malformed values. `load_resolv_conf()` reads
+  `/etc/resolv.conf` through the bounded file API and returns an explicit
+  config error when missing/invalid.
+- DNS wire protocol: `dns_build_query(name, qtype, id)` builds a deterministic
+  header-RD=1, one-question IN query for A/AAAA with an explicit 16-bit ID;
+  `dns_parse_response(packet, id, name, qtype)` validates ID, QR/opcode,
+  counts (`DNS_MAX_ANSWERS`/`DNS_MAX_RECORDS`), exact end-of-message framing,
+  case-insensitive question name/type/class, compression pointers with
+  backward-only targets, `DNS_MAX_POINTER_DEPTH` hops, 255-byte wire-name
+  and message limits, 63-byte labels, and A/AAAA RDATA lengths. It returns
+  explicit `ERR_DNS_NXDOMAIN`, `ERR_DNS_SERVFAIL`, `ERR_DNS_TRUNCATED`,
+  `ERR_DNS_REFUSED`, `ERR_DNS_RCODE`, `ERR_DNS_NO_DATA`,
+  `ERR_DNS_PROTOCOL`, or `ERR_DNS_LIMIT`, and exposes `rcode`/`truncated`/
+  `answers` plus the first matching A/AAAA address.
+- Resolution: `resolve_ipv4(cfg, host)`/`resolve_ipv6(cfg, host)` short-
+  circuit strict matching numeric literals (mismatched numeric family yields
+  `ERR_UNSUPPORTED`), consult validated hosts entries first when enabled,
+  then apply deterministic search ordering: absolute trailing-dot names are
+  queried bare; relative names with dots < `ndots` try search domains first
+  then the bare name, otherwise bare then search domains (each bounded by
+  `DNS_MAX_SEARCH`). Queries iterate configured nameservers and attempts with
+  per-attempt monotonic timeouts, UDP first, and fall back to TCP framing on a
+  truncated UDP response; stale/foreign UDP source endpoints and malformed
+  replies fail closed. Deterministic transaction IDs derive from the lowercased
+  candidate name and qtype; no cache, EDNS, CNAME chasing, or implicit
+  nameserver fallback exists.
 - Error/timeout model: negative Linux errno statuses (`ERR_INVALID` for bad
   arguments/oversized or malformed ABI specs, `ERR_TOO_LARGE` for >`IO_MAX`,
   `ERR_UNSUPPORTED` for unsupported families/inputs, `ERR_TIMEOUT` when the
@@ -1760,13 +1904,25 @@ payloads are bounded.
   little-endian i32 fields: bind6 `[port][addr]` (20 bytes), connect6
   `[timeout][port][addr]` (24 bytes), sendto6 `[timeout][port][addr][data]`,
   and recvfrom6 `[timeout][max]` (8 bytes) returning
-  `[status][port][addr][data]` (24-byte header).
+  `[status][port][addr][data]` (24-byte header). AF_UNIX uses
+  `os_net_unix_socket(type)` -> handle, `os_net_unix_bind(fd,path)`,
+  `os_net_unix_connect(fd,path,timeout_ms)` with 1..107-byte paths.
+  DNS helpers are pure/network-wrapper APIs with strict resolv.conf/hosts
+  parsing, bounded UDP/TCP exchange, and explicit error statuses.
 
-Limitations: numeric literals only (no DNS resolution, IPv6 zone/scope IDs,
-Unix-domain sockets, TCP_NODELAY, half-close, fd passing, async/event loops,
-or TLS; HTTP/1.1 client/server framing in `std::http` remains numeric IPv4);
-stream framing is the caller's responsibility; `send_all` applies the timeout
-per `IO_MAX` chunk; no signals/SIGPIPE (sends use `MSG_NOSIGNAL`).
+- Effects / capability: `pub service Net {}` is exported by `std::net`.
+  Socket creation, bind/listen/accept/connect/local_port/send*/recv*/close
+  declare `needs { Net }`; callers import `std::net` and either propagate
+  `needs { net::Net }` or satisfy it with `provide { net::Net }` (for `main`
+  and explicit-capability entry points). Pure numeric parsing/formatting,
+  DNS wire/parser helpers, and `raw`/`is_open` remain effect-free. Missing
+  capability is compile-time `E0370`; no socket is opened at import/init time.
+
+Limitations: IPv6 zone/scope IDs, TCP_NODELAY, half-close, fd passing,
+async/event loops, and TLS remain unsupported; HTTP/1.1 client/server framing
+in `std::http` remains numeric IPv4; DNS covers A/AAAA over UDP with TCP
+truncation fallback and optional hosts mode, not DNSSEC/EDNS/DoT; stream
+framing is the caller's responsibility; `send_all` applies the timeout
 
 ## `stdlib/http.lore`
 
@@ -1776,7 +1932,13 @@ reads clocks; `fetch` performs exactly one numeric-IPv4 TCP connection and
 closes that socket exactly once on every success/error/timeout path. Every
 request uses an explicit monotonic deadline across connect/send/receive in
 `0..65535` ms. Server functions likewise open sockets only on explicit calls
-and close every owned listener/accepted socket on all paths.
+and close every owned listener/accepted socket on all paths. Network and
+shared-parser entry points declare `needs { net::Net }` (callers propagate or
+`provide { net::Net }` after importing `std::net`); pure URL/request/response
+builders, header/date/range/Basic-auth helpers, cookie/multipart parsers, and
+content decoding remain effect-free. `parse_request`/`parse_response` also
+carry `needs { net::Net }` because they share the bounded streaming connection
+parser with socket reads; they still perform no I/O.
 
 - Constants: `OK` (0), `ERR_INVALID` (-22), `ERR_UNSUPPORTED` (-97),
   `ERR_TOO_LARGE` (-7), `ERR_TIMEOUT` (-110), `ERR_PROTOCOL` (-71),
@@ -1926,17 +2088,88 @@ and close every owned listener/accepted socket on all paths.
   bounded to `0..TIMEOUT_MAX`, counts to `1..MAX_CONNECTIONS`/`MAX_REQUESTS`;
   invalid arguments close any owned open socket and return `ERR_INVALID`.
 
-Limitations: no HTTPS/TLS, DNS resolution, IPv6, authentication, client
-connection reuse/pipelining, HTTP/2, WebSockets, Range/conditional request
-helpers, streaming body API, or automatic cookie/redirect behavior on the
-original `fetch`/`get`/`head`/`post` APIs; response headers/body are buffered
-in memory up to the documented bounds and request/response bytes are byte
-strings, not validated text. Sending `Expect`/`Upgrade` or receiving 1xx
-interim responses fails closed. Cookies are plain-HTTP only (Secure rejected),
-proxies are explicit numeric-IPv4 HTTP only (no CONNECT/TLS), and multipart
-parsing is an offline bounded helper. The server is a sequential bounded loop
-with a concrete non-capturing handler callback; no async/concurrent connection
-handling or automatic `Date`/`Server` headers are provided.
+- Persistent client connections and bounded pipelining:
+  `client_options_set_keep_alive(opts, enabled, max_pipeline)` sets explicit
+  keep-alive reuse (`max_pipeline` in `1..MAX_PIPELINE`, default disabled with
+  width 1; `MAX_PIPELINE` is 8). Disabled keep-alive preserves the original
+  one-socket-per-hop `Connection: close` behavior. Enabled `client_fetch`
+  reuses one connection per canonical origin/connect target with
+  `Connection: keep-alive`, and closes/forgets it on response
+  `Connection: close`, HTTP/1.0 without keep-alive, close-delimited bodies,
+  errors, or unexpected trailing bytes. `client_connection_open(client)` and
+  `client_close(client)` expose/close the owned persistent connection
+  explicitly. `client_pipeline(client, requests, count) -> PipelineBatch {
+  status, responses }` sends 1..`min(MAX_PIPELINE, max_pipeline)` same-origin
+  requests over one persistent connection in request order and reads
+  responses in order on the smallest request timeout; enabled redirects,
+  cookies, or content decoding fail closed with `ERR_UNSUPPORTED`, connection
+  close before all responses fail with `ERR_PROTOCOL`, and parsed responses
+  preserve positions with unparsed entries carrying errors.
+- Ranges and conditional requests: `parse_range(value, total_size) ->
+  ByteRange { status, start, end }` (inclusive zero-based bounds) parses one
+  strict `bytes=` range (open-ended, suffix, clamped end; multiple ranges and
+  non-byte units fail with `ERR_UNSUPPORTED`; malformed `ERR_INVALID`;
+  unsatisfiable/out-of-range `ERR_RANGE`/`total_size` bound by
+  `MAX_BODY_BYTES`); `format_content_range`/`parse_content_range` and
+  `response_content_range(response) -> ContentRange` validate concrete
+  `Content-Range: bytes start-end/total` headers and 206 response bodies
+  (wildcards fail closed, 206 body length must match the range). `HttpDate`
+  parsing is public (`parse_http_date`, strict IMF-fixdate) and paired with
+  deterministic `format_http_date(epoch_secs)`; `response_is_partial`/
+  `response_is_not_modified` identify 206/304. Request helpers
+  `request_add_range(req, start, end)`,
+  `request_add_if_modified_since(req, epoch_secs)`,
+  `server_request_range(req, total_size)`,
+  `server_request_if_modified_since(req)`, and
+  `server_request_not_modified(req, last_modified_secs)` reject duplicate/
+  invalid headers and out-of-range dates.
+- Explicit Basic authorization: `basic_auth_header(username, password) ->
+  BuildResult { status, bytes }` and `parse_basic_auth(value) -> BasicAuth {
+  status, username, password }` implement RFC 7617 Basic base64 encoding/
+  decoding from caller-supplied credentials only (no environment/file/network
+  secret source). Empty usernames, colons in usernames, control bytes,
+  malformed base64, missing `:`, and credentials over `MAX_CREDENTIAL_BYTES`
+  (2048) fail closed; non-Basic schemes return `ERR_UNSUPPORTED`.
+  `request_add_basic_auth` rejects a duplicate Authorization header and
+  `request_authorization(req)` parses a server request header with
+  `ERR_NOT_FOUND` when absent.
+- Automatic Date/Server headers: `build_response_auto(resp, request_method,
+  keep_alive, epoch_secs, server_name) -> BuildResult` and
+  `server_response_set_default_headers(resp, epoch_secs, server_name)` add
+  deterministic `Date` and `Server` headers when absent (existing values are
+  preserved without duplication; empty server name uses
+  `DEFAULT_SERVER_NAME == "lore-http/1.0"`). The caller supplies epoch seconds
+  explicitly so no hidden clock read or nondeterminism is introduced.
+- Concurrent bounded server: `serve_concurrent(listener, timeout_ms,
+  max_connections, max_requests, max_workers, shutdown, handler) ->
+  ServeResult` owns/closes the listener and accepted sockets, dispatches each
+  accepted connection to at most `max_workers` (1..`MAX_WORKERS` = 8) spawned
+  worker tasks (`std::tasks`) with bounded `std::sync` result channel, and
+  aggregates answered requests. `shutdown` is an explicit `atomic[i32]`:
+  non-zero stops accepting, closes queued connections, and closes keep-alive
+  connections after their current request; cooperative `task_cancelled()`
+  stops accepting with `ERR_CANCELLED`. Only one concurrent server per process
+  is active at a time; a second call closes its listener and returns
+  `ERR_BUSY`. Handlers run concurrently and must synchronize shared state;
+  VM worker tasks run cooperatively through yields while native/AArch64 use
+  threads.
+
+Limitations: no HTTPS/TLS, DNS resolution, IPv6, HTTP/2, or WebSockets
+(WebSocket opening handshake/frame parsing remains documented future work;
+malformed/upgrade requests fail closed); no streaming body API or automatic
+cookie/redirect/keep-alive behavior on the original `fetch`/`get`/`head`/
+`post` APIs, and `fetch` still opens/closes one socket per hop. Response
+headers/body are buffered in memory up to the documented bounds and request/
+response bytes are byte strings, not validated text. Sending
+`Expect`/`Upgrade` or receiving 1xx interim responses fails closed. Cookies
+are plain-HTTP only (Secure rejected), proxies are explicit numeric-IPv4 HTTP
+only (no CONNECT/TLS), multipart parsing is an offline bounded helper, and
+`client_pipeline` requires redirects/cookies/decoding disabled. The sequential
+`serve`/`serve_connection` API remains a deterministic single-connection loop;
+`serve_concurrent` adds bounded worker concurrency with explicit shutdown but
+has no async event-loop/nonblocking I/O integration, and VM task scheduling is
+cooperative. `parse_request`/`parse_response` share the connection parser and
+therefore carry `needs { net::Net }` despite being offline.
 
 ## `stdlib/time.lore`
 
@@ -2190,7 +2423,7 @@ print_str(csv::format_row(&row, 3));
 
 Generated deterministically by `scripts/stdlib-api-inventory.py` from `stdlib/*.lore`; do not edit this block by hand.
 
-Scanned 26 stdlib modules and 1482 public functions: 487 width/arity-suffixed public APIs remain in source (37 deprecated compatibility wrappers and 450 active justified APIs).
+Scanned 26 stdlib modules and 1567 public functions: 492 width/arity-suffixed public APIs remain in source (37 deprecated compatibility wrappers and 455 active justified APIs).
 
 #### Deprecated compatibility wrappers
 
@@ -2251,15 +2484,15 @@ Scanned 26 stdlib modules and 1482 public functions: 487 width/arity-suffixed pu
 | `math` | `ieee-float-kernel` | `f64_abs`, `f64_clamp`, `f64_is_nan`, `f64_max`, `f64_min`, `f64_sign` | `f64` is the only floating-point type; these helpers define IEEE edge behavior (NaN ordering, signed zero, `f64::MIN`-style traps) for that exact representation. |
 | `math` | `integer-sqrt-kernel` | `isqrt_i32`, `isqrt_u64` | Width-specific loop arithmetic avoids generic ownership reuse of shifted operands; both `u64` and signed `i32` domains keep explicit input/return ranges and negative-input behavior. |
 | `math` | `overflow-safe-u64-kernel` | `mul_mod_u64`, `pow_mod_u64` | Overflow-safe modular arithmetic is defined on the full `u64` range with wrap-safe doubling; narrower or generic widths do not share the same overflow contract. |
-| `net` | `ip-address-parser` | `format_ipv4`, `format_ipv6`, `parse_ipv4`, `parse_ipv6` | IPv4 dotted-quad and IPv6 colon-hex parser/formatters; the `4`/`6` is the address-family width, not fixed arity, and DNS names are explicitly unsupported. |
-| `net` | `ipv6-socket-family` | `bind_v6`, `connect_v6`, `recv_from_v6`, `send_to_v6`, `socket_v6` | Explicit AF_INET6/dual-stack socket family variant; the `v6` suffix names the address family rather than an arity, and the existing IPv4 APIs remain unchanged. |
+| `net` | `ip-address-parser` | `format_ipv4`, `format_ipv6`, `parse_ipv4`, `parse_ipv6`, `resolve_ipv4`, `resolve_ipv6` | IPv4 dotted-quad and IPv6 colon-hex parser/formatters/resolvers; the `4`/`6` is the address-family width, not fixed arity, and DNS names are explicitly unsupported by the strict numeric parsers. |
+| `net` | `ipv6-socket-family` | `bind_v6`, `connect_v6`, `dns_config_add_server_v6`, `recv_from_v6`, `send_to_v6`, `socket_v6` | Explicit AF_INET6/dual-stack socket or nameserver family variant; the `v6` suffix names the address family rather than an arity, and the existing IPv4 APIs remain unchanged. |
 | `prelude` | `bootstrap-enum-shim` | `ok_i32`, `unwrap_or_i32`, `unwrap_or_result_i32` | Concrete `OptionI32`/`ResultI32` bootstrap compatibility shim; canonical generic `option_unwrap_or`/`result_unwrap_or`/`result_ok` operate on `Option[T]`/`Result[T,E]`, so migration changes the enum type and is documented in `docs/stdlib.md` (tracked under task #30). |
 | `proptest` | `typed-generator-domain` | `assert_in_range_i32`, `assert_same_u64`, `check_bounds_i32_slice`, `check_monotonic_i32_slice`, `check_range_i32`, `exhaust_ascii_str`, `exhaust_bool`, `exhaust_option_i32`, `exhaust_range_i32`, `exhaust_value_bool`, `exhaust_value_i32`, `exhaust_value_option_i32`, `exhaust_value_str`, `receipt_record_i64`, `sample_ascii_str`, `sample_bool`, `sample_bytes`, `sample_f64_unit`, `sample_i32`, `sample_i64`, `sample_range_i32`, `sample_range_i64`, `sample_range_u32`, `sample_range_u64`, `sample_u32`, `sample_u64`, `shrink_begin_i32`, `shrink_begin_i64`, `shrink_bool`, `shrink_candidate_i32`, `shrink_candidate_i64`, `shrink_current_i32`, `shrink_current_i64`, `shrink_i32`, `shrink_i32_at`, `shrink_i64`, `shrink_i64_at`, `shrink_option_i32`, `shrink_str`, `strategy_ascii_str`, `strategy_bool`, `strategy_bytes`, `strategy_generate_bool`, `strategy_generate_i32`, `strategy_generate_option_i32`, `strategy_generate_str`, `strategy_option_i32`, `strategy_range_i32` | Deterministic typed generator/strategy/shrinker/exhaustive domain helper keyed by concrete scalar/byte/string/option type; generic callback/property combinators remain blocked on function values, so typed domains stay explicit. |
 | `sync` | `concurrency-builtin-wrapper` | `atomic_i32`, `atomic_i32_cas`, `atomic_i32_fetch_add`, `atomic_i32_fetch_sub`, `atomic_i32_load`, `atomic_i32_store`, `atomic_i32_swap`, `atomic_i64`, `atomic_i64_cas`, `atomic_i64_fetch_add`, `atomic_i64_fetch_sub`, `atomic_i64_load`, `atomic_i64_store`, `atomic_i64_swap`, `chan_i32`, `chan_i64`, `close_i32`, `close_i64`, `destroy_chan_i32`, `destroy_chan_i64`, `mutex_i32_destroy`, `mutex_i32_get`, `mutex_i32_lock`, `mutex_i32_lock_timeout`, `mutex_i32_new`, `mutex_i32_new_init`, `mutex_i32_set`, `mutex_i32_trylock`, `mutex_i32_unlock`, `mutex_i64_destroy`, `mutex_i64_get`, `mutex_i64_lock`, `mutex_i64_lock_timeout`, `mutex_i64_new`, `mutex_i64_new_init`, `mutex_i64_set`, `mutex_i64_trylock`, `mutex_i64_unlock`, `recv_i32`, `recv_i64`, `recv_timeout_i32`, `recv_timeout_i64`, `rwlock_i32_destroy`, `rwlock_i32_get`, `rwlock_i32_new`, `rwlock_i32_new_init`, `rwlock_i32_read_lock`, `rwlock_i32_read_lock_timeout`, `rwlock_i32_read_trylock`, `rwlock_i32_read_unlock`, `rwlock_i32_set`, `rwlock_i32_write_lock`, `rwlock_i32_write_lock_timeout`, `rwlock_i32_write_trylock`, `rwlock_i32_write_unlock`, `rwlock_i64_destroy`, `rwlock_i64_get`, `rwlock_i64_new`, `rwlock_i64_new_init`, `rwlock_i64_read_lock`, `rwlock_i64_read_unlock`, `rwlock_i64_set`, `rwlock_i64_write_lock`, `rwlock_i64_write_unlock`, `send_i32`, `send_i64`, `send_timeout_i32`, `send_timeout_i64`, `try_recv_i32`, `try_recv_i64`, `try_send_i32`, `try_send_i64` | Thin monomorphic wrapper over generic compiler concurrency builtins (`chan[T]`, `mutex[T]`, `rwlock[T]`, `atomic[T]`) with stable result structs and named orderings; generic builtins are canonical and these wrappers stay compatible for existing callers. |
 | `tasks` | `task-join-wrapper` | `cancel_i32`, `join_bool`, `join_complete_i32`, `join_complete_timeout_i32`, `join_i32`, `join_i64`, `join_timeout_bool`, `join_timeout_i32`, `join_timeout_i64` | `join_value` writes a typed out-parameter, so joins are instantiated per concrete `Task[T]`; concrete result/Option wrappers stay explicit while `Task[T]`/scope builtins remain canonical. |
 | `testing` | `typed-assertion-diagnostic` | `assert_close_f64`, `assert_eq_bool`, `assert_eq_bytes`, `assert_eq_f64`, `assert_eq_i16`, `assert_eq_i32`, `assert_eq_i64`, `assert_eq_i8`, `assert_eq_isize`, `assert_eq_str`, `assert_eq_u16`, `assert_eq_u32`, `assert_eq_u64`, `assert_eq_u8`, `assert_eq_usize`, `assert_ge_i32`, `assert_gt_i32`, `assert_le_i32`, `assert_lt_i32`, `assert_ne_bool`, `assert_ne_bytes`, `assert_ne_i16`, `assert_ne_i32`, `assert_ne_i64`, `assert_ne_i8`, `assert_ne_isize`, `assert_ne_str`, `assert_ne_u16`, `assert_ne_u32`, `assert_ne_u64`, `assert_ne_u8`, `assert_ne_usize` | Deterministic per-type expected/actual/diff diagnostics (signed/unsigned/f64/bytes/string) require concrete value formatting and arithmetic; no generic `Display`/`Debug` formatting trait exists yet, so typed assertion helpers stay explicit. |
 | `text` | `substring-search` | `find_str` | Substring search over `str`; the `str` token names the needle type rather than a width/arity-suffixed variant of another API. |
-| `toml` | `typed-toml-value` | `dom_total_text_bytes`, `entry_bin_i64`, `entry_bool`, `entry_f64`, `entry_hex_i64`, `entry_i64`, `entry_multiline_str`, `entry_oct_i64`, `entry_str`, `format_bin_i64`, `format_hex_i64`, `format_oct_i64`, `get_bool`, `get_bool_at`, `get_f64`, `get_f64_at`, `get_i64`, `get_i64_at`, `get_path_bool`, `get_path_f64`, `get_path_i64`, `parse_f64`, `parse_i64` | Typed TOML parse/accessor/serializer helper; TOML scalar kinds are concrete (i64/f64/bool/string/integer radix) and the generic AST (`TomlTree`) is the canonical dynamic representation. |
+| `toml` | `typed-toml-value` | `dom_array_append_bool`, `dom_table_put_bool`, `dom_total_text_bytes`, `entry_bin_i64`, `entry_bool`, `entry_f64`, `entry_hex_i64`, `entry_i64`, `entry_multiline_str`, `entry_oct_i64`, `entry_str`, `format_bin_i64`, `format_hex_i64`, `format_oct_i64`, `get_bool`, `get_bool_at`, `get_f64`, `get_f64_at`, `get_i64`, `get_i64_at`, `get_path_bool`, `get_path_f64`, `get_path_i64`, `parse_f64`, `parse_i64` | Typed TOML parse/accessor/serializer helper; TOML scalar kinds are concrete (i64/f64/bool/string/integer radix) and the generic AST (`TomlTree`) is the canonical dynamic representation. |
 | `verify` | `runtime-verification-kernel` | `check_bounds_i32`, `check_bounds_i64`, `check_linear_i32`, `check_map_i32`, `check_monotonic_i32`, `check_monotonic_i64`, `check_range_i32`, `check_range_i64`, `check_refines_i32`, `check_refines_i64`, `check_sorted_i32`, `check_sorted_i64`, `check_unique_i32`, `check_unique_i64`, `check_vec_i32`, `check_vec_i64`, `check_vec_u32`, `in_range_i32`, `in_range_i64` | Concrete scalar/slice/container runtime verification helper; `VerifyResult` stores `i64` operands and slice-view checks take an explicit count because views expose no length query. |
 <!-- END stdlib-api-inventory -->
 
@@ -2363,7 +2596,7 @@ The harness (`tests/stdlib/test_stdlib.py`, Python stdlib `unittest`) checks:
    `proptest_more`/`verify` drivers are checked on both engines as well.
 6. Standalone idiom programs (`tests/stdlib/idioms_*.lore`) exercise arrays,
    strings, enums/match/guards, loops, recursion, and structs directly on the
-   VM. All are `lang run`-clean and `lang check`-clean, including struct
+   default native execution. All are `lang run`-clean and `lang check`-clean, including struct
    constructor calls such as `Point(3, 4)`.
 
 Manual verification commands:
@@ -2477,15 +2710,17 @@ the project does not have yet:
   except through tree helpers. TOML has both the fixed 128-node/32-level
   `TomlTree` and a bounded growable Box-backed `TomlDom` (1024 nodes/64 levels
   hard maxima, configurable `TomlDomLimits`, explicit `dom_free`, streaming
-  `TomlDomStreamParser` with 4096-byte pending statements and canonical
-  serialization) with no in-place DOM builders or callback/trait loader.
-  TOML schema validation adds recursive `**` paths and offset-aware datetime
-  range comparison; canonical serialization normalizes inline tables to
-  sections. The CSV reader preserves lenient comma/double-quote defaults while
-  configured readers add delimiter/quote/escape/doubling, newline-policy,
-  header, strict malformed-quoting codes with byte/line/column offsets, and
-  `Read`-trait buffer loading (incremental chunk-feed parsing and writer escape
-  policy remain planned).
+  `TomlDomStreamParser` with 4096-byte pending statements, canonical
+  serialization and in-place `dom_table_put_*`/`dom_array_append_*` builders)
+  with no callback/trait loader. TOML schema validation adds recursive `**`
+  paths, offset-aware datetime range comparison and normalized local
+  date-time/local-time ranges; canonical serialization normalizes inline
+  tables to sections. The CSV reader preserves lenient comma/double-quote
+  defaults while configured readers add delimiter/quote/escape/doubling,
+  newline-policy, header, strict malformed-quoting codes with byte/line/column
+  offsets, `Read`-trait buffer loading, and a resumable incremental
+  `CsvFeedReader`; the writer adds policy escape/doubled-quote/quote-all
+  control.
 - **Compression**: PackBits-style RLE, a bounded-window LZ77/LZSS token codec,
   RFC 1950/1951 zlib/DEFLATE with stored/fixed/entropy-optimal dynamic-Huffman
   decoding and encoding, adaptive stored/fixed/dynamic block choice,
@@ -2499,32 +2734,34 @@ the project does not have yet:
   bounded raw-content dictionaries, plus a compressed-block encoder
   (bounded-window LZ77 sequences, repeat-offset codes, predefined FSE tables,
   Raw/RLE/Huffman literals, 8192-byte block splitting and content checksums),
-  exist (`stdlib/compress.lore`). Formatted/trained zstd dictionary headers
-  and ids, streaming zstd decoders, treeless literal emission, and zstd
-  performance benchmarks remain unimplemented (nonzero dictionary ids fail
+  plus streaming `ZstdEncoder`/`ZstdDecoder` states, exist
+  (`stdlib/compress.lore`). Formatted/trained zstd dictionary headers
+  and ids, treeless literal emission, and zstd performance benchmarks remain
+  unimplemented (nonzero dictionary ids fail
   with `COMPRESS_ERR_DICTIONARY`, oversized raw dictionaries fail with
   `COMPRESS_ERR_UNSUPPORTED`, and checksum/framing errors use explicit
   `COMPRESS_ERR_*` codes).
 - **Unicode**: UTF-8 validation/error offsets/incremental streaming validator/
-  decoding/encoding, codepoint slicing, ASCII plus simple Latin-1/Greek/
-  Cyrillic case mapping and approximate UAX #29 grapheme clusters exist
-  (`stdlib/unicode.lore`); full Unicode case mapping (expansions, titlecase,
-  other scripts), the complete grapheme property table, normalization/
+  decoding/encoding, codepoint slicing, Unicode 16 simple BMP/supplementary
+  lower/upper case mapping and approximate UAX #29 grapheme clusters exist
+  (`stdlib/unicode.lore`); full Unicode case mapping (multi-code-point
+  expansions, titlecase), the complete grapheme property table, normalization/
   collation (which need Unicode decomposition tables unavailable in the
   pure-Lang stdlib) and locale-aware text ordering are not implemented.
 - **Regex**: bounded engine with capturing/non-capturing/named groups,
   nested alternation, greedy/lazy and `{m,n}` quantifiers, anchors, ASCII word
-  boundaries/shorthands, legacy ASCII `\p{...}` classes plus a documented
-  Unicode BMP property/script subset (`\p{L}`, `\p{Lu}`/`\p{Ll}`, scripts,
-  `White_Space`), `\u`/`\U` code-point escapes, `(?i)`/`(?i:...)` simple
-  Unicode case folding, numbered and named (`\k<name>`/`(?P=name)`)
-  backreferences, multi-group/named-capture spans, positive/negative lookahead
-  (bounded depth/shared step budget), structural compiled-program validation,
-  strict fail-loud step/backtrack/undo/depth limits, explicit compile/runtime
-  error codes and deterministic leftmost-first semantics exists
-  (`stdlib/regex.lore`); full UCD/supplementary property tables, folding
-  expansions, lookbehind, conditionals, and linear-time (non-backtracking)
-  matching are not implemented.
+  boundaries/shorthands, legacy ASCII `\p{...}` classes plus documented
+  Unicode 16 BMP+supplementary category/script tables, `\u`/`\U` code-point
+  escapes, `(?i)`/`(?i:...)` simple Unicode case folding plus multi-code-point
+  folding expansions on literals/backreferences, numbered and named
+  (`\k<name>`/`(?P=name)`) backreferences, multi-group/named-capture spans,
+  positive/negative lookahead and bounded 64-byte lookbehind (bounded
+  depth/shared step budget), structural compiled-program validation, strict
+  fail-loud step/backtrack/undo/depth limits, explicit compile/runtime error
+  codes and deterministic leftmost-first semantics exists
+  (`stdlib/regex.lore`); full UCD property/script coverage, expansions inside
+  class atoms, conditionals, and linear-time (non-backtracking) matching are
+  not implemented.
 - **Property testing and verification**: deterministic SplitMix64 sample
   generators (including full-width `i64`/`u64`, `u32` ranges, unit `f64`, and
   raw bytes), bounded strategy descriptors, bounded exhaustive enumerators,
@@ -2540,23 +2777,20 @@ the project does not have yet:
   than a solver or formal proof and slice checks take an explicit count.
 - **Planned stdlib areas** still unimplemented: arena-returned borrowed views,
   trie/ordered `BTreeMap`/`BTreeSet`/`Deque`/`StringBuilder` types,
-  TLS/HTTPS, DNS resolution, and async/event network
-  protocols beyond numeric IPv4/IPv6 TCP/UDP sockets (`stdlib/net.lore`), the
-  bounded numeric-IPv4 HTTP/1.1 client and sequential server
+  TLS/HTTPS, and async/event network protocols beyond numeric IPv4/IPv6 and
+  AF_UNIX TCP/UDP/datagram sockets plus bounded deterministic DNS resolution
+  (`stdlib/net.lore`), the bounded numeric-IPv4 HTTP/1.1 client and sequential server
   (`stdlib/http.lore`), fd
   passing/signals, implicit-drop descriptor guards, unbounded whole-file I/O
   beyond the 64 KiB `file_read` cap, named-timezone database/DST conversion and offset/leap-second
   parsing (fixed numeric offsets, UTC parsing/formatting and calendar helpers
   exist in `stdlib/time.lore`; epoch wall-clock access exists in `stdlib/os.lore`),
   truly unbounded JSON or TOML ASTs (JSON and TOML have bounded growable
-  DOMs), JSON/TOML DOM callbacks/reflection mapping and in-place TOML DOM
-  builders, TOML streaming writers/callback loaders, local-date/datetime
-  chronological range normalization (offset date-times are compared), formatted
-  zstd dictionary headers/IDs/entropy tables, streaming zstd decoding,
-  treeless-literal encoder emission, and zstd performance benchmarks,
-  full UCD/supplementary Unicode regex property tables/case-folding
-  expansions/lookbehind/linear-time guarantee (lookaround is bounded
-  backtracking with explicit step/depth limits), incremental chunk-feed CSV
-  reader state/writer escape policy, timing-hardened digest computation/generic
-  `Hasher` traits, and function-value-based combinators (`map`/
-  `filter`/`fold`).
+  DOMs), JSON/TOML DOM callbacks/reflection mapping, TOML streaming
+  writers/callback loaders, formatted zstd dictionary headers/IDs/entropy
+  tables, treeless-literal encoder emission, and zstd performance benchmarks,
+  full UCD regex property/script coverage, folding expansions inside class
+  atoms, conditionals and linear-time regex guarantee (lookaround is bounded
+  backtracking with explicit step/depth limits), multi-byte CSV delimiters,
+  timing-hardened digest computation/generic `Hasher` traits, and
+  function-value-based combinators (`map`/`filter`/`fold`).

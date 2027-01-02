@@ -1,0 +1,19 @@
+// Bootstrap subset bitwise/shift corpus fixture.
+fn fold(a: u32, b: u32) -> u32 {
+  return ((a << 1u32) ^ (b >> 1u32)) | (a & b);
+}
+
+fn main() -> i32 {
+  u32 x = 5u32;
+  u32 y = 6u32;
+  u32 r = fold(x, y);
+  i32 inv = ~0;
+  if r == (13u32 | 4u32) && inv == -1 {
+    print_str("bit-ok");
+    print_nl();
+    return 0;
+  }
+  print_str("bit-bad");
+  print_nl();
+  return 1;
+}

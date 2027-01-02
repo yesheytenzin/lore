@@ -2515,22 +2515,31 @@ lang_rt_str_eq:
     movq %rsi, %r10
 .Lstr_eq_q32:
     cmpq $32, %r10
-    jb .Lstr_eq_q
-    movq (%rdi,%r8), %rax
-    cmpq (%rdx,%r8), %rax
-    jne .Lstr_eq_false
-    movq 8(%rdi,%r8), %rax
-    cmpq 8(%rdx,%r8), %rax
-    jne .Lstr_eq_false
-    movq 16(%rdi,%r8), %rax
-    cmpq 16(%rdx,%r8), %rax
-    jne .Lstr_eq_false
-    movq 24(%rdi,%r8), %rax
-    cmpq 24(%rdx,%r8), %rax
+    jb .Lstr_eq_q16
+    movdqu (%rdi,%r8), %xmm0
+    movdqu (%rdx,%r8), %xmm1
+    movdqu 16(%rdi,%r8), %xmm2
+    movdqu 16(%rdx,%r8), %xmm3
+    pcmpeqb %xmm1, %xmm0
+    pcmpeqb %xmm3, %xmm2
+    pand %xmm2, %xmm0
+    pmovmskb %xmm0, %eax
+    cmpl $0xffff, %eax
     jne .Lstr_eq_false
     addq $32, %r8
     subq $32, %r10
     jmp .Lstr_eq_q32
+.Lstr_eq_q16:
+    cmpq $16, %r10
+    jb .Lstr_eq_q
+    movdqu (%rdi,%r8), %xmm0
+    movdqu (%rdx,%r8), %xmm1
+    pcmpeqb %xmm1, %xmm0
+    pmovmskb %xmm0, %eax
+    cmpl $0xffff, %eax
+    jne .Lstr_eq_false
+    addq $16, %r8
+    subq $16, %r10
 .Lstr_eq_q:
     cmpq $8, %r10
     jb .Lstr_eq_loop
@@ -2571,22 +2580,31 @@ lang_rt_str_cmp:
     movq %r8, %r11
 .Lstr_cmp_q32:
     cmpq $32, %r11
-    jb .Lstr_cmp_q
-    movq (%rdi,%r9), %rax
-    cmpq (%rdx,%r9), %rax
-    jne .Lstr_cmp_loop
-    movq 8(%rdi,%r9), %rax
-    cmpq 8(%rdx,%r9), %rax
-    jne .Lstr_cmp_loop
-    movq 16(%rdi,%r9), %rax
-    cmpq 16(%rdx,%r9), %rax
-    jne .Lstr_cmp_loop
-    movq 24(%rdi,%r9), %rax
-    cmpq 24(%rdx,%r9), %rax
+    jb .Lstr_cmp_q16
+    movdqu (%rdi,%r9), %xmm0
+    movdqu (%rdx,%r9), %xmm1
+    movdqu 16(%rdi,%r9), %xmm2
+    movdqu 16(%rdx,%r9), %xmm3
+    pcmpeqb %xmm1, %xmm0
+    pcmpeqb %xmm3, %xmm2
+    pand %xmm2, %xmm0
+    pmovmskb %xmm0, %eax
+    cmpl $0xffff, %eax
     jne .Lstr_cmp_loop
     addq $32, %r9
     subq $32, %r11
     jmp .Lstr_cmp_q32
+.Lstr_cmp_q16:
+    cmpq $16, %r11
+    jb .Lstr_cmp_q
+    movdqu (%rdi,%r9), %xmm0
+    movdqu (%rdx,%r9), %xmm1
+    pcmpeqb %xmm1, %xmm0
+    pmovmskb %xmm0, %eax
+    cmpl $0xffff, %eax
+    jne .Lstr_cmp_loop
+    addq $16, %r9
+    subq $16, %r11
 .Lstr_cmp_q:
     cmpq $8, %r11
     jb .Lstr_cmp_loop
@@ -2709,11 +2727,14 @@ lang_rt_str_concat:
 .equ SYS_NET_GETSOCKOPT, 55
 .equ SYS_NET_POLL, 7
 .equ SYS_NET_ACCEPT4, 288
+.equ NET_AF_UNIX, 1
 .equ NET_AF_INET, 2
 .equ NET_AF_INET6, 10
 .equ NET_IPPROTO_IPV6, 41
 .equ NET_IPV6_V6ONLY, 26
 .equ NET_EAFNOSUPPORT, 97
+.equ NET_ENAMETOOLONG, 36
+.equ NET_UNIX_PATH_MAX, 107
 .equ NET_SOCK_STREAM, 1
 .equ NET_SOCK_DGRAM, 2
 .equ NET_SOCK_FLAGS, 526336
@@ -2748,7 +2769,7 @@ lang_rt_str_concat:
 .equ O_CLOEXEC, 524288
 .equ FILE_MODE_0644, 420
 .equ FILE_MODE_0755, 493
-.equ PROT_BUF_BYTES, 262144
+.equ PROT_BUF_BYTES, 4194304
 .equ FD_READ_MAX, 16777216
 .equ DIR_LIST_MAX, 262148
 
@@ -5996,6 +6017,196 @@ lang_rt_os_net_recvfrom6:
     popq %rbx
     ret
 .size lang_rt_os_net_recvfrom6, .-lang_rt_os_net_recvfrom6
+
+/* int64_t lang_rt_os_net_unix_socket(int32_t kind) */
+.globl lang_rt_os_net_unix_socket
+.type lang_rt_os_net_unix_socket, @function
+lang_rt_os_net_unix_socket:
+    pushq %rbx
+    pushq %r12
+    movl %edi, %r12d
+    cmpl $1, %r12d
+    je .Lnus_tcp
+    cmpl $2, %r12d
+    jne .Lnus_bad
+    movl $NET_SOCK_DGRAM, %ebx
+    jmp .Lnus_mk
+.Lnus_tcp:
+    movl $NET_SOCK_STREAM, %ebx
+.Lnus_mk:
+    orl $NET_SOCK_FLAGS, %ebx
+    movl $NET_AF_UNIX, %edi
+    movl %ebx, %esi
+    xorl %edx, %edx
+    movl $SYS_NET_SOCKET, %eax
+    syscall
+    jmp .Lnus_ret
+.Lnus_bad:
+    movq $-NET_EINVAL, %rax
+.Lnus_ret:
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_unix_socket, .-lang_rt_os_net_unix_socket
+
+/* int64_t lang_rt_os_net_unix_bind(int32_t fd, const LangRtStrDesc *path) */
+.globl lang_rt_os_net_unix_bind
+.type lang_rt_os_net_unix_bind, @function
+lang_rt_os_net_unix_bind:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    subq $112, %rsp
+    movl %edi, %ebx
+    testq %rsi, %rsi
+    jz .Lnub_bad
+    movq 0(%rsi), %r12
+    movq 8(%rsi), %r13
+    testq %r13, %r13
+    jz .Lnub_bad
+    cmpq $NET_UNIX_PATH_MAX, %r13
+    ja .Lnub_long
+    xorq %rcx, %rcx
+.Lnub_scan:
+    cmpq %r13, %rcx
+    jae .Lnub_scan_ok
+    cmpb $0, (%r12,%rcx)
+    je .Lnub_bad
+    incq %rcx
+    jmp .Lnub_scan
+.Lnub_scan_ok:
+    leaq 0(%rsp), %rdi
+    xorl %eax, %eax
+    movq $112, %rcx
+    cld
+    rep stosb
+    movw $NET_AF_UNIX, 0(%rsp)
+    leaq 2(%rsp), %rdi
+    movq %r12, %rsi
+    movq %r13, %rcx
+    cld
+    rep movsb
+    movl %ebx, %edi
+    leaq 0(%rsp), %rsi
+    leaq 3(%r13), %rdx
+    movl $SYS_NET_BIND, %eax
+    syscall
+    jmp .Lnub_ret
+.Lnub_long:
+    movq $-NET_ENAMETOOLONG, %rax
+    jmp .Lnub_ret
+.Lnub_bad:
+    movq $-NET_EINVAL, %rax
+.Lnub_ret:
+    addq $112, %rsp
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_unix_bind, .-lang_rt_os_net_unix_bind
+
+/* int64_t lang_rt_os_net_unix_connect(int32_t fd, const LangRtStrDesc *spec) */
+.globl lang_rt_os_net_unix_connect
+.type lang_rt_os_net_unix_connect, @function
+lang_rt_os_net_unix_connect:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $128, %rsp
+    movslq %edi, %rbx
+    testq %rsi, %rsi
+    jz .Lnuc_bad
+    movq 0(%rsi), %rax
+    movq 8(%rsi), %rcx
+    cmpq $4, %rcx
+    jb .Lnuc_bad
+    movl 0(%rax), %edi
+    cmpl $0, %edi
+    jl .Lnuc_bad
+    cmpl $NET_TIMEOUT_MAX, %edi
+    jg .Lnuc_bad
+    leaq 4(%rax), %r12
+    subq $4, %rcx
+    movq %rcx, %r13
+    testq %r13, %r13
+    jz .Lnuc_bad
+    cmpq $NET_UNIX_PATH_MAX, %r13
+    ja .Lnuc_long
+    xorq %r8, %r8
+.Lnuc_scan:
+    cmpq %r13, %r8
+    jae .Lnuc_scan_ok
+    cmpb $0, (%r12,%r8)
+    je .Lnuc_bad
+    incq %r8
+    jmp .Lnuc_scan
+.Lnuc_scan_ok:
+    call .Lnet_deadline
+    testq %rax, %rax
+    js .Lnuc_ret
+    movq %rax, %r14
+    leaq 0(%rsp), %rdi
+    xorl %eax, %eax
+    movq $128, %rcx
+    cld
+    rep stosb
+    movw $NET_AF_UNIX, 0(%rsp)
+    leaq 2(%rsp), %rdi
+    movq %r12, %rsi
+    movq %r13, %rcx
+    cld
+    rep movsb
+    movl %ebx, %edi
+    leaq 0(%rsp), %rsi
+    leaq 3(%r13), %rdx
+    movl $SYS_NET_CONNECT, %eax
+    syscall
+    testq %rax, %rax
+    jz .Lnuc_ok
+    cmpq $-NET_EINPROGRESS, %rax
+    jne .Lnuc_ret
+.Lnuc_wait:
+    movl %ebx, %edi
+    movl $NET_POLLOUT, %esi
+    movq %r14, %rdx
+    call .Lnet_wait_fd
+    testq %rax, %rax
+    js .Lnuc_ret
+    movl $0, 112(%rsp)
+    movl $4, 116(%rsp)
+    movl %ebx, %edi
+    movl $NET_SOL_SOCKET, %esi
+    movl $NET_SO_ERROR, %edx
+    leaq 112(%rsp), %r10
+    leaq 116(%rsp), %r8
+    movl $SYS_NET_GETSOCKOPT, %eax
+    syscall
+    testq %rax, %rax
+    js .Lnuc_ret
+    movslq 112(%rsp), %rax
+    testq %rax, %rax
+    jz .Lnuc_ok
+    negq %rax
+    jmp .Lnuc_ret
+.Lnuc_ok:
+    xorl %eax, %eax
+    jmp .Lnuc_ret
+.Lnuc_long:
+    movq $-NET_ENAMETOOLONG, %rax
+    jmp .Lnuc_ret
+.Lnuc_bad:
+    movq $-NET_EINVAL, %rax
+.Lnuc_ret:
+    addq $128, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_unix_connect, .-lang_rt_os_net_unix_connect
 
 /* int64_t lang_rt_os_wait(int32_t pid) */
 .globl lang_rt_os_wait

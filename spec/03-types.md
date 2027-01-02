@@ -51,29 +51,38 @@ typing rules are added with each feature and linked from `features.toml`.
 - Function values: `fn(T...) -> R` denotes a non-capturing 64-bit function
   pointer. First-slice implementation accepts a top-level `fn` name
   (non-generic, or generic when a concrete target function type resolves all
-  type arguments and trait bounds) as a value and supports passing, returning
-  (including function-typed returns), storing in locals, parameters,
-  constants, globals, struct/tuple fields, fixed arrays, and enum payloads
-  (including generic `Option`/`Result`), and indirect calls through any
-  expression callee of function type (bindings, struct/tuple fields, array
-  indexing/literals, and call results such as `make_fn()(x)`). Function types
-  allow at most 8 parameters; parameter and return types are `bool`, integer,
-  float, `str`, `void` (missing or explicit return), or owning aggregate
-  values: named structs/enums/tuples, fixed arrays, and generic type
-  parameters (aggregates are passed as opaque pointer-sized values, with
+  type arguments and trait bounds), a non-capturing closure literal
+  `|params| [-> Type] body`, or a concrete static method path `Type::method`
+  (whose function-value signature includes the receiver as its first
+  parameter) as a value and supports passing, returning (including
+  function-typed returns), storing in locals, parameters, constants, globals,
+  struct/tuple fields, fixed arrays, and enum payloads (including generic
+  `Option`/`Result`), and indirect calls through any expression callee of
+  function type (bindings, struct/tuple fields, array indexing/literals, and
+  call results such as `make_fn()(x)`). Nested function types are allowed in
+  function-type parameters and returns. Function types allow at most 8
+  parameters; parameter and return types are `bool`, integer, float, `str`,
+  `void` (missing or explicit return), nested function types, or owning
+  aggregate values: named structs/enums/tuples, fixed arrays, and generic
+  type parameters (aggregates are passed as opaque pointer-sized values, with
   moves/drops checked by the ownership pass). Views, trait objects, raw
-  pointers, `Box`/linear values, and nested function types remain rejected
-  with `E0200`. Function handles are `Copy`, non-null, have no equality/
-  ordering operators (`E0200`), and are not `Send`/`Share` or `@derive(Eq)`
-  eligible. Closures/captures and variadic forms are rejected (`E0001`);
-  using an `extern` function as a value, a function-pointer type in an
-  `extern` signature, a `mut`/`move`-parameter function as a value, a
-  bound/path method as a value, or a generic function without a concrete
+  pointers, and `Box`/linear values remain rejected with `E0200`. Function
+  handles are `Copy`, non-null, have no equality/ordering operators (`E0200`),
+  and are not `Send`/`Share` or `@derive(Eq)` eligible. Closure literals may
+  not capture local variables, parameters, `self`, or enclosing generic
+  parameters (capture is rejected with `E0200`) and require explicit
+  parameter types; an expression-bodied closure without an explicit return
+  type infers it from the body. Trait method paths (`Trait::method`) and
+  bound receiver methods (`obj.method`) require receiver binding and are
+  rejected (`E0200`). Using an `extern` function as a value, a function-pointer
+  type in an `extern` signature, a `mut`/`move`-parameter function as a value,
+  a `mut`/`move` closure parameter, or a generic function without a concrete
   matching target function type is rejected (`E0200`; indirect-call
-  arity/type-argument errors are `E0201`). Indirect calls use the same value
-  ABI as direct calls on all supported backends (scalar/`str` on direct
-  RISC-V 64; aggregate payloads/enum-returning callbacks remain fail-closed
-  there because RISC-V aggregate/enum lowering is unsupported).
+  arity/type-argument errors are `E0201`). Variadic function types and
+  variadic parameter declarations are rejected (`E0001`). Indirect calls use
+  the same value ABI as direct calls on all supported backends (scalar/`str`
+  on direct RISC-V 64; aggregate payloads/enum-returning callbacks remain
+  fail-closed there because RISC-V aggregate/enum lowering is unsupported).
 - No implicit numeric conversions, no truthiness, no `null`, no implicit
   `void*`/pointer coercions.
 
@@ -114,9 +123,11 @@ operation calls in the enclosing body/test directly to provider functions;
 bare `provide { Service }` only marks the label available. Unknown services
 or providers are `E0100`; missing/unbound/conflicting providers and provider
 signature errors are `E0373`; missing call-site effects are `E0370`. Error
-sets/`Result`: `fails { E }` annotation planned; `?` propagation and explicit
-conversion are implemented for supported error shapes/generic conversions
-(`§04.9`).
+sets/`Result`: `fails { E1, E2 }` error-set annotations on functions with a
+Result return type check that every listed error type names an enum
+convertible to the return error type and that every `?` source error is
+listed; `?` propagation and explicit conversion are implemented for supported
+error shapes/generic conversions (`§04.9`).
 
 ## §03.5 Refinement types and contracts
 

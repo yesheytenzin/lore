@@ -50,7 +50,12 @@ JSON_CASES = (
     ("fmt", ["fmt", "--json", "tests/tools/formatted.lore"], 0),
     ("lint", ["lint", "--json",
               "tests/conformance/lint_unused_value.lore"], 1),
+    ("lint-self-assignment", ["lint", "--json",
+                              "tests/tools/lint_self_assignment.lore"], 1),
     ("fix", ["fix", "--json", "--check", "tests/tools/lint_unused.lore"], 1),
+    ("fix-self-assignment", ["fix", "--json", "--check", "--rule",
+                             "self-assignment",
+                             "tests/tools/lint_self_assignment.lore"], 1),
     ("pkg-tree", ["pkg", "tree", "tests/pkg/fixtures/basic/root", "--json"],
      0),
     ("doc-file", ["doc", "tests/tools/doc/documented.lore", "--json"], 0),
@@ -171,11 +176,92 @@ def test_json_goldens() -> None:
                   f"{name}: JSON must end with newline")
 
 
+def test_exit_codes_and_side_effects() -> None:
+    """Exit-code, JSON error-path, and side-effect contracts for lint/fix/doc."""
+    with tempfile.TemporaryDirectory(prefix="lang-cli-side-effect-") as td:
+        tmp = Path(td)
+        src = tmp / "self.lore"
+        original = (
+            "fn main() -> i32 {\n"
+            "    i32 x = 4;\n"
+            "    x = x;\n"
+            "    return x;\n"
+            "}\n"
+        )
+        src.write_text(original, encoding="utf-8")
+        env = {"LANG_STORE": str(tmp / "store")}
+        # --check reports change (exit 1), emits JSON, and never writes.
+        chk = run(["fix", "--json", "--check", "--rule", "self-assignment",
+                   str(src)], env_extra=env)
+        check(chk.returncode == 1 and chk.stderr == b"",
+              f"fix --check rc/stderr: {chk.returncode} {chk.stderr!r}")
+        data = json.loads(chk.stdout)
+        check(data["schema_version"] == 1 and data["changed"] is True and
+              data["rule"] == "self-assignment" and
+              data["files"][0]["path"] == str(src),
+              f"fix --check JSON: {data!r}")
+        check(src.read_text(encoding="utf-8") == original,
+              "fix --check modified the source file")
+        # Apply once: exit 0, changed true, exact rewritten bytes.
+        wr = run(["fix", "--json", "--rule", "self-assignment", "--write",
+                  str(src)], env_extra=env)
+        check(wr.returncode == 0 and wr.stderr == b"",
+              f"fix --write rc/stderr: {wr.returncode} {wr.stderr!r}")
+        wdata = json.loads(wr.stdout)
+        check(wdata["ok"] is True and wdata["changed"] is True,
+              f"fix --write JSON: {wdata!r}")
+        expected = original.replace("    x = x;\n", "")
+        check(src.read_text(encoding="utf-8") == expected,
+              f"fix --write content: {src.read_text()!r}")
+        # Second apply is a no-op with changed false and identical bytes.
+        wr2 = run(["fix", "--json", "--rule", "self-assignment", "--write",
+                   str(src)], env_extra=env)
+        check(wr2.returncode == 0 and json.loads(wr2.stdout)["changed"] is False,
+              f"fix second write: {wr2.stdout!r} rc={wr2.returncode}")
+        check(src.read_text(encoding="utf-8") == expected,
+              "second fix --write changed bytes")
+        # Usage errors exit 2 with empty stdout and diagnostic on stderr.
+        bad = run(["lint", "--no-such" + "-flag", str(src)])
+        check(bad.returncode == 2 and bad.stdout == b"" and
+              b"unknown option" in bad.stderr,
+              f"lint bad flag: rc={bad.returncode} out={bad.stdout!r} "
+              f"err={bad.stderr!r}")
+        bad_fix = run(["fix", "--rule", "no-such-rule", str(src)])
+        check(bad_fix.returncode == 2 and bad_fix.stdout == b"" and
+              b"unknown fix rule" in bad_fix.stderr,
+              f"fix bad rule: rc={bad_fix.returncode} err={bad_fix.stderr!r}")
+        # doc --check anchor failure: E0354, exit 1, no file mutations.
+        docs = tmp / "docs"
+        docs.mkdir()
+        for name in ("spec", "src", "scripts", "benchmarks", "tests",
+                     "stdlib", "Makefile"):
+            (tmp / name).symlink_to(ROOT / name)
+        readme = docs / "README.md"
+        old = docs / "old.md"
+        readme_text = ("# Index\n\n[Old](old.md) [Bad](#missing-heading)\n")
+        old_text = ("# Old\n\n## Section\n\n[Bad](README.md#missing-anchor)\n"
+                    "[Good](#section)\n")
+        readme.write_text(readme_text, encoding="utf-8")
+        old.write_text(old_text, encoding="utf-8")
+        dchk = run(["doc", "--check", str(tmp), "--json"])
+        check(dchk.returncode == 1 and dchk.stderr == b"",
+              f"doc anchor check rc={dchk.returncode} err={dchk.stderr!r}")
+        ddata = json.loads(dchk.stdout)
+        codes = [d["code"] for d in ddata["diagnostics"]]
+        check(ddata["ok"] is False and "E0354" in codes and
+              codes.count("E0354") == 2,
+              f"doc anchor diagnostics: {ddata!r}")
+        check(readme.read_text(encoding="utf-8") == readme_text and
+              old.read_text(encoding="utf-8") == old_text,
+              "doc --check mutated docs")
+
+
 def main() -> int:
     if not LANG.exists():
         fail(f"missing {LANG}; run make -s all first")
     test_help_snapshots()
     test_json_goldens()
+    test_exit_codes_and_side_effects()
     print("test_cli_snapshots: help snapshots and JSON schema goldens OK")
     return 0
 

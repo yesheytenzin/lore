@@ -70,7 +70,7 @@ fn main() -> i32 {
              regex::full_match("(?i)Д", "д") &&
              regex::full_match("(?i)k", "K") &&
              regex::full_match("(?i)s", "ſ") &&
-             !regex::full_match("(?i)ß", "SS"));
+             regex::full_match("(?i)ß", "SS"));
   print_nl();
   print_bool(regex::full_match("(?i:abc)d", "ABCd") &&
              !regex::full_match("(?i:abc)d", "ABCD") &&

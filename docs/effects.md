@@ -61,3 +61,17 @@ fn fixed() -> i64 provide { Clock = FixedClock } {
 - Effect checks cover direct functions, trait/impl method calls, generic bound
   method calls, and monomorphized instances; purity analysis for arbitrary
   contracts is still separate.
+
+## Stdlib capability services
+
+`std::net` exports `pub service Net {}`. Socket operations (`socket`,
+`socket_v6`, `bind`, `bind_v6`, `listen`, `accept`, `connect`, `connect_v6`,
+`local_port`, `send`, `send_all`, `recv`, `send_to`, `send_to_v6`,
+`recv_from`, `recv_from_v6`, `close`) declare `needs { Net }`. `std::http`
+network entry points and its shared offline/socket parsers declare
+`needs { net::Net }`; callers either propagate the needs clause or provide the
+capability explicitly (`fn main() -> i32 provide { net::Net } { ... }`) after
+importing `std::net`. Pure numeric address parsing/formatting, URL/request/
+response builders, Range/date/Basic-auth helpers, cookie/multipart parsers,
+and content decoding remain effect-free. No ambient capability is implicit:
+omitting `provide`/`needs` fails at compile time with `E0370`.

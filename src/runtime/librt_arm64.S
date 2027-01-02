@@ -2544,11 +2544,14 @@ ENDF lang_rt_str_concat
 .equ SYS_NET_SETSOCKOPT, 208
 .equ SYS_NET_GETSOCKOPT, 209
 .equ SYS_NET_POLL, 73
+.equ NET_AF_UNIX, 1
 .equ NET_AF_INET, 2
 .equ NET_AF_INET6, 10
 .equ NET_IPPROTO_IPV6, 41
 .equ NET_IPV6_V6ONLY, 26
 .equ NET_EAFNOSUPPORT, 97
+.equ NET_ENAMETOOLONG, 36
+.equ NET_UNIX_PATH_MAX, 107
 .equ NET_SOCK_STREAM, 1
 .equ NET_SOCK_DGRAM, 2
 .equ NET_SOL_SOCKET, 1
@@ -2581,7 +2584,7 @@ ENDF lang_rt_str_concat
 .equ OS_AT_REMOVEDIR, 512
 .equ OS_FILE_MODE_0644, 420
 .equ OS_FILE_MODE_0755, 493
-.equ OS_PROT_BUF_BYTES, 262144
+.equ OS_PROT_BUF_BYTES, 4194304
 .equ OS_FD_READ_MAX, 16777216
 .equ OS_DIR_LIST_MAX, 262148
 
@@ -5601,6 +5604,200 @@ DEFUN lang_rt_os_net_recvfrom6
     ldp x29, x30, [sp], #16
     ret
 ENDF lang_rt_os_net_recvfrom6
+
+DEFUN lang_rt_os_net_unix_socket
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    mov w19, w0
+    cmp w19, #1
+    b.eq .Lnus_tcp
+    cmp w19, #2
+    b.ne .Lnus_bad
+    mov w20, #NET_SOCK_DGRAM
+    b .Lnus_mk
+.Lnus_tcp:
+    mov w20, #NET_SOCK_STREAM
+.Lnus_mk:
+    mov w9, #0x800
+    movk w9, #0x8, lsl #16
+    orr w20, w20, w9
+    mov x0, #NET_AF_UNIX
+    mov w1, w20
+    mov x2, #0
+    mov x8, #SYS_NET_SOCKET
+    svc #0
+    b .Lnus_ret
+.Lnus_bad:
+    mov x0, #-NET_EINVAL
+.Lnus_ret:
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_os_net_unix_socket
+
+DEFUN lang_rt_os_net_unix_bind
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    sub sp, sp, #128
+    mov w19, w0
+    cbz x1, .Lnub_bad
+    ldr x20, [x1]
+    ldr x21, [x1, #8]
+    cbz x21, .Lnub_bad
+    cmp x21, #NET_UNIX_PATH_MAX
+    b.hi .Lnub_long
+    mov x9, #0
+.Lnub_scan:
+    cmp x9, x21
+    b.hs .Lnub_scan_ok
+    ldrb w10, [x20, x9]
+    cbz w10, .Lnub_bad
+    add x9, x9, #1
+    b .Lnub_scan
+.Lnub_scan_ok:
+    mov x9, sp
+    mov x10, #8
+.Lnub_zero:
+    stp xzr, xzr, [x9], #16
+    subs x10, x10, #1
+    b.ne .Lnub_zero
+    mov w9, #NET_AF_UNIX
+    strh w9, [sp]
+    mov x9, #0
+.Lnub_copy:
+    cmp x9, x21
+    b.hs .Lnub_copied
+    ldrb w10, [x20, x9]
+    add x11, sp, #2
+    strb w10, [x11, x9]
+    add x9, x9, #1
+    b .Lnub_copy
+.Lnub_copied:
+    sxtw x0, w19
+    mov x1, sp
+    add x2, x21, #3
+    mov x8, #SYS_NET_BIND
+    svc #0
+    b .Lnub_ret
+.Lnub_long:
+    mov x0, #-NET_ENAMETOOLONG
+    b .Lnub_ret
+.Lnub_bad:
+    mov x0, #-NET_EINVAL
+.Lnub_ret:
+    add sp, sp, #128
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_os_net_unix_bind
+
+DEFUN lang_rt_os_net_unix_connect
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    stp x19, x20, [sp, #-16]!
+    stp x21, x22, [sp, #-16]!
+    stp x23, x24, [sp, #-16]!
+    sub sp, sp, #128
+    sxtw x19, w0
+    cbz x1, .Lnuc_bad
+    ldr x9, [x1]
+    ldr x10, [x1, #8]
+    cmp x10, #4
+    b.lo .Lnuc_bad
+    ldr w11, [x9]
+    cmp w11, #0
+    b.lt .Lnuc_bad
+    mov w12, #0xffff
+    cmp w11, w12
+    b.gt .Lnuc_bad
+    add x20, x9, #4
+    sub x21, x10, #4
+    cbz x21, .Lnuc_bad
+    cmp x21, #NET_UNIX_PATH_MAX
+    b.hi .Lnuc_long
+    mov x12, #0
+.Lnuc_scan:
+    cmp x12, x21
+    b.hs .Lnuc_scan_ok
+    ldrb w13, [x20, x12]
+    cbz w13, .Lnuc_bad
+    add x12, x12, #1
+    b .Lnuc_scan
+.Lnuc_scan_ok:
+    mov w0, w11
+    bl .Lnet_deadline
+    tbnz x0, #63, .Lnuc_ret
+    mov x22, x0
+    mov x9, sp
+    mov x10, #8
+.Lnuc_zero:
+    stp xzr, xzr, [x9], #16
+    subs x10, x10, #1
+    b.ne .Lnuc_zero
+    mov w9, #NET_AF_UNIX
+    strh w9, [sp]
+    mov x9, #0
+.Lnuc_copy:
+    cmp x9, x21
+    b.hs .Lnuc_copied
+    ldrb w10, [x20, x9]
+    add x11, sp, #2
+    strb w10, [x11, x9]
+    add x9, x9, #1
+    b .Lnuc_copy
+.Lnuc_copied:
+    mov x0, x19
+    mov x1, sp
+    add x2, x21, #3
+    mov x8, #SYS_NET_CONNECT
+    svc #0
+    cbz x0, .Lnuc_ok
+    cmn x0, #NET_EINPROGRESS
+    b.ne .Lnuc_ret
+.Lnuc_wait:
+    mov x0, x19
+    mov w1, #NET_POLLOUT
+    mov x2, x22
+    bl .Lnet_wait_fd
+    tbnz x0, #63, .Lnuc_ret
+    str wzr, [sp, #112]
+    mov w9, #4
+    str w9, [sp, #116]
+    mov x0, x19
+    mov x1, #NET_SOL_SOCKET
+    mov x2, #NET_SO_ERROR
+    add x3, sp, #112
+    add x4, sp, #116
+    mov x8, #SYS_NET_GETSOCKOPT
+    svc #0
+    tbnz x0, #63, .Lnuc_ret
+    ldr w9, [sp, #112]
+    cbz w9, .Lnuc_ok
+    neg w9, w9
+    sxtw x0, w9
+    b .Lnuc_ret
+.Lnuc_ok:
+    mov x0, #0
+    b .Lnuc_ret
+.Lnuc_long:
+    mov x0, #-NET_ENAMETOOLONG
+    b .Lnuc_ret
+.Lnuc_bad:
+    mov x0, #-NET_EINVAL
+.Lnuc_ret:
+    add sp, sp, #128
+    ldp x23, x24, [sp], #16
+    ldp x21, x22, [sp], #16
+    ldp x19, x20, [sp], #16
+    ldp x29, x30, [sp], #16
+    ret
+ENDF lang_rt_os_net_unix_connect
 
 DEFUN lang_rt_os_wait
     stp x29, x30, [sp, #-16]!

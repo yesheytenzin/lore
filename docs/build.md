@@ -70,7 +70,17 @@ FFI ABI target and benchmark competitor.
   with `--pgo=generate`, `--pgo-train`, `--keep-temps`, or `--verbose` bypass
   caching to preserve their side effects/diagnostics; import graphs are still
   one whole-program artifact per root input (no per-import object reuse), and
-  `--backend=lean-x64` executable output is not cached by this cache;
+  `--backend=lean-x64` executable output is not cached by this cache (the wrapper has its own content-addressed result cache; see docs/lean-verification.md);
+- Shared source query graph: when persistent caching is enabled, `build`,
+  `--emit` and in-language `test` (and `check`/LSP/lint/fix) read source files
+  through the persisted `source-v1` query graph in the store selected by
+  `LANG_STORE` (default `.lang/store` for CLI commands, package store for
+  `check`, LSP cache dir for LSP). Canonical-path nodes keyed by stat
+  fingerprint/content SHA-256 serve unchanged sources without disk rereads,
+  recover from corrupt/evicted payloads, and obey the store budget; `--no-cache`
+  disables the graph along with other cache reads/writes (`docs/query-engine.md`,
+  `docs/store.md`).
+
 - Deterministic precompiled stdlib interface/header cache:
   `lang stdlib-cache build|verify|list [--stdlib DIR] [--out PATH|--cache PATH]
   [--json]` (and `make stdlib-cache`, writing
@@ -103,7 +113,7 @@ FFI ABI target and benchmark competitor.
   DFS order, runtime C/assembly headers and builtin injection are outside the
   artifact, and the artifact must be generated explicitly (`make
   stdlib-cache` or CLI) rather than by `make all`;
-- `--backend=direct|arm64|fast|llvm|riscv64|lean-x64` (default `direct`;
+- `--backend=direct|arm64|fast|llvm|riscv64|lean-x64|auto` (default `direct`;
   `fast` uses the copy-and-patch development backend; `arm64` emits AArch64
   asm/object/ELF; `riscv64` emits the bounded direct RV64I subset as
   asm/object/ELF; `lean-x64` runs the bounded verified Lean x86-64 backend,
@@ -147,21 +157,29 @@ FFI ABI target and benchmark competitor.
   `scripts/lean-x64-backend.py` and `proofs/lean/RealBackendX64.lean` without
   `cc`/`as`/`ld`/LLVM; it requires the pinned Lean 4.10.0 toolchain and Python
   only when that backend is explicitly selected, so normal builds never need
-  Lean. Supported source/IR coverage is the bounded scalar/string/call/global/
-  stdio/contract subset (`bool`, `i32`, `i64`, `u32`, `u64`, `str`, direct
-  calls <=6 params, loops, globals, `str_len`, print/eprint/assert/contract,
-  trap outcomes); unsupported features (aggregates/arrays, f64, casts,
-  function values, pointers/views/boxes, extern calls, dynamic linking) fail
-  loudly with no fallback (script exit `3`, CLI exit `1` and no output).
+  Lean. Supported source/IR coverage is the bounded scalar/string/f64/
+  aggregate/memory subset (`bool`, `i32`, `i64`, `u32`, `u64`, `f64`, `str`,
+  arrays, structs, enums, Box/pointers/views/laddr, integer/narrow casts,
+  loops, globals, direct calls <=32 params, `str_len`/`str_get`, print/eprint/
+  assert/contract, trap outcomes); unsupported features (extern calls,
+  function values, `str_concat`, f64<->int casts, aggregate+print
+  combinations, narrow memory casts, dynamic linking) fail loudly with no
+  silent fallback (script exit `3`, CLI exit `1` and no output; explicit
+  `--fallback` only under `--backend=auto`).
   `--emit=ir`/`ir-json` remain backend-independent; `--emit=asm|obj|elf|pie|
   shared|c-header`, `--runtime=shared`, `--target`, `--ir-profile`,
   `--profile-out`, and extra link inputs are rejected with exit `2`. The
   standalone wrapper accepts a `.lore` source or `--ir-json FILE` and emits
   the same deterministic ELF64 (`python3 scripts/lean-x64-backend.py ...`);
   it verifies the pinned Lean version (`--lean`/`LANG_LEAN`), caches Lean
-  dependency `.olean`s under `build/lean-x64-cache`, runs Lean with
-  `PATH=/nonexistent`, and validates the ELF header/machine before atomic
-  install;
+  dependency `.olean`s and emitted ELF results under `build/lean-x64-cache`
+  (with parallel dependency compilation, content-addressed result hits,
+  corruption recovery, `--cache-report` receipts and `--no-cache` bypass), runs
+  Lean with `PATH=/nonexistent`, and validates the ELF header/machine before
+  atomic install. `--backend=auto` selects the verified Lean path for
+  supported programs and fails closed on unsupported IR; native fallback is
+  never silent and occurs only with an explicit
+  `--fallback=native|direct|fast` (for `--backend=auto`; `none` is default).
 - `--min-size` runs the deterministic IR min-size pass before direct,
   arm64, fast, and LLVM native builds, and before `--emit=ir` / direct and
   arm64 `--emit` modes.  For direct x86-64 executable output (`lang build
@@ -183,7 +201,7 @@ FFI ABI target and benchmark competitor.
   `src/runtime/librt_x64.S` or `src/runtime/librt_arm64.S` plus a fixed-name
   adapter object converting the inline descriptor-pointer string convention
   to the shared by-value `LangStr` ABI (`__lang_rt_str_concat`,
-  `__lang_rt_str_eq`, `__lang_rt_str_cmp`); all 220 `lang_rt_*` symbols are
+  `__lang_rt_str_eq`, `__lang_rt_str_cmp`); all 223 `lang_rt_*` symbols are
   exposed, including concurrency, allocation, trap, print, string equality/
   ordering and checked-arithmetic entry points. On ARM64 the adapter also
   keeps `__lang_rt_init` for BSS string descriptors. The runtime and adapter are
@@ -338,18 +356,22 @@ deprecation cycle, and migration corpora are documented in
 `docs/stability.md` and `docs/migration.md` and tested by
 `tests/compat/test_compat.py`.
 
-`lang run` uses the bytecode VM interpreter for conformance/development.
+`lang run` compiles and executes with the native direct backend by default
+(`LANG_ENGINE=native` is the documented safe default; the legacy tree-walking
+VM is opt-in via `--vm`/`--engine=vm`/`LANG_ENGINE=vm` and requires a compiler
+built with `make WITH_VM=1`, otherwise VM requests fail closed with exit 2).
 `lang build` produces freestanding native x86-64 ELF executables with raw
 Linux syscalls (no libc/CRT).
 
 `lang test [--json] [--engine=vm|native] [--list] [--changed|--all]
 [--cache-dir DIR] [--filter SUBSTR] <file.lore>...` runs in-language
-`test "..."` declarations on the VM (default) or the direct native engine
-(`--native`/`--engine=native`; `--vm`/`--engine=vm` select VM). Test/import
-reachability is computed from the loader's resolved module graph: each test
-receipt hashes its declaration slice plus the non-test source of its
-declaring module and transitively imported modules, keyed by engine so VM and
-native receipts stay separate. Receipts live under `--cache-dir` (or
+`test "..."` declarations with the native direct engine by default
+(`--native`/`--engine=native` are explicit aliases; `--vm`/`--engine=vm` select
+the opt-in legacy VM and fail closed when the compiler was built without
+`WITH_VM=1`). Test/import reachability is computed from the loader's resolved
+module graph: each test receipt hashes its declaration slice plus the non-test
+source of its declaring module and transitively imported modules, keyed by
+engine so native and legacy-VM receipts stay separate. Receipts live under `--cache-dir` (or
 `$LANG_TEST_CACHE`, default `.lang-cache/test`). `--list` prints selected
 tests (`--json` adds digest/changed fields) without executing;
 `--changed` executes only missing or invalidated tests and reports cached
@@ -843,35 +865,41 @@ ELF linker (`lang link --target=riscv64...` and `docs/link-pipeline.md`) for
 static ET_EXEC/PIE/shared/dynamic/relocatable output, including TLS Variant I
 LE/IE/GD/LD (`R_RISCV_TPREL_*`, `TLS_GOT_HI20`, `TLS_GD_HI20`, `.tdata`/
 `.tbss` merge, `PT_TLS`, dynamic `DTPMOD64`/`DTPREL64`/`TPREL64`;
-`R_RISCV_TLSDESC_*` fail closed). The direct backend has no source-level TLS
-global surface and emits no TLS sections. Direct-backend
-`--emit=pie|shared`, `--runtime=shared`, and mismatched targets are rejected
-with explicit exit-2 diagnostics. `--backend=llvm --target=riscv64...`
-supports object/assembly/IR emission (RV64I) and fails closed for
-executable/shared output (no RISC-V shared runtime). Objects and
-executables carry deterministic non-alloc `.debug_line`/`.debug_info`/
-`.debug_abbrev`/`.debug_str` and RISC-V CFI `.eh_frame` sections (objects also
-carry `.rela.debug_line`/`.rela.debug_info`/`.rela.eh_frame` with
+`R_RISCV_TLSDESC_*` and `--lazy` fail closed). The direct backend has no
+source-level TLS global surface and emits no TLS sections. Direct-backend
+`--emit=pie|shared` and mismatched targets are rejected with explicit exit-2
+diagnostics, while `--runtime=shared` links `librt_riscv64.S` and an adapter
+object through the built-in RISC-V linker. `--backend=llvm
+--target=riscv64...` supports object/assembly/IR emission (RV64I) and fails
+closed for executable/shared output. Objects and executables carry
+deterministic non-alloc `.debug_line`/`.debug_info`/`.debug_abbrev`/
+`.debug_str` and RISC-V CFI `.eh_frame` sections (objects also carry
+`.rela.debug_line`/`.rela.debug_info`/`.rela.eh_frame` with
 `R_RISCV_64`/`R_RISCV_32`; executables also carry `.eh_frame_hdr`), with no
 `.debug_loc`, allocated unwind metadata, or strip-debug flag. See
 `docs/riscv64-direct.md` for the complete supported subset, frame/value/ABI
 model, ELF layout, relocations, DWARF/unwind model, and limitations.
 
-Current scope is intentionally bounded and fail-closed: scalars (`bool`,
-`i32`, `u32`, `i64`, `u64`), checked arithmetic/bitwise/shift/comparison
-operations, casts, control flow, calls with at most eight arguments,
-globals, string literals plus length/byte/equality/ordering helpers,
-print/assert/contract/exit builtins, and raw Linux `write`/`exit_group`
-syscalls. `f64`, arrays, structs, enums/match, boxes, pointers/views, string
-concatenation, extern calls, and >8 arguments are rejected with `E0000`
-diagnostics before any bytes are emitted. RV64I multiply/divide are emitted
-as software helpers (no M/A/F/D/C extension instructions). `tests/backend/
-test_riscv64_direct.py` validates ELF objects/executables with `readelf`/
-`llvm-objdump` where available and executes the emitted binaries on an
-independent Python RV64I ELF loader/emulator (stdout/exit parity with the
-VM; no `qemu-riscv64` required). The Lean `RiscvElf` emitter is separate and
-does not refine this C backend.
-
+Current scope is fail-closed for unsupported constructs and covers scalars
+(`bool`, `i32`, `u32`, `i64`, `u64`, `f64`), checked
+arithmetic/bitwise/shift/comparison operations, casts, control flow, calls
+with arbitrary argument counts (first eight in registers, remainder on the
+stack), globals, string literals plus length/byte/equality/ordering/
+concatenation helpers, print/assert/contract/exit builtins, raw Linux
+`write`/`exit_group`/`mmap` syscalls, arrays, structs, enums/match, Box
+cells, raw pointers, borrowed views, and extern `"C"` calls with
+scalar/`bool`/`str`/`f64` signatures. Other OS builtins and extern aggregate
+ABI shapes are rejected with `E0000` diagnostics before any bytes are emitted.
+RV64I multiply/divide are emitted as software helpers and `f64` uses scalar
+double-precision FP instructions (no RV64M/A/C instructions in the direct
+backend). `tests/backend/test_riscv64_direct.py` validates ELF
+objects/executables with `readelf`/`llvm-objdump` where available and executes
+the emitted binaries on an independent Python RV64I+RV64D ELF loader/emulator
+(stdout/exit parity with the VM); `tests/build/test_riscv64_link.py`,
+`tests/runtime/test_librt_riscv64.py`, and `tests/runtime/test_shared_runtime.py`
+cover linked aggregate/f64 programs, the RISC-V shared runtime, and
+inline/shared parity. The Lean `RiscvElf` emitter is separate and does not
+refine this C backend.
 ## LLVM backend and release pipeline
 
 `src/codegen/emit_llvm.{h,c}` lowers the same verified IR to deterministic
@@ -938,7 +966,7 @@ fixed-name object.
   `--runtime=shared`, and automatically select it when a module references
   shared `__lang_*`/`lang_rt_*` concurrency or Box helpers.
 - `src/runtime/librt_arm64.S` is the AArch64 Linux implementation of the
-  same ABI v6 surface (all 220 symbols, no undefined symbols): freestanding
+  same ABI v6 surface (all 223 symbols, no undefined symbols): freestanding
   GNU-as-compatible AArch64 assembly using raw Linux syscalls, `tpidr_el0`
   thread-local TCBs, LL/SC spinlocks/atomics, the AArch64 raw `clone`
   argument order, and AAPCS64 calling convention. It mirrors the x86-64
@@ -1239,7 +1267,7 @@ and ICF, shared/dynamic output ignores GC/ICF, the linker uses the size
   build work directory so temp object names do not leak into symbol tables.
 - `src/runtime/librt` ABI v6 is linked into every LLVM backend executable
   and tested standalone by `tests/runtime/`. `librt_x64.S` targets x86-64
-  Linux and `librt_arm64.S` implements the same 220-symbol surface for
+  Linux and `librt_arm64.S` implements the same 223-symbol surface for
   AArch64 Linux. The direct, ARM64 and fast backends keep self-contained
   inline syscall helpers as the default so standalone ELF output needs no
   external runtime object; `lang build --runtime=shared` (or
@@ -1247,7 +1275,7 @@ and ICF, shared/dynamic output ignores GC/ICF, the linker uses the size
   modules that reference shared concurrency/Box `__lang_*`/`lang_rt_*`
   entry points select it automatically. In shared
   mode print/alloc/assert/bounds/trap/checked-arithmetic/`str_len` calls are
-  rewritten to the shared `lang_rt_*` ABI directly, and all 220 ABI v6
+  rewritten to the shared `lang_rt_*` ABI directly, and all 223 ABI v6
   symbols (including concurrency/tasks/threads, trap, string and
   checked-arithmetic entry points) are resolved in the final executable. The
   fixed-name adapter object provides ABI-specific descriptor-to-`LangStr`

@@ -7,8 +7,9 @@ layout invariants (W^X, page congruence, non-overlapping PT_LOADs, entry in
 an executable segment), and executes the emitted machine code instruction by
 instruction, servicing only Linux `write` and `exit_group` syscalls.
 
-It intentionally implements only the deterministic instruction/syscall subset
-emitted by `bootstrap/src/backend_x64.lore`; any unseen opcode, non-writable
+It implements the deterministic instruction/syscall subset emitted by
+`bootstrap/src/backend_x64.lore` (including bitwise/shift opcodes and sparse
+demand-zero pages for large bss heaps); any unseen opcode, non-writable
 memory write, read from unmapped memory, or invalid syscall raises loudly.
 
 A run may supply a deterministic virtual argument vector and a virtual
@@ -146,10 +147,25 @@ class Emulator:
         self.next_fd = 3
         self.regions: list[dict] = []
         for p in info["phdrs"]:
-            body = bytearray(p["memsz"])
-            body[:p["filesz"]] = data[p["offset"]:p["offset"] + p["filesz"]]
+            filesz = p["filesz"]
+            memsz = p["memsz"]
+            prefix = data[p["offset"]:p["offset"] + filesz]
+            if memsz <= 8 * 1024 * 1024:
+                body = bytearray(memsz)
+                body[:filesz] = prefix
+                pages = None
+            else:
+                body = None
+                pages: dict[int, bytearray] = {}
+                for page_off in range(0, filesz, 4096):
+                    chunk = prefix[page_off:page_off + 4096]
+                    if any(chunk):
+                        page = bytearray(4096)
+                        page[:len(chunk)] = chunk
+                        pages[page_off // 4096] = page
             self.regions.append(dict(
-                start=p["vaddr"], end=p["vaddr"] + p["memsz"], mem=body,
+                start=p["vaddr"], end=p["vaddr"] + memsz, mem=body,
+                pages=pages,
                 writable=bool(p["flags"] & 2), executable=bool(p["flags"] & 1),
             ))
         stack_size = 0x200000
@@ -197,24 +213,60 @@ class Emulator:
                 return r
         raise ElfRunError(f"unmapped memory access at {addr:#x} size {size}")
 
+    @staticmethod
+    def _read_region(r: dict, off: int, size: int) -> bytes:
+        if r["mem"] is not None:
+            return bytes(r["mem"][off:off + size])
+        out = bytearray(size)
+        done = 0
+        pos = off
+        while done < size:
+            page_no = pos >> 12
+            in_page = pos & 4095
+            take = min(size - done, 4096 - in_page)
+            page = r["pages"].get(page_no)
+            if page is not None:
+                out[done:done + take] = page[in_page:in_page + take]
+            done += take
+            pos += take
+        return bytes(out)
+
+    @staticmethod
+    def _write_region(r: dict, off: int, data: bytes) -> None:
+        if r["mem"] is not None:
+            r["mem"][off:off + len(data)] = data
+            return
+        done = 0
+        pos = off
+        size = len(data)
+        while done < size:
+            page_no = pos >> 12
+            in_page = pos & 4095
+            take = min(size - done, 4096 - in_page)
+            page = r["pages"].get(page_no)
+            if page is None:
+                page = bytearray(4096)
+                r["pages"][page_no] = page
+            page[in_page:in_page + take] = data[done:done + take]
+            done += take
+            pos += take
+
     def read_mem(self, addr: int, size: int) -> bytes:
         r = self._region(addr, size)
-        off = addr - r["start"]
-        return bytes(r["mem"][off:off + size])
+        return self._read_region(r, addr - r["start"], size)
 
     def write_mem(self, addr: int, data: bytes) -> None:
         r = self._region(addr, len(data))
         if not r["writable"]:
             raise ElfRunError(f"write to non-writable memory at {addr:#x}")
-        off = addr - r["start"]
-        r["mem"][off:off + len(data)] = data
+        self._write_region(r, addr - r["start"], data)
 
     def fetch8(self) -> int:
         rip = self.regs["rip"]
         r = self._region(rip, 1)
         if not r["executable"]:
             raise ElfRunError(f"instruction fetch from non-executable memory at {rip:#x}")
-        value = r["mem"][rip - r["start"]]
+        value = self._read_region(r, rip - r["start"], 1)[0]
         self.regs["rip"] = rip + 1
         return value
 
@@ -225,7 +277,7 @@ class Emulator:
             raise ElfRunError(f"instruction fetch from non-executable memory at {rip:#x}")
         off = rip - r["start"]
         self.regs["rip"] = rip + n
-        return bytes(r["mem"][off:off + n])
+        return self._read_region(r, off, n)
 
     def fetch_u8(self) -> int:
         return self.fetch(1)[0]
@@ -485,7 +537,7 @@ class Emulator:
             if self.cond(op & 0xF):
                 self.regs["rip"] = (self.regs["rip"] + rel) & 0xFFFFFFFFFFFFFFFF
             return
-        if op in (0x89, 0x8B, 0x01, 0x29, 0x31, 0x39, 0x3B, 0x85, 0x8D):
+        if op in (0x89, 0x8B, 0x01, 0x29, 0x31, 0x39, 0x3B, 0x85, 0x8D, 0x21, 0x09):
             kind, reg, rm = self.decode_modrm(rex_r, rex_x, rex_b)
             addr = rm if kind == "mem" else None
             if op == 0x89:
@@ -514,6 +566,18 @@ class Emulator:
                 a = self.read_rm(kind, rm, addr, size)
                 b = self.get_reg(reg, size)
                 res = a ^ b
+                self._set_logic_flags(res, size * 8)
+                self.write_rm(kind, rm, addr, res, size)
+            elif op == 0x21:
+                a = self.read_rm(kind, rm, addr, size)
+                b = self.get_reg(reg, size)
+                res = a & b
+                self._set_logic_flags(res, size * 8)
+                self.write_rm(kind, rm, addr, res, size)
+            elif op == 0x09:
+                a = self.read_rm(kind, rm, addr, size)
+                b = self.get_reg(reg, size)
+                res = a | b
                 self._set_logic_flags(res, size * 8)
                 self.write_rm(kind, rm, addr, res, size)
             elif op == 0x39:
@@ -620,6 +684,26 @@ class Emulator:
                 raise ElfRunError("only 64-bit cqo supported")
             self.set_reg(2, 0xFFFFFFFFFFFFFFFF if (self.get_reg(0) >> 63) else 0, 8)
             return
+        if op == 0xD3:
+            kind, reg, rm = self.decode_modrm(rex_r, rex_x, rex_b)
+            addr = rm if kind == "mem" else None
+            a = self.read_rm(kind, rm, addr, size)
+            count = self.regs["rcx"] & (63 if size == 8 else 31)
+            mask = (1 << (size * 8)) - 1
+            if reg == 4:
+                res = (a << count) & mask
+                self._set_logic_flags(res, size * 8)
+            elif reg == 5:
+                res = (a & mask) >> count
+                self._set_logic_flags(res, size * 8)
+            elif reg == 7:
+                sa = _sx(a, size * 8)
+                res = (sa >> count) & mask
+                self._set_logic_flags(res, size * 8)
+            else:
+                raise ElfRunError(f"unsupported D3 shift extension {reg}")
+            self.write_rm(kind, rm, addr, res, size)
+            return
         if op == 0xF7:
             modrm = self.fetch_u8()
             mod = (modrm >> 6) & 3
@@ -630,7 +714,11 @@ class Emulator:
                 operand = self.get_reg(rm_reg, size)
             else:
                 raise ElfRunError("memory operand for F7 unsupported")
-            if regf == 3:
+            if regf == 2:
+                res = (~operand) & ((1 << (size * 8)) - 1)
+                self._set_logic_flags(res, size * 8)
+                self.set_reg(rm_reg, res, size)
+            elif regf == 3:
                 res = -operand
                 self._set_sub_flags(0, operand, size * 8)
                 self.set_reg(rm_reg, res, size)

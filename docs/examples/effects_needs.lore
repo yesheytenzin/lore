@@ -2,7 +2,7 @@
 /// ```lang-doc-test run
 /// service Clock {}
 /// fn helper() needs { Clock } { return; }
-/// fn main() -> i32 {
+/// fn main() -> i32 needs { Clock } {
 ///   helper();
 ///   return 0;
 /// }

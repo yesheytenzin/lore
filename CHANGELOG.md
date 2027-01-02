@@ -1,5 +1,26 @@
 ## Unreleased
 
+- Data-format/regex/compression stdlib slice (task #86): `stdlib/regex.lore` extends Unicode property tables to supplementary-plane practical scripts/categories (`Deseret`, `Osage`, `Adlam`, `Warang_Citi`, `Old_Italic`, `Gothic`, `Old_Hungarian`, `Old_Turkic`, `Linear_B`, `Cypriot`, `Cherokee`, `Armenian`/`Georgian`/`Ethiopic`/`Runic`/`Tamil`/`Telugu`/`Kannada`/`Malayalam`/`Bengali`/`Gurmukhi`/`Gujarati`/`Oriya`/`Sinhala`/`Myanmar`/`Khmer`/`Lao`/`Tibetan`, supplementary `L`/`N`/`Nd`/`P`/`S`/`M`, `Cf`/`Format`, supplementary `Han`), adds multi-code-point `(?i)` folding expansions on literals/backreferences (`ß`/`ẞ`->`ss`, ligatures, Armenian/Greek expansions) and bounded 64-byte positive/negative lookbehind with variable-width/nested bodies, captures and explicit step/resource errors; `stdlib/unicode.lore` `to_lower`/`to_upper` now cover Unicode 16 simple mappings across BMP/supplementary scripts; `stdlib/compress.lore` adds streaming zstd encoder/decoder states (`ZstdEncoder` rolling 64 KiB history/8192-byte blocks, `ZstdDecoder` incremental frame/block/checksum/concatenation handling) with dictionary support and fail-closed error codes; `stdlib/csv.lore` adds resumable incremental chunk-feed `CsvFeedReader` and writer policy (`csv_writer_configured_policy` escape/doubled-quote/quote-all) with `CSV_ERR_STATE`; `stdlib/toml.lore` adds in-place `TomlDom` builders and normalized local date-time/local time range schema rules with merge conflict detection. Added VM/native drivers and Python interop tests for all new cases, updated docs/spec/inventory (`794` audited APIs)/regression baseline/task.
+- Self-hosting bootstrap milestone (tasks #119/#120/#121): the Lore-written
+  stage0 frontend and x86-64 ELF backend now compile the full
+  `bootstrap/src/stage0.lore` and `bootstrap/src/backend_x64.lore` self-sources
+  through the Lore pipeline into deterministic static Linux x86-64 ELF stage1
+  compiler binaries; native `stage1_stage0` execution matches host stage0
+  artifacts across all modes/sources, `stage1_backend` reproduces both stage1
+  ELFs byte-for-byte (stage2 == stage1 fixpoint), and `stage1_stage0` is
+  independently emulator-validated on a tiny virtual source. The bootstrap
+  subset adds ignored `pub` markers, bitwise/shift operators (`<< >> & ^ | ~`),
+  blob-backed backend instruction/fixup tables with chunked text/ELF
+  assembly, adaptive deterministic heap sizing, and raised runtime file-read
+  caps (4 MiB). Dual stdlib compilation covers the bootstrap-visible
+  `bootstrap/stdlib/encoding.lore` + probe bundle across host/stage0/stage1
+  with emulated/native ELF execution while every full `stdlib/*.lore` file
+  outside the subset fails closed with deterministic registered diagnostics
+  and stage1 parity. The independent Python emulator adds bitwise/shift opcode
+  support and sparse large-bss regions; lock pins `--no-cache` builds and
+  updated source/subset hashes; docs/spec/task/plan records the exact scope
+  and remaining gaps.
+
 - CSV configurable reader slice (task #86): `stdlib/csv.lore` adds `CsvConfig`/`csv_config_new`/`csv_reader_configured` with delimiter, quote, escape byte, doubled-quote policy, `CSV_EOL_ANY`/`LF`/`CRLF` newline policy, optional header consumption/exposure, strict malformed-quoting detection (`CSV_ERR_UNTERMINATED_QUOTE`/`UNQUOTED_QUOTE`/`CHAR_AFTER_QUOTE`/`DANGLING_ESCAPE`/`BARE_CR`/`BARE_LF`) with exact byte and 1-based line/column offsets and sticky errors, configurable `field_count_with`/`field_at_with`, `csv_validate`, and `csv_reader_from_read[R: io::Read]`; legacy `csv_reader_new`/field/row APIs retain lenient comma/double-quote defaults, and configured strict readers round-trip default/custom writer output. Added `driver_csv_config.lore`, VM/native/Python `csv` interop (custom dialect escape/no-doubling/CRLF, default CRLF/header/multiline, malformed offsets, >64 KiB streaming and tail error) and updated docs/spec/inventory (`717` audited APIs)/regression baseline.
 - Generic `Option`/`Result` callback combinators (task #83):
   `prelude::option_map/map_or/and_then/or_else/filter/flatten/ok_or_else` and

@@ -1,13 +1,16 @@
 //! Runnable documentation example for `?`/`??` propagation and errdefer.
 /// ```lang-doc-test run
 /// enum Res { Ok(i32), Err(i32) }
-/// fn unwrap(r: Res) -> i32 {
+/// fn unwrap(r: Res) -> Res {
 ///   errdefer { print_str("!"); }
 ///   i32 v = r?;
-///   return v + 1;
+///   return Res::Ok(v + 1);
 /// }
 /// fn main() -> i32 {
-///   if unwrap(Res::Ok(4)) != 5 { return 1; }
+///   match unwrap(Res::Ok(4)) {
+///     Res::Ok(v) => { if v != 5 { return 1; } },
+///     Res::Err => { return 1; },
+///   }
 ///   if (Res::Err(2) ?? 9) != 9 { return 2; }
 ///   return 0;
 /// }

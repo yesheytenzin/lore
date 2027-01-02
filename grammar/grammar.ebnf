@@ -27,8 +27,8 @@ attribute       = "@" , IDENT ,
                 [ "(" , IDENT , [ "," , IDENT ] , ")" ] ;
 
 fn_decl         = "fn" , IDENT , [ generics ] , "(" , [ params ] , ")"
-                , [ "->" , type ] , [ needs_clause ] , [ provide_clause ]
-                , [ contract ] , block ;
+                , [ "->" , type ] , [ fails_clause ] , [ needs_clause ]
+                , [ provide_clause ] , [ contract ] , block ;
 
 generics        = "[" , generic_param , { "," , generic_param } , "]" ;
 generic_param   = IDENT , [ ":" , bound_list ] ;
@@ -38,6 +38,7 @@ bound_list      = bound , { "+" , bound } ;
 params          = param , { "," , param } ;
 param           = [ "mut" | "move" ] , IDENT , ":" , type ;
 
+fails_clause    = "fails" , "{" , path , { "," , path } , "}" ;
 needs_clause    = "needs" , "{" , [ path , { "," , path } ] , "}" ;
 provide_clause  = "provide" , "{" , [ provide_item , { "," , provide_item } ] , "}" ;
 provide_item    = path , [ "=" , path ] ;
@@ -61,7 +62,7 @@ variants        = { IDENT , [ "(" , type_list , ")" ] , [ "," ] } ;
 trait_decl      = "trait" , IDENT , [ generics ] , [ ":" , bound_list ]
                 , "{" , { trait_item } , "}" ;
 trait_item      = "fn" , IDENT , [ generics ] , "(" , [ params ] , ")"
-                , [ "->" , type ] , ( ";" | block )
+                , [ "->" , type ] , [ fails_clause ] , ( ";" | block )
                 | assoc_type_decl ;
 assoc_type_decl = "type" , IDENT , ";" ;
 
@@ -131,8 +132,11 @@ call_args       = "(" , [ expr , { "," , expr } ] , ")" ;
 index           = "[" , expr , "]" ;
 primary         = literal | IDENT | path | "(" , expr , ")" | tuple_literal
                 | "{" , expr , "}" | block
+                | closure_literal
                 | "spawn" , IDENT , call_args , [ "after" , expr ]
                 | "timer" , IDENT , call_args ;
+closure_literal = "|" , [ params ] , "|" , [ "->" , type ]
+                , ( block | expr ) ;
 
 binary_op       = "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^"
                 | "<<" | ">>" | "==" | "!=" | "<" | "<=" | ">" | ">="

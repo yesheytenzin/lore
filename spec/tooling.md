@@ -36,13 +36,16 @@ network access during check/build/run/test/verify/fmt/lint/doc/lsp/bench
   `report`, `pkg`, `audit`, `version`); human output goes to stderr,
   structured output to stdout. `--quiet`/`--verbose`/color control never
   alter machine JSON.
-- Shared engine: commands share the query engine/store and respect
-  `--store DIR`/`LANG_STORE`, `--no-store`, `--threads N`, `--target`,
-  `--profile` flags as documented; store/cache is an optimization only and
-  `--no-store` must produce identical semantics (`§12.7`). `check` and
-  `build` implement `--no-cache`, disabling persistent cache reads/writes
-  (no store directory is created and `check --json` reports `files_cached: 0`)
-  with identical diagnostics and output bytes.
+- Shared engine: commands share the query engine/store and source-file query
+  graph (`source-v1`) and respect `--store DIR`/`LANG_STORE`, `--no-store`,
+  `--threads N`, `--target`, `--profile` flags as documented; store/cache is
+  an optimization only and `--no-store`/`--no-cache` must produce identical
+  semantics (`§12.7`). `check` and `build` implement `--no-cache`, disabling
+  persistent cache reads/writes (no store directory is created and
+  `check --json` reports `files_cached: 0`) with identical diagnostics and
+  output bytes. `lint`/`fix` route source imports through the shared graph
+  across fix passes; LSP binds the same graph on foreground and background
+  diagnostic threads with per-document revision generations.
 - Commands MUST NOT modify source files except explicit mutating commands
   (`fmt` without `--check`, `fix`, `pkg add/remove/update/fetch/vendor`).
   `check`/`verify` are strictly read-only on sources.
@@ -77,7 +80,9 @@ network access during check/build/run/test/verify/fmt/lint/doc/lsp/bench
   supports executable output plus backend-independent `--emit=ir|ir-json`,
   requiring the pinned Lean 4.10.0 toolchain only for this backend and failing
   closed with exit 1 (script exit 3 for unsupported subset features), no
-  fallback, and no `cc`/`as`/`ld` invocation (`§17.11`);
+  fallback, and no `cc`/`as`/`ld` invocation; `--backend=auto` selects the same
+  verified path for supported programs and permits native fallback only with
+  explicit `--fallback=native|direct|fast` (`none` default; `§17.11`);
   `--ir-profile=PATH` feeds a strict deterministic `lore-ir-profile v1`
   entry/block/edge/call profile (`docs/optimizer.md`) with `-O1`..`-O3`
   (legacy entry/block-only v1 profiles are accepted; failures including
@@ -140,8 +145,8 @@ network access during check/build/run/test/verify/fmt/lint/doc/lsp/bench
   `W0101` unused value, `W0102` unused local, `W0103` unused parameter,
   `W0104` unreachable statement, `W0105` unused explicit alias/wildcard import,
   `W0106` redundant cast (semantic type equality; fix deletes the `as T`
-  suffix), and `W0200` use of `@deprecated` declaration (including imported
-  declarations). Cross-module deprecation/import analysis uses the shared
+  suffix), `W0107` self-assignment (`x = x;`, fix removes the statement), and
+  `W0200` use of `@deprecated` declaration (including imported declarations). Cross-module deprecation/import analysis uses the shared
   loader and semantic pass (`lang_program_load_source_overlays` +
   `lang_check_module`); imported LSP buffers are consulted as in-memory
   overlays rather than disk files, and loader content hashes provide
@@ -152,7 +157,8 @@ network access during check/build/run/test/verify/fmt/lint/doc/lsp/bench
   rules: `unused-value` (`W0101`), `unused-local` (`W0102` pure/no-initializer
   declarations only), `unreachable` (`W0104`), `unused-import` (`W0105` unused
   explicit alias/wildcard import removal), `redundant-cast` (`W0106` suffix
-  deletion), `deprecated`/`migration` (`W0200` reference rewrite to the
+  deletion), `self-assignment` (`W0107` statement removal),
+  `deprecated`/`migration` (`W0200` reference rewrite to the
   replacement named by `@deprecated(NAME)`, including imported
   declarations/replacements), `lint` (all structured lint fixes, iterated to a
   fixed point), `whitespace`/`format`, and `all` (lint fixes then format).
@@ -240,7 +246,8 @@ network access during check/build/run/test/verify/fmt/lint/doc/lsp/bench
 - Baseline severity: `W0101` unused value in non-void context, `W0102` unused
   local, `W0103` unused parameter, `W0104` unreachable statement, `W0105`
   unused explicit alias/wildcard import, `W0106` redundant cast resolved by
-  semantic analysis, and `W0200` deprecated declaration (`diagnostics.md`). `--deny-warnings` promotes
+  semantic analysis, `W0107` self-assignment, and `W0200` deprecated
+  declaration (`diagnostics.md`). `--deny-warnings` promotes
   warnings to failure exit `1`; lint config is strict/documented and does not
   allow loading arbitrary code. `W0102`/`W0103` ignore names starting with
   `_`; suppression directives name exact codes (or `*`/`all`) and suppress
@@ -256,6 +263,7 @@ network access during check/build/run/test/verify/fmt/lint/doc/lsp/bench
   binding or wildcard-imported item/namespace is referenced; `W0106` only
   fires when resolved operand and target types are structurally equal and its
   edit deletes only the suffix so source parentheses/order are preserved;
+  `W0107` offers whole-statement removal for `x = x;` expression statements;
   `W0200` only offers a rewrite when the `@deprecated(NAME)` replacement
   resolves in the reference scope across same-module/imported bindings.
   Overlay-aware analysis uses supplied source bytes (first matching overlay
@@ -282,7 +290,9 @@ network access during check/build/run/test/verify/fmt/lint/doc/lsp/bench
   (`// expect:` directives per `08-errors.md`), offline and deterministic.
   Failing doc example is a test failure (`1`).
 - Doc links to spec sections/other modules resolve deterministically and are
-  checked for broken targets in CI (`plan/03-language.md` §8 docs in same
+  checked for broken targets and `#heading` anchors (GitHub-style slugs with
+  duplicate `-N` suffixes and percent-decoded fragments, same-file or linked
+  Markdown file) in CI (`E0352`/`E0354`; `plan/03-language.md` §8 docs in same
   change as feature).
 
 ## §17.7 LSP contract
@@ -329,9 +339,12 @@ in-flight cancellation with interactive-over-background prioritization
   JSON-RPC requests return standard errors, not panics; logs (including cache
   corruption/recovery messages) go to stderr and never corrupt protocol
   stdout, and no unsolicited protocol output is emitted while idle. Cancellation
-  checkpoints exist in workspace indexing, formatting token/item loops, and
-  type-based feature loops; monolithic single-file parse/check/lint calls
-  remain boundary checkpoints.
+  checkpoints exist in workspace indexing, formatting token/item loops,
+  lexer/parser item loops, lint traversal, and type-based feature loops;
+  `sema` type checking remains a single boundary call. Background diagnostic
+  snapshots inherit cancellation and the shared source query graph; document
+  revision generations drop stale background results, and cache/store budgets
+  evict `.summary` files/store records without changing deterministic output.
 
 ## §17.8 Bench, audit, package, and version tooling
 
@@ -389,29 +402,34 @@ in-flight cancellation with interactive-over-background prioritization
   listing with no external assembler, linker, libc, or CRT; executable entry
   `_start` calls the runtime string initializer, global initializer when
   present, and `main`, then `exit_group(2)`.
-- The accepted bounded source/IR subset covers scalar `bool`/`i32`/`u32`/
-  `i64`/`u64` values, checked integer arithmetic and casts, comparisons,
-  control flow, user calls (at most eight arguments), globals, string
-  literals with length/byte/equality/ordering helpers, print/assert/contract/
-  exit builtins, and raw Linux `write`/`exit_group` syscalls. Everything
-  else (`f64`, arrays, structs, enums/match, boxes, pointers/views, string
-  concatenation, extern calls, >8 arguments, other builtins) fails closed
-  with `E0000` diagnostics naming the backend, function, and instruction.
-- `--backend=riscv64` rejects `--emit=pie|shared` and `--runtime=shared` with
-  exit-2 diagnostics; matching `--target=riscv64`/`riscv64-linux-gnu` selects
+- The accepted source/IR subset covers scalar `bool`/`i32`/`u32`/`i64`/
+  `u64`/`f64` values, checked arithmetic and casts, comparisons, control flow,
+  user/extern calls with arbitrary argument counts, globals, string literals
+  with length/byte/equality/ordering/concatenation helpers, print/assert/
+  contract/exit builtins, raw Linux `write`/`exit_group`/`mmap` syscalls,
+  arrays, structs, enums/match, Box cells, raw pointers, borrowed views, and
+  extern `"C"` scalar/`bool`/`str`/`f64` calls. Other OS builtins and extern
+  aggregate ABI shapes fail closed with `E0000` diagnostics naming the
+  backend, function, and instruction.
+- `--backend=riscv64` rejects `--emit=pie|shared` with exit-2 diagnostics while
+  `--runtime=shared` links `librt_riscv64.S` and the adapter object through
+  the built-in linker; matching `--target=riscv64`/`riscv64-linux-gnu` selects
   this backend and links extra object/archive inputs through the built-in
   linker (`§17.10.1`). `--emit=ir`/`ir-json` remain backend-independent. The
   LLVM pipeline accepts `--target=riscv64` for object/assembly/IR emission
   (RV64I without compressed instructions) and fails closed for executable or
-  shared output because no verified RISC-V shared runtime is shipped.
+  shared output.
 - Verification lives in `tests/backend/test_riscv64_direct.py`: strict C
   harness build, ELF/object/section/symbol/relocation/`readelf`/`llvm-objdump`
   checks, determinism, E0000 rejection paths, and execution on an independent
-  Python RV64I ELF loader/emulator with stdout/exit/stderr parity against
-  expected results and the VM. The Lean `RiscvElf` emitter remains a
-  distinct bounded artifact and is not claimed as a refinement of this
-  production backend; full-language lowering/proof and QEMU execution remain
-  tracked in `task.md` (BE-20/BE-21).
+  Python RV64I+RV64D ELF loader/emulator with stdout/exit/stderr parity
+  against expected results and the VM (including aggregates/views/f64/>8
+  args/string concat). `tests/runtime/test_librt_riscv64.py` and
+  `tests/runtime/test_shared_runtime.py` verify the RISC-V runtime and
+  inline/shared parity. The Lean `RiscvElf` emitter remains a distinct
+  bounded artifact and is not claimed as a refinement of this production
+  backend; full-language refinement proofs and unconditional QEMU receipts
+  remain tracked in `task.md` (BE-20/BE-21).
 
 ## §17.10.1 RISC-V 64 ELF linker and target support
 
@@ -447,22 +465,27 @@ in-flight cancellation with interactive-over-background prioritization
   and `R_RISCV_TLS_TPREL64` (with `DF_STATIC_TLS` for TLSIE). Local-exec
   relocations in `--shared`, `--lazy`, RISC-V TLSDESC, and `--emit=pie|shared`
   from the direct `--backend=riscv64` encoder remain unsupported and fail
-  closed. Relocatable output preserves RISC-V sections, symbols, and
-  `.rela.*` records (including TLS and `RELAX`/`ALIGN`) for a later link.
+  closed; `--runtime=shared` links the RISC-V ABI v6 runtime
+  (`librt_riscv64.S`) through the built-in static linker. Relocatable output
+  preserves RISC-V sections, symbols, and `.rela.*` records (including TLS and
+  `RELAX`/`ALIGN`) for a later link.
 - `lang build --target=riscv64...` selects the direct RV64I backend;
   `lang build --backend=riscv64 [--target=riscv64...] --emit=obj` objects link
   through `lang link --target=riscv64...` or `lang build` multi-input linking.
   `lang build --backend=llvm --target=riscv64...` supports
   `--emit=obj|asm|ir` with `--target=riscv64-linux-gnu -march=rv64i -mabi=lp64`
-  and fails closed for executable/shared output (no RISC-V shared runtime).
+  and fails closed for executable/shared output (RISC-V runtime uses non-PIC
+  absolute data relocations and no dynamic-loader execution receipt exists).
 - Verification lives in `tests/build/test_riscv64_link.py` (strict linker
   harness build, handcrafted relocations across static/PIE/shared/relocatable
   outputs, independent RV64I ELF emulator execution including TLSLE/TLSIE/
   TLSGD static+PIE, relocatable TLS round-trip, shared TLS dynamic-table
   readelf/llvm-readelf checks, fail-closed TLSDESC/shared-LE/non-TLS/
   malformed diagnostics, determinism, machine-mismatch and unsupported/
-  overflow relocation failures, direct backend object linking, and CLI/LLVM
-  target selection) plus `tests/backend/test_riscv64_direct.py`.
+  overflow relocation failures, direct backend object linking including a
+  linked aggregate/f64/Box/view program, and CLI/LLVM target selection) plus
+  `tests/backend/test_riscv64_direct.py`, `tests/runtime/test_librt_riscv64.py`
+  and `tests/runtime/test_shared_runtime.py`.
   Machine-checked refinement of the C linker/backend remains pending
   (VER-16/BE-20/BE-22).
 
@@ -475,40 +498,63 @@ in-flight cancellation with interactive-over-background prioritization
   x86-64 ELF64 executable with no external `cc`, `as`, `ld`, LLVM, libc, or
   CRT.  `python3 scripts/lean-x64-backend.py <source.lore> -o ELF` (or
   `--ir-json FILE`, `--source FILE`) exposes the same path directly.
-- The bounded backend subset is scalar `bool`/`i32`/`i64`/`u32`/`u64`/`str`
-  values, arithmetic/bitwise/comparisons, control flow, direct calls with at
-  most six parameters, locals/globals, string literals/comparisons/`str_len`,
-  print/eprint/assert/contract builtins, and exact trap outputs.  Valid IR
-  using features outside that subset (aggregates/arrays, f64, casts, function
-  values/addresses, Box/pointers/views, extern calls, >6 params, dynamic
-  linking) fails loudly with script exit `3` / CLI exit `1`, a message naming
-  the bounded subset, and no output artifact; no fallback backend is selected.
+  `--backend=auto` selects this verified path for supported programs and fails
+  closed on unsupported IR; native fallback occurs only with an explicit
+  `--fallback=native|direct|fast` (valid only with `auto`; `none` is default)
+  and never on malformed IR, validation failure, or toolchain error.
+- The bounded backend subset covers scalar `bool`/`i32`/`i64`/`u32`/`u64`/
+  `f64`/`str` values, arithmetic/bitwise/comparisons (including IEEE-aware
+  `f64` comparisons), control flow, direct calls with up to 32 parameters
+  (first six in registers, remaining stack arguments), integer/narrow
+  checked-or-unchecked casts, locals/globals, arrays, structs, enums,
+  Box/pointers/views/laddr/lfield/larray, string literals/`str_len`/`str_get`/
+  comparisons, print/eprint/assert/contract builtins, and exact trap outputs
+  (`R0001` bounds, `R0002` overflow/cast range, `R0003` divide by zero,
+  `R0004` contract, `R0005` null pointer, `R0007` dangling view, `R0008`
+  read-only view).  Valid IR using features outside that subset (externs,
+  function addresses/values, `str_concat`/OS/network builtins, f64<->int
+  casts, aggregate+print combinations, narrow memory casts, dynamic linking)
+  fails loudly with script exit `3` / CLI exit `1`, a message naming the
+  bounded subset, and no output artifact; no silent fallback backend is
+  selected.  Validation is machine-checked through model-specific dispatchers
+  (`ValidateExtendedCore`, `ValidateAggregateCore`, `ValidateMemoryCore`) with
+  `validateX64ModuleAny_sound` proving each accepted module satisfies its
+  model's `WellTyped` contract and support gate, plus ELF64 structural
+  self-check.
 - The wrapper resolves and verifies the exact pinned toolchain version from
   `proofs/lean/lean-toolchain` (`--lean`/`LANG_LEAN`/`LEAN`, PATH, or elan);
   missing or mismatched Lean, missing compiler/source, malformed JSON, and
   usage errors fail with exit `2`.  It caches dependency `.olean` files in a
   content-hash directory under `build/lean-x64-cache` (`--cache-dir`/
-  `LANG_LEAN_CACHE`), runs the Lean backend with `PATH=/nonexistent`, verifies
-  the emitted ELF64 header/machine, and atomically installs a `0755`
-  executable.  Normal builds and other backends never require Lean.
-- `--backend=lean-x64` supports executable builds and backend-independent
-  `--emit=ir|ir-json`; `--emit=asm|obj|elf|pie|shared|c-header`,
-  `--runtime=shared`, `--target`, `--ir-profile`, `--profile-out`, and linked
-  extra inputs are rejected with exit-2 diagnostics.  `-O0..-O3` and
-  `--min-size` are forwarded through real `ir-json` emission.
-- Differential verification: `tests/differential/run_diff.py` supports engine
-  `lean-x64` in pairs `direct-lean-x64` and `vm-lean-x64`, comparing stdout,
-  exit status, and `R####` trap codes.  Preset `lean-x64` covers 31 supported
-  fixtures (`tests/lean/x64_corpus`, VM/differential/conformance fixtures);
-  `lean-x64-fast` covers 12.  `--allow-unsupported` records explicit
-  `unsupported` results (never passes) only for `lean-x64` pairs, and
-  `--min-passed N` rejects empty-effective-corpus runs.  `make lean-diff` runs
-  the positive/failure wrapper+CLI suite (`tests/lean/test_lean_backend_cli.py`),
-  differential self-tests (`tests/lean/test_lean_differential.py`), and curated
-  direct/VM parity, wired into `scripts/gate.sh` and CI.  `make lean-diff-full`
-  runs full-corpus VM parity with unsupported accounting plus supported-corpus
-  direct parity and is wired into nightly CI with uploaded JSON receipts.
+  `LANG_LEAN_CACHE`), compiling independent dependency levels in parallel, and
+  caches emitted ELF results keyed by the dependency closure and IR bytes with
+  atomic writes, header re-validation, corruption recovery, `--cache-report`
+  JSON receipts, and `--no-cache`/`LANG_LEAN_BACKEND_CACHE=0` bypass.  It runs
+  the Lean backend with `PATH=/nonexistent`, verifies the emitted ELF64
+  header/machine, and atomically installs a `0755` executable.  Normal builds
+  and other backends never require Lean.
+- `--backend=lean-x64` and `--backend=auto` support executable builds and
+  backend-independent `--emit=ir|ir-json`; `--emit=asm|obj|elf|pie|shared|
+  c-header`, `--runtime=shared`, `--target`, `--ir-profile`, `--profile-out`,
+  and linked extra inputs are rejected with exit-2 diagnostics.  `-O0..-O3`
+  and `--min-size` are forwarded through real `ir-json` emission.
+- Differential verification: `tests/differential/run_diff.py` defaults to
+  `direct-llvm` and supports engine `lean-x64` primarily in pair
+  `direct-lean-x64` (native direct vs verified Lean x86-64), comparing stdout,
+  exit status, and `R####` trap codes; legacy `vm-*` pairs pass explicit
+  `--vm` and fail closed unless the compiler was built with `make WITH_VM=1`.
+  Preset `lean-x64` covers 41 supported fixtures (`tests/lean/x64_corpus`,
+  differential/conformance fixtures); `lean-x64-fast` covers 12.
+  `--allow-unsupported` records explicit `unsupported` results (never passes)
+  only for `lean-x64` pairs, and `--min-passed N` rejects empty-effective-corpus
+  runs.  `make lean-diff` runs the positive/failure wrapper+CLI suite
+  (`tests/lean/test_lean_backend_cli.py`), differential self-tests
+  (`tests/lean/test_lean_differential.py`), and curated direct-vs-Lean parity,
+  wired into `scripts/gate.sh` and CI.  `make lean-diff-full` runs full-corpus
+  native direct-vs-Lean parity with unsupported accounting and is wired into
+  nightly CI with uploaded JSON receipts.
 - Limits: validation-to-`WellTyped` and ELF structural self-check are proved,
   but emitted machine-code semantic equivalence, full-language coverage,
+  aggregate/memory validator refinement to the emitter, a heap/free model,
   removing the C direct backend, and default-path replacement remain open
   (BE-19/C4/VER-19/CI-121).

@@ -284,7 +284,9 @@ and traps are defined in `04-expressions.md`.
 
 ## §05.11 `goto` (deferred)
 
-- `goto` is NOT in the initial grammar and is deferred. If accepted later it
+- `goto` is NOT in the initial grammar and is deferred; the parser rejects it
+  explicitly with `E0001` ("goto is deferred and not supported by the
+  grammar"). If accepted later it
   would be restricted to function-local labels with no jumping into a scope
   with initialized values, no crossing of `defer`/`unchecked` blocks, and no
   backward jumps over variable declarations. It MUST NOT bypass linear

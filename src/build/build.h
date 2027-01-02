@@ -191,6 +191,19 @@ int lang_build_direct_file_ex(const char *path, const char *out_path,
  * so `lang build --emit=ir` shows optimized IR deterministically. */
 int lang_emit_ir_file(const char *path, int json);
 int lang_run_native_file(const char *path, int json);
+/* Native execution of a source file with explicit program arguments
+ * (argv[0] is the program name passed to the program, matching `lang run`).
+ * Builds a temporary direct-backend executable and runs it; returns the
+ * process exit code (101 for runtime traps) or a compile/usages status. */
+int lang_run_native_file_args(const char *path, int json, int argc,
+                              const char *const *argv);
+/* Native execution of an in-memory source buffer (used by doc tests).
+ * *out_exit_code receives the program exit code when non-NULL; when
+ * out_stdout is non-NULL, program stdout is captured into a malloc'ed
+ * NUL-terminated buffer owned by the caller. Returns the VM-compatible
+ * status category (0 success, 1 compile/diagnostic, 2 usage, 101 trap). */
+int lang_run_native_source(const char *path, const char *src, size_t len,
+                           int *out_exit_code, char **out_stdout);
 
 /* Compile and run one in-language `test` declaration from an already
  * loaded/checked module natively with the direct x86-64 backend.  Diagnostics

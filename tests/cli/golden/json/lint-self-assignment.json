@@ -1,0 +1,1 @@
+{"schema_version":1,"diagnostics":[{"code":"W0107","message":"self-assignment of 'value' has no effect","file":"tests/tools/lint_self_assignment.lore","line":3,"column":5,"end_line":3,"end_column":18,"severity":"warning","fix":{"label":"Remove self-assignment","edits":[{"start":38,"end":57,"replacement":""}]}}]}

@@ -393,33 +393,187 @@ int rv_and(RvCode *c, RvReg rd, RvReg rs1, RvReg rs2) {
     return emit_r(c, "and", 0u, 7u, rd, rs1, rs2);
 }
 
+static int emit_load(RvCode *c, const char *mn, unsigned funct3, RvReg rd,
+                     RvReg rs1, int32_t off) {
+    if (!check_imm12(rd, rs1, off)) return RV_ERR_INVALID;
+    return emit_word(c, enc_i(off, rs1, funct3, rd, 0x03u),
+                     "%s x%u, %d(x%u)", mn, (unsigned)rd, off,
+                     (unsigned)rs1);
+}
+
+int rv_lb(RvCode *c, RvReg rd, RvReg rs1, int32_t off) {
+    return emit_load(c, "lb", 0u, rd, rs1, off);
+}
 int rv_lbu(RvCode *c, RvReg rd, RvReg rs1, int32_t off) {
-    if (!check_imm12(rd, rs1, off)) return RV_ERR_INVALID;
-    return emit_word(c, enc_i(off, rs1, 4u, rd, 0x03u),
-                     "lbu x%u, %d(x%u)", (unsigned)rd, off, (unsigned)rs1);
+    return emit_load(c, "lbu", 4u, rd, rs1, off);
 }
-
+int rv_lh(RvCode *c, RvReg rd, RvReg rs1, int32_t off) {
+    return emit_load(c, "lh", 1u, rd, rs1, off);
+}
+int rv_lhu(RvCode *c, RvReg rd, RvReg rs1, int32_t off) {
+    return emit_load(c, "lhu", 5u, rd, rs1, off);
+}
+int rv_lw(RvCode *c, RvReg rd, RvReg rs1, int32_t off) {
+    return emit_load(c, "lw", 2u, rd, rs1, off);
+}
+int rv_lwu(RvCode *c, RvReg rd, RvReg rs1, int32_t off) {
+    return emit_load(c, "lwu", 6u, rd, rs1, off);
+}
 int rv_ld(RvCode *c, RvReg rd, RvReg rs1, int32_t off) {
-    if (!check_imm12(rd, rs1, off)) return RV_ERR_INVALID;
-    return emit_word(c, enc_i(off, rs1, 3u, rd, 0x03u),
-                     "ld x%u, %d(x%u)", (unsigned)rd, off, (unsigned)rs1);
+    return emit_load(c, "ld", 3u, rd, rs1, off);
 }
 
-static int emit_store(RvCode *c, unsigned funct3, RvReg rs2, RvReg rs1,
-                      int32_t off) {
+static int emit_store(RvCode *c, const char *mn, unsigned funct3, RvReg rs2,
+                      RvReg rs1, int32_t off) {
     if (!check_reg(rs2) || !check_reg(rs1) || off < -2048 || off > 2047)
         return RV_ERR_INVALID;
     return emit_word(c, enc_s(off, rs2, rs1, funct3, 0x23u),
-                     funct3 == 0u ? "sb x%u, %d(x%u)" : "sd x%u, %d(x%u)",
-                     (unsigned)rs2, off, (unsigned)rs1);
+                     "%s x%u, %d(x%u)", mn, (unsigned)rs2, off,
+                     (unsigned)rs1);
 }
 
 int rv_sb(RvCode *c, RvReg rs2, RvReg rs1, int32_t off) {
-    return emit_store(c, 0u, rs2, rs1, off);
+    return emit_store(c, "sb", 0u, rs2, rs1, off);
+}
+int rv_sh(RvCode *c, RvReg rs2, RvReg rs1, int32_t off) {
+    return emit_store(c, "sh", 1u, rs2, rs1, off);
+}
+int rv_sw(RvCode *c, RvReg rs2, RvReg rs1, int32_t off) {
+    return emit_store(c, "sw", 2u, rs2, rs1, off);
+}
+int rv_sd(RvCode *c, RvReg rs2, RvReg rs1, int32_t off) {
+    return emit_store(c, "sd", 3u, rs2, rs1, off);
 }
 
-int rv_sd(RvCode *c, RvReg rs2, RvReg rs1, int32_t off) {
-    return emit_store(c, 3u, rs2, rs1, off);
+static int check_freg(unsigned r) { return r < 32u; }
+
+static int emit_fp_rr(RvCode *c, const char *mn, uint32_t funct7,
+                      unsigned funct3, unsigned fd, RvReg rd, unsigned fs1,
+                      unsigned fs2, const char *rmn) {
+    if (!check_reg(rd) || !check_freg(fs1) || !check_freg(fs2) ||
+        (!check_freg(fd) && rmn == NULL))
+        return RV_ERR_INVALID;
+    uint32_t dst = rmn != NULL ? (uint32_t)rd : (uint32_t)fd;
+    uint32_t word = ((funct7 & 0x7fu) << 25) |
+                    ((uint32_t)(fs2 & 0x1fu) << 20) |
+                    ((uint32_t)(fs1 & 0x1fu) << 15) |
+                    ((funct3 & 0x7u) << 12) |
+                    ((dst & 0x1fu) << 7) | 0x53u;
+    if (rmn != NULL) {
+        return emit_word(c, word, "%s x%u, f%u, f%u", rmn, (unsigned)rd,
+                         fs1, fs2);
+    }
+    return emit_word(c, word, "%s f%u, f%u, f%u", mn, fd, fs1, fs2);
+}
+
+int rv_fld(RvCode *c, unsigned fd, RvReg rs1, int32_t off) {
+    if (!check_freg(fd) || !check_reg(rs1) || off < -2048 || off > 2047)
+        return RV_ERR_INVALID;
+    return emit_word(c, enc_i(off, rs1, 3u, (RvReg)fd, 0x07u),
+                     "fld f%u, %d(x%u)", fd, off, (unsigned)rs1);
+}
+int rv_fsd(RvCode *c, unsigned fs, RvReg rs1, int32_t off) {
+    if (!check_freg(fs) || !check_reg(rs1) || off < -2048 || off > 2047)
+        return RV_ERR_INVALID;
+    return emit_word(c, enc_s(off, (RvReg)fs, rs1, 3u, 0x27u),
+                     "fsd f%u, %d(x%u)", fs, off, (unsigned)rs1);
+}
+int rv_fadd_d(RvCode *c, unsigned fd, unsigned fs1, unsigned fs2) {
+    return emit_fp_rr(c, "fadd.d", 0x01u, 0u, fd, 0, fs1, fs2, NULL);
+}
+int rv_fsub_d(RvCode *c, unsigned fd, unsigned fs1, unsigned fs2) {
+    return emit_fp_rr(c, "fsub.d", 0x05u, 0u, fd, 0, fs1, fs2, NULL);
+}
+int rv_fmul_d(RvCode *c, unsigned fd, unsigned fs1, unsigned fs2) {
+    return emit_fp_rr(c, "fmul.d", 0x09u, 0u, fd, 0, fs1, fs2, NULL);
+}
+int rv_fdiv_d(RvCode *c, unsigned fd, unsigned fs1, unsigned fs2) {
+    return emit_fp_rr(c, "fdiv.d", 0x0du, 0u, fd, 0, fs1, fs2, NULL);
+}
+int rv_fsgnj_d(RvCode *c, unsigned fd, unsigned fs1, unsigned fs2) {
+    return emit_fp_rr(c, "fsgnj.d", 0x11u, 0u, fd, 0, fs1, fs2, NULL);
+}
+int rv_fsgnjn_d(RvCode *c, unsigned fd, unsigned fs1, unsigned fs2) {
+    return emit_fp_rr(c, "fsgnjn.d", 0x11u, 1u, fd, 0, fs1, fs2, NULL);
+}
+int rv_fsgnjx_d(RvCode *c, unsigned fd, unsigned fs1, unsigned fs2) {
+    return emit_fp_rr(c, "fsgnjx.d", 0x11u, 2u, fd, 0, fs1, fs2, NULL);
+}
+int rv_feq_d(RvCode *c, RvReg rd, unsigned fs1, unsigned fs2) {
+    return emit_fp_rr(c, "", 0x51u, 2u, 0u, rd, fs1, fs2, "feq.d");
+}
+int rv_flt_d(RvCode *c, RvReg rd, unsigned fs1, unsigned fs2) {
+    return emit_fp_rr(c, "", 0x51u, 1u, 0u, rd, fs1, fs2, "flt.d");
+}
+int rv_fle_d(RvCode *c, RvReg rd, unsigned fs1, unsigned fs2) {
+    return emit_fp_rr(c, "", 0x51u, 0u, 0u, rd, fs1, fs2, "fle.d");
+}
+static int emit_fp_cvt_f_i(RvCode *c, const char *mn, uint32_t funct7,
+                           unsigned rs2, unsigned fd, RvReg rs1) {
+    if (!check_freg(fd) || !check_reg(rs1)) return RV_ERR_INVALID;
+    uint32_t word = ((funct7 & 0x7fu) << 25) |
+                    ((rs2 & 0x1fu) << 20) |
+                    ((uint32_t)rs1 << 15) | ((uint32_t)fd << 7) | 0x53u;
+    return emit_word(c, word, "%s f%u, x%u", mn, fd, (unsigned)rs1);
+}
+static int emit_fp_cvt_i_f(RvCode *c, const char *mn, uint32_t funct7,
+                           unsigned rs2, RvReg rd, unsigned fs1,
+                           unsigned rm) {
+    if (!check_reg(rd) || !check_freg(fs1)) return RV_ERR_INVALID;
+    uint32_t word = ((funct7 & 0x7fu) << 25) |
+                    ((rs2 & 0x1fu) << 20) |
+                    ((fs1 & 0x1fu) << 15) |
+                    ((rm & 0x7u) << 12) |
+                    ((uint32_t)rd << 7) | 0x53u;
+    return emit_word(c, word, "%s x%u, f%u", mn, (unsigned)rd, fs1);
+}
+int rv_fcvt_d_w(RvCode *c, unsigned fd, RvReg rs1) {
+    return emit_fp_cvt_f_i(c, "fcvt.d.w", 0x69u, 0u, fd, rs1);
+}
+int rv_fcvt_d_wu(RvCode *c, unsigned fd, RvReg rs1) {
+    return emit_fp_cvt_f_i(c, "fcvt.d.wu", 0x69u, 1u, fd, rs1);
+}
+int rv_fcvt_d_l(RvCode *c, unsigned fd, RvReg rs1) {
+    return emit_fp_cvt_f_i(c, "fcvt.d.l", 0x69u, 2u, fd, rs1);
+}
+int rv_fcvt_d_lu(RvCode *c, unsigned fd, RvReg rs1) {
+    return emit_fp_cvt_f_i(c, "fcvt.d.lu", 0x69u, 3u, fd, rs1);
+}
+int rv_fcvt_w_d(RvCode *c, RvReg rd, unsigned fs1) {
+    return emit_fp_cvt_i_f(c, "fcvt.w.d", 0x61u, 0u, rd, fs1, 1u);
+}
+int rv_fcvt_wu_d(RvCode *c, RvReg rd, unsigned fs1) {
+    return emit_fp_cvt_i_f(c, "fcvt.wu.d", 0x61u, 1u, rd, fs1, 1u);
+}
+int rv_fcvt_l_d(RvCode *c, RvReg rd, unsigned fs1) {
+    return emit_fp_cvt_i_f(c, "fcvt.l.d", 0x61u, 2u, rd, fs1, 1u);
+}
+int rv_fcvt_lu_d(RvCode *c, RvReg rd, unsigned fs1) {
+    return emit_fp_cvt_i_f(c, "fcvt.lu.d", 0x61u, 3u, rd, fs1, 1u);
+}
+int rv_fcvt_s_d(RvCode *c, unsigned fd, unsigned fs1) {
+    if (!check_freg(fd) || !check_freg(fs1)) return RV_ERR_INVALID;
+    uint32_t word = (0x20u << 25) | (1u << 20) |
+                    ((fs1 & 0x1fu) << 15) | ((fd & 0x1fu) << 7) | 0x53u;
+    return emit_word(c, word, "fcvt.s.d f%u, f%u", fd, fs1);
+}
+int rv_fcvt_d_s(RvCode *c, unsigned fd, unsigned fs1) {
+    if (!check_freg(fd) || !check_freg(fs1)) return RV_ERR_INVALID;
+    uint32_t word = (0x21u << 25) |
+                    ((fs1 & 0x1fu) << 15) | ((fd & 0x1fu) << 7) | 0x53u;
+    return emit_word(c, word, "fcvt.d.s f%u, f%u", fd, fs1);
+}
+int rv_fmv_x_d(RvCode *c, RvReg rd, unsigned fs1) {
+    if (!check_reg(rd) || !check_freg(fs1)) return RV_ERR_INVALID;
+    uint32_t word = (0x71u << 25) | ((fs1 & 0x1fu) << 15) |
+                    ((uint32_t)rd << 7) | 0x53u;
+    return emit_word(c, word, "fmv.x.d x%u, f%u", (unsigned)rd, fs1);
+}
+int rv_fmv_d_x(RvCode *c, unsigned fd, RvReg rs1) {
+    if (!check_freg(fd) || !check_reg(rs1)) return RV_ERR_INVALID;
+    uint32_t word = (0x79u << 25) | ((uint32_t)rs1 << 15) |
+                    ((fd & 0x1fu) << 7) | 0x53u;
+    return emit_word(c, word, "fmv.d.x f%u, x%u", fd, (unsigned)rs1);
 }
 
 static int emit_branch(RvCode *c, const char *mn, unsigned funct3,

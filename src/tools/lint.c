@@ -5,6 +5,7 @@
 #include "../frontend/loader.h"
 #include "../frontend/parser.h"
 #include "../frontend/sema.h"
+#include "../query/source_graph.h"
 
 #include <errno.h>
 #include <stdarg.h>
@@ -22,12 +23,14 @@ typedef enum LintCodeIndex {
   LINT_CODE_W0104 = 3,
   LINT_CODE_W0105 = 4,
   LINT_CODE_W0106 = 5,
-  LINT_CODE_W0200 = 6,
-  LINT_CODE_COUNT = 7
+  LINT_CODE_W0107 = 6,
+  LINT_CODE_W0200 = 7,
+  LINT_CODE_COUNT = 8
 } LintCodeIndex;
 
 static const char *const k_lint_codes[LINT_CODE_COUNT] = {
-    "W0101", "W0102", "W0103", "W0104", "W0105", "W0106", "W0200"};
+    "W0101", "W0102", "W0103", "W0104", "W0105", "W0106", "W0107",
+    "W0200"};
 
 typedef struct LintBinding {
   const char *name;
@@ -73,6 +76,9 @@ typedef struct LintCtx {
   size_t cap_casts;
   int loaded_analysis;
   int oom;
+  LangCancelFn cancel;
+  void *cancel_ud;
+  int cancelled;
 } LintCtx;
 
 static void walk_block(LintCtx *ctx, const LangBlock *blk);
@@ -81,6 +87,14 @@ static void walk_expr(LintCtx *ctx, const LangExpr *e);
 static void walk_item(LintCtx *ctx, const LangItem *item);
 static void walk_type(LintCtx *ctx, const LangType *t);
 static void bind_pattern(LintCtx *ctx, const LangPattern *p);
+
+static int lint_cancel_poll(LintCtx *ctx) {
+  if (!ctx->cancelled && ctx->cancel != NULL &&
+      ctx->cancel(ctx->cancel_ud)) {
+    ctx->cancelled = 1;
+  }
+  return ctx->cancelled;
+}
 
 /* ---- small helpers ---------------------------------------------------- */
 
@@ -1360,6 +1374,9 @@ static void walk_block(LintCtx *ctx, const LangBlock *blk) {
   size_t mark = ctx->n_bindings;
   int unreachable = 0;
   for (size_t i = 0; i < blk->count; i++) {
+    if (lint_cancel_poll(ctx)) {
+      break;
+    }
     const LangStmt *st = blk->stmts[i];
     if (st == NULL) {
       continue;
@@ -1405,9 +1422,27 @@ static void walk_stmt(LintCtx *ctx, const LangStmt *st) {
                    LINT_CODE_W0102, has_fix, fs, fe);
       break;
     }
-    case LANG_STMT_EXPR:
-      if (is_pure_expr(st->as.expr_stmt.expr)) {
-        const LangExpr *e = st->as.expr_stmt.expr;
+    case LANG_STMT_EXPR: {
+      const LangExpr *e = st->as.expr_stmt.expr;
+      if (e != NULL && e->kind == LANG_EXPR_ASSIGN &&
+          e->as.assign.target != NULL && e->as.assign.value != NULL &&
+          e->as.assign.target->kind == LANG_EXPR_IDENT &&
+          e->as.assign.value->kind == LANG_EXPR_IDENT &&
+          e->as.assign.target->as.ident.name != NULL &&
+          e->as.assign.value->as.ident.name != NULL &&
+          strcmp(e->as.assign.target->as.ident.name,
+                 e->as.assign.value->as.ident.name) == 0) {
+        size_t fs = 0;
+        size_t fe = 0;
+        int has_fix = lang_lint_statement_removal_range(
+            ctx->src, ctx->len, (size_t)st->span.offset,
+            (size_t)st->span.length, &fs, &fe);
+        add_finding(ctx, "W0107", e->span, (size_t)st->span.offset,
+                    (size_t)st->span.length, has_fix, fs, fe, NULL,
+                    "Remove self-assignment", 0,
+                    "self-assignment of '%s' has no effect",
+                    e->as.assign.target->as.ident.name);
+      } else if (is_pure_expr(e)) {
         size_t fs = 0;
         size_t fe = 0;
         int has_fix = lang_lint_statement_removal_range(
@@ -1420,6 +1455,7 @@ static void walk_stmt(LintCtx *ctx, const LangStmt *st) {
       }
       walk_expr(ctx, st->as.expr_stmt.expr);
       break;
+    }
     case LANG_STMT_IF:
       walk_expr(ctx, st->as.if_stmt.cond);
       walk_block(ctx, st->as.if_stmt.then_block);
@@ -1472,7 +1508,7 @@ static void walk_stmt(LintCtx *ctx, const LangStmt *st) {
 }
 
 static void walk_expr(LintCtx *ctx, const LangExpr *e) {
-  if (e == NULL) {
+  if (e == NULL || lint_cancel_poll(ctx)) {
     return;
   }
   switch (e->kind) {
@@ -1577,7 +1613,7 @@ static void walk_callable(LintCtx *ctx, const LangParam *params,
 }
 
 static void walk_item(LintCtx *ctx, const LangItem *item) {
-  if (item == NULL) {
+  if (item == NULL || lint_cancel_poll(ctx)) {
     return;
   }
   switch (item->kind) {
@@ -1715,7 +1751,8 @@ static int lint_findings_impl(const char *src, size_t len, const char *path,
                               const LangOverlay *overlays,
                               size_t n_overlays, LangLintFinding **out,
                               size_t *out_count, size_t *out_suppressed,
-                              LangDiag *out_diag) {
+                              LangDiag *out_diag, LangCancelFn cancel,
+                              void *cancel_ud) {
   LangDiag local_diag;
   LangDiag *diag = out_diag != NULL ? out_diag : &local_diag;
   lang_diag_init(diag);
@@ -1751,6 +1788,8 @@ static int lint_findings_impl(const char *src, size_t len, const char *path,
   size_t total_lines = count_lines(src, len);
   LintCtx ctx;
   memset(&ctx, 0, sizeof(ctx));
+  ctx.cancel = cancel;
+  ctx.cancel_ud = cancel_ud;
   ctx.src = src;
   ctx.len = len;
   ctx.mod = mod;
@@ -1797,8 +1836,11 @@ static int lint_findings_impl(const char *src, size_t len, const char *path,
   }
   if (!ctx.oom) {
     for (size_t i = 0; i < mod->n_items; i++) {
+      if (lint_cancel_poll(&ctx)) {
+        break;
+      }
       walk_item(&ctx, mod->items[i]);
-      if (ctx.oom) {
+      if (ctx.oom || ctx.cancelled) {
         break;
       }
     }
@@ -1810,7 +1852,7 @@ static int lint_findings_impl(const char *src, size_t len, const char *path,
   lang_module_free(mod);
   lang_tokens_free(tokens);
 
-  if (ctx.oom) {
+  if (ctx.oom || ctx.cancelled) {
     for (size_t i = 0; i < ctx.count; i++) {
       free(ctx.list[i].message);
       free(ctx.list[i].fix_replacement);
@@ -1820,7 +1862,7 @@ static int lint_findings_impl(const char *src, size_t len, const char *path,
     free(ctx.deps);
     free(ctx.casts);
     free(ctx.suppressed);
-    return 1;
+    return ctx.cancelled && !ctx.oom ? 2 : 1;
   }
   if (ctx.count > 1) {
     qsort(ctx.list, ctx.count, sizeof(*ctx.list), cmp_findings);
@@ -1851,7 +1893,7 @@ int lang_lint_findings(const char *src, size_t len, const char *path,
                        LangLintFinding **out, size_t *out_count,
                        LangDiag *out_diag) {
   return lint_findings_impl(src, len, path, NULL, 0, out, out_count, NULL,
-                            out_diag);
+                            out_diag, NULL, NULL);
 }
 
 int lang_lint_findings_overlay(const char *src, size_t len, const char *path,
@@ -1859,7 +1901,20 @@ int lang_lint_findings_overlay(const char *src, size_t len, const char *path,
                                size_t n_overlays, LangLintFinding **out,
                                size_t *out_count, LangDiag *out_diag) {
   return lint_findings_impl(src, len, path, overlays, n_overlays, out,
-                            out_count, NULL, out_diag);
+                            out_count, NULL, out_diag, NULL, NULL);
+}
+
+int lang_lint_findings_overlay_cancellable(const char *src, size_t len,
+                                           const char *path,
+                                           const LangOverlay *overlays,
+                                           size_t n_overlays,
+                                           LangLintFinding **out,
+                                           size_t *out_count,
+                                           LangDiag *out_diag,
+                                           LangCancelFn cancel,
+                                           void *cancel_ud) {
+  return lint_findings_impl(src, len, path, overlays, n_overlays, out,
+                            out_count, NULL, out_diag, cancel, cancel_ud);
 }
 
 void lang_lint_findings_free(LangLintFinding *findings, size_t count) {
@@ -2027,51 +2082,42 @@ static void render_warning_human(FILE *out, const char *src, size_t len,
   fputs("^\n", out);
 }
 
-/* Returns 0 ok, -1 I/O error, -2 too large. */
+static LangSourceGraph *g_lint_source_graph = NULL;
+static int g_lint_source_depth = 0;
+
+void lang_lint_source_cache_begin(void) {
+  if (g_lint_source_depth++ > 0) {
+    return;
+  }
+  const char *store_dir = getenv("LANG_STORE");
+  if (store_dir == NULL || store_dir[0] == '\0') {
+    store_dir = ".lang/store";
+  }
+  g_lint_source_graph = lang_sgraph_new(store_dir, "source-v1");
+  if (g_lint_source_graph != NULL) {
+    lang_sgraph_activate(g_lint_source_graph);
+  }
+}
+
+void lang_lint_source_cache_end(void) {
+  if (g_lint_source_depth == 0 || --g_lint_source_depth > 0) {
+    return;
+  }
+  if (g_lint_source_graph != NULL) {
+    LangSourceGraph *g = g_lint_source_graph;
+    g_lint_source_graph = NULL;
+    if (lang_sgraph_active() == g) {
+      lang_sgraph_deactivate();
+    } else {
+      lang_sgraph_free(g);
+    }
+  }
+}
+
+/* Returns 0 ok, -1 I/O error, -2 too large. Reads flow through the active
+ * source query graph (or directly when none is configured). */
 static int read_whole_file(const char *path, char **out_buf, size_t *out_len) {
-  *out_buf = NULL;
-  *out_len = 0;
-  FILE *f = fopen(path, "rb");
-  if (f == NULL) {
-    return -1;
-  }
-  if (fseek(f, 0, SEEK_END) != 0) {
-    fclose(f);
-    return -1;
-  }
-  long sz = ftell(f);
-  if (sz < 0) {
-    fclose(f);
-    return -1;
-  }
-  if ((unsigned long long)sz > (unsigned long long)LANG_MAX_FILE_SIZE) {
-    fclose(f);
-    return -2;
-  }
-  if (fseek(f, 0, SEEK_SET) != 0) {
-    fclose(f);
-    return -1;
-  }
-  size_t n = (size_t)sz;
-  char *buf = (char *)malloc(n + 1u);
-  if (buf == NULL) {
-    fclose(f);
-    return -1;
-  }
-  size_t got = 0;
-  if (n > 0) {
-    got = fread(buf, 1, n, f);
-  }
-  if (got != n || ferror(f)) {
-    free(buf);
-    fclose(f);
-    return -1;
-  }
-  fclose(f);
-  buf[n] = '\0';
-  *out_buf = buf;
-  *out_len = n;
-  return 0;
+  return lang_sgraph_read_active(path, out_buf, out_len);
 }
 
 int lang_lint_file(const char *path, int json) {
@@ -2079,6 +2125,7 @@ int lang_lint_file(const char *path, int json) {
     fprintf(stderr, "lang: error: missing input file for 'lint'\n");
     return 2;
   }
+  lang_lint_source_cache_begin();
   char *src = NULL;
   size_t len = 0;
   int rr = read_whole_file(path, &src, &len);
@@ -2101,11 +2148,13 @@ int lang_lint_file(const char *path, int json) {
     } else {
       lang_diag_render_human(stderr, &d, NULL, 0);
     }
+    lang_lint_source_cache_end();
     return 1;
   }
   if (rr != 0) {
     fprintf(stderr, "lang: error: cannot read '%s': %s\n", path,
             strerror(errno));
+    lang_lint_source_cache_end();
     return 2;
   }
 
@@ -2115,7 +2164,7 @@ int lang_lint_file(const char *path, int json) {
   LangDiag diag;
   lang_diag_init(&diag);
   if (lint_findings_impl(src, len, path, NULL, 0, &findings, &count,
-                         &suppressed, &diag) != 0) {
+                         &suppressed, &diag, NULL, NULL) != 0) {
     if (diag.has_error) {
       if (json) {
         fputs("{\"schema_version\":1,\"diagnostics\":[", stdout);
@@ -2129,6 +2178,7 @@ int lang_lint_file(const char *path, int json) {
       fprintf(stderr, "lang: error: failed to lint '%s'\n", path);
     }
     free(src);
+    lang_lint_source_cache_end();
     return 1;
   }
 
@@ -2155,5 +2205,6 @@ int lang_lint_file(const char *path, int json) {
 
   lang_lint_findings_free(findings, count);
   free(src);
+  lang_lint_source_cache_end();
   return count > 0 ? 1 : 0;
 }

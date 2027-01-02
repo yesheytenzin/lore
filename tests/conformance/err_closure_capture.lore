@@ -1,0 +1,7 @@
+// test: closures cannot capture local variables
+// expect-error: E0200
+fn main() -> i32 {
+  i32 base = 10;
+  fn(i32) -> i32 add = |x: i32| -> i32 { return x + base; };
+  return add(1);
+}

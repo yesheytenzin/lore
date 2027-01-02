@@ -39,6 +39,11 @@ def run_lang(*args):
     )
 
 
+def vm_available():
+    proc = run_lang("version", "--json")
+    return bool(json.loads(proc.stdout).get("vm_available"))
+
+
 def make_temp_dir():
     base = TMP_ROOT if os.path.isdir(TMP_ROOT) else None
     return tempfile.TemporaryDirectory(prefix="lang-stdlib-", dir=base)
@@ -254,7 +259,7 @@ class StdlibExecutionTest(unittest.TestCase):
         ),
         "regex": (
             "driver_regex.lore",
-            "true\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\n3\n5\nfalse\n-1\ntrue\n2\n2\n8\n2\n5\n5\n8\n3\n1\n1\n2\n1\n4\n3\n4\n0\n1\n1\n4\n-1\n0\ntrue\n7\n9\n1\ntrue\n3\n4\n2\ntrue\ntrue\ntrue\n1\n5\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n0\n0\ntrue\n0\ntrue\nfalse\ntrue\n1\n0\n1\n2\n1\n2\n2\n0\n2\nunsupported regex feature\n5\n0\n3\n1\n4\n45\nfalse\nfalse\n6\nfalse\n6\n",
+            'true\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\n3\n5\nfalse\n-1\ntrue\n2\n2\n8\n2\n5\n5\n8\n3\n1\n1\n2\n1\n4\n3\n4\n0\n1\n1\n4\n-1\n0\ntrue\n7\n9\n1\ntrue\n3\n4\n2\ntrue\ntrue\ntrue\n1\n5\ntrue\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n0\n0\ntrue\n0\ntrue\nfalse\ntrue\n1\n0\n1\n2\n1\n2\n0\n0\n2\nunsupported regex feature\n5\n0\n3\n1\n4\n45\nfalse\nfalse\n6\nfalse\n6\n',
             0,
         ),
         "containers": (
@@ -386,7 +391,7 @@ class StdlibExecutionTest(unittest.TestCase):
         ),
         "regex_more": (
             "driver_regex_more.lore",
-            "true\ntrue\ntrue\n3 7 8 10\ntrue\ntrue\ntrue\n8@7\n1\n1\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\n0@0\n0\n1\n1\n2\n0@0\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n1@5\n2@0\n2\n5\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nduplicate group name\n",
+            'true\ntrue\ntrue\n3 7 8 10\ntrue\ntrue\ntrue\n8@7\n1\n1\ntrue\ntrue\nfalse\ntrue\ntrue\ntrue\ntrue\n0@0\n0\n1\n1\n2\n0@0\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n1@5\n0@0\n0\n5\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nduplicate group name\n',
             0,
         ),
         "regex_unicode": (
@@ -466,6 +471,11 @@ class StdlibExecutionTest(unittest.TestCase):
             '0\ntrue\n127.0.0.1\n-22\n-22\n-97\n-97\n-22\n0\n-22\nfalse\ntrue\n-22\n0\n0\ntrue\n-110\n0\ntrue\n9\n9\nhello tcp\n4\n4\npong\n-22\n0\n0\n-22\n0\n0\ntrue\n8\n8\nudp ping\ntrue\ntrue\n8\n8\nudp pong\ntrue\ntrue\n-110\n-110\n-22\n-7\n0\n-22\n0\n0\n0\n',
             0,
         ),
+        "net_unix_dns": (
+            "driver_net_unix_dns.lore",
+            "net-unix-dns-ok\n",
+            0,
+        ),
         "http": (
             "driver_http.lore",
             "http-ok\n",
@@ -505,6 +515,26 @@ class StdlibExecutionTest(unittest.TestCase):
         "tasks": (
             "driver_tasks.lore",
             "42\n9000000001\ntrue\n",
+            0,
+        ),
+        "regex_ext": (
+            "driver_regex_ext.lore",
+            'true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\nfalse\n64\n1@3\n1@3\n1@6\n1@0\n0\ntrue\ntrue\n',
+            0,
+        ),
+        "zstd_stream": (
+            "driver_zstd_stream.lore",
+            'true\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n2\n5\n1\ntrue\n1\ntrue\n2\n',
+            0,
+        ),
+        "csv_feed": (
+            "driver_csv_feed.lore",
+            'true\n|a,b\n1\ntrue\n|"c,d","e""f\ng\nh",i\n1\ntrue\n|last\n1\ntrue\nid,name|1,Ada\nid,name|2,"Bob\nJr"\nid,name\nid,name|3,Linus\n1\ntrue\ntrue\n0\ntrue\n|x;\'it\\\'s\';\'a\\nb\'\n|y;\'z\\\'q\';\n2\ntrue\n0\n|\n|\n2\n0\ntrue 2 1:5\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\n"a\\"b\\\\c","x"\n"line\nbreak"\ntrue"a\\"b\\\\c","x"|a"b\\c|x\ntrue\n"q""e\\\\s\\\\"\ntrue\ntrue\ntrue\ntrue\n',
+            0,
+        ),
+        "toml_builder": (
+            "driver_toml_builder.lore",
+            'true\ntrue\ntrue\ndt = 2024-02-29T12:30:00Z\nf = 1.5\nitems = [{ k = "v" }, { k = 7 }, ["z"]]\nn = -42\nname = "lore"\nok = true\nxs = [1, 2, "x", 2.5, false, 07:30:00]\n[server]\nhost = "localhost"\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\ntrue\na = 1\narr = [1, 2]\nb = "two"\ntrue\ntrue\ntrue\ntrue\ntrue 0 -1  -1 0:0\ntrue 0 -1  -1 0:0\nfalse 3 0 l 4 1:5\nfalse 3 0 l 4 1:5\nfalse 2 0 l 4 1:5\nfalse 2 0 l 4 1:5\nfalse 7 0 l -1 0:0\nfalse 7 0 t -1 0:0\ntrue 0 -1  -1 0:0\nfalse 3 0 t 4 1:5\nfalse 3 0 t 4 1:5\nfalse 2 0 t 4 1:5\ntrue\ntrue\n',
             0,
         ),
     }
@@ -3177,6 +3207,425 @@ fn main() -> i32 {
                     exp = f"{m.start(gi + 1)},{m.end(gi + 1)}"
                 self.assertEqual(spans[gi], exp)
 
+    def test_regex_extended_unicode_lookbehind_python_interop(self):
+        import re
+        import unicodedata
+
+        def esc(s):
+            return (s.replace("\\", "\\\\").replace('"', '\\"')
+                     .replace("\n", "\\n"))
+
+        def run_both(tmp, name, source):
+            path = Path(tmp) / f"{name}.lore"
+            path.write_text(source, encoding="utf-8")
+            vm = run_lang("run", path)
+            self.assertEqual(vm.returncode, 0, vm.stderr)
+            native = self._run_lore_native(tmp, name, source)
+            self.assertEqual(vm.stdout, native)
+            return vm.stdout
+
+        # (pattern, text, expected bool or None for Python re span check)
+        prop_cases = [
+            (r"\p{Deseret}+", "\U00010400\U00010428", True),
+            (r"\p{Deseret}+", "\U00010400x", False),
+            (r"\p{Adlam}+", "\U0001E900\U0001E922", True),
+            (r"\p{Osage}+", "\U000104B0\U000104D8", True),
+            (r"\p{Han}+", "\U00020000\U0002A6DF", True),
+            (r"\p{L}+", "\U00020000\U0001E900", True),
+            (r"\p{S}+", "😀🚀", True),
+            (r"\p{Cf}+", "\u200b\u200c", True),
+            (r"\p{Lu}", "\U00010400", True),
+            (r"\p{Ll}", "\U00010428", True),
+            (r"\p{Armenian}+", "Աա", True),
+            (r"\p{Tamil}+", "தமிழ்", True),
+            (r"\p{Runic}+", "ᚠᚢᚦ", True),
+            (r"\p{Cherokee}+", "ᏣᎳᎩꭰ", True),
+            (r"(?i)ß", "SS", True),
+            (r"(?i)ß", "ss", True),
+            (r"(?i)ß", "ß", True),
+            (r"(?i)ẞ", "ss", True),
+            (r"(?i)Straße", "STRASSE", True),
+            (r"(?i)ﬃ", "FFI", True),
+            (r"(?i)ﬄ", "FFL", True),
+            (r"(?i)ﬆ", "ST", True),
+            (r"(?i)(?<w>ß)-\k<w>", "ß-SS", True),
+            (r"(?i)(?<w>ss)-\k<w>", "SS-ß", True),
+            (r"(?i)(?<w>ss)-\k<w>", "SS-S", False),
+            (r"(?<=foo)bar", "xxfoobar", None),
+            (r"(?<!foo)bar", "xxbar", None),
+            (r"(?<!foo)bar", "xxfoobar", None),
+            (r"(?<=é)à", "xéà", None),
+            (r"(?<=a+)(b)", "aaab", (3, 4)),
+            (r"(?<=(?<=a)b)c", "abc", (2, 3)),
+        ]
+        for pat, text, expected in prop_cases:
+            if expected is True and pat.startswith(r"\p{"):
+                name = pat[3:-2]
+                ch = text[0]
+                cat = unicodedata.category(ch)
+                if name == "Deseret":
+                    self.assertIn("DESERET", unicodedata.name(ch))
+                elif name == "Adlam":
+                    self.assertIn("ADLAM", unicodedata.name(ch))
+                elif name == "Osage":
+                    self.assertIn("OSAGE", unicodedata.name(ch))
+                elif name == "Han":
+                    self.assertIn("CJK", unicodedata.name(ch))
+                elif name == "L":
+                    self.assertTrue(cat.startswith("L"))
+                elif name == "S":
+                    self.assertTrue(cat.startswith("S"))
+                elif name == "Cf":
+                    self.assertEqual(cat, "Cf")
+                elif name == "Lu":
+                    self.assertEqual(cat, "Lu")
+                elif name == "Ll":
+                    self.assertEqual(cat, "Ll")
+            if pat.startswith("(?i)") and "ß" in pat:
+                self.assertTrue("straße".casefold() == "strasse")
+        search_classes = {}
+        for pat, text, expected in prop_cases:
+            if expected is None:
+                search_classes[(pat, text)] = "re"
+            elif isinstance(expected, tuple):
+                search_classes[(pat, text)] = "fixed"
+        lines = [
+            "import std::regex;",
+            "fn main() -> i32 {",
+        ]
+        for i, (pat, text, _) in enumerate(prop_cases):
+            lines.append(f'  str p{i} = "{esc(pat)}";')
+            lines.append(f'  str t{i} = "{esc(text)}";')
+            if (pat, text) in search_classes:
+                lines.append(f"  regex::MatchResult r{i} = regex::search(p{i}, t{i});")
+                lines.append(f"  print_bool(r{i}.ok);")
+                lines.append("  print_str(\" \");")
+                lines.append(f"  print_bool(r{i}.found);")
+                lines.append("  print_str(\" \");")
+                lines.append(f"  print_i32(r{i}.start);")
+                lines.append("  print_str(\" \");")
+                lines.append(f"  print_i32(r{i}.end);")
+            else:
+                lines.append(f"  print_bool(regex::full_match(p{i}, t{i}));")
+            lines.append("  print_nl();")
+        lines.extend(["  return 0;", "}"])
+        source = "\n".join(lines) + "\n"
+        with make_temp_dir() as tmp:
+            out = run_both(tmp, "regex_ext_interop", source)
+        got = out.splitlines()
+        self.assertEqual(len(got), len(prop_cases))
+        for line, (pat, text, expected) in zip(got, prop_cases):
+            if (pat, text) in search_classes:
+                parts = line.split()
+                self.assertEqual(parts[0], "true")
+                if search_classes[(pat, text)] == "re":
+                    m = re.search(pat, text)
+                    if m is None:
+                        self.assertEqual(parts[1:], ["false", "-1", "-1"])
+                    else:
+                        self.assertEqual(parts[1], "true")
+                        self.assertEqual(
+                            int(parts[2]),
+                            len(text[:m.start()].encode("utf-8")))
+                        self.assertEqual(
+                            int(parts[3]),
+                            len(text[:m.end()].encode("utf-8")))
+                else:
+                    st, en = expected
+                    self.assertEqual(parts[1:], ["true", str(st), str(en)])
+            else:
+                if pat.startswith("(?i)") and "ß" in pat:
+                    expected = True
+                self.assertEqual(line, "true" if expected else "false", (pat, text))
+        self.assertEqual(
+            "Straße".casefold() == "strasse" and "ﬃ".casefold() == "ffi", True
+        )
+
+    def test_zstd_streaming_python_interop(self):
+        from compression import zstd
+
+        data = (b"streaming-zstd-interop-payload-0123456789\n" * 18)
+        data2 = b"second-frame-" + b"xyz" * 40
+        py_frames = [
+            zstd.compress(data, level=1),
+            zstd.compress(data,
+                          options={zstd.CompressionParameter.checksum_flag: 1}),
+            zstd.compress(data2, level=1),
+            zstd.compress(data, level=1) + zstd.compress(data2, level=1),
+        ]
+        skip = b"\x50\x2a\x4d\x18\x03\x00\x00\x00abc"
+        lines = [
+            "import std::compress;",
+            "import std::encoding;",
+            "import std::text;",
+            "fn main() -> i32 {",
+            f'  str data = "{self._lore_bytes_esc(data)}";',
+            f'  str data2 = "{self._lore_bytes_esc(data2)}";',
+            "  compress::ZstdEncoder e = compress::zstd_encoder_init();",
+            "  usize off = 0usize;",
+            "  while off < str_len(data) {",
+            "    usize take = 61usize;",
+            "    if take > str_len(data) - off { take = str_len(data) - off; }",
+            "    e = compress::zstd_encoder_update(e, text::slice(data, off, take));",
+            "    off = off + take;",
+            "  }",
+            "  print_str(encoding::hex_encode(compress::zstd_encoder_final(e)));",
+            "  print_nl();",
+            f'  str skip = "{self._lore_bytes_esc(skip)}";',
+        ]
+        for i, frame in enumerate(py_frames):
+            lines.append(f'  str f{i} = "{self._lore_bytes_esc(frame)}";')
+            if i == 3:
+                lines.append(f'  str all{i} = str_concat(str_concat(f{i}, skip), "{self._lore_bytes_esc(py_frames[1])}");')
+                lines.append(f"  compress::ZstdDecoder d{i} = compress::zstd_decoder_init();")
+                lines.append(f"  usize p{i} = 0usize;")
+                lines.append(f"  while p{i} < str_len(all{i}) {{")
+                lines.append(f"    d{i} = compress::zstd_decoder_update(d{i}, text::slice(all{i}, p{i}, 1usize));")
+                lines.append(f"    p{i} = p{i} + 1usize;")
+                lines.append("  }")
+                lines.append(f"  compress::CompressResult r{i} = compress::zstd_decoder_finish(d{i});")
+                lines.append(f"  print_bool(r{i}.ok);")
+                lines.append("  print_str(\" \");")
+                lines.append(f"  print_i32(r{i}.error);")
+                lines.append("  print_str(\" \");")
+                lines.append(f"  print_str(encoding::hex_encode(r{i}.data));")
+            else:
+                lines.append(f"  compress::ZstdDecoder d{i} = compress::zstd_decoder_init();")
+                lines.append(f"  compress::ZstdDecoder d{i}b = compress::zstd_decoder_update(d{i}, text::slice(f{i}, 0usize, 3usize));")
+                lines.append(f"  compress::CompressResult r{i} = compress::zstd_decoder_finish(compress::zstd_decoder_update(d{i}b, text::slice(f{i}, 3usize, str_len(f{i}) - 3usize)));")
+                lines.append(f"  print_bool(r{i}.ok);")
+                lines.append("  print_str(\" \");")
+                lines.append(f"  print_i32(r{i}.error);")
+                lines.append("  print_str(\" \");")
+                lines.append(f"  print_str(encoding::hex_encode(r{i}.data));")
+            lines.append("  print_nl();")
+        lines.extend(["  return 0;", "}"])
+        source = "\n".join(lines) + "\n"
+        with make_temp_dir() as tmp:
+            path = Path(tmp) / "zstd_stream_interop.lore"
+            path.write_text(source, encoding="utf-8")
+            vm = run_lang("run", path)
+            self.assertEqual(vm.returncode, 0, vm.stderr)
+            native = self._run_lore_native(tmp, "zstd_stream_interop", source)
+            self.assertEqual(vm.stdout, native)
+            out = vm.stdout
+        got = out.splitlines()
+        self.assertEqual(len(got), 5)
+        our_frame = bytes.fromhex(got[0])
+        self.assertEqual(zstd.decompress(our_frame), data)
+        self.assertEqual(bytes.fromhex(got[1].split()[2]), data)
+        self.assertEqual(got[1].split()[:2], ["true", "0"])
+        self.assertEqual(bytes.fromhex(got[2].split()[2]), data)
+        self.assertEqual(got[2].split()[:2], ["true", "0"])
+        self.assertEqual(bytes.fromhex(got[3].split()[2]), data2)
+        self.assertEqual(bytes.fromhex(got[4].split()[2]),
+                         data + data2 + data)
+
+    def test_csv_feed_and_writer_policy_python_interop(self):
+        import csv as pycsv
+        import io
+
+        def run_both(tmp, name, source):
+            path = Path(tmp) / f"{name}.lore"
+            path.write_text(source, encoding="utf-8")
+            vm = run_lang("run", path)
+            self.assertEqual(vm.returncode, 0, vm.stderr)
+            native = self._run_lore_native(tmp, name, source)
+            self.assertEqual(vm.stdout, native)
+            return vm.stdout
+
+        rows = [
+            ["x;y", "it's", "multi\nline", "back\\slash", "é", ""],
+            ["a", "b,c", 'q"q', "end"],
+        ]
+        buf = io.StringIO()
+        pycsv.writer(
+            buf, delimiter=";", quotechar="'", escapechar="\\",
+            doublequote=False, quoting=pycsv.QUOTE_ALL,
+            lineterminator="\r\n",
+        ).writerows(rows)
+        py_csv = buf.getvalue().encode("utf-8")
+        source = "\n".join([
+            "import std::csv;",
+            "fn main() -> i32 {",
+            f'  str text = "{self._lore_bytes_esc(py_csv)}";',
+            "  csv::CsvConfig cfg = csv::csv_config_new();",
+            "  cfg.delimiter = 59u8;",
+            "  cfg.quote = 39u8;",
+            "  cfg.escape = 92u8;",
+            "  cfg.double_quote = false;",
+            "  cfg.newline = csv::CSV_EOL_CRLF;",
+            "  csv::CsvFeedInit init = csv::csv_feed_new(cfg);",
+            "  assert(init.ok);",
+            "  csv::CsvFeedReader f = init.reader;",
+            "  usize off = 0usize;",
+            "  while off < str_len(text) {",
+            "    assert(csv::csv_feed_update(&mut f, text[off..]).ok);",
+            "    while true {",
+            "      csv::CsvFeedRead rd = csv::csv_feed_next(&mut f);",
+            "      assert(rd.ok);",
+            "      if !rd.available { break; }",
+            "      i32 cnt = csv::field_count_with(rd.record, cfg);",
+            "      print_i32(cnt);",
+            '      print_str(":");',
+            "      i32 j = 0;",
+            "      while j < cnt {",
+            '        if j > 0 { print_str("|"); }',
+            "        print_str(csv::field_at_with(rd.record, j, cfg));",
+            "        j = j + 1;",
+            "      }",
+            "      print_nl();",
+            "    }",
+            "    off = off + 1usize;",
+            "  }",
+            "  assert(csv::csv_feed_finish(&mut f).ok);",
+            "  while true {",
+            "    csv::CsvFeedRead rd = csv::csv_feed_next(&mut f);",
+            "    assert(rd.ok);",
+            "    if rd.done { break; }",
+            "    if rd.available {",
+            "      print_str(\"late:\"); print_str(rd.record); print_nl();",
+            "    }",
+            "  }",
+            "  return 0;",
+            "}",
+            "",
+        ])
+        # Replace the slice shorthand with supported text::slice import use.
+        source = source.replace("text[off..]", "text::slice(text, off, 1usize)")
+        source = source.replace("import std::csv;", "import std::csv;\nimport std::text;")
+        expected_rows = "".join(
+            f"{len(r)}:" + "|".join(r) + "\n" for r in rows
+        )
+        with make_temp_dir() as tmp:
+            self.assertEqual(run_both(tmp, "csv_feed_py", source), expected_rows)
+
+            # Lang writer escape policy output parsed by Python csv.reader.
+            def lore_lit(v):
+                return '"' + (v.replace("\\", "\\\\")
+                              .replace('"', '\\"')
+                              .replace("\n", "\\n")) + '"'
+
+            wlines = [
+                "import std::csv;",
+                "import std::encoding;",
+                "fn main() -> i32 {",
+                "  csv::CsvWriteInit wi = csv::csv_writer_configured_policy(",
+                "    59u8, 39u8, 92u8, false, true, true);",
+                "  assert(wi.ok);",
+                "  csv::CsvWriter w = wi.writer;",
+                "  str out = \"\";",
+            ]
+            for row in rows:
+                for val in row:
+                    wlines.append(
+                        f"  out = str_concat(out, csv::csv_writer_field(&mut w, {lore_lit(val)}).chunk);")
+                wlines.append(
+                    "  out = str_concat(out, csv::csv_writer_end_row(&mut w).chunk);")
+            wlines.extend([
+                "  print_str(encoding::hex_encode(out));",
+                "  print_nl();",
+                "  return 0;",
+                "}",
+                "",
+            ])
+            source = "\n".join(wlines)
+            hex_out = run_both(tmp, "csv_writer_policy_py", source).strip()
+        emitted = bytes.fromhex(hex_out).decode("utf-8")
+        got_rows = list(pycsv.reader(
+            io.StringIO(emitted), delimiter=";", quotechar="'",
+            escapechar="\\", doublequote=False, quoting=pycsv.QUOTE_ALL,
+        ))
+        self.assertEqual(got_rows, rows)
+
+    def test_toml_dom_builder_python_interop(self):
+        import datetime as pydt
+        import tomllib
+
+        lines = [
+            "import std::toml;",
+            "import std::encoding;",
+            "fn main() -> i32 {",
+            "  toml::TomlDom d = toml::dom_new_table();",
+            "  assert(toml::dom_table_put_string(&mut d, 0, \"name\", \"lore\").ok);",
+            "  assert(toml::dom_table_put_integer(&mut d, 0, \"n\", -42i64).ok);",
+            "  assert(toml::dom_table_put_float(&mut d, 0, \"f\", \"1.5\").ok);",
+            "  assert(toml::dom_table_put_bool(&mut d, 0, \"ok\", true).ok);",
+            "  assert(toml::dom_table_put_datetime(&mut d, 0, \"dt\",",
+            "    \"2024-02-29T12:30:00Z\").ok);",
+            "  assert(toml::dom_table_put_datetime(&mut d, 0, \"ld\", \"2024-02-29\").ok);",
+            "  toml::TomlDomNodeResult t = toml::dom_table_put_table(&mut d, 0, \"server\");",
+            "  assert(t.ok);",
+            "  assert(toml::dom_table_put_string(&mut d, t.node, \"host\", \"localhost\").ok);",
+            "  toml::TomlDomNodeResult a = toml::dom_table_put_array(&mut d, 0, \"xs\");",
+            "  assert(a.ok);",
+            "  assert(toml::dom_array_append_integer(&mut d, a.node, 1i64).ok);",
+            "  assert(toml::dom_array_append_string(&mut d, a.node, \"x\").ok);",
+            "  toml::TomlDomNodeResult items = toml::dom_table_put_array(&mut d, 0, \"items\");",
+            "  assert(items.ok);",
+            "  toml::TomlDomNodeResult it = toml::dom_array_append_table(&mut d, items.node);",
+            "  assert(it.ok);",
+            "  assert(toml::dom_table_put_string(&mut d, it.node, \"k\", \"v\").ok);",
+            "  str canonical = toml::dom_write_canonical(&d);",
+            "  print_str(encoding::hex_encode(canonical));",
+            "  print_nl();",
+            "  toml::Schema sc = toml::schema_new();",
+            "  toml::SchemaAdd sa = toml::schema_add(sc,",
+            "    toml::schema_local_datetime_range(\"l\", true,",
+            "      \"2024-01-01T00:00:00\", \"2024-01-01T12:00:00.5\"));",
+            "  assert(sa.ok); sc = sa.schema;",
+            "  str[4] docs = [",
+            "    \"l = 2024-01-01T06:00:00.25\\n\",",
+            "    \"l = 2024-01-01T12:00:00.5\\n\",",
+            "    \"l = 2024-01-01T12:00:00.51\\n\",",
+            "    \"l = 2024-01-01T06:00:00Z\\n\"",
+            "  ];",
+            "  i32 i = 0;",
+            "  while i < 4 {",
+            "    toml::SchemaResult r = toml::validate_schema(docs[i], sc);",
+            "    print_bool(r.ok); print_str(\" \"); print_i32(r.code); print_nl();",
+            "    i = i + 1;",
+            "  }",
+            "  return 0;",
+            "}",
+            "",
+        ]
+        source = "\n".join(lines) + "\n"
+        with make_temp_dir() as tmp:
+            path = Path(tmp) / "toml_builder_interop.lore"
+            path.write_text(source, encoding="utf-8")
+            vm = run_lang("run", path)
+            self.assertEqual(vm.returncode, 0, vm.stderr)
+            native = self._run_lore_native(tmp, "toml_builder_interop", source)
+            self.assertEqual(vm.stdout, native)
+            out = vm.stdout
+        first, rest = out.split("\n", 1)
+        canonical = bytes.fromhex(first).decode("utf-8")
+        doc = tomllib.loads(canonical)
+        self.assertEqual(doc["name"], "lore")
+        self.assertEqual(doc["n"], -42)
+        self.assertEqual(doc["f"], 1.5)
+        self.assertIs(doc["ok"], True)
+        self.assertEqual(doc["dt"], pydt.datetime(2024, 2, 29, 12, 30,
+                                                  tzinfo=pydt.timezone.utc))
+        self.assertEqual(doc["ld"], pydt.date(2024, 2, 29))
+        self.assertEqual(doc["server"]["host"], "localhost")
+        self.assertEqual(doc["xs"], [1, "x"])
+        self.assertEqual(doc["items"], [{"k": "v"}])
+        lo = pydt.datetime(2024, 1, 1, 0, 0, 0)
+        hi = pydt.datetime(2024, 1, 1, 12, 0, 0, 500000)
+        docs = [
+            pydt.datetime(2024, 1, 1, 6, 0, 0, 250000),
+            hi,
+            pydt.datetime(2024, 1, 1, 12, 0, 0, 510000),
+        ]
+        expected = []
+        for d in docs:
+            ok = lo <= d <= hi
+            expected.append("true 0" if ok else "false 3")
+        expected.append("false 2")
+        self.assertEqual(rest.splitlines(), expected)
+
     def test_proptest_strategy_python_interop(self):
         import itertools
 
@@ -3544,7 +3993,7 @@ fn parse_port() -> i32 {
   return io::sr_parse_i32(io::sr_new(os::env("LANG_NET_PORT"))).value;
 }
 
-fn main() -> i32 {
+fn main() -> i32 provide { net::Net } {
   str role = os::env("LANG_NET_ROLE");
   i32 port = parse_port();
   if role == "tcp_client" {
@@ -3826,7 +4275,7 @@ fn parse_port() -> i32 {
   return io::sr_parse_i32(io::sr_new(os::env("LANG_NET6_PORT"))).value;
 }
 
-fn main() -> i32 {
+fn main() -> i32 provide { net::Net } {
   str role = os::env("LANG_NET6_ROLE");
   i32 port = parse_port();
   if role == "v6_tcp_client" {
@@ -4216,12 +4665,593 @@ fn main() -> i32 {
                                  f"{backend} dual_udp_server: {out}{err}")
                 self.assertEqual(out, "got:v4-udp:::ffff:127.0.0.1\n")
 
+    def test_net_unix_socket_loopback_interop(self):
+        import socket
+        import threading
+        import time
+
+        src = r"""import std::net;
+import std::os;
+
+fn main() -> i32 provide { net::Net } {
+  str role = os::env("LANG_UNIX_ROLE");
+  str path = os::env("LANG_UNIX_PATH");
+  str cpath = os::env("LANG_UNIX_CLIENT_PATH");
+  if role == "stream_client" {
+    net::Socket s = net::socket_unix(net::KIND_TCP);
+    if !net::is_open(s) {
+      return 1;
+    }
+    if net::connect_unix(s, path, 5000) != 0 {
+      net::close(s);
+      return 2;
+    }
+    if net::send_all(s, "hello-unix", 5000) != 10i64 {
+      net::close(s);
+      return 3;
+    }
+    net::RecvResult r = net::recv(s, 64, 5000);
+    net::close(s);
+    print_str("recv:");
+    print_str(r.data);
+    print_nl();
+    if r.status != 9 {
+      return 4;
+    }
+    return 0;
+  }
+  if role == "stream_server" {
+    net::unix_unlink(path);
+    net::Socket s = net::socket_unix(net::KIND_TCP);
+    if !net::is_open(s) {
+      return 1;
+    }
+    if net::bind_unix(s, path) != 0 || net::listen(s, 8) != 0 {
+      net::close(s);
+      net::unix_unlink(path);
+      return 2;
+    }
+    net::Socket c = net::accept(s, 5000);
+    if !net::is_open(c) {
+      net::close(s);
+      net::unix_unlink(path);
+      return 3;
+    }
+    net::RecvResult r = net::recv(c, 64, 5000);
+    print_str("got:");
+    print_str(r.data);
+    print_nl();
+    i64 sent = net::send_all(c, "bye-unix", 5000);
+    net::close(c);
+    net::close(s);
+    net::unix_unlink(path);
+    if r.status != 10 || sent != 8i64 {
+      return 4;
+    }
+    return 0;
+  }
+  if role == "dgram_client" {
+    net::unix_unlink(cpath);
+    net::Socket s = net::socket_unix(net::KIND_UDP);
+    if !net::is_open(s) {
+      return 1;
+    }
+    if net::bind_unix(s, cpath) != 0 {
+      net::close(s);
+      return 2;
+    }
+    if net::connect_unix(s, path, 5000) != 0 {
+      net::close(s);
+      net::unix_unlink(cpath);
+      return 3;
+    }
+    if net::send(s, "unix-dgram", 5000) != 10i64 {
+      net::close(s);
+      net::unix_unlink(cpath);
+      return 4;
+    }
+    net::RecvResult r = net::recv(s, 64, 5000);
+    net::close(s);
+    net::unix_unlink(cpath);
+    print_str("recv:");
+    print_str(r.data);
+    print_nl();
+    if r.status != 10 {
+      return 5;
+    }
+    return 0;
+  }
+  if role == "dgram_server" {
+    net::unix_unlink(path);
+    net::Socket s = net::socket_unix(net::KIND_UDP);
+    if !net::is_open(s) {
+      return 1;
+    }
+    if net::bind_unix(s, path) != 0 {
+      net::close(s);
+      net::unix_unlink(path);
+      return 2;
+    }
+    net::RecvResult r = net::recv(s, 64, 5000);
+    print_str("got:");
+    print_str(r.data);
+    print_nl();
+    if r.status != 10 {
+      net::close(s);
+      net::unix_unlink(path);
+      return 3;
+    }
+    if net::connect_unix(s, cpath, 5000) != 0 {
+      net::close(s);
+      net::unix_unlink(path);
+      return 4;
+    }
+    i64 sent = net::send(s, "bye-dgram", 5000);
+    net::close(s);
+    net::unix_unlink(path);
+    if sent != 9i64 {
+      return 5;
+    }
+    return 0;
+  }
+  return 9;
+}
+"""
+        with make_temp_dir() as tmp:
+            tmp = Path(tmp)
+            path = tmp / "unix_interop.lore"
+            path.write_text(src, encoding="utf-8")
+            backends = [("vm", None)]
+            native = tmp / "unix_interop_native"
+            bld = run_lang("build", path, "-o", native)
+            self.assertEqual(bld.returncode, 0, bld.stdout + bld.stderr)
+            backends.append(("native", native))
+            clang = shutil.which("clang")
+            qemu = shutil.which("qemu-aarch64-static") or shutil.which(
+                "qemu-aarch64")
+            if clang and qemu:
+                arm_exe = tmp / "unix_interop_a64"
+                arm_bld = run_lang(
+                    "build", "--backend=arm64", "--runtime=shared",
+                    path, "-o", arm_exe,
+                )
+                self.assertEqual(arm_bld.returncode, 0,
+                                 arm_bld.stdout + arm_bld.stderr)
+                backends.append(("arm64", arm_exe))
+
+            def invoke(backend, exe, role, sock, client_sock=""):
+                env = dict(os.environ)
+                env["LANG_UNIX_ROLE"] = role
+                env["LANG_UNIX_PATH"] = str(sock)
+                env["LANG_UNIX_CLIENT_PATH"] = str(client_sock)
+                if backend == "vm":
+                    return [str(BIN), "run", str(path)], env
+                if backend == "native":
+                    return [str(exe)], env
+                return [qemu, str(exe)], env
+
+            def run_sync(backend, exe, role, sock, client_sock=""):
+                cmd, env = invoke(backend, exe, role, sock, client_sock)
+                return subprocess.run(
+                    cmd, cwd=str(LANG_DIR), env=env, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                    timeout=30,
+                )
+
+            def wait_path(p):
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    if p.exists():
+                        return True
+                    time.sleep(0.01)
+                return False
+
+            for backend, exe in backends:
+                spath = tmp / f"{backend}_stream.sock"
+                if spath.exists():
+                    spath.unlink()
+                self.assertLess(len(str(spath)), 108)
+
+                # Lore AF_UNIX stream client -> Python server.
+                ls = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                ls.bind(str(spath))
+                ls.listen(1)
+                errs = []
+
+                def serve_stream():
+                    try:
+                        ls.settimeout(10)
+                        conn, _ = ls.accept()
+                        conn.settimeout(5)
+                        data = conn.recv(64)
+                        if data != b"hello-unix":
+                            raise AssertionError(f"unix server got {data!r}")
+                        conn.sendall(b"pong-unix")
+                        conn.close()
+                    except Exception as exc:  # noqa: BLE001
+                        errs.append(exc)
+                    finally:
+                        ls.close()
+
+                t = threading.Thread(target=serve_stream)
+                t.start()
+                proc = run_sync(backend, exe, "stream_client", spath)
+                t.join(timeout=15)
+                self.assertEqual(errs, [], f"{backend} unix stream: {errs}")
+                self.assertEqual(proc.returncode, 0,
+                                 f"{backend} unix client: {proc.stdout}{proc.stderr}")
+                self.assertEqual(proc.stdout, "recv:pong-unix\n")
+                if spath.exists():
+                    spath.unlink()
+
+                # Python client -> Lore AF_UNIX stream server.
+                cmd, env = invoke(backend, exe, "stream_server", spath)
+                p = subprocess.Popen(
+                    cmd, cwd=str(LANG_DIR), env=env, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                if not wait_path(spath):
+                    p.kill()
+                    out, err = p.communicate(timeout=10)
+                    self.fail(f"{backend} unix server not ready: {out}{err}")
+                conn = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                conn.settimeout(5)
+                deadline = time.time() + 10.0
+                while True:
+                    try:
+                        conn.connect(str(spath))
+                        break
+                    except OSError:
+                        if time.time() >= deadline:
+                            conn.close()
+                            p.kill()
+                            out, err = p.communicate(timeout=10)
+                            self.fail(f"{backend} unix server connect failed: "
+                                      f"{out}{err}")
+                        time.sleep(0.01)
+                conn.sendall(b"hello-unix")
+                reply = conn.recv(64)
+                conn.close()
+                out, err = p.communicate(timeout=10)
+                self.assertEqual(reply, b"bye-unix", f"{backend} unix reply")
+                self.assertEqual(p.returncode, 0,
+                                 f"{backend} unix server: {out}{err}")
+                self.assertEqual(out, "got:hello-unix\n")
+                if spath.exists():
+                    spath.unlink()
+
+                # Lore AF_UNIX datagram client -> Python server.
+                dpath = tmp / f"{backend}_dgram.sock"
+                cpath = tmp / f"{backend}_dgram_client.sock"
+                for qp in (dpath, cpath):
+                    if qp.exists():
+                        qp.unlink()
+                us = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                us.bind(str(dpath))
+                uerrs = []
+
+                def serve_dgram():
+                    try:
+                        us.settimeout(10)
+                        data, addr = us.recvfrom(64)
+                        if data != b"unix-dgram":
+                            raise AssertionError(f"unix dgram got {data!r}")
+                        if not addr:
+                            raise AssertionError("unix dgram missing source")
+                        us.sendto(b"pong-dgram", addr)
+                    except Exception as exc:  # noqa: BLE001
+                        uerrs.append(exc)
+                    finally:
+                        us.close()
+
+                ut = threading.Thread(target=serve_dgram)
+                ut.start()
+                uproc = run_sync(backend, exe, "dgram_client", dpath, cpath)
+                ut.join(timeout=15)
+                self.assertEqual(uerrs, [], f"{backend} unix dgram: {uerrs}")
+                self.assertEqual(uproc.returncode, 0,
+                                 f"{backend} unix dgram client: "
+                                 f"{uproc.stdout}{uproc.stderr}")
+                self.assertEqual(uproc.stdout, "recv:pong-dgram\n")
+                for qp in (dpath, cpath):
+                    if qp.exists():
+                        qp.unlink()
+
+                # Python AF_UNIX datagram client -> Lore server.
+                cmd, env = invoke(backend, exe, "dgram_server", dpath, cpath)
+                dp = subprocess.Popen(
+                    cmd, cwd=str(LANG_DIR), env=env, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                if not wait_path(dpath):
+                    dp.kill()
+                    out, err = dp.communicate(timeout=10)
+                    self.fail(f"{backend} unix dgram server not ready: {out}{err}")
+                dc = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                dc.bind(str(cpath))
+                dc.settimeout(10)
+                dc.sendto(b"unix-dgram", str(dpath))
+                dreply, _ = dc.recvfrom(64)
+                dc.close()
+                out, err = dp.communicate(timeout=10)
+                self.assertEqual(dreply, b"bye-dgram",
+                                 f"{backend} unix dgram server reply")
+                self.assertEqual(dp.returncode, 0,
+                                 f"{backend} unix dgram server: {out}{err}")
+                self.assertEqual(out, "got:unix-dgram\n")
+                for qp in (dpath, cpath):
+                    if qp.exists():
+                        qp.unlink()
+
+    def test_net_dns_resolution_loopback_interop(self):
+        import socket
+        import struct
+        import threading
+
+        qtype_a = 1
+        qtype_aaaa = 28
+
+        def encode_name(name):
+            out = b""
+            for label in name.rstrip(".").split("."):
+                if label:
+                    out += bytes([len(label)]) + label.encode("ascii")
+            return out + b"\x00"
+
+        def parse_query(pkt):
+            if len(pkt) < 12:
+                return None
+            qid, flags, qd, an, ns, ar = struct.unpack_from("!HHHHHH", pkt, 0)
+            pos = 12
+            labels = []
+            while pos < len(pkt):
+                length = pkt[pos]
+                pos += 1
+                if length == 0:
+                    break
+                if length & 0xc0:
+                    return None
+                labels.append(pkt[pos:pos + length].decode("ascii", "replace"))
+                pos += length
+            if pos + 4 > len(pkt):
+                return None
+            qtype, qclass = struct.unpack_from("!HH", pkt, pos)
+            pos += 4
+            return qid, qd, qtype, qclass, ".".join(labels), pkt[12:pos]
+
+        def make_response(query, transport):
+            parsed = parse_query(query)
+            if parsed is None:
+                return None
+            qid, qd, qtype, qclass, name, question = parsed
+            if name == "slow.test":
+                return None
+            if name == "bad.test":
+                flags = 0x8180
+                header = struct.pack("!HHHHHH", (qid + 1) & 0xffff,
+                                     flags, 1, 0, 0, 0)
+                return header + question
+            tc_names = {"trunc.test", "tcptc.test"}
+            if transport == "udp" and name in tc_names:
+                header = struct.pack("!HHHHHH", qid, 0x8380, 1, 0, 0, 0)
+                return header + question
+            if transport == "tcp" and name == "tcptc.test":
+                header = struct.pack("!HHHHHH", qid, 0x8380, 1, 0, 0, 0)
+                return header + question
+            rcodes = {"nx.test": 3, "fail.test": 2, "refused.test": 5}
+            if name in rcodes:
+                header = struct.pack("!HHHHHH", qid,
+                                     0x8180 | rcodes[name], 1, 0, 0, 0)
+                return header + question
+            if name == "nodata.test":
+                header = struct.pack("!HHHHHH", qid, 0x8180, 1, 0, 0, 0)
+                return header + question
+            answers = {
+                "alpha.test": {
+                    qtype_a: bytes([10, 20, 30, 40]),
+                    qtype_aaaa: bytes.fromhex(
+                        "20010db8000000000000000000000001"),
+                },
+                "trunc.test": {qtype_a: bytes([10, 1, 2, 3])},
+                "svc.corp.test": {qtype_a: bytes([10, 9, 8, 7])},
+                "svc": {qtype_a: bytes([10, 4, 4, 4])},
+            }
+            if name not in answers:
+                header = struct.pack("!HHHHHH", qid, 0x8183, 1, 0, 0, 0)
+                return header + question
+            rdata = answers[name].get(qtype)
+            if rdata is None:
+                header = struct.pack("!HHHHHH", qid, 0x8180, 1, 0, 0, 0)
+                return header + question
+            answer = (b"\xc0\x0c" + struct.pack("!HHIH", qtype, 1, 60,
+                                                len(rdata)) + rdata)
+            header = struct.pack("!HHHHHH", qid, 0x8180, 1, 1, 0, 0)
+            return header + question + answer
+
+        src = r"""import std::net;
+import std::os;
+import std::io;
+
+fn main() -> i32 provide { net::Net } {
+  i32 port = io::sr_parse_i32(io::sr_new(os::env("LANG_DNS_PORT"))).value;
+  net::DnsConfig cfg = net::dns_config_default();
+  assert(net::dns_config_add_server(&mut cfg, net::IPV4_LOOPBACK, port) == 0);
+  assert(net::dns_config_set_limits(&mut cfg, 1000, 1, 1) == 0);
+
+  net::Ipv4 a = net::resolve_ipv4(cfg, "alpha.test");
+  assert(a.status == 0 && net::format_ipv4(a.addr) == "10.20.30.40");
+  net::Ipv6 a6 = net::resolve_ipv6(cfg, "alpha.test");
+  assert(a6.status == 0 && net::format_ipv6(a6.addr) == "2001:db8::1");
+  assert(net::resolve_ipv4(cfg, "nx.test").status == net::ERR_DNS_NXDOMAIN);
+  assert(net::resolve_ipv4(cfg, "fail.test").status ==
+         net::ERR_DNS_SERVFAIL);
+  assert(net::resolve_ipv4(cfg, "refused.test").status ==
+         net::ERR_DNS_REFUSED);
+  assert(net::resolve_ipv4(cfg, "nodata.test").status ==
+         net::ERR_DNS_NO_DATA);
+  assert(net::resolve_ipv4(cfg, "bad.test").status ==
+         net::ERR_DNS_PROTOCOL);
+
+  net::Ipv4 tc = net::resolve_ipv4(cfg, "trunc.test");
+  assert(tc.status == 0 && net::format_ipv4(tc.addr) == "10.1.2.3");
+  assert(net::resolve_ipv4(cfg, "tcptc.test").status ==
+         net::ERR_DNS_TRUNCATED);
+
+  net::DnsConfig to = net::dns_config_default();
+  assert(net::dns_config_add_server(&mut to, net::IPV4_LOOPBACK, port) == 0);
+  assert(net::dns_config_set_limits(&mut to, 100, 1, 1) == 0);
+  assert(net::resolve_ipv4(to, "slow.test").status == net::ERR_TIMEOUT);
+
+  net::DnsConfig sr = net::dns_config_default();
+  assert(net::dns_config_add_server(&mut sr, net::IPV4_LOOPBACK, port) == 0);
+  assert(net::dns_config_set_limits(&mut sr, 1000, 1, 2) == 0);
+  assert(net::dns_config_add_search(&mut sr, "corp.test") == 0);
+  assert(net::dns_config_add_search(&mut sr, "other.test") == 0);
+  net::Ipv4 sv = net::resolve_ipv4(sr, "svc");
+  assert(sv.status == 0 && net::format_ipv4(sv.addr) == "10.9.8.7");
+  net::Ipv4 abs = net::resolve_ipv4(sr, "svc.");
+  assert(abs.status == 0 && net::format_ipv4(abs.addr) == "10.4.4.4");
+
+  net::DnsConfig hs = net::dns_config_default();
+  assert(net::dns_config_add_server(&mut hs, net::IPV4_LOOPBACK, port) == 0);
+  assert(net::dns_config_set_limits(&mut hs, 1000, 1, 1) == 0);
+  str hosts = str_concat(
+      "10.77.77.77 host.test alias.test\n",
+      "2001:db8::77 v6host.test\n");
+  assert(net::dns_config_set_hosts(&mut hs, hosts) == 0);
+  net::Ipv4 hv = net::resolve_ipv4(hs, "host.test");
+  assert(hv.status == 0 && net::format_ipv4(hv.addr) == "10.77.77.77");
+  net::Ipv4 ha = net::resolve_ipv4(hs, "alias.test");
+  assert(ha.status == 0 && net::format_ipv4(ha.addr) == "10.77.77.77");
+  net::Ipv6 h6 = net::resolve_ipv6(hs, "v6host.test");
+  assert(h6.status == 0 && net::format_ipv6(h6.addr) == "2001:db8::77");
+  net::Ipv4 fallback = net::resolve_ipv4(hs, "alpha.test");
+  assert(fallback.status == 0 &&
+         net::format_ipv4(fallback.addr) == "10.20.30.40");
+  print_str("dns-loopback-ok\n");
+  return 0;
+}
+"""
+        with make_temp_dir() as tmp:
+            tmp = Path(tmp)
+            path = tmp / "dns_interop.lore"
+            path.write_text(src, encoding="utf-8")
+            backends = [("vm", None)]
+            native = tmp / "dns_interop_native"
+            bld = run_lang("build", path, "-o", native)
+            self.assertEqual(bld.returncode, 0, bld.stdout + bld.stderr)
+            backends.append(("native", native))
+            clang = shutil.which("clang")
+            qemu = shutil.which("qemu-aarch64-static") or shutil.which(
+                "qemu-aarch64")
+            if clang and qemu:
+                arm_exe = tmp / "dns_interop_a64"
+                arm_bld = run_lang(
+                    "build", "--backend=arm64", "--runtime=shared",
+                    path, "-o", arm_exe,
+                )
+                self.assertEqual(arm_bld.returncode, 0,
+                                 arm_bld.stdout + arm_bld.stderr)
+                backends.append(("arm64", arm_exe))
+
+            for backend, exe in backends:
+                tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                tcp.bind(("127.0.0.1", 0))
+                port = tcp.getsockname()[1]
+                tcp.listen(8)
+                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                udp.bind(("127.0.0.1", port))
+                stop = threading.Event()
+                errs = []
+
+                def serve_udp():
+                    try:
+                        udp.settimeout(0.2)
+                        while not stop.is_set():
+                            try:
+                                data, addr = udp.recvfrom(4096)
+                            except socket.timeout:
+                                continue
+                            resp = make_response(data, "udp")
+                            if resp is not None:
+                                udp.sendto(resp, addr)
+                    except Exception as exc:  # noqa: BLE001
+                        if not (stop.is_set() and isinstance(exc, OSError)):
+                            errs.append(exc)
+
+                def serve_tcp():
+                    try:
+                        tcp.settimeout(0.2)
+                        while not stop.is_set():
+                            try:
+                                conn, _ = tcp.accept()
+                            except socket.timeout:
+                                continue
+                            with conn:
+                                conn.settimeout(2)
+                                hdr = b""
+                                while len(hdr) < 2:
+                                    chunk = conn.recv(2 - len(hdr))
+                                    if not chunk:
+                                        break
+                                    hdr += chunk
+                                if len(hdr) != 2:
+                                    continue
+                                mlen = struct.unpack("!H", hdr)[0]
+                                query = b""
+                                while len(query) < mlen:
+                                    chunk = conn.recv(mlen - len(query))
+                                    if not chunk:
+                                        break
+                                    query += chunk
+                                if len(query) != mlen:
+                                    continue
+                                resp = make_response(query, "tcp")
+                                if resp is not None:
+                                    conn.sendall(struct.pack("!H", len(resp)) +
+                                                 resp)
+                    except Exception as exc:  # noqa: BLE001
+                        if not (stop.is_set() and isinstance(exc, OSError)):
+                            errs.append(exc)
+
+                ut = threading.Thread(target=serve_udp)
+                tt = threading.Thread(target=serve_tcp)
+                ut.start()
+                tt.start()
+                try:
+                    if backend == "vm":
+                        cmd = [str(BIN), "run", str(path)]
+                    elif backend == "native":
+                        cmd = [str(exe)]
+                    else:
+                        cmd = [qemu, str(exe)]
+                    env = dict(os.environ)
+                    env["LANG_DNS_PORT"] = str(port)
+                    proc = subprocess.run(
+                        cmd, cwd=str(LANG_DIR), env=env, text=True,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        timeout=30,
+                    )
+                finally:
+                    stop.set()
+                    tcp.close()
+                    udp.close()
+                    ut.join(timeout=5)
+                    tt.join(timeout=5)
+                self.assertEqual(errs, [], f"{backend} dns server: {errs}")
+                self.assertEqual(proc.returncode, 0,
+                                 f"{backend} dns client: "
+                                 f"{proc.stdout}{proc.stderr}")
+                self.assertEqual(proc.stdout, "dns-loopback-ok\n")
+
     def test_http_client_loopback_interop(self):
         import socketserver
         import threading
         import time
 
         src = r"""import std::http;
+import std::net;
 import std::os;
 import std::io;
 import std::text;
@@ -4230,11 +5260,11 @@ fn base_url() -> str {
   return str_concat("http://127.0.0.1:", os::env("LANG_HTTP_PORT"));
 }
 
-fn err_status(url: str, timeout_ms: i32) -> i32 {
+fn err_status(url: str, timeout_ms: i32) -> i32 needs { net::Net } {
   return http::get(url, timeout_ms).status;
 }
 
-fn main() -> i32 {
+fn main() -> i32 provide { net::Net } {
   str base = base_url();
   str host = str_concat("127.0.0.1:", os::env("LANG_HTTP_PORT"));
 
@@ -4605,6 +5635,7 @@ fn main() -> i32 {
         import zlib
 
         src = r"""import std::http;
+import std::net;
 import std::os;
 
 fn base_url() -> str {
@@ -4644,12 +5675,12 @@ fn proxy_client(proxy: str) -> http::Client {
   return http::client_new(o);
 }
 
-fn do_fetch(c: view mut http::Client, path: str) -> http::Response {
+fn do_fetch(c: view mut http::Client, path: str) -> http::Response needs { net::Net } {
   return http::client_fetch(c,
       http::request_get(str_concat(base_url(), path), 5000));
 }
 
-fn main() -> i32 {
+fn main() -> i32 provide { net::Net } {
   str b = base_url();
 
   // Redirect policy: multi-hop, single-hop, max hops, loops, safety checks.
@@ -5162,7 +6193,7 @@ fn handle(method: str, target: str, path: str, headers: str, body: str,
   return br.bytes;
 }
 
-fn main() -> i32 {
+fn main() -> i32 provide { net::Net } {
   str role = os::env("LANG_HTTP_SERVER_ROLE");
   i32 port = io::sr_parse_i32(
       io::sr_new(os::env("LANG_HTTP_SERVER_PORT"))).value;
@@ -5568,6 +6599,597 @@ fn main() -> i32 {
                                  f"{backend} server slow: {out}{err}")
                 self.assertEqual(out, "slow-ok\n")
 
+    def test_http_keepalive_pipeline_loopback_interop(self):
+        import socketserver
+        import threading
+
+        src = r"""import std::http;
+import std::net;
+import std::os;
+import std::text;
+
+fn base_url() -> str {
+  return str_concat("http://127.0.0.1:", os::env("LANG_HTTP_PORT"));
+}
+
+fn path_req(path: str) -> http::Request {
+  return http::request_get(str_concat(base_url(), path), 5000);
+}
+
+fn conn_id(r: http::Response) -> str {
+  return http::response_header_get(r, "x-conn").value;
+}
+
+fn main() -> i32 provide { net::Net } {
+  http::ClientOptions o = http::client_options_default();
+  assert(http::client_options_set_keep_alive(&mut o, true, 4) == http::OK);
+  http::Client c = http::client_new(o);
+  assert(!http::client_connection_open(&c));
+  http::Response r1 = http::client_fetch(&mut c, path_req("/one"));
+  assert(r1.status == http::OK && r1.code == 200 && r1.body == "one");
+  assert(http::client_connection_open(&c));
+  str id1 = conn_id(r1);
+  assert(str_len(id1) > 0usize);
+  http::Response r2 = http::client_fetch(&mut c, path_req("/two"));
+  assert(r2.status == http::OK && r2.code == 200 && r2.body == "two");
+  assert(conn_id(r2) == id1);
+  assert(http::client_connection_open(&c));
+
+  http::Request[8] reqs = [
+    path_req("/p1"), path_req("/p2"), path_req("/p3"),
+    path_req("/unused"), path_req("/unused"), path_req("/unused"),
+    path_req("/unused"), path_req("/unused"),
+  ];
+  http::PipelineBatch pb = http::client_pipeline(&mut c, reqs, 3);
+  assert(pb.status == http::OK);
+  assert(pb.responses[0].status == http::OK &&
+         pb.responses[0].body == "p1");
+  assert(pb.responses[1].status == http::OK &&
+         pb.responses[1].body == "p2");
+  assert(pb.responses[2].status == http::OK &&
+         pb.responses[2].body == "p3");
+  assert(conn_id(pb.responses[0]) == id1);
+  assert(conn_id(pb.responses[1]) == id1);
+  assert(conn_id(pb.responses[2]) == id1);
+  assert(http::client_connection_open(&c));
+
+  http::Response rc = http::client_fetch(&mut c, path_req("/close"));
+  assert(rc.status == http::OK && rc.code == 200 && rc.body == "closed");
+  assert(!http::client_connection_open(&c));
+  http::Response rn = http::client_fetch(&mut c, path_req("/one"));
+  assert(rn.status == http::OK && rn.code == 200 && rn.body == "one");
+  assert(conn_id(rn) != id1);
+  assert(http::client_connection_open(&c));
+  assert(http::client_close(&mut c) == http::OK);
+  assert(!http::client_connection_open(&c));
+
+  http::Response ro = http::client_fetch(&mut c, path_req("/old"));
+  assert(ro.status == http::OK && ro.code == 200 && ro.body == "old");
+  assert(!http::client_connection_open(&c));
+
+  http::ClientOptions bad = http::client_options_default();
+  assert(http::client_options_set_keep_alive(&mut bad, true, 4) ==
+         http::OK);
+  assert(http::client_options_set_cookies(&mut bad, true) == http::OK);
+  http::Client bc = http::client_new(bad);
+  http::PipelineBatch bp = http::client_pipeline(&mut bc, reqs, 1);
+  assert(bp.status == http::ERR_UNSUPPORTED);
+  http::Client kc = http::client_default();
+  http::PipelineBatch kp = http::client_pipeline(&mut kc, reqs, 1);
+  assert(kp.status == http::ERR_INVALID);
+
+  // Bounded pipeline failure: first response says Connection: close while
+  // more responses are expected, so the batch and connection close fail-closed.
+  http::ClientOptions po = http::client_options_default();
+  assert(http::client_options_set_keep_alive(&mut po, true, 4) ==
+         http::OK);
+  http::Client pc = http::client_new(po);
+  http::Request[8] closer = [
+    path_req("/close"), path_req("/p1"), path_req("/unused"),
+    path_req("/unused"), path_req("/unused"), path_req("/unused"),
+    path_req("/unused"), path_req("/unused"),
+  ];
+  http::PipelineBatch pbad = http::client_pipeline(&mut pc, closer, 2);
+  assert(pbad.status == http::ERR_PROTOCOL);
+  assert(!http::client_connection_open(&pc));
+
+  print_str("http-keepalive-ok");
+  print_nl();
+  return 0;
+}
+"""
+
+        class Reader:
+            def __init__(self, conn):
+                self.conn = conn
+                self.buf = b""
+
+            def need(self, n):
+                while len(self.buf) < n:
+                    chunk = self.conn.recv(65536)
+                    if not chunk:
+                        raise EOFError("unexpected eof")
+                    self.buf += chunk
+                out = self.buf[:n]
+                self.buf = self.buf[n:]
+                return out
+
+            def line(self):
+                while b"\r\n" not in self.buf:
+                    chunk = self.conn.recv(65536)
+                    if not chunk:
+                        raise EOFError("unexpected eof in line")
+                    self.buf += chunk
+                idx = self.buf.index(b"\r\n")
+                out = self.buf[:idx]
+                self.buf = self.buf[idx + 2:]
+                return out
+
+            def request(self):
+                line = self.line().decode("latin1")
+                parts = line.split(" ")
+                if len(parts) != 3:
+                    raise ValueError("bad request line")
+                method, target, version = parts
+                headers = {}
+                while True:
+                    ln = self.line()
+                    if ln == b"":
+                        break
+                    k, v = ln.split(b":", 1)
+                    headers[k.decode("latin1").lower()] = \
+                        v.decode("latin1").strip()
+                cl = int(headers.get("content-length", "0") or "0")
+                body = self.need(cl) if cl else b""
+                return method, target, version, headers, body
+
+        class KeepAliveHandler(socketserver.BaseRequestHandler):
+            def handle(self):
+                conn = self.request
+                conn.settimeout(5)
+                with self.server.lock:
+                    self.server.conn_seq += 1
+                    cid = self.server.conn_seq
+                rd = Reader(conn)
+                try:
+                    while True:
+                        try:
+                            method, target, version, headers, body = \
+                                rd.request()
+                        except (EOFError, OSError):
+                            return
+                        if (version != "HTTP/1.1" or
+                                headers.get("host") !=
+                                f"127.0.0.1:{self.server.server_address[1]}" or
+                                headers.get("connection", "").lower() !=
+                                "keep-alive"):
+                            conn.sendall(
+                                b"HTTP/1.1 400 Bad\r\n"
+                                b"Connection: close\r\n"
+                                b"Content-Length: 0\r\n\r\n")
+                            return
+                        path = target.split("?", 1)[0]
+                        if path == "/old":
+                            conn.sendall(
+                                b"HTTP/1.0 200 OK\r\nContent-Length: 3\r\n\r\n"
+                                b"old")
+                            return
+                        if path == "/close":
+                            body_out = b"closed"
+                            conn.sendall(
+                                b"HTTP/1.1 200 OK\r\n"
+                                + f"X-Conn: {cid}\r\n".encode()
+                                + b"Connection: close\r\n"
+                                + f"Content-Length: {len(body_out)}\r\n"
+                                  .encode()
+                                + b"\r\n" + body_out)
+                            return
+                        mapping = {
+                            "/one": b"one",
+                            "/two": b"two",
+                            "/p1": b"p1",
+                            "/p2": b"p2",
+                            "/p3": b"p3",
+                        }
+                        if path in mapping:
+                            body_out = mapping[path]
+                            conn.sendall(
+                                b"HTTP/1.1 200 OK\r\n"
+                                + f"X-Conn: {cid}\r\n".encode()
+                                + b"Connection: keep-alive\r\n"
+                                + f"Content-Length: {len(body_out)}\r\n"
+                                  .encode()
+                                + b"\r\n" + body_out)
+                        else:
+                            conn.sendall(
+                                b"HTTP/1.1 404 Not Found\r\n"
+                                b"Connection: close\r\n"
+                                b"Content-Length: 0\r\n\r\n")
+                            return
+                except OSError:
+                    return
+
+        class KeepAliveServer(socketserver.ThreadingTCPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        server = KeepAliveServer(("127.0.0.1", 0), KeepAliveHandler)
+        server.conn_seq = 0
+        server.lock = threading.Lock()
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with make_temp_dir() as tmp:
+                tmp = Path(tmp)
+                path = tmp / "http_keepalive.lore"
+                path.write_text(src, encoding="utf-8")
+                backends = [("vm", None)]
+                native = tmp / "http_keepalive_native"
+                bld = run_lang("build", path, "-o", native)
+                self.assertEqual(bld.returncode, 0, bld.stdout + bld.stderr)
+                backends.append(("native", native))
+                clang = shutil.which("clang")
+                qemu = shutil.which("qemu-aarch64-static") or shutil.which(
+                    "qemu-aarch64")
+                if clang and qemu:
+                    arm_exe = tmp / "http_keepalive_a64"
+                    arm_bld = run_lang(
+                        "build", "--backend=arm64", "--runtime=shared",
+                        path, "-o", arm_exe,
+                    )
+                    self.assertEqual(arm_bld.returncode, 0,
+                                     arm_bld.stdout + arm_bld.stderr)
+                    backends.append(("arm64", arm_exe))
+                for backend, exe in backends:
+                    env = dict(os.environ)
+                    env["LANG_HTTP_PORT"] = str(port)
+                    if backend == "vm":
+                        cmd = [str(BIN), "run", str(path)]
+                    elif backend == "native":
+                        cmd = [str(exe)]
+                    else:
+                        cmd = [qemu, str(exe)]
+                    proc = subprocess.run(
+                        cmd, cwd=str(LANG_DIR), env=env, text=True,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        timeout=60,
+                    )
+                    self.assertEqual(
+                        proc.returncode, 0,
+                        f"{backend} http keepalive failed: "
+                        f"{proc.stdout}{proc.stderr}",
+                    )
+                    self.assertEqual(proc.stdout, "http-keepalive-ok\n",
+                                     f"{backend} keepalive stdout")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_http_concurrent_server_loopback_interop(self):
+        import socket
+        import threading
+        import time
+
+        src = r"""import std::http;
+import std::net;
+import std::os;
+import std::io;
+import std::sync;
+import std::tasks;
+
+global CONC_ACTIVE: atomic[i32] = atomic_new[i32](0);
+global CONC_SAW: atomic[i32] = atomic_new[i32](0);
+global DRAIN_SHUTDOWN: atomic[i32] = atomic_new[i32](0);
+
+fn conc_handle(method: str, target: str, path: str, headers: str,
+               body: str, keep_alive: bool) -> str {
+  sync::atomic_i32_fetch_add(CONC_ACTIVE, 1, sync::ORDERING_ACQREL);
+  if path == "/shutdown" {
+    sync::atomic_i32_store(DRAIN_SHUTDOWN, 1, sync::ORDERING_RELEASE);
+  }
+  if path == "/sync" {
+    i32 spins = 0;
+    while spins < 100 {
+      if sync::atomic_i32_load(CONC_ACTIVE, sync::ORDERING_ACQUIRE) >= 2 {
+        sync::atomic_i32_store(CONC_SAW, 1, sync::ORDERING_RELEASE);
+        break;
+      }
+      tasks::sleep_millis(10i64);
+      spins = spins + 1;
+    }
+  }
+  http::ServerResponse r = http::server_response_new(200);
+  assert(http::server_response_add_header(&mut r, "X-Server", "conc") ==
+         http::OK);
+  assert(http::server_response_set_body(&mut r, "ok") == http::OK);
+  http::BuildResult br = http::build_response_auto(
+      r, method, keep_alive, 0i64, "ConcTest");
+  assert(br.status == http::OK);
+  sync::atomic_i32_fetch_sub(CONC_ACTIVE, 1, sync::ORDERING_ACQREL);
+  return br.bytes;
+}
+
+fn main() -> i32 provide { net::Net } {
+  str role = os::env("LANG_HTTP_CONC_ROLE");
+  i32 port = io::sr_parse_i32(
+      io::sr_new(os::env("LANG_HTTP_CONC_PORT"))).value;
+  if role == "concurrent" {
+    net::Socket ls = http::listen("127.0.0.1", port, 8);
+    if !net::is_open(ls) {
+      print_str("listen-fail");
+      print_nl();
+      return 1;
+    }
+    atomic[i32] shutdown = sync::atomic_i32(0);
+    http::ServeResult sr = http::serve_concurrent(
+        ls, 5000, 2, 1, 2, shutdown, conc_handle);
+    io::write_str("conc status=");
+    io::write_i32(sr.status);
+    io::write_str(" accepted=");
+    io::write_i32(sr.accepted);
+    io::write_str(" requests=");
+    io::write_i32(sr.requests);
+    io::write_str(" saw=");
+    io::write_i32(sync::atomic_i32_load(CONC_SAW,
+                                        sync::ORDERING_ACQUIRE));
+    print_nl();
+    return 0;
+  }
+  if role == "drain" {
+    net::Socket ls = http::listen("127.0.0.1", port, 8);
+    if !net::is_open(ls) {
+      print_str("listen-fail");
+      print_nl();
+      return 1;
+    }
+    http::ServeResult sr = http::serve_concurrent(
+        ls, 800, 4, 4, 2, DRAIN_SHUTDOWN, conc_handle);
+    io::write_str("drain status=");
+    io::write_i32(sr.status);
+    io::write_str(" accepted=");
+    io::write_i32(sr.accepted);
+    io::write_str(" requests=");
+    io::write_i32(sr.requests);
+    print_nl();
+    return 0;
+  }
+  return 9;
+}
+"""
+
+        class Reader:
+            def __init__(self, conn):
+                self.conn = conn
+                self.buf = b""
+
+            def line(self):
+                while b"\r\n" not in self.buf:
+                    chunk = self.conn.recv(65536)
+                    if not chunk:
+                        raise EOFError("unexpected eof in line")
+                    self.buf += chunk
+                idx = self.buf.index(b"\r\n")
+                out = self.buf[:idx]
+                self.buf = self.buf[idx + 2:]
+                return out
+
+            def response(self, method="GET"):
+                status_line = self.line().decode("latin1")
+                parts = status_line.split(" ", 2)
+                if len(parts) < 2 or parts[0] != "HTTP/1.1":
+                    raise AssertionError(f"bad status line {status_line!r}")
+                code = int(parts[1])
+                headers = {}
+                while True:
+                    ln = self.line()
+                    if ln == b"":
+                        break
+                    k, v = ln.split(b":", 1)
+                    headers[k.decode("latin1").lower()] = \
+                        v.decode("latin1").strip()
+                cl = int(headers.get("content-length", "0") or "0")
+                body = self.buf[:cl]
+                self.buf = self.buf[cl:]
+                while len(body) < cl:
+                    more = self.conn.recv(cl - len(body))
+                    if not more:
+                        raise AssertionError("truncated body")
+                    body += more
+                return code, headers, body
+
+        def free_port():
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            s.close()
+            return port
+
+        def connect_retry(port, deadline=10.0):
+            end = time.time() + deadline
+            while time.time() < end:
+                try:
+                    c = socket.create_connection(
+                        ("127.0.0.1", port), timeout=1.0)
+                    c.settimeout(5.0)
+                    return c
+                except OSError:
+                    time.sleep(0.02)
+            raise AssertionError("server not reachable")
+
+        def invoke(backend, exe, role, port):
+            env = dict(os.environ)
+            env["LANG_HTTP_CONC_ROLE"] = role
+            env["LANG_HTTP_CONC_PORT"] = str(port)
+            if backend == "vm":
+                cmd = [str(BIN), "run", str(path)]
+            elif backend == "native":
+                cmd = [str(exe)]
+            else:
+                cmd = [qemu, str(exe)]
+            return cmd, env
+
+        with make_temp_dir() as tmp:
+            tmp = Path(tmp)
+            path = tmp / "http_conc.lore"
+            path.write_text(src, encoding="utf-8")
+            backends = [("vm", None)]
+            native = tmp / "http_conc_native"
+            bld = run_lang("build", path, "-o", native)
+            self.assertEqual(bld.returncode, 0, bld.stdout + bld.stderr)
+            backends.append(("native", native))
+            clang = shutil.which("clang")
+            qemu = shutil.which("qemu-aarch64-static") or shutil.which(
+                "qemu-aarch64")
+            if clang and qemu:
+                arm_exe = tmp / "http_conc_a64"
+                arm_bld = run_lang(
+                    "build", "--backend=arm64", "--runtime=shared",
+                    path, "-o", arm_exe,
+                )
+                self.assertEqual(arm_bld.returncode, 0,
+                                 arm_bld.stdout + arm_bld.stderr)
+                backends.append(("arm64", arm_exe))
+
+            for backend, exe in backends:
+                # Two simultaneous connections must be handled by two workers.
+                port = free_port()
+                cmd, env = invoke(backend, exe, "concurrent", port)
+                p = subprocess.Popen(
+                    cmd, cwd=str(LANG_DIR), env=env, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                try:
+                    results = [None, None]
+
+                    def one(idx):
+                        try:
+                            c = connect_retry(port)
+                            try:
+                                c.sendall(
+                                    b"GET /sync HTTP/1.1\r\n"
+                                    b"Host: 127.0.0.1\r\n"
+                                    b"Connection: close\r\n\r\n")
+                                rd = Reader(c)
+                                results[idx] = rd.response()
+                            finally:
+                                c.close()
+                        except Exception as exc:
+                            results[idx] = exc
+
+                    threads = [threading.Thread(target=one, args=(i,))
+                               for i in range(2)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=15)
+                    for r in results:
+                        if isinstance(r, Exception):
+                            raise AssertionError(
+                                f"{backend} concurrent client error: {r}")
+                        code, hdrs, body = r
+                        self.assertEqual(code, 200)
+                        self.assertEqual(body, b"ok")
+                        self.assertEqual(hdrs.get("x-server"), "conc")
+                        self.assertEqual(hdrs.get("server"), "ConcTest")
+                        self.assertEqual(
+                            hdrs.get("date"), "Thu, 01 Jan 1970 00:00:00 GMT")
+                except Exception:
+                    p.kill()
+                    p.communicate(timeout=10)
+                    raise
+                out, err = p.communicate(timeout=20)
+                self.assertEqual(p.returncode, 0,
+                                 f"{backend} concurrent server: {out}{err}")
+                self.assertEqual(
+                    out, "conc status=0 accepted=2 requests=2 saw=1\n",
+                    f"{backend} concurrent server output")
+
+                # Graceful shutdown flag stops accept, closes keep-alive
+                # connection after its request, and reports OK.
+                port = free_port()
+                cmd, env = invoke(backend, exe, "drain", port)
+                p = subprocess.Popen(
+                    cmd, cwd=str(LANG_DIR), env=env, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+                try:
+                    c = connect_retry(port)
+                    try:
+                        c.sendall(
+                            b"GET /shutdown HTTP/1.1\r\n"
+                            b"Host: 127.0.0.1\r\n\r\n")
+                        rd = Reader(c)
+                        code, hdrs, body = rd.response()
+                        self.assertEqual(code, 200)
+                        self.assertEqual(body, b"ok")
+                        self.assertEqual(hdrs.get("connection"),
+                                         "keep-alive")
+                        c.settimeout(3.0)
+                        data = c.recv(64)
+                        self.assertEqual(data, b"",
+                                         f"{backend} expected eof on drain")
+                    finally:
+                        c.close()
+                except Exception:
+                    p.kill()
+                    p.communicate(timeout=10)
+                    raise
+                out, err = p.communicate(timeout=20)
+                self.assertEqual(p.returncode, 0,
+                                 f"{backend} drain server: {out}{err}")
+                self.assertEqual(
+                    out, "drain status=0 accepted=1 requests=1\n",
+                    f"{backend} drain server output")
+
+    def test_net_http_effects_capability_enforced(self):
+        with make_temp_dir() as tmp:
+            tmp = Path(tmp)
+            bad = tmp / "bad_net.lore"
+            bad.write_text(
+                "import std::net;\n"
+                "fn main() -> i32 {\n"
+                "  net::Socket s = net::socket(net::KIND_TCP);\n"
+                "  net::close(s);\n"
+                "  return 0;\n"
+                "}\n", encoding="utf-8")
+            proc = run_lang("check", bad)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("E0370", proc.stdout + proc.stderr)
+            self.assertIn("net__Net", proc.stdout + proc.stderr)
+
+            bad_http = tmp / "bad_http.lore"
+            bad_http.write_text(
+                "import std::http;\n"
+                "fn main() -> i32 {\n"
+                "  return http::get(\"http://127.0.0.1/\", 100).status;\n"
+                "}\n", encoding="utf-8")
+            proc2 = run_lang("check", bad_http)
+            self.assertNotEqual(proc2.returncode, 0)
+            self.assertIn("E0370", proc2.stdout + proc2.stderr)
+
+            pure = tmp / "pure_net.lore"
+            pure.write_text(
+                "import std::net;\n"
+                "fn main() -> i32 {\n"
+                "  net::Ipv4 ip = net::parse_ipv4(\"127.0.0.1\");\n"
+                "  return ip.status;\n"
+                "}\n", encoding="utf-8")
+            proc3 = run_lang("check", pure)
+            self.assertEqual(proc3.returncode, 0,
+                             proc3.stdout + proc3.stderr)
+
+            good = tmp / "good_net.lore"
+            good.write_text(
+                "import std::net;\n"
+                "fn main() -> i32 provide { net::Net } {\n"
+                "  net::Socket s = net::socket(net::KIND_TCP);\n"
+                "  return net::close(s);\n"
+                "}\n", encoding="utf-8")
+            proc4 = run_lang("check", good)
+            self.assertEqual(proc4.returncode, 0,
+                             proc4.stdout + proc4.stderr)
+
     def test_namespaced_drivers_build(self):
         # Every stdlib module is native-buildable, including core/collections
         # array-returning helpers (fixed-size array returns landed).
@@ -5582,8 +7204,9 @@ fn main() -> i32 {
                      "toml_schema", "toml_schema_more",
                      "toml_stream", "toml_schema_ext",
                      "json_writer", "json_dom", "json_dom_limits", "csv_writer", "csv_config", "regex_more", "regex_unicode",
+                     "regex_ext", "zstd_stream", "csv_feed", "toml_builder",
                      "proptest", "proptest_more", "verify", "time",
-                     "time_more", "net", "net_v6", "http", "os",
+                     "time_more", "net", "net_v6", "net_unix_dns", "http", "os",
                      "os_exit", "os_fs", "os_fd", "io_traits", "heap_containers",
                      "generic_containers", "hash_containers", "sync", "tasks"]
         with make_temp_dir() as tmp:
@@ -5835,7 +7458,12 @@ fn main() -> i32 {
         self.assertIn("assertion failed", proc.stderr)
         self.assertIn("assert_eq_i32", proc.stderr)
         self.assertIn("expected=1 actual=2 diff=+1", proc.stderr)
-        self.assertIn("driver_testing_fail.lore:3:", proc.stderr)
+        self.assertIn("driver_testing_fail.lore:", proc.stderr)
+        # Native default reports the assertion helper frame and main frame;
+        # the legacy VM's caller-span line is only present when built WITH_VM=1.
+        if vm_available():
+            vm_proc = run_lang("run", "--vm", TESTS / "driver_testing_fail.lore")
+            self.assertIn("driver_testing_fail.lore:3:", vm_proc.stderr)
 
     def test_assertion_diff_diagnostics_vm_and_native(self):
         src = """\
@@ -5871,6 +7499,10 @@ test "bool diff" {
             for flag in ("--vm", "--native"):
                 with self.subTest(engine=flag):
                     proc = run_lang("test", flag, "--json", path)
+                    if flag == "--vm" and not vm_available():
+                        self.assertEqual(proc.returncode, 2, proc.stderr)
+                        self.assertIn("VM engine is not available", proc.stderr)
+                        continue
                     self.assertEqual(proc.returncode, 1, proc.stderr)
                     doc = json.loads(proc.stdout)
                     self.assertEqual(doc["failed"], 5)

@@ -1,6 +1,6 @@
 /* Lang CLI scaffold.
  *
- * Implemented commands: version, help, check (driver), run (VM), build
+ * Implemented commands: version, help, check (driver), run (native; opt-in VM), build
  * (IR -> direct x86-64 / LLVM), verify (contracts/refinements), fmt, lint, fix, pkg,
  * lsp, test (in-language tests on VM/native; directories delegate to the
  * conformance runner), qe-demo (query-engine smoke).
@@ -20,6 +20,7 @@
 #include "lsp/lsp.h"
 #include "pkg/pkg.h"
 #include "query/qe.h"
+#include "query/source_graph.h"
 #include "store/sha256.h"
 #include "tools/audit.h"
 #include "tools/doc.h"
@@ -27,7 +28,9 @@
 #include "tools/fmt.h"
 #include "tools/lint.h"
 #include "verify/verify.h"
+#ifdef LANG_ENABLE_VM
 #include "vm/vm.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -64,6 +67,22 @@ static int flush_stdout_main(const char *what) {
   return 0;
 }
 
+/* Enable the process source query graph for CLI commands that read sources
+ * through the shared loader. Store location: LANG_STORE, else .lang/store. */
+static void cli_source_graph_enable(int enabled) {
+  if (!enabled) {
+    return;
+  }
+  const char *store_dir = getenv("LANG_STORE");
+  if (store_dir == NULL || store_dir[0] == '\0') {
+    store_dir = ".lang/store";
+  }
+  LangSourceGraph *g = lang_sgraph_new(store_dir, "source-v1");
+  if (g != NULL) {
+    lang_sgraph_activate(g);
+  }
+}
+
 /* Parse a strictly decimal positive integer flag value (for --pgo-runs). */
 static int parse_positive_int_flag(const char *text, int *out) {
   if (text == NULL || text[0] == '\0') {
@@ -96,6 +115,60 @@ static int is_planned(const char *cmd) {
   return 0;
 }
 
+/* Execution engine selection. The native direct backend is the default for
+ * `lang run` and in-language `lang test`; the tree-walking VM is opt-in legacy
+ * (`--vm`/`--engine=vm`/`LANG_ENGINE=vm`) and is only usable when the compiler
+ * is built with `make WITH_VM=1`. */
+static int engine_vm_available(void) {
+#ifdef LANG_ENABLE_VM
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+static int parse_engine_name(const char *value, int *out_native) {
+  if (value == NULL) {
+    return -1;
+  }
+  if (strcmp(value, "native") == 0 || strcmp(value, "direct") == 0) {
+    *out_native = 1;
+    return 0;
+  }
+  if (strcmp(value, "vm") == 0) {
+    *out_native = 0;
+    return 0;
+  }
+  return -1;
+}
+
+static int default_engine_native(int *out_native) {
+  const char *env = getenv("LANG_ENGINE");
+  if (env == NULL || env[0] == '\0') {
+    *out_native = 1;
+    return 0;
+  }
+  if (parse_engine_name(env, out_native) != 0) {
+    fprintf(stderr,
+            "lang: error: invalid LANG_ENGINE value '%s' (expected native "
+            "or vm)\n",
+            env);
+    return -1;
+  }
+  return 0;
+}
+
+static int require_engine_available(int native) {
+  if (!native && !engine_vm_available()) {
+    fprintf(stderr,
+            "lang: error: VM engine is not available in this build (native "
+            "direct is the default; build with `make WITH_VM=1` to enable "
+            "the legacy VM)\n");
+    return -1;
+  }
+  return 0;
+}
+
 static void print_help(FILE *out) {
   fprintf(out,
           "lang %s — systems language scaffold\n"
@@ -107,7 +180,9 @@ static void print_help(FILE *out) {
           "  check [--json] [--jobs N] [--no-cache] <path>\n"
           "                                   lex/parse/typecheck file or package\n"
           "  own [--json] <file>              ownership/origin/linearity check\n"
-          "  run [--json] <file>              execute on the VM (traps exit 101)\n"
+          "  run [--json] [--vm|--native] <file> [args...]\n"
+          "                                   execute natively (direct; traps exit 101;\n"
+          "                                   --vm selects the opt-in legacy VM)\n"
           "  build [-O0..-O3] [--jobs N] [--no-cache] [--cache-dir DIR]\n"
           "        [--cache-report PATH] [--backend=direct|arm64|fast|llvm|riscv64|lean-x64] [--emit=ir|ir-json|asm|obj|elf|pie|shared|c-header]\n"
           "        (fast accepts --target=x86_64|aarch64; aarch64 selects the fast ARM64 slice)\n"
@@ -205,10 +280,11 @@ static void print_help(FILE *out) {
           "  test [--json] [--vm|--native|--engine=vm|native] [--filter SUBSTR]\n"
           "       [--layout=decl|compact] [--seed N]\n"
           "       [--list] [--changed|--all] [--cache-dir DIR] <file.lore>...\n"
-          "                                   run in-language tests (VM or direct\n"
-          "                                   native executable); --list prints\n"
-          "                                   selected tests, --changed skips tests\n"
-          "                                   whose source/import receipt is unchanged\n"
+          "                                   run in-language tests (native direct\n"
+          "                                   default; opt-in legacy VM); --list\n"
+          "                                   prints selected tests, --changed skips\n"
+          "                                   tests whose source/import receipt is\n"
+          "                                   unchanged\n"
           "  test [--json] [dirs...]          conformance runner (delegates)\n"
           "  stdlib-cache <build|verify|list> [--json] [options]\n"
           "                                   precompiled stdlib interface cache\n"
@@ -258,14 +334,21 @@ static const char *command_help_text(const char *cmd) {
           "exit codes: 0 success, 1 ownership failure, 2 usage error\n"
           ""},
     {"run",
-        "lang run - execute a program on the VM\n"
+        "lang run - compile and execute a program with the native direct backend\n"
+          "           (or the opt-in legacy VM with --vm / LANG_ENGINE=vm)\n"
           "\n"
-          "usage: lang run [--json] [--layout=decl|compact] <file> [program args...]\n"
+          "usage: lang run [--json] [--native|--vm|--engine=vm|native]\n"
+          "                [--layout=decl|compact] <file> [program args...]\n"
           "\n"
           "options:\n"
           "  --json       print schema_version 1 JSON diagnostics\n"
+          "  --native     use the native direct backend (default)\n"
+          "  --vm         use the legacy VM (requires make WITH_VM=1; fail-closed)\n"
+          "  --engine E   select native or vm\n"
           "  --layout M   aggregate layout mode: decl or compact\n"
           "  --help, -h   show this help\n"
+          "\n"
+          "LANG_ENGINE=native|vm selects the default engine when no flag is given.\n"
           "\n"
           "exit codes: 0 success, 1 runtime failure, 2 usage error, 101 trap\n"
           ""},
@@ -282,7 +365,8 @@ static const char *command_help_text(const char *cmd) {
           "  --no-cache                disable build cache reads and writes\n"
           "  --cache-dir DIR           set build cache directory\n"
           "  --cache-report PATH       write deterministic cache report JSON\n"
-          "  --backend=direct|arm64|fast|llvm|riscv64|lean-x64\n"
+          "  --backend=direct|arm64|fast|llvm|riscv64|lean-x64|auto\n"
+          "          [--fallback=native|direct|fast|none]\n"
           "  --emit=ir|ir-json|asm|obj|elf|pie|shared|c-header\n"
           "  --min-size                enable size-focused passes\n"
           "  --layout=decl|compact     select aggregate layout mode\n"
@@ -484,7 +568,8 @@ static const char *command_help_text(const char *cmd) {
           "\n"
           "options:\n"
           "  --json                      print schema_version 1 JSON\n"
-          "  --vm, --native              select VM or native execution engine\n"
+          "  --native, --vm              select native (default) or legacy VM\n"
+          "                              engine (--vm requires make WITH_VM=1)\n"
           "  --engine=vm|native          set execution engine\n"
           "  --filter SUBSTR             select tests by name substring\n"
           "  --layout=decl|compact       select aggregate layout mode\n"
@@ -939,12 +1024,37 @@ static int set_layout_flag(const char *value, const char *cmd) {
 
 static int cmd_run(int argc, char **argv) {
   int json = 0;
+  int native = -1;
   const char *path = NULL;
   const char *prog_args[256];
   int nprog_args = 0;
   for (int i = 0; i < argc; i++) {
     if (is_flag(argv[i], "--json")) {
       json = 1;
+    } else if (is_flag(argv[i], "--native")) {
+      native = 1;
+    } else if (is_flag(argv[i], "--vm")) {
+      native = 0;
+    } else if (strncmp(argv[i], "--engine=", 9) == 0) {
+      if (parse_engine_name(argv[i] + 9, &native) != 0) {
+        fprintf(stderr,
+                "lang: error: invalid --engine value '%s' (expected vm or "
+                "native)\n",
+                argv[i] + 9);
+        return 2;
+      }
+    } else if (strcmp(argv[i], "--engine") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: --engine requires vm or native\n");
+        return 2;
+      }
+      if (parse_engine_name(argv[++i], &native) != 0) {
+        fprintf(stderr,
+                "lang: error: invalid --engine value '%s' (expected vm or "
+                "native)\n",
+                argv[i]);
+        return 2;
+      }
     } else if (strncmp(argv[i], "--layout=", 9) == 0) {
       int lrc = set_layout_flag(argv[i] + 9, "run");
       if (lrc != 0) {
@@ -975,19 +1085,27 @@ static int cmd_run(int argc, char **argv) {
     fprintf(stderr, "lang: error: missing input file for 'run'\n");
     return 2;
   }
-  if (nprog_args == 0) {
-    const char *one[1];
-    one[0] = path;
-    return lang_vm_run_file_args(path, json, 1, one);
-  }
-  {
-    const char *all[257];
-    all[0] = path;
-    for (int i = 0; i < nprog_args; i++) {
-      all[i + 1] = prog_args[i];
+  if (native < 0) {
+    if (default_engine_native(&native) != 0) {
+      return 2;
     }
-    return lang_vm_run_file_args(path, json, nprog_args + 1, all);
   }
+  if (require_engine_available(native) != 0) {
+    return 2;
+  }
+  const char *all[257];
+  all[0] = path;
+  for (int i = 0; i < nprog_args; i++) {
+    all[i + 1] = prog_args[i];
+  }
+  if (native) {
+    return lang_run_native_file_args(path, json, nprog_args + 1, all);
+  }
+#ifdef LANG_ENABLE_VM
+  return lang_vm_run_file_args(path, json, nprog_args + 1, all);
+#else
+  return 2;
+#endif
 }
 
 /* `lang build --emit=pie`: emit a direct x86-64 relocatable object to a
@@ -1151,6 +1269,7 @@ static int cmd_build(int argc, char **argv) {
   const char *out = NULL;
   const char *emit = NULL;
   const char *backend = NULL;
+  const char *fallback = NULL;
   int opt = 0;
   int opt_seen = 0;
   int json = 0;
@@ -1534,6 +1653,14 @@ static int cmd_build(int argc, char **argv) {
         return 2;
       }
       backend = argv[++i];
+    } else if (strncmp(a, "--fallback=", 11) == 0) {
+      fallback = a + 11;
+    } else if (strcmp(a, "--fallback") == 0) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "lang: error: --fallback requires a value for build\n");
+        return 2;
+      }
+      fallback = argv[++i];
     } else if (strncmp(a, "--emit=", 7) == 0) {
       emit = a + 7;
       if (strcmp(emit, "ir") != 0 && strcmp(emit, "ir-json") != 0 &&
@@ -1588,12 +1715,32 @@ static int cmd_build(int argc, char **argv) {
   const char *be = backend != NULL ? backend : "direct";
   if (strcmp(be, "direct") != 0 && strcmp(be, "llvm") != 0 &&
       strcmp(be, "fast") != 0 && strcmp(be, "arm64") != 0 &&
-      strcmp(be, "riscv64") != 0 && strcmp(be, "lean-x64") != 0) {
+      strcmp(be, "riscv64") != 0 && strcmp(be, "lean-x64") != 0 &&
+      strcmp(be, "auto") != 0) {
     fprintf(stderr,
             "lang: error: unknown backend '%s' "
-            "(expected direct|arm64|fast|llvm|riscv64|lean-x64)\n",
+            "(expected direct|arm64|fast|llvm|riscv64|lean-x64|auto)\n",
             be);
     return 2;
+  }
+  int verified_backend = strcmp(be, "lean-x64") == 0 ||
+                         strcmp(be, "auto") == 0;
+  if (fallback != NULL) {
+    if (strcmp(be, "auto") != 0) {
+      fprintf(stderr,
+              "lang: error: --fallback is only valid with --backend=auto\n");
+      return 2;
+    }
+    if (strcmp(fallback, "none") != 0 && strcmp(fallback, "native") != 0 &&
+        strcmp(fallback, "direct") != 0 && strcmp(fallback, "fast") != 0) {
+      fprintf(stderr,
+              "lang: error: unknown --fallback value '%s' "
+              "(expected none|native|direct|fast)\n", fallback);
+      return 2;
+    }
+    if (strcmp(fallback, "native") == 0) {
+      fallback = "direct";
+    }
   }
   if (!path) {
     fprintf(stderr, "lang: error: missing input file for 'build'\n");
@@ -1648,16 +1795,19 @@ static int cmd_build(int argc, char **argv) {
     lang_build_set_cache_enabled(cache_enabled);
     lang_precompiled_set_enabled(cache_enabled);
     lang_build_cache_reset_receipts();
+    if (cache_enabled) {
+      cli_source_graph_enable(1);
+    }
   }
   int target_is_arm = llvm_target_seen && llvm_target != NULL &&
                       strcmp(llvm_target, "aarch64") == 0;
   int target_is_rv = llvm_target_seen && llvm_target != NULL &&
                      strcmp(llvm_target, "riscv64") == 0;
   if (strcmp(be, "llvm") != 0 && llvm_target_seen) {
-    if (strcmp(be, "lean-x64") == 0) {
+    if (verified_backend) {
       fprintf(stderr,
               "lang: error: --target is not supported with "
-              "--backend=lean-x64 (Linux x86-64 ELF64 only)\n");
+              "--backend=lean-x64/auto (Linux x86-64 ELF64 only)\n");
       return 2;
     }
     if (strcmp(be, "riscv64") == 0 && !target_is_rv) {
@@ -1719,10 +1869,10 @@ static int cmd_build(int argc, char **argv) {
               "shared string/OS builtins)\n");
       return 2;
     }
-    if (strcmp(be, "lean-x64") == 0) {
+    if (verified_backend) {
       fprintf(stderr,
               "lang: error: --profile-out is not supported with "
-              "--backend=lean-x64 (the verified Lean backend emits no "
+              "--backend=lean-x64/auto (the verified Lean backend emits no "
               "instrumented runtime)\n");
       return 2;
     }
@@ -1769,10 +1919,10 @@ static int cmd_build(int argc, char **argv) {
     }
     return erc;
   }
-  if (strcmp(be, "lean-x64") == 0 && ir_profile != NULL) {
+  if (verified_backend && ir_profile != NULL) {
     fprintf(stderr,
             "lang: error: --ir-profile is not supported with "
-            "--backend=lean-x64\n");
+            "--backend=lean-x64/auto\n");
     return 2;
   }
   lang_build_set_ir_profile(ir_profile);
@@ -1897,11 +2047,11 @@ static int cmd_build(int argc, char **argv) {
               "--backend=llvm --emit=ir (BOLT needs a linked executable)\n");
       return 2;
     }
-    if (strcmp(be, "lean-x64") == 0 && strcmp(emit, "ir") != 0 &&
+    if (verified_backend && strcmp(emit, "ir") != 0 &&
         strcmp(emit, "ir-json") != 0) {
       fprintf(stderr,
               "lang: error: --emit=%s is not supported with "
-              "--backend=lean-x64 (supported: executable build, ir, "
+              "--backend=lean-x64/auto (supported: executable build, ir, "
               "ir-json)\n",
               emit);
       return 2;
@@ -2036,10 +2186,10 @@ static int cmd_build(int argc, char **argv) {
   }
   int rc;
   char *owned_pgo_profile = NULL;
-  if (strcmp(be, "lean-x64") == 0 && extra_path_count > 0) {
+  if (verified_backend && extra_path_count > 0) {
     fprintf(stderr,
             "lang: error: linking extra inputs is not supported with "
-            "--backend=lean-x64\n");
+            "--backend=lean-x64/auto\n");
     free(tmp);
     return 2;
   }
@@ -2195,9 +2345,24 @@ static int cmd_build(int argc, char **argv) {
   } else if (strcmp(be, "riscv64") == 0) {
     rc = lang_build_riscv64_file_runtime(path, out, opt, json, min_size,
                                          runtime_mode);
-  } else if (strcmp(be, "lean-x64") == 0) {
+  } else if (strcmp(be, "lean-x64") == 0 || strcmp(be, "auto") == 0) {
     rc = lang_build_lean_x64_file_runtime(path, out, opt, json, min_size,
                                           runtime_mode);
+    if (rc == 3) {
+      if (strcmp(be, "auto") == 0 && fallback != NULL &&
+          strcmp(fallback, "none") != 0) {
+        if (strcmp(fallback, "fast") == 0) {
+          rc = lang_build_fast_file_runtime(path, out, opt, json, min_size,
+                                            runtime_mode);
+        } else {
+          rc = lang_build_direct_file_runtime(path, out, opt, json, min_size,
+                                              runtime_mode);
+        }
+      } else {
+        /* No fallback requested: fail closed like --backend=lean-x64. */
+        rc = 1;
+      }
+    }
   } else {
     rc = lang_build_direct_file_runtime(path, out, opt, json, min_size,
                                         runtime_mode);
@@ -2564,6 +2729,7 @@ typedef struct {
 
 typedef struct {
   char *path;
+  const char *rel_path;
   char *src;
   size_t len;
   int ok;
@@ -2788,7 +2954,7 @@ static void test_module_shared_digest(TestModuleSource *m,
   Sha256 ctx;
   sha256_init(&ctx);
   test_hash_str(&ctx, "lang-test-module-v1");
-  test_hash_str(&ctx, m->path != NULL ? m->path : "");
+  test_hash_str(&ctx, m->rel_path != NULL ? m->rel_path : "");
   test_hash_u64(&ctx, m->ok ? 1u : 0u);
   size_t pos = 0;
   if (m->ok) {
@@ -2911,7 +3077,8 @@ static void test_compute_digest(const TestCliOptions *opts,
   test_hash_u64(&ctx, (uint64_t)nclosure);
   for (size_t i = 0; i < nclosure; i++) {
     size_t idx = closure[i];
-    test_hash_str(&ctx, modules[idx].path != NULL ? modules[idx].path : "");
+    test_hash_str(&ctx,
+                  modules[idx].rel_path != NULL ? modules[idx].rel_path : "");
     sha256_update(&ctx, modules[idx].shared, 32);
   }
   uint8_t digest[32];
@@ -3120,6 +3287,26 @@ static int run_test_file_direct(const char *path, const TestCliOptions *opts,
         read_test_source(mpath, &modules[i].src, &modules[i].len) == 0) {
       modules[i].ok = 1;
     }
+  }
+  {
+    /* Normalize module paths relative to the root module directory so test
+     * digests and cache keys are independent of checkout/cwd absolute paths. */
+    const char *root_path = nmods > 0 && modules[0].path != NULL
+                                ? modules[0].path
+                                : "";
+    size_t root_dir_len = 0;
+    for (size_t i = 0; root_path[i] != '\0'; i++) {
+      if (root_path[i] == '/') {
+        root_dir_len = i + 1u;
+      }
+    }
+    for (size_t i = 0; i < nmods; i++) {
+      const char *p = modules[i].path != NULL ? modules[i].path : "";
+      modules[i].rel_path =
+          strncmp(p, root_path, root_dir_len) == 0 ? p + root_dir_len : p;
+    }
+  }
+  for (size_t i = 0; i < nmods; i++) {
     test_module_shared_digest(&modules[i], mod);
   }
   const char *engine = opts->native ? "native" : "vm";
@@ -3153,8 +3340,9 @@ static int run_test_file_direct(const char *path, const TestCliOptions *opts,
     size_t nclosure = test_module_closure(prog, decl_index, nmods, closure);
     char digest[65];
     char key[65];
-    const char *decl_path =
-        modules[decl_index].path != NULL ? modules[decl_index].path : path;
+    const char *decl_path = modules[decl_index].rel_path != NULL
+                                ? modules[decl_index].rel_path
+                                : path;
     test_compute_digest(opts, engine, it, decl_path, decl_index, modules,
                         closure, nclosure, digest);
     test_receipt_key(engine, decl_path, tname, key);
@@ -3240,6 +3428,7 @@ static int run_test_file_direct(const char *path, const TestCliOptions *opts,
         }
       }
     } else {
+#ifdef LANG_ENABLE_VM
       LangVmTestOutcome out;
       int vrc = lang_vm_run_test_item(mod, path, src, len, i, &out);
       r->exit_code = out.exit_code;
@@ -3270,6 +3459,13 @@ static int run_test_file_direct(const char *path, const TestCliOptions *opts,
                                               : "unsupported test");
       }
       free(out.stdout_text);
+#else
+      r->status = "fail";
+      (void)snprintf(r->message, sizeof(r->message),
+                     "VM engine is not available in this build");
+      rc = 2;
+      break;
+#endif
     }
     if (r->status[0] == 'p') {
       test_cache_store(opts->cache_dir, key, digest);
@@ -3492,6 +3688,11 @@ static int cmd_test(int argc, char **argv) {
   TestCliOptions opts;
   memset(&opts, 0, sizeof(opts));
   opts.seed = 1u;
+  int env_native = 1;
+  if (default_engine_native(&env_native) != 0) {
+    return 2;
+  }
+  opts.native = env_native;
   int force_direct = 0;
   char *paths[64];
   size_t npaths = 0;
@@ -3624,6 +3825,9 @@ static int cmd_test(int argc, char **argv) {
     fprintf(stderr, "lang: error: --changed cannot be combined with --all\n");
     return 2;
   }
+  if (require_engine_available(opts.native) != 0) {
+    return 2;
+  }
   if (opts.cache_dir == NULL) {
     const char *env_cache = getenv("LANG_TEST_CACHE");
     if (env_cache != NULL && env_cache[0] != '\0') {
@@ -3661,6 +3865,7 @@ static int cmd_test(int argc, char **argv) {
         return 1;
       }
     }
+    cli_source_graph_enable(1);
     return run_test_files_direct(paths, npaths, &opts);
   }
   /* Delegate to the scaffold conformance runner (Python stdlib). */
@@ -4512,8 +4717,9 @@ int main(int argc, char **argv) {
     }
     if (g_json) {
       printf("{\"schema_version\":1,\"name\":\"lang\",\"version\":\"%s\","
-             "\"stage\":\"scaffold\"}\n",
-             LANG_VERSION);
+             "\"stage\":\"scaffold\",\"default_engine\":\"native\","
+             "\"vm_available\":%s}\n",
+             LANG_VERSION, engine_vm_available() ? "true" : "false");
     } else {
       printf("lang %s\n", LANG_VERSION);
     }

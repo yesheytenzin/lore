@@ -1,0 +1,9 @@
+// test: method paths on generic receiver types require a concrete type
+// expect-error: E0200
+trait Boxed { fn get() -> i32; }
+struct Box2[T] { v: T }
+impl[T] Boxed for Box2[T] { fn get() -> i32 { return 1; } }
+fn main() -> i32 {
+  fn(Box2[i32]) -> i32 f = Box2::get;
+  return 0;
+}

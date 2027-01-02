@@ -1,0 +1,7 @@
+// test: goto is deferred and rejected explicitly
+// expect-error: E0001
+fn main() -> i32 {
+  goto done;
+done:
+  return 0;
+}

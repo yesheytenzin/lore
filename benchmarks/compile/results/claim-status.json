@@ -9,10 +9,19 @@
   "gate_requested": false,
   "host": {
     "cpu_count": 12,
+    "cpu_flags_sha256": "434754cde4337f5e2ebcca70b8170897eaba6383c7cec622ef874f1282a91663",
+    "cpu_model": "11th Gen Intel(R) Core(TM) i5-11400H @ 2.70GHz",
+    "cpu_vendor": "GenuineIntel",
+    "fingerprint_sha256": "43c782c90b1e893d19580246e59cf591a970d97654adf165daab1750a3a03421",
+    "libc": "glibc 2.44",
     "machine": "x86_64",
     "memory_gib": 15.33,
+    "page_size": 4096,
     "platform": "Linux-7.4.0-1-omarchy-x86_64-with-glibc2.44",
-    "processor": "unknown"
+    "processor": "11th Gen Intel(R) Core(TM) i5-11400H @ 2.70GHz",
+    "release": "7.4.0-1-omarchy",
+    "schema_version": 1,
+    "system": "Linux"
   },
   "host_qualified": false,
   "kind": "compile-scale-claim-status",

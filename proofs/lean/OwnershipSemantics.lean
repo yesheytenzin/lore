@@ -595,4 +595,110 @@ def guardExitDangles : Bool :=
   | .trap _ => false
 #guard guardExitDangles
 
+
+/-! ## Fail-closed ownership/borrow plan checker -/
+
+inductive PlanOp where
+  | initLocal (frame : Nat) (fieldCount : Nat)
+  | declUninit (frame : Nat)
+  | move (src dst : Nat)
+  | moveField (src field dst : Nat)
+  | drop (slot : Nat)
+  | dropBox (slot : Nat)
+  | borrow (owner : Origin) (readonly : Bool) (length : Nat)
+  | read (vid idx : Nat)
+  | write (vid idx : Nat)
+  | endBorrow (loanId : Nat)
+  | useWhole (slot : Nat)
+  | useField (slot field : Nat)
+  | returnCheck (curFrame vid : Nat)
+  | exitFrame (frame : Nat)
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Execute one plan operation, preserving current slot/view numbering. New
+slots/views are appended by the underlying model operations. -/
+def runPlanOp (s : State) : PlanOp → OwnResult State
+  | .initLocal frame fields => .ok (initLocal s frame fields).1
+  | .declUninit frame => .ok (declLocal s frame).1
+  | .move src dst => moveSlot s src dst
+  | .moveField src field dst => moveField s src field dst
+  | .drop slot =>
+      match dropSlot s slot with
+      | .ok (s', _) => .ok s'
+      | .trap r => .trap r
+  | .dropBox slot => freeBoxSlot s slot
+  | .borrow owner ro len =>
+      match borrowView s owner ro len with
+      | .ok (s', _) => .ok s'
+      | .trap r => .trap r
+  | .read vid idx =>
+      match viewRead s vid idx with
+      | .ok () => .ok s
+      | .trap r => .trap r
+  | .write vid idx =>
+      match viewWrite s vid idx with
+      | .ok () => .ok s
+      | .trap r => .trap r
+  | .endBorrow loanId => endBorrow s loanId
+  | .useWhole slot =>
+      match useWhole s slot with
+      | .ok () => .ok s
+      | .trap r => .trap r
+  | .useField slot field =>
+      match useField s slot field with
+      | .ok () => .ok s
+      | .trap r => .trap r
+  | .returnCheck curFrame vid =>
+      match returnView s curFrame vid with
+      | .ok () => .ok s
+      | .trap r => .trap r
+  | .exitFrame frame => frameExit s frame
+
+/-- Run an ownership/borrow plan to completion; any trap aborts the whole plan
+with an explicit error (fail closed). -/
+def checkOwnershipPlan (s : State) : List PlanOp → Except String State
+  | [] => .ok s
+  | op :: rest =>
+      match runPlanOp s op with
+      | .ok s' => checkOwnershipPlan s' rest
+      | .trap r => .error s!"ownership plan trapped: {repr r}"
+
+/-! ### Executable plan checks -/
+
+private def planOk : Except String State → Bool
+  | .ok _ => true
+  | .error _ => false
+
+private def planRejected : Except String State → Bool
+  | .ok _ => false
+  | .error _ => true
+
+private def validAggregatePlan : List PlanOp :=
+  [ .initLocal 0 2
+  , .borrow (.slot 0 0) true 1
+  , .read 0 0
+  , .endBorrow 0
+  , .declUninit 0
+  , .moveField 0 1 1
+  , .useField 0 0
+  , .useWhole 1
+  , .drop 0
+  ]
+
+#guard planOk (checkOwnershipPlan s0 validAggregatePlan)
+#guard planRejected (checkOwnershipPlan s0
+  [.initLocal 0 2, .drop 0, .drop 0])
+#guard planRejected (checkOwnershipPlan s0
+  [.initLocal 0 0, .declUninit 0, .move 0 1, .useWhole 0])
+#guard planRejected (checkOwnershipPlan s0
+  [.initLocal 0 0, .borrow (.slot 0 0) true 1,
+   .borrow (.slot 0 0) false 1])
+#guard planRejected (checkOwnershipPlan s0
+  [.initLocal 0 0, .borrow (.slot 0 0) true 1, .write 0 0])
+#guard planRejected (checkOwnershipPlan s0
+  [.initLocal 0 0, .borrow (.slot 0 0) true 1, .read 0 1])
+#guard planRejected (checkOwnershipPlan s0
+  [.initLocal 0 0, .borrow (.slot 0 0) true 1, .exitFrame 0])
+#guard planRejected (checkOwnershipPlan s0
+  [.initLocal 0 0, .borrow (.slot 0 0) true 1, .returnCheck 0 0])
 end Lore.Ownership

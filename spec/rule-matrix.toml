@@ -153,6 +153,7 @@ conformance_fixtures = [
   "tests/conformance/codes/privacy_error.lore",
   "tests/conformance/codes/private_wildcard_error.lore",
   "tests/conformance/lint_unused_value.lore",
+  "tests/conformance/lint_self_assignment.lore",
 ]
 unit_tests = [
   "tests/unit/test_ir.c",
@@ -669,6 +670,11 @@ conformance_fixtures = [
   "tests/conformance/try_coalesce_errdefer.lore",
   "tests/conformance/err_try_no_return.lore",
   "tests/conformance/err_from_missing.lore",
+  "tests/conformance/err_error_set_missing.lore",
+  "tests/conformance/err_error_set_non_result.lore",
+  "tests/conformance/err_error_set_duplicate.lore",
+  "tests/conformance/err_error_set_unknown.lore",
+  "tests/conformance/err_error_set_empty.lore",
   "tests/conformance/err_coalesce_type.lore",
   "tests/conformance/err_try_in_defer.lore",
 ]
@@ -1185,6 +1191,8 @@ conformance_fixtures = [
   "tests/conformance/err_derive_target.lore",
   "tests/conformance/err_derive_unsupported.lore",
   "tests/conformance/err_fn_type_variadic.lore",
+  "tests/conformance/err_variadic_call_spread.lore",
+  "tests/conformance/err_goto.lore",
   "tests/conformance/err_fn_value_closure.lore",
   "tests/conformance/err_interpolation_spec.lore",
   "tests/conformance/err_repr_target.lore",
@@ -1617,6 +1625,19 @@ conformance_fixtures = []
 unit_tests = ["tests/unit/test_docaudit.c"]
 
 [[diagnostic]]
+code = "E0354"
+name = "doc_anchor_invalid"
+kind = "compile"
+spec = "spec/tooling.md"
+section = "§17.6"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "unit"
+trigger = "tests/unit/test_docaudit.c"
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/unit/test_docaudit.c"]
+
+[[diagnostic]]
 code = "E0353"
 name = "verify_formula_error"
 kind = "compile"
@@ -1892,6 +1913,19 @@ conformance_fixtures = ["tests/conformance/lint_redundant_cast.lore"]
 unit_tests = []
 
 [[diagnostic]]
+code = "W0107"
+name = "self_assignment"
+kind = "lint"
+spec = "spec/tooling.md"
+section = "§17.5"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "conformance"
+trigger = "tests/conformance/lint_self_assignment.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/lint_self_assignment.lore"]
+unit_tests = []
+
+[[diagnostic]]
 code = "W0200"
 name = "deprecated"
 kind = "lint"
@@ -1955,6 +1989,8 @@ conformance_fixtures = [
   "tests/conformance/err_derive_target.lore",
   "tests/conformance/err_derive_unsupported.lore",
   "tests/conformance/err_fn_type_variadic.lore",
+  "tests/conformance/err_variadic_call_spread.lore",
+  "tests/conformance/err_goto.lore",
   "tests/conformance/err_fn_value_closure.lore",
   "tests/conformance/err_interpolation_spec.lore",
   "tests/conformance/err_repr_target.lore",
@@ -2171,7 +2207,17 @@ conformance_fixtures = [
   "tests/conformance/err_fn_value_index_non_fn.lore",
   "tests/conformance/err_fn_value_method.lore",
   "tests/conformance/err_fn_value_method_path.lore",
+  "tests/conformance/closure_methods_nested.lore",
+  "tests/conformance/err_closure_capture.lore",
+  "tests/conformance/err_closure_capture_shadow.lore",
+  "tests/conformance/err_closure_generic.lore",
+  "tests/conformance/err_closure_method_self_capture.lore",
+  "tests/conformance/err_closure_mut_param.lore",
+  "tests/conformance/err_closure_no_arrow_return.lore",
+  "tests/conformance/err_method_path_generic.lore",
+  "tests/conformance/err_variadic_call_spread.lore",
   "tests/ownership/valid_fn_values.lore",
+  "tests/ownership/valid_closures_drop.lore",
   "tests/conformance/option_result_combinators.lore",
   "tests/conformance/err_option_map_callback_type.lore",
   "tests/conformance/err_option_map_box_payload.lore",
@@ -2865,6 +2911,7 @@ codes = [
   "E0350",
   "E0351",
   "E0352",
+  "E0354",
   "E0372",
   "W0101",
   "W0102",
@@ -2872,6 +2919,7 @@ codes = [
   "W0104",
   "W0105",
   "W0106",
+  "W0107",
   "W0200",
 ]
 parser_checker_tests = []
@@ -2885,6 +2933,7 @@ conformance_fixtures = [
   "tests/conformance/lint_unused_import.lore",
   "tests/conformance/lint_unused_import_wildcard.lore",
   "tests/conformance/lint_redundant_cast.lore",
+  "tests/conformance/lint_self_assignment.lore",
   "tests/conformance/lint_deprecated.lore",
   "tests/conformance/lint_deprecated_cross.lore",
   "tests/conformance/codes/lint_deprecated_lib.lore",

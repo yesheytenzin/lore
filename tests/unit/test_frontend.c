@@ -2564,6 +2564,60 @@ static void test_ast_codec_roundtrip(void) {
   lang_module_free(mod);
 }
 
+typedef struct CancelAfter {
+  int limit;
+  int calls;
+} CancelAfter;
+
+static int cancel_after_calls(void *ud) {
+  CancelAfter *c = (CancelAfter *)ud;
+  c->calls++;
+  return c->calls >= c->limit;
+}
+
+static void test_cancellable_lex_parse(void) {
+  const char *src =
+      "fn f0() -> i32 { return 0; }\n"
+      "fn f1() -> i32 { return 1; }\n"
+      "fn f2() -> i32 { return 2; }\n"
+      "fn f3() -> i32 { return 3; }\n";
+  LangDiag diag;
+  lang_diag_init(&diag);
+  LangToken *toks = NULL;
+  size_t nt = 0;
+  int cancelled = 0;
+  CancelAfter after = {.limit = 3, .calls = 0};
+  int rc = lang_lex_buffer_cancellable(src, strlen(src), "cancel.lore",
+                                       &toks, &nt, &diag,
+                                       cancel_after_calls, &after,
+                                       &cancelled);
+  CHECK(rc == 2);
+  CHECK(cancelled == 1);
+  CHECK(toks == NULL && nt == 0);
+  CHECK(diag.has_error == 0);
+
+  LangModule *mod = NULL;
+  cancelled = 0;
+  after.limit = 2;
+  after.calls = 0;
+  rc = lang_parse_source_cancellable("cancel.lore", src, strlen(src), &mod,
+                                     &diag, cancel_after_calls, &after,
+                                     &cancelled);
+  CHECK(rc == 2);
+  CHECK(cancelled == 1);
+  CHECK(mod == NULL);
+  CHECK(diag.has_error == 0);
+
+  /* Without cancellation the same input parses cleanly. */
+  CHECK(lang_parse_source("cancel.lore", src, strlen(src), &mod, &diag) == 0);
+  CHECK(mod != NULL);
+  if (mod != NULL) {
+    CHECK(mod->n_items == 4u);
+    lang_module_free(mod);
+  }
+}
+
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     g_fixture_dir = argv[1];
@@ -2591,6 +2645,7 @@ int main(int argc, char **argv) {
   test_arena_lifecycle();
   test_lexer_simd_parity();
   test_ast_codec_roundtrip();
+  test_cancellable_lex_parse();
   if (g_failures != 0) {
     fprintf(stderr, "%d/%d checks failed\n", g_failures, g_checks);
     return 1;

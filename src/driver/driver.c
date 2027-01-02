@@ -17,6 +17,7 @@
 #include "frontend/precompiled.h"
 #include "frontend/loader.h"
 #include "query/qe.h"
+#include "query/source_graph.h"
 #include "frontend/par.h"
 #include "store/sha256.h"
 #include "store/store.h"
@@ -1303,6 +1304,7 @@ typedef struct Run {
   Store *store;
   char *store_dir;
   int store_active;
+  LangSourceGraph *sgraph;
   char *workspace_root;
   LangPkgMember *ws_members;
   size_t n_ws_members;
@@ -2219,95 +2221,13 @@ static int scan_lore_dir(ScanCtx *ctx, const char *dir, StrList *out,
   return ok;
 }
 
-/* Parse deterministic unsigned decimal byte budget. No locale or floating
- * point: "N" (bytes) or "G" (GiB, up to 9 fractional digits, truncated to
- * whole bytes). Returns 1 valid set, 0 unset or -1 malformed/overflow. */
-static int parse_u64_decimal(const char *s, uint64_t *out) {
-  uint64_t v = 0;
-  if (s == NULL || s[0] == '\0') {
-    return -1;
-  }
-  for (const char *p = s; *p != '\0'; p++) {
-    unsigned d;
-    if (*p < '0' || *p > '9') {
-      return -1;
-    }
-    d = (unsigned)(*p - '0');
-    if (v > (UINT64_MAX - d) / 10u) {
-      return -1;
-    }
-    v = v * 10u + d;
-  }
-  *out = v;
-  return 1;
-}
-
-static int parse_gb_budget(const char *s, uint64_t *out) {
-  const uint64_t gb = 1024ULL * 1024ULL * 1024ULL;
-  uint64_t whole = 0;
-  uint64_t frac = 0;
-  uint64_t scale = 1;
-  int frac_digits = 0;
-  int seen_dot = 0;
-  int any_digit = 0;
-  if (s == NULL || s[0] == '\0') {
-    return -1;
-  }
-  for (const char *p = s; *p != '\0'; p++) {
-    if (*p == '.') {
-      if (seen_dot) {
-        return -1;
-      }
-      seen_dot = 1;
-      continue;
-    }
-    if (*p < '0' || *p > '9') {
-      return -1;
-    }
-    any_digit = 1;
-    unsigned d = (unsigned)(*p - '0');
-    if (!seen_dot) {
-      if (whole > (UINT64_MAX / gb - d) / 10u) {
-        return -1;
-      }
-      whole = whole * 10u + d;
-    } else {
-      if (frac_digits >= 9) {
-        return -1;
-      }
-      frac = frac * 10u + d;
-      scale *= 10u;
-      frac_digits++;
-    }
-  }
-  if (!any_digit) {
-    return -1;
-  }
-  if (whole > UINT64_MAX / gb) {
-    return -1;
-  }
-  {
-    uint64_t bytes = whole * gb;
-    uint64_t add = (frac / scale) * gb;
-    uint64_t rem = frac % scale;
-    if (rem > 0u) {
-      /* Compute rem * gb / scale without overflow (gb*10 <= 2^63). */
-      add += (rem * gb) / scale;
-    }
-    if (bytes > UINT64_MAX - add) {
-      return -1;
-    }
-    *out = bytes + add;
-  }
-  return 1;
-}
-
 /* ---- store setup ------------------------------------------------------ */
 
 static void run_setup_store(Run *run) {
   run->store = NULL;
   run->store_active = 0;
   run->store_dir = NULL;
+  run->sgraph = NULL;
   if (g_no_cache) {
     return;
   }
@@ -2335,35 +2255,27 @@ static void run_setup_store(Run *run) {
     run->store_active = 1;
     uint64_t budget = 0;
     int have_budget = 0;
-    int bad_budget = 0;
-    const char *bytes_env = getenv("LANG_CACHE_MAX_BYTES");
-    const char *gb_env = getenv("LANG_CACHE_MAX_GB");
-    if (bytes_env != NULL && bytes_env[0] != '\0') {
-      if (parse_u64_decimal(bytes_env, &budget) < 0) {
-        bad_budget = 1;
-      } else {
-        have_budget = 1;
-      }
-    } else if (gb_env != NULL && gb_env[0] != '\0') {
-      if (parse_gb_budget(gb_env, &budget) < 0) {
-        bad_budget = 1;
-      } else {
-        have_budget = 1;
-      }
-    }
-    if (bad_budget != 0) {
-      append_driver_diag(run, "E0001",
-                         "invalid LANG_CACHE_MAX_BYTES/LANG_CACHE_MAX_GB value");
+    char budget_err[128];
+    if (store_env_budget(&budget, &have_budget, budget_err,
+                         sizeof(budget_err)) != 0) {
+      append_driver_diag(run, "E0001", budget_err);
     } else if (have_budget != 0) {
       if (store_set_budget(s, budget) != STORE_OK) {
         append_driver_diag(run, "E0001",
                            "cannot apply configured store cache budget");
       }
     }
+    if (run->store_active && run->store != NULL) {
+      run->sgraph = lang_sgraph_new_borrowed(run->store, "source-v1");
+    }
   }
 }
 
 static void run_finish_store(Run *run) {
+  if (run->sgraph != NULL) {
+    lang_sgraph_free(run->sgraph);
+    run->sgraph = NULL;
+  }
   if (run->store != NULL) {
     store_close(run->store);
     run->store = NULL;
@@ -2374,8 +2286,14 @@ static void run_finish_store(Run *run) {
 /* ---- discovery, dependency hashes, topological order ------------------ */
 
 static int module_read_source(Run *run, Module *m) {
-  (void)run;
-  int rr = read_whole_file(m->path, &m->src, &m->src_len);
+  int rr;
+  if (run->sgraph != NULL) {
+    char *text = NULL;
+    rr = lang_sgraph_read(run->sgraph, m->path, &text, &m->src_len);
+    m->src = (unsigned char *)text;
+  } else {
+    rr = read_whole_file(m->path, &m->src, &m->src_len);
+  }
   if (rr != 0) {
     LangSpan sp;
     memset(&sp, 0, sizeof(sp));

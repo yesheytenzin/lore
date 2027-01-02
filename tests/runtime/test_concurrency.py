@@ -1043,9 +1043,11 @@ def verify_trap(tdp: Path, stem: str, source: str, code: str) -> None:
     src.write_text(source, encoding="utf-8")
     must_ok([LANG, "check", str(src)])
     vm = run([LANG, "run", str(src)])
-    if vm.returncode != 101 or f"trap: {code}" not in vm.stderr:
+    trap_seen = (f"trap: {code}" in vm.stderr or
+                 f"[{code}]" in vm.stderr)
+    if vm.returncode != 101 or not trap_seen:
         raise AssertionError(
-            f"VM {stem} expected trap {code}: rc={vm.returncode} "
+            f"default engine {stem} expected trap {code}: rc={vm.returncode} "
             f"stdout={vm.stdout!r} stderr={vm.stderr!r}")
     for label, build_args, prefix in native_engines():
         out = tdp / f"{stem}_{label}.bin"

@@ -1,5 +1,6 @@
 // expect-error: E0346  (waiver registry / safety inventory audit diagnostics
 // expect-error: E0352  (docs freshness validation diagnostic)
+// expect-error: E0354  (docs heading-anchor validation diagnostic)
 // exercised in test_audit_waiver_binding_and_inventory below)
 
 /* Standalone unit tests for the Lang doc and audit tools.
@@ -10,7 +11,8 @@
  *      -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wformat=2 \
  *      -fno-common -Werror=implicit-function-declaration -Werror \
  *      tests/unit/test_docaudit.c src/tools/doc.c src/tools/audit.c \
- *      src/frontend/all.c -o /tmp/docaudit_test
+ *      src/tools/waiver.c src/vm/vm.c src/frontend sources src/query sources \
+ *      src/store sources -o /tmp/docaudit_test
  *   /tmp/docaudit_test [fixture_dir]
  *
  * Default fixture_dir is "tests/tools/doc". */
@@ -710,10 +712,14 @@ static void test_doc_check_docs_tree(void) {
   (void)snprintf(olddoc, sizeof(olddoc), "%s/old.md", docs_dir);
   (void)snprintf(unindexed, sizeof(unindexed), "%s/unindexed.md", docs_dir);
   write_text_file(readme,
-                  "# Index\n\n[Old](old.md) [Missing](missing.md)\n");
-  char old_body[512];
+                  "# Index\n\n[Old](old.md) [Missing](missing.md)\n"
+                  "[Good anchor](#index) [Bad anchor](#no-such-heading)\n"
+                  "[Cross bad](old.md#no-such-anchor)\n");
+  char old_body[1024];
   (void)snprintf(old_body, sizeof(old_body),
                  "# Old\n\n"
+                 "## Section One\n\n## Section One\n\n"
+                 "[Self good](#section-one-1) [Self bad](#section-one-2)\n\n"
                  "Codes E9999, opcode `push.nope`, flag `--no-such-%s`,\n"
                  "command `lang bogus`, target `make no-such-target`,\n"
                  "tool `scripts/missing.py`.\n",
@@ -729,6 +735,13 @@ static void test_doc_check_docs_tree(void) {
   if (json != NULL) {
     CHECK(strstr(json, "\"ok\":false") != NULL);
     CHECK(strstr(json, "\"rule\":\"stale-link\"") != NULL);
+    CHECK(strstr(json, "\"rule\":\"stale-anchor\"") != NULL);
+    CHECK(strstr(json, "\"code\":\"E0354\"") != NULL);
+    CHECK(strstr(json, "\"code\":\"E0352\"") != NULL);
+    CHECK(strstr(json, "no-such-heading") != NULL);
+    CHECK(strstr(json, "no-such-anchor") != NULL);
+    CHECK(strstr(json, "section-one-2") != NULL);
+    CHECK(strstr(json, "section-one-1") == NULL);
     CHECK(strstr(json, "\"rule\":\"unindexed-doc\"") != NULL);
     CHECK(strstr(json, "\"rule\":\"unknown-diagnostic-code\"") != NULL);
     CHECK(strstr(json, "\"rule\":\"unknown-opcode\"") != NULL);

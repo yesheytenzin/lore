@@ -153,7 +153,7 @@ def run_checks() -> int:
     if formatted.read_bytes() != before:
         fail("fmt --check mutated its input file")
 
-    # 6. VM run determinism and trap exit-code contract.
+    # 6. Native default run determinism and trap exit-code contract.
     r1 = run([LANG, "run", "tests/vm/hello.lore"])
     r2 = run([LANG, "run", "tests/vm/hello.lore"])
     if r1.returncode != 0 or r1.stdout != b"hello\n" or r1.stdout != r2.stdout:

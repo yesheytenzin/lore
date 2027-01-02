@@ -495,6 +495,9 @@ struct LangItem {
       size_t n_provides;
       LangContractClause *contracts;
       size_t n_contracts;
+      int has_error_set; /* `fails { E1, E2 }` annotation present */
+      LangNamePath *error_set;
+      size_t n_error_set;
       LangBlock *body; /* NULL for signatures/trait methods */
     } fn;
     struct {

@@ -211,6 +211,9 @@ typedef enum LangIrBuiltin {
   LIR_B_OS_NET_CONNECT6,
   LIR_B_OS_NET_SENDTO6,
   LIR_B_OS_NET_RECVFROM6,
+  LIR_B_OS_NET_UNIX_SOCKET,
+  LIR_B_OS_NET_UNIX_BIND,
+  LIR_B_OS_NET_UNIX_CONNECT,
   /* Internal: runtime contract check (R0004) on a bool condition. Not part
    * of the source-level prelude builtin table. */
   LIR_B_CONTRACT,

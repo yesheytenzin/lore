@@ -5,7 +5,7 @@
 #include "../frontend/frontend.h"
 #include "../frontend/lexer.h"
 #include "../frontend/parser.h"
-#include "../vm/vm.h"
+#include "../build/build.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -2239,10 +2239,205 @@ static int doc_path_join_link(const char *md_file, const char *target,
   return n > 0 && (size_t)n < cap;
 }
 
+/* ---- Markdown heading anchors ----------------------------------------
+ * Headings are slugged the GitHub way: lowercase ASCII, drop punctuation
+ * except `_`/`-`, turn spaces into `-`, and suffix duplicate slugs with
+ * `-1`, `-2`, ... in document order. Fenced code blocks are skipped. */
+typedef struct DocAnchorEntry {
+  char *path;
+  DocStrSet anchors;
+} DocAnchorEntry;
+
+typedef struct DocAnchorCache {
+  DocAnchorEntry *items;
+  size_t n;
+  size_t cap;
+} DocAnchorCache;
+
+static void doc_anchor_cache_free(DocAnchorCache *cache) {
+  if (cache == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < cache->n; i++) {
+    free(cache->items[i].path);
+    doc_dss_free(&cache->items[i].anchors);
+  }
+  free(cache->items);
+  memset(cache, 0, sizeof(*cache));
+}
+
+static void doc_anchor_slug(const char *text, size_t len, DocStrSet *out) {
+  char *buf = (char *)malloc(len + 1u);
+  if (buf == NULL) {
+    return;
+  }
+  size_t w = 0;
+  for (size_t i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)text[i];
+    if (c == ' ' || c == '\t') {
+      buf[w++] = '-';
+    } else if (c == '_' || c == '-') {
+      buf[w++] = (char)c;
+    } else if (c >= 'A' && c <= 'Z') {
+      buf[w++] = (char)(c - 'A' + 'a');
+    } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+               c >= 0x80u) {
+      buf[w++] = (char)c;
+    }
+  }
+  buf[w] = '\0';
+  if (w == 0) {
+    free(buf);
+    return;
+  }
+  if (!doc_dss_has(out, buf)) {
+    (void)doc_dss_add(out, buf);
+    free(buf);
+    return;
+  }
+  for (unsigned n = 1;; n++) {
+    char suffix[32];
+    int sl = snprintf(suffix, sizeof(suffix), "-%u", n);
+    if (sl <= 0 || (size_t)sl >= sizeof(suffix)) {
+      break;
+    }
+    char *cand = (char *)malloc(w + (size_t)sl + 1u);
+    if (cand == NULL) {
+      break;
+    }
+    memcpy(cand, buf, w);
+    memcpy(cand + w, suffix, (size_t)sl + 1u);
+    if (!doc_dss_has(out, cand)) {
+      (void)doc_dss_add(out, cand);
+      free(cand);
+      break;
+    }
+    free(cand);
+  }
+  free(buf);
+}
+
+static int doc_extract_anchors(const char *path, DocStrSet *out) {
+  size_t len = 0;
+  char *text = NULL;
+  if (doc_read_file(path, &text, &len) != 0) {
+    return 0;
+  }
+  (void)len;
+  int in_fence = 0;
+  char *line = text;
+  while (*line != '\0') {
+    char *end = strchr(line, '\n');
+    size_t llen = end != NULL ? (size_t)(end - line) : strlen(line);
+    if (llen > 0 && line[llen - 1u] == '\r') {
+      llen--;
+    }
+    size_t indent = 0;
+    while (indent < llen && indent < 4u &&
+           (line[indent] == ' ' || line[indent] == '\t')) {
+      indent++;
+    }
+    const char *trim = line + indent;
+    size_t tlen = llen - indent;
+    if (tlen >= 3u && (strncmp(trim, "```", 3u) == 0 ||
+                       strncmp(trim, "~~~", 3u) == 0)) {
+      in_fence = !in_fence;
+      line = end != NULL ? end + 1u : line + llen;
+      continue;
+    }
+    if (!in_fence && indent < 4u && tlen > 1u && trim[0] == '#') {
+      size_t hashes = 0;
+      while (hashes < tlen && hashes < 6u && trim[hashes] == '#') {
+        hashes++;
+      }
+      if (hashes < tlen && (trim[hashes] == ' ' || trim[hashes] == '\t')) {
+        size_t start = hashes;
+        while (start < tlen && (trim[start] == ' ' || trim[start] == '\t')) {
+          start++;
+        }
+        size_t stop = tlen;
+        while (stop > start && (trim[stop - 1u] == ' ' ||
+                                trim[stop - 1u] == '\t' ||
+                                trim[stop - 1u] == '#')) {
+          stop--;
+        }
+        doc_anchor_slug(trim + start, stop - start, out);
+      }
+    }
+    line = end != NULL ? end + 1u : line + llen;
+  }
+  free(text);
+  return 1;
+}
+
+static const DocStrSet *doc_anchor_lookup(DocAnchorCache *cache,
+                                          const char *path) {
+  for (size_t i = 0; i < cache->n; i++) {
+    if (strcmp(cache->items[i].path, path) == 0) {
+      return &cache->items[i].anchors;
+    }
+  }
+  if (cache->n == cache->cap) {
+    size_t nc = cache->cap == 0 ? 16u : cache->cap * 2u;
+    DocAnchorEntry *grown =
+        (DocAnchorEntry *)realloc(cache->items, nc * sizeof(*grown));
+    if (grown == NULL) {
+      return NULL;
+    }
+    cache->items = grown;
+    cache->cap = nc;
+  }
+  DocAnchorEntry *e = &cache->items[cache->n];
+  memset(e, 0, sizeof(*e));
+  e->path = doc_strdup(path);
+  if (e->path == NULL) {
+    return NULL;
+  }
+  cache->n++;
+  if (!doc_extract_anchors(path, &e->anchors)) {
+    return &e->anchors;
+  }
+  return &e->anchors;
+}
+
+static int doc_anchor_decode(const char *frag, char *out, size_t cap) {
+  size_t w = 0;
+  for (size_t i = 0; frag[i] != '\0'; i++) {
+    int v = -1;
+    if (frag[i] == '%' && frag[i + 1u] != '\0' && frag[i + 2u] != '\0') {
+      char a = frag[i + 1u];
+      char b = frag[i + 2u];
+      int hi = (a >= '0' && a <= '9') ? a - '0'
+              : (a >= 'a' && a <= 'f') ? a - 'a' + 10
+              : (a >= 'A' && a <= 'F') ? a - 'A' + 10 : -1;
+      int lo = (b >= '0' && b <= '9') ? b - '0'
+              : (b >= 'a' && b <= 'f') ? b - 'a' + 10
+              : (b >= 'A' && b <= 'F') ? b - 'A' + 10 : -1;
+      if (hi >= 0 && lo >= 0) {
+        v = (hi << 4) | lo;
+        i += 2u;
+      }
+    }
+    if (v < 0) {
+      v = (unsigned char)frag[i];
+    }
+    if (v == 0 || w + 1u >= cap) {
+      return 0;
+    }
+    if (v >= 'A' && v <= 'Z') {
+      v = v - 'A' + 'a';
+    }
+    out[w++] = (char)v;
+  }
+  out[w] = '\0';
+  return w > 0;
+}
+
 static void doc_md_process_links(const char *file, const char *line,
                                  uint32_t lineno, DocIssueList *issues,
                                  DocCheckStats *stats,
-                                 DocStrSet *readme_targets, int is_readme) {
+                                 DocStrSet *readme_targets, int is_readme,
+                                 DocAnchorCache *anchor_cache) {
   char *stripped = doc_strip_inline_code(line, strlen(line));
   if (stripped == NULL) {
     return;
@@ -2277,7 +2472,7 @@ static void doc_md_process_links(const char *file, const char *line,
       q++;
     }
     p = q != NULL && *q == ')' ? q + 1u : end;
-    if (target[0] == '\0' || target[0] == '#' ||
+    if (target[0] == '\0' ||
         strncmp(target, "http://", 7) == 0 ||
         strncmp(target, "https://", 8) == 0 ||
         strncmp(target, "mailto:", 7) == 0) {
@@ -2285,15 +2480,22 @@ static void doc_md_process_links(const char *file, const char *line,
       continue;
     }
     char *hash = strchr(target, '#');
+    const char *fragment = NULL;
     if (hash != NULL) {
       *hash = '\0';
-    }
-    if (target[0] == '\0') {
-      free(target);
-      continue;
+      fragment = hash + 1u;
     }
     char dest[PATH_MAX];
-    if (!doc_path_join_link(file, target, dest, sizeof(dest))) {
+    if (target[0] == '\0') {
+      if (fragment == NULL || fragment[0] == '\0') {
+        free(target);
+        continue;
+      }
+      if (snprintf(dest, sizeof(dest), "%s", file) <= 0) {
+        free(target);
+        continue;
+      }
+    } else if (!doc_path_join_link(file, target, dest, sizeof(dest))) {
       free(target);
       continue;
     }
@@ -2302,10 +2504,23 @@ static void doc_md_process_links(const char *file, const char *line,
     if (stat(dest, &st) != 0) {
       doc_dci_add(issues, file, lineno, "stale-link",
                   "markdown link target does not exist: %s", target);
-    } else if (is_readme && readme_targets != NULL) {
-      char real[PATH_MAX];
-      if (realpath(dest, real) != NULL) {
-        (void)doc_dss_add(readme_targets, real);
+    } else {
+      if (is_readme && readme_targets != NULL) {
+        char real[PATH_MAX];
+        if (realpath(dest, real) != NULL) {
+          (void)doc_dss_add(readme_targets, real);
+        }
+      }
+      if (fragment != NULL && fragment[0] != '\0' && anchor_cache != NULL) {
+        char decoded[512];
+        if (doc_anchor_decode(fragment, decoded, sizeof(decoded))) {
+          const DocStrSet *anchors = doc_anchor_lookup(anchor_cache, dest);
+          if (anchors == NULL || !doc_dss_has(anchors, decoded)) {
+            doc_dci_add(issues, file, lineno, "stale-anchor",
+                        "markdown link anchor does not exist: %s#%s",
+                        target[0] != '\0' ? target : file, fragment);
+          }
+        }
       }
     }
     free(target);
@@ -2562,10 +2777,14 @@ static void doc_check_emit_issues(FILE *out, const DocCheckIssueList *issues,
             (unsigned long)stats->refs, (unsigned long)issues->n);
     for (size_t i = 0; i < issues->n; i++) {
       const DocCheckIssue *it = &issues->items[i];
+      const char *code =
+          strcmp(it->rule, "stale-anchor") == 0 ? "E0354" : "E0352";
       if (i > 0) {
         fputc(',', out);
       }
-      fputs("{\"code\":\"E0352\",\"rule\":", out);
+      fputs("{\"code\":\"", out);
+      fputs(code, out);
+      fputs("\",\"rule\":", out);
       doc_json_string(out, it->rule);
       fputs(",\"message\":", out);
       doc_json_string(out, it->message);
@@ -2578,8 +2797,10 @@ static void doc_check_emit_issues(FILE *out, const DocCheckIssueList *issues,
   } else {
     for (size_t i = 0; i < issues->n; i++) {
       const DocCheckIssue *it = &issues->items[i];
-      fprintf(stderr, "%s:%lu: error: E0352: [%s] %s\n", it->file,
-              (unsigned long)it->line, it->rule, it->message);
+      const char *code =
+          strcmp(it->rule, "stale-anchor") == 0 ? "E0354" : "E0352";
+      fprintf(stderr, "%s:%lu: error: %s: [%s] %s\n", it->file,
+              (unsigned long)it->line, code, it->rule, it->message);
     }
   }
 }
@@ -2633,6 +2854,8 @@ static int doc_check_docs_tree(const char *path, int json) {
   DocStrSet commands;
   DocStrSet make_targets;
   DocStrSet readme_targets;
+  DocAnchorCache anchors;
+  memset(&anchors, 0, sizeof(anchors));
   memset(&diags, 0, sizeof(diags));
   memset(&flags, 0, sizeof(flags));
   memset(&opcodes, 0, sizeof(opcodes));
@@ -2701,7 +2924,7 @@ static int doc_check_docs_tree(const char *path, int json) {
                             &stats, 1);
       if (!in_fence) {
         doc_md_process_links(file, copy, lineno, &issues, &stats,
-                             &readme_targets, is_readme);
+                             &readme_targets, is_readme, &anchors);
       }
       free(copy);
       line = end != NULL ? end + 1u : line + llen;
@@ -2737,6 +2960,7 @@ static int doc_check_docs_tree(const char *path, int json) {
     doc_dss_free(&commands);
     doc_dss_free(&make_targets);
     doc_dss_free(&readme_targets);
+    doc_anchor_cache_free(&anchors);
     free(readme_path);
     free(docs_dir);
     free(repo);
@@ -2752,6 +2976,7 @@ static int doc_check_docs_tree(const char *path, int json) {
   doc_dss_free(&commands);
   doc_dss_free(&make_targets);
   doc_dss_free(&readme_targets);
+  doc_anchor_cache_free(&anchors);
   free(readme_path);
   free(docs_dir);
   free(repo);
@@ -3326,8 +3551,8 @@ static int doc_scan_item_tests(const char *file, const DocItem *it,
       int exit_code = 0;
       char *captured = NULL;
       int status = closed
-                       ? lang_vm_run_source("<doc-test>", code, code_len,
-                                            &exit_code, &captured)
+                       ? lang_run_native_source("<doc-test>", code, code_len,
+                                                &exit_code, &captured)
                        : 1;
       free(captured);
       pass = closed && status == 0 && exit_code == 0;

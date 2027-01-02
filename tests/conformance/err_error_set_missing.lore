@@ -1,0 +1,12 @@
+// test: '?' error source must be declared in the enclosing fails set
+// expect-error: E0200
+enum Tiny { Bad }
+enum Big { Wrapped(Tiny), Other }
+enum RS { Ok(i32), Err(Tiny) }
+enum RB { Ok(i32), Err(Big) }
+impl From for Big { fn from(e: Tiny) -> Big { return Big::Wrapped(e); } }
+fn f(r: RS) -> RB fails { Big } {
+  i32 v = r?;
+  return RB::Ok(v);
+}
+fn main() -> i32 { return 0; }

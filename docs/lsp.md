@@ -109,7 +109,10 @@ Content-Length: <bytes>\r\n
   exclusive) with its `text`; a change without a range (or with malformed
   positions) falls back to replacing the entire buffer. Ranges in later
   entries address the buffer after earlier entries have been applied.
-  `textDocument.version` is updated when present.
+  `textDocument.version` is updated when present. Each document also has an
+  internal monotonic revision generation bumped on open/change; background
+  diagnostic snapshots capture it and stale generations are dropped even if a
+  result was queued before cancellation.
 - After `didOpen`/`didChange`, the server runs the shared frontend module
   loader (`lang_program_load_source_overlays`) with all open buffers passed as
   overlays, checks the merged program when loading succeeds, and runs the
@@ -528,7 +531,16 @@ session, and no cache state is global or shared between sessions):
   dropped, recomputed, and rewritten by the next save. Saving merges validated
   existing entries with current nodes atomically so independent restarts do
   not lose unrelated entries; corrupted state can never be returned as a
-  result.
+  result. The same cache store also holds the shared `source-v1` source-file
+  query graph (`docs/query-engine.md`): canonical path nodes keyed by a stat
+  fingerprint and content-addressed source payloads, bound on the foreground
+  worker and inherited by background diagnostic snapshots. Loader imports and
+  workspace-index disk reads use this graph, so unchanged source bytes are
+  served without re-reading disk across requests/processes; missing/evicted/
+  corrupt payloads are invalidated, re-read, and repaired. Store budget is
+  applied from `LANG_CACHE_MAX_BYTES`/`LANG_CACHE_MAX_GB`; disk `.summary`
+  files are LRU-evicted under that budget while never deleting the file being
+  written, and malformed budget values are logged deterministically to stderr.
 - `textDocument/didOpen`, `didChange`, and `didClose` invalidate cached entries
   for that document path; content-hash lookup means an edited overlay can
   never match the previous revision. Imported-file overlays override disk
@@ -586,9 +598,10 @@ session, and no cache state is global or shared between sessions):
   - an in-flight request observes an atomic cancellation flag at safe
     checkpoints (message dispatch boundaries, workspace-index file/symbol/
     import loops, semantic-token collection/encoding, reference occurrence
-    scans, formatting boundaries) and aborts; its response and any buffered
-    output for that request are suppressed, and it does not commit semantic
-    delta baseline state;
+    scans, formatting boundaries, lexer token/UTF-8 loops, parser module/block
+    item loops, and lint AST traversal/collection loops) and aborts; its
+    response and any buffered output for that request are suppressed, and it
+    does not commit semantic delta baseline state;
   - if the response was already committed before the cancellation is
     observed, the response is delivered and the cancellation is ignored;
   - cancellation never affects a later request that reuses the same id
@@ -737,8 +750,9 @@ The script:
   correct protocol results; the persisted query graph survives restarts and
   corrupt graph indexes or damaged store records are logged, dropped,
   recomputed, rewritten, and return deterministic results; repeated requests
-  match cold output byte-for-byte; the `--utf16-test` self test covers
-  formatting cancellation checkpoints;
+  match cold output byte-for-byte; W0107 self-assignment quickfix is produced;
+  tiny cache budgets evict old summaries while keeping results deterministic;
+  the `--utf16-test` self test covers formatting cancellation checkpoints;
 - checks `exit` without shutdown exits `1`, oversized `Content-Length` closes
   with nonzero status, and missing `Content-Length` closes with nonzero
   status.
@@ -751,7 +765,7 @@ cc -std=c11 -pthread -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
   -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wformat=2 -fno-common \
   -Werror=implicit-function-declaration -Werror -Wno-error=shadow \
   src/lsp/*.c src/store/sha256.c src/store/store.c src/query/qe.c \
-  src/frontend/*.c src/tools/fmt.c src/tools/lint.c src/tools/fix.c \
+  src/query/source_graph.c src/frontend/*.c src/tools/fmt.c src/tools/lint.c src/tools/fix.c \
   tests/lsp/driver.c -o /tmp/lsp_test
 ```
 
@@ -808,7 +822,8 @@ cc -std=c11 -pthread -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
   functions/externs only; method calls, generic type-argument resolution,
   overload disambiguation, and builtin function signatures return `null`.
 - Code actions are intentionally conservative: structured lint fixes emitted
-  by `src/tools/lint.c` (`W0101`/`W0102`/`W0104`/`W0105`/`W0200` as above)
+  by `src/tools/lint.c` (`W0101`/`W0102`/`W0104`/`W0105`/`W0107`/`W0200` as
+  above)
   and whole-document formatting only. Unused-parameter removal and
   `unchecked` insertion actions are not offered because they are not
   mechanically safe; no unsafe guessed edits are produced.
@@ -819,18 +834,23 @@ cc -std=c11 -pthread -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
 - No document links or inlay hints yet.
 - Cancellation checkpoints cover LSP-owned loops and message boundaries,
   workspace-index file/symbol/import scans, semantic-token loops, reference
-  scans, and formatting's token/item loops (`lang_fmt_source_cancellable`,
-  polled in item construction, import organization, and token emission), but
-  the lexer/parser/typechecker/lint calls themselves remain monolithic:
-  cancelling in the middle of one very large single-file parse/check/lint
-  returns only after that call returns. Background diagnostics use a separate
-  snapshot thread, so they do not delay interactive foreground requests even
-  during a long parse/lint, though process exit joins a running diagnostic
-  snapshot before returning. The summary index uses a per-session persisted
-  `Qe` graph; parse/sema/lint bodies remain monolithic when a summary is
-  recomputed, foreground/background requests do not yet share one query graph,
-  disk caches have no byte-budget eviction, and daemon revision generations
-  beyond the stdio server remain open.
+  scans, formatting's token/item loops (`lang_fmt_source_cancellable`, polled
+  in item construction, import organization, and token emission), the lexer
+  (`lang_lex_buffer_cancellable`, UTF-8 validation and token loop), the parser
+  (`lang_parse_source_cancellable`, module/block item loops), and lint
+  (`lang_lint_findings_overlay_cancellable`, walk/collection loops).
+  Type-checking (`lang_check_module`) and `sema` still run as one call, so
+  cancelling in the middle of a very large single-file typecheck returns only
+  after that call returns. Background diagnostics snapshot on a separate
+  thread, inherit the job cancellation flag and shared source graph, and never
+  delay interactive foreground requests; process exit joins a running snapshot
+  before returning. The summary index uses a per-session persisted `Qe` graph
+  plus the shared persisted source graph (foreground/background share the
+  source graph and store; summary query bodies still run on the per-session
+  single-worker engine), disk summary caches are LRU-evicted under
+  `LANG_CACHE_MAX_BYTES`/`LANG_CACHE_MAX_GB`, and document revision
+  generations suppress stale background diagnostics; a multi-workspace daemon
+  protocol beyond the stdio server remains open.
 - Tracing emits deterministic `$/logTrace` notifications only while enabled
   (`initialize.trace`, `$/setTrace`, `workspace/didChangeConfiguration`);
   there is no server-initiated `workspace/configuration` pull, `window/logMessage`

@@ -34,23 +34,25 @@ function values is written with parentheses around the function type:
 
 ## First-slice subset
 
-- Function value sources are top-level read-parameter `fn` names: either a
+- Function value sources are top-level read-parameter `fn` names (either a
   non-generic function, or a generic function whose concrete target function
-  type determines every type argument (see below). Methods, `extern`
-  functions, and generic functions without a concrete matching target type are
-  rejected.
+  type determines every type argument), non-capturing closure literals
+  `|params| [-> R] body`, and concrete static method paths `Type::method`
+  (whose function value takes the receiver as its first parameter). `extern`
+  functions, trait method paths, bound receiver methods (`obj.method`), and
+  generic functions without a concrete matching target type are rejected.
 - At most **8 parameters** per function type (`E0200` beyond the cap).
 - Function *type* parameter and return types are `bool`, any integer type,
-  `f32`/`f64`, `str`, or owning aggregate values: named structs/enums/tuples,
-  fixed arrays, and generic type parameters; the return type may also be
-  `void` (omitted arrow or `-> void`). Aggregate payloads are passed and
-  returned as one pointer-sized value, enabling callbacks that transform
-  non-Copy aggregates or return nested `Option[T]`/`Result[T, E]` values
-  (including generic `Option`/`Result` combinators). Views, trait objects,
-  raw pointers, `Box`/linear values, and nested `fn` types remain rejected
-  with `E0200`. Ordinary function declarations may return a function value
-  when their declared return type is a valid function type (`fn-typed
-  returns`, e.g. `fn choose(b: bool) -> fn(i32) -> i32`).
+  `f32`/`f64`, `str`, nested function types, or owning aggregate values:
+  named structs/enums/tuples, fixed arrays, and generic type parameters; the
+  return type may also be `void` (omitted arrow or `-> void`). Aggregate
+  payloads are passed and returned as one pointer-sized value, enabling
+  callbacks that transform non-Copy aggregates or return nested
+  `Option[T]`/`Result[T, E]` values (including generic `Option`/`Result`
+  combinators). Views, trait objects, raw pointers, and `Box`/linear values
+  remain rejected with `E0200`. Ordinary function declarations may return a
+  function value when their declared return type is a valid function type
+  (`fn-typed returns`, e.g. `fn choose(b: bool) -> fn(i32) -> i32`).
 - Function handles may be stored in locals, parameters, struct/tuple fields,
   constants, globals, fixed arrays, and enum payloads (including generic
   `Option[T]`/`Result[T, E]`), returned from functions, passed as arguments,
@@ -84,16 +86,23 @@ function values is written with parentheses around the function type:
 
 ## Diagnostics and unsupported forms
 
-- Closures, capturing function literals, and variadic syntax are rejected at
-  parse time with `E0001` and an explicit "closures are not supported" /
-  "variadic ... not supported" message (no capture lowering or variadic ABI).
+- Non-capturing closure literals `|x: i32| -> i32 { ... }` or
+  `|x: i32| x + 1` (and `|| -> ...` for zero parameters) are lifted to
+  synthetic top-level functions; expression-bodied closures without `-> R`
+  infer their return type. Captures of locals, parameters, `self`, or generic
+  parameters and closures inside generic functions/impls are rejected with
+  `E0200`; `mut`/`move` closure parameters are rejected with `E0200`.
+- Static method paths `Type::method` lower to the hidden impl method address
+  with the receiver as the first parameter; they work as values and direct
+  calls (`Type::method(recv, args...)`). Trait method paths
+  (`Trait::method`), bound receiver methods (`obj.method`), generic-in-impl
+  methods, and method paths on generic receiver types are rejected with
+  `E0200`.
+- Variadic function types, parameter declarations, and call spreads are
+  rejected explicitly with `E0001` (no variadic ABI).
 - `extern` functions as values and function-pointer types in `extern`
   declarations are rejected with `E0200` (FFI function pointers/callbacks are
   not supported).
-- Methods as values are rejected with `E0200`: bound receiver methods
-  (`obj.method`) would need closures/receiver binding, and method paths
-  (`Type::method` / `Trait::method`) require a receiver binding that this
-  non-capturing slice does not have.
 - Generic functions with no concrete/matching target function type, trait
   bound failures, `mut`/`move`-parameter functions as values, unsupported
   signature types, >8 parameters, and function-value equality are rejected
@@ -125,9 +134,9 @@ function values is written with parentheses around the function type:
 
 ## Limits
 
-- Closures/captures, variadic calls/types, methods as values (bound receiver
-  binding), extern/FFI function pointers, and nested function types inside a
-  function-value signature remain explicitly unsupported.
+- Capturing closures, closure receiver binding (`obj.method`), trait method
+  paths, variadic calls/types, extern/FFI function pointers, and closures
+  inside generic functions/impls remain explicitly unsupported and fail closed.
 - Generic function values without a concrete target function type remain
   rejected (no dynamic dispatch or type-erased function pointer).
 - Generic higher-order stdlib callbacks work for concrete monomorphized
@@ -139,3 +148,7 @@ function values is written with parentheses around the function type:
   closures/captures, and generic functions without a concrete target
   signature remain rejected fail-closed (`E0200`/`E0001`).
 - No Lean refinement of function values yet.
+- Error-set annotations `fails { E, ... }` on Result-returning functions are
+  checked in sema: listed errors must be enum types convertible to the return
+  error via `From` (or identical), and every `?` source error must be listed.
+  `goto` remains deferred and is rejected explicitly with `E0001`.

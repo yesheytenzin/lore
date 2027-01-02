@@ -126,4 +126,13 @@ const LangImportRef *lang_program_import_ref(const LangProgram *prog,
 
 void lang_program_free(LangProgram *prog);
 
+/* Optional process-level source read hook consulted by the loader before
+ * reading `.lore`/overlay files from disk (used by the persistent source
+ * query graph). `fn` must return 0 with *out malloc'd/NUL-terminated and
+ * *out_len set, -1 on I/O error, or -2 when the file exceeds the size limit.
+ * Passing NULL restores direct filesystem reads. */
+typedef int (*LangLoaderReadFn)(void *ud, const char *path, char **out,
+                                size_t *out_len);
+void lang_loader_set_read_hook(LangLoaderReadFn fn, void *ud);
+
 #endif /* LANG_FRONTEND_LOADER_H */

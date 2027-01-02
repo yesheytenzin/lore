@@ -35,7 +35,9 @@ collector and no hidden reference counting.
 2. Parse modules; resolve imports and names against public interfaces.
 3. Check types, effects, ownership/origins, linearity, moves, contracts.
 4. Lower checked items to verified IR; verify invariants around every pass.
-5. Dev path: interpreted/bytecode VM (`lang run`) for reference semantics.
+5. Dev path: native direct execution (`lang run`, `LANG_ENGINE=native` safe
+   default); the legacy tree-walking VM is opt-in only (`--vm`/`LANG_ENGINE=vm`
+   with `make WITH_VM=1`) and fails closed when not built.
 6. Native paths: direct x86-64/AArch64 backend by default (`lang build`),
    copy-and-patch fast dev backend (`--backend=fast`), LLVM pipeline
    (`--backend=llvm`, `-O1..-O3`, `--lto`, PGO/AutoFDO/BOLT), and freestanding
@@ -91,7 +93,7 @@ complete (see §00.8 and the design-review process in
   conformance/differential gates described in `08-errors.md` and `plan/`.
 - Registered codes are listed in `diagnostics.md` (currently
   `E0000`–`E0002`, `E0100`, `E0200`/`E0201`/`E0207`, `E0301`–`E0307`,
-  `E0340`/`E0341`/`E0345`/`E0346`, `E0350`–`E0353`, `E0370`–`E0373`,
+  `E0340`/`E0341`/`E0345`/`E0346`, `E0350`–`E0354`, `E0370`–`E0373`,
   `R0001`–`R0008`, `W0101`–`W0106`, `W0200`).
   Reserved codes/features (notably `E0343`, `E04xx`, and unregistered
   `R`/`W` ranges) MUST NOT be emitted until they are registered in

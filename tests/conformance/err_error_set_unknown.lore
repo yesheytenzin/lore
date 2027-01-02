@@ -1,0 +1,5 @@
+// test: unknown error types in a fails annotation are rejected
+// expect-error: E0200
+enum R { Ok(i32), Err(i32) }
+fn f(r: R) -> R fails { Missing } { return r; }
+fn main() -> i32 { return 0; }

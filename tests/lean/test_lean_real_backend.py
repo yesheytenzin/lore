@@ -40,6 +40,12 @@ IRJSON = PROOFS_LEAN / "IrJson.lean"
 SEMANTICS_EXTENDED = PROOFS_LEAN / "SemanticsExtended.lean"
 SAFETY_EXTENDED = PROOFS_LEAN / "SafetyExtended.lean"
 VALIDATE_EXTENDED_CORE = PROOFS_LEAN / "ValidateExtendedCore.lean"
+AGGREGATE_SEMANTICS = PROOFS_LEAN / "AggregateSemantics.lean"
+AGGREGATE_SAFETY = PROOFS_LEAN / "AggregateSafety.lean"
+VALIDATE_AGGREGATE_CORE = PROOFS_LEAN / "ValidateAggregateCore.lean"
+MEMORY_IR_SEMANTICS = PROOFS_LEAN / "MemoryIrSemantics.lean"
+MEMORY_IR_SAFETY = PROOFS_LEAN / "MemoryIrSafety.lean"
+VALIDATE_MEMORY_CORE = PROOFS_LEAN / "ValidateMemoryCore.lean"
 ELFX64_CORE = PROOFS_LEAN / "ElfX64Core.lean"
 REAL_BACKEND = PROOFS_LEAN / "RealBackendX64.lean"
 
@@ -66,6 +72,12 @@ def prepare_lean() -> None:
         (SEMANTICS_EXTENDED, PROOFS_LEAN / "SemanticsExtended.olean"),
         (SAFETY_EXTENDED, PROOFS_LEAN / "SafetyExtended.olean"),
         (VALIDATE_EXTENDED_CORE, PROOFS_LEAN / "ValidateExtendedCore.olean"),
+        (AGGREGATE_SEMANTICS, PROOFS_LEAN / "AggregateSemantics.olean"),
+        (AGGREGATE_SAFETY, PROOFS_LEAN / "AggregateSafety.olean"),
+        (VALIDATE_AGGREGATE_CORE, PROOFS_LEAN / "ValidateAggregateCore.olean"),
+        (MEMORY_IR_SEMANTICS, PROOFS_LEAN / "MemoryIrSemantics.olean"),
+        (MEMORY_IR_SAFETY, PROOFS_LEAN / "MemoryIrSafety.olean"),
+        (VALIDATE_MEMORY_CORE, PROOFS_LEAN / "ValidateMemoryCore.olean"),
         (ELFX64_CORE, PROOFS_LEAN / "ElfX64Core.olean"),
     )
     for src, olean in deps:
@@ -369,6 +381,152 @@ fn main() -> i32 {
 }
 '''
 
+F64_OPS = r'''
+fn main() -> i32 {
+  f64 a = 1.5;
+  f64 b = 2.25;
+  f64 c = a + b;
+  print_bool(c == 3.75); print_nl();
+  print_bool(c < 3.0); print_nl();
+  print_bool(c > 3.0); print_nl();
+  print_bool(c <= 3.75); print_nl();
+  print_bool(c >= 4.0); print_nl();
+  print_bool(c != a); print_nl();
+  f64 d = -c;
+  print_bool(d == -3.75); print_nl();
+  return 0;
+}
+'''
+
+CASTS = r'''
+fn main() -> i32 {
+  i32 x = 44;
+  u8 y = x as u8;
+  print_u32(y as u32); print_nl();
+  i64 big = 500;
+  i32 narrow = big as i32;
+  print_i32(narrow); print_nl();
+  u32 u = 4000000000u32;
+  u64 wide = u as u64;
+  print_u64(wide); print_nl();
+  i32 s = 5;
+  u16 q = s as u16;
+  print_u32(q as u32); print_nl();
+  return 0;
+}
+'''
+
+ARRAYS = r'''
+fn main() -> i32 {
+  i32[4] a = [1, 2, 3, 4];
+  a[2] = 9;
+  i32 sum = a[0] + a[1] + a[2] + a[3];
+  str s = "abc";
+  print_i32(sum); print_nl();
+  print_u32(s[1u32] as u32); print_nl();
+  return 0;
+}
+'''
+
+STRUCTS = r'''
+struct Pair { a: i32, b: i64 }
+fn main() -> i32 {
+  Pair p = Pair(3, 9);
+  p.a = 7;
+  Pair q = p;
+  q.a = 11;
+  print_i32(p.a); print_nl();
+  print_i32(q.a); print_nl();
+  print_i64(q.b); print_nl();
+  return 0;
+}
+'''
+
+ENUMS = r'''
+enum E { A(i32), B, C }
+fn value(e: E) -> i32 {
+  i32 r = 0;
+  match e {
+    E::A(v) => { r = v; }
+    E::B => { r = 1; }
+    E::C => { r = 2; }
+  }
+  return r;
+}
+fn main() -> i32 {
+  E a = E::A(4);
+  E b = E::B;
+  E c = E::C;
+  return value(a) * 100 + value(b) * 10 + value(c);
+}
+'''
+
+MEMORY_OPS = r'''
+struct P { x: i32, y: i64 }
+fn main() -> i32 {
+  i32 x = 1;
+  i32 v = 0;
+  ptr[i32] p = ptr_null[i32]();
+  unchecked "raw" {
+    p = &x;
+    *p = 41;
+    v = *p;
+  }
+  Box[i32] b = box(5);
+  *b = 7;
+  i32 y = *b;
+  box_free(b);
+  P s = P(1, 2i64);
+  view mut i32 vx = &mut s.x;
+  *vx = 10;
+  i32[3] arr = [1, 2, 3];
+  view [i32] sl = &arr;
+  view mut i32 ve = &mut arr[1];
+  *ve = 9;
+  view i32 elem = &sl[2];
+  i32 q = *elem;
+  print_i32(v); print_nl();
+  print_i32(y); print_nl();
+  print_i32(s.x + arr[1] + q); print_nl();
+  return 0;
+}
+'''
+
+CALLS8 = r'''
+fn sum8(a: i32, b: i32, c: i32, d: i32, e: i32, f: i32, g: i32, h: i32) -> i32 {
+  return a + b*2 + c*3 + d*4 + e*5 + f*6 + g*7 + h*8;
+}
+fn main() -> i32 {
+  print_i32(sum8(1, 2, 3, 4, 5, 6, 7, 8)); print_nl();
+  return 0;
+}
+'''
+
+TRAP_CAST = r'''
+fn main() -> i32 {
+  i32 x = 300;
+  u8 y = x as u8;
+  return y as i32;
+}
+'''
+
+TRAP_BOUNDS = r'''
+fn main() -> i32 {
+  i32[2] a = [1, 2];
+  i32 i = 5;
+  return a[i];
+}
+'''
+
+TRAP_VIEW_READONLY = r'''
+fn main() -> i32 {
+  i32 x = 1;
+  view i32 v = &x;
+  *v = 3;
+  return 0;
+}
+'''
+
 TRAP_DIVZERO = r'''
 fn dv(a: i32, b: i32) -> i32 { return a / b; }
 fn main() -> i32 {
@@ -393,11 +551,12 @@ fn main() -> i32 {
 }
 '''
 
-UNSUPPORTED_F64 = r'''
+UNSUPPORTED_SUBSET = r'''
 fn main() -> i32 {
-  f64 x = 1.5;
-  if x > 0.0 { return 0; }
-  return 1;
+  str a = "x";
+  str b = "y";
+  str c = a + b;
+  return 0;
 }
 '''
 
@@ -466,6 +625,24 @@ def main() -> int:
         build_and_run_case(tmp, "trap_div_overflow", TRAP_DIV_OVERFLOW,
                            trap=True)
 
+        build_and_run_case(tmp, "f64", F64_OPS,
+                           expected_stdout="true\nfalse\ntrue\ntrue\nfalse\ntrue\ntrue\n")
+        build_and_run_case(tmp, "casts", CASTS,
+                           expected_stdout="44\n500\n4000000000\n5\n")
+        build_and_run_case(tmp, "arrays", ARRAYS,
+                           expected_stdout="16\n98\n")
+        build_and_run_case(tmp, "structs", STRUCTS,
+                           expected_stdout="7\n11\n9\n")
+        build_and_run_case(tmp, "enums", ENUMS)
+        build_and_run_case(tmp, "memory", MEMORY_OPS,
+                           expected_stdout="41\n7\n22\n")
+        build_and_run_case(tmp, "calls8", CALLS8,
+                           expected_stdout="204\n")
+        build_and_run_case(tmp, "trap_cast", TRAP_CAST, trap=True)
+        build_and_run_case(tmp, "trap_bounds", TRAP_BOUNDS, trap=True)
+        build_and_run_case(tmp, "trap_view_readonly", TRAP_VIEW_READONLY,
+                           trap=True)
+
         # Formal IR stack/type validation rejects mutated real IR.
         arith_json = tmp / "arith" / "arith.json"
         mutated = mutate_instr(arith_json.read_bytes(), 23, "type", 3)
@@ -473,11 +650,11 @@ def main() -> int:
                       needle="realbackendx64:")
 
         # Unsupported IR is rejected before emission rather than miscompiled.
-        src = tmp / "f64.lore"
-        src.write_text(UNSUPPORTED_F64, encoding="utf-8")
-        f64_json = tmp / "f64.json"
-        emit_ir(src, f64_json)
-        expect_reject(tmp, "unsupported_f64", f64_json,
+        src = tmp / "unsupported_subset.lore"
+        src.write_text(UNSUPPORTED_SUBSET, encoding="utf-8")
+        sup_json = tmp / "unsupported_subset.json"
+        emit_ir(src, sup_json)
+        expect_reject(tmp, "unsupported_subset", sup_json,
                       needle="outside the bounded Lean x86-64 backend subset")
 
         # Unsupported opcode injected into an otherwise valid module.

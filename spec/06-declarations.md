@@ -48,7 +48,11 @@ rules. Syntax productions are in `grammar/grammar.ebnf`; type structure is in
   used as values only when a concrete target function type resolves and checks
   the instantiation; functions with `mut`/`move` parameters, extern functions,
   unresolved generic functions, and methods as values are rejected (`E0200`);
-  closures/captures and variadics remain unsupported (`E0001`, `§04.8`).
+  non-capturing closures and concrete static method paths are supported;
+  capturing closures, trait method paths, bound receiver methods, and
+  variadics remain unsupported (`E0200`/`E0001`, `§04.8`). Functions may
+  declare `fails { E, ... }` error sets after the return type; the annotation
+  is validated against the Result return error type and `?` propagation.
 - Functions with identical name and parameter types but differing return
   type are not overloads; overloading by signature is not supported in the
   initial language. Separate names or traits are used instead.

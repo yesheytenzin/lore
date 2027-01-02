@@ -1,0 +1,31 @@
+// test: non-capturing closures, static method paths, and nested function types
+// expect-exit: 0
+trait Named { fn bump(v: i32) -> i32; }
+struct Point { x: i32 }
+impl Named for Point {
+  fn bump(v: i32) -> i32 { return self.x + v; }
+}
+
+fn apply(f: fn(i32) -> i32, x: i32) -> i32 { return f(x); }
+fn twice(f: fn(i32) -> i32, x: i32) -> i32 { return f(f(x)); }
+fn choose(b: bool) -> fn(i32) -> i32 {
+  if b { return |x: i32| -> i32 { return x + 1; }; }
+  return |x: i32| x * 2;
+}
+
+fn main() -> i32 {
+  fn(i32) -> i32 inc = |x: i32| -> i32 { return x + 1; };
+  fn(i32) -> i32 dbl = |x: i32| x * 2;
+  if apply(inc, 4) != 5 { return 1; }
+  if twice(dbl, 3) != 12 { return 2; }
+  if choose(true)(7) != 8 { return 3; }
+  if choose(false)(7) != 14 { return 4; }
+  fn(fn(i32) -> i32, i32) -> i32 hof = twice;
+  if hof(inc, 5) != 7 { return 5; }
+
+  fn(Point, i32) -> i32 bump = Point::bump;
+  Point p = Point(10);
+  if bump(p, 4) != 14 { return 6; }
+  if Point::bump(p, 5) != 15 { return 7; }
+  return 0;
+}

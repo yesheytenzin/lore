@@ -95,6 +95,43 @@ or `--scale-gate` on an unqualified host/scale shape; the qualification status
 JSON is still written). The workdir is scratch and is replaced at the start of
 a run.
 
+## Deterministic machine metadata and regression budgets
+
+Both small and scale modes use the shared `benchmarks/harness/hostmeta.py`
+metadata (`system`, `release`, `platform`, `machine`, `cpu_model`,
+`cpu_vendor`, `cpu_count`, `cpu_flags_sha256`, `memory_gib`, `page_size`,
+`libc`, and `fingerprint_sha256` over stable hardware/OS fields; no
+timestamps/hostnames/paths). `scale_budgets.json` accepts an optional
+`qualified_host.host_fingerprint` SHA-256; when present the pinned-host gate
+also refuses any other machine fingerprint.
+
+`benchmarks/compile/regression_budgets.json` (`kind:
+"pinned-host-regression-budgets"`, `claim_status: "not-claimed"`) defines
+same-machine no-regression budgets for the small harness and its scaling
+curve: `max_wall_median_ratio=1.15`, `max_wall_p95_ratio=1.30`,
+`max_cpu_median_ratio=1.20`, `max_rss_median_ratio=1.10`,
+`max_variance_ratio=2.0`, with host qualification shape
+(`min_logical_cpus=8`, `min_memory_gib=8.0`, `require_host_fingerprint=true`).
+
+```sh
+# record a baseline only on a qualified host from a successful run
+python3 benchmarks/compile/compile_bench.py --quick \
+  --write-regression-baseline /tmp/compile-baseline.json --json /tmp/run.json
+# fail on regression, wrong host, or unqualified host before running
+python3 benchmarks/compile/compile_bench.py --quick \
+  --regression-gate /tmp/compile-baseline.json --json /tmp/run.json
+```
+
+The baseline embeds host metadata/fingerprint, pinned toolchain versions,
+seed/config/corpus hashes, and per-scenario/tool + per-scaling-job
+median/p95/variance wall/CPU/RSS metrics. Evaluation compares all families
+against the configured ratios, requires exact seed/config/corpus/toolchain
+agreement, and returns `passed`/`failed`/`not-claimed` (unqualified host or
+fingerprint mismatch). No pinned-host regression baseline is committed for
+this 12-CPU shared host, so no speed claim is derived from it; self-tests
+cover pass/fail/not-claimed and the CLI refuses a mismatched host with exit
+`2` before running.
+
 ## Toolchains and fail-loud policy
 
 `benchmarks/compile/toolchains.json` pins all six required tools to exact
@@ -241,7 +278,7 @@ Top-level fields:
 - `corpus`: deterministic `single_source_sha256` and `multi_source_sha256`
   per tool, `scenario_source_sha256` per scenario/tool, and
   `expected_stdout_sha256` / `expected_stdout` per scenario;
-- `host`: `platform`, `machine`, `processor`, `cpu_count`;
+- `host`: deterministic machine metadata (`platform`, `system`, `release`, `machine`, `processor`, `cpu_model`, `cpu_vendor`, `cpu_count`, `cpu_flags_sha256`, `memory_gib`, `page_size`, `libc`, `fingerprint_sha256`);
 - `tools`: probed version/pin status per tool;
 - `scenarios`: for each scenario and tool, `ok`, `command`, `env`,
   `source_lines`, `expected_stdout_sha256`, `output_matches`, `raw_runs`, and
@@ -372,16 +409,17 @@ python3 benchmarks/compile/compile_bench.py --scale --scale-quick --seed 1 \
 ```
 
 Receipt: [`benchmarks/compile/results/scale-quick-seed1.json`](../benchmarks/compile/results/scale-quick-seed1.json).
-Host: Linux x86_64, 12 logical CPUs, 15.33 GiB RAM; 8 modules x 400 lines
-(3,200 module LOC / 3,207 source lines); `PASS`, exit `0`, all five scenarios
-and scaling points `[1,2,4,8,12]` output/artifact identical; `claim=not-claimed`
-because this is a measurement-only run. Median wall ms observed locally:
-clean 81.934, incremental 62.272, root 64.579, import 73.261, whitespace
-70.285; scaling medians 72.096 (jobs 1), 70.562 (2), 75.284 (4), 71.286 (8),
-79.672 (12) with ~28 MiB peak RSS. This tiny smoke corpus is dominated by
-process startup and host noise on the shared host and demonstrates
-correctness/receipt shape only; it is not a threading speedup or 100M-LOC
-claim.
+Host: Linux x86_64, 12 logical CPUs, 15.33 GiB RAM, deterministic host
+fingerprint `43c782c90b1e893d...` (shared/noisy development host); 8 modules x
+400 lines (3,200 module LOC / 3,207 source lines); `PASS`, exit `0`, all five
+scenarios and scaling points `[1,2,4,8,12]` output/artifact identical;
+`claim=not-claimed` because this is a measurement-only run. Median wall ms on
+the refreshed shared-host receipt: clean 153.238, incremental 159.195, root
+155.497, import 154.517, whitespace 155.168; scaling medians 155.051 (jobs 1),
+155.148 (2), 153.663 (4), 157.083 (8), 171.591 (12) with ~29 MiB peak RSS.
+This tiny smoke corpus is dominated by process startup and host noise on the
+shared host and demonstrates correctness/receipt shape only; it is not a
+threading speedup or 100M-LOC claim.
 
 ## Measured quick baseline (development host, shared/noisy)
 
@@ -394,12 +432,13 @@ python3 benchmarks/compile/compile_bench.py --quick \
 ```
 
 Receipt: [`benchmarks/compile/results/quick-seed1.json`](../benchmarks/compile/results/quick-seed1.json).
-Host: Linux x86_64, 12 logical CPUs (Intel i5-11400H, 6 cores/12 threads),
-15 GiB RAM. The run overlapped other CPU-heavy jobs on the same desktop host,
-so this single quick receipt has large variance and outliers (for example the
-`single_whitespace` Lore p95 and `multi_clean` Go p95 are visible in the
-receipt). It is retained as an honest smoke receipt, not a headline
-performance claim.
+Host: Linux x86_64, 12 logical CPUs (`11th Gen Intel(R) Core(TM)
+i5-11400H @ 2.70GHz`), 15.33 GiB RAM, deterministic host fingerprint
+`43c782c90b1e893d...`. The refreshed run overlapped other CPU-heavy jobs on
+the same shared desktop host, so the single quick receipt has large variance
+and outliers (for example the `single_clean`/`single_incremental` Lore and Go
+medians/p95s are visibly inflated). It is retained as an honest noisy smoke
+receipt, not a headline performance claim.
 
 Quick preset: seed `1`, `modules=4`, `funcs_per_module=2`, `runs=3`,
 `warmups=1`, `max_jobs=64` (12 available cores → jobs `1/2/4/8/12`); all six
@@ -411,31 +450,31 @@ Median wall ms (p95 in parentheses) from that receipt:
 
 | Scenario | lang | gcc | clang | go | rustc | cargo |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| single_clean | 4.20 (4.77) | 29.68 (30.23) | 37.37 (37.93) | 110.91 (111.40) | 42.64 (43.61) | 73.98 (74.11) |
-| single_warm | 4.25 (4.73) | 27.90 (29.15) | 37.03 (37.54) | 25.05 (25.73) | 37.38 (37.56) | 12.14 (14.96) |
-| single_incremental | 4.18 (4.23) | 28.44 (28.65) | 37.57 (37.62) | 95.47 (101.73) | 42.71 (43.97) | 52.36 (54.54) |
-| single_whitespace | 4.23 (4.25) | 28.46 (29.24) | 37.02 (38.67) | 96.49 (96.87) | 37.60 (41.94) | 47.86 (48.19) |
-| multi_clean | 4.22 (4.23) | 77.52 (78.62) | 97.16 (98.91) | 116.30 (118.99) | 43.55 (43.69) | 75.15 (76.22) |
-| multi_incremental | 4.28 (5.86) | 25.76 (26.45) | 35.40 (35.46) | 95.63 (96.80) | 42.58 (43.33) | 53.84 (55.70) |
-| multi_root_edit | 4.40 (4.84) | 25.14 (25.80) | 38.88 (40.59) | 97.16 (99.67) | 42.16 (42.18) | 57.53 (59.45) |
-| multi_import_edit | 14.92 (15.65) | 24.62 (25.12) | 38.17 (39.87) | 107.51 (128.29) | 40.22 (41.19) | 49.57 (50.91) |
+| single_clean | 232.27 (234.23) | 29.00 (30.14) | 38.52 (39.31) | 388.12 (464.35) | 48.85 (52.18) | 78.74 (79.20) |
+| single_warm | 148.04 (154.68) | 29.14 (29.78) | 39.29 (42.91) | 26.24 (28.49) | 41.29 (44.04) | 12.90 (13.09) |
+| single_incremental | 258.30 (623.09) | 29.04 (30.14) | 39.24 (40.41) | 288.55 (423.94) | 51.54 (51.84) | 93.74 (173.91) |
+| single_whitespace | 117.93 (119.82) | 29.34 (29.86) | 40.48 (40.68) | 272.01 (322.57) | 49.01 (49.71) | 56.13 (59.10) |
+| multi_clean | 116.15 (116.53) | 83.00 (84.82) | 115.58 (122.27) | 160.48 (162.17) | 51.60 (60.98) | 93.64 (109.62) |
+| multi_incremental | 133.13 (184.42) | 25.65 (25.72) | 43.70 (45.78) | 142.60 (145.25) | 52.01 (52.53) | 60.27 (61.47) |
+| multi_root_edit | 113.79 (114.81) | 26.61 (27.70) | 40.43 (45.18) | 119.90 (122.22) | 52.01 (54.83) | 66.61 (74.92) |
+| multi_import_edit | 113.47 (114.00) | 26.91 (30.49) | 40.02 (42.04) | 108.72 (110.64) | 46.63 (58.38) | 59.30 (62.16) |
 
-Peak RSS median (`maxrss_kb`) on `single_clean`: lang ~26 MiB, gcc ~35 MiB, clang ~83 MiB, go ~62 MiB, rustc ~92 MiB, cargo ~105 MiB.
-clang ~83 MiB, go ~62 MiB, rustc ~92 MiB, cargo ~105 MiB. These are local,
+Peak RSS median (`maxrss_kb`) on `single_clean`: lang ~29 MiB, gcc ~34 MiB,
+clang ~83 MiB, go ~63 MiB, rustc ~92 MiB, cargo ~105 MiB. These are local,
 noisy observations only; see the limitations below.
 
 Scaling receipt (4-module corpus, 12 available cores, `max_jobs=64`; jobs [1, 2, 4, 8, 12]; exact median/p95/variance for each point is in the committed receipt):
 
 | jobs | wall median ms | p95 ms | variance | peak RSS KiB | binary SHA-256 |
 | ---: | ---: | ---: | ---: | ---: | --- |
-| 1 | 20.555 | 21.132 | 7.797 | 26288 | identical |
-| 2 | 20.569 | 20.644 | 6.965 | 26288 | identical |
-| 4 | 16.107 | 21.647 | 20.640 | 26288 | identical |
-| 8 | 16.564 | 21.110 | 17.848 | 26288 | identical |
-| 12 | 32.899 | 34.073 | 0.793 | 26288 | identical |
+| 1 | 111.611 | 116.497 | 11.012 | 29452 | identical |
+| 2 | 110.859 | 111.300 | 0.407 | 29452 | identical |
+| 4 | 111.819 | 115.278 | 4.398 | 29452 | identical |
+| 8 | 113.107 | 117.426 | 10.411 | 29452 | identical |
+| 12 | 113.806 | 114.515 | 2.306 | 29452 | identical |
 
 The deterministic output/binary-identity checks pass, but this tiny corpus is
-dominated by process startup at ~5 ms and shows no scaling speedup claim; the
+dominated by process startup/host load and shows no scaling speedup claim; the
 full 1→64-core target needs a 64-core host and larger modules.
 
 ## Gate integration

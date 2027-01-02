@@ -446,7 +446,7 @@ private def builtinCall (fi idx id argc : Nat) : Except String String := do
   | 10 => do
     expectArity "str_len" argc 1
     pure <| popReg "x0" ++ "\tbl lore_rt_str_len\n" ++ pushReg "x0"
-  | 65 => do
+  | 73 => do
     expectArity "contract" argc 1
     pure <| popReg "x9" ++ "\tcmp x9, #0\n" ++
       branchTrap "eq" "lore_rt_trap_contract" fi idx 1

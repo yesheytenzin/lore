@@ -184,8 +184,12 @@ claim against the 1M/100M targets or a 64-core machine.
 - **No scaling curve here:** thread scaling 1→64 cores is not measured by
   this `lang check` gate. The separate build-scale harness in
   [`compile-bench.md`](compile-bench.md) (`compile_bench.py --scale`) records a
-  capped 1→N `lang build --jobs` curve and synthetic package edits, with an
-  explicit `not-claimed` pinned-host gate; its full 1→64/100M run has also not
+  capped 1→N `lang build --jobs` curve and synthetic package edits, with
+  deterministic machine metadata/fingerprints, an optional exact
+  `qualified_host.host_fingerprint` pin, and an explicit `not-claimed`
+  pinned-host gate; same-host median/p95/variance/RSS regression budgets/gate
+  live in `benchmarks/compile/regression_budgets.json` for the small harness
+  (no qualified-host baseline committed). Its full 1→64/100M run has also not
   been executed on this 12-CPU host.
 - **Single trial:** quick mode records one run per scenario (no median); quick
   timings are noisy at the ~few-ms process-startup scale.

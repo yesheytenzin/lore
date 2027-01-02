@@ -29,6 +29,7 @@ tests = [
   "tests/conformance/needs_clause.lore",
   "tests/conformance/effects_needs_provide.lore",
   "tests/conformance/err_effect_missing.lore",
+  "tests/conformance/err_goto.lore",
 ]
 
 [[feature]]
@@ -64,6 +65,17 @@ section = "§03.1"
 grammar = "grammar/grammar.ebnf"
 tests = [
   "tests/conformance/fn_values.lore",
+  "tests/conformance/closure_methods_nested.lore",
+  "tests/conformance/err_closure_capture.lore",
+  "tests/conformance/err_closure_capture_shadow.lore",
+  "tests/conformance/err_closure_generic.lore",
+  "tests/conformance/err_closure_method_self_capture.lore",
+  "tests/conformance/err_closure_mut_param.lore",
+  "tests/conformance/err_closure_no_arrow_return.lore",
+  "tests/conformance/err_method_path_generic.lore",
+  "tests/conformance/err_variadic_call_spread.lore",
+  "tests/ownership/valid_closures_drop.lore",
+  "tests/backend/test_closures_methods.py",
   "tests/conformance/err_fn_type_variadic.lore",
   "tests/conformance/err_fn_value_arity.lore",
   "tests/conformance/err_fn_value_arg_type.lore",
@@ -125,6 +137,7 @@ tests = [
   "tests/conformance/codes/privacy_error.lore",
   "tests/conformance/codes/private_wildcard_error.lore",
   "tests/conformance/lint_unused_value.lore",
+  "tests/conformance/lint_self_assignment.lore",
 ]
 
 [[feature]]
@@ -446,6 +459,11 @@ section = "§04.9"
 grammar = "grammar/grammar.ebnf"
 tests = [
   "tests/conformance/try_coalesce_errdefer.lore",
+  "tests/conformance/err_error_set_missing.lore",
+  "tests/conformance/err_error_set_non_result.lore",
+  "tests/conformance/err_error_set_duplicate.lore",
+  "tests/conformance/err_error_set_unknown.lore",
+  "tests/conformance/err_error_set_empty.lore",
   "tests/conformance/err_try_no_return.lore",
   "tests/conformance/err_from_missing.lore",
   "tests/conformance/err_coalesce_type.lore",

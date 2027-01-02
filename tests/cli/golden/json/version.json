@@ -1,1 +1,1 @@
-{"schema_version":1,"name":"lang","version":"0.0.1-scaffold","stage":"scaffold"}
+{"schema_version":1,"name":"lang","version":"0.0.1-scaffold","stage":"scaffold","default_engine":"native","vm_available":false}

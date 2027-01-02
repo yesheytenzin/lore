@@ -27,7 +27,7 @@ fn repeat_char(c: u8, n: i32) -> str {
   return out;
 }
 
-fn response_with_encoding(enc: str, body: str) -> http::Response {
+fn response_with_encoding(enc: str, body: str) -> http::Response needs { net::Net } {
   str raw = "HTTP/1.1 200 OK\r\nContent-Encoding: ";
   raw = str_concat(raw, enc);
   raw = str_concat(raw, "\r\nContent-Length: ");
@@ -37,7 +37,7 @@ fn response_with_encoding(enc: str, body: str) -> http::Response {
   return http::parse_response(raw, "GET");
 }
 
-fn main() -> i32 {
+fn main() -> i32 provide { net::Net } {
   http::Url u0 = http::parse_url("http://127.0.0.1/");
   assert(u0.status == http::OK);
   assert(u0.addr == net::IPV4_LOOPBACK);
@@ -658,6 +658,206 @@ fn main() -> i32 {
   manyparts = str_concat(manyparts, "--b--");
   assert(http::parse_multipart("multipart/form-data; boundary=b", manyparts)
          .status == http::ERR_TOO_LARGE);
+
+  // HTTP-date, conditional, Range/Content-Range, and 206/304 helpers.
+  assert(http::format_http_date(0i64) ==
+         "Thu, 01 Jan 1970 00:00:00 GMT");
+  http::HttpDate hd0 = http::parse_http_date(
+      "Thu, 21 Oct 2015 07:28:00 GMT");
+  assert(hd0.ok && hd0.epoch == 1445412480i64);
+  assert(http::format_http_date(hd0.epoch) ==
+         "Wed, 21 Oct 2015 07:28:00 GMT");
+  assert(!http::parse_http_date("Thu, 21 Oct 2015 07:28:00 PST").ok);
+  assert(!http::parse_http_date("Thu, 32 Oct 2015 07:28:00 GMT").ok);
+
+  http::Request cond_req = http::request_get("http://127.0.0.1/", 5000);
+  assert(http::request_add_if_modified_since(&mut cond_req,
+      1445412480i64) == http::OK);
+  assert(http::request_add_if_modified_since(&mut cond_req,
+      1445412480i64) == http::ERR_INVALID);
+  assert(http::request_add_if_modified_since(&mut cond_req,
+      -1i64) == http::ERR_INVALID);
+  http::BuildResult cond_b = http::build_request(cond_req);
+  assert(cond_b.status == http::OK &&
+         text::contains(cond_b.bytes,
+             "If-Modified-Since: Wed, 21 Oct 2015 07:28:00 GMT\r\n"));
+
+  http::ServerRequest ims_req = http::parse_request(
+      "GET /x HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-Modified-Since: Wed, 21 Oct 2015 07:28:00 GMT\r\n\r\n");
+  assert(ims_req.status == http::OK);
+  assert(http::server_request_not_modified(ims_req, 1445412480i64));
+  assert(http::server_request_not_modified(ims_req, 1445412400i64));
+  assert(!http::server_request_not_modified(ims_req, 1445412481i64));
+  assert(!http::server_request_not_modified(
+      http::parse_request("GET / HTTP/1.1\r\nHost: x\r\n\r\n"),
+      1445412480i64));
+  assert(http::server_request_if_modified_since(ims_req).ok);
+
+  http::ByteRange br0 = http::parse_range("bytes=0-4", 10i64);
+  assert(br0.status == http::OK && br0.start == 0i64 && br0.end == 4i64);
+  http::ByteRange br1 = http::parse_range("bytes=5-", 10i64);
+  assert(br1.status == http::OK && br1.start == 5i64 && br1.end == 9i64);
+  http::ByteRange br2 = http::parse_range("bytes=-3", 10i64);
+  assert(br2.status == http::OK && br2.start == 7i64 && br2.end == 9i64);
+  http::ByteRange br3 = http::parse_range("bytes=-30", 10i64);
+  assert(br3.status == http::OK && br3.start == 0i64 && br3.end == 9i64);
+  http::ByteRange br4 = http::parse_range("bytes=8-99", 10i64);
+  assert(br4.status == http::OK && br4.start == 8i64 && br4.end == 9i64);
+  assert(http::parse_range("bytes=10-12", 10i64).status ==
+         http::ERR_RANGE);
+  assert(http::parse_range("bytes=0-0", 0i64).status ==
+         http::ERR_RANGE);
+  assert(http::parse_range("bytes=5-2", 10i64).status ==
+         http::ERR_INVALID);
+  assert(http::parse_range("bytes=0-1,3-4", 10i64).status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_range("items=0-1", 10i64).status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_range("bytes=-0", 10i64).status ==
+         http::ERR_INVALID);
+  assert(http::parse_range("bytes=abc", 10i64).status ==
+         http::ERR_INVALID);
+
+  http::Request rng_req = http::request_get("http://127.0.0.1/r", 5000);
+  assert(http::request_add_range(&mut rng_req, 0i64, 4i64) == http::OK);
+  assert(http::request_add_range(&mut rng_req, 0i64, 4i64) ==
+         http::ERR_INVALID);
+  assert(http::request_add_range(&mut rng_req, -1i64, 4i64) ==
+         http::ERR_INVALID);
+  http::BuildResult rng_b = http::build_request(rng_req);
+  assert(rng_b.status == http::OK &&
+         text::contains(rng_b.bytes, "Range: bytes=0-4\r\n"));
+
+  http::ServerRequest rng_sreq = http::parse_request(
+      "GET /r HTTP/1.1\r\nHost: x\r\nRange: bytes=2-5\r\n\r\n");
+  http::ByteRange sbr = http::server_request_range(rng_sreq, 10i64);
+  assert(sbr.status == http::OK && sbr.start == 2i64 && sbr.end == 5i64);
+  assert(http::server_request_range(
+      http::parse_request("GET /r HTTP/1.1\r\nHost: x\r\n\r\n"),
+      10i64).status == http::ERR_NOT_FOUND);
+
+  http::BuildResult crf = http::format_content_range(2i64, 5i64, 10i64);
+  assert(crf.status == http::OK && crf.bytes == "bytes 2-5/10");
+  assert(http::format_content_range(5i64, 2i64, 10i64).status ==
+         http::ERR_INVALID);
+  assert(http::format_content_range(2i64, 10i64, 10i64).status ==
+         http::ERR_INVALID);
+  http::ByteRange crp = http::parse_content_range("bytes 2-5/10", 10i64);
+  assert(crp.status == http::OK && crp.start == 2i64 && crp.end == 5i64);
+  assert(http::parse_content_range("bytes 2-5/10", 9i64).status ==
+         http::ERR_RANGE);
+  assert(http::parse_content_range("bytes 2-5/*", 10i64).status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_content_range("bytes */10", 10i64).status ==
+         http::ERR_UNSUPPORTED);
+
+  http::Response r206 = http::parse_response(
+      "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/10\r\nContent-Length: 4\r\n\r\nabcd",
+      "GET");
+  assert(r206.status == http::OK && http::response_is_partial(r206));
+  http::ContentRange cr206 = http::response_content_range(r206);
+  assert(cr206.status == http::OK && cr206.start == 2i64 &&
+         cr206.end == 5i64 && cr206.total == 10i64);
+  http::Response r206bad = http::parse_response(
+      "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/10\r\nContent-Length: 3\r\n\r\nabc",
+      "GET");
+  assert(http::response_content_range(r206bad).status ==
+         http::ERR_PROTOCOL);
+  assert(http::response_content_range(r0).status == http::ERR_INVALID);
+  http::Response r206nocr = http::parse_response(
+      "HTTP/1.1 206 Partial Content\r\nContent-Length: 0\r\n\r\n", "GET");
+  assert(http::response_content_range(r206nocr).status ==
+         http::ERR_NOT_FOUND);
+  http::Response r304 = http::parse_response(
+      "HTTP/1.1 304 Not Modified\r\nContent-Length: 0\r\n\r\n", "GET");
+  assert(http::response_is_not_modified(r304));
+
+  // Explicit Basic authorization helpers (no hidden credentials).
+  http::BuildResult bah = http::basic_auth_header("Aladdin",
+                                                  "open sesame");
+  assert(bah.status == http::OK &&
+         bah.bytes == "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+  assert(http::basic_auth_header("", "x").status == http::ERR_INVALID);
+  assert(http::basic_auth_header("a:b", "x").status == http::ERR_INVALID);
+  assert(http::basic_auth_header("a", "x\r\n").status ==
+         http::ERR_INVALID);
+  http::Request ba_req = http::request_get("http://127.0.0.1/", 5000);
+  assert(http::request_add_basic_auth(&mut ba_req, "Aladdin",
+      "open sesame") == http::OK);
+  assert(http::request_add_basic_auth(&mut ba_req, "Aladdin",
+      "open sesame") == http::ERR_INVALID);
+  http::BuildResult ba_b = http::build_request(ba_req);
+  assert(ba_b.status == http::OK &&
+         text::contains(ba_b.bytes,
+             "Authorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\n"));
+  http::BasicAuth ba = http::parse_basic_auth(
+      "Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==");
+  assert(ba.status == http::OK && ba.username == "Aladdin" &&
+         ba.password == "open sesame");
+  assert(http::parse_basic_auth(
+      "basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==").status == http::OK);
+  assert(http::parse_basic_auth("Bearer abc").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_basic_auth("Basic !!!").status ==
+         http::ERR_INVALID);
+  assert(http::parse_basic_auth("Basic OnBhc3M=").status ==
+         http::ERR_INVALID);
+  assert(http::parse_basic_auth(
+      "Basic YTpiOmM=").status == http::OK);
+  http::ServerRequest ba_sreq = http::parse_request(
+      "GET / HTTP/1.1\r\nHost: x\r\nAuthorization: Basic QWxhZGRpbjpvcGVuIHNlc2FtZQ==\r\n\r\n");
+  http::BasicAuth sa = http::request_authorization(ba_sreq);
+  assert(sa.status == http::OK && sa.username == "Aladdin" &&
+         sa.password == "open sesame");
+  assert(http::request_authorization(
+      http::parse_request("GET / HTTP/1.1\r\nHost: x\r\n\r\n")).status ==
+      http::ERR_NOT_FOUND);
+
+  // Explicit Date/Server auto-header builder preserves determinism.
+  http::ServerResponse auto_r = http::server_response_new(200);
+  assert(http::server_response_set_body(&mut auto_r, "x") == http::OK);
+  http::BuildResult auto_b = http::build_response_auto(
+      auto_r, "GET", false, 0i64, "TestServer");
+  assert(auto_b.status == http::OK);
+  assert(auto_b.bytes ==
+         "HTTP/1.1 200 OK\r\nDate: Thu, 01 Jan 1970 00:00:00 GMT\r\nServer: TestServer\r\nConnection: close\r\nContent-Length: 1\r\n\r\nx");
+  http::ServerResponse auto_r2 = http::server_response_new(200);
+  assert(http::server_response_add_header(&mut auto_r2, "Server",
+                                          "Already") == http::OK);
+  assert(http::server_response_set_body(&mut auto_r2, "y") == http::OK);
+  http::BuildResult auto_b2 = http::build_response_auto(
+      auto_r2, "GET", true, 0i64, "");
+  assert(auto_b2.status == http::OK);
+  assert(text::contains(auto_b2.bytes,
+      "Server: Already\r\n"));
+  assert(text::contains(auto_b2.bytes,
+      "Date: Thu, 01 Jan 1970 00:00:00 GMT\r\n"));
+  assert(!text::contains(auto_b2.bytes, http::DEFAULT_SERVER_NAME));
+  assert(http::build_response_auto(auto_r, "GET", false, -1i64,
+      "Test").status == http::ERR_INVALID);
+  assert(http::build_response_auto(auto_r, "GET", false, 0i64,
+      "Bad\nName").status == http::ERR_INVALID);
+  http::ServerResponse auto_r3 = http::server_response_new(200);
+  assert(http::server_response_set_body(&mut auto_r3, "z") == http::OK);
+  http::BuildResult auto_b3 = http::build_response_auto(
+      auto_r3, "GET", true, 0i64, "");
+  assert(auto_b3.status == http::OK &&
+         text::contains(auto_b3.bytes,
+             "Server: lore-http/1.0\r\n"));
+
+  // Persistent client option validation and explicit close.
+  http::ClientOptions ko = http::client_options_default();
+  assert(!ko.keep_alive && ko.max_pipeline == 1);
+  assert(http::client_options_set_keep_alive(&mut ko, true, 0) ==
+         http::ERR_INVALID);
+  assert(http::client_options_set_keep_alive(&mut ko, true, 9) ==
+         http::ERR_INVALID);
+  assert(http::client_options_set_keep_alive(&mut ko, true, 4) == http::OK);
+  assert(ko.keep_alive && ko.max_pipeline == 4);
+  assert(http::client_options_set_keep_alive(&mut ko, false, 1) == http::OK);
+  http::Client idle_c = http::client_new(ko);
+  assert(!http::client_connection_open(&idle_c));
+  assert(http::client_close(&mut idle_c) == http::OK);
 
   print_str("http-ok");
   print_nl();

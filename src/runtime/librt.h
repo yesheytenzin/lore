@@ -1,11 +1,12 @@
-/* librt.h — Lang shared runtime ABI (ABI version 6, x86-64 and AArch64 Linux).
+/* librt.h — Lang shared runtime ABI (ABI version 6, x86-64/AArch64/RISC-V Linux).
  *
  * This header is the single source of truth for the versioned runtime ABI
- * shared by the direct x86-64 backend, the LLVM backend, and the AArch64
- * port.  Freestanding implementations: src/runtime/librt_x64.S (x86-64,
- * System V AMD64) and src/runtime/librt_arm64.S (AArch64 Linux, AAPCS64).
- * Both use only raw Linux syscalls and have no libc/CRT or C++ runtime
- * dependency, and both export the same 184 lang_rt_* symbols.  ABI v6 is
+ * shared by the direct x86-64/ARM64/RISC-V backends and the LLVM backend.
+ * Freestanding implementations: src/runtime/librt_x64.S (x86-64, System V
+ * AMD64), src/runtime/librt_arm64.S (AArch64 Linux, AAPCS64), and
+ * src/runtime/librt_riscv64.S (RISC-V 64 Linux, LP64/rv64ima).
+ * All use only raw Linux syscalls and have no libc/CRT or C++ runtime
+ * dependency, and all export the same 220 lang_rt_* symbols.  ABI v6 is
  * a backward-compatible extension of v5: it adds explicit heap/string
  * reclamation support (lang_rt_str_free) and allocator statistics
  * (lang_rt_heap_stats) without changing any v1-v5 signature or layout.
@@ -25,6 +26,9 @@
  *               two LangStr arguments occupy rdi/rsi and rdx/rcx.
  *       AArch64: data -> x0, len -> x1, returned in x0/x1;
  *                two LangStr arguments occupy x0/x1 and x2/x3.
+ *       RISC-V 64: data -> a0, len -> a1, returned in a0/a1;
+ *                two LangStr arguments occupy a0/a1 and a2/a3; scalar f64
+ *                arguments use fa0..fa7.
  *   - bool arguments are 0/1 in the low byte of the argument register;
  *     upper bits are ignored.
  *   - All lengths/sizes are unsigned 64-bit.
@@ -245,6 +249,17 @@ int64_t lang_rt_os_net_bind6(int32_t fd, const LangStr *spec);
 int64_t lang_rt_os_net_connect6(int32_t fd, const LangStr *spec);
 int64_t lang_rt_os_net_sendto6(int32_t fd, const LangStr *spec);
 void *lang_rt_os_net_recvfrom6(int32_t fd, const LangStr *spec);
+/* AF_UNIX sockets (nonblocking, close-on-exec). Path specs are raw path
+ * bytes without a trailing NUL: 1..LANG_RT_NET_UNIX_PATH_MAX bytes with no
+ * embedded NUL; empty/embedded-NUL yields -EINVAL and overlong yields
+ * -ENAMETOOLONG. Bind/connect never unlink or create parent directories;
+ * caller owns explicit close and path cleanup (unlink). Shared listen,
+ * accept, send, recv, and close operate on the resulting descriptor. */
+#define LANG_RT_NET_UNIX_PATH_MAX 107u
+int64_t lang_rt_os_net_unix_socket(int32_t kind);
+int64_t lang_rt_os_net_unix_bind(int32_t fd, const LangStr *path);
+/* unix_connect spec: i32 LE timeout_ms (0..LANG_RT_NET_TIMEOUT_MAX) + path. */
+int64_t lang_rt_os_net_unix_connect(int32_t fd, const LangStr *spec);
 
 /* Static trap/frame descriptor emitted by codegen in read-only data.
  * Field offsets are part of ABI v1 (32 bytes, naturally aligned):

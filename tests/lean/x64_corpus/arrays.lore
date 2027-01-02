@@ -1,0 +1,14 @@
+fn main() -> i32 {
+  i32[4] a = [1, 2, 3, 4];
+  a[2] = 9;
+  i32 i = 0;
+  i32 sum = 0;
+  while i < 4 {
+    sum = sum + a[i];
+    i = i + 1;
+  }
+  print_i32(sum); print_nl();
+  str s = "abc";
+  print_u32(s[1u32] as u32); print_nl();
+  return 0;
+}

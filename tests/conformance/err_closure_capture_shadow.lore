@@ -1,0 +1,8 @@
+// test: closure capture is rejected even when a module item shares the name
+// expect-error: E0200
+const base: i32 = 100;
+fn main() -> i32 {
+  i32 base = 10;
+  fn(i32) -> i32 add = |x: i32| -> i32 { return x + base; };
+  return add(1);
+}

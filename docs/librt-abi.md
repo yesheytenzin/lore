@@ -2,11 +2,12 @@
 
 `src/runtime/librt.h` defines the shared ABI v6 runtime surface and
 `src/runtime/librt_llvm.ll` mirrors it as an LLVM IR declaration module.
-There are two freestanding, raw-syscall assembly implementations of that
+There are three freestanding, raw-syscall assembly implementations of that
 surface: `src/runtime/librt_x64.S` (x86-64, used by the direct x86-64 and
-LLVM backends) and `src/runtime/librt_arm64.S` (AArch64 Linux). Both are
+LLVM backends), `src/runtime/librt_arm64.S` (AArch64 Linux), and
+`src/runtime/librt_riscv64.S` (RISC-V 64 Linux, LP64/rv64ima). All are
 GNU-as-compatible assembly with no libc, no CRT, no C compiler or C codegen
-path, and both export the same 220 symbols with no undefined symbols.
+path, and both export the same 223 symbols with no undefined symbols.
 
 ABI v6 is a backward-compatible extension of v5: all 143 v5 symbols keep
 their signatures and behavior, and two reclamation entry points are added:
@@ -20,7 +21,7 @@ additively with 42 `os_*` runtime entry points backing `stdlib/os.lore`
 (described in the Exported symbols section), plus six
 mutex/rwlock embedded-payload entry points and four locked-guard payload
 entry points (`mutex_guard_get/set`, `rwlock_guard_get/set`), bringing the
-current v6 surface to 220 symbols. The allocator now keeps a chunk
+current v6 surface to 223 symbols. The allocator now keeps a chunk
 range registry, records coalescing/alloc/free/double-free statistics, makes
 double `lang_rt_free` a safe counted no-op, and string/task cancellation is
 signal-assisted (SIGUSR1 + targeted futex wake handshake) with no periodic
@@ -67,7 +68,7 @@ thread-aware.
 ## ARM64 implementation status
 
 `src/runtime/librt_arm64.S` implements the complete ABI v6 surface for
-AArch64 Linux with full symbol parity (220/220 exported symbols, verified by
+AArch64 Linux with full symbol parity (223/223 exported symbols, verified by
 `tests/runtime/test_librt_arm64.py` against `librt.h`):
 
 | Group | Symbols | Status |
@@ -88,6 +89,7 @@ AArch64 Linux with full symbol parity (220/220 exported symbols, verified by
 | Timer handles (create/arm/cancel/destroy) | 4 | Implemented |
 | IPv4 numeric sockets (`os_net_socket/bind/listen/accept/connect/send/recv/sendto/recvfrom/close/local_port`) | 11 | Implemented |
 | IPv6/dual-stack numeric sockets (`os_net_socket6/bind6/connect6/sendto6/recvfrom6`; shared listen/accept/send/recv/close/local_port) | 5 | Implemented |
+| AF_UNIX sockets (`os_net_unix_socket/bind/connect`; shared listen/accept/send/recv/close, explicit path cleanup) | 3 | Implemented |
 
 The AArch64 runtime uses raw Linux AArch64 syscalls (`svc #0`) with the
 AArch64 syscall numbering, `tpidr_el0` as the thread pointer (TCB base,
@@ -104,11 +106,33 @@ ARM64 runtime is validated standalone under `qemu-aarch64-static` (or
 `tests/runtime/test_shared_runtime.py` parity checks when an AArch64
 assembler/linker and QEMU are available).
 
+## RISC-V 64 implementation status
+
+`src/runtime/librt_riscv64.S` implements the complete ABI v6 surface for
+RISC-V 64 Linux with exact 220-symbol parity against `librt.h`, verified by
+`tests/runtime/test_librt_riscv64.py` (assembled with
+`clang --target=riscv64-linux-gnu -c`, checked with `nm`/`readelf`, linked
+into freestanding C selftests by the built-in RISC-V linker, and executed
+under `qemu-riscv64-static` including trap modes). It follows the LP64
+calling convention: integer/pointer arguments in `a0..a7`, scalar `f64`
+arguments in `fa0..fa7`, returned `LangStr` in `a0` (data)/`a1` (len), and two
+`LangStr` arguments in `a0/a1` and `a2/a3`. All OS access uses raw Linux
+RISC-V syscalls (`ecall`), atomics use the RV64A baseline instructions, and
+the thread control block is addressed through `tp`. The runtime is wired into
+`lang build --backend=riscv64 --runtime=shared`/`--link-runtime` in
+`src/build/build.c` with a fixed-name RISC-V adapter object providing the
+descriptor-to-`LangStr` `__lang_rt_str_concat` shim; the runtime source is
+assembled with `-march=rv64ima -mabi=lp64` and linked by the built-in RISC-V
+ELF linker (no external RISC-V cross linker is required).
+`tests/runtime/test_shared_runtime.py` validates inline/shared byte
+determinism, symbol resolution, ABI probe execution, `--min-size`, and trap
+parity under QEMU.
+
 ## Versioning and ABI identity
 
 - `LANG_RT_ABI_VERSION` is `6` (`MAJOR` 6, `MINOR` 0) in `librt.h` and
-  `.equ LANG_RT_ABI_VERSION, 6` in `librt_x64.S` and `librt_arm64.S`; all
-  three must stay in sync.
+  `.equ LANG_RT_ABI_VERSION, 6` in `librt_x64.S`, `librt_arm64.S`, and
+  `librt_riscv64.S`; all must stay in sync.
   ABI v5 constants include `LANG_RT_TASK_DEFAULT_WORKERS = 4`,
   `LANG_RT_TASK_MAX_WORKERS = 64`, `LANG_RT_TASK_STACK_BYTES = 524288`,
   `LANG_RT_TASK_STACK_GUARD_BYTES = 4096`, and
@@ -266,7 +290,7 @@ zero-extended `i1` from LLVM); only bit 0 is inspected.
 | `+64` | `chunk_count` | heap chunks mmap'd since process start |
 | `+72` | `reserved` | always zero |
 
-## Exported symbols (220)
+## Exported symbols (223)
 
 ### Identity / process control
 `lang_rt_abi_version`, `lang_rt_exit` (raw `exit_group(2)` syscall,
@@ -336,11 +360,30 @@ on error (so the stdlib wrapper distinguishes errors without byte-wise
 slicing); `recvfrom6` returns a zeroed 24-byte status header on error.
 `local_port` and the shared listen/accept/send/recv/close entry points are
 family-agnostic and use sockaddr_in6 storage for getsockname. DNS resolution
-and IPv6 zone/scope IDs are rejected in the safe `std::net` parser and never
-performed by the runtime. Descriptor close ownership stays explicit via
-`lang_rt_os_net_close`; bind/listen/connect/send/recv failures leave the
-caller's descriptor open, and traps abort without implicit cleanup (the OS
-reclaims descriptors on exit).
+and IPv6 zone/scope IDs are never performed by the runtime; bounded
+deterministic DNS lives in safe `std::net` code over these sockets and the
+bounded `os_file_read`/`os_file_exists` primitives. Descriptor close ownership
+stays explicit via `lang_rt_os_net_close`; bind/listen/connect/send/recv
+failures leave the caller's descriptor open, and traps abort without implicit
+cleanup (the OS reclaims descriptors on exit).
+
+### AF_UNIX sockets (stdlib `std::net`)
+`lang_rt_os_net_unix_socket`, `lang_rt_os_net_unix_bind`, and
+`lang_rt_os_net_unix_connect`. Both freestanding runtimes create AF_UNIX
+stream/datagram sockets with `SOCK_CLOEXEC` and `SOCK_NONBLOCK` (kind 1 =
+stream, 2 = datagram; other kinds fail `-EINVAL`). Bind paths are raw path
+bytes and connect specs are little-endian `i32 timeout_ms` (0..65535) followed
+by raw path bytes; paths must be 1..`LANG_RT_NET_UNIX_PATH_MAX` (107) bytes
+with no embedded NUL (empty/embedded NUL `-EINVAL`, overlong
+`-ENAMETOOLONG`) and are copied into zeroed `sockaddr_un` structures with
+explicit `2 + path_len + 1` lengths (no abstract namespace). The VM maps the
+same builtins to host POSIX sockets with matching validation and nonblocking
+connect polling via a monotonic deadline. `socket_unix`/`bind_unix`/
+`connect_unix` never unlink existing paths or create parent directories;
+callers close explicitly via `lang_rt_os_net_close` and clean up paths with
+`std::net::unix_unlink` (existing `os_file_remove`). Existing family-agnostic
+listen/accept/send/send_all/recv entry points operate on AF_UNIX stream and
+connected datagram descriptors.
 
 ### Time (CLOCK_MONOTONIC) and timers
 `lang_rt_monotonic_ns`, `lang_rt_sleep_ns`, `lang_rt_timer_create`,
@@ -1209,15 +1252,22 @@ clang --target=aarch64-linux-gnu -c src/runtime/librt_arm64.S -o librt_arm64.o
 zig cc -target aarch64-linux-musl -nostdlib -static \
   -Wl,-e,_start -Wl,--build-id=none prog.o librt_arm64.o -o prog
 qemu-aarch64-static ./prog
+
+# RISC-V 64: clang integrated assembler, then the built-in linker
+clang --target=riscv64-linux-gnu -march=rv64ima -mabi=lp64 \
+  -c src/runtime/librt_riscv64.S -o librt_riscv64.o
+lang link --target=riscv64-linux-gnu prog.o librt_riscv64.o -o prog
+qemu-riscv64-static ./prog
 ```
 
-Both assembly files include `.note.GNU-stack` (no executable stack).
-`librt_x64.S` accepts normal SysV callers and `librt_arm64.S` accepts
-AAPCS64 callers; generated machine code or LLVM IR (for the matching
-target) can call any symbol directly. `lang build --runtime=shared` links
-both runtime objects with the compiler's built-in ELF linker (including the
-AArch64 static ET_EXEC linker), so external cross linkers are only needed
-for manual links such as the snippets above. `src/runtime/librt_llvm.ll` can be
+All assembly files include `.note.GNU-stack` (no executable stack).
+`librt_x64.S` accepts normal SysV callers, `librt_arm64.S` accepts AAPCS64
+callers, and `librt_riscv64.S` accepts LP64 RISC-V callers; generated
+machine code or LLVM IR (for the matching target) can call any symbol
+directly. `lang build --runtime=shared` links the target runtime object with
+the compiler's built-in ELF linker (including the AArch64 and RISC-V static
+ET_EXEC linkers), so external cross linkers are only needed for manual links
+such as the snippets above. `src/runtime/librt_llvm.ll` can be
 verified with `llvm-as -o /dev/null src/runtime/librt_llvm.ll`.
 
 ## Self-test
@@ -1233,6 +1283,13 @@ cleanly when no AArch64 assembler/linker or emulator is installed):
 
 ```sh
 python3 tests/runtime/test_librt_arm64.py
+```
+
+RISC-V 64 Linux (assembles with clang, links with the built-in RISC-V linker,
+executes under `qemu-riscv64-static`/`qemu-riscv64`):
+
+```sh
+python3 tests/runtime/test_librt_riscv64.py
 ```
 
 Deterministic x86-64 benchmark/stress receipt (fixed iteration counts,
@@ -1251,7 +1308,7 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    object statically with `librt.o` via `ld`;
 2. checks the linked binaries are `ET_EXEC` x86-64 with no `PT_INTERP` /
    `PT_DYNAMIC`;
-3. checks `librt.o` exports exactly the 220 functions declared in `librt.h`
+3. checks `librt.o` exports exactly the 223 functions declared in `librt.h`
    and has zero undefined symbols;
 4. checks header/assembly/runtime ABI version agreement (v6), deterministic
    ABI v5 constants/declarations (`LANG_RT_TASK_*`, `LangRtTaskStats`
@@ -1373,7 +1430,7 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    `librt_x64.S`, compiles `tests/runtime/bench_librt.c` against it, executes
    the fixed-iteration allocator/channel benchmark twice, asserts
    byte-identical stdout/checksum, and emits an optional JSON receipt with
-   source digests, the 220-symbol export list, deterministic bench output,
+   source digests, the 223-symbol export list, deterministic bench output,
    non-gating elapsed timings, and the x64/ARM64-QEMU/TSan suite summaries.
 
 The concurrency/stress/timed modes compile and run as freestanding static ELF
@@ -1390,10 +1447,10 @@ QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
    as available; reports the tools used;
 2. checks the `librt.h` ABI version and the `.equ LANG_RT_ABI_VERSION` in
    `librt_arm64.S` agree (v6), and that the header declares exactly the
-   expected 220-symbol ABI surface;
+   expected 223-symbol ABI surface;
 3. assembles `librt_arm64.S` and `tests/runtime/selftest_arm64.S` and uses
    `nm` plus `readelf` (llvm-nm/llvm-readelf or GNU cross tools) to verify
-   the object is `EM_AARCH64` `ET_REL`, exports exactly the 220 expected
+   the object is `EM_AARCH64` `ET_REL`, exports exactly the 223 expected
    `lang_rt_*` functions with no undefined symbols, and that the linked
    static executable is `EM_AARCH64` `ET_EXEC` with no `PT_INTERP` /
    `PT_DYNAMIC`;
@@ -1487,10 +1544,12 @@ available `libtsan*` runtime package when the distro packages it separately.
   syscall conventions (`tests/lean/test_runtime_abi.sh`). It is a model, not a
   refinement proof of the assembly implementations, kernel syscalls, actual
   allocator free-list/coalescing bookkeeping, or concurrency/scheduler runtime.
-- Supported targets are x86-64 Linux (`librt_x64.S`) and AArch64 Linux
+- Supported targets are x86-64 Linux (`librt_x64.S`), AArch64 Linux
   (`librt_arm64.S`, validated standalone under QEMU and wired into the
-  direct ARM64/LLVM shared-runtime build pipelines). Freestanding only (no
-  libc-linked dynamic profile or CRT/entry glue).
+  direct ARM64/LLVM shared-runtime build pipelines), and RISC-V 64 Linux
+  (`librt_riscv64.S`, validated under QEMU and wired into the direct RISC-V
+  shared-runtime build pipeline). Freestanding only (no libc-linked dynamic
+  profile or CRT/entry glue).
 - Tasks use a bounded worker pool (1..64 workers) with per-worker FIFO
   local queues and round-robin work stealing; on both x86-64 and AArch64
   each local queue has its own cache-line spinlock (lock order `sched_lock ->
@@ -1606,19 +1665,19 @@ available `libtsan*` runtime package when the distro packages it separately.
   and the full x86-64 race/guard harness is not duplicated on ARM64. The direct x86-64, fast and
   ARM64 backends keep their self-contained inline helpers by default and opt
   into the shared runtime with `--runtime=shared`/`--link-runtime`, which
-  exposes the full 220-symbol ABI v6 surface (concurrency, allocator, trap,
+  exposes the full 223-symbol ABI v6 surface (concurrency, allocator, trap,
   print, string and checked-arithmetic entry points) via
-  `librt_x64.S`/`librt_arm64.S` plus a fixed-name adapter object whose
-  descriptor-to-`LangStr` shims cover `__lang_rt_str_concat`,
+  `librt_x64.S`/`librt_arm64.S`/`librt_riscv64.S` plus a fixed-name adapter
+  object whose descriptor-to-`LangStr` shims cover `__lang_rt_str_concat`,
   `__lang_rt_str_eq` and `__lang_rt_str_cmp` (print/alloc/assert/bounds/trap/
   checked arithmetic/`str_len`/`lang_rt_str_eq|cmp` call sites use `lang_rt_*`
-  directly). Both
-  targets are linked by the built-in ELF linker (AArch64 through the built-in
-  static executable path, so no external `ld`/`ld.lld` is required).
-  `tests/runtime/test_shared_runtime.py` covers object symbol references,
-  trap/assert parity, assembler fallback, a no-external-ld AArch64 build and
-  execution for both x86-64 backends and AArch64 under QEMU; AArch64
-  assembler/QEMU availability controls whether it executes or skips cleanly.
+  directly). All targets are linked by the built-in ELF linker (AArch64 and
+  RISC-V through the built-in static executable path, so no external
+  `ld`/`ld.lld` is required). `tests/runtime/test_shared_runtime.py` covers
+  object symbol references, trap/assert parity, assembler fallback, a
+  no-external-ld AArch64 build and execution for both x86-64 backends plus
+  AArch64 and RISC-V under QEMU; RISC-V uses `librt_riscv64.S` and the
+  LP64/rv64ima adapter.
 
 ## Remaining runtime work (follow-up checklist items)
 

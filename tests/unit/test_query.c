@@ -1,4 +1,5 @@
 #include "query/qe.h"
+#include "query/source_graph.h"
 #include "store/store.h"
 
 #include <dirent.h>
@@ -1668,6 +1669,145 @@ static void test_persist_parallel_determinism(void) {
   cleanup_tree(dir);
 }
 
+static int sg_write_file(const char *path, const char *data) {
+  FILE *f = fopen(path, "wb");
+  if (f == NULL) {
+    return -1;
+  }
+  size_t n = strlen(data);
+  int ok = fwrite(data, 1u, n, f) == n;
+  if (fclose(f) != 0) {
+    ok = 0;
+  }
+  return ok ? 0 : -1;
+}
+
+static void test_source_query_graph(void) {
+  const char *bases[2] = {"/tmp/opencode", "/tmp"};
+  char tmpl[256];
+  char *root = NULL;
+  for (int i = 0; i < 2; i++) {
+    (void)snprintf(tmpl, sizeof(tmpl), "%s/lang_sgraph_XXXXXX", bases[i]);
+    root = mkdtemp(tmpl);
+    if (root != NULL) {
+      break;
+    }
+  }
+  CHECK(root != NULL);
+  if (root == NULL) {
+    return;
+  }
+  char store_dir[512];
+  char file_path[512];
+  (void)snprintf(store_dir, sizeof(store_dir), "%s/store", root);
+  (void)snprintf(file_path, sizeof(file_path), "%s/source.lore", root);
+  CHECK(sg_write_file(file_path, "fn main() -> i32 { return 1; }\n") == 0);
+
+  char *out = NULL;
+  size_t len = 0;
+  LangSourceGraph *g = lang_sgraph_new(store_dir, "source-v1");
+  CHECK(g != NULL);
+  CHECK_EQ_U64(lang_sgraph_read(g, file_path, &out, &len), 0);
+  CHECK(len == 31u && out != NULL && strstr(out, "return 1") != NULL);
+  free(out);
+  out = NULL;
+  LangSourceGraphStats st;
+  lang_sgraph_stats(g, &st);
+  CHECK_EQ_U64(st.query_recomputed, 1);
+  CHECK_EQ_U64(st.disk_reads, 1);
+  CHECK_EQ_U64(st.query_hits, 0);
+
+  /* Same graph: query hit and in-memory payload, no second disk read. */
+  CHECK_EQ_U64(lang_sgraph_read(g, file_path, &out, &len), 0);
+  CHECK(out != NULL && strstr(out, "return 1") != NULL);
+  free(out);
+  out = NULL;
+  lang_sgraph_stats(g, &st);
+  CHECK_EQ_U64(st.query_recomputed, 1);
+  CHECK_EQ_U64(st.disk_reads, 1);
+  CHECK_EQ_U64(st.query_hits, 1);
+  lang_sgraph_free(g);
+
+  /* Fresh process/graph with unchanged stat: persisted query graph and store
+   * payload serve the file with zero disk reads. */
+  g = lang_sgraph_new(store_dir, "source-v1");
+  CHECK(g != NULL);
+  CHECK_EQ_U64(lang_sgraph_read(g, file_path, &out, &len), 0);
+  CHECK(out != NULL && strstr(out, "return 1") != NULL);
+  free(out);
+  out = NULL;
+  lang_sgraph_stats(g, &st);
+  CHECK_EQ_U64(st.disk_reads, 0);
+  CHECK_EQ_U64(st.store_hits, 1);
+  CHECK(st.query_hits >= 1);
+  CHECK(st.persist_nodes_loaded >= 1);
+  lang_sgraph_free(g);
+
+  /* Corrupt the store log: recovery drops the damaged record, recomputes
+   * from disk, and still returns the exact bytes. */
+  char log_path[1024];
+  (void)snprintf(log_path, sizeof(log_path), "%s/store.log", store_dir);
+  {
+    FILE *f = fopen(log_path, "r+b");
+    CHECK(f != NULL);
+    if (f != NULL) {
+      CHECK(fseek(f, 0, SEEK_END) == 0);
+      long sz = ftell(f);
+      CHECK(sz > 16);
+      CHECK(fseek(f, -1, SEEK_END) == 0);
+      int b = fgetc(f);
+      CHECK(b != EOF);
+      CHECK(fseek(f, -1, SEEK_END) == 0);
+      CHECK(fputc(b ^ 0xFF, f) != EOF);
+      fclose(f);
+    }
+  }
+  g = lang_sgraph_new(store_dir, "source-v1");
+  CHECK(g != NULL);
+  CHECK_EQ_U64(lang_sgraph_read(g, file_path, &out, &len), 0);
+  CHECK(len == 31u && out != NULL && strstr(out, "return 1") != NULL);
+  free(out);
+  out = NULL;
+  lang_sgraph_stats(g, &st);
+  CHECK(st.disk_reads >= 1);
+  CHECK(st.persist_records_stale + st.persist_corrupt_records > 0 ||
+        st.corrupt_recovered > 0);
+  /* Tight budget evicts durable payloads; subsequent reads stay correct and
+   * the graph remains usable. */
+  CHECK_EQ_U64(lang_sgraph_set_budget(g, 1u), 0);
+  CHECK_EQ_U64(lang_sgraph_read(g, file_path, &out, &len), 0);
+  CHECK(len == 31u && out != NULL && strstr(out, "return 1") != NULL);
+  free(out);
+  out = NULL;
+  lang_sgraph_free(g);
+
+  g = lang_sgraph_new(store_dir, "source-v1");
+  CHECK(g != NULL);
+  CHECK_EQ_U64(lang_sgraph_read(g, file_path, &out, &len), 0);
+  CHECK(len == 31u && out != NULL && strstr(out, "return 1") != NULL);
+  free(out);
+  lang_sgraph_free(g);
+
+  /* Content edit is observed (stat fingerprint changes) and returns new
+   * bytes; a missing file fails closed. */
+  CHECK(sg_write_file(file_path, "fn main() -> i32 { return 2; }\n") == 0);
+  g = lang_sgraph_new(store_dir, "source-v1");
+  CHECK(g != NULL);
+  CHECK_EQ_U64(lang_sgraph_read(g, file_path, &out, &len), 0);
+  CHECK(out != NULL && strstr(out, "return 2") != NULL);
+  free(out);
+  out = NULL;
+  lang_sgraph_stats(g, &st);
+  CHECK(st.disk_reads >= 1);
+  char missing[512];
+  (void)snprintf(missing, sizeof(missing), "%s/nope.lore", root);
+  CHECK(lang_sgraph_read(g, missing, &out, &len) == -1);
+  CHECK(out == NULL && len == 0);
+  lang_sgraph_free(g);
+
+  cleanup_tree(root);
+}
+
 int main(void) {
   g_main_thread = pthread_self();
   test_hash_helpers();
@@ -1693,6 +1833,7 @@ int main(void) {
   test_priority_parallel_determinism();
   test_persist_restart_invalidation_and_corruption();
   test_persist_parallel_determinism();
+  test_source_query_graph();
   if (g_failures != 0) {
     fprintf(stderr, "unit: FAILED (%d/%d checks failed)\n", g_failures,
             g_checks);

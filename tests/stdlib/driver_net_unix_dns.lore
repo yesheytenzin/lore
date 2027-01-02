@@ -1,0 +1,405 @@
+import std::net;
+import std::encoding;
+import std::text;
+
+fn unix_roundtrip(path: str) -> bool needs { net::Net } {
+  net::Socket srv = net::socket_unix(net::KIND_TCP);
+  if !net::is_open(srv) {
+    return false;
+  }
+  net::Socket s2 = net::socket_unix(net::KIND_TCP);
+  if !net::is_open(s2) {
+    net::close(srv);
+    net::close(s2);
+    return false;
+  }
+  if net::bind_unix(srv, path) != 0 {
+    net::close(srv);
+    net::close(s2);
+    return false;
+  }
+  if net::bind_unix(s2, path) == 0 {
+    net::close(srv);
+    net::close(s2);
+    net::unix_unlink(path);
+    return false;
+  }
+  if net::listen(srv, 8) != 0 {
+    net::close(srv);
+    net::close(s2);
+    net::unix_unlink(path);
+    return false;
+  }
+  net::close(s2);
+  net::Socket cli = net::socket_unix(net::KIND_TCP);
+  if !net::is_open(cli) {
+    net::close(srv);
+    net::unix_unlink(path);
+    return false;
+  }
+  if net::connect_unix(cli, path, 2000) != 0 {
+    net::close(cli);
+    net::close(srv);
+    net::unix_unlink(path);
+    return false;
+  }
+  net::Socket acc = net::accept(srv, 2000);
+  if !net::is_open(acc) {
+    net::close(cli);
+    net::close(srv);
+    net::unix_unlink(path);
+    return false;
+  }
+  i64 s1 = net::send_all(cli, "unix-stream", 2000);
+  net::RecvResult r1 = net::recv(acc, 64, 2000);
+  i64 sb = net::send_all(acc, "unix-back", 2000);
+  net::RecvResult r2 = net::recv(cli, 64, 2000);
+  net::close(acc);
+  net::close(cli);
+  net::close(srv);
+  i32 u1 = net::unix_unlink(path);
+  i32 u2 = net::unix_unlink(path);
+  return s1 == 11i64 && r1.status == 11 && r1.data == "unix-stream" &&
+         sb == 9i64 && r2.status == 9 && r2.data == "unix-back" &&
+         u1 == 0 && u2 == -2;
+}
+
+fn unix_dgram_roundtrip(path_a: str, path_b: str) -> bool needs { net::Net } {
+  net::Socket a = net::socket_unix(net::KIND_UDP);
+  net::Socket b = net::socket_unix(net::KIND_UDP);
+  if !net::is_open(a) || !net::is_open(b) {
+    net::close(a);
+    net::close(b);
+    return false;
+  }
+  if net::bind_unix(a, path_a) != 0 ||
+     net::bind_unix(b, path_b) != 0 {
+    net::close(a);
+    net::close(b);
+    net::unix_unlink(path_a);
+    net::unix_unlink(path_b);
+    return false;
+  }
+  if net::connect_unix(a, path_b, 2000) != 0 {
+    net::close(a);
+    net::close(b);
+    net::unix_unlink(path_a);
+    net::unix_unlink(path_b);
+    return false;
+  }
+  i64 sent = net::send(a, "unix-dgram", 2000);
+  net::RecvResult rb = net::recv(b, 64, 2000);
+  if net::connect_unix(b, path_a, 2000) != 0 {
+    net::close(a);
+    net::close(b);
+    net::unix_unlink(path_a);
+    net::unix_unlink(path_b);
+    return false;
+  }
+  i64 sent2 = net::send(b, "dgram-back", 2000);
+  net::RecvResult ra = net::recv(a, 64, 2000);
+  net::close(a);
+  net::close(b);
+  i32 u1 = net::unix_unlink(path_a);
+  i32 u2 = net::unix_unlink(path_b);
+  return sent == 10i64 && rb.status == 10 && rb.data == "unix-dgram" &&
+         sent2 == 10i64 && ra.status == 10 && ra.data == "dgram-back" &&
+         u1 == 0 && u2 == 0;
+}
+
+fn test_dns_config() needs { net::Net } {
+  str rc0 = str_concat(
+    "# comment\n; other\nnameserver 127.0.0.1\nnameserver ::1\n",
+    "search corp.example home.arpa\noptions timeout:2 attempts:3 ndots:2\n");
+  net::DnsConfig c0 = net::parse_resolv_conf(rc0);
+  assert(c0.status == 0);
+  assert(c0.server_count == 2);
+  assert(c0.search_count == 2);
+  assert(c0.timeout_ms == 2000);
+  assert(c0.attempts == 3);
+  assert(c0.ndots == 2);
+  assert(c0.search == "corp.example\nhome.arpa");
+
+  net::DnsConfig c1 = net::parse_resolv_conf(
+    "domain corp.example\noptions timeout:5 attempts:1 ndots:0\n");
+  assert(c1.status == 0 && c1.server_count == 0 &&
+         c1.search_count == 1 && c1.search == "corp.example" &&
+         c1.timeout_ms == 5000 && c1.attempts == 1 && c1.ndots == 0);
+
+  assert(net::parse_resolv_conf("nameserver example.com\n").status ==
+         net::ERR_DNS_CONFIG);
+  assert(net::parse_resolv_conf("nameserver 127.0.0.1 extra\n").status ==
+         net::ERR_DNS_CONFIG);
+  assert(net::parse_resolv_conf("nameserver 999.1.1.1\n").status ==
+         net::ERR_DNS_CONFIG);
+  assert(net::parse_resolv_conf("nameserver\n").status ==
+         net::ERR_DNS_CONFIG);
+  str five_ns = str_concat(
+    "nameserver 127.0.0.1\nnameserver 1.1.1.1\nnameserver 8.8.8.8\n",
+    "nameserver 9.9.9.9\nnameserver 4.4.4.4\n");
+  assert(net::parse_resolv_conf(five_ns).status == net::ERR_DNS_CONFIG);
+  assert(net::parse_resolv_conf("search\n").status ==
+         net::ERR_DNS_CONFIG);
+  assert(net::parse_resolv_conf("search a.test\nsearch b.test\n").status ==
+         net::ERR_DNS_CONFIG);
+  assert(net::parse_resolv_conf("options timeout:0\n").status ==
+         net::ERR_DNS_CONFIG);
+  assert(net::parse_resolv_conf("options timeout:31\n").status ==
+         net::ERR_DNS_CONFIG);
+  assert(net::parse_resolv_conf("options attempts:6\n").status ==
+         net::ERR_DNS_CONFIG);
+  assert(net::parse_resolv_conf("options ndots:16\n").status ==
+         net::ERR_DNS_CONFIG);
+  assert(net::parse_resolv_conf("options edns0\n").status ==
+         net::ERR_DNS_CONFIG);
+  assert(net::parse_resolv_conf("sortlist 127.0.0.0\n").status ==
+         net::ERR_DNS_CONFIG);
+
+  str big = "";
+  i32 i = 0;
+  while i < 65537 {
+    big = str_concat(big, "a");
+    i = i + 1;
+  }
+  assert(net::parse_resolv_conf(big).status == net::ERR_TOO_LARGE);
+
+  net::DnsConfig cfg = net::dns_config_default();
+  str hosts_text = str_concat(
+      "# hosts\n10.1.2.3 host.test alias.test\n",
+      "2001:db8::77 v6host.test\n");
+  assert(net::dns_config_set_hosts(&mut cfg, hosts_text) == 0);
+  net::Ipv4 h4 = net::resolve_ipv4(cfg, "host.test");
+  assert(h4.status == 0 && net::format_ipv4(h4.addr) == "10.1.2.3");
+  assert(net::resolve_ipv4(cfg, "ALIAS.TEST.").addr == h4.addr);
+  net::Ipv6 h6 = net::resolve_ipv6(cfg, "v6host.test");
+  assert(h6.status == 0 && net::format_ipv6(h6.addr) == "2001:db8::77");
+  assert(net::resolve_ipv4(cfg, "missing.test").status ==
+         net::ERR_DNS_CONFIG);
+  net::DnsConfig bad_hosts = net::dns_config_default();
+  assert(net::dns_config_set_hosts(&mut bad_hosts, "not-an-ip foo\n") ==
+         net::ERR_DNS_CONFIG);
+  assert(net::dns_config_set_hosts(&mut bad_hosts, "10.0.0.1\n") ==
+         net::ERR_DNS_CONFIG);
+  assert(net::dns_config_set_hosts(&mut bad_hosts,
+                                   "10.0.0.1 bad$name\n") ==
+         net::ERR_DNS_CONFIG);
+
+  net::DnsConfig mc = net::dns_config_default();
+  assert(net::dns_config_add_server(&mut mc, net::IPV4_LOOPBACK, 0) ==
+         net::ERR_INVALID);
+  assert(net::dns_config_add_server(&mut mc, net::IPV4_LOOPBACK, 53) == 0);
+  assert(net::dns_config_set_limits(&mut mc, 100, 1, 1) == 0);
+  assert(net::dns_config_set_limits(&mut mc, -1, 1, 1) ==
+         net::ERR_INVALID);
+  assert(net::dns_config_set_limits(&mut mc, 100, 6, 1) ==
+         net::ERR_INVALID);
+  assert(net::dns_config_set_limits(&mut mc, 100, 1, 16) ==
+         net::ERR_INVALID);
+  assert(net::dns_config_add_search(&mut mc, "corp.test") == 0);
+  assert(net::dns_config_add_search(&mut mc, "bad..test") ==
+         net::ERR_INVALID);
+}
+
+fn test_dns_packets() needs { net::Net } {
+  net::DnsPacket q = net::dns_build_query("Example.COM.", net::DNS_QTYPE_A,
+                                          0x1234);
+  assert(q.status == 0);
+  assert(encoding::hex_encode(q.bytes) ==
+         "123401000001000000000000076578616d706c6503636f6d0000010001");
+  assert(net::dns_build_query("example.com", net::DNS_QTYPE_AAAA,
+                              0x1234).status == 0);
+  assert(net::dns_build_query("example.com", 2, 1).status ==
+         net::ERR_INVALID);
+  assert(net::dns_build_query("example.com", net::DNS_QTYPE_A, -1).status ==
+         net::ERR_INVALID);
+  assert(net::dns_build_query("example.com", net::DNS_QTYPE_A, 65536).status ==
+         net::ERR_INVALID);
+  str long_label = "";
+  i32 i = 0;
+  while i < 64 {
+    long_label = str_concat(long_label, "a");
+    i = i + 1;
+  }
+  assert(net::dns_build_query(long_label, net::DNS_QTYPE_A, 1).status ==
+         net::ERR_DNS_LIMIT);
+  str long_name = "";
+  i = 0;
+  while i < 5 {
+    long_name = str_concat(long_name, long_label);
+    if i != 4 {
+      long_name = str_concat(long_name, ".");
+    }
+    i = i + 1;
+  }
+  assert(net::dns_build_query(long_name, net::DNS_QTYPE_A, 1).status ==
+         net::ERR_DNS_LIMIT);
+  assert(net::dns_build_query("bad name", net::DNS_QTYPE_A, 1).status ==
+         net::ERR_INVALID);
+  assert(net::dns_build_query("example.com", net::DNS_QTYPE_A, 0).status == 0);
+
+  str a_hex = str_concat(
+    "123481800001000100000000076578616d706c6503636f6d0000010001",
+    "c00c000100010000003c00047f000001");
+  net::DnsAnswer a = net::dns_parse_response(encoding::hex_decode(a_hex),
+                                             0x1234, "example.com",
+                                             net::DNS_QTYPE_A);
+  assert(a.status == 0 && a.rcode == 0 && !a.truncated && a.answers == 1 &&
+         a.has_v4 && a.addr4 == net::IPV4_LOOPBACK && !a.has_v6);
+
+  str aaaa_hex = str_concat(
+    "123481800001000100000000076578616d706c6503636f6d00001c0001",
+    "c00c001c00010000003c001000000000000000000000000000000001");
+  net::DnsAnswer a6 = net::dns_parse_response(encoding::hex_decode(aaaa_hex),
+                                              0x1234, "example.com",
+                                              net::DNS_QTYPE_AAAA);
+  assert(a6.status == 0 && a6.has_v6 && a6.addr6.hi == 0u64 &&
+         a6.addr6.lo == 1u64);
+
+  str nx_hex =
+    "123481830001000000000000076578616d706c6503636f6d0000010001";
+  net::DnsAnswer nx = net::dns_parse_response(encoding::hex_decode(nx_hex),
+                                              0x1234, "example.com",
+                                              net::DNS_QTYPE_A);
+  assert(nx.status == net::ERR_DNS_NXDOMAIN && nx.rcode == 3);
+
+  str sf_hex =
+    "123481820001000000000000076578616d706c6503636f6d0000010001";
+  net::DnsAnswer sf = net::dns_parse_response(encoding::hex_decode(sf_hex),
+                                              0x1234, "example.com",
+                                              net::DNS_QTYPE_A);
+  assert(sf.status == net::ERR_DNS_SERVFAIL && sf.rcode == 2);
+
+  str rf_hex =
+    "123481850001000000000000076578616d706c6503636f6d0000010001";
+  net::DnsAnswer rf = net::dns_parse_response(encoding::hex_decode(rf_hex),
+                                              0x1234, "example.com",
+                                              net::DNS_QTYPE_A);
+  assert(rf.status == net::ERR_DNS_REFUSED && rf.rcode == 5);
+
+  str tc_hex =
+    "123483800001000000000000076578616d706c6503636f6d0000010001";
+  net::DnsAnswer tc = net::dns_parse_response(encoding::hex_decode(tc_hex),
+                                              0x1234, "example.com",
+                                              net::DNS_QTYPE_A);
+  assert(tc.status == net::ERR_DNS_TRUNCATED && tc.truncated && tc.rcode == 0);
+
+  str nodata_hex =
+    "123481800001000000000000076578616d706c6503636f6d0000010001";
+  assert(net::dns_parse_response(encoding::hex_decode(nodata_hex), 0x1234,
+                                 "example.com", net::DNS_QTYPE_A).status ==
+         net::ERR_DNS_NO_DATA);
+
+  assert(net::dns_parse_response(encoding::hex_decode(a_hex), 0x1235,
+                                 "example.com", net::DNS_QTYPE_A).status ==
+         net::ERR_DNS_PROTOCOL);
+  assert(net::dns_parse_response(encoding::hex_decode(a_hex), 0x1234,
+                                 "other.com", net::DNS_QTYPE_A).status ==
+         net::ERR_DNS_PROTOCOL);
+  str trail_hex = str_concat(a_hex, "00");
+  assert(net::dns_parse_response(encoding::hex_decode(trail_hex), 0x1234,
+                                 "example.com", net::DNS_QTYPE_A).status ==
+         net::ERR_DNS_PROTOCOL);
+  str qd2_hex =
+    "123481800002000000000000076578616d706c6503636f6d0000010001";
+  assert(net::dns_parse_response(encoding::hex_decode(qd2_hex), 0x1234,
+                                 "example.com", net::DNS_QTYPE_A).status ==
+         net::ERR_DNS_PROTOCOL);
+  str notresp_hex =
+    "123401800001000000000000076578616d706c6503636f6d0000010001";
+  assert(net::dns_parse_response(encoding::hex_decode(notresp_hex), 0x1234,
+                                 "example.com", net::DNS_QTYPE_A).status ==
+         net::ERR_DNS_PROTOCOL);
+  str ptr_hex =
+    "12348180000100010000000001610000010001c0ff";
+  assert(net::dns_parse_response(encoding::hex_decode(ptr_hex), 0x1234,
+                                 "a", net::DNS_QTYPE_A).status ==
+         net::ERR_DNS_PROTOCOL);
+  str reserved_hex =
+    "1234818000010001000000000161000001000180";
+  assert(net::dns_parse_response(encoding::hex_decode(reserved_hex), 0x1234,
+                                 "a", net::DNS_QTYPE_A).status ==
+         net::ERR_DNS_PROTOCOL);
+
+  // Pointer depth limit: 18 chained pointers in prior TXT rdata, then an A
+  // answer whose owner pointer enters the chain.
+  str deep = "";
+  deep = str_concat(deep, encoding::hex_decode("123481800001000200000000"));
+  deep = str_concat(deep, encoding::hex_decode("01610000010001"));
+  deep = str_concat(deep, encoding::hex_decode("c00c00100001000000000024"));
+  i32 j = 0;
+  while j < 18 {
+    i32 target = 12;
+    if j > 0 {
+      target = 31 + (j - 1) * 2;
+    }
+    target = target | 49152;
+    deep = str_concat(deep, encoding::byte_to_str(((target >> 8) & 255) as u8));
+    deep = str_concat(deep, encoding::byte_to_str((target & 255) as u8));
+    j = j + 1;
+  }
+  i32 owner_target = 31 + 17 * 2;
+  i32 ptr_word = owner_target | 49152;
+  deep = str_concat(deep, encoding::byte_to_str(((ptr_word >> 8) & 255) as u8));
+  deep = str_concat(deep, encoding::byte_to_str((ptr_word & 255) as u8));
+  deep = str_concat(deep, encoding::hex_decode("000100010000000000047f000001"));
+  assert(net::dns_parse_response(deep, 0x1234, "a", net::DNS_QTYPE_A).status ==
+         net::ERR_DNS_LIMIT);
+
+  str over_hex = "00";
+  while str_len(over_hex) < 8194usize {
+    over_hex = str_concat(over_hex, over_hex);
+  }
+  str over_hex_trim = text::slice(over_hex, 0usize, 8194usize);
+  assert(net::dns_parse_response(encoding::hex_decode(over_hex_trim), 0x1234,
+                                 "a", net::DNS_QTYPE_A).status ==
+         net::ERR_DNS_LIMIT);
+
+  net::DnsConfig none = net::dns_config_default();
+  assert(net::resolve_ipv4(none, "27.0.0.1").status == 0);
+  assert(net::resolve_ipv4(none, "127.0.0.1").addr == net::IPV4_LOOPBACK);
+  assert(net::resolve_ipv4(none, "localhost").status == net::ERR_DNS_CONFIG);
+  assert(net::resolve_ipv4(none, "::1").status == net::ERR_UNSUPPORTED);
+  assert(net::resolve_ipv6(none, "::1").status == 0);
+  assert(net::resolve_ipv6(none, "2001:db8::1").status == 0);
+  assert(net::resolve_ipv6(none, "127.0.0.1").status == net::ERR_UNSUPPORTED);
+}
+
+fn main() -> i32 provide { net::Net } {
+  str p1 = "/tmp/lore_unix_driver_a.sock";
+  str p2 = "/tmp/lore_unix_driver_b.sock";
+  net::unix_unlink(p1);
+  net::unix_unlink(p2);
+  assert(net::unix_path_valid("abc"));
+  assert(!net::unix_path_valid(""));
+  str nul = str_concat("a", encoding::byte_to_str(0u8));
+  assert(!net::unix_path_valid(nul));
+  str longp = "";
+  i32 i = 0;
+  while i < 108 {
+    longp = str_concat(longp, "a");
+    i = i + 1;
+  }
+  assert(!net::unix_path_valid(longp));
+  net::Socket bad = net::socket_unix(9);
+  assert(!net::is_open(bad));
+  assert(net::raw(bad) == net::ERR_INVALID);
+  net::Socket s = net::socket_unix(net::KIND_TCP);
+  assert(net::is_open(s));
+  assert(net::bind_unix(s, "") == net::ERR_INVALID);
+  assert(net::bind_unix(s, nul) == net::ERR_INVALID);
+  assert(net::bind_unix(s, longp) == net::ERR_NAME_TOO_LONG);
+  assert(net::connect_unix(s, longp, 100) == net::ERR_NAME_TOO_LONG);
+  assert(net::connect_unix(s, "", 100) == net::ERR_INVALID);
+  assert(net::connect_unix(s, "/tmp/no-such-lore-sock", 100) == -2);
+  assert(net::connect_unix(s, p1, -1) == net::ERR_INVALID);
+  assert(net::unix_unlink("") == net::ERR_INVALID);
+  assert(net::unix_unlink(longp) == net::ERR_NAME_TOO_LONG);
+  assert(net::close(s) == 0);
+
+  assert(unix_roundtrip(p1));
+  assert(unix_dgram_roundtrip(p1, p2));
+  test_dns_config();
+  test_dns_packets();
+  print_str("net-unix-dns-ok\n");
+  return 0;
+}

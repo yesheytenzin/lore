@@ -301,9 +301,11 @@ without a ≥64-core host run of the full corpus.
 - Payloads larger than 256 MiB are rejected; no compression is implemented
   (the query layer/codecs in later phases may supply compressed payloads).
 - `store_set_budget` runtime setting is not persisted; `store_get` returns a
-  fresh `malloc` copy (no zero-copy mmap view). The driver opts into a budget
-  only via `LANG_CACHE_MAX_GB`/`LANG_CACHE_MAX_BYTES`; there is no default
-  on-disk byte cap, and cleanup/compaction is explicit (`store_compact`).
+  fresh `malloc` copy (no zero-copy mmap view). Check, build/emit/test source
+  graph, lint/fix source graph, and LSP store usage apply a budget from
+  `LANG_CACHE_MAX_GB`/`LANG_CACHE_MAX_BYTES` (malformed values fail loudly in
+  check and log to stderr in LSP); there is no default on-disk byte cap, and
+  cleanup/compaction is explicit (`store_compact`).
 - Compaction allocates an in-memory array proportional to live entry count
   (bounded by `STORE_MAX_ENTRIES`). The driver's in-process `MemCache` is
   bounds-by-module-count, not byte-budgeted.
@@ -311,23 +313,9 @@ without a ≥64-core host run of the full corpus.
   receipt here is 256 entries on a 12-CPU shared host. Query node metadata
   `(key, kind, version, hash, deps, inputs)` is persisted in the same store by
   `src/query/qe.c` (store record kind 16 plus a checksummed `qe-graph-*.idx`
-  index and lock file), while driver per-module result payloads still use
-  `driver.idx`; neither index is byte-budgeted independently of the store
-  record budget.
-## Limitations
-
-- The API key is 64-bit truncated SHA-256 (full 256-bit digest stored and
-  verified). Collision detection returns an error rather than storing both.
-- Single log file: concurrent writers serialize on one advisory `flock`;
-  readers also take the exclusive lock for simplicity, not high read
-  concurrency.
-- `store.idx` is persisted on close/compaction, not after every append; after
-  an unclean crash reopen rebuilds/extends the index by scanning the log.
-- Corrupt interior records are skipped by scan but remain in the log until
-  `compact`; corrupt trailing bytes are truncated on open.
-- Payloads larger than 256 MiB are rejected; no compression is implemented
-  (the query layer/codecs in later phases may supply compressed payloads).
-- `store_set_budget` runtime setting is not persisted; `store_get` returns a
-  fresh `malloc` copy (no zero-copy mmap view).
-- Compaction allocates an in-memory array proportional to live entry count
-  (bounded by `STORE_MAX_ENTRIES`).
+  index and lock file), source-file bytes/hashes use kind 17 namespace
+  `source-v1` (`src/query/source_graph.{h,c}`), and driver per-module result
+  payloads still use `driver.idx`; query-graph indexes are pruned when budget
+  eviction removes records, but the index files themselves are not separately
+  byte-budgeted. LSP summary `.summary` files are LRU-evicted under the same
+  budget; store records and summary files are separate budgets.

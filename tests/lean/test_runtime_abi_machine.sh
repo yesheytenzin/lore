@@ -12,8 +12,8 @@ for f in RuntimeAbiMachine.lean RuntimeAbiRefinement.lean; do
 done
 
 guards="$(grep -c '^#guard ' "$lean_dir/RuntimeAbiMachine.lean" "$lean_dir/RuntimeAbiRefinement.lean" | awk -F: '{s+=$2} END {print s}')"
-if [ "$guards" -lt 55 ]; then
-  echo "error: expected at least 55 executable #guard checks, found $guards" >&2
+if [ "$guards" -lt 120 ]; then
+  echo "error: expected at least 120 executable #guard checks, found $guards" >&2
   exit 1
 fi
 
@@ -27,8 +27,23 @@ grep -q 'lang_rt_add_i32:' "$x64"
 grep -q 'lang_rt_assert:' "$x64"
 grep -q 'lang_rt_str_len:' "$x64"
 grep -q 'movl \$SYS_EXIT_GROUP, %eax' "$x64"
+grep -q 'lang_rt_sub_i32:' "$x64"
+grep -q 'lang_rt_neg_i32:' "$x64"
+grep -q 'lang_rt_add_i64:' "$x64"
+grep -q 'lang_rt_sub_i64:' "$x64"
+grep -q 'lang_rt_futex_wake:' "$x64"
+grep -q 'movl \$LANG_RT_ABI_VERSION, %eax' "$x64"
 grep -q 'DEFUN lang_rt_bounds' "$arm64"
 grep -q 'DEFUN lang_rt_add_i32' "$arm64"
+grep -q 'DEFUN lang_rt_sub_i32' "$arm64"
+grep -q 'DEFUN lang_rt_neg_i32' "$arm64"
+grep -q 'DEFUN lang_rt_add_i64' "$arm64"
+grep -q 'DEFUN lang_rt_sub_i64' "$arm64"
+grep -q 'DEFUN lang_rt_assert' "$arm64"
+grep -q 'DEFUN lang_rt_futex_wake' "$arm64"
+grep -q 'mov x0, #LANG_RT_ABI_VERSION' "$arm64"
+grep -q 'mov w2, w1' "$arm64"
+grep -q 'mov w1, #FUTEX_WAKE' "$arm64"
 grep -q 'adds w2, w0, w1' "$arm64"
 grep -q 'sxtw x0, w2' "$arm64"
 grep -q 'ubfx x23, x19, #0, #HANDLE_SLOT_BITS' "$arm64"
@@ -71,6 +86,14 @@ open Lore.RuntimeAbiRefinement
 #check @s32_signextend32
 #check @nat_or_shift_add
 #check @sub_one_mod64
+#check @x64_sub_i32_refines
+#check @a64_sub_i32_refines
+#check @x64_neg_i32_refines
+#check @a64_neg_i32_refines
+#check @a64_assert_refines
+#check @x64_futex_wake_refines
+#check @a64_futex_wake_refines
+#check @runtimeAbi_version_refines
 LEAN
 
 LEAN_PATH=. lean MachineChecks.lean

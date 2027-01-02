@@ -8,6 +8,59 @@
     "coverage": [
       {
         "artifacts": [
+          "docs/lean-verification.md",
+          "docs/tcb.md",
+          "tests/lean/test_compiler_chain.sh"
+        ],
+        "feature": "compiler-chain-coverage-slice",
+        "limits_sha256": "a1bca671d74e57f9854dc891ac03e741e4f6270e4d1899bbdf13869c16d22d8d",
+        "modules": [
+          "CleanupSafety",
+          "CompilerChain",
+          "ContractSafety",
+          "OwnershipSafety",
+          "SourceTypeSystem",
+          "ValidateOptimizer"
+        ],
+        "status": "partial",
+        "task": "S10",
+        "theorems": [
+          "Lore.Chain.bundle_value_and_safety",
+          "Lore.Chain.checkSourceBundle_sound",
+          "Lore.Chain.linear_source_optimizer_value_preservation"
+        ]
+      },
+      {
+        "artifacts": [
+          "tests/lean/test_compiler_chain.sh"
+        ],
+        "feature": "integrated-source-chain-progress-preservation-value-slice",
+        "limits_sha256": "21d5aa8ebca948d0ed404c85877ffc50ed6e590df2a49105e75fe4d8ee571907",
+        "modules": [
+          "CleanupSafety",
+          "CompilerChain",
+          "ContractSafety",
+          "OwnershipSafety",
+          "Safety",
+          "Semantics",
+          "SourceTypeSystem",
+          "ValidateOptimizer"
+        ],
+        "status": "partial",
+        "task": "S4",
+        "theorems": [
+          "Lore.Chain.bundle_value_and_safety",
+          "Lore.Chain.checkSourceBundle_sound",
+          "Lore.Chain.linear_source_optimizer_value_preservation",
+          "Lore.SourceTypes.checkFunction_preservation",
+          "Lore.SourceTypes.checkFunction_progress",
+          "Lore.SourceTypes.checkFunction_value_preservation",
+          "Lore.SourceTypes.evalA_typed",
+          "Lore.SourceTypes.evalLBlock_typed"
+        ]
+      },
+      {
+        "artifacts": [
           "tests/lean/test_source_type_escape_dynamic.sh"
         ],
         "feature": "source-subset-checker-to-formal-ir-value-preservation",
@@ -183,6 +236,30 @@
           "Lore.RiscvLowering.lower_sub_i64",
           "Lore.RiscvLowering.lower_sub_u64",
           "Lore.RiscvLowering.mov64Words_value"
+        ]
+      },
+      {
+        "artifacts": [
+          "tests/lean/test_compiler_chain.sh"
+        ],
+        "feature": "source-to-optimizer-chain-slice",
+        "limits_sha256": "a00ed2d3ed8a95f7b854e2518bdc8756a505267fcf9ef37176755cd030fd61c8",
+        "modules": [
+          "CompilerChain",
+          "OptimizerProofs",
+          "OptimizerSemantics",
+          "Safety",
+          "SourceTypeSystem",
+          "Validate",
+          "ValidateOptimizer"
+        ],
+        "status": "partial",
+        "task": "S5",
+        "theorems": [
+          "Lore.Chain.checkSourceBundle_sound",
+          "Lore.Chain.linear_source_optimizer_value_preservation",
+          "Lore.SourceTypes.checkFunction_sound",
+          "Lore.SourceTypes.checkFunction_value_preservation"
         ]
       },
       {
@@ -447,6 +524,38 @@
       },
       {
         "artifacts": [
+          "proofs/lean/RuntimeAbiLifecycleSafety.lean",
+          "proofs/lean/RuntimeAbiRefinement.lean",
+          "src/runtime/librt_arm64.S",
+          "src/runtime/librt_x64.S"
+        ],
+        "feature": "runtime-abi-expanded-checked-helpers-futex-startup",
+        "limits_sha256": "b9326698f915eda53bab5c3c596959c84efd731d429b8eea72f2b36aace08843",
+        "modules": [
+          "RuntimeAbi",
+          "RuntimeAbiLifecycle",
+          "RuntimeAbiLifecycleSafety",
+          "RuntimeAbiMachine",
+          "RuntimeAbiRefinement",
+          "RuntimeAbiSafety"
+        ],
+        "status": "partial",
+        "task": "S7",
+        "theorems": [
+          "Lore.RuntimeAbiLifecycle.futexWake_conserves",
+          "Lore.RuntimeAbiLifecycle.startup_mismatch_aborts_unchanged",
+          "Lore.RuntimeAbiRefinement.a64_assert_refines",
+          "Lore.RuntimeAbiRefinement.a64_futex_wake_refines",
+          "Lore.RuntimeAbiRefinement.a64_neg_i32_refines",
+          "Lore.RuntimeAbiRefinement.a64_sub_i32_refines",
+          "Lore.RuntimeAbiRefinement.runtimeAbi_version_refines",
+          "Lore.RuntimeAbiRefinement.x64_futex_wake_refines",
+          "Lore.RuntimeAbiRefinement.x64_neg_i32_refines",
+          "Lore.RuntimeAbiRefinement.x64_sub_i32_refines"
+        ]
+      },
+      {
+        "artifacts": [
           "tests/lean/test_runtime_abi_lifecycle.sh"
         ],
         "feature": "runtime-abi-stateful-lifecycle-contracts",
@@ -614,7 +723,8 @@
         "modules": [
           "AggregateSafety",
           "AggregateSemantics",
-          "ValidateAggregate"
+          "ValidateAggregate",
+          "ValidateAggregateCore"
         ],
         "status": "partial",
         "task": "VER-12",
@@ -672,7 +782,8 @@
         "modules": [
           "MemoryIrSafety",
           "MemoryIrSemantics",
-          "ValidateMemory"
+          "ValidateMemory",
+          "ValidateMemoryCore"
         ],
         "status": "partial",
         "task": "VER-12",
@@ -709,6 +820,28 @@
         ]
       },
       {
+        "artifacts": [
+          "tests/lean/test_compiler_chain.sh",
+          "tests/lean/test_ssa_and_validation.sh"
+        ],
+        "feature": "source-to-optimizer-linear-translation-validation",
+        "limits_sha256": "9fc5fd7555091883a58720fb35d0e7dc7c46e8972ee8e882c1fb185d2d407951",
+        "modules": [
+          "CompilerChain",
+          "OptimizerProofs",
+          "OptimizerSemantics",
+          "SourceTypeSystem",
+          "ValidateOptimizer"
+        ],
+        "status": "partial",
+        "task": "VER-13",
+        "theorems": [
+          "Lore.Chain.bundle_value_and_safety",
+          "Lore.Chain.checkSourceBundle_sound",
+          "Lore.Chain.linear_source_optimizer_value_preservation"
+        ]
+      },
+      {
         "artifacts": [],
         "feature": "abi-layout-models",
         "limits_sha256": "bbe7af5d7e98ec12e4443b4f14fcd6dd1167f2099b8488539866b8aa0e9da35a",
@@ -737,6 +870,28 @@
           "Lore.RiscvAbi.classify_aggregate_17_by_ref",
           "Lore.RiscvAbi.classify_f64_lp64d",
           "Lore.RiscvAbi.stackAlignment_eq_16"
+        ]
+      },
+      {
+        "artifacts": [
+          "proofs/lean/RiscvAbi.lean",
+          "proofs/lean/RuntimeAbi.lean",
+          "proofs/lean/RuntimeAbiSafety.lean",
+          "tests/lean/test_runtime_abi.sh"
+        ],
+        "feature": "riscv-runtime-abi-conventions",
+        "limits_sha256": "0032aa77979d0ac23d87921ebd4c4bf3b2d4b3fd991fac330f53a0b756606fc2",
+        "modules": [
+          "RiscvAbi",
+          "RuntimeAbi",
+          "RuntimeAbiSafety"
+        ],
+        "status": "partial",
+        "task": "VER-14",
+        "theorems": [
+          "Lore.RiscvAbi.alloc_nine_tenth_stack_offsets",
+          "Lore.RuntimeAbi.abiLayout_riscv64_layout",
+          "Lore.RuntimeAbi.riscv64_syscall_numbers"
         ]
       },
       {
@@ -1191,6 +1346,29 @@
       },
       {
         "artifacts": [
+          "proofs/lean/ElfLinkProofs.lean",
+          "proofs/lean/ElfRefinement.lean",
+          "tests/lean/test_elf_refinement.sh"
+        ],
+        "feature": "elf-word-to-contract-bridge-and-policy-matrix",
+        "limits_sha256": "792a8cefc30b2e817c4a49291db86e4e4be53227c5e5e5d8544b91d5c1f05a57",
+        "modules": [
+          "A64Encode",
+          "ElfLinkProofs",
+          "ElfRefinement",
+          "RiscvDecode",
+          "RiscvElf",
+          "X64Encode"
+        ],
+        "status": "partial",
+        "task": "VER-16",
+        "theorems": [
+          "Lore.ElfRefinement.rvWordsBytes_length",
+          "Lore.ElfRefinement.rv_hello_elf_contract"
+        ]
+      },
+      {
+        "artifacts": [
           "tests/lean/test_riscv_lowering.sh"
         ],
         "feature": "riscv-lowering-encoder-decoder-support-slice",
@@ -1309,6 +1487,43 @@
           "Lore.RuntimeAbiRefinement.x64_bounds_refines",
           "Lore.RuntimeAbiRefinement.x64_exit_tail_refines",
           "Lore.RuntimeAbiRefinement.x64_str_len_refines"
+        ]
+      },
+      {
+        "artifacts": [
+          "proofs/lean/RuntimeAbiLifecycleSafety.lean",
+          "proofs/lean/RuntimeAbiMachine.lean",
+          "proofs/lean/RuntimeAbiRefinement.lean",
+          "src/runtime/librt_arm64.S",
+          "src/runtime/librt_x64.S",
+          "tests/lean/test_runtime_abi_lifecycle.sh",
+          "tests/lean/test_runtime_abi_machine.sh"
+        ],
+        "feature": "runtime-abi-expanded-checked-helpers-futex-startup",
+        "limits_sha256": "04976063695e0a852f6a2a52c7a7a6577c2ad77c8f4fefc820d9b3f00276762d",
+        "modules": [
+          "RuntimeAbi",
+          "RuntimeAbiLifecycle",
+          "RuntimeAbiLifecycleSafety",
+          "RuntimeAbiMachine",
+          "RuntimeAbiRefinement",
+          "RuntimeAbiSafety"
+        ],
+        "status": "partial",
+        "task": "VER-17",
+        "theorems": [
+          "Lore.RuntimeAbiLifecycle.exit_group_request_all_arches",
+          "Lore.RuntimeAbiLifecycle.futexWake_conserves",
+          "Lore.RuntimeAbiLifecycle.futexWake_never_overwakes",
+          "Lore.RuntimeAbiLifecycle.startup_mismatch_aborts_unchanged",
+          "Lore.RuntimeAbiRefinement.a64_assert_refines",
+          "Lore.RuntimeAbiRefinement.a64_futex_wake_refines",
+          "Lore.RuntimeAbiRefinement.a64_neg_i32_refines",
+          "Lore.RuntimeAbiRefinement.a64_sub_i32_refines",
+          "Lore.RuntimeAbiRefinement.runtimeAbi_version_refines",
+          "Lore.RuntimeAbiRefinement.x64_futex_wake_refines",
+          "Lore.RuntimeAbiRefinement.x64_neg_i32_refines",
+          "Lore.RuntimeAbiRefinement.x64_sub_i32_refines"
         ]
       },
       {
@@ -1478,6 +1693,24 @@
       },
       {
         "artifacts": [
+          "proofs/lean/ElfRefinement.lean",
+          "tests/lean/test_elf_refinement.sh"
+        ],
+        "feature": "elf-word-fail-closed-policy-gate",
+        "limits_sha256": "54a4a72d301ed35b4c364addf69ba60455736e7f00c5dbdfe67cfd1a23094e9d",
+        "modules": [
+          "ElfLinkProofs",
+          "ElfRefinement"
+        ],
+        "status": "partial",
+        "task": "VER-19",
+        "theorems": [
+          "Lore.ElfRefinement.rvWordsBytes_length",
+          "Lore.ElfRefinement.rv_hello_elf_contract"
+        ]
+      },
+      {
+        "artifacts": [
           "tests/lean/test_ssa_and_validation.sh"
         ],
         "feature": "optimizer-pass-translation-validation-fallback",
@@ -1639,11 +1872,16 @@
           "tests/lean/test_lean_real_backend.py"
         ],
         "feature": "x86-64-real-backend-validation-and-elf-self-check",
-        "limits_sha256": "c9c2e70de6687871cc9b4263e5723b8ef2a619c08a8f773f4d8b061587463683",
+        "limits_sha256": "cdfe80dbd8b97c3c76594050405a8c53c3187714e6396a1b69385952794092b1",
         "modules": [
           "ElfX64Core",
+          "MemoryIrSafety",
+          "MemoryIrSemantics",
           "RealBackendX64",
-          "ValidateExtendedCore"
+          "ValidateAggregateCore",
+          "ValidateExtendedCore",
+          "ValidateMemory",
+          "ValidateMemoryCore"
         ],
         "status": "partial",
         "task": "VER-19",
@@ -1665,6 +1903,7 @@
           "Lore.RealBackendX64.supportedFunction_not_extern",
           "Lore.RealBackendX64.supportedInstr_opcode",
           "Lore.RealBackendX64.supportedInstr_type",
+          "Lore.RealBackendX64.validateX64ModuleAny_sound",
           "Lore.RealBackendX64.validateX64Module_sound"
         ]
       },
@@ -1736,8 +1975,10 @@
         "limits_sha256": "7e6a83f89b20a56bb3e873fd21af32e1e4c56428ea552e2921e1d87ed79a6aa3",
         "modules": [
           "ValidateAggregate",
+          "ValidateAggregateCore",
           "ValidateExtendedCore",
-          "ValidateMemory"
+          "ValidateMemory",
+          "ValidateMemoryCore"
         ],
         "status": "partial",
         "task": "VER-23",
@@ -1745,6 +1986,27 @@
           "Lore.ValidateAggregate.validateModule_sound",
           "Lore.ValidateExtended.validateModule_sound",
           "Lore.ValidateMemory.validateModule_sound"
+        ]
+      },
+      {
+        "artifacts": [
+          "tests/lean/test_compiler_chain.sh",
+          "tests/lean/test_source_type_escape_dynamic.sh"
+        ],
+        "feature": "source-aggregate-and-loop-typing-extension",
+        "limits_sha256": "0135433a4b61782aedd2f2d6b0523f6d4f16e8c8ba787d9012b0070b5b7c5a9b",
+        "modules": [
+          "SourceTypeSystem"
+        ],
+        "status": "partial",
+        "task": "VER-3",
+        "theorems": [
+          "Lore.SourceTypes.ATy.beq_sound",
+          "Lore.SourceTypes.avalsHaveTy_to_atypedVals",
+          "Lore.SourceTypes.checkLBlock_sound",
+          "Lore.SourceTypes.evalAList_typed",
+          "Lore.SourceTypes.evalA_typed",
+          "Lore.SourceTypes.evalLBlock_typed"
         ]
       },
       {
@@ -1765,6 +2027,29 @@
           "Lore.Escape.waiver_requires_approval_and_justification",
           "Lore.SourceTypes.checkFunction_source_wellTyped",
           "Lore.SourceTypes.infer_sound"
+        ]
+      },
+      {
+        "artifacts": [
+          "tests/lean/test_compiler_chain.sh"
+        ],
+        "feature": "integrated-source-chain-acceptance-and-value-slice",
+        "limits_sha256": "749d31462954807122ee7c4bfa44ea2ab9edd1edf6947c6b84f5a854bf527d6e",
+        "modules": [
+          "CleanupSafety",
+          "CompilerChain",
+          "ContractSafety",
+          "OwnershipSafety",
+          "SourceTypeSystem"
+        ],
+        "status": "partial",
+        "task": "VER-4",
+        "theorems": [
+          "Lore.Chain.bundle_value_and_safety",
+          "Lore.Chain.checkSourceBundle_sound",
+          "Lore.Chain.initOwnState_ownsOk",
+          "Lore.Chain.source_contract_ok_props",
+          "Lore.Chain.supportGate_fields"
         ]
       },
       {
@@ -1875,6 +2160,28 @@
         ]
       },
       {
+        "artifacts": [
+          "tests/lean/test_compiler_chain.sh",
+          "tests/lean/test_ownership_cleanup.sh"
+        ],
+        "feature": "ownership-plan-checker-and-gate",
+        "limits_sha256": "bc8c8d78b7729f7b9f7e749bb76e8fc0031c5efc9317376bdc9d42038ab04e63",
+        "modules": [
+          "CompilerChain",
+          "OwnershipSafety",
+          "OwnershipSemantics"
+        ],
+        "status": "partial",
+        "task": "VER-5",
+        "theorems": [
+          "Lore.Chain.initOwnState_ownsOk",
+          "Lore.Ownership.accepted_plan_safe",
+          "Lore.Ownership.checkOwnershipPlan_ownsOk",
+          "Lore.Ownership.ownsOk_empty",
+          "Lore.Ownership.runPlanOp_ownsOk"
+        ]
+      },
+      {
         "artifacts": [],
         "feature": "cleanup-drop-defer-model",
         "limits_sha256": "b2b209050857fb5160cca44df550eae65739c6674dd1a07c1abb49ee45ca9c7d",
@@ -1903,6 +2210,52 @@
           "Lore.Cleanup.progress",
           "Lore.Cleanup.terminal_stuck",
           "Lore.Cleanup.trap_aborts_cleanup"
+        ]
+      },
+      {
+        "artifacts": [
+          "tests/lean/test_compiler_chain.sh",
+          "tests/lean/test_ownership_cleanup.sh"
+        ],
+        "feature": "cleanup-plan-checker-and-repeat-expansion",
+        "limits_sha256": "7291ca6331c22cf9e050a08a961d2660e7dcb43d665a301b28c3be3c990b2bc3",
+        "modules": [
+          "CleanupSafety",
+          "CleanupSemantics",
+          "CompilerChain"
+        ],
+        "status": "partial",
+        "task": "VER-6",
+        "theorems": [
+          "Lore.Cleanup.accepted_cleanup_not_trapped",
+          "Lore.Cleanup.checkCleanupPlan_done",
+          "Lore.Cleanup.normal_exit_plan_trace",
+          "Lore.Cleanup.repeatStatements_length",
+          "Lore.Cleanup.repeatStatements_succ"
+        ]
+      },
+      {
+        "artifacts": [
+          "tests/lean/test_compiler_chain.sh",
+          "tests/lean/test_contract_semantics.sh"
+        ],
+        "feature": "compositional-call-summary-contracts",
+        "limits_sha256": "eefe0b323a251d3538ded94d2ce5e77ce4c92e63cecf21dbc4dbfac4e02f5fe7",
+        "modules": [
+          "CompilerChain",
+          "ContractSafety",
+          "ContractSemantics"
+        ],
+        "status": "partial",
+        "task": "VER-7",
+        "theorems": [
+          "Lore.Chain.source_contract_ok_props",
+          "Lore.Contracts.checkCallRequires_sound",
+          "Lore.Contracts.checkImplies_sound",
+          "Lore.Contracts.checkSummary_sound",
+          "Lore.Contracts.compose_call_sound",
+          "Lore.Contracts.runCallContract_fail_closed",
+          "Lore.Contracts.runCallContract_ok_props"
         ]
       },
       {
@@ -1985,8 +2338,8 @@
         ]
       }
     ],
-    "module_count": 62,
-    "theorem_count": 616
+    "module_count": 66,
+    "theorem_count": 991
   },
   "safety": {
     "api_ids": [
@@ -2125,10 +2478,19 @@
       "api.stdlib.compress.zlib_roundtrips",
       "api.stdlib.compress.zstd_compress",
       "api.stdlib.compress.zstd_compress_dict",
+      "api.stdlib.compress.zstd_decoder_final",
+      "api.stdlib.compress.zstd_decoder_finish",
+      "api.stdlib.compress.zstd_decoder_init_dict",
+      "api.stdlib.compress.zstd_decoder_is_valid",
+      "api.stdlib.compress.zstd_decoder_update",
       "api.stdlib.compress.zstd_decompress",
       "api.stdlib.compress.zstd_decompress_checked",
       "api.stdlib.compress.zstd_decompress_dict",
       "api.stdlib.compress.zstd_decompress_dict_checked",
+      "api.stdlib.compress.zstd_encoder_final",
+      "api.stdlib.compress.zstd_encoder_init",
+      "api.stdlib.compress.zstd_encoder_init_dict",
+      "api.stdlib.compress.zstd_encoder_update",
       "api.stdlib.compress.zstd_is_valid",
       "api.stdlib.compress.zstd_is_valid_dict",
       "api.stdlib.compress.zstd_roundtrips",
@@ -2151,6 +2513,9 @@
       "api.stdlib.crypto.sha256_update",
       "api.stdlib.crypto.sha256_verify_hex",
       "api.stdlib.crypto.sha256_verify_raw",
+      "api.stdlib.csv.csv_feed_finish",
+      "api.stdlib.csv.csv_feed_next",
+      "api.stdlib.csv.csv_feed_update",
       "api.stdlib.csv.csv_reader_eof",
       "api.stdlib.csv.csv_reader_next",
       "api.stdlib.csv.csv_reader_remaining",
@@ -2208,11 +2573,14 @@
       "api.stdlib.hash.fnv1a_32_update",
       "api.stdlib.hash.fnv1a_64",
       "api.stdlib.hash.fnv1a_64_update",
+      "api.stdlib.http.basic_auth_header",
       "api.stdlib.http.build_request",
       "api.stdlib.http.build_response",
+      "api.stdlib.http.build_response_auto",
       "api.stdlib.http.client_fetch",
       "api.stdlib.http.client_options_set_proxy",
       "api.stdlib.http.client_options_set_redirects",
+      "api.stdlib.http.client_pipeline",
       "api.stdlib.http.cookie_jar_count",
       "api.stdlib.http.cookie_jar_header",
       "api.stdlib.http.cookie_jar_store",
@@ -2220,26 +2588,42 @@
       "api.stdlib.http.decode_response_content",
       "api.stdlib.http.fetch",
       "api.stdlib.http.fetch_with_options",
+      "api.stdlib.http.format_content_range",
+      "api.stdlib.http.format_http_date",
       "api.stdlib.http.get",
       "api.stdlib.http.head",
       "api.stdlib.http.header_get",
       "api.stdlib.http.listen",
       "api.stdlib.http.multipart_part_at",
+      "api.stdlib.http.parse_basic_auth",
+      "api.stdlib.http.parse_content_range",
+      "api.stdlib.http.parse_http_date",
       "api.stdlib.http.parse_multipart",
+      "api.stdlib.http.parse_range",
       "api.stdlib.http.parse_request",
       "api.stdlib.http.parse_response",
       "api.stdlib.http.parse_url",
       "api.stdlib.http.post",
+      "api.stdlib.http.request_add_basic_auth",
       "api.stdlib.http.request_add_header",
+      "api.stdlib.http.request_add_if_modified_since",
+      "api.stdlib.http.request_add_range",
+      "api.stdlib.http.request_authorization",
       "api.stdlib.http.request_header_get",
       "api.stdlib.http.request_set_body",
+      "api.stdlib.http.response_content_range",
       "api.stdlib.http.response_header_at",
       "api.stdlib.http.response_header_count",
       "api.stdlib.http.response_header_get",
       "api.stdlib.http.serve",
+      "api.stdlib.http.serve_concurrent",
       "api.stdlib.http.serve_connection",
+      "api.stdlib.http.server_request_if_modified_since",
+      "api.stdlib.http.server_request_not_modified",
+      "api.stdlib.http.server_request_range",
       "api.stdlib.http.server_response_add_header",
       "api.stdlib.http.server_response_set_body",
+      "api.stdlib.http.server_response_set_default_headers",
       "api.stdlib.io.br_advance",
       "api.stdlib.io.br_eof",
       "api.stdlib.io.br_read_all",
@@ -2374,25 +2758,40 @@
       "api.stdlib.json.writer_u64",
       "api.stdlib.net.accept",
       "api.stdlib.net.bind",
+      "api.stdlib.net.bind_unix",
       "api.stdlib.net.bind_v6",
       "api.stdlib.net.close",
       "api.stdlib.net.connect",
+      "api.stdlib.net.connect_unix",
       "api.stdlib.net.connect_v6",
+      "api.stdlib.net.dns_build_query",
+      "api.stdlib.net.dns_config_add_search",
+      "api.stdlib.net.dns_config_add_server",
+      "api.stdlib.net.dns_config_add_server_v6",
+      "api.stdlib.net.dns_config_set_hosts",
+      "api.stdlib.net.dns_parse_response",
       "api.stdlib.net.format_ipv4",
       "api.stdlib.net.format_ipv6",
       "api.stdlib.net.listen",
+      "api.stdlib.net.load_resolv_conf",
       "api.stdlib.net.local_port",
       "api.stdlib.net.parse_ipv4",
       "api.stdlib.net.parse_ipv6",
+      "api.stdlib.net.parse_resolv_conf",
       "api.stdlib.net.recv",
       "api.stdlib.net.recv_from",
       "api.stdlib.net.recv_from_v6",
+      "api.stdlib.net.resolve_ipv4",
+      "api.stdlib.net.resolve_ipv6",
       "api.stdlib.net.send",
       "api.stdlib.net.send_all",
       "api.stdlib.net.send_to",
       "api.stdlib.net.send_to_v6",
       "api.stdlib.net.socket",
+      "api.stdlib.net.socket_unix",
       "api.stdlib.net.socket_v6",
+      "api.stdlib.net.unix_path_valid",
+      "api.stdlib.net.unix_unlink",
       "api.stdlib.os.arg",
       "api.stdlib.os.args_count",
       "api.stdlib.os.chdir",
@@ -2649,12 +3048,21 @@
       "api.stdlib.toml.check_table_field_kind",
       "api.stdlib.toml.check_table_field_kind_at",
       "api.stdlib.toml.datetime_kind",
+      "api.stdlib.toml.dom_array_append_array",
+      "api.stdlib.toml.dom_array_append_bool",
+      "api.stdlib.toml.dom_array_append_datetime",
+      "api.stdlib.toml.dom_array_append_float",
+      "api.stdlib.toml.dom_array_append_integer",
+      "api.stdlib.toml.dom_array_append_string",
+      "api.stdlib.toml.dom_array_append_table",
       "api.stdlib.toml.dom_array_get",
       "api.stdlib.toml.dom_child_at",
       "api.stdlib.toml.dom_child_count",
       "api.stdlib.toml.dom_is_valid",
       "api.stdlib.toml.dom_key_at",
       "api.stdlib.toml.dom_kind_at",
+      "api.stdlib.toml.dom_new_table",
+      "api.stdlib.toml.dom_new_table_limits",
       "api.stdlib.toml.dom_offset_at",
       "api.stdlib.toml.dom_parse",
       "api.stdlib.toml.dom_parse_limited",
@@ -2665,6 +3073,13 @@
       "api.stdlib.toml.dom_stream_update",
       "api.stdlib.toml.dom_stream_write_canonical",
       "api.stdlib.toml.dom_table_get",
+      "api.stdlib.toml.dom_table_put_array",
+      "api.stdlib.toml.dom_table_put_bool",
+      "api.stdlib.toml.dom_table_put_datetime",
+      "api.stdlib.toml.dom_table_put_float",
+      "api.stdlib.toml.dom_table_put_integer",
+      "api.stdlib.toml.dom_table_put_string",
+      "api.stdlib.toml.dom_table_put_table",
       "api.stdlib.toml.dom_text_at",
       "api.stdlib.toml.dom_write_canonical",
       "api.stdlib.toml.entry_bin_i64",
@@ -3299,6 +3714,26 @@
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
       ],
       [
+        "api.stdlib.compress.zstd_decoder_final",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.compress.zstd_decoder_finish",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.compress.zstd_decoder_init_dict",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.compress.zstd_decoder_is_valid",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.compress.zstd_decoder_update",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
         "api.stdlib.compress.zstd_decompress",
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
       ],
@@ -3313,6 +3748,22 @@
       [
         "api.stdlib.compress.zstd_decompress_dict_checked",
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
+        "api.stdlib.compress.zstd_encoder_final",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.compress.zstd_encoder_init",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.compress.zstd_encoder_init_dict",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.compress.zstd_encoder_update",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
       ],
       [
         "api.stdlib.compress.zstd_is_valid",
@@ -3401,6 +3852,18 @@
       [
         "api.stdlib.crypto.sha256_verify_raw",
         "098ac8916e16f1811b07f437fe9ad38ec9c15df60fc9b591f7e011f0bc3f23e9"
+      ],
+      [
+        "api.stdlib.csv.csv_feed_finish",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.csv.csv_feed_next",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.csv.csv_feed_update",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
       ],
       [
         "api.stdlib.csv.csv_reader_eof",
@@ -3631,11 +4094,19 @@
         "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
       ],
       [
+        "api.stdlib.http.basic_auth_header",
+        "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
         "api.stdlib.http.build_request",
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
       ],
       [
         "api.stdlib.http.build_response",
+        "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
+        "api.stdlib.http.build_response_auto",
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
       ],
       [
@@ -3648,6 +4119,10 @@
       ],
       [
         "api.stdlib.http.client_options_set_redirects",
+        "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
+        "api.stdlib.http.client_pipeline",
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
       ],
       [
@@ -3679,6 +4154,14 @@
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
       ],
       [
+        "api.stdlib.http.format_content_range",
+        "ff860d38fec1cac40d5d1f57ccc019bf273f83eefd02a412ca5082eff81676a4"
+      ],
+      [
+        "api.stdlib.http.format_http_date",
+        "ff860d38fec1cac40d5d1f57ccc019bf273f83eefd02a412ca5082eff81676a4"
+      ],
+      [
         "api.stdlib.http.get",
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
       ],
@@ -3699,8 +4182,24 @@
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
       ],
       [
+        "api.stdlib.http.parse_basic_auth",
+        "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
+      ],
+      [
+        "api.stdlib.http.parse_content_range",
+        "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
+      ],
+      [
+        "api.stdlib.http.parse_http_date",
+        "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
+      ],
+      [
         "api.stdlib.http.parse_multipart",
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
+        "api.stdlib.http.parse_range",
+        "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
       ],
       [
         "api.stdlib.http.parse_request",
@@ -3719,8 +4218,24 @@
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
       ],
       [
+        "api.stdlib.http.request_add_basic_auth",
+        "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
         "api.stdlib.http.request_add_header",
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
+        "api.stdlib.http.request_add_if_modified_since",
+        "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
+        "api.stdlib.http.request_add_range",
+        "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
+        "api.stdlib.http.request_authorization",
+        "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
       ],
       [
         "api.stdlib.http.request_header_get",
@@ -3728,6 +4243,10 @@
       ],
       [
         "api.stdlib.http.request_set_body",
+        "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
+      ],
+      [
+        "api.stdlib.http.response_content_range",
         "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
       ],
       [
@@ -3747,8 +4266,24 @@
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
       ],
       [
+        "api.stdlib.http.serve_concurrent",
+        "a20fafd46f91091a4f9257c72c41029d5a240e0d4b1ac788b4dfc5fd4f680b96"
+      ],
+      [
         "api.stdlib.http.serve_connection",
         "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
+        "api.stdlib.http.server_request_if_modified_since",
+        "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
+      ],
+      [
+        "api.stdlib.http.server_request_not_modified",
+        "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
+      ],
+      [
+        "api.stdlib.http.server_request_range",
+        "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
       ],
       [
         "api.stdlib.http.server_response_add_header",
@@ -3757,6 +4292,10 @@
       [
         "api.stdlib.http.server_response_set_body",
         "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
+      ],
+      [
+        "api.stdlib.http.server_response_set_default_headers",
+        "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
       ],
       [
         "api.stdlib.io.br_advance",
@@ -4295,6 +4834,10 @@
         "8fafadd6a38ed429d269ee8fb440b244099688f0ae585c3c916e40a4bd57119c"
       ],
       [
+        "api.stdlib.net.bind_unix",
+        "c164ab7edc1ed3f68e370d492a08bdaff52dd4041b95c6c57ba6204c25d8a7d5"
+      ],
+      [
         "api.stdlib.net.bind_v6",
         "296fe46bd318b7f41eeb9ffc2eb487e3812b8c71d836e5ba898da9bbc7a3ef09"
       ],
@@ -4307,8 +4850,36 @@
         "da488bb3f7a21f1fc709b6fd5421226ac9c8d253bbc80f297d5cc32c7a8f7e9a"
       ],
       [
+        "api.stdlib.net.connect_unix",
+        "b494141a7caffc83fd25e7c06536009308d59d66e2b8dc48a0049db1e2592dd2"
+      ],
+      [
         "api.stdlib.net.connect_v6",
         "2e47fdabe0cfb727457568b2a712b832fff46fdca9f04d679b94e99f62c6be25"
+      ],
+      [
+        "api.stdlib.net.dns_build_query",
+        "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
+        "api.stdlib.net.dns_config_add_search",
+        "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
+        "api.stdlib.net.dns_config_add_server",
+        "ff860d38fec1cac40d5d1f57ccc019bf273f83eefd02a412ca5082eff81676a4"
+      ],
+      [
+        "api.stdlib.net.dns_config_add_server_v6",
+        "ff860d38fec1cac40d5d1f57ccc019bf273f83eefd02a412ca5082eff81676a4"
+      ],
+      [
+        "api.stdlib.net.dns_config_set_hosts",
+        "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
+        "api.stdlib.net.dns_parse_response",
+        "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
       ],
       [
         "api.stdlib.net.format_ipv4",
@@ -4323,6 +4894,10 @@
         "d8e6cf7ec74426d5c47ab4ef2cfc95d1570e875c21500ca25bea9585c18874cf"
       ],
       [
+        "api.stdlib.net.load_resolv_conf",
+        "030a903a6ab4518df3f6959840528ba6398148eb989af0deffadccf9841a6a43"
+      ],
+      [
         "api.stdlib.net.local_port",
         "4d99dc5d89b9d4f8f2597813ab1879d5176033990d4a10918895b763ee22fd0a"
       ],
@@ -4335,6 +4910,10 @@
         "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
       ],
       [
+        "api.stdlib.net.parse_resolv_conf",
+        "d42204d44f450125c698b43e11c925e84d7e885320720c9e4abd82bb56dcfea1"
+      ],
+      [
         "api.stdlib.net.recv",
         "e0035762c2a00aa8b6ff4d81b0aa2537026901b28f585e5078c1a5872d1804ea"
       ],
@@ -4345,6 +4924,14 @@
       [
         "api.stdlib.net.recv_from_v6",
         "4bc456d5cc90797e05ef4df92d87c81b88bfc86e2195e5c5eae752e742521f67"
+      ],
+      [
+        "api.stdlib.net.resolve_ipv4",
+        "cf33e2902265829b6acc774af4526200dccbc5ada7dda23f0578785dad1337c9"
+      ],
+      [
+        "api.stdlib.net.resolve_ipv6",
+        "cf33e2902265829b6acc774af4526200dccbc5ada7dda23f0578785dad1337c9"
       ],
       [
         "api.stdlib.net.send",
@@ -4367,8 +4954,20 @@
         "9afe156cbc48c8c848a7ff34223157117cb40c764a8c25b3e8aebe48743e1c62"
       ],
       [
+        "api.stdlib.net.socket_unix",
+        "b75ba480bd8ebf537c847f44c749eda7bfb138d6e22941da8ddb5886174df0b5"
+      ],
+      [
         "api.stdlib.net.socket_v6",
         "8b018eecf9982a46d72e9a00d79d2dcdda549bf73310bd029fe3a99ee40c4215"
+      ],
+      [
+        "api.stdlib.net.unix_path_valid",
+        "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
+      ],
+      [
+        "api.stdlib.net.unix_unlink",
+        "7e1972638ab84f898b7a347d649b9017e22e3753d091b0bcff01a16c7996f5b8"
       ],
       [
         "api.stdlib.os.arg",
@@ -5395,6 +5994,34 @@
         "04b1daa19d33bafacda88ec1a726147d833cb56ff50536226e8715b1b5108017"
       ],
       [
+        "api.stdlib.toml.dom_array_append_array",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.toml.dom_array_append_bool",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.toml.dom_array_append_datetime",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.toml.dom_array_append_float",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.toml.dom_array_append_integer",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.toml.dom_array_append_string",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.toml.dom_array_append_table",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
         "api.stdlib.toml.dom_array_get",
         "e78da3015edae691d015bf6a49e7f874cbcbe6c7fbb9910d0f4949dc1ede8d59"
       ],
@@ -5417,6 +6044,14 @@
       [
         "api.stdlib.toml.dom_kind_at",
         "e78da3015edae691d015bf6a49e7f874cbcbe6c7fbb9910d0f4949dc1ede8d59"
+      ],
+      [
+        "api.stdlib.toml.dom_new_table",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.toml.dom_new_table_limits",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
       ],
       [
         "api.stdlib.toml.dom_offset_at",
@@ -5457,6 +6092,34 @@
       [
         "api.stdlib.toml.dom_table_get",
         "e78da3015edae691d015bf6a49e7f874cbcbe6c7fbb9910d0f4949dc1ede8d59"
+      ],
+      [
+        "api.stdlib.toml.dom_table_put_array",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.toml.dom_table_put_bool",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.toml.dom_table_put_datetime",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.toml.dom_table_put_float",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.toml.dom_table_put_integer",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.toml.dom_table_put_string",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
+      ],
+      [
+        "api.stdlib.toml.dom_table_put_table",
+        "bcaa801071709f96b70ceef62be52ad4e65de3a5e6f5162593b13cc19053d16b"
       ],
       [
         "api.stdlib.toml.dom_text_at",
@@ -5831,9 +6494,9 @@
         "ba414748c422d63d7eee20a49ffa42c7b6c97dc1f08baf7851d44f0f53040c6c"
       ]
     ],
-    "entry_count": 768,
+    "entry_count": 830,
     "status_counts": {
-      "audited": 768
+      "audited": 830
     }
   },
   "schema_version": 1

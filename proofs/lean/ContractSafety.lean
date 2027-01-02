@@ -555,4 +555,105 @@ private def waivedFlag : Bool :=
 #guard checkDecreases s1 (.int (-2)) = .trapped contractViolationCode
 #guard checkDecreases s1 (.int 0) = .ok s1
 
+
+/-! ## Compositional summary soundness -/
+
+theorem checkSummary_sound {domain : List State} {sm : CallSummary}
+    (h : checkSummary domain sm = true) :
+    ∀ st ∈ domain, SatisfiesAssumptions sm.pre st →
+      ∀ p ∈ sm.post, evalPred st p = some true := by
+  intro st hdom hpre p hpost
+  unfold checkSummary at h
+  have hst : st ∈ compliantDomain domain sm.pre := by
+    unfold compliantDomain
+    apply List.mem_filter.mpr
+    refine ⟨hdom, ?_⟩
+    apply List.all_eq_true.mpr
+    intro q hq
+    exact (isTrue?_iff (evalPred st q)).2 (hpre q hq)
+  have hall := List.all_eq_true.mp h
+  have hst2 := hall st hst
+  have hp := List.all_eq_true.mp hst2 p hpost
+  exact (isTrue?_iff (evalPred st p)).1 hp
+
+theorem checkImplies_sound {domain : List State} {assumptions : List Expr}
+    {goal : Expr} (h : checkImplies domain assumptions goal = true) :
+    ∀ st ∈ domain, SatisfiesAssumptions assumptions st →
+      evalPred st goal = some true := by
+  intro st hdom hassume
+  unfold checkImplies at h
+  have hst : st ∈ compliantDomain domain assumptions := by
+    unfold compliantDomain
+    apply List.mem_filter.mpr
+    refine ⟨hdom, ?_⟩
+    apply List.all_eq_true.mpr
+    intro q hq
+    exact (isTrue?_iff (evalPred st q)).2 (hassume q hq)
+  have hall := List.all_eq_true.mp h
+  exact (isTrue?_iff (evalPred st goal)).1 (hall st hst)
+
+theorem checkCallRequires_sound {domain : List State}
+    {callerFacts : List Expr} {callee : CallSummary}
+    (h : checkCallRequires domain callerFacts callee = true) :
+    ∀ st ∈ domain, SatisfiesAssumptions callerFacts st →
+      SatisfiesAssumptions callee.pre st := by
+  intro st hdom hcaller q hq
+  unfold checkCallRequires at h
+  have hqcheck : checkImplies domain callerFacts q = true := by
+    have hall := List.all_eq_true.mp h
+    exact hall q hq
+  exact checkImplies_sound hqcheck st hdom hcaller
+
+/-- Compositional call composition: if a callee summary is valid over a domain
+and a caller's facts establish the callee precondition over that domain, then
+every callee postcondition holds at the call site. -/
+theorem compose_call_sound {domain : List State} {callerFacts : List Expr}
+    {callee : CallSummary}
+    (hcallee : checkSummary domain callee = true)
+    (hreq : checkCallRequires domain callerFacts callee = true) :
+    ∀ st ∈ domain, SatisfiesAssumptions callerFacts st →
+      ∀ p ∈ callee.post, evalPred st p = some true := by
+  intro st hdom hcaller p hp
+  exact checkSummary_sound hcallee st hdom
+    (checkCallRequires_sound hreq st hdom hcaller) p hp
+
+theorem runCallContract_ok_props {s : State} {pre post : List Expr}
+    {result : Value} {s' : State}
+    (h : runCallContract s pre result post = .ok s') :
+    s' = s ∧
+    (∀ p ∈ pre, evalPred s p = some true) ∧
+    (∀ q ∈ post, evalPred (("result", result) :: s) q = some true) := by
+  unfold runCallContract at h
+  cases hpre : checkAll s pre with
+  | trapped c => simp [hpre] at h
+  | ok s1 =>
+      have hpreprops := checkAll_ok_sound hpre
+      simp only [hpre] at h
+      cases hpost : checkAll (("result", result) :: s1) post with
+      | trapped c => simp [hpost] at h
+      | ok s2 =>
+          simp only [hpost, RuntimeResult.ok.injEq] at h
+          subst h
+          have hpostprops := checkAll_ok_sound hpost
+          refine ⟨rfl, hpreprops.2, ?_⟩
+          intro q hq
+          have hqtrue : evalPred (("result", result) :: s1) q = some true :=
+            hpostprops.2 q hq
+          rw [hpreprops.1] at hqtrue
+          exact hqtrue
+
+theorem runCallContract_fail_closed {s : State} {pre post : List Expr}
+    {result : Value}
+    (h : runCallContract s pre result post ≠ .ok s) :
+    ∃ c, runCallContract s pre result post = .trapped c := by
+  unfold runCallContract at *
+  cases hpre : checkAll s pre with
+  | trapped c => exact ⟨c, by simp [hpre]⟩
+  | ok s1 =>
+      simp only [hpre] at h ⊢
+      cases hpost : checkAll (("result", result) :: s1) post with
+      | trapped c => exact ⟨c, by simp [hpost]⟩
+      | ok s2 =>
+          simp [hpost] at h
+
 end Lore.Contracts

@@ -5,15 +5,14 @@ This document records the current slice of the self-hosting plan in
 name resolver, static type checker, deterministic ownership/borrow/linear/
 cleanup checker, bounded contract checker (`requires`/`ensures`/`assert`),
 canonical AST/JSON emitter, canonical token-layout printer, checked/typed AST
-emitter, deterministic stack-IR lowerer, a Lore-written static x86-64 ELF64 backend
-for the scalar/string/aggregate/view/call/contract IR subset, and two
-Lore-written stage1 artifact drivers compiled by that Lore stage0+backend
-pipeline and executed by the independent Python x86-64 emulator with an
-offline virtual file table. It is still **not** a full self-hosted compiler
-(the backend remains a bounded subset with `E0200` for unsupported constructs
-and there are no stage1/stage2 full compiler binaries yet); its exact scope,
-receipts, and remaining gaps are stated below.
-
+emitter, deterministic stack-IR lowerer, a Lore-written static x86-64 ELF64
+backend for the scalar/string/aggregate/view/call/contract/bitwise IR subset,
+two Lore-written stage1 artifact drivers, and real Lore-compiled stage1
+frontend/backend ELF compiler binaries with native self-source parity,
+stage1/stage2 byte-identical ELF fixpoint, and dual stdlib compilation. The
+backend remains a bounded subset with `E0200` for unsupported constructs and
+does not yet cover the complete production compiler outside the closed subset;
+exact scope, receipts, and remaining gaps are stated below.
 ## Layout
 
 | Path | Purpose |
@@ -22,6 +21,9 @@ receipts, and remaining gaps are stated below.
 | `bootstrap/src/backend_x64.lore` | Lore-written x86-64 ELF64 static backend consuming documented `bootstrap-ir` JSON and emitting deterministic static ELF bytes directly (no `cc`/`as`/`ld`, no process spawn, no file writes); supports the `os_args_count`/`os_arg`/`os_file_exists`/`os_file_size`/`os_file_read`/`encoding::byte_to_str` builtins and rejects unsupported IR/items/builtins loudly with `E0200`. |
 | `bootstrap/src/stage1_driver.lore` | Lore-written stage1 AST/IR artifact driver (modes `ast`, `ir`, `fixpoint`) compiled by the Lore-written stage0+backend_x64 and run under the independent emulator; checks canonical AST/IR envelopes, JSON byte syntax, schema, and byte-identical fixpoint equality. |
 | `bootstrap/src/stage1_elf_driver.lore` | Lore-written stage1 ELF artifact driver (modes `elf`, `fixpoint`) compiled by the Lore-written stage0+backend_x64 and run under the independent emulator; validates static ELF64 ET_EXEC/EM_X86_64 layout, two PT_LOAD RX/RW W^X segments, page congruence, non-overlap, entry and heap bss, plus ELF fixpoint equality. |
+| `bootstrap/stdlib/encoding.lore` | Documented bootstrap-visible stdlib subset (hex/Base64/URL encodings, explicit integer literal widths, `pub` markers) compiled by host, stage0 and stage1. |
+| `bootstrap/probe/stdlib_encoding_main.lore` | Self-test main fragment concatenated with the bootstrap-visible encoding module into the deterministic single-file stdlib bundle. |
+| `bootstrap/corpus/bitwise.lore` | Closed-subset corpus fixture exercising `<<`, `>>`, `&`, `|`, `^`, and `~` on integer operands. |
 | `bootstrap/corpus/valid_subset.lore` | Closed-subset corpus exercising declarations, structs, globals, arrays, control flow, casts, indexing, calls, and literals. |
 | `bootstrap/corpus/ir_scalar.lore` | Scalar/function/locals/control-flow/print corpus whose emitted IR is also executed by an independent test-side stack interpreter. |
 | `bootstrap/corpus/contracts.lore` | Positive bounded-contract corpus exercising `requires`/`ensures`, global/parameter/result contract references, `assert`, and `contract_check` IR lowering. |
@@ -31,7 +33,7 @@ receipts, and remaining gaps are stated below.
 | `bootstrap/stage0.lock.json` | Pinned host compiler version, `VERSION` hash, host source-tree hash, vendored stdlib digest, subset manifest hash, backend, and build flags. |
 | `scripts/bootstrap.py` | Offline, deterministic build/run/receipt driver, including deterministic `backend_x64` builds, ELF corpus emission across the canonical chain, and independent emulator checks. |
 | `scripts/bootstrap_elf_emulator.py` | Independent Python ELF64 structural validator and x86-64 emulator (`write`/`exit_group` syscalls only) used to execute emitted ELF bytes without the host compiler or system loader. |
-| `tests/bootstrap/test_bootstrap.py` | Fixpoint, VM/native parity, determinism, failure-path, IR execution, lock-mismatch, and no-cheating self-tests. |
+| `tests/bootstrap/test_bootstrap.py` | Fixpoint, native build/default-run parity, determinism, failure-path, IR execution, lock-mismatch, and no-cheating self-tests. |
 | `tests/bootstrap/fixtures/err_*.lore` | Deterministic lexical/syntax (`E0001`/`E0002`) and semantic (`E0100`/`E0200`/`E0201`/`E0301`–`E0305`) failure fixtures with exact spans. |
 | `tests/bootstrap/fixtures/elf_*.lore` | ELF backend contract/assert/divide-by-zero/array-bounds/string-bounds trap fixtures; `elf_readonly_view.ir.json` exercises the `R0008` read-only-view trap and `elf_unsupported_builtin.ir.json` exercises unsupported-builtin `E0200` rejection. |
 | `tests/bootstrap/fixtures/valid_ownership.lore`, `valid_defer.lore`, `valid_contracts.lore`, `valid_file_io.lore` | Positive ownership/borrow/linear/defer/contract and ELF file/argv builtin fixtures whose typed AST, IR, and emulator behavior are asserted by the tests; `contract_trap.lore` is statically valid and traps `R0004` under the IR interpreter for `requires`/`ensures`/`assert`. |
@@ -55,9 +57,12 @@ The authoritative allowlist is `bootstrap/subset.json`. In summary:
 - **Expressions**: identifiers and `a::b` paths, integer literals
   (decimal/hex/binary/octal with `_` and suffixes), string literals with
   `\\ \" \n \r \t \0 \xNN` escapes, booleans, parentheses, array literals
-  `[e1, e2, ...]`, unary `!`/`-`/`move local`/`&local`/`&mut local`/`*view`,
-  binary `|| && == != < <= > >= + - * / %` with standard precedence, calls,
-  member access, indexing, and `as` casts. Function parameters may carry the
+  `[e1, e2, ...]`, unary `!`/`-`/`~`/`move local`/`&local`/`&mut local`/
+  `*view`, binary `|| && == != < <= > >= + - * / % << >> & ^ |` with the
+  documented C-like precedence, calls, member access, indexing, and `as`
+  casts. Optional `pub` on accepted top-level items is preserved in canonical
+  source and ignored by single-file subset semantics. Bitwise/shift operators
+  require matching integer operand types. Function parameters may carry the
   `move` modifier (`fn f(move x: T)`), and move parameters require call
   arguments written `move expr` (non-move parameters reject `move` arguments).
 - **Types**: primitive names (`i8/i16/i32/i64/u8/u16/u32/u64/isize/usize`,
@@ -142,8 +147,9 @@ with `E0200`.
 ## Stage0 CLI and output schemas
 
 The built stage0 program reads one file with `os_file_read` (a 262144-byte
-bootstrap read limit enforced up front; the x86-64/AArch64 runtime and VM
-`os_file_read` file buffer cap was raised to match) and has five modes:
+bootstrap source read limit enforced up front; the x86-64/AArch64 runtime,
+VM and `backend_x64` file-read caps were raised to 4 MiB so full IR artifacts
+can be consumed) and has five modes:
 
 - `stage0 ast <file.lore>` — syntax-only canonical span-free AST JSON
   (`{"schema_version":1,"items":[...]}`), including `array` expression nodes
@@ -211,11 +217,11 @@ a file.
 
 Supported IR subset (exact list in `bootstrap/subset.json` `elf_backend`):
 
-- **Items/types**: `import` (ignored), declared `struct` items (max 16
-  structs, 16 fields per struct, 128 fields total; fields are ordered 8-byte
+- **Items/types**: `import` (ignored), declared `struct` items (max 32
+  structs, 32 fields per struct, 256 fields total; fields are ordered 8-byte
   slots), `global`, and non-generic `fn`; scalar types `i8/i16/i32/i64/u8/
   u16/u32/u64/isize/usize`, `bool`, `str`, fixed arrays `T[N]` (nested,
-  positive decimal length <= 1024 per dimension), declared struct names, and
+  positive decimal length <= 16384 per dimension), declared struct names, and
   local-only `view T` / `view mut T` (non-array base). `void` is only a
   return/control type. Unknown/malformed types, view arrays, linear-prefixed
   types, unknown structs/fields, field/element type mismatches, `array_new`
@@ -224,9 +230,10 @@ Supported IR subset (exact list in `bootstrap/subset.json` `elf_backend`):
 - **Ops**: `const`, `load_local`/`store_local`, `load_global`/`store_global`,
   `addr_local`/`addr_global`/`addr_field`/`addr_index`, `load`/`store`,
   `struct_new`/`member_get`, `array_new`/`array_get`, `str_get`, `borrow`,
-  `view_get`/`view_set`, `binary` (`add/sub/mul/div/mod` and
-  `eq/ne/lt/le/gt/ge` with signed/unsigned selection from `operand_type`;
-  string `eq/ne`), `unary` (`not`/`neg`), integer `cast` (typed no-op in the
+  `view_get`/`view_set`, `binary` (`add/sub/mul/div/mod`,
+  `shl/shr/bitand/bitor/bitxor` selected by `operand_type`, and
+  `eq/ne/lt/le/gt/ge` with signed/unsigned selection; string `eq/ne`),
+  `unary` (`not`/`neg`/`bitnot`), integer `cast` (typed no-op in the
   documented 64-bit slot representation), `contract_check`
   (`requires`/`ensures`/`assert`), `pop`, `label`/`jmp`/`jz`, `call`, `ret`.
   `&&`/`||` arrive already lowered to `jz`/`jmp`/labels.
@@ -246,10 +253,11 @@ Supported IR subset (exact list in `bootstrap/subset.json` `elf_backend`):
   objects of contiguous 8-byte slots (struct fields use declared order at
   `field_index*8`; fixed arrays index at `index*8`; nested aggregates store
   nested handles). `struct_new`/`array_new` allocate in execution order from
-  the monotonic 1 MiB heap and trap `R0001` if allocation would exceed the
-  heap end; there is no heap reclamation/drop in this backend subset. The
-  documented heap is 1 MiB (`HEAP_SIZE`) and is zero-filled by the RW bss
-  segment.
+  the deterministic RW bss heap initialized by `_start`; its size is
+  `1048576 + instructions * 65536` bytes (bounded by signed 32-bit ELF
+  `p_memsz`), and allocation beyond the heap end traps `R0001`. There is no
+  heap reclamation/drop in this backend subset; the heap is zero-filled by
+  the RW bss segment.
   `addr_field`/`addr_index` consume a slot address holding an aggregate handle
   (dereference once, then add offset), while `member_get`/`array_get` consume
   the aggregate handle directly. `array_get`, `addr_index`, and `str_get`
@@ -263,7 +271,7 @@ Supported IR subset (exact list in `bootstrap/subset.json` `elf_backend`):
 - **Layout and calling convention**: two `PT_LOAD` segments — RX for ELF
   headers, code, and aligned string/rodata blobs; RW (page-aligned file
   offset, congruent vaddr) for 8-byte global slots, a heap-pointer slot, a
-  heap-end slot, an original-argv stack-pointer slot, and the 1 MiB
+  heap-end slot, an original-argv stack-pointer slot, and the deterministic
   zero-filled heap. No sections, dynamic
   linking, timestamps, paths, build ids, or random data. `_start` initializes
   the heap pointer/end, initializes globals in declaration order, then calls
@@ -280,12 +288,64 @@ Supported IR subset (exact list in `bootstrap/subset.json` `elf_backend`):
   view writes `: runtime error [R0008]: mutation through read-only view\n`;
   divide-by-zero and signed `INT64_MIN / -1` write the registered
   `R0003`/`R0002` messages and exit `101`.
-- **Deterministic bounded limits**: 16 functions, 16 globals, 1024 IR
-  instructions, 512 string-pool entries, 64 string literals, 8 rodata blobs,
-  2048 fixups, 128 labels per function, 16 structs, 16 fields per struct,
-  128 total struct fields, 256 slots per function, 1024 elements per array
-  dimension, and a 1 MiB heap. Exceeding any limit fails `E0200` (or traps
-  `R0001` at runtime for heap exhaustion).
+- **Deterministic bounded limits**: 256 functions, 192 globals, 131072 IR
+  instructions, 2048 string-pool entries, 1024 string literals, 32 rodata
+  blobs, 262144 fixups, 256 labels per function, 32 structs, 32 fields per
+  struct, 256 total struct fields, 128 slots per function, 16384 elements per
+  array dimension, and a deterministic heap of
+  `1048576 + instructions * 65536` bytes (bounded by signed 32-bit ELF
+  `p_memsz`). Instruction/fixup records use append-only chunked byte blobs
+  (28-byte instruction records, 16-byte fixup records) and emitted text/ELF
+  bytes use bounded chunks and pairwise joining, so the full stage0/backend
+  self-sources compile without giant literal arrays. Exceeding any limit fails
+  `E0200` (or traps `R0001` at runtime for heap exhaustion); there is no heap
+  reclamation/drop or runtime `R0007` view descriptor in this subset (lexical
+  loans reject view escapes statically).
+
+## Lore-written stage1 compiler artifacts and fixpoint
+
+The full self-sources `bootstrap/src/stage0.lore` and
+`bootstrap/src/backend_x64.lore` are lowered by stage0 `ir` and compiled by
+`backend_x64` from every canonical IR chain link into deterministic static
+Linux x86-64 ELF64 binaries (`stage1_compiler/stage1_stage0.elf` and
+`stage1_compiler/stage1_backend.elf` in the workdir). These are real stage1
+compiler binaries produced entirely by the Lore-written pipeline, not host
+`lang build` outputs:
+
+- `stage1_stage0` natively executes `ast`/`canon`/`check`/`typed`/`ir` on the
+  full `stage0.lore`, `backend_x64.lore`, all corpus files (including
+  `bitwise.lore`), the bootstrap-visible stdlib module and the stage1 driver
+  sources; every output is compared byte-for-byte against the pinned host
+  stage0 artifacts.
+- `stage1_backend` consumes the stage1-produced IR for `stage0.lore`,
+  `backend_x64.lore` and the stdlib bundle and reproduces the corresponding
+  stage1 ELF bytes exactly (`stage2 == stage1` fixpoint).
+- Both stage1 compiler ELFs pass the independent Python `parse_elf`
+  structural validator (two PT_LOAD RX/RW W^X segments, entry, bounds, bss),
+  and `stage1_stage0` is executed by the independent sparse-memory x86-64
+  emulator on a tiny virtual source (`check` output compared with host
+  stage0), using only the offline virtual file table.
+
+## Dual stdlib compilation
+
+`bootstrap/stdlib/encoding.lore` is a documented bootstrap-visible subset of
+`stdlib/encoding.lore` (hex/Base64/URL encoding helpers using explicit integer
+literal widths and `pub` markers). It is accepted by the full host compiler,
+stage0 and the stage1 compiler, and its artifacts are checked across the
+canonical fixpoint chain. Concatenating it with
+`bootstrap/probe/stdlib_encoding_main.lore` creates the deterministic
+single-file `stage0_extra/stdlib_encoding_bundle.lore`; stage0 lowers its IR,
+`backend_x64` emits a static ELF that is structurally validated and executed
+in the independent emulator and natively to `stdlib-ok\n` (exit `0`), and the
+stage1 compiler/stage1 backend reproduce the bundle IR and ELF byte-for-byte.
+
+Every full `stdlib/*.lore` file outside the bootstrap-visible subset is
+checked by stage0 twice and by the compiled stage1 frontend: all fail closed
+with deterministic registered diagnostics (`E0001`/`E0002`/`E0100`/`E0200`/
+`E0201`/`E0301`–`E0305`), empty stderr, exit `1`, and byte-identical stage1
+diagnostics. Constructs outside the subset (generics, traits, attributes,
+`for`/`match`, implicit literal typing, module import resolution, etc.) are
+therefore reported loudly, never silently skipped or partially compiled.
 
 ## Lore-written stage1 artifact drivers
 
@@ -318,11 +378,13 @@ parses AST/IR artifacts (including exact canonical re-serialization and
 schema checks) and structurally parses ELF artifacts before checking exact
 driver stdout/exit/no-trap, so the Lore-written validation and Python
 validation are separate implementations. The drivers check canonical AST/IR
-artifacts for all five corpus files plus their own self-source (the two
-driver sources) across both canonical chain links, validate every corpus and
-driver ELF, and check ELF fixpoint chain links; full `stage0.lore`/
-`backend_x64.lore` artifacts remain checked by the host-built stage0 and
-`backend_x64` in the Python gate, not yet by the emulated drivers.
+artifacts for the six ELF corpus files (including `bitwise.lore`) plus their
+own self-source (the two driver sources) across both canonical chain links,
+validate every corpus and driver ELF, and check ELF fixpoint chain links; the
+full `stage0.lore`/`backend_x64.lore` self-source artifacts are covered by the
+host stage0 fixpoint checks and by the compiled native stage1 compiler ELFs
+plus the independent emulator probe described above, rather than by the
+bounded 262144-byte emulated artifact drivers.
 
 ## Pin, offline reproducibility, and fixpoint gate
 
@@ -334,12 +396,13 @@ driver ELF, and check ELF fixpoint chain links; full `stage0.lore`/
    digest, and the `bootstrap/subset.json` hash. Mismatches fail loud and require
    an explicit `--update-lock` review step. No network access is used.
 2. **Deterministic stage0/backend build**: `build/lang build -O2
-   --backend=direct` is run twice for both `bootstrap/src/stage0.lore` and
-   `bootstrap/src/backend_x64.lore`; each pair of binaries must be
-   byte-identical.
+   --backend=direct --no-cache` (the pinned `build_flags` disable the host
+   build cache so stale entries cannot mask source changes) is run twice for
+   both `bootstrap/src/stage0.lore` and `bootstrap/src/backend_x64.lore`;
+   each pair of binaries must be byte-identical.
 3. **Self-parse and corpus parse**: stage0 `check`, `ast`, and `canon` run on
-   every `bootstrap/src/**/*.lore` and `bootstrap/corpus/**/*.lore` file with
-   deterministic sorted paths.
+   every `bootstrap/src/**/*.lore`, `bootstrap/corpus/**/*.lore`, and
+   `bootstrap/stdlib/**/*.lore` file with deterministic sorted paths.
 4. **Artifact fixpoint**:
    - `ast(original) == ast(canon(original)) == ast(canon(canon(original)))`
      byte-for-byte;
@@ -349,9 +412,10 @@ driver ELF, and check ELF fixpoint chain links; full `stage0.lore`/
      byte-for-byte;
    - `ir(original) == ir(canon(original)) == ir(canon(canon(original)))`
      byte-for-byte.
-   - For the five ELF corpus files (`ir_scalar.lore`, `contracts.lore`,
-     `elf_program.lore`, `elf_aggregates.lore`, `valid_subset.lore`),
-     `backend_x64` emits ELF bytes from each canonical IR stage; all ELF
+   - For the six ELF corpus files (`ir_scalar.lore`, `contracts.lore`,
+     `elf_program.lore`, `elf_aggregates.lore`, `valid_subset.lore`,
+     `bitwise.lore`), `backend_x64` emits ELF bytes from each canonical IR
+     stage; all ELF
      outputs must be byte-identical and repeated backend runs must reproduce
      the same bytes. Each ELF is structurally validated and executed by the
      independent Python emulator with expected stdout/exit and no
@@ -364,21 +428,28 @@ driver ELF, and check ELF fixpoint chain links; full `stage0.lore`/
    the same bytes). Each driver ELF is then structurally validated and run by
    the independent emulator with the virtual file table: the AST/IR driver
    verifies canonical AST/IR artifacts and both adjacent fixpoint links for
-   all five corpus files and both driver self-sources (14 artifact checks, 28
-   AST/IR fixpoint links), and the ELF driver validates all five corpus ELFs
-   plus both driver ELFs (7 checks) and both adjacent ELF fixpoint links (10
-   links, 38 fixpoint checks total), comparing exact Lore stdout, exit `0`,
-   empty stderr and no trap against independent Python validation.
-6. **VM/native parity**: the stage0 source is executed by `build/lang run`
-   on the VM and native-build stdout bytes must match exactly for all five
-   modes on every corpus/backend/driver source and `check` on the stage0
-   source itself (the corpus/driver runs exercise every mode's
-   parser/checker/emitter; the stage0 self-check exercises the full checker on
-   its own source). With nine bootstrap sources this is 41 comparisons (8
-   corpus/backend/driver sources x 5 modes + stage0 self `check`). The driver
-   sets the VM `LANG_VM_MAX_STEPS` override for these runs so self-source
-   execution is not cut off by the small default VM step budget.
-7. **Receipt**: `build/bootstrap/receipt.json` (`schema_version: 1`,
+   all six corpus files and both driver self-sources, and the ELF driver
+   validates all six corpus ELFs plus both driver ELFs and both adjacent ELF
+   fixpoint links, comparing exact Lore stdout, exit `0`, empty stderr and no
+   trap against independent Python validation.
+6. **Stage1 compiler ELFs and dual stdlib**: the full self-sources are
+   compiled by `backend_x64` across the canonical IR chain into deterministic
+   `stage1_stage0.elf`/`stage1_backend.elf`; `stage1_stage0` natively
+   reproduces host stage0 outputs for every bootstrap source and every mode,
+   `stage1_backend` reproduces the stage1 ELFs (stage2 == stage1), the
+   bootstrap-visible stdlib module + probe bundle compiles/executes to
+   `stdlib-ok\n` under the independent emulator and natively, and every full
+   `stdlib/*.lore` file is recorded as deterministic fail-closed diagnostics
+   with matching stage1 diagnostics.
+7. **Native parity**: the stage0 source is executed through the default
+   native `build/lang run` CLI and native-build stdout bytes must match
+   exactly for all five modes on every corpus/backend/driver/stdlib module
+   source and `check` on the stage0 source itself (the corpus/driver runs
+   exercise every mode's parser/checker/emitter; the stage0 self-check
+   exercises the full checker on its own source). With eleven bootstrap
+   sources this is 51 comparisons (10 non-stage0 sources x 5 modes + stage0
+   self `check`). No VM or `LANG_VM_MAX_STEPS` override is required.
+8. **Receipt**: `build/bootstrap/receipt.json` (`schema_version: 1`,
    `kind: "bootstrap-frontend-receipt"`) records host version/binary and source
    hashes, pin hashes, stdlib file hashes, stage0 and `backend_x64` build
    hashes/reproducibility, per-source artifact hashes, fixpoint flags, parity
@@ -388,34 +459,23 @@ driver ELF, and check ELF fixpoint chain links; full `stage0.lore`/
    directories produce byte-identical receipts and artifacts.
 
 Current receipt (after `make bootstrap-check`): `ok: true`, `offline: true`,
-`network: false`, `stage: "stage0-frontend-x86-64-elf-backend-and-stage1-artifact-drivers"`,
-nine sources (`bootstrap/corpus/contracts.lore`,
-`bootstrap/corpus/elf_aggregates.lore`,
-`bootstrap/corpus/elf_program.lore`, `bootstrap/corpus/ir_scalar.lore`,
-`bootstrap/corpus/valid_subset.lore`, `bootstrap/src/backend_x64.lore`,
-`bootstrap/src/stage0.lore`, `bootstrap/src/stage1_driver.lore`,
-`bootstrap/src/stage1_elf_driver.lore`), `stage0_build.reproducible: true`
-(`stage0_build.binary_sha256` prefix `7094b8aec26b`, stage0 source 133641
-bytes), `elf_backend.reproducible: true`, `elf_backend.binary_sha256` =
-`elf_backend.rebuild_sha256` prefix `fc53853b9c91`, backend source 131872
-bytes, all eight `fixpoint.*` flags `true`, `vm_native_parity.equal: true`
-with 41 comparisons (8 corpus/backend/driver sources x 5 modes + stage0
-self-check), lock prefix `ed89304e4ef8`
-(lock file `ed89304e4ef8d1e2726a5d05cdc3b3041b5e76e78591fda17ec5d2875c513b44`),
-host source tree prefix `6fb10d181c6e`, subset manifest prefix
-`bb60c77f8595`, stdlib digest prefix `36a873509741`, and 18 self-tests
-passing. Stage1 drivers: `stage1_driver.lore` ELF 8232 bytes / sha256
-`debaa20e9434…` / IR `1ffc6d9ac582…`; `stage1_elf_driver.lore` ELF 12328
-bytes / sha256 `9a7130c1db90…` / IR `a0aae41f2ac1…`; 14 artifact checks, 7
-ELF checks, and 38 fixpoint checks all exit `0` with no trap/stderr. ELF
-corpus: `ir_scalar.lore` 4120 bytes / sha256 `24aaafff5c91…` / 395 emulator
-steps; `contracts.lore` 4128 bytes / `9037239c2e81…` / 286 steps;
-`elf_program.lore` 4128 bytes / `919e4b9dce25…` / 527 steps;
-`elf_aggregates.lore` 4136 bytes / `d9c22549bfed…` / 650 steps with stdout
-`agg-ok\n`; `valid_subset.lore` 4136 bytes / `360d350cec87…` / 787 steps
-with empty stdout and exit `46`; all exit `0` except the documented
-`valid_subset` value `46` and have no trap/stderr. Check the generated
-receipt for full content hashes.
+`network: false`, `stage: "stage1-self-hosting-compilers-and-dual-stdlib"`,
+11 sources (`bootstrap/corpus/bitwise.lore`, `bootstrap/corpus/contracts.lore`, `bootstrap/corpus/elf_aggregates.lore`, `bootstrap/corpus/elf_program.lore`, `bootstrap/corpus/ir_scalar.lore`, `bootstrap/corpus/valid_subset.lore`, `bootstrap/src/backend_x64.lore`, `bootstrap/src/stage0.lore`, `bootstrap/src/stage1_driver.lore`, `bootstrap/src/stage1_elf_driver.lore`, `bootstrap/stdlib/encoding.lore`),
+`stage0_build.reproducible: true` (`stage0_build.binary_sha256` prefix `105cfd6fe852`, stage0 source 139739 bytes), `elf_backend.reproducible: true`,
+`elf_backend.binary_sha256` = `elf_backend.rebuild_sha256` prefix `91ed814e73d3`, backend source 110243 bytes,
+all eight `fixpoint.*` flags `true`, `native_parity.equal: true` with 51 comparisons, lock prefix `97ca37611c7e`
+(lock file `97ca37611c7ef567d72131735160d6f6b16892d17457a0a79889b1f206731e3e`), host source tree prefix `9b3e2ba8f0e3`, subset manifest prefix `7a7d388c3fb5`, stdlib digest prefix `47293b3c0618`, and 19 self-tests passing.
+Stage1 drivers: `stage1_driver.lore` ELF 8232 bytes / sha256 `e912baed5ec8…` / IR `1ffc6d9ac582…`; `stage1_elf_driver.lore` ELF 12328 bytes / sha256 `0a1c69d945f9…` / IR `a0aae41f2ac1…`; 16 artifact checks, 8 ELF checks, and 44 fixpoint checks all exit `0` with no trap/stderr.
+Stage1 compiler `stage1_stage0` ELF 213720 bytes / sha256 `6c9fe57099f3…` / IR `49303f0f93e6…`;
+Stage1 compiler `stage1_backend` ELF 250960 bytes / sha256 `8d59fba3c774…` / IR `3139aaccca60…`;
+55 native self-source mode parity checks and 2 byte-identical stage1→stage2 ELF fixpoint checks pass; emulator check of `stage1_stage0` on `tiny.lore` `check` = 86491 steps, exit 0. Bootstrap-visible stdlib bundle `6a2245576c13…` ELF 12312 bytes / sha256 `5d13577509e7…` emits `stdlib-ok\n` in 7166 emulator steps and natively (stage2 ELF `5d13577509e7…`, equal); 26 full stdlib files fail closed with deterministic registered diagnostics and 26 stage1 parity matches.
+ELF corpus:
+`bitwise.lore` 4120 bytes / sha256 `c97d6a52548c…` / 143 emulator steps / exit 0;
+`contracts.lore` 4128 bytes / sha256 `ec9670f7b65e…` / 286 emulator steps / exit 0;
+`elf_aggregates.lore` 4136 bytes / sha256 `df0111949d10…` / 653 emulator steps / exit 0;
+`elf_program.lore` 4128 bytes / sha256 `b73daad33535…` / 530 emulator steps / exit 0;
+`ir_scalar.lore` 4120 bytes / sha256 `4483a58d8afa…` / 395 emulator steps / exit 0;
+`valid_subset.lore` 4136 bytes / sha256 `605778ecd215…` / 787 emulator steps / exit 46. Check the generated receipt for full content hashes.
 
 ## Failure-path receipts and tests
 
@@ -472,53 +532,63 @@ receipt for full content hashes.
   both driver ELFs, per-target artifact checks, ELF checks, fixpoint link
   checks, emulator steps, and exact stdout hashes.
 
+- the compiled stage1 frontend/backend ELFs are structurally validated and
+  re-executed natively on the full self-source/corpus/stdlib set for
+  byte-identical artifact/fixpoint checks, and `stage1_stage0` is
+  emulator-tested on a tiny virtual source; the bootstrap-visible stdlib
+  bundle executes under the emulator to `stdlib-ok\n`, and full stdlib files
+  fail closed with deterministic registered diagnostics and stage1 parity.
+
 ## Remaining gaps (explicit)
 
-This milestone advances items 119–121 but does not close them:
+This milestone advances items 119–121 substantially without claiming full
+production-compiler self-hosting:
 
 - **119**: ownership/borrow/linear/cleanup checking covers explicit local
   moves, linear locals, lexical local views, and `defer` lowering for the
   closed subset (`E0301`–`E0305`); bounded function `requires`/`ensures`
   clauses and `assert` lower to `contract_check` IR ops with `R0004` trap
-  semantics. Remaining limits are intentional and documented: lexical
-  view-loan lifetime rather than NLL last-use, explicit `move`/move-param
-  annotation only (no implicit non-Copy moves; `str` and unmarked aggregates
-  stay copyable), no field/element partial moves, no `linear`/`view`
-  params/fields/globals/returns, no `errdefer`/error propagation or
-  `drop`-declaration checking, no `invariant`/`decreases`/loop/refinement
-  contracts, no `old()` snapshots, no calls or move/borrow/deref/body-local
-  references inside contract expressions, no generic/trait declarations or
-  monomorphization. The subset remains closed (see exclusions above), and IR
-  is a documented bootstrap stack IR rather than the full production typed IR.
-  A Lore-written static x86-64 ELF64 backend now emits deterministic
-  executable bytes directly for the bounded scalar/string/struct/fixed-array/
-  view/ownership/call/contract IR subset (with independent structural
-  validation/emulation, `R0001` bounds traps, `R0008` read-only-view traps,
-  `os_*`/`encoding` builtins, and `E0200` for unsupported constructs), but it
-  remains a bounded subset without heap reclamation/drop, runtime `R0007` view
-  descriptors, or arbitrary programs.
-- **120**: no self-hosted stage1/stage2/stage3 **compiler binaries**. Stage0
-  and `backend_x64` are built by the host compiler; the fixpoint covers AST,
-  canonical source, checked/typed AST, and IR JSON artifacts (including
-  contracts and `contract_check` lowering), VM/native parity, deterministic
-  host rebuilds of both tools, byte-identical ELF emission across the
-  canonical IR chain for the supported ELF corpus (including aggregate/view/
-  ownership corpus and fixtures), and Lore-written stage1 artifact drivers
-  compiled by the Lore pipeline and emulated to check canonical AST/IR/ELF
-  artifacts/fixpoints for the corpus and driver self-source. Full binary
-  fixpoint equality awaits a stage1 compiler produced by stage0 and full
-  backend IR coverage; the stage1 drivers do not yet process the full
-  `stage0.lore`/`backend_x64.lore` artifact set (the Python gate still does).
-- **121**: no dual stdlib compilation by a self-hosted compiler. Stage0,
-  `backend_x64`, and the stage1 drivers only import `std::encoding` in the
-  host build, and the lock/receipt hash every vendored stdlib file for offline
-  provenance. Offline lock verification and deterministic receipts are
-  implemented; stage1 compiling the full stdlib and bootstrap source with
-  matching results remains open.
+  semantics. Bitwise/shift operators (`<< >> & ^ | ~`) and ignored `pub`
+  visibility markers are accepted in the subset. Remaining intentional
+  limits: lexical view-loan lifetime rather than NLL last-use, explicit
+  `move`/move-param annotation only (no implicit non-Copy moves; `str` and
+  unmarked aggregates stay copyable), no field/element partial moves, no
+  `linear`/`view` params/fields/globals/returns, no `errdefer`/error
+  propagation or `drop`-declaration checking, no `invariant`/`decreases`/
+  loop/refinement contracts, no `old()` snapshots, no calls or
+  move/borrow/deref/body-local references inside contract expressions, no
+  generic/trait declarations or monomorphization. The Lore-written static
+  x86-64 ELF64 backend handles the full stage0/backend self-sources and the
+  bounded corpus with blob-backed append-only tables, chunked text/ELF
+  assembly, adaptive deterministic heap sizing, bitwise/shift ops, and
+  independent structural/emulation validation, but still has no heap
+  reclamation/drop and no runtime `R0007` view descriptor (lexical loans
+  reject escaping views statically; the subset has no concurrency or shared-
+  state races).
+- **120**: the Lore pipeline emits real stage1 `stage1_stage0` and
+  `stage1_backend` static ELF compiler binaries from the full self-sources;
+  native stage1 execution reproduces host stage0 artifacts for all modes, and
+  stage1_backend reproduces both stage1 ELFs byte-for-byte (stage2 == stage1
+  fixpoint, plus the bootstrap-visible stdlib bundle). Independent emulator
+  validation covers the stage1 frontend on a tiny virtual source, the stage1
+  artifact drivers on the virtual file table, and all bounded ELF corpus
+  programs. What remains open: a full production compiler inside a
+  self-hostable subset covering generics/traits/stdlib imports and the
+  complete language/toolchain; stage1/2/3 fixpoint for that full compiler and
+  all tier-1 targets.
+- **121**: dual stdlib compilation is implemented for the documented
+  bootstrap-visible subset (`bootstrap/stdlib/encoding.lore` + probe bundle)
+  across host, stage0 and stage1 with emulated/native ELF execution, while
+  every full `stdlib/*.lore` file outside that subset is recorded fail-closed
+  with deterministic registered diagnostics and byte-identical stage1
+  diagnostics. Offline pinned lock/receipt hashes cover host sources,
+  vendored stdlib files, subset manifest, build flags (`--no-cache`), and
+  repeated-run byte identity. Compiling the complete full stdlib inside the
+  closed bootstrap subset (rather than rejecting outside constructs) remains
+  open.
 
-Next concrete steps: add error-path/`errdefer` and drop-declaration checking,
-generic/trait subset support with monomorphization, extend the x86-64 ELF
-backend with heap reclamation/drop and runtime `R0007` view freshness, make
-the Lore-written stage1 drivers handle full self-source artifacts and emit
-canonical AST/IR/ELF rather than only validating them, then gate binary
-`stage2 == stage3` plus full stdlib compilation.
+Next concrete steps: extend the closed subset with error-path `errdefer`/
+`drop` checking, generic/trait monomorphization and module resolution, add
+runtime view freshness/reclamation if the surface grows beyond lexical local
+views, broaden the backend ELF target coverage, and then gate full
+stage2 == stage3 binary equality plus full stdlib compilation.

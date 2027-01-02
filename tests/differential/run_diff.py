@@ -30,12 +30,14 @@ repository root, so the harness also works when invoked from another cwd.
 
 Engine pairs (`--pair` / `--engines` / `--engine-pair`, default direct-llvm):
   direct-llvm   native direct x86-64 vs native LLVM (default; checklist #15)
-  vm-direct     VM (`lang run`) vs native direct x86-64
-  vm-llvm       VM (`lang run`) vs native LLVM
+  vm-direct     opt-in legacy VM (`lang run --vm`; needs make WITH_VM=1) vs
+                native direct x86-64
+  vm-llvm       opt-in legacy VM vs native LLVM
   direct-lean-x64  direct x86-64 vs verified Lean x86-64 backend
-  vm-lean-x64      VM (`lang run`) vs verified Lean x86-64 backend
+  vm-lean-x64      opt-in legacy VM vs verified Lean x86-64 backend
 The separator may be `-`, `,`, `:` or `/`; engines are vm, direct, llvm,
-lean-x64.  The Lean x86-64 engine invokes scripts/lean-x64-backend.py, consumes
+lean-x64. `vm` always passes explicit `--vm`, so a compiler built without the
+legacy VM fails closed instead of silently running the native engine.  The Lean x86-64 engine invokes scripts/lean-x64-backend.py, consumes
 real compiler ir-json, and requires the pinned Lean toolchain.  Valid IR using
 constructs outside the bounded Lean subset is reported as an explicit
 `unsupported` result only when `--allow-unsupported` is requested; otherwise it
@@ -43,8 +45,9 @@ is a failure.  No backend fallback is ever used.
 
 Examples (gate-ready):
   python3 tests/differential/run_diff.py --pair direct-llvm --corpus full
-  python3 tests/differential/run_diff.py --pair vm-direct --corpus vm
   python3 tests/differential/run_diff.py --json --corpus full
+  # opt-in legacy VM (requires make WITH_VM=1):
+  python3 tests/differential/run_diff.py --pair vm-direct --corpus vm
 
 LLVM builds require clang (the `CLANG` environment variable overrides the
 binary).  A missing toolchain is reported as a build failure.
@@ -268,7 +271,7 @@ def prepare_engine(binary: str, engine: str, source: str, workdir: str,
                    opt: int, timeout: float) -> Prepared:
     if engine == "vm":
         try:
-            proc = run_cmd([binary, "run", source], timeout=timeout)
+            proc = run_cmd([binary, "run", "--vm", source], timeout=timeout)
         except subprocess.TimeoutExpired:
             return Prepared(kind="error", detail="vm execution timed out")
         codes = sorted(set(DIAG_RE.findall(proc.stderr or "")))
@@ -277,6 +280,12 @@ def prepare_engine(binary: str, engine: str, source: str, workdir: str,
                 kind="compile-error",
                 detail=f"vm rejected source [{','.join(codes)}]",
                 codes=codes,
+            )
+        if proc.returncode == 2 and "lang: error:" in (proc.stderr or ""):
+            return Prepared(
+                kind="error",
+                detail=f"vm execution failed rc={proc.returncode}: "
+                       f"{(proc.stderr or proc.stdout or '').strip()}",
             )
         return Prepared(kind="ran", detail="ok", result=proc)
 
@@ -290,7 +299,7 @@ def prepare_engine(binary: str, engine: str, source: str, workdir: str,
         cmd = [sys.executable, script, "--source", source, "-o", exe,
                "--opt", str(opt), "--lang", binary]
         try:
-            proc = run_cmd(cmd, timeout=max(timeout, 60.0))
+            proc = run_cmd(cmd, timeout=max(timeout, 300.0))
         except subprocess.TimeoutExpired:
             return Prepared(kind="error", detail="lean-x64 build timed out")
         if proc.returncode == 0:

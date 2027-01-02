@@ -375,6 +375,10 @@ pub struct SchemaRule {
   min_datetime: str,
   max_datetime: str,
   has_datetime_range: bool,
+  local_kind: i32,
+  min_local: str,
+  max_local: str,
+  has_local_range: bool,
 }
 
 /// Fixed-capacity (32 rules) declarative schema built with `schema_add`.
@@ -403,6 +407,10 @@ pub struct Schema {
   min_datetimes: str[32],
   max_datetimes: str[32],
   has_datetime_ranges: i32[32],
+  local_kinds: i32[32],
+  min_locals: str[32],
+  max_locals: str[32],
+  has_local_ranges: i32[32],
 }
 
 /// `schema_add` result; `ok = false` when the rule table is full.
@@ -4949,6 +4957,174 @@ pub fn dom_write_canonical(d: view TomlDom) -> str {
   return tdom_write_table(d, 0, "", "");
 }
 
+// ---- in-place growable DOM builders ---------------------------------------
+
+/// Result of one DOM builder operation: `ok = true` with the new node index,
+/// or `ok = false` with the deterministic `PARSE_ERR_*` code and node `-1`.
+pub struct TomlDomNodeResult {
+  ok: bool,
+  code: i32,
+  node: i32,
+}
+
+/// Fresh empty growable DOM with default limits (valid root table node 0).
+pub fn dom_new_table() -> TomlDom {
+  TomlDomResult r = dom_new_table_limits(dom_limits_default());
+  assert(r.ok);
+  return r.value;
+}
+
+/// Fresh empty root table DOM with explicit limits; invalid limits fail with
+/// `PARSE_ERR_LIMITS` and return an empty (invalid) DOM.
+pub fn dom_new_table_limits(limits: TomlDomLimits) -> TomlDomResult {
+  TomlDom d = tdom_new_empty(limits);
+  if !tdom_limits_valid(limits) {
+    return TomlDomResult(false, PARSE_ERR_LIMITS, 1, 1, 0i64, d);
+  }
+  view mut TomlDom dm = &mut d;
+  i32 root = tdom_alloc_node(dm, TK_TABLE, "", "", -1i64, 0, 0);
+  if root != 0 {
+    return TomlDomResult(false, PARSE_ERR_CAPACITY, 1, 1, -1i64, d);
+  }
+  return TomlDomResult(true, PARSE_OK, 0, 0, -1i64, d);
+}
+
+fn tdom_build_fail(code: i32) -> TomlDomNodeResult {
+  return TomlDomNodeResult(false, code, -1);
+}
+
+fn tdom_build_add(d: view mut TomlDom, parent: i32, expect_kind: i32,
+                  kind: i32, text: str, key: str) -> TomlDomNodeResult {
+  Box[TomlDomState] s = (*d).state;
+  i32 count = (*s).node_count;
+  if parent < 0 || parent >= count {
+    return tdom_build_fail(PARSE_ERR_CONFLICT);
+  }
+  if tdom_kind_code(&*d, parent) != expect_kind {
+    return tdom_build_fail(PARSE_ERR_CONFLICT);
+  }
+  if expect_kind == TK_TABLE && tdom_find_child(&*d, parent, key) >= 0 {
+    return tdom_build_fail(PARSE_ERR_DUPLICATE_KEY);
+  }
+  i32 depth = tdom_node_depth(&*d, parent) + 1;
+  if depth > (*s).limits.max_depth {
+    return tdom_build_fail(PARSE_ERR_DEPTH);
+  }
+  i32 child = tdom_alloc_node(&mut *d, kind, text, key, -1i64, 0, depth);
+  if child < 0 {
+    return tdom_build_fail(err_code_of(child));
+  }
+  tdom_link_child(&mut *d, parent, child);
+  return TomlDomNodeResult(true, PARSE_OK, child);
+}
+
+/// Insert a decoded string member `key` into table `parent` (in place).
+pub fn dom_table_put_string(d: view mut TomlDom, parent: i32, key: str,
+                            value: str) -> TomlDomNodeResult {
+  return tdom_build_add(d, parent, TK_TABLE, TK_STRING, value, key);
+}
+
+/// Insert a decimal integer member `key` into table `parent` (in place).
+pub fn dom_table_put_integer(d: view mut TomlDom, parent: i32, key: str,
+                             value: i64) -> TomlDomNodeResult {
+  str raw = format::i64_to_str(value);
+  return tdom_build_add(d, parent, TK_TABLE, TK_INTEGER, raw, key);
+}
+
+/// Insert a float member `key` from a validated TOML float literal (leading/
+/// trailing whitespace trimmed; invalid literals fail `PARSE_ERR_VALUE`).
+pub fn dom_table_put_float(d: view mut TomlDom, parent: i32, key: str,
+                           raw: str) -> TomlDomNodeResult {
+  str t = text::trim(raw);
+  if value_kind(t) != VALUE_FLOAT {
+    return tdom_build_fail(PARSE_ERR_VALUE);
+  }
+  return tdom_build_add(d, parent, TK_TABLE, TK_FLOAT, t, key);
+}
+
+/// Insert a boolean member `key` into table `parent` (in place).
+pub fn dom_table_put_bool(d: view mut TomlDom, parent: i32, key: str,
+                          value: bool) -> TomlDomNodeResult {
+  str raw = "false";
+  if value { raw = "true"; }
+  return tdom_build_add(d, parent, TK_TABLE, TK_BOOL, raw, key);
+}
+
+/// Insert a date/time member `key` from a validated TOML date-time literal.
+pub fn dom_table_put_datetime(d: view mut TomlDom, parent: i32, key: str,
+                              raw: str) -> TomlDomNodeResult {
+  str t = text::trim(raw);
+  if datetime_kind(t) == 0 {
+    return tdom_build_fail(PARSE_ERR_VALUE);
+  }
+  return tdom_build_add(d, parent, TK_TABLE, TK_DATETIME, t, key);
+}
+
+/// Insert a new empty table member `key` under table `parent` (in place).
+pub fn dom_table_put_table(d: view mut TomlDom, parent: i32,
+                           key: str) -> TomlDomNodeResult {
+  return tdom_build_add(d, parent, TK_TABLE, TK_TABLE, "", key);
+}
+
+/// Insert a new empty array member `key` under table `parent` (in place).
+pub fn dom_table_put_array(d: view mut TomlDom, parent: i32,
+                           key: str) -> TomlDomNodeResult {
+  return tdom_build_add(d, parent, TK_TABLE, TK_ARRAY, "", key);
+}
+
+/// Append a decoded string element to array `parent` (in place).
+pub fn dom_array_append_string(d: view mut TomlDom, parent: i32,
+                               value: str) -> TomlDomNodeResult {
+  return tdom_build_add(d, parent, TK_ARRAY, TK_STRING, value, "");
+}
+
+/// Append a decimal integer element to array `parent` (in place).
+pub fn dom_array_append_integer(d: view mut TomlDom, parent: i32,
+                                value: i64) -> TomlDomNodeResult {
+  str raw = format::i64_to_str(value);
+  return tdom_build_add(d, parent, TK_ARRAY, TK_INTEGER, raw, "");
+}
+
+/// Append a float element from a validated TOML literal to array `parent`.
+pub fn dom_array_append_float(d: view mut TomlDom, parent: i32,
+                              raw: str) -> TomlDomNodeResult {
+  str t = text::trim(raw);
+  if value_kind(t) != VALUE_FLOAT {
+    return tdom_build_fail(PARSE_ERR_VALUE);
+  }
+  return tdom_build_add(d, parent, TK_ARRAY, TK_FLOAT, t, "");
+}
+
+/// Append a boolean element to array `parent` (in place).
+pub fn dom_array_append_bool(d: view mut TomlDom, parent: i32,
+                             value: bool) -> TomlDomNodeResult {
+  str raw = "false";
+  if value { raw = "true"; }
+  return tdom_build_add(d, parent, TK_ARRAY, TK_BOOL, raw, "");
+}
+
+/// Append a date/time element from a validated TOML literal to array `parent`.
+pub fn dom_array_append_datetime(d: view mut TomlDom, parent: i32,
+                                 raw: str) -> TomlDomNodeResult {
+  str t = text::trim(raw);
+  if datetime_kind(t) == 0 {
+    return tdom_build_fail(PARSE_ERR_VALUE);
+  }
+  return tdom_build_add(d, parent, TK_ARRAY, TK_DATETIME, t, "");
+}
+
+/// Append a new empty table element to array `parent` (in place).
+pub fn dom_array_append_table(d: view mut TomlDom,
+                              parent: i32) -> TomlDomNodeResult {
+  return tdom_build_add(d, parent, TK_ARRAY, TK_TABLE, "", "");
+}
+
+/// Append a new empty array element to array `parent` (in place).
+pub fn dom_array_append_array(d: view mut TomlDom,
+                              parent: i32) -> TomlDomNodeResult {
+  return tdom_build_add(d, parent, TK_ARRAY, TK_ARRAY, "", "");
+}
+
 // ---- growable streaming TOML parser --------------------------------------
 
 fn tdom_stream_set_error_at(p: view mut TomlDomStreamParser, code: i32,
@@ -5323,6 +5499,8 @@ pub fn schema_new() -> Schema {
                 toml_zero_i32_32(), toml_zero_str_32(),
                 toml_zero_str_32(), toml_zero_i32_32(),
                 toml_zero_str_32(), toml_zero_str_32(),
+                toml_zero_i32_32(), toml_zero_i32_32(),
+                toml_zero_str_32(), toml_zero_str_32(),
                 toml_zero_i32_32());
 }
 
@@ -5348,7 +5526,7 @@ fn schema_rule(path: str, kind: i32, required: bool, min_i64: i64,
   return SchemaRule(path, kind, required, min_i64, max_i64, min_len,
                     max_len, min_f64, max_f64, has_float_range, pattern,
                     has_pattern, false, "", 0, false, 0, "", "", false,
-                    "", "", false);
+                    "", "", false, 0, "", "", false);
 }
 
 /// Rule requiring a field of `kind` (no value/length constraints).
@@ -5617,6 +5795,105 @@ pub fn schema_datetime_range(path: str, required: bool, min_datetime: str,
   return r;
 }
 
+// Parses a local date-time (kind 2) or local time (kind 4) into naive
+// chronological fields (no offset normalization: local fields compare by
+// wall-clock value with exact normalized fractional digits).
+fn parse_local_temporal(raw: str) -> TomlDateTimeValue {
+  str t = text::trim(raw);
+  i32 n = str_len(t) as i32;
+  if n == 0 || scan_datetime(t, 0, n) != n {
+    return TomlDateTimeValue(false, 0, 0i64, "");
+  }
+  i32 kind = datetime_kind(t);
+  if kind == 2 {
+    i32 year = 0;
+    i32 k = 0;
+    while k < 4 {
+      year = year * 10 + ((t[k] - 48u8) as i32);
+      k = k + 1;
+    }
+    i32 month = two_digits(t, 5, n);
+    i32 day = two_digits(t, 8, n);
+    i32 hour = two_digits(t, 11, n);
+    i32 minute = two_digits(t, 14, n);
+    i32 second = two_digits(t, 17, n);
+    i32 pos = 19;
+    i32 frac_start = -1;
+    i32 frac_end = -1;
+    if pos < n && t[pos as usize] == 46u8 {
+      frac_start = pos + 1;
+      pos = pos + 1;
+      while pos < n && is_digit(t[pos as usize]) { pos = pos + 1; }
+      frac_end = pos;
+    }
+    if pos != n { return TomlDateTimeValue(false, 0, 0i64, ""); }
+    str frac = "";
+    if frac_start >= 0 {
+      frac = datetime_frac_trim(t, frac_start as usize, frac_end as usize);
+    }
+    i64 secs = time::epoch_seconds_from_datetime(year as i64, month, day,
+                                                 hour, minute, second);
+    return TomlDateTimeValue(true, 2, secs, frac);
+  }
+  if kind == 4 {
+    i32 hour = two_digits(t, 0, n);
+    i32 minute = two_digits(t, 3, n);
+    i32 second = two_digits(t, 6, n);
+    i32 pos = 8;
+    i32 frac_start = -1;
+    i32 frac_end = -1;
+    if pos < n && t[pos as usize] == 46u8 {
+      frac_start = pos + 1;
+      pos = pos + 1;
+      while pos < n && is_digit(t[pos as usize]) { pos = pos + 1; }
+      frac_end = pos;
+    }
+    if pos != n { return TomlDateTimeValue(false, 0, 0i64, ""); }
+    str frac = "";
+    if frac_start >= 0 {
+      frac = datetime_frac_trim(t, frac_start as usize, frac_end as usize);
+    }
+    i64 secs = ((hour * 3600 + minute * 60 + second) as i64);
+    return TomlDateTimeValue(true, 4, secs, frac);
+  }
+  return TomlDateTimeValue(false, 0, 0i64, "");
+}
+
+/// Rule requiring a local date-time literal (`YYYY-MM-DDTHH:MM:SS...`) in the
+/// inclusive normalized local wall-clock range `min_local..=max_local` with
+/// exact fractional-second comparison; bounds must be valid local date-times
+/// with `min_local <= max_local` (otherwise `SCHEMA_BAD_RULE`). Offset
+/// date-times, local dates, times and strings fail with `SCHEMA_WRONG_KIND`.
+pub fn schema_local_datetime_range(path: str, required: bool,
+                                   min_local: str,
+                                   max_local: str) -> SchemaRule {
+  SchemaRule r = schema_rule(path, VALUE_DATETIME, required,
+                             -9223372036854775807i64 - 1i64,
+                             9223372036854775807i64, -1, -1, 0.0, 0.0,
+                             false, "", false);
+  r.local_kind = 2;
+  r.min_local = min_local;
+  r.max_local = max_local;
+  r.has_local_range = true;
+  return r;
+}
+
+/// Rule requiring a local time literal (`HH:MM:SS...`) in the inclusive
+/// normalized wall-clock range `min_local..=max_local` with exact fractional
+/// comparison; bad kinds/bounds report `SCHEMA_BAD_RULE`.
+pub fn schema_local_time_range(path: str, required: bool, min_local: str,
+                               max_local: str) -> SchemaRule {
+  SchemaRule r = schema_rule(path, VALUE_DATETIME, required,
+                             -9223372036854775807i64 - 1i64,
+                             9223372036854775807i64, -1, -1, 0.0, 0.0,
+                             false, "", false);
+  r.local_kind = 4;
+  r.min_local = min_local;
+  r.max_local = max_local;
+  r.has_local_range = true;
+  return r;
+}
+
 /// Append `rule` to a schema; fails with `ok = false` when full.
 pub fn schema_add(s: Schema, rule: SchemaRule) -> SchemaAdd {
   if s.count >= SCHEMA_MAX_RULES {
@@ -5675,6 +5952,14 @@ pub fn schema_add(s: Schema, rule: SchemaRule) -> SchemaAdd {
   } else {
     out.has_datetime_ranges[idx] = 0;
   }
+  out.local_kinds[idx] = rule.local_kind;
+  out.min_locals[idx] = rule.min_local;
+  out.max_locals[idx] = rule.max_local;
+  if rule.has_local_range {
+    out.has_local_ranges[idx] = 1;
+  } else {
+    out.has_local_ranges[idx] = 0;
+  }
   out.count = idx + 1;
   return SchemaAdd(true, out);
 }
@@ -5693,7 +5978,9 @@ fn schema_rule_from(s: Schema, idx: i32) -> SchemaRule {
                     hp, he, s.enum_specs[idx], s.enum_counts[idx], pk,
                     s.datetime_kinds[idx], s.min_dates[idx],
                     s.max_dates[idx], hd, s.min_datetimes[idx],
-                    s.max_datetimes[idx], hdt);
+                    s.max_datetimes[idx], hdt, s.local_kinds[idx],
+                    s.min_locals[idx], s.max_locals[idx],
+                    s.has_local_ranges[idx] != 0);
 }
 
 struct CompiledSchemaPath {
@@ -5893,6 +6180,20 @@ fn check_schema_node(t: view TomlTree, node: i32, rule: SchemaRule,
     }
     TomlDateTimeValue dlo = parse_datetime_value(rule.min_datetime);
     TomlDateTimeValue dhi = parse_datetime_value(rule.max_datetime);
+    if datetime_value_cmp(dv, dlo) < 0 ||
+       datetime_value_cmp(dv, dhi) > 0 {
+      return schema_fail_node(t, node, SCHEMA_OUT_OF_RANGE, display,
+                              rule_idx);
+    }
+  }
+  if rule.has_local_range && actual == VALUE_DATETIME {
+    TomlDateTimeValue dv = parse_local_temporal((*t).texts[node]);
+    if !dv.ok || dv.kind != rule.local_kind {
+      return schema_fail_node(t, node, SCHEMA_WRONG_KIND, display,
+                              rule_idx);
+    }
+    TomlDateTimeValue dlo = parse_local_temporal(rule.min_local);
+    TomlDateTimeValue dhi = parse_local_temporal(rule.max_local);
     if datetime_value_cmp(dv, dlo) < 0 ||
        datetime_value_cmp(dv, dhi) > 0 {
       return schema_fail_node(t, node, SCHEMA_OUT_OF_RANGE, display,
@@ -6369,6 +6670,16 @@ pub fn validate_schema_with_policy(s: str, schema: Schema,
                             rule.path, -1, 0, 0);
       }
     }
+    if rule.has_local_range {
+      TomlDateTimeValue dlo = parse_local_temporal(rule.min_local);
+      TomlDateTimeValue dhi = parse_local_temporal(rule.max_local);
+      if !dlo.ok || !dhi.ok || dlo.kind != rule.local_kind ||
+         dhi.kind != rule.local_kind ||
+         datetime_value_cmp(dlo, dhi) > 0 {
+        return SchemaResult(false, SCHEMA_BAD_RULE, PARSE_OK, i,
+                            rule.path, -1, 0, 0);
+      }
+    }
     if rule.has_pattern {
       regex::RegexError perr = regex::validate(rule.pattern);
       if perr.code != regex::ERROR_OK {
@@ -6430,6 +6741,11 @@ fn schema_replace_rule(s: Schema, idx: i32, rule: SchemaRule) -> Schema {
   out.max_datetimes[idx] = rule.max_datetime;
   if rule.has_datetime_range { out.has_datetime_ranges[idx] = 1; }
   else { out.has_datetime_ranges[idx] = 0; }
+  out.local_kinds[idx] = rule.local_kind;
+  out.min_locals[idx] = rule.min_local;
+  out.max_locals[idx] = rule.max_local;
+  if rule.has_local_range { out.has_local_ranges[idx] = 1; }
+  else { out.has_local_ranges[idx] = 0; }
   return out;
 }
 
@@ -6493,6 +6809,19 @@ fn schema_rules_conflict(a: SchemaRule, b: SchemaRule) -> bool {
     TomlDateTimeValue a1 = parse_datetime_value(a.max_datetime);
     TomlDateTimeValue b0 = parse_datetime_value(b.min_datetime);
     TomlDateTimeValue b1 = parse_datetime_value(b.max_datetime);
+    if a0.ok && a1.ok && b0.ok && b1.ok {
+      if datetime_value_cmp(b1, a0) < 0 ||
+         datetime_value_cmp(a1, b0) < 0 {
+        return true;
+      }
+    }
+  }
+  if a.has_local_range && b.has_local_range {
+    if a.local_kind != b.local_kind { return true; }
+    TomlDateTimeValue a0 = parse_local_temporal(a.min_local);
+    TomlDateTimeValue a1 = parse_local_temporal(a.max_local);
+    TomlDateTimeValue b0 = parse_local_temporal(b.min_local);
+    TomlDateTimeValue b1 = parse_local_temporal(b.max_local);
     if a0.ok && a1.ok && b0.ok && b1.ok {
       if datetime_value_cmp(b1, a0) < 0 ||
          datetime_value_cmp(a1, b0) < 0 {

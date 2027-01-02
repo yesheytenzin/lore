@@ -150,6 +150,18 @@ int lang_lex_buffer(const char *src, size_t len, const char *path,
                     LangToken **out_tokens, size_t *out_count,
                     LangDiag *out_diag);
 
+/* Cooperative cancellation callback: non-zero requests cancellation. */
+typedef int (*LangCancelFn)(void *ud);
+
+/* Same as lang_lex_buffer, polling `cancel` periodically. Returns 0 on
+ * success, 1 on a diagnostic, and 2 when cancelled (with *out_cancelled set,
+ * no diagnostic, and no output tokens). `cancel` may be NULL. */
+int lang_lex_buffer_cancellable(const char *src, size_t len, const char *path,
+                                LangToken **out_tokens, size_t *out_count,
+                                LangDiag *out_diag,
+                                LangCancelFn cancel, void *cancel_ud,
+                                int *out_cancelled);
+
 /* Lex one interpolation hole. `src[start]` is the opening '{' at line/column
  * inside an already lexed `$"..."` token and `limit` bounds the scan (the
  * offset of the closing quote). On success *out_end is the offset just past

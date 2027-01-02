@@ -730,6 +730,9 @@ const char *lang_ir_os_builtin_symbol(unsigned id) {
     case LIR_B_OS_NET_CONNECT6: return "lang_rt_os_net_connect6";
     case LIR_B_OS_NET_SENDTO6: return "lang_rt_os_net_sendto6";
     case LIR_B_OS_NET_RECVFROM6: return "lang_rt_os_net_recvfrom6";
+    case LIR_B_OS_NET_UNIX_SOCKET: return "lang_rt_os_net_unix_socket";
+    case LIR_B_OS_NET_UNIX_BIND: return "lang_rt_os_net_unix_bind";
+    case LIR_B_OS_NET_UNIX_CONNECT: return "lang_rt_os_net_unix_connect";
     default: return NULL;
   }
 }
@@ -2860,6 +2863,60 @@ static int find_impl_method_ir(Lower *L, const LangType *recv,
   }
   if (count > 1) {
     return -1;
+  }
+  char nm[64];
+  impl_method_ir_name(found_i, found_j, nm, sizeof(nm));
+  if (!find_func_index(L, nm, out_fidx)) {
+    return 0;
+  }
+  if (out_method != NULL) {
+    *out_method = found;
+  }
+  return 1;
+}
+
+/* Resolve a concrete static method path `Type::method` to the hidden impl
+ * function index. The function value type includes the receiver as its first
+ * parameter, so no closure or receiver binding is required. */
+static int find_method_path_ir(Lower *L, const char *tname, const char *mname,
+                               uint32_t *out_fidx, const LangItem **out_method) {
+  if (L == NULL || L->mod == NULL || tname == NULL || mname == NULL) {
+    return 0;
+  }
+  const LangItem *found = NULL;
+  size_t found_i = 0;
+  size_t found_j = 0;
+  int count = 0;
+  for (size_t i = 0; i < L->mod->n_items; i++) {
+    const LangItem *it = L->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, "From") == 0 || it->n_generics > 0 ||
+        it->as.methods.for_type == NULL) {
+      continue;
+    }
+    const LangType *ft = it->as.methods.for_type;
+    if (ft->kind != LANG_TYPE_NAMED || ft->path.count == 0 ||
+        ft->path.parts == NULL || ft->path.parts[ft->path.count - 1u] == NULL ||
+        strcmp(ft->path.parts[ft->path.count - 1u], tname) != 0) {
+      continue;
+    }
+    for (size_t j = 0; j < it->as.methods.n_methods; j++) {
+      const LangItem *m = it->as.methods.methods[j];
+      if (m == NULL || m->kind != LANG_ITEM_FN || m->name == NULL ||
+          strcmp(m->name, mname) != 0 || m->n_generics > 0 ||
+          m->as.fn.n_params == 0 || m->as.fn.params == NULL ||
+          m->as.fn.params[0].name == NULL ||
+          strcmp(m->as.fn.params[0].name, "self") != 0) {
+        continue;
+      }
+      found = m;
+      found_i = i;
+      found_j = j;
+      count++;
+    }
+  }
+  if (count != 1 || found == NULL) {
+    return count > 1 ? -1 : 0;
   }
   char nm[64];
   impl_method_ir_name(found_i, found_j, nm, sizeof(nm));
@@ -8006,6 +8063,12 @@ static int lower_call(FnLower *F, const LangExpr *e) {
     return idx == SIZE_MAX ? 1 : 0;
   }
   if (callee->kind == LANG_EXPR_PATH) {
+    if (callee->type != NULL && callee->type->kind == LANG_TYPE_FN) {
+      if (lower_expr(F, callee) != 0) {
+        return 1;
+      }
+      return lower_call_args_and_indirect(F, e, callee->type);
+    }
     const LangNamePath *p = &callee->as.path.path;
     if (p->count < 2 || p->parts == NULL) {
       fn_issue(F, SIZE_MAX, "E0200", "malformed enum variant path");
@@ -10380,6 +10443,31 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
       if (p->count < 2 || p->parts == NULL) {
         fn_issue(F, SIZE_MAX, "E0200", "malformed enum variant path");
         return 1;
+      }
+      if (e->type != NULL && e->type->kind == LANG_TYPE_FN) {
+        const char *tname = p->parts[p->count - 2u];
+        const char *mname = p->parts[p->count - 1u];
+        uint32_t fidx = 0;
+        int mr = find_method_path_ir(F->L, tname, mname, &fidx, NULL);
+        if (mr < 0) {
+          fn_issue(F, SIZE_MAX, "E0200",
+                   "ambiguous method path '%s::%s'", tname, mname);
+          return 1;
+        }
+        if (mr == 0) {
+          fn_issue(F, SIZE_MAX, "E0100",
+                   "unresolved method path '%s::%s'", tname, mname);
+          return 1;
+        }
+        uint32_t ftype = 0;
+        if (lower_type(F->L, e->type, &ftype) != 0) {
+          return 1;
+        }
+        size_t idx = fn_emit(F, LIR_FN_ADDR, ftype, e->span);
+        if (idx != SIZE_MAX) {
+          F->fn->instrs[idx].a = fidx;
+        }
+        return idx == SIZE_MAX ? 1 : 0;
       }
       const char *ename = p->parts[p->count - 2u];
       const char *vname = p->parts[p->count - 1u];
@@ -12801,7 +12889,8 @@ static unsigned char *compute_reachable_fns(const LangModule *mod,
       reach_enqueue(&rc, i);
     }
     if (it != NULL &&
-        (it->kind == LANG_ITEM_DROP || it->kind == LANG_ITEM_IMPL)) {
+        (it->kind == LANG_ITEM_DROP || it->kind == LANG_ITEM_IMPL ||
+         it->kind == LANG_ITEM_GLOBAL || it->kind == LANG_ITEM_CONST)) {
       reach_enqueue(&rc, i);
     }
   }

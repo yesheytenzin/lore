@@ -1,0 +1,6 @@
+// expect-lint: W0107
+fn main() -> i32 {
+    i32 x = 1;
+    x = x;
+    return x;
+}

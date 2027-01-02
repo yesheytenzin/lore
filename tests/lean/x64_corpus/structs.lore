@@ -1,0 +1,11 @@
+struct Pair { a: i32, b: i64 }
+fn main() -> i32 {
+  Pair p = Pair(3, 9);
+  p.a = 7;
+  Pair q = p;
+  q.a = 11;
+  print_i32(p.a); print_nl();
+  print_i32(q.a); print_nl();
+  print_i64(q.b); print_nl();
+  return 0;
+}

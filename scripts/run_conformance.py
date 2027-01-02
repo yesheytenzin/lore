@@ -5,8 +5,9 @@ Directives (before the first code line, as // comments):
   // expect-error: E####   check must fail with exit 1 and this code in JSON
   // expect: <stdout line>   check must succeed (exit 0)
   // expect-exit: N          check exit must be N (only 0 meaningful now)
-  // expect-trap: R####      requires runtime; skipped until `lang run` exists
-  // expect-lint: W####      requires lint; skipped until `lang lint` exists
+  // expect-trap: R####      execute with `lang run` (native direct by default,
+  //                          explicit --vm / LANG_ENGINE=vm for legacy VM)
+  // expect-lint: W####      requires lint
 
 Internal-error `E0000` has no source fixture: it marks compiler bugs / corrupted
 IR and is covered by unit tests (tests/unit/test_ir.c) instead.
@@ -98,7 +99,9 @@ def main(argv: list[str]) -> int:
       d = parse_directives(fh.read())
     if d["trap"] is not None:
       rc, _codes, _out, err = run_capture(args.bin, ["run", path])
-      ok = (rc == 101 and f"trap: {d['trap']}" in err)
+      trap_seen = (f"trap: {d['trap']}" in err or
+                   re.search(rf"\[{re.escape(d['trap'])}\]", err) is not None)
+      ok = (rc == 101 and trap_seen)
       want = f"exit 101 + trap {d['trap']}"
     elif d["lint"] is not None:
       rc, codes, _out, err = run_capture(args.bin, ["lint", path, "--json"])

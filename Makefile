@@ -11,8 +11,8 @@
 #   make bootstrap-check build/verify Lore-written bootstrap frontend self-parse fixpoint
 #   make proof-audit     deterministic Lean proof lint, manifest/kernel axiom audit, graph, coverage
 #   make lean-proofs     check Lean proof audit, ABI proofs and typed-IR JSON decoding
-#   make lean-diff       fast verified Lean x64 backend CLI/script + curated differential tests
-#   make lean-diff-full  nightly full-corpus VM differential + supported-corpus direct differential
+#   make lean-diff       fast verified Lean x64 backend CLI/script + curated direct differential tests
+#   make lean-diff-full  nightly full-corpus direct-vs-Lean differential + supported-corpus direct differential
 #   make conformance     run tests/conformance/*.lore via `lang check/run/lint`
 #   make python-tests    Python self-tests (spec tree-sitter, stdlib, LSP,
 #                        benchmarks, release)
@@ -36,9 +36,13 @@ CC ?= cc
 PYTHON ?= python3
 # Lean is resolved only inside proof targets so normal builds never invoke it.
 LEAN_EXPORT = export PATH="$$(dirname "$$($(PYTHON) scripts/proof_audit.py --print-lean 2>/dev/null)"):$$PATH";
+WITH_VM ?= 0
 CFLAGS ?= -std=c11
 CPPFLAGS += -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
 	-DLANG_VERSION='"$(shell cat VERSION)"'
+ifeq ($(WITH_VM),1)
+CPPFLAGS += -DLANG_ENABLE_VM=1
+endif
 THREAD_FLAGS := -pthread
 PKG_CRYPTO_LIBS := -lcrypto -lz
 PROJECT_CFLAGS := -Wall -Wextra -Wpedantic -Wshadow -Wconversion \
@@ -54,7 +58,11 @@ FRONTEND_SRCS := $(wildcard src/frontend/*.c)
 STORE_SRCS := $(wildcard src/store/*.c)
 BACKEND_SRCS := $(wildcard src/backend/*.c)
 DRIVER_SRCS := $(wildcard src/driver/*.c)
+ifeq ($(WITH_VM),1)
 VM_SRCS := $(wildcard src/vm/*.c)
+else
+VM_SRCS :=
+endif
 IR_SRCS := $(wildcard src/ir/*.c) $(wildcard src/codegen/*.c) \
 	$(wildcard src/build/*.c)
 BACKEND_SUPPORT_SRCS := $(wildcard src/backend/*.c)
@@ -82,8 +90,11 @@ WS_PKG_BIN := $(OBJDIR)/pkg_workspace_tests
 CHECK_BIN := $(OBJDIR)/check_tests
 DOCAUDIT_BIN := $(OBJDIR)/docaudit_tests
 
-ALL_BINS := $(UNIT_BIN) $(FRONTEND_BIN) $(STORE_BIN) $(DRIVER_BIN) $(VM_BIN) \
+ALL_BINS := $(UNIT_BIN) $(FRONTEND_BIN) $(STORE_BIN) $(DRIVER_BIN) \
 	$(IR_BIN) $(VERIFY_BIN) $(TOOLS_BIN) $(PKG_BIN) $(DOCAUDIT_BIN)
+ifeq ($(WITH_VM),1)
+ALL_BINS += $(VM_BIN)
+endif
 ifeq ($(strip $(CHECK_SRCS)),)
 else
 ALL_BINS += $(CHECK_BIN)
@@ -99,13 +110,21 @@ DEPS := $(DEPS:.o=.d)
 COMPILE = $(CC) $(CPPFLAGS) $(CFLAGS) $(PROJECT_CFLAGS) $(THREAD_FLAGS) -MMD -MP -c
 LINK = $(CC) $(CFLAGS) $(THREAD_FLAGS) $(LDFLAGS)
 
-.PHONY: all unit spec-check strict-check agent-check agent-eval golden-check proof-audit lean-proofs lean-diff lean-diff-full conformance \
+.PHONY: all unit vm-tests spec-check strict-check agent-check agent-eval golden-check proof-audit lean-proofs lean-diff lean-diff-full conformance \
 	python-tests release-test release-attestation-check build-tests cli-tests pkg-tests elf-test riscv64-test gate bench-smoke \
 	runtime-bench compile-bench compile-scale lexer-bench bootstrap-check perf-gate parser-fuzz parser-fuzz-deep regression-gate stdlib-cache clean help
 
 all: $(BIN) $(ALL_BINS) ## build lang and all unit-test binaries
 
-$(OBJDIR)/obj/%.o: %.c VERSION
+# Configuration stamp so switching WITH_VM=0/1 rebuilds all objects with the
+# matching feature macros instead of reusing stale objects.
+VM_CONFIG_STAMP := $(OBJDIR)/.config-with-vm-$(WITH_VM)
+$(VM_CONFIG_STAMP):
+	@mkdir -p "$(OBJDIR)"
+	@rm -f "$(OBJDIR)"/.config-with-vm-*
+	@touch "$@"
+
+$(OBJDIR)/obj/%.o: %.c VERSION $(VM_CONFIG_STAMP)
 	@mkdir -p "$(dir $@)"
 	$(COMPILE) "$<" -o "$@"
 
@@ -113,11 +132,11 @@ $(BIN): $(call objs,$(ALL_SRCS))
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^ $(PKG_CRYPTO_LIBS)
 
-$(UNIT_BIN): $(call objs,tests/unit/test_query.c $(QUERY_SRCS) $(STORE_SRCS))
+$(UNIT_BIN): $(call objs,tests/unit/test_query.c $(QUERY_SRCS) $(STORE_SRCS) $(FRONTEND_SRCS))
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^
 
-$(FRONTEND_BIN): $(call objs,tests/unit/test_frontend.c $(FRONTEND_SRCS))
+$(FRONTEND_BIN): $(call objs,tests/unit/test_frontend.c $(FRONTEND_SRCS) $(QUERY_SRCS) $(STORE_SRCS))
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^
 
@@ -129,21 +148,21 @@ $(DRIVER_BIN): $(call objs,tests/unit/test_driver.c $(DRIVER_SRCS) $(CHECK_SRCS)
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^ $(PKG_CRYPTO_LIBS)
 
-$(VM_BIN): $(call objs,tests/unit/test_vm.c $(VM_SRCS) $(FRONTEND_SRCS))
+$(VM_BIN): $(call objs,tests/unit/test_vm.c $(VM_SRCS) $(FRONTEND_SRCS) $(QUERY_SRCS) $(STORE_SRCS))
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^
 
-$(IR_BIN): $(call objs,tests/unit/test_ir.c $(IR_SRCS) $(BACKEND_SUPPORT_SRCS) $(FRONTEND_SRCS))
+$(IR_BIN): $(call objs,tests/unit/test_ir.c $(IR_SRCS) $(BACKEND_SUPPORT_SRCS) $(FRONTEND_SRCS) $(QUERY_SRCS) $(STORE_SRCS))
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^
 
-$(VERIFY_BIN): $(call objs,tests/unit/test_verify.c $(VERIFY_SRCS) src/tools/waiver.c $(FRONTEND_SRCS))
+$(VERIFY_BIN): $(call objs,tests/unit/test_verify.c $(VERIFY_SRCS) src/tools/waiver.c $(FRONTEND_SRCS) $(QUERY_SRCS) $(STORE_SRCS))
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^
 
-$(TOOLS_BIN): $(call objs,tests/unit/test_tools.c $(TOOL_SRCS) src/vm/vm.c $(FRONTEND_SRCS))
+$(TOOLS_BIN): $(call objs,tests/unit/test_tools.c $(LIB_SRCS))
 	@mkdir -p "$(dir $@)"
-	$(LINK) -o "$@" $^
+	$(LINK) -o "$@" $^ $(PKG_CRYPTO_LIBS)
 
 $(PKG_BIN): $(call objs,tests/unit/test_pkg.c $(PKG_SRCS) src/store/sha256.c)
 	@mkdir -p "$(dir $@)"
@@ -153,20 +172,22 @@ $(WS_PKG_BIN): $(call objs,tests/pkg/unit/test_pkg_workspace.c $(PKG_SRCS) src/s
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^ $(PKG_CRYPTO_LIBS)
 
-$(CHECK_BIN): $(call objs,tests/unit/test_check.c $(CHECK_SRCS) $(FRONTEND_SRCS))
+$(CHECK_BIN): $(call objs,tests/unit/test_check.c $(CHECK_SRCS) $(FRONTEND_SRCS) $(QUERY_SRCS) $(STORE_SRCS))
 	@mkdir -p "$(dir $@)"
 	$(LINK) -o "$@" $^
 
-$(DOCAUDIT_BIN): $(call objs,tests/unit/test_docaudit.c src/tools/doc.c src/tools/audit.c src/tools/waiver.c src/vm/vm.c $(FRONTEND_SRCS))
+$(DOCAUDIT_BIN): $(call objs,tests/unit/test_docaudit.c $(LIB_SRCS))
 	@mkdir -p "$(dir $@)"
-	$(LINK) -o "$@" $^
+	$(LINK) -o "$@" $^ $(PKG_CRYPTO_LIBS)
 
 unit: $(ALL_BINS) ## run all C unit tests
 	"$(UNIT_BIN)"
 	"$(FRONTEND_BIN)" tests/frontend
 	"$(STORE_BIN)"
 	"$(DRIVER_BIN)"
+ifeq ($(WITH_VM),1)
 	"$(VM_BIN)"
+endif
 	"$(IR_BIN)"
 	"$(VERIFY_BIN)" tests/verify
 	"$(TOOLS_BIN)" tests/tools
@@ -176,6 +197,10 @@ ifeq ($(strip $(CHECK_SRCS)),)
 else
 	"$(CHECK_BIN)" tests/ownership
 endif
+
+vm-tests: ## opt-in legacy VM unit tests (build with WITH_VM=1 all)
+	$(MAKE) WITH_VM=1 all
+	"$(OBJDIR)/vm_tests"
 
 stdlib-cache: $(BIN) ## build deterministic precompiled stdlib interface cache
 	"$(BIN)" stdlib-cache build --out "$(OBJDIR)/cache/stdlib-headers.lph"
@@ -215,6 +240,7 @@ lean-proofs: $(BIN) proof-audit ## check Lean proof audit, proofs, semantics/saf
 	$(LEAN_EXPORT) bash tests/lean/test_contract_semantics.sh
 	$(LEAN_EXPORT) bash tests/lean/test_memory_semantics.sh
 	$(LEAN_EXPORT) bash tests/lean/test_ownership_cleanup.sh
+	$(LEAN_EXPORT) bash tests/lean/test_compiler_chain.sh
 	$(LEAN_EXPORT) bash tests/lean/test_aggregate_semantics.sh
 	$(LEAN_EXPORT) bash tests/lean/test_concurrency_semantics.sh
 	$(LEAN_EXPORT) bash tests/lean/test_runtime_abi.sh
@@ -222,6 +248,7 @@ lean-proofs: $(BIN) proof-audit ## check Lean proof audit, proofs, semantics/saf
 	$(LEAN_EXPORT) bash tests/lean/test_optimizer_semantics.sh
 	$(LEAN_EXPORT) bash tests/lean/test_ssa_and_validation.sh
 	$(LEAN_EXPORT) bash tests/lean/test_elf_link_proofs.sh
+	$(LEAN_EXPORT) bash tests/lean/test_elf_refinement.sh
 	$(LEAN_EXPORT) bash tests/lean/test_a64_decode.sh
 	$(LEAN_EXPORT) bash tests/lean/test_riscv_decode.sh
 	$(LEAN_EXPORT) bash tests/lean/test_x64_decode.sh
@@ -255,14 +282,13 @@ lean-diff: $(BIN) ## fast Lean x86-64 backend CLI/script and curated differentia
 	"$(PYTHON)" tests/lean/test_lean_backend_cli.py
 	"$(PYTHON)" tests/lean/test_lean_differential.py
 	"$(PYTHON)" tests/differential/run_diff.py --pair direct-lean-x64 --corpus lean-x64
-	"$(PYTHON)" tests/differential/run_diff.py --pair vm-lean-x64 --corpus lean-x64
 
 lean-diff-full: $(BIN) ## nightly full-corpus Lean x86-64 differential receipts
-	"$(PYTHON)" tests/differential/run_diff.py --pair vm-lean-x64 --corpus full \
-		--allow-unsupported --min-passed 39 --json > "$(OBJDIR)/lean-x64-full-vm-diff.json"
+	"$(PYTHON)" tests/differential/run_diff.py --pair direct-lean-x64 --corpus full \
+		--allow-unsupported --min-passed 69 --json > "$(OBJDIR)/lean-x64-full-direct-diff.json"
 	"$(PYTHON)" tests/differential/run_diff.py --pair direct-lean-x64 --corpus lean-x64 \
 		--json > "$(OBJDIR)/lean-x64-direct-diff.json"
-	"$(PYTHON)" -c 'import json; full = json.load(open("$(OBJDIR)/lean-x64-full-vm-diff.json")); direct = json.load(open("$(OBJDIR)/lean-x64-direct-diff.json")); assert full["schema_version"] == 1 and full["pair"] == "vm-lean-x64", full; assert full["failed"] == 0 and full["passed"] >= 39, full; assert direct["schema_version"] == 1 and direct["pair"] == "direct-lean-x64", direct; assert direct["failed"] == 0 and direct["skipped"] == 0, direct; assert direct["unsupported"] == 0 and direct["passed"] >= 31, direct'
+	"$(PYTHON)" -c 'import json; full = json.load(open("$(OBJDIR)/lean-x64-full-direct-diff.json")); direct = json.load(open("$(OBJDIR)/lean-x64-direct-diff.json")); assert full["schema_version"] == 1 and full["pair"] == "direct-lean-x64", full; assert full["failed"] == 0 and full["passed"] >= 69, full; assert direct["schema_version"] == 1 and direct["pair"] == "direct-lean-x64", direct; assert direct["failed"] == 0 and direct["skipped"] == 0, direct; assert direct["unsupported"] == 0 and direct["passed"] >= 41, direct'
 
 conformance: $(BIN) ## run conformance fixtures via lang check/run/lint
 	"$(PYTHON)" scripts/run_conformance.py --bin "$(BIN)" tests/conformance
@@ -277,7 +303,7 @@ python-tests: $(BIN) ## run Python self-tests (spec, stdlib, LSP, benchmarks, re
 		tests/build/test_build_cache.py \
 		tests/build/test_stdlib_cache.py \
 		benchmarks/scale/gen.py benchmarks/scale/scale_gate.py \
-		benchmarks/scale/test_scale_gate.py benchmarks/harness/bbench.py \
+		benchmarks/scale/test_scale_gate.py benchmarks/harness/bbench.py benchmarks/harness/hostmeta.py \
 		benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
 		benchmarks/compile/compile_bench.py benchmarks/compile/scale_corpus.py \
 		benchmarks/compile/test_compile_bench.py \
@@ -290,10 +316,12 @@ python-tests: $(BIN) ## run Python self-tests (spec, stdlib, LSP, benchmarks, re
 		tests/compat/test_compat.py \
 		tests/backend/test_ffi_c.py tests/backend/test_tuples.py \
 		tests/backend/test_fn_values.py \
+		tests/backend/test_closures_methods.py \
 		tests/backend/test_option_combinators.py \
 		tests/backend/test_derive.py \
 		tests/backend/test_layout_compact.py \
 		tests/runtime/test_librt_arm64.py \
+		tests/runtime/test_librt_riscv64.py \
 		tests/runtime/test_runtime_opt.py \
 		tests/runtime/bench_runtime_helpers.py \
 		tests/backend/test_runtime_strings.py \
@@ -319,6 +347,7 @@ python-tests: $(BIN) ## run Python self-tests (spec, stdlib, LSP, benchmarks, re
 	"$(PYTHON)" tests/backend/test_ffi_c.py
 	"$(PYTHON)" tests/backend/test_tuples.py
 	"$(PYTHON)" tests/backend/test_fn_values.py
+	"$(PYTHON)" tests/backend/test_closures_methods.py
 	"$(PYTHON)" tests/backend/test_option_combinators.py
 	"$(PYTHON)" tests/backend/test_derive.py
 	"$(PYTHON)" tests/backend/test_layout_compact.py
@@ -366,9 +395,10 @@ pkg-tests: $(BIN) $(PKG_BIN) $(WS_PKG_BIN) ## package manager unit, workspace, r
 elf-test: ## freestanding ELF backend test (hello <= 4 KiB)
 	"$(PYTHON)" tests/backend/test_elf.py
 
-riscv64-test: $(BIN) ## direct RV64I backend + built-in RISC-V linker tests
+riscv64-test: $(BIN) ## direct RV64 backend + RISC-V linker/runtime tests
 	"$(PYTHON)" tests/backend/test_riscv64_direct.py
 	"$(PYTHON)" tests/build/test_riscv64_link.py
+	"$(PYTHON)" tests/runtime/test_librt_riscv64.py
 
 bench-smoke: $(BIN) ## generated-corpus determinism + timed receipt smoke
 	rm -rf "$(OBJDIR)/scale-smoke"

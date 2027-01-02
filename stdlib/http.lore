@@ -36,6 +36,8 @@ import std::encoding;
 import std::format;
 import std::time;
 import std::compress;
+import std::sync;
+import std::tasks;
 
 /// Result status: success.
 pub const OK: i32 = 0;
@@ -56,6 +58,12 @@ pub const ERR_NOT_FOUND: i32 = -2;
 /// Result status: redirect policy violation (unsafe target, path prefix
 /// mismatch, malformed Location, or hop limit exceeded).
 pub const ERR_REDIRECT: i32 = -40;
+/// Result status: malformed or unsatisfiable byte range.
+pub const ERR_RANGE: i32 = -34;
+/// Result status: operation cancelled.
+pub const ERR_CANCELLED: i32 = -125;
+/// Result status: bounded concurrent-server slot already in use.
+pub const ERR_BUSY: i32 = -16;
 
 /// Maximum response header block bytes (request headers share this cap).
 pub const MAX_HEADER_BYTES: i32 = 1048576;
@@ -87,6 +95,14 @@ pub const MAX_DECODED_BYTES: i32 = 1048576;
 pub const MAX_MULTIPART_PARTS: i32 = 64;
 /// Maximum part header bytes accepted across one multipart form.
 pub const MAX_MULTIPART_HEADER_BYTES: i32 = 1048576;
+/// Maximum requests in one fixed-size `client_pipeline` batch.
+pub const MAX_PIPELINE: i32 = 8;
+/// Maximum worker tasks in one `serve_concurrent` call.
+pub const MAX_WORKERS: i32 = 8;
+/// Maximum explicit Basic credential byte length (username + password).
+pub const MAX_CREDENTIAL_BYTES: i32 = 2048;
+/// Default Server header value used by `build_response_auto`.
+pub const DEFAULT_SERVER_NAME: str = "lore-http/1.0";
 
 // Fetch framing modes (internal).
 const MODE_NONE: i32 = 0;
@@ -95,6 +111,7 @@ const MODE_CHUNKED: i32 = 2;
 const MODE_CLOSE: i32 = 3;
 const READ_CHUNK: i32 = 4096;
 const BODY_CHUNK: i32 = 65536;
+const MAX_HTTP_DATE_SECS: i64 = 253402300799i64;
 
 /// Parsed numeric-IPv4 HTTP URL. `status` is `OK` on success; failure fills an
 /// error status and leaves fields empty/zero. `host` is canonical dotted
@@ -146,6 +163,40 @@ pub struct Header {
   status: i32,
   name: str,
   value: str,
+}
+
+/// Inclusive byte range parsed from a `Range`/`Content-Range` header.
+/// `status` is `OK` on success or a negative error code; `start`/`end` are
+/// zero-based inclusive offsets and `end >= start` on success.
+pub struct ByteRange {
+  status: i32,
+  start: i64,
+  end: i64,
+}
+
+/// Parsed `Content-Range: bytes start-end/total` response header.
+pub struct ContentRange {
+  status: i32,
+  start: i64,
+  end: i64,
+  total: i64,
+}
+
+/// Decoded `Authorization: Basic ...` credentials. `status` is `OK` on
+/// success, `ERR_NOT_FOUND` when absent, `ERR_UNSUPPORTED` for non-Basic
+/// schemes, or `ERR_INVALID` for malformed input.
+pub struct BasicAuth {
+  status: i32,
+  username: str,
+  password: str,
+}
+
+/// Bounded pipelined response batch from `client_pipeline`: `status` is the
+/// overall outcome and `responses[i]` is the `i`-th response in request order
+/// (unused entries carry an error status).
+pub struct PipelineBatch {
+  status: i32,
+  responses: Response[8],
 }
 
 /// Parsed HTTP server request. `status` is `OK` on success or a negative
@@ -206,6 +257,8 @@ pub struct ClientOptions {
   max_decoded_bytes: i32,
   cookies: bool,
   proxy: str,
+  keep_alive: bool,
+  max_pipeline: i32,
 }
 
 /// Mutable client state: explicit options plus the owned cookie jar used only
@@ -213,6 +266,14 @@ pub struct ClientOptions {
 pub struct Client {
   options: ClientOptions,
   jar: CookieJar,
+  conn_fd: i32,
+  conn_buf: str,
+  conn_pos: usize,
+  conn_start_ns: i64,
+  conn_timeout_ms: i32,
+  conn_origin: str,
+  conn_addr: u32,
+  conn_port: i32,
 }
 
 /// Bounded cookie jar with domain/path/expiry/host-only rules. Secure cookies
@@ -229,8 +290,8 @@ struct SignedDec {
   value: i64,
 }
 
-// Internal HTTP-date parse.
-struct HttpDate {
+// Parsed IMF-fixdate HTTP-date.
+pub struct HttpDate {
   ok: bool,
   epoch: i64,
 }
@@ -710,7 +771,113 @@ pub fn request_set_body(req: view mut Request, body: str) -> i32 {
   return OK;
 }
 
-fn build_with_target(req: Request, u: Url, target: str) -> BuildResult {
+/// Add an explicit `Range: bytes=start-end` header to `req` (inclusive
+/// zero-based bounds, `0 <= start <= end < MAX_BODY_BYTES`). Fails with
+/// `ERR_INVALID` when a `Range` header is already present or bounds are bad.
+pub fn request_add_range(req: view mut Request, start: i64, end: i64) -> i32 {
+  if start < 0i64 || end < start || end >= (MAX_BODY_BYTES as i64) {
+    return ERR_INVALID;
+  }
+  if headers_have_name((*req).headers, "range") {
+    return ERR_INVALID;
+  }
+  str value = "bytes=";
+  value = str_concat(value, format::i64_to_str(start));
+  value = str_concat(value, "-");
+  value = str_concat(value, format::i64_to_str(end));
+  return request_add_header(req, "Range", value);
+}
+
+/// Add an explicit `If-Modified-Since` header using an IMF-fixdate rendered
+/// from `epoch_secs`. Fails with `ERR_INVALID` for out-of-range timestamps
+/// or when the header is already present.
+pub fn request_add_if_modified_since(req: view mut Request,
+                                     epoch_secs: i64) -> i32 {
+  if epoch_secs < 0i64 || epoch_secs > MAX_HTTP_DATE_SECS {
+    return ERR_INVALID;
+  }
+  if headers_have_name((*req).headers, "if-modified-since") {
+    return ERR_INVALID;
+  }
+  return request_add_header(req, "If-Modified-Since",
+                            format_http_date(epoch_secs));
+}
+
+/// Add an explicit `Authorization: Basic ...` header from caller-supplied
+/// credentials. Fails with `ERR_INVALID` if Authorization is already present
+/// or the credentials are invalid; never reads hidden credential sources.
+pub fn request_add_basic_auth(req: view mut Request, username: str,
+                              password: str) -> i32 {
+  if headers_have_name((*req).headers, "authorization") {
+    return ERR_INVALID;
+  }
+  BuildResult bv = basic_auth_header(username, password);
+  if bv.status != OK {
+    return bv.status;
+  }
+  return request_add_header(req, "Authorization", bv.bytes);
+}
+
+/// Parse the `Range` header of a valid server request against `total_size`.
+/// Returns `ERR_NOT_FOUND` when the request has no Range header.
+pub fn server_request_range(req: ServerRequest, total_size: i64) -> ByteRange {
+  if req.status != OK {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  Header h = header_get(req.headers, "range");
+  if h.status == ERR_NOT_FOUND {
+    return ByteRange(ERR_NOT_FOUND, 0i64, 0i64);
+  }
+  if h.status != OK {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  return parse_range(h.value, total_size);
+}
+
+/// Parse the `If-Modified-Since` header of a valid server request. Returns
+/// `HttpDate.ok == false` when the request is invalid, header absent, or date
+/// malformed.
+pub fn server_request_if_modified_since(req: ServerRequest) -> HttpDate {
+  if req.status != OK {
+    return HttpDate(false, 0i64);
+  }
+  Header h = header_get(req.headers, "if-modified-since");
+  if h.status != OK {
+    return HttpDate(false, 0i64);
+  }
+  return parse_http_date(h.value);
+}
+
+/// True when a valid server request carries an `If-Modified-Since` date that
+/// is greater than or equal to `last_modified_secs` (caller may answer 304).
+pub fn server_request_not_modified(req: ServerRequest,
+                                   last_modified_secs: i64) -> bool {
+  if last_modified_secs < 0i64 || last_modified_secs > MAX_HTTP_DATE_SECS {
+    return false;
+  }
+  HttpDate d = server_request_if_modified_since(req);
+  return d.ok && d.epoch >= last_modified_secs;
+}
+
+/// Parse the `Authorization` header of a valid server request as Basic
+/// credentials. Missing header is `ERR_NOT_FOUND`; malformed is
+/// `ERR_INVALID`; non-Basic schemes are `ERR_UNSUPPORTED`.
+pub fn request_authorization(req: ServerRequest) -> BasicAuth {
+  if req.status != OK {
+    return BasicAuth(ERR_INVALID, "", "");
+  }
+  Header h = header_get(req.headers, "authorization");
+  if h.status == ERR_NOT_FOUND {
+    return BasicAuth(ERR_NOT_FOUND, "", "");
+  }
+  if h.status != OK {
+    return BasicAuth(ERR_INVALID, "", "");
+  }
+  return parse_basic_auth(h.value);
+}
+
+fn build_with_target_conn(req: Request, u: Url, target: str,
+                          keep_alive: bool) -> BuildResult {
   if req.timeout_ms < 0 || req.timeout_ms > net::TIMEOUT_MAX {
     return BuildResult(ERR_INVALID, "");
   }
@@ -734,7 +901,11 @@ fn build_with_target(req: Request, u: Url, target: str) -> BuildResult {
   prefix = str_concat(prefix, target);
   prefix = str_concat(prefix, " HTTP/1.1\r\nHost: ");
   prefix = str_concat(prefix, u.host_header);
-  prefix = str_concat(prefix, "\r\nConnection: close\r\n");
+  if keep_alive {
+    prefix = str_concat(prefix, "\r\nConnection: keep-alive\r\n");
+  } else {
+    prefix = str_concat(prefix, "\r\nConnection: close\r\n");
+  }
   prefix = str_concat(prefix, req.headers);
   if req.method == "POST" {
     prefix = str_concat(prefix, "Content-Length: ");
@@ -749,6 +920,10 @@ fn build_with_target(req: Request, u: Url, target: str) -> BuildResult {
     return BuildResult(OK, str_concat(prefix, req.body));
   }
   return BuildResult(OK, prefix);
+}
+
+fn build_with_target(req: Request, u: Url, target: str) -> BuildResult {
+  return build_with_target_conn(req, u, target, false);
 }
 
 fn build_with_url(req: Request, u: Url) -> BuildResult {
@@ -767,7 +942,7 @@ pub fn build_request(req: Request) -> BuildResult {
   return build_with_url(req, u);
 }
 
-fn conn_fill(c: view mut Conn, max_read: i32) -> i32 {
+fn conn_fill(c: view mut Conn, max_read: i32) -> i32 needs { net::Net } {
   if (*c).pos < str_len((*c).buf) {
     return 1;
   }
@@ -795,7 +970,7 @@ fn conn_fill(c: view mut Conn, max_read: i32) -> i32 {
   return 1;
 }
 
-fn conn_read_byte(c: view mut Conn) -> ByteResult {
+fn conn_read_byte(c: view mut Conn) -> ByteResult needs { net::Net } {
   i32 fr = conn_fill(c, READ_CHUNK);
   if fr < 0 {
     return ByteResult(fr, 0u8);
@@ -808,7 +983,7 @@ fn conn_read_byte(c: view mut Conn) -> ByteResult {
   return ByteResult(0, ch);
 }
 
-fn conn_read_line(c: view mut Conn, max_len: i32) -> LineResult {
+fn conn_read_line(c: view mut Conn, max_len: i32) -> LineResult needs { net::Net } {
   str line = "";
   i32 count = 0;
   while true {
@@ -1002,7 +1177,7 @@ fn parse_chunk_size(line: str) -> ChunkParse {
   return ChunkParse(0, size);
 }
 
-fn conn_read_head(c: view mut Conn, method: str) -> Head {
+fn conn_read_head(c: view mut Conn, method: str) -> Head needs { net::Net } {
   LineResult first = conn_read_line(c, MAX_HEADER_LINE);
   if first.status == 1 {
     return Head(ERR_PROTOCOL, 0, 0, "", MODE_NONE, 0i64);
@@ -1092,7 +1267,7 @@ fn conn_read_head(c: view mut Conn, method: str) -> Head {
   return Head(OK, sl.code, sl.minor, headers, mode, cl);
 }
 
-fn conn_read_exact(c: view mut Conn, count: i64) -> PayloadResult {
+fn conn_read_exact(c: view mut Conn, count: i64) -> PayloadResult needs { net::Net } {
   if count < 0i64 || count > (MAX_BODY_BYTES as i64) {
     return PayloadResult(ERR_TOO_LARGE, "");
   }
@@ -1143,7 +1318,7 @@ fn conn_read_exact(c: view mut Conn, count: i64) -> PayloadResult {
   return PayloadResult(OK, out);
 }
 
-fn conn_read_until_eof(c: view mut Conn) -> PayloadResult {
+fn conn_read_until_eof(c: view mut Conn) -> PayloadResult needs { net::Net } {
   str out = "";
   i64 total = 0i64;
   while true {
@@ -1188,7 +1363,7 @@ fn conn_read_until_eof(c: view mut Conn) -> PayloadResult {
   return PayloadResult(OK, out);
 }
 
-fn conn_read_chunked(c: view mut Conn) -> PayloadResult {
+fn conn_read_chunked(c: view mut Conn) -> PayloadResult needs { net::Net } {
   str body = "";
   i64 total = 0i64;
   i32 chunks = 0;
@@ -1273,7 +1448,7 @@ fn conn_read_chunked(c: view mut Conn) -> PayloadResult {
   return PayloadResult(ERR_PROTOCOL, "");
 }
 
-fn read_response_conn(c: view mut Conn, method: str) -> Response {
+fn read_response_conn(c: view mut Conn, method: str) -> Response needs { net::Net } {
   Head h = conn_read_head(c, method);
   if h.status != 0 {
     return Response(h.status, 0, 0, "", "");
@@ -1299,7 +1474,7 @@ fn read_response_conn(c: view mut Conn, method: str) -> Response {
 /// suppresses body reading), applying the same status/header/framing rules as
 /// `fetch`. Intended for deterministic offline parsing of bounded fixtures;
 /// `fetch` streams over the socket instead.
-pub fn parse_response(raw: str, method: str) -> Response {
+pub fn parse_response(raw: str, method: str) -> Response needs { net::Net } {
   if str_len(raw) > ((MAX_HEADER_BYTES + MAX_BODY_BYTES) as usize) {
     return Response(ERR_TOO_LARGE, 0, 0, "", "");
   }
@@ -1308,7 +1483,7 @@ pub fn parse_response(raw: str, method: str) -> Response {
 }
 
 fn fetch_socket_addr(s: net::Socket, addr: u32, port: i32, wire: str,
-                     method: str, timeout_ms: i32) -> Response {
+                     method: str, timeout_ms: i32) -> Response needs { net::Net } {
   i64 start_ns = time::clock_ns();
   i32 crc = net::connect(s, addr, port, timeout_ms);
   if crc != 0 {
@@ -1330,7 +1505,7 @@ fn fetch_socket_addr(s: net::Socket, addr: u32, port: i32, wire: str,
 }
 
 fn fetch_socket(s: net::Socket, u: Url, wire: str, method: str,
-                timeout_ms: i32) -> Response {
+                timeout_ms: i32) -> Response needs { net::Net } {
   return fetch_socket_addr(s, u.addr, u.port, wire, method, timeout_ms);
 }
 
@@ -1340,7 +1515,7 @@ fn fetch_socket(s: net::Socket, u: Url, wire: str, method: str,
 /// Redirects are never followed automatically. Returns a `Response` whose
 /// `status` is `OK` on success or a negative error code (including socket
 /// errno values and the module's deterministic codes).
-pub fn fetch(req: Request) -> Response {
+pub fn fetch(req: Request) -> Response needs { net::Net } {
   Url u = parse_url(req.url);
   if u.status != OK {
     return Response(u.status, 0, 0, "", "");
@@ -1359,17 +1534,17 @@ pub fn fetch(req: Request) -> Response {
 }
 
 /// Convenience `GET` request returning the parsed response.
-pub fn get(url: str, timeout_ms: i32) -> Response {
+pub fn get(url: str, timeout_ms: i32) -> Response needs { net::Net } {
   return fetch(request_get(url, timeout_ms));
 }
 
 /// Convenience `HEAD` request returning the parsed response (body is empty).
-pub fn head(url: str, timeout_ms: i32) -> Response {
+pub fn head(url: str, timeout_ms: i32) -> Response needs { net::Net } {
   return fetch(request_head(url, timeout_ms));
 }
 
 /// Convenience `POST` request returning the parsed response.
-pub fn post(url: str, body: str, timeout_ms: i32) -> Response {
+pub fn post(url: str, body: str, timeout_ms: i32) -> Response needs { net::Net } {
   return fetch(request_post(url, body, timeout_ms));
 }
 
@@ -1388,6 +1563,16 @@ pub fn response_code(r: Response) -> i32 {
 pub fn response_body(r: Response) -> str {
   if r.status != OK { return ""; }
   return r.body;
+}
+
+/// True for a successful 206 Partial Content response.
+pub fn response_is_partial(r: Response) -> bool {
+  return r.status == OK && r.code == 206;
+}
+
+/// True for a successful 304 Not Modified response.
+pub fn response_is_not_modified(r: Response) -> bool {
+  return r.status == OK && r.code == 304;
 }
 
 /// Number of normalized response header entries (0 on operation failure).
@@ -1785,7 +1970,7 @@ fn digits_number(s: str, start: usize, count: usize) -> i32 {
 }
 
 // Strict IMF-fixdate: "Day, DD Mon YYYY HH:MM:SS GMT" (single spaces).
-fn parse_http_date(value: str) -> HttpDate {
+pub fn parse_http_date(value: str) -> HttpDate {
   str s = trim_hws_range(value);
   if str_len(s) != 29usize {
     return HttpDate(false, 0i64);
@@ -1821,6 +2006,380 @@ fn parse_http_date(value: str) -> HttpDate {
   i64 epoch = time::epoch_seconds_from_datetime(
       year as i64, month, day, hour, minute, second);
   return HttpDate(true, epoch);
+}
+
+fn http_month_name(month: i32) -> str {
+  if month == 1 { return "Jan"; }
+  if month == 2 { return "Feb"; }
+  if month == 3 { return "Mar"; }
+  if month == 4 { return "Apr"; }
+  if month == 5 { return "May"; }
+  if month == 6 { return "Jun"; }
+  if month == 7 { return "Jul"; }
+  if month == 8 { return "Aug"; }
+  if month == 9 { return "Sep"; }
+  if month == 10 { return "Oct"; }
+  if month == 11 { return "Nov"; }
+  if month == 12 { return "Dec"; }
+  return "";
+}
+
+/// Format Unix epoch seconds as an IMF-fixdate HTTP-date (UTC).
+pub fn format_http_date(epoch_secs: i64) -> str {
+  time::Date d = time::date_from_epoch_seconds(epoch_secs);
+  time::DateTime dt = time::datetime_from_epoch_seconds(epoch_secs);
+  i32 wd = time::weekday_from_civil(d.year, d.month, d.day);
+  str out = time::weekday_name_short(wd);
+  out = str_concat(out, ", ");
+  out = str_concat(out, format::pad_zero_left(
+      format::i32_to_str(d.day), 2usize));
+  out = str_concat(out, " ");
+  out = str_concat(out, http_month_name(d.month));
+  out = str_concat(out, " ");
+  out = str_concat(out, format::pad_zero_left(
+      format::i64_to_str(d.year), 4usize));
+  out = str_concat(out, " ");
+  out = str_concat(out, time::format_time(dt.hour, dt.minute, dt.second));
+  return str_concat(out, " GMT");
+}
+
+// Parse a non-negative decimal i64 strictly (no sign, no overflow).
+fn parse_nonneg_i64(value: str) -> SignedDec {
+  usize n = str_len(value);
+  if n == 0usize { return SignedDec(false, 0i64); }
+  i64 v = 0i64;
+  usize i = 0usize;
+  while i < n {
+    u8 c = value[i];
+    if c < 48u8 || c > 57u8 { return SignedDec(false, 0i64); }
+    i64 d = (c as i64) - 48i64;
+    if v > (9223372036854775807i64 - d) / 10i64 {
+      return SignedDec(false, 0i64);
+    }
+    v = v * 10i64 + d;
+    i = i + 1usize;
+  }
+  return SignedDec(true, v);
+}
+
+// Parse one strict byte-range-set into a ByteRange; multi-range sets fail
+// closed as unsupported.
+pub fn parse_range(value: str, total_size: i64) -> ByteRange {
+  if total_size < 0i64 || total_size > (MAX_BODY_BYTES as i64) {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  str s = trim_hws_range(value);
+  usize n = str_len(s);
+  if n < 7usize {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  str unit = text::slice(s, 0usize, 6usize);
+  if !str_eq_ci(unit, "bytes=") {
+    return ByteRange(ERR_UNSUPPORTED, 0i64, 0i64);
+  }
+  usize i = 6usize;
+  while i < n {
+    if s[i] == 44u8 {
+      return ByteRange(ERR_UNSUPPORTED, 0i64, 0i64);
+    }
+    i = i + 1usize;
+  }
+  if total_size == 0i64 {
+    return ByteRange(ERR_RANGE, 0i64, 0i64);
+  }
+  str spec = trim_hws_range(text::slice(s, 6usize, n - 6usize));
+  usize sn = str_len(spec);
+  if sn == 0usize {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  if spec[0] == 45u8 {
+    SignedDec suffix = parse_nonneg_i64(text::slice(spec, 1usize, sn - 1usize));
+    if !suffix.ok || suffix.value <= 0i64 {
+      return ByteRange(ERR_INVALID, 0i64, 0i64);
+    }
+    i64 start = 0i64;
+    if suffix.value < total_size {
+      start = total_size - suffix.value;
+    }
+    return ByteRange(OK, start, total_size - 1i64);
+  }
+  usize dash = sn;
+  i = 0usize;
+  while i < sn {
+    if spec[i] == 45u8 {
+      if dash != sn {
+        return ByteRange(ERR_INVALID, 0i64, 0i64);
+      }
+      dash = i;
+    }
+    i = i + 1usize;
+  }
+  if dash == sn || dash == 0usize {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  SignedDec start_d = parse_nonneg_i64(text::slice(spec, 0usize, dash));
+  if !start_d.ok {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  if start_d.value >= total_size {
+    return ByteRange(ERR_RANGE, 0i64, 0i64);
+  }
+  i64 end = total_size - 1i64;
+  if dash + 1usize < sn {
+    SignedDec end_d =
+        parse_nonneg_i64(text::slice(spec, dash + 1usize, sn - dash - 1usize));
+    if !end_d.ok {
+      return ByteRange(ERR_INVALID, 0i64, 0i64);
+    }
+    if end_d.value < start_d.value {
+      return ByteRange(ERR_INVALID, 0i64, 0i64);
+    }
+    end = end_d.value;
+    if end >= total_size {
+      end = total_size - 1i64;
+    }
+  }
+  return ByteRange(OK, start_d.value, end);
+}
+
+/// Validate and format a single concrete `Content-Range: bytes start-end/total`
+/// header value (returned in `BuildResult.bytes`).
+pub fn format_content_range(start: i64, end: i64, total: i64) -> BuildResult {
+  if total <= 0i64 || start < 0i64 || end < start || end >= total ||
+     total > (MAX_BODY_BYTES as i64) {
+    return BuildResult(ERR_INVALID, "");
+  }
+  str out = "bytes ";
+  out = str_concat(out, format::i64_to_str(start));
+  out = str_concat(out, "-");
+  out = str_concat(out, format::i64_to_str(end));
+  out = str_concat(out, "/");
+  out = str_concat(out, format::i64_to_str(total));
+  return BuildResult(OK, out);
+}
+
+/// Parse a strict `Content-Range: bytes start-end/total` header value.
+/// Byte-range wildcards (`*`), other units, and malformed values fail closed.
+pub fn parse_content_range(value: str, total_size: i64) -> ByteRange {
+  if total_size < 0i64 || total_size > (MAX_BODY_BYTES as i64) {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  str s = trim_hws_range(value);
+  usize n = str_len(s);
+  if n < 8usize {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  if !str_eq_ci(text::slice(s, 0usize, 6usize), "bytes ") {
+    return ByteRange(ERR_UNSUPPORTED, 0i64, 0i64);
+  }
+  usize slash = n;
+  usize i = 6usize;
+  while i < n {
+    if s[i] == 47u8 {
+      if slash != n {
+        return ByteRange(ERR_INVALID, 0i64, 0i64);
+      }
+      slash = i;
+    }
+    i = i + 1usize;
+  }
+  if slash == n || slash == 6usize || slash + 1usize >= n {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  str total_part = text::slice(s, slash + 1usize, n - slash - 1usize);
+  if str_len(total_part) == 1usize && total_part[0] == 42u8 {
+    return ByteRange(ERR_UNSUPPORTED, 0i64, 0i64);
+  }
+  SignedDec total_d = parse_nonneg_i64(total_part);
+  if !total_d.ok {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  if total_size > 0i64 && total_d.value != total_size {
+    return ByteRange(ERR_RANGE, 0i64, 0i64);
+  }
+  str range_part = text::slice(s, 6usize, slash - 6usize);
+  usize rn = str_len(range_part);
+  if rn == 1usize && range_part[0] == 42u8 {
+    return ByteRange(ERR_UNSUPPORTED, 0i64, 0i64);
+  }
+  usize dash = rn;
+  i = 0usize;
+  while i < rn {
+    if range_part[i] == 45u8 {
+      if dash != rn {
+        return ByteRange(ERR_INVALID, 0i64, 0i64);
+      }
+      dash = i;
+    }
+    i = i + 1usize;
+  }
+  if dash == rn || dash == 0usize || dash + 1usize >= rn {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  SignedDec start_d = parse_nonneg_i64(text::slice(range_part, 0usize, dash));
+  SignedDec end_d = parse_nonneg_i64(
+      text::slice(range_part, dash + 1usize, rn - dash - 1usize));
+  if !start_d.ok || !end_d.ok {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  if end_d.value < start_d.value {
+    return ByteRange(ERR_INVALID, 0i64, 0i64);
+  }
+  if total_d.value <= 0i64 || end_d.value >= total_d.value {
+    return ByteRange(ERR_RANGE, 0i64, 0i64);
+  }
+  return ByteRange(OK, start_d.value, end_d.value);
+}
+
+/// Parse the `Content-Range` header of a 206 Partial Content `Response`.
+/// Requires `r.status == OK`, `r.code == 206`, a concrete byte range, and a
+/// body whose length matches the declared range; the total resource size in
+/// the header must not exceed `MAX_BODY_BYTES`.
+pub fn response_content_range(r: Response) -> ContentRange {
+  if r.status != OK || r.code != 206 {
+    return ContentRange(ERR_INVALID, 0i64, 0i64, 0i64);
+  }
+  Header h = response_header_get(r, "content-range");
+  if h.status == ERR_NOT_FOUND {
+    return ContentRange(ERR_NOT_FOUND, 0i64, 0i64, 0i64);
+  }
+  if h.status != OK {
+    return ContentRange(ERR_INVALID, 0i64, 0i64, 0i64);
+  }
+  usize n = str_len(h.value);
+  usize slash = n;
+  usize i = 0usize;
+  while i < n {
+    if h.value[i] == 47u8 {
+      slash = i;
+      break;
+    }
+    i = i + 1usize;
+  }
+  if slash == n || slash + 1usize >= n {
+    return ContentRange(ERR_INVALID, 0i64, 0i64, 0i64);
+  }
+  SignedDec total_d =
+      parse_nonneg_i64(text::slice(h.value, slash + 1usize, n - slash - 1usize));
+  if !total_d.ok || total_d.value <= 0i64 ||
+     total_d.value > (MAX_BODY_BYTES as i64) {
+    return ContentRange(ERR_INVALID, 0i64, 0i64, 0i64);
+  }
+  ByteRange br = parse_content_range(h.value, total_d.value);
+  if br.status != OK {
+    return ContentRange(br.status, 0i64, 0i64, 0i64);
+  }
+  i64 body_len = str_len(r.body) as i64;
+  if body_len != br.end - br.start + 1i64 {
+    return ContentRange(ERR_PROTOCOL, 0i64, 0i64, 0i64);
+  }
+  return ContentRange(OK, br.start, br.end, total_d.value);
+}
+
+/// Explicit RFC 7617 Basic authorization header value for `username` and
+/// `password` (`BuildResult.bytes`). Credentials are caller-supplied and
+/// never read from environment/files; empty usernames, colons in usernames,
+/// control bytes, or combined credentials above `MAX_CREDENTIAL_BYTES` fail
+/// with `ERR_INVALID`.
+pub fn basic_auth_header(username: str, password: str) -> BuildResult {
+  usize un = str_len(username);
+  usize pn = str_len(password);
+  if un == 0usize || un + pn > (MAX_CREDENTIAL_BYTES as usize) {
+    return BuildResult(ERR_INVALID, "");
+  }
+  usize i = 0usize;
+  while i < un {
+    u8 c = username[i];
+    if c == 58u8 || c < 32u8 || c == 127u8 {
+      return BuildResult(ERR_INVALID, "");
+    }
+    i = i + 1usize;
+  }
+  i = 0usize;
+  while i < pn {
+    u8 c = password[i];
+    if c < 32u8 || c == 127u8 {
+      return BuildResult(ERR_INVALID, "");
+    }
+    i = i + 1usize;
+  }
+  str raw = str_concat(username, ":");
+  raw = str_concat(raw, password);
+  str out = "Basic ";
+  out = str_concat(out, encoding::base64_encode(raw));
+  return BuildResult(OK, out);
+}
+
+/// Parse a strict `Authorization: Basic <base64>` header value into explicit
+/// credentials. Non-Basic schemes fail with `ERR_UNSUPPORTED`; malformed
+/// base64, missing separator, empty username, control bytes, or oversized
+/// credentials fail with `ERR_INVALID`.
+pub fn parse_basic_auth(value: str) -> BasicAuth {
+  str s = trim_hws_range(value);
+  usize n = str_len(s);
+  if n < 7usize {
+    return BasicAuth(ERR_INVALID, "", "");
+  }
+  usize sp = n;
+  usize i = 0usize;
+  while i < n {
+    if s[i] == 32u8 || s[i] == 9u8 {
+      sp = i;
+      break;
+    }
+    i = i + 1usize;
+  }
+  if sp == n || sp == 0usize {
+    return BasicAuth(ERR_INVALID, "", "");
+  }
+  str scheme = text::slice(s, 0usize, sp);
+  if !str_eq_ci(scheme, "basic") {
+    return BasicAuth(ERR_UNSUPPORTED, "", "");
+  }
+  while sp < n && (s[sp] == 32u8 || s[sp] == 9u8) {
+    sp = sp + 1usize;
+  }
+  if sp >= n {
+    return BasicAuth(ERR_INVALID, "", "");
+  }
+  str token = text::slice(s, sp, n - sp);
+  usize ti = 0usize;
+  while ti < str_len(token) {
+    u8 c = token[ti];
+    bool b64 = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+               (c >= 48u8 && c <= 57u8) || c == 43u8 || c == 47u8 ||
+               c == 61u8;
+    if !b64 {
+      return BasicAuth(ERR_INVALID, "", "");
+    }
+    ti = ti + 1usize;
+  }
+  if !encoding::base64_is_valid(token) {
+    return BasicAuth(ERR_INVALID, "", "");
+  }
+  str raw = encoding::base64_decode(token);
+  if str_len(raw) == 0usize ||
+     str_len(raw) > (MAX_CREDENTIAL_BYTES as usize) {
+    return BasicAuth(ERR_INVALID, "", "");
+  }
+  usize colon = str_len(raw);
+  i = 0usize;
+  while i < str_len(raw) {
+    u8 c = raw[i];
+    if c < 32u8 || c == 127u8 {
+      return BasicAuth(ERR_INVALID, "", "");
+    }
+    if c == 58u8 && colon == str_len(raw) {
+      colon = i;
+    }
+    i = i + 1usize;
+  }
+  if colon == str_len(raw) || colon == 0usize {
+    return BasicAuth(ERR_INVALID, "", "");
+  }
+  str user = text::slice(raw, 0usize, colon);
+  str pass = text::slice(raw, colon + 1usize, str_len(raw) - colon - 1usize);
+  return BasicAuth(OK, user, pass);
 }
 
 fn parse_set_cookie(u: Url, raw: str, now_secs: i64) -> CookieParse {
@@ -2235,10 +2794,11 @@ pub fn redirect_policy_new(max_redirects: i32, same_host: bool,
 }
 
 /// Default client options: no redirects, no content decoding, no cookies, no
-/// proxy, and `max_decoded_bytes == MAX_DECODED_BYTES`.
+/// proxy, keep-alive disabled (`max_pipeline == 1`), and
+/// `max_decoded_bytes == MAX_DECODED_BYTES`.
 pub fn client_options_default() -> ClientOptions {
   return ClientOptions(redirect_policy_none(), false, MAX_DECODED_BYTES,
-                       false, "");
+                       false, "", false, 1);
 }
 
 fn valid_redirect_policy(p: RedirectPolicy) -> i32 {
@@ -2320,14 +2880,31 @@ pub fn client_options_set_proxy(opts: view mut ClientOptions,
   return OK;
 }
 
-/// Create a client from explicit options with an empty cookie jar.
+/// Enable/disable persistent keep-alive connection reuse on `opts` and set
+/// the bounded pipeline width (`max_pipeline` in `1..MAX_PIPELINE`). Disabled
+/// keep-alive preserves the one-socket-per-hop `Connection: close` behavior.
+pub fn client_options_set_keep_alive(opts: view mut ClientOptions,
+                                     enabled: bool,
+                                     max_pipeline: i32) -> i32 {
+  if max_pipeline < 1 || max_pipeline > MAX_PIPELINE {
+    return ERR_INVALID;
+  }
+  (*opts).keep_alive = enabled;
+  (*opts).max_pipeline = max_pipeline;
+  return OK;
+}
+
+/// Create a client from explicit options with an empty cookie jar and no
+/// open persistent connection.
 pub fn client_new(options: ClientOptions) -> Client {
-  return Client(options, cookie_jar_new());
+  return Client(options, cookie_jar_new(), -1, "", 0usize, 0i64, 0,
+                "", 0u32, 0);
 }
 
 /// Create a client with default options (all optional features disabled).
 pub fn client_default() -> Client {
-  return Client(client_options_default(), cookie_jar_new());
+  return Client(client_options_default(), cookie_jar_new(), -1, "", 0usize,
+                0i64, 0, "", 0u32, 0);
 }
 
 fn headers_have_name(headers: str, name: str) -> bool {
@@ -2380,8 +2957,162 @@ fn resolve_redirect_url(current: Url, loc: str) -> RedirectTarget {
   return RedirectTarget(ERR_REDIRECT, "");
 }
 
+fn client_close_conn(client: view mut Client) -> i32 needs { net::Net } {
+  i32 rc = OK;
+  if (*client).conn_fd >= 0 {
+    rc = net::close(net::Socket((*client).conn_fd));
+  }
+  (*client).conn_fd = -1;
+  (*client).conn_buf = "";
+  (*client).conn_pos = 0usize;
+  (*client).conn_start_ns = 0i64;
+  (*client).conn_timeout_ms = 0;
+  (*client).conn_origin = "";
+  (*client).conn_addr = 0u32;
+  (*client).conn_port = 0;
+  return rc;
+}
+
+fn client_load_conn(client: view mut Client) -> Conn {
+  return Conn((*client).conn_fd, (*client).conn_buf, (*client).conn_pos,
+              (*client).conn_start_ns, (*client).conn_timeout_ms);
+}
+
+fn client_store_conn(client: view mut Client, c: Conn, origin: str,
+                     addr: u32, port: i32) {
+  (*client).conn_fd = c.fd;
+  (*client).conn_buf = c.buf;
+  (*client).conn_pos = c.pos;
+  (*client).conn_start_ns = c.start_ns;
+  (*client).conn_timeout_ms = c.timeout_ms;
+  (*client).conn_origin = origin;
+  (*client).conn_addr = addr;
+  (*client).conn_port = port;
+}
+
+/// Close any persistent connection owned by `client` and clear its buffer.
+/// Returns `OK` when no connection was open or the close result.
+pub fn client_close(client: view mut Client) -> i32 needs { net::Net } {
+  return client_close_conn(client);
+}
+
+/// True when `client` currently owns an open persistent connection.
+pub fn client_connection_open(client: view Client) -> bool {
+  return (*client).conn_fd >= 0;
+}
+
+fn response_allows_reuse(r: Response, method: str) -> bool {
+  if r.status != OK {
+    return false;
+  }
+  bool close_seen = false;
+  bool keep_seen = false;
+  i32 count = response_header_count(r);
+  i32 i = 0;
+  while i < count {
+    Header h = response_header_at(r, i);
+    if h.status != OK {
+      return false;
+    }
+    if str_eq_ci_lit(h.name, "connection") {
+      ConnFlags cf = parse_connection_flags(h.value);
+      if cf.status != OK {
+        return false;
+      }
+      if cf.close { close_seen = true; }
+      if cf.keep { keep_seen = true; }
+    }
+    i = i + 1;
+  }
+  if close_seen {
+    return false;
+  }
+  if r.minor == 0 && !keep_seen {
+    return false;
+  }
+  if method == "HEAD" || r.code == 204 || r.code == 304 {
+    return true;
+  }
+  if response_header_get(r, "transfer-encoding").status == OK {
+    return true;
+  }
+  if response_header_get(r, "content-length").status == OK {
+    return true;
+  }
+  return false;
+}
+
+fn fetch_once_keepalive(client: view mut Client, req: Request, u: Url,
+                        proxy: ProxyInfo, timeout_ms: i32) -> Response needs { net::Net } {
+  str wire_target = u.target;
+  u32 addr = u.addr;
+  i32 port = u.port;
+  if proxy.status == OK && (proxy.addr != 0u32 || proxy.port != 0) {
+    str abs = str_concat("http://", u.host_header);
+    abs = str_concat(abs, u.target);
+    wire_target = abs;
+    addr = proxy.addr;
+    port = proxy.port;
+  }
+  str method = dup_str(req.method);
+  BuildResult br = build_with_target_conn(req, u, wire_target, true);
+  if br.status != OK {
+    return Response(br.status, 0, 0, "", "");
+  }
+  i64 start_ns = time::clock_ns();
+  bool reuse = (*client).conn_fd >= 0 &&
+               (*client).conn_origin == u.host_header &&
+               (*client).conn_addr == addr &&
+               (*client).conn_port == port;
+  if (*client).conn_fd >= 0 && !reuse {
+    client_close_conn(client);
+  }
+  if !reuse {
+    net::Socket s = net::socket(net::KIND_TCP);
+    if !net::is_open(s) {
+      return Response(s.fd, 0, 0, "", "");
+    }
+    i32 crc = net::connect(s, addr, port, timeout_ms);
+    if crc != 0 {
+      net::close(s);
+      return Response(crc, 0, 0, "", "");
+    }
+    client_store_conn(client,
+        Conn(net::raw(s), "", 0usize, start_ns, timeout_ms),
+        u.host_header, addr, port);
+  } else if (*client).conn_pos < str_len((*client).conn_buf) {
+    client_close_conn(client);
+    return Response(ERR_PROTOCOL, 0, 0, "", "");
+  }
+  Conn c = client_load_conn(client);
+  c.start_ns = start_ns;
+  c.timeout_ms = timeout_ms;
+  i32 wr = send_deadline(net::Socket(c.fd), br.bytes, start_ns, timeout_ms);
+  if wr != OK {
+    client_close_conn(client);
+    return Response(wr, 0, 0, "", "");
+  }
+  Response resp = read_response_conn(&mut c, method);
+  if resp.status != OK {
+    client_close_conn(client);
+    return resp;
+  }
+  if c.pos < str_len(c.buf) {
+    client_close_conn(client);
+    return Response(ERR_PROTOCOL, 0, 0, "", "");
+  }
+  if response_allows_reuse(resp, method) {
+    c.buf = "";
+    c.pos = 0usize;
+    client_store_conn(client, c, u.host_header, addr, port);
+  } else {
+    client_close_conn(client);
+  }
+  return resp;
+}
+
 fn fetch_once_opts(req: Request, u: Url, proxy: ProxyInfo,
-                   timeout_ms: i32) -> Response {
+                   timeout_ms: i32) -> Response needs { net::Net } {
   str wire_target = u.target;
   u32 addr = u.addr;
   i32 port = u.port;
@@ -2417,14 +3148,15 @@ fn fetch_once_opts(req: Request, u: Url, proxy: ProxyInfo,
 /// IPv4 HTTP proxy using absolute-form targets. The monotonic `timeout_ms`
 /// deadline spans the entire redirect chain, and every hop closes its socket
 /// exactly once. Returns `Response` with `OK` or a negative status.
-pub fn client_fetch(client: view mut Client, req: Request) -> Response {
+pub fn client_fetch(client: view mut Client, req: Request) -> Response needs { net::Net } {
   i32 timeout_ms = req.timeout_ms;
   if timeout_ms < 0 || timeout_ms > net::TIMEOUT_MAX {
     return Response(ERR_INVALID, 0, 0, "", "");
   }
   ClientOptions opts = (*client).options;
   if opts.max_decoded_bytes < 0 ||
-     opts.max_decoded_bytes > MAX_DECODED_BYTES {
+     opts.max_decoded_bytes > MAX_DECODED_BYTES ||
+     opts.max_pipeline < 1 || opts.max_pipeline > MAX_PIPELINE {
     return Response(ERR_INVALID, 0, 0, "", "");
   }
   i32 prc = valid_redirect_policy(opts.redirects);
@@ -2468,7 +3200,12 @@ pub fn client_fetch(client: view mut Client, req: Request) -> Response {
         }
       }
     }
-    Response resp = fetch_once_opts(send_req, u, proxy, left);
+    Response resp = Response(ERR_INVALID, 0, 0, "", "");
+    if opts.keep_alive {
+      resp = fetch_once_keepalive(&mut (*client), send_req, u, proxy, left);
+    } else {
+      resp = fetch_once_opts(send_req, u, proxy, left);
+    }
     if resp.status != OK {
       return resp;
     }
@@ -2545,10 +3282,165 @@ pub fn client_fetch(client: view mut Client, req: Request) -> Response {
   return Response(ERR_PROTOCOL, 0, 0, "", "");
 }
 
+/// Send a bounded batch of 1..`min(MAX_PIPELINE, options.max_pipeline)`
+/// requests over one persistent connection to the same origin, pipelining
+/// wire bytes in request order and reading responses in matching order.
+/// Requires `options.keep_alive == true`; optional redirects, decoding, and
+/// cookies must be disabled (explicit fail-closed `ERR_UNSUPPORTED`) because
+/// pipelining never reorders or reissues requests. The total deadline is the
+/// smallest `timeout_ms` among the requests. On framing/reuse errors the
+/// connection closes and the overall `status` reports the first error; parsed
+/// responses keep their positions and unparsed entries carry error statuses.
+pub fn client_pipeline(client: view mut Client,
+                       requests: Request[8],
+                       count: i32) -> PipelineBatch needs { net::Net } {
+  Response[8] out = [
+    Response(ERR_INVALID, 0, 0, "", ""),
+    Response(ERR_INVALID, 0, 0, "", ""),
+    Response(ERR_INVALID, 0, 0, "", ""),
+    Response(ERR_INVALID, 0, 0, "", ""),
+    Response(ERR_INVALID, 0, 0, "", ""),
+    Response(ERR_INVALID, 0, 0, "", ""),
+    Response(ERR_INVALID, 0, 0, "", ""),
+    Response(ERR_INVALID, 0, 0, "", ""),
+  ];
+  ClientOptions opts = (*client).options;
+  if count < 1 || count > MAX_PIPELINE || !opts.keep_alive ||
+     opts.max_pipeline < count || opts.max_pipeline > MAX_PIPELINE ||
+     opts.redirects.enabled || opts.decode_content || opts.cookies {
+    if opts.redirects.enabled || opts.decode_content || opts.cookies {
+      return PipelineBatch(ERR_UNSUPPORTED, out);
+    }
+    return PipelineBatch(ERR_INVALID, out);
+  }
+  if opts.max_decoded_bytes < 0 ||
+     opts.max_decoded_bytes > MAX_DECODED_BYTES {
+    return PipelineBatch(ERR_INVALID, out);
+  }
+  ProxyInfo proxy = validate_proxy_url(opts.proxy);
+  if proxy.status != OK {
+    return PipelineBatch(proxy.status, out);
+  }
+  str[8] wires = ["", "", "", "", "", "", "", ""];
+  Url first = parse_url(requests[0].url);
+  if first.status != OK {
+    return PipelineBatch(first.status, out);
+  }
+  u32 addr = first.addr;
+  i32 port = first.port;
+  str wire_target0 = first.target;
+  if proxy.status == OK && (proxy.addr != 0u32 || proxy.port != 0) {
+    str abs = str_concat("http://", first.host_header);
+    wire_target0 = str_concat(abs, first.target);
+    addr = proxy.addr;
+    port = proxy.port;
+  }
+  i32 batch_timeout = requests[0].timeout_ms;
+  i32 i = 0;
+  while i < count {
+    Url u = parse_url(requests[i].url);
+    if u.status != OK {
+      return PipelineBatch(u.status, out);
+    }
+    if u.host_header != first.host_header ||
+       u.addr != first.addr || u.port != first.port {
+      return PipelineBatch(ERR_INVALID, out);
+    }
+    str wire_target = u.target;
+    if proxy.status == OK && (proxy.addr != 0u32 || proxy.port != 0) {
+      str abs = str_concat("http://", u.host_header);
+      wire_target = str_concat(abs, u.target);
+    }
+    BuildResult br = build_with_target_conn(requests[i], u, wire_target, true);
+    if br.status != OK {
+      return PipelineBatch(br.status, out);
+    }
+    if requests[i].timeout_ms < batch_timeout {
+      batch_timeout = requests[i].timeout_ms;
+    }
+    wires[i] = br.bytes;
+    i = i + 1;
+  }
+  i64 start_ns = time::clock_ns();
+  bool reuse = (*client).conn_fd >= 0 &&
+               (*client).conn_origin == first.host_header &&
+               (*client).conn_addr == addr &&
+               (*client).conn_port == port;
+  if (*client).conn_fd >= 0 && !reuse {
+    client_close_conn(client);
+  }
+  if !reuse {
+    net::Socket s = net::socket(net::KIND_TCP);
+    if !net::is_open(s) {
+      return PipelineBatch(s.fd, out);
+    }
+    i32 crc = net::connect(s, addr, port, batch_timeout);
+    if crc != 0 {
+      net::close(s);
+      return PipelineBatch(crc, out);
+    }
+    client_store_conn(client,
+        Conn(net::raw(s), "", 0usize, start_ns, batch_timeout),
+        first.host_header, addr, port);
+  } else if (*client).conn_pos < str_len((*client).conn_buf) {
+    client_close_conn(client);
+    return PipelineBatch(ERR_PROTOCOL, out);
+  }
+  Conn c = client_load_conn(client);
+  c.start_ns = start_ns;
+  c.timeout_ms = batch_timeout;
+  i = 0;
+  while i < count {
+    i32 wr = send_deadline(net::Socket(c.fd), wires[i], start_ns,
+                           batch_timeout);
+    if wr != OK {
+      client_close_conn(client);
+      return PipelineBatch(wr, out);
+    }
+    i = i + 1;
+  }
+  i32 overall = OK;
+  i = 0;
+  while i < count {
+    Response r = read_response_conn(&mut c, requests[i].method);
+    if r.status != OK {
+      overall = r.status;
+      out[i] = r;
+      client_close_conn(client);
+      break;
+    }
+    bool reusable = response_allows_reuse(r, requests[i].method);
+    out[i] = r;
+    if !reusable && i + 1 < count {
+      overall = ERR_PROTOCOL;
+      client_close_conn(client);
+      break;
+    }
+    i = i + 1;
+  }
+  if overall == OK {
+    if c.pos < str_len(c.buf) {
+      client_close_conn(client);
+      return PipelineBatch(ERR_PROTOCOL, out);
+    }
+    bool last_reuse = response_allows_reuse(out[count - 1],
+                                            requests[count - 1].method);
+    if last_reuse {
+      c.buf = "";
+      c.pos = 0usize;
+      client_store_conn(client, c, first.host_header, addr, port);
+    } else {
+      client_close_conn(client);
+    }
+  }
+  return PipelineBatch(overall, out);
+}
+
 /// Convenience one-shot request with explicit options (fresh cookie jar for
 /// the call, including across its redirect hops).
-pub fn fetch_with_options(req: Request, options: ClientOptions) -> Response {
-  Client c = Client(options, cookie_jar_new());
+pub fn fetch_with_options(req: Request, options: ClientOptions) -> Response needs { net::Net } {
+  Client c = Client(options, cookie_jar_new(), -1, "", 0usize, 0i64, 0,
+                    "", 0u32, 0);
   return client_fetch(&mut c, req);
 }
 
@@ -3229,7 +4121,7 @@ fn parse_connection_flags(value: str) -> ConnFlags {
   return ConnFlags(OK, seen_close, seen_keep);
 }
 
-fn conn_read_request(c: view mut Conn) -> ServerRequest {
+fn conn_read_request(c: view mut Conn) -> ServerRequest needs { net::Net } {
   LineResult first = conn_read_line(c, MAX_HEADER_LINE);
   if first.status == 1 {
     return ServerRequest(1, "", "", "", 0, "", "", false);
@@ -3367,7 +4259,7 @@ fn conn_read_request(c: view mut Conn) -> ServerRequest {
 /// header/body/target/raw limits, `ERR_TIMEOUT` for socket reads). Supports
 /// HTTP/1.0 and HTTP/1.1, token methods, origin-form targets, normalized
 /// headers, `Content-Length`, and chunked request bodies.
-pub fn parse_request(raw: str) -> ServerRequest {
+pub fn parse_request(raw: str) -> ServerRequest needs { net::Net } {
   if str_len(raw) > (MAX_REQUEST_WIRE as usize) {
     return server_error_request(ERR_TOO_LARGE);
   }
@@ -3531,6 +4423,57 @@ fn append_crlf_headers(headers: str) -> str {
   return out;
 }
 
+/// Add automatic `Date` and `Server` headers to `resp` when not already
+/// present. The caller supplies `epoch_secs` explicitly (deterministic; no
+/// implicit clock read). An empty `server_name` selects `DEFAULT_SERVER_NAME`.
+/// Fails with `ERR_INVALID` for out-of-range timestamps or invalid server
+/// names and `ERR_TOO_LARGE` if headers exceed `MAX_HEADER_BYTES`.
+pub fn server_response_set_default_headers(resp: view mut ServerResponse,
+                                           epoch_secs: i64,
+                                           server_name: str) -> i32 {
+  if epoch_secs < 0i64 || epoch_secs > MAX_HTTP_DATE_SECS {
+    return ERR_INVALID;
+  }
+  str name = server_name;
+  if str_len(name) == 0usize {
+    name = DEFAULT_SERVER_NAME;
+  }
+  if !valid_header_value(name) {
+    return ERR_INVALID;
+  }
+  str trimmed = trim_hws_range(name);
+  if str_len(trimmed) == 0usize {
+    return ERR_INVALID;
+  }
+  if !headers_have_name((*resp).headers, "date") {
+    i32 rc = server_response_add_header(resp, "Date",
+                                        format_http_date(epoch_secs));
+    if rc != OK { return rc; }
+  }
+  if !headers_have_name((*resp).headers, "server") {
+    i32 rc = server_response_add_header(resp, "Server", trimmed);
+    if rc != OK { return rc; }
+  }
+  return OK;
+}
+
+/// Build a deterministic HTTP/1.1 response with automatic `Date` and
+/// `Server` headers when absent, using caller-supplied `epoch_secs` and
+/// `server_name` (empty selects `DEFAULT_SERVER_NAME`). Existing Date/Server
+/// headers are preserved without duplication.
+pub fn build_response_auto(resp: ServerResponse, request_method: str,
+                           keep_alive: bool, epoch_secs: i64,
+                           server_name: str) -> BuildResult {
+  ServerResponse out = ServerResponse(resp.code, resp.headers, resp.body,
+                                      resp.chunked);
+  i32 rc = server_response_set_default_headers(&mut out, epoch_secs,
+                                               server_name);
+  if rc != OK {
+    return BuildResult(rc, "");
+  }
+  return build_response(out, request_method, keep_alive);
+}
+
 /// Deterministically build an HTTP/1.1 response wire message from `resp` for
 /// `request_method` with an explicit connection policy: `keep_alive = true`
 /// emits `Connection: keep-alive`, `false` emits `Connection: close`. `HEAD`
@@ -3649,7 +4592,7 @@ pub fn request_header_get(req: ServerRequest, name: str) -> Header {
 }
 
 fn send_deadline(sock: net::Socket, data: str, start_ns: i64,
-                 timeout_ms: i32) -> i32 {
+                 timeout_ms: i32) -> i32 needs { net::Net } {
   usize total = str_len(data);
   usize done = 0usize;
   while done < total {
@@ -3724,7 +4667,7 @@ fn headers_connection_matches(headers: str, keep_alive: bool) -> bool {
   return matches == 1;
 }
 
-fn validate_chunked_wire(c: view mut Conn) -> bool {
+fn validate_chunked_wire(c: view mut Conn) -> bool needs { net::Net } {
   i64 total = 0i64;
   i32 chunks = 0;
   i64 overhead = 0i64;
@@ -3788,7 +4731,7 @@ fn validate_chunked_wire(c: view mut Conn) -> bool {
   return false;
 }
 
-fn validate_response_wire(raw: str, method: str, keep_alive: bool) -> bool {
+fn validate_response_wire(raw: str, method: str, keep_alive: bool) -> bool needs { net::Net } {
   if str_len(raw) > ((MAX_HEADER_BYTES + MAX_BODY_BYTES) as usize) {
     return false;
   }
@@ -3823,19 +4766,12 @@ fn validate_response_wire(raw: str, method: str, keep_alive: bool) -> bool {
   return blen - c.pos <= (MAX_BODY_BYTES as usize);
 }
 
-/// Serve at most `max_requests` HTTP/1.1 requests on one accepted connection,
-/// invoking `handler(method, target, path, headers, body, keep_alive)` for each valid
-/// request. `headers` is normalized `Name: value\n`; `keep_alive` is the
-/// explicit connection decision after applying request persistence rules,
-/// `max_requests`, and the final-request close policy. The handler must return
-/// a complete bounded response wire message built with `build_response` whose
-/// `Connection` header matches `keep_alive`. `serve_connection` owns `sock`
-/// and closes it exactly once on every path. Returns `ServeResult` with
-/// `status` `OK`, a parse/write/validation error, or `ERR_TIMEOUT`, plus the
-/// number of requests answered; malformed requests receive a deterministic
-/// 400/413/501 error response and close the connection.
-pub fn serve_connection(sock: net::Socket, timeout_ms: i32, max_requests: i32,
-                       handler: fn(str, str, str, str, str, bool) -> str) -> ServeResult {
+// Shared sequential connection loop with optional cooperative shutdown.
+fn serve_connection_controlled(sock: net::Socket, timeout_ms: i32,
+                               max_requests: i32,
+                               handler: fn(str, str, str, str, str, bool) -> str,
+                               shutdown: atomic[i32],
+                               use_shutdown: bool) -> ServeResult needs { net::Net } {
   if timeout_ms < 0 || timeout_ms > net::TIMEOUT_MAX ||
      max_requests < 1 || max_requests > MAX_REQUESTS {
     if net::is_open(sock) { net::close(sock); }
@@ -3849,6 +4785,10 @@ pub fn serve_connection(sock: net::Socket, timeout_ms: i32, max_requests: i32,
   i32 status = OK;
   bool done = false;
   while !done && served < max_requests {
+    if use_shutdown &&
+       sync::atomic_i32_load(shutdown, sync::ORDERING_ACQUIRE) != 0 {
+      break;
+    }
     c.start_ns = time::clock_ns();
     c.timeout_ms = timeout_ms;
     ServerRequest req = conn_read_request(&mut c);
@@ -3890,13 +4830,30 @@ pub fn serve_connection(sock: net::Socket, timeout_ms: i32, max_requests: i32,
   return ServeResult(status, 1, served);
 }
 
+/// Serve at most `max_requests` HTTP/1.1 requests on one accepted connection,
+/// invoking `handler(method, target, path, headers, body, keep_alive)` for each valid
+/// request. `headers` is normalized `Name: value\n`; `keep_alive` is the
+/// explicit connection decision after applying request persistence rules,
+/// `max_requests`, and the final-request close policy. The handler must return
+/// a complete bounded response wire message built with `build_response` whose
+/// `Connection` header matches `keep_alive`. `serve_connection` owns `sock`
+/// and closes it exactly once on every path. Returns `ServeResult` with
+/// `status` `OK`, a parse/write/validation error, or `ERR_TIMEOUT`, plus the
+/// number of requests answered; malformed requests receive a deterministic
+/// 400/413/501 error response and close the connection.
+pub fn serve_connection(sock: net::Socket, timeout_ms: i32, max_requests: i32,
+                       handler: fn(str, str, str, str, str, bool) -> str) -> ServeResult needs { net::Net } {
+  return serve_connection_controlled(sock, timeout_ms, max_requests, handler,
+                                     SERVE_NO_SHUTDOWN, false);
+}
+
 /// Create, bind, and listen on a numeric-IPv4 TCP socket at dotted-decimal
 /// `host` and `port` (`0` selects an ephemeral port) with `backlog` in
 /// `0..BACKLOG_MAX`. Returns an owned `net::Socket`; a failed result carries a
 /// negative errno in `fd` and no descriptor is left open. HTTPS/TLS URLs,
 /// IPv6 literals, and DNS names fail loudly with `ERR_UNSUPPORTED`; malformed
 /// numeric hosts/invalid ports/backlog fail with `ERR_INVALID`.
-pub fn listen(host: str, port: i32, backlog: i32) -> net::Socket {
+pub fn listen(host: str, port: i32, backlog: i32) -> net::Socket needs { net::Net } {
   if port < 0 || port > 65535 ||
      backlog < 0 || backlog > net::BACKLOG_MAX {
     return net::Socket(ERR_INVALID);
@@ -3934,6 +4891,213 @@ pub fn listen(host: str, port: i32, backlog: i32) -> net::Socket {
   return s;
 }
 
+fn serve_default_handler(method: str, target: str, path: str,
+                         headers: str, body: str, keep_alive: bool) -> str {
+  return error_wire(500);
+}
+
+global SERVE_HANDLER: fn(str, str, str, str, str, bool) -> str =
+    serve_default_handler;
+global SERVE_ACTIVE: atomic[i32] = atomic_new[i32](0);
+global SERVE_NO_SHUTDOWN: atomic[i32] = atomic_new[i32](0);
+
+fn serve_worker_entry(fd: i32, timeout_ms: i32, max_requests: i32,
+                      shutdown: atomic[i32], results: chan[i64],
+                      slot: i32) -> i32 needs { net::Net } {
+  i32 st = OK;
+  i32 reqs = 0;
+  if sync::atomic_i32_load(shutdown, sync::ORDERING_ACQUIRE) != 0 {
+    net::close(net::Socket(fd));
+  } else {
+    ServeResult sr = serve_connection_controlled(
+        net::Socket(fd), timeout_ms, max_requests, SERVE_HANDLER, shutdown,
+        true);
+    st = sr.status;
+    reqs = sr.requests;
+  }
+  i64 code = ((st as i64) << 32i64) | ((reqs as i64) << 8i64) |
+             (slot as i64);
+  sync::send_i64(results, code);
+  return 0;
+}
+
+fn free_worker_slot(mask: i32) -> i32 {
+  i32 i = 0;
+  while i < MAX_WORKERS {
+    if (mask & (1 << i)) == 0 {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// Concurrent bounded server: accepts at most `max_connections` connections,
+/// dispatching each to a pool of at most `max_workers` (1..MAX_WORKERS)
+/// spawned worker tasks with bounded job/result channels from `std::sync`.
+/// `shutdown` is an explicit `atomic[i32]`; a non-zero load stops accepting,
+/// closes queued connections, and makes keep-alive connections close after
+/// their current request (graceful shutdown). Cooperative task cancellation
+/// (`task_cancelled`) stops accepting with `ERR_CANCELLED`. Only one
+/// `serve_concurrent` call may run per process at a time; a second concurrent
+/// call closes its listener and returns `ERR_BUSY`. `listener` and every
+/// accepted socket are closed exactly once on every path. `status` is the
+/// listener/accept outcome, `accepted` counts accepted connections, and
+/// `requests` sums answered requests. On the VM's cooperative scheduler,
+/// workers run through explicit cooperative yields rather than OS parallelism;
+/// native backends use real worker threads. The handler may run concurrently
+/// and must synchronize its own shared state.
+pub fn serve_concurrent(listener: net::Socket, timeout_ms: i32,
+                        max_connections: i32, max_requests: i32,
+                        max_workers: i32, shutdown: atomic[i32],
+                        handler: fn(str, str, str, str, str, bool) -> str) -> ServeResult needs { net::Net } {
+  if timeout_ms < 0 || timeout_ms > net::TIMEOUT_MAX ||
+     max_connections < 1 || max_connections > MAX_CONNECTIONS ||
+     max_requests < 1 || max_requests > MAX_REQUESTS ||
+     max_workers < 1 || max_workers > MAX_WORKERS {
+    if net::is_open(listener) { net::close(listener); }
+    return ServeResult(ERR_INVALID, 0, 0);
+  }
+  if !net::is_open(listener) {
+    return ServeResult(listener.fd, 0, 0);
+  }
+  if sync::atomic_i32_cas(SERVE_ACTIVE, 0, 1,
+                          sync::ORDERING_ACQREL) != 0 {
+    net::close(listener);
+    return ServeResult(ERR_BUSY, 0, 0);
+  }
+  SERVE_HANDLER = handler;
+  chan[i64] results = sync::chan_i64(max_workers);
+  i32 accepted = 0;
+  i32 active = 0;
+  i32 busy = 0;
+  i32 requests = 0;
+  i32 status = OK;
+  bool stopping = false;
+  scope {
+    while accepted < max_connections && !stopping {
+      while true {
+        sync::RecvI64 rr = sync::try_recv_i64(results);
+        if !rr.ok {
+          break;
+        }
+        i32 slot = (rr.value & 255i64) as i32;
+        busy = busy ^ (1 << slot);
+        i32 reqs = ((rr.value >> 8i64) & 16777215i64) as i32;
+        requests = requests + reqs;
+        active = active - 1;
+      }
+      if sync::atomic_i32_load(shutdown, sync::ORDERING_ACQUIRE) != 0 {
+        stopping = true;
+        break;
+      }
+      if task_cancelled() {
+        status = ERR_CANCELLED;
+        stopping = true;
+        break;
+      }
+      if active >= max_workers {
+        tasks::yield_now();
+        continue;
+      }
+      i64 wait_start = time::clock_ns();
+      net::Socket c = net::Socket(ERR_TIMEOUT);
+      bool got = false;
+      while true {
+        if sync::atomic_i32_load(shutdown, sync::ORDERING_ACQUIRE) != 0 {
+          stopping = true;
+          break;
+        }
+        if task_cancelled() {
+          status = ERR_CANCELLED;
+          stopping = true;
+          break;
+        }
+        i32 rem = left_ms(wait_start, timeout_ms);
+        if rem < 0 {
+          status = ERR_TIMEOUT;
+          stopping = true;
+          break;
+        }
+        i32 slice = rem;
+        if slice > 50 { slice = 50; }
+        c = net::accept(listener, slice);
+        if net::is_open(c) {
+          got = true;
+          break;
+        }
+        if c.fd != ERR_TIMEOUT {
+          status = c.fd;
+          stopping = true;
+          break;
+        }
+        if rem == 0 {
+          status = ERR_TIMEOUT;
+          stopping = true;
+          break;
+        }
+        tasks::yield_now();
+      }
+      if !got {
+        break;
+      }
+      i32 slot = free_worker_slot(busy);
+      if slot < 0 {
+        net::close(c);
+        status = ERR_BUSY;
+        stopping = true;
+        break;
+      }
+      busy = busy | (1 << slot);
+      accepted = accepted + 1;
+      active = active + 1;
+      i32 fd = net::raw(c);
+      if slot == 0 {
+        spawn serve_worker_entry(fd, timeout_ms, max_requests, shutdown,
+                                 results, 0);
+      } else if slot == 1 {
+        spawn serve_worker_entry(fd, timeout_ms, max_requests, shutdown,
+                                 results, 1);
+      } else if slot == 2 {
+        spawn serve_worker_entry(fd, timeout_ms, max_requests, shutdown,
+                                 results, 2);
+      } else if slot == 3 {
+        spawn serve_worker_entry(fd, timeout_ms, max_requests, shutdown,
+                                 results, 3);
+      } else if slot == 4 {
+        spawn serve_worker_entry(fd, timeout_ms, max_requests, shutdown,
+                                 results, 4);
+      } else if slot == 5 {
+        spawn serve_worker_entry(fd, timeout_ms, max_requests, shutdown,
+                                 results, 5);
+      } else if slot == 6 {
+        spawn serve_worker_entry(fd, timeout_ms, max_requests, shutdown,
+                                 results, 6);
+      } else {
+        spawn serve_worker_entry(fd, timeout_ms, max_requests, shutdown,
+                                 results, 7);
+      }
+    }
+    while active > 0 {
+      sync::RecvI64 rr = sync::recv_timeout_i64(results, 10000000i64);
+      if rr.ok {
+        i32 slot = (rr.value & 255i64) as i32;
+        busy = busy ^ (1 << slot);
+        i32 reqs = ((rr.value >> 8i64) & 16777215i64) as i32;
+        requests = requests + reqs;
+        active = active - 1;
+      } else {
+        tasks::yield_now();
+      }
+    }
+  }
+  if net::is_open(listener) { net::close(listener); }
+  sync::destroy_chan_i64(results);
+  SERVE_HANDLER = serve_default_handler;
+  sync::atomic_i32_store(SERVE_ACTIVE, 0, sync::ORDERING_RELEASE);
+  return ServeResult(status, accepted, requests);
+}
+
 /// Accept and serve at most `max_connections` sequential connections on the
 /// bounded listening `listener`, using `serve_connection` with
 /// `max_requests` and `timeout_ms` for each accepted socket and `handler`.
@@ -3945,7 +5109,7 @@ pub fn listen(host: str, port: i32, backlog: i32) -> net::Socket {
 /// the bounded accept loop.
 pub fn serve(listener: net::Socket, timeout_ms: i32, max_connections: i32,
              max_requests: i32,
-             handler: fn(str, str, str, str, str, bool) -> str) -> ServeResult {
+             handler: fn(str, str, str, str, str, bool) -> str) -> ServeResult needs { net::Net } {
   if timeout_ms < 0 || timeout_ms > net::TIMEOUT_MAX ||
      max_connections < 1 || max_connections > MAX_CONNECTIONS ||
      max_requests < 1 || max_requests > MAX_REQUESTS {

@@ -5,7 +5,8 @@ usage: lang test [options] <file.lore>...
 
 options:
   --json                      print schema_version 1 JSON
-  --vm, --native              select VM or native execution engine
+  --native, --vm              select native (default) or legacy VM
+                              engine (--vm requires make WITH_VM=1)
   --engine=vm|native          set execution engine
   --filter SUBSTR             select tests by name substring
   --layout=decl|compact       select aggregate layout mode

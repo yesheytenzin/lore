@@ -79,6 +79,8 @@ EXPECTED_SEMANTIC_FAILURES = {
                              "argument type mismatch in call to 'assert': expected 'bool', found 'i32'"),
     "err_assert_arity.lore": (2, 3, "E0201",
                               "wrong number of arguments to 'assert': expected 1, found 0"),
+    "err_bitwise_type.lore": (4, 12, "E0200",
+                              "operator '&' requires matching integer operands, found 'i32' and 'bool'"),
 }
 
 EXPECTED_FAILURES = {
@@ -135,7 +137,7 @@ class BootstrapFrontendTest(unittest.TestCase):
         self.assertIs(r["network"], False)
         self.assertEqual(
             r["stage"],
-            "stage0-frontend-x86-64-elf-backend-and-stage1-artifact-drivers")
+            "stage1-self-hosting-compilers-and-dual-stdlib")
         self.assertIn("missing", r["scope"])
         self.assertTrue(r["scope"]["missing"])
         self.assertIn("name resolution", r["scope"]["implemented"])
@@ -173,7 +175,7 @@ class BootstrapFrontendTest(unittest.TestCase):
             self.assertIn(rel, targets)
         self.assertEqual(len(sd["artifact_checks"]), len(targets) * 2)
         self.assertEqual(len(sd["elf_checks"]), len(targets))
-        self.assertEqual(len(sd["fixpoint_checks"]), len(targets) * 4 + 10)
+        self.assertEqual(len(sd["fixpoint_checks"]), len(targets) * 4 + 12)
         for rec in sd["artifact_checks"]:
             self.assertEqual(rec["exit"], 0)
             self.assertIsNone(rec["trap"])
@@ -187,6 +189,56 @@ class BootstrapFrontendTest(unittest.TestCase):
         for rec in sd["fixpoint_checks"]:
             self.assertEqual(rec["exit"], 0)
             self.assertIsNone(rec["trap"])
+        sc = r["stage1_compiler"]
+        self.assertIs(sc["all_ok"], True)
+        self.assertEqual(sc["sources"], [
+            "bootstrap/src/stage0.lore",
+            "bootstrap/src/backend_x64.lore",
+        ])
+        self.assertEqual(len(sc["binaries"]), 2)
+        for b in sc["binaries"]:
+            self.assertEqual(len(b["elf_sha256"]), 64)
+            self.assertEqual(len(b["ir_sha256"]), 64)
+            self.assertIs(b["deterministic"], True)
+            self.assertIs(b["structural_validation"], True)
+            self.assertGreater(b["elf_size"], 0)
+        self.assertEqual(len(sc["self_host_checks"]), len(r["sources"]))
+        self.assertEqual(sc["mode_runs"], len(r["sources"]) * 5)
+        for rec in sc["self_host_checks"]:
+            self.assertIs(rec["all_equal"], True)
+            self.assertEqual(len(rec["modes"]), 5)
+        self.assertEqual(len(sc["fixpoint"]), 2)
+        for rec in sc["fixpoint"]:
+            self.assertIs(rec["equal"], True)
+            self.assertEqual(rec["stage1_elf_sha256"],
+                             rec["stage2_elf_sha256"])
+        self.assertEqual(len(sc["emulator_checks"]), 1)
+        self.assertEqual(sc["emulator_checks"][0]["exit"], 0)
+        self.assertIsNone(sc["emulator_checks"][0]["trap"])
+        self.assertIs(sc["emulator_checks"][0]["matches_host_stage0"], True)
+        st = r["stdlib"]
+        bv = st["bootstrap_visible"]
+        self.assertIs(bv["host_check"], True)
+        self.assertIs(bv["stage0_check"], True)
+        self.assertIs(bv["stage1_ir_equal"], True)
+        self.assertIs(bv["stage2_equal"], True)
+        self.assertEqual(bv["stdout"], "stdlib-ok\n")
+        self.assertEqual(bv["exit"], 0)
+        self.assertEqual(bv["native_exit"], 0)
+        self.assertIs(bv["structural_validation"], True)
+        self.assertEqual(len(bv["module_sha256"]), 64)
+        self.assertEqual(len(bv["probe_sha256"]), 64)
+        self.assertGreaterEqual(len(st["full_corpus"]), 20)
+        self.assertEqual(len(st["full_corpus"]),
+                         st["full_corpus_stage1_diagnostic_parity"])
+        allowed = {"E0001", "E0002", "E0100", "E0200", "E0201",
+                   "E0301", "E0302", "E0303", "E0304", "E0305"}
+        for rec in st["full_corpus"]:
+            self.assertEqual(rec["status"], "fail-closed")
+            self.assertEqual(rec["exit"], 1)
+            self.assertIn(rec["code"], allowed)
+            self.assertIs(rec["deterministic"], True)
+            self.assertEqual(len(rec["diagnostic_sha256"]), 64)
         self.assertEqual(r["host_toolchain"]["version"],
                          (ROOT / "VERSION").read_text().strip())
         self.assertEqual(r["pinned"]["lock"], "bootstrap/stage0.lock.json")
@@ -200,7 +252,7 @@ class BootstrapFrontendTest(unittest.TestCase):
         self.assertIs(eb["reproducible"], True)
         self.assertIs(eb["no_external_tools"], True)
         self.assertEqual(eb["binary_sha256"], eb["rebuild_sha256"])
-        self.assertEqual(len(eb["corpus"]), 5)
+        self.assertEqual(len(eb["corpus"]), 6)
         for rec in eb["corpus"]:
             self.assertEqual(len(rec["elf_sha256"]), 64)
             self.assertEqual(len(rec["ir_sha256"]), 64)
@@ -223,7 +275,7 @@ class BootstrapFrontendTest(unittest.TestCase):
     def test_fixpoint_and_outputs(self):
         r = self.receipt1
         self.assertTrue(all(r["fixpoint"].values()), r["fixpoint"])
-        self.assertTrue(r["vm_native_parity"]["equal"])
+        self.assertTrue(r["native_parity"]["equal"])
         for rec in r["sources"]:
             rel = rec["path"]
             for root, key in (
@@ -259,18 +311,21 @@ class BootstrapFrontendTest(unittest.TestCase):
             self.assertEqual(check, {"schema_version": 1, "ok": True,
                                      "diagnostics": []})
         self.assertEqual(
-            r["vm_native_parity"]["comparisons"],
-            len(r["vm_native_parity"]["corpus_files"]) *
-            len(r["vm_native_parity"]["modes"]) +
-            len(r["vm_native_parity"]["stage0_self_modes"]))
+            r["native_parity"]["comparisons"],
+            len(r["native_parity"]["corpus_files"]) *
+            len(r["native_parity"]["modes"]) +
+            len(r["native_parity"]["stage0_self_modes"]))
         # Canonical source from stage 1 must also be accepted by the host compiler.
         for rel in ("bootstrap/src/stage0.lore",
+                    "bootstrap/src/backend_x64.lore",
                     "bootstrap/src/stage1_driver.lore",
                     "bootstrap/src/stage1_elf_driver.lore",
                     "bootstrap/corpus/valid_subset.lore",
                     "bootstrap/corpus/ir_scalar.lore",
                     "bootstrap/corpus/contracts.lore",
-                    "bootstrap/corpus/elf_aggregates.lore"):
+                    "bootstrap/corpus/elf_aggregates.lore",
+                    "bootstrap/corpus/bitwise.lore",
+                    "bootstrap/stdlib/encoding.lore"):
             canon = self.work1 / "stage1_src" / rel
             res = run([BIN, "check", canon, "--json"])
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
@@ -286,7 +341,10 @@ class BootstrapFrontendTest(unittest.TestCase):
                     "stage0_ir/bootstrap/src/backend_x64.lore",
                     "elf/bootstrap/corpus/elf_program.lore",
                     "stage1/stage1_driver.elf",
-                    "stage1/stage1_elf_driver.elf"):
+                    "stage1/stage1_elf_driver.elf",
+                    "stage1_compiler/stage1_stage0.elf",
+                    "stage1_compiler/stage1_backend.elf",
+                    "stage0_extra/stdlib_encoding_bundle.elf"):
             self.assertEqual((self.work1 / rel).read_bytes(),
                              (self.work2 / rel).read_bytes(), rel)
 
@@ -365,7 +423,9 @@ class BootstrapFrontendTest(unittest.TestCase):
         for rel in ("bootstrap/src/stage0.lore",
                     "bootstrap/src/backend_x64.lore",
                     "bootstrap/src/stage1_driver.lore",
-                    "bootstrap/src/stage1_elf_driver.lore"):
+                    "bootstrap/src/stage1_elf_driver.lore",
+                    "bootstrap/stdlib/encoding.lore",
+                    "bootstrap/probe/stdlib_encoding_main.lore"):
             lore = (ROOT / rel).read_text()
             for forbidden in ("os_spawn", "os_wait", "process_run",
                               "os_file_write", "os_file_append",
@@ -379,17 +439,19 @@ class BootstrapFrontendTest(unittest.TestCase):
         self.assertIn("network", self.receipt1)
         self.assertIs(self.receipt1["network"], False)
 
-    def test_vm_and_native_agree_on_corpus(self):
+    def test_native_build_and_default_run_agree_on_corpus(self):
         for rel in ("bootstrap/corpus/valid_subset.lore",
                     "bootstrap/corpus/ir_scalar.lore",
                     "bootstrap/corpus/contracts.lore",
-                    "bootstrap/corpus/elf_aggregates.lore"):
+                    "bootstrap/corpus/elf_aggregates.lore",
+                    "bootstrap/corpus/bitwise.lore",
+                    "bootstrap/stdlib/encoding.lore"):
             for mode in ("check", "ast", "canon", "typed", "ir"):
                 native = run([self.stage0, mode, rel])
-                vm = run([BIN, "run", "bootstrap/src/stage0.lore", mode, rel])
+                cli = run([BIN, "run", "bootstrap/src/stage0.lore", mode, rel])
                 self.assertEqual(native.returncode, 0, (mode, native.stderr))
-                self.assertEqual(vm.returncode, 0, (mode, vm.stderr))
-                self.assertEqual(native.stdout, vm.stdout, (rel, mode))
+                self.assertEqual(cli.returncode, 0, (mode, cli.stderr))
+                self.assertEqual(native.stdout, cli.stdout, (rel, mode))
 
     def test_typed_ast_and_ir_lowering(self):
         rel = "bootstrap/corpus/ir_scalar.lore"
@@ -706,6 +768,7 @@ class BootstrapFrontendTest(unittest.TestCase):
                 b"hello world\nstr-ok\nmath-ok\nloop-ok\n", 0),
             "bootstrap/corpus/elf_aggregates.lore": (b"agg-ok\n", 0),
             "bootstrap/corpus/valid_subset.lore": (b"", 46),
+            "bootstrap/corpus/bitwise.lore": (b"bit-ok\n", 0),
         }
         for rel, (want_out, want_exit) in expected.items():
             data = (self.work1 / "elf" / rel).read_bytes()
@@ -803,6 +866,73 @@ class BootstrapFrontendTest(unittest.TestCase):
         self.assertEqual(res.returncode, 2)
         self.assertIn(b"cannot read file", res.stderr)
         self.assertEqual(res.stdout, b"")
+
+    def test_stage1_compiler_and_dual_stdlib(self):
+        r = self.receipt1
+        sc = r["stage1_compiler"]
+        self.assertEqual(sc["binaries"][0]["role"], "stage1_stage0")
+        self.assertEqual(sc["binaries"][1]["role"], "stage1_backend")
+        for b in sc["binaries"]:
+            path = self.work1 / b["elf_path"]
+            self.assertTrue(path.is_file(), path)
+            data = path.read_bytes()
+            self.assertEqual(len(data), b["elf_size"])
+            info = elf_emulator.parse_elf(data)
+            self.assertEqual(info["machine"], 62)
+            self.assertEqual(info["phdrs"][0]["flags"], 5)
+            self.assertEqual(info["phdrs"][1]["flags"], 6)
+        # Native stage1 compiler emits the same artifacts as the pinned host
+        # stage0 for the full self-source and corpus/module set.
+        stage1_stage0 = self.work1 / "stage1_compiler" / "stage1_stage0.elf"
+        stage1_backend = self.work1 / "stage1_compiler" / "stage1_backend.elf"
+        rel = "bootstrap/corpus/ir_scalar.lore"
+        expected_ir = (self.work1 / "stage0_ir" / rel).read_bytes()
+        res = run([stage1_stage0, "ir", rel])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, expected_ir)
+        self.assertEqual(res.stderr, b"")
+        ir_path = self.work / "stage1_ir_check.json"
+        ir_path.write_bytes(res.stdout)
+        res = run([stage1_backend, ir_path])
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, (self.work1 / "elf" / rel).read_bytes())
+        # Dual stdlib: bootstrap-visible bundle ELF is independently emulated
+        # and native-executed with exact output.
+        bundle_elf = (self.work1 / "stage0_extra" /
+                      "stdlib_encoding_bundle.elf").read_bytes()
+        result = elf_emulator.run_elf(bundle_elf)
+        self.assertEqual(result["stdout"], b"stdlib-ok\n")
+        self.assertEqual(result["stderr"], b"")
+        self.assertEqual(result["exit"], 0)
+        self.assertIsNone(result["trap"])
+        # Full stdlib files fail closed with deterministic registered codes and
+        # identical stage1 diagnostics.
+        for rel in ("stdlib/encoding.lore", "stdlib/core.lore"):
+            a = run([self.stage0, "check", rel])
+            b = run([stage1_stage0, "check", rel])
+            self.assertEqual(a.returncode, 1, rel)
+            self.assertEqual(b.returncode, 1, rel)
+            self.assertEqual(a.stdout, b.stdout, rel)
+            self.assertEqual(a.stderr, b"", rel)
+            self.assertEqual(b.stderr, b"", rel)
+            doc = json.loads(a.stdout)
+            self.assertIs(doc["ok"], False)
+            self.assertIn(doc["diagnostics"][0]["code"],
+                          {"E0001", "E0002", "E0100", "E0200", "E0201",
+                           "E0301", "E0302", "E0303", "E0304", "E0305"})
+        # Compiled stage1 compiler error paths fail closed identically.
+        bad_rel = "tests/bootstrap/fixtures/err_bitwise_type.lore"
+        host_err = run([self.stage0, "check", bad_rel])
+        s1_err = run([stage1_stage0, "check", bad_rel])
+        self.assertEqual(host_err.returncode, 1)
+        self.assertEqual(s1_err.returncode, 1)
+        self.assertEqual(s1_err.stdout, host_err.stdout)
+        self.assertEqual(s1_err.stderr, b"")
+        bad_ir = FIXTURES / "elf_unsupported_builtin.ir.json"
+        s1_backend_err = run([stage1_backend, bad_ir])
+        self.assertEqual(s1_backend_err.returncode, 1)
+        self.assertEqual(s1_backend_err.stdout, b"")
+        self.assertIn(b"E0200", s1_backend_err.stderr)
 
     def test_lock_mismatch_fails_loud(self):
         # A temporary copy of the tree with a modified lock must fail before

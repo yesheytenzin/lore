@@ -285,8 +285,9 @@ static LangIrModule *build_malformed_module(const char *name) {
   if (strcmp(name, "unsupported-f64") == 0) {
     LangIrModule *m = synth_new_module("main", LIR_T_I32, 0, 3);
     if (m == NULL) return NULL;
-    synth_set(m, 0, LIR_PUSH_F64, LIR_T_F64, 0);
-    synth_set(m, 1, LIR_POP, LANG_IR_NO_INDEX, 0);
+    synth_set(m, 0, LIR_CALL_BUILTIN, LIR_T_VOID, 999u);
+    synth_set(m, 1, LIR_PUSH_I32, LIR_T_I32, 0);
+    m->funcs[0].instrs[1].i64 = 0;
     synth_set(m, 2, LIR_RET, LIR_T_I32, 0);
     return m;
   }

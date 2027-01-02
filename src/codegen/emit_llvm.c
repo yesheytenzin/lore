@@ -808,6 +808,9 @@ static void emit_runtime(FILE *out) {
       "declare i64 @lang_rt_os_net_connect6(i32, ptr)\n"
       "declare i64 @lang_rt_os_net_sendto6(i32, ptr)\n"
       "declare ptr @lang_rt_os_net_recvfrom6(i32, ptr)\n"
+      "declare i64 @lang_rt_os_net_unix_socket(i32)\n"
+      "declare i64 @lang_rt_os_net_unix_bind(i32, ptr)\n"
+      "declare i64 @lang_rt_os_net_unix_connect(i32, ptr)\n"
       "\n",
       out);
 

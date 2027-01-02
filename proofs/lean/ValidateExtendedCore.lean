@@ -199,7 +199,7 @@ def builtinSig : Nat → Option BuiltinSig
   | 51 => some { args := [.str], ret := some .str }              -- os_list_dir
   | 52 => some { args := [], ret := some .str }                  -- os_env_raw
   | 53 => some { args := [.str, .str], ret := some .i32 }        -- os_spawn_ex
-  | 65 => some { args := [.bool], ret := none }                  -- contract check
+  | 73 => some { args := [.bool], ret := none }                  -- contract check
   | _ => none
 
 private def fnName (fn : Function) : String := fn.name.getD "<anonymous>"

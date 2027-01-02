@@ -41,8 +41,10 @@ pub const MAX_BACKTRACK: i32 = 512;
 pub const MAX_UNDO: i32 = 1024;
 /// Default per-call VM instruction budget.
 pub const DEFAULT_MAX_STEPS: i32 = 100000;
-/// Maximum nested lookahead depth.
+/// Maximum nested lookahead/lookbehind depth.
 pub const MAX_LOOKAROUND_DEPTH: i32 = 8;
+/// Maximum byte window inspected by a lookbehind assertion.
+pub const MAX_LOOKBEHIND_BYTES: i32 = 64;
 /// Maximum named capture name length in bytes.
 pub const MAX_GROUP_NAME_BYTES: i32 = 32;
 
@@ -84,6 +86,8 @@ const OP_LOOKAROUND_POS: i32 = 16;
 const OP_LOOKAROUND_NEG: i32 = 17;
 const OP_LOOKAROUND_END: i32 = 18;
 const OP_UCHAR: i32 = 19;
+const OP_LOOKBEHIND_POS: i32 = 20;
+const OP_LOOKBEHIND_NEG: i32 = 21;
 
 const AK_CHAR: i32 = 1;
 const AK_ANY: i32 = 2;
@@ -99,6 +103,8 @@ const AK_LOOKAROUND_NEG: i32 = 11;
 const AK_UCHAR: i32 = 12;
 const AK_NONCAP_GROUP_CI: i32 = 13;
 const AK_NONCAP_GROUP_NOCI: i32 = 14;
+const AK_LOOKBEHIND_POS: i32 = 15;
+const AK_LOOKBEHIND_NEG: i32 = 16;
 
 const Q_NONE: i32 = 0;
 const Q_STAR: i32 = 1;
@@ -211,6 +217,7 @@ struct VmState {
   match_end: i32,
   look_depth: i32,
   in_lookaround: i32,
+  end_limit: i32,
 }
 
 fn zero16() -> i32[16] { return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; }
@@ -259,6 +266,36 @@ const PROP_U_HIRAGANA: i32 = 119;
 const PROP_U_KATAKANA: i32 = 120;
 const PROP_U_HANGUL: i32 = 121;
 const PROP_U_HAN: i32 = 122;
+const PROP_U_ARMENIAN: i32 = 123;
+const PROP_U_GEORGIAN: i32 = 124;
+const PROP_U_ETHIOPIC: i32 = 125;
+const PROP_U_RUNIC: i32 = 126;
+const PROP_U_TAMIL: i32 = 127;
+const PROP_U_TELUGU: i32 = 128;
+const PROP_U_KANNADA: i32 = 129;
+const PROP_U_MALAYALAM: i32 = 130;
+const PROP_U_BENGALI: i32 = 131;
+const PROP_U_GURMUKHI: i32 = 132;
+const PROP_U_GUJARATI: i32 = 133;
+const PROP_U_ORIYA: i32 = 134;
+const PROP_U_SINHALA: i32 = 135;
+const PROP_U_MYANMAR: i32 = 136;
+const PROP_U_KHMER: i32 = 137;
+const PROP_U_LAO: i32 = 138;
+const PROP_U_TIBETAN: i32 = 139;
+const PROP_U_DESERET: i32 = 140;
+const PROP_U_OSAGE: i32 = 141;
+const PROP_U_ADLAM: i32 = 142;
+const PROP_U_WARANG_CITI: i32 = 143;
+const PROP_U_OLD_ITALIC: i32 = 144;
+const PROP_U_GOTHIC: i32 = 145;
+const PROP_U_OLD_HUNGARIAN: i32 = 146;
+const PROP_U_OLD_TURKIC: i32 = 147;
+const PROP_U_LINEAR_B: i32 = 148;
+const PROP_U_CYPRIOT: i32 = 149;
+const PROP_U_CHEROKEE: i32 = 150;
+const PROP_U_CF: i32 = 151;
+const PROP_U_LAST: i32 = 151;
 
 fn property_id(name: str) -> i32 {
   if name == "ASCII" { return PROP_ASCII; }
@@ -298,6 +335,35 @@ fn property_id(name: str) -> i32 {
   if name == "Katakana" { return PROP_U_KATAKANA; }
   if name == "Hangul" { return PROP_U_HANGUL; }
   if name == "Han" { return PROP_U_HAN; }
+  if name == "Armenian" { return PROP_U_ARMENIAN; }
+  if name == "Georgian" { return PROP_U_GEORGIAN; }
+  if name == "Ethiopic" { return PROP_U_ETHIOPIC; }
+  if name == "Runic" { return PROP_U_RUNIC; }
+  if name == "Tamil" { return PROP_U_TAMIL; }
+  if name == "Telugu" { return PROP_U_TELUGU; }
+  if name == "Kannada" { return PROP_U_KANNADA; }
+  if name == "Malayalam" { return PROP_U_MALAYALAM; }
+  if name == "Bengali" { return PROP_U_BENGALI; }
+  if name == "Gurmukhi" { return PROP_U_GURMUKHI; }
+  if name == "Gujarati" { return PROP_U_GUJARATI; }
+  if name == "Oriya" { return PROP_U_ORIYA; }
+  if name == "Sinhala" { return PROP_U_SINHALA; }
+  if name == "Myanmar" { return PROP_U_MYANMAR; }
+  if name == "Khmer" { return PROP_U_KHMER; }
+  if name == "Lao" { return PROP_U_LAO; }
+  if name == "Tibetan" { return PROP_U_TIBETAN; }
+  if name == "Deseret" { return PROP_U_DESERET; }
+  if name == "Osage" { return PROP_U_OSAGE; }
+  if name == "Adlam" { return PROP_U_ADLAM; }
+  if name == "Warang_Citi" { return PROP_U_WARANG_CITI; }
+  if name == "Old_Italic" { return PROP_U_OLD_ITALIC; }
+  if name == "Gothic" { return PROP_U_GOTHIC; }
+  if name == "Old_Hungarian" { return PROP_U_OLD_HUNGARIAN; }
+  if name == "Old_Turkic" { return PROP_U_OLD_TURKIC; }
+  if name == "Linear_B" { return PROP_U_LINEAR_B; }
+  if name == "Cypriot" { return PROP_U_CYPRIOT; }
+  if name == "Cherokee" { return PROP_U_CHEROKEE; }
+  if name == "Cf" || name == "Format" { return PROP_U_CF; }
   return -1;
 }
 
@@ -324,6 +390,79 @@ fn fold_cp(cp: u32) -> u32 {
   if f == 8490u32 { return 107u32; }
   if f == 304u32 { return 105u32; }
   return f;
+}
+
+struct FoldSeq {
+  len: i32,
+  a: u32,
+  b: u32,
+  c: u32,
+  d: u32,
+}
+
+// Multi-code-point full case-folding expansions for common characters and
+// ligatures. Simple one-to-one folds come from std::unicode mappings.
+fn fold_expand(cp: u32) -> FoldSeq {
+  if cp == 223u32 || cp == 7838u32 { return FoldSeq(2, 115u32, 115u32, 0u32, 0u32); }
+  if cp == 304u32 { return FoldSeq(2, 105u32, 775u32, 0u32, 0u32); }
+  if cp == 329u32 { return FoldSeq(2, 700u32, 110u32, 0u32, 0u32); }
+  if cp == 496u32 { return FoldSeq(2, 106u32, 780u32, 0u32, 0u32); }
+  if cp == 912u32 { return FoldSeq(3, 953u32, 776u32, 769u32, 0u32); }
+  if cp == 944u32 { return FoldSeq(3, 965u32, 776u32, 769u32, 0u32); }
+  if cp == 1415u32 { return FoldSeq(2, 1381u32, 1410u32, 0u32, 0u32); }
+  if cp == 64256u32 { return FoldSeq(2, 102u32, 102u32, 0u32, 0u32); }
+  if cp == 64257u32 { return FoldSeq(2, 102u32, 105u32, 0u32, 0u32); }
+  if cp == 64258u32 { return FoldSeq(2, 102u32, 108u32, 0u32, 0u32); }
+  if cp == 64259u32 { return FoldSeq(3, 102u32, 102u32, 105u32, 0u32); }
+  if cp == 64260u32 { return FoldSeq(3, 102u32, 102u32, 108u32, 0u32); }
+  if cp == 64261u32 || cp == 64262u32 { return FoldSeq(2, 115u32, 116u32, 0u32, 0u32); }
+  if cp == 64275u32 { return FoldSeq(2, 1396u32, 1398u32, 0u32, 0u32); }
+  if cp == 64276u32 { return FoldSeq(2, 1396u32, 1381u32, 0u32, 0u32); }
+  if cp == 64277u32 { return FoldSeq(2, 1396u32, 1387u32, 0u32, 0u32); }
+  if cp == 64278u32 { return FoldSeq(2, 1406u32, 1398u32, 0u32, 0u32); }
+  if cp == 64279u32 { return FoldSeq(2, 1396u32, 1389u32, 0u32, 0u32); }
+  return FoldSeq(1, fold_cp(cp), 0u32, 0u32, 0u32);
+}
+
+fn fold_cp_string(cp: u32) -> str {
+  FoldSeq fs = fold_expand(cp);
+  if fs.len <= 1 {
+    return unicode::utf8_encode(fold_cp(cp));
+  }
+  str out = unicode::utf8_encode(fs.a);
+  if fs.len >= 2 { out = str_concat(out, unicode::utf8_encode(fs.b)); }
+  if fs.len >= 3 { out = str_concat(out, unicode::utf8_encode(fs.c)); }
+  if fs.len >= 4 { out = str_concat(out, unicode::utf8_encode(fs.d)); }
+  return out;
+}
+
+fn fold_range_string(s: str, start: i32, end: i32) -> str {
+  str out = "";
+  i32 p = start;
+  while p < end {
+    i32 bl = utf8_cp_len_at(s, p);
+    if bl <= 0 || p + bl > end { return ""; }
+    u32 cp = unicode::utf8_decode_at(s, p as usize);
+    out = str_concat(out, fold_cp_string(cp));
+    p = p + bl;
+  }
+  return out;
+}
+
+fn fold_text_match(need: str, s: str, start: i32, limit: i32) -> i32 {
+  i32 need_len = str_len(need) as i32;
+  if need_len == 0 { return 0; }
+  str got = "";
+  i32 p = start;
+  while p < limit && (str_len(got) as i32) < need_len {
+    i32 bl = utf8_cp_len_at(s, p);
+    if bl <= 0 || p + bl > limit { return -1; }
+    u32 cp = unicode::utf8_decode_at(s, p as usize);
+    got = str_concat(got, fold_cp_string(cp));
+    p = p + bl;
+  }
+  if got == need { return p - start; }
+  return -1;
 }
 
 fn upper_cp(cp: u32) -> u32 {
@@ -720,6 +859,303 @@ fn uprop_L(cp: u32) -> bool {
   if cp >= 65482u32 && cp <= 65487u32 { return true; }
   if cp >= 65490u32 && cp <= 65495u32 { return true; }
   if cp >= 65498u32 && cp <= 65500u32 { return true; }
+  if cp >= 65536u32 && cp <= 65547u32 { return true; }
+  if cp >= 65549u32 && cp <= 65574u32 { return true; }
+  if cp >= 65576u32 && cp <= 65594u32 { return true; }
+  if cp >= 65596u32 && cp <= 65597u32 { return true; }
+  if cp >= 65599u32 && cp <= 65613u32 { return true; }
+  if cp >= 65616u32 && cp <= 65629u32 { return true; }
+  if cp >= 65664u32 && cp <= 65786u32 { return true; }
+  if cp >= 66176u32 && cp <= 66204u32 { return true; }
+  if cp >= 66208u32 && cp <= 66256u32 { return true; }
+  if cp >= 66304u32 && cp <= 66335u32 { return true; }
+  if cp >= 66349u32 && cp <= 66368u32 { return true; }
+  if cp >= 66370u32 && cp <= 66377u32 { return true; }
+  if cp >= 66384u32 && cp <= 66421u32 { return true; }
+  if cp >= 66432u32 && cp <= 66461u32 { return true; }
+  if cp >= 66464u32 && cp <= 66499u32 { return true; }
+  if cp >= 66504u32 && cp <= 66511u32 { return true; }
+  if cp >= 66560u32 && cp <= 66717u32 { return true; }
+  if cp >= 66736u32 && cp <= 66771u32 { return true; }
+  if cp >= 66776u32 && cp <= 66811u32 { return true; }
+  if cp >= 66816u32 && cp <= 66855u32 { return true; }
+  if cp >= 66864u32 && cp <= 66915u32 { return true; }
+  if cp >= 66928u32 && cp <= 66938u32 { return true; }
+  if cp >= 66940u32 && cp <= 66954u32 { return true; }
+  if cp >= 66956u32 && cp <= 66962u32 { return true; }
+  if cp >= 66964u32 && cp <= 66965u32 { return true; }
+  if cp >= 66967u32 && cp <= 66977u32 { return true; }
+  if cp >= 66979u32 && cp <= 66993u32 { return true; }
+  if cp >= 66995u32 && cp <= 67001u32 { return true; }
+  if cp >= 67003u32 && cp <= 67004u32 { return true; }
+  if cp >= 67008u32 && cp <= 67059u32 { return true; }
+  if cp >= 67072u32 && cp <= 67382u32 { return true; }
+  if cp >= 67392u32 && cp <= 67413u32 { return true; }
+  if cp >= 67424u32 && cp <= 67431u32 { return true; }
+  if cp >= 67456u32 && cp <= 67461u32 { return true; }
+  if cp >= 67463u32 && cp <= 67504u32 { return true; }
+  if cp >= 67506u32 && cp <= 67514u32 { return true; }
+  if cp >= 67584u32 && cp <= 67589u32 { return true; }
+  if cp >= 67592u32 && cp <= 67592u32 { return true; }
+  if cp >= 67594u32 && cp <= 67637u32 { return true; }
+  if cp >= 67639u32 && cp <= 67640u32 { return true; }
+  if cp >= 67644u32 && cp <= 67644u32 { return true; }
+  if cp >= 67647u32 && cp <= 67669u32 { return true; }
+  if cp >= 67680u32 && cp <= 67702u32 { return true; }
+  if cp >= 67712u32 && cp <= 67742u32 { return true; }
+  if cp >= 67808u32 && cp <= 67826u32 { return true; }
+  if cp >= 67828u32 && cp <= 67829u32 { return true; }
+  if cp >= 67840u32 && cp <= 67861u32 { return true; }
+  if cp >= 67872u32 && cp <= 67897u32 { return true; }
+  if cp >= 67968u32 && cp <= 68023u32 { return true; }
+  if cp >= 68030u32 && cp <= 68031u32 { return true; }
+  if cp >= 68096u32 && cp <= 68096u32 { return true; }
+  if cp >= 68112u32 && cp <= 68115u32 { return true; }
+  if cp >= 68117u32 && cp <= 68119u32 { return true; }
+  if cp >= 68121u32 && cp <= 68149u32 { return true; }
+  if cp >= 68192u32 && cp <= 68220u32 { return true; }
+  if cp >= 68224u32 && cp <= 68252u32 { return true; }
+  if cp >= 68288u32 && cp <= 68295u32 { return true; }
+  if cp >= 68297u32 && cp <= 68324u32 { return true; }
+  if cp >= 68352u32 && cp <= 68405u32 { return true; }
+  if cp >= 68416u32 && cp <= 68437u32 { return true; }
+  if cp >= 68448u32 && cp <= 68466u32 { return true; }
+  if cp >= 68480u32 && cp <= 68497u32 { return true; }
+  if cp >= 68608u32 && cp <= 68680u32 { return true; }
+  if cp >= 68736u32 && cp <= 68786u32 { return true; }
+  if cp >= 68800u32 && cp <= 68850u32 { return true; }
+  if cp >= 68864u32 && cp <= 68899u32 { return true; }
+  if cp >= 68938u32 && cp <= 68965u32 { return true; }
+  if cp >= 68975u32 && cp <= 68997u32 { return true; }
+  if cp >= 69248u32 && cp <= 69289u32 { return true; }
+  if cp >= 69296u32 && cp <= 69297u32 { return true; }
+  if cp >= 69314u32 && cp <= 69316u32 { return true; }
+  if cp >= 69376u32 && cp <= 69404u32 { return true; }
+  if cp >= 69415u32 && cp <= 69415u32 { return true; }
+  if cp >= 69424u32 && cp <= 69445u32 { return true; }
+  if cp >= 69488u32 && cp <= 69505u32 { return true; }
+  if cp >= 69552u32 && cp <= 69572u32 { return true; }
+  if cp >= 69600u32 && cp <= 69622u32 { return true; }
+  if cp >= 69635u32 && cp <= 69687u32 { return true; }
+  if cp >= 69745u32 && cp <= 69746u32 { return true; }
+  if cp >= 69749u32 && cp <= 69749u32 { return true; }
+  if cp >= 69763u32 && cp <= 69807u32 { return true; }
+  if cp >= 69840u32 && cp <= 69864u32 { return true; }
+  if cp >= 69891u32 && cp <= 69926u32 { return true; }
+  if cp >= 69956u32 && cp <= 69956u32 { return true; }
+  if cp >= 69959u32 && cp <= 69959u32 { return true; }
+  if cp >= 69968u32 && cp <= 70002u32 { return true; }
+  if cp >= 70006u32 && cp <= 70006u32 { return true; }
+  if cp >= 70019u32 && cp <= 70066u32 { return true; }
+  if cp >= 70081u32 && cp <= 70084u32 { return true; }
+  if cp >= 70106u32 && cp <= 70106u32 { return true; }
+  if cp >= 70108u32 && cp <= 70108u32 { return true; }
+  if cp >= 70144u32 && cp <= 70161u32 { return true; }
+  if cp >= 70163u32 && cp <= 70187u32 { return true; }
+  if cp >= 70207u32 && cp <= 70208u32 { return true; }
+  if cp >= 70272u32 && cp <= 70278u32 { return true; }
+  if cp >= 70280u32 && cp <= 70280u32 { return true; }
+  if cp >= 70282u32 && cp <= 70285u32 { return true; }
+  if cp >= 70287u32 && cp <= 70301u32 { return true; }
+  if cp >= 70303u32 && cp <= 70312u32 { return true; }
+  if cp >= 70320u32 && cp <= 70366u32 { return true; }
+  if cp >= 70405u32 && cp <= 70412u32 { return true; }
+  if cp >= 70415u32 && cp <= 70416u32 { return true; }
+  if cp >= 70419u32 && cp <= 70440u32 { return true; }
+  if cp >= 70442u32 && cp <= 70448u32 { return true; }
+  if cp >= 70450u32 && cp <= 70451u32 { return true; }
+  if cp >= 70453u32 && cp <= 70457u32 { return true; }
+  if cp >= 70461u32 && cp <= 70461u32 { return true; }
+  if cp >= 70480u32 && cp <= 70480u32 { return true; }
+  if cp >= 70493u32 && cp <= 70497u32 { return true; }
+  if cp >= 70528u32 && cp <= 70537u32 { return true; }
+  if cp >= 70539u32 && cp <= 70539u32 { return true; }
+  if cp >= 70542u32 && cp <= 70542u32 { return true; }
+  if cp >= 70544u32 && cp <= 70581u32 { return true; }
+  if cp >= 70583u32 && cp <= 70583u32 { return true; }
+  if cp >= 70609u32 && cp <= 70609u32 { return true; }
+  if cp >= 70611u32 && cp <= 70611u32 { return true; }
+  if cp >= 70656u32 && cp <= 70708u32 { return true; }
+  if cp >= 70727u32 && cp <= 70730u32 { return true; }
+  if cp >= 70751u32 && cp <= 70753u32 { return true; }
+  if cp >= 70784u32 && cp <= 70831u32 { return true; }
+  if cp >= 70852u32 && cp <= 70853u32 { return true; }
+  if cp >= 70855u32 && cp <= 70855u32 { return true; }
+  if cp >= 71040u32 && cp <= 71086u32 { return true; }
+  if cp >= 71128u32 && cp <= 71131u32 { return true; }
+  if cp >= 71168u32 && cp <= 71215u32 { return true; }
+  if cp >= 71236u32 && cp <= 71236u32 { return true; }
+  if cp >= 71296u32 && cp <= 71338u32 { return true; }
+  if cp >= 71352u32 && cp <= 71352u32 { return true; }
+  if cp >= 71424u32 && cp <= 71450u32 { return true; }
+  if cp >= 71488u32 && cp <= 71494u32 { return true; }
+  if cp >= 71680u32 && cp <= 71723u32 { return true; }
+  if cp >= 71840u32 && cp <= 71903u32 { return true; }
+  if cp >= 71935u32 && cp <= 71942u32 { return true; }
+  if cp >= 71945u32 && cp <= 71945u32 { return true; }
+  if cp >= 71948u32 && cp <= 71955u32 { return true; }
+  if cp >= 71957u32 && cp <= 71958u32 { return true; }
+  if cp >= 71960u32 && cp <= 71983u32 { return true; }
+  if cp >= 71999u32 && cp <= 71999u32 { return true; }
+  if cp >= 72001u32 && cp <= 72001u32 { return true; }
+  if cp >= 72096u32 && cp <= 72103u32 { return true; }
+  if cp >= 72106u32 && cp <= 72144u32 { return true; }
+  if cp >= 72161u32 && cp <= 72161u32 { return true; }
+  if cp >= 72163u32 && cp <= 72163u32 { return true; }
+  if cp >= 72192u32 && cp <= 72192u32 { return true; }
+  if cp >= 72203u32 && cp <= 72242u32 { return true; }
+  if cp >= 72250u32 && cp <= 72250u32 { return true; }
+  if cp >= 72272u32 && cp <= 72272u32 { return true; }
+  if cp >= 72284u32 && cp <= 72329u32 { return true; }
+  if cp >= 72349u32 && cp <= 72349u32 { return true; }
+  if cp >= 72368u32 && cp <= 72440u32 { return true; }
+  if cp >= 72640u32 && cp <= 72672u32 { return true; }
+  if cp >= 72704u32 && cp <= 72712u32 { return true; }
+  if cp >= 72714u32 && cp <= 72750u32 { return true; }
+  if cp >= 72768u32 && cp <= 72768u32 { return true; }
+  if cp >= 72818u32 && cp <= 72847u32 { return true; }
+  if cp >= 72960u32 && cp <= 72966u32 { return true; }
+  if cp >= 72968u32 && cp <= 72969u32 { return true; }
+  if cp >= 72971u32 && cp <= 73008u32 { return true; }
+  if cp >= 73030u32 && cp <= 73030u32 { return true; }
+  if cp >= 73056u32 && cp <= 73061u32 { return true; }
+  if cp >= 73063u32 && cp <= 73064u32 { return true; }
+  if cp >= 73066u32 && cp <= 73097u32 { return true; }
+  if cp >= 73112u32 && cp <= 73112u32 { return true; }
+  if cp >= 73440u32 && cp <= 73458u32 { return true; }
+  if cp >= 73474u32 && cp <= 73474u32 { return true; }
+  if cp >= 73476u32 && cp <= 73488u32 { return true; }
+  if cp >= 73490u32 && cp <= 73523u32 { return true; }
+  if cp >= 73648u32 && cp <= 73648u32 { return true; }
+  if cp >= 73728u32 && cp <= 74649u32 { return true; }
+  if cp >= 74880u32 && cp <= 75075u32 { return true; }
+  if cp >= 77712u32 && cp <= 77808u32 { return true; }
+  if cp >= 77824u32 && cp <= 78895u32 { return true; }
+  if cp >= 78913u32 && cp <= 78918u32 { return true; }
+  if cp >= 78944u32 && cp <= 82938u32 { return true; }
+  if cp >= 82944u32 && cp <= 83526u32 { return true; }
+  if cp >= 90368u32 && cp <= 90397u32 { return true; }
+  if cp >= 92160u32 && cp <= 92728u32 { return true; }
+  if cp >= 92736u32 && cp <= 92766u32 { return true; }
+  if cp >= 92784u32 && cp <= 92862u32 { return true; }
+  if cp >= 92880u32 && cp <= 92909u32 { return true; }
+  if cp >= 92928u32 && cp <= 92975u32 { return true; }
+  if cp >= 92992u32 && cp <= 92995u32 { return true; }
+  if cp >= 93027u32 && cp <= 93047u32 { return true; }
+  if cp >= 93053u32 && cp <= 93071u32 { return true; }
+  if cp >= 93504u32 && cp <= 93548u32 { return true; }
+  if cp >= 93760u32 && cp <= 93823u32 { return true; }
+  if cp >= 93952u32 && cp <= 94026u32 { return true; }
+  if cp >= 94032u32 && cp <= 94032u32 { return true; }
+  if cp >= 94099u32 && cp <= 94111u32 { return true; }
+  if cp >= 94176u32 && cp <= 94177u32 { return true; }
+  if cp >= 94179u32 && cp <= 94179u32 { return true; }
+  if cp >= 94208u32 && cp <= 100343u32 { return true; }
+  if cp >= 100352u32 && cp <= 101589u32 { return true; }
+  if cp >= 101631u32 && cp <= 101640u32 { return true; }
+  if cp >= 110576u32 && cp <= 110579u32 { return true; }
+  if cp >= 110581u32 && cp <= 110587u32 { return true; }
+  if cp >= 110589u32 && cp <= 110590u32 { return true; }
+  if cp >= 110592u32 && cp <= 110882u32 { return true; }
+  if cp >= 110898u32 && cp <= 110898u32 { return true; }
+  if cp >= 110928u32 && cp <= 110930u32 { return true; }
+  if cp >= 110933u32 && cp <= 110933u32 { return true; }
+  if cp >= 110948u32 && cp <= 110951u32 { return true; }
+  if cp >= 110960u32 && cp <= 111355u32 { return true; }
+  if cp >= 113664u32 && cp <= 113770u32 { return true; }
+  if cp >= 113776u32 && cp <= 113788u32 { return true; }
+  if cp >= 113792u32 && cp <= 113800u32 { return true; }
+  if cp >= 113808u32 && cp <= 113817u32 { return true; }
+  if cp >= 119808u32 && cp <= 119892u32 { return true; }
+  if cp >= 119894u32 && cp <= 119964u32 { return true; }
+  if cp >= 119966u32 && cp <= 119967u32 { return true; }
+  if cp >= 119970u32 && cp <= 119970u32 { return true; }
+  if cp >= 119973u32 && cp <= 119974u32 { return true; }
+  if cp >= 119977u32 && cp <= 119980u32 { return true; }
+  if cp >= 119982u32 && cp <= 119993u32 { return true; }
+  if cp >= 119995u32 && cp <= 119995u32 { return true; }
+  if cp >= 119997u32 && cp <= 120003u32 { return true; }
+  if cp >= 120005u32 && cp <= 120069u32 { return true; }
+  if cp >= 120071u32 && cp <= 120074u32 { return true; }
+  if cp >= 120077u32 && cp <= 120084u32 { return true; }
+  if cp >= 120086u32 && cp <= 120092u32 { return true; }
+  if cp >= 120094u32 && cp <= 120121u32 { return true; }
+  if cp >= 120123u32 && cp <= 120126u32 { return true; }
+  if cp >= 120128u32 && cp <= 120132u32 { return true; }
+  if cp >= 120134u32 && cp <= 120134u32 { return true; }
+  if cp >= 120138u32 && cp <= 120144u32 { return true; }
+  if cp >= 120146u32 && cp <= 120485u32 { return true; }
+  if cp >= 120488u32 && cp <= 120512u32 { return true; }
+  if cp >= 120514u32 && cp <= 120538u32 { return true; }
+  if cp >= 120540u32 && cp <= 120570u32 { return true; }
+  if cp >= 120572u32 && cp <= 120596u32 { return true; }
+  if cp >= 120598u32 && cp <= 120628u32 { return true; }
+  if cp >= 120630u32 && cp <= 120654u32 { return true; }
+  if cp >= 120656u32 && cp <= 120686u32 { return true; }
+  if cp >= 120688u32 && cp <= 120712u32 { return true; }
+  if cp >= 120714u32 && cp <= 120744u32 { return true; }
+  if cp >= 120746u32 && cp <= 120770u32 { return true; }
+  if cp >= 120772u32 && cp <= 120779u32 { return true; }
+  if cp >= 122624u32 && cp <= 122654u32 { return true; }
+  if cp >= 122661u32 && cp <= 122666u32 { return true; }
+  if cp >= 122928u32 && cp <= 122989u32 { return true; }
+  if cp >= 123136u32 && cp <= 123180u32 { return true; }
+  if cp >= 123191u32 && cp <= 123197u32 { return true; }
+  if cp >= 123214u32 && cp <= 123214u32 { return true; }
+  if cp >= 123536u32 && cp <= 123565u32 { return true; }
+  if cp >= 123584u32 && cp <= 123627u32 { return true; }
+  if cp >= 124112u32 && cp <= 124139u32 { return true; }
+  if cp >= 124368u32 && cp <= 124397u32 { return true; }
+  if cp >= 124400u32 && cp <= 124400u32 { return true; }
+  if cp >= 124896u32 && cp <= 124902u32 { return true; }
+  if cp >= 124904u32 && cp <= 124907u32 { return true; }
+  if cp >= 124909u32 && cp <= 124910u32 { return true; }
+  if cp >= 124912u32 && cp <= 124926u32 { return true; }
+  if cp >= 124928u32 && cp <= 125124u32 { return true; }
+  if cp >= 125184u32 && cp <= 125251u32 { return true; }
+  if cp >= 125259u32 && cp <= 125259u32 { return true; }
+  if cp >= 126464u32 && cp <= 126467u32 { return true; }
+  if cp >= 126469u32 && cp <= 126495u32 { return true; }
+  if cp >= 126497u32 && cp <= 126498u32 { return true; }
+  if cp >= 126500u32 && cp <= 126500u32 { return true; }
+  if cp >= 126503u32 && cp <= 126503u32 { return true; }
+  if cp >= 126505u32 && cp <= 126514u32 { return true; }
+  if cp >= 126516u32 && cp <= 126519u32 { return true; }
+  if cp >= 126521u32 && cp <= 126521u32 { return true; }
+  if cp >= 126523u32 && cp <= 126523u32 { return true; }
+  if cp >= 126530u32 && cp <= 126530u32 { return true; }
+  if cp >= 126535u32 && cp <= 126535u32 { return true; }
+  if cp >= 126537u32 && cp <= 126537u32 { return true; }
+  if cp >= 126539u32 && cp <= 126539u32 { return true; }
+  if cp >= 126541u32 && cp <= 126543u32 { return true; }
+  if cp >= 126545u32 && cp <= 126546u32 { return true; }
+  if cp >= 126548u32 && cp <= 126548u32 { return true; }
+  if cp >= 126551u32 && cp <= 126551u32 { return true; }
+  if cp >= 126553u32 && cp <= 126553u32 { return true; }
+  if cp >= 126555u32 && cp <= 126555u32 { return true; }
+  if cp >= 126557u32 && cp <= 126557u32 { return true; }
+  if cp >= 126559u32 && cp <= 126559u32 { return true; }
+  if cp >= 126561u32 && cp <= 126562u32 { return true; }
+  if cp >= 126564u32 && cp <= 126564u32 { return true; }
+  if cp >= 126567u32 && cp <= 126570u32 { return true; }
+  if cp >= 126572u32 && cp <= 126578u32 { return true; }
+  if cp >= 126580u32 && cp <= 126583u32 { return true; }
+  if cp >= 126585u32 && cp <= 126588u32 { return true; }
+  if cp >= 126590u32 && cp <= 126590u32 { return true; }
+  if cp >= 126592u32 && cp <= 126601u32 { return true; }
+  if cp >= 126603u32 && cp <= 126619u32 { return true; }
+  if cp >= 126625u32 && cp <= 126627u32 { return true; }
+  if cp >= 126629u32 && cp <= 126633u32 { return true; }
+  if cp >= 126635u32 && cp <= 126651u32 { return true; }
+  if cp >= 131072u32 && cp <= 173791u32 { return true; }
+  if cp >= 173824u32 && cp <= 177977u32 { return true; }
+  if cp >= 177984u32 && cp <= 178205u32 { return true; }
+  if cp >= 178208u32 && cp <= 183969u32 { return true; }
+  if cp >= 183984u32 && cp <= 191456u32 { return true; }
+  if cp >= 191472u32 && cp <= 192093u32 { return true; }
+  if cp >= 194560u32 && cp <= 195101u32 { return true; }
+  if cp >= 196608u32 && cp <= 201546u32 { return true; }
+  if cp >= 201552u32 && cp <= 205743u32 { return true; }
   return false;
 }
 
@@ -791,6 +1227,83 @@ fn uprop_N(cp: u32) -> bool {
   if cp >= 43600u32 && cp <= 43609u32 { return true; }
   if cp >= 44016u32 && cp <= 44025u32 { return true; }
   if cp >= 65296u32 && cp <= 65305u32 { return true; }
+  if cp >= 65799u32 && cp <= 65843u32 { return true; }
+  if cp >= 65856u32 && cp <= 65912u32 { return true; }
+  if cp >= 65930u32 && cp <= 65931u32 { return true; }
+  if cp >= 66273u32 && cp <= 66299u32 { return true; }
+  if cp >= 66336u32 && cp <= 66339u32 { return true; }
+  if cp >= 66369u32 && cp <= 66369u32 { return true; }
+  if cp >= 66378u32 && cp <= 66378u32 { return true; }
+  if cp >= 66513u32 && cp <= 66517u32 { return true; }
+  if cp >= 66720u32 && cp <= 66729u32 { return true; }
+  if cp >= 67672u32 && cp <= 67679u32 { return true; }
+  if cp >= 67705u32 && cp <= 67711u32 { return true; }
+  if cp >= 67751u32 && cp <= 67759u32 { return true; }
+  if cp >= 67835u32 && cp <= 67839u32 { return true; }
+  if cp >= 67862u32 && cp <= 67867u32 { return true; }
+  if cp >= 68028u32 && cp <= 68029u32 { return true; }
+  if cp >= 68032u32 && cp <= 68047u32 { return true; }
+  if cp >= 68050u32 && cp <= 68095u32 { return true; }
+  if cp >= 68160u32 && cp <= 68168u32 { return true; }
+  if cp >= 68221u32 && cp <= 68222u32 { return true; }
+  if cp >= 68253u32 && cp <= 68255u32 { return true; }
+  if cp >= 68331u32 && cp <= 68335u32 { return true; }
+  if cp >= 68440u32 && cp <= 68447u32 { return true; }
+  if cp >= 68472u32 && cp <= 68479u32 { return true; }
+  if cp >= 68521u32 && cp <= 68527u32 { return true; }
+  if cp >= 68858u32 && cp <= 68863u32 { return true; }
+  if cp >= 68912u32 && cp <= 68921u32 { return true; }
+  if cp >= 68928u32 && cp <= 68937u32 { return true; }
+  if cp >= 69216u32 && cp <= 69246u32 { return true; }
+  if cp >= 69405u32 && cp <= 69414u32 { return true; }
+  if cp >= 69457u32 && cp <= 69460u32 { return true; }
+  if cp >= 69573u32 && cp <= 69579u32 { return true; }
+  if cp >= 69714u32 && cp <= 69743u32 { return true; }
+  if cp >= 69872u32 && cp <= 69881u32 { return true; }
+  if cp >= 69942u32 && cp <= 69951u32 { return true; }
+  if cp >= 70096u32 && cp <= 70105u32 { return true; }
+  if cp >= 70113u32 && cp <= 70132u32 { return true; }
+  if cp >= 70384u32 && cp <= 70393u32 { return true; }
+  if cp >= 70736u32 && cp <= 70745u32 { return true; }
+  if cp >= 70864u32 && cp <= 70873u32 { return true; }
+  if cp >= 71248u32 && cp <= 71257u32 { return true; }
+  if cp >= 71360u32 && cp <= 71369u32 { return true; }
+  if cp >= 71376u32 && cp <= 71395u32 { return true; }
+  if cp >= 71472u32 && cp <= 71483u32 { return true; }
+  if cp >= 71904u32 && cp <= 71922u32 { return true; }
+  if cp >= 72016u32 && cp <= 72025u32 { return true; }
+  if cp >= 72688u32 && cp <= 72697u32 { return true; }
+  if cp >= 72784u32 && cp <= 72812u32 { return true; }
+  if cp >= 73040u32 && cp <= 73049u32 { return true; }
+  if cp >= 73120u32 && cp <= 73129u32 { return true; }
+  if cp >= 73552u32 && cp <= 73561u32 { return true; }
+  if cp >= 73664u32 && cp <= 73684u32 { return true; }
+  if cp >= 74752u32 && cp <= 74862u32 { return true; }
+  if cp >= 90416u32 && cp <= 90425u32 { return true; }
+  if cp >= 92768u32 && cp <= 92777u32 { return true; }
+  if cp >= 92864u32 && cp <= 92873u32 { return true; }
+  if cp >= 93008u32 && cp <= 93017u32 { return true; }
+  if cp >= 93019u32 && cp <= 93025u32 { return true; }
+  if cp >= 93552u32 && cp <= 93561u32 { return true; }
+  if cp >= 93824u32 && cp <= 93846u32 { return true; }
+  if cp >= 118000u32 && cp <= 118009u32 { return true; }
+  if cp >= 119488u32 && cp <= 119507u32 { return true; }
+  if cp >= 119520u32 && cp <= 119539u32 { return true; }
+  if cp >= 119648u32 && cp <= 119672u32 { return true; }
+  if cp >= 120782u32 && cp <= 120831u32 { return true; }
+  if cp >= 123200u32 && cp <= 123209u32 { return true; }
+  if cp >= 123632u32 && cp <= 123641u32 { return true; }
+  if cp >= 124144u32 && cp <= 124153u32 { return true; }
+  if cp >= 124401u32 && cp <= 124410u32 { return true; }
+  if cp >= 125127u32 && cp <= 125135u32 { return true; }
+  if cp >= 125264u32 && cp <= 125273u32 { return true; }
+  if cp >= 126065u32 && cp <= 126123u32 { return true; }
+  if cp >= 126125u32 && cp <= 126127u32 { return true; }
+  if cp >= 126129u32 && cp <= 126132u32 { return true; }
+  if cp >= 126209u32 && cp <= 126253u32 { return true; }
+  if cp >= 126255u32 && cp <= 126269u32 { return true; }
+  if cp >= 127232u32 && cp <= 127244u32 { return true; }
+  if cp >= 130032u32 && cp <= 130041u32 { return true; }
   return false;
 }
 
@@ -929,6 +1442,70 @@ fn uprop_P(cp: u32) -> bool {
   if cp == 65371u32 { return true; }
   if cp == 65373u32 { return true; }
   if cp >= 65375u32 && cp <= 65381u32 { return true; }
+  if cp >= 65792u32 && cp <= 65794u32 { return true; }
+  if cp >= 66463u32 && cp <= 66463u32 { return true; }
+  if cp >= 66512u32 && cp <= 66512u32 { return true; }
+  if cp >= 66927u32 && cp <= 66927u32 { return true; }
+  if cp >= 67671u32 && cp <= 67671u32 { return true; }
+  if cp >= 67871u32 && cp <= 67871u32 { return true; }
+  if cp >= 67903u32 && cp <= 67903u32 { return true; }
+  if cp >= 68176u32 && cp <= 68184u32 { return true; }
+  if cp >= 68223u32 && cp <= 68223u32 { return true; }
+  if cp >= 68336u32 && cp <= 68342u32 { return true; }
+  if cp >= 68409u32 && cp <= 68415u32 { return true; }
+  if cp >= 68505u32 && cp <= 68508u32 { return true; }
+  if cp >= 68974u32 && cp <= 68974u32 { return true; }
+  if cp >= 69293u32 && cp <= 69293u32 { return true; }
+  if cp >= 69461u32 && cp <= 69465u32 { return true; }
+  if cp >= 69510u32 && cp <= 69513u32 { return true; }
+  if cp >= 69703u32 && cp <= 69709u32 { return true; }
+  if cp >= 69819u32 && cp <= 69820u32 { return true; }
+  if cp >= 69822u32 && cp <= 69825u32 { return true; }
+  if cp >= 69952u32 && cp <= 69955u32 { return true; }
+  if cp >= 70004u32 && cp <= 70005u32 { return true; }
+  if cp >= 70085u32 && cp <= 70088u32 { return true; }
+  if cp >= 70093u32 && cp <= 70093u32 { return true; }
+  if cp >= 70107u32 && cp <= 70107u32 { return true; }
+  if cp >= 70109u32 && cp <= 70111u32 { return true; }
+  if cp >= 70200u32 && cp <= 70205u32 { return true; }
+  if cp >= 70313u32 && cp <= 70313u32 { return true; }
+  if cp >= 70612u32 && cp <= 70613u32 { return true; }
+  if cp >= 70615u32 && cp <= 70616u32 { return true; }
+  if cp >= 70731u32 && cp <= 70735u32 { return true; }
+  if cp >= 70746u32 && cp <= 70747u32 { return true; }
+  if cp >= 70749u32 && cp <= 70749u32 { return true; }
+  if cp >= 70854u32 && cp <= 70854u32 { return true; }
+  if cp >= 71105u32 && cp <= 71127u32 { return true; }
+  if cp >= 71233u32 && cp <= 71235u32 { return true; }
+  if cp >= 71264u32 && cp <= 71276u32 { return true; }
+  if cp >= 71353u32 && cp <= 71353u32 { return true; }
+  if cp >= 71484u32 && cp <= 71486u32 { return true; }
+  if cp >= 71739u32 && cp <= 71739u32 { return true; }
+  if cp >= 72004u32 && cp <= 72006u32 { return true; }
+  if cp >= 72162u32 && cp <= 72162u32 { return true; }
+  if cp >= 72255u32 && cp <= 72262u32 { return true; }
+  if cp >= 72346u32 && cp <= 72348u32 { return true; }
+  if cp >= 72350u32 && cp <= 72354u32 { return true; }
+  if cp >= 72448u32 && cp <= 72457u32 { return true; }
+  if cp >= 72673u32 && cp <= 72673u32 { return true; }
+  if cp >= 72769u32 && cp <= 72773u32 { return true; }
+  if cp >= 72816u32 && cp <= 72817u32 { return true; }
+  if cp >= 73463u32 && cp <= 73464u32 { return true; }
+  if cp >= 73539u32 && cp <= 73551u32 { return true; }
+  if cp >= 73727u32 && cp <= 73727u32 { return true; }
+  if cp >= 74864u32 && cp <= 74868u32 { return true; }
+  if cp >= 77809u32 && cp <= 77810u32 { return true; }
+  if cp >= 92782u32 && cp <= 92783u32 { return true; }
+  if cp >= 92917u32 && cp <= 92917u32 { return true; }
+  if cp >= 92983u32 && cp <= 92987u32 { return true; }
+  if cp >= 92996u32 && cp <= 92996u32 { return true; }
+  if cp >= 93549u32 && cp <= 93551u32 { return true; }
+  if cp >= 93847u32 && cp <= 93850u32 { return true; }
+  if cp >= 94178u32 && cp <= 94178u32 { return true; }
+  if cp >= 113823u32 && cp <= 113823u32 { return true; }
+  if cp >= 121479u32 && cp <= 121483u32 { return true; }
+  if cp >= 124415u32 && cp <= 124415u32 { return true; }
+  if cp >= 125278u32 && cp <= 125279u32 { return true; }
   return false;
 }
 
@@ -1085,6 +1662,90 @@ fn uprop_S(cp: u32) -> bool {
   if cp >= 65504u32 && cp <= 65510u32 { return true; }
   if cp >= 65512u32 && cp <= 65518u32 { return true; }
   if cp >= 65532u32 && cp <= 65533u32 { return true; }
+  if cp >= 65847u32 && cp <= 65855u32 { return true; }
+  if cp >= 65913u32 && cp <= 65929u32 { return true; }
+  if cp >= 65932u32 && cp <= 65934u32 { return true; }
+  if cp >= 65936u32 && cp <= 65948u32 { return true; }
+  if cp >= 65952u32 && cp <= 65952u32 { return true; }
+  if cp >= 66000u32 && cp <= 66044u32 { return true; }
+  if cp >= 67703u32 && cp <= 67704u32 { return true; }
+  if cp >= 68296u32 && cp <= 68296u32 { return true; }
+  if cp >= 69006u32 && cp <= 69007u32 { return true; }
+  if cp >= 71487u32 && cp <= 71487u32 { return true; }
+  if cp >= 73685u32 && cp <= 73713u32 { return true; }
+  if cp >= 92988u32 && cp <= 92991u32 { return true; }
+  if cp >= 92997u32 && cp <= 92997u32 { return true; }
+  if cp >= 113820u32 && cp <= 113820u32 { return true; }
+  if cp >= 117760u32 && cp <= 117999u32 { return true; }
+  if cp >= 118016u32 && cp <= 118451u32 { return true; }
+  if cp >= 118608u32 && cp <= 118723u32 { return true; }
+  if cp >= 118784u32 && cp <= 119029u32 { return true; }
+  if cp >= 119040u32 && cp <= 119078u32 { return true; }
+  if cp >= 119081u32 && cp <= 119140u32 { return true; }
+  if cp >= 119146u32 && cp <= 119148u32 { return true; }
+  if cp >= 119171u32 && cp <= 119172u32 { return true; }
+  if cp >= 119180u32 && cp <= 119209u32 { return true; }
+  if cp >= 119214u32 && cp <= 119274u32 { return true; }
+  if cp >= 119296u32 && cp <= 119361u32 { return true; }
+  if cp >= 119365u32 && cp <= 119365u32 { return true; }
+  if cp >= 119552u32 && cp <= 119638u32 { return true; }
+  if cp >= 120513u32 && cp <= 120513u32 { return true; }
+  if cp >= 120539u32 && cp <= 120539u32 { return true; }
+  if cp >= 120571u32 && cp <= 120571u32 { return true; }
+  if cp >= 120597u32 && cp <= 120597u32 { return true; }
+  if cp >= 120629u32 && cp <= 120629u32 { return true; }
+  if cp >= 120655u32 && cp <= 120655u32 { return true; }
+  if cp >= 120687u32 && cp <= 120687u32 { return true; }
+  if cp >= 120713u32 && cp <= 120713u32 { return true; }
+  if cp >= 120745u32 && cp <= 120745u32 { return true; }
+  if cp >= 120771u32 && cp <= 120771u32 { return true; }
+  if cp >= 120832u32 && cp <= 121343u32 { return true; }
+  if cp >= 121399u32 && cp <= 121402u32 { return true; }
+  if cp >= 121453u32 && cp <= 121460u32 { return true; }
+  if cp >= 121462u32 && cp <= 121475u32 { return true; }
+  if cp >= 121477u32 && cp <= 121478u32 { return true; }
+  if cp >= 123215u32 && cp <= 123215u32 { return true; }
+  if cp >= 123647u32 && cp <= 123647u32 { return true; }
+  if cp >= 126124u32 && cp <= 126124u32 { return true; }
+  if cp >= 126128u32 && cp <= 126128u32 { return true; }
+  if cp >= 126254u32 && cp <= 126254u32 { return true; }
+  if cp >= 126704u32 && cp <= 126705u32 { return true; }
+  if cp >= 126976u32 && cp <= 127019u32 { return true; }
+  if cp >= 127024u32 && cp <= 127123u32 { return true; }
+  if cp >= 127136u32 && cp <= 127150u32 { return true; }
+  if cp >= 127153u32 && cp <= 127167u32 { return true; }
+  if cp >= 127169u32 && cp <= 127183u32 { return true; }
+  if cp >= 127185u32 && cp <= 127221u32 { return true; }
+  if cp >= 127245u32 && cp <= 127405u32 { return true; }
+  if cp >= 127462u32 && cp <= 127490u32 { return true; }
+  if cp >= 127504u32 && cp <= 127547u32 { return true; }
+  if cp >= 127552u32 && cp <= 127560u32 { return true; }
+  if cp >= 127568u32 && cp <= 127569u32 { return true; }
+  if cp >= 127584u32 && cp <= 127589u32 { return true; }
+  if cp >= 127744u32 && cp <= 128727u32 { return true; }
+  if cp >= 128732u32 && cp <= 128748u32 { return true; }
+  if cp >= 128752u32 && cp <= 128764u32 { return true; }
+  if cp >= 128768u32 && cp <= 128886u32 { return true; }
+  if cp >= 128891u32 && cp <= 128985u32 { return true; }
+  if cp >= 128992u32 && cp <= 129003u32 { return true; }
+  if cp >= 129008u32 && cp <= 129008u32 { return true; }
+  if cp >= 129024u32 && cp <= 129035u32 { return true; }
+  if cp >= 129040u32 && cp <= 129095u32 { return true; }
+  if cp >= 129104u32 && cp <= 129113u32 { return true; }
+  if cp >= 129120u32 && cp <= 129159u32 { return true; }
+  if cp >= 129168u32 && cp <= 129197u32 { return true; }
+  if cp >= 129200u32 && cp <= 129211u32 { return true; }
+  if cp >= 129216u32 && cp <= 129217u32 { return true; }
+  if cp >= 129280u32 && cp <= 129619u32 { return true; }
+  if cp >= 129632u32 && cp <= 129645u32 { return true; }
+  if cp >= 129648u32 && cp <= 129660u32 { return true; }
+  if cp >= 129664u32 && cp <= 129673u32 { return true; }
+  if cp >= 129679u32 && cp <= 129734u32 { return true; }
+  if cp >= 129742u32 && cp <= 129756u32 { return true; }
+  if cp >= 129759u32 && cp <= 129769u32 { return true; }
+  if cp >= 129776u32 && cp <= 129784u32 { return true; }
+  if cp >= 129792u32 && cp <= 129938u32 { return true; }
+  if cp >= 129940u32 && cp <= 130031u32 { return true; }
   return false;
 }
 
@@ -1291,6 +1952,137 @@ fn uprop_M(cp: u32) -> bool {
   if cp == 64286u32 { return true; }
   if cp >= 65024u32 && cp <= 65039u32 { return true; }
   if cp >= 65056u32 && cp <= 65071u32 { return true; }
+  if cp >= 66045u32 && cp <= 66045u32 { return true; }
+  if cp >= 66272u32 && cp <= 66272u32 { return true; }
+  if cp >= 66422u32 && cp <= 66426u32 { return true; }
+  if cp >= 68097u32 && cp <= 68099u32 { return true; }
+  if cp >= 68101u32 && cp <= 68102u32 { return true; }
+  if cp >= 68108u32 && cp <= 68111u32 { return true; }
+  if cp >= 68152u32 && cp <= 68154u32 { return true; }
+  if cp >= 68159u32 && cp <= 68159u32 { return true; }
+  if cp >= 68325u32 && cp <= 68326u32 { return true; }
+  if cp >= 68900u32 && cp <= 68903u32 { return true; }
+  if cp >= 68969u32 && cp <= 68973u32 { return true; }
+  if cp >= 69291u32 && cp <= 69292u32 { return true; }
+  if cp >= 69372u32 && cp <= 69375u32 { return true; }
+  if cp >= 69446u32 && cp <= 69456u32 { return true; }
+  if cp >= 69506u32 && cp <= 69509u32 { return true; }
+  if cp >= 69632u32 && cp <= 69634u32 { return true; }
+  if cp >= 69688u32 && cp <= 69702u32 { return true; }
+  if cp >= 69744u32 && cp <= 69744u32 { return true; }
+  if cp >= 69747u32 && cp <= 69748u32 { return true; }
+  if cp >= 69759u32 && cp <= 69762u32 { return true; }
+  if cp >= 69808u32 && cp <= 69818u32 { return true; }
+  if cp >= 69826u32 && cp <= 69826u32 { return true; }
+  if cp >= 69888u32 && cp <= 69890u32 { return true; }
+  if cp >= 69927u32 && cp <= 69940u32 { return true; }
+  if cp >= 69957u32 && cp <= 69958u32 { return true; }
+  if cp >= 70003u32 && cp <= 70003u32 { return true; }
+  if cp >= 70016u32 && cp <= 70018u32 { return true; }
+  if cp >= 70067u32 && cp <= 70080u32 { return true; }
+  if cp >= 70089u32 && cp <= 70092u32 { return true; }
+  if cp >= 70094u32 && cp <= 70095u32 { return true; }
+  if cp >= 70188u32 && cp <= 70199u32 { return true; }
+  if cp >= 70206u32 && cp <= 70206u32 { return true; }
+  if cp >= 70209u32 && cp <= 70209u32 { return true; }
+  if cp >= 70367u32 && cp <= 70378u32 { return true; }
+  if cp >= 70400u32 && cp <= 70403u32 { return true; }
+  if cp >= 70459u32 && cp <= 70460u32 { return true; }
+  if cp >= 70462u32 && cp <= 70468u32 { return true; }
+  if cp >= 70471u32 && cp <= 70472u32 { return true; }
+  if cp >= 70475u32 && cp <= 70477u32 { return true; }
+  if cp >= 70487u32 && cp <= 70487u32 { return true; }
+  if cp >= 70498u32 && cp <= 70499u32 { return true; }
+  if cp >= 70502u32 && cp <= 70508u32 { return true; }
+  if cp >= 70512u32 && cp <= 70516u32 { return true; }
+  if cp >= 70584u32 && cp <= 70592u32 { return true; }
+  if cp >= 70594u32 && cp <= 70594u32 { return true; }
+  if cp >= 70597u32 && cp <= 70597u32 { return true; }
+  if cp >= 70599u32 && cp <= 70602u32 { return true; }
+  if cp >= 70604u32 && cp <= 70608u32 { return true; }
+  if cp >= 70610u32 && cp <= 70610u32 { return true; }
+  if cp >= 70625u32 && cp <= 70626u32 { return true; }
+  if cp >= 70709u32 && cp <= 70726u32 { return true; }
+  if cp >= 70750u32 && cp <= 70750u32 { return true; }
+  if cp >= 70832u32 && cp <= 70851u32 { return true; }
+  if cp >= 71087u32 && cp <= 71093u32 { return true; }
+  if cp >= 71096u32 && cp <= 71104u32 { return true; }
+  if cp >= 71132u32 && cp <= 71133u32 { return true; }
+  if cp >= 71216u32 && cp <= 71232u32 { return true; }
+  if cp >= 71339u32 && cp <= 71351u32 { return true; }
+  if cp >= 71453u32 && cp <= 71467u32 { return true; }
+  if cp >= 71724u32 && cp <= 71738u32 { return true; }
+  if cp >= 71984u32 && cp <= 71989u32 { return true; }
+  if cp >= 71991u32 && cp <= 71992u32 { return true; }
+  if cp >= 71995u32 && cp <= 71998u32 { return true; }
+  if cp >= 72000u32 && cp <= 72000u32 { return true; }
+  if cp >= 72002u32 && cp <= 72003u32 { return true; }
+  if cp >= 72145u32 && cp <= 72151u32 { return true; }
+  if cp >= 72154u32 && cp <= 72160u32 { return true; }
+  if cp >= 72164u32 && cp <= 72164u32 { return true; }
+  if cp >= 72193u32 && cp <= 72202u32 { return true; }
+  if cp >= 72243u32 && cp <= 72249u32 { return true; }
+  if cp >= 72251u32 && cp <= 72254u32 { return true; }
+  if cp >= 72263u32 && cp <= 72263u32 { return true; }
+  if cp >= 72273u32 && cp <= 72283u32 { return true; }
+  if cp >= 72330u32 && cp <= 72345u32 { return true; }
+  if cp >= 72751u32 && cp <= 72758u32 { return true; }
+  if cp >= 72760u32 && cp <= 72767u32 { return true; }
+  if cp >= 72850u32 && cp <= 72871u32 { return true; }
+  if cp >= 72873u32 && cp <= 72886u32 { return true; }
+  if cp >= 73009u32 && cp <= 73014u32 { return true; }
+  if cp >= 73018u32 && cp <= 73018u32 { return true; }
+  if cp >= 73020u32 && cp <= 73021u32 { return true; }
+  if cp >= 73023u32 && cp <= 73029u32 { return true; }
+  if cp >= 73031u32 && cp <= 73031u32 { return true; }
+  if cp >= 73098u32 && cp <= 73102u32 { return true; }
+  if cp >= 73104u32 && cp <= 73105u32 { return true; }
+  if cp >= 73107u32 && cp <= 73111u32 { return true; }
+  if cp >= 73459u32 && cp <= 73462u32 { return true; }
+  if cp >= 73472u32 && cp <= 73473u32 { return true; }
+  if cp >= 73475u32 && cp <= 73475u32 { return true; }
+  if cp >= 73524u32 && cp <= 73530u32 { return true; }
+  if cp >= 73534u32 && cp <= 73538u32 { return true; }
+  if cp >= 73562u32 && cp <= 73562u32 { return true; }
+  if cp >= 78912u32 && cp <= 78912u32 { return true; }
+  if cp >= 78919u32 && cp <= 78933u32 { return true; }
+  if cp >= 90398u32 && cp <= 90415u32 { return true; }
+  if cp >= 92912u32 && cp <= 92916u32 { return true; }
+  if cp >= 92976u32 && cp <= 92982u32 { return true; }
+  if cp >= 94031u32 && cp <= 94031u32 { return true; }
+  if cp >= 94033u32 && cp <= 94087u32 { return true; }
+  if cp >= 94095u32 && cp <= 94098u32 { return true; }
+  if cp >= 94180u32 && cp <= 94180u32 { return true; }
+  if cp >= 94192u32 && cp <= 94193u32 { return true; }
+  if cp >= 113821u32 && cp <= 113822u32 { return true; }
+  if cp >= 118528u32 && cp <= 118573u32 { return true; }
+  if cp >= 118576u32 && cp <= 118598u32 { return true; }
+  if cp >= 119141u32 && cp <= 119145u32 { return true; }
+  if cp >= 119149u32 && cp <= 119154u32 { return true; }
+  if cp >= 119163u32 && cp <= 119170u32 { return true; }
+  if cp >= 119173u32 && cp <= 119179u32 { return true; }
+  if cp >= 119210u32 && cp <= 119213u32 { return true; }
+  if cp >= 119362u32 && cp <= 119364u32 { return true; }
+  if cp >= 121344u32 && cp <= 121398u32 { return true; }
+  if cp >= 121403u32 && cp <= 121452u32 { return true; }
+  if cp >= 121461u32 && cp <= 121461u32 { return true; }
+  if cp >= 121476u32 && cp <= 121476u32 { return true; }
+  if cp >= 121499u32 && cp <= 121503u32 { return true; }
+  if cp >= 121505u32 && cp <= 121519u32 { return true; }
+  if cp >= 122880u32 && cp <= 122886u32 { return true; }
+  if cp >= 122888u32 && cp <= 122904u32 { return true; }
+  if cp >= 122907u32 && cp <= 122913u32 { return true; }
+  if cp >= 122915u32 && cp <= 122916u32 { return true; }
+  if cp >= 122918u32 && cp <= 122922u32 { return true; }
+  if cp >= 123023u32 && cp <= 123023u32 { return true; }
+  if cp >= 123184u32 && cp <= 123190u32 { return true; }
+  if cp >= 123566u32 && cp <= 123566u32 { return true; }
+  if cp >= 123628u32 && cp <= 123631u32 { return true; }
+  if cp >= 124140u32 && cp <= 124143u32 { return true; }
+  if cp >= 124398u32 && cp <= 124399u32 { return true; }
+  if cp >= 125136u32 && cp <= 125142u32 { return true; }
+  if cp >= 125252u32 && cp <= 125258u32 { return true; }
+  if cp >= 917760u32 && cp <= 917999u32 { return true; }
   return false;
 }
 
@@ -1332,6 +2124,40 @@ fn uprop_ND(cp: u32) -> bool {
   if cp >= 43600u32 && cp <= 43609u32 { return true; }
   if cp >= 44016u32 && cp <= 44025u32 { return true; }
   if cp >= 65296u32 && cp <= 65305u32 { return true; }
+  if cp >= 66720u32 && cp <= 66729u32 { return true; }
+  if cp >= 68912u32 && cp <= 68921u32 { return true; }
+  if cp >= 68928u32 && cp <= 68937u32 { return true; }
+  if cp >= 69734u32 && cp <= 69743u32 { return true; }
+  if cp >= 69872u32 && cp <= 69881u32 { return true; }
+  if cp >= 69942u32 && cp <= 69951u32 { return true; }
+  if cp >= 70096u32 && cp <= 70105u32 { return true; }
+  if cp >= 70384u32 && cp <= 70393u32 { return true; }
+  if cp >= 70736u32 && cp <= 70745u32 { return true; }
+  if cp >= 70864u32 && cp <= 70873u32 { return true; }
+  if cp >= 71248u32 && cp <= 71257u32 { return true; }
+  if cp >= 71360u32 && cp <= 71369u32 { return true; }
+  if cp >= 71376u32 && cp <= 71395u32 { return true; }
+  if cp >= 71472u32 && cp <= 71481u32 { return true; }
+  if cp >= 71904u32 && cp <= 71913u32 { return true; }
+  if cp >= 72016u32 && cp <= 72025u32 { return true; }
+  if cp >= 72688u32 && cp <= 72697u32 { return true; }
+  if cp >= 72784u32 && cp <= 72793u32 { return true; }
+  if cp >= 73040u32 && cp <= 73049u32 { return true; }
+  if cp >= 73120u32 && cp <= 73129u32 { return true; }
+  if cp >= 73552u32 && cp <= 73561u32 { return true; }
+  if cp >= 90416u32 && cp <= 90425u32 { return true; }
+  if cp >= 92768u32 && cp <= 92777u32 { return true; }
+  if cp >= 92864u32 && cp <= 92873u32 { return true; }
+  if cp >= 93008u32 && cp <= 93017u32 { return true; }
+  if cp >= 93552u32 && cp <= 93561u32 { return true; }
+  if cp >= 118000u32 && cp <= 118009u32 { return true; }
+  if cp >= 120782u32 && cp <= 120831u32 { return true; }
+  if cp >= 123200u32 && cp <= 123209u32 { return true; }
+  if cp >= 123632u32 && cp <= 123641u32 { return true; }
+  if cp >= 124144u32 && cp <= 124153u32 { return true; }
+  if cp >= 124401u32 && cp <= 124410u32 { return true; }
+  if cp >= 125264u32 && cp <= 125273u32 { return true; }
+  if cp >= 130032u32 && cp <= 130041u32 { return true; }
   return false;
 }
 
@@ -1515,6 +2341,389 @@ fn uprop_HAN(cp: u32) -> bool {
   if cp >= 19968u32 && cp <= 40959u32 { return true; }
   if cp >= 63744u32 && cp <= 64109u32 { return true; }
   if cp >= 64112u32 && cp <= 64217u32 { return true; }
+  if cp >= 131072u32 && cp <= 173791u32 { return true; }
+  if cp >= 173824u32 && cp <= 177977u32 { return true; }
+  if cp >= 177984u32 && cp <= 178205u32 { return true; }
+  if cp >= 178208u32 && cp <= 183969u32 { return true; }
+  if cp >= 183984u32 && cp <= 191456u32 { return true; }
+  if cp >= 194560u32 && cp <= 195101u32 { return true; }
+  if cp >= 196608u32 && cp <= 201546u32 { return true; }
+  if cp >= 201552u32 && cp <= 205743u32 { return true; }
+  return false;
+}
+
+fn uprop_ARMENIAN(cp: u32) -> bool {
+  if cp >= 1329u32 && cp <= 1366u32 { return true; }
+  if cp >= 1369u32 && cp <= 1418u32 { return true; }
+  if cp >= 1421u32 && cp <= 1423u32 { return true; }
+  if cp >= 64275u32 && cp <= 64279u32 { return true; }
+  return false;
+}
+
+fn uprop_GEORGIAN(cp: u32) -> bool {
+  if cp >= 4256u32 && cp <= 4293u32 { return true; }
+  if cp >= 4295u32 && cp <= 4295u32 { return true; }
+  if cp >= 4301u32 && cp <= 4301u32 { return true; }
+  if cp >= 4304u32 && cp <= 4351u32 { return true; }
+  if cp >= 7312u32 && cp <= 7354u32 { return true; }
+  if cp >= 7357u32 && cp <= 7359u32 { return true; }
+  if cp >= 11520u32 && cp <= 11557u32 { return true; }
+  if cp >= 11559u32 && cp <= 11559u32 { return true; }
+  if cp >= 11565u32 && cp <= 11565u32 { return true; }
+  return false;
+}
+
+fn uprop_ETHIOPIC(cp: u32) -> bool {
+  if cp >= 4608u32 && cp <= 4680u32 { return true; }
+  if cp >= 4682u32 && cp <= 4685u32 { return true; }
+  if cp >= 4688u32 && cp <= 4694u32 { return true; }
+  if cp >= 4696u32 && cp <= 4696u32 { return true; }
+  if cp >= 4698u32 && cp <= 4701u32 { return true; }
+  if cp >= 4704u32 && cp <= 4744u32 { return true; }
+  if cp >= 4746u32 && cp <= 4749u32 { return true; }
+  if cp >= 4752u32 && cp <= 4784u32 { return true; }
+  if cp >= 4786u32 && cp <= 4789u32 { return true; }
+  if cp >= 4792u32 && cp <= 4798u32 { return true; }
+  if cp >= 4800u32 && cp <= 4800u32 { return true; }
+  if cp >= 4802u32 && cp <= 4805u32 { return true; }
+  if cp >= 4808u32 && cp <= 4822u32 { return true; }
+  if cp >= 4824u32 && cp <= 4880u32 { return true; }
+  if cp >= 4882u32 && cp <= 4885u32 { return true; }
+  if cp >= 4888u32 && cp <= 4954u32 { return true; }
+  if cp >= 4957u32 && cp <= 4988u32 { return true; }
+  if cp >= 4992u32 && cp <= 5017u32 { return true; }
+  if cp >= 11648u32 && cp <= 11670u32 { return true; }
+  if cp >= 11680u32 && cp <= 11686u32 { return true; }
+  if cp >= 11688u32 && cp <= 11694u32 { return true; }
+  if cp >= 11696u32 && cp <= 11702u32 { return true; }
+  if cp >= 11704u32 && cp <= 11710u32 { return true; }
+  if cp >= 11712u32 && cp <= 11718u32 { return true; }
+  if cp >= 11720u32 && cp <= 11726u32 { return true; }
+  if cp >= 11728u32 && cp <= 11734u32 { return true; }
+  if cp >= 11736u32 && cp <= 11742u32 { return true; }
+  if cp >= 43777u32 && cp <= 43782u32 { return true; }
+  if cp >= 43785u32 && cp <= 43790u32 { return true; }
+  if cp >= 43793u32 && cp <= 43798u32 { return true; }
+  if cp >= 43808u32 && cp <= 43814u32 { return true; }
+  if cp >= 43816u32 && cp <= 43822u32 { return true; }
+  if cp >= 124896u32 && cp <= 124902u32 { return true; }
+  if cp >= 124904u32 && cp <= 124907u32 { return true; }
+  if cp >= 124909u32 && cp <= 124910u32 { return true; }
+  if cp >= 124912u32 && cp <= 124926u32 { return true; }
+  return false;
+}
+
+fn uprop_RUNIC(cp: u32) -> bool {
+  if cp >= 5792u32 && cp <= 5880u32 { return true; }
+  return false;
+}
+
+fn uprop_TAMIL(cp: u32) -> bool {
+  if cp >= 2946u32 && cp <= 2947u32 { return true; }
+  if cp >= 2949u32 && cp <= 2954u32 { return true; }
+  if cp >= 2958u32 && cp <= 2960u32 { return true; }
+  if cp >= 2962u32 && cp <= 2965u32 { return true; }
+  if cp >= 2969u32 && cp <= 2970u32 { return true; }
+  if cp >= 2972u32 && cp <= 2972u32 { return true; }
+  if cp >= 2974u32 && cp <= 2975u32 { return true; }
+  if cp >= 2979u32 && cp <= 2980u32 { return true; }
+  if cp >= 2984u32 && cp <= 2986u32 { return true; }
+  if cp >= 2990u32 && cp <= 3001u32 { return true; }
+  if cp >= 3006u32 && cp <= 3010u32 { return true; }
+  if cp >= 3014u32 && cp <= 3016u32 { return true; }
+  if cp >= 3018u32 && cp <= 3021u32 { return true; }
+  if cp >= 3024u32 && cp <= 3024u32 { return true; }
+  if cp >= 3031u32 && cp <= 3031u32 { return true; }
+  if cp >= 3046u32 && cp <= 3066u32 { return true; }
+  if cp >= 69685u32 && cp <= 69687u32 { return true; }
+  if cp >= 69744u32 && cp <= 69749u32 { return true; }
+  if cp >= 73664u32 && cp <= 73713u32 { return true; }
+  if cp >= 73727u32 && cp <= 73727u32 { return true; }
+  return false;
+}
+
+fn uprop_TELUGU(cp: u32) -> bool {
+  if cp >= 3072u32 && cp <= 3084u32 { return true; }
+  if cp >= 3086u32 && cp <= 3088u32 { return true; }
+  if cp >= 3090u32 && cp <= 3112u32 { return true; }
+  if cp >= 3114u32 && cp <= 3129u32 { return true; }
+  if cp >= 3132u32 && cp <= 3140u32 { return true; }
+  if cp >= 3142u32 && cp <= 3144u32 { return true; }
+  if cp >= 3146u32 && cp <= 3149u32 { return true; }
+  if cp >= 3157u32 && cp <= 3158u32 { return true; }
+  if cp >= 3160u32 && cp <= 3162u32 { return true; }
+  if cp >= 3165u32 && cp <= 3165u32 { return true; }
+  if cp >= 3168u32 && cp <= 3171u32 { return true; }
+  if cp >= 3174u32 && cp <= 3183u32 { return true; }
+  if cp >= 3191u32 && cp <= 3199u32 { return true; }
+  return false;
+}
+
+fn uprop_KANNADA(cp: u32) -> bool {
+  if cp >= 3200u32 && cp <= 3212u32 { return true; }
+  if cp >= 3214u32 && cp <= 3216u32 { return true; }
+  if cp >= 3218u32 && cp <= 3240u32 { return true; }
+  if cp >= 3242u32 && cp <= 3251u32 { return true; }
+  if cp >= 3253u32 && cp <= 3257u32 { return true; }
+  if cp >= 3260u32 && cp <= 3268u32 { return true; }
+  if cp >= 3270u32 && cp <= 3272u32 { return true; }
+  if cp >= 3274u32 && cp <= 3277u32 { return true; }
+  if cp >= 3285u32 && cp <= 3286u32 { return true; }
+  if cp >= 3293u32 && cp <= 3294u32 { return true; }
+  if cp >= 3296u32 && cp <= 3299u32 { return true; }
+  if cp >= 3302u32 && cp <= 3311u32 { return true; }
+  if cp >= 3313u32 && cp <= 3315u32 { return true; }
+  return false;
+}
+
+fn uprop_MALAYALAM(cp: u32) -> bool {
+  if cp >= 2144u32 && cp <= 2154u32 { return true; }
+  if cp >= 3328u32 && cp <= 3340u32 { return true; }
+  if cp >= 3342u32 && cp <= 3344u32 { return true; }
+  if cp >= 3346u32 && cp <= 3396u32 { return true; }
+  if cp >= 3398u32 && cp <= 3400u32 { return true; }
+  if cp >= 3402u32 && cp <= 3407u32 { return true; }
+  if cp >= 3412u32 && cp <= 3427u32 { return true; }
+  if cp >= 3430u32 && cp <= 3455u32 { return true; }
+  return false;
+}
+
+fn uprop_BENGALI(cp: u32) -> bool {
+  if cp >= 2432u32 && cp <= 2435u32 { return true; }
+  if cp >= 2437u32 && cp <= 2444u32 { return true; }
+  if cp >= 2447u32 && cp <= 2448u32 { return true; }
+  if cp >= 2451u32 && cp <= 2472u32 { return true; }
+  if cp >= 2474u32 && cp <= 2480u32 { return true; }
+  if cp >= 2482u32 && cp <= 2482u32 { return true; }
+  if cp >= 2486u32 && cp <= 2489u32 { return true; }
+  if cp >= 2492u32 && cp <= 2500u32 { return true; }
+  if cp >= 2503u32 && cp <= 2504u32 { return true; }
+  if cp >= 2507u32 && cp <= 2510u32 { return true; }
+  if cp >= 2519u32 && cp <= 2519u32 { return true; }
+  if cp >= 2524u32 && cp <= 2525u32 { return true; }
+  if cp >= 2527u32 && cp <= 2531u32 { return true; }
+  if cp >= 2534u32 && cp <= 2558u32 { return true; }
+  return false;
+}
+
+fn uprop_GURMUKHI(cp: u32) -> bool {
+  if cp >= 2561u32 && cp <= 2563u32 { return true; }
+  if cp >= 2565u32 && cp <= 2570u32 { return true; }
+  if cp >= 2575u32 && cp <= 2576u32 { return true; }
+  if cp >= 2579u32 && cp <= 2600u32 { return true; }
+  if cp >= 2602u32 && cp <= 2608u32 { return true; }
+  if cp >= 2610u32 && cp <= 2611u32 { return true; }
+  if cp >= 2613u32 && cp <= 2614u32 { return true; }
+  if cp >= 2616u32 && cp <= 2617u32 { return true; }
+  if cp >= 2620u32 && cp <= 2620u32 { return true; }
+  if cp >= 2622u32 && cp <= 2626u32 { return true; }
+  if cp >= 2631u32 && cp <= 2632u32 { return true; }
+  if cp >= 2635u32 && cp <= 2637u32 { return true; }
+  if cp >= 2641u32 && cp <= 2641u32 { return true; }
+  if cp >= 2649u32 && cp <= 2652u32 { return true; }
+  if cp >= 2654u32 && cp <= 2654u32 { return true; }
+  if cp >= 2662u32 && cp <= 2678u32 { return true; }
+  return false;
+}
+
+fn uprop_GUJARATI(cp: u32) -> bool {
+  if cp >= 2689u32 && cp <= 2691u32 { return true; }
+  if cp >= 2693u32 && cp <= 2701u32 { return true; }
+  if cp >= 2703u32 && cp <= 2705u32 { return true; }
+  if cp >= 2707u32 && cp <= 2728u32 { return true; }
+  if cp >= 2730u32 && cp <= 2736u32 { return true; }
+  if cp >= 2738u32 && cp <= 2739u32 { return true; }
+  if cp >= 2741u32 && cp <= 2745u32 { return true; }
+  if cp >= 2748u32 && cp <= 2757u32 { return true; }
+  if cp >= 2759u32 && cp <= 2761u32 { return true; }
+  if cp >= 2763u32 && cp <= 2765u32 { return true; }
+  if cp >= 2768u32 && cp <= 2768u32 { return true; }
+  if cp >= 2784u32 && cp <= 2787u32 { return true; }
+  if cp >= 2790u32 && cp <= 2801u32 { return true; }
+  if cp >= 2809u32 && cp <= 2815u32 { return true; }
+  return false;
+}
+
+fn uprop_ORIYA(cp: u32) -> bool {
+  if cp >= 2817u32 && cp <= 2819u32 { return true; }
+  if cp >= 2821u32 && cp <= 2828u32 { return true; }
+  if cp >= 2831u32 && cp <= 2832u32 { return true; }
+  if cp >= 2835u32 && cp <= 2856u32 { return true; }
+  if cp >= 2858u32 && cp <= 2864u32 { return true; }
+  if cp >= 2866u32 && cp <= 2867u32 { return true; }
+  if cp >= 2869u32 && cp <= 2873u32 { return true; }
+  if cp >= 2876u32 && cp <= 2884u32 { return true; }
+  if cp >= 2887u32 && cp <= 2888u32 { return true; }
+  if cp >= 2891u32 && cp <= 2893u32 { return true; }
+  if cp >= 2901u32 && cp <= 2903u32 { return true; }
+  if cp >= 2908u32 && cp <= 2909u32 { return true; }
+  if cp >= 2911u32 && cp <= 2915u32 { return true; }
+  if cp >= 2918u32 && cp <= 2935u32 { return true; }
+  return false;
+}
+
+fn uprop_SINHALA(cp: u32) -> bool {
+  if cp >= 3457u32 && cp <= 3459u32 { return true; }
+  if cp >= 3461u32 && cp <= 3478u32 { return true; }
+  if cp >= 3482u32 && cp <= 3505u32 { return true; }
+  if cp >= 3507u32 && cp <= 3515u32 { return true; }
+  if cp >= 3517u32 && cp <= 3517u32 { return true; }
+  if cp >= 3520u32 && cp <= 3526u32 { return true; }
+  if cp >= 3530u32 && cp <= 3530u32 { return true; }
+  if cp >= 3535u32 && cp <= 3540u32 { return true; }
+  if cp >= 3542u32 && cp <= 3542u32 { return true; }
+  if cp >= 3544u32 && cp <= 3551u32 { return true; }
+  if cp >= 3558u32 && cp <= 3567u32 { return true; }
+  if cp >= 3570u32 && cp <= 3572u32 { return true; }
+  if cp >= 70113u32 && cp <= 70132u32 { return true; }
+  return false;
+}
+
+fn uprop_MYANMAR(cp: u32) -> bool {
+  if cp >= 4096u32 && cp <= 4255u32 { return true; }
+  if cp >= 43488u32 && cp <= 43518u32 { return true; }
+  if cp >= 43616u32 && cp <= 43647u32 { return true; }
+  if cp >= 71376u32 && cp <= 71395u32 { return true; }
+  return false;
+}
+
+fn uprop_KHMER(cp: u32) -> bool {
+  if cp >= 6016u32 && cp <= 6109u32 { return true; }
+  if cp >= 6112u32 && cp <= 6121u32 { return true; }
+  if cp >= 6128u32 && cp <= 6137u32 { return true; }
+  if cp >= 6624u32 && cp <= 6655u32 { return true; }
+  return false;
+}
+
+fn uprop_LAO(cp: u32) -> bool {
+  if cp >= 3713u32 && cp <= 3714u32 { return true; }
+  if cp >= 3716u32 && cp <= 3716u32 { return true; }
+  if cp >= 3718u32 && cp <= 3722u32 { return true; }
+  if cp >= 3724u32 && cp <= 3747u32 { return true; }
+  if cp >= 3749u32 && cp <= 3749u32 { return true; }
+  if cp >= 3751u32 && cp <= 3773u32 { return true; }
+  if cp >= 3776u32 && cp <= 3780u32 { return true; }
+  if cp >= 3782u32 && cp <= 3782u32 { return true; }
+  if cp >= 3784u32 && cp <= 3790u32 { return true; }
+  if cp >= 3792u32 && cp <= 3801u32 { return true; }
+  if cp >= 3804u32 && cp <= 3807u32 { return true; }
+  return false;
+}
+
+fn uprop_TIBETAN(cp: u32) -> bool {
+  if cp >= 3840u32 && cp <= 3911u32 { return true; }
+  if cp >= 3913u32 && cp <= 3948u32 { return true; }
+  if cp >= 3953u32 && cp <= 3991u32 { return true; }
+  if cp >= 3993u32 && cp <= 4028u32 { return true; }
+  if cp >= 4030u32 && cp <= 4044u32 { return true; }
+  if cp >= 4046u32 && cp <= 4052u32 { return true; }
+  if cp >= 4057u32 && cp <= 4058u32 { return true; }
+  return false;
+}
+
+fn uprop_DESERET(cp: u32) -> bool {
+  if cp >= 66560u32 && cp <= 66639u32 { return true; }
+  return false;
+}
+
+fn uprop_OSAGE(cp: u32) -> bool {
+  if cp >= 66736u32 && cp <= 66771u32 { return true; }
+  if cp >= 66776u32 && cp <= 66811u32 { return true; }
+  return false;
+}
+
+fn uprop_ADLAM(cp: u32) -> bool {
+  if cp >= 125184u32 && cp <= 125259u32 { return true; }
+  if cp >= 125264u32 && cp <= 125273u32 { return true; }
+  if cp >= 125278u32 && cp <= 125279u32 { return true; }
+  return false;
+}
+
+fn uprop_WARANG_CITI(cp: u32) -> bool {
+  if cp >= 71840u32 && cp <= 71922u32 { return true; }
+  if cp >= 71935u32 && cp <= 71935u32 { return true; }
+  return false;
+}
+
+fn uprop_OLD_ITALIC(cp: u32) -> bool {
+  if cp >= 66304u32 && cp <= 66339u32 { return true; }
+  if cp >= 66349u32 && cp <= 66351u32 { return true; }
+  if cp >= 119912u32 && cp <= 119963u32 { return true; }
+  if cp >= 120380u32 && cp <= 120431u32 { return true; }
+  if cp >= 120604u32 && cp <= 120661u32 { return true; }
+  if cp >= 120720u32 && cp <= 120777u32 { return true; }
+  return false;
+}
+
+fn uprop_GOTHIC(cp: u32) -> bool {
+  if cp >= 42850u32 && cp <= 42851u32 { return true; }
+  if cp >= 66352u32 && cp <= 66378u32 { return true; }
+  return false;
+}
+
+fn uprop_OLD_HUNGARIAN(cp: u32) -> bool {
+  if cp >= 68736u32 && cp <= 68786u32 { return true; }
+  if cp >= 68800u32 && cp <= 68850u32 { return true; }
+  if cp >= 68858u32 && cp <= 68863u32 { return true; }
+  return false;
+}
+
+fn uprop_OLD_TURKIC(cp: u32) -> bool {
+  if cp >= 68608u32 && cp <= 68680u32 { return true; }
+  return false;
+}
+
+fn uprop_LINEAR_B(cp: u32) -> bool {
+  if cp >= 10039u32 && cp <= 10040u32 { return true; }
+  if cp >= 65536u32 && cp <= 65547u32 { return true; }
+  if cp >= 65549u32 && cp <= 65574u32 { return true; }
+  if cp >= 65576u32 && cp <= 65594u32 { return true; }
+  if cp >= 65596u32 && cp <= 65597u32 { return true; }
+  if cp >= 65599u32 && cp <= 65613u32 { return true; }
+  if cp >= 65616u32 && cp <= 65629u32 { return true; }
+  if cp >= 65664u32 && cp <= 65786u32 { return true; }
+  return false;
+}
+
+fn uprop_CYPRIOT(cp: u32) -> bool {
+  if cp >= 67584u32 && cp <= 67589u32 { return true; }
+  if cp >= 67592u32 && cp <= 67592u32 { return true; }
+  if cp >= 67594u32 && cp <= 67637u32 { return true; }
+  if cp >= 67639u32 && cp <= 67640u32 { return true; }
+  if cp >= 67644u32 && cp <= 67644u32 { return true; }
+  if cp >= 67647u32 && cp <= 67647u32 { return true; }
+  return false;
+}
+
+fn uprop_CHEROKEE(cp: u32) -> bool {
+  if cp >= 5024u32 && cp <= 5109u32 { return true; }
+  if cp >= 5112u32 && cp <= 5117u32 { return true; }
+  if cp >= 43888u32 && cp <= 43967u32 { return true; }
+  return false;
+}
+
+fn uprop_CF(cp: u32) -> bool {
+  if cp >= 173u32 && cp <= 173u32 { return true; }
+  if cp >= 1536u32 && cp <= 1541u32 { return true; }
+  if cp >= 1564u32 && cp <= 1564u32 { return true; }
+  if cp >= 1757u32 && cp <= 1757u32 { return true; }
+  if cp >= 1807u32 && cp <= 1807u32 { return true; }
+  if cp >= 2192u32 && cp <= 2193u32 { return true; }
+  if cp >= 2274u32 && cp <= 2274u32 { return true; }
+  if cp >= 6158u32 && cp <= 6158u32 { return true; }
+  if cp >= 8203u32 && cp <= 8207u32 { return true; }
+  if cp >= 8234u32 && cp <= 8238u32 { return true; }
+  if cp >= 8288u32 && cp <= 8292u32 { return true; }
+  if cp >= 8294u32 && cp <= 8303u32 { return true; }
+  if cp >= 65279u32 && cp <= 65279u32 { return true; }
+  if cp >= 65529u32 && cp <= 65531u32 { return true; }
+  if cp >= 69821u32 && cp <= 69821u32 { return true; }
+  if cp >= 69837u32 && cp <= 69837u32 { return true; }
+  if cp >= 78896u32 && cp <= 78911u32 { return true; }
+  if cp >= 113824u32 && cp <= 113827u32 { return true; }
+  if cp >= 119155u32 && cp <= 119162u32 { return true; }
+  if cp >= 917505u32 && cp <= 917505u32 { return true; }
+  if cp >= 917536u32 && cp <= 917631u32 { return true; }
   return false;
 }
 
@@ -1543,6 +2752,35 @@ fn uprop_match(pid: i32, cp: u32) -> bool {
   if pid == PROP_U_KATAKANA { return uprop_KATAKANA(cp); }
   if pid == PROP_U_HANGUL { return uprop_HANGUL(cp); }
   if pid == PROP_U_HAN { return uprop_HAN(cp); }
+  if pid == PROP_U_ARMENIAN { return uprop_ARMENIAN(cp); }
+  if pid == PROP_U_GEORGIAN { return uprop_GEORGIAN(cp); }
+  if pid == PROP_U_ETHIOPIC { return uprop_ETHIOPIC(cp); }
+  if pid == PROP_U_RUNIC { return uprop_RUNIC(cp); }
+  if pid == PROP_U_TAMIL { return uprop_TAMIL(cp); }
+  if pid == PROP_U_TELUGU { return uprop_TELUGU(cp); }
+  if pid == PROP_U_KANNADA { return uprop_KANNADA(cp); }
+  if pid == PROP_U_MALAYALAM { return uprop_MALAYALAM(cp); }
+  if pid == PROP_U_BENGALI { return uprop_BENGALI(cp); }
+  if pid == PROP_U_GURMUKHI { return uprop_GURMUKHI(cp); }
+  if pid == PROP_U_GUJARATI { return uprop_GUJARATI(cp); }
+  if pid == PROP_U_ORIYA { return uprop_ORIYA(cp); }
+  if pid == PROP_U_SINHALA { return uprop_SINHALA(cp); }
+  if pid == PROP_U_MYANMAR { return uprop_MYANMAR(cp); }
+  if pid == PROP_U_KHMER { return uprop_KHMER(cp); }
+  if pid == PROP_U_LAO { return uprop_LAO(cp); }
+  if pid == PROP_U_TIBETAN { return uprop_TIBETAN(cp); }
+  if pid == PROP_U_DESERET { return uprop_DESERET(cp); }
+  if pid == PROP_U_OSAGE { return uprop_OSAGE(cp); }
+  if pid == PROP_U_ADLAM { return uprop_ADLAM(cp); }
+  if pid == PROP_U_WARANG_CITI { return uprop_WARANG_CITI(cp); }
+  if pid == PROP_U_OLD_ITALIC { return uprop_OLD_ITALIC(cp); }
+  if pid == PROP_U_GOTHIC { return uprop_GOTHIC(cp); }
+  if pid == PROP_U_OLD_HUNGARIAN { return uprop_OLD_HUNGARIAN(cp); }
+  if pid == PROP_U_OLD_TURKIC { return uprop_OLD_TURKIC(cp); }
+  if pid == PROP_U_LINEAR_B { return uprop_LINEAR_B(cp); }
+  if pid == PROP_U_CYPRIOT { return uprop_CYPRIOT(cp); }
+  if pid == PROP_U_CHEROKEE { return uprop_CHEROKEE(cp); }
+  if pid == PROP_U_CF { return uprop_CF(cp); }
   return false;
 }
 
@@ -2116,9 +3354,13 @@ fn parse_atom(p: view mut RegexProgram, pos: i32, pend: i32,
       } else if k == 60u8 {
         if pos + 3 < pn && (pat[(pos + 3) as usize] == 61u8 ||
                             pat[(pos + 3) as usize] == 33u8) {
-          set_error(p, ERROR_UNSUPPORTED, pos);
-          return Atom(0, 0, 0, pos, pos, "");
-        }
+          if pat[(pos + 3) as usize] == 61u8 {
+            kind = AK_LOOKBEHIND_POS;
+          } else {
+            kind = AK_LOOKBEHIND_NEG;
+          }
+          body = pos + 4;
+        } else {
         i32 ns = pos + 3;
         i32 gt = ns;
         while gt < pn && pat[gt as usize] != 62u8 {
@@ -2131,6 +3373,7 @@ fn parse_atom(p: view mut RegexProgram, pos: i32, pend: i32,
         name = text::slice(pat, ns as usize, (gt - ns) as usize);
         body = gt + 1;
         kind = AK_CAPTURE_GROUP;
+        }
       } else if k == 80u8 {
         if pos + 3 < pn && pat[(pos + 3) as usize] == 60u8 {
           i32 ns = pos + 4;
@@ -2475,7 +3718,8 @@ fn emit_copy(p: view mut RegexProgram, src_start: i32, src_end: i32) {
       b = b + delta;
     } else if op == OP_JMP {
       a = a + delta;
-    } else if op == OP_LOOKAROUND_POS || op == OP_LOOKAROUND_NEG {
+    } else if op == OP_LOOKAROUND_POS || op == OP_LOOKAROUND_NEG ||
+              op == OP_LOOKBEHIND_POS || op == OP_LOOKBEHIND_NEG {
       a = a + delta;
       b = b + delta;
     } else if op == OP_GUARD {
@@ -2499,9 +3743,41 @@ fn compile_atom_once(p: view mut RegexProgram, atom: Atom, depth: i32,
   if atom.kind == AK_CHAR {
     emit(p, OP_CHAR, atom.a, 0);
   } else if atom.kind == AK_UCHAR {
-    i32 fl = 0;
-    if ci { fl = 1; }
-    emit(p, OP_UCHAR, atom.a, fl);
+    if ci {
+      FoldSeq fs = fold_expand(atom.a as u32);
+      if fs.len > 1 {
+        i32 split = emit(p, OP_SPLIT, 0, 0);
+        if (*p).error != ERROR_OK { return; }
+        i32 seq0 = (*p).n;
+        emit(p, OP_UCHAR, fs.a as i32, 1);
+        if (*p).error != ERROR_OK { return; }
+        if fs.len >= 2 {
+          emit(p, OP_UCHAR, fs.b as i32, 1);
+          if (*p).error != ERROR_OK { return; }
+        }
+        if fs.len >= 3 {
+          emit(p, OP_UCHAR, fs.c as i32, 1);
+          if (*p).error != ERROR_OK { return; }
+        }
+        if fs.len >= 4 {
+          emit(p, OP_UCHAR, fs.d as i32, 1);
+          if (*p).error != ERROR_OK { return; }
+        }
+        i32 jmp = emit(p, OP_JMP, 0, 0);
+        if (*p).error != ERROR_OK { return; }
+        i32 single = (*p).n;
+        emit(p, OP_UCHAR, atom.a, 1);
+        if (*p).error != ERROR_OK { return; }
+        i32 done = (*p).n;
+        (*p).a[split] = seq0;
+        (*p).b[split] = single;
+        (*p).a[jmp] = done;
+      } else {
+        emit(p, OP_UCHAR, atom.a, 1);
+      }
+    } else {
+      emit(p, OP_UCHAR, atom.a, 0);
+    }
   } else if atom.kind == AK_ANY {
     emit(p, OP_ANY, 0, 0);
   } else if atom.kind == AK_CLASS {
@@ -2555,10 +3831,16 @@ fn compile_atom_once(p: view mut RegexProgram, atom: Atom, depth: i32,
   } else if atom.kind == AK_NONCAP_GROUP_NOCI {
     compile_alt(p, atom.a, atom.b, depth + 1, false);
   } else if atom.kind == AK_LOOKAROUND_POS ||
-             atom.kind == AK_LOOKAROUND_NEG {
+             atom.kind == AK_LOOKAROUND_NEG ||
+             atom.kind == AK_LOOKBEHIND_POS ||
+             atom.kind == AK_LOOKBEHIND_NEG {
     i32 lop = OP_LOOKAROUND_POS;
     if atom.kind == AK_LOOKAROUND_NEG {
       lop = OP_LOOKAROUND_NEG;
+    } else if atom.kind == AK_LOOKBEHIND_POS {
+      lop = OP_LOOKBEHIND_POS;
+    } else if atom.kind == AK_LOOKBEHIND_NEG {
+      lop = OP_LOOKBEHIND_NEG;
     }
     i32 look = emit(p, lop, 0, 0);
     if (*p).error != ERROR_OK { return; }
@@ -2763,7 +4045,8 @@ fn compile_seq(p: view mut RegexProgram, start: i32, pend: i32, depth: i32,
     Quant q = parse_quant(p, atom.end, pend);
     if (*p).error != ERROR_OK { return; }
     if (atom.kind == AK_ASSERT || atom.kind == AK_LOOKAROUND_POS ||
-        atom.kind == AK_LOOKAROUND_NEG) && q.kind != Q_NONE {
+        atom.kind == AK_LOOKAROUND_NEG || atom.kind == AK_LOOKBEHIND_POS ||
+        atom.kind == AK_LOOKBEHIND_NEG) && q.kind != Q_NONE {
       set_error(p, ERROR_MALFORMED, atom.end);
       return;
     }
@@ -2849,7 +4132,7 @@ pub fn error_message(code: i32) -> str {
 fn vm_new() -> VmState {
   return VmState(zero16(), zero16(), zero32(), zero512(), zero512(), zero512(),
                  zero1024(), zero1024(), 0, 0, 0, 0, ERROR_OK, 0, 0, 0,
-                 false, 0, 0, 0);
+                 false, 0, 0, 0, 0);
 }
 
 fn vm_copy_captures(dst: view mut VmState, src: view VmState) {
@@ -2971,7 +4254,7 @@ fn vm_exec(v: view mut VmState, prog: RegexProgram, txt: str,
     i32 a = prog.a[pc];
     i32 b = prog.b[pc];
     if op == OP_CHAR {
-      if (*v).pos < tn && txt[(*v).pos as usize] == (a as u8) {
+      if (*v).pos < (*v).end_limit && txt[(*v).pos as usize] == (a as u8) {
         (*v).pos = (*v).pos + 1;
         (*v).pc = pc + 1;
       } else if !vm_backtrack(v) {
@@ -2979,6 +4262,7 @@ fn vm_exec(v: view mut VmState, prog: RegexProgram, txt: str,
       }
     } else if op == OP_UCHAR {
       i32 bl = utf8_cp_len_at(txt, (*v).pos);
+      if bl > 0 && (*v).pos + bl > (*v).end_limit { bl = 0; }
       bool hit = false;
       if bl > 0 {
         u32 cp = unicode::utf8_decode_at(txt, (*v).pos as usize);
@@ -2997,7 +4281,7 @@ fn vm_exec(v: view mut VmState, prog: RegexProgram, txt: str,
         if !vm_backtrack(v) { return false; }
       }
     } else if op == OP_ANY {
-      if (*v).pos < tn {
+      if (*v).pos < (*v).end_limit {
         (*v).pos = (*v).pos + 1;
         (*v).pc = pc + 1;
       } else if !vm_backtrack(v) {
@@ -3012,8 +4296,9 @@ fn vm_exec(v: view mut VmState, prog: RegexProgram, txt: str,
       }
       i32 adv = 0;
       if open >= 0 && b > open && b <= str_len(prog.source) as i32 &&
-         (*v).pos < tn {
+         (*v).pos < (*v).end_limit {
         adv = class_match(prog.source, open, b, txt, (*v).pos, ci);
+        if adv > 0 && (*v).pos + adv > (*v).end_limit { adv = 0; }
       }
       if adv > 0 {
         (*v).pos = (*v).pos + adv;
@@ -3022,7 +4307,7 @@ fn vm_exec(v: view mut VmState, prog: RegexProgram, txt: str,
         return false;
       }
     } else if op == OP_SHORTHAND {
-      if (*v).pos < tn && shorthand_match(a, txt[(*v).pos as usize]) {
+      if (*v).pos < (*v).end_limit && shorthand_match(a, txt[(*v).pos as usize]) {
         (*v).pos = (*v).pos + 1;
         (*v).pc = pc + 1;
       } else if !vm_backtrack(v) {
@@ -3031,10 +4316,10 @@ fn vm_exec(v: view mut VmState, prog: RegexProgram, txt: str,
     } else if op == OP_PROPERTY {
       bool hit = false;
       i32 adv = 0;
-      if (*v).pos < tn {
+      if (*v).pos < (*v).end_limit {
         if a >= 100 {
           i32 bl = utf8_cp_len_at(txt, (*v).pos);
-          if bl > 0 {
+          if bl > 0 && (*v).pos + bl <= (*v).end_limit {
             u32 cp = unicode::utf8_decode_at(txt, (*v).pos as usize);
             if property_op_match_cp(a, b, cp) {
               hit = true;
@@ -3111,7 +4396,7 @@ fn vm_exec(v: view mut VmState, prog: RegexProgram, txt: str,
         i32 ge = (*v).ends[gid];
         if !ci {
           i32 len = ge - gs;
-          if (*v).pos + len <= tn {
+          if (*v).pos + len <= (*v).end_limit {
             ok = true;
             i32 k = 0;
             while k < len {
@@ -3127,29 +4412,16 @@ fn vm_exec(v: view mut VmState, prog: RegexProgram, txt: str,
             }
           }
         } else {
-          i32 gp = gs;
-          i32 tp = (*v).pos;
-          bool same = true;
-          while gp < ge && tp < tn {
-            i32 gl = utf8_cp_len_at(txt, gp);
-            if gl == 0 { same = false; break; }
-            i32 tl = utf8_cp_len_at(txt, tp);
-            if tl == 0 { same = false; break; }
-            if gp + gl > ge { same = false; break; }
-            u32 gcp = unicode::utf8_decode_at(txt, gp as usize);
-            u32 tcp = unicode::utf8_decode_at(txt, tp as usize);
-            if fold_cp(gcp) != fold_cp(tcp) {
-              same = false;
-              break;
+          str gs_text = text::substr(txt, gs as usize, ge as usize);
+          if unicode::utf8_is_valid(gs_text) {
+            str folded = fold_range_string(txt, gs, ge);
+            i32 used = fold_text_match(folded, txt, (*v).pos,
+                                       (*v).end_limit);
+            if used >= 0 {
+              ok = true;
+              (*v).pos = (*v).pos + used;
+              (*v).pc = pc + 1;
             }
-            gp = gp + gl;
-            tp = tp + tl;
-          }
-          if gp != ge { same = false; }
-          if same {
-            ok = true;
-            (*v).pos = tp;
-            (*v).pc = pc + 1;
           }
         }
       }
@@ -3167,6 +4439,7 @@ fn vm_exec(v: view mut VmState, prog: RegexProgram, txt: str,
       (*nv).max_steps = (*v).max_steps - (*v).steps;
       (*nv).look_depth = (*v).look_depth + 1;
       (*nv).in_lookaround = 1;
+      (*nv).end_limit = (*v).end_limit;
       (*nv).pc = a;
       (*nv).pos = (*v).pos;
       bool sub = vm_exec(nv, prog, txt, false);
@@ -3196,15 +4469,80 @@ fn vm_exec(v: view mut VmState, prog: RegexProgram, txt: str,
       } else if !vm_backtrack(v) {
         return false;
       }
+    } else if op == OP_LOOKBEHIND_POS || op == OP_LOOKBEHIND_NEG {
+      if (*v).look_depth >= MAX_LOOKAROUND_DEPTH {
+        (*v).error = ERROR_RESOURCE_LIMIT;
+        (*v).error_offset = -1;
+        return false;
+      }
+      i32 target = (*v).pos;
+      i32 min_start = target - MAX_LOOKBEHIND_BYTES;
+      if min_start < 0 { min_start = 0; }
+      bool found = false;
+      VmState foundst = vm_new();
+      i32 cand = min_start;
+      while cand <= target && !found {
+        VmState nst = vm_new();
+        view mut VmState nv = &mut nst;
+        vm_reset_start(nv, cand);
+        vm_copy_captures(nv, v);
+        (*nv).end_limit = target;
+        (*nv).max_steps = (*v).max_steps - (*v).steps;
+        (*nv).look_depth = (*v).look_depth + 1;
+        (*nv).in_lookaround = 2;
+        (*nv).pc = a;
+        (*nv).pos = cand;
+        bool sub = vm_exec(nv, prog, txt, false);
+        (*v).steps = (*v).steps + (*nv).steps;
+        if (*nv).error != ERROR_OK {
+          (*v).error = (*nv).error;
+          (*v).error_offset = (*nv).error_offset;
+          return false;
+        }
+        if sub {
+          found = true;
+          vm_copy_captures(&mut foundst, nv);
+        } else {
+          cand = cand + 1;
+        }
+      }
+      bool asserted = found;
+      if op == OP_LOOKBEHIND_NEG { asserted = !found; }
+      if asserted {
+        if op == OP_LOOKBEHIND_POS && found {
+          i32 g = 0;
+          while g < 16 {
+            if foundst.starts[g] != (*v).starts[g] {
+              if !vm_set_slot(v, g, foundst.starts[g]) { return false; }
+            }
+            if foundst.ends[g] != (*v).ends[g] {
+              if !vm_set_slot(v, 16 + g, foundst.ends[g]) { return false; }
+            }
+            g = g + 1;
+          }
+        }
+        (*v).pc = pc + 1;
+      } else if !vm_backtrack(v) {
+        return false;
+      }
     } else if op == OP_LOOKAROUND_END {
-      if (*v).in_lookaround != 0 {
+      if (*v).in_lookaround == 1 {
         (*v).matched = true;
         (*v).match_end = (*v).pos;
         return true;
       }
-      (*v).error = ERROR_RESOURCE_LIMIT;
-      (*v).error_offset = -1;
-      return false;
+      if (*v).in_lookaround == 2 {
+        if (*v).pos == (*v).end_limit {
+          (*v).matched = true;
+          (*v).match_end = (*v).pos;
+          return true;
+        }
+        if !vm_backtrack(v) { return false; }
+      } else {
+        (*v).error = ERROR_RESOURCE_LIMIT;
+        (*v).error_offset = -1;
+        return false;
+      }
     } else if op == OP_GUARD {
       if a < 0 || a >= MAX_LOOPS {
         (*v).error = ERROR_RESOURCE_LIMIT;
@@ -3245,7 +4583,7 @@ fn validate_program(prog: RegexProgram) -> bool {
     i32 op = prog.ops[i];
     i32 a = prog.a[i];
     i32 b = prog.b[i];
-    if op < OP_CHAR || op > OP_UCHAR { return false; }
+    if op < OP_CHAR || op > OP_LOOKBEHIND_NEG { return false; }
     if op == OP_CHAR {
       if a < 0 || a > 255 { return false; }
     } else if op == OP_UCHAR {
@@ -3278,9 +4616,10 @@ fn validate_program(prog: RegexProgram) -> bool {
       if a < 0 || a >= MAX_LOOPS { return false; }
     } else if op == OP_PROPERTY {
       bool legacy = a >= PROP_ASCII && a <= PROP_GRAPH;
-      bool uni = a >= PROP_U_L && a <= PROP_U_HAN;
+      bool uni = a >= PROP_U_L && a <= PROP_U_LAST;
       if (!legacy && !uni) || (b != 0 && b != 1) { return false; }
-    } else if op == OP_LOOKAROUND_POS || op == OP_LOOKAROUND_NEG {
+    } else if op == OP_LOOKAROUND_POS || op == OP_LOOKAROUND_NEG ||
+              op == OP_LOOKBEHIND_POS || op == OP_LOOKBEHIND_NEG {
       if a < 0 || a >= prog.n || b < 0 || b >= prog.n { return false; }
     } else if op == OP_LOOKAROUND_END || op == OP_MATCH {
       if a != 0 || b != 0 { return false; }
@@ -3310,6 +4649,7 @@ fn search_impl(prog: RegexProgram, text: str, full: bool,
   if full { last = 0; }
   while t <= last && (*v).error == ERROR_OK {
     vm_reset_start(v, t);
+    (*v).end_limit = tn;
     if vm_exec(v, prog, text, full) {
       i32[16] ss = neg16();
       i32[16] ee = neg16();

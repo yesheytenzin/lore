@@ -1151,6 +1151,25 @@ theorem abiLayout_arg_callee_disjoint (a : Arch) :
     rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
     simp_all
 
+theorem abiLayout_riscv64_layout :
+    (abiLayout .riscv64).retReg = "a0" ∧
+    (abiLayout .riscv64).syscallNrReg = "a7" ∧
+    (abiLayout .riscv64).syscallInstr = "ecall" ∧
+    (abiLayout .riscv64).strFirstRegs = ["a0", "a1"] ∧
+    (abiLayout .riscv64).strSecondRegs = ["a2", "a3"] ∧
+    (abiLayout .riscv64).strReturnRegs = ["a0", "a1"] := by
+  decide
+
+theorem riscv64_syscall_numbers :
+    syscallNumber .riscv64 .read = some 63 ∧
+    syscallNumber .riscv64 .write = some 64 ∧
+    syscallNumber .riscv64 .futex = some 98 ∧
+    syscallNumber .riscv64 .exitGroup = some 94 ∧
+    syscallNumber .riscv64 .mmap = some 222 ∧
+    syscallNumber .riscv64 .access = none ∧
+    syscallNumber .riscv64 .archPrctl = none := by
+  decide
+
 theorem abiLayout_x64_layout :
     (abiLayout .x86_64).retReg = "rax" ∧
     (abiLayout .x86_64).syscallNrReg = "rax" ∧
@@ -1226,11 +1245,17 @@ theorem decodeSyscallReturn_positive_value : decodeSyscallReturn 4096 = .value 4
 #guard (abiLayout .x86_64).argRegs == ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
 #guard (abiLayout .arm64).argRegs ==
     ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"]
+#guard (abiLayout .riscv64).argRegs ==
+    ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"]
 #guard (abiLayout .x86_64).stackAlign == 16
 #guard (abiLayout .arm64).stackAlign == 16
+#guard (abiLayout .riscv64).stackAlign == 16
 #guard argRegAt .x86_64 0 == some "rdi"
 #guard argRegAt .arm64 7 == some "x7"
 #guard argRegAt .arm64 8 == none
+#guard argRegAt .riscv64 0 == some "a0"
+#guard argRegAt .riscv64 7 == some "a7"
+#guard argRegAt .riscv64 8 == none
 #guard strFieldOffsetData == 0
 #guard strFieldOffsetLen == 8
 #guard syscallNumber .x86_64 .write == some 1
@@ -1239,6 +1264,11 @@ theorem decodeSyscallReturn_positive_value : decodeSyscallReturn 4096 = .value 4
 #guard syscallNumber .arm64 .mmap == some 222
 #guard syscallNumber .arm64 .archPrctl == none
 #guard syscallNumber .arm64 .nanosleep == none
+#guard syscallNumber .riscv64 .write == some 64
+#guard syscallNumber .riscv64 .futex == some 98
+#guard syscallNumber .riscv64 .exitGroup == some 94
+#guard syscallNumber .riscv64 .nanosleep == some 101
+#guard syscallNumber .riscv64 .access == none
 #guard decodeSyscallReturn 0 == .value 0
 #guard decodeSyscallReturn 42 == .value 42
 #guard decodeSyscallReturn (-22) == .error 22

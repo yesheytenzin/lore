@@ -5,8 +5,8 @@ declared in `spec/features.toml` and `spec/rule-matrix.toml` carrying a
 matching `// expect-error: E####`, `// expect-trap: R####`, or
 `// expect-lint: W####` directive. Source-triggerable compiler diagnostics use
 fixtures under `tests/conformance/` or `tests/ownership/`; internal-only
-(`E0000`) and tool/package/verify/profile diagnostics (`E0345`, `E0346`,
-`E0350`–`E0353`, `E0372`) are exercised by unit/CLI tests under `tests/unit/`
+(`E0000`) and tool/package/verify/profile/doc diagnostics (`E0345`, `E0346`,
+`E0350`–`E0354`, `E0372`) are exercised by unit/CLI tests under `tests/unit/`
 or `tests/cli/` (which carry the same directive comment), since they are not
 reachable from a single `.lore` source file. Message wording is normative and
 tested by goldsmith/golden fixtures.
@@ -38,7 +38,8 @@ runtime traps), `2` usage error.
 | `E0345` | `forbidden_package_key` | Package manifest (`lang.toml`) has forbidden `build`/`scripts`/`hooks` keys or tables. Tool diagnostic emitted by `lang pkg` commands with exit `1` and an `E0345:` prefix; exercised by `tests/unit/test_pkg.c`. |
 | `E0350` | `report_artifact_missing` | `lang report` source artifact is missing or unreadable (exit `2`, or `E0350` diagnostic in `--json` error output). Tool diagnostic exercised by `tests/cli/test_reports.py`. |
 | `E0351` | `report_artifact_malformed` | `lang report` source artifact is malformed, has an unsupported schema version/kind, or is missing required fields (exit `2`, or `E0351` diagnostic in `--json` error output). Tool diagnostic exercised by `tests/cli/test_reports.py`. |
-| `E0352` | `doc_reference_invalid` | `lang doc --check <docs-tree>` freshness failure: stale Markdown link, unindexed docs page, unknown diagnostic code, IR opcode, CLI flag, lang command, or Make target reference. Tool diagnostic exercised by `tests/unit/test_docaudit.c` and `tests/cli/test_cli_snapshots.py`. |
+| `E0352` | `doc_reference_invalid` | `lang doc --check <docs-tree>` freshness failure: stale Markdown link, unindexed docs page, unknown diagnostic code, IR opcode, CLI flag, lang command, or Make target/script reference. Tool diagnostic exercised by `tests/unit/test_docaudit.c` and `tests/cli/test_cli_snapshots.py`. |
+| `E0354` | `doc_anchor_invalid` | `lang doc --check <docs-tree>` Markdown `#heading` fragment does not match any GitHub-style heading anchor (with duplicate `-N` suffixes and percent-decoded fragment) in the same document or linked Markdown file. Tool diagnostic exercised by `tests/unit/test_docaudit.c`. |
 | `E0353` | `verify_formula_error` | Malformed or unsupported contract/refinement predicate formula in `lang verify`: unparsable refinement predicate, unsupported expression form (for example a call/index/field/cast/string), or a predicate containing constant division/modulo by zero, constant overflow, or out-of-range constant shift. The matching obligation is emitted as `unproved` with `solver=formula-rejected` and never proved; JSON reports carry the `E0353` diagnostic and exit `1`. Exercised by `tests/unit/test_verify.c`. |
 | `E0370` | `effect_undeclared` | Call to a function or service operation whose `needs` clause requires an effect not present in the caller's `needs`/`provide` clauses. |
 | `E0371` | `module_privacy` | Cross-module reference to a module-private declaration/type/import, or a public interface/field exposing a module-private type. |
@@ -75,6 +76,7 @@ unreachable.)
 | `W0104` | `unreachable_code` | Statement following a guaranteed-terminating statement in the same block. |
 | `W0105` | `unused_import` | Unused explicit `as` alias or wildcard import declaration; plain module imports and `pub` re-exports are exempt. |
 | `W0106` | `redundant_cast` | Explicit cast (`as T`) whose semantically resolved operand type and target type are identical; carries a suffix-removal structured fix. |
+| `W0107` | `self_assignment` | Expression statement of the form `x = x;` assigning a binding to itself; carries a whole-statement removal structured fix (`lang fix --rule self-assignment` or `lint`). |
 | `W0200` | `deprecated` | Reference to a declaration annotated `@deprecated` (or `@deprecated(NAME)`). |
 
 (Suppression: `W0199` directives naming one or more `W####` codes, `*`, or

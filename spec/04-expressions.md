@@ -220,10 +220,16 @@ Precedence is C-like, highest first:
   Indirect calls take no type arguments (`E0201`). Calling a function-valued
   struct field takes precedence over a same-named method. Generic function
   values are instantiated only from a concrete target function type and check
-  their trait bounds; methods as values require receiver binding and are
-  rejected (`E0200`). Function values are called with read/scalar semantics
-  only; closures/captures and variadics are explicitly unsupported (`E0001`),
-  and function-value equality/ordering is rejected (`E0200`).
+  their trait bounds. Non-capturing closure literals `|params| [-> R] body`
+  are accepted; captures of locals, parameters, `self`, or enclosing generic
+  values and closures inside generic functions/impls are rejected (`E0200`).
+  Concrete static method paths `Type::method` produce function values whose
+  first parameter is the receiver; trait method paths and bound receiver
+  methods (`obj.method`) require receiver binding and are rejected (`E0200`).
+  Nested function types are accepted in function-type parameters and returns.
+  Function values are called with read/scalar semantics only; variadic types,
+  declarations, and call spreads are explicitly unsupported (`E0001`), and
+  function-value equality/ordering is rejected (`E0200`).
 - Calling conventions, `extern "C"` calls, and variadic calls are only in
   `unchecked` contexts (`§11`).
 - A call whose return type is `void` used as a value is `E0200`; a non-void
@@ -265,6 +271,13 @@ Precedence is C-like, highest first:
   `?`/`??` on VM, IR and native backends. `From` conversions include declared
   concrete impls and generic impls such as `impl[T] From for Wrap[T]`
   (specialized at `?` sites; see `docs/generic-traits.md`).
+  Error-set annotations `fn f(...) -> R fails { E1, E2 }` require a Result
+  return type (`E0200` otherwise), reject empty/duplicate/unknown/non-enum
+  entries (`E0200`), require every listed error type to equal or convert via
+  `From` to the return error type, and require each `?` source error to be
+  listed in the annotation (`E0200`); runtime cleanup order is unchanged.
+  Nested function types inside function-value signatures are checked
+  recursively against the same eight-parameter and allowed-parameter rules.
 
 ## §04.10 Expressions in contracts and contracts on expressions
 

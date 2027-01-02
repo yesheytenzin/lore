@@ -127,6 +127,22 @@ Receipts: `tail_calls_lowered` (tail sites rewritten), `tail_trampoline_groups`
 (connected components wrapped), and `tail_internal_functions` (appended
 internal functions).
 
+## Direct x86-64 immediate materialization peephole (`-O0`..`-O3`)
+
+`x_mov_imm64` in `src/backend/direct_x64.c` now selects the exact shortest
+value-preserving encoding in every optimization profile, not only `--min-size`:
+`movl $imm32, r32` for values `<= UINT32_MAX` (zero-extends), `movq $imm32,
+r64` for values equal to their sign-extended low 32 bits (including negative
+`int32` constants), and `movabsq` only for full 64-bit constants. The old
+all-ones-high-bits predicate was replaced by an explicit
+`(uint64_t)(int64_t)(int32_t)imm == imm` round-trip check, so values such as
+`0xFFFFFFFF00000001` cannot be mis-encoded. `isel_peephole` receipts remain
+counted in `--min-size` mode; default-profile savings are measured by the
+deterministic structural gate: fixture code bytes `2788 -> 2366` (`direct/O1..
+O3`) and focused loops fixture code bytes `37915 -> 32670` / image `55728 ->
+51400`. `tests/backend/test_direct.py` checks all encoding forms and runtime
+parity at `-O0` and `-O1`; the refreshed perf-gate baselines gate regressions.
+
 ## Native backend tail-call lowering (`-O0`..`-O3`)
 
 The optimizer's self-loop and trampoline rewrites are target-independent and

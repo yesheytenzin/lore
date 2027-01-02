@@ -1,0 +1,17 @@
+fn main() -> i32 {
+  f64 a = 1.5;
+  f64 b = 2.25;
+  f64 c = a + b;
+  print_bool(c == 3.75); print_nl();
+  print_bool(c < 4.0); print_nl();
+  print_bool(c > 3.0); print_nl();
+  print_bool(c <= 3.75); print_nl();
+  print_bool(c >= 3.75); print_nl();
+  print_bool(c != a); print_nl();
+  f64 d = -c;
+  print_bool(d == -3.75); print_nl();
+  f64 e = (c * 2.0) - b;
+  f64 f = e / 4.0;
+  print_bool(f == 1.3125); print_nl();
+  return 0;
+}

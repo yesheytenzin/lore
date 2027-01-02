@@ -2,10 +2,10 @@
 """Cross-backend string helper boundary and trap-parity tests.
 
 Exercises 8-byte-chunk string equality/ordering and concatenation across
-lengths 0..129 on the VM, direct/fast/LLVM x86-64, and direct/fast AArch64
-under QEMU (when available), including `--runtime=shared` links, and checks
-registered trap exit codes/text for R0001/R0002/R0003 across the same
-backends.
+lengths 0..129 with the default native engine (`lang run`), direct/fast/LLVM
+x86-64, and direct/fast AArch64 under QEMU (when available), including
+`--runtime=shared` links, and checks registered trap exit codes/text for
+R0001/R0002/R0003 across the same backends.
 """
 from __future__ import annotations
 
@@ -190,7 +190,7 @@ def main() -> int:
                         want_msg not in got.stderr:
                     fail(f"trap {name} {backend} parity failed: "
                          f"rc={got.returncode} stderr={got.stderr!r}")
-    print("test_runtime_strings: OK — VM/native/QEMU/shared string parity "
+    print("test_runtime_strings: OK — default-native/QEMU/shared string parity "
           "and trap codes")
     return 0
 

@@ -264,6 +264,105 @@ class PureTests(unittest.TestCase):
     self.assertFalse(slow["runtime"]["ok"])
     self.assertFalse(slow["superiority_claims"]["runtime"])
 
+  def test_host_metadata_is_deterministic_and_fingerprinted(self) -> None:
+    a = runtime_bench.cbench.host_info()
+    b = runtime_bench.cbench.host_info()
+    self.assertEqual(a, b)
+    self.assertEqual(len(a["fingerprint_sha256"]), 64)
+    self.assertGreater(a["cpu_count"], 0)
+    self.assertIn("cpu_model", a)
+    self.assertIn("memory_gib", a)
+
+  def test_runtime_regression_baseline_and_allocation_gate(self) -> None:
+    budgets = runtime_bench.load_regression_budgets(
+        runtime_bench.DEFAULT_REGRESSION_BUDGETS)
+    host = {
+        "platform": "test", "machine": "x86_64", "cpu_count": 16,
+        "memory_gib": 32.0, "fingerprint_sha256": "c" * 64,
+    }
+
+    def metric(scale: float) -> dict:
+      return {
+          "wall_ms": {"median": 10.0 * scale, "p95": 12.0 * scale,
+                      "variance": 0.5, "stdev": 0.7, "min": 9.0, "max": 13.0},
+          "cpu_ms": {"median": 5.0 * scale, "p95": 6.0 * scale,
+                     "variance": 0.2, "stdev": 0.4, "min": 4.0, "max": 7.0},
+          "maxrss_kb": {"median": 1000.0 * scale, "p95": 1100.0 * scale,
+                        "variance": 100.0, "stdev": 10.0, "min": 990.0,
+                        "max": 1120.0},
+      }
+
+    receipt = {
+        "host": host,
+        "tools": {"lang": {"version": "v", "binary": "build/lang",
+                           "pinned": True},
+                  "gcc": {"version": "g", "binary": "gcc", "pinned": True}},
+        "seed": 1,
+        "config": {"runs": 3, "warmups": 1, "workloads": ["alloc"]},
+        "fixtures": {"alloc": {"fixture_sha256": "f"}},
+        "workloads": {
+            "alloc": {"languages": {
+                "lang": {"ok": True, "timing": {"summary": metric(1.0)},
+                         "allocation_bytes": 1000},
+                "gcc": {"ok": True, "timing": {"summary": metric(1.0)},
+                        "allocation_bytes": 2000},
+            }},
+        },
+    }
+    baseline = runtime_bench.runtime_regression_baseline_document(
+        receipt, budgets)
+    self.assertEqual(baseline["kind"], "runtime-bench-regression-baseline")
+    self.assertEqual(baseline["allocation_bytes"]["alloc/lang"], 1000)
+    passed = runtime_bench.evaluate_runtime_regression(
+        receipt, baseline, budgets)
+    self.assertTrue(passed["ok"], passed)
+    self.assertTrue(passed["claimed"])
+
+    slower = json.loads(json.dumps(receipt))
+    slower["workloads"]["alloc"]["languages"]["lang"]["timing"]["summary"] = (
+        metric(1.4))
+    failed = runtime_bench.evaluate_runtime_regression(
+        slower, baseline, budgets)
+    self.assertFalse(failed["ok"])
+    self.assertEqual(failed["status"], "failed")
+    self.assertTrue(any("wall_ms.median" in f for f in failed["failures"]))
+
+    alloc_reg = json.loads(json.dumps(receipt))
+    alloc_reg["workloads"]["alloc"]["languages"]["lang"]["allocation_bytes"] = (
+        1001)
+    alloc_failed = runtime_bench.evaluate_runtime_regression(
+        alloc_reg, baseline, budgets)
+    self.assertFalse(alloc_failed["ok"])
+    self.assertTrue(any("allocation_bytes regressed" in f
+                        for f in alloc_failed["failures"]))
+
+    other = json.loads(json.dumps(receipt))
+    other["host"]["fingerprint_sha256"] = "d" * 64
+    mismatch = runtime_bench.evaluate_runtime_regression(
+        other, baseline, budgets)
+    self.assertEqual(mismatch["status"], "not-claimed")
+    self.assertFalse(mismatch["host_match"])
+
+    unqual = json.loads(json.dumps(receipt))
+    unqual["host"]["memory_gib"] = 2.0
+    nq = runtime_bench.evaluate_runtime_regression(
+        unqual, baseline, budgets)
+    self.assertEqual(nq["status"], "not-claimed")
+    self.assertFalse(nq["claimed"])
+
+    with tempfile.TemporaryDirectory(prefix="runtime_reg_budget_") as td:
+      path = Path(td) / "bad.json"
+      bad = json.loads(json.dumps(budgets))
+      bad["kind"] = "bogus"
+      path.write_text(json.dumps(bad), encoding="utf-8")
+      with self.assertRaises(runtime_bench.SetupError):
+        runtime_bench.load_regression_budgets(path)
+      bad2 = json.loads(json.dumps(budgets))
+      del bad2["thresholds"]["max_alloc_bytes_ratio"]
+      path.write_text(json.dumps(bad2), encoding="utf-8")
+      with self.assertRaises(runtime_bench.SetupError):
+        runtime_bench.load_regression_budgets(path)
+
   def test_comparisons_and_aggregates_ratio_directions(self) -> None:
     def lang_entry(wall: float, rss: float, rel: int, siz: int) -> dict:
       return {
@@ -337,6 +436,26 @@ class IntegrationTests(unittest.TestCase):
       for name, tool in status["tools"].items():
         self.assertTrue(tool["available"], name)
         self.assertTrue(tool["pinned"], name)
+
+  def test_regression_gate_refuses_wrong_host_before_running(self) -> None:
+    with tempfile.TemporaryDirectory(prefix="runtime_reg_mismatch_") as td:
+      root = Path(td)
+      baseline = root / "baseline.json"
+      baseline.write_text(json.dumps({
+          "schema_version": 1,
+          "kind": "runtime-bench-regression-baseline",
+          "host_fingerprint": "0" * 64,
+          "metrics": {},
+      }), encoding="utf-8")
+      proc = subprocess.run(
+          [sys.executable, str(RUNNER), "--regression-gate", str(baseline),
+           "--workloads", "hello", "--workdir", str(root / "work"),
+           "--json", str(root / "out.json")],
+          cwd=str(REPO_ROOT), text=True, stdout=subprocess.PIPE,
+          stderr=subprocess.PIPE, timeout=60, check=False)
+      self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+      self.assertIn("not-claimed", proc.stderr)
+      self.assertIn("host fingerprint mismatch", proc.stderr)
 
   def test_allocation_probe_receipt_and_budget_measurement(self) -> None:
     with tempfile.TemporaryDirectory(prefix="runtime_bench_alloc_") as td:

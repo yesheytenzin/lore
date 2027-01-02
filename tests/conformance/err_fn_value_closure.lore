@@ -1,7 +1,7 @@
-// test: closures and captures are unsupported
-// expect-error: E0001
+// test: capturing closures are rejected explicitly (non-capturing closures are supported)
+// expect-error: E0200
 fn main() -> i32 {
   i32 x = 1;
-  fn(i32) -> i32 f = |y: i32| { return y + x; };
-  return 0;
+  fn(i32) -> i32 f = |y: i32| -> i32 { return y + x; };
+  return f(1);
 }

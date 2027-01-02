@@ -67,7 +67,7 @@ fn main() -> i32 {
   badp = add1(badp, toml::schema_string_regex("name", true, "("));
   show_schema("name = \"abc\"\n", badp);
   toml::Schema badp2 = toml::schema_new();
-  badp2 = add1(badp2, toml::schema_string_regex("name", true, "(?<=a)"));
+  badp2 = add1(badp2, toml::schema_string_regex("name", true, "(?(1)a|b)"));
   show_schema("name = \"abc\"\n", badp2);
   toml::Schema rxl = toml::schema_new();
   rxl = add1(rxl, toml::schema_string_regex_len("name", true, "^[a-z]+-[0-9]+$", 3, 10));

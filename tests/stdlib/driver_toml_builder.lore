@@ -1,0 +1,182 @@
+import std::toml;
+import std::text;
+import std::format;
+
+fn show_schema(doc: str, sc: toml::Schema) {
+  toml::SchemaResult r = toml::validate_schema(doc, sc);
+  print_bool(r.ok); print_str(" "); print_i32(r.code); print_str(" ");
+  print_i32(r.rule); print_str(" "); print_str(r.path); print_str(" ");
+  print_i32(r.offset); print_str(" "); print_i32(r.line); print_str(":");
+  print_i32(r.column); print_nl();
+}
+
+fn add1(sc: toml::Schema, rule: toml::SchemaRule) -> toml::Schema {
+  toml::SchemaAdd a = toml::schema_add(sc, rule);
+  assert(a.ok);
+  return a.schema;
+}
+
+fn main() -> i32 {
+  toml::TomlDom d = toml::dom_new_table();
+  bool root_is_table = false;
+  match toml::dom_root_kind(&d) {
+    toml::TomlKind::Table => { root_is_table = true; },
+    _ => { },
+  }
+  print_bool(toml::dom_is_valid(&d) && toml::dom_node_count(&d) == 1 &&
+             root_is_table);
+  print_nl();
+  toml::TomlDomNodeResult r = toml::dom_table_put_string(
+    &mut d, 0, "name", "lore");
+  print_bool(r.ok && r.code == toml::PARSE_OK && r.node == 1 &&
+             toml::dom_offset_at(&d, r.node) == -1i64 &&
+             toml::dom_text_at(&d, r.node) == "lore");
+  print_nl();
+  r = toml::dom_table_put_integer(&mut d, 0, "n", -42i64);
+  assert(r.ok);
+  r = toml::dom_table_put_float(&mut d, 0, "f", " 1.5 ");
+  assert(r.ok);
+  r = toml::dom_table_put_bool(&mut d, 0, "ok", true);
+  assert(r.ok);
+  r = toml::dom_table_put_datetime(&mut d, 0, "dt",
+                                   "2024-02-29T12:30:00Z");
+  assert(r.ok);
+  toml::TomlDomNodeResult tb = toml::dom_table_put_table(&mut d, 0, "server");
+  assert(tb.ok);
+  r = toml::dom_table_put_string(&mut d, tb.node, "host", "localhost");
+  assert(r.ok);
+  toml::TomlDomNodeResult arr = toml::dom_table_put_array(&mut d, 0, "xs");
+  assert(arr.ok);
+  assert(toml::dom_array_append_integer(&mut d, arr.node, 1i64).ok);
+  assert(toml::dom_array_append_integer(&mut d, arr.node, 2i64).ok);
+  assert(toml::dom_array_append_string(&mut d, arr.node, "x").ok);
+  assert(toml::dom_array_append_float(&mut d, arr.node, "2.5").ok);
+  assert(toml::dom_array_append_bool(&mut d, arr.node, false).ok);
+  assert(toml::dom_array_append_datetime(&mut d, arr.node, "07:30:00").ok);
+  toml::TomlDomNodeResult ar2 = toml::dom_table_put_array(&mut d, 0, "items");
+  assert(ar2.ok);
+  toml::TomlDomNodeResult t2 = toml::dom_array_append_table(&mut d, ar2.node);
+  assert(t2.ok);
+  assert(toml::dom_table_put_string(&mut d, t2.node, "k", "v").ok);
+  toml::TomlDomNodeResult t3 = toml::dom_array_append_table(&mut d, ar2.node);
+  assert(t3.ok);
+  assert(toml::dom_table_put_integer(&mut d, t3.node, "k", 7i64).ok);
+  toml::TomlDomNodeResult nested_arr = toml::dom_array_append_array(
+    &mut d, ar2.node);
+  assert(nested_arr.ok);
+  assert(toml::dom_array_append_string(&mut d, nested_arr.node, "z").ok);
+  print_bool(toml::dom_is_valid(&d));
+  print_nl();
+  str text = toml::dom_write_canonical(&d);
+  print_str(text);
+  toml::TomlDomResult pr = toml::dom_parse(text);
+  print_bool(pr.ok && toml::dom_write_canonical(&pr.value) == text &&
+             toml::dom_table_get(&d, 0, "server") == tb.node &&
+             toml::dom_table_get(&d, tb.node, "host") >= 0);
+  print_nl();
+  // Duplicate keys, wrong parent kinds, invalid scalar literals.
+  r = toml::dom_table_put_integer(&mut d, 0, "n", 1i64);
+  print_bool(!r.ok && r.code == toml::PARSE_ERR_DUPLICATE_KEY && r.node == -1);
+  print_nl();
+  r = toml::dom_array_append_string(&mut d, 0, "x");
+  print_bool(!r.ok && r.code == toml::PARSE_ERR_CONFLICT);
+  print_nl();
+  r = toml::dom_table_put_string(&mut d, arr.node, "k", "v");
+  print_bool(!r.ok && r.code == toml::PARSE_ERR_CONFLICT);
+  print_nl();
+  r = toml::dom_table_put_float(&mut d, 0, "badf", "abc");
+  print_bool(!r.ok && r.code == toml::PARSE_ERR_VALUE);
+  print_nl();
+  r = toml::dom_table_put_datetime(&mut d, 0, "badd", "2024-99-99");
+  print_bool(!r.ok && r.code == toml::PARSE_ERR_VALUE);
+  print_nl();
+  r = toml::dom_table_put_string(&mut d, 99, "k", "v");
+  print_bool(!r.ok && r.code == toml::PARSE_ERR_CONFLICT);
+  print_nl();
+  // In-place mutation of a parsed DOM (append new key + array element).
+  toml::TomlDomResult parsed = toml::dom_parse("a = 1\narr = [1]\n");
+  assert(parsed.ok);
+  toml::TomlDom pm = parsed.value;
+  i32 pa = toml::dom_table_get(&pm, 0, "arr");
+  r = toml::dom_array_append_integer(&mut pm, pa, 2i64);
+  assert(r.ok);
+  r = toml::dom_table_put_string(&mut pm, 0, "b", "two");
+  assert(r.ok);
+  print_str(toml::dom_write_canonical(&pm));
+  // Explicit limits: node capacity, depth, and text size.
+  toml::TomlDomLimits lim = toml::dom_limits_default();
+  lim.max_nodes = 3;
+  toml::TomlDomResult lr = toml::dom_new_table_limits(lim);
+  assert(lr.ok);
+  toml::TomlDom dl = lr.value;
+  assert(toml::dom_table_put_integer(&mut dl, 0, "a", 1i64).ok);
+  assert(toml::dom_table_put_integer(&mut dl, 0, "b", 2i64).ok);
+  r = toml::dom_table_put_integer(&mut dl, 0, "c", 3i64);
+  print_bool(!r.ok && r.code == toml::PARSE_ERR_CAPACITY);
+  print_nl();
+  lim = toml::dom_limits_default();
+  lim.max_depth = 2;
+  lim.max_string_bytes = 4;
+  lim.max_text_bytes = 16;
+  lr = toml::dom_new_table_limits(lim);
+  assert(lr.ok);
+  toml::TomlDom dl2 = lr.value;
+  toml::TomlDomNodeResult a1 = toml::dom_table_put_table(&mut dl2, 0, "a");
+  assert(a1.ok);
+  toml::TomlDomNodeResult a2 = toml::dom_table_put_table(&mut dl2, a1.node, "b");
+  assert(a2.ok);
+  r = toml::dom_table_put_table(&mut dl2, a2.node, "c");
+  print_bool(!r.ok && r.code == toml::PARSE_ERR_DEPTH);
+  print_nl();
+  r = toml::dom_table_put_string(&mut dl2, 0, "s", "12345");
+  print_bool(!r.ok && r.code == toml::PARSE_ERR_SIZE);
+  print_nl();
+  toml::TomlDomLimits bad = toml::dom_limits_default();
+  bad.max_nodes = 0;
+  lr = toml::dom_new_table_limits(bad);
+  print_bool(!lr.ok && lr.code == toml::PARSE_ERR_LIMITS &&
+             !toml::dom_is_valid(&lr.value));
+  print_nl();
+  // Local date-time and local time range normalization with fractions.
+  toml::Schema sc = toml::schema_new();
+  sc = add1(sc, toml::schema_local_datetime_range(
+    "l", true, "2024-01-01T00:00:00", "2024-01-01T12:00:00.5"));
+  show_schema("l = 2024-01-01T06:00:00.25\n", sc);
+  show_schema("l = 2024-01-01T12:00:00.5\n", sc);
+  show_schema("l = 2024-01-01T12:00:00.51\n", sc);
+  show_schema("l = 2023-12-31T23:59:59\n", sc);
+  show_schema("l = 2024-01-01T06:00:00Z\n", sc);
+  show_schema("l = 2024-01-01\n", sc);
+  toml::Schema badd = toml::schema_new();
+  badd = add1(badd, toml::schema_local_datetime_range(
+    "l", true, "2024-01-02T00:00:00", "2024-01-01T00:00:00"));
+  show_schema("l = 2024-01-01T00:00:00\n", badd);
+  toml::Schema badt = toml::schema_new();
+  badt = add1(badt, toml::schema_local_time_range(
+    "t", true, "08:00:00Z", "09:00:00"));
+  show_schema("t = 08:30:00\n", badt);
+  toml::Schema st = toml::schema_new();
+  st = add1(st, toml::schema_local_time_range(
+    "t", true, "08:30:00", "09:00:00.5"));
+  show_schema("t = 09:00:00.25\n", st);
+  show_schema("t = 09:00:00.75\n", st);
+  show_schema("t = 08:29:59.999\n", st);
+  show_schema("t = 2024-01-01T08:30:00Z\n", st);
+  toml::Schema sm1 = toml::schema_new();
+  sm1 = add1(sm1, toml::schema_local_time_range(
+    "t", true, "08:00:00", "09:00:00"));
+  toml::Schema sm2 = toml::schema_new();
+  sm2 = add1(sm2, toml::schema_local_time_range(
+    "t", true, "09:00:00.1", "10:00:00"));
+  toml::SchemaMergeResult mr = toml::schema_merge(
+    sm1, sm2, toml::SCHEMA_MERGE_COMBINE);
+  print_bool(!mr.ok && mr.code == toml::SCHEMA_CONFLICT);
+  print_nl();
+  toml::Schema sm3 = toml::schema_new();
+  sm3 = add1(sm3, toml::schema_local_time_range(
+    "t", true, "08:30:00", "09:00:00"));
+  mr = toml::schema_merge(sm1, sm3, toml::SCHEMA_MERGE_COMBINE);
+  print_bool(mr.ok && toml::schema_count(mr.schema) == 2);
+  print_nl();
+  return 0;
+}

@@ -1365,4 +1365,131 @@ def lifecycleGuard13 : Bool := match handleInsert
 #guard growHandleCap handleMaxSlots == none
 #guard growHandleCap 524288 == some handleMaxSlots
 #guard growHandleCap 0 == some handleBaseSlots
+/-! ## Futex wait/wake contracts -/
+
+theorem futexWait_mismatch_unchanged {s : FutexState} {expected : Nat}
+    (hvalid : expected ≤ maxFutexWord ∧ s.word ≤ maxFutexWord)
+    (hne : expected ≠ s.word) :
+    futexWait s expected = .mismatch s := by
+  unfold futexWait
+  have hnot : ¬ (expected > maxFutexWord ∨ s.word > maxFutexWord) := by omega
+  rw [if_neg hnot, if_neg hne]
+
+theorem futexWait_invalid_unchanged {s : FutexState} {expected : Nat}
+    (hinv : ¬ (expected ≤ maxFutexWord ∧ s.word ≤ maxFutexWord)) :
+    futexWait s expected = .invalid s := by
+  unfold futexWait
+  have hgt : expected > maxFutexWord ∨ s.word > maxFutexWord := by omega
+  rw [if_pos hgt]
+
+theorem futexWait_parked_props {s : FutexState} {expected : Nat}
+    (hvalid : expected ≤ maxFutexWord ∧ s.word ≤ maxFutexWord)
+    (heq : expected = s.word) :
+    futexWait s expected = .parked { s with waiters := s.waiters + 1 } ∧
+    (match futexWait s expected with
+     | .parked s' => s'.word = s.word ∧ s'.waiters = s.waiters + 1
+     | _ => False) := by
+  unfold futexWait
+  have hnot : ¬ (expected > maxFutexWord ∨ s.word > maxFutexWord) := by omega
+  rw [if_neg hnot, if_pos heq]
+  exact ⟨rfl, by simp⟩
+
+theorem futexWake_zero_unchanged (s : FutexState) (hw : s.word ≤ maxFutexWord) :
+    futexWake s 0 = .woke 0 s := by
+  unfold futexWake
+  have hnot : ¬ (s.word > maxFutexWord) := by omega
+  rw [if_neg hnot]
+  simp
+
+theorem futexWake_invalid_unchanged {s : FutexState} {count : Nat}
+    (h : s.word > maxFutexWord) :
+    futexWake s count = .invalid s := by
+  unfold futexWake
+  rw [if_pos h]
+
+theorem futexWake_conserves {s s' : FutexState} {count woke : Nat}
+    (h : futexWake s count = .woke woke s') :
+    s'.word = s.word ∧ woke = min count s.waiters ∧
+    s'.waiters + woke = s.waiters ∧ woke ≤ count ∧ s'.waiters ≤ s.waiters := by
+  unfold futexWake at h
+  split at h
+  · contradiction
+  · rename_i hnot
+    simp only [FutexWakeOutcome.woke.injEq, Prod.mk.injEq] at h
+    rcases h with ⟨rfl, rfl⟩
+    have hle1 : min count s.waiters ≤ count := Nat.min_le_left _ _
+    have hle2 : min count s.waiters ≤ s.waiters := Nat.min_le_right _ _
+    have hsub : s.waiters - min count s.waiters + min count s.waiters = s.waiters := by
+      have : min count s.waiters ≤ s.waiters := hle2
+      omega
+    refine ⟨rfl, rfl, ?_, hle1, ?_⟩
+    · simpa using hsub
+    · exact Nat.sub_le _ _
+
+theorem futexWake_never_overwakes {s s' : FutexState} {count woke : Nat}
+    (h : futexWake s count = .woke woke s') : woke ≤ count ∧ woke ≤ s.waiters := by
+  have hc := futexWake_conserves h
+  exact ⟨hc.2.2.2.1, by have := hc.2.1; omega⟩
+
+theorem futexWake_then_empty_sequence :
+    futexWake { word := 7, waiters := 2 } 5 =
+      .woke 2 { word := 7, waiters := 0 } := by decide
+
+/-! ## Startup and exit contracts -/
+
+theorem startup_mismatch_aborts_unchanged {s : StartupState}
+    (h : s.linkedAbi ≠ abiVersion) :
+    startupCheck s = .abort s := by
+  unfold startupCheck
+  rw [if_neg h]
+
+theorem startup_accept_ready {s : StartupState}
+    (h : s.linkedAbi = abiVersion) :
+    startupCheck s = .ready { s with ready := true } := by
+  unfold startupCheck
+  rw [if_pos h]
+
+theorem startup_abort_keeps_not_ready {s s' : StartupState}
+    (h : startupCheck s = .abort s') : s' = s ∧ s'.ready = s.ready := by
+  unfold startupCheck at h
+  split at h
+  · contradiction
+  · simp at h
+    subst h
+    exact ⟨rfl, rfl⟩
+
+theorem exitStatusFor_ok {α : Type} (v : α) :
+    exitStatusFor (.ok v : AbiResult α) = 0 := rfl
+
+theorem exitStatusFor_trap {α : Type} (c : TrapCode) :
+    exitStatusFor (.trap c : AbiResult α) = 101 := by
+  unfold exitStatusFor trapExitCode
+  rfl
+
+theorem exitStatusFor_fatal {α : Type} (msg : String) :
+    exitStatusFor (.fatal msg : AbiResult α) = 1 := by
+  unfold exitStatusFor fatalExitCode
+  rfl
+
+theorem exit_group_request_all_arches (status : Nat) :
+    exitGroupRequest .x86_64 status = some (231, status) ∧
+    exitGroupRequest .arm64 status = some (94, status) ∧
+    exitGroupRequest .riscv64 status = some (94, status) := by
+  simp [exitGroupRequest, syscallNumber]
+
+#guard futexWait { word := 1, waiters := 0 } 1 == .parked { word := 1, waiters := 1 }
+#guard futexWait { word := 1, waiters := 0 } 2 == .mismatch { word := 1, waiters := 0 }
+#guard futexWait { word := 2 ^ 32, waiters := 0 } 0 == .invalid { word := 2 ^ 32, waiters := 0 }
+#guard futexWake { word := 7, waiters := 2 } 1 == .woke 1 { word := 7, waiters := 1 }
+#guard futexWake { word := 7, waiters := 2 } 5 == .woke 2 { word := 7, waiters := 0 }
+#guard futexWake { word := 7, waiters := 0 } 3 == .woke 0 { word := 7, waiters := 0 }
+#guard futexWake { word := 7, waiters := 2 } 0 == .woke 0 { word := 7, waiters := 2 }
+#guard startupCheck { linkedAbi := 6, ready := false } == .ready { linkedAbi := 6, ready := true }
+#guard startupCheck { linkedAbi := 5, ready := false } == .abort { linkedAbi := 5, ready := false }
+#guard exitStatusFor (.ok 42 : AbiResult Nat) == 0
+#guard exitStatusFor (.trap .r0001 : AbiResult Nat) == 101
+#guard exitStatusFor (.fatal "x" : AbiResult Nat) == 1
+#guard exitGroupRequest .riscv64 7 == some (94, 7)
+
+
 end Lore.RuntimeAbiLifecycle

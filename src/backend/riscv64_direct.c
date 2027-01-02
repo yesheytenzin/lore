@@ -193,6 +193,8 @@ typedef struct Cg {
     size_t cap_fsyms;
     LangIrIssueList *issues;
     int failed;
+    int shared_runtime;
+    int emit_view_traps;
     const char *cur_fn;
     size_t cur_pos;
     RvLabel trap_r0001;
@@ -201,6 +203,10 @@ typedef struct Cg {
     RvLabel trap_r0003;
     RvLabel trap_contract;
     RvLabel trap_assert;
+    RvLabel trap_oom;
+    RvLabel trap_null;
+    RvLabel trap_dangling_view;
+    RvLabel trap_readonly_view;
     size_t tail_calls_native;
     /* DWARF .debug_line source rows, recorded as code is emitted. */
     DLineRow *dline_rows;
@@ -232,6 +238,21 @@ static const char k_msg_r0003[] =
 static const char k_msg_contract[] =
     "lang: runtime error [R0004]: contract violation\n";
 static const char k_msg_assert[] = "lang: runtime error: assertion failed\n";
+static const char k_msg_oom[] = "lang: runtime error: out of memory\n";
+static const char k_msg_null[] =
+    "lang: runtime error [R0005]: null pointer dereference\n";
+static const char k_msg_dangling_view[] =
+    "lang: runtime error [R0007]: dangling view reference\n";
+static const char k_msg_readonly_view[] =
+    "lang: runtime error [R0008]: mutation through read-only view\n";
+static const char k_rt_msg_dangling_view[] = "dangling view reference";
+static const char k_rt_msg_readonly_view[] =
+    "mutation through read-only view";
+static const char k_code_r0002[] = "R0002";
+static const char k_code_r0004[] = "R0004";
+static const char k_code_r0005[] = "R0005";
+static const char k_code_r0007[] = "R0007";
+static const char k_code_r0008[] = "R0008";
 
 static void cg_failf(Cg *cg, const char *fmt, ...) {
     if (cg->failed) return;
@@ -251,7 +272,7 @@ static void cg_failf(Cg *cg, const char *fmt, ...) {
     do {                                                                    \
         int _rc = (expr);                                                   \
         if (_rc != RV_OK) {                                                 \
-            char _b[96];                                                    \
+            char _b[256];                                                    \
             (void)snprintf(_b, sizeof(_b), "%s failed (error %d)", #expr,   \
                            _rc);                                            \
             cg_failf((cg), "%s", _b);                                       \
@@ -466,6 +487,7 @@ static int builtin_supported(unsigned b) {
         case LIR_B_EPRINT_NL:
         case LIR_B_ASSERT:
         case LIR_B_STR_LEN:
+        case LIR_B_STR_CONCAT:
         case LIR_B_CONTRACT:
         case LIR_B_OS_EXIT:
             return 1;
@@ -481,23 +503,6 @@ static int analyze_function(const LangIrModule *mod,
     if (fn->n_instrs == 0) {
         rv_issue(issues, fn->name, SIZE_MAX, "empty function body");
         return 1;
-    }
-    if (fn->n_params > 8u) {
-        rv_issue(issues, fn->name, SIZE_MAX,
-                 "functions with more than 8 parameters are not supported");
-        return 1;
-    }
-    if (fn->ret_type == LIR_T_F64) {
-        rv_issue(issues, fn->name, SIZE_MAX,
-                 "f64 values are not supported");
-        return 1;
-    }
-    for (size_t i = 0; i < fn->n_params; i++) {
-        if (fn->param_types[i] == LIR_T_F64) {
-            rv_issue(issues, fn->name, SIZE_MAX,
-                     "f64 values are not supported");
-            return 1;
-        }
     }
     size_t n = fn->n_instrs;
     out->depth = (size_t *)malloc(n * sizeof(size_t));
@@ -584,6 +589,7 @@ static int analyze_function(const LangIrModule *mod,
             case LIR_PUSH_U32:
             case LIR_PUSH_U64:
             case LIR_PUSH_BOOL:
+            case LIR_PUSH_F64:
             case LIR_PUSH_STR: {
                 uint32_t want = LIR_T_VOID;
                 if (in->op == LIR_PUSH_I32) want = LIR_T_I32;
@@ -591,6 +597,7 @@ static int analyze_function(const LangIrModule *mod,
                 else if (in->op == LIR_PUSH_U32) want = LIR_T_U32;
                 else if (in->op == LIR_PUSH_U64) want = LIR_T_U64;
                 else if (in->op == LIR_PUSH_BOOL) want = LIR_T_BOOL;
+                else if (in->op == LIR_PUSH_F64) want = LIR_T_F64;
                 else want = LIR_T_STR;
                 if (in->type != want) {
                     rv_issue(issues, fn->name, pos, "push type mismatch");
@@ -610,12 +617,6 @@ static int analyze_function(const LangIrModule *mod,
                 }
                 break;
             }
-            case LIR_PUSH_F64:
-                rv_issue(issues, fn->name, pos,
-                         "f64 values are not supported");
-                rc = 1;
-                type_ok = 0;
-                break;
             case LIR_FN_ADDR: {
                 int is_fn_type =
                     in->type < mod->n_types &&
@@ -759,7 +760,6 @@ static int analyze_function(const LangIrModule *mod,
                 break;
             }
             case LIR_CAST: {
-                uint32_t src_t = LANG_IR_NO_INDEX;
                 if (in->type >= mod->n_types) {
                     rv_issue(issues, fn->name, pos,
                              "cast target type out of range");
@@ -767,41 +767,21 @@ static int analyze_function(const LangIrModule *mod,
                     type_ok = 0;
                     break;
                 }
-                if (lang_ir_type_is_float(mod, in->type)) {
-                    rv_issue(issues, fn->name, pos,
-                             "f64 casts are not supported");
-                    rc = 1;
-                    type_ok = 0;
-                    break;
-                }
-                int dst_ok = in->type == LIR_T_BOOL ||
-                             lang_ir_type_is_integer(mod, in->type);
-                if (!dst_ok) {
-                    rv_issue(issues, fn->name, pos,
-                             "only scalar integer/bool casts are supported");
-                    rc = 1;
-                    type_ok = 0;
-                    break;
-                }
+                uint32_t src_t = LANG_IR_NO_INDEX;
                 if (analysis_pop_any(mod, fn, &cur, pos, issues, "cast",
                                      &src_t) != 0) {
                     rc = 1;
                     type_ok = 0;
                     break;
                 }
-                if (src_t < mod->n_types &&
-                    lang_ir_type_is_float(mod, src_t)) {
-                    rv_issue(issues, fn->name, pos,
-                             "f64 casts are not supported");
-                    rc = 1;
-                    type_ok = 0;
-                    break;
-                }
-                int src_ok = src_t == LIR_T_BOOL ||
+                int dst_ok = in->type == LIR_T_BOOL ||
+                             in->type == LIR_T_F64 ||
+                             lang_ir_type_is_integer(mod, in->type);
+                int src_ok = src_t == LIR_T_BOOL || src_t == LIR_T_F64 ||
                              lang_ir_type_is_integer(mod, src_t);
-                if (!src_ok) {
+                if (!dst_ok || !src_ok) {
                     rv_issue(issues, fn->name, pos,
-                             "only scalar integer/bool casts are supported");
+                             "cast requires scalar numeric/bool types");
                     rc = 1;
                     type_ok = 0;
                     break;
@@ -810,19 +790,14 @@ static int analyze_function(const LangIrModule *mod,
                     rv_issue(issues, fn->name, pos,
                              "out of memory in analysis");
                     rc = 1;
-                    type_ok = 0;
                 }
                 break;
             }
             case LIR_NEG:
-                if (in->type == LIR_T_F64) {
+                if (in->type != LIR_T_F64 &&
+                    !lang_ir_type_is_integer(mod, in->type)) {
                     rv_issue(issues, fn->name, pos,
-                             "f64 values are not supported");
-                    rc = 1;
-                    type_ok = 0;
-                } else if (!lang_ir_type_is_integer(mod, in->type)) {
-                    rv_issue(issues, fn->name, pos,
-                             "neg requires an integer type");
+                             "neg requires an integer or f64 type");
                     rc = 1;
                     type_ok = 0;
                 } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos,
@@ -833,7 +808,6 @@ static int analyze_function(const LangIrModule *mod,
                     rv_issue(issues, fn->name, pos,
                              "out of memory in analysis");
                     rc = 1;
-                    type_ok = 0;
                 }
                 break;
             case LIR_NOT:
@@ -874,30 +848,34 @@ static int analyze_function(const LangIrModule *mod,
             case LIR_SUB:
             case LIR_MUL:
             case LIR_DIV:
-                if (in->type == LIR_T_F64) {
+                if (in->op == LIR_ADD && in->type == LIR_T_STR) {
+                    if (analysis_pop_expect(mod, fn, &cur, LIR_T_STR, pos,
+                                            issues, "arithmetic") != 0 ||
+                        analysis_pop_expect(mod, fn, &cur, LIR_T_STR, pos,
+                                            issues, "arithmetic") != 0) {
+                        rc = 1;
+                        type_ok = 0;
+                    } else if (tstate_push(&cur, LIR_T_STR) != 0) {
+                        rv_issue(issues, fn->name, pos,
+                                 "out of memory in analysis");
+                        rc = 1;
+                    }
+                } else if (in->type == LIR_T_F64 ||
+                           lang_ir_type_is_integer(mod, in->type)) {
+                    if (analysis_pop_expect(mod, fn, &cur, in->type, pos,
+                                            issues, "arithmetic") != 0 ||
+                        analysis_pop_expect(mod, fn, &cur, in->type, pos,
+                                            issues, "arithmetic") != 0) {
+                        rc = 1;
+                        type_ok = 0;
+                    } else if (tstate_push(&cur, in->type) != 0) {
+                        rv_issue(issues, fn->name, pos,
+                                 "out of memory in analysis");
+                        rc = 1;
+                    }
+                } else {
                     rv_issue(issues, fn->name, pos,
-                             "f64 arithmetic is not supported");
-                    rc = 1;
-                    type_ok = 0;
-                } else if (in->op == LIR_ADD && in->type == LIR_T_STR) {
-                    rv_issue(issues, fn->name, pos,
-                             "string concatenation is not supported");
-                    rc = 1;
-                    type_ok = 0;
-                } else if (!lang_ir_type_is_integer(mod, in->type)) {
-                    rv_issue(issues, fn->name, pos,
-                             "arithmetic requires an integer type");
-                    rc = 1;
-                    type_ok = 0;
-                } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos,
-                                               issues, "arithmetic") != 0 ||
-                           analysis_pop_expect(mod, fn, &cur, in->type, pos,
-                                               issues, "arithmetic") != 0) {
-                    rc = 1;
-                    type_ok = 0;
-                } else if (tstate_push(&cur, in->type) != 0) {
-                    rv_issue(issues, fn->name, pos,
-                             "out of memory in analysis");
+                             "arithmetic requires integer, f64 or str type");
                     rc = 1;
                     type_ok = 0;
                 }
@@ -933,19 +911,12 @@ static int analyze_function(const LangIrModule *mod,
             case LIR_GT:
             case LIR_GE: {
                 int is_eq = in->op == LIR_EQ || in->op == LIR_NE;
-                if (in->type < mod->n_types &&
-                    lang_ir_type_is_float(mod, in->type)) {
-                    rv_issue(issues, fn->name, pos,
-                             "f64 comparisons are not supported");
-                    rc = 1;
-                    type_ok = 0;
-                    break;
-                }
                 int ok_type =
-                    in->type < mod->n_types &&
-                    (lang_ir_type_is_integer(mod, in->type) ||
-                     in->type == LIR_T_STR ||
-                     (is_eq && in->type == LIR_T_BOOL));
+                    in->type == LIR_T_F64 ||
+                    (in->type < mod->n_types &&
+                     (lang_ir_type_is_integer(mod, in->type) ||
+                      in->type == LIR_T_STR ||
+                      (is_eq && in->type == LIR_T_BOOL)));
                 if (!ok_type) {
                     rv_issue(issues, fn->name, pos,
                              "invalid comparison type");
@@ -961,7 +932,6 @@ static int analyze_function(const LangIrModule *mod,
                     rv_issue(issues, fn->name, pos,
                              "out of memory in analysis");
                     rc = 1;
-                    type_ok = 0;
                 }
                 break;
             }
@@ -1025,23 +995,6 @@ static int analyze_function(const LangIrModule *mod,
                     break;
                 }
                 const LangIrFunction *callee = &mod->funcs[in->a];
-                if (callee->is_extern) {
-                    rv_issue(issues, fn->name, pos,
-                             "external function call to '%s' is not "
-                             "supported",
-                             callee->name != NULL ? callee->name : "?");
-                    rc = 1;
-                    type_ok = 0;
-                    break;
-                }
-                if (callee->n_params > 8u) {
-                    rv_issue(issues, fn->name, pos,
-                             "calls with more than 8 arguments are not "
-                             "supported");
-                    rc = 1;
-                    type_ok = 0;
-                    break;
-                }
                 if ((size_t)in->b != callee->n_params) {
                     rv_issue(issues, fn->name, pos,
                              "call argument count mismatch");
@@ -1049,12 +1002,33 @@ static int analyze_function(const LangIrModule *mod,
                     type_ok = 0;
                     break;
                 }
-                if (callee->ret_type == LIR_T_F64) {
-                    rv_issue(issues, fn->name, pos,
-                             "f64 values are not supported");
-                    rc = 1;
-                    type_ok = 0;
-                    break;
+                if (callee->is_extern) {
+                    int ext_ok = callee->ret_type == LIR_T_VOID ||
+                                 callee->ret_type == LIR_T_BOOL ||
+                                 callee->ret_type == LIR_T_I32 ||
+                                 callee->ret_type == LIR_T_U32 ||
+                                 callee->ret_type == LIR_T_I64 ||
+                                 callee->ret_type == LIR_T_U64 ||
+                                 callee->ret_type == LIR_T_F64 ||
+                                 callee->ret_type == LIR_T_STR;
+                    for (size_t k = 0; k < callee->n_params && ext_ok; k++) {
+                        uint32_t pt = callee->param_types[k];
+                        if (!(pt == LIR_T_BOOL || pt == LIR_T_I32 ||
+                              pt == LIR_T_U32 || pt == LIR_T_I64 ||
+                              pt == LIR_T_U64 || pt == LIR_T_F64 ||
+                              pt == LIR_T_STR)) {
+                            ext_ok = 0;
+                        }
+                    }
+                    if (!ext_ok) {
+                        rv_issue(issues, fn->name, pos,
+                                 "extern call '%s' uses an unsupported "
+                                 "aggregate ABI shape",
+                                 callee->name != NULL ? callee->name : "?");
+                        rc = 1;
+                        type_ok = 0;
+                        break;
+                    }
                 }
                 for (size_t k = callee->n_params; k > 0; k--) {
                     if (analysis_pop_expect(
@@ -1092,31 +1066,6 @@ static int analyze_function(const LangIrModule *mod,
                     type_ok = 0;
                     break;
                 }
-                if (in->b > 8u) {
-                    rv_issue(issues, fn->name, pos,
-                             "calls with more than 8 arguments are not "
-                             "supported");
-                    rc = 1;
-                    type_ok = 0;
-                    break;
-                }
-                if (ft->fn_ret == LIR_T_F64) {
-                    rv_issue(issues, fn->name, pos,
-                             "f64 values are not supported");
-                    rc = 1;
-                    type_ok = 0;
-                    break;
-                }
-                for (uint32_t k = 0; k < ft->n_fn_params; k++) {
-                    if (ft->fn_params[k] == LIR_T_F64) {
-                        rv_issue(issues, fn->name, pos,
-                                 "f64 values are not supported");
-                        rc = 1;
-                        type_ok = 0;
-                        break;
-                    }
-                }
-                if (!type_ok) break;
                 for (uint32_t k = in->b; k > 0; k--) {
                     if (analysis_pop_expect(
                             mod, fn, &cur, ft->fn_params[k - 1u], pos,
@@ -1151,15 +1100,10 @@ static int analyze_function(const LangIrModule *mod,
                     break;
                 }
                 if (!builtin_supported(in->a)) {
-                    if (in->a == (uint32_t)LIR_B_STR_CONCAT) {
-                        rv_issue(issues, fn->name, pos,
-                                 "string concatenation is not supported");
-                    } else {
-                        const char *bn = lang_ir_builtin_name(in->a);
-                        rv_issue(issues, fn->name, pos,
-                                 "unsupported builtin '%s'",
-                                 bn != NULL ? bn : "<unknown>");
-                    }
+                    const char *bn = lang_ir_builtin_name(in->a);
+                    rv_issue(issues, fn->name, pos,
+                             "unsupported builtin '%s'",
+                             bn != NULL ? bn : "<unknown>");
                     rc = 1;
                     type_ok = 0;
                     break;
@@ -1198,58 +1142,479 @@ static int analyze_function(const LangIrModule *mod,
                     type_ok = 0;
                 }
                 break;
-            case LIR_ARRAY_NEW:
-            case LIR_ARRAY_GET:
-            case LIR_ARRAY_SET:
-                rv_issue(issues, fn->name, pos,
-                         "arrays are not supported");
-                rc = 1;
-                type_ok = 0;
+            case LIR_ARRAY_NEW: {
+                if (in->type >= mod->n_types ||
+                    mod->types[in->type].kind != LIR_T_ARRAY) {
+                    rv_issue(issues, fn->name, pos,
+                             "array.new requires an array type");
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                const LangIrType *t = &mod->types[in->type];
+                if ((int64_t)in->a != t->len) {
+                    rv_issue(issues, fn->name, pos,
+                             "array.new element count mismatch");
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                for (uint32_t k = 0; k < in->a; k++) {
+                    if (analysis_pop_expect(mod, fn, &cur, t->elem, pos,
+                                            issues, "array.new") != 0) {
+                        rc = 1;
+                        type_ok = 0;
+                        break;
+                    }
+                }
+                if (type_ok && tstate_push(&cur, in->type) != 0) {
+                    rv_issue(issues, fn->name, pos,
+                             "out of memory in analysis");
+                    rc = 1;
+                    type_ok = 0;
+                }
                 break;
-            case LIR_STRUCT_NEW:
-            case LIR_STRUCT_GET:
-            case LIR_STRUCT_SET:
-                rv_issue(issues, fn->name, pos,
-                         "structs are not supported");
-                rc = 1;
-                type_ok = 0;
+            }
+            case LIR_ARRAY_GET: {
+                if (in->type >= mod->n_types ||
+                    mod->types[in->type].kind != LIR_T_ARRAY) {
+                    rv_issue(issues, fn->name, pos,
+                             "array.get requires an array type");
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                uint32_t idx_t = LANG_IR_NO_INDEX;
+                if (analysis_pop_any(mod, fn, &cur, pos, issues, "array.get",
+                                     &idx_t) != 0 ||
+                    !lang_ir_type_is_integer(mod, idx_t)) {
+                    if (rc == 0) {
+                        rv_issue(issues, fn->name, pos,
+                                 "array index must be an integer");
+                    }
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                        "array.get") != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                if (tstate_push(&cur, mod->types[in->type].elem) != 0) {
+                    rv_issue(issues, fn->name, pos,
+                             "out of memory in analysis");
+                    rc = 1;
+                    type_ok = 0;
+                }
                 break;
-            case LIR_ENUM_NEW:
-            case LIR_ENUM_TAG:
-            case LIR_ENUM_PAYLOAD:
-                rv_issue(issues, fn->name, pos,
-                         "enums and match are not supported");
-                rc = 1;
-                type_ok = 0;
+            }
+            case LIR_ARRAY_SET: {
+                if (in->type >= mod->n_types ||
+                    mod->types[in->type].kind != LIR_T_ARRAY) {
+                    rv_issue(issues, fn->name, pos,
+                             "array.set requires an array type");
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                const LangIrType *t = &mod->types[in->type];
+                if (analysis_pop_expect(mod, fn, &cur, t->elem, pos, issues,
+                                        "array.set") != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                uint32_t idx_t = LANG_IR_NO_INDEX;
+                if (analysis_pop_any(mod, fn, &cur, pos, issues, "array.set",
+                                     &idx_t) != 0 ||
+                    !lang_ir_type_is_integer(mod, idx_t)) {
+                    if (rc == 0) {
+                        rv_issue(issues, fn->name, pos,
+                                 "array index must be an integer");
+                    }
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                        "array.set") != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                if (tstate_push(&cur, in->type) != 0) {
+                    rv_issue(issues, fn->name, pos,
+                             "out of memory in analysis");
+                    rc = 1;
+                    type_ok = 0;
+                }
                 break;
+            }
+            case LIR_STRUCT_NEW: {
+                if (in->type >= mod->n_types ||
+                    mod->types[in->type].kind != LIR_T_STRUCT ||
+                    (mod->types[in->type].n_fields > 0u &&
+                     mod->types[in->type].fields == NULL)) {
+                    rv_issue(issues, fn->name, pos,
+                             "struct.new requires a struct type");
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                const LangIrType *t = &mod->types[in->type];
+                if (in->a != t->n_fields) {
+                    rv_issue(issues, fn->name, pos,
+                             "struct.new field count mismatch");
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                for (uint32_t k = t->n_fields; k > 0; k--) {
+                    if (analysis_pop_expect(mod, fn, &cur,
+                                            t->fields[k - 1u].type, pos,
+                                            issues, "struct.new") != 0) {
+                        rc = 1;
+                        type_ok = 0;
+                        break;
+                    }
+                }
+                if (type_ok && tstate_push(&cur, in->type) != 0) {
+                    rv_issue(issues, fn->name, pos,
+                             "out of memory in analysis");
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
+            }
+            case LIR_STRUCT_GET: {
+                if (in->type >= mod->n_types ||
+                    mod->types[in->type].kind != LIR_T_STRUCT ||
+                    in->a >= mod->types[in->type].n_fields) {
+                    rv_issue(issues, fn->name, pos, "invalid struct.get");
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                const LangIrType *t = &mod->types[in->type];
+                if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                        "struct.get") != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                if (tstate_push(&cur, t->fields[in->a].type) != 0) {
+                    rv_issue(issues, fn->name, pos,
+                             "out of memory in analysis");
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
+            }
+            case LIR_STRUCT_SET: {
+                if (in->type >= mod->n_types ||
+                    mod->types[in->type].kind != LIR_T_STRUCT ||
+                    in->a >= mod->types[in->type].n_fields) {
+                    rv_issue(issues, fn->name, pos, "invalid struct.set");
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                const LangIrType *t = &mod->types[in->type];
+                if (analysis_pop_expect(mod, fn, &cur, t->fields[in->a].type,
+                                        pos, issues, "struct.set") != 0 ||
+                    analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                        "struct.set") != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                if (tstate_push(&cur, in->type) != 0) {
+                    rv_issue(issues, fn->name, pos,
+                             "out of memory in analysis");
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
+            }
             case LIR_BOX_NEW:
+                if (in->type >= mod->n_types || in->type == LIR_T_VOID) {
+                    rv_issue(issues, fn->name, pos,
+                             "invalid box.new element type");
+                    rc = 1;
+                    type_ok = 0;
+                } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos,
+                                               issues, "box.new") != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                } else if (tstate_push(&cur, LIR_T_I64) != 0) {
+                    rv_issue(issues, fn->name, pos,
+                             "out of memory in analysis");
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
             case LIR_BOX_GET:
+                if (in->type >= mod->n_types || in->type == LIR_T_VOID) {
+                    rv_issue(issues, fn->name, pos,
+                             "invalid box.get element type");
+                    rc = 1;
+                    type_ok = 0;
+                } else if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos,
+                                               issues, "box.get") != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                } else if (tstate_push(&cur, in->type) != 0) {
+                    rv_issue(issues, fn->name, pos,
+                             "out of memory in analysis");
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
             case LIR_BOX_SET:
+                if (in->type >= mod->n_types || in->type == LIR_T_VOID) {
+                    rv_issue(issues, fn->name, pos,
+                             "invalid box.set element type");
+                    rc = 1;
+                    type_ok = 0;
+                } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos,
+                                               issues, "box.set") != 0 ||
+                           analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos,
+                                               issues, "box.set") != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                } else if (tstate_push(&cur, LIR_T_I64) != 0) {
+                    rv_issue(issues, fn->name, pos,
+                             "out of memory in analysis");
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
             case LIR_BOX_FREE:
-                rv_issue(issues, fn->name, pos,
-                         "boxes/ownership heap values are not supported");
-                rc = 1;
-                type_ok = 0;
+                if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                        "box.free") != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                }
                 break;
             case LIR_LADDR_LOCAL:
+                if (in->a >= fn->n_locals) {
+                    rv_issue(issues, fn->name, pos,
+                             "local index out of range");
+                    rc = 1;
+                    type_ok = 0;
+                } else if (tstate_push(&cur, LIR_T_I64) != 0) {
+                    rv_issue(issues, fn->name, pos,
+                             "out of memory in analysis");
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
             case LIR_LADDR_GLOBAL:
+                if (in->a >= mod->n_globals) {
+                    rv_issue(issues, fn->name, pos,
+                             "global index out of range");
+                    rc = 1;
+                    type_ok = 0;
+                } else if (tstate_push(&cur, LIR_T_I64) != 0) {
+                    rv_issue(issues, fn->name, pos,
+                             "out of memory in analysis");
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
             case LIR_LFIELD_ADDR:
-            case LIR_LARRAY_ADDR:
+                if (in->type >= mod->n_types ||
+                    mod->types[in->type].kind != LIR_T_STRUCT ||
+                    in->a >= mod->types[in->type].n_fields ||
+                    analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos,
+                                        issues, "lfield.addr") != 0 ||
+                    tstate_push(&cur, LIR_T_I64) != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
+            case LIR_LARRAY_ADDR: {
+                uint32_t idx_t = LANG_IR_NO_INDEX;
+                if (in->type >= mod->n_types ||
+                    mod->types[in->type].kind != LIR_T_ARRAY ||
+                    analysis_pop_any(mod, fn, &cur, pos, issues,
+                                     "larray.addr", &idx_t) != 0 ||
+                    !lang_ir_type_is_integer(mod, idx_t) ||
+                    analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos,
+                                        issues, "larray.addr") != 0 ||
+                    tstate_push(&cur, LIR_T_I64) != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
+            }
             case LIR_PTR_LOAD:
+                if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                        "ptr.load") != 0 ||
+                    tstate_push(&cur, in->type) != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
             case LIR_PTR_STORE:
+                if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                        "ptr.store") != 0 ||
+                    analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                        "ptr.store") != 0 ||
+                    tstate_push(&cur, in->type) != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
             case LIR_VIEW_NEW:
+                if (in->type >= mod->n_types || in->type == LIR_T_VOID ||
+                    analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos,
+                                        issues, "view.new") != 0 ||
+                    analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos,
+                                        issues, "view.new") != 0 ||
+                    tstate_push(&cur, LIR_T_I64) != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
             case LIR_VIEW_GET:
+                if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                        "view.get") != 0 ||
+                    tstate_push(&cur, in->type) != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
             case LIR_VIEW_SET:
+                if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                        "view.set") != 0 ||
+                    analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                        "view.set") != 0 ||
+                    tstate_push(&cur, in->type) != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
             case LIR_VIEW_TARGET:
+                if (analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                        "view.target") != 0 ||
+                    tstate_push(&cur, LIR_T_I64) != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
             case LIR_VIEW_INDEX_ADDR:
             case LIR_VIEW_INDEX_GET:
-            case LIR_VIEW_INDEX_SET:
-                rv_issue(issues, fn->name, pos,
-                         "pointers, views and unchecked memory operations "
-                         "are not supported");
-                rc = 1;
-                type_ok = 0;
+            case LIR_VIEW_INDEX_SET: {
+                uint32_t idx_t = LANG_IR_NO_INDEX;
+                int bad = 0;
+                if (in->op == LIR_VIEW_INDEX_SET &&
+                    analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                        "view.index.set") != 0) {
+                    bad = 1;
+                }
+                if (!bad && analysis_pop_any(mod, fn, &cur, pos, issues,
+                                             "view.index", &idx_t) != 0) {
+                    bad = 1;
+                }
+                if (!bad && !lang_ir_type_is_integer(mod, idx_t)) {
+                    bad = 1;
+                }
+                if (!bad && analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos,
+                                                issues, "view.index") != 0) {
+                    bad = 1;
+                }
+                uint32_t push_t = in->op == LIR_VIEW_INDEX_ADDR
+                                      ? LIR_T_I64
+                                      : in->type;
+                if (!bad && tstate_push(&cur, push_t) != 0) {
+                    bad = 1;
+                }
+                if (bad) {
+                    rc = 1;
+                    type_ok = 0;
+                }
                 break;
+            }
+            case LIR_ENUM_NEW: {
+                if (in->type >= mod->n_types ||
+                    mod->types[in->type].kind != LIR_T_ENUM ||
+                    mod->types[in->type].variants == NULL ||
+                    in->a >= mod->types[in->type].n_variants) {
+                    rv_issue(issues, fn->name, pos, "invalid enum.new");
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                const LangIrType *t = &mod->types[in->type];
+                const LangIrVariant *v = &t->variants[in->a];
+                if (in->b != v->n_payload ||
+                    (v->n_payload > 0u && v->payload_types == NULL)) {
+                    rv_issue(issues, fn->name, pos,
+                             "enum.new payload mismatch");
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                for (uint32_t k = v->n_payload; k > 0; k--) {
+                    if (analysis_pop_expect(mod, fn, &cur,
+                                            v->payload_types[k - 1u], pos,
+                                            issues, "enum.new") != 0) {
+                        rc = 1;
+                        type_ok = 0;
+                        break;
+                    }
+                }
+                if (type_ok && tstate_push(&cur, in->type) != 0) {
+                    rv_issue(issues, fn->name, pos,
+                             "out of memory in analysis");
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
+            }
+            case LIR_ENUM_TAG:
+                if (in->type >= mod->n_types ||
+                    mod->types[in->type].kind != LIR_T_ENUM) {
+                    rv_issue(issues, fn->name, pos,
+                             "enum.tag requires an enum type");
+                    rc = 1;
+                    type_ok = 0;
+                } else if (analysis_pop_expect(mod, fn, &cur, in->type, pos,
+                                               issues, "enum.tag") != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                } else if (tstate_push(&cur, LIR_T_I32) != 0) {
+                    rv_issue(issues, fn->name, pos,
+                             "out of memory in analysis");
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
+            case LIR_ENUM_PAYLOAD: {
+                if (in->type >= mod->n_types ||
+                    mod->types[in->type].kind != LIR_T_ENUM ||
+                    mod->types[in->type].variants == NULL ||
+                    in->a >= mod->types[in->type].n_variants ||
+                    in->b >= mod->types[in->type].variants[in->a].n_payload) {
+                    rv_issue(issues, fn->name, pos, "invalid enum.payload");
+                    rc = 1;
+                    type_ok = 0;
+                    break;
+                }
+                uint32_t pt = mod->types[in->type]
+                                  .variants[in->a]
+                                  .payload_types[in->b];
+                if (analysis_pop_expect(mod, fn, &cur, in->type, pos, issues,
+                                        "enum.payload") != 0 ||
+                    tstate_push(&cur, pt) != 0) {
+                    rc = 1;
+                    type_ok = 0;
+                }
+                break;
+            }
             default:
                 rv_issue(issues, fn->name, pos,
                          "unsupported opcode %d", (int)in->op);
@@ -1358,6 +1723,33 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
                      sizeof(k_msg_contract) - 1u);
     (void)rodata_add(cg, "lang_msg_assert", k_msg_assert,
                      sizeof(k_msg_assert) - 1u);
+    (void)rodata_add(cg, "lang_msg_oom", k_msg_oom,
+                     sizeof(k_msg_oom) - 1u);
+    (void)rodata_add(cg, "lang_msg_R0005", k_msg_null,
+                     sizeof(k_msg_null) - 1u);
+    if (cg->shared_runtime) {
+        (void)rodata_add(cg, "lang_msg_R0007", k_rt_msg_dangling_view,
+                         sizeof(k_rt_msg_dangling_view) - 1u);
+        (void)rodata_add(cg, "lang_msg_R0008", k_rt_msg_readonly_view,
+                         sizeof(k_rt_msg_readonly_view) - 1u);
+        (void)rodata_add(cg, "lang_code_R0002", k_code_r0002,
+                         sizeof(k_code_r0002) - 1u);
+        (void)rodata_add(cg, "lang_code_R0004", k_code_r0004,
+                         sizeof(k_code_r0004) - 1u);
+        (void)rodata_add(cg, "lang_code_R0005", k_code_r0005,
+                         sizeof(k_code_r0005) - 1u);
+        (void)rodata_add(cg, "lang_code_R0007", k_code_r0007,
+                         sizeof(k_code_r0007) - 1u);
+        (void)rodata_add(cg, "lang_code_R0008", k_code_r0008,
+                         sizeof(k_code_r0008) - 1u);
+    } else {
+        (void)rodata_add(cg, "lang_msg_R0007", k_msg_dangling_view,
+                         sizeof(k_msg_dangling_view) - 1u);
+        (void)rodata_add(cg, "lang_msg_R0008", k_msg_readonly_view,
+                         sizeof(k_msg_readonly_view) - 1u);
+    }
+    (void)bss_alloc(cg, "lang_heap_cur", 8u, 8u);
+    (void)bss_alloc(cg, "lang_heap_end", 8u, 8u);
     for (size_t i = 0; i < mod->n_strings; i++) {
         char nm[64];
         (void)snprintf(nm, sizeof(nm), "lang_str_data_%zu", i);
@@ -1434,6 +1826,102 @@ static void slot_store(Cg *cg, size_t slot, RvReg rs) {
     TRY(cg, rv_li(cg->code, tmp, (uint64_t)off));
     TRY(cg, rv_add(cg->code, tmp, RV_S0, tmp));
     TRY(cg, rv_sd(cg->code, rs, tmp, 0));
+}
+
+/* Pick a temporary register distinct from the two live operands. */
+static RvReg pick_tmp2(RvReg a, RvReg b) {
+    if (a != RV_T6 && b != RV_T6) return RV_T6;
+    if (a != RV_T5 && b != RV_T5) return RV_T5;
+    return RV_T4;
+}
+
+static void emit_ld_off(Cg *cg, RvReg rd, RvReg base, int64_t off) {
+    if (off >= -2048 && off <= 2047) {
+        TRY(cg, rv_ld(cg->code, rd, base, (int32_t)off));
+        return;
+    }
+    RvReg tmp = pick_tmp2(rd, base);
+    TRY(cg, rv_li(cg->code, tmp, (uint64_t)off));
+    TRY(cg, rv_add(cg->code, tmp, base, tmp));
+    TRY(cg, rv_ld(cg->code, rd, tmp, 0));
+}
+
+static void emit_st_off(Cg *cg, RvReg rs, RvReg base, int64_t off) {
+    if (off >= -2048 && off <= 2047) {
+        TRY(cg, rv_sd(cg->code, rs, base, (int32_t)off));
+        return;
+    }
+    RvReg tmp = pick_tmp2(rs, base);
+    TRY(cg, rv_li(cg->code, tmp, (uint64_t)off));
+    TRY(cg, rv_add(cg->code, tmp, base, tmp));
+    TRY(cg, rv_sd(cg->code, rs, tmp, 0));
+}
+
+static void emit_ld_cell(Cg *cg, LangIrNativeSlot slot, RvReg rd, RvReg base,
+                         int64_t off) {
+    int64_t total = off + (int64_t)slot.offset;
+    int fits = total >= -2048 && total <= 2047;
+    RvReg tmp = fits ? base : pick_tmp2(rd, base);
+    if (!fits) {
+        TRY(cg, rv_li(cg->code, tmp, (uint64_t)total));
+        TRY(cg, rv_add(cg->code, tmp, base, tmp));
+    }
+    int32_t imm = fits ? (int32_t)total : 0;
+    if (slot.width == 1u) {
+        TRY(cg, slot.is_signed ? rv_lb(cg->code, rd, tmp, imm)
+                               : rv_lbu(cg->code, rd, tmp, imm));
+    } else if (slot.width == 2u) {
+        TRY(cg, slot.is_signed ? rv_lh(cg->code, rd, tmp, imm)
+                               : rv_lhu(cg->code, rd, tmp, imm));
+    } else if (slot.width == 4u) {
+        TRY(cg, slot.is_signed ? rv_lw(cg->code, rd, tmp, imm)
+                               : rv_lwu(cg->code, rd, tmp, imm));
+    } else {
+        TRY(cg, rv_ld(cg->code, rd, tmp, imm));
+    }
+}
+
+static void emit_st_cell(Cg *cg, LangIrNativeSlot slot, RvReg rs, RvReg base,
+                         int64_t off) {
+    int64_t total = off + (int64_t)slot.offset;
+    int fits = total >= -2048 && total <= 2047;
+    RvReg tmp = fits ? base : pick_tmp2(rs, base);
+    if (!fits) {
+        TRY(cg, rv_li(cg->code, tmp, (uint64_t)total));
+        TRY(cg, rv_add(cg->code, tmp, base, tmp));
+    }
+    int32_t imm = fits ? (int32_t)total : 0;
+    if (slot.width == 1u) TRY(cg, rv_sb(cg->code, rs, tmp, imm));
+    else if (slot.width == 2u) TRY(cg, rv_sh(cg->code, rs, tmp, imm));
+    else if (slot.width == 4u) TRY(cg, rv_sw(cg->code, rs, tmp, imm));
+    else TRY(cg, rv_sd(cg->code, rs, tmp, imm));
+}
+
+static LangIrNativeSlot array_cell(LangIrNativeSlot elem, uint64_t k) {
+    elem.offset = k * (uint64_t)elem.width;
+    return elem;
+}
+
+static const char *rt_sym(Cg *cg, const char *inline_name,
+                          const char *shared_name) {
+    return cg->shared_runtime ? shared_name : inline_name;
+}
+
+static void emit_rt_alloc_call(Cg *cg) {
+    if (cg->shared_runtime) {
+        TRY(cg, rv_jal_symbol(cg->code, RV_RA, "lang_rt_alloc", 0));
+    } else {
+        TRY(cg, rv_jal_symbol(cg->code, RV_RA, "__lang_rt_alloc", 0));
+    }
+}
+
+static void emit_copy_words(Cg *cg, RvReg dst, RvReg src, uint64_t words) {
+    for (uint64_t i = 0; i < words; i++) {
+        emit_ld_off(cg, RV_T4, src, (int64_t)(8u * i));
+        if (cg->failed) return;
+        emit_st_off(cg, RV_T4, dst, (int64_t)(8u * i));
+        if (cg->failed) return;
+    }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2297,6 +2785,264 @@ static void emit_jump_far(Cg *cg, RvLabel target) {
     TRY(cg, rv_jal(cg->code, RV_ZERO, target));
 }
 
+static void bind_label(Cg *cg, RvLabel l);
+
+#define VIEW_FLAG_MUT 1u
+#define VIEW_KIND_SHIFT 1u
+#define VIEW_KIND_MASK 3u
+#define VIEW_KIND_LOCAL 1u
+#define VIEW_KIND_BOX 2u
+#define VIEW_KIND_INHERIT 3u
+#define VIEW_DESC_BYTES 32u
+#define BOX_HEADER_BYTES 16u
+#define BOX_CELL_MAGIC UINT64_C(0x4C4F5245424F5831)
+
+static void emit_view_validate(Cg *cg, size_t oslot, size_t hslot,
+                               int require_mut) {
+    slot_load(cg, hslot, RV_T0);
+    if (cg->failed) return;
+    emit_branch_far(cg, RVC_BEQ, RV_T0, RV_ZERO, cg->trap_dangling_view);
+    if (cg->failed) return;
+    TRY(cg, rv_ld(cg->code, RV_T1, RV_T0, 16)); /* flags */
+    if (require_mut) {
+        TRY(cg, rv_andi(cg->code, RV_T2, RV_T1, 1));
+        emit_branch_far(cg, RVC_BEQ, RV_T2, RV_ZERO, cg->trap_readonly_view);
+        if (cg->failed) return;
+    }
+    TRY(cg, rv_ld(cg->code, RV_T2, RV_T0, 0));
+    emit_branch_far(cg, RVC_BEQ, RV_T2, RV_ZERO, cg->trap_dangling_view);
+    if (cg->failed) return;
+    TRY(cg, rv_srli(cg->code, RV_T3, RV_T1, VIEW_KIND_SHIFT));
+    TRY(cg, rv_andi(cg->code, RV_T3, RV_T3, VIEW_KIND_MASK));
+    RvLabel local_chk = cg_new_label(cg);
+    RvLabel box_chk = cg_new_label(cg);
+    RvLabel done = cg_new_label(cg);
+    if (cg->failed) return;
+    emit_branch_far(cg, RVC_BEQ, RV_T3, (RvReg)0, done);
+    /* compare kind constants using li and branches */
+    TRY(cg, rv_li(cg->code, RV_T4, VIEW_KIND_LOCAL));
+    emit_branch_far(cg, RVC_BEQ, RV_T3, RV_T4, local_chk);
+    if (cg->failed) return;
+    TRY(cg, rv_li(cg->code, RV_T4, VIEW_KIND_BOX));
+    emit_branch_far(cg, RVC_BEQ, RV_T3, RV_T4, box_chk);
+    if (cg->failed) return;
+    emit_jump_far(cg, done);
+    if (cg->failed) return;
+    bind_label(cg, local_chk);
+    TRY(cg, rv_ld(cg->code, RV_T2, RV_T0, 24));
+    emit_branch_far(cg, RVC_BEQ, RV_T2, RV_ZERO, cg->trap_dangling_view);
+    if (cg->failed) return;
+    TRY(cg, rv_ld(cg->code, RV_T3, RV_T2, 0));
+    emit_branch_far(cg, RVC_BEQ, RV_T3, RV_ZERO, cg->trap_dangling_view);
+    if (cg->failed) return;
+    /* frame base address is slot oslot (sp after frame allocation); a target
+     * below the current sp is a dead stack frame. */
+    int64_t spoff = 0;
+    /* compute frame bottom from s0 minus frame slots: approximate with
+     * address of lowest current slot plus 8. */
+    TRY(cg, rv_mv(cg->code, RV_T4, RV_S0));
+    if (spoff == 0) {
+        int64_t off = -(int64_t)((oslot + 2u) * 8u);
+        if (off >= -2048 && off <= 2047) {
+            TRY(cg, rv_addi(cg->code, RV_T4, RV_S0, (int32_t)off));
+        } else {
+            TRY(cg, rv_li(cg->code, RV_T4, (uint64_t)off));
+            TRY(cg, rv_add(cg->code, RV_T4, RV_S0, RV_T4));
+        }
+    }
+    emit_branch_far(cg, RVC_BLTU, RV_T2, RV_T4, cg->trap_dangling_view);
+    if (cg->failed) return;
+    emit_jump_far(cg, done);
+    if (cg->failed) return;
+    bind_label(cg, box_chk);
+    TRY(cg, rv_ld(cg->code, RV_T2, RV_T0, 24));
+    emit_branch_far(cg, RVC_BEQ, RV_T2, RV_ZERO, cg->trap_dangling_view);
+    if (cg->failed) return;
+    TRY(cg, rv_ld(cg->code, RV_T2, RV_T2, 0)); /* magic */
+    TRY(cg, rv_li(cg->code, RV_T3, BOX_CELL_MAGIC));
+    TRY(cg, rv_xor(cg->code, RV_T2, RV_T2, RV_T3));
+    emit_branch_far(cg, RVC_BNE, RV_T2, RV_ZERO, cg->trap_dangling_view);
+    if (cg->failed) return;
+    bind_label(cg, done);
+}
+
+static uint32_t enum_variant_prefix(const LangIrModule *mod, uint32_t etype,
+                                    uint32_t variant) {
+    uint32_t prefix = 0;
+    const LangIrType *t = &mod->types[etype];
+    for (uint32_t v = 0; v < variant && v < t->n_variants; v++) {
+        prefix += t->variants[v].n_payload;
+    }
+    return prefix;
+}
+
+static uint32_t enum_total_payloads(const LangIrModule *mod,
+                                    uint32_t etype) {
+    uint32_t total = 0;
+    const LangIrType *t = &mod->types[etype];
+    for (uint32_t v = 0; v < t->n_variants; v++) total += t->variants[v].n_payload;
+    return total;
+}
+
+static void emit_enum_mask_low(Cg *cg, RvReg r, unsigned bits) {
+    if (bits >= 64u) return;
+    if (bits == 1u) {
+        TRY(cg, rv_andi(cg->code, r, r, 1));
+    } else if (bits == 8u) {
+        TRY(cg, rv_andi(cg->code, r, r, 0xff));
+    } else if (bits == 16u) {
+        TRY(cg, rv_li(cg->code, RV_T5, 0xffffu));
+        TRY(cg, rv_and(cg->code, r, r, RV_T5));
+    } else if (bits == 32u) {
+        TRY(cg, rv_slli(cg->code, r, r, 32u));
+        TRY(cg, rv_srli(cg->code, r, r, 32u));
+    } else {
+        uint64_t mask = (UINT64_C(1) << bits) - 1u;
+        TRY(cg, rv_li(cg->code, RV_T5, mask));
+        TRY(cg, rv_and(cg->code, r, r, RV_T5));
+    }
+}
+
+static void emit_enum_decode_payload(Cg *cg, const LangIrModule *mod,
+                                     uint32_t etype, uint32_t variant,
+                                     uint32_t payload, RvReg r) {
+    unsigned bits = lang_ir_enum_payload_width(mod, etype, variant, payload);
+    if (bits == 0u) bits = 32u;
+    if (lang_ir_enum_payload_signed(mod, etype, variant, payload)) {
+        if (bits < 64u) {
+            TRY(cg, rv_slli(cg->code, r, r, 64u - bits));
+            TRY(cg, rv_srai(cg->code, r, r, 64u - bits));
+        }
+    } else {
+        emit_enum_mask_low(cg, r, bits);
+    }
+}
+
+static void emit_enum_niche_tag(Cg *cg, const LangIrModule *mod,
+                                uint32_t etype, RvReg r) {
+    int nullary = lang_ir_enum_niche_nullary(mod, etype);
+    int payload = lang_ir_enum_niche_payload(mod, etype);
+    RvLabel null_lbl = cg_new_label(cg);
+    RvLabel done = cg_new_label(cg);
+    if (cg->failed) return;
+    emit_branch_far(cg, RVC_BEQ, r, RV_ZERO, null_lbl);
+    if (cg->failed) return;
+    TRY(cg, rv_li(cg->code, r, payload >= 0 ? (uint64_t)payload : 0u));
+    emit_jump_far(cg, done);
+    if (cg->failed) return;
+    bind_label(cg, null_lbl);
+    TRY(cg, rv_li(cg->code, r, nullary >= 0 ? (uint64_t)nullary : 0u));
+    bind_label(cg, done);
+}
+
+static int cast_target_unsigned(uint32_t target_kind, uint32_t dst_type) {
+    switch (target_kind) {
+        case (uint32_t)LANG_TYPE_U8:
+        case (uint32_t)LANG_TYPE_U16:
+        case (uint32_t)LANG_TYPE_U32:
+        case (uint32_t)LANG_TYPE_U64:
+        case (uint32_t)LANG_TYPE_USIZE:
+            return 1;
+        case (uint32_t)LANG_TYPE_I8:
+        case (uint32_t)LANG_TYPE_I16:
+        case (uint32_t)LANG_TYPE_I32:
+        case (uint32_t)LANG_TYPE_I64:
+        case (uint32_t)LANG_TYPE_ISIZE:
+            return 0;
+        default:
+            return dst_type == LIR_T_U32 || dst_type == LIR_T_U64;
+    }
+}
+
+static void emit_f64_to_int(Cg *cg, int target_unsigned) {
+    if (cg->failed) return;
+    /* T0 holds raw f64 bits; result in T0. */
+    TRY(cg, rv_fmv_d_x(cg->code, 0u, RV_T0));
+    TRY(cg, rv_feq_d(cg->code, RV_T1, 0u, 0u));
+    emit_branch_far(cg, RVC_BEQ, RV_T1, RV_ZERO, cg->trap_cast);
+    if (cg->failed) return;
+    TRY(cg, rv_li(cg->code, RV_T2, UINT64_C(0xc3e0000000000000)));
+    TRY(cg, rv_fmv_d_x(cg->code, 1u, RV_T2)); /* -2^63 */
+    TRY(cg, rv_flt_d(cg->code, RV_T1, 0u, 1u));
+    emit_branch_far(cg, RVC_BNE, RV_T1, RV_ZERO, cg->trap_cast);
+    if (cg->failed) return;
+    TRY(cg, rv_li(cg->code, RV_T2, UINT64_C(0x43f0000000000000)));
+    TRY(cg, rv_fmv_d_x(cg->code, 2u, RV_T2)); /* 2^64 */
+    TRY(cg, rv_flt_d(cg->code, RV_T1, 0u, 2u));
+    emit_branch_far(cg, RVC_BEQ, RV_T1, RV_ZERO, cg->trap_cast);
+    if (cg->failed) return;
+    if (target_unsigned) {
+        TRY(cg, rv_fcvt_lu_d(cg->code, RV_T0, 0u));
+        return;
+    }
+    TRY(cg, rv_li(cg->code, RV_T2, UINT64_C(0x43e0000000000000)));
+    TRY(cg, rv_fmv_d_x(cg->code, 2u, RV_T2)); /* 2^63 */
+    TRY(cg, rv_flt_d(cg->code, RV_T1, 0u, 2u));
+    RvLabel out = cg_new_label(cg);
+    if (cg->failed) return;
+    emit_branch_far(cg, RVC_BEQ, RV_T1, RV_ZERO, out);
+    if (cg->failed) return;
+    TRY(cg, rv_fcvt_l_d(cg->code, RV_T0, 0u));
+    RvLabel done = cg_new_label(cg);
+    if (cg->failed) return;
+    emit_jump_far(cg, done);
+    if (cg->failed) return;
+    bind_label(cg, out);
+    TRY(cg, rv_li(cg->code, RV_T0, UINT64_C(0x8000000000000000)));
+    bind_label(cg, done);
+}
+
+static void emit_f64_from_int(Cg *cg, int src_signed, int round_f32) {
+    if (cg->failed) return;
+    if (src_signed) {
+        TRY(cg, rv_fcvt_d_l(cg->code, 0u, RV_T0));
+    } else {
+        TRY(cg, rv_fcvt_d_lu(cg->code, 0u, RV_T0));
+    }
+    if (round_f32) {
+        TRY(cg, rv_fcvt_s_d(cg->code, 1u, 0u));
+        TRY(cg, rv_fcvt_d_s(cg->code, 0u, 1u));
+    }
+    TRY(cg, rv_fmv_x_d(cg->code, RV_T0, 0u));
+}
+
+static void emit_f64_binop(Cg *cg, LangIrOp op, size_t lhs, size_t rhs) {
+    slot_load(cg, lhs, RV_T0);
+    slot_load(cg, rhs, RV_T1);
+    if (cg->failed) return;
+    TRY(cg, rv_fmv_d_x(cg->code, 0u, RV_T0));
+    TRY(cg, rv_fmv_d_x(cg->code, 1u, RV_T1));
+    if (op == LIR_ADD) TRY(cg, rv_fadd_d(cg->code, 0u, 0u, 1u));
+    else if (op == LIR_SUB) TRY(cg, rv_fsub_d(cg->code, 0u, 0u, 1u));
+    else if (op == LIR_MUL) TRY(cg, rv_fmul_d(cg->code, 0u, 0u, 1u));
+    else TRY(cg, rv_fdiv_d(cg->code, 0u, 0u, 1u));
+    TRY(cg, rv_fmv_x_d(cg->code, RV_T0, 0u));
+    slot_store(cg, lhs, RV_T0);
+}
+
+static void emit_f64_compare(Cg *cg, LangIrOp op, size_t lhs, size_t rhs) {
+    slot_load(cg, lhs, RV_T0);
+    slot_load(cg, rhs, RV_T1);
+    if (cg->failed) return;
+    TRY(cg, rv_fmv_d_x(cg->code, 0u, RV_T0));
+    TRY(cg, rv_fmv_d_x(cg->code, 1u, RV_T1));
+    if (op == LIR_EQ) {
+        TRY(cg, rv_feq_d(cg->code, RV_T0, 0u, 1u));
+    } else if (op == LIR_NE) {
+        TRY(cg, rv_feq_d(cg->code, RV_T0, 0u, 1u));
+        TRY(cg, rv_xori(cg->code, RV_T0, RV_T0, 1));
+    } else if (op == LIR_LT) {
+        TRY(cg, rv_flt_d(cg->code, RV_T0, 0u, 1u));
+    } else if (op == LIR_LE) {
+        TRY(cg, rv_fle_d(cg->code, RV_T0, 0u, 1u));
+    } else if (op == LIR_GT) {
+        TRY(cg, rv_flt_d(cg->code, RV_T0, 1u, 0u));
+    } else {
+        TRY(cg, rv_fle_d(cg->code, RV_T0, 1u, 0u));
+    }
+    slot_store(cg, lhs, RV_T0);
+}
+
 static void canon32(Cg *cg, uint32_t type, RvReg r) {
     if (type == LIR_T_I32) {
         TRY(cg, rv_addiw(cg->code, r, r, 0));
@@ -2361,7 +3107,12 @@ static void emit_cast(Cg *cg, const LangIrModule *mod, const LangIrInstr *in,
     int unchecked = (in->b & LANG_IR_CAST_UNCHECKED) != 0u;
     LangTypeKind src_kind = lang_ir_cast_kind(mod, src_type, in->b);
     LangTypeKind dst_kind = lang_ir_cast_kind(mod, dst_type, target_kind);
-    if (lang_type_kind_is_integer(src_kind) &&
+    int src_is_f64 = src_type == LIR_T_F64;
+    int dst_is_f64 = dst_type == LIR_T_F64;
+    int target_unsigned = cast_target_unsigned(target_kind, dst_type);
+    (void)r;
+    if (!src_is_f64 && !dst_is_f64 &&
+        lang_type_kind_is_integer(src_kind) &&
         lang_type_kind_is_integer(dst_kind) && !unchecked &&
         !lang_integer_cast_lossless(src_kind, dst_kind)) {
         int src_signed = lang_type_kind_is_signed_integer(src_kind);
@@ -2371,22 +3122,22 @@ static void emit_cast(Cg *cg, const LangIrModule *mod, const LangIrInstr *in,
         lang_type_kind_int_bounds(dst_kind, &min_s, &max_u, &dst_signed);
         if (src_signed) {
             if (!dst_signed) {
-                emit_branch_far(cg, RVC_BLT, r, RV_ZERO, cg->trap_cast);
+                emit_branch_far(cg, RVC_BLT, RV_T0, RV_ZERO, cg->trap_cast);
                 if (cg->failed) return;
                 if (max_u != UINT64_MAX && max_u <= (uint64_t)INT64_MAX) {
                     TRY(cg, rv_li(cg->code, RV_T1, max_u));
-                    TRY(cg, rv_sltu(cg->code, RV_T2, RV_T1, r));
+                    TRY(cg, rv_sltu(cg->code, RV_T2, RV_T1, RV_T0));
                     emit_branch_far(cg, RVC_BNE, RV_T2, RV_ZERO,
                                     cg->trap_cast);
                     if (cg->failed) return;
                 }
             } else {
                 TRY(cg, rv_li(cg->code, RV_T1, (uint64_t)min_s));
-                emit_branch_far(cg, RVC_BLT, r, RV_T1, cg->trap_cast);
+                emit_branch_far(cg, RVC_BLT, RV_T0, RV_T1, cg->trap_cast);
                 if (cg->failed) return;
                 if (max_u != (uint64_t)INT64_MAX) {
                     TRY(cg, rv_li(cg->code, RV_T1, max_u));
-                    TRY(cg, rv_slt(cg->code, RV_T2, RV_T1, r));
+                    TRY(cg, rv_slt(cg->code, RV_T2, RV_T1, RV_T0));
                     emit_branch_far(cg, RVC_BNE, RV_T2, RV_ZERO,
                                     cg->trap_cast);
                     if (cg->failed) return;
@@ -2394,38 +3145,88 @@ static void emit_cast(Cg *cg, const LangIrModule *mod, const LangIrInstr *in,
             }
         } else if (max_u != UINT64_MAX) {
             TRY(cg, rv_li(cg->code, RV_T1, max_u));
-            TRY(cg, rv_sltu(cg->code, RV_T2, RV_T1, r));
+            TRY(cg, rv_sltu(cg->code, RV_T2, RV_T1, RV_T0));
             emit_branch_far(cg, RVC_BNE, RV_T2, RV_ZERO, cg->trap_cast);
             if (cg->failed) return;
         }
     }
+    if (target_kind == (uint32_t)LANG_TYPE_F32 && dst_is_f64) {
+        if (src_is_f64) {
+            TRY(cg, rv_fmv_d_x(cg->code, 0u, RV_T0));
+            TRY(cg, rv_fcvt_s_d(cg->code, 1u, 0u));
+            TRY(cg, rv_fcvt_d_s(cg->code, 0u, 1u));
+            TRY(cg, rv_fmv_x_d(cg->code, RV_T0, 0u));
+        } else {
+            int src_signed = lang_ir_type_is_signed(mod, src_type);
+            emit_f64_from_int(cg, src_signed, 1);
+        }
+        return;
+    }
+    if (dst_is_f64) {
+        if (src_is_f64) return;
+        int src_signed = src_type != LIR_T_BOOL &&
+                         lang_ir_type_is_signed(mod, src_type);
+        emit_f64_from_int(cg, src_signed, 0);
+        return;
+    }
+    if (src_is_f64) {
+        if (dst_type == LIR_T_BOOL) {
+            TRY(cg, rv_fmv_d_x(cg->code, 0u, RV_T0));
+            TRY(cg, rv_feq_d(cg->code, RV_T2, 0u, 0u)); /* ordered */
+            TRY(cg, rv_fmv_d_x(cg->code, 1u, RV_ZERO));
+            TRY(cg, rv_feq_d(cg->code, RV_T1, 0u, 1u));
+            TRY(cg, rv_xori(cg->code, RV_T1, RV_T1, 1));
+            TRY(cg, rv_and(cg->code, RV_T0, RV_T1, RV_T2));
+            return;
+        }
+        emit_f64_to_int(cg, target_unsigned);
+        if (cg->failed) return;
+        if (target_kind == (uint32_t)LANG_TYPE_U8 ||
+            target_kind == (uint32_t)LANG_TYPE_U16 ||
+            target_kind == (uint32_t)LANG_TYPE_I8 ||
+            target_kind == (uint32_t)LANG_TYPE_I16) {
+            if (target_kind == (uint32_t)LANG_TYPE_U8) {
+                TRY(cg, rv_andi(cg->code, RV_T0, RV_T0, 0xff));
+            } else if (target_kind == (uint32_t)LANG_TYPE_U16) {
+                TRY(cg, rv_li(cg->code, RV_T1, 0xffffu));
+                TRY(cg, rv_and(cg->code, RV_T0, RV_T0, RV_T1));
+            } else if (target_kind == (uint32_t)LANG_TYPE_I8) {
+                TRY(cg, rv_slli(cg->code, RV_T0, RV_T0, 56u));
+                TRY(cg, rv_srai(cg->code, RV_T0, RV_T0, 56u));
+            } else {
+                TRY(cg, rv_slli(cg->code, RV_T0, RV_T0, 48u));
+                TRY(cg, rv_srai(cg->code, RV_T0, RV_T0, 48u));
+            }
+            return;
+        }
+    }
     if (target_kind == (uint32_t)LANG_TYPE_U8) {
-        TRY(cg, rv_andi(cg->code, r, r, 0xff));
+        TRY(cg, rv_andi(cg->code, RV_T0, RV_T0, 0xff));
         return;
     }
     if (target_kind == (uint32_t)LANG_TYPE_U16) {
-        TRY(cg, rv_slli(cg->code, r, r, 48u));
-        TRY(cg, rv_srli(cg->code, r, r, 48u));
+        TRY(cg, rv_li(cg->code, RV_T1, 0xffffu));
+        TRY(cg, rv_and(cg->code, RV_T0, RV_T0, RV_T1));
         return;
     }
     if (target_kind == (uint32_t)LANG_TYPE_I8) {
-        TRY(cg, rv_slli(cg->code, r, r, 56u));
-        TRY(cg, rv_srai(cg->code, r, r, 56u));
+        TRY(cg, rv_slli(cg->code, RV_T0, RV_T0, 56u));
+        TRY(cg, rv_srai(cg->code, RV_T0, RV_T0, 56u));
         return;
     }
     if (target_kind == (uint32_t)LANG_TYPE_I16) {
-        TRY(cg, rv_slli(cg->code, r, r, 48u));
-        TRY(cg, rv_srai(cg->code, r, r, 48u));
+        TRY(cg, rv_slli(cg->code, RV_T0, RV_T0, 48u));
+        TRY(cg, rv_srai(cg->code, RV_T0, RV_T0, 48u));
         return;
     }
     if (src_type == dst_type) return;
     if (dst_type == LIR_T_BOOL) {
-        TRY(cg, rv_sltu(cg->code, r, RV_ZERO, r));
+        TRY(cg, rv_sltu(cg->code, RV_T0, RV_ZERO, RV_T0));
     } else if (dst_type == LIR_T_I32) {
-        TRY(cg, rv_addiw(cg->code, r, r, 0));
+        TRY(cg, rv_addiw(cg->code, RV_T0, RV_T0, 0));
     } else if (dst_type == LIR_T_U32) {
-        TRY(cg, rv_slli(cg->code, r, r, 32u));
-        TRY(cg, rv_srli(cg->code, r, r, 32u));
+        TRY(cg, rv_slli(cg->code, RV_T0, RV_T0, 32u));
+        TRY(cg, rv_srli(cg->code, RV_T0, RV_T0, 32u));
     }
 }
 
@@ -2439,6 +3240,24 @@ static void emit_int_binop(FnGen *g, const LangIrInstr *in, RvReg lhs,
     int is_signed = it.is_signed;
     RvReg t0 = lhs;
     RvReg t1 = rhs;
+    if (cg->shared_runtime) {
+        const char *rt = NULL;
+        if (is_signed && op == LIR_ADD) rt = is64 ? "lang_rt_add_i64" : "lang_rt_add_i32";
+        else if (is_signed && op == LIR_SUB) rt = is64 ? "lang_rt_sub_i64" : "lang_rt_sub_i32";
+        else if (is_signed && op == LIR_MUL) rt = is64 ? "lang_rt_mul_i64" : "lang_rt_mul_i32";
+        else if (op == LIR_DIV) rt = is_signed ? (is64 ? "lang_rt_div_i64" : "lang_rt_div_i32")
+                                                : (is64 ? "lang_rt_div_u64" : "lang_rt_div_u32");
+        else if (op == LIR_MOD) rt = is_signed ? (is64 ? "lang_rt_mod_i64" : "lang_rt_mod_i32")
+                                                : (is64 ? "lang_rt_mod_u64" : "lang_rt_mod_u32");
+        if (rt != NULL) {
+            TRY(cg, rv_mv(cg->code, RV_A0, t0));
+            TRY(cg, rv_mv(cg->code, RV_A1, t1));
+            TRY(cg, rv_jal_symbol(cg->code, RV_RA, rt, 0));
+            TRY(cg, rv_mv(cg->code, dst, RV_A0));
+            if (!is64) canon32(cg, in->type, dst);
+            return;
+        }
+    }
     switch (op) {
         case LIR_ADD:
             if (is_signed) {
@@ -2507,7 +3326,7 @@ static void emit_int_binop(FnGen *g, const LangIrInstr *in, RvReg lhs,
                 TRY(cg, rv_mv(cg->code, RV_A0, t0));
                 TRY(cg, rv_mv(cg->code, RV_A1, t1));
                 TRY(cg, rv_jal_symbol(cg->code, RV_RA,
-                                      "__lang_rt_mul_i64_checked", 0));
+                                      rt_sym(cg, "__lang_rt_mul_i64_checked", "lang_rv_mul_i64_checked"), 0));
                 emit_branch_far(cg, RVC_BNE, RV_A1, RV_ZERO,
                                 cg->trap_r0002);
                 if (cg->failed) return;
@@ -2516,7 +3335,7 @@ static void emit_int_binop(FnGen *g, const LangIrInstr *in, RvReg lhs,
                 TRY(cg, rv_mv(cg->code, RV_A0, t0));
                 TRY(cg, rv_mv(cg->code, RV_A1, t1));
                 TRY(cg, rv_jal_symbol(cg->code, RV_RA,
-                                      "__lang_rt_mul128", 0));
+                                      rt_sym(cg, "__lang_rt_mul128", "lang_rv_mul128"), 0));
                 TRY(cg, rv_addiw(cg->code, RV_T3, RV_A0, 0));
                 emit_branch_far(cg, RVC_BNE, RV_A0, RV_T3,
                                 cg->trap_r0002);
@@ -2526,7 +3345,7 @@ static void emit_int_binop(FnGen *g, const LangIrInstr *in, RvReg lhs,
                 TRY(cg, rv_mv(cg->code, RV_A0, t0));
                 TRY(cg, rv_mv(cg->code, RV_A1, t1));
                 TRY(cg, rv_jal_symbol(cg->code, RV_RA,
-                                      "__lang_rt_mul128", 0));
+                                      rt_sym(cg, "__lang_rt_mul128", "lang_rv_mul128"), 0));
                 emit_branch_far(cg, RVC_BNE, RV_A1, RV_ZERO,
                                 cg->trap_r0002);
                 if (cg->failed) return;
@@ -2564,12 +3383,12 @@ static void emit_int_binop(FnGen *g, const LangIrInstr *in, RvReg lhs,
                 TRY(cg, rv_mv(cg->code, RV_A0, t0));
                 TRY(cg, rv_mv(cg->code, RV_A1, t1));
                 TRY(cg, rv_jal_symbol(cg->code, RV_RA,
-                                      "__lang_rt_sdivmod", 0));
+                                      rt_sym(cg, "__lang_rt_sdivmod", "lang_rv_sdivmod"), 0));
             } else {
                 TRY(cg, rv_mv(cg->code, RV_A0, t0));
                 TRY(cg, rv_mv(cg->code, RV_A1, t1));
                 TRY(cg, rv_jal_symbol(cg->code, RV_RA,
-                                      "__lang_rt_udivmod", 0));
+                                      rt_sym(cg, "__lang_rt_udivmod", "lang_rv_udivmod"), 0));
             }
             TRY(cg, rv_mv(cg->code, dst, op == LIR_DIV ? RV_A0 : RV_A1));
             if (!is64) canon32(cg, in->type, dst);
@@ -2625,22 +3444,38 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
         case LIR_B_EPRINT_STR: {
             slot_load(cg, oslot + base, RV_T0);
             if (cg->failed) return;
-            TRY(cg, rv_ld(cg->code, RV_A1, RV_T0, 0));
-            TRY(cg, rv_ld(cg->code, RV_A2, RV_T0, 8));
-            TRY(cg, rv_li(cg->code, RV_A0,
-                          b == LIR_B_PRINT_STR ? 1u : 2u));
-            TRY(cg, rv_jal_symbol(cg->code, RV_RA, "__lang_rt_write", 0));
+            if (cg->shared_runtime) {
+                TRY(cg, rv_ld(cg->code, RV_A0, RV_T0, 0));
+                TRY(cg, rv_ld(cg->code, RV_A1, RV_T0, 8));
+                TRY(cg, rv_jal_symbol(cg->code, RV_RA,
+                    b == LIR_B_PRINT_STR ? "lang_rt_print_str"
+                                         : "lang_rt_eprint_str", 0));
+            } else {
+                TRY(cg, rv_ld(cg->code, RV_A1, RV_T0, 0));
+                TRY(cg, rv_ld(cg->code, RV_A2, RV_T0, 8));
+                TRY(cg, rv_li(cg->code, RV_A0,
+                              b == LIR_B_PRINT_STR ? 1u : 2u));
+                TRY(cg, rv_jal_symbol(cg->code, RV_RA,
+                    rt_sym(cg, "__lang_rt_write", "lang_rv_write"), 0));
+            }
             break;
         }
         case LIR_B_PRINT_NL:
         case LIR_B_EPRINT_NL: {
+            if (cg->shared_runtime) {
+                const char *sym = b == LIR_B_PRINT_NL ? "lang_rt_print_nl"
+                                                      : "lang_rt_eprint_nl";
+                TRY(cg, rv_jal_symbol(cg->code, RV_RA, sym, 0));
+                break;
+            }
             const char *sym = "lang_lit_nl";
             materialize_symbol(cg, RV_A1, sym);
             if (cg->failed) return;
             TRY(cg, rv_li(cg->code, RV_A0,
                           b == LIR_B_PRINT_NL ? 1u : 2u));
             TRY(cg, rv_li(cg->code, RV_A2, 1u));
-            TRY(cg, rv_jal_symbol(cg->code, RV_RA, "__lang_rt_write", 0));
+            TRY(cg, rv_jal_symbol(cg->code, RV_RA,
+                                  "__lang_rt_write", 0));
             break;
         }
         case LIR_B_PRINT_I32:
@@ -2650,18 +3485,33 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
         case LIR_B_PRINT_BOOL: {
             slot_load(cg, oslot + base, RV_A0);
             if (cg->failed) return;
-            const char *sym = "__lang_rt_print_u64";
-            if (b == LIR_B_PRINT_I32) sym = "__lang_rt_print_i32";
-            else if (b == LIR_B_PRINT_I64) sym = "__lang_rt_print_i64";
-            else if (b == LIR_B_PRINT_U32) sym = "__lang_rt_print_u32";
-            else if (b == LIR_B_PRINT_BOOL) sym = "__lang_rt_print_bool";
-            TRY(cg, rv_jal_symbol(cg->code, RV_RA, sym, 0));
+            if (cg->shared_runtime) {
+                const char *sym = "lang_rt_print_u64";
+                if (b == LIR_B_PRINT_I32) sym = "lang_rt_print_i32";
+                else if (b == LIR_B_PRINT_I64) sym = "lang_rt_print_i64";
+                else if (b == LIR_B_PRINT_U32) sym = "lang_rt_print_u32";
+                else if (b == LIR_B_PRINT_BOOL) sym = "lang_rt_print_bool";
+                TRY(cg, rv_jal_symbol(cg->code, RV_RA, sym, 0));
+            } else {
+                const char *sym = "__lang_rt_print_u64";
+                if (b == LIR_B_PRINT_I32) sym = "__lang_rt_print_i32";
+                else if (b == LIR_B_PRINT_I64) sym = "__lang_rt_print_i64";
+                else if (b == LIR_B_PRINT_U32) sym = "__lang_rt_print_u32";
+                else if (b == LIR_B_PRINT_BOOL) sym = "__lang_rt_print_bool";
+                TRY(cg, rv_jal_symbol(cg->code, RV_RA, sym, 0));
+            }
             break;
         }
         case LIR_B_ASSERT:
             slot_load(cg, oslot + base, RV_T0);
             if (cg->failed) return;
-            emit_branch_far(cg, RVC_BEQ, RV_T0, RV_ZERO, cg->trap_assert);
+            if (cg->shared_runtime) {
+                TRY(cg, rv_mv(cg->code, RV_A0, RV_T0));
+                TRY(cg, rv_jal_symbol(cg->code, RV_RA, "lang_rt_assert", 0));
+            } else {
+                emit_branch_far(cg, RVC_BEQ, RV_T0, RV_ZERO,
+                                cg->trap_assert);
+            }
             break;
         case LIR_B_CONTRACT:
             slot_load(cg, oslot + base, RV_T0);
@@ -2671,10 +3521,25 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
         case LIR_B_STR_LEN:
             slot_load(cg, oslot + base, RV_T0);
             if (cg->failed) return;
-            TRY(cg, rv_ld(cg->code, RV_T1, RV_T0, 8));
+            if (cg->shared_runtime) {
+                TRY(cg, rv_ld(cg->code, RV_A0, RV_T0, 0));
+                TRY(cg, rv_ld(cg->code, RV_A1, RV_T0, 8));
+                TRY(cg, rv_jal_symbol(cg->code, RV_RA, "lang_rt_str_len", 0));
+                TRY(cg, rv_mv(cg->code, RV_T1, RV_A0));
+            } else {
+                TRY(cg, rv_ld(cg->code, RV_T1, RV_T0, 8));
+            }
             TRY(cg, rv_slli(cg->code, RV_T1, RV_T1, 32u));
             TRY(cg, rv_srli(cg->code, RV_T1, RV_T1, 32u));
             slot_store(cg, oslot + base, RV_T1);
+            break;
+        case LIR_B_STR_CONCAT:
+            slot_load(cg, oslot + base, RV_A0);
+            slot_load(cg, oslot + base + 1u, RV_A1);
+            if (cg->failed) return;
+            TRY(cg, rv_jal_symbol(cg->code, RV_RA,
+                                  "__lang_rt_str_concat", 0));
+            slot_store(cg, oslot + base, RV_A0);
             break;
         case LIR_B_OS_EXIT:
             slot_load(cg, oslot + base, RV_A0);
@@ -2695,6 +3560,85 @@ static void emit_epilogue(Cg *cg) {
     TRY(cg, rv_ld(cg->code, RV_S0, RV_SP, 0));
     TRY(cg, rv_addi(cg->code, RV_SP, RV_SP, 16));
     TRY(cg, rv_ret(cg->code));
+}
+
+static size_t emit_extern_call_args(Cg *cg, const LangIrModule *mod,
+                                    const LangIrFunction *callee,
+                                    size_t oslot, size_t base) {
+    (void)mod;
+#define TRYV(c, expr) do { int _r = (expr); if (_r != RV_OK) { cg_failf((c), "%s failed", #expr); return extra; } } while (0)
+    size_t extra = 0;
+    size_t int_i = 0, fp_i = 0, stack_bytes = 0;
+    for (size_t k = 0; k < callee->n_params; k++) {
+        uint32_t pt = callee->param_types[k];
+        if (pt == LIR_T_F64) {
+            if (fp_i < 8u) fp_i++;
+            else stack_bytes += 8u;
+        } else if (pt == LIR_T_STR) {
+            if (int_i + 2u <= 8u) int_i += 2u;
+            else stack_bytes += 16u;
+        } else {
+            if (int_i < 8u) int_i++;
+            else stack_bytes += 8u;
+        }
+    }
+    extra = (stack_bytes + 15u) & ~(size_t)15u;
+    if (extra > 0u) {
+        TRYV(cg, rv_li(cg->code, RV_T0, (uint64_t)extra));
+        TRYV(cg, rv_sub(cg->code, RV_SP, RV_SP, RV_T0));
+    }
+    int_i = 0;
+    fp_i = 0;
+    stack_bytes = 0;
+    for (size_t k = 0; k < callee->n_params; k++) {
+        uint32_t pt = callee->param_types[k];
+        size_t slot = oslot + base + k;
+        if (pt == LIR_T_F64) {
+            if (fp_i < 8u) {
+                slot_load(cg, slot, RV_T0);
+                if (cg->failed) return extra;
+                TRYV(cg, rv_fmv_d_x(cg->code, (unsigned)(10u + fp_i), RV_T0));
+                fp_i++;
+            } else {
+                slot_load(cg, slot, RV_T0);
+                if (cg->failed) return extra;
+                emit_st_off(cg, RV_T0, RV_SP, (int64_t)stack_bytes);
+                stack_bytes += 8u;
+            }
+        } else if (pt == LIR_T_STR) {
+            if (int_i + 2u <= 8u) {
+                slot_load(cg, slot, RV_T0);
+                if (cg->failed) return extra;
+                TRYV(cg, rv_ld(cg->code, (RvReg)(RV_A0 + (int)int_i), RV_T0, 0));
+                TRYV(cg, rv_ld(cg->code, (RvReg)(RV_A0 + (int)int_i + 1),
+                              RV_T0, 8));
+                int_i += 2u;
+            } else {
+                slot_load(cg, slot, RV_T0);
+                if (cg->failed) return extra;
+                emit_ld_off(cg, RV_T1, RV_T0, 0);
+                if (cg->failed) return extra;
+                emit_st_off(cg, RV_T1, RV_SP, (int64_t)stack_bytes);
+                emit_ld_off(cg, RV_T1, RV_T0, 8);
+                if (cg->failed) return extra;
+                emit_st_off(cg, RV_T1, RV_SP, (int64_t)(stack_bytes + 8u));
+                stack_bytes += 16u;
+            }
+        } else {
+            if (int_i < 8u) {
+                slot_load(cg, slot, (RvReg)(RV_A0 + (int)int_i));
+                if (cg->failed) return extra;
+                int_i++;
+            } else {
+                slot_load(cg, slot, RV_T0);
+                if (cg->failed) return extra;
+                emit_st_off(cg, RV_T0, RV_SP, (int64_t)stack_bytes);
+                stack_bytes += 8u;
+            }
+        }
+    }
+    return extra;
+#undef TRYV
 }
 
 static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi,
@@ -2751,7 +3695,13 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi,
     }
     size_t body_off = rv_code_size(cg->code);
     for (size_t k = 0; k < fn->n_params; k++) {
-        slot_store(cg, k, (RvReg)(RV_A0 + (int)k));
+        if (k < 8u) {
+            slot_store(cg, k, (RvReg)(RV_A0 + (int)k));
+        } else {
+            emit_ld_off(cg, RV_T0, RV_S0, 16 + (int64_t)(8u * (k - 8u)));
+            if (cg->failed) break;
+            slot_store(cg, k, RV_T0);
+        }
         if (cg->failed) break;
     }
     size_t oslot = fn->n_locals;
@@ -2793,6 +3743,13 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi,
                 TRY(cg, rv_li(cg->code, RV_T0, in->u64 != 0u ? 1u : 0u));
                 slot_store(cg, oslot + d, RV_T0);
                 break;
+            case LIR_PUSH_F64: {
+                uint64_t bits = 0;
+                memcpy(&bits, &in->f64, sizeof(bits));
+                TRY(cg, rv_li(cg->code, RV_T0, bits));
+                slot_store(cg, oslot + d, RV_T0);
+                break;
+            }
             case LIR_PUSH_STR: {
                 char nm[64];
                 (void)snprintf(nm, sizeof(nm), "lang_str_desc_%u",
@@ -2848,7 +3805,15 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi,
             case LIR_STR_LEN:
                 slot_load(cg, oslot + d - 1u, RV_T0);
                 if (cg->failed) break;
-                TRY(cg, rv_ld(cg->code, RV_T1, RV_T0, 8));
+                if (cg->shared_runtime) {
+                    TRY(cg, rv_ld(cg->code, RV_A0, RV_T0, 0));
+                    TRY(cg, rv_ld(cg->code, RV_A1, RV_T0, 8));
+                    TRY(cg, rv_jal_symbol(cg->code, RV_RA,
+                                          "lang_rt_str_len", 0));
+                    TRY(cg, rv_mv(cg->code, RV_T1, RV_A0));
+                } else {
+                    TRY(cg, rv_ld(cg->code, RV_T1, RV_T0, 8));
+                }
                 TRY(cg, rv_slli(cg->code, RV_T1, RV_T1, 32u));
                 TRY(cg, rv_srli(cg->code, RV_T1, RV_T1, 32u));
                 slot_store(cg, oslot + d - 1u, RV_T1);
@@ -2866,6 +3831,464 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi,
                 TRY(cg, rv_lbu(cg->code, RV_T0, RV_T0, 0));
                 slot_store(cg, oslot + d - 2u, RV_T0);
                 break;
+            case LIR_ARRAY_NEW: {
+                uint32_t count = in->a;
+                LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
+                uint64_t words = lang_ir_native_array_words(mod, in->type,
+                                                            count);
+                uint64_t bytes = 8u * (words == 0u ? 1u : words);
+                TRY(cg, rv_li(cg->code, RV_A0, bytes));
+                emit_rt_alloc_call(cg);
+                if (cg->failed) break;
+                TRY(cg, rv_mv(cg->code, RV_T2, RV_A0));
+                for (uint32_t k = 0; k < count; k++) {
+                    slot_load(cg, oslot + d - (size_t)count + (size_t)k,
+                              RV_T0);
+                    if (cg->failed) break;
+                    LangIrNativeSlot cell = array_cell(elem, k);
+                    emit_st_cell(cg, cell, RV_T0, RV_T2, 0);
+                    if (cg->failed) break;
+                }
+                if (cg->failed) break;
+                slot_store(cg, oslot + d - (size_t)count, RV_T2);
+                break;
+            }
+            case LIR_ARRAY_GET: {
+                const LangIrType *t = &mod->types[in->type];
+                uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+                LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
+                slot_load(cg, oslot + d - 2u, RV_T0);
+                slot_load(cg, oslot + d - 1u, RV_T1);
+                if (cg->failed) break;
+                TRY(cg, rv_li(cg->code, RV_T2, len));
+                emit_branch_far(cg, RVC_BGEU, RV_T1, RV_T2, cg->trap_r0001);
+                if (cg->failed) break;
+                if (elem.shift > 0u) {
+                    TRY(cg, rv_slli(cg->code, RV_T1, RV_T1, elem.shift));
+                }
+                TRY(cg, rv_add(cg->code, RV_T0, RV_T0, RV_T1));
+                emit_ld_cell(cg, elem, RV_T0, RV_T0, 0);
+                if (cg->failed) break;
+                slot_store(cg, oslot + d - 2u, RV_T0);
+                break;
+            }
+            case LIR_ARRAY_SET: {
+                const LangIrType *t = &mod->types[in->type];
+                uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+                LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
+                uint64_t words = lang_ir_native_array_words(mod, in->type,
+                                                            len);
+                uint64_t bytes = 8u * (words == 0u ? 1u : words);
+                slot_load(cg, oslot + d - 2u, RV_T1);
+                if (cg->failed) break;
+                TRY(cg, rv_li(cg->code, RV_T2, len));
+                emit_branch_far(cg, RVC_BGEU, RV_T1, RV_T2, cg->trap_r0001);
+                if (cg->failed) break;
+                TRY(cg, rv_li(cg->code, RV_A0, bytes));
+                emit_rt_alloc_call(cg);
+                if (cg->failed) break;
+                TRY(cg, rv_mv(cg->code, RV_T3, RV_A0));
+                slot_load(cg, oslot + d - 3u, RV_T0);
+                if (cg->failed) break;
+                emit_copy_words(cg, RV_T3, RV_T0, words);
+                if (cg->failed) break;
+                slot_load(cg, oslot + d - 2u, RV_T1);
+                if (cg->failed) break;
+                if (elem.shift > 0u) {
+                    TRY(cg, rv_slli(cg->code, RV_T1, RV_T1, elem.shift));
+                }
+                TRY(cg, rv_add(cg->code, RV_T1, RV_T3, RV_T1));
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                emit_st_cell(cg, elem, RV_T0, RV_T1, 0);
+                if (cg->failed) break;
+                slot_store(cg, oslot + d - 3u, RV_T3);
+                break;
+            }
+            case LIR_STRUCT_NEW: {
+                uint32_t count = in->a;
+                uint64_t words = lang_ir_native_struct_words(mod, in->type);
+                uint64_t bytes = 8u * (words == 0u ? 1u : words);
+                TRY(cg, rv_li(cg->code, RV_A0, bytes));
+                emit_rt_alloc_call(cg);
+                if (cg->failed) break;
+                TRY(cg, rv_mv(cg->code, RV_T2, RV_A0));
+                for (uint32_t k = 0; k < count; k++) {
+                    slot_load(cg, oslot + d - (size_t)count + (size_t)k,
+                              RV_T0);
+                    if (cg->failed) break;
+                    emit_st_cell(cg, lang_ir_native_field(mod, in->type, k),
+                                 RV_T0, RV_T2, 0);
+                    if (cg->failed) break;
+                }
+                if (cg->failed) break;
+                slot_store(cg, oslot + d - (size_t)count, RV_T2);
+                break;
+            }
+            case LIR_STRUCT_GET:
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                emit_ld_cell(cg, lang_ir_native_field(mod, in->type, in->a),
+                             RV_T0, RV_T0, 0);
+                if (cg->failed) break;
+                slot_store(cg, oslot + d - 1u, RV_T0);
+                break;
+            case LIR_STRUCT_SET: {
+                uint64_t words = lang_ir_native_struct_words(mod, in->type);
+                uint64_t bytes = 8u * (words == 0u ? 1u : words);
+                TRY(cg, rv_li(cg->code, RV_A0, bytes));
+                emit_rt_alloc_call(cg);
+                if (cg->failed) break;
+                TRY(cg, rv_mv(cg->code, RV_T3, RV_A0));
+                slot_load(cg, oslot + d - 2u, RV_T0);
+                if (cg->failed) break;
+                emit_copy_words(cg, RV_T3, RV_T0, words);
+                if (cg->failed) break;
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                emit_st_cell(cg, lang_ir_native_field(mod, in->type, in->a),
+                             RV_T0, RV_T3, 0);
+                if (cg->failed) break;
+                slot_store(cg, oslot + d - 2u, RV_T3);
+                break;
+            }
+            case LIR_BOX_NEW: {
+                TRY(cg, rv_li(cg->code, RV_A0, BOX_HEADER_BYTES + 8u));
+                emit_rt_alloc_call(cg);
+                if (cg->failed) break;
+                TRY(cg, rv_mv(cg->code, RV_T2, RV_A0));
+                TRY(cg, rv_li(cg->code, RV_T0, BOX_CELL_MAGIC));
+                TRY(cg, rv_sd(cg->code, RV_T0, RV_T2, 0));
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                TRY(cg, rv_sd(cg->code, RV_T0, RV_T2, (int32_t)BOX_HEADER_BYTES));
+                TRY(cg, rv_addi(cg->code, RV_T2, RV_T2,
+                                 (int32_t)BOX_HEADER_BYTES));
+                slot_store(cg, oslot + d - 1u, RV_T2);
+                break;
+            }
+            case LIR_BOX_GET:
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                emit_branch_far(cg, RVC_BEQ, RV_T0, RV_ZERO, cg->trap_null);
+                if (cg->failed) break;
+                TRY(cg, rv_ld(cg->code, RV_T0, RV_T0, 0));
+                slot_store(cg, oslot + d - 1u, RV_T0);
+                break;
+            case LIR_BOX_SET:
+                slot_load(cg, oslot + d - 2u, RV_T1);
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                emit_branch_far(cg, RVC_BEQ, RV_T1, RV_ZERO, cg->trap_null);
+                if (cg->failed) break;
+                TRY(cg, rv_sd(cg->code, RV_T0, RV_T1, 0));
+                slot_store(cg, oslot + d - 2u, RV_T1);
+                break;
+            case LIR_BOX_FREE: {
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                emit_branch_far(cg, RVC_BEQ, RV_T0, RV_ZERO,
+                                cg->trap_dangling_view);
+                if (cg->failed) break;
+                TRY(cg, rv_addi(cg->code, RV_T0, RV_T0,
+                                 -(int32_t)BOX_HEADER_BYTES));
+                TRY(cg, rv_sd(cg->code, RV_ZERO, RV_T0, 0));
+                if (cg->shared_runtime) {
+                    TRY(cg, rv_mv(cg->code, RV_A0, RV_T0));
+                    TRY(cg, rv_jal_symbol(cg->code, RV_RA, "lang_rt_free", 0));
+                }
+                break;
+            }
+            case LIR_LADDR_LOCAL: {
+                int64_t off = -(int64_t)((in->a + 1u) * 8u);
+                TRY(cg, rv_li(cg->code, RV_T0, (uint64_t)off));
+                TRY(cg, rv_add(cg->code, RV_T0, RV_S0, RV_T0));
+                slot_store(cg, oslot + d, RV_T0);
+                break;
+            }
+            case LIR_LADDR_GLOBAL: {
+                char nm[64];
+                (void)snprintf(nm, sizeof(nm), "lang_global_%u",
+                               (unsigned)in->a);
+                materialize_symbol(cg, RV_T0, nm);
+                if (cg->failed) break;
+                slot_store(cg, oslot + d, RV_T0);
+                break;
+            }
+            case LIR_LFIELD_ADDR:
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                TRY(cg, rv_ld(cg->code, RV_T0, RV_T0, 0));
+                {
+                    int64_t off = (int64_t)lang_ir_native_field(
+                        mod, in->type, in->a).offset;
+                    if (off >= -2048 && off <= 2047) {
+                        TRY(cg, rv_addi(cg->code, RV_T0, RV_T0,
+                                        (int32_t)off));
+                    } else {
+                        TRY(cg, rv_li(cg->code, RV_T1, (uint64_t)off));
+                        TRY(cg, rv_add(cg->code, RV_T0, RV_T0, RV_T1));
+                    }
+                }
+                slot_store(cg, oslot + d - 1u, RV_T0);
+                break;
+            case LIR_LARRAY_ADDR: {
+                const LangIrType *t = &mod->types[in->type];
+                uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
+                LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
+                slot_load(cg, oslot + d - 2u, RV_T0);
+                slot_load(cg, oslot + d - 1u, RV_T1);
+                if (cg->failed) break;
+                TRY(cg, rv_ld(cg->code, RV_T0, RV_T0, 0));
+                TRY(cg, rv_li(cg->code, RV_T2, len));
+                emit_branch_far(cg, RVC_BGEU, RV_T1, RV_T2, cg->trap_r0001);
+                if (cg->failed) break;
+                if (elem.shift > 0u) {
+                    TRY(cg, rv_slli(cg->code, RV_T1, RV_T1, elem.shift));
+                }
+                TRY(cg, rv_add(cg->code, RV_T0, RV_T0, RV_T1));
+                slot_store(cg, oslot + d - 2u, RV_T0);
+                break;
+            }
+            case LIR_PTR_LOAD:
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                emit_branch_far(cg, RVC_BEQ, RV_T0, RV_ZERO, cg->trap_null);
+                if (cg->failed) break;
+                TRY(cg, rv_ld(cg->code, RV_T0, RV_T0, 0));
+                slot_store(cg, oslot + d - 1u, RV_T0);
+                break;
+            case LIR_PTR_STORE:
+                slot_load(cg, oslot + d - 2u, RV_T1);
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                emit_branch_far(cg, RVC_BEQ, RV_T1, RV_ZERO, cg->trap_null);
+                if (cg->failed) break;
+                TRY(cg, rv_sd(cg->code, RV_T0, RV_T1, 0));
+                slot_store(cg, oslot + d - 2u, RV_T0);
+                break;
+            case LIR_VIEW_NEW: {
+                uint64_t kind = in->u64;
+                size_t rslot = d - 2u;
+                TRY(cg, rv_li(cg->code, RV_A0, VIEW_DESC_BYTES));
+                emit_rt_alloc_call(cg);
+                if (cg->failed) break;
+                TRY(cg, rv_mv(cg->code, RV_T2, RV_A0));
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                TRY(cg, rv_sd(cg->code, RV_T0, RV_T2, 0));
+                TRY(cg, rv_li(cg->code, RV_T0, (uint64_t)in->a));
+                TRY(cg, rv_sd(cg->code, RV_T0, RV_T2, 8));
+                if (kind == VIEW_KIND_INHERIT) {
+                    slot_load(cg, oslot + d - 2u, RV_T0);
+                    if (cg->failed) break;
+                    emit_branch_far(cg, RVC_BEQ, RV_T0, RV_ZERO,
+                                    cg->trap_dangling_view);
+                    if (cg->failed) break;
+                    TRY(cg, rv_ld(cg->code, RV_T1, RV_T0, 16));
+                    TRY(cg, rv_andi(cg->code, RV_T1, RV_T1, -2));
+                    if (in->b != 0u) {
+                        TRY(cg, rv_ori(cg->code, RV_T1, RV_T1, 1));
+                    }
+                    TRY(cg, rv_sd(cg->code, RV_T1, RV_T2, 16));
+                    TRY(cg, rv_ld(cg->code, RV_T1, RV_T0, 24));
+                    TRY(cg, rv_sd(cg->code, RV_T1, RV_T2, 24));
+                } else {
+                    uint64_t flags = (kind << VIEW_KIND_SHIFT) |
+                                     (in->b != 0u ? VIEW_FLAG_MUT : 0u);
+                    TRY(cg, rv_li(cg->code, RV_T0, flags));
+                    TRY(cg, rv_sd(cg->code, RV_T0, RV_T2, 16));
+                    if (kind == VIEW_KIND_BOX || kind == VIEW_KIND_LOCAL) {
+                        slot_load(cg, oslot + d - 2u, RV_T0);
+                        if (cg->failed) break;
+                        emit_branch_far(cg, RVC_BEQ, RV_T0, RV_ZERO,
+                                        cg->trap_dangling_view);
+                        if (cg->failed) break;
+                        if (kind == VIEW_KIND_BOX) {
+                            TRY(cg, rv_addi(cg->code, RV_T0, RV_T0,
+                                             -(int32_t)BOX_HEADER_BYTES));
+                        }
+                        TRY(cg, rv_sd(cg->code, RV_T0, RV_T2, 24));
+                    } else {
+                        TRY(cg, rv_sd(cg->code, RV_ZERO, RV_T2, 24));
+                    }
+                }
+                if (cg->failed) break;
+                slot_store(cg, oslot + rslot, RV_T2);
+                break;
+            }
+            case LIR_VIEW_GET:
+                emit_view_validate(cg, oslot, oslot + d - 1u, 0);
+                if (cg->failed) break;
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                TRY(cg, rv_ld(cg->code, RV_T0, RV_T0, 0));
+                TRY(cg, rv_ld(cg->code, RV_T0, RV_T0, 0));
+                slot_store(cg, oslot + d - 1u, RV_T0);
+                break;
+            case LIR_VIEW_SET:
+                emit_view_validate(cg, oslot, oslot + d - 2u, 1);
+                if (cg->failed) break;
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                slot_load(cg, oslot + d - 2u, RV_T1);
+                if (cg->failed) break;
+                TRY(cg, rv_ld(cg->code, RV_T1, RV_T1, 0));
+                TRY(cg, rv_sd(cg->code, RV_T0, RV_T1, 0));
+                slot_store(cg, oslot + d - 2u, RV_T0);
+                break;
+            case LIR_VIEW_TARGET:
+                emit_view_validate(cg, oslot, oslot + d - 1u, in->a != 0u);
+                if (cg->failed) break;
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                TRY(cg, rv_ld(cg->code, RV_T0, RV_T0, 0));
+                slot_store(cg, oslot + d - 1u, RV_T0);
+                break;
+            case LIR_VIEW_INDEX_ADDR:
+            case LIR_VIEW_INDEX_GET:
+            case LIR_VIEW_INDEX_SET: {
+                size_t hslot = d - 2u;
+                size_t islot = d - 1u;
+                if (in->op == LIR_VIEW_INDEX_SET) {
+                    hslot = d - 3u;
+                    islot = d - 2u;
+                }
+                int require_mut = in->op == LIR_VIEW_INDEX_SET ||
+                                  (in->op == LIR_VIEW_INDEX_ADDR &&
+                                   in->a != 0u);
+                emit_view_validate(cg, oslot, oslot + hslot, require_mut);
+                if (cg->failed) break;
+                slot_load(cg, oslot + hslot, RV_T0);
+                slot_load(cg, oslot + islot, RV_T1);
+                if (cg->failed) break;
+                TRY(cg, rv_ld(cg->code, RV_T2, RV_T0, 8));
+                emit_branch_far(cg, RVC_BGEU, RV_T1, RV_T2, cg->trap_r0001);
+                if (cg->failed) break;
+                TRY(cg, rv_ld(cg->code, RV_T0, RV_T0, 0));
+                TRY(cg, rv_ld(cg->code, RV_T0, RV_T0, 0));
+                TRY(cg, rv_slli(cg->code, RV_T1, RV_T1, 3u));
+                TRY(cg, rv_add(cg->code, RV_T0, RV_T0, RV_T1));
+                if (in->op == LIR_VIEW_INDEX_ADDR) {
+                    slot_store(cg, oslot + hslot, RV_T0);
+                } else if (in->op == LIR_VIEW_INDEX_GET) {
+                    TRY(cg, rv_ld(cg->code, RV_T0, RV_T0, 0));
+                    slot_store(cg, oslot + hslot, RV_T0);
+                } else {
+                    slot_load(cg, oslot + d - 1u, RV_T1);
+                    if (cg->failed) break;
+                    TRY(cg, rv_sd(cg->code, RV_T1, RV_T0, 0));
+                    slot_store(cg, oslot + hslot, RV_T1);
+                }
+                break;
+            }
+            case LIR_ENUM_NEW: {
+                uint32_t variant = in->a;
+                uint32_t payload = in->b;
+                int packing = lang_ir_enum_packing(mod, in->type);
+                if (packing == LANG_IR_ENUM_PACK_NICHE64) {
+                    int pv = lang_ir_enum_niche_payload(mod, in->type);
+                    if ((int)variant == pv && payload == 1u) {
+                        slot_load(cg, oslot + d - 1u, RV_T0);
+                    } else {
+                        TRY(cg, rv_li(cg->code, RV_T0, 0u));
+                    }
+                    if (cg->failed) break;
+                    slot_store(cg, oslot + d - (size_t)payload, RV_T0);
+                    break;
+                }
+                if (packing != LANG_IR_ENUM_PACK_NONE) {
+                    unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
+                    uint64_t base = tshift >= 64u
+                        ? 0u : ((uint64_t)variant << tshift);
+                    TRY(cg, rv_li(cg->code, RV_T0, base));
+                    for (uint32_t k = 0; k < payload; k++) {
+                        slot_load(cg, oslot + d - (size_t)payload + k, RV_T1);
+                        if (cg->failed) break;
+                        unsigned pw = lang_ir_enum_payload_width(
+                            mod, in->type, variant, k);
+                        if (pw == 0u) pw = 32u;
+                        emit_enum_mask_low(cg, RV_T1, pw);
+                        if (cg->failed) break;
+                        unsigned ps = lang_ir_enum_payload_shift(
+                            mod, in->type, variant, k);
+                        if (ps > 0u && ps < 64u) {
+                            TRY(cg, rv_slli(cg->code, RV_T1, RV_T1, ps));
+                        }
+                        TRY(cg, rv_or(cg->code, RV_T0, RV_T0, RV_T1));
+                    }
+                    if (cg->failed) break;
+                    slot_store(cg, oslot + d - (size_t)payload, RV_T0);
+                    break;
+                }
+                uint32_t total_p = enum_total_payloads(mod, in->type);
+                uint32_t prefix = enum_variant_prefix(mod, in->type, variant);
+                TRY(cg, rv_li(cg->code, RV_A0,
+                              8u * (uint64_t)(1u + total_p)));
+                emit_rt_alloc_call(cg);
+                if (cg->failed) break;
+                TRY(cg, rv_mv(cg->code, RV_T2, RV_A0));
+                TRY(cg, rv_li(cg->code, RV_T0, variant));
+                TRY(cg, rv_sd(cg->code, RV_T0, RV_T2, 0));
+                for (uint32_t k = 0; k < payload; k++) {
+                    slot_load(cg, oslot + d - (size_t)payload + k, RV_T0);
+                    if (cg->failed) break;
+                    emit_st_off(cg, RV_T0, RV_T2,
+                                (int64_t)(8u * (size_t)(1u + prefix + k)));
+                    if (cg->failed) break;
+                }
+                if (cg->failed) break;
+                slot_store(cg, oslot + d - (size_t)payload, RV_T2);
+                break;
+            }
+            case LIR_ENUM_TAG: {
+                int packing = lang_ir_enum_packing(mod, in->type);
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                if (packing == LANG_IR_ENUM_PACK_NICHE64) {
+                    emit_enum_niche_tag(cg, mod, in->type, RV_T0);
+                } else if (packing != LANG_IR_ENUM_PACK_NONE) {
+                    unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
+                    if (tshift >= 64u) {
+                        TRY(cg, rv_li(cg->code, RV_T0, 0u));
+                    } else if (tshift > 0u) {
+                        TRY(cg, rv_srli(cg->code, RV_T0, RV_T0, tshift));
+                    }
+                } else {
+                    TRY(cg, rv_ld(cg->code, RV_T0, RV_T0, 0));
+                    TRY(cg, rv_addiw(cg->code, RV_T0, RV_T0, 0));
+                }
+                if (cg->failed) break;
+                slot_store(cg, oslot + d - 1u, RV_T0);
+                break;
+            }
+            case LIR_ENUM_PAYLOAD: {
+                int packing = lang_ir_enum_packing(mod, in->type);
+                slot_load(cg, oslot + d - 1u, RV_T0);
+                if (cg->failed) break;
+                if (packing == LANG_IR_ENUM_PACK_NICHE64) {
+                    break;
+                }
+                if (packing != LANG_IR_ENUM_PACK_NONE) {
+                    unsigned ps = lang_ir_enum_payload_shift(
+                        mod, in->type, in->a, in->b);
+                    if (ps >= 64u) {
+                        TRY(cg, rv_li(cg->code, RV_T0, 0u));
+                    } else if (ps > 0u) {
+                        TRY(cg, rv_srli(cg->code, RV_T0, RV_T0, ps));
+                    }
+                    emit_enum_decode_payload(cg, mod, in->type, in->a,
+                                             in->b, RV_T0);
+                    if (cg->failed) break;
+                    slot_store(cg, oslot + d - 1u, RV_T0);
+                    break;
+                }
+                uint32_t prefix = enum_variant_prefix(mod, in->type, in->a);
+                emit_ld_off(cg, RV_T0, RV_T0,
+                            (int64_t)(8u * (size_t)(1u + prefix + in->b)));
+                if (cg->failed) break;
+                slot_store(cg, oslot + d - 1u, RV_T0);
+                break;
+            }
             case LIR_CAST: {
                 uint32_t src_type = an->top[i];
                 slot_load(cg, oslot + d - 1u, RV_T0);
@@ -2876,10 +4299,25 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi,
                 break;
             }
             case LIR_NEG: {
+                if (in->type == LIR_T_F64) {
+                    slot_load(cg, oslot + d - 1u, RV_T0);
+                    if (cg->failed) break;
+                    TRY(cg, rv_fmv_d_x(cg->code, 0u, RV_T0));
+                    TRY(cg, rv_fsgnjn_d(cg->code, 0u, 0u, 0u));
+                    TRY(cg, rv_fmv_x_d(cg->code, RV_T0, 0u));
+                    slot_store(cg, oslot + d - 1u, RV_T0);
+                    break;
+                }
                 IntTypes it = int_types(mod, in->type);
                 slot_load(cg, oslot + d - 1u, RV_T0);
                 if (cg->failed) break;
-                if (it.is_signed) {
+                if (cg->shared_runtime && it.is_signed) {
+                    TRY(cg, rv_mv(cg->code, RV_A0, RV_T0));
+                    TRY(cg, rv_jal_symbol(cg->code, RV_RA,
+                        it.is64 ? "lang_rt_neg_i64" : "lang_rt_neg_i32", 0));
+                    TRY(cg, rv_mv(cg->code, RV_T0, RV_A0));
+                    if (!it.is64) canon32(cg, in->type, RV_T0);
+                } else if (it.is_signed) {
                     uint64_t min_const = it.is64
                         ? UINT64_C(0x8000000000000000)
                         : UINT64_C(0xffffffff80000000);
@@ -2913,9 +4351,42 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi,
                 break;
             }
             case LIR_ADD:
+                if (in->type == LIR_T_STR) {
+                    slot_load(cg, oslot + d - 2u, RV_A0);
+                    slot_load(cg, oslot + d - 1u, RV_A1);
+                    if (cg->failed) break;
+                    TRY(cg, rv_jal_symbol(cg->code, RV_RA,
+                                          "__lang_rt_str_concat", 0));
+                    slot_store(cg, oslot + d - 2u, RV_A0);
+                    break;
+                }
+                if (in->type == LIR_T_F64) {
+                    emit_f64_binop(cg, LIR_ADD, oslot + d - 2u,
+                                   oslot + d - 1u);
+                    break;
+                }
+                slot_load(cg, oslot + d - 2u, RV_T0);
+                slot_load(cg, oslot + d - 1u, RV_T1);
+                if (cg->failed) break;
+                emit_int_binop(&g, in, RV_T0, RV_T1, RV_T0);
+                if (cg->failed) break;
+                slot_store(cg, oslot + d - 2u, RV_T0);
+                break;
             case LIR_SUB:
             case LIR_MUL:
             case LIR_DIV:
+                if (in->type == LIR_T_F64) {
+                    emit_f64_binop(cg, in->op, oslot + d - 2u,
+                                   oslot + d - 1u);
+                    break;
+                }
+                slot_load(cg, oslot + d - 2u, RV_T0);
+                slot_load(cg, oslot + d - 1u, RV_T1);
+                if (cg->failed) break;
+                emit_int_binop(&g, in, RV_T0, RV_T1, RV_T0);
+                if (cg->failed) break;
+                slot_store(cg, oslot + d - 2u, RV_T0);
+                break;
             case LIR_MOD:
             case LIR_BITAND:
             case LIR_BITOR:
@@ -2938,6 +4409,12 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi,
                 slot_load(cg, oslot + d - 2u, RV_T0);
                 slot_load(cg, oslot + d - 1u, RV_T1);
                 if (cg->failed) break;
+                if (in->type == LIR_T_F64) {
+                    emit_f64_compare(cg, in->op, oslot + d - 2u,
+                                     oslot + d - 1u);
+                    if (cg->failed) break;
+                    break;
+                }
                 if (in->type == LIR_T_STR) {
                     TRY(cg, rv_mv(cg->code, RV_A0, RV_T0));
                     TRY(cg, rv_mv(cg->code, RV_A1, RV_T1));
@@ -2994,51 +4471,114 @@ static void emit_function(Cg *cg, const LangIrModule *mod, size_t fi,
             case LIR_CALL: {
                 size_t argc = in->b;
                 size_t base = d - argc;
+                const LangIrFunction *callee = &mod->funcs[in->a];
+                size_t extra = argc > 8u ? (argc - 8u) * 8u : 0u;
+                if (extra % 16u != 0u) extra += 16u - (extra % 16u);
+                if (extra > 0u) {
+                    TRY(cg, rv_li(cg->code, RV_T0, (uint64_t)extra));
+                    TRY(cg, rv_sub(cg->code, RV_SP, RV_SP, RV_T0));
+                }
                 for (size_t k = 0; k < argc; k++) {
-                    slot_load(cg, oslot + base + k,
-                              (RvReg)(RV_A0 + (int)k));
+                    if (k < 8u) {
+                        slot_load(cg, oslot + base + k,
+                                  (RvReg)(RV_A0 + (int)k));
+                    } else {
+                        slot_load(cg, oslot + base + k, RV_T1);
+                        if (cg->failed) break;
+                        emit_st_off(cg, RV_T1, RV_SP,
+                                    (int64_t)(8u * (k - 8u)));
+                    }
                     if (cg->failed) break;
                 }
                 if (cg->failed) break;
                 char nm[160];
                 fn_symbol_name(mod, in->a, nm, sizeof(nm));
-                if (lang_ir_tail_call_eligible(mod, fn, i,
+                if (callee->is_extern) {
+                    if (extra > 0u) {
+                        /* undo generic arg setup; extern ABI marshals below */
+                        TRY(cg, rv_li(cg->code, RV_T0, (uint64_t)extra));
+                        TRY(cg, rv_add(cg->code, RV_SP, RV_SP, RV_T0));
+                    }
+                    size_t eextra = emit_extern_call_args(
+                        cg, mod, callee, oslot, base);
+                    if (cg->failed) break;
+                    TRY(cg, rv_jal_symbol(cg->code, RV_RA, nm, 0));
+                    if (callee->ret_type == LIR_T_STR) {
+                        TRY(cg, rv_addi(cg->code, RV_SP, RV_SP, -16));
+                        TRY(cg, rv_sd(cg->code, RV_A0, RV_SP, 0));
+                        TRY(cg, rv_sd(cg->code, RV_A1, RV_SP, 8));
+                        TRY(cg, rv_li(cg->code, RV_A0, 16u));
+                        emit_rt_alloc_call(cg);
+                        if (!cg->failed) {
+                            TRY(cg, rv_ld(cg->code, RV_T0, RV_SP, 0));
+                            TRY(cg, rv_ld(cg->code, RV_T1, RV_SP, 8));
+                            TRY(cg, rv_sd(cg->code, RV_T0, RV_A0, 0));
+                            TRY(cg, rv_sd(cg->code, RV_T1, RV_A0, 8));
+                            TRY(cg, rv_addi(cg->code, RV_SP, RV_SP, 16));
+                            slot_store(cg, oslot + base, RV_A0);
+                        }
+                    } else if (callee->ret_type == LIR_T_F64) {
+                        TRY(cg, rv_fmv_x_d(cg->code, RV_T0, 10u));
+                        slot_store(cg, oslot + base, RV_T0);
+                    } else if (callee->ret_type != LIR_T_VOID) {
+                        slot_store(cg, oslot + base, RV_A0);
+                    }
+                    if (eextra > 0u) {
+                        TRY(cg, rv_li(cg->code, RV_T0, (uint64_t)eextra));
+                        TRY(cg, rv_add(cg->code, RV_SP, RV_SP, RV_T0));
+                    }
+                } else if (argc <= 8u &&
+                    lang_ir_tail_call_eligible(mod, fn, i,
                                                LANG_IR_TAIL_RISCV64)) {
-                    /* Tail jump keeps the caller's ra intact; tear down our
-                     * frame without reloading ra, then jal x0 to the callee. */
                     TRY(cg, rv_mv(cg->code, RV_SP, RV_S0));
+                    TRY(cg, rv_ld(cg->code, RV_RA, RV_SP, 8));
                     TRY(cg, rv_ld(cg->code, RV_S0, RV_SP, 0));
                     TRY(cg, rv_addi(cg->code, RV_SP, RV_SP, 16));
                     TRY(cg, rv_jal_symbol(cg->code, RV_ZERO, nm, 0));
                     cg->tail_calls_native++;
                 } else {
                     TRY(cg, rv_jal_symbol(cg->code, RV_RA, nm, 0));
-                    if (mod->funcs[in->a].ret_type != LIR_T_VOID) {
+                    if (callee->ret_type != LIR_T_VOID) {
                         slot_store(cg, oslot + base, RV_A0);
+                    }
+                    if (extra > 0u) {
+                        TRY(cg, rv_li(cg->code, RV_T0, (uint64_t)extra));
+                        TRY(cg, rv_add(cg->code, RV_SP, RV_SP, RV_T0));
                     }
                 }
                 break;
             }
             case LIR_CALL_INDIRECT: {
                 size_t argc = in->b;
-                if (argc > 8u) {
-                    cg_failf(cg,
-                             "indirect calls with more than 8 arguments are "
-                             "not supported");
-                    break;
-                }
                 size_t base = d - argc - 1u;
-                slot_load(cg, oslot + base, RV_T0);
+                size_t extra = argc > 8u ? (argc - 8u) * 8u : 0u;
+                if (extra % 16u != 0u) extra += 16u - (extra % 16u);
+                slot_load(cg, oslot + base, RV_T5);
                 if (cg->failed) break;
+                if (extra > 0u) {
+                    TRY(cg, rv_li(cg->code, RV_T0, (uint64_t)extra));
+                    TRY(cg, rv_sub(cg->code, RV_SP, RV_SP, RV_T0));
+                }
                 for (size_t k = 0; k < argc; k++) {
-                    slot_load(cg, oslot + base + 1u + k,
-                              (RvReg)(RV_A0 + (int)k));
+                    if (k < 8u) {
+                        slot_load(cg, oslot + base + 1u + k,
+                                  (RvReg)(RV_A0 + (int)k));
+                    } else {
+                        slot_load(cg, oslot + base + 1u + k, RV_T1);
+                        if (cg->failed) break;
+                        emit_st_off(cg, RV_T1, RV_SP,
+                                    (int64_t)(8u * (k - 8u)));
+                    }
                     if (cg->failed) break;
                 }
                 if (cg->failed) break;
-                TRY(cg, rv_jalr(cg->code, RV_RA, RV_T0, 0));
+                TRY(cg, rv_jalr(cg->code, RV_RA, RV_T5, 0));
                 if (in->type != LIR_T_VOID) {
                     slot_store(cg, oslot + base, RV_A0);
+                }
+                if (extra > 0u) {
+                    TRY(cg, rv_li(cg->code, RV_T0, (uint64_t)extra));
+                    TRY(cg, rv_add(cg->code, RV_SP, RV_SP, RV_T0));
                 }
                 break;
             }
@@ -3126,8 +4666,169 @@ static void bind_label(Cg *cg, RvLabel l) {
     }
 }
 
+static void emit_rt_alloc(Cg *cg) {
+    int idx = helper_begin(cg, "__lang_rt_alloc");
+    if (idx < 0) return;
+    RvLabel have_size = cg_new_label(cg);
+    RvLabel have_cur = cg_new_label(cg);
+    RvLabel enough = cg_new_label(cg);
+    RvLabel slow = cg_new_label(cg);
+    RvLabel slow_len = cg_new_label(cg);
+    if (cg->failed) return;
+    TRY(cg, rv_addi(cg->code, RV_T0, RV_A0, 15));
+    TRY(cg, rv_andi(cg->code, RV_T0, RV_T0, -16));
+    TRY(cg, rv_bne(cg->code, RV_T0, RV_ZERO, have_size));
+    TRY(cg, rv_li(cg->code, RV_T0, 16u));
+    bind_label(cg, have_size);
+    materialize_symbol(cg, RV_T1, "lang_heap_cur");
+    if (cg->failed) return;
+    TRY(cg, rv_ld(cg->code, RV_T2, RV_T1, 0));
+    TRY(cg, rv_bne(cg->code, RV_T2, RV_ZERO, have_cur));
+    emit_jump_far(cg, slow);
+    if (cg->failed) return;
+    bind_label(cg, have_cur);
+    TRY(cg, rv_add(cg->code, RV_T3, RV_T2, RV_T0));
+    materialize_symbol(cg, RV_T4, "lang_heap_end");
+    if (cg->failed) return;
+    TRY(cg, rv_ld(cg->code, RV_T5, RV_T4, 0));
+    emit_branch_far(cg, RVC_BGEU, RV_T5, RV_T3, enough);
+    if (cg->failed) return;
+    emit_jump_far(cg, slow);
+    if (cg->failed) return;
+    bind_label(cg, enough);
+    TRY(cg, rv_sd(cg->code, RV_T3, RV_T1, 0));
+    TRY(cg, rv_mv(cg->code, RV_A0, RV_T2));
+    TRY(cg, rv_ret(cg->code));
+    bind_label(cg, slow);
+    /* T0 = required bytes; choose len = max(required, 1 MiB) */
+    TRY(cg, rv_mv(cg->code, RV_T5, RV_T0));
+    TRY(cg, rv_li(cg->code, RV_T6, 0x100000u));
+    emit_branch_far(cg, RVC_BLTU, RV_T5, RV_T6, slow_len);
+    if (cg->failed) return;
+    TRY(cg, rv_mv(cg->code, RV_T6, RV_T5));
+    bind_label(cg, slow_len);
+    /* a0=0 addr, a1=len, a2=3 prot RW, a3=0x22 MAP_PRIVATE|ANON,
+     * a4=-1 fd, a5=0 offset, a7=222 mmap */
+    TRY(cg, rv_mv(cg->code, RV_A1, RV_T6));
+    TRY(cg, rv_mv(cg->code, RV_A0, RV_ZERO));
+    TRY(cg, rv_li(cg->code, RV_A2, 3u));
+    TRY(cg, rv_li(cg->code, RV_A3, 0x22u));
+    TRY(cg, rv_li(cg->code, RV_A4, (uint64_t)-1));
+    TRY(cg, rv_li(cg->code, RV_A5, 0u));
+    TRY(cg, rv_li(cg->code, RV_A7, 222u));
+    TRY(cg, rv_ecall(cg->code));
+    /* mmap returns negative errno on failure */
+    RvLabel fail = cg_new_label(cg);
+    RvLabel done = cg_new_label(cg);
+    if (cg->failed) return;
+    emit_branch_far(cg, RVC_BLT, RV_A0, RV_ZERO, fail);
+    if (cg->failed) return;
+    TRY(cg, rv_mv(cg->code, RV_T2, RV_A0));
+    TRY(cg, rv_add(cg->code, RV_T3, RV_T2, RV_T5)); /* new cur */
+    TRY(cg, rv_add(cg->code, RV_T4, RV_T2, RV_T6)); /* new end */
+    materialize_symbol(cg, RV_T1, "lang_heap_cur");
+    if (cg->failed) return;
+    TRY(cg, rv_sd(cg->code, RV_T3, RV_T1, 0));
+    materialize_symbol(cg, RV_T1, "lang_heap_end");
+    if (cg->failed) return;
+    TRY(cg, rv_sd(cg->code, RV_T4, RV_T1, 0));
+    TRY(cg, rv_mv(cg->code, RV_A0, RV_T2));
+    emit_jump_far(cg, done);
+    if (cg->failed) return;
+    bind_label(cg, fail);
+    TRY(cg, rv_mv(cg->code, RV_A0, RV_ZERO));
+    bind_label(cg, done);
+    TRY(cg, rv_ret(cg->code));
+    helper_end(cg, idx);
+}
+
+static void emit_rt_str_concat(Cg *cg) {
+    int idx = helper_begin(cg, "__lang_rt_str_concat");
+    if (idx < 0) return;
+    /* a0=left desc, a1=right desc -> a0=new desc. */
+    RvLabel copy_a = cg_new_label(cg);
+    RvLabel right_start = cg_new_label(cg);
+    RvLabel copy_done = cg_new_label(cg);
+    RvLabel byte_loop = cg_new_label(cg);
+    RvLabel oom = cg_new_label(cg);
+    if (cg->failed) return;
+    TRY(cg, rv_addi(cg->code, RV_SP, RV_SP, -64));
+    TRY(cg, rv_sd(cg->code, RV_RA, RV_SP, 56));
+    TRY(cg, rv_sd(cg->code, RV_A0, RV_SP, 0));
+    TRY(cg, rv_sd(cg->code, RV_A1, RV_SP, 8));
+    TRY(cg, rv_ld(cg->code, RV_T0, RV_A0, 8));   /* alen */
+    TRY(cg, rv_ld(cg->code, RV_T1, RV_A1, 8));   /* blen */
+    TRY(cg, rv_add(cg->code, RV_T2, RV_T0, RV_T1)); /* total */
+    TRY(cg, rv_sd(cg->code, RV_T2, RV_SP, 16));  /* total */
+    TRY(cg, rv_mv(cg->code, RV_A0, RV_T2));
+    emit_rt_alloc_call(cg);
+    if (cg->failed) return;
+    TRY(cg, rv_sd(cg->code, RV_A0, RV_SP, 24)); /* data */
+    TRY(cg, rv_ld(cg->code, RV_T0, RV_SP, 16));
+    TRY(cg, rv_addi(cg->code, RV_T0, RV_T0, 1)); /* total+1? just bytes */
+    TRY(cg, rv_mv(cg->code, RV_A0, RV_T0));
+    /* allocate descriptor 16 bytes using __lang_rt_alloc again */
+    TRY(cg, rv_li(cg->code, RV_A0, 16u));
+    emit_rt_alloc_call(cg);
+    if (cg->failed) return;
+    TRY(cg, rv_sd(cg->code, RV_A0, RV_SP, 32)); /* desc */
+    TRY(cg, rv_ld(cg->code, RV_T0, RV_SP, 24)); /* data */
+    TRY(cg, rv_sd(cg->code, RV_T0, RV_A0, 0));
+    TRY(cg, rv_ld(cg->code, RV_T1, RV_SP, 16)); /* total */
+    TRY(cg, rv_sd(cg->code, RV_T1, RV_A0, 8));
+    /* copy left */
+    TRY(cg, rv_ld(cg->code, RV_T0, RV_SP, 0)); /* left desc */
+    TRY(cg, rv_ld(cg->code, RV_T1, RV_T0, 0)); /* left data */
+    TRY(cg, rv_ld(cg->code, RV_T2, RV_T0, 8)); /* left len */
+    TRY(cg, rv_ld(cg->code, RV_T3, RV_SP, 24)); /* dest */
+    TRY(cg, rv_li(cg->code, RV_T4, 0u)); /* i */
+    bind_label(cg, copy_a);
+    TRY(cg, rv_bgeu(cg->code, RV_T4, RV_T2, right_start));
+    TRY(cg, rv_add(cg->code, RV_T5, RV_T1, RV_T4));
+    TRY(cg, rv_lbu(cg->code, RV_T5, RV_T5, 0));
+    TRY(cg, rv_add(cg->code, RV_T6, RV_T3, RV_T4));
+    TRY(cg, rv_sb(cg->code, RV_T5, RV_T6, 0));
+    TRY(cg, rv_addi(cg->code, RV_T4, RV_T4, 1));
+    emit_jump_far(cg, copy_a);
+    if (cg->failed) return;
+    bind_label(cg, right_start);
+    RvLabel rb_loop = cg_new_label(cg);
+    if (cg->failed) return;
+    TRY(cg, rv_ld(cg->code, RV_T0, RV_SP, 8)); /* right desc */
+    TRY(cg, rv_ld(cg->code, RV_T1, RV_T0, 0)); /* right data */
+    TRY(cg, rv_ld(cg->code, RV_T2, RV_T0, 8)); /* right len */
+    TRY(cg, rv_ld(cg->code, RV_T3, RV_SP, 24)); /* dest */
+    TRY(cg, rv_ld(cg->code, RV_A0, RV_SP, 0));
+    TRY(cg, rv_ld(cg->code, RV_A0, RV_A0, 8)); /* left len */
+    TRY(cg, rv_add(cg->code, RV_T3, RV_T3, RV_A0)); /* dest + alen */
+    TRY(cg, rv_li(cg->code, RV_T4, 0u)); /* i */
+    bind_label(cg, rb_loop);
+    TRY(cg, rv_bgeu(cg->code, RV_T4, RV_T2, copy_done));
+    TRY(cg, rv_add(cg->code, RV_T5, RV_T1, RV_T4));
+    TRY(cg, rv_lbu(cg->code, RV_T5, RV_T5, 0));
+    TRY(cg, rv_add(cg->code, RV_T6, RV_T3, RV_T4));
+    TRY(cg, rv_sb(cg->code, RV_T5, RV_T6, 0));
+    TRY(cg, rv_addi(cg->code, RV_T4, RV_T4, 1));
+    emit_jump_far(cg, rb_loop);
+    if (cg->failed) return;
+    bind_label(cg, copy_done);
+    TRY(cg, rv_ld(cg->code, RV_A0, RV_SP, 32)); /* desc */
+    TRY(cg, rv_ld(cg->code, RV_RA, RV_SP, 56));
+    TRY(cg, rv_addi(cg->code, RV_SP, RV_SP, 64));
+    TRY(cg, rv_ret(cg->code));
+    bind_label(cg, oom);
+    TRY(cg, rv_addi(cg->code, RV_SP, RV_SP, 64));
+    TRY(cg, rv_li(cg->code, RV_A0, 1u));
+    TRY(cg, rv_li(cg->code, RV_A7, 94u));
+    TRY(cg, rv_ecall(cg->code));
+    TRY(cg, rv_ebreak(cg->code));
+    helper_end(cg, idx);
+    (void)byte_loop;
+    (void)oom;
+}
+
 static void emit_rt_write(Cg *cg) {
-    int idx = helper_begin(cg, "__lang_rt_write");
+    int idx = helper_begin(cg, rt_sym(cg, "__lang_rt_write", "lang_rv_write"));
     if (idx < 0) return;
     /* a0=fd, a1=buf, a2=len; returns a0=syscall result. */
     TRY(cg, rv_li(cg->code, RV_A7, 64u));
@@ -3137,7 +4838,7 @@ static void emit_rt_write(Cg *cg) {
 }
 
 static void emit_rt_mul128(Cg *cg) {
-    int idx = helper_begin(cg, "__lang_rt_mul128");
+    int idx = helper_begin(cg, rt_sym(cg, "__lang_rt_mul128", "lang_rv_mul128"));
     if (idx < 0) return;
     /* a0 * a1 -> a0=low64, a1=high64 (unsigned 128-bit product). */
     RvLabel loop = cg_new_label(cg);
@@ -3172,7 +4873,7 @@ static void emit_rt_mul128(Cg *cg) {
 }
 
 static void emit_rt_udivmod(Cg *cg) {
-    int idx = helper_begin(cg, "__lang_rt_udivmod");
+    int idx = helper_begin(cg, rt_sym(cg, "__lang_rt_udivmod", "lang_rv_udivmod"));
     if (idx < 0) return;
     /* a0=dividend, a1=nonzero divisor -> a0=quotient, a1=remainder. */
     RvLabel loop = cg_new_label(cg);
@@ -3206,7 +4907,7 @@ static void emit_rt_udivmod(Cg *cg) {
 }
 
 static void emit_rt_sdivmod(Cg *cg) {
-    int idx = helper_begin(cg, "__lang_rt_sdivmod");
+    int idx = helper_begin(cg, rt_sym(cg, "__lang_rt_sdivmod", "lang_rv_sdivmod"));
     if (idx < 0) return;
     /* a0=dividend, a1=nonzero divisor (overflow already checked). */
     RvLabel qpos = cg_new_label(cg);
@@ -3227,7 +4928,7 @@ static void emit_rt_sdivmod(Cg *cg) {
     TRY(cg, rv_xor(cg->code, RV_T2, RV_A1, RV_T1));
     TRY(cg, rv_sub(cg->code, RV_T2, RV_T2, RV_T1));
     TRY(cg, rv_mv(cg->code, RV_A1, RV_T2));
-    TRY(cg, rv_jal_symbol(cg->code, RV_RA, "__lang_rt_udivmod", 0));
+    TRY(cg, rv_jal_symbol(cg->code, RV_RA, rt_sym(cg, "__lang_rt_udivmod", "lang_rv_udivmod"), 0));
     TRY(cg, rv_ld(cg->code, RV_T0, RV_SP, 16));
     TRY(cg, rv_beq(cg->code, RV_T0, RV_ZERO, qpos));
     TRY(cg, rv_sub(cg->code, RV_A0, RV_ZERO, RV_A0));
@@ -3243,7 +4944,7 @@ static void emit_rt_sdivmod(Cg *cg) {
 }
 
 static void emit_rt_mul_i64_checked(Cg *cg) {
-    int idx = helper_begin(cg, "__lang_rt_mul_i64_checked");
+    int idx = helper_begin(cg, rt_sym(cg, "__lang_rt_mul_i64_checked", "lang_rv_mul_i64_checked"));
     if (idx < 0) return;
     /* a0 * a1 (signed 64) -> a0=product, a1=overflow flag (0/1). */
     RvLabel hi_ok = cg_new_label(cg);
@@ -3266,7 +4967,7 @@ static void emit_rt_mul_i64_checked(Cg *cg) {
     TRY(cg, rv_xor(cg->code, RV_T2, RV_A1, RV_T1));
     TRY(cg, rv_sub(cg->code, RV_T2, RV_T2, RV_T1));
     TRY(cg, rv_mv(cg->code, RV_A1, RV_T2));
-    TRY(cg, rv_jal_symbol(cg->code, RV_RA, "__lang_rt_mul128", 0));
+    TRY(cg, rv_jal_symbol(cg->code, RV_RA, rt_sym(cg, "__lang_rt_mul128", "lang_rv_mul128"), 0));
     TRY(cg, rv_mv(cg->code, RV_T3, RV_A0)); /* low */
     TRY(cg, rv_mv(cg->code, RV_T4, RV_A1)); /* high */
     TRY(cg, rv_ld(cg->code, RV_T5, RV_SP, 32)); /* sign */
@@ -3322,7 +5023,7 @@ static void emit_rt_print_u64(Cg *cg) {
     bind_label(cg, loop);
     TRY(cg, rv_ld(cg->code, RV_A0, RV_SP, 40 + 8)); /* 48(sp) value */
     TRY(cg, rv_li(cg->code, RV_A1, 10u));
-    TRY(cg, rv_jal_symbol(cg->code, RV_RA, "__lang_rt_udivmod", 0));
+    TRY(cg, rv_jal_symbol(cg->code, RV_RA, rt_sym(cg, "__lang_rt_udivmod", "lang_rv_udivmod"), 0));
     TRY(cg, rv_sd(cg->code, RV_A0, RV_SP, 48));
     TRY(cg, rv_addi(cg->code, RV_T2, RV_A1, 48));
     TRY(cg, rv_ld(cg->code, RV_T0, RV_SP, 40));
@@ -3335,7 +5036,7 @@ static void emit_rt_print_u64(Cg *cg) {
     TRY(cg, rv_ld(cg->code, RV_A1, RV_SP, 40));
     TRY(cg, rv_addi(cg->code, RV_T2, RV_SP, 32));
     TRY(cg, rv_sub(cg->code, RV_A2, RV_T2, RV_A1));
-    TRY(cg, rv_jal_symbol(cg->code, RV_RA, "__lang_rt_write", 0));
+    TRY(cg, rv_jal_symbol(cg->code, RV_RA, rt_sym(cg, "__lang_rt_write", "lang_rv_write"), 0));
     TRY(cg, rv_ld(cg->code, RV_RA, RV_SP, 56));
     TRY(cg, rv_addi(cg->code, RV_SP, RV_SP, 64));
     TRY(cg, rv_ret(cg->code));
@@ -3355,7 +5056,7 @@ static void emit_rt_print_i64(Cg *cg) {
     materialize_symbol(cg, RV_A1, "lang_lit_minus");
     if (cg->failed) return;
     TRY(cg, rv_li(cg->code, RV_A2, 1u));
-    TRY(cg, rv_jal_symbol(cg->code, RV_RA, "__lang_rt_write", 0));
+    TRY(cg, rv_jal_symbol(cg->code, RV_RA, rt_sym(cg, "__lang_rt_write", "lang_rv_write"), 0));
     TRY(cg, rv_ld(cg->code, RV_T0, RV_SP, 16));
     TRY(cg, rv_sub(cg->code, RV_T0, RV_ZERO, RV_T0));
     TRY(cg, rv_sd(cg->code, RV_T0, RV_SP, 16));
@@ -3392,13 +5093,13 @@ static void emit_rt_print_bool(Cg *cg) {
     if (cg->failed) return;
     TRY(cg, rv_li(cg->code, RV_A0, 1u));
     TRY(cg, rv_li(cg->code, RV_A2, 4u));
-    TRY(cg, rv_jal_symbol(cg->code, RV_ZERO, "__lang_rt_write", 0));
+    TRY(cg, rv_jal_symbol(cg->code, RV_ZERO, rt_sym(cg, "__lang_rt_write", "lang_rv_write"), 0));
     bind_label(cg, false_label);
     materialize_symbol(cg, RV_A1, "lang_lit_false");
     if (cg->failed) return;
     TRY(cg, rv_li(cg->code, RV_A0, 1u));
     TRY(cg, rv_li(cg->code, RV_A2, 5u));
-    TRY(cg, rv_jal_symbol(cg->code, RV_ZERO, "__lang_rt_write", 0));
+    TRY(cg, rv_jal_symbol(cg->code, RV_ZERO, rt_sym(cg, "__lang_rt_write", "lang_rv_write"), 0));
     helper_end(cg, idx);
 }
 
@@ -3503,16 +5204,20 @@ static void emit_rt_init(Cg *cg, const LangIrModule *mod) {
 }
 
 static void emit_runtime_helpers(Cg *cg, const LangIrModule *mod) {
-    emit_rt_write(cg);
     emit_rt_mul128(cg);
     emit_rt_udivmod(cg);
     emit_rt_sdivmod(cg);
     emit_rt_mul_i64_checked(cg);
-    emit_rt_print_u64(cg);
-    emit_rt_print_i64(cg);
-    emit_rt_print_u32(cg);
-    emit_rt_print_i32(cg);
-    emit_rt_print_bool(cg);
+    if (!cg->shared_runtime) {
+        emit_rt_write(cg);
+        emit_rt_alloc(cg);
+        emit_rt_print_u64(cg);
+        emit_rt_print_i64(cg);
+        emit_rt_print_u32(cg);
+        emit_rt_print_i32(cg);
+        emit_rt_print_bool(cg);
+        emit_rt_str_concat(cg);
+    }
     emit_rt_str_eq(cg);
     emit_rt_str_cmp(cg);
     emit_rt_init(cg, mod);
@@ -3538,9 +5243,54 @@ static void emit_trap_block(Cg *cg, RvLabel label, const char *msg_sym,
     TRY(cg, rv_ebreak(cg->code));
 }
 
+static void emit_shared_fatal_block(Cg *cg, RvLabel label,
+                                    const char *msg_sym) {
+    if (cg->failed) return;
+    bind_label(cg, label);
+    materialize_symbol(cg, RV_A0, msg_sym);
+    if (cg->failed) return;
+    TRY(cg, rv_jal_symbol(cg->code, RV_ZERO, "lang_rt_fatal", 0));
+}
+
+static void emit_shared_trap_block(Cg *cg, RvLabel label,
+                                   const char *code_sym,
+                                   const char *msg_sym) {
+    if (cg->failed) return;
+    bind_label(cg, label);
+    materialize_symbol(cg, RV_A0, code_sym);
+    if (cg->failed) return;
+    materialize_symbol(cg, RV_A1, msg_sym);
+    if (cg->failed) return;
+    TRY(cg, rv_jal_symbol(cg->code, RV_ZERO, "lang_rt_trap", 0));
+}
+
 static void emit_traps(Cg *cg) {
     cg->cur_fn = "__lang_traps";
     cg->cur_pos = SIZE_MAX;
+    if (cg->shared_runtime) {
+        bind_label(cg, cg->trap_r0001);
+        TRY(cg, rv_jal_symbol(cg->code, RV_ZERO,
+                              "lang_rt_trap_bounds", 0));
+        bind_label(cg, cg->trap_r0002);
+        TRY(cg, rv_jal_symbol(cg->code, RV_ZERO,
+                              "lang_rt_trap_overflow", 0));
+        bind_label(cg, cg->trap_r0003);
+        TRY(cg, rv_jal_symbol(cg->code, RV_ZERO,
+                              "lang_rt_trap_divzero", 0));
+        emit_shared_fatal_block(cg, cg->trap_assert, "lang_msg_assert");
+        emit_shared_fatal_block(cg, cg->trap_oom, "lang_msg_oom");
+        emit_shared_trap_block(cg, cg->trap_cast, "lang_code_R0002",
+                               "lang_msg_cast_range");
+        emit_shared_trap_block(cg, cg->trap_contract, "lang_code_R0004",
+                               "lang_msg_R0004");
+        emit_shared_trap_block(cg, cg->trap_null, "lang_code_R0005",
+                               "lang_msg_R0005");
+        emit_shared_trap_block(cg, cg->trap_dangling_view, "lang_code_R0007",
+                               "lang_msg_R0007");
+        emit_shared_trap_block(cg, cg->trap_readonly_view, "lang_code_R0008",
+                               "lang_msg_R0008");
+        return;
+    }
     emit_trap_block(cg, cg->trap_r0001, "lang_msg_R0001",
                     sizeof(k_msg_r0001) - 1u, 101u);
     emit_trap_block(cg, cg->trap_r0002, "lang_msg_R0002",
@@ -3553,6 +5303,14 @@ static void emit_traps(Cg *cg) {
                     sizeof(k_msg_contract) - 1u, 101u);
     emit_trap_block(cg, cg->trap_assert, "lang_msg_assert",
                     sizeof(k_msg_assert) - 1u, 1u);
+    emit_trap_block(cg, cg->trap_oom, "lang_msg_oom",
+                    sizeof(k_msg_oom) - 1u, 1u);
+    emit_trap_block(cg, cg->trap_null, "lang_msg_R0005",
+                    sizeof(k_msg_null) - 1u, 101u);
+    emit_trap_block(cg, cg->trap_dangling_view, "lang_msg_R0007",
+                    sizeof(k_msg_dangling_view) - 1u, 101u);
+    emit_trap_block(cg, cg->trap_readonly_view, "lang_msg_R0008",
+                    sizeof(k_msg_readonly_view) - 1u, 101u);
 }
 
 static void emit_start(Cg *cg, const LangIrModule *mod, size_t main_idx) {
@@ -3614,10 +5372,11 @@ static void cg_free(Cg *cg) {
 }
 
 static int cg_build(const LangIrModule *mod, LangIrIssueList *issues, Cg *cg,
-                    int include_startup, int need_main) {
+                    int include_startup, int need_main, int shared_runtime) {
     memset(cg, 0, sizeof(*cg));
     cg->mod = mod;
     cg->issues = issues;
+    cg->shared_runtime = shared_runtime;
     cg->source_path = mod != NULL ? mod->source_path : NULL;
     cg->code = rv_code_new();
     if (cg->code == NULL) {
@@ -3630,6 +5389,10 @@ static int cg_build(const LangIrModule *mod, LangIrIssueList *issues, Cg *cg,
     cg->trap_r0003 = cg_new_label(cg);
     cg->trap_contract = cg_new_label(cg);
     cg->trap_assert = cg_new_label(cg);
+    cg->trap_oom = cg_new_label(cg);
+    cg->trap_null = cg_new_label(cg);
+    cg->trap_dangling_view = cg_new_label(cg);
+    cg->trap_readonly_view = cg_new_label(cg);
     cg_init_data(cg, mod);
     cg_init_type_pool(cg, mod);
     if (cg->failed) goto fail;
@@ -3778,6 +5541,8 @@ static int emit_object_elf(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     size_t text_len = 0;
     RvReloc *relocs = NULL;
     size_t nrel = 0;
+    char **extra = NULL;
+    size_t nextra = 0;
     uint8_t *debug_data = NULL;
     size_t debug_len = 0;
     DwarfSections dw;
@@ -3828,7 +5593,25 @@ static int emit_object_elf(Cg *cg, uint8_t **out_buf, size_t *out_len) {
     if (nsec > 20u) goto fail;
     size_t first_dsym = 1u + 4u + 5u;
     size_t first_fsym = first_dsym + cg->n_dsyms;
-    size_t nsyms = first_fsym + cg->n_fsyms;
+    if (nrel > 0u) {
+        extra = (char **)calloc(nrel, sizeof(char *));
+        if (extra == NULL) goto oom;
+        for (size_t i = 0; i < nrel; i++) {
+            const char *nm = relocs[i].symbol;
+            int found = 0;
+            for (size_t d = 0; d < cg->n_dsyms && !found; d++) {
+                if (strcmp(cg->dsyms[d].name, nm) == 0) found = 1;
+            }
+            for (size_t f = 0; f < cg->n_fsyms && !found; f++) {
+                if (strcmp(cg->fsyms[f].name, nm) == 0) found = 1;
+            }
+            for (size_t e = 0; e < nextra && !found; e++) {
+                if (strcmp(extra[e], nm) == 0) found = 1;
+            }
+            if (!found) extra[nextra++] = relocs[i].symbol;
+        }
+    }
+    size_t nsyms = first_fsym + cg->n_fsyms + nextra;
     name_off = (uint32_t *)calloc(nsyms, sizeof(uint32_t));
     if (name_off == NULL || buf_u8(&strtab, 0) != 0) goto oom;
     for (size_t i = 0; i < cg->n_dsyms; i++) {
@@ -3843,6 +5626,12 @@ static int emit_object_elf(Cg *cg, uint8_t **out_buf, size_t *out_len) {
         name_off[idx] = (uint32_t)strtab.len;
         if (buf_str(&strtab, cg->fsyms[i].name) != 0 ||
             buf_u8(&strtab, 0) != 0)
+            goto oom;
+    }
+    for (size_t i = 0; i < nextra; i++) {
+        size_t idx = first_fsym + cg->n_fsyms + i;
+        name_off[idx] = (uint32_t)strtab.len;
+        if (buf_str(&strtab, extra[i]) != 0 || buf_u8(&strtab, 0) != 0)
             goto oom;
     }
     for (unsigned i = 0; i < 24u; i++) {
@@ -3890,6 +5679,14 @@ static int emit_object_elf(Cg *cg, uint8_t **out_buf, size_t *out_len) {
             buf_u64(&symtab, (uint64_t)f->size) != 0)
             goto oom;
     }
+    for (size_t i = 0; i < nextra; i++) {
+        size_t idx = first_fsym + cg->n_fsyms + i;
+        if (buf_u32(&symtab, name_off[idx]) != 0 ||
+            buf_u8(&symtab, 0x10u) != 0 || /* STB_GLOBAL | STT_NOTYPE */
+            buf_u8(&symtab, 0u) != 0 || buf_u16(&symtab, 0u) != 0 ||
+            buf_u64(&symtab, 0u) != 0 || buf_u64(&symtab, 0u) != 0)
+            goto oom;
+    }
     for (size_t i = 0; i < nrel; i++) {
         int symidx = -1;
         for (size_t d = 0; d < cg->n_dsyms; d++) {
@@ -3902,6 +5699,14 @@ static int emit_object_elf(Cg *cg, uint8_t **out_buf, size_t *out_len) {
             for (size_t f = 0; f < cg->n_fsyms; f++) {
                 if (strcmp(cg->fsyms[f].name, relocs[i].symbol) == 0) {
                     symidx = (int)(first_fsym + f);
+                    break;
+                }
+            }
+        }
+        if (symidx < 0) {
+            for (size_t e = 0; e < nextra; e++) {
+                if (strcmp(extra[e], relocs[i].symbol) == 0) {
+                    symidx = (int)(first_fsym + cg->n_fsyms + e);
                     break;
                 }
             }
@@ -4110,6 +5915,7 @@ static int emit_object_elf(Cg *cg, uint8_t **out_buf, size_t *out_len) {
         put_u64(q + 48, sh[i].align);
         put_u64(q + 56, sh[i].entsize);
     }
+    free(extra);
     free(name_off);
     buf_free(&strtab);
     buf_free(&symtab);
@@ -4132,6 +5938,7 @@ oom:
     rv_issue(cg->issues, cg->cur_fn, cg->cur_pos,
              "out of memory writing RISC-V object");
 fail:
+    free(extra);
     free(name_off);
     buf_free(&strtab);
     buf_free(&symtab);
@@ -4502,7 +6309,7 @@ int direct_riscv64_emit_asm(const LangIrModule *mod, FILE *out,
                             LangIrIssueList *issues) {
     if (mod == NULL || out == NULL) return 1;
     Cg cg;
-    if (cg_build(mod, issues, &cg, 1, 1) != 0) return 1;
+    if (cg_build(mod, issues, &cg, 1, 1, 0) != 0) return 1;
     int rc = 0;
     if (fputs(rv_code_asm(cg.code), out) == EOF || write_asm_data(&cg, out) != 0 ||
         fflush(out) != 0 || ferror(out)) {
@@ -4514,16 +6321,27 @@ int direct_riscv64_emit_asm(const LangIrModule *mod, FILE *out,
     return rc;
 }
 
-int direct_riscv64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
-                               size_t *out_len, LangIrIssueList *issues) {
+int direct_riscv64_emit_object_runtime(const LangIrModule *mod,
+                                       int include_startup,
+                                       int shared_runtime,
+                                       uint8_t **out_buf, size_t *out_len,
+                                       LangIrIssueList *issues) {
     if (mod == NULL || out_buf == NULL || out_len == NULL) return 1;
     *out_buf = NULL;
     *out_len = 0;
     Cg cg;
-    if (cg_build(mod, issues, &cg, 0, 0) != 0) return 1;
+    if (cg_build(mod, issues, &cg, include_startup ? 1 : 0,
+                 include_startup ? 1 : 0, shared_runtime ? 1 : 0) != 0)
+        return 1;
     int rc = emit_object_elf(&cg, out_buf, out_len);
     cg_free(&cg);
     return rc;
+}
+
+int direct_riscv64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
+                               size_t *out_len, LangIrIssueList *issues) {
+    return direct_riscv64_emit_object_runtime(mod, 0, 0, out_buf, out_len,
+                                              issues);
 }
 
 int direct_riscv64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
@@ -4532,7 +6350,7 @@ int direct_riscv64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
     *out_buf = NULL;
     *out_len = 0;
     Cg cg;
-    if (cg_build(mod, issues, &cg, 1, 1) != 0) return 1;
+    if (cg_build(mod, issues, &cg, 1, 1, 0) != 0) return 1;
     int rc = emit_executable_elf(&cg, out_buf, out_len);
     cg_free(&cg);
     return rc;

@@ -377,4 +377,54 @@ theorem cleanup_steps_bound (kind : ExitKind) (localsRev : List BindState)
       .done kind (trace ++ cleanupEvents kind localsRev defers) :=
   cleanup_phase_trace kind localsRev defers trace
 
+
+/-! ## Accepted cleanup-plan soundness -/
+
+theorem checkCleanupPlan_done {locals defers stmts}
+    (h : checkCleanupPlan locals defers stmts = true) :
+    ∃ kind trace,
+      runCleanupPlan locals defers stmts = .done kind trace := by
+  unfold checkCleanupPlan at h
+  cases hr : runCleanupPlan locals defers stmts with
+  | running _ _ _ _ => simp [hr] at h
+  | cleaning _ _ _ _ => simp [hr] at h
+  | done kind trace => exact ⟨kind, trace, rfl⟩
+  | trapped _ _ => simp [hr] at h
+
+theorem accepted_cleanup_not_trapped {locals defers stmts}
+    (h : checkCleanupPlan locals defers stmts = true) :
+    (runCleanupPlan locals defers stmts).casesOn
+      (fun _ _ _ _ => False) (fun _ _ _ _ => False)
+      (fun _ _ => True) (fun _ _ => False) = True := by
+  obtain ⟨kind, trace, hrun⟩ := checkCleanupPlan_done h
+  simp [hrun]
+
+/-- A plan that ends in an explicit normal exit reaches `.done` with the
+canonical cleanup event trace for its initial locals and defers. -/
+theorem normal_exit_plan_trace (locals : List BindState) (defers : List Entry)
+    (rest : List Stmt) :
+    runSteps (1 + (defers.length + (locals.length + 1)))
+        (.running (.exit .normal :: rest) locals defers []) =
+      .done .normal (cleanupEvents .normal locals.reverse defers) := by
+  have hstep : step (.running (.exit .normal :: rest) locals defers []) =
+      some (.cleaning .normal locals.reverse defers []) := by
+    simp [step, runStmt]
+  rw [show 1 + (defers.length + (locals.length + 1)) =
+      (defers.length + (locals.length + 1)) + 1 by omega]
+  rw [runSteps_succ_eq hstep]
+  have hlen : locals.length = (List.reverse locals).length := by simp
+  rw [hlen]
+  rw [cleanup_phase_trace]
+  simp
+
+theorem repeatStatements_succ (n : Nat) (body : List Stmt) :
+    repeatStatements (n + 1) body = body ++ repeatStatements n body := rfl
+
+theorem repeatStatements_length (n : Nat) (body : List Stmt) :
+    (repeatStatements n body).length = n * body.length := by
+  induction n with
+  | zero => simp [repeatStatements]
+  | succ n ih =>
+      simp [repeatStatements, ih, Nat.succ_mul, Nat.add_comm]
+
 end Lore.Cleanup

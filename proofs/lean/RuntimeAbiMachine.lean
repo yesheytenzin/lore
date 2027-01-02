@@ -86,6 +86,11 @@ inductive X64Instr where
   | movRR32 (dst src : Nat)
   | movImm32 (dst imm : Nat)
   | addRR32 (dst src : Nat)
+  | subRR32 (dst src : Nat)
+  | neg32 (dst : Nat)
+  | addRR64 (dst src : Nat)
+  | subRR64 (dst src : Nat)
+  | xorRR32 (dst src : Nat)
   | cmpRR64 (dst src : Nat)
   | test8 (dst src : Nat)
   | movsxd64 (dst src : Nat)
@@ -157,6 +162,20 @@ def decodeX64 (bs : Bytes) : Option (X64Instr × Nat) :=
         | some (regLo, rmLo) => some (.addRR32 rmLo regLo, 2)
         | none => none
       | _ => none
+    else if b0 = 0x29 then
+      match rest with
+      | m :: _ =>
+        match parseModRM3 m with
+        | some (regLo, rmLo) => some (.subRR32 rmLo regLo, 2)
+        | none => none
+      | _ => none
+    else if b0 = 0xF7 then
+      match rest with
+      | m :: _ =>
+        match parseModRM3 m with
+        | some (3, rmLo) => some (.neg32 rmLo, 2)
+        | _ => none
+      | _ => none
     else
       match parseRexByte b0 with
       | none => none
@@ -177,6 +196,25 @@ def decodeX64 (bs : Bytes) : Option (X64Instr × Nat) :=
               if w then some (.movRR64 (regFromFields rmLo b) (regFromFields regLo r), 3)
               else some (.movRR32 (regFromFields rmLo b) (regFromFields regLo r), 3)
             | none => none
+          | 0x01, _ =>
+            match parseModRM3 m with
+            | some (regLo, rmLo) =>
+              if w then some (.addRR64 (regFromFields rmLo b) (regFromFields regLo r), 3)
+              else some (.addRR32 (regFromFields rmLo b) (regFromFields regLo r), 3)
+            | none => none
+          | 0x29, _ =>
+            match parseModRM3 m with
+            | some (regLo, rmLo) =>
+              if w then some (.subRR64 (regFromFields rmLo b) (regFromFields regLo r), 3)
+              else some (.subRR32 (regFromFields rmLo b) (regFromFields regLo r), 3)
+            | none => none
+          | 0x31, _ =>
+            if !w then
+              match parseModRM3 m with
+              | some (regLo, rmLo) =>
+                some (.xorRR32 (regFromFields rmLo b) (regFromFields regLo r), 3)
+              | none => none
+            else none
           | 0x63, _ =>
             if w then
               match parseModRM3 m with
@@ -217,6 +255,36 @@ def x64SubFlags64 (a b r : Nat) : X64Flags :=
     zf := r64 = 0
     sf := x64Sign64 r64
     of_ := (x64Sign64 a64 != x64Sign64 b64) && (x64Sign64 r64 != x64Sign64 a64) }
+
+def x64SubFlags32 (a b r : Nat) : X64Flags :=
+  let a32 := x64Low32 a
+  let b32 := x64Low32 b
+  let r32 := x64Low32 r
+  { cf := a32 < b32
+    zf := r32 = 0
+    sf := x64Sign32 r32
+    of_ := (x64Sign32 a32 != x64Sign32 b32) && (x64Sign32 r32 != x64Sign32 a32) }
+
+def x64AddFlags64 (a b r : Nat) : X64Flags :=
+  let a64 := x64Low64 a
+  let b64 := x64Low64 b
+  let r64 := x64Low64 r
+  { cf := 18446744073709551616 ≤ a64 + b64
+    zf := r64 = 0
+    sf := x64Sign64 r64
+    of_ := (x64Sign64 a64 == x64Sign64 b64) && (x64Sign64 r64 != x64Sign64 a64) }
+
+def x64NegFlags32 (a r : Nat) : X64Flags :=
+  let a32 := x64Low32 a
+  let r32 := x64Low32 r
+  { cf := a32 ≠ 0
+    zf := r32 = 0
+    sf := x64Sign32 r32
+    of_ := a32 = 2147483648 }
+
+def x64LogicFlags32 (r : Nat) : X64Flags :=
+  let r32 := x64Low32 r
+  { cf := false, zf := r32 = 0, sf := x64Sign32 r32, of_ := false }
 
 def x64TestFlags8 (r8 : Nat) : X64Flags :=
   { cf := false, zf := r8 = 0, sf := r8 ≥ 128, of_ := false }
@@ -264,6 +332,38 @@ def x64StepInstr (i : X64Instr) (len : Nat) (m : X64State) : Option X64State :=
       let r := (x64Low32 a + x64Low32 b) % 4294967296
       some { m with regs := x64SetReg m.regs dst r,
                      flags := x64AddFlags32 a b r,
+                     pc := m.pc + len }
+  | .subRR32 dst src =>
+      let a := x64GetReg m.regs dst
+      let b := x64GetReg m.regs src
+      let r := (x64Low32 a + 4294967296 - x64Low32 b) % 4294967296
+      some { m with regs := x64SetReg m.regs dst r,
+                     flags := x64SubFlags32 a b r,
+                     pc := m.pc + len }
+  | .neg32 dst =>
+      let a := x64GetReg m.regs dst
+      let r := (4294967296 - x64Low32 a) % 4294967296
+      some { m with regs := x64SetReg m.regs dst r,
+                     flags := x64NegFlags32 a r,
+                     pc := m.pc + len }
+  | .addRR64 dst src =>
+      let a := x64GetReg m.regs dst
+      let b := x64GetReg m.regs src
+      let r := (x64Low64 a + x64Low64 b) % 18446744073709551616
+      some { m with regs := x64SetReg m.regs dst r,
+                     flags := x64AddFlags64 a b r,
+                     pc := m.pc + len }
+  | .subRR64 dst src =>
+      let a := x64GetReg m.regs dst
+      let b := x64GetReg m.regs src
+      let r := (x64Low64 a + 18446744073709551616 - x64Low64 b) % 18446744073709551616
+      some { m with regs := x64SetReg m.regs dst r,
+                     flags := x64SubFlags64 a b r,
+                     pc := m.pc + len }
+  | .xorRR32 dst src =>
+      let r := (x64Low32 (x64GetReg m.regs dst) ^^^ x64Low32 (x64GetReg m.regs src)) % 4294967296
+      some { m with regs := x64SetReg m.regs dst r,
+                     flags := x64LogicFlags32 r,
                      pc := m.pc + len }
   | .cmpRR64 dst src =>
       let a := x64GetReg m.regs dst
@@ -343,8 +443,15 @@ structure A64State where
 inductive A64Instr where
   | cmp64 (rn rm : Nat)
   | adds32 (rd rn rm : Nat)
+  | subs32 (rd rn rm : Nat)
+  | adds64 (rd rn rm : Nat)
+  | subs64 (rd rn rm : Nat)
+  | andByteMask (rd rn : Nat)
+  | cbz32 (rt : Nat) (imm19 : Nat)
   | sxtw (rd rn : Nat)
   | movx (rd rm : Nat)
+  | movw (rd rm : Nat)
+  | movz32 (rd imm16 hw : Nat)
   | ubfm (rd rn lsb width : Nat)
   | orrShift (rd rn rm sh : Nat)
   | subImm64 (rd rn imm12 : Nat)
@@ -374,17 +481,31 @@ def decodeA64Word (w0 : Nat) : Option A64Instr :=
     some (.movx (a64Bits w 0 5) (a64Bits w 16 5))
   else if (w &&& 0xFFE0FC00) = 0x2B000000 then
     some (.adds32 (a64Bits w 0 5) (a64Bits w 5 5) (a64Bits w 16 5))
+  else if (w &&& 0xFFE0FC00) = 0x6B000000 then
+    some (.subs32 (a64Bits w 0 5) (a64Bits w 5 5) (a64Bits w 16 5))
+  else if (w &&& 0xFFE0FC00) = 0xAB000000 then
+    some (.adds64 (a64Bits w 0 5) (a64Bits w 5 5) (a64Bits w 16 5))
+  else if (w &&& 0xFFE0FC00) = 0x12001C00 then
+    some (.andByteMask (a64Bits w 0 5) (a64Bits w 5 5))
+  else if (w &&& 0x7F000000) = 0x34000000 then
+    some (.cbz32 (a64Bits w 0 5) (a64Bits w 5 19))
   else if (w &&& 0xFFFFFC00) = 0x93407C00 then
     some (.sxtw (a64Bits w 0 5) (a64Bits w 5 5))
   else if (w &&& 0xFFE0001F) = 0xEB00001F then
     some (.cmp64 (a64Bits w 5 5) (a64Bits w 16 5))
+  else if (w &&& 0xFFE0FC00) = 0xEB000000 then
+    some (.subs64 (a64Bits w 0 5) (a64Bits w 5 5) (a64Bits w 16 5))
   else if (w &&& 0xFFE00000) = 0xAA000000 then
     some (.orrShift (a64Bits w 0 5) (a64Bits w 5 5) (a64Bits w 16 5)
       (a64Bits w 10 6))
+  else if (w &&& 0xFFE0FFE0) = 0x2A0003E0 then
+    some (.movw (a64Bits w 0 5) (a64Bits w 16 5))
   else if (w &&& 0xFF800000) = 0xD1000000 then
     some (.subImm64 (a64Bits w 0 5) (a64Bits w 5 5) (a64Bits w 10 12))
   else if (w &&& 0xFF800000) = 0xD2800000 then
     some (.movz64 (a64Bits w 0 5) (a64Bits w 5 16) (a64Bits w 21 2))
+  else if (w &&& 0xFF800000) = 0x52800000 then
+    some (.movz32 (a64Bits w 0 5) (a64Bits w 5 16) (a64Bits w 21 2))
   else if (w &&& 0xFFE0001F) = 0xD4000001 then
     some (.svc (a64Bits w 5 16))
   else if (w &&& 0xFF000010) = 0x54000000 then
@@ -430,6 +551,24 @@ def a64SubFlags64 (a b r : Nat) : A64Flags :=
     c := a64 ≥ b64
     v := (a64Sign64 a64 != a64Sign64 b64) && (a64Sign64 r64 != a64Sign64 a64) }
 
+def a64SubFlags32 (a b r : Nat) : A64Flags :=
+  let a32 := a % 4294967296
+  let b32 := b % 4294967296
+  let r32 := r % 4294967296
+  { n := r32 ≥ 2147483648
+    z := r32 = 0
+    c := a32 ≥ b32
+    v := (a64Sign32 a32 != a64Sign32 b32) && (a64Sign32 r32 != a64Sign32 a32) }
+
+def a64AddFlags64 (a b r : Nat) : A64Flags :=
+  let a64 := a % 18446744073709551616
+  let b64 := b % 18446744073709551616
+  let r64 := r % 18446744073709551616
+  { n := r64 ≥ 9223372036854775808
+    z := r64 = 0
+    c := 18446744073709551616 ≤ a64 + b64
+    v := (a64Sign64 a64 == a64Sign64 b64) && (a64Sign64 r64 != a64Sign64 a64) }
+
 def a64EvalCond (cond : Nat) (f : A64Flags) : Bool :=
   match cond with
   | 0 => f.z
@@ -472,12 +611,48 @@ def a64StepInstr (i : A64Instr) (len : Nat) (m : A64State) : Option A64State :=
       some { m with regs := a64Set m.regs rd r,
                      flags := a64AddFlags32 a b r,
                      pc := m.pc + len }
+  | .subs32 rd rn rm =>
+      let a := a64Get m.regs rn
+      let b := a64Get m.regs rm
+      let r := (a % 4294967296 + 4294967296 - b % 4294967296) % 4294967296
+      some { m with regs := a64Set m.regs rd r,
+                     flags := a64SubFlags32 a b r,
+                     pc := m.pc + len }
+  | .adds64 rd rn rm =>
+      let a := a64Get m.regs rn
+      let b := a64Get m.regs rm
+      let r := (a % 18446744073709551616 + b % 18446744073709551616) % 18446744073709551616
+      some { m with regs := a64Set m.regs rd r,
+                     flags := a64AddFlags64 a b r,
+                     pc := m.pc + len }
+  | .subs64 rd rn rm =>
+      let a := a64Get m.regs rn
+      let b := a64Get m.regs rm
+      let r := (a % 18446744073709551616 + 18446744073709551616 -
+        b % 18446744073709551616) % 18446744073709551616
+      some { m with regs := a64Set m.regs rd r,
+                     flags := a64SubFlags64 a b r,
+                     pc := m.pc + len }
+  | .andByteMask rd rn =>
+      let v := a64Get m.regs rn % 256
+      some { m with regs := a64Set m.regs rd v, pc := m.pc + len }
+  | .cbz32 rt imm19 =>
+      let next := m.pc + len
+      let target := a64BranchTarget m.pc imm19 19
+      let v := a64Get m.regs rt % 4294967296
+      some { m with pc := if v = 0 then target else next }
   | .sxtw rd rn =>
       let u := a64Get m.regs rn % 4294967296
       let v := if u ≥ 2147483648 then u + 18446744073709551616 - 4294967296 else u
       some { m with regs := a64Set m.regs rd v, pc := m.pc + len }
   | .movx rd rm =>
       some { m with regs := a64Set m.regs rd (a64Get m.regs rm), pc := m.pc + len }
+  | .movw rd rm =>
+      some { m with regs := a64Set m.regs rd (a64Get m.regs rm % 4294967296),
+                     pc := m.pc + len }
+  | .movz32 rd imm16 hw =>
+      let v := ((imm16 % 65536) * 2 ^ (hw * 16)) % 4294967296
+      some { m with regs := a64Set m.regs rd v, pc := m.pc + len }
   | .ubfm rd rn lsb width =>
       let v := (a64Get m.regs rn / 2 ^ lsb) % 2 ^ width
       some { m with regs := a64Set m.regs rd v, pc := m.pc + len }
@@ -532,6 +707,20 @@ def runA64 (fuel : Nat) (code : Bytes) (site : Nat → Option (AbiResult Unit))
     (m : A64State) : Outcome :=
   runA64Reg fuel code site 0 m
 
+def x64StepN : Nat → Bytes → X64State → Option X64State
+  | 0, _, m => some m
+  | n + 1, code, m =>
+      match x64Step code m with
+      | none => none
+      | some m' => x64StepN n code m'
+
+def a64StepN : Nat → Bytes → A64State → Option A64State
+  | 0, _, m => some m
+  | n + 1, code, m =>
+      match a64Step code m with
+      | none => none
+      | some m' => a64StepN n code m'
+
 /-! ## Exact assembled byte sequences (from the real helpers) -/
 
 /-- x86-64 `lang_rt_bounds`: `cmp rdi,rsi; jb ok; jmp trap; ok: ret; trap: ud2`. -/
@@ -549,6 +738,26 @@ def x64StrLenBytes : Bytes :=
 /-- x86-64 `lang_rt_exit` syscall tail (`mov eax,231; syscall; ud2`). -/
 def x64ExitTailBytes : Bytes :=
   [0xB8, 0xE7, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B]
+/-- x86-64 `lang_rt_sub_i32` body with `jo` to the overflow trap stub. -/
+def x64SubI32Bytes : Bytes :=
+  [0x89, 0xF8, 0x29, 0xF0, 0x70, 0x04, 0x48, 0x63, 0xC0, 0xC3, 0x0F, 0x0B]
+/-- x86-64 `lang_rt_neg_i32` body with `jo` to the overflow trap stub. -/
+def x64NegI32Bytes : Bytes :=
+  [0x89, 0xF8, 0xF7, 0xD8, 0x70, 0x04, 0x48, 0x63, 0xC0, 0xC3, 0x0F, 0x0B]
+/-- x86-64 `lang_rt_add_i64` body with `jo` to the overflow trap stub. -/
+def x64AddI64Bytes : Bytes :=
+  [0x48, 0x89, 0xF8, 0x48, 0x01, 0xF0, 0x70, 0x01, 0xC3, 0x0F, 0x0B]
+/-- x86-64 `lang_rt_sub_i64` body with `jo` to the overflow trap stub. -/
+def x64SubI64Bytes : Bytes :=
+  [0x48, 0x89, 0xF8, 0x48, 0x29, 0xF0, 0x70, 0x01, 0xC3, 0x0F, 0x0B]
+/-- x86-64 `lang_rt_abi_version` (`mov eax,6; ret`). -/
+def x64AbiVersionBytes : Bytes := [0xB8, 0x06, 0x00, 0x00, 0x00, 0xC3]
+/-- x86-64 `lang_rt_futex_wake` (`mov edx,esi; mov esi,1; zero r10/r8/r9;
+mov eax,202; syscall; ret`). -/
+def x64FutexWakeBytes : Bytes :=
+  [0x89, 0xF2, 0xBE, 0x01, 0x00, 0x00, 0x00, 0x45, 0x31, 0xD2,
+   0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9, 0xB8, 0xCA, 0x00, 0x00, 0x00,
+   0x0F, 0x05, 0xC3]
 
 /-- AArch64 `lang_rt_bounds` words (`cmp x0,x1; b.lo ok; b trap; ret; nop`). -/
 def a64BoundsBytes : Bytes :=
@@ -585,6 +794,53 @@ def a64ExitTailBytes : Bytes :=
   [0xC8, 0x0B, 0x80, 0xD2,
    0x01, 0x00, 0x00, 0xD4,
    0x00, 0x00, 0x00, 0x14]
+/-- AArch64 `lang_rt_sub_i32` (`subs w2,w0,w1; b.vs; sxtw x0,w2; ret; nop`). -/
+def a64SubI32Bytes : Bytes :=
+  [0x02, 0x00, 0x01, 0x6B,
+   0x66, 0x00, 0x00, 0x54,
+   0x40, 0x7C, 0x40, 0x93,
+   0xC0, 0x03, 0x5F, 0xD6,
+   0x1F, 0x20, 0x03, 0xD5]
+/-- AArch64 `lang_rt_neg_i32` (`subs w2,wzr,w0; b.vs; sxtw x0,w2; ret; nop`). -/
+def a64NegI32Bytes : Bytes :=
+  [0xE2, 0x03, 0x00, 0x6B,
+   0x66, 0x00, 0x00, 0x54,
+   0x40, 0x7C, 0x40, 0x93,
+   0xC0, 0x03, 0x5F, 0xD6,
+   0x1F, 0x20, 0x03, 0xD5]
+/-- AArch64 `lang_rt_add_i64` (`adds x2,x0,x1; b.vs; mov x0,x2; ret; nop`). -/
+def a64AddI64Bytes : Bytes :=
+  [0x02, 0x00, 0x01, 0xAB,
+   0x66, 0x00, 0x00, 0x54,
+   0xE0, 0x03, 0x02, 0xAA,
+   0xC0, 0x03, 0x5F, 0xD6,
+   0x1F, 0x20, 0x03, 0xD5]
+/-- AArch64 `lang_rt_sub_i64` (`subs x2,x0,x1; b.vs; mov x0,x2; ret; nop`). -/
+def a64SubI64Bytes : Bytes :=
+  [0x02, 0x00, 0x01, 0xEB,
+   0x66, 0x00, 0x00, 0x54,
+   0xE0, 0x03, 0x02, 0xAA,
+   0xC0, 0x03, 0x5F, 0xD6,
+   0x1F, 0x20, 0x03, 0xD5]
+/-- AArch64 `lang_rt_assert` (`and w1,w0,#0xff; cbz w1,fail; ret; nop`). -/
+def a64AssertBytes : Bytes :=
+  [0x01, 0x1C, 0x00, 0x12,
+   0x41, 0x00, 0x00, 0x34,
+   0xC0, 0x03, 0x5F, 0xD6,
+   0x1F, 0x20, 0x03, 0xD5]
+/-- AArch64 `lang_rt_abi_version` (`mov x0,6; ret`). -/
+def a64AbiVersionBytes : Bytes :=
+  [0xC0, 0x00, 0x80, 0xD2, 0xC0, 0x03, 0x5F, 0xD6]
+/-- AArch64 `lang_rt_futex_wake` (`mov w2,w1; mov w1,1; mov x4,0;
+mov x5,0; mov x8,98; svc #0; ret`). -/
+def a64FutexWakeBytes : Bytes :=
+  [0xE2, 0x03, 0x01, 0x2A,
+   0x21, 0x00, 0x80, 0x52,
+   0x04, 0x00, 0x80, 0xD2,
+   0x05, 0x00, 0x80, 0xD2,
+   0x48, 0x0C, 0x80, 0xD2,
+   0x01, 0x00, 0x00, 0xD4,
+   0xC0, 0x03, 0x5F, 0xD6]
 
 def x64State0 (regs : Nat → Nat) : X64State :=
   { pc := 0, regs := regs, flags := x64NoFlags, syscalls := [], mode := .running }
@@ -701,5 +957,88 @@ def a64X23 : Nat := 23
 
 #guard runA64 6 a64ExitTailBytes (fun _ => none) (a64State0 (fun _ => 0))
     = .outOfFuel [94]
+
+#guard decodeX64 x64SubI32Bytes = some (.movRR32 0 7, 2)
+#guard decodeX64 (x64SubI32Bytes.drop 2) = some (.subRR32 0 6, 2)
+#guard decodeX64 (x64SubI32Bytes.drop 4) = some (.jcc8 0 4, 2)
+#guard decodeX64 x64NegI32Bytes = some (.movRR32 0 7, 2)
+#guard decodeX64 (x64NegI32Bytes.drop 2) = some (.neg32 0, 2)
+#guard decodeX64 (x64NegI32Bytes.drop 4) = some (.jcc8 0 4, 2)
+#guard decodeX64 x64AddI64Bytes = some (.movRR64 0 7, 3)
+#guard decodeX64 (x64AddI64Bytes.drop 3) = some (.addRR64 0 6, 3)
+#guard decodeX64 (x64AddI64Bytes.drop 6) = some (.jcc8 0 1, 2)
+#guard decodeX64 x64SubI64Bytes = some (.movRR64 0 7, 3)
+#guard decodeX64 (x64SubI64Bytes.drop 3) = some (.subRR64 0 6, 3)
+#guard decodeX64 x64AbiVersionBytes = some (.movImm32 0 6, 5)
+#guard decodeX64 (x64AbiVersionBytes.drop 5) = some (.ret, 1)
+#guard decodeX64 x64FutexWakeBytes = some (.movRR32 2 6, 2)
+#guard decodeX64 (x64FutexWakeBytes.drop 2) = some (.movImm32 6 1, 5)
+#guard decodeX64 (x64FutexWakeBytes.drop 7) = some (.xorRR32 10 10, 3)
+#guard decodeX64 (x64FutexWakeBytes.drop 10) = some (.xorRR32 8 8, 3)
+#guard decodeX64 (x64FutexWakeBytes.drop 13) = some (.xorRR32 9 9, 3)
+#guard decodeX64 (x64FutexWakeBytes.drop 16) = some (.movImm32 0 202, 5)
+#guard decodeX64 (x64FutexWakeBytes.drop 21) = some (.syscall, 2)
+#guard decodeX64 (x64FutexWakeBytes.drop 23) = some (.ret, 1)
+
+#guard decodeA64 a64SubI32Bytes = some (.subs32 2 0 1, 4)
+#guard decodeA64 a64NegI32Bytes = some (.subs32 2 31 0, 4)
+#guard decodeA64 a64AddI64Bytes = some (.adds64 2 0 1, 4)
+#guard decodeA64 a64SubI64Bytes = some (.subs64 2 0 1, 4)
+#guard decodeA64 a64AssertBytes = some (.andByteMask 1 0, 4)
+#guard decodeA64 (a64AssertBytes.drop 4) = some (.cbz32 1 2, 4)
+#guard decodeA64 a64AbiVersionBytes = some (.movz64 0 6 0, 4)
+#guard decodeA64 a64FutexWakeBytes = some (.movw 2 1, 4)
+#guard decodeA64 (a64FutexWakeBytes.drop 4) = some (.movz32 1 1 0, 4)
+#guard decodeA64 (a64FutexWakeBytes.drop 8) = some (.movz64 4 0 0, 4)
+#guard decodeA64 (a64FutexWakeBytes.drop 12) = some (.movz64 5 0 0, 4)
+#guard decodeA64 (a64FutexWakeBytes.drop 16) = some (.movz64 8 98 0, 4)
+#guard decodeA64 (a64FutexWakeBytes.drop 20) = some (.svc 0, 4)
+#guard decodeA64 (a64FutexWakeBytes.drop 24) = some (.ret, 4)
+
+#guard runX64 8 x64SubI32Bytes (fun pc => if pc = 10 then some (.trap .r0002) else none)
+    { x64State0 (fun _ => 0) with regs := fun i => if i = 7 then 3 else if i = 6 then 5 else 0 }
+    = .done 18446744073709551614 []
+#guard runX64 8 x64SubI32Bytes (fun pc => if pc = 10 then some (.trap .r0002) else none)
+    { x64State0 (fun _ => 0) with regs := fun i => if i = 7 then 4294967295 else if i = 6 then 0 else 0 }
+    = .done 18446744073709551615 []
+#guard runX64 8 x64NegI32Bytes (fun pc => if pc = 10 then some (.trap .r0002) else none)
+    { x64State0 (fun _ => 0) with regs := fun i => if i = 7 then 5 else 0 }
+    = .done 18446744073709551611 []
+#guard runX64 8 x64NegI32Bytes (fun pc => if pc = 10 then some (.trap .r0002) else none)
+    { x64State0 (fun _ => 0) with regs := fun i => if i = 7 then 2147483648 else 0 }
+    = .trap .r0002 []
+#guard runX64 8 x64AddI64Bytes (fun pc => if pc = 9 then some (.trap .r0002) else none)
+    { x64State0 (fun _ => 0) with regs := fun i => if i = 7 then 2 else if i = 6 then 3 else 0 }
+    = .done 5 []
+#guard runX64 8 x64SubI64Bytes (fun pc => if pc = 9 then some (.trap .r0002) else none)
+    { x64State0 (fun _ => 0) with regs := fun i => if i = 7 then 3 else if i = 6 then 5 else 0 }
+    = .done 18446744073709551614 []
+#guard runX64 6 x64AbiVersionBytes (fun _ => none) (x64State0 (fun _ => 0))
+    = .done 6 []
+#guard runX64 12 x64FutexWakeBytes (fun _ => none)
+    { x64State0 (fun _ => 0) with regs := fun i =>
+      if i = 7 then 4096 else if i = 6 then 3 else 0 }
+    = .done 202 [202]
+#guard runA64 8 a64SubI32Bytes (fun pc => if pc = 16 then some (.trap .r0002) else none)
+    { a64State0 (fun _ => 0) with regs := fun i => if i = 0 then 3 else if i = 1 then 5 else 0 }
+    = .done 18446744073709551614 []
+#guard runA64 8 a64NegI32Bytes (fun pc => if pc = 16 then some (.trap .r0002) else none)
+    { a64State0 (fun _ => 0) with regs := fun i => if i = 0 then 2147483648 else 0 }
+    = .trap .r0002 []
+#guard runA64 8 a64AddI64Bytes (fun pc => if pc = 16 then some (.trap .r0002) else none)
+    { a64State0 (fun _ => 0) with regs := fun i => if i = 0 then 2 else if i = 1 then 3 else 0 }
+    = .done 5 []
+#guard runA64 6 a64AssertBytes (fun pc => if pc = 12 then some (.fatal "assertion failed") else none)
+    { a64State0 (fun _ => 0) with regs := fun i => if i = 0 then 1 else 0 }
+    = .done 1 []
+#guard runA64 6 a64AssertBytes (fun pc => if pc = 12 then some (.fatal "assertion failed") else none)
+    { a64State0 (fun _ => 0) with regs := fun i => if i = 0 then 256 else 0 }
+    = .fatal "assertion failed" []
+#guard runA64 6 a64AbiVersionBytes (fun _ => none) (a64State0 (fun _ => 0))
+    = .done 6 []
+#guard runA64 12 a64FutexWakeBytes (fun _ => none)
+    { a64State0 (fun _ => 0) with regs := fun i =>
+      if i = 0 then 4096 else if i = 1 then 3 else 0 }
+    = .done 4096 [98]
 
 end Lore.RuntimeAbiMachine

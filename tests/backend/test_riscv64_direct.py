@@ -131,6 +131,21 @@ def sext(value: int, bits: int) -> int:
     return value
 
 
+def f64_from_bits(bits: int) -> float:
+    return struct.unpack("<d", struct.pack("<Q", bits & MASK64))[0]
+
+
+def f64_bits(value: float) -> int:
+    return struct.unpack("<Q", struct.pack("<d", value))[0]
+
+
+def f32_round(value: float) -> float:
+    try:
+        return struct.unpack("<f", struct.pack("<f", value))[0]
+    except OverflowError:
+        return float("inf") if value > 0 else float("-inf")
+
+
 class Memory:
     def __init__(self):
         self.pages: dict[int, bytearray] = {}
@@ -253,6 +268,9 @@ class RiscvEmulator:
             fail(f"emulator: unsupported phdr type {ph['type']}")
         self.regs = [0] * 32
         self.regs[2] = STACK_TOP
+        self.fregs = [0] * 32
+        self.mmap_next = 0x50000000
+        self.mmap_ranges = []
         self.pc = info.e_entry
         self.stdout = bytearray()
         self.stderr = bytearray()
@@ -343,6 +361,123 @@ class RiscvEmulator:
                 if size is None:
                     fail(f"emulator: bad store funct3 at {self.pc:#x}")
                 self.mem.write_u(addr, val2, size)
+            elif opcode == 0x07:  # LOAD-FP
+                addr = (val1 + imm_i) & MASK64
+                if funct3 == 3:  # fld
+                    self.fregs[rd] = self.mem.read_u(addr, 8, False)
+                else:
+                    fail(f"emulator: bad LOAD-FP funct3 at {self.pc:#x}")
+            elif opcode == 0x27:  # STORE-FP
+                addr = (val1 + imm_s) & MASK64
+                if funct3 == 3:  # fsd
+                    self.mem.write_u(addr, self.fregs[rs2], 8)
+                else:
+                    fail(f"emulator: bad STORE-FP funct3 at {self.pc:#x}")
+            elif opcode == 0x53:  # OP-FP
+                fs1 = rs1
+                fs2 = rs2
+                if funct7 == 0x01 or funct7 == 0x05 or funct7 == 0x09 \
+                        or funct7 == 0x0d:
+                    a = f64_from_bits(self.fregs[fs1])
+                    b = f64_from_bits(self.fregs[fs2])
+                    if funct7 == 0x01:
+                        r = a + b
+                    elif funct7 == 0x05:
+                        r = a - b
+                    elif funct7 == 0x09:
+                        r = a * b
+                    else:
+                        if b == 0.0:
+                            if a == 0.0 or a != a:
+                                r = float("nan")
+                            else:
+                                sign = (f64_bits(a) ^ f64_bits(b)) >> 63
+                                r = float("-inf") if sign else float("inf")
+                        else:
+                            r = a / b
+                    self.fregs[rd] = f64_bits(r)
+                elif funct7 == 0x11:  # fsgnj.d family
+                    a = self.fregs[fs1]
+                    b = self.fregs[fs2]
+                    if funct3 == 0:
+                        res = (a & ~(1 << 63)) | (b & (1 << 63))
+                    elif funct3 == 1:
+                        res = (a & ~(1 << 63)) | ((~b) & (1 << 63))
+                    elif funct3 == 2:
+                        res = a ^ (b & (1 << 63))
+                    else:
+                        fail(f"emulator: bad fsgnj funct3 at {self.pc:#x}")
+                    self.fregs[rd] = res
+                elif funct7 == 0x51:  # feq/flt/fle.d
+                    a = f64_from_bits(self.fregs[fs1])
+                    b = f64_from_bits(self.fregs[fs2])
+                    if funct3 == 2:
+                        res = 1 if a == b else 0
+                    elif funct3 == 1:
+                        res = 1 if a < b else 0
+                    elif funct3 == 0:
+                        res = 1 if a <= b else 0
+                    else:
+                        fail(f"emulator: bad compare funct3 at {self.pc:#x}")
+                    self.setreg(rd, res)
+                elif funct7 == 0x69:  # fcvt.d.w/wu/l/lu
+                    if rs2 == 0:
+                        v = sext(self.reg(rs1), 32)
+                    elif rs2 == 1:
+                        v = self.reg(rs1) & 0xffffffff
+                    elif rs2 == 2:
+                        v = s64(self.reg(rs1))
+                    elif rs2 == 3:
+                        v = self.reg(rs1)
+                    else:
+                        fail(f"emulator: bad fcvt.d.rs2 {rs2} at {self.pc:#x}")
+                    self.fregs[rd] = f64_bits(float(v))
+                elif funct7 == 0x61:  # fcvt.int.d
+                    if funct3 != 1:
+                        fail(f"emulator: unsupported fcvt rm at {self.pc:#x}")
+                    a = f64_from_bits(self.fregs[fs1])
+                    if a != a:
+                        t = 0
+                    elif a == float("inf"):
+                        t = (1 << 63) - 1
+                    elif a == float("-inf"):
+                        t = -(1 << 63)
+                    else:
+                        t = int(a)
+                    if rs2 == 0:  # w
+                        t = max(-(1 << 31), min((1 << 31) - 1, t))
+                        res = t & 0xffffffff
+                    elif rs2 == 1:  # wu
+                        t = max(0, min((1 << 32) - 1, t))
+                        res = t
+                    elif rs2 == 2:  # l
+                        t = max(-(1 << 63), min((1 << 63) - 1, t))
+                        res = t & MASK64
+                    elif rs2 == 3:  # lu
+                        t = max(0, min((1 << 64) - 1, t))
+                        res = t
+                    else:
+                        fail(f"emulator: bad fcvt.rs2 {rs2} at {self.pc:#x}")
+                    self.setreg(rd, res)
+                elif funct7 == 0x20:  # fcvt.s.d
+                    a = f64_from_bits(self.fregs[fs1])
+                    self.fregs[rd] = 0xffffffff00000000 | struct.unpack(
+                        "<I", struct.pack("<f", f32_round(a)))[0]
+                elif funct7 == 0x21:  # fcvt.d.s
+                    bits32 = self.fregs[fs1] & 0xffffffff
+                    val = struct.unpack("<f", struct.pack("<I", bits32))[0]
+                    self.fregs[rd] = f64_bits(float(val))
+                elif funct7 == 0x71:  # fmv.x.d
+                    if rs2 != 0 or funct3 != 0:
+                        fail(f"emulator: bad fmv.x.d at {self.pc:#x}")
+                    self.setreg(rd, self.fregs[fs1])
+                elif funct7 == 0x79:  # fmv.d.x
+                    if rs2 != 0 or funct3 != 0:
+                        fail(f"emulator: bad fmv.d.x at {self.pc:#x}")
+                    self.fregs[rd] = self.reg(rs1)
+                else:
+                    fail(f"emulator: unsupported OP-FP word {w:#010x} "
+                         f"at {self.pc:#x}")
             elif opcode == 0x13:  # OP-IMM
                 if funct3 == 0:
                     res = val1 + imm_i
@@ -451,6 +586,14 @@ class RiscvEmulator:
                 elif sysno in (93, 94):  # exit / exit_group
                     self.exit_code = self.reg(10) & 0xff
                     self.halted = True
+                elif sysno == 222:  # mmap
+                    length = (self.reg(11) + 4095) & ~4095
+                    base = (self.mmap_next + 4095) & ~4095
+                    self.mmap_next = base + length
+                    self.mmap_ranges.append((base, length))
+                    self.setreg(10, base)
+                elif sysno == 215:  # munmap
+                    self.setreg(10, 0)
                 else:
                     fail(f"emulator: unsupported syscall {sysno} "
                          f"at {self.pc:#x}")
@@ -1117,6 +1260,8 @@ def check_execution(harness: Path, tmp: Path, lang: Path):
         ("trap_i64_neg", sources["trap_i64_neg"], b"", 101, b"R0002"),
         ("trap_shift", sources["trap_shift"], b"", 101, b"R0002"),
         ("trap_shift_neg", sources["trap_shift_neg"], b"", 101, b"R0002"),
+        ("ext_features", ROOT / "tests/backend/fast_arm64_ext.lore",
+         b"6\n3\ntrue\n20\n11\n21\n13\n60\ntrue\n", 0, b""),
     ]
     total_steps = 0
     for opt in (0, 1):
@@ -1136,12 +1281,17 @@ def check_execution(harness: Path, tmp: Path, lang: Path):
     print(f"emulator executed {total_steps} RV64I instructions total")
 
     # VM parity for successful programs and trap exit codes.
+    # The default native direct engine wraps unsigned arithmetic (documented
+    # backend behavior) while the RISC-V backend checks unsigned overflow like
+    # the legacy VM; unsigned trap cases are validated by the expected-trap
+    # loop above and are intentionally excluded from the default-engine parity
+    # oracle. Signed overflow, shifts, casts, division and contract traps
+    # remain compared directly.
     parity = ["hello", "fib", "exit7", "overflow", "divzero", "loops",
               "globals", "cast", "scalar", "assert_fail", "contract_trap",
               "contract_ok", "contract_ensures", "cast_unchecked",
-              "trap_cast_narrow", "trap_cast_signedness", "trap_u32_add",
-              "trap_u32_sub", "trap_i64_mul", "trap_i64_neg", "trap_shift",
-              "trap_shift_neg"]
+              "trap_cast_narrow", "trap_cast_signedness", "trap_i64_mul",
+              "trap_i64_neg", "trap_shift", "trap_shift_neg"]
     by_name = {c[0]: c for c in cases}
     for name in parity:
         _n, src, _wo, _wr, _we = by_name[name]
@@ -1157,20 +1307,16 @@ def check_execution(harness: Path, tmp: Path, lang: Path):
 
 def check_unsupported(harness: Path, tmp: Path):
     cases = {
-        "f64": ("fn half(x: f64) -> f64 { return x / 2.0; }\n"
-                "fn main() -> i32 { print_bool(1.0 < half(4.0)); "
-                "return 0; }\n", "f64"),
-        "array": ("fn main() -> i32 {\n"
-                  "  i32[2] a = [1, 2];\n"
-                  "  return a[0];\n}\n", "arrays"),
-        "concat": ("fn main() -> i32 {\n"
-                   "  str s = \"a\" + \"b\";\n"
-                   "  print_str(s);\n"
-                   "  return 0;\n}\n", "string concatenation"),
-        "struct": ("struct Point { x: i32, y: i32 }\n"
-                   "fn main() -> i32 {\n"
-                   "  Point p = Point(1, 2);\n"
-                   "  return p.x;\n}\n", "structs"),
+        "os_builtin": ("fn main() -> i32 {\n"
+                       "  str s = os_cwd();\n"
+                       "  print_str(s);\n"
+                       "  return 0;\n}\n", "unsupported builtin 'os_cwd'"),
+        "extern_agg": ("struct P { x: i32, y: i32 }\n"
+                       "extern \"C\" fn take(p: P) -> i32;\n"
+                       "fn main() -> i32 { i32 r = 0; "
+                       "unchecked \"abi\" { r = take(P(1, 2)); } "
+                       "return r; }\n",
+                       "unsupported aggregate ABI shape"),
     }
     for name, (text, needle) in cases.items():
         src = tmp / f"unsup_{name}.lore"
@@ -1198,8 +1344,8 @@ def check_unsupported(harness: Path, tmp: Path):
         ("bad-local", "local index"),
         ("bad-global", "global index"),
         ("bad-string", "string index"),
-        ("unsupported-array", "arrays are not supported"),
-        ("unsupported-f64", "f64"),
+        ("unsupported-array", "array.new requires an array type"),
+        ("unsupported-f64", "invalid builtin call"),
     ]
     for case, needle in malformed:
         ar = emit(harness, ["analyze", case], expect_ok=False)
@@ -1211,7 +1357,7 @@ def check_unsupported(harness: Path, tmp: Path):
         if mr.returncode != 1 or "E0000" not in mr.stderr or \
                 needle not in mr.stderr:
             fail(f"malformed {case}: unexpected result {mr.stderr!r}")
-    print("unsupported-feature and malformed-IR diagnostics: OK")
+    print("fail-closed unsupported-feature and malformed-IR diagnostics: OK")
 
 
 def check_cli(tmp: Path, lang: Path):
@@ -1259,8 +1405,9 @@ def check_cli(tmp: Path, lang: Path):
 
     # Unsupported constructs fail with E0000 and exit 1.
     bad = tmp / "cli_bad.lore"
-    bad.write_text("fn main() -> i32 {\n  i32[2] a = [1, 2];\n"
-                   "  return a[0];\n}\n", encoding="utf-8")
+    bad.write_text("fn main() -> i32 {\n  str s = os_cwd();\n"
+                   "  print_str(s);\n  return 0;\n}\n",
+                   encoding="utf-8")
     res = run([lang, "build", "--backend=riscv64", str(bad), "-o",
                tmp / "bad.rv"])
     if res.returncode != 1 or "E0000" not in res.stderr or \
@@ -1276,8 +1423,6 @@ def check_cli(tmp: Path, lang: Path):
           "-o", str(tmp / "p")], "--emit=pie"),
         ([lang, "build", "--backend=riscv64", "--emit=shared", str(hello),
           "-o", str(tmp / "s")], "--emit=shared"),
-        ([lang, "build", "--backend=riscv64", "--runtime=shared", str(hello),
-          "-o", str(tmp / "r")], "--runtime=shared"),
         ([lang, "build", "--backend=riscv64", "--target=aarch64", str(hello),
           "-o", str(tmp / "t2")], "--target"),
     ]

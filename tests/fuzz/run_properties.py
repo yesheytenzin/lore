@@ -3,7 +3,8 @@
 
 Generates bounded arithmetic/control-flow programs from a seeded grammar,
 computes the reference result with a small Python interpreter, and checks
-that the checked program, VM (`lang run`) and native local build all agree.
+that the checked program, default native execution (`lang run`) and native
+local build all agree.
 Any mismatch is shrunk greedily to a smaller program that still fails and is
 embedded in the receipt (with source hashes and the generated corpus digest),
 so failures are reproducible from `--seed` alone.
@@ -414,26 +415,26 @@ def check_program(lang: str, tmp: str, source: str,
     if doc.get("diagnostics"):
         return False, f"check diagnostics: {doc['diagnostics']}"
     for label, cmd in (
-            ("vm", [lang, "run", src_path]),
-            ("native", [lang, "build", src_path, "-o",
-                        os.path.join(tmp, "case.bin")])):
+            ("default-run", [lang, "run", src_path]),
+            ("native-build", [lang, "build", src_path, "-o",
+                              os.path.join(tmp, "case.bin")])):
         res = run_cmd(cmd)
         if res.returncode != 0:
             return False, f"{label} build/run rc={res.returncode}: " \
                           f"{res.stdout}{res.stderr}"
-        if label == "vm":
-            vm_out = res.stdout
+        if label == "default-run":
+            run_out = res.stdout
         else:
             native = run_cmd([os.path.join(tmp, "case.bin")])
             if native.returncode != 0:
                 return False, f"native run rc={native.returncode}: " \
                               f"{native.stdout}{native.stderr}"
             native_out = native.stdout
-            if vm_out != want:
-                return False, f"vm output mismatch: want {want!r}, " \
-                              f"got {vm_out!r}"
+            if run_out != want:
+                return False, f"default-run output mismatch: want {want!r}, " \
+                              f"got {run_out!r}"
             if native_out != want:
-                return False, f"native output mismatch: want {want!r}, " \
+                return False, f"native-build output mismatch: want {want!r}, " \
                               f"got {native_out!r}"
     return True, ""
 

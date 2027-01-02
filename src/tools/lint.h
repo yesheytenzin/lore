@@ -65,6 +65,18 @@ int lang_lint_findings_overlay(const char *src, size_t len, const char *path,
                                const LangOverlay *overlays,
                                size_t n_overlays, LangLintFinding **out,
                                size_t *out_count, LangDiag *out_diag);
+
+/* Cancellable lint: returns 0 on success, 1 on syntax/lexer diagnostic, and
+ * 2 when `cancel` requested cancellation (no findings, no diagnostic). */
+int lang_lint_findings_overlay_cancellable(const char *src, size_t len,
+                                           const char *path,
+                                           const LangOverlay *overlays,
+                                           size_t n_overlays,
+                                           LangLintFinding **out,
+                                           size_t *out_count,
+                                           LangDiag *out_diag,
+                                           LangCancelFn cancel,
+                                           void *cancel_ud);
 void lang_lint_findings_free(LangLintFinding *findings, size_t count);
 
 /* Lint one file.
@@ -80,5 +92,12 @@ void lang_lint_findings_free(LangLintFinding *findings, size_t count);
  *    "suppressed":N  (only present when N > 0)}
  * Human diagnostics are written to stderr. */
 int lang_lint_file(const char *path, int json);
+
+/* Activate/deactivate the process source query graph used by lint/fix so
+ * imported modules are read once through the persistent store graph instead
+ * of being re-read from disk on every pass. Nested calls are reference
+ * counted; deactivation flushes and frees the graph. */
+void lang_lint_source_cache_begin(void);
+void lang_lint_source_cache_end(void);
 
 #endif /* LANG_TOOLS_LINT_H */

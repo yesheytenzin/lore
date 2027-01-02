@@ -7,7 +7,7 @@ A code MUST NOT be emitted until registered in `diagnostics.md` with at
 least one covering test directive (`spec-check` enforces this): a
 `tests/conformance/` or `tests/ownership/` fixture for source-triggerable
 codes, or a unit/CLI test under `tests/unit/` or `tests/cli/` for internal-only
-(`E0000`) and tool/package diagnostics (`E0345`, `E0346`, `E0350`–`E0353`,
+(`E0000`) and tool/package diagnostics (`E0345`, `E0346`, `E0350`–`E0354`,
 `E0372`). `spec/rule-matrix.toml` maps every code to its rule, spec section,
 trigger fixture/unit test, and Lean status where safety-relevant.
 
@@ -195,7 +195,7 @@ trigger fixture/unit test, and Lean status where safety-relevant.
   registered `R0004` code (exit `101`) across VM and native backends.
 - Registered compile diagnostics include ownership `E0301`–`E0307`, modules
   `E0340`/`E0341`/`E0371`, effects `E0370`/`E0373`, pointer gating `E0207`,
-  contracts/verify `E0346`/`E0353`, tooling `E0345`/`E0350`–`E0352`/`E0372`
+  contracts/verify `E0346`/`E0353`, tooling `E0345`/`E0350`–`E0354`/`E0372`
   (`diagnostics.md`). Remaining reserved ranges (additional refinement/FFI/
   layout details, etc.) remain reserved until registered with tests and
   `spec/rule-matrix.toml` mappings; implementations MUST NOT emit unregistered

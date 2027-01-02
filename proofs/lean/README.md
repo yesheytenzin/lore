@@ -29,7 +29,9 @@ with the pinned toolchain from `lean-toolchain` (Lean v4.10.0).
 - `OwnershipSemantics.lean`, `OwnershipSafety.lean` — executable ownership,
   borrowing, view-lifetime and partial-move abstract machine (frame slots,
   `.live fields`/`.boxed cell`/`.moved`/`.dropped`, shared/exclusive loans,
-  view descriptors, frame exit and return-escape check), with machine-checked
+  view descriptors, frame exit and return-escape check), a fail-closed
+  sequential ownership/borrow plan checker (`runPlanOp`/`checkOwnershipPlan`)
+  preserving `OwnsOk` with no trap, with machine-checked
   move/use-after-move exclusion, partial-move field preservation and exact
   remaining-field drop lists, double-drop/double-free exclusion, loan conflicts,
   borrowed-owner move/drop rejection, view dangling/local-origin escape
@@ -42,7 +44,9 @@ with the pinned toolchain from `lean-toolchain` (Lean v4.10.0).
   exact cleanup trace formula, per-id defer exactness, field-drop exactness,
   path-uniformity, progress, terminal stuckness and exact step bound.  The
   scope limits (no VM/IR/native lowering refinement or source checker proof)
-  are stated in the modules and `docs/lean-verification.md`.
+  are stated in the modules and `docs/lean-verification.md`. Also adds the
+  fail-closed `checkCleanupPlan` done/no-trap gate, normal-exit trace and static
+  repeat/loop expansion.
 - `AggregateSemantics.lean`, `AggregateSafety.lean` — formal semantics and
   safety proofs for structs with field byte offsets, arrays with length and
   bounds traps, enums with tag validity/payload traps, single-slot
@@ -68,13 +72,21 @@ with the pinned toolchain from `lean-toolchain` (Lean v4.10.0).
   string descriptors (length, checked read, concat length-overflow/OOM fatal,
   checked/clamped slice, equality, lexicographic compare), array/aggregate
   copy bounds, allocator alignment/capacity/size-class arithmetic,
-  v6 handle token encoding/decoding/table lookup bounds, and x86-64/AArch64
-  register/syscall conventions (including Linux syscall-return decoding).
-  `RuntimeAbiSafety` proves fail-closed trap theorems, no-overflow and
-  in-bounds success properties, deterministic mappings, and concrete
-  `#guard` checks (123 total).  This is a model of the ABI arithmetic and
-  contracts, not a refinement proof of the assembly implementations or the
-  kernel.
+  v6 handle token encoding/decoding/table lookup bounds, and x86-64/AArch64/
+  RISC-V 64 register/syscall conventions (including RISC-V Linux syscall
+  numbers and Linux syscall-return decoding). `RuntimeAbiSafety` proves
+  fail-closed trap theorems, no-overflow and in-bounds success properties,
+  deterministic mappings, and concrete `#guard` checks (133 total). This is a
+  model of the ABI arithmetic and contracts, not a refinement proof of the
+  assembly implementations or the kernel.
+- `RuntimeAbiMachine.lean`, `RuntimeAbiRefinement.lean` — bounded executable
+  x86-64/AArch64 runtime helper machines and refinements: in addition to the
+  earlier bounds/add_i32/assert/str_len/slot-decode/size-class/exit tails,
+  exact-byte `sub_i32`, `neg_i32`, AArch64 `assert`, `abi_version`, and
+  `futex_wake` syscall-number/terminal outcomes, plus x86-64/AArch64 i64
+  add/sub helper byte/execution guards; 124 total `#guard` checks. Limits:
+  trap/fatal stubs and kernel syscalls are abstract; futex register-argument
+  setup and i64 arithmetic contract refinement are not proved.
 - `RuntimeAbiLifecycle.lean`, `RuntimeAbiLifecycleSafety.lean` — executable
   stateful lifecycle model for the `librt` allocator accounting surface
   (`lang_rt_alloc`/`lang_rt_free`/`lang_rt_str_free`: 16-byte aligned capacity,
@@ -86,11 +98,14 @@ with the pinned toolchain from `lean-toolchain` (Lean v4.10.0).
   stale-token rejection). Proves heap/table invariant preservation, fail-closed
   unchanged-state outcomes for null/invalid/full/duplicate paths, executable
   `HeapState.Contract`/`HandleTable.Contract` predicate soundness, and a
-  universal valid-handle token encode/decode round-trip, with 23 `#guard`
-  checks. Model only: no refinement of `librt_x64.S`/`librt_arm64.S`, no chunk/
-  free-list splitting/coalescing/trimming/magazines/`realloc`, refcounts/table
-  locking/arenas, startup/exit, or generation wrap-around reuse after `2^31`
-  releases.
+  universal valid-handle token encode/decode round-trip, with 36 `#guard`
+  checks. Also models futex wait/wake waiter conservation/no-overwake,
+  startup ABI-version handshake, and exit-status/exit-group mappings with
+  fail-closed theorems. Model only: no refinement of `librt_x64.S`/
+  `librt_arm64.S`, no chunk/free-list splitting/coalescing/trimming/magazines/
+  `realloc`, refcounts/table locking/arenas, kernel futex scheduling, channel/
+  mutex implementation transitions, or generation wrap-around reuse after
+  `2^31` releases.
 - `Semantics.lean`, `Safety.lean` — formal small-step semantics for the core
   stack-machine IR subset (integer/bool values, locals/globals, arithmetic,
   comparisons, branches, calls, returns) and machine-checked progress and
@@ -105,8 +120,10 @@ with the pinned toolchain from `lean-toolchain` (Lean v4.10.0).
   trap on false/ill-typed predicates, proved obligations never evaluate false
   on compliant states in the bounded domain, waivers cannot masquerade as
   proved, identity binding is deterministic, and a strictly decreasing natural
-  measure cannot time out.  This proves properties of the model, not a
-  refinement of `src/verify/verify.c` or an SMT solver.
+  measure cannot time out, plus compositional bounded-domain call summaries
+  (`CallSummary`, `checkSummary`, `checkCallRequires`, `compose_call_sound`) and
+  runtime call-contract soundness/fail-closed theorems.  This proves properties
+  of the model, not a refinement of `src/verify/verify.c` or an SMT solver.
 - `OptimizerSemantics.lean`, `OptimizerProofs.lean` — executable core-CFG
   optimizer model (constant folding/algebraic and DUP identities, intra-block
   copy propagation, dead pure-instruction elimination, unused-local store
@@ -155,10 +172,28 @@ with the pinned toolchain from `lean-toolchain` (Lean v4.10.0).
   `evalBlock_returns`), and compositional formal-IR value preservation
   (`compileExpr_runs`, `compileBlock_runs_accepted`,
   `checkFunction_value_preservation` over actual `Program.step`), with 17
-  `#guard` checks.  It is a source-subset model, not a refinement of the C
-  frontend or production compiler; it has no ownership/views/aggregates/
-  tuples/fixed arrays/enums/strings/floats/casts/calls/contracts/FFI and does
-  not prove production compiler observable-value preservation.
+  `#guard` checks.  Additional executable layers model fixed arrays, tuples and
+  tagged enums (`ATy`/`AVal`/`AExpr`, `inferA`, `evalA` type preservation with
+  fail-closed out-of-bounds/missing-variant failures) and fuel-bounded loops
+  with `break`/`continue` (`LStmt`, `checkLBlock_sound`, `evalLBlock_typed`,
+  explicit timeout); total 42 `#guard` checks.  It is a source-subset model,
+  not a refinement of the C frontend or production compiler; the aggregate and
+  loop layers are not compiled into the scalar `Fn`→formal IR path, scalar
+  `Fn` has no ownership/views/contracts/calls/FFI, and production compiler
+  observable-value preservation is not proved.
+- `CompilerChain.lean` — integrated fail-closed acceptance gate for modeled
+  source bundles (`supportGate`, `checkSourceBundle_sound`,
+  `bundle_value_and_safety`): couples source typing/formal-IR validator
+  acceptance, canonical ownership-plan `OwnsOk` preservation, cleanup-plan
+  done/no-trap acceptance, bounded call-summary composition, and source runtime
+  contract checks. For straight-line scalar source functions,
+  `compileLinearSource` builds a single-block `Optimizer.Cfg`,
+  `checkLinearCfg`/`cfgOfBody_wellTyped` prove CFG well-typedness, and
+  `linear_source_optimizer_value_preservation` composes source evaluation,
+  formal IR `RunsTo`, and accepted optimizer translation validation to prove
+  the optimized CFG observes the same returned value. 14 `#guard` checks;
+  limits: straight-line scalar subset only for the optimizer bridge, plans are
+  checked alongside rather than lowered, not a production refinement.
 - `EscapeBoundary.lean` — executable boundary model for `unchecked`,
   raw-pointer, `extern "C"`/FFI and inline-asm escapes: escape sites with
   reasons/obligations, site-bound approved/justified waivers, audited
@@ -180,7 +215,7 @@ with the pinned toolchain from `lean-toolchain` (Lean v4.10.0).
   progress/preservation corollaries inherit the explicit trap semantics.
   Bool/str/aggregate/non-integer casts, extern calls and other opcodes fail
   closed with explicit errors.
-- `ValidateAggregate.lean` — executable validator/translator from real
+- `ValidateAggregateCore.lean` (CLI wrapper `ValidateAggregate.lean`) — executable validator/translator from real
   `IrJson.Module` into `AggregateSemantics.Program` covering structs (including
   heterogeneous field types), arrays, enums, and the primitive scalar/tag/
   payload/control-flow operations emitted for pattern matching, match-fallback
@@ -203,7 +238,7 @@ with the pinned toolchain from `lean-toolchain` (Lean v4.10.0).
   `writePtr_preserves`) and typed operation specs. Limitations: monotone
   single-value cells without reuse/OOM, structural rather than byte paths,
   pointer arithmetic must resolve at offset zero, no user calls/enums/f64/str.
-- `ValidateMemory.lean` — executable validator/translator from real
+- `ValidateMemoryCore.lean` (CLI wrapper `ValidateMemory.lean`) — executable validator/translator from real
   `IrJson.Module` into `MemoryIrSemantics.Program` for the memory subset
   (scalars/arrays/structs, Box/pointer/view operations, globals, scalar
   builtins); `validateModule_sound` proves `Program.WellTyped` with derived
@@ -250,7 +285,17 @@ with the pinned toolchain from `lean-toolchain` (Lean v4.10.0).
   write-window preservation, PC-relative load-bias invariance, SHT_REL
   implicit addend sign extension, PLT/GOT slot allocation bounds,
   strong/weak/common symbol precedence, GC reachability closure, and ICF
-  alias byte/offset/symbol-remap invariants.
+  alias byte/offset/symbol-remap invariants; adds an extended RISC-V
+  relocation model (`RiscvRelocKind`, `relocateRiscv`), per-architecture
+  relocation matrix, and fail-closed static/PIE/shared W^X output policy
+  checker (`checkOutputPolicy_sound`, IFUNC/TLSDESC/W+X/dynamic-on-static/
+  odd-width rejection theorems).
+- `ElfRefinement.lean` — structural word-to-ELF bridge across x86-64, AArch64
+  and RISC-V: byte-validity and 4-byte length for encoded word sections,
+  x86-64 encoded sample section validity, RISC-V hello text first-word decode,
+  emitted static ELF contract/flags/page-alignment bridge to `ElfLinkProofs`,
+  RISC-V relocation-matrix entries and a static output-policy theorem. Limits:
+  structural only, not arbitrary-module emitter/linker/loader equivalence.
 - `X64Decode.lean`, `X64Semantics.lean` — decoder for the canonical x86-64
   encodings in `X64Encode.lean` with round-trip/range theorems, plus a small
   executable x86-64 register/flags/memory/RIP machine semantics with per-
@@ -298,12 +343,15 @@ with the pinned toolchain from `lean-toolchain` (Lean v4.10.0).
   and ELF writer (no assembler, linker, compiler, or libc), W^X RX/RW load
   segments, and syscall-only runtime helpers.
 - `RealBackendX64.lean` — bounded verified Lean x86-64 production backend:
-  real `ir-json` decode, `ValidateExtendedCore` formal stack/type/CFG
-  validation plus an explicit scalar/string/calls/stdio support gate, direct
-  ELF64 emission with no `cc`/`as`/`ld`, and a proved ELF64 structural
-  self-check (W^X RX/RW segments, page congruence, bounds, entry-in-RX).
-  Includes machine-checked header/alignment/flag layout lemmas and differential
-  execution tests against the direct backend.
+  real `ir-json` decode (builtin ids through 70), support-gated three-model
+  dispatch (`ValidateExtendedCore`, `ValidateAggregateCore`,
+  `ValidateMemoryCore`) proved sound via `validateX64ModuleAny_sound`/
+  `X64Validated`, directed ELF64 emission with no `cc`/`as`/`ld` for
+  f64/casts/arrays/structs/enums/Box/pointers/views/calls<=32/stdio/traps,
+  and a proved ELF64 structural self-check (W^X RX/RW segments, page
+  congruence, bounds, entry-in-RX). Includes machine-checked
+  header/alignment/flag layout lemmas and differential execution tests
+  against direct/VM.
 - `A64Emit.lean` — executable Lean AArch64 GNU-assembly backend slice for real
   `ir-json`, with syscall-only runtime helpers and QEMU differential tests.
 - `A64Lowering.lean` — bounded fail-closed AArch64 scalar instruction-selection/
@@ -396,6 +444,10 @@ messages go verbatim to stderr; the process exits with the guest exit status.
   assemble/link, execute under QEMU, compare against the direct ARM64 backend.
 - `tests/lean/test_elf_link_proofs.sh` — forbidden-token check and standalone
   Lean verification of `ElfLinkProofs.lean` in a temporary directory.
+- `tests/lean/test_elf_refinement.sh` — forbidden-token check, `#guard` floor,
+  standalone compilation of the encoder/decoder/ELF/linker bridge chain, and
+  theorem-surface checks for `ElfRefinement.lean` and the extended
+  `ElfLinkProofs.lean` relocation/policy model.
 - `tests/lean/test_x64_decode.sh` — forbidden-token check and Lean verification
   of `X64Encode.lean`, `X64Decode.lean`, and `X64Semantics.lean`.
 - `tests/lean/test_a64_decode.sh` — forbidden-token check and Lean verification
@@ -417,7 +469,10 @@ messages go verbatim to stderr; the process exits with the guest exit status.
   `ContractSemantics.lean`/`ContractSafety.lean`.
 - `tests/lean/test_lean_validator.py` — real-IR accept/reject, malformed
   stack/type and unsupported-construct tests for `Validate.lean`,
-  `ValidateExtended.lean`, `ValidateAggregate.lean` and `ValidateMemory.lean`;
+  `ValidateExtended.lean`, `ValidateAggregate.lean` and `ValidateMemory.lean`
+  (declarations live in `ValidateAggregateCore.lean`/`ValidateMemoryCore.lean`
+  so the production backend can import them without root `main` clashes; the
+  wrappers keep the CLI entry points);
   it also builds the dependency `.olean`s for the extended/aggregate/memory
   safety modules and scans the proof files for forbidden tokens.
 - `tests/lean/test_optimizer_semantics.sh` — forbidden-token check, standalone
@@ -473,10 +528,13 @@ correctness is not yet formally proved. `RuntimeAbi.lean`/
 `RuntimeAbiSafety.lean` prove arithmetic/bounds/encoding/register-contract
 properties of an executable runtime/ABI model, and
 `RuntimeAbiLifecycle.lean`/`RuntimeAbiLifecycleSafety.lean` prove accounting,
-reuse and valid-token round-trip/transition contracts of an executable stateful
-allocator/handle lifecycle model, not a refinement proof of
-`librt_x64.S`/`librt_arm64.S`, kernel syscall behavior, allocator free-list/
-coalescing/magazine implementation, or concurrency/scheduler implementation. `SourceTypeSystem.lean` proves soundness, evaluator type preservation and
+reuse, valid-token round-trip/transition, futex waiter-conservation, and
+startup/exit mapping contracts of an executable stateful model, not a
+refinement proof of `librt_x64.S`/`librt_arm64.S`, kernel syscall/futex
+behavior, allocator free-list/coalescing/magazine implementation, or
+concurrency/scheduler implementation. `ElfRefinement.lean` adds only a
+structural encoded-word/ELF flag/policy bridge to `ElfLinkProofs.lean`; it is
+not a refinement of the C linker or an arbitrary-module emitter. `SourceTypeSystem.lean` proves soundness, evaluator type preservation and
 formal-IR value preservation only for its modeled scalar/early-return source
 subset and is not a refinement of the C frontend/checker or production
 compiler;

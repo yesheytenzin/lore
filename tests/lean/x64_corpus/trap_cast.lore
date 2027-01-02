@@ -1,0 +1,5 @@
+fn main() -> i32 {
+  i32 x = 300;
+  u8 y = x as u8;
+  return y as i32;
+}

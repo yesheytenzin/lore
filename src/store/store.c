@@ -1881,3 +1881,131 @@ int store_set_budget(Store *s, uint64_t max_bytes) {
   pthread_mutex_unlock(&s->mu);
   return r;
 }
+
+
+/* ---- environment budget parsing -------------------------------------- */
+
+static int store_parse_u64_decimal(const char *s, uint64_t *out) {
+  uint64_t v = 0;
+  if (s == NULL || s[0] == '\0') {
+    return -1;
+  }
+  for (const char *p = s; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9') {
+      return -1;
+    }
+    unsigned d = (unsigned)(*p - '0');
+    if (v > (UINT64_MAX - d) / 10u) {
+      return -1;
+    }
+    v = v * 10u + d;
+  }
+  *out = v;
+  return 0;
+}
+
+static int store_parse_gb_budget(const char *s, uint64_t *out) {
+  const uint64_t gb = 1024ULL * 1024ULL * 1024ULL;
+  uint64_t whole = 0;
+  uint64_t frac = 0;
+  uint64_t scale = 1;
+  int frac_digits = 0;
+  int seen_dot = 0;
+  int any_digit = 0;
+  if (s == NULL || s[0] == '\0') {
+    return -1;
+  }
+  for (const char *p = s; *p != '\0'; p++) {
+    if (*p == '.') {
+      if (seen_dot) {
+        return -1;
+      }
+      seen_dot = 1;
+      continue;
+    }
+    if (*p < '0' || *p > '9') {
+      return -1;
+    }
+    any_digit = 1;
+    unsigned d = (unsigned)(*p - '0');
+    if (!seen_dot) {
+      if (whole > (UINT64_MAX / gb - d) / 10u) {
+        return -1;
+      }
+      whole = whole * 10u + d;
+    } else {
+      if (frac_digits >= 9) {
+        return -1;
+      }
+      frac = frac * 10u + d;
+      scale *= 10u;
+      frac_digits++;
+    }
+  }
+  if (!any_digit) {
+    return -1;
+  }
+  if (whole > UINT64_MAX / gb) {
+    return -1;
+  }
+  uint64_t bytes = whole * gb;
+  uint64_t add = (frac / scale) * gb;
+  uint64_t rem = frac % scale;
+  if (rem > 0u) {
+    add += (rem * gb) / scale;
+  }
+  if (bytes > UINT64_MAX - add) {
+    return -1;
+  }
+  *out = bytes + add;
+  return 0;
+}
+
+int store_env_budget(uint64_t *out, int *specified, char *err, size_t errsz) {
+  if (out != NULL) {
+    *out = 0;
+  }
+  if (specified != NULL) {
+    *specified = 0;
+  }
+  if (err != NULL && errsz > 0) {
+    err[0] = '\0';
+  }
+  const char *bytes_env = getenv("LANG_CACHE_MAX_BYTES");
+  const char *gb_env = getenv("LANG_CACHE_MAX_GB");
+  if (bytes_env != NULL && bytes_env[0] != '\0') {
+    uint64_t v = 0;
+    if (store_parse_u64_decimal(bytes_env, &v) != 0) {
+      if (err != NULL && errsz > 0) {
+        (void)snprintf(err, errsz,
+                       "invalid LANG_CACHE_MAX_BYTES/LANG_CACHE_MAX_GB value");
+      }
+      return -1;
+    }
+    if (out != NULL) {
+      *out = v;
+    }
+    if (specified != NULL) {
+      *specified = 1;
+    }
+    return 0;
+  }
+  if (gb_env != NULL && gb_env[0] != '\0') {
+    uint64_t v = 0;
+    if (store_parse_gb_budget(gb_env, &v) != 0) {
+      if (err != NULL && errsz > 0) {
+        (void)snprintf(err, errsz,
+                       "invalid LANG_CACHE_MAX_BYTES/LANG_CACHE_MAX_GB value");
+      }
+      return -1;
+    }
+    if (out != NULL) {
+      *out = v;
+    }
+    if (specified != NULL) {
+      *specified = 1;
+    }
+    return 0;
+  }
+  return 0;
+}

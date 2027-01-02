@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 LANG = ROOT / "build" / "lang"
 
 MAIN_SOURCE = """\
-struct Mixed {
+copy struct Mixed {
   a: u8,
   b: i16,
   c: i8,
@@ -37,7 +37,7 @@ fn take(m: Mixed) -> i64 {
        + (m.e as i64) + (m.f as i64) + m.g;
 }
 
-fn touch(p: Pinned) -> i32 {
+fn touch(mut p: Pinned) -> i32 {
   view mut i8 va = &mut p.a;
   *va = -5i8;
   view mut u16 vb = &mut p.b;
@@ -398,13 +398,15 @@ def test_traps_and_negatives(tmp: Path) -> None:
         "  box_free(b);\n"
         "  return 0;\n"
         "}\n", encoding="utf-8")
-    od = run([str(LANG), "run", "--layout=decl", str(own_src)])
-    oc = run([str(LANG), "run", "--layout=compact", str(own_src)])
-    check(od.returncode != 0 and oc.returncode == od.returncode and
-          "E0301" in oc.stderr and "E0301" in od.stderr,
-          f"ownership error must match across layouts: "
-          f"decl={od.returncode}/{od.stderr!r} "
-          f"compact={oc.returncode}/{oc.stderr!r}")
+    # Ownership rejection is engine-independent: check/own report E0301 on
+    # the native default path without needing the legacy VM run engine.
+    oc = run([str(LANG), "check", str(own_src)])
+    oo = run([str(LANG), "own", str(own_src)])
+    check(oc.returncode == 1 and oo.returncode == 1 and
+          "E0301" in oc.stderr and "E0301" in oo.stderr,
+          f"ownership error must be reported consistently: "
+          f"check={oc.returncode}/{oc.stderr!r} "
+          f"own={oo.returncode}/{oo.stderr!r}")
 
     riscv_src = tmp / "riscv_struct.lore"
     riscv_src.write_text(

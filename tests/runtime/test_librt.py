@@ -174,6 +174,9 @@ def main():
         "int64_t lang_rt_os_net_connect6(int32_t fd, const LangStr *spec);",
         "int64_t lang_rt_os_net_sendto6(int32_t fd, const LangStr *spec);",
         "void *lang_rt_os_net_recvfrom6(int32_t fd, const LangStr *spec);",
+        "int64_t lang_rt_os_net_unix_socket(int32_t kind);",
+        "int64_t lang_rt_os_net_unix_bind(int32_t fd, const LangStr *path);",
+        "int64_t lang_rt_os_net_unix_connect(int32_t fd, const LangStr *spec);",
     ]
     compact_header = re.sub(r"\s+", " ", header_text)
     for decl in v5_decls:

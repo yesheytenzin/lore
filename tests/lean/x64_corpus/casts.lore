@@ -1,0 +1,15 @@
+fn main() -> i32 {
+  i32 x = 44;
+  u8 y = x as u8;
+  print_u32(y as u32); print_nl();
+  i64 big = 500;
+  i32 narrow = big as i32;
+  print_i32(narrow); print_nl();
+  u32 u = 4000000000u32;
+  u64 wide = u as u64;
+  print_u64(wide); print_nl();
+  i32 s = 5;
+  u16 q = s as u16;
+  print_u32(q as u32); print_nl();
+  return 0;
+}

@@ -1,0 +1,1 @@
+{"schema_version":1,"command":"fix","ok":true,"changed":true,"rule":"self-assignment","files":[{"path":"tests/tools/lint_self_assignment.lore","changed":true}]}

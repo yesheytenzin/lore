@@ -58,6 +58,7 @@ def build_harness(out_path):
         os.path.join("src", "store", "sha256.c"),
         os.path.join("src", "store", "store.c"),
         os.path.join("src", "query", "qe.c"),
+        os.path.join("src", "query", "source_graph.c"),
         os.path.join("src", "tools", "fmt.c"),
         os.path.join("src", "tools", "lint.c"),
         os.path.join("src", "tools", "fix.c"),
@@ -1452,6 +1453,10 @@ def test_query_graph_persistence_and_corruption(binary):
         assert client.wait() == 0
         stderr1 = client.proc.stderr.read().decode("utf-8", "replace")
         assert "corrupt query graph" not in stderr1, stderr1
+        # Both the workspace-summary graph and the shared source-file graph
+        # have persisted their namespace indexes in the same store.
+        graphs = graph_files()
+        assert len(graphs) >= 2, sorted(os.listdir(cache_dir))
     finally:
         client.close()
 
@@ -4618,6 +4623,105 @@ def test_cancellation_tracing_config(binary):
         client2.close()
 
 
+
+def test_self_assignment_code_action_and_cache_budget(binary):
+    workdir = tempfile.mkdtemp(prefix="lang_lsp_budget_")
+    cache_dir = os.path.join(workdir, "cache")
+    env = dict(os.environ)
+    env["LANG_LSP_CACHE"] = cache_dir
+    env["LANG_CACHE_MAX_BYTES"] = "1"
+    uri = "file:///self_action.lore"
+    text = (
+        "fn main() -> i32 {\n"
+        "    i32 x = 5;\n"
+        "    x = x;\n"
+        "    return x;\n"
+        "}\n"
+    )
+    client = Client([binary], env=env)
+    try:
+        client.request(
+            "initialize",
+            {"rootUri": "file://" + workdir, "capabilities": {}},
+        )
+        client.notify("initialized", {})
+        client.notify(
+            "textDocument/didOpen",
+            {
+                "textDocument": {
+                    "uri": uri,
+                    "languageId": "lore",
+                    "version": 1,
+                    "text": text,
+                }
+            },
+        )
+        msg = client.read_message()
+        diags = msg["params"]["diagnostics"]
+        assert [d["code"] for d in diags] == ["W0107"], diags
+        line, char = position_of(text, "x = x")
+        resp = client.request(
+            "textDocument/codeAction",
+            {
+                "textDocument": {"uri": uri},
+                "range": {
+                    "start": {"line": line, "character": char},
+                    "end": {"line": line, "character": char + 5},
+                },
+                "context": {"diagnostics": diags, "only": ["quickfix"]},
+            },
+        )
+        actions = resp["result"]
+        assert len(actions) == 1 and actions[0]["kind"] == "quickfix", actions
+        assert actions[0]["title"] == "Remove self-assignment", actions
+        edit = actions[0]["edit"]["changes"][uri][0]
+        fixed = apply_text_edit(text, edit)
+        assert "x = x;" not in fixed and "return x;" in fixed, fixed
+        # Open two disk-backed workspace files; tiny cache budget evicts the
+        # older summary file while results stay correct and deterministic.
+        paths = []
+        for name, fn in (("liba", "alpha"), ("libb", "beta")):
+            path = os.path.join(workdir, name + ".lore")
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("pub fn %s() -> i32 { return 1; }\n" % fn)
+            paths.append(path)
+        for path, fn in ((paths[0], "alpha"), (paths[1], "beta")):
+            lib_uri = "file://" + path
+            client.notify(
+                "textDocument/didOpen",
+                {
+                    "textDocument": {
+                        "uri": lib_uri,
+                        "languageId": "lore",
+                        "version": 1,
+                        "text": "pub fn %s() -> i32 { return 1; }\n" % fn,
+                    }
+                },
+            )
+            msg = client.read_message()
+            assert msg["method"] == "textDocument/publishDiagnostics", msg
+        sym_a = client.request("workspace/symbol", {"query": "alpha"})["result"]
+        sym_b = client.request("workspace/symbol", {"query": "beta"})["result"]
+        assert any(s["name"] == "alpha" for s in sym_a), sym_a
+        assert any(s["name"] == "beta" for s in sym_b), sym_b
+        # Repeated requests remain deterministic after budget eviction.
+        assert client.request(
+            "workspace/symbol", {"query": "alpha"}
+        )["result"] == sym_a
+        assert client.request(
+            "workspace/symbol", {"query": "beta"}
+        )["result"] == sym_b
+        summaries = [
+            f for f in os.listdir(cache_dir) if f.endswith(".summary")
+        ]
+        assert len(summaries) <= 1, summaries
+        client.request("shutdown")
+        client.notify("exit")
+        assert client.wait() == 0
+    finally:
+        client.close()
+        shutil.rmtree(workdir, ignore_errors=True)
+
 def main():
     workdir = tempfile.mkdtemp(prefix="lang_lsp_", dir="/tmp/opencode"
                                if os.path.isdir("/tmp/opencode") else None)
@@ -4656,6 +4760,7 @@ def main():
             test_cache_invalidation_and_overlays,
             test_cache_disk_edits_rename_delete_restart,
             test_query_graph_persistence_and_corruption,
+            test_self_assignment_code_action_and_cache_budget,
             test_exit_without_shutdown,
             test_oversized_content_length,
             test_missing_content_length,

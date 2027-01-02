@@ -949,6 +949,96 @@ def main() -> int:
                     ".rela.debug_line" not in res.stdout:
                 fail(f"relocatable debug relocs missing: {res.stderr}")
         print("RISC-V direct backend object linking + build target: OK")
+        # Linked direct object exercising aggregates, f64, views and Box cells.
+        ext_src = ROOT / "tests" / "backend" / "fast_arm64_ext.lore"
+        ext_obj = tmp / "ext_rv.o"
+        res = run([LANG, "build", "--backend=riscv64", "--emit=obj",
+                   ext_src, "-o", ext_obj])
+        if res.returncode != 0:
+            fail(f"riscv64 extended object emit failed: {res.stderr}")
+        ext_exe = tmp / "ext_rv.exe"
+        link_cli(ext_exe, [ext_obj], ["--target=riscv64"])
+        want_ext = (b"6\n3\ntrue\n20\n11\n21\n13\n60\ntrue\n")
+        rcx, outx, errx, _ = RV.emulator_run(ext_exe.read_bytes())
+        if rcx != 0 or outx != want_ext or errx != b"":
+            fail(f"linked RISC-V extended execution mismatch: rc={rcx} "
+                 f"out={outx!r} err={errx!r}")
+        qemu_ext = shutil.which("qemu-riscv64-static") or \
+            shutil.which("qemu-riscv64")
+        if qemu_ext is not None:
+            qres = run([qemu_ext, ext_exe])
+            if qres.returncode != 0 or qres.stdout.encode() != want_ext or \
+                    qres.stderr:
+                fail(f"linked RISC-V extended qemu mismatch: "
+                     f"rc={qres.returncode} out={qres.stdout!r} "
+                     f"err={qres.stderr!r}")
+        print("linked RISC-V aggregate/f64/Box/view execution (emulator/qemu): "
+              "OK")
+
+        # Extern "C" ABI: >8 args, str by value, f64 args/returns, str return.
+        clang = shutil.which("clang")
+        if clang is not None:
+            ex_src = tmp / "extern_abi.lore"
+            ex_src.write_text(
+                'extern "C" fn c_sum(a: i64, b: i64, c: i64, d: i64, e: i64, '
+                'f: i64, g: i64, h: i64, i: i64, j: i64) -> i64;\n'
+                'extern "C" fn c_strlen(s: str) -> i64;\n'
+                'extern "C" fn c_fadd(a: f64, b: f64) -> f64;\n'
+                'extern "C" fn c_retstr() -> str;\n'
+                'fn main() -> i32 {\n'
+                '  i64 r = 0; i64 l = 0; f64 f = 0.0; str s = "";\n'
+                '  unchecked "ext" {\n'
+                '    r = c_sum(1,2,3,4,5,6,7,8,9,10);\n'
+                '    l = c_strlen("hello");\n'
+                '    f = c_fadd(2.5, 3.5);\n'
+                '    s = c_retstr();\n'
+                '  }\n'
+                '  print_i64(r); print_nl();\n'
+                '  print_i64(l); print_nl();\n'
+                '  print_i64(f as i64); print_nl();\n'
+                '  print_str(s); print_nl();\n'
+                '  return 0;\n'
+                '}\n', encoding="utf-8")
+            callee_c = tmp / "extern_callee.c"
+            callee_c.write_text(
+                '#include <stdint.h>\n'
+                'typedef struct { const uint8_t *data; uint64_t len; } '
+                'LangStr;\n'
+                'int64_t c_sum(int64_t a,int64_t b,int64_t c,int64_t d,'
+                'int64_t e,int64_t f,int64_t g,int64_t h,int64_t i,'
+                'int64_t j){return a+b+c+d+e+f+g+h+i+j;}\n'
+                'int64_t c_strlen(LangStr s){return (int64_t)s.len;}\n'
+                'double c_fadd(double a,double b){return a+b;}\n'
+                'LangStr c_retstr(void){static const uint8_t d[]="back"; '
+                'LangStr s={d,4}; return s;}\n', encoding="utf-8")
+            ex_obj = tmp / "extern_abi.o"
+            callee_obj = tmp / "extern_callee.o"
+            res = run([LANG, "build", "--backend=riscv64", "--emit=obj",
+                       ex_src, "-o", ex_obj])
+            if res.returncode != 0:
+                fail(f"extern ABI object emit failed: {res.stderr}")
+            res = run([clang, "--target=riscv64-linux-gnu",
+                       "-march=rv64imafd", "-mabi=lp64d", "-ffreestanding",
+                       "-fno-builtin", "-fno-stack-protector", "-mno-relax",
+                       "-O1", "-c", callee_c, "-o", callee_obj])
+            if res.returncode != 0:
+                fail(f"extern C callee compile failed: {res.stderr}")
+            ex_exe = tmp / "extern_abi.exe"
+            link_cli(ex_exe, [ex_obj, callee_obj], ["--target=riscv64"])
+            want_ex = b"55\n5\n6\nback\n"
+            rcx, outx, errx, _ = RV.emulator_run(ex_exe.read_bytes())
+            if rcx != 0 or outx != want_ex or errx != b"":
+                fail(f"extern ABI emulator mismatch: rc={rcx} "
+                     f"out={outx!r} err={errx!r}")
+            qemu_ex = shutil.which("qemu-riscv64-static") or \
+                shutil.which("qemu-riscv64")
+            if qemu_ex is not None:
+                qres = run([qemu_ex, ex_exe])
+                if qres.returncode != 0 or \
+                        qres.stdout.encode() != want_ex or qres.stderr:
+                    fail(f"extern ABI qemu mismatch: rc={qres.returncode} "
+                         f"out={qres.stdout!r} err={qres.stderr!r}")
+            print("RISC-V extern C ABI (>8 args/str/f64) execution: OK")
 
         # 8b. RISC-V TLS Variant I: local-exec/initial-exec/general-dynamic
         #     static + PIE execution, shared dynamic tables, relocatable

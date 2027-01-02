@@ -236,7 +236,11 @@ int lang_build_lean_x64_file_runtime(const char *path, const char *out_path,
     }
     return 2;
   }
-  /* Script exit 1 (invalid IR/Lean failure) and 3 (outside bounded subset)
-   * are compile/backend failures; never fall back to another backend. */
+  if (child == 3) {
+    /* Valid IR outside the bounded verified subset: callers decide between
+     * fail-closed rejection (default) or an explicitly requested fallback. */
+    return 3;
+  }
+  /* Script exit 1 (invalid IR/Lean failure) is a compile/backend failure. */
   return 1;
 }

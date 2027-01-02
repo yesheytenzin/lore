@@ -369,4 +369,78 @@ def HandleTable.Contract (t : HandleTable) : Bool :=
   (t.entries.length == t.cap) &&
   t.entries.all (fun e => decide (e.gen < handleGenMod))
 
+/-! ## Futex wait/wake primitive lifecycle -/
+
+abbrev maxFutexWord : Nat := 2 ^ 32 - 1
+
+/-- A futex word plus the number of parked waiters.  This models the runtime
+`lang_rt_futex_wait`/`lang_rt_futex_wake` syscall wrapper contract, not the
+kernel wait queue. -/
+structure FutexState where
+  word : Nat
+  waiters : Nat
+  deriving DecidableEq, BEq, Repr, Inhabited
+
+def FutexState.WellFormed (s : FutexState) : Prop :=
+  s.word ≤ maxFutexWord ∧ s.waiters ≤ handleMaxSlots
+
+inductive FutexWaitOutcome where
+  | parked (state : FutexState)
+  | mismatch (state : FutexState)
+  | invalid (state : FutexState)
+  deriving DecidableEq, BEq, Repr
+
+/-- Fail-closed model of `FUTEX_WAIT`: out-of-range word/expected fails closed;
+mismatched word returns `-EAGAIN` with unchanged state; matching expected parks
+one waiter. -/
+def futexWait (s : FutexState) (expected : Nat) : FutexWaitOutcome :=
+  if expected > maxFutexWord ∨ s.word > maxFutexWord then .invalid s
+  else if expected = s.word then .parked { s with waiters := s.waiters + 1 }
+  else .mismatch s
+
+inductive FutexWakeOutcome where
+  | woke (count : Nat) (state : FutexState)
+  | invalid (state : FutexState)
+  deriving DecidableEq, BEq, Repr
+
+/-- Fail-closed model of `FUTEX_WAKE`: wakes at most the requested count and at
+most the currently parked waiters, preserving the word and never over-waking. -/
+def futexWake (s : FutexState) (count : Nat) : FutexWakeOutcome :=
+  if s.word > maxFutexWord then .invalid s
+  else
+    let n := min count s.waiters
+    .woke n { s with waiters := s.waiters - n }
+
+/-! ## Startup ABI check and exit-status mapping -/
+
+structure StartupState where
+  linkedAbi : Nat
+  ready : Bool
+  deriving DecidableEq, BEq, Repr, Inhabited
+
+inductive StartupOutcome where
+  | ready (state : StartupState)
+  | abort (state : StartupState)
+  deriving DecidableEq, BEq, Repr
+
+/-- Startup ABI check matching the generated-code/runtime version handshake:
+matching ABI version marks the runtime ready; any mismatch aborts unchanged. -/
+def startupCheck (s : StartupState) : StartupOutcome :=
+  if s.linkedAbi = abiVersion then .ready { s with ready := true }
+  else .abort s
+
+/-- Process exit status for a top-level ABI result (`ok` -> 0, trap -> 101,
+fatal -> 1) matching `RuntimeAbi`'s documented exit code constants. -/
+def exitStatusFor {α : Type} : AbiResult α → Nat
+  | .ok _ => 0
+  | .trap _ => trapExitCode
+  | .fatal _ => fatalExitCode
+
+/-- Raw `exit_group` syscall request `(number, status)` for an architecture. -/
+def exitGroupRequest (arch : Arch) (status : Nat) : Option (Nat × Nat) :=
+  match syscallNumber arch .exitGroup with
+  | some nr => some (nr, status)
+  | none => none
+
+
 end Lore.RuntimeAbiLifecycle

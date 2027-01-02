@@ -6,6 +6,7 @@
 #include "../frontend/diag.h"
 #include "../frontend/lexer.h"
 #include "../frontend/parser.h"
+#include "../query/source_graph.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -18,51 +19,10 @@
 
 void lang_fix_edits_free(LangFixEdit *edits) { free(edits); }
 
-/* Read a whole file. Returns 0 ok, -1 I/O error, -2 too large. */
+/* Read a whole file. Returns 0 ok, -1 I/O error, -2 too large. Reads flow
+ * through the active source query graph or directly when none is active. */
 static int read_whole_file(const char *path, char **out_buf, size_t *out_len) {
-  *out_buf = NULL;
-  *out_len = 0;
-  FILE *f = fopen(path, "rb");
-  if (f == NULL) {
-    return -1;
-  }
-  if (fseek(f, 0, SEEK_END) != 0) {
-    fclose(f);
-    return -1;
-  }
-  long sz = ftell(f);
-  if (sz < 0) {
-    fclose(f);
-    return -1;
-  }
-  if ((unsigned long long)sz > (unsigned long long)LANG_MAX_FILE_SIZE) {
-    fclose(f);
-    return -2;
-  }
-  if (fseek(f, 0, SEEK_SET) != 0) {
-    fclose(f);
-    return -1;
-  }
-  size_t n = (size_t)sz;
-  char *buf = (char *)malloc(n + 1u);
-  if (buf == NULL) {
-    fclose(f);
-    return -1;
-  }
-  size_t got = 0;
-  if (n > 0) {
-    got = fread(buf, 1, n, f);
-  }
-  if (got != n || ferror(f)) {
-    free(buf);
-    fclose(f);
-    return -1;
-  }
-  fclose(f);
-  buf[n] = '\0';
-  *out_buf = buf;
-  *out_len = n;
-  return 0;
+  return lang_sgraph_read_active(path, out_buf, out_len);
 }
 
 static int write_whole_file_atomic(const char *path, const char *data,
@@ -238,6 +198,7 @@ typedef struct FixRuleConfig {
   int unreachable;
   int unused_import;
   int redundant_cast;
+  int self_assignment;
   int deprecated;
   int format;
   const char *canon;
@@ -251,6 +212,7 @@ static int parse_fix_rule(const char *rule, FixRuleConfig *cfg) {
     cfg->unreachable = 1;
     cfg->unused_import = 1;
     cfg->redundant_cast = 1;
+    cfg->self_assignment = 1;
     cfg->deprecated = 1;
     cfg->format = 1;
     cfg->canon = "all";
@@ -281,6 +243,11 @@ static int parse_fix_rule(const char *rule, FixRuleConfig *cfg) {
     cfg->canon = "redundant-cast";
     return 0;
   }
+  if (strcmp(rule, "self-assignment") == 0) {
+    cfg->self_assignment = 1;
+    cfg->canon = "self-assignment";
+    return 0;
+  }
   if (strcmp(rule, "deprecated") == 0 || strcmp(rule, "migration") == 0) {
     cfg->deprecated = 1;
     cfg->canon = "deprecated";
@@ -292,6 +259,7 @@ static int parse_fix_rule(const char *rule, FixRuleConfig *cfg) {
     cfg->unreachable = 1;
     cfg->unused_import = 1;
     cfg->redundant_cast = 1;
+    cfg->self_assignment = 1;
     cfg->deprecated = 1;
     cfg->canon = "lint";
     return 0;
@@ -322,6 +290,9 @@ static int finding_selected(const FixRuleConfig *cfg, const char *code) {
   }
   if (strcmp(code, "W0106") == 0) {
     return cfg->redundant_cast;
+  }
+  if (strcmp(code, "W0107") == 0) {
+    return cfg->self_assignment;
   }
   if (strcmp(code, "W0200") == 0) {
     return cfg->deprecated;
@@ -583,6 +554,7 @@ int lang_fix_file(const char *path, const char *rule, int check, int write,
     return 2;
   }
   const char *canon_rule = cfg.canon;
+  lang_lint_source_cache_begin();
 
   char *src = NULL;
   size_t len = 0;
@@ -599,11 +571,13 @@ int lang_fix_file(const char *path, const char *rule, int check, int write,
     (void)lang_diag_set(&d, "E0001", path, sp,
                         "file exceeds maximum size (256 MiB)");
     emit_diag_error(path, NULL, 0, &d, canon_rule, json);
+    lang_lint_source_cache_end();
     return 1;
   }
   if (rr != 0) {
     fprintf(stderr, "lang: error: cannot read '%s': %s\n", path,
             strerror(errno));
+    lang_lint_source_cache_end();
     return 2;
   }
 
@@ -613,7 +587,8 @@ int lang_fix_file(const char *path, const char *rule, int check, int write,
   int cur_owned = 0;
 
   if (cfg.unused_value || cfg.unused_local || cfg.unreachable ||
-      cfg.unused_import || cfg.redundant_cast || cfg.deprecated) {
+      cfg.unused_import || cfg.redundant_cast || cfg.self_assignment ||
+      cfg.deprecated) {
     int loop_rc = 0;
     int lrc = apply_lint_fixes_loop(&cfg, path, &cur, &cur_len, &cur_owned,
                                     json, &loop_rc);
@@ -622,6 +597,7 @@ int lang_fix_file(const char *path, const char *rule, int check, int write,
         free(cur);
       }
       free(src);
+      lang_lint_source_cache_end();
       return lrc;
     }
   }
@@ -648,6 +624,7 @@ int lang_fix_file(const char *path, const char *rule, int check, int write,
         free(cur);
       }
       free(src);
+      lang_lint_source_cache_end();
       return 1;
     }
     if (cur_owned) {
@@ -681,5 +658,6 @@ int lang_fix_file(const char *path, const char *rule, int check, int write,
     free(cur);
   }
   free(src);
+  lang_lint_source_cache_end();
   return rc;
 }

@@ -29,12 +29,14 @@ from __future__ import annotations
 import argparse
 import fcntl
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,6 +52,8 @@ SUBSET_MARKERS = (
     "unsupported CALL_BUILTIN id",
     "unknown type kind",
     "unknown instruction opcode",
+    "outside the aggregate subset",
+    "outside the memory subset",
 )
 
 # Dependency order is topological for the modules imported by RealBackendX64.
@@ -58,8 +62,29 @@ LEAN_DEPS = (
     "SemanticsExtended.lean",
     "SafetyExtended.lean",
     "ValidateExtendedCore.lean",
+    "AggregateSemantics.lean",
+    "AggregateSafety.lean",
+    "ValidateAggregateCore.lean",
+    "MemoryIrSemantics.lean",
+    "MemoryIrSafety.lean",
+    "ValidateMemoryCore.lean",
     "ElfX64Core.lean",
     "RealBackendX64.lean",
+)
+
+# Bump when the cached emitted-ELF format or validation pipeline changes.
+RESULT_CACHE_FORMAT = "lean-x64-result-v1"
+
+# Independent dependency levels compiled in parallel after the previous level
+# finishes; LEAN_DEPS above remains the deterministic key/hash order.
+LEAN_DEP_LEVELS = (
+    ("IrJson.lean", "SemanticsExtended.lean", "AggregateSemantics.lean",
+     "MemoryIrSemantics.lean"),
+    ("SafetyExtended.lean", "AggregateSafety.lean", "MemoryIrSafety.lean",
+     "ElfX64Core.lean"),
+    ("ValidateExtendedCore.lean", "ValidateAggregateCore.lean",
+     "ValidateMemoryCore.lean"),
+    ("RealBackendX64.lean",),
 )
 
 
@@ -106,6 +131,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                          "<repo>/build/lean-x64-cache)")
     ap.add_argument("--keep-ir", metavar="FILE",
                     help="also write the consumed lore-ir JSON to FILE")
+    ap.add_argument("--no-cache", action="store_true",
+                    help="bypass the emitted-ELF result cache (Lean "
+                         "dependency .olean cache is still content-addressed)")
+    ap.add_argument("--cache-report", metavar="FILE", default=None,
+                    help="write a deterministic JSON result-cache receipt")
     args = ap.parse_args(argv)
     if args.source_pos is not None and args.source_opt is not None:
         ap.error("provide SOURCE or --source, not both")
@@ -125,6 +155,49 @@ def pinned_version(proofs_dir: Path) -> str:
     if not match:
         fail(2, f"cannot parse pinned Lean toolchain from {toolchain}: {text!r}")
     return match.group(1)
+
+
+def lean_version_cached(exe: Path, cache_root: Path | None) -> str | None:
+    if not exe.is_file() or not os.access(exe, os.X_OK):
+        return None
+    try:
+        st = exe.stat()
+    except OSError:
+        return None
+    identity = {
+        "mtime_ns": st.st_mtime_ns,
+        "ctime_ns": st.st_ctime_ns,
+        "size": st.st_size,
+        "ino": st.st_ino,
+    }
+    cache_path = cache_root / "lean-version-cache.json" if cache_root else None
+    entries: dict[str, dict] = {}
+    if cache_path is not None and cache_path.is_file():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                entries = loaded
+        except (OSError, ValueError):
+            entries = {}
+    key = str(exe.resolve())
+    hit = entries.get(key)
+    if isinstance(hit, dict) and all(hit.get(k) == v for k, v in identity.items()):
+        version = hit.get("version")
+        if isinstance(version, str):
+            return version
+    version = lean_version(exe)
+    if version is not None and cache_path is not None:
+        entries[key] = {**identity, "version": version}
+        try:
+            cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache_path.with_name(
+                f".{cache_path.name}.tmp-{os.getpid()}")
+            tmp.write_text(json.dumps(entries, sort_keys=True) + "\n",
+                           encoding="utf-8")
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+    return version
 
 
 def lean_version(exe: Path) -> str | None:
@@ -159,12 +232,13 @@ def proof_audit_pinned_lean() -> Path | None:
     return Path(value[-1]) if value else None
 
 
-def resolve_lean(args: argparse.Namespace, proofs_dir: Path) -> Path:
+def resolve_lean(args: argparse.Namespace, proofs_dir: Path,
+                 cache_root: Path | None = None) -> Path:
     want = pinned_version(proofs_dir)
     explicit = args.lean or os.environ.get("LANG_LEAN") or os.environ.get("LEAN")
     if explicit:
         candidate = Path(explicit)
-        got = lean_version(candidate)
+        got = lean_version_cached(candidate, cache_root)
         if got is None:
             fail(2, f"Lean executable '{explicit}' is missing or not "
                     f"executable (pinned toolchain requires {want})")
@@ -185,20 +259,35 @@ def resolve_lean(args: argparse.Namespace, proofs_dir: Path) -> Path:
         elan_home / "toolchains" / f"leanprover--lean4---v{want}" / "bin" /
         "lean",
     ))
-    pinned = proof_audit_pinned_lean()
-    if pinned is not None:
-        candidates.append(("pinned toolchain", pinned))
-
     seen: set[str] = set()
-    for label, candidate in candidates:
-        key = str(candidate)
-        if key in seen:
-            continue
-        seen.add(key)
-        got = lean_version(candidate)
-        if got == want:
-            return candidate
-        tried.append(f"{label}: {candidate} ({got or 'missing/unusable'})")
+    pinned_checked = False
+
+    def try_candidates() -> Path | None:
+        nonlocal pinned_checked
+        for label, candidate in candidates:
+            key = str(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
+            got = lean_version_cached(candidate, cache_root)
+            if got == want:
+                return candidate
+            tried.append(f"{label}: {candidate} ({got or 'missing/unusable'})")
+        if not pinned_checked:
+            pinned_checked = True
+            pinned = proof_audit_pinned_lean()
+            if pinned is not None and str(pinned) not in seen:
+                candidates.append(("pinned toolchain", pinned))
+                got = lean_version_cached(pinned, cache_root)
+                if got == want:
+                    return pinned
+                tried.append(
+                    f"pinned toolchain: {pinned} ({got or 'missing/unusable'})")
+        return None
+
+    found = try_candidates()
+    if found is not None:
+        return found
     fail(2, f"no pinned Lean {want} executable found; tried "
             + "; ".join(tried) + ". Set LANG_LEAN or --lean.")
     raise AssertionError("unreachable")
@@ -231,17 +320,27 @@ def prepare_oleans(lean: Path, proofs_dir: Path, cache_root: Path) -> Path:
             tmp.mkdir(parents=True)
             env = os.environ.copy()
             env["LEAN_PATH"] = str(tmp)
+
+            def compile_one(name: str):
+                out = tmp / (Path(name).stem + ".olean")
+                return subprocess.run(
+                    [str(lean), "-o", str(out), name],
+                    cwd=str(proofs_dir), env=env, text=True,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                )
+
             try:
-                for name in LEAN_DEPS:
-                    out = tmp / (Path(name).stem + ".olean")
-                    proc = subprocess.run(
-                        [str(lean), "-o", str(out), name],
-                        cwd=str(proofs_dir), env=env, text=True,
-                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                    )
-                    if proc.returncode != 0:
-                        fail(2, f"failed to compile Lean dependency {name}: "
-                                f"{(proc.stderr or proc.stdout).strip()}")
+                workers = max(1, min(4, os.cpu_count() or 1))
+                for level in LEAN_DEP_LEVELS:
+                    with ThreadPoolExecutor(max_workers=workers) as pool:
+                        futures = [(name, pool.submit(compile_one, name))
+                                   for name in level]
+                        for name, future in futures:
+                            proc = future.result()
+                            if proc.returncode != 0:
+                                fail(2, f"failed to compile Lean "
+                                        f"dependency {name}: "
+                                        f"{(proc.stderr or proc.stdout).strip()}")
                 wrapper = tmp / "lean_x64_cli.lean"
                 wrapper.write_text("import RealBackendX64\n",
                                    encoding="utf-8")
@@ -325,8 +424,76 @@ def verify_elf_bytes(data: bytes) -> None:
                 f"expected static x86-64 ET_EXEC")
 
 
+def result_cache_enabled(args: argparse.Namespace) -> bool:
+    if getattr(args, "no_cache", False):
+        return False
+    env = os.environ.get("LANG_LEAN_BACKEND_CACHE", "").strip().lower()
+    if env in ("0", "false", "off", "no", "disabled", "none"):
+        return False
+    return True
+
+
+def result_cache_key(oleans: Path, ir_path: Path) -> str:
+    digest = hashlib.sha256()
+    digest.update(RESULT_CACHE_FORMAT.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(oleans.name.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(ir_path.read_bytes())
+    return digest.hexdigest()
+
+
+def report_cache(path: str | None, *, status: str, key: str,
+                 artifact: bytes | None = None, detail: str = "") -> None:
+    if path is None:
+        return
+    payload = {
+        "schema_version": 1,
+        "format": RESULT_CACHE_FORMAT,
+        "status": status,
+        "key": key,
+        "artifact_sha256": (
+            hashlib.sha256(artifact).hexdigest() if artifact is not None
+            else None),
+        "artifact_size": len(artifact) if artifact is not None else None,
+        "detail": detail,
+    }
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name(f".{out.name}.tmp-{os.getpid()}")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                   encoding="utf-8")
+    os.replace(tmp, out)
+
+
+def install_executable(output: Path, data: bytes) -> None:
+    parent = output.parent if str(output.parent) else Path(".")
+    if not parent.is_dir():
+        fail(2, f"output directory does not exist: {parent}")
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=".lean-x64-", suffix=".elf",
+                                        dir=str(parent))
+        os.close(fd)
+    except OSError as exc:
+        fail(2, f"cannot create temporary output in {parent}: {exc}")
+    tmp_out = Path(tmp_name)
+    try:
+        try:
+            tmp_out.write_bytes(data)
+            os.chmod(tmp_out, 0o755)
+            os.replace(tmp_out, output)
+        except OSError as exc:
+            fail(2, f"cannot install executable {output}: {exc}")
+    finally:
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
+
+
 def compile_lean(lean: Path, proofs_dir: Path, oleans: Path, ir_path: Path,
-                 output: Path) -> int:
+                 output: Path) -> bytes:
     backend = proofs_dir / "RealBackendX64.lean"
     if not backend.is_file():
         fail(2, f"missing Lean backend source: {backend}")
@@ -368,7 +535,7 @@ def compile_lean(lean: Path, proofs_dir: Path, oleans: Path, ir_path: Path,
             os.replace(tmp_out, output)
         except OSError as exc:
             fail(2, f"cannot install executable {output}: {exc}")
-        return len(data)
+        return data
     finally:
         if tmp_out.exists():
             tmp_out.unlink()
@@ -401,9 +568,39 @@ def main(argv: list[str]) -> int:
         tmp_ir = Path(td) / "module.ir.json" if args.source is not None else None
         keep_ir = Path(args.keep_ir) if args.keep_ir else None
         ir_path = emit_ir(args, tmp_ir, keep_ir)
-        lean = resolve_lean(args, proofs_dir)
+        lean = resolve_lean(args, proofs_dir, cache_root)
         oleans = prepare_oleans(lean, proofs_dir, cache_root)
-        compile_lean(lean, proofs_dir, oleans, ir_path, output)
+        key = result_cache_key(oleans, ir_path)
+        if not result_cache_enabled(args):
+            data = compile_lean(lean, proofs_dir, oleans, ir_path, output)
+            report_cache(args.cache_report, status="bypass", key=key,
+                         artifact=data,
+                         detail="disabled by --no-cache or environment")
+            return 0
+        results_dir = cache_root / "results"
+        cached = results_dir / f"{key}.elf"
+        if cached.is_file():
+            try:
+                data = cached.read_bytes()
+                verify_elf_bytes(data)
+                install_executable(output, data)
+                report_cache(args.cache_report, status="hit", key=key,
+                             artifact=data)
+                return 0
+            except (OSError, BackendFailure):
+                try:
+                    cached.unlink()
+                except OSError:
+                    pass
+        data = compile_lean(lean, proofs_dir, oleans, ir_path, output)
+        try:
+            results_dir.mkdir(parents=True, exist_ok=True)
+            tmp_cached = results_dir / f".{key}.tmp-{os.getpid()}"
+            tmp_cached.write_bytes(data)
+            os.replace(tmp_cached, cached)
+        except OSError as exc:
+            fail(2, f"cannot write result cache entry in {results_dir}: {exc}")
+        report_cache(args.cache_report, status="miss", key=key, artifact=data)
     return 0
 
 

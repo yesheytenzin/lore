@@ -12,8 +12,8 @@ for f in RuntimeAbi.lean RuntimeAbiSafety.lean; do
 done
 
 guards="$(grep -c '^#guard ' "$lean_dir/RuntimeAbi.lean" "$lean_dir/RuntimeAbiSafety.lean" | awk -F: '{s+=$2} END {print s}')"
-if [ "$guards" -lt 90 ]; then
-  echo "error: expected at least 90 executable #guard checks, found $guards" >&2
+if [ "$guards" -lt 120 ]; then
+  echo "error: expected at least 120 executable #guard checks, found $guards" >&2
   exit 1
 fi
 
@@ -138,6 +138,8 @@ open Lore.RuntimeAbi
 #check @abiLayout_arg_callee_disjoint
 #check @abiLayout_x64_layout
 #check @abiLayout_arm64_layout
+#check @abiLayout_riscv64_layout
+#check @riscv64_syscall_numbers
 #check @strDescriptor_layout
 #check @x64_syscall_write
 #check @arm64_syscall_write

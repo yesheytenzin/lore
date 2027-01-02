@@ -40,7 +40,8 @@ a service/provider declaration (`service Name { ... }`, `provider Name :
 Service { ... }`); they remain usable as local or parameter names elsewhere.
 `requires`,
 `ensures`, `invariant`, and `decreases` are contextual identifiers for
-contracts. `spawn` is contextual before a function-call expression
+contracts; `fails` is contextual after a function return type for the
+`fails { E1, E2 }` error-set annotation and remains usable elsewhere. `spawn` is contextual before a function-call expression
 (`spawn f(args)`) and `scope` is contextual before a `{` block (`scope { ... }`);
 both remain usable as ordinary identifiers elsewhere. `use` is contextual at
 the start of a top-level import declaration

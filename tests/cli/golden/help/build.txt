@@ -10,7 +10,8 @@ options:
   --no-cache                disable build cache reads and writes
   --cache-dir DIR           set build cache directory
   --cache-report PATH       write deterministic cache report JSON
-  --backend=direct|arm64|fast|llvm|riscv64|lean-x64
+  --backend=direct|arm64|fast|llvm|riscv64|lean-x64|auto
+          [--fallback=native|direct|fast|none]
   --emit=ir|ir-json|asm|obj|elf|pie|shared|c-header
   --min-size                enable size-focused passes
   --layout=decl|compact     select aggregate layout mode

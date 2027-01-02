@@ -830,7 +830,7 @@ partial def runLoop (m : Module) (fnIdx : Nat) (fn : Function)
           let a ← needStr m fn pc "str_concat" (← arg 0)
           let b ← needStr m fn pc "str_concat" (← arg 1)
           next { st1 with stack := st1.stack.push (.str (a ++ b) 7) }
-      | 65 => -- contract check
+      | 73 => -- contract check
         if args.size != 1 then failArity 1 else
           let bits ← needScalar m fn pc "contract" (← arg 0)
           if bits == 0 then pure (trapFrame st1 101 trapMsgContract)

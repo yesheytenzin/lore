@@ -4854,7 +4854,10 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
     case LIR_B_OS_NET_BIND6:
     case LIR_B_OS_NET_CONNECT6:
     case LIR_B_OS_NET_SENDTO6:
-    case LIR_B_OS_NET_RECVFROM6: {
+    case LIR_B_OS_NET_RECVFROM6:
+    case LIR_B_OS_NET_UNIX_SOCKET:
+    case LIR_B_OS_NET_UNIX_BIND:
+    case LIR_B_OS_NET_UNIX_CONNECT: {
       const char *sym = lang_ir_os_builtin_symbol(b);
       if (argc > 0u) {
         emit_load_stack(g, base, A64_X0);

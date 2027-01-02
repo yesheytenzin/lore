@@ -504,6 +504,42 @@ fn main() -> i32 { f64 x = 1.0 / 0.0; print_i64(x as i64); return 0; }
             rg = run_exe(neg_exe)
             check(rg.returncode == 0 and rg.stdout == "-5\n",
                   f"imm32 movq constant mismatch {flags}: {rg!r}")
+        # Shorter exact immediate encodings apply in optimized and debug builds
+        # (movl for zero-extended u32 constants, sign-extending movq imm32 for
+        # negative int32 values, movabsq only when the full 64-bit constant is
+        # needed); all values must still round-trip exactly.
+        imm_src = os.path.join(tmp, "imm_forms.lore")
+        with open(imm_src, "w", encoding="utf-8") as fh:
+            fh.write(
+                "fn main() -> i32 {\n"
+                "  i64 a = 0;\n"
+                "  i64 b = 255;\n"
+                "  u64 m = 18446744073709551611u64;\n"
+                "  u64 d = 4886718345u64;\n"
+                "  print_i64(a); print_nl();\n"
+                "  print_i64(b); print_nl();\n"
+                "  print_u64(m); print_nl();\n"
+                "  print_u64(d); print_nl();\n"
+                "  return 0;\n"
+                "}\n")
+        for flags in (("-O0",), ("-O1",)):
+            asm_p = run([LANG, "build", "--backend=direct", *flags,
+                         "--emit=asm", imm_src])
+            check(asm_p.returncode == 0, f"imm asm failed {flags}: {asm_p.stderr}")
+            check("movl $0x0," in asm_p.stdout and
+                  "movl $0xff," in asm_p.stdout,
+                  f"expected short movl zero-extended constants {flags}")
+            check("movq $-5," in asm_p.stdout,
+                  f"expected sign-extending movq immediate {flags}")
+            check("movabsq $0x123456789," in asm_p.stdout,
+                  f"expected movabsq for 64-bit constant {flags}")
+            imm_exe = os.path.join(tmp, "imm_exe_" + "_".join(flags))
+            build(imm_src, imm_exe, *flags)
+            ri = run_exe(imm_exe)
+            check(ri.returncode == 0 and
+                  ri.stdout ==
+                  "0\n255\n18446744073709551611\n4886718345\n",
+                  f"immediate encoding parity mismatch {flags}: {ri!r}")
 
         # Compile-time service provider substitution across VM/direct/LLVM/fast.
         eff_src = os.path.join(ROOT, "tests/backend/effects_services.lore")

@@ -43,8 +43,8 @@ def main():
         sys.exit(2)
     cmd = args[0]
     if cmd == "run":
-        source = args[1]
-        log("run vm " + source)
+        source = args[-1]
+        log("run " + " ".join(args[1:-1] + [source]))
         if mode == "compile":
             fail_compile(source)
         sys.stdout.write("ok\n")
@@ -213,7 +213,7 @@ def main() -> int:
         assert res.returncode == 0, res
         log = log_path.read_text(encoding="utf-8")
         assert "build llvm" in log and "/tests/vm/hello.lore" in log, log
-        assert "run vm" in log, log
+        assert "run --vm" in log, log
         assert "conformance" not in log and "differential/corpus" not in log, log
         checks += 1
 
@@ -267,10 +267,22 @@ def main() -> int:
                 assert "differential: OK" in res.stdout, res.stdout
                 checks += 1
 
-        res = run_check(
-            [sys.executable, str(RUN_DIFF), "--bin", str(REAL_LANG),
-             "--pair", "vm-direct", "--corpus", "vm"])
-        assert "differential: OK" in res.stdout, res.stdout
+        ver = json.loads(subprocess.run(
+            [str(REAL_LANG), "version", "--json"], text=True,
+            stdout=subprocess.PIPE, check=True).stdout)
+        if ver.get("vm_available"):
+            res = run_check(
+                [sys.executable, str(RUN_DIFF), "--bin", str(REAL_LANG),
+                 "--pair", "vm-direct", "--corpus", "vm"])
+            assert "differential: OK" in res.stdout, res.stdout
+        else:
+            vm_fail = subprocess.run(
+                [sys.executable, str(RUN_DIFF), "--bin", str(REAL_LANG),
+                 "--pair", "vm-direct", str(ROOT / "tests" / "vm" / "hello.lore")],
+                cwd=str(ROOT), text=True, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE)
+            assert vm_fail.returncode == 1 and "VM engine is not available" in \
+                (vm_fail.stdout + vm_fail.stderr), (vm_fail.returncode, vm_fail.stderr)
         checks += 1
 
     print(f"test_differential: {checks} checks passed")

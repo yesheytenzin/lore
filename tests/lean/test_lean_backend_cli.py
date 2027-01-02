@@ -26,6 +26,15 @@ LANG = ROOT / "build" / "lang"
 FIB = ROOT / "tests" / "vm" / "fib.lore"
 CHECKS = 0
 
+UNSUPPORTED_SUBSET = (
+    'fn main() -> i32 {\n'
+    '  str a = "x";\n'
+    '  str b = "y";\n'
+    '  str c = a + b;\n'
+    '  return 0;\n'
+    '}\n'
+)
+
 
 def check(cond, msg):
     global CHECKS
@@ -118,16 +127,90 @@ def main() -> int:
               f"unexpected isolated executable output: {rp!r}")
 
         # Script failure: unsupported IR feature (exit 3, loud, no output).
-        f64 = tmp / "unsupported_f64.lore"
-        f64.write_text("fn main() -> i32 { f64 x = 1.5; return 0; }\n",
-                       encoding="utf-8")
+        unsup = tmp / "unsupported_subset.lore"
+        unsup.write_text(UNSUPPORTED_SUBSET, encoding="utf-8")
         bad_out = tmp / "unsupported.elf"
-        p = run([sys.executable, SCRIPT, f64, "-o", bad_out,
+        p = run([sys.executable, SCRIPT, unsup, "-o", bad_out,
                  "--lang", LANG])
         expect_rc(p, 3, "rejected unsupported IR",
                   "outside the bounded Lean x86-64 backend subset")
         check(not bad_out.exists(),
               "failed Lean backend left an output artifact")
+
+        # Script success: f64/casts/arrays/structs/enums/memory are supported.
+        supported_cases = {
+            "f64": (
+                "fn main() -> i32 { f64 x = 1.5; print_bool(x > 1.0); "
+                "print_nl(); return 0; }\n",
+                "true\n"),
+            "array": (
+                "fn main() -> i32 { i32[3] a = [1, 2, 3]; "
+                "print_i32(a[1]); print_nl(); return 0; }\n",
+                "2\n"),
+            "struct": (
+                "struct P { x: i32, y: i64 }\n"
+                "fn main() -> i32 { P p = P(3, 4); p.x = 7; "
+                "print_i32(p.x); print_nl(); return 0; }\n",
+                "7\n"),
+            "memory": (
+                "fn main() -> i32 { Box[i32] b = box(1); *b = 7; "
+                "print_i32(*b); print_nl(); box_free(b); return 0; }\n",
+                "7\n"),
+        }
+        for name, (text, want) in supported_cases.items():
+            src = tmp / f"supported_{name}.lore"
+            src.write_text(text, encoding="utf-8")
+            out = tmp / f"supported_{name}.elf"
+            p = run([sys.executable, SCRIPT, src, "-o", out,
+                     "--lang", LANG])
+            expect_rc(p, 0)
+            verify_elf(out)
+            rp = run([out])
+            check(rp.returncode == 0 and rp.stdout == want,
+                  f"{name} supported case mismatch: {rp!r}")
+
+        # Result cache: miss then hit, corrupt entry recovery, bypass.
+        cache_dir = tmp / "result-cache"
+        rep1 = tmp / "rep1.json"
+        rep2 = tmp / "rep2.json"
+        rep3 = tmp / "rep3.json"
+        rep4 = tmp / "rep4.json"
+        c1 = tmp / "cached1.elf"
+        c2 = tmp / "cached2.elf"
+        c3 = tmp / "cached3.elf"
+        c4 = tmp / "cached4.elf"
+        p = run([sys.executable, SCRIPT, "--source", FIB, "-o", c1,
+                 "--lang", LANG, "--cache-dir", cache_dir,
+                 "--cache-report", rep1])
+        expect_rc(p, 0)
+        r1 = json.loads(rep1.read_text(encoding="utf-8"))
+        check(r1["status"] == "miss" and r1["artifact_size"] > 0, r1)
+        p = run([sys.executable, SCRIPT, "--source", FIB, "-o", c2,
+                 "--lang", LANG, "--cache-dir", cache_dir,
+                 "--cache-report", rep2])
+        expect_rc(p, 0)
+        r2 = json.loads(rep2.read_text(encoding="utf-8"))
+        check(r2["status"] == "hit" and r2["key"] == r1["key"] and
+              r2["artifact_sha256"] == r1["artifact_sha256"], r2)
+        check(c1.read_bytes() == c2.read_bytes(),
+              "result cache hit changed ELF bytes")
+        cached_files = list((cache_dir / "results").glob("*.elf"))
+        check(len(cached_files) == 1, f"unexpected cache files {cached_files}")
+        cached_files[0].write_bytes(b"corrupt")
+        p = run([sys.executable, SCRIPT, "--source", FIB, "-o", c3,
+                 "--lang", LANG, "--cache-dir", cache_dir,
+                 "--cache-report", rep3])
+        expect_rc(p, 0)
+        r3 = json.loads(rep3.read_text(encoding="utf-8"))
+        check(r3["status"] == "miss", r3)
+        p = run([sys.executable, SCRIPT, "--source", FIB, "-o", c4,
+                 "--lang", LANG, "--cache-dir", cache_dir,
+                 "--cache-report", rep4, "--no-cache"])
+        expect_rc(p, 0)
+        r4 = json.loads(rep4.read_text(encoding="utf-8"))
+        check(r4["status"] == "bypass", r4)
+        check(c4.read_bytes() == c1.read_bytes(),
+              "--no-cache output changed ELF bytes")
 
         # Script failure: malformed ir-json input.
         malformed = tmp / "malformed.json"
@@ -185,10 +268,52 @@ def main() -> int:
 
         # CLI failure: unsupported features fail loudly with no fallback.
         cli_bad = tmp / "cli_unsupported.elf"
-        p = run([LANG, "build", "--backend=lean-x64", f64, "-o", cli_bad])
+        p = run([LANG, "build", "--backend=lean-x64", unsup, "-o", cli_bad])
         expect_rc(p, 1, "outside the bounded Lean x86-64 backend subset")
         check(not cli_bad.exists(),
               "failed lean-x64 CLI build left an output artifact")
+
+        # CLI: auto selects the verified Lean backend for supported programs.
+        auto_exe = tmp / "fib.auto.elf"
+        p = run([LANG, "build", "--backend=auto", FIB, "-o", auto_exe])
+        expect_rc(p, 0)
+        verify_elf(auto_exe)
+        check(auto_exe.read_bytes() == cli_exe.read_bytes(),
+              "--backend=auto output differs from verified lean-x64 output")
+        rp = run([auto_exe])
+        check(rp.returncode == 0 and rp.stdout == "55\n",
+              f"unexpected auto executable output: {rp!r}")
+
+        # CLI: auto fails closed without explicit fallback, and falls back
+        # natively only when explicitly requested.
+        auto_bad = tmp / "auto_unsupported.elf"
+        p = run([LANG, "build", "--backend=auto", unsup, "-o", auto_bad])
+        expect_rc(p, 1, "outside the bounded Lean x86-64 backend subset")
+        check(not auto_bad.exists(),
+              "failed auto build without fallback left an output")
+        auto_fb = tmp / "auto_fallback.elf"
+        p = run([LANG, "build", "--backend=auto", "--fallback=native",
+                 unsup, "-o", auto_fb])
+        expect_rc(p, 0)
+        verify_elf(auto_fb)
+        rp = run([auto_fb])
+        check(rp.returncode == 0,
+              f"fallback executable failed: {rp!r}")
+        p = run([LANG, "build", "--backend=auto", "--fallback=none",
+                 unsup, "-o", tmp / "auto_none.elf"])
+        expect_rc(p, 1, "outside the bounded Lean x86-64 backend subset")
+        p = run([LANG, "build", "--backend=direct", "--fallback=native",
+                 FIB, "-o", tmp / "bad_fb.elf"])
+        expect_rc(p, 2, "only valid with --backend=auto")
+        p = run([LANG, "build", "--backend=auto", "--fallback=weird",
+                 FIB, "-o", tmp / "bad_fb2.elf"])
+        expect_rc(p, 2, "unknown --fallback value")
+        p = run([LANG, "build", "--backend=auto", "--emit=ir-json",
+                 FIB, "-o", tmp / "auto_ir.json"])
+        expect_rc(p, 0)
+        p = run([LANG, "build", "--backend=auto", "--emit=obj", FIB,
+                 "-o", tmp / "auto.o"])
+        expect_rc(p, 2, "not supported with --backend=lean-x64/auto")
 
         # CLI failure: rejected option combinations are exit 2.
         p = run([LANG, "build", "--backend=lean-x64", "--emit=obj", FIB,

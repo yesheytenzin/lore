@@ -7,7 +7,9 @@ commands:
   check [--json] [--jobs N] [--no-cache] <path>
                                    lex/parse/typecheck file or package
   own [--json] <file>              ownership/origin/linearity check
-  run [--json] <file>              execute on the VM (traps exit 101)
+  run [--json] [--vm|--native] <file> [args...]
+                                   execute natively (direct; traps exit 101;
+                                   --vm selects the opt-in legacy VM)
   build [-O0..-O3] [--jobs N] [--no-cache] [--cache-dir DIR]
         [--cache-report PATH] [--backend=direct|arm64|fast|llvm|riscv64|lean-x64] [--emit=ir|ir-json|asm|obj|elf|pie|shared|c-header]
         (fast accepts --target=x86_64|aarch64; aarch64 selects the fast ARM64 slice)
@@ -102,10 +104,11 @@ commands:
   test [--json] [--vm|--native|--engine=vm|native] [--filter SUBSTR]
        [--layout=decl|compact] [--seed N]
        [--list] [--changed|--all] [--cache-dir DIR] <file.lore>...
-                                   run in-language tests (VM or direct
-                                   native executable); --list prints
-                                   selected tests, --changed skips tests
-                                   whose source/import receipt is unchanged
+                                   run in-language tests (native direct
+                                   default; opt-in legacy VM); --list
+                                   prints selected tests, --changed skips
+                                   tests whose source/import receipt is
+                                   unchanged
   test [--json] [dirs...]          conformance runner (delegates)
   stdlib-cache <build|verify|list> [--json] [options]
                                    precompiled stdlib interface cache

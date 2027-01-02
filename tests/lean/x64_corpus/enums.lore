@@ -1,0 +1,16 @@
+enum E { A(i32), B, C }
+fn value(e: E) -> i32 {
+  i32 r = 0;
+  match e {
+    E::A(v) => { r = v; }
+    E::B => { r = 1; }
+    E::C => { r = 2; }
+  }
+  return r;
+}
+fn main() -> i32 {
+  E a = E::A(4);
+  E b = E::B;
+  E c = E::C;
+  return value(a) * 100 + value(b) * 10 + value(c);
+}

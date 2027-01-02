@@ -1,0 +1,153 @@
+import std::compress;
+import std::text;
+
+fn drain_valid(frame: str, step: usize) -> bool {
+  compress::ZstdDecoder d = compress::zstd_decoder_init();
+  usize i = 0usize;
+  while i < str_len(frame) {
+    usize rem = str_len(frame) - i;
+    usize take = step;
+    if take > rem { take = rem; }
+    d = compress::zstd_decoder_update(d, text::slice(frame, i, take));
+    if compress::zstd_decoder_error(d) != compress::COMPRESS_OK {
+      return false;
+    }
+    i = i + take;
+  }
+  return compress::zstd_decoder_is_valid(d) &&
+         compress::zstd_decoder_final(d) == compress::zstd_decompress(frame);
+}
+
+fn grow(s: str, total: i32) -> str {
+  str out = text::slice(s, 0usize, str_len(s));
+  i32 have = 1;
+  while have * 2 <= total {
+    out = str_concat(out, out);
+    have = have * 2;
+  }
+  while have < total {
+    out = str_concat(out, s);
+    have = have + 1;
+  }
+  return out;
+}
+
+fn main() -> i32 {
+  // Incremental encoder across chunk boundaries and multi-block input.
+  str payload = "";
+  i32 i = 0;
+  while i < 120 {
+    payload = str_concat(payload, "stream-zstd-block-payload-0123456789\n");
+    i = i + 1;
+  }
+  compress::ZstdEncoder enc = compress::zstd_encoder_init();
+  str prefix = compress::zstd_encoder_output(enc);
+  print_bool(str_len(prefix) > 0usize &&
+             compress::zstd_encoder_error(enc) == compress::COMPRESS_OK);
+  print_nl();
+  usize cut = 0usize;
+  while cut < str_len(payload) {
+    usize take = 777usize;
+    if cut + take > str_len(payload) { take = str_len(payload) - cut; }
+    enc = compress::zstd_encoder_update(enc, text::slice(payload, cut, take));
+    cut = cut + take;
+  }
+  prefix = compress::zstd_encoder_output(enc);
+  str frame = compress::zstd_encoder_final(enc);
+  print_bool(str_len(prefix) > 0usize &&
+             str_len(frame) > str_len(prefix) &&
+             text::slice(frame, 0usize, str_len(prefix)) == prefix);
+  print_nl();
+  print_bool(compress::zstd_is_valid(frame) &&
+             compress::zstd_decompress(frame) == payload);
+  print_nl();
+  // Decoder at chunk granularities including byte-by-byte and header splits.
+  print_bool(drain_valid(frame, 1usize) && drain_valid(frame, 7usize) &&
+             drain_valid(frame, 4096usize));
+  print_nl();
+  // Decoder consumes one-shot checksummed single-segment frames.
+  str one = compress::zstd_compress(payload);
+  print_bool(drain_valid(one, 3usize) && drain_valid(one, 1usize));
+  print_nl();
+  // Concatenated frames and skippable frames split arbitrarily.
+  str skip = "\x50\x2a\x4d\x18\x03\x00\x00\x00abc";
+  str concat = str_concat(str_concat(one, skip), frame);
+  print_bool(drain_valid(concat, 5usize) &&
+             compress::zstd_decompress(concat) ==
+               str_concat(payload, payload));
+  print_nl();
+  str only_skip = "\x50\x2a\x4d\x18\x02\x00\x00\x00xy";
+  compress::ZstdDecoder sd = compress::zstd_decoder_init();
+  sd = compress::zstd_decoder_update(sd, only_skip);
+  compress::CompressResult sr = compress::zstd_decoder_finish(sd);
+  print_bool(sr.ok && sr.data == "" && sr.error == compress::COMPRESS_OK);
+  print_nl();
+  // Raw-content dictionary streaming encode/decode.
+  str dict = text::repeat("dictionary-prefix-", 20);
+  str msg = "dictionary-prefix-value dictionary-prefix-more";
+  compress::ZstdEncoder de = compress::zstd_encoder_init_dict(dict);
+  de = compress::zstd_encoder_update(de, msg);
+  str df = compress::zstd_encoder_final(de);
+  compress::ZstdDecoder dd = compress::zstd_decoder_init_dict(dict);
+  dd = compress::zstd_decoder_update(dd, text::slice(df, 0usize, 5usize));
+  dd = compress::zstd_decoder_update(dd, text::slice(df, 5usize, str_len(df) - 5usize));
+  compress::CompressResult dr = compress::zstd_decoder_finish(dd);
+  print_bool(compress::zstd_decompress_dict(df, dict) == msg &&
+             dr.ok && dr.data == msg);
+  print_nl();
+  // Empty input frame and repeated final/update behavior.
+  compress::ZstdEncoder ee = compress::zstd_encoder_init();
+  ee = compress::zstd_encoder_update(ee, "");
+  str ef = compress::zstd_encoder_final(ee);
+  print_bool(compress::zstd_is_valid(ef) &&
+             compress::zstd_decompress(ef) == "" &&
+             drain_valid(ef, 1usize));
+  print_nl();
+  // Fail-closed limits and malformed/truncated/trailing/dictionary errors.
+  compress::ZstdEncoder bige = compress::zstd_encoder_init_dict(
+    grow("a", 131073));
+  print_bool(compress::zstd_encoder_error(bige) ==
+               compress::COMPRESS_ERR_UNSUPPORTED &&
+             compress::zstd_encoder_final(bige) == "");
+  print_nl();
+  compress::ZstdDecoder bigd = compress::zstd_decoder_init_dict(
+    grow("b", 131073));
+  compress::CompressResult br = compress::zstd_decoder_finish(bigd);
+  print_bool(!br.ok && br.error == compress::COMPRESS_ERR_UNSUPPORTED);
+  print_nl();
+  compress::ZstdDecoder trunc = compress::zstd_decoder_init();
+  trunc = compress::zstd_decoder_update(trunc, text::slice(frame, 0usize, 12usize));
+  compress::CompressResult tr = compress::zstd_decoder_finish(trunc);
+  print_i32(tr.error); print_nl();
+  compress::ZstdDecoder trail = compress::zstd_decoder_init();
+  trail = compress::zstd_decoder_update(trail, str_concat(ef, "x"));
+  compress::CompressResult tl = compress::zstd_decoder_finish(trail);
+  print_i32(tl.error); print_nl();
+  compress::ZstdDecoder bad = compress::zstd_decoder_init();
+  bad = compress::zstd_decoder_update(bad, "not-zstd");
+  compress::CompressResult bd = compress::zstd_decoder_finish(bad);
+  print_i32(bd.error); print_nl();
+  compress::ZstdDecoder did = compress::zstd_decoder_init();
+  did = compress::zstd_decoder_update(did,
+    "\x28\xb5\x2f\xfd\x01\x30\x01");
+  compress::CompressResult dir = compress::zstd_decoder_finish(did);
+  print_bool(dir.error == compress::COMPRESS_ERR_DICTIONARY &&
+             compress::zstd_decoder_error(did) ==
+               compress::COMPRESS_ERR_DICTIONARY);
+  print_nl();
+  compress::ZstdDecoder did0 = compress::zstd_decoder_init();
+  did0 = compress::zstd_decoder_update(did0,
+    "\x28\xb5\x2f\xfd\x01\x30\x00");
+  compress::CompressResult d0r = compress::zstd_decoder_finish(did0);
+  print_i32(d0r.error); print_nl();
+  // Sticky error on further updates and empty stream.
+  did0 = compress::zstd_decoder_update(did0, "abc");
+  print_bool(compress::zstd_decoder_error(did0) ==
+               compress::COMPRESS_ERR_MALFORMED &&
+             compress::zstd_decoder_final(did0) == "");
+  print_nl();
+  compress::ZstdDecoder empty = compress::zstd_decoder_init();
+  compress::CompressResult er = compress::zstd_decoder_finish(empty);
+  print_i32(er.error); print_nl();
+  return 0;
+}

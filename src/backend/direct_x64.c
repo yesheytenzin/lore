@@ -1561,16 +1561,22 @@ static void x_mov_rr32(Cg *cg, Reg dst, Reg src) {
   cg_textf(cg, "\tmovl %s, %s\n", k_reg32[src], k_reg32[dst]);
 }
 
-/* movabsq $imm64, reg (or shorter movl for zero-extended 32-bit values in
- * -Oz size mode; movl zero-extends to 64 bits, so the value is identical). */
+/* movabsq $imm64, reg, with exact value-preserving shorter encodings:
+ * - non-negative 32-bit values use movl $imm32, r32 (zero-extends to 64
+ *   bits, 5-6 bytes instead of 10);
+ * - negative values representable in int32 use movq $imm32, r64 (sign-
+ *   extends to 64 bits, 7 bytes instead of 10).
+ * The int32 check compares the sign-extended low word back to the original
+ * 64-bit value so values with all-ones high bits but a non-negative low
+ * word are never mis-encoded. */
 static void x_mov_imm64(Cg *cg, Reg dst, uint64_t imm) {
-  if (cg->size_mode && imm <= UINT32_MAX) {
+  if (imm <= UINT32_MAX) {
     size_t before = cg->code.len;
     emit_rex(cg, 0, 0, 0, (int)dst, 0);
     emit8(cg, (uint8_t)(0xB8u + ((unsigned)dst & 7u)));
     emit32(cg, (uint32_t)imm);
     size_t after = cg->code.len;
-    if (after >= before && after - before < 10u) {
+    if (cg->size_mode && after >= before && after - before < 10u) {
       cg->isel_peepholes++;
       cg->isel_peephole_saved_bytes += 10u - (after - before);
     }
@@ -1578,17 +1584,14 @@ static void x_mov_imm64(Cg *cg, Reg dst, uint64_t imm) {
              k_reg32[dst]);
     return;
   }
-  if (cg->size_mode && imm > UINT32_MAX &&
-      (imm | 0xFFFFFFFFULL) == 0xFFFFFFFFFFFFFFFFULL) {
-    /* movq $imm32, reg: the imm32 form sign-extends to 64 bits, exactly the
-     * value encoded by movabsq, in 7 bytes instead of 10. */
+  if ((uint64_t)(int64_t)(int32_t)imm == imm) {
     size_t before = cg->code.len;
     emit_rex(cg, 1, 0, 0, (int)dst, 0);
     emit8(cg, 0xC7u);
     emit_modrm_reg(cg, 0, (int)dst);
     emit32(cg, (uint32_t)imm);
     size_t after = cg->code.len;
-    if (after > before && after - before < 10u) {
+    if (cg->size_mode && after > before && after - before < 10u) {
       cg->isel_peepholes++;
       cg->isel_peephole_saved_bytes += 10u - (after - before);
     }
@@ -5239,17 +5242,21 @@ static void emit_int_binop_core_flags(Cg *cg, const LangIrModule *mod,
       }
       break;
     case LIR_SHL:
-      x_shift_cl(cg, SH_SHL, is64, RAX);
+    case LIR_SHR: {
+      /* Shifts trap R0002 when the shift count is >= the operand width
+       * (including negative counts seen as large unsigned values). */
+      x_alu_imm(cg, ALU_CMP, is64, RCX, is64 ? 64 : 32);
+      x_jcc_label(cg, CC_AE, cg->lbl_trap_r0002);
+      if (op == LIR_SHL) {
+        x_shift_cl(cg, SH_SHL, is64, RAX);
+      } else {
+        x_shift_cl(cg, is_signed ? SH_SAR : SH_SHR, is64, RAX);
+      }
       if (!is64 && is_signed) {
         x_movsxd(cg, RAX, RAX);
       }
       break;
-    case LIR_SHR:
-      x_shift_cl(cg, is_signed ? SH_SAR : SH_SHR, is64, RAX);
-      if (!is64 && is_signed) {
-        x_movsxd(cg, RAX, RAX);
-      }
-      break;
+    }
     default:
       break;
   }

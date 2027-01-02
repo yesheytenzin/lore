@@ -775,6 +775,7 @@ static void test_fixtures(const char *dir) {
       {"valid_drop_array_move.lore", NULL},
       {"valid_unchecked_impl.lore", NULL},
       {"valid_fn_values.lore", NULL},
+      {"valid_closures_drop.lore", NULL},
       {"valid_ptr.lore", NULL},
       {"valid_view_slice_coercion.lore", NULL},
       {"err_drop_partial_field.lore", "E0200"},

@@ -126,7 +126,7 @@ def builtinSig : Nat → Option BuiltinSig
   | 16 => some { args := [.i32], ret := none }       -- os_exit
   | 32 => some { args := [], ret := some .i64 }      -- os_wall_time_secs
   | 33 => some { args := [], ret := some .i64 }      -- os_wall_time_ns
-  | 65 => some { args := [.bool], ret := none }      -- contract check
+  | 73 => some { args := [.bool], ret := none }      -- contract check
   | _ => none
 
 private def fnName (fn : Function) : String := fn.name.getD "<anonymous>"

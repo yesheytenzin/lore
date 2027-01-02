@@ -34,6 +34,10 @@ KIND = "perf-gate"
 BASELINE_KIND = "perf-gate-baselines"
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
+HARNESS_DIR = ROOT / "benchmarks" / "harness"
+if str(HARNESS_DIR) not in sys.path:
+  sys.path.insert(0, str(HARNESS_DIR))
+import hostmeta  # noqa: E402
 DEFAULT_FIXTURE = ROOT / "benchmarks" / "perf-gate" / "fixture.lore"
 DEFAULT_BASELINE = ROOT / "benchmarks" / "perf-gate" / "baselines.json"
 TOOLCHAINS = ROOT / "benchmarks" / "compile" / "toolchains.json"
@@ -171,6 +175,7 @@ def check_prerequisites(lang_bin: str, pinned: dict) -> dict:
       "clang_version": clang_version,
       "qemu": qemu,
       "machine": platform.machine(),
+      "host": hostmeta.host_metadata(),
   }
 
 
@@ -480,6 +485,7 @@ def run_gate(args: argparse.Namespace) -> tuple[int, dict]:
         "baseline": str(baseline_path),
         "fixture_sha256": baseline["fixture_sha256"],
         "toolchains": baseline["toolchains"],
+        "host": prereq.get("host"),
         "cases": results,
         "comparison": {"ok": True, "rows": [], "failures": []},
         "timing_gating": False,
@@ -524,6 +530,7 @@ def run_gate(args: argparse.Namespace) -> tuple[int, dict]:
           "lang_version": prereq["lang_version"],
           "clang_version": prereq["clang_version"],
       },
+      "host": prereq.get("host"),
       "cases": results,
       "comparison": {
           "ok": comparison["ok"] and not failures,

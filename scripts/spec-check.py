@@ -67,7 +67,7 @@ EBNF_TOKEN_RE = re.compile(
 TOKEN_CLASSES = {"IDENT", "INT", "FLOAT", "STRING"}
 CONTEXTUAL_KEYWORDS = {"needs", "provide", "requires", "ensures", "invariant",
                        "decreases", "use", "spawn", "scope", "after", "timer",
-                       "service", "provider"}
+                       "service", "provider", "fails"}
 
 
 def read_text(path: str) -> str:

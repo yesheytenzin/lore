@@ -1,0 +1,95 @@
+import std::regex;
+import std::text;
+
+fn main() -> i32 {
+  // Supplementary-plane categories and practical scripts.
+  print_bool(regex::full_match("\\p{Deseret}+", "𐐀𐐨") &&
+             regex::full_match("\\p{Lu}", "𐐀") &&
+             regex::full_match("\\p{Ll}", "𐐨") &&
+             regex::full_match("\\p{Adlam}+", "𞤀𞤢") &&
+             regex::full_match("\\p{Osage}+", "𐒰𐓘"));
+  print_nl();
+  print_bool(regex::full_match("\\p{Han}+", "𠀀𪛟") &&
+             regex::full_match("\\p{L}+", "𠀀𞤀") &&
+             regex::full_match("\\p{S}+", "😀🚀") &&
+             regex::full_match("\\p{Cf}+", "​‌") &&
+             regex::full_match("\\p{Armenian}+", "Աա") &&
+             regex::full_match("\\p{Tamil}+", "தமிழ்") &&
+             regex::full_match("\\p{Runic}+", "ᚠᚢᚦ") &&
+             regex::full_match("\\p{Cherokee}+", "ᏣᎳᎩꭰ"));
+  print_nl();
+  // Multi-code-point case-folding expansions and folded backreferences.
+  print_bool(regex::full_match("(?i)ß", "SS") &&
+             regex::full_match("(?i)ß", "ss") &&
+             regex::full_match("(?i)ß", "ß") &&
+             regex::full_match("(?i)ẞ", "ss") &&
+             regex::full_match("(?i)Straße", "STRASSE") &&
+             regex::full_match("(?i)ﬃ", "FFI") &&
+             regex::full_match("(?i)ﬄ", "FFL") &&
+             regex::full_match("(?i)ﬆ", "ST"));
+  print_nl();
+  print_bool(regex::full_match("(?i)(?<w>ß)-\\k<w>", "ß-SS") &&
+             regex::full_match("(?i)(?<w>ss)-\\k<w>", "SS-ß") &&
+             regex::full_match("(?i)(?<w>ﬃ)-\\k<w>", "FFI-ffi") &&
+             !regex::full_match("(?i)(?<w>ss)-\\k<w>", "SS-S"));
+  print_nl();
+  // Positive and negative lookbehind, variable width, nested, captures, UTF-8.
+  regex::MatchResult r = regex::search("(?<=foo)bar", "xxfoobar");
+  print_bool(r.ok && r.found && r.start == 5 && r.end == 8);
+  print_nl();
+  r = regex::search("(?<!foo)bar", "xxbar");
+  print_bool(r.ok && r.found && r.start == 2 && r.end == 5);
+  print_nl();
+  r = regex::search("(?<!foo)bar", "xxfoobar");
+  print_bool(r.ok && !r.found);
+  print_nl();
+  r = regex::search("(?<=a+)(b)", "aaab");
+  print_bool(r.ok && r.found && r.start == 3 && r.end == 4 &&
+             r.starts[1] == 3 && r.ends[1] == 4);
+  print_nl();
+  r = regex::search("(?<=(?<=a)b)c", "abc");
+  print_bool(r.ok && r.found && r.start == 2 && r.end == 3);
+  print_nl();
+  r = regex::search("(?<=é)à", "xéà");
+  print_bool(r.ok && r.found && r.start == 3 && r.end == 5);
+  print_nl();
+  r = regex::search("(?<=[a-z]{3})x", "abcx");
+  print_bool(r.ok && r.found && r.start == 3 && r.end == 4);
+  print_nl();
+  r = regex::search("(?<=)a", "a");
+  print_bool(r.ok && r.found && r.start == 0 && r.end == 1);
+  print_nl();
+  r = regex::search("(?<!)a", "a");
+  print_bool(!r.ok || !r.found);
+  print_nl();
+  // Lookbehind window is bounded to MAX_LOOKBEHIND_BYTES (64).
+  str inside = text::concat("x", text::concat(text::repeat("a", 63), "b"));
+  str outside = text::concat("x", text::concat(text::repeat("a", 64), "b"));
+  print_bool(regex::full_match("xa{63}(?<=x)b", inside) &&
+             !regex::full_match("xa{64}(?<=x)b", outside));
+  print_nl();
+  print_i32(regex::MAX_LOOKBEHIND_BYTES);
+  print_nl();
+  // Malformed / unsupported / bounded errors.
+  regex::RegexError e = regex::validate("(?<=a");
+  print_i32(e.code); print_str("@"); print_i32(e.offset); print_nl();
+  e = regex::validate("(?<!a");
+  print_i32(e.code); print_str("@"); print_i32(e.offset); print_nl();
+  e = regex::validate("(?<=a)*");
+  print_i32(e.code); print_str("@"); print_i32(e.offset); print_nl();
+  e = regex::validate("(?<é>a)");
+  print_i32(e.code); print_str("@"); print_i32(e.offset); print_nl();
+  e = regex::validate("\\p{Deseret}");
+  print_i32(e.code); print_nl();
+  r = regex::search_limited("(?<=a)b", "ab", 2);
+  print_bool(!r.ok && r.error == regex::ERROR_STEP_LIMIT && r.offset == -1);
+  print_nl();
+  // Determinism with lookbehind and expanded folds.
+  regex::MatchResult d1 = regex::search("(?<=aa)(?i)ß", "xaaSS");
+  regex::MatchResult d2 = regex::search("(?<=aa)(?i)ß", "xaaSS");
+  print_bool(d1.ok && d1.found && d2.ok && d2.found &&
+             d1.start == 3 && d1.end == 5 &&
+             d1.start == d2.start && d1.end == d2.end);
+  print_nl();
+  return 0;
+}

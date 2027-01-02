@@ -1024,15 +1024,32 @@ test "second" {
                   for t in doc.get("tests", [])),
               f"test --list --json digests mismatch: {doc}")
 
-        # Engine flag aliases and validation.
+        # Engine flag aliases and validation. Native is the default; --vm is
+        # opt-in legacy and fails closed when the compiler was built without
+        # the VM (the default `make all`).
+        ver = json.loads(run([LANG, "version", "--json"], ROOT).stdout)
+        vm_available = bool(ver.get("vm_available"))
+        check(ver.get("default_engine") == "native",
+              f"default engine must be native: {ver}")
         for flag in ("--engine=vm", "--engine=native"):
             res = run([LANG, "test", flag, src], tmp)
-            check(res.returncode == 0 and
-                  "2 passed, 0 failed, 0 skipped" in res.stdout,
-                  f"test {flag} failed: {res.stdout}{res.stderr}")
+            if flag == "--engine=vm" and not vm_available:
+                check(res.returncode == 2 and
+                      "VM engine is not available" in res.stderr,
+                      f"disabled VM must fail closed: {res.stdout}{res.stderr}")
+            else:
+                check(res.returncode == 0 and
+                      "2 passed, 0 failed, 0 skipped" in res.stdout,
+                      f"test {flag} failed: {res.stdout}{res.stderr}")
         bad_engine = run([LANG, "test", "--engine=bogus", src], tmp)
         check(bad_engine.returncode == 2,
               f"invalid --engine expected rc 2, got {bad_engine.returncode}")
+        bad_env = os.environ.copy()
+        bad_env["LANG_ENGINE"] = "bogus"
+        res_env = run([LANG, "test", src], tmp, env=bad_env)
+        check(res_env.returncode == 2 and
+              "invalid LANG_ENGINE" in res_env.stderr,
+              f"invalid LANG_ENGINE must fail closed: {res_env.stdout}{res_env.stderr}")
 
         # First --changed run executes and records receipts; repeat is cached.
         first = run([LANG, "test", "--changed", "--json", "--cache-dir", cache,
@@ -1091,16 +1108,35 @@ test "second" {
         check(idoc.get("passed") == 2 and idoc.get("cached") == 0,
               f"import edit did not invalidate tests: {idoc}")
 
-        # Engine is part of the receipt key.
+        # Native is the default engine, so explicit --engine=native hits the
+        # same receipts. Engine is part of the receipt key: when the legacy
+        # VM is built, --engine=vm must be a miss; otherwise it fails closed.
         native_changed = run([LANG, "test", "--changed", "--engine=native",
                               "--json", "--cache-dir", cache, src], tmp)
         check(native_changed.returncode == 0,
               f"native changed run failed: "
               f"{native_changed.stdout}{native_changed.stderr}")
         ndoc = json.loads(native_changed.stdout)
-        check(ndoc.get("mode") == "native" and ndoc.get("passed") == 2 and
-              ndoc.get("cached") == 0,
-              f"engine key separation mismatch: {ndoc}")
+        check(ndoc.get("mode") == "native" and ndoc.get("passed") == 0 and
+              ndoc.get("cached") == 2,
+              f"native default/explicit cache mismatch: {ndoc}")
+        if vm_available:
+            vm_changed = run([LANG, "test", "--changed", "--engine=vm",
+                              "--json", "--cache-dir", cache, src], tmp)
+            check(vm_changed.returncode == 0,
+                  f"vm changed run failed: "
+                  f"{vm_changed.stdout}{vm_changed.stderr}")
+            vdoc = json.loads(vm_changed.stdout)
+            check(vdoc.get("mode") == "vm" and vdoc.get("passed") == 2 and
+                  vdoc.get("cached") == 0,
+                  f"engine key separation mismatch: {vdoc}")
+        else:
+            vm_changed = run([LANG, "test", "--changed", "--engine=vm",
+                              "--json", "--cache-dir", cache, src], tmp)
+            check(vm_changed.returncode == 2 and
+                  "VM engine is not available" in vm_changed.stderr,
+                  f"disabled VM engine must fail closed: "
+                  f"{vm_changed.stdout}{vm_changed.stderr}")
 
         # --all forces execution even when receipts exist; --all/--changed
         # are mutually exclusive.
@@ -1149,10 +1185,18 @@ test "passes" {
                   t.get("changed") is True for t in ldoc.get("tests", [])),
               f"test list locations/changed mismatch: {ldoc}")
 
+        ver = json.loads(run([LANG, "version", "--json"], ROOT).stdout)
+        vm_available = bool(ver.get("vm_available"))
         for mode in (["--vm"], ["--native"]):
             with subTest(mode=mode):
                 res = run([LANG, "test", "--json", *mode, "--seed", seed,
                            "--cache-dir", cache, src], tmp)
+                if mode == ["--vm"] and not vm_available:
+                    check(res.returncode == 2 and
+                          "VM engine is not available" in res.stderr,
+                          f"disabled VM test receipt must fail closed: "
+                          f"{res.stdout}{res.stderr}")
+                    continue
                 check(res.returncode == 1,
                       f"test failing receipt expected rc 1 for {mode}, got "
                       f"{res.returncode}: {res.stdout}{res.stderr}")

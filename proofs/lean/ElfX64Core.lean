@@ -127,6 +127,9 @@ private def r9 : Nat := 9
 private def r10 : Nat := 10
 private def r11 : Nat := 11
 
+/-- Heap arena reserved in the RW BSS segment for aggregate values. -/
+def x64HeapBytes : Nat := 16 * 1024 * 1024
+
 private def movRR (a : Asm) (dst src : Nat) : Asm :=
   addBytes a [rex true (src >= 8) false (dst >= 8), 0x89, modrmRR src dst]
 
@@ -218,11 +221,56 @@ private def jccL (a : Asm) (cc : Nat) (target : String) : Asm :=
 private def setccAL (a : Asm) (cc : Nat) : Asm :=
   addBytes a [0x0F, 0x90 + cc, 0xC0]
 
+private def setccCL (a : Asm) (cc : Nat) : Asm :=
+  addBytes a [0x0F, 0x90 + cc, 0xC1]
+
 private def movzbAlRax (a : Asm) : Asm :=
   addBytes a [0x48, 0x0F, 0xB6, 0xC0]
 
+private def movzbClRcx (a : Asm) : Asm :=
+  addBytes a [0x0F, 0xB6, 0xC9]
+
 private def movsxd (a : Asm) (dst src : Nat) : Asm :=
   addBytes a [rex true (dst >= 8) false (src >= 8), 0x63, modrmRR dst src]
+
+private def shrImm (a : Asm) (w : Bool) (reg : Nat) (imm : Nat) : Asm :=
+  addBytes a [rex w false false (reg >= 8), 0xC1,
+    0xC0 + (5 <<< 3) + (reg % 8), imm % 256]
+
+private def shlImm (a : Asm) (w : Bool) (reg : Nat) (imm : Nat) : Asm :=
+  addBytes a [rex w false false (reg >= 8), 0xC1,
+    0xC0 + (4 <<< 3) + (reg % 8), imm % 256]
+
+private def sarImm (a : Asm) (w : Bool) (reg : Nat) (imm : Nat) : Asm :=
+  addBytes a [rex w false false (reg >= 8), 0xC1,
+    0xC0 + (7 <<< 3) + (reg % 8), imm % 256]
+
+private def movsxRaxAl (a : Asm) : Asm :=
+  addBytes a [0x48, 0x0F, 0xBE, 0xC0]
+
+private def movsxRaxAx (a : Asm) : Asm :=
+  addBytes a [0x48, 0x0F, 0xBF, 0xC0]
+
+private def movzxEaxAl (a : Asm) : Asm :=
+  addBytes a [0x0F, 0xB6, 0xC0]
+
+private def movzxEaxAx (a : Asm) : Asm :=
+  addBytes a [0x0F, 0xB7, 0xC0]
+
+private def movqXmm0Rax (a : Asm) : Asm :=
+  addBytes a [0x66, 0x48, 0x0F, 0x6E, 0xC0]
+
+private def movqXmm1Rcx (a : Asm) : Asm :=
+  addBytes a [0x66, 0x48, 0x0F, 0x6E, 0xC9]
+
+private def movqRaxXmm0 (a : Asm) : Asm :=
+  addBytes a [0x66, 0x48, 0x0F, 0x7E, 0xC0]
+
+private def sseXmm0Xmm1 (a : Asm) (opcode : Nat) : Asm :=
+  addBytes a [0xF2, 0x0F, opcode, 0xC1]
+
+private def ucomisdXmm0Xmm1 (a : Asm) : Asm :=
+  addBytes a [0x66, 0x0F, 0x2E, 0xC1]
 
 private def cqo (a : Asm) : Asm := addBytes a [0x48, 0x99]
 private def cdq (a : Asm) : Asm := addBytes a [0x99]
@@ -243,6 +291,11 @@ private def canonicalize (a : Asm) (kind : TypeKind) : Asm :=
 private def kindAt (m : Module) (idx : Nat) : Except String TypeKind := do
   match m.types.get? idx with
   | some t => pure t.kind
+  | none => throw s!"type index {idx} is outside the type table"
+
+private def typeAt (m : Module) (idx : Nat) : Except String IrType := do
+  match m.types.get? idx with
+  | some t => pure t
   | none => throw s!"type index {idx} is outside the type table"
 
 private def kindName : TypeKind → String
@@ -291,6 +344,20 @@ private def rtMsgOverflow : String :=
   "lang: runtime error [R0002]: integer overflow\n"
 private def rtMsgDivzero : String :=
   "lang: runtime error [R0003]: divide by zero\n"
+private def rtMsgBounds : String :=
+  "lang: runtime error [R0001]: index out of bounds\n"
+private def rtMsgCast : String :=
+  "lang: runtime error [R0002]: cast out of range\n"
+private def rtMsgOom : String :=
+  "lang: runtime error: out of memory\n"
+private def rtMsgNull : String :=
+  "lang: runtime error [R0005]: null pointer dereference\n"
+private def rtMsgDanglingView : String :=
+  "lang: runtime error [R0007]: dangling view reference\n"
+private def rtMsgReadonlyView : String :=
+  "lang: runtime error [R0008]: mutation through read-only view\n"
+
+private def boxCellMagic : Nat := 5498704127461382193
 
 private def hexValue (c : Char) : Option Nat :=
   if '0' ≤ c && c ≤ '9' then some (c.toNat - '0'.toNat)
@@ -323,6 +390,55 @@ private def i32PushValue (v : Int) : Nat :=
 -- Runtime helpers (syscall-only, no libc)
 -- ---------------------------------------------------------------------------
 
+private def emitRuntimeViewValidate (a0 : Asm) : Asm := Id.run do
+  let a := a0
+  -- view_validate: rdi = descriptor, rsi = require mutable (0/1)
+  let a := addLabel a "lore_rt_view_validate"
+  let a := testRR a rdi rdi
+  let a := jccL a 4 "lore_rt_trap_dangling" -- jz null descriptor
+  let a := movLoadMem64 a rcx rdi 16 -- flags
+  let a := testRR a rsi rsi
+  let a := jccL a 4 "lore_rt_vv_mut_ok" -- jz no mut requirement
+  let a := aluImm32 a true 4 rcx 1 -- and rcx, 1
+  let a := testRR a rcx rcx
+  let a := jccL a 4 "lore_rt_trap_readonly"
+  let a := movLoadMem64 a rcx rdi 16
+  let a := addLabel a "lore_rt_vv_mut_ok"
+  let a := movLoadMem64 a rdx rdi 0 -- target address
+  let a := testRR a rdx rdx
+  let a := jccL a 4 "lore_rt_trap_dangling"
+  let a := movRR a r8 rcx
+  let a := shrImm a true r8 1
+  let a := aluImm32 a true 4 r8 3
+  let a := movImm32 a r9 1
+  let a := aluRR a true 0x39 r8 r9
+  let a := jccL a 4 "lore_rt_vv_local"
+  let a := movImm32 a r9 2
+  let a := aluRR a true 0x39 r8 r9
+  let a := jccL a 4 "lore_rt_vv_box"
+  let a := retInsn a
+  let a := addLabel a "lore_rt_vv_local"
+  let a := movLoadMem64 a rdx rdi 24
+  let a := testRR a rdx rdx
+  let a := jccL a 4 "lore_rt_trap_dangling"
+  let a := movLoadMem64 a r8 rdx 0
+  let a := testRR a r8 r8
+  let a := jccL a 4 "lore_rt_trap_dangling"
+  let a := aluRR a true 0x39 rdx rsp
+  let a := jccL a 2 "lore_rt_trap_dangling" -- jb
+  let a := retInsn a
+  let a := addLabel a "lore_rt_vv_box"
+  let a := movLoadMem64 a r8 rdi 24
+  let a := testRR a r8 r8
+  let a := jccL a 4 "lore_rt_trap_dangling"
+  let a := movLoadMem64 a r8 r8 0
+  let a := movImm64 a r9 boxCellMagic
+  let a := aluRR a true 0x39 r8 r9
+  let a := jccL a 5 "lore_rt_trap_dangling" -- jne
+  let a := retInsn a
+
+  return a
+
 private def emitRuntimeCode (a0 : Asm) : Asm := Id.run do
   let a := a0
 
@@ -354,6 +470,69 @@ private def emitRuntimeCode (a0 : Asm) : Asm := Id.run do
   let a := movImm32 a rsi rtMsgDivzero.toList.length
   let a := movImm32 a rdx 101
   let a := jmpL a "lore_rt_fatal"
+
+  -- trap_bounds
+  let a := addLabel a "lore_rt_trap_bounds"
+  let a := movAbsLabel a rdi "lore_rt_msg_bounds"
+  let a := movImm32 a rsi rtMsgBounds.toList.length
+  let a := movImm32 a rdx 101
+  let a := jmpL a "lore_rt_fatal"
+
+  -- trap_cast
+  let a := addLabel a "lore_rt_trap_cast"
+  let a := movAbsLabel a rdi "lore_rt_msg_cast"
+  let a := movImm32 a rsi rtMsgCast.toList.length
+  let a := movImm32 a rdx 101
+  let a := jmpL a "lore_rt_fatal"
+
+  -- trap_oom
+  let a := addLabel a "lore_rt_trap_oom"
+  let a := movAbsLabel a rdi "lore_rt_msg_oom"
+  let a := movImm32 a rsi rtMsgOom.toList.length
+  let a := movImm32 a rdx 1
+  let a := jmpL a "lore_rt_fatal"
+
+  -- alloc: rdi = requested bytes; returns rax = 8-byte aligned pointer.
+  -- Bump allocation over the zero-initialized RW heap arena.
+  let a := addLabel a "lore_rt_alloc"
+  let a := aluImm32 a true 0 rdi 7
+  let a := shrImm a true rdi 3
+  let a := shlImm a true rdi 3
+  let a := movAbsLabel a rcx "lore_heap_cur"
+  let a := movLoadMem64 a rdx rcx 0
+  let a := movRR a rax rdx
+  let a := aluRR a true 0x01 rax rdi
+  -- catch 64-bit wrap of old + size
+  let a := jccL a 2 "lore_rt_trap_oom" -- jb
+  let a := movAbsLabel a r8 "lore_heap_limit"
+  let a := aluRR a true 0x39 rax r8 -- cmp rax, limit
+  let a := jccL a 7 "lore_rt_trap_oom" -- ja
+  let a := movStoreMem64 a rax rcx 0
+  let a := movRR a rax rdx
+  let a := retInsn a
+
+  -- trap_null
+  let a := addLabel a "lore_rt_trap_null"
+  let a := movAbsLabel a rdi "lore_rt_msg_null"
+  let a := movImm32 a rsi rtMsgNull.toList.length
+  let a := movImm32 a rdx 101
+  let a := jmpL a "lore_rt_fatal"
+
+  -- trap_dangling_view
+  let a := addLabel a "lore_rt_trap_dangling"
+  let a := movAbsLabel a rdi "lore_rt_msg_dangling"
+  let a := movImm32 a rsi rtMsgDanglingView.toList.length
+  let a := movImm32 a rdx 101
+  let a := jmpL a "lore_rt_fatal"
+
+  -- trap_readonly_view
+  let a := addLabel a "lore_rt_trap_readonly"
+  let a := movAbsLabel a rdi "lore_rt_msg_readonly"
+  let a := movImm32 a rsi rtMsgReadonlyView.toList.length
+  let a := movImm32 a rdx 101
+  let a := jmpL a "lore_rt_fatal"
+
+  let a := emitRuntimeViewValidate a
 
   -- write_str: rdi=descriptor, esi=fd
   let a := addLabel a "lore_rt_write_str"
@@ -568,6 +747,33 @@ private def emitAddSubMul (a : Asm) (op : Opcode) (kind : TypeKind) :
   let a := pushR a rax
   pure a
 
+private def emitPtrArith (a0 : Asm) (op : Opcode) : Except String Asm := do
+  -- Our heap/local/global storage is uniformly 8-byte cells, so pointer
+  -- arithmetic scales the integer index by 8 bytes and skips overflow traps.
+  let a := popR a0 rcx
+  let a := popR a rax
+  let a := shlImm a true rcx 3
+  let a := match op with
+    | .add => aluRR a true 0x01 rax rcx
+    | .sub => aluRR a true 0x29 rax rcx
+    | _ => a
+  pure (pushR a rax)
+
+private def emitF64Binop (a0 : Asm) (op : Opcode) : Except String Asm := do
+  let opcode ← match op with
+    | .add => pure 0x58
+    | .sub => pure 0x5C
+    | .mul => pure 0x59
+    | .div => pure 0x5E
+    | _ => throw s!"f64 arithmetic does not support {repr op}"
+  let a := popR a0 rcx
+  let a := popR a rax
+  let a := movqXmm0Rax a
+  let a := movqXmm1Rcx a
+  let a := sseXmm0Xmm1 a opcode
+  let a := movqRaxXmm0 a
+  pure (pushR a rax)
+
 private def emitDivMod (a0 : Asm) (op : Opcode) (kind : TypeKind)
     (fi idx : Nat) : Except String Asm := do
   requireInteger kind "div/mod"
@@ -629,6 +835,50 @@ private def emitCompare (a : Asm) (op : Opcode) (kind : TypeKind) :
       let a := movzbAlRax a
       let a := pushR a rax
       pure a
+  else if kind == .f64 then
+    let a := popR a rcx
+    let a := popR a rax
+    let a := movqXmm0Rax a
+    let a := movqXmm1Rcx a
+    let a := ucomisdXmm0Xmm1 a
+    match op with
+    | .eq =>
+      let a := setccAL a 4
+      let a := setccCL a 0xB -- setnp (ordered)
+      let a := movzbAlRax a
+      let a := movzbClRcx a
+      let a := aluRR a false 0x21 rax rcx -- and
+      pure (pushR a rax)
+    | .ne =>
+      let a := setccAL a 5
+      let a := setccCL a 0xA -- setp
+      let a := movzbAlRax a
+      let a := movzbClRcx a
+      let a := aluRR a false 0x09 rax rcx -- or
+      pure (pushR a rax)
+    | .lt =>
+      let a := setccAL a 2 -- setb
+      let a := setccCL a 0xB -- setnp
+      let a := movzbAlRax a
+      let a := movzbClRcx a
+      let a := aluRR a false 0x21 rax rcx
+      pure (pushR a rax)
+    | .le =>
+      let a := setccAL a 6 -- setbe
+      let a := setccCL a 0xB -- setnp
+      let a := movzbAlRax a
+      let a := movzbClRcx a
+      let a := aluRR a false 0x21 rax rcx
+      pure (pushR a rax)
+    | .gt =>
+      let a := setccAL a 7 -- seta
+      let a := movzbAlRax a
+      pure (pushR a rax)
+    | .ge =>
+      let a := setccAL a 3 -- setae
+      let a := movzbAlRax a
+      pure (pushR a rax)
+    | _ => throw s!"f64 comparison is unsupported for {repr op}"
   else if kind == .bool then
     if op != .eq && op != .ne then
       throw s!"bool comparison only supports eq/ne, got {repr op}"
@@ -697,7 +947,7 @@ private def builtinCall (a : Asm) (id argc : Nat) : Except String Asm := do
     let a := popR a rdi
     let a := callL a "lore_rt_str_len"
     pure (pushR a rax)
-  | 65 => do
+  | 73 => do
     expectArity "contract" argc 1
     pure (callL (popR a rdi) "lore_rt_contract")
   | _ => throw s!"unsupported CALL_BUILTIN id {id} (argc {argc})"
@@ -713,23 +963,108 @@ private def emitCall (a : Asm) (m : Module) (ins : Instr) :
     | some f => pure f
     | none => throw s!"call target {ins.a} is outside the function table"
   let n := callee.params.size
-  if n > 6 then
-    throw s!"call to function with {n} parameters is unsupported (max 6 in Lean x64 slice)"
   let sym := if callee.isExtern then externSymbol ins.a callee
     else fnLabel ins.a
   let argRegs : Array Nat := #[rdi, rsi, rdx, rcx, r8, r9]
   let mut a := a
-  for k in [:n] do
+  let regCount := if n < 6 then n else 6
+  for k in [:regCount] do
     let off := 8 * (n - 1 - k)
     let reg := argRegs[k]!
     a := movLoadMem64 a reg rsp (Int.ofNat off)
-  if n > 0 then
-    a := aluImm32 a true 0 rsp (Int.ofNat (8 * n))
+  if n > 6 then
+    let extra := n - 6
+    a := aluImm32 a true 5 rsp (Int.ofNat (8 * extra))
+    for j in [:extra] do
+      let srcOff := 8 * extra + 8 * (n - 1 - (6 + j))
+      let dstOff := 8 * j
+      a := movLoadMem64 a r11 rsp (Int.ofNat srcOff)
+      a := movStoreMem64 a r11 rsp (Int.ofNat dstOff)
   a := callL a sym
+  let popBytes := if n > 6 then 8 * (2 * n - 6) else 8 * n
+  if popBytes > 0 then
+    a := aluImm32 a true 0 rsp (Int.ofNat popBytes)
   let retKind ← kindAt m callee.retType
   if retKind != .void then
     a := pushR a rax
   pure a
+
+private def castKindIsSigned : Nat → Bool
+  | 2 | 3 | 4 | 5 | 10 => true
+  | _ => false
+
+private def castKindWidth : Nat → Nat
+  | 2 => 8
+  | 3 => 16
+  | 4 => 32
+  | 5 => 64
+  | 6 => 8
+  | 7 => 16
+  | 8 => 32
+  | 9 => 64
+  | 10 => 64
+  | 11 => 64
+  | _ => 0
+
+private def emitRangeCheck (a0 : Asm) (srcKind dstKind : Nat) : Except String Asm := do
+  let sw := castKindWidth srcKind
+  let dw := castKindWidth dstKind
+  if sw == 0 || dw == 0 then
+    throw s!"cast uses unsupported integer kind (source {srcKind}, target {dstKind})"
+  let sSigned := castKindIsSigned srcKind
+  let dSigned := castKindIsSigned dstKind
+  let a := a0
+  if sSigned && dSigned then
+    if dw < 64 then
+      let maxV := 2 ^ (dw - 1) - 1
+      let minV := 18446744073709551616 - 2 ^ (dw - 1)
+      let a := movImm64 a r8 maxV
+      let a := aluRR a true 0x39 rax r8 -- cmp rax, max
+      let a := jccL a 0xF "lore_rt_trap_cast" -- jg
+      let a := movImm64 a r8 minV
+      let a := aluRR a true 0x39 rax r8
+      pure (jccL a 0xC "lore_rt_trap_cast") -- jl
+    else pure a
+  else if sSigned && !dSigned then
+    let a := testRR a rax rax
+    let a := jccL a 8 "lore_rt_trap_cast" -- js: negative
+    if dw < 64 then
+      let maxV := 2 ^ dw - 1
+      let a := movImm64 a r8 maxV
+      let a := aluRR a true 0x39 rax r8
+      pure (jccL a 7 "lore_rt_trap_cast") -- ja
+    else pure a
+  else if !sSigned && dSigned then
+    let maxV := if dw == 64 then 2 ^ 63 - 1 else 2 ^ (dw - 1) - 1
+    let a := movImm64 a r8 maxV
+    let a := aluRR a true 0x39 rax r8
+    pure (jccL a 7 "lore_rt_trap_cast") -- ja
+  else
+    if dw < 64 then
+      let maxV := 2 ^ dw - 1
+      let a := movImm64 a r8 maxV
+      let a := aluRR a true 0x39 rax r8
+      pure (jccL a 7 "lore_rt_trap_cast")
+    else pure a
+
+private def emitCast (a0 : Asm) (ins : Instr) : Except String Asm := do
+  let srcKind := ins.b % 256
+  let dstKind := ins.a
+  let unchecked := (ins.b &&& 0x100) != 0
+  let a := popR a0 rax
+  let a ← if unchecked then pure a
+    else emitRangeCheck a srcKind dstKind
+  let a := match dstKind with
+    | 2 => movsxRaxAl a
+    | 3 => movsxRaxAx a
+    | 4 => movsxd a rax rax
+    | 5 => a
+    | 6 => movzxEaxAl a
+    | 7 => movzxEaxAx a
+    | 8 => movRR32 a rax rax
+    | 9 | 10 | 11 => a
+    | _ => a
+  pure (pushR a rax)
 
 private def emitInstr (m : Module) (fi : Nat) (fn : Function) (idx : Nat)
     (ins : Instr) (a0 : Asm) : Except String Asm := do
@@ -742,6 +1077,8 @@ private def emitInstr (m : Module) (fi : Nat) (fn : Function) (idx : Nat)
   | .pushU32 => pure (pushImm a (ins.u64 % 4294967296))
   | .pushU64 => pure (pushImm a (ins.u64 % 18446744073709551616))
   | .pushBool => pure (pushImm a (if ins.u64 != 0 then 1 else 0))
+  | .pushF64 =>
+    pure (pushImm a (ins.f64Bits % 18446744073709551616))
   | .pushStr =>
     let a := movAbsLabel a rax (strDescLabel ins.a)
     pure (pushR a rax)
@@ -774,20 +1111,32 @@ private def emitInstr (m : Module) (fi : Nat) (fn : Function) (idx : Nat)
   | .pop => pure (aluImm32 a true 0 rsp 8)
   | .add | .sub | .mul =>
     let k ← kindAt m ins.type
-    emitAddSubMul a ins.op k
-  | .div | .mod =>
+    if k == .f64 then emitF64Binop a ins.op
+    else if (ins.op == .add || ins.op == .sub) && ins.a == 1 then
+      emitPtrArith a ins.op
+    else emitAddSubMul a ins.op k
+  | .div =>
+    let k ← kindAt m ins.type
+    if k == .f64 then emitF64Binop a ins.op else emitDivMod a ins.op k fi idx
+  | .mod =>
     let k ← kindAt m ins.type
     emitDivMod a ins.op k fi idx
   | .neg =>
     let k ← kindAt m ins.type
-    requireInteger k "neg"
-    let signed := isSignedKind k
-    let is64 := is64Kind k
-    let a := popR a rax
-    let a := negR a is64 rax
-    let a := if signed then jccL a 0 "lore_rt_trap_overflow" else a
-    let a := canonicalize a k
-    pure (pushR a rax)
+    if k == .f64 then
+      let a := popR a rax
+      let a := movImm64 a rcx 9223372036854775808
+      let a := aluRR a true 0x31 rax rcx
+      pure (pushR a rax)
+    else do
+      requireInteger k "neg"
+      let signed := isSignedKind k
+      let is64 := is64Kind k
+      let a := popR a rax
+      let a := negR a is64 rax
+      let a := if signed then jccL a 0 "lore_rt_trap_overflow" else a
+      let a := canonicalize a k
+      pure (pushR a rax)
   | .not =>
     let k ← kindAt m ins.type
     if k != .bool then throw s!"not requires bool, got {kindName k}"
@@ -841,6 +1190,307 @@ private def emitInstr (m : Module) (fi : Nat) (fn : Function) (idx : Nat)
     let a := popR a rdi
     let a := callL a "lore_rt_str_len"
     pure (pushR a rax)
+  | .strGet =>
+    let a := popR a rcx -- index
+    let a := popR a rdx -- string descriptor
+    let a := movLoadMem64 a r8 rdx 8 -- length
+    let a := aluRR a true 0x39 rcx r8 -- cmp index, length
+    let a := jccL a 3 "lore_rt_trap_bounds" -- jae
+    let a := movLoadMem64 a rax rdx 0 -- data pointer
+    let a := aluRR a true 0x01 rax rcx
+    let a := movLoadMem8Z a rax rax 0
+    pure (pushR a rax)
+  | .cast => emitCast a ins
+  | .arrayNew =>
+    let count := ins.a
+    let words := if count == 0 then 1 else count
+    let a := movImm64 a rdi (8 * words)
+    let a := callL a "lore_rt_alloc"
+    let a := movRR a r8 rax
+    let mut acc := a
+    for k in [:count] do
+      acc := movLoadMem64 acc rax rsp (Int.ofNat (8 * (count - 1 - k)))
+      acc := movStoreMem64 acc rax r8 (Int.ofNat (8 * k))
+    let a := if count > 0 then aluImm32 acc true 0 rsp (Int.ofNat (8 * count)) else acc
+    pure (pushR a r8)
+  | .arrayGet =>
+    let t ← typeAt m ins.type
+    if t.kind != .array then throw "array.get requires an array type"
+    if t.len < 0 then throw "array type has negative length"
+    let len := t.len.toNat
+    let a := popR a rcx -- index
+    let a := popR a rdx -- array pointer
+    let a := movImm64 a r8 len
+    let a := aluRR a true 0x39 rcx r8 -- cmp index, len
+    let a := jccL a 3 "lore_rt_trap_bounds" -- jae
+    let a := shlImm a true rcx 3
+    let a := aluRR a true 0x01 rcx rdx
+    let a := movLoadMem64 a rax rcx 0
+    pure (pushR a rax)
+  | .arraySet =>
+    let t ← typeAt m ins.type
+    if t.kind != .array then throw "array.set requires an array type"
+    if t.len < 0 then throw "array type has negative length"
+    let len := t.len.toNat
+    let words := if len == 0 then 1 else len
+    let a := popR a rdx -- value
+    let a := popR a rcx -- index
+    let a := popR a rsi -- array pointer
+    let a := movRR a r9 rcx
+    let a := movRR a r10 rdx
+    let a := movRR a r11 rsi
+    let a := movImm64 a r8 len
+    let a := aluRR a true 0x39 r9 r8
+    let a := jccL a 3 "lore_rt_trap_bounds"
+    let a := movImm64 a rdi (8 * words)
+    let a := callL a "lore_rt_alloc"
+    let a := movRR a r8 rax
+    let mut acc := a
+    for k in [:len] do
+      acc := movLoadMem64 acc rax r11 (Int.ofNat (8 * k))
+      acc := movStoreMem64 acc rax r8 (Int.ofNat (8 * k))
+    let a := movRR acc rax r9
+    let a := shlImm a true rax 3
+    let a := aluRR a true 0x01 rax r8
+    let a := movStoreMem64 a r10 rax 0
+    pure (pushR a r8)
+  | .structNew =>
+    let count := ins.a
+    let words := if count == 0 then 1 else count
+    let a := movImm64 a rdi (8 * words)
+    let a := callL a "lore_rt_alloc"
+    let a := movRR a r8 rax
+    let mut acc := a
+    for k in [:count] do
+      acc := movLoadMem64 acc rax rsp (Int.ofNat (8 * (count - 1 - k)))
+      acc := movStoreMem64 acc rax r8 (Int.ofNat (8 * k))
+    let a := if count > 0 then aluImm32 acc true 0 rsp (Int.ofNat (8 * count)) else acc
+    pure (pushR a r8)
+  | .structGet =>
+    let t ← typeAt m ins.type
+    if t.kind != .struct then throw "struct.get requires a struct type"
+    if ins.a >= t.fields.size then throw "struct.get field index out of range"
+    let a := popR a rax
+    let a := movLoadMem64 a rax rax (Int.ofNat (8 * ins.a))
+    pure (pushR a rax)
+  | .structSet =>
+    let t ← typeAt m ins.type
+    if t.kind != .struct then throw "struct.set requires a struct type"
+    if ins.a >= t.fields.size then throw "struct.set field index out of range"
+    let words := if t.fields.size == 0 then 1 else t.fields.size
+    let a := popR a rdx -- value
+    let a := popR a rsi -- struct pointer
+    let a := movRR a r11 rsi
+    let a := movRR a r9 rdx
+    let a := movImm64 a rdi (8 * words)
+    let a := callL a "lore_rt_alloc"
+    let a := movRR a r8 rax
+    let mut acc := a
+    for k in [:t.fields.size] do
+      acc := movLoadMem64 acc rax r11 (Int.ofNat (8 * k))
+      acc := movStoreMem64 acc rax r8 (Int.ofNat (8 * k))
+    let a := movStoreMem64 acc r9 r8 (Int.ofNat (8 * ins.a))
+    pure (pushR a r8)
+  | .enumNew =>
+    let t ← typeAt m ins.type
+    if t.kind != .enum then throw "enum.new requires an enum type"
+    if ins.a >= t.variants.size then throw "enum.new variant index out of range"
+    let count := ins.b
+    let words := 1 + count
+    let a := movImm64 a rdi (8 * words)
+    let a := callL a "lore_rt_alloc"
+    let a := movRR a r8 rax
+    let a := movImm64 a rax ins.a
+    let a := movStoreMem64 a rax r8 0
+    let mut acc := a
+    for k in [:count] do
+      acc := movLoadMem64 acc rax rsp (Int.ofNat (8 * (count - 1 - k)))
+      acc := movStoreMem64 acc rax r8 (Int.ofNat (8 * (1 + k)))
+    let a := if count > 0 then aluImm32 acc true 0 rsp (Int.ofNat (8 * count)) else acc
+    pure (pushR a r8)
+  | .enumTag =>
+    let a := popR a rax
+    let a := movLoadMem64 a rax rax 0
+    let a := movsxd a rax rax
+    pure (pushR a rax)
+  | .enumPayload =>
+    let a := popR a rax
+    let a := movLoadMem64 a rax rax (Int.ofNat (8 * (1 + ins.b)))
+    pure (pushR a rax)
+  | .boxNew =>
+    let a := popR a r10
+    let a := movImm32 a rdi 24
+    let a := callL a "lore_rt_alloc"
+    let a := movRR a r8 rax
+    let a := movImm64 a r9 boxCellMagic
+    let a := movStoreMem64 a r9 r8 0
+    let a := movStoreMem64 a r10 r8 16
+    let a := leaMem a rax r8 16
+    pure (pushR a rax)
+  | .boxGet =>
+    let a := popR a rax
+    let a := movLoadMem64 a rax rax 0
+    pure (pushR a rax)
+  | .boxSet =>
+    let a := popR a r10
+    let a := popR a rax
+    let a := movStoreMem64 a r10 rax 0
+    pure (pushR a r10)
+  | .boxFree =>
+    let a := popR a rax
+    let a := testRR a rax rax
+    let a := jccL a 4 "lore_rt_trap_dangling"
+    let a := aluRR a false 0x31 rdx rdx
+    let a := movStoreMem64 a rdx rax (-16)
+    pure a
+  | .laddrLocal =>
+    if ins.a >= fn.locals.size then
+      throw s!"laddr_local index {ins.a} out of range"
+    let a := leaMem a rax rbp (-(Int.ofNat (8 * (ins.a + 1))))
+    pure (pushR a rax)
+  | .laddrGlobal =>
+    if ins.a >= m.globals.size then
+      throw s!"laddr_global index {ins.a} out of range"
+    let a := movAbsLabel a rax (globalLabel ins.a)
+    pure (pushR a rax)
+  | .lfieldAddr =>
+    let t ← typeAt m ins.type
+    if t.kind != .struct then throw "lfield.addr requires a struct type"
+    if ins.a >= t.fields.size then throw "lfield.addr field out of range"
+    let a := popR a rax
+    let a := movLoadMem64 a rax rax 0
+    let a := leaMem a rax rax (Int.ofNat (8 * ins.a))
+    pure (pushR a rax)
+  | .larrayAddr =>
+    let t ← typeAt m ins.type
+    if t.kind != .array then throw "larray.addr requires an array type"
+    if t.len < 0 then throw "array type has negative length"
+    let len := t.len.toNat
+    let a := popR a r10
+    let a := popR a rax
+    let a := movLoadMem64 a rax rax 0
+    let a := movImm64 a r8 len
+    let a := aluRR a true 0x39 r10 r8
+    let a := jccL a 3 "lore_rt_trap_bounds"
+    let a := shlImm a true r10 3
+    let a := aluRR a true 0x01 r10 rax
+    pure (pushR a r10)
+  | .ptrLoad =>
+    let a := popR a rax
+    let a := testRR a rax rax
+    let a := jccL a 4 "lore_rt_trap_null"
+    let a := movLoadMem64 a rax rax 0
+    pure (pushR a rax)
+  | .ptrStore =>
+    let a := popR a r10
+    let a := popR a rax
+    let a := testRR a rax rax
+    let a := jccL a 4 "lore_rt_trap_null"
+    let a := movStoreMem64 a r10 rax 0
+    pure (pushR a r10)
+  | .viewNew =>
+    let kind := ins.u64
+    let a := popR a r10
+    let a := popR a r11
+    let a := movImm32 a rdi 32
+    let a := callL a "lore_rt_alloc"
+    let a := movRR a r8 rax
+    let a := movStoreMem64 a r10 r8 0
+    let a := movImm64 a rax ins.a
+    let a := movStoreMem64 a rax r8 8
+    if kind == 3 then
+      let a := testRR a r11 r11
+      let a := jccL a 4 "lore_rt_trap_dangling"
+      let a := movLoadMem64 a rdx r11 16
+      let a := movImm64 a rcx 18446744073709551614
+      let a := aluRR a true 0x21 rdx rcx
+      let a := if ins.b != 0 then aluImm32 a true 1 rdx 1 else a
+      let a := movStoreMem64 a rdx r8 16
+      let a := movLoadMem64 a rdx r11 24
+      let a := movStoreMem64 a rdx r8 24
+      pure (pushR a r8)
+    else
+      let flags := (kind <<< 1) + (if ins.b != 0 then 1 else 0)
+      let a := movImm64 a rax flags
+      let a := movStoreMem64 a rax r8 16
+      if kind == 2 then
+        let a := testRR a r11 r11
+        let a := jccL a 4 "lore_rt_trap_dangling"
+        let a := aluImm32 a true 5 r11 16
+        let a := movStoreMem64 a r11 r8 24
+        pure (pushR a r8)
+      else if kind == 1 then
+        let a := testRR a r11 r11
+        let a := jccL a 4 "lore_rt_trap_dangling"
+        let a := movStoreMem64 a r11 r8 24
+        pure (pushR a r8)
+      else
+        let a := aluRR a false 0x31 rdx rdx
+        let a := movStoreMem64 a rdx r8 24
+        pure (pushR a r8)
+  | .viewGet =>
+    let a := popR a rdi
+    let a := movImm32 a rsi 0
+    let a := callL a "lore_rt_view_validate"
+    let a := movLoadMem64 a rax rdi 0
+    let a := movLoadMem64 a rax rax 0
+    pure (pushR a rax)
+  | .viewSet =>
+    let a := popR a r10
+    let a := popR a rdi
+    let a := movImm32 a rsi 1
+    let a := callL a "lore_rt_view_validate"
+    let a := movLoadMem64 a rcx rdi 0
+    let a := movStoreMem64 a r10 rcx 0
+    pure (pushR a r10)
+  | .viewTarget =>
+    let a := popR a rdi
+    let a := movImm32 a rsi (if ins.a != 0 then 1 else 0)
+    let a := callL a "lore_rt_view_validate"
+    let a := movLoadMem64 a rax rdi 0
+    pure (pushR a rax)
+  | .viewIndexAddr =>
+    let a := popR a r10
+    let a := popR a rdi
+    let a := movImm32 a rsi (if ins.a != 0 then 1 else 0)
+    let a := callL a "lore_rt_view_validate"
+    let a := movLoadMem64 a r8 rdi 8
+    let a := aluRR a true 0x39 r10 r8
+    let a := jccL a 3 "lore_rt_trap_bounds"
+    let a := movLoadMem64 a rax rdi 0
+    let a := movLoadMem64 a rax rax 0
+    let a := shlImm a true r10 3
+    let a := aluRR a true 0x01 r10 rax
+    pure (pushR a r10)
+  | .viewIndexGet =>
+    let a := popR a r10
+    let a := popR a rdi
+    let a := movImm32 a rsi 0
+    let a := callL a "lore_rt_view_validate"
+    let a := movLoadMem64 a r8 rdi 8
+    let a := aluRR a true 0x39 r10 r8
+    let a := jccL a 3 "lore_rt_trap_bounds"
+    let a := movLoadMem64 a rax rdi 0
+    let a := movLoadMem64 a rax rax 0
+    let a := shlImm a true r10 3
+    let a := aluRR a true 0x01 r10 rax
+    let a := movLoadMem64 a rax r10 0
+    pure (pushR a rax)
+  | .viewIndexSet =>
+    let a := popR a r11
+    let a := popR a r10
+    let a := popR a rdi
+    let a := movImm32 a rsi 1
+    let a := callL a "lore_rt_view_validate"
+    let a := movLoadMem64 a r8 rdi 8
+    let a := aluRR a true 0x39 r10 r8
+    let a := jccL a 3 "lore_rt_trap_bounds"
+    let a := movLoadMem64 a rax rdi 0
+    let a := movLoadMem64 a rax rax 0
+    let a := shlImm a true r10 3
+    let a := aluRR a true 0x01 r10 rax
+    let a := movStoreMem64 a r11 r10 0
+    pure (pushR a r11)
   | .fnAddr =>
     let callee ← match m.functions.get? ins.a with
       | some f => pure f
@@ -849,8 +1499,6 @@ private def emitInstr (m : Module) (fi : Nat) (fn : Function) (idx : Nat)
       else fnLabel ins.a
     let a := movAbsLabel a rax sym
     pure (pushR a rax)
-  | other =>
-    throw s!"unsupported IR instruction {repr other} (line {ins.line}:{ins.col})"
 
 private def emitFunction (m : Module) (fi : Nat) (fn : Function)
     (a0 : Asm) : Except String Asm := do
@@ -863,12 +1511,16 @@ private def emitFunction (m : Module) (fi : Nat) (fn : Function)
     a := movRR a rbp rsp
     if frameSize > 0 then
       a := aluImm32 a true 5 rsp (Int.ofNat frameSize)
-    if fn.params.size > 6 then
-      throw s!"function {sym} has {fn.params.size} parameters (max 6 in Lean x64 slice)"
     let argRegs : Array Nat := #[rdi, rsi, rdx, rcx, r8, r9]
-    for k in [:fn.params.size] do
+    let regCount := if fn.params.size < 6 then fn.params.size else 6
+    for k in [:regCount] do
       let reg := argRegs[k]!
       a := movStoreMem64 a reg rbp (-(Int.ofNat (8 * (k + 1))))
+    if fn.params.size > 6 then
+      for k in [6:fn.params.size] do
+        let srcOff := 16 + 8 * (k - 6)
+        a := movLoadMem64 a rax rbp (Int.ofNat srcOff)
+        a := movStoreMem64 a rax rbp (-(Int.ofNat (8 * (k + 1))))
     let mut idx := 0
     for ins in fn.instrs do
       a ← match emitInstr m fi fn idx ins a with
@@ -931,6 +1583,18 @@ private def emitRodata (m : Module) (a0 : Asm) : Except String Asm := do
   a := addBytes a (asciiBytes rtMsgOverflow)
   a := addLabel a "lore_rt_msg_divzero"
   a := addBytes a (asciiBytes rtMsgDivzero)
+  a := addLabel a "lore_rt_msg_bounds"
+  a := addBytes a (asciiBytes rtMsgBounds)
+  a := addLabel a "lore_rt_msg_cast"
+  a := addBytes a (asciiBytes rtMsgCast)
+  a := addLabel a "lore_rt_msg_oom"
+  a := addBytes a (asciiBytes rtMsgOom)
+  a := addLabel a "lore_rt_msg_null"
+  a := addBytes a (asciiBytes rtMsgNull)
+  a := addLabel a "lore_rt_msg_dangling"
+  a := addBytes a (asciiBytes rtMsgDanglingView)
+  a := addLabel a "lore_rt_msg_readonly"
+  a := addBytes a (asciiBytes rtMsgReadonlyView)
   -- Module string payloads.
   for i in [:m.strings.size] do
     let str := m.strings[i]!
@@ -955,11 +1619,17 @@ private def emitDataSection (m : Module) (a0 : Asm) : Asm := Id.run do
     a := addLabel a (strDescLabel i)
     a := emitAbs64 a (strDataLabel i)
     a := emitU64 a (Int.ofNat str.len)
-  -- Reserve a little real data so the RW segment always has file bytes.
-  a := addBytes a (List.replicate 16 0)
+  -- Heap bump pointer lives in the writable file data and starts at the
+  -- zero-initialized BSS heap arena.
+  a := addLabel a "lore_heap_cur"
+  a := emitAbs64 a "lore_heap_base"
   let bssStart := a.buf.size
   for i in [:m.globals.size] do
     a := addLabelAt a (globalLabel i) (bssStart + 8 * i)
+  let heapBase := bssStart + 8 * m.globals.size
+  let heapLimit := heapBase + x64HeapBytes
+  a := addLabelAt a "lore_heap_base" heapBase
+  a := addLabelAt a "lore_heap_limit" heapLimit
   pure a
 
 private partial def findLabel (xs : List (String × Nat)) (name : String) :
@@ -1047,7 +1717,7 @@ def emitExecutable (m : Module) : Except String ByteArray := do
   let a4 := emitDataSection m a3
   let dataOff := alignUp rxEnd pageSize
   let dataFileBytes := a4.buf.size - dataOff
-  let bssBytes := 8 * m.globals.size
+  let bssBytes := 8 * m.globals.size + x64HeapBytes
   let startOff ← findLabelE a4.labels "_start"
   let entry := baseVaddr + startOff
   let mut buf := a4.buf

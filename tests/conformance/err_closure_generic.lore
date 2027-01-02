@@ -1,0 +1,7 @@
+// test: closures inside generic functions are rejected
+// expect-error: E0200
+fn wrap[T](x: T) -> T {
+  fn(T) -> T f = |y: T| -> T { return y; };
+  return f(x);
+}
+fn main() -> i32 { return wrap(3); }

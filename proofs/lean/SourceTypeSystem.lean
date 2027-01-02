@@ -2152,5 +2152,1236 @@ private def runEarlyReturnSample : Bool :=
 #guard runAddSample
 #guard runIteSample
 #guard runEarlyReturnSample
+/-! ## Fixed arrays, tuples and enums (aggregate source layer)
+
+This section extends the source model with finite fixed-length arrays, tuples
+and enums (tagged payloads).  It is a standalone, executable typing/evaluation
+layer over `Lore.Semantics.Val` scalar leaves; it models the aggregate shapes
+and failure modes (out-of-bounds array index, tuple projection out of range,
+missing enum variant, payload tag mismatch) without claiming a refinement of
+the C aggregate lowering.  All failures return `none` (fail closed).
+-/
+
+inductive ATy where
+  | scalar (ty : Ty)
+  | tuple (elems : List ATy)
+  | array (elem : ATy) (len : Nat)
+  | enum (variants : List ATy)
+  deriving Repr, Inhabited
+
+inductive AVal where
+  | scalar (v : Val)
+  | tuple (vals : List AVal)
+  | array (vals : List AVal)
+  | enum (tag : Nat) (payload : List AVal)
+  deriving Repr, Inhabited
+
+mutual
+def ATy.beq : ATy → ATy → Bool
+  | .scalar a, .scalar b => a == b
+  | .tuple as, .tuple bs => ATyList.beq as bs
+  | .array a n, .array b m => decide (n = m) && ATy.beq a b
+  | .enum as, .enum bs => ATyList.beq as bs
+  | _, _ => false
+termination_by a b => sizeOf a + sizeOf b
+
+def ATyList.beq : List ATy → List ATy → Bool
+  | [], [] => true
+  | a :: as, b :: bs => ATy.beq a b && ATyList.beq as bs
+  | _, _ => false
+termination_by xs ys => sizeOf xs + sizeOf ys
+end
+
+theorem ATy.beq_sound {a b : ATy} (h : ATy.beq a b = true) : a = b := by
+  cases a with
+  | scalar sa =>
+      cases b with
+      | scalar sb =>
+          simp only [ATy.beq] at h
+          cases sa <;> cases sb <;> simp_all
+      | tuple _ | array _ _ | enum _ => simp [ATy.beq] at h
+  | tuple as =>
+      cases b with
+      | tuple bs =>
+          simp only [ATy.beq] at h
+          rw [ATyList.beq_sound h]
+      | scalar _ | array _ _ | enum _ => simp [ATy.beq] at h
+  | array ae al =>
+      cases b with
+      | array be bl =>
+          simp only [ATy.beq, Bool.and_eq_true, decide_eq_true_eq] at h
+          rw [h.1, ATy.beq_sound h.2]
+      | scalar _ | tuple _ | enum _ => simp [ATy.beq] at h
+  | enum as =>
+      cases b with
+      | enum bs =>
+          simp only [ATy.beq] at h
+          rw [ATyList.beq_sound h]
+      | scalar _ | tuple _ | array _ _ => simp [ATy.beq] at h
+where
+  ATyList.beq_sound : ∀ {xs ys : List ATy}, ATyList.beq xs ys = true → xs = ys
+    | [], [], _ => rfl
+    | a :: as, b :: bs, h => by
+        simp only [ATyList.beq, Bool.and_eq_true] at h
+        have h1 := ATy.beq_sound h.1
+        have h2 := ATyList.beq_sound h.2
+        rw [h1, h2]
+    | [], _ :: _, h => by simp [ATyList.beq] at h
+    | _ :: _, [], h => by simp [ATyList.beq] at h
+
+mutual
+inductive AValsHaveTy : List AVal → List ATy → Prop where
+  | nil : AValsHaveTy [] []
+  | cons {v vs t ts} :
+      AValHasTy v t → AValsHaveTy vs ts → AValsHaveTy (v :: vs) (t :: ts)
+
+inductive AValHasTy : AVal → ATy → Prop where
+  | scalar {v ty} : valTy v = ty → AValHasTy (.scalar v) (.scalar ty)
+  | tuple {vs ts} : AValsHaveTy vs ts → AValHasTy (.tuple vs) (.tuple ts)
+  | array {vs elem len} :
+      AValsHaveTy vs (List.replicate len elem) →
+      AValHasTy (.array vs) (.array elem len)
+  | enum {tag payload variants vt} :
+      variants[tag]? = some vt → AValHasTy (.tuple payload) vt →
+      AValHasTy (.enum tag payload) (.enum variants)
+end
+
+inductive AExpr where
+  | lit (v : Val)
+  | var (idx : Nat)
+  | unary (op : UnOp) (e : AExpr)
+  | binary (op : BinOp) (a b : AExpr)
+  | cmp (op : CmpOp) (a b : AExpr)
+  | tuple (es : List AExpr)
+  | arrayLit (elem : ATy) (es : List AExpr)
+  | arrayRepeat (elem : ATy) (n : Nat) (e : AExpr)
+  | enum (variants : List ATy) (tag : Nat) (args : List AExpr)
+  | proj (idx : Nat) (e : AExpr)
+  | index (arr : AExpr) (idx : AExpr)
+  | tag (e : AExpr)
+  | payload (tag : Nat) (e : AExpr)
+  deriving Repr, Inhabited
+
+mutual
+  def inferAList (env : List ATy) : List AExpr → Option (List ATy)
+    | [] => some []
+    | e :: es =>
+        match inferA env e, inferAList env es with
+        | some t, some ts => some (t :: ts)
+        | _, _ => none
+
+  def inferA (env : List ATy) : AExpr → Option ATy
+    | .lit v => some (.scalar (valTy v))
+    | .var idx => env[idx]?
+    | .unary op e =>
+        match inferA env e with
+        | some (.scalar ty) =>
+            match unaryResult op ty with
+            | some rty => some (.scalar rty)
+            | none => none
+        | _ => none
+    | .binary op a b =>
+        match inferA env a, inferA env b with
+        | some (.scalar ta), some (.scalar tb) =>
+            if ta == tb then
+              match binaryResult op ta with
+              | some rty => some (.scalar rty)
+              | none => none
+            else none
+        | _, _ => none
+    | .cmp op a b =>
+        match inferA env a, inferA env b with
+        | some (.scalar ta), some (.scalar tb) =>
+            if ta == tb then
+              match cmpResult op ta with
+              | some rty => some (.scalar rty)
+              | none => none
+            else none
+        | _, _ => none
+    | .tuple es =>
+        match inferAList env es with
+        | some ts => some (.tuple ts)
+        | none => none
+    | .arrayLit elem es =>
+        match inferAList env es with
+        | some ts =>
+            if ts.all (fun t => ATy.beq t elem) then
+              some (.array elem ts.length)
+            else none
+        | none => none
+    | .arrayRepeat elem n e =>
+        match inferA env e with
+        | some t => if ATy.beq t elem then some (.array elem n) else none
+        | none => none
+    | .enum variants tag args =>
+        match variants[tag]? with
+        | none => none
+        | some vt =>
+            match inferAList env args with
+            | some ts => if ATy.beq (.tuple ts) vt then some (.enum variants) else none
+            | none => none
+    | .proj idx e =>
+        match inferA env e with
+        | some (.tuple elems) =>
+            match elems[idx]? with
+            | some t => some t
+            | none => none
+        | _ => none
+    | .index arr idx =>
+        match inferA env arr, inferA env idx with
+        | some (.array elem _), some (.scalar _) => some elem
+        | _, _ => none
+    | .tag e =>
+        match inferA env e with
+        | some (.enum _) => some (.scalar .u32)
+        | _ => none
+    | .payload tag e =>
+        match inferA env e with
+        | some (.enum variants) =>
+            match variants[tag]? with
+            | some vt => some vt
+            | none => none
+        | _ => none
+end
+
+def scalarIndexOf : Val → Option Nat
+  | .u32 v => some v.toNat
+  | .u64 v => some v.toNat
+  | _ => none
+
+mutual
+  def evalAList (locals : List AVal) : List AExpr → Option (List AVal)
+    | [] => some []
+    | e :: es =>
+        match evalA locals e, evalAList locals es with
+        | some v, some vs => some (v :: vs)
+        | _, _ => none
+
+  def evalA (locals : List AVal) : AExpr → Option AVal
+    | .lit v => some (.scalar v)
+    | .var idx => locals[idx]?
+    | .unary op e =>
+        match evalA locals e with
+        | some (.scalar v) =>
+            match evalUnary op v with
+            | some w => some (.scalar w)
+            | none => none
+        | _ => none
+    | .binary op a b =>
+        match evalA locals a, evalA locals b with
+        | some (.scalar va), some (.scalar vb) =>
+            match evalBinary op va vb with
+            | some w => some (.scalar w)
+            | none => none
+        | _, _ => none
+    | .cmp op a b =>
+        match evalA locals a, evalA locals b with
+        | some (.scalar va), some (.scalar vb) =>
+            match evalCmp op va vb with
+            | some w => some (.scalar w)
+            | none => none
+        | _, _ => none
+    | .tuple es =>
+        match evalAList locals es with
+        | some vs => some (.tuple vs)
+        | none => none
+    | .arrayLit _ es =>
+        match evalAList locals es with
+        | some vs => some (.array vs)
+        | none => none
+    | .arrayRepeat _ n e =>
+        match evalA locals e with
+        | some v => some (.array (List.replicate n v))
+        | none => none
+    | .enum _ tag args =>
+        match evalAList locals args with
+        | some vs => some (.enum tag vs)
+        | none => none
+    | .proj idx e =>
+        match evalA locals e with
+        | some (.tuple vs) =>
+            match vs[idx]? with
+            | some v => some v
+            | none => none
+        | _ => none
+    | .index arr idx =>
+        match evalA locals arr, evalA locals idx with
+        | some (.array vs), some (.scalar iv) =>
+            match scalarIndexOf iv with
+            | some i =>
+                match vs[i]? with
+                | some v => some v
+                | none => none
+            | none => none
+        | _, _ => none
+    | .tag e =>
+        match evalA locals e with
+        | some (.enum tag _) => some (.scalar (.u32 (BitVec.ofNat 32 tag)))
+        | _ => none
+    | .payload tag e =>
+        match evalA locals e with
+        | some (.enum actual payload) =>
+            if actual = tag then some (.tuple payload) else none
+        | _ => none
+end
+
+inductive ATypedVals : List AVal → List ATy → Prop where
+  | nil : ATypedVals [] []
+  | cons {v vs t ts} :
+      AValHasTy v t → ATypedVals vs ts → ATypedVals (v :: vs) (t :: ts)
+
+theorem avalsHaveTy_to_atypedVals : {vs : List AVal} → {ts : List ATy} →
+    AValsHaveTy vs ts → ATypedVals vs ts
+  | [], [], .nil => .nil
+  | _ :: _, _ :: _, .cons hv hrest =>
+      .cons hv (avalsHaveTy_to_atypedVals hrest)
+
+private theorem atypedVals_get? {vals : List AVal} {tys : List ATy}
+    (h : ATypedVals vals tys) {i : Nat} {ty : ATy}
+    (hi : tys[i]? = some ty) :
+    ∃ v, vals[i]? = some v ∧ AValHasTy v ty := by
+  induction h generalizing i with
+  | nil => cases i <;> simp at hi
+  | @cons v vs t ts hv _ ih =>
+      cases i with
+      | zero =>
+          simp only [List.getElem?_cons_zero] at hi
+          cases hi
+          exact ⟨v, by simp, hv⟩
+      | succ n =>
+          simp only [List.getElem?_cons_succ] at hi
+          obtain ⟨w, hw, hwty⟩ := ih hi
+          exact ⟨w, by simp [hw], hwty⟩
+
+private theorem list_all_true_mem' {α : Type} {p : α → Bool} {l : List α} {x : α}
+    (h : l.all p = true) (hx : x ∈ l) : p x = true := by
+  induction l with
+  | nil => cases hx
+  | cons a as ih =>
+      simp only [List.all_cons, Bool.and_eq_true] at h
+      rcases List.mem_cons.mp hx with rfl | hmem
+      · exact h.1
+      · exact ih h.2 hmem
+
+private theorem avalsHaveTy_replicate_get? {vs : List AVal} {elem : ATy} {len : Nat}
+    (h : AValsHaveTy vs (List.replicate len elem)) {i : Nat} {v : AVal}
+    (hi : vs[i]? = some v) : AValHasTy v elem := by
+  induction len generalizing vs i with
+  | zero =>
+      cases h
+      simp at hi
+  | succ n ih =>
+      change AValsHaveTy vs (elem :: List.replicate n elem) at h
+      cases h with
+      | cons hv0 hrest =>
+          cases i with
+          | zero =>
+              simp only [List.getElem?_cons_zero] at hi
+              cases hi
+              exact hv0
+          | succ k =>
+              simp only [List.getElem?_cons_succ] at hi
+              exact ih hrest hi
+
+private theorem avalsHaveTy_get? {vs : List AVal} {ts : List ATy}
+    (h : AValsHaveTy vs ts) {i : Nat} {t : ATy} {v : AVal}
+    (ht : ts[i]? = some t) (hv : vs[i]? = some v) : AValHasTy v t := by
+  have h' := avalsHaveTy_to_atypedVals h
+  obtain ⟨w, hw, hwty⟩ := atypedVals_get? h' ht
+  rw [hv] at hw
+  cases hw
+  exact hwty
+
+mutual
+theorem evalA_typed (env : List ATy) {locals : List AVal}
+    (hl : ATypedVals locals env) (e : AExpr) {ty : ATy}
+    (hinf : inferA env e = some ty) :
+    ∀ {v : AVal}, evalA locals e = some v → AValHasTy v ty := by
+  intro v hev
+  cases e with
+  | lit val =>
+      simp only [inferA, Option.some.injEq] at hinf
+      simp only [evalA, Option.some.injEq] at hev
+      subst hinf; subst hev
+      exact .scalar rfl
+  | var idx =>
+      simp only [inferA] at hinf
+      simp only [evalA] at hev
+      obtain ⟨w, hw, hwty⟩ := atypedVals_get? hl hinf
+      rw [hw] at hev
+      cases hev
+      exact hwty
+  | unary op e0 =>
+      simp only [inferA] at hinf
+      cases hie : inferA env e0 with
+      | none => simp [hie] at hinf
+      | some t =>
+          cases t with
+          | scalar sty =>
+              simp only [hie] at hinf
+              cases hres : unaryResult op sty with
+              | none => simp [hres] at hinf
+              | some rty =>
+                  simp only [hres, Option.some.injEq] at hinf
+                  subst hinf
+                  simp only [evalA] at hev
+                  cases hve : evalA locals e0 with
+                  | none => simp [hve] at hev
+                  | some av =>
+                      cases av with
+                      | scalar v0 =>
+                          have hv0 : valTy v0 = sty := by
+                            have h := evalA_typed env hl e0 hie hve
+                            cases h with
+                            | scalar hty => exact hty
+                          simp only [hve] at hev
+                          obtain ⟨w, hw, hwty⟩ := evalUnary_typed hv0 hres
+                          simp only [hve, evalA, hw, Option.some.injEq] at hev
+                          subst hev
+                          exact .scalar hwty
+                      | tuple _ | array _ | enum _ _ => simp [hve] at hev
+          | tuple _ | array _ | enum _ => simp [hie] at hinf
+  | binary op a b =>
+      simp only [inferA] at hinf
+      cases hia : inferA env a with
+      | none => simp [hia] at hinf
+      | some ta =>
+          cases hb : inferA env b with
+          | none => simp [hia, hb] at hinf
+          | some tb =>
+              cases ta with
+              | scalar sta =>
+                  cases tb with
+                  | scalar stb =>
+                      simp only [hia, hb] at hinf
+                      by_cases hteq : sta = stb
+                      · subst sta
+                        simp only [beq_self_eq_true, if_true] at hinf
+                        cases hbr : binaryResult op stb with
+                        | none => simp [hbr] at hinf
+                        | some rty =>
+                            simp only [hbr, Option.some.injEq] at hinf
+                            subst hinf
+                            simp only [evalA] at hev
+                            cases hva : evalA locals a with
+                            | none => simp [hva] at hev
+                            | some va =>
+                                cases hvb : evalA locals b with
+                                | none => simp [hva, hvb] at hev
+                                | some vb =>
+                                    simp only [hva, hvb] at hev
+                                    cases va with
+                                    | scalar sva =>
+                                        cases vb with
+                                        | scalar svb =>
+                                            have ha := evalA_typed env hl a hia hva
+                                            have hb' := evalA_typed env hl b hb hvb
+                                            cases ha with
+                                            | scalar htya =>
+                                                cases hb' with
+                                                | scalar htyb =>
+                                                    obtain ⟨w, hw, hwty⟩ := evalBinary_typed htya htyb hbr
+                                                    simp only [hva, hvb, hw, Option.some.injEq] at hev
+                                                    subst hev
+                                                    exact .scalar hwty
+                                        | tuple _ | array _ | enum _ _ => simp [evalA] at hev
+                                    | tuple _ | array _ | enum _ _ => simp [evalA] at hev
+                      · have hbeq : (sta == stb) = false := by
+                          cases sta <;> cases stb <;> simp_all
+                        simp [hbeq] at hinf
+                  | tuple _ | array _ | enum _ => simp [hia, hb] at hinf
+              | tuple _ | array _ | enum _ => simp [hia, hb] at hinf
+  | cmp op a b =>
+      simp only [inferA] at hinf
+      cases hia : inferA env a with
+      | none => simp [hia] at hinf
+      | some ta =>
+          cases hb : inferA env b with
+          | none => simp [hia, hb] at hinf
+          | some tb =>
+              cases ta with
+              | scalar sta =>
+                  cases tb with
+                  | scalar stb =>
+                      simp only [hia, hb] at hinf
+                      by_cases hteq : sta = stb
+                      · subst sta
+                        simp only [beq_self_eq_true, if_true] at hinf
+                        cases hcr : cmpResult op stb with
+                        | none => simp [hcr] at hinf
+                        | some rty =>
+                            simp only [hcr, Option.some.injEq] at hinf
+                            subst hinf
+                            simp only [evalA] at hev
+                            cases hva : evalA locals a with
+                            | none => simp [hva] at hev
+                            | some va =>
+                                cases hvb : evalA locals b with
+                                | none => simp [hva, hvb] at hev
+                                | some vb =>
+                                    simp only [hva, hvb] at hev
+                                    cases va with
+                                    | scalar sva =>
+                                        cases vb with
+                                        | scalar svb =>
+                                            have ha := evalA_typed env hl a hia hva
+                                            have hb' := evalA_typed env hl b hb hvb
+                                            cases ha with
+                                            | scalar htya =>
+                                                cases hb' with
+                                                | scalar htyb =>
+                                                    obtain ⟨w, hw, hwty⟩ := evalCmp_typed htya htyb hcr
+                                                    simp only [hva, hvb, hw, Option.some.injEq] at hev
+                                                    subst hev
+                                                    exact .scalar hwty
+                                        | tuple _ | array _ | enum _ _ => simp [evalA] at hev
+                                    | tuple _ | array _ | enum _ _ => simp [evalA] at hev
+                      · have hbeq : (sta == stb) = false := by
+                          cases sta <;> cases stb <;> simp_all
+                        simp [hbeq] at hinf
+                  | tuple _ | array _ | enum _ => simp [hia, hb] at hinf
+              | tuple _ | array _ | enum _ => simp [hia, hb] at hinf
+  | tuple es =>
+      simp only [inferA] at hinf
+      cases hil : inferAList env es with
+      | none => simp [hil] at hinf
+      | some ts =>
+          simp only [hil, Option.some.injEq] at hinf
+          subst hinf
+          simp only [evalA] at hev
+          cases hvl : evalAList locals es with
+          | none => simp [hvl] at hev
+          | some vs =>
+              simp only [hvl, Option.some.injEq] at hev
+              subst hev
+              exact .tuple (evalAList_typed env hl es hil hvl)
+  | arrayLit elem es =>
+      simp only [inferA] at hinf
+      cases hil : inferAList env es with
+      | none => simp [hil] at hinf
+      | some ts =>
+          simp only [hil] at hinf
+          by_cases hall : ts.all (fun t => ATy.beq t elem) = true
+          · simp only [hall, if_true, Option.some.injEq] at hinf
+            subst hinf
+            simp only [evalA] at hev
+            cases hvl : evalAList locals es with
+            | none => simp [hvl] at hev
+            | some vs =>
+                simp only [hvl, Option.some.injEq] at hev
+                subst hev
+                have hvs := evalAList_typed env hl es hil hvl
+                have heq : ts = List.replicate ts.length elem := by
+                  apply List.eq_replicate_of_mem
+                  intro t ht
+                  have hb := list_all_true_mem' hall ht
+                  exact ATy.beq_sound hb
+                have hvs' : AValsHaveTy vs (List.replicate ts.length elem) := by
+                  rw [← heq]
+                  exact hvs
+                exact AValHasTy.array (elem := elem) (len := ts.length) hvs'
+          · have hfalse : ts.all (fun t => ATy.beq t elem) = false := by
+              cases hb : ts.all (fun t => ATy.beq t elem) <;> simp_all
+            simp [hfalse] at hinf
+  | arrayRepeat elem n e0 =>
+      simp only [inferA] at hinf
+      cases hie : inferA env e0 with
+      | none => simp [hie] at hinf
+      | some t =>
+          simp only [hie] at hinf
+          by_cases hbeq : ATy.beq t elem = true
+          · have htEq := ATy.beq_sound hbeq
+            simp only [hbeq, if_true, Option.some.injEq] at hinf
+            subst hinf
+            simp only [evalA] at hev
+            cases hve : evalA locals e0 with
+            | none => simp [hve] at hev
+            | some v0 =>
+                simp only [hve, Option.some.injEq] at hev
+                subst hev
+                have hv0 := evalA_typed env hl e0 hie hve
+                rw [htEq] at hv0
+                have hrep : AValsHaveTy (List.replicate n v0)
+                    (List.replicate n elem) := by
+                  induction n with
+                  | zero => exact .nil
+                  | succ k ihrep => exact .cons hv0 ihrep
+                exact .array hrep
+          · have hfalse : ATy.beq t elem = false := by
+              cases hb : ATy.beq t elem <;> simp_all
+            simp [hfalse] at hinf
+  | enum variants tag args =>
+      simp only [inferA] at hinf
+      cases hvt : variants[tag]? with
+      | none => simp [hvt] at hinf
+      | some vt =>
+          simp only [hvt] at hinf
+          cases hil : inferAList env args with
+          | none => simp [hil] at hinf
+          | some ts =>
+              simp only [hil] at hinf
+              by_cases hbeq : ATy.beq (.tuple ts) vt = true
+              · simp only [hbeq, if_true, Option.some.injEq] at hinf
+                subst hinf
+                simp only [evalA] at hev
+                cases hvl : evalAList locals args with
+                | none => simp [hvl] at hev
+                | some vs =>
+                    simp only [hvl, Option.some.injEq] at hev
+                    subst hev
+                    have hvs := evalAList_typed env hl args hil hvl
+                    have hEq := ATy.beq_sound hbeq
+                    rw [← hEq] at hvt
+                    exact .enum hvt (.tuple hvs)
+              · have hfalse : ATy.beq (.tuple ts) vt = false := by
+                  cases hb : ATy.beq (.tuple ts) vt <;> simp_all
+                simp [hfalse] at hinf
+  | proj idx e0 =>
+      simp only [inferA] at hinf
+      cases hie : inferA env e0 with
+      | none => simp [hie] at hinf
+      | some t =>
+          cases t with
+          | tuple elems =>
+              simp only [hie] at hinf
+              cases hget : elems[idx]? with
+              | none => simp [hget] at hinf
+              | some ty0 =>
+                  simp only [hget, Option.some.injEq] at hinf
+                  subst hinf
+                  simp only [evalA] at hev
+                  cases hve : evalA locals e0 with
+                  | none => simp [hve] at hev
+                  | some av =>
+                      cases av with
+                      | tuple vs =>
+                          have hval : AValHasTy (.tuple vs) (.tuple elems) :=
+                            evalA_typed env hl e0 hie hve
+                          cases hval with
+                          | tuple hvs =>
+                              simp only [hve] at hev
+                              cases hvsidx : vs[idx]? with
+                              | none => simp [hvsidx] at hev
+                              | some v0 =>
+                                  simp only [hvsidx, Option.some.injEq] at hev
+                                  subst hev
+                                  exact avalsHaveTy_get? hvs hget hvsidx
+                      | scalar _ | array _ | enum _ _ => simp [hve] at hev
+          | scalar _ | array _ | enum _ => simp [hie] at hinf
+  | index arr idx =>
+      simp only [inferA] at hinf
+      cases harr : inferA env arr with
+      | none => simp [harr] at hinf
+      | some ta =>
+          cases hidx : inferA env idx with
+          | none => simp [harr, hidx] at hinf
+          | some ti =>
+              cases ta with
+              | array elem len =>
+                  cases ti with
+                  | scalar _ =>
+                      simp only [harr, hidx, Option.some.injEq] at hinf
+                      subst hinf
+                      simp only [evalA] at hev
+                      cases hva : evalA locals arr with
+                      | none => simp [hva] at hev
+                      | some av =>
+                          cases hvi : evalA locals idx with
+                          | none => simp [hva, hvi] at hev
+                          | some iv =>
+                              cases av with
+                              | array vs =>
+                                  cases iv with
+                                  | scalar sv =>
+                                      have hvs := evalA_typed env hl arr harr hva
+                                      cases hvs with
+                                      | array hrep =>
+                                          simp only [hva, hvi] at hev
+                                          cases hi : scalarIndexOf sv with
+                                          | none => simp [hi] at hev
+                                          | some k =>
+                                              simp only [hi] at hev
+                                              cases hget : vs[k]? with
+                                              | none => simp [hget] at hev
+                                              | some v0 =>
+                                                  simp only [hget, Option.some.injEq] at hev
+                                                  subst hev
+                                                  exact avalsHaveTy_replicate_get? hrep hget
+                                  | tuple _ | array _ | enum _ _ => simp [hvi] at hev
+                              | scalar _ | tuple _ | enum _ _ => simp [hva] at hev
+                  | tuple _ | array _ | enum _ => simp [harr, hidx] at hinf
+              | scalar _ | tuple _ | enum _ => simp [harr, hidx] at hinf
+  | tag e0 =>
+      simp only [inferA] at hinf
+      cases hie : inferA env e0 with
+      | none => simp [hie] at hinf
+      | some t =>
+          cases t with
+          | enum variants =>
+              simp only [hie, Option.some.injEq] at hinf
+              subst hinf
+              simp only [evalA] at hev
+              cases hve : evalA locals e0 with
+              | none => simp [hve] at hev
+              | some av =>
+                  cases av with
+                  | enum tag payload =>
+                      simp only [hve, Option.some.injEq] at hev
+                      subst hev
+                      exact .scalar rfl
+                  | scalar _ | tuple _ | array _ => simp [hve] at hev
+          | scalar _ | tuple _ | array _ => simp [hie] at hinf
+  | payload tag e0 =>
+      simp only [inferA] at hinf
+      cases hie : inferA env e0 with
+      | none => simp [hie] at hinf
+      | some t =>
+          cases t with
+          | enum variants =>
+              simp only [hie] at hinf
+              cases hvt : variants[tag]? with
+              | none => simp [hvt] at hinf
+              | some vt =>
+                  simp only [hvt, Option.some.injEq] at hinf
+                  subst hinf
+                  simp only [evalA] at hev
+                  cases hve : evalA locals e0 with
+                  | none => simp [hve] at hev
+                  | some av =>
+                      cases av with
+                      | enum actual payload =>
+                          have hval : AValHasTy (.enum actual payload) (.enum variants) :=
+                            evalA_typed env hl e0 hie hve
+                          cases hval with
+                          | enum hvt' hpay =>
+                              simp only [hve] at hev
+                              by_cases heq : actual = tag
+                              · subst heq
+                                simp only [if_true, Option.some.injEq] at hev
+                                subst hev
+                                rw [hvt] at hvt'
+                                cases hvt'
+                                exact hpay
+                              · have hfalse : (actual = tag) = false := by simp [heq]
+                                simp [hfalse] at hev
+                      | scalar _ | tuple _ | array _ => simp [hve] at hev
+          | scalar _ | tuple _ | array _ => simp [hie] at hinf
+termination_by sizeOf e
+
+theorem evalAList_typed (env : List ATy) {locals : List AVal}
+    (hl : ATypedVals locals env) (es : List AExpr) {tys : List ATy}
+    (hinf : inferAList env es = some tys) :
+    ∀ {vs : List AVal}, evalAList locals es = some vs → AValsHaveTy vs tys := by
+  intro vs hev
+  cases es with
+  | nil =>
+      simp only [inferAList, Option.some.injEq] at hinf
+      subst hinf
+      simp only [evalAList, Option.some.injEq] at hev
+      subst hev
+      exact .nil
+  | cons e es =>
+      simp only [inferAList] at hinf
+      cases hie : inferA env e with
+      | none => simp [hie] at hinf
+      | some te =>
+          cases hil : inferAList env es with
+          | none => simp [hie, hil] at hinf
+          | some ts =>
+              simp only [hie, hil, Option.some.injEq] at hinf
+              subst hinf
+              simp only [evalAList] at hev
+              cases hve : evalA locals e with
+              | none => simp [hve] at hev
+              | some ve =>
+                  cases hvl : evalAList locals es with
+                  | none => simp [hve, hvl] at hev
+                  | some vls =>
+                      simp only [hve, hvl, Option.some.injEq] at hev
+                      subst hev
+                      exact .cons (evalA_typed env hl e hie hve)
+                        (evalAList_typed env hl es hil hvl)
+termination_by sizeOf es
+end
+
+/-! ### Executable aggregate-layer checks -/
+
+private def optATyEq (o : Option ATy) (expected : ATy) : Bool :=
+  match o with
+  | some t => ATy.beq t expected
+  | none => false
+
+private def sampleTupleTy : ATy := .tuple [.scalar .i32, .scalar .bool]
+
+private def sampleTupleVal : AVal :=
+  .tuple [.scalar (.i32 (BitVec.ofInt 32 7)), .scalar (.bool true)]
+
+private def sampleAggEnv : List ATy :=
+  [ .array (.scalar .i32) 3
+  , .enum [.tuple [], .tuple [.scalar .i32]]
+  , sampleTupleTy ]
+
+private def sampleAggLocals : List AVal :=
+  [ .array [.scalar (.i32 1), .scalar (.i32 2), .scalar (.i32 3)]
+  , .enum 1 [.scalar (.i32 9)]
+  , sampleTupleVal ]
+
+#guard optATyEq (inferA sampleAggEnv (.index (.var 0) (.lit (.u32 2)))) (.scalar .i32)
+#guard optATyEq (inferA sampleAggEnv (.index (.var 0) (.lit (.u32 3)))) (.scalar .i32)
+#guard (evalA sampleAggLocals (.index (.var 0) (.lit (.u32 2)))).isSome
+#guard (evalA sampleAggLocals (.index (.var 0) (.lit (.u32 3)))).isNone
+#guard optATyEq (inferA sampleAggEnv (.proj 1 (.var 2))) (.scalar .bool)
+#guard (inferA sampleAggEnv (.proj 5 (.var 2))).isNone
+#guard optATyEq (inferA sampleAggEnv (.tag (.var 1))) (.scalar .u32)
+#guard optATyEq (inferA sampleAggEnv (.payload 1 (.var 1))) (.tuple [.scalar .i32])
+#guard optATyEq (inferA sampleAggEnv (.payload 0 (.var 1))) (.tuple [])
+#guard optATyEq (inferA sampleAggEnv (.arrayLit (.scalar .i32)
+  [.lit (.i32 1), .lit (.i32 2), .lit (.i32 3)])) (.array (.scalar .i32) 3)
+#guard (inferA sampleAggEnv (.arrayLit (.scalar .i32)
+  [.lit (.i32 1), .lit (.bool true)])).isNone
+#guard optATyEq (inferA sampleAggEnv (.arrayRepeat (.scalar .i32) 4 (.lit (.i32 1))))
+  (.array (.scalar .i32) 4)
+#guard (evalA sampleAggLocals (.proj 0 (.var 2))).isSome
+#guard (evalA sampleAggLocals (.payload 0 (.var 1))).isNone
+
+private def guardEnumTagValue : Bool :=
+  match evalA sampleAggLocals (.tag (.var 1)) with
+  | some (.scalar (.u32 v)) => v.toNat = 1
+  | _ => false
+#guard guardEnumTagValue
+
+private def guardTupleScalarValue : Bool :=
+  match evalA sampleAggLocals (.proj 0 (.var 2)) with
+  | some (.scalar (.i32 v)) => v.toInt = 7
+  | _ => false
+#guard guardTupleScalarValue
+
+private def guardArrayElementValue : Bool :=
+  match evalA sampleAggLocals (.index (.var 0) (.lit (.u32 1))) with
+  | some (.scalar (.i32 v)) => v.toInt = 2
+  | _ => false
+#guard guardArrayElementValue
+
+
+/-! ## Loops with `break`/`continue` (fuel-bounded source extension)
+
+The loop layer extends the imperative statement subset with `while` loops,
+`break` and `continue`.  It is deliberately fuel-bounded: fuel exhaustion
+returns an explicit `.timeout` state (no claim of termination for arbitrary
+loops), while all non-timeout outcomes preserve the source typing invariants.
+The checker enforces that `break`/`continue` occur only inside a loop and
+rejects ill-typed conditions/bodies/trailing returns.
+-/
+
+inductive LStmt where
+  | set (idx : Nat) (e : Expr)
+  | ret (e : Expr)
+  | ite (c : Expr) (t e : List LStmt)
+  | loop (c : Expr) (body : List LStmt)
+  | brk
+  | cont
+  deriving Repr, Inhabited
+
+inductive LBlockHasTy : Nat → List Ty → Ty → List LStmt → Prop where
+  | nil {depth env retTy} : LBlockHasTy depth env retTy []
+  | ret {depth env retTy e} :
+      ExprHasTy env e retTy → LBlockHasTy depth env retTy [.ret e]
+  | set {depth env retTy idx e rest ty} :
+      env[idx]? = some ty → ExprHasTy env e ty →
+      LBlockHasTy depth env retTy rest →
+      LBlockHasTy depth env retTy (.set idx e :: rest)
+  | ite {depth env retTy c t e rest} :
+      ExprHasTy env c .bool →
+      LBlockHasTy depth env retTy t → LBlockHasTy depth env retTy e →
+      LBlockHasTy depth env retTy rest →
+      LBlockHasTy depth env retTy (.ite c t e :: rest)
+  | loop {depth env retTy c body rest} :
+      ExprHasTy env c .bool →
+      LBlockHasTy (depth + 1) env retTy body →
+      LBlockHasTy depth env retTy rest →
+      LBlockHasTy depth env retTy (.loop c body :: rest)
+  | brk {depth env retTy rest} :
+      0 < depth → LBlockHasTy depth env retTy rest →
+      LBlockHasTy depth env retTy (.brk :: rest)
+  | cont {depth env retTy rest} :
+      0 < depth → LBlockHasTy depth env retTy rest →
+      LBlockHasTy depth env retTy (.cont :: rest)
+
+def checkLBlock (depth : Nat) (env : List Ty) (retTy : Ty) : List LStmt → Bool
+  | [] => true
+  | [.ret e] =>
+      match infer env e with
+      | some ty => ty == retTy
+      | none => false
+  | .set idx e :: rest =>
+      match env[idx]?, infer env e with
+      | some ty, some ety => (ty == ety) && checkLBlock depth env retTy rest
+      | _, _ => false
+  | .ite c t e :: rest =>
+      match infer env c with
+      | some .bool =>
+          checkLBlock depth env retTy t && checkLBlock depth env retTy e &&
+            checkLBlock depth env retTy rest
+      | _ => false
+  | .loop c body :: rest =>
+      match infer env c with
+      | some .bool =>
+          checkLBlock (depth + 1) env retTy body &&
+            checkLBlock depth env retTy rest
+      | _ => false
+  | .brk :: rest =>
+      decide (0 < depth) && checkLBlock depth env retTy rest
+  | .cont :: rest =>
+      decide (0 < depth) && checkLBlock depth env retTy rest
+  | _ => false
+termination_by body => sizeOf body
+
+theorem checkLBlock_sound (depth : Nat) (env : List Ty) (retTy : Ty) :
+    (body : List LStmt) → checkLBlock depth env retTy body = true →
+      LBlockHasTy depth env retTy body
+  | [], _ => .nil
+  | [.ret e], h => by
+      simp only [checkLBlock] at h
+      cases hi : infer env e with
+      | none => simp [hi] at h
+      | some ty =>
+          simp only [hi] at h
+          have htyeq : ty = retTy := by simpa using h
+          subst htyeq
+          exact .ret (infer_sound hi)
+  | .set idx e :: rest, h => by
+      simp only [checkLBlock] at h
+      cases hv : env[idx]? with
+      | none => simp [hv] at h
+      | some ty =>
+          cases hi : infer env e with
+          | none => simp [hv, hi] at h
+          | some ety =>
+              simp only [hv, hi, Bool.and_eq_true] at h
+              rcases h with ⟨heq, hrest⟩
+              have htyeq : ty = ety := by simpa using heq
+              subst htyeq
+              exact .set hv (infer_sound hi)
+                (checkLBlock_sound depth env retTy rest hrest)
+  | .ite c t e :: rest, h => by
+      simp only [checkLBlock] at h
+      cases hi : infer env c with
+      | none => simp [hi] at h
+      | some tc =>
+          cases tc with
+          | i32 | i64 | u32 | u64 => simp [hi] at h
+          | bool =>
+              simp only [hi, Bool.and_eq_true] at h
+              rcases h with ⟨⟨ht, he⟩, hrest⟩
+              exact .ite (infer_sound hi)
+                (checkLBlock_sound depth env retTy t ht)
+                (checkLBlock_sound depth env retTy e he)
+                (checkLBlock_sound depth env retTy rest hrest)
+  | .loop c body :: rest, h => by
+      simp only [checkLBlock] at h
+      cases hi : infer env c with
+      | none => simp [hi] at h
+      | some tc =>
+          cases tc with
+          | i32 | i64 | u32 | u64 => simp [hi] at h
+          | bool =>
+              simp only [hi, Bool.and_eq_true] at h
+              rcases h with ⟨hbody, hrest⟩
+              exact .loop (infer_sound hi)
+                (checkLBlock_sound (depth + 1) env retTy body hbody)
+                (checkLBlock_sound depth env retTy rest hrest)
+  | .brk :: rest, h => by
+      simp only [checkLBlock, Bool.and_eq_true] at h
+      rcases h with ⟨hd, hrest⟩
+      exact .brk (by simpa using hd)
+        (checkLBlock_sound depth env retTy rest hrest)
+  | .cont :: rest, h => by
+      simp only [checkLBlock, Bool.and_eq_true] at h
+      rcases h with ⟨hd, hrest⟩
+      exact .cont (by simpa using hd)
+        (checkLBlock_sound depth env retTy rest hrest)
+  | .ret _ :: _ :: _, h => by simp [checkLBlock] at h
+termination_by body => sizeOf body
+
+inductive LOut where
+  | falls (locals : List Val)
+  | returns (v : Val)
+  | broke (locals : List Val)
+  | continued (locals : List Val)
+  | timeout (locals : List Val)
+  deriving Repr
+
+def LOutTyped (env : List Ty) (retTy : Ty) : LOut → Prop
+  | .falls l => TypedVals l env
+  | .returns v => valTy v = retTy
+  | .broke l => TypedVals l env
+  | .continued l => TypedVals l env
+  | .timeout l => TypedVals l env
+
+mutual
+def evalLBlock : Nat → List Val → List LStmt → Option LOut
+  | 0, locals, _ => some (.timeout locals)
+  | _ + 1, locals, [] => some (.falls locals)
+  | n + 1, locals, .set idx e :: rest =>
+      match evalExpr locals e with
+      | none => none
+      | some v =>
+          match setAt locals idx v with
+          | none => none
+          | some locals' => evalLBlock n locals' rest
+  | _ + 1, locals, .ret e :: _ =>
+      match evalExpr locals e with
+      | none => none
+      | some v => some (.returns v)
+  | n + 1, locals, .ite c t e :: rest =>
+      match evalExpr locals c with
+      | some (.bool true) =>
+          match evalLBlock n locals t with
+          | some (.falls l') => evalLBlock n l' rest
+          | some o => some o
+          | none => none
+      | some (.bool false) =>
+          match evalLBlock n locals e with
+          | some (.falls l') => evalLBlock n l' rest
+          | some o => some o
+          | none => none
+      | _ => none
+  | n + 1, locals, .loop c body :: rest =>
+      evalLWhile n locals c body rest
+  | _ + 1, locals, .brk :: _ => some (.broke locals)
+  | _ + 1, locals, .cont :: _ => some (.continued locals)
+termination_by fuel _ _ => fuel
+
+def evalLWhile : Nat → List Val → Expr → List LStmt → List LStmt → Option LOut
+  | 0, locals, _, _, _ => some (.timeout locals)
+  | n + 1, locals, c, body, rest =>
+      match evalExpr locals c with
+      | some (.bool true) =>
+          match evalLBlock n locals body with
+          | some (.falls l') => evalLWhile n l' c body rest
+          | some (.continued l') => evalLWhile n l' c body rest
+          | some (.broke l') => evalLBlock n l' rest
+          | some (.returns v) => some (.returns v)
+          | some (.timeout l') => some (.timeout l')
+          | none => none
+      | some (.bool false) => evalLBlock n locals rest
+      | _ => none
+termination_by fuel _ _ _ _ => fuel
+end
+
+theorem evalLBlock_typed (fuel : Nat) :
+    (∀ {depth : Nat} {env : List Ty} {retTy : Ty} {body : List LStmt},
+      LBlockHasTy depth env retTy body →
+      ∀ {locals : List Val} {out : LOut},
+        TypedVals locals env →
+        evalLBlock fuel locals body = some out →
+        LOutTyped env retTy out) ∧
+    (∀ {depth : Nat} {env : List Ty} {retTy : Ty} {c : Expr}
+       {body rest : List LStmt},
+      ExprHasTy env c .bool →
+      LBlockHasTy (depth + 1) env retTy body →
+      LBlockHasTy depth env retTy rest →
+      ∀ {locals : List Val} {out : LOut},
+        TypedVals locals env →
+        evalLWhile fuel locals c body rest = some out →
+        LOutTyped env retTy out) := by
+  induction fuel with
+  | zero =>
+      constructor
+      · intro depth env retTy body _ locals out hl hev
+        simp only [evalLBlock, Option.some.injEq] at hev
+        subst hev
+        exact hl
+      · intro depth env retTy c body rest _ _ _ locals out hl hev
+        simp only [evalLWhile, Option.some.injEq] at hev
+        subst hev
+        exact hl
+  | succ n ih =>
+      constructor
+      · intro depth env retTy body hbody
+        cases hbody with
+        | nil =>
+            intro locals out hl hev
+            simp only [evalLBlock, Option.some.injEq] at hev
+            subst hev
+            exact hl
+        | @ret _ _ _ e he =>
+            intro locals out hl hev
+            obtain ⟨v, hv, hvty⟩ := evalExpr_typed he hl
+            simp only [evalLBlock, hv, Option.some.injEq] at hev
+            subst hev
+            exact hvty
+        | @set _ _ _ idx e rest ty henv he hrest =>
+            intro locals out hl hev
+            obtain ⟨v, hv, hvty⟩ := evalExpr_typed he hl
+            obtain ⟨locals', hset, hl'⟩ := setAt_typed_some hl henv hvty
+            simp only [evalLBlock, hv, hset] at hev
+            exact ih.1 hrest hl' hev
+        | @ite _ _ _ c t e rest hc ht he hrest =>
+            intro locals out hl hev
+            obtain ⟨vc, hvc, hvcTy⟩ := evalExpr_typed hc hl
+            cases vc with
+            | bool b =>
+                cases b
+                · simp only [evalLBlock, hvc] at hev
+                  cases houtE : evalLBlock n locals e with
+                  | none => simp [houtE] at hev
+                  | some outE =>
+                      simp only [houtE] at hev
+                      cases outE with
+                      | falls l' =>
+                          have hl' : TypedVals l' env := by
+                            have h := ih.1 he hl houtE
+                            simpa [LOutTyped] using h
+                          exact ih.1 hrest hl' hev
+                      | returns v =>
+                          simp only [Option.some.injEq] at hev
+                          subst hev
+                          exact ih.1 he hl houtE
+                      | broke l' =>
+                          simp only [Option.some.injEq] at hev
+                          subst hev
+                          exact ih.1 he hl houtE
+                      | continued l' =>
+                          simp only [Option.some.injEq] at hev
+                          subst hev
+                          exact ih.1 he hl houtE
+                      | timeout l' =>
+                          simp only [Option.some.injEq] at hev
+                          subst hev
+                          exact ih.1 he hl houtE
+                · simp only [evalLBlock, hvc] at hev
+                  cases houtT : evalLBlock n locals t with
+                  | none => simp [houtT] at hev
+                  | some outT =>
+                      simp only [houtT] at hev
+                      cases outT with
+                      | falls l' =>
+                          have hl' : TypedVals l' env := by
+                            have h := ih.1 ht hl houtT
+                            simpa [LOutTyped] using h
+                          exact ih.1 hrest hl' hev
+                      | returns v =>
+                          simp only [Option.some.injEq] at hev
+                          subst hev
+                          exact ih.1 ht hl houtT
+                      | broke l' =>
+                          simp only [Option.some.injEq] at hev
+                          subst hev
+                          exact ih.1 ht hl houtT
+                      | continued l' =>
+                          simp only [Option.some.injEq] at hev
+                          subst hev
+                          exact ih.1 ht hl houtT
+                      | timeout l' =>
+                          simp only [Option.some.injEq] at hev
+                          subst hev
+                          exact ih.1 ht hl houtT
+            | i32 | i64 | u32 | u64 => simp [valTy] at hvcTy
+        | @loop _ _ _ c body rest hc hbody hrest =>
+            intro locals out hl hev
+            simp only [evalLBlock] at hev
+            exact ih.2 hc hbody hrest hl hev
+        | @brk _ _ _ rest hd hrest =>
+            intro locals out hl hev
+            simp only [evalLBlock, Option.some.injEq] at hev
+            subst hev
+            exact hl
+        | @cont _ _ _ rest hd hrest =>
+            intro locals out hl hev
+            simp only [evalLBlock, Option.some.injEq] at hev
+            subst hev
+            exact hl
+      · intro depth env retTy c body rest hc hbody hrest locals out hl hev
+        simp only [evalLWhile] at hev
+        obtain ⟨vc, hvc, hvcTy⟩ := evalExpr_typed hc hl
+        cases vc with
+        | bool b =>
+            cases b
+            · simp only [hvc] at hev
+              exact ih.1 hrest hl hev
+            · simp only [hvc] at hev
+              cases hout : evalLBlock n locals body with
+              | none => simp [hout] at hev
+              | some outB =>
+                  have houtTyped := ih.1 hbody hl hout
+                  simp only [hout] at hev
+                  cases outB with
+                  | falls l' =>
+                      exact ih.2 hc hbody hrest
+                        (by simpa [LOutTyped] using houtTyped) hev
+                  | continued l' =>
+                      exact ih.2 hc hbody hrest
+                        (by simpa [LOutTyped] using houtTyped) hev
+                  | broke l' =>
+                      exact ih.1 hrest
+                        (by simpa [LOutTyped] using houtTyped) hev
+                  | returns v =>
+                      simp only [Option.some.injEq] at hev
+                      subst hev
+                      exact houtTyped
+                  | timeout l' =>
+                      simp only [Option.some.injEq] at hev
+                      subst hev
+                      exact houtTyped
+        | i32 | i64 | u32 | u64 => simp [valTy] at hvcTy
+
+/-! ### Executable loop checks -/
+
+private def sumToThree : List LStmt :=
+  [ .set 0 (.litI32 (BitVec.ofInt 32 0))
+  , .set 1 (.litI32 (BitVec.ofInt 32 3))
+  , .loop (.cmp .gt (.var 1) (.litI32 (BitVec.ofInt 32 0)))
+      [ .set 0 (.binary .add (.var 0) (.var 1))
+      , .set 1 (.binary .sub (.var 1) (.litI32 (BitVec.ofInt 32 1)))
+      , .ite (.cmp .eq (.var 1) (.litI32 (BitVec.ofInt 32 1)))
+          [.cont] [] ]
+  , .ret (.var 0) ]
+
+private def sumWithBreak : List LStmt :=
+  [ .set 0 (.litI32 (BitVec.ofInt 32 0))
+  , .set 1 (.litI32 (BitVec.ofInt 32 0))
+  , .loop (.cmp .lt (.var 1) (.litI32 (BitVec.ofInt 32 10)))
+      [ .set 1 (.binary .add (.var 1) (.litI32 (BitVec.ofInt 32 1)))
+      , .set 0 (.binary .add (.var 0) (.var 1))
+      , .ite (.cmp .eq (.var 1) (.litI32 (BitVec.ofInt 32 4)))
+          [.brk] [] ]
+  , .ret (.var 0) ]
+
+#guard checkLBlock 0 [.i32, .i32] .i32 sumToThree = true
+#guard checkLBlock 0 [.i32, .i32] .i32 sumWithBreak = true
+#guard checkLBlock 0 [.i32] .i32 [.brk] = false
+#guard checkLBlock 0 [.i32] .i32 [.cont] = false
+#guard checkLBlock 0 [.i32] .i32 [.loop (.litBool true) [.brk]] = true
+
+private def guardSumToThree : Bool :=
+  match evalLBlock 50 [.i32 0, .i32 0]
+      [ .set 0 (.litI32 0), .set 1 (.litI32 3)
+      , .loop (.cmp .gt (.var 1) (.litI32 0))
+          [ .set 0 (.binary .add (.var 0) (.var 1))
+          , .set 1 (.binary .sub (.var 1) (.litI32 1))
+          , .ite (.cmp .eq (.var 1) (.litI32 1)) [.cont] [] ]
+      , .ret (.var 0) ] with
+  | some (.returns (.i32 v)) => v.toInt = 6
+  | _ => false
+#guard guardSumToThree
+
+private def guardSumWithBreak : Bool :=
+  match evalLBlock 50 [.i32 0, .i32 0]
+      [ .set 0 (.litI32 0), .set 1 (.litI32 0)
+      , .loop (.cmp .lt (.var 1) (.litI32 10))
+          [ .set 1 (.binary .add (.var 1) (.litI32 1))
+          , .set 0 (.binary .add (.var 0) (.var 1))
+          , .ite (.cmp .eq (.var 1) (.litI32 4)) [.brk] [] ]
+      , .ret (.var 0) ] with
+  | some (.returns (.i32 v)) => v.toInt = 10
+  | _ => false
+#guard guardSumWithBreak
+
+private def guardLoopTimeout : Bool :=
+  match evalLBlock 0 [] [.loop (.litBool true) []] with
+  | some (.timeout _) => true
+  | _ => false
+#guard guardLoopTimeout
 
 end Lore.SourceTypes

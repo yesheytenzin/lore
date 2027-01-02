@@ -12,8 +12,8 @@ for f in RuntimeAbiLifecycle.lean RuntimeAbiLifecycleSafety.lean; do
 done
 
 guards="$(grep -c '^#guard ' "$lean_dir/RuntimeAbiLifecycle.lean" "$lean_dir/RuntimeAbiLifecycleSafety.lean" | awk -F: '{s+=$2} END {print s}')"
-if [ "$guards" -lt 20 ]; then
-  echo "error: expected at least 20 executable #guard checks, found $guards" >&2
+if [ "$guards" -lt 35 ]; then
+  echo "error: expected at least 35 executable #guard checks, found $guards" >&2
   exit 1
 fi
 
@@ -51,6 +51,7 @@ grep -q 'HANDLE_GEN_MASK' "$x64"
 grep -q 'DEFUN lang_rt_alloc' "$arm64"
 grep -q 'DEFUN lang_rt_free' "$arm64"
 grep -q 'DEFUN lang_rt_str_free' "$arm64"
+grep -q 'DEFUN lang_rt_futex_wake' "$arm64"
 grep -q 'DEFUN lang_rt_heap_stats' "$arm64"
 grep -q '\.Lhandle_insert' "$arm64"
 grep -q '\.Lhandle_acquire' "$arm64"
@@ -99,6 +100,17 @@ open Lore.RuntimeAbiLifecycle
 #check @handleTableContract_sound
 #check @emptyHeap_contract
 #check @emptyHandleTable_contract
+#check @futexWait_mismatch_unchanged
+#check @futexWait_parked_props
+#check @futexWake_zero_unchanged
+#check @futexWake_conserves
+#check @futexWake_never_overwakes
+#check @startup_mismatch_aborts_unchanged
+#check @startup_accept_ready
+#check @exitStatusFor_ok
+#check @exitStatusFor_trap
+#check @exitStatusFor_fatal
+#check @exit_group_request_all_arches
 LEAN
 
 LEAN_PATH=. lean LifecycleChecks.lean

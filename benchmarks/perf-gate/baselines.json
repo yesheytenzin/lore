@@ -9,11 +9,11 @@
       ],
       "metrics": {
         "bss_bytes": 2168,
-        "code_bytes": 3144,
+        "code_bytes": 3104,
         "data_bytes": 0,
-        "image_size_bytes": 8192,
-        "load_filesz_bytes": 4128,
-        "load_memsz_bytes": 6296,
+        "image_size_bytes": 6264,
+        "load_filesz_bytes": 4088,
+        "load_memsz_bytes": 6256,
         "rodata_bytes": 808,
         "section_count": 12
       },
@@ -29,11 +29,11 @@
       ],
       "metrics": {
         "bss_bytes": 2168,
-        "code_bytes": 3124,
+        "code_bytes": 3084,
         "data_bytes": 0,
-        "image_size_bytes": 8192,
-        "load_filesz_bytes": 4108,
-        "load_memsz_bytes": 6276,
+        "image_size_bytes": 6256,
+        "load_filesz_bytes": 4068,
+        "load_memsz_bytes": 6236,
         "rodata_bytes": 808,
         "section_count": 12
       },
@@ -49,11 +49,11 @@
       ],
       "metrics": {
         "bss_bytes": 2168,
-        "code_bytes": 3124,
+        "code_bytes": 3084,
         "data_bytes": 0,
-        "image_size_bytes": 8192,
-        "load_filesz_bytes": 4108,
-        "load_memsz_bytes": 6276,
+        "image_size_bytes": 6256,
+        "load_filesz_bytes": 4068,
+        "load_memsz_bytes": 6236,
         "rodata_bytes": 808,
         "section_count": 12
       },
@@ -69,11 +69,11 @@
       ],
       "metrics": {
         "bss_bytes": 2168,
-        "code_bytes": 3124,
+        "code_bytes": 3084,
         "data_bytes": 0,
-        "image_size_bytes": 8192,
-        "load_filesz_bytes": 4108,
-        "load_memsz_bytes": 6276,
+        "image_size_bytes": 6256,
+        "load_filesz_bytes": 4068,
+        "load_memsz_bytes": 6236,
         "rodata_bytes": 808,
         "section_count": 12
       },
@@ -89,11 +89,11 @@
       ],
       "metrics": {
         "bss_bytes": 2168,
-        "code_bytes": 3120,
+        "code_bytes": 3080,
         "data_bytes": 0,
-        "image_size_bytes": 8192,
-        "load_filesz_bytes": 4104,
-        "load_memsz_bytes": 6272,
+        "image_size_bytes": 6256,
+        "load_filesz_bytes": 4064,
+        "load_memsz_bytes": 6232,
         "rodata_bytes": 808,
         "section_count": 12
       },
@@ -110,11 +110,11 @@
       ],
       "metrics": {
         "bss_bytes": 2168,
-        "code_bytes": 3100,
+        "code_bytes": 3060,
         "data_bytes": 0,
         "image_size_bytes": 6256,
-        "load_filesz_bytes": 4084,
-        "load_memsz_bytes": 6252,
+        "load_filesz_bytes": 4044,
+        "load_memsz_bytes": 6212,
         "rodata_bytes": 808,
         "section_count": 12
       },
@@ -130,11 +130,11 @@
       ],
       "metrics": {
         "bss_bytes": 2072,
-        "code_bytes": 2802,
+        "code_bytes": 2378,
         "data_bytes": 381,
         "image_size_bytes": 9224,
-        "load_filesz_bytes": 6002,
-        "load_memsz_bytes": 6002,
+        "load_filesz_bytes": 5578,
+        "load_memsz_bytes": 5578,
         "rodata_bytes": 562,
         "section_count": 12
       },
@@ -150,11 +150,11 @@
       ],
       "metrics": {
         "bss_bytes": 2072,
-        "code_bytes": 2788,
+        "code_bytes": 2366,
         "data_bytes": 381,
         "image_size_bytes": 9216,
-        "load_filesz_bytes": 5988,
-        "load_memsz_bytes": 5988,
+        "load_filesz_bytes": 5566,
+        "load_memsz_bytes": 5566,
         "rodata_bytes": 562,
         "section_count": 12
       },
@@ -170,11 +170,11 @@
       ],
       "metrics": {
         "bss_bytes": 2072,
-        "code_bytes": 2788,
+        "code_bytes": 2366,
         "data_bytes": 381,
         "image_size_bytes": 9216,
-        "load_filesz_bytes": 5988,
-        "load_memsz_bytes": 5988,
+        "load_filesz_bytes": 5566,
+        "load_memsz_bytes": 5566,
         "rodata_bytes": 562,
         "section_count": 12
       },
@@ -190,11 +190,11 @@
       ],
       "metrics": {
         "bss_bytes": 2072,
-        "code_bytes": 2788,
+        "code_bytes": 2366,
         "data_bytes": 381,
         "image_size_bytes": 9216,
-        "load_filesz_bytes": 5988,
-        "load_memsz_bytes": 5988,
+        "load_filesz_bytes": 5566,
+        "load_memsz_bytes": 5566,
         "rodata_bytes": 562,
         "section_count": 12
       },
@@ -253,11 +253,11 @@
         "bss_bytes": 2056,
         "code_bytes": 2749,
         "data_bytes": 16,
-        "image_size_bytes": 11136,
+        "image_size_bytes": 11336,
         "load_filesz_bytes": 3685,
         "load_memsz_bytes": 5741,
         "rodata_bytes": 688,
-        "section_count": 14
+        "section_count": 15
       },
       "profile": "debug",
       "variant": "O0"
@@ -273,11 +273,11 @@
         "bss_bytes": 2056,
         "code_bytes": 2737,
         "data_bytes": 16,
-        "image_size_bytes": 11128,
+        "image_size_bytes": 11328,
         "load_filesz_bytes": 3673,
         "load_memsz_bytes": 5729,
         "rodata_bytes": 688,
-        "section_count": 14
+        "section_count": 15
       },
       "profile": "optimized",
       "variant": "O1"
@@ -293,11 +293,11 @@
         "bss_bytes": 2056,
         "code_bytes": 2737,
         "data_bytes": 16,
-        "image_size_bytes": 11128,
+        "image_size_bytes": 11328,
         "load_filesz_bytes": 3673,
         "load_memsz_bytes": 5729,
         "rodata_bytes": 688,
-        "section_count": 14
+        "section_count": 15
       },
       "profile": "optimized",
       "variant": "O2"
@@ -313,11 +313,11 @@
         "bss_bytes": 2056,
         "code_bytes": 2737,
         "data_bytes": 16,
-        "image_size_bytes": 11128,
+        "image_size_bytes": 11328,
         "load_filesz_bytes": 3673,
         "load_memsz_bytes": 5729,
         "rodata_bytes": 688,
-        "section_count": 14
+        "section_count": 15
       },
       "profile": "release",
       "variant": "O3"
@@ -372,12 +372,12 @@
       ],
       "metrics": {
         "bss_bytes": 114368,
-        "code_bytes": 37877,
+        "code_bytes": 45381,
         "data_bytes": 384,
-        "image_size_bytes": 76720,
-        "load_filesz_bytes": 41741,
-        "load_memsz_bytes": 156141,
-        "rodata_bytes": 1190,
+        "image_size_bytes": 89176,
+        "load_filesz_bytes": 49309,
+        "load_memsz_bytes": 163709,
+        "rodata_bytes": 1249,
         "section_count": 36
       },
       "profile": "debug",
@@ -392,12 +392,12 @@
       ],
       "metrics": {
         "bss_bytes": 114368,
-        "code_bytes": 36229,
+        "code_bytes": 43733,
         "data_bytes": 384,
-        "image_size_bytes": 73304,
-        "load_filesz_bytes": 39605,
-        "load_memsz_bytes": 154005,
-        "rodata_bytes": 706,
+        "image_size_bytes": 85760,
+        "load_filesz_bytes": 47173,
+        "load_memsz_bytes": 161573,
+        "rodata_bytes": 765,
         "section_count": 38
       },
       "profile": "optimized",
@@ -412,12 +412,12 @@
       ],
       "metrics": {
         "bss_bytes": 114368,
-        "code_bytes": 36229,
+        "code_bytes": 43733,
         "data_bytes": 384,
-        "image_size_bytes": 73304,
-        "load_filesz_bytes": 39605,
-        "load_memsz_bytes": 154005,
-        "rodata_bytes": 706,
+        "image_size_bytes": 85760,
+        "load_filesz_bytes": 47173,
+        "load_memsz_bytes": 161573,
+        "rodata_bytes": 765,
         "section_count": 38
       },
       "profile": "optimized",
@@ -432,12 +432,12 @@
       ],
       "metrics": {
         "bss_bytes": 114368,
-        "code_bytes": 36229,
+        "code_bytes": 43733,
         "data_bytes": 384,
-        "image_size_bytes": 73304,
-        "load_filesz_bytes": 39605,
-        "load_memsz_bytes": 154005,
-        "rodata_bytes": 706,
+        "image_size_bytes": 85760,
+        "load_filesz_bytes": 47173,
+        "load_memsz_bytes": 161573,
+        "rodata_bytes": 765,
         "section_count": 38
       },
       "profile": "release",
@@ -453,12 +453,12 @@
       ],
       "metrics": {
         "bss_bytes": 114368,
-        "code_bytes": 36229,
+        "code_bytes": 43733,
         "data_bytes": 384,
-        "image_size_bytes": 73464,
-        "load_filesz_bytes": 39605,
-        "load_memsz_bytes": 154005,
-        "rodata_bytes": 706,
+        "image_size_bytes": 85928,
+        "load_filesz_bytes": 47157,
+        "load_memsz_bytes": 161557,
+        "rodata_bytes": 754,
         "section_count": 38
       },
       "profile": "release-lto",
@@ -473,12 +473,12 @@
       ],
       "metrics": {
         "bss_bytes": 114368,
-        "code_bytes": 37845,
+        "code_bytes": 45349,
         "data_bytes": 384,
-        "image_size_bytes": 76720,
-        "load_filesz_bytes": 41709,
-        "load_memsz_bytes": 156109,
-        "rodata_bytes": 1190,
+        "image_size_bytes": 89176,
+        "load_filesz_bytes": 49277,
+        "load_memsz_bytes": 163677,
+        "rodata_bytes": 1249,
         "section_count": 36
       },
       "profile": "min-size",
@@ -494,12 +494,12 @@
       ],
       "metrics": {
         "bss_bytes": 114368,
-        "code_bytes": 36229,
+        "code_bytes": 43733,
         "data_bytes": 384,
-        "image_size_bytes": 73304,
-        "load_filesz_bytes": 39605,
-        "load_memsz_bytes": 154005,
-        "rodata_bytes": 706,
+        "image_size_bytes": 85760,
+        "load_filesz_bytes": 47173,
+        "load_memsz_bytes": 161573,
+        "rodata_bytes": 765,
         "section_count": 38
       },
       "profile": "min-size-release",

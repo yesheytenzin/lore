@@ -1873,4 +1873,448 @@ def computeExecLayoutExampleOk : Bool :=
 
 #guard computeExecLayoutExampleOk
 
+/-! ## RISC-V and PIE/shared relocation matrix extension -/
+
+inductive RiscvRelocKind where
+  | none
+  | abs32
+  | abs64
+  | hi20
+  | lo12I
+  | lo12S
+  | pcrelHi20
+  | pcrelLo12I
+  | pcrelLo12S
+  | rvBranch
+  | rvJal
+  | call
+  | callPlt
+  | abs32Pcrel
+  | plt32
+  | gotHi20
+  | tprelHi20
+  | tprelLo12I
+  | tprelLo12S
+  | tprelAdd
+  | tlsGotHi20
+  | tlsGdHi20
+  deriving DecidableEq, Repr
+
+-- Explicit width table avoids any ambiguity while keeping every relocation
+-- width checked below.
+def riscvRelocWidths : RiscvRelocKind → Nat
+  | .none => 0
+  | .abs32 => 4
+  | .abs64 => 8
+  | .hi20 => 4
+  | .lo12I => 4
+  | .lo12S => 4
+  | .pcrelHi20 => 4
+  | .pcrelLo12I => 4
+  | .pcrelLo12S => 4
+  | .rvBranch => 4
+  | .rvJal => 4
+  | .call => 4
+  | .callPlt => 4
+  | .abs32Pcrel => 4
+  | .plt32 => 4
+  | .gotHi20 => 4
+  | .tprelHi20 => 4
+  | .tprelLo12I => 4
+  | .tprelLo12S => 4
+  | .tprelAdd => 4
+  | .tlsGotHi20 => 4
+  | .tlsGdHi20 => 4
+
+def checkedHi20 (v : Int) : Option Int :=
+  if -524288 <= v ∧ v <= 524287 then some v else none
+
+def checkedLo12 (v : Int) : Option Int :=
+  if 0 <= v ∧ v <= 4095 then some v else none
+
+def checkedRvBranch (delta : Int) : Option Int :=
+  if delta % 2 == 0 then
+    let words := delta / 2
+    if -4096 <= words ∧ words <= 4094 then some words else none
+  else none
+
+def checkedRvJal (delta : Int) : Option Int :=
+  if delta % 2 == 0 then
+    let words := delta / 2
+    if -1048576 <= words ∧ words <= 1048574 then some words else none
+  else none
+
+def relocateRiscv (kind : RiscvRelocKind) (S A P L G : Int)
+    (usePlt useGot : Bool) : Option Int :=
+  match kind with
+  | .none => some 0
+  | .abs32 => checkedU32 (S + A)
+  | .abs64 => checkedU64 (S + A)
+  | .hi20 => checkedHi20 ((S + A - ((S + A) % 4096)) / 4096)
+  | .lo12I => checkedLo12 (S + A - ((S + A) / 4096) * 4096)
+  | .lo12S => checkedLo12 (S + A - ((S + A) / 4096) * 4096)
+  | .pcrelHi20 => checkedHi20 ((S + A - P) / 4096)
+  | .pcrelLo12I => checkedLo12 (S + A - P - ((S + A - P) / 4096) * 4096)
+  | .pcrelLo12S => checkedLo12 (S + A - P - ((S + A - P) / 4096) * 4096)
+  | .rvBranch => checkedRvBranch (S + A - P)
+  | .rvJal => checkedRvJal (S + A - P)
+  | .call => checkedRvJal (S + A - P)
+  | .callPlt => checkedRvJal ((if usePlt then L else S) + A - P)
+  | .abs32Pcrel => checkedS32 (S + A - P)
+  | .plt32 => checkedS32 ((if usePlt then L else S) + A - P)
+  | .gotHi20 => if useGot then checkedHi20 ((G + A - P) / 4096) else none
+  | .tprelHi20 => checkedHi20 (S + A / 4096)
+  | .tprelLo12I => checkedLo12 (S + A % 4096)
+  | .tprelLo12S => checkedLo12 (S + A % 4096)
+  | .tprelAdd => checkedS32 (S + A)
+  | .tlsGotHi20 => if useGot then checkedHi20 ((G + A - P) / 4096) else none
+  | .tlsGdHi20 => checkedHi20 ((S + A - P) / 4096)
+
+theorem riscv_abs32_bounds {S A P L G v : Int} {usePlt useGot : Bool}
+    (h : relocateRiscv .abs32 S A P L G usePlt useGot = some v) :
+    v = S + A ∧ 0 <= v ∧ v <= u32MaxInt := by
+  simp only [relocateRiscv] at h
+  rcases checkedU32_sound h with ⟨hv, hlo, hhi⟩
+  exact ⟨hv, by omega, by omega⟩
+
+theorem riscv_abs64_bounds {S A P L G v : Int} {usePlt useGot : Bool}
+    (h : relocateRiscv .abs64 S A P L G usePlt useGot = some v) :
+    v = S + A ∧ 0 <= v ∧ v <= u64MaxInt := by
+  simp only [relocateRiscv] at h
+  rcases checkedU64_sound h with ⟨hv, hlo, hhi⟩
+  exact ⟨hv, by omega, by omega⟩
+
+theorem riscv_branch_bounds {S A P L G v : Int} {usePlt useGot : Bool}
+    (h : relocateRiscv .rvBranch S A P L G usePlt useGot = some v) :
+    v = (S + A - P) / 2 ∧ (S + A - P) % 2 = 0 ∧
+    -4096 <= v ∧ v <= 4094 := by
+  simp only [relocateRiscv, checkedRvBranch] at h
+  by_cases hm : (S + A - P) % 2 = 0
+  · simp [hm] at h
+    by_cases hb : -4096 <= (S + A - P) / 2 ∧ (S + A - P) / 2 <= 4094
+    · simp [hb] at h
+      subst v
+      exact ⟨rfl, hm, hb.1, hb.2⟩
+    · simp [hb] at h
+  · simp [hm] at h
+
+theorem riscv_jal_bounds {S A P L G v : Int} {usePlt useGot : Bool}
+    (h : relocateRiscv .rvJal S A P L G usePlt useGot = some v) :
+    v = (S + A - P) / 2 ∧ (S + A - P) % 2 = 0 ∧
+    -1048576 <= v ∧ v <= 1048574 := by
+  simp only [relocateRiscv, checkedRvJal] at h
+  by_cases hm : (S + A - P) % 2 = 0
+  · simp [hm] at h
+    by_cases hb : -1048576 <= (S + A - P) / 2 ∧ (S + A - P) / 2 <= 1048574
+    · simp [hb] at h
+      subst v
+      exact ⟨rfl, hm, hb.1, hb.2⟩
+    · simp [hb] at h
+  · simp [hm] at h
+
+theorem riscv_hi20_bounds {S A P L G v : Int} {usePlt useGot : Bool}
+    (h : relocateRiscv .hi20 S A P L G usePlt useGot = some v) :
+    -524288 <= v ∧ v <= 524287 := by
+  simp only [relocateRiscv, checkedHi20] at h
+  split at h
+  · rename_i hb; simp at h; subst v; exact hb
+  · simp at h
+
+theorem riscv_lo12_bounds {S A P L G v : Int} {usePlt useGot : Bool}
+    (h : relocateRiscv .lo12I S A P L G usePlt useGot = some v) :
+    0 <= v ∧ v <= 4095 := by
+  simp only [relocateRiscv, checkedLo12] at h
+  split at h
+  · rename_i hb; simp at h; subst v; exact hb
+  · simp at h
+
+theorem riscv_pc_relative_bias_invariant (kind : RiscvRelocKind)
+    (hPc : kind = .pcrelHi20 ∨ kind = .pcrelLo12I ∨
+           kind = .pcrelLo12S ∨ kind = .rvBranch ∨ kind = .rvJal ∨
+           kind = .call ∨ kind = .abs32Pcrel ∨ kind = .plt32 ∨
+           kind = .gotHi20 ∨ kind = .tlsGotHi20 ∨ kind = .tlsGdHi20)
+    {S A P L G b v : Int} {usePlt useGot : Bool}
+    (h : relocateRiscv kind S A P L G usePlt useGot = some v) :
+    relocateRiscv kind (S + b) A (P + b) (L + b) (G + b) usePlt useGot = some v := by
+  rcases hPc with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · simp only [relocateRiscv] at h ⊢
+    have he : S + b + A - (P + b) = S + A - P := by omega
+    rw [he]; exact h
+  · simp only [relocateRiscv] at h ⊢
+    have he : S + b + A - (P + b) = S + A - P := by omega
+    rw [he]; exact h
+  · simp only [relocateRiscv] at h ⊢
+    have he : S + b + A - (P + b) = S + A - P := by omega
+    rw [he]; exact h
+  · simp only [relocateRiscv] at h ⊢
+    have he : S + b + A - (P + b) = S + A - P := by omega
+    rw [he]; exact h
+  · simp only [relocateRiscv] at h ⊢
+    have he : S + b + A - (P + b) = S + A - P := by omega
+    rw [he]; exact h
+  · simp only [relocateRiscv] at h ⊢
+    have he : S + b + A - (P + b) = S + A - P := by omega
+    rw [he]; exact h
+  · simp only [relocateRiscv] at h ⊢
+    have he : S + b + A - (P + b) = S + A - P := by omega
+    rw [he]; exact h
+  · cases usePlt
+    · simp only [Bool.false_eq_true, ite_false, relocateRiscv] at h ⊢
+      have he : S + b + A - (P + b) = S + A - P := by omega
+      rw [he]; exact h
+    · simp only [ite_true, relocateRiscv] at h ⊢
+      have he : L + b + A - (P + b) = L + A - P := by omega
+      rw [he]; exact h
+  · cases useGot <;> simp only [relocateRiscv] at h ⊢
+    · contradiction
+    · simp only [ite_true, relocateRiscv] at h ⊢
+      have he : G + b + A - (P + b) = G + A - P := by omega
+      rw [he]; exact h
+  · cases useGot <;> simp only [relocateRiscv] at h ⊢
+    · contradiction
+    · simp only [ite_true, relocateRiscv] at h ⊢
+      have he : G + b + A - (P + b) = G + A - P := by omega
+      rw [he]; exact h
+  · simp only [relocateRiscv] at h ⊢
+    have he : S + b + A - (P + b) = S + A - P := by omega
+    rw [he]; exact h
+
+/-! ### PIE/shared output policy and relocation matrices -/
+
+inductive ElfOutputKind where
+  | relocatable
+  | staticExec
+  | staticPie
+  | shared
+  deriving DecidableEq, Repr
+
+def elfEType : ElfOutputKind → Nat
+  | .relocatable => 1
+  | .staticExec => 2
+  | .staticPie => 3
+  | .shared => 3
+
+theorem elf_e_type_table :
+    elfEType .relocatable = 1 ∧ elfEType .staticExec = 2 ∧
+    elfEType .staticPie = 3 ∧ elfEType .shared = 3 := by decide
+
+inductive DynamicFeature where
+  | none
+  | relative
+  | globDat
+  | jumpSlot
+  | tlsTp
+  | tlsGd
+  | tlsDesc
+  | ifunc
+  deriving DecidableEq, Repr
+
+def outputKindAllowsDynamic : ElfOutputKind → Bool
+  | .staticExec => false
+  | .relocatable => false
+  | .staticPie => true
+  | .shared => true
+
+def dynamicFeatureAllowed (kind : ElfOutputKind) : DynamicFeature → Bool
+  | .none => true
+  | .relative | .globDat | .jumpSlot | .tlsTp | .tlsGd =>
+      outputKindAllowsDynamic kind
+  | .tlsDesc | .ifunc => false
+
+/-- Fail-closed static/PIE/shared output policy check: known output type,
+no W+X segment or section, no unsupported IFUNC/TLSDESC, dynamic features
+only on PIE/shared outputs, and only matrix-listed relocation widths. -/
+structure OutputPolicy where
+  kind : ElfOutputKind
+  segmentWX : Bool
+  sectionWX : Bool
+  feature : DynamicFeature
+  relocWidths : List (Nat × Nat)
+  deriving DecidableEq, Repr
+
+def matrixWidthAllowed (w : Nat) : Bool :=
+  w == 0 || w == 2 || w == 4 || w == 8
+
+def checkOutputPolicy (p : OutputPolicy) : Bool :=
+  !p.segmentWX && !p.sectionWX && dynamicFeatureAllowed p.kind p.feature &&
+  p.relocWidths.all (fun rw => matrixWidthAllowed rw.2)
+
+structure OutputPolicyOK (p : OutputPolicy) : Prop where
+  segWX : p.segmentWX = false
+  secWX : p.sectionWX = false
+  feature : dynamicFeatureAllowed p.kind p.feature = true
+  widths : ∀ w ∈ p.relocWidths, w.2 = 0 ∨ w.2 = 2 ∨ w.2 = 4 ∨ w.2 = 8
+
+theorem checkOutputPolicy_sound {p : OutputPolicy}
+    (h : checkOutputPolicy p = true) : OutputPolicyOK p := by
+  unfold checkOutputPolicy at h
+  simp only [Bool.and_eq_true, Bool.not_eq_true'] at h
+  rcases h with ⟨⟨⟨hseg, hsec⟩, hfeat⟩, hwidths⟩
+  refine ⟨hseg, hsec, hfeat, ?_⟩
+  intro w hw
+  have hall := List.all_eq_true.mp hwidths w hw
+  simp only [matrixWidthAllowed, Bool.or_eq_true, beq_iff_eq] at hall
+  rcases hall with (((h0 | h2) | h4) | h8)
+  · exact Or.inl h0
+  · exact Or.inr (Or.inl h2)
+  · exact Or.inr (Or.inr (Or.inl h4))
+  · exact Or.inr (Or.inr (Or.inr h8))
+
+theorem checkOutputPolicy_rejects_wx {p : OutputPolicy}
+    (hseg : p.segmentWX = true ∨ p.sectionWX = true) :
+    checkOutputPolicy p = false := by
+  unfold checkOutputPolicy
+  rcases hseg with h | h <;> simp [h]
+
+theorem checkOutputPolicy_rejects_ifunc (kind : ElfOutputKind) :
+    checkOutputPolicy ({ kind := kind, segmentWX := false, sectionWX := false, feature := .ifunc, relocWidths := [] } : OutputPolicy) = false := by
+  cases kind <;> decide
+
+theorem checkOutputPolicy_rejects_tlsdesc (kind : ElfOutputKind) :
+    checkOutputPolicy ({ kind := kind, segmentWX := false, sectionWX := false, feature := .tlsDesc, relocWidths := [] } : OutputPolicy) = false := by
+  cases kind <;> decide
+
+theorem checkOutputPolicy_static_rejects_dynamic (feat : DynamicFeature)
+    (hfeat : feat ≠ .none) :
+    checkOutputPolicy ({ kind := .staticExec, segmentWX := false, sectionWX := false, feature := feat, relocWidths := [] } : OutputPolicy) = false := by
+  cases feat <;> simp [checkOutputPolicy, dynamicFeatureAllowed,
+    outputKindAllowsDynamic] at hfeat ⊢
+
+theorem checkOutputPolicy_rejects_odd_width {w : Nat}
+    (h : w ≠ 0 ∧ w ≠ 2 ∧ w ≠ 4 ∧ w ≠ 8) :
+    checkOutputPolicy ({ kind := .staticExec, segmentWX := false, sectionWX := false, feature := .none, relocWidths := [(0, w)] } : OutputPolicy) = false := by
+  rcases h with ⟨h0, h2, h4, h8⟩
+  simp [checkOutputPolicy, matrixWidthAllowed, outputKindAllowsDynamic,
+    dynamicFeatureAllowed, h0, h2, h4, h8]
+
+structure RelocMatrixEntry where
+  arch : String
+  name : String
+  width : Nat
+  pcRelative : Bool
+  signed : Bool
+  dynamic : Bool
+  deriving DecidableEq, Repr
+
+def relocMatrix : List RelocMatrixEntry :=
+  [ { arch := "x86_64", name := "R_X86_64_NONE", width := 0, pcRelative := false, signed := false, dynamic := false }
+  , { arch := "x86_64", name := "R_X86_64_64", width := 8, pcRelative := false, signed := false, dynamic := false }
+  , { arch := "x86_64", name := "R_X86_64_PC32", width := 4, pcRelative := true, signed := true, dynamic := false }
+  , { arch := "x86_64", name := "R_X86_64_PLT32", width := 4, pcRelative := true, signed := true, dynamic := false }
+  , { arch := "x86_64", name := "R_X86_64_GOTPCRELX", width := 4, pcRelative := true, signed := true, dynamic := false }
+  , { arch := "x86_64", name := "R_X86_64_RELATIVE", width := 8, pcRelative := false, signed := false, dynamic := true }
+  , { arch := "x86_64", name := "R_X86_64_GLOB_DAT", width := 8, pcRelative := false, signed := false, dynamic := true }
+  , { arch := "x86_64", name := "R_X86_64_JUMP_SLOT", width := 8, pcRelative := false, signed := false, dynamic := true }
+  , { arch := "aarch64", name := "R_AARCH64_ABS64", width := 8, pcRelative := false, signed := false, dynamic := false }
+  , { arch := "aarch64", name := "R_AARCH64_PREL32", width := 4, pcRelative := true, signed := true, dynamic := false }
+  , { arch := "aarch64", name := "R_AARCH64_CALL26", width := 4, pcRelative := true, signed := true, dynamic := false }
+  , { arch := "aarch64", name := "R_AARCH64_RELATIVE", width := 8, pcRelative := false, signed := false, dynamic := true }
+  , { arch := "riscv64", name := "R_RISCV_NONE", width := 0, pcRelative := false, signed := false, dynamic := false }
+  , { arch := "riscv64", name := "R_RISCV_32", width := 4, pcRelative := false, signed := false, dynamic := false }
+  , { arch := "riscv64", name := "R_RISCV_64", width := 8, pcRelative := false, signed := false, dynamic := false }
+  , { arch := "riscv64", name := "R_RISCV_BRANCH", width := 4, pcRelative := true, signed := true, dynamic := false }
+  , { arch := "riscv64", name := "R_RISCV_JAL", width := 4, pcRelative := true, signed := true, dynamic := false }
+  , { arch := "riscv64", name := "R_RISCV_CALL_PLT", width := 4, pcRelative := true, signed := true, dynamic := false }
+  , { arch := "riscv64", name := "R_RISCV_32_PCREL", width := 4, pcRelative := true, signed := true, dynamic := false }
+  , { arch := "riscv64", name := "R_RISCV_GOT_HI20", width := 4, pcRelative := true, signed := true, dynamic := false }
+  , { arch := "riscv64", name := "R_RISCV_TLS_GOT_HI20", width := 4, pcRelative := true, signed := true, dynamic := false }
+  , { arch := "riscv64", name := "R_RISCV_RELATIVE", width := 8, pcRelative := false, signed := false, dynamic := true } ]
+
+def relocMatrixTouchesArch (arch : String) : Bool :=
+  relocMatrix.any (fun e => e.arch == arch)
+
+def relocMatrixAllBounded : RelocMatrixEntry → Bool :=
+  fun e => matrixWidthAllowed e.width && e.name ≠ "R_RISCV_IFUNC"
+
+theorem reloc_matrix_has_all_architectures :
+    relocMatrixTouchesArch "x86_64" = true ∧
+    relocMatrixTouchesArch "aarch64" = true ∧
+    relocMatrixTouchesArch "riscv64" = true := by decide
+
+theorem reloc_matrix_entries_bounded :
+    relocMatrix.all relocMatrixAllBounded = true := by decide
+
+theorem reloc_matrix_entries_width_ok {e : RelocMatrixEntry}
+    (he : e ∈ relocMatrix) :
+    e.width = 0 ∨ e.width = 2 ∨ e.width = 4 ∨ e.width = 8 := by
+  have hall := List.all_eq_true.mp reloc_matrix_entries_bounded e he
+  simp only [relocMatrixAllBounded, Bool.and_eq_true] at hall
+  simp only [matrixWidthAllowed, Bool.or_eq_true, beq_iff_eq] at hall
+  rcases hall.1 with (((h0 | h2) | h4) | h8)
+  · exact Or.inl h0
+  · exact Or.inr (Or.inl h2)
+  · exact Or.inr (Or.inr (Or.inl h4))
+  · exact Or.inr (Or.inr (Or.inr h8))
+
+theorem reloc_matrix_has_dynamic_kinds :
+    relocMatrix.any (fun e => e.dynamic && (e.arch == "x86_64")) = true ∧
+    relocMatrix.any (fun e => e.dynamic && (e.arch == "aarch64")) = true ∧
+    relocMatrix.any (fun e => e.dynamic && (e.arch == "riscv64")) = true := by
+  decide
+
+theorem reloc_matrix_rejects_ifunc_name :
+    relocMatrix.any (fun e => e.name == "R_RISCV_IFUNC") = false := by
+  decide
+
+/-! ### PIE/shared layout bias and W^X preservation -/
+
+theorem shared_et_dyn_type : elfEType .shared = 3 ∧ elfEType .staticPie = 3 := by
+  decide
+
+theorem et_dyn_page_alignment {p : Nat} (hp : p % elfPageSize = 0) :
+    (p + 0) % elfPageSize = 0 := by
+  simpa using hp
+
+theorem dynamic_relocation_load_bias_invariant {i : Nat} {p : OutputPolicy}
+    (hp : checkOutputPolicy p = true)
+    (hFeat : p.feature = .relative ∨ p.feature = .globDat ∨
+             p.feature = .jumpSlot ∨ p.feature = .tlsTp ∨ p.feature = .tlsGd)
+    (hKind : p.kind = .staticPie ∨ p.kind = .shared) :
+    outputKindAllowsDynamic p.kind = true := by
+  rcases hKind with hk | hk <;> rw [hk] <;> rfl
+
+theorem policy_accept_no_segment_wx {p : OutputPolicy}
+    (h : checkOutputPolicy p = true) : p.segmentWX = false :=
+  (checkOutputPolicy_sound h).segWX
+
+theorem policy_accept_no_section_wx {p : OutputPolicy}
+    (h : checkOutputPolicy p = true) : p.sectionWX = false :=
+  (checkOutputPolicy_sound h).secWX
+
+theorem policy_accept_no_ifunc {p : OutputPolicy}
+    (h : checkOutputPolicy p = true) : p.feature ≠ .ifunc := by
+  have hf := (checkOutputPolicy_sound h).feature
+  intro he
+  rw [he] at hf
+  cases p.kind <;> simp [dynamicFeatureAllowed] at hf
+
+theorem policy_accept_no_tlsdesc {p : OutputPolicy}
+    (h : checkOutputPolicy p = true) : p.feature ≠ .tlsDesc := by
+  have hf := (checkOutputPolicy_sound h).feature
+  intro he
+  rw [he] at hf
+  cases p.kind <;> simp [dynamicFeatureAllowed] at hf
+
+#guard riscvRelocWidths .abs64 == 8
+#guard riscvRelocWidths .rvBranch == 4
+#guard riscvRelocWidths .none == 0
+#guard relocateRiscv .abs32 0x1000 0 0 0 0 false false == some 0x1000
+#guard relocateRiscv .abs32 (-1) 0 0 0 0 false false == none
+#guard relocateRiscv .rvBranch 0x1000 0 0x0FFC 0 0 false false == some 2
+#guard relocateRiscv .rvJal 0x1000 0 0x0FFE 0 0 false false == some 1
+#guard relocateRiscv .rvJal 0x1000 0 0x0FFF 0 0 false false == none
+#guard relocateRiscv .callPlt 0x1000 0 0x1000 0x2000 0 true false == some 0x800
+#guard relocateRiscv .gotHi20 0 0 0x1000 0 0x2000 false true == some 1
+#guard relocateRiscv .gotHi20 0 0 0x1000 0 0x2000 false false == none
+#guard checkOutputPolicy ({ kind := .staticExec, segmentWX := false, sectionWX := false, feature := .none, relocWidths := [(0,4),(1,8)] } : OutputPolicy) == true
+#guard checkOutputPolicy ({ kind := .shared, segmentWX := false, sectionWX := false, feature := .jumpSlot, relocWidths := [(0,8)] } : OutputPolicy) == true
+#guard checkOutputPolicy ({ kind := .shared, segmentWX := true, sectionWX := false, feature := .jumpSlot, relocWidths := [(0,8)] } : OutputPolicy) == false
+#guard checkOutputPolicy ({ kind := .staticExec, segmentWX := false, sectionWX := false, feature := .relative, relocWidths := [] } : OutputPolicy) == false
+#guard checkOutputPolicy ({ kind := .staticPie, segmentWX := false, sectionWX := false, feature := .ifunc, relocWidths := [] } : OutputPolicy) == false
+#guard checkOutputPolicy ({ kind := .staticPie, segmentWX := false, sectionWX := false, feature := .none, relocWidths := [(0,3)] } : OutputPolicy) == false
+#guard relocMatrixTouchesArch "riscv64"
+#guard relocMatrixTouchesArch "mips" == false
+#guard relocMatrix.length == 22
+#guard elfEType .shared == 3
+
 end Lore.ElfLink

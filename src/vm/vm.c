@@ -12,8 +12,10 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <stddef.h>
 #include <poll.h>
 #include <time.h>
 #include <unistd.h>
@@ -2464,7 +2466,10 @@ typedef enum Builtin {
   BI_OS_NET_BIND6,
   BI_OS_NET_CONNECT6,
   BI_OS_NET_SENDTO6,
-  BI_OS_NET_RECVFROM6
+  BI_OS_NET_RECVFROM6,
+  BI_OS_NET_UNIX_SOCKET,
+  BI_OS_NET_UNIX_BIND,
+  BI_OS_NET_UNIX_CONNECT
 } Builtin;
 
 static Builtin builtin_id(const char *name) {
@@ -2684,6 +2689,15 @@ static Builtin builtin_id(const char *name) {
   if (strcmp(name, "os_net_recvfrom6") == 0) {
     return BI_OS_NET_RECVFROM6;
   }
+  if (strcmp(name, "os_net_unix_socket") == 0) {
+    return BI_OS_NET_UNIX_SOCKET;
+  }
+  if (strcmp(name, "os_net_unix_bind") == 0) {
+    return BI_OS_NET_UNIX_BIND;
+  }
+  if (strcmp(name, "os_net_unix_connect") == 0) {
+    return BI_OS_NET_UNIX_CONNECT;
+  }
   return BI_NONE;
 }
 
@@ -2798,6 +2812,30 @@ static int vm_pack_status_bytes(LangVm *vm, int32_t status,
 #define VM_NET_IO_MAX 1048576
 #define VM_NET_TIMEOUT_MAX 65535
 #define VM_NET_BACKLOG_MAX 128
+#define VM_NET_UNIX_PATH_MAX 107
+
+static int vm_net_unix_sockaddr(const uint8_t *path, size_t len,
+                                struct sockaddr_un *sa, socklen_t *out_len) {
+  if (len == 0u) {
+    return -EINVAL;
+  }
+  if (len > (size_t)VM_NET_UNIX_PATH_MAX) {
+    return -ENAMETOOLONG;
+  }
+  size_t i = 0u;
+  while (i < len) {
+    if (path[i] == 0u) {
+      return -EINVAL;
+    }
+    i++;
+  }
+  memset(sa, 0, sizeof(*sa));
+  sa->sun_family = AF_UNIX;
+  memcpy(sa->sun_path, path, len);
+  sa->sun_path[len] = '\0';
+  *out_len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1u);
+  return 0;
+}
 
 /* os_net_recv returns payload bytes directly on success (length 1..max),
  * empty string on EOF, and a status-prefixed string longer than max_bytes on
@@ -3497,7 +3535,7 @@ static int eval_builtin(LangVm *vm, Builtin bi, const LangExpr *call,
           long sz = ftell(f);
           if (sz >= 0 && fseek(f, 0, SEEK_SET) == 0) {
             size_t cap = (size_t)sz;
-            if (cap > 262144u) cap = 262144u;
+            if (cap > 4194304u) cap = 4194304u;
             data = (char *)vm_alloc(vm, cap + 1u);
             if (data == NULL) { fclose(f); return -1; }
             if (cap > 0u) len = fread(data, 1, cap, f);
@@ -4918,6 +4956,115 @@ static int eval_builtin(LangVm *vm, Builtin bi, const LangExpr *call,
         return 0;
       }
     }
+    case BI_OS_NET_UNIX_SOCKET: {
+      if (nargs != 1 || !vk_is_int(args[0].kind)) {
+        vm_error(vm, "E0200", span, "os_net_unix_socket expects i32");
+        return -1;
+      }
+      int32_t kind = (int32_t)args[0].as.u;
+      if (kind != 1 && kind != 2) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int type = kind == 1 ? SOCK_STREAM : SOCK_DGRAM;
+      int fd;
+      do {
+        fd = socket(AF_UNIX, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+      } while (fd < 0 && errno == EINTR);
+      if (fd < 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)fd);
+      return 0;
+    }
+    case BI_OS_NET_UNIX_BIND: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_net_unix_bind expects i32, str");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      struct sockaddr_un sa;
+      socklen_t salen = 0;
+      int pr = vm_net_unix_sockaddr(
+          (const uint8_t *)args[1].as.str.data,
+          args[1].as.str.len, &sa, &salen);
+      if (pr != 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)pr);
+        return 0;
+      }
+      int r;
+      do {
+        r = bind(fd, (struct sockaddr *)&sa, salen);
+      } while (r != 0 && errno == EINTR);
+      int32_t st = r == 0 ? 0 : -errno;
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)st);
+      return 0;
+    }
+    case BI_OS_NET_UNIX_CONNECT: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_net_unix_connect expects i32, str");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      const uint8_t *spec = (const uint8_t *)args[1].as.str.data;
+      size_t slen = args[1].as.str.len;
+      if (slen < 4u) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int32_t timeout_ms = (int32_t)vm_get_u32le(spec);
+      if (timeout_ms < 0 || timeout_ms > VM_NET_TIMEOUT_MAX) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      struct sockaddr_un sa;
+      socklen_t salen = 0;
+      int pr = vm_net_unix_sockaddr(spec + 4u, slen - 4u, &sa, &salen);
+      if (pr != 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)pr);
+        return 0;
+      }
+      int64_t deadline = 0;
+      int derr = vm_net_deadline_ns(timeout_ms, &deadline);
+      if (derr != 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)derr);
+        return 0;
+      }
+      int r;
+      do {
+        r = connect(fd, (struct sockaddr *)&sa, salen);
+      } while (r != 0 && errno == EINTR);
+      if (r == 0) {
+        *out = int_from_bits(VK_I32, 0u);
+        return 0;
+      }
+      if (errno != EINPROGRESS) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+      for (;;) {
+        int wr = vm_net_wait_fd(fd, POLLOUT, deadline);
+        if (wr < 0) {
+          *out = int_from_bits(VK_I32, (uint64_t)(int64_t)wr);
+          return 0;
+        }
+        int err = 0;
+        socklen_t elen = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0) {
+          *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+          return 0;
+        }
+        if (err != 0) {
+          *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-err));
+          return 0;
+        }
+        *out = int_from_bits(VK_I32, 0u);
+        return 0;
+      }
+    }
     case BI_NONE:
       break;
   }
@@ -5101,6 +5248,12 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
       if (vm_coerce(vm, &result, fn_ret, span) != 0) {
         goto fail;
       }
+    } else if (fn_ret == NULL && fn->kind == LANG_ITEM_FN &&
+               fn->name != NULL &&
+               strncmp(fn->name, "$lang_closure_infer$", 20u) == 0) {
+      /* The VM evaluates ASTs without running the static checker, so an
+       * expression-bodied closure's inferred return type is absent here;
+       * preserve the returned runtime value. */
     } else {
       result = unit_value();
     }
@@ -8116,6 +8269,119 @@ static const LangItem *vm_find_impl_method(LangVm *vm, const Value *recv,
   return found;
 }
 
+static const LangItem *vm_find_type_method(LangVm *vm, const char *tname,
+                                           const char *mname,
+                                           const LangItem **out_impl,
+                                           int *out_ambiguous) {
+  if (out_impl != NULL) {
+    *out_impl = NULL;
+  }
+  if (out_ambiguous != NULL) {
+    *out_ambiguous = 0;
+  }
+  if (vm == NULL || vm->mod == NULL || tname == NULL || mname == NULL) {
+    return NULL;
+  }
+  const LangItem *found = NULL;
+  const LangItem *found_impl = NULL;
+  int count = 0;
+  for (size_t i = 0; i < vm->mod->n_items; i++) {
+    const LangItem *it = vm->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, "From") == 0 || it->n_generics > 0 ||
+        it->as.methods.for_type == NULL) {
+      continue;
+    }
+    const LangType *ft = it->as.methods.for_type;
+    if (ft->kind != LANG_TYPE_NAMED || ft->path.count == 0 ||
+        ft->path.parts == NULL ||
+        ft->path.parts[ft->path.count - 1u] == NULL ||
+        strcmp(ft->path.parts[ft->path.count - 1u], tname) != 0) {
+      continue;
+    }
+    int found_here = 0;
+    for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+      const LangItem *mi = it->as.methods.methods[m];
+      if (mi == NULL || mi->kind != LANG_ITEM_FN || mi->name == NULL ||
+          strcmp(mi->name, mname) != 0) {
+        continue;
+      }
+      found = mi;
+      found_impl = it;
+      found_here = 1;
+      count++;
+    }
+    if (!found_here) {
+      const LangItem *trait = find_item(vm, it->name, LANG_ITEM_TRAIT);
+      if (trait != NULL) {
+        for (size_t m = 0; m < trait->as.methods.n_methods; m++) {
+          const LangItem *tm = trait->as.methods.methods[m];
+          if (tm == NULL || tm->kind != LANG_ITEM_FN || tm->name == NULL ||
+              strcmp(tm->name, mname) != 0 || tm->as.fn.body == NULL) {
+            continue;
+          }
+          found = (trait->n_generics > 0 || trait->as.methods.n_assoc > 0)
+                      ? vm_subst_trait_default_method(vm, trait, it, tm)
+                      : tm;
+          found_impl = it;
+          count++;
+          break;
+        }
+      }
+    }
+  }
+  if (count > 1) {
+    if (out_ambiguous != NULL) {
+      *out_ambiguous = 1;
+    }
+    return NULL;
+  }
+  if (count == 0) {
+    return NULL;
+  }
+  if (out_impl != NULL) {
+    *out_impl = found_impl;
+  }
+  return found;
+}
+
+/* Return a callable LangItem for a static method path value: the method with an
+ * explicit leading `self` parameter (receiver passed as the first argument). */
+static const LangItem *vm_method_function_item(LangVm *vm,
+                                               const LangItem *method,
+                                               const LangItem *impl) {
+  if (method == NULL) {
+    return NULL;
+  }
+  int has_self = method->as.fn.n_params > 0 &&
+                 method->as.fn.params != NULL &&
+                 method->as.fn.params[0].name != NULL &&
+                 strcmp(method->as.fn.params[0].name, "self") == 0;
+  if (has_self) {
+    return method;
+  }
+  LangItem *copy = (LangItem *)vm_alloc(vm, sizeof(LangItem));
+  if (copy == NULL) {
+    return NULL;
+  }
+  *copy = *method;
+  size_t total = method->as.fn.n_params + 1u;
+  LangParam *ps = (LangParam *)vm_alloc(vm, total * sizeof(LangParam));
+  if (ps == NULL) {
+    return NULL;
+  }
+  memset(ps, 0, total * sizeof(LangParam));
+  ps[0].name = "self";
+  ps[0].span = method->name_span;
+  ps[0].type = impl != NULL ? impl->as.methods.for_type : NULL;
+  for (size_t i = 0; i < method->as.fn.n_params; i++) {
+    ps[i + 1u] = method->as.fn.params[i];
+  }
+  copy->as.fn.params = ps;
+  copy->as.fn.n_params = total;
+  return copy;
+}
+
 static int vm_call_fn_item(LangVm *vm, const LangExpr *e,
                            const LangItem *fn, Value *out) {
   size_t nargs = e->as.call.n_args;
@@ -8300,6 +8566,23 @@ static int eval_call(LangVm *vm, const LangExpr *e, const LangType *expect,
     }
     const char *ename = p->parts[p->count - 2u];
     const char *vname = p->parts[p->count - 1u];
+    const LangItem *mimpl = NULL;
+    int mamb = 0;
+    const LangItem *mfn = vm_find_type_method(vm, ename, vname, &mimpl,
+                                              &mamb);
+    if (mamb) {
+      vm_error(vm, "E0200", e->span,
+               "ambiguous method path '%s::%s'", ename, vname);
+      return -1;
+    }
+    if (mfn != NULL) {
+      const LangItem *callable =
+          vm_method_function_item(vm, mfn, mimpl);
+      if (callable == NULL) {
+        return -1;
+      }
+      return vm_call_fn_item(vm, e, callable, out);
+    }
     const LangItem *en = find_item(vm, ename, LANG_ITEM_ENUM);
     if (en == NULL) {
       vm_error(vm, "E0100", e->span, "undefined enum '%s'", ename);
@@ -8820,6 +9103,26 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
       }
       const char *ename = p->parts[p->count - 2u];
       const char *vname = p->parts[p->count - 1u];
+      const LangItem *mimpl = NULL;
+      int mamb = 0;
+      const LangItem *mfn = vm_find_type_method(vm, ename, vname, &mimpl,
+                                                &mamb);
+      if (mamb) {
+        vm_error(vm, "E0200", e->span,
+                 "ambiguous method path '%s::%s'", ename, vname);
+        return EVAL_ABORT;
+      }
+      if (mfn != NULL) {
+        const LangItem *callable =
+            vm_method_function_item(vm, mfn, mimpl);
+        if (callable == NULL) {
+          return EVAL_ABORT;
+        }
+        memset(out, 0, sizeof(*out));
+        out->kind = VK_FN;
+        out->as.fn = callable;
+        return EVAL_OK;
+      }
       const LangItem *en = find_item(vm, ename, LANG_ITEM_ENUM);
       if (en == NULL) {
         vm_error(vm, "E0100", e->span, "undefined enum '%s'", ename);

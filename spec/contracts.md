@@ -231,7 +231,7 @@ governed by `diagnostics.md`.
 - Stdlib rule: no `unchecked` without a tested invariant; audits and waiver
   counts are published in CI (`plan/06-safety.md` §4). `spec/safety-inventory.json`
   enumerates every safe stdlib API discovered to touch runtime/unsafe
-  internals (currently 766 APIs plus 2 `extern "lang"` runtime primitive
+  internals (currently 828 APIs plus 2 `extern "lang"` runtime primitive
   declarations) with `proved`/`audited`/`waived` status, reason, and evidence;
   `lang audit --inventory spec/safety-inventory.json stdlib` fails on missing,
   duplicate, stale, or unjustified inventory entries (`E0346`). `audited`

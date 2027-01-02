@@ -17,6 +17,10 @@ import std::encoding;
 import std::format;
 import std::text;
 
+/// Network capability service label: socket operations declare
+/// `needs { Net }` so callers must carry or provide the capability.
+pub service Net {}
+
 /// Socket transport kinds accepted by `socket`.
 pub const KIND_TCP: i32 = 1;
 /// Dgram socket kind.
@@ -488,7 +492,7 @@ fn read_u32(s: str, off: usize) -> u32 {
 /// Create a new AF_INET socket of `kind` (`KIND_TCP` or `KIND_UDP`). The
 /// descriptor is close-on-exec, nonblocking internally, and has SO_REUSEADDR
 /// enabled. Invalid kinds yield a `Socket` whose `fd` is `ERR_INVALID`.
-pub fn socket(kind: i32) -> Socket {
+pub fn socket(kind: i32) -> Socket needs { Net } {
   return Socket(os_net_socket(kind));
 }
 
@@ -504,13 +508,13 @@ pub fn is_open(s: Socket) -> bool {
 
 /// Close an owned socket. Returns 0 or a negative errno. Callers must close
 /// every successful `socket` and `accept` exactly once.
-pub fn close(s: Socket) -> i32 {
+pub fn close(s: Socket) -> i32 needs { Net } {
   return os_net_close(s.fd);
 }
 
 /// Bind `s` to numeric IPv4 `addr` and `port` (0 selects an ephemeral port).
 /// Returns 0 or a negative errno.
-pub fn bind(s: Socket, addr: u32, port: i32) -> i32 {
+pub fn bind(s: Socket, addr: u32, port: i32) -> i32 needs { Net } {
   if port < 0 || port > 65535 {
     return ERR_INVALID;
   }
@@ -520,14 +524,14 @@ pub fn bind(s: Socket, addr: u32, port: i32) -> i32 {
 
 /// Mark a bound TCP socket as listening with `backlog` in `0..BACKLOG_MAX`.
 /// Returns 0 or a negative errno.
-pub fn listen(s: Socket, backlog: i32) -> i32 {
+pub fn listen(s: Socket, backlog: i32) -> i32 needs { Net } {
   return os_net_listen(s.fd, backlog);
 }
 
 /// Accept one TCP connection, waiting at most `timeout_ms` milliseconds.
 /// Returns a new owned `Socket` (nonblocking internally, close-on-exec), or a
 /// socket whose `fd` is a negative errno (for example `ERR_TIMEOUT`).
-pub fn accept(s: Socket, timeout_ms: i32) -> Socket {
+pub fn accept(s: Socket, timeout_ms: i32) -> Socket needs { Net } {
   if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX {
     return Socket(ERR_INVALID);
   }
@@ -537,7 +541,7 @@ pub fn accept(s: Socket, timeout_ms: i32) -> Socket {
 /// Connect `s` to numeric IPv4 `addr` and `port`, waiting at most
 /// `timeout_ms` milliseconds. Returns 0 or a negative errno (including
 /// `ERR_TIMEOUT`).
-pub fn connect(s: Socket, addr: u32, port: i32, timeout_ms: i32) -> i32 {
+pub fn connect(s: Socket, addr: u32, port: i32, timeout_ms: i32) -> i32 needs { Net } {
   if port < 0 || port > 65535 ||
      timeout_ms < 0 || timeout_ms > TIMEOUT_MAX {
     return ERR_INVALID;
@@ -550,14 +554,14 @@ pub fn connect(s: Socket, addr: u32, port: i32, timeout_ms: i32) -> i32 {
 
 /// Local bound port for `s` (for example after binding port 0), or a negative
 /// errno.
-pub fn local_port(s: Socket) -> i32 {
+pub fn local_port(s: Socket) -> i32 needs { Net } {
   return os_net_local_port(s.fd);
 }
 
 /// Send up to one payload chunk on `s`, waiting at most `timeout_ms`
 /// milliseconds. Returns bytes sent (possibly short) or a negative errno.
 /// Payloads larger than `IO_MAX` fail with `ERR_TOO_LARGE`.
-pub fn send(s: Socket, data: str, timeout_ms: i32) -> i64 {
+pub fn send(s: Socket, data: str, timeout_ms: i32) -> i64 needs { Net } {
   if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX {
     return ERR_INVALID as i64;
   }
@@ -571,7 +575,7 @@ pub fn send(s: Socket, data: str, timeout_ms: i32) -> i64 {
 
 /// Send all bytes of `data` on `s` in bounded `IO_MAX` chunks, retrying short
 /// sends. Returns total bytes sent or a negative errno.
-pub fn send_all(s: Socket, data: str, timeout_ms: i32) -> i64 {
+pub fn send_all(s: Socket, data: str, timeout_ms: i32) -> i64 needs { Net } {
   if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX {
     return ERR_INVALID as i64;
   }
@@ -599,7 +603,7 @@ pub fn send_all(s: Socket, data: str, timeout_ms: i32) -> i64 {
 /// Receive up to `max_bytes` (1..`IO_MAX`) on `s`, waiting at most
 /// `timeout_ms` milliseconds. Returns `status` = bytes received (0 at end of
 /// stream) or a negative errno such as `ERR_TIMEOUT`.
-pub fn recv(s: Socket, max_bytes: i32, timeout_ms: i32) -> RecvResult {
+pub fn recv(s: Socket, max_bytes: i32, timeout_ms: i32) -> RecvResult needs { Net } {
   if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX ||
      max_bytes < 1 {
     return RecvResult(ERR_INVALID, "");
@@ -622,7 +626,7 @@ pub fn recv(s: Socket, max_bytes: i32, timeout_ms: i32) -> RecvResult {
 /// Send one UDP datagram to numeric IPv4 `addr` and `port`, waiting at most
 /// `timeout_ms` milliseconds. Returns bytes sent or a negative errno.
 pub fn send_to(s: Socket, addr: u32, port: i32, data: str,
-               timeout_ms: i32) -> i64 {
+               timeout_ms: i32) -> i64 needs { Net } {
   if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX ||
      port < 0 || port > 65535 {
     return ERR_INVALID as i64;
@@ -640,7 +644,7 @@ pub fn send_to(s: Socket, addr: u32, port: i32, data: str,
 /// Receive one datagram of at most `max_bytes` (1..`IO_MAX`), waiting at most
 /// `timeout_ms` milliseconds. Returns the source endpoint and payload, or a
 /// negative `status` such as `ERR_TIMEOUT`.
-pub fn recv_from(s: Socket, max_bytes: i32, timeout_ms: i32) -> RecvFromResult {
+pub fn recv_from(s: Socket, max_bytes: i32, timeout_ms: i32) -> RecvFromResult needs { Net } {
   if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX ||
      max_bytes < 1 {
     return RecvFromResult(ERR_INVALID, 0, 0u32, "");
@@ -672,13 +676,13 @@ pub fn recv_from(s: Socket, max_bytes: i32, timeout_ms: i32) -> RecvFromResult {
 /// Create a dual-stack AF_INET6 socket of `kind` (`KIND_TCP` or `KIND_UDP`).
 /// The descriptor is close-on-exec, nonblocking internally, has SO_REUSEADDR
 /// enabled, and clears `IPV6_V6ONLY` so IPv4-mapped peers are accepted.
-pub fn socket_v6(kind: i32) -> Socket {
+pub fn socket_v6(kind: i32) -> Socket needs { Net } {
   return Socket(os_net_socket6(kind));
 }
 
 /// Bind dual-stack socket `s` to numeric IPv6 `addr` and `port` (0 selects an
 /// ephemeral port). Returns 0 or a negative errno.
-pub fn bind_v6(s: Socket, addr: Ipv6Addr, port: i32) -> i32 {
+pub fn bind_v6(s: Socket, addr: Ipv6Addr, port: i32) -> i32 needs { Net } {
   if port < 0 || port > 65535 {
     return ERR_INVALID;
   }
@@ -689,7 +693,7 @@ pub fn bind_v6(s: Socket, addr: Ipv6Addr, port: i32) -> i32 {
 
 /// Connect dual-stack socket `s` to numeric IPv6 `addr` and `port`, waiting
 /// at most `timeout_ms` milliseconds. Returns 0 or a negative errno.
-pub fn connect_v6(s: Socket, addr: Ipv6Addr, port: i32, timeout_ms: i32) -> i32 {
+pub fn connect_v6(s: Socket, addr: Ipv6Addr, port: i32, timeout_ms: i32) -> i32 needs { Net } {
   if port < 0 || port > 65535 ||
      timeout_ms < 0 || timeout_ms > TIMEOUT_MAX {
     return ERR_INVALID;
@@ -702,7 +706,7 @@ pub fn connect_v6(s: Socket, addr: Ipv6Addr, port: i32, timeout_ms: i32) -> i32 
 /// Send one UDP datagram from `s` to numeric IPv6 `addr` and `port`, waiting
 /// at most `timeout_ms` milliseconds. Returns bytes sent or a negative errno.
 pub fn send_to_v6(s: Socket, addr: Ipv6Addr, port: i32, data: str,
-                  timeout_ms: i32) -> i64 {
+                  timeout_ms: i32) -> i64 needs { Net } {
   if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX ||
      port < 0 || port > 65535 {
     return ERR_INVALID as i64;
@@ -719,7 +723,7 @@ pub fn send_to_v6(s: Socket, addr: Ipv6Addr, port: i32, data: str,
 /// Receive one datagram of at most `max_bytes` (1..`IO_MAX`) on `s`, waiting
 /// at most `timeout_ms` milliseconds. Returns the source endpoint (IPv4 peers
 /// are reported as IPv4-mapped addresses) and payload, or a negative `status`.
-pub fn recv_from_v6(s: Socket, max_bytes: i32, timeout_ms: i32) -> RecvFrom6Result {
+pub fn recv_from_v6(s: Socket, max_bytes: i32, timeout_ms: i32) -> RecvFrom6Result needs { Net } {
   if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX || max_bytes < 1 {
     return RecvFrom6Result(ERR_INVALID, 0, Ipv6Addr(0u64, 0u64), "");
   }
@@ -745,4 +749,1372 @@ pub fn recv_from_v6(s: Socket, max_bytes: i32, timeout_ms: i32) -> RecvFrom6Resu
   }
   return RecvFrom6Result(status, port, addr,
                          text::slice(raw_bytes, 24usize, status as usize));
+}
+
+// ---- bounded AF_UNIX sockets --------------------------------------------
+
+/// Maximum AF_UNIX filesystem socket path length in bytes (Linux sun_path
+/// has 108 bytes including the terminating NUL).
+pub const UNIX_PATH_MAX: i32 = 107;
+/// Negative errno returned for paths longer than `UNIX_PATH_MAX`.
+pub const ERR_NAME_TOO_LONG: i32 = -36;
+/// Negative errno mapped to failed short I/O / framing operations.
+pub const ERR_IO: i32 = -5;
+
+/// Validate a filesystem AF_UNIX path: 1..`UNIX_PATH_MAX` bytes, no embedded
+/// NUL. Abstract-namespace paths (leading NUL) are rejected by that rule.
+pub fn unix_path_valid(path: str) -> bool {
+  usize n = str_len(path);
+  if n == 0usize || n > (UNIX_PATH_MAX as usize) {
+    return false;
+  }
+  usize i = 0usize;
+  while i < n {
+    if path[i] == 0u8 {
+      return false;
+    }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn unix_path_status(path: str) -> i32 {
+  usize n = str_len(path);
+  if n == 0usize {
+    return ERR_INVALID;
+  }
+  if n > (UNIX_PATH_MAX as usize) {
+    return ERR_NAME_TOO_LONG;
+  }
+  usize i = 0usize;
+  while i < n {
+    if path[i] == 0u8 {
+      return ERR_INVALID;
+    }
+    i = i + 1usize;
+  }
+  return 0;
+}
+
+/// Create an AF_UNIX socket of `kind` (`KIND_TCP` = stream, `KIND_UDP` =
+/// datagram). Descriptors are nonblocking internally and close-on-exec;
+/// ownership/close rules match `socket`/`socket_v6`.
+pub fn socket_unix(kind: i32) -> Socket needs { Net } {
+  return Socket(os_net_unix_socket(kind));
+}
+
+/// Bind `s` to filesystem path `path`. The caller owns stale-path cleanup
+/// before bind and unlink cleanup after close (use `unix_unlink`); the runtime
+/// never unlinks paths implicitly and never creates parent directories.
+pub fn bind_unix(s: Socket, path: str) -> i32 needs { Net } {
+  i32 ps = unix_path_status(path);
+  if ps != 0 {
+    return ps;
+  }
+  return os_net_unix_bind(s.fd, path);
+}
+
+/// Connect `s` to filesystem path `path`, waiting at most `timeout_ms`
+/// milliseconds. Returns 0 or a negative errno (including `ERR_TIMEOUT`).
+pub fn connect_unix(s: Socket, path: str, timeout_ms: i32) -> i32 needs { Net } {
+  if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX {
+    return ERR_INVALID;
+  }
+  i32 ps = unix_path_status(path);
+  if ps != 0 {
+    return ps;
+  }
+  return os_net_unix_connect(s.fd,
+                             str_concat(le_i32("", timeout_ms), path));
+}
+
+/// Unlink a filesystem AF_UNIX socket path during explicit cleanup. Returns
+/// 0 or a negative errno; the path is validated with the same length/NUL rules
+/// as `bind_unix`/`connect_unix`.
+pub fn unix_unlink(path: str) -> i32 {
+  i32 ps = unix_path_status(path);
+  if ps != 0 {
+    return ps;
+  }
+  return os_file_remove(path);
+}
+
+// ---- bounded deterministic DNS resolution -------------------------------
+
+/// DNS server port used by `parse_resolv_conf`/`load_resolv_conf`.
+pub const DNS_PORT: i32 = 53;
+/// Maximum nameservers retained/queried from one configuration.
+pub const DNS_MAX_SERVERS: i32 = 4;
+/// Maximum search domains retained/applied per lookup.
+pub const DNS_MAX_SEARCH: i32 = 8;
+/// Maximum DNS message accepted or produced (bytes).
+pub const DNS_MAX_MESSAGE: i32 = 4096;
+/// Maximum normalized hostname length without trailing dot (bytes).
+pub const DNS_MAX_NAME: i32 = 253;
+/// Maximum individual label length (bytes).
+pub const DNS_MAX_LABEL: i32 = 63;
+/// Maximum compression-pointer hops while decoding one name.
+pub const DNS_MAX_POINTER_DEPTH: i32 = 16;
+/// Maximum answer records accepted in one response.
+pub const DNS_MAX_ANSWERS: i32 = 32;
+/// Maximum total RRs (answer + authority + additional) accepted.
+pub const DNS_MAX_RECORDS: i32 = 128;
+/// Maximum resolv.conf or hosts-file input bytes accepted.
+pub const DNS_MAX_HOSTS_BYTES: i32 = 65536;
+/// Maximum normalized hosts-file records (`ip name...` aliases expand).
+pub const DNS_MAX_HOSTS_ENTRIES: i32 = 512;
+/// DNS QTYPE for IPv4 A records.
+pub const DNS_QTYPE_A: i32 = 1;
+/// DNS QTYPE for IPv6 AAAA records.
+pub const DNS_QTYPE_AAAA: i32 = 28;
+/// DNS CLASS for IN records.
+pub const DNS_CLASS_IN: i32 = 1;
+
+/// Malformed, unsupported, or out-of-range resolver configuration/input.
+pub const ERR_DNS_CONFIG: i32 = -1001;
+/// Explicit authoritative NXDOMAIN (RCODE 3) result.
+pub const ERR_DNS_NXDOMAIN: i32 = -1002;
+/// Explicit SERVFAIL (RCODE 2) result.
+pub const ERR_DNS_SERVFAIL: i32 = -1003;
+/// Explicit truncated (TC=1) response after TCP fallback (or from parser).
+pub const ERR_DNS_TRUNCATED: i32 = -1004;
+/// Malformed DNS response or mismatched ID/question/trailing bytes.
+pub const ERR_DNS_PROTOCOL: i32 = -1005;
+/// NOERROR response contained no requested A/AAAA record.
+pub const ERR_DNS_NO_DATA: i32 = -1006;
+/// Explicit REFUSED (RCODE 5) result.
+pub const ERR_DNS_REFUSED: i32 = -1007;
+/// Other non-zero DNS RCODE result.
+pub const ERR_DNS_RCODE: i32 = -1008;
+/// DNS name/message/count/pointer-depth limit exceeded.
+pub const ERR_DNS_LIMIT: i32 = -1009;
+
+/// Built DNS query bytes (`status` 0 on success) for a numeric A/AAAA query;
+/// explicit `id` in `0..65535` keeps construction deterministic.
+pub struct DnsPacket {
+  status: i32,
+  bytes: str,
+}
+
+/// Parsed DNS A/AAAA response. `rcode`, `truncated`, and `answers` report the
+/// header even on error; `has_v4`/`addr4` and `has_v6`/`addr6` hold the first
+/// matching address in answer order.
+pub struct DnsAnswer {
+  status: i32,
+  rcode: i32,
+  truncated: bool,
+  answers: i32,
+  has_v4: bool,
+  addr4: u32,
+  has_v6: bool,
+  addr6: Ipv6Addr,
+}
+
+/// Resolver configuration. `servers`, `search`, and `hosts` are internal
+/// normalized encodings; use the `dns_config_*`/`parse_resolv_conf` builders
+/// and mutators rather than editing them directly. `timeout_ms` is the
+/// per-attempt UDP/TCP timeout (`1..TIMEOUT_MAX`), `attempts` (1..5) applies
+/// per nameserver, and `ndots` (0..15) selects search-before-bare ordering.
+pub struct DnsConfig {
+  status: i32,
+  servers: str,
+  search: str,
+  hosts: str,
+  timeout_ms: i32,
+  attempts: i32,
+  ndots: i32,
+  server_count: i32,
+  search_count: i32,
+  host_count: i32,
+  hosts_enabled: bool,
+}
+
+struct DnsNameParse {
+  status: i32,
+  end: usize,
+  name: str,
+}
+
+struct DnsTextName {
+  status: i32,
+  name: str,
+  absolute: bool,
+}
+
+struct DnsWire {
+  status: i32,
+  bytes: str,
+}
+
+struct DnsServer {
+  kind: i32,
+  port: i32,
+  addr4: u32,
+  addr6: Ipv6Addr,
+}
+
+struct DnsHostMatch {
+  found: bool,
+  addr4: u32,
+  addr6: Ipv6Addr,
+}
+
+struct DnsWord {
+  value: str,
+  next: usize,
+}
+
+struct DnsLine {
+  start: usize,
+  end: usize,
+  next: usize,
+}
+
+fn dns_byte(v: i32) -> str {
+  return encoding::byte_to_str((v & 255) as u8);
+}
+
+fn dns_u16_bytes(v: i32) -> str {
+  str out = dns_byte((v >> 8) & 255);
+  return str_concat(out, dns_byte(v & 255));
+}
+
+fn dns_u32_bytes(v: u32) -> str {
+  str out = dns_byte(((v >> 24u32) & 255u32) as i32);
+  out = str_concat(out, dns_byte(((v >> 16u32) & 255u32) as i32));
+  out = str_concat(out, dns_byte(((v >> 8u32) & 255u32) as i32));
+  return str_concat(out, dns_byte((v & 255u32) as i32));
+}
+
+fn dns_be16(s: str, off: usize) -> i32 {
+  return ((s[off] as i32) << 8) | (s[off + 1usize] as i32);
+}
+
+fn dns_be32(s: str, off: usize) -> u32 {
+  u32 v = (s[off] as u32) << 24u32;
+  v = v | ((s[off + 1usize] as u32) << 16u32);
+  v = v | ((s[off + 2usize] as u32) << 8u32);
+  return v | (s[off + 3usize] as u32);
+}
+
+fn dns_is_space(c: u8) -> bool {
+  return c == 32u8 || c == 9u8 || c == 11u8 || c == 12u8 || c == 13u8;
+}
+
+fn dns_lower(c: u8) -> u8 {
+  if c >= 65u8 && c <= 90u8 {
+    return c + 32u8;
+  }
+  return c;
+}
+
+fn dns_name_char(c: u8) -> bool {
+  if c >= 48u8 && c <= 57u8 {
+    return true;
+  }
+  if c >= 65u8 && c <= 90u8 {
+    return true;
+  }
+  if c >= 97u8 && c <= 122u8 {
+    return true;
+  }
+  return c == 45u8 || c == 95u8;
+}
+
+fn dns_normalize_name(src: str, allow_trailing_dot: bool) -> DnsTextName {
+  usize n = str_len(src);
+  if n == 0usize {
+    return DnsTextName(ERR_INVALID, "", false);
+  }
+  i32 absolute = 0;
+  if src[n - 1usize] == 46u8 {
+    if !allow_trailing_dot {
+      return DnsTextName(ERR_INVALID, "", false);
+    }
+    absolute = 1;
+    n = n - 1usize;
+    if n == 0usize {
+      return DnsTextName(ERR_INVALID, "", false);
+    }
+  }
+  if n > (DNS_MAX_NAME as usize) {
+    return DnsTextName(ERR_DNS_LIMIT, "", false);
+  }
+  str out = "";
+  usize i = 0usize;
+  i32 label_len = 0;
+  while i < n {
+    u8 c = src[i];
+    if c == 46u8 {
+      if label_len == 0 {
+        return DnsTextName(ERR_INVALID, "", false);
+      }
+      out = str_concat(out, ".");
+      label_len = 0;
+    } else {
+      if !dns_name_char(c) {
+        return DnsTextName(ERR_INVALID, "", false);
+      }
+      label_len = label_len + 1;
+      if label_len > DNS_MAX_LABEL {
+        return DnsTextName(ERR_DNS_LIMIT, "", false);
+      }
+      out = str_concat(out, encoding::byte_to_str(dns_lower(c)));
+    }
+    i = i + 1usize;
+  }
+  if label_len == 0 {
+    return DnsTextName(ERR_INVALID, "", false);
+  }
+  return DnsTextName(0, out, absolute == 1);
+}
+
+fn dns_word(text: str, pos: usize, end: usize) -> DnsWord {
+  usize i = pos;
+  while i < end && dns_is_space(text[i]) {
+    i = i + 1usize;
+  }
+  if i >= end {
+    return DnsWord("", end);
+  }
+  usize a = i;
+  while i < end && !dns_is_space(text[i]) {
+    i = i + 1usize;
+  }
+  return DnsWord(text::slice(text, a, i - a), i);
+}
+
+fn dns_line(text: str, raw_start: usize, semicolon_comment: bool) -> DnsLine {
+  usize n = str_len(text);
+  usize le = raw_start;
+  while le < n && text[le] != 10u8 {
+    le = le + 1usize;
+  }
+  usize next = le;
+  if le < n {
+    next = le + 1usize;
+  }
+  usize a = raw_start;
+  usize b = le;
+  usize i = a;
+  while i < b {
+    u8 c = text[i];
+    if c == 35u8 || (semicolon_comment && c == 59u8) {
+      b = i;
+      break;
+    }
+    i = i + 1usize;
+  }
+  while a < b && dns_is_space(text[a]) {
+    a = a + 1usize;
+  }
+  while b > a && dns_is_space(text[b - 1usize]) {
+    b = b - 1usize;
+  }
+  return DnsLine(a, b, next);
+}
+
+fn dns_parse_dec(s: str) -> i32 {
+  usize n = str_len(s);
+  if n == 0usize {
+    return -1;
+  }
+  i32 v = 0;
+  usize i = 0usize;
+  while i < n {
+    u8 c = s[i];
+    if c < 48u8 || c > 57u8 {
+      return -1;
+    }
+    if v > 1000000 {
+      return -1;
+    }
+    v = v * 10 + ((c as i32) - 48);
+    i = i + 1usize;
+  }
+  return v;
+}
+
+fn dns_config_error(status: i32) -> DnsConfig {
+  return DnsConfig(status, "", "", "", 1000, 2, 1, 0, 0, 0, false);
+}
+
+/// Fresh empty deterministic resolver configuration: no nameservers/search
+/// domains/hosts, 1000 ms per attempt, 2 attempts, ndots 1.
+pub fn dns_config_default() -> DnsConfig {
+  return DnsConfig(0, "", "", "", 1000, 2, 1, 0, 0, 0, false);
+}
+
+/// Append a numeric IPv4 nameserver (port 1..65535) to `cfg`, bounded by
+/// `DNS_MAX_SERVERS`. Returns 0, `ERR_INVALID`, `ERR_TOO_LARGE`, or a stored
+/// configuration status.
+pub fn dns_config_add_server(cfg: view mut DnsConfig, addr: u32,
+                             port: i32) -> i32 {
+  if (*cfg).status != 0 {
+    return (*cfg).status;
+  }
+  if port < 1 || port > 65535 {
+    return ERR_INVALID;
+  }
+  if (*cfg).server_count >= DNS_MAX_SERVERS {
+    return ERR_TOO_LARGE;
+  }
+  str rec = encoding::byte_to_str(4u8);
+  rec = str_concat(rec, dns_u16_bytes(port));
+  rec = str_concat(rec, dns_u32_bytes(addr));
+  (*cfg).servers = str_concat((*cfg).servers, rec);
+  (*cfg).server_count = (*cfg).server_count + 1;
+  return 0;
+}
+
+/// Append a numeric IPv6 nameserver (port 1..65535) to `cfg`, bounded by
+/// `DNS_MAX_SERVERS`.
+pub fn dns_config_add_server_v6(cfg: view mut DnsConfig, addr: Ipv6Addr,
+                                port: i32) -> i32 {
+  if (*cfg).status != 0 {
+    return (*cfg).status;
+  }
+  if port < 1 || port > 65535 {
+    return ERR_INVALID;
+  }
+  if (*cfg).server_count >= DNS_MAX_SERVERS {
+    return ERR_TOO_LARGE;
+  }
+  str rec = encoding::byte_to_str(6u8);
+  rec = str_concat(rec, dns_u16_bytes(port));
+  rec = str_concat(rec, ipv6_bytes(addr));
+  (*cfg).servers = str_concat((*cfg).servers, rec);
+  (*cfg).server_count = (*cfg).server_count + 1;
+  return 0;
+}
+
+/// Append one normalized search domain, bounded by `DNS_MAX_SEARCH`.
+pub fn dns_config_add_search(cfg: view mut DnsConfig, domain: str) -> i32 {
+  if (*cfg).status != 0 {
+    return (*cfg).status;
+  }
+  DnsTextName nn = dns_normalize_name(domain, false);
+  if nn.status != 0 {
+    return nn.status;
+  }
+  if (*cfg).search_count >= DNS_MAX_SEARCH {
+    return ERR_TOO_LARGE;
+  }
+  str next = nn.name;
+  if (*cfg).search_count > 0 {
+    next = str_concat("\n", next);
+  }
+  (*cfg).search = str_concat((*cfg).search, next);
+  (*cfg).search_count = (*cfg).search_count + 1;
+  return 0;
+}
+
+/// Set per-attempt timeout (0..`TIMEOUT_MAX` ms), attempts (1..5), and ndots
+/// (0..15).
+pub fn dns_config_set_limits(cfg: view mut DnsConfig, timeout_ms: i32,
+                             attempts: i32, ndots: i32) -> i32 {
+  if (*cfg).status != 0 {
+    return (*cfg).status;
+  }
+  if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX ||
+     attempts < 1 || attempts > 5 || ndots < 0 || ndots > 15 {
+    return ERR_INVALID;
+  }
+  (*cfg).timeout_ms = timeout_ms;
+  (*cfg).attempts = attempts;
+  (*cfg).ndots = ndots;
+  return 0;
+}
+
+/// Parse a strict resolv.conf text: comments `#`/`;`, `nameserver` lines with
+/// exactly one numeric IPv4/IPv6 literal and port 53, at most one `search` or
+/// `domain` directive (<= `DNS_MAX_SEARCH` validated domains), and `options`
+/// tokens `timeout:1..30` (seconds), `attempts:1..5`, `ndots:0..15`.
+/// Unsupported directives/options or malformed values fail closed with
+/// `ERR_DNS_CONFIG`; input over `DNS_MAX_HOSTS_BYTES` fails `ERR_TOO_LARGE`.
+pub fn parse_resolv_conf(text: str) -> DnsConfig {
+  if str_len(text) > (DNS_MAX_HOSTS_BYTES as usize) {
+    return dns_config_error(ERR_TOO_LARGE);
+  }
+  DnsConfig cfg = dns_config_default();
+  usize n = str_len(text);
+  usize pos = 0usize;
+  while pos < n {
+    DnsLine ln = dns_line(text, pos, true);
+    pos = ln.next;
+    if ln.start >= ln.end {
+      continue;
+    }
+    DnsWord kw = dns_word(text, ln.start, ln.end);
+    if kw.value == "nameserver" {
+      DnsWord a = dns_word(text, kw.next, ln.end);
+      if str_len(a.value) == 0usize {
+        return dns_config_error(ERR_DNS_CONFIG);
+      }
+      DnsWord extra = dns_word(text, a.next, ln.end);
+      if str_len(extra.value) != 0usize {
+        return dns_config_error(ERR_DNS_CONFIG);
+      }
+      i32 rc = 0;
+      if text::contains(a.value, ":") {
+        Ipv6 v6 = parse_ipv6(a.value);
+        if v6.status != 0 {
+          return dns_config_error(ERR_DNS_CONFIG);
+        }
+        rc = dns_config_add_server_v6(&mut cfg, v6.addr, DNS_PORT);
+      } else {
+        Ipv4 v4 = parse_ipv4(a.value);
+        if v4.status != 0 {
+          return dns_config_error(ERR_DNS_CONFIG);
+        }
+        rc = dns_config_add_server(&mut cfg, v4.addr, DNS_PORT);
+      }
+      if rc != 0 {
+        return dns_config_error(ERR_DNS_CONFIG);
+      }
+    } else if kw.value == "search" || kw.value == "domain" {
+      if cfg.search_count != 0 {
+        return dns_config_error(ERR_DNS_CONFIG);
+      }
+      usize cur = kw.next;
+      i32 before = cfg.search_count;
+      if kw.value == "domain" {
+        DnsWord d = dns_word(text, cur, ln.end);
+        if str_len(d.value) == 0usize {
+          return dns_config_error(ERR_DNS_CONFIG);
+        }
+        DnsWord extra = dns_word(text, d.next, ln.end);
+        if str_len(extra.value) != 0usize {
+          return dns_config_error(ERR_DNS_CONFIG);
+        }
+        if dns_config_add_search(&mut cfg, d.value) != 0 {
+          return dns_config_error(ERR_DNS_CONFIG);
+        }
+      } else {
+        while cur < ln.end {
+          DnsWord d = dns_word(text, cur, ln.end);
+          if str_len(d.value) == 0usize {
+            break;
+          }
+          if dns_config_add_search(&mut cfg, d.value) != 0 {
+            return dns_config_error(ERR_DNS_CONFIG);
+          }
+          cur = d.next;
+        }
+      }
+      if cfg.search_count == before {
+        return dns_config_error(ERR_DNS_CONFIG);
+      }
+    } else if kw.value == "options" {
+      usize cur = kw.next;
+      i32 seen = 0;
+      while cur < ln.end {
+        DnsWord opt = dns_word(text, cur, ln.end);
+        if str_len(opt.value) == 0usize {
+          break;
+        }
+        cur = opt.next;
+        seen = seen + 1;
+        usize colon = text::find_byte(opt.value, 58u8);
+        usize on = str_len(opt.value);
+        if colon == 0usize || colon >= on {
+          return dns_config_error(ERR_DNS_CONFIG);
+        }
+        str key = text::slice(opt.value, 0usize, colon);
+        str val = text::slice(opt.value, colon + 1usize,
+                              on - colon - 1usize);
+        i32 iv = dns_parse_dec(val);
+        if iv < 0 {
+          return dns_config_error(ERR_DNS_CONFIG);
+        }
+        if key == "timeout" {
+          if iv < 1 || iv > 30 {
+            return dns_config_error(ERR_DNS_CONFIG);
+          }
+          cfg.timeout_ms = iv * 1000;
+        } else if key == "attempts" {
+          if iv < 1 || iv > 5 {
+            return dns_config_error(ERR_DNS_CONFIG);
+          }
+          cfg.attempts = iv;
+        } else if key == "ndots" {
+          if iv > 15 {
+            return dns_config_error(ERR_DNS_CONFIG);
+          }
+          cfg.ndots = iv;
+        } else {
+          return dns_config_error(ERR_DNS_CONFIG);
+        }
+      }
+      if seen == 0 {
+        return dns_config_error(ERR_DNS_CONFIG);
+      }
+    } else {
+      return dns_config_error(ERR_DNS_CONFIG);
+    }
+  }
+  return cfg;
+}
+
+/// Load and strictly parse `/etc/resolv.conf`. Missing/unreadable or invalid
+/// configuration yields a config status (`ERR_DNS_CONFIG`); no implicit
+/// nameserver fallback is used.
+pub fn load_resolv_conf() -> DnsConfig {
+  if !os_file_exists("/etc/resolv.conf") {
+    return dns_config_error(ERR_DNS_CONFIG);
+  }
+  return parse_resolv_conf(os_file_read("/etc/resolv.conf"));
+}
+
+/// Install and validate a hosts-file text (`address name [alias...]` lines,
+/// `#` comments, strict numeric IPv4/IPv6 addresses, validated lowercase
+/// names, <= `DNS_MAX_HOSTS_ENTRIES` aliases). Malformed input fails closed
+/// with `ERR_DNS_CONFIG` and leaves `cfg` unchanged.
+pub fn dns_config_set_hosts(cfg: view mut DnsConfig, text: str) -> i32 {
+  if (*cfg).status != 0 {
+    return (*cfg).status;
+  }
+  if str_len(text) > (DNS_MAX_HOSTS_BYTES as usize) {
+    return ERR_TOO_LARGE;
+  }
+  str records = "";
+  i32 count = 0;
+  usize n = str_len(text);
+  usize pos = 0usize;
+  while pos < n {
+    DnsLine ln = dns_line(text, pos, false);
+    pos = ln.next;
+    if ln.start >= ln.end {
+      continue;
+    }
+    DnsWord aw = dns_word(text, ln.start, ln.end);
+    i32 kind = 0;
+    u32 a4 = 0u32;
+    Ipv6Addr a6 = Ipv6Addr(0u64, 0u64);
+    if text::contains(aw.value, ":") {
+      Ipv6 v6 = parse_ipv6(aw.value);
+      if v6.status != 0 {
+        return ERR_DNS_CONFIG;
+      }
+      kind = 6;
+      a6 = v6.addr;
+    } else {
+      Ipv4 v4 = parse_ipv4(aw.value);
+      if v4.status != 0 {
+        return ERR_DNS_CONFIG;
+      }
+      kind = 4;
+      a4 = v4.addr;
+    }
+    usize cur = aw.next;
+    i32 names_on_line = 0;
+    while cur < ln.end {
+      DnsWord nm = dns_word(text, cur, ln.end);
+      if str_len(nm.value) == 0usize {
+        break;
+      }
+      cur = nm.next;
+      DnsTextName nn = dns_normalize_name(nm.value, true);
+      if nn.status != 0 {
+        return ERR_DNS_CONFIG;
+      }
+      names_on_line = names_on_line + 1;
+      count = count + 1;
+      if count > DNS_MAX_HOSTS_ENTRIES {
+        return ERR_DNS_LIMIT;
+      }
+      str rec = encoding::byte_to_str(kind as u8);
+      rec = str_concat(rec,
+                       encoding::byte_to_str(str_len(nn.name) as u8));
+      rec = str_concat(rec, nn.name);
+      if kind == 4 {
+        rec = str_concat(rec, dns_u32_bytes(a4));
+      } else {
+        rec = str_concat(rec, ipv6_bytes(a6));
+      }
+      if str_len(records) + str_len(rec) >
+         ((DNS_MAX_HOSTS_BYTES * 2) as usize) {
+        return ERR_TOO_LARGE;
+      }
+      records = str_concat(records, rec);
+    }
+    if names_on_line == 0 {
+      return ERR_DNS_CONFIG;
+    }
+  }
+  (*cfg).hosts = records;
+  (*cfg).host_count = count;
+  (*cfg).hosts_enabled = true;
+  return 0;
+}
+
+fn dns_server_at(cfg: DnsConfig, index: i32) -> DnsServer {
+  usize pos = 0usize;
+  i32 i = 0;
+  while i < index {
+    u8 k = cfg.servers[pos];
+    if k == 4u8 {
+      pos = pos + 7usize;
+    } else {
+      pos = pos + 19usize;
+    }
+    i = i + 1;
+  }
+  u8 kind = cfg.servers[pos];
+  i32 port = dns_be16(cfg.servers, pos + 1usize);
+  if kind == 4u8 {
+    u32 a = dns_be32(cfg.servers, pos + 3usize);
+    return DnsServer(4, port, a, Ipv6Addr(0u64, 0u64));
+  }
+  Ipv6Addr a6 = unpack_ipv6(cfg.servers, pos + 3usize);
+  return DnsServer(6, port, 0u32, a6);
+}
+
+fn dns_search_at(search: str, index: i32) -> str {
+  usize n = str_len(search);
+  usize pos = 0usize;
+  i32 idx = 0;
+  while pos < n {
+    usize end = pos;
+    while end < n && search[end] != 10u8 {
+      end = end + 1usize;
+    }
+    if idx == index {
+      return text::slice(search, pos, end - pos);
+    }
+    idx = idx + 1;
+    if end < n {
+      pos = end + 1usize;
+    } else {
+      pos = n;
+    }
+  }
+  return "";
+}
+
+fn dns_hosts_lookup(hosts: str, count: i32, name: str,
+                    want_v6: bool) -> DnsHostMatch {
+  usize pos = 0usize;
+  i32 i = 0;
+  while i < count {
+    if pos + 2usize > str_len(hosts) {
+      return DnsHostMatch(false, 0u32, Ipv6Addr(0u64, 0u64));
+    }
+    u8 kind = hosts[pos];
+    i32 nlen = hosts[pos + 1usize] as i32;
+    pos = pos + 2usize;
+    if pos + (nlen as usize) > str_len(hosts) {
+      return DnsHostMatch(false, 0u32, Ipv6Addr(0u64, 0u64));
+    }
+    str hname = text::slice(hosts, pos, nlen as usize);
+    pos = pos + (nlen as usize);
+    if kind == 4u8 {
+      if pos + 4usize > str_len(hosts) {
+        return DnsHostMatch(false, 0u32, Ipv6Addr(0u64, 0u64));
+      }
+      u32 a = dns_be32(hosts, pos);
+      pos = pos + 4usize;
+      if !want_v6 && hname == name {
+        return DnsHostMatch(true, a, Ipv6Addr(0u64, 0u64));
+      }
+    } else if kind == 6u8 {
+      if pos + 16usize > str_len(hosts) {
+        return DnsHostMatch(false, 0u32, Ipv6Addr(0u64, 0u64));
+      }
+      Ipv6Addr a6 = unpack_ipv6(hosts, pos);
+      pos = pos + 16usize;
+      if want_v6 && hname == name {
+        return DnsHostMatch(true, 0u32, a6);
+      }
+    } else {
+      return DnsHostMatch(false, 0u32, Ipv6Addr(0u64, 0u64));
+    }
+    i = i + 1;
+  }
+  return DnsHostMatch(false, 0u32, Ipv6Addr(0u64, 0u64));
+}
+
+fn dns_answer_error(status: i32, rcode: i32,
+                    truncated: bool) -> DnsAnswer {
+  return DnsAnswer(status, rcode, truncated, 0, false, 0u32,
+                   false, Ipv6Addr(0u64, 0u64));
+}
+
+fn dns_query_build_norm(norm: str, qtype: i32, id: i32) -> str {
+  str out = dns_u16_bytes(id);
+  out = str_concat(out, dns_u16_bytes(256));
+  out = str_concat(out, dns_u16_bytes(1));
+  out = str_concat(out, dns_u16_bytes(0));
+  out = str_concat(out, dns_u16_bytes(0));
+  out = str_concat(out, dns_u16_bytes(0));
+  usize n = str_len(norm);
+  usize start = 0usize;
+  while start < n {
+    usize end = start;
+    while end < n && norm[end] != 46u8 {
+      end = end + 1usize;
+    }
+    i32 ll = (end - start) as i32;
+    out = str_concat(out, encoding::byte_to_str(ll as u8));
+    out = str_concat(out, text::slice(norm, start, end - start));
+    start = end;
+    if start < n && norm[start] == 46u8 {
+      start = start + 1usize;
+    }
+  }
+  out = str_concat(out, encoding::byte_to_str(0u8));
+  out = str_concat(out, dns_u16_bytes(qtype));
+  return str_concat(out, dns_u16_bytes(DNS_CLASS_IN));
+}
+
+/// Build a deterministic DNS query (header RD=1, one IN question) for
+/// `name`/`QTYPE_A` or `QTYPE_AAAA` with explicit `id`. Strict validated names
+/// fail with `ERR_INVALID`/`ERR_DNS_LIMIT`; unsupported qtypes fail
+/// `ERR_INVALID`.
+pub fn dns_build_query(name: str, qtype: i32,
+                      id: i32) -> DnsPacket {
+  if qtype != DNS_QTYPE_A && qtype != DNS_QTYPE_AAAA {
+    return DnsPacket(ERR_INVALID, "");
+  }
+  if id < 0 || id > 65535 {
+    return DnsPacket(ERR_INVALID, "");
+  }
+  DnsTextName nn = dns_normalize_name(name, true);
+  if nn.status != 0 {
+    return DnsPacket(nn.status, "");
+  }
+  return DnsPacket(0, dns_query_build_norm(nn.name, qtype, id));
+}
+
+fn dns_parse_name(msg: str, start: usize) -> DnsNameParse {
+  usize n = str_len(msg);
+  if start >= n {
+    return DnsNameParse(ERR_DNS_PROTOCOL, start, "");
+  }
+  usize pos = start;
+  usize end = start;
+  i32 jumps = 0;
+  i32 used = 0;
+  i32 first = 1;
+  i32 done = 0;
+  str out = "";
+  while done == 0 {
+    if pos >= n {
+      return DnsNameParse(ERR_DNS_PROTOCOL, start, "");
+    }
+    u8 b = msg[pos];
+    if b == 0u8 {
+      if jumps == 0 {
+        end = pos + 1usize;
+      }
+      used = used + 1;
+      if used > 255 {
+        return DnsNameParse(ERR_DNS_LIMIT, start, "");
+      }
+      done = 1;
+    } else if (b & 192u8) == 192u8 {
+      if pos + 1usize >= n {
+        return DnsNameParse(ERR_DNS_PROTOCOL, start, "");
+      }
+      usize target = ((b as usize) & 63usize) * 256usize +
+                     (msg[pos + 1usize] as usize);
+      if jumps == 0 {
+        end = pos + 2usize;
+      }
+      jumps = jumps + 1;
+      if jumps > DNS_MAX_POINTER_DEPTH {
+        return DnsNameParse(ERR_DNS_LIMIT, start, "");
+      }
+      if target < 12usize || target >= n || target >= pos {
+        return DnsNameParse(ERR_DNS_PROTOCOL, start, "");
+      }
+      pos = target;
+    } else if (b & 192u8) != 0u8 {
+      return DnsNameParse(ERR_DNS_PROTOCOL, start, "");
+    } else {
+      i32 ll = b as i32;
+      if ll < 1 || ll > DNS_MAX_LABEL {
+        return DnsNameParse(ERR_DNS_PROTOCOL, start, "");
+      }
+      usize l = ll as usize;
+      if pos + 1usize + l > n {
+        return DnsNameParse(ERR_DNS_PROTOCOL, start, "");
+      }
+      used = used + 1 + ll;
+      if used > 255 {
+        return DnsNameParse(ERR_DNS_LIMIT, start, "");
+      }
+      if first == 0 {
+        out = str_concat(out, ".");
+      }
+      usize k = 0usize;
+      while k < l {
+        u8 c = msg[pos + 1usize + k];
+        if !dns_name_char(c) {
+          return DnsNameParse(ERR_DNS_PROTOCOL, start, "");
+        }
+        out = str_concat(out, encoding::byte_to_str(dns_lower(c)));
+        k = k + 1usize;
+      }
+      first = 0;
+      pos = pos + 1usize + l;
+    }
+  }
+  return DnsNameParse(0, end, out);
+}
+
+fn dns_skip_rrs(msg: str, start: usize, count: i32) -> i32 {
+  usize pos = start;
+  usize n = str_len(msg);
+  i32 i = 0;
+  while i < count {
+    DnsNameParse np = dns_parse_name(msg, pos);
+    if np.status != 0 {
+      return np.status;
+    }
+    pos = np.end;
+    if pos + 10usize > n {
+      return ERR_DNS_PROTOCOL;
+    }
+    i32 rdlen = dns_be16(msg, pos + 8usize);
+    pos = pos + 10usize;
+    if pos + (rdlen as usize) > n {
+      return ERR_DNS_PROTOCOL;
+    }
+    pos = pos + (rdlen as usize);
+    i = i + 1;
+  }
+  if pos != n {
+    return ERR_DNS_PROTOCOL;
+  }
+  return 0;
+}
+
+/// Parse and strictly validate a DNS response against explicit `id`, `name`,
+/// and `qtype`. Decodes compression pointers with backward-only targets,
+/// `DNS_MAX_POINTER_DEPTH` hops, 255-byte wire-name and message bounds,
+/// case-insensitive question matching, RR count limits, and exact end-of-
+/// message framing. Returns explicit `ERR_DNS_NXDOMAIN`, `ERR_DNS_SERVFAIL`,
+/// `ERR_DNS_TRUNCATED`, `ERR_DNS_REFUSED`, `ERR_DNS_NO_DATA`, `ERR_DNS_PROTOCOL`,
+/// or `ERR_DNS_LIMIT` statuses on failure.
+pub fn dns_parse_response(packet: str, id: i32, name: str,
+                          qtype: i32) -> DnsAnswer {
+  if qtype != DNS_QTYPE_A && qtype != DNS_QTYPE_AAAA {
+    return dns_answer_error(ERR_INVALID, 0, false);
+  }
+  if id < 0 || id > 65535 {
+    return dns_answer_error(ERR_INVALID, 0, false);
+  }
+  DnsTextName nn = dns_normalize_name(name, true);
+  if nn.status != 0 {
+    return dns_answer_error(nn.status, 0, false);
+  }
+  usize n = str_len(packet);
+  if n < 12usize {
+    return dns_answer_error(ERR_DNS_PROTOCOL, 0, false);
+  }
+  if n > (DNS_MAX_MESSAGE as usize) {
+    return dns_answer_error(ERR_DNS_LIMIT, 0, false);
+  }
+  if dns_be16(packet, 0usize) != id {
+    return dns_answer_error(ERR_DNS_PROTOCOL, 0, false);
+  }
+  i32 flags = dns_be16(packet, 2usize);
+  if (flags & 0x8000) == 0 {
+    return dns_answer_error(ERR_DNS_PROTOCOL, 0, false);
+  }
+  if ((flags >> 11) & 15) != 0 {
+    return dns_answer_error(ERR_DNS_PROTOCOL, 0, false);
+  }
+  i32 rcode = flags & 15;
+  bool truncated = (flags & 0x0200) != 0;
+  i32 qd = dns_be16(packet, 4usize);
+  i32 an = dns_be16(packet, 6usize);
+  i32 ns = dns_be16(packet, 8usize);
+  i32 ar = dns_be16(packet, 10usize);
+  if qd != 1 {
+    return dns_answer_error(ERR_DNS_PROTOCOL, rcode, truncated);
+  }
+  if an > DNS_MAX_ANSWERS || ns > DNS_MAX_RECORDS ||
+     ar > DNS_MAX_RECORDS || an + ns + ar > DNS_MAX_RECORDS {
+    return dns_answer_error(ERR_DNS_LIMIT, rcode, truncated);
+  }
+  if truncated {
+    return dns_answer_error(ERR_DNS_TRUNCATED, rcode, true);
+  }
+  DnsNameParse qn = dns_parse_name(packet, 12usize);
+  if qn.status != 0 {
+    return dns_answer_error(qn.status, rcode, false);
+  }
+  usize pos = qn.end;
+  if pos + 4usize > n {
+    return dns_answer_error(ERR_DNS_PROTOCOL, rcode, false);
+  }
+  i32 question_type = dns_be16(packet, pos);
+  i32 question_class = dns_be16(packet, pos + 2usize);
+  pos = pos + 4usize;
+  if qn.name != nn.name || question_type != qtype ||
+     question_class != DNS_CLASS_IN {
+    return dns_answer_error(ERR_DNS_PROTOCOL, rcode, false);
+  }
+  if rcode != 0 {
+    if rcode == 2 {
+      return dns_answer_error(ERR_DNS_SERVFAIL, rcode, false);
+    }
+    if rcode == 3 {
+      return dns_answer_error(ERR_DNS_NXDOMAIN, rcode, false);
+    }
+    if rcode == 5 {
+      return dns_answer_error(ERR_DNS_REFUSED, rcode, false);
+    }
+    return dns_answer_error(ERR_DNS_RCODE, rcode, false);
+  }
+  bool has_v4 = false;
+  u32 addr4 = 0u32;
+  bool has_v6 = false;
+  Ipv6Addr addr6 = Ipv6Addr(0u64, 0u64);
+  i32 i = 0;
+  while i < an {
+    DnsNameParse owner = dns_parse_name(packet, pos);
+    if owner.status != 0 {
+      return dns_answer_error(owner.status, rcode, false);
+    }
+    pos = owner.end;
+    if pos + 10usize > n {
+      return dns_answer_error(ERR_DNS_PROTOCOL, rcode, false);
+    }
+    i32 rtype = dns_be16(packet, pos);
+    i32 rclass = dns_be16(packet, pos + 2usize);
+    i32 rdlen = dns_be16(packet, pos + 8usize);
+    pos = pos + 10usize;
+    if pos + (rdlen as usize) > n {
+      return dns_answer_error(ERR_DNS_PROTOCOL, rcode, false);
+    }
+    if rclass == DNS_CLASS_IN && rtype == qtype {
+      if qtype == DNS_QTYPE_A {
+        if rdlen != 4 {
+          return dns_answer_error(ERR_DNS_PROTOCOL, rcode, false);
+        }
+        if !has_v4 {
+          addr4 = dns_be32(packet, pos);
+          has_v4 = true;
+        }
+      } else {
+        if rdlen != 16 {
+          return dns_answer_error(ERR_DNS_PROTOCOL, rcode, false);
+        }
+        if !has_v6 {
+          addr6 = unpack_ipv6(packet, pos);
+          has_v6 = true;
+        }
+      }
+    }
+    pos = pos + (rdlen as usize);
+    i = i + 1;
+  }
+  i32 rest_status = dns_skip_rrs(packet, pos, ns + ar);
+  if rest_status != 0 {
+    return dns_answer_error(rest_status, rcode, false);
+  }
+  if qtype == DNS_QTYPE_A && !has_v4 {
+    return DnsAnswer(ERR_DNS_NO_DATA, rcode, false, an, false, 0u32,
+                     false, Ipv6Addr(0u64, 0u64));
+  }
+  if qtype == DNS_QTYPE_AAAA && !has_v6 {
+    return DnsAnswer(ERR_DNS_NO_DATA, rcode, false, an, false, 0u32,
+                     false, Ipv6Addr(0u64, 0u64));
+  }
+  return DnsAnswer(0, rcode, false, an, has_v4, addr4, has_v6, addr6);
+}
+
+fn dns_txid(name: str, qtype: i32) -> i32 {
+  u64 h = 2166136261u64;
+  usize n = str_len(name);
+  usize i = 0usize;
+  while i < n {
+    h = ((h ^ (dns_lower(name[i]) as u64)) * 16777619u64) & 4294967295u64;
+    i = i + 1usize;
+  }
+  h = ((h ^ (qtype as u64)) * 16777619u64) & 4294967295u64;
+  u32 lo = (h & 4294967295u64) as u32;
+  u32 folded = (lo >> 16u32) ^ lo;
+  return (folded & 65535u32) as i32;
+}
+
+fn dns_exchange_udp(sv: DnsServer, query: str,
+                    timeout_ms: i32) -> DnsWire needs { Net } {
+  if sv.kind == 4 {
+    Socket s = socket(KIND_UDP);
+    if !is_open(s) {
+      return DnsWire(raw(s), "");
+    }
+    i64 sent = send_to(s, sv.addr4, sv.port, query, timeout_ms);
+    if sent < 0i64 {
+      close(s);
+      return DnsWire(sent as i32, "");
+    }
+    if sent != (str_len(query) as i64) {
+      close(s);
+      return DnsWire(ERR_IO, "");
+    }
+    RecvFromResult r = recv_from(s, DNS_MAX_MESSAGE, timeout_ms);
+    close(s);
+    if r.status < 0 {
+      return DnsWire(r.status, "");
+    }
+    if r.addr != sv.addr4 || r.port != sv.port {
+      return DnsWire(ERR_DNS_PROTOCOL, "");
+    }
+    return DnsWire(0, r.data);
+  }
+  Socket s6 = socket_v6(KIND_UDP);
+  if !is_open(s6) {
+    return DnsWire(raw(s6), "");
+  }
+  i64 sent6 = send_to_v6(s6, sv.addr6, sv.port, query, timeout_ms);
+  if sent6 < 0i64 {
+    close(s6);
+    return DnsWire(sent6 as i32, "");
+  }
+  if sent6 != (str_len(query) as i64) {
+    close(s6);
+    return DnsWire(ERR_IO, "");
+  }
+  RecvFrom6Result r6 = recv_from_v6(s6, DNS_MAX_MESSAGE, timeout_ms);
+  close(s6);
+  if r6.status < 0 {
+    return DnsWire(r6.status, "");
+  }
+  if r6.addr.hi != sv.addr6.hi || r6.addr.lo != sv.addr6.lo ||
+     r6.port != sv.port {
+    return DnsWire(ERR_DNS_PROTOCOL, "");
+  }
+  return DnsWire(0, r6.data);
+}
+
+fn dns_recv_exact(s: Socket, need: i32, timeout_ms: i32) -> RecvResult needs { Net } {
+  str out = "";
+  while str_len(out) < (need as usize) {
+    i32 rem = need - (str_len(out) as i32);
+    RecvResult r = recv(s, rem, timeout_ms);
+    if r.status < 0 {
+      return RecvResult(r.status, "");
+    }
+    if r.status == 0 {
+      return RecvResult(ERR_DNS_PROTOCOL, "");
+    }
+    out = str_concat(out, r.data);
+  }
+  return RecvResult(str_len(out) as i32, out);
+}
+
+fn dns_exchange_tcp(sv: DnsServer, query: str,
+                    timeout_ms: i32) -> DnsWire needs { Net } {
+  Socket s = Socket(ERR_INVALID);
+  i32 rc = 0;
+  if sv.kind == 4 {
+    s = socket(KIND_TCP);
+    if !is_open(s) {
+      return DnsWire(raw(s), "");
+    }
+    rc = connect(s, sv.addr4, sv.port, timeout_ms);
+  } else {
+    s = socket_v6(KIND_TCP);
+    if !is_open(s) {
+      return DnsWire(raw(s), "");
+    }
+    rc = connect_v6(s, sv.addr6, sv.port, timeout_ms);
+  }
+  if rc != 0 {
+    close(s);
+    return DnsWire(rc, "");
+  }
+  i32 qlen = str_len(query) as i32;
+  str framed = str_concat(dns_u16_bytes(qlen), query);
+  i64 sent = send_all(s, framed, timeout_ms);
+  if sent < 0i64 {
+    close(s);
+    return DnsWire(sent as i32, "");
+  }
+  if sent != (str_len(framed) as i64) {
+    close(s);
+    return DnsWire(ERR_IO, "");
+  }
+  RecvResult lr = dns_recv_exact(s, 2, timeout_ms);
+  if lr.status < 0 {
+    close(s);
+    return DnsWire(lr.status, "");
+  }
+  i32 mlen = ((lr.data[0] as i32) << 8) | (lr.data[1] as i32);
+  if mlen < 12 {
+    close(s);
+    return DnsWire(ERR_DNS_PROTOCOL, "");
+  }
+  if mlen > DNS_MAX_MESSAGE {
+    close(s);
+    return DnsWire(ERR_DNS_LIMIT, "");
+  }
+  RecvResult br = dns_recv_exact(s, mlen, timeout_ms);
+  close(s);
+  if br.status < 0 {
+    return DnsWire(br.status, "");
+  }
+  return DnsWire(0, br.data);
+}
+
+fn dns_parse_with_wire(w: DnsWire, id: i32, name: str,
+                       qtype: i32) -> DnsAnswer {
+  if w.status != 0 {
+    return dns_answer_error(w.status, 0, false);
+  }
+  return dns_parse_response(w.bytes, id, name, qtype);
+}
+
+fn dns_query_all(cfg: DnsConfig, candidate: str,
+                 qtype: i32) -> DnsAnswer needs { Net } {
+  i32 id = dns_txid(candidate, qtype);
+  DnsPacket pk = dns_build_query(candidate, qtype, id);
+  if pk.status != 0 {
+    return dns_answer_error(pk.status, 0, false);
+  }
+  i32 last = ERR_DNS_CONFIG;
+  i32 si = 0;
+  while si < cfg.server_count {
+    DnsServer sv = dns_server_at(cfg, si);
+    i32 att = 0;
+    while att < cfg.attempts {
+      DnsWire uw = dns_exchange_udp(sv, pk.bytes, cfg.timeout_ms);
+      DnsAnswer ans = dns_parse_with_wire(uw, id, candidate, qtype);
+      if ans.status == ERR_DNS_TRUNCATED {
+        DnsWire tw = dns_exchange_tcp(sv, pk.bytes, cfg.timeout_ms);
+        ans = dns_parse_with_wire(tw, id, candidate, qtype);
+      }
+      if ans.status == 0 || ans.status == ERR_DNS_NXDOMAIN ||
+         ans.status == ERR_DNS_NO_DATA {
+        return ans;
+      }
+      last = ans.status;
+      att = att + 1;
+    }
+    si = si + 1;
+  }
+  return dns_answer_error(last, 0, false);
+}
+
+fn dns_resolve_query(cfg: DnsConfig, host: str,
+                     qtype: i32) -> DnsAnswer needs { Net } {
+  if cfg.status != 0 {
+    return dns_answer_error(cfg.status, 0, false);
+  }
+  if str_len(host) == 0usize {
+    return dns_answer_error(ERR_INVALID, 0, false);
+  }
+  if text::contains(host, ":") {
+    return dns_answer_error(ERR_UNSUPPORTED, 0, false);
+  }
+  DnsTextName nn = dns_normalize_name(host, true);
+  if nn.status != 0 {
+    return dns_answer_error(nn.status, 0, false);
+  }
+  if cfg.hosts_enabled {
+    DnsHostMatch hm = dns_hosts_lookup(cfg.hosts, cfg.host_count,
+                                       nn.name, qtype == DNS_QTYPE_AAAA);
+    if hm.found {
+      if qtype == DNS_QTYPE_A {
+        return DnsAnswer(0, 0, false, 1, true, hm.addr4, false,
+                         Ipv6Addr(0u64, 0u64));
+      }
+      return DnsAnswer(0, 0, false, 1, false, 0u32, true, hm.addr6);
+    }
+  }
+  if cfg.server_count <= 0 {
+    return dns_answer_error(ERR_DNS_CONFIG, 0, false);
+  }
+  i32 dots = 0;
+  usize hi = 0usize;
+  while hi < str_len(nn.name) {
+    if nn.name[hi] == 46u8 {
+      dots = dots + 1;
+    }
+    hi = hi + 1usize;
+  }
+  bool search_first = !nn.absolute && cfg.search_count > 0 &&
+                      dots < cfg.ndots;
+  i32 last = ERR_DNS_CONFIG;
+  if (!nn.absolute) && search_first {
+    i32 di = 0;
+    while di < cfg.search_count {
+      str dom = dns_search_at(cfg.search, di);
+      str cand = str_concat(nn.name, ".");
+      cand = str_concat(cand, dom);
+      DnsAnswer ans = dns_query_all(cfg, cand, qtype);
+      if ans.status == 0 {
+        return ans;
+      }
+      last = ans.status;
+      di = di + 1;
+    }
+  }
+  DnsAnswer bare = dns_query_all(cfg, nn.name, qtype);
+  if bare.status == 0 {
+    return bare;
+  }
+  last = bare.status;
+  if (!nn.absolute) && !search_first {
+    i32 di = 0;
+    while di < cfg.search_count {
+      str dom = dns_search_at(cfg.search, di);
+      str cand = str_concat(nn.name, ".");
+      cand = str_concat(cand, dom);
+      DnsAnswer ans = dns_query_all(cfg, cand, qtype);
+      if ans.status == 0 {
+        return ans;
+      }
+      last = ans.status;
+      di = di + 1;
+    }
+  }
+  return dns_answer_error(last, 0, false);
+}
+
+/// Resolve `host` to an IPv4 address using `cfg`. Strict numeric IPv4
+/// literals are returned directly; colon-containing literals fail
+/// `ERR_UNSUPPORTED`. Optional hosts mode is consulted first for the A
+/// family, then configured nameservers/search domains with UDP->TCP fallback
+/// on truncation and bounded per-attempt timeouts. Deterministic search
+/// ordering follows `ndots` (search domains first when dots < ndots, then
+/// bare name; otherwise bare then search domains). Only trailing-dot names are
+/// treated as absolute.
+pub fn resolve_ipv4(cfg: DnsConfig, host: str) -> Ipv4 needs { Net } {
+  Ipv4 literal = parse_ipv4(host);
+  if literal.status == 0 {
+    return literal;
+  }
+  if str_len(host) > 0usize && text::contains(host, ":") {
+    return Ipv4(ERR_UNSUPPORTED, 0u32);
+  }
+  DnsAnswer ans = dns_resolve_query(cfg, host, DNS_QTYPE_A);
+  if ans.status != 0 {
+    return Ipv4(ans.status, 0u32);
+  }
+  return Ipv4(0, ans.addr4);
+}
+
+/// Resolve `host` to an IPv6 address using `cfg`. Strict numeric IPv6
+/// literals are returned directly; numeric IPv4 literals fail
+/// `ERR_UNSUPPORTED` (use `ipv4_to_ipv6_mapped` explicitly). Optional hosts
+/// mode is consulted first for AAAA, then configured nameservers/search
+/// domains with UDP->TCP truncation fallback.
+pub fn resolve_ipv6(cfg: DnsConfig, host: str) -> Ipv6 needs { Net } {
+  if str_len(host) > 0usize && text::contains(host, ":") {
+    return parse_ipv6(host);
+  }
+  if parse_ipv4(host).status == 0 {
+    return Ipv6(ERR_UNSUPPORTED, Ipv6Addr(0u64, 0u64));
+  }
+  DnsAnswer ans = dns_resolve_query(cfg, host, DNS_QTYPE_AAAA);
+  if ans.status != 0 {
+    return Ipv6(ans.status, Ipv6Addr(0u64, 0u64));
+  }
+  return Ipv6(0, ans.addr6);
 }

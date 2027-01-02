@@ -3,7 +3,7 @@
 
 Assembles src/runtime/librt_arm64.S and tests/runtime/selftest_arm64.S with
 aarch64-linux-gnu-as or clang (AArch64 target), verifies the ABI v6 header /
-assembly constants, checks that the runtime exports exactly the 220-symbol
+assembly constants, checks that the runtime exports exactly the 223-symbol
 librt ABI surface with no undefined symbols, links a freestanding static
 AArch64 executable, and runs the assembly selftest under qemu-aarch64-static
 (or qemu-aarch64) when available.  If no AArch64 assembler or linker is
@@ -169,6 +169,9 @@ EXPECTED_EXPORTS = {
     "lang_rt_os_net_sendto6",
     "lang_rt_os_net_socket",
     "lang_rt_os_net_socket6",
+    "lang_rt_os_net_unix_bind",
+    "lang_rt_os_net_unix_connect",
+    "lang_rt_os_net_unix_socket",
     "lang_rt_os_pipe",
     "lang_rt_os_readlink",
     "lang_rt_os_rename",
@@ -468,7 +471,7 @@ def main():
                 not re.search(r"Type:\s+REL", re_head):
             fail("readelf -h on runtime object did not report AArch64 REL")
 
-        # Exported symbol parity: exactly the 220-symbol ABI v6 surface.
+        # Exported symbol parity: exactly the 223-symbol ABI v6 surface.
         nm_out = require([nm_bin, "-g", "--defined-only", str(rt_obj)]).stdout
         exported = set()
         for line in nm_out.splitlines():

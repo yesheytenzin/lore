@@ -6,7 +6,8 @@
  *      -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wformat=2 \
  *      -fno-common -Werror=implicit-function-declaration -Werror \
  *      tests/unit/test_tools.c src/tools/fmt.c src/tools/lint.c \
- *      src/tools/fix.c src/frontend/all.c -o /tmp/tools_test
+ *      src/tools/fix.c src/frontend sources src/query sources src/store sources \
+ *      -o /tmp/tools_test
  *   /tmp/tools_test [fixture_dir]
  *
  * Default fixture_dir is "tests/tools". */
@@ -14,6 +15,7 @@
 #include "tools/fmt.h"
 #include "tools/lint.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1520,6 +1522,81 @@ static void test_lint_semantic_overlays(void) {
   free(dir);
 }
 
+static int tools_lint_cancel_now(void *ud) {
+  int *calls = (int *)ud;
+  (*calls)++;
+  return 1;
+}
+
+static void test_self_assignment_and_cancellable_lint(void) {
+  const char *src =
+      "fn main() -> i32 {\n"
+      "    i32 x = 3;\n"
+      "    x = x;\n"
+      "    return x;\n"
+      "}\n";
+  LangLintFinding *findings = NULL;
+  size_t nfind = 0;
+  LangDiag diag;
+  lang_diag_init(&diag);
+  CHECK(lang_lint_findings(src, strlen(src), "self.lore", &findings, &nfind,
+                           &diag) == 0);
+  CHECK(nfind == 1 && findings != NULL);
+  if (nfind == 1) {
+    CHECK(strcmp(findings[0].code, "W0107") == 0);
+    CHECK(findings[0].has_fix != 0);
+    CHECK(findings[0].fix_start < findings[0].fix_end);
+  }
+  lang_lint_findings_free(findings, nfind);
+
+  findings = NULL;
+  nfind = 0;
+  int calls = 0;
+  CHECK(lang_lint_findings_overlay_cancellable(
+            src, strlen(src), "self.lore", NULL, 0, &findings, &nfind, &diag,
+            tools_lint_cancel_now, &calls) == 2);
+  CHECK(calls > 0);
+  CHECK(findings == NULL && nfind == 0);
+
+  /* lint/fix activate the persistent source query graph: with LANG_STORE set,
+   * running lint creates the store/query graph as a side effect of reading
+   * the source through the cache. */
+  char dir[] = "/tmp/opencode/lang_tools_graph_XXXXXX";
+  char *tmp = mkdtemp(dir);
+  CHECK(tmp != NULL);
+  if (tmp != NULL) {
+    char file[1024];
+    (void)snprintf(file, sizeof(file), "%s/self.lore", tmp);
+    CHECK(write_text_file(file, src) == 1);
+    CHECK(setenv("LANG_STORE", tmp, 1) == 0);
+    int lrc = lang_lint_file(file, 0);
+    CHECK(lrc == 1);
+    char store_log[1024];
+    (void)snprintf(store_log, sizeof(store_log), "%s/store.log", tmp);
+    FILE *sf = fopen(store_log, "rb");
+    CHECK(sf != NULL);
+    if (sf != NULL) {
+      fclose(sf);
+    }
+    CHECK(unsetenv("LANG_STORE") == 0);
+    DIR *d = opendir(tmp);
+    CHECK(d != NULL);
+    if (d != NULL) {
+      struct dirent *ent;
+      while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+          continue;
+        }
+        char path[1200];
+        (void)snprintf(path, sizeof(path), "%s/%s", tmp, ent->d_name);
+        CHECK(unlink(path) == 0);
+      }
+      closedir(d);
+    }
+    CHECK(rmdir(tmp) == 0);
+  }
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     g_fixture_dir = argv[1];
@@ -1531,6 +1608,7 @@ int main(int argc, char **argv) {
   test_fix();
   test_lint_cross_module();
   test_lint_semantic_overlays();
+  test_self_assignment_and_cancellable_lint();
   printf("tools tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

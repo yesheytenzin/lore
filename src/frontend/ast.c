@@ -319,6 +319,9 @@ static const LangBuiltinFnSig k_builtin_fns[] = {
     {"os_net_connect6", 2, LANG_TYPE_I32, LANG_TYPE_STR, LANG_TYPE_I32},
     {"os_net_sendto6", 2, LANG_TYPE_I32, LANG_TYPE_STR, LANG_TYPE_I64},
     {"os_net_recvfrom6", 2, LANG_TYPE_I32, LANG_TYPE_STR, LANG_TYPE_STR},
+    {"os_net_unix_socket", 1, LANG_TYPE_I32, LANG_TYPE_VOID, LANG_TYPE_I32},
+    {"os_net_unix_bind", 2, LANG_TYPE_I32, LANG_TYPE_STR, LANG_TYPE_I32},
+    {"os_net_unix_connect", 2, LANG_TYPE_I32, LANG_TYPE_STR, LANG_TYPE_I32},
 };
 
 int lang_builtin_fn_count(void) {

@@ -1,0 +1,227 @@
+import std::csv;
+import std::text;
+
+fn show(r: csv::CsvFeedRead) {
+  print_str(r.header);
+  print_str("|");
+  print_str(r.record);
+  print_nl();
+}
+
+fn drain(f: view mut csv::CsvFeedReader) -> i32 {
+  i32 n = 0;
+  while true {
+    csv::CsvFeedRead r = csv::csv_feed_next(f);
+    assert(r.ok);
+    if r.available {
+      show(r);
+      n = n + 1;
+    } else {
+      assert(!r.done);
+      return n;
+    }
+  }
+  return n;
+}
+
+fn drain_done(f: view mut csv::CsvFeedReader) -> i32 {
+  i32 n = 0;
+  while true {
+    csv::CsvFeedRead r = csv::csv_feed_next(f);
+    assert(r.ok);
+    if r.done { return n; }
+    assert(r.available);
+    show(r);
+    n = n + 1;
+  }
+  return n;
+}
+
+fn main() -> i32 {
+  // Chunked incremental parse with quoted delimiters, doubled quotes,
+  // embedded newlines, CRLF, and a final record without newline.
+  csv::CsvFeedInit init = csv::csv_feed_new(csv::csv_config_new());
+  assert(init.ok);
+  csv::CsvFeedReader f = init.reader;
+  str c1 = "a,b\r\n\"c,d\",\"e";
+  str c2 = "\"\"f\ng\nh\",i\nlast";
+  print_bool(csv::csv_feed_update(&mut f, c1).ok);
+  print_nl();
+  print_i32(drain(&mut f)); print_nl();
+  print_bool(csv::csv_feed_update(&mut f, c2).ok);
+  print_nl();
+  print_i32(drain(&mut f)); print_nl();
+  csv::CsvFeedStatus st = csv::csv_feed_finish(&mut f);
+  print_bool(st.ok); print_nl();
+  print_i32(drain_done(&mut f)); print_nl();
+  print_bool(csv::csv_feed_eof(&f) &&
+             csv::csv_feed_pos(&f) == str_len(str_concat(c1, c2)) &&
+             csv::csv_feed_error(&f) == csv::CSV_OK);
+  print_nl();
+  // Header consumption and byte-by-byte feeding with state retained.
+  csv::CsvConfig cfg = csv::csv_config_new();
+  cfg.header = true;
+  init = csv::csv_feed_new(cfg);
+  f = init.reader;
+  str doc = "id,name\n1,Ada\n2,\"Bob\nJr\"\n3,Linus";
+  i32 i = 0;
+  while (i as usize) < str_len(doc) {
+    assert(csv::csv_feed_update(&mut f,
+             text::slice(doc, i as usize, 1usize)).ok);
+    drain(&mut f);
+    i = i + 1;
+  }
+  print_str(csv::csv_feed_header(&f)); print_nl();
+  st = csv::csv_feed_finish(&mut f);
+  assert(st.ok);
+  print_i32(drain_done(&mut f)); print_nl();
+  print_bool(csv::csv_feed_eof(&f)); print_nl();
+  // Custom delimiter, quote, escape, no doubling and CRLF boundaries.
+  cfg = csv::csv_config_new();
+  cfg.delimiter = 59u8;
+  cfg.quote = 39u8;
+  cfg.escape = 92u8;
+  cfg.double_quote = false;
+  cfg.newline = csv::CSV_EOL_CRLF;
+  init = csv::csv_feed_new(cfg);
+  assert(init.ok);
+  f = init.reader;
+  str custom = "x;'it\\'s';'a\\nb'\r\ny;'z\\'q';\r\n";
+  print_bool(csv::csv_feed_update(&mut f, text::slice(custom, 0usize, 7usize)).ok);
+  print_nl();
+  print_i32(drain(&mut f)); print_nl();
+  print_bool(csv::csv_feed_update(&mut f, text::slice(custom, 7usize, str_len(custom) - 7usize)).ok);
+  print_nl();
+  print_i32(drain(&mut f)); print_nl();
+  st = csv::csv_feed_finish(&mut f);
+  print_bool(st.ok); print_nl();
+  print_i32(drain_done(&mut f)); print_nl();
+  // Empty lines produce empty records; empty input produces none.
+  init = csv::csv_feed_new(csv::csv_config_new());
+  f = init.reader;
+  assert(csv::csv_feed_update(&mut f, "\n\n").ok);
+  print_i32(drain(&mut f)); print_nl();
+  assert(csv::csv_feed_finish(&mut f).ok);
+  print_i32(drain_done(&mut f)); print_nl();
+  // Strict error paths with chunk splits.
+  csv::CsvConfig strict = csv::csv_config_new();
+  init = csv::csv_feed_new(strict);
+  f = init.reader;
+  assert(csv::csv_feed_update(&mut f, "\"abc").ok);
+  st = csv::csv_feed_finish(&mut f);
+  print_bool(!st.ok); print_str(" "); print_i32(st.code); print_str(" ");
+  print_i32(st.line); print_str(":"); print_i32(st.column); print_nl();
+  init = csv::csv_feed_new(strict);
+  f = init.reader;
+  st = csv::csv_feed_update(&mut f, "ab\"c\n");
+  print_bool(!st.ok && st.code == csv::CSV_ERR_UNQUOTED_QUOTE);
+  print_nl();
+  init = csv::csv_feed_new(strict);
+  f = init.reader;
+  st = csv::csv_feed_update(&mut f, "\"a\"x\n");
+  print_bool(!st.ok && st.code == csv::CSV_ERR_CHAR_AFTER_QUOTE);
+  print_nl();
+  strict.escape = 92u8;
+  init = csv::csv_feed_new(strict);
+  f = init.reader;
+  assert(csv::csv_feed_update(&mut f, "\"a\\").ok);
+  st = csv::csv_feed_finish(&mut f);
+  print_bool(!st.ok && st.code == csv::CSV_ERR_DANGLING_ESCAPE);
+  print_nl();
+  strict.escape = 0u8;
+  init = csv::csv_feed_new(strict);
+  f = init.reader;
+  st = csv::csv_feed_update(&mut f, "a\rb\n");
+  print_bool(!st.ok && st.code == csv::CSV_ERR_BARE_CR);
+  print_nl();
+  strict.newline = csv::CSV_EOL_CRLF;
+  init = csv::csv_feed_new(strict);
+  f = init.reader;
+  st = csv::csv_feed_update(&mut f, "a\nb");
+  print_bool(!st.ok && st.code == csv::CSV_ERR_BARE_LF);
+  print_nl();
+  strict.newline = csv::CSV_EOL_LF;
+  init = csv::csv_feed_new(strict);
+  f = init.reader;
+  st = csv::csv_feed_update(&mut f, "a\r\n");
+  print_bool(!st.ok && st.code == csv::CSV_ERR_BARE_CR);
+  print_nl();
+  // Invalid config and updates after finish fail closed.
+  csv::CsvConfig badcfg = csv::csv_config_new();
+  badcfg.delimiter = 10u8;
+  init = csv::csv_feed_new(badcfg);
+  print_bool(!init.ok && init.code == csv::CSV_ERR_CONFIG);
+  print_nl();
+  init = csv::csv_feed_new(csv::csv_config_new());
+  f = init.reader;
+  assert(csv::csv_feed_finish(&mut f).ok);
+  st = csv::csv_feed_update(&mut f, "x");
+  print_bool(!st.ok && st.code == csv::CSV_ERR_STATE);
+  print_nl();
+  print_bool(csv::csv_feed_update(&mut f, "").ok == false);
+  print_nl();
+
+  // Writer escape policy: defaults, quote_all, escape/no doubling.
+  csv::CsvWriter w = csv::csv_writer_new();
+  print_bool(csv::csv_writer_escape(w) == 0u8 &&
+             csv::csv_writer_double_quote(w) &&
+             !csv::csv_writer_quotes_all(w));
+  print_nl();
+  csv::CsvWriteInit wi = csv::csv_writer_configured_policy(
+    44u8, 34u8, 92u8, false, true, true);
+  assert(wi.ok);
+  w = wi.writer;
+  str out = "";
+  out = str_concat(out, csv::csv_writer_field(&mut w, "a\"b\\c").chunk);
+  out = str_concat(out, csv::csv_writer_field(&mut w, "x").chunk);
+  out = str_concat(out, csv::csv_writer_end_row(&mut w).chunk);
+  out = str_concat(out, csv::csv_writer_field(&mut w, "line\nbreak").chunk);
+  out = str_concat(out, csv::csv_writer_end_row(&mut w).chunk);
+  print_str(out);
+  csv::CsvConfig rc = csv::csv_config_new();
+  rc.escape = 92u8;
+  rc.double_quote = false;
+  rc.newline = csv::CSV_EOL_CRLF;
+  csv::CsvReaderInit ri = csv::csv_reader_configured(out, rc);
+  assert(ri.ok);
+  csv::CsvRead rr = csv::csv_reader_next(ri.reader);
+  print_bool(rr.ok);
+  print_str(rr.record);
+  print_str("|");
+  print_str(csv::field_at_with(rr.record, 0, rc));
+  print_str("|");
+  print_str(csv::field_at_with(rr.record, 1, rc));
+  print_nl();
+  rr = csv::csv_reader_next(rr.next);
+  print_bool(rr.ok && csv::field_at_with(rr.record, 0, rc) == "line\nbreak" &&
+             csv::field_at_with(rr.record, 1, rc) == "");
+  print_nl();
+  wi = csv::csv_writer_configured_policy(44u8, 34u8, 92u8, true, false, false);
+  assert(wi.ok);
+  w = wi.writer;
+  str out2 = "";
+  out2 = str_concat(out2, csv::csv_writer_field(&mut w, "q\"e\\s\\").chunk);
+  out2 = str_concat(out2, csv::csv_writer_end_row(&mut w).chunk);
+  print_str(out2);
+  csv::CsvConfig rc2 = csv::csv_config_new();
+  rc2.escape = 92u8;
+  rc2.double_quote = true;
+  ri = csv::csv_reader_configured(out2, rc2);
+  rr = csv::csv_reader_next(ri.reader);
+  print_bool(rr.ok && csv::field_at_with(rr.record, 0, rc2) == "q\"e\\s\\");
+  print_nl();
+  wi = csv::csv_writer_configured_policy(44u8, 34u8, 0u8, false, false, false);
+  print_bool(!wi.ok && wi.code == csv::CSV_ERR_CONFIG);
+  print_nl();
+  wi = csv::csv_writer_configured_policy(44u8, 34u8, 34u8, false, false, false);
+  print_bool(!wi.ok && wi.code == csv::CSV_ERR_CONFIG);
+  print_nl();
+  wi = csv::csv_writer_configured_policy(44u8, 34u8, 0u8, true, false, false);
+  assert(wi.ok);
+  w = wi.writer;
+  print_bool(csv::csv_writer_escape(w) == 0u8 &&
+             csv::csv_writer_double_quote(w) &&
+             !csv::csv_writer_quotes_all(w));
+  print_nl();
+  return 0;
+}

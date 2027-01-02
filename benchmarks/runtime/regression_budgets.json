@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "kind": "pinned-host-regression-budgets",
+  "claim_status": "not-claimed",
+  "qualified_host": {
+    "min_logical_cpus": 8,
+    "min_memory_gib": 8.0,
+    "require_host_fingerprint": true
+  },
+  "thresholds": {
+    "max_wall_median_ratio": 1.15,
+    "max_wall_p95_ratio": 1.35,
+    "max_cpu_median_ratio": 1.20,
+    "max_rss_median_ratio": 1.10,
+    "max_variance_ratio": 2.5,
+    "max_alloc_bytes_ratio": 1.0
+  }
+}

@@ -1983,8 +1983,38 @@ static void audit_discover_apis(const char *src, size_t len,
       continue;
     }
     size_t b = i + 2u;
-    while (b < n_tokens && tokens[b].kind != LANG_TOK_LBRACE &&
-           tokens[b].kind != LANG_TOK_SEMI && tokens[b].kind != LANG_TOK_EOF) {
+    while (b < n_tokens) {
+      if (tokens[b].kind == LANG_TOK_LBRACE ||
+          tokens[b].kind == LANG_TOK_SEMI ||
+          tokens[b].kind == LANG_TOK_EOF) {
+        break;
+      }
+      /* Contextual `needs { ... }` / `provide { ... }` clauses precede the
+       * body brace; skip the clause block instead of mistaking it for the
+       * function body. */
+      if ((audit_tok_ident_eq(src, len, &tokens[b], "needs") ||
+           audit_tok_ident_eq(src, len, &tokens[b], "provide")) &&
+          b + 1u < n_tokens &&
+          tokens[b + 1u].kind == LANG_TOK_LBRACE) {
+        size_t nb = b + 1u;
+        unsigned d = 0u;
+        for (; nb < n_tokens; nb++) {
+          if (tokens[nb].kind == LANG_TOK_LBRACE) {
+            d++;
+          } else if (tokens[nb].kind == LANG_TOK_RBRACE) {
+            if (d > 0u) {
+              d--;
+            }
+            if (d == 0u) {
+              break;
+            }
+          } else if (tokens[nb].kind == LANG_TOK_EOF) {
+            break;
+          }
+        }
+        b = nb + 1u;
+        continue;
+      }
       b++;
     }
     if (b >= n_tokens || tokens[b].kind != LANG_TOK_LBRACE) {

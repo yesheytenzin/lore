@@ -8,7 +8,8 @@
     "global name: Type = expr;",
     "fn name(params) -> Type { ... }",
     "move parameter modifier on fn params (move name: Type)",
-    "zero or more contextual function contract clauses: requires expr / ensures expr after the return type, before the body"
+    "zero or more contextual function contract clauses: requires expr / ensures expr after the return type, before the body",
+    "optional pub visibility modifier on accepted top-level items (ignored in single-file subset semantics)"
   ],
   "statements": [
     "var declaration Type name = expr;",
@@ -31,11 +32,11 @@
     "parentheses",
     "line comments and nested block comments (stripped from canon output)",
     "array literals [e1, e2, ...]",
-    "unary ! and -",
+    "unary ! - and ~",
     "move local (explicit ownership transfer of a local binding)",
     "borrow &local / &mut local (view declaration initializers only)",
     "deref *view (read and assignment target)",
-    "binary || && == != < <= > >= + - * / %",
+    "binary || && == != < <= > >= + - * / % << >> & ^ |",
     "calls (including builtin assert(cond))",
     "member access",
     "index",
@@ -95,7 +96,8 @@
     "defer blocks are type-checked in declaration context, may be straight-line var/assign/expr statements only (control flow and nested defer are E0200), run LIFO on scope fallthrough, return, break and continue, and are lowered to the bootstrap IR at exit sites; errdefer is rejected E0200",
     "function requires/ensures clauses are bound as contextual words after the return type; each clause must be a pure bool expression over non-move parameters, globals, and (in non-void ensures only) result; calls, move, borrow, deref, body locals, move parameters and invariant/decreases fail E0200/E0100 with exact spans; multiple clauses are conjunctive",
     "assert(cond) is a one-argument bool builtin returning void; call arity/type errors use E0201/E0200",
-    "requires checks lower at function entry, ensures checks lower on every return path after defer cleanup with result preserved in a hidden $result local for non-void returns, and assert lowers at the call site; all use IR op contract_check with kind requires/ensures/assert, function and clause index, and a false condition traps R0004 in the documented IR interpreter semantics"
+    "requires checks lower at function entry, ensures checks lower on every return path after defer cleanup with result preserved in a hidden $result local for non-void returns, and assert lowers at the call site; all use IR op contract_check with kind requires/ensures/assert, function and clause index, and a false condition traps R0004 in the documented IR interpreter semantics",
+    "bitwise/shift operators require matching integer operand types and lower to bootstrap IR shl/shr/bitand/bitxor/bitor/bitnot with 64-bit two's-complement semantics"
   ],
   "modes": [
     "ast (canonical span-free AST JSON; fn includes contracts array)",
@@ -198,33 +200,34 @@
       "unknown builtin names in call_builtin (e.g. os_spawn)"
     ],
     "limits": {
-      "functions": 16,
-      "globals": 16,
-      "instructions": 1024,
-      "string_pool": 512,
-      "string_literals": 64,
-      "rodata_blobs": 8,
-      "fixups": 2048,
-      "labels_per_function": 128,
-      "structs": 16,
-      "fields_per_struct": 16,
-      "fields_total": 128,
-      "slots_per_function": 256,
-      "array_elements_per_dimension": 1024,
-      "heap_bytes": 1048576
+      "functions": 256,
+      "globals": 192,
+      "instructions": 131072,
+      "string_pool": 2048,
+      "string_literals": 1024,
+      "rodata_blobs": 32,
+      "fixups": 262144,
+      "labels_per_function": 256,
+      "structs": 32,
+      "fields_per_struct": 32,
+      "fields_total": 256,
+      "slots_per_function": 128,
+      "array_elements_per_dimension": 16384,
+      "heap_formula": "1048576 + instructions * 65536 bytes (64 KiB per IR instruction; bounded by signed 32-bit ELF memsz)"
     },
     "semantics": [
       "all scalar values occupy 64-bit slots; integer arithmetic uses two's-complement 64-bit machine ops with signed/unsigned division/comparison selected by IR operand_type; no width truncation is applied beyond the emitted 64-bit representation",
       "struct and fixed-array values are single 64-bit handles to heap objects of contiguous 8-byte slots; struct fields use declared field order at offsets field_index*8; fixed arrays index at offset index*8; nested aggregates store nested handles in their 8-byte slot",
-      "struct_new/array_new allocate in execution order from the monotonic 1 MiB RW bss heap initialized by _start; allocation beyond the heap end traps R0001; there is no reclamation/drop in this backend subset",
-      "string values point to an 8-byte little-endian length followed by raw bytes; literals live in aligned rodata; str_get detects index >= length and traps R0001; str_concat allocates monotonically from the same 1 MiB heap",
+      "struct_new/array_new allocate in execution order from the deterministic RW bss heap initialized by _start; the heap size is 1048576 + 65536 * IR instruction count bytes; allocation beyond the heap end traps R0001; there is no reclamation/drop in this backend subset",
+      "string values point to an 8-byte little-endian length followed by raw bytes; literals live in aligned rodata; str_get detects index >= length and traps R0001; str_concat allocates monotonically from the same deterministic RW bss heap",
       "array_get, addr_index and str_get bounds-check the unsigned index against the declared array dimension or runtime string length and trap R0001 on out-of-range access",
       "borrow pushes the address of the origin local slot, tagging read-only shared views in bit 0; view_get clears the tag and loads the origin 8-byte slot; view_set rejects tagged read-only views with R0008 before storing; lexical loan validity comes from the stage0 checker (no runtime R0007 descriptor in this subset)",
       "globals are initialized in declaration order by _start before main; main return value becomes exit_group status",
       "contract_check false condition writes 'lang: runtime error [R0004]: contract violation\\n' to stderr and exits 101; bounds/read-only-view traps write registered R0001/R0008 messages; divide-by-zero/INT64_MIN/-1 overflow write registered R0003/R0002 messages and exit 101",
       "deterministic bytes: fixed layout/order, no timestamps, build ids, paths, randomness, sections, dynamic linking, or external tools",
       "os_args_count/os_arg read the original argv vector captured by _start; os_file_exists/os_file_size/os_file_read open paths via open/access/lseek/read/close syscalls and allocate NUL-terminated path buffers and NUL-safe result descriptors from the same monotonic heap; the independent emulator services these only against its offline virtual file table and returns false/-1/empty on failure",
-      "encoding::byte_to_str returns a one-byte string descriptor allocated from the monotonic heap"
+      "encoding::byte_to_str returns a one-byte string descriptor allocated from the monotonic heap",
+      "binary shl/shr/bitand/bitor/bitxor and unary bitnot use 64-bit x86-64 instructions selected by IR operator/operand_type; shifts mask the count to 63 (64-bit) and signed right shift is arithmetic"
     ]
   },
   "stage1_drivers": {
@@ -247,7 +250,28 @@
     ],
     "limits": [
       "stage1 driver reads artifacts up to 262144 bytes from the offline virtual file table",
-      "full stage0/backend_x64 self-source artifacts remain checked by the host-built stage0/backend_x64 in Python, not yet by the emulated stage1 driver"
+      "full stage0/backend_x64 self-source artifacts are covered by the compiled stage1 compiler checks (host stage0 artifact fixpoint plus native stage1/stage2 ELF fixpoint), while the emulated drivers cover corpus and driver self-source"
     ]
+  },
+  "stdlib": {
+    "bootstrap_visible": [
+      "bootstrap/stdlib/encoding.lore",
+      "bootstrap/probe/stdlib_encoding_main.lore"
+    ],
+    "bundle": "stage0_extra/stdlib_encoding_bundle.lore",
+    "host_compiler_check": true,
+    "stage0_and_stage1_compile": true,
+    "full_stdlib_policy": "fail-closed registered diagnostics (E0001/E0002/E0100/E0200/E0201/E0301-E0305); deterministic first diagnostic per stdlib/*.lore with stage1 parity",
+    "scope": "bootstrap-visible subset covers hex/base64/url encoding with explicit literal widths and no host-module resolution; full stdlib files with generics, traits, for/match, implicit literal typing, attributes, or module imports beyond ignored path declarations fail closed"
+  },
+  "stage1_compiler": {
+    "sources": [
+      "bootstrap/src/stage0.lore",
+      "bootstrap/src/backend_x64.lore"
+    ],
+    "target": "static Linux x86_64 ELF64 executable",
+    "pipeline": "stage0 ir -> backend_x64 ELF -> native execution and independent Python parse_elf/emulator checks",
+    "self_host": "stage1_stage0 compiles full self-sources/corpus/stdlib to artifacts byte-identical to host stage0; stage1_backend reproduces stage1 compiler ELFs byte-identically (stage2 == stage1); stage1_stage0 emulator-checked on a tiny virtual source",
+    "limits": "stage1 compiler ELFs are bounded by the same closed subset and backend limits as the sources they compile; no runtime R0007 view descriptor or heap reclamation"
   }
 }

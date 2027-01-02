@@ -668,11 +668,16 @@ ADD32/SUB32, RELAX/ALIGN no-ops, TLS Variant I LE/IE/GD (multi-object
 `DTPMOD64`/`DTPREL64`/`TPREL64`/`STATIC_TLS`, fail-closed TLSDESC/shared LE),
 deterministic bytes, shared dynamic RELATIVE/R_RISCV_64/JUMP_SLOT tables,
 `--lazy` and unsupported-reloc/overflow/unpaired-LO12/machine-mismatch
-failures, direct `--backend=riscv64` object linking,
-`lang build --target=riscv64...`, and LLVM pipeline RISC-V object/assembly
-target selection.  Static executables/PIE (including TLS) run on the
-independent RV64I ELF emulator from `tests/backend/test_riscv64_direct.py`
-(and `qemu-riscv64-static` when available).
+failures, direct `--backend=riscv64` object linking including a linked
+aggregate/f64/Box/view program, `lang build --target=riscv64...`, and LLVM
+pipeline RISC-V object/assembly target selection.  Static executables/PIE
+(including TLS and the linked aggregate/f64 program) run on the independent
+RV64I+RV64D ELF emulator from `tests/backend/test_riscv64_direct.py` and on
+`qemu-riscv64-static` when available.  `tests/runtime/test_shared_runtime.py`
+additionally links direct RISC-V objects with `src/runtime/librt_riscv64.S`
+through the built-in linker and runs the resulting shared-runtime
+executables under QEMU (`tests/runtime/test_librt_riscv64.py` checks the
+runtime's 220-symbol parity and syscall helpers directly).
 
 `tests/build/test_shared_link.py` compiles `tests/build/shared_link_harness.c`
 with `link_pipeline.c`, `elf_exec.c` and `size_pass.c` and additionally checks

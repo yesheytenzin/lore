@@ -202,7 +202,7 @@ RULES: list[tuple[str, list[str]]] = [
     (r"^tests/build/test_build_cache\.py$", ["build_cache"]),
     (r"^tests/build/test_stdlib_cache\.py$", ["stdlib_cache"]),
     (r"^tests/lean/|^proofs/lean/|^scripts/proof_audit\.py$", ["proof_audit"]),
-    (r"^scripts/lean-x64-backend\.py$|^tests/lean/(test_lean_backend_cli|test_lean_differential)\.py$|^tests/lean/x64_corpus/|^tests/differential/run_diff\.py$|^proofs/lean/(RealBackendX64|IrJson|ValidateExtendedCore|ElfX64Core|SemanticsExtended|SafetyExtended)\.lean$", ["lean_diff"]),
+    (r"^scripts/lean-x64-backend\.py$|^tests/lean/(test_lean_backend_cli|test_lean_differential)\.py$|^tests/lean/x64_corpus/|^tests/differential/run_diff\.py$|^proofs/lean/(RealBackendX64|IrJson|ValidateExtendedCore|ValidateAggregateCore|ValidateMemoryCore|ElfX64Core|SemanticsExtended|SafetyExtended|AggregateSemantics|AggregateSafety|MemoryIrSemantics|MemoryIrSafety)\.lean$", ["lean_diff"]),
     (r"^benchmarks/compile/", ["compile_bench"]),
     (r"^benchmarks/runtime/", ["runtime_bench"]),
     (r"^scripts/perf-gate\.py$|^benchmarks/perf-gate/", ["perf_gate"]),

@@ -14,8 +14,10 @@ checklist:
   -nostdlib -ffreestanding`, `ld.lld` via `--ld-path=` when available), or
   RISC-V 64 object/assembly/IR code generation
   (`--target=riscv64-linux-gnu -march=rv64i -mabi=lp64`). LLVM RISC-V
-  executable/shared linking is fail-closed because no verified RISC-V shared
-  runtime (`librt_riscv64.S`) is shipped;
+  executable/shared linking is fail-closed (use the direct `--backend=riscv64
+  --runtime=shared` path for freestanding RISC-V executables; the shipped
+  `librt_riscv64.S` uses non-PIC absolute data relocations and there is no
+  RISC-V dynamic-loader execution receipt);
 - **Shared runtime linking**: emitted IR declares the shared `lang_rt_*` ABI
   helpers and defines none of them; the pipeline assembles the target runtime
   (`librt_x64.S` or `librt_arm64.S`) to a deterministic object and links it
@@ -205,7 +207,7 @@ into the final executable.
 |---|---|
 | `opt_level` | LLVM optimization level `0..3`; `-O<n>` is passed to clang. For source input it also drives `lang_ir_optimize_module` (`>= 1`). |
 | `output_kind` | `LANG_LLVM_OUTPUT_EXECUTABLE` (default), `LANG_LLVM_OUTPUT_OBJECT`, `LANG_LLVM_OUTPUT_ASSEMBLY`, or `LANG_LLVM_OUTPUT_IR`. Invalid values return `2`. Object/assembly outputs run `clang -c`/`clang -S` on the emitted IR without linking the runtime or running BOLT/PGO training; IR output installs the emitted textual LLVM IR verbatim (see "Output kinds"). |
-| `target` | `LANG_LLVM_TARGET_X86_64` (default), `LANG_LLVM_TARGET_AARCH64`, or `LANG_LLVM_TARGET_RISCV64`. Invalid enum values return `2`. AArch64 selects `librt_arm64.S`, `--target=aarch64-linux-gnu -nostdlib -ffreestanding -static`, the generated `_start` stub, and `--ld-path=<lld>` when lld is found. RISC-V 64 selects clang `--target=riscv64-linux-gnu -march=rv64i -mabi=lp64 -ffreestanding` for `--emit=obj|asm|ir` and returns `2` with an explicit diagnostic for executable/shared output (no verified RISC-V shared runtime). Emitted IR uses an explicit host-independent target triple (`x86_64-pc-linux-gnu` / `aarch64-unknown-linux-gnu` / `riscv64-unknown-linux-gnu`) via `LANG_LLVM_EMIT_TARGET_*` flags, so `--target=aarch64|riscv64 --emit=ir` works on an x86-64 host. When no AArch64 linker is found, the pipeline prints a warning naming `ld.lld`/`LANG_LLVM_LLD` and relies on clang's default cross linker. |
+| `target` | `LANG_LLVM_TARGET_X86_64` (default), `LANG_LLVM_TARGET_AARCH64`, or `LANG_LLVM_TARGET_RISCV64`. Invalid enum values return `2`. AArch64 selects `librt_arm64.S`, `--target=aarch64-linux-gnu -nostdlib -ffreestanding -static`, the generated `_start` stub, and `--ld-path=<lld>` when lld is found. RISC-V 64 selects clang `--target=riscv64-linux-gnu -march=rv64i -mabi=lp64 -ffreestanding` for `--emit=obj|asm|ir` and returns `2` with an explicit diagnostic for executable/shared output (RISC-V runtime uses non-PIC absolute data relocations and no dynamic-loader execution receipt exists). Emitted IR uses an explicit host-independent target triple (`x86_64-pc-linux-gnu` / `aarch64-unknown-linux-gnu` / `riscv64-unknown-linux-gnu`) via `LANG_LLVM_EMIT_TARGET_*` flags, so `--target=aarch64|riscv64 --emit=ir` works on an x86-64 host. When no AArch64 linker is found, the pipeline prints a warning naming `ld.lld`/`LANG_LLVM_LLD` and relies on clang's default cross linker. |
 | `input_kind` | Input classification as above. |
 | `lto` | Pass `-flto` to clang/clang link. |
 | `pgo_mode` | `NONE`, `GENERATE` (`-fprofile-instr-generate`), or `USE` (`-fprofile-instr-use=<profile>`). |

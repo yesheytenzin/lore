@@ -280,7 +280,7 @@ private def builtinCall (id argc : Nat) : Except String String := do
   | 10 => do
     expectArity "str_len" argc 1
     pure "\tpopq %rdi\n\tcall lore_rt_str_len\n\tpushq %rax\n"
-  | 65 => do
+  | 73 => do
     expectArity "contract" argc 1
     pure "\tpopq %rdi\n\tcall lore_rt_contract\n"
   | _ => throw s!"unsupported CALL_BUILTIN id {id} (argc {argc})"

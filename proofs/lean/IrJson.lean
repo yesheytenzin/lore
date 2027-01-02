@@ -347,7 +347,7 @@ private def u64Max : Nat := 18446744073709551615
 private def i64Min : Int := -9223372036854775808
 private def i64Max : Int := 9223372036854775807
 private def noIndex : Nat := u32Max
-private def builtinCount : Nat := 66
+private def builtinCount : Nat := 75
 
 private def checkTypeIndex (types : Array IrType) (index : Nat) :
     Except String Unit := do

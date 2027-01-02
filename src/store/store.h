@@ -114,6 +114,15 @@ typedef struct StoreStats {
 
 int store_get_stats(Store *s, StoreStats *out);
 
+/* Parse LANG_CACHE_MAX_BYTES / LANG_CACHE_MAX_GB into a byte budget.
+ * Returns 0 with *specified = 0 when neither variable is set, 0 with
+ * *specified = 1 and *out set on success, or -1 with a deterministic
+ * human-readable error in err (never silently falls back) on malformed or
+ * overflowing input. `LANG_CACHE_MAX_BYTES` takes precedence over GB when
+ * both are present. The parser is locale-independent and uses integer math
+ * only (GB accepts up to 9 fractional digits, truncated to whole bytes). */
+int store_env_budget(uint64_t *out, int *specified, char *err, size_t errsz);
+
 #ifdef __cplusplus
 }
 #endif

@@ -463,6 +463,31 @@ unit tests rather than by exact driver counts. Earlier build measurements
 executables; the new work-stealing parse pool keeps the same deterministic
 DFS merge and output bytes.
 
+## Shared source-file query graph (`src/query/source_graph.{h,c}`)
+
+All tooling that reads `.lore` sources shares one persisted source graph
+(namespace `source-v1`, store record kind 17). Each canonical source path is a
+`Qe` node whose input version is a deterministic stat fingerprint
+(dev/ino/mode/size/mtime/ctime nanoseconds + canonical path); the query body
+reads the file once, stores its bytes in the content-addressed `Store`
+(kind 17, key = first 8 bytes of SHA-256 = the node output hash), and keeps an
+in-memory payload copy. A valid node whose store payload is still present
+serves the file without a disk read (across processes/commands); missing,
+evicted, corrupt, or hash-mismatched payloads increment recovery counters,
+invalidate the node, re-read the file, and repair the store. Store budget
+(`LANG_CACHE_MAX_BYTES`/`LANG_CACHE_MAX_GB`) evicts source payloads like any
+other store payload, and corrupt graph indexes/records are dropped/rebuilt.
+
+The loader exposes a thread-local source read hook so build/emit/test/check
+and LSP loader reads go through this graph; CLI `lint`/`fix` activate it for
+the whole command (imports reused across all lint/fix passes instead of being
+re-read from disk each pass), the check driver borrows its run store for
+module source reads, and LSP sessions share a source graph bound on both
+foreground and background diagnostic threads with their summary store. Build
+and emit root source reads use the same active graph; `--no-cache` disables
+it with the rest of the cache. The graph is an optimization only: identical
+source bytes are returned on every hit/miss/recovery path.
+
 ## LSP reuse (`src/lsp`)
 
 The stdio LSP server shares one per-session `Qe` engine for workspace-index
@@ -473,7 +498,13 @@ cache directory (namespace `lsp-summary-v1`) alongside the checksummed summary
 payload files; repeated requests validate as query hits, and process restart
 reuses the validated disk summary only when its output hash matches the
 persisted node hash. Missing/corrupt/mismatched payloads invalidate the node
-and the query body rebuilds the summary. The LSP also keeps:
+and the query body rebuilds the summary. The same store holds the shared
+`source-v1` graph above (bound by both foreground and background diagnostic
+sessions); store and summary-disk budgets are enforced from
+`LANG_CACHE_MAX_BYTES`/`LANG_CACHE_MAX_GB` (LRU summary-file eviction keeps
+results identical after eviction), and document edits carry per-session
+revision generations so stale background results are dropped. The LSP also
+keeps:
 
 - Session-owned module parse cache keyed by canonical path/URI + SHA-256
   content hash (LRU-bounded, ref-counted ASTs), and workspace-index summaries
@@ -491,15 +522,16 @@ and the query body rebuilds the summary. The LSP also keeps:
   deterministic protocol output cold or warm, and no unsolicited messages are
   emitted.
 - Cancellation checkpoints inside workspace indexing, semantic tokens,
-  references, completion/signature loops, and formatter token/item loops;
-  monolithic frontend lexer/parser/checker/lint calls remain checkpoints at
-  their boundaries.
+  references, completion/signature loops, formatter token/item loops, the
+  lexer (periodic UTF-8 validation + token loop), parser (module/block item
+  loops), and lint traversal (`lang_lint_findings_overlay_cancellable`);
+  background diagnostic snapshots inherit the job cancellation flag and
+  source graph. Full type-checking (`sema`) remains a single boundary call.
 
 Limits: the summary index uses a per-session persisted `Qe` graph for
-summary queries (parse/sema/lint are still invoked monolithically inside
-checkpoints when a summary is recomputed), foreground/background queries do
-not yet share one dependency graph, and daemon revision generations remain
-open.
+summary queries; per-definition dependency nodes and sema-level cancellation
+checkpoints remain open, and foreground/background requests share the source
+graph/store but not a single work-stealing summary `Qe` engine.
 
 ## Remaining limitations and next steps
 
@@ -524,17 +556,18 @@ open.
    top-level evaluation epoch; concurrent top-level `qe_get` calls from
    several threads share the latest-epoch cancellation target.
 4. **Persistent query graph**: the content-addressed `Store`
-   (`docs/store.md`) persists per-module result payloads plus the driver side
-   index (`driver.idx`, flock/fsync/tail-repair hardened and revalidated
-   through store payload hashes; store cache budgets come from
-   `LANG_CACHE_MAX_GB`/`LANG_CACHE_MAX_BYTES`) and query-node metadata
-   `(key, kind, version, hash, deps, inputs)` under checksummed graph indexes.
-   The check driver and LSP summary index reuse validated nodes across process
-   restarts; `lang build`/emit/VM still evaluate directly without `Qe`, the
-   persisted graph is keyed at module/summary granularity (no per-definition
-   `DefId` graph), and save/load serialized validation metadata rather than
-   payloads (callers verify their payload separately and invalidate on
-   mismatch).
+   (`docs/store.md`) persists per-module check result payloads plus the driver
+   side index (`driver.idx`, flock/fsync/tail-repair hardened and revalidated
+   through store payload hashes), query-node metadata
+   `(key, kind, version, hash, deps, inputs)` under checksummed graph indexes,
+   and source-file bytes/hashes under `source-v1`. Check, build, emit, test,
+   lint, fix, and LSP share the source-file graph and store (including budget
+   eviction and corrupt/stale recovery); check and LSP reuse persisted node
+   metadata across restarts. The persisted graphs remain module/source/
+   summary-keyed (no per-definition `DefId` graph), and save/load serializes
+   validation metadata while callers validate payloads separately and
+   invalidate on mismatch (source payloads are content-addressed and
+   verified).
 5. **Key derivation and change classification**: driver modules key by
    canonical path with content+import-interface input versions; per-item
    `DefId`/`ItemMap` identity, generic instance keys, and per-definition
@@ -547,13 +580,14 @@ open.
    objects for multi-input builds with incremental relink; import-graph
    lowering/codegen and LLVM pipeline stages remain whole-program.
 6. **Daemon/LSP cancellation and priority**: the stdio LSP server has async
-   in-flight cancellation, foreground-over-background diagnostics priority,
-   and a persisted `Qe` summary-query graph plus path+content-hash
-   parse/workspace-summary caches across requests (`docs/lsp.md`); query
+   in-flight cancellation (including cancellable lexer/parser/lint),
+   foreground-over-background diagnostics priority, per-document revision
+   generations, and persisted summary + shared source query graphs with
+   path+content-hash caches across requests (`docs/lsp.md`); summary query
    bodies still run on a single-threaded per-session engine (not wired to
    `Qe` work-stealing priority/cancellation callbacks for individual index
-   queries), and daemon revision generations beyond the stdio server remain
-   future work (plan §2.4).
+   queries), and a multi-workspace daemon protocol beyond the stdio server
+   remains future work (plan §2.4).
 7. **Parallel boundary and scaling receipts**: `--jobs` parallelizes module
    discovery lex/parse, module check bodies, loader pre-parse, and
    multi-input native per-source object emit/link preparation with a

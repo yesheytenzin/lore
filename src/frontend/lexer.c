@@ -39,6 +39,9 @@ typedef struct Lexer {
   size_t cap;
   LangLexIsa isa;
   LexerLocalStats stats;
+  LangCancelFn cancel;
+  void *cancel_ud;
+  int cancelled;
 } Lexer;
 
 static _Atomic int g_lex_isa = LANG_LEX_ISA_AUTO;
@@ -732,6 +735,14 @@ static int ascii_utf8_diag(Lexer *lx, size_t off, uint32_t line,
 
 /* Validate UTF-8, reject NUL, and reject oversized input. Tracks line/column
  * so the diagnostic points at the first invalid byte. */
+static int lex_cancelled_check(Lexer *lx) {
+  if (lx->cancel != NULL && lx->cancel(lx->cancel_ud)) {
+    lx->cancelled = 1;
+    return 1;
+  }
+  return 0;
+}
+
 static int validate_source(Lexer *lx) {
   size_t i = 0;
   uint32_t line = 1;
@@ -742,6 +753,9 @@ static int validate_source(Lexer *lx) {
     i = 3;
   }
   while (i < lx->len) {
+    if ((i & 0xFFFu) == 0u && lex_cancelled_check(lx)) {
+      return 0;
+    }
     unsigned char c = (unsigned char)lx->src[i];
     if (c == 0) {
       return ascii_utf8_diag(lx, i, line, col, "NUL byte in source");
@@ -1857,6 +1871,11 @@ static int scan_token(Lexer *lx) {
  * the token array is released. */
 static int scan_all_tokens(Lexer *lx) {
   while (lx->pos < lx->len) {
+    if (lex_cancelled_check(lx)) {
+      free(lx->tokens);
+      lx->tokens = NULL;
+      return 0;
+    }
     if (!skip_trivia(lx)) {
       free(lx->tokens);
       lx->tokens = NULL;
@@ -2040,6 +2059,17 @@ int lang_lex_interp_hole(const char *src, size_t start, size_t limit,
 int lang_lex_buffer(const char *src, size_t len, const char *path,
                     LangToken **out_tokens, size_t *out_count,
                     LangDiag *out_diag) {
+  return lang_lex_buffer_cancellable(src, len, path, out_tokens, out_count,
+                                     out_diag, NULL, NULL, NULL);
+}
+
+int lang_lex_buffer_cancellable(const char *src, size_t len, const char *path,
+                                LangToken **out_tokens, size_t *out_count,
+                                LangDiag *out_diag, LangCancelFn cancel,
+                                void *cancel_ud, int *out_cancelled) {
+  if (out_cancelled != NULL) {
+    *out_cancelled = 0;
+  }
   LangDiag local_diag;
   LangDiag *diag = out_diag != NULL ? out_diag : &local_diag;
   lang_diag_init(diag);
@@ -2081,8 +2111,16 @@ int lang_lex_buffer(const char *src, size_t len, const char *path,
   lx.isa = lang_lex_active_isa();
   lx.stats.buffers = 1;
   lx.stats.input_bytes = (uint64_t)len;
+  lx.cancel = cancel;
+  lx.cancel_ud = cancel_ud;
   if (!validate_source(&lx)) {
     lex_stats_commit(&lx);
+    if (lx.cancelled) {
+      if (out_cancelled != NULL) {
+        *out_cancelled = 1;
+      }
+      return 2;
+    }
     return 1;
   }
   if (len >= 3 && (unsigned char)lx.src[0] == 0xEFu &&
@@ -2092,6 +2130,12 @@ int lang_lex_buffer(const char *src, size_t len, const char *path,
   }
   if (!scan_all_tokens(&lx)) {
     lex_stats_commit(&lx);
+    if (lx.cancelled) {
+      if (out_cancelled != NULL) {
+        *out_cancelled = 1;
+      }
+      return 2;
+    }
     return 1;
   }
   if (out_tokens != NULL) {

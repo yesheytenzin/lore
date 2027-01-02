@@ -16,7 +16,7 @@ The layout mode is accepted by `build`, `test` (native engine), and `run`:
 lang build --layout=decl file.lore       # default; existing layout/ABI
 lang build --layout=compact file.lore    # reorder/remap/pack aggregates
 lang build -O0 --layout=compact --emit=ir file.lore
-lang run --layout=compact file.lore      # accepted; VM semantics unchanged
+lang run --layout=compact file.lore      # accepted; default native semantics unchanged
 ```
 
 Invalid values exit with status 2 and an `expected decl|compact` diagnostic.

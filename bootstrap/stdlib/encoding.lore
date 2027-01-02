@@ -1,0 +1,228 @@
+import std::encoding;
+
+// Bootstrap-visible standard-library subset: byte-oriented hex, Base64 and
+// percent encodings.  This documented subset of stdlib/encoding.lore is
+// written in the closed bootstrap subset with explicit integer literal widths
+// so stage0/stage1 and the full host compiler can compile the same source.
+
+pub fn hex_value(c: u8) -> i32 {
+  if c >= 48u8 && c <= 57u8 {
+    return (c as i32) - 48;
+  }
+  if c >= 97u8 && c <= 102u8 {
+    return (c as i32) - 97 + 10;
+  }
+  if c >= 65u8 && c <= 70u8 {
+    return (c as i32) - 65 + 10;
+  }
+  return -1;
+}
+
+pub fn is_hex_digit(c: u8) -> bool {
+  return hex_value(c) >= 0;
+}
+
+pub fn hex_pair_value(hi: u8, lo: u8) -> i32 {
+  i32 h = hex_value(hi);
+  i32 l = hex_value(lo);
+  if h < 0 || l < 0 {
+    return -1;
+  }
+  return h * 16 + l;
+}
+
+pub fn hex_encode(s: str) -> str {
+  str digits = "0123456789abcdef";
+  str out = "";
+  usize n = str_len(s);
+  usize i = 0usize;
+  while i < n {
+    u8 b = s[i];
+    u32 wide = b as u32;
+    out = str_concat(str_concat(out, encoding::byte_to_str(digits[(wide >> 4u32) as usize])),
+                     encoding::byte_to_str(digits[(wide & 15u32) as usize]));
+    i = i + 1usize;
+  }
+  return out;
+}
+
+pub fn is_hex_string(s: str) -> bool {
+  usize n = str_len(s);
+  if n % 2usize != 0usize {
+    return false;
+  }
+  usize i = 0usize;
+  while i < n {
+    if !is_hex_digit(s[i]) {
+      return false;
+    }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+pub fn hex_decode(s: str) -> str {
+  if !is_hex_string(s) {
+    return "";
+  }
+  str out = "";
+  usize n = str_len(s);
+  usize i = 0usize;
+  while i < n {
+    i32 v = hex_pair_value(s[i], s[i + 1usize]);
+    out = str_concat(out, encoding::byte_to_str(v as u8));
+    i = i + 2usize;
+  }
+  return out;
+}
+
+fn base64_value(c: u8) -> i32 {
+  if c >= 65u8 && c <= 90u8 {
+    return (c as i32) - 65;
+  }
+  if c >= 97u8 && c <= 122u8 {
+    return (c as i32) - 97 + 26;
+  }
+  if c >= 48u8 && c <= 57u8 {
+    return (c as i32) - 48 + 52;
+  }
+  if c == 43u8 {
+    return 62;
+  }
+  if c == 47u8 {
+    return 63;
+  }
+  return -1;
+}
+
+fn base64_digit(v: u32) -> u8 {
+  str table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  return table[v as usize];
+}
+
+pub fn base64_encode(s: str) -> str {
+  str out = "";
+  usize n = str_len(s);
+  usize i = 0usize;
+  while i + 3usize <= n {
+    u32 x0 = s[i] as u32;
+    u32 x1 = s[i + 1usize] as u32;
+    u32 x2 = s[i + 2usize] as u32;
+    out = str_concat(out, encoding::byte_to_str(base64_digit((x0 >> 2u32) & 63u32)));
+    out = str_concat(out, encoding::byte_to_str(base64_digit(((x0 & 3u32) << 4u32) | (x1 >> 4u32))));
+    out = str_concat(out, encoding::byte_to_str(base64_digit(((x1 & 15u32) << 2u32) | (x2 >> 6u32))));
+    out = str_concat(out, encoding::byte_to_str(base64_digit(x2 & 63u32)));
+    i = i + 3usize;
+  }
+  usize rem = n - i;
+  if rem == 1usize {
+    u32 x0 = s[i] as u32;
+    out = str_concat(out, encoding::byte_to_str(base64_digit((x0 >> 2u32) & 63u32)));
+    out = str_concat(out, encoding::byte_to_str(base64_digit((x0 & 3u32) << 4u32)));
+    out = str_concat(out, "==");
+  } else if rem == 2usize {
+    u32 x0 = s[i] as u32;
+    u32 x1 = s[i + 1usize] as u32;
+    out = str_concat(out, encoding::byte_to_str(base64_digit((x0 >> 2u32) & 63u32)));
+    out = str_concat(out, encoding::byte_to_str(base64_digit(((x0 & 3u32) << 4u32) | (x1 >> 4u32))));
+    out = str_concat(out, encoding::byte_to_str(base64_digit((x1 & 15u32) << 2u32)));
+    out = str_concat(out, "=");
+  }
+  return out;
+}
+
+pub fn base64_is_valid(s: str) -> bool {
+  usize n = str_len(s);
+  if n == 0usize {
+    return true;
+  }
+  if n % 4usize != 0usize {
+    return false;
+  }
+  usize i = 0usize;
+  while i < n {
+    u8 c = s[i];
+    if c == 61u8 {
+      if i + 2usize < n {
+        return false;
+      }
+    } else if base64_value(c) < 0 {
+      return false;
+    }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+pub fn base64_decode(s: str) -> str {
+  if !base64_is_valid(s) {
+    return "";
+  }
+  str out = "";
+  usize n = str_len(s);
+  usize i = 0usize;
+  while i < n {
+    u8 c0 = s[i];
+    u8 c1 = s[i + 1usize];
+    u8 c2 = s[i + 2usize];
+    u8 c3 = s[i + 3usize];
+    u32 v0 = base64_value(c0) as u32;
+    u32 v1 = base64_value(c1) as u32;
+    out = str_concat(out, encoding::byte_to_str(((v0 << 2u32) | (v1 >> 4u32)) as u8));
+    if c2 != 61u8 {
+      u32 v2 = base64_value(c2) as u32;
+      out = str_concat(out, encoding::byte_to_str((((v1 & 15u32) << 4u32) | (v2 >> 2u32)) as u8));
+      if c3 != 61u8 {
+        u32 v3 = base64_value(c3) as u32;
+        out = str_concat(out, encoding::byte_to_str((((v2 & 3u32) << 6u32) | v3) as u8));
+      }
+    }
+    i = i + 4usize;
+  }
+  return out;
+}
+pub fn url_encode(s: str) -> str {
+  str digits = "0123456789ABCDEF";
+  str out = "";
+  usize n = str_len(s);
+  usize i = 0usize;
+  while i < n {
+    u8 c = s[i];
+    bool safe = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+                (c >= 48u8 && c <= 57u8) || c == 45u8 || c == 95u8 ||
+                c == 46u8 || c == 126u8;
+    if safe {
+      out = str_concat(out, encoding::byte_to_str(c));
+    } else {
+      u32 wide = c as u32;
+      out = str_concat(out, "%");
+      out = str_concat(out, encoding::byte_to_str(digits[(wide >> 4u32) as usize]));
+      out = str_concat(out, encoding::byte_to_str(digits[(wide & 15u32) as usize]));
+    }
+    i = i + 1usize;
+  }
+  return out;
+}
+
+pub fn url_decode(s: str) -> str {
+  str out = "";
+  usize n = str_len(s);
+  usize i = 0usize;
+  while i < n {
+    u8 c = s[i];
+    if c == 37u8 && i + 2usize < n {
+      i32 v = hex_pair_value(s[i + 1usize], s[i + 2usize]);
+      if v >= 0 {
+        out = str_concat(out, encoding::byte_to_str(v as u8));
+        i = i + 3usize;
+      } else {
+        out = str_concat(out, encoding::byte_to_str(c));
+        i = i + 1usize;
+      }
+    } else {
+      out = str_concat(out, encoding::byte_to_str(c));
+      i = i + 1usize;
+    }
+  }
+  return out;
+}

@@ -132,18 +132,25 @@ and exit codes (`§08.2`). Architecture details are in
   before runtime calls and never changes raw ABI handles. Drop-unlock runs on
   all scope exits (fallthrough, return, break/continue, error propagation and
   after defers), matching the VM; explicit unlock clears the drop flag.
-- Network runtime ABI (`lang_rt_os_net_*` and `lang_rt_os_net_*6`) MUST keep
-  socket descriptors explicitly caller-owned: creation helpers are
-  nonblocking/close-on-exec with `SO_REUSEADDR` (AF_INET) or dual-stack
-  AF_INET6 (`IPV6_V6ONLY=0`) and close the new descriptor on option-setup
-  failure; bind/listen/connect/send/recv failures never close the caller's
-  socket; `close` is explicit and traps abort without implicit cleanup (the
-  OS reclaims descriptors on process exit). All waits use bounded monotonic
-  deadlines (`0..65535` ms), payloads are capped at `LANG_RT_NET_IO_MAX`
-  (1048576 bytes), specs validate exact/header lengths and little-endian i32
-  fields, IPv6 address fields are raw network-order 16-byte values, and
-  malformed/unsupported inputs fail closed with negative errno statuses.
-  DNS resolution and IPv6 zone/scope IDs are not performed by the runtime.
+- Network runtime ABI (`lang_rt_os_net_*`, `lang_rt_os_net_*6`, and
+  `lang_rt_os_net_unix_*`) MUST keep socket descriptors explicitly
+  caller-owned: creation helpers are nonblocking/close-on-exec with
+  `SO_REUSEADDR` (AF_INET) or dual-stack AF_INET6 (`IPV6_V6ONLY=0`) and close
+  the new descriptor on option-setup failure; bind/listen/connect/send/recv
+  failures never close the caller's socket; `close` is explicit and traps
+  abort without implicit cleanup (the OS reclaims descriptors on process
+  exit). All waits use bounded monotonic deadlines (`0..65535` ms), payloads
+  are capped at `LANG_RT_NET_IO_MAX` (1048576 bytes), specs validate
+  exact/header lengths and little-endian i32 fields, IPv6 address fields are
+  raw network-order 16-byte values, and malformed/unsupported inputs fail
+  closed with negative errno statuses. AF_UNIX helpers cover `socket`,
+  `bind`, and `connect` over filesystem paths of 1..`LANG_RT_NET_UNIX_PATH_MAX`
+  (107) bytes with no embedded NUL (empty/embedded NUL `-EINVAL`, >107
+  `-ENAMETOOLONG`), never unlink paths or create parent directories, and share
+  the existing explicit listen/accept/send/recv/close descriptors. DNS
+  resolution and IPv6 zone/scope IDs are not performed by the runtime; the
+  safe `std::net` module implements bounded deterministic DNS over the socket
+  and bounded file-read ABI in safe code.
 - The built-in static linker ignores GNU as's implicit undefined
   `_GLOBAL_OFFSET_TABLE_` pseudo-symbol (emitted beside GOT relocations) in
   unresolved-symbol diagnostics while still materializing GOT slots for the
@@ -282,7 +289,9 @@ and exit codes (`§08.2`). Architecture details are in
   `--min-size` hello ≤ 4 KiB and ELF inspection tests (no `.eh_frame`, no
   RTTI, no unused sections) are gates in `spec/budgets.toml`.
 - Cross-compile: emitting objects/asm for Linux x86-64, AArch64, and RISC-V
-  64 is supported (RISC-V 64 directed by `--target=riscv64...`), and the
+  64 is supported (RISC-V 64 directed by `--target=riscv64...`; the ABI v6
+  shared runtime `src/runtime/librt_riscv64.S` supports RISC-V shared-runtime
+  executable builds and exports the same 220 `lang_rt_*` symbols), and the
   built-in linker links Linux ELF64 x86-64/AArch64/RISC-V 64
   objects/archives for all supported output kinds (static executable, PIE,
   shared, dynamic, relocatable) without a host cross-linker; `lang link

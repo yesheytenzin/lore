@@ -1046,7 +1046,7 @@ private def builtinCall (a0 : Asm) (fi idx id argc : Nat) :
     expectArity "str_len" argc 1
     let a := emitBL (emitPop a0 x0) "lore_rt_str_len"
     pure (emitPush a x0)
-  | 65 => do
+  | 73 => do
     expectArity "contract" argc 1
     let a := emitPop a0 x9
     let a := emitWord a (cmpX x9 xzr)

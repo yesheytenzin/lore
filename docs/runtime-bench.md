@@ -194,7 +194,7 @@ Correctness/safety coverage:
   diagnostics (`R0001`/`R0002`/`R0003` exit 101; assertion/string-overflow
   fatal exit 1).
 - `python3 tests/backend/test_runtime_strings.py` checks string
-  equality/ordering/concat across lengths 0..129 on the VM, direct/fast/LLVM
+  equality/ordering/concat across lengths 0..129 via default native `lang run`, direct/fast/LLVM
   x86-64, direct/fast AArch64 under QEMU (when available), including
   `--runtime=shared` links, plus trap-code parity (`R0001`/`R0002`/`R0003`)
   across the same backends.
@@ -206,6 +206,18 @@ Correctness/safety coverage:
   perf-gate baselines at HEAD already report pre-existing fast/llvm drift, so
   no perf-gate pass claim is made here.
 
+The SSE2 string-compare slice replaces the shared x86-64 scalar 8-byte chunk
+equality/ordering loops with baseline-SSE2 16/32-byte `pcmpeqb`/`pmovmskb`
+loops plus the same scalar tails. The deterministic checksum is unchanged
+(`97750c4bc5da4eef`) and the timing receipt
+[`benchmarks/runtime/results/runtime-string-sse2-x64.json`](../benchmarks/runtime/results/runtime-string-sse2-x64.json)
+(9 repeats, baseline extracted from `HEAD:src/runtime/librt_x64.S`) records
+`str_eq` 75.59 -> 58.25 ms (1.24x) and `str_cmp` 76.13 -> 59.29 ms (1.22x)
+on this shared/noisy host; unrelated helper families stayed within noise
+(`memcpy` 1.01x, `memset` 1.02x, `concat` 1.00x, `alloc` 1.01x). No
+superiority claim is made; the checksum and cross-backend parity tests gate
+correctness.
+
 Limits: these receipts cover x86-64 shared helper timing and cross-backend
 string/trap parity only; `tests/runtime/test_librt_receipt.py` separately
 checks deterministic 4x4 MPMC channel stress (checksum
@@ -216,6 +228,39 @@ after-change checks still show alloc ~13.0 ms, json ~43.2 ms, strbuild
 ~31.1 ms, so runtime/memory superiority remains false), no formal refinement
 proof of the modified assembly/emitters is claimed, and concurrency
 contention receipts remain open under OPT-6/OPT-7.
+
+## Deterministic machine metadata and pinned-host regression gate
+
+Every receipt carries deterministic machine metadata from
+`benchmarks/harness/hostmeta.py`: OS/kernel (`system`, `release`,
+`platform`), CPU (`machine`, `cpu_model`, `cpu_vendor`, `cpu_count`,
+`cpu_flags_sha256`), memory (`memory_gib`), page size, libc, and a
+`fingerprint_sha256` over the stable hardware/OS fields (no timestamps,
+hostnames, paths, or process ids). The same metadata is shared by
+`runtime_bench.py`, `compile_bench.py`, and the compile-scale harness.
+
+`benchmarks/runtime/regression_budgets.json` (`kind:
+"pinned-host-regression-budgets"`, `claim_status: "not-claimed"`) defines the
+same-machine no-regression thresholds:
+
+- `max_wall_median_ratio=1.15`, `max_wall_p95_ratio=1.35`,
+  `max_cpu_median_ratio=1.20`, `max_rss_median_ratio=1.10`,
+  `max_variance_ratio=2.5`, and `max_alloc_bytes_ratio=1.0` (exact
+  allocation-byte regression check);
+- host qualification `min_logical_cpus=8`, `min_memory_gib=8.0`,
+  `require_host_fingerprint=true`.
+
+An explicit baseline is recorded only from a successful run on a qualified
+host with `--write-regression-baseline PATH`; it embeds the host metadata and
+fingerprint, pinned toolchain versions, seed, workload/run/warmup config,
+fixture hashes, per-workload/tool median/p95/variance wall/CPU/RSS metrics,
+and allocation-byte counters. `--regression-gate PATH` refuses an unqualified
+host or fingerprint mismatch before running (exit `2`, explicit
+`not-claimed`), then compares the fresh receipt and fails on any budget
+violation (exit `1`); a matching baseline that passes reports `status:
+"passed"`/`claimed: true`. No pinned-host runtime baseline is committed for
+this shared/12-CPU host, so no pinned-host runtime regression claim is made;
+self-tests cover pass/fail/not-claimed/allocation-regression paths.
 
 ## Pinned toolchains and fail-loud policy
 
@@ -293,8 +338,10 @@ written; paths in commands use placeholders such as `<source>`, `<out>`,
 `kind: "runtime-bench"`). Top-level fields:
 
 - `ok`, `mode` (`quick`/`standard`), `seed`, `config` (`runs`, `warmups`,
-  `workloads`, `timeout_s`), `host` (`platform`, `machine`, `processor`,
-  `cpu_count`), `tools` (probe entries);
+  `workloads`, `timeout_s`), deterministic `host` metadata (`platform`,
+  `system`, `release`, `machine`, `processor`, `cpu_model`, `cpu_vendor`,
+  `cpu_count`, `cpu_flags_sha256`, `memory_gib`, `page_size`, `libc`,
+  `fingerprint_sha256`), `tools` (probe entries);
 - `fixtures` per workload: `args`, `iterations`, `fixture_sha256`,
   `expected_stdout`, `expected_stdout_sha256` (for `json`, `args[0]` is the
   full seeded pretty-printed document);
@@ -357,41 +404,43 @@ python3 benchmarks/runtime/runtime_bench.py --quick --seed 1 \
 ```
 
 Receipt: [`benchmarks/runtime/results/quick-seed1.json`](../benchmarks/runtime/results/quick-seed1.json).
-Host: Linux x86_64 (`Linux-7.4.0-1-omarchy-x86_64-with-glibc2.44`), 12
-logical CPUs, shared/noisy development host. Quick preset: `runs=5`,
-`warmups=1`; all five tools available and pinned; `PASS`, exit `0`, exact
-stdout parity for every profile/tool/run and deterministic repeated
-allocation probes. The full nine-workload quick run took **~100 s** wall time
-on this host (dominated by Rust LTO and Zig builds; timed execution itself is
-mostly the `chain`/`json`/`strbuild` workloads).
+Host: Linux x86_64 (`Linux-7.4.0-1-omarchy-x86_64-with-glibc2.44`),
+`11th Gen Intel(R) Core(TM) i5-11400H @ 2.70GHz`, 12 logical CPUs, 15.33 GiB
+RAM, deterministic host fingerprint `43c782c90b1e893d...` (shared/noisy
+development host). Quick preset: `runs=5`, `warmups=1`; all five tools
+available and pinned; `PASS`, exit `0`, exact stdout parity for every
+profile/tool/run and deterministic repeated allocation probes. The full
+nine-workload quick run took **~100 s** wall time on this host (dominated by
+Rust LTO and Zig builds; timed execution itself is mostly the
+`chain`/`json`/`strbuild` workloads).
 
 Median wall time in ms (p95 in parentheses):
 
 | Workload | Lang | gcc | rustc | go | zig |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| `hello` | 0.253 (0.284) | 0.456 (0.646) | 0.709 (0.882) | 0.863 (0.950) | 0.256 (0.348) |
-| `compute` | 10.965 (11.145) | 7.687 (7.861) | 7.886 (8.053) | 8.867 (9.024) | 6.676 (6.720) |
-| `alloc` | 12.690 (13.043) | 1.882 (1.899) | 2.095 (2.183) | 3.532 (3.583) | 4.748 (4.891) |
-| `chain` | 89.500 (90.211) | 4.239 (4.381) | 4.520 (4.775) | 4.371 (4.586) | 3.127 (3.147) |
-| `sort` | 14.358 (14.474) | 2.443 (2.525) | 2.393 (2.594) | 3.329 (3.467) | 2.405 (2.484) |
-| `matmul` | 4.500 (4.509) | 0.540 (0.617) | 0.654 (0.739) | 1.287 (1.558) | 0.525 (0.557) |
-| `hash` | 11.042 (11.349) | 8.286 (8.400) | 7.692 (7.770) | 9.293 (9.354) | 6.757 (6.808) |
-| `json` | 43.259 (43.513) | 0.646 (0.654) | 0.744 (0.760) | 1.299 (1.375) | 0.604 (0.769) |
-| `strbuild` | 30.513 (33.139) | 1.585 (1.710) | 1.599 (1.762) | 9.246 (10.069) | 1.162 (1.259) |
+| `hello` | 0.241 (0.255) | 0.443 (0.446) | 0.545 (0.612) | 0.975 (1.068) | 0.241 (0.347) |
+| `compute` | 11.039 (11.741) | 7.901 (7.926) | 7.790 (7.824) | 8.840 (9.011) | 6.640 (6.744) |
+| `alloc` | 12.813 (14.005) | 1.833 (1.866) | 2.033 (2.178) | 3.432 (3.481) | 4.698 (5.278) |
+| `chain` | 85.264 (85.466) | 4.326 (4.375) | 4.516 (4.955) | 4.442 (4.638) | 3.338 (3.842) |
+| `sort` | 14.804 (14.828) | 2.462 (2.538) | 2.308 (2.392) | 3.383 (4.065) | 2.382 (2.626) |
+| `matmul` | 5.059 (5.158) | 0.558 (0.571) | 0.655 (0.673) | 1.165 (1.186) | 0.437 (0.439) |
+| `hash` | 11.080 (11.705) | 8.379 (8.470) | 7.857 (8.355) | 9.405 (9.797) | 6.720 (6.762) |
+| `json` | 36.419 (38.531) | 0.777 (0.793) | 0.753 (0.820) | 1.695 (1.796) | 0.557 (0.563) |
+| `strbuild` | 32.209 (33.660) | 1.473 (1.609) | 1.788 (1.823) | 9.708 (11.405) | 1.165 (1.234) |
 
 Median peak RSS in KiB and binary size in bytes (`release` / `size`):
 
 | Workload | Lang RSS / size | gcc RSS / size | rustc RSS / size | go RSS / size | zig RSS / size |
 | --- | --- | --- | --- | --- | --- |
-| `hello` | 256 / 6264 / 248 | 1668 / 16008 / 14464 | 2092 / 1947152 / 281864 | 1920 / 2337981 / 1507488 | 384 / 227400 / 136520 |
-| `compute` | 256 / 67816 / 62080 | 1796 / 16024 / 14472 | 2128 / 1960664 / 285424 | 2004 / 2366575 / 1527968 | 384 / 229016 / 141368 |
-| `alloc` | 256 / 67920 / 62304 | 1832 / 16152 / 14488 | 2144 / 1960536 / 285504 | 4436 / 2366929 / 1527968 | 384 / 229928 / 142232 |
-| `chain` | 21888 / 68208 / 62592 | 8068 / 16072 / 14480 | 8380 / 1960552 / 285520 | 5332 / 2367047 / 1527968 | 3456 / 229848 / 142208 |
-| `sort` | 256 / 85176 / 83824 | 1840 / 16080 / 14480 | 2212 / 1961952 / 286400 | 2004 / 2367813 / 1527968 | 384 / 229576 / 141728 |
-| `matmul` | 256 / 119056 / 117712 | 1828 / 16080 / 14480 | 2180 / 1964424 / 286416 | 2004 / 2367175 / 1527968 | 384 / 231128 / 141728 |
-| `hash` | 256 / 67896 / 62192 | 1796 / 16024 / 14472 | 2224 / 1960680 / 285440 | 2004 / 2366847 / 1527968 | 384 / 229160 / 141384 |
-| `json` | 11648 / 184776 / 155040 | 1792 / 16304 / 14512 | 2152 / 1967136 / 287848 | 2396 / 2379203 / 1536160 | 384 / 233416 / 144712 |
-| `strbuild` | 91776 / 69256 / 68776 | 1952 / 16328 / 14568 | 2356 / 1961960 / 286128 | 7840 / 2367131 / 1527968 | 512 / 231064 / 143408 |
+| `hello` | 256 / 6264 / 248 | 1664 / 16008 / 14464 | 2128 / 1947152 / 281864 | 1920 / 2337981 / 1507488 | 384 / 227400 / 136520 |
+| `compute` | 256 / 111560 / 109376 | 1796 / 16024 / 14472 | 2116 / 1960664 / 285424 | 2004 / 2366575 / 1527968 | 384 / 229016 / 141368 |
+| `alloc` | 256 / 111672 / 109576 | 1836 / 16152 / 14488 | 2084 / 1960536 / 285504 | 4436 / 2366929 / 1527968 | 384 / 229928 / 142232 |
+| `chain` | 21888 / 111952 / 109856 | 8068 / 16072 / 14480 | 8384 / 1960552 / 285520 | 5332 / 2367047 / 1527968 | 3456 / 229848 / 142208 |
+| `sort` | 256 / 128912 / 126984 | 1796 / 16080 / 14480 | 2232 / 1961952 / 286400 | 2004 / 2367813 / 1527968 | 384 / 229576 / 141728 |
+| `matmul` | 256 / 158696 / 156784 | 1824 / 16080 / 14480 | 2164 / 1964424 / 286416 | 2004 / 2367175 / 1527968 | 384 / 231128 / 141728 |
+| `hash` | 256 / 111640 / 109488 | 1796 / 16024 / 14472 | 2200 / 1960680 / 285440 | 2004 / 2366847 / 1527968 | 384 / 229160 / 141384 |
+| `json` | 11776 / 175272 / 145984 | 1796 / 16304 / 14512 | 2160 / 1967136 / 287848 | 2268 / 2379203 / 1536160 | 384 / 233416 / 144712 |
+| `strbuild` | 91776 / 117016 / 112400 | 1972 / 16328 / 14568 | 2380 / 1961960 / 286128 | 8276 / 2367131 / 1527968 | 512 / 231064 / 143408 |
 
 Allocation-byte probes (`alloc_bytes` per run, deterministic repeats):
 
@@ -401,28 +450,28 @@ Allocation-byte probes (`alloc_bytes` per run, deterministic repeats):
 | `chain` | 12,800,016 | 4,800,000 | 4,800,000 | 3,200,000 | 3,200,000 |
 | `strbuild` | 85,655,744 | 85,565,848 | 85,560,016 | 89,782,160 | 85,514,905 |
 
-Startup latency (`hello` wall median): Lang 0.253 ms, zig 0.256 ms, gcc
-0.456 ms, rustc 0.709 ms, go 0.863 ms.
+Startup latency (`hello` wall median): Lang 0.241 ms, zig 0.241 ms, gcc
+0.443 ms, rustc 0.545 ms, go 0.975 ms.
 
 Budget evaluation on this receipt (`budget_checks.superiority_claims`:
 `runtime=false`, `memory=false`, `binary_size=true`):
 
 - **Runtime:** ratios vs rustc (hello, compute, alloc, chain, sort, matmul,
-  hash, json, strbuild) are `[2.802372, 0.719197, 0.165091, 0.050503,
-  0.166667, 0.145333, 0.696613, 0.017199, 0.052404]`, geomean `0.185139`
-  (< 1.052632), loss fraction `0.888889` (> 0.10), min ratio `0.017199`
+  hash, json, strbuild) are `[2.261411, 0.705680, 0.158667, 0.052965,
+  0.155904, 0.129472, 0.709116, 0.020676, 0.055512]`, geomean `0.182113`
+  (< 1.052632), loss fraction `0.888889` (> 0.10), min ratio `0.020676`
   (< 0.952381) — fails.
-- **Memory:** RSS geomean ratio vs rustc `0.486063` (passes 0.90), but
-  `strbuild` RSS ratio is `38.95416` (> 1.05; Lore retained ~91.8 MiB from
-  immutable string appends while rivals stay under 8 MiB), and `json` RSS is
-  `5.412639`; measured allocation-byte ratios vs rustc are `1.333333` (alloc),
+- **Memory:** RSS geomean ratio vs rustc `0.487296` (passes 0.90), but
+  `strbuild` RSS ratio is `38.561345` (> 1.05; Lore retained ~91.8 MiB from
+  immutable string appends while rivals stay under 10 MiB), and `json` RSS is
+  5.45x; measured allocation-byte ratios vs rustc are `1.333333` (alloc),
   `2.66667` (chain), and `1.001119` (strbuild), geomean `1.526855` (> 0.85
   target); startup allocation counts remain unmeasured — fails/no claim.
-- **Binary size:** size-profile geomean ratios are `0.295309` vs zig
-  (`<= 0.90`), `0.146492` vs rustc (`<= 0.25`), and `0.027416` vs go
+- **Binary size:** size-profile geomean ratios are `0.430487` vs zig
+  (`<= 0.90`), `0.213549` vs rustc (`<= 0.25`), and `0.039966` vs go
   (`<= 0.10`, all pass), and freestanding `hello` is **248 bytes <= 4096**
   budget (one R+X PT_LOAD with zero writable bytes; immutable string
-  descriptors now live in RODATA) — passes, `binary_size` claim true.
+  descriptors live in RODATA) — passes, `binary_size` claim true.
 
 ## Honest gaps and remaining performance work
 
@@ -433,9 +482,10 @@ Budget evaluation on this receipt (`budget_checks.superiority_claims`:
   gcc, `chain` ~29x vs zig, `sort` ~6x vs rustc, `matmul` ~8.3x vs rustc,
   `hash` ~1.4x vs rustc, `json` ~67x vs rustc, and `strbuild` ~19x vs zig.
   It allocates 1.33x/2.67x Rust's allocator-reported bytes on `alloc`/`chain`,
-  retains ~92 MiB RSS on `strbuild` (immutable append churn) and ~11.6 MiB on
+  retains ~92 MiB RSS on `strbuild` (immutable append churn) and ~11.5 MiB on
   `json` (stdlib string concatenation), loses size-profile size to gcc on
-  every non-hello workload, and uses 2.6x Rust's RSS on `chain`. `task.md`
+  every non-hello workload, and uses 2.6x Rust's RSS on `chain`; the refreshed
+  shared-host quick receipt still meets only the binary-size claim. `task.md`
   keeps P1/P2/OPT-7 and #107–#110 partial.
 - **Allocation bytes measured, startup allocations still missing.** Untimed
   deterministic probes record allocation bytes for `alloc`/`chain`/`strbuild`

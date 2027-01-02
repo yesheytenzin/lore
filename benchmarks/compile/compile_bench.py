@@ -54,9 +54,14 @@ HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 DEFAULT_TOOLCHAINS = HERE / "toolchains.json"
 DEFAULT_SCALE_BUDGETS = HERE / "scale_budgets.json"
+DEFAULT_REGRESSION_BUDGETS = HERE / "regression_budgets.json"
 if str(HERE) not in sys.path:
   sys.path.insert(0, str(HERE))
 import scale_corpus  # noqa: E402
+HARNESS_DIR = REPO_ROOT / "benchmarks" / "harness"
+if str(HARNESS_DIR) not in sys.path:
+  sys.path.insert(0, str(HARNESS_DIR))
+import hostmeta  # noqa: E402
 SCENARIOS = (
     "single_clean",
     "single_warm",
@@ -145,12 +150,7 @@ def sha256_text(text: str) -> str:
 
 
 def host_info() -> dict:
-  return {
-      "platform": platform.platform(),
-      "machine": platform.machine(),
-      "processor": platform.processor() or "unknown",
-      "cpu_count": os.cpu_count() or 0,
-  }
+  return hostmeta.host_metadata()
 
 
 # ---------------------------------------------------------------------------
@@ -1267,9 +1267,7 @@ def host_memory_gib() -> float | None:
 
 
 def scale_host_info() -> dict:
-  info = host_info()
-  info["memory_gib"] = host_memory_gib()
-  return info
+  return host_info()
 
 
 def sha256_file(path: Path) -> str:
@@ -1342,6 +1340,17 @@ def load_scale_budgets(path: Path) -> dict:
     raise SetupError(f"{path}: missing qualified_host object")
   _require_positive_int(qual, "min_logical_cpus", f"{path}: qualified_host")
   _require_nonneg_number(qual, "min_memory_gib", f"{path}: qualified_host")
+  if "host_fingerprint" in qual:
+    fp = qual["host_fingerprint"]
+    if not isinstance(fp, str) or len(fp) != 64:
+      raise SetupError(
+          f"{path}: qualified_host.host_fingerprint must be a 64-char "
+          "SHA-256 hex digest")
+    try:
+      int(fp, 16)
+    except ValueError as exc:
+      raise SetupError(
+          f"{path}: qualified_host.host_fingerprint must be hex") from exc
   req = data.get("required_scale")
   if not isinstance(req, dict):
     raise SetupError(f"{path}: missing required_scale object")
@@ -1397,11 +1406,19 @@ def evaluate_host_qualification(host: dict, budgets: dict) -> dict:
     reasons.append(
         f"host has {float(mem):.3f} GiB RAM; qualified host requires >= "
         f"{min_mem:.3f} GiB")
+  target_fp = qual.get("host_fingerprint")
+  if target_fp is not None:
+    observed_fp = host.get("fingerprint_sha256")
+    if observed_fp != target_fp:
+      reasons.append(
+          f"host fingerprint {str(observed_fp)[:16]} does not match pinned "
+          f"{target_fp[:16]}")
   return {
       "qualified": not reasons,
       "reasons": reasons,
       "min_logical_cpus": min_cpu,
       "min_memory_gib": min_mem,
+      "host_fingerprint": target_fp,
   }
 
 
@@ -1574,6 +1591,291 @@ def evaluate_scale_claim(scenarios: dict, scaling: dict, config: dict,
       "claimed": claimed,
       "status": status,
       "reasons": reasons,
+  }
+
+
+# ---------------------------------------------------------------------------
+# Pinned-host regression budgets (same-machine timing/value no-regression gate)
+# ---------------------------------------------------------------------------
+
+
+def resolve_regression_budgets_path(value: str) -> Path:
+  if value:
+    candidate = Path(value)
+    if not candidate.is_absolute():
+      cwd_candidate = Path.cwd() / candidate
+      candidate = cwd_candidate if cwd_candidate.exists() else (
+          REPO_ROOT / candidate)
+    return candidate
+  return DEFAULT_REGRESSION_BUDGETS
+
+
+def load_regression_budgets(path: Path) -> dict:
+  if not path.is_file():
+    raise SetupError(f"regression budgets file not found: {path}")
+  try:
+    data = json.loads(path.read_text(encoding="utf-8"))
+  except (OSError, json.JSONDecodeError) as exc:
+    raise SetupError(f"cannot read regression budgets file {path}: {exc}") from exc
+  if not isinstance(data, dict) or data.get("schema_version") != SCHEMA_VERSION:
+    raise SetupError(
+        f"{path}: regression budgets schema_version must be {SCHEMA_VERSION}")
+  if data.get("kind") != "pinned-host-regression-budgets":
+    raise SetupError(
+        f"{path}: regression budgets kind must be "
+        "'pinned-host-regression-budgets'")
+  if data.get("claim_status") != "not-claimed":
+    raise SetupError(
+        f"{path}: claim_status must default to 'not-claimed' until a "
+        "qualified host baseline passes")
+  qual = data.get("qualified_host")
+  if not isinstance(qual, dict):
+    raise SetupError(f"{path}: missing qualified_host object")
+  _require_positive_int(qual, "min_logical_cpus", f"{path}: qualified_host")
+  _require_nonneg_number(qual, "min_memory_gib", f"{path}: qualified_host")
+  if not isinstance(qual.get("require_host_fingerprint"), bool):
+    raise SetupError(
+        f"{path}: qualified_host.require_host_fingerprint must be boolean")
+  thresholds = data.get("thresholds")
+  if not isinstance(thresholds, dict):
+    raise SetupError(f"{path}: missing thresholds object")
+  required = (
+      "max_wall_median_ratio",
+      "max_wall_p95_ratio",
+      "max_cpu_median_ratio",
+      "max_rss_median_ratio",
+      "max_variance_ratio",
+  )
+  for key in required:
+    if key not in thresholds:
+      raise SetupError(f"{path}: thresholds missing required key '{key}'")
+    value = _require_nonneg_number(thresholds, key, f"{path}: thresholds")
+    if value < 1.0:
+      raise SetupError(
+          f"{path}: thresholds.{key} must be >= 1.0 (regression ratio)")
+  return data
+
+
+def evaluate_regression_host(host: dict, budgets: dict) -> dict:
+  qual = budgets["qualified_host"]
+  reasons: list[str] = []
+  cpu_count = int(host.get("cpu_count") or 0)
+  min_cpu = int(qual["min_logical_cpus"])
+  if cpu_count < min_cpu:
+    reasons.append(
+        f"host has {cpu_count} logical CPUs; qualified host requires >= "
+        f"{min_cpu}")
+  mem = host.get("memory_gib")
+  min_mem = float(qual["min_memory_gib"])
+  if mem is None:
+    reasons.append("host memory size unavailable; cannot qualify host")
+  elif float(mem) < min_mem:
+    reasons.append(
+        f"host has {float(mem):.3f} GiB RAM; qualified host requires >= "
+        f"{min_mem:.3f} GiB")
+  if qual["require_host_fingerprint"] and not host.get("fingerprint_sha256"):
+    reasons.append("host metadata lacks deterministic fingerprint_sha256")
+  return {
+      "qualified": not reasons,
+      "reasons": reasons,
+      "host_fingerprint": host.get("fingerprint_sha256"),
+  }
+
+
+def _metric_subset(entry: dict) -> dict:
+  out: dict = {}
+  for family in ("wall_ms", "cpu_ms", "maxrss_kb"):
+    src = entry.get(family)
+    if not isinstance(src, dict):
+      raise SetupError(f"missing summary family '{family}'")
+    out[family] = {}
+    for stat in ("median", "p95", "variance"):
+      value = src.get(stat)
+      if not _is_finite_number(value) or float(value) < 0:
+        raise SetupError(f"summary {family}.{stat} must be a finite non-negative number")
+      out[family][stat] = round(float(value), 6)
+  return out
+
+
+def extract_compile_regression_metrics(receipt: dict) -> dict:
+  metrics: dict[str, dict] = {}
+  for scenario in sorted(receipt.get("scenarios", {})):
+    tools = receipt["scenarios"][scenario]
+    for tool in sorted(tools):
+      res = tools[tool]
+      if not res.get("ok") or not res.get("summary"):
+        raise SetupError(f"cannot record baseline: {scenario}/{tool} did not succeed")
+      metrics[f"{scenario}/{tool}"] = _metric_subset(res["summary"])
+  scaling = receipt.get("scaling", {})
+  for point in scaling.get("curve", []):
+    if point.get("ok") and point.get("summary"):
+      metrics[f"scaling/jobs_{point['jobs']}"] = _metric_subset(point["summary"])
+  if not metrics:
+    raise SetupError("receipt contains no successful metrics for baseline")
+  return metrics
+
+
+def compile_regression_baseline_document(receipt: dict, budgets: dict) -> dict:
+  host = receipt["host"]
+  host_qual = evaluate_regression_host(host, budgets)
+  if not host_qual["qualified"]:
+    raise SetupError(
+        "refusing to record a pinned-host regression baseline on an "
+        "unqualified host: " + "; ".join(host_qual["reasons"]))
+  toolchains = {
+      name: {
+          "version": info.get("version"),
+          "binary": info.get("binary"),
+          "pinned": info.get("pinned"),
+      } for name, info in sorted(receipt.get("tools", {}).items())
+  }
+  config = receipt["config"]
+  return {
+      "schema_version": SCHEMA_VERSION,
+      "kind": "compile-bench-regression-baseline",
+      "benchmark": "compile-bench",
+      "update_command": (
+          "python3 benchmarks/compile/compile_bench.py "
+          "--write-regression-baseline PATH --quick"),
+      "host": host,
+      "host_fingerprint": host.get("fingerprint_sha256"),
+      "toolchains": toolchains,
+      "config": {
+          "seed": receipt["seed"],
+          "runs": config["runs"],
+          "warmups": config["warmups"],
+          "modules": config["modules"],
+          "funcs_per_module": config["funcs_per_module"],
+      },
+      "corpus": {
+          "single_source_sha256": receipt["corpus"]["single_source_sha256"],
+          "multi_source_sha256": receipt["corpus"]["multi_source_sha256"],
+      },
+      "metrics": extract_compile_regression_metrics(receipt),
+  }
+
+
+def evaluate_compile_regression(receipt: dict, baseline: dict,
+                                budgets: dict) -> dict:
+  if baseline.get("schema_version") != SCHEMA_VERSION:
+    raise SetupError("regression baseline schema_version must be 1")
+  if baseline.get("kind") != "compile-bench-regression-baseline":
+    raise SetupError(
+        "regression baseline kind must be 'compile-bench-regression-baseline'")
+  host = receipt.get("host", {})
+  host_qual = evaluate_regression_host(host, budgets)
+  base_fp = baseline.get("host_fingerprint")
+  current_fp = host.get("fingerprint_sha256")
+  host_match = bool(base_fp) and base_fp == current_fp
+  reasons: list[str] = list(host_qual["reasons"])
+  if not host_match:
+    reasons.append(
+        "host fingerprint mismatch: baseline "
+        f"{str(base_fp)[:16]} != current {str(current_fp)[:16]}")
+  checks: list[dict] = []
+  failures: list[str] = []
+  thresholds = budgets["thresholds"]
+  current_metrics = extract_compile_regression_metrics(receipt)
+  base_metrics = baseline.get("metrics")
+  if not isinstance(base_metrics, dict) or not base_metrics:
+    raise SetupError("regression baseline missing metrics object")
+  for key in sorted(base_metrics):
+    base = base_metrics[key]
+    cur = current_metrics.get(key)
+    if not isinstance(base, dict) or not isinstance(cur, dict):
+      failures.append(f"{key}: missing current or baseline metric entry")
+      checks.append({"key": key, "ok": False, "error": "missing metric"})
+      continue
+    factors = (
+        ("wall_ms", "median", "max_wall_median_ratio"),
+        ("wall_ms", "p95", "max_wall_p95_ratio"),
+        ("cpu_ms", "median", "max_cpu_median_ratio"),
+        ("maxrss_kb", "median", "max_rss_median_ratio"),
+        ("wall_ms", "variance", "max_variance_ratio"),
+    )
+    key_ok = True
+    for family, stat, budget_key in factors:
+      try:
+        base_val = float(base[family][stat])
+        cur_val = float(cur[family][stat])
+      except (KeyError, TypeError, ValueError) as exc:
+        failures.append(f"{key}: malformed {family}.{stat}: {exc}")
+        key_ok = False
+        continue
+      if base_val <= 0.0:
+        if family == "wall_ms" and stat == "variance":
+          continue
+        failures.append(f"{key}: invalid baseline {family}.{stat}={base_val}")
+        key_ok = False
+        continue
+      ratio = round(cur_val / base_val, 6)
+      limit = float(thresholds[budget_key])
+      ok = ratio <= limit
+      checks.append({
+          "key": key,
+          "family": family,
+          "stat": stat,
+          "budget_key": budget_key,
+          "baseline": round(base_val, 6),
+          "current": round(cur_val, 6),
+          "ratio": ratio,
+          "limit": limit,
+          "ok": ok,
+      })
+      if not ok:
+        failures.append(
+            f"{key}: {family}.{stat} regressed {base_val:.3f} -> "
+            f"{cur_val:.3f} ({ratio:.3f}x > {limit:.3f}x)")
+        key_ok = False
+    if key_ok:
+      checks.append({"key": key, "ok": True})
+  config_ok = True
+  base_cfg = baseline.get("config", {})
+  for field in ("seed", "runs", "warmups", "modules", "funcs_per_module"):
+    if base_cfg.get(field) != receipt["config"].get(field):
+      config_ok = False
+      failures.append(
+          f"config.{field} mismatch: baseline {base_cfg.get(field)!r}, "
+          f"current {receipt['config'].get(field)!r}")
+  base_corpus = baseline.get("corpus", {})
+  for field in ("single_source_sha256", "multi_source_sha256"):
+    if base_corpus.get(field) != receipt["corpus"].get(field):
+      config_ok = False
+      failures.append(f"corpus.{field} changed since baseline")
+  base_tools = baseline.get("toolchains", {})
+  for name, info in sorted(receipt.get("tools", {}).items()):
+    expected = base_tools.get(name, {})
+    if expected.get("version") != info.get("version"):
+      config_ok = False
+      failures.append(
+          f"toolchain {name} version mismatch: baseline "
+          f"{expected.get('version')!r}, current {info.get('version')!r}")
+  baseline_ok = not failures and config_ok
+  qualified = bool(host_qual["qualified"] and host_match)
+  claimed = bool(qualified and baseline_ok)
+  if not qualified:
+    status = "not-claimed"
+  elif baseline_ok:
+    status = "passed"
+  else:
+    status = "failed"
+  if not qualified:
+    reasons.append(
+        "pinned-host compile regression gate has not passed on this host")
+  reasons.extend(failures)
+  return {
+      "ok": bool(qualified and baseline_ok),
+      "claimed": claimed,
+      "status": status,
+      "host_qualified": host_qual["qualified"],
+      "host_match": host_match,
+      "host_fingerprint": current_fp,
+      "baseline_host_fingerprint": base_fp,
+      "config_ok": config_ok,
+      "checks": checks,
+      "failures": failures,
+      "reasons": reasons,
+      "thresholds": thresholds,
   }
 
 
@@ -2321,6 +2623,47 @@ def run_benchmark(args: argparse.Namespace) -> tuple[int, dict | None]:
       },
       "reasons": reasons,
   }
+  if args.write_regression_baseline:
+    budgets_path = resolve_regression_budgets_path(args.regression_budgets)
+    budgets = load_regression_budgets(budgets_path)
+    if not ok:
+      raise SetupError(
+          "refusing to write regression baseline from a failed run")
+    baseline_doc = compile_regression_baseline_document(receipt, budgets)
+    baseline_path = Path(args.write_regression_baseline)
+    if not baseline_path.is_absolute():
+      baseline_path = Path.cwd() / baseline_path
+    write_json(str(baseline_path), baseline_doc)
+    receipt["regression_baseline"] = {
+        "path": str(baseline_path),
+        "written": True,
+        "host_fingerprint": baseline_doc["host_fingerprint"],
+        "metrics": len(baseline_doc["metrics"]),
+        "budgets_sha256": sha256_file(budgets_path),
+    }
+  if args.regression_gate:
+    budgets_path = resolve_regression_budgets_path(args.regression_budgets)
+    budgets = load_regression_budgets(budgets_path)
+    baseline_path = Path(args.regression_gate)
+    if not baseline_path.is_absolute():
+      baseline_path = Path.cwd() / baseline_path
+    if not baseline_path.is_file():
+      raise SetupError(f"regression baseline not found: {baseline_path}")
+    try:
+      baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+      raise SetupError(
+          f"cannot read regression baseline {baseline_path}: {exc}") from exc
+    gate = evaluate_compile_regression(receipt, baseline, budgets)
+    gate["baseline"] = str(baseline_path)
+    gate["budgets_file"] = display_path(budgets_path)
+    gate["budgets_sha256"] = sha256_file(budgets_path)
+    receipt["regression_gate"] = gate
+    if not gate["ok"]:
+      receipt["ok"] = False
+      ok = False
+    if gate["status"] == "not-claimed":
+      raise SetupError("; ".join(gate["reasons"]))
   return (0 if ok else 1), receipt
 
 
@@ -2394,6 +2737,14 @@ def build_parser() -> argparse.ArgumentParser:
                   help="allow custom compile-scale corpus above 5M LOC")
   ap.add_argument("--claim-status", action="store_true",
                   help="emit explicit not-claimed compile-scale status JSON")
+  ap.add_argument("--write-regression-baseline", default="",
+                  help="write a pinned-host regression baseline JSON from "
+                       "this run (requires a qualified host)")
+  ap.add_argument("--regression-gate", default="",
+                  help="enforce pinned-host regression budgets against a "
+                       "stored baseline JSON on the same host fingerprint")
+  ap.add_argument("--regression-budgets", default="",
+                  help="pinned-host regression budget/threshold config JSON")
   ap.add_argument("--seed", type=int, default=1)
   ap.add_argument("--runs", type=int, default=None)
   ap.add_argument("--warmups", type=int, default=None)
@@ -2452,6 +2803,11 @@ def main(argv: list[str]) -> int:
       print(json.dumps(status, indent=2, sort_keys=True))
     return 0 if status["ok"] else 2
   if args.scale or args.scale_quick or args.scale_full:
+    if args.write_regression_baseline or args.regression_gate:
+      print("compile-bench: error: regression baseline flags are only "
+            "supported for the small corpus harness, not --scale",
+            file=sys.stderr)
+      return 2
     try:
       rc, payload = run_scale_benchmark(args)
     except GateNotQualified as exc:
@@ -2472,6 +2828,32 @@ def main(argv: list[str]) -> int:
       print(json.dumps(payload, indent=2, sort_keys=True))
     return rc
   try:
+    if args.regression_gate:
+      budgets_path = resolve_regression_budgets_path(args.regression_budgets)
+      budgets = load_regression_budgets(budgets_path)
+      baseline_path = Path(args.regression_gate)
+      if not baseline_path.is_absolute():
+        baseline_path = Path.cwd() / baseline_path
+      if not baseline_path.is_file():
+        raise SetupError(f"regression baseline not found: {baseline_path}")
+      try:
+        baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
+      except (OSError, json.JSONDecodeError) as exc:
+        raise SetupError(
+            f"cannot read regression baseline {baseline_path}: {exc}") from exc
+      host = host_info()
+      host_qual = evaluate_regression_host(host, budgets)
+      base_fp = baseline.get("host_fingerprint")
+      cur_fp = host.get("fingerprint_sha256")
+      if (not host_qual["qualified"] or not base_fp or base_fp != cur_fp):
+        reasons = list(host_qual["reasons"])
+        if not base_fp or base_fp != cur_fp:
+          reasons.append(
+              f"host fingerprint mismatch: baseline {str(base_fp)[:16]} != "
+              f"current {str(cur_fp)[:16]}")
+        raise SetupError(
+            "pinned-host compile regression gate not-claimed: "
+            + "; ".join(reasons))
     rc, payload = run_benchmark(args)
   except SetupError as exc:
     print(f"compile-bench: error: {exc}", file=sys.stderr)
@@ -2484,6 +2866,11 @@ def main(argv: list[str]) -> int:
   if args.json:
     write_json(args.json, payload)
     print_summary(payload)
+    if "regression_gate" in payload:
+      gate = payload["regression_gate"]
+      print(f"regression gate: {gate['status']} "
+            f"(claimed={str(gate['claimed']).lower()}, "
+            f"failures={len(gate['failures'])})")
   else:
     print(json.dumps(payload, indent=2, sort_keys=True))
   return rc

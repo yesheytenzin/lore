@@ -146,7 +146,8 @@ RULES: list[tuple[str, str, str, str]] = [
         r"get_bool|get_bool_at|get_path_i64|get_path_f64|get_path_bool|"
         r"entry_i64|entry_f64|entry_bool|entry_str|entry_multiline_str|"
         r"entry_hex_i64|entry_oct_i64|entry_bin_i64|format_hex_i64|"
-        r"format_oct_i64|format_bin_i64|dom_total_text_bytes)$",
+        r"format_oct_i64|format_bin_i64|dom_total_text_bytes|"
+        r"dom_table_put_bool|dom_array_append_bool)$",
         "typed-toml-value",
         "Typed TOML parse/accessor/serializer helper; TOML scalar kinds are "
         "concrete (i64/f64/bool/string/integer radix) and the generic AST "
@@ -172,15 +173,15 @@ RULES: list[tuple[str, str, str, str]] = [
     ),
     (
         "net",
-        r"^(parse|format)_ipv(4|6)$",
+        r"^(parse|format|resolve)_ipv(4|6)$",
         "ip-address-parser",
-        "IPv4 dotted-quad and IPv6 colon-hex parser/formatters; the `4`/`6` is the address-family width, not fixed arity, and DNS names are explicitly unsupported.",
+        "IPv4 dotted-quad and IPv6 colon-hex parser/formatters/resolvers; the `4`/`6` is the address-family width, not fixed arity, and DNS names are explicitly unsupported by the strict numeric parsers.",
     ),
     (
         "net",
-        r"^(socket|bind|connect|send_to|recv_from)_v6$",
+        r"^(socket|bind|connect|send_to|recv_from)_v6$|^dns_config_add_server_v6$",
         "ipv6-socket-family",
-        "Explicit AF_INET6/dual-stack socket family variant; the `v6` suffix names the address family rather than an arity, and the existing IPv4 APIs remain unchanged.",
+        "Explicit AF_INET6/dual-stack socket or nameserver family variant; the `v6` suffix names the address family rather than an arity, and the existing IPv4 APIs remain unchanged.",
     ),
     (
         "sync",

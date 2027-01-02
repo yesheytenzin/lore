@@ -222,9 +222,20 @@ static char *join2(const char *a, const char *b) {
   return out;
 }
 
+static _Thread_local LangLoaderReadFn g_loader_read_hook = NULL;
+static _Thread_local void *g_loader_read_hook_ud = NULL;
+
+void lang_loader_set_read_hook(LangLoaderReadFn fn, void *ud) {
+  g_loader_read_hook = fn;
+  g_loader_read_hook_ud = ud;
+}
+
 static int read_file(const char *path, char **out_buf, size_t *out_len) {
   *out_buf = NULL;
   *out_len = 0;
+  if (g_loader_read_hook != NULL) {
+    return g_loader_read_hook(g_loader_read_hook_ud, path, out_buf, out_len);
+  }
   FILE *f = fopen(path, "rb");
   if (f == NULL) {
     return -1;

@@ -1,0 +1,32 @@
+fn main() -> i32 {
+  if hex_encode("Az") != "417a" {
+    return 1;
+  }
+  if hex_decode("417a") != "Az" {
+    return 2;
+  }
+  if !is_hex_string("00ff") || is_hex_string("0") {
+    return 3;
+  }
+  if base64_encode("Man") != "TWFu" {
+    return 4;
+  }
+  if base64_decode("TWFu") != "Man" {
+    return 5;
+  }
+  if base64_encode("M") != "TQ==" {
+    return 6;
+  }
+  if base64_decode("TWE=") != "Ma" {
+    return 7;
+  }
+  if url_encode("a b") != "a%20b" {
+    return 8;
+  }
+  if url_decode("a%20b") != "a b" {
+    return 9;
+  }
+  print_str("stdlib-ok");
+  print_nl();
+  return 0;
+}

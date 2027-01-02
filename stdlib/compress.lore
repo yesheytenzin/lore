@@ -3680,13 +3680,13 @@ fn zstd_block_header(block_type: u64, size: usize, last: bool) -> str {
   return str_concat(out, encoding::byte_to_str(((h >> 16u64) & 255u64) as u8));
 }
 
-struct ZstdFseTable {
+pub struct ZstdFseTable {
   valid: bool,
   log: i32,
   cells: i32[512],
 }
 
-struct ZstdHuffTable {
+pub struct ZstdHuffTable {
   valid: bool,
   log: i32,
   counts: i32[16],
@@ -3695,7 +3695,7 @@ struct ZstdHuffTable {
   symbols: i32[256],
 }
 
-struct ZstdState {
+pub struct ZstdState {
   rep1: usize,
   rep2: usize,
   rep3: usize,
@@ -5171,7 +5171,7 @@ fn zstd_content_checksum(s: str) -> u32 {
   return (zstd_xxh64(s) & 4294967295u64) as u32;
 }
 
-struct ZstdEncHash {
+pub struct ZstdEncHash {
   slots: i32[2048],
 }
 
@@ -5540,7 +5540,7 @@ fn zstd_of_sym(off: usize) -> i32 {
   return 31;
 }
 
-struct ZstdRepeatState {
+pub struct ZstdRepeatState {
   rep1: usize,
   rep2: usize,
   rep3: usize,
@@ -5863,4 +5863,493 @@ pub fn zstd_decompress_dict_checked(s: str, dict: str) -> CompressResult {
 /// True when `zstd_decompress(zstd_compress(s)) == s` for the bounded subset.
 pub fn zstd_roundtrips(s: str) -> bool {
   return zstd_decompress(zstd_compress(s)) == s;
+}
+
+// ---- Streaming zstd encoder/decoder -------------------------------------
+
+/// Incremental zstd compressor state. `update` buffers input and emits one
+/// non-final 8192-byte compressed block whenever a full block is available,
+/// keeping a 65536-byte rolling history and repeat-offset state across
+/// blocks. The frame header has no frame-content-size field and no content
+/// checksum (the single-segment size/checksum form remains the one-shot API).
+/// `output` exposes complete bytes emitted so far; `final` appends the final
+/// block (possibly empty) and returns the complete deterministic frame.
+pub struct ZstdEncoder {
+  out: str,
+  hist: str,
+  pending: str,
+  hash: ZstdEncHash,
+  reps: ZstdRepeatState,
+  error: i32,
+}
+
+fn zstd_enc_hash_init(hist: str) -> ZstdEncHash {
+  ZstdEncHash h = ZstdEncHash(zstd_zero_2048());
+  view mut ZstdEncHash hv = &mut h;
+  i32 n = str_len(hist) as i32;
+  i32 p = 0;
+  while p + 3 <= n {
+    i32 slot = zstd_hash_slot(hist, p as usize);
+    (*hv).slots[slot] = p + 1;
+    p = p + 1;
+  }
+  return h;
+}
+
+/// Fresh streaming zstd compressor state (empty frame written at init).
+pub fn zstd_encoder_init() -> ZstdEncoder {
+  str hdr = encoding::byte_to_str(40u8);
+  hdr = str_concat(hdr, encoding::byte_to_str(181u8));
+  hdr = str_concat(hdr, encoding::byte_to_str(47u8));
+  hdr = str_concat(hdr, encoding::byte_to_str(253u8));
+  // Frame_Header_Descriptor: FCS_Flag=0, Single_Segment=0, Checksum=0,
+  // Dict_ID=0; Window_Descriptor=48 encodes 65536-byte window.
+  hdr = str_concat(hdr, encoding::byte_to_str(0u8));
+  hdr = str_concat(hdr, encoding::byte_to_str(48u8));
+  return ZstdEncoder(hdr, "", "", zstd_enc_hash_init(""),
+                     ZstdRepeatState(1usize, 4usize, 8usize), COMPRESS_OK);
+}
+
+/// Streaming zstd compressor initialized with a raw-content dictionary prefix
+/// (only its last 65536 bytes enter the rolling history; dictionaries larger
+/// than `ZSTD_DICT_MAX` set sticky `COMPRESS_ERR_UNSUPPORTED`).
+pub fn zstd_encoder_init_dict(dict: str) -> ZstdEncoder {
+  ZstdEncoder base = zstd_encoder_init();
+  if str_len(dict) > ZSTD_DICT_MAX {
+    base.error = COMPRESS_ERR_UNSUPPORTED;
+    base.out = "";
+    return base;
+  }
+  usize dn = str_len(dict);
+  str keep = "";
+  if dn > ZSTD_ENC_WINDOW {
+    keep = slice_fast(dict, dn - ZSTD_ENC_WINDOW, ZSTD_ENC_WINDOW);
+  } else {
+    keep = dict;
+  }
+  ZstdEncHash h = zstd_enc_hash_init(keep);
+  base.hist = keep;
+  base.hash = h;
+  return base;
+}
+
+/// Sticky streaming encoder error (`COMPRESS_OK` while usable).
+pub fn zstd_encoder_error(enc: ZstdEncoder) -> i32 {
+  return enc.error;
+}
+
+fn zstd_encoder_emit(enc0: ZstdEncoder, block: str, last: bool) -> ZstdEncoder {
+  ZstdEncoder e = enc0;
+  str combined = str_concat(e.hist, block);
+  usize start = str_len(e.hist);
+  usize end = start + str_len(block);
+  ZstdEncHash hash_local = e.hash;
+  ZstdRepeatState reps_local = e.reps;
+  view mut ZstdEncHash hv = &mut hash_local;
+  view mut ZstdRepeatState rv = &mut reps_local;
+  ZstdEncodedBlock b = zstd_encode_block(combined, start, end, hv, rv);
+  e.hash = hash_local;
+  e.reps = reps_local;
+  e.out = str_concat(e.out, zstd_block_header(b.block_type as u64,
+                                             b.block_size, last));
+  e.out = str_concat(e.out, b.payload);
+  usize total = str_len(combined);
+  if total > ZSTD_ENC_WINDOW {
+    usize drop_n = total - ZSTD_ENC_WINDOW;
+    i32 k = 0;
+    while k < ZSTD_ENC_HASH_SIZE {
+      i32 v = e.hash.slots[k];
+      if v > 0 {
+        if v <= (drop_n as i32) {
+          e.hash.slots[k] = 0;
+        } else {
+          e.hash.slots[k] = v - (drop_n as i32);
+        }
+      }
+      k = k + 1;
+    }
+    e.hist = slice_fast(combined, drop_n, ZSTD_ENC_WINDOW);
+  } else {
+    e.hist = combined;
+  }
+  return e;
+}
+
+/// Feed an input chunk into a streaming zstd compressor, emitting one
+/// non-final block for each complete 8192-byte block available. The returned
+/// state contains all emitted bytes in `output` and retains at most one
+/// partial block plus the rolling 65536-byte history.
+pub fn zstd_encoder_update(enc: ZstdEncoder, data: str) -> ZstdEncoder {
+  if enc.error != COMPRESS_OK { return enc; }
+  if str_len(data) == 0usize { return enc; }
+  ZstdEncoder e = enc;
+  e.pending = str_concat(e.pending, data);
+  while str_len(e.pending) >= ZSTD_ENC_BLOCK_SIZE {
+    str block = slice_fast(e.pending, 0usize, ZSTD_ENC_BLOCK_SIZE);
+    usize pn = str_len(e.pending);
+    e.pending = slice_fast(e.pending, ZSTD_ENC_BLOCK_SIZE,
+                           pn - ZSTD_ENC_BLOCK_SIZE);
+    e = zstd_encoder_emit(e, block, false);
+  }
+  return e;
+}
+
+/// Complete bytes emitted so far by a streaming zstd compressor (a prefix of
+/// the final frame).
+pub fn zstd_encoder_output(enc: ZstdEncoder) -> str {
+  return enc.out;
+}
+
+/// Finalize a streaming zstd compressor, emitting the remaining pending bytes
+/// as the final block (or an empty final block) and returning the complete
+/// frame. Fails closed to `""` when the state has a sticky error.
+pub fn zstd_encoder_final(enc: ZstdEncoder) -> str {
+  if enc.error != COMPRESS_OK { return ""; }
+  ZstdEncoder e = enc;
+  str block = e.pending;
+  e.pending = "";
+  e = zstd_encoder_emit(e, block, true);
+  return e.out;
+}
+
+struct ZstdHeaderParse {
+  need: bool,
+  ok: bool,
+  error: i32,
+  used: usize,
+  window: usize,
+  fcs: u64,
+  has_fcs: bool,
+  has_checksum: bool,
+}
+
+fn zstd_header_need() -> ZstdHeaderParse {
+  return ZstdHeaderParse(true, false, COMPRESS_OK, 0usize, 0usize, 0u64,
+                         false, false);
+}
+
+fn zstd_header_fail(error: i32) -> ZstdHeaderParse {
+  return ZstdHeaderParse(false, false, error, 0usize, 0usize, 0u64,
+                         false, false);
+}
+
+fn zstd_stream_parse_header(s: str) -> ZstdHeaderParse {
+  usize n = str_len(s);
+  if n < 5usize { return zstd_header_need(); }
+  usize used = 4usize;
+  u8 fhd = s[used];
+  used = used + 1usize;
+  if (fhd & 8u8) != 0u8 || (fhd & 16u8) != 0u8 {
+    return zstd_header_fail(COMPRESS_ERR_MALFORMED);
+  }
+  i32 fcs_flag = ((fhd >> 6u8) & 3u8) as i32;
+  bool single = (fhd & 32u8) != 0u8;
+  bool has_checksum = (fhd & 4u8) != 0u8;
+  i32 dict_flag = (fhd & 3u8) as i32;
+  u64 window_size = 0u64;
+  if !single {
+    if used >= n { return zstd_header_need(); }
+    u8 wd = s[used];
+    used = used + 1usize;
+    i32 wlog = 10 + ((wd >> 3u8) as i32);
+    u64 wbase = 1u64 << (wlog as u64);
+    window_size = wbase + ((wbase >> 3u64) * ((wd & 7u8) as u64));
+  }
+  if dict_flag != 0 {
+    i32 dsize = 1;
+    if dict_flag == 2 { dsize = 2; }
+    else if dict_flag == 3 { dsize = 4; }
+    if used + (dsize as usize) > n { return zstd_header_need(); }
+    u64 dict_id = 0u64;
+    i32 di = 0;
+    while di < dsize {
+      dict_id = dict_id | ((s[used + (di as usize)] as u64) <<
+                           ((di * 8) as u64));
+      di = di + 1;
+    }
+    if dict_id != 0u64 {
+      return zstd_header_fail(COMPRESS_ERR_DICTIONARY);
+    }
+    return zstd_header_fail(COMPRESS_ERR_MALFORMED);
+  }
+  bool has_fcs = true;
+  i32 fcs_size = 0;
+  if fcs_flag == 0 {
+    if single { fcs_size = 1; } else { has_fcs = false; }
+  } else if fcs_flag == 1 {
+    fcs_size = 2;
+  } else if fcs_flag == 2 {
+    fcs_size = 4;
+  } else {
+    fcs_size = 8;
+  }
+  u64 fcs = 0u64;
+  if has_fcs {
+    if used + (fcs_size as usize) > n { return zstd_header_need(); }
+    i32 fi = 0;
+    while fi < fcs_size {
+      fcs = fcs | ((s[used + (fi as usize)] as u64) << ((fi * 8) as u64));
+      fi = fi + 1;
+    }
+    if fcs_flag == 1 { fcs = fcs + 256u64; }
+    used = used + (fcs_size as usize);
+  }
+  if single { window_size = fcs; }
+  return ZstdHeaderParse(false, true, COMPRESS_OK, used,
+                         window_size as usize, fcs, has_fcs, has_checksum);
+}
+
+/// Incremental zstd decompressor state over one or more concatenated frames
+/// and/or skippable frames. `update` parses complete headers/blocks as bytes
+/// arrive, retaining frame history/Huffman/FSE tables, repeat offsets and
+/// unprocessed partial header/block bytes across calls; decoded output for
+/// every completed block is available immediately through output. Malformed
+/// input, truncation, dictionary ids, checksum mismatches and trailing bytes
+/// are reported with the same explicit `COMPRESS_ERR_*` codes as the one-shot
+/// API.
+pub struct ZstdDecoder {
+  buf: str,
+  dict: str,
+  out: str,
+  frame_buf: str,
+  state: ZstdState,
+  phase: i32,
+  error: i32,
+  frames: i32,
+  has_fcs: bool,
+  fcs: u64,
+  total: u64,
+  has_checksum: bool,
+  dlen: usize,
+}
+
+/// Fresh streaming zstd decompressor state without a dictionary.
+pub fn zstd_decoder_init() -> ZstdDecoder {
+  return ZstdDecoder("", "", "", "", zstd_state_new(0usize, 0usize), 0,
+                     COMPRESS_OK, 0, false, 0u64, 0u64, false, 0usize);
+}
+
+/// Fresh streaming zstd decompressor state using raw-content dictionary bytes
+/// as frame history (dictionaries larger than `ZSTD_DICT_MAX` fail closed
+/// with `COMPRESS_ERR_UNSUPPORTED`).
+pub fn zstd_decoder_init_dict(dict: str) -> ZstdDecoder {
+  ZstdDecoder d = zstd_decoder_init();
+  if str_len(dict) > ZSTD_DICT_MAX {
+    d.error = COMPRESS_ERR_UNSUPPORTED;
+    d.phase = 4;
+    return d;
+  }
+  d.dict = dict;
+  return d;
+}
+
+fn zstd_decoder_set_error(dec0: ZstdDecoder, error: i32) -> ZstdDecoder {
+  ZstdDecoder d = dec0;
+  d.error = error;
+  d.phase = 4;
+  return d;
+}
+
+/// Feed one compressed chunk into a streaming zstd decompressor and decode all
+/// complete frames/blocks currently available.
+pub fn zstd_decoder_update(dec: ZstdDecoder, data: str) -> ZstdDecoder {
+  if dec.phase == 4 { return dec; }
+  ZstdDecoder d = dec;
+  if str_len(data) > 0usize {
+    d.buf = str_concat(d.buf, data);
+  }
+  bool running = true;
+  while running && d.phase != 4 {
+    usize bn = str_len(d.buf);
+    if d.phase == 0 {
+      if bn < 4usize {
+        running = false;
+      } else if zstd_is_skippable_magic(d.buf, 0usize) {
+        if bn < 8usize {
+          running = false;
+        } else {
+          u32 skip_size = read_u32_le(d.buf, 4usize);
+          usize need = 8usize + (skip_size as usize);
+          if bn < need {
+            running = false;
+          } else {
+            d.buf = slice_fast(d.buf, need, bn - need);
+            d.frames = d.frames + 1;
+          }
+        }
+      } else if zstd_is_frame_magic(d.buf, 0usize) {
+        ZstdHeaderParse hp = zstd_stream_parse_header(d.buf);
+        if hp.need {
+          running = false;
+        } else if !hp.ok {
+          d = zstd_decoder_set_error(d, hp.error);
+        } else {
+          d.dlen = str_len(d.dict);
+          d.state = zstd_state_new(hp.window, d.dlen);
+          d.frame_buf = d.dict;
+          d.total = 0u64;
+          d.has_fcs = hp.has_fcs;
+          d.fcs = hp.fcs;
+          d.has_checksum = hp.has_checksum;
+          d.buf = slice_fast(d.buf, hp.used, bn - hp.used);
+          d.phase = 1;
+        }
+      } else {
+        if d.frames == 0 {
+          d = zstd_decoder_set_error(d, COMPRESS_ERR_MALFORMED);
+        } else {
+          d = zstd_decoder_set_error(d, COMPRESS_ERR_TRAILING);
+        }
+      }
+    } else if d.phase == 1 {
+      if bn < 3usize {
+        running = false;
+      } else {
+        u64 h = (d.buf[0] as u64) | ((d.buf[1] as u64) << 8u64) |
+                ((d.buf[2] as u64) << 16u64);
+        bool last = (h & 1u64) != 0u64;
+        i32 btype = ((h >> 1u64) & 3u64) as i32;
+        usize bsize = (h >> 3u64) as usize;
+        if bsize > ZSTD_BLOCK_MAX {
+          d = zstd_decoder_set_error(d, COMPRESS_ERR_MALFORMED);
+        } else if btype == 0 {
+          if bn < 3usize + bsize {
+            running = false;
+          } else {
+            usize before = str_len(d.frame_buf) - d.dlen;
+            d.frame_buf = str_concat(d.frame_buf,
+                                     slice_fast(d.buf, 3usize, bsize));
+            usize after = str_len(d.frame_buf) - d.dlen;
+            d.out = str_concat(d.out,
+                               slice_fast(d.frame_buf, d.dlen + before,
+                                          after - before));
+            d.total = d.total + (bsize as u64);
+            d.buf = slice_fast(d.buf, 3usize + bsize,
+                               bn - 3usize - bsize);
+            if last { d.phase = 2; }
+          }
+        } else if btype == 1 {
+          if bn < 4usize {
+            running = false;
+          } else {
+            usize before = str_len(d.frame_buf) - d.dlen;
+            u8 rb = d.buf[3usize];
+            str rep = repeat_byte(rb, bsize);
+            d.frame_buf = str_concat(d.frame_buf, rep);
+            usize after = str_len(d.frame_buf) - d.dlen;
+            d.out = str_concat(d.out,
+                               slice_fast(d.frame_buf, d.dlen + before,
+                                          after - before));
+            d.total = d.total + (bsize as u64);
+            d.buf = slice_fast(d.buf, 4usize, bn - 4usize);
+            if last { d.phase = 2; }
+          }
+        } else if btype == 2 {
+          if bn < 3usize + bsize {
+            running = false;
+          } else {
+            usize before = str_len(d.frame_buf) - d.dlen;
+            ZstdBlockDecode bd = zstd_decode_compressed_block(
+              slice_fast(d.buf, 3usize, bsize), d.frame_buf, &mut d.state);
+            if !bd.ok {
+              d = zstd_decoder_set_error(d, bd.error);
+            } else {
+              d.frame_buf = bd.data;
+              usize after = str_len(d.frame_buf) - d.dlen;
+              d.out = str_concat(d.out,
+                                 slice_fast(d.frame_buf, d.dlen + before,
+                                            after - before));
+              d.total = d.total + ((after - before) as u64);
+              d.buf = slice_fast(d.buf, 3usize + bsize,
+                                 bn - 3usize - bsize);
+              if last { d.phase = 2; }
+            }
+          }
+        } else {
+          d = zstd_decoder_set_error(d, COMPRESS_ERR_MALFORMED);
+        }
+      }
+    } else if d.phase == 2 {
+      if d.has_fcs && d.total != d.fcs {
+        d = zstd_decoder_set_error(d, COMPRESS_ERR_MALFORMED);
+      } else if d.has_checksum {
+        if str_len(d.buf) < 4usize {
+          running = false;
+        } else {
+          u32 want = read_u32_le(d.buf, 0usize);
+          str content = slice_fast(d.frame_buf, d.dlen, d.total as usize);
+          if zstd_content_checksum(content) != want {
+            d = zstd_decoder_set_error(d, COMPRESS_ERR_CHECKSUM);
+          } else {
+            d.buf = slice_fast(d.buf, 4usize, str_len(d.buf) - 4usize);
+            d.frames = d.frames + 1;
+            d.phase = 0;
+          }
+        }
+      } else {
+        d.frames = d.frames + 1;
+        d.phase = 0;
+      }
+    } else {
+      d = zstd_decoder_set_error(d, COMPRESS_ERR_MALFORMED);
+    }
+  }
+  return d;
+}
+
+/// Decoded bytes available so far from a streaming zstd decompressor (a
+/// deterministic prefix of the final output, emitted per completed block).
+pub fn zstd_decoder_output(dec: ZstdDecoder) -> str {
+  return dec.out;
+}
+
+/// Explicit streaming zstd error status (`COMPRESS_OK` until a failure).
+pub fn zstd_decoder_error(dec: ZstdDecoder) -> i32 {
+  if dec.phase == 4 { return dec.error; }
+  return COMPRESS_OK;
+}
+
+fn zstd_decoder_result(dec: ZstdDecoder) -> CompressResult {
+  if dec.phase == 4 {
+    return CompressResult(dec.out, false, dec.error);
+  }
+  if dec.phase == 0 {
+    usize bn = str_len(dec.buf);
+    if bn == 0usize {
+      if dec.frames > 0 {
+        return CompressResult(dec.out, true, COMPRESS_OK);
+      }
+      return CompressResult(dec.out, false, COMPRESS_ERR_TRUNCATED);
+    }
+    if bn < 4usize {
+      if zstd_is_magic_prefix(dec.buf, 0usize) {
+        return CompressResult(dec.out, false, COMPRESS_ERR_TRUNCATED);
+      }
+      if dec.frames > 0 {
+        return CompressResult(dec.out, false, COMPRESS_ERR_TRAILING);
+      }
+      return CompressResult(dec.out, false, COMPRESS_ERR_TRUNCATED);
+    }
+    return CompressResult(dec.out, false, COMPRESS_ERR_TRAILING);
+  }
+  return CompressResult(dec.out, false, COMPRESS_ERR_TRUNCATED);
+}
+
+/// Finalize a streaming zstd decompressor; returns the full decoded output or
+/// `""` on malformed/truncated input, dictionary/checksum failure or trailing
+/// bytes (use `zstd_decoder_output` for the decoded prefix).
+pub fn zstd_decoder_final(dec: ZstdDecoder) -> str {
+  CompressResult r = zstd_decoder_result(dec);
+  if !r.ok { return ""; }
+  return r.data;
+}
+
+/// Validate a completed streaming zstd decompressor state.
+pub fn zstd_decoder_is_valid(dec: ZstdDecoder) -> bool {
+  return zstd_decoder_result(dec).ok;
+}
+
+/// Finalize a streaming zstd decompressor with an explicit status code.
+pub fn zstd_decoder_finish(dec: ZstdDecoder) -> CompressResult {
+  return zstd_decoder_result(dec);
 }

@@ -51,6 +51,8 @@ def minI64 : Int := -(2 ^ 63)
 
 def trapExitCode : Nat := 101
 def fatalExitCode : Nat := 1
+def abiVersion : Nat := 6
+def futexWakeOp : Nat := 1
 
 def heapAlignment : Nat := 16
 def heapHeaderBytes : Nat := 16
@@ -467,6 +469,7 @@ def handleAccept
 inductive Arch where
   | x86_64
   | arm64
+  | riscv64
   deriving DecidableEq, BEq, Repr, Inhabited
 
 structure AbiLayout where
@@ -509,6 +512,19 @@ def abiLayout : Arch → AbiLayout
         strFirstRegs := ["x0", "x1"]
         strSecondRegs := ["x2", "x3"]
         strReturnRegs := ["x0", "x1"] }
+  | .riscv64 =>
+      { argRegs := ["a0", "a1", "a2", "a3", "a4", "a5", "a6", "a7"]
+        retReg := "a0"
+        calleeSaved := ["s0", "s1", "s2", "s3", "s4", "s5",
+                        "s6", "s7", "s8", "s9", "s10", "s11"]
+        stackAlign := 16
+        syscallNrReg := "a7"
+        syscallArgRegs := ["a0", "a1", "a2", "a3", "a4", "a5"]
+        syscallRetReg := "a0"
+        syscallInstr := "ecall"
+        strFirstRegs := ["a0", "a1"]
+        strSecondRegs := ["a2", "a3"]
+        strReturnRegs := ["a0", "a1"] }
 
 def argRegAt (arch : Arch) (i : Nat) : Option String :=
   (abiLayout arch).argRegs[i]?
@@ -605,6 +621,33 @@ def syscallNumber : Arch → Syscall → Option Nat
   | .arm64, .tgkill => some 131
   | .arm64, .getpid => some 172
   | .arm64, .madvise => some 233
+  | .riscv64, .read => some 63
+  | .riscv64, .write => some 64
+  | .riscv64, .close => some 57
+  | .riscv64, .lseek => some 62
+  | .riscv64, .access => none
+  | .riscv64, .faccessat => some 48
+  | .riscv64, .getcwd => some 17
+  | .riscv64, .chdir => some 49
+  | .riscv64, .unlink => some 35
+  | .riscv64, .openat => some 56
+  | .riscv64, .mmap => some 222
+  | .riscv64, .mprotect => some 226
+  | .riscv64, .munmap => some 215
+  | .riscv64, .schedYield => some 124
+  | .riscv64, .nanosleep => some 101
+  | .riscv64, .clone => some 220
+  | .riscv64, .exit => some 93
+  | .riscv64, .exitGroup => some 94
+  | .riscv64, .archPrctl => none
+  | .riscv64, .clockGettime => some 113
+  | .riscv64, .clockNanosleep => some 115
+  | .riscv64, .gettid => some 178
+  | .riscv64, .futex => some 98
+  | .riscv64, .rtSigaction => some 134
+  | .riscv64, .tgkill => some 131
+  | .riscv64, .getpid => some 172
+  | .riscv64, .madvise => some 233
 
 inductive SyscallReturn where
   | value (raw : Int)

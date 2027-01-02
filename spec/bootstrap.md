@@ -12,34 +12,43 @@ borrow/linear/cleanup checker, bounded contract checker for `requires`/
 `ensures`/`assert` with `contract_check` IR lowering, canonical AST JSON,
 canonical token source, checked/typed AST JSON, lowered stack-IR JSON,
 deterministic registered diagnostics `E0001`/`E0002`/`E0100`/`E0200`/
-`E0201`/`E0301`–`E0305` and IR `R0004` trap semantics) and a Lore-written
+`E0201`/`E0301`–`E0305` and IR `R0004` trap semantics), a Lore-written
 static x86-64 ELF64 backend (`bootstrap/src/backend_x64.lore`) for the
 bounded scalar/string/struct/fixed-array/view/ownership/call/contract IR
-subset plus `os_args_count`/`os_arg`/`os_file_exists`/`os_file_size`/
-`os_file_read`/`encoding::byte_to_str` exist under `bootstrap/` with the
+subset plus bitwise/shift operators and `os_args_count`/`os_arg`/
+`os_file_exists`/`os_file_size`/`os_file_read`/`encoding::byte_to_str`, and
+two Lore-written stage1 artifact drivers exist under `bootstrap/` with the
 pinned offline receipt gate `make bootstrap-check`. The backend emits
 deterministic static ELF bytes directly (no `cc`/`as`/`ld` or process spawn),
-rejects unsupported items/types/ops/builtins with `E0200`, and the ELF corpus
-is structurally validated and executed by an independent Python x86-64
-emulator (including `R0001` bounds and `R0008` read-only-view traps). Two
-Lore-written stage1 artifact drivers (`bootstrap/src/stage1_driver.lore` for
-canonical AST/IR and fixpoint checks, and
-`bootstrap/src/stage1_elf_driver.lore` for static ELF64 structure and fixpoint
-checks) are compiled by the Lore-written stage0+backend_x64 pipeline and
-executed under the same independent emulator with an offline virtual file
-table; they check the canonical AST/IR/ELF artifacts for the corpus and
-driver self-source with deterministic fixpoint equality. See
-`docs/bootstrap.md` for the exact supported subset (including fixed arrays,
-explicit local `move`, `linear` locals, local `view`/`view mut` borrows, LIFO
-`defer` lowering, and bounded pure function contracts/`assert`), artifact/ELF-
-fixpoint and VM-native parity evidence, and explicit gaps (lexical view loans
-rather than NLL, no implicit non-Copy moves/partial moves, no
-`errdefer`/error propagation or `drop`-decl checking, no
-`invariant`/`decreases`/loop/refinement contracts or impure/generic contract
-expressions, no generics/traits, no heap reclamation/drop or runtime `R0007`
-view descriptors in the ELF backend, no full self-hosted stage1/stage2
-compiler binaries, and dual stdlib compilation).
-
+uses a deterministic blob/chunk-backed table and text builder so the full
+stage0/backend self-sources compile, rejects unsupported items/types/ops/
+builtins with `E0200`, and the ELF corpus is structurally validated and
+executed by an independent Python x86-64 emulator (including `R0001` bounds,
+`R0008` read-only-view traps, bitwise/shift low-level opcodes, and lazy sparse
+large-bss regions). The Lore-written stage0 frontend and backend are compiled
+by the Lore pipeline from their full self-sources into real deterministic
+static Linux x86-64 ELF stage1 compiler binaries; native stage1 execution
+reproduces the pinned host stage0 artifacts for the full self-source/corpus/
+stdlib set, and stage1_backend reproduces both stage1 compiler ELFs
+byte-for-byte (stage2 == stage1 fixpoint, including the self-hosted stdlib
+bundle). The stage1 artifact drivers run under the independent emulator with
+an offline virtual file table for corpus and driver self-source artifacts,
+and the compiled stage1 frontend is independently emulator-validated on a
+tiny virtual source. Dual stdlib compilation is implemented for a documented
+bootstrap-visible subset (`bootstrap/stdlib/encoding.lore`, compiled by host,
+stage0 and stage1 with an emulated/native ELF self-test) while every full
+`stdlib/*.lore` file outside the subset fails closed with deterministic
+registered diagnostics and matching stage1 diagnostics. See `docs/bootstrap.md`
+for exact subset/semantics (including fixed arrays, explicit local `move`,
+`linear` locals, local `view`/`view mut` borrows, LIFO `defer` lowering,
+bitwise/shift operators, `pub` visibility markers, and bounded pure function
+contracts/`assert`), artifact/ELF-fixpoint, stage1/stage2 ELF-fixpoint and
+VM-native parity evidence, and explicit gaps (lexical view loans rather than
+NLL, no implicit non-Copy/partial moves, no `errdefer`/error propagation or
+`drop`-decl checking, no `invariant`/`decreases`/loop/refinement contracts or
+impure/generic contracts, no generics/traits, no heap reclamation/drop or
+runtime `R0007` view descriptors in the ELF backend, and full stdlib
+compilation outside the documented bootstrap-visible subset).
 ## §19.1 Bootstrap subset
 
 - Stage1+ compiler sources MUST be written in the **bootstrap subset**: a
@@ -79,13 +88,17 @@ compiler binaries, and dual stdlib compilation).
   implementation in `plan/04-compiler.md`, or pinned previous Lang release).
   Stage0 builds/checks the stage1 compiler from the bootstrap source tree
   using a pinned compiler version/target/toolchain, with deterministic flags
-  documented in the bootstrap receipt. The current lane additionally builds
-  the Lore-written `stage0` frontend/checker/IR lowerer, the bounded
-  Lore-written static x86-64 ELF64 backend, and two Lore-written stage1
-  artifact drivers (canonical AST/IR and static ELF64 fixpoint/structural
-  checks) compiled by that Lore pipeline and executed by the independent
-  Python emulator; it does not yet compile the full compiler source tree to a
-  stage1 compiler binary.
+  documented in the bootstrap receipt. The current lane builds the
+  Lore-written `stage0` frontend/checker/IR lowerer, the Lore-written static
+  x86-64 ELF64 backend, and two Lore-written stage1 artifact drivers
+  (canonical AST/IR and static ELF64 fixpoint/structural checks) compiled by
+  that Lore pipeline and executed by the independent Python emulator. The
+  full self-sources `bootstrap/src/stage0.lore` and
+  `bootstrap/src/backend_x64.lore` are also compiled by the Lore pipeline to
+  real static ELF stage1 compiler binaries; native stage1 execution matches
+  the host stage0 artifacts and stage1_backend reproduces the stage1 ELFs
+  byte-for-byte (`stage2 == stage1`), while `stage1_stage0` is additionally
+  validated in the independent emulator on a tiny virtual source.
 - **Stage1**: the Lang-written compiler compiled by stage0. Stage1 must run
   the full test suite used for compiler acceptance (unit/conformance/
   differential/verify gates as feasible), not just self-compile. Known
@@ -118,10 +131,15 @@ compiler binaries, and dual stdlib compilation).
   inspection artifacts under deterministic flags. The current stage0 gate
   already applies this artifact-fixpoint rule to canonical AST JSON,
   canonical source, checked/typed AST JSON, and bootstrap IR JSON across the
-  canonicalization chain, plus VM/native parity and byte-identical static ELF
+  canonicalization chain, plus native build/default-run parity and byte-identical static ELF
   emission across the canonical IR chain for the bounded ELF corpus (with
-  independent structural validation/emulation); self-hosted compiler binary
-  equality remains pending full backend IR coverage and a stage1 compiler.
+  independent structural validation/emulation). Stage1 compiler artifacts are
+  now emitted from the full self-sources by the Lore pipeline and checked with
+  native execution parity against host stage0 and byte-identical
+  stage1_backend(stage1_stage0_ir(source)) == stage1_compiler_elf(source)
+  (`stage2 == stage1`) for both self-sources and the bootstrap-visible stdlib
+  bundle; extending this to the complete production compiler outside the
+  closed subset remains open.
 - If a profile embeds unavoidable addresses (e.g. PIE/native code), the
   bootstrap gate uses the documented deterministic profile(s) (same as
   reproducibility tests in `plan/02-targets.md` §4 release-test) and compares
@@ -201,13 +219,17 @@ compiler binaries, and dual stdlib compilation).
   comparison → receipt generation, with deterministic flags and offline
   vendored inputs. Failure modes report stage and diff artifact paths. The
   current `make bootstrap-check` gate builds stage0 and `backend_x64` twice
-  byte-identically, verifies artifact fixpoints, VM/native parity, ELF
+  byte-identically, verifies artifact fixpoints, native build/default-run parity, ELF
   emission across the canonical IR chain, structural validation and
   independent emulator execution, exact trap/R0001/R0004/R0008 output, loud
   `E0200` rejection of malformed/unsupported IR, and runs the Lore-written
   stage1 artifact drivers under the independent emulator with an offline
-  virtual file table; full stage1/2/3 compilation remains gated on broader
-  backend coverage and a self-hosted compiler.
+  virtual file table, builds and natively runs self-hosted stage1 frontend/
+  backend ELF compilers with stage1/stage2 byte-identical fixpoint checks,
+  emulator-validates the stage1 frontend on a tiny virtual source, compiles
+  the bootstrap-visible stdlib subset through host/stage0/stage1 with
+  emulated ELF execution, and records deterministic fail-closed diagnostics
+  with stage1 parity for every full `stdlib/*.lore` file outside the subset.
 - The stage chain is exercised in CI on a bounded schedule/nightly (full
   LLVM/release variants may be lighter/fewer targets) and is a release gate
   before any self-hosted release. Timing/size metrics for self-hosted

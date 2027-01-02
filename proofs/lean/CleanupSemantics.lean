@@ -360,4 +360,52 @@ def cleanupStart : StepState :=
 #guard runSteps 10 cleanupStart =
   .done .normal [.deferRun 5, .dropLocal 1, .dropLocal 0, .dropField 0 0]
 
+
+/-! ## Fail-closed cleanup plan checker and repeat/loop expansion -/
+
+/-- Total step budget sufficient for a statement list of length `n` with
+`d` defers over `l` locals (one step per statement plus at most one normal
+fallthrough step and the cleaning phase). -/
+def planBudget (n d l : Nat) : Nat := n + 1 + (d + ((l + n) + 1))
+
+/-- Deterministically execute a cleanup plan with an explicit budget; results
+other than `.done` (trap, timeout, still running) are rejected. -/
+def runCleanupPlan (locals : List BindState) (defers : List Entry)
+    (stmts : List Stmt) : StepState :=
+  runSteps (planBudget stmts.length defers.length locals.length)
+    (.running stmts locals defers [])
+
+def checkCleanupPlan (locals : List BindState) (defers : List Entry)
+    (stmts : List Stmt) : Bool :=
+  match runCleanupPlan locals defers stmts with
+  | .done _ _ => true
+  | _ => false
+
+/-- Repeat a statement block `n` times (static unrolling model of a bounded
+loop/for-range without dynamic `break`; the source loop/break layer is
+modelled separately in `SourceTypeSystem`). -/
+def repeatStatements : Nat → List Stmt → List Stmt
+  | 0, _ => []
+  | n + 1, body => body ++ repeatStatements n body
+
+/-- Repeat a single statement `n` times. -/
+def repeatStatement (n : Nat) (stmt : Stmt) : List Stmt :=
+  List.replicate n stmt
+
+/-! ### Executable cleanup-plan checks -/
+
+#guard checkCleanupPlan [.live []] [] [.use 0, .exit .normal] = true
+#guard checkCleanupPlan [.live [], .uninit] [] [.move 0 1] = true
+#guard checkCleanupPlan [.live []] [] [.explicitDrop 0, .explicitDrop 0] = false
+#guard checkCleanupPlan [.live []] [] [.trapOp] = false
+#guard checkCleanupPlan [.live []] [] [.exit .earlyReturn] = true
+#guard checkCleanupPlan [.uninit, .live [.present, .present]] [] [.moveField 1 0 0] = true
+#guard checkCleanupPlan [.uninit, .live [.present, .present]] []
+  [.moveField 1 0 0, .use 1] = false
+#guard checkCleanupPlan [.live []] [{ id := 1, isErr := true }] [.exit .normal] = true
+#guard checkCleanupPlan [.live []] [{ id := 1, isErr := true }] [.exit .error] = true
+#guard (repeatStatement 3 .decl).length = 3
+#guard (repeatStatements 2 [.decl, .use 0]).length = 4
+#guard checkCleanupPlan [] [] (repeatStatement 4 .decl) = true
+
 end Lore.Cleanup

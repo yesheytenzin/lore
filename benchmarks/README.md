@@ -13,6 +13,7 @@ benchmarks/
   README.md                  this file
   METHODOLOGY.md             measurement, receipt, verdict, and waiver rules
   harness/
+    hostmeta.py              shared deterministic machine metadata + fingerprint
     bbench.py                timing/RSS harness -> JSON receipts (schema v1)
     bench_gate.py            receipt validator + runtime/memory budget gate
     test_bench_gate.py       stdlib unittest suite for bench_gate.py
@@ -26,6 +27,7 @@ benchmarks/
     scale_corpus.py          streaming deterministic synthetic package generator
                              (module/line control up to 100M LOC, no fixture)
     scale_budgets.json       claim thresholds + >=64-core host qualification
+    regression_budgets.json  same-host median/p95/variance/RSS regression budgets
     test_compile_bench.py    stdlib unittest suite
     toolchains.json          pinned gcc/clang/go/rustc/cargo/lang versions
     results/quick-seed1.json        recorded quick smoke receipt
@@ -45,6 +47,7 @@ benchmarks/
     launcher.c               static measurement parent (accurate child peak RSS)
     test_runtime_bench.py    stdlib unittest suite (pure + all-tool integration)
     toolchains.json          pinned lang/gcc/rustc/go/zig versions
+    regression_budgets.json  same-host median/p95/variance/RSS/allocation budgets
     results/quick-seed1.json recorded quick smoke receipt
     <workload>/              hello, compute, alloc, chain, sort, matmul, hash,
                              json, strbuild with lang/c/rust/go/zig impls,
@@ -68,7 +71,11 @@ benchmarks/
       median/p95/variance receipts, single/root/import/whitespace edit
       scenarios, Lore N-module parallel-build/1→N scaling receipts, `--status`
       JSON, and fail-loud missing/mismatched-tool errors (see
-      [`../docs/compile-bench.md`](../docs/compile-bench.md)).
+      [`../docs/compile-bench.md`](../docs/compile-bench.md)). Includes a
+      same-host regression baseline/gate (`--write-regression-baseline`,
+      `--regression-gate`, `regression_budgets.json`) using shared
+      deterministic machine metadata/fingerprints; no pinned-host baseline
+      is committed on the shared development host.
 - [x] `compile/test_compile_bench.py`: pure and real-tool integration tests.
 - [~] Compile-speed claim thresholds (`compile/scale_budgets.json`) and
       pinned-host gate (`--scale-gate`): implemented but not claimed; the
@@ -90,6 +97,9 @@ benchmarks/
       checks, `--status`, fail-loud prerequisites; see
       [`../docs/runtime-bench.md`](../docs/runtime-bench.md)). Recorded quick
       receipt (~100 s on the shared host): `runtime/results/quick-seed1.json`.
+      Also has same-host regression baseline/gate flags and
+      `runtime/regression_budgets.json` (median/p95/variance/RSS/alloc-byte
+      budgets) with deterministic machine metadata/fingerprints.
       Baseline passes the binary-size claim but **does not** meet the
       runtime/memory targets (no runtime/memory superiority claim).
 - [x] `scripts/perf-gate.py`: deterministic no-regression gate across

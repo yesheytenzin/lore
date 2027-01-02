@@ -14,7 +14,7 @@ fn show_parse(s: str) {
   print_nl();
 }
 
-fn main() -> i32 {
+fn main() -> i32 provide { net::Net } {
   show_parse("::");
   show_parse("::1");
   show_parse("0:0:0:0:0:0:0:0");

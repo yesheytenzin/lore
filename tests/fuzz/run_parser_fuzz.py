@@ -69,6 +69,8 @@ STDLIB_OK = "ok"
 C_HARNESS_SOURCES = (
     ["tests/fuzz/parser_fuzz_harness.c"]
     + sorted(glob.glob("src/frontend/*.c"))
+    + sorted(glob.glob("src/query/*.c"))
+    + sorted(glob.glob("src/store/*.c"))
     + sorted(glob.glob("src/ir/*.c"))
     + ["src/lsp/json.c"]
     + sorted(glob.glob("src/pkg/*.c"))

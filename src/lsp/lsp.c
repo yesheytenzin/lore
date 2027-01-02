@@ -6,9 +6,11 @@
 #include "../tools/fmt.h"
 #include "../tools/lint.h"
 #include "../query/qe.h"
+#include "../query/source_graph.h"
 #include "../store/sha256.h"
 #include "../store/store.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <limits.h>
 #include <poll.h>
@@ -128,6 +130,7 @@ typedef struct LspDoc {
   long long *sem_data;
   size_t sem_count;
   char *sem_result_id;
+  uint64_t generation; /* monotonic per-session edit revision */
 } LspDoc;
 
 typedef struct LspCancel {
@@ -174,6 +177,7 @@ typedef struct LspSummaryCache {
   uint64_t disk_errors;
   uint64_t disk_corrupt;
   char *disk_dir;
+  uint64_t disk_budget;
   int disk_error_logged;
 } LspSummaryCache;
 
@@ -217,6 +221,9 @@ typedef struct LspSession {
   Qe *qe;
   Store *qe_store;
   int qe_store_attempted;
+  LangSourceGraph *source_graph;
+  int owns_source_graph;
+  uint64_t generation_seq;
 } LspSession;
 
 static int lsp_cancelled(const LspSession *s) {
@@ -237,10 +244,13 @@ static LangModule *lsp_parse_cached(LspSession *s, const char *uri,
                                        const char *path_hint, int *out_ok);
 static void lsp_module_release(LspSession *s, LangModule *mod);
 static void lsp_cache_configure(LspSession *s);
+static void lsp_disk_budget_configure(LspSession *s);
 static void lsp_cache_free(LspSession *s);
 static void lsp_cache_invalidate_uri(LspSession *s, const char *uri);
 static int lsp_mkdir_p(const char *path);
 static void lsp_qe_free(LspSession *s);
+static Qe *lsp_qe_ensure(LspSession *s);
+static void lsp_source_graph_ensure(LspSession *s);
 
 typedef struct MsgList {
   char **items;
@@ -264,6 +274,9 @@ typedef struct DiagJob {
   size_t len;
   int has_version;
   long long version;
+  uint64_t generation;
+  LangSourceGraph *sgraph;
+  int owns_sgraph;
   LspCancel cancel;
   char *result_json;
   /* Snapshot of all open documents scheduled with this diagnostic job so
@@ -273,6 +286,12 @@ typedef struct DiagJob {
   size_t *snap_lens;
   size_t n_snap;
 } DiagJob;
+
+typedef struct RtGen {
+  char *uri;
+  uint64_t generation;
+  struct RtGen *next;
+} RtGen;
 
 struct LspRuntime {
   pthread_mutex_t mu;
@@ -296,6 +315,7 @@ struct LspRuntime {
   int bg_thread_started;
   pthread_t bg_thread;
   LspSession *session;
+  RtGen *gens;
 };
 
 static void doc_sem_cache_clear(LspDoc *doc) {
@@ -374,6 +394,7 @@ static int session_set_doc(LspSession *s, const char *uri,
     doc->len = len;
     doc->has_version = has_version;
     doc->version = version;
+    doc->generation = ++s->generation_seq;
     s->n_docs++;
     return 0;
   }
@@ -388,6 +409,7 @@ static int session_set_doc(LspSession *s, const char *uri,
     doc->has_version = 1;
     doc->version = version;
   }
+  doc->generation = ++s->generation_seq;
   return 0;
 }
 
@@ -819,6 +841,12 @@ static int publish_diagnostics(LspSession *s, LspDoc *doc, MsgList *out) {
   if (overlay_set_build(s, &ovs) != 0) {
     return -1;
   }
+  lsp_source_graph_ensure(s);
+  int sgraph_bound = 0;
+  if (s->source_graph != NULL) {
+    lang_sgraph_thread_bind(s->source_graph);
+    sgraph_bound = 1;
+  }
   char *lint_path = uri_to_path(doc->uri);
   const char *lint_file = lint_path != NULL ? lint_path : doc->uri;
   LangDiag diag;
@@ -858,6 +886,9 @@ static int publish_diagnostics(LspSession *s, LspDoc *doc, MsgList *out) {
     }
   }
   if (lsp_cancelled(s)) {
+    if (sgraph_bound) {
+      lang_sgraph_thread_unbind();
+    }
     overlay_set_free(&ovs);
     free(lint_path);
     return -1;
@@ -867,14 +898,18 @@ static int publish_diagnostics(LspSession *s, LspDoc *doc, MsgList *out) {
   size_t n_findings = 0;
   LangDiag lint_diag;
   lang_diag_init(&lint_diag);
-  if (lang_lint_findings_overlay(doc->text, doc->len, lint_file, ovs.items,
-                                 ovs.count, &findings, &n_findings,
-                                 &lint_diag) != 0) {
+  int lrc_lint = lang_lint_findings_overlay_cancellable(
+      doc->text, doc->len, lint_file, ovs.items, ovs.count, &findings,
+      &n_findings, &lint_diag, lsp_fmt_cancelled, s);
+  if (sgraph_bound) {
+    lang_sgraph_thread_unbind();
+  }
+  if (lrc_lint != 0) {
     n_findings = 0;
   }
   overlay_set_free(&ovs);
   free(lint_path);
-  if (lsp_cancelled(s)) {
+  if (lrc_lint == 2 || lsp_cancelled(s)) {
     lang_lint_findings_free(findings, n_findings);
     return -1;
   }
@@ -1052,6 +1087,7 @@ static int runtime_schedule_diag(LspSession *s, const LspDoc *doc) {
   if (s == NULL || s->runtime == NULL || doc == NULL) {
     return -1;
   }
+  lsp_source_graph_ensure(s);
   DiagJob *job = (DiagJob *)calloc(1u, sizeof(DiagJob));
   if (job == NULL) {
     return -1;
@@ -1061,6 +1097,9 @@ static int runtime_schedule_diag(LspSession *s, const LspDoc *doc) {
   job->len = doc->len;
   job->has_version = doc->has_version;
   job->version = doc->version;
+  job->generation = doc->generation;
+  job->sgraph = s->source_graph;
+  job->owns_sgraph = 0;
   atomic_init(&job->cancel.flag, 0);
   if (job->uri == NULL || job->text == NULL) {
     diag_job_free(job);
@@ -1092,6 +1131,28 @@ static int runtime_schedule_diag(LspSession *s, const LspDoc *doc) {
     pthread_mutex_unlock(&rt->mu);
     diag_job_free(job);
     return 0;
+  }
+  {
+    RtGen *g = rt->gens;
+    while (g != NULL && g->uri != NULL && strcmp(g->uri, doc->uri) != 0) {
+      g = g->next;
+    }
+    if (g == NULL) {
+      g = (RtGen *)calloc(1, sizeof(RtGen));
+      if (g != NULL) {
+        g->uri = dup_bytes(doc->uri, strlen(doc->uri));
+        if (g->uri == NULL) {
+          free(g);
+          g = NULL;
+        } else {
+          g->next = rt->gens;
+          rt->gens = g;
+        }
+      }
+    }
+    if (g != NULL) {
+      g->generation = doc->generation;
+    }
   }
   if (rt->bg_tail == NULL) {
     rt->bg_head = job;
@@ -1159,6 +1220,9 @@ static void *runtime_bg_main(void *arg) {
       snap.version = job->version;
       LspSession tmp;
       session_init(&tmp);
+      tmp.cancel = &job->cancel;
+      tmp.source_graph = job->sgraph;
+      tmp.owns_source_graph = 0;
       for (size_t i = 0; i < job->n_snap; i++) {
         if (session_set_doc(&tmp, job->snap_uris[i], job->snap_texts[i],
                             job->snap_lens[i], 0, 0) != 0) {
@@ -1179,6 +1243,16 @@ static void *runtime_bg_main(void *arg) {
     rt->bg_active = NULL;
     int canceled = atomic_load_explicit(&job->cancel.flag, memory_order_acquire) ||
                    rt->bg_stop;
+    if (!canceled && !job->owns_sgraph) {
+      RtGen *g = rt->gens;
+      while (g != NULL && g->uri != NULL &&
+             strcmp(g->uri, job->uri) != 0) {
+        g = g->next;
+      }
+      if (g != NULL && g->generation != job->generation) {
+        canceled = 1;
+      }
+    }
     int delivered = 0;
     if (!canceled && json != NULL) {
       job->result_json = json;
@@ -1247,6 +1321,13 @@ static void runtime_destroy(LspRuntime *rt) {
   rt->bg_tail = NULL;
   diag_job_free(rt->bg_active);
   rt->bg_active = NULL;
+  for (RtGen *g = rt->gens; g != NULL; ) {
+    RtGen *next = g->next;
+    free(g->uri);
+    free(g);
+    g = next;
+  }
+  rt->gens = NULL;
   pthread_cond_destroy(&rt->cv_bg);
   pthread_cond_destroy(&rt->cv_worker);
   pthread_mutex_destroy(&rt->mu);
@@ -1788,6 +1869,11 @@ static void lsp_qe_free(LspSession *s) {
   if (s == NULL) {
     return;
   }
+  if (s->source_graph != NULL && s->owns_source_graph) {
+    lang_sgraph_free(s->source_graph);
+  }
+  s->source_graph = NULL;
+  s->owns_source_graph = 0;
   if (s->qe != NULL) {
     if (s->qe_store != NULL) {
       qe_persist_detach(s->qe);
@@ -1824,17 +1910,38 @@ static void lsp_cache_free(LspSession *s) {
   s->sum_cache.disk_dir = NULL;
 }
 
+static void lsp_disk_budget_configure(LspSession *s) {
+  s->sum_cache.disk_budget = 0;
+  if (s->sum_cache.disk_dir == NULL) {
+    return;
+  }
+  uint64_t budget = 0;
+  int specified = 0;
+  char err[128];
+  if (store_env_budget(&budget, &specified, err, sizeof(err)) != 0) {
+    s->sum_cache.disk_errors++;
+    if (!s->sum_cache.disk_error_logged) {
+      fprintf(stderr, "lang-lsp: cache: %s\n", err);
+      s->sum_cache.disk_error_logged = 1;
+    }
+  } else if (specified != 0) {
+    s->sum_cache.disk_budget = budget;
+  }
+}
+
 static void lsp_cache_configure(LspSession *s) {
   lsp_qe_free(s);
   free(s->sum_cache.disk_dir);
   s->sum_cache.disk_dir = NULL;
   s->sum_cache.disk_error_logged = 0;
+  s->sum_cache.disk_budget = 0;
   const char *env = getenv("LANG_LSP_CACHE");
   if (env != NULL && env[0] != '\0') {
     if (strcmp(env, "off") == 0 || strcmp(env, "0") == 0) {
       return;
     }
     s->sum_cache.disk_dir = dup_bytes(env, strlen(env));
+    lsp_disk_budget_configure(s);
     return;
   }
   if (s->workspace_root == NULL || s->workspace_root[0] == '\0') {
@@ -1850,6 +1957,7 @@ static void lsp_cache_configure(LspSession *s) {
   memcpy(dir, s->workspace_root, rlen);
   memcpy(dir + rlen, suffix, slen + 1u);
   s->sum_cache.disk_dir = dir;
+  lsp_disk_budget_configure(s);
 }
 
 static void lsp_cache_drop_path(LspSession *s, const char *path_key) {
@@ -1969,7 +2077,13 @@ static LangModule *lsp_parse_cached(LspSession *s, const char *uri,
   LangModule *mod = NULL;
   LangDiag diag;
   lang_diag_init(&diag);
-  int rc = lang_parse_source(uri, text, len, &mod, &diag);
+  int cancelled = 0;
+  int rc = lang_parse_source_cancellable(uri, text, len, &mod, &diag,
+                                         lsp_fmt_cancelled, s, &cancelled);
+  if (cancelled) {
+    free(key);
+    return NULL;
+  }
   int ok = (rc == 0 && mod != NULL);
   LspModuleEntry *ne = (LspModuleEntry *)calloc(1u, sizeof(LspModuleEntry));
   if (ne == NULL) {
@@ -2240,6 +2354,25 @@ static Qe *lsp_qe_ensure(LspSession *s) {
     }
     return s->qe;
   }
+  {
+    uint64_t budget = 0;
+    int specified = 0;
+    char berr[128];
+    if (store_env_budget(&budget, &specified, berr, sizeof(berr)) != 0) {
+      s->sum_cache.disk_errors++;
+      if (!s->sum_cache.disk_error_logged) {
+        fprintf(stderr, "lang-lsp: cache: %s\n", berr);
+        s->sum_cache.disk_error_logged = 1;
+      }
+    } else if (specified != 0 && store_set_budget(st, budget) != STORE_OK) {
+      s->sum_cache.disk_errors++;
+      if (!s->sum_cache.disk_error_logged) {
+        fprintf(stderr, "lang-lsp: cache: cannot apply configured store "
+                        "cache budget\n");
+        s->sum_cache.disk_error_logged = 1;
+      }
+    }
+  }
   if (qe_persist_attach(s->qe, st, "lsp-summary-v1") != 0) {
     store_close(st);
     s->sum_cache.disk_errors++;
@@ -2250,6 +2383,29 @@ static Qe *lsp_qe_ensure(LspSession *s) {
     return s->qe;
   }
   s->qe_store = st;
+  s->source_graph = lang_sgraph_new_borrowed(st, "source-v1");
+  s->owns_source_graph = s->source_graph != NULL ? 1 : 0;
+  if (s->source_graph != NULL) {
+    LangSourceGraphStats ss;
+    lang_sgraph_stats(s->source_graph, &ss);
+    if (ss.persist_corrupt_index != 0 ||
+        ss.persist_corrupt_records != 0) {
+      fprintf(stderr,
+              "lang-lsp: cache: corrupt query graph (source; "
+              "index=%llu records=%llu); removing and recomputing "
+              "affected entries\n",
+              (unsigned long long)ss.persist_corrupt_index,
+              (unsigned long long)ss.persist_corrupt_records);
+      s->sum_cache.disk_errors++;
+      s->sum_cache.disk_corrupt++;
+    } else if (ss.persist_records_stale != 0) {
+      fprintf(stderr,
+              "lang-lsp: cache: stale query graph entries (source, %llu); "
+              "recomputing affected entries\n",
+              (unsigned long long)ss.persist_records_stale);
+      s->sum_cache.disk_errors++;
+    }
+  }
   QePersistStats ps;
   memset(&ps, 0, sizeof(ps));
   if (qe_persist_load(s->qe, &ps) < 0) {
@@ -2273,6 +2429,16 @@ static Qe *lsp_qe_ensure(LspSession *s) {
   return s->qe;
 }
 
+static void lsp_source_graph_ensure(LspSession *s) {
+  if (s == NULL || s->source_graph != NULL) {
+    return;
+  }
+  if (s->sum_cache.disk_dir == NULL) {
+    return;
+  }
+  (void)lsp_qe_ensure(s);
+}
+
 static void lsp_qe_save(LspSession *s) {
   if (s == NULL || s->qe == NULL || s->qe_store == NULL) {
     return;
@@ -2287,6 +2453,91 @@ static void lsp_qe_save(LspSession *s) {
       s->sum_cache.disk_error_logged = 1;
     }
   }
+}
+
+typedef struct DiskSummaryEntry {
+  char *path;
+  uint64_t size;
+  long long mtime_ns;
+} DiskSummaryEntry;
+
+static int cmp_disk_summary_entry(const void *a, const void *b) {
+  const DiskSummaryEntry *ea = (const DiskSummaryEntry *)a;
+  const DiskSummaryEntry *eb = (const DiskSummaryEntry *)b;
+  if (ea->mtime_ns < eb->mtime_ns) {
+    return -1;
+  }
+  if (ea->mtime_ns > eb->mtime_ns) {
+    return 1;
+  }
+  return strcmp(ea->path, eb->path);
+}
+
+static void lsp_summary_disk_enforce_budget(LspSession *s,
+                                            const char *keep_path) {
+  uint64_t budget = s->sum_cache.disk_budget;
+  if (budget == 0 || s->sum_cache.disk_dir == NULL) {
+    return;
+  }
+  DIR *d = opendir(s->sum_cache.disk_dir);
+  if (d == NULL) {
+    return;
+  }
+  DiskSummaryEntry *list = NULL;
+  size_t n = 0;
+  size_t cap = 0;
+  uint64_t total = 0;
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    size_t nl = strlen(ent->d_name);
+    if (nl <= 8u || strcmp(ent->d_name + nl - 8u, ".summary") != 0) {
+      continue;
+    }
+    size_t plen = strlen(s->sum_cache.disk_dir) + 1u + nl + 1u;
+    char *path = (char *)malloc(plen);
+    if (path == NULL) {
+      break;
+    }
+    (void)snprintf(path, plen, "%s/%s", s->sum_cache.disk_dir, ent->d_name);
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+      free(path);
+      continue;
+    }
+    if (n == cap) {
+      size_t nc = cap == 0 ? 16u : cap * 2u;
+      DiskSummaryEntry *grown = (DiskSummaryEntry *)realloc(
+          list, nc * sizeof(DiskSummaryEntry));
+      if (grown == NULL) {
+        free(path);
+        break;
+      }
+      list = grown;
+      cap = nc;
+    }
+    list[n].path = path;
+    list[n].size = (uint64_t)st.st_size;
+    list[n].mtime_ns = (long long)st.st_mtim.tv_sec * 1000000000LL +
+                       (long long)st.st_mtim.tv_nsec;
+    total += list[n].size;
+    n++;
+  }
+  closedir(d);
+  if (n > 1) {
+    qsort(list, n, sizeof(DiskSummaryEntry), cmp_disk_summary_entry);
+  }
+  for (size_t i = 0; i < n && total > budget; i++) {
+    if (keep_path != NULL && strcmp(list[i].path, keep_path) == 0) {
+      continue;
+    }
+    if (unlink(list[i].path) == 0 && total >= list[i].size) {
+      total -= list[i].size;
+    }
+  }
+  for (size_t i = 0; i < n; i++) {
+    free(list[i].path);
+  }
+  free(list);
 }
 
 static void lsp_summary_write_disk(LspSession *s, const LspSummary *sum) {
@@ -2402,6 +2653,7 @@ static void lsp_summary_write_disk(LspSession *s, const LspSummary *sum) {
   }
   free(tmp);
   s->sum_cache.disk_writes++;
+  lsp_summary_disk_enforce_budget(s, file);
   free(file);
   sb_free(&sb);
   return;
@@ -3000,9 +3252,26 @@ static int path_is_regular_file(const char *path) {
 
 #define LSP_INDEX_MAX_FILE (4u * 1024u * 1024u)
 
-static int read_index_file(const char *path, char **out, size_t *out_len) {
+static int read_index_file(LspSession *s, const char *path, char **out,
+                           size_t *out_len) {
   *out = NULL;
   *out_len = 0;
+  if (s != NULL && s->source_graph != NULL) {
+    int rr = lang_sgraph_read(s->source_graph, path, out, out_len);
+    if (rr == 0) {
+      if (*out_len > LSP_INDEX_MAX_FILE) {
+        free(*out);
+        *out = NULL;
+        *out_len = 0;
+        return -1;
+      }
+      return 0;
+    }
+    if (rr == -2) {
+      return -1;
+    }
+    return -1;
+  }
   FILE *f = fopen(path, "rb");
   if (f == NULL) {
     return -1;
@@ -3306,6 +3575,7 @@ static int index_add_buffer(LspSession *s, WorkspaceIndex *idx,
   if (lsp_cancelled(s)) {
     return -1;
   }
+  lsp_source_graph_ensure(s);
   if (depth > 12u || idx->n_files >= 128u) {
     return 0;
   }
@@ -3368,7 +3638,7 @@ static int index_add_buffer(LspSession *s, WorkspaceIndex *idx,
       } else {
         char *buf = NULL;
         size_t blen = 0;
-        if (read_index_file(resolved, &buf, &blen) == 0) {
+        if (read_index_file(s, resolved, &buf, &blen) == 0) {
           char *iuri = path_to_uri(resolved);
           if (iuri != NULL) {
             rc = index_add_buffer(s, idx, iuri, buf, blen, resolved,
@@ -4591,14 +4861,15 @@ static int handle_code_action(LspSession *s, const JsonValue *params,
     free(lint_path);
     return push_error(out, id, -32603, "Internal error");
   }
-  if (lang_lint_findings_overlay(doc->text, doc->len, lint_file, ovs.items,
-                                 ovs.count, &findings, &n_findings,
-                                 &lint_diag) != 0) {
+  int lrc_lint = lang_lint_findings_overlay_cancellable(
+      doc->text, doc->len, lint_file, ovs.items, ovs.count, &findings,
+      &n_findings, &lint_diag, lsp_fmt_cancelled, s);
+  if (lrc_lint != 0) {
     n_findings = 0;
   }
   overlay_set_free(&ovs);
   free(lint_path);
-  if (lsp_cancelled(s)) {
+  if (lrc_lint == 2 || lsp_cancelled(s)) {
     lang_lint_findings_free(findings, n_findings);
     return -1;
   }

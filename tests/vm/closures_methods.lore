@@ -1,0 +1,52 @@
+// non-capturing closures, method paths, nested function types, and error sets
+trait Named { fn bump(v: i32) -> i32; }
+struct Point { x: i32 }
+impl Named for Point {
+  fn bump(v: i32) -> i32 { return self.x + v; }
+}
+
+enum Tiny { Bad }
+enum Big { Wrapped(Tiny), Other }
+enum RS { Ok(i32), Err(Tiny) }
+enum RB { Ok(i32), Err(Big) }
+impl From for Big { fn from(e: Tiny) -> Big { return Big::Wrapped(e); } }
+
+fn good(r: RS) -> RB fails { Tiny, Big } {
+  defer { print_str("-"); }
+  errdefer { print_str("!"); }
+  i32 v = r?;
+  return RB::Ok(v + 1);
+}
+
+fn apply(f: fn(i32) -> i32, x: i32) -> i32 { return f(x); }
+fn twice(f: fn(i32) -> i32, x: i32) -> i32 { return f(f(x)); }
+fn choose(b: bool) -> fn(i32) -> i32 {
+  if b { return |x: i32| -> i32 { return x + 1; }; }
+  return |x: i32| x * 2;
+}
+
+fn main() -> i32 {
+  fn(i32) -> i32 inc = |x: i32| -> i32 { return x + 1; };
+  fn(i32) -> i32 dbl = |x: i32| x * 2;
+  print_i32(apply(inc, 4)); print_nl();
+  print_i32(twice(dbl, 3)); print_nl();
+  print_i32(choose(true)(7)); print_nl();
+  print_i32(choose(false)(7)); print_nl();
+  fn(fn(i32) -> i32, i32) -> i32 hof = twice;
+  print_i32(hof(inc, 5)); print_nl();
+  fn(Point, i32) -> i32 bump = Point::bump;
+  Point p = Point(10);
+  print_i32(bump(p, 4)); print_nl();
+  print_i32(Point::bump(p, 5)); print_nl();
+  match good(RS::Ok(4)) {
+    RB::Ok(v) => { print_i32(v); },
+    RB::Err(e) => { return 1; },
+  }
+  print_nl();
+  match good(RS::Err(Tiny::Bad)) {
+    RB::Ok(v) => { return 2; },
+    RB::Err(e) => { print_str("err"); },
+  }
+  print_nl();
+  return 0;
+}

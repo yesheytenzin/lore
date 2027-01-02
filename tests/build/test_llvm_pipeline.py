@@ -237,6 +237,8 @@ def build_harness(tmp: Path) -> Path:
         str(REPO / "src/codegen/emit_llvm.c"),
     ]
     sources += sorted(glob.glob(str(REPO / "src/frontend/*.c")))
+    sources += sorted(glob.glob(str(REPO / "src/query/*.c")))
+    sources += sorted(glob.glob(str(REPO / "src/store/*.c")))
     sources += sorted(glob.glob(str(REPO / "src/ir/*.c")))
     exe = tmp / "llvm_pipeline_harness"
     res = run([cc, *STRICT_CFLAGS, *sources, "-o", str(exe)], timeout=180)

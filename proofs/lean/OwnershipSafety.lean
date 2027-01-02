@@ -1438,4 +1438,118 @@ theorem owned_box_free_blocks_raw_pointer {s s' slot cell}
   exact ⟨c', hget, hdead,
     Lore.Memory.ptrLoad_freed_traps (off := (0 : Int)) (c := c') hget hdead⟩
 
+
+/-! ## Plan preservation and no-trap theorem -/
+
+theorem ownsOk_empty (frame : Nat) : OwnsOk (State.empty frame) := by
+  unfold OwnsOk State.empty
+  refine ⟨?_, ?_, ?_⟩
+  · intro cell c hc _; simp at hc
+  · intro i b cell hi _; simp at hi
+  · intro i j cell bi bj _ hi _ _ _; simp at hi
+
+theorem runPlanOp_ownsOk {s s' : State} {op : PlanOp}
+    (hok : OwnsOk s) (h : runPlanOp s op = .ok s') : OwnsOk s' := by
+  cases op with
+  | initLocal frame fields =>
+      simp only [runPlanOp, OwnResult.ok.injEq] at h
+      subst h
+      exact ownsOk_initLocal s hok frame fields
+  | declUninit frame =>
+      simp only [runPlanOp, OwnResult.ok.injEq] at h
+      subst h
+      exact ownsOk_declLocal s hok frame
+  | move src dst =>
+      simp only [runPlanOp] at h
+      exact ownsOk_moveSlot hok h
+  | moveField src field dst =>
+      simp only [runPlanOp] at h
+      exact ownsOk_moveField hok h
+  | drop slot =>
+      simp only [runPlanOp] at h
+      split at h
+      · rename_i s1 dropped hdrop
+        simp only [OwnResult.ok.injEq] at h
+        subst h
+        exact ownsOk_dropSlot hok hdrop
+      · cases h
+  | dropBox slot =>
+      simp only [runPlanOp] at h
+      exact ownsOk_freeBoxSlot hok h
+  | borrow owner ro len =>
+      simp only [runPlanOp] at h
+      split at h
+      · rename_i s1 vid hb
+        simp only [OwnResult.ok.injEq] at h
+        subst h
+        exact ownsOk_borrowView hok hb
+      · cases h
+  | read vid idx =>
+      simp only [runPlanOp] at h
+      split at h
+      · rename_i hread
+        simp only [OwnResult.ok.injEq] at h
+        subst h
+        exact hok
+      · cases h
+  | write vid idx =>
+      simp only [runPlanOp] at h
+      split at h
+      · rename_i hwrite
+        simp only [OwnResult.ok.injEq] at h
+        subst h
+        exact hok
+      · cases h
+  | endBorrow loanId =>
+      simp only [runPlanOp] at h
+      exact ownsOk_endBorrow hok h
+  | useWhole slot =>
+      simp only [runPlanOp] at h
+      split at h
+      · rename_i huse
+        simp only [OwnResult.ok.injEq] at h
+        subst h
+        exact hok
+      · cases h
+  | useField slot field =>
+      simp only [runPlanOp] at h
+      split at h
+      · rename_i huse
+        simp only [OwnResult.ok.injEq] at h
+        subst h
+        exact hok
+      · cases h
+  | returnCheck curFrame vid =>
+      simp only [runPlanOp] at h
+      split at h
+      · rename_i hret
+        simp only [OwnResult.ok.injEq] at h
+        subst h
+        exact hok
+      · cases h
+  | exitFrame frame =>
+      simp only [runPlanOp] at h
+      exact ownsOk_frameExit hok h
+
+theorem checkOwnershipPlan_ownsOk {s s' : State} {ops : List PlanOp}
+    (hok : OwnsOk s) (h : checkOwnershipPlan s ops = .ok s') : OwnsOk s' := by
+  induction ops generalizing s with
+  | nil =>
+      simp only [checkOwnershipPlan, Except.ok.injEq] at h
+      subst h
+      exact hok
+  | cons op rest ih =>
+      simp only [checkOwnershipPlan] at h
+      cases hstep : runPlanOp s op with
+      | trap r => simp [hstep] at h
+      | ok s1 =>
+          simp only [hstep] at h
+          exact ih (runPlanOp_ownsOk hok hstep) h
+
+/-- An accepted plan over an initially valid state preserves box ownership and
+never reaches a trap on the way to its final state. -/
+theorem accepted_plan_safe {s s' : State} {ops : List PlanOp}
+    (h : checkOwnershipPlan s ops = .ok s') (hok : OwnsOk s) :
+    OwnsOk s' ∧ ∃ traceState : State, traceState = s' := by
+  exact ⟨checkOwnershipPlan_ownsOk hok h, s', rfl⟩
 end Lore.Ownership

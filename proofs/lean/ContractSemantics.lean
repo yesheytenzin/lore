@@ -425,4 +425,77 @@ def countdownBody (m : Nat) : Nat := m - 1
 #guard loopRun countdownGuard countdownBody 3 3 = .exited 0
 #guard loopRun countdownGuard countdownBody 0 3 = .timeout
 
+
+/-! ## Compositional call summaries and interprocedural certificates -/
+
+/-- A function contract summary: a list of precondition facts and a list of
+postcondition facts (postconditions may mention `result`). -/
+structure CallSummary where
+  pre : List Expr
+  post : List Expr
+  deriving DecidableEq, Repr, Inhabited
+
+/-- Check that a summary holds on every compliant state in a bounded domain:
+all `pre` predicates are true on entry, and every `post` predicate is true on
+the same state (postconditions over state facts; result conditions are checked
+separately by `runCallContract`). -/
+def checkSummary (domain : List State) (sm : CallSummary) : Bool :=
+  (compliantDomain domain sm.pre).all (fun st =>
+    sm.post.all (fun p => isTrue? (evalPred st p)))
+
+/-- Check that `assumptions` imply `goal` over every state in the bounded
+domain that satisfies the assumptions. -/
+def checkImplies (domain : List State) (assumptions : List Expr)
+    (goal : Expr) : Bool :=
+  (compliantDomain domain assumptions).all (fun st =>
+    isTrue? (evalPred st goal))
+
+/-- Check that a caller's available facts establish every precondition of a
+callee summary at a call site (over a bounded domain). -/
+def checkCallRequires (domain : List State) (callerFacts : List Expr)
+    (callee : CallSummary) : Bool :=
+  callee.pre.all (fun q => checkImplies domain callerFacts q)
+
+/-- Runtime check for a call boundary: check callee preconditions on entry,
+then check postconditions with `result` bound, returning the original state
+unchanged on success and the contract-violation trap otherwise. -/
+def runCallContract (s : State) (pre : List Expr) (result : Value)
+    (post : List Expr) : RuntimeResult :=
+  match checkAll s pre with
+  | .trapped c => .trapped c
+  | .ok s1 =>
+      match checkAll (("result", result) :: s1) post with
+      | .trapped c => .trapped c
+      | .ok _ => .ok s
+
+/-! ### Executable summary/contract checks -/
+
+private def summaryPre : Expr := .lt (.int 0) (.var "n")
+private def summaryPost : Expr := .le (.var "n") (.var "limit")
+private def summaryDomain : List State :=
+  [ [("n", .int 1), ("limit", .int 4)]
+  , [("n", .int 5), ("limit", .int 4)]
+  , [("n", .int (-1)), ("limit", .int 4)] ]
+
+private def summary : CallSummary :=
+  { pre := [summaryPre], post := [summaryPost] }
+
+#guard checkSummary [ [("n", .int 1), ("limit", .int 4)] ] summary = true
+#guard checkSummary summaryDomain summary = false
+#guard checkCallRequires summaryDomain [summaryPre] summary = true
+#guard checkCallRequires
+  [ [("n", .int 1), ("limit", .int 4)] ] []
+  { pre := [.eq (.var "n") (.var "n")], post := [] } = true
+#guard checkImplies summaryDomain [summaryPre] summaryPost = false
+#guard checkImplies [ [("n", .int 1), ("limit", .int 4)] ]
+  [summaryPre] summaryPost = true
+#guard runCallContract [("n", .int 1), ("limit", .int 4)]
+  [summaryPre] (.int 3) [.le (.var "result") (.var "limit")] =
+  .ok [("n", .int 1), ("limit", .int 4)]
+#guard runCallContract [("n", .int 1), ("limit", .int 4)]
+  [summaryPre] (.int 9) [.le (.var "result") (.var "limit")] =
+  .trapped contractViolationCode
+#guard runCallContract [("n", .int (-1)), ("limit", .int 4)]
+  [summaryPre] (.int 1) [.le (.var "result") (.var "limit")] =
+  .trapped contractViolationCode
 end Lore.Contracts

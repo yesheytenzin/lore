@@ -1,0 +1,28 @@
+struct P { x: i32, y: i64 }
+fn main() -> i32 {
+  i32 x = 1;
+  i32 v = 0;
+  ptr[i32] p = ptr_null[i32]();
+  unchecked "raw" {
+    p = &x;
+    *p = 41;
+    v = *p;
+  }
+  Box[i32] b = box(5);
+  *b = 7;
+  i32 y = *b;
+  box_free(b);
+  P s = P(1, 2i64);
+  view mut i32 vx = &mut s.x;
+  *vx = 10;
+  i32[3] arr = [1, 2, 3];
+  view [i32] sl = &arr;
+  view mut i32 ve = &mut arr[1];
+  *ve = 9;
+  view i32 elem = &sl[2];
+  i32 q = *elem;
+  print_i32(v); print_nl();
+  print_i32(y); print_nl();
+  print_i32(s.x + arr[1] + q); print_nl();
+  return 0;
+}

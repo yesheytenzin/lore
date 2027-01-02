@@ -2,7 +2,7 @@
 """Tests for Lean x86-64 differential corpora and full-corpus gating.
 
 Exercises the real `tests/differential/run_diff.py` harness with the
-`lean-x64` engine: supported corpus parity against both direct and VM, explicit
+`lean-x64` engine: supported corpus parity against native direct, explicit
 unsupported-feature handling (failure by default, `unsupported` only with
 `--allow-unsupported`), `--min-passed` guards, hyphenated engine-pair parsing,
 and curated corpus breadth.
@@ -47,8 +47,15 @@ def main() -> int:
     files = [line for line in listing.stdout.splitlines() if line.strip()]
     check(len(files) >= 30, f"lean-x64 curated corpus too small: {len(files)}")
 
-    # Fast supported corpus passes against both direct and VM.
-    for pair in ("direct-lean-x64", "vm-lean-x64"):
+    # Fast supported corpus passes against native direct (the default engine);
+    # explicit legacy VM pairs are optional and only tested when built.
+    ver = json.loads(subprocess.run(
+        [str(LANG), "version", "--json"], cwd=str(ROOT), text=True,
+        stdout=subprocess.PIPE, check=True).stdout)
+    pairs = ["direct-lean-x64"]
+    if ver.get("vm_available"):
+        pairs.append("vm-lean-x64")
+    for pair in pairs:
         p = run_diff(["--pair", pair, "--corpus", "lean-x64-fast", "--json"])
         check(p.returncode == 0,
               f"{pair} fast differential failed: {p.stderr}")
@@ -73,7 +80,8 @@ def main() -> int:
         tmp = Path(td)
         unsupported = tmp / "unsupported.lore"
         unsupported.write_text(
-            "fn main() -> i32 { f64 x = 1.5; return 0; }\n",
+            'fn main() -> i32 { str a = "x"; str b = "y"; '
+            'str c = a + b; return 0; }\n',
             encoding="utf-8")
 
         # Unsupported IR fails by default (no silent pass/skip).

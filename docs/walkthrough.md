@@ -37,7 +37,7 @@ fn main() -> i32 {
 EOF
 ```
 
-Check it with the machine-readable diagnostic schema and run it on the VM:
+Check it with the machine-readable diagnostic schema and run it natively:
 
 ```sh
 build/lang check /tmp/lore-walkthrough/hello.lore --json
@@ -135,6 +135,7 @@ build/lang lint /tmp/lore-walkthrough/lint_fixable.lore --json
 ```
 
 `lint_rules.lore` reports `W0102` unused locals, `W0103` an unused parameter,
+`W0107` self-assignment (`lang fix --rule self-assignment` removes it),
 `W0104` an unreachable statement, and `W0200` a reference to an
 `@deprecated(replacement)` function (with per-code suppression). Cross-module
 `@deprecated` references and unused explicit alias/wildcard imports (`W0105`)
@@ -154,7 +155,7 @@ are documented in `docs/stability.md` and `docs/migration.md`.
 
 ## 5. Contracts and `lang verify`
 
-Runtime contract checks work on the VM and native backends:
+Runtime contract checks work on the default native backend (and all native backends):
 
 ```sh
 build/lang run tests/conformance/contract_runtime_ok.lore
@@ -182,15 +183,16 @@ branches, 48 literals) and leaves undecided formulas `runtime-checked` or
 
 ## 6. In-language tests and conformance fixtures
 
-`lang test` runs `test "..." { ... }` declarations on the VM by default or on
-the direct native backend with `--engine=native`:
+`lang test` runs `test "..." { ... }` declarations on the native direct
+backend by default (`--engine=native` is an explicit alias; the legacy VM is
+opt-in with `--engine=vm` when built via `make WITH_VM=1`):
 
 ```sh
 build/lang test --list tests/frontend/valid.lore
 build/lang test tests/frontend/valid.lore
 build/lang test --engine=native tests/frontend/valid.lore
-build/lang test --cache-dir /tmp/lore-walkthrough/test-cache --changed --engine=native tests/frontend/valid.lore
-build/lang test --cache-dir /tmp/lore-walkthrough/test-cache --changed --engine=native tests/frontend/valid.lore
+build/lang test --cache-dir /tmp/lore-walkthrough/test-cache --changed tests/frontend/valid.lore
+build/lang test --cache-dir /tmp/lore-walkthrough/test-cache --changed tests/frontend/valid.lore
 build/lang test --json --seed 42 tests/frontend/valid.lore
 ```
 
@@ -271,9 +273,11 @@ build/lang audit tests/tools/doc/audit_unjustified.lore; echo "exit=$?"
 `spec/doc-coverage.toml`; every feature in `spec/features.toml` maps to a spec
 section, an indexed docs page, and one of these doc-tested examples or an
 executable test target. `doc --check docs` validates the docs index
-(`docs/README.md` covers every page), Markdown links, diagnostic-code
-references, IR opcode names, tool paths, CLI flags/commands, and Make targets,
-failing with registered diagnostic `E0352` on stale references.
+(`docs/README.md` covers every page), Markdown links, GitHub-style `#heading`
+anchors (same-file and cross-file, including duplicate `-N` suffixes and
+percent-decoded fragments), diagnostic-code references, IR opcode names, tool
+paths, CLI flags/commands, and Make targets, failing with registered diagnostic
+`E0352` on stale references and `E0354` on stale anchors.
 
 The justified audit fixture reports `ok: true`; the unjustified one exits 1
 unless policy explicitly allows unproved `unchecked` sites.

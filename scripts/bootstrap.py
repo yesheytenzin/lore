@@ -6,8 +6,9 @@ bootstrap/stage0.lock.json.  Stage 0 then validates, parses, name-resolves and
 typechecks its own source and the supported-subset corpus, emitting canonical
 AST JSON, canonical token-layout source, checked/typed AST JSON and lowered
 bootstrap IR JSON.  Stage 1/2/3 outputs must be byte-identical (artifact
-fixpoint), native and VM runs must match, and a deterministic receipt is
-written with no timestamps or absolute paths.
+fixpoint), native direct builds and the default native `lang run` CLI must
+match, and a deterministic receipt is written with no timestamps or absolute
+paths.
 
 It also builds bootstrap/src/backend_x64.lore, a Lore-written x86-64 ELF64
 static backend that consumes the documented bootstrap IR JSON and emits
@@ -45,12 +46,22 @@ ELF_CORPUS = {
         b"hello world\nstr-ok\nmath-ok\nloop-ok\n", 0),
     "bootstrap/corpus/elf_aggregates.lore": (b"agg-ok\n", 0),
     "bootstrap/corpus/valid_subset.lore": (b"", 46),
+    "bootstrap/corpus/bitwise.lore": (b"bit-ok\n", 0),
 }
 STAGE1_DRIVER_SOURCES = (
     "bootstrap/src/stage1_driver.lore",
     "bootstrap/src/stage1_elf_driver.lore",
 )
+STAGE1_COMPILER_SOURCES = (STAGE0_SOURCE, BACKEND_SOURCE)
+STDLIB_BOOTSTRAP_SOURCE = "bootstrap/stdlib/encoding.lore"
+STDLIB_PROBE_SOURCE = "bootstrap/probe/stdlib_encoding_main.lore"
+STDLIB_BUNDLE_NAME = "stdlib_encoding_bundle.lore"
+STDLIB_BUNDLE_REL = "stage0_extra/" + STDLIB_BUNDLE_NAME
 STAGE1_MAX_STEPS = 20000000
+REGISTERED_BOOTSTRAP_CODES = {
+    "E0001", "E0002", "E0100", "E0200", "E0201",
+    "E0301", "E0302", "E0303", "E0304", "E0305",
+}
 
 
 def validate_stage1_ast(data: bytes) -> bytes:
@@ -164,6 +175,7 @@ def source_files() -> list[str]:
     out: list[Path] = []
     out.extend(sorted_files(ROOT / "bootstrap" / "src", "**/*.lore"))
     out.extend(sorted_files(ROOT / "bootstrap" / "corpus", "**/*.lore"))
+    out.extend(sorted_files(ROOT / "bootstrap" / "stdlib", "**/*.lore"))
     return sorted(p.relative_to(ROOT).as_posix() for p in out)
 
 
@@ -181,7 +193,7 @@ def compute_lock(version: str) -> dict:
         "subset_manifest_sha256": sha256_file(SUBSET_PATH),
         "stage0_source": STAGE0_SOURCE,
         "build_backend": "direct",
-        "build_flags": ["-O2", "--backend=direct"],
+        "build_flags": ["-O2", "--backend=direct", "--no-cache"],
         "network": False,
     }
 
@@ -191,15 +203,20 @@ def fail(message: str) -> int:
     return 1
 
 
-def run(cmd: list[str], *, expect: int = 0) -> bytes:
+def run_capture(cmd: list[str], *, cwd: Path | None = None,
+                timeout: int = 600) -> subprocess.CompletedProcess:
     env = dict(os.environ)
     env["LC_ALL"] = "C"
     env["LANG"] = "C"
     env["TZ"] = "UTC"
     env["SOURCE_DATE_EPOCH"] = "0"
-    env["LANG_VM_MAX_STEPS"] = "1000000000"
-    res = subprocess.run(cmd, cwd=str(ROOT), env=env,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return subprocess.run(cmd, cwd=str(cwd if cwd is not None else ROOT),
+                          env=env, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, timeout=timeout)
+
+
+def run(cmd: list[str], *, expect: int = 0, cwd: Path | None = None) -> bytes:
+    res = run_capture(cmd, cwd=cwd)
     if res.returncode != expect:
         rendered = " ".join(cmd)
         sys.stderr.write(f"bootstrap: command failed ({res.returncode}): {rendered}\n")
@@ -317,7 +334,7 @@ def main() -> int:
         "ir2": "stage2_ir",
     }
     records = {}
-    vm_checks = 0
+    native_checks = 0
     for rel in sources:
         rec = {"path": rel, "sha256": sha256_file(ROOT / rel)}
         check_bytes = run([str(stage0_a), "check", rel])
@@ -390,13 +407,113 @@ def main() -> int:
 
         native_outputs = {"check": check_bytes, "ast": ast0, "canon": canon1,
                           "typed": typed0, "ir": ir0}
-        vm_modes = MODES if rel != STAGE0_SOURCE else ("check",)
-        for mode in vm_modes:
-            vm_out = run([str(HOST_BIN), "run", STAGE0_SOURCE, mode, rel])
-            if vm_out != native_outputs[mode]:
-                return fail(f"VM/native parity mismatch for {rel} mode {mode}")
-            vm_checks += 1
+        parity_modes = MODES if rel != STAGE0_SOURCE else ("check",)
+        for mode in parity_modes:
+            cli_out = run([str(HOST_BIN), "run", STAGE0_SOURCE, mode, rel])
+            if cli_out != native_outputs[mode]:
+                return fail(f"native parity mismatch for {rel} mode {mode}")
+            native_checks += 1
         records[rel] = rec
+
+    # ---- Dual stdlib compilation ---------------------------------------
+    # Bootstrap-visible stdlib subset: a documented subset of stdlib/encoding
+    # compiled both by the pinned host compiler and by the Lore stage0
+    # pipeline (including an ELF self-test bundle executed by the independent
+    # emulator).  Full stdlib files that use constructs outside the subset
+    # must fail closed with deterministic registered diagnostics.
+    extra_dir = workdir / "stage0_extra"
+    extra_dir.mkdir(parents=True, exist_ok=True)
+    bootstrap_stdlib_path = ROOT / STDLIB_BOOTSTRAP_SOURCE
+    probe_path = ROOT / STDLIB_PROBE_SOURCE
+    if not bootstrap_stdlib_path.is_file() or not probe_path.is_file():
+        return fail("missing bootstrap-visible stdlib subset files")
+    run([str(HOST_BIN), "check", STDLIB_BOOTSTRAP_SOURCE, "--json"])
+    bundle_bytes = (bootstrap_stdlib_path.read_bytes() + b"\n" +
+                    probe_path.read_bytes() + b"\n")
+    bundle_path = workdir / STDLIB_BUNDLE_REL
+    write_bytes(bundle_path, bundle_bytes)
+    run([str(HOST_BIN), "check", str(bundle_path), "--json"])
+    bundle_artifacts: dict[str, bytes] = {}
+    for mode in MODES:
+        bundle_artifacts[mode] = run(
+            [str(stage0_a), mode, STDLIB_BUNDLE_NAME], cwd=extra_dir)
+    bundle_check = json.loads(bundle_artifacts["check"])
+    if not bundle_check.get("ok") or bundle_check.get("schema_version") != 1:
+        return fail("stage0 stdlib bundle check failed")
+    if (json.loads(bundle_artifacts["typed"]).get("kind") !=
+            "bootstrap-checked-ast" or
+            json.loads(bundle_artifacts["ir"]).get("kind") != "bootstrap-ir"):
+        return fail("stage0 stdlib bundle artifact schema mismatch")
+    bundle_canon1 = run(
+        [str(stage0_a), "canon", str(extra_dir / STDLIB_BUNDLE_NAME)])
+    bundle_canon_file = extra_dir / "stdlib_encoding_bundle.canon.lore"
+    write_bytes(bundle_canon_file, bundle_canon1)
+    for mode in ("check", "typed", "ir"):
+        again = run([str(stage0_a), mode, STDLIB_BUNDLE_NAME], cwd=extra_dir)
+        if again != bundle_artifacts[mode]:
+            return fail(f"stage0 stdlib bundle {mode} fixpoint mismatch")
+    bundle_ir_path = extra_dir / "stdlib_encoding_bundle.ir.json"
+    write_bytes(bundle_ir_path, bundle_artifacts["ir"])
+    bundle_elf = run([str(backend_a), str(bundle_ir_path)])
+    if not bundle_elf.startswith(b"\x7fELF"):
+        return fail("backend_x64 did not emit ELF for stdlib bundle")
+    again = run([str(backend_a), str(bundle_ir_path)])
+    if again != bundle_elf:
+        return fail("stdlib bundle ELF is not deterministic")
+    try:
+        info = elf_emulator.parse_elf(bundle_elf)
+        bundle_result = elf_emulator.run_elf(bundle_elf)
+    except elf_emulator.ElfError as exc:
+        return fail(f"stdlib bundle ELF structural validation failed: {exc}")
+    except elf_emulator.ElfRunError as exc:
+        return fail(f"stdlib bundle ELF emulation failed: {exc}")
+    if (bundle_result["stdout"] != b"stdlib-ok\n" or
+            bundle_result["exit"] != 0 or bundle_result["stderr"] != b"" or
+            bundle_result["trap"] is not None):
+        return fail(
+            f"stdlib bundle ELF execution mismatch: stdout="
+            f"{bundle_result['stdout']!r} stderr={bundle_result['stderr']!r} "
+            f"exit={bundle_result['exit']} trap={bundle_result['trap']!r}")
+    bundle_elf_path = extra_dir / "stdlib_encoding_bundle.elf"
+    write_bytes(bundle_elf_path, bundle_elf)
+    os.chmod(bundle_elf_path, 0o755)
+    native_bundle = run_capture([str(bundle_elf_path)], cwd=extra_dir)
+    if (native_bundle.returncode != 0 or
+            native_bundle.stdout != b"stdlib-ok\n" or
+            native_bundle.stderr != b""):
+        return fail("stdlib bundle ELF native execution mismatch")
+    full_stdlib_records = []
+    for p in stdlib_files():
+        rel = p.relative_to(ROOT).as_posix()
+        first = run_capture([str(stage0_a), "check", rel])
+        second = run_capture([str(stage0_a), "check", rel])
+        if (first.returncode != 1 or first.stderr != b"" or
+                second.returncode != 1 or second.stderr != b"" or
+                first.stdout != second.stdout):
+            return fail(f"full stdlib fail-closed diagnostic mismatch for {rel}")
+        try:
+            doc = json.loads(first.stdout)
+        except json.JSONDecodeError as exc:
+            return fail(f"full stdlib diagnostic is not JSON for {rel}: {exc}")
+        diags = doc.get("diagnostics") or []
+        if (doc.get("schema_version") != 1 or doc.get("ok") is not False or
+                not diags):
+            return fail(f"full stdlib diagnostic envelope mismatch for {rel}")
+        diag = diags[0]
+        if diag.get("code") not in REGISTERED_BOOTSTRAP_CODES:
+            return fail(f"full stdlib diagnostic has unregistered code for {rel}")
+        full_stdlib_records.append({
+            "path": rel,
+            "sha256": sha256_file(p),
+            "status": "fail-closed",
+            "exit": first.returncode,
+            "code": diag.get("code"),
+            "line": diag.get("line"),
+            "column": diag.get("column"),
+            "message": diag.get("message"),
+            "diagnostic_sha256": sha256_bytes(first.stdout),
+            "deterministic": True,
+        })
 
     elf_records = []
     elf_chains: dict[str, list[bytes]] = {}
@@ -610,13 +727,181 @@ def main() -> int:
                 "emulator_steps": res_fix["steps"],
             })
 
+    # ---- Stage1 compiler artifacts and self-host fixpoint --------------
+    # The Lore-written stage0 frontend and backend_x64 each compile their own
+    # full source through the Lore pipeline into static ELF64 binaries.  The
+    # emitted stage1 compiler binaries are executed natively to compile the
+    # full self-sources again; stage1_stage0 outputs must be byte-identical to
+    # the pinned host stage0, and stage1_backend(stage1_stage0_ir(source))
+    # must reproduce the stage1 compiler ELF byte-for-byte (stage2 == stage1).
+    stage1_compiler_elfs: dict[str, bytes] = {}
+    stage1_compiler_records = []
+    for rel in STAGE1_COMPILER_SOURCES:
+        chain = []
+        for ir_root in ("ir0", "ir1", "ir2"):
+            ir_file = workdir / output_rel[ir_root] / rel
+            elf_bytes = run([str(backend_a), str(ir_file)])
+            if not elf_bytes.startswith(b"\x7fELF"):
+                return fail(f"backend_x64 did not emit stage1 compiler ELF for {rel}")
+            chain.append(elf_bytes)
+        if not (chain[0] == chain[1] == chain[2]):
+            return fail(f"stage1 compiler ELF fixpoint mismatch for {rel}")
+        again = run([str(backend_a),
+                     str(workdir / output_rel["ir0"] / rel)])
+        if again != chain[0]:
+            return fail(f"stage1 compiler ELF is not deterministic for {rel}")
+        try:
+            validate_stage1_elf(chain[0])
+        except RuntimeError as exc:
+            return fail(f"stage1 compiler ELF validation failed for {rel}: {exc}")
+        stem = "stage1_stage0" if rel == STAGE0_SOURCE else "stage1_backend"
+        out_rel = f"stage1_compiler/{stem}.elf"
+        out_path = workdir / out_rel
+        write_bytes(out_path, chain[0])
+        os.chmod(out_path, 0o755)
+        stage1_compiler_elfs[rel] = chain[0]
+        stage1_compiler_records.append({
+            "role": stem,
+            "source": rel,
+            "elf_path": out_rel,
+            "ir_sha256": records[rel]["stage0_ir_sha256"],
+            "elf_sha256": sha256_bytes(chain[0]),
+            "elf_size": len(chain[0]),
+            "deterministic": True,
+            "structural_validation": True,
+        })
+
+    stage1_stage0_bin = workdir / "stage1_compiler" / "stage1_stage0.elf"
+    stage1_backend_bin = workdir / "stage1_compiler" / "stage1_backend.elf"
+    native_output_map = {
+        "check": "stage0_check", "ast": "stage0_ast", "canon": "stage1_src",
+        "typed": "stage0_typed", "ir": "stage0_ir",
+    }
+    self_host_checks = []
+    stage1_mode_runs = 0
+    for rel in sources:
+        modes_rec = []
+        for mode in MODES:
+            expected_out = (workdir / native_output_map[mode] / rel).read_bytes()
+            result = run_capture([str(stage1_stage0_bin), mode, rel])
+            if (result.returncode != 0 or result.stderr != b""):
+                return fail(f"stage1 compiler native {mode} failed for {rel}")
+            if result.stdout != expected_out:
+                return fail(f"stage1 compiler native {mode} mismatch for {rel}")
+            modes_rec.append({
+                "mode": mode,
+                "bytes": len(result.stdout),
+                "sha256": sha256_bytes(result.stdout),
+                "equal_to_host_stage0": True,
+            })
+            stage1_mode_runs += 1
+        self_host_checks.append({
+            "source": rel,
+            "modes": modes_rec,
+            "all_equal": True,
+        })
+
+    # Stage1 compiler also emits exact IR for the stdlib bundle and the
+    # emitted ELF is reproduced by stage1_backend (self-host stdlib fixpoint).
+    bundle_s1_ir = run([str(stage1_stage0_bin), "ir", STDLIB_BUNDLE_NAME],
+                       cwd=extra_dir)
+    if bundle_s1_ir != bundle_artifacts["ir"]:
+        return fail("stage1 compiler stdlib bundle IR mismatch")
+    bundle_stage1_line = {
+        "bundle_sha256": sha256_bytes(bundle_bytes),
+        "module_sha256": sha256_file(bootstrap_stdlib_path),
+        "probe_sha256": sha256_file(probe_path),
+        "host_check": True,
+        "stage0_check": True,
+        "stage0_ir_sha256": sha256_bytes(bundle_artifacts["ir"]),
+        "stage1_ir_sha256": sha256_bytes(bundle_s1_ir),
+        "stage1_ir_equal": True,
+        "elf_sha256": sha256_bytes(bundle_elf),
+        "elf_size": len(bundle_elf),
+        "stdout": bundle_result["stdout"].decode("utf-8"),
+        "exit": bundle_result["exit"],
+        "emulator_steps": bundle_result["steps"],
+        "native_exit": native_bundle.returncode,
+        "structural_validation": True,
+    }
+
+    # Fail-closed parity: the compiled stage1 compiler produces identical
+    # diagnostics to the host-built stage0 on every full stdlib file.
+    full_stdlib_stage1_parity = 0
+    for rec in full_stdlib_records:
+        rel = rec["path"]
+        host_res = run_capture([str(stage0_a), "check", rel])
+        s1_res = run_capture([str(stage1_stage0_bin), "check", rel])
+        if (s1_res.returncode != 1 or s1_res.stderr != b"" or
+                s1_res.stdout != host_res.stdout):
+            return fail(f"stage1 full stdlib diagnostic parity failed for {rel}")
+        full_stdlib_stage1_parity += 1
+
+    stage1_fixpoints = []
+    for rel in STAGE1_COMPILER_SOURCES:
+        ir_out = workdir / output_rel["ir0"] / rel
+        stage1_ir_bytes = run([str(stage1_stage0_bin), "ir", rel])
+        if stage1_ir_bytes != ir_out.read_bytes():
+            return fail(f"stage1 compiler IR mismatch during fixpoint for {rel}")
+        self_ir_path = workdir / "stage1_compiler" / (
+            ("stage1_stage0" if rel == STAGE0_SOURCE else "stage1_backend") +
+            ".self.ir.json")
+        write_bytes(self_ir_path, stage1_ir_bytes)
+        stage2_elf = run([str(stage1_backend_bin), str(self_ir_path)])
+        if stage2_elf != stage1_compiler_elfs[rel]:
+            return fail(f"stage1/stage2 compiler ELF fixpoint mismatch for {rel}")
+        stage1_fixpoints.append({
+            "source": rel,
+            "ir_sha256": sha256_bytes(stage1_ir_bytes),
+            "stage1_elf_sha256": sha256_bytes(stage1_compiler_elfs[rel]),
+            "stage2_elf_sha256": sha256_bytes(stage2_elf),
+            "equal": True,
+        })
+    bundle_stage2_elf = run([str(stage1_backend_bin),
+                             str(bundle_ir_path)])
+    if bundle_stage2_elf != bundle_elf:
+        return fail("stage1/stage2 stdlib bundle ELF fixpoint mismatch")
+    bundle_stage1_line["stage2_elf_sha256"] = sha256_bytes(bundle_stage2_elf)
+    bundle_stage1_line["stage2_equal"] = True
+
+    # Independent emulator validation of the real stage1 compiler binary on a
+    # tiny source (virtual file table only, no host file access).
+    tiny_source = b"fn main() -> i32 { return 0; }\n"
+    tiny_path = extra_dir / "tiny.lore"
+    write_bytes(tiny_path, tiny_source)
+    tiny_expected = run([str(stage0_a), "check", "tiny.lore"], cwd=extra_dir)
+    try:
+        tiny_res = elf_emulator.run_elf(
+            stage1_compiler_elfs[STAGE0_SOURCE],
+            argv=["stage1_stage0", "check", "tiny.lore"],
+            files={"tiny.lore": tiny_source},
+            max_steps=STAGE1_MAX_STEPS)
+    except elf_emulator.ElfError as exc:
+        return fail(f"stage1 compiler emulator validation failed: {exc}")
+    except elf_emulator.ElfRunError as exc:
+        return fail(f"stage1 compiler emulation failed: {exc}")
+    if (tiny_res["exit"] != 0 or tiny_res["stderr"] != b"" or
+            tiny_res["trap"] is not None or
+            tiny_res["stdout"] != tiny_expected):
+        return fail("stage1 compiler emulator check mismatch")
+    stage1_emulator_checks = [{
+        "driver": "stage1_compiler/stage1_stage0.elf",
+        "mode": "check",
+        "source_sha256": sha256_bytes(tiny_source),
+        "stdout_sha256": sha256_bytes(tiny_res["stdout"]),
+        "exit": tiny_res["exit"],
+        "trap": tiny_res["trap"],
+        "emulator_steps": tiny_res["steps"],
+        "matches_host_stage0": True,
+    }]
+
     receipt = {
         "schema_version": 1,
         "kind": "bootstrap-frontend-receipt",
         "ok": True,
         "offline": True,
         "network": False,
-        "stage": "stage0-frontend-x86-64-elf-backend-and-stage1-artifact-drivers",
+        "stage": "stage1-self-hosting-compilers-and-dual-stdlib",
         "scope": {
             "implemented": [
                 "lexer", "parser", "canonical AST JSON", "canonical token source",
@@ -628,15 +913,18 @@ def main() -> int:
                 "ELF structural validation and independent Python x86-64 emulation",
                 "os_args/os_file/os_file_read/encoding::byte_to_str ELF backend builtins with offline emulator virtual file table",
                 "Lore-written stage1 artifact drivers compiled by Lore stage0+backend_x64 and emulated",
+                "stage1 Lore-compiled stage0/backend ELF compiler binaries with native self-source parity and byte-identical stage1/stage2 fixpoint",
+                "independent structural/emulator validation of stage1 compiler output",
+                "bootstrap-visible stdlib subset compiled by host, stage0 and stage1 with ELF execution",
+                "full stdlib fail-closed registered diagnostics with stage1 parity",
                 "self-parse", "artifact fixpoint",
             ],
             "missing": [
                 "errdefer/error-path and drop-declaration checking",
                 "loop/refinement contracts, invariant/decreases, and impure or generic contracts",
                 "generics/traits, runtime dangling-view R0007 descriptors, and heap reclamation",
-                "self-hosted stage1/stage2 full compiler binaries",
-                "full self-source artifact records in stage1 driver (driver covers corpus and driver self-source)",
-                "dual stdlib compilation",
+                "full stdlib compilation inside the closed subset (outside construct diagnostics are fail-closed)",
+                "full stage1/2/3 support for the complete production compiler outside the bootstrap subset",
             ],
         },
         "host_toolchain": {
@@ -660,6 +948,9 @@ def main() -> int:
                 {"path": p.relative_to(ROOT).as_posix(), "sha256": sha256_file(p)}
                 for p in stdlib_files()
             ],
+            "bootstrap_visible": bundle_stage1_line,
+            "full_corpus": full_stdlib_records,
+            "full_corpus_stage1_diagnostic_parity": full_stdlib_stage1_parity,
         },
         "stage0_build": {
             "source": STAGE0_SOURCE,
@@ -685,6 +976,15 @@ def main() -> int:
             "artifact_checks": artifact_checks,
             "elf_checks": elf_checks,
             "fixpoint_checks": fixpoint_checks,
+            "all_ok": True,
+        },
+        "stage1_compiler": {
+            "sources": list(STAGE1_COMPILER_SOURCES),
+            "binaries": stage1_compiler_records,
+            "self_host_checks": self_host_checks,
+            "mode_runs": stage1_mode_runs,
+            "fixpoint": stage1_fixpoints,
+            "emulator_checks": stage1_emulator_checks,
             "all_ok": True,
         },
         "sources": [records[rel] for rel in sources],
@@ -714,20 +1014,24 @@ def main() -> int:
                 r["stage1_ir_sha256"] == r["stage2_ir_sha256"]
                 for r in records.values()),
         },
-        "vm_native_parity": {
+        "native_parity": {
             "equal": True,
+            "engine": "native-direct",
             "modes": list(MODES),
             "corpus_files": [rel for rel in sources if rel != STAGE0_SOURCE],
             "stage0_self_modes": ["check"],
-            "comparisons": vm_checks,
+            "comparisons": native_checks,
         },
     }
     receipt_path = workdir / "receipt.json"
     receipt_path.write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n",
                             encoding="utf-8")
     print(f"bootstrap: ok sources={len(sources)} fixpoint=true "
-          f"vm_native_parity=true elf_corpus={len(elf_records)} "
+          f"native_parity=true elf_corpus={len(elf_records)} "
           f"stage1_drivers={len(driver_records)} "
+          f"stage1_compilers={len(stage1_compiler_records)} "
+          f"stage1_fixpoint=true stdlib_bootstrap=1 "
+          f"stdlib_full_fail_closed={len(full_stdlib_records)} "
           f"receipt={receipt_path}")
     return 0
 

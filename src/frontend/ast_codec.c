@@ -1440,6 +1440,11 @@ static void aw_item(AstWriter *w, const LangItem *it, unsigned depth) {
     for (size_t i = 0; i < it->as.fn.n_contracts; i++) {
       aw_contract(w, &it->as.fn.contracts[i], depth + 1);
     }
+    aw_u32(w, it->as.fn.has_error_set != 0 ? 1u : 0u);
+    aw_count(w, it->as.fn.n_error_set);
+    for (size_t i = 0; i < it->as.fn.n_error_set; i++) {
+      aw_name_path(w, &it->as.fn.error_set[i]);
+    }
     aw_block(w, it->as.fn.body, depth + 1);
     break;
   case LANG_ITEM_STRUCT:
@@ -1685,6 +1690,24 @@ static LangItem *ar_item(AstReader *r, unsigned depth) {
           cs[i] = *c;
         }
         it->as.fn.contracts = cs;
+      }
+    }
+    {
+      int es_flag = 0;
+      if (ar_flag(r, &es_flag)) {
+        it->as.fn.has_error_set = es_flag;
+      }
+      uint32_t ne = ar_count(r);
+      it->as.fn.n_error_set = ne;
+      if (!r->err && ne > 0) {
+        LangNamePath *es =
+            (LangNamePath *)ar_alloc(r, (size_t)ne * sizeof(LangNamePath));
+        if (es != NULL) {
+          for (size_t i = 0; i < (size_t)ne; i++) {
+            ar_name_path(r, &es[i]);
+          }
+          it->as.fn.error_set = es;
+        }
       }
     }
     it->as.fn.body = ar_block(r, depth + 1);

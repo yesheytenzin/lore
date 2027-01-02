@@ -26,6 +26,7 @@
     "Backend",
     "CleanupSafety",
     "CleanupSemantics",
+    "CompilerChain",
     "ConcurrencySafety",
     "ConcurrencySemantics",
     "ContractSafety",
@@ -33,6 +34,7 @@
     "DynamicBoundary",
     "ElfA64",
     "ElfLinkProofs",
+    "ElfRefinement",
     "ElfX64",
     "ElfX64Core",
     "EscapeBoundary",
@@ -68,9 +70,11 @@
     "SsaSemantics",
     "Validate",
     "ValidateAggregate",
+    "ValidateAggregateCore",
     "ValidateExtended",
     "ValidateExtendedCore",
     "ValidateMemory",
+    "ValidateMemoryCore",
     "ValidateOptimizer",
     "X64Decode",
     "X64Emit",
@@ -758,6 +762,54 @@
       "signature": "theorem x64_register_exact (size : Nat) : x64Mode size = true \u2194 size <= 16"
     },
     {
+      "full_name": "Lore.Chain.bundle_value_and_safety",
+      "module": "CompilerChain",
+      "name": "bundle_value_and_safety",
+      "signature": "theorem bundle_value_and_safety {b : SourceBundle} {p : Program} (h : checkSourceBundle b = .ok p) {locals : List Val} (hl : TypedVals locals b.fn.locals) : \u2203 v, evalBlock locals b.fn.body = some (.returns v) \u2227 valTy v = b.fn.retTy \u2227 RunsTo p (.running 0 [] locals []) (.returned v) \u2227 p.WellTyped \u2227 supportedBudget b"
+    },
+    {
+      "full_name": "Lore.Chain.checkSourceBundle_sound",
+      "module": "CompilerChain",
+      "name": "checkSourceBundle_sound",
+      "signature": "theorem checkSourceBundle_sound {b : SourceBundle} {p : Program} (h : checkSourceBundle b = .ok p) : supportGate b = true \u2227 checkFunction b.fn = .ok p \u2227 b.fn.WellTyped \u2227 p.WellTyped \u2227 (\u2200 s', Lore.Ownership.checkOwnershipPlan (initOwnState b.fn.locals.length) b.ownershipPlan = .ok s' \u2192 Lore.Ownership.OwnsOk s') \u2227 Lore.Cleanup.checkCleanupPlan (initialCleanupLocals b.fn.locals.length) [] b.cleanupPlan = true \u2227 Lore.Contracts.checkSummary b.contractDomain b.contractSummary = true \u2227 Lore.Contracts.checkCallRequires b.contractDomain b.callerFacts b.contractSummary = true \u2227 (\u2200 st \u2208 b.contractDomain, Lore.Contracts.SatisfiesAssumptions b.callerFacts st \u2192 \u2200 q \u2208 b.contractSummary.post, Lore.Contracts.evalPred st q = some true)"
+    },
+    {
+      "full_name": "Lore.Chain.initOwnState_ownsOk",
+      "module": "CompilerChain",
+      "name": "initOwnState_ownsOk",
+      "signature": "theorem initOwnState_ownsOk (n : Nat) : Lore.Ownership.OwnsOk (initOwnState n)"
+    },
+    {
+      "full_name": "Lore.Chain.linear_source_optimizer_value_preservation",
+      "module": "CompilerChain",
+      "name": "linear_source_optimizer_value_preservation",
+      "signature": "theorem linear_source_optimizer_value_preservation {f : Fn} {p : Program} {cfg after : Optimizer.Cfg} {passes : List ValidateOptimizer.Pass} (hcomp : compileLinearSource f = .ok (p, cfg)) (hopt : ValidateOptimizer.checkTransformation cfg after passes = .ok ()) (hor : ValidateOptimizer.SameOracles cfg after) {locals : List Val} (hl : TypedVals locals f.locals) : \u2203 v, evalBlock locals f.body = some (.returns v) \u2227 valTy v = f.retTy \u2227 RunsTo p (.running 0 [] locals []) (.returned v) \u2227 cfg.WellTyped \u2227 after.WellTyped \u2227 Optimizer.observeFuel cfg 1 0 [] locals [] = some (.returned v) \u2227 Optimizer.observeFuel after 1 0 [] locals [] = some (.returned v)"
+    },
+    {
+      "full_name": "Lore.Chain.source_contract_ok_props",
+      "module": "CompilerChain",
+      "name": "source_contract_ok_props",
+      "signature": "theorem source_contract_ok_props {locals v pre post s'} (h : runSourceContract locals v pre post = .ok s') : s' = localsState locals \u2227 (\u2200 p \u2208 pre, Lore.Contracts.evalPred (localsState locals) p = some true) \u2227 (\u2200 q \u2208 post, Lore.Contracts.evalPred (resultState locals v) q = some true)"
+    },
+    {
+      "full_name": "Lore.Chain.supportGate_fields",
+      "module": "CompilerChain",
+      "name": "supportGate_fields",
+      "signature": "theorem supportGate_fields {b : SourceBundle} (h : supportGate b = true) : b.fn.locals.length \u2264 maxSourceLocals \u2227 b.ownershipPlan.length \u2264 maxOwnershipOps \u2227 b.cleanupPlan.length \u2264 maxCleanupStmts"
+    },
+    {
+      "full_name": "Lore.Cleanup.accepted_cleanup_not_trapped",
+      "module": "CleanupSafety",
+      "name": "accepted_cleanup_not_trapped",
+      "signature": "theorem accepted_cleanup_not_trapped {locals defers stmts} (h : checkCleanupPlan locals defers stmts = true) : (runCleanupPlan locals defers stmts).casesOn (fun _ _ _ _ => False) (fun _ _ _ _ => False) (fun _ _ => True) (fun _ _ => False) = True"
+    },
+    {
+      "full_name": "Lore.Cleanup.checkCleanupPlan_done",
+      "module": "CleanupSafety",
+      "name": "checkCleanupPlan_done",
+      "signature": "theorem checkCleanupPlan_done {locals defers stmts} (h : checkCleanupPlan locals defers stmts = true) : \u2203 kind trace, runCleanupPlan locals defers stmts = .done kind trace"
+    },
+    {
       "full_name": "Lore.Cleanup.cleanup_defers_before_drops",
       "module": "CleanupSafety",
       "name": "cleanup_defers_before_drops",
@@ -836,6 +888,12 @@
       "signature": "theorem mem_deferEvents {kind : ExitKind} {defers : List Entry} {e : Event} : e \u2208 deferEvents kind defers \u2194 \u2203 d \u2208 defers, d.applies kind = true \u2227 e = .deferRun d.id"
     },
     {
+      "full_name": "Lore.Cleanup.normal_exit_plan_trace",
+      "module": "CleanupSafety",
+      "name": "normal_exit_plan_trace",
+      "signature": "theorem normal_exit_plan_trace (locals : List BindState) (defers : List Entry) (rest : List Stmt) : runSteps (1 + (defers.length + (locals.length + 1))) (.running (.exit .normal :: rest) locals defers []) = .done .normal (cleanupEvents .normal locals.reverse defers)"
+    },
+    {
       "full_name": "Lore.Cleanup.partial_move_drop_exact",
       "module": "CleanupSafety",
       "name": "partial_move_drop_exact",
@@ -846,6 +904,18 @@
       "module": "CleanupSafety",
       "name": "progress",
       "signature": "theorem progress (st : StepState) : (\u2203 st', step st = some st') \u2228 (\u2203 kind trace, st = .done kind trace) \u2228 (\u2203 reason trace, st = .trapped reason trace)"
+    },
+    {
+      "full_name": "Lore.Cleanup.repeatStatements_length",
+      "module": "CleanupSafety",
+      "name": "repeatStatements_length",
+      "signature": "theorem repeatStatements_length (n : Nat) (body : List Stmt) : (repeatStatements n body).length = n * body.length"
+    },
+    {
+      "full_name": "Lore.Cleanup.repeatStatements_succ",
+      "module": "CleanupSafety",
+      "name": "repeatStatements_succ",
+      "signature": "theorem repeatStatements_succ (n : Nat) (body : List Stmt) : repeatStatements (n + 1) body = body ++ repeatStatements n body"
     },
     {
       "full_name": "Lore.Cleanup.terminal_stuck",
@@ -938,10 +1008,34 @@
       "signature": "theorem bindObligation_id_deterministic {o1 o2 : Obligation} {n1 n2 : Nat} (ho : o1.site = o2.site) (hn : n1 = n2) : (bindObligation o1 n1).id = (bindObligation o2 n2).id"
     },
     {
+      "full_name": "Lore.Contracts.checkCallRequires_sound",
+      "module": "ContractSafety",
+      "name": "checkCallRequires_sound",
+      "signature": "theorem checkCallRequires_sound {domain : List State} {callerFacts : List Expr} {callee : CallSummary} (h : checkCallRequires domain callerFacts callee = true) : \u2200 st \u2208 domain, SatisfiesAssumptions callerFacts st \u2192 SatisfiesAssumptions callee.pre st"
+    },
+    {
+      "full_name": "Lore.Contracts.checkImplies_sound",
+      "module": "ContractSafety",
+      "name": "checkImplies_sound",
+      "signature": "theorem checkImplies_sound {domain : List State} {assumptions : List Expr} {goal : Expr} (h : checkImplies domain assumptions goal = true) : \u2200 st \u2208 domain, SatisfiesAssumptions assumptions st \u2192 evalPred st goal = some true"
+    },
+    {
+      "full_name": "Lore.Contracts.checkSummary_sound",
+      "module": "ContractSafety",
+      "name": "checkSummary_sound",
+      "signature": "theorem checkSummary_sound {domain : List State} {sm : CallSummary} (h : checkSummary domain sm = true) : \u2200 st \u2208 domain, SatisfiesAssumptions sm.pre st \u2192 \u2200 p \u2208 sm.post, evalPred st p = some true"
+    },
+    {
       "full_name": "Lore.Contracts.classify_proved_sound",
       "module": "ContractSafety",
       "name": "classify_proved_sound",
       "signature": "theorem classify_proved_sound {domain p} (h : classify domain p = .proved) : \u2200 s \u2208 domain, evalPred s p = some true"
+    },
+    {
+      "full_name": "Lore.Contracts.compose_call_sound",
+      "module": "ContractSafety",
+      "name": "compose_call_sound",
+      "signature": "theorem compose_call_sound {domain : List State} {callerFacts : List Expr} {callee : CallSummary} (hcallee : checkSummary domain callee = true) (hreq : checkCallRequires domain callerFacts callee = true) : \u2200 st \u2208 domain, SatisfiesAssumptions callerFacts st \u2192 \u2200 p \u2208 callee.post, evalPred st p = some true"
     },
     {
       "full_name": "Lore.Contracts.measured_loop_terminates",
@@ -954,6 +1048,18 @@
       "module": "ContractSafety",
       "name": "proved_obligation_never_false",
       "signature": "theorem proved_obligation_never_false {o : Obligation} {domain : List State} {s : State} (hsound : StatusSound o domain) (hstatus : o.status = .proved) (hmem : s \u2208 domain) (hassume : SatisfiesAssumptions o.assumptions s) : evalPred s o.formula = some true"
+    },
+    {
+      "full_name": "Lore.Contracts.runCallContract_fail_closed",
+      "module": "ContractSafety",
+      "name": "runCallContract_fail_closed",
+      "signature": "theorem runCallContract_fail_closed {s : State} {pre post : List Expr} {result : Value} (h : runCallContract s pre result post \u2260 .ok s) : \u2203 c, runCallContract s pre result post = .trapped c"
+    },
+    {
+      "full_name": "Lore.Contracts.runCallContract_ok_props",
+      "module": "ContractSafety",
+      "name": "runCallContract_ok_props",
+      "signature": "theorem runCallContract_ok_props {s : State} {pre post : List Expr} {result : Value} {s' : State} (h : runCallContract s pre result post = .ok s') : s' = s \u2227 (\u2200 p \u2208 pre, evalPred s p = some true) \u2227 (\u2200 q \u2208 post, evalPred ((\"result\", result) :: s) q = some true)"
     },
     {
       "full_name": "Lore.Contracts.runtimeCheck_fail_closed",
@@ -980,46 +1086,142 @@
       "signature": "theorem waiver_cannot_masquerade_as_proved {w : Waiver} {o : Obligation} (hreason : w.reason.isEmpty = false) (hid : w.id = o.id) : \u2203 o', applyWaiver w o = .ok o' \u2227 o'.status = .waived \u2227 Status.isProved o'.status = false \u2227 o'.status \u2260 .proved \u2227 o'.id = o.id \u2227 o'.site = o.site"
     },
     {
+      "full_name": "Lore.DynamicBoundary.accepted_image_has_no_dynamic_feature",
       "module": "DynamicBoundary",
       "name": "accepted_image_has_no_dynamic_feature",
-      "full_name": "Lore.DynamicBoundary.accepted_image_has_no_dynamic_feature",
       "signature": "theorem accepted_image_has_no_dynamic_feature {img : Image} (h : checkStaticImage img = true) : hasDynamicFeature img = false"
     },
     {
+      "full_name": "Lore.DynamicBoundary.accepted_image_imports_static",
       "module": "DynamicBoundary",
       "name": "accepted_image_imports_static",
-      "full_name": "Lore.DynamicBoundary.accepted_image_imports_static",
       "signature": "theorem accepted_image_imports_static {img : Image} (h : checkStaticImage img = true) : \u2200 k \u2208 img.imports, k = ImportKind.staticModule"
     },
     {
+      "full_name": "Lore.DynamicBoundary.checkStaticImage_sound",
       "module": "DynamicBoundary",
       "name": "checkStaticImage_sound",
-      "full_name": "Lore.DynamicBoundary.checkStaticImage_sound",
       "signature": "theorem checkStaticImage_sound {img : Image} (h : checkStaticImage img = true) : img.entry < img.codeSize \u2227 hasDynamicFeature img = false"
     },
     {
+      "full_name": "Lore.DynamicBoundary.dynamic_library_import_rejected",
       "module": "DynamicBoundary",
       "name": "dynamic_library_import_rejected",
-      "full_name": "Lore.DynamicBoundary.dynamic_library_import_rejected",
       "signature": "theorem dynamic_library_import_rejected {img : Image} (hmem : ImportKind.dynamicLibrary \u2208 img.imports) : checkStaticImage img = false"
     },
     {
+      "full_name": "Lore.DynamicBoundary.dynamic_relocation_rejected",
       "module": "DynamicBoundary",
       "name": "dynamic_relocation_rejected",
-      "full_name": "Lore.DynamicBoundary.dynamic_relocation_rejected",
       "signature": "theorem dynamic_relocation_rejected {img : Image} (hrel : img.dynamicRelocations \u2260 0) : checkStaticImage img = false"
     },
     {
+      "full_name": "Lore.DynamicBoundary.loader_symbol_rejected",
       "module": "DynamicBoundary",
       "name": "loader_symbol_rejected",
-      "full_name": "Lore.DynamicBoundary.loader_symbol_rejected",
       "signature": "theorem loader_symbol_rejected {img : Image} {sym : String} (hmem : sym \u2208 img.loaderSymbols) : checkStaticImage img = false"
     },
     {
+      "full_name": "Lore.DynamicBoundary.shared_object_writer_rejected",
       "module": "DynamicBoundary",
       "name": "shared_object_writer_rejected",
-      "full_name": "Lore.DynamicBoundary.shared_object_writer_rejected",
       "signature": "theorem shared_object_writer_rejected {img : Image} (hwriter : img.sharedObjectWriter = true) : checkStaticImage img = false"
+    },
+    {
+      "full_name": "Lore.ElfLink.abs64_load_bias_shift",
+      "module": "ElfLinkProofs",
+      "name": "abs64_load_bias_shift",
+      "signature": "theorem abs64_load_bias_shift {S A b v v' : Int} (h0 : relocateValue .x64Abs64 S A 0 0 0 false false = some v) (h1 : relocateValue .x64Abs64 (S + b) A 0 0 0 false false = some v') : v' = v + b"
+    },
+    {
+      "full_name": "Lore.ElfLink.addSymDef_common_after_real",
+      "module": "ElfLinkProofs",
+      "name": "addSymDef_common_after_real",
+      "signature": "theorem addSymDef_common_after_real (b : SymBind) (v s o : Nat) (d : SymDef) (hKind : d.kind = .common) : addSymDef (.defined b v s o) d = some (.defined b v s o)"
+    },
+    {
+      "full_name": "Lore.ElfLink.addSymDef_common_merge",
+      "module": "ElfLinkProofs",
+      "name": "addSymDef_common_merge",
+      "signature": "theorem addSymDef_common_merge (s1 a1 s2 a2 : Nat) : addSymDef (.common s1 a1) (mkCommonDef s2 a2) = some (.common (max s1 s2) (max a1 a2))"
+    },
+    {
+      "full_name": "Lore.ElfLink.addSymDef_duplicate_strong",
+      "module": "ElfLinkProofs",
+      "name": "addSymDef_duplicate_strong",
+      "signature": "theorem addSymDef_duplicate_strong (v0 s0 o0 : Nat) (d : SymDef) (hKind : d.kind = .real) (hBind : d.bind = .strong) : addSymDef (.defined .strong v0 s0 o0) d = none"
+    },
+    {
+      "full_name": "Lore.ElfLink.addSymDef_first_weak_wins",
+      "module": "ElfLinkProofs",
+      "name": "addSymDef_first_weak_wins",
+      "signature": "theorem addSymDef_first_weak_wins (v0 s0 o0 : Nat) (d : SymDef) (hKind : d.kind = .real) (hBind : d.bind = .weak) : addSymDef (.defined .weak v0 s0 o0) d = some (.defined .weak v0 s0 o0)"
+    },
+    {
+      "full_name": "Lore.ElfLink.addSymDef_real_after_common",
+      "module": "ElfLinkProofs",
+      "name": "addSymDef_real_after_common",
+      "signature": "theorem addSymDef_real_after_common (sz al : Nat) (d : SymDef) (hKind : d.kind = .real) : addSymDef (.common sz al) d = some (.defined d.bind d.value d.size d.origin)"
+    },
+    {
+      "full_name": "Lore.ElfLink.addSymDef_strong_after_weak",
+      "module": "ElfLinkProofs",
+      "name": "addSymDef_strong_after_weak",
+      "signature": "theorem addSymDef_strong_after_weak (d : SymDef) (hKind : d.kind = .real) (hBind : d.bind = .strong) (v0 s0 o0 : Nat) : addSymDef (.defined .weak v0 s0 o0) d = some (.defined .strong d.value d.size d.origin)"
+    },
+    {
+      "full_name": "Lore.ElfLink.addSymDef_weak_after_strong",
+      "module": "ElfLinkProofs",
+      "name": "addSymDef_weak_after_strong",
+      "signature": "theorem addSymDef_weak_after_strong (v0 s0 o0 : Nat) (d : SymDef) (hKind : d.kind = .real) (hBind : d.bind = .weak) : addSymDef (.defined .strong v0 s0 o0) d = some (.defined .strong v0 s0 o0)"
+    },
+    {
+      "full_name": "Lore.ElfLink.alignUp_cases",
+      "module": "ElfLinkProofs",
+      "name": "alignUp_cases",
+      "signature": "theorem alignUp_cases {value alignment result : Nat} (h : alignUp value alignment = some result) : let a"
+    },
+    {
+      "full_name": "Lore.ElfLink.alignUp_ge",
+      "module": "ElfLinkProofs",
+      "name": "alignUp_ge",
+      "signature": "theorem alignUp_ge {value alignment result : Nat} (h : alignUp value alignment = some result) : value <= result"
+    },
+    {
+      "full_name": "Lore.ElfLink.alignUp_idempotent",
+      "module": "ElfLinkProofs",
+      "name": "alignUp_idempotent",
+      "signature": "theorem alignUp_idempotent {value alignment : Nat} (hAlign : 0 < alignment) {r : Nat} (h : alignUp value alignment = some r) : alignUp r alignment = some r"
+    },
+    {
+      "full_name": "Lore.ElfLink.alignUp_le_max",
+      "module": "ElfLinkProofs",
+      "name": "alignUp_le_max",
+      "signature": "theorem alignUp_le_max {value alignment result : Nat} (hValue : value <= u64Max) (h : alignUp value alignment = some result) : result <= u64Max"
+    },
+    {
+      "full_name": "Lore.ElfLink.alignUp_mod",
+      "module": "ElfLinkProofs",
+      "name": "alignUp_mod",
+      "signature": "theorem alignUp_mod {value alignment result : Nat} (hAlign : 0 < alignment) (h : alignUp value alignment = some result) : result % alignment = 0"
+    },
+    {
+      "full_name": "Lore.ElfLink.alignUp_zero",
+      "module": "ElfLinkProofs",
+      "name": "alignUp_zero",
+      "signature": "theorem alignUp_zero (value : Nat) : alignUp value 0 = some value"
+    },
+    {
+      "full_name": "Lore.ElfLink.align_basic_examples",
+      "module": "ElfLinkProofs",
+      "name": "align_basic_examples",
+      "signature": "theorem align_basic_examples : alignUp 4096 4096 = some 4096 \u2227 alignUp 4097 4096 = some 8192 \u2227 alignUp 12 0 = some 12 \u2227 alignUp 15 8 = some 16"
+    },
+    {
+      "full_name": "Lore.ElfLink.align_rejects_overflow",
+      "module": "ElfLinkProofs",
+      "name": "align_rejects_overflow",
+      "signature": "theorem align_rejects_overflow : alignUp u64Max 8 = none"
     },
     {
       "full_name": "Lore.ElfLink.allocSlots_sound",
@@ -1034,16 +1236,172 @@
       "signature": "theorem applyRelocBuf_sound {mem mem' : Nat -> Nat} {bufSize : Nat} {kind : RelocKind} {off : Nat} {S A P L G : Int} {usePlt useGot : Bool} (h : applyRelocBuf mem bufSize kind off S A P L G usePlt useGot = some mem') : off + relocWidth kind <= bufSize \u2227 \u2203 v, relocateValue kind S A P L G usePlt useGot = some v \u2227 (\u2200 i, i < off \u2228 off + relocWidth kind <= i -> mem' i = mem i) \u2227 (\u2200 i, off <= i \u2227 i < off + relocWidth kind -> mem' i = byteAt v (relocWidth kind) (i - off))"
     },
     {
+      "full_name": "Lore.ElfLink.bssAlignEffOf_pos",
+      "module": "ElfLinkProofs",
+      "name": "bssAlignEffOf_pos",
+      "signature": "theorem bssAlignEffOf_pos (b : Nat) : 0 < bssAlignEffOf b"
+    },
+    {
+      "full_name": "Lore.ElfLink.byteAt_lt_256",
+      "module": "ElfLinkProofs",
+      "name": "byteAt_lt_256",
+      "signature": "theorem byteAt_lt_256 (v : Int) (width idx : Nat) : byteAt v width idx < 256"
+    },
+    {
+      "full_name": "Lore.ElfLink.checkOutputPolicy_rejects_ifunc",
+      "module": "ElfLinkProofs",
+      "name": "checkOutputPolicy_rejects_ifunc",
+      "signature": "theorem checkOutputPolicy_rejects_ifunc (kind : ElfOutputKind) : checkOutputPolicy ({ kind := kind, segmentWX := false, sectionWX := false, feature := .ifunc, relocWidths := [] } : OutputPolicy) = false"
+    },
+    {
+      "full_name": "Lore.ElfLink.checkOutputPolicy_rejects_odd_width",
+      "module": "ElfLinkProofs",
+      "name": "checkOutputPolicy_rejects_odd_width",
+      "signature": "theorem checkOutputPolicy_rejects_odd_width {w : Nat} (h : w \u2260 0 \u2227 w \u2260 2 \u2227 w \u2260 4 \u2227 w \u2260 8) : checkOutputPolicy ({ kind := .staticExec, segmentWX := false, sectionWX := false, feature := .none, relocWidths := [(0, w)] } : OutputPolicy) = false"
+    },
+    {
+      "full_name": "Lore.ElfLink.checkOutputPolicy_rejects_tlsdesc",
+      "module": "ElfLinkProofs",
+      "name": "checkOutputPolicy_rejects_tlsdesc",
+      "signature": "theorem checkOutputPolicy_rejects_tlsdesc (kind : ElfOutputKind) : checkOutputPolicy ({ kind := kind, segmentWX := false, sectionWX := false, feature := .tlsDesc, relocWidths := [] } : OutputPolicy) = false"
+    },
+    {
+      "full_name": "Lore.ElfLink.checkOutputPolicy_rejects_wx",
+      "module": "ElfLinkProofs",
+      "name": "checkOutputPolicy_rejects_wx",
+      "signature": "theorem checkOutputPolicy_rejects_wx {p : OutputPolicy} (hseg : p.segmentWX = true \u2228 p.sectionWX = true) : checkOutputPolicy p = false"
+    },
+    {
+      "full_name": "Lore.ElfLink.checkOutputPolicy_sound",
+      "module": "ElfLinkProofs",
+      "name": "checkOutputPolicy_sound",
+      "signature": "theorem checkOutputPolicy_sound {p : OutputPolicy} (h : checkOutputPolicy p = true) : OutputPolicyOK p"
+    },
+    {
+      "full_name": "Lore.ElfLink.checkOutputPolicy_static_rejects_dynamic",
+      "module": "ElfLinkProofs",
+      "name": "checkOutputPolicy_static_rejects_dynamic",
+      "signature": "theorem checkOutputPolicy_static_rejects_dynamic (feat : DynamicFeature) (hfeat : feat \u2260 .none) : checkOutputPolicy ({ kind := .staticExec, segmentWX := false, sectionWX := false, feature := feat, relocWidths := [] } : OutputPolicy) = false"
+    },
+    {
+      "full_name": "Lore.ElfLink.checkedAdd_sound",
+      "module": "ElfLinkProofs",
+      "name": "checkedAdd_sound",
+      "signature": "theorem checkedAdd_sound {a b result : Nat} (h : checkedAdd a b = some result) : result = a + b \u2227 result <= u64Max"
+    },
+    {
+      "full_name": "Lore.ElfLink.checkedBranch26_sound",
+      "module": "ElfLinkProofs",
+      "name": "checkedBranch26_sound",
+      "signature": "theorem checkedBranch26_sound {delta r : Int} (h : checkedBranch26 delta = some r) : r = delta / 4 \u2227 delta % 4 = 0 \u2227 -33554432 <= r \u2227 r <= 33554431"
+    },
+    {
+      "full_name": "Lore.ElfLink.checkedMul_sound",
+      "module": "ElfLinkProofs",
+      "name": "checkedMul_sound",
+      "signature": "theorem checkedMul_sound {a b result : Nat} (h : checkedMul a b = some result) : result = a * b \u2227 result <= u64Max"
+    },
+    {
+      "full_name": "Lore.ElfLink.checkedS32_sound",
+      "module": "ElfLinkProofs",
+      "name": "checkedS32_sound",
+      "signature": "theorem checkedS32_sound {v r : Int} (h : checkedS32 v = some r) : r = v \u2227 i32Min <= v \u2227 v <= i32Max"
+    },
+    {
+      "full_name": "Lore.ElfLink.checkedS64_sound",
+      "module": "ElfLinkProofs",
+      "name": "checkedS64_sound",
+      "signature": "theorem checkedS64_sound {v r : Int} (h : checkedS64 v = some r) : r = v \u2227 i64Min <= v \u2227 v <= i64Max"
+    },
+    {
+      "full_name": "Lore.ElfLink.checkedU16_sound",
+      "module": "ElfLinkProofs",
+      "name": "checkedU16_sound",
+      "signature": "theorem checkedU16_sound {v r : Int} (h : checkedU16 v = some r) : r = v \u2227 0 <= v \u2227 v <= 65535"
+    },
+    {
+      "full_name": "Lore.ElfLink.checkedU32_sound",
+      "module": "ElfLinkProofs",
+      "name": "checkedU32_sound",
+      "signature": "theorem checkedU32_sound {v r : Int} (h : checkedU32 v = some r) : r = v \u2227 0 <= v \u2227 v <= u32MaxInt"
+    },
+    {
       "full_name": "Lore.ElfLink.checkedU64_sound",
       "module": "ElfLinkProofs",
       "name": "checkedU64_sound",
       "signature": "theorem checkedU64_sound {v r : Int} (h : checkedU64 v = some r) : r = v \u2227 0 <= v \u2227 v <= u64MaxInt"
     },
     {
+      "full_name": "Lore.ElfLink.checked_add_past_limit",
+      "module": "ElfLinkProofs",
+      "name": "checked_add_past_limit",
+      "signature": "theorem checked_add_past_limit : checkedAdd u64Max 1 = none"
+    },
+    {
+      "full_name": "Lore.ElfLink.common_merge_is_order_independent",
+      "module": "ElfLinkProofs",
+      "name": "common_merge_is_order_independent",
+      "signature": "theorem common_merge_is_order_independent (a b : Nat) (s1 a1 s2 a2 : Nat) (h : addSymDef (.common s1 a1) (mkCommonDef s2 a2) = some (.common a b)) : a = max s1 s2 \u2227 b = max a1 a2"
+    },
+    {
+      "full_name": "Lore.ElfLink.compact_example_lookup_bounds",
+      "module": "ElfLinkProofs",
+      "name": "compact_example_lookup_bounds",
+      "signature": "theorem compact_example_lookup_bounds : lookupPlacement [{ index := 3, off := 0, size := 16, align := 16 }, { index := 5, off := 16, size := 24, align := 8 }, { index := 9, off := 40, size := 8, align := 8 }] 5 = some { index := 5, off := 16, size := 24, align := 8 }"
+    },
+    {
       "full_name": "Lore.ElfLink.computeExecLayout_invariants",
       "module": "ElfLinkProofs",
       "name": "computeExecLayout_invariants",
       "signature": "theorem computeExecLayout_invariants {base startupLen textSize rodataSize dataSize bssSize bssAlign : Nat} {lay : ExecLayout} (h : computeExecLayout base startupLen textSize rodataSize dataSize bssSize bssAlign = some lay) : lay.base = base \u2227 lay.base % elfPageSize = 0 \u2227 lay.headerSize = ehdrSize + lay.phnum * phdrSize \u2227 lay.textOff % 16 = 0 \u2227 lay.rodataOff % 8 = 0 \u2227 lay.textSecVaddr = base + lay.textOff \u2227 lay.textVaddr = lay.textSecVaddr + startupLen \u2227 lay.rodataVaddr = base + lay.rodataOff \u2227 lay.textOff + startupLen + textSize <= lay.rodataOff \u2227 lay.rodataOff + rodataSize = lay.rxEnd \u2227 (lay.writable = true -> (lay.dataOff % elfPageSize = 0 \u2227 lay.rxEnd <= lay.dataOff \u2227 lay.dataVaddr = base + lay.dataOff \u2227 lay.bssVaddr % lay.bssAlignEff = 0 \u2227 lay.dataVaddr + lay.rwFilesz <= lay.bssVaddr \u2227 lay.bssVaddr + bssSize = lay.dataVaddr + lay.rwMemsz \u2227 lay.rwFilesz <= lay.rwMemsz \u2227 lay.loadFileEnd = lay.dataOff + lay.rwFilesz)) \u2227 (lay.writable = false -> (lay.dataOff = lay.rxEnd \u2227 lay.dataVaddr = base + lay.rxEnd \u2227 lay.bssVaddr = lay.dataVaddr \u2227 lay.rwFilesz = 0 \u2227 lay.rwMemsz = 0))"
+    },
+    {
+      "full_name": "Lore.ElfLink.dead_section_not_placed",
+      "module": "ElfLinkProofs",
+      "name": "dead_section_not_placed",
+      "signature": "theorem dead_section_not_placed {s : SectionSpec} (hdead : s.alive = false) : keepReloc s 0 = false"
+    },
+    {
+      "full_name": "Lore.ElfLink.duplicate_strong_rejected_either_order",
+      "module": "ElfLinkProofs",
+      "name": "duplicate_strong_rejected_either_order",
+      "signature": "theorem duplicate_strong_rejected_either_order (a b : SymDef) (haKind : a.kind = .real) (haBind : a.bind = .strong) (hbKind : b.kind = .real) (hbBind : b.bind = .strong) : resolveDefs .undef [a, b] = none \u2227 resolveDefs .undef [b, a] = none"
+    },
+    {
+      "full_name": "Lore.ElfLink.dynamic_relocation_load_bias_invariant",
+      "module": "ElfLinkProofs",
+      "name": "dynamic_relocation_load_bias_invariant",
+      "signature": "theorem dynamic_relocation_load_bias_invariant {i : Nat} {p : OutputPolicy} (hp : checkOutputPolicy p = true) (hFeat : p.feature = .relative \u2228 p.feature = .globDat \u2228 p.feature = .jumpSlot \u2228 p.feature = .tlsTp \u2228 p.feature = .tlsGd) (hKind : p.kind = .staticPie \u2228 p.kind = .shared) : outputKindAllowsDynamic p.kind = true"
+    },
+    {
+      "full_name": "Lore.ElfLink.effectiveAlign_of_pos",
+      "module": "ElfLinkProofs",
+      "name": "effectiveAlign_of_pos",
+      "signature": "theorem effectiveAlign_of_pos {alignment : Nat} (h : 0 < alignment) : effectiveAlign alignment = alignment"
+    },
+    {
+      "full_name": "Lore.ElfLink.effectiveAlign_pos",
+      "module": "ElfLinkProofs",
+      "name": "effectiveAlign_pos",
+      "signature": "theorem effectiveAlign_pos (alignment : Nat) : 0 < effectiveAlign alignment"
+    },
+    {
+      "full_name": "Lore.ElfLink.elf_e_type_table",
+      "module": "ElfLinkProofs",
+      "name": "elf_e_type_table",
+      "signature": "theorem elf_e_type_table : elfEType .relocatable = 1 \u2227 elfEType .staticExec = 2 \u2227 elfEType .staticPie = 3 \u2227 elfEType .shared = 3"
+    },
+    {
+      "full_name": "Lore.ElfLink.et_dyn_page_alignment",
+      "module": "ElfLinkProofs",
+      "name": "et_dyn_page_alignment",
+      "signature": "theorem et_dyn_page_alignment {p : Nat} (hp : p % elfPageSize = 0) : (p + 0) % elfPageSize = 0"
+    },
+    {
+      "full_name": "Lore.ElfLink.executable_layout_example",
+      "module": "ElfLinkProofs",
+      "name": "executable_layout_example",
+      "signature": "theorem executable_layout_example : (match computeExecLayout 0x400000 0 0x100 0x20 0x30 0x40 0 with | some lay => lay.headerSize == 176 && lay.textOff == 176 && lay.textVaddr == 0x4000B0 && lay.rodataOff == 0x1B0 && lay.rxEnd == 0x1D0 && lay.dataOff == 0x1000 && lay.dataVaddr == 0x401000 && lay.bssVaddr == 0x401030 && lay.rwFilesz == 0x30 && lay.rwMemsz == 0x70 && lay.loadFileEnd == 0x1030 | none => false) = true"
     },
     {
       "full_name": "Lore.ElfLink.executable_rw_segment_invariants",
@@ -1058,10 +1416,34 @@
       "signature": "theorem executable_rx_segment_invariants {base startupLen textSize rodataSize dataSize bssSize bssAlign : Nat} {lay : ExecLayout} (h : computeExecLayout base startupLen textSize rodataSize dataSize bssSize bssAlign = some lay) : (rxLoadSegment lay).offset % (rxLoadSegment lay).align = (rxLoadSegment lay).vaddr % (rxLoadSegment lay).align \u2227 (rxLoadSegment lay).filesz = (rxLoadSegment lay).memsz \u2227 (rxLoadSegment lay).filesz <= (rxLoadSegment lay).memsz \u2227 (rxLoadSegment lay).flags.wxSafe = true \u2227 (rxLoadSegment lay).flags.toWord = 5"
     },
     {
+      "full_name": "Lore.ElfLink.finalizeSectionTable_sound",
+      "module": "ElfLinkProofs",
+      "name": "finalizeSectionTable_sound",
+      "signature": "theorem finalizeSectionTable_sound {cursor shnum shoff tableEnd : Nat} (h : finalizeSectionTable cursor shnum = some (shoff, tableEnd)) : cursor <= shoff \u2227 shoff % 8 = 0 \u2227 tableEnd = shoff + shnum * shdrSize \u2227 tableEnd <= u64Max \u2227 shoff <= tableEnd"
+    },
+    {
+      "full_name": "Lore.ElfLink.folded_section_keeps_no_relocs",
+      "module": "ElfLinkProofs",
+      "name": "folded_section_keeps_no_relocs",
+      "signature": "theorem folded_section_keeps_no_relocs {s : SectionSpec} {r : Nat} (hfold : s.folded = true) : keepReloc s r = false"
+    },
+    {
       "full_name": "Lore.ElfLink.gc_closed_contains_reachable",
       "module": "ElfLinkProofs",
       "name": "gc_closed_contains_reachable",
       "signature": "theorem gc_closed_contains_reachable {edges : Nat -> List Nat} {roots alive : List Nat} (hRoot : \u2200 r \u2208 roots, r \u2208 alive) (hClosed : \u2200 a, a \u2208 alive -> \u2200 b \u2208 edges a, b \u2208 alive) {x : Nat} (hx : GcReachable edges roots x) : x \u2208 alive"
+    },
+    {
+      "full_name": "Lore.ElfLink.gc_example_reachable",
+      "module": "ElfLinkProofs",
+      "name": "gc_example_reachable",
+      "signature": "theorem gc_example_reachable : GcReachable (fun i => if i = 0 then [1] else if i = 1 then [2] else []) [0] 2"
+    },
+    {
+      "full_name": "Lore.ElfLink.got_plt_allocation_example",
+      "module": "ElfLinkProofs",
+      "name": "got_plt_allocation_example",
+      "signature": "theorem got_plt_allocation_example : allocSlots 0 8 [8, 8, 16] = some ([{ off := 0, size := 8 }, { off := 8, size := 8 }, { off := 16, size := 16 }], 32)"
     },
     {
       "full_name": "Lore.ElfLink.got_slot_placement_bounds",
@@ -1076,10 +1458,94 @@
       "signature": "theorem icf_alias_preserves_bytes {m r : SectionSpec} (hEq : SectionsEquivalent m r) {baseOff k : Nat} (hk : k < m.size) : imageByte m baseOff (baseOff + k) = imageByte r baseOff (baseOff + k)"
     },
     {
+      "full_name": "Lore.ElfLink.icf_alias_symbol_same_address",
+      "module": "ElfLinkProofs",
+      "name": "icf_alias_symbol_same_address",
+      "signature": "theorem icf_alias_symbol_same_address {off delta v1 v2 : Nat} (h1 : remapSymbolValue off delta = some v1) (h2 : remapSymbolValue off delta = some v2) : v1 = v2"
+    },
+    {
+      "full_name": "Lore.ElfLink.icf_compact_example",
+      "module": "ElfLinkProofs",
+      "name": "icf_compact_example",
+      "signature": "theorem icf_compact_example : placeRoots 0 [{ index := 3, size := 16, align := 16 }, { index := 5, size := 24, align := 8 }, { index := 9, size := 8, align := 8 }] = some ([{ index := 3, off := 0, size := 16, align := 16 }, { index := 5, off := 16, size := 24, align := 8 }, { index := 9, off := 40, size := 8, align := 8 }], 48)"
+    },
+    {
+      "full_name": "Lore.ElfLink.icf_folded_alias_remap_bounds",
+      "module": "ElfLinkProofs",
+      "name": "icf_folded_alias_remap_bounds",
+      "signature": "theorem icf_folded_alias_remap_bounds {start : Nat} {roots : List RootSpec} {placements : List RootPlacement} {final repIdx memberSize : Nat} {pRep : RootPlacement} (hAlign : \u2200 r \u2208 roots, 0 < r.align) (hPlaces : placeRoots start roots = some (placements, final)) (hRepLookup : lookupPlacement placements repIdx = some pRep) (hSameSize : memberSize = pRep.size) : \u2203 off, (lookupPlacement placements repIdx).map (fun p => p.off) = some off \u2227 off + memberSize <= final"
+    },
+    {
+      "full_name": "Lore.ElfLink.icf_folded_relocations_dropped",
+      "module": "ElfLinkProofs",
+      "name": "icf_folded_relocations_dropped",
+      "signature": "theorem icf_folded_relocations_dropped {s : SectionSpec} {r : Nat} (hfold : s.folded = true) : (if s.alive && !s.folded then [r] else []) = []"
+    },
+    {
+      "full_name": "Lore.ElfLink.implicit_addend_abs64_unsigned",
+      "module": "ElfLinkProofs",
+      "name": "implicit_addend_abs64_unsigned",
+      "signature": "theorem implicit_addend_abs64_unsigned {raw : Nat} : implicitAddend .x64Abs64 8 raw = Int.ofNat (raw % (256 ^ 8))"
+    },
+    {
+      "full_name": "Lore.ElfLink.implicit_addend_examples",
+      "module": "ElfLinkProofs",
+      "name": "implicit_addend_examples",
+      "signature": "theorem implicit_addend_examples : implicitAddend .x64Pc32 4 0xFFFFFFFE = -2 \u2227 implicitAddend .x64Abs64 8 0xFFFFFFFFFFFFFFFF = 18446744073709551615 \u2227 implicitAddend .x64Abs32 4 0xFFFFFFFF = 4294967295"
+    },
+    {
       "full_name": "Lore.ElfLink.implicit_addend_pc32_signed",
       "module": "ElfLinkProofs",
       "name": "implicit_addend_pc32_signed",
       "signature": "theorem implicit_addend_pc32_signed {raw width : Nat} (h : width < 8) : implicitAddend .x64Pc32 width raw = signExtend raw width"
+    },
+    {
+      "full_name": "Lore.ElfLink.layoutRw_spec",
+      "module": "ElfLinkProofs",
+      "name": "layoutRw_spec",
+      "signature": "theorem layoutRw_spec {rx : RxLayout} {dataSize bssSize bssAlignEff : Nat} {rw : RwLayout} (hAlign : 0 < bssAlignEff) (h : layoutRw rx dataSize bssSize bssAlignEff = some rw) : rx.rxEnd <= rw.dataOff \u2227 rw.dataOff % elfPageSize = 0 \u2227 rw.dataVaddr = rx.base + rw.dataOff \u2227 rw.dataVaddr + dataSize <= rw.bssVaddr \u2227 rw.bssVaddr % bssAlignEff = 0"
+    },
+    {
+      "full_name": "Lore.ElfLink.layoutRw_zero_fill_spec",
+      "module": "ElfLinkProofs",
+      "name": "layoutRw_zero_fill_spec",
+      "signature": "theorem layoutRw_zero_fill_spec {rx : RxLayout} {dataSize bssSize bssAlignEff : Nat} {rw : RwLayout} (hAlign : 0 < bssAlignEff) (h : layoutRw rx dataSize bssSize bssAlignEff = some rw) : rw.loadFileEnd = rw.dataOff + dataSize \u2227 rw.rwFilesz = dataSize \u2227 rw.rwMemsz = (rw.bssVaddr - rw.dataVaddr) + bssSize \u2227 rw.dataVaddr + rw.rwFilesz <= rw.bssVaddr \u2227 rw.bssVaddr + bssSize = rw.dataVaddr + rw.rwMemsz \u2227 rw.rwFilesz <= rw.rwMemsz \u2227 rw.loadFileEnd <= rw.dataOff + rw.rwFilesz"
+    },
+    {
+      "full_name": "Lore.ElfLink.layoutRx_sound",
+      "module": "ElfLinkProofs",
+      "name": "layoutRx_sound",
+      "signature": "theorem layoutRx_sound {base startupLen textSize rodataSize phnum bssAlignEff : Nat} {writable : Bool} {rx : RxLayout} (h : layoutRx base startupLen textSize rodataSize phnum writable bssAlignEff = some rx) : rx.base = base \u2227 rx.phnum = phnum \u2227 rx.headerSize = ehdrSize + phnum * phdrSize \u2227 rx.headerSize <= rx.textOff \u2227 rx.textOff % 16 = 0 \u2227 rx.textSecVaddr = base + rx.textOff \u2227 rx.textVaddr = rx.textSecVaddr + startupLen \u2227 rx.textOff + startupLen + textSize <= rx.rodataOff \u2227 rx.rodataOff % 8 = 0 \u2227 rx.rodataVaddr = base + rx.rodataOff \u2227 rx.rxEnd = rx.rodataOff + rodataSize \u2227 rx.textOff + startupLen + textSize <= rx.rxEnd \u2227 rx.headerSize <= rx.rxEnd"
+    },
+    {
+      "full_name": "Lore.ElfLink.load_segment_alignment_congruent",
+      "module": "ElfLinkProofs",
+      "name": "load_segment_alignment_congruent",
+      "signature": "theorem load_segment_alignment_congruent {s : LoadSegment} {base : Nat} (hAlign : s.align = elfPageSize) (hBase : s.vaddr = base + s.offset) (hBasePage : base % elfPageSize = 0) : s.offset % elfPageSize = s.vaddr % elfPageSize"
+    },
+    {
+      "full_name": "Lore.ElfLink.lookupPlacement_bounds",
+      "module": "ElfLinkProofs",
+      "name": "lookupPlacement_bounds",
+      "signature": "theorem lookupPlacement_bounds {start : Nat} {roots : List RootSpec} {placements : List RootPlacement} {final : Nat} {index : Nat} {p : RootPlacement} (hAlign : \u2200 r \u2208 roots, 0 < r.align) (hPlaces : placeRoots start roots = some (placements, final)) (hLookup : lookupPlacement placements index = some p) : start <= p.off \u2227 p.off % p.align = 0 \u2227 p.off + p.size <= final"
+    },
+    {
+      "full_name": "Lore.ElfLink.lookupPlacement_mem",
+      "module": "ElfLinkProofs",
+      "name": "lookupPlacement_mem",
+      "signature": "theorem lookupPlacement_mem {placements : List RootPlacement} {index : Nat} {p : RootPlacement} (h : lookupPlacement placements index = some p) : p \u2208 placements"
+    },
+    {
+      "full_name": "Lore.ElfLink.patchWindow_inside",
+      "module": "ElfLinkProofs",
+      "name": "patchWindow_inside",
+      "signature": "theorem patchWindow_inside (mem : Nat -> Nat) (off width : Nat) (fresh : Nat -> Nat) {i : Nat} (hIn : off <= i \u2227 i < off + width) : patchWindow mem off width fresh i = fresh i"
+    },
+    {
+      "full_name": "Lore.ElfLink.patchWindow_outside",
+      "module": "ElfLinkProofs",
+      "name": "patchWindow_outside",
+      "signature": "theorem patchWindow_outside (mem : Nat -> Nat) (off width : Nat) (fresh : Nat -> Nat) {i : Nat} (hOut : i < off \u2228 off + width <= i) : patchWindow mem off width fresh i = mem i"
     },
     {
       "full_name": "Lore.ElfLink.pc_relative_bias_invariant",
@@ -1088,10 +1554,166 @@
       "signature": "theorem pc_relative_bias_invariant (kind : RelocKind) (hPc : kind = .x64Pc32 \u2228 kind = .x64Pc64 \u2228 kind = .x64Plt32 \u2228 kind = .x64Gotpcrel \u2228 kind = .x64Gotpcrelx \u2228 kind = .x64RexGotpcrelx \u2228 kind = .a64Prel64 \u2228 kind = .a64Prel32 \u2228 kind = .a64Call26 \u2228 kind = .a64Jump26) {S A P L G b v : Int} {usePlt useGot : Bool} (h : relocateValue kind S A P L G usePlt useGot = some v) : relocateValue kind (S + b) A (P + b) (L + b) (G + b) usePlt useGot = some v"
     },
     {
+      "full_name": "Lore.ElfLink.phdr_table_end_examples",
+      "module": "ElfLinkProofs",
+      "name": "phdr_table_end_examples",
+      "signature": "theorem phdr_table_end_examples : phdrTableEnd 1 = 120 \u2227 phdrTableEnd 2 = 176 \u2227 phdrTableEnd 3 = 232"
+    },
+    {
+      "full_name": "Lore.ElfLink.placeRoots_sound",
+      "module": "ElfLinkProofs",
+      "name": "placeRoots_sound",
+      "signature": "theorem placeRoots_sound {start : Nat} {roots : List RootSpec} {placements : List RootPlacement} {final : Nat} (hAlign : \u2200 r \u2208 roots, 0 < r.align) (h : placeRoots start roots = some (placements, final)) : placements.length = roots.length \u2227 start <= final \u2227 (\u2200 p \u2208 placements, start <= p.off) \u2227 (\u2200 p \u2208 placements, p.off % p.align = 0) \u2227 (\u2200 p \u2208 placements, p.off + p.size <= final) \u2227 PairwiseBy (fun a b => a.off + a.size <= b.off) placements"
+    },
+    {
+      "full_name": "Lore.ElfLink.plt_allocation_example",
+      "module": "ElfLinkProofs",
+      "name": "plt_allocation_example",
+      "signature": "theorem plt_allocation_example : allocSlots 0 16 [16, 16, 16] = some ([{ off := 0, size := 16 }, { off := 16, size := 16 }, { off := 32, size := 16 }], 48)"
+    },
+    {
+      "full_name": "Lore.ElfLink.policy_accept_no_ifunc",
+      "module": "ElfLinkProofs",
+      "name": "policy_accept_no_ifunc",
+      "signature": "theorem policy_accept_no_ifunc {p : OutputPolicy} (h : checkOutputPolicy p = true) : p.feature \u2260 .ifunc"
+    },
+    {
+      "full_name": "Lore.ElfLink.policy_accept_no_section_wx",
+      "module": "ElfLinkProofs",
+      "name": "policy_accept_no_section_wx",
+      "signature": "theorem policy_accept_no_section_wx {p : OutputPolicy} (h : checkOutputPolicy p = true) : p.sectionWX = false"
+    },
+    {
+      "full_name": "Lore.ElfLink.policy_accept_no_segment_wx",
+      "module": "ElfLinkProofs",
+      "name": "policy_accept_no_segment_wx",
+      "signature": "theorem policy_accept_no_segment_wx {p : OutputPolicy} (h : checkOutputPolicy p = true) : p.segmentWX = false"
+    },
+    {
+      "full_name": "Lore.ElfLink.policy_accept_no_tlsdesc",
+      "module": "ElfLinkProofs",
+      "name": "policy_accept_no_tlsdesc",
+      "signature": "theorem policy_accept_no_tlsdesc {p : OutputPolicy} (h : checkOutputPolicy p = true) : p.feature \u2260 .tlsDesc"
+    },
+    {
+      "full_name": "Lore.ElfLink.real_beats_common_either_order",
+      "module": "ElfLinkProofs",
+      "name": "real_beats_common_either_order",
+      "signature": "theorem real_beats_common_either_order (d : SymDef) (sz al : Nat) (hKind : d.kind = .real) : resolveDefs .undef [d, asCommon d sz al] = some (.defined d.bind d.value d.size d.origin) \u2227 resolveDefs .undef [asCommon d sz al, d] = some (.defined d.bind d.value d.size d.origin)"
+    },
+    {
+      "full_name": "Lore.ElfLink.reloc_abs32_unsigned_bounds",
+      "module": "ElfLinkProofs",
+      "name": "reloc_abs32_unsigned_bounds",
+      "signature": "theorem reloc_abs32_unsigned_bounds {S A P L G v : Int} {usePlt useGot : Bool} (h : relocateValue .x64Abs32 S A P L G usePlt useGot = some v) : v = S + A \u2227 0 <= v \u2227 v <= u32MaxInt"
+    },
+    {
+      "full_name": "Lore.ElfLink.reloc_abs64_unsigned_bounds",
+      "module": "ElfLinkProofs",
+      "name": "reloc_abs64_unsigned_bounds",
+      "signature": "theorem reloc_abs64_unsigned_bounds {S A P L G v : Int} {usePlt useGot : Bool} (h : relocateValue .x64Abs64 S A P L G usePlt useGot = some v) : v = S + A \u2227 0 <= v \u2227 v <= u64MaxInt"
+    },
+    {
+      "full_name": "Lore.ElfLink.reloc_call26_bounds",
+      "module": "ElfLinkProofs",
+      "name": "reloc_call26_bounds",
+      "signature": "theorem reloc_call26_bounds {S A P L G v : Int} {usePlt useGot : Bool} (h : relocateValue .a64Call26 S A P L G usePlt useGot = some v) : v = (S + A - P) / 4 \u2227 (S + A - P) % 4 = 0 \u2227 -33554432 <= v \u2227 v <= 33554431"
+    },
+    {
+      "full_name": "Lore.ElfLink.reloc_matrix_entries_bounded",
+      "module": "ElfLinkProofs",
+      "name": "reloc_matrix_entries_bounded",
+      "signature": "theorem reloc_matrix_entries_bounded : relocMatrix.all relocMatrixAllBounded = true"
+    },
+    {
+      "full_name": "Lore.ElfLink.reloc_matrix_entries_width_ok",
+      "module": "ElfLinkProofs",
+      "name": "reloc_matrix_entries_width_ok",
+      "signature": "theorem reloc_matrix_entries_width_ok {e : RelocMatrixEntry} (he : e \u2208 relocMatrix) : e.width = 0 \u2228 e.width = 2 \u2228 e.width = 4 \u2228 e.width = 8"
+    },
+    {
+      "full_name": "Lore.ElfLink.reloc_matrix_has_all_architectures",
+      "module": "ElfLinkProofs",
+      "name": "reloc_matrix_has_all_architectures",
+      "signature": "theorem reloc_matrix_has_all_architectures : relocMatrixTouchesArch \"x86_64\" = true \u2227 relocMatrixTouchesArch \"aarch64\" = true \u2227 relocMatrixTouchesArch \"riscv64\" = true"
+    },
+    {
+      "full_name": "Lore.ElfLink.reloc_matrix_has_dynamic_kinds",
+      "module": "ElfLinkProofs",
+      "name": "reloc_matrix_has_dynamic_kinds",
+      "signature": "theorem reloc_matrix_has_dynamic_kinds : relocMatrix.any (fun e => e.dynamic && (e.arch == \"x86_64\")) = true \u2227 relocMatrix.any (fun e => e.dynamic && (e.arch == \"aarch64\")) = true \u2227 relocMatrix.any (fun e => e.dynamic && (e.arch == \"riscv64\")) = true"
+    },
+    {
+      "full_name": "Lore.ElfLink.reloc_matrix_rejects_ifunc_name",
+      "module": "ElfLinkProofs",
+      "name": "reloc_matrix_rejects_ifunc_name",
+      "signature": "theorem reloc_matrix_rejects_ifunc_name : relocMatrix.any (fun e => e.name == \"R_RISCV_IFUNC\") = false"
+    },
+    {
+      "full_name": "Lore.ElfLink.reloc_pc32_signed_bounds",
+      "module": "ElfLinkProofs",
+      "name": "reloc_pc32_signed_bounds",
+      "signature": "theorem reloc_pc32_signed_bounds {S A P L G v : Int} {usePlt useGot : Bool} (h : relocateValue .x64Pc32 S A P L G usePlt useGot = some v) : v = S + A - P \u2227 i32Min <= v \u2227 v <= i32Max"
+    },
+    {
+      "full_name": "Lore.ElfLink.remap_symbol_in_bounds",
+      "module": "ElfLinkProofs",
+      "name": "remap_symbol_in_bounds",
+      "signature": "theorem remap_symbol_in_bounds {off delta symSize secSize final : Nat} (hDelta : delta + symSize <= secSize) (hSec : off + secSize <= final) (h : remapSymbolValue off delta = some value) : value + symSize <= final"
+    },
+    {
       "full_name": "Lore.ElfLink.remap_symbol_offset_preserved",
       "module": "ElfLinkProofs",
       "name": "remap_symbol_offset_preserved",
       "signature": "theorem remap_symbol_offset_preserved {off delta value : Nat} (h : remapSymbolValue off delta = some value) : value = off + delta \u2227 off <= value"
+    },
+    {
+      "full_name": "Lore.ElfLink.remapped_reloc_in_bounds",
+      "module": "ElfLinkProofs",
+      "name": "remapped_reloc_in_bounds",
+      "signature": "theorem remapped_reloc_in_bounds {secOff inputOff width secSize final newOff : Nat} (hFit : inputOff + width <= secSize) (hSec : secOff + secSize <= final) (h : remapRelocOffset secOff inputOff = some newOff) : newOff + width <= final \u2227 secOff <= newOff \u2227 newOff - secOff = inputOff"
+    },
+    {
+      "full_name": "Lore.ElfLink.riscv_abs32_bounds",
+      "module": "ElfLinkProofs",
+      "name": "riscv_abs32_bounds",
+      "signature": "theorem riscv_abs32_bounds {S A P L G v : Int} {usePlt useGot : Bool} (h : relocateRiscv .abs32 S A P L G usePlt useGot = some v) : v = S + A \u2227 0 <= v \u2227 v <= u32MaxInt"
+    },
+    {
+      "full_name": "Lore.ElfLink.riscv_abs64_bounds",
+      "module": "ElfLinkProofs",
+      "name": "riscv_abs64_bounds",
+      "signature": "theorem riscv_abs64_bounds {S A P L G v : Int} {usePlt useGot : Bool} (h : relocateRiscv .abs64 S A P L G usePlt useGot = some v) : v = S + A \u2227 0 <= v \u2227 v <= u64MaxInt"
+    },
+    {
+      "full_name": "Lore.ElfLink.riscv_branch_bounds",
+      "module": "ElfLinkProofs",
+      "name": "riscv_branch_bounds",
+      "signature": "theorem riscv_branch_bounds {S A P L G v : Int} {usePlt useGot : Bool} (h : relocateRiscv .rvBranch S A P L G usePlt useGot = some v) : v = (S + A - P) / 2 \u2227 (S + A - P) % 2 = 0 \u2227 -4096 <= v \u2227 v <= 4094"
+    },
+    {
+      "full_name": "Lore.ElfLink.riscv_hi20_bounds",
+      "module": "ElfLinkProofs",
+      "name": "riscv_hi20_bounds",
+      "signature": "theorem riscv_hi20_bounds {S A P L G v : Int} {usePlt useGot : Bool} (h : relocateRiscv .hi20 S A P L G usePlt useGot = some v) : -524288 <= v \u2227 v <= 524287"
+    },
+    {
+      "full_name": "Lore.ElfLink.riscv_jal_bounds",
+      "module": "ElfLinkProofs",
+      "name": "riscv_jal_bounds",
+      "signature": "theorem riscv_jal_bounds {S A P L G v : Int} {usePlt useGot : Bool} (h : relocateRiscv .rvJal S A P L G usePlt useGot = some v) : v = (S + A - P) / 2 \u2227 (S + A - P) % 2 = 0 \u2227 -1048576 <= v \u2227 v <= 1048574"
+    },
+    {
+      "full_name": "Lore.ElfLink.riscv_lo12_bounds",
+      "module": "ElfLinkProofs",
+      "name": "riscv_lo12_bounds",
+      "signature": "theorem riscv_lo12_bounds {S A P L G v : Int} {usePlt useGot : Bool} (h : relocateRiscv .lo12I S A P L G usePlt useGot = some v) : 0 <= v \u2227 v <= 4095"
+    },
+    {
+      "full_name": "Lore.ElfLink.riscv_pc_relative_bias_invariant",
+      "module": "ElfLinkProofs",
+      "name": "riscv_pc_relative_bias_invariant",
+      "signature": "theorem riscv_pc_relative_bias_invariant (kind : RiscvRelocKind) (hPc : kind = .pcrelHi20 \u2228 kind = .pcrelLo12I \u2228 kind = .pcrelLo12S \u2228 kind = .rvBranch \u2228 kind = .rvJal \u2228 kind = .call \u2228 kind = .abs32Pcrel \u2228 kind = .plt32 \u2228 kind = .gotHi20 \u2228 kind = .tlsGotHi20 \u2228 kind = .tlsGdHi20) {S A P L G b v : Int} {usePlt useGot : Bool} (h : relocateRiscv kind S A P L G usePlt useGot = some v) : relocateRiscv kind (S + b) A (P + b) (L + b) (G + b) usePlt useGot = some v"
     },
     {
       "full_name": "Lore.ElfLink.rw_flags_wx_safe",
@@ -1100,10 +1722,64 @@
       "signature": "theorem rw_flags_wx_safe : rwFlags.wxSafe = true"
     },
     {
+      "full_name": "Lore.ElfLink.rw_word_is_6",
+      "module": "ElfLinkProofs",
+      "name": "rw_word_is_6",
+      "signature": "theorem rw_word_is_6 : rwFlags.toWord = 6"
+    },
+    {
       "full_name": "Lore.ElfLink.rx_flags_wx_safe",
       "module": "ElfLinkProofs",
       "name": "rx_flags_wx_safe",
       "signature": "theorem rx_flags_wx_safe : rxFlags.wxSafe = true"
+    },
+    {
+      "full_name": "Lore.ElfLink.rx_word_is_5",
+      "module": "ElfLinkProofs",
+      "name": "rx_word_is_5",
+      "signature": "theorem rx_word_is_5 : rxFlags.toWord = 5"
+    },
+    {
+      "full_name": "Lore.ElfLink.segment_flags_wx_by_word",
+      "module": "ElfLinkProofs",
+      "name": "segment_flags_wx_by_word",
+      "signature": "theorem segment_flags_wx_by_word (f : SegmentFlags) : f.wxSafe = true \u2194 (f.toWord % 4) < 3"
+    },
+    {
+      "full_name": "Lore.ElfLink.shared_et_dyn_type",
+      "module": "ElfLinkProofs",
+      "name": "shared_et_dyn_type",
+      "signature": "theorem shared_et_dyn_type : elfEType .shared = 3 \u2227 elfEType .staticPie = 3"
+    },
+    {
+      "full_name": "Lore.ElfLink.signExtend_negative_example",
+      "module": "ElfLinkProofs",
+      "name": "signExtend_negative_example",
+      "signature": "theorem signExtend_negative_example : signExtend 0xFF 1 = -1 \u2227 signExtend 0x80 1 = -128 \u2227 signExtend 0x7F 1 = 127 \u2227 signExtend 0xFFFFFFFE 4 = -2"
+    },
+    {
+      "full_name": "Lore.ElfLink.signExtend_reconstructs_field",
+      "module": "ElfLinkProofs",
+      "name": "signExtend_reconstructs_field",
+      "signature": "theorem signExtend_reconstructs_field {raw width : Nat} (h : 0 < width) : let m"
+    },
+    {
+      "full_name": "Lore.ElfLink.signExtend_width4_range",
+      "module": "ElfLinkProofs",
+      "name": "signExtend_width4_range",
+      "signature": "theorem signExtend_width4_range (raw : Nat) : let v"
+    },
+    {
+      "full_name": "Lore.ElfLink.signExtend_width_positive",
+      "module": "ElfLinkProofs",
+      "name": "signExtend_width_positive",
+      "signature": "theorem signExtend_width_positive (raw width : Nat) (h : 0 < width) : (let m := 256 ^ width let r := raw % m let half := m / 2 signExtend raw width = if r < half then Int.ofNat r else Int.ofNat r - Int.ofNat m)"
+    },
+    {
+      "full_name": "Lore.ElfLink.slot_within_segment",
+      "module": "ElfLinkProofs",
+      "name": "slot_within_segment",
+      "signature": "theorem slot_within_segment {start align : Nat} {sizes : List Nat} {placements : List SlotPlacement} {final : Nat} {p : SlotPlacement} {gotOff gotSize segOff segVaddr gotVaddr segFilesz : Nat} (hAlign : 0 < align) (hAlloc : allocSlots start align sizes = some (placements, final)) (hp : p \u2208 placements) (hFinal : final <= gotSize) (hSegOff : segOff <= gotOff) (hGotEnd : gotOff + gotSize <= segOff + segFilesz) (hGotVaddr : gotVaddr = segVaddr + (gotOff - segOff)) : segOff <= gotOff + p.off \u2227 gotOff + p.off + p.size <= segOff + segFilesz \u2227 segVaddr <= gotVaddr + p.off \u2227 gotVaddr + p.off + p.size <= segVaddr + segFilesz \u2227 p.off % align = 0"
     },
     {
       "full_name": "Lore.ElfLink.strong_wins_either_order",
@@ -1112,63 +1788,255 @@
       "signature": "theorem strong_wins_either_order (w s : SymDef) (hwKind : w.kind = .real) (hwBind : w.bind = .weak) (hsKind : s.kind = .real) (hsBind : s.bind = .strong) : resolveDefs .undef [w, s] = some (.defined .strong s.value s.size s.origin) \u2227 resolveDefs .undef [s, w] = some (.defined .strong s.value s.size s.origin)"
     },
     {
+      "full_name": "Lore.ElfLink.symbol_resolution_concrete",
+      "module": "ElfLinkProofs",
+      "name": "symbol_resolution_concrete",
+      "signature": "theorem symbol_resolution_concrete : resolveDefs .undef [symDefEx .weak 10 4 0, symDefEx .strong 20 8 1] = some (.defined .strong 20 8 1)"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.a64WordsBytes_all",
+      "module": "ElfRefinement",
+      "name": "a64WordsBytes_all",
+      "signature": "theorem a64WordsBytes_all (ws : List Nat) : bytesValid (a64WordsBytes ws) = true"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.a64WordsBytes_length",
+      "module": "ElfRefinement",
+      "name": "a64WordsBytes_length",
+      "signature": "theorem a64WordsBytes_length (ws : List Nat) : (a64WordsBytes ws).length = 4 * ws.length"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.a64WordsBytes_valid_prop",
+      "module": "ElfRefinement",
+      "name": "a64WordsBytes_valid_prop",
+      "signature": "theorem a64WordsBytes_valid_prop (ws : List Nat) : BytesValid (a64WordsBytes ws)"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.a64_wordBytes_length",
+      "module": "ElfRefinement",
+      "name": "a64_wordBytes_length",
+      "signature": "theorem a64_wordBytes_length (w : Nat) : (A64Encode.wordBytes w).length = 4"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.bytesValid_sound",
+      "module": "ElfRefinement",
+      "name": "bytesValid_sound",
+      "signature": "theorem bytesValid_sound {bs : List Nat} (h : bytesValid bs = true) : BytesValid bs"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.of_all_decide",
+      "module": "ElfRefinement",
+      "name": "of_all_decide",
+      "signature": "theorem of_all_decide {bs : List Nat} (h : bytesValid bs = true) {b : Nat} (hb : b \u2208 bs) : b < 256"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.pic_riscv_policy_allows_relative",
+      "module": "ElfRefinement",
+      "name": "pic_riscv_policy_allows_relative",
+      "signature": "theorem pic_riscv_policy_allows_relative : dynamicFeatureAllowed .staticPie .relative = true \u2227 dynamicFeatureAllowed .shared .jumpSlot = true \u2227 dynamicFeatureAllowed .staticPie .tlsDesc = false \u2227 dynamicFeatureAllowed .staticPie .ifunc = false"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.riscv_flags_match_linker_wx",
+      "module": "ElfRefinement",
+      "name": "riscv_flags_match_linker_wx",
+      "signature": "theorem riscv_flags_match_linker_wx : RiscvElf.elfRxFlags = ElfLink.rxFlags.toWord \u2227 RiscvElf.elfRwFlags = ElfLink.rwFlags.toWord \u2227 ElfLink.rxFlags.wxSafe = true \u2227 ElfLink.rwFlags.wxSafe = true"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.riscv_page_alignment_matches_linker",
+      "module": "ElfRefinement",
+      "name": "riscv_page_alignment_matches_linker",
+      "signature": "theorem riscv_page_alignment_matches_linker : RiscvElf.pageSize = ElfLink.elfPageSize \u2227 RiscvElf.baseVaddr % ElfLink.elfPageSize = 0"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.riscv_pie_et_dyn_type",
+      "module": "ElfRefinement",
+      "name": "riscv_pie_et_dyn_type",
+      "signature": "theorem riscv_pie_et_dyn_type : elfEType .staticPie = 3"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.riscv_reloc_matrix_entries",
+      "module": "ElfRefinement",
+      "name": "riscv_reloc_matrix_entries",
+      "signature": "theorem riscv_reloc_matrix_entries : relocMatrixHas \"riscv64\" \"R_RISCV_NONE\" 0 = true \u2227 relocMatrixHas \"riscv64\" \"R_RISCV_32\" 4 = true \u2227 relocMatrixHas \"riscv64\" \"R_RISCV_64\" 8 = true \u2227 relocMatrixHas \"riscv64\" \"R_RISCV_BRANCH\" 4 = true \u2227 relocMatrixHas \"riscv64\" \"R_RISCV_JAL\" 4 = true \u2227 relocMatrixHas \"riscv64\" \"R_RISCV_CALL_PLT\" 4 = true \u2227 relocMatrixHas \"riscv64\" \"R_RISCV_32_PCREL\" 4 = true \u2227 relocMatrixHas \"riscv64\" \"R_RISCV_GOT_HI20\" 4 = true \u2227 relocMatrixHas \"riscv64\" \"R_RISCV_TLS_GOT_HI20\" 4 = true \u2227 relocMatrixHas \"riscv64\" \"R_RISCV_RELATIVE\" 8 = true"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.riscv_reloc_width_allowed",
+      "module": "ElfRefinement",
+      "name": "riscv_reloc_width_allowed",
+      "signature": "theorem riscv_reloc_width_allowed (k : RiscvRelocKind) : riscvRelocWidths k = 0 \u2228 riscvRelocWidths k = 4 \u2228 riscvRelocWidths k = 8"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.riscv_reloc_widths_table",
+      "module": "ElfRefinement",
+      "name": "riscv_reloc_widths_table",
+      "signature": "theorem riscv_reloc_widths_table : riscvRelocWidths .none = 0 \u2227 riscvRelocWidths .abs32 = 4 \u2227 riscvRelocWidths .abs64 = 8 \u2227 riscvRelocWidths .rvBranch = 4 \u2227 riscvRelocWidths .rvJal = 4 \u2227 riscvRelocWidths .callPlt = 4 \u2227 riscvRelocWidths .abs32Pcrel = 4 \u2227 riscvRelocWidths .gotHi20 = 4 \u2227 riscvRelocWidths .tlsGotHi20 = 4"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.riscv_shared_et_dyn_type",
+      "module": "ElfRefinement",
+      "name": "riscv_shared_et_dyn_type",
+      "signature": "theorem riscv_shared_et_dyn_type : elfEType .shared = 3"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.riscv_static_et_exec_type",
+      "module": "ElfRefinement",
+      "name": "riscv_static_et_exec_type",
+      "signature": "theorem riscv_static_et_exec_type : elfEType .staticExec = 2"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.rvWordsBytes_all",
+      "module": "ElfRefinement",
+      "name": "rvWordsBytes_all",
+      "signature": "theorem rvWordsBytes_all (ws : List Nat) : bytesValid (rvWordsBytes ws) = true"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.rvWordsBytes_length",
+      "module": "ElfRefinement",
+      "name": "rvWordsBytes_length",
+      "signature": "theorem rvWordsBytes_length (ws : List Nat) : (rvWordsBytes ws).length = 4 * ws.length"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.rvWordsBytes_valid_prop",
+      "module": "ElfRefinement",
+      "name": "rvWordsBytes_valid_prop",
+      "signature": "theorem rvWordsBytes_valid_prop (ws : List Nat) : BytesValid (rvWordsBytes ws)"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.rv_hello_elf_contract",
+      "module": "ElfRefinement",
+      "name": "rv_hello_elf_contract",
+      "signature": "theorem rv_hello_elf_contract {bytes : ByteArray} (h : RiscvElf.emitHello = .ok bytes) : RiscvElf.Elf64RiscvExecutable bytes \u2227 ElfLink.rxFlags.toWord = RiscvElf.elfRxFlags \u2227 ElfLink.rwFlags.toWord = RiscvElf.elfRwFlags \u2227 RiscvElf.baseVaddr % ElfLink.elfPageSize = 0"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.rv_hello_first_word_decode",
+      "module": "ElfRefinement",
+      "name": "rv_hello_first_word_decode",
+      "signature": "theorem rv_hello_first_word_decode : RiscvDecode.decode (rvWordsBytes RiscvElf.helloWords) = some (.addi a0 x0 1, rvWordsBytes (RiscvElf.helloWords.drop 1))"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.rv_hello_section_all",
+      "module": "ElfRefinement",
+      "name": "rv_hello_section_all",
+      "signature": "theorem rv_hello_section_all : bytesValid (rvWordsBytes RiscvElf.helloWords) = true"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.rv_hello_section_length",
+      "module": "ElfRefinement",
+      "name": "rv_hello_section_length",
+      "signature": "theorem rv_hello_section_length : (rvWordsBytes RiscvElf.helloWords).length = 36"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.rv_hello_words_length",
+      "module": "ElfRefinement",
+      "name": "rv_hello_words_length",
+      "signature": "theorem rv_hello_words_length : RiscvElf.helloWords.length = 9"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.rv_loop_elf_contract",
+      "module": "ElfRefinement",
+      "name": "rv_loop_elf_contract",
+      "signature": "theorem rv_loop_elf_contract {bytes : ByteArray} (h : RiscvElf.emitLoop = .ok bytes) : RiscvElf.Elf64RiscvExecutable bytes"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.rv_wordBytes_length",
+      "module": "ElfRefinement",
+      "name": "rv_wordBytes_length",
+      "signature": "theorem rv_wordBytes_length (w : Nat) : (wordBytes w).length = 4"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.static_riscv_policy_ok",
+      "module": "ElfRefinement",
+      "name": "static_riscv_policy_ok",
+      "signature": "theorem static_riscv_policy_ok : checkOutputPolicy staticRiscvPolicy = true"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.static_riscv_policy_wx_safe",
+      "module": "ElfRefinement",
+      "name": "static_riscv_policy_wx_safe",
+      "signature": "theorem static_riscv_policy_wx_safe : staticRiscvPolicy.segmentWX = false \u2227 staticRiscvPolicy.sectionWX = false"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.x64_sample_section_length",
+      "module": "ElfRefinement",
+      "name": "x64_sample_section_length",
+      "signature": "theorem x64_sample_section_length : x64SampleSection.length = 22"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.x64_sample_section_prop",
+      "module": "ElfRefinement",
+      "name": "x64_sample_section_prop",
+      "signature": "theorem x64_sample_section_prop : BytesValid x64SampleSection"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.x64_sample_section_valid",
+      "module": "ElfRefinement",
+      "name": "x64_sample_section_valid",
+      "signature": "theorem x64_sample_section_valid : bytesValid x64SampleSection = true"
+    },
+    {
+      "full_name": "Lore.ElfRefinement.x64_sample_section_within_byte_range",
+      "module": "ElfRefinement",
+      "name": "x64_sample_section_within_byte_range",
+      "signature": "theorem x64_sample_section_within_byte_range : \u2200 b \u2208 x64SampleSection, b < 256"
+    },
+    {
+      "full_name": "Lore.Escape.callOk_node_target_exists",
       "module": "EscapeBoundary",
       "name": "callOk_node_target_exists",
-      "full_name": "Lore.Escape.callOk_node_target_exists",
       "signature": "theorem callOk_node_target_exists {pr : Program} {n : Node} {tid : Nat} (h : callOk pr n (.node tid) = true) : (findNode pr.nodes tid).isSome = true"
     },
     {
+      "full_name": "Lore.Escape.callOk_unsafe_primitive_has_authorized_site",
       "module": "EscapeBoundary",
       "name": "callOk_unsafe_primitive_has_authorized_site",
-      "full_name": "Lore.Escape.callOk_unsafe_primitive_has_authorized_site",
       "signature": "theorem callOk_unsafe_primitive_has_authorized_site {pr : Program} {n : Node} {pid : Nat} {p : Primitive} {k : EscapeKind} (h : callOk pr n (.prim pid) = true) (hp : findPrim pr.prims pid = some p) (hk : p.kind = some k) : p.audited = true \u2227 p.reason \u2260 \"\" \u2227 n.isEscape = true \u2227 \u2203 sid s, n.site? = some sid \u2227 findSite pr.sites sid = some s \u2227 s.kind = k \u2227 siteAuthorized s = true"
     },
     {
+      "full_name": "Lore.Escape.checkProgram_all_nodes_ok",
       "module": "EscapeBoundary",
       "name": "checkProgram_all_nodes_ok",
-      "full_name": "Lore.Escape.checkProgram_all_nodes_ok",
       "signature": "theorem checkProgram_all_nodes_ok {pr : Program} (h : checkProgram pr = true) : \u2200 n \u2208 pr.nodes, nodeOk pr n = true"
     },
     {
+      "full_name": "Lore.Escape.checkProgram_all_sites_authorized",
       "module": "EscapeBoundary",
       "name": "checkProgram_all_sites_authorized",
-      "full_name": "Lore.Escape.checkProgram_all_sites_authorized",
       "signature": "theorem checkProgram_all_sites_authorized {pr : Program} (h : checkProgram pr = true) : \u2200 s \u2208 pr.sites, siteAuthorized s = true"
     },
     {
+      "full_name": "Lore.Escape.checkProgram_rejects_unaudited_unsafe_primitive_call",
       "module": "EscapeBoundary",
       "name": "checkProgram_rejects_unaudited_unsafe_primitive_call",
-      "full_name": "Lore.Escape.checkProgram_rejects_unaudited_unsafe_primitive_call",
       "signature": "theorem checkProgram_rejects_unaudited_unsafe_primitive_call {pr : Program} {n : Node} (hn : n \u2208 pr.nodes) {pid : Nat} {p : Primitive} {k : EscapeKind} (hmem : Callee.prim pid \u2208 n.calls) (hp : findPrim pr.prims pid = some p) (hk : p.kind = some k) (hunaud : primitiveAudited p = false) : checkProgram pr = false"
     },
     {
+      "full_name": "Lore.Escape.checkProgram_unsafe_call_backed_by_audited_site",
       "module": "EscapeBoundary",
       "name": "checkProgram_unsafe_call_backed_by_audited_site",
-      "full_name": "Lore.Escape.checkProgram_unsafe_call_backed_by_audited_site",
       "signature": "theorem checkProgram_unsafe_call_backed_by_audited_site {pr : Program} {n : Node} (hacc : checkProgram pr = true) (hn : n \u2208 pr.nodes) {pid : Nat} {p : Primitive} {k : EscapeKind} (hmem : Callee.prim pid \u2208 n.calls) (hp : findPrim pr.prims pid = some p) (hk : p.kind = some k) : p.audited = true \u2227 p.reason \u2260 \"\" \u2227 n.isEscape = true \u2227 \u2203 sid s, n.site? = some sid \u2227 findSite pr.sites sid = some s \u2227 s.kind = k \u2227 siteAuthorized s = true"
     },
     {
+      "full_name": "Lore.Escape.failed_or_unproved_without_valid_waiver_not_authorized",
       "module": "EscapeBoundary",
       "name": "failed_or_unproved_without_valid_waiver_not_authorized",
-      "full_name": "Lore.Escape.failed_or_unproved_without_valid_waiver_not_authorized",
       "signature": "theorem failed_or_unproved_without_valid_waiver_not_authorized {s : EscapeSite} (hobl : s.obligation = .unproved \u2228 s.obligation = .failed) (hw : \u2200 w, s.waiver = some w \u2192 w.validFor s.id = false) : siteAuthorized s = false"
     },
     {
+      "full_name": "Lore.Escape.safe_node_never_calls_unsafe_primitive",
       "module": "EscapeBoundary",
       "name": "safe_node_never_calls_unsafe_primitive",
-      "full_name": "Lore.Escape.safe_node_never_calls_unsafe_primitive",
       "signature": "theorem safe_node_never_calls_unsafe_primitive {pr : Program} {n : Node} (hacc : checkProgram pr = true) (hn : n \u2208 pr.nodes) (hsafe : n.isEscape = false) {pid : Nat} {p : Primitive} {k : EscapeKind} (hmem : Callee.prim pid \u2208 n.calls) (hp : findPrim pr.prims pid = some p) (hk : p.kind = some k) : False"
     },
     {
+      "full_name": "Lore.Escape.unaudited_site_never_authorized",
       "module": "EscapeBoundary",
       "name": "unaudited_site_never_authorized",
-      "full_name": "Lore.Escape.unaudited_site_never_authorized",
       "signature": "theorem unaudited_site_never_authorized {s : EscapeSite} (h : s.audited = false) : siteAuthorized s = false"
     },
     {
+      "full_name": "Lore.Escape.waiver_requires_approval_and_justification",
       "module": "EscapeBoundary",
       "name": "waiver_requires_approval_and_justification",
-      "full_name": "Lore.Escape.waiver_requires_approval_and_justification",
       "signature": "theorem waiver_requires_approval_and_justification {w : Waiver} {siteId : Nat} (h : w.validFor siteId = true) : w.site = siteId \u2227 w.approved = true \u2227 w.justification \u2260 \"\""
     },
     {
@@ -1214,52 +2082,58 @@
       "signature": "theorem viewWrite_readonly_traps {heap : List Cell} {frames : List Nat} {v : View} {idx val : Nat} {c : Cell} (howner : checkToken heap frames v.owner = .ok ()) (htarget : checkCell heap v.target = .ok c) (hro : v.readonly = true) : viewWrite heap frames v idx val = .trap .readOnlyView"
     },
     {
+      "full_name": "Lore.MemoryIr.heapWellFormed_append",
       "module": "MemoryIrSafety",
       "name": "heapWellFormed_append",
-      "full_name": "Lore.MemoryIr.heapWellFormed_append",
       "signature": "theorem heapWellFormed_append {env : TypeEnv} {heap : List Cell} {v : Val} (hh : HeapWellFormed env heap) (hwf : Val.WellFormed env v) : HeapWellFormed env (heap ++ [{ value := v, alive := true }])"
     },
     {
+      "full_name": "Lore.MemoryIr.heapWellFormed_setAt",
       "module": "MemoryIrSafety",
       "name": "heapWellFormed_setAt",
-      "full_name": "Lore.MemoryIr.heapWellFormed_setAt",
       "signature": "theorem heapWellFormed_setAt {env : TypeEnv} {heap heap' : List Cell} {i : Nat} {c' : Cell} (hh : HeapWellFormed env heap) (hset : setAt heap i c' = some heap') (hwf : c'.alive = true \u2192 Val.WellFormed env c'.value) : HeapWellFormed env heap'"
     },
     {
+      "full_name": "Lore.MemoryIr.instr_safe",
       "module": "MemoryIrSafety",
       "name": "instr_safe",
-      "full_name": "Lore.MemoryIr.instr_safe",
       "signature": "theorem instr_safe {P : Program} {pc : Nat} {instr : Instr} {s : List Ty} {stack locals globals : List Val} {heap : List Cell} (hP : P.WellTyped) (ht : InstrTyped P pc instr s) (hs : TypedVals P.env stack s) (hl : TypedVals P.env locals P.localTys) (hg : TypedVals P.env globals P.globalTys) (hh : HeapWellFormed P.env heap) : (\u2203 st', stepInstr P pc instr stack locals globals heap = some st') \u2227 (\u2200 st', stepInstr P pc instr stack locals globals heap = some st' \u2192 State.WellTyped P st')"
     },
     {
+      "full_name": "Lore.MemoryIr.preservation",
       "module": "MemoryIrSafety",
       "name": "preservation",
-      "full_name": "Lore.MemoryIr.preservation",
       "signature": "theorem preservation {P : Program} {st st' : State} (hP : P.WellTyped) (hs : State.WellTyped P st) (hstep : P.step st = some st') : State.WellTyped P st'"
     },
     {
+      "full_name": "Lore.MemoryIr.progress",
       "module": "MemoryIrSafety",
       "name": "progress",
-      "full_name": "Lore.MemoryIr.progress",
       "signature": "theorem progress {P : Program} {st : State} (hP : P.WellTyped) (hs : State.WellTyped P st) (hrun : \u2203 pc stack locals globals heap, st = .running pc stack locals globals heap) : \u2203 st', P.step st = some st'"
     },
     {
+      "full_name": "Lore.MemoryIr.readPtr_wellFormed",
       "module": "MemoryIrSafety",
       "name": "readPtr_wellFormed",
-      "full_name": "Lore.MemoryIr.readPtr_wellFormed",
       "signature": "theorem readPtr_wellFormed {env : TypeEnv} {localTys globalTys : List Ty} {locals globals : List Val} {heap : List Cell} {p : Ptr} {w : Val} (hl : TypedVals env locals localTys) (hg : TypedVals env globals globalTys) (hh : HeapWellFormed env heap) (hread : readPtr locals globals heap p = .ok w) : Val.WellFormed env w"
     },
     {
+      "full_name": "Lore.MemoryIr.setPath_preserves",
       "module": "MemoryIrSafety",
       "name": "setPath_preserves",
-      "full_name": "Lore.MemoryIr.setPath_preserves",
       "signature": "theorem setPath_preserves {env : TypeEnv} : (steps : List Step) \u2192 {v old newV v' : Val} \u2192 Val.WellFormed env v \u2192 getPath v steps = some old \u2192 setPath v steps newV = some v' \u2192 valTy newV = valTy old \u2192 Val.WellFormed env newV \u2192 Val.WellFormed env v' \u2227 valTy v' = valTy v | [], v, old, newV, v', _hwf, hget, hset, hty, hnewwf => by simp [getPath] at hget subst hget simp [setPath] at hset subst hset exact \u27e8hnewwf, hty\u27e9 | .field i :: rest, v, old, newV, v', hwf, hget, hset, hty, hnewwf => by cases v with | struct id fields => cases hwf with | struct hlook hfw => simp only [getPath] at hget cases hg : fields[i]? with | none => simp [hg] at hget | some old0 => simp only [hg] at hget obtain \u27e8t, ht, htyold0, hwf0\u27e9"
     },
     {
+      "full_name": "Lore.MemoryIr.writePtr_preserves",
       "module": "MemoryIrSafety",
       "name": "writePtr_preserves",
-      "full_name": "Lore.MemoryIr.writePtr_preserves",
       "signature": "theorem writePtr_preserves {env : TypeEnv} {locals globals locals' globals' : List Val} {localTys globalTys : List Ty} {heap heap' : List Cell} {p : Ptr} {old newV : Val} (hl : TypedVals env locals localTys) (hg : TypedVals env globals globalTys) (hread : readPtr locals globals heap p = .ok old) (hh : HeapWellFormed env heap) (hwrite : writePtr locals globals heap p newV = .ok (locals', globals', heap')) (hty : valTy newV = valTy old) (hnwf : Val.WellFormed env newV) : TypedVals env locals' localTys \u2227 TypedVals env globals' globalTys \u2227 HeapWellFormed env heap'"
+    },
+    {
+      "full_name": "Lore.Ownership.accepted_plan_safe",
+      "module": "OwnershipSafety",
+      "name": "accepted_plan_safe",
+      "signature": "theorem accepted_plan_safe {s s' : State} {ops : List PlanOp} (h : checkOwnershipPlan s ops = .ok s') (hok : OwnsOk s) : OwnsOk s' \u2227 \u2203 traceState : State, traceState = s'"
     },
     {
       "full_name": "Lore.Ownership.borrow_exclusive_conflicts_any",
@@ -1278,6 +2152,12 @@
       "module": "OwnershipSafety",
       "name": "borrow_shared_conflicts_exclusive",
       "signature": "theorem borrow_shared_conflicts_exclusive {s owner l length} (hl : l \u2208 s.loans) (howner : l.owner = owner) (hkind : l.kind = .exclusive) (hlive : originLive s owner = true) : borrowView s owner true length = .trap .borrowConflict"
+    },
+    {
+      "full_name": "Lore.Ownership.checkOwnershipPlan_ownsOk",
+      "module": "OwnershipSafety",
+      "name": "checkOwnershipPlan_ownsOk",
+      "signature": "theorem checkOwnershipPlan_ownsOk {s s' : State} {ops : List PlanOp} (hok : OwnsOk s) (h : checkOwnershipPlan s ops = .ok s') : OwnsOk s'"
     },
     {
       "full_name": "Lore.Ownership.dropSlot_borrowed_traps",
@@ -1394,6 +2274,12 @@
       "signature": "theorem ownsOk_dropSlot {s s' slot dropped} (hok : OwnsOk s) (h : dropSlot s slot = .ok (s', dropped)) : OwnsOk s'"
     },
     {
+      "full_name": "Lore.Ownership.ownsOk_empty",
+      "module": "OwnershipSafety",
+      "name": "ownsOk_empty",
+      "signature": "theorem ownsOk_empty (frame : Nat) : OwnsOk (State.empty frame)"
+    },
+    {
       "full_name": "Lore.Ownership.ownsOk_endBorrow",
       "module": "OwnershipSafety",
       "name": "ownsOk_endBorrow",
@@ -1440,6 +2326,12 @@
       "module": "OwnershipSafety",
       "name": "returnView_outer_origin_ok",
       "signature": "theorem returnView_outer_origin_ok {s cur vid v} (hview : s.views[vid]? = some v) (hown : v.owner.frame \u2260 cur) (hlive : originLive s v.owner = true) : returnView s cur vid = .ok ()"
+    },
+    {
+      "full_name": "Lore.Ownership.runPlanOp_ownsOk",
+      "module": "OwnershipSafety",
+      "name": "runPlanOp_ownsOk",
+      "signature": "theorem runPlanOp_ownsOk {s s' : State} {op : PlanOp} (hok : OwnsOk s) (h : runPlanOp s op = .ok s') : OwnsOk s'"
     },
     {
       "full_name": "Lore.Ownership.useField_moved_traps",
@@ -1511,7 +2403,7 @@
       "full_name": "Lore.RealBackendX64.buildExecutable_validates",
       "module": "RealBackendX64",
       "name": "buildExecutable_validates",
-      "signature": "theorem buildExecutable_validates {input : String} {bytes : ByteArray} (h : buildExecutable input = .ok bytes) : \u2203 m p, parseModule input = .ok m \u2227 validateX64Module m = .ok p \u2227 p.WellTyped \u2227 checkX64SupportedModule m = true"
+      "signature": "theorem buildExecutable_validates {input : String} {bytes : ByteArray} (h : buildExecutable input = .ok bytes) : \u2203 m v, parseModule input = .ok m \u2227 validateX64ModuleAny m = .ok v \u2227 X64Validated m"
     },
     {
       "full_name": "Lore.RealBackendX64.checkElf64_sound",
@@ -1572,6 +2464,12 @@
       "module": "RealBackendX64",
       "name": "supportedInstr_type",
       "signature": "theorem supportedInstr_type {m : Module} {ins : Instr} (h : supportedInstr m ins = true) : typeIndexSupported m ins.type = true"
+    },
+    {
+      "full_name": "Lore.RealBackendX64.validateX64ModuleAny_sound",
+      "module": "RealBackendX64",
+      "name": "validateX64ModuleAny_sound",
+      "signature": "theorem validateX64ModuleAny_sound {m : Module} {v : X64Validation} (h : validateX64ModuleAny m = .ok v) : X64Validated m"
     },
     {
       "full_name": "Lore.RealBackendX64.validateX64Module_sound",
@@ -2636,6 +3534,1038 @@
       "signature": "theorem step_preserves_x0 {m : Machine} {i : Instr} {m' : Machine} (h : stepInstr m i = some m') : getReg m'.regs x0 = 0#64"
     },
     {
+      "full_name": "Lore.RuntimeAbi.abiLayout_argRegs_distinct",
+      "module": "RuntimeAbiSafety",
+      "name": "abiLayout_argRegs_distinct",
+      "signature": "theorem abiLayout_argRegs_distinct (a : Arch) : ((abiLayout a).argRegs.all fun r => countOcc r (abiLayout a).argRegs = 1) = true"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.abiLayout_argRegs_length",
+      "module": "RuntimeAbiSafety",
+      "name": "abiLayout_argRegs_length",
+      "signature": "theorem abiLayout_argRegs_length (a : Arch) : (abiLayout a).argRegs.length = 6 \u2228 (abiLayout a).argRegs.length = 8"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.abiLayout_arg_callee_disjoint",
+      "module": "RuntimeAbiSafety",
+      "name": "abiLayout_arg_callee_disjoint",
+      "signature": "theorem abiLayout_arg_callee_disjoint (a : Arch) : \u2200 r, r \u2208 (abiLayout a).argRegs \u2192 r \u2209 (abiLayout a).calleeSaved"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.abiLayout_argument_count",
+      "module": "RuntimeAbiSafety",
+      "name": "abiLayout_argument_count",
+      "signature": "theorem abiLayout_argument_count (a : Arch) : (abiLayout a).argRegs.length = 6 \u2228 (abiLayout a).argRegs.length = 8"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.abiLayout_arm64_layout",
+      "module": "RuntimeAbiSafety",
+      "name": "abiLayout_arm64_layout",
+      "signature": "theorem abiLayout_arm64_layout : (abiLayout .arm64).retReg = \"x0\" \u2227 (abiLayout .arm64).syscallNrReg = \"x8\" \u2227 (abiLayout .arm64).syscallInstr = \"svc #0\" \u2227 (abiLayout .arm64).strFirstRegs = [\"x0\", \"x1\"] \u2227 (abiLayout .arm64).strSecondRegs = [\"x2\", \"x3\"] \u2227 (abiLayout .arm64).strReturnRegs = [\"x0\", \"x1\"]"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.abiLayout_calleeSaved_distinct",
+      "module": "RuntimeAbiSafety",
+      "name": "abiLayout_calleeSaved_distinct",
+      "signature": "theorem abiLayout_calleeSaved_distinct (a : Arch) : ((abiLayout a).calleeSaved.all fun r => countOcc r (abiLayout a).calleeSaved = 1) = true"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.abiLayout_riscv64_layout",
+      "module": "RuntimeAbiSafety",
+      "name": "abiLayout_riscv64_layout",
+      "signature": "theorem abiLayout_riscv64_layout : (abiLayout .riscv64).retReg = \"a0\" \u2227 (abiLayout .riscv64).syscallNrReg = \"a7\" \u2227 (abiLayout .riscv64).syscallInstr = \"ecall\" \u2227 (abiLayout .riscv64).strFirstRegs = [\"a0\", \"a1\"] \u2227 (abiLayout .riscv64).strSecondRegs = [\"a2\", \"a3\"] \u2227 (abiLayout .riscv64).strReturnRegs = [\"a0\", \"a1\"]"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.abiLayout_stack_align_16",
+      "module": "RuntimeAbiSafety",
+      "name": "abiLayout_stack_align_16",
+      "signature": "theorem abiLayout_stack_align_16 (a : Arch) : (abiLayout a).stackAlign = 16"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.abiLayout_x64_layout",
+      "module": "RuntimeAbiSafety",
+      "name": "abiLayout_x64_layout",
+      "signature": "theorem abiLayout_x64_layout : (abiLayout .x86_64).retReg = \"rax\" \u2227 (abiLayout .x86_64).syscallNrReg = \"rax\" \u2227 (abiLayout .x86_64).syscallInstr = \"syscall\" \u2227 (abiLayout .x86_64).strFirstRegs = [\"rdi\", \"rsi\"] \u2227 (abiLayout .x86_64).strSecondRegs = [\"rdx\", \"rcx\"] \u2227 (abiLayout .x86_64).strReturnRegs = [\"rax\", \"rdx\"]"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.addI32_ok",
+      "module": "RuntimeAbiSafety",
+      "name": "addI32_ok",
+      "signature": "theorem addI32_ok {a b r : Int} (h : addI32 a b = .ok r) : r = a + b \u2227 I32InRange r"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.addI32_overflow_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "addI32_overflow_traps",
+      "signature": "theorem addI32_overflow_traps {a b : Int} (h : \u00ac I32InRange (a + b)) : addI32 a b = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.addI64_ok",
+      "module": "RuntimeAbiSafety",
+      "name": "addI64_ok",
+      "signature": "theorem addI64_ok {a b r : Int} (h : addI64 a b = .ok r) : r = a + b \u2227 I64InRange r"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.addI64_overflow_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "addI64_overflow_traps",
+      "signature": "theorem addI64_overflow_traps {a b : Int} (h : \u00ac I64InRange (a + b)) : addI64 a b = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.aggregateCopy_bounds",
+      "module": "RuntimeAbiSafety",
+      "name": "aggregateCopy_bounds",
+      "signature": "theorem aggregateCopy_bounds {dstLen srcLen dstOffset srcOffset size : Nat} (h : aggregateCopy dstLen srcLen dstOffset srcOffset size = .ok ()) : dstOffset + size \u2264 dstLen \u2227 srcOffset + size \u2264 srcLen \u2227 dstOffset + size \u2264 maxU64 \u2227 srcOffset + size \u2264 maxU64"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.alignUp16_ok_props",
+      "module": "RuntimeAbiSafety",
+      "name": "alignUp16_ok_props",
+      "signature": "theorem alignUp16_ok_props {size cap : Nat} (h : alignUp16 size = some cap) : 16 \u2264 cap \u2227 cap % 16 = 0 \u2227 size \u2264 cap \u2227 cap \u2264 maxU64 - 16"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.alignUp16_zero",
+      "module": "RuntimeAbiSafety",
+      "name": "alignUp16_zero",
+      "signature": "theorem alignUp16_zero : alignUp16 0 = some 16"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.allocBlockAt_misaligned_null",
+      "module": "RuntimeAbiSafety",
+      "name": "allocBlockAt_misaligned_null",
+      "signature": "theorem allocBlockAt_misaligned_null {cursor size : Nat} (h : cursor % 16 \u2260 0) : allocBlockAt cursor size = none"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.allocBlockAt_ok_props",
+      "module": "RuntimeAbiSafety",
+      "name": "allocBlockAt_ok_props",
+      "signature": "theorem allocBlockAt_ok_props {cursor size : Nat} {b : AllocBlock} (h : allocBlockAt cursor size = some b) : cursor % 16 = 0 \u2227 b.payload = cursor + 16 \u2227 b.payload % 16 = 0 \u2227 16 \u2264 b.capacity \u2227 b.capacity % 16 = 0 \u2227 size \u2264 b.capacity \u2227 b.payload + b.capacity \u2264 maxU64"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.allocBlockAt_zero_size",
+      "module": "RuntimeAbiSafety",
+      "name": "allocBlockAt_zero_size",
+      "signature": "theorem allocBlockAt_zero_size {cursor : Nat} (halign : cursor % 16 = 0) (hrange : cursor + 32 \u2264 maxU64) : allocBlockAt cursor 0 = some { payload := cursor + 16, capacity := 16 }"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.allocCapacity_overflow_null",
+      "module": "RuntimeAbiSafety",
+      "name": "allocCapacity_overflow_null",
+      "signature": "theorem allocCapacity_overflow_null {size : Nat} (h : size > maxU64 - 16) : allocCapacity size = .null"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.allocCapacity_props",
+      "module": "RuntimeAbiSafety",
+      "name": "allocCapacity_props",
+      "signature": "theorem allocCapacity_props {size cap : Nat} (h : allocCapacity size = .ok cap) : 16 \u2264 cap \u2227 cap % 16 = 0 \u2227 size \u2264 cap \u2227 cap \u2264 maxU64 - 16"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.allocCapacity_zero",
+      "module": "RuntimeAbiSafety",
+      "name": "allocCapacity_zero",
+      "signature": "theorem allocCapacity_zero : allocCapacity 0 = .ok 16"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.arm64_syscall_clockGettime",
+      "module": "RuntimeAbiSafety",
+      "name": "arm64_syscall_clockGettime",
+      "signature": "theorem arm64_syscall_clockGettime : syscallNumber .arm64 .clockGettime = some 113"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.arm64_syscall_exitGroup",
+      "module": "RuntimeAbiSafety",
+      "name": "arm64_syscall_exitGroup",
+      "signature": "theorem arm64_syscall_exitGroup : syscallNumber .arm64 .exitGroup = some 94"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.arm64_syscall_futex",
+      "module": "RuntimeAbiSafety",
+      "name": "arm64_syscall_futex",
+      "signature": "theorem arm64_syscall_futex : syscallNumber .arm64 .futex = some 98"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.arm64_syscall_mmap",
+      "module": "RuntimeAbiSafety",
+      "name": "arm64_syscall_mmap",
+      "signature": "theorem arm64_syscall_mmap : syscallNumber .arm64 .mmap = some 222"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.arm64_syscall_write",
+      "module": "RuntimeAbiSafety",
+      "name": "arm64_syscall_write",
+      "signature": "theorem arm64_syscall_write : syscallNumber .arm64 .write = some 64"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.arm64_uses_faccessat_getcwd",
+      "module": "RuntimeAbiSafety",
+      "name": "arm64_uses_faccessat_getcwd",
+      "signature": "theorem arm64_uses_faccessat_getcwd : syscallNumber .arm64 .faccessat = some 48 \u2227 syscallNumber .arm64 .getcwd = some 17"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.arrayCopy_accept_bounds",
+      "module": "RuntimeAbiSafety",
+      "name": "arrayCopy_accept_bounds",
+      "signature": "theorem arrayCopy_accept_bounds {dst src : ArrayDesc} {dstIndex srcIndex count : Nat} (h : arrayCopy dst src dstIndex srcIndex count = .ok ()) : dstIndex \u2264 dst.len \u2227 count \u2264 dst.len - dstIndex \u2227 srcIndex \u2264 src.len \u2227 count \u2264 src.len - srcIndex \u2227 dstIndex + count \u2264 dst.len \u2227 srcIndex + count \u2264 src.len"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.arrayCopy_byte_overflow_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "arrayCopy_byte_overflow_traps",
+      "signature": "theorem arrayCopy_byte_overflow_traps {dst src : ArrayDesc} {dstIndex srcIndex count : Nat} (hNoRange : \u00ac (dst.elemSize = 0 \u2228 dst.elemSize \u2260 src.elemSize \u2228 dstIndex > dst.len \u2228 count > dst.len - dstIndex \u2228 srcIndex > src.len \u2228 count > src.len - srcIndex)) (hOver : maxU64 < count * dst.elemSize) : arrayCopy dst src dstIndex srcIndex count = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.arrayCopy_dst_oob_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "arrayCopy_dst_oob_traps",
+      "signature": "theorem arrayCopy_dst_oob_traps {dst src : ArrayDesc} {dstIndex srcIndex count : Nat} (h : dst.len < dstIndex \u2228 dst.len - dstIndex < count) : arrayCopy dst src dstIndex srcIndex count = .trap .r0001"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.arrayCopy_ok_conditions",
+      "module": "RuntimeAbiSafety",
+      "name": "arrayCopy_ok_conditions",
+      "signature": "theorem arrayCopy_ok_conditions {dst src : ArrayDesc} {dstIndex srcIndex count : Nat} (h : arrayCopy dst src dstIndex srcIndex count = .ok ()) : dst.elemSize \u2260 0 \u2227 dst.elemSize = src.elemSize \u2227 dstIndex \u2264 dst.len \u2227 count \u2264 dst.len - dstIndex \u2227 srcIndex \u2264 src.len \u2227 count \u2264 src.len - srcIndex \u2227 dst.len * dst.elemSize \u2264 maxU64 \u2227 src.len * src.elemSize \u2264 maxU64 \u2227 count * dst.elemSize \u2264 maxU64"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.assert_false_exit_one",
+      "module": "RuntimeAbiSafety",
+      "name": "assert_false_exit_one",
+      "signature": "theorem assert_false_exit_one : (runtimeAssert false).exitStatus? = some 1"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.assert_false_fatal",
+      "module": "RuntimeAbiSafety",
+      "name": "assert_false_fatal",
+      "signature": "theorem assert_false_fatal : runtimeAssert false = .fatal \"assertion failed\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.assert_true_ok",
+      "module": "RuntimeAbiSafety",
+      "name": "assert_true_ok",
+      "signature": "theorem assert_true_ok : runtimeAssert true = .ok ()"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.boundsCheck_accept_lt",
+      "module": "RuntimeAbiSafety",
+      "name": "boundsCheck_accept_lt",
+      "signature": "theorem boundsCheck_accept_lt {index len : Nat} (h : boundsCheck index len = .ok ()) : index < len"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.boundsCheck_ok_iff",
+      "module": "RuntimeAbiSafety",
+      "name": "boundsCheck_ok_iff",
+      "signature": "theorem boundsCheck_ok_iff {index len : Nat} : boundsCheck index len = .ok () \u2194 index < len"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.boundsCheck_reject_ge",
+      "module": "RuntimeAbiSafety",
+      "name": "boundsCheck_reject_ge",
+      "signature": "theorem boundsCheck_reject_ge {index len : Nat} (h : \u00ac index < len) : boundsCheck index len = .trap .r0001"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.boundsCheck_safe_sum",
+      "module": "RuntimeAbiSafety",
+      "name": "boundsCheck_safe_sum",
+      "signature": "theorem boundsCheck_safe_sum {index len : Nat} (h : boundsCheck index len = .ok ()) : index \u2264 len"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.cacheClass_bounds",
+      "module": "RuntimeAbiSafety",
+      "name": "cacheClass_bounds",
+      "signature": "theorem cacheClass_bounds {capacity cls : Nat} (h : cacheClass capacity = some cls) : cls < 32 \u2227 cls < heapCacheClasses \u2227 (cls + 1) * 16 = capacity \u2227 16 \u2264 capacity \u2227 capacity \u2264 512"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkI32_accept",
+      "module": "RuntimeAbiSafety",
+      "name": "checkI32_accept",
+      "signature": "theorem checkI32_accept {x r : Int} (h : checkI32 x = .ok r) : r = x \u2227 I32InRange x"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkI32_reject",
+      "module": "RuntimeAbiSafety",
+      "name": "checkI32_reject",
+      "signature": "theorem checkI32_reject {x : Int} (h : \u00ac I32InRange x) : checkI32 x = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkI64_accept",
+      "module": "RuntimeAbiSafety",
+      "name": "checkI64_accept",
+      "signature": "theorem checkI64_accept {x r : Int} (h : checkI64 x = .ok r) : r = x \u2227 I64InRange x"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkI64_reject",
+      "module": "RuntimeAbiSafety",
+      "name": "checkI64_reject",
+      "signature": "theorem checkI64_reject {x : Int} (h : \u00ac I64InRange x) : checkI64 x = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkU32_accept",
+      "module": "RuntimeAbiSafety",
+      "name": "checkU32_accept",
+      "signature": "theorem checkU32_accept {x r : Nat} (h : checkU32 x = .ok r) : r = x \u2227 x \u2264 maxU32"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkU32_reject",
+      "module": "RuntimeAbiSafety",
+      "name": "checkU32_reject",
+      "signature": "theorem checkU32_reject {x : Nat} (h : maxU32 < x) : checkU32 x = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkU64_accept",
+      "module": "RuntimeAbiSafety",
+      "name": "checkU64_accept",
+      "signature": "theorem checkU64_accept {x r : Nat} (h : checkU64 x = .ok r) : r = x \u2227 x \u2264 maxU64"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkU64_reject",
+      "module": "RuntimeAbiSafety",
+      "name": "checkU64_reject",
+      "signature": "theorem checkU64_reject {x : Nat} (h : maxU64 < x) : checkU64 x = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkedCopyRange_accept_bounds",
+      "module": "RuntimeAbiSafety",
+      "name": "checkedCopyRange_accept_bounds",
+      "signature": "theorem checkedCopyRange_accept_bounds {dstLen srcLen dstOffset srcOffset size : Nat} (h : checkedCopyRange dstLen srcLen dstOffset srcOffset size = .ok ()) : dstOffset \u2264 dstLen \u2227 size \u2264 dstLen - dstOffset \u2227 srcOffset \u2264 srcLen \u2227 size \u2264 srcLen - srcOffset \u2227 dstOffset + size \u2264 dstLen \u2227 srcOffset + size \u2264 srcLen \u2227 dstOffset + size \u2264 maxU64 \u2227 srcOffset + size \u2264 maxU64"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkedCopyRange_dst_oob_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "checkedCopyRange_dst_oob_traps",
+      "signature": "theorem checkedCopyRange_dst_oob_traps {dstLen srcLen dstOffset srcOffset size : Nat} (h : dstLen < dstOffset) : checkedCopyRange dstLen srcLen dstOffset srcOffset size = .trap .r0001"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkedCopyRange_dst_size_oob_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "checkedCopyRange_dst_size_oob_traps",
+      "signature": "theorem checkedCopyRange_dst_size_oob_traps {dstLen srcLen dstOffset srcOffset size : Nat} (h : dstLen - dstOffset < size) : checkedCopyRange dstLen srcLen dstOffset srcOffset size = .trap .r0001"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkedCopyRange_invalid_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "checkedCopyRange_invalid_traps",
+      "signature": "theorem checkedCopyRange_invalid_traps {dstLen srcLen dstOffset srcOffset size : Nat} (h : \u00ac copyRangeValid dstLen srcLen dstOffset srcOffset size) : checkedCopyRange dstLen srcLen dstOffset srcOffset size = .trap .r0001"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkedCopyRange_ok",
+      "module": "RuntimeAbiSafety",
+      "name": "checkedCopyRange_ok",
+      "signature": "theorem checkedCopyRange_ok {dstLen srcLen dstOffset srcOffset size : Nat} (h : checkedCopyRange dstLen srcLen dstOffset srcOffset size = .ok ()) : copyRangeValid dstLen srcLen dstOffset srcOffset size"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.checkedCopyRange_src_oob_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "checkedCopyRange_src_oob_traps",
+      "signature": "theorem checkedCopyRange_src_oob_traps {dstLen srcLen dstOffset srcOffset size : Nat} (h : srcLen < srcOffset) : checkedCopyRange dstLen srcLen dstOffset srcOffset size = .trap .r0001"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.compareBytes_bounded",
+      "module": "RuntimeAbiSafety",
+      "name": "compareBytes_bounded",
+      "signature": "theorem compareBytes_bounded (xs ys : List Nat) : -1 \u2264 compareBytes xs ys \u2227 compareBytes xs ys \u2264 1"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.compareBytes_self",
+      "module": "RuntimeAbiSafety",
+      "name": "compareBytes_self",
+      "signature": "theorem compareBytes_self (xs : List Nat) : compareBytes xs xs = 0"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.copyBytes_ok_bounds",
+      "module": "RuntimeAbiSafety",
+      "name": "copyBytes_ok_bounds",
+      "signature": "theorem copyBytes_ok_bounds {dst src : List Nat} {dstOffset srcOffset count : Nat} {out : List Nat} (h : copyBytes dst src dstOffset srcOffset count = .ok out) : dstOffset \u2264 dst.length \u2227 count \u2264 dst.length - dstOffset \u2227 srcOffset \u2264 src.length \u2227 count \u2264 src.length - srcOffset \u2227 count \u2264 maxU64"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.copyBytes_ok_length",
+      "module": "RuntimeAbiSafety",
+      "name": "copyBytes_ok_length",
+      "signature": "theorem copyBytes_ok_length {dst src : List Nat} {dstOffset srcOffset count : Nat} {out : List Nat} (h : copyBytes dst src dstOffset srcOffset count = .ok out) : out.length = dst.length"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.copyBytes_oob_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "copyBytes_oob_traps",
+      "signature": "theorem copyBytes_oob_traps {dst src : List Nat} {dstOffset srcOffset count : Nat} (h : \u00ac (dstOffset \u2264 dst.length \u2227 count \u2264 dst.length - dstOffset \u2227 srcOffset \u2264 src.length \u2227 count \u2264 src.length - srcOffset \u2227 count \u2264 maxU64)) : copyBytes dst src dstOffset srcOffset count = .trap .r0001"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.decodeGenRaw_lt",
+      "module": "RuntimeAbiSafety",
+      "name": "decodeGenRaw_lt",
+      "signature": "theorem decodeGenRaw_lt (token : Nat) : decodeGenRaw token < handleGenMod"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.decodeSlotRaw_le_mask",
+      "module": "RuntimeAbiSafety",
+      "name": "decodeSlotRaw_le_mask",
+      "signature": "theorem decodeSlotRaw_le_mask (token : Nat) : decodeSlotRaw token < 1048576"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.decodeSlotRaw_lt_max",
+      "module": "RuntimeAbiSafety",
+      "name": "decodeSlotRaw_lt_max",
+      "signature": "theorem decodeSlotRaw_lt_max (token : Nat) : decodeSlotRaw token < handleMaxSlots"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.decodeSyscallReturn_ecanceled",
+      "module": "RuntimeAbiSafety",
+      "name": "decodeSyscallReturn_ecanceled",
+      "signature": "theorem decodeSyscallReturn_ecanceled : decodeSyscallReturn (-125) = .error 125"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.decodeSyscallReturn_eintr",
+      "module": "RuntimeAbiSafety",
+      "name": "decodeSyscallReturn_eintr",
+      "signature": "theorem decodeSyscallReturn_eintr : decodeSyscallReturn (-4) = .error 4"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.decodeSyscallReturn_error",
+      "module": "RuntimeAbiSafety",
+      "name": "decodeSyscallReturn_error",
+      "signature": "theorem decodeSyscallReturn_error {e : Nat} (h1 : 1 \u2264 e) (h2 : e \u2264 4095) : decodeSyscallReturn (-(Int.ofNat e)) = .error e"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.decodeSyscallReturn_etimedout",
+      "module": "RuntimeAbiSafety",
+      "name": "decodeSyscallReturn_etimedout",
+      "signature": "theorem decodeSyscallReturn_etimedout : decodeSyscallReturn (-110) = .error 110"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.decodeSyscallReturn_nonneg",
+      "module": "RuntimeAbiSafety",
+      "name": "decodeSyscallReturn_nonneg",
+      "signature": "theorem decodeSyscallReturn_nonneg {raw : Int} (h : 0 \u2264 raw) : decodeSyscallReturn raw = .value raw"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.decodeSyscallReturn_positive_value",
+      "module": "RuntimeAbiSafety",
+      "name": "decodeSyscallReturn_positive_value",
+      "signature": "theorem decodeSyscallReturn_positive_value : decodeSyscallReturn 4096 = .value 4096"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.decodeSyscallReturn_zero",
+      "module": "RuntimeAbiSafety",
+      "name": "decodeSyscallReturn_zero",
+      "signature": "theorem decodeSyscallReturn_zero : decodeSyscallReturn 0 = .value 0"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.divBy16_ge_one",
+      "module": "RuntimeAbiSafety",
+      "name": "divBy16_ge_one",
+      "signature": "theorem divBy16_ge_one {a : Nat} (h : 16 \u2264 a) : 1 \u2264 a / 16"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.divBy16_le_256",
+      "module": "RuntimeAbiSafety",
+      "name": "divBy16_le_256",
+      "signature": "theorem divBy16_le_256 {a : Nat} (h : a \u2264 4096) : a / 16 \u2264 256"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.divBy16_le_32",
+      "module": "RuntimeAbiSafety",
+      "name": "divBy16_le_32",
+      "signature": "theorem divBy16_le_32 {a : Nat} (h : a \u2264 512) : a / 16 \u2264 32"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.divI32_min_neg_one_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "divI32_min_neg_one_traps",
+      "signature": "theorem divI32_min_neg_one_traps : divI32 minI32 (-1) = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.divI32_zero_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "divI32_zero_traps",
+      "signature": "theorem divI32_zero_traps (a : Int) : divI32 a 0 = .trap .r0003"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.divI64_min_neg_one_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "divI64_min_neg_one_traps",
+      "signature": "theorem divI64_min_neg_one_traps : divI64 minI64 (-1) = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.divI64_zero_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "divI64_zero_traps",
+      "signature": "theorem divI64_zero_traps (a : Int) : divI64 a 0 = .trap .r0003"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.divU32_result_bounded",
+      "module": "RuntimeAbiSafety",
+      "name": "divU32_result_bounded",
+      "signature": "theorem divU32_result_bounded {a b r : Nat} (h : divU32 a b = .ok r) : r \u2264 maxU32"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.divU32_zero_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "divU32_zero_traps",
+      "signature": "theorem divU32_zero_traps (a : Nat) : divU32 a 0 = .trap .r0003"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.divU64_result_bounded",
+      "module": "RuntimeAbiSafety",
+      "name": "divU64_result_bounded",
+      "signature": "theorem divU64_result_bounded {a b r : Nat} (h : divU64 a b = .ok r) : r \u2264 maxU64"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.divU64_zero_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "divU64_zero_traps",
+      "signature": "theorem divU64_zero_traps (a : Nat) : divU64 a 0 = .trap .r0003"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.encodeHandleRaw_valid_lt",
+      "module": "RuntimeAbiSafety",
+      "name": "encodeHandleRaw_valid_lt",
+      "signature": "theorem encodeHandleRaw_valid_lt {h : Handle} (hv : h.Valid) : encodeHandleRaw h < 2 ^ 51"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.encodeHandle_base_slot",
+      "module": "RuntimeAbiSafety",
+      "name": "encodeHandle_base_slot",
+      "signature": "theorem encodeHandle_base_slot {gen slot : Nat} (hg : gen < handleGenMod) (hs : slot < handleBaseSlots) : encodeHandleRaw \u27e8gen, slot\u27e9 = gen * 4096 + slot"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.encodeHandle_fits",
+      "module": "RuntimeAbiSafety",
+      "name": "encodeHandle_fits",
+      "signature": "theorem encodeHandle_fits {h : Handle} {token : Nat} (hget : encodeHandle h = some token) : handleFitsTokenRange token"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.encodeHandle_ok",
+      "module": "RuntimeAbiSafety",
+      "name": "encodeHandle_ok",
+      "signature": "theorem encodeHandle_ok {h : Handle} (hv : h.Valid) : encodeHandle h = some (encodeHandleRaw h)"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.encodeHandle_reject_gen",
+      "module": "RuntimeAbiSafety",
+      "name": "encodeHandle_reject_gen",
+      "signature": "theorem encodeHandle_reject_gen {h : Handle} (hg : handleGenMod \u2264 h.gen) : encodeHandle h = none"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.encodeHandle_reject_slot",
+      "module": "RuntimeAbiSafety",
+      "name": "encodeHandle_reject_slot",
+      "signature": "theorem encodeHandle_reject_slot {h : Handle} (hs : handleMaxSlots \u2264 h.slot) : encodeHandle h = none"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.fatalLine_assertion",
+      "module": "RuntimeAbiSafety",
+      "name": "fatalLine_assertion",
+      "signature": "theorem fatalLine_assertion : fatalLine \"assertion failed\" = \"lang: runtime error: assertion failed\\n\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.fatalResult_exitStatus",
+      "module": "RuntimeAbiSafety",
+      "name": "fatalResult_exitStatus",
+      "signature": "theorem fatalResult_exitStatus (msg : String) : (AbiResult.fatal msg : AbiResult Unit).exitStatus? = some 1"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.handleAccept_false_of_stale",
+      "module": "RuntimeAbiSafety",
+      "name": "handleAccept_false_of_stale",
+      "signature": "theorem handleAccept_false_of_stale {cap : Nat} {entries : List HandleEntry} {h : Handle} (hnot : lookupHandle cap entries h = none) : handleAccept cap entries h = false"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.heapStatsRequestOk_fail_null",
+      "module": "RuntimeAbiSafety",
+      "name": "heapStatsRequestOk_fail_null",
+      "signature": "theorem heapStatsRequestOk_fail_null {size : Nat} : heapStatsRequestOk true size = false"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.heapStatsRequestOk_fail_short",
+      "module": "RuntimeAbiSafety",
+      "name": "heapStatsRequestOk_fail_short",
+      "signature": "theorem heapStatsRequestOk_fail_short {size : Nat} (h : size < 80) : heapStatsRequestOk false size = false"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.heapStatsRequestOk_ok",
+      "module": "RuntimeAbiSafety",
+      "name": "heapStatsRequestOk_ok",
+      "signature": "theorem heapStatsRequestOk_ok {outIsNull : Bool} {size : Nat} (h : heapStatsRequestOk outIsNull size = true) : outIsNull = false \u2227 80 \u2264 size"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.heapStatsRequest_null_einval",
+      "module": "RuntimeAbiSafety",
+      "name": "heapStatsRequest_null_einval",
+      "signature": "theorem heapStatsRequest_null_einval (size : Nat) : heapStatsRequestStatus true size = -22"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.heapStatsRequest_ok_status",
+      "module": "RuntimeAbiSafety",
+      "name": "heapStatsRequest_ok_status",
+      "signature": "theorem heapStatsRequest_ok_status {size : Nat} (h : 80 \u2264 size) : heapStatsRequestStatus false size = 0"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.heapStatsRequest_short_einval",
+      "module": "RuntimeAbiSafety",
+      "name": "heapStatsRequest_short_einval",
+      "signature": "theorem heapStatsRequest_short_einval {size : Nat} (h : size < 80) : heapStatsRequestStatus false size = -22"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.listSlice_length",
+      "module": "RuntimeAbiSafety",
+      "name": "listSlice_length",
+      "signature": "theorem listSlice_length {xs : List Nat} {start count : Nat} (hcount : count \u2264 xs.length - start) : (listSlice xs start count).length = count"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.lookupHandle_accept_props",
+      "module": "RuntimeAbiSafety",
+      "name": "lookupHandle_accept_props",
+      "signature": "theorem lookupHandle_accept_props {cap : Nat} {entries : List HandleEntry} {tok : Handle} {obj : Nat} (hlook : lookupHandle cap entries tok = some obj) : tok.gen < handleGenMod \u2227 tok.slot < cap \u2227 cap \u2264 handleMaxSlots \u2227 tok.slot < handleMaxSlots \u2227 \u2203 e, entries[tok.slot]? = some e \u2227 e.present = true \u2227 e.gen = tok.gen \u2227 e.objectId = obj"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.lookupHandle_empty",
+      "module": "RuntimeAbiSafety",
+      "name": "lookupHandle_empty",
+      "signature": "theorem lookupHandle_empty {cap : Nat} {entries : List HandleEntry} {h : Handle} (hlt : entries.length \u2264 h.slot) : lookupHandle cap entries h = none"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.lookupHandle_invalid_slot",
+      "module": "RuntimeAbiSafety",
+      "name": "lookupHandle_invalid_slot",
+      "signature": "theorem lookupHandle_invalid_slot {cap : Nat} {entries : List HandleEntry} {h : Handle} (hs : cap \u2264 h.slot) : lookupHandle cap entries h = none"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.lookupHandle_wrong_gen",
+      "module": "RuntimeAbiSafety",
+      "name": "lookupHandle_wrong_gen",
+      "signature": "theorem lookupHandle_wrong_gen {cap : Nat} {entries : List HandleEntry} {h : Handle} {idx : Nat} {e : HandleEntry} (hget : entries[idx]? = some e) (hidx : h.slot = idx) (hne : e.gen \u2260 h.gen) : lookupHandle cap entries h = none"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.modI32_min_neg_one_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "modI32_min_neg_one_traps",
+      "signature": "theorem modI32_min_neg_one_traps : modI32 minI32 (-1) = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.modI32_zero_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "modI32_zero_traps",
+      "signature": "theorem modI32_zero_traps (a : Int) : modI32 a 0 = .trap .r0003"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.modI64_min_neg_one_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "modI64_min_neg_one_traps",
+      "signature": "theorem modI64_min_neg_one_traps : modI64 minI64 (-1) = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.modI64_zero_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "modI64_zero_traps",
+      "signature": "theorem modI64_zero_traps (a : Int) : modI64 a 0 = .trap .r0003"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.modU32_result_bounded",
+      "module": "RuntimeAbiSafety",
+      "name": "modU32_result_bounded",
+      "signature": "theorem modU32_result_bounded {a b r : Nat} (h : modU32 a b = .ok r) : r \u2264 maxU32"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.modU32_zero_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "modU32_zero_traps",
+      "signature": "theorem modU32_zero_traps (a : Nat) : modU32 a 0 = .trap .r0003"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.modU64_zero_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "modU64_zero_traps",
+      "signature": "theorem modU64_zero_traps (a : Nat) : modU64 a 0 = .trap .r0003"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.mulI32_overflow_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "mulI32_overflow_traps",
+      "signature": "theorem mulI32_overflow_traps {a b : Int} (h : \u00ac I32InRange (a * b)) : mulI32 a b = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.mulI64_overflow_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "mulI64_overflow_traps",
+      "signature": "theorem mulI64_overflow_traps {a b : Int} (h : \u00ac I64InRange (a * b)) : mulI64 a b = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.negI32_min_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "negI32_min_traps",
+      "signature": "theorem negI32_min_traps : negI32 minI32 = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.negI64_min_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "negI64_min_traps",
+      "signature": "theorem negI64_min_traps : negI64 minI64 = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.nextGeneration_lt",
+      "module": "RuntimeAbiSafety",
+      "name": "nextGeneration_lt",
+      "signature": "theorem nextGeneration_lt (g : Nat) : nextGeneration g < handleGenMod"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.nextGeneration_ne_self",
+      "module": "RuntimeAbiSafety",
+      "name": "nextGeneration_ne_self",
+      "signature": "theorem nextGeneration_ne_self {g : Nat} (_hg : g < handleGenMod) : nextGeneration g \u2260 g"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.riscv64_syscall_numbers",
+      "module": "RuntimeAbiSafety",
+      "name": "riscv64_syscall_numbers",
+      "signature": "theorem riscv64_syscall_numbers : syscallNumber .riscv64 .read = some 63 \u2227 syscallNumber .riscv64 .write = some 64 \u2227 syscallNumber .riscv64 .futex = some 98 \u2227 syscallNumber .riscv64 .exitGroup = some 94 \u2227 syscallNumber .riscv64 .mmap = some 222 \u2227 syscallNumber .riscv64 .access = none \u2227 syscallNumber .riscv64 .archPrctl = none"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.sizeClass_bounds",
+      "module": "RuntimeAbiSafety",
+      "name": "sizeClass_bounds",
+      "signature": "theorem sizeClass_bounds {capacity cls : Nat} (h : sizeClass capacity = some cls) : cls < 256 \u2227 cls < heapSmallClasses \u2227 (cls + 1) * 16 = capacity \u2227 16 \u2264 capacity \u2227 capacity \u2264 4096"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.sizeClass_invalid",
+      "module": "RuntimeAbiSafety",
+      "name": "sizeClass_invalid",
+      "signature": "theorem sizeClass_invalid {capacity : Nat} (h : \u00ac (16 \u2264 capacity \u2227 capacity \u2264 4096 \u2227 capacity % 16 = 0)) : sizeClass capacity = none"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strCompare_bounded",
+      "module": "RuntimeAbiSafety",
+      "name": "strCompare_bounded",
+      "signature": "theorem strCompare_bounded (a b : StrDesc) : -1 \u2264 strCompare a b \u2227 strCompare a b \u2264 1"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strCompare_deterministic",
+      "module": "RuntimeAbiSafety",
+      "name": "strCompare_deterministic",
+      "signature": "theorem strCompare_deterministic (a b : StrDesc) : strCompare a b = strCompare a b"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strCompare_self_zero",
+      "module": "RuntimeAbiSafety",
+      "name": "strCompare_self_zero",
+      "signature": "theorem strCompare_self_zero (s : StrDesc) : strCompare s s = 0"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strConcat_never_overflows",
+      "module": "RuntimeAbiSafety",
+      "name": "strConcat_never_overflows",
+      "signature": "theorem strConcat_never_overflows {a b : StrDesc} {r : StrDesc} (h : strConcat a b = .ok r) : a.len + b.len \u2264 maxU64"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strConcat_ok",
+      "module": "RuntimeAbiSafety",
+      "name": "strConcat_ok",
+      "signature": "theorem strConcat_ok {a b : StrDesc} {r : StrDesc} (h : strConcat a b = .ok r) : a.len + b.len \u2264 maxU64 \u2227 r.len = a.len + b.len \u2227 r.data = a.data ++ b.data"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strConcat_oom_fatal",
+      "module": "RuntimeAbiSafety",
+      "name": "strConcat_oom_fatal",
+      "signature": "theorem strConcat_oom_fatal {a b : StrDesc} (h : \u00ac a.len + b.len > maxU64) : strConcatModel a b false = .fatal \"out of memory\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strConcat_overflow_fatal",
+      "module": "RuntimeAbiSafety",
+      "name": "strConcat_overflow_fatal",
+      "signature": "theorem strConcat_overflow_fatal {a b : StrDesc} (h : a.len + b.len > maxU64) (allocSucceeds : Bool) : strConcatModel a b allocSucceeds = .fatal \"string too large\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strConcat_wellFormed",
+      "module": "RuntimeAbiSafety",
+      "name": "strConcat_wellFormed",
+      "signature": "theorem strConcat_wellFormed {a b r : StrDesc} (ha : a.WellFormed) (hb : b.WellFormed) (h : strConcat a b = .ok r) : r.WellFormed"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strDescriptor_layout",
+      "module": "RuntimeAbiSafety",
+      "name": "strDescriptor_layout",
+      "signature": "theorem strDescriptor_layout : strFieldOffsetData = 0 \u2227 strFieldOffsetLen = 8 \u2227 strDescriptorBytes = 16"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strEqResult_self",
+      "module": "RuntimeAbiSafety",
+      "name": "strEqResult_self",
+      "signature": "theorem strEqResult_self (s : StrDesc) : strEqResult s s = 1"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strEqual_self",
+      "module": "RuntimeAbiSafety",
+      "name": "strEqual_self",
+      "signature": "theorem strEqual_self (s : StrDesc) : strEqual s s = true"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strLen_returns_len",
+      "module": "RuntimeAbiSafety",
+      "name": "strLen_returns_len",
+      "signature": "theorem strLen_returns_len (s : StrDesc) : strLen s = s.len"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strReadByte_ok",
+      "module": "RuntimeAbiSafety",
+      "name": "strReadByte_ok",
+      "signature": "theorem strReadByte_ok {s : StrDesc} {i b : Nat} (h : strReadByte s i = .ok b) : i < s.len \u2227 s.data[i]? = some b"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strReadByte_oob_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "strReadByte_oob_traps",
+      "signature": "theorem strReadByte_oob_traps {s : StrDesc} {i : Nat} (h : s.len \u2264 i) : strReadByte s i = .trap .r0001"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strReadByte_wellFormed_in_bounds",
+      "module": "RuntimeAbiSafety",
+      "name": "strReadByte_wellFormed_in_bounds",
+      "signature": "theorem strReadByte_wellFormed_in_bounds {s : StrDesc} {i b : Nat} (h : strReadByte s i = .ok b) : i < s.len"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strReadByte_wellFormed_ok",
+      "module": "RuntimeAbiSafety",
+      "name": "strReadByte_wellFormed_ok",
+      "signature": "theorem strReadByte_wellFormed_ok {s : StrDesc} (hwf : s.WellFormed) {i : Nat} (hi : i < s.len) : \u2203 b, strReadByte s i = .ok b"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strSliceChecked_bounds",
+      "module": "RuntimeAbiSafety",
+      "name": "strSliceChecked_bounds",
+      "signature": "theorem strSliceChecked_bounds {s : StrDesc} {start count : Nat} {r : StrDesc} (h : strSliceChecked s start count = .ok r) : start + count \u2264 s.len"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strSliceChecked_count_oob_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "strSliceChecked_count_oob_traps",
+      "signature": "theorem strSliceChecked_count_oob_traps {s : StrDesc} {start count : Nat} (hstart : start \u2264 s.len) (hcount : s.len - start < count) : strSliceChecked s start count = .trap .r0001"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strSliceChecked_no_overflow",
+      "module": "RuntimeAbiSafety",
+      "name": "strSliceChecked_no_overflow",
+      "signature": "theorem strSliceChecked_no_overflow {s : StrDesc} {start count : Nat} {r : StrDesc} (hlen : s.len \u2264 maxU64) (h : strSliceChecked s start count = .ok r) : start + count \u2264 maxU64"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strSliceChecked_ok",
+      "module": "RuntimeAbiSafety",
+      "name": "strSliceChecked_ok",
+      "signature": "theorem strSliceChecked_ok {s : StrDesc} {start count : Nat} {r : StrDesc} (h : strSliceChecked s start count = .ok r) : start \u2264 s.len \u2227 count \u2264 s.len - start \u2227 r.len = count \u2227 r.data = listSlice s.data start count"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strSliceChecked_start_oob_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "strSliceChecked_start_oob_traps",
+      "signature": "theorem strSliceChecked_start_oob_traps {s : StrDesc} {start count : Nat} (h : s.len < start) : strSliceChecked s start count = .trap .r0001"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strSliceChecked_wellFormed",
+      "module": "RuntimeAbiSafety",
+      "name": "strSliceChecked_wellFormed",
+      "signature": "theorem strSliceChecked_wellFormed {s : StrDesc} (hwf : s.WellFormed) {start count : Nat} {r : StrDesc} (h : strSliceChecked s start count = .ok r) : r.WellFormed"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strSliceClamped_empty_oob",
+      "module": "RuntimeAbiSafety",
+      "name": "strSliceClamped_empty_oob",
+      "signature": "theorem strSliceClamped_empty_oob {s : StrDesc} {start count : Nat} (h : s.len \u2264 start) : (strSliceClamped s start count).data = []"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.strSliceClamped_len_le",
+      "module": "RuntimeAbiSafety",
+      "name": "strSliceClamped_len_le",
+      "signature": "theorem strSliceClamped_len_le (s : StrDesc) (start count : Nat) : (strSliceClamped s start count).len \u2264 s.len"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.subI32_overflow_traps",
+      "module": "RuntimeAbiSafety",
+      "name": "subI32_overflow_traps",
+      "signature": "theorem subI32_overflow_traps {a b : Int} (h : \u00ac I32InRange (a - b)) : subI32 a b = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.syscallNumber_deterministic",
+      "module": "RuntimeAbiSafety",
+      "name": "syscallNumber_deterministic",
+      "signature": "theorem syscallNumber_deterministic (a : Arch) (s : Syscall) : syscallNumber a s = syscallNumber a s"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapBounds_r0001",
+      "module": "RuntimeAbiSafety",
+      "name": "trapBounds_r0001",
+      "signature": "theorem trapBounds_r0001 : (trapBounds : AbiResult Unit) = .trap .r0001"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_all_codes",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_all_codes",
+      "signature": "theorem trapCode_all_codes : TrapCode.all.map TrapCode.code = [\"R0001\", \"R0002\", \"R0003\", \"R0004\", \"R0005\", \"R0006\", \"R0007\", \"R0008\"]"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_exitStatus",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_exitStatus",
+      "signature": "theorem trapCode_exitStatus (c : TrapCode) : c.exitStatus = 101"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0001_code",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0001_code",
+      "signature": "theorem trapCode_r0001_code : TrapCode.r0001.code = \"R0001\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0001_message",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0001_message",
+      "signature": "theorem trapCode_r0001_message : TrapCode.r0001.message = \"index out of bounds\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0002_code",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0002_code",
+      "signature": "theorem trapCode_r0002_code : TrapCode.r0002.code = \"R0002\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0002_message",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0002_message",
+      "signature": "theorem trapCode_r0002_message : TrapCode.r0002.message = \"integer overflow\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0003_code",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0003_code",
+      "signature": "theorem trapCode_r0003_code : TrapCode.r0003.code = \"R0003\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0003_message",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0003_message",
+      "signature": "theorem trapCode_r0003_message : TrapCode.r0003.message = \"divide by zero\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0004_code",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0004_code",
+      "signature": "theorem trapCode_r0004_code : TrapCode.r0004.code = \"R0004\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0004_message",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0004_message",
+      "signature": "theorem trapCode_r0004_message : TrapCode.r0004.message = \"contract violation\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0005_code",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0005_code",
+      "signature": "theorem trapCode_r0005_code : TrapCode.r0005.code = \"R0005\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0005_message",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0005_message",
+      "signature": "theorem trapCode_r0005_message : TrapCode.r0005.message = \"null pointer dereference\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0006_code",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0006_code",
+      "signature": "theorem trapCode_r0006_code : TrapCode.r0006.code = \"R0006\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0006_message",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0006_message",
+      "signature": "theorem trapCode_r0006_message : TrapCode.r0006.message = \"concurrency_error\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0007_code",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0007_code",
+      "signature": "theorem trapCode_r0007_code : TrapCode.r0007.code = \"R0007\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0007_message",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0007_message",
+      "signature": "theorem trapCode_r0007_message : TrapCode.r0007.message = \"dangling view reference\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0008_code",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0008_code",
+      "signature": "theorem trapCode_r0008_code : TrapCode.r0008.code = \"R0008\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapCode_r0008_message",
+      "module": "RuntimeAbiSafety",
+      "name": "trapCode_r0008_message",
+      "signature": "theorem trapCode_r0008_message : TrapCode.r0008.message = \"mutation through read-only view\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapDivzero_r0003",
+      "module": "RuntimeAbiSafety",
+      "name": "trapDivzero_r0003",
+      "signature": "theorem trapDivzero_r0003 : (trapDivzero : AbiResult Unit) = .trap .r0003"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapLine_r0001",
+      "module": "RuntimeAbiSafety",
+      "name": "trapLine_r0001",
+      "signature": "theorem trapLine_r0001 : TrapCode.r0001.trapLine = \"lang: runtime error [R0001]: index out of bounds\\n\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapLine_r0003",
+      "module": "RuntimeAbiSafety",
+      "name": "trapLine_r0003",
+      "signature": "theorem trapLine_r0003 : TrapCode.r0003.trapLine = \"lang: runtime error [R0003]: divide by zero\\n\""
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapOverflow_r0002",
+      "module": "RuntimeAbiSafety",
+      "name": "trapOverflow_r0002",
+      "signature": "theorem trapOverflow_r0002 : (trapOverflow : AbiResult Unit) = .trap .r0002"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.trapResult_exitStatus",
+      "module": "RuntimeAbiSafety",
+      "name": "trapResult_exitStatus",
+      "signature": "theorem trapResult_exitStatus (c : TrapCode) : (AbiResult.trap c : AbiResult Unit).exitStatus? = some 101"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.x64_syscall_clockGettime",
+      "module": "RuntimeAbiSafety",
+      "name": "x64_syscall_clockGettime",
+      "signature": "theorem x64_syscall_clockGettime : syscallNumber .x86_64 .clockGettime = some 228"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.x64_syscall_exitGroup",
+      "module": "RuntimeAbiSafety",
+      "name": "x64_syscall_exitGroup",
+      "signature": "theorem x64_syscall_exitGroup : syscallNumber .x86_64 .exitGroup = some 231"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.x64_syscall_futex",
+      "module": "RuntimeAbiSafety",
+      "name": "x64_syscall_futex",
+      "signature": "theorem x64_syscall_futex : syscallNumber .x86_64 .futex = some 202"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.x64_syscall_mmap",
+      "module": "RuntimeAbiSafety",
+      "name": "x64_syscall_mmap",
+      "signature": "theorem x64_syscall_mmap : syscallNumber .x86_64 .mmap = some 9"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.x64_syscall_write",
+      "module": "RuntimeAbiSafety",
+      "name": "x64_syscall_write",
+      "signature": "theorem x64_syscall_write : syscallNumber .x86_64 .write = some 1"
+    },
+    {
+      "full_name": "Lore.RuntimeAbi.x64_uses_access_getcwd",
+      "module": "RuntimeAbiSafety",
+      "name": "x64_uses_access_getcwd",
+      "signature": "theorem x64_uses_access_getcwd : syscallNumber .x86_64 .access = some 21 \u2227 syscallNumber .x86_64 .getcwd = some 79"
+    },
+    {
       "full_name": "Lore.RuntimeAbiLifecycle.allocState_null_unchanged",
       "module": "RuntimeAbiLifecycleSafety",
       "name": "allocState_null_unchanged",
@@ -2696,6 +4626,30 @@
       "signature": "theorem encodeHandle_some_eq {h : Handle} {token : Nat} (hget : encodeHandle h = some token) : token = encodeHandleRaw h \u2227 h.Valid"
     },
     {
+      "full_name": "Lore.RuntimeAbiLifecycle.exitStatusFor_fatal",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "exitStatusFor_fatal",
+      "signature": "theorem exitStatusFor_fatal {\u03b1 : Type} (msg : String) : exitStatusFor (.fatal msg : AbiResult \u03b1) = 1"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiLifecycle.exitStatusFor_ok",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "exitStatusFor_ok",
+      "signature": "theorem exitStatusFor_ok {\u03b1 : Type} (v : \u03b1) : exitStatusFor (.ok v : AbiResult \u03b1) = 0"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiLifecycle.exitStatusFor_trap",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "exitStatusFor_trap",
+      "signature": "theorem exitStatusFor_trap {\u03b1 : Type} (c : TrapCode) : exitStatusFor (.trap c : AbiResult \u03b1) = 101"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiLifecycle.exit_group_request_all_arches",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "exit_group_request_all_arches",
+      "signature": "theorem exit_group_request_all_arches (status : Nat) : exitGroupRequest .x86_64 status = some (231, status) \u2227 exitGroupRequest .arm64 status = some (94, status) \u2227 exitGroupRequest .riscv64 status = some (94, status)"
+    },
+    {
       "full_name": "Lore.RuntimeAbiLifecycle.firstAbsent_none_all_present",
       "module": "RuntimeAbiLifecycleSafety",
       "name": "firstAbsent_none_all_present",
@@ -2736,6 +4690,54 @@
       "module": "RuntimeAbiLifecycleSafety",
       "name": "freeState_null_unchanged",
       "signature": "theorem freeState_null_unchanged {s s' : HeapState} (h : freeState s none = .nullNoop s') : s' = s"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiLifecycle.futexWait_invalid_unchanged",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "futexWait_invalid_unchanged",
+      "signature": "theorem futexWait_invalid_unchanged {s : FutexState} {expected : Nat} (hinv : \u00ac (expected \u2264 maxFutexWord \u2227 s.word \u2264 maxFutexWord)) : futexWait s expected = .invalid s"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiLifecycle.futexWait_mismatch_unchanged",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "futexWait_mismatch_unchanged",
+      "signature": "theorem futexWait_mismatch_unchanged {s : FutexState} {expected : Nat} (hvalid : expected \u2264 maxFutexWord \u2227 s.word \u2264 maxFutexWord) (hne : expected \u2260 s.word) : futexWait s expected = .mismatch s"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiLifecycle.futexWait_parked_props",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "futexWait_parked_props",
+      "signature": "theorem futexWait_parked_props {s : FutexState} {expected : Nat} (hvalid : expected \u2264 maxFutexWord \u2227 s.word \u2264 maxFutexWord) (heq : expected = s.word) : futexWait s expected = .parked { s with waiters := s.waiters + 1 } \u2227 (match futexWait s expected with | .parked s' => s'.word = s.word \u2227 s'.waiters = s.waiters + 1 | _ => False)"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiLifecycle.futexWake_conserves",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "futexWake_conserves",
+      "signature": "theorem futexWake_conserves {s s' : FutexState} {count woke : Nat} (h : futexWake s count = .woke woke s') : s'.word = s.word \u2227 woke = min count s.waiters \u2227 s'.waiters + woke = s.waiters \u2227 woke \u2264 count \u2227 s'.waiters \u2264 s.waiters"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiLifecycle.futexWake_invalid_unchanged",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "futexWake_invalid_unchanged",
+      "signature": "theorem futexWake_invalid_unchanged {s : FutexState} {count : Nat} (h : s.word > maxFutexWord) : futexWake s count = .invalid s"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiLifecycle.futexWake_never_overwakes",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "futexWake_never_overwakes",
+      "signature": "theorem futexWake_never_overwakes {s s' : FutexState} {count woke : Nat} (h : futexWake s count = .woke woke s') : woke \u2264 count \u2227 woke \u2264 s.waiters"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiLifecycle.futexWake_then_empty_sequence",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "futexWake_then_empty_sequence",
+      "signature": "theorem futexWake_then_empty_sequence : futexWake { word := 7, waiters := 2 } 5 = .woke 2 { word := 7, waiters := 0 }"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiLifecycle.futexWake_zero_unchanged",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "futexWake_zero_unchanged",
+      "signature": "theorem futexWake_zero_unchanged (s : FutexState) (hw : s.word \u2264 maxFutexWord) : futexWake s 0 = .woke 0 s"
     },
     {
       "full_name": "Lore.RuntimeAbiLifecycle.getElem?_lt",
@@ -2834,6 +4836,24 @@
       "signature": "theorem setEntryAt_mem : \u2200 (slot : Nat) (entry : HandleEntry) (es : List HandleEntry) (x : HandleEntry), x \u2208 setEntryAt slot entry es \u2192 x = entry \u2228 x \u2208 es"
     },
     {
+      "full_name": "Lore.RuntimeAbiLifecycle.startup_abort_keeps_not_ready",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "startup_abort_keeps_not_ready",
+      "signature": "theorem startup_abort_keeps_not_ready {s s' : StartupState} (h : startupCheck s = .abort s') : s' = s \u2227 s'.ready = s.ready"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiLifecycle.startup_accept_ready",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "startup_accept_ready",
+      "signature": "theorem startup_accept_ready {s : StartupState} (h : s.linkedAbi = abiVersion) : startupCheck s = .ready { s with ready := true }"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiLifecycle.startup_mismatch_aborts_unchanged",
+      "module": "RuntimeAbiLifecycleSafety",
+      "name": "startup_mismatch_aborts_unchanged",
+      "signature": "theorem startup_mismatch_aborts_unchanged {s : StartupState} (h : s.linkedAbi \u2260 abiVersion) : startupCheck s = .abort s"
+    },
+    {
       "full_name": "Lore.RuntimeAbiLifecycle.strFreeState_invalid_unchanged",
       "module": "RuntimeAbiLifecycleSafety",
       "name": "strFreeState_invalid_unchanged",
@@ -2852,10 +4872,28 @@
       "signature": "theorem takeReusable_spec {cap : Nat} {bs : List HeapBlock} {found : HeapBlock} {rest : List HeapBlock} (h : takeReusable cap bs = some (found, rest)) : found \u2208 bs \u2227 found.live = false \u2227 found.capacity = cap \u2227 (\u2200 x \u2208 rest, x \u2208 bs) \u2227 blockLiveSum bs = blockLiveSum rest"
     },
     {
+      "full_name": "Lore.RuntimeAbiRefinement.a64_add_flags_of_eq",
+      "module": "RuntimeAbiRefinement",
+      "name": "a64_add_flags_of_eq",
+      "signature": "theorem a64_add_flags_of_eq (a b : Int) : (a64AddFlags32 (ofS32 a) (ofS32 b) (addResultBits a b)).v = decide (\u00ac ((-2147483648 : Int) \u2264 s32 (ofS32 a) + s32 (ofS32 b) \u2227 s32 (ofS32 a) + s32 (ofS32 b) \u2264 2147483647))"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.a64_add_i32_exec",
+      "module": "RuntimeAbiRefinement",
+      "name": "a64_add_i32_exec",
+      "signature": "theorem a64_add_i32_exec (a b : Int) : a64AddI32Exec a b = if (a64AddFlags32 (ofS32 a) (ofS32 b) (addResultBits a b)).v then .trap .r0002 [] else .done (signExtend32Out (addResultBits a b)) []"
+    },
+    {
       "full_name": "Lore.RuntimeAbiRefinement.a64_add_i32_refines",
       "module": "RuntimeAbiRefinement",
       "name": "a64_add_i32_refines",
       "signature": "theorem a64_add_i32_refines (a b : Int) (ha : I32InRange a) (hb : I32InRange b) : outcomeS32 (a64AddI32Exec a b) = addI32 a b"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.a64_assert_refines",
+      "module": "RuntimeAbiRefinement",
+      "name": "a64_assert_refines",
+      "signature": "theorem a64_assert_refines (v : Nat) : (a64AssertExec v).classify = runtimeAssert (decide (v % 256 \u2260 0))"
     },
     {
       "full_name": "Lore.RuntimeAbiRefinement.a64_bounds_refines",
@@ -2870,10 +4908,28 @@
       "signature": "theorem a64_exit_tail_refines : outcomeSyscalls a64ExitTailExec = [94] \u2227 syscallNumber .arm64 .exitGroup = some 94"
     },
     {
+      "full_name": "Lore.RuntimeAbiRefinement.a64_futex_wake_refines",
+      "module": "RuntimeAbiRefinement",
+      "name": "a64_futex_wake_refines",
+      "signature": "theorem a64_futex_wake_refines (addr count : Nat) : a64FutexWakeExec addr count = .done addr [98] \u2227 syscallNumber .arm64 .futex = some 98"
+    },
+    {
       "full_name": "Lore.RuntimeAbiRefinement.a64_handle_decode_refines",
       "module": "RuntimeAbiRefinement",
       "name": "a64_handle_decode_refines",
       "signature": "theorem a64_handle_decode_refines (token : Nat) : a64HandleDecodeExec token = .done (decodeSlotRaw token) []"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.a64_neg_i32_exec",
+      "module": "RuntimeAbiRefinement",
+      "name": "a64_neg_i32_exec",
+      "signature": "theorem a64_neg_i32_exec (a : Int) : a64NegI32Exec a = if (a64SubFlags32 0 (ofS32 a) ((4294967296 - ofS32 a) % 4294967296)).v then .trap .r0002 [] else .done (signExtend32Out ((4294967296 - ofS32 a) % 4294967296)) []"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.a64_neg_i32_refines",
+      "module": "RuntimeAbiRefinement",
+      "name": "a64_neg_i32_refines",
+      "signature": "theorem a64_neg_i32_refines (a : Int) (ha : I32InRange a) : outcomeS32 (a64NegI32Exec a) = negI32 a"
     },
     {
       "full_name": "Lore.RuntimeAbiRefinement.a64_sizeclass_refines",
@@ -2888,10 +4944,106 @@
       "signature": "theorem a64_str_len_refines (s : StrDesc) (h : s.len < 18446744073709551616) : a64StrLenExec s.len = .done (strLen s) []"
     },
     {
+      "full_name": "Lore.RuntimeAbiRefinement.a64_sub_flags_of_eq",
+      "module": "RuntimeAbiRefinement",
+      "name": "a64_sub_flags_of_eq",
+      "signature": "theorem a64_sub_flags_of_eq (a b : Int) : (a64SubFlags32 (ofS32 a) (ofS32 b) ((ofS32 a + 4294967296 - ofS32 b) % 4294967296)).v = decide (\u00ac ((-2147483648 : Int) \u2264 s32 (ofS32 a) - s32 (ofS32 b) \u2227 s32 (ofS32 a) - s32 (ofS32 b) \u2264 2147483647))"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.a64_sub_i32_exec",
+      "module": "RuntimeAbiRefinement",
+      "name": "a64_sub_i32_exec",
+      "signature": "theorem a64_sub_i32_exec (a b : Int) : a64SubI32Exec a b = if (a64SubFlags32 (ofS32 a) (ofS32 b) ((ofS32 a + 4294967296 - ofS32 b) % 4294967296)).v then .trap .r0002 [] else .done (signExtend32Out ((ofS32 a + 4294967296 - ofS32 b) % 4294967296)) []"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.a64_sub_i32_refines",
+      "module": "RuntimeAbiRefinement",
+      "name": "a64_sub_i32_refines",
+      "signature": "theorem a64_sub_i32_refines (a b : Int) (ha : I32InRange a) (hb : I32InRange b) : outcomeS32 (a64SubI32Exec a b) = subI32 a b"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.decide_ge_eq_not_lt",
+      "module": "RuntimeAbiRefinement",
+      "name": "decide_ge_eq_not_lt",
+      "signature": "theorem decide_ge_eq_not_lt (x T : Nat) : decide (x \u2265 T) = !decide (x < T)"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.decide_ofS32_min",
+      "module": "RuntimeAbiRefinement",
+      "name": "decide_ofS32_min",
+      "signature": "theorem decide_ofS32_min (a : Int) (ha : I32InRange a) : decide (ofS32 a = 2147483648) = decide (a = minI32)"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.maxI32_value",
+      "module": "RuntimeAbiRefinement",
+      "name": "maxI32_value",
+      "signature": "theorem maxI32_value : maxI32 = 2147483647"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.minI32_value",
+      "module": "RuntimeAbiRefinement",
+      "name": "minI32_value",
+      "signature": "theorem minI32_value : minI32 = -2147483648"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.mod32_val",
+      "module": "RuntimeAbiRefinement",
+      "name": "mod32_val",
+      "signature": "theorem mod32_val (x : Nat) (hx : x < 8589934592) : x % 4294967296 = if x < 4294967296 then x else x - 4294967296"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.natAndSelf",
+      "module": "RuntimeAbiRefinement",
+      "name": "natAndSelf",
+      "signature": "theorem natAndSelf (a : Nat) : a &&& a = a"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.nat_or_comm",
+      "module": "RuntimeAbiRefinement",
+      "name": "nat_or_comm",
+      "signature": "theorem nat_or_comm (a b : Nat) : a ||| b = b ||| a"
+    },
+    {
       "full_name": "Lore.RuntimeAbiRefinement.nat_or_shift_add",
       "module": "RuntimeAbiRefinement",
       "name": "nat_or_shift_add",
       "signature": "theorem nat_or_shift_add (x a k : Nat) (hx : x < 2 ^ k) : x ||| (a * 2 ^ k) = x + a * 2 ^ k"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.neg_flag_ofS32_eq",
+      "module": "RuntimeAbiRefinement",
+      "name": "neg_flag_ofS32_eq",
+      "signature": "theorem neg_flag_ofS32_eq (a : Int) : (x64NegFlags32 (ofS32 a) ((4294967296 - ofS32 a) % 4294967296)).of_ = decide (ofS32 a = 2147483648) \u2227 (a64SubFlags32 0 (ofS32 a) ((4294967296 - ofS32 a) % 4294967296)).v = decide (ofS32 a = 2147483648)"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.neg_flag_u",
+      "module": "RuntimeAbiRefinement",
+      "name": "neg_flag_u",
+      "signature": "theorem neg_flag_u (u : Nat) (hu : u < 4294967296) : (decide (u \u2265 2147483648) && decide (((4294967296 - u) % 4294967296) \u2265 2147483648)) = decide (u = 2147483648)"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.neg_i32_overflow_iff",
+      "module": "RuntimeAbiRefinement",
+      "name": "neg_i32_overflow_iff",
+      "signature": "theorem neg_i32_overflow_iff (a : Int) (ha : I32InRange a) : ofS32 a = 2147483648 \u2194 a = minI32"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.ofS32_low",
+      "module": "RuntimeAbiRefinement",
+      "name": "ofS32_low",
+      "signature": "theorem ofS32_low (a : Int) (ha : minI32 \u2264 a \u2227 a \u2264 maxI32) : ofS32 a = if a < 0 then Int.toNat (a + 4294967296) else Int.toNat a"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.ofS32_lt",
+      "module": "RuntimeAbiRefinement",
+      "name": "ofS32_lt",
+      "signature": "theorem ofS32_lt (a : Int) : ofS32 a < 4294967296"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.overflow_sub_u_v",
+      "module": "RuntimeAbiRefinement",
+      "name": "overflow_sub_u_v",
+      "signature": "theorem overflow_sub_u_v (u v : Nat) (hu : u < 4294967296) (hv : v < 4294967296) : let r"
     },
     {
       "full_name": "Lore.RuntimeAbiRefinement.overflow_u_v",
@@ -2900,10 +5052,22 @@
       "signature": "theorem overflow_u_v (u v : Nat) (hu : u < 4294967296) (hv : v < 4294967296) : let r"
     },
     {
+      "full_name": "Lore.RuntimeAbiRefinement.runtimeAbi_version_refines",
+      "module": "RuntimeAbiRefinement",
+      "name": "runtimeAbi_version_refines",
+      "signature": "theorem runtimeAbi_version_refines : abiVersion = 6 \u2227 x64AbiVersionExec = .done 6 [] \u2227 a64AbiVersionExec = .done 6 []"
+    },
+    {
       "full_name": "Lore.RuntimeAbiRefinement.s32_add_mod",
       "module": "RuntimeAbiRefinement",
       "name": "s32_add_mod",
       "signature": "theorem s32_add_mod (u v : Nat) (hu : u < 4294967296) (hv : v < 4294967296) (hno : -2147483648 \u2264 s32 u + s32 v \u2227 s32 u + s32 v \u2264 2147483647) : s32 ((u + v) % 4294967296) = s32 u + s32 v"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.s32_neg_mod",
+      "module": "RuntimeAbiRefinement",
+      "name": "s32_neg_mod",
+      "signature": "theorem s32_neg_mod (u : Nat) (hu : u < 4294967296) (hno : -2147483648 \u2264 -(s32 u) \u2227 -(s32 u) \u2264 2147483647) : s32 ((4294967296 - u) % 4294967296) = -(s32 u)"
     },
     {
       "full_name": "Lore.RuntimeAbiRefinement.s32_ofS32",
@@ -2918,10 +5082,28 @@
       "signature": "theorem s32_signextend32 (r : Nat) (hr : r < 4294967296) : s32 (if 2147483648 \u2264 r then r + 18446744073709551616 - 4294967296 else r) = s32 r"
     },
     {
+      "full_name": "Lore.RuntimeAbiRefinement.s32_sub_mod",
+      "module": "RuntimeAbiRefinement",
+      "name": "s32_sub_mod",
+      "signature": "theorem s32_sub_mod (u v : Nat) (hu : u < 4294967296) (hv : v < 4294967296) (hno : -2147483648 \u2264 s32 u - s32 v \u2227 s32 u - s32 v \u2264 2147483647) : s32 ((u + 4294967296 - v) % 4294967296) = s32 u - s32 v"
+    },
+    {
       "full_name": "Lore.RuntimeAbiRefinement.sub_one_mod64",
       "module": "RuntimeAbiRefinement",
       "name": "sub_one_mod64",
       "signature": "theorem sub_one_mod64 (x : Nat) (h1 : 1 \u2264 x) (hlt : x < 18446744073709551616) : (x + 18446744073709551616 - 1) % 18446744073709551616 = x - 1"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.x64_add_flags_of_eq",
+      "module": "RuntimeAbiRefinement",
+      "name": "x64_add_flags_of_eq",
+      "signature": "theorem x64_add_flags_of_eq (a b : Int) : (x64AddFlags32 (ofS32 a) (ofS32 b) (addResultBits a b)).of_ = decide (\u00ac ((-2147483648 : Int) \u2264 s32 (ofS32 a) + s32 (ofS32 b) \u2227 s32 (ofS32 a) + s32 (ofS32 b) \u2264 2147483647))"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.x64_add_i32_exec",
+      "module": "RuntimeAbiRefinement",
+      "name": "x64_add_i32_exec",
+      "signature": "theorem x64_add_i32_exec (a b : Int) : x64AddI32Exec a b = if (x64AddFlags32 (ofS32 a) (ofS32 b) (addResultBits a b)).of_ then .trap .r0002 [] else .done (signExtend32Out (addResultBits a b)) []"
     },
     {
       "full_name": "Lore.RuntimeAbiRefinement.x64_add_i32_refines",
@@ -2948,10 +5130,46 @@
       "signature": "theorem x64_exit_tail_refines : outcomeSyscalls x64ExitTailExec = [231] \u2227 syscallNumber .x86_64 .exitGroup = some 231"
     },
     {
+      "full_name": "Lore.RuntimeAbiRefinement.x64_futex_wake_refines",
+      "module": "RuntimeAbiRefinement",
+      "name": "x64_futex_wake_refines",
+      "signature": "theorem x64_futex_wake_refines (addr count : Nat) : x64FutexWakeExec addr count = .done 202 [202] \u2227 syscallNumber .x86_64 .futex = some 202"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.x64_neg_i32_exec",
+      "module": "RuntimeAbiRefinement",
+      "name": "x64_neg_i32_exec",
+      "signature": "theorem x64_neg_i32_exec (a : Int) : x64NegI32Exec a = if (x64NegFlags32 (ofS32 a) ((4294967296 - ofS32 a) % 4294967296)).of_ then .trap .r0002 [] else .done (signExtend32Out ((4294967296 - ofS32 a) % 4294967296)) []"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.x64_neg_i32_refines",
+      "module": "RuntimeAbiRefinement",
+      "name": "x64_neg_i32_refines",
+      "signature": "theorem x64_neg_i32_refines (a : Int) (ha : I32InRange a) : outcomeS32 (x64NegI32Exec a) = negI32 a"
+    },
+    {
       "full_name": "Lore.RuntimeAbiRefinement.x64_str_len_refines",
       "module": "RuntimeAbiRefinement",
       "name": "x64_str_len_refines",
       "signature": "theorem x64_str_len_refines (s : StrDesc) (h : s.len < 18446744073709551616) : x64StrLenExec s.len = .done (strLen s) []"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.x64_sub_flags_of_eq",
+      "module": "RuntimeAbiRefinement",
+      "name": "x64_sub_flags_of_eq",
+      "signature": "theorem x64_sub_flags_of_eq (a b : Int) : (x64SubFlags32 (ofS32 a) (ofS32 b) ((ofS32 a + 4294967296 - ofS32 b) % 4294967296)).of_ = decide (\u00ac ((-2147483648 : Int) \u2264 s32 (ofS32 a) - s32 (ofS32 b) \u2227 s32 (ofS32 a) - s32 (ofS32 b) \u2264 2147483647))"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.x64_sub_i32_exec",
+      "module": "RuntimeAbiRefinement",
+      "name": "x64_sub_i32_exec",
+      "signature": "theorem x64_sub_i32_exec (a b : Int) : x64SubI32Exec a b = if (x64SubFlags32 (ofS32 a) (ofS32 b) ((ofS32 a + 4294967296 - ofS32 b) % 4294967296)).of_ then .trap .r0002 [] else .done (signExtend32Out ((ofS32 a + 4294967296 - ofS32 b) % 4294967296)) []"
+    },
+    {
+      "full_name": "Lore.RuntimeAbiRefinement.x64_sub_i32_refines",
+      "module": "RuntimeAbiRefinement",
+      "name": "x64_sub_i32_refines",
+      "signature": "theorem x64_sub_i32_refines (a b : Int) (ha : I32InRange a) (hb : I32InRange b) : outcomeS32 (x64SubI32Exec a b) = subI32 a b"
     },
     {
       "full_name": "Lore.Semantics.addProgram_returns_five",
@@ -3002,9 +5220,9 @@
       "signature": "theorem ret_safe {P : Program} {pc : Nat} {stack locals globals : List Val} (hP : P.WellTyped) (hs : TypedVals stack [P.retTy]) (hl : TypedVals locals P.localTys) (hg : TypedVals globals P.globalTys) : \u2203 st', stepInstr P pc .ret stack locals globals = some st' \u2227 State.WellTyped P st'"
     },
     {
+      "full_name": "Lore.SemanticsAgg.defaultVal_spec",
       "module": "AggregateSafety",
       "name": "defaultVal_spec",
-      "full_name": "Lore.SemanticsAgg.defaultVal_spec",
       "signature": "theorem defaultVal_spec (env : TypeEnv) (fuel : Nat) : (\u2200 tys vs, defaultValList env fuel tys = some vs \u2192 vs.length = tys.length \u2227 FieldsWellFormed env tys vs) \u2227 (\u2200 ty v, defaultVal env fuel ty = some v \u2192 valTy v = ty \u2227 Val.WellFormed env v)"
     },
     {
@@ -3080,9 +5298,9 @@
       "signature": "theorem checked_cast_overflow_traps : evalCast .i64 .i32 true (.i64 (BitVec.ofInt 64 2147483648)) = .trap .castOverflow"
     },
     {
+      "full_name": "Lore.SemanticsExt.evalNarrowCast_ok_sound",
       "module": "SafetyExtended",
       "name": "evalNarrowCast_ok_sound",
-      "full_name": "Lore.SemanticsExt.evalNarrowCast_ok_sound",
       "signature": "theorem evalNarrowCast_ok_sound {fromTy toTy : Ty} {nk : NarrowKind} {checked : Bool} {v w : Val} (h : evalNarrowCast fromTy toTy nk checked v = .ok w) : valTy w = toTy \u2227 Val.WellFormed w"
     },
     {
@@ -3092,21 +5310,21 @@
       "signature": "theorem f64_nan_cmp_eq_false : evalCmp .eq (.f64 (BitVec.ofNat 64 0x7ff8000000000000)) (.f64 (BitVec.ofNat 64 0x7ff8000000000000)) = some (.bool false)"
     },
     {
+      "full_name": "Lore.SemanticsExt.narrow_cast_safe",
       "module": "SafetyExtended",
       "name": "narrow_cast_safe",
-      "full_name": "Lore.SemanticsExt.narrow_cast_safe",
       "signature": "theorem narrow_cast_safe {P : Program} {pc : Nat} {fromTy toTy : Ty} {nk : NarrowKind} {checked : Bool} {tail : List Ty} {stack locals globals : List Val} (hP : P.WellTyped) (hcast : narrowCastResult fromTy toTy nk = some toTy) (hpc : pc + 1 < P.code.size) (hsty : P.stackTypes[pc + 1]? = some (toTy :: tail)) (hs : TypedVals stack (fromTy :: tail)) (hl : TypedVals locals P.localTys) (hg : TypedVals globals P.globalTys) : \u2203 st', stepInstr P pc (.narrowCast fromTy toTy nk checked) stack locals globals = some st' \u2227 State.WellTyped P st'"
     },
     {
+      "full_name": "Lore.SemanticsExt.narrow_checked_overflow_traps",
       "module": "SafetyExtended",
       "name": "narrow_checked_overflow_traps",
-      "full_name": "Lore.SemanticsExt.narrow_checked_overflow_traps",
       "signature": "theorem narrow_checked_overflow_traps : evalNarrowCast .i64 .u32 .u16 true (.i64 (BitVec.ofInt 64 65536)) = .trap .castOverflow"
     },
     {
+      "full_name": "Lore.SemanticsExt.narrow_unchecked_wraps",
       "module": "SafetyExtended",
       "name": "narrow_unchecked_wraps",
-      "full_name": "Lore.SemanticsExt.narrow_unchecked_wraps",
       "signature": "theorem narrow_unchecked_wraps : evalNarrowCast .i64 .i32 .i8 false (.i64 (BitVec.ofInt 64 200)) = .ok (.i32 (BitVec.ofInt 32 (-56)))"
     },
     {
@@ -3140,33 +5358,45 @@
       "signature": "theorem str_len_safe {P : Program} {pc : Nat} {tail : List Ty} {stack locals globals : List Val} (hP : P.WellTyped) (hpc : pc + 1 < P.code.size) (hsty : P.stackTypes[pc + 1]? = some (.u32 :: tail)) (hs : TypedVals stack (.str :: tail)) (hl : TypedVals locals P.localTys) (hg : TypedVals globals P.globalTys) : \u2203 st', stepInstr P pc .strLen stack locals globals = some st' \u2227 State.WellTyped P st'"
     },
     {
+      "full_name": "Lore.SourceTypes.ATy.beq_sound",
+      "module": "SourceTypeSystem",
+      "name": "ATy.beq_sound",
+      "signature": "theorem ATy.beq_sound {a b : ATy} (h : ATy.beq a b = true) : a = b"
+    },
+    {
+      "full_name": "Lore.SourceTypes.avalsHaveTy_to_atypedVals",
+      "module": "SourceTypeSystem",
+      "name": "avalsHaveTy_to_atypedVals",
+      "signature": "theorem avalsHaveTy_to_atypedVals : {vs : List AVal} \u2192 {ts : List ATy} \u2192 AValsHaveTy vs ts \u2192 ATypedVals vs ts | [], [], .nil => .nil | _ :: _, _ :: _, .cons hv hrest => .cons hv (avalsHaveTy_to_atypedVals hrest) private theorem atypedVals_get? {vals : List AVal} {tys : List ATy} (h : ATypedVals vals tys) {i : Nat} {ty : ATy} (hi : tys[i]? = some ty) : \u2203 v, vals[i]? = some v \u2227 AValHasTy v ty"
+    },
+    {
       "full_name": "Lore.SourceTypes.checkBlock_sound_accepts",
       "module": "SourceTypeSystem",
       "name": "checkBlock_sound_accepts",
       "signature": "theorem checkBlock_sound_accepts {env : List Ty} {retTy : Ty} {body : List Stmt} (h : checkBlock env retTy body = true) : BlockHasTy env retTy body"
     },
     {
+      "full_name": "Lore.SourceTypes.checkFunction_preservation",
       "module": "SourceTypeSystem",
       "name": "checkFunction_preservation",
-      "full_name": "Lore.SourceTypes.checkFunction_preservation",
       "signature": "theorem checkFunction_preservation {f : Fn} {p : Program} (h : checkFunction f = .ok p) {st st' : State} (hs : State.WellTyped p st) (hstep : p.step st = some st') : State.WellTyped p st'"
     },
     {
+      "full_name": "Lore.SourceTypes.checkFunction_progress",
       "module": "SourceTypeSystem",
       "name": "checkFunction_progress",
-      "full_name": "Lore.SourceTypes.checkFunction_progress",
       "signature": "theorem checkFunction_progress {f : Fn} {p : Program} (h : checkFunction f = .ok p) {pc : Nat} {stack locals globals : List Val} (hs : State.WellTyped p (.running pc stack locals globals)) : \u2203 st', p.step (.running pc stack locals globals) = some st'"
     },
     {
+      "full_name": "Lore.SourceTypes.checkFunction_sound",
       "module": "SourceTypeSystem",
       "name": "checkFunction_sound",
-      "full_name": "Lore.SourceTypes.checkFunction_sound",
       "signature": "theorem checkFunction_sound {f : Fn} {p : Program} (h : checkFunction f = .ok p) : p.WellTyped"
     },
     {
+      "full_name": "Lore.SourceTypes.checkFunction_source_wellTyped",
       "module": "SourceTypeSystem",
       "name": "checkFunction_source_wellTyped",
-      "full_name": "Lore.SourceTypes.checkFunction_source_wellTyped",
       "signature": "theorem checkFunction_source_wellTyped {f : Fn} {p : Program} (h : checkFunction f = .ok p) : f.WellTyped"
     },
     {
@@ -3174,6 +5404,12 @@
       "module": "SourceTypeSystem",
       "name": "checkFunction_value_preservation",
       "signature": "theorem checkFunction_value_preservation {f : Fn} {p : Program} (h : checkFunction f = .ok p) {locals : List Val} (hl : TypedVals locals f.locals) : \u2203 v, evalBlock locals f.body = some (.returns v) \u2227 valTy v = f.retTy \u2227 RunsTo p (.running 0 [] locals []) (.returned v)"
+    },
+    {
+      "full_name": "Lore.SourceTypes.checkLBlock_sound",
+      "module": "SourceTypeSystem",
+      "name": "checkLBlock_sound",
+      "signature": "theorem checkLBlock_sound (depth : Nat) (env : List Ty) (retTy : Ty) : (body : List LStmt) \u2192 checkLBlock depth env retTy body = true \u2192 LBlockHasTy depth env retTy body | [], _ => .nil | [.ret e], h => by simp only [checkLBlock] at h cases hi : infer env e with | none => simp [hi] at h | some ty => simp only [hi] at h have htyeq : ty = retTy"
     },
     {
       "full_name": "Lore.SourceTypes.compileBlock_runs_accepted",
@@ -3186,6 +5422,18 @@
       "module": "SourceTypeSystem",
       "name": "compileExpr_runs",
       "signature": "theorem compileExpr_runs {env : List Ty} {e : Expr} {ty : Ty} {base : Nat} {tail : List Ty} {anns : List Ann} {P : Program} {stack locals globals : List Val} {v : Val} (hcomp : compileExpr env e ty base tail = .ok anns) (hat : CodeAt P base anns) (heval : evalExpr locals e = some v) : RunsTo P (.running base stack locals globals) (.running (base + anns.length) (v :: stack) locals globals)"
+    },
+    {
+      "full_name": "Lore.SourceTypes.evalAList_typed",
+      "module": "SourceTypeSystem",
+      "name": "evalAList_typed",
+      "signature": "theorem evalAList_typed (env : List ATy) {locals : List AVal} (hl : ATypedVals locals env) (es : List AExpr) {tys : List ATy} (hinf : inferAList env es = some tys) : \u2200 {vs : List AVal}, evalAList locals es = some vs \u2192 AValsHaveTy vs tys"
+    },
+    {
+      "full_name": "Lore.SourceTypes.evalA_typed",
+      "module": "SourceTypeSystem",
+      "name": "evalA_typed",
+      "signature": "theorem evalA_typed (env : List ATy) {locals : List AVal} (hl : ATypedVals locals env) (e : AExpr) {ty : ATy} (hinf : inferA env e = some ty) : \u2200 {v : AVal}, evalA locals e = some v \u2192 AValHasTy v ty"
     },
     {
       "full_name": "Lore.SourceTypes.evalBlock_returns",
@@ -3206,9 +5454,15 @@
       "signature": "theorem evalExpr_typed {env : List Ty} {locals : List Val} {e : Expr} {ty : Ty} (h : ExprHasTy env e ty) (hl : TypedVals locals env) : \u2203 v, evalExpr locals e = some v \u2227 valTy v = ty"
     },
     {
+      "full_name": "Lore.SourceTypes.evalLBlock_typed",
+      "module": "SourceTypeSystem",
+      "name": "evalLBlock_typed",
+      "signature": "theorem evalLBlock_typed (fuel : Nat) : (\u2200 {depth : Nat} {env : List Ty} {retTy : Ty} {body : List LStmt}, LBlockHasTy depth env retTy body \u2192 \u2200 {locals : List Val} {out : LOut}, TypedVals locals env \u2192 evalLBlock fuel locals body = some out \u2192 LOutTyped env retTy out) \u2227 (\u2200 {depth : Nat} {env : List Ty} {retTy : Ty} {c : Expr} {body rest : List LStmt}, ExprHasTy env c .bool \u2192 LBlockHasTy (depth + 1) env retTy body \u2192 LBlockHasTy depth env retTy rest \u2192 \u2200 {locals : List Val} {out : LOut}, TypedVals locals env \u2192 evalLWhile fuel locals c body rest = some out \u2192 LOutTyped env retTy out)"
+    },
+    {
+      "full_name": "Lore.SourceTypes.infer_sound",
       "module": "SourceTypeSystem",
       "name": "infer_sound",
-      "full_name": "Lore.SourceTypes.infer_sound",
       "signature": "theorem infer_sound {env : List Ty} {e : Expr} {ty : Ty} (h : infer env e = some ty) : ExprHasTy env e ty"
     },
     {
@@ -3290,75 +5544,75 @@
       "signature": "theorem validateModule_sound {m : Module} {p : Program} (h : validateModule m = .ok p) : p.WellTyped"
     },
     {
-      "module": "ValidateAggregate",
-      "name": "validateFunction_sound",
       "full_name": "Lore.ValidateAggregate.validateFunction_sound",
+      "module": "ValidateAggregateCore",
+      "name": "validateFunction_sound",
       "signature": "theorem validateFunction_sound {m : Module} {fnIdx : Nat} {p : Program} (h : validateFunction m fnIdx = .ok p) : p.WellTyped"
     },
     {
-      "module": "ValidateAggregate",
-      "name": "validateModule_preservation",
       "full_name": "Lore.ValidateAggregate.validateModule_preservation",
+      "module": "ValidateAggregateCore",
+      "name": "validateModule_preservation",
       "signature": "theorem validateModule_preservation {m : Module} {p : Program} (h : validateModule m = .ok p) {st st' : State} (hs : Lore.SemanticsAgg.State.WellTyped p st) (hstep : p.step st = some st') : Lore.SemanticsAgg.State.WellTyped p st'"
     },
     {
-      "module": "ValidateAggregate",
-      "name": "validateModule_progress",
       "full_name": "Lore.ValidateAggregate.validateModule_progress",
+      "module": "ValidateAggregateCore",
+      "name": "validateModule_progress",
       "signature": "theorem validateModule_progress {m : Module} {p : Program} (h : validateModule m = .ok p) {pc : Nat} {stack locals : List Val} (hs : Lore.SemanticsAgg.State.WellTyped p (.running pc stack locals)) : \u2203 st', p.step (.running pc stack locals) = some st'"
     },
     {
-      "module": "ValidateAggregate",
-      "name": "validateModule_sound",
       "full_name": "Lore.ValidateAggregate.validateModule_sound",
+      "module": "ValidateAggregateCore",
+      "name": "validateModule_sound",
       "signature": "theorem validateModule_sound {m : Module} {p : Program} (h : validateModule m = .ok p) : p.WellTyped"
     },
     {
+      "full_name": "Lore.ValidateExtended.validateFunction_sound",
       "module": "ValidateExtendedCore",
       "name": "validateFunction_sound",
-      "full_name": "Lore.ValidateExtended.validateFunction_sound",
       "signature": "theorem validateFunction_sound {m : Module} {fnIdx : Nat} {p : Program} (h : validateFunction m fnIdx = .ok p) : p.WellTyped"
     },
     {
+      "full_name": "Lore.ValidateExtended.validateModule_preservation",
       "module": "ValidateExtendedCore",
       "name": "validateModule_preservation",
-      "full_name": "Lore.ValidateExtended.validateModule_preservation",
       "signature": "theorem validateModule_preservation {m : Module} {p : Program} (h : validateModule m = .ok p) {st st' : State} (hs : Lore.SemanticsExt.State.WellTyped p st) (hstep : p.step st = some st') : Lore.SemanticsExt.State.WellTyped p st'"
     },
     {
+      "full_name": "Lore.ValidateExtended.validateModule_progress",
       "module": "ValidateExtendedCore",
       "name": "validateModule_progress",
-      "full_name": "Lore.ValidateExtended.validateModule_progress",
       "signature": "theorem validateModule_progress {m : Module} {p : Program} (h : validateModule m = .ok p) {pc : Nat} {stack locals globals : List Val} (hs : Lore.SemanticsExt.State.WellTyped p (.running pc stack locals globals)) : \u2203 st', p.step (.running pc stack locals globals) = some st'"
     },
     {
+      "full_name": "Lore.ValidateExtended.validateModule_sound",
       "module": "ValidateExtendedCore",
       "name": "validateModule_sound",
-      "full_name": "Lore.ValidateExtended.validateModule_sound",
       "signature": "theorem validateModule_sound {m : Module} {p : Program} (h : validateModule m = .ok p) : p.WellTyped"
     },
     {
-      "module": "ValidateMemory",
-      "name": "validateFunction_sound",
       "full_name": "Lore.ValidateMemory.validateFunction_sound",
+      "module": "ValidateMemoryCore",
+      "name": "validateFunction_sound",
       "signature": "theorem validateFunction_sound {m : Module} {fnIdx : Nat} {p : Program} (h : validateFunction m fnIdx = .ok p) : p.WellTyped"
     },
     {
-      "module": "ValidateMemory",
-      "name": "validateModule_preservation",
       "full_name": "Lore.ValidateMemory.validateModule_preservation",
+      "module": "ValidateMemoryCore",
+      "name": "validateModule_preservation",
       "signature": "theorem validateModule_preservation {m : Module} {p : Program} (h : validateModule m = .ok p) {st st' : State} (hs : Lore.MemoryIr.State.WellTyped p st) (hstep : p.step st = some st') : Lore.MemoryIr.State.WellTyped p st'"
     },
     {
-      "module": "ValidateMemory",
-      "name": "validateModule_progress",
       "full_name": "Lore.ValidateMemory.validateModule_progress",
+      "module": "ValidateMemoryCore",
+      "name": "validateModule_progress",
       "signature": "theorem validateModule_progress {m : Module} {p : Program} (h : validateModule m = .ok p) {pc : Nat} {stack locals globals : List Val} {heap : List Lore.MemoryIr.Cell} (hs : Lore.MemoryIr.State.WellTyped p (.running pc stack locals globals heap)) : \u2203 st', p.step (.running pc stack locals globals heap) = some st'"
     },
     {
-      "module": "ValidateMemory",
-      "name": "validateModule_sound",
       "full_name": "Lore.ValidateMemory.validateModule_sound",
+      "module": "ValidateMemoryCore",
+      "name": "validateModule_sound",
       "signature": "theorem validateModule_sound {m : Module} {p : Program} (h : validateModule m = .ok p) : p.WellTyped"
     },
     {
@@ -4189,14 +6443,23 @@
       "limits": "Checked-arithmetic fixed-base non-PIE model; not a refinement of src/backend/elf_exec.c, TLS/shared details and real GC/ICF algorithms excluded."
     },
     {
-      "task": "VER-19",
-      "feature": "x86-64-real-backend-validation-and-elf-self-check",
-      "status": "partial",
-      "modules": [
-        "RealBackendX64",
-        "ElfX64Core",
-        "ValidateExtendedCore"
+      "artifacts": [
+        "tests/lean/test_lean_real_backend.py"
       ],
+      "feature": "x86-64-real-backend-validation-and-elf-self-check",
+      "limits": "Bounded real-ir-json subset: scalar bool/i32/i64/u32/u64/f64/str, integer/narrow casts, arrays, structs, enums, Box/pointers/views/laddr, locals/globals, direct calls up to 32 params, and scalar/string print/eprint/assert/contract builtins. Formal validation is machine-checked per model via ValidateExtendedCore (extended scalar/string/f64/cast/array), ValidateAggregateCore (aggregate struct/array/enum/globals/calls/assert), or ValidateMemoryCore (memory Box/pointer/view/scalar builtins), and adopted through X64Validated/validateX64ModuleAny_sound; ELF64 W^X/layout/self-check is machine-checked. Emitted machine code is still not proved semantically equivalent to the formal IR semantics, runtime helpers and heap arena are executable-only, externs/dynamic linking/>32 params/aggregate+print combos/str_concat/function addresses remain rejected, and no default-backend replacement is claimed.",
+      "modules": [
+        "ElfX64Core",
+        "MemoryIrSafety",
+        "MemoryIrSemantics",
+        "RealBackendX64",
+        "ValidateAggregateCore",
+        "ValidateExtendedCore",
+        "ValidateMemory",
+        "ValidateMemoryCore"
+      ],
+      "status": "partial",
+      "task": "VER-19",
       "theorems": [
         "Lore.RealBackendX64.elf_header_layout",
         "Lore.RealBackendX64.alignUp_ge",
@@ -4215,12 +6478,9 @@
         "Lore.RealBackendX64.Elf64Executable.segment_bounds",
         "Lore.RealBackendX64.Elf64Executable.entry_in_rx",
         "Lore.RealBackendX64.buildExecutable_elf",
-        "Lore.RealBackendX64.buildExecutable_validates"
-      ],
-      "artifacts": [
-        "tests/lean/test_lean_real_backend.py"
-      ],
-      "limits": "Bounded scalar/str/globals/calls/stdio subset decoded from real ir-json; formal extended IR stack/type validation and ELF64 header/segment/W^X self-check are machine-checked, but emitted machine code is not proved equivalent to the formal IR semantics, runtime helpers are executable-only, and externs/aggregates/arrays/f64/casts/pointers/views/dynamic linking are rejected."
+        "Lore.RealBackendX64.buildExecutable_validates",
+        "Lore.RealBackendX64.validateX64ModuleAny_sound"
+      ]
     },
     {
       "task": "VER-20",
@@ -4435,14 +6695,16 @@
       "limits": "Real-IR narrow target kinds i8/i16/u8/u16 checked (range trap) and unchecked (wrap/sign-or-zero extend) casts are validated into SemanticsExtended narrowCast instructions; bool/str/aggregate casts and decoder-to-formal refinement remain unproved/rejected."
     },
     {
-      "task": "VER-12",
       "feature": "aggregate-globals-calls-validator",
-      "status": "partial",
+      "limits": "Aggregate modules with globals (encoded as extra typed locals), struct/enum/array/scalar calls and result types validate into AggregateSemantics with soundness/progress/preservation; calls use a deterministic type-preserving oracle rather than proved interprocedural callee semantics; f64/str fields, casts and externs remain rejected.",
       "modules": [
-        "AggregateSemantics",
         "AggregateSafety",
-        "ValidateAggregate"
+        "AggregateSemantics",
+        "ValidateAggregate",
+        "ValidateAggregateCore"
       ],
+      "status": "partial",
+      "task": "VER-12",
       "theorems": [
         "Lore.SemanticsAgg.defaultVal_spec",
         "Lore.SemanticsAgg.progress",
@@ -4450,45 +6712,47 @@
         "Lore.ValidateAggregate.validateModule_sound",
         "Lore.ValidateAggregate.validateModule_progress",
         "Lore.ValidateAggregate.validateModule_preservation"
-      ],
-      "limits": "Aggregate modules with globals (encoded as extra typed locals), struct/enum/array/scalar calls and result types validate into AggregateSemantics with soundness/progress/preservation; calls use a deterministic type-preserving oracle rather than proved interprocedural callee semantics; f64/str fields, casts and externs remain rejected."
+      ]
     },
     {
-      "task": "VER-12",
       "feature": "memory-ir-validator",
-      "status": "partial",
+      "limits": "Real-IR Box/pointer/view, laddr/lfield/larray, struct/array/scalar operations validate into MemoryIrSemantics with soundness and progress/preservation; unsupported enum/f64/str/narrow casts/calls/externs rejected; abstract single-value heap cells/structural paths, no byte layout/allocator/backend refinement.",
       "modules": [
-        "ValidateMemory",
+        "MemoryIrSafety",
         "MemoryIrSemantics",
-        "MemoryIrSafety"
+        "ValidateMemory",
+        "ValidateMemoryCore"
       ],
+      "status": "partial",
+      "task": "VER-12",
       "theorems": [
         "Lore.ValidateMemory.validateModule_sound",
         "Lore.ValidateMemory.validateModule_progress",
         "Lore.ValidateMemory.validateModule_preservation",
         "Lore.MemoryIr.progress",
         "Lore.MemoryIr.preservation"
-      ],
-      "limits": "Real-IR Box/pointer/view, laddr/lfield/larray, struct/array/scalar operations validate into MemoryIrSemantics with soundness and progress/preservation; unsupported enum/f64/str/narrow casts/calls/externs rejected; abstract single-value heap cells/structural paths, no byte layout/allocator/backend refinement."
+      ]
     },
     {
-      "task": "VER-23",
-      "feature": "real-ir-validator-differential-cases",
-      "status": "partial",
-      "modules": [
-        "ValidateMemory",
-        "ValidateAggregate",
-        "ValidateExtendedCore"
+      "artifacts": [
+        "tests/lean/test_lean_validator.py"
       ],
+      "feature": "real-ir-validator-differential-cases",
+      "limits": "Positive and mutated/malformed/unsupported real lang --emit=ir-json cases cover narrow casts, aggregate globals/calls/results, and Box/pointer/view operations; full corpus comparison and decoder/backend value-correspondence proofs remain open.",
+      "modules": [
+        "ValidateAggregate",
+        "ValidateAggregateCore",
+        "ValidateExtendedCore",
+        "ValidateMemory",
+        "ValidateMemoryCore"
+      ],
+      "status": "partial",
+      "task": "VER-23",
       "theorems": [
         "Lore.ValidateMemory.validateModule_sound",
         "Lore.ValidateAggregate.validateModule_sound",
         "Lore.ValidateExtended.validateModule_sound"
-      ],
-      "artifacts": [
-        "tests/lean/test_lean_validator.py"
-      ],
-      "limits": "Positive and mutated/malformed/unsupported real lang --emit=ir-json cases cover narrow casts, aggregate globals/calls/results, and Box/pointer/view operations; full corpus comparison and decoder/backend value-correspondence proofs remain open."
+      ]
     },
     {
       "task": "VER-11",
@@ -5735,6 +7999,349 @@
         "tests/lean/test_riscv_lowering.sh"
       ],
       "limits": "Adds proved encoder/decoder round trips and small-step semantics for the RV64M mul/mulh/mulhsu/mulhu/div/divu/rem/remu words used by the bounded lowering slice, but does not connect lowered words to RiscvElf.lean or prove ELF writing/section layout/relocations/linker behavior; pure base-RV64I software mul/div helpers are not proved or used."
+    },
+    {
+      "task": "VER-14",
+      "feature": "riscv-runtime-abi-conventions",
+      "status": "partial",
+      "modules": [
+        "RuntimeAbi",
+        "RuntimeAbiSafety",
+        "RiscvAbi"
+      ],
+      "theorems": [
+        "Lore.RuntimeAbi.abiLayout_riscv64_layout",
+        "Lore.RuntimeAbi.riscv64_syscall_numbers",
+        "Lore.RiscvAbi.alloc_nine_tenth_stack_offsets"
+      ],
+      "artifacts": [
+        "proofs/lean/RuntimeAbi.lean",
+        "proofs/lean/RuntimeAbiSafety.lean",
+        "proofs/lean/RiscvAbi.lean",
+        "tests/lean/test_runtime_abi.sh"
+      ],
+      "limits": "RISC-V Linux syscall numbers and LP64D argument/return/stack layout models only; no full compiler ABI classifier or production RISC-V IR backend correspondence."
+    },
+    {
+      "task": "VER-17",
+      "feature": "runtime-abi-expanded-checked-helpers-futex-startup",
+      "status": "partial",
+      "modules": [
+        "RuntimeAbi",
+        "RuntimeAbiSafety",
+        "RuntimeAbiMachine",
+        "RuntimeAbiRefinement",
+        "RuntimeAbiLifecycle",
+        "RuntimeAbiLifecycleSafety"
+      ],
+      "theorems": [
+        "Lore.RuntimeAbiRefinement.x64_sub_i32_refines",
+        "Lore.RuntimeAbiRefinement.a64_sub_i32_refines",
+        "Lore.RuntimeAbiRefinement.x64_neg_i32_refines",
+        "Lore.RuntimeAbiRefinement.a64_neg_i32_refines",
+        "Lore.RuntimeAbiRefinement.a64_assert_refines",
+        "Lore.RuntimeAbiRefinement.x64_futex_wake_refines",
+        "Lore.RuntimeAbiRefinement.a64_futex_wake_refines",
+        "Lore.RuntimeAbiRefinement.runtimeAbi_version_refines",
+        "Lore.RuntimeAbiLifecycle.futexWake_conserves",
+        "Lore.RuntimeAbiLifecycle.futexWake_never_overwakes",
+        "Lore.RuntimeAbiLifecycle.startup_mismatch_aborts_unchanged",
+        "Lore.RuntimeAbiLifecycle.exit_group_request_all_arches"
+      ],
+      "artifacts": [
+        "proofs/lean/RuntimeAbiRefinement.lean",
+        "proofs/lean/RuntimeAbiMachine.lean",
+        "proofs/lean/RuntimeAbiLifecycleSafety.lean",
+        "src/runtime/librt_x64.S",
+        "src/runtime/librt_arm64.S",
+        "tests/lean/test_runtime_abi_machine.sh",
+        "tests/lean/test_runtime_abi_lifecycle.sh"
+      ],
+      "limits": "Adds bounded instruction-level refinement for x64/A64 sub_i32, neg_i32, A64 assert, abi_version, and futex_wake syscall-number/register views plus a futex waiter-count and startup/exit model; trap/fatal stubs, kernel futex scheduling, i64 arithmetic contract proofs, and the rest of librt remain unrefined TCB."
+    },
+    {
+      "task": "S7",
+      "feature": "runtime-abi-expanded-checked-helpers-futex-startup",
+      "status": "partial",
+      "modules": [
+        "RuntimeAbi",
+        "RuntimeAbiSafety",
+        "RuntimeAbiMachine",
+        "RuntimeAbiRefinement",
+        "RuntimeAbiLifecycle",
+        "RuntimeAbiLifecycleSafety"
+      ],
+      "theorems": [
+        "Lore.RuntimeAbiRefinement.x64_sub_i32_refines",
+        "Lore.RuntimeAbiRefinement.a64_sub_i32_refines",
+        "Lore.RuntimeAbiRefinement.x64_neg_i32_refines",
+        "Lore.RuntimeAbiRefinement.a64_neg_i32_refines",
+        "Lore.RuntimeAbiRefinement.a64_assert_refines",
+        "Lore.RuntimeAbiRefinement.x64_futex_wake_refines",
+        "Lore.RuntimeAbiRefinement.a64_futex_wake_refines",
+        "Lore.RuntimeAbiRefinement.runtimeAbi_version_refines",
+        "Lore.RuntimeAbiLifecycle.futexWake_conserves",
+        "Lore.RuntimeAbiLifecycle.startup_mismatch_aborts_unchanged"
+      ],
+      "artifacts": [
+        "proofs/lean/RuntimeAbiRefinement.lean",
+        "proofs/lean/RuntimeAbiLifecycleSafety.lean",
+        "src/runtime/librt_x64.S",
+        "src/runtime/librt_arm64.S"
+      ],
+      "limits": "Bounded runtime/ABI helper refinement and stateful futex-startup-exit models only; no full assembly runtime refinement, kernel syscall behavior, channel/mutex implementation proof, or whole-program backend equivalence."
+    },
+    {
+      "task": "VER-16",
+      "feature": "elf-word-to-contract-bridge-and-policy-matrix",
+      "status": "partial",
+      "modules": [
+        "ElfLinkProofs",
+        "ElfRefinement",
+        "RiscvElf",
+        "RiscvDecode",
+        "X64Encode",
+        "A64Encode"
+      ],
+      "theorems": [
+        "Lore.ElfRefinement.rvWordsBytes_length",
+        "Lore.ElfRefinement.rv_hello_elf_contract"
+      ],
+      "artifacts": [
+        "proofs/lean/ElfRefinement.lean",
+        "proofs/lean/ElfLinkProofs.lean",
+        "tests/lean/test_elf_refinement.sh"
+      ],
+      "limits": "Structural/word-level bridge only: encoded section byte-validity, RISC-V static ELF contract flags, first-word decode, relocation-matrix widths, and a static policy model; no arbitrary-module word-to-ELF refinement, C linker refinement, PIE/shared loader execution proof, or dynamic boundary proof."
+    },
+    {
+      "task": "VER-19",
+      "feature": "elf-word-fail-closed-policy-gate",
+      "status": "partial",
+      "modules": [
+        "ElfLinkProofs",
+        "ElfRefinement"
+      ],
+      "theorems": [
+        "Lore.ElfRefinement.rvWordsBytes_length",
+        "Lore.ElfRefinement.rv_hello_elf_contract"
+      ],
+      "artifacts": [
+        "proofs/lean/ElfRefinement.lean",
+        "tests/lean/test_elf_refinement.sh"
+      ],
+      "limits": "Fail-closed structural policy checker model and word byte-validity proofs only; it is not connected to production emitter/linker output validation and does not validate arbitrary untrusted binaries."
+    },
+    {
+      "task": "VER-3",
+      "feature": "source-aggregate-and-loop-typing-extension",
+      "status": "partial",
+      "modules": [
+        "SourceTypeSystem"
+      ],
+      "theorems": [
+        "Lore.SourceTypes.ATy.beq_sound",
+        "Lore.SourceTypes.avalsHaveTy_to_atypedVals",
+        "Lore.SourceTypes.evalA_typed",
+        "Lore.SourceTypes.evalAList_typed",
+        "Lore.SourceTypes.checkLBlock_sound",
+        "Lore.SourceTypes.evalLBlock_typed"
+      ],
+      "artifacts": [
+        "tests/lean/test_source_type_escape_dynamic.sh",
+        "tests/lean/test_compiler_chain.sh"
+      ],
+      "limits": "Extends the executable source-typing model with fixed-length arrays, tuples, tagged enums (out-of-bounds projection/index/payload failures return none; inferA soundness, evalA type preservation) and fuel-bounded while loops with break/continue and a loop-depth checker (`checkLBlock_sound`, `evalLBlock_typed`; fuel exhaustion yields explicit timeout, arbitrary loop termination is not proved). Not a refinement of the C frontend, parser/type diagnostics, or production aggregate/loop lowering."
+    },
+    {
+      "task": "VER-5",
+      "feature": "ownership-plan-checker-and-gate",
+      "status": "partial",
+      "modules": [
+        "OwnershipSemantics",
+        "OwnershipSafety",
+        "CompilerChain"
+      ],
+      "theorems": [
+        "Lore.Ownership.ownsOk_empty",
+        "Lore.Ownership.runPlanOp_ownsOk",
+        "Lore.Ownership.checkOwnershipPlan_ownsOk",
+        "Lore.Ownership.accepted_plan_safe",
+        "Lore.Chain.initOwnState_ownsOk"
+      ],
+      "artifacts": [
+        "tests/lean/test_ownership_cleanup.sh",
+        "tests/lean/test_compiler_chain.sh"
+      ],
+      "limits": "Executable fail-closed sequential ownership/borrow plan over moves, field moves, drops, box frees, shared/exclusive loans, view reads/writes, borrow end, return checks and frame exits; accepted plans preserve OwnsOk and never trap on any prefix. Plan is sequential (no branching/interprocedural borrow propagation); not a production borrow-checker refinement."
+    },
+    {
+      "task": "VER-6",
+      "feature": "cleanup-plan-checker-and-repeat-expansion",
+      "status": "partial",
+      "modules": [
+        "CleanupSemantics",
+        "CleanupSafety",
+        "CompilerChain"
+      ],
+      "theorems": [
+        "Lore.Cleanup.checkCleanupPlan_done",
+        "Lore.Cleanup.accepted_cleanup_not_trapped",
+        "Lore.Cleanup.normal_exit_plan_trace",
+        "Lore.Cleanup.repeatStatements_succ",
+        "Lore.Cleanup.repeatStatements_length"
+      ],
+      "artifacts": [
+        "tests/lean/test_ownership_cleanup.sh",
+        "tests/lean/test_compiler_chain.sh"
+      ],
+      "limits": "Fail-closed cleanup-plan acceptance requires a deterministic `.done` result (traps/over-budget rejected) with exact normal-exit cleanup trace; repeat expansion provides static bounded loop unrolling in the cleanup model (dynamic break/continue is modeled in the source layer, not lowered here). Still no VM/IR/native cleanup lowering refinement."
+    },
+    {
+      "task": "VER-7",
+      "feature": "compositional-call-summary-contracts",
+      "status": "partial",
+      "modules": [
+        "ContractSemantics",
+        "ContractSafety",
+        "CompilerChain"
+      ],
+      "theorems": [
+        "Lore.Contracts.checkSummary_sound",
+        "Lore.Contracts.checkImplies_sound",
+        "Lore.Contracts.checkCallRequires_sound",
+        "Lore.Contracts.compose_call_sound",
+        "Lore.Contracts.runCallContract_ok_props",
+        "Lore.Contracts.runCallContract_fail_closed",
+        "Lore.Chain.source_contract_ok_props"
+      ],
+      "artifacts": [
+        "tests/lean/test_contract_semantics.sh",
+        "tests/lean/test_compiler_chain.sh"
+      ],
+      "limits": "Bounded-domain call-summary certificate checking plus runtime pre/post call-contract soundness/fail-closed behavior and source-value/result-state contract bridge; over a finite domain, not a refinement of src/verify/verify.c or a complete SMT/interprocedural call-graph proof; no recursive summary induction."
+    },
+    {
+      "task": "VER-4",
+      "feature": "integrated-source-chain-acceptance-and-value-slice",
+      "status": "partial",
+      "modules": [
+        "CompilerChain",
+        "SourceTypeSystem",
+        "OwnershipSafety",
+        "CleanupSafety",
+        "ContractSafety"
+      ],
+      "theorems": [
+        "Lore.Chain.supportGate_fields",
+        "Lore.Chain.checkSourceBundle_sound",
+        "Lore.Chain.bundle_value_and_safety",
+        "Lore.Chain.initOwnState_ownsOk",
+        "Lore.Chain.source_contract_ok_props"
+      ],
+      "artifacts": [
+        "tests/lean/test_compiler_chain.sh"
+      ],
+      "limits": "Fail-closed SourceBundle gate couples source typing/formal-IR validator acceptance, canonical ownership plan preservation, cleanup-plan done/no-trap acceptance, bounded call-summary composition and source runtime contract checks; source evaluator\u2192formal-IR value theorem applies to the accepted scalar source subset with well-typed initial locals. Not a refinement of production frontend/ownership/cleanup/verifier implementations."
+    },
+    {
+      "task": "VER-13",
+      "feature": "source-to-optimizer-linear-translation-validation",
+      "status": "partial",
+      "modules": [
+        "CompilerChain",
+        "ValidateOptimizer",
+        "OptimizerSemantics",
+        "OptimizerProofs",
+        "SourceTypeSystem"
+      ],
+      "theorems": [
+        "Lore.Chain.linear_source_optimizer_value_preservation",
+        "Lore.Chain.checkSourceBundle_sound",
+        "Lore.Chain.bundle_value_and_safety"
+      ],
+      "artifacts": [
+        "tests/lean/test_compiler_chain.sh",
+        "tests/lean/test_ssa_and_validation.sh"
+      ],
+      "limits": "Accepted straight-line source functions (assignments/final return, linear expressions only) compile to formal stack IR and a single-block optimizer CFG; accepted translation-validation replay certificates then prove the optimized CFG is WellTyped and observes the same returned value as the source evaluator and formal IR for well-typed initial locals. Rejects conditionals/loops/aggregates/calls/externs in this bridge; not a refinement of src/ir/optimize.c or arbitrary optimizer output."
+    },
+    {
+      "task": "S4",
+      "feature": "integrated-source-chain-progress-preservation-value-slice",
+      "status": "partial",
+      "modules": [
+        "CompilerChain",
+        "SourceTypeSystem",
+        "OwnershipSafety",
+        "CleanupSafety",
+        "ContractSafety",
+        "ValidateOptimizer",
+        "Semantics",
+        "Safety"
+      ],
+      "theorems": [
+        "Lore.Chain.checkSourceBundle_sound",
+        "Lore.Chain.bundle_value_and_safety",
+        "Lore.Chain.linear_source_optimizer_value_preservation",
+        "Lore.SourceTypes.checkFunction_progress",
+        "Lore.SourceTypes.checkFunction_preservation",
+        "Lore.SourceTypes.checkFunction_value_preservation",
+        "Lore.SourceTypes.evalA_typed",
+        "Lore.SourceTypes.evalLBlock_typed"
+      ],
+      "artifacts": [
+        "tests/lean/test_compiler_chain.sh"
+      ],
+      "limits": "Machine-checked progress/preservation/value preservation and ownership/cleanup/contract safety for the modeled source scalar subset and accepted bundles (plus separate aggregate/loop type-preservation models and straight-line optimizer value bridge); still not a single integrated theorem for the full safe language or production compiler."
+    },
+    {
+      "task": "S5",
+      "feature": "source-to-optimizer-chain-slice",
+      "status": "partial",
+      "modules": [
+        "CompilerChain",
+        "SourceTypeSystem",
+        "Validate",
+        "Safety",
+        "ValidateOptimizer",
+        "OptimizerSemantics",
+        "OptimizerProofs"
+      ],
+      "theorems": [
+        "Lore.Chain.linear_source_optimizer_value_preservation",
+        "Lore.Chain.checkSourceBundle_sound",
+        "Lore.SourceTypes.checkFunction_sound",
+        "Lore.SourceTypes.checkFunction_value_preservation"
+      ],
+      "artifacts": [
+        "tests/lean/test_compiler_chain.sh"
+      ],
+      "limits": "Links accepted straight-line source functions through the source checker, proved formal-IR validator, single-block CFG well-typedness gate and optimizer translation validation to a same-returned-value theorem; source aggregate/loop layer and ownership/cleanup/contract plans are checked alongside but not lowered through optimization. Production frontend/optimizer/backend/ELF/linker/loader links remain open."
+    },
+    {
+      "task": "S10",
+      "feature": "compiler-chain-coverage-slice",
+      "status": "partial",
+      "modules": [
+        "CompilerChain",
+        "SourceTypeSystem",
+        "OwnershipSafety",
+        "CleanupSafety",
+        "ContractSafety",
+        "ValidateOptimizer"
+      ],
+      "theorems": [
+        "Lore.Chain.checkSourceBundle_sound",
+        "Lore.Chain.bundle_value_and_safety",
+        "Lore.Chain.linear_source_optimizer_value_preservation"
+      ],
+      "artifacts": [
+        "tests/lean/test_compiler_chain.sh",
+        "docs/lean-verification.md",
+        "docs/tcb.md"
+      ],
+      "limits": "Coverage rows now enumerate the source aggregate/loop, ownership-plan, cleanup-plan, compositional-contract and source-to-optimizer chain slices with explicit partial status and limits; full feature \u00d7 IR-rule \u00d7 optimizer-pass \u00d7 backend-pass \u00d7 target cross-product remains open."
     }
   ]
 }

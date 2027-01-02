@@ -1,0 +1,6 @@
+// test: duplicate error types in a fails annotation are rejected
+// expect-error: E0200
+enum E { Bad }
+enum R { Ok(i32), Err(E) }
+fn f(r: R) -> R fails { E, E } { return r; }
+fn main() -> i32 { return 0; }

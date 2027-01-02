@@ -812,6 +812,36 @@
       "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
     },
     {
+      "id": "api.stdlib.compress.zstd_decoder_final",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.compress.zstd_decoder_finish",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.compress.zstd_decoder_init_dict",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.compress.zstd_decoder_is_valid",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.compress.zstd_decoder_update",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
       "id": "api.stdlib.compress.zstd_decompress",
       "status": "audited",
       "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
@@ -834,6 +864,30 @@
       "status": "audited",
       "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
       "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.compress.zstd_encoder_final",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.compress.zstd_encoder_init",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.compress.zstd_encoder_init_dict",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.compress.zstd_encoder_update",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
     },
     {
       "id": "api.stdlib.compress.zstd_is_valid",
@@ -966,6 +1020,24 @@
       "status": "audited",
       "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len, box, box_free; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
       "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.csv.csv_feed_finish",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.csv.csv_feed_next",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.csv.csv_feed_update",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
     },
     {
       "id": "api.stdlib.csv.csv_reader_eof",
@@ -1322,7 +1394,61 @@
       "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
     },
     {
+      "id": "api.stdlib.http.client_fetch",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.client_options_set_proxy",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.client_options_set_redirects",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.cookie_jar_count",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.cookie_jar_header",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.cookie_jar_store",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.cookie_jar_store_response",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.decode_response_content",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
       "id": "api.stdlib.http.fetch",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.fetch_with_options",
       "status": "audited",
       "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
       "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
@@ -1349,6 +1475,18 @@
       "id": "api.stdlib.http.listen",
       "status": "audited",
       "reason": "Source-audited stdlib wrapper over runtime primitive(s): os_net_listen; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.multipart_part_at",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.parse_multipart",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
       "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
     },
     {
@@ -2351,6 +2489,96 @@
       "id": "api.stdlib.net.socket_v6",
       "status": "audited",
       "reason": "Source-audited stdlib wrapper over runtime primitive(s): os_net_socket6; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.unix_path_valid",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.socket_unix",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): os_net_unix_socket; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.bind_unix",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): os_net_unix_bind, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.connect_unix",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): os_net_unix_connect, str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.unix_unlink",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): os_file_remove, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.dns_config_add_server",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.dns_config_add_server_v6",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.dns_config_add_search",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.parse_resolv_conf",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.load_resolv_conf",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): os_file_exists, os_file_read, str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.dns_config_set_hosts",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.dns_build_query",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.dns_parse_response",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.resolve_ipv4",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): os_net_close, os_net_connect, os_net_connect6, os_net_recv, os_net_recvfrom, os_net_recvfrom6, os_net_send, os_net_sendto, os_net_sendto6, os_net_socket, os_net_socket6, str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.net.resolve_ipv6",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): os_net_close, os_net_connect, os_net_connect6, os_net_recv, os_net_recvfrom, os_net_recvfrom6, os_net_send, os_net_sendto, os_net_sendto6, os_net_socket, os_net_socket6, str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
       "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
     },
     {
@@ -3890,6 +4118,48 @@
       "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
     },
     {
+      "id": "api.stdlib.toml.dom_array_append_array",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.toml.dom_array_append_bool",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.toml.dom_array_append_datetime",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.toml.dom_array_append_float",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.toml.dom_array_append_integer",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.toml.dom_array_append_string",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.toml.dom_array_append_table",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
       "id": "api.stdlib.toml.dom_array_get",
       "status": "audited",
       "reason": "Source-audited stdlib wrapper over runtime primitive(s): assert, str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
@@ -3924,6 +4194,18 @@
       "status": "audited",
       "reason": "Source-audited stdlib wrapper over runtime primitive(s): assert, str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
       "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.toml.dom_new_table",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.toml.dom_new_table_limits",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
     },
     {
       "id": "api.stdlib.toml.dom_offset_at",
@@ -3984,6 +4266,48 @@
       "status": "audited",
       "reason": "Source-audited stdlib wrapper over runtime primitive(s): assert, str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
       "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.toml.dom_table_put_array",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.toml.dom_table_put_bool",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.toml.dom_table_put_datetime",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.toml.dom_table_put_float",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.toml.dom_table_put_integer",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.toml.dom_table_put_string",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
+    },
+    {
+      "id": "api.stdlib.toml.dom_table_put_table",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s) (string/Box/assert and integer operations as applicable); no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; stdlib VM/native/Python interop tests and docs/stdlib.md API documentation"
     },
     {
       "id": "api.stdlib.toml.dom_text_at",
@@ -4394,69 +4718,9 @@
       "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
     },
     {
-      "id": "api.stdlib.http.decode_response_content",
+      "id": "api.stdlib.unicode.codepoint_at",
       "status": "audited",
-      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
-      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
-    },
-    {
-      "id": "api.stdlib.http.cookie_jar_store",
-      "status": "audited",
-      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
-      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
-    },
-    {
-      "id": "api.stdlib.http.cookie_jar_store_response",
-      "status": "audited",
-      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
-      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
-    },
-    {
-      "id": "api.stdlib.http.cookie_jar_count",
-      "status": "audited",
-      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
-      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
-    },
-    {
-      "id": "api.stdlib.http.cookie_jar_header",
-      "status": "audited",
-      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
-      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
-    },
-    {
-      "id": "api.stdlib.http.client_options_set_redirects",
-      "status": "audited",
-      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
-      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
-    },
-    {
-      "id": "api.stdlib.http.client_options_set_proxy",
-      "status": "audited",
-      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
-      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
-    },
-    {
-      "id": "api.stdlib.http.client_fetch",
-      "status": "audited",
-      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
-      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
-    },
-    {
-      "id": "api.stdlib.http.fetch_with_options",
-      "status": "audited",
-      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
-      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
-    },
-    {
-      "id": "api.stdlib.http.parse_multipart",
-      "status": "audited",
-      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
-      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
-    },
-    {
-      "id": "api.stdlib.http.multipart_part_at",
-      "status": "audited",
-      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
       "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
     },
     {
@@ -4604,9 +4868,117 @@
       "evidence": "proofs/lean/RuntimeAbiSafety.lean trap/assert contract; stdlib doc tests plus VM/native trap test suites"
     },
     {
-      "id": "api.stdlib.unicode.codepoint_at",
+      "id": "api.stdlib.http.request_add_range",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.request_add_if_modified_since",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.request_add_basic_auth",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.server_request_range",
       "status": "audited",
       "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.server_request_if_modified_since",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.server_request_not_modified",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.request_authorization",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.parse_http_date",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.format_http_date",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.parse_range",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.format_content_range",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.parse_content_range",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.response_content_range",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.basic_auth_header",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.parse_basic_auth",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.client_pipeline",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.server_response_set_default_headers",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.build_response_auto",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): str_concat, str_len; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
+      "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
+    },
+    {
+      "id": "api.stdlib.http.serve_concurrent",
+      "status": "audited",
+      "reason": "Source-audited stdlib wrapper over runtime primitive(s): atomic_i32_cas, atomic_i32_load, atomic_i32_store, chan_i64, str_concat, str_len, task_cancelled; no unchecked/raw-pointer/FFI/inline-asm escape at this API; runtime implementation remains TCB per docs/tcb.md",
       "evidence": "lang audit inventory scan; proofs/lean/RuntimeAbiSafety.lean model where covered; stdlib doc tests and conformance suites"
     }
   ]

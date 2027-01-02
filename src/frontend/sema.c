@@ -167,8 +167,9 @@ static void sema_oom(Sema *s) {
  * which the IR and native ABIs already represent as one pointer-sized value.
  * Views, trait objects, raw pointers, generated type parameters, Box/linear
  * values, and nested function types remain explicitly unsupported. */
-static int sema_fn_value_type_ok(const LangType *t, int allow_void) {
-  if (t == NULL) {
+static int sema_fn_value_type_ok_depth(const LangType *t, int allow_void,
+                                       unsigned depth) {
+  if (t == NULL || depth > 16u) {
     return 0;
   }
   if (t->is_view || t->is_dyn || t->is_linear || t->is_ptr || t->is_box) {
@@ -196,12 +197,29 @@ static int sema_fn_value_type_ok(const LangType *t, int allow_void) {
       return 1;
     case LANG_TYPE_ARRAY:
       return t->elem != NULL && t->array_len >= 0 &&
-             sema_fn_value_type_ok(t->elem, 0);
+             sema_fn_value_type_ok_depth(t->elem, 0, depth + 1u);
+    case LANG_TYPE_FN:
+      if (t->n_param_types > LANG_FN_VALUE_MAX_PARAMS) {
+        return 0;
+      }
+      for (size_t i = 0; i < t->n_param_types; i++) {
+        if (!sema_fn_value_type_ok_depth(t->param_types[i], 0, depth + 1u)) {
+          return 0;
+        }
+      }
+      if (t->return_type == NULL) {
+        return 1;
+      }
+      return sema_fn_value_type_ok_depth(t->return_type, 0, depth + 1u);
     case LANG_TYPE_VOID:
       return allow_void;
     default:
       return 0;
   }
+}
+
+static int sema_fn_value_type_ok(const LangType *t, int allow_void) {
+  return sema_fn_value_type_ok_depth(t, allow_void, 0u);
 }
 
 static int sema_validate_fn_value_sig(Sema *s, const LangType *t,
@@ -2177,6 +2195,82 @@ static const LangItem *sema_find_from_method(Sema *s, const LangType *src,
     free(iargs);
   }
   return NULL;
+}
+
+static LangType *sema_error_set_path_type(Sema *s, const LangNamePath *p,
+                                          int report) {
+  if (s == NULL || p == NULL || p->count == 0 || p->parts == NULL ||
+      p->parts[p->count - 1u] == NULL) {
+    if (report) {
+      sema_error(s, p != NULL ? p->span : (LangSpan){0}, "E0200",
+                 "malformed error type in 'fails' annotation");
+    }
+    return NULL;
+  }
+  const char *nm = p->parts[p->count - 1u];
+  SemaSymbol *sym = find_type_symbol(s, nm);
+  if (sym == NULL || sym->kind != SYM_ENUM || sym->item == NULL) {
+    if (report) {
+      sema_error(s, p->span, "E0200",
+                 "error type '%s' in 'fails' annotation must name an enum "
+                 "error type",
+                 nm);
+    }
+    return NULL;
+  }
+  return sema_make_named(s, sym->name, p->span);
+}
+
+static int sema_validate_error_set(Sema *s, LangItem *it) {
+  if (s == NULL || it == NULL || it->kind != LANG_ITEM_FN ||
+      !it->as.fn.has_error_set) {
+    return 1;
+  }
+  if (it->as.fn.n_error_set == 0 || it->as.fn.error_set == NULL) {
+    sema_error(s, it->span, "E0200",
+               "'fails' annotation on '%s' requires at least one error type",
+               it->name != NULL ? it->name : "<anonymous>");
+    return 0;
+  }
+  LangTryShape shape;
+  LangType *rerr = NULL;
+  if (!sema_try_type_info(s, it->as.fn.return_type, &shape, NULL, NULL,
+                          &rerr) ||
+      shape.kind != LANG_TRY_ENUM_RESULT || rerr == NULL) {
+    sema_error(s, it->span, "E0200",
+               "'fails' annotation on '%s' requires a Result return type",
+               it->name != NULL ? it->name : "<anonymous>");
+    return 0;
+  }
+  for (size_t i = 0; i < it->as.fn.n_error_set; i++) {
+    LangType *et =
+        sema_error_set_path_type(s, &it->as.fn.error_set[i], 1);
+    if (et == NULL) {
+      return 0;
+    }
+    for (size_t j = 0; j < i; j++) {
+      LangType *prev =
+          sema_error_set_path_type(s, &it->as.fn.error_set[j], 0);
+      if (prev != NULL && sema_type_equal(et, prev)) {
+        sema_error(s, it->as.fn.error_set[i].span, "E0200",
+                   "duplicate error type in 'fails' annotation");
+        return 0;
+      }
+    }
+    if (!sema_type_equal(et, rerr) &&
+        sema_find_from_method(s, et, rerr) == NULL) {
+      char eb[128];
+      char rb[128];
+      lang_type_format(et, eb, sizeof(eb));
+      lang_type_format(rerr, rb, sizeof(rb));
+      sema_error(s, it->as.fn.error_set[i].span, "E0200",
+                 "error type '%s' in 'fails' annotation cannot convert to "
+                 "return error type '%s'",
+                 eb, rb);
+      return 0;
+    }
+  }
+  return 1;
 }
 
 typedef struct FnSig {
@@ -5671,6 +5765,16 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
     case LANG_EXPR_IDENT: {
       SemaSymbol *sym = find_value_symbol(s, e->as.ident.name);
       if (sym == NULL) {
+        if (s->cur_fn != NULL && s->cur_fn->kind == LANG_ITEM_FN &&
+            s->cur_fn->name != NULL &&
+            strncmp(s->cur_fn->name, "$lang_closure", 13u) == 0) {
+          sema_error(s, e->span, "E0200",
+                     "closures cannot capture local variable or enclosing "
+                     "generic value '%s'; only non-capturing closures are "
+                     "supported",
+                     e->as.ident.name);
+          return NULL;
+        }
         if (!sema_private_import_error(s, e->as.ident.name, e->span,
                                        "item")) {
           sema_error(s, e->span, "E0100", "undefined name '%s'",
@@ -5712,31 +5816,131 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         return NULL;
       }
       SemaSymbol *sym = find_type_symbol(s, path->parts[0]);
-      if (sym != NULL && sym->kind != SYM_ENUM) {
-        int is_method = 0;
-        if (sym->kind == SYM_STRUCT && sym->item != NULL) {
-          LangType *nt = sema_make_named(s, sym->name, e->span);
-          int ambiguous = 0;
-          if (nt != NULL &&
-              (sema_find_impl_method(s, nt, path->parts[1], &ambiguous) !=
-                   NULL ||
-               ambiguous)) {
-            is_method = 1;
-          }
-        } else if (sym->kind == SYM_TRAIT && sym->item != NULL) {
-          const LangItem *tm = sema_find_method_named(
-              sym->item, path->parts[1]);
-          if (tm != NULL) {
-            is_method = 1;
-          }
+      LangItem *trait_path_item = sema_find_trait_item(s, path->parts[0]);
+      if (trait_path_item != NULL &&
+          sema_find_method_named(trait_path_item, path->parts[1]) != NULL) {
+        sema_error(s, e->span, "E0200",
+                   "trait method path '%s::%s' cannot be used as a "
+                   "function value without a concrete receiver type; use "
+                   "'ReceiverType::%s'",
+                   path->parts[0], path->parts[1], path->parts[1]);
+        return NULL;
+      }
+      if (sym != NULL && sym->kind == SYM_STRUCT && sym->item != NULL &&
+          sym->item->n_generics > 0) {
+        sema_error(s, e->span, "E0200",
+                   "method path '%s::%s' requires a concrete non-generic "
+                   "receiver type",
+                   path->parts[0], path->parts[1]);
+        return NULL;
+      }
+      if (sym != NULL && (sym->kind == SYM_STRUCT || sym->kind == SYM_ENUM) &&
+          sym->item != NULL) {
+        LangType *nt = sema_make_named(s, sym->name, e->span);
+        int ambiguous = 0;
+        const LangItem *mi = NULL;
+        if (nt != NULL) {
+          mi = sema_find_impl_method(s, nt, path->parts[1], &ambiguous);
         }
-        if (is_method) {
+        if (ambiguous) {
           sema_error(s, e->span, "E0200",
-                     "method '%s::%s' cannot be used as a function value; "
-                     "methods require a receiver and receiver binding needs "
-                     "closures, which are not supported",
+                     "ambiguous method '%s::%s'; multiple trait impls "
+                     "provide it",
                      path->parts[0], path->parts[1]);
           return NULL;
+        }
+        if (mi != NULL) {
+          if (sym->item->n_generics > 0) {
+            sema_error(s, e->span, "E0200",
+                       "method path '%s::%s' requires a concrete "
+                       "non-generic receiver type",
+                       path->parts[0], path->parts[1]);
+            return NULL;
+          }
+          int concrete_impl = 0;
+          for (size_t ii = 0; ii < s->mod->n_items; ii++) {
+            LangItem *impl = s->mod->items[ii];
+            if (impl == NULL || impl->kind != LANG_ITEM_IMPL ||
+                impl->name == NULL || strcmp(impl->name, "From") == 0 ||
+                impl->n_generics > 0 || impl->as.methods.for_type == NULL ||
+                !sema_type_equal(impl->as.methods.for_type, nt)) {
+              continue;
+            }
+            for (size_t mm = 0; mm < impl->as.methods.n_methods; mm++) {
+              LangItem *m = impl->as.methods.methods[mm];
+              if (m != NULL && m->kind == LANG_ITEM_FN && m->name != NULL &&
+                  strcmp(m->name, path->parts[1]) == 0 &&
+                  sema_method_has_self(m)) {
+                concrete_impl = 1;
+                break;
+              }
+            }
+          }
+          if (!concrete_impl) {
+            sema_error(s, e->span, "E0200",
+                       "method path '%s::%s' has no concrete non-generic "
+                       "impl",
+                       path->parts[0], path->parts[1]);
+            return NULL;
+          }
+          if (mi->n_generics > 0) {
+            sema_error(s, e->span, "E0200",
+                       "generic method '%s::%s' cannot be used as a "
+                       "function value",
+                       path->parts[0], path->parts[1]);
+            return NULL;
+          }
+          if (mi->as.fn.n_params > LANG_FN_VALUE_MAX_PARAMS) {
+            sema_error(s, e->span, "E0200",
+                       "method '%s::%s' has %zu parameters; at most %u are "
+                       "supported for function values",
+                       path->parts[0], path->parts[1],
+                       mi->as.fn.n_params,
+                       (unsigned)LANG_FN_VALUE_MAX_PARAMS);
+            return NULL;
+          }
+          for (size_t pi = 0; pi < mi->as.fn.n_params; pi++) {
+            const LangParam *p = &mi->as.fn.params[pi];
+            if (p->is_mut || p->is_move) {
+              sema_error(s, e->span, "E0200",
+                         "method '%s::%s' with %s parameter '%s' cannot be "
+                         "used as a function value; only read parameters are "
+                         "supported",
+                         path->parts[0], path->parts[1],
+                         p->is_move ? "move" : "mut",
+                         p->name != NULL ? p->name : "?");
+              return NULL;
+            }
+          }
+          LangType *ft = (LangType *)sema_alloc(s, sizeof(LangType));
+          if (ft == NULL) {
+            return NULL;
+          }
+          memset(ft, 0, sizeof(*ft));
+          ft->kind = LANG_TYPE_FN;
+          ft->span = e->span;
+          ft->array_len = -1;
+          ft->n_param_types = mi->as.fn.n_params;
+          if (ft->n_param_types > 0) {
+            LangType **ps = (LangType **)sema_alloc(
+                s, sizeof(LangType *) * ft->n_param_types);
+            if (ps == NULL) {
+              return NULL;
+            }
+            for (size_t pi = 0; pi < ft->n_param_types; pi++) {
+              ps[pi] = mi->as.fn.params[pi].type;
+            }
+            ft->param_types = ps;
+          }
+          if (mi->as.fn.return_type != NULL &&
+              mi->as.fn.return_type->kind != LANG_TYPE_VOID) {
+            ft->return_type = mi->as.fn.return_type;
+          }
+          if (!sema_validate_fn_value_sig(s, ft, e->span, NULL)) {
+            return NULL;
+          }
+          result = ft;
+          break;
         }
       }
       if (sym == NULL || sym->kind != SYM_ENUM) {
@@ -6141,6 +6345,15 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
       if (target->kind == LANG_EXPR_IDENT) {
         SemaSymbol *sym = find_value_symbol(s, target->as.ident.name);
         if (sym == NULL) {
+          if (s->cur_fn != NULL && s->cur_fn->kind == LANG_ITEM_FN &&
+              s->cur_fn->name != NULL &&
+              strncmp(s->cur_fn->name, "$lang_closure", 13u) == 0) {
+            sema_error(s, target->span, "E0200",
+                       "closures cannot capture or assign local variable "
+                       "'%s'; only non-capturing closures are supported",
+                       target->as.ident.name);
+            return NULL;
+          }
           if (!sema_private_import_error(s, target->as.ident.name,
                                          target->span, "item")) {
             sema_error(s, target->span, "E0100", "undefined name '%s'",
@@ -6339,6 +6552,41 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
         }
         if (cpath->count == 2 && cpath->parts != NULL &&
             cpath->parts[0] != NULL && cpath->parts[1] != NULL) {
+          SemaSymbol *msym = find_type_symbol(s, cpath->parts[0]);
+          if (msym != NULL && msym->item != NULL &&
+              (msym->kind == SYM_STRUCT || msym->kind == SYM_ENUM)) {
+            LangType *nt = sema_make_named(s, msym->name, callee->span);
+            int mamb = 0;
+            const LangItem *mcam = NULL;
+            if (nt != NULL) {
+              mcam = sema_find_impl_method(s, nt, cpath->parts[1], &mamb);
+            }
+            if (mamb) {
+              sema_error(s, callee->span, "E0200",
+                         "ambiguous method '%s::%s'; multiple trait impls "
+                         "provide it",
+                         cpath->parts[0], cpath->parts[1]);
+              return NULL;
+            }
+            if (mcam != NULL) {
+              LangType *ct = check_expr(s, callee, NULL);
+              if (ct == NULL) {
+                return NULL;
+              }
+              if (ct->kind != LANG_TYPE_FN) {
+                sema_error(s, callee->span, "E0200",
+                           "method path is not a function value");
+                return NULL;
+              }
+              callee->type = ct;
+              result = sema_check_indirect_call(s, e, ct, expected);
+              if (result == NULL) {
+                return NULL;
+              }
+              e->type = result;
+              return result;
+            }
+          }
           LangItem *svc =
               sema_find_effect_item(s, LANG_ITEM_SERVICE, cpath->parts[0]);
           if (svc != NULL) {
@@ -7244,6 +7492,33 @@ static LangType *check_expr(Sema *s, LangExpr *e, LangType *expected) {
                    "no From conversion from '%s' to '%s'", ab, eb);
         return NULL;
       }
+      if (oshape.kind == LANG_TRY_ENUM_RESULT && s->cur_fn != NULL &&
+          s->cur_fn->kind == LANG_ITEM_FN &&
+          s->cur_fn->as.fn.has_error_set) {
+        int listed = 0;
+        for (size_t ei = 0; ei < s->cur_fn->as.fn.n_error_set; ei++) {
+          LangType *et = sema_error_set_path_type(
+              s, &s->cur_fn->as.fn.error_set[ei], 0);
+          if (et != NULL && sema_type_equal(et, oerr)) {
+            listed = 1;
+            break;
+          }
+        }
+        if (!listed) {
+          char ab[128];
+          char fb[128];
+          lang_type_format(oerr, ab, sizeof(ab));
+          lang_type_format(rerr, fb, sizeof(fb));
+          sema_error(s, e->span, "E0200",
+                     "error type '%s' is not declared in the 'fails' error "
+                     "set of '%s' (return error type '%s')",
+                     ab,
+                     s->cur_fn->name != NULL ? s->cur_fn->name
+                                             : "<anonymous>",
+                     fb);
+          return NULL;
+        }
+      }
       result = ook;
       break;
     }
@@ -8080,6 +8355,10 @@ static int resolve_fn_signature(Sema *s, LangItem *it) {
       sema_leave_scope(s);
       return 0;
     }
+  }
+  if (it->kind == LANG_ITEM_FN && !sema_validate_error_set(s, it)) {
+    sema_leave_scope(s);
+    return 0;
   }
   sema_leave_scope(s);
   return 1;
@@ -9484,6 +9763,24 @@ static int check_fn_body(Sema *s, LangItem *it, LangParam *params,
   }
   if (ok) {
     ok = sema_check_fn_contracts(s, it);
+  }
+  if (ok && it != NULL && it->kind == LANG_ITEM_FN && it->name != NULL &&
+      strncmp(it->name, "$lang_closure_infer$", 20u) == 0 &&
+      it->as.fn.return_type == NULL && body != NULL && body->count == 1 &&
+      body->stmts[0] != NULL && body->stmts[0]->kind == LANG_STMT_RETURN &&
+      body->stmts[0]->as.return_stmt.value != NULL) {
+    LangType *inferred =
+        check_expr(s, body->stmts[0]->as.return_stmt.value, NULL);
+    if (inferred == NULL) {
+      ok = 0;
+    } else if (inferred->kind == LANG_TYPE_VOID) {
+      sema_error(s, body->stmts[0]->as.return_stmt.value->span, "E0200",
+                 "expression-bodied closure must produce a non-void value");
+      ok = 0;
+    } else {
+      it->as.fn.return_type = inferred;
+      s->cur_return = inferred;
+    }
   }
   if (ok) {
     ok = check_block(s, body, 0);

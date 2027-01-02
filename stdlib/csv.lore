@@ -33,6 +33,8 @@ pub const CSV_ERR_DANGLING_ESCAPE: i32 = 5;
 pub const CSV_ERR_BARE_CR: i32 = 6;
 /// Parse error: bare LF under the CRLF-only policy.
 pub const CSV_ERR_BARE_LF: i32 = 7;
+/// Incremental feed state error (for example non-empty update after finish).
+pub const CSV_ERR_STATE: i32 = 8;
 
 /// Newline policy: accept LF or CRLF row terminators (default). Under strict
 /// mode a bare CR outside quotes is rejected; legacy mode treats it as data.
@@ -664,6 +666,437 @@ pub fn format_row3(a: str, b: str, c: str) -> str {
   return format_row(&parts, 3);
 }
 
+// ---- incremental chunk-feed CSV reader ------------------------------------
+
+/// True incremental chunk-feed CSV reader state. Bytes are parsed by a
+/// resumable scanner as chunks arrive; only the incomplete record/pending tail
+/// is retained across updates (no full input buffering), and quote/escape/CRLF
+/// lookahead waits for the next chunk instead of re-scanning prior chunks.
+pub struct CsvFeedReader {
+  config: CsvConfig,
+  pending: str,
+  record: str,
+  record_active: bool,
+  in_quotes: bool,
+  field_start: bool,
+  after_quote: bool,
+  pos: usize,
+  line: i32,
+  column: i32,
+  record_start: usize,
+  ready: bool,
+  ready_record: str,
+  ready_offset: usize,
+  header: str,
+  header_done: bool,
+  failed: bool,
+  error_code: i32,
+  error_offset: usize,
+  error_line: i32,
+  error_column: i32,
+  finished: bool,
+  eof_done: bool,
+}
+
+/// Result of constructing an incremental CSV feed reader.
+pub struct CsvFeedInit {
+  ok: bool,
+  code: i32,
+  reader: CsvFeedReader,
+}
+
+/// Status of a feed update/finish call (`ok = false` with sticky error code and
+/// exact byte/1-based line-column position on failure).
+pub struct CsvFeedStatus {
+  ok: bool,
+  code: i32,
+  offset: usize,
+  line: i32,
+  column: i32,
+}
+
+/// One incremental CSV record poll. `available` is true when `record` holds a
+/// decoded record; `done` is true after `csv_feed_finish` and all records have
+/// been drained; both false means more input chunks are needed. `offset` is
+/// the record start on success or the failing byte offset on error.
+pub struct CsvFeedRead {
+  record: str,
+  available: bool,
+  done: bool,
+  ok: bool,
+  code: i32,
+  offset: usize,
+  line: i32,
+  column: i32,
+  header: str,
+}
+
+fn csv_feed_make(cfg: CsvConfig) -> CsvFeedReader {
+  return CsvFeedReader(cfg, "", "", false, false, true, false,
+                       0usize, 1, 1, 0usize, false, "", 0usize, "", false,
+                       false, CSV_OK, 0usize, 1, 1, false, false);
+}
+
+/// Create an incremental chunk-feed reader with `cfg`; invalid configuration
+/// fails closed with `CSV_ERR_CONFIG` and a sticky-error reader.
+pub fn csv_feed_new(cfg: CsvConfig) -> CsvFeedInit {
+  CsvFeedReader r = csv_feed_make(cfg);
+  if csv_config_bad(cfg) {
+    r.failed = true;
+    r.error_code = CSV_ERR_CONFIG;
+    r.error_offset = 0usize;
+    r.error_line = 1;
+    r.error_column = 1;
+    return CsvFeedInit(false, CSV_ERR_CONFIG, r);
+  }
+  return CsvFeedInit(true, CSV_OK, r);
+}
+
+fn csv_feed_fail(f: view mut CsvFeedReader, code: i32, offset: usize) {
+  (*f).failed = true;
+  (*f).error_code = code;
+  (*f).error_offset = offset;
+  (*f).error_line = (*f).line;
+  (*f).error_column = (*f).column;
+}
+
+fn csv_feed_reset_record(f: view mut CsvFeedReader) {
+  (*f).record = "";
+  (*f).record_active = false;
+  (*f).in_quotes = false;
+  (*f).field_start = true;
+  (*f).after_quote = false;
+  (*f).record_start = (*f).pos;
+}
+
+fn csv_feed_emit_record(f: view mut CsvFeedReader) {
+  str rec = (*f).record;
+  usize off = (*f).record_start;
+  csv_feed_reset_record(f);
+  if (*f).config.header && !(*f).header_done {
+    (*f).header = rec;
+    (*f).header_done = true;
+    return;
+  }
+  (*f).ready = true;
+  (*f).ready_record = rec;
+  (*f).ready_offset = off;
+}
+
+fn csv_feed_take(f: view mut CsvFeedReader, n: usize) {
+  usize bn = str_len((*f).pending);
+  (*f).pending = text::substr((*f).pending, n, bn);
+}
+
+fn csv_feed_consume_byte(f: view mut CsvFeedReader, b: u8, append: bool) {
+  if append {
+    (*f).record = str_concat((*f).record, byte_str(b));
+  }
+  (*f).record_active = true;
+  (*f).pos = (*f).pos + 1usize;
+  if b == 10u8 {
+    (*f).line = (*f).line + 1;
+    (*f).column = 1;
+  } else {
+    (*f).column = (*f).column + 1;
+  }
+}
+
+fn csv_feed_consume_two(f: view mut CsvFeedReader, b0: u8, b1: u8,
+                        append: bool) {
+  if append {
+    (*f).record = str_concat((*f).record, byte_str(b0));
+    (*f).record = str_concat((*f).record, byte_str(b1));
+  }
+  (*f).record_active = true;
+  (*f).pos = (*f).pos + 2usize;
+  if b0 == 10u8 {
+    (*f).line = (*f).line + 1;
+    (*f).column = 1;
+  } else {
+    (*f).column = (*f).column + 1;
+  }
+  if b1 == 10u8 {
+    (*f).line = (*f).line + 1;
+    (*f).column = 1;
+  } else {
+    (*f).column = (*f).column + 1;
+  }
+}
+
+// Advance the resumable scanner over `pending` until a record is ready or
+// more input is needed. When `eof` is true, finalizes quotes/records and
+// validates truncation policies.
+fn csv_feed_advance(f: view mut CsvFeedReader, eof: bool) {
+  bool running = true;
+  while running && !(*f).failed && !(*f).ready {
+    usize n = str_len((*f).pending);
+    if n == 0usize {
+      if eof && (*f).record_active {
+        if (*f).in_quotes && (*f).config.strict {
+          csv_feed_fail(f, CSV_ERR_UNTERMINATED_QUOTE, (*f).pos);
+        } else {
+          if !(*f).in_quotes && (*f).config.newline == CSV_EOL_ANY &&
+             !(*f).after_quote && str_len((*f).record) > 0usize {
+            usize rn = str_len((*f).record);
+            if (*f).record[rn - 1usize] == 13u8 && !(*f).config.strict {
+              (*f).record = text::substr((*f).record, 0usize, rn - 1usize);
+            }
+          }
+          csv_feed_emit_record(f);
+        }
+      }
+      running = false;
+      continue;
+    }
+    u8 c = (*f).pending[0];
+    u8 delim = (*f).config.delimiter;
+    u8 quote = (*f).config.quote;
+    u8 esc = (*f).config.escape;
+    if (*f).in_quotes {
+      if esc != 0u8 && c == esc {
+        if n < 2usize {
+          if !eof { running = false; continue; }
+          if (*f).config.strict {
+            csv_feed_fail(f, CSV_ERR_DANGLING_ESCAPE, (*f).pos);
+          } else {
+            csv_feed_consume_byte(f, c, true);
+            csv_feed_take(f, 1usize);
+          }
+        } else {
+          u8 c1 = (*f).pending[1usize];
+          csv_feed_consume_two(f, c, c1, true);
+          csv_feed_take(f, 2usize);
+        }
+        continue;
+      }
+      if c == quote {
+        if (*f).config.double_quote {
+          if n < 2usize {
+            if !eof { running = false; continue; }
+            (*f).in_quotes = false;
+            (*f).after_quote = true;
+            csv_feed_consume_byte(f, c, true);
+            csv_feed_take(f, 1usize);
+            continue;
+          }
+          if (*f).pending[1usize] == quote {
+            csv_feed_consume_two(f, c, c, true);
+            csv_feed_take(f, 2usize);
+            continue;
+          }
+        }
+        (*f).in_quotes = false;
+        (*f).after_quote = true;
+        csv_feed_consume_byte(f, c, true);
+        csv_feed_take(f, 1usize);
+        continue;
+      }
+      csv_feed_consume_byte(f, c, true);
+      csv_feed_take(f, 1usize);
+      continue;
+    }
+    if (*f).after_quote {
+      if c == delim {
+        (*f).after_quote = false;
+        (*f).field_start = true;
+        csv_feed_consume_byte(f, c, true);
+        csv_feed_take(f, 1usize);
+        continue;
+      }
+      if c != 10u8 && c != 13u8 {
+        if (*f).config.strict {
+          csv_feed_fail(f, CSV_ERR_CHAR_AFTER_QUOTE, (*f).pos);
+          continue;
+        }
+        (*f).after_quote = false;
+        (*f).field_start = false;
+        csv_feed_consume_byte(f, c, true);
+        csv_feed_take(f, 1usize);
+        continue;
+      }
+    }
+    if c == 13u8 {
+      if (*f).config.newline == CSV_EOL_LF {
+        csv_feed_fail(f, CSV_ERR_BARE_CR, (*f).pos);
+        continue;
+      }
+      if n < 2usize {
+        if !eof { running = false; continue; }
+      } else if (*f).pending[1usize] == 10u8 {
+        csv_feed_consume_two(f, 13u8, 10u8, false);
+        csv_feed_take(f, 2usize);
+        csv_feed_emit_record(f);
+        continue;
+      }
+      if (*f).config.newline == CSV_EOL_CRLF || (*f).config.strict {
+        csv_feed_fail(f, CSV_ERR_BARE_CR, (*f).pos);
+        continue;
+      }
+      (*f).after_quote = false;
+      (*f).field_start = false;
+      csv_feed_consume_byte(f, c, true);
+      csv_feed_take(f, 1usize);
+      continue;
+    }
+    if c == 10u8 {
+      if (*f).config.newline == CSV_EOL_CRLF {
+        csv_feed_fail(f, CSV_ERR_BARE_LF, (*f).pos);
+        continue;
+      }
+      csv_feed_consume_byte(f, 10u8, false);
+      csv_feed_take(f, 1usize);
+      csv_feed_emit_record(f);
+      continue;
+    }
+    if (*f).field_start && c == quote {
+      (*f).in_quotes = true;
+      (*f).field_start = false;
+      (*f).after_quote = false;
+      csv_feed_consume_byte(f, c, true);
+      csv_feed_take(f, 1usize);
+      continue;
+    }
+    if c == delim {
+      (*f).field_start = true;
+      (*f).after_quote = false;
+      csv_feed_consume_byte(f, c, true);
+      csv_feed_take(f, 1usize);
+      continue;
+    }
+    if c == quote && !(*f).field_start && (*f).config.strict {
+      csv_feed_fail(f, CSV_ERR_UNQUOTED_QUOTE, (*f).pos);
+      continue;
+    }
+    (*f).field_start = false;
+    (*f).after_quote = false;
+    csv_feed_consume_byte(f, c, true);
+    csv_feed_take(f, 1usize);
+  }
+}
+
+fn csv_feed_status_of(f: view CsvFeedReader) -> CsvFeedStatus {
+  if (*f).failed {
+    return CsvFeedStatus(false, (*f).error_code, (*f).error_offset,
+                         (*f).error_line, (*f).error_column);
+  }
+  return CsvFeedStatus(true, CSV_OK, 0usize, 0, 0);
+}
+
+/// Feed one input chunk into the incremental CSV reader and parse until a
+/// complete record is ready or more bytes are required. Calling with an empty
+/// chunk is a no-op; updating after `csv_feed_finish` with non-empty data fails
+/// closed with `CSV_ERR_STATE`.
+pub fn csv_feed_update(f: view mut CsvFeedReader,
+                      chunk: str) -> CsvFeedStatus {
+  if (*f).failed {
+    return CsvFeedStatus(false, (*f).error_code, (*f).error_offset,
+                         (*f).error_line, (*f).error_column);
+  }
+  if (*f).finished && str_len(chunk) > 0usize {
+    (*f).failed = true;
+    (*f).error_code = CSV_ERR_STATE;
+    (*f).error_offset = (*f).pos;
+    (*f).error_line = (*f).line;
+    (*f).error_column = (*f).column;
+    return csv_feed_status_of(f);
+  }
+  if str_len(chunk) > 0usize {
+    (*f).pending = str_concat((*f).pending, chunk);
+  }
+  if !(*f).ready {
+    csv_feed_advance(f, false);
+  }
+  return csv_feed_status_of(f);
+}
+
+/// Poll the next complete record from the incremental feed reader. When no
+/// record is ready and more chunks may arrive, returns `available = false`,
+/// `done = false`; after `csv_feed_finish` and draining all records returns
+/// `done = true`. Errors are sticky and report exact offset/line/column.
+pub fn csv_feed_next(f: view mut CsvFeedReader) -> CsvFeedRead {
+  if (*f).failed {
+    return CsvFeedRead("", false, true, false, (*f).error_code,
+                       (*f).error_offset, (*f).error_line,
+                       (*f).error_column, (*f).header);
+  }
+  if !(*f).ready && !(*f).finished {
+    csv_feed_advance(f, false);
+    if (*f).failed {
+      return CsvFeedRead("", false, true, false, (*f).error_code,
+                         (*f).error_offset, (*f).error_line,
+                         (*f).error_column, (*f).header);
+    }
+  }
+  if !(*f).ready && (*f).finished && !(*f).eof_done {
+    csv_feed_advance(f, true);
+    if (*f).failed {
+      return CsvFeedRead("", false, true, false, (*f).error_code,
+                         (*f).error_offset, (*f).error_line,
+                         (*f).error_column, (*f).header);
+    }
+    if !(*f).ready {
+      (*f).eof_done = true;
+    }
+  }
+  if (*f).ready {
+    str rec = (*f).ready_record;
+    usize off = (*f).ready_offset;
+    (*f).ready = false;
+    (*f).ready_record = "";
+    return CsvFeedRead(rec, true, false, true, CSV_OK, off, 0, 0,
+                       (*f).header);
+  }
+  if (*f).finished && (*f).eof_done {
+    return CsvFeedRead("", false, true, true, CSV_OK, (*f).pos, 0, 0,
+                       (*f).header);
+  }
+  return CsvFeedRead("", false, false, true, CSV_OK, (*f).pos, 0, 0,
+                     (*f).header);
+}
+
+/// Mark the end of input for the incremental CSV reader and validate the final
+/// buffered quote/escape/record. Idempotent; call `csv_feed_next` until
+/// `done = true` to drain any final record/error.
+pub fn csv_feed_finish(f: view mut CsvFeedReader,
+                      ) -> CsvFeedStatus {
+  if (*f).failed {
+    return CsvFeedStatus(false, (*f).error_code, (*f).error_offset,
+                         (*f).error_line, (*f).error_column);
+  }
+  if (*f).finished {
+    return csv_feed_status_of(f);
+  }
+  (*f).finished = true;
+  if !(*f).ready {
+    csv_feed_advance(f, true);
+    if !(*f).failed && !(*f).ready {
+      (*f).eof_done = true;
+    }
+  }
+  return csv_feed_status_of(f);
+}
+
+/// Consumed header record (when `cfg.header` is enabled).
+pub fn csv_feed_header(f: view CsvFeedReader) -> str {
+  return (*f).header;
+}
+
+/// Sticky feed error code (`CSV_OK` while usable).
+pub fn csv_feed_error(f: view CsvFeedReader) -> i32 {
+  return (*f).error_code;
+}
+
+/// Total bytes consumed from supplied chunks so far.
+pub fn csv_feed_pos(f: view CsvFeedReader) -> usize {
+  return (*f).pos;
+}
+
+/// True when the feed has been finished and no complete record is pending.
+pub fn csv_feed_eof(f: view CsvFeedReader) -> bool {
+  return (*f).finished && (*f).eof_done && !(*f).ready;
+}
+
 // ---- streaming CSV writer --------------------------------------------------
 
 /// Streaming RFC 4180 CSV writer state. Fields and row terminators are emitted
@@ -674,6 +1107,9 @@ pub fn format_row3(a: str, b: str, c: str) -> str {
 pub struct CsvWriter {
   delimiter: u8,
   quote: u8,
+  escape: u8,
+  double_quote: bool,
+  quote_all: bool,
   crlf: bool,
   column: i32,
   rows: i64,
@@ -701,22 +1137,51 @@ pub struct CsvWriteResult {
 /// Fresh RFC 4180 writer using `,` as delimiter, `"` as quote and LF row
 /// terminators.
 pub fn csv_writer_new() -> CsvWriter {
-  return CsvWriter(44u8, 34u8, false, 0, 0i64, CSV_OK);
+  return CsvWriter(44u8, 34u8, 0u8, true, false, false, 0, 0i64, CSV_OK);
+}
+
+fn csv_writer_policy_bad(delimiter: u8, quote: u8, escape: u8,
+                         double_quote: bool) -> bool {
+  if delimiter == 13u8 || delimiter == 10u8 ||
+     quote == 13u8 || quote == 10u8 || delimiter == quote {
+    return true;
+  }
+  if escape != 0u8 {
+    if escape == 13u8 || escape == 10u8 ||
+       escape == delimiter || escape == quote {
+      return true;
+    }
+  }
+  if !double_quote && escape == 0u8 { return true; }
+  return false;
 }
 
 /// Configure delimiter/quote bytes and CRLF (`true`) or LF (`false`) row
-/// terminators. Delimiter/quote bytes must not be CR/LF and must differ.
+/// terminators using the default minimal-quote/doubled-quote policy.
 pub fn csv_writer_configured(delimiter: u8, quote: u8,
                              crlf: bool) -> CsvWriteInit {
-  bool bad = delimiter == 13u8 || delimiter == 10u8 ||
-             quote == 13u8 || quote == 10u8 || delimiter == quote;
-  if bad {
+  return csv_writer_configured_policy(delimiter, quote, 0u8, true, false,
+                                      crlf);
+}
+
+/// Configure a CSV writer with an explicit quoting/escape policy:
+/// `delimiter`/`quote` bytes, optional `escape` byte (0 disables), whether
+/// embedded quotes use doubled quotes (`double_quote`) or `escape + quote`,
+/// whether every field is quoted (`quote_all`), and CRLF vs LF row endings.
+/// Invalid combinations (CR/LF or equal delimiter/quote/escape, or
+/// `double_quote = false` without an escape byte) fail closed with
+/// `CSV_ERR_CONFIG` and leave a sticky-error writer.
+pub fn csv_writer_configured_policy(delimiter: u8, quote: u8, escape: u8,
+                                    double_quote: bool, quote_all: bool,
+                                    crlf: bool) -> CsvWriteInit {
+  if csv_writer_policy_bad(delimiter, quote, escape, double_quote) {
     return CsvWriteInit(false, CSV_ERR_CONFIG,
-                        CsvWriter(delimiter, quote, crlf, 0, 0i64,
-                                  CSV_ERR_CONFIG));
+                        CsvWriter(delimiter, quote, escape, double_quote,
+                                  quote_all, crlf, 0, 0i64, CSV_ERR_CONFIG));
   }
   return CsvWriteInit(true, CSV_OK,
-                      CsvWriter(delimiter, quote, crlf, 0, 0i64, CSV_OK));
+                      CsvWriter(delimiter, quote, escape, double_quote,
+                                quote_all, crlf, 0, 0i64, CSV_OK));
 }
 
 /// Configured delimiter byte.
@@ -727,6 +1192,21 @@ pub fn csv_writer_delimiter(w: CsvWriter) -> u8 {
 /// Configured quote byte.
 pub fn csv_writer_quote(w: CsvWriter) -> u8 {
   return w.quote;
+}
+
+/// Configured escape byte (`0` when escaping is disabled).
+pub fn csv_writer_escape(w: CsvWriter) -> u8 {
+  return w.escape;
+}
+
+/// True when embedded quotes are doubled instead of escape-prefixed.
+pub fn csv_writer_double_quote(w: CsvWriter) -> bool {
+  return w.double_quote;
+}
+
+/// True when every field is quoted regardless of content.
+pub fn csv_writer_quotes_all(w: CsvWriter) -> bool {
+  return w.quote_all;
 }
 
 /// True when the writer terminates rows with CRLF.
@@ -749,13 +1229,15 @@ pub fn csv_writer_error(w: CsvWriter) -> i32 {
   return w.error;
 }
 
-fn csv_field_chunk(value: str, delimiter: u8, quote: u8) -> str {
+fn csv_field_chunk(value: str, delimiter: u8, quote: u8, escape: u8,
+                   double_quote: bool, quote_all: bool) -> str {
   usize n = str_len(value);
-  bool need = false;
+  bool need = quote_all;
   usize i = 0usize;
   while i < n {
     u8 c = value[i];
-    if c == delimiter || c == quote || c == 10u8 || c == 13u8 {
+    if c == delimiter || c == quote || c == 10u8 || c == 13u8 ||
+       (escape != 0u8 && c == escape) {
       need = true;
     }
     i = i + 1usize;
@@ -768,8 +1250,16 @@ fn csv_field_chunk(value: str, delimiter: u8, quote: u8) -> str {
   while i < n {
     u8 c = value[i];
     if c == quote {
-      out = str_concat(out, byte_str(quote));
-      out = str_concat(out, byte_str(quote));
+      if double_quote {
+        out = str_concat(out, byte_str(quote));
+        out = str_concat(out, byte_str(quote));
+      } else {
+        out = str_concat(out, byte_str(escape));
+        out = str_concat(out, byte_str(quote));
+      }
+    } else if escape != 0u8 && c == escape {
+      out = str_concat(out, byte_str(escape));
+      out = str_concat(out, byte_str(escape));
     } else {
       out = str_concat(out, byte_str(c));
     }
@@ -791,7 +1281,9 @@ pub fn csv_writer_field(w: view mut CsvWriter, value: str) -> CsvWriteResult {
     chunk = byte_str((*w).delimiter);
   }
   chunk = str_concat(chunk,
-                     csv_field_chunk(value, (*w).delimiter, (*w).quote));
+                     csv_field_chunk(value, (*w).delimiter, (*w).quote,
+                                     (*w).escape, (*w).double_quote,
+                                     (*w).quote_all));
   (*w).column = (*w).column + 1;
   return CsvWriteResult(true, CSV_OK, chunk, (*w).column, (*w).rows);
 }

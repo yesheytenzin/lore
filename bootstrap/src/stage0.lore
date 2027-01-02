@@ -43,6 +43,7 @@ global g_err_line: i32 = 0;
 global g_err_col: i32 = 0;
 global g_mode: str = "ast";
 global g_emit: str = "";
+global g_emit_buf: str = "";
 global g_path: str = "";
 global g_canon_started: bool = false;
 global g_canon_indent: i32 = 0;
@@ -573,14 +574,38 @@ fn jcat(a: str, b: str) -> str {
   return str_concat(a, b);
 }
 
+fn emit_flush() {
+  if str_len(g_emit_buf) > 0usize {
+    g_emit = cat(g_emit, g_emit_buf);
+    g_emit_buf = "";
+  }
+}
+
+fn emit_reset() {
+  g_emit = "";
+  g_emit_buf = "";
+}
+
+fn emit_add(s: str) {
+  g_emit_buf = cat(g_emit_buf, s);
+  if str_len(g_emit_buf) >= 512usize {
+    emit_flush();
+  }
+}
+
+fn print_emit() {
+  emit_flush();
+  print_str(g_emit);
+}
+
 fn out_lit(s: str) {
   if g_mode == "ast" {
-    g_emit = str_concat(g_emit, s);
+    emit_add(s);
   }
 }
 
 fn fmt_lit(s: str) {
-  g_emit = str_concat(g_emit, s);
+  emit_add(s);
 }
 
 fn fail(code: str, message: str, line: i32, col: i32) {
@@ -876,6 +901,13 @@ fn lex_next() -> Token {
     g_pos = g_pos + 2usize;
     g_col = g_col + 2;
     return Token(TK_PUNCT, "::", start_line, start_col);
+  }
+  if ((c == 60u8 || c == 62u8) && g_pos + 1usize < g_len &&
+      g_src[g_pos + 1usize] == c) {
+    str text = slice_text(start, start + 2usize);
+    g_pos = g_pos + 2usize;
+    g_col = g_col + 2;
+    return Token(TK_PUNCT, text, start_line, start_col);
   }
   if (c == 61u8 || c == 33u8 || c == 60u8 || c == 62u8) &&
      g_pos + 1usize < g_len && g_src[g_pos + 1usize] == 61u8 {
@@ -1572,7 +1604,7 @@ fn parse_unary() -> str {
     return jcat("{\"kind\":\"borrow\",\"mode\":",
            jcat(j_str(mode), jcat(",\"expr\":", jcat(operand, "}"))));
   }
-  if is_punct("!") || is_punct("-") {
+  if is_punct("!") || is_punct("-") || is_punct("~") {
     str op = g_tok.text;
     advance();
     str operand = parse_unary();
@@ -1605,13 +1637,57 @@ fn parse_add() -> str {
   return left;
 }
 
-fn parse_cmp() -> str {
+fn parse_shift() -> str {
   str left = parse_add();
+  while !g_failed && (is_punct("<<") || is_punct(">>")) {
+    str op = g_tok.text;
+    advance();
+    str right = parse_add();
+    left = j_bin(op, left, right);
+  }
+  return left;
+}
+
+fn parse_bitand() -> str {
+  str left = parse_shift();
+  while !g_failed && is_punct("&") {
+    str op = g_tok.text;
+    advance();
+    str right = parse_shift();
+    left = j_bin(op, left, right);
+  }
+  return left;
+}
+
+fn parse_bitxor() -> str {
+  str left = parse_bitand();
+  while !g_failed && is_punct("^") {
+    str op = g_tok.text;
+    advance();
+    str right = parse_bitand();
+    left = j_bin(op, left, right);
+  }
+  return left;
+}
+
+fn parse_bitor() -> str {
+  str left = parse_bitxor();
+  while !g_failed && is_punct("|") {
+    str op = g_tok.text;
+    advance();
+    str right = parse_bitxor();
+    left = j_bin(op, left, right);
+  }
+  return left;
+}
+
+fn parse_cmp() -> str {
+  str left = parse_bitor();
   while !g_failed && (is_punct("==") || is_punct("!=") || is_punct("<") ||
                       is_punct("<=") || is_punct(">") || is_punct(">=")) {
     str op = g_tok.text;
     advance();
-    str right = parse_add();
+    str right = parse_bitor();
     left = j_bin(op, left, right);
   }
   return left;
@@ -1645,6 +1721,12 @@ fn parse_item() {
   if g_failed {
     return;
   }
+  if is_kw("pub") {
+    advance();
+    if g_failed {
+      return;
+    }
+  }
   if is_kw("import") {
     parse_import_item();
     return;
@@ -1665,7 +1747,7 @@ fn parse_item() {
 }
 
 fn parse_program() {
-  g_emit = "";
+  emit_reset();
   if g_mode == "canon" {
     g_canon_started = false;
     g_canon_indent = 0;
@@ -2682,6 +2764,12 @@ fn coll_program() {
   g_failed = false;
   advance();
   while !g_failed && g_tok.kind != TK_EOF {
+    if is_kw("pub") {
+      advance();
+      if g_failed {
+        return;
+      }
+    }
     if is_kw("import") {
       advance();
       parse_path_text();
@@ -2794,6 +2882,21 @@ fn binop_name(op: str) -> str {
   }
   if op == ">=" {
     return "ge";
+  }
+  if op == "<<" {
+    return "shl";
+  }
+  if op == ">>" {
+    return "shr";
+  }
+  if op == "&" {
+    return "bitand";
+  }
+  if op == "^" {
+    return "bitxor";
+  }
+  if op == "|" {
+    return "bitor";
   }
   return "nop";
 }
@@ -3431,7 +3534,7 @@ fn s_unary() -> str {
     }
     return vty;
   }
-  if is_punct("!") || is_punct("-") {
+  if is_punct("!") || is_punct("-") || is_punct("~") {
     i32 ol = g_tok.line;
     i32 oc = g_tok.col;
     str op = g_tok.text;
@@ -3449,6 +3552,13 @@ fn s_unary() -> str {
              cat(ety, "'")), ol, oc);
         return "void";
       }
+    } else if op == "~" {
+      if !is_int_type(ety) {
+        fail("E0200", cat("operator '~' requires integer operand, found '",
+             cat(ety, "'")), ol, oc);
+        return "void";
+      }
+      opname = "bitnot";
     } else {
       if !is_int_type(ety) {
         fail("E0200", cat("operator '-' requires integer operand, found '",
@@ -3541,8 +3651,148 @@ fn s_add() -> str {
   return ty;
 }
 
-fn s_cmp() -> str {
+fn s_shift() -> str {
   str ty = s_add();
+  while !g_failed && (is_punct("<<") || is_punct(">>")) {
+    str op = g_tok.text;
+    i32 ol = g_tok.line;
+    i32 oc = g_tok.col;
+    advance();
+    str lj = g_last_json;
+    str lt = ty;
+    str rt = s_add();
+    if g_failed {
+      return "void";
+    }
+    str rj = g_last_json;
+    if !is_int_type(lt) || lt != rt {
+      fail("E0200", cat("operator '", cat(op, cat("' requires matching integer operands, found '",
+           cat(lt, cat("' and '", cat(rt, "'")))))), ol, oc);
+      return "void";
+    }
+    ty = dupstr(lt);
+    if g_mode == "ir" {
+      str s = ir_start("binary", ty);
+      s = ir_fs(s, "operator", binop_name(op));
+      s = ir_fs(s, "operand_type", lt);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"binary\",\"op\":",
+                   cat(d_str(op), cat(",\"left\":", cat(lj,
+                   cat(",\"right\":", rj))))), ty);
+    }
+  }
+  return ty;
+}
+
+fn s_bitand() -> str {
+  str ty = s_shift();
+  while !g_failed && is_punct("&") {
+    str op = g_tok.text;
+    i32 ol = g_tok.line;
+    i32 oc = g_tok.col;
+    advance();
+    str lj = g_last_json;
+    str lt = ty;
+    str rt = s_shift();
+    if g_failed {
+      return "void";
+    }
+    str rj = g_last_json;
+    if !is_int_type(lt) || lt != rt {
+      fail("E0200", cat("operator '", cat(op, cat("' requires matching integer operands, found '",
+           cat(lt, cat("' and '", cat(rt, "'")))))), ol, oc);
+      return "void";
+    }
+    ty = dupstr(lt);
+    if g_mode == "ir" {
+      str s = ir_start("binary", ty);
+      s = ir_fs(s, "operator", binop_name(op));
+      s = ir_fs(s, "operand_type", lt);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"binary\",\"op\":",
+                   cat(d_str(op), cat(",\"left\":", cat(lj,
+                   cat(",\"right\":", rj))))), ty);
+    }
+  }
+  return ty;
+}
+
+fn s_bitxor() -> str {
+  str ty = s_bitand();
+  while !g_failed && is_punct("^") {
+    str op = g_tok.text;
+    i32 ol = g_tok.line;
+    i32 oc = g_tok.col;
+    advance();
+    str lj = g_last_json;
+    str lt = ty;
+    str rt = s_bitand();
+    if g_failed {
+      return "void";
+    }
+    str rj = g_last_json;
+    if !is_int_type(lt) || lt != rt {
+      fail("E0200", cat("operator '", cat(op, cat("' requires matching integer operands, found '",
+           cat(lt, cat("' and '", cat(rt, "'")))))), ol, oc);
+      return "void";
+    }
+    ty = dupstr(lt);
+    if g_mode == "ir" {
+      str s = ir_start("binary", ty);
+      s = ir_fs(s, "operator", binop_name(op));
+      s = ir_fs(s, "operand_type", lt);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"binary\",\"op\":",
+                   cat(d_str(op), cat(",\"left\":", cat(lj,
+                   cat(",\"right\":", rj))))), ty);
+    }
+  }
+  return ty;
+}
+
+fn s_bitor() -> str {
+  str ty = s_bitxor();
+  while !g_failed && is_punct("|") {
+    str op = g_tok.text;
+    i32 ol = g_tok.line;
+    i32 oc = g_tok.col;
+    advance();
+    str lj = g_last_json;
+    str lt = ty;
+    str rt = s_bitxor();
+    if g_failed {
+      return "void";
+    }
+    str rj = g_last_json;
+    if !is_int_type(lt) || lt != rt {
+      fail("E0200", cat("operator '", cat(op, cat("' requires matching integer operands, found '",
+           cat(lt, cat("' and '", cat(rt, "'")))))), ol, oc);
+      return "void";
+    }
+    ty = dupstr(lt);
+    if g_mode == "ir" {
+      str s = ir_start("binary", ty);
+      s = ir_fs(s, "operator", binop_name(op));
+      s = ir_fs(s, "operand_type", lt);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"binary\",\"op\":",
+                   cat(d_str(op), cat(",\"left\":", cat(lj,
+                   cat(",\"right\":", rj))))), ty);
+    }
+  }
+  return ty;
+}
+
+fn s_cmp() -> str {
+  str ty = s_bitor();
   while !g_failed && (is_punct("==") || is_punct("!=") || is_punct("<") ||
                       is_punct("<=") || is_punct(">") || is_punct(">=")) {
     str op = g_tok.text;
@@ -3551,7 +3801,7 @@ fn s_cmp() -> str {
     advance();
     str lj = g_last_json;
     str lt = ty;
-    str rt = s_add();
+    str rt = s_bitor();
     if g_failed {
       return "void";
     }
@@ -4544,12 +4794,12 @@ fn s_block() -> bool {
 }
 
 fn sem_begin_emit() {
-  g_emit = "";
+  emit_reset();
   g_item_first = true;
   if g_mode == "typed" {
-    g_emit = "{\"schema_version\":1,\"kind\":\"bootstrap-checked-ast\",\"items\":[";
+    emit_add("{\"schema_version\":1,\"kind\":\"bootstrap-checked-ast\",\"items\":[");
   } else if g_mode == "ir" {
-    g_emit = "{\"schema_version\":1,\"kind\":\"bootstrap-ir\",\"items\":[";
+    emit_add("{\"schema_version\":1,\"kind\":\"bootstrap-ir\",\"items\":[");
   }
 }
 
@@ -4558,15 +4808,15 @@ fn emit_item(s: str) {
     return;
   }
   if !g_item_first {
-    g_emit = cat(g_emit, ",");
+    emit_add(",");
   }
   g_item_first = false;
-  g_emit = cat(g_emit, s);
+  emit_add(s);
 }
 
 fn sem_end_emit() {
   if g_mode == "typed" || g_mode == "ir" {
-    g_emit = cat(g_emit, "]}");
+    emit_add("]}");
   }
 }
 
@@ -4970,6 +5220,12 @@ fn sem_output_program() {
   sem_begin_emit();
   advance();
   while !g_failed && g_tok.kind != TK_EOF {
+    if is_kw("pub") {
+      advance();
+      if g_failed {
+        return;
+      }
+    }
     if is_kw("import") {
       s_import_item();
     } else if is_kw("struct") {
@@ -5037,8 +5293,9 @@ fn main() -> i32 {
   g_err_message = "";
   g_err_line = 0;
   g_err_col = 0;
-  g_emit = "";
+  emit_reset();
   parse_program();
+  emit_flush();
   if !g_failed && g_mode == "canon" && str_len(g_emit) > 0usize {
     if g_emit[str_len(g_emit) - 1usize] != 10u8 {
       fmt_lit("\n");
@@ -5066,15 +5323,15 @@ fn main() -> i32 {
       print_check_json(true);
       return 0;
     }
-    print_str(g_emit);
+    print_emit();
     print_nl();
     return 0;
   }
   if g_mode == "ast" {
-    print_str(g_emit);
+    print_emit();
     print_nl();
     return 0;
   }
-  print_str(g_emit);
+  print_emit();
   return 0;
 }

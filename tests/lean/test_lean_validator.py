@@ -45,8 +45,12 @@ VALIDATE_EXTENDED_CORE = PROOFS_LEAN / "ValidateExtendedCore.lean"
 VALIDATE_EXTENDED_CORE_OLEAN = PROOFS_LEAN / "ValidateExtendedCore.olean"
 VALIDATE_AGGREGATE = PROOFS_LEAN / "ValidateAggregate.lean"
 VALIDATE_AGGREGATE_OLEAN = PROOFS_LEAN / "ValidateAggregate.olean"
+VALIDATE_AGGREGATE_CORE = PROOFS_LEAN / "ValidateAggregateCore.lean"
+VALIDATE_AGGREGATE_CORE_OLEAN = PROOFS_LEAN / "ValidateAggregateCore.olean"
 VALIDATE_MEMORY = PROOFS_LEAN / "ValidateMemory.lean"
 VALIDATE_MEMORY_OLEAN = PROOFS_LEAN / "ValidateMemory.olean"
+VALIDATE_MEMORY_CORE = PROOFS_LEAN / "ValidateMemoryCore.lean"
+VALIDATE_MEMORY_CORE_OLEAN = PROOFS_LEAN / "ValidateMemoryCore.olean"
 MEMORY_IR = PROOFS_LEAN / "MemoryIrSemantics.lean"
 MEMORY_IR_OLEAN = PROOFS_LEAN / "MemoryIrSemantics.olean"
 MEMORY_IR_SAFETY = PROOFS_LEAN / "MemoryIrSafety.lean"
@@ -626,10 +630,12 @@ def ensure_oleans() -> None:
         (MEMORY_IR, MEMORY_IR_OLEAN),
         (MEMORY_IR_SAFETY, MEMORY_IR_SAFETY_OLEAN),
         (VALIDATE, VALIDATE_OLEAN),
-        (VALIDATE_MEMORY, VALIDATE_MEMORY_OLEAN),
         (VALIDATE_EXTENDED_CORE, VALIDATE_EXTENDED_CORE_OLEAN),
         (VALIDATE_EXTENDED, VALIDATE_EXTENDED_OLEAN),
+        (VALIDATE_AGGREGATE_CORE, VALIDATE_AGGREGATE_CORE_OLEAN),
         (VALIDATE_AGGREGATE, VALIDATE_AGGREGATE_OLEAN),
+        (VALIDATE_MEMORY_CORE, VALIDATE_MEMORY_CORE_OLEAN),
+        (VALIDATE_MEMORY, VALIDATE_MEMORY_OLEAN),
     ):
         if olean.exists() and olean.stat().st_mtime >= src.stat().st_mtime:
             continue

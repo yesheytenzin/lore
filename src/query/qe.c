@@ -2371,6 +2371,30 @@ int qe_persist_save(Qe *q, QePersistStats *stats) {
       if (out.n > 1) {
         qsort(out.items, out.n, sizeof(QeIdxEntry), qe_idx_cmp);
       }
+      /* The store budget may have evicted older records while writing new
+       * snapshot records above; drop index entries whose record is no longer
+       * live so the saved index never references an evicted payload. */
+      {
+        size_t live_n = 0;
+        for (size_t i = 0; i < out.n; i++) {
+          uint32_t rkind = 0;
+          void *payload = NULL;
+          size_t plen = 0;
+          int gr = store_get(store, out.items[i].store_key, &rkind, &payload,
+                             &plen);
+          int ok = gr == 1 && rkind == QE_PERSIST_RECORD_KIND &&
+                   payload != NULL && plen > 0;
+          free(payload);
+          if (ok) {
+            out.items[live_n++] = out.items[i];
+          } else if (gr == 0) {
+            st.records_stale++;
+          } else {
+            st.corrupt_records++;
+          }
+        }
+        out.n = live_n;
+      }
       if (out.n > 0 || existing.n > 0 || nsnap > 0 || had_corrupt_index) {
         st.entries_written = (uint64_t)out.n;
         if (qe_idx_encode_write(path_copy, ns_id, out.items, out.n) != 0) {

@@ -49,6 +49,7 @@ ET_REL = 1
 ET_EXEC = 2
 EM_X86_64 = 62
 EM_AARCH64 = 183
+EM_RISCV = 243
 SHT_SYMTAB = 2
 SHN_UNDEF = 0
 
@@ -294,7 +295,7 @@ def check_shared_executable(path: Path, machine: int):
     if "__lang_rt_str_concat" not in syms:
         fail(f"{path.name}: missing ABI-specific __lang_rt_str_concat shim")
     allowed_local = {"__lang_rt_str_eq", "__lang_rt_str_cmp"}
-    if machine == EM_AARCH64:
+    if machine in (EM_AARCH64, EM_RISCV):
         allowed_local.add("__lang_rt_init")
     for name, (shndx, _info) in syms.items():
         if shndx == SHN_UNDEF or not name.startswith("__lang_rt_"):
@@ -486,7 +487,8 @@ def test_object_symbols(tmp: Path):
     }
     for backend, machine in (("direct", EM_X86_64),
                              ("fast", EM_X86_64),
-                             ("arm64", EM_AARCH64)):
+                             ("arm64", EM_AARCH64),
+                             ("riscv64", EM_RISCV)):
         obj = tmp / f"probe_{backend}.o"
         must_run([harness, backend, src, obj])
         e_type, e_machine, syms = parse_elf64_symbols(obj)
@@ -498,7 +500,7 @@ def test_object_symbols(tmp: Path):
             if name in defined:
                 fail(f"{backend} object: inline helper {name} defined")
         allowed = {"__lang_rt_str_eq", "__lang_rt_str_cmp"}
-        if backend == "arm64":
+        if backend in ("arm64", "riscv64"):
             allowed.add("__lang_rt_init")
         bad = sorted(n for n in defined
                      if n.startswith("__lang_rt_") and n not in allowed)
@@ -638,6 +640,89 @@ def test_arm64(tmp: Path):
                  f"\nshared={ts.stdout!r}")
 
 
+def riscv64_tools():
+    asm = shutil.which("clang")
+    qemu = (shutil.which("qemu-riscv64-static")
+            or shutil.which("qemu-riscv64"))
+    return asm, qemu
+
+
+def test_riscv64(tmp: Path):
+    asm, qemu = riscv64_tools()
+    if not asm or not qemu:
+        print("test_riscv64: prerequisites (clang/qemu-riscv64) unavailable")
+        return
+    hello = tmp / "hello_riscv64.lore"
+    hello.write_text(HELLO_SRC)
+    abi = tmp / "abi_riscv64.lore"
+    abi.write_text(ABI_SRC)
+
+    inline = tmp / "riscv64_inline"
+    explicit_inline = tmp / "riscv64_inline_explicit"
+    must_run([LANG, "build", "--backend=riscv64", hello, "-o", inline])
+    must_run([LANG, "build", "--backend=riscv64", "--runtime=inline", hello,
+              "-o", explicit_inline])
+    if inline.read_bytes() != explicit_inline.read_bytes():
+        fail("riscv64: --runtime=inline changed standalone output")
+    inline_syms = check_elf_symbols(inline, EM_RISCV, expect_runtime=False)
+    if "lang_rt_task_spawn" in inline_syms:
+        fail("riscv64: inline output unexpectedly exports shared runtime "
+             "symbols")
+
+    shared = tmp / "riscv64_shared"
+    res = build_shared(hello, shared, "riscv64")
+    if res.returncode != 0:
+        fail(f"riscv64 shared build failed: {res.stderr}")
+    check_shared_executable(shared, EM_RISCV)
+    out_inline = must_run([qemu, inline])
+    out_shared = must_run([qemu, shared])
+    if out_shared.stdout != out_inline.stdout:
+        fail(f"riscv64 shared stdout mismatch\ninline={out_inline.stdout!r}"
+             f"\nshared={out_shared.stdout!r}")
+
+    abi_out = tmp / "riscv64_abi"
+    must_run([LANG, "build", "--backend=riscv64", "--runtime=shared", abi,
+              "-o", abi_out])
+    check_shared_executable(abi_out, EM_RISCV)
+    rr = must_run([qemu, abi_out])
+    if rr.stdout != "6\n42\n4\n":
+        fail(f"riscv64 ABI probe stdout {rr.stdout!r}")
+
+    shared2 = tmp / "riscv64_shared_again"
+    must_run([LANG, "build", "--backend=riscv64", "--runtime=shared", hello,
+              "-o", shared2])
+    if shared.read_bytes() != shared2.read_bytes():
+        fail("riscv64: shared runtime build is not deterministic")
+
+    ms = tmp / "riscv64_min_shared"
+    must_run([LANG, "build", "--backend=riscv64", "--runtime=shared",
+              "--min-size", hello, "-o", ms])
+    check_shared_executable(ms, EM_RISCV)
+    if must_run([qemu, ms]).stdout != out_inline.stdout:
+        fail("riscv64: min-size shared output mismatch")
+
+    for tname, tsrc, expect_rc in TRAP_CASES:
+        trap_file = tmp / f"riscv64_{tname}.lore"
+        trap_file.write_text(tsrc)
+        ti_path = tmp / f"riscv64_{tname}_inline"
+        ts_path = tmp / f"riscv64_{tname}_shared"
+        must_run([LANG, "build", "--backend=riscv64", trap_file, "-o", ti_path])
+        must_run([LANG, "build", "--backend=riscv64", "--runtime=shared",
+                  trap_file, "-o", ts_path])
+        ti = run([qemu, ti_path])
+        ts = run([qemu, ts_path])
+        if ti.returncode != expect_rc or ts.returncode != expect_rc:
+            fail(f"riscv64 {tname}: trap exit mismatch inline="
+                 f"{ti.returncode} shared={ts.returncode} "
+                 f"expected={expect_rc}")
+        if ti.stderr != ts.stderr:
+            fail(f"riscv64 {tname}: trap stderr mismatch\n"
+                 f"inline={ti.stderr!r}\nshared={ts.stderr!r}")
+        if ti.stdout != ts.stdout:
+            fail(f"riscv64 {tname}: trap stdout mismatch\n"
+                 f"inline={ti.stdout!r}\nshared={ts.stdout!r}")
+
+
 def main():
     if not LANG.is_file():
         fail(f"missing language compiler binary: {LANG} (run make)")
@@ -653,6 +738,7 @@ def main():
             print("skip: x86-64 shared-runtime execution checks (not x86-64)")
         test_object_symbols(tmp)
         test_arm64(tmp)
+        test_riscv64(tmp)
     print("shared runtime tests: OK")
     return 0
 

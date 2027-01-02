@@ -1,7 +1,7 @@
 import std::net;
 import std::io;
 
-fn main() -> i32 {
+fn main() -> i32 provide { net::Net } {
   net::Ipv4 lo = net::parse_ipv4("127.0.0.1");
   io::write_i32_line(lo.status);
   io::write_bool_line(lo.addr == net::IPV4_LOOPBACK);

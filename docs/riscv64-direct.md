@@ -1,14 +1,15 @@
-# Direct RISC-V 64 Backend (RV64I, Bounded Subset)
+# Direct RISC-V 64 Backend (RV64I + RV64D Scalar Double)
 
 `src/backend/riscv64.{h,c}` and `src/backend/riscv64_direct.{h,c}` implement a
 direct, in-process Linux RISC-V 64 backend for the typed stack-machine IR.
 It consumes a verified `LangIrModule` and emits deterministic RV64I machine
-code without a C compiler, assembler, linker, libc, or CRT. It is selected by
+code (plus scalar double-precision FP instructions for `f64`) without a C
+compiler, assembler, linker, libc, or CRT. It is selected by
 `lang build --backend=riscv64` and supports `--emit=asm|obj|elf` as well as
-freestanding executable builds.
+freestanding executable and optional `--runtime=shared` builds.
 
-This is a bounded production slice, not full-language RISC-V support. The
-Lean `proofs/lean/RiscvElf.lean` emitter remains a separate, handwritten
+This is a production direct backend slice, not a full-language RISC-V proof.
+The Lean `proofs/lean/RiscvElf.lean` emitter remains a separate, handwritten
 validated-program artifact; it is not used by this backend and this backend
 is not covered by the Lean `RiscvElf` proofs.
 
@@ -18,56 +19,111 @@ The backend fails closed with a registered `E0000` diagnostic
 (`direct riscv64 backend: ...`, including function and instruction index)
 for everything outside this subset:
 
-- scalar types `bool`, `i32`, `u32`, `i64`, `u64` and `str` values;
+- scalar types `bool`, `i32`, `u32`, `i64`, `u64`, `f64`, and `str` values;
 - constants, locals, globals (zeroed `.bss`, initializers run through
-  `__lang_init_globals`), function addresses, non-capturing function values
-  in locals/constants/globals (including concrete generic-function value
+  `__lang_rt_init`), function addresses, non-capturing function values in
+  locals/constants/globals (including concrete generic-function value
   instantiation), and indirect calls (`fn.addr` and `call.indirect` using the
-  same `a0..a7` argument ABI, `t0` target, and `jalr ra, 0(t0)`);
+  same argument ABI, including calls with more than eight arguments);
 - checked integer arithmetic (`add`, `sub`, `mul`, `div`, `mod`), bitwise
   operations, shifts with Lang range checks, unary negate/not/bit-not, and
   scalar comparisons; signed overflow and division-by-zero trap with `R0002`
   / `R0003`, and unsigned overflow is checked like the VM;
-- RISC-V 64 `sdivmod`/`udivmod`/`mul128` are emitted as RV64I software
-  helpers (no M/A/F/D/C extension instructions are emitted);
+- `f64` literals, arithmetic (`+`, `-`, `*`, `/`), comparisons (including NaN
+  and signed-zero semantics), negate, parameters/returns, globals, aggregate
+  fields, and `i64`/`u64`/narrow-int/bool/f32/f64 casts with checked cast
+  range traps (`R0002` cast out of range). Hardware scalar double-precision
+  instructions (RV64D) are emitted for `f64`; integer multiply/divide use
+  RV64I software helpers and no RV64M/A/C instructions are emitted by the
+  direct backend;
+- `str` literals, `str_len`, `str_get` (bounds trap `R0001`), string
+  equality/ordering, `str_concat` / `+` concatenation, and `print`/`eprint`;
+- fixed-size arrays (`array.new/get/set`), structs
+  (`struct.new`, `struct.get`, `struct.set`), enums/match (`enum.new`,
+  `enum.tag`, `enum.payload`, packed and unpacked representations), `Box`
+  heap cells (`box.new`, `box.get`, `box.set`, `box.free`),
+  raw pointers and local/global/field/array addresses (`laddr.local`,
+  `laddr.global`, `lfield.addr`, `larray.addr`, `ptr.load`, `ptr.store`, null
+  trap `R0005`),
+  borrowed views (`view.new/get/set/target/index.*` with dangling-view
+  `R0007` and read-only-view `R0008` traps), and nested aggregate values using
+  the IR native heap-cell layout;
+- extern `"C"` calls with scalar/`bool`/`str`/`f64` parameters and returns
+  (LP64 integer/float register and stack argument mapping, C `LangStr`
+  two-word by-value convention, descriptor allocation for returned strings);
+  extern calls whose parameters or return are arrays/structs/enums are
+  rejected fail-closed with `E0000` because C aggregate ABI marshalling is
+  not implemented in this backend;
 - control flow (`label`, `jmp`, conditional branches, `dup`, `pop`), user
-  function calls with up to eight arguments (first eight in `a0..a7`), and
-  recursion; functions with more than eight parameters or extern calls are
-  rejected;
+  function calls and extern calls with arbitrary argument counts (first eight
+  integer arguments in `a0..a7`, further arguments on the 16-byte-aligned
+  outgoing stack), recursion, and tail calls;
 - casts between `bool`/integer types (including narrow `i8/u8/i16/u16`
   target kinds and the `unchecked` truncating-cast flag), checked narrowing
   traps with `R0002`;
-- string literals, `str_len`, `str_get` (bounds trap `R0001`), string
-  equality/ordering, and `print_str`/`eprint_str`;
 - print builtins (`print_str`, `print_i32`, `print_i64`, `print_u32`,
   `print_u64`, `print_bool`, `print_nl`, `eprint_str`, `eprint_nl`), `assert`
   (exit 1), runtime contract checks (`R0004`), and `os_exit`;
-- raw Linux RISC-V syscalls: `write` (number 64) and `exit_group` (number 94),
-  16-byte aligned stack at process entry, and `_start` calling
-  `__lang_rt_init`, the global initializer (if present), and `main`.
+- raw Linux RISC-V syscalls: `write` (number 64), `exit_group` (number 94),
+  and `mmap` (number 222) for the inline bump allocator, 16-byte aligned
+  stack at process entry, and `_start` calling `__lang_rt_init`, the global
+  initializer (if present), and `main`.
 
-Explicitly rejected with `E0000` (no silent fallback or best-effort output):
-`f64` values/arithmetic/casts/comparisons, arrays, structs, enums/match,
-boxes/ownership heap values, pointers/views/unchecked memory operations,
-string concatenation (`+` or `str_concat`), other OS builtins, extern
-functions, and functions/calls with more than eight arguments. Function
-values themselves are supported for the scalar/`str` ABI (up to eight
-parameters); function values stored in unsupported aggregates or with `f64`
-signatures fail through those aggregate/`f64` diagnostics.
+Explicitly rejected fail-closed with `E0000` (no silent fallback or
+best-effort output): closures/captures and methods as values
+(frontend-rejected), extern aggregate ABI shapes, and all other OS builtins
+except `os_exit` (for example `os_cwd`, file/process/network builtins; use a
+frontend/runtime path that supports them). Struct/array/enum/Box/view/pointer
+operations and `f64` are no longer rejected.
+
+## Shared runtime mode and linker integration
+
+`lang build --backend=riscv64 --runtime=shared` (or `--link-runtime`) emits a
+shared-ABI object and links it through the built-in RISC-V ELF linker with
+`src/runtime/librt_riscv64.S` (ABI v6, 220 exported `lang_rt_*` symbols) plus
+a fixed-name RISC-V adapter object for the descriptor-to-`LangStr`
+`__lang_rt_str_concat` shim. In shared mode:
+
+- print/alloc/free/assert/bounds/trap/checked signed arithmetic/division/
+  string length calls resolve to `lang_rt_*`; the adapter provides
+  `__lang_rt_str_concat`; `__lang_rt_init` and memory-only
+  `__lang_rt_str_eq`/`__lang_rt_str_cmp` remain local object helpers;
+- inline allocator/print/string-concat helper definitions are omitted so the
+  final executable defines no duplicate helpers and exports the full runtime
+  symbol surface;
+- internal software multiply/divide helpers use `lang_rv_*` names instead of
+  `__lang_rt_*`;
+- trap messages, exit codes, stdout/stderr, and deterministic byte output
+  match inline mode; `--min-size` (section GC/ICF) is supported;
+- the runtime source is assembled with `clang --target=riscv64-linux-gnu
+  -march=rv64ima -mabi=lp64` (or `riscv64-linux-gnu-as`) and linked by the
+  built-in RISC-V static linker, so no external RISC-V `ld`/`lld` is needed.
+
+`src/runtime/librt_riscv64.S` uses raw Linux RISC-V syscalls, `rv64ima`
+baseline atomics, `tp`-based thread control blocks, and implements the ABI v6
+runtime surface (checked arithmetic/strings/allocator/frames/atomics/futexes,
+threads/mutexes/rwlocks/condvars/once/channels/tasks/timers, and OS helpers).
+`tests/runtime/test_librt_riscv64.py` checks exact 220-symbol parity, no
+undefined symbols, and executes a freestanding C selftest plus trap modes
+under QEMU; `tests/runtime/test_shared_runtime.py` checks inline/shared
+output parity, ABI probe calls, determinism, `--min-size`, and trap parity.
 
 ## Value model and frame layout
 
 Every local, global, argument, and operand-stack slot is one 64-bit word.
-`i32` values are canonical sign-extended 32-bit values, `u32` values are
-zero-extended 32-bit values, `bool` is `0`/`1`, and `str` is a pointer to a
-16-byte `{data,len}` descriptor. `s0` is the frame pointer (preserved), `ra`
-is saved at `8(sp)`, `sp` is 16-byte aligned at every call, and operand stack
-slots live below the saved frame. Temporary registers are caller-saved
+`i32` values are canonical sign-extended 32-bit values, `u32`/`u16`/`u8`
+values are zero-extended, `bool` is `0`/`1`, `f64` values are raw IEEE-754
+double bit patterns, `str` is a pointer to a 16-byte `{data,len}` descriptor,
+and aggregate values are pointers to heap cells allocated through
+`__lang_rt_alloc` / `lang_rt_alloc`. `s0` is the frame pointer (preserved),
+`ra` is saved at `8(sp)`, `sp` is 16-byte aligned at every call, and operand
+stack slots live below the saved frame. Temporary registers are caller-saved
 `t0..t6` plus `a0..a7`; no callee-saved register other than `s0` is touched.
+Tail calls reload the saved return address before tearing down the frame.
 
 ## Output forms
 
-- `--emit=asm`: deterministic GAS-style RV64I listing with `.text`,
+- `--emit=asm`: deterministic GAS-style RV64I/RV64D listing with `.text`,
   `.rodata`, `.bss`, and `.note.GNU-stack` (readable/auditable; no external
   assembler is needed to build).
 - `--emit=obj`: deterministic ELF64 `ET_REL` `EM_RISCV` object with
@@ -75,12 +131,12 @@ slots live below the saved frame. Temporary registers are caller-saved
   `.shstrtab`, and `.note.GNU-stack`, plus non-alloc DWARF v4 `.debug_line`,
   `.debug_info`, `.debug_abbrev`, `.debug_str`, `.eh_frame` and their
   `.rela.debug_line`/`.rela.debug_info`/`.rela.eh_frame` relocation sections.
-  Symbol fixups become `R_RISCV_JAL`, `R_RISCV_HI20`, and
-  `R_RISCV_LO12_I` relocations; debug address/reference fixups use
-  `R_RISCV_64` and `R_RISCV_32`. These objects link through the built-in
-  RISC-V ELF linker (`lang link --target=riscv64...`), including relocatable
-  round-trips, PIE/shared outputs for compatible PIC objects, and emulator
-  execution.
+  Symbol fixups become `R_RISCV_JAL`, `R_RISCV_HI20`, and `R_RISCV_LO12_I`
+  relocations; debug address/reference fixups use `R_RISCV_64` and
+  `R_RISCV_32`. Undefined extern/global references are emitted as global
+  undefined symbols. These objects link through the built-in RISC-V ELF
+  linker (`lang link --target=riscv64...`), including relocatable
+  round-trips and PIE/shared outputs for compatible PIC/relocatable inputs.
 - `--emit=elf` / executable build: deterministic freestanding ELF64
   `ET_EXEC` `EM_RISCV` image at base `0x400000` with an R+X `PT_LOAD`
   (headers, `.text`, `.rodata`), and when globals/string descriptors exist a
@@ -135,6 +191,11 @@ int direct_riscv64_emit_asm(const LangIrModule *mod, FILE *out,
                             LangIrIssueList *issues);
 int direct_riscv64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
                                size_t *out_len, LangIrIssueList *issues);
+int direct_riscv64_emit_object_runtime(const LangIrModule *mod,
+                                       int include_startup,
+                                       int shared_runtime,
+                                       uint8_t **out_buf, size_t *out_len,
+                                       LangIrIssueList *issues);
 int direct_riscv64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                                    size_t *out_len, LangIrIssueList *issues);
 int direct_riscv64_analyze_module(const LangIrModule *mod,
@@ -145,27 +206,28 @@ void direct_riscv64_free(uint8_t *buf);
 Build wrappers in `src/build/build.h`: `lang_emit_riscv64_{asm,obj,elf}_file_opts_path`
 and `lang_build_riscv64_file_runtime`.
 
-`--target=riscv64` and `--target=riscv64-linux-gnu` are now accepted for
+`--target=riscv64` and `--target=riscv64-linux-gnu` are accepted for
 `lang build` (selecting this direct backend) and for `lang link` (enforcing
 `EM_RISCV` inputs and selecting the built-in RISC-V linker). Matching
 `--target=riscv64...` may be combined with `--backend=riscv64`; mismatched
-targets (for example `--backend=riscv64 --target=aarch64` or an x86-64 input
-under `--target=riscv64-linux-gnu`) fail loudly with exit 2. `--emit=pie` and
-`--emit=shared` remain rejected for the direct `--backend=riscv64` encoder
-itself, and `--runtime=shared` is still unsupported (no RISC-V shared
-runtime); however the built-in linker supports RISC-V static ET_EXEC/static
-PIE/shared/dynamic/relocatable output for compatible objects (see
-`docs/link-pipeline.md`). Linking extra object/archive inputs with
-`--backend=riscv64` uses the built-in linker; multiple direct backend
-objects each define the runtime helpers and therefore report duplicate
-definitions if linked together. `--emit=ir`/`--emit=ir-json` remain available
+targets fail loudly with exit 2. `--emit=pie` and `--emit=shared` remain
+rejected for the direct `--backend=riscv64` encoder itself, while
+`--runtime=shared` is supported and the built-in linker supports RISC-V
+static ET_EXEC/static PIE/shared/dynamic/relocatable output for compatible
+objects (see `docs/link-pipeline.md`). Linking extra
+object/archive inputs with `--backend=riscv64` uses the built-in linker;
+multiple inline-mode direct objects each define their own runtime helpers and
+therefore report duplicate definitions if linked together (use shared-mode
+objects or a single object). `--emit=ir`/`--emit=ir-json` remain available
 as backend-independent IR inspection modes.
 
 `lang build --backend=llvm --target=riscv64[‑linux-gnu]` supports
 `--emit=obj|asm|ir` via clang with `--target=riscv64-linux-gnu -march=rv64i
 -mabi=lp64` (RV64I without compressed instructions, so it produces no RVC
-relocations). LLVM executable/shared output is fail-closed because no verified
-RISC-V shared runtime is shipped.
+relocations). LLVM executable/shared output remains fail-closed because the
+RISC-V runtime assembly uses non-PIC absolute data relocations and there is
+no dynamic-loader execution receipt; use the direct backend with
+`--runtime=shared` for freestanding RISC-V executables.
 
 ## Verification and testing
 
@@ -176,60 +238,65 @@ DWARF line/info/abbrev/str/eh_frame sections, CFI records, `.eh_frame_hdr`
 search table, and `.rela.debug_*` RISC-V relocation metadata with Python
 and `readelf --debug-dump=...`, checks determinism and E0000 rejection
 diagnostics, and executes emitted ELF64 images on an independent Python
-RV64I ELF loader/emulator (`ecall` `write`/`exit_group`, segments, stack,
-registers, RV64I decoding). It compares stdout/exit/stderr to expected
-results and to `lang run` on 22 programs at `-O0` and `-O1` (including
-hello, recursion, loops, globals, strings, scalar arithmetic, casts,
-contracts, asserts, and overflow/divide/cast/shift traps). It also checks
-matching `--target=riscv64`/`riscv64-linux-gnu` build and object selection.
+RV64I+RV64D ELF loader/emulator (syscalls `write`/`exit_group`/`mmap`,
+segments, stack, registers, RV64I integer/control/load/store, and scalar
+double FP instructions). It compares stdout/exit/stderr to expected results
+and to `lang run` on 23 programs at `-O0` and `-O1` (including hello,
+recursion, loops, globals, strings, string formatting, scalar arithmetic,
+casts, contracts, asserts, overflow/divide/cast/shift traps, arrays,
+structs, enums/match, Box cells, borrowed views, raw pointers, string
+concatenation, >8 arguments, and `f64` arithmetic/casts/aggregates), and
+checks matching `--target=riscv64`/`riscv64-linux-gnu` build selection.
 `tests/build/test_riscv64_link.py` covers the built-in linker: handcrafted
 relocations for static ET_EXEC/PIE/shared/relocatable output, emulator
 execution, determinism, machine-mismatch and unsupported/overflow relocation
-diagnostics, direct object linking with merged/relocated DWARF and
-`.eh_frame_hdr`, relocatable debug-section round-trips, fail-closed rejection
-of unsupported RISC-V debug relocations, RISC-V TLS Variant I multi-object
-local-exec/initial-exec/general-dynamic static+PIE execution, relocatable TLS
-round-trips, shared TLS dynamic tables, and TLSDESC/shared-LE/non-TLS/
-malformed negative diagnostics, plus LLVM RISC-V object/assembly target
-selection. No `qemu-riscv64` is required (execution uses the independent
-emulator; `qemu-riscv64-static` is also exercised when present). Run:
+diagnostics, direct object linking (including a linked aggregate/f64/Box/
+view program executed on the emulator and QEMU), merged/relocated DWARF and
+`.eh_frame_hdr`, relocatable debug round-trips, fail-closed RISC-V debug
+relocations, RISC-V TLS Variant I multi-object local-exec/initial-exec/
+general-dynamic static+PIE execution, relocatable TLS round-trips, shared
+TLS dynamic tables, TLSDESC/shared-LE/non-TLS/malformed negative diagnostics,
+and LLVM RISC-V object/assembly target selection.
+`tests/runtime/test_librt_riscv64.py` checks the 220-symbol RISC-V runtime
+against `librt.h`, assembles it, links freestanding C selftests with the
+built-in linker, and executes them under QEMU. `tests/runtime/
+test_shared_runtime.py` checks direct RISC-V inline/shared parity, ABI probe
+calls, determinism, `--min-size`, symbols, and traps. Run:
 
 ```sh
 python3 tests/backend/test_riscv64_direct.py
 python3 tests/build/test_riscv64_link.py
+python3 tests/runtime/test_librt_riscv64.py
+python3 tests/runtime/test_shared_runtime.py
 make riscv64-test
 ```
 
-## Known limitations (tracked in `task.md` BE-20/BE-21/BE-22)
+## Known limitations (tracked in `task.md` BE-20/BE-21/BE-22/BE-24)
 
-- The direct RV64I backend still has no arrays, structs, enums/match, boxes,
-  pointers/views, `f64`, string concatenation, generic aggregate lowering,
-  extern/FFI calls, or more than eight arguments. Non-capturing scalar/`str`
-  function values and indirect calls are supported; closures/captures and
-  methods as values remain frontend-rejected.
-- No shared `librt` RISC-V runtime, so `--backend=riscv64 --runtime=shared`,
-  direct `--emit=pie|shared`, and LLVM RISC-V executable/shared links are
-  rejected; RISC-V `ir-json`/Lean lowering paths are not implemented.
-  The built-in linker supports RISC-V static
-  ET_EXEC/PIE/shared/dynamic/relocatable output for the documented relocation
-  subset, including TLS Variant I local-exec/initial-exec/general-dynamic/
-  local-dynamic (`R_RISCV_TPREL_*`, `TLS_GOT_HI20`, `TLS_GD_HI20`, `.tdata`/
-  `.tbss` merge, `PT_TLS`, and dynamic `DTPMOD64`/`DTPREL64`/`TPREL64`
-  relocations with `DF_STATIC_TLS` in shared output); `--lazy` binding and
-  RISC-V TLSDESC relocations are unsupported and fail closed explicitly.
-  RISC-V shared/dynamic output is structurally validated (no RISC-V
-  dynamic-loader runtime execution receipt). The direct backend has no
-  source-level thread-local global surface (TLS is outside the safe-language
-  surface) and emits no TLS sections; handcrafted/clang TLS ET_REL objects
-  link and execute as documented in `docs/link-pipeline.md`.
-- DWARF is bounded to `.debug_line`/`.debug_info`/`.debug_abbrev`/
-  `.debug_str` plus `.eh_frame`/`.eh_frame_hdr`: no `.debug_loc`, no
-  allocated unwind/personality tables, no `__lang_bt_meta` backtrace table,
-  and no strip-debug CLI flag; lexical blocks conservatively span the
-  whole user function.
-- The independent emulator validates the emitted instruction subset rather
-  than replacing native Linux kernel execution; no `qemu-riscv64` execution
-  receipt is recorded in this environment.
+- The direct backend still rejects other OS/process/network builtins,
+  closures/captures, methods as values, and extern aggregate ABI shapes
+  (all fail closed with `E0000`). DWARF/CFI remains bounded as documented
+  above (no `.debug_loc`, allocated unwind, or LBT1 metadata).
+- Direct `--emit=pie|shared` PIC object emission is not implemented (the
+  encoder emits absolute `HI20`/`LO12_I` data addresses); use objects from a
+  PIC producer with the built-in linker for PIE/shared/dynamic outputs. The
+  built-in linker supports RISC-V static ET_EXEC/PIE/shared/dynamic/
+  relocatable output for the documented relocation subset, including TLS
+  Variant I local-exec/initial-exec/general-dynamic/local-dynamic; `--lazy`
+  binding and RISC-V TLSDESC relocations remain unsupported and fail closed
+  explicitly. RISC-V shared/dynamic output is structurally validated by
+  readelf/emulator tests but has no dynamic-loader execution receipt (no
+  RISC-V dynamic loader is installed in this environment).
+- `src/runtime/librt_riscv64.S` targets `rv64ima` (baseline integer,
+  multiply/divide, and atomics for locks/atomics; scalar double FP for `f64`
+  callers). It is validated by symbol/readelf checks and QEMU execution of
+  freestanding C selftests, not by a full x86-64/AArch64-equivalent
+  concurrency/race stress suite, and has no formal refinement proof.
+- LLVM RISC-V executable/shared linking remains fail-closed; only
+  object/assembly/IR emission is supported. No qemu-riscv64 receipt is
+  required for the Python-emulator direct tests, but QEMU is exercised for
+  the linked extended-feature and shared-runtime programs in this
+  environment.
 - No machine-checked refinement between the production C backend and the
   Lean RISC-V semantics/encoder (`RiscvEncode`/`RiscvDecode`/`RiscvSemantics`/
   `RiscvElf` remain separate).

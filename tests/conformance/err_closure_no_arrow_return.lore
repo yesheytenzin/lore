@@ -1,0 +1,6 @@
+// test: a block-bodied closure without a return type is void and cannot return a value
+// expect-error: E0200
+fn main() -> i32 {
+  fn(i32) -> i32 f = |x: i32| { return x; };
+  return f(1);
+}

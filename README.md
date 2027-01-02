@@ -34,7 +34,8 @@ language and documentation use the name Lore.
     driver/                incremental multi-file check: package/module graph,
                            import cycles/missing imports, store-backed cache
                            with body-vs-signature interface invalidation
-    vm/                    tree-walking VM (`lang run`): functions/recursion,
+    vm/                    optional legacy tree-walking VM (`lang run --vm`,
+                           built with `make WITH_VM=1`): functions/recursion,
                            scalars, loops, arrays, structs/enums/match, defer,
                            print builtins, traps R0001-R0005 (exit 101), contract checks
     check/                 ownership/origin/linearity checker: moves, borrows,
@@ -75,7 +76,7 @@ language and documentation use the name Lore.
     frontend/ backend/ build/ lsp/ vm/ verify/ tools/ pkg/ ownership/
     conformance/           self-describing .lore tests (expect-error, expect-trap,
                            expect-lint, expect) + codes/ registry fixtures
-    differential/          VM-vs-native parity harness and corpus
+    differential/          direct-vs-LLVM/native-vs-Lean differential harness and corpus
     fuzz/                  deterministic mutation fuzz + property generator/
                            shrinker harnesses, self-tests, seed corpus
   benchmarks/
@@ -137,7 +138,7 @@ build/lang version --json
 build/lang check tests/conformance/hello.lore --json
 build/lang check <package-dir>                  # incremental multi-file check
 build/lang own tests/ownership/err_use_after_move.lore
-build/lang run tests/vm/hello.lore              # VM; traps exit 101
+build/lang run tests/vm/hello.lore              # native direct; traps exit 101
 build/lang build tests/vm/fib.lore -o /tmp/fib  # IR verify -> direct x86-64 ELF
 build/lang build --emit=ir tests/vm/hello.lore
 build/lang verify tests/verify/proved.lore --list
@@ -150,7 +151,7 @@ build/lang pkg fetch --offline tests/pkg/fixtures/basic/root
 build/lang lsp --stdio
 build/lang test tests/conformance
 build/lang test --list tests/conformance/hello.lore
-build/lang test --changed --engine=native tests/conformance/hello.lore
+build/lang test --changed tests/conformance/hello.lore
 build/lang qe-demo --json
 ```
 
@@ -195,7 +196,7 @@ tests plus TSan with both clang and gcc).
 - [x] frontend: lexer/AST/parser/type checker, human + JSON diagnostics, `lang check`
 - [x] incremental multi-file driver: package/module graph, store cache, interface invalidation
 - [x] ownership/origin/linearity checker: E0301–E0306, `lang own`
-- [x] VM interpreter (`lang run`): traps R0001–R0005, exit 101
+- [x] `lang run` native direct execution (traps exit 101); optional legacy VM via `--vm`/`LANG_ENGINE=vm` with `make WITH_VM=1`
 - [x] IR + verifier + direct x86-64/ARM64 backends, copy-and-patch fast backend (549 templates, 4-reg cache), and LLVM release pipeline (`lang build`, `--backend=direct|arm64|fast|llvm|riscv64`, `--target=x86_64|aarch64|riscv64`, `--emit=ir|asm|obj|elf|pie`, `--min-size`, `--lto`, PGO/AutoFDO/BOLT, `lang link`)
 - [x] contract/refinement verifier (`lang verify`): obligations + interval/linear analysis + waivers
 - [x] tools: fmt, lint (W0101 + suppression), fix (`unused-value`, `format`, `all`)
@@ -208,7 +209,7 @@ tests plus TSan with both clang and gcc).
 - [x] in-language stdlib (`stdlib/`: prelude, core, math, text, collections, io, testing) imported as namespaced modules (`import std::math; math::gcd_i32(...)`) and tested on VM + native build
 - [x] module linking in VM + build: recursive `std::*` and relative imports, cycle/missing diagnostics, reachable-function lowering
 - [x] 35 reserved keywords; primitive type names (`i32`, `str`, ...) are prelude type identifiers; `as` casts and `unchecked "reason" { ... }` blocks run on VM + native build
-- [x] `lang doc` (doc-comment check + Markdown), `lang audit` (unchecked/extern/raw-ptr/waiver scan), `lang test` (in-language tests on VM/native direct engine with `--engine`, reachability-based `--list`/`--changed` receipts and `--all`), `lang bench` (scale gate)
+- [x] `lang doc` (doc-comment check + Markdown), `lang audit` (unchecked/extern/raw-ptr/waiver scan), `lang test` (in-language tests on native direct by default; legacy VM opt-in via `--vm`/`--engine=vm` with `make WITH_VM=1`; reachability-based `--list`/`--changed` receipts and `--all`), `lang bench` (scale gate)
 - [x] compile-scale gate (`benchmarks/scale/scale_gate.py`): cold/warm/leaf-edit check receipts, quick/standard/full modes
 - [~] small runtime/memory/startup/binary-size parity harness (`benchmarks/runtime/runtime_bench.py`, `docs/runtime-bench.md`): 5 languages, 4 workloads, exact stdout parity, median/p95/RSS/binary sizes, status JSON, and honest budget checks; baseline does not beat Rust/C on runtime/RSS, while `hello --min-size` is 248 B (<= 4096 B target, single R+X PT_LOAD) and the binary-size budget claim passes
 - [x] `make gate` running all of the above via `scripts/gate.sh`

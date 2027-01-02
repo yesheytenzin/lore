@@ -36,6 +36,11 @@ int direct_riscv64_emit_asm(const LangIrModule *mod, FILE *out,
                             LangIrIssueList *issues);
 int direct_riscv64_emit_object(const LangIrModule *mod, uint8_t **out_buf,
                                size_t *out_len, LangIrIssueList *issues);
+int direct_riscv64_emit_object_runtime(const LangIrModule *mod,
+                                       int include_startup,
+                                       int shared_runtime,
+                                       uint8_t **out_buf, size_t *out_len,
+                                       LangIrIssueList *issues);
 int direct_riscv64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                                    size_t *out_len, LangIrIssueList *issues);
 int direct_riscv64_analyze_module(const LangIrModule *mod,
