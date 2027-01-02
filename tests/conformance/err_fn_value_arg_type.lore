@@ -1,0 +1,7 @@
+// test: indirect call argument type mismatch is E0200
+// expect-error: E0200
+fn f(x: i32) -> i32 { return x; }
+fn main() -> i32 {
+  fn(i32) -> i32 g = f;
+  return g("bad");
+}

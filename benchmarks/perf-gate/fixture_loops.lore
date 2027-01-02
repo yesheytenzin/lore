@@ -1,0 +1,183 @@
+// Focused no-regression fixture exercising the array-view sort, f64 matrix
+// multiply, and streaming hash/string patterns added to the runtime corpus.
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_u64(x: u64);
+extern "lang" fn print_nl();
+
+const SN: i32 = 32;
+const MN: i32 = 16;
+
+const ZERO_U64: u64[32] = [
+  0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+  0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+  0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64,
+  0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64
+];
+
+const ZERO_F64: f64[256] = [
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+  0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
+];
+
+fn fill(a: view mut [u64], x_in: u64) -> u64 {
+  u64 x = x_in;
+  i32 i = 0;
+  while i < SN {
+    x = (x * 1103515245u64 + 12345u64) % 2147483647u64;
+    a[i as usize] = x % 100000u64;
+    i = i + 1;
+  }
+  return x;
+}
+
+fn sift(a: view mut [u64], start: i32, end: i32) {
+  i32 root = start;
+  while true {
+    i32 child = root * 2 + 1;
+    if child > end { return; }
+    i32 swap_i = root;
+    if a[swap_i as usize] < a[child as usize] { swap_i = child; }
+    if child + 1 <= end && a[swap_i as usize] < a[(child + 1) as usize] {
+      swap_i = child + 1;
+    }
+    if swap_i == root { return; }
+    u64 t = a[root as usize];
+    a[root as usize] = a[swap_i as usize];
+    a[swap_i as usize] = t;
+    root = swap_i;
+  }
+}
+
+fn heap_sort(a: view mut [u64], n: i32) {
+  i32 start = n / 2 - 1;
+  while start >= 0 {
+    sift(a, start, n - 1);
+    start = start - 1;
+  }
+  i32 end = n - 1;
+  while end > 0 {
+    u64 t = a[0usize];
+    a[0usize] = a[end as usize];
+    a[end as usize] = t;
+    end = end - 1;
+    sift(a, 0, end);
+  }
+}
+
+fn sum_u64(a: view [u64]) -> u64 {
+  u64 s = 0u64;
+  i32 i = 0;
+  while i < SN {
+    s = s + a[i as usize];
+    i = i + 1;
+  }
+  return s;
+}
+
+fn fill_matrix(a: view mut [f64], b: view mut [f64], r: u64) {
+  i32 i = 0;
+  while i < MN {
+    i32 j = 0;
+    while j < MN {
+      u64 av = ((i as u64) * 31u64 + (j as u64) * 17u64 + r * 13u64 + 7u64) % 89u64;
+      u64 bv = ((i as u64) * 19u64 + (j as u64) * 29u64 + r * 7u64 + 21u64) % 83u64;
+      a[(i * MN + j) as usize] = av as f64;
+      b[(i * MN + j) as usize] = bv as f64;
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+}
+
+fn mat_checksum(a: view [f64], b: view [f64], c: view mut [f64]) -> i64 {
+  i32 i = 0;
+  while i < MN {
+    i32 j = 0;
+    while j < MN {
+      f64 s = 0.0;
+      i32 k = 0;
+      while k < MN {
+        s = s + a[(i * MN + k) as usize] * b[(k * MN + j) as usize];
+        k = k + 1;
+      }
+      c[(i * MN + j) as usize] = s;
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  i64 acc = 0i64;
+  i = 0;
+  while i < MN * MN {
+    acc = (acc + (c[i as usize] as i64)) % 1000000007i64;
+    i = i + 1;
+  }
+  return acc;
+}
+
+fn hash_mix(seed: u64, n: u64) -> u64 {
+  u64 x = seed;
+  u64 h = 2166136261u64;
+  u64 i = 0u64;
+  while i < n {
+    x = (x * 1103515245u64 + 12345u64) % 2147483647u64;
+    h = ((h ^ (x & 255u64)) * 16777619u64) & 4294967295u64;
+    i = i + 1u64;
+  }
+  return h;
+}
+
+fn main() -> i32 {
+  u64[32] a = ZERO_U64;
+  f64[256] m = ZERO_F64;
+  f64[256] n = ZERO_F64;
+  f64[256] c = ZERO_F64;
+  u64 acc = 0u64;
+  u64 x = 11u64;
+  u64 r = 0u64;
+  while r < 8u64 {
+    x = fill(&mut a, x);
+    heap_sort(&mut a, SN);
+    acc = (acc * 1000003u64 + sum_u64(&a)) % 1000000007u64;
+    fill_matrix(&mut m, &mut n, r);
+    i64 cell_acc = mat_checksum(&m, &n, &mut c);
+    acc = (acc + (cell_acc as u64)) % 1000000007u64;
+    r = r + 1u64;
+  }
+  print_u64(acc);
+  print_nl();
+  print_i64(mat_checksum(&m, &n, &mut c));
+  print_nl();
+  print_u64(hash_mix(acc, 2000u64));
+  print_nl();
+  return 0;
+}

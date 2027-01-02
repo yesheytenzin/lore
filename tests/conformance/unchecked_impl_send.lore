@@ -1,0 +1,21 @@
+// test: unchecked impl opts pointer-bearing types into Send/Share after proof
+// expect-exit: 0
+trait Worker: Send { fn work() -> i32; }
+struct Holder { n: i32, p: ptr[i32] }
+unchecked "tested wrapper: pointer is never dereferenced across threads" requires 1 == 1 impl Send for Holder {}
+unchecked "tested wrapper: immutable pointer payload" requires 2 > 1 impl Share for Holder {}
+unchecked "tested marker supertrait with safe method body" requires 3 > 2 impl Worker for Holder {
+  fn work() -> i32 { return self.n; }
+}
+fn need_send[T: Send](x: T) -> T { return x; }
+fn need_share[T: Share](x: T) -> T { return x; }
+fn via_worker[T: Worker](x: T) -> i32 { return x.work(); }
+fn main() -> i32 {
+  Holder a = Holder(3, ptr_null[i32]());
+  Holder b = Holder(4, ptr_null[i32]());
+  Holder c = Holder(5, ptr_null[i32]());
+  Holder s = need_send(a);
+  Holder h = need_share(b);
+  i32 w = via_worker(c);
+  return s.n + h.n + w - 12;
+}

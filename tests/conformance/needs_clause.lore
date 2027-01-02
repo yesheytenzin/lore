@@ -1,5 +1,8 @@
 // test: needs/provide clauses are contextual while `needs`/`provide` remain usable as identifiers
 // expect: ok
+service Clock {}
+service Fs {}
+
 fn helper() needs { Clock, Fs } {
   return;
 }

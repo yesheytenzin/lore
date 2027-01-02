@@ -1,0 +1,4 @@
+schema_version = 1
+name = "hello"
+category = "startup"
+description = "Print a fixed line; measures startup latency and baseline binary size."

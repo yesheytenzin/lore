@@ -1,0 +1,212 @@
+import std::toml;
+import std::text;
+import std::format;
+
+fn show_b(b: bool) {
+  print_bool(b);
+  print_nl();
+}
+
+fn show_schema(doc: str, sc: toml::Schema) {
+  toml::SchemaResult r = toml::validate_schema(doc, sc);
+  print_bool(r.ok);
+  print_str(" ");
+  print_i32(r.code);
+  print_str(" ");
+  print_i32(r.rule);
+  print_str(" ");
+  print_str(r.path);
+  print_str(" ");
+  print_i32(r.offset);
+  print_str(" ");
+  print_i32(r.line);
+  print_str(":");
+  print_i32(r.column);
+  print_nl();
+}
+
+fn show_policy(doc: str, sc: toml::Schema, pol: toml::SchemaPolicy) {
+  toml::SchemaResult r = toml::validate_schema_with_policy(doc, sc, pol);
+  print_bool(r.ok);
+  print_str(" ");
+  print_i32(r.code);
+  print_str(" ");
+  print_i32(r.rule);
+  print_str(" ");
+  print_str(r.path);
+  print_str(" ");
+  print_i32(r.offset);
+  print_str(" ");
+  print_i32(r.line);
+  print_str(":");
+  print_i32(r.column);
+  print_nl();
+}
+
+fn add1(sc: toml::Schema, rule: toml::SchemaRule) -> toml::Schema {
+  toml::SchemaAdd a = toml::schema_add(sc, rule);
+  assert(a.ok);
+  return a.schema;
+}
+
+fn merge_show(a: toml::Schema, b: toml::Schema, policy: i32) {
+  toml::SchemaMergeResult m = toml::schema_merge(a, b, policy);
+  print_bool(m.ok);
+  print_str(" ");
+  print_i32(m.code);
+  print_str(" ");
+  print_i32(m.index);
+  print_str(" ");
+  print_i32(toml::schema_count(m.schema));
+  print_nl();
+}
+
+fn main() -> i32 {
+  // String enums.
+  str[3] colors = ["red", "green", "blue"];
+  toml::Schema en = toml::schema_new();
+  en = add1(en, toml::schema_string_enum("color", true, &colors, 3));
+  show_schema("color = \"green\"\n", en);
+  show_schema("color = \"yellow\"\n", en);
+  show_schema("color = 7\n", en);
+  toml::Schema bad_en = toml::schema_new();
+  bad_en = add1(bad_en, toml::schema_string_enum("color", true, &colors, -1));
+  show_schema("color = \"red\"\n", bad_en);
+  toml::Schema bad_en2 = toml::schema_new();
+  bad_en2 = add1(bad_en2, toml::schema_string_enum("color", true, &colors, 17));
+  show_schema("color = \"red\"\n", bad_en2);
+
+  // Dynamic keys: wildcard one-segment rule + map length + key regex.
+  str dk = "env.HOME = \"/home\"\nenv.PATH = \"/bin\"\n";
+  toml::Schema dyn = toml::schema_new();
+  dyn = add1(dyn, toml::schema_map_len("env", true, 1, 3));
+  dyn = add1(dyn, toml::schema_string_len("env.*", true, 1, 20));
+  show_schema(dk, dyn);
+  show_schema("env.HOME = \"\"\n", dyn);
+  show_schema("env = { A = \"x\", B = \"y\", C = \"z\", D = \"w\" }\n", dyn);
+  show_schema("env = 1\n", dyn);
+  show_schema("env.HOME = 7\n", dyn);
+  show_schema("other = 1\nenv.HOME = \"ok\"\n", dyn);
+  // Quoted literal "*" key is distinct from bare wildcard.
+  toml::Schema lit = toml::schema_new();
+  lit = add1(lit, toml::schema_int_range("\"*\"", true, 1, 5));
+  show_schema("\"*\" = 3\n", lit);
+  show_schema("\"*\" = 9\n", lit);
+  show_schema("x = 3\n", lit);
+  toml::Schema keys = toml::schema_new();
+  keys = add1(keys, toml::schema_map_key_regex("m", true, "^[a-z]+$", 1, 4));
+  show_schema("[m]\nab = 1\ncd = 2\n", keys);
+  show_schema("[m]\nAb = 1\n", keys);
+  show_schema("[m]\nabcde = 1\n", keys);
+  show_schema("[m]\nab = 1\n", keys);
+
+  // Date/time kind and inclusive date range constraints.
+  toml::Schema dkdate = toml::schema_new();
+  dkdate = add1(dkdate, toml::schema_datetime_kind("dt", true, 3));
+  show_schema("dt = 2024-02-29\n", dkdate);
+  show_schema("dt = 2024-02-29T00:00:00Z\n", dkdate);
+  show_schema("dt = \"2024-02-29\"\n", dkdate);
+  toml::Schema baddate = toml::schema_new();
+  baddate = add1(baddate, toml::schema_datetime_kind("dt", true, 9));
+  show_schema("dt = 2024-02-29\n", baddate);
+  toml::Schema dr = toml::schema_new();
+  dr = add1(dr, toml::schema_date_range("d", true, "2024-01-01", "2024-12-31"));
+  show_schema("d = 2024-06-15\n", dr);
+  show_schema("d = 2023-12-31\n", dr);
+  show_schema("d = 2025-01-01\n", dr);
+  show_schema("d = 2024-06-15T00:00:00Z\n", dr);
+  toml::Schema badd = toml::schema_new();
+  badd = add1(badd, toml::schema_date_range("d", true, "2024-12-31", "2024-01-01"));
+  show_schema("d = 2024-06-15\n", badd);
+  toml::Schema badd2 = toml::schema_new();
+  badd2 = add1(badd2, toml::schema_date_range("d", true, "not-date", "2024-01-01"));
+  show_schema("d = 2024-06-15\n", badd2);
+
+  // Closed-schema unknown key policy and duplicate rule policy.
+  str closed_doc = "name = \"a\"\ncount = 1\nserver.host = \"h\"\n";
+  toml::Schema cs = toml::schema_new();
+  cs = add1(cs, toml::schema_string_len("name", true, 1, 8));
+  cs = add1(cs, toml::schema_int_range("count", false, 0, 10));
+  cs = add1(cs, toml::schema_string_len("server.host", true, 1, 8));
+  show_policy(closed_doc, cs, toml::schema_policy_new());
+  show_policy(closed_doc, cs, toml::schema_policy_closed());
+  show_policy("name = \"a\"\ncount = 1\nserver.host = \"h\"\nserver.port = 9\n", cs, toml::schema_policy_closed());
+  show_policy("name = \"a\"\ncount = 1\nserver.host = \"h\"\n[server]\nport = 9\n", cs, toml::schema_policy_closed());
+  toml::Schema dup = toml::schema_new();
+  dup = add1(dup, toml::schema_string_len("name", true, 1, 8));
+  dup = add1(dup, toml::schema_string_len("name", true, 2, 8));
+  show_policy("name = \"a\"\n", dup, toml::schema_policy_new());
+  toml::SchemaPolicy duprej = toml::SchemaPolicy(toml::SCHEMA_UNKNOWN_ALLOW, toml::SCHEMA_DUP_REJECT);
+  show_policy("name = \"a\"\n", dup, duprej);
+
+  // Merge policies: reject, first, last, combine, conflicts, capacity.
+  toml::Schema ma = toml::schema_new();
+  ma = add1(ma, toml::schema_int_range("n", true, 1, 10));
+  toml::Schema mb = toml::schema_new();
+  mb = add1(mb, toml::schema_int_range("n", true, 5, 20));
+  merge_show(ma, mb, toml::SCHEMA_MERGE_REJECT);
+  merge_show(ma, mb, toml::SCHEMA_MERGE_FIRST);
+  merge_show(ma, mb, toml::SCHEMA_MERGE_LAST);
+  merge_show(ma, mb, toml::SCHEMA_MERGE_COMBINE);
+  toml::SchemaMergeResult mfirst = toml::schema_merge(ma, mb, toml::SCHEMA_MERGE_FIRST);
+  show_schema("n = 7\n", mfirst.schema);
+  toml::SchemaMergeResult mlast = toml::schema_merge(ma, mb, toml::SCHEMA_MERGE_LAST);
+  show_schema("n = 3\n", mlast.schema);
+  toml::SchemaMergeResult mcomb = toml::schema_merge(ma, mb, toml::SCHEMA_MERGE_COMBINE);
+  show_schema("n = 7\n", mcomb.schema);
+  show_schema("n = 3\n", mcomb.schema);
+  show_schema("n = 12\n", mcomb.schema);
+  toml::Schema mc = toml::schema_new();
+  mc = add1(mc, toml::schema_int_range("n", true, 30, 40));
+  merge_show(ma, mc, toml::SCHEMA_MERGE_COMBINE);
+  toml::Schema mk = toml::schema_new();
+  mk = add1(mk, toml::schema_field("n", toml::VALUE_STRING, true));
+  merge_show(ma, mk, toml::SCHEMA_MERGE_COMBINE);
+  toml::Schema en1 = toml::schema_new();
+  en1 = add1(en1, toml::schema_string_enum("c", true, &colors, 2));
+  toml::Schema en2 = toml::schema_new();
+  str[1] green = ["green"];
+  en2 = add1(en2, toml::schema_string_enum("c", true, &green, 1));
+  merge_show(en1, en2, toml::SCHEMA_MERGE_COMBINE);
+  str[1] yellow = ["yellow"];
+  toml::Schema en3 = toml::schema_new();
+  en3 = add1(en3, toml::schema_string_enum("c", true, &yellow, 1));
+  merge_show(en1, en3, toml::SCHEMA_MERGE_COMBINE);
+  toml::Schema full = toml::schema_new();
+  i32 fi = 0;
+  while fi < 32 {
+    str key = text::concat("k", format::i32_to_str(fi));
+    toml::SchemaAdd fa = toml::schema_add(full, toml::schema_any(key, false));
+    assert(fa.ok);
+    full = fa.schema;
+    fi = fi + 1;
+  }
+  toml::Schema extra = toml::schema_new();
+  extra = add1(extra, toml::schema_any("extra", false));
+  merge_show(full, extra, toml::SCHEMA_MERGE_LAST);
+
+  // Canonical serialization and schema-validated serialization round-trip.
+  str unordered = "b = 2\na = { z = 1, y = [true, false] }\n[t2]\nk = \"v\"\n[t1]\nx = 0x10\n";
+  toml::TomlTreeResult ut = toml::parse_tree(unordered);
+  str canon = toml::write_canonical(ut.value);
+  print_str(canon);
+  toml::TomlTreeResult ct = toml::parse_tree(canon);
+  show_b(ct.ok);
+  show_b(toml::write_canonical(ct.value) == canon);
+  show_b(toml::write_canonical(toml::parse_tree("a = 1\na = 2\n").value) == "");
+  toml::Schema ws = toml::schema_new();
+  ws = add1(ws, toml::schema_any("a", true));
+  ws = add1(ws, toml::schema_int_range("b", true, 1, 5));
+  ws = add1(ws, toml::schema_table("t1", true));
+  ws = add1(ws, toml::schema_int_range("t1.x", true, 1, 100));
+  ws = add1(ws, toml::schema_table("t2", true));
+  ws = add1(ws, toml::schema_string_len("t2.k", true, 1, 4));
+  toml::SchemaWriteResult wr = toml::serialize_validated(unordered, ws, toml::schema_policy_new());
+  show_b(wr.ok && wr.code == toml::SCHEMA_OK);
+  show_b(wr.text == canon);
+  toml::SchemaWriteResult wbad = toml::serialize_validated("b = 9\na = 1\nt1.x = 2\nt2.k = \"v\"\n", ws, toml::schema_policy_new());
+  show_b(!wbad.ok && wbad.code == toml::SCHEMA_OUT_OF_RANGE && wbad.text == "");
+  toml::SchemaWriteResult wparse = toml::serialize_validated("b = 1\nb = 2\n", ws, toml::schema_policy_new());
+  show_b(!wparse.ok && wparse.code == toml::SCHEMA_PARSE_ERROR && wparse.parse_code == toml::PARSE_ERR_DUPLICATE_KEY);
+  return 0;
+}

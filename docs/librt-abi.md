@@ -6,22 +6,28 @@ There are two freestanding, raw-syscall assembly implementations of that
 surface: `src/runtime/librt_x64.S` (x86-64, used by the direct x86-64 and
 LLVM backends) and `src/runtime/librt_arm64.S` (AArch64 Linux). Both are
 GNU-as-compatible assembly with no libc, no CRT, no C compiler or C codegen
-path, and both export the same 160 symbols with no undefined symbols.
+path, and both export the same 220 symbols with no undefined symbols.
 
 ABI v6 is a backward-compatible extension of v5: all 143 v5 symbols keep
 their signatures and behavior, and two reclamation entry points are added:
 `lang_rt_str_free` (validated explicit free of heap-owned string buffers
-such as `lang_rt_str_concat` results) and `lang_rt_heap_stats` (fixed
-80-byte allocator/reclamation snapshot). The allocator also keeps per-thread
+such as `lang_rt_str_concat` results), `lang_rt_heap_stats` (fixed
+80-byte allocator/reclamation snapshot), and `lang_rt_heap_alloc_bytes`
+(lock-free cumulative allocated-capacity byte counter used by deterministic
+allocation-byte benchmark probes). The allocator also keeps per-thread
 small-block magazines on both x86-64 and AArch64. The ABI surface is further extended
-additively with 13 `os_*` runtime entry points backing `stdlib/os.lore`
-(described in the Exported symbols section), bringing the current v6 surface
-to 160 symbols. The allocator now keeps a chunk
+additively with 42 `os_*` runtime entry points backing `stdlib/os.lore`
+(described in the Exported symbols section), plus six
+mutex/rwlock embedded-payload entry points and four locked-guard payload
+entry points (`mutex_guard_get/set`, `rwlock_guard_get/set`), bringing the
+current v6 surface to 220 symbols. The allocator now keeps a chunk
 range registry, records coalescing/alloc/free/double-free statistics, makes
 double `lang_rt_free` a safe counted no-op, and string/task cancellation is
 signal-assisted (SIGUSR1 + targeted futex wake handshake) with no periodic
-polling fallback. ABI v6 adds reclamation inspection/ownership APIs only;
-existing programs linked against v5 semantics continue to work.
+polling fallback. ABI v6 adds reclamation inspection/ownership APIs, the
+`os_*` entry points, and the locked-payload mutex/rwlock entry points; all
+are additive, no v5 signature or layout changed, and existing programs linked
+against v5 semantics continue to work.
 
 ABI v5 adds a bounded M:N task scheduler and concurrency support surface:
 tasks no longer map one dedicated OS thread each. The runtime lazily starts
@@ -35,8 +41,8 @@ TCBs are pooled/reused too. v5 also adds explicit graceful
 `lang_rt_task_scheduler_shutdown`, `lang_rt_task_scheduler_workers`, a
 fixed-layout `LangRtTaskStats` snapshot
 (`lang_rt_task_scheduler_stats`), one-shot timer handles
-(`lang_rt_timer_create`/`arm`/`cancel`/`destroy`) dispatched by the worker
-pool, and `lang_rt_task_spawn_delayed`. All ABI v4 symbols, signatures, and
+(`lang_rt_timer_create`/`create_owned`/`arm`/`cancel`/`destroy`/`join`/`join_timeout`/`close`)
+dispatched by the dedicated timer thread and callback helper threads, and `lang_rt_task_spawn_delayed`. All ABI v4 symbols, signatures, and
 join/cancel semantics are preserved; v5 is a breaking bump because
 `task_spawn` no longer has 1:1 OS-thread implementation behavior (tasks can
 share workers, and the scheduler has an explicit lifecycle).
@@ -61,25 +67,27 @@ thread-aware.
 ## ARM64 implementation status
 
 `src/runtime/librt_arm64.S` implements the complete ABI v6 surface for
-AArch64 Linux with full symbol parity (160/160 exported symbols, verified by
+AArch64 Linux with full symbol parity (220/220 exported symbols, verified by
 `tests/runtime/test_librt_arm64.py` against `librt.h`):
 
 | Group | Symbols | Status |
 |---|---|---|
 | ABI identity/control, raw write/print/eprint, traps/fatal/assert, checked bounds/integer ops, strings (incl. `str_free`), frames/backtrace | 42 | Implemented |
-| Heap allocator/realloc/free/stats and memcpy/memset | 6 | Implemented |
+| Heap allocator/realloc/free/stats/allocated-bytes and memcpy/memset | 7 | Implemented |
 | Monotonic timing and sleep (`monotonic_ns`, `sleep_ns`) | 2 | Implemented |
-| OS/process (`os_args_count`, `os_arg`, `os_env`, `os_env_exists`, `os_exit`, `os_cwd`, `os_chdir`, `os_file_exists`, `os_file_read`, `os_file_write`, `os_file_remove`, `os_wall_time_secs`, `os_wall_time_ns`) | 13 | Implemented |
+| OS/process (`os_args_count`, `os_arg`, `os_env`, `os_env_exists`, `os_exit`, `os_cwd`, `os_chdir`, `os_file_exists`, `os_file_read`, `os_file_write`, `os_file_remove`, `os_file_append`, `os_file_size`, `os_file_copy`, `os_mkdir`, `os_rmdir`, `os_rename`, `os_dir_exists`, `os_spawn`, `os_wait`, `os_wall_time_secs`, `os_wall_time_ns`) | 22 | Implemented |
 | 8/16/32/64-bit atomics (load/store/CAS/swap/fetch_add/sub/and/or/xor, ordering validation) | 36 | Implemented |
 | Raw futex wait/wake | 2 | Implemented |
 | Threads (clone-backed spawn/join/join_timeout/cancel/cancelled/yield) | 6 | Implemented |
-| Mutex (create/lock/lock_timeout/trylock/unlock/destroy) | 6 | Implemented |
+| Mutex (create/typed-payload create/get/set/lock/lock_timeout/trylock/unlock/destroy) | 9 | Implemented |
 | Channels (bounded/typed, blocking/try/timeout send/recv, close/destroy, elem_size) | 11 | Implemented |
-| RwLock (read/write lock, trylock, timeout, unlock, destroy) | 10 | Implemented |
+| RwLock (typed-payload create/get/set, read/write lock, trylock, timeout, unlock, destroy) | 13 | Implemented |
 | Condvar (create/wait/wait_timeout/signal/broadcast/destroy) | 6 | Implemented |
 | Once (create/call/destroy) | 3 | Implemented |
 | Tasks + bounded M:N scheduler (spawn/delayed/join/join_timeout/cancel/yield/cancelled, init/workers/stats/shutdown) | 11 | Implemented |
 | Timer handles (create/arm/cancel/destroy) | 4 | Implemented |
+| IPv4 numeric sockets (`os_net_socket/bind/listen/accept/connect/send/recv/sendto/recvfrom/close/local_port`) | 11 | Implemented |
+| IPv6/dual-stack numeric sockets (`os_net_socket6/bind6/connect6/sendto6/recvfrom6`; shared listen/accept/send/recv/close/local_port) | 5 | Implemented |
 
 The AArch64 runtime uses raw Linux AArch64 syscalls (`svc #0`) with the
 AArch64 syscall numbering, `tpidr_el0` as the thread pointer (TCB base,
@@ -98,7 +106,7 @@ assembler/linker and QEMU are available).
 
 ## Versioning and ABI identity
 
-- `LANG_RT_ABI_VERSION` is `5` (`MAJOR` 5, `MINOR` 0) in `librt.h` and
+- `LANG_RT_ABI_VERSION` is `6` (`MAJOR` 6, `MINOR` 0) in `librt.h` and
   `.equ LANG_RT_ABI_VERSION, 6` in `librt_x64.S` and `librt_arm64.S`; all
   three must stay in sync.
   ABI v5 constants include `LANG_RT_TASK_DEFAULT_WORKERS = 4`,
@@ -110,7 +118,8 @@ assembler/linker and QEMU are available).
   `LangRtHeapStats` layout (`+0 chunk_bytes`, `+8 live_bytes`,
   `+16 peak_live_bytes`, `+24 alloc_count`, `+32 free_count`,
   `+40 realloc_count`, `+48 coalesce_count`, `+56 double_free_count`,
-  `+64 chunk_count`, `+72 reserved=0`).
+  `+64 chunk_count`, `+72 reserved=0`), plus
+  `LANG_RT_LOCK_PAYLOAD_MAX = 256` for the mutex/rwlock payload size bound.
 - `uint64_t lang_rt_abi_version(void)` returns the ABI version (in `rax` on
   x86-64, `x0` on AArch64). Linked programs should compare it at startup;
   the self-tests assert the header macro, assembly constants, and runtime
@@ -119,7 +128,8 @@ assembler/linker and QEMU are available).
   cache keys and object metadata (`spec/runtime.md` §12.4/§12.7).
 - Breaking changes to a symbol signature, struct layout, or observable
   behavior require bumping `LANG_RT_ABI_VERSION`. v6 is a compatible
-  extension of v5 (two added symbols, no changed signature/layout). v5 is a breaking bump
+  extension of v5 (additive entry points only, no changed signature/layout).
+  v5 is a breaking bump
   relative to v4 because the task implementation moved from one dedicated
   OS thread per task to a bounded M:N worker pool (observable through
   concurrency/worker count, stack mapping/PID/TID behavior, and the new
@@ -256,7 +266,7 @@ zero-extended `i1` from LLVM); only bit 0 is inspected.
 | `+64` | `chunk_count` | heap chunks mmap'd since process start |
 | `+72` | `reserved` | always zero |
 
-## Exported symbols (160)
+## Exported symbols (220)
 
 ### Identity / process control
 `lang_rt_abi_version`, `lang_rt_exit` (raw `exit_group(2)` syscall,
@@ -264,17 +274,79 @@ noreturn; terminates all threads in the process).
 
 ### OS/process and filesystem (stdlib `std::os`)
 `lang_rt_os_args_count`, `lang_rt_os_arg`, `lang_rt_os_env`,
-`lang_rt_os_env_exists`, `lang_rt_os_exit`, `lang_rt_os_cwd`,
-`lang_rt_os_chdir`, `lang_rt_os_file_exists`, `lang_rt_os_file_read`,
-`lang_rt_os_file_write`, `lang_rt_os_file_remove`,
-`lang_rt_os_wall_time_secs`, `lang_rt_os_wall_time_ns`. Native x86-64 and
-AArch64 implementations use freestanding Linux syscalls (`/proc/self`
-for argv/environ on native, bounded 64 KiB reads; paths truncated at NUL);
-the VM maps the same builtins to host POSIX calls. These extend `std::os`
-and are additive to the 147-symbol v5/v6 concurrency/reclamation surface.
+`lang_rt_os_env_exists`, `lang_rt_os_env_raw`, `lang_rt_os_exit`,
+`lang_rt_os_cwd`, `lang_rt_os_chdir`, `lang_rt_os_file_exists`,
+`lang_rt_os_file_read`, `lang_rt_os_file_write`, `lang_rt_os_file_remove`,
+`lang_rt_os_file_append`, `lang_rt_os_file_size`, `lang_rt_os_file_copy`,
+`lang_rt_os_mkdir`, `lang_rt_os_rmdir`, `lang_rt_os_rename`,
+`lang_rt_os_dir_exists`, `lang_rt_os_list_dir`, `lang_rt_os_spawn`,
+`lang_rt_os_spawn_ex`, `lang_rt_os_wait`, `lang_rt_os_wall_time_secs`,
+`lang_rt_os_wall_time_ns`, `lang_rt_os_fd_open`, `lang_rt_os_fd_read`,
+`lang_rt_os_fd_write`, `lang_rt_os_fd_seek_set`, `lang_rt_os_fd_seek_cur`,
+`lang_rt_os_fd_seek_end`, `lang_rt_os_fd_close`, `lang_rt_os_fd_stat`,
+`lang_rt_os_stat`, `lang_rt_os_lstat`, `lang_rt_os_fd_truncate`,
+`lang_rt_os_truncate`, `lang_rt_os_chmod`, `lang_rt_os_fchmod`,
+`lang_rt_os_symlink`, `lang_rt_os_readlink`, `lang_rt_os_pipe`. Native
+x86-64 and AArch64 implementations use freestanding Linux syscalls
+(`/proc/self` for argv/environ on native, bounded 64 KiB reads; paths
+truncated at NUL); the VM maps the same builtins to host POSIX calls.
+`os_spawn(path, args)` forks/clones and execs `path` directly with argv
+built from NUL-terminated `args` (no shell), reporting exec errors
+synchronously through a close-on-exec pipe; `os_spawn_ex(path, spec)` takes a
+strict packed process specification with `-1`/fd stdio redirection, optional
+cwd, and optional raw environment blob (validated, bounded, no implicit
+shell), and both use close-on-exec descriptors. `os_wait(pid)` waits with
+wait4/waitpid and decodes exit code, 128+signal, or negative errno.
+`os_file_copy` streams in bounded 64 KiB chunks through read/write loops and
+returns bytes copied or negative errno. Raw descriptor entry points always
+open with `O_CLOEXEC`; `os_fd_read`, `os_readlink`, `os_stat`/`os_lstat`,
+`os_fd_stat`, and `os_list_dir` return packed status-prefixed byte strings
+(validated by the safe `std::os` wrappers) and fail with negative errno
+values; `os_pipe` returns `(read_fd << 32) | write_fd` or negative errno;
+`os_list_dir` returns NUL-separated names excluding `.`/`..` and caps total
+name bytes at 256 KiB; `os_spawn_ex` validates its 28-byte header plus
+cwd/env/args lengths exactly and returns `-EINVAL` on malformed input.
+These extend `std::os` and are additive to the existing v5/v6
+concurrency/reclamation/payload surface.
 
-### Time (CLOCK_MONOTONIC)
-`lang_rt_monotonic_ns`, `lang_rt_sleep_ns`.
+### IPv4/IPv6 numeric sockets (stdlib `std::net`)
+IPv4 family: `lang_rt_os_net_socket`, `lang_rt_os_net_bind`,
+`lang_rt_os_net_listen`, `lang_rt_os_net_accept`, `lang_rt_os_net_connect`,
+`lang_rt_os_net_send`, `lang_rt_os_net_recv`, `lang_rt_os_net_sendto`,
+`lang_rt_os_net_recvfrom`, `lang_rt_os_net_close`,
+`lang_rt_os_net_local_port`. IPv6/dual-stack family:
+`lang_rt_os_net_socket6`, `lang_rt_os_net_bind6`,
+`lang_rt_os_net_connect6`, `lang_rt_os_net_sendto6`,
+`lang_rt_os_net_recvfrom6`. Both freestanding runtimes create AF_INET or
+AF_INET6 TCP/UDP sockets with `SOCK_CLOEXEC`, `SOCK_NONBLOCK`, and
+`SO_REUSEADDR`; `socket6` additionally clears `IPV6_V6ONLY` (dual-stack) and
+closes the descriptor if either option setup fails. The VM maps the same
+builtins to host POSIX sockets with matching flags. Every operation validates
+bounded timeouts (`0..65535` ms) and payloads (`LANG_RT_NET_IO_MAX =
+1048576`), polls with a monotonic deadline, and returns `0`/byte count or a
+negative Linux errno (including `-ETIMEDOUT`, `-EINVAL`, `-E2BIG`,
+`-EAFNOSUPPORT`). IPv6 specs/results use raw network-order 16-byte address
+values plus little-endian `i32` fields: bind6 `[port][addr]` (exact 20 bytes),
+connect6 `[timeout][port][addr]` (exact 24 bytes), sendto6
+`[timeout][port][addr][data]` (>=24 bytes), recvfrom6 `[timeout][max]` (exact
+8 bytes) returning `[status][port][addr][data]` (24-byte header plus payload).
+`recv` returns payload bytes directly on success, an empty string on EOF, and
+a zeroed `max_bytes + 4` byte string with a little-endian `i32` errno prefix
+on error (so the stdlib wrapper distinguishes errors without byte-wise
+slicing); `recvfrom6` returns a zeroed 24-byte status header on error.
+`local_port` and the shared listen/accept/send/recv/close entry points are
+family-agnostic and use sockaddr_in6 storage for getsockname. DNS resolution
+and IPv6 zone/scope IDs are rejected in the safe `std::net` parser and never
+performed by the runtime. Descriptor close ownership stays explicit via
+`lang_rt_os_net_close`; bind/listen/connect/send/recv failures leave the
+caller's descriptor open, and traps abort without implicit cleanup (the OS
+reclaims descriptors on exit).
+
+### Time (CLOCK_MONOTONIC) and timers
+`lang_rt_monotonic_ns`, `lang_rt_sleep_ns`, `lang_rt_timer_create`,
+`lang_rt_timer_create_owned`, `lang_rt_timer_arm`, `lang_rt_timer_cancel`,
+`lang_rt_timer_destroy`, `lang_rt_timer_join`, `lang_rt_timer_join_timeout`,
+`lang_rt_timer_close`.
 
 - `lang_rt_monotonic_ns()` returns `CLOCK_MONOTONIC` nanoseconds from raw
   `clock_gettime(228)` in `rax` (`>= 0`), or a negative errno.
@@ -314,7 +386,7 @@ and are additive to the 147-symbol v5/v6 concurrency/reclamation surface.
 
 ### Heap (thread-safe, ABI v6 reclamation stats)
 `lang_rt_alloc`, `lang_rt_free`, `lang_rt_realloc`, `lang_rt_heap_stats`,
-plus `lang_rt_memcpy`, `lang_rt_memset`.
+`lang_rt_heap_alloc_bytes`, plus `lang_rt_memcpy`, `lang_rt_memset`.
 
 - Allocator is a deterministic mmap-backed bump pointer (64 KiB chunks,
   page-rounded dedicated chunks for large requests) plus segregated
@@ -352,7 +424,11 @@ plus `lang_rt_memcpy`, `lang_rt_memset`.
   its 4-bit owning arena id in the low bits of `payload-16`, since block
   capacities are multiples of 16); main uses arena 0 for deterministic
   single-thread layout while spawned threads/workers lazily claim
-  round-robin arenas in `TCB_ARENA_ID`. Large allocations, cross-thread
+  round-robin arenas in `TCB_ARENA_ID`. The x86-64/AArch64 allocation fast
+  paths read the TLS-ready flag and thread pointer directly instead of
+  calling the lazy TLS bootstrap on every hit, and x86-64 pushes only `rbx`
+  on the magazine fast path (pushing `r12`/`r13` only for the arena slow
+  path). Large allocations, cross-thread
   frees, `realloc` growth/copy, `str_free` header walks, and thread-exit
   magazine flushes therefore acquire only the owning arena's lock (never
   holding two arena locks simultaneously), while a dedicated
@@ -377,6 +453,10 @@ plus `lang_rt_memcpy`, `lang_rt_memset`.
   lock and returns 0, or `-EINVAL` for NULL/`size < LANG_RT_HEAP_STATS_BYTES`.
   `live_bytes` returns to its baseline once callers release their blocks,
   which is used by the GC/reclamation stress tests to detect leaks.
+  `lang_rt_heap_alloc_bytes()` returns a lock-free `uint64_t` snapshot of the
+  cumulative capacity bytes of successful allocations (including realloc
+  growth); it is not reset and is used only for deterministic benchmark
+  accounting, not for live-heap or leak decisions.
 - Reclamation strategy: the runtime is explicit-ownership (manual free/
   realloc plus coalescing free lists), not tracing GC; there is no implicit
   root scanning. Generated strings returned by `lang_rt_str_concat` are
@@ -387,6 +467,13 @@ plus `lang_rt_memcpy`, `lang_rt_memset`.
   `NULL`; growing allocates, copies `min(old_capacity, new_size)` bytes,
   frees the old block; shrinking keeps the same pointer/capacity. On failure
   it returns `NULL` and leaves the original allocation valid.
+- `lang_rt_memcpy(dst, src, len)` returns `dst` and copies forward exactly
+  `len` bytes; lengths up to 32 use exact-range overlapping 8/4/2/1-byte
+  loads/stores on x86-64 and 16/8/4/2/1-byte accesses on AArch64 (never
+  touching outside `[dst,dst+len)` or `[src,src+len)`), while larger copies
+  use forward `rep movsb` on x86-64 or a 32-byte streaming loop on AArch64.
+  `lang_rt_memset(dst, byte, len)` returns `dst` and fills exactly `len`
+  bytes with the same small/large split and no out-of-range writes.
 - The lock is non-reentrant; runtime internals call unlocked cores while
   already holding it. User callbacks are never invoked under the heap lock.
 
@@ -410,10 +497,10 @@ plus `lang_rt_memcpy`, `lang_rt_memset`.
 `lang_rt_{div,mod}_{i32,i64,u32,u64}`.
 
 - `lang_rt_trap(code, msg)` writes exactly
-  `lang: runtime error [R####]: msg\n` to stderr, then active frame lines
+  `"lang: runtime error [R####]: msg\n"` to stderr, then active frame lines
   innermost-first (`  at [module::]func (file:line:column)\n`), then exits
   **101** via `exit_group(2)`. `code` must be a registered `R####` string.
-- `lang_rt_fatal(msg)` writes `lang: runtime error: msg\n` and exits **1**
+- `lang_rt_fatal(msg)` writes `"lang: runtime error: msg\n"` and exits **1**
   (used for non-trap fatal conditions such as OOM in string concat).
 - Registered trap mappings:
   - `lang_rt_bounds(index, len)` and `lang_rt_trap_bounds`: `R0001`
@@ -422,17 +509,47 @@ plus `lang_rt_memcpy`, `lang_rt_memset`.
     `lang_rt_trap_overflow`: `R0002` `integer overflow` (exit 101).
   - div/mod by zero and `lang_rt_trap_divzero`: `R0003` `divide by zero`
     (exit 101).
+  - Language-lowering guard wrappers in the shared adapter object
+    (`__lang_task_spawn_delayed`, `__lang_timer_create`,
+    `__lang_timer_arm`, `__lang_timer_join_timeout`,
+    `__lang_timer_scope_close`) call
+    `lang_rt_trap` with `R0006` `concurrency_error` for negative delays or
+    join timeouts, task/timer handle allocation failure, and unexpected
+    scope-close failures (a stale/already-destroyed handle is idempotent);
+    deadline-addition overflow saturates to the runtime far-future deadline.
+  - Linear lock guard wrappers in the shared adapter object
+    (`__lang_mutex_guard_lock/get/set/unlock/drop`,
+    `__lang_rwlock_read_guard`, `__lang_rwlock_write_guard`,
+    `__lang_rwlock_guard_get/set/unlock/drop`) acquire through
+    `lang_rt_mutex_lock` or `lang_rt_rwlock_{read,write}_lock`, copy payloads
+    with the fixed 8-byte scalar size through `lang_rt_*_guard_get/set`, and
+    release through the matching `lang_rt_*_unlock`; any negative runtime
+    status traps `R0006` instead of returning false or a live guard. A read
+    guard handle carries bit 62 as a wrapper-only mode tag (runtime handles
+    use bits 0..50, so raw handles are unchanged); payload access and unlock
+    strip the tag, `rwlock_guard_set` traps `R0006` on a read tag before any
+    copy, and unlock/drop selects the matching read/write runtime unlock.
+    Both x86-64 and AArch64 adapters are emitted by `src/build/build.c` and
+    linked into direct, fast, ARM64 and LLVM outputs.
 - `lang_rt_assert(false)` calls `lang_rt_fatal("assertion failed")`.
 
 ### Strings
 `lang_rt_str_len`, `lang_rt_str_concat`, `lang_rt_str_free`.
 
-- `lang_rt_str_len(s)` returns `s.len` (no scanning).
+- `lang_rt_str_len(s)` returns `s.len` (no scanning). `lang_rt_str_eq` and
+  `lang_rt_str_cmp` compare 32-byte unrolled chunks while at least 32 bytes
+  remain, then 8-byte chunks and a byte tail, preserving byte-wise unsigned
+  first-difference ordering/length tie-break and null-safe lengths; both
+  shared runtimes and the direct/fast AArch64 embedded helpers use chunk
+  loops, and the direct x86-64 embedded equality/ordering helpers do the same
+  (only emitted when a module uses string equality/ordering).
 - `lang_rt_str_concat(a, b)` allocates `a.len + b.len` bytes, copies both
   views (no implicit NUL), and returns the new `LangStr` (caller frees the
-  data via `lang_rt_free`). Length overflow calls
-  `lang_rt_fatal("string too large")`; allocation failure calls
-  `lang_rt_fatal("out of memory")`.
+  data via `lang_rt_free`). x86-64 copies use forward `rep movsb`; AArch64
+  copies through `lang_rt_memcpy` (small exact copies, then a 32-byte
+  streaming loop; AArch64 permits unaligned normal-memory accesses). Length
+  overflow calls `lang_rt_fatal("string too large")`; allocation failure
+  calls `lang_rt_fatal("out of memory")`.
 - `lang_rt_str_free(s)` is the ABI v6 explicit reclamation hook for
   heap-owned strings. Under the heap lock it walks the recorded chunk block
   headers to verify `s.data` is the exact payload of a live allocation; it
@@ -460,7 +577,8 @@ plus `lang_rt_memcpy`, `lang_rt_memset`.
   compiler-emitted `__lang_bt_meta` table (`LBT1`): entries hold each
   function's address range, link symbol, source file and declaration
   line/column plus DWARF CFI streams for the prologue/epilogue. The direct
-  x86-64, direct AArch64 and fast objects emit the full CFI table; LLVM
+  x86-64, direct AArch64, fast x86-64 (including callee-saved spill-slot
+  rules) and fast AArch64 objects emit the full CFI table (flags=0); LLVM
   emits a symbol-only table (flag bit 2) and uses the frame-pointer chain
   for unwinding with `-fno-omit-frame-pointer`. Raw frames are printed as
   `  at <func> (<file>:<line>:<col>)\n`; addresses with no metadata entry
@@ -614,10 +732,28 @@ Semantics:
 - `yield()` is raw `sched_yield(2)`; returns 0.
 
 ### Mutexes
-`lang_rt_mutex_create`, `lang_rt_mutex_lock`, `lang_rt_mutex_lock_timeout`,
-`lang_rt_mutex_trylock`, `lang_rt_mutex_unlock`, `lang_rt_mutex_destroy`.
+`lang_rt_mutex_create`, `lang_rt_mutex_create_typed`, `lang_rt_mutex_get`,
+`lang_rt_mutex_set`, `lang_rt_mutex_lock`, `lang_rt_mutex_lock_timeout`,
+`lang_rt_mutex_trylock`, `lang_rt_mutex_unlock`, `lang_rt_mutex_destroy`,
+`lang_rt_mutex_guard_get`, `lang_rt_mutex_guard_set`.
 
 - Handle-based, futex-backed mutex with a reference-counted object header.
+  `create_typed(payload_size, init)` embeds a payload of
+  `1..LANG_RT_LOCK_PAYLOAD_MAX` (256) bytes after the lock header, zero-filled
+  then copied from `init` when non-NULL; invalid sizes return `-EINVAL`.
+  `get(mutex, out, size)` and `set(mutex, value, size)` acquire the mutex
+  internally, require `size` to equal the creation size and the pointed
+  buffer to be non-NULL, copy the payload, and release the mutex; handle,
+  pointer, size-mismatch and untyped/legacy-mutex errors return `-EINVAL`,
+  while lock errors (such as `-EDEADLK` when called while already holding the
+  mutex) are returned unchanged. `create()` remains the untyped/legacy
+  constructor (no embedded payload; its `get`/`set` return `-EINVAL`).
+  `mutex_guard_get(mutex, out, size)`/`mutex_guard_set(mutex, value, size)`
+  provide the same validation and payload copy **without** acquiring or
+  releasing the lock: they are called by language-level linear
+  `MutexGuard[T]` access while the caller holds the lock via
+  `lang_rt_mutex_lock`; invalid handles/sizes/buffers return `-EINVAL`
+  (untyped/legacy mutexes have no payload and also return `-EINVAL`).
   On x86-64 the mutex uses an internal spinlock (`MUTEX_LOCK`) protecting
   lock state (`0` unlocked, `1` locked, `0x80000000` destroyed), owner
   tid/TCB, poison flag (`MUTEX_POISON`), and a FIFO turnstile queue of
@@ -628,7 +764,10 @@ Semantics:
   concurrent handoff, it passes the baton to the next FIFO waiter so
   ownership is never leaked. On AArch64 the mutex uses a futex lock word
   with a waiter bit (`0` unlocked, `1` locked, `3` locked+waiters,
-  `0x80000000` destroyed).
+  `0x80000000` destroyed). On both architectures the owning OS thread's
+  kernel `gettid` is cached in `TCB_OS_TID` (written only by that thread), so
+  uncontended `lock`/`trylock` skip the syscall after the first call while
+  storing the same advisory owner tid.
 - `lock_timeout(mutex, timeout_ns)` follows the common timeout convention:
   returns 0 on acquisition, `-ETIMEDOUT` if the deadline expires before
   acquisition (mutex not acquired), `-ECANCELED` if the current thread/task
@@ -669,13 +808,22 @@ Semantics:
   waits publish edges and condvar/channel objects track one waiter TCB.
 
 ### RwLocks
-`lang_rt_rwlock_create`, `lang_rt_rwlock_read_lock`,
+`lang_rt_rwlock_create`, `lang_rt_rwlock_create_typed`, `lang_rt_rwlock_get`,
+`lang_rt_rwlock_set`, `lang_rt_rwlock_read_lock`,
 `lang_rt_rwlock_read_lock_timeout`, `lang_rt_rwlock_read_trylock`,
 `lang_rt_rwlock_read_unlock`, `lang_rt_rwlock_write_lock`,
 `lang_rt_rwlock_write_lock_timeout`, `lang_rt_rwlock_write_trylock`,
-`lang_rt_rwlock_write_unlock`, `lang_rt_rwlock_destroy`.
+`lang_rt_rwlock_write_unlock`, `lang_rt_rwlock_destroy`,
+`lang_rt_rwlock_guard_get`, `lang_rt_rwlock_guard_set`.
 
 - Handle-based read/write lock object with a reference count, an internal
+  `create_typed`/`get`/`set` embedded payload API matching the mutex payload
+  contract except `get` acquires the read lock internally and `set` acquires
+  the write lock internally; creation and access errors are the same.
+  `rwlock_guard_get(rwlock, out, size)`/`rwlock_guard_set(rwlock, value, size)`
+  validate/copy the payload without acquiring or releasing the lock, matching
+  the mutex guard entry points, for language-level linear
+  `RwLockGuard[T]` access while the caller holds the read/write lock.
   spinlock, counters for active readers, active writer, and waiting writers,
   a destroyed sentinel, and a 32-bit futex epoch word.
 - State rules: multiple readers may hold the lock concurrently; a writer
@@ -801,11 +949,13 @@ Semantics:
   for typed channels, or `-EINVAL` for invalid handles. Element checks are
   byte-size based; language-level type identity integration is not part of
   this ABI.
-- `send`/`recv` copy exactly `size` bytes into/out of heap-owned messages
-  (allowing zero-size messages on untyped channels). Blocking `send` waits
-  with futex while the ring is full; blocking `recv` waits while
-  empty/open. `try_send`/`try_recv` never block: they return `-EAGAIN` when
-  the channel is full / empty-and-open.
+- `send`/`recv` copy exactly `size` bytes (allowing zero-size messages on
+  untyped channels). Payloads of up to 8 bytes are stored inline in the ring
+  slot (`CHAN_SLOT_INLINE`), avoiding per-message allocation; larger
+  payloads use a heap-owned message buffer that the receiver frees after
+  copying. Blocking `send` waits with futex while the ring is full; blocking
+  `recv` waits while empty/open. `try_send`/`try_recv` never block: they
+  return `-EAGAIN` when the channel is full / empty-and-open.
 - `send_timeout`/`recv_timeout` take a fourth `timeout_ns` argument
   following the common convention: `-ETIMEDOUT` when the deadline expires
   while full/empty-and-open, `-ECANCELED` when the waiting thread/task is
@@ -818,16 +968,21 @@ Semantics:
   returns `-EINVAL` and leaves the message queued. Null value/out with
   nonzero size returns `-EFAULT` (after typed size validation).
 - The bounded ring is lock-free MPMC (Vyukov bounded queue) on both
-  architectures: each 32-byte slot is `{ptr, len, seq}`, `CHAN_HEAD`/
-  `CHAN_TAIL` are monotonic claim counters advanced by 64-bit CAS, and slot
-  sequence numbers coordinate producers/consumers. A producer prepares and
-  copies its message buffer outside any ring lock, reserves a ring position
-  with a CAS, writes the slot, then publishes it with a release store of
-  `seq = pos + 1`; a consumer validates `len` (returning `-EINVAL` without
-  consuming on mismatch), claims the position with a CAS, releases the slot
-  with `seq = pos + capacity`, then copies/frees the payload. The per-channel
-  spinlock has been removed from send/recv; handle-table lookup still uses
-  the per-subsystem table micro-lock.
+  architectures: each 32-byte slot is `{ptr, len, seq, inline[8]}`, with
+  `CHAN_RING_CAP = max(capacity, 1)` kept exact so slot sequence numbers
+  enforce the logical capacity under concurrent producers; the logical
+  occupancy pre-check compares against `CHAN_CAP`. Power-of-two capacities
+  index slots with `pos & (cap - 1)`; other capacities use the exact divide
+  fallback. `CHAN_HEAD`/`CHAN_TAIL` are monotonic claim counters advanced by
+  64-bit CAS, and slot sequence numbers coordinate producers/consumers. A
+  producer prepares larger payload buffers outside any ring lock, reserves a
+  ring position with a CAS, writes the slot (copying `<=8`-byte payloads
+  inline), then publishes it with a release store of `seq = pos + 1`; a
+  consumer validates `len` (returning `-EINVAL` without consuming on
+  mismatch), claims the position with a CAS, copies inline payloads before
+  releasing the slot with `seq = pos + capacity`, then copies/frees larger
+  heap payloads. The per-channel spinlock has been removed from send/recv;
+  handle-table lookup still uses the per-subsystem table micro-lock.
 - Close linearizes against in-flight senders with a 32-bit `CHAN_ACTIVE`
   claim counter: `close` atomically marks the channel closed, waits for
   in-flight send claim windows to drain, bumps the futex epoch, and wakes all
@@ -975,14 +1130,19 @@ Semantics:
   pathological workload can still exhaust the cap or deadlock on nested
   waits; there are no user-space task stacks for suspension/migration.
 
-### Timers (ABI v5, dedicated timer-thread dispatched)
-`lang_rt_timer_create`, `lang_rt_timer_arm`, `lang_rt_timer_cancel`,
-`lang_rt_timer_destroy`.
+### Timers (ABI v5/v6, dedicated timer-thread dispatched)
+`lang_rt_timer_create`, `lang_rt_timer_create_owned`, `lang_rt_timer_arm`,
+`lang_rt_timer_cancel`, `lang_rt_timer_destroy`, `lang_rt_timer_join`,
+`lang_rt_timer_join_timeout`, `lang_rt_timer_close`.
 
-- `timer_create(callback, arg)` allocates a 48-byte reference-counted timer
+- `timer_create(callback, arg)` allocates a 56-byte reference-counted timer
   object and inserts it into the timer handle table (65536 slots with
   generations). A NULL callback returns `-EINVAL`; allocation/table failure
-  returns `-ENOMEM`/`-EAGAIN`.
+  returns `-ENOMEM`/`-EAGAIN`. `timer_create_owned(callback, arg,
+  destroy_arg)` is the same and records `destroy_arg(arg)`, invoked exactly
+  once after the handle is unlinked and before the timer object is freed;
+  language timer expressions use it to reclaim their heap argument box on
+  explicit destroy or structured scope close.
 - `timer_arm(handle, delay_ns)` arms (or re-arms) a relative one-shot
   monotonic deadline `now + delay_ns` (`delay_ns < 0` -> `-EINVAL`), lazily
   starting the task worker pool if needed. Re-arming an already armed timer
@@ -1011,8 +1171,21 @@ Semantics:
   an idle timer; returns `-EBUSY` while the callback is running (running
   callbacks cannot be forcibly stopped), `-EINVAL` for bad/stale handles.
 - `timer_destroy(handle)` destroys an idle timer, unlinks its handle
-  (validation + generation), and releases its references; returns `-EBUSY`
-  while armed or running, `-EINVAL` for bad/stale/duplicate handles.
+  (validation + generation), invokes any recorded owned-arg destructor, and
+  releases its references; returns `-EBUSY` while armed or running,
+  `-EINVAL` for bad/stale/duplicate handles.
+- `timer_join(handle)` waits until the timer becomes idle after an
+  armed/running callback completes (an unarmed idle timer returns
+  immediately). `timer_join_timeout(handle, timeout_ns)` bounds the wait by a
+  relative monotonic timeout (`timeout_ns < 0` waits indefinitely, 0 checks
+  immediately) and returns `-ETIMEDOUT` on expiry without changing the
+  timer's armed/running state; both return 0, `-EINVAL` for stale/destroyed
+  handles, or `-ECANCELED` when the calling task is cancelled.
+- `timer_close(handle)` is the structured scope cleanup primitive: it waits
+  for an armed/running timer to become idle (callback completion), sets its
+  state to destroyed, unlinks the handle, invokes any owned-arg destructor,
+  and releases references. Explicit `timer_cancel`/`timer_destroy` remain
+  valid first; a later close observes `-EINVAL` without side effects.
 
 ## Building and linking
 
@@ -1078,9 +1251,9 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    object statically with `librt.o` via `ld`;
 2. checks the linked binaries are `ET_EXEC` x86-64 with no `PT_INTERP` /
    `PT_DYNAMIC`;
-3. checks `librt.o` exports exactly the 160 functions declared in `librt.h`
+3. checks `librt.o` exports exactly the 220 functions declared in `librt.h`
    and has zero undefined symbols;
-4. checks header/assembly/runtime ABI version agreement (v5), deterministic
+4. checks header/assembly/runtime ABI version agreement (v6), deterministic
    ABI v5 constants/declarations (`LANG_RT_TASK_*`, `LangRtTaskStats`
    offsets/constants, new function prototypes), and validates
    `librt_llvm.ll` declarations against the header (and with `llvm-as` when
@@ -1108,6 +1281,9 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    - `N`: nonblocking `chan_try_send`/`chan_try_recv` (`-EAGAIN` when
      full/empty, closed errors), `chan_create_typed`/`chan_elem_size`,
      fixed element-size validation, and pointer/error edge cases;
+   - `Y`: embedded mutex/rwlock payload creation (`create_typed` size bounds,
+     init copy, NULL zero-fill), `get`/`set`, size mismatch/null/legacy
+     `-EINVAL` rejection, destroy/stale-handle errors;
    - `W`: RwLock multiple readers, writer exclusion, trylock `-EBUSY`,
      unlock validation, destroy `-EBUSY`/stale `-EINVAL`, handle-table
      capacity (>256 live locks), and 2-writer/3-reader contention (2000
@@ -1161,7 +1337,7 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    wait non-speculative timeout, `m` timed mutex/condvar/join cycles and
    multi-waiter channel list preservation, `p` mutex owner-death poisoning
    `-EOWNERDEAD`, owner-checked unlock `-EPERM`, recursion `-EDEADLK`, and
-   strict FIFO handoff), 52 total modes:
+   strict FIFO handoff), 53 total modes:
    - `m`: deterministic ABI v5 stats layout/offsets, init argument
      validation (`-1`/`65` -> `-EINVAL`, double init -> `-EBUSY`), two
      concurrent gate tasks proving both configured workers run, 100 tasks ×
@@ -1197,7 +1373,7 @@ The Python harness invokes only GNU `as`/`ld`/`nm` (no C compiler):
    `librt_x64.S`, compiles `tests/runtime/bench_librt.c` against it, executes
    the fixed-iteration allocator/channel benchmark twice, asserts
    byte-identical stdout/checksum, and emits an optional JSON receipt with
-   source digests, the 160-symbol export list, deterministic bench output,
+   source digests, the 220-symbol export list, deterministic bench output,
    non-gating elapsed timings, and the x64/ARM64-QEMU/TSan suite summaries.
 
 The concurrency/stress/timed modes compile and run as freestanding static ELF
@@ -1213,11 +1389,11 @@ QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
    and `aarch64-linux-gnu-ld`, `ld.lld`, Zig `cc`, or `clang -fuse-ld=lld`
    as available; reports the tools used;
 2. checks the `librt.h` ABI version and the `.equ LANG_RT_ABI_VERSION` in
-   `librt_arm64.S` agree (v5), and that the header declares exactly the
-   expected 160-symbol ABI surface;
+   `librt_arm64.S` agree (v6), and that the header declares exactly the
+   expected 220-symbol ABI surface;
 3. assembles `librt_arm64.S` and `tests/runtime/selftest_arm64.S` and uses
    `nm` plus `readelf` (llvm-nm/llvm-readelf or GNU cross tools) to verify
-   the object is `EM_AARCH64` `ET_REL`, exports exactly the 160 expected
+   the object is `EM_AARCH64` `ET_REL`, exports exactly the 220 expected
    `lang_rt_*` functions with no undefined symbols, and that the linked
    static executable is `EM_AARCH64` `ET_EXEC` with no `PT_INTERP` /
    `PT_DYNAMIC`;
@@ -1227,7 +1403,7 @@ QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
    cancellation-latency stress), assembles/links/runs the four AArch64
    wait-for-graph modes of `tests/runtime/wfg_arm64.S` (condvar+mutex cycle,
    blocked channel send/recv + mutex cycle, timed-wait non-participation),
-   in addition to the freestanding assembly selftest under QEMU in eleven
+   in addition to the freestanding assembly selftest under QEMU in nineteen
    modes:
    - `b`: ABI version, output/print/write/eprint formatting, bounds and
      checked 32/64-bit signed/unsigned arithmetic, memcpy/memset, heap
@@ -1239,6 +1415,8 @@ QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
    - `t`/`o`/`z`: R0001 bounds, R0002 overflow, and R0003 divide-by-zero
      traps (exit 101, exact stderr, including an active frame line);
    - `f`: `lang_rt_assert` fatal (exit 1); `r`: custom `lang_rt_trap`;
+   - `y`: embedded mutex/rwlock payload creation, initialization, get/set,
+     size/pointer/legacy error rejection, and destroy/stale-handle checks;
    - `c`: four clone-backed threads incrementing a mutex-protected counter
      (4000 total), mutex lock timeout, thread join timeout (`-ETIMEDOUT`,
      handle remains joinable), thread cancellation waking a blocked channel
@@ -1270,29 +1448,45 @@ QEMU user-mode emulator is missing) validates `src/runtime/librt_arm64.S`:
      LIFO magazine allocation, and thread-exit magazine flush verified by
      global coalescing/free stats.
 
-### TSan/pthread concurrency validation (best-effort)
+### TSan/pthread concurrency validation (mandatory on supported hosts)
 
 `src/runtime/librt_x64.S` is freestanding raw-syscall assembly and is not
 TSan-instrumented (and its `%gs` TLS bootstrap cannot be combined with glibc
 pthreads in one process). `tests/runtime/test_tsan.py` therefore builds
 `tests/runtime/tsan_protocol_harness.c` with `-fsanitize=thread -pthread`
-and runs a pthread/condvar model of the same ABI v5 scheduler protocol plus
+and executes it under ThreadSanitizer on Linux, together with the C
+query-engine runtime (`src/query/*.c`, pthread worker pool) built with
+`tests/unit/test_query.c` under TSan. The protocol harness runs a
+pthread/condvar model of the same ABI v6 scheduler protocol plus
 `_Static_assert` checks of the C-visible header invariants (ABI version,
 constants, `LangStr`/`LangRtFrame`/`LangRtTaskStats` sizes and offsets). It
 stresses bounded M:N task execution, per-worker FIFO queues and
 deterministic work stealing, gate concurrency, join/timeout/cancel/
 self-join/shutdown rules, extended 65536-slot handle encoding, duplicate
-concurrent joins
-(one winner), cancel-vs-join races, timer arm/re-arm/cancel/destroy, delayed
-tasks, stack-pool reuse bounds, and clean shutdown across repeated
-iterations under TSan. `scripts/gate.sh` wires it into the gate after
-`tests/runtime/test_librt.py`. The test probes the toolchain/TSan runtime
-first and skips cleanly with a note if the compiler lacks libtsan or the
-sandbox/ASLR prevents TSan startup; CI Ubuntu runners with `build-essential`
-supply the TSan runtime.
+concurrent joins (one winner), cancel-vs-join races, timer
+arm/re-arm/cancel/destroy, delayed tasks, stack-pool reuse bounds, and clean
+shutdown across repeated iterations.
+
+The suite is fail-loud, with no skip branch: it discovers `CC`/`cc`/`clang`/
+`gcc` candidates and requires one whose `-fsanitize=thread` probe compiles
+and runs. It also compiles and runs a negative-control program that
+deliberately races two writers on one address and requires TSan to report
+that race, proving the sanitizer is actually instrumenting the process.
+Missing compiler, unavailable TSan runtime, failed or silent instrumentation,
+timeout, harness crash, or any TSan report fails the test with captured
+diagnostics. `scripts/gate.sh`, `make python-tests`, the CI gate, and the
+nightly sanitizer matrix (clang and gcc) all run this suite; CI installs the
+available `libtsan*` runtime package when the distro packages it separately.
 
 ## Known limitations (ABI v6)
 
+- The executable ABI contract model in `proofs/lean/RuntimeAbi.lean` /
+  `RuntimeAbiSafety.lean` proves the modeled trap mappings, checked-arithmetic/
+  bounds behavior, string/array copy bounds, allocator alignment/capacity/size
+  classes, v6 handle token bounds/table lookup, and x86-64/AArch64 register/
+  syscall conventions (`tests/lean/test_runtime_abi.sh`). It is a model, not a
+  refinement proof of the assembly implementations, kernel syscalls, actual
+  allocator free-list/coalescing bookkeeping, or concurrency/scheduler runtime.
 - Supported targets are x86-64 Linux (`librt_x64.S`) and AArch64 Linux
   (`librt_arm64.S`, validated standalone under QEMU and wired into the
   direct ARM64/LLVM shared-runtime build pipelines). Freestanding only (no
@@ -1412,7 +1606,7 @@ supply the TSan runtime.
   and the full x86-64 race/guard harness is not duplicated on ARM64. The direct x86-64, fast and
   ARM64 backends keep their self-contained inline helpers by default and opt
   into the shared runtime with `--runtime=shared`/`--link-runtime`, which
-  exposes the full 160-symbol ABI v6 surface (concurrency, allocator, trap,
+  exposes the full 220-symbol ABI v6 surface (concurrency, allocator, trap,
   print, string and checked-arithmetic entry points) via
   `librt_x64.S`/`librt_arm64.S` plus a fixed-name adapter object whose
   descriptor-to-`LangStr` shims cover `__lang_rt_str_concat`,

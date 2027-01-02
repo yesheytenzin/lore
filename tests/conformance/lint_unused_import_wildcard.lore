@@ -1,0 +1,7 @@
+// test: unused wildcard import warning
+// expect-lint: W0105
+import codes::privacy_helper::*;
+
+fn main() -> i32 {
+  return 0;
+}

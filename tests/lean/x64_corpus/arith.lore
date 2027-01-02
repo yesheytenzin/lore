@@ -1,0 +1,47 @@
+fn add(a: i32, b: i32) -> i32 { return a + b; }
+fn sub(a: i32, b: i32) -> i32 { return a - b; }
+fn mul(a: i32, b: i32) -> i32 { return a * b; }
+fn dv(a: i32, b: i32) -> i32 { return a / b; }
+fn md(a: i32, b: i32) -> i32 { return a % b; }
+fn neg(a: i32) -> i32 { return -a; }
+fn bn(a: i32) -> i32 { return ~a; }
+fn band(a: i32, b: i32) -> i32 { return a & b; }
+fn bor(a: i32, b: i32) -> i32 { return a | b; }
+fn bxor(a: i32, b: i32) -> i32 { return a ^ b; }
+fn shl(a: i32, b: i32) -> i32 { return a << b; }
+fn shr(a: i32, b: i32) -> i32 { return a >> b; }
+fn lt(a: i32, b: i32) -> bool { return a < b; }
+fn le(a: i32, b: i32) -> bool { return a <= b; }
+fn gt(a: i32, b: i32) -> bool { return a > b; }
+fn ge(a: i32, b: i32) -> bool { return a >= b; }
+fn eq(a: i32, b: i32) -> bool { return a == b; }
+fn ne(a: i32, b: i32) -> bool { return a != b; }
+fn nbool(a: bool) -> bool { return !a; }
+fn uadd(a: u32, b: u32) -> u32 { return a + b; }
+fn idiv(a: i64, b: i64) -> i64 { return a / b; }
+fn u64xor(a: u64, b: u64) -> u64 { return a ^ b; }
+fn main() -> i32 {
+  print_i32(add(-7, 3)); print_nl();
+  print_i32(sub(-7, 3)); print_nl();
+  print_i32(mul(-7, 3)); print_nl();
+  print_i32(dv(-7, 3)); print_nl();
+  print_i32(md(-7, 3)); print_nl();
+  print_i32(neg(7)); print_nl();
+  print_i32(bn(0)); print_nl();
+  print_i32(band(6, 3)); print_nl();
+  print_i32(bor(6, 3)); print_nl();
+  print_i32(bxor(6, 3)); print_nl();
+  print_i32(shl(-7, 2)); print_nl();
+  print_i32(shr(-7, 1)); print_nl();
+  print_bool(lt(-7, 3)); print_nl();
+  print_bool(le(3, 3)); print_nl();
+  print_bool(gt(-7, 3)); print_nl();
+  print_bool(ge(3, 3)); print_nl();
+  print_bool(eq(3, 3)); print_nl();
+  print_bool(ne(3, 3)); print_nl();
+  print_bool(nbool(false)); print_nl();
+  print_u32(uadd(40000000u32, 50000000u32)); print_nl();
+  print_i64(idiv(-5000000000, 7)); print_nl();
+  print_u64(u64xor(18000000000000000000u64, 7u64)); print_nl();
+  return 0;
+}

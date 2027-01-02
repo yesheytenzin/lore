@@ -250,6 +250,7 @@ static int print_stats(LangIrModule *irm, const char *path, int compact) {
   printf("debug_info_bytes=%zu\n", res.stats.debug_info_bytes);
   printf("debug_abbrev_bytes=%zu\n", res.stats.debug_abbrev_bytes);
   printf("debug_str_bytes=%zu\n", res.stats.debug_str_bytes);
+  printf("debug_loc_bytes=%zu\n", res.stats.debug_loc_bytes);
   printf("eh_frame_bytes=%zu\n", res.stats.eh_frame_bytes);
   printf("debug_rows=%zu\n", res.stats.debug_rows);
   printf("accumulator_writes=%zu\n", res.stats.accumulator_writes);

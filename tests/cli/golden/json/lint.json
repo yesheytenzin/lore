@@ -1,0 +1,1 @@
+{"schema_version":1,"diagnostics":[{"code":"W0101","message":"unused value: expression result is ignored","file":"tests/conformance/lint_unused_value.lore","line":3,"column":20,"end_line":3,"end_column":25,"severity":"warning","fix":{"label":"Remove unused value","edits":[{"start":80,"end":87,"replacement":""}]}}]}

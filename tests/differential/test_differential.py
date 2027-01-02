@@ -247,7 +247,17 @@ def main() -> int:
 
         for corpus_file in ("optimizer_pipeline.lore",
                             "optimizer_proof_cold.lore",
-                            "optimizer_unroll2_range.lore"):
+                            "optimizer_unroll2_range.lore",
+                            "optimizer_cse_global_comm.lore",
+                            "optimizer_affine_peeled.lore",
+                            "optimizer_affine_peeled_trap.lore",
+                            "optimizer_mutual_tail.lore",
+                            "optimizer_affine_derived_symbolic.lore",
+                            "optimizer_multiply_derived.lore",
+                            "optimizer_derived_chain.lore",
+                            "optimizer_address_scaling.lore",
+                            "optimizer_profile_layout.lore",
+                            "optimizer_profile_functions.lore"):
             for opt in range(4):
                 res = run_check(
                     [sys.executable, str(RUN_DIFF), "--bin", str(REAL_LANG),

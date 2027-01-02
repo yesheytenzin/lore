@@ -1,4 +1,5 @@
 // test: unchecked block permits truncating integer casts
+// expect-exit: 0
 fn main() -> i32 {
   i64 a = 300;
   u8 b = 0;

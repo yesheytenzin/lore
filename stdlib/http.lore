@@ -1,0 +1,3973 @@
+// Lang standard library: bounded HTTP/1.1 client and server over numeric IPv4
+// TCP.
+//
+// Built on `std::net` sockets only; importing or building this module never
+// opens a socket or resolves names. URLs are `http://a.b.c.d[:port][/path]`
+// with numeric IPv4 hosts; HTTPS/TLS, DNS names, IPv6, other schemes, URL
+// userinfo, and fragments fail loudly with `ERR_UNSUPPORTED`. Requests support
+// `GET`, `HEAD`, and `POST` with a `Host` header derived from the URL and an
+// explicit `Connection: close`. Responses cache the complete status line,
+// headers, and body up to `MAX_HEADER_BYTES`/`MAX_BODY_BYTES`; framing supports
+// `Content-Length`, `Transfer-Encoding: chunked`, and close-delimited bodies.
+// Redirects are not followed by default: 3xx responses are returned as-is
+// with their headers/body so callers decide explicitly. An opt-in bounded
+// `RedirectPolicy` on `Client` follows up to `max_redirects` hops with
+// same-host/port, path-prefix, and `http://`-scheme checks. Optional client
+// features (gzip/deflate decoding via `std::compress`, a bounded cookie jar,
+// and an explicit numeric-IPv4 HTTP proxy) are likewise opt-in and fail
+// closed. The client owns one socket per request hop and closes it exactly
+// once on every path. Timeouts are monotonic deadlines across
+// connect/send/receive in `0..TIMEOUT_MAX` ms.
+//
+// The server scope provides numeric-IPv4 `listen`, a request parser shared by
+// offline `parse_request` and socket connections, a deterministic response
+// builder (`ServerResponse`/`build_response`), single-connection
+// `serve_connection`, and bounded-listener `serve` loops. Server sockets have
+// explicit ownership: `listen` returns an owned listener, `serve_connection`
+// and `serve` close every owned socket on every path. Request framing supports
+// Content-Length and chunked bodies; response framing supports Content-Length
+// and bounded chunked bodies with explicit `Connection: close`/`keep-alive`
+// policy. Server host/listener inputs are numeric IPv4 only and HTTPS/TLS,
+// IPv6, and DNS names fail loudly with `ERR_UNSUPPORTED`.
+
+import std::net;
+import std::text;
+import std::encoding;
+import std::format;
+import std::time;
+import std::compress;
+
+/// Result status: success.
+pub const OK: i32 = 0;
+/// Result status: invalid argument, URL, header, or request shape.
+pub const ERR_INVALID: i32 = -22;
+/// Result status: unsupported scheme/transport/method/encoding/feature.
+pub const ERR_UNSUPPORTED: i32 = -97;
+/// Result status: bounds exceeded (headers, body, URL, line, or wire framing).
+pub const ERR_TOO_LARGE: i32 = -7;
+/// Result status: monotonic timeout expired.
+pub const ERR_TIMEOUT: i32 = -110;
+/// Result status: malformed HTTP response or framing.
+pub const ERR_PROTOCOL: i32 = -71;
+/// Result status: network I/O failure.
+pub const ERR_IO: i32 = -5;
+/// Result status: header entry not found.
+pub const ERR_NOT_FOUND: i32 = -2;
+/// Result status: redirect policy violation (unsafe target, path prefix
+/// mismatch, malformed Location, or hop limit exceeded).
+pub const ERR_REDIRECT: i32 = -40;
+
+/// Maximum response header block bytes (request headers share this cap).
+pub const MAX_HEADER_BYTES: i32 = 1048576;
+/// Maximum response body bytes.
+pub const MAX_BODY_BYTES: i32 = 1048576;
+/// Maximum response header line bytes.
+pub const MAX_HEADER_LINE: i32 = 16384;
+/// Maximum response header count.
+pub const MAX_HEADERS: i32 = 256;
+/// Maximum chunked transfer chunks accepted per response.
+pub const MAX_CHUNKS: i32 = 16384;
+/// Maximum URL bytes accepted by `parse_url`.
+pub const MAX_URL_BYTES: i32 = 8192;
+/// Default request timeout in milliseconds.
+pub const DEFAULT_TIMEOUT_MS: i32 = 5000;
+/// Maximum accepted connections in one bounded `serve` call.
+pub const MAX_CONNECTIONS: i32 = 1024;
+/// Maximum requests served on one keep-alive connection.
+pub const MAX_REQUESTS: i32 = 1024;
+/// Maximum redirect hops allowed by a redirect policy.
+pub const MAX_REDIRECTS: i32 = 8;
+/// Maximum cookie entries retained in one `CookieJar`.
+pub const MAX_COOKIES: i32 = 128;
+/// Maximum serialized bytes retained in one `CookieJar`.
+pub const MAX_COOKIE_BYTES: i32 = 32768;
+/// Maximum decoded response body bytes accepted by content decoding.
+pub const MAX_DECODED_BYTES: i32 = 1048576;
+/// Maximum parts accepted by the bounded multipart/form-data parser.
+pub const MAX_MULTIPART_PARTS: i32 = 64;
+/// Maximum part header bytes accepted across one multipart form.
+pub const MAX_MULTIPART_HEADER_BYTES: i32 = 1048576;
+
+// Fetch framing modes (internal).
+const MODE_NONE: i32 = 0;
+const MODE_LENGTH: i32 = 1;
+const MODE_CHUNKED: i32 = 2;
+const MODE_CLOSE: i32 = 3;
+const READ_CHUNK: i32 = 4096;
+const BODY_CHUNK: i32 = 65536;
+
+/// Parsed numeric-IPv4 HTTP URL. `status` is `OK` on success; failure fills an
+/// error status and leaves fields empty/zero. `host` is canonical dotted
+/// decimal, `host_header` adds `:port` when port is not 80, and `target` is the
+/// origin-form request target (`/` when absent).
+pub struct Url {
+  status: i32,
+  addr: u32,
+  port: i32,
+  host: str,
+  host_header: str,
+  target: str,
+}
+
+/// Editable HTTP request description. Use `request_new`/`request_get`/
+/// `request_head`/`request_post`, `request_add_header`, and `request_set_body`
+/// then `build_request` or `fetch`.
+pub struct Request {
+  method: str,
+  url: str,
+  headers: str,
+  body: str,
+  timeout_ms: i32,
+}
+
+/// Result of building the wire bytes for a request. `status` is `OK` on
+/// success; `bytes` holds the complete HTTP/1.1 request including body.
+pub struct BuildResult {
+  status: i32,
+  bytes: str,
+}
+
+/// HTTP response result. `status` is the operation status (`OK` or a negative
+/// error code); `code` is the HTTP status code on success; `minor` is 0 for
+/// HTTP/1.0 or 1 for HTTP/1.1; `headers` is the normalized header block with
+/// one `Name: value\n` entry per line; `body` is the decoded body.
+pub struct Response {
+  status: i32,
+  code: i32,
+  minor: i32,
+  headers: str,
+  body: str,
+}
+
+/// One response header entry from `response_header_at`/`response_header_get`.
+/// `status` is `OK` when present, `ERR_NOT_FOUND` when absent, or
+/// `ERR_INVALID` for an out-of-range index/name.
+pub struct Header {
+  status: i32,
+  name: str,
+  value: str,
+}
+
+/// Parsed HTTP server request. `status` is `OK` on success or a negative
+/// error code; `method` is the request token, `target` the origin-form
+/// request target, `path` the target before `?`, `minor` 0/1 for HTTP/1.0/1.1,
+/// `headers` normalized as `Name: value\n` lines, `body` the decoded body,
+/// and `keep_alive` the HTTP connection persistence decision.
+pub struct ServerRequest {
+  status: i32,
+  method: str,
+  target: str,
+  path: str,
+  minor: i32,
+  headers: str,
+  body: str,
+  keep_alive: bool,
+}
+
+/// Editable HTTP server response description. Use `server_response_new`,
+/// `server_response_add_header`, `server_response_set_body`, and
+/// `server_response_set_chunked`, then `build_response`. `headers` stores
+/// normalized `Name: value\n` lines.
+pub struct ServerResponse {
+  code: i32,
+  headers: str,
+  body: str,
+  chunked: bool,
+}
+
+/// Result of a bounded `serve`/`serve_connection` call: `status` is the
+/// listener/request outcome, `accepted` the connections accepted, and
+/// `requests` the requests answered.
+pub struct ServeResult {
+  status: i32,
+  accepted: i32,
+  requests: i32,
+}
+
+/// Explicit redirect-following policy for `Client`. Disabled policies leave
+/// 3xx responses untouched. Enabled policies follow at most `max_redirects`
+/// (1..MAX_REDIRECTS) consecutive 3xx hops; `same_host` requires every hop to
+/// keep the original host and port; non-empty `path_prefix` must start with
+/// `/` and every redirect target path must match it on a segment boundary.
+pub struct RedirectPolicy {
+  enabled: bool,
+  max_redirects: i32,
+  same_host: bool,
+  path_prefix: str,
+}
+
+/// Explicit client options. Defaults leave redirects disabled, content
+/// decoding disabled, cookies disabled, and no proxy configured. Decoding is
+/// bounded by `max_decoded_bytes` in `0..MAX_DECODED_BYTES`; when non-empty
+/// `proxy` must be a numeric-IPv4 `http://host[:port]` URL with no path/query.
+pub struct ClientOptions {
+  redirects: RedirectPolicy,
+  decode_content: bool,
+  max_decoded_bytes: i32,
+  cookies: bool,
+  proxy: str,
+}
+
+/// Mutable client state: explicit options plus the owned cookie jar used only
+/// when `options.cookies` is true. No global or implicit client state exists.
+pub struct Client {
+  options: ClientOptions,
+  jar: CookieJar,
+}
+
+/// Bounded cookie jar with domain/path/expiry/host-only rules. Secure cookies
+/// received over plain `http://` are rejected and never stored or sent.
+/// `entries` is an internal serialized representation; use the `cookie_jar_*`
+/// functions rather than editing it directly.
+pub struct CookieJar {
+  entries: str,
+}
+
+// Internal signed decimal parse.
+struct SignedDec {
+  ok: bool,
+  value: i64,
+}
+
+// Internal HTTP-date parse.
+struct HttpDate {
+  ok: bool,
+  epoch: i64,
+}
+
+// Internal redirect target resolution.
+struct RedirectTarget {
+  status: i32,
+  url: str,
+}
+
+// Internal parse result for one Set-Cookie header.
+struct CookieParse {
+  status: i32,
+  name: str,
+  value: str,
+  domain: str,
+  host_only: bool,
+  path: str,
+  expires_at: i64,
+  secure: bool,
+}
+
+// Internal result for one cookie jar removal/insertion.
+struct CookieStore {
+  status: i32,
+  entries: str,
+}
+
+// Internal proxy URL validation result.
+struct ProxyInfo {
+  status: i32,
+  addr: u32,
+  port: i32,
+}
+
+// Internal decode result for one content-coding body.
+struct DecodeResult {
+  status: i32,
+  data: str,
+}
+
+/// One parsed `multipart/form-data` part. `status` is `OK`, `ERR_NOT_FOUND`
+/// for an out-of-range index, or `ERR_INVALID` for a malformed form/index;
+/// `name`/`filename` come from `Content-Disposition`, `content_type` is the
+/// part's optional `Content-Type`, `headers` is the normalized header block,
+/// and `body` is the exact part bytes (binary-safe).
+pub struct MultipartPart {
+  status: i32,
+  name: str,
+  filename: str,
+  content_type: str,
+  headers: str,
+  body: str,
+}
+
+/// Result of bounded `parse_multipart`: `status` is `OK` or a negative error;
+/// `boundary` is the validated boundary; `count` is the part count; `parts`
+/// is an internal length-prefixed record used by `multipart_part_at`.
+pub struct MultipartForm {
+  status: i32,
+  boundary: str,
+  count: i32,
+  parts: str,
+}
+
+// Internal parsed form-data parameter lookup result.
+struct ParamValue {
+  status: i32,
+  value: str,
+  present: bool,
+}
+
+// Internal parsed media-header result.
+struct MediaHeader {
+  status: i32,
+  media_type: str,
+  params: str,
+}
+
+// Internal part parse result.
+struct MultipartParse {
+  status: i32,
+  part: MultipartPart,
+}
+
+// Internal parsed status line.
+struct StatusLine {
+  status: i32,
+  code: i32,
+  minor: i32,
+}
+
+// Internal parsed header line.
+struct HeaderLine {
+  status: i32,
+  name: str,
+  value: str,
+}
+
+// Internal parsed head.
+struct Head {
+  status: i32,
+  code: i32,
+  minor: i32,
+  headers: str,
+  mode: i32,
+  length: i64,
+}
+
+// Internal line read result.
+struct LineResult {
+  status: i32,
+  line: str,
+}
+
+// Internal single-byte read result.
+struct ByteResult {
+  status: i32,
+  value: u8,
+}
+
+// Internal payload read result.
+struct PayloadResult {
+  status: i32,
+  data: str,
+}
+
+// Internal chunk-size parse result.
+struct ChunkParse {
+  status: i32,
+  size: i64,
+}
+
+// Internal parsed request line.
+struct RequestLine {
+  status: i32,
+  method: str,
+  target: str,
+  path: str,
+  minor: i32,
+}
+
+// Internal parsed Connection header flags.
+struct ConnFlags {
+  status: i32,
+  close: bool,
+  keep: bool,
+}
+
+// Internal connection/read state. `fd < 0` selects in-memory mode over `buf`.
+struct Conn {
+  fd: i32,
+  buf: str,
+  pos: usize,
+  start_ns: i64,
+  timeout_ms: i32,
+}
+
+fn is_token_char(c: u8) -> bool {
+  if c >= 48u8 && c <= 57u8 { return true; }
+  if c >= 65u8 && c <= 90u8 { return true; }
+  if c >= 97u8 && c <= 122u8 { return true; }
+  if c == 33u8 || c == 35u8 || c == 36u8 || c == 37u8 || c == 38u8 ||
+     c == 39u8 || c == 42u8 || c == 43u8 || c == 45u8 || c == 46u8 ||
+     c == 94u8 || c == 95u8 || c == 96u8 || c == 124u8 || c == 126u8 {
+    return true;
+  }
+  return false;
+}
+
+fn is_header_value_char(c: u8) -> bool {
+  if c == 9u8 { return true; }
+  if c < 32u8 || c == 127u8 { return false; }
+  return true;
+}
+
+fn is_hws(c: u8) -> bool {
+  return c == 32u8 || c == 9u8;
+}
+
+fn byte_ci_eq(a: u8, b: u8) -> bool {
+  u8 x = a;
+  u8 y = b;
+  if x >= 65u8 && x <= 90u8 { x = x + 32u8; }
+  if y >= 65u8 && y <= 90u8 { y = y + 32u8; }
+  return x == y;
+}
+
+fn str_eq_ci(a: str, b: str) -> bool {
+  usize na = str_len(a);
+  usize nb = str_len(b);
+  if na != nb { return false; }
+  usize i = 0usize;
+  while i < na {
+    if !byte_ci_eq(a[i], b[i]) { return false; }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn str_eq_lit_ci(a: str, lit: str) -> bool {
+  return str_eq_ci(a, lit);
+}
+
+fn str_eq_ci_lit(s: str, lit: str) -> bool {
+  return str_eq_ci(s, lit);
+}
+
+fn valid_header_name(name: str) -> bool {
+  usize n = str_len(name);
+  if n == 0usize { return false; }
+  usize i = 0usize;
+  while i < n {
+    if !is_token_char(name[i]) { return false; }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn valid_header_value(value: str) -> bool {
+  usize n = str_len(value);
+  usize i = 0usize;
+  while i < n {
+    if !is_header_value_char(value[i]) { return false; }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn trim_hws_range(s: str) -> str {
+  usize n = str_len(s);
+  usize start = 0usize;
+  while start < n && is_hws(s[start]) { start = start + 1usize; }
+  usize end = n;
+  while end > start && is_hws(s[end - 1usize]) { end = end - 1usize; }
+  return text::slice(s, start, end - start);
+}
+
+fn hex_val(c: u8) -> i32 {
+  if c >= 48u8 && c <= 57u8 { return (c as i32) - 48; }
+  if c >= 97u8 && c <= 102u8 { return (c as i32) - 97 + 10; }
+  if c >= 65u8 && c <= 70u8 { return (c as i32) - 65 + 10; }
+  return -1;
+}
+
+fn parse_decimal_capped(value: str) -> i64 {
+  usize n = str_len(value);
+  if n == 0usize { return -1i64; }
+  i64 cap = (MAX_BODY_BYTES as i64) + 1i64;
+  i64 v = 0i64;
+  usize i = 0usize;
+  while i < n {
+    u8 c = value[i];
+    if c < 48u8 || c > 57u8 { return -1i64; }
+    if v <= cap {
+      v = v * 10i64 + ((c as i64) - 48i64);
+      if v > cap { v = cap; }
+    }
+    i = i + 1usize;
+  }
+  return v;
+}
+
+fn parse_u32_dec(value: str) -> i32 {
+  usize n = str_len(value);
+  if n == 0usize || n > 5usize { return -1; }
+  i32 v = 0;
+  usize i = 0usize;
+  while i < n {
+    u8 c = value[i];
+    if c < 48u8 || c > 57u8 { return -1; }
+    v = v * 10 + ((c as i32) - 48);
+    if v > 65535 { return -1; }
+    i = i + 1usize;
+  }
+  if v < 1 { return -1; }
+  return v;
+}
+
+fn left_ms(start_ns: i64, timeout_ms: i32) -> i32 {
+  i64 now = time::clock_ns();
+  i64 elapsed = now - start_ns;
+  if elapsed < 0i64 { elapsed = 0i64; }
+  elapsed = elapsed / 1000000i64;
+  i64 rem = (timeout_ms as i64) - elapsed;
+  if rem < 0i64 { return -1; }
+  if rem > (net::TIMEOUT_MAX as i64) { return net::TIMEOUT_MAX; }
+  return rem as i32;
+}
+
+/// Parse a bounded HTTP URL with the `http://` scheme and a numeric IPv4 host.
+/// Supports `http://a.b.c.d[:port][/path][?query]`; default port is 80 and
+/// empty path becomes `/`. Returns `ERR_UNSUPPORTED` for HTTPS/TLS, other
+/// schemes, DNS names, IPv6, userinfo, and fragments; `ERR_INVALID` for
+/// malformed numeric URLs/ports or control bytes; `ERR_TOO_LARGE` above
+/// `MAX_URL_BYTES`.
+pub fn parse_url(url: str) -> Url {
+  usize n = str_len(url);
+  if n == 0usize {
+    return Url(ERR_INVALID, 0u32, 0, "", "", "");
+  }
+  if n > (MAX_URL_BYTES as usize) {
+    return Url(ERR_TOO_LARGE, 0u32, 0, "", "", "");
+  }
+  usize i = 0usize;
+  while i < n {
+    u8 c = url[i];
+    if c <= 32u8 || c == 127u8 {
+      return Url(ERR_INVALID, 0u32, 0, "", "", "");
+    }
+    if c == 35u8 {
+      return Url(ERR_UNSUPPORTED, 0u32, 0, "", "", "");
+    }
+    i = i + 1usize;
+  }
+  usize scheme_end = n;
+  i = 0usize;
+  while i + 2usize < n {
+    if url[i] == 58u8 && url[i + 1usize] == 47u8 &&
+       url[i + 2usize] == 47u8 {
+      scheme_end = i;
+      break;
+    }
+    i = i + 1usize;
+  }
+  if scheme_end == n {
+    return Url(ERR_INVALID, 0u32, 0, "", "", "");
+  }
+  str scheme = text::slice(url, 0usize, scheme_end);
+  if !str_eq_lit_ci(scheme, "http") {
+    return Url(ERR_UNSUPPORTED, 0u32, 0, "", "", "");
+  }
+  usize rest = scheme_end + 3usize;
+  if rest >= n {
+    return Url(ERR_INVALID, 0u32, 0, "", "", "");
+  }
+  usize auth_end = rest;
+  while auth_end < n && url[auth_end] != 47u8 && url[auth_end] != 63u8 {
+    auth_end = auth_end + 1usize;
+  }
+  if auth_end == rest {
+    return Url(ERR_INVALID, 0u32, 0, "", "", "");
+  }
+  str authority = text::slice(url, rest, auth_end - rest);
+  usize an = str_len(authority);
+  i = 0usize;
+  while i < an {
+    u8 c = authority[i];
+    if c == 64u8 {
+      return Url(ERR_UNSUPPORTED, 0u32, 0, "", "", "");
+    }
+    if c == 91u8 || c == 93u8 {
+      return Url(ERR_UNSUPPORTED, 0u32, 0, "", "", "");
+    }
+    i = i + 1usize;
+  }
+  usize colon = an;
+  i = 0usize;
+  while i < an {
+    if authority[i] == 58u8 {
+      if colon != an {
+        return Url(ERR_UNSUPPORTED, 0u32, 0, "", "", "");
+      }
+      colon = i;
+    }
+    i = i + 1usize;
+  }
+  str host_part = "";
+  i32 port = 80;
+  if colon != an {
+    host_part = text::slice(authority, 0usize, colon);
+    str port_part = text::slice(authority, colon + 1usize,
+                                an - colon - 1usize);
+    port = parse_u32_dec(port_part);
+    if port < 0 {
+      return Url(ERR_INVALID, 0u32, 0, "", "", "");
+    }
+  } else {
+    host_part = authority;
+  }
+  if str_len(host_part) == 0usize {
+    return Url(ERR_INVALID, 0u32, 0, "", "", "");
+  }
+  net::Ipv4 ip = net::parse_ipv4(host_part);
+  if ip.status != 0 {
+    if ip.status == net::ERR_UNSUPPORTED {
+      return Url(ERR_UNSUPPORTED, 0u32, 0, "", "", "");
+    }
+    return Url(ERR_INVALID, 0u32, 0, "", "", "");
+  }
+  str host = net::format_ipv4(ip.addr);
+  str host_header = str_concat(host, "");
+  if port != 80 {
+    host_header = str_concat(host, ":");
+    host_header = str_concat(host_header, format::i32_to_str(port));
+  }
+  str target = "/";
+  if auth_end < n {
+    if url[auth_end] == 47u8 {
+      target = text::slice(url, auth_end, n - auth_end);
+    } else {
+      target = str_concat("/", text::slice(url, auth_end, n - auth_end));
+    }
+  }
+  return Url(OK, ip.addr, port, host, host_header, target);
+}
+
+/// Construct a request with an explicit method string (`GET`, `HEAD`, or
+/// `POST`). Unsupported methods are rejected later by `build_request`/`fetch`
+/// with `ERR_UNSUPPORTED`; invalid timeout/URL/body fail there as well.
+pub fn request_new(method: str, url: str, timeout_ms: i32) -> Request {
+  return Request(method, url, "", "", timeout_ms);
+}
+
+/// Construct a `GET` request for `url` with `timeout_ms`.
+pub fn request_get(url: str, timeout_ms: i32) -> Request {
+  return Request("GET", url, "", "", timeout_ms);
+}
+
+/// Construct a `HEAD` request for `url` with `timeout_ms`.
+pub fn request_head(url: str, timeout_ms: i32) -> Request {
+  return Request("HEAD", url, "", "", timeout_ms);
+}
+
+/// Construct a `POST` request for `url` with `body` and `timeout_ms`.
+pub fn request_post(url: str, body: str, timeout_ms: i32) -> Request {
+  return Request("POST", url, "", body, timeout_ms);
+}
+
+fn reserved_header_name(name: str) -> bool {
+  return str_eq_ci_lit(name, "host") ||
+         str_eq_ci_lit(name, "content-length") ||
+         str_eq_ci_lit(name, "transfer-encoding") ||
+         str_eq_ci_lit(name, "connection") ||
+         str_eq_ci_lit(name, "expect") ||
+         str_eq_ci_lit(name, "upgrade");
+}
+
+/// Append an extra request header (`Name: value`). Names must be RFC token
+/// strings; values must not contain CR/LF or control bytes except HTAB; outer
+/// spaces/tabs are trimmed. Framing/routing headers (`Host`, `Content-Length`,
+/// `Transfer-Encoding`, `Connection`, `Expect`, `Upgrade`) are rejected with
+/// `ERR_INVALID` because the client sets them deterministically. Returns `OK`,
+/// `ERR_INVALID`, or `ERR_TOO_LARGE` when request headers exceed
+/// `MAX_HEADER_BYTES`.
+pub fn request_add_header(req: view mut Request, name: str,
+                          value: str) -> i32 {
+  if !valid_header_name(name) {
+    return ERR_INVALID;
+  }
+  if reserved_header_name(name) {
+    return ERR_INVALID;
+  }
+  if !valid_header_value(value) {
+    return ERR_INVALID;
+  }
+  str v = trim_hws_range(value);
+  str line = str_concat(name, ": ");
+  line = str_concat(line, v);
+  line = str_concat(line, "\r\n");
+  usize next = str_len((*req).headers) + str_len(line);
+  if next > (MAX_HEADER_BYTES as usize) {
+    return ERR_TOO_LARGE;
+  }
+  (*req).headers = str_concat((*req).headers, line);
+  return OK;
+}
+
+/// Set the request body. Bodies larger than `MAX_BODY_BYTES` fail with
+/// `ERR_TOO_LARGE`; non-`POST` requests with a non-empty body fail in
+/// `build_request`/`fetch` with `ERR_INVALID`.
+pub fn request_set_body(req: view mut Request, body: str) -> i32 {
+  if str_len(body) > (MAX_BODY_BYTES as usize) {
+    return ERR_TOO_LARGE;
+  }
+  (*req).body = body;
+  return OK;
+}
+
+fn build_with_target(req: Request, u: Url, target: str) -> BuildResult {
+  if req.timeout_ms < 0 || req.timeout_ms > net::TIMEOUT_MAX {
+    return BuildResult(ERR_INVALID, "");
+  }
+  if req.method == "GET" || req.method == "HEAD" ||
+     req.method == "POST" {
+    // supported method
+  } else {
+    return BuildResult(ERR_UNSUPPORTED, "");
+  }
+  usize body_len = str_len(req.body);
+  if body_len > (MAX_BODY_BYTES as usize) {
+    return BuildResult(ERR_TOO_LARGE, "");
+  }
+  if req.method != "POST" && body_len != 0usize {
+    return BuildResult(ERR_INVALID, "");
+  }
+  if str_len(target) == 0usize {
+    return BuildResult(ERR_INVALID, "");
+  }
+  str prefix = str_concat(req.method, " ");
+  prefix = str_concat(prefix, target);
+  prefix = str_concat(prefix, " HTTP/1.1\r\nHost: ");
+  prefix = str_concat(prefix, u.host_header);
+  prefix = str_concat(prefix, "\r\nConnection: close\r\n");
+  prefix = str_concat(prefix, req.headers);
+  if req.method == "POST" {
+    prefix = str_concat(prefix, "Content-Length: ");
+    prefix = str_concat(prefix, format::i64_to_str(body_len as i64));
+    prefix = str_concat(prefix, "\r\n");
+  }
+  prefix = str_concat(prefix, "\r\n");
+  if str_len(prefix) > (MAX_HEADER_BYTES as usize) {
+    return BuildResult(ERR_TOO_LARGE, "");
+  }
+  if req.method == "POST" {
+    return BuildResult(OK, str_concat(prefix, req.body));
+  }
+  return BuildResult(OK, prefix);
+}
+
+fn build_with_url(req: Request, u: Url) -> BuildResult {
+  return build_with_target(req, u, u.target);
+}
+
+/// Build the complete HTTP/1.1 request bytes deterministically. Validates
+/// timeout (`0..TIMEOUT_MAX`), method (`GET`/`HEAD`/`POST`), URL, body shape,
+/// and header bounds. Returns `ERR_INVALID`/`ERR_UNSUPPORTED`/`ERR_TOO_LARGE`
+/// on failure.
+pub fn build_request(req: Request) -> BuildResult {
+  Url u = parse_url(req.url);
+  if u.status != OK {
+    return BuildResult(u.status, "");
+  }
+  return build_with_url(req, u);
+}
+
+fn conn_fill(c: view mut Conn, max_read: i32) -> i32 {
+  if (*c).pos < str_len((*c).buf) {
+    return 1;
+  }
+  if (*c).fd < 0 {
+    return 0;
+  }
+  i32 left = left_ms((*c).start_ns, (*c).timeout_ms);
+  if left < 0 {
+    return ERR_TIMEOUT;
+  }
+  i32 mr = max_read;
+  if mr < 1 { mr = 1; }
+  if mr > net::IO_MAX { mr = net::IO_MAX; }
+  net::RecvResult rr = net::recv(net::Socket((*c).fd), mr, left);
+  if rr.status < 0 {
+    return rr.status;
+  }
+  if rr.status == 0 {
+    (*c).buf = "";
+    (*c).pos = 0usize;
+    return 0;
+  }
+  (*c).buf = rr.data;
+  (*c).pos = 0usize;
+  return 1;
+}
+
+fn conn_read_byte(c: view mut Conn) -> ByteResult {
+  i32 fr = conn_fill(c, READ_CHUNK);
+  if fr < 0 {
+    return ByteResult(fr, 0u8);
+  }
+  if fr == 0 {
+    return ByteResult(1, 0u8);
+  }
+  u8 ch = (*c).buf[(*c).pos];
+  (*c).pos = (*c).pos + 1usize;
+  return ByteResult(0, ch);
+}
+
+fn conn_read_line(c: view mut Conn, max_len: i32) -> LineResult {
+  str line = "";
+  i32 count = 0;
+  while true {
+    i32 fr = conn_fill(c, READ_CHUNK);
+    if fr < 0 {
+      return LineResult(fr, "");
+    }
+    if fr == 0 {
+      if count == 0 {
+        return LineResult(1, "");
+      }
+      return LineResult(ERR_PROTOCOL, "");
+    }
+    usize n = str_len((*c).buf);
+    usize start = (*c).pos;
+    usize i = start;
+    while i < n {
+      u8 ch = (*c).buf[i];
+      if ch == 13u8 || ch == 10u8 {
+        break;
+      }
+      i = i + 1usize;
+    }
+    if i > start {
+      i32 seg = (i - start) as i32;
+      if count + seg > max_len {
+        return LineResult(ERR_TOO_LARGE, "");
+      }
+      if start == 0usize && i == n {
+        line = str_concat(line, (*c).buf);
+      } else {
+        line = str_concat(line, text::slice((*c).buf, start, i - start));
+      }
+      count = count + seg;
+      (*c).pos = i;
+    }
+    if i == n {
+      continue;
+    }
+    u8 ch = (*c).buf[i];
+    if ch == 10u8 {
+      return LineResult(ERR_PROTOCOL, "");
+    }
+    (*c).pos = i + 1usize;
+    if (*c).pos >= n {
+      i32 fr2 = conn_fill(c, READ_CHUNK);
+      if fr2 < 0 {
+        return LineResult(fr2, "");
+      }
+      if fr2 == 0 {
+        return LineResult(ERR_PROTOCOL, "");
+      }
+    }
+    u8 lf = (*c).buf[(*c).pos];
+    (*c).pos = (*c).pos + 1usize;
+    if lf != 10u8 {
+      return LineResult(ERR_PROTOCOL, "");
+    }
+    return LineResult(0, line);
+  }
+  return LineResult(ERR_PROTOCOL, "");
+}
+
+fn parse_status_line(line: str) -> StatusLine {
+  usize n = str_len(line);
+  if n < 12usize {
+    return StatusLine(ERR_PROTOCOL, 0, 0);
+  }
+  if line[0] != 72u8 || line[1] != 84u8 || line[2] != 84u8 ||
+     line[3] != 80u8 || line[4] != 47u8 || line[5] != 49u8 ||
+     line[6] != 46u8 {
+    return StatusLine(ERR_PROTOCOL, 0, 0);
+  }
+  i32 minor = 0;
+  if line[7] == 48u8 {
+    minor = 0;
+  } else if line[7] == 49u8 {
+    minor = 1;
+  } else {
+    return StatusLine(ERR_PROTOCOL, 0, 0);
+  }
+  if line[8] != 32u8 {
+    return StatusLine(ERR_PROTOCOL, 0, 0);
+  }
+  if line[9] < 48u8 || line[9] > 57u8 ||
+     line[10] < 48u8 || line[10] > 57u8 ||
+     line[11] < 48u8 || line[11] > 57u8 {
+    return StatusLine(ERR_PROTOCOL, 0, 0);
+  }
+  i32 code = ((line[9] as i32) - 48) * 100 +
+             ((line[10] as i32) - 48) * 10 +
+             ((line[11] as i32) - 48);
+  if code < 100 || code > 599 {
+    return StatusLine(ERR_PROTOCOL, 0, 0);
+  }
+  if n > 12usize && line[12] != 32u8 {
+    return StatusLine(ERR_PROTOCOL, 0, 0);
+  }
+  usize i = 12usize;
+  while i < n {
+    u8 c = line[i];
+    if (c < 32u8 && c != 9u8) || c == 127u8 {
+      return StatusLine(ERR_PROTOCOL, 0, 0);
+    }
+    i = i + 1usize;
+  }
+  return StatusLine(0, code, minor);
+}
+
+fn parse_header_line(line: str) -> HeaderLine {
+  usize n = str_len(line);
+  if n == 0usize {
+    return HeaderLine(ERR_PROTOCOL, "", "");
+  }
+  usize colon = n;
+  usize i = 0usize;
+  while i < n {
+    if line[i] == 58u8 {
+      colon = i;
+      break;
+    }
+    i = i + 1usize;
+  }
+  if colon == n || colon == 0usize {
+    return HeaderLine(ERR_PROTOCOL, "", "");
+  }
+  i = 0usize;
+  while i < colon {
+    if !is_token_char(line[i]) {
+      return HeaderLine(ERR_PROTOCOL, "", "");
+    }
+    i = i + 1usize;
+  }
+  str name = text::slice(line, 0usize, colon);
+  str raw_value = text::slice(line, colon + 1usize, n - colon - 1usize);
+  usize vn = str_len(raw_value);
+  usize vs = 0usize;
+  while vs < vn && is_hws(raw_value[vs]) { vs = vs + 1usize; }
+  usize ve = vn;
+  while ve > vs && is_hws(raw_value[ve - 1usize]) { ve = ve - 1usize; }
+  str value = text::slice(raw_value, vs, ve - vs);
+  if !valid_header_value(value) {
+    return HeaderLine(ERR_PROTOCOL, "", "");
+  }
+  return HeaderLine(0, name, value);
+}
+
+fn parse_chunk_size(line: str) -> ChunkParse {
+  usize n = str_len(line);
+  if n == 0usize {
+    return ChunkParse(ERR_PROTOCOL, 0i64);
+  }
+  i64 size = 0i64;
+  i32 digits = 0;
+  bool too_large = false;
+  usize i = 0usize;
+  while i < n && line[i] != 59u8 {
+    u8 c = line[i];
+    i32 v = hex_val(c);
+    if v < 0 {
+      return ChunkParse(ERR_PROTOCOL, 0i64);
+    }
+    if !too_large {
+      size = size * 16i64 + (v as i64);
+      if size > (MAX_BODY_BYTES as i64) {
+        too_large = true;
+      }
+    }
+    digits = digits + 1;
+    i = i + 1usize;
+  }
+  if digits == 0 {
+    return ChunkParse(ERR_PROTOCOL, 0i64);
+  }
+  if i < n {
+    if line[i] != 59u8 {
+      return ChunkParse(ERR_PROTOCOL, 0i64);
+    }
+    usize j = i + 1usize;
+    while j < n {
+      u8 c = line[j];
+      if c < 32u8 || c == 127u8 {
+        return ChunkParse(ERR_PROTOCOL, 0i64);
+      }
+      j = j + 1usize;
+    }
+  }
+  if too_large {
+    return ChunkParse(ERR_TOO_LARGE, 0i64);
+  }
+  return ChunkParse(0, size);
+}
+
+fn conn_read_head(c: view mut Conn, method: str) -> Head {
+  LineResult first = conn_read_line(c, MAX_HEADER_LINE);
+  if first.status == 1 {
+    return Head(ERR_PROTOCOL, 0, 0, "", MODE_NONE, 0i64);
+  }
+  if first.status < 0 {
+    return Head(first.status, 0, 0, "", MODE_NONE, 0i64);
+  }
+  StatusLine sl = parse_status_line(first.line);
+  if sl.status != 0 {
+    return Head(sl.status, 0, 0, "", MODE_NONE, 0i64);
+  }
+  if sl.code < 200 {
+    return Head(ERR_UNSUPPORTED, 0, 0, "", MODE_NONE, 0i64);
+  }
+  i32 header_total = (str_len(first.line) as i32) + 2;
+  if header_total > MAX_HEADER_BYTES {
+    return Head(ERR_TOO_LARGE, 0, 0, "", MODE_NONE, 0i64);
+  }
+  str headers = "";
+  i32 header_count = 0;
+  bool has_cl = false;
+  bool has_te = false;
+  bool te_chunked = false;
+  i64 cl = 0i64;
+  while true {
+    LineResult lr = conn_read_line(c, MAX_HEADER_LINE);
+    if lr.status == 1 {
+      return Head(ERR_PROTOCOL, 0, 0, "", MODE_NONE, 0i64);
+    }
+    if lr.status < 0 {
+      return Head(lr.status, 0, 0, "", MODE_NONE, 0i64);
+    }
+    header_total = header_total + (str_len(lr.line) as i32) + 2;
+    if header_total > MAX_HEADER_BYTES {
+      return Head(ERR_TOO_LARGE, 0, 0, "", MODE_NONE, 0i64);
+    }
+    if str_len(lr.line) == 0usize {
+      break;
+    }
+    header_count = header_count + 1;
+    if header_count > MAX_HEADERS {
+      return Head(ERR_TOO_LARGE, 0, 0, "", MODE_NONE, 0i64);
+    }
+    HeaderLine hl = parse_header_line(lr.line);
+    if hl.status != 0 {
+      return Head(hl.status, 0, 0, "", MODE_NONE, 0i64);
+    }
+    str canon = str_concat(hl.name, ": ");
+    canon = str_concat(canon, hl.value);
+    canon = str_concat(canon, "\n");
+    headers = str_concat(headers, canon);
+    if str_eq_ci_lit(hl.name, "content-length") {
+      if has_cl {
+        return Head(ERR_PROTOCOL, 0, 0, "", MODE_NONE, 0i64);
+      }
+      i64 v = parse_decimal_capped(hl.value);
+      if v < 0i64 {
+        return Head(ERR_PROTOCOL, 0, 0, "", MODE_NONE, 0i64);
+      }
+      has_cl = true;
+      cl = v;
+    } else if str_eq_ci_lit(hl.name, "transfer-encoding") {
+      if has_te {
+        return Head(ERR_PROTOCOL, 0, 0, "", MODE_NONE, 0i64);
+      }
+      has_te = true;
+      te_chunked = str_eq_ci_lit(hl.value, "chunked");
+    }
+  }
+  if has_cl && has_te {
+    return Head(ERR_PROTOCOL, 0, 0, "", MODE_NONE, 0i64);
+  }
+  if has_te && !te_chunked {
+    return Head(ERR_UNSUPPORTED, 0, 0, "", MODE_NONE, 0i64);
+  }
+  i32 mode = MODE_CLOSE;
+  if method == "HEAD" || sl.code == 204 || sl.code == 304 {
+    mode = MODE_NONE;
+  } else if has_te {
+    mode = MODE_CHUNKED;
+  } else if has_cl {
+    if cl > (MAX_BODY_BYTES as i64) {
+      return Head(ERR_TOO_LARGE, 0, 0, "", MODE_NONE, 0i64);
+    }
+    mode = MODE_LENGTH;
+  }
+  return Head(OK, sl.code, sl.minor, headers, mode, cl);
+}
+
+fn conn_read_exact(c: view mut Conn, count: i64) -> PayloadResult {
+  if count < 0i64 || count > (MAX_BODY_BYTES as i64) {
+    return PayloadResult(ERR_TOO_LARGE, "");
+  }
+  usize need = count as usize;
+  usize got = 0usize;
+  str out = "";
+  while got < need {
+    usize buf_len = str_len((*c).buf);
+    usize avail = 0usize;
+    if (*c).pos < buf_len {
+      avail = buf_len - (*c).pos;
+    }
+    if avail > 0usize {
+      usize take = need - got;
+      if take > avail { take = avail; }
+      if (*c).pos == 0usize && take == avail {
+        out = str_concat(out, (*c).buf);
+      } else {
+        out = str_concat(out, text::slice((*c).buf, (*c).pos, take));
+      }
+      (*c).pos = (*c).pos + take;
+      got = got + take;
+      continue;
+    }
+    if (*c).fd < 0 {
+      return PayloadResult(ERR_PROTOCOL, "");
+    }
+    i32 left = left_ms((*c).start_ns, (*c).timeout_ms);
+    if left < 0 {
+      return PayloadResult(ERR_TIMEOUT, "");
+    }
+    usize rem = need - got;
+    i32 mr = BODY_CHUNK;
+    if rem < (mr as usize) {
+      mr = rem as i32;
+    }
+    if mr < 1 { mr = 1; }
+    net::RecvResult rr = net::recv(net::Socket((*c).fd), mr, left);
+    if rr.status < 0 {
+      return PayloadResult(rr.status, "");
+    }
+    if rr.status == 0 {
+      return PayloadResult(ERR_PROTOCOL, "");
+    }
+    out = str_concat(out, rr.data);
+    got = got + (rr.status as usize);
+  }
+  return PayloadResult(OK, out);
+}
+
+fn conn_read_until_eof(c: view mut Conn) -> PayloadResult {
+  str out = "";
+  i64 total = 0i64;
+  while true {
+    usize buf_len = str_len((*c).buf);
+    usize avail = 0usize;
+    if (*c).pos < buf_len {
+      avail = buf_len - (*c).pos;
+    }
+    if avail > 0usize {
+      if total + (avail as i64) > (MAX_BODY_BYTES as i64) {
+        return PayloadResult(ERR_TOO_LARGE, "");
+      }
+      if (*c).pos == 0usize && avail == buf_len {
+        out = str_concat(out, (*c).buf);
+      } else {
+        out = str_concat(out, text::slice((*c).buf, (*c).pos, avail));
+      }
+      (*c).pos = (*c).pos + avail;
+      total = total + (avail as i64);
+      continue;
+    }
+    if (*c).fd < 0 {
+      return PayloadResult(OK, out);
+    }
+    i32 left = left_ms((*c).start_ns, (*c).timeout_ms);
+    if left < 0 {
+      return PayloadResult(ERR_TIMEOUT, "");
+    }
+    net::RecvResult rr = net::recv(net::Socket((*c).fd), BODY_CHUNK, left);
+    if rr.status < 0 {
+      return PayloadResult(rr.status, "");
+    }
+    if rr.status == 0 {
+      return PayloadResult(OK, out);
+    }
+    if total + (rr.status as i64) > (MAX_BODY_BYTES as i64) {
+      return PayloadResult(ERR_TOO_LARGE, "");
+    }
+    out = str_concat(out, rr.data);
+    total = total + (rr.status as i64);
+  }
+  return PayloadResult(OK, out);
+}
+
+fn conn_read_chunked(c: view mut Conn) -> PayloadResult {
+  str body = "";
+  i64 total = 0i64;
+  i32 chunks = 0;
+  i64 overhead = 0i64;
+  while true {
+    LineResult lr = conn_read_line(c, 1024);
+    if lr.status == 1 {
+      return PayloadResult(ERR_PROTOCOL, "");
+    }
+    if lr.status < 0 {
+      return PayloadResult(lr.status, "");
+    }
+    overhead = overhead + (str_len(lr.line) as i64) + 2i64;
+    if overhead > (MAX_HEADER_BYTES as i64) {
+      return PayloadResult(ERR_TOO_LARGE, "");
+    }
+    ChunkParse cp = parse_chunk_size(lr.line);
+    if cp.status != 0 {
+      return PayloadResult(cp.status, "");
+    }
+    if cp.size == 0i64 {
+      i32 trailers = 0;
+      while true {
+        LineResult tl = conn_read_line(c, MAX_HEADER_LINE);
+        if tl.status == 1 {
+          return PayloadResult(ERR_PROTOCOL, "");
+        }
+        if tl.status < 0 {
+          return PayloadResult(tl.status, "");
+        }
+        overhead = overhead + (str_len(tl.line) as i64) + 2i64;
+        if overhead > (MAX_HEADER_BYTES as i64) {
+          return PayloadResult(ERR_TOO_LARGE, "");
+        }
+        if str_len(tl.line) == 0usize {
+          return PayloadResult(OK, body);
+        }
+        trailers = trailers + 1;
+        if trailers > MAX_HEADERS {
+          return PayloadResult(ERR_TOO_LARGE, "");
+        }
+        HeaderLine th = parse_header_line(tl.line);
+        if th.status != 0 {
+          return PayloadResult(th.status, "");
+        }
+      }
+    }
+    chunks = chunks + 1;
+    if chunks > MAX_CHUNKS {
+      return PayloadResult(ERR_TOO_LARGE, "");
+    }
+    if total + cp.size > (MAX_BODY_BYTES as i64) {
+      return PayloadResult(ERR_TOO_LARGE, "");
+    }
+    PayloadResult pr = conn_read_exact(c, cp.size);
+    if pr.status != 0 {
+      return pr;
+    }
+    body = str_concat(body, pr.data);
+    total = total + cp.size;
+    ByteResult cr = conn_read_byte(c);
+    if cr.status == 1 {
+      return PayloadResult(ERR_PROTOCOL, "");
+    }
+    if cr.status < 0 {
+      return PayloadResult(cr.status, "");
+    }
+    if cr.value != 13u8 {
+      return PayloadResult(ERR_PROTOCOL, "");
+    }
+    ByteResult lf = conn_read_byte(c);
+    if lf.status == 1 {
+      return PayloadResult(ERR_PROTOCOL, "");
+    }
+    if lf.status < 0 {
+      return PayloadResult(lf.status, "");
+    }
+    if lf.value != 10u8 {
+      return PayloadResult(ERR_PROTOCOL, "");
+    }
+  }
+  return PayloadResult(ERR_PROTOCOL, "");
+}
+
+fn read_response_conn(c: view mut Conn, method: str) -> Response {
+  Head h = conn_read_head(c, method);
+  if h.status != 0 {
+    return Response(h.status, 0, 0, "", "");
+  }
+  if h.mode == MODE_NONE {
+    return Response(OK, h.code, h.minor, h.headers, "");
+  }
+  PayloadResult pr = PayloadResult(ERR_PROTOCOL, "");
+  if h.mode == MODE_LENGTH {
+    pr = conn_read_exact(c, h.length);
+  } else if h.mode == MODE_CHUNKED {
+    pr = conn_read_chunked(c);
+  } else {
+    pr = conn_read_until_eof(c);
+  }
+  if pr.status != 0 {
+    return Response(pr.status, 0, 0, "", "");
+  }
+  return Response(OK, h.code, h.minor, h.headers, pr.data);
+}
+
+/// Parse a complete bounded HTTP/1.1 response from `raw` for `method` (`HEAD`
+/// suppresses body reading), applying the same status/header/framing rules as
+/// `fetch`. Intended for deterministic offline parsing of bounded fixtures;
+/// `fetch` streams over the socket instead.
+pub fn parse_response(raw: str, method: str) -> Response {
+  if str_len(raw) > ((MAX_HEADER_BYTES + MAX_BODY_BYTES) as usize) {
+    return Response(ERR_TOO_LARGE, 0, 0, "", "");
+  }
+  Conn c = Conn(-1, raw, 0usize, 0i64, 0);
+  return read_response_conn(&mut c, method);
+}
+
+fn fetch_socket_addr(s: net::Socket, addr: u32, port: i32, wire: str,
+                     method: str, timeout_ms: i32) -> Response {
+  i64 start_ns = time::clock_ns();
+  i32 crc = net::connect(s, addr, port, timeout_ms);
+  if crc != 0 {
+    return Response(crc, 0, 0, "", "");
+  }
+  i32 left = left_ms(start_ns, timeout_ms);
+  if left < 0 {
+    return Response(ERR_TIMEOUT, 0, 0, "", "");
+  }
+  i64 sent = net::send_all(s, wire, left);
+  if sent < 0i64 {
+    return Response(sent as i32, 0, 0, "", "");
+  }
+  if sent != (str_len(wire) as i64) {
+    return Response(ERR_IO, 0, 0, "", "");
+  }
+  Conn c = Conn(net::raw(s), "", 0usize, start_ns, timeout_ms);
+  return read_response_conn(&mut c, method);
+}
+
+fn fetch_socket(s: net::Socket, u: Url, wire: str, method: str,
+                timeout_ms: i32) -> Response {
+  return fetch_socket_addr(s, u.addr, u.port, wire, method, timeout_ms);
+}
+
+/// Perform one bounded HTTP/1.1 request. Opens at most one numeric-IPv4 TCP
+/// socket, sends the built request, parses the response on the same monotonic
+/// timeout deadline, and closes the socket exactly once on every path.
+/// Redirects are never followed automatically. Returns a `Response` whose
+/// `status` is `OK` on success or a negative error code (including socket
+/// errno values and the module's deterministic codes).
+pub fn fetch(req: Request) -> Response {
+  Url u = parse_url(req.url);
+  if u.status != OK {
+    return Response(u.status, 0, 0, "", "");
+  }
+  BuildResult br = build_with_url(req, u);
+  if br.status != OK {
+    return Response(br.status, 0, 0, "", "");
+  }
+  net::Socket s = net::socket(net::KIND_TCP);
+  if !net::is_open(s) {
+    return Response(s.fd, 0, 0, "", "");
+  }
+  Response resp = fetch_socket(s, u, br.bytes, req.method, req.timeout_ms);
+  net::close(s);
+  return resp;
+}
+
+/// Convenience `GET` request returning the parsed response.
+pub fn get(url: str, timeout_ms: i32) -> Response {
+  return fetch(request_get(url, timeout_ms));
+}
+
+/// Convenience `HEAD` request returning the parsed response (body is empty).
+pub fn head(url: str, timeout_ms: i32) -> Response {
+  return fetch(request_head(url, timeout_ms));
+}
+
+/// Convenience `POST` request returning the parsed response.
+pub fn post(url: str, body: str, timeout_ms: i32) -> Response {
+  return fetch(request_post(url, body, timeout_ms));
+}
+
+/// True when the response operation succeeded (`status == OK`).
+pub fn response_ok(r: Response) -> bool {
+  return r.status == OK;
+}
+
+/// HTTP status code of a successful response, or 0 on operation failure.
+pub fn response_code(r: Response) -> i32 {
+  if r.status != OK { return 0; }
+  return r.code;
+}
+
+/// Decoded response body (`""` on operation failure).
+pub fn response_body(r: Response) -> str {
+  if r.status != OK { return ""; }
+  return r.body;
+}
+
+/// Number of normalized response header entries (0 on operation failure).
+pub fn response_header_count(r: Response) -> i32 {
+  if r.status != OK { return 0; }
+  usize n = str_len(r.headers);
+  usize i = 0usize;
+  i32 count = 0;
+  while i < n {
+    if r.headers[i] == 10u8 {
+      count = count + 1;
+    }
+    i = i + 1usize;
+  }
+  return count;
+}
+
+fn header_entry_from_line(line: str) -> Header {
+  usize n = str_len(line);
+  usize colon = n;
+  usize i = 0usize;
+  while i < n {
+    if line[i] == 58u8 {
+      colon = i;
+      break;
+    }
+    i = i + 1usize;
+  }
+  if colon == n || colon == 0usize {
+    return Header(ERR_INVALID, "", "");
+  }
+  str name = text::slice(line, 0usize, colon);
+  usize vs = colon + 1usize;
+  if vs < n && line[vs] == 32u8 {
+    vs = vs + 1usize;
+  }
+  str value = text::slice(line, vs, n - vs);
+  return Header(OK, name, value);
+}
+
+/// Response header at zero-based `index`. Returns `Header` with
+/// `status == OK` and the entry, `ERR_INVALID` for a negative index or failed
+/// response, or `ERR_NOT_FOUND` when index exceeds the header count.
+pub fn response_header_at(r: Response, index: i32) -> Header {
+  if r.status != OK || index < 0 {
+    return Header(ERR_INVALID, "", "");
+  }
+  usize n = str_len(r.headers);
+  usize start = 0usize;
+  i32 current = 0;
+  while start < n {
+    usize end = start;
+    while end < n && r.headers[end] != 10u8 {
+      end = end + 1usize;
+    }
+    if current == index {
+      return header_entry_from_line(text::slice(r.headers, start, end - start));
+    }
+    current = current + 1;
+    start = end + 1usize;
+  }
+  return Header(ERR_NOT_FOUND, "", "");
+}
+
+/// First response header whose name matches `name` ASCII
+/// case-insensitively. Returns `Header` with `status == OK`, the stored name,
+/// and value; `ERR_NOT_FOUND` when absent; `ERR_INVALID` for an invalid name
+/// or failed response.
+pub fn response_header_get(r: Response, name: str) -> Header {
+  if r.status != OK || !valid_header_name(name) {
+    return Header(ERR_INVALID, "", "");
+  }
+  i32 count = response_header_count(r);
+  i32 i = 0;
+  while i < count {
+    Header h = response_header_at(r, i);
+    if h.status == OK && str_eq_ci(h.name, name) {
+      return h;
+    }
+    i = i + 1;
+  }
+  return Header(ERR_NOT_FOUND, "", "");
+}
+
+// ---- Optional explicit client features: decoding, cookies, redirects ----
+
+fn dup_str(s: str) -> str {
+  return str_concat(s, "");
+}
+
+fn compress_error_to_http(err: i32) -> i32 {
+  if err == compress::COMPRESS_ERR_UNSUPPORTED { return ERR_UNSUPPORTED; }
+  if err == compress::COMPRESS_OK { return OK; }
+  return ERR_PROTOCOL;
+}
+
+fn decode_gzip_bounded(body: str, max_bytes: usize) -> DecodeResult {
+  compress::GzipDecoder dec = compress::gzip_decoder_init();
+  usize n = str_len(body);
+  usize pos = 0usize;
+  while pos < n {
+    usize take = n - pos;
+    if take > 512usize { take = 512usize; }
+    dec = compress::gzip_decoder_update(dec,
+                                        text::slice(body, pos, take));
+    pos = pos + take;
+    if str_len(compress::gzip_decoder_output(dec)) > max_bytes {
+      return DecodeResult(ERR_TOO_LARGE, "");
+    }
+    i32 de = compress::gzip_decoder_error(dec);
+    if de != 0 {
+      return DecodeResult(compress_error_to_http(de), "");
+    }
+  }
+  compress::CompressResult cr = compress::gzip_decoder_finish(dec);
+  if !cr.ok {
+    return DecodeResult(compress_error_to_http(cr.error), "");
+  }
+  if str_len(cr.data) > max_bytes {
+    return DecodeResult(ERR_TOO_LARGE, "");
+  }
+  return DecodeResult(OK, cr.data);
+}
+
+fn decode_deflate_bounded(body: str, max_bytes: usize) -> DecodeResult {
+  compress::ZlibDecoder dec = compress::zlib_decoder_init();
+  usize n = str_len(body);
+  usize pos = 0usize;
+  while pos < n {
+    usize take = n - pos;
+    if take > 512usize { take = 512usize; }
+    dec = compress::zlib_decoder_update(dec,
+                                        text::slice(body, pos, take));
+    pos = pos + take;
+    if str_len(compress::zlib_decoder_output(dec)) > max_bytes {
+      return DecodeResult(ERR_TOO_LARGE, "");
+    }
+    i32 de = compress::zlib_decoder_error(dec);
+    if de != 0 {
+      return DecodeResult(compress_error_to_http(de), "");
+    }
+  }
+  compress::CompressResult cr = compress::zlib_decoder_finish(dec);
+  if !cr.ok {
+    return DecodeResult(compress_error_to_http(cr.error), "");
+  }
+  if str_len(cr.data) > max_bytes {
+    return DecodeResult(ERR_TOO_LARGE, "");
+  }
+  return DecodeResult(OK, cr.data);
+}
+
+fn content_coding_of(r: Response) -> Header {
+  // Returns OK with value = "none", "gzip", or "deflate"; Header.status
+  // carries the error code and Header.name carries the coding name.
+  str coding = "";
+  bool have_coding = false;
+  i32 count = response_header_count(r);
+  i32 i = 0;
+  while i < count {
+    Header h = response_header_at(r, i);
+    if h.status == OK && str_eq_ci_lit(h.name, "content-encoding") {
+      usize n = str_len(h.value);
+      if n == 0usize {
+        return Header(ERR_PROTOCOL, "", "");
+      }
+      usize start = 0usize;
+      while start <= n {
+        usize end = start;
+        while end < n && h.value[end] != 44u8 { end = end + 1usize; }
+        usize ts = start;
+        while ts < end && is_hws(h.value[ts]) { ts = ts + 1usize; }
+        usize te = end;
+        while te > ts && is_hws(h.value[te - 1usize]) { te = te - 1usize; }
+        if te == ts {
+          return Header(ERR_PROTOCOL, "", "");
+        }
+        str tok = text::slice(h.value, ts, te - ts);
+        usize k = 0usize;
+        while k < str_len(tok) {
+          if !is_token_char(tok[k]) {
+            return Header(ERR_PROTOCOL, "", "");
+          }
+          k = k + 1usize;
+        }
+        if str_eq_ci_lit(tok, "identity") {
+          // identity is a no-op coding
+        } else if str_eq_ci_lit(tok, "gzip") ||
+                  str_eq_ci_lit(tok, "x-gzip") {
+          if have_coding {
+            return Header(ERR_UNSUPPORTED, "", "");
+          }
+          have_coding = true;
+          coding = "gzip";
+        } else if str_eq_ci_lit(tok, "deflate") {
+          if have_coding {
+            return Header(ERR_UNSUPPORTED, "", "");
+          }
+          have_coding = true;
+          coding = "deflate";
+        } else {
+          return Header(ERR_UNSUPPORTED, "", "");
+        }
+        if end == n { break; }
+        start = end + 1usize;
+      }
+    }
+    i = i + 1;
+  }
+  if !have_coding {
+    return Header(OK, "none", "");
+  }
+  return Header(OK, coding, "");
+}
+
+/// Decode the response body according to its `Content-Encoding` header,
+/// bounded to at most `max_decoded_bytes` (`0..MAX_DECODED_BYTES`). Only
+/// `identity`, `gzip`/`x-gzip`, and `deflate` (RFC 1950 zlib wrapper) are
+/// supported; stacked/multiple non-identity codings or unknown codings fail
+/// with `ERR_UNSUPPORTED`. Malformed, truncated, checksum-mismatched, or
+/// trailing-garbage payloads fail with `ERR_PROTOCOL`; decoded output above
+/// the bound fails with `ERR_TOO_LARGE`. Returns the original response when no
+/// non-identity coding is present; decoded responses preserve status, code,
+/// minor, and the received header block while replacing `body` with the
+/// decoded bytes. Empty bodies for 204/304 or with no content coding are
+/// returned unchanged; an empty body declaring gzip/deflate fails as
+/// truncated (`ERR_PROTOCOL`).
+pub fn decode_response_content(r: Response, max_decoded_bytes: i32) -> Response {
+  if max_decoded_bytes < 0 || max_decoded_bytes > MAX_DECODED_BYTES {
+    return Response(ERR_INVALID, 0, 0, "", "");
+  }
+  if r.status != OK {
+    return Response(r.status, 0, 0, "", "");
+  }
+  Header ch = content_coding_of(r);
+  if ch.status != OK {
+    return Response(ch.status, 0, 0, "", "");
+  }
+  if ch.name == "none" {
+    return r;
+  }
+  if r.code == 204 || r.code == 304 {
+    return r;
+  }
+  if str_len(r.body) == 0usize {
+    return Response(ERR_PROTOCOL, 0, 0, "", "");
+  }
+  DecodeResult dr = DecodeResult(OK, "");
+  if ch.name == "gzip" {
+    dr = decode_gzip_bounded(r.body, max_decoded_bytes as usize);
+  } else {
+    dr = decode_deflate_bounded(r.body, max_decoded_bytes as usize);
+  }
+  if dr.status != OK {
+    return Response(dr.status, 0, 0, "", "");
+  }
+  return Response(OK, r.code, r.minor, r.headers, dr.data);
+}
+
+// ---- Cookie jar ----------------------------------------------------------
+
+fn cookie_value_ok(value: str) -> bool {
+  usize n = str_len(value);
+  usize i = 0usize;
+  while i < n {
+    u8 c = value[i];
+    bool ok = c == 33u8 ||
+              (c >= 35u8 && c <= 43u8) ||
+              (c >= 45u8 && c <= 58u8) ||
+              (c >= 60u8 && c <= 91u8) ||
+              (c >= 93u8 && c <= 126u8);
+    if !ok { return false; }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn cookie_domain_ok(domain: str) -> bool {
+  usize n = str_len(domain);
+  if n == 0usize || n > 255usize { return false; }
+  usize i = 0usize;
+  while i < n {
+    u8 c = domain[i];
+    bool ok = (c >= 48u8 && c <= 57u8) ||
+              (c >= 65u8 && c <= 90u8) ||
+              (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 46u8;
+    if !ok { return false; }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn cookie_path_ok(path: str) -> bool {
+  usize n = str_len(path);
+  if n == 0usize || path[0] != 47u8 { return false; }
+  usize i = 0usize;
+  while i < n {
+    u8 c = path[i];
+    if c <= 32u8 || c == 127u8 || c == 59u8 { return false; }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn target_path_only(target: str) -> str {
+  usize n = str_len(target);
+  usize i = 0usize;
+  while i < n {
+    if target[i] == 63u8 {
+      return text::slice(target, 0usize, i);
+    }
+    i = i + 1usize;
+  }
+  return target;
+}
+
+fn default_cookie_path(path: str) -> str {
+  usize n = str_len(path);
+  if n == 0usize || path[0] != 47u8 { return "/"; }
+  usize last = 0usize;
+  usize i = 0usize;
+  while i < n {
+    if path[i] == 47u8 { last = i; }
+    i = i + 1usize;
+  }
+  if last == 0usize { return "/"; }
+  return text::slice(path, 0usize, last);
+}
+
+fn cookie_path_match(req_path: str, cookie_path: str) -> bool {
+  if req_path == cookie_path { return true; }
+  if !text::starts_with(req_path, cookie_path) { return false; }
+  usize cn = str_len(cookie_path);
+  if cn > 0usize && cookie_path[cn - 1usize] == 47u8 { return true; }
+  usize rn = str_len(req_path);
+  if rn > cn && req_path[cn] == 47u8 { return true; }
+  return false;
+}
+
+fn parse_signed_dec(value: str) -> SignedDec {
+  usize n = str_len(value);
+  if n == 0usize { return SignedDec(false, 0i64); }
+  bool neg = false;
+  usize i = 0usize;
+  if value[0] == 45u8 {
+    neg = true;
+    i = 1usize;
+    if i >= n { return SignedDec(false, 0i64); }
+  }
+  i64 v = 0i64;
+  i64 cap = 1000000000000i64;
+  while i < n {
+    u8 c = value[i];
+    if c < 48u8 || c > 57u8 { return SignedDec(false, 0i64); }
+    if v <= cap {
+      v = v * 10i64 + ((c as i64) - 48i64);
+      if v > cap { v = cap; }
+    }
+    i = i + 1usize;
+  }
+  if neg { v = -v; }
+  return SignedDec(true, v);
+}
+
+fn parse_i64_plain(value: str) -> SignedDec {
+  return parse_signed_dec(value);
+}
+
+fn month_number(name: str) -> i32 {
+  if str_eq_ci_lit(name, "jan") { return 1; }
+  if str_eq_ci_lit(name, "feb") { return 2; }
+  if str_eq_ci_lit(name, "mar") { return 3; }
+  if str_eq_ci_lit(name, "apr") { return 4; }
+  if str_eq_ci_lit(name, "may") { return 5; }
+  if str_eq_ci_lit(name, "jun") { return 6; }
+  if str_eq_ci_lit(name, "jul") { return 7; }
+  if str_eq_ci_lit(name, "aug") { return 8; }
+  if str_eq_ci_lit(name, "sep") { return 9; }
+  if str_eq_ci_lit(name, "oct") { return 10; }
+  if str_eq_ci_lit(name, "nov") { return 11; }
+  if str_eq_ci_lit(name, "dec") { return 12; }
+  return 0;
+}
+
+fn digits_number(s: str, start: usize, count: usize) -> i32 {
+  i32 v = 0;
+  usize i = 0usize;
+  while i < count {
+    u8 c = s[start + i];
+    if c < 48u8 || c > 57u8 { return -1; }
+    v = v * 10 + ((c as i32) - 48);
+    i = i + 1usize;
+  }
+  return v;
+}
+
+// Strict IMF-fixdate: "Day, DD Mon YYYY HH:MM:SS GMT" (single spaces).
+fn parse_http_date(value: str) -> HttpDate {
+  str s = trim_hws_range(value);
+  if str_len(s) != 29usize {
+    return HttpDate(false, 0i64);
+  }
+  if s[3] != 44u8 || s[4] != 32u8 || s[7] != 32u8 || s[11] != 32u8 ||
+     s[16] != 32u8 || s[19] != 58u8 || s[22] != 58u8 || s[25] != 32u8 {
+    return HttpDate(false, 0i64);
+  }
+  if !str_eq_ci_lit(text::slice(s, 26usize, 3usize), "gmt") {
+    return HttpDate(false, 0i64);
+  }
+  i32 w = 0;
+  while w < 3 {
+    u8 c = s[w];
+    bool alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8);
+    if !alpha { return HttpDate(false, 0i64); }
+    w = w + 1;
+  }
+  i32 day = digits_number(s, 5usize, 2usize);
+  i32 month = month_number(text::slice(s, 8usize, 3usize));
+  i32 year = digits_number(s, 12usize, 4usize);
+  i32 hour = digits_number(s, 17usize, 2usize);
+  i32 minute = digits_number(s, 20usize, 2usize);
+  i32 second = digits_number(s, 23usize, 2usize);
+  if day < 0 || month < 1 || year < 0 || hour < 0 || minute < 0 ||
+     second < 0 {
+    return HttpDate(false, 0i64);
+  }
+  if !time::is_valid_date(year as i64, month, day) ||
+     !time::is_valid_time(hour, minute, second) {
+    return HttpDate(false, 0i64);
+  }
+  i64 epoch = time::epoch_seconds_from_datetime(
+      year as i64, month, day, hour, minute, second);
+  return HttpDate(true, epoch);
+}
+
+fn parse_set_cookie(u: Url, raw: str, now_secs: i64) -> CookieParse {
+  CookieParse bad = CookieParse(ERR_INVALID, "", "", "", true, "", -1i64,
+                                false);
+  usize n = str_len(raw);
+  if n == 0usize || n > (MAX_HEADER_LINE as usize) {
+    return bad;
+  }
+  usize semi = n;
+  usize i = 0usize;
+  while i < n {
+    if raw[i] == 59u8 {
+      semi = i;
+      break;
+    }
+    i = i + 1usize;
+  }
+  str first = text::slice(raw, 0usize, semi);
+  usize eq = str_len(first);
+  i = 0usize;
+  while i < str_len(first) {
+    if first[i] == 61u8 {
+      eq = i;
+      break;
+    }
+    i = i + 1usize;
+  }
+  if eq == str_len(first) || eq == 0usize {
+    return bad;
+  }
+  str name = trim_hws_range(text::slice(first, 0usize, eq));
+  str value = trim_hws_range(text::slice(first, eq + 1usize,
+                                         str_len(first) - eq - 1usize));
+  if !valid_header_name(name) || !cookie_value_ok(value) {
+    return bad;
+  }
+  str domain = u.host;
+  bool host_only = true;
+  str path = default_cookie_path(target_path_only(u.target));
+  bool secure = false;
+  bool has_domain = false;
+  bool has_path = false;
+  bool has_expires = false;
+  bool has_maxage = false;
+  bool has_secure = false;
+  bool has_httponly = false;
+  i64 expires_abs = 0i64;
+  i64 max_delta = 0i64;
+  usize start = semi;
+  while start < n {
+    if raw[start] == 59u8 { start = start + 1usize; }
+    if start > n { break; }
+    if start == n { break; }
+    usize end = start;
+    while end < n && raw[end] != 59u8 { end = end + 1usize; }
+    str attr = trim_hws_range(text::slice(raw, start, end - start));
+    start = end;
+    if str_len(attr) == 0usize {
+      return bad;
+    }
+    usize aeq = str_len(attr);
+    usize k = 0usize;
+    while k < str_len(attr) {
+      if attr[k] == 61u8 {
+        aeq = k;
+        break;
+      }
+      k = k + 1usize;
+    }
+    str aname = trim_hws_range(text::slice(attr, 0usize, aeq));
+    str aval = "";
+    if aeq < str_len(attr) {
+      aval = trim_hws_range(text::slice(attr, aeq + 1usize,
+                                        str_len(attr) - aeq - 1usize));
+    }
+    if !valid_header_name(aname) {
+      return bad;
+    }
+    if str_eq_ci_lit(aname, "secure") {
+      if str_len(aval) != 0usize || has_secure { return bad; }
+      has_secure = true;
+      secure = true;
+    } else if str_eq_ci_lit(aname, "httponly") {
+      if str_len(aval) != 0usize || has_httponly { return bad; }
+      has_httponly = true;
+    } else if str_eq_ci_lit(aname, "domain") {
+      if has_domain || str_len(aval) == 0usize { return bad; }
+      has_domain = true;
+      str d = aval;
+      if str_len(d) > 0usize && d[0] == 46u8 {
+        d = text::slice(d, 1usize, str_len(d) - 1usize);
+      }
+      if !cookie_domain_ok(d) || !str_eq_ci(d, u.host) {
+        return bad;
+      }
+      domain = u.host;
+      host_only = false;
+    } else if str_eq_ci_lit(aname, "path") {
+      if has_path || !cookie_path_ok(aval) { return bad; }
+      has_path = true;
+      path = aval;
+    } else if str_eq_ci_lit(aname, "max-age") {
+      if has_maxage { return bad; }
+      SignedDec sd = parse_signed_dec(aval);
+      if !sd.ok { return bad; }
+      has_maxage = true;
+      max_delta = sd.value;
+    } else if str_eq_ci_lit(aname, "expires") {
+      if has_expires { return bad; }
+      HttpDate hd = parse_http_date(aval);
+      if !hd.ok { return bad; }
+      has_expires = true;
+      expires_abs = hd.epoch;
+    } else if str_eq_ci_lit(aname, "samesite") {
+      if str_eq_ci_lit(aval, "lax") || str_eq_ci_lit(aval, "strict") ||
+         str_eq_ci_lit(aval, "none") {
+        // recognized attribute, no jar effect
+      } else {
+        return bad;
+      }
+    } else {
+      // Unknown attributes are ignored per RFC 6265, but must be syntactically
+      // bounded header values.
+      if !valid_header_value(aval) {
+        return bad;
+      }
+    }
+    if end == n { break; }
+  }
+  if secure {
+    // This module supports only plain http://; Secure cookies are refused.
+    return CookieParse(ERR_UNSUPPORTED, "", "", "", true, "", -1i64, false);
+  }
+  i64 expires_at = -1i64;
+  if has_maxage {
+    if max_delta <= 0i64 {
+      expires_at = 0i64;
+    } else {
+      i64 cap = 253402300799i64;
+      if max_delta > cap - now_secs {
+        expires_at = cap;
+      } else {
+        expires_at = now_secs + max_delta;
+      }
+    }
+  } else if has_expires {
+    expires_at = expires_abs;
+  }
+  return CookieParse(OK, name, value, domain, host_only, path, expires_at,
+                     secure);
+}
+
+fn cookie_entry_line(c: CookieParse) -> str {
+  str line = str_concat(c.name, "\t");
+  line = str_concat(line, c.value);
+  line = str_concat(line, "\t");
+  line = str_concat(line, c.domain);
+  line = str_concat(line, "\t");
+  if c.host_only {
+    line = str_concat(line, "1");
+  } else {
+    line = str_concat(line, "0");
+  }
+  line = str_concat(line, "\t");
+  line = str_concat(line, c.path);
+  line = str_concat(line, "\t");
+  line = str_concat(line, format::i64_to_str(c.expires_at));
+  line = str_concat(line, "\t");
+  if c.secure {
+    line = str_concat(line, "1");
+  } else {
+    line = str_concat(line, "0");
+  }
+  line = str_concat(line, "\n");
+  return line;
+}
+
+fn cookie_entry_parse(line: str) -> CookieParse {
+  CookieParse bad = CookieParse(ERR_INVALID, "", "", "", true, "", -1i64,
+                                false);
+  if text::field_count(line, 9u8) != 7usize {
+    return bad;
+  }
+  str name = text::field_at(line, 9u8, 0usize);
+  str value = text::field_at(line, 9u8, 1usize);
+  str domain = text::field_at(line, 9u8, 2usize);
+  str ho = text::field_at(line, 9u8, 3usize);
+  str path = text::field_at(line, 9u8, 4usize);
+  str exp = text::field_at(line, 9u8, 5usize);
+  str sec = text::field_at(line, 9u8, 6usize);
+  if !valid_header_name(name) || !cookie_value_ok(value) ||
+     !cookie_domain_ok(domain) || !cookie_path_ok(path) {
+    return bad;
+  }
+  bool host_only = false;
+  if ho == "1" {
+    host_only = true;
+  } else if ho != "0" {
+    return bad;
+  }
+  bool secure = false;
+  if sec == "1" {
+    secure = true;
+  } else if sec != "0" {
+    return bad;
+  }
+  SignedDec sd = parse_i64_plain(exp);
+  if !sd.ok { return bad; }
+  return CookieParse(OK, name, value, domain, host_only, path, sd.value,
+                     secure);
+}
+
+fn cookie_entries_remove(entries: str, name: str, domain: str,
+                         path: str) -> str {
+  str out = "";
+  usize n = str_len(entries);
+  usize pos = 0usize;
+  while pos < n {
+    usize end = pos;
+    while end < n && entries[end] != 10u8 { end = end + 1usize; }
+    if end > pos {
+      str line = text::slice(entries, pos, end - pos);
+      CookieParse c = cookie_entry_parse(line);
+      bool remove_entry = c.status == OK && c.name == name &&
+                          c.domain == domain && c.path == path;
+      if !remove_entry {
+        out = str_concat(out, line);
+        out = str_concat(out, "\n");
+      }
+    }
+    pos = end + 1usize;
+  }
+  return out;
+}
+
+fn cookie_entries_count(entries: str) -> i32 {
+  usize n = str_len(entries);
+  usize i = 0usize;
+  i32 count = 0;
+  while i < n {
+    if entries[i] == 10u8 { count = count + 1; }
+    i = i + 1usize;
+  }
+  return count;
+}
+
+/// Fresh empty bounded cookie jar.
+pub fn cookie_jar_new() -> CookieJar {
+  return CookieJar("");
+}
+
+/// Remove all stored cookies, returning `OK`.
+pub fn cookie_jar_clear(jar: view mut CookieJar) -> i32 {
+  (*jar).entries = "";
+  return OK;
+}
+
+/// Store or delete one cookie from `set_cookie` (a `Set-Cookie` header value)
+/// for request URL `url` at wall-clock Unix time `now_secs`. Enforces RFC
+/// token/value syntax, unique attributes, `Domain` matching the numeric IPv4
+/// host (host-only when absent), `Path` (default path when absent, must start
+/// with `/`), `Max-Age` precedence over `Expires` (strict IMF-fixdate GMT),
+/// and bounded size/count (`MAX_COOKIE_BYTES`/`MAX_COOKIES`). Expired or
+/// `Max-Age <= 0` cookies delete any existing cookie with the same
+/// name/domain/path. `Secure` cookies are rejected with `ERR_UNSUPPORTED`
+/// because only plain `http://` is supported; they are never stored or sent.
+/// Returns `OK`, `ERR_INVALID`, `ERR_UNSUPPORTED`, `ERR_TOO_LARGE`, or the URL
+/// parse status.
+pub fn cookie_jar_store(jar: view mut CookieJar, url: str,
+                        set_cookie: str, now_secs: i64) -> i32 {
+  Url u = parse_url(url);
+  if u.status != OK {
+    return u.status;
+  }
+  CookieParse cp = parse_set_cookie(u, set_cookie, now_secs);
+  if cp.status != OK {
+    return cp.status;
+  }
+  str next = cookie_entries_remove((*jar).entries, cp.name, cp.domain,
+                                   cp.path);
+  if cp.expires_at >= 0i64 && cp.expires_at <= now_secs {
+    (*jar).entries = next;
+    return OK;
+  }
+  str line = cookie_entry_line(cp);
+  if str_len(next) + str_len(line) > (MAX_COOKIE_BYTES as usize) {
+    return ERR_TOO_LARGE;
+  }
+  if cookie_entries_count(next) + 1 > MAX_COOKIES {
+    return ERR_TOO_LARGE;
+  }
+  (*jar).entries = str_concat(next, line);
+  return OK;
+}
+
+/// Store every valid `Set-Cookie` header from successful response `resp` for
+/// request URL `url` at `now_secs`. Invalid cookies are not stored; all
+/// headers are examined and the first non-`OK` status is returned.
+pub fn cookie_jar_store_response(jar: view mut CookieJar, url: str,
+                                 resp: Response, now_secs: i64) -> i32 {
+  if resp.status != OK {
+    return ERR_INVALID;
+  }
+  Url u = parse_url(url);
+  if u.status != OK {
+    return u.status;
+  }
+  i32 first_err = OK;
+  usize n = str_len(resp.headers);
+  usize pos = 0usize;
+  while pos < n {
+    usize end = pos;
+    while end < n && resp.headers[end] != 10u8 { end = end + 1usize; }
+    if end == n {
+      return ERR_INVALID;
+    }
+    if end > pos {
+      Header h = header_entry_from_line(
+          text::slice(resp.headers, pos, end - pos));
+      if h.status != OK {
+        return ERR_INVALID;
+      }
+      if str_eq_ci_lit(h.name, "set-cookie") {
+        i32 st = cookie_jar_store(jar, url, h.value, now_secs);
+        if st != OK && first_err == OK {
+          first_err = st;
+        }
+      }
+    }
+    pos = end + 1usize;
+  }
+  return first_err;
+}
+
+/// Number of active (non-expired) cookies in `jar` at `now_secs`.
+pub fn cookie_jar_count(jar: CookieJar, now_secs: i64) -> i32 {
+  i32 count = 0;
+  usize n = str_len(jar.entries);
+  usize pos = 0usize;
+  while pos < n {
+    usize end = pos;
+    while end < n && jar.entries[end] != 10u8 { end = end + 1usize; }
+    if end > pos {
+      CookieParse c = cookie_entry_parse(
+          text::slice(jar.entries, pos, end - pos));
+      if c.status == OK &&
+         (c.expires_at < 0i64 || c.expires_at > now_secs) &&
+         !c.secure {
+        count = count + 1;
+      }
+    }
+    pos = end + 1usize;
+  }
+  return count;
+}
+
+/// Build the `Cookie` request-header value for request URL `url` at
+/// `now_secs` (`"name=value; name2=value2"`, or `""` when none apply).
+/// Cookies match by exact numeric host, domain/host-only flag, path segment
+/// rules, non-expired status, and never include `Secure` cookies. Entries are
+/// emitted in insertion order.
+pub fn cookie_jar_header(jar: CookieJar, url: str, now_secs: i64) -> str {
+  Url u = parse_url(url);
+  if u.status != OK { return ""; }
+  str req_path = target_path_only(u.target);
+  str out = "";
+  usize n = str_len(jar.entries);
+  usize pos = 0usize;
+  while pos < n {
+    usize end = pos;
+    while end < n && jar.entries[end] != 10u8 { end = end + 1usize; }
+    if end > pos {
+      CookieParse c = cookie_entry_parse(
+          text::slice(jar.entries, pos, end - pos));
+      if c.status == OK && !c.secure &&
+         (c.expires_at < 0i64 || c.expires_at > now_secs) &&
+         c.domain == u.host && cookie_path_match(req_path, c.path) {
+        if str_len(out) > 0usize {
+          out = str_concat(out, "; ");
+        }
+        out = str_concat(out, c.name);
+        out = str_concat(out, "=");
+        out = str_concat(out, c.value);
+      }
+    }
+    pos = end + 1usize;
+  }
+  return out;
+}
+
+// ---- Explicit redirect policy and client ---------------------------------
+
+/// Disabled redirect policy: 3xx responses are returned unchanged.
+pub fn redirect_policy_none() -> RedirectPolicy {
+  return RedirectPolicy(false, 0, true, "");
+}
+
+/// Redirect policy limited to the original host and port with at most
+/// `max_redirects` hops (validated by `client_options_set_redirects` /
+/// `client_fetch` to `1..MAX_REDIRECTS`).
+pub fn redirect_policy_same_host(max_redirects: i32) -> RedirectPolicy {
+  return RedirectPolicy(true, max_redirects, true, "");
+}
+
+/// Explicit redirect policy: `enabled` follows redirects up to `max_redirects`
+/// hops, optional `same_host` origin pinning, and optional path `path_prefix`
+/// (empty or a `/`-prefixed path matched on a segment boundary).
+pub fn redirect_policy_new(max_redirects: i32, same_host: bool,
+                           path_prefix: str) -> RedirectPolicy {
+  return RedirectPolicy(true, max_redirects, same_host, path_prefix);
+}
+
+/// Default client options: no redirects, no content decoding, no cookies, no
+/// proxy, and `max_decoded_bytes == MAX_DECODED_BYTES`.
+pub fn client_options_default() -> ClientOptions {
+  return ClientOptions(redirect_policy_none(), false, MAX_DECODED_BYTES,
+                       false, "");
+}
+
+fn valid_redirect_policy(p: RedirectPolicy) -> i32 {
+  if !p.enabled { return OK; }
+  if p.max_redirects < 1 || p.max_redirects > MAX_REDIRECTS {
+    return ERR_INVALID;
+  }
+  if str_len(p.path_prefix) > 0usize {
+    if p.path_prefix[0] != 47u8 { return ERR_INVALID; }
+    usize i = 0usize;
+    while i < str_len(p.path_prefix) {
+      u8 c = p.path_prefix[i];
+      if c <= 32u8 || c == 127u8 || c == 63u8 || c == 35u8 {
+        return ERR_INVALID;
+      }
+      i = i + 1usize;
+    }
+  }
+  return OK;
+}
+
+fn validate_proxy_url(proxy: str) -> ProxyInfo {
+  if str_len(proxy) == 0usize {
+    return ProxyInfo(OK, 0u32, 0);
+  }
+  Url p = parse_url(proxy);
+  if p.status != OK {
+    return ProxyInfo(p.status, 0u32, 0);
+  }
+  if p.target != "/" {
+    return ProxyInfo(ERR_INVALID, 0u32, 0);
+  }
+  return ProxyInfo(OK, p.addr, p.port);
+}
+
+/// Set the redirect policy on `opts`; validates enabled policies and leaves
+/// `opts` unchanged on error.
+pub fn client_options_set_redirects(opts: view mut ClientOptions,
+                                    policy: RedirectPolicy) -> i32 {
+  i32 v = valid_redirect_policy(policy);
+  if v != OK { return v; }
+  (*opts).redirects = policy;
+  return OK;
+}
+
+/// Enable/disable bounded `Content-Encoding` decoding on `opts` with decoded
+/// size bound `max_decoded_bytes` (`0..MAX_DECODED_BYTES`).
+pub fn client_options_set_decode(opts: view mut ClientOptions,
+                                 enabled: bool,
+                                 max_decoded_bytes: i32) -> i32 {
+  if max_decoded_bytes < 0 || max_decoded_bytes > MAX_DECODED_BYTES {
+    return ERR_INVALID;
+  }
+  (*opts).decode_content = enabled;
+  (*opts).max_decoded_bytes = max_decoded_bytes;
+  return OK;
+}
+
+/// Enable/disable the per-client cookie jar on `opts`.
+pub fn client_options_set_cookies(opts: view mut ClientOptions,
+                                  enabled: bool) -> i32 {
+  (*opts).cookies = enabled;
+  return OK;
+}
+
+/// Set or clear (`""`) an explicit numeric-IPv4 HTTP proxy URL on `opts`.
+/// The proxy must be `http://a.b.c.d[:port]` with no path/query and is
+/// validated eagerly; invalid/HTTPS/DNS/IPv6 proxies fail closed.
+pub fn client_options_set_proxy(opts: view mut ClientOptions,
+                                proxy: str) -> i32 {
+  ProxyInfo pi = validate_proxy_url(proxy);
+  if pi.status != OK { return pi.status; }
+  if str_len(proxy) > 0usize {
+    if text::contains(proxy, "?") || text::contains(proxy, "#") {
+      return ERR_INVALID;
+    }
+  }
+  (*opts).proxy = proxy;
+  return OK;
+}
+
+/// Create a client from explicit options with an empty cookie jar.
+pub fn client_new(options: ClientOptions) -> Client {
+  return Client(options, cookie_jar_new());
+}
+
+/// Create a client with default options (all optional features disabled).
+pub fn client_default() -> Client {
+  return Client(client_options_default(), cookie_jar_new());
+}
+
+fn headers_have_name(headers: str, name: str) -> bool {
+  usize n = str_len(headers);
+  usize pos = 0usize;
+  while pos < n {
+    usize end = pos;
+    while end < n && headers[end] != 10u8 { end = end + 1usize; }
+    if end == n { return false; }
+    if end > pos {
+      Header h = header_entry_from_line(
+          text::slice(headers, pos, end - pos));
+      if h.status != OK { return false; }
+      if str_eq_ci(h.name, name) { return true; }
+    }
+    pos = end + 1usize;
+  }
+  return false;
+}
+
+fn path_prefix_matches(path: str, prefix: str) -> bool {
+  if str_len(prefix) == 0usize || prefix == "/" { return true; }
+  if path == prefix { return true; }
+  if !text::starts_with(path, prefix) { return false; }
+  usize pn = str_len(prefix);
+  if prefix[pn - 1usize] == 47u8 { return true; }
+  if str_len(path) > pn && path[pn] == 47u8 { return true; }
+  return false;
+}
+
+fn resolve_redirect_url(current: Url, loc: str) -> RedirectTarget {
+  usize n = str_len(loc);
+  if n == 0usize || n > (MAX_URL_BYTES as usize) {
+    return RedirectTarget(ERR_REDIRECT, "");
+  }
+  if loc[0] == 47u8 {
+    if n > 1usize && loc[1] == 47u8 {
+      return RedirectTarget(ERR_UNSUPPORTED, "");
+    }
+    str base = str_concat("http://", current.host_header);
+    str full = str_concat(base, loc);
+    if str_len(full) > (MAX_URL_BYTES as usize) {
+      return RedirectTarget(ERR_TOO_LARGE, "");
+    }
+    return RedirectTarget(OK, full);
+  }
+  if text::contains(loc, "://") {
+    return RedirectTarget(OK, loc);
+  }
+  return RedirectTarget(ERR_REDIRECT, "");
+}
+
+fn fetch_once_opts(req: Request, u: Url, proxy: ProxyInfo,
+                   timeout_ms: i32) -> Response {
+  str wire_target = u.target;
+  u32 addr = u.addr;
+  i32 port = u.port;
+  if proxy.status == OK && (proxy.addr != 0u32 || proxy.port != 0) {
+    str abs = str_concat("http://", u.host_header);
+    abs = str_concat(abs, u.target);
+    wire_target = abs;
+    addr = proxy.addr;
+    port = proxy.port;
+  }
+  str method = dup_str(req.method);
+  BuildResult br = build_with_target(req, u, wire_target);
+  if br.status != OK {
+    return Response(br.status, 0, 0, "", "");
+  }
+  net::Socket s = net::socket(net::KIND_TCP);
+  if !net::is_open(s) {
+    return Response(s.fd, 0, 0, "", "");
+  }
+  Response resp = fetch_socket_addr(s, addr, port, br.bytes, method,
+                                    timeout_ms);
+  net::close(s);
+  return resp;
+}
+
+/// Perform one explicit-feature client request. Options come from
+/// `(*client).options`: disabled redirects/decode/cookies/proxy preserve the
+/// exact `fetch` semantics. Enabled redirects follow bounded 3xx hops with
+/// scheme (`http://`), same-host/port, and path-prefix safety; enabled content
+/// decoding applies bounded gzip/deflate decoding to the final non-HEAD/
+/// non-204/304 response; enabled cookies send/store jar cookies (including on
+/// redirect hops); and an explicit proxy connects to the configured numeric
+/// IPv4 HTTP proxy using absolute-form targets. The monotonic `timeout_ms`
+/// deadline spans the entire redirect chain, and every hop closes its socket
+/// exactly once. Returns `Response` with `OK` or a negative status.
+pub fn client_fetch(client: view mut Client, req: Request) -> Response {
+  i32 timeout_ms = req.timeout_ms;
+  if timeout_ms < 0 || timeout_ms > net::TIMEOUT_MAX {
+    return Response(ERR_INVALID, 0, 0, "", "");
+  }
+  ClientOptions opts = (*client).options;
+  if opts.max_decoded_bytes < 0 ||
+     opts.max_decoded_bytes > MAX_DECODED_BYTES {
+    return Response(ERR_INVALID, 0, 0, "", "");
+  }
+  i32 prc = valid_redirect_policy(opts.redirects);
+  if prc != OK {
+    return Response(prc, 0, 0, "", "");
+  }
+  ProxyInfo proxy = validate_proxy_url(opts.proxy);
+  if proxy.status != OK {
+    return Response(proxy.status, 0, 0, "", "");
+  }
+  Url origin = parse_url(req.url);
+  if origin.status != OK {
+    return Response(origin.status, 0, 0, "", "");
+  }
+  str cur_method = req.method;
+  str cur_url = req.url;
+  str cur_headers = req.headers;
+  str cur_body = req.body;
+  i64 start_ns = time::clock_ns();
+  i32 hops = 0;
+  while true {
+    i32 left = left_ms(start_ns, timeout_ms);
+    if left < 0 {
+      return Response(ERR_TIMEOUT, 0, 0, "", "");
+    }
+    Url u = parse_url(cur_url);
+    if u.status != OK {
+      return Response(u.status, 0, 0, "", "");
+    }
+    Request send_req = Request(dup_str(cur_method), dup_str(cur_url),
+                               dup_str(cur_headers), dup_str(cur_body),
+                               timeout_ms);
+    if opts.cookies {
+      str ck = cookie_jar_header((*client).jar, cur_url,
+                                 time::wall_time_secs());
+      if str_len(ck) > 0usize &&
+         !headers_have_name(send_req.headers, "cookie") {
+        i32 ah = request_add_header(&mut send_req, "Cookie", ck);
+        if ah != OK {
+          return Response(ah, 0, 0, "", "");
+        }
+      }
+    }
+    Response resp = fetch_once_opts(send_req, u, proxy, left);
+    if resp.status != OK {
+      return resp;
+    }
+    if opts.cookies {
+      i32 cs = cookie_jar_store_response(&mut (*client).jar, cur_url,
+                                         resp, time::wall_time_secs());
+      if cs != OK {
+        return Response(cs, 0, 0, "", "");
+      }
+    }
+    bool follow = opts.redirects.enabled &&
+                  (resp.code == 301 || resp.code == 302 ||
+                   resp.code == 303 || resp.code == 307 ||
+                   resp.code == 308);
+    if follow {
+      // Locate exactly one Location header.
+      i32 loc_count = 0;
+      str loc = "";
+      i32 hc = response_header_count(resp);
+      i32 hi = 0;
+      while hi < hc {
+        Header hh = response_header_at(resp, hi);
+        if hh.status == OK && str_eq_ci_lit(hh.name, "location") {
+          loc_count = loc_count + 1;
+          loc = hh.value;
+        }
+        hi = hi + 1;
+      }
+      if loc_count > 1 {
+        return Response(ERR_REDIRECT, 0, 0, "", "");
+      }
+      if loc_count == 1 {
+        if hops >= opts.redirects.max_redirects {
+          return Response(ERR_REDIRECT, 0, 0, "", "");
+        }
+        Url u_for_resolve = parse_url(dup_str(cur_url));
+        RedirectTarget rt = resolve_redirect_url(u_for_resolve, loc);
+        if rt.status != OK {
+          return Response(rt.status, 0, 0, "", "");
+        }
+        Url nu = parse_url(rt.url);
+        if nu.status != OK {
+          return Response(nu.status, 0, 0, "", "");
+        }
+        if opts.redirects.same_host &&
+           (nu.addr != origin.addr || nu.port != origin.port) {
+          return Response(ERR_REDIRECT, 0, 0, "", "");
+        }
+        if !path_prefix_matches(target_path_only(nu.target),
+                                opts.redirects.path_prefix) {
+          return Response(ERR_REDIRECT, 0, 0, "", "");
+        }
+        i32 rcode = resp.code;
+        cur_url = rt.url;
+        if rcode == 303 && cur_method != "HEAD" {
+          cur_method = "GET";
+          cur_body = "";
+        } else if (rcode == 301 || rcode == 302) &&
+                   cur_method == "POST" {
+          cur_method = "GET";
+          cur_body = "";
+        }
+        hops = hops + 1;
+        continue;
+      }
+    }
+    if opts.decode_content && cur_method != "HEAD" &&
+       resp.code != 204 && resp.code != 304 {
+      Response dr = decode_response_content(resp, opts.max_decoded_bytes);
+      return dr;
+    }
+    return resp;
+  }
+  return Response(ERR_PROTOCOL, 0, 0, "", "");
+}
+
+/// Convenience one-shot request with explicit options (fresh cookie jar for
+/// the call, including across its redirect hops).
+pub fn fetch_with_options(req: Request, options: ClientOptions) -> Response {
+  Client c = Client(options, cookie_jar_new());
+  return client_fetch(&mut c, req);
+}
+
+// ---- Bounded server multipart/form-data parser ---------------------------
+
+fn multipart_error_part(code: i32) -> MultipartPart {
+  return MultipartPart(code, "", "", "", "", "");
+}
+
+fn multipart_error_form(code: i32) -> MultipartForm {
+  return MultipartForm(code, "", 0, "");
+}
+
+fn parse_media_header(raw: str) -> MediaHeader {
+  usize n = str_len(raw);
+  usize semi = n;
+  usize i = 0usize;
+  while i < n {
+    if raw[i] == 59u8 {
+      semi = i;
+      break;
+    }
+    i = i + 1usize;
+  }
+  str mt = trim_hws_range(text::slice(raw, 0usize, semi));
+  if str_len(mt) == 0usize {
+    return MediaHeader(ERR_PROTOCOL, "", "");
+  }
+  i = 0usize;
+  while i < str_len(mt) {
+    u8 c = mt[i];
+    if !is_token_char(c) && c != 47u8 {
+      return MediaHeader(ERR_PROTOCOL, "", "");
+    }
+    i = i + 1usize;
+  }
+  if semi == n {
+    return MediaHeader(OK, mt, "");
+  }
+  // Validate and repack all parameters as `name=value\n`.
+  str params = "";
+  usize pos = semi;
+  while pos < n {
+    if raw[pos] != 59u8 {
+      return MediaHeader(ERR_PROTOCOL, "", "");
+    }
+    pos = pos + 1usize;
+    while pos < n && is_hws(raw[pos]) { pos = pos + 1usize; }
+    if pos >= n {
+      return MediaHeader(ERR_PROTOCOL, "", "");
+    }
+    usize ns = pos;
+    while pos < n && raw[pos] != 61u8 && raw[pos] != 59u8 &&
+          !is_hws(raw[pos]) {
+      pos = pos + 1usize;
+    }
+    usize ne = pos;
+    if ne == ns {
+      return MediaHeader(ERR_PROTOCOL, "", "");
+    }
+    str aname = text::slice(raw, ns, ne - ns);
+    if !valid_header_name(aname) {
+      return MediaHeader(ERR_PROTOCOL, "", "");
+    }
+    while pos < n && is_hws(raw[pos]) { pos = pos + 1usize; }
+    if pos >= n || raw[pos] != 61u8 {
+      return MediaHeader(ERR_PROTOCOL, "", "");
+    }
+    pos = pos + 1usize;
+    while pos < n && is_hws(raw[pos]) { pos = pos + 1usize; }
+    if pos >= n {
+      return MediaHeader(ERR_PROTOCOL, "", "");
+    }
+    str aval = "";
+    if raw[pos] == 34u8 {
+      pos = pos + 1usize;
+      bool closed = false;
+      str v = "";
+      while pos < n {
+        u8 c = raw[pos];
+        if c == 34u8 {
+          pos = pos + 1usize;
+          closed = true;
+          break;
+        }
+        if c == 92u8 {
+          pos = pos + 1usize;
+          if pos >= n { return MediaHeader(ERR_PROTOCOL, "", ""); }
+          c = raw[pos];
+        }
+        if c == 13u8 || c == 10u8 || c == 0u8 {
+          return MediaHeader(ERR_PROTOCOL, "", "");
+        }
+        v = str_concat(v, encoding::byte_to_str(c));
+        pos = pos + 1usize;
+      }
+      if !closed {
+        return MediaHeader(ERR_PROTOCOL, "", "");
+      }
+      aval = v;
+    } else {
+      usize vs = pos;
+      while pos < n && raw[pos] != 59u8 && !is_hws(raw[pos]) {
+        u8 c = raw[pos];
+        if c <= 32u8 || c == 127u8 {
+          return MediaHeader(ERR_PROTOCOL, "", "");
+        }
+        pos = pos + 1usize;
+      }
+      if pos == vs {
+        return MediaHeader(ERR_PROTOCOL, "", "");
+      }
+      aval = text::slice(raw, vs, pos - vs);
+    }
+    while pos < n && is_hws(raw[pos]) { pos = pos + 1usize; }
+    if pos < n && raw[pos] != 59u8 {
+      return MediaHeader(ERR_PROTOCOL, "", "");
+    }
+    params = str_concat(params, aname);
+    params = str_concat(params, "=");
+    params = str_concat(params, aval);
+    params = str_concat(params, "\n");
+  }
+  return MediaHeader(OK, mt, params);
+}
+
+fn media_param(params: str, wanted: str) -> ParamValue {
+  usize n = str_len(params);
+  usize pos = 0usize;
+  bool found = false;
+  str value = "";
+  while pos < n {
+    usize end = pos;
+    while end < n && params[end] != 10u8 { end = end + 1usize; }
+    if end == n { return ParamValue(ERR_PROTOCOL, "", false); }
+    if end > pos {
+      str line = text::slice(params, pos, end - pos);
+      usize eq = str_len(line);
+      usize k = 0usize;
+      while k < str_len(line) {
+        if line[k] == 61u8 { eq = k; break; }
+        k = k + 1usize;
+      }
+      if eq == str_len(line) { return ParamValue(ERR_PROTOCOL, "", false); }
+      str pname = text::slice(line, 0usize, eq);
+      if str_eq_ci(pname, wanted) {
+        if found {
+          return ParamValue(ERR_PROTOCOL, "", false);
+        }
+        found = true;
+        value = text::slice(line, eq + 1usize,
+                            str_len(line) - eq - 1usize);
+      }
+    }
+    pos = end + 1usize;
+  }
+  if !found {
+    return ParamValue(OK, "", false);
+  }
+  return ParamValue(OK, value, true);
+}
+
+fn valid_multipart_token_value(value: str, allow_empty: bool) -> bool {
+  usize n = str_len(value);
+  if n == 0usize { return allow_empty; }
+  usize i = 0usize;
+  while i < n {
+    u8 c = value[i];
+    if c < 32u8 || c == 127u8 { return false; }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn find_sub_from(s: str, needle: str, start: usize) -> i64 {
+  usize n = str_len(s);
+  usize nn = str_len(needle);
+  if nn == 0usize || start > n { return -1i64; }
+  usize i = start;
+  while i + nn <= n {
+    if text::matches_at(s, needle, i) {
+      return i as i64;
+    }
+    i = i + 1usize;
+  }
+  return -1i64;
+}
+
+fn find_multipart_delimiter(body: str, delimiter: str, start: usize) -> i64 {
+  usize n = str_len(body);
+  usize dn = str_len(delimiter);
+  if dn == 0usize || start > n { return -1i64; }
+  usize i = start;
+  while i + dn <= n {
+    if text::matches_at(body, delimiter, i) {
+      usize after = i + dn;
+      if after + 2usize <= n {
+        if (body[after] == 45u8 && body[after + 1usize] == 45u8) ||
+           (body[after] == 13u8 && body[after + 1usize] == 10u8) {
+          return i as i64;
+        }
+      }
+    }
+    i = i + 1usize;
+  }
+  return -1i64;
+}
+
+fn multipart_append_field(out: str, value: str) -> str {
+  str t = str_concat(format::i64_to_str(str_len(value) as i64), "\n");
+  t = str_concat(t, value);
+  return str_concat(out, t);
+}
+
+fn multipart_read_field(data: str, pos: usize) -> Header {
+  usize n = str_len(data);
+  if pos >= n { return Header(ERR_INVALID, "", ""); }
+  usize nl = pos;
+  while nl < n && data[nl] != 10u8 { nl = nl + 1usize; }
+  if nl == n || nl == pos { return Header(ERR_INVALID, "", ""); }
+  SignedDec sd = parse_signed_dec(text::slice(data, pos, nl - pos));
+  if !sd.ok || sd.value < 0i64 { return Header(ERR_INVALID, "", ""); }
+  i64 v = sd.value;
+  if v > ((MAX_BODY_BYTES * 2) as i64) {
+    return Header(ERR_TOO_LARGE, "", "");
+  }
+  usize len = v as usize;
+  if nl + 1usize + len > n { return Header(ERR_INVALID, "", ""); }
+  str val = text::slice(data, nl + 1usize, len);
+  // Store next offset in Header.name as its decimal string to avoid another
+  // result struct; callers parse it back.
+  return Header(OK, format::i64_to_str((nl + 1usize + len) as i64), val);
+}
+
+fn parse_multipart_part(part_raw: str) -> MultipartParse {
+  MultipartPart bad = multipart_error_part(ERR_PROTOCOL);
+  // Find header/body separator CRLFCRLF; allow empty header block? Require
+  // at least a Content-Disposition header, so separator must exist.
+  i64 sep = find_sub_from(part_raw, "\r\n\r\n", 0usize);
+  if sep < 0i64 {
+    return MultipartParse(ERR_PROTOCOL, bad);
+  }
+  usize sep_pos = sep as usize;
+  str header_block = text::slice(part_raw, 0usize, sep_pos);
+  str body = text::slice(part_raw, sep_pos + 4usize,
+                         str_len(part_raw) - sep_pos - 4usize);
+  if str_len(header_block) > (MAX_HEADER_BYTES as usize) {
+    return MultipartParse(ERR_TOO_LARGE, bad);
+  }
+  if str_len(header_block) == 0usize {
+    return MultipartParse(ERR_PROTOCOL, bad);
+  }
+  header_block = str_concat(header_block, "\r\n");
+  str headers = "";
+  str disp = "";
+  str ctype = "";
+  bool has_disp = false;
+  bool has_ctype = false;
+  i32 count = 0;
+  usize pos = 0usize;
+  usize hn = str_len(header_block);
+  while pos < hn {
+    usize end = pos;
+    while end < hn && header_block[end] != 13u8 &&
+          header_block[end] != 10u8 {
+      end = end + 1usize;
+    }
+    if end >= hn || header_block[end] != 13u8 ||
+       end + 1usize >= hn || header_block[end + 1usize] != 10u8 {
+      return MultipartParse(ERR_PROTOCOL, bad);
+    }
+    if end == pos {
+      return MultipartParse(ERR_PROTOCOL, bad);
+    }
+    HeaderLine hl = parse_header_line(
+        text::slice(header_block, pos, end - pos));
+    if hl.status != 0 {
+      return MultipartParse(ERR_PROTOCOL, bad);
+    }
+    count = count + 1;
+    if count > MAX_HEADERS {
+      return MultipartParse(ERR_TOO_LARGE, bad);
+    }
+    str canon = str_concat(hl.name, ": ");
+    canon = str_concat(canon, hl.value);
+    canon = str_concat(canon, "\n");
+    headers = str_concat(headers, canon);
+    if str_eq_ci_lit(hl.name, "content-disposition") {
+      if has_disp { return MultipartParse(ERR_PROTOCOL, bad); }
+      has_disp = true;
+      disp = hl.value;
+    } else if str_eq_ci_lit(hl.name, "content-type") {
+      if has_ctype { return MultipartParse(ERR_PROTOCOL, bad); }
+      has_ctype = true;
+      ctype = hl.value;
+    }
+    pos = end + 2usize;
+  }
+  if !has_disp {
+    return MultipartParse(ERR_PROTOCOL, bad);
+  }
+  MediaHeader dh = parse_media_header(disp);
+  if dh.status != OK {
+    return MultipartParse(dh.status, bad);
+  }
+  if !str_eq_ci_lit(dh.media_type, "form-data") {
+    return MultipartParse(ERR_UNSUPPORTED, bad);
+  }
+  ParamValue pn = media_param(dh.params, "name");
+  if pn.status != OK || !pn.present || str_len(pn.value) == 0usize ||
+     !valid_multipart_token_value(pn.value, false) {
+    return MultipartParse(ERR_PROTOCOL, bad);
+  }
+  ParamValue pf = media_param(dh.params, "filename");
+  if pf.status != OK { return MultipartParse(ERR_PROTOCOL, bad); }
+  str filename = "";
+  if pf.present {
+    if !valid_multipart_token_value(pf.value, true) {
+      return MultipartParse(ERR_PROTOCOL, bad);
+    }
+    filename = pf.value;
+  }
+  if has_ctype {
+    MediaHeader ch = parse_media_header(ctype);
+    if ch.status != OK {
+      return MultipartParse(ERR_PROTOCOL, bad);
+    }
+  }
+  MultipartPart part = MultipartPart(OK, pn.value, filename, ctype, headers,
+                                     body);
+  return MultipartParse(OK, part);
+}
+
+/// Parse a bounded `multipart/form-data` body given its `Content-Type` header
+/// value and raw body bytes. The content type must be `multipart/form-data`
+/// with exactly one bounded `boundary` parameter (1..70 bytes, optional
+/// quoted-string); other multipart media types fail with `ERR_UNSUPPORTED`.
+/// The body must begin with `--boundary`, use CRLF delimiters and closing
+/// `--boundary--`, and contain at most `MAX_MULTIPART_PARTS` parts with total
+/// part-header bytes within `MAX_MULTIPART_HEADER_BYTES`. Each part requires a
+/// `Content-Disposition: form-data` header with exactly one non-empty `name`
+/// parameter and an optional `filename`; duplicate framing headers or
+/// malformed syntax fail with `ERR_PROTOCOL`. Bodies are preserved exactly
+/// (binary-safe, including CRLF). Raw input above `MAX_BODY_BYTES`, too many
+/// parts, or excessive headers fail with `ERR_TOO_LARGE`.
+pub fn parse_multipart(content_type: str, body: str) -> MultipartForm {
+  if str_len(body) > (MAX_BODY_BYTES as usize) {
+    return multipart_error_form(ERR_TOO_LARGE);
+  }
+  if str_len(content_type) > (MAX_HEADER_LINE as usize) {
+    return multipart_error_form(ERR_TOO_LARGE);
+  }
+  MediaHeader mh = parse_media_header(content_type);
+  if mh.status != OK {
+    return multipart_error_form(mh.status);
+  }
+  if !str_eq_ci_lit(mh.media_type, "multipart/form-data") {
+    return multipart_error_form(ERR_UNSUPPORTED);
+  }
+  ParamValue bp = media_param(mh.params, "boundary");
+  if bp.status != OK {
+    return multipart_error_form(bp.status);
+  }
+  if !bp.present {
+    return multipart_error_form(ERR_INVALID);
+  }
+  str boundary = bp.value;
+  usize bn = str_len(boundary);
+  if bn == 0usize || bn > 70usize {
+    return multipart_error_form(ERR_INVALID);
+  }
+  usize bi = 0usize;
+  while bi < bn {
+    u8 c = boundary[bi];
+    if c < 32u8 || c == 127u8 || c == 59u8 {
+      return multipart_error_form(ERR_INVALID);
+    }
+    bi = bi + 1usize;
+  }
+  if boundary[bn - 1usize] == 32u8 {
+    return multipart_error_form(ERR_INVALID);
+  }
+  str dash = str_concat("--", boundary);
+  usize dn = str_len(dash);
+  if !text::starts_with(body, dash) {
+    return multipart_error_form(ERR_PROTOCOL);
+  }
+  usize pos = dn;
+  if pos + 2usize <= str_len(body) &&
+     body[pos] == 45u8 && body[pos + 1usize] == 45u8 {
+    // Empty form: `--boundary--` followed by optional CRLF epilogue.
+    return MultipartForm(OK, boundary, 0, "");
+  }
+  if pos + 2usize > str_len(body) ||
+     body[pos] != 13u8 || body[pos + 1usize] != 10u8 {
+    return multipart_error_form(ERR_PROTOCOL);
+  }
+  pos = pos + 2usize;
+  str parts = "";
+  i32 count = 0;
+  i32 header_total = 0;
+  str delimiter = str_concat("\r\n", dash);
+  while true {
+    i64 found = find_multipart_delimiter(body, delimiter, pos);
+    if found < 0i64 {
+      return multipart_error_form(ERR_PROTOCOL);
+    }
+    usize dpos = found as usize;
+    str part_raw = text::slice(body, pos, dpos - pos);
+    MultipartParse mp = parse_multipart_part(part_raw);
+    if mp.status != OK {
+      return multipart_error_form(mp.status);
+    }
+    count = count + 1;
+    if count > MAX_MULTIPART_PARTS {
+      return multipart_error_form(ERR_TOO_LARGE);
+    }
+    header_total = header_total + (str_len(mp.part.headers) as i32);
+    if header_total > MAX_MULTIPART_HEADER_BYTES {
+      return multipart_error_form(ERR_TOO_LARGE);
+    }
+    str rec = multipart_append_field("", mp.part.name);
+    rec = multipart_append_field(rec, mp.part.filename);
+    rec = multipart_append_field(rec, mp.part.content_type);
+    rec = multipart_append_field(rec, mp.part.headers);
+    rec = multipart_append_field(rec, mp.part.body);
+    if str_len(parts) + str_len(rec) >
+       ((MAX_BODY_BYTES * 2) as usize) {
+      return multipart_error_form(ERR_TOO_LARGE);
+    }
+    parts = str_concat(parts, rec);
+    usize after = dpos + str_len(delimiter);
+    if after + 2usize <= str_len(body) &&
+       body[after] == 45u8 && body[after + 1usize] == 45u8 {
+      usize epi = after + 2usize;
+      if epi == str_len(body) ||
+         (epi + 2usize <= str_len(body) &&
+          body[epi] == 13u8 && body[epi + 1usize] == 10u8) {
+        // Closing delimiter; optional bounded epilogue is ignored.
+        return MultipartForm(OK, boundary, count, parts);
+      }
+      return multipart_error_form(ERR_PROTOCOL);
+    }
+    if after + 2usize > str_len(body) ||
+       body[after] != 13u8 || body[after + 1usize] != 10u8 {
+      return multipart_error_form(ERR_PROTOCOL);
+    }
+    pos = after + 2usize;
+  }
+  return multipart_error_form(ERR_PROTOCOL);
+}
+
+/// Number of parsed parts in `form`, or 0 for a failed form.
+pub fn multipart_part_count(form: MultipartForm) -> i32 {
+  if form.status != OK { return 0; }
+  return form.count;
+}
+
+/// Access the zero-based `index`-th parsed multipart part. Returns
+/// `ERR_NOT_FOUND` for an out-of-range index, `ERR_INVALID` for a failed form
+/// or negative index, or the part with normalized headers/name/filename/
+/// content-type and exact body bytes.
+pub fn multipart_part_at(form: MultipartForm, index: i32) -> MultipartPart {
+  if form.status != OK || index < 0 {
+    return multipart_error_part(ERR_INVALID);
+  }
+  usize pos = 0usize;
+  i32 i = 0;
+  while i < form.count {
+    Header f0 = multipart_read_field(form.parts, pos);
+    if f0.status != OK { return multipart_error_part(ERR_INVALID); }
+    SignedDec n0 = parse_signed_dec(f0.name);
+    if !n0.ok { return multipart_error_part(ERR_INVALID); }
+    pos = n0.value as usize;
+    Header f1 = multipart_read_field(form.parts, pos);
+    if f1.status != OK { return multipart_error_part(ERR_INVALID); }
+    SignedDec n1 = parse_signed_dec(f1.name);
+    if !n1.ok { return multipart_error_part(ERR_INVALID); }
+    pos = n1.value as usize;
+    Header f2 = multipart_read_field(form.parts, pos);
+    if f2.status != OK { return multipart_error_part(ERR_INVALID); }
+    SignedDec n2 = parse_signed_dec(f2.name);
+    if !n2.ok { return multipart_error_part(ERR_INVALID); }
+    pos = n2.value as usize;
+    Header f3 = multipart_read_field(form.parts, pos);
+    if f3.status != OK { return multipart_error_part(ERR_INVALID); }
+    SignedDec n3 = parse_signed_dec(f3.name);
+    if !n3.ok { return multipart_error_part(ERR_INVALID); }
+    pos = n3.value as usize;
+    Header f4 = multipart_read_field(form.parts, pos);
+    if f4.status != OK { return multipart_error_part(ERR_INVALID); }
+    SignedDec n4 = parse_signed_dec(f4.name);
+    if !n4.ok { return multipart_error_part(ERR_INVALID); }
+    pos = n4.value as usize;
+    if i == index {
+      return MultipartPart(OK, f0.value, f1.value, f2.value, f3.value,
+                           f4.value);
+    }
+    i = i + 1;
+  }
+  return multipart_error_part(ERR_NOT_FOUND);
+}
+
+// ---- HTTP/1.1 server scope (numeric IPv4 only) ---------------------------
+
+const MAX_REQUEST_WIRE: i32 = (MAX_HEADER_BYTES * 2) + MAX_BODY_BYTES;
+
+fn server_error_request(code: i32) -> ServerRequest {
+  return ServerRequest(code, "", "", "", 0, "", "", false);
+}
+
+fn valid_version_syntax(version: str) -> bool {
+  if str_len(version) != 8usize { return false; }
+  if version[0] != 72u8 || version[1] != 84u8 || version[2] != 84u8 ||
+     version[3] != 80u8 || version[4] != 47u8 || version[6] != 46u8 {
+    return false;
+  }
+  if version[5] < 48u8 || version[5] > 57u8 ||
+     version[7] < 48u8 || version[7] > 57u8 {
+    return false;
+  }
+  return true;
+}
+
+fn parse_request_line(line: str) -> RequestLine {
+  usize n = str_len(line);
+  if n == 0usize {
+    return RequestLine(ERR_PROTOCOL, "", "", "", 0);
+  }
+  usize sp1 = n;
+  usize i = 0usize;
+  while i < n {
+    if line[i] == 32u8 {
+      sp1 = i;
+      break;
+    }
+    i = i + 1usize;
+  }
+  if sp1 == n || sp1 == 0usize {
+    return RequestLine(ERR_PROTOCOL, "", "", "", 0);
+  }
+  usize sp2 = n;
+  i = sp1 + 1usize;
+  while i < n {
+    if line[i] == 32u8 {
+      sp2 = i;
+      break;
+    }
+    i = i + 1usize;
+  }
+  if sp2 == n || sp2 == sp1 + 1usize {
+    return RequestLine(ERR_PROTOCOL, "", "", "", 0);
+  }
+  str method = text::slice(line, 0usize, sp1);
+  if !valid_header_name(method) {
+    return RequestLine(ERR_PROTOCOL, "", "", "", 0);
+  }
+  str target = text::slice(line, sp1 + 1usize, sp2 - sp1 - 1usize);
+  str version = text::slice(line, sp2 + 1usize, n - sp2 - 1usize);
+  i32 minor = 0;
+  if version == "HTTP/1.1" {
+    minor = 1;
+  } else if version == "HTTP/1.0" {
+    minor = 0;
+  } else if valid_version_syntax(version) {
+    return RequestLine(ERR_UNSUPPORTED, "", "", "", 0);
+  } else {
+    return RequestLine(ERR_PROTOCOL, "", "", "", 0);
+  }
+  if str_len(target) > (MAX_URL_BYTES as usize) {
+    return RequestLine(ERR_TOO_LARGE, "", "", "", 0);
+  }
+  if str_len(target) == 0usize || target[0] != 47u8 {
+    return RequestLine(ERR_UNSUPPORTED, "", "", "", 0);
+  }
+  i = 0usize;
+  while i < str_len(target) {
+    u8 c = target[i];
+    if c <= 32u8 || c == 127u8 || c == 35u8 {
+      return RequestLine(ERR_PROTOCOL, "", "", "", 0);
+    }
+    i = i + 1usize;
+  }
+  usize q = str_len(target);
+  i = 0usize;
+  while i < str_len(target) {
+    if target[i] == 63u8 {
+      q = i;
+      break;
+    }
+    i = i + 1usize;
+  }
+  str path = text::slice(target, 0usize, q);
+  return RequestLine(0, method, target, path, minor);
+}
+
+fn validate_host_header(value: str) -> i32 {
+  usize n = str_len(value);
+  if n == 0usize { return ERR_PROTOCOL; }
+  usize i = 0usize;
+  usize colons = 0usize;
+  usize colon = n;
+  while i < n {
+    u8 c = value[i];
+    if c == 91u8 || c == 93u8 {
+      return ERR_UNSUPPORTED;
+    }
+    if c <= 32u8 || c == 127u8 || c == 47u8 || c == 92u8 ||
+       c == 63u8 || c == 35u8 || c == 64u8 {
+      return ERR_PROTOCOL;
+    }
+    if c == 58u8 {
+      colons = colons + 1usize;
+      colon = i;
+    }
+    i = i + 1usize;
+  }
+  if colons > 1usize { return ERR_PROTOCOL; }
+  if colons == 1usize {
+    if colon == 0usize || colon + 1usize >= n {
+      return ERR_PROTOCOL;
+    }
+    i = colon + 1usize;
+    i32 port = 0;
+    while i < n {
+      u8 c = value[i];
+      if c < 48u8 || c > 57u8 { return ERR_PROTOCOL; }
+      port = port * 10 + ((c as i32) - 48);
+      if port > 65535 { return ERR_PROTOCOL; }
+      i = i + 1usize;
+    }
+    if port < 1 { return ERR_PROTOCOL; }
+  }
+  return OK;
+}
+
+fn parse_connection_flags(value: str) -> ConnFlags {
+  usize n = str_len(value);
+  if n == 0usize {
+    return ConnFlags(ERR_PROTOCOL, false, false);
+  }
+  bool seen_close = false;
+  bool seen_keep = false;
+  usize start = 0usize;
+  while start <= n {
+    usize end = start;
+    while end < n && value[end] != 44u8 {
+      end = end + 1usize;
+    }
+    usize ts = start;
+    while ts < end && is_hws(value[ts]) { ts = ts + 1usize; }
+    usize te = end;
+    while te > ts && is_hws(value[te - 1usize]) { te = te - 1usize; }
+    if te == ts {
+      return ConnFlags(ERR_PROTOCOL, false, false);
+    }
+    str tok = text::slice(value, ts, te - ts);
+    usize ti = 0usize;
+    while ti < str_len(tok) {
+      if !is_token_char(tok[ti]) {
+        return ConnFlags(ERR_PROTOCOL, false, false);
+      }
+      ti = ti + 1usize;
+    }
+    if str_eq_ci_lit(tok, "close") {
+      if seen_close { return ConnFlags(ERR_PROTOCOL, false, false); }
+      seen_close = true;
+    } else if str_eq_ci_lit(tok, "keep-alive") {
+      if seen_keep { return ConnFlags(ERR_PROTOCOL, false, false); }
+      seen_keep = true;
+    }
+    if end == n { break; }
+    start = end + 1usize;
+  }
+  if seen_close && seen_keep {
+    return ConnFlags(ERR_PROTOCOL, false, false);
+  }
+  return ConnFlags(OK, seen_close, seen_keep);
+}
+
+fn conn_read_request(c: view mut Conn) -> ServerRequest {
+  LineResult first = conn_read_line(c, MAX_HEADER_LINE);
+  if first.status == 1 {
+    return ServerRequest(1, "", "", "", 0, "", "", false);
+  }
+  if first.status < 0 {
+    return server_error_request(first.status);
+  }
+  RequestLine rl = parse_request_line(first.line);
+  if rl.status != 0 {
+    return server_error_request(rl.status);
+  }
+  i32 header_total = (str_len(first.line) as i32) + 2;
+  if header_total > MAX_HEADER_BYTES {
+    return server_error_request(ERR_TOO_LARGE);
+  }
+  str headers = "";
+  i32 header_count = 0;
+  bool has_host = false;
+  bool has_cl = false;
+  bool has_te = false;
+  bool te_chunked = false;
+  bool has_connection = false;
+  bool conn_close = false;
+  bool conn_keep = false;
+  i64 cl = 0i64;
+  while true {
+    LineResult lr = conn_read_line(c, MAX_HEADER_LINE);
+    if lr.status == 1 {
+      return server_error_request(ERR_PROTOCOL);
+    }
+    if lr.status < 0 {
+      return server_error_request(lr.status);
+    }
+    header_total = header_total + (str_len(lr.line) as i32) + 2;
+    if header_total > MAX_HEADER_BYTES {
+      return server_error_request(ERR_TOO_LARGE);
+    }
+    if str_len(lr.line) == 0usize {
+      break;
+    }
+    header_count = header_count + 1;
+    if header_count > MAX_HEADERS {
+      return server_error_request(ERR_TOO_LARGE);
+    }
+    HeaderLine hl = parse_header_line(lr.line);
+    if hl.status != 0 {
+      return server_error_request(hl.status);
+    }
+    str canon = str_concat(hl.name, ": ");
+    canon = str_concat(canon, hl.value);
+    canon = str_concat(canon, "\n");
+    headers = str_concat(headers, canon);
+    if str_eq_ci_lit(hl.name, "host") {
+      if has_host {
+        return server_error_request(ERR_PROTOCOL);
+      }
+      i32 hv = validate_host_header(hl.value);
+      if hv != OK {
+        return server_error_request(hv);
+      }
+      has_host = true;
+    } else if str_eq_ci_lit(hl.name, "content-length") {
+      if has_cl || has_te {
+        return server_error_request(ERR_PROTOCOL);
+      }
+      i64 v = parse_decimal_capped(hl.value);
+      if v < 0i64 {
+        return server_error_request(ERR_PROTOCOL);
+      }
+      if v > (MAX_BODY_BYTES as i64) {
+        return server_error_request(ERR_TOO_LARGE);
+      }
+      has_cl = true;
+      cl = v;
+    } else if str_eq_ci_lit(hl.name, "transfer-encoding") {
+      if has_te || has_cl {
+        return server_error_request(ERR_PROTOCOL);
+      }
+      has_te = true;
+      if !str_eq_ci_lit(hl.value, "chunked") {
+        return server_error_request(ERR_UNSUPPORTED);
+      }
+      te_chunked = true;
+    } else if str_eq_ci_lit(hl.name, "connection") {
+      if has_connection {
+        return server_error_request(ERR_PROTOCOL);
+      }
+      ConnFlags cf = parse_connection_flags(hl.value);
+      if cf.status != OK {
+        return server_error_request(cf.status);
+      }
+      has_connection = true;
+      conn_close = cf.close;
+      conn_keep = cf.keep;
+    } else if str_eq_ci_lit(hl.name, "expect") ||
+              str_eq_ci_lit(hl.name, "upgrade") {
+      return server_error_request(ERR_UNSUPPORTED);
+    }
+  }
+  if rl.minor == 1 && !has_host {
+    return server_error_request(ERR_PROTOCOL);
+  }
+  bool keep_alive = rl.minor == 1;
+  if conn_close { keep_alive = false; }
+  if conn_keep { keep_alive = true; }
+  i32 mode = MODE_NONE;
+  if te_chunked {
+    mode = MODE_CHUNKED;
+  } else if has_cl {
+    mode = MODE_LENGTH;
+  }
+  str body = "";
+  if mode == MODE_LENGTH {
+    PayloadResult pr = conn_read_exact(c, cl);
+    if pr.status != 0 {
+      return server_error_request(pr.status);
+    }
+    body = pr.data;
+  } else if mode == MODE_CHUNKED {
+    PayloadResult pr = conn_read_chunked(c);
+    if pr.status != 0 {
+      return server_error_request(pr.status);
+    }
+    body = pr.data;
+  }
+  return ServerRequest(OK, rl.method, rl.target, rl.path, rl.minor,
+                       headers, body, keep_alive);
+}
+
+/// Parse one bounded HTTP/1.1 request from `raw`. Returns a `ServerRequest`
+/// whose `status` is `OK` or a negative error code (`ERR_PROTOCOL` for
+/// malformed syntax/duplicate or conflicting framing, `ERR_UNSUPPORTED` for
+/// non-HTTP/1.x versions, absolute-form/HTTPS targets, IPv6 Host literals,
+/// unknown transfer codings, and `Expect`/`Upgrade`, `ERR_TOO_LARGE` for
+/// header/body/target/raw limits, `ERR_TIMEOUT` for socket reads). Supports
+/// HTTP/1.0 and HTTP/1.1, token methods, origin-form targets, normalized
+/// headers, `Content-Length`, and chunked request bodies.
+pub fn parse_request(raw: str) -> ServerRequest {
+  if str_len(raw) > (MAX_REQUEST_WIRE as usize) {
+    return server_error_request(ERR_TOO_LARGE);
+  }
+  Conn c = Conn(-1, raw, 0usize, 0i64, 0);
+  ServerRequest req = conn_read_request(&mut c);
+  if req.status == 1 {
+    return server_error_request(ERR_PROTOCOL);
+  }
+  return req;
+}
+
+fn reserved_response_header(name: str) -> bool {
+  return str_eq_ci_lit(name, "content-length") ||
+         str_eq_ci_lit(name, "transfer-encoding") ||
+         str_eq_ci_lit(name, "connection");
+}
+
+/// Create an editable server response with HTTP `code`, no extra headers,
+/// empty body, and `Content-Length` framing (`chunked = false`). The code is
+/// validated later by `build_response`.
+pub fn server_response_new(code: i32) -> ServerResponse {
+  return ServerResponse(code, "", "", false);
+}
+
+/// Append an extra server response header (`Name: value`). Names are RFC
+/// tokens and values are trimmed and CR/LF-free; framing/connection headers
+/// (`Content-Length`, `Transfer-Encoding`, `Connection`) are rejected with
+/// `ERR_INVALID` because `build_response` sets them deterministically.
+/// Returns `OK`, `ERR_INVALID`, or `ERR_TOO_LARGE` above `MAX_HEADER_BYTES`.
+pub fn server_response_add_header(resp: view mut ServerResponse, name: str,
+                                  value: str) -> i32 {
+  if !valid_header_name(name) || reserved_response_header(name) {
+    return ERR_INVALID;
+  }
+  if !valid_header_value(value) {
+    return ERR_INVALID;
+  }
+  str v = trim_hws_range(value);
+  str line = str_concat(name, ": ");
+  line = str_concat(line, v);
+  line = str_concat(line, "\n");
+  usize next = str_len((*resp).headers) + str_len(line);
+  if next > (MAX_HEADER_BYTES as usize) {
+    return ERR_TOO_LARGE;
+  }
+  (*resp).headers = str_concat((*resp).headers, line);
+  return OK;
+}
+
+/// Set the server response body, bounded by `MAX_BODY_BYTES`.
+pub fn server_response_set_body(resp: view mut ServerResponse, body: str) -> i32 {
+  if str_len(body) > (MAX_BODY_BYTES as usize) {
+    return ERR_TOO_LARGE;
+  }
+  (*resp).body = body;
+  return OK;
+}
+
+/// Select bounded `Transfer-Encoding: chunked` framing (`true`) or
+/// `Content-Length` framing (`false`) for `build_response`.
+pub fn server_response_set_chunked(resp: view mut ServerResponse,
+                                   chunked: bool) -> i32 {
+  (*resp).chunked = chunked;
+  return OK;
+}
+
+fn valid_response_headers(headers: str) -> i32 {
+  usize n = str_len(headers);
+  usize pos = 0usize;
+  i32 count = 0;
+  while pos < n {
+    usize end = pos;
+    while end < n && headers[end] != 10u8 {
+      end = end + 1usize;
+    }
+    if end == n || end == pos {
+      return ERR_INVALID;
+    }
+    str line = text::slice(headers, pos, end - pos);
+    usize k = 0usize;
+    while k < str_len(line) {
+      if line[k] == 13u8 { return ERR_INVALID; }
+      k = k + 1usize;
+    }
+    HeaderLine hl = parse_header_line(line);
+    if hl.status != 0 {
+      return ERR_INVALID;
+    }
+    if reserved_response_header(hl.name) {
+      return ERR_INVALID;
+    }
+    count = count + 1;
+    if count > MAX_HEADERS {
+      return ERR_TOO_LARGE;
+    }
+    pos = end + 1usize;
+  }
+  return OK;
+}
+
+fn status_reason(code: i32) -> str {
+  if code == 200 { return "OK"; }
+  if code == 201 { return "Created"; }
+  if code == 202 { return "Accepted"; }
+  if code == 204 { return "No Content"; }
+  if code == 206 { return "Partial Content"; }
+  if code == 301 { return "Moved Permanently"; }
+  if code == 302 { return "Found"; }
+  if code == 303 { return "See Other"; }
+  if code == 304 { return "Not Modified"; }
+  if code == 307 { return "Temporary Redirect"; }
+  if code == 308 { return "Permanent Redirect"; }
+  if code == 400 { return "Bad Request"; }
+  if code == 401 { return "Unauthorized"; }
+  if code == 403 { return "Forbidden"; }
+  if code == 404 { return "Not Found"; }
+  if code == 405 { return "Method Not Allowed"; }
+  if code == 408 { return "Request Timeout"; }
+  if code == 409 { return "Conflict"; }
+  if code == 411 { return "Length Required"; }
+  if code == 413 { return "Payload Too Large"; }
+  if code == 414 { return "URI Too Long"; }
+  if code == 415 { return "Unsupported Media Type"; }
+  if code == 429 { return "Too Many Requests"; }
+  if code == 431 { return "Request Header Fields Too Large"; }
+  if code == 500 { return "Internal Server Error"; }
+  if code == 501 { return "Not Implemented"; }
+  if code == 502 { return "Bad Gateway"; }
+  if code == 503 { return "Service Unavailable"; }
+  if code == 504 { return "Gateway Timeout"; }
+  if code == 505 { return "HTTP Version Not Supported"; }
+  return "Status";
+}
+
+fn hex_size_str(n: i64) -> str {
+  if n == 0i64 { return "0"; }
+  str digits = "0123456789abcdef";
+  str out = "";
+  i64 v = n;
+  while v > 0i64 {
+    i32 idx = (v % 16i64) as i32;
+    out = str_concat(text::slice(digits, idx as usize, 1usize), out);
+    v = v / 16i64;
+  }
+  return out;
+}
+
+fn append_crlf_headers(headers: str) -> str {
+  str out = "";
+  usize n = str_len(headers);
+  usize pos = 0usize;
+  while pos < n {
+    usize end = pos;
+    while end < n && headers[end] != 10u8 {
+      end = end + 1usize;
+    }
+    out = str_concat(out, text::slice(headers, pos, end - pos));
+    out = str_concat(out, "\r\n");
+    pos = end + 1usize;
+  }
+  return out;
+}
+
+/// Deterministically build an HTTP/1.1 response wire message from `resp` for
+/// `request_method` with an explicit connection policy: `keep_alive = true`
+/// emits `Connection: keep-alive`, `false` emits `Connection: close`. `HEAD`
+/// keeps `Content-Length` but omits the body; 204/304 require an empty
+/// non-chunked body and omit framing headers. When `resp.chunked` is true the
+/// bounded body is emitted as a single chunk plus terminator (unless the
+/// request method is `HEAD`); otherwise `Content-Length` is emitted. Returns
+/// `ERR_INVALID`/`ERR_TOO_LARGE` for bad status codes, malformed or reserved
+/// headers, invalid body/framing combinations, or header/body bounds.
+pub fn build_response(resp: ServerResponse, request_method: str,
+                      keep_alive: bool) -> BuildResult {
+  if !valid_header_name(request_method) {
+    return BuildResult(ERR_INVALID, "");
+  }
+  if resp.code < 200 || resp.code > 599 {
+    return BuildResult(ERR_INVALID, "");
+  }
+  i32 hv = valid_response_headers(resp.headers);
+  if hv != OK {
+    return BuildResult(hv, "");
+  }
+  usize body_len = str_len(resp.body);
+  if body_len > (MAX_BODY_BYTES as usize) {
+    return BuildResult(ERR_TOO_LARGE, "");
+  }
+  bool no_body_code = resp.code == 204 || resp.code == 304;
+  if no_body_code && (resp.chunked || body_len != 0usize) {
+    return BuildResult(ERR_INVALID, "");
+  }
+  str wire_head = str_concat("HTTP/1.1 ", format::i32_to_str(resp.code));
+  wire_head = str_concat(wire_head, " ");
+  wire_head = str_concat(wire_head, status_reason(resp.code));
+  wire_head = str_concat(wire_head, "\r\n");
+  wire_head = str_concat(wire_head, append_crlf_headers(resp.headers));
+  if keep_alive {
+    wire_head = str_concat(wire_head, "Connection: keep-alive\r\n");
+  } else {
+    wire_head = str_concat(wire_head, "Connection: close\r\n");
+  }
+  if no_body_code {
+    wire_head = str_concat(wire_head, "\r\n");
+    if str_len(wire_head) > (MAX_HEADER_BYTES as usize) {
+      return BuildResult(ERR_TOO_LARGE, "");
+    }
+    return BuildResult(OK, wire_head);
+  }
+  if resp.chunked {
+    wire_head = str_concat(wire_head, "Transfer-Encoding: chunked\r\n");
+    wire_head = str_concat(wire_head, "\r\n");
+    if str_len(wire_head) > (MAX_HEADER_BYTES as usize) {
+      return BuildResult(ERR_TOO_LARGE, "");
+    }
+    if request_method == "HEAD" {
+      return BuildResult(OK, wire_head);
+    }
+    if body_len == 0usize {
+      return BuildResult(OK, str_concat(wire_head, "0\r\n\r\n"));
+    }
+    str body = str_concat(hex_size_str(body_len as i64), "\r\n");
+    body = str_concat(body, resp.body);
+    body = str_concat(body, "\r\n0\r\n\r\n");
+    return BuildResult(OK, str_concat(wire_head, body));
+  }
+  wire_head = str_concat(wire_head, "Content-Length: ");
+  wire_head = str_concat(wire_head, format::i64_to_str(body_len as i64));
+  wire_head = str_concat(wire_head, "\r\n\r\n");
+  if str_len(wire_head) > (MAX_HEADER_BYTES as usize) {
+    return BuildResult(ERR_TOO_LARGE, "");
+  }
+  if request_method == "HEAD" {
+    return BuildResult(OK, wire_head);
+  }
+  return BuildResult(OK, str_concat(wire_head, resp.body));
+}
+
+/// Look up the first normalized header entry (`Name: value\n` lines) whose
+/// name matches `name` ASCII case-insensitively. Returns `Header` with `OK`,
+/// `ERR_NOT_FOUND`, or `ERR_INVALID` for an invalid name/malformed header
+/// block.
+pub fn header_get(headers: str, name: str) -> Header {
+  if !valid_header_name(name) {
+    return Header(ERR_INVALID, "", "");
+  }
+  usize n = str_len(headers);
+  usize pos = 0usize;
+  while pos < n {
+    usize end = pos;
+    while end < n && headers[end] != 10u8 {
+      end = end + 1usize;
+    }
+    if end == n {
+      return Header(ERR_INVALID, "", "");
+    }
+    if end > pos {
+      Header h = header_entry_from_line(text::slice(headers, pos, end - pos));
+      if h.status != OK {
+        return Header(ERR_INVALID, "", "");
+      }
+      if str_eq_ci(h.name, name) {
+        return h;
+      }
+    }
+    pos = end + 1usize;
+  }
+  return Header(ERR_NOT_FOUND, "", "");
+}
+
+/// Look up the first parsed request header matching `name` ASCII
+/// case-insensitively. Returns `ERR_INVALID` for a failed request or invalid
+/// name and `ERR_NOT_FOUND` when absent.
+pub fn request_header_get(req: ServerRequest, name: str) -> Header {
+  if req.status != OK {
+    return Header(ERR_INVALID, "", "");
+  }
+  return header_get(req.headers, name);
+}
+
+fn send_deadline(sock: net::Socket, data: str, start_ns: i64,
+                 timeout_ms: i32) -> i32 {
+  usize total = str_len(data);
+  usize done = 0usize;
+  while done < total {
+    i32 left = left_ms(start_ns, timeout_ms);
+    if left < 0 {
+      return ERR_TIMEOUT;
+    }
+    usize rem = total - done;
+    usize chunk = rem;
+    if chunk > (net::IO_MAX as usize) {
+      chunk = net::IO_MAX as usize;
+    }
+    i64 n = 0i64;
+    if done == 0usize && total <= (net::IO_MAX as usize) {
+      n = net::send(sock, data, left);
+    } else {
+      n = net::send(sock, text::slice(data, done, chunk), left);
+    }
+    if n < 0i64 {
+      return n as i32;
+    }
+    if n == 0i64 {
+      return ERR_IO;
+    }
+    done = done + (n as usize);
+  }
+  return OK;
+}
+
+fn error_http_status(status: i32) -> i32 {
+  if status == ERR_TOO_LARGE { return 413; }
+  if status == ERR_UNSUPPORTED { return 501; }
+  return 400;
+}
+
+fn error_wire(code: i32) -> str {
+  ServerResponse r = server_response_new(code);
+  BuildResult br = build_response(r, "GET", false);
+  if br.status != OK { return ""; }
+  return br.bytes;
+}
+
+fn headers_connection_matches(headers: str, keep_alive: bool) -> bool {
+  usize n = str_len(headers);
+  usize pos = 0usize;
+  i32 matches = 0;
+  while pos < n {
+    usize end = pos;
+    while end < n && headers[end] != 10u8 {
+      end = end + 1usize;
+    }
+    if end == n {
+      return false;
+    }
+    if end > pos {
+      Header h = header_entry_from_line(
+          text::slice(headers, pos, end - pos));
+      if h.status != OK {
+        return false;
+      }
+      if str_eq_ci_lit(h.name, "connection") {
+        matches = matches + 1;
+        if keep_alive {
+          if !str_eq_ci_lit(h.value, "keep-alive") { return false; }
+        } else {
+          if !str_eq_ci_lit(h.value, "close") { return false; }
+        }
+      }
+    }
+    pos = end + 1usize;
+  }
+  return matches == 1;
+}
+
+fn validate_chunked_wire(c: view mut Conn) -> bool {
+  i64 total = 0i64;
+  i32 chunks = 0;
+  i64 overhead = 0i64;
+  while true {
+    LineResult lr = conn_read_line(c, 1024);
+    if lr.status != 0 {
+      return false;
+    }
+    overhead = overhead + (str_len(lr.line) as i64) + 2i64;
+    if overhead > (MAX_HEADER_BYTES as i64) {
+      return false;
+    }
+    ChunkParse cp = parse_chunk_size(lr.line);
+    if cp.status != 0 {
+      return false;
+    }
+    if cp.size == 0i64 {
+      i32 trailers = 0;
+      while true {
+        LineResult tl = conn_read_line(c, MAX_HEADER_LINE);
+        if tl.status != 0 {
+          return false;
+        }
+        overhead = overhead + (str_len(tl.line) as i64) + 2i64;
+        if overhead > (MAX_HEADER_BYTES as i64) {
+          return false;
+        }
+        if str_len(tl.line) == 0usize {
+          return true;
+        }
+        trailers = trailers + 1;
+        if trailers > MAX_HEADERS {
+          return false;
+        }
+        HeaderLine th = parse_header_line(tl.line);
+        if th.status != 0 {
+          return false;
+        }
+      }
+    }
+    chunks = chunks + 1;
+    if chunks > MAX_CHUNKS {
+      return false;
+    }
+    if total + cp.size > (MAX_BODY_BYTES as i64) {
+      return false;
+    }
+    usize need = cp.size as usize;
+    usize blen = str_len((*c).buf);
+    if (*c).pos > blen || need > blen - (*c).pos ||
+       (*c).pos + need + 2usize > blen {
+      return false;
+    }
+    if (*c).buf[(*c).pos + need] != 13u8 ||
+       (*c).buf[(*c).pos + need + 1usize] != 10u8 {
+      return false;
+    }
+    (*c).pos = (*c).pos + need + 2usize;
+    total = total + cp.size;
+  }
+  return false;
+}
+
+fn validate_response_wire(raw: str, method: str, keep_alive: bool) -> bool {
+  if str_len(raw) > ((MAX_HEADER_BYTES + MAX_BODY_BYTES) as usize) {
+    return false;
+  }
+  Conn c = Conn(-1, raw, 0usize, 0i64, 0);
+  Head h = conn_read_head(&mut c, method);
+  if h.status != OK {
+    return false;
+  }
+  if !headers_connection_matches(h.headers, keep_alive) {
+    return false;
+  }
+  if h.mode == MODE_NONE {
+    return true;
+  }
+  if h.mode == MODE_LENGTH {
+    if h.length < 0i64 || h.length > (MAX_BODY_BYTES as i64) {
+      return false;
+    }
+    usize blen = str_len(raw);
+    if c.pos > blen || (h.length as usize) > blen - c.pos {
+      return false;
+    }
+    return true;
+  }
+  if h.mode == MODE_CHUNKED {
+    return validate_chunked_wire(&mut c);
+  }
+  usize blen = str_len(raw);
+  if c.pos > blen {
+    return false;
+  }
+  return blen - c.pos <= (MAX_BODY_BYTES as usize);
+}
+
+/// Serve at most `max_requests` HTTP/1.1 requests on one accepted connection,
+/// invoking `handler(method, target, path, headers, body, keep_alive)` for each valid
+/// request. `headers` is normalized `Name: value\n`; `keep_alive` is the
+/// explicit connection decision after applying request persistence rules,
+/// `max_requests`, and the final-request close policy. The handler must return
+/// a complete bounded response wire message built with `build_response` whose
+/// `Connection` header matches `keep_alive`. `serve_connection` owns `sock`
+/// and closes it exactly once on every path. Returns `ServeResult` with
+/// `status` `OK`, a parse/write/validation error, or `ERR_TIMEOUT`, plus the
+/// number of requests answered; malformed requests receive a deterministic
+/// 400/413/501 error response and close the connection.
+pub fn serve_connection(sock: net::Socket, timeout_ms: i32, max_requests: i32,
+                       handler: fn(str, str, str, str, str, bool) -> str) -> ServeResult {
+  if timeout_ms < 0 || timeout_ms > net::TIMEOUT_MAX ||
+     max_requests < 1 || max_requests > MAX_REQUESTS {
+    if net::is_open(sock) { net::close(sock); }
+    return ServeResult(ERR_INVALID, 0, 0);
+  }
+  if !net::is_open(sock) {
+    return ServeResult(sock.fd, 0, 0);
+  }
+  Conn c = Conn(net::raw(sock), "", 0usize, 0i64, timeout_ms);
+  i32 served = 0;
+  i32 status = OK;
+  bool done = false;
+  while !done && served < max_requests {
+    c.start_ns = time::clock_ns();
+    c.timeout_ms = timeout_ms;
+    ServerRequest req = conn_read_request(&mut c);
+    if req.status == 1 {
+      break;
+    }
+    if req.status != OK {
+      if req.status != ERR_TIMEOUT {
+        str ew = error_wire(error_http_status(req.status));
+        if str_len(ew) > 0usize {
+          send_deadline(sock, ew, c.start_ns, timeout_ms);
+        }
+      }
+      status = req.status;
+      break;
+    }
+    bool keep = req.keep_alive && (served + 1 < max_requests);
+    str wire = handler(req.method, req.target, req.path, req.headers,
+                     req.body, keep);
+    if !validate_response_wire(wire, req.method, keep) {
+      str ew = error_wire(500);
+      if str_len(ew) > 0usize {
+        send_deadline(sock, ew, c.start_ns, timeout_ms);
+      }
+      status = ERR_PROTOCOL;
+      break;
+    }
+    i32 wr = send_deadline(sock, wire, c.start_ns, timeout_ms);
+    if wr != OK {
+      status = wr;
+      break;
+    }
+    served = served + 1;
+    if !keep {
+      done = true;
+    }
+  }
+  if net::is_open(sock) { net::close(sock); }
+  return ServeResult(status, 1, served);
+}
+
+/// Create, bind, and listen on a numeric-IPv4 TCP socket at dotted-decimal
+/// `host` and `port` (`0` selects an ephemeral port) with `backlog` in
+/// `0..BACKLOG_MAX`. Returns an owned `net::Socket`; a failed result carries a
+/// negative errno in `fd` and no descriptor is left open. HTTPS/TLS URLs,
+/// IPv6 literals, and DNS names fail loudly with `ERR_UNSUPPORTED`; malformed
+/// numeric hosts/invalid ports/backlog fail with `ERR_INVALID`.
+pub fn listen(host: str, port: i32, backlog: i32) -> net::Socket {
+  if port < 0 || port > 65535 ||
+     backlog < 0 || backlog > net::BACKLOG_MAX {
+    return net::Socket(ERR_INVALID);
+  }
+  usize n = str_len(host);
+  if n == 0usize {
+    return net::Socket(ERR_INVALID);
+  }
+  usize i = 0usize;
+  while i < n {
+    u8 c = host[i];
+    if c == 91u8 || c == 93u8 || c == 58u8 {
+      return net::Socket(ERR_UNSUPPORTED);
+    }
+    i = i + 1usize;
+  }
+  net::Ipv4 ip = net::parse_ipv4(host);
+  if ip.status != 0 {
+    return net::Socket(ip.status);
+  }
+  net::Socket s = net::socket(net::KIND_TCP);
+  if !net::is_open(s) {
+    return s;
+  }
+  i32 rc = net::bind(s, ip.addr, port);
+  if rc != 0 {
+    net::close(s);
+    return net::Socket(rc);
+  }
+  rc = net::listen(s, backlog);
+  if rc != 0 {
+    net::close(s);
+    return net::Socket(rc);
+  }
+  return s;
+}
+
+/// Accept and serve at most `max_connections` sequential connections on the
+/// bounded listening `listener`, using `serve_connection` with
+/// `max_requests` and `timeout_ms` for each accepted socket and `handler`.
+/// `serve` owns `listener` and every accepted socket, closing all of them
+/// exactly once on every path. Returns `ServeResult` with the listener status
+/// (`OK`, bind/accept error, or `ERR_TIMEOUT` if no connection arrives before
+/// the accept deadline), accepted connection count, and answered request
+/// count. Per-connection request errors close that connection without aborting
+/// the bounded accept loop.
+pub fn serve(listener: net::Socket, timeout_ms: i32, max_connections: i32,
+             max_requests: i32,
+             handler: fn(str, str, str, str, str, bool) -> str) -> ServeResult {
+  if timeout_ms < 0 || timeout_ms > net::TIMEOUT_MAX ||
+     max_connections < 1 || max_connections > MAX_CONNECTIONS ||
+     max_requests < 1 || max_requests > MAX_REQUESTS {
+    if net::is_open(listener) { net::close(listener); }
+    return ServeResult(ERR_INVALID, 0, 0);
+  }
+  if !net::is_open(listener) {
+    return ServeResult(listener.fd, 0, 0);
+  }
+  i32 accepted = 0;
+  i32 requests = 0;
+  i32 status = OK;
+  while accepted < max_connections {
+    net::Socket c = net::accept(listener, timeout_ms);
+    if !net::is_open(c) {
+      status = c.fd;
+      break;
+    }
+    ServeResult cr = serve_connection(c, timeout_ms, max_requests, handler);
+    accepted = accepted + 1;
+    requests = requests + cr.requests;
+  }
+  if net::is_open(listener) { net::close(listener); }
+  return ServeResult(status, accepted, requests);
+}

@@ -6,11 +6,53 @@ Lang itself) is a later fixpoint milestone (`plan/03-language.md` §7,
 pipeline stages, equality gates, exclusions, and retirement criteria so the
 plan is testable rather than aspirational.
 
+Implementation status: a Lore-written stage0 frontend/checker/IR lowerer
+(closed-subset lexer, parser, name resolver, static type checker, ownership/
+borrow/linear/cleanup checker, bounded contract checker for `requires`/
+`ensures`/`assert` with `contract_check` IR lowering, canonical AST JSON,
+canonical token source, checked/typed AST JSON, lowered stack-IR JSON,
+deterministic registered diagnostics `E0001`/`E0002`/`E0100`/`E0200`/
+`E0201`/`E0301`–`E0305` and IR `R0004` trap semantics) and a Lore-written
+static x86-64 ELF64 backend (`bootstrap/src/backend_x64.lore`) for the
+bounded scalar/string/struct/fixed-array/view/ownership/call/contract IR
+subset plus `os_args_count`/`os_arg`/`os_file_exists`/`os_file_size`/
+`os_file_read`/`encoding::byte_to_str` exist under `bootstrap/` with the
+pinned offline receipt gate `make bootstrap-check`. The backend emits
+deterministic static ELF bytes directly (no `cc`/`as`/`ld` or process spawn),
+rejects unsupported items/types/ops/builtins with `E0200`, and the ELF corpus
+is structurally validated and executed by an independent Python x86-64
+emulator (including `R0001` bounds and `R0008` read-only-view traps). Two
+Lore-written stage1 artifact drivers (`bootstrap/src/stage1_driver.lore` for
+canonical AST/IR and fixpoint checks, and
+`bootstrap/src/stage1_elf_driver.lore` for static ELF64 structure and fixpoint
+checks) are compiled by the Lore-written stage0+backend_x64 pipeline and
+executed under the same independent emulator with an offline virtual file
+table; they check the canonical AST/IR/ELF artifacts for the corpus and
+driver self-source with deterministic fixpoint equality. See
+`docs/bootstrap.md` for the exact supported subset (including fixed arrays,
+explicit local `move`, `linear` locals, local `view`/`view mut` borrows, LIFO
+`defer` lowering, and bounded pure function contracts/`assert`), artifact/ELF-
+fixpoint and VM-native parity evidence, and explicit gaps (lexical view loans
+rather than NLL, no implicit non-Copy moves/partial moves, no
+`errdefer`/error propagation or `drop`-decl checking, no
+`invariant`/`decreases`/loop/refinement contracts or impure/generic contract
+expressions, no generics/traits, no heap reclamation/drop or runtime `R0007`
+view descriptors in the ELF backend, no full self-hosted stage1/stage2
+compiler binaries, and dual stdlib compilation).
+
 ## §19.1 Bootstrap subset
 
 - Stage1+ compiler sources MUST be written in the **bootstrap subset**: a
   deliberately small, fully specified part of Lang that the stage0 compiler
-  can check/compile reliably and that has minimal runtime needs.
+  can check/compile reliably and that has minimal runtime needs. The current
+  stage0 subset is narrower than the target list below: it has explicit
+  local moves/linear locals/local views/LIFO `defer` with ownership diagnostics
+  `E0301`–`E0305` and bounded pure function `requires`/`ensures` clauses plus
+  `assert` lowered to `contract_check`, but `errdefer`/error propagation, drop
+  declarations, generics/traits, `match`/`for`/`loop`,
+  `invariant`/`decreases`/loop/refinement/impure/generic contracts, views
+  outside locals and implicit non-Copy moves remain rejected or unimplemented
+  (see `docs/bootstrap.md`).
 - The subset includes: explicit-typed functions/structs/enums/generics with
   static trait bounds, `Option`/`Result` with `?`/`??`, fixed arrays/views/
   `buf[T]`/`str`, `match` with exhaustiveness, loops with
@@ -20,7 +62,7 @@ plan is testable rather than aspirational.
   (arena/ptr/ffi wrappers).
 - The subset explicitly excludes (from bootstrap code, not necessarily from
   the full language): `provide`-heavy test capability magic beyond what
-  self-tests need, optional/deferred stdlib (`net`, `sql`, `ui`), property-
+  self-tests need, optional/deferred stdlib (`net`, `http`, `sql`, `ui`), property-
   test generators inside the compiler build, and any syntax not frozen and
   tested in the main conformance suite. Bootstrap code MUST avoid reliance on
   implementation-defined layout beyond the documented layout engine
@@ -37,7 +79,13 @@ plan is testable rather than aspirational.
   implementation in `plan/04-compiler.md`, or pinned previous Lang release).
   Stage0 builds/checks the stage1 compiler from the bootstrap source tree
   using a pinned compiler version/target/toolchain, with deterministic flags
-  documented in the bootstrap receipt.
+  documented in the bootstrap receipt. The current lane additionally builds
+  the Lore-written `stage0` frontend/checker/IR lowerer, the bounded
+  Lore-written static x86-64 ELF64 backend, and two Lore-written stage1
+  artifact drivers (canonical AST/IR and static ELF64 fixpoint/structural
+  checks) compiled by that Lore pipeline and executed by the independent
+  Python emulator; it does not yet compile the full compiler source tree to a
+  stage1 compiler binary.
 - **Stage1**: the Lang-written compiler compiled by stage0. Stage1 must run
   the full test suite used for compiler acceptance (unit/conformance/
   differential/verify gates as feasible), not just self-compile. Known
@@ -67,7 +115,13 @@ plan is testable rather than aspirational.
 - Equality also covers: compiler self-check output on the compiler source
   tree and stdlib, conformance outputs (stdout/stderr/exit/trap frames) run
   by stage2 and stage3 on the full test corpus, and generated C headers/IR
-  inspection artifacts under deterministic flags.
+  inspection artifacts under deterministic flags. The current stage0 gate
+  already applies this artifact-fixpoint rule to canonical AST JSON,
+  canonical source, checked/typed AST JSON, and bootstrap IR JSON across the
+  canonicalization chain, plus VM/native parity and byte-identical static ELF
+  emission across the canonical IR chain for the bounded ELF corpus (with
+  independent structural validation/emulation); self-hosted compiler binary
+  equality remains pending full backend IR coverage and a stage1 compiler.
 - If a profile embeds unavoidable addresses (e.g. PIE/native code), the
   bootstrap gate uses the documented deterministic profile(s) (same as
   reproducibility tests in `plan/02-targets.md` §4 release-test) and compares
@@ -145,7 +199,15 @@ plan is testable rather than aspirational.
 - `make bootstrap` (or documented equivalent) runs the full chain: stage0
   build of stage1 → stage1 self-test suite → stage2 → stage3 → fixpoint
   comparison → receipt generation, with deterministic flags and offline
-  vendored inputs. Failure modes report stage and diff artifact paths.
+  vendored inputs. Failure modes report stage and diff artifact paths. The
+  current `make bootstrap-check` gate builds stage0 and `backend_x64` twice
+  byte-identically, verifies artifact fixpoints, VM/native parity, ELF
+  emission across the canonical IR chain, structural validation and
+  independent emulator execution, exact trap/R0001/R0004/R0008 output, loud
+  `E0200` rejection of malformed/unsupported IR, and runs the Lore-written
+  stage1 artifact drivers under the independent emulator with an offline
+  virtual file table; full stage1/2/3 compilation remains gated on broader
+  backend coverage and a self-hosted compiler.
 - The stage chain is exercised in CI on a bounded schedule/nightly (full
   LLVM/release variants may be lighter/fewer targets) and is a release gate
   before any self-hosted release. Timing/size metrics for self-hosted
@@ -154,4 +216,7 @@ plan is testable rather than aspirational.
 - Bootstrap-specific diagnostics (e.g. subset violation, stage0 feature
   missing) are added to `diagnostics.md` with tests before emission; until
   registered, subset violations are reported through existing generic
-  diagnostics or tool output, never unregistered codes (`§08.7`).
+  diagnostics or tool output, never unregistered codes (`§08.7`). The stage0
+  ownership/cleanup checker uses only already-registered `E0301`–`E0305`
+  codes with exact spans; `errdefer` and unsupported nested/control-flow defer
+  shapes fail closed with `E0200` in the subset.

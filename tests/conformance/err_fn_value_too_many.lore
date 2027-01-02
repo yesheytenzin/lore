@@ -1,0 +1,9 @@
+// test: function types are capped at eight parameters
+// expect-error: E0200
+fn f(a: i32, b: i32, c: i32, d: i32, e: i32, g: i32, h: i32, i: i32, j: i32) -> i32 {
+  return a;
+}
+fn main() -> i32 {
+  fn(i32, i32, i32, i32, i32, i32, i32, i32, i32) -> i32 p = f;
+  return 0;
+}

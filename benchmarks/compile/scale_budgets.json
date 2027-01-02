@@ -1,0 +1,36 @@
+{
+  "schema_version": 1,
+  "kind": "compile-scale-budgets",
+  "claim_status": "not-claimed",
+  "qualified_host": {
+    "min_logical_cpus": 64,
+    "min_memory_gib": 64.0
+  },
+  "required_scale": {
+    "modules": 4000,
+    "lines_per_module": 25000,
+    "target_loc": 100000000,
+    "max_jobs": 64,
+    "scaling_jobs": 64
+  },
+  "scenarios": [
+    "clean",
+    "incremental",
+    "root_edit",
+    "import_edit",
+    "whitespace_edit"
+  ],
+  "thresholds": {
+    "clean_wall_ms_max": 10000.0,
+    "incremental_wall_ms_max": 500.0,
+    "root_edit_wall_ms_max": 500.0,
+    "import_edit_wall_ms_max": 500.0,
+    "whitespace_edit_wall_ms_max": 500.0,
+    "clean_maxrss_kb_max": 8388608.0,
+    "incremental_maxrss_kb_max": 8388608.0,
+    "root_edit_maxrss_kb_max": 8388608.0,
+    "import_edit_maxrss_kb_max": 8388608.0,
+    "whitespace_edit_maxrss_kb_max": 8388608.0,
+    "parallel_speedup_min": 40.0
+  }
+}

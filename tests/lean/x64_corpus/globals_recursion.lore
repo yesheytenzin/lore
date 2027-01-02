@@ -1,0 +1,23 @@
+global counter: i32 = 0;
+global bias: i32 = 5;
+fn bump(delta: i32) -> i32 {
+  counter = counter + delta;
+  return counter + bias;
+}
+fn fib(n: i32) -> i32 {
+  if n < 2 { return n; }
+  return fib(n - 1) + fib(n - 2);
+}
+fn fact(n: i64) -> i64 {
+  if n <= 1 { return 1; }
+  return n * fact(n - 1);
+}
+fn main() -> i32 {
+  print_i32(bump(3)); print_nl();
+  print_i32(bump(4)); print_nl();
+  print_i32(counter); print_nl();
+  print_i32(bias); print_nl();
+  print_i32(fib(10)); print_nl();
+  print_i64(fact(12)); print_nl();
+  return 0;
+}

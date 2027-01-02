@@ -1,0 +1,11 @@
+// test: a view of a frame that has returned traps R0007 at runtime
+// expect-trap: R0007
+fn bad() -> view i32 {
+  i32 x = 1;
+  return &x;
+}
+fn main() -> i32 {
+  view i32 v = bad();
+  print_i32(*v);
+  return 0;
+}

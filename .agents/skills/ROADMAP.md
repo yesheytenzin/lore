@@ -1,6 +1,6 @@
 # Lore Skills Inventory
 
-All support skills from the original roadmap are created (33 custom skills), plus 44 skills imported from `mohitmishra786/low-level-dev-skills` (see `UPSTREAM-ATTRIBUTION.md`), for 77 total — all generic portable Agent Skills under `.agents/skills/<name>/SKILL.md` with `name`/`description` frontmatter. Consult the relevant skill before a task; update the custom ones whose contract changes when the language evolves.
+All support skills from the original roadmap are created (33 custom skills), plus 44 skills imported from `mohitmishra786/low-level-dev-skills` (see `UPSTREAM-ATTRIBUTION.md`), for 79 total — all generic portable Agent Skills under `.agents/skills/<name>/SKILL.md` with `name`/`description` frontmatter. Consult the relevant skill before a task; update the custom ones whose contract changes when the language evolves.
 
 ## Foundation and meta
 
@@ -52,6 +52,8 @@ All support skills from the original roadmap are created (33 custom skills), plu
 | `bootstrap-and-self-hosting` | stage0/1/2 lanes, fixpoint equality, dual stdlib compile, reproducible bootstrap, retirement criteria |
 | `package-manager` | Optional manifest, pinned path/git/registry deps, lockfile, vendoring/offline, extraction hardening |
 | `agent-ergonomics` | JSON diagnostics, deterministic outputs, structured fixes, no hidden state, gate commands, agent evaluation harness |
+| `lore-agent-first` | Lore-specific checklist for agent-first language/tooling design, measurable ergonomics targets, JSON/determinism/failure contracts |
+| `lore-strict-engineering` | Mandatory strict change policy: no monkeypatching, skipping, uncertain acceptance, dead code, or duplication; evidence-backed completion |
 | `examples-and-benchmarks-corpus` | Docs-linked runnable examples, real-program smoke tests, C/Rust benchmark pairs with verified outputs |
 | `contribution-and-community` | CONTRIBUTING, change-type map, PR/issue templates, review checklist, onboarding walkthrough |
 

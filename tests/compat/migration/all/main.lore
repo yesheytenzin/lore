@@ -1,0 +1,17 @@
+import std::io as unused_io;
+
+@deprecated(new_api)
+fn old_api(x: i32) -> i32 {
+    return x;
+}
+
+fn new_api(x: i32) -> i32 {
+    return x;
+}
+
+fn main() -> i32 {
+    i32 unused_local = 1;
+    i32 x = 1;
+    return old_api((x as i32));
+    i32 dead = 2;
+}

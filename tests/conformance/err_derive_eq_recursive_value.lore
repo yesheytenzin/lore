@@ -1,0 +1,5 @@
+// test: @derive(Eq) rejects recursive by-value fields with a bounded diagnostic
+// expect-error: E0200
+@derive(Eq)
+struct Node { next: Node }
+fn main() -> i32 { return 0; }

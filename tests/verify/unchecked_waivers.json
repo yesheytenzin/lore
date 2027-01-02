@@ -1,0 +1,4 @@
+{
+  "impl.Share.Boxed.unchecked.0": "reviewed invariant; covered by test_unchecked_waiver",
+  "impl.Send.Broken.unchecked.0": "deliberate unsatisfiable fixture waiver"
+}

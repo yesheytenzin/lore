@@ -1,0 +1,6 @@
+// test: method provided by two generic bounds on same parameter is ambiguous
+// expect-error: E0200
+trait A { fn f() -> i32; }
+trait B { fn f() -> i32; }
+fn ask[T: A + B](x: T) -> i32 { return x.f(); }
+fn main() -> i32 { return 0; }

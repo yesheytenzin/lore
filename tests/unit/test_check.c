@@ -509,6 +509,58 @@ static void test_borrow_errors(void) {
   expect_code_src("fn f() { i32 x = 1; view i32 v = &x; "
                   "mut x; i32 y = *v; }\n",
                   "E0302");
+  /* Drop bodies are checked with an exclusive `self` receiver. */
+  expect_code_src("struct S { x: i32 }\n"
+                  "drop S { view mut i32 v = &mut self.x; self.x = 2; }\n",
+                  "E0302");
+  expect_code_src("struct S { x: i32 }\ndrop S { move self; }\n",
+                  "E0200");
+  /* Nested aggregate drop fields and match payload bindings are checked. */
+  expect_ok_src("struct S { x: i32 }\n"
+                "drop S { print_i32(self.x); }\n"
+                "struct Outer { a: S, b: i32 }\n"
+                "enum E { One(S), None }\n"
+                "fn f() {\n"
+                "  Outer o = Outer(S(1), 2);\n"
+                "  E e = E::One(S(3));\n"
+                "  match e { E::One(s) => { print_i32(s.x); }, "
+                "E::None => {} }\n"
+                "  match o { Outer(a, b) => { print_i32(a.x + b); } }\n"
+                "}\n");
+  expect_ok_src("struct S { x: i32 }\n"
+                "drop S { print_i32(self.x); }\n"
+                "struct Outer { a: S, b: S }\n"
+                "fn f() { Outer o = Outer(S(1), S(2)); S s = move o.a; "
+                "o.b = S(3); print_i32(s.x); }\n");
+  expect_ok_src("struct S { x: i32 }\n"
+                "drop S { print_i32(self.x); }\n"
+                "fn f() { S[2] a = [S(1), S(2)]; S s = move a[0]; "
+                "print_i32(s.x); }\n");
+  expect_ok_src("struct S { x: i32 }\n"
+                "drop S { print_i32(self.x); }\n"
+                "fn f() { S[3] a = [S(1), S(2), S(3)]; i32 i = 1; "
+                "S s = move a[i]; a[0] = S(4); print_i32(s.x); }\n");
+  expect_ok_src("struct S { x: i32 }\n"
+                "drop S { print_i32(self.x); }\n"
+                "struct W[T] { v: T }\n"
+                "fn f() { W[S] w = W[S](S(1)); }\n");
+  expect_ok_src("struct S { x: i32 }\n"
+                "drop S { print_i32(self.x); }\n"
+                "struct Box[T] { v: T }\n"
+                "drop Box[i32] { print_i32(self.v); }\n"
+                "fn f() { Box[i32] b = Box[i32](1); }\n");
+  expect_code_src("struct S { x: i32 }\n"
+                  "drop S { print_i32(self.x); }\n"
+                  "fn f() { S[2] a = [S(1), S(2)]; i32 v = move a[0].x; "
+                  "print_i32(v); }\n",
+                  "E0200");
+  expect_code_src("struct S { x: i32 }\n"
+                  "drop S { print_i32(self.x); }\n"
+                  "struct Outer { a: S }\n"
+                  "fn f() { S s = S(1); Outer o = Outer(s); }\n",
+                  "E0200");
+  /* Temporary drop values cannot be passed to borrowed parameters. */
+
   /* Pattern payload bindings are immutable arm-scoped values. */
   expect_code_src("enum O { Some(i32), None }\n"
                   "fn f(o: O) { match o { O::Some(x) => { x = 1; }, "
@@ -671,6 +723,39 @@ static void test_native_markers(void) {
       "}\n");
 }
 
+static void test_concurrency_marker_fixtures(const char *dir) {
+  const char *names[2] = {"valid_generic_send.lore",
+                          "err_generic_send_non_send.lore"};
+  const char *codes[2] = {NULL, "E0200"};
+  for (size_t i = 0; i < 2; i++) {
+    char path[512];
+    (void)snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+    char *buf = NULL;
+    size_t len = 0;
+    CHECK(read_file(path, &buf, &len));
+    if (buf == NULL) {
+      continue;
+    }
+    if (codes[i] == NULL) {
+      LangOwnResult res;
+      lang_own_result_init(&res);
+      int orc = lang_own_check_source(path, buf, len, &res);
+      CHECK(orc == 0 && res.count == 0);
+      LangDiag diag;
+      lang_diag_init(&diag);
+      int crc = lang_check_source(path, buf, len, &diag);
+      CHECK(crc == 0 && !diag.has_error);
+    } else {
+      LangDiag diag;
+      lang_diag_init(&diag);
+      int crc = lang_check_source(path, buf, len, &diag);
+      CHECK(crc == 1 && diag.has_error &&
+            strcmp(diag.code, codes[i]) == 0);
+    }
+    free(buf);
+  }
+}
+
 static void test_fixtures(const char *dir) {
   static const struct {
     const char *name;
@@ -680,18 +765,39 @@ static void test_fixtures(const char *dir) {
       {"valid_liveness.lore", NULL},
       {"valid_loops.lore", NULL},
       {"valid_params_modes.lore", NULL},
+      {"valid_mut_receiver.lore", NULL},
       {"valid_linear.lore", NULL},
       {"valid_box.lore", NULL},
       {"valid_native_flags.lore", NULL},
+      {"valid_drop.lore", NULL},
+      {"valid_drop_aggregate.lore", NULL},
+      {"valid_drop_partial.lore", NULL},
+      {"valid_drop_array_move.lore", NULL},
+      {"valid_unchecked_impl.lore", NULL},
+      {"valid_fn_values.lore", NULL},
+      {"valid_ptr.lore", NULL},
+      {"valid_view_slice_coercion.lore", NULL},
+      {"err_drop_partial_field.lore", "E0200"},
+      {"err_drop_aggregate_arg.lore", "E0200"},
       {"err_native_linear_unconsumed.lore", "E0303"},
       {"err_native_linear_double.lore", "E0304"},
       {"err_use_after_move.lore", "E0301"},
       {"err_box_use_after_free.lore", "E0301"},
       {"err_borrow_mutation.lore", "E0302"},
+      {"err_mut_receiver_immutable.lore", "E0302"},
+      {"err_mut_receiver_borrowed.lore", "E0302"},
       {"err_linear_unconsumed.lore", "E0303"},
       {"err_linear_double.lore", "E0304"},
       {"err_view_escape.lore", "E0305"},
       {"err_uninit.lore", "E0306"},
+      {"valid_guard.lore", NULL},
+      {"err_guard_move.lore", "E0307"},
+      {"err_guard_escape.lore", "E0307"},
+      {"err_guard_copy.lore", "E0307"},
+      {"err_guard_double_unlock.lore", "E0304"},
+      {"err_guard_use_after_unlock.lore", "E0304"},
+      {"err_drop_self_borrow.lore", "E0302"},
+      {"err_drop_move_self.lore", "E0200"},
       {"../frontend/valid.lore", NULL},
       {"../conformance/hello.lore", NULL},
   };
@@ -905,6 +1011,7 @@ int main(int argc, char **argv) {
   test_borrow_errors();
   test_view_escape_and_uninit();
   test_fixtures(dir);
+  test_concurrency_marker_fixtures(dir);
   test_module_api();
   test_robustness();
   test_json_and_file_cli(dir);

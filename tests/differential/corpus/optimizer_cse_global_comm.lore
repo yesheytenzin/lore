@@ -1,0 +1,37 @@
+global cse_ro: i32 = 7;
+global cse_mut: i32 = 3;
+
+fn cse_bump() -> i32 {
+  cse_mut = cse_mut + 1;
+  return cse_mut;
+}
+
+fn comm(a: i32, b: i32) -> i32 {
+  i32 x = a + b;
+  i32 y = b + a;
+  i32 z = (a & b) + (b & a);
+  i32 w = a * b + b * a;
+  return x + y + z + w;
+}
+
+fn ro_loads(x: i32) -> i32 {
+  i32 a = cse_ro + x;
+  i32 b = cse_ro * x;
+  return a + b;
+}
+
+fn side_effect(x: i32) -> i32 {
+  i32 a = cse_mut;
+  cse_bump();
+  i32 b = cse_mut;
+  cse_mut = 9;
+  i32 c = cse_mut;
+  return a + b + c + x;
+}
+
+fn main() -> i32 {
+  print_i32(comm(3, 4)); print_nl();
+  print_i32(ro_loads(5)); print_nl();
+  print_i32(side_effect(1)); print_nl();
+  return 0;
+}

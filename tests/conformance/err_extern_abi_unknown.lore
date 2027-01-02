@@ -1,0 +1,4 @@
+// test: extern declarations accept only the C (and internal lang) ABI
+// expect-error: E0200
+extern "Rust" fn foreign_call(x: i32) -> i32;
+fn main() -> i32 { return 0; }

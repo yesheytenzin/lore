@@ -1,0 +1,111 @@
+// expect: ok
+// Move-aware array element drops: constant/dynamic element moves, nested
+// struct array fields, element overwrites, match payload arrays, and cleanup
+// on return/break/continue paths.
+struct S { x: i32 }
+drop S { print_str("d"); print_i32(self.x); }
+struct Elem { a: S, b: S }
+struct Outer { arr: S[3], mark: i32 }
+enum Boxed { Hold(Elem[2]), Empty }
+enum R { Ok(i32), Err(i32) }
+
+fn take(move s: S) { print_str("t"); print_i32(s.x); }
+
+fn basic() {
+  S[3] arr = [S(1), S(2), S(3)];
+  S a = move arr[0];
+  print_str(":");
+  take(move a);
+  print_str(":");
+  arr[1] = S(4);
+  print_str(":");
+  S b = arr[2];
+  print_str(":");
+  take(move b);
+  print_str(":");
+}
+
+fn dynamic() {
+  Outer o = Outer([S(10), S(11), S(12)], 7);
+  i32 i = 1;
+  print_str("|");
+  S x = move o.arr[i];
+  print_str(":");
+  take(move x);
+  print_str(":");
+  i32 j = 0;
+  o.arr[j] = S(13);
+  print_str(":");
+}
+
+fn nested() {
+  Elem[2] es = [Elem(S(20), S(21)), Elem(S(22), S(23))];
+  print_str("|");
+  S x = move es[0].a;
+  print_str(":");
+  es[1].b = S(24);
+  print_str(":");
+  take(move x);
+  print_str(":");
+}
+
+fn match_array() {
+  Boxed b = Boxed::Hold([Elem(S(30), S(31)), Elem(S(32), S(33))]);
+  print_str("|");
+  match b {
+    Boxed::Hold(es) => {
+      S x = move es[0].b;
+      print_str(":");
+      take(move x);
+      print_str(":");
+      return;
+    },
+    Boxed::Empty => { print_str("!"); },
+  }
+}
+
+fn early(flag: bool) -> R {
+  errdefer { print_str("e"); }
+  defer { print_str("f"); }
+  S[2] arr = [S(40), S(41)];
+  S x = move arr[1];
+  if flag {
+    take(move x);
+    print_str("!");
+    return R::Err(1);
+  }
+  take(move x);
+  print_str(";");
+  return R::Ok(2);
+}
+
+fn loop_case() -> i32 {
+  i32 total = 0;
+  for i in [1, 2, 3] {
+    defer { print_str("L"); }
+    S[2] arr = [S(i), S(i + 10)];
+    S x = move arr[0];
+    if i == 2 { continue; }
+    if i == 3 { break; }
+    take(move x);
+    total = total + 1;
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  basic();
+  dynamic();
+  nested();
+  match_array();
+  R a = early(true);
+  print_str("|");
+  R b = early(false);
+  print_str("|");
+  print_i32(loop_case());
+  print_str("|");
+  match a { R::Ok => { print_str("k"); }, R::Err => { print_str("r"); }, }
+  match b { R::Ok => { print_str("k"); }, R::Err => { print_str("r"); }, }
+  print_str("|");
+  return 0;
+}

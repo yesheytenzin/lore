@@ -1,0 +1,5 @@
+// test: unchecked impl rejects a blank reason string
+// expect-error: E0001
+struct Holder { p: ptr[i32] }
+unchecked "  " impl Send for Holder {}
+fn main() -> i32 { return 0; }

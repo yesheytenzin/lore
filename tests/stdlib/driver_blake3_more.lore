@@ -1,0 +1,69 @@
+import std::blake3;
+import std::encoding;
+import std::text;
+
+fn main() -> i32 {
+  str key = "whats the Elvish word for friend";
+  str ctx = "BLAKE3 2019-12-27 16:29:52 test vectors context";
+  // XOF / extended output official vectors (libblake3 1.8.7).
+  str empty_xof = "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262e00f03e7b69af26b7faaf09fcd333050338ddfe085b8cc869ca98b206c08243a26f5487789e8f660afe6c99ef9e0c52b92e7393024a80459cf91f476f9ffdbda7001c22e159b402631f277ca96f2defdf1078282314e763699a31c5363165421cce14d";
+  print_bool(blake3::blake3_xof_hex("", 131usize) == empty_xof);
+  print_nl();
+  str key_xof = "92b2b75604ed3c761f9d6f62392c8a9227ad0ea3f09573e783f1498a4ed60d26b18171a2f22a4b94822c701f107153dba24918c4bae4d2945c20ece13387627d";
+  print_bool(blake3::blake3_keyed_xof_hex(key, "", 64usize) == key_xof);
+  print_nl();
+  str ctx_xof = "2cc39783c223154fea8dfb7c1b1660f2ac2dcbd1c1de8277b0b0dd39b7e50d7d905630c8be290dfcf3e6842f13bddd573c098c3f17361f1f206b8cad9d088aa4";
+  print_bool(blake3::blake3_derive_xof_hex(ctx, "", 64usize) == ctx_xof);
+  print_nl();
+  str abc_xof = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d851fb250ae7393f5d02813b65d521a0d492d9ba09cf7ce7f4cffd900f23374bf0b";
+  print_bool(blake3::blake3_xof_hex("abc", 64usize) == abc_xof);
+  print_nl();
+  blake3::Blake3State xs = blake3::blake3_init();
+  xs = blake3::blake3_update(xs, "a");
+  xs = blake3::blake3_update(xs, "bc");
+  print_bool(blake3::blake3_final_xof_hex(xs, 64usize) == abc_xof);
+  print_nl();
+  str seek_bytes = blake3::blake3_final_xof_seek(xs, 5usize, 10usize);
+  print_bool(encoding::hex_encode(seek_bytes) ==
+             encoding::hex_encode(text::slice(blake3::blake3_final_xof(xs, 64usize), 5usize, 10usize)));
+  print_nl();
+  blake3::Blake3Output bo = blake3::blake3_output_from_state(xs);
+  print_bool(blake3::blake3_output_is_valid(bo));
+  print_nl();
+  print_bool(blake3::blake3_output_read(bo, 0usize, 32usize) == blake3::blake3_final(xs));
+  print_nl();
+  print_bool(blake3::blake3_output_read(bo, 32usize, 32usize) ==
+             text::slice(blake3::blake3_final_xof(xs, 64usize), 32usize, 32usize));
+  print_nl();
+  // Full-tree helpers agree with bounded tree on small inputs.
+  print_bool(blake3::blake3_full_hex("abc") == blake3::blake3_hex("abc"));
+  print_nl();
+  print_bool(blake3::blake3_full_xof_hex("abc", 64usize) == abc_xof);
+  print_nl();
+  print_bool(blake3::blake3_keyed_full_hex(key, "abc") == blake3::blake3_keyed_hex(key, "abc"));
+  print_nl();
+  print_bool(blake3::blake3_derive_full_hex(ctx, "abc") == blake3::blake3_derive_hex(ctx, "abc"));
+  print_nl();
+  // Verify/check helpers and failure paths.
+  print_bool(blake3::blake3_verify_hex(blake3::blake3_hex("abc"), "abc"));
+  print_nl();
+  print_bool(blake3::blake3_verify_hex("", "abc"));
+  print_nl();
+  print_bool(blake3::blake3_verify_raw(blake3::blake3_raw("abc"), "abc"));
+  print_nl();
+  print_bool(blake3::blake3_keyed_verify_hex(key, blake3::blake3_keyed_hex(key, "abc"), "abc"));
+  print_nl();
+  print_bool(blake3::blake3_derive_verify_hex(ctx, blake3::blake3_derive_hex(ctx, "abc"), "abc"));
+  print_nl();
+  print_bool(blake3::blake3_full_verify_hex(blake3::blake3_full_hex("abc"), "abc"));
+  print_nl();
+  print_bool(blake3::blake3_hex_is_valid(blake3::blake3_hex("abc")));
+  print_nl();
+  print_bool(blake3::blake3_hex_is_valid("ZZ"));
+  print_nl();
+  print_bool(blake3::blake3_keyed_xof_raw("short", "x", 16usize) == "");
+  print_nl();
+  print_bool(blake3::blake3_output_is_valid(blake3::blake3_output_from_state(blake3::blake3_keyed_init("short"))));
+  print_nl();
+  return 0;
+}

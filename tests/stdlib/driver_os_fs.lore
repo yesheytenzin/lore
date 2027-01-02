@@ -1,0 +1,62 @@
+import std::os;
+import std::io;
+
+fn main() -> i32 {
+  str dir = "/tmp/lang_os_fs_driver";
+  str fa = "/tmp/lang_os_fs_driver/a.txt";
+  str fb = "/tmp/lang_os_fs_driver/b.txt";
+  str fc = "/tmp/lang_os_fs_driver/c.txt";
+  if os::file_exists(fa) { os::file_remove(fa); }
+  if os::file_exists(fb) { os::file_remove(fb); }
+  if os::file_exists(fc) { os::file_remove(fc); }
+  if os::dir_exists(dir) { os::rmdir(dir); }
+
+  io::write_i32_line(os::mkdir(dir));
+  io::write_i32_line(os::mkdir(dir));
+  io::write_bool_line(os::dir_exists(dir));
+  io::write_bool_line(os::dir_exists(fa));
+  io::write_bool_line(os::file_exists(dir));
+  io::write_i32_line(os::mkdir("/tmp/lang_os_fs_missing/x"));
+
+  io::write_i32_line(os::file_write(fa, "hello"));
+  io::write_i32_line(os::file_append(fa, " world"));
+  io::write_i64_line(os::file_size(fa));
+  io::write_str(os::file_read(fa)); print_nl();
+  io::write_i32_line(os::file_copy(fa, fb));
+  io::write_str(os::file_read(fb)); print_nl();
+  io::write_i32_line(os::rename(fb, fc));
+  io::write_bool_line(os::file_exists(fb));
+  io::write_str(os::file_read(fc)); print_nl();
+  io::write_i32_line(os::file_append(fc, "!"));
+  io::write_str(os::file_read(fc)); print_nl();
+  io::write_i32_line(os::file_remove(fc));
+  io::write_i32_line(os::file_remove(fc));
+  io::write_i64_line(os::file_size(fc));
+  io::write_i32_line(os::file_copy(fa, "/tmp/lang_os_fs_missing/x"));
+  io::write_i32_line(os::file_copy("/tmp/lang_os_fs_missing/y", fb));
+  io::write_i32_line(os::file_write(dir, "x"));
+
+  io::write_i32_line(os::process_run("/bin/sh", "-c\0exit 7\0"));
+  io::write_i32_line(os::process_run("/bin/sh", "-c\0exit 0\0"));
+  str fp = "/tmp/lang_os_fs_process.txt";
+  if os::file_exists(fp) { os::file_remove(fp); }
+  io::write_i32_line(os::process_run(
+      "/bin/sh", "-c\0printf process-ok > /tmp/lang_os_fs_process.txt\0"));
+  io::write_str(os::file_read(fp)); print_nl();
+  io::write_i32_line(os::file_remove(fp));
+  io::write_i32_line(os::spawn("/tmp/lang_os_fs_no_such_program", ""));
+  i32 pid = os::spawn("/bin/sh", "-c\0exit 3\0");
+  io::write_bool_line(pid > 0);
+  io::write_i32_line(os::wait(pid));
+  io::write_bool_line(os::wait(pid) < 0);
+  io::write_i32_line(os::wait(0));
+  i32 sigpid = os::spawn("/bin/sh", "-c\0kill -9 $$\0");
+  io::write_bool_line(sigpid > 0);
+  io::write_i32_line(os::wait(sigpid));
+
+  io::write_i32_line(os::file_remove(fa));
+  io::write_i32_line(os::rmdir(dir));
+  io::write_bool_line(os::dir_exists(dir));
+  io::write_i32_line(os::rmdir(dir));
+  return 0;
+}

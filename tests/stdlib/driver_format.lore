@@ -22,7 +22,8 @@ fn main() -> i32 {
   print_nl();
   print_str(format::pad_zero_left("42", 5usize));
   print_nl();
-  print_str(format::concat3("a", "-", "b"));
+  str[3] parts = ["a", "-", "b"];
+  print_str(format::concat_slice(&parts, 3));
   print_nl();
   return 0;
 }

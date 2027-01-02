@@ -1,0 +1,193 @@
+// VM/native/backend parity fixture for generic Option/Result combinators.
+// expect-exit: 0
+import std::prelude;
+
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_str(s: str);
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+
+struct Pair { x: i32, y: i32 }
+struct Track { id: i32 }
+drop Track { print_str("d"); print_i32(self.id); }
+
+fn inc(x: i32) -> i32 { return x + 1; }
+fn dbl(x: i32) -> i32 { return x * 2; }
+fn is_even(x: i32) -> bool { return x % 2 == 0; }
+fn wrap_some(x: i32) -> prelude::Option[i32] {
+  if x > 5 { return prelude::Option::Some(x); }
+  return prelude::Option::None;
+}
+fn make_option() -> prelude::Option[i32] { return prelude::Option::Some(77); }
+fn ok_of(x: i32) -> prelude::Result[i32, str] { return prelude::Result::Ok(x); }
+fn err_of(x: i32) -> prelude::Result[i32, str] { return prelude::Result::Err("negative"); }
+fn err_text(_e: str) -> str { return "bad"; }
+fn err_text_only() -> str { return "missing"; }
+fn str_fallback() -> prelude::Option[str] { return prelude::Option::Some("fallback"); }
+fn err_result(e: str) -> prelude::Result[i32, str] {
+  if e == "zero" { return prelude::Result::Ok(0); }
+  return prelude::Result::Err(e);
+}
+fn unwrap_err(e: str) -> i32 { return -1; }
+fn err_from_ok(_x: i32) -> str { return "ok"; }
+fn bump_pair(p: Pair) -> Pair { return Pair(p.x + 1, p.y + 2); }
+fn pair_ok(p: Pair) -> prelude::Option[Pair] { return prelude::Option::Some(p); }
+fn pair_pos(p: Pair) -> bool { return p.x > 0; }
+fn pair_fallback() -> prelude::Option[Pair] { return prelude::Option::Some(Pair(8, 9)); }
+fn id[T](x: T) -> T { return x; }
+fn some_of[T](x: T) -> prelude::Option[T] { return prelude::Option::Some(x); }
+fn ok_generic[T](x: T) -> prelude::Result[T, str] { return prelude::Result::Ok(x); }
+fn track_inc(t: Track) -> Track { return Track(t.id + 1); }
+fn track_lt100(t: Track) -> bool { return t.id < 100; }
+fn track_false(_t: Track) -> bool { return false; }
+fn track_next(t: Track) -> prelude::Option[Track] { return prelude::Option::Some(Track(t.id + 10)); }
+fn track_make() -> prelude::Option[Track] { return prelude::Option::Some(Track(50)); }
+fn track_map_err(t: Track) -> Track { return Track(t.id + 100); }
+fn track_next_err(t: Track) -> prelude::Result[Track, Track] { return prelude::Result::Err(Track(t.id + 1)); }
+fn track_or_ok(t: Track) -> prelude::Result[Track, Track] { return prelude::Result::Ok(Track(t.id + 2)); }
+
+fn drop_cleanup() -> i32 {
+  prelude::Option[Track] a = prelude::Option::Some(Track(1));
+  prelude::Option[Track] b =
+    prelude::option_map[Track, Track](move a, track_inc);
+  prelude::Option[Track] c =
+    prelude::option_filter[Track](move b, track_lt100);
+  prelude::Option[Track] d =
+    prelude::option_and_then[Track, Track](move c, track_next);
+  prelude::Option[Track] opt_e =
+    prelude::option_filter[Track](move d, track_false);
+  prelude::Option[Track] f =
+    prelude::option_or_else[Track](move opt_e, track_make);
+  prelude::Option[Track] g =
+    prelude::option_map[Track, Track](move f, track_inc);
+  match g {
+    prelude::Option::Some(v) => { print_str("|"); print_i32(v.id); },
+    prelude::Option::None => { print_str("|none"); },
+  }
+  print_str("|");
+
+  prelude::Option[Track] inner = prelude::Option::Some(Track(30));
+  prelude::Option[prelude::Option[Track]] outer =
+    prelude::Option::Some(move inner);
+  prelude::Option[Track] flat = prelude::option_flatten[Track](move outer);
+  match flat {
+    prelude::Option::Some(v) => { print_str("|"); print_i32(v.id); },
+    prelude::Option::None => { print_str("|none"); },
+  }
+  print_str("|");
+
+  prelude::Result[Track, Track] r = prelude::Result::Ok(Track(5));
+  r = prelude::result_map[Track, Track, Track](move r, track_inc);
+  r = prelude::result_map_err[Track, Track, Track](move r, track_map_err);
+  r = prelude::result_and_then[Track, Track, Track](move r, track_next_err);
+  r = prelude::result_or_else[Track, Track, Track](move r, track_or_ok);
+  match r {
+    prelude::Result::Ok(v) => { print_str("|"); print_i32(v.id); },
+    prelude::Result::Err(err_payload) => { print_str("|"); print_i32(err_payload.id); },
+  }
+  print_nl();
+  return 0;
+}
+
+fn main() -> i32 {
+  prelude::Option[i32] an = prelude::Option::None;
+  prelude::Option[i32] m = prelude::option_map[i32, i32](
+    prelude::Option::Some(4), inc);
+  assert(prelude::option_unwrap_or[i32](m, 0) == 5);
+  assert(prelude::option_map_or[i32, i32](an, 7, inc) == 7);
+  assert(prelude::option_map_or[i32, i32](prelude::Option::Some(4), 7, inc) == 5);
+  prelude::Option[i32] ch =
+    prelude::option_and_then[i32, i32](
+      prelude::option_map[i32, i32](prelude::Option::Some(4), dbl), wrap_some);
+  assert(prelude::option_unwrap_or[i32](ch, 0) == 8);
+  assert(prelude::option_is_none[i32](
+    prelude::option_and_then[i32, i32](prelude::Option::None, wrap_some)));
+  assert(prelude::option_unwrap_or[i32](
+    prelude::option_or_else[i32](prelude::Option::None, make_option), 0) == 77);
+  assert(prelude::option_unwrap_or[i32](
+    prelude::option_or_else[i32](prelude::Option::Some(4), make_option), 0) == 4);
+  assert(prelude::option_unwrap_or[i32](
+    prelude::option_filter[i32](prelude::Option::Some(4), is_even), 0) == 4);
+  assert(prelude::option_is_none[i32](
+    prelude::option_filter[i32](prelude::Option::Some(3), is_even)));
+  assert(prelude::option_is_none[i32](
+    prelude::option_filter[i32](prelude::Option::None, is_even)));
+  prelude::Option[prelude::Option[i32]] nested =
+    prelude::Option::Some(prelude::Option::Some(8));
+  assert(prelude::option_unwrap_or[i32](prelude::option_flatten[i32](nested), 0) == 8);
+  assert(prelude::option_is_none[i32](
+    prelude::option_flatten[i32](prelude::Option::Some(prelude::Option::None))));
+  assert(prelude::result_is_ok[i32, str](
+    prelude::option_ok_or_else[i32, str](prelude::Option::Some(4), err_text_only)));
+
+  // Non-Copy str payloads.
+  prelude::Option[str] sm = prelude::option_map[str, str](
+    prelude::Option::Some("hi"), id);
+  assert(prelude::option_is_some[str](sm));
+  prelude::Option[str] sa = prelude::option_and_then[str, str](sm, some_of);
+  assert(prelude::option_unwrap_or[str](sa, "none") == "hi");
+  assert(prelude::option_unwrap_or[str](
+    prelude::option_or_else[str](prelude::Option::None, str_fallback), "none") == "fallback");
+
+  // Generic function values as concrete callbacks.
+  prelude::Option[i32] gm = prelude::option_map[i32, i32](
+    prelude::Option::Some(4), id);
+  gm = prelude::option_and_then[i32, i32](gm, some_of);
+  assert(prelude::option_unwrap_or[i32](gm, 0) == 4);
+  prelude::Result[i32, str] gr = prelude::result_map[i32, str, i32](
+    prelude::Result::Ok(9), id);
+  gr = prelude::result_and_then[i32, str, i32](gr, ok_generic);
+  assert(prelude::result_unwrap_or[i32, str](gr, 0) == 9);
+
+  // Aggregates (non-Copy) as callback payloads.
+  prelude::Option[Pair] pm = prelude::option_map[Pair, Pair](
+    prelude::Option::Some(Pair(1, 2)), bump_pair);
+  prelude::Option[Pair] pf = prelude::option_filter[Pair](
+    prelude::option_and_then[Pair, Pair](pm, pair_ok), pair_pos);
+  match pf {
+    prelude::Option::Some(v) => { assert(v.x == 2 && v.y == 4); },
+    prelude::Option::None => { assert(false); },
+  }
+  prelude::Option[Pair] pr = prelude::option_or_else[Pair](
+    prelude::Option::None, pair_fallback);
+  match pr {
+    prelude::Option::Some(v) => { assert(v.x == 8 && v.y == 9); },
+    prelude::Option::None => { assert(false); },
+  }
+
+  // Result combinators.
+  prelude::Result[i32, str] re = prelude::Result::Err("bad");
+  assert(prelude::result_unwrap_or[i32, str](
+    prelude::result_map[i32, str, i32](prelude::Result::Ok(5), dbl), 0) == 10);
+  assert(prelude::result_unwrap_or[i32, str](
+    prelude::result_map[i32, str, i32](prelude::Result::Err("bad"), dbl), 3) == 3);
+  assert(prelude::result_unwrap_err_or[i32, str](
+    prelude::result_map_err[i32, str, str](re, err_text), "?") == "bad");
+  assert(prelude::result_unwrap_or[i32, str](
+    prelude::result_and_then[i32, str, i32](prelude::Result::Ok(5), ok_of), 0) == 5);
+  assert(prelude::result_unwrap_err_or[i32, str](
+    prelude::result_and_then[i32, str, i32](prelude::Result::Ok(5), err_of), "?") == "negative");
+  assert(prelude::result_unwrap_or[i32, str](
+    prelude::result_or_else[i32, str, str](
+      prelude::Result::Err("zero"), err_result), 1) == 0);
+  assert(prelude::result_map_or[i32, str, i32](
+    prelude::Result::Err("bad"), 8, dbl) == 8);
+  assert(prelude::result_unwrap_or_else[i32, str](
+    prelude::Result::Err("bad"), unwrap_err) == -1);
+  assert(prelude::result_unwrap_err_or_else[i32, str](
+    prelude::Result::Ok(5), err_from_ok) == "ok");
+
+  print_i32(5);
+  print_nl();
+  print_i32(7);
+  print_nl();
+  print_i32(10);
+  print_nl();
+  print_str("hi");
+  print_nl();
+  print_bool(true);
+  print_nl();
+  return drop_cleanup();
+}
+

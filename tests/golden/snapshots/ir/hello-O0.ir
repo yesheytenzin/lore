@@ -1,0 +1,21 @@
+ir v1
+types:
+  %0 = void
+  %1 = bool
+  %2 = i32
+  %3 = i64
+  %4 = u32
+  %5 = u64
+  %6 = f64
+  %7 = str
+strings:
+  $0 len=12 "golden hello"
+globals:
+init: none
+functions:
+  fn %0 main(0) -> i32:
+       0: push.str     str $0 ; line 2
+       1: call.builtin void print_str argc=1 ; line 2
+       2: call.builtin void print_nl argc=0 ; line 3
+       3: push.i32     i32 0 ; line 4
+       4: ret          i32 ; line 4

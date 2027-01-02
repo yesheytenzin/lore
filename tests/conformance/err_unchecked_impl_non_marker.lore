@@ -1,0 +1,6 @@
+// test: unchecked impl is limited to Send/Share marker opt-ins
+// expect-error: E0200
+trait Marker { fn tag() -> i32; }
+struct Plain { x: i32 }
+unchecked "not allowed" impl Marker for Plain { fn tag() -> i32 { return self.x; } }
+fn main() -> i32 { return 0; }

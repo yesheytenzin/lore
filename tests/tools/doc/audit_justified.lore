@@ -1,7 +1,7 @@
 //! Module docs mentioning unchecked and extern "C" in comments.
 // String with keywords: "unchecked \"nope\" { }" and "extern \"C\" fn no();" and "// waiver: fake reason"
 fn good() -> i32 {
-    // waiver: UNCHK-1 bounds proven by test_bounds
+    // waiver: fn.good.unchecked.0 bounds proven by test_bounds
     unchecked "pointer deref guarded by requires" {
         i32 x = 1;
     }
@@ -10,7 +10,7 @@ fn good() -> i32 {
         i32 y = 2;
     }
     unchecked "   " {
-        // waiver: UNCHK-2 inner waiver has reason
+        // waiver: fn.good.unchecked.2 inner waiver has reason
         i32 z = 3;
     }
     // @allow(W0101) legacy lint suppression
@@ -19,8 +19,10 @@ fn good() -> i32 {
     return 0;
 }
 
+// reason: reviewed C ABI integration surface covered by test_ffi_c
 extern "C" fn c_puts(p: *mut i32, q: *i32) -> *i32;
 
+// reason: reviewed borrowed FFI pointer signatures covered by test_ffi_c
 fn ptr_uses(p: *i32) -> *mut i32 {
     return p;
 }

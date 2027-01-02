@@ -1,0 +1,85 @@
+// test: generic Option/Result callback combinators with scalar, str,
+// aggregate, nested, generic-function, and drop payloads
+// expect-exit: 0
+import std::prelude;
+
+struct Pair { x: i32, y: i32 }
+struct Track { id: i32 }
+drop Track { print_i32(self.id); }
+
+fn inc(x: i32) -> i32 { return x + 1; }
+fn even(x: i32) -> bool { return x % 2 == 0; }
+fn next_opt(x: i32) -> prelude::Option[i32] { return prelude::Option::Some(x + 2); }
+fn fallback_opt() -> prelude::Option[i32] { return prelude::Option::Some(9); }
+fn bump(p: Pair) -> Pair { return Pair(p.x + 1, p.y + 2); }
+fn ok_next(x: i32) -> prelude::Result[i32, str] { return prelude::Result::Ok(x + 3); }
+fn err_next(x: i32) -> prelude::Result[i32, str] { return prelude::Result::Err("bad"); }
+fn err_to_str(_e: str) -> str { return "mapped"; }
+fn recover(e: str) -> prelude::Result[i32, str] { return prelude::Result::Ok(7); }
+fn id[T](x: T) -> T { return x; }
+fn some_of[T](x: T) -> prelude::Option[T] { return prelude::Option::Some(x); }
+fn tinc(t: Track) -> Track { return Track(t.id + 10); }
+fn tnext(t: Track) -> prelude::Option[Track] { return prelude::Option::Some(Track(t.id + 1)); }
+fn tpos(t: Track) -> bool { return t.id > 0; }
+fn tmap_err(t: Track) -> Track { return Track(t.id + 1); }
+
+fn main() -> i32 {
+  prelude::Option[i32] mapped = prelude::option_map[i32, i32](
+    prelude::Option::Some(4), inc);
+  if prelude::option_unwrap_or[i32](mapped, 0) != 5 { return 1; }
+  if prelude::option_map_or[i32, i32](prelude::Option::None, 7, inc) != 7 { return 2; }
+  if prelude::option_unwrap_or[i32](
+    prelude::option_and_then[i32, i32](
+      prelude::Option::Some(4), next_opt), 0) != 6 { return 3; }
+  if prelude::option_unwrap_or[i32](
+    prelude::option_or_else[i32](prelude::Option::None, fallback_opt), 0) != 9 { return 4; }
+  if prelude::option_unwrap_or[i32](
+    prelude::option_filter[i32](prelude::Option::Some(4), even), 0) != 4 { return 5; }
+  if prelude::option_is_some[i32](
+    prelude::option_filter[i32](prelude::Option::Some(3), even)) { return 6; }
+  prelude::Option[prelude::Option[i32]] nested =
+    prelude::Option::Some(prelude::option_map[i32, i32](
+      prelude::Option::Some(4), inc));
+  if prelude::option_unwrap_or[i32](prelude::option_flatten[i32](nested), 0) != 5 { return 7; }
+
+  prelude::Option[str] s = prelude::Option::Some("hi");
+  prelude::Option[str] sm = prelude::option_map[str, str](s, id);
+  if prelude::option_unwrap_or[str](prelude::option_and_then[str, str](sm, some_of), "no") != "hi" { return 8; }
+
+  prelude::Option[i32] gi = prelude::option_and_then[i32, i32](
+    prelude::option_map[i32, i32](prelude::Option::Some(4), id), some_of);
+  if prelude::option_unwrap_or[i32](gi, 0) != 4 { return 9; }
+
+  prelude::Option[Pair] p = prelude::option_map[Pair, Pair](
+    prelude::Option::Some(Pair(1, 2)), bump);
+  if prelude::option_unwrap_or[Pair](p, Pair(0, 0)).x != 2 { return 10; }
+
+  prelude::Result[i32, str] rm = prelude::result_map[i32, str, i32](
+    prelude::Result::Ok(1), inc);
+  if prelude::result_unwrap_or[i32, str](rm, 0) != 2 { return 11; }
+  prelude::Result[i32, str] rm_err = prelude::result_map_err[i32, str, str](
+    prelude::Result::Err("x"), err_to_str);
+  if prelude::result_unwrap_err_or[i32, str](rm_err, "?") != "mapped" { return 12; }
+  if prelude::result_unwrap_or[i32, str](
+    prelude::result_and_then[i32, str, i32](prelude::Result::Ok(1), ok_next), 0) != 4 { return 13; }
+  if prelude::result_is_err[i32, str](
+    prelude::result_and_then[i32, str, i32](prelude::Result::Ok(1), err_next)) == false { return 14; }
+  if prelude::result_unwrap_or[i32, str](prelude::result_or_else[i32, str, str](
+    prelude::Result::Err("x"), recover), 0) != 7 { return 15; }
+
+  prelude::Option[Track] t = prelude::Option::Some(Track(1));
+  prelude::Option[Track] t2 = prelude::option_map[Track, Track](move t, tinc);
+  t2 = prelude::option_and_then[Track, Track](move t2, tnext);
+  t2 = prelude::option_filter[Track](move t2, tpos);
+  match t2 {
+    prelude::Option::Some(v) => { if v.id != 12 { return 16; } },
+    prelude::Option::None => { return 17; },
+  }
+  prelude::Result[Track, Track] tre = prelude::Result::Err(Track(3));
+  tre = prelude::result_map_err[Track, Track, Track](move tre, tmap_err);
+  match tre {
+    prelude::Result::Err(e) => { if e.id != 4 { return 18; } },
+    prelude::Result::Ok(_) => { return 19; },
+  }
+  return 0;
+}

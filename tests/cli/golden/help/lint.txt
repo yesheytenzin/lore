@@ -1,0 +1,9 @@
+lang lint - semantic-AST lint checks (W0101-W0106, W0200)
+
+usage: lang lint [--json] <file>...
+
+options:
+  --json       print schema_version 1 JSON diagnostics
+  --help, -h   show this help
+
+exit codes: 0 clean, 1 lint findings, 2 usage error

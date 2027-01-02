@@ -1,0 +1,5 @@
+schema_version = 1
+name = "chain"
+category = "memory"
+iterations = 200000
+description = "Build and traverse a live singly linked list of heap nodes."

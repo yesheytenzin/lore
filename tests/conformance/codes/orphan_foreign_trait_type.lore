@@ -1,0 +1,7 @@
+// Registry fixture: E0200 orphan impl of foreign trait for foreign type.
+// expect-error: E0200
+import orphan_helper::*;
+impl ForeignTrait for ForeignType {
+  fn f() -> i32 { return 1; }
+}
+fn main() -> i32 { return 0; }

@@ -1,0 +1,5 @@
+lore-ir-profile v1
+function f
+entry 10
+block 2 5
+end

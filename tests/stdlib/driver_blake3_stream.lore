@@ -1,0 +1,94 @@
+import std::blake3;
+import std::encoding;
+import std::hash;
+import std::text;
+
+fn main() -> i32 {
+  str key = "whats the Elvish word for friend";
+  str ctx = "BLAKE3 2019-12-27 16:29:52 test vectors context";
+  // Known official vectors through the unbounded streaming state.
+  blake3::Blake3Stream s0 = blake3::blake3_stream_init();
+  print_str(blake3::blake3_stream_final_hex(&s0));
+  print_nl();
+  blake3::blake3_stream_update(&mut s0, "a");
+  blake3::blake3_stream_update(&mut s0, "");
+  blake3::blake3_stream_update(&mut s0, "bc");
+  print_str(blake3::blake3_stream_final_hex(&s0));
+  print_nl();
+  print_bool(blake3::blake3_stream_is_valid(&s0));
+  print_nl();
+  print_bool(blake3::blake3_stream_verify_hex(&s0,
+             "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"));
+  print_nl();
+  print_bool(blake3::blake3_stream_verify_hex(&s0,
+             "0000000000000000000000000000000000000000000000000000000000000000"));
+  print_nl();
+  print_bool(blake3::blake3_stream_verify_raw(&s0,
+             encoding::hex_decode("6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85")));
+  print_nl();
+  // XOF and seek across arbitrary split points.
+  str abc_xof = "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d851fb250ae7393f5d02813b65d521a0d492d9ba09cf7ce7f4cffd900f23374bf0b";
+  print_bool(blake3::blake3_stream_final_xof_hex(&s0, 64usize) == abc_xof);
+  print_nl();
+  print_bool(encoding::hex_encode(blake3::blake3_stream_final_xof_seek(&s0, 5usize, 10usize)) ==
+             encoding::hex_encode(text::slice(blake3::blake3_stream_final_xof(&s0, 64usize), 5usize, 10usize)));
+  print_nl();
+  blake3::Blake3Output bo = blake3::blake3_stream_output(&s0);
+  print_bool(blake3::blake3_output_is_valid(bo) &&
+             blake3::blake3_output_read(bo, 0usize, 32usize) == blake3::blake3_stream_final(&s0));
+  print_nl();
+  // Keyed and derive streaming states cross block/chunk boundaries.
+  str pat = "";
+  i32 pi = 0;
+  while pi < 1025 {
+    pat = str_concat(pat, encoding::byte_to_str((pi % 251) as u8));
+    pi = pi + 1;
+  }
+  blake3::Blake3Stream ks = blake3::blake3_stream_keyed_init(key);
+  blake3::blake3_stream_update(&mut ks, text::slice(pat, 0usize, 63usize));
+  blake3::blake3_stream_update(&mut ks, text::slice(pat, 63usize, 1usize));
+  blake3::blake3_stream_update(&mut ks, text::slice(pat, 64usize, 960usize));
+  blake3::blake3_stream_update(&mut ks, text::slice(pat, 1024usize, 1usize));
+  print_bool(blake3::blake3_stream_final_hex(&ks) == blake3::blake3_keyed_full_hex(key, pat));
+  print_nl();
+  blake3::Blake3Stream ds = blake3::blake3_stream_derive_init(ctx);
+  blake3::blake3_stream_update(&mut ds, text::slice(pat, 0usize, 300usize));
+  blake3::blake3_stream_update(&mut ds, text::slice(pat, 300usize, 725usize));
+  print_bool(blake3::blake3_stream_final_hex(&ds) == blake3::blake3_derive_full_hex(ctx, pat));
+  print_nl();
+  print_bool(blake3::blake3_stream_hex("abc") == blake3::blake3_full_hex("abc"));
+  print_nl();
+  print_bool(blake3::blake3_stream_xof_hex("abc", 64usize) ==
+             blake3::blake3_full_xof_hex("abc", 64usize));
+  print_nl();
+  // Invalid keyed state fails closed.
+  blake3::Blake3Stream bad = blake3::blake3_stream_keyed_init("short");
+  print_bool(!blake3::blake3_stream_is_valid(&bad));
+  print_nl();
+  print_bool(blake3::blake3_stream_final_hex(&bad) == "");
+  print_nl();
+  blake3::blake3_stream_free(bad);
+  // Bounded state incremental verify helpers.
+  blake3::Blake3State bs = blake3::blake3_init();
+  bs = blake3::blake3_update(bs, "a");
+  bs = blake3::blake3_update(bs, "bc");
+  print_bool(blake3::blake3_verify_state_raw(bs, blake3::blake3_raw("abc")));
+  print_nl();
+  print_bool(blake3::blake3_verify_state_hex(bs, blake3::blake3_hex("abc")));
+  print_nl();
+  print_bool(!blake3::blake3_verify_state_hex(bs, ""));
+  print_nl();
+  // Constant-time compare helper (equal, content mismatch, length mismatch).
+  print_bool(hash::constant_time_eq("abc", "abc"));
+  print_nl();
+  print_bool(hash::constant_time_eq("", ""));
+  print_nl();
+  print_bool(hash::constant_time_eq("abc", "abd"));
+  print_nl();
+  print_bool(hash::constant_time_eq("abc", "ab"));
+  print_nl();
+  blake3::blake3_stream_free(s0);
+  blake3::blake3_stream_free(ks);
+  blake3::blake3_stream_free(ds);
+  return 0;
+}

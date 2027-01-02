@@ -1,0 +1,17 @@
+report: proof-status
+status: ok
+sources:
+  tests/cli/fixtures/reports/proof-audit.json role=primary kind=proof-audit-report schema_version=1 sha256=c7a8c1170872385f65458f9f58102f3b496f2a741bb19c3daed84427792d188a
+summary:
+  coverage_status_counts: {"partial": 1, "proved": 2}
+  errors: []
+  forbidden_violations: 0
+  kernel_axiom_audit_executed: true
+  kernel_axiom_results: 1
+  kernel_axiom_violations: 0
+  modules: 2
+  proof_ok: true
+  theorem_graph_edges: 12
+  theorem_graph_nodes: 10
+  theorems_total: 3
+  theorems_verified: 3

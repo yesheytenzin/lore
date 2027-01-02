@@ -1,0 +1,13 @@
+lang doc - documentation checks, doc-tests, and reference generation
+
+usage: lang doc [--check] [--json] [--test] [--out DIR] <path>
+
+options:
+  --check      check pub item docs on .lore files, or validate a docs tree
+               (index, links, diagnostics, opcodes, tools, flags, commands)
+  --test       run fenced lang-doc-test snippets from doc comments
+  --out DIR    generate deterministic Markdown reference tree
+  --json       print schema_version 1 JSON on stdout
+  --help, -h   show this help
+
+exit codes: 0 success, 1 check/test failure, 2 usage or I/O error

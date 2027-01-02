@@ -13,8 +13,10 @@
 #include "driver/driver.h"
 #include "frontend/frontend.h"
 #include "frontend/loader.h"
+#include "frontend/precompiled.h"
 #include "ir/ir.h"
 #include "ir/layout.h"
+#include "ir/profile.h"
 #include "lsp/lsp.h"
 #include "pkg/pkg.h"
 #include "query/qe.h"
@@ -102,15 +104,21 @@ static void print_help(FILE *out) {
           "\n"
           "commands:\n"
           "  version [--json]                 print version (schema_version 1)\n"
-          "  check [--json] <path>            lex/parse/typecheck file or package\n"
+          "  check [--json] [--jobs N] [--no-cache] <path>\n"
+          "                                   lex/parse/typecheck file or package\n"
           "  own [--json] <file>              ownership/origin/linearity check\n"
           "  run [--json] <file>              execute on the VM (traps exit 101)\n"
-          "  build [-O0..-O3] [--backend=direct|arm64|fast|llvm] [--emit=ir|asm|obj|elf|pie|shared]\n"
+          "  build [-O0..-O3] [--jobs N] [--no-cache] [--cache-dir DIR]\n"
+          "        [--cache-report PATH] [--backend=direct|arm64|fast|llvm|riscv64|lean-x64] [--emit=ir|ir-json|asm|obj|elf|pie|shared|c-header]\n"
           "        (fast accepts --target=x86_64|aarch64; aarch64 selects the fast ARM64 slice)\n"
-          "        [--min-size] [--layout=decl|compact]\n"
+          "        [--min-size] [--layout=decl|compact] [--ir-profile=PATH]\n"
+          "        [--profile-out=PATH]\n"
           "        (--min-size fast x86-64 executables omit sections/debug info)\n"
           "        [--runtime=inline|shared] [--link-runtime]\n"
-          "        [--target=x86_64|aarch64] [--lto]\n"
+          "        [--target=x86_64|aarch64|riscv64|TRIPLE] [--sysroot DIR] [--lto]\n"
+          "                                   Linux ELF triples select the direct/ARM64\n"
+          "                                   backend; macOS/Darwin/Windows triples are\n"
+          "                                   rejected explicitly\n"
           "        [--pgo=generate|use] [--pgo-profile=PATH] [--pgo-train]\n"
           "        [--pgo-runs=N] [--autofdo=PATH] [--bolt] [--bolt-profile=PATH]\n"
           "        [--lld=PATH] [--llvm-report] [-o PATH] <file> [objects...]\n"
@@ -122,9 +130,20 @@ static void print_help(FILE *out) {
           "                                   instead of inline helpers for direct/\n"
           "                                   arm64/fast executables; --link-runtime\n"
           "                                   is a synonym (default --runtime=inline)\n"
-          "                                   lower, verify, emit/compile\n"
+          "                                   --profile-out=PATH instruments\n"
+          "                                   runtime block counters that write a\n"
+          "                                   lore-ir-profile v1 file on normal main\n"
+          "                                   return (not with --emit/--ir-profile/\n"
+          "                                   riscv64)\n"
+          "                                   lower, verify, emit/compile\n",
+          LANG_VERSION);
+  fprintf(out,
+          "  profile merge [-o PATH] PROFILE...\n"
+          "                                   deterministically merge block-count\n"
+          "                                   profiles (count overflow/diagnostics\n"
+          "                                   fail with E0372)\n"
           "  link [-o PATH] [--relocatable|--pie|--shared|--dynamic|\n"
-          "       --dynamic-pie]\n"
+          "       --dynamic-pie] [--target=x86_64|aarch64|riscv64|TRIPLE]\n"
           "       [--dynamic-linker PATH] [--needed LIB]... [--crt PATH]...\n"
           "       [--soname NAME] [--rpath DIRS|--runpath DIRS]\n"
           "       [--enable-new-dtags|--disable-new-dtags]\n"
@@ -132,11 +151,12 @@ static void print_help(FILE *out) {
           "       [-T SCRIPT|--script=SCRIPT] [--entry SYM]\n"
           "       [--force-plt] [--gc-sections] [--icf]\n"
           "       [--min-size] [--json] <object.o|lib.a|lib.so>...\n"
-          "                                   link ELF64 x86-64/AArch64 objects/\n"
-          "                                   archives (built-in linker; --pie emits\n"
+          "                                   link ELF64 x86-64/AArch64/RISC-V 64\n"
+          "                                   objects/archives (built-in linker;\n"
+          "                                   --pie emits\n"
           "                                   a static ET_DYN PIE with self-relocating\n"
-          "                                   _start on both architectures; --shared\n"
-          "                                   emits a deterministic x86-64/AArch64\n"
+          "                                   _start on x86-64/AArch64/RISC-V 64; --shared\n"
+          "                                   emits a deterministic x86-64/AArch64/RISC-V\n"
           "                                   ET_DYN shared library with dynsym/dynstr/\n"
           "                                   hash, rela.dyn/rela.plt, PLT and GOT;\n"
           "                                   --dynamic emits an ET_EXEC dynamic\n"
@@ -154,35 +174,388 @@ static void print_help(FILE *out) {
           "                                   and libc-symbol resolution;\n"
           "                                   --crt adds a CRT ET_REL object; --icf\n"
           "                                   folds identical sections via size_pass,\n"
-          "                                   --min-size enables GC + ICF)\n",
-          LANG_VERSION);
+          "                                   --min-size enables GC + ICF)\n");
   fprintf(out,
           "  verify [--list] [--json] [--waivers FILE] <file>\n"
           "                                   contract/refinement obligations\n"
           "  fmt [--check] [--write] [--json] [--config FILE] [--width N]\n"
           "      [--indent N] [--organize-imports] <file>...\n"
           "                                   canonical formatter\n"
-          "  lint [--json] <file>...          typed-AST lint (W0101)\n"
-          "  fix [--rule NAME] [--check] [--write] [--json] <file>...\n"
-          "                                   deterministic codemods\n"
-          "  pkg <tree|lock|vendor|fetch|audit> [options] [dir]\n"
-          "                                   package manager (path deps)\n"
+          "  lint [--json] <file>...          semantic-AST lint (W0101-W0106, W0200)\n"
+          "  fix [--rule unused-value|unused-local|unreachable|unused-import|\n"
+          "      redundant-cast|deprecated|lint|whitespace|format|all]\n"
+          "      [--check] [--apply|--write] [--json]\n"
+          "      <file>...                   deterministic codemods\n"
+          "  pkg <tree|lock|vendor|fetch|audit|add|remove|update> [options] [dir]\n"
+          "                                   package manager (path/git deps;\n"
+          "                                   local registry, vendor, offline)\n"
+          "  pkg publish <dir> [--registry NAME] [--key PEM] [--json]\n"
+          "                                   publish to a local registry\n"
           "  lsp [--stdio]                    JSON-RPC language server\n"
           "  doc [--check] [--json] [--test] [--out DIR] <path>\n"
-          "  audit [--json] [--config FILE] [--waiver-budget N] [--waiver-id ID]\n"
+          "  audit [--json] [--config FILE] [--waivers FILE] [--inventory FILE]\n"
+          "        [--waiver-budget N] [--waiver-id ID]\n"
           "        [--allow-unproved-unchecked] <path>\n"
           "                                   scan unchecked/extern/raw-ptr sites\n"
+          "  report <proof-status|safety-status|compile-speed|performance>\n"
+          "         [--json] [--from PATH] [--waivers PATH]\n"
+          "                                   auditable artifact reports\n"
+          "                                   (schema_version 1; --help lists kinds)\n"
           "  bench [options]                  compile-scale gate (delegates)\n"
           "  test [--json] [--vm|--native|--engine=vm|native] [--filter SUBSTR]\n"
-          "       [--layout=decl|compact]\n"
+          "       [--layout=decl|compact] [--seed N]\n"
           "       [--list] [--changed|--all] [--cache-dir DIR] <file.lore>...\n"
           "                                   run in-language tests (VM or direct\n"
           "                                   native executable); --list prints\n"
           "                                   selected tests, --changed skips tests\n"
           "                                   whose source/import receipt is unchanged\n"
           "  test [--json] [dirs...]          conformance runner (delegates)\n"
+          "  stdlib-cache <build|verify|list> [--json] [options]\n"
+          "                                   precompiled stdlib interface cache\n"
           "  qe-demo [--json]                 query-engine smoke demo\n"
           "  help                             show this help\n");
+}
+
+/* ---- query-engine demo ----------------------------------------------- */
+static const char *command_help_text(const char *cmd) {
+  static const struct {
+    const char *cmd;
+    const char *text;
+  } kHelp[] = {
+    {"version",
+        "lang version - print compiler version\n"
+          "\n"
+          "usage: lang version [--json] [--help]\n"
+          "\n"
+          "options:\n"
+          "  --json       print schema_version 1 JSON on stdout\n"
+          "  --help, -h   show this help\n"
+          "\n"
+          "exit codes: 0 success, 2 usage error\n"
+          ""},
+    {"check",
+        "lang check - lex, parse, and typecheck a source file or package\n"
+          "\n"
+          "usage: lang check [--json] [--jobs N] [--no-cache] <path>\n"
+          "\n"
+          "options:\n"
+          "  --json       print schema_version 1 JSON on stdout\n"
+          "  --jobs N     set frontend module worker count (1..1024)\n"
+          "  --no-cache   disable persistent store reads and writes\n"
+          "  --help, -h   show this help\n"
+          "\n"
+          "exit codes: 0 success, 1 compile failure, 2 usage error\n"
+          ""},
+    {"own",
+        "lang own - ownership, origin, and linearity check\n"
+          "\n"
+          "usage: lang own [--json] <file>\n"
+          "\n"
+          "options:\n"
+          "  --json       print schema_version 1 JSON on stdout\n"
+          "  --help, -h   show this help\n"
+          "\n"
+          "exit codes: 0 success, 1 ownership failure, 2 usage error\n"
+          ""},
+    {"run",
+        "lang run - execute a program on the VM\n"
+          "\n"
+          "usage: lang run [--json] [--layout=decl|compact] <file> [program args...]\n"
+          "\n"
+          "options:\n"
+          "  --json       print schema_version 1 JSON diagnostics\n"
+          "  --layout M   aggregate layout mode: decl or compact\n"
+          "  --help, -h   show this help\n"
+          "\n"
+          "exit codes: 0 success, 1 runtime failure, 2 usage error, 101 trap\n"
+          ""},
+    {"build",
+        "lang build - lower, verify, and compile a program\n"
+          "\n"
+          "usage: lang build [options] <file> [objects...]\n"
+          "\n"
+          "options:\n"
+          "  -O0..-O3                  set optimization level\n"
+          "  -o PATH                   write output to PATH\n"
+          "  --json                    print JSON diagnostics where supported\n"
+          "  --jobs N                  set parallel worker count (1..1024)\n"
+          "  --no-cache                disable build cache reads and writes\n"
+          "  --cache-dir DIR           set build cache directory\n"
+          "  --cache-report PATH       write deterministic cache report JSON\n"
+          "  --backend=direct|arm64|fast|llvm|riscv64|lean-x64\n"
+          "  --emit=ir|ir-json|asm|obj|elf|pie|shared|c-header\n"
+          "  --min-size                enable size-focused passes\n"
+          "  --layout=decl|compact     select aggregate layout mode\n"
+          "  --ir-profile=PATH         apply deterministic IR profile layout\n"
+          "  --runtime=inline|shared   select runtime linking mode\n"
+          "  --link-runtime            synonym for --runtime=shared\n"
+          "  --target=TARGET           x86_64, aarch64, riscv64, or Linux ELF triple\n"
+          "  --sysroot DIR             sysroot directory\n"
+          "  --lto                     enable LLVM LTO\n"
+          "  --pgo=generate|use        LLVM PGO mode\n"
+          "  --pgo-profile=PATH        LLVM PGO profile\n"
+          "  --pgo-train               run LLVM PGO training\n"
+          "  --pgo-runs=N              set LLVM PGO training runs\n"
+          "  --autofdo=PATH            LLVM AutoFDO profile\n"
+          "  --bolt                    enable LLVM BOLT\n"
+          "  --bolt-profile=PATH       BOLT profile path\n"
+          "  --lld PATH, --llvm-lld PATH\n"
+          "  --llvm-report             write LLVM pipeline report\n"
+          "  --keep-temps              keep temporary build files\n"
+          "  --help, -h                show this help\n"
+          "\n"
+          "exit codes: 0 success, 1 compile/link failure, 2 usage error\n"
+          ""},
+    {"link",
+        "lang link - link ELF64 objects, archives, and shared libraries\n"
+          "\n"
+          "usage: lang link [options] [-o PATH] <object.o|lib.a|lib.so>...\n"
+          "\n"
+          "options:\n"
+          "  -o PATH                     output path (default a.out)\n"
+          "  --relocatable, -r           emit ET_REL output\n"
+          "  --pie                       emit static PIE executable\n"
+          "  --shared                    emit ET_DYN shared library\n"
+          "  --dynamic                   emit dynamic executable\n"
+          "  --dynamic-pie               emit dynamic PIE executable\n"
+          "  --target=TARGET             x86_64, aarch64, riscv64, or Linux ELF triple\n"
+          "  --dynamic-linker PATH       set PT_INTERP loader\n"
+          "  --needed LIB                add DT_NEEDED entry\n"
+          "  --crt PATH                  add CRT object\n"
+          "  --soname NAME               set DT_SONAME\n"
+          "  --rpath DIRS, --runpath DIRS\n"
+          "  --enable-new-dtags, --disable-new-dtags\n"
+          "  --start-group, --end-group\n"
+          "  --lazy                       use lazy PLT binding\n"
+          "  --interpose                  allow symbol interposition\n"
+          "  -T SCRIPT, --script SCRIPT  linker script path\n"
+          "  --entry SYM                 set entry symbol\n"
+          "  --force-plt                 force PLT entries\n"
+          "  --gc-sections               garbage-collect sections\n"
+          "  --icf                       fold identical sections\n"
+          "  --min-size                  enable GC and ICF\n"
+          "  --json                      print structured JSON diagnostics\n"
+          "  --help, -h                  show this help\n"
+          "\n"
+          "exit codes: 0 success, 1 link failure, 2 usage error\n"
+          ""},
+    {"verify",
+        "lang verify - check contracts and refinement obligations\n"
+          "\n"
+          "usage: lang verify [--list] [--json] [--waivers FILE] <file>\n"
+          "\n"
+          "options:\n"
+          "  --list       list obligations\n"
+          "  --json       print schema_version 1 JSON on stdout\n"
+          "  --waivers F  load strict waiver registry JSON\n"
+          "  --help, -h   show this help\n"
+          "\n"
+          "exit codes: 0 success, 1 obligation failure, 2 usage error\n"
+          ""},
+    {"fmt",
+        "lang fmt - canonical formatter\n"
+          "\n"
+          "usage: lang fmt [options] <file>...\n"
+          "\n"
+          "options:\n"
+          "  --check                  check formatting without writing\n"
+          "  --write, -w              rewrite files in place\n"
+          "  --json                   print schema_version 1 JSON\n"
+          "  --config FILE            load formatter config (TOML)\n"
+          "  --width N                set line width\n"
+          "  --indent N               set indent width\n"
+          "  --organize-imports       sort imports\n"
+          "  --no-organize-imports    keep import order\n"
+          "  --trailing-newline       ensure trailing newline\n"
+          "  --no-trailing-newline    omit trailing newline\n"
+          "  --help, -h               show this help\n"
+          "\n"
+          "exit codes: 0 success, 1 formatting difference or error, 2 usage error\n"
+          ""},
+    {"lint",
+        "lang lint - semantic-AST lint checks (W0101-W0106, W0200)\n"
+          "\n"
+          "usage: lang lint [--json] <file>...\n"
+          "\n"
+          "options:\n"
+          "  --json       print schema_version 1 JSON diagnostics\n"
+          "  --help, -h   show this help\n"
+          "\n"
+          "exit codes: 0 clean, 1 lint findings, 2 usage error\n"
+          ""},
+    {"fix",
+        "lang fix - deterministic codemods and formatting\n"
+          "\n"
+          "usage: lang fix [options] <file>...\n"
+          "\n"
+          "options:\n"
+          "  --rule RULE       rule: unused-value, unused-local, unreachable,\n"
+          "                    unused-import, redundant-cast, deprecated, lint,\n"
+          "                    whitespace, format, or all\n"
+          "  --check           report changes without writing\n"
+          "  --apply, --write, -w\n"
+          "  --json            print schema_version 1 JSON\n"
+          "  --help, -h        show this help\n"
+          "\n"
+          "exit codes: 0 success, 1 findings/check difference, 2 usage error\n"
+          ""},
+    {"pkg",
+        "lang pkg - package manager for path and git dependencies\n"
+          "\n"
+          "usage: lang pkg <tree|lock|vendor|fetch|audit|add|remove|update> [options] [dir]\n"
+          "\n"
+          "options:\n"
+          "  --json                        print schema_version 1 JSON\n"
+          "  --check                       check lockfile consistency\n"
+          "  --out DIR                     vendor output directory\n"
+          "  --offline                     disallow network access\n"
+          "  --locked                      require lockfile agreement\n"
+          "  --path REL, --git URL         dependency source for add\n"
+          "  --rev REF, --tag REF, --branch REF\n"
+          "  --symlink-policy reject|follow\n"
+          "  --help, -h                    show this help\n"
+          "\n"
+          "exit codes: 0 success, 1 package error, 2 usage error\n"
+          ""},
+    {"lsp",
+        "lang lsp - JSON-RPC language server\n"
+          "\n"
+          "usage: lang lsp [--stdio]\n"
+          "\n"
+          "options:\n"
+          "  --stdio      run the language server over stdin/stdout\n"
+          "  --help, -h   show this help\n"
+          "\n"
+          "exit codes: 0 clean shutdown, 2 usage error\n"
+          ""},
+    {"doc",
+        "lang doc - documentation checks, doc-tests, and reference generation\n"
+          "\n"
+          "usage: lang doc [--check] [--json] [--test] [--out DIR] <path>\n"
+          "\n"
+          "options:\n"
+          "  --check      check pub item docs on .lore files, or validate a docs tree\n"
+          "               (index, links, diagnostics, opcodes, tools, flags, commands)\n"
+          "  --test       run fenced lang-doc-test snippets from doc comments\n"
+          "  --out DIR    generate deterministic Markdown reference tree\n"
+          "  --json       print schema_version 1 JSON on stdout\n"
+          "  --help, -h   show this help\n"
+          "\n"
+          "exit codes: 0 success, 1 check/test failure, 2 usage or I/O error\n"
+          ""},
+    {"audit",
+        "lang audit - scan unchecked, extern, raw-pointer, and FFI sites\n"
+          "\n"
+          "usage: lang audit [options] <path>\n"
+          "\n"
+          "options:\n"
+          "  --json                       print schema_version 1 JSON\n"
+          "  --config FILE                load audit policy config\n"
+          "  --no-config                  disable audit policy discovery\n"
+          "  --waivers FILE               load strict waiver registry JSON\n"
+          "  --inventory FILE             validate safety inventory JSON\n"
+          "  --waiver-budget N            cap waiver count\n"
+          "  --waiver-id ID               attach waiver id\n"
+          "  --require-justifications     require justifications (default)\n"
+          "  --no-require-justifications  disable justification requirement\n"
+          "  --allow-unproved-unchecked   permit unproved unchecked sites\n"
+          "  --no-allow-unproved-unchecked\n"
+          "  --help, -h                   show this help\n"
+          "\n"
+          "exit codes: 0 success, 1 policy violations, 2 usage error\n"
+          ""},
+    {"bench",
+        "lang bench - compile-scale gate helper (delegates to scale_gate.py)\n"
+          "\n"
+          "usage: lang bench [--quick|--standard|--full] [--loc N] [options]\n"
+          "\n"
+          "options:\n"
+          "  --quick, --standard, --full   select corpus scale\n"
+          "  --loc N                       generated lines of code\n"
+          "  --help, -h                    show this help\n"
+          "\n"
+          "exit codes: 0 gate passed, 1 gate failed, 2 usage error\n"
+          ""},
+    {"test",
+        "lang test - run in-language tests or conformance fixtures\n"
+          "\n"
+          "usage: lang test [options] <file.lore>...\n"
+          "       lang test [--json] [dirs...]\n"
+          "\n"
+          "options:\n"
+          "  --json                      print schema_version 1 JSON\n"
+          "  --vm, --native              select VM or native execution engine\n"
+          "  --engine=vm|native          set execution engine\n"
+          "  --filter SUBSTR             select tests by name substring\n"
+          "  --layout=decl|compact       select aggregate layout mode\n"
+          "  --list                      list selected tests\n"
+          "  --changed, --all            select incremental or all tests\n"
+          "  --cache-dir DIR             set test cache directory\n"
+          "  --help, -h                  show this help\n"
+          "\n"
+          "exit codes: 0 success, 1 test failure, 2 usage error\n"
+          ""},
+    {"stdlib-cache",
+        "lang stdlib-cache - build/verify deterministic precompiled stdlib headers\n"
+          "\n"
+          "usage: lang stdlib-cache build [--stdlib DIR] [--out PATH] [--json]\n"
+          "       lang stdlib-cache verify [--cache PATH] [--stdlib DIR] [--json]\n"
+          "       lang stdlib-cache list [--cache PATH] [--json]\n"
+          "\n"
+          "options:\n"
+          "  --json        print schema_version 1 JSON\n"
+          "  --stdlib DIR  stdlib source directory (default: repo/stdlib)\n"
+          "  --out PATH    artifact output path for build\n"
+          "  --cache PATH  artifact input path for verify/list\n"
+          "  --help, -h    show this help\n"
+          "\n"
+          "exit codes: 0 success, 1 validation failure, 2 usage/IO error\n"
+          ""},
+    {"qe-demo",
+        "lang qe-demo - query-engine smoke demo\n"
+          "\n"
+          "usage: lang qe-demo [--json] [--help]\n"
+          "\n"
+          "options:\n"
+          "  --json       print schema_version 1 JSON on stdout\n"
+          "  --help, -h   show this help\n"
+          "\n"
+          "exit codes: 0 consistent, 1 inconsistent, 2 usage error\n"
+          ""},
+    {"report",
+        "lang report — auditable status reports (schema_version 1)\n"
+          "\n"
+          "usage: lang report <kind> [--json] [--from PATH] [--waivers PATH]\n"
+          "       lang report --help\n"
+          "\n"
+          "kinds:\n"
+          "  proof-status     summarize build/proof-audit.json\n"
+          "  safety-status    summarize build/safety-audit.json (lang audit --json)\n"
+          "  compile-speed    summarize compile-bench receipt or status JSON\n"
+          "  performance      summarize runtime-bench receipt or status JSON\n"
+          "\n"
+          "options:\n"
+          "  --json           print stable schema_version 1 JSON (default: text)\n"
+          "  --from PATH      read the source artifact from PATH instead of the default\n"
+          "  --waivers PATH   attach waiver JSON (object of id -> reason) to safety-status\n"
+          "  --help           show this help\n"
+          "\n"
+          "exit codes: 0 report ok, 1 source artifact reports failure, 2 usage/artifact error\n"},
+    {"help",
+        "lang help - show top-level or command help\n"
+          "\n"
+          "usage: lang help [command]\n"
+          "\n"
+          "options:\n"
+          "  --help, -h   show top-level help when used as `lang --help`\n"
+          ""},
+  };
+  for (size_t i = 0; i < sizeof(kHelp) / sizeof(kHelp[0]); i++) {
+    if (strcmp(cmd, kHelp[i].cmd) == 0) {
+      return kHelp[i].text;
+    }
+  }
+  return NULL;
 }
 
 /* ---- query-engine demo ----------------------------------------------- */
@@ -460,12 +833,48 @@ static int check_distinct_io(const char *in, const char *out) {
 
 /* ---- command implementations ---------------------------------------- */
 
+static int parse_check_jobs(const char *s, unsigned *out) {
+  if (s == NULL || s[0] == '\0') {
+    return 0;
+  }
+  unsigned long v = 0;
+  for (const char *p = s; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9') {
+      return 0;
+    }
+    v = v * 10u + (unsigned long)(*p - '0');
+    if (v > 1024u) {
+      return 0;
+    }
+  }
+  if (v < 1u) {
+    return 0;
+  }
+  *out = (unsigned)v;
+  return 1;
+}
+
 static int cmd_check(int argc, char **argv) {
   int json = 0;
+  unsigned jobs = 1;
+  int no_cache = 0;
   const char *path = NULL;
   for (int i = 0; i < argc; i++) {
     if (is_flag(argv[i], "--json")) {
       json = 1;
+    } else if (strcmp(argv[i], "--no-cache") == 0) {
+      no_cache = 1;
+    } else if (strncmp(argv[i], "--jobs=", 7) == 0) {
+      if (!parse_check_jobs(argv[i] + 7, &jobs)) {
+        fprintf(stderr, "lang: error: --jobs requires an integer >= 1 and <= 1024\n");
+        return 2;
+      }
+    } else if (strcmp(argv[i], "--jobs") == 0) {
+      if (i + 1 >= argc || !parse_check_jobs(argv[i + 1], &jobs)) {
+        fprintf(stderr, "lang: error: --jobs requires an integer >= 1 and <= 1024\n");
+        return 2;
+      }
+      i++;
     } else if (argv[i][0] == '-') {
       fprintf(stderr, "lang: error: unknown option '%s' for check\n", argv[i]);
       return 2;
@@ -480,7 +889,16 @@ static int cmd_check(int argc, char **argv) {
     fprintf(stderr, "lang: error: missing input path for 'check'\n");
     return 2;
   }
-  return lang_check_path(path, json);
+  {
+    char perr[512];
+    perr[0] = '\0';
+    if (!lang_pkg_preflight_path(path, perr, sizeof(perr))) {
+      fprintf(stderr, "lang: error: %s\n", perr);
+      return 1;
+    }
+  }
+  lang_precompiled_set_enabled(!no_cache);
+  return lang_check_path_jobs_opts(path, json, jobs, no_cache);
 }
 
 static int cmd_own(int argc, char **argv) {
@@ -577,69 +995,8 @@ static int cmd_run(int argc, char **argv) {
  * with the built-in linker. */
 static int emit_pie_to(const char *path, int opt_level, int json,
                        int min_size, const char *out_path, int backend) {
-  char tmpl[] = "/tmp/lang-pie-XXXXXX";
-  int fd = mkstemp(tmpl);
-  if (fd < 0) {
-    fprintf(stderr, "lang: error: cannot create temporary object: %s\n",
-            strerror(errno));
-    return 1;
-  }
-  if (close(fd) != 0) {
-    int saved = errno;
-    (void)unlink(tmpl);
-    fprintf(stderr, "lang: error: cannot close temporary object: %s\n",
-            strerror(saved));
-    return 1;
-  }
-  int erc;
-  if (backend == 1) {
-    erc = lang_emit_fast_obj_file_opts_path(path, opt_level, json, min_size,
-                                            tmpl);
-  } else if (backend == 2) {
-    erc = lang_emit_arm64_obj_file_opts_path(path, opt_level, json, min_size,
-                                             tmpl);
-  } else if (backend == 3) {
-    erc = lang_emit_fast_arm64_obj_file_opts_path(path, opt_level, json,
-                                                  min_size, tmpl);
-  } else {
-    erc = lang_emit_obj_file_opts_path(path, opt_level, json, min_size,
-                                       tmpl);
-  }
-  if (erc != 0) {
-    (void)unlink(tmpl);
-    return erc;
-  }
-  LangLinkOptions opts;
-  lang_link_options_init(&opts);
-  opts.output_kind = LANG_LINK_OUTPUT_PIE;
-  if (min_size != 0) {
-    opts.link_flags |= LANG_LINK_FLAG_GC_SECTIONS | LANG_LINK_FLAG_ICF;
-  }
-  const char *paths[1] = {tmpl};
-  int rc;
-  if (out_path != NULL) {
-    rc = lang_link_files(paths, 1, &opts, out_path);
-  } else {
-    uint8_t *buf = NULL;
-    size_t len = 0;
-    rc = lang_link_object_files(paths, 1, &opts, &buf, &len);
-    if (rc == LANG_LINK_OK) {
-      if (len > 0 && fwrite(buf, 1, len, stdout) != len) {
-        rc = LANG_LINK_ERR_IO;
-      } else if (flush_stdout_main("pie executable") != 0) {
-        rc = LANG_LINK_ERR_IO;
-      }
-    }
-    lang_link_free(buf);
-  }
-  (void)unlink(tmpl);
-  if (rc == LANG_LINK_OK) {
-    return 0;
-  }
-  if (rc == LANG_LINK_ERR_IO || rc == LANG_LINK_ERR_INVALID) {
-    return 2;
-  }
-  return 1;
+  return lang_emit_pie_file_opts_path(path, opt_level, json, min_size,
+                                      out_path, backend);
 }
 
 /* `lang build --backend=direct|fast|arm64 lore.c extra.o...`: emit the raw
@@ -649,76 +1006,143 @@ static int emit_raw_link_to(const char *path, const char *out_path,
                             int opt_level, int json, int min_size,
                             int backend, const char *const *extra,
                             int nextra) {
-  char tmpl[] = "/tmp/lang-rawlink-XXXXXX";
-  int fd = mkstemp(tmpl);
-  if (fd < 0) {
-    fprintf(stderr, "lang: error: cannot create temporary object: %s\n",
-            strerror(errno));
-    return 1;
-  }
-  if (close(fd) != 0) {
-    int saved = errno;
-    (void)unlink(tmpl);
-    fprintf(stderr, "lang: error: cannot close temporary object: %s\n",
-            strerror(saved));
-    return 1;
-  }
-  int erc;
-  if (backend == 1) {
-    erc = lang_emit_fast_obj_file_opts_path(path, opt_level, json, min_size,
-                                            tmpl);
-  } else if (backend == 2) {
-    erc = lang_emit_arm64_obj_file_opts_path(path, opt_level, json, min_size,
-                                             tmpl);
-  } else if (backend == 3) {
-    erc = lang_emit_fast_arm64_obj_file_opts_path(path, opt_level, json,
-                                                  min_size, tmpl);
-  } else {
-    erc = lang_emit_obj_file_opts_path(path, opt_level, json, min_size,
-                                       tmpl);
-  }
-  if (erc != 0) {
-    (void)unlink(tmpl);
-    return erc;
-  }
-  const char *paths[258];
-  if (nextra > 256) {
-    (void)unlink(tmpl);
+  if (nextra < 0 || nextra > 256) {
     fprintf(stderr, "lang: error: too many build inputs\n");
     return 2;
   }
-  paths[0] = tmpl;
+  const char *inputs[257];
+  inputs[0] = path;
   for (int i = 0; i < nextra; i++) {
-    paths[i + 1] = extra[i];
+    inputs[i + 1] = extra[i];
   }
-  LangLinkOptions opts;
-  lang_link_options_init(&opts);
-  opts.output_kind = LANG_LINK_OUTPUT_EXECUTABLE;
-  if (min_size != 0) {
-    opts.link_flags |= LANG_LINK_FLAG_GC_SECTIONS | LANG_LINK_FLAG_ICF;
-  }
-  int rc = lang_link_files(paths, (size_t)nextra + 1u, &opts, out_path);
-  (void)unlink(tmpl);
-  if (rc == LANG_LINK_OK) {
-    return 0;
-  }
-  if (rc == LANG_LINK_ERR_IO || rc == LANG_LINK_ERR_INVALID) {
-    return 2;
-  }
-  return 1;
+  return lang_build_link_multi_files(inputs, (size_t)nextra + 1u, out_path,
+                                     backend, opt_level, json, min_size);
 }
 
-static int parse_build_llvm_target(const char *flag, const char *value,
-                                   const char **out_target, int *seen) {
-  if (strcmp(value, "x86_64") != 0 && strcmp(value, "aarch64") != 0) {
+static int target_has_unsupported_os(const char *value) {
+  static const char *const bad[] = {
+      "apple", "darwin", "macos", "windows", "mingw", "win32", "w64",
+      "freebsd", "netbsd", "openbsd", "dragonfly", "android", "wasm",
+      "none-elf", NULL};
+  for (size_t i = 0; bad[i] != NULL; i++) {
+    if (strstr(value, bad[i]) != NULL) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Parse a build/link target selector. Plain architecture shorthands
+ * (`x86_64`, `aarch64`, `riscv64`) and Linux ELF triples
+ * (`x86_64-linux-gnu`, `aarch64-linux-gnu`, `riscv64-linux-gnu`,
+ * `*-unknown-linux-musl`, ...) are accepted. macOS/Darwin and Windows
+ * triples are rejected explicitly instead of guessing an ELF output;
+ * unknown architectures remain unknown-target usage errors. */
+static int parse_target_value(const char *flag, const char *value,
+                              const char **out_arch, int *out_triple) {
+  if (out_triple != NULL) {
+    *out_triple = 0;
+  }
+  if (strcmp(value, "x86_64") == 0 || strcmp(value, "aarch64") == 0 ||
+      strcmp(value, "riscv64") == 0) {
+    *out_arch = value;
+    return 0;
+  }
+  if (target_has_unsupported_os(value)) {
     fprintf(stderr,
-            "lang: error: unknown target '%s' for %s "
-            "(expected x86_64|aarch64)\n",
+            "lang: error: unsupported target '%s' for %s: only Linux ELF "
+            "x86-64/AArch64/RISC-V 64 targets are supported; macOS/Darwin "
+            "and Windows are explicitly outside the supported and verified "
+            "target set (see docs/tcb.md)\n",
             value, flag);
     return 2;
   }
-  *out_target = value;
+  const char *arch = NULL;
+  const char *rest = NULL;
+  if (strncmp(value, "x86_64-", 7) == 0) {
+    arch = "x86_64";
+    rest = value + 7;
+  } else if (strncmp(value, "aarch64-", 8) == 0) {
+    arch = "aarch64";
+    rest = value + 8;
+  } else if (strncmp(value, "arm64-", 6) == 0) {
+    arch = "aarch64";
+    rest = value + 6;
+  } else if (strncmp(value, "riscv64-", 8) == 0) {
+    arch = "riscv64";
+    rest = value + 8;
+  }
+  if (arch == NULL) {
+    /* Unsupported-OS architectures are still recognized for a clearer
+     * diagnostic, e.g. arm64-apple-darwin. */
+    if (strstr(value, "-") != NULL &&
+        (strncmp(value, "arm64-", 6) == 0 ||
+         strncmp(value, "aarch64-", 8) == 0 ||
+         strncmp(value, "x86_64-", 7) == 0 ||
+         strncmp(value, "riscv64-", 8) == 0)) {
+      arch = strncmp(value, "x86_64-", 7) == 0
+                 ? "x86_64"
+                 : (strncmp(value, "riscv64-", 8) == 0 ? "riscv64"
+                                                       : "aarch64");
+      rest = strchr(value, '-') + 1;
+    } else {
+      fprintf(stderr,
+              "lang: error: unknown target '%s' for %s "
+              "(expected x86_64|aarch64|riscv64 or a Linux ELF triple such "
+              "as x86_64-linux-gnu|aarch64-linux-gnu|"
+              "riscv64-linux-gnu)\n",
+              value, flag);
+      return 2;
+    }
+  }
+  if (target_has_unsupported_os(rest)) {
+    fprintf(stderr,
+            "lang: error: unsupported target '%s' for %s: only Linux ELF "
+            "x86-64/AArch64/RISC-V 64 targets are supported; macOS/Darwin "
+            "and Windows are explicitly outside the supported and verified "
+            "target set (see docs/tcb.md)\n",
+            value, flag);
+    return 2;
+  }
+  static const char *const linux_suffixes[] = {
+      "linux", "linux-gnu", "linux-musl", "linux-elf",
+      "unknown-linux", "unknown-linux-gnu", "unknown-linux-musl",
+      "pc-linux", "pc-linux-gnu", NULL};
+  int ok = 0;
+  for (size_t i = 0; linux_suffixes[i] != NULL; i++) {
+    if (strcmp(rest, linux_suffixes[i]) == 0) {
+      ok = 1;
+      break;
+    }
+  }
+  if (!ok) {
+    fprintf(stderr,
+            "lang: error: unknown target '%s' for %s "
+            "(expected x86_64|aarch64|riscv64 or a Linux ELF triple such as "
+            "x86_64-linux-gnu|aarch64-linux-gnu|riscv64-linux-gnu)\n",
+            value, flag);
+    return 2;
+  }
+  *out_arch = arch;
+  if (out_triple != NULL) {
+    *out_triple = 1;
+  }
+  return 0;
+}
+
+static int parse_build_llvm_target(const char *flag, const char *value,
+                                   const char **out_target, int *seen,
+                                   int *out_triple) {
+  const char *arch = NULL;
+  int triple = 0;
+  if (parse_target_value(flag, value, &arch, &triple) != 0) {
+    return 2;
+  }
+  *out_target = arch;
   *seen = 1;
+  if (out_triple != NULL) {
+    *out_triple = triple;
+  }
   return 0;
 }
 
@@ -731,6 +1155,9 @@ static int cmd_build(int argc, char **argv) {
   int opt_seen = 0;
   int json = 0;
   int min_size = 0;
+  int no_cache = 0;
+  const char *cache_dir = NULL;
+  const char *cache_report = NULL;
   int lto_seen = 0;
   int pgo_seen = 0;
   int llvm_pgo_mode = 0; /* 0 none, 1 generate, 2 use */
@@ -750,18 +1177,66 @@ static int cmd_build(int argc, char **argv) {
   const char *llvm_target = NULL;
   const char *llvm_target_flag = "--target";
   int llvm_target_seen = 0;
+  int llvm_target_triple = 0;
+  const char *sysroot = NULL;
   const char *llvm_lld = NULL;
   int llvm_lld_seen = 0;
   int keep_temps_seen = 0;
+  const char *ir_profile = NULL;
+  int ir_profile_seen = 0;
+  const char *profile_out = NULL;
+  int profile_out_seen = 0;
   const char *extra_paths[256];
   int extra_path_count = 0;
   int runtime_mode = LANG_RUNTIME_INLINE;
   int runtime_seen = 0;
   int runtime_inline_explicit = 0;
+  unsigned jobs = 1u;
   for (int i = 0; i < argc; i++) {
     const char *a = argv[i];
     if (is_flag(a, "--json")) {
       json = 1;
+    } else if (strcmp(a, "--no-cache") == 0) {
+      no_cache = 1;
+    } else if (strncmp(a, "--cache-dir=", 12) == 0) {
+      cache_dir = a + 12;
+      if (cache_dir[0] == '\0') {
+        fprintf(stderr, "lang: error: --cache-dir requires a non-empty path\n");
+        return 2;
+      }
+    } else if (strcmp(a, "--cache-dir") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: --cache-dir requires a path for build\n");
+        return 2;
+      }
+      cache_dir = argv[++i];
+    } else if (strncmp(a, "--cache-report=", 15) == 0) {
+      cache_report = a + 15;
+      if (cache_report[0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --cache-report requires a non-empty path\n");
+        return 2;
+      }
+    } else if (strcmp(a, "--cache-report") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --cache-report requires a path for build\n");
+        return 2;
+      }
+      cache_report = argv[++i];
+    } else if (strncmp(a, "--jobs=", 7) == 0) {
+      if (!parse_check_jobs(a + 7, &jobs)) {
+        fprintf(stderr,
+                "lang: error: --jobs requires an integer >= 1 and <= 1024\n");
+        return 2;
+      }
+    } else if (strcmp(a, "--jobs") == 0) {
+      if (i + 1 >= argc || !parse_check_jobs(argv[i + 1], &jobs)) {
+        fprintf(stderr,
+                "lang: error: --jobs requires an integer >= 1 and <= 1024\n");
+        return 2;
+      }
+      i++;
     } else if (strcmp(a, "--min-size") == 0) {
       min_size = 1;
     } else if (strcmp(a, "--link-runtime") == 0) {
@@ -909,7 +1384,8 @@ static int cmd_build(int argc, char **argv) {
       llvm_report_seen = 1;
     } else if (strncmp(a, "--target=", 9) == 0) {
       if (parse_build_llvm_target("--target", a + 9, &llvm_target,
-                                  &llvm_target_seen) != 0) {
+                                  &llvm_target_seen,
+                                  &llvm_target_triple) != 0) {
         return 2;
       }
       llvm_target_flag = "--target";
@@ -921,13 +1397,15 @@ static int cmd_build(int argc, char **argv) {
         return 2;
       }
       if (parse_build_llvm_target("--target", argv[++i], &llvm_target,
-                                  &llvm_target_seen) != 0) {
+                                  &llvm_target_seen,
+                                  &llvm_target_triple) != 0) {
         return 2;
       }
       llvm_target_flag = "--target";
     } else if (strncmp(a, "--llvm-target=", 14) == 0) {
       if (parse_build_llvm_target("--llvm-target", a + 14, &llvm_target,
-                                  &llvm_target_seen) != 0) {
+                                  &llvm_target_seen,
+                                  &llvm_target_triple) != 0) {
         return 2;
       }
       llvm_target_flag = "--llvm-target";
@@ -939,10 +1417,23 @@ static int cmd_build(int argc, char **argv) {
         return 2;
       }
       if (parse_build_llvm_target("--llvm-target", argv[++i], &llvm_target,
-                                  &llvm_target_seen) != 0) {
+                                  &llvm_target_seen,
+                                  &llvm_target_triple) != 0) {
         return 2;
       }
       llvm_target_flag = "--llvm-target";
+    } else if (strncmp(a, "--sysroot=", 10) == 0) {
+      sysroot = a + 10;
+      if (sysroot[0] == '\0') {
+        fprintf(stderr, "lang: error: --sysroot requires a non-empty path\n");
+        return 2;
+      }
+    } else if (strcmp(a, "--sysroot") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: --sysroot requires a path for build\n");
+        return 2;
+      }
+      sysroot = argv[++i];
     } else if (strncmp(a, "--lld=", 6) == 0) {
       llvm_lld = a + 6;
       llvm_lld_seen = 1;
@@ -968,6 +1459,59 @@ static int cmd_build(int argc, char **argv) {
       }
     } else if (strcmp(a, "--keep-temps") == 0) {
       keep_temps_seen = 1;
+    } else if (strncmp(a, "--ir-profile=", 13) == 0) {
+      if (ir_profile_seen) {
+        fprintf(stderr,
+                "lang: error: --ir-profile may only be specified once\n");
+        return 2;
+      }
+      ir_profile = a + 13;
+      ir_profile_seen = 1;
+      if (ir_profile[0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --ir-profile requires a non-empty path\n");
+        return 2;
+      }
+    } else if (strcmp(a, "--ir-profile") == 0) {
+      if (ir_profile_seen) {
+        fprintf(stderr,
+                "lang: error: --ir-profile may only be specified once\n");
+        return 2;
+      }
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --ir-profile requires a profile path for build\n");
+        return 2;
+      }
+      ir_profile = argv[++i];
+      ir_profile_seen = 1;
+    } else if (strncmp(a, "--profile-out=", 14) == 0) {
+      if (profile_out_seen) {
+        fprintf(stderr,
+                "lang: error: --profile-out may only be specified once\n");
+        return 2;
+      }
+      profile_out = a + 14;
+      profile_out_seen = 1;
+      if (profile_out[0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --profile-out requires a non-empty path\n");
+        return 2;
+      }
+    } else if (strcmp(a, "--profile-out") == 0) {
+      if (profile_out_seen) {
+        fprintf(stderr,
+                "lang: error: --profile-out may only be specified once\n");
+        return 2;
+      }
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --profile-out requires a profile path for "
+                "build\n");
+        return 2;
+      }
+      profile_out = argv[++i];
+      profile_out_seen = 1;
     } else if (strncmp(a, "--layout=", 9) == 0) {
       int lrc = set_layout_flag(a + 9, "build");
       if (lrc != 0) {
@@ -992,11 +1536,14 @@ static int cmd_build(int argc, char **argv) {
       backend = argv[++i];
     } else if (strncmp(a, "--emit=", 7) == 0) {
       emit = a + 7;
-      if (strcmp(emit, "ir") != 0 && strcmp(emit, "asm") != 0 &&
+      if (strcmp(emit, "ir") != 0 && strcmp(emit, "ir-json") != 0 &&
+          strcmp(emit, "asm") != 0 &&
           strcmp(emit, "obj") != 0 && strcmp(emit, "elf") != 0 &&
-          strcmp(emit, "pie") != 0 && strcmp(emit, "shared") != 0) {
+          strcmp(emit, "pie") != 0 && strcmp(emit, "shared") != 0 &&
+          strcmp(emit, "c-header") != 0) {
         fprintf(stderr, "lang: error: unknown --emit target '%s' "
-                        "(expected ir|asm|obj|elf|pie|shared)\n", emit);
+                        "(expected ir|ir-json|asm|obj|elf|pie|shared|"
+                        "c-header)\n", emit);
         return 2;
       }
     } else if (strcmp(a, "--emit") == 0) {
@@ -1005,11 +1552,14 @@ static int cmd_build(int argc, char **argv) {
         return 2;
       }
       emit = argv[++i];
-      if (strcmp(emit, "ir") != 0 && strcmp(emit, "asm") != 0 &&
+      if (strcmp(emit, "ir") != 0 && strcmp(emit, "ir-json") != 0 &&
+          strcmp(emit, "asm") != 0 &&
           strcmp(emit, "obj") != 0 && strcmp(emit, "elf") != 0 &&
-          strcmp(emit, "pie") != 0 && strcmp(emit, "shared") != 0) {
+          strcmp(emit, "pie") != 0 && strcmp(emit, "shared") != 0 &&
+          strcmp(emit, "c-header") != 0) {
         fprintf(stderr, "lang: error: unknown --emit target '%s' "
-                        "(expected ir|asm|obj|elf|pie|shared)\n", emit);
+                        "(expected ir|ir-json|asm|obj|elf|pie|shared|"
+                        "c-header)\n", emit);
         return 2;
       }
     } else if (strcmp(a, "-o") == 0) {
@@ -1037,10 +1587,11 @@ static int cmd_build(int argc, char **argv) {
   }
   const char *be = backend != NULL ? backend : "direct";
   if (strcmp(be, "direct") != 0 && strcmp(be, "llvm") != 0 &&
-      strcmp(be, "fast") != 0 && strcmp(be, "arm64") != 0) {
+      strcmp(be, "fast") != 0 && strcmp(be, "arm64") != 0 &&
+      strcmp(be, "riscv64") != 0 && strcmp(be, "lean-x64") != 0) {
     fprintf(stderr,
             "lang: error: unknown backend '%s' "
-            "(expected direct|arm64|fast|llvm)\n",
+            "(expected direct|arm64|fast|llvm|riscv64|lean-x64)\n",
             be);
     return 2;
   }
@@ -1048,13 +1599,184 @@ static int cmd_build(int argc, char **argv) {
     fprintf(stderr, "lang: error: missing input file for 'build'\n");
     return 2;
   }
+  if (sysroot != NULL) {
+    struct stat sst;
+    if (stat(sysroot, &sst) != 0 || !S_ISDIR(sst.st_mode)) {
+      fprintf(stderr,
+              "lang: error: --sysroot '%s' does not exist or is not a "
+              "readable directory\n",
+              sysroot);
+      return 2;
+    }
+  }
+  {
+    char perr[512];
+    perr[0] = '\0';
+    if (!lang_pkg_preflight_path(path, perr, sizeof(perr))) {
+      fprintf(stderr, "lang: error: %s\n", perr);
+      return 1;
+    }
+  }
+  lang_build_set_jobs(jobs);
+  lang_driver_set_no_cache(no_cache);
+  {
+    const char *env_cache = getenv("LANG_BUILD_CACHE");
+    int cache_enabled = 1;
+    if (env_cache != NULL &&
+        (strcmp(env_cache, "0") == 0 || strcmp(env_cache, "false") == 0 ||
+         strcmp(env_cache, "off") == 0 || strcmp(env_cache, "no") == 0 ||
+         strcmp(env_cache, "disabled") == 0 ||
+         strcmp(env_cache, "none") == 0)) {
+      cache_enabled = 0;
+    }
+    if (no_cache) {
+      cache_enabled = 0;
+    }
+    if (cache_dir == NULL) {
+      const char *env_dir = getenv("LANG_BUILD_CACHE_DIR");
+      if (env_dir != NULL && env_dir[0] != '\0') {
+        cache_dir = env_dir;
+      }
+    }
+    if (cache_report == NULL) {
+      const char *env_report = getenv("LANG_BUILD_CACHE_REPORT");
+      if (env_report != NULL && env_report[0] != '\0') {
+        cache_report = env_report;
+      }
+    }
+    lang_build_set_cache_dir(cache_dir);
+    lang_build_set_cache_enabled(cache_enabled);
+    lang_precompiled_set_enabled(cache_enabled);
+    lang_build_cache_reset_receipts();
+  }
+  int target_is_arm = llvm_target_seen && llvm_target != NULL &&
+                      strcmp(llvm_target, "aarch64") == 0;
+  int target_is_rv = llvm_target_seen && llvm_target != NULL &&
+                     strcmp(llvm_target, "riscv64") == 0;
+  if (strcmp(be, "llvm") != 0 && llvm_target_seen) {
+    if (strcmp(be, "lean-x64") == 0) {
+      fprintf(stderr,
+              "lang: error: --target is not supported with "
+              "--backend=lean-x64 (Linux x86-64 ELF64 only)\n");
+      return 2;
+    }
+    if (strcmp(be, "riscv64") == 0 && !target_is_rv) {
+      fprintf(stderr,
+              "lang: error: --target=%s conflicts with --backend=riscv64 "
+              "(RISC-V 64 only)\n",
+              llvm_target);
+      return 2;
+    }
+    if (strcmp(be, "fast") == 0 && target_is_rv) {
+      fprintf(stderr,
+              "lang: error: --target=%s conflicts with --backend=fast "
+              "(x86-64/AArch64 only)\n",
+              llvm_target);
+      return 2;
+    }
+    if (strcmp(be, "arm64") == 0 && !target_is_arm) {
+      fprintf(stderr,
+              "lang: error: --target=%s conflicts with --backend=arm64 "
+              "(AArch64 only)\n",
+              llvm_target);
+      return 2;
+    }
+    if (strcmp(be, "direct") == 0 && llvm_target_triple &&
+        target_is_arm) {
+      be = "arm64";
+    }
+    if (strcmp(be, "direct") == 0 && target_is_rv) {
+      be = "riscv64";
+    }
+  } else if (strcmp(be, "llvm") != 0 && !llvm_target_seen) {
+    /* default direct backend on the host */
+  }
   int is_llvm = strcmp(be, "llvm") == 0;
+  if (profile_out != NULL) {
+    if (emit != NULL) {
+      fprintf(stderr,
+              "lang: error: --profile-out is only supported for executable "
+              "builds (not --emit)\n");
+      return 2;
+    }
+    if (extra_path_count > 0) {
+      fprintf(stderr,
+              "lang: error: --profile-out is not supported with multiple "
+              "build inputs\n");
+      return 2;
+    }
+    if (ir_profile != NULL) {
+      fprintf(stderr,
+              "lang: error: --profile-out cannot be combined with "
+              "--ir-profile (collect an unguided profile first, merge it, "
+              "then rebuild with --ir-profile)\n");
+      return 2;
+    }
+    if (strcmp(be, "riscv64") == 0) {
+      fprintf(stderr,
+              "lang: error: --profile-out is not supported with "
+              "--backend=riscv64 (runtime profile instrumentation requires "
+              "shared string/OS builtins)\n");
+      return 2;
+    }
+    if (strcmp(be, "lean-x64") == 0) {
+      fprintf(stderr,
+              "lang: error: --profile-out is not supported with "
+              "--backend=lean-x64 (the verified Lean backend emits no "
+              "instrumented runtime)\n");
+      return 2;
+    }
+    if (lang_paths_refer_to_same_file(path, profile_out)) {
+      fprintf(stderr,
+              "lang: error: refusing to use input '%s' as --profile-out "
+              "(profile output must be distinct from the source)\n",
+              path);
+      return 2;
+    }
+    if (out != NULL && lang_paths_refer_to_same_file(out, profile_out)) {
+      fprintf(stderr,
+              "lang: error: refusing to use executable output '%s' as "
+              "--profile-out (profile output must be distinct from -o)\n",
+              out);
+      return 2;
+    }
+  }
   if (extra_path_count > 0 && emit != NULL) {
     fprintf(stderr,
             "lang: error: multiple build inputs are only supported for "
             "executable output (not --emit)\n");
     return 2;
   }
+  if (emit != NULL && strcmp(emit, "c-header") == 0) {
+    if (ir_profile != NULL) {
+      fprintf(stderr,
+              "lang: error: --ir-profile is not supported with "
+              "--emit=c-header (header emission does not optimize IR)\n");
+      return 2;
+    }
+    if (out != NULL) {
+      int same = check_distinct_io(path, out);
+      if (same != 0) {
+        return same;
+      }
+    }
+    int erc = lang_emit_c_header_file_opts_path(path, json, out);
+    if (cache_report != NULL) {
+      int rrc = lang_build_cache_write_report(cache_report, erc == 0, jobs);
+      if (erc == 0 && rrc != 0) {
+        erc = rrc;
+      }
+    }
+    return erc;
+  }
+  if (strcmp(be, "lean-x64") == 0 && ir_profile != NULL) {
+    fprintf(stderr,
+            "lang: error: --ir-profile is not supported with "
+            "--backend=lean-x64\n");
+    return 2;
+  }
+  lang_build_set_ir_profile(ir_profile);
+  lang_build_set_profile_out(profile_out);
   int fast_arm64 = strcmp(be, "fast") == 0 && llvm_target_seen &&
                    llvm_target != NULL &&
                    strcmp(llvm_target, "aarch64") == 0;
@@ -1100,7 +1822,10 @@ static int cmd_build(int argc, char **argv) {
       bad = "--lld";
     } else if (llvm_report_seen) {
       bad = "--llvm-report";
-    } else if (llvm_target_seen && strcmp(be, "fast") != 0) {
+    } else if (llvm_target_seen && strcmp(be, "fast") != 0 &&
+               strcmp(be, "llvm") != 0 && !llvm_target_triple &&
+               !(strcmp(be, "arm64") == 0 && target_is_arm) &&
+               !(strcmp(be, "riscv64") == 0 && target_is_rv)) {
       bad = llvm_target_flag;
     } else if (keep_temps_seen) {
       bad = "--keep-temps";
@@ -1111,6 +1836,9 @@ static int cmd_build(int argc, char **argv) {
               bad);
       return 2;
     }
+  }
+  if (!is_llvm && sysroot != NULL) {
+    (void)setenv("LANG_SYSROOT", sysroot, 1);
   }
   if (is_llvm && runtime_seen && runtime_inline_explicit) {
     fprintf(stderr,
@@ -1133,10 +1861,12 @@ static int cmd_build(int argc, char **argv) {
     }
     if (strcmp(be, "llvm") == 0 && strcmp(emit, "obj") != 0 &&
         strcmp(emit, "asm") != 0 && strcmp(emit, "ir") != 0 &&
+        strcmp(emit, "ir-json") != 0 &&
         strcmp(emit, "shared") != 0) {
       fprintf(stderr,
               "lang: error: --emit=%s is not supported with --backend=llvm "
-              "(LLVM backend supports executables plus --emit=ir|obj|asm|shared)\n",
+              "(LLVM backend supports executables plus "
+              "--emit=ir|ir-json|obj|asm|shared)\n",
               emit);
       return 2;
     }
@@ -1167,19 +1897,69 @@ static int cmd_build(int argc, char **argv) {
               "--backend=llvm --emit=ir (BOLT needs a linked executable)\n");
       return 2;
     }
+    if (strcmp(be, "lean-x64") == 0 && strcmp(emit, "ir") != 0 &&
+        strcmp(emit, "ir-json") != 0) {
+      fprintf(stderr,
+              "lang: error: --emit=%s is not supported with "
+              "--backend=lean-x64 (supported: executable build, ir, "
+              "ir-json)\n",
+              emit);
+      return 2;
+    }
     if (out != NULL) {
       int same = check_distinct_io(path, out);
       if (same != 0) {
         return same;
       }
     }
+    if (strcmp(emit, "ir-json") == 0) {
+      int erc = lang_emit_ir_json_file_opts_path(path, opt_seen ? opt : 1,
+                                                 json, min_size, out);
+      if (cache_report != NULL) {
+        int rrc = lang_build_cache_write_report(cache_report, erc == 0, jobs);
+        if (erc == 0 && rrc != 0) {
+          erc = rrc;
+        }
+      }
+      return erc;
+    }
     if (!is_llvm) {
       if (strcmp(emit, "ir") == 0) {
-        return lang_emit_ir_file_opts_path(path, opt_seen ? opt : 1, json,
-                                           min_size, out);
+        int erc = lang_emit_ir_file_opts_path(path, opt_seen ? opt : 1, json,
+                                              min_size, out);
+        if (cache_report != NULL) {
+          int rrc = lang_build_cache_write_report(cache_report, erc == 0,
+                                                  jobs);
+          if (erc == 0 && rrc != 0) {
+            erc = rrc;
+          }
+        }
+        return erc;
       }
       int erc;
-      if (strcmp(be, "arm64") == 0) {
+      if (strcmp(be, "riscv64") == 0) {
+        if (strcmp(emit, "asm") == 0) {
+          erc = lang_emit_riscv64_asm_file_opts_path(path, opt, json,
+                                                     min_size, out);
+        } else if (strcmp(emit, "obj") == 0) {
+          erc = lang_emit_riscv64_obj_file_opts_path(path, opt, json,
+                                                     min_size, out);
+        } else if (strcmp(emit, "elf") == 0) {
+          erc = lang_emit_riscv64_elf_file_opts_path(path, opt, json,
+                                                     min_size, out);
+        } else if (strcmp(emit, "pie") == 0) {
+          fprintf(stderr,
+                  "lang: error: --emit=pie is not supported with "
+                  "--backend=riscv64 (no RISC-V linker/PIE support)\n");
+          return 2;
+        } else {
+          fprintf(stderr,
+                  "lang: error: --emit=%s is not supported with "
+                  "--backend=riscv64 (supported: asm|obj|elf)\n",
+                  emit);
+          return 2;
+        }
+      } else if (strcmp(be, "arm64") == 0) {
         if (strcmp(emit, "asm") == 0) {
           erc = lang_emit_arm64_asm_file_opts_path(path, opt, json, min_size,
                                                    out);
@@ -1227,6 +2007,12 @@ static int cmd_build(int argc, char **argv) {
       } else {
         erc = lang_emit_elf_file_opts_path(path, opt, json, min_size, out);
       }
+      if (cache_report != NULL) {
+        int rrc = lang_build_cache_write_report(cache_report, erc == 0, jobs);
+        if (erc == 0 && rrc != 0) {
+          erc = rrc;
+        }
+      }
       return erc;
     }
   }
@@ -1250,16 +2036,31 @@ static int cmd_build(int argc, char **argv) {
   }
   int rc;
   char *owned_pgo_profile = NULL;
+  if (strcmp(be, "lean-x64") == 0 && extra_path_count > 0) {
+    fprintf(stderr,
+            "lang: error: linking extra inputs is not supported with "
+            "--backend=lean-x64\n");
+    free(tmp);
+    return 2;
+  }
   if (!is_llvm && extra_path_count > 0) {
     int backend_id = 0;
     if (strcmp(be, "arm64") == 0) {
       backend_id = 2;
     } else if (strcmp(be, "fast") == 0) {
       backend_id = fast_arm64 ? 3 : 1;
+    } else if (strcmp(be, "riscv64") == 0) {
+      backend_id = 4;
     }
     rc = emit_raw_link_to(path, out, opt, json, min_size, backend_id,
                           extra_paths, extra_path_count);
     free(tmp);
+    if (cache_report != NULL) {
+      int rrc = lang_build_cache_write_report(cache_report, rc == 0, jobs);
+      if (rc == 0 && rrc != 0) {
+        rc = rrc;
+      }
+    }
     return rc;
   }
   if (is_llvm) {
@@ -1269,6 +2070,8 @@ static int cmd_build(int argc, char **argv) {
     lang_llvm_pipeline_report_init(&lreport);
     lopts.opt_level = opt;
     lopts.min_size = min_size;
+    lopts.jobs = jobs;
+    lopts.sysroot = sysroot;
     if (emit != NULL) {
       if (strcmp(emit, "asm") == 0) {
         lopts.output_kind = LANG_LLVM_OUTPUT_ASSEMBLY;
@@ -1283,9 +2086,13 @@ static int cmd_build(int argc, char **argv) {
     if (llvm_target != NULL) {
       lopts.target = strcmp(llvm_target, "aarch64") == 0
                          ? LANG_LLVM_TARGET_AARCH64
-                         : LANG_LLVM_TARGET_X86_64;
+                         : (strcmp(llvm_target, "riscv64") == 0
+                                ? LANG_LLVM_TARGET_RISCV64
+                                : LANG_LLVM_TARGET_X86_64);
     }
     lopts.lto = lto_seen;
+    lopts.ir_profile_path = ir_profile;
+    lopts.profile_out_path = profile_out;
     lopts.lld_path = llvm_lld;
     lopts.bolt = bolt_seen;
     lopts.autofdo_profile_path = autofdo;
@@ -1385,11 +2192,23 @@ static int cmd_build(int argc, char **argv) {
   } else if (strcmp(be, "arm64") == 0) {
     rc = lang_build_arm64_file_runtime(path, out, opt, json, min_size,
                                        runtime_mode);
+  } else if (strcmp(be, "riscv64") == 0) {
+    rc = lang_build_riscv64_file_runtime(path, out, opt, json, min_size,
+                                         runtime_mode);
+  } else if (strcmp(be, "lean-x64") == 0) {
+    rc = lang_build_lean_x64_file_runtime(path, out, opt, json, min_size,
+                                          runtime_mode);
   } else {
     rc = lang_build_direct_file_runtime(path, out, opt, json, min_size,
                                         runtime_mode);
   }
   free(tmp);
+  if (cache_report != NULL) {
+    int rrc = lang_build_cache_write_report(cache_report, rc == 0, jobs);
+    if (rc == 0 && rrc != 0) {
+      rc = rrc;
+    }
+  }
   return rc;
 }
 
@@ -1633,7 +2452,8 @@ static int cmd_fix(int argc, char **argv) {
       json = 1;
     } else if (is_flag(a, "--check")) {
       check = 1;
-    } else if (is_flag(a, "--write") || is_flag(a, "-w")) {
+    } else if (is_flag(a, "--write") || is_flag(a, "--apply") ||
+               is_flag(a, "-w")) {
       write = 1;
     } else if (strncmp(a, "--rule=", 7) == 0) {
       rule = a + 7;
@@ -1667,7 +2487,8 @@ static int cmd_fix(int argc, char **argv) {
 static int cmd_pkg(int argc, char **argv) {
   if (argc < 1) {
     fprintf(stderr,
-            "lang: error: usage: lang pkg <tree|lock|vendor|fetch|audit> "
+            "lang: error: usage: lang pkg "
+            "<tree|lock|vendor|fetch|audit|add|remove|update|publish> "
             "[options] [dir]\n");
     return 2;
   }
@@ -1684,16 +2505,39 @@ static int cmd_lsp(int argc, char **argv) {
   return lang_lsp_run(0, 1);
 }
 
+static int parse_u64_flag(const char *text, uint64_t *out) {
+  if (text == NULL || text[0] == '\0') {
+    return -1;
+  }
+  uint64_t value = 0;
+  for (const char *p = text; *p != '\0'; p++) {
+    if (*p < '0' || *p > '9') {
+      return -1;
+    }
+    uint64_t digit = (uint64_t)(*p - '0');
+    if (value > (UINT64_MAX - digit) / 10u) {
+      return -1;
+    }
+    value = value * 10u + digit;
+  }
+  *out = value;
+  return 0;
+}
+
 typedef struct {
   char *file;
   char *name;
   const char *status; /* "pass", "fail", "trap", "skip", or "list" */
   int exit_code;
-  char message[256];
+  char message[1024];
   char trap_code[8];
   char *stdout_text;
   char digest[65];
   int changed;
+  int line;
+  int column;
+  int end_line;
+  int end_column;
 } TestCliResult;
 
 typedef struct {
@@ -1710,7 +2554,13 @@ typedef struct {
   int changed;
   int all;
   const char *cache_dir;
+  uint64_t seed;
 } TestCliOptions;
+
+typedef struct {
+  size_t selected;
+  size_t changed;
+} TestRunCounts;
 
 typedef struct {
   char *path;
@@ -2040,6 +2890,7 @@ static void test_compute_digest(const TestCliOptions *opts,
   test_hash_str(&ctx, "lang-test-digest-v1");
   test_hash_str(&ctx, engine);
   test_hash_str(&ctx, file_path);
+  test_hash_u64(&ctx, opts->seed);
   test_hash_str(&ctx, it->name != NULL ? it->name : "");
   test_hash_u64(&ctx, it->attr_skip ? 1u : 0u);
   sha256_update(&ctx, modules[decl_index].shared, 32);
@@ -2192,7 +3043,8 @@ static int test_ensure_checked(const char *path, LangModule *mod,
 }
 
 static int run_test_file_direct(const char *path, const TestCliOptions *opts,
-                                TestCliResults *results, size_t *cached_out) {
+                                TestCliResults *results, size_t *cached_out,
+                                TestRunCounts *counts) {
   char *src = NULL;
   size_t len = 0;
   if (read_test_source(path, &src, &len) != 0) {
@@ -2284,6 +3136,7 @@ static int run_test_file_direct(const char *path, const TestCliOptions *opts,
     if (opts->filter != NULL && strstr(tname, opts->filter) == NULL) {
       continue;
     }
+    counts->selected++;
     size_t decl_index = 0;
     int found_decl = 0;
     for (size_t m = 0; m < nmods; m++) {
@@ -2306,6 +3159,10 @@ static int run_test_file_direct(const char *path, const TestCliOptions *opts,
                         closure, nclosure, digest);
     test_receipt_key(engine, decl_path, tname, key);
     int cached = test_cache_lookup(opts->cache_dir, key, digest);
+    int changed = cached ? 0 : 1;
+    if (changed) {
+      counts->changed++;
+    }
     if (opts->list) {
       TestCliResult *r = test_results_add(results, path, tname);
       if (r == NULL) {
@@ -2314,7 +3171,11 @@ static int run_test_file_direct(const char *path, const TestCliOptions *opts,
       }
       r->status = "list";
       (void)snprintf(r->digest, sizeof(r->digest), "%s", digest);
-      r->changed = cached ? 0 : 1;
+      r->changed = changed;
+      r->line = (int)it->span.line;
+      r->column = (int)it->span.column;
+      r->end_line = (int)it->span.end_line;
+      r->end_column = (int)it->span.end_column;
       continue;
     }
     if (it->attr_skip) {
@@ -2324,6 +3185,12 @@ static int run_test_file_direct(const char *path, const TestCliOptions *opts,
         break;
       }
       r->status = "skip";
+      r->changed = changed;
+      (void)snprintf(r->digest, sizeof(r->digest), "%s", digest);
+      r->line = (int)it->span.line;
+      r->column = (int)it->span.column;
+      r->end_line = (int)it->span.end_line;
+      r->end_column = (int)it->span.end_column;
       continue;
     }
     if (opts->changed && !opts->all && cached) {
@@ -2340,12 +3207,17 @@ static int run_test_file_direct(const char *path, const TestCliOptions *opts,
       break;
     }
     (void)snprintf(r->digest, sizeof(r->digest), "%s", digest);
+    r->changed = changed;
+    r->line = (int)it->span.line;
+    r->column = (int)it->span.column;
+    r->end_line = (int)it->span.end_line;
+    r->end_column = (int)it->span.end_column;
     if (opts->native) {
       int exit_code = 1;
       char trap_code[8] = {0};
-      int nrc = lang_run_native_test_item(mod, path, src, len, i, 0,
-                                          &exit_code, trap_code,
-                                          sizeof(trap_code));
+      int nrc = lang_run_native_test_item(
+          mod, path, src, len, i, 0, &exit_code, trap_code,
+          sizeof(trap_code), r->message, sizeof(r->message));
       if (nrc != 0) {
         rc = nrc == 2 ? 2 : 1;
         break;
@@ -2357,11 +3229,15 @@ static int run_test_file_direct(const char *path, const TestCliOptions *opts,
         r->status = "trap";
         (void)snprintf(r->trap_code, sizeof(r->trap_code), "%s",
                        trap_code[0] != '\0' ? trap_code : "R0001");
-        (void)snprintf(r->message, sizeof(r->message), "runtime trap");
+        if (r->message[0] == '\0') {
+          (void)snprintf(r->message, sizeof(r->message), "runtime trap");
+        }
       } else {
         r->status = "fail";
-        (void)snprintf(r->message, sizeof(r->message),
-                       "test exited with status %d", exit_code);
+        if (r->message[0] == '\0') {
+          (void)snprintf(r->message, sizeof(r->message),
+                         "test exited with status %d", exit_code);
+        }
       }
     } else {
       LangVmTestOutcome out;
@@ -2369,6 +3245,12 @@ static int run_test_file_direct(const char *path, const TestCliOptions *opts,
       r->exit_code = out.exit_code;
       r->stdout_text = out.stdout_text;
       out.stdout_text = NULL;
+      if (out.line > 0) {
+        r->line = out.line;
+        r->column = out.column;
+        r->end_line = out.end_line;
+        r->end_column = out.end_column;
+      }
       if (vrc == 0) {
         r->status = "pass";
       } else if (vrc == 101) {
@@ -2404,21 +3286,61 @@ static int run_test_file_direct(const char *path, const TestCliOptions *opts,
   return rc;
 }
 
+static int test_seed_env_set(const TestCliOptions *opts, char **saved_out,
+                             int *had_out) {
+  const char *old = getenv("LANG_TEST_SEED");
+  *saved_out = NULL;
+  *had_out = old != NULL ? 1 : 0;
+  if (old != NULL) {
+    *saved_out = test_strdup(old);
+    if (*saved_out == NULL) {
+      return -1;
+    }
+  }
+  char buf[32];
+  int n = snprintf(buf, sizeof(buf), "%" PRIu64, opts->seed);
+  if (n < 0 || (size_t)n >= sizeof(buf) ||
+      setenv("LANG_TEST_SEED", buf, 1) != 0) {
+    free(*saved_out);
+    *saved_out = NULL;
+    return -1;
+  }
+  return 0;
+}
+
+static void test_seed_env_restore(char *saved, int had) {
+  if (had && saved != NULL) {
+    (void)setenv("LANG_TEST_SEED", saved, 1);
+  } else {
+    (void)unsetenv("LANG_TEST_SEED");
+  }
+  free(saved);
+}
+
 static int run_test_files_direct(char **paths, size_t npaths,
                                  const TestCliOptions *opts) {
   TestCliResults results;
   memset(&results, 0, sizeof(results));
   size_t cached = 0;
+  TestRunCounts counts;
+  memset(&counts, 0, sizeof(counts));
+  char *saved_seed = NULL;
+  int had_seed = 0;
+  if (test_seed_env_set(opts, &saved_seed, &had_seed) != 0) {
+    fprintf(stderr, "lang: error: cannot set LANG_TEST_SEED\n");
+    return 2;
+  }
   int rc = 0;
   for (size_t i = 0; i < npaths; i++) {
-    int frc =
-        run_test_file_direct(paths[i], opts, &results, &cached);
+    int frc = run_test_file_direct(paths[i], opts, &results, &cached,
+                                   &counts);
     if (frc != 0) {
       rc = frc;
       break;
     }
   }
   if (rc != 0) {
+    test_seed_env_restore(saved_seed, had_seed);
     test_results_free(&results);
     return rc;
   }
@@ -2426,8 +3348,9 @@ static int run_test_files_direct(char **paths, size_t npaths,
   if (opts->list) {
     if (opts->json) {
       printf("{\"schema_version\":1,\"command\":\"test\",\"mode\":\"%s\","
+             "\"seed\":%" PRIu64 ",\"selected\":%zu,\"changed\":%zu,"
              "\"list\":true,\"tests\":[",
-             engine);
+             engine, opts->seed, counts.selected, counts.changed);
       for (size_t i = 0; i < results.n; i++) {
         const TestCliResult *r = &results.items[i];
         if (i > 0) {
@@ -2439,7 +3362,10 @@ static int run_test_files_direct(char **paths, size_t npaths,
         test_json_string(stdout, r->name);
         fputs(",\"digest\":", stdout);
         test_json_string(stdout, r->digest);
-        fprintf(stdout, ",\"changed\":%s}",
+        fprintf(stdout,
+                ",\"line\":%d,\"column\":%d,\"end_line\":%d,"
+                "\"end_column\":%d,\"changed\":%s}",
+                r->line, r->column, r->end_line, r->end_column,
                 r->changed ? "true" : "false");
       }
       fputs("]}\n", stdout);
@@ -2449,6 +3375,7 @@ static int run_test_files_direct(char **paths, size_t npaths,
         printf("%s::%s\n", r->file, r->name);
       }
     }
+    test_seed_env_restore(saved_seed, had_seed);
     test_results_free(&results);
     if (flush_stdout_main("test output") != 0) {
       return 2;
@@ -2474,9 +3401,11 @@ static int run_test_files_direct(char **paths, size_t npaths,
   }
   if (opts->json) {
     printf("{\"schema_version\":1,\"command\":\"test\",\"mode\":\"%s\","
+           "\"seed\":%" PRIu64 ",\"selected\":%zu,\"changed\":%zu,"
            "\"passed\":%zu,\"failed\":%zu,\"skipped\":%zu,\"cached\":%zu,"
            "\"results\":[",
-           engine, passed, failed, skipped, cached);
+           engine, opts->seed, counts.selected, counts.changed, passed, failed,
+           skipped, cached);
     for (size_t i = 0; i < results.n; i++) {
       const TestCliResult *r = &results.items[i];
       if (i > 0) {
@@ -2488,13 +3417,43 @@ static int run_test_files_direct(char **paths, size_t npaths,
       test_json_string(stdout, r->name);
       fputs(",\"status\":", stdout);
       test_json_string(stdout, r->status);
-      fprintf(stdout, ",\"exit\":%d", r->exit_code);
+      fprintf(stdout, ",\"exit\":%d,\"line\":%d,\"column\":%d,"
+                      "\"end_line\":%d,\"end_column\":%d",
+              r->exit_code, r->line, r->column, r->end_line, r->end_column);
       fputs(",\"message\":", stdout);
       test_json_string(stdout, r->message);
       fputs(",\"trap\":", stdout);
       test_json_string(stdout, r->trap_code);
       fputs(",\"stdout\":", stdout);
       test_json_string(stdout, r->stdout_text != NULL ? r->stdout_text : "");
+      fputs(",\"digest\":", stdout);
+      test_json_string(stdout, r->digest);
+      fprintf(stdout, ",\"changed\":%s}", r->changed ? "true" : "false");
+    }
+    fputs("],\"failures\":[", stdout);
+    int first_failure = 1;
+    for (size_t i = 0; i < results.n; i++) {
+      const TestCliResult *r = &results.items[i];
+      if (r->status[0] == 'p' || r->status[0] == 's') {
+        continue;
+      }
+      if (!first_failure) {
+        fputc(',', stdout);
+      }
+      first_failure = 0;
+      fputs("{\"file\":", stdout);
+      test_json_string(stdout, r->file);
+      fputs(",\"name\":", stdout);
+      test_json_string(stdout, r->name);
+      fputs(",\"status\":", stdout);
+      test_json_string(stdout, r->status);
+      fprintf(stdout, ",\"exit\":%d,\"line\":%d,\"column\":%d,"
+                      "\"end_line\":%d,\"end_column\":%d",
+              r->exit_code, r->line, r->column, r->end_line, r->end_column);
+      fputs(",\"message\":", stdout);
+      test_json_string(stdout, r->message);
+      fputs(",\"trap\":", stdout);
+      test_json_string(stdout, r->trap_code);
       fputc('}', stdout);
     }
     fputs("]}\n", stdout);
@@ -2506,10 +3465,11 @@ static int run_test_files_direct(char **paths, size_t npaths,
       } else if (r->status[0] == 's') {
         printf("skip %s::%s\n", r->file, r->name);
       } else if (r->status[0] == 't') {
-        printf("TRAP %s::%s: %s %s\n", r->file, r->name, r->trap_code,
-               r->message);
+        printf("TRAP %s::%s: %s %s [%s:%d:%d]\n", r->file, r->name,
+               r->trap_code, r->message, r->file, r->line, r->column);
       } else {
-        printf("FAIL %s::%s: %s\n", r->file, r->name, r->message);
+        printf("FAIL %s::%s: %s [%s:%d:%d]\n", r->file, r->name, r->message,
+               r->file, r->line, r->column);
       }
     }
     printf("test: %zu passed, %zu failed, %zu skipped", passed, failed,
@@ -2517,9 +3477,10 @@ static int run_test_files_direct(char **paths, size_t npaths,
     if (cached > 0) {
       printf(", %zu cached", cached);
     }
-    printf("\n");
+    printf(" (seed=%" PRIu64 ")\n", opts->seed);
   }
   int out_rc = any_trap ? 101 : (failed > 0 ? 1 : 0);
+  test_seed_env_restore(saved_seed, had_seed);
   test_results_free(&results);
   if (flush_stdout_main("test output") != 0) {
     return 2;
@@ -2530,6 +3491,7 @@ static int run_test_files_direct(char **paths, size_t npaths,
 static int cmd_test(int argc, char **argv) {
   TestCliOptions opts;
   memset(&opts, 0, sizeof(opts));
+  opts.seed = 1u;
   int force_direct = 0;
   char *paths[64];
   size_t npaths = 0;
@@ -2572,6 +3534,28 @@ static int cmd_test(int argc, char **argv) {
                 "lang: error: invalid --engine value '%s' (expected vm or "
                 "native)\n",
                 value);
+        return 2;
+      }
+      force_direct = 1;
+    } else if (strncmp(a, "--seed=", 7) == 0) {
+      if (parse_u64_flag(a + 7, &opts.seed) != 0) {
+        fprintf(stderr,
+                "lang: error: invalid --seed value '%s' (expected unsigned "
+                "decimal u64)\n",
+                a + 7);
+        return 2;
+      }
+      force_direct = 1;
+    } else if (strcmp(a, "--seed") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: --seed requires a value\n");
+        return 2;
+      }
+      if (parse_u64_flag(argv[++i], &opts.seed) != 0) {
+        fprintf(stderr,
+                "lang: error: invalid --seed value '%s' (expected unsigned "
+                "decimal u64)\n",
+                argv[i]);
         return 2;
       }
       force_direct = 1;
@@ -2668,6 +3652,14 @@ static int cmd_test(int argc, char **argv) {
     if (npaths == 0) {
       fprintf(stderr, "lang: error: missing .lore file for 'test'\n");
       return 2;
+    }
+    for (size_t i = 0; i < npaths; i++) {
+      char perr[512];
+      perr[0] = '\0';
+      if (!lang_pkg_preflight_path(paths[i], perr, sizeof(perr))) {
+        fprintf(stderr, "lang: error: %s\n", perr);
+        return 1;
+      }
     }
     return run_test_files_direct(paths, npaths, &opts);
   }
@@ -2796,7 +3788,9 @@ static int cmd_audit(int argc, char **argv) {
                strcmp(a, "--no-allow-unproved-unchecked") == 0) {
       continue;
     } else if (strcmp(a, "--waiver-budget") == 0 ||
-               strcmp(a, "--waiver-id") == 0) {
+               strcmp(a, "--waiver-id") == 0 ||
+               strcmp(a, "--waivers") == 0 ||
+               strcmp(a, "--inventory") == 0) {
       if (i + 1 >= argc) {
         fprintf(stderr, "lang: error: %s requires a value for audit\n", a);
         return 2;
@@ -2860,6 +3854,18 @@ static int cmd_audit(int argc, char **argv) {
         lang_audit_policy_free(&policy);
         return 2;
       }
+    } else if (strcmp(a, "--waivers") == 0) {
+      if (lang_audit_policy_set_waivers_file(&policy, argv[++i]) != 0) {
+        fprintf(stderr, "lang: error: invalid --waivers for audit\n");
+        lang_audit_policy_free(&policy);
+        return 2;
+      }
+    } else if (strcmp(a, "--inventory") == 0) {
+      if (lang_audit_policy_set_inventory_file(&policy, argv[++i]) != 0) {
+        fprintf(stderr, "lang: error: invalid --inventory for audit\n");
+        lang_audit_policy_free(&policy);
+        return 2;
+      }
     } else if (strcmp(a, "--require-justifications") == 0) {
       policy.require_justifications = 1;
     } else if (strcmp(a, "--no-require-justifications") == 0) {
@@ -2872,6 +3878,33 @@ static int cmd_audit(int argc, char **argv) {
   }
   int rc = lang_audit_file_with_policy(path, json, &policy);
   lang_audit_policy_free(&policy);
+  return rc;
+}
+
+static int cmd_report(int argc, char **argv) {
+  /* Delegate to the deterministic report reader (Python stdlib). */
+  char *args[80];
+  size_t n = 0;
+  args[n++] = (char *)"python3";
+  args[n++] = (char *)"scripts/report.py";
+  for (int i = 0; i < argc; i++) {
+    if (n + 2 >= sizeof(args) / sizeof(args[0])) {
+      fprintf(stderr, "lang: error: too many arguments for report\n");
+      return 2;
+    }
+    args[n++] = argv[i];
+  }
+  args[n] = NULL;
+  int scr = check_delegate_script(args[1]);
+  if (scr != 0) {
+    return scr;
+  }
+  int exec_err = 0;
+  int rc = run_execvp(args, &exec_err);
+  if (rc < 0) {
+    report_delegate_failure(args[0], args[1], exec_err);
+    return 2;
+  }
   return rc;
 }
 
@@ -2952,6 +3985,7 @@ static int cmd_link(int argc, char **argv) {
   const char *soname = NULL;
   const char *rpath = NULL;
   const char *runpath = NULL;
+  const char *link_target = NULL;
   int old_dtags = 0;
   int group_depth = 0;
   int explicit_needed = 0;
@@ -3043,6 +4077,41 @@ static int cmd_link(int argc, char **argv) {
       min_size = 1;
     } else if (strcmp(a, "--json") == 0) {
       json = 1;
+    } else if (strncmp(a, "--target=", 9) == 0) {
+      if (parse_target_value("--target", a + 9, &link_target, NULL) != 0) {
+        free(objs);
+        free(crts);
+        free(needed);
+        return 2;
+      }
+    } else if (strcmp(a, "--target") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --target requires a target "
+                "(x86_64|aarch64 or a Linux ELF triple) for link\n");
+        free(objs);
+        free(crts);
+        free(needed);
+        return 2;
+      }
+      if (parse_target_value("--target", argv[++i], &link_target, NULL) !=
+          0) {
+        free(objs);
+        free(crts);
+        free(needed);
+        return 2;
+      }
+    } else if (strcmp(a, "--sysroot") == 0 ||
+               strncmp(a, "--sysroot=", 10) == 0) {
+      fprintf(stderr,
+              "lang: error: --sysroot is not supported by 'lang link' "
+              "(the built-in linker links explicit object/archive/CRT "
+              "paths; pass --crt/--needed paths or use --emit=obj with a "
+              "target toolchain)\n");
+      free(objs);
+      free(crts);
+      free(needed);
+      return 2;
     } else if (strcmp(a, "--start-group") == 0 ||
                strcmp(a, "-(") == 0) {
       /* Archive rescanning in the built-in linker is unconditional, so a
@@ -3216,6 +4285,13 @@ static int cmd_link(int argc, char **argv) {
   }
   LangLinkOptions opts;
   lang_link_options_init(&opts);
+  if (link_target != NULL) {
+    opts.target_machine = strcmp(link_target, "aarch64") == 0
+                              ? LANG_LINK_MACHINE_AARCH64
+                              : (strcmp(link_target, "riscv64") == 0
+                                     ? LANG_LINK_MACHINE_RISCV64
+                                     : LANG_LINK_MACHINE_X86_64);
+  }
   if (relocatable) {
     opts.output_kind = LANG_LINK_OUTPUT_RELOCATABLE;
   } else if (pie) {
@@ -3278,6 +4354,114 @@ static int cmd_link(int argc, char **argv) {
   return 1;
 }
 
+/* ---- deterministic profile merge command ---------------------------- */
+
+static int cmd_profile(int argc, char **argv) {
+  if (argc < 1) {
+    fprintf(stderr,
+            "lang: error: profile requires a subcommand (merge)\n");
+    return 2;
+  }
+  if (strcmp(argv[0], "merge") != 0) {
+    fprintf(stderr,
+            "lang: error: unknown profile subcommand '%s' (expected merge)\n",
+            argv[0]);
+    return 2;
+  }
+  const char *out_path = NULL;
+  const char *inputs[256];
+  size_t n_inputs = 0u;
+  for (int i = 1; i < argc; i++) {
+    const char *a = argv[i];
+    if (strcmp(a, "-o") == 0 || strcmp(a, "--out") == 0) {
+      if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+        fprintf(stderr, "lang: error: %s requires a path\n", a);
+        return 2;
+      }
+      if (out_path != NULL) {
+        fprintf(stderr,
+                "lang: error: profile merge output may only be specified "
+                "once\n");
+        return 2;
+      }
+      out_path = argv[++i];
+    } else if (strncmp(a, "--out=", 6) == 0) {
+      if (out_path != NULL) {
+        fprintf(stderr,
+                "lang: error: profile merge output may only be specified "
+                "once\n");
+        return 2;
+      }
+      out_path = a + 6;
+      if (out_path[0] == '\0') {
+        fprintf(stderr,
+                "lang: error: --out requires a non-empty path\n");
+        return 2;
+      }
+    } else if (a[0] == '-') {
+      fprintf(stderr, "lang: error: unknown option '%s' for profile merge\n",
+              a);
+      return 2;
+    } else if (n_inputs < sizeof(inputs) / sizeof(inputs[0])) {
+      inputs[n_inputs++] = a;
+    } else {
+      fprintf(stderr, "lang: error: too many profile merge inputs\n");
+      return 2;
+    }
+  }
+  if (n_inputs == 0u) {
+    fprintf(stderr,
+            "lang: error: profile merge requires at least one input profile\n");
+    return 2;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrProfile *merged = NULL;
+  if (lang_ir_profile_merge_files(inputs, n_inputs, &merged, &issues) != 0) {
+    lang_ir_issues_print(stderr, &issues, inputs[0], 0);
+    if (issues.count == 0u) {
+      fprintf(stderr,
+              "lang: error: E0372: profile merge failed\n");
+    }
+    lang_ir_issues_free(&issues);
+    return 1;
+  }
+  lang_ir_issues_free(&issues);
+  int rc = 0;
+  if (out_path != NULL) {
+    FILE *f = fopen(out_path, "wb");
+    if (f == NULL) {
+      fprintf(stderr, "lang: error: cannot write profile '%s': %s\n",
+              out_path, strerror(errno));
+      rc = 2;
+    } else {
+      if (lang_ir_profile_emit_text(merged, f) != 0) {
+        fprintf(stderr, "lang: error: failed writing profile '%s'\n",
+                out_path);
+        rc = 2;
+      }
+      if (fflush(f) != 0 || ferror(f)) {
+        fprintf(stderr, "lang: error: failed writing profile '%s': %s\n",
+                out_path, strerror(errno != 0 ? errno : EIO));
+        rc = 2;
+      }
+      if (fclose(f) != 0 && rc == 0) {
+        fprintf(stderr, "lang: error: failed closing profile '%s': %s\n",
+                out_path, strerror(errno != 0 ? errno : EIO));
+        rc = 2;
+      }
+    }
+  } else {
+    if (lang_ir_profile_emit_text(merged, stdout) != 0 ||
+        flush_stdout_main("profile") != 0) {
+      fprintf(stderr, "lang: error: failed writing profile to stdout\n");
+      rc = 2;
+    }
+  }
+  lang_ir_profile_free(merged);
+  return rc;
+}
+
 /* ---- top-level dispatch --------------------------------------------- */
 
 int main(int argc, char **argv) {
@@ -3298,10 +4482,28 @@ int main(int argc, char **argv) {
     g_json = 1;
   }
 
-  if (strcmp(cmd, "help") == 0 || strcmp(cmd, "--help") == 0 ||
-      strcmp(cmd, "-h") == 0) {
+  if (strcmp(cmd, "help") == 0 && argi < argc && argv[argi][0] != '-') {
+    const char *text = command_help_text(argv[argi]);
+    if (text != NULL) {
+      fputs(text, stdout);
+      return flush_stdout_main("help") == 0 ? 0 : 2;
+    }
+    fprintf(stderr, "lang: error: unknown command '%s' (try 'lang help')\n",
+            argv[argi]);
+    return 2;
+  }
+  if ((strcmp(cmd, "help") == 0 && argi == argc) ||
+      strcmp(cmd, "--help") == 0 || strcmp(cmd, "-h") == 0) {
     print_help(stdout);
     return flush_stdout_main("help") == 0 ? 0 : 2;
+  }
+  if (strcmp(cmd, "report") != 0 && argi < argc &&
+      (strcmp(argv[argi], "--help") == 0 || strcmp(argv[argi], "-h") == 0)) {
+    const char *text = command_help_text(cmd);
+    if (text != NULL) {
+      fputs(text, stdout);
+      return flush_stdout_main("help") == 0 ? 0 : 2;
+    }
   }
   if (strcmp(cmd, "version") == 0 || strcmp(cmd, "--version") == 0) {
     if (argi != argc) {
@@ -3338,6 +4540,9 @@ int main(int argc, char **argv) {
   if (strcmp(cmd, "build") == 0) {
     return cmd_build(sub_argc, sub_argv);
   }
+  if (strcmp(cmd, "profile") == 0) {
+    return cmd_profile(sub_argc, sub_argv);
+  }
   if (strcmp(cmd, "link") == 0) {
     return cmd_link(sub_argc, sub_argv);
   }
@@ -3365,8 +4570,14 @@ int main(int argc, char **argv) {
   if (strcmp(cmd, "audit") == 0) {
     return cmd_audit(sub_argc, sub_argv);
   }
+  if (strcmp(cmd, "report") == 0) {
+    return cmd_report(sub_argc, sub_argv);
+  }
   if (strcmp(cmd, "bench") == 0) {
     return cmd_bench(sub_argc, sub_argv);
+  }
+  if (strcmp(cmd, "stdlib-cache") == 0) {
+    return lang_precompiled_cli(sub_argc + 1, sub_argv - 1);
   }
   if (strcmp(cmd, "test") == 0) {
     return cmd_test(sub_argc, sub_argv);

@@ -82,6 +82,7 @@ def run(cmd, env=None, timeout=30, preexec_fn=None):
 def harness_sources():
     srcs = [HARNESS, SRC / "backend" / "fast_dev.c",
             SRC / "backend" / "direct_x64.c",
+            SRC / "backend" / "vector_loop.c",
             SRC / "backend" / "dwarf_line.c",
             SRC / "backend" / "dwarf_info.c"]
     srcs += sorted((SRC / "frontend").glob("*.c"))
@@ -352,8 +353,10 @@ def check_executable_debug(path: Path, secs, funcs, source_leaf: str):
     text = secs[".text"]
     text_lo = text["addr"]
     text_hi = text_lo + text["size"]
+    if ".debug_loc" not in secs:
+        fail(f"{path.name}: missing .debug_loc section")
     for name in (".debug_info", ".debug_abbrev", ".debug_str",
-                 ".eh_frame"):
+                 ".eh_frame", ".eh_frame_hdr"):
         if name not in secs:
             fail(f"{path.name}: missing {name} section")
         sec = secs[name]
@@ -361,12 +364,27 @@ def check_executable_debug(path: Path, secs, funcs, source_leaf: str):
             fail(f"{path.name}: {name} is not PROGBITS")
         if sec["flags"] != 0:
             fail(f"{path.name}: {name} must be non-alloc, flags={sec['flags']:#x}")
-        if sec["addr"] != 0:
+        if name in (".eh_frame", ".eh_frame_hdr"):
+            if sec["addr"] != 0x400000 + sec["offset"]:
+                fail(f"{path.name}: {name} sh_addr {sec['addr']:#x} is not "
+                     f"the final virtual address")
+        elif sec["addr"] != 0:
             fail(f"{path.name}: {name} non-alloc sh_addr={sec['addr']:#x}")
         if sec["size"] <= 0:
             fail(f"{path.name}: {name} section is empty")
     if secs[".eh_frame"]["align"] != 8:
         fail(f"{path.name}: .eh_frame alignment is not 8")
+    if secs[".eh_frame_hdr"]["align"] != 8:
+        fail(f"{path.name}: .eh_frame_hdr alignment is not 8")
+    hdrb = path.read_bytes()[secs[".eh_frame_hdr"]["offset"]:
+                             secs[".eh_frame_hdr"]["offset"] +
+                             secs[".eh_frame_hdr"]["size"]]
+    if len(hdrb) < 12 or hdrb[0] != 1 or hdrb[1] != 0x1b or \
+            hdrb[2] != 0x03 or hdrb[3] != 0x3b:
+        fail(f"{path.name}: malformed .eh_frame_hdr header {hdrb[:4].hex()}")
+    frames_hdr = run(["readelf", "--debug-dump=frames", str(path)])
+    if "Contents of the .eh_frame_hdr section:" not in frames_hdr.stdout:
+        fail(f"{path.name}: readelf did not decode .eh_frame_hdr")
 
     info = readelf_dump(path, "info")
     for marker in ("Version:       4", "DW_TAG_compile_unit",
@@ -615,6 +633,36 @@ def main() -> int:
              "f21:41\n31:7\nd:0\n415\n", 0, None),
             ("try_coalesce", ROOT / "tests/conformance/try_coalesce_errdefer.lore",
              "-g7:!-g7:12\nd:de:12\n5:s9:3:s6\n", 0, None),
+            ("drop_semantics", ROOT / "tests/conformance/drop_semantics.lore",
+             "d1::t2d2:m5b5:m6m7d6:d8:t5d5:"
+             "d1-d2d310:d1+d420:d1d2d31:d7", 0, None),
+            ("drop_nested_aggregate",
+             ROOT / "tests/conformance/drop_nested_aggregate.lore",
+             "m:d1d3:c15d4d6::::d13d10d11d7d9", 0, None),
+            ("drop_match_payload",
+             ROOT / "tests/conformance/drop_match_payload.lore",
+             "A1d11:d3B22:hd44:hd55:id713::x19d102:w8d81:"
+             "d1d2d31:e3:", 0, None),
+            ("drop_owner_nested",
+             ROOT / "tests/conformance/drop_owner_nested.lore",
+             "::Es3O2s1", 0, None),
+            ("drop_partial_move",
+             ROOT / "tests/conformance/drop_partial_move.lore",
+             ":d2:t1d1:d4d37|:t5d5::t6d6d70|d9:d8:d11d100|", 0, None),
+            ("drop_match_partial_errdefer",
+             ROOT / "tests/conformance/drop_match_partial_errdefer.lore",
+             ":t1d1:d23|:t3d3:d44|:t5d5:d66|t10d10!fed20|"
+             "t10d10;fd20|t1d1d11d2d12d3d131|:t30d30:d318|"
+             "BAd40d411|Ld50d510|rk", 0, None),
+            ("drop_array_move",
+             ROOT / "tests/conformance/drop_array_move.lore",
+             ":t1d1:d2::t3d3:d4|:t11d11:d10:d13d12|"
+             ":d23:t20d20:d21d22d24|:t31d31:d30d32d33"
+             "t41d41!fed40|t41d41;fd40|"
+             "t1d1Ld11Ld2d12Ld3d131|rk|", 0, None),
+            ("drop_generic",
+             ROOT / "tests/conformance/drop_generic.lore",
+             "|t8d8|mmb6d6soki5d1", 0, None),
             ("trap_bounds", ROOT / "tests/conformance/trap_bounds.lore",
              "", 101, "[R0001]"),
             ("trap_div0", ROOT / "tests/conformance/trap_divide_by_zero.lore",
@@ -656,6 +704,48 @@ def main() -> int:
         ]
         for name, path, out, rc, err in fixtures:
             compare_case(harness, path, tmp, name, out, rc, err, env=env)
+            print(f"parity: {name}: OK")
+
+        # View runtime safety parity: read-only mutation and dangling views
+        # trap deterministically (compile-time ownership is bypassed by the
+        # harness IR path to exercise the native runtime defense).
+        view_trap_sources = {
+            "view_ro": (
+                "fn main() -> i32 {\n"
+                "  i32 x = 1;\n"
+                "  view i32 v = &x;\n"
+                "  *v = 2;\n"
+                "  return 0;\n"
+                "}\n",
+                "R0008",
+            ),
+            "view_dangle_local": (
+                "fn bad() -> view i32 {\n"
+                "  i32 x = 1;\n"
+                "  return &x;\n"
+                "}\n"
+                "fn main() -> i32 {\n"
+                "  view i32 v = bad();\n"
+                "  print_i32(*v);\n"
+                "  return 0;\n"
+                "}\n",
+                "R0007",
+            ),
+            "view_dangle_box": (
+                "fn main() -> i32 {\n"
+                "  Box[i32] b = box(7);\n"
+                "  view i32 v = &*b;\n"
+                "  box_free(b);\n"
+                "  print_i32(*v);\n"
+                "  return 0;\n"
+                "}\n",
+                "R0007",
+            ),
+        }
+        for name, (text, code) in view_trap_sources.items():
+            src = tmp / f"{name}.lore"
+            write_lore(src, text)
+            compare_case(harness, src, tmp, name, "", 101, code, env=env)
             print(f"parity: {name}: OK")
 
         # Generated sources cover branchy arithmetic/loops, stack-spilled
@@ -1167,7 +1257,7 @@ fn main() -> i32 {
         for sec in (".text", ".rodata", ".data", ".bss", ".symtab",
                     ".strtab", ".debug_line", ".debug_info",
                     ".debug_abbrev", ".debug_str", ".eh_frame",
-                    ".shstrtab"):
+                    ".eh_frame_hdr", ".shstrtab"):
             if sec not in gsecs:
                 fail(f"globals executable missing {sec} section")
         if gsecs[".bss"]["type"] != SHT_NOBITS:
@@ -1208,7 +1298,7 @@ fn main() -> i32 {
                          "functions", "labels", "call_sites", "trap_sites",
                          "debug_line_bytes", "debug_info_bytes",
                          "debug_abbrev_bytes", "debug_str_bytes",
-                         "eh_frame_bytes", "debug_rows",
+                         "debug_loc_bytes", "eh_frame_bytes", "debug_rows",
                          "accumulator_writes", "accumulator_reads",
                          "peephole_immediates", "fused_compare_branches",
                          "fused_load_op_stores", "fused_local_copies",
@@ -1299,7 +1389,7 @@ fn main() -> i32 {
         for sec in (".text", ".rodata", ".data", ".bss", ".symtab",
                     ".strtab", ".debug_line", ".debug_info",
                     ".debug_abbrev", ".debug_str", ".eh_frame",
-                    ".shstrtab"):
+                    ".eh_frame_hdr", ".shstrtab"):
             if sec not in fib_secs:
                 fail(f"fib executable missing {sec} section")
         if fib_secs[".text"]["size"] != kv["code_bytes"]:
@@ -1464,7 +1554,7 @@ fn main() -> i32 {
         rw_end = hrw["offset"] + hrw["filesz"]
         for sec in (".symtab", ".strtab", ".debug_line", ".debug_info",
                     ".debug_abbrev", ".debug_str", ".eh_frame",
-                    ".shstrtab"):
+                    ".eh_frame_hdr", ".shstrtab"):
             so = hsecs[sec]["offset"]
             se = so + hsecs[sec]["size"]
             # Metadata is packed into the text/rodata gap when it fits,
@@ -1504,7 +1594,7 @@ fn main() -> i32 {
             fail("metadata overflow module metadata unexpectedly fit gap")
         for sec in (".symtab", ".strtab", ".debug_line", ".debug_info",
                     ".debug_abbrev", ".debug_str", ".eh_frame",
-                    ".shstrtab"):
+                    ".eh_frame_hdr", ".shstrtab"):
             if sec not in ov_secs:
                 fail(f"metadata overflow module missing {sec}")
             s = ov_secs[sec]
@@ -1705,14 +1795,17 @@ fn main() -> i32 {
                     fail(f"{name}: non-local symbol before sh_info: {sym}")
                 if idx >= first_global and sym["bind"] == STB_LOCAL:
                     fail(f"{name}: local symbol after sh_info: {sym}")
-            # Relocations: text entries are PC32/PLT32 with -4 addend;
-            # string-descriptor pointer relocations live in writable .data
-            # as R_X86_64_64 (PIE/shared-safe) and .rodata has none.
+            # Relocations: normal text PC32/PLT32 entries use the -4 addend;
+            # the fused `movq imm32, sym(%rip)` store has its 4-byte immediate
+            # after the displacement, so its PC32 addend is -8 (instruction
+            # end is 8 bytes past the displacement field). String-descriptor
+            # pointer relocations live in writable .data as R_X86_64_64
+            # (PIE/shared-safe) and .rodata has none.
             for r in obj["relocs"].get(".text", []):
                 if r["type"] not in (R_X86_64_PC32, R_X86_64_PLT32):
                     fail(f"{name}: unexpected .rela.text type {r['type']}")
-                if r["type"] == R_X86_64_PC32 and r["addend"] != -4:
-                    fail(f"{name}: .rela.text addend {r['addend']} != -4")
+                if r["type"] == R_X86_64_PC32 and r["addend"] not in (-4, -8):
+                    fail(f"{name}: .rela.text addend {r['addend']} != -4/-8")
                 if r["sym"] >= len(syms):
                     fail(f"{name}: .rela.text bad symbol index")
             if obj["relocs"].get(".rodata", []):
@@ -1735,6 +1828,10 @@ fn main() -> i32 {
                 if "lang_global_0" not in [s["name"] for s in syms] or \
                    "lang_global_0" not in text_rel_names:
                     fail("globals: missing .bss global symbol/relocation")
+                if not any(syms[r["sym"]]["name"] == "lang_global_0" and
+                           r["addend"] == -8
+                           for r in obj["relocs"].get(".text", [])):
+                    fail("globals: missing -8 fused immediate-store reloc")
                 if by[".bss"]["size"] < 8:
                     fail("globals: .bss does not cover global")
             if name in ("hello", "arrays_str"):
@@ -1810,6 +1907,95 @@ fn main() -> i32 {
                 if rr.returncode != 0 or "R_X86_64_RELATIVE" not in rr.stdout:
                     fail(f"{name}: shared object lacks RELATIVE data reloc")
         print("fast object PIE/shared linking: OK")
+
+        # Fast-dev caller-saved pinned locals emit multi-range .debug_loc
+        # lists: register locations while live and CFA-relative spill slots
+        # across clobbering calls, with relocations in objects.
+        loc_src = tmp / "loc_pins.lore"
+        write_lore(loc_src, """fn add(a: i32, b: i32) -> i32 { return a + b; }
+fn main() -> i32 {
+  i32 a = 1;
+  i32 b = 2;
+  i32 c = 3;
+  i32 d = 4;
+  i32 e = 5;
+  i32 f = 6;
+  while a < 10 {
+    a = add(a, 1);
+    b = add(b, 2);
+    c = add(c, 3);
+    d = add(d, 4);
+    e = add(e, 5);
+    f = add(f, 6);
+  }
+  print_i32(a + b + c + d + e + f);
+  print_nl();
+  return 0;
+}
+""")
+        loc_obj = tmp / "loc_pins.fast.o"
+        res = run([LANG, "build", "--backend=fast", "--emit=obj",
+                   loc_src, "-o", loc_obj], env=env)
+        if res.returncode != 0:
+            fail(f"loc_pins fast object build failed: {res.stderr}")
+        lobj = parse_object(loc_obj)
+        locsec = lobj["by_name"].get(".debug_loc")
+        if locsec is None or locsec["size"] <= 0:
+            fail("fast object missing non-empty .debug_loc location lists")
+        if lobj["by_name"].get(".rela.debug_loc") is None:
+            fail("fast object missing .rela.debug_loc relocation section")
+        loc_dump = run(["readelf", "--debug-dump=loc", str(loc_obj)])
+        if loc_dump.returncode != 0:
+            fail(f"readelf --debug-dump=loc failed: {loc_dump.stderr}")
+        for marker in ("DW_OP_reg10", "DW_OP_reg11", "DW_OP_fbreg"):
+            if marker not in loc_dump.stdout:
+                fail(f"fast .debug_loc missing {marker}:\n"
+                     f"{loc_dump.stdout[:2000]}")
+        if "base address" not in loc_dump.stdout:
+            fail("fast .debug_loc missing base address selection entry")
+        # Full CFI backtrace metadata (not symbol-only flag 2) for fast objs.
+        ldata = loc_obj.read_bytes()
+        bt_off = ldata.find(b"LBT1")
+        if bt_off < 0:
+            fail("fast object missing __lang_bt_meta LBT1 table")
+        bt_flags = struct.unpack_from("<H", ldata, bt_off + 6)[0]
+        bt_count = struct.unpack_from("<I", ldata, bt_off + 8)[0]
+        bt_total = struct.unpack_from("<Q", ldata, bt_off + 24)[0]
+        bt_cie_len = struct.unpack_from("<I", ldata, bt_off + 20)[0]
+        if bt_flags != 0 or bt_count < 2 or bt_cie_len == 0:
+            fail(f"fast LBT1 metadata flags/count/cie wrong: flags={bt_flags} "
+                 f"count={bt_count} cie_len={bt_cie_len}")
+        if bt_off + bt_total > len(ldata):
+            fail("fast LBT1 metadata total length exceeds object")
+        for i in range(bt_count):
+            ent = bt_off + 32 + 48 * i
+            size, cfi_len = struct.unpack_from("<QI", ldata, ent + 8), \
+                struct.unpack_from("<I", ldata, ent + 36)[0]
+            if size[0] == 0 or cfi_len == 0:
+                fail(f"fast LBT1 entry {i} missing range/CFI")
+        loc_exe = tmp / "loc_pins.fast.exe"
+        res = run([LANG, "link", "-o", loc_exe, loc_obj], env=env)
+        if res.returncode != 0:
+            fail(f"loc_pins link failed: {res.stderr}")
+        lrun = run([loc_exe], env=env, timeout=10)
+        if lrun.returncode != 0 or lrun.stdout != "210\n":
+            fail(f"loc_pins linked program wrong: rc={lrun.returncode} "
+                 f"out={lrun.stdout!r}")
+        llinked = parse_object(loc_exe)
+        lby = llinked["by_name"]
+        if ".debug_loc" not in lby or lby[".debug_loc"]["size"] <= 0:
+            fail("linked fast executable missing merged .debug_loc")
+        lexe_loc = run(["readelf", "--debug-dump=loc", str(loc_exe)])
+        if lexe_loc.returncode != 0 or "DW_OP_reg10" not in \
+                lexe_loc.stdout or "DW_OP_fbreg" not in lexe_loc.stdout:
+            fail(f"linked fast .debug_loc invalid:\n{lexe_loc.stdout[:2000]}")
+        verify = shutil.which("llvm-dwarfdump")
+        if verify:
+            vr = run([verify, "--verify", str(loc_exe)])
+            if vr.returncode != 0:
+                fail(f"llvm-dwarfdump --verify failed on fast .debug_loc: "
+                     f"{vr.stdout}{vr.stderr}")
+        print("fast caller-saved .debug_loc location lists + LBT1 CFI: OK")
 
         # Object with explicit startup symbol.
         startup_obj = tmp / "fib_startup.fast.o"

@@ -1,0 +1,8 @@
+// test: delayed spawn requires an integer nanosecond delay
+// expect-error: E0200
+fn target() -> void {
+}
+fn main() -> i32 {
+  Task[void] t = spawn target() after "soon";
+  return 0;
+}

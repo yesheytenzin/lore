@@ -1,0 +1,19 @@
+fn requires_fail(x: i32) -> i32
+  requires x > 0
+{
+  return x;
+}
+
+fn ensures_fail(x: i32) -> i32
+  ensures result > x
+{
+  return x;
+}
+
+fn assert_fail() {
+  assert(false);
+}
+
+fn main() -> i32 {
+  return requires_fail(0);
+}

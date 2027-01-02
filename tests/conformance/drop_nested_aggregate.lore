@@ -1,0 +1,35 @@
+// expect: ok
+// Nested aggregate field drops: structs, arrays, enum payloads, overwrite,
+// move-aware suppression, and deterministic field/element order.
+struct S { x: i32 }
+drop S { print_str("d"); print_i32(self.x); }
+
+struct Outer { a: S, b: i32, c: S }
+enum E { One(S), Two(i32, S), None }
+
+fn make_outer() -> Outer {
+  print_str("m");
+  return Outer(S(1), 2, S(3));
+}
+
+fn consume(move o: Outer) {
+  print_str("c");
+  print_i32(o.a.x + o.b + o.c.x);
+}
+
+fn main() -> i32 {
+  Outer o = make_outer();
+  print_str(":");
+  o = Outer(S(4), 5, S(6));
+  print_str(":");
+  consume(move o);
+  print_str(":");
+  Outer keep = Outer(S(7), 8, S(9));
+  Outer moved = move keep;
+  print_str(":");
+  S[2] arr = [S(10), S(11)];
+  print_str(":");
+  E e = E::Two(12, S(13));
+  print_str(":");
+  return 0;
+}

@@ -7,6 +7,10 @@
 // environment inspection reads /proc/self on native builds; the VM exposes
 // the host process argv/environment directly.
 
+import std::encoding;
+import std::text;
+
+
 /// Number of process arguments, including argv[0].
 pub fn args_count() -> i32 {
   return os_args_count();
@@ -66,6 +70,82 @@ pub fn file_remove(path: str) -> i32 {
   return os_file_remove(path);
 }
 
+/// Append raw bytes to `path` (creating it when absent). Returns the number
+/// of bytes appended or a negative errno.
+pub fn file_append(path: str, data: str) -> i32 {
+  return os_file_append(path, data);
+}
+
+/// Size of a regular file in bytes, or a negative errno.
+pub fn file_size(path: str) -> i64 {
+  return os_file_size(path);
+}
+
+/// Copy `src` to `dst` (creating/truncating `dst`) with a bounded streaming
+/// loop. Returns bytes copied or a negative errno.
+pub fn file_copy(src: str, dst: str) -> i32 {
+  return os_file_copy(src, dst);
+}
+
+/// Create a directory with mode 0755. Returns 0 or a negative errno.
+pub fn mkdir(path: str) -> i32 {
+  return os_mkdir(path);
+}
+
+/// Remove an empty directory. Returns 0 or a negative errno.
+pub fn rmdir(path: str) -> i32 {
+  return os_rmdir(path);
+}
+
+/// Rename/move a file or directory. Returns 0 or a negative errno.
+pub fn rename(old_path: str, new_path: str) -> i32 {
+  return os_rename(old_path, new_path);
+}
+
+/// True when `path` exists and is a directory.
+pub fn dir_exists(path: str) -> bool {
+  return os_dir_exists(path);
+}
+
+/// Remove a file or empty directory. Returns 0 or a negative errno
+/// (`-2` / ENOENT when the path does not exist).
+pub fn remove_path(path: str) -> i32 {
+  if dir_exists(path) {
+    return rmdir(path);
+  }
+  if file_exists(path) {
+    return file_remove(path);
+  }
+  return -2;
+}
+
+/// Spawn `program` with argv[0] = `program`. `args` is a sequence of
+/// NUL-terminated argument strings (for example "hello\0world\0"); the
+/// empty string passes no arguments. No shell interpolation is performed:
+/// `program` is executed directly with the inherited environment and current
+/// directory. Returns the child pid (> 0) or a negative errno if fork/exec
+/// setup fails (including ENOENT when the program cannot be executed).
+pub fn spawn(program: str, args: str) -> i32 {
+  return os_spawn(program, args);
+}
+
+/// Wait for child `pid` to terminate. Returns its exit status (0..255) on
+/// normal exit, 128 + signal number when killed by a signal, or a negative
+/// errno (for example -EINVAL for pid <= 0 or -ECHILD for a non-child).
+pub fn wait(pid: i32) -> i32 {
+  return os_wait(pid);
+}
+
+/// Spawn `program` with NUL-terminated `args` and wait for it, returning the
+/// child status or a negative errno.
+pub fn process_run(program: str, args: str) -> i32 {
+  i32 pid = spawn(program, args);
+  if pid <= 0 {
+    return pid;
+  }
+  return wait(pid);
+}
+
 /// Wall-clock Unix epoch seconds (CLOCK_REALTIME), or negative errno.
 pub fn wall_time_secs() -> i64 {
   return os_wall_time_secs();
@@ -74,4 +154,662 @@ pub fn wall_time_secs() -> i64 {
 /// Wall-clock Unix epoch nanoseconds (CLOCK_REALTIME), or negative errno.
 pub fn wall_time_ns() -> i64 {
   return os_wall_time_ns();
+}
+
+// ---- raw file descriptors, metadata, links, directories, and processes ----
+
+/// Raw descriptor open flags (low two bits select access mode).
+pub const OPEN_RDONLY: i32 = 1;
+pub const OPEN_WRONLY: i32 = 2;
+pub const OPEN_RDWR: i32 = 3;
+pub const OPEN_CREATE: i32 = 4;
+pub const OPEN_TRUNC: i32 = 8;
+pub const OPEN_APPEND: i32 = 16;
+pub const OPEN_EXCL: i32 = 32;
+
+/// File kind values reported by `FileStat`.
+pub const KIND_UNKNOWN: i32 = 0;
+pub const KIND_REGULAR: i32 = 1;
+pub const KIND_DIRECTORY: i32 = 2;
+pub const KIND_SYMLINK: i32 = 3;
+pub const KIND_FIFO: i32 = 4;
+pub const KIND_SOCKET: i32 = 5;
+pub const KIND_CHAR: i32 = 6;
+pub const KIND_BLOCK: i32 = 7;
+
+/// Maximum bytes accepted by a single `fd_read` call (16 MiB).
+pub const FD_READ_MAX: i32 = 16777216;
+/// Maximum total name bytes returned by `list_dir` (256 KiB).
+pub const DIR_LIST_MAX: i32 = 262144;
+
+/// Owned raw file descriptor handle. Callers must invoke `fd_close` exactly
+/// once for every successful open/pipe; descriptors are not implicitly
+/// dropped because `close` reports errors and Lore drop bodies are infallible.
+pub struct Fd {
+  fd: i32,
+}
+
+/// Wrap a raw descriptor (for example `0`/`1`/`2`).
+pub fn fd_wrap(fd: i32) -> Fd {
+  return Fd(fd);
+}
+
+/// Raw descriptor value (`>= 0` when open, negative errno on open failure).
+pub fn fd_raw(f: Fd) -> i32 {
+  return f.fd;
+}
+
+/// True when the descriptor value is non-negative.
+pub fn fd_is_open(f: Fd) -> bool {
+  return f.fd >= 0;
+}
+
+/// Open `path` with `flags` (`OPEN_*`, mode 0644, always close-on-exec).
+/// Returns the new descriptor or a negative errno in `Fd.fd`.
+pub fn fd_open(path: str, flags: i32) -> Fd {
+  return Fd(os_fd_open(path, flags));
+}
+
+/// Open an existing file for reading.
+pub fn fd_open_read(path: str) -> Fd {
+  return fd_open(path, OPEN_RDONLY);
+}
+
+/// Create/truncate a file for writing.
+pub fn fd_open_write(path: str) -> Fd {
+  return fd_open(path, OPEN_WRONLY | OPEN_CREATE | OPEN_TRUNC);
+}
+
+/// Create/append a file for writing.
+pub fn fd_open_append(path: str) -> Fd {
+  return fd_open(path, OPEN_WRONLY | OPEN_CREATE | OPEN_APPEND);
+}
+
+/// Open/create a file for reading and writing.
+pub fn fd_open_rw(path: str) -> Fd {
+  return fd_open(path, OPEN_RDWR | OPEN_CREATE);
+}
+
+/// Close `f`. Returns 0 or a negative errno.
+pub fn fd_close(f: Fd) -> i32 {
+  return os_fd_close(f.fd);
+}
+
+/// Result of a raw `fd_read` call: `status` is the byte count (`0` at EOF)
+/// or a negative errno; `data` contains exactly `status` bytes on success.
+pub struct FdRead {
+  status: i32,
+  data: str,
+}
+
+/// Read up to `max` bytes from `f` without buffering or retrying short reads.
+pub fn fd_read(f: Fd, max: i32) -> FdRead {
+  str raw = os_fd_read(f.fd, max);
+  if str_len(raw) < 4usize {
+    return FdRead(-22, "");
+  }
+  i32 status = get_i32_le(raw, 0usize);
+  if status <= 0 {
+    return FdRead(status, "");
+  }
+  if (status as usize) + 4usize > str_len(raw) {
+    return FdRead(-22, "");
+  }
+  return FdRead(status, text::slice(raw, 4usize, status as usize));
+}
+
+/// Write one chunk to `f` (single write; may be short). Returns bytes written
+/// or a negative errno.
+pub fn fd_write(f: Fd, data: str) -> i64 {
+  return os_fd_write(f.fd, data);
+}
+
+/// Write all bytes of `data` to `f`, retrying short writes. Returns the total
+/// byte count or a negative errno.
+pub fn fd_write_all(f: Fd, data: str) -> i64 {
+  usize total = str_len(data);
+  usize done = 0usize;
+  while done < total {
+    str rest = text::slice(data, done, total - done);
+    i64 n = os_fd_write(f.fd, rest);
+    if n < 0i64 {
+      return n;
+    }
+    if n == 0i64 {
+      return -5i64;
+    }
+    done = done + (n as usize);
+  }
+  return total as i64;
+}
+
+/// Seek `f` to an absolute byte offset. Returns the new offset or -errno.
+pub fn fd_seek_set(f: Fd, offset: i64) -> i64 {
+  return os_fd_seek_set(f.fd, offset);
+}
+
+/// Seek `f` relative to the current offset. Returns the new offset or -errno.
+pub fn fd_seek_cur(f: Fd, offset: i64) -> i64 {
+  return os_fd_seek_cur(f.fd, offset);
+}
+
+/// Seek `f` relative to the end. Returns the new offset or -errno.
+pub fn fd_seek_end(f: Fd, offset: i64) -> i64 {
+  return os_fd_seek_end(f.fd, offset);
+}
+
+/// Truncate/extend an open descriptor to `size`. Returns 0 or -errno.
+pub fn fd_truncate(f: Fd, size: i64) -> i32 {
+  return os_fd_truncate(f.fd, size);
+}
+
+/// Change permissions of an open descriptor (`mode & 07777`).
+pub fn fd_chmod(f: Fd, mode: i32) -> i32 {
+  return os_fchmod(f.fd, mode);
+}
+
+/// Packed filesystem metadata returned by `stat`, `lstat`, and `fd_stat`.
+pub struct FileStat {
+  status: i32,
+  kind: i32,
+  mode: u32,
+  uid: u32,
+  gid: u32,
+  nlink: u32,
+  size: i64,
+  mtime_sec: i64,
+}
+
+fn empty_stat(status: i32) -> FileStat {
+  return FileStat(status, 0, 0u32, 0u32, 0u32, 0u32, 0i64, 0i64);
+}
+
+fn decode_stat(raw: str) -> FileStat {
+  if str_len(raw) < 40usize {
+    return empty_stat(-22);
+  }
+  i32 status = get_i32_le(raw, 0usize);
+  if status != 0 {
+    return empty_stat(status);
+  }
+  return FileStat(0,
+                  get_i32_le(raw, 4usize),
+                  get_u32_le(raw, 8usize),
+                  get_u32_le(raw, 12usize),
+                  get_u32_le(raw, 16usize),
+                  get_u32_le(raw, 20usize),
+                  get_i64_le(raw, 24usize),
+                  get_i64_le(raw, 32usize));
+}
+
+/// Metadata for an open descriptor.
+pub fn fd_stat(f: Fd) -> FileStat {
+  return decode_stat(os_fd_stat(f.fd));
+}
+
+/// Metadata for a path (follows symlinks).
+pub fn stat(path: str) -> FileStat {
+  return decode_stat(os_stat(path));
+}
+
+/// Metadata for a path without following a final symlink.
+pub fn lstat(path: str) -> FileStat {
+  return decode_stat(os_lstat(path));
+}
+
+/// Truncate/extend a regular file by path. Returns 0 or -errno.
+pub fn truncate(path: str, size: i64) -> i32 {
+  return os_truncate(path, size);
+}
+
+/// Change permissions of a path (`mode & 07777`). Returns 0 or -errno.
+pub fn chmod(path: str, mode: i32) -> i32 {
+  return os_chmod(path, mode);
+}
+
+/// Create symlink `link_path` pointing at `target`. Returns 0 or -errno.
+pub fn symlink(target: str, link_path: str) -> i32 {
+  return os_symlink(target, link_path);
+}
+
+/// Result of `readlink`: `status` is target length or negative errno.
+pub struct LinkRead {
+  status: i32,
+  target: str,
+}
+
+/// Read the target of symlink `path` without following it.
+pub fn readlink(path: str) -> LinkRead {
+  str raw = os_readlink(path);
+  if str_len(raw) < 4usize {
+    return LinkRead(-22, "");
+  }
+  i32 status = get_i32_le(raw, 0usize);
+  if status <= 0 {
+    return LinkRead(status, "");
+  }
+  if (status as usize) + 4usize > str_len(raw) {
+    return LinkRead(-22, "");
+  }
+  return LinkRead(status, text::slice(raw, 4usize, status as usize));
+}
+
+/// Directory names (excluding `.` and `..`) with status; names are
+/// NUL-separated in `data` and bounded by `DIR_LIST_MAX`.
+pub struct DirListing {
+  status: i32,
+  data: str,
+}
+
+/// List directory entries. On error `status` is negative errno.
+pub fn list_dir(path: str) -> DirListing {
+  str raw = os_list_dir(path);
+  if str_len(raw) < 4usize {
+    return DirListing(-22, "");
+  }
+  i32 status = get_i32_le(raw, 0usize);
+  if status != 0 {
+    return DirListing(status, "");
+  }
+  return DirListing(0, text::slice(raw, 4usize, str_len(raw) - 4usize));
+}
+
+/// Number of entries in a successful directory listing.
+pub fn dir_count(listing: DirListing) -> i32 {
+  if listing.status != 0 { return 0; }
+  usize n = str_len(listing.data);
+  usize pos = 0usize;
+  i32 count = 0;
+  while pos < n {
+    while pos < n && listing.data[pos] != 0u8 {
+      pos = pos + 1usize;
+    }
+    if pos < n {
+      count = count + 1;
+      pos = pos + 1usize;
+    }
+  }
+  return count;
+}
+
+/// Entry name at `index` (0-based), or "" when out of range.
+pub fn dir_name(listing: DirListing, index: i32) -> str {
+  if listing.status != 0 || index < 0 { return ""; }
+  usize n = str_len(listing.data);
+  usize pos = 0usize;
+  i32 seen = 0;
+  while pos < n {
+    usize start = pos;
+    while pos < n && listing.data[pos] != 0u8 {
+      pos = pos + 1usize;
+    }
+    if pos >= n { return ""; }
+    if seen == index {
+      return text::slice(listing.data, start, pos - start);
+    }
+    seen = seen + 1;
+    pos = pos + 1usize;
+  }
+  return "";
+}
+
+fn join_path(dir: str, name: str) -> str {
+  usize n = str_len(dir);
+  if n > 0usize && dir[n - 1usize] == 47u8 {
+    return str_concat(dir, name);
+  }
+  return str_concat(str_concat(dir, "/"), name);
+}
+
+/// Remove a file, symlink, or directory tree recursively. Refuses "" and "/".
+pub fn remove_tree(path: str) -> i32 {
+  if path == "" || path == "/" {
+    return -22;
+  }
+  FileStat st = lstat(path);
+  if st.status != 0 {
+    return st.status;
+  }
+  if st.kind != KIND_DIRECTORY {
+    return file_remove(path);
+  }
+  DirListing listing = list_dir(path);
+  if listing.status != 0 {
+    return listing.status;
+  }
+  i32 n = dir_count(listing);
+  i32 i = 0;
+  while i < n {
+    str child = join_path(path, dir_name(listing, i));
+    i32 rc = remove_tree(child);
+    if rc != 0 {
+      return rc;
+    }
+    i = i + 1;
+  }
+  return rmdir(path);
+}
+
+/// Raw NUL-separated environment blob (bounded by 256 KiB on native builds).
+pub fn env_raw() -> str {
+  return os_env_raw();
+}
+
+/// Environment overrides applied to a child process without mutating the
+/// parent environment. Invalid names or embedded NUL bytes set `invalid`.
+pub struct EnvOverrides {
+  data: str,
+  count: i32,
+  invalid: bool,
+}
+
+/// Empty override set (child inherits the parent environment).
+pub fn env_overrides_new() -> EnvOverrides {
+  return EnvOverrides("", 0, false);
+}
+
+fn has_byte(s: str, target: u8) -> bool {
+  usize n = str_len(s);
+  usize i = 0usize;
+  while i < n {
+    if s[i] == target { return true; }
+    i = i + 1usize;
+  }
+  return false;
+}
+
+fn valid_env_name(name: str) -> bool {
+  if str_len(name) == 0usize { return false; }
+  return !has_byte(name, 61u8) && !has_byte(name, 0u8);
+}
+
+/// Set or replace `name` with `value` in the child environment.
+pub fn env_overrides_set(e: EnvOverrides, name: str, value: str) -> EnvOverrides {
+  if e.invalid || !valid_env_name(name) || has_byte(value, 0u8) {
+    return EnvOverrides(e.data, e.count, true);
+  }
+  str out = e.data;
+  out = append_i32_le(out, str_len(name) as i32);
+  out = append_i32_le(out, str_len(value) as i32);
+  out = str_concat(out, name);
+  out = str_concat(out, value);
+  return EnvOverrides(out, e.count + 1, false);
+}
+
+/// Remove `name` from the child environment.
+pub fn env_overrides_unset(e: EnvOverrides, name: str) -> EnvOverrides {
+  if e.invalid || !valid_env_name(name) {
+    return EnvOverrides(e.data, e.count, true);
+  }
+  str out = e.data;
+  out = append_i32_le(out, str_len(name) as i32);
+  out = append_i32_le(out, -1);
+  out = str_concat(out, name);
+  return EnvOverrides(out, e.count + 1, false);
+}
+
+fn env_record_offset(data: str, index: i32) -> usize {
+  usize pos = 0usize;
+  i32 i = 0;
+  while i < index {
+    i32 klen = get_i32_le(data, pos);
+    i32 vlen = get_i32_le(data, pos + 4usize);
+    pos = pos + 8usize + klen as usize;
+    if vlen >= 0 { pos = pos + vlen as usize; }
+    i = i + 1;
+  }
+  return pos;
+}
+
+fn env_record_key(data: str, off: usize) -> str {
+  i32 klen = get_i32_le(data, off);
+  return text::slice(data, off + 8usize, klen as usize);
+}
+
+fn env_record_value(data: str, off: usize) -> str {
+  i32 klen = get_i32_le(data, off);
+  i32 vlen = get_i32_le(data, off + 4usize);
+  if vlen < 0 { return ""; }
+  return text::slice(data, off + 8usize + klen as usize, vlen as usize);
+}
+
+fn env_record_unset(data: str, off: usize) -> bool {
+  return get_i32_le(data, off + 4usize) < 0;
+}
+
+fn env_record_find_key(data: str, count: i32, key: str) -> i32 {
+  i32 last = -1;
+  i32 i = 0;
+  while i < count {
+    usize off = env_record_offset(data, i);
+    if (off + 8usize) <= str_len(data) &&
+       env_record_key(data, off) == key {
+      last = i;
+    }
+    i = i + 1;
+  }
+  return last;
+}
+
+fn env_base_has_key(base: str, key: str) -> bool {
+  usize n = str_len(base);
+  usize pos = 0usize;
+  while pos < n {
+    if base[pos] == 0u8 {
+      pos = pos + 1usize;
+      continue;
+    }
+    usize start = pos;
+    while pos < n && base[pos] != 0u8 {
+      pos = pos + 1usize;
+    }
+    usize eq = start;
+    while eq < pos && base[eq] != 61u8 {
+      eq = eq + 1usize;
+    }
+    if eq < pos && text::slice(base, start, eq - start) == key {
+      return true;
+    }
+  }
+  return false;
+}
+
+/// Apply overrides to a raw NUL-separated environment blob (last override
+/// wins; unset removes a key). Returns the merged raw environment blob.
+pub fn env_apply(base: str, ov: EnvOverrides) -> str {
+  if ov.invalid {
+    return "";
+  }
+  str out = "";
+  usize n = str_len(base);
+  usize pos = 0usize;
+  while pos < n {
+    if base[pos] == 0u8 {
+      pos = pos + 1usize;
+      continue;
+    }
+    usize start = pos;
+    while pos < n && base[pos] != 0u8 {
+      pos = pos + 1usize;
+    }
+    usize eq = start;
+    while eq < pos && base[eq] != 61u8 {
+      eq = eq + 1usize;
+    }
+    if eq < pos {
+      str key = text::slice(base, start, eq - start);
+      i32 hit = env_record_find_key(ov.data, ov.count, key);
+      if hit < 0 {
+        out = str_concat(out, text::slice(base, start, pos - start));
+        out = str_concat(out, encoding::byte_to_str(0u8));
+      } else {
+        usize off = env_record_offset(ov.data, hit);
+        if !env_record_unset(ov.data, off) {
+          str value = env_record_value(ov.data, off);
+          out = str_concat(out, key);
+          out = str_concat(out, encoding::byte_to_str(61u8));
+          out = str_concat(out, value);
+          out = str_concat(out, encoding::byte_to_str(0u8));
+        }
+      }
+    } else if pos > start {
+      out = str_concat(out, text::slice(base, start, pos - start));
+      out = str_concat(out, encoding::byte_to_str(0u8));
+    }
+  }
+  i32 i = 0;
+  while i < ov.count {
+    usize off = env_record_offset(ov.data, i);
+    str key = env_record_key(ov.data, off);
+    if env_record_find_key(ov.data, ov.count, key) == i &&
+       !env_base_has_key(base, key) &&
+       !env_record_unset(ov.data, off) {
+      str value = env_record_value(ov.data, off);
+      out = str_concat(out, key);
+      out = str_concat(out, encoding::byte_to_str(61u8));
+      out = str_concat(out, value);
+      out = str_concat(out, encoding::byte_to_str(0u8));
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Pipe pair returned by `pipe()`: both ends are close-on-exec.
+pub struct Pipe {
+  status: i32,
+  read_fd: Fd,
+  write_fd: Fd,
+}
+
+/// Create a close-on-exec pipe.
+pub fn pipe() -> Pipe {
+  i64 raw = os_pipe();
+  if raw < 0i64 {
+    i32 st = 0i32 - ((0i64 - raw) as i32);
+    return Pipe(st, Fd(-1), Fd(-1));
+  }
+  u64 bits = raw as u64;
+  i32 w = (bits & 4294967295u64) as i32;
+  i32 r = (bits >> 32u64) as i32;
+  return Pipe(0, Fd(r), Fd(w));
+}
+
+/// Spawn with full I/O/cwd/environment control. `stdin_fd`/`stdout_fd`/
+/// `stderr_fd` use `-1` for inherit or a descriptor to `dup2` in the child.
+/// No shell is involved; exec errors are reported through a close-on-exec
+/// pipe before returning. Returns child pid or negative errno.
+pub fn spawn_ex(program: str, args: str, stdin_fd: i32, stdout_fd: i32,
+                stderr_fd: i32, work_dir: str, ov: EnvOverrides) -> i32 {
+  if ov.invalid {
+    return -22;
+  }
+  bool use_env = ov.count > 0;
+  str env_data = "";
+  if use_env {
+    env_data = env_apply(env_raw(), ov);
+  }
+  str spec = "";
+  spec = append_i32_le(spec, stdin_fd);
+  spec = append_i32_le(spec, stdout_fd);
+  spec = append_i32_le(spec, stderr_fd);
+  spec = append_i32_le(spec, str_len(work_dir) as i32);
+  spec = append_i32_le(spec, str_len(args) as i32);
+  spec = append_i32_le(spec, str_len(env_data) as i32);
+  if use_env {
+    spec = append_i32_le(spec, 1);
+  } else {
+    spec = append_i32_le(spec, 0);
+  }
+  spec = str_concat(spec, work_dir);
+  spec = str_concat(spec, env_data);
+  spec = str_concat(spec, args);
+  return os_spawn_ex(program, spec);
+}
+
+/// Spawn with descriptor redirection and inherited cwd/environment.
+pub fn spawn_io(program: str, args: str, stdin_fd: i32, stdout_fd: i32,
+                stderr_fd: i32) -> i32 {
+  return spawn_ex(program, args, stdin_fd, stdout_fd, stderr_fd, "",
+                  env_overrides_new());
+}
+
+/// Spawn in `cwd` with inherited descriptors/environment.
+pub fn spawn_in(program: str, args: str, work_dir: str) -> i32 {
+  return spawn_ex(program, args, -1, -1, -1, work_dir, env_overrides_new());
+}
+
+/// Spawn with environment overrides and inherited descriptors/cwd.
+pub fn spawn_with_env(program: str, args: str, ov: EnvOverrides) -> i32 {
+  return spawn_ex(program, args, -1, -1, -1, "", ov);
+}
+
+/// Spawn and wait with full I/O/cwd/environment control.
+pub fn process_run_ex(program: str, args: str, stdin_fd: i32,
+                      stdout_fd: i32, stderr_fd: i32, work_dir: str,
+                      ov: EnvOverrides) -> i32 {
+  i32 pid = spawn_ex(program, args, stdin_fd, stdout_fd, stderr_fd, work_dir, ov);
+  if pid <= 0 {
+    return pid;
+  }
+  return wait(pid);
+}
+
+
+fn get_u32_le(s: str, off: usize) -> u32 {
+  u32 v = 0u32;
+  usize i = 0usize;
+  while i < 4usize {
+    if off + i < str_len(s) {
+      u32 shift = (i * 8usize) as u32;
+      v = v | ((s[off + i] as u32) << shift);
+    }
+    i = i + 1usize;
+  }
+  return v;
+}
+
+fn get_i32_le(s: str, off: usize) -> i32 {
+  if off + 4usize > str_len(s) {
+    return -22;
+  }
+  return (s[off] as i32) |
+         ((s[off + 1usize] as i32) << 8) |
+         ((s[off + 2usize] as i32) << 16) |
+         ((s[off + 3usize] as i32) << 24);
+}
+
+fn get_u64_le(s: str, off: usize) -> u64 {
+  u64 v = 0u64;
+  usize i = 0usize;
+  while i < 8usize {
+    if off + i < str_len(s) {
+      u64 shift = (i * 8usize) as u64;
+      v = v | ((s[off + i] as u64) << shift);
+    }
+    i = i + 1usize;
+  }
+  return v;
+}
+
+fn get_i64_le(s: str, off: usize) -> i64 {
+  if off + 8usize > str_len(s) {
+    return 0i64;
+  }
+  return (s[off] as i64) |
+         ((s[off + 1usize] as i64) << 8) |
+         ((s[off + 2usize] as i64) << 16) |
+         ((s[off + 3usize] as i64) << 24) |
+         ((s[off + 4usize] as i64) << 32) |
+         ((s[off + 5usize] as i64) << 40) |
+         ((s[off + 6usize] as i64) << 48) |
+         ((s[off + 7usize] as i64) << 56);
+}
+
+fn append_i32_le(out: str, v: i32) -> str {
+  str t = str_concat(out, encoding::byte_to_str((v & 255) as u8));
+  t = str_concat(t, encoding::byte_to_str(((v >> 8) & 255) as u8));
+  t = str_concat(t, encoding::byte_to_str(((v >> 16) & 255) as u8));
+  t = str_concat(t, encoding::byte_to_str(((v >> 24) & 255) as u8));
+  return t;
 }

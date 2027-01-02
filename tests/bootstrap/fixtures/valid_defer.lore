@@ -1,0 +1,12 @@
+fn cleanup() {
+  defer { print_str("a"); }
+  defer { print_str("b"); }
+  print_str("x");
+}
+fn main() -> i32 {
+  defer { print_str("one"); }
+  defer { print_str("two"); }
+  print_str("body");
+  cleanup();
+  return 0;
+}

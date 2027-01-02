@@ -40,6 +40,40 @@ pub fn sleep_micros(us: i64) -> bool {
   return sleep_ns(us * 1000i64);
 }
 
+/// Arm a `Timer` handle for `ms` milliseconds (negative delays trap `R0006`).
+pub fn timer_arm_millis(t: Timer, ms: i64) -> bool {
+  return timer_arm(t, ms * 1000000i64);
+}
+
+/// Arm a `Timer` handle for `us` microseconds.
+pub fn timer_arm_micros(t: Timer, us: i64) -> bool {
+  return timer_arm(t, us * 1000i64);
+}
+
+/// Cancel and destroy an idle timer in one call; returns true only when both
+/// operations succeed.
+pub fn timer_cancel_destroy(t: Timer) -> bool {
+  bool cancel_ok = timer_cancel(t);
+  bool destroy_ok = timer_destroy(t);
+  return cancel_ok && destroy_ok;
+}
+
+/// Wait for `t` to become idle (armed timers fire and callbacks complete).
+pub fn timer_wait(t: Timer) -> bool {
+  return timer_join(t);
+}
+
+/// Timed wait for `t` to become idle; returns false on timeout and leaves
+/// an armed timer armed. Negative timeouts trap `R0006`.
+pub fn timer_wait_timeout_millis(t: Timer, ms: i64) -> bool {
+  return timer_join_timeout(t, ms * 1000000i64);
+}
+
+/// Timed wait for `t` to become idle for `us` microseconds.
+pub fn timer_wait_timeout_micros(t: Timer, us: i64) -> bool {
+  return timer_join_timeout(t, us * 1000i64);
+}
+
 /// Current monotonic clock reading in nanoseconds.
 pub fn now_ns() -> i64 {
   return monotonic_ns();

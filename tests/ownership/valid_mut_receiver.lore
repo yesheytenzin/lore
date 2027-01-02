@@ -1,0 +1,15 @@
+// expect-exit: 0
+// Exclusive-borrow receiver (`mut self`) on a mutable local place is valid.
+struct Counter { x: i32 }
+trait Bump { fn bump() -> i32; }
+impl Bump for Counter {
+  fn bump(mut self: Counter) -> i32 {
+    self.x = self.x + 1;
+    return self.x;
+  }
+}
+fn main() -> i32 {
+  Counter c = Counter(1);
+  print_i32(c.bump()); print_nl();
+  return 0;
+}

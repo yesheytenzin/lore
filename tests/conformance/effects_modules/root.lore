@@ -1,0 +1,15 @@
+// test: service/provider names resolve across module imports and aliases
+// expect: ok
+import svc;
+import prov;
+
+fn use_fixed() -> i64 provide { svc::Clock = prov::FixedClock } {
+  return svc::Clock::now();
+}
+
+fn main() -> i32 {
+  if use_fixed() != 42 {
+    return 1;
+  }
+  return 0;
+}

@@ -1,0 +1,7 @@
+fn g(x: i32) -> bool {
+  return x > 0;
+}
+
+fn f(x: i32) -> i32 requires g(x) {
+  return x;
+}

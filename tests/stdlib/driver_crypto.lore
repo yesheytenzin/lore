@@ -19,5 +19,42 @@ fn main() -> i32 {
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "hello"));
   print_nl();
+  // Incremental SHA-256 and HMAC-SHA256 match one-shot digests across splits.
+  crypto::Sha256State st = crypto::sha256_init();
+  st = crypto::sha256_update(st, "ab");
+  st = crypto::sha256_update(st, "c");
+  assert(crypto::sha256_final_hex(st) == crypto::sha256_hex("abc"));
+  assert(encoding::hex_encode(crypto::sha256_final(st)) == crypto::sha256_hex("abc"));
+  str nist = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+  crypto::Sha256State st2 = crypto::sha256_init();
+  st2 = crypto::sha256_update(st2, "abcdbcde");
+  st2 = crypto::sha256_update(st2, "cdefdefg");
+  st2 = crypto::sha256_update(st2, "efghfghi");
+  st2 = crypto::sha256_update(st2, "ghijhijk");
+  st2 = crypto::sha256_update(st2, "ijkljklm");
+  st2 = crypto::sha256_update(st2, "klmnlmno");
+  st2 = crypto::sha256_update(st2, "mnopnopq");
+  assert(crypto::sha256_final_hex(st2) == crypto::sha256_hex(nist));
+  crypto::Sha256State st3 = crypto::sha256_update(crypto::sha256_init(), "");
+  assert(crypto::sha256_final_hex(st3) == crypto::sha256_hex(""));
+  // A 65-byte chunk split covers a full block plus one buffered byte.
+  crypto::Sha256State st4 = crypto::sha256_init();
+  st4 = crypto::sha256_update(st4, "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef!");
+  assert(crypto::sha256_final_hex(st4) ==
+         crypto::sha256_hex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef!"));
+
+  crypto::HmacSha256State hs = crypto::hmac_sha256_init("key");
+  hs = crypto::hmac_sha256_update(hs, "The quick brown ");
+  hs = crypto::hmac_sha256_update(hs, "fox jumps over the lazy dog");
+  assert(crypto::hmac_sha256_final_hex(hs) ==
+         crypto::hmac_sha256_hex("key", "The quick brown fox jumps over the lazy dog"));
+  assert(encoding::hex_encode(crypto::hmac_sha256_final(hs)) ==
+         crypto::hmac_sha256_hex("key", "The quick brown fox jumps over the lazy dog"));
+  str longkey = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  crypto::HmacSha256State hl = crypto::hmac_sha256_update(
+    crypto::hmac_sha256_init(longkey), "hello");
+  assert(crypto::hmac_sha256_final_hex(hl) ==
+         crypto::hmac_sha256_hex(longkey, "hello"));
+
   return 0;
 }

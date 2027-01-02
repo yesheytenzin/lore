@@ -1,0 +1,40 @@
+import std::os;
+import std::json;
+import std::hash;
+extern "lang" fn print_u64(x: u64);
+extern "lang" fn print_str(s: str);
+extern "lang" fn print_nl();
+
+fn parse_u64(s: str) -> u64 {
+  u64 v = 0u64;
+  usize i = 0usize;
+  usize n = str_len(s);
+  while (i < n) {
+    u8 c = s[i];
+    v = v * 10u64 + ((c as u64) - 48u64);
+    i = i + 1usize;
+  }
+  return v;
+}
+
+fn main() -> i32 {
+  str doc = os::arg(1);
+  u64 rounds = parse_u64(os::arg(2));
+  u64 total_len = 0u64;
+  u64 total_hash = 0u64;
+  u64 r = 0u64;
+  while (r < rounds) {
+    if !json::validate(doc) {
+      return 1;
+    }
+    str comp = json::compact(doc);
+    total_len = total_len + (str_len(comp) as u64);
+    total_hash = total_hash + (hash::fnv1a_32(comp) as u64);
+    r = r + 1u64;
+  }
+  print_u64(total_len);
+  print_str(" ");
+  print_u64(total_hash);
+  print_nl();
+  return 0;
+}

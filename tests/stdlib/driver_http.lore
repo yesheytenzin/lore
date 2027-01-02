@@ -1,0 +1,665 @@
+import std::http;
+import std::net;
+import std::encoding;
+import std::compress;
+import std::format;
+import std::text;
+
+
+fn repeat_char(c: u8, n: i32) -> str {
+  str unit = encoding::byte_to_str(c);
+  str chunk = "";
+  i32 i = 0;
+  while i < 256 && i < n {
+    chunk = str_concat(chunk, unit);
+    i = i + 1;
+  }
+  str out = "";
+  i32 left = n;
+  while left >= 256 {
+    out = str_concat(out, chunk);
+    left = left - 256;
+  }
+  while left > 0 {
+    out = str_concat(out, unit);
+    left = left - 1;
+  }
+  return out;
+}
+
+fn response_with_encoding(enc: str, body: str) -> http::Response {
+  str raw = "HTTP/1.1 200 OK\r\nContent-Encoding: ";
+  raw = str_concat(raw, enc);
+  raw = str_concat(raw, "\r\nContent-Length: ");
+  raw = str_concat(raw, format::i64_to_str(str_len(body) as i64));
+  raw = str_concat(raw, "\r\n\r\n");
+  raw = str_concat(raw, body);
+  return http::parse_response(raw, "GET");
+}
+
+fn main() -> i32 {
+  http::Url u0 = http::parse_url("http://127.0.0.1/");
+  assert(u0.status == http::OK);
+  assert(u0.addr == net::IPV4_LOOPBACK);
+  assert(u0.port == 80);
+  assert(u0.host == "127.0.0.1");
+  assert(u0.host_header == "127.0.0.1");
+  assert(u0.target == "/");
+
+  http::Url u1 = http::parse_url("http://127.0.0.1:8080/a/b?x=1");
+  assert(u1.status == http::OK && u1.port == 8080);
+  assert(u1.host_header == "127.0.0.1:8080");
+  assert(u1.target == "/a/b?x=1");
+
+  http::Url u2 = http::parse_url("http://127.0.0.1?x=1");
+  assert(u2.status == http::OK && u2.target == "/?x=1");
+
+  http::Url u3 = http::parse_url("HTTP://127.0.0.1:65535/p");
+  assert(u3.status == http::OK && u3.port == 65535 &&
+         u3.host_header == "127.0.0.1:65535");
+
+  assert(http::parse_url("https://127.0.0.1/").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_url("ftp://127.0.0.1/").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_url("http://example.com/").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_url("http://localhost/").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_url("http://[::1]/").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_url("http://::1/").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_url("http://user@127.0.0.1/").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_url("http://127.0.0.1/#frag").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_url("http://127.0.0.1:0/").status ==
+         http::ERR_INVALID);
+  assert(http::parse_url("http://127.0.0.1:99999/").status ==
+         http::ERR_INVALID);
+  assert(http::parse_url("http://127.0.0.1:abc/").status ==
+         http::ERR_INVALID);
+  assert(http::parse_url("http://127.0.0.1:80x/").status ==
+         http::ERR_INVALID);
+  assert(http::parse_url("127.0.0.1/").status == http::ERR_INVALID);
+  assert(http::parse_url("").status == http::ERR_INVALID);
+  assert(http::parse_url("http://127.0.0.1/a b").status ==
+         http::ERR_INVALID);
+
+  http::Request g = http::request_get("http://127.0.0.1:8080/p?q=1", 5000);
+  assert(http::request_add_header(&mut g, "X-Test", "hi") == http::OK);
+  http::BuildResult gb = http::build_request(g);
+  assert(gb.status == http::OK);
+  assert(gb.bytes ==
+         "GET /p?q=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: close\r\nX-Test: hi\r\n\r\n");
+
+  http::Request badh = http::request_get("http://127.0.0.1/", 5000);
+  assert(http::request_add_header(&mut badh, "Host", "x") ==
+         http::ERR_INVALID);
+  assert(http::request_add_header(&mut badh, "Bad Name", "x") ==
+         http::ERR_INVALID);
+  assert(http::request_add_header(&mut badh, "X-A", "x\n\r") ==
+         http::ERR_INVALID);
+  assert(http::request_add_header(&mut badh, "X-A", "ok") == http::OK);
+
+  http::Request bodyget = http::request_get("http://127.0.0.1/", 5000);
+  assert(http::request_set_body(&mut bodyget, "x") == http::OK);
+  assert(http::build_request(bodyget).status == http::ERR_INVALID);
+
+  http::Request post = http::request_post("http://127.0.0.1/echo", "abc", 5000);
+  assert(http::request_add_header(&mut post, "Content-Type", "text/plain") ==
+         http::OK);
+  http::BuildResult pb = http::build_request(post);
+  assert(pb.status == http::OK);
+  assert(pb.bytes ==
+         "POST /echo HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\r\nabc");
+
+  http::Request hd = http::request_head("http://127.0.0.1/", 5000);
+  http::BuildResult hb = http::build_request(hd);
+  assert(hb.status == http::OK);
+  assert(hb.bytes ==
+         "HEAD / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+
+  assert(http::build_request(http::request_new("PUT", "http://127.0.0.1/", 5000)).status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::build_request(http::request_new("get", "http://127.0.0.1/", 5000)).status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::build_request(http::request_get("http://127.0.0.1/", -1)).status ==
+         http::ERR_INVALID);
+  assert(http::build_request(http::request_get("http://127.0.0.1/", 65536)).status ==
+         http::ERR_INVALID);
+  assert(http::build_request(http::request_get("http://127.0.0.1/", 65535)).status ==
+         http::OK);
+
+  http::Response r0 = http::parse_response(
+      "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nX-A: one\r\n\r\nhello", "GET");
+  assert(r0.status == http::OK && r0.code == 200 && r0.minor == 1);
+  assert(r0.body == "hello");
+  assert(http::response_ok(r0) && http::response_code(r0) == 200);
+  assert(http::response_body(r0) == "hello");
+  assert(http::response_header_count(r0) == 2);
+  http::Header h0 = http::response_header_at(r0, 0);
+  assert(h0.status == http::OK && h0.name == "Content-Length" &&
+         h0.value == "5");
+  http::Header h1 = http::response_header_get(r0, "x-a");
+  assert(h1.status == http::OK && h1.name == "X-A" && h1.value == "one");
+  assert(http::response_header_get(r0, "missing").status ==
+         http::ERR_NOT_FOUND);
+  assert(http::response_header_at(r0, 2).status == http::ERR_NOT_FOUND);
+  assert(http::response_header_at(r0, -1).status == http::ERR_INVALID);
+
+  http::Response r1 = http::parse_response(
+      "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n", "HEAD");
+  assert(r1.status == http::OK && r1.code == 200 && r1.body == "");
+
+  http::Response r2 = http::parse_response(
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n6;ext=1\r\n world\r\n0\r\nX-Trailer: t\r\n\r\n",
+      "GET");
+  assert(r2.status == http::OK && r2.body == "hello world");
+  assert(http::response_header_get(r2, "transfer-encoding").value == "chunked");
+
+  http::Response r3 = http::parse_response(
+      "HTTP/1.0 200 OK\r\nX: y\r\n\r\nbody-until-eof", "GET");
+  assert(r3.status == http::OK && r3.minor == 0 &&
+         r3.body == "body-until-eof");
+
+  http::Response r4 = http::parse_response(
+      "HTTP/1.1 204 No Content\r\nContent-Length: 10\r\n\r\n", "GET");
+  assert(r4.status == http::OK && r4.code == 204 && r4.body == "");
+
+  http::Response r5 = http::parse_response(
+      "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1/next\r\nContent-Length: 0\r\n\r\n",
+      "GET");
+  assert(r5.status == http::OK && r5.code == 302 &&
+         http::response_header_get(r5, "location").value ==
+         "http://127.0.0.1/next");
+
+  assert(http::parse_response(
+      "HTTP/2.0 200 OK\r\nContent-Length: 0\r\n\r\n", "GET").status ==
+      http::ERR_PROTOCOL);
+  assert(http::parse_response("HTTP/1.1 200", "GET").status ==
+         http::ERR_PROTOCOL);
+  assert(http::parse_response(
+      "HTTP/1.1 200 OK\r\nNoColon\r\n\r\n", "GET").status ==
+      http::ERR_PROTOCOL);
+  assert(http::parse_response(
+      "HTTP/1.1 200 OK\r\n folded\r\n\r\n", "GET").status ==
+      http::ERR_PROTOCOL);
+  assert(http::parse_response(
+      "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na",
+      "GET").status == http::ERR_PROTOCOL);
+  assert(http::parse_response(
+      "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n",
+      "GET").status == http::ERR_PROTOCOL);
+  assert(http::parse_response(
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\n\r\n", "GET").status ==
+      http::ERR_UNSUPPORTED);
+  assert(http::parse_response(
+      "HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n", "GET").status ==
+      http::ERR_TOO_LARGE);
+  assert(http::parse_response(
+      "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc", "GET").status ==
+      http::ERR_PROTOCOL);
+  assert(http::parse_response(
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n\r\n",
+      "GET").status == http::ERR_PROTOCOL);
+  assert(http::parse_response(
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1048577\r\n",
+      "GET").status == http::ERR_TOO_LARGE);
+  assert(http::parse_response(
+      "HTTP/1.1 100 Continue\r\n\r\n", "GET").status ==
+      http::ERR_UNSUPPORTED);
+
+  // Server request parser offline cases.
+  http::ServerRequest sq = http::parse_request(
+      "GET /a/b?x=1 HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nX-A: one\r\n\r\n");
+  assert(sq.status == http::OK && sq.method == "GET");
+  assert(sq.target == "/a/b?x=1" && sq.path == "/a/b");
+  assert(sq.minor == 1 && sq.body == "" && sq.keep_alive);
+  assert(sq.headers == "Host: 127.0.0.1:8080\nX-A: one\n");
+  http::Header sh = http::request_header_get(sq, "x-a");
+  assert(sh.status == http::OK && sh.name == "X-A" && sh.value == "one");
+  assert(http::request_header_get(sq, "missing").status ==
+         http::ERR_NOT_FOUND);
+  assert(http::header_get(sq.headers, "Host").value == "127.0.0.1:8080");
+  assert(http::header_get("Host: x\n", "host").value == "x");
+  assert(http::header_get("Host: x", "host").status == http::ERR_INVALID);
+
+  http::ServerRequest qp = http::parse_request(
+      "POST /e HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello");
+  assert(qp.status == http::OK && qp.method == "POST" && qp.path == "/e");
+  assert(qp.body == "hello" && !qp.keep_alive);
+  assert(http::request_header_get(qp, "content-length").value == "5");
+
+  http::ServerRequest qc = http::parse_request(
+      "POST /c HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n5;x=y\r\nhello\r\n0\r\nX-T: t\r\n\r\n");
+  assert(qc.status == http::OK && qc.body == "hello" && qc.keep_alive);
+
+  http::ServerRequest q10 = http::parse_request("GET / HTTP/1.0\r\n\r\n");
+  assert(q10.status == http::OK && q10.minor == 0 && !q10.keep_alive);
+  http::ServerRequest q10k = http::parse_request(
+      "GET / HTTP/1.0\r\nConnection: keep-alive\r\n\r\n");
+  assert(q10k.status == http::OK && q10k.keep_alive);
+  http::ServerRequest qurl = http::parse_request(
+      "GET /r?u=http://x HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+  assert(qurl.status == http::OK && qurl.path == "/r");
+
+  assert(http::parse_request("").status == http::ERR_PROTOCOL);
+  assert(http::parse_request("GET / HTTP/1.1\nHost: x\n\n").status ==
+         http::ERR_PROTOCOL);
+  assert(http::parse_request("GET  / HTTP/1.1\r\nHost: x\r\n\r\n").status ==
+         http::ERR_PROTOCOL);
+  assert(http::parse_request("GET / HTTP/2.0\r\nHost: x\r\n\r\n").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_request(
+      "GET / HTTP/1.1\r\nHost: x\r\nBad Header\r\n\r\n").status ==
+         http::ERR_PROTOCOL);
+  assert(http::parse_request(
+      "GET / HTTP/1.1\r\nHost: x\r\n folded: y\r\n\r\n").status ==
+         http::ERR_PROTOCOL);
+  assert(http::parse_request(
+      "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na").status ==
+         http::ERR_PROTOCOL);
+  assert(http::parse_request(
+      "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\n").status ==
+         http::ERR_PROTOCOL);
+  assert(http::parse_request(
+      "GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n").status ==
+         http::ERR_PROTOCOL);
+  assert(http::parse_request(
+      "GET / HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n").status ==
+         http::ERR_PROTOCOL);
+  assert(http::parse_request("GET / HTTP/1.1\r\n\r\n").status ==
+         http::ERR_PROTOCOL);
+  assert(http::parse_request(
+      "GET / HTTP/1.1\r\nHost: [::1]\r\n\r\n").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_request(
+      "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: abc\r\n\r\n").status ==
+         http::ERR_PROTOCOL);
+  assert(http::parse_request(
+      "GET / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_request(
+      "GET / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n\r\n").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_request(
+      "GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\n\r\n").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_request(
+      "GET https://127.0.0.1/ HTTP/1.1\r\nHost: x\r\n\r\n").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_request(
+      "OPTIONS * HTTP/1.1\r\nHost: x\r\n\r\n").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_request(
+      "GET / HTTP/1.1\r\nHost: x\r\nConnection: close, keep-alive\r\n\r\n").status ==
+         http::ERR_PROTOCOL);
+  assert(http::parse_request(
+      "GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1048577\r\n\r\n").status ==
+         http::ERR_TOO_LARGE);
+  assert(http::parse_request(
+      "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n\r\n").status ==
+         http::ERR_PROTOCOL);
+  assert(http::parse_request(
+      "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n1048577\r\n").status ==
+         http::ERR_TOO_LARGE);
+  assert(http::parse_request(
+      "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\n\r\nabc").status ==
+         http::ERR_PROTOCOL);
+  str bigline = str_concat("GET / HTTP/1.1\r\nHost: x\r\nX-Big: ",
+                           repeat_char(97u8, 17000));
+  bigline = str_concat(bigline, "\r\n\r\n");
+  assert(http::parse_request(bigline).status == http::ERR_TOO_LARGE);
+  str manyhdr = "GET / HTTP/1.1\r\nHost: x\r\n";
+  i32 hi = 0;
+  while hi < 256 {
+    manyhdr = str_concat(manyhdr, "X-H: y\r\n");
+    hi = hi + 1;
+  }
+  manyhdr = str_concat(manyhdr, "\r\n");
+  assert(http::parse_request(manyhdr).status == http::ERR_TOO_LARGE);
+
+  // Server response builder offline cases.
+  http::ServerResponse sr0 = http::server_response_new(200);
+  assert(http::server_response_add_header(&mut sr0, "Content-Type",
+                                          "text/plain") == http::OK);
+  assert(http::server_response_set_body(&mut sr0, "hello") == http::OK);
+  http::BuildResult sb0 = http::build_response(sr0, "GET", false);
+  assert(sb0.status == http::OK);
+  assert(sb0.bytes ==
+         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 5\r\n\r\nhello");
+  http::BuildResult sbk = http::build_response(sr0, "GET", true);
+  assert(sbk.status == http::OK);
+  assert(sbk.bytes ==
+         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\nhello");
+  http::BuildResult sbh = http::build_response(sr0, "HEAD", false);
+  assert(sbh.status == http::OK);
+  assert(sbh.bytes ==
+         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 5\r\n\r\n");
+
+  http::ServerResponse src = http::server_response_new(200);
+  assert(http::server_response_set_body(&mut src, "hello") == http::OK);
+  assert(http::server_response_set_chunked(&mut src, true) == http::OK);
+  http::BuildResult sbc = http::build_response(src, "GET", true);
+  assert(sbc.status == http::OK);
+  assert(sbc.bytes ==
+         "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n");
+  http::ServerResponse srce = http::server_response_new(200);
+  assert(http::server_response_set_chunked(&mut srce, true) == http::OK);
+  assert(http::build_response(srce, "GET", false).bytes ==
+         "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n");
+  assert(http::build_response(src, "HEAD", false).bytes ==
+         "HTTP/1.1 200 OK\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n");
+
+  http::ServerResponse sr204 = http::server_response_new(204);
+  assert(http::build_response(sr204, "GET", false).bytes ==
+         "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+  assert(http::build_response(http::ServerResponse(204, "", "x", false),
+                              "GET", false).status == http::ERR_INVALID);
+  assert(http::build_response(http::ServerResponse(204, "", "", true),
+                              "GET", false).status == http::ERR_INVALID);
+  assert(http::build_response(http::server_response_new(199), "GET",
+                              false).status == http::ERR_INVALID);
+  assert(http::build_response(http::server_response_new(600), "GET",
+                              false).status == http::ERR_INVALID);
+  assert(http::build_response(http::server_response_new(200), "",
+                              false).status == http::ERR_INVALID);
+  assert(http::build_response(http::ServerResponse(200, "Bad\n", "", false),
+                              "GET", false).status == http::ERR_INVALID);
+  assert(http::build_response(
+      http::ServerResponse(200, "Content-Length: 1\n", "", false),
+      "GET", false).status == http::ERR_INVALID);
+  assert(http::server_response_add_header(&mut sr0, "Connection", "x") ==
+         http::ERR_INVALID);
+  assert(http::server_response_add_header(&mut sr0, "Bad Name", "x") ==
+         http::ERR_INVALID);
+  assert(http::server_response_add_header(&mut sr0, "X-A", "x\r\n") ==
+         http::ERR_INVALID);
+
+  // Server listener rejects unsupported transports/address families loudly.
+  assert(http::listen("https://127.0.0.1", 8080, 8).fd ==
+         http::ERR_UNSUPPORTED);
+  assert(http::listen("[::1]", 8080, 8).fd == http::ERR_UNSUPPORTED);
+  assert(http::listen("::1", 8080, 8).fd == http::ERR_UNSUPPORTED);
+  assert(http::listen("localhost", 8080, 8).fd == http::ERR_UNSUPPORTED);
+  assert(http::listen("127.0.0.256", 8080, 8).fd == http::ERR_INVALID);
+  assert(http::listen("127.0.0.1", 70000, 8).fd == http::ERR_INVALID);
+  assert(http::listen("127.0.0.1", 8080, -1).fd == http::ERR_INVALID);
+
+  // Optional client options validation and offline content decoding.
+  http::ClientOptions dopts = http::client_options_default();
+  assert(dopts.max_decoded_bytes == http::MAX_DECODED_BYTES);
+  assert(http::client_options_set_redirects(&mut dopts,
+      http::redirect_policy_none()) == http::OK);
+  assert(http::client_options_set_redirects(&mut dopts,
+      http::redirect_policy_same_host(0)) == http::ERR_INVALID);
+  assert(http::client_options_set_redirects(&mut dopts,
+      http::redirect_policy_same_host(9)) == http::ERR_INVALID);
+  assert(http::client_options_set_redirects(&mut dopts,
+      http::redirect_policy_new(2, true, "bad")) == http::ERR_INVALID);
+  assert(http::client_options_set_redirects(&mut dopts,
+      http::redirect_policy_new(2, true, "/ok?a")) == http::ERR_INVALID);
+  assert(http::client_options_set_redirects(&mut dopts,
+      http::redirect_policy_new(2, true, "/ok")) == http::OK);
+  assert(http::client_options_set_decode(&mut dopts, true, -1) ==
+         http::ERR_INVALID);
+  assert(http::client_options_set_decode(&mut dopts, true, 1048577) ==
+         http::ERR_INVALID);
+  assert(http::client_options_set_decode(&mut dopts, true, 5) == http::OK);
+  assert(dopts.decode_content && dopts.max_decoded_bytes == 5);
+  assert(http::client_options_set_proxy(&mut dopts, "") == http::OK);
+  assert(http::client_options_set_proxy(&mut dopts, "https://127.0.0.1:1") ==
+         http::ERR_UNSUPPORTED);
+  assert(http::client_options_set_proxy(&mut dopts, "http://localhost:1") ==
+         http::ERR_UNSUPPORTED);
+  assert(http::client_options_set_proxy(&mut dopts, "http://127.0.0.1:1/x") ==
+         http::ERR_INVALID);
+  assert(http::client_options_set_proxy(&mut dopts, "http://127.0.0.1:1?x") ==
+         http::ERR_INVALID);
+  assert(http::client_options_set_proxy(&mut dopts, "http://127.0.0.1:8080") ==
+         http::OK);
+  http::Client empty_client = http::client_default();
+  assert(http::client_fetch(&mut empty_client,
+      http::request_get("https://127.0.0.1/", 100)).status ==
+      http::ERR_UNSUPPORTED);
+
+  str gz_body = compress::gzip_compress("hello gzip");
+  http::Response gr = response_with_encoding("gzip", gz_body);
+  http::Response gd = http::decode_response_content(gr, 1024);
+  assert(gd.status == http::OK && gd.body == "hello gzip");
+  str gz_body2 = compress::gzip_compress("hello gzip 2");
+  http::Response gd2 = http::decode_response_content(
+      response_with_encoding("x-gzip", gz_body2), 1024);
+  assert(gd2.status == http::OK && gd2.body == "hello gzip 2");
+  str df_body = compress::zlib_compress("hello deflate");
+  http::Response dd = http::decode_response_content(
+      response_with_encoding("deflate", df_body), 1024);
+  assert(dd.status == http::OK && dd.body == "hello deflate");
+  http::Response di = http::decode_response_content(
+      response_with_encoding("identity", "plain"), 1024);
+  assert(di.status == http::OK && di.body == "plain");
+  assert(http::decode_response_content(
+      response_with_encoding("br", "plain"), 1024).status ==
+      http::ERR_UNSUPPORTED);
+  assert(http::decode_response_content(
+      response_with_encoding("gzip, deflate", gz_body), 1024).status ==
+      http::ERR_UNSUPPORTED);
+  assert(http::decode_response_content(
+      response_with_encoding("gzip", "notgzip"), 1024).status ==
+      http::ERR_PROTOCOL);
+  str gz_trunc = text::slice(gz_body, 0usize, str_len(gz_body) - 1usize);
+  assert(http::decode_response_content(
+      response_with_encoding("gzip", gz_trunc), 1024).status ==
+      http::ERR_PROTOCOL);
+  str gz_bad = text::slice(gz_body, 0usize, str_len(gz_body) - 4usize);
+  gz_bad = str_concat(gz_bad, encoding::byte_to_str(0u8));
+  assert(http::decode_response_content(
+      response_with_encoding("gzip", gz_bad), 1024).status ==
+      http::ERR_PROTOCOL);
+  assert(http::decode_response_content(
+      response_with_encoding("deflate", "bad"), 1024).status ==
+      http::ERR_PROTOCOL);
+  assert(http::decode_response_content(gr, 5).status ==
+         http::ERR_TOO_LARGE);
+  assert(http::decode_response_content(gr, -1).status ==
+         http::ERR_INVALID);
+  assert(http::decode_response_content(gr, 1048577).status ==
+         http::ERR_INVALID);
+  str bomb = compress::gzip_compress(repeat_char(97u8, 5000));
+  http::Response bomb_r = http::decode_response_content(
+      response_with_encoding("gzip", bomb), 1000);
+  assert(bomb_r.status == http::ERR_TOO_LARGE);
+  http::Response r204g = http::parse_response(
+      "HTTP/1.1 204 No Content\r\nContent-Encoding: gzip\r\n\r\n", "GET");
+  assert(http::decode_response_content(r204g, 100).status == http::OK);
+
+  // Offline cookie jar rules: domain, path, expiry, secure, malformed input.
+  str cu = "http://127.0.0.1/a/b";
+  http::CookieJar jar = http::cookie_jar_new();
+  assert(http::cookie_jar_count(jar, 100i64) == 0);
+  assert(http::cookie_jar_header(jar, cu, 100i64) == "");
+  assert(http::cookie_jar_store(&mut jar, cu, "sid=abc; Path=/", 100i64) ==
+         http::OK);
+  assert(http::cookie_jar_header(jar, "http://127.0.0.1/x", 100i64) ==
+         "sid=abc");
+  assert(http::cookie_jar_header(jar, "http://127.0.0.1/x", 5000i64) ==
+         "sid=abc");
+  assert(http::cookie_jar_count(jar, 5000i64) == 1);
+  assert(http::cookie_jar_store(&mut jar, cu,
+      "temp=1; Path=/; Max-Age=10", 100i64) == http::OK);
+  assert(http::cookie_jar_header(jar, "http://127.0.0.1/x", 109i64) ==
+         "sid=abc; temp=1");
+  assert(http::cookie_jar_header(jar, "http://127.0.0.1/x", 110i64) ==
+         "sid=abc");
+  assert(http::cookie_jar_store(&mut jar, cu,
+      "exp=1; Path=/; Expires=Wed, 21 Oct 2015 07:28:00 GMT", 1445412479i64) ==
+      http::OK);
+  assert(http::cookie_jar_header(jar, "http://127.0.0.1/x",
+      1445412479i64) == "sid=abc; exp=1");
+  assert(http::cookie_jar_header(jar, "http://127.0.0.1/x",
+      1445412480i64) == "sid=abc");
+  assert(http::cookie_jar_store(&mut jar, cu,
+      "override=1; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=60",
+      1445412500i64) == http::OK);
+  assert(http::cookie_jar_header(jar, "http://127.0.0.1/x",
+      1445412559i64) == "sid=abc; override=1");
+  assert(http::cookie_jar_store(&mut jar, cu,
+      "override=2; Path=/; Max-Age=0", 1445412560i64) == http::OK);
+  assert(http::cookie_jar_header(jar, "http://127.0.0.1/x",
+      1445412560i64) == "sid=abc");
+  assert(http::cookie_jar_store(&mut jar, cu,
+      "sid=updated; Path=/", 1445413000i64) == http::OK);
+  assert(http::cookie_jar_header(jar, "http://127.0.0.1/x",
+      1445413000i64) == "sid=updated");
+  http::CookieJar pjar = http::cookie_jar_new();
+  assert(http::cookie_jar_store(&mut pjar, cu, "p=1", 100i64) == http::OK);
+  assert(http::cookie_jar_header(pjar, "http://127.0.0.1/a/c", 100i64) ==
+         "p=1");
+  assert(http::cookie_jar_header(pjar, "http://127.0.0.1/a/b/c", 100i64) ==
+         "p=1");
+  assert(http::cookie_jar_header(pjar, "http://127.0.0.1/ab", 100i64) == "");
+  assert(http::cookie_jar_header(pjar, "http://127.0.0.1/", 100i64) == "");
+  assert(http::cookie_jar_store(&mut pjar, cu,
+      "sub=1; Path=/a/b", 100i64) == http::OK);
+  assert(http::cookie_jar_header(pjar, "http://127.0.0.1/a/bc", 100i64) ==
+         "p=1");
+  assert(http::cookie_jar_header(pjar, "http://127.0.0.1/a/b/x", 100i64) ==
+         "p=1; sub=1");
+  assert(http::cookie_jar_store(&mut pjar, cu,
+      "dom=1; Domain=127.0.0.1; Path=/", 100i64) == http::OK);
+  assert(http::cookie_jar_store(&mut pjar, cu,
+      "dom2=1; Domain=.127.0.0.1; Path=/", 100i64) == http::OK);
+  assert(http::cookie_jar_store(&mut pjar, cu,
+      "bad=1; Domain=127.0.0.2; Path=/", 100i64) == http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu,
+      "bad=1; Domain=localhost; Path=/", 100i64) == http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu,
+      "sec=1; Secure; Path=/", 100i64) == http::ERR_UNSUPPORTED);
+  assert(http::cookie_jar_header(pjar, "http://127.0.0.1/x", 100i64) ==
+         "dom=1; dom2=1");
+  assert(http::cookie_jar_store(&mut pjar, cu, "nosemi", 100i64) ==
+         http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu, "=v; Path=/", 100i64) ==
+         http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu, "Bad Name=v; Path=/", 100i64) ==
+         http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu, "v=bad value; Path=/", 100i64) ==
+         http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu, "v=1; Path=bad", 100i64) ==
+         http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu, "v=1; Max-Age=xyz", 100i64) ==
+         http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu, "v=1; Max-Age=1; Max-Age=2",
+      100i64) == http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu, "v=1; Expires=bogus", 100i64) ==
+         http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu,
+      "v=1; Domain=127.0.0.1; Domain=127.0.0.1", 100i64) ==
+      http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu, "v=1; Secure=x", 100i64) ==
+         http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu, "v=1; SameSite=weird", 100i64) ==
+         http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu, "v=1;; Path=/", 100i64) ==
+         http::ERR_INVALID);
+  assert(http::cookie_jar_store(&mut pjar, cu, "v=1; Foo=bar; Path=/",
+      100i64) == http::OK);
+  assert(http::cookie_jar_store(&mut pjar, "http://127.0.0.1/a",
+      "v=1", 100i64) == http::OK);
+  http::Response setr = http::parse_response(
+      "HTTP/1.1 200 OK\r\nSet-Cookie: a=1; Path=/\r\nSet-Cookie: bad\r\nSet-Cookie: b=2; Path=/\r\nContent-Length: 0\r\n\r\n",
+      "GET");
+  assert(http::cookie_jar_store_response(&mut pjar, cu, setr, 100i64) ==
+         http::ERR_INVALID);
+  assert(http::cookie_jar_header(pjar, "http://127.0.0.1/x", 100i64) ==
+         "dom=1; dom2=1; v=1; a=1; b=2");
+  assert(http::cookie_jar_store_response(&mut pjar, cu,
+      http::parse_response("bad", "GET"), 100i64) == http::ERR_INVALID);
+  assert(http::cookie_jar_clear(&mut pjar) == http::OK);
+  assert(http::cookie_jar_count(pjar, 100i64) == 0);
+  assert(http::cookie_jar_header(pjar, cu, 100i64) == "");
+
+  // Offline bounded multipart/form-data parser edge cases.
+  str mp_body = "--bnd\r\nContent-Disposition: form-data; name=\"field\"\r\n\r\nvalue\r\n--bnd\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.bin\"\r\nContent-Type: application/octet-stream\r\n\r\nbin\r\n\r\ndata\r\n--bnd--\r\n";
+  http::MultipartForm mf = http::parse_multipart(
+      "multipart/form-data; boundary=bnd", mp_body);
+  assert(mf.status == http::OK && mf.boundary == "bnd" &&
+         http::multipart_part_count(mf) == 2);
+  http::MultipartPart mp0 = http::multipart_part_at(mf, 0);
+  assert(mp0.status == http::OK && mp0.name == "field" &&
+         mp0.filename == "" && mp0.body == "value");
+  assert(mp0.headers == "Content-Disposition: form-data; name=\"field\"\n");
+  http::MultipartPart mp1 = http::multipart_part_at(mf, 1);
+  assert(mp1.status == http::OK && mp1.name == "file" &&
+         mp1.filename == "a.bin" && mp1.content_type ==
+         "application/octet-stream" && mp1.body == "bin\r\n\r\ndata");
+  assert(http::multipart_part_at(mf, 2).status == http::ERR_NOT_FOUND);
+  assert(http::multipart_part_at(mf, -1).status == http::ERR_INVALID);
+
+  str mp_tricky = "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nline\r\n--bx\r\nmore\r\n--b--";
+  http::MultipartForm mft = http::parse_multipart(
+      "multipart/form-data; boundary=b", mp_tricky);
+  assert(mft.status == http::OK && http::multipart_part_count(mft) == 1);
+  http::MultipartPart mpt = http::multipart_part_at(mft, 0);
+  assert(mpt.status == http::OK && mpt.body == "line\r\n--bx\r\nmore");
+  http::MultipartForm mfq = http::parse_multipart(
+      "Multipart/Form-Data; charset=utf-8; boundary=\"q b\"",
+      "--q b--");
+  assert(mfq.status == http::OK && mfq.boundary == "q b" &&
+         http::multipart_part_count(mfq) == 0);
+  assert(http::parse_multipart("multipart/form-data", "--b--").status ==
+         http::ERR_INVALID);
+  assert(http::parse_multipart("multipart/mixed; boundary=b", "--b--").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_multipart("text/plain; boundary=b", "--b--").status ==
+         http::ERR_UNSUPPORTED);
+  assert(http::parse_multipart(
+      "multipart/form-data; boundary=b; boundary=c", "--b--").status ==
+      http::ERR_PROTOCOL);
+  str longb = repeat_char(98u8, 71);
+  assert(http::parse_multipart(
+      str_concat("multipart/form-data; boundary=", longb),
+      str_concat("--", longb)).status == http::ERR_INVALID);
+  assert(http::parse_multipart("multipart/form-data; boundary=b", "x--b--")
+         .status == http::ERR_PROTOCOL);
+  assert(http::parse_multipart("multipart/form-data; boundary=b",
+      "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nv")
+      .status == http::ERR_PROTOCOL);
+  assert(http::parse_multipart("multipart/form-data; boundary=b",
+      "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nv\r\n--b--\r\nextra")
+      .status == http::OK);
+  assert(http::parse_multipart("multipart/form-data; boundary=b",
+      "--b\r\nContent-Type: text/plain\r\n\r\nv\r\n--b--")
+      .status == http::ERR_PROTOCOL);
+  assert(http::parse_multipart("multipart/form-data; boundary=b",
+      "--b\r\nContent-Disposition: form-data\r\n\r\nv\r\n--b--")
+      .status == http::ERR_PROTOCOL);
+  assert(http::parse_multipart("multipart/form-data; boundary=b",
+      "--b\r\nContent-Disposition: form-data; name=\"\"\r\n\r\nv\r\n--b--")
+      .status == http::ERR_PROTOCOL);
+  assert(http::parse_multipart("multipart/form-data; boundary=b",
+      "--b\r\nContent-Disposition: attachment; name=\"x\"\r\n\r\nv\r\n--b--")
+      .status == http::ERR_UNSUPPORTED);
+  assert(http::parse_multipart("multipart/form-data; boundary=b",
+      "--b\r\nContent-Disposition: form-data; name=\"x\"\r\nContent-Disposition: form-data; name=\"y\"\r\n\r\nv\r\n--b--")
+      .status == http::ERR_PROTOCOL);
+  assert(http::parse_multipart("multipart/form-data; boundary=b",
+      "--b\r\nBadHeader\r\n\r\nv\r\n--b--").status ==
+      http::ERR_PROTOCOL);
+  str manyparts = "";
+  i32 mpi = 0;
+  while mpi < 65 {
+    manyparts = str_concat(manyparts,
+        "--b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nv\r\n");
+    mpi = mpi + 1;
+  }
+  manyparts = str_concat(manyparts, "--b--");
+  assert(http::parse_multipart("multipart/form-data; boundary=b", manyparts)
+         .status == http::ERR_TOO_LARGE);
+
+  print_str("http-ok");
+  print_nl();
+  return 0;
+}

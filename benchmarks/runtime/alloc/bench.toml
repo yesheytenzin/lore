@@ -1,0 +1,5 @@
+schema_version = 1
+name = "alloc"
+category = "memory"
+iterations = 300000
+description = "Allocate, write, read, and retire one heap slot per iteration."

@@ -1,0 +1,1 @@
+{"schema_version":1,"diagnostics":[{"code":"E0301","message":"use of moved value 'p'","file":"tests/ownership/err_use_after_move.lore","line":6,"column":11,"end_line":6,"end_column":12,"severity":"error"}]}

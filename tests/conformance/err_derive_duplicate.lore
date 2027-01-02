@@ -1,0 +1,5 @@
+// test: duplicate derive names in one @derive list are rejected
+// expect-error: E0001
+@derive(Copy, Copy)
+struct S { x: i32 }
+fn main() -> i32 { return 0; }

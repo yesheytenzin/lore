@@ -1,0 +1,421 @@
+# Documentation coverage manifest: maps every feature in spec/features.toml
+# to a normative spec section, an indexed doc page, and a tested runnable
+# example. `doc-test` examples are fenced in .lore doc comments and checked
+# by `lang doc --test`; `test` examples are existing executable test targets.
+schema_version = 1
+
+[[feature]]
+id = "core-lexical"
+spec = "spec/01-lexical.md"
+section = "§01.1"
+docs = "spec/01-lexical.md"
+example = "docs/examples/lexical.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "core-grammar"
+spec = "spec/02-grammar.md"
+section = "§02.1"
+docs = "spec/02-grammar.md"
+example = "docs/examples/grammar.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "hello-program"
+spec = "spec/03-types.md"
+section = "§03.1"
+docs = "spec/03-types.md"
+example = "docs/examples/hello.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "tuples"
+spec = "spec/03-types.md"
+section = "§03.1"
+docs = "docs/tuples.md"
+example = "docs/examples/tuples.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "function-values"
+spec = "spec/03-types.md"
+section = "§03.1"
+docs = "docs/fn-values.md"
+example = "docs/examples/fn_values.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "diagnostics-registry"
+spec = "spec/diagnostics.md"
+section = "diagnostics"
+docs = "spec/diagnostics.md"
+example = "docs/examples/diagnostics.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "query-engine-core"
+spec = "spec/00-overview.md"
+section = "§00.3"
+docs = "docs/query-engine.md"
+example = "tests/unit/test_query.c"
+example_kind = "test"
+
+[[feature]]
+id = "scale-generator"
+spec = "spec/00-overview.md"
+section = "§00.1"
+docs = "docs/scale.md"
+example = "benchmarks/scale/gen.py"
+example_kind = "test"
+
+[[feature]]
+id = "frontend-frontend"
+spec = "spec/04-expressions.md"
+section = "§04.2"
+docs = "docs/build.md"
+example = "tests/unit/test_frontend.c"
+example_kind = "test"
+
+[[feature]]
+id = "driver-incremental-check"
+spec = "spec/modules.md"
+section = "§14.1"
+docs = "docs/query-engine.md"
+example = "tests/unit/test_driver.c"
+example_kind = "test"
+
+[[feature]]
+id = "vm-interpreter"
+spec = "spec/05-statements.md"
+section = "§05.1"
+docs = "docs/build.md"
+example = "tests/unit/test_vm.c"
+example_kind = "test"
+
+[[feature]]
+id = "ir-verifier-build"
+spec = "spec/runtime.md"
+section = "§12.1"
+docs = "docs/build.md"
+example = "tests/unit/test_ir.c"
+example_kind = "test"
+
+[[feature]]
+id = "contracts-verify"
+spec = "spec/contracts.md"
+section = "§13.1"
+docs = "docs/build.md"
+example = "docs/examples/contracts.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "tools-fmt-lint-fix"
+spec = "spec/tooling.md"
+section = "§17.4"
+docs = "docs/migration.md"
+example = "tests/unit/test_tools.c"
+example_kind = "test"
+
+[[feature]]
+id = "report-tooling"
+spec = "spec/tooling.md"
+section = "§17.2"
+docs = "docs/walkthrough.md"
+example = "tests/cli/test_reports.py"
+example_kind = "test"
+
+[[feature]]
+id = "pkg-manager"
+spec = "spec/packages.md"
+section = "§15.1"
+docs = "docs/packages.md"
+example = "tests/unit/test_pkg.c"
+example_kind = "test"
+
+[[feature]]
+id = "compatibility-corpus"
+spec = "spec/version.md"
+section = "§1.3"
+docs = "docs/stability.md"
+example = "tests/compat/test_compat.py"
+example_kind = "test"
+
+[[feature]]
+id = "lsp-server"
+spec = "spec/tooling.md"
+section = "§17.7"
+docs = "docs/lsp.md"
+example = "tests/lsp/test_lsp.py"
+example_kind = "test"
+
+[[feature]]
+id = "elf-backend"
+spec = "spec/runtime.md"
+section = "§12.8"
+docs = "docs/backend-elf.md"
+example = "tests/backend/test_elf.py"
+example_kind = "test"
+
+[[feature]]
+id = "bench-harness"
+spec = "spec/runtime.md"
+section = "§12.7"
+docs = "benchmarks/README.md"
+example = "benchmarks/harness/bbench.py"
+example_kind = "test"
+
+[[feature]]
+id = "persistent-store"
+spec = "spec/runtime.md"
+section = "§12.7"
+docs = "docs/store.md"
+example = "tests/unit/test_store.c"
+example_kind = "test"
+
+[[feature]]
+id = "ownership-origin-checker"
+spec = "spec/07-memory.md"
+section = "§07.1"
+docs = "spec/07-memory.md"
+example = "docs/examples/ownership.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "compound-assignment"
+spec = "spec/05-statements.md"
+section = "§05.3"
+docs = "spec/05-statements.md"
+example = "docs/examples/compound.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "effects-needs-clause"
+spec = "spec/06-declarations.md"
+section = "§06.13"
+docs = "docs/effects.md"
+example = "docs/examples/effects_needs.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "effects-service-providers"
+spec = "spec/06-declarations.md"
+section = "§06.13"
+docs = "docs/effects.md"
+example = "docs/examples/effects_provider.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "traits-impl-parsing"
+spec = "spec/06-declarations.md"
+section = "§06.8"
+docs = "docs/generic-traits.md"
+example = "docs/examples/traits.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "traits-impl-static-dispatch"
+spec = "spec/06-declarations.md"
+section = "§06.8"
+docs = "docs/generic-traits.md"
+example = "docs/examples/traits.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "generic-traits-gaps"
+spec = "spec/06-declarations.md"
+section = "§06.8"
+docs = "docs/generic-traits.md"
+example = "docs/examples/generic_traits.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "module-const-global-vm"
+spec = "spec/06-declarations.md"
+section = "§06.7"
+docs = "spec/modules.md"
+example = "docs/examples/globals.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "differential-parity-harness"
+spec = "spec/runtime.md"
+section = "§12.1"
+docs = "docs/build.md"
+example = "tests/differential/run_diff.py"
+example_kind = "test"
+
+[[feature]]
+id = "module-privacy"
+spec = "spec/modules.md"
+section = "§14.4"
+docs = "spec/modules.md"
+example = "tests/conformance/codes/privacy_error.lore"
+example_kind = "test"
+
+[[feature]]
+id = "import-alias-wildcard-reexports"
+spec = "spec/modules.md"
+section = "§14.2"
+docs = "spec/modules.md"
+example = "tests/conformance/codes/import_alias_ok.lore"
+example_kind = "test"
+
+[[feature]]
+id = "frontend-fuzz-harness"
+spec = "spec/08-errors.md"
+section = "§08.1"
+docs = "docs/fuzzing.md"
+example = "tests/fuzz/run_fuzz.py"
+example_kind = "test"
+
+[[feature]]
+id = "error-propagation-cleanup"
+spec = "spec/04-expressions.md"
+section = "§04.9"
+docs = "spec/04-expressions.md"
+example = "docs/examples/error_cleanup.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "deterministic-drop"
+spec = "spec/07-memory.md"
+section = "§07.5"
+docs = "spec/07-memory.md"
+example = "docs/examples/drops.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "payload-string-patterns"
+spec = "spec/05-statements.md"
+section = "§05.8"
+docs = "spec/05-statements.md"
+example = "docs/examples/patterns.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "generics-monomorphization"
+spec = "spec/06-declarations.md"
+section = "§06.4"
+docs = "docs/generic-traits.md"
+example = "docs/examples/generics.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "concurrency-channels"
+spec = "spec/concurrency.md"
+section = "§10.7"
+docs = "spec/concurrency.md"
+example = "docs/examples/concurrency_channels.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "concurrency-tasks-scope"
+spec = "spec/concurrency.md"
+section = "§10.1"
+docs = "spec/concurrency.md"
+example = "docs/examples/concurrency_tasks.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "concurrency-sync-types"
+spec = "spec/concurrency.md"
+section = "§10.8"
+docs = "spec/concurrency.md"
+example = "docs/examples/concurrency_sync.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "concurrency-delayed-timers"
+spec = "spec/concurrency.md"
+section = "§10.6"
+docs = "spec/concurrency.md"
+example = "docs/examples/concurrency_timers.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "array-return-types"
+spec = "spec/03-types.md"
+section = "§03.1"
+docs = "docs/array-returns.md"
+example = "docs/examples/arrays.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "recursive-aggregate-rejection"
+spec = "spec/06-declarations.md"
+section = "§06.5"
+docs = "docs/box-indirection.md"
+example = "docs/examples/recursive_reject.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "borrowed-views"
+spec = "spec/07-memory.md"
+section = "§07.3"
+docs = "docs/views.md"
+example = "docs/examples/views.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "nullable-raw-pointers"
+spec = "spec/07-memory.md"
+section = "§07.3"
+docs = "docs/pointers.md"
+example = "docs/examples/pointers.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "unchecked-discipline"
+spec = "spec/07-memory.md"
+section = "§07.10"
+docs = "docs/pointers.md"
+example = "docs/examples/unchecked.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "ffi-repr-c-header"
+spec = "spec/ffi.md"
+section = "§11.2"
+docs = "docs/ffi.md"
+example = "docs/examples/ffi.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "bounded-derive"
+spec = "spec/06-declarations.md"
+section = "§06.17"
+docs = "docs/derive.md"
+example = "docs/examples/derive.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "riscv64-direct"
+spec = "spec/tooling.md"
+section = "§17.10"
+docs = "docs/riscv64-direct.md"
+example = "tests/backend/test_riscv64_direct.py"
+example_kind = "test"
+
+[[feature]]
+id = "riscv64-link"
+spec = "spec/tooling.md"
+section = "§17.10.1"
+docs = "docs/link-pipeline.md"
+example = "tests/build/test_riscv64_link.py"
+example_kind = "test"
+
+[[area]]
+id = "stdlib"
+spec = "spec/stdlib.md"
+section = "§18.1"
+docs = "docs/stdlib.md"
+example = "docs/examples/stdlib.lore"
+example_kind = "doc-test"
+
+[[feature]]
+id = "lean-x64-backend"
+spec = "spec/tooling.md"
+section = "§17.11"
+docs = "docs/lean-verification.md"
+example = "tests/lean/test_lean_backend_cli.py"
+example_kind = "test"

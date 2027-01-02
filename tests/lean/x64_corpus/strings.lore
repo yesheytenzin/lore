@@ -1,0 +1,14 @@
+fn nonempty(s: str) -> bool { return str_len(s) > 0; }
+fn same(a: str, b: str) -> bool { return a == b; }
+fn main() -> i32 {
+  print_str("hello, lean x64!"); print_nl();
+  print_bool(nonempty("hello")); print_nl();
+  print_bool(nonempty("")); print_nl();
+  print_bool(same("abc", "abc")); print_nl();
+  print_bool(same("abc", "abd")); print_nl();
+  print_bool("abc" < "abd"); print_nl();
+  print_bool("abd" <= "abd"); print_nl();
+  print_bool("zz" > "aa"); print_nl();
+  eprint_str("err"); eprint_nl();
+  return 0;
+}

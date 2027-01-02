@@ -8,19 +8,19 @@
 // 2=Release, 3=AcqRel, 4=SeqCst.
 
 /// Relaxed atomic memory ordering (0).
-pub fn ordering_relaxed() -> i32 { return 0; }
+pub const ORDERING_RELAXED: i32 = 0;
 
 /// Acquire atomic memory ordering (1).
-pub fn ordering_acquire() -> i32 { return 1; }
+pub const ORDERING_ACQUIRE: i32 = 1;
 
 /// Release atomic memory ordering (2).
-pub fn ordering_release() -> i32 { return 2; }
+pub const ORDERING_RELEASE: i32 = 2;
 
 /// Acquire-release atomic memory ordering (3).
-pub fn ordering_acqrel() -> i32 { return 3; }
+pub const ORDERING_ACQREL: i32 = 3;
 
 /// Sequentially consistent atomic memory ordering (4).
-pub fn ordering_seqcst() -> i32 { return 4; }
+pub const ORDERING_SEQCST: i32 = 4;
 
 // ---- bounded channels (i32) --------------------------------------------
 
@@ -79,16 +79,129 @@ pub fn destroy_chan_i32(ch: chan[i32]) -> bool {
   return chan_destroy(ch);
 }
 
+// ---- bounded channels (i64) --------------------------------------------
+
+/// Result of a non-blocking or timed `i64` channel receive.
+pub struct RecvI64 {
+  ok: bool,
+  value: i64,
+}
+
+/// Create a bounded `chan[i64]` with capacity `capacity`.
+pub fn chan_i64(capacity: i32) -> chan[i64] {
+  return chan_new[i64](capacity);
+}
+
+/// Blocking send of an `i64`.
+pub fn send_i64(ch: chan[i64], value: i64) -> bool {
+  return chan_send(ch, value);
+}
+
+/// Non-blocking send of an `i64`.
+pub fn try_send_i64(ch: chan[i64], value: i64) -> bool {
+  return chan_try_send(ch, value);
+}
+
+/// Timed send of an `i64`, waiting up to `timeout_ns`.
+pub fn send_timeout_i64(ch: chan[i64], value: i64, timeout_ns: i64) -> bool {
+  return chan_send_timeout(ch, value, timeout_ns);
+}
+
+/// Blocking receive of an `i64`.
+pub fn recv_i64(ch: chan[i64]) -> i64 {
+  return chan_recv(ch);
+}
+
+/// Non-blocking receive of an `i64`.
+pub fn try_recv_i64(ch: chan[i64]) -> RecvI64 {
+  i64 v = 0i64;
+  bool ok = chan_try_recv(ch, v);
+  return RecvI64(ok, v);
+}
+
+/// Timed receive of an `i64`, waiting up to `timeout_ns`.
+pub fn recv_timeout_i64(ch: chan[i64], timeout_ns: i64) -> RecvI64 {
+  i64 v = 0i64;
+  bool ok = chan_recv_timeout(ch, timeout_ns, v);
+  return RecvI64(ok, v);
+}
+
+/// Close an `i64` channel.
+pub fn close_i64(ch: chan[i64]) -> bool {
+  return chan_close(ch);
+}
+
+/// Destroy an `i64` channel handle.
+pub fn destroy_chan_i64(ch: chan[i64]) -> bool {
+  return chan_destroy(ch);
+}
+
 // ---- mutexes (i32/i64) --------------------------------------------------
 
-/// Create an `i32` mutex.
+/// Result of a guarded payload read from an `i32` lock.
+pub struct LockI32 {
+  ok: bool,
+  value: i32,
+}
+
+/// Result of a guarded payload read from an `i64` lock.
+pub struct LockI64 {
+  ok: bool,
+  value: i64,
+}
+
+/// Create an `i32` mutex with a zero-initialized embedded payload.
 pub fn mutex_i32_new() -> mutex[i32] {
   return mutex_new[i32]();
 }
 
-/// Create an `i64` mutex.
+/// Create an `i32` mutex whose embedded payload is initialized to `init`.
+pub fn mutex_i32_new_init(init: i32) -> mutex[i32] {
+  return mutex_new[i32](init);
+}
+
+/// Read the guarded `i32` payload (acquires and releases the mutex).
+pub fn mutex_i32_get(m: mutex[i32]) -> LockI32 {
+  i32 v = 0;
+  bool ok = mutex_get(m, v);
+  return LockI32(ok, v);
+}
+
+/// Replace the guarded `i32` payload (acquires and releases the mutex).
+pub fn mutex_i32_set(m: mutex[i32], value: i32) -> bool {
+  return mutex_set(m, value);
+}
+
+/// Create an `i64` mutex with a zero-initialized embedded payload.
 pub fn mutex_i64_new() -> mutex[i64] {
   return mutex_new[i64]();
+}
+
+/// Create an `i64` mutex whose embedded payload is initialized to `init`.
+pub fn mutex_i64_new_init(init: i64) -> mutex[i64] {
+  return mutex_new[i64](init);
+}
+
+/// Read the guarded `i64` payload (acquires and releases the mutex).
+pub fn mutex_i64_get(m: mutex[i64]) -> LockI64 {
+  i64 v = 0;
+  bool ok = mutex_get(m, v);
+  return LockI64(ok, v);
+}
+
+/// Replace the guarded `i64` payload (acquires and releases the mutex).
+pub fn mutex_i64_set(m: mutex[i64], value: i64) -> bool {
+  return mutex_set(m, value);
+}
+
+/// Non-blocking acquisition of an `i64` mutex.
+pub fn mutex_i64_trylock(m: mutex[i64]) -> bool {
+  return mutex_trylock(m);
+}
+
+/// Timed acquisition of an `i64` mutex.
+pub fn mutex_i64_lock_timeout(m: mutex[i64], timeout_ns: i64) -> bool {
+  return mutex_lock_timeout(m, timeout_ns);
 }
 
 /// Acquire an `i32` mutex.
@@ -133,9 +246,73 @@ pub fn mutex_i64_destroy(m: mutex[i64]) -> bool {
 
 // ---- reader/writer locks (i32) -----------------------------------------
 
-/// Create an `i32` RwLock.
+/// Create an `i32` RwLock with a zero-initialized embedded payload.
 pub fn rwlock_i32_new() -> rwlock[i32] {
   return rwlock_new[i32]();
+}
+
+/// Create an `i32` RwLock whose embedded payload is initialized to `init`.
+pub fn rwlock_i32_new_init(init: i32) -> rwlock[i32] {
+  return rwlock_new[i32](init);
+}
+
+/// Read the guarded `i32` payload under the shared read lock.
+pub fn rwlock_i32_get(rw: rwlock[i32]) -> LockI32 {
+  i32 v = 0;
+  bool ok = rwlock_get(rw, v);
+  return LockI32(ok, v);
+}
+
+/// Replace the guarded `i32` payload under the exclusive write lock.
+pub fn rwlock_i32_set(rw: rwlock[i32], value: i32) -> bool {
+  return rwlock_set(rw, value);
+}
+
+/// Create an `i64` RwLock with a zero-initialized embedded payload.
+pub fn rwlock_i64_new() -> rwlock[i64] {
+  return rwlock_new[i64]();
+}
+
+/// Create an `i64` RwLock whose embedded payload is initialized to `init`.
+pub fn rwlock_i64_new_init(init: i64) -> rwlock[i64] {
+  return rwlock_new[i64](init);
+}
+
+/// Read the guarded `i64` payload under the shared read lock.
+pub fn rwlock_i64_get(rw: rwlock[i64]) -> LockI64 {
+  i64 v = 0i64;
+  bool ok = rwlock_get(rw, v);
+  return LockI64(ok, v);
+}
+
+/// Replace the guarded `i64` payload under the exclusive write lock.
+pub fn rwlock_i64_set(rw: rwlock[i64], value: i64) -> bool {
+  return rwlock_set(rw, value);
+}
+
+/// Acquire a shared read lock on an `i64` RwLock.
+pub fn rwlock_i64_read_lock(rw: rwlock[i64]) -> bool {
+  return rwlock_read_lock(rw);
+}
+
+/// Release a shared read lock on an `i64` RwLock.
+pub fn rwlock_i64_read_unlock(rw: rwlock[i64]) -> bool {
+  return rwlock_read_unlock(rw);
+}
+
+/// Acquire an exclusive write lock on an `i64` RwLock.
+pub fn rwlock_i64_write_lock(rw: rwlock[i64]) -> bool {
+  return rwlock_write_lock(rw);
+}
+
+/// Release an exclusive write lock on an `i64` RwLock.
+pub fn rwlock_i64_write_unlock(rw: rwlock[i64]) -> bool {
+  return rwlock_write_unlock(rw);
+}
+
+/// Destroy an unlocked `i64` RwLock.
+pub fn rwlock_i64_destroy(rw: rwlock[i64]) -> bool {
+  return rwlock_destroy(rw);
 }
 
 /// Acquire a shared read lock.
@@ -239,10 +416,21 @@ pub fn atomic_i64_store(a: atomic[i64], value: i64, ordering: i32) -> bool {
   return atomic_store(a, value, ordering);
 }
 
+/// Swap an `i64` atomic with explicit `ordering`.
+pub fn atomic_i64_swap(a: atomic[i64], value: i64, ordering: i32) -> i64 {
+  return atomic_swap(a, value, ordering);
+}
+
 /// Atomic fetch-add on `i64`.
 pub fn atomic_i64_fetch_add(a: atomic[i64], delta: i64,
                             ordering: i32) -> i64 {
   return atomic_fetch_add(a, delta, ordering);
+}
+
+/// Atomic fetch-sub on `i64`.
+pub fn atomic_i64_fetch_sub(a: atomic[i64], delta: i64,
+                            ordering: i32) -> i64 {
+  return atomic_fetch_sub(a, delta, ordering);
 }
 
 /// Atomic compare-and-swap on `i64`.

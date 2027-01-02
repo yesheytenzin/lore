@@ -273,6 +273,36 @@ static int check_type_table(const LangIrModule *m, LangIrIssueList *issues) {
           }
         }
       }
+    } else if (t->kind == LIR_T_FN) {
+      if (t->n_fn_params > LANG_FN_VALUE_MAX_PARAMS) {
+        (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                                "function type %zu has too many parameters",
+                                i);
+        failed = 1;
+      }
+      if (t->n_fn_params > 0u && t->fn_params == NULL) {
+        (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                                "function type %zu has null parameter table",
+                                i);
+        failed = 1;
+      }
+      for (uint32_t fp = 0u; fp < t->n_fn_params && t->fn_params != NULL;
+           fp++) {
+        if (t->fn_params[fp] >= i || t->fn_params[fp] == LIR_T_VOID) {
+          (void)lang_ir_issue_add(
+              issues, "E0000", NULL, SIZE_MAX,
+              "function type %zu parameter %u has invalid type %u", i,
+              (unsigned)fp, (unsigned)t->fn_params[fp]);
+          failed = 1;
+        }
+      }
+      if (t->fn_ret != LIR_T_VOID && t->fn_ret >= i) {
+        (void)lang_ir_issue_add(
+            issues, "E0000", NULL, SIZE_MAX,
+            "function type %zu has invalid return type %u", i,
+            (unsigned)t->fn_ret);
+        failed = 1;
+      }
     } else if (t->kind < LIR_T_VOID || t->kind > LIR_T_STR) {
       (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
                               "type %zu has invalid kind", i);
@@ -434,8 +464,10 @@ static int check_function_structure(const LangIrModule *m, size_t fi,
         }
         break;
       case LIR_FN_ADDR:
-        if (in->type != LIR_T_U64) {
-          v_issue(&c, i, "fn.addr requires type u64");
+        if (in->type != LIR_T_U64 &&
+            (in->type >= m->n_types ||
+             m->types[in->type].kind != LIR_T_FN)) {
+          v_issue(&c, i, "fn.addr requires type u64 or fn");
         }
         if (in->a >= m->n_funcs) {
           v_issue(&c, i, "function index %u out of range", (unsigned)in->a);
@@ -527,6 +559,19 @@ static int check_function_structure(const LangIrModule *m, size_t fi,
           }
           if (in->type != callee->ret_type) {
             v_issue(&c, i, "call result type mismatch");
+          }
+        }
+        break;
+      case LIR_CALL_INDIRECT:
+        if (in->a >= m->n_types || m->types[in->a].kind != LIR_T_FN) {
+          v_issue(&c, i, "call.indirect requires a function type");
+        } else {
+          const LangIrType *ft = &m->types[in->a];
+          if (in->b != ft->n_fn_params) {
+            v_issue(&c, i, "call.indirect argument count mismatch");
+          }
+          if (in->type != ft->fn_ret) {
+            v_issue(&c, i, "call.indirect result type mismatch");
           }
         }
         break;
@@ -961,6 +1006,7 @@ static int check_function_dataflow(VerifyCtx *c) {
           v_issue(c, pos, "view.new requires a non-void pointee type");
           ok = -1;
         } else if (!v_pop(c, &cur, LIR_T_I64, pos) ||
+                   !v_pop(c, &cur, LIR_T_I64, pos) ||
                    !v_push(c, &cur, LIR_T_I64, pos)) {
           ok = -1;
         }
@@ -1191,6 +1237,34 @@ static int check_function_dataflow(VerifyCtx *c) {
         }
         if (ok == 0 && callee->ret_type != LIR_T_VOID) {
           if (!v_push(c, &cur, callee->ret_type, pos)) {
+            ok = -1;
+          }
+        }
+        break;
+      }
+      case LIR_CALL_INDIRECT: {
+        if (in->a >= m->n_types || m->types[in->a].kind != LIR_T_FN) {
+          v_issue(c, pos, "call.indirect requires a function type");
+          ok = -1;
+          break;
+        }
+        const LangIrType *ft = &m->types[in->a];
+        if (in->b != ft->n_fn_params || in->type != ft->fn_ret) {
+          v_issue(c, pos, "call.indirect signature mismatch");
+          ok = -1;
+          break;
+        }
+        for (uint32_t k = in->b; k > 0; k--) {
+          if (!v_pop(c, &cur, ft->fn_params[k - 1u], pos)) {
+            ok = -1;
+            break;
+          }
+        }
+        if (ok == 0 && !v_pop(c, &cur, in->a, pos)) {
+          ok = -1;
+        }
+        if (ok == 0 && ft->fn_ret != LIR_T_VOID) {
+          if (!v_push(c, &cur, ft->fn_ret, pos)) {
             ok = -1;
           }
         }

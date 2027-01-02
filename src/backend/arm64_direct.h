@@ -72,6 +72,25 @@ int direct_arm64_emit_object_runtime(const LangIrModule *mod,
 int direct_arm64_emit_executable(const LangIrModule *mod, uint8_t **out_buf,
                                  size_t *out_len, LangIrIssueList *issues);
 
+/* Deterministic safe vectorization receipts for the direct AArch64 NEON
+ * packed-loop fast path (same field meanings as DirectX64SizeStats). */
+typedef struct DirectArm64Stats {
+  size_t tail_calls_native;
+  size_t loops_vectorized;
+  size_t vector_packed_elements;
+  size_t vector_tail_elements;
+  size_t vector_loop_bytes;
+  size_t vector_reduction_loops;
+  size_t vector_reduction_elements;
+} DirectArm64Stats;
+
+/* Emit the ordinary freestanding executable and fill deterministic vector
+ * receipts in `stats` (`stats` may be NULL). */
+int direct_arm64_emit_executable_stats(const LangIrModule *mod,
+                                       uint8_t **out_buf, size_t *out_len,
+                                       LangIrIssueList *issues,
+                                       DirectArm64Stats *stats);
+
 /* Run the direct stack-depth/type analyzer over every non-extern function in
  * `mod` without emitting code.  Returns 0 when all functions are well formed;
  * malformed IR returns nonzero and appends E0000 diagnostics to `issues`.

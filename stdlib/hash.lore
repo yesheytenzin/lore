@@ -10,7 +10,6 @@
 // (single-chunk BLAKE3); the mixing helpers here are for hash tables,
 // checksums and fingerprinting, not for security.
 
-extern "lang" fn str_len(s: str) -> usize;
 
 /// Low 32 bits of a signed 64-bit value reinterpreted as unsigned bits.
 pub fn low32_i64(x: i64) -> u64 {
@@ -127,6 +126,26 @@ pub fn adler32(s: str) -> u32 {
     i = i + 1;
   }
   return ((b << 16u64) | a) as u32;
+}
+
+/// Compare two byte strings without data-dependent early exit over the
+/// common prefix (constant-time for equal-length digests/MACs). Lengths are
+/// compared at the end; callers should usually reject length mismatches
+/// before treating the result as a MAC verification, but this helper still
+/// returns false on any length or byte difference.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+  usize na = str_len(a);
+  usize nb = str_len(b);
+  usize n = na;
+  if nb < n { n = nb; }
+  u32 diff = 0u32;
+  usize i = 0usize;
+  while i < n {
+    diff = diff | ((a[i] as u32) ^ (b[i] as u32));
+    i = i + 1usize;
+  }
+  if na != nb { return false; }
+  return diff == 0u32;
 }
 
 /// Combine two `u64` values into a well-mixed 64-bit hash (splitmix64 finalizer).

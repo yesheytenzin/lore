@@ -1,0 +1,5 @@
+// test: a drop body cannot declare/construct another value of its own drop type
+// expect-error: E0200
+struct S { x: i32 }
+drop S { S nested = S(1); }
+fn main() -> i32 { S s = S(2); return 0; }

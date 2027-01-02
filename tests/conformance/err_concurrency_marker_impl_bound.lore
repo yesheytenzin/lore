@@ -1,0 +1,7 @@
+// test: generic Share marker impl requires its type parameter to be Share
+// expect-error: E0200
+struct Wrap[T] { v: T }
+impl[T] Share for Wrap[T] {}
+fn main() -> i32 {
+  return 0;
+}

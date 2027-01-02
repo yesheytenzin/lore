@@ -1,0 +1,6 @@
+// test: generic aggregate templates cannot contain concrete drop-typed fields
+// expect-error: E0200
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+struct G[T] { s: S, t: T }
+fn main() -> i32 { return 0; }

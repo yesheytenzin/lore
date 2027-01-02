@@ -1,0 +1,155 @@
+import std::compress;
+import std::encoding;
+import std::text;
+
+fn prefix_prefix(prefix: str, full: str) -> bool {
+  if str_len(prefix) > str_len(full) { return false; }
+  if str_len(prefix) == 0usize { return true; }
+  return text::slice(full, 0usize, str_len(prefix)) == prefix;
+}
+
+fn main() -> i32 {
+  // Streaming zlib decompression: byte-by-byte updates expose output before
+  // finalization and match one-shot output.
+  str data = "hello streaming decompression hello streaming decompression";
+  str z = compress::zlib_compress(data);
+  compress::ZlibDecoder zd = compress::zlib_decoder_init();
+  i32 i = 0;
+  bool monotonic = true;
+  bool prefixed = true;
+  i32 mid_len = 0;
+  usize zn = str_len(z);
+  while i < (zn as i32) {
+    zd = compress::zlib_decoder_update(zd, text::slice(z, i as usize, 1usize));
+    str got = compress::zlib_decoder_output(zd);
+    if !prefix_prefix(got, data) { prefixed = false; }
+    if str_len(got) < (mid_len as usize) { monotonic = false; }
+    mid_len = str_len(got) as i32;
+    if i < ((zn as i32) - 6) && str_len(got) == str_len(data) {
+      // trailer still missing, decoded payload may already be complete
+      print_bool(compress::zlib_decoder_error(zd) == compress::COMPRESS_OK);
+      print_nl();
+    }
+    i = i + 1;
+  }
+  print_bool(prefixed && monotonic);
+  print_nl();
+  print_i32(mid_len);
+  print_nl();
+  print_bool(compress::zlib_decoder_is_valid(zd));
+  print_nl();
+  print_bool(compress::zlib_decoder_final(zd) == data);
+  print_nl();
+  print_i32(str_len(data) as i32);
+  print_nl();
+  // Mid-stream output is available before the trailer arrives.
+  compress::ZlibDecoder zmid = compress::zlib_decoder_update(
+    compress::zlib_decoder_init(), text::slice(z, 0usize, zn - 4usize));
+  print_bool(compress::zlib_decoder_output(zmid) == data);
+  print_nl();
+  print_bool(compress::zlib_decoder_error(zmid) == compress::COMPRESS_OK);
+  print_nl();
+  compress::CompressResult zr = compress::zlib_decoder_finish(zmid);
+  print_bool(!zr.ok);
+  print_nl();
+  print_i32(zr.error);
+  print_nl();
+  // Streaming failure paths: truncated, checksum, trailing, malformed.
+  compress::CompressResult ztrunc = compress::zlib_decoder_finish(
+    compress::zlib_decoder_update(compress::zlib_decoder_init(),
+                                  text::slice(z, 0usize, zn - 1usize)));
+  print_i32(ztrunc.error);
+  print_nl();
+  str zbad = str_concat(text::slice(z, 0usize, zn - 1usize), "\x00");
+  compress::CompressResult zsum = compress::zlib_decoder_finish(
+    compress::zlib_decoder_update(compress::zlib_decoder_init(), zbad));
+  print_i32(zsum.error);
+  print_nl();
+  str ztrail = str_concat(z, "x");
+  compress::CompressResult zt = compress::zlib_decoder_finish(
+    compress::zlib_decoder_update(compress::zlib_decoder_init(), ztrail));
+  print_i32(zt.error);
+  print_nl();
+  compress::CompressResult zmal = compress::zlib_decoder_finish(
+    compress::zlib_decoder_update(compress::zlib_decoder_init(), "\x78\x00"));
+  print_i32(zmal.error);
+  print_nl();
+  // Preset dictionary streaming + wrong dictionary failure.
+  str dict = "common prefix dictionary words";
+  str zdc = compress::zlib_compress_dict("common prefix payload", dict);
+  compress::ZlibDecoder dzd = compress::zlib_decoder_init_dict(dict);
+  dzd = compress::zlib_decoder_update(dzd, text::slice(zdc, 0usize, 3usize));
+  dzd = compress::zlib_decoder_update(dzd, text::slice(zdc, 3usize, str_len(zdc) - 3usize));
+  print_bool(compress::zlib_decoder_final(dzd) == "common prefix payload");
+  print_nl();
+  compress::CompressResult zwrong = compress::zlib_decoder_finish(
+    compress::zlib_decoder_update(compress::zlib_decoder_init(), zdc));
+  print_i32(zwrong.error);
+  print_nl();
+  // Streaming gzip: concatenated members split inside headers/trailers.
+  str g1 = compress::gzip_compress("first member stream ");
+  str g2 = compress::gzip_compress("second member");
+  str gc = str_concat(g1, g2);
+  compress::GzipDecoder gd = compress::gzip_decoder_init();
+  i = 0;
+  bool gprefix = true;
+  i32 glast = 0;
+  while i < (str_len(gc) as i32) {
+    gd = compress::gzip_decoder_update(gd, text::slice(gc, i as usize, 1usize));
+    str got = compress::gzip_decoder_output(gd);
+    if !prefix_prefix(got, "first member stream second member") { gprefix = false; }
+    if str_len(got) < (glast as usize) { gprefix = false; }
+    glast = str_len(got) as i32;
+    i = i + 1;
+  }
+  print_bool(gprefix);
+  print_nl();
+  print_i32(glast);
+  print_nl();
+  print_bool(compress::gzip_decoder_is_valid(gd));
+  print_nl();
+  print_bool(compress::gzip_decoder_final(gd) == "first member stream second member");
+  print_nl();
+  // gzip failure statuses through streaming state.
+  str gbad = str_concat(text::slice(g1, 0usize, str_len(g1) - 8usize), "\x00\x00\x00\x00");
+  gbad = str_concat(gbad, text::slice(g1, str_len(g1) - 4usize, 4usize));
+  compress::CompressResult gsum = compress::gzip_decoder_finish(
+    compress::gzip_decoder_update(compress::gzip_decoder_init(), gbad));
+  print_i32(gsum.error);
+  print_nl();
+  compress::CompressResult gtr = compress::gzip_decoder_finish(
+    compress::gzip_decoder_update(compress::gzip_decoder_init(), "\x1f\x8b"));
+  print_i32(gtr.error);
+  print_nl();
+  str gres = text::slice(g1, 0usize, 3usize);
+  gres = str_concat(gres, "\xe0");
+  gres = str_concat(gres, text::slice(g1, 4usize, str_len(g1) - 4usize));
+  compress::CompressResult gm = compress::gzip_decoder_finish(
+    compress::gzip_decoder_update(compress::gzip_decoder_init(), gres));
+  print_i32(gm.error);
+  print_nl();
+  // zstd compressed-block literal subset: RLE literals frame (single segment).
+  str zrle = "\x28\xb5\x2f\xfd\x20\x64\x25\x00\x00\x45\x06\x61\x00";
+  print_bool(compress::zstd_is_valid(zrle));
+  print_nl();
+  print_bool(compress::zstd_decompress(zrle) == text::repeat("a", 100usize));
+  print_nl();
+  // Raw literals compressed block (non-single segment, no content size).
+  str zraw = "\x28\xb5\x2f\xfd\x00\x00\x75\x00\x00\x60hello world \x00";
+  print_bool(compress::zstd_decompress(zraw) == "hello world ");
+  print_nl();
+  // Malformed compressed-literal (Huffman) block fails closed with 1.
+  str zcomp = "\x28\xb5\x2f\xfd\x00\x00\x1d\x00\x00\x06\x00\x00\x00\x00";
+  print_i32(compress::zstd_decompress_checked(zcomp).error);
+  print_nl();
+  // Nonzero sequences without sequence payload fail closed with 1.
+  str zseq = "\x28\xb5\x2f\xfd\x00\x00\x75\x00\x00\x60hello world \x01";
+  print_i32(compress::zstd_decompress_checked(zseq).error);
+  print_nl();
+  // Truncated checksummed frame and nonzero dictionary id fail closed.
+  print_i32(compress::zstd_decompress_checked("\x28\xb5\x2f\xfd\x04\x00").error);
+  print_nl();
+  print_i32(compress::zstd_decompress_checked("\x28\xb5\x2f\xfd\x21\x01").error);
+  print_nl();
+  return 0;
+}

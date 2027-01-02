@@ -1,40 +1,123 @@
 // Lang standard library: CSV tokenizer/formatter helpers (RFC 4180 subset).
 //
 // Parsing exposes counted access (`row_count`, `row_at`, `field_count`,
-// `field_at`, `row_field`) instead of a growable `Vec[str]`/AST because
-// generic collections and slices are not executable yet. Fields may be
-// quoted, with `""` representing a literal quote inside a quoted field.
-// Formatting quotes only fields containing `,`, `"`, CR or LF.
+// `field_at`, `row_field`) plus an immutable streaming cursor (`CsvReader`/
+// `csv_reader_next`) instead of a growable `Vec[str]`/AST because generic
+// collections and slices are not executable yet. The legacy helpers preserve
+// the original comma/double-quote LF/CRLF lenient behavior. Configured readers
+// (`CsvConfig`/`csv_reader_configured`) support delimiter, quote, escape byte,
+// doubled-quote policy, LF/CRLF/any newline policy, optional header skipping,
+// and strict malformed-quoting detection with deterministic error codes and
+// exact byte/1-based line-column offsets. Formatting quotes only fields
+// containing `,`, `"`, CR or LF.
 
 import std::encoding;
 import std::format;
+import std::io;
+import std::text;
 
-extern "lang" fn str_len(s: str) -> usize;
-extern "lang" fn str_concat(a: str, b: str) -> str;
+
+/// Status code: accepted.
+pub const CSV_OK: i32 = 0;
+/// Status code: invalid delimiter/quote/escape/newline configuration.
+pub const CSV_ERR_CONFIG: i32 = 1;
+/// Strict parse error: quoted field is not closed before end of input.
+pub const CSV_ERR_UNTERMINATED_QUOTE: i32 = 2;
+/// Strict parse error: quote byte inside an unquoted field.
+pub const CSV_ERR_UNQUOTED_QUOTE: i32 = 3;
+/// Strict parse error: non-delimiter/newline byte after a closing quote.
+pub const CSV_ERR_CHAR_AFTER_QUOTE: i32 = 4;
+/// Strict parse error: escape byte at end of input inside a quoted field.
+pub const CSV_ERR_DANGLING_ESCAPE: i32 = 5;
+/// Parse error: bare CR outside quotes (or CR under the LF-only policy).
+pub const CSV_ERR_BARE_CR: i32 = 6;
+/// Parse error: bare LF under the CRLF-only policy.
+pub const CSV_ERR_BARE_LF: i32 = 7;
+
+/// Newline policy: accept LF or CRLF row terminators (default). Under strict
+/// mode a bare CR outside quotes is rejected; legacy mode treats it as data.
+pub const CSV_EOL_ANY: i32 = 0;
+/// Newline policy: only LF terminates records; any CR outside quotes fails.
+pub const CSV_EOL_LF: i32 = 1;
+/// Newline policy: only CRLF terminates records; bare LF fails.
+pub const CSV_EOL_CRLF: i32 = 2;
 
 fn byte_str(b: u8) -> str {
   return encoding::byte_to_str(b);
 }
 
-fn is_trailing_cr(c: u8) -> bool {
-  return c == 13u8;
+/// Configuration for `csv_reader_configured`, `field_count_with`,
+/// `field_at_with`, and `csv_validate`. `escape == 0` disables a backslash-style
+/// escape byte; `double_quote` enables `""` inside quoted fields. `header`
+/// makes the reader consume and expose the first record separately. `strict`
+/// enables malformed-quoting validation with deterministic error codes.
+pub struct CsvConfig {
+  delimiter: u8,
+  quote: u8,
+  escape: u8,
+  double_quote: bool,
+  newline: i32,
+  strict: bool,
+  header: bool,
 }
 
-/// Number of fields in one CSV record. An empty record has 0 fields.
+/// Default configured reader: comma delimiter, double quote, no escape byte,
+/// doubled quotes enabled, LF/CRLF policy, strict malformed-quoting checks,
+/// and no header handling.
+pub fn csv_config_new() -> CsvConfig {
+  return CsvConfig(44u8, 34u8, 0u8, true, CSV_EOL_ANY, true, false);
+}
+
+fn csv_config_legacy() -> CsvConfig {
+  return CsvConfig(44u8, 34u8, 0u8, true, CSV_EOL_ANY, false, false);
+}
+
+fn csv_config_bad(cfg: CsvConfig) -> bool {
+  if cfg.delimiter == 13u8 || cfg.delimiter == 10u8 { return true; }
+  if cfg.quote == 13u8 || cfg.quote == 10u8 { return true; }
+  if cfg.delimiter == cfg.quote { return true; }
+  if cfg.escape != 0u8 {
+    if cfg.escape == 13u8 || cfg.escape == 10u8 { return true; }
+    if cfg.escape == cfg.delimiter || cfg.escape == cfg.quote {
+      return true;
+    }
+  }
+  if cfg.newline < 0 || cfg.newline > 2 { return true; }
+  return false;
+}
+
+/// Number of fields in one CSV record using the default lenient scanner.
+/// An empty record has 0 fields.
 pub fn field_count(line: str) -> i32 {
+  return field_count_with(line, csv_config_legacy());
+}
+
+/// Number of fields in one CSV record under `cfg` delimiter/quote/escape
+/// settings. Extraction is lenient; malformed input validation belongs to
+/// `csv_reader_configured`/`csv_validate`.
+pub fn field_count_with(line: str, cfg: CsvConfig) -> i32 {
   usize n = str_len(line);
   if n == 0usize {
     return 0;
   }
   i32 count = 1;
-  usize i = 0;
+  usize i = 0usize;
   bool in_quotes = false;
   bool field_start = true;
+  u8 delim = cfg.delimiter;
+  u8 quote = cfg.quote;
+  u8 esc = cfg.escape;
   while i < n {
     u8 c = line[i];
     if in_quotes {
-      if c == 34u8 {
-        if i + 1usize < n && line[i + 1usize] == 34u8 {
+      if esc != 0u8 && c == esc {
+        if i + 1usize < n {
+          i = i + 2usize;
+        } else {
+          i = i + 1usize;
+        }
+      } else if c == quote {
+        if cfg.double_quote && i + 1usize < n && line[i + 1usize] == quote {
           i = i + 2usize;
         } else {
           in_quotes = false;
@@ -44,11 +127,11 @@ pub fn field_count(line: str) -> i32 {
         i = i + 1usize;
       }
       field_start = false;
-    } else if c == 34u8 && field_start {
+    } else if c == quote && field_start {
       in_quotes = true;
       field_start = false;
       i = i + 1usize;
-    } else if c == 44u8 {
+    } else if c == delim {
       count = count + 1;
       field_start = true;
       i = i + 1usize;
@@ -60,25 +143,44 @@ pub fn field_count(line: str) -> i32 {
   return count;
 }
 
-/// Field at zero-based `index` in one CSV record, with quotes removed and
-/// doubled quotes unescaped. Returns `""` when `index` is out of range.
+/// Field at zero-based `index` in one CSV record using the default lenient
+/// scanner, with quotes removed and doubled quotes unescaped. Returns `""` when
+/// `index` is out of range.
 pub fn field_at(line: str, index: i32) -> str {
+  return field_at_with(line, index, csv_config_legacy());
+}
+
+/// Field at zero-based `index` under `cfg` delimiter/quote/escape/doubling
+/// settings. Returns `""` when out of range. Lenient extraction mirrors
+/// `field_at`; strict validation is reported by the streaming reader.
+pub fn field_at_with(line: str, index: i32, cfg: CsvConfig) -> str {
   if index < 0 {
     return "";
   }
   usize n = str_len(line);
   usize i = 0;
   i32 idx = 0;
+  u8 delim = cfg.delimiter;
+  u8 quote = cfg.quote;
+  u8 esc = cfg.escape;
   while i <= n {
     str field = "";
-    bool quoted = i < n && line[i] == 34u8;
+    bool quoted = i < n && line[i] == quote;
     if quoted {
       i = i + 1usize;
       while i < n {
         u8 c = line[i];
-        if c == 34u8 {
-          if i + 1usize < n && line[i + 1usize] == 34u8 {
-            field = str_concat(field, "\"");
+        if esc != 0u8 && c == esc {
+          if i + 1usize < n {
+            field = str_concat(field, byte_str(line[i + 1usize]));
+            i = i + 2usize;
+          } else {
+            i = i + 1usize;
+          }
+        } else if c == quote {
+          if cfg.double_quote && i + 1usize < n &&
+             line[i + 1usize] == quote {
+            field = str_concat(field, byte_str(quote));
             i = i + 2usize;
           } else {
             i = i + 1usize;
@@ -89,11 +191,11 @@ pub fn field_at(line: str, index: i32) -> str {
           i = i + 1usize;
         }
       }
-      while i < n && line[i] != 44u8 {
+      while i < n && line[i] != delim {
         i = i + 1usize;
       }
     } else {
-      while i < n && line[i] != 44u8 {
+      while i < n && line[i] != delim {
         field = str_concat(field, byte_str(line[i]));
         i = i + 1usize;
       }
@@ -101,7 +203,7 @@ pub fn field_at(line: str, index: i32) -> str {
     if idx == index {
       return field;
     }
-    if i < n && line[i] == 44u8 {
+    if i < n && line[i] == delim {
       i = i + 1usize;
       idx = idx + 1;
     } else {
@@ -111,65 +213,388 @@ pub fn field_at(line: str, index: i32) -> str {
   return "";
 }
 
-/// Number of records in `text` (split on LF; a trailing LF does not create an
-/// extra empty record, CR before LF is dropped by `row_at`).
-pub fn row_count(text: str) -> i32 {
-  usize n = str_len(text);
-  if n == 0usize {
-    return 0;
-  }
-  i32 count = 0;
-  usize i = 0;
-  while i < n {
-    if text[i] == 10u8 {
-      count = count + 1;
+struct CsvPosInfo {
+  line: i32,
+  column: i32,
+}
+
+fn csv_pos_info(s: str, offset: usize) -> CsvPosInfo {
+  usize n = str_len(s);
+  usize limit = offset;
+  if limit > n { limit = n; }
+  i32 line = 1;
+  i32 column = 1;
+  usize i = 0usize;
+  while i < limit {
+    if s[i] == 10u8 {
+      line = line + 1;
+      column = 1;
+    } else {
+      column = column + 1;
     }
     i = i + 1usize;
   }
-  if text[n - 1usize] != 10u8 {
+  return CsvPosInfo(line, column);
+}
+
+struct CsvScan {
+  ok: bool,
+  code: i32,
+  err_offset: usize,
+  has_record: bool,
+  record: str,
+  next_pos: usize,
+}
+
+fn csv_scan_fail(code: i32, offset: usize) -> CsvScan {
+  return CsvScan(false, code, offset, false, "", offset);
+}
+
+fn csv_scan_record(text: str, start: usize, cfg: CsvConfig) -> CsvScan {
+  usize n = str_len(text);
+  if start >= n {
+    return CsvScan(true, CSV_OK, 0usize, false, "", start);
+  }
+  usize i = start;
+  bool in_quotes = false;
+  bool field_start = true;
+  bool after_quote = false;
+  u8 delim = cfg.delimiter;
+  u8 quote = cfg.quote;
+  u8 esc = cfg.escape;
+  while i < n {
+    u8 c = text[i];
+    if in_quotes {
+      if esc != 0u8 && c == esc {
+        if i + 1usize >= n {
+          if cfg.strict {
+            return csv_scan_fail(CSV_ERR_DANGLING_ESCAPE, i);
+          }
+          i = i + 1usize;
+        } else {
+          i = i + 2usize;
+        }
+        continue;
+      }
+      if c == quote {
+        if cfg.double_quote && i + 1usize < n &&
+           text[i + 1usize] == quote {
+          i = i + 2usize;
+          continue;
+        }
+        in_quotes = false;
+        after_quote = true;
+        i = i + 1usize;
+        continue;
+      }
+      i = i + 1usize;
+      continue;
+    }
+    if after_quote {
+      if c == delim {
+        after_quote = false;
+        field_start = true;
+        i = i + 1usize;
+        continue;
+      }
+      if c != 10u8 && c != 13u8 {
+        if cfg.strict {
+          return csv_scan_fail(CSV_ERR_CHAR_AFTER_QUOTE, i);
+        }
+        after_quote = false;
+        field_start = false;
+        i = i + 1usize;
+        continue;
+      }
+    }
+    if c == 13u8 {
+      if cfg.newline == CSV_EOL_LF {
+        return csv_scan_fail(CSV_ERR_BARE_CR, i);
+      }
+      if i + 1usize < n && text[i + 1usize] == 10u8 {
+        str rec = text::substr(text, start, i);
+        return CsvScan(true, CSV_OK, 0usize, true, rec, i + 2usize);
+      }
+      if cfg.newline == CSV_EOL_CRLF || cfg.strict {
+        return csv_scan_fail(CSV_ERR_BARE_CR, i);
+      }
+      after_quote = false;
+      field_start = false;
+      i = i + 1usize;
+      continue;
+    }
+    if c == 10u8 {
+      if cfg.newline == CSV_EOL_CRLF {
+        return csv_scan_fail(CSV_ERR_BARE_LF, i);
+      }
+      str rec = text::substr(text, start, i);
+      return CsvScan(true, CSV_OK, 0usize, true, rec, i + 1usize);
+    }
+    if field_start && c == quote {
+      in_quotes = true;
+      field_start = false;
+      after_quote = false;
+      i = i + 1usize;
+      continue;
+    }
+    if c == delim {
+      field_start = true;
+      after_quote = false;
+      i = i + 1usize;
+      continue;
+    }
+    if c == quote && !field_start && cfg.strict {
+      return csv_scan_fail(CSV_ERR_UNQUOTED_QUOTE, i);
+    }
+    field_start = false;
+    after_quote = false;
+    i = i + 1usize;
+  }
+  if in_quotes {
+    if cfg.strict {
+      return csv_scan_fail(CSV_ERR_UNTERMINATED_QUOTE, n);
+    }
+    str rec = text::substr(text, start, n);
+    return CsvScan(true, CSV_OK, 0usize, true, rec, n);
+  }
+  usize stop = n;
+  if cfg.newline == CSV_EOL_ANY && !after_quote && stop > start &&
+     text[stop - 1usize] == 13u8 {
+    stop = stop - 1usize;
+  }
+  str rec = text::substr(text, start, stop);
+  return CsvScan(true, CSV_OK, 0usize, true, rec, n);
+}
+
+/// Immutable cursor over CSV text for record-by-record streaming. The legacy
+/// `csv_reader_new` keeps the original lenient scanner; configured readers use
+/// `csv_reader_configured`.
+pub struct CsvReader {
+  text: str,
+  pos: usize,
+  config: CsvConfig,
+  header: str,
+  header_done: bool,
+  failed: bool,
+  error_code: i32,
+  error_offset: usize,
+  error_line: i32,
+  error_column: i32,
+}
+
+/// One `csv_reader_next` result: `record` (without its terminator), the
+/// advanced reader position `next`, and `done` when no record was available.
+/// `ok`/`code` report strict parse errors; `offset` is the record start byte
+/// offset on success or the exact failing byte offset on error, with 1-based
+/// byte `line`/`column` populated on errors. `header` exposes the consumed
+/// header record when header handling is enabled.
+pub struct CsvRead {
+  record: str,
+  next: CsvReader,
+  done: bool,
+  ok: bool,
+  code: i32,
+  offset: usize,
+  line: i32,
+  column: i32,
+  header: str,
+}
+
+/// Result of constructing a CSV reader.
+pub struct CsvReaderInit {
+  ok: bool,
+  code: i32,
+  reader: CsvReader,
+}
+
+/// Validation result for a whole input under a `CsvConfig`.
+pub struct CsvStatus {
+  ok: bool,
+  code: i32,
+  offset: usize,
+  line: i32,
+  column: i32,
+}
+
+fn csv_reader_make(text: str, pos: usize, cfg: CsvConfig, header: str,
+                   header_done: bool, failed: bool, code: i32,
+                   err_offset: usize, err_line: i32,
+                   err_column: i32) -> CsvReader {
+  return CsvReader(text, pos, cfg, header, header_done, failed, code,
+                   err_offset, err_line, err_column);
+}
+
+/// Cursor at the start of `text` using the original lenient comma/quote
+/// behavior (comma delimiter, `"` quote, doubled-quote unescaping, LF/CRLF
+/// stripping, no escape byte, no header handling).
+pub fn csv_reader_new(text: str) -> CsvReader {
+  return csv_reader_make(text, 0usize, csv_config_legacy(), "", true, false,
+                         CSV_OK, 0usize, 0, 0);
+}
+
+/// Cursor at the start of `text` using `cfg`; invalid configuration fails
+/// closed with `CSV_ERR_CONFIG` and a sticky error reader.
+pub fn csv_reader_configured(text: str, cfg: CsvConfig) -> CsvReaderInit {
+  if csv_config_bad(cfg) {
+    CsvReader bad = csv_reader_make(text, 0usize, cfg, "", true, true,
+                                    CSV_ERR_CONFIG, 0usize, 1, 1);
+    return CsvReaderInit(false, CSV_ERR_CONFIG, bad);
+  }
+  return CsvReaderInit(true, CSV_OK,
+                       csv_reader_make(text, 0usize, cfg, "", false, false,
+                                       CSV_OK, 0usize, 0, 0));
+}
+
+/// Build a configured cursor from all remaining bytes of a `std::io::Read`
+/// value (for example `StringReader` or `BufferedReader`). No hidden file load
+/// happens here: the caller decides which reader/handle supplies the bytes.
+pub fn csv_reader_from_read[R: io::Read](r: R, cfg: CsvConfig) -> CsvReaderInit {
+  return csv_reader_configured(r.read_all(), cfg);
+}
+
+/// Current byte offset in the cursor's text.
+pub fn csv_reader_pos(r: CsvReader) -> usize {
+  return r.pos;
+}
+
+/// Remaining byte count in the cursor's text.
+pub fn csv_reader_remaining(r: CsvReader) -> usize {
+  usize n = str_len(r.text);
+  if r.pos >= n { return 0usize; }
+  return n - r.pos;
+}
+
+/// True when the cursor has no bytes left.
+pub fn csv_reader_eof(r: CsvReader) -> bool {
+  return csv_reader_remaining(r) == 0usize;
+}
+
+/// Consumed header record text when header handling is enabled (empty before
+/// the first `csv_reader_next` or when no header was present).
+pub fn csv_reader_header(r: CsvReader) -> str {
+  return r.header;
+}
+
+/// Sticky reader error code (`CSV_OK` while usable).
+pub fn csv_reader_error(r: CsvReader) -> i32 {
+  return r.error_code;
+}
+
+fn csv_reader_fail_read(r: CsvReader, code: i32, offset: usize) -> CsvRead {
+  CsvPosInfo pi = csv_pos_info(r.text, offset);
+  CsvReader next = csv_reader_make(r.text, offset, r.config, r.header,
+                                   r.header_done, true, code, offset,
+                                   pi.line, pi.column);
+  return CsvRead("", next, true, false, code, offset, pi.line, pi.column,
+                 r.header);
+}
+
+/// Read the next CSV record from the cursor. Legacy readers preserve the
+/// original lenient tokenization (quoted fields may contain delimiters and
+/// embedded LF/CRLF; doubled quotes are literal; a trailing LF/CRLF terminator
+/// is excluded). Configured strict readers validate quoting/newline policy and
+/// return `ok = false` with `code`/`offset`/`line`/`column` on the first
+/// malformed byte; the error is sticky on `next`. When `cfg.header` is set,
+/// the first call consumes and caches the header (exposed via `header` and
+/// `csv_reader_header`) and then returns the first data record.
+pub fn csv_reader_next(r: CsvReader) -> CsvRead {
+  if r.failed {
+    return CsvRead("", r, true, false, r.error_code, r.error_offset,
+                   r.error_line, r.error_column, r.header);
+  }
+  CsvReader cur = r;
+  if cur.config.header && !cur.header_done {
+    CsvScan hs = csv_scan_record(cur.text, cur.pos, cur.config);
+    if !hs.ok {
+      return csv_reader_fail_read(cur, hs.code, hs.err_offset);
+    }
+    if !hs.has_record {
+      CsvReader nx = csv_reader_make(cur.text, str_len(cur.text),
+                                     cur.config, "", true, false, CSV_OK,
+                                     0usize, 0, 0);
+      return CsvRead("", nx, true, true, CSV_OK, cur.pos, 0, 0, "");
+    }
+    cur = csv_reader_make(cur.text, hs.next_pos, cur.config, hs.record,
+                          true, false, CSV_OK, 0usize, 0, 0);
+  }
+  CsvScan ds = csv_scan_record(cur.text, cur.pos, cur.config);
+  if !ds.ok {
+    return csv_reader_fail_read(cur, ds.code, ds.err_offset);
+  }
+  if !ds.has_record {
+    CsvReader nx = csv_reader_make(cur.text, cur.pos, cur.config, cur.header,
+                                   cur.header_done, false, CSV_OK, 0usize,
+                                   0, 0);
+    return CsvRead("", nx, true, true, CSV_OK, cur.pos, 0, 0, cur.header);
+  }
+  CsvReader nx = csv_reader_make(cur.text, ds.next_pos, cur.config,
+                                 cur.header, cur.header_done, false, CSV_OK,
+                                 0usize, 0, 0);
+  return CsvRead(ds.record, nx, false, true, CSV_OK, cur.pos, 0, 0,
+                 cur.header);
+}
+
+/// Validate the whole input under `cfg`, returning the first deterministic
+/// error code and exact byte/1-based line-column offset, or `ok = true`.
+pub fn csv_validate(text: str, cfg: CsvConfig) -> CsvStatus {
+  CsvReaderInit init = csv_reader_configured(text, cfg);
+  if !init.ok {
+    return CsvStatus(false, init.code, 0usize, 1, 1);
+  }
+  CsvReader r = init.reader;
+  while true {
+    CsvRead rd = csv_reader_next(r);
+    if !rd.ok {
+      return CsvStatus(false, rd.code, rd.offset, rd.line, rd.column);
+    }
+    if rd.done {
+      return CsvStatus(true, CSV_OK, 0usize, 0, 0);
+    }
+    r = rd.next;
+  }
+  return CsvStatus(true, CSV_OK, 0usize, 0, 0);
+}
+
+/// Number of records in `text` using RFC 4180 quoting (embedded newlines
+/// inside quoted fields do not split records; a trailing terminator does not
+/// create an extra empty record). Uses the legacy lenient scanner.
+pub fn row_count(text: str) -> i32 {
+  CsvReader r = csv_reader_new(text);
+  i32 count = 0;
+  while true {
+    CsvRead read = csv_reader_next(r);
+    if read.done {
+      return count;
+    }
     count = count + 1;
+    r = read.next;
   }
   return count;
 }
 
-/// Record at zero-based `index` without its terminating LF/CRLF. Returns `""`
-/// when out of range.
+/// Record at zero-based `index` without its terminating LF/CRLF using the
+/// legacy lenient scanner. Returns `""` when out of range.
 pub fn row_at(text: str, index: i32) -> str {
   if index < 0 {
     return "";
   }
-  usize n = str_len(text);
+  CsvReader r = csv_reader_new(text);
   i32 row = 0;
-  usize start = 0;
-  usize i = 0;
-  while i <= n {
-    bool at_end = i == n;
-    if at_end || text[i] == 10u8 {
-      if row == index {
-        usize stop = i;
-        if stop > start && is_trailing_cr(text[stop - 1usize]) {
-          stop = stop - 1usize;
-        }
-        str out = "";
-        usize k = start;
-        while k < stop {
-          out = str_concat(out, byte_str(text[k]));
-          k = k + 1usize;
-        }
-        return out;
-      }
-      if at_end {
-        return "";
-      }
-      row = row + 1;
-      start = i + 1usize;
+  while true {
+    CsvRead read = csv_reader_next(r);
+    if read.done {
+      return "";
     }
-    i = i + 1usize;
+    if row == index {
+      return read.record;
+    }
+    row = row + 1;
+    r = read.next;
   }
   return "";
 }
 
-/// Field at (`row`, `col`) in multi-record CSV text.
+/// Field at (`row`, `col`) in multi-record CSV text using legacy defaults.
 pub fn row_field(text: str, row: i32, col: i32) -> str {
   return field_at(row_at(text, row), col);
 }
@@ -204,20 +629,185 @@ pub fn format_field(s: str) -> str {
   return str_concat(out, "\"");
 }
 
-/// Format a one-field record.
+/// Format the first `count` fields of `fields` as one comma-separated CSV
+/// record. A non-positive `count` returns `""`; `count` past the view extent
+/// traps `R0001`.
+pub fn format_row(fields: view [str], count: i32) -> str {
+  str out = "";
+  i32 i = 0;
+  while i < count {
+    if i > 0 { out = str_concat(out, ","); }
+    out = str_concat(out, format_field(fields[i]));
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Deprecated arity-suffixed helper: use `format_row` with a local `str[1]`.
+@deprecated
 pub fn format_row1(a: str) -> str {
-  return format_field(a);
+  str[1] parts = [a];
+  return format_row(&parts, 1);
 }
 
-/// Format a two-field record separated by commas.
+/// Deprecated arity-suffixed helper: use `format_row` with a local `str[2]`.
+@deprecated
 pub fn format_row2(a: str, b: str) -> str {
-  str out = str_concat(format_field(a), ",");
-  return str_concat(out, format_field(b));
+  str[2] parts = [a, b];
+  return format_row(&parts, 2);
 }
 
-/// Format a three-field record separated by commas.
+/// Deprecated arity-suffixed helper: use `format_row` with a local `str[3]`.
+@deprecated
 pub fn format_row3(a: str, b: str, c: str) -> str {
-  str out = str_concat(format_field(a), ",");
-  out = format::concat3(out, format_field(b), ",");
-  return str_concat(out, format_field(c));
+  str[3] parts = [a, b, c];
+  return format_row(&parts, 3);
+}
+
+// ---- streaming CSV writer --------------------------------------------------
+
+/// Streaming RFC 4180 CSV writer state. Fields and row terminators are emitted
+/// as chunks through `csv_writer_field`/`csv_writer_end_row`; no full document
+/// is buffered. The writer tracks the current field column and completed row
+/// count. Delimiter/quote bytes may be configured; CR/LF or equal
+/// delimiter/quote bytes are rejected with `CSV_ERR_CONFIG`.
+pub struct CsvWriter {
+  delimiter: u8,
+  quote: u8,
+  crlf: bool,
+  column: i32,
+  rows: i64,
+  error: i32,
+}
+
+/// Result of constructing a configured CSV writer.
+pub struct CsvWriteInit {
+  ok: bool,
+  code: i32,
+  writer: CsvWriter,
+}
+
+/// Result of one CSV writer event. `chunk` holds the bytes emitted by the
+/// event (`""` on error); `column` is the number of fields written in the
+/// current row and `row` the number of completed rows after the event.
+pub struct CsvWriteResult {
+  ok: bool,
+  code: i32,
+  chunk: str,
+  column: i32,
+  row: i64,
+}
+
+/// Fresh RFC 4180 writer using `,` as delimiter, `"` as quote and LF row
+/// terminators.
+pub fn csv_writer_new() -> CsvWriter {
+  return CsvWriter(44u8, 34u8, false, 0, 0i64, CSV_OK);
+}
+
+/// Configure delimiter/quote bytes and CRLF (`true`) or LF (`false`) row
+/// terminators. Delimiter/quote bytes must not be CR/LF and must differ.
+pub fn csv_writer_configured(delimiter: u8, quote: u8,
+                             crlf: bool) -> CsvWriteInit {
+  bool bad = delimiter == 13u8 || delimiter == 10u8 ||
+             quote == 13u8 || quote == 10u8 || delimiter == quote;
+  if bad {
+    return CsvWriteInit(false, CSV_ERR_CONFIG,
+                        CsvWriter(delimiter, quote, crlf, 0, 0i64,
+                                  CSV_ERR_CONFIG));
+  }
+  return CsvWriteInit(true, CSV_OK,
+                      CsvWriter(delimiter, quote, crlf, 0, 0i64, CSV_OK));
+}
+
+/// Configured delimiter byte.
+pub fn csv_writer_delimiter(w: CsvWriter) -> u8 {
+  return w.delimiter;
+}
+
+/// Configured quote byte.
+pub fn csv_writer_quote(w: CsvWriter) -> u8 {
+  return w.quote;
+}
+
+/// True when the writer terminates rows with CRLF.
+pub fn csv_writer_uses_crlf(w: CsvWriter) -> bool {
+  return w.crlf;
+}
+
+/// Number of fields written in the current (unterminated) row.
+pub fn csv_writer_column(w: CsvWriter) -> i32 {
+  return w.column;
+}
+
+/// Number of completed rows.
+pub fn csv_writer_row_count(w: CsvWriter) -> i64 {
+  return w.rows;
+}
+
+/// Sticky writer error code (`CSV_OK` when usable).
+pub fn csv_writer_error(w: CsvWriter) -> i32 {
+  return w.error;
+}
+
+fn csv_field_chunk(value: str, delimiter: u8, quote: u8) -> str {
+  usize n = str_len(value);
+  bool need = false;
+  usize i = 0usize;
+  while i < n {
+    u8 c = value[i];
+    if c == delimiter || c == quote || c == 10u8 || c == 13u8 {
+      need = true;
+    }
+    i = i + 1usize;
+  }
+  if !need {
+    return value;
+  }
+  str out = byte_str(quote);
+  i = 0usize;
+  while i < n {
+    u8 c = value[i];
+    if c == quote {
+      out = str_concat(out, byte_str(quote));
+      out = str_concat(out, byte_str(quote));
+    } else {
+      out = str_concat(out, byte_str(c));
+    }
+    i = i + 1usize;
+  }
+  return str_concat(out, byte_str(quote));
+}
+
+/// Append one field to the current row, emitting the delimiter separator when
+/// the row already has fields and quoting only when the field contains the
+/// delimiter, quote, CR or LF (embedded quotes are doubled). Fails closed with
+/// the writer's sticky `error` (for an invalid configuration).
+pub fn csv_writer_field(w: view mut CsvWriter, value: str) -> CsvWriteResult {
+  if (*w).error != CSV_OK {
+    return CsvWriteResult(false, (*w).error, "", (*w).column, (*w).rows);
+  }
+  str chunk = "";
+  if (*w).column > 0 {
+    chunk = byte_str((*w).delimiter);
+  }
+  chunk = str_concat(chunk,
+                     csv_field_chunk(value, (*w).delimiter, (*w).quote));
+  (*w).column = (*w).column + 1;
+  return CsvWriteResult(true, CSV_OK, chunk, (*w).column, (*w).rows);
+}
+
+/// Terminate the current row with LF or CRLF, emit it as a chunk, reset the
+/// column to zero and increment the completed-row count. Calling it on an
+/// empty row emits a blank record.
+pub fn csv_writer_end_row(w: view mut CsvWriter) -> CsvWriteResult {
+  if (*w).error != CSV_OK {
+    return CsvWriteResult(false, (*w).error, "", (*w).column, (*w).rows);
+  }
+  str chunk = "\n";
+  if (*w).crlf {
+    chunk = "\r\n";
+  }
+  (*w).column = 0;
+  (*w).rows = (*w).rows + 1i64;
+  return CsvWriteResult(true, CSV_OK, chunk, 0, (*w).rows);
 }

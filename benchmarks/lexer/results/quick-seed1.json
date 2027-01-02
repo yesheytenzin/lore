@@ -1,0 +1,219 @@
+{
+  "availability": {
+    "auto": {
+      "active": "avx2",
+      "requested": "auto",
+      "supported": true
+    },
+    "avx2": {
+      "active": "avx2",
+      "requested": "avx2",
+      "supported": true
+    },
+    "scalar": {
+      "active": "scalar",
+      "requested": "scalar",
+      "supported": true
+    },
+    "sse2": {
+      "active": "sse2",
+      "requested": "sse2",
+      "supported": true
+    }
+  },
+  "compile_timing": {
+    "command": "lang check --no-cache --json",
+    "modes": {
+      "auto": {
+        "max_ms": 12.774,
+        "median_ms": 12.336,
+        "min_ms": 12.061,
+        "runs": 5,
+        "samples_ms": [
+          12.196,
+          12.061,
+          12.774,
+          12.336,
+          12.372
+        ]
+      },
+      "scalar": {
+        "max_ms": 13.238,
+        "median_ms": 12.33,
+        "min_ms": 11.941,
+        "runs": 5,
+        "samples_ms": [
+          13.238,
+          12.351,
+          12.055,
+          11.941,
+          12.33
+        ]
+      }
+    }
+  },
+  "compiler": "/usr/bin/cc",
+  "config": {
+    "compile_runs": 5,
+    "repeat": 8,
+    "warmup": 2
+  },
+  "corpus": {
+    "files": 26,
+    "lexer_sha256": "49c9160aeb24098d2e2b96888052034b9b2c81520f885d0d00173edf53f106c2",
+    "paths": [
+      "stdlib/blake3.lore",
+      "stdlib/collections.lore",
+      "stdlib/compress.lore",
+      "stdlib/core.lore",
+      "stdlib/crypto.lore",
+      "stdlib/csv.lore",
+      "stdlib/encoding.lore",
+      "stdlib/format.lore",
+      "stdlib/hash.lore",
+      "stdlib/io.lore",
+      "stdlib/json.lore",
+      "stdlib/math.lore",
+      "stdlib/os.lore",
+      "stdlib/prelude.lore",
+      "stdlib/proptest.lore",
+      "stdlib/regex.lore",
+      "stdlib/sync.lore",
+      "stdlib/tasks.lore",
+      "stdlib/testing.lore",
+      "stdlib/text.lore",
+      "stdlib/time.lore",
+      "stdlib/toml.lore",
+      "stdlib/unicode.lore",
+      "stdlib/verify.lore",
+      "tests/frontend/valid.lore",
+      "build/lexer-bench/synthetic_hot.lore"
+    ],
+    "synthetic_sha256": "cb965058662a89dda5e2023eeb7a410fbe1443859b1071b34e5405225e4016b7"
+  },
+  "host": {
+    "cpu_count": 12,
+    "machine": "x86_64",
+    "system": "Linux"
+  },
+  "parity": true,
+  "results": {
+    "auto": {
+      "active_isa": "avx2",
+      "bytes_per_pass": 928912,
+      "bytes_per_sec": 160144764.584,
+      "diag_errors": 0,
+      "elapsed_ns": 46403615,
+      "files": 26,
+      "isa": "auto",
+      "repeat": 8,
+      "schema_version": 1,
+      "stats": {
+        "buffers": 208,
+        "comment_scan_bytes": 1583896,
+        "ident_scan_bytes": 2609672,
+        "input_bytes": 7431296,
+        "number_scan_bytes": 536592,
+        "scalar_bytes": 3864,
+        "scan_bytes": 6021856,
+        "simd_blocks_avx2": 48960,
+        "simd_blocks_sse2": 0,
+        "simd_bytes": 6017992,
+        "tokens": 1360152,
+        "whitespace_scan_bytes": 1291696
+      },
+      "token_hash": "0x324792e0ef7428b9",
+      "tokens_per_pass": 170019,
+      "tokens_per_sec": 29311337.059,
+      "warmup": 2
+    },
+    "avx2": {
+      "active_isa": "avx2",
+      "bytes_per_pass": 928912,
+      "bytes_per_sec": 165982971.822,
+      "diag_errors": 0,
+      "elapsed_ns": 44771436,
+      "files": 26,
+      "isa": "avx2",
+      "repeat": 8,
+      "schema_version": 1,
+      "stats": {
+        "buffers": 208,
+        "comment_scan_bytes": 1583896,
+        "ident_scan_bytes": 2609672,
+        "input_bytes": 7431296,
+        "number_scan_bytes": 536592,
+        "scalar_bytes": 3864,
+        "scan_bytes": 6021856,
+        "simd_blocks_avx2": 48960,
+        "simd_blocks_sse2": 0,
+        "simd_bytes": 6017992,
+        "tokens": 1360152,
+        "whitespace_scan_bytes": 1291696
+      },
+      "token_hash": "0x324792e0ef7428b9",
+      "tokens_per_pass": 170019,
+      "tokens_per_sec": 30379905.617,
+      "warmup": 2
+    },
+    "scalar": {
+      "active_isa": "scalar",
+      "bytes_per_pass": 928912,
+      "bytes_per_sec": 156863268.257,
+      "diag_errors": 0,
+      "elapsed_ns": 47374354,
+      "files": 26,
+      "isa": "scalar",
+      "repeat": 8,
+      "schema_version": 1,
+      "stats": {
+        "buffers": 208,
+        "comment_scan_bytes": 1583896,
+        "ident_scan_bytes": 2609672,
+        "input_bytes": 7431296,
+        "number_scan_bytes": 536592,
+        "scalar_bytes": 6021856,
+        "scan_bytes": 6021856,
+        "simd_blocks_avx2": 0,
+        "simd_blocks_sse2": 0,
+        "simd_bytes": 0,
+        "tokens": 1360152,
+        "whitespace_scan_bytes": 1291696
+      },
+      "token_hash": "0x324792e0ef7428b9",
+      "tokens_per_pass": 170019,
+      "tokens_per_sec": 28710723.95,
+      "warmup": 2
+    },
+    "sse2": {
+      "active_isa": "sse2",
+      "bytes_per_pass": 928912,
+      "bytes_per_sec": 166474254.049,
+      "diag_errors": 0,
+      "elapsed_ns": 44639311,
+      "files": 26,
+      "isa": "sse2",
+      "repeat": 8,
+      "schema_version": 1,
+      "stats": {
+        "buffers": 208,
+        "comment_scan_bytes": 1583896,
+        "ident_scan_bytes": 2609672,
+        "input_bytes": 7431296,
+        "number_scan_bytes": 536592,
+        "scalar_bytes": 1216,
+        "scan_bytes": 6021856,
+        "simd_blocks_avx2": 0,
+        "simd_blocks_sse2": 140448,
+        "simd_bytes": 6020640,
+        "tokens": 1360152,
+        "whitespace_scan_bytes": 1291696
+      },
+      "token_hash": "0x324792e0ef7428b9",
+      "tokens_per_pass": 170019,
+      "tokens_per_sec": 30469825.128,
+      "warmup": 2
+    }
+  },
+  "schema_version": 1
+}

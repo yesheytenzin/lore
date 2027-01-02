@@ -1,0 +1,13 @@
+//! Runnable documentation example for delayed timers.
+/// ```lang-doc-test run
+/// fn target(ch: chan[i32], v: i32) -> void { chan_send(ch, v); }
+/// fn main() -> i32 {
+///   chan[i32] c = chan_new[i32](1);
+///   Timer tm = timer target(c, 2);
+///   if !timer_arm(tm, 1000) { return 1; }
+///   if !timer_cancel(tm) { return 2; }
+///   if !timer_destroy(tm) { return 3; }
+///   return 0;
+/// }
+/// ```
+pub fn example_timers() -> i32 { return 0; }

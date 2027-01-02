@@ -1,0 +1,3 @@
+fn f(x: i32) -> i32 requires move x > 0 {
+  return x;
+}

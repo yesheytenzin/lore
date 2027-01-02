@@ -243,6 +243,13 @@ timer_block_cb:
     call lang_rt_mutex_unlock
     ret
 
+timer_dtor_cb:
+    testq %rdi, %rdi
+    jz .Ltimer_dtor_null
+    lock addq $1, (%rdi)
+.Ltimer_dtor_null:
+    ret
+
 /* ===================================================================== */
 /* Mode m: many tasks on few workers, concurrency, pooling, stats layout */
 /* ===================================================================== */
@@ -967,6 +974,115 @@ timer_block_cb:
     testq %rax, %rax
     jnz .Lfail
     movq $0, block_mutex(%rip)
+
+    /* ABI v6 owned-timer destructor, join/timeout, and scope close. */
+    movq $0, timer_dtor_counter(%rip)
+    movq $0, timer_counter(%rip)
+    leaq timer_cb(%rip), %rdi
+    leaq timer_dtor_counter(%rip), %rsi
+    leaq timer_dtor_cb(%rip), %rdx
+    call lang_rt_timer_create_owned
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    movl $5000000, %esi
+    call lang_rt_timer_arm
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    xorl %esi, %esi
+    call lang_rt_timer_join_timeout
+    cmpq $-110, %rax
+    jne .Lfail
+    movq $0, timer_counter(%rip)
+    movq %r12, %rdi
+    call lang_rt_timer_join
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $1, timer_counter(%rip)
+    jne .Lfail
+    cmpq $0, timer_dtor_counter(%rip)
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $1, timer_dtor_counter(%rip)
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_destroy
+    cmpq $-22, %rax
+    jne .Lfail
+    cmpq $1, timer_dtor_counter(%rip)
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_close
+    cmpq $-22, %rax
+    jne .Lfail
+    cmpq $1, timer_dtor_counter(%rip)
+    jne .Lfail
+
+    /* close joins an armed timer, runs its callback, then destroys/reclaims */
+    movq $0, timer_counter(%rip)
+    leaq timer_cb(%rip), %rdi
+    leaq timer_dtor_counter(%rip), %rsi
+    leaq timer_dtor_cb(%rip), %rdx
+    call lang_rt_timer_create_owned
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    movl $5000000, %esi
+    call lang_rt_timer_arm
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_close
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $1, timer_counter(%rip)
+    jne .Lfail
+    cmpq $2, timer_dtor_counter(%rip)
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_close
+    cmpq $-22, %rax
+    jne .Lfail
+
+    /* join_timeout leaves an armed timer live; cancel makes join immediate */
+    leaq timer_block_cb(%rip), %rdi
+    leaq timer_dtor_counter(%rip), %rsi
+    leaq timer_dtor_cb(%rip), %rdx
+    call lang_rt_timer_create_owned
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    movl $100000000, %esi
+    call lang_rt_timer_arm
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    movl $1000000, %esi
+    call lang_rt_timer_join_timeout
+    cmpq $-110, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_cancel
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    movl $0, %esi
+    call lang_rt_timer_join_timeout
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_timer_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $3, timer_dtor_counter(%rip)
+    jne .Lfail
 
     xorl %edi, %edi
     call lang_rt_task_scheduler_shutdown
@@ -1752,6 +1868,7 @@ recv_out:          .zero 8
 delayed_counter:   .zero 8
 shutdown_result:   .zero 8
 timer_counter:     .zero 8
+timer_dtor_counter: .zero 8
 stats_buf:         .zero 96
 block_mutex:       .zero 8
 blocked_timer_counter: .zero 8

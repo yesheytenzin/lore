@@ -14,10 +14,11 @@ and traps are defined in `04-expressions.md`.
 - Scope exit executes, in this order: `defer` blocks in reverse declaration
   order, then `errdefer` blocks when exiting via error propagation, then
   automatic drops in reverse declaration order (`§05.10`, `§07.5`).
-- A block used as an expression (`{ expr }`, planned grammar primary) yields
-  its trailing expression value; blocks with no trailing expression are
-  `void`. Control flow that exits the block early (`return`, `?`, `break`)
-  makes the block value unavailable on those paths.
+- A block used as an expression (`{ expr }`, grammar primary) yields its
+  trailing expression value; blocks with no trailing expression are `void`.
+  Control flow that exits the block early (`return`, `?`, `break`) makes the
+  block value unavailable on those paths. Block expressions are implemented
+  in parser/sema/mono and lower across VM and native backends.
 - Shadowing an outer local in an inner block is permitted only for non-linear
   values or after the outer value is moved/consumed; shadowing a live linear
   value is rejected (`§07.4`). Shadowing a parameter in the same scope is
@@ -55,7 +56,8 @@ and traps are defined in `04-expressions.md`.
   place is a type error (`E0200`, detailed ownership code planned).
 - Compound assignments `+= -= *= /= %=` are equivalent to reading the place,
   applying the operator (with its trap rules), and storing the result, with
-  the place evaluated once. They are pending Phase 1 freeze (`§01.6`).
+  the place evaluated once. They are implemented and accepted (`§01.6`,
+  `tests/conformance/compound_assignment.lore`).
 - Assignment of a moved-from local re-initializes it; after reassignment the
   local is valid and may be read again (`§07.2`).
 - Assigning to a place while a view of that place is live is rejected
@@ -83,11 +85,13 @@ and traps are defined in `04-expressions.md`.
   body executes while true. The condition's side effects are sequenced once
   per iteration.
 - `break` exits the nearest enclosing loop; `continue` starts the next
-  iteration (condition re-evaluated). Labeled loops and labeled break/continue
-  are deferred (`§05.12`).
-- Loop contracts `invariant expr` and `decreases expr` are checked per
-  iteration in debug/verify per `§13.1`; the `decreases` expression must be a
-  well-founded integer measure supplied by the user.
+  iteration (condition re-evaluated). Labeled loops and labeled
+  `break`/`continue` are implemented (`§05.12`).
+- Loop contracts `invariant expr` and `decreases expr` are specified for
+  per-iteration checking once the loop-contract grammar extension lands
+  (`§13.1`); the `decreases` expression must be a well-founded integer
+  measure supplied by the user. Function-level `invariant`/`decreases` are
+  implemented; loop-level clauses remain planned.
 - Values moved inside a loop body require re-initialization on each path
   before the next iteration if used again (`§07.2`); the borrow checker
   models each iteration conservatively.
@@ -178,9 +182,9 @@ and traps are defined in `04-expressions.md`.
 - `return` without an expression is valid only in functions returning `void`
   or when the function has no return type; mismatch is `E0200`.
 - `break;` and `continue;` exit/continue the nearest enclosing loop
-  (`while`, `for`, `loop`); using them outside a loop is a compile error
-  (reserved code; syntax/type context). `break`/`continue` MUST run scope
-  cleanup for exited scopes.
+  (`while`, `for`, `loop`); using them outside a loop or inside a
+  `defer`/`drop` body is rejected (`E0001`). `break`/`continue` MUST run
+  scope cleanup for exited scopes.
 - `?` early return (`§04.9`) follows the same cleanup path as `return`.
 - `return`/`break`/`continue` in a `defer` block are rejected: defer bodies
   cannot transfer control outward (`§05.10`). `return` inside `errdefer` is
@@ -221,12 +225,59 @@ and traps are defined in `04-expressions.md`.
   `errdefer` blocks run in the same LIFO order on `?` error propagation and
   explicit `return` of an `Err`/`None` value, and are skipped on normal
   returns; the VM and IR lowerings emit identical cleanup order. A limited
-  deterministic `drop Type { ... }` form (concrete struct/enum targets,
-  `self` bound to a copy of the dropped value) also runs after defers in
-  reverse declaration order on every non-trap scope exit. Remaining from
-  checklist item 31: assignment/overwrite drops, parameter/temporary/match
-  payload drops, move-aware drop flags, ownership-checker integration for
-  drop bodies, and generic/recursive drop rejection.
+  deterministic `drop Type { ... }` form (concrete non-generic struct/enum
+  targets, `self` bound to a copy of the dropped value with exclusive mutable
+  access in the drop body) also runs after defers in reverse declaration
+  order on every non-trap scope exit. Drop ownership is tracked with
+  deterministic drop flags in VM and all IR backends: locals and `move`
+  parameters drop only while live, reassignment drops the previous value
+  before storing the new one, moved-from values (implicit non-`Copy` moves,
+  explicit `move`, `move` parameters, returns) are not dropped again, and
+  discarded expression-statement temporaries of drop type are dropped at
+  statement end. Struct, enum, and fixed-array aggregates may contain
+  drop-typed fields/payloads/elements; destroying an aggregate runs its own
+  drop body (if declared), then destroys contained fields in declaration
+  order, active enum variant payloads in declaration order, and array
+  elements in ascending index order. Struct/tuple fields support partial
+  moves at any nesting depth: moving a field leaves the remaining fields
+  live and they drop deterministically later; overwriting a live field drops
+  the old value before storing the new one and resets its nested flags;
+  overwriting a whole field/local reinitializes the subtree. Fixed-array
+  elements also have independent liveness flags: moving an element with
+  `move arr[i]` or an implicit move clears only that element's drop
+  obligation (constant and runtime indices supported), overwriting an element
+  drops the old value unless it was already moved out and resets its nested
+  flags, moving fields/nested arrays inside array elements is supported, and
+  dropping the array later runs remaining live elements in ascending index
+  order. Match by value on a drop-containing struct/enum consumes the
+  scrutinee: bound fields/payloads (including partial moves inside bound
+  aggregate, tuple, or array values) become owned arm-scoped drop obligations
+  (dropped in reverse binding order at arm exit unless moved out), unbound
+  wildcard/tag-only fields/payloads are dropped when the arm is selected
+  before its body, a failed guard leaves the scrutinee untouched for later
+  arms, non-matching branches/discarded arm expression temporaries drop
+  normally, and a no-arm match drops the scrutinee before failing closed.
+  Concrete generic aggregate instantiations containing drop-typed
+  fields/payloads and drop declarations for concrete generic instantiations
+  are supported. The ownership checker validates drop bodies with an
+  exclusive `self` receiver (borrow conflicts are `E0302`; moving or
+  overwriting `self` is `E0200`). Unsupported drop shapes fail loudly with
+  `E0200`: drop declarations on generic templates without concrete
+  arguments, recursive drop bodies, by-value recursive aggregate drop
+  targets, generic aggregate templates with concrete drop fields/payloads,
+  `copy` aggregates containing drop-typed fields/payloads, globals/constants
+  of drop type, partial moves from a type (or intermediate field type) with
+  its own `drop` body (including fields of an array element with its own
+  `drop` body), partial moves from temporaries or non-local aggregates,
+  partial moves of linear aggregates, overwrites through
+  views/`Box`/non-local roots, place arguments to drop-typed aggregate
+  fields/array elements without explicit `move`, iteration over drop-typed
+  array elements, `?`/`??` over drop-containing values, `Box` of drop-typed
+  values, matching a drop-typed field/element by value, passing a temporary
+  drop value to a borrowed parameter, and flag-state shapes exceeding the
+  partial-move bound. A runtime-indexed element move conservatively marks
+  the owning aggregate as partially moved in the static ownership state until
+  whole reassignment; element overwrites remain allowed.
 - Defer body diagnostics use the span of the defer statement and the
   enclosing function frame; trap frames inside a defer report the defer's
   source span.
@@ -269,9 +320,8 @@ and traps are defined in `04-expressions.md`.
 - A `void` function may fall off the end; implicit return of `void` is
   well-defined and runs scope cleanup.
 - Statements after a guaranteed-exit statement in the same block are
-  unreachable; the compiler SHOULD report a diagnostic (unreachable code)
-  rather than silently discarding them. The initial skeleton keeps this as a
-  planned lint/error to be registered in `diagnostics.md`.
+  unreachable; the compiler reports the registered lint `W0104`
+  (`unreachable_code`, `diagnostics.md`) rather than silently discarding them.
 - Exhaustiveness of `match` and loop/divergence analysis determine "never"
   paths: `match` with all arms diverging is a guaranteed exit; `if`/`else`
   where both branches exit is a guaranteed exit.
@@ -284,10 +334,13 @@ and traps are defined in `04-expressions.md`.
   (`02-grammar.md` §02.5). Unknown names use `E0100`.
 - Wrong condition types, mismatched branch/arm/return types are `E0200`;
   wrong call argument counts in expressions are `E0201`.
-- All other statement semantics (unreachable code, missing return, break
-  outside loop, invalid defer capture, non-exhaustive match) are reserved
-  and MUST be added to `spec/diagnostics.md` with conformance tests before
-  being emitted.
+- Unreachable code is reported as registered lint `W0104`. Remaining
+  statement semantics without a dedicated registered code (missing return,
+  invalid defer capture, non-exhaustive match) use `E0200` where the current
+  implementation diagnoses them or are reserved and MUST be added to
+  `spec/diagnostics.md` with conformance tests before a dedicated code is
+  emitted. Break/continue outside a loop and control flow in `defer`/`drop`
+  use `E0001`.
 - Parser/checker limits (nesting depth 512, bounded block size) apply per
   `§01.7`; exceeding them emits `E0001` with the limit named, never stack
   overflow.

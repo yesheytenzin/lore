@@ -1,0 +1,42 @@
+fn is_even(n: i32) -> i32 {
+  if n == 0 { return 1; }
+  return is_odd(n - 1);
+}
+fn is_odd(n: i32) -> i32 {
+  if n == 0 { return 0; }
+  return is_even(n - 1);
+}
+fn relay_b(n: i32, acc: i32) -> i32 {
+  if n <= 0 { return acc; }
+  return relay_a(n - 1, acc + 1);
+}
+fn relay_a(n: i32, acc: i32) -> i32 {
+  if n <= 0 { return acc; }
+  return relay_b(n - 1, acc + 1);
+}
+fn arg_a(x: i32) -> i32 {
+  print_i32(x); print_nl();
+  return x;
+}
+fn arg_src(x: i32) -> i32 {
+  if x <= 0 { return 0; }
+  return arg_dst(arg_a(x), arg_a(x + 1));
+}
+fn arg_dst(a: i32, b: i32) -> i32 { return a + b; }
+fn deferred_even(n: i32) -> i32 {
+  defer { print_i32(9); print_nl(); }
+  if n <= 0 { return 1; }
+  return deferred_odd(n - 1);
+}
+fn deferred_odd(n: i32) -> i32 {
+  defer { print_i32(8); print_nl(); }
+  if n <= 0 { return 0; }
+  return deferred_even(n - 1);
+}
+fn main() -> i32 {
+  print_i32(is_even(101)); print_nl();
+  print_i32(relay_a(100, 0)); print_nl();
+  print_i32(arg_src(2)); print_nl();
+  print_i32(deferred_even(2)); print_nl();
+  return 0;
+}

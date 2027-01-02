@@ -4,185 +4,182 @@
 // normal checked arithmetic (runtime trap R0002), so e.g. `abs_i32` traps
 // for `i32::MIN`, whose negation is not representable in `i32`.
 
-// ---- signed 32-bit ------------------------------------------------------
+// ---- generic scalar helpers ---------------------------------------------
+// Canonical helpers are monomorphized generic functions. Width-suffixed
+// wrappers remain accepted for compatibility and are marked `@deprecated`
+// with a mechanical `lang fix --rule migration` replacement.
 
-/// Smaller of two `i32` values.
-pub fn min_i32(a: i32, b: i32) -> i32 {
+/// Smaller of two comparable values.
+pub fn min[T](a: T, b: T) -> T {
   if a < b { return a; }
   return b;
 }
 
-/// Larger of two `i32` values.
-pub fn max_i32(a: i32, b: i32) -> i32 {
+/// Larger of two comparable values.
+pub fn max[T](a: T, b: T) -> T {
   if a > b { return a; }
   return b;
 }
 
-/// Absolute value of an `i32`; traps on `i32::MIN`.
-pub fn abs_i32(x: i32) -> i32 {
+/// Absolute value of a numeric value; traps on the signed minimum because
+/// the negation is not representable (checked arithmetic, `R0002`).
+pub fn abs[T](x: T) -> T {
   if x < 0 { return -x; }
   return x;
 }
 
 /// Clamp `x` to `[lo, hi]` (requires `lo <= hi`; returns `lo` if `lo > hi`).
-pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 {
+pub fn clamp[T](x: T, lo: T, hi: T) -> T {
   if lo > hi { return lo; }
   if x < lo { return lo; }
   if x > hi { return hi; }
   return x;
 }
 
-/// Sign of an `i32`: -1, 0, or 1.
-pub fn sign_i32(x: i32) -> i32 {
+/// Sign of a numeric value: -1, 0, or 1.
+pub fn sign[T](x: T) -> i32 {
   if x < 0 { return -1; }
   if x > 0 { return 1; }
   return 0;
 }
 
-// ---- signed 64-bit ------------------------------------------------------
-
-/// Smaller of two `i64` values.
-pub fn min_i64(a: i64, b: i64) -> i64 {
-  if a < b { return a; }
-  return b;
-}
-
-/// Larger of two `i64` values.
-pub fn max_i64(a: i64, b: i64) -> i64 {
-  if a > b { return a; }
-  return b;
-}
-
-/// Absolute value of an `i64`; traps on `i64::MIN`.
-pub fn abs_i64(x: i64) -> i64 {
-  if x < 0 { return -x; }
+/// Return a copy of a value (generic value-passing helper).
+pub fn copy_value[T](x: T) -> T {
   return x;
 }
 
-/// Clamp `x` to `[lo, hi]` (requires `lo <= hi`).
-pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 {
-  if lo > hi { return lo; }
-  if x < lo { return lo; }
-  if x > hi { return hi; }
-  return x;
-}
-
-// ---- unsigned -----------------------------------------------------------
-
-/// Smaller of two `u32` values.
-pub fn min_u32(a: u32, b: u32) -> u32 {
-  if a < b { return a; }
-  return b;
-}
-
-/// Larger of two `u32` values.
-pub fn max_u32(a: u32, b: u32) -> u32 {
-  if a > b { return a; }
-  return b;
-}
-
-/// Clamp `x` to `[lo, hi]` for `u32`.
-pub fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 {
-  if lo > hi { return lo; }
-  if x < lo { return lo; }
-  if x > hi { return hi; }
-  return x;
-}
-
-/// Smaller of two `u64` values.
-pub fn min_u64(a: u64, b: u64) -> u64 {
-  if a < b { return a; }
-  return b;
-}
-
-/// Larger of two `u64` values.
-pub fn max_u64(a: u64, b: u64) -> u64 {
-  if a > b { return a; }
-  return b;
-}
-
-/// Clamp `x` to `[lo, hi]` for `u64`.
-pub fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 {
-  if lo > hi { return lo; }
-  if x < lo { return lo; }
-  if x > hi { return hi; }
-  return x;
-}
-
-// ---- copy / swap helpers ------------------------------------------------
-// Parameters are passed by value in the current VM; functional helpers return
-// copied values instead of mutating caller storage.
-
-/// Return a copy of an `i32`.
-pub fn copy_i32(x: i32) -> i32 {
-  return x;
-}
-
-/// Return a copy of an `i64`.
-pub fn copy_i64(x: i64) -> i64 {
-  return x;
-}
-
-/// Return a copy of a `str` value.
-pub fn copy_str(s: str) -> str {
-  return s;
-}
-
-/// Return `[b, a]` as a two-element `i32` array.
-pub fn swap_pair_i32(a: i32, b: i32) -> i32[2] {
+/// Return `[b, a]` as a two-element array for any element type.
+pub fn swap_pair[T](a: T, b: T) -> T[2] {
   return [b, a];
 }
 
-/// Return `[b, a]` as a two-element `i64` array.
-pub fn swap_pair_i64(a: i64, b: i64) -> i64[2] {
-  return [b, a];
-}
+// ---- deprecated width-suffixed compatibility wrappers -------------------
+
+/// Deprecated: use generic `min`.
+@deprecated(min)
+pub fn min_i32(a: i32, b: i32) -> i32 { return min(a, b); }
+
+/// Deprecated: use generic `max`.
+@deprecated(max)
+pub fn max_i32(a: i32, b: i32) -> i32 { return max(a, b); }
+
+/// Deprecated: use generic `abs`.
+@deprecated(abs)
+pub fn abs_i32(x: i32) -> i32 { return abs(x); }
+
+/// Deprecated: use generic `clamp`.
+@deprecated(clamp)
+pub fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32 { return clamp(x, lo, hi); }
+
+/// Deprecated: use generic `sign`.
+@deprecated(sign)
+pub fn sign_i32(x: i32) -> i32 { return sign(x); }
+
+/// Deprecated: use generic `min`.
+@deprecated(min)
+pub fn min_i64(a: i64, b: i64) -> i64 { return min(a, b); }
+
+/// Deprecated: use generic `max`.
+@deprecated(max)
+pub fn max_i64(a: i64, b: i64) -> i64 { return max(a, b); }
+
+/// Deprecated: use generic `abs`.
+@deprecated(abs)
+pub fn abs_i64(x: i64) -> i64 { return abs(x); }
+
+/// Deprecated: use generic `clamp`.
+@deprecated(clamp)
+pub fn clamp_i64(x: i64, lo: i64, hi: i64) -> i64 { return clamp(x, lo, hi); }
+
+/// Deprecated: use generic `min`.
+@deprecated(min)
+pub fn min_u32(a: u32, b: u32) -> u32 { return min(a, b); }
+
+/// Deprecated: use generic `max`.
+@deprecated(max)
+pub fn max_u32(a: u32, b: u32) -> u32 { return max(a, b); }
+
+/// Deprecated: use generic `clamp`.
+@deprecated(clamp)
+pub fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32 { return clamp(x, lo, hi); }
+
+/// Deprecated: use generic `min`.
+@deprecated(min)
+pub fn min_u64(a: u64, b: u64) -> u64 { return min(a, b); }
+
+/// Deprecated: use generic `max`.
+@deprecated(max)
+pub fn max_u64(a: u64, b: u64) -> u64 { return max(a, b); }
+
+/// Deprecated: use generic `clamp`.
+@deprecated(clamp)
+pub fn clamp_u64(x: u64, lo: u64, hi: u64) -> u64 { return clamp(x, lo, hi); }
+
+/// Deprecated: use generic `copy_value`.
+@deprecated(copy_value)
+pub fn copy_i32(x: i32) -> i32 { return copy_value(x); }
+
+/// Deprecated: use generic `copy_value`.
+@deprecated(copy_value)
+pub fn copy_i64(x: i64) -> i64 { return copy_value(x); }
+
+/// Deprecated: use generic `copy_value`.
+@deprecated(copy_value)
+pub fn copy_str(s: str) -> str { return copy_value(s); }
+
+/// Deprecated: use generic `swap_pair`.
+@deprecated(swap_pair)
+pub fn swap_pair_i32(a: i32, b: i32) -> i32[2] { return swap_pair(a, b); }
+
+/// Deprecated: use generic `swap_pair`.
+@deprecated(swap_pair)
+pub fn swap_pair_i64(a: i64, b: i64) -> i64[2] { return swap_pair(a, b); }
 
 // ---- integer limits -----------------------------------------------------
-// Limits are exposed as functions because top-level `const` values are not
-// yet evaluated by the VM.
+// Limits are compile-time constants; VM/IR/native global loading supports
+// top-level const values.
 
 /// Minimum value of `i8`.
-pub fn i8_min() -> i8 { return -128; }
+pub const I8_MIN: i8 = -128;
 
 /// Maximum value of `i8`.
-pub fn i8_max() -> i8 { return 127; }
+pub const I8_MAX: i8 = 127;
 
 /// Minimum value of `i16`.
-pub fn i16_min() -> i16 { return -32767i16 - 1i16; }
+pub const I16_MIN: i16 = -32767i16 - 1i16;
 
 /// Maximum value of `i16`.
-pub fn i16_max() -> i16 { return 32767; }
+pub const I16_MAX: i16 = 32767;
 
 /// Minimum value of `i32`.
-pub fn i32_min() -> i32 { return -2147483647 - 1; }
+pub const I32_MIN: i32 = -2147483647 - 1;
 
 /// Maximum value of `i32`.
-pub fn i32_max() -> i32 { return 2147483647; }
+pub const I32_MAX: i32 = 2147483647;
 
 /// Minimum value of `i64`.
-pub fn i64_min() -> i64 { return -9223372036854775807i64 - 1i64; }
+pub const I64_MIN: i64 = -9223372036854775807i64 - 1i64;
 
 /// Maximum value of `i64`.
-pub fn i64_max() -> i64 { return 9223372036854775807i64; }
+pub const I64_MAX: i64 = 9223372036854775807i64;
 
 /// Maximum value of `u8`.
-pub fn u8_max() -> u8 { return 255; }
+pub const U8_MAX: u8 = 255;
 
 /// Maximum value of `u16`.
-pub fn u16_max() -> u16 { return 65535; }
+pub const U16_MAX: u16 = 65535;
 
 /// Maximum value of `u32`.
-pub fn u32_max() -> u32 { return 4294967295; }
+pub const U32_MAX: u32 = 4294967295;
 
 /// Maximum value of `u64`.
-pub fn u64_max() -> u64 { return 18446744073709551615u64; }
+pub const U64_MAX: u64 = 18446744073709551615u64;
 
 /// Minimum value of `isize` (64-bit target scaffold).
-pub fn isize_min() -> isize { return -9223372036854775807isize - 1isize; }
+pub const ISIZE_MIN: isize = -9223372036854775807isize - 1isize;
 
 /// Maximum value of `isize` (64-bit target scaffold).
-pub fn isize_max() -> isize { return 9223372036854775807isize; }
+pub const ISIZE_MAX: isize = 9223372036854775807isize;
 
 /// Maximum value of `usize` (64-bit target scaffold).
-pub fn usize_max() -> usize { return 18446744073709551615usize; }
+pub const USIZE_MAX: usize = 18446744073709551615usize;

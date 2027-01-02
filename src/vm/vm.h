@@ -46,6 +46,10 @@ typedef struct LangVmTestOutcome {
   char message[256];
   int returned_bool;
   int bool_value;
+  int line;
+  int column;
+  int end_line;
+  int end_column;
   char *stdout_text;
 } LangVmTestOutcome;
 

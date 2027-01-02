@@ -1,0 +1,9 @@
+// test: a view into a freed Box traps R0007 at runtime
+// expect-trap: R0007
+fn main() -> i32 {
+  Box[i32] b = box(7);
+  view i32 v = &*b;
+  box_free(b);
+  print_i32(*v);
+  return 0;
+}

@@ -60,10 +60,13 @@ Supported today:
   images;
 * DWARF v4 metadata and unwind information for standalone executables and
   objects: `.debug_line` (source rows for lowered instructions),
-  `.debug_info`/`.debug_abbrev`/`.debug_str` (compile unit and subprogram DIEs
-  with function ranges, declaration lines, return types and CFA/frame data)
-  and `.eh_frame` (AArch64 CIE/FDE records with prologue frame-size CFI), plus
-  `.eh_frame_hdr` in executable images;
+  `.debug_info`/`.debug_abbrev`/`.debug_str` (compile unit, full aggregate/
+  array/enum/pointer type DIEs, subprogram DIEs with function ranges,
+  declaration lines, return types, formal parameters, locals with CFA-relative
+  locations and nested range-aware lexical blocks) and `.eh_frame` (AArch64
+  CIE/FDE records with prologue frame-size CFI), plus `.eh_frame_hdr` in
+  executable images; objects emit `.rela.debug_line`/`.rela.debug_info`/
+  `.rela.eh_frame`;
 * automatic runtime trap backtraces and shadow frames matching the direct
   AArch64 backend: trapping modules emit per-function frame descriptors and
   push/pop active frames across calls (inline helpers in standalone builds,
@@ -89,27 +92,25 @@ The remaining `unsupported` paths are defensive:
 
 In shared mode, cast, contract, null and out-of-memory traps pass
 NUL-terminated bare messages to `lang_rt_trap`/`lang_rt_fatal`, which add the
-`lang: runtime error [Rxxxx]: ` prefix.  `R0001`-`R0005` therefore print the
+runtime error `"lang: runtime error [Rxxxx]: "` prefix.  `R0001`-`R0005` therefore print the
 same first line in standalone, shared-runtime and `--emit=pie` images.
 
 ## Remaining gaps
 
-* Shared-runtime and `--emit=pie` images do not carry `.debug_*`, `.eh_frame`
-  or `.eh_frame_hdr`.  The backend does put these sections in the object it
-  hands to the linker, but they cannot survive the link today:
-  * `elf_link()` (`src/backend/elf_exec.c`) only assigns `.text*`,
-    `.rodata*`, `.data*` and `.bss*` inputs to an output group and drops every
-    other section; `ElfExecImage` has no field for extra sections;
-  * object DWARF addresses are `.text`-relative values with no `.rela.debug_*`
-    or `.rela.eh_frame`.  Once the linker adds startup code, merges the
-    runtime objects or applies GC/ICF, copied sections would describe the
-    wrong addresses.
-
-  Closing this needs debug relocations in the `arm64.c` object writer plus
-  non-alloc section merging and relocation in `elf_exec.c`, which every
-  backend shares.  Until then, `__lang_bt_meta` (ordinary `.data` with
-  `R_AARCH64_ABS64` relocations) carries function ranges, names, declaration
-  lines and CFI into both kinds of image.
+* Object debug/unwind sections now carry `.rela.debug_line`/
+  `.rela.debug_info`/`.rela.eh_frame`, and the built-in linker merges and
+  relocates them into linked executable, static PIE, shared, dynamic and
+  dynamic-PIE outputs; all non-relocatable linked outputs and standalone
+  executables emit `.eh_frame_hdr` with final relocated addresses.
+  Relocatable link output preserves non-alloc debug/unwind sections and
+  relocations while omitting `.eh_frame_hdr`. The linker fails closed on
+  unsupported/unresolved debug relocations. Remaining limit: `.debug_loc`
+  is not emitted for fast ARM64 (variables describe their CFA-relative frame
+  slots for the whole lexical block; caller-saved spills do not occur because
+  fast ARM64 has no caller-saved local pins). `__lang_bt_meta` (ordinary
+  `.data` with `R_AARCH64_ABS64`/`R_AARCH64_PREL32`-family relocations)
+  carries function ranges, names, declaration lines and full CFI
+  (`LBT1` flags=0, saved x29/x30 rules) into all linked modes.
 
 ## Tests
 
@@ -117,7 +118,9 @@ same first line in standalone, shared-runtime and `--emit=pie` images.
 `--backend=fast --target=aarch64` and the direct `--backend=arm64` backend and
 compares stdout/stderr/exit status under `qemu-aarch64-static` when available;
 it also checks ELF headers, deterministic output, object/asm emission,
-hardware-FP-only `f64` lowering, debug/unwind section presence, compact-layout
+hardware-FP-only `f64` lowering, debug/unwind section presence (including
+type/parameter/local DIE and `.rela.debug_*` coverage in
+`tests/backend/test_dwarf_info.py`), compact-layout
 parity (`--layout=compact`, `--min-size`), trap backtrace parity
 (standalone/shared/PIE) and shared-runtime/PIE execution.  It also checks
 opcode coverage, `R0001`-`R0005` message lines and `__lang_bt_meta` contents in

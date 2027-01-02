@@ -181,7 +181,12 @@ claim against the 1M/100M targets or a 64-core machine.
   gates.
 - **No signature edit:** the synthetic corpus has no `pub` functions, so the
   100M signature-edit target is not measured.
-- **No scaling curve:** thread scaling 1→64 cores is not measured.
+- **No scaling curve here:** thread scaling 1→64 cores is not measured by
+  this `lang check` gate. The separate build-scale harness in
+  [`compile-bench.md`](compile-bench.md) (`compile_bench.py --scale`) records a
+  capped 1→N `lang build --jobs` curve and synthetic package edits, with an
+  explicit `not-claimed` pinned-host gate; its full 1→64/100M run has also not
+  been executed on this 12-CPU host.
 - **Single trial:** quick mode records one run per scenario (no median); quick
   timings are noisy at the ~few-ms process-startup scale.
 - **Specificity:** only the leaf package's first file is edited; mid-chain,

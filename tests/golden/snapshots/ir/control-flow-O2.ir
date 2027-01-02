@@ -1,0 +1,124 @@
+ir v1
+types:
+  %0 = void
+  %1 = bool
+  %2 = i32
+  %3 = i64
+  %4 = u32
+  %5 = u64
+  %6 = f64
+  %7 = str
+  %8 = enum Kind
+  %9 = struct Pair
+  %10 = i32[3]
+strings:
+globals:
+init: none
+functions:
+  fn %0 sum_to(1) -> i32:
+    param %0 : i32
+    local %0 n : i32
+    local %1 total : i32
+    local %2 i : i32
+       0: push.i32     i32 0 ; line 12
+       1: store.local  i32 %1 ; line 12
+       2: push.i32     i32 0 ; line 13
+       3: store.local  i32 %2 ; line 13
+       4: label        - L0 ; line 14
+       5: load.local   i32 %2 ; line 14
+       6: load.local   i32 %0 ; line 14
+       7: le           i32 ; line 14
+       8: jz           bool L1 ; line 14
+       9: load.local   i32 %1 ; line 15
+      10: load.local   i32 %2 ; line 15
+      11: add          i32 ; line 15
+      12: dup          - ; line 15
+      13: store.local  i32 %1 ; line 15
+      14: pop          - ; line 15
+      15: load.local   i32 %2 ; line 16
+      16: push.i32     i32 1 ; line 16
+      17: add          i32 ; line 16
+      18: dup          - ; line 16
+      19: store.local  i32 %2 ; line 16
+      20: pop          - ; line 16
+      21: jmp          - L0 ; line 14
+      22: label        - L1 ; line 14
+      23: load.local   i32 %1 ; line 18
+      24: ret          i32 ; line 18
+  fn %1 kind_value(1) -> i32:
+    param %0 : enum Kind
+    local %0 k : enum Kind
+    local %1 $match : enum Kind
+    local %2 $payload : i32
+    local %3 v : i32
+       0: load.local   enum Kind %0 ; line 23
+       1: enum.tag     enum Kind ; line 23
+       2: push.i32     i32 0 ; line 23
+       3: eq           i32 ; line 23
+       4: jz           bool L0 ; line 23
+       5: push.i32     i32 0 ; line 23
+       6: ret          i32 ; line 23
+       7: label        - L0 ; line 23
+       8: load.local   enum Kind %0 ; line 24
+       9: enum.tag     enum Kind ; line 24
+      10: push.i32     i32 1 ; line 24
+      11: eq           i32 ; line 24
+      12: jz           bool L1 ; line 24
+      13: load.local   enum Kind %0 ; line 24
+      14: enum.payload enum Kind variant=1 payload=0 ; line 24
+      15: store.local  i32 %2 ; line 24
+      16: load.local   i32 %2 ; line 24
+      17: ret          i32 ; line 24
+      18: label        - L1 ; line 24
+      19: push.bool    bool 0 ; line 22
+      20: call.builtin void assert argc=1 ; line 22
+      21: push.i32     i32 -1 ; line 26
+      22: ret          i32 ; line 26
+  fn %2 main(0) -> i32:
+    local %0 p : struct Pair
+    local %1 xs : i32[3]
+    local %2 k : enum Kind
+    local %3 p$a : i32
+    local %4 p$b : i32
+    local %5 xs$0 : i32
+    local %6 xs$1 : i32
+    local %7 xs$2 : i32
+    local %8 k : enum Kind
+    local %9 $match : enum Kind
+    local %10 $payload : i32
+    local %11 v : i32
+       0: push.i32     i32 4 ; line 32
+       1: enum.new     enum Kind variant=1 payload=1 ; line 32
+       2: store.local  enum Kind %2 ; line 32
+       3: push.i32     i32 5 ; line 33
+       4: call         i32 %0 argc=1 ; line 33
+       5: push.i32     i32 2 ; line 33
+       6: add          i32 ; line 33
+       7: load.local   enum Kind %2 ; line 23
+       8: enum.tag     enum Kind ; line 23
+       9: push.i32     i32 0 ; line 23
+      10: eq           i32 ; line 23
+      11: jz           bool L0 ; line 23
+      12: push.i32     i32 0 ; line 23
+      13: jmp          - L2 ; line 23
+      14: label        - L0 ; line 23
+      15: load.local   enum Kind %2 ; line 24
+      16: enum.tag     enum Kind ; line 24
+      17: push.i32     i32 1 ; line 24
+      18: eq           i32 ; line 24
+      19: jz           bool L1 ; line 24
+      20: load.local   enum Kind %2 ; line 24
+      21: enum.payload enum Kind variant=1 payload=0 ; line 24
+      22: store.local  i32 %10 ; line 24
+      23: load.local   i32 %10 ; line 24
+      24: jmp          - L2 ; line 24
+      25: label        - L1 ; line 24
+      26: push.bool    bool 0 ; line 22
+      27: call.builtin void assert argc=1 ; line 22
+      28: push.i32     i32 -1 ; line 26
+      29: label        - L2 ; line 33
+      30: add          i32 ; line 33
+      31: call.builtin void print_i32 argc=1 ; line 33
+      32: call.builtin void print_nl argc=0 ; line 34
+      33: push.i32     i32 0 ; line 35
+      34: ret          i32 ; line 35

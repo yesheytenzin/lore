@@ -236,6 +236,21 @@ const char *a64_sreg_name(A64SReg reg)
     return names[r];
 }
 
+const char *a64_vreg_name(A64VReg reg)
+{
+    static const char *const names[32] = {
+        "v0",  "v1",  "v2",  "v3",  "v4",  "v5",  "v6",  "v7",
+        "v8",  "v9",  "v10", "v11", "v12", "v13", "v14", "v15",
+        "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23",
+        "v24", "v25", "v26", "v27", "v28", "v29", "v30", "v31"
+    };
+    unsigned r = (unsigned)reg;
+    if (r > 31u) {
+        return NULL;
+    }
+    return names[r];
+}
+
 const char *a64_cond_name(A64Cond cond)
 {
     static const char *const names[16] = {
@@ -1240,6 +1255,316 @@ int a64_cset(A64Code *code, A64Reg rd, A64Cond cond)
 }
 
 /* ------------------------------------------------------------------ */
+/* Advanced SIMD / NEON packed lanes                                 */
+/* ------------------------------------------------------------------ */
+
+static int enc_v(A64VReg reg, unsigned *out)
+{
+    unsigned r = (unsigned)reg;
+    if (r > 31u) {
+        return A64_ERR_INVALID;
+    }
+    *out = r;
+    return A64_OK;
+}
+
+static int emit_neon_three(A64Code *code, uint32_t base, const char *mn,
+                           const char *lanes, A64VReg vd, A64VReg vn,
+                           A64VReg vm)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d, n, m;
+    int rc = enc_v(vd, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_v(vn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_v(vm, &m);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = base | (m << 16) | (n << 5) | d;
+    return emit_insn(code, word, "%s v%u.%s, v%u.%s, v%u.%s", mn, d,
+                     lanes, n, lanes, m, lanes);
+}
+
+static int emit_neon_two(A64Code *code, uint32_t base, const char *mn,
+                         const char *lanes, A64VReg vd, A64VReg vn)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d, n;
+    int rc = enc_v(vd, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_v(vn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = base | (n << 5) | d;
+    return emit_insn(code, word, "%s v%u.%s, v%u.%s", mn, d, lanes, n,
+                     lanes);
+}
+
+int a64_neon_fadd_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x4E60D400), "fadd", "2d", vd,
+                           vn, vm);
+}
+
+int a64_neon_fsub_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x4EE0D400), "fsub", "2d", vd,
+                           vn, vm);
+}
+
+int a64_neon_fmul_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x6E60DC00), "fmul", "2d", vd,
+                           vn, vm);
+}
+
+int a64_neon_fdiv_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x6E60FC00), "fdiv", "2d", vd,
+                           vn, vm);
+}
+
+int a64_neon_fneg_2d(A64Code *code, A64VReg vd, A64VReg vn)
+{
+    return emit_neon_two(code, UINT32_C(0x6EE0F800), "fneg", "2d", vd, vn);
+}
+
+int a64_neon_add_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x4EE08400), "add", "2d", vd, vn,
+                           vm);
+}
+
+int a64_neon_sub_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x6EE08400), "sub", "2d", vd, vn,
+                           vm);
+}
+
+int a64_neon_mul_4s(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x4EA09C00), "mul", "4s", vd, vn,
+                           vm);
+}
+
+int a64_neon_neg_2d(A64Code *code, A64VReg vd, A64VReg vn)
+{
+    return emit_neon_two(code, UINT32_C(0x6EE0B800), "neg", "2d", vd, vn);
+}
+
+int a64_neon_and_16b(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x4E201C00), "and", "16b", vd, vn,
+                           vm);
+}
+
+int a64_neon_orr_16b(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x4EA01C00), "orr", "16b", vd, vn,
+                           vm);
+}
+
+int a64_neon_eor_16b(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x6E201C00), "eor", "16b", vd, vn,
+                           vm);
+}
+
+int a64_neon_not_16b(A64Code *code, A64VReg vd, A64VReg vn)
+{
+    return emit_neon_two(code, UINT32_C(0x6E205800), "not", "16b", vd, vn);
+}
+
+int a64_neon_mov_16b(A64Code *code, A64VReg vd, A64VReg vn)
+{
+    return emit_neon_three(code, UINT32_C(0x4EA01C00), "orr", "16b", vd, vn,
+                           vn);
+}
+
+static int emit_neon_shift_imm(A64Code *code, uint32_t base, const char *mn,
+                               A64VReg vd, A64VReg vn, unsigned encoded)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    if (encoded > 63u) {
+        return A64_ERR_RANGE;
+    }
+    unsigned d, n;
+    int rc = enc_v(vd, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_v(vn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = base | (encoded << 16) | (n << 5) | d;
+    return emit_insn(code, word, "%s v%u.2d, v%u.2d, #%u", mn, d, n, encoded);
+}
+
+int a64_neon_shl_2d(A64Code *code, A64VReg vd, A64VReg vn, unsigned shift)
+{
+    if (shift == 0u || shift > 63u) {
+        return A64_ERR_RANGE;
+    }
+    return emit_neon_shift_imm(code, UINT32_C(0x4F405400), "shl", vd, vn,
+                               shift);
+}
+
+int a64_neon_sshr_2d(A64Code *code, A64VReg vd, A64VReg vn, unsigned shift)
+{
+    if (shift == 0u || shift > 63u) {
+        return A64_ERR_RANGE;
+    }
+    return emit_neon_shift_imm(code, UINT32_C(0x4F400400), "sshr", vd, vn,
+                               64u - shift);
+}
+
+int a64_neon_ushr_2d(A64Code *code, A64VReg vd, A64VReg vn, unsigned shift)
+{
+    if (shift == 0u || shift > 63u) {
+        return A64_ERR_RANGE;
+    }
+    return emit_neon_shift_imm(code, UINT32_C(0x6F400400), "ushr", vd, vn,
+                               64u - shift);
+}
+
+int a64_neon_cmeq_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x6EE08C00), "cmeq", "2d", vd, vn,
+                           vm);
+}
+
+int a64_neon_addp_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x4EE0BC00), "addp", "2d", vd, vn,
+                           vm);
+}
+
+int a64_neon_cmgt_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x4EE03400), "cmgt", "2d", vd, vn,
+                           vm);
+}
+
+int a64_neon_cmlt_zero_2d(A64Code *code, A64VReg vd, A64VReg vn)
+{
+    return emit_neon_two(code, UINT32_C(0x4EE0A800), "cmlt", "2d", vd, vn);
+}
+
+int a64_neon_smull_2d_2s(A64Code *code, A64VReg vd, A64VReg vn,
+                         A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x0EA0C000), "smull", "2d", vd, vn,
+                           vm);
+}
+
+int a64_neon_umull_2d_2s(A64Code *code, A64VReg vd, A64VReg vn,
+                         A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x2EA0C000), "umull", "2d", vd, vn,
+                           vm);
+}
+
+int a64_neon_uzp1_4s(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x4E801800), "uzp1", "4s", vd, vn,
+                           vm);
+}
+
+int a64_neon_uzp2_4s(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm)
+{
+    return emit_neon_three(code, UINT32_C(0x4E805800), "uzp2", "4s", vd, vn,
+                           vm);
+}
+
+int a64_neon_movi_zero_2d(A64Code *code, A64VReg vd)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d;
+    int rc = enc_v(vd, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = UINT32_C(0x6F00E400) | d;
+    return emit_insn(code, word, "movi v%u.2d, #0", d);
+}
+
+int a64_neon_dup_d0_2d(A64Code *code, A64VReg vd, A64VReg vn)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d, n;
+    int rc = enc_v(vd, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_v(vn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = UINT32_C(0x4E080400) | (n << 5) | d;
+    return emit_insn(code, word, "dup v%u.2d, v%u.d[0]", d, n);
+}
+
+int a64_neon_dup_x_2d(A64Code *code, A64VReg vd, A64Reg xn)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    unsigned d, n;
+    int rc = enc_v(vd, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_x(xn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = UINT32_C(0x4E080C00) | (n << 5) | d;
+    return emit_insn(code, word, "dup v%u.2d, %s", d, a64_reg_name(xn));
+}
+
+int a64_neon_umov_d(A64Code *code, A64Reg xd, A64VReg vn, unsigned index)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    if (index > 1u) {
+        return A64_ERR_RANGE;
+    }
+    unsigned d, n;
+    int rc = enc_x(xd, &d);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_v(vn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t word = UINT32_C(0x4E083C00) | (index << 20) | (n << 5) | d;
+    return emit_insn(code, word, "umov %s, v%u.d[%u]", a64_reg_name(xd), n,
+                     index);
+}
+
+/* ------------------------------------------------------------------ */
 /* Scalar floating point                                             */
 /* ------------------------------------------------------------------ */
 
@@ -1617,9 +1942,33 @@ int a64_ldrb_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes)
                             offset_bytes);
 }
 
+int a64_ldrsb_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes)
+{
+    return emit_ldst_narrow(code, "ldrsb", UINT32_C(0x39800000), 1u, 1, rt, rn,
+                            offset_bytes);
+}
+
 int a64_strb_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes)
 {
     return emit_ldst_narrow(code, "strb", UINT32_C(0x39000000), 1u, 0, rt, rn,
+                            offset_bytes);
+}
+
+int a64_ldrh_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes)
+{
+    return emit_ldst_narrow(code, "ldrh", UINT32_C(0x79400000), 2u, 0, rt, rn,
+                            offset_bytes);
+}
+
+int a64_ldrsh_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes)
+{
+    return emit_ldst_narrow(code, "ldrsh", UINT32_C(0x79800000), 2u, 1, rt, rn,
+                            offset_bytes);
+}
+
+int a64_strh_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes)
+{
+    return emit_ldst_narrow(code, "strh", UINT32_C(0x79000000), 2u, 0, rt, rn,
                             offset_bytes);
 }
 
@@ -1700,6 +2049,47 @@ int a64_ldr_d_imm(A64Code *code, A64DReg rt, A64Reg rn, uint32_t offset_bytes)
 int a64_str_d_imm(A64Code *code, A64DReg rt, A64Reg rn, uint32_t offset_bytes)
 {
     return emit_ldst_d_imm(code, 0, rt, rn, offset_bytes);
+}
+
+/* ldr/str qt, [xn, #offset] (128-bit vector, unsigned offset scaled by 16). */
+static int emit_ldst_q_imm(A64Code *code, int is_load, A64VReg rt, A64Reg rn,
+                           uint32_t offset_bytes)
+{
+    if (code == NULL) {
+        return A64_ERR_INVALID;
+    }
+    if ((offset_bytes % 16u) != 0u || offset_bytes > 65520u) {
+        return A64_ERR_RANGE;
+    }
+    unsigned t, n;
+    int rc = enc_v(rt, &t);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    rc = enc_sp(rn, &n);
+    if (rc != A64_OK) {
+        return rc;
+    }
+    uint32_t base = is_load ? UINT32_C(0x3DC00000) : UINT32_C(0x3D800000);
+    uint32_t imm12 = offset_bytes / 16u;
+    uint32_t word = base | (imm12 << 10) | (n << 5) | t;
+    const char *mn = is_load ? "ldr" : "str";
+    if (offset_bytes == 0u) {
+        return emit_insn(code, word, "%s q%u, [%s]", mn, t,
+                         a64_reg_name(rn));
+    }
+    return emit_insn(code, word, "%s q%u, [%s, #%u]", mn, t,
+                     a64_reg_name(rn), offset_bytes);
+}
+
+int a64_ldr_q_imm(A64Code *code, A64VReg rt, A64Reg rn, uint32_t offset_bytes)
+{
+    return emit_ldst_q_imm(code, 1, rt, rn, offset_bytes);
+}
+
+int a64_str_q_imm(A64Code *code, A64VReg rt, A64Reg rn, uint32_t offset_bytes)
+{
+    return emit_ldst_q_imm(code, 0, rt, rn, offset_bytes);
 }
 
 /* ldur/stur dt, [xn, #simm9] (64-bit scalar FP, unscaled signed offset). */
@@ -3128,7 +3518,74 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         memcpy(text_copy, code->code, text_len);
     }
 
-    size_t total_syms = 1u + nAlloc + spec->symbol_count;
+    /* Optional metadata sections in deterministic order. */
+    const char *meta_src_name[5] = {".debug_line", ".debug_info",
+                                    ".debug_abbrev", ".debug_str",
+                                    ".eh_frame"};
+    const uint8_t *meta_src_data[5] = {spec->debug_line, spec->debug_info,
+                                       spec->debug_abbrev, spec->debug_str,
+                                       spec->eh_frame};
+    size_t meta_src_len[5] = {spec->debug_line_len, spec->debug_info_len,
+                              spec->debug_abbrev_len, spec->debug_str_len,
+                              spec->eh_frame_len};
+    size_t meta_src_align[5] = {1u, 1u, 1u, 1u, 8u};
+    const A64MetaReloc *meta_src_relocs[5] = {
+        spec->debug_line_relocs, spec->debug_info_relocs, NULL, NULL,
+        spec->eh_frame_relocs
+    };
+    size_t meta_src_rcount[5] = {
+        spec->debug_line_reloc_count, spec->debug_info_reloc_count, 0u, 0u,
+        spec->eh_frame_reloc_count
+    };
+    const char *meta_name[5];
+    const uint8_t *meta_data[5];
+    size_t meta_len[5];
+    size_t meta_align[5];
+    size_t meta_off[5];
+    uint32_t meta_shname[5];
+    uint32_t meta_rela_shname[5];
+    const A64MetaReloc *meta_relocs[5];
+    size_t meta_rcount[5];
+    size_t meta_rela_off[5];
+    size_t meta_slot_to_idx[5] = { SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX, SIZE_MAX };
+    size_t meta_count = 0u;
+    size_t nMetaRela = 0u;
+    for (size_t i = 0u; i < 5u; i++) {
+        if (meta_src_len[i] == 0u) {
+            if (meta_src_rcount[i] != 0u) {
+                free(text_copy);
+                free(dsec);
+                free(tsec);
+                return A64_ERR_INVALID;
+            }
+            continue;
+        }
+        if (meta_src_data[i] == NULL ||
+            (meta_src_rcount[i] > 0u && meta_src_relocs[i] == NULL)) {
+            free(text_copy);
+            free(dsec);
+            free(tsec);
+            return A64_ERR_INVALID;
+        }
+        meta_slot_to_idx[i] = meta_count;
+        meta_name[meta_count] = meta_src_name[i];
+        meta_data[meta_count] = meta_src_data[i];
+        meta_len[meta_count] = meta_src_len[i];
+        meta_align[meta_count] = meta_src_align[i];
+        meta_off[meta_count] = 0u;
+        meta_shname[meta_count] = 0u;
+        meta_rela_shname[meta_count] = 0u;
+        meta_relocs[meta_count] = meta_src_relocs[i];
+        meta_rcount[meta_count] = meta_src_rcount[i];
+        meta_rela_off[meta_count] = 0u;
+        if (meta_src_rcount[i] > 0u) {
+            nMetaRela++;
+        }
+        meta_count++;
+    }
+    size_t nMetaSyms = nMetaRela > 0u ? meta_count : 0u;
+
+    size_t total_syms = 1u + nAlloc + nMetaSyms + spec->symbol_count;
     size_t local_count = 0u;
     for (size_t i = 0u; i < spec->symbol_count; i++) {
         if (spec->symbols[i].binding == A64_BIND_LOCAL) {
@@ -3141,7 +3598,7 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         free(tsec);
         return A64_ERR_TOO_LARGE;
     }
-    uint32_t first_global = (uint32_t)(1u + nAlloc + local_count);
+    uint32_t first_global = (uint32_t)(1u + nAlloc + nMetaSyms + local_count);
     size_t *elf_index = NULL;
     if (spec->symbol_count > 0u) {
         if (spec->symbol_count > SIZE_MAX / sizeof(size_t)) {
@@ -3157,7 +3614,7 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
             free(tsec);
             return A64_ERR_NOMEM;
         }
-        size_t next_local = 1u + nAlloc;
+        size_t next_local = 1u + nAlloc + nMetaSyms;
         size_t next_global = (size_t)first_global;
         for (size_t i = 0u; i < spec->symbol_count; i++) {
             if (spec->symbols[i].binding == A64_BIND_LOCAL) {
@@ -3320,6 +3777,11 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         syms[s].info = (uint8_t)((unsigned)A64_BIND_LOCAL << 4) | 3u;
         syms[s].shndx = (uint16_t)s;
     }
+    for (size_t m = 0u; m < nMetaSyms; m++) {
+        size_t s = 1u + nAlloc + m;
+        syms[s].info = (uint8_t)((unsigned)A64_BIND_LOCAL << 4) | 3u;
+        syms[s].shndx = (uint16_t)(1u + nAlloc + 3u + nRelaText + 1u + m);
+    }
     for (int pass = 0; pass < 2; pass++) {
         for (size_t i = 0u; i < spec->symbol_count; i++) {
             const A64Symbol *us = &spec->symbols[i];
@@ -3409,35 +3871,57 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         }
     }
 
-    /* Optional metadata sections in deterministic order. */
-    const char *meta_src_name[5] = {".debug_line", ".debug_info",
-                                    ".debug_abbrev", ".debug_str",
-                                    ".eh_frame"};
-    const uint8_t *meta_src_data[5] = {spec->debug_line, spec->debug_info,
-                                       spec->debug_abbrev, spec->debug_str,
-                                       spec->eh_frame};
-    size_t meta_src_len[5] = {spec->debug_line_len, spec->debug_info_len,
-                              spec->debug_abbrev_len, spec->debug_str_len,
-                              spec->eh_frame_len};
-    size_t meta_src_align[5] = {1u, 1u, 1u, 1u, 8u};
-    const char *meta_name[5];
-    const uint8_t *meta_data[5];
-    size_t meta_len[5];
-    size_t meta_align[5];
-    size_t meta_off[5];
-    uint32_t meta_shname[5];
-    size_t meta_count = 0u;
-    for (size_t i = 0u; i < 5u; i++) {
-        if (meta_src_len[i] == 0u) {
+    /* Build metadata relocation records (if any). */
+    OutBuf meta_rela_buf = {NULL, 0u, 0u};
+    for (size_t mi = 0u; rc == A64_OK && mi < meta_count; mi++) {
+        if (meta_rcount[mi] == 0u || meta_relocs[mi] == NULL) {
             continue;
         }
-        meta_name[meta_count] = meta_src_name[i];
-        meta_data[meta_count] = meta_src_data[i];
-        meta_len[meta_count] = meta_src_len[i];
-        meta_align[meta_count] = meta_src_align[i];
-        meta_off[meta_count] = 0u;
-        meta_shname[meta_count] = 0u;
-        meta_count++;
+        for (size_t k = 0u; rc == A64_OK && k < meta_rcount[mi]; k++) {
+            const A64MetaReloc *mr = &meta_relocs[mi][k];
+            if ((mr->size != 4u && mr->size != 8u) ||
+                mr->offset > meta_len[mi] ||
+                (size_t)mr->size > meta_len[mi] - mr->offset) {
+                rc = A64_ERR_INVALID;
+                break;
+            }
+            uint32_t sym = 0u;
+            uint64_t addend = mr->addend;
+            if (mr->target == 0u) {
+                size_t ti = 0u;
+                if (obj_text_sec_for_off(tsec, nT, (size_t)mr->addend,
+                                         &ti) == A64_OK) {
+                    sym = tsec[ti].elf_sec;
+                    addend = mr->addend - (uint64_t)tsec[ti].start;
+                } else if (nT > 0u && mr->addend == (uint64_t)text_len) {
+                    sym = tsec[nT - 1u].elf_sec;
+                    addend = (uint64_t)(tsec[nT - 1u].end -
+                                        tsec[nT - 1u].start);
+                } else {
+                    rc = A64_ERR_BAD_FIXUP;
+                    break;
+                }
+            } else if (mr->target == 1u && meta_slot_to_idx[2] != SIZE_MAX) {
+                sym = (uint32_t)(1u + nAlloc + meta_slot_to_idx[2]);
+            } else if (mr->target == 2u && meta_slot_to_idx[3] != SIZE_MAX) {
+                sym = (uint32_t)(1u + nAlloc + meta_slot_to_idx[3]);
+            } else if (mr->target == 3u && meta_slot_to_idx[0] != SIZE_MAX) {
+                sym = (uint32_t)(1u + nAlloc + meta_slot_to_idx[0]);
+            } else {
+                rc = A64_ERR_BAD_FIXUP;
+                break;
+            }
+            uint32_t rtype = mr->size == 4u ? 258u /* R_AARCH64_ABS32 */
+                                            : 257u /* R_AARCH64_ABS64 */;
+            uint64_t info = ((uint64_t)sym << 32) | (uint64_t)rtype;
+            rc = out_put_u64(&meta_rela_buf, (uint64_t)mr->offset);
+            if (rc == A64_OK) rc = out_put_u64(&meta_rela_buf, info);
+            if (rc == A64_OK) rc = out_put_u64(&meta_rela_buf, addend);
+        }
+    }
+    if (rc != A64_OK) {
+        free(meta_rela_buf.data);
+        goto obj_cleanup;
     }
 
     /* Build section header string table. */
@@ -3473,8 +3957,13 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         rc = add_strtab(&shstrtab, ".note.GNU-stack", &sh_name_note);
     for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
         rc = add_strtab(&shstrtab, meta_name[i], &meta_shname[i]);
+        if (rc == A64_OK && meta_rcount[i] > 0u) {
+            rc = add_rela_strtab(&shstrtab, meta_name[i],
+                                 &meta_rela_shname[i]);
+        }
     }
     if (rc != A64_OK) {
+        free(meta_rela_buf.data);
         goto obj_cleanup;
     }
 
@@ -3575,16 +4064,38 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         }
         sec_end += meta_len[i];
     }
+    if (rc == A64_OK && meta_rela_buf.len > 0u) {
+        rc = align_up_size(sec_end, 8u, &sec_end);
+        size_t mrcur = sec_end;
+        for (size_t i = 0u; rc == A64_OK && i < meta_count; i++) {
+            if (meta_rcount[i] == 0u) {
+                continue;
+            }
+            meta_rela_off[i] = mrcur;
+            if (meta_rcount[i] > SIZE_MAX / 24u) {
+                rc = A64_ERR_TOO_LARGE;
+                break;
+            }
+            size_t sz = meta_rcount[i] * 24u;
+            if (sz > SIZE_MAX - mrcur) {
+                rc = A64_ERR_TOO_LARGE;
+                break;
+            }
+            mrcur += sz;
+        }
+        sec_end = mrcur;
+    }
     if (rc == A64_OK) {
         note_off = sec_end;
         rc = align_up_size(sec_end, 8u, &shoff);
     }
     size_t nshdr = 1u + nAlloc + 3u + nRelaText + 1u + meta_count +
-                   nRelaData;
+                   nRelaData + nMetaRela;
     if (rc == A64_OK && (nshdr > UINT16_MAX || shoff > SIZE_MAX - nshdr * 64u)) {
         rc = A64_ERR_TOO_LARGE;
     }
     if (rc != A64_OK) {
+        free(meta_rela_buf.data);
         goto obj_cleanup;
     }
 
@@ -3613,6 +4124,19 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
         rc = out_pad_to(&file, meta_off[i]);
         if (rc == A64_OK)
             rc = out_put(&file, meta_data[i], meta_len[i]);
+    }
+    if (rc == A64_OK && meta_rela_buf.len > 0u) {
+        size_t first_mroff = 0u;
+        for (size_t i = 0u; i < meta_count; i++) {
+            if (meta_rcount[i] > 0u) {
+                first_mroff = meta_rela_off[i];
+                break;
+            }
+        }
+        rc = out_pad_to(&file, first_mroff);
+        if (rc == A64_OK) {
+            rc = out_put(&file, meta_rela_buf.data, meta_rela_buf.len);
+        }
     }
     if (rc == A64_OK) rc = out_pad_to(&file, shoff);
 
@@ -3669,6 +4193,17 @@ int a64_emit_object(const A64ObjectSpec *spec, uint8_t **out_buf,
                       (uint64_t)dsec[i].rela_count * 24u,
                       (uint32_t)(nAlloc + 1u), dsec[i].elf_sec, 8u, 24u);
     }
+    for (size_t i = 0u; i < meta_count && rc == A64_OK; i++) {
+        if (meta_rcount[i] == 0u) {
+            continue;
+        }
+        uint32_t meta_sec = (uint32_t)(1u + nAlloc + 3u + nRelaText + 1u + i);
+        rc = put_shdr(&file, meta_rela_shname[i], 4u, UINT64_C(0x40),
+                      meta_rela_off[i],
+                      (uint64_t)meta_rcount[i] * 24u,
+                      (uint32_t)(nAlloc + 1u), meta_sec, 8u, 24u);
+    }
+    free(meta_rela_buf.data);
     if (rc != A64_OK) {
         goto obj_cleanup;
     }

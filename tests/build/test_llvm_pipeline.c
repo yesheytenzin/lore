@@ -1,4 +1,5 @@
 #include "build/llvm_pipeline.h"
+#include "build/build.h"
 
 #include "codegen/emit_llvm.h"
 #include "frontend/diag.h"
@@ -32,7 +33,8 @@ static void usage(void) {
           "  --pgo-profile=P --pgo-raw=P --pgo-train --pgo-runs=N\n"
           "  --train-arg=A\n"
           "  --autofdo=P --bolt --bolt-profile=P --clang=P --profdata=P\n"
-          "  --bolt-tool=P --runtime=P --lld=P --target=x86_64|aarch64\n"
+          "  --bolt-tool=P --runtime=P --lld=P --sysroot=P\n"
+          "  --target=x86_64|aarch64\n"
           "  --seed=S --keep-temps --verbose --json\n");
 }
 
@@ -166,6 +168,8 @@ static int parse_harness_options(int argc, char **argv, int start,
       h->opts.runtime_path = val;
     } else if ((val = match_prefix(arg, "--lld=")) != NULL) {
       h->opts.lld_path = val;
+    } else if ((val = match_prefix(arg, "--sysroot=")) != NULL) {
+      h->opts.sysroot = val;
     } else if ((val = match_prefix(arg, "--seed=")) != NULL) {
       h->opts.random_seed = val;
     } else {
@@ -315,6 +319,7 @@ static int emit_ir_mode(const char *in_path, const char *out_path,
 }
 
 int main(int argc, char **argv) {
+  lang_build_set_cache_enabled(0);
   if (argc < 2) {
     usage();
     return 2;

@@ -1,0 +1,15 @@
+//! Runnable documentation examples for core standard library modules.
+/// ```lang-doc-test run
+/// import std::math;
+/// import std::text;
+/// import std::format;
+/// import std::hash;
+/// fn main() -> i32 {
+///   if math::gcd(48, 18) != 6 { return 1; }
+///   if !text::eq(text::trim("  hi "), "hi") { return 2; }
+///   if !text::eq(format::i32_to_str(-12), "-12") { return 3; }
+///   if hash::fnv1a_32("a") == 0u32 { return 4; }
+///   return 0;
+/// }
+/// ```
+pub fn example_stdlib() -> i32 { return 0; }

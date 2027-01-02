@@ -53,6 +53,16 @@ char *lang_fmt_source_with_options(const char *src, size_t len,
                                    const LangFmtOptions *opts,
                                    size_t *out_len, int *changed);
 
+/* Cooperative-cancellation variant: `cancel` is polled at safe token/item
+ * checkpoints with `ud`; when it returns nonzero formatting stops early,
+ * returns NULL, and sets *out_cancelled to 1 (when non-NULL). *out_cancelled
+ * is otherwise set to 0. Parse/lex calls remain indivisible checkpoints. */
+typedef int (*LangFmtCancelFn)(void *ud);
+char *lang_fmt_source_cancellable(const char *src, size_t len,
+                                  size_t *out_len, int *changed,
+                                  int *out_cancelled, LangFmtCancelFn cancel,
+                                  void *ud);
+
 /* Format a Lang source buffer in memory using default options.
  *
  * Returns a newly allocated, NUL-terminated canonical source string on

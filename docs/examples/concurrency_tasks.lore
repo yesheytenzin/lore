@@ -1,0 +1,12 @@
+//! Runnable documentation example for spawn/join task scope.
+/// ```lang-doc-test run
+/// fn worker(x: i32) -> i32 { return x + 1; }
+/// fn main() -> i32 {
+///   scope {
+///     Task[i32] t = spawn worker(41);
+///     if !join(t) { return 1; }
+///   }
+///   return 0;
+/// }
+/// ```
+pub fn example_tasks() -> i32 { return 0; }

@@ -1,0 +1,7 @@
+// Registry fixture: E0200 foreign blanket impl.
+// expect-error: E0200
+import orphan_helper::*;
+impl[T] ForeignTrait for T {
+  fn f() -> i32 { return 1; }
+}
+fn main() -> i32 { return 0; }

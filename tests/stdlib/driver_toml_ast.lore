@@ -1,0 +1,112 @@
+import std::toml;
+import std::text;
+import std::format;
+
+fn show_status_match(doc: str) -> bool {
+  toml::ParseResult sr = toml::parse_status(doc);
+  toml::TomlTreeResult tr = toml::parse_tree(doc);
+  return sr.ok == tr.ok && sr.code == tr.code && sr.line == tr.line &&
+         sr.column == tr.column && sr.offset == tr.offset;
+}
+
+fn main() -> i32 {
+  str doc = "# config\nname = \"lore\"\ncount = 7\nratio = 1.5\nenabled = true\nnested.dotted = 0x10\narr = [1, \"two\", { k = 3 }]\n[server]\nhost = 'localhost'\ntags = [\"a\", \"b\"]\n[server.meta]\nregion = \"eu\"\n[[products]]\nname = \"x\"\n[[products.reviews]]\nstars = 5\n[[products]]\nname = \"y\"\n";
+
+  toml::TomlTreeResult tr = toml::parse_tree(doc);
+  print_bool(tr.ok);
+  print_nl();
+  print_i32(tr.code);
+  print_nl();
+  print_str(toml::tree_kind_name(toml::tree_root_kind(tr.value)));
+  print_nl();
+  toml::TomlTree t = tr.value;
+  print_i32(toml::tree_node_count(t));
+  print_nl();
+  print_str(toml::tree_text_at(t, toml::tree_table_get(t, 0, "name")));
+  print_nl();
+  print_bool(toml::tree_text_at(t, toml::tree_table_get(t, 0, "count")) == "7");
+  print_nl();
+  i32 nested = toml::tree_table_get(t, 0, "nested");
+  print_str(toml::tree_kind_name(toml::tree_kind_at(t, nested)));
+  print_nl();
+  print_str(toml::tree_text_at(t, toml::tree_table_get(t, nested, "dotted")));
+  print_nl();
+  i32 server = toml::tree_table_get(t, 0, "server");
+  print_str(toml::tree_text_at(t, toml::tree_table_get(t, server, "host")));
+  print_nl();
+  i32 tags = toml::tree_table_get(t, server, "tags");
+  print_i32(toml::tree_child_count(t, tags));
+  print_nl();
+  print_str(toml::tree_text_at(t, toml::tree_array_get(t, tags, 1)));
+  print_nl();
+  i32 meta = toml::tree_table_get(t, server, "meta");
+  print_str(toml::tree_text_at(t, toml::tree_table_get(t, meta, "region")));
+  print_nl();
+  i32 products = toml::tree_table_get(t, 0, "products");
+  print_str(toml::tree_kind_name(toml::tree_kind_at(t, products)));
+  print_nl();
+  print_i32(toml::tree_child_count(t, products));
+  print_nl();
+  i32 p1 = toml::tree_array_get(t, products, 1);
+  print_str(toml::tree_text_at(t, toml::tree_table_get(t, p1, "name")));
+  print_nl();
+  i32 r1 = toml::tree_table_get(t, toml::tree_array_get(t, products, 0),
+                               "reviews");
+  i32 r1e = toml::tree_array_get(t, r1, 0);
+  print_str(toml::tree_text_at(t, toml::tree_table_get(t, r1e, "stars")));
+  print_nl();
+  i32 arr = toml::tree_table_get(t, 0, "arr");
+  print_str(toml::tree_kind_name(toml::tree_kind_at(t, arr)));
+  print_nl();
+  i32 ar2 = toml::tree_array_get(t, arr, 2);
+  print_str(toml::tree_text_at(t, toml::tree_table_get(t, ar2, "k")));
+  print_nl();
+  print_bool(toml::tree_offset_at(t, toml::tree_table_get(t, 0, "count")) > 0);
+  print_nl();
+  print_bool(toml::tree_table_get(t, 0, "missing") < 0);
+  print_nl();
+  print_str(toml::tree_kind_name(toml::tree_kind_at(t, 999)));
+  print_nl();
+
+  // Serializer round-trip: stable text and preserved structure.
+  str written = toml::write_tree(t);
+  toml::TomlTreeResult rt = toml::parse_tree(written);
+  print_bool(rt.ok);
+  print_nl();
+  print_str(toml::write_tree(rt.value));
+  print_bool(toml::write_tree(rt.value) == written);
+  print_nl();
+  str empty_written = toml::write_tree(toml::parse_tree("a = 1\n[b]\nc = 2\n").value);
+  print_bool(empty_written == "a = 1\n[b]\nc = 2\n");
+  print_nl();
+  str inline_written = toml::write_tree(toml::parse_tree("x = { a = 1, b = [true, false] }\n").value);
+  toml::TomlTreeResult inl = toml::parse_tree(inline_written);
+  print_bool(inl.ok);
+  print_bool(toml::write_tree(inl.value) == inline_written);
+  print_nl();
+  str arr_written = toml::write_tree(toml::parse_tree("items = [{ id = 1 }, { id = 2 }]\n").value);
+  toml::TomlTreeResult ar = toml::parse_tree(arr_written);
+  print_bool(ar.ok);
+  i32 items = toml::tree_table_get(ar.value, 0, "items");
+  print_i32(toml::tree_child_count(ar.value, items));
+  print_bool(toml::write_tree(ar.value) == arr_written);
+  print_nl();
+
+  // Validation/conflict semantics match parse_status exactly.
+  print_bool(show_status_match("a = 1\na = 2\n"));
+  print_bool(show_status_match("[a]\nx = 1\n[a]\ny = 2\n"));
+  print_bool(show_status_match("a = 1\na.b = 2\n"));
+  print_bool(show_status_match("a.b = 1\n[a]\nx = 2\n"));
+  print_bool(show_status_match("x = 1.\n"));
+  print_bool(show_status_match("x = \"bad\\q\"\n"));
+  print_bool(show_status_match("[a]\nx = 1\n[a.b]\ny = 2\n"));
+  print_bool(show_status_match("[[p]]\nx = 1\n[p]\ny = 2\n"));
+  print_bool(show_status_match("x = 1 2\n"));
+  print_bool(show_status_match("x = [1,]\n"));
+  print_bool(show_status_match("a = 1\n"));
+  // Failed parse_tree returns an empty tree (root-only).
+  toml::TomlTree bad = toml::parse_tree("a = 1\na = 2\n").value;
+  print_i32(toml::tree_node_count(bad));
+  print_nl();
+  return 0;
+}

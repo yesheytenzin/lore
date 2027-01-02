@@ -1,0 +1,5 @@
+// test: @repr(c) generic declaration is rejected
+// expect-error: E0200
+@repr(c)
+struct Boxed[T] { value: T }
+fn main() -> i32 { return 0; }

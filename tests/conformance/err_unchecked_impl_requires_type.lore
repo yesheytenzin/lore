@@ -1,0 +1,5 @@
+// test: unchecked impl requires precondition must be bool
+// expect-error: E0200
+struct Holder { p: ptr[i32] }
+unchecked "bad precondition" requires 1 impl Send for Holder {}
+fn main() -> i32 { return 0; }

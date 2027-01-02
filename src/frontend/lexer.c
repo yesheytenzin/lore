@@ -1,7 +1,30 @@
 #include "lexer.h"
 
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__x86_64__) && defined(__SSE2__) && \
+    (defined(__GNUC__) || defined(__clang__))
+#define LANG_LEX_X86_64 1
+#include <emmintrin.h>
+#include <immintrin.h>
+#endif
+
+typedef struct LexerLocalStats {
+  uint64_t buffers;
+  uint64_t input_bytes;
+  uint64_t tokens;
+  uint64_t scan_bytes;
+  uint64_t simd_bytes;
+  uint64_t scalar_bytes;
+  uint64_t ident_scan_bytes;
+  uint64_t number_scan_bytes;
+  uint64_t whitespace_scan_bytes;
+  uint64_t comment_scan_bytes;
+  uint64_t simd_blocks_sse2;
+  uint64_t simd_blocks_avx2;
+} LexerLocalStats;
 
 typedef struct Lexer {
   const char *src;
@@ -14,49 +37,225 @@ typedef struct Lexer {
   LangToken *tokens;
   size_t count;
   size_t cap;
+  LangLexIsa isa;
+  LexerLocalStats stats;
 } Lexer;
+
+static _Atomic int g_lex_isa = LANG_LEX_ISA_AUTO;
+static _Atomic int g_lex_avx2_probe = -1;
+static _Atomic uint64_t g_lex_buffers;
+static _Atomic uint64_t g_lex_input_bytes;
+static _Atomic uint64_t g_lex_tokens;
+static _Atomic uint64_t g_lex_scan_bytes;
+static _Atomic uint64_t g_lex_simd_bytes;
+static _Atomic uint64_t g_lex_scalar_bytes;
+static _Atomic uint64_t g_lex_ident_scan_bytes;
+static _Atomic uint64_t g_lex_number_scan_bytes;
+static _Atomic uint64_t g_lex_whitespace_scan_bytes;
+static _Atomic uint64_t g_lex_comment_scan_bytes;
+static _Atomic uint64_t g_lex_blocks_sse2;
+static _Atomic uint64_t g_lex_blocks_avx2;
+
+#ifdef LANG_LEX_X86_64
+static int lex_cpu_has_avx2(void) {
+  int cached = atomic_load_explicit(&g_lex_avx2_probe, memory_order_acquire);
+  if (cached >= 0) {
+    return cached;
+  }
+  __builtin_cpu_init();
+  int has = __builtin_cpu_supports("avx2") ? 1 : 0;
+  atomic_store_explicit(&g_lex_avx2_probe, has, memory_order_release);
+  return has;
+}
+#endif
+
+static LangLexIsa lex_resolve_isa(int selected) {
+#ifdef LANG_LEX_X86_64
+  if (selected == LANG_LEX_ISA_SCALAR) {
+    return LANG_LEX_ISA_SCALAR;
+  }
+  if (selected == LANG_LEX_ISA_SSE2) {
+    return LANG_LEX_ISA_SSE2;
+  }
+  if (selected == LANG_LEX_ISA_AVX2) {
+    return LANG_LEX_ISA_AVX2;
+  }
+  return lex_cpu_has_avx2() ? LANG_LEX_ISA_AVX2 : LANG_LEX_ISA_SSE2;
+#else
+  (void)selected;
+  return LANG_LEX_ISA_SCALAR;
+#endif
+}
+
+int lang_lex_set_isa(LangLexIsa isa) {
+  if (isa != LANG_LEX_ISA_AUTO && isa != LANG_LEX_ISA_SCALAR &&
+      isa != LANG_LEX_ISA_SSE2 && isa != LANG_LEX_ISA_AVX2) {
+    return -1;
+  }
+#ifdef LANG_LEX_X86_64
+  if (isa == LANG_LEX_ISA_AVX2 && !lex_cpu_has_avx2()) {
+    return -1;
+  }
+#else
+  if (isa == LANG_LEX_ISA_SSE2 || isa == LANG_LEX_ISA_AVX2) {
+    return -1;
+  }
+#endif
+  atomic_store_explicit(&g_lex_isa, (int)isa, memory_order_release);
+  return 0;
+}
+
+LangLexIsa lang_lex_active_isa(void) {
+  int selected = atomic_load_explicit(&g_lex_isa, memory_order_acquire);
+  return lex_resolve_isa(selected);
+}
+
+const char *lang_lex_isa_name(LangLexIsa isa) {
+  switch (isa) {
+    case LANG_LEX_ISA_AUTO:
+      return "auto";
+    case LANG_LEX_ISA_SCALAR:
+      return "scalar";
+    case LANG_LEX_ISA_SSE2:
+      return "sse2";
+    case LANG_LEX_ISA_AVX2:
+      return "avx2";
+  }
+  return "scalar";
+}
+
+void lang_lex_stats(LangLexStats *out) {
+  if (out == NULL) {
+    return;
+  }
+  memset(out, 0, sizeof(*out));
+  out->buffers =
+      atomic_load_explicit(&g_lex_buffers, memory_order_relaxed);
+  out->input_bytes =
+      atomic_load_explicit(&g_lex_input_bytes, memory_order_relaxed);
+  out->tokens = atomic_load_explicit(&g_lex_tokens, memory_order_relaxed);
+  out->scan_bytes =
+      atomic_load_explicit(&g_lex_scan_bytes, memory_order_relaxed);
+  out->simd_bytes =
+      atomic_load_explicit(&g_lex_simd_bytes, memory_order_relaxed);
+  out->scalar_bytes =
+      atomic_load_explicit(&g_lex_scalar_bytes, memory_order_relaxed);
+  out->ident_scan_bytes =
+      atomic_load_explicit(&g_lex_ident_scan_bytes, memory_order_relaxed);
+  out->number_scan_bytes =
+      atomic_load_explicit(&g_lex_number_scan_bytes, memory_order_relaxed);
+  out->whitespace_scan_bytes = atomic_load_explicit(
+      &g_lex_whitespace_scan_bytes, memory_order_relaxed);
+  out->comment_scan_bytes =
+      atomic_load_explicit(&g_lex_comment_scan_bytes, memory_order_relaxed);
+  out->simd_blocks_sse2 =
+      atomic_load_explicit(&g_lex_blocks_sse2, memory_order_relaxed);
+  out->simd_blocks_avx2 =
+      atomic_load_explicit(&g_lex_blocks_avx2, memory_order_relaxed);
+}
+
+void lang_lex_stats_reset(void) {
+  atomic_store_explicit(&g_lex_buffers, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_lex_input_bytes, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_lex_tokens, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_lex_scan_bytes, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_lex_simd_bytes, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_lex_scalar_bytes, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_lex_ident_scan_bytes, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_lex_number_scan_bytes, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_lex_whitespace_scan_bytes, 0,
+                        memory_order_relaxed);
+  atomic_store_explicit(&g_lex_comment_scan_bytes, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_lex_blocks_sse2, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_lex_blocks_avx2, 0, memory_order_relaxed);
+}
+
+/* Apply an optional LANG_LEX_ISA override (auto|scalar|sse2|avx2). Invalid
+ * names and ISAs unavailable on this build/host fail closed (return -1) so
+ * callers can report an explicit E0000 instead of silently falling back. */
+static int lex_apply_env_isa(void) {
+  const char *env = getenv("LANG_LEX_ISA");
+  if (env == NULL || env[0] == '\0') {
+    return 0;
+  }
+  LangLexIsa isa;
+  if (strcmp(env, "auto") == 0) {
+    isa = LANG_LEX_ISA_AUTO;
+  } else if (strcmp(env, "scalar") == 0) {
+    isa = LANG_LEX_ISA_SCALAR;
+  } else if (strcmp(env, "sse2") == 0) {
+    isa = LANG_LEX_ISA_SSE2;
+  } else if (strcmp(env, "avx2") == 0) {
+    isa = LANG_LEX_ISA_AVX2;
+  } else {
+    return -1;
+  }
+  return lang_lex_set_isa(isa) == 0 ? 0 : -1;
+}
+
+static void lex_stats_add(_Atomic uint64_t *dst, uint64_t value) {
+  if (value != 0) {
+    atomic_fetch_add_explicit(dst, value, memory_order_relaxed);
+  }
+}
+
+static void lex_stats_commit(const Lexer *lx) {
+  lex_stats_add(&g_lex_buffers, lx->stats.buffers);
+  lex_stats_add(&g_lex_input_bytes, lx->stats.input_bytes);
+  lex_stats_add(&g_lex_tokens, lx->stats.tokens);
+  lex_stats_add(&g_lex_scan_bytes, lx->stats.scan_bytes);
+  lex_stats_add(&g_lex_simd_bytes, lx->stats.simd_bytes);
+  lex_stats_add(&g_lex_scalar_bytes, lx->stats.scalar_bytes);
+  lex_stats_add(&g_lex_ident_scan_bytes, lx->stats.ident_scan_bytes);
+  lex_stats_add(&g_lex_number_scan_bytes, lx->stats.number_scan_bytes);
+  lex_stats_add(&g_lex_whitespace_scan_bytes, lx->stats.whitespace_scan_bytes);
+  lex_stats_add(&g_lex_comment_scan_bytes, lx->stats.comment_scan_bytes);
+  lex_stats_add(&g_lex_blocks_sse2, lx->stats.simd_blocks_sse2);
+  lex_stats_add(&g_lex_blocks_avx2, lx->stats.simd_blocks_avx2);
+}
 
 typedef struct KeywordEntry {
   const char *name;
   LangTokenKind kind;
+  unsigned char len;
 } KeywordEntry;
 
 static const KeywordEntry kKeywords[] = {
-    {"fn", LANG_TOK_KW_FN},
-    {"struct", LANG_TOK_KW_STRUCT},
-    {"enum", LANG_TOK_KW_ENUM},
-    {"trait", LANG_TOK_KW_TRAIT},
-    {"impl", LANG_TOK_KW_IMPL},
-    {"type", LANG_TOK_KW_TYPE},
-    {"const", LANG_TOK_KW_CONST},
-    {"global", LANG_TOK_KW_GLOBAL},
-    {"import", LANG_TOK_KW_IMPORT},
-    {"pub", LANG_TOK_KW_PUB},
-    {"extern", LANG_TOK_KW_EXTERN},
-    {"return", LANG_TOK_KW_RETURN},
-    {"if", LANG_TOK_KW_IF},
-    {"else", LANG_TOK_KW_ELSE},
-    {"match", LANG_TOK_KW_MATCH},
-    {"while", LANG_TOK_KW_WHILE},
-    {"for", LANG_TOK_KW_FOR},
-    {"in", LANG_TOK_KW_IN},
-    {"loop", LANG_TOK_KW_LOOP},
-    {"break", LANG_TOK_KW_BREAK},
-    {"continue", LANG_TOK_KW_CONTINUE},
-    {"defer", LANG_TOK_KW_DEFER},
-    {"errdefer", LANG_TOK_KW_ERRDEFER},
-    {"drop", LANG_TOK_KW_DROP},
-    {"unchecked", LANG_TOK_KW_UNCHECKED},
-    {"test", LANG_TOK_KW_TEST},
-    {"true", LANG_TOK_KW_TRUE},
-    {"false", LANG_TOK_KW_FALSE},
-    {"view", LANG_TOK_KW_VIEW},
-    {"mut", LANG_TOK_KW_MUT},
-    {"move", LANG_TOK_KW_MOVE},
-    {"linear", LANG_TOK_KW_LINEAR},
-    {"copy", LANG_TOK_KW_COPY},
-    {"as", LANG_TOK_KW_AS},
-    {"where", LANG_TOK_KW_WHERE},
+    {"as", LANG_TOK_KW_AS, 2u},
+    {"break", LANG_TOK_KW_BREAK, 5u},
+    {"const", LANG_TOK_KW_CONST, 5u},
+    {"continue", LANG_TOK_KW_CONTINUE, 8u},
+    {"copy", LANG_TOK_KW_COPY, 4u},
+    {"defer", LANG_TOK_KW_DEFER, 5u},
+    {"drop", LANG_TOK_KW_DROP, 4u},
+    {"else", LANG_TOK_KW_ELSE, 4u},
+    {"enum", LANG_TOK_KW_ENUM, 4u},
+    {"errdefer", LANG_TOK_KW_ERRDEFER, 8u},
+    {"extern", LANG_TOK_KW_EXTERN, 6u},
+    {"false", LANG_TOK_KW_FALSE, 5u},
+    {"fn", LANG_TOK_KW_FN, 2u},
+    {"for", LANG_TOK_KW_FOR, 3u},
+    {"global", LANG_TOK_KW_GLOBAL, 6u},
+    {"if", LANG_TOK_KW_IF, 2u},
+    {"impl", LANG_TOK_KW_IMPL, 4u},
+    {"import", LANG_TOK_KW_IMPORT, 6u},
+    {"in", LANG_TOK_KW_IN, 2u},
+    {"linear", LANG_TOK_KW_LINEAR, 6u},
+    {"loop", LANG_TOK_KW_LOOP, 4u},
+    {"match", LANG_TOK_KW_MATCH, 5u},
+    {"move", LANG_TOK_KW_MOVE, 4u},
+    {"mut", LANG_TOK_KW_MUT, 3u},
+    {"pub", LANG_TOK_KW_PUB, 3u},
+    {"return", LANG_TOK_KW_RETURN, 6u},
+    {"struct", LANG_TOK_KW_STRUCT, 6u},
+    {"test", LANG_TOK_KW_TEST, 4u},
+    {"trait", LANG_TOK_KW_TRAIT, 5u},
+    {"true", LANG_TOK_KW_TRUE, 4u},
+    {"type", LANG_TOK_KW_TYPE, 4u},
+    {"unchecked", LANG_TOK_KW_UNCHECKED, 9u},
+    {"view", LANG_TOK_KW_VIEW, 4u},
+    {"where", LANG_TOK_KW_WHERE, 5u},
+    {"while", LANG_TOK_KW_WHILE, 5u},
 };
 
 static int is_digit(unsigned char c) { return c >= '0' && c <= '9'; }
@@ -142,6 +341,381 @@ static void lex_advance(Lexer *lx) {
   }
   lx->pos += width;
   lx->column++;
+}
+
+static int is_base_digit(unsigned char c, int base) {
+  if (base == 16) {
+    return is_hex_digit(c);
+  }
+  if (base == 10) {
+    return is_digit(c);
+  }
+  if (base == 8) {
+    return c >= '0' && c <= '7';
+  }
+  return c == '0' || c == '1';
+}
+
+/* ASCII fast-path scanners. Each prefix helper consumes only complete
+ * SIMD-width blocks plus, at most, the leading matching bytes of the final
+ * SIMD block; the caller finishes the remaining scalar bytes. All helpers are
+ * byte-exact predicates: they never read past `n` bytes and never classify a
+ * non-ASCII byte as whitespace, identifier, digit, or plain comment text. */
+#ifdef LANG_LEX_X86_64
+static __m128i lex_sse_range(__m128i v, unsigned char lo, unsigned char hi) {
+  __m128i bias = _mm_sub_epi8(v, _mm_set1_epi8((char)lo));
+  __m128i span = _mm_set1_epi8((char)(unsigned char)(hi - lo));
+  return _mm_cmpeq_epi8(_mm_min_epu8(bias, span), bias);
+}
+
+static size_t lex_ident_prefix_sse2(const unsigned char *p, size_t n) {
+  size_t i = 0;
+  __m128i underscore = _mm_set1_epi8('_');
+  while (n - i >= 16u) {
+    __m128i v = _mm_loadu_si128(
+        (const __m128i *)(const void *)(p + i));
+    __m128i m = _mm_or_si128(
+        _mm_or_si128(lex_sse_range(v, 'a', 'z'),
+                     lex_sse_range(v, 'A', 'Z')),
+        _mm_or_si128(lex_sse_range(v, '0', '9'),
+                     _mm_cmpeq_epi8(v, underscore)));
+    unsigned mask = (unsigned)_mm_movemask_epi8(m) & 0xFFFFu;
+    if (mask == 0xFFFFu) {
+      i += 16u;
+      continue;
+    }
+    i += (size_t)__builtin_ctz((~mask) & 0xFFFFu);
+    return i;
+  }
+  return i;
+}
+
+static size_t lex_hspace_prefix_sse2(const unsigned char *p, size_t n) {
+  size_t i = 0;
+  __m128i space = _mm_set1_epi8(' ');
+  __m128i tab = _mm_set1_epi8('\t');
+  while (n - i >= 16u) {
+    __m128i v = _mm_loadu_si128(
+        (const __m128i *)(const void *)(p + i));
+    __m128i m = _mm_or_si128(_mm_cmpeq_epi8(v, space),
+                             _mm_cmpeq_epi8(v, tab));
+    unsigned mask = (unsigned)_mm_movemask_epi8(m) & 0xFFFFu;
+    if (mask == 0xFFFFu) {
+      i += 16u;
+      continue;
+    }
+    i += (size_t)__builtin_ctz((~mask) & 0xFFFFu);
+    return i;
+  }
+  return i;
+}
+
+static size_t lex_line_ascii_prefix_sse2(const unsigned char *p, size_t n) {
+  size_t i = 0;
+  __m128i cr = _mm_set1_epi8('\r');
+  __m128i lf = _mm_set1_epi8('\n');
+  while (n - i >= 16u) {
+    __m128i v = _mm_loadu_si128(
+        (const __m128i *)(const void *)(p + i));
+    unsigned bad = (unsigned)_mm_movemask_epi8(v) |
+                   ((unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(v, cr)) &
+                    0xFFFFu) |
+                   ((unsigned)_mm_movemask_epi8(_mm_cmpeq_epi8(v, lf)) &
+                    0xFFFFu);
+    bad &= 0xFFFFu;
+    if (bad == 0u) {
+      i += 16u;
+      continue;
+    }
+    i += (size_t)__builtin_ctz(bad);
+    return i;
+  }
+  return i;
+}
+
+static size_t lex_digits_prefix_sse2(const unsigned char *p, size_t n,
+                                     int base) {
+  size_t i = 0;
+  while (n - i >= 16u) {
+    __m128i v = _mm_loadu_si128(
+        (const __m128i *)(const void *)(p + i));
+    __m128i m;
+    if (base == 16) {
+      m = _mm_or_si128(
+          _mm_or_si128(lex_sse_range(v, '0', '9'),
+                       lex_sse_range(v, 'a', 'f')),
+          lex_sse_range(v, 'A', 'F'));
+    } else {
+      m = lex_sse_range(v, '0', (unsigned char)('0' + base - 1));
+    }
+    unsigned mask = (unsigned)_mm_movemask_epi8(m) & 0xFFFFu;
+    if (mask == 0xFFFFu) {
+      i += 16u;
+      continue;
+    }
+    i += (size_t)__builtin_ctz((~mask) & 0xFFFFu);
+    return i;
+  }
+  return i;
+}
+
+__attribute__((target("avx2")))
+static __m256i lex_avx_range(__m256i v, unsigned char lo,
+                             unsigned char hi) {
+  __m256i bias = _mm256_sub_epi8(v, _mm256_set1_epi8((char)lo));
+  __m256i span = _mm256_set1_epi8((char)(unsigned char)(hi - lo));
+  return _mm256_cmpeq_epi8(_mm256_min_epu8(bias, span), bias);
+}
+
+__attribute__((target("avx2")))
+static size_t lex_ident_prefix_avx2(const unsigned char *p, size_t n) {
+  size_t i = 0;
+  __m256i underscore = _mm256_set1_epi8('_');
+  while (n - i >= 32u) {
+    __m256i v = _mm256_loadu_si256(
+        (const __m256i *)(const void *)(p + i));
+    __m256i m = _mm256_or_si256(
+        _mm256_or_si256(lex_avx_range(v, 'a', 'z'),
+                        lex_avx_range(v, 'A', 'Z')),
+        _mm256_or_si256(lex_avx_range(v, '0', '9'),
+                        _mm256_cmpeq_epi8(v, underscore)));
+    unsigned mask = (unsigned)_mm256_movemask_epi8(m);
+    if (mask == 0xFFFFFFFFu) {
+      i += 32u;
+      continue;
+    }
+    i += (size_t)__builtin_ctz(~mask);
+    return i;
+  }
+  return i;
+}
+
+__attribute__((target("avx2")))
+static size_t lex_hspace_prefix_avx2(const unsigned char *p, size_t n) {
+  size_t i = 0;
+  __m256i space = _mm256_set1_epi8(' ');
+  __m256i tab = _mm256_set1_epi8('\t');
+  while (n - i >= 32u) {
+    __m256i v = _mm256_loadu_si256(
+        (const __m256i *)(const void *)(p + i));
+    __m256i m = _mm256_or_si256(_mm256_cmpeq_epi8(v, space),
+                                _mm256_cmpeq_epi8(v, tab));
+    unsigned mask = (unsigned)_mm256_movemask_epi8(m);
+    if (mask == 0xFFFFFFFFu) {
+      i += 32u;
+      continue;
+    }
+    i += (size_t)__builtin_ctz(~mask);
+    return i;
+  }
+  return i;
+}
+
+__attribute__((target("avx2")))
+static size_t lex_line_ascii_prefix_avx2(const unsigned char *p, size_t n) {
+  size_t i = 0;
+  __m256i cr = _mm256_set1_epi8('\r');
+  __m256i lf = _mm256_set1_epi8('\n');
+  while (n - i >= 32u) {
+    __m256i v = _mm256_loadu_si256(
+        (const __m256i *)(const void *)(p + i));
+    unsigned bad = (unsigned)_mm256_movemask_epi8(v) |
+                   (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, cr)) |
+                   (unsigned)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, lf));
+    if (bad == 0u) {
+      i += 32u;
+      continue;
+    }
+    i += (size_t)__builtin_ctz(bad);
+    return i;
+  }
+  return i;
+}
+
+__attribute__((target("avx2")))
+static size_t lex_digits_prefix_avx2(const unsigned char *p, size_t n,
+                                     int base) {
+  size_t i = 0;
+  while (n - i >= 32u) {
+    __m256i v = _mm256_loadu_si256(
+        (const __m256i *)(const void *)(p + i));
+    __m256i m;
+    if (base == 16) {
+      m = _mm256_or_si256(
+          _mm256_or_si256(lex_avx_range(v, '0', '9'),
+                          lex_avx_range(v, 'a', 'f')),
+          lex_avx_range(v, 'A', 'F'));
+    } else {
+      m = lex_avx_range(v, '0', (unsigned char)('0' + base - 1));
+    }
+    unsigned mask = (unsigned)_mm256_movemask_epi8(m);
+    if (mask == 0xFFFFFFFFu) {
+      i += 32u;
+      continue;
+    }
+    i += (size_t)__builtin_ctz(~mask);
+    return i;
+  }
+  return i;
+}
+#endif
+
+typedef enum LexScanKind {
+  LEX_SCAN_IDENT = 0,
+  LEX_SCAN_NUMBER,
+  LEX_SCAN_SPACE,
+  LEX_SCAN_COMMENT
+} LexScanKind;
+
+static void lex_record_scan(Lexer *lx, LexScanKind kind, size_t simd_n,
+                            size_t scalar_n) {
+  uint64_t total = (uint64_t)simd_n + (uint64_t)scalar_n;
+  lx->stats.scan_bytes += total;
+  lx->stats.simd_bytes += (uint64_t)simd_n;
+  lx->stats.scalar_bytes += (uint64_t)scalar_n;
+  switch (kind) {
+    case LEX_SCAN_IDENT:
+      lx->stats.ident_scan_bytes += total;
+      break;
+    case LEX_SCAN_NUMBER:
+      lx->stats.number_scan_bytes += total;
+      break;
+    case LEX_SCAN_SPACE:
+      lx->stats.whitespace_scan_bytes += total;
+      break;
+    case LEX_SCAN_COMMENT:
+      lx->stats.comment_scan_bytes += total;
+      break;
+  }
+  if (simd_n != 0) {
+    if (lx->isa == LANG_LEX_ISA_AVX2) {
+      lx->stats.simd_blocks_avx2 += (uint64_t)(simd_n / 32u);
+    } else if (lx->isa == LANG_LEX_ISA_SSE2) {
+      lx->stats.simd_blocks_sse2 += (uint64_t)(simd_n / 16u);
+    }
+  }
+}
+
+static void lex_consume_hspace(Lexer *lx) {
+  size_t simd_n = 0;
+#ifdef LANG_LEX_X86_64
+  if (lx->isa != LANG_LEX_ISA_SCALAR && lx->pos < lx->len) {
+    const unsigned char *p =
+        (const unsigned char *)lx->src + lx->pos;
+    size_t n = lx->len - lx->pos;
+    if (lx->isa == LANG_LEX_ISA_AVX2) {
+      simd_n = lex_hspace_prefix_avx2(p, n);
+    } else {
+      simd_n = lex_hspace_prefix_sse2(p, n);
+    }
+    if (simd_n != 0) {
+      lx->pos += simd_n;
+      lx->column += (uint32_t)simd_n;
+    }
+  }
+#endif
+  size_t scalar_n = 0;
+  while (lx->pos < lx->len) {
+    unsigned char c = (unsigned char)lx->src[lx->pos];
+    if (c != ' ' && c != '\t') {
+      break;
+    }
+    lx->pos++;
+    lx->column++;
+    scalar_n++;
+  }
+  lex_record_scan(lx, LEX_SCAN_SPACE, simd_n, scalar_n);
+}
+
+static void lex_consume_ident_cont(Lexer *lx) {
+  size_t simd_n = 0;
+#ifdef LANG_LEX_X86_64
+  if (lx->isa != LANG_LEX_ISA_SCALAR && lx->pos < lx->len) {
+    const unsigned char *p =
+        (const unsigned char *)lx->src + lx->pos;
+    size_t n = lx->len - lx->pos;
+    if (lx->isa == LANG_LEX_ISA_AVX2) {
+      simd_n = lex_ident_prefix_avx2(p, n);
+    } else {
+      simd_n = lex_ident_prefix_sse2(p, n);
+    }
+    if (simd_n != 0) {
+      lx->pos += simd_n;
+      lx->column += (uint32_t)simd_n;
+    }
+  }
+#endif
+  size_t scalar_n = 0;
+  while (lx->pos < lx->len &&
+         is_ident_cont((unsigned char)lx->src[lx->pos])) {
+    lx->pos++;
+    lx->column++;
+    scalar_n++;
+  }
+  lex_record_scan(lx, LEX_SCAN_IDENT, simd_n, scalar_n);
+}
+
+static size_t lex_consume_digits(Lexer *lx, int base) {
+  size_t start = lx->pos;
+  size_t simd_n = 0;
+#ifdef LANG_LEX_X86_64
+  if (lx->isa != LANG_LEX_ISA_SCALAR && lx->pos < lx->len) {
+    const unsigned char *p =
+        (const unsigned char *)lx->src + lx->pos;
+    size_t n = lx->len - lx->pos;
+    if (lx->isa == LANG_LEX_ISA_AVX2) {
+      simd_n = lex_digits_prefix_avx2(p, n, base);
+    } else {
+      simd_n = lex_digits_prefix_sse2(p, n, base);
+    }
+    if (simd_n != 0) {
+      lx->pos += simd_n;
+      lx->column += (uint32_t)simd_n;
+    }
+  }
+#else
+  (void)base;
+#endif
+  size_t scalar_n = 0;
+  while (lx->pos < lx->len &&
+         is_base_digit((unsigned char)lx->src[lx->pos], base)) {
+    lx->pos++;
+    lx->column++;
+    scalar_n++;
+  }
+  lex_record_scan(lx, LEX_SCAN_NUMBER, simd_n, scalar_n);
+  return lx->pos - start;
+}
+
+static void lex_consume_line_ascii(Lexer *lx) {
+  size_t simd_n = 0;
+#ifdef LANG_LEX_X86_64
+  if (lx->isa != LANG_LEX_ISA_SCALAR && lx->pos < lx->len) {
+    const unsigned char *p =
+        (const unsigned char *)lx->src + lx->pos;
+    size_t n = lx->len - lx->pos;
+    if (lx->isa == LANG_LEX_ISA_AVX2) {
+      simd_n = lex_line_ascii_prefix_avx2(p, n);
+    } else {
+      simd_n = lex_line_ascii_prefix_sse2(p, n);
+    }
+    if (simd_n != 0) {
+      lx->pos += simd_n;
+      lx->column += (uint32_t)simd_n;
+    }
+  }
+#endif
+  size_t scalar_n = 0;
+  while (lx->pos < lx->len) {
+    unsigned char c = (unsigned char)lx->src[lx->pos];
+    if (c >= 0x80u || c == '\n' || c == '\r') {
+      break;
+    }
+    lx->pos++;
+    lx->column++;
+    scalar_n++;
+  }
+  lex_record_scan(lx, LEX_SCAN_COMMENT, simd_n, scalar_n);
 }
 
 static int ascii_utf8_diag(Lexer *lx, size_t off, uint32_t line,
@@ -250,6 +824,7 @@ static int push_token(Lexer *lx, LangToken tok) {
     lx->cap = new_cap;
   }
   lx->tokens[lx->count++] = tok;
+  lx->stats.tokens++;
   return 1;
 }
 
@@ -259,7 +834,11 @@ static int skip_trivia(Lexer *lx) {
       return 1;
     }
     unsigned char c = (unsigned char)lx->src[lx->pos];
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+    if (c == ' ' || c == '\t') {
+      lex_consume_hspace(lx);
+      continue;
+    }
+    if (c == '\r' || c == '\n') {
       lex_advance(lx);
       continue;
     }
@@ -273,7 +852,11 @@ static int skip_trivia(Lexer *lx) {
           if (d == '\n' || d == '\r') {
             break;
           }
-          lex_advance(lx);
+          if (d < 0x80u) {
+            lex_consume_line_ascii(lx);
+          } else {
+            lex_advance(lx);
+          }
         }
         continue;
       }
@@ -318,10 +901,28 @@ static int skip_trivia(Lexer *lx) {
 
 static LangTokenKind keyword_kind(const char *s, size_t n) {
   size_t count = sizeof(kKeywords) / sizeof(kKeywords[0]);
-  for (size_t i = 0; i < count; i++) {
-    size_t kl = strlen(kKeywords[i].name);
-    if (kl == n && memcmp(kKeywords[i].name, s, n) == 0) {
-      return kKeywords[i].kind;
+  size_t lo = 0;
+  size_t hi = count;
+  while (lo < hi) {
+    size_t mid = lo + (hi - lo) / 2u;
+    const KeywordEntry *e = &kKeywords[mid];
+    size_t elen = (size_t)e->len;
+    size_t m = n < elen ? n : elen;
+    int cmp = memcmp(s, e->name, m);
+    if (cmp == 0) {
+      if (n < elen) {
+        cmp = -1;
+      } else if (n > elen) {
+        cmp = 1;
+      }
+    }
+    if (cmp == 0) {
+      return e->kind;
+    }
+    if (cmp < 0) {
+      hi = mid;
+    } else {
+      lo = mid + 1u;
     }
   }
   return LANG_TOK_IDENT;
@@ -374,10 +975,7 @@ static int scan_identifier(Lexer *lx) {
   size_t start = lx->pos;
   uint32_t sl = lx->line;
   uint32_t sc = lx->column;
-  while (lx->pos < lx->len &&
-         is_ident_cont((unsigned char)lx->src[lx->pos])) {
-    lex_advance(lx);
-  }
+  lex_consume_ident_cont(lx);
   size_t n = lx->pos - start;
   if (n > LANG_MAX_TOKEN_LENGTH) {
     LangSpan sp = span_from(lx, start, sl, sc);
@@ -420,20 +1018,10 @@ static int scan_number(Lexer *lx) {
   int last_us = 0;
   while (lx->pos < lx->len) {
     unsigned char c = (unsigned char)lx->src[lx->pos];
-    int isd;
-    if (base == 16) {
-      isd = is_hex_digit(c);
-    } else if (base == 10) {
-      isd = is_digit(c);
-    } else if (base == 8) {
-      isd = c >= '0' && c <= '7';
-    } else {
-      isd = c == '0' || c == '1';
-    }
-    if (isd) {
-      ndigits++;
+    if (is_base_digit(c, base)) {
+      size_t run = lex_consume_digits(lx, base);
+      ndigits += (int)run;
       last_us = 0;
-      lex_advance(lx);
     } else if (c == '_') {
       if (ndigits == 0 || last_us) {
         LangSpan sp = span_from(lx, start, sl, sc);
@@ -481,9 +1069,9 @@ static int scan_number(Lexer *lx) {
         while (lx->pos < lx->len) {
           unsigned char c = (unsigned char)lx->src[lx->pos];
           if (is_digit(c)) {
-            fdig++;
+            size_t run = lex_consume_digits(lx, 10);
+            fdig += (int)run;
             flast = 0;
-            lex_advance(lx);
           } else if (c == '_') {
             if (fdig == 0 || flast) {
               LangSpan sp = span_from(lx, start, sl, sc);
@@ -513,9 +1101,9 @@ static int scan_number(Lexer *lx) {
         while (lx->pos < lx->len) {
           unsigned char c = (unsigned char)lx->src[lx->pos];
           if (is_digit(c)) {
-            edig++;
+            size_t run = lex_consume_digits(lx, 10);
+            edig += (int)run;
             elast = 0;
-            lex_advance(lx);
           } else if (c == '_') {
             if (edig == 0 || elast) {
               LangSpan sp = span_from(lx, start, sl, sc);
@@ -1371,6 +1959,22 @@ int lang_lex_interp_hole(const char *src, size_t start, size_t limit,
   *out_end = start;
   *out_tokens = NULL;
   *out_count = 0;
+  if (lex_apply_env_isa() != 0) {
+    if (diag != NULL) {
+      LangSpan sp;
+      memset(&sp, 0, sizeof(sp));
+      sp.line = line;
+      sp.column = column;
+      sp.end_line = line;
+      sp.end_column = column + 1u;
+      sp.offset = (uint32_t)start;
+      sp.length = 0;
+      (void)lang_diag_set(diag, "E0000",
+                          path != NULL ? path : "<input>", sp,
+                          "invalid or unsupported LANG_LEX_ISA");
+    }
+    return 1;
+  }
   Lexer lx;
   memset(&lx, 0, sizeof(lx));
   lx.src = src;
@@ -1380,7 +1984,9 @@ int lang_lex_interp_hole(const char *src, size_t start, size_t limit,
   lx.column = column;
   lx.path = path != NULL ? path : "<input>";
   lx.diag = diag;
+  lx.isa = lang_lex_active_isa();
   if (!scan_interp_hole(&lx, 1u)) {
+    lex_stats_commit(&lx);
     return 1;
   }
   size_t end = lx.pos;
@@ -1393,6 +1999,7 @@ int lang_lex_interp_hole(const char *src, size_t start, size_t limit,
   lx.column = column + 1u;
   lx.len = colon != 0 ? colon : end - 1u;
   if (!scan_all_tokens(&lx)) {
+    lex_stats_commit(&lx);
     return 1;
   }
   if (colon != 0 && lx.count > 0) {
@@ -1419,12 +2026,14 @@ int lang_lex_interp_hole(const char *src, size_t start, size_t limit,
     if (!push_token(&lx, tail_eof)) {
       free(lx.tokens);
       lx.tokens = NULL;
+      lex_stats_commit(&lx);
       return 1;
     }
   }
   *out_end = end;
   *out_tokens = lx.tokens;
   *out_count = lx.count;
+  lex_stats_commit(&lx);
   return 0;
 }
 
@@ -1455,6 +2064,11 @@ int lang_lex_buffer(const char *src, size_t len, const char *path,
                   "file exceeds maximum size (256 MiB)");
     return 1;
   }
+  if (lex_apply_env_isa() != 0) {
+    lang_diag_set(diag, "E0000", path, start_span,
+                  "invalid or unsupported LANG_LEX_ISA");
+    return 1;
+  }
   Lexer lx;
   memset(&lx, 0, sizeof(lx));
   lx.src = src != NULL ? src : "";
@@ -1464,7 +2078,11 @@ int lang_lex_buffer(const char *src, size_t len, const char *path,
   lx.column = 1;
   lx.path = path != NULL ? path : "<input>";
   lx.diag = diag;
+  lx.isa = lang_lex_active_isa();
+  lx.stats.buffers = 1;
+  lx.stats.input_bytes = (uint64_t)len;
   if (!validate_source(&lx)) {
+    lex_stats_commit(&lx);
     return 1;
   }
   if (len >= 3 && (unsigned char)lx.src[0] == 0xEFu &&
@@ -1473,6 +2091,7 @@ int lang_lex_buffer(const char *src, size_t len, const char *path,
     lx.pos = 3;
   }
   if (!scan_all_tokens(&lx)) {
+    lex_stats_commit(&lx);
     return 1;
   }
   if (out_tokens != NULL) {
@@ -1483,6 +2102,7 @@ int lang_lex_buffer(const char *src, size_t len, const char *path,
   if (out_count != NULL) {
     *out_count = lx.count;
   }
+  lex_stats_commit(&lx);
   return 0;
 }
 

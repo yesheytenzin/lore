@@ -5,7 +5,7 @@
  * port.  Freestanding implementations: src/runtime/librt_x64.S (x86-64,
  * System V AMD64) and src/runtime/librt_arm64.S (AArch64 Linux, AAPCS64).
  * Both use only raw Linux syscalls and have no libc/CRT or C++ runtime
- * dependency, and both export the same 147 lang_rt_* symbols.  ABI v6 is
+ * dependency, and both export the same 184 lang_rt_* symbols.  ABI v6 is
  * a backward-compatible extension of v5: it adds explicit heap/string
  * reclamation support (lang_rt_str_free) and allocator statistics
  * (lang_rt_heap_stats) without changing any v1-v5 signature or layout.
@@ -108,6 +108,11 @@ extern "C" {
 /* ABI v6 heap reclamation statistics snapshot size (bytes). */
 #define LANG_RT_HEAP_STATS_BYTES 80u
 
+/* Maximum embedded payload size accepted by mutex/rwlock payload entry
+ * points (bytes); payload access sizes must match the object's creation
+ * size exactly.  Sizes of 0 or above this limit return -EINVAL. */
+#define LANG_RT_LOCK_PAYLOAD_MAX 256u
+
 #define LANG_RT_TRAP_EXIT_CODE 101
 #define LANG_RT_FATAL_EXIT_CODE 1
 
@@ -168,8 +173,78 @@ int64_t lang_rt_os_file_exists(const LangStr *path);
 void *lang_rt_os_file_read(const LangStr *path);
 int64_t lang_rt_os_file_write(const LangStr *path, const LangStr *data);
 int64_t lang_rt_os_file_remove(const LangStr *path);
+int64_t lang_rt_os_file_append(const LangStr *path, const LangStr *data);
+int64_t lang_rt_os_file_size(const LangStr *path);
+int64_t lang_rt_os_file_copy(const LangStr *src, const LangStr *dst);
+int64_t lang_rt_os_mkdir(const LangStr *path);
+int64_t lang_rt_os_rmdir(const LangStr *path);
+int64_t lang_rt_os_rename(const LangStr *old_path, const LangStr *new_path);
+int64_t lang_rt_os_dir_exists(const LangStr *path);
+int64_t lang_rt_os_spawn(const LangStr *path, const LangStr *args);
+int64_t lang_rt_os_wait(int32_t pid);
 int64_t lang_rt_os_wall_time_secs(void);
 int64_t lang_rt_os_wall_time_ns(void);
+int64_t lang_rt_os_fd_open(const LangStr *path, int32_t flags);
+void *lang_rt_os_fd_read(int32_t fd, int32_t count);
+int64_t lang_rt_os_fd_write(int32_t fd, const LangStr *data);
+int64_t lang_rt_os_fd_seek_set(int32_t fd, int64_t offset);
+int64_t lang_rt_os_fd_seek_cur(int32_t fd, int64_t offset);
+int64_t lang_rt_os_fd_seek_end(int32_t fd, int64_t offset);
+int64_t lang_rt_os_fd_close(int32_t fd);
+void *lang_rt_os_fd_stat(int32_t fd);
+void *lang_rt_os_stat(const LangStr *path);
+void *lang_rt_os_lstat(const LangStr *path);
+int64_t lang_rt_os_fd_truncate(int32_t fd, int64_t size);
+int64_t lang_rt_os_truncate(const LangStr *path, int64_t size);
+int64_t lang_rt_os_chmod(const LangStr *path, int32_t mode);
+int64_t lang_rt_os_fchmod(int32_t fd, int32_t mode);
+int64_t lang_rt_os_symlink(const LangStr *target, const LangStr *link_path);
+void *lang_rt_os_readlink(const LangStr *path);
+int64_t lang_rt_os_pipe(void);
+void *lang_rt_os_list_dir(const LangStr *path);
+void *lang_rt_os_env_raw(void);
+int64_t lang_rt_os_spawn_ex(const LangStr *path, const LangStr *spec);
+
+/* IPv4 numeric socket surface (AF_INET only; IPv6/DNS names are rejected by
+ * the stdlib parser, never resolved here).  Sockets are nonblocking and
+ * close-on-exec with SO_REUSEADDR enabled; every operation takes a bounded
+ * timeout (milliseconds, 0..65535) and returns 0/count or -errno.
+ * Bind spec: (ipv4_host_order << 16) | port (upper 16 bits must be zero).
+ * Connect spec: (timeout_ms << 48) | (ipv4_host_order << 16) | port.
+ * send spec: i32 LE timeout_ms + payload (payload <= LANG_RT_NET_IO_MAX).
+ * recv spec: i32 LE timeout_ms + i32 LE max_bytes (1..LANG_RT_NET_IO_MAX).
+ * sendto spec: i32 LE timeout_ms + i32 LE port + u32 LE ipv4 + payload.
+ * recvfrom spec: i32 LE timeout_ms + i32 LE max_bytes.
+ * recv returns payload bytes directly on success (length 1..max_bytes), an
+ * empty string on EOF, and a zeroed string of length max_bytes + 4 with an
+ * [i32 status] prefix on error; recvfrom returns
+ * [i32 status][i32 source_port][u32 source_ipv4][data]. */
+#define LANG_RT_NET_IO_MAX 1048576u
+#define LANG_RT_NET_TIMEOUT_MAX 65535u
+int64_t lang_rt_os_net_socket(int32_t kind);
+int64_t lang_rt_os_net_bind(int32_t fd, int64_t spec);
+int64_t lang_rt_os_net_listen(int32_t fd, int32_t backlog);
+int64_t lang_rt_os_net_accept(int32_t fd, int32_t timeout_ms);
+int64_t lang_rt_os_net_connect(int32_t fd, int64_t spec);
+int64_t lang_rt_os_net_send(int32_t fd, const LangStr *spec);
+void *lang_rt_os_net_recv(int32_t fd, const LangStr *spec);
+int64_t lang_rt_os_net_sendto(int32_t fd, const LangStr *spec);
+void *lang_rt_os_net_recvfrom(int32_t fd, const LangStr *spec);
+int64_t lang_rt_os_net_close(int32_t fd);
+int64_t lang_rt_os_net_local_port(int32_t fd);
+/* IPv6/dual-stack numeric sockets (AF_INET6 with IPV6_V6ONLY=0).
+ * IPv6 address bytes in specs/results are raw network-order 16-byte values;
+ * all integer fields are little-endian i32.
+ *   bind6 spec:     [port][16 addr] (20 bytes)
+ *   connect6 spec:  [timeout_ms][port][16 addr] (24 bytes)
+ *   sendto6 spec:   [timeout_ms][port][16 addr][payload] (>=24 bytes)
+ *   recvfrom6 spec: [timeout_ms][max_bytes] (8 bytes)
+ *   recvfrom6 result: [status][port][16 addr][payload] (>=24 bytes) */
+int64_t lang_rt_os_net_socket6(int32_t kind);
+int64_t lang_rt_os_net_bind6(int32_t fd, const LangStr *spec);
+int64_t lang_rt_os_net_connect6(int32_t fd, const LangStr *spec);
+int64_t lang_rt_os_net_sendto6(int32_t fd, const LangStr *spec);
+void *lang_rt_os_net_recvfrom6(int32_t fd, const LangStr *spec);
 
 /* Static trap/frame descriptor emitted by codegen in read-only data.
  * Field offsets are part of ABI v1 (32 bytes, naturally aligned):
@@ -299,6 +374,11 @@ void *lang_rt_memset(void *dst, int byte, uint64_t n);
 /* Fill a LangRtHeapStats snapshot (ABI v6).  Requires out != NULL and
  * size >= LANG_RT_HEAP_STATS_BYTES; returns 0 or -EINVAL. */
 int64_t lang_rt_heap_stats(LangRtHeapStats *out, uint64_t size);
+
+/* Cumulative capacity bytes of successful allocations (including realloc
+ * growth), as a lock-free 64-bit snapshot.  Used for deterministic
+ * allocation-byte benchmark accounting. */
+uint64_t lang_rt_heap_alloc_bytes(void);
 
 /* ---------------------------------------------------------------------- */
 /* Output (raw fd writes, no buffering)                                   */
@@ -529,6 +609,14 @@ int64_t lang_rt_thread_yield(void);
  * concurrent destroy loses with -EINVAL, concurrent lock/trylock/unlock
  * either complete before destruction or return -EINVAL. */
 int64_t lang_rt_mutex_create(void);
+/* Typed payload creation: allocates an embedded payload of payload_size
+ * bytes (1..LANG_RT_LOCK_PAYLOAD_MAX; -EINVAL otherwise) copied from init,
+ * or zero-filled when init is NULL.  get/set acquire the mutex internally,
+ * require the same size as creation, and return 0 or a negative errno
+ * (-EINVAL bad handle/pointer/size, or the lock error). */
+int64_t lang_rt_mutex_create_typed(uint64_t payload_size, const void *init);
+int64_t lang_rt_mutex_get(int64_t mutex, void *out, uint64_t size);
+int64_t lang_rt_mutex_set(int64_t mutex, const void *value, uint64_t size);
 int64_t lang_rt_mutex_lock(int64_t mutex);
 /* Timed lock: returns 0 on acquisition, -ETIMEDOUT on expiry (mutex not
  * acquired), -ECANCELED if cancelled while blocked, -EINVAL on bad handle. */
@@ -536,6 +624,13 @@ int64_t lang_rt_mutex_lock_timeout(int64_t mutex, int64_t timeout_ns);
 int64_t lang_rt_mutex_trylock(int64_t mutex);
 int64_t lang_rt_mutex_unlock(int64_t mutex);
 int64_t lang_rt_mutex_destroy(int64_t mutex);
+/* Guard payload access: copy the embedded payload while the caller already
+ * holds the lock through a live linear MutexGuard/RwLockGuard. Validate the
+ * handle, payload size and buffer pointer; do not acquire or release the
+ * lock. Return 0 or -EINVAL. */
+int64_t lang_rt_mutex_guard_get(int64_t mutex, void *out, uint64_t size);
+int64_t lang_rt_mutex_guard_set(int64_t mutex, const void *value,
+                                uint64_t size);
 
 /* ---------------------------------------------------------------------- */
 /* Bounded channels (FIFO, heap-owned messages, futex wait/wake)          */
@@ -593,6 +688,11 @@ int64_t lang_rt_chan_destroy(int64_t chan);
  * destroy requires no active readers/writer/waiters: returns 0, -EBUSY if
  * in use, or -EINVAL for invalid/stale/destroyed handles. */
 int64_t lang_rt_rwlock_create(void);
+/* Typed payload creation/access mirroring the mutex payload surface; get
+ * acquires the read lock, set acquires the write lock, both internally. */
+int64_t lang_rt_rwlock_create_typed(uint64_t payload_size, const void *init);
+int64_t lang_rt_rwlock_get(int64_t rwlock, void *out, uint64_t size);
+int64_t lang_rt_rwlock_set(int64_t rwlock, const void *value, uint64_t size);
 int64_t lang_rt_rwlock_read_lock(int64_t rwlock);
 int64_t lang_rt_rwlock_read_lock_timeout(int64_t rwlock, int64_t timeout_ns);
 int64_t lang_rt_rwlock_read_trylock(int64_t rwlock);
@@ -602,6 +702,9 @@ int64_t lang_rt_rwlock_write_lock_timeout(int64_t rwlock, int64_t timeout_ns);
 int64_t lang_rt_rwlock_write_trylock(int64_t rwlock);
 int64_t lang_rt_rwlock_write_unlock(int64_t rwlock);
 int64_t lang_rt_rwlock_destroy(int64_t rwlock);
+int64_t lang_rt_rwlock_guard_get(int64_t rwlock, void *out, uint64_t size);
+int64_t lang_rt_rwlock_guard_set(int64_t rwlock, const void *value,
+                                 uint64_t size);
 
 /* ---------------------------------------------------------------------- */
 /* Condvars (futex epoch waits; used with a mutex handle)                 */
@@ -715,10 +818,15 @@ int64_t lang_rt_task_scheduler_stats(LangRtTaskStats *out, uint64_t size);
 
 /* create returns a timer handle >=0 or negative errno (-EINVAL for a NULL
  * callback, -ENOMEM/-EAGAIN on allocation/table failure).  The callback
- * runs once per arm on a scheduler worker (never while holding an internal
- * scheduler lock); timer callbacks execute on worker stacks, are not
- * cancellation points, and may submit tasks or arm other timers. */
+ * runs once per arm on a detached helper thread (never while holding an
+ * internal scheduler lock); timer callbacks are not cancellation points,
+ * and may submit tasks or arm other timers.  create_owned additionally
+ * records destroy_arg(arg), invoked exactly once when the handle is
+ * destroyed (explicitly or by timer_close); it enables automatic
+ * reclamation of language timer argument boxes. */
 int64_t lang_rt_timer_create(void (*callback)(void *), void *arg);
+int64_t lang_rt_timer_create_owned(void (*callback)(void *), void *arg,
+                                   void (*destroy_arg)(void *));
 
 /* Arm/re-arm a relative monotonic one-shot timer for delay_ns >= 0
  * nanoseconds; re-arming an armed timer replaces its deadline.  Returns 0,
@@ -732,8 +840,24 @@ int64_t lang_rt_timer_arm(int64_t timer, int64_t delay_ns);
 int64_t lang_rt_timer_cancel(int64_t timer);
 
 /* Destroy an idle timer and unlink its handle.  Returns 0, -EBUSY while
- * armed or running, or -EINVAL for bad/stale/duplicate handles. */
+ * armed or running, or -EINVAL for bad/stale/duplicate handles.  Any
+ * recorded destroy_arg is invoked once after unlinking. */
 int64_t lang_rt_timer_destroy(int64_t timer);
+
+/* Wait until a timer is idle (armed timers wait for their callback to run
+ * and finish).  join_timeout bounds the wait by timeout_ns (<0 waits
+ * indefinitely, 0 checks immediately) and returns -ETIMEDOUT on expiry,
+ * leaving the timer in its current state.  Returns 0, -EINVAL for
+ * bad/stale/destroyed handles, or -ECANCELED when cancelled. */
+int64_t lang_rt_timer_join(int64_t timer);
+int64_t lang_rt_timer_join_timeout(int64_t timer, int64_t timeout_ns);
+
+/* Structured scope cleanup: wait for an armed/running timer to become idle
+ * (callback completion), then destroy it, unlink its handle, and invoke
+ * its owned-arg destructor.  Returns 0, -EINVAL for stale/destroyed
+ * handles, or another negative errno.  Explicit cancel/destroy remain
+ * valid before close; a later close reports -EINVAL without side effects. */
+int64_t lang_rt_timer_close(int64_t timer);
 
 #ifdef __cplusplus
 }

@@ -1,0 +1,11 @@
+// test: overwrite of a drop-typed place through a view is rejected loudly
+// expect-error: E0200
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+struct Outer { s: S }
+fn main() -> i32 {
+  Outer o = Outer(S(1));
+  view mut Outer v = &mut o;
+  v.s = S(2);
+  return 0;
+}

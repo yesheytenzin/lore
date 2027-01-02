@@ -8,9 +8,8 @@
 
 import std::hash;
 import std::encoding;
+import std::text;
 
-extern "lang" fn str_len(s: str) -> usize;
-extern "lang" fn str_concat(a: str, b: str) -> str;
 
 fn add2(a: u32, b: u32) -> u32 {
   return hash::add_wrap_u32_wide(a, b) as u32;
@@ -126,36 +125,6 @@ fn round_k(i: i32) -> u32 {
   return 0u32;
 }
 
-fn padded_byte(s: str, pos: usize, n: usize, padded: usize) -> u32 {
-  if pos < n {
-    return s[pos] as u32;
-  }
-  if pos == n {
-    return 128u32;
-  }
-  if pos >= padded - 8usize {
-    usize k = pos - (padded - 8usize);
-    u64 bits = (n as u64) * 8u64;
-    if k == 0usize { return ((bits >> 56u64) & 255u64) as u32; }
-    if k == 1usize { return ((bits >> 48u64) & 255u64) as u32; }
-    if k == 2usize { return ((bits >> 40u64) & 255u64) as u32; }
-    if k == 3usize { return ((bits >> 32u64) & 255u64) as u32; }
-    if k == 4usize { return ((bits >> 24u64) & 255u64) as u32; }
-    if k == 5usize { return ((bits >> 16u64) & 255u64) as u32; }
-    if k == 6usize { return ((bits >> 8u64) & 255u64) as u32; }
-    return (bits & 255u64) as u32;
-  }
-  return 0u32;
-}
-
-fn word_at(s: str, base: usize, n: usize, padded: usize) -> u32 {
-  u32 b0 = padded_byte(s, base, n, padded);
-  u32 b1 = padded_byte(s, base + 1usize, n, padded);
-  u32 b2 = padded_byte(s, base + 2usize, n, padded);
-  u32 b3 = padded_byte(s, base + 3usize, n, padded);
-  return (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3;
-}
-
 fn append_u32_be(out: str, x: u32) -> str {
   u8 b0 = ((x >> 24u32) & 255u32) as u8;
   u8 b1 = ((x >> 16u32) & 255u32) as u8;
@@ -167,86 +136,148 @@ fn append_u32_be(out: str, x: u32) -> str {
   return str_concat(t, encoding::byte_to_str(b3));
 }
 
+/// Incremental SHA-256 state: eight chaining words, a partial block buffer
+/// (< 64 bytes) and the total number of input bytes absorbed.
+pub struct Sha256State {
+  h0: u32,
+  h1: u32,
+  h2: u32,
+  h3: u32,
+  h4: u32,
+  h5: u32,
+  h6: u32,
+  h7: u32,
+  buf: str,
+  total: u64,
+}
+
+/// Fresh SHA-256 streaming state (standard initial hash values).
+pub fn sha256_init() -> Sha256State {
+  return Sha256State(
+    1779033703u32, 3144134277u32, 1013904242u32, 2773480762u32,
+    1359893119u32, 2600822924u32, 528734635u32, 1541459225u32,
+    "", 0u64);
+}
+
+fn append_u64_be(out: str, x: u64) -> str {
+  str t = out;
+  t = str_concat(t, encoding::byte_to_str(((x >> 56u64) & 255u64) as u8));
+  t = str_concat(t, encoding::byte_to_str(((x >> 48u64) & 255u64) as u8));
+  t = str_concat(t, encoding::byte_to_str(((x >> 40u64) & 255u64) as u8));
+  t = str_concat(t, encoding::byte_to_str(((x >> 32u64) & 255u64) as u8));
+  t = str_concat(t, encoding::byte_to_str(((x >> 24u64) & 255u64) as u8));
+  t = str_concat(t, encoding::byte_to_str(((x >> 16u64) & 255u64) as u8));
+  t = str_concat(t, encoding::byte_to_str(((x >> 8u64) & 255u64) as u8));
+  return str_concat(t, encoding::byte_to_str((x & 255u64) as u8));
+}
+
+fn sha256_compress_block(state: Sha256State, block: str) -> Sha256State {
+  u32[64] w = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+  i32 j = 0;
+  while j < 16 {
+    usize base = (j as usize) * 4usize;
+    u32 b0 = block[base] as u32;
+    u32 b1 = block[base + 1usize] as u32;
+    u32 b2 = block[base + 2usize] as u32;
+    u32 b3 = block[base + 3usize] as u32;
+    w[j] = (b0 << 24u32) | (b1 << 16u32) | (b2 << 8u32) | b3;
+    j = j + 1;
+  }
+  while j < 64 {
+    u32 x = w[j - 15];
+    u32 y = w[j - 2];
+    u32 t = add2(small_sigma1(y), w[j - 7]);
+    t = add2(t, small_sigma0(x));
+    w[j] = add2(t, w[j - 16]);
+    j = j + 1;
+  }
+  u32 a = state.h0;
+  u32 b = state.h1;
+  u32 c = state.h2;
+  u32 d = state.h3;
+  u32 e = state.h4;
+  u32 f = state.h5;
+  u32 g = state.h6;
+  u32 h = state.h7;
+  i32 r = 0;
+  while r < 64 {
+    u32 t1 = add5(h, big_sigma1(e), choose(e, f, g), round_k(r), w[r]);
+    u32 t2 = add2(big_sigma0(a), majority(a, b, c));
+    h = g;
+    g = f;
+    f = e;
+    e = add2(d, t1);
+    d = c;
+    c = b;
+    b = a;
+    a = add2(t1, t2);
+    r = r + 1;
+  }
+  return Sha256State(
+    add2(state.h0, a), add2(state.h1, b), add2(state.h2, c),
+    add2(state.h3, d), add2(state.h4, e), add2(state.h5, f),
+    add2(state.h6, g), add2(state.h7, h), state.buf, state.total);
+}
+
+/// Fold another byte chunk into an incremental SHA-256 state. Splits at any
+/// byte boundary produce the same digest as one-shot `sha256_raw`.
+pub fn sha256_update(state: Sha256State, data: str) -> Sha256State {
+  usize n = str_len(data);
+  u64 total = state.total;
+  str work = str_concat(state.buf, data);
+  usize wn = str_len(work);
+  Sha256State out = state;
+  out.buf = "";
+  out.total = total + (n as u64);
+  usize pos = 0usize;
+  while pos + 64usize <= wn {
+    out = sha256_compress_block(out, text::slice(work, pos, 64usize));
+    pos = pos + 64usize;
+  }
+  if pos < wn {
+    out.buf = text::slice(work, pos, wn - pos);
+  }
+  return out;
+}
+
+/// Finalize an incremental SHA-256 state to 32 raw digest bytes. The input
+/// state is left untouched (value semantics), so a state can be finalized and
+/// then continued only by using the original value.
+pub fn sha256_final(state: Sha256State) -> str {
+  str tail = str_concat(state.buf, encoding::byte_to_str(128u8));
+  while str_len(tail) % 64usize != 56usize {
+    tail = str_concat(tail, encoding::byte_to_str(0u8));
+  }
+  tail = append_u64_be(tail, state.total * 8u64);
+  Sha256State out = state;
+  out.buf = "";
+  usize pos = 0usize;
+  usize n = str_len(tail);
+  while pos < n {
+    out = sha256_compress_block(out, text::slice(tail, pos, 64usize));
+    pos = pos + 64usize;
+  }
+  str res = "";
+  res = append_u32_be(res, out.h0);
+  res = append_u32_be(res, out.h1);
+  res = append_u32_be(res, out.h2);
+  res = append_u32_be(res, out.h3);
+  res = append_u32_be(res, out.h4);
+  res = append_u32_be(res, out.h5);
+  res = append_u32_be(res, out.h6);
+  res = append_u32_be(res, out.h7);
+  return res;
+}
+
+/// Finalize an incremental SHA-256 state to 64 lowercase hex digits.
+pub fn sha256_final_hex(state: Sha256State) -> str {
+  return encoding::hex_encode(sha256_final(state));
+}
+
 /// Raw 32-byte SHA-256 digest of the bytes of `s`.
 pub fn sha256_raw(s: str) -> str {
-  usize n = str_len(s);
-  usize padded = ((n + 9usize + 63usize) / 64usize) * 64usize;
-  usize blocks = padded / 64usize;
-  u32 h0 = 0u32;
-  u32 h1 = 0u32;
-  u32 h2 = 0u32;
-  u32 h3 = 0u32;
-  u32 h4 = 0u32;
-  u32 h5 = 0u32;
-  u32 h6 = 0u32;
-  u32 h7 = 0u32;
-  h0 = 1779033703u32;
-  h1 = 3144134277u32;
-  h2 = 1013904242u32;
-  h3 = 2773480762u32;
-  h4 = 1359893119u32;
-  h5 = 2600822924u32;
-  h6 = 528734635u32;
-  h7 = 1541459225u32;
-  u32[64] w = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
-  usize bi = 0;
-  while bi < blocks {
-    usize base = bi * 64usize;
-    i32 j = 0;
-    while j < 16 {
-      w[j] = word_at(s, base + (j as usize) * 4usize, n, padded);
-      j = j + 1;
-    }
-    while j < 64 {
-      u32 x = w[j - 15];
-      u32 y = w[j - 2];
-      u32 t = add2(small_sigma1(y), w[j - 7]);
-      t = add2(t, small_sigma0(x));
-      w[j] = add2(t, w[j - 16]);
-      j = j + 1;
-    }
-    u32 a = h0;
-    u32 b = h1;
-    u32 c = h2;
-    u32 d = h3;
-    u32 e = h4;
-    u32 f = h5;
-    u32 g = h6;
-    u32 h = h7;
-    i32 r = 0;
-    while r < 64 {
-      u32 t1 = add5(h, big_sigma1(e), choose(e, f, g), round_k(r), w[r]);
-      u32 t2 = add2(big_sigma0(a), majority(a, b, c));
-      h = g;
-      g = f;
-      f = e;
-      e = add2(d, t1);
-      d = c;
-      c = b;
-      b = a;
-      a = add2(t1, t2);
-      r = r + 1;
-    }
-    h0 = add2(h0, a);
-    h1 = add2(h1, b);
-    h2 = add2(h2, c);
-    h3 = add2(h3, d);
-    h4 = add2(h4, e);
-    h5 = add2(h5, f);
-    h6 = add2(h6, g);
-    h7 = add2(h7, h);
-    bi = bi + 1usize;
-  }
-  str out = "";
-  out = append_u32_be(out, h0);
-  out = append_u32_be(out, h1);
-  out = append_u32_be(out, h2);
-  out = append_u32_be(out, h3);
-  out = append_u32_be(out, h4);
-  out = append_u32_be(out, h5);
-  out = append_u32_be(out, h6);
-  out = append_u32_be(out, h7);
-  return out;
+  Sha256State st = sha256_update(sha256_init(), s);
+  return sha256_final(st);
 }
 
 /// Lowercase 64-character hex SHA-256 digest of the bytes of `s`.
@@ -254,14 +285,17 @@ pub fn sha256_hex(s: str) -> str {
   return encoding::hex_encode(sha256_raw(s));
 }
 
-fn hmac_block(key: str, pad: u8) -> str {
+fn hmac_key_block(key: str) -> str {
+  str k = key;
+  if str_len(k) > 64usize {
+    k = sha256_raw(k);
+  }
   str out = "";
-  usize i = 0;
-  usize kn = str_len(key);
+  usize i = 0usize;
   while i < 64usize {
-    u8 kb = pad;
-    if i < kn {
-      kb = key[i] ^ pad;
+    u8 kb = 0u8;
+    if i < str_len(k) {
+      kb = k[i];
     }
     out = str_concat(out, encoding::byte_to_str(kb));
     i = i + 1usize;
@@ -269,19 +303,127 @@ fn hmac_block(key: str, pad: u8) -> str {
   return out;
 }
 
+fn hmac_pad_block(kblock: str, pad: u8) -> str {
+  str out = "";
+  usize i = 0usize;
+  while i < 64usize {
+    out = str_concat(out, encoding::byte_to_str(kblock[i] ^ pad));
+    i = i + 1usize;
+  }
+  return out;
+}
+
+/// Incremental HMAC-SHA256 state: normalized key block plus inner SHA-256
+/// state; finalization computes the outer hash from the inner digest.
+pub struct HmacSha256State {
+  kblock: str,
+  inner: Sha256State,
+}
+
+/// Initialize an incremental HMAC-SHA256 state for `key`.
+pub fn hmac_sha256_init(key: str) -> HmacSha256State {
+  str kblock = hmac_key_block(key);
+  Sha256State inner = sha256_update(sha256_init(),
+                                    hmac_pad_block(kblock, 54u8));
+  return HmacSha256State(kblock, inner);
+}
+
+/// Fold another message chunk into an incremental HMAC-SHA256 state.
+pub fn hmac_sha256_update(state: HmacSha256State, data: str) -> HmacSha256State {
+  str kblock = state.kblock;
+  Sha256State inner = state.inner;
+  return HmacSha256State(kblock, sha256_update(inner, data));
+}
+
+/// Finalize an incremental HMAC-SHA256 state to 32 raw digest bytes.
+pub fn hmac_sha256_final(state: HmacSha256State) -> str {
+  str kblock = state.kblock;
+  Sha256State inner = state.inner;
+  str inner_raw = sha256_final(inner);
+  Sha256State outer = sha256_update(sha256_init(),
+                                    hmac_pad_block(kblock, 92u8));
+  outer = sha256_update(outer, inner_raw);
+  return sha256_final(outer);
+}
+
+/// Finalize an incremental HMAC-SHA256 state to 64 lowercase hex digits.
+pub fn hmac_sha256_final_hex(state: HmacSha256State) -> str {
+  return encoding::hex_encode(hmac_sha256_final(state));
+}
+
 /// Raw 32-byte HMAC-SHA256 of `msg` under `key`.
 pub fn hmac_sha256_raw(key: str, msg: str) -> str {
-  str k = key;
-  if str_len(k) > 64usize {
-    k = sha256_raw(k);
-  }
-  str inner = str_concat(hmac_block(k, 54u8), msg);
-  str inner_hash = sha256_raw(inner);
-  str outer = str_concat(hmac_block(k, 92u8), inner_hash);
-  return sha256_raw(outer);
+  HmacSha256State st = hmac_sha256_init(key);
+  st = hmac_sha256_update(st, msg);
+  return hmac_sha256_final(st);
 }
 
 /// Lowercase 64-character hex HMAC-SHA256 of `msg` under `key`.
 pub fn hmac_sha256_hex(key: str, msg: str) -> str {
   return encoding::hex_encode(hmac_sha256_raw(key, msg));
+}
+
+fn crypto_lower_hex64(s: str) -> bool {
+  if str_len(s) != 64usize { return false; }
+  usize i = 0usize;
+  while i < 64usize {
+    u8 b = s[i];
+    if !((b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8)) {
+      return false;
+    }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+/// Constant-time verify a raw 32-byte SHA-256 digest of `s` (bounded input
+/// length is not capped; only raw string APIs are used here).
+pub fn sha256_verify_raw(expected: str, s: str) -> bool {
+  if str_len(expected) != 32usize { return false; }
+  str got = sha256_raw(s);
+  return hash::constant_time_eq(got, expected);
+}
+
+/// Constant-time verify a lowercase 64-character hex SHA-256 digest of `s`.
+pub fn sha256_verify_hex(expected_hex: str, s: str) -> bool {
+  if !crypto_lower_hex64(expected_hex) { return false; }
+  return hash::constant_time_eq(sha256_hex(s), expected_hex);
+}
+
+/// Constant-time verify an incremental SHA-256 state against a raw digest.
+pub fn sha256_state_verify_raw(state: Sha256State, expected: str) -> bool {
+  if str_len(expected) != 32usize { return false; }
+  return hash::constant_time_eq(sha256_final(state), expected);
+}
+
+/// Constant-time verify an incremental SHA-256 state against lowercase hex.
+pub fn sha256_state_verify_hex(state: Sha256State, expected_hex: str) -> bool {
+  if !crypto_lower_hex64(expected_hex) { return false; }
+  return hash::constant_time_eq(sha256_final_hex(state), expected_hex);
+}
+
+/// Constant-time verify a raw 32-byte HMAC-SHA256 tag for `key`/`msg`.
+pub fn hmac_sha256_verify_raw(key: str, expected: str, msg: str) -> bool {
+  if str_len(expected) != 32usize { return false; }
+  return hash::constant_time_eq(hmac_sha256_raw(key, msg), expected);
+}
+
+/// Constant-time verify lowercase hex HMAC-SHA256 for `key`/`msg`.
+pub fn hmac_sha256_verify_hex(key: str, expected_hex: str, msg: str) -> bool {
+  if !crypto_lower_hex64(expected_hex) { return false; }
+  return hash::constant_time_eq(hmac_sha256_hex(key, msg), expected_hex);
+}
+
+/// Constant-time verify an incremental HMAC-SHA256 state against raw digest.
+pub fn hmac_sha256_state_verify_raw(state: HmacSha256State,
+                                   expected: str) -> bool {
+  if str_len(expected) != 32usize { return false; }
+  return hash::constant_time_eq(hmac_sha256_final(state), expected);
+}
+
+/// Constant-time verify an incremental HMAC-SHA256 state against hex digest.
+pub fn hmac_sha256_state_verify_hex(state: HmacSha256State,
+                                    expected_hex: str) -> bool {
+  if !crypto_lower_hex64(expected_hex) { return false; }
+  return hash::constant_time_eq(hmac_sha256_final_hex(state), expected_hex);
 }

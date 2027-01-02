@@ -25,8 +25,9 @@ diagnostics + conformance tests + an RFC.
   `From`-style conversion — see §5).
 - Generic structs/enums/functions with explicit type arguments; static
   traits/impls, bounds, associated types — but **no trait objects, no
-  blanket coherence search, no macro system** (optional `@derive` with
-  fully cached, bounded expansion, invalidation-aware).
+  blanket coherence search, no macro system** (closed `@derive` with fully
+  cached, bounded expansion and content-hash invalidation; implemented for
+  `Copy`/`Eq` only — see `spec/06-declarations.md` §06.17).
 - Modules: file/directory = module; explicit `pub` visibility; imports
   resolved from module root + stdlib; no cyclic imports; packages via
   manifest with lockfile/vendor/offline (optional for single files).

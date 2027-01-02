@@ -1,0 +1,5 @@
+schema_version = 1
+name = "sort"
+category = "runtime"
+iterations = 200
+description = "Generate 256 seeded values, heapsort them in place, and checksum the sorted rounds."

@@ -1,0 +1,449 @@
+import std::json;
+import std::encoding;
+import std::text;
+import std::format;
+
+fn doubled(s: str, n: i32) -> str {
+  str out = s;
+  i32 i = 0;
+  while i < n {
+    out = str_concat(out, out);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn stream_run(doc: str, chunk: i32) -> str {
+  json::JsonDomStreamParser p = json::dom_stream_new();
+  i32 n = str_len(doc) as i32;
+  i32 i = 0;
+  while i < n {
+    i32 e = i + chunk;
+    if e > n { e = n; }
+    json::JsonStreamStatus st =
+      json::dom_stream_update(&mut p,
+        text::substr(doc, i as usize, e as usize));
+    if !st.ok {
+      i32 c = st.code;
+      i64 o = st.offset;
+      json::dom_stream_free(p);
+      return str_concat(str_concat("err ", format::i32_to_str(c)),
+                        str_concat("@", format::i64_to_str(o)));
+    }
+    i = e;
+  }
+  json::JsonDomStreamResult r = json::dom_stream_finish(&mut p);
+  if !r.ok {
+    i32 c = r.code;
+    i64 o = r.offset;
+    json::dom_stream_free(p);
+    return str_concat(str_concat("err ", format::i32_to_str(c)),
+                      str_concat("@", format::i64_to_str(o)));
+  }
+  str out = json::dom_stream_write_compact(&p);
+  json::JsonDom sd = json::dom_stream_take(p);
+  assert(json::dom_is_valid(&sd));
+  json::dom_free(sd);
+  return str_concat("ok ", out);
+}
+
+fn stream_nodes(doc: str) -> i32 {
+  json::JsonDomStreamParser p = json::dom_stream_new();
+  json::JsonStreamStatus st = json::dom_stream_update(&mut p, doc);
+  assert(st.ok);
+  json::JsonDomStreamResult r = json::dom_stream_finish(&mut p);
+  assert(r.ok);
+  i32 n = json::dom_stream_node_count(&p);
+  json::dom_free(json::dom_stream_take(p));
+  return n;
+}
+
+fn parse_code(doc: str) -> i32 {
+  json::JsonDomResult r = json::dom_parse(doc);
+  i32 c = r.code;
+  json::dom_free(r.value);
+  return c;
+}
+
+fn main() -> i32 {
+  // Parse, accessors, checked errors, UTF-8/escape/number edges.
+  str doc = "{\"a\":[1,-2.5e+3,true,false,null,\"x\\n\\u00e9\"],\"b\":{}}";
+  str canonical = "{\"a\":[1,-2.5e+3,true,false,null,\"x\\né\"],\"b\":{}}";
+  json::JsonDomResult pr = json::dom_parse(doc);
+  assert(pr.ok && pr.code == json::JSON_OK);
+  assert(pr.offset == (str_len(doc) as i32));
+  assert(json::dom_is_valid(&pr.value));
+  assert(json::dom_node_count(&pr.value) == 9);
+  assert(json::kind_name(json::dom_root_kind(&pr.value)) == "object");
+  json::JsonNodeResult ar = json::dom_object_field(&pr.value, 0, "a");
+  assert(ar.ok &&
+         json::kind_name(json::dom_kind_at(&pr.value, ar.node)) == "array");
+  assert(json::dom_child_count(&pr.value, ar.node) == 6);
+  assert(json::dom_key_at(&pr.value, ar.node) == "a");
+  assert(json::dom_key_at(&pr.value, 0) == "");
+  assert(json::dom_child_at(&pr.value, ar.node, 99) == -1);
+  assert(json::kind_name(json::dom_kind_at(&pr.value, 999)) == "invalid");
+  assert(json::dom_get_child(&pr.value, ar.node, 1).ok);
+  assert(json::dom_get_child(&pr.value, 0, 0).ok);
+  assert(json::dom_get_child(&pr.value, 0, -1).code ==
+         json::JSON_ERR_RANGE);
+  assert(json::dom_get_child(&pr.value, 999, 0).code ==
+         json::JSON_ERR_RANGE);
+  assert(json::dom_get_child(&pr.value, 2, 0).code == json::JSON_ERR_TYPE);
+  assert(json::dom_object_has(&pr.value, 0, "b"));
+  assert(!json::dom_object_has(&pr.value, 0, "missing"));
+  assert(json::dom_object_field(&pr.value, 0, "missing").code ==
+         json::JSON_ERR_MISSING);
+  assert(json::dom_object_field(&pr.value, ar.node, "x").code ==
+         json::JSON_ERR_TYPE);
+  assert(json::dom_object_field(&pr.value, 999, "x").code ==
+         json::JSON_ERR_RANGE);
+  assert(json::dom_extract_object(&pr.value, ar.node).code ==
+         json::JSON_ERR_TYPE);
+  assert(json::dom_extract_array(&pr.value, 0).code ==
+         json::JSON_ERR_TYPE);
+  assert(json::dom_extract_array(&pr.value, 999).code ==
+         json::JSON_ERR_RANGE);
+  json::JsonNodeResult e1 = json::dom_array_element(&pr.value, ar.node, 1);
+  assert(e1.ok);
+  assert(json::dom_extract_i64(&pr.value, json::dom_array_element(
+           &pr.value, ar.node, 0).node).value == 1i64);
+  assert(json::dom_extract_i64(&pr.value, e1.node).code ==
+         json::JSON_ERR_NOT_INTEGER);
+  assert(json::dom_extract_u64(&pr.value, e1.node).code ==
+         json::JSON_ERR_NOT_INTEGER);
+  json::JsonStringResult sr = json::dom_extract_string(
+    &pr.value, json::dom_array_element(&pr.value, ar.node, 5).node);
+  assert(sr.ok && sr.value == "x\né");
+  assert(json::dom_extract_bool(&pr.value, json::dom_array_element(
+           &pr.value, ar.node, 2).node).value);
+  assert(json::dom_extract_null(&pr.value, json::dom_array_element(
+           &pr.value, ar.node, 4).node).ok);
+  assert(json::dom_extract_string(&pr.value, 0).code ==
+         json::JSON_ERR_TYPE);
+  assert(json::dom_extract_bool(&pr.value, 0).code == json::JSON_ERR_TYPE);
+  assert(json::dom_extract_null(&pr.value, 0).code == json::JSON_ERR_TYPE);
+  assert(json::dom_extract_i64(&pr.value, 0).code == json::JSON_ERR_TYPE);
+  assert(json::dom_extract_u64(&pr.value, 0).code == json::JSON_ERR_TYPE);
+  assert(json::dom_array_element(&pr.value, ar.node, -1).code ==
+         json::JSON_ERR_RANGE);
+  assert(json::dom_array_element(&pr.value, ar.node, 99).code ==
+         json::JSON_ERR_RANGE);
+
+  // Deterministic serialization and equality.
+  assert(json::dom_write_compact(&pr.value) == canonical);
+  str pretty = json::dom_write_pretty(&pr.value, 2);
+  json::JsonDomResult p2 = json::dom_parse(pretty);
+  assert(p2.ok && json::dom_equal(&pr.value, &p2.value));
+  assert(json::dom_equal(&pr.value, &pr.value));
+  json::JsonDomResult p3 = json::dom_parse(
+    "{\"b\":{},\"a\":[1,-2.5e+3,true,false,null,\"x\\n\\u00e9\"]}");
+  assert(p3.ok && !json::dom_equal(&pr.value, &p3.value));
+  json::JsonDomResult p4 = json::dom_parse("-0");
+  json::JsonDomResult p5 = json::dom_parse("0");
+  assert(p4.ok && p5.ok && !json::dom_equal(&p4.value, &p5.value));
+  json::JsonDomResult p6 = json::dom_parse("\"\\ud83d\\ude00\"");
+  assert(p6.ok);
+  assert(encoding::hex_encode(json::dom_extract_string(&p6.value, 0).value) ==
+         "f09f9880");
+  assert(json::dom_write_compact(&p6.value) == "\"😀\"");
+
+  // Malformed escape/UTF-8/number/syntax/duplicate/trailing paths.
+  assert(parse_code("\"bad\\q\"") == json::JSON_ERR_STRING);
+  assert(parse_code("\"\\ud800\"") == json::JSON_ERR_STRING);
+  str bad_str = str_concat(str_concat("\"", encoding::hex_decode("ff")),
+                           "\"");
+  assert(parse_code(bad_str) == json::JSON_ERR_UTF8);
+  str bad_key = str_concat(str_concat("{\"", encoding::hex_decode("ff")),
+                           "\":1}");
+  assert(parse_code(bad_key) == json::JSON_ERR_UTF8);
+  assert(parse_code("{\"a\":1,\"\\u0061\":2}") ==
+         json::JSON_ERR_DUPLICATE_KEY);
+  assert(parse_code("1 2") == json::JSON_ERR_TRAILING);
+  assert(parse_code("01") == json::JSON_ERR_TRAILING);
+  assert(parse_code("1.") == json::JSON_ERR_NUMBER);
+  assert(parse_code("-") == json::JSON_ERR_NUMBER);
+  assert(parse_code("1e+") == json::JSON_ERR_NUMBER);
+  assert(parse_code("[1,]") == json::JSON_ERR_SYNTAX);
+  json::JsonDomResult dup = json::dom_parse("{\"a\":1,\"\\u0061\":2}");
+  assert(!dup.ok && dup.code == json::JSON_ERR_DUPLICATE_KEY &&
+         dup.offset == 7);
+  json::dom_free(dup.value);
+
+  // Growable depth (128 nested containers) and depth failure (129th).
+  str deep64 = str_concat(str_concat(text::repeat("[", 64usize), "0"),
+                          text::repeat("]", 64usize));
+  json::JsonDomResult dp = json::dom_parse(deep64);
+  assert(dp.ok && json::dom_node_count(&dp.value) == 65);
+  assert(json::dom_write_compact(&dp.value) == deep64);
+  str deep65 = str_concat(str_concat(text::repeat("[", 65usize), "0"),
+                          text::repeat("]", 65usize));
+  json::JsonDomResult dx = json::dom_parse(deep65);
+  assert(!dx.ok && dx.code == json::JSON_ERR_DEPTH && dx.offset == 64);
+  i32 dx_code = dx.code;
+  i32 dx_off = dx.offset;
+  json::dom_free(dx.value);
+  json::JsonDom bd = json::dom_new_array();
+  i32 bdc = 0;
+  i32 bdi = 0;
+  while bdi < 63 {
+    json::JsonNodeResult br = json::dom_array_append_array(&mut bd, bdc);
+    assert(br.ok);
+    bdc = br.node;
+    bdi = bdi + 1;
+  }
+  json::JsonNodeResult bdx = json::dom_array_append_array(&mut bd, bdc);
+  assert(!bdx.ok && bdx.code == json::JSON_ERR_DEPTH);
+  assert(json::dom_array_append_null(&mut bd, bdc).ok);
+  assert(json::dom_node_count(&bd) == 65);
+  json::dom_free(bd);
+
+  // Node growth beyond the bounded fixed tree, up to the strict 4096 cap.
+  json::JsonDom nl = json::dom_new_array();
+  i32 nl_ok = 0;
+  i32 nl_code = json::JSON_OK;
+  i32 nli = 0;
+  while nli < 512 {
+    json::JsonNodeResult nr = json::dom_array_append_null(&mut nl, 0);
+    if nr.ok {
+      nl_ok = nl_ok + 1;
+    } else {
+      nl_code = nr.code;
+    }
+    nli = nli + 1;
+  }
+  assert(nl_ok == 511 && nl_code == json::JSON_ERR_CAPACITY);
+  assert(json::dom_node_count(&nl) == 512);
+  i32 nl_chunks = json::dom_chunk_count(&nl);
+  assert(nl_chunks == 8);
+  json::dom_free(nl);
+
+  // Large parsed document (>256 nodes) beyond the fixed tree capacity.
+  str large_doc = "[";
+  i32 li = 0;
+  while li < 300 {
+    if li > 0 { large_doc = str_concat(large_doc, ","); }
+    large_doc = str_concat(large_doc, format::i32_to_str(li));
+    li = li + 1;
+  }
+  large_doc = str_concat(large_doc, "]");
+  json::JsonDomResult lp = json::dom_parse(large_doc);
+  assert(lp.ok && json::dom_node_count(&lp.value) == 301);
+  assert(json::dom_write_compact(&lp.value) == large_doc);
+
+  // Size limits: per-string, aggregate text bytes, input limit.
+  str bigs = str_concat(doubled("a", 17), "a");
+  json::JsonDomResult bs = json::dom_new_string(bigs);
+  assert(!bs.ok && bs.code == json::JSON_ERR_SIZE);
+  assert(json::dom_node_count(&bs.value) == 0);
+  json::dom_free(bs.value);
+  str over = str_concat(doubled(" ", 18), " ");
+  json::JsonDomResult ov = json::dom_parse(over);
+  assert(!ov.ok && ov.code == json::JSON_ERR_INPUT_LIMIT &&
+         ov.offset == 262144);
+  i32 ov_off = ov.offset;
+  json::dom_free(ov.value);
+
+  // Builders for every root kind, nested containers, and error paths.
+  json::JsonDom bn = json::dom_new_null();
+  assert(json::dom_write_compact(&bn) == "null");
+  json::dom_free(bn);
+  json::JsonDom bb = json::dom_new_bool(true);
+  assert(json::dom_write_compact(&bb) == "true");
+  json::dom_free(bb);
+  json::JsonDomResult bs2 = json::dom_new_string("a\"b\n");
+  assert(bs2.ok && json::dom_write_compact(&bs2.value) == "\"a\\\"b\\n\"");
+  json::dom_free(bs2.value);
+  json::JsonDomResult bnum = json::dom_new_number("-0.5e+2");
+  assert(bnum.ok && json::dom_write_compact(&bnum.value) == "-0.5e+2");
+  json::dom_free(bnum.value);
+  json::JsonDomResult bbadnum = json::dom_new_number("1.");
+  assert(!bbadnum.ok && bbadnum.code == json::JSON_ERR_NUMBER);
+  json::dom_free(bbadnum.value);
+  json::JsonDomResult bbadstr = json::dom_new_string(
+    encoding::hex_decode("ff"));
+  assert(!bbadstr.ok && bbadstr.code == json::JSON_ERR_UTF8);
+  json::dom_free(bbadstr.value);
+  json::JsonDom ba = json::dom_new_array();
+  assert(json::dom_write_compact(&ba) == "[]");
+  json::dom_free(ba);
+  json::JsonDom bo = json::dom_new_object();
+  assert(json::dom_write_compact(&bo) == "{}");
+  json::dom_free(bo);
+
+  json::JsonDom b = json::dom_new_object();
+  assert(json::dom_object_put_string(&mut b, 0, "name", "lore").ok);
+  assert(json::dom_object_put_bool(&mut b, 0, "ok", true).ok);
+  json::JsonNodeResult barr = json::dom_object_put_array(&mut b, 0, "arr");
+  assert(barr.ok);
+  assert(json::dom_array_append_string(&mut b, barr.node, "x").ok);
+  assert(json::dom_array_append_number(&mut b, barr.node, "-0.0e+1").ok);
+  assert(json::dom_array_append_null(&mut b, barr.node).ok);
+  json::JsonNodeResult bobj = json::dom_array_append_object(&mut b, barr.node);
+  assert(bobj.ok);
+  assert(json::dom_object_put_bool(&mut b, bobj.node, "k", false).ok);
+  assert(json::dom_object_put_number(&mut b, 0, "n", "7").ok);
+  assert(json::dom_object_put_null(&mut b, 0, "nil").ok);
+  i32 before = json::dom_node_count(&b);
+  json::JsonNodeResult bdup = json::dom_object_put_null(&mut b, 0, "name");
+  assert(!bdup.ok && bdup.code == json::JSON_ERR_DUPLICATE_KEY);
+  assert(json::dom_node_count(&b) == before);
+  assert(json::dom_object_put_null(&mut b, 0, encoding::hex_decode("ff")).code ==
+         json::JSON_ERR_UTF8);
+  assert(json::dom_object_put_string(&mut b, 0, "bad",
+                                     encoding::hex_decode("ff")).code ==
+         json::JSON_ERR_UTF8);
+  assert(json::dom_object_put_number(&mut b, 0, "bad", "01").code ==
+         json::JSON_ERR_NUMBER);
+  assert(json::dom_array_append_null(&mut b, 1).code == json::JSON_ERR_TYPE);
+  assert(json::dom_array_append_null(&mut b, 999).code ==
+         json::JSON_ERR_RANGE);
+  assert(json::dom_object_put_null(&mut b, barr.node, "x").code ==
+         json::JSON_ERR_TYPE);
+  str bcompact = json::dom_write_compact(&b);
+  assert(bcompact ==
+         "{\"name\":\"lore\",\"ok\":true,\"arr\":[\"x\",-0.0e+1,null,{\"k\":false}],\"n\":7,\"nil\":null}");
+  json::JsonDomResult bp = json::dom_parse(bcompact);
+  assert(bp.ok && json::dom_equal(&b, &bp.value));
+  assert(json::dom_write_pretty(&b, 8) == json::dom_write_pretty(&bp.value, 8));
+
+  // Canonical tree/DOM to writer emission with explicit capture.
+  json::JsonResult btree = json::parse(bcompact);
+  assert(btree.ok);
+  json::JsonWriter cw = json::writer_new_capture();
+  json::JsonWriteStatus tw = json::tree_to_writer(&mut cw, btree.value);
+  assert(tw.ok && json::writer_captured(cw) == bcompact);
+  json::JsonWriter pw = json::writer_new_capture_pretty(2);
+  json::JsonWriteStatus tpw = json::tree_to_writer(&mut pw, btree.value);
+  assert(tpw.ok && json::writer_captured(pw) ==
+         json::dom_write_pretty(&b, 2));
+  json::JsonWriter dcw = json::writer_new_capture();
+  json::JsonWriteStatus dw = json::dom_to_writer(&mut dcw, &pr.value);
+  assert(dw.ok && json::writer_captured(dcw) ==
+         json::dom_write_compact(&pr.value));
+  json::JsonWriter dpw = json::writer_new_capture_pretty(3);
+  json::JsonWriteStatus dpws = json::dom_to_writer(&mut dpw, &pr.value);
+  assert(dpws.ok && json::writer_captured(dpw) ==
+         json::dom_write_pretty(&pr.value, 3));
+  json::JsonWriter plain = json::writer_new();
+  json::JsonWriteStatus plws = json::dom_to_writer(&mut plain, &pr.value);
+  assert(plws.ok && json::writer_captured(plain) == "" &&
+         json::writer_total(plain) == (str_len(canonical) as i64));
+  json::JsonResult badtree = json::parse("[1,]");
+  json::JsonWriter iw = json::writer_new();
+  json::JsonWriteStatus iws = json::tree_to_writer(&mut iw, badtree.value);
+  assert(!iws.ok && iws.code == json::JSON_ERR_SYNTAX);
+  json::JsonWriter deepw = json::writer_new_capture();
+  json::JsonWriteStatus deepws = json::dom_to_writer(&mut deepw, &dp.value);
+  assert(!deepws.ok && deepws.code == json::JSON_ERR_DEPTH &&
+         deepws.offset == 32i64);
+
+  // Streaming DOM parse: chunk boundaries, >64 KiB whitespace, depth >32,
+  // deterministic errors, sticky finish/trailing behaviour, ownership take.
+  assert(stream_run(doc, 1) == str_concat("ok ", canonical));
+  assert(stream_run(" [1, 2, {\"k\":\"v\"}] \n", 2) ==
+         "ok [1,2,{\"k\":\"v\"}]");
+  str deep40 = str_concat(str_concat(text::repeat("[", 40usize), "1"),
+                          text::repeat("]", 40usize));
+  assert(stream_run(deep40, 3) == str_concat("ok ", deep40));
+  assert(stream_nodes(deep40) == 41);
+  str stream_large = str_concat(large_doc,
+    str_concat(doubled(" ", 16), text::repeat(" ", 4464usize)));
+  assert(stream_run(stream_large, 4096) == str_concat("ok ", large_doc));
+  assert(stream_run("", 1) == "err 1@0");
+  assert(stream_run("{\"a\":1,\"a\":2}", 1) == "err 5@7");
+  assert(stream_run("01", 1) == "err 4@1");
+  assert(stream_run(deep65, 3) == "err 6@64");
+  assert(stream_run(bad_str, 1) == "err 16@0");
+  json::JsonDomStreamParser sp = json::dom_stream_new();
+  assert(json::dom_stream_update(&mut sp, "").ok);
+  assert(json::dom_stream_update(&mut sp, "{\"x\":3}").ok);
+  json::JsonDomStreamResult sfr = json::dom_stream_finish(&mut sp);
+  assert(sfr.ok && sfr.code == json::JSON_OK && sfr.offset == 7i64);
+  json::JsonDomStreamResult sfr2 = json::dom_stream_finish(&mut sp);
+  assert(sfr2.ok && sfr2.offset == 7i64);
+  json::JsonStreamStatus after = json::dom_stream_update(&mut sp, "x");
+  assert(!after.ok && after.code == json::JSON_ERR_TRAILING &&
+         after.offset == 7i64);
+  i32 sp_nodes = json::dom_stream_node_count(&sp);
+  json::dom_free(json::dom_stream_take(sp));
+
+  // Repeated explicit cleanup cycles.
+  i32 ri = 0;
+  while ri < 2 {
+    json::JsonDomResult rr = json::dom_parse(doc);
+    assert(rr.ok && json::dom_write_compact(&rr.value) == canonical);
+    json::dom_free(rr.value);
+    assert(stream_run(doc, 5) == str_concat("ok ", canonical));
+    ri = ri + 1;
+  }
+
+  print_i32(json::dom_node_count(&pr.value));
+  print_str(" ");
+  print_bool(json::dom_equal(&pr.value, &p2.value));
+  print_str(" ");
+  print_bool(json::dom_is_valid(&pr.value));
+  print_nl();
+  print_i32(json::dom_node_count(&dp.value));
+  print_str(" ");
+  print_i32(json::dom_node_count(&lp.value));
+  print_str(" ");
+  print_i32(json::dom_node_count(&b));
+  print_nl();
+  print_str(bcompact);
+  print_nl();
+  print_str(json::dom_write_compact(&pr.value));
+  print_nl();
+  print_str(json::dom_write_compact(&p6.value));
+  print_nl();
+  print_bool(tw.ok);
+  print_str(" ");
+  print_bool(tpw.ok);
+  print_str(" ");
+  print_bool(dw.ok);
+  print_str(" ");
+  print_bool(dpws.ok);
+  print_str(" ");
+  print_i32(deepws.code);
+  print_str(" ");
+  print_i64(deepws.offset);
+  print_nl();
+  print_i32(dx_code);
+  print_str(" ");
+  print_i32(dx_off);
+  print_str(" ");
+  print_i32(bdx.code);
+  print_str(" ");
+  print_i32(nl_ok);
+  print_str(" ");
+  print_i32(nl_code);
+  print_str(" ");
+  print_i32(nl_chunks);
+  print_nl();
+  print_i32(json::JSON_ERR_SIZE);
+  print_str(" ");
+  print_i32(json::JSON_ERR_UTF8);
+  print_str(" ");
+  print_i32(json::JSON_ERR_INPUT_LIMIT);
+  print_str(" ");
+  print_i32(ov_off);
+  print_nl();
+  print_str(json::error_message(json::JSON_ERR_SIZE));
+  print_nl();
+  print_str(json::error_message(json::JSON_ERR_UTF8));
+  print_nl();
+  print_i32(sp_nodes);
+  print_nl();
+
+  json::dom_free(pr.value);
+  json::dom_free(p2.value);
+  json::dom_free(p3.value);
+  json::dom_free(p4.value);
+  json::dom_free(p5.value);
+  json::dom_free(p6.value);
+  json::dom_free(dp.value);
+  json::dom_free(lp.value);
+  json::dom_free(b);
+  json::dom_free(bp.value);
+  return 0;
+}

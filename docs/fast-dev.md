@@ -41,6 +41,7 @@ typedef struct FastDevStats {
   size_t debug_info_bytes;   /* emitted .debug_info section bytes */
   size_t debug_abbrev_bytes; /* emitted .debug_abbrev section bytes */
   size_t debug_str_bytes;    /* emitted .debug_str section bytes */
+  size_t debug_loc_bytes;    /* emitted .debug_loc section bytes */
   size_t eh_frame_bytes;     /* emitted .eh_frame section bytes */
   size_t debug_rows;         /* source rows recorded in .debug_line */
   size_t accumulator_writes; /* values produced directly in RAX */
@@ -446,12 +447,15 @@ The image is an `ET_EXEC` ELF64 for `EM_X86_64` at base `0x400000`:
   `p_memsz >= p_filesz`). There is no `PT_INTERP` and no writable+executable
   segment; `.text` is the only executable segment.
 - Non-allocated section metadata: `.debug_line` (deterministic DWARF v4 line
-  table), `.debug_info`/`.debug_abbrev`/`.debug_str` (DWARF v4 compile unit
-  and subprogram DIEs), `.eh_frame` (CIE/FDE unwind records), `.symtab`/
-  `.strtab` (defined code symbols with final virtual addresses), `.shstrtab`
-  and a 13-entry section header table describing `.text`, `.rodata`, `.data`,
-  `.bss`, `.symtab`, `.strtab`, `.debug_line`, `.debug_info`,
-  `.debug_abbrev`, `.debug_str`, `.eh_frame` and `.shstrtab`. Metadata is
+  table), `.debug_info`/`.debug_abbrev`/`.debug_str` (DWARF v4 compile unit,
+  full type DIEs, subprogram DIEs, parameters/locals and lexical block),
+  `.debug_loc` (multi-range location lists), `.eh_frame` (CIE/FDE unwind
+  records), `.eh_frame_hdr` (binary-search header with final virtual
+  addresses), `.symtab`/`.strtab` (defined code symbols with final virtual
+  addresses), `.shstrtab` and a 15-entry section header table describing
+  `.text`, `.rodata`, `.data`, `.bss`, `.symtab`, `.strtab`, `.debug_line`,
+  `.debug_info`, `.debug_abbrev`, `.debug_str`, `.debug_loc`, `.eh_frame`,
+  `.eh_frame_hdr` and `.shstrtab`. Metadata is
   packed into the unused gap between the end of `.text` and the R-only
   segment when it fits (keeping the hello image at its existing size); when
   it overflows the gap (e.g. modules with hundreds of globals/symbols) the
@@ -475,15 +479,28 @@ unknown/empty paths fall back to `input.lore` (no host directory leak).
 
 Executable `.debug_info`/`.debug_abbrev`/`.debug_str`/`.eh_frame` come from the
 shared `src/backend/dwarf_info.h` builder with the same sanitized source name.
-They embed final virtual addresses (`FAST_DEV_BASE_VADDR + code_offset +
-function_offset`) for the compile-unit range and one `DW_TAG_subprogram` plus
-x86-64 FDE per lowered user function, with `DW_OP_call_frame_cfa` frame base
-and the x86-64 CIE (`CFA = rsp+8`, return address at CFA-8) plus
-`DW_CFA_def_cfa_offset 16`, `DW_CFA_offset rbp` and
-`DW_CFA_def_cfa_register rbp` records matching the `push rbp; mov rsp,rbp`
-prologue. All debug/unwind sections are non-alloc and carry deterministic
-section metadata (type `SHT_PROGBITS`, no alloc flags, `.eh_frame` 8-byte
-aligned).
+The fast backend builds a `DwarfTypePool` over `LangIrModule.types` (scalars,
+aggregate/enum/array/pointer and `str` DIEs), and each `DW_TAG_subprogram`
+carries return type, formal parameters, locals and return/declaration ranges.
+Unpinned locals use `DW_OP_fbreg` into their rbp-relative frame slots; locals
+pinned to RBX/R12/R13 use `DW_OP_regN`; caller-saved pinned locals
+(R10/R11) emit a multi-range `.debug_loc` list (`DW_OP_reg10`/`DW_OP_reg11`
+while live, CFA-relative `DW_OP_fbreg` spill slots across calls, and no
+location for rematerialised constant pins while clobbered). Objects carry
+`.rela.debug_loc` relocations and executables carry absolute base-address
+lists. Locals are placed in nested suffix-union range-aware lexical blocks
+(identical ranges grouped, siblings non-overlapping) whose ranges come from
+observed local references. The x86-64 CFI uses the CIE (`CFA = rsp+8`,
+return address at CFA-8) plus `DW_CFA_def_cfa_offset 16`, `DW_CFA_offset rbp`
+and `DW_CFA_def_cfa_register rbp` records matching the `push rbp; mov rsp,rbp`
+prologue; callee-saved registers stored in fast spill slots emit
+`DW_CFA_offset` rules with their explicit factored CFA offsets after the
+post-prologue insert point. The same CFI (including saved-register rules) is
+embedded in `__lang_bt_meta` (`LBT1` flags=0, full CFI) for object/linked
+backtrace unwinding. All debug/unwind sections are non-alloc and carry
+deterministic section metadata (type `SHT_PROGBITS`, no alloc flags,
+`.eh_frame`/`.eh_frame_hdr` 8-byte aligned and given their final virtual
+`sh_addr`).
 
 `_start` clears `rbp`, aligns `rsp` to 16 bytes, calls `init` when present,
 calls `main`, moves the return value to `edi` (or 0 for void), and issues raw
@@ -506,12 +523,15 @@ Sections and metadata:
   (symbol-only `LBT1` table appended to `.data` with `R_X86_64_64` relocations
   to function symbols); `sh_info` points at the first global symbol;
 - `.strtab`, `.shstrtab`, `.note.GNU-stack`;
-- section-relative `.debug_line`, `.debug_info`, `.debug_abbrev`,
-  `.debug_str` and `.eh_frame` (same `dwarf_line.h` / `dwarf_info.h` builders
-  as the direct backend, addresses starting at 0). As with direct objects, the
-  debug/unwind address fields carry `.text`-relative offsets and no
-  relocations, so linked `.debug_info`/`.eh_frame` ranges describe the
-  unrelocated section; `.debug_line` is readable directly on the object.
+- `.rela.debug_line`, `.rela.debug_info`, `.rela.debug_loc`,
+  `.rela.eh_frame` and the section-relative `.debug_line`, `.debug_info`,
+  `.debug_abbrev`, `.debug_str`, `.debug_loc` and `.eh_frame` sections (same
+  `dwarf_line.h` / `dwarf_info.h` builders as the direct backend, addresses
+  starting at 0). Address-bearing fields carry relocations against
+  function/section/line/str/loc symbols so the built-in linker merges and
+  relocates them into linked executable, PIE, shared, dynamic and
+  dynamic-PIE outputs; `.debug_line`/`.debug_info`/`.debug_loc` are also
+  readable directly on the object.
 
 Relocations emitted:
 
@@ -738,12 +758,18 @@ known register/constant (`global_loads_forwarded`).
   `fast_dev_emit_object_ex(mod, 1, ...)` (which includes `_start` and calls
   `init`) or emit an executable.
 - **Object debug/unwind metadata:** `.debug_line`, `.debug_info`,
-  `.debug_abbrev`, `.debug_str` and `.eh_frame` are emitted with
-  `.text`-relative addresses (no relocations), mirroring the direct object
-  convention. They are readable on the object but address ranges are not
-  relocated when linked; system `ld` may report an `.eh_frame_hdr` warning
-  when linking such an object. Executables carry the same sections with final
-  virtual addresses, function PC ranges and x86-64 CFA records.
+  `.debug_abbrev`, `.debug_str`, `.debug_loc` and `.eh_frame` are emitted
+  with `.text`-relative addresses and `.rela.debug_line`/`.rela.debug_info`/
+  `.rela.debug_loc`/`.rela.eh_frame` relocations, matching the direct object
+  convention. `.debug_loc` carries multi-range lists for caller-saved pinned
+  locals, and `__lang_bt_meta` (`LBT1` flags=0) embeds full CFI including
+  saved-register rules. The built-in `lang link` merges and relocates these
+  sections into static/PIE/shared/dynamic/dynamic-PIE outputs (synthesizing
+  `.eh_frame_hdr` for all non-relocatable modes) and preserves them in
+  relocatable output; external `ld` may still report an `.eh_frame_hdr`
+  warning when linking an object that has no header section. Executables
+  carry the same sections plus `.eh_frame_hdr` with final virtual addresses,
+  function PC ranges and x86-64 CFA records.
 - **No-section-table/4 KiB hello budget:** the default executable path still
   emits its section table plus DWARF/unwind metadata and three `PT_LOAD`
   segments (R+X text, R-only `.rodata`, R+W `.data`/`.bss`), so a hello image
@@ -762,8 +788,9 @@ known register/constant (`global_loads_forwarded`).
 - **x86-64 Linux only;** freestanding `ET_EXEC`/`ET_REL` with raw syscalls.
   Fast executables remain freestanding (no dynamic loader/PIE entry), but
   fast objects are PIE/shared-safe and can be linked with `lang link --pie`
-  or `lang link --shared` into static PIE / ET_DYN outputs. No ARM64
-  counterpart. External `C` functions are supported as relocations in
+  or `lang link --shared` into static PIE / ET_DYN outputs; the fast ARM64
+  counterpart is documented in `docs/fast-arm64.md`. External `C` functions
+  are supported as relocations in
   objects/asm (and resolved by PIE/shared links when linked against another
   object), but cannot be resolved in freestanding executables: there is no
   dynamic loader/CRT, so executable emission fails with a precise diagnostic
@@ -866,6 +893,8 @@ At `-O1` and above the IR optimizer uses the same proofs to remove
 assert/contract checks that are always true (counted in `checks_elided`).
 
 Because the facts are produced by `lang_ir_range_proof_compute`, the direct
-x86-64/AArch64, fast and LLVM consumers pick them up without emitter changes.
-`LangIrRangeProof.branch_refined_blocks` reports how many conditional blocks
-supplied an edge fact (diagnostics/tests only).
+x86-64 SSA and stack/vector, direct AArch64, fast and LLVM consumers pick them
+up without divergent range analyses; direct x86-64 uses the shared
+assert/contract flags in both lowering paths and counts each elided check in
+`proof_checks_elided`. `LangIrRangeProof.branch_refined_blocks` reports how
+many conditional blocks supplied an edge fact (diagnostics/tests only).

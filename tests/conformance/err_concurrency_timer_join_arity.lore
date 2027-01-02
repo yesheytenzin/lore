@@ -1,0 +1,9 @@
+// test: timer_join_timeout requires two arguments
+// expect-error: E0201
+fn tick() -> void {
+}
+fn main() -> i32 {
+  Timer t = timer tick();
+  bool ok = timer_join_timeout(t);
+  return 0;
+}

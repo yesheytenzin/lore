@@ -1,0 +1,13 @@
+//! Runnable documentation example for trait parsing and static dispatch.
+/// ```lang-doc-test run
+/// trait Named { fn name() -> i32; }
+/// struct Point { x: i32 }
+/// impl Named for Point { fn name() -> i32 { return self.x + 1; } }
+/// fn ask[T: Named](v: T) -> i32 { return v.name(); }
+/// fn main() -> i32 {
+///   Point p = Point(4);
+///   if ask(p) != 5 { return 1; }
+///   return 0;
+/// }
+/// ```
+pub fn example_traits() -> i32 { return 0; }

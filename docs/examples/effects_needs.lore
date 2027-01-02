@@ -1,0 +1,10 @@
+//! Runnable documentation example for the `needs` clause.
+/// ```lang-doc-test run
+/// service Clock {}
+/// fn helper() needs { Clock } { return; }
+/// fn main() -> i32 {
+///   helper();
+///   return 0;
+/// }
+/// ```
+pub fn example_needs() -> i32 { return 0; }

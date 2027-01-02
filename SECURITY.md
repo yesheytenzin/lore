@@ -60,7 +60,9 @@ Out of scope or documented limitations:
   executing untrusted code by design and is not a sandbox;
 - the compiler relies on the host C compiler (`cc`), libc, pthreads, OS
   filesystem permissions, and (when used) GPG/minisign tooling as trusted
-  components;
+  components; the current trust boundary and threat model (including Lean
+  toolchain pinning, runtime/linker/FFI surfaces, and release/supply-chain
+  assumptions) are documented in [`docs/tcb.md`](docs/tcb.md);
 - denial of service on local builds from deliberately expensive inputs is
   handled as a resource-limit bug when limits are documented and bypassable;
 - pre-existing vulnerabilities in third-party dependencies or host tools,
@@ -70,6 +72,12 @@ Out of scope or documented limitations:
 
 - Untrusted inputs are parsed with bounded structures and checked
   diagnostics; compiler crashes or hangs are bugs and should be reported.
+- Lean proof artifacts are checked by `make proof-audit` /
+  `scripts/proof_audit.py` with the pinned toolchain in
+  `proofs/lean/lean-toolchain`; forbidden tokens, weakened/missing manifest
+  theorems, and disallowed kernel axioms fail closed (see
+  [`docs/lean-verification.md`](docs/lean-verification.md) and
+  [`docs/tcb.md`](docs/tcb.md)).
 - Release artifacts are built by `scripts/release.sh` (see
   [`docs/releases.md`](docs/releases.md)): deterministic source/binary
   tarballs, SPDX 2.3 and CycloneDX 1.5 JSON SBOMs with SHA-256 file hashes,

@@ -1,0 +1,5 @@
+// test: @repr(c) rejects narrow primitive with no distinct native ABI size
+// expect-error: E0200
+@repr(c)
+struct Bad { byte: u8 }
+fn main() -> i32 { return 0; }

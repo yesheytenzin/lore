@@ -1,5 +1,6 @@
 #include "optimize.h"
 
+#include "profile.h"
 #include "ssa.h"
 #include "verify.h"
 
@@ -7,6 +8,23 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Functions that take addresses, use raw pointers, or access views carry
+ * memory aliases the scalar/local optimizer does not model.  They are left
+ * unoptimized as a unit; alias-free functions in the same module still get
+ * the normal passes. */
+static int fn_has_alias_ops(const LangIrFunction *fn) {
+  if (fn == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < fn->n_instrs; i++) {
+    LangIrOp op = fn->instrs[i].op;
+    if (op >= LIR_LADDR_LOCAL && op <= LIR_VIEW_INDEX_SET) {
+      return 1;
+    }
+  }
+  return 0;
+}
 
 /* ---------------------------------------------------------------------- */
 /* Constant value model                                                   */
@@ -1193,6 +1211,15 @@ static int const_fold_pass(LangIrModule *m, LangIrFunction *fn,
         }
         break;
       }
+      case LIR_CALL_INDIRECT: {
+        for (uint32_t k = 0; k < in->b + 1u; k++) {
+          (void)sim_pop(&sim);
+        }
+        if (in->type != LIR_T_VOID && in->type != LANG_IR_NO_INDEX) {
+          sim_push(&sim, cval_unknown(in->type));
+        }
+        break;
+      }
       case LIR_BOX_NEW: {
         (void)sim_pop(&sim);
         sim_push(&sim, cval_unknown(LIR_T_I64));
@@ -1648,6 +1675,3107 @@ static int cross_block_prop_pass(const LangIrModule *mod, size_t fi,
 }
 
 /* ---------------------------------------------------------------------- */
+/* Pass 1c: pure-expression CSE / value numbering (local + global)        */
+/* ---------------------------------------------------------------------- */
+
+/* Hash-consed pure scalar expressions over literals, local loads with a
+ * per-block version, and pure unary/binary/cast/string-length operations.
+ * Within a basic block equal keys share a temporary; across blocks a key is
+ * only shared when every leaf is a function-wide read-only local or literal
+ * (so the value is invariant) and the first occurrence's block dominates the
+ * later one. First occurrences keep the original computation and store a
+ * copy into a fresh temporary; redundant occurrences replace their complete
+ * expression tree with a single load of that temporary. Trapping pure
+ * operations are safe to share this way because the first occurrence
+ * dominates the second with identical operands: if it traps, the second is
+ * unreachable; if it does not, the second cannot trap either. */
+
+static char *inline_strdup(const char *s);
+
+typedef struct CseExpr {
+  LangIrOp op;
+  uint32_t type;
+  uint32_t a;
+  uint32_t b;
+  int64_t i64;
+  uint64_t u64;
+  double f64;
+  uint32_t child0;
+  uint32_t child1;
+  uint8_t nchild;
+  uint8_t global_ok;
+} CseExpr;
+
+typedef struct CseTable {
+  CseExpr *items;
+  size_t count;
+  size_t cap;
+  uint32_t *slots; /* eid + 1, zero is empty */
+  size_t nslots;
+} CseTable;
+
+typedef struct CseNode {
+  int eid;
+  int child0;
+  int child1;
+  uint8_t nchild;
+  size_t pos;
+} CseNode;
+
+typedef struct CseOcc {
+  uint64_t key;
+  size_t pos;
+  uint32_t block;
+  int eid;
+  int node;
+  int global_ok;
+  uint8_t swapped; /* commutative operands were canonicalized */
+} CseOcc;
+
+typedef struct CseVal {
+  int valid;
+  int eid;
+  int node;
+} CseVal;
+
+typedef struct CseCtx {
+  const LangIrModule *mod;
+  const LangIrFunction *fn;
+  CseTable tab;
+  CseNode *nodes;
+  size_t n_nodes;
+  size_t cap_nodes;
+  CseOcc *occ;
+  size_t n_occ;
+  size_t cap_occ;
+  size_t *depth_before;
+  size_t *depth_after;
+  unsigned char *read_only;
+  unsigned char *global_ro;
+  uint64_t *gversions;
+} CseCtx;
+
+static uint64_t cse_hash_expr(const CseExpr *e) {
+  const unsigned char *p = (const unsigned char *)e;
+  uint64_t h = 1469598103934665603ULL;
+  for (size_t i = 0; i < sizeof(*e); i++) {
+    h ^= (uint64_t)p[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static int cse_table_rehash(CseTable *t, size_t nslots) {
+  uint32_t *slots = (uint32_t *)calloc(nslots, sizeof(uint32_t));
+  if (slots == NULL) {
+    return -1;
+  }
+  for (size_t i = 0; i < t->count; i++) {
+    size_t mask = nslots - 1u;
+    size_t idx = (size_t)(cse_hash_expr(&t->items[i]) & (uint64_t)mask);
+    while (slots[idx] != 0u) {
+      idx = (idx + 1u) & mask;
+    }
+    slots[idx] = (uint32_t)(i + 1u);
+  }
+  free(t->slots);
+  t->slots = slots;
+  t->nslots = nslots;
+  return 0;
+}
+
+static int cse_intern(CseTable *t, CseExpr *e, uint32_t *out) {
+  if (t->nslots == 0u || (t->count + 1u) * 2u >= t->nslots) {
+    size_t next = t->nslots == 0u ? 32u : t->nslots * 2u;
+    if (cse_table_rehash(t, next) != 0) {
+      return -1;
+    }
+  }
+  if (t->count == t->cap) {
+    size_t nc = t->cap == 0u ? 32u : t->cap * 2u;
+    CseExpr *grown = (CseExpr *)realloc(t->items, nc * sizeof(CseExpr));
+    if (grown == NULL) {
+      return -1;
+    }
+    t->items = grown;
+    t->cap = nc;
+    /* Slots store item indices; reallocation preserves indices. */
+  }
+  size_t mask = t->nslots - 1u;
+  uint64_t h = cse_hash_expr(e);
+  size_t idx = (size_t)(h & (uint64_t)mask);
+  for (;;) {
+    uint32_t slot = t->slots[idx];
+    if (slot == 0u) {
+      break;
+    }
+    CseExpr *old = &t->items[slot - 1u];
+    if (memcmp(old, e, sizeof(*e)) == 0) {
+      *out = (uint32_t)(slot - 1u);
+      return 0;
+    }
+    idx = (idx + 1u) & mask;
+  }
+  if (t->count > (size_t)UINT32_MAX - 1u) {
+    return -1;
+  }
+  uint32_t eid = (uint32_t)t->count;
+  t->items[t->count++] = *e;
+  t->slots[idx] = eid + 1u;
+  *out = eid;
+  return 0;
+}
+
+static void cse_ctx_free(CseCtx *c) {
+  free(c->tab.items);
+  free(c->tab.slots);
+  free(c->nodes);
+  free(c->occ);
+  free(c->depth_before);
+  free(c->depth_after);
+  free(c->read_only);
+  free(c->global_ro);
+  free(c->gversions);
+  memset(c, 0, sizeof(*c));
+}
+
+static void cse_bad_val(CseVal *v) {
+  v->valid = 0;
+  v->eid = -1;
+  v->node = -1;
+}
+
+static int cse_push_val(CseVal **stack, size_t *cap, size_t *depth,
+                        CseVal v) {
+  if (*depth == *cap) {
+    size_t nc = *cap == 0u ? 32u : *cap * 2u;
+    CseVal *grown = (CseVal *)realloc(*stack, nc * sizeof(CseVal));
+    if (grown == NULL) {
+      return -1;
+    }
+    *stack = grown;
+    *cap = nc;
+  }
+  (*stack)[(*depth)++] = v;
+  return 0;
+}
+
+static CseVal cse_pop_val(CseVal *stack, size_t *depth) {
+  CseVal v;
+  if (*depth == 0u) {
+    cse_bad_val(&v);
+    return v;
+  }
+  (*depth)--;
+  return stack[*depth];
+}
+
+static int cse_is_scalar_type(uint32_t t) {
+  return t == LIR_T_BOOL || t == LIR_T_I32 || t == LIR_T_I64 ||
+         t == LIR_T_U32 || t == LIR_T_U64 || t == LIR_T_F64 ||
+         t == LIR_T_STR;
+}
+
+static int cse_is_literal_op(LangIrOp op) {
+  return is_literal_push(op);
+}
+
+static int cse_is_unary_op(LangIrOp op) {
+  return op == LIR_NEG || op == LIR_NOT || op == LIR_BITNOT ||
+         op == LIR_CAST || op == LIR_STR_LEN;
+}
+
+static int cse_is_binary_op(LangIrOp op) {
+  return op == LIR_ADD || op == LIR_SUB || op == LIR_MUL || op == LIR_DIV ||
+         op == LIR_MOD || op == LIR_BITAND || op == LIR_BITOR ||
+         op == LIR_BITXOR || op == LIR_SHL || op == LIR_SHR ||
+         op == LIR_EQ || op == LIR_NE || op == LIR_LT || op == LIR_LE ||
+         op == LIR_GT || op == LIR_GE;
+}
+
+/* Commutative operations whose operand order can be canonicalized in CSE
+ * keys. Floating-point add/mul are excluded so NaN payload and signed-zero
+ * behavior stay order-exact; integer wrapping/checked ops, bitwise ops and
+ * equality/inequality are order-independent (a dominating first occurrence
+ * fixes any trap behavior, exactly like ordered CSE). */
+static int cse_is_commutative_op(LangIrOp op, uint32_t type) {
+  if (op == LIR_EQ || op == LIR_NE) {
+    return 1;
+  }
+  if (!is_integer_type(type)) {
+    return 0;
+  }
+  return op == LIR_ADD || op == LIR_MUL || op == LIR_BITAND ||
+         op == LIR_BITOR || op == LIR_BITXOR;
+}
+
+static uint32_t cse_expr_result_type(LangIrOp op, uint32_t type) {
+  if (op == LIR_EQ || op == LIR_NE || op == LIR_LT || op == LIR_LE ||
+      op == LIR_GT || op == LIR_GE) {
+    return LIR_T_BOOL;
+  }
+  return type;
+}
+
+static int cse_add_node(CseCtx *c, int eid, int child0, int child1,
+                        uint8_t nchild, size_t pos) {
+  if (c->n_nodes == c->cap_nodes) {
+    size_t nc = c->cap_nodes == 0u ? 64u : c->cap_nodes * 2u;
+    if (nc > SIZE_MAX / sizeof(CseNode)) {
+      return -1;
+    }
+    CseNode *grown =
+        (CseNode *)realloc(c->nodes, nc * sizeof(CseNode));
+    if (grown == NULL) {
+      return -1;
+    }
+    c->nodes = grown;
+    c->cap_nodes = nc;
+  }
+  if (c->n_nodes > (size_t)INT_MAX) {
+    return -1;
+  }
+  int id = (int)c->n_nodes;
+  c->nodes[c->n_nodes].eid = eid;
+  c->nodes[c->n_nodes].child0 = child0;
+  c->nodes[c->n_nodes].child1 = child1;
+  c->nodes[c->n_nodes].nchild = nchild;
+  c->nodes[c->n_nodes].pos = pos;
+  c->n_nodes++;
+  return id;
+}
+
+static int cse_add_occ(CseCtx *c, uint64_t key, size_t pos, uint32_t block,
+                       int eid, int node, int global_ok, int swapped) {
+  if (c->n_occ == c->cap_occ) {
+    size_t nc = c->cap_occ == 0u ? 64u : c->cap_occ * 2u;
+    if (nc > SIZE_MAX / sizeof(CseOcc)) {
+      return -1;
+    }
+    CseOcc *grown = (CseOcc *)realloc(c->occ, nc * sizeof(CseOcc));
+    if (grown == NULL) {
+      return -1;
+    }
+    c->occ = grown;
+    c->cap_occ = nc;
+  }
+  CseOcc *o = &c->occ[c->n_occ++];
+  o->key = key;
+  o->pos = pos;
+  o->block = block;
+  o->eid = eid;
+  o->node = node;
+  o->global_ok = global_ok;
+  o->swapped = swapped ? 1u : 0u;
+  return 0;
+}
+
+static int cse_scan_block(CseCtx *c, const LangSsaCfg *cfg, uint32_t bid,
+                          uint64_t *versions, uint64_t *gversions,
+                          const unsigned char *global_ro) {
+  const LangIrFunction *fn = c->fn;
+  const LangSsaCfgBlock *blk = &cfg->blocks[bid];
+  if (!blk->reachable) {
+    return 0;
+  }
+  size_t nl = fn->n_locals;
+  size_t ng = c->mod->n_globals;
+  for (size_t k = 0; k < nl; k++) {
+    versions[k] = 0;
+  }
+  for (size_t k = 0; k < ng; k++) {
+    gversions[k] = 0;
+  }
+  CseVal *stack = NULL;
+  size_t cap = 0;
+  size_t depth = 0;
+  for (uint32_t k = 0; k < blk->entry_depth; k++) {
+    CseVal bad;
+    cse_bad_val(&bad);
+    if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+      free(stack);
+      return -1;
+    }
+  }
+  for (size_t i = blk->start; i < blk->end && i < fn->n_instrs; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    c->depth_before[i] = depth;
+    if (in->op == LIR_NOP) {
+      c->depth_after[i] = depth;
+      continue;
+    }
+    if (in->op == LIR_LABEL) {
+      c->depth_after[i] = depth;
+      continue;
+    }
+    if (cse_is_literal_op(in->op)) {
+      CseExpr e;
+      memset(&e, 0, sizeof(e));
+      e.op = in->op;
+      e.type = in->type;
+      e.a = in->a;
+      e.i64 = in->i64;
+      e.u64 = in->u64;
+      e.f64 = in->f64;
+      e.global_ok = 1u;
+      uint32_t eid = 0;
+      if (cse_intern(&c->tab, &e, &eid) != 0) {
+        free(stack);
+        return -1;
+      }
+      int node = cse_add_node(c, (int)eid, -1, -1, 0, i);
+      if (node < 0) {
+        free(stack);
+        return -1;
+      }
+      CseVal v = {1, (int)eid, node};
+      if (cse_push_val(&stack, &cap, &depth, v) != 0) {
+        free(stack);
+        return -1;
+      }
+      c->depth_after[i] = depth;
+      continue;
+    }
+    if (in->op == LIR_LOAD_LOCAL) {
+      if (in->a < nl && cse_is_scalar_type(in->type) &&
+          fn->locals[in->a].type == in->type) {
+        CseExpr e;
+        memset(&e, 0, sizeof(e));
+        e.op = LIR_LOAD_LOCAL;
+        e.type = in->type;
+        e.a = in->a;
+        e.u64 = c->read_only[in->a] ? 0u : versions[in->a];
+        e.global_ok = c->read_only[in->a] ? 1u : 0u;
+        uint32_t eid = 0;
+        if (cse_intern(&c->tab, &e, &eid) != 0) {
+          free(stack);
+          return -1;
+        }
+        int node = cse_add_node(c, (int)eid, -1, -1, 0, i);
+        if (node < 0) {
+          free(stack);
+          return -1;
+        }
+        CseVal v = {1, (int)eid, node};
+        if (cse_push_val(&stack, &cap, &depth, v) != 0) {
+          free(stack);
+          return -1;
+        }
+      } else {
+        CseVal bad;
+        cse_bad_val(&bad);
+        if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+          free(stack);
+          return -1;
+        }
+      }
+      c->depth_after[i] = depth;
+      continue;
+    }
+    if (in->op == LIR_LOAD_GLOBAL) {
+      if (in->a < ng && cse_is_scalar_type(in->type) &&
+          c->mod->globals[in->a].type == in->type) {
+        int ro = global_ro[in->a] != 0u;
+        CseExpr e;
+        memset(&e, 0, sizeof(e));
+        e.op = LIR_LOAD_GLOBAL;
+        e.type = in->type;
+        e.a = in->a;
+        e.u64 = ro ? 0u : gversions[in->a];
+        e.global_ok = ro ? 1u : 0u;
+        uint32_t eid = 0;
+        if (cse_intern(&c->tab, &e, &eid) != 0) {
+          free(stack);
+          return -1;
+        }
+        int node = cse_add_node(c, (int)eid, -1, -1, 0, i);
+        if (node < 0) {
+          free(stack);
+          return -1;
+        }
+        uint64_t key =
+            ((uint64_t)(e.global_ok ? UINT32_MAX : bid) << 32) |
+            (uint64_t)eid;
+        if (cse_add_occ(c, key, i, bid, (int)eid, node,
+                        e.global_ok ? 1 : 0, 0) != 0) {
+          free(stack);
+          return -1;
+        }
+        CseVal v = {1, (int)eid, node};
+        if (cse_push_val(&stack, &cap, &depth, v) != 0) {
+          free(stack);
+          return -1;
+        }
+      } else {
+        CseVal bad;
+        cse_bad_val(&bad);
+        if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+          free(stack);
+          return -1;
+        }
+      }
+      c->depth_after[i] = depth;
+      continue;
+    }
+    if (in->op == LIR_STORE_LOCAL) {
+      (void)cse_pop_val(stack, &depth);
+      if (in->a < nl) {
+        versions[in->a]++;
+      }
+      c->depth_after[i] = depth;
+      continue;
+    }
+    if (in->op == LIR_DUP) {
+      CseVal top;
+      if (depth > 0u) {
+        top = stack[depth - 1u];
+      } else {
+        cse_bad_val(&top);
+      }
+      if (top.valid && top.node >= 0) {
+        int node = cse_add_node(c, top.eid, top.node, -1, 1, i);
+        if (node < 0) {
+          free(stack);
+          return -1;
+        }
+        /* Alias nodes do not create a new expression occurrence, but the
+         * DUP instruction belongs to any enclosing expression tree. */
+        CseVal v = {1, top.eid, node};
+        if (cse_push_val(&stack, &cap, &depth, v) != 0) {
+          free(stack);
+          return -1;
+        }
+      } else {
+        CseVal bad;
+        cse_bad_val(&bad);
+        if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+          free(stack);
+          return -1;
+        }
+      }
+      c->depth_after[i] = depth;
+      continue;
+    }
+    if (in->op == LIR_POP) {
+      (void)cse_pop_val(stack, &depth);
+      c->depth_after[i] = depth;
+      continue;
+    }
+    if (cse_is_unary_op(in->op) || cse_is_binary_op(in->op)) {
+      int binary = cse_is_binary_op(in->op);
+      CseVal right;
+      cse_bad_val(&right);
+      CseVal left;
+      cse_bad_val(&left);
+      if (binary) {
+        right = cse_pop_val(stack, &depth);
+        left = cse_pop_val(stack, &depth);
+      } else {
+        left = cse_pop_val(stack, &depth);
+      }
+      if (left.valid && (!binary || right.valid) && left.node >= 0 &&
+          (!binary || right.node >= 0)) {
+        CseExpr e;
+        memset(&e, 0, sizeof(e));
+        e.op = in->op;
+        e.type = in->type;
+        e.a = in->a;
+        e.b = in->b;
+        e.child0 = (uint32_t)left.eid;
+        e.child1 = binary ? (uint32_t)right.eid : 0u;
+        e.nchild = binary ? 2u : 1u;
+        int swapped = 0;
+        if (binary && cse_is_commutative_op(in->op, in->type) &&
+            e.child0 > e.child1) {
+          uint32_t tmp = e.child0;
+          e.child0 = e.child1;
+          e.child1 = tmp;
+          swapped = 1;
+        }
+        e.global_ok = c->tab.items[left.eid].global_ok &&
+                      (!binary || c->tab.items[right.eid].global_ok);
+        uint32_t eid = 0;
+        if (cse_intern(&c->tab, &e, &eid) != 0) {
+          free(stack);
+          return -1;
+        }
+        int node = cse_add_node(c, (int)eid, left.node,
+                                binary ? right.node : -1,
+                                binary ? 2u : 1u, i);
+        if (node < 0) {
+          free(stack);
+          return -1;
+        }
+        uint64_t key =
+            ((uint64_t)(e.global_ok ? UINT32_MAX : bid) << 32) |
+            (uint64_t)eid;
+        if (cse_add_occ(c, key, i, bid, (int)eid, node,
+                        e.global_ok ? 1 : 0, swapped) != 0) {
+          free(stack);
+          return -1;
+        }
+        CseVal v = {1, (int)eid, node};
+        if (cse_push_val(&stack, &cap, &depth, v) != 0) {
+          free(stack);
+          return -1;
+        }
+      } else {
+        CseVal bad;
+        cse_bad_val(&bad);
+        if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+          free(stack);
+          return -1;
+        }
+      }
+      c->depth_after[i] = depth;
+      continue;
+    }
+    /* Non-pure operations: track stack depth with unknown values. */
+    switch (in->op) {
+      case LIR_FN_ADDR:
+      case LIR_LADDR_LOCAL:
+      case LIR_LADDR_GLOBAL: {
+        CseVal bad;
+        cse_bad_val(&bad);
+        if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+          free(stack);
+          return -1;
+        }
+        break;
+      }
+      case LIR_STORE_GLOBAL:
+        (void)cse_pop_val(stack, &depth);
+        if (in->a < ng) {
+          gversions[in->a]++;
+        }
+        break;
+      case LIR_BOX_FREE:
+        (void)cse_pop_val(stack, &depth);
+        break;
+      case LIR_ARRAY_NEW: {
+        for (uint32_t k = 0; k < in->a; k++) {
+          (void)cse_pop_val(stack, &depth);
+        }
+        CseVal bad;
+        cse_bad_val(&bad);
+        if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+          free(stack);
+          return -1;
+        }
+        break;
+      }
+      case LIR_ARRAY_GET:
+      case LIR_STR_GET:
+      case LIR_BOX_SET:
+      case LIR_LARRAY_ADDR:
+      case LIR_PTR_STORE:
+      case LIR_VIEW_SET:
+      case LIR_VIEW_INDEX_ADDR:
+      case LIR_VIEW_INDEX_GET: {
+        for (int k = 0; k < 2; k++) {
+          (void)cse_pop_val(stack, &depth);
+        }
+        CseVal bad;
+        cse_bad_val(&bad);
+        if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+          free(stack);
+          return -1;
+        }
+        break;
+      }
+      case LIR_ARRAY_SET:
+      case LIR_VIEW_INDEX_SET: {
+        for (int k = 0; k < 3; k++) {
+          (void)cse_pop_val(stack, &depth);
+        }
+        CseVal bad;
+        cse_bad_val(&bad);
+        if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+          free(stack);
+          return -1;
+        }
+        break;
+      }
+      case LIR_BOX_NEW:
+      case LIR_STRUCT_GET:
+      case LIR_ENUM_TAG:
+      case LIR_ENUM_PAYLOAD:
+      case LIR_BOX_GET:
+      case LIR_LFIELD_ADDR:
+      case LIR_PTR_LOAD:
+      case LIR_VIEW_NEW:
+      case LIR_VIEW_GET:
+      case LIR_VIEW_TARGET: {
+        (void)cse_pop_val(stack, &depth);
+        CseVal bad;
+        cse_bad_val(&bad);
+        if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+          free(stack);
+          return -1;
+        }
+        break;
+      }
+      case LIR_STRUCT_NEW: {
+        for (uint32_t k = 0; k < in->a; k++) {
+          (void)cse_pop_val(stack, &depth);
+        }
+        CseVal bad;
+        cse_bad_val(&bad);
+        if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+          free(stack);
+          return -1;
+        }
+        break;
+      }
+      case LIR_STRUCT_SET:
+      case LIR_ENUM_NEW: {
+        uint32_t n = in->op == LIR_STRUCT_SET ? 2u : in->b;
+        for (uint32_t k = 0; k < n; k++) {
+          (void)cse_pop_val(stack, &depth);
+        }
+        CseVal bad;
+        cse_bad_val(&bad);
+        if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+          free(stack);
+          return -1;
+        }
+        break;
+      }
+      case LIR_CALL: {
+        for (uint32_t k = 0; k < in->b; k++) {
+          (void)cse_pop_val(stack, &depth);
+        }
+        /* A callee may mutate any module global. */
+        for (size_t k = 0; k < ng; k++) {
+          gversions[k]++;
+        }
+        if (in->type != LIR_T_VOID && in->type != LANG_IR_NO_INDEX) {
+          CseVal bad;
+          cse_bad_val(&bad);
+          if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+            free(stack);
+            return -1;
+          }
+        }
+        break;
+      }
+      case LIR_CALL_BUILTIN: {
+        for (uint32_t k = 0; k < in->b; k++) {
+          (void)cse_pop_val(stack, &depth);
+        }
+        uint32_t rt = lang_ir_builtin_ret_type(in->a);
+        if (rt != LIR_T_VOID) {
+          CseVal bad;
+          cse_bad_val(&bad);
+          if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+            free(stack);
+            return -1;
+          }
+        }
+        break;
+      }
+      case LIR_CALL_INDIRECT: {
+        for (uint32_t k = 0; k < in->b + 1u; k++) {
+          (void)cse_pop_val(stack, &depth);
+        }
+        for (size_t k = 0; k < ng; k++) {
+          gversions[k]++;
+        }
+        if (in->type != LIR_T_VOID && in->type != LANG_IR_NO_INDEX) {
+          CseVal bad;
+          cse_bad_val(&bad);
+          if (cse_push_val(&stack, &cap, &depth, bad) != 0) {
+            free(stack);
+            return -1;
+          }
+        }
+        break;
+      }
+      case LIR_JZ:
+      case LIR_JNZ:
+        (void)cse_pop_val(stack, &depth);
+        break;
+      case LIR_JMP:
+        break;
+      case LIR_RET:
+        if (in->type != LIR_T_VOID && in->type != LANG_IR_NO_INDEX) {
+          (void)cse_pop_val(stack, &depth);
+        }
+        break;
+      default:
+        free(stack);
+        return 1; /* unsupported shape: skip CSE for this function */
+    }
+    c->depth_after[i] = depth;
+  }
+  free(stack);
+  return 0;
+}
+
+static int cse_occ_cmp(const void *pa, const void *pb) {
+  const CseOcc *a = (const CseOcc *)pa;
+  const CseOcc *b = (const CseOcc *)pb;
+  if (a->key < b->key) {
+    return -1;
+  }
+  if (a->key > b->key) {
+    return 1;
+  }
+  if (a->pos < b->pos) {
+    return -1;
+  }
+  if (a->pos > b->pos) {
+    return 1;
+  }
+  return 0;
+}
+
+typedef struct CsePlan {
+  uint64_t key;
+  size_t pos;
+  int eid;
+  int node;
+  int global_ok;
+  int commutative_pair;
+  size_t *positions;
+  size_t n_positions;
+  int accepted;
+  size_t leader_pos;
+} CsePlan;
+
+typedef struct CseGroup {
+  uint64_t key;
+  size_t start;
+  size_t count;
+  int global_ok;
+  int leader_occ; /* index into sorted occurrence array */
+  int active;
+  int temp_local;
+} CseGroup;
+
+static void cse_plan_free(CsePlan *plans, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    free(plans[i].positions);
+  }
+  free(plans);
+}
+
+/* Collect the unique instruction positions owned by expression tree `node`.
+ * Returns 0 on success, -1 on OOM/invalid. */
+static int cse_collect_tree(const CseCtx *c, int node, uint32_t *mark,
+                            uint32_t gen, size_t **out_pos,
+                            size_t *out_count) {
+  *out_pos = NULL;
+  *out_count = 0;
+  if (node < 0 || (size_t)node >= c->n_nodes) {
+    return -1;
+  }
+  size_t cap_nodes = 32;
+  size_t nstack = 0;
+  int *stack = (int *)malloc(cap_nodes * sizeof(int));
+  size_t cap_pos = 32;
+  size_t npos = 0;
+  size_t *pos = (size_t *)malloc(cap_pos * sizeof(size_t));
+  if (stack == NULL || pos == NULL) {
+    free(stack);
+    free(pos);
+    return -1;
+  }
+  stack[nstack++] = node;
+  while (nstack > 0u) {
+    int id = stack[--nstack];
+    if (id < 0 || (size_t)id >= c->n_nodes) {
+      free(stack);
+      free(pos);
+      return -1;
+    }
+    if (mark[id] == gen) {
+      continue;
+    }
+    mark[id] = gen;
+    const CseNode *nd = &c->nodes[id];
+    if (npos == cap_pos) {
+      size_t nc = cap_pos * 2u;
+      size_t *grown = (size_t *)realloc(pos, nc * sizeof(size_t));
+      if (grown == NULL) {
+        free(stack);
+        free(pos);
+        return -1;
+      }
+      pos = grown;
+      cap_pos = nc;
+    }
+    pos[npos++] = nd->pos;
+    for (uint8_t k = 0; k < nd->nchild; k++) {
+      int child = k == 0u ? nd->child0 : nd->child1;
+      if (nstack == cap_nodes) {
+        size_t nc = cap_nodes * 2u;
+        int *grown = (int *)realloc(stack, nc * sizeof(int));
+        if (grown == NULL) {
+          free(stack);
+          free(pos);
+          return -1;
+        }
+        stack = grown;
+        cap_nodes = nc;
+      }
+      stack[nstack++] = child;
+    }
+  }
+  free(stack);
+  *out_pos = pos;
+  *out_count = npos;
+  return 0;
+}
+
+static int cse_tree_eligible(const CseCtx *c, const CsePlan *p,
+                             uint32_t *mark, uint32_t gen,
+                             size_t **out_pos, size_t *out_count) {
+  size_t *pos = NULL;
+  size_t npos = 0;
+  if (cse_collect_tree(c, p->node, mark, gen, &pos, &npos) != 0) {
+    return 0;
+  }
+  size_t minpos = SIZE_MAX;
+  size_t maxpos = 0;
+  for (size_t k = 0; k < npos; k++) {
+    if (pos[k] < minpos) {
+      minpos = pos[k];
+    }
+    if (pos[k] > maxpos) {
+      maxpos = pos[k];
+    }
+  }
+  if (maxpos != p->pos || minpos > p->pos ||
+      c->depth_before[minpos] == SIZE_MAX ||
+      c->depth_after[p->pos] == SIZE_MAX ||
+      c->depth_after[p->pos] != c->depth_before[minpos] + 1u) {
+    free(pos);
+    return 0;
+  }
+  /* Every non-NOP instruction in the span must belong to the tree, so
+   * replacing the span cannot drop an unrelated side effect or trap. */
+  for (size_t q = minpos; q <= maxpos; q++) {
+    if (c->fn->instrs[q].op == LIR_NOP) {
+      continue;
+    }
+    int found = 0;
+    for (size_t k = 0; k < npos; k++) {
+      if (pos[k] == q) {
+        found = 1;
+        break;
+      }
+    }
+    if (!found) {
+      free(pos);
+      return 0;
+    }
+  }
+  /* The tree must be inside one basic block. */
+  for (size_t k = 0; k < npos; k++) {
+    if (pos[k] >= c->fn->n_instrs) {
+      free(pos);
+      return 0;
+    }
+  }
+  *out_pos = pos;
+  *out_count = npos;
+  return 1;
+}
+
+/* Dominator sets over reachable CFG blocks as dense bitsets. */
+static int cse_compute_dom(const LangSsaCfg *cfg, uint32_t **out_dom,
+                           size_t *out_words) {
+  *out_dom = NULL;
+  *out_words = 0;
+  size_t nb = cfg->n_blocks;
+  if (nb == 0u || nb > 2048u) {
+    return 0;
+  }
+  size_t words = (nb + 31u) / 32u;
+  if (nb > SIZE_MAX / words || (nb * words) > SIZE_MAX / sizeof(uint32_t)) {
+    return 0;
+  }
+  uint32_t *dom = (uint32_t *)calloc(nb * words, sizeof(uint32_t));
+  if (dom == NULL) {
+    return -1;
+  }
+  for (size_t b = 0; b < nb; b++) {
+    uint32_t *row = &dom[b * words];
+    if (!cfg->blocks[b].reachable) {
+      continue;
+    }
+    if ((uint32_t)b == cfg->entry_block) {
+      row[b / 32u] |= 1u << (b % 32u);
+    } else {
+      for (size_t w = 0; w < words; w++) {
+        row[w] = UINT32_MAX;
+      }
+      size_t extra = words * 32u - nb;
+      if (extra > 0u) {
+        row[words - 1u] &= ~((1u << extra) - 1u);
+      }
+    }
+  }
+  int changed = 1;
+  size_t rounds = 0;
+  while (changed && rounds < nb * 2u + 32u) {
+    changed = 0;
+    rounds++;
+    for (size_t r = 0; r < cfg->n_rpo; r++) {
+      uint32_t b = cfg->rpo[r];
+      if (b >= nb || b == cfg->entry_block ||
+          !cfg->blocks[b].reachable) {
+        continue;
+      }
+      uint32_t *row = &dom[(size_t)b * words];
+      uint32_t *tmp = (uint32_t *)malloc(words * sizeof(uint32_t));
+      if (tmp == NULL) {
+        free(dom);
+        return -1;
+      }
+      for (size_t w = 0; w < words; w++) {
+        tmp[w] = UINT32_MAX;
+      }
+      size_t extra = words * 32u - nb;
+      if (extra > 0u) {
+        tmp[words - 1u] &= ~((1u << extra) - 1u);
+      }
+      int have_pred = 0;
+      const LangSsaCfgBlock *blk = &cfg->blocks[b];
+      for (size_t p = 0; p < blk->n_preds; p++) {
+        uint32_t pi = blk->preds[p];
+        if (pi >= nb || !cfg->blocks[pi].reachable) {
+          continue;
+        }
+        const uint32_t *prow = &dom[(size_t)pi * words];
+        if (!have_pred) {
+          for (size_t w = 0; w < words; w++) {
+            tmp[w] = prow[w];
+          }
+          have_pred = 1;
+        } else {
+          for (size_t w = 0; w < words; w++) {
+            tmp[w] &= prow[w];
+          }
+        }
+      }
+      if (!have_pred) {
+        for (size_t w = 0; w < words; w++) {
+          tmp[w] = 0;
+        }
+      }
+      tmp[b / 32u] |= 1u << (b % 32u);
+      if (memcmp(tmp, row, words * sizeof(uint32_t)) != 0) {
+        memcpy(row, tmp, words * sizeof(uint32_t));
+        changed = 1;
+      }
+      free(tmp);
+    }
+  }
+  if (changed) {
+    free(dom);
+    return 0;
+  }
+  *out_dom = dom;
+  *out_words = words;
+  return 1;
+}
+
+static int cse_dom_contains(const uint32_t *dom, size_t words, uint32_t a,
+                            uint32_t b) {
+  if (dom == NULL || a > b || b / 32u >= words) {
+    return 0;
+  }
+  return (dom[(size_t)b * words + a / 32u] >> (a % 32u)) & 1u;
+}
+
+static int cse_plan_cmp_desc(const void *pa, const void *pb) {
+  const CsePlan *a = (const CsePlan *)pa;
+  const CsePlan *b = (const CsePlan *)pb;
+  if (a->pos > b->pos) {
+    return -1;
+  }
+  if (a->pos < b->pos) {
+    return 1;
+  }
+  if (a->eid < b->eid) {
+    return -1;
+  }
+  if (a->eid > b->eid) {
+    return 1;
+  }
+  return 0;
+}
+
+static int cse_pass(const LangIrModule *mod, size_t fi, LangIrFunction *fn,
+                    LangIrIssueList *issues, int *out_changed,
+                    LangIrOptimizeStats *st) {
+  *out_changed = 0;
+  size_t n = fn->n_instrs;
+  size_t nl = fn->n_locals;
+  if (fn->is_extern || n < 2u || n > 50000u || nl > 4096u) {
+    return 0;
+  }
+  CseCtx c;
+  memset(&c, 0, sizeof(c));
+  c.mod = mod;
+  c.fn = fn;
+  size_t issues_before = issues->count;
+  LangSsaCfg cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  if (lang_ssa_build_cfg(mod, fi, &cfg, issues) != 0) {
+    if (issues->count == issues_before) {
+      (void)lang_ir_issue_add(issues, "E0000",
+                              fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                              "out of memory in optimizer CSE CFG");
+    }
+    lang_ssa_cfg_free(&cfg);
+    return -1;
+  }
+  if (lang_ssa_validate_cfg(mod, &cfg, issues) != 0) {
+    lang_ssa_cfg_free(&cfg);
+    return -1;
+  }
+  c.depth_before = (size_t *)malloc(n * sizeof(size_t));
+  c.depth_after = (size_t *)malloc(n * sizeof(size_t));
+  c.read_only = (unsigned char *)calloc(nl == 0u ? 1u : nl, 1u);
+  size_t ng = mod->n_globals;
+  c.global_ro = (unsigned char *)calloc(ng == 0u ? 1u : ng, 1u);
+  c.gversions = (uint64_t *)calloc(ng == 0u ? 1u : ng, sizeof(uint64_t));
+  if (c.depth_before == NULL || c.depth_after == NULL ||
+      c.read_only == NULL || c.global_ro == NULL || c.gversions == NULL) {
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "out of memory in optimizer CSE");
+    return -1;
+  }
+  for (size_t i = 0; i < n; i++) {
+    c.depth_before[i] = SIZE_MAX;
+    c.depth_after[i] = SIZE_MAX;
+  }
+  /* Default read-only = true, then clear all written locals. */
+  memset(c.read_only, 1, nl == 0u ? 1u : nl);
+  int has_call = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (fn->instrs[i].op == LIR_STORE_LOCAL &&
+        fn->instrs[i].a < nl) {
+      c.read_only[fn->instrs[i].a] = 0u;
+    }
+    if (fn->instrs[i].op == LIR_CALL ||
+        fn->instrs[i].op == LIR_CALL_INDIRECT) {
+      has_call = 1;
+    }
+  }
+  for (size_t i = 0; i < nl; i++) {
+    /* Only scalar locals can be expression leaves. */
+    if (!cse_is_scalar_type(fn->locals[i].type)) {
+      c.read_only[i] = 0u;
+    }
+  }
+  /* Globals are cross-block value numbers only when the function never
+   * stores them and contains no call that could mutate them. */
+  if (ng > 0u) {
+    memset(c.global_ro, 1, ng);
+    if (has_call) {
+      memset(c.global_ro, 0, ng);
+    } else {
+      for (size_t i = 0; i < n; i++) {
+        if (fn->instrs[i].op == LIR_STORE_GLOBAL &&
+            fn->instrs[i].a < ng) {
+          c.global_ro[fn->instrs[i].a] = 0u;
+        }
+      }
+    }
+  }
+  uint64_t *versions = (uint64_t *)calloc(nl == 0u ? 1u : nl,
+                                          sizeof(uint64_t));
+  if (versions == NULL) {
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "out of memory in optimizer CSE");
+    return -1;
+  }
+  int scan_rc = 0;
+  for (size_t b = 0; b < cfg.n_blocks && scan_rc == 0; b++) {
+    if (!cfg.blocks[b].reachable) {
+      continue;
+    }
+    scan_rc = cse_scan_block(&c, &cfg, (uint32_t)b, versions, c.gversions,
+                             c.global_ro);
+  }
+  free(versions);
+  if (scan_rc < 0) {
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "out of memory in optimizer CSE");
+    return -1;
+  }
+  if (scan_rc > 0 || c.n_occ < 2u) {
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    return 0;
+  }
+  qsort(c.occ, c.n_occ, sizeof(CseOcc), cse_occ_cmp);
+  uint32_t *dom = NULL;
+  size_t dom_words = 0;
+  int dom_rc = cse_compute_dom(&cfg, &dom, &dom_words);
+  if (dom_rc < 0) {
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "out of memory in optimizer CSE dominators");
+    return -1;
+  }
+  /* Group occurrences by key. */
+  size_t n_groups = 0;
+  for (size_t i = 0; i < c.n_occ;) {
+    size_t j = i + 1u;
+    while (j < c.n_occ && c.occ[j].key == c.occ[i].key) {
+      j++;
+    }
+    n_groups++;
+    i = j;
+  }
+  CseGroup *groups = (CseGroup *)calloc(n_groups == 0u ? 1u : n_groups,
+                                        sizeof(CseGroup));
+  if (groups == NULL) {
+    free(dom);
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "out of memory in optimizer CSE groups");
+    return -1;
+  }
+  unsigned char *leader_pos = (unsigned char *)calloc(n, 1u);
+  if (leader_pos == NULL) {
+    free(groups);
+    free(dom);
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "out of memory in optimizer CSE leaders");
+    return -1;
+  }
+  size_t gi = 0;
+  for (size_t i = 0; i < c.n_occ;) {
+    size_t j = i + 1u;
+    while (j < c.n_occ && c.occ[j].key == c.occ[i].key) {
+      j++;
+    }
+    groups[gi].key = c.occ[i].key;
+    groups[gi].start = i;
+    groups[gi].count = j - i;
+    groups[gi].global_ok = c.occ[i].global_ok;
+    groups[gi].leader_occ = -1;
+    groups[gi].temp_local = -1;
+    /* Find an occurrence that dominates all others in the group. */
+    int found = -1;
+    for (size_t a = i; a < j && found < 0; a++) {
+      const CseOcc *cand = &c.occ[a];
+      int ok = 1;
+      for (size_t b = i; b < j; b++) {
+        if (a == b) {
+          continue;
+        }
+        const CseOcc *other = &c.occ[b];
+        if (cand->block == other->block) {
+          if (cand->pos >= other->pos) {
+            ok = 0;
+            break;
+          }
+        } else if (cand->global_ok) {
+          if (!cse_dom_contains(dom, dom_words, cand->block,
+                                other->block)) {
+            ok = 0;
+            break;
+          }
+        } else {
+          ok = 0;
+          break;
+        }
+      }
+      if (ok) {
+        found = (int)a;
+      }
+    }
+    if (found >= 0) {
+      groups[gi].leader_occ = found;
+      leader_pos[c.occ[found].pos] = 1u;
+    }
+    gi++;
+    i = j;
+  }
+  /* Build candidate replacement plans for every follower of a group whose
+   * leader exists. Filtering for tree eligibility and overlaps happens after
+   * picking a deterministic postorder (outermost expression first). */
+  size_t max_plans = c.n_occ;
+  CsePlan *plans = (CsePlan *)calloc(max_plans == 0u ? 1u : max_plans,
+                                     sizeof(CsePlan));
+  uint32_t *node_mark = NULL;
+  uint32_t gen = 1;
+  if (c.n_nodes > 0u) {
+    node_mark = (uint32_t *)calloc(c.n_nodes, sizeof(uint32_t));
+  }
+  if (plans == NULL || (c.n_nodes > 0u && node_mark == NULL)) {
+    free(node_mark);
+    cse_plan_free(plans, 0);
+    free(leader_pos);
+    free(groups);
+    free(dom);
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "out of memory in optimizer CSE plans");
+    return -1;
+  }
+  size_t n_plans = 0;
+  for (size_t g = 0; g < n_groups; g++) {
+    if (groups[g].leader_occ < 0) {
+      continue;
+    }
+    size_t leader_idx = (size_t)groups[g].leader_occ;
+    for (size_t k = groups[g].start; k < groups[g].start + groups[g].count;
+         k++) {
+      if (k == leader_idx) {
+        continue;
+      }
+      const CseOcc *o = &c.occ[k];
+      CsePlan *p = &plans[n_plans];
+      p->key = groups[g].key;
+      p->pos = o->pos;
+      p->eid = o->eid;
+      p->node = o->node;
+      p->global_ok = groups[g].global_ok;
+      p->commutative_pair =
+          o->swapped != c.occ[leader_idx].swapped &&
+          cse_is_commutative_op(c.tab.items[o->eid].op,
+                                c.tab.items[o->eid].type);
+      p->leader_pos = c.occ[leader_idx].pos;
+      n_plans++;
+    }
+  }
+  qsort(plans, n_plans, sizeof(CsePlan), cse_plan_cmp_desc);
+  unsigned char *claimed = (unsigned char *)calloc(n, 1u);
+  if (claimed == NULL) {
+    free(node_mark);
+    cse_plan_free(plans, n_plans);
+    free(leader_pos);
+    free(groups);
+    free(dom);
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "out of memory in optimizer CSE claims");
+    return -1;
+  }
+  size_t accepted_count = 0;
+  for (size_t pi = 0; pi < n_plans; pi++) {
+    CsePlan *p = &plans[pi];
+    gen++;
+    if (gen == 0u) {
+      memset(node_mark, 0, c.n_nodes * sizeof(uint32_t));
+      gen = 1u;
+    }
+    size_t *pos = NULL;
+    size_t npos = 0;
+    if (!cse_tree_eligible(&c, p, node_mark, gen, &pos, &npos)) {
+      continue;
+    }
+    int ok = 1;
+    for (size_t k = 0; k < npos; k++) {
+      if (pos[k] >= n || claimed[pos[k]] != 0u ||
+          leader_pos[pos[k]] != 0u) {
+        ok = 0;
+        break;
+      }
+    }
+    if (!ok) {
+      free(pos);
+      continue;
+    }
+    p->positions = pos;
+    p->n_positions = npos;
+    p->accepted = 1;
+    accepted_count++;
+    for (size_t k = 0; k < npos; k++) {
+      claimed[pos[k]] = 1u;
+    }
+  }
+  if (accepted_count == 0u) {
+    free(claimed);
+    free(node_mark);
+    cse_plan_free(plans, n_plans);
+    free(leader_pos);
+    free(groups);
+    free(dom);
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    return 0;
+  }
+  /* Mark groups active and allocate one temp local per active leader. */
+  for (size_t g = 0; g < n_groups; g++) {
+    groups[g].active = 0;
+  }
+  for (size_t pi = 0; pi < n_plans; pi++) {
+    CsePlan *p = &plans[pi];
+    if (!p->accepted) {
+      continue;
+    }
+    for (size_t g = 0; g < n_groups; g++) {
+      if (groups[g].key == p->key &&
+          groups[g].leader_occ >= 0 &&
+          c.occ[groups[g].leader_occ].pos == p->leader_pos) {
+        groups[g].active = 1;
+        break;
+      }
+    }
+  }
+  size_t n_temps = 0;
+  for (size_t g = 0; g < n_groups; g++) {
+    if (groups[g].active) {
+      n_temps++;
+    }
+  }
+  size_t new_nl = nl + n_temps;
+  LangIrLocal *new_locals =
+      (LangIrLocal *)realloc(fn->locals, new_nl * sizeof(LangIrLocal));
+  if (new_locals == NULL) {
+    free(claimed);
+    free(node_mark);
+    cse_plan_free(plans, n_plans);
+    free(leader_pos);
+    free(groups);
+    free(dom);
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "out of memory in optimizer CSE locals");
+    return -1;
+  }
+  fn->locals = new_locals;
+  size_t next_local = nl;
+  for (size_t g = 0; g < n_groups; g++) {
+    if (!groups[g].active) {
+      continue;
+    }
+    const CseOcc *lead = &c.occ[groups[g].leader_occ];
+    uint32_t etype = cse_expr_result_type(c.tab.items[lead->eid].op,
+                                          c.tab.items[lead->eid].type);
+    char name[64];
+    (void)snprintf(name, sizeof(name), "$cse%zu", next_local);
+    char *nm = inline_strdup(name);
+    if (nm == NULL) {
+      fn->n_locals = nl; /* only prior temps are committed */
+      free(claimed);
+      free(node_mark);
+      cse_plan_free(plans, n_plans);
+      free(leader_pos);
+      free(groups);
+      free(dom);
+      cse_ctx_free(&c);
+      lang_ssa_cfg_free(&cfg);
+      (void)lang_ir_issue_add(issues, "E0000",
+                              fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                              "out of memory in optimizer CSE local name");
+      return -1;
+    }
+    fn->locals[next_local].name = nm;
+    fn->locals[next_local].type = etype;
+    groups[g].temp_local = (int)next_local;
+    next_local++;
+    if (st != NULL) {
+      st->cse_temporaries++;
+    }
+  }
+  fn->n_locals = new_nl;
+  int *replace_temp = (int *)malloc(n * sizeof(int));
+  int *insert_temp = (int *)malloc(n * sizeof(int));
+  unsigned char *nop_mark = (unsigned char *)calloc(n, 1u);
+  if (replace_temp == NULL || insert_temp == NULL || nop_mark == NULL) {
+    free(replace_temp);
+    free(insert_temp);
+    free(nop_mark);
+    free(claimed);
+    free(node_mark);
+    cse_plan_free(plans, n_plans);
+    free(leader_pos);
+    free(groups);
+    free(dom);
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "out of memory in optimizer CSE rewrite");
+    return -1;
+  }
+  for (size_t i = 0; i < n; i++) {
+    replace_temp[i] = -1;
+    insert_temp[i] = -1;
+  }
+  for (size_t g = 0; g < n_groups; g++) {
+    if (!groups[g].active) {
+      continue;
+    }
+    size_t lp = c.occ[groups[g].leader_occ].pos;
+    insert_temp[lp] = groups[g].temp_local;
+  }
+  for (size_t pi = 0; pi < n_plans; pi++) {
+    CsePlan *p = &plans[pi];
+    if (!p->accepted) {
+      continue;
+    }
+    int temp = -1;
+    for (size_t g = 0; g < n_groups; g++) {
+      if (groups[g].active && groups[g].key == p->key &&
+          c.occ[groups[g].leader_occ].pos == p->leader_pos) {
+        temp = groups[g].temp_local;
+        break;
+      }
+    }
+    replace_temp[p->pos] = temp;
+    for (size_t k = 0; k < p->n_positions; k++) {
+      size_t q = p->positions[k];
+      if (q != p->pos) {
+        nop_mark[q] = 1u;
+      }
+    }
+  }
+  size_t n_skipped = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (nop_mark[i]) {
+      n_skipped++;
+    }
+  }
+  size_t added = 2u * n_temps;
+  if (n - n_skipped > SIZE_MAX - added) {
+    free(replace_temp);
+    free(insert_temp);
+    free(nop_mark);
+    free(claimed);
+    free(node_mark);
+    cse_plan_free(plans, n_plans);
+    free(leader_pos);
+    free(groups);
+    free(dom);
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    return -1;
+  }
+  size_t new_n = (n - n_skipped) + added;
+  LangIrInstr *ni = (LangIrInstr *)malloc(new_n * sizeof(LangIrInstr));
+  if (ni == NULL) {
+    free(replace_temp);
+    free(insert_temp);
+    free(nop_mark);
+    free(claimed);
+    free(node_mark);
+    cse_plan_free(plans, n_plans);
+    free(leader_pos);
+    free(groups);
+    free(dom);
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    (void)lang_ir_issue_add(issues, "E0000",
+                            fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                            "out of memory in optimizer CSE instruction buffer");
+    return -1;
+  }
+  size_t outn = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (nop_mark[i]) {
+      continue;
+    }
+    const LangIrInstr *orig = &fn->instrs[i];
+    if (replace_temp[i] >= 0) {
+      LangIrInstr repl;
+      memset(&repl, 0, sizeof(repl));
+      repl.op = LIR_LOAD_LOCAL;
+      repl.type = cse_expr_result_type(orig->op, orig->type);
+      repl.a = (uint32_t)replace_temp[i];
+      repl.line = orig->line;
+      repl.col = orig->col;
+      ni[outn++] = repl;
+    } else {
+      ni[outn++] = *orig;
+    }
+    if (insert_temp[i] >= 0) {
+      LangIrInstr dup;
+      memset(&dup, 0, sizeof(dup));
+      dup.op = LIR_DUP;
+      dup.type = LANG_IR_NO_INDEX;
+      dup.a = LANG_IR_NO_INDEX;
+      dup.line = orig->line;
+      dup.col = orig->col;
+      ni[outn++] = dup;
+      LangIrInstr store;
+      memset(&store, 0, sizeof(store));
+      store.op = LIR_STORE_LOCAL;
+      store.type = cse_expr_result_type(orig->op, orig->type);
+      store.a = (uint32_t)insert_temp[i];
+      store.line = orig->line;
+      store.col = orig->col;
+      ni[outn++] = store;
+    }
+  }
+  if (outn != new_n) {
+    free(ni);
+    free(replace_temp);
+    free(insert_temp);
+    free(nop_mark);
+    free(claimed);
+    free(node_mark);
+    cse_plan_free(plans, n_plans);
+    free(leader_pos);
+    free(groups);
+    free(dom);
+    cse_ctx_free(&c);
+    lang_ssa_cfg_free(&cfg);
+    return -1;
+  }
+  free(fn->instrs);
+  fn->instrs = ni;
+  fn->n_instrs = new_n;
+  if (st != NULL) {
+    for (size_t pi = 0; pi < n_plans; pi++) {
+      if (!plans[pi].accepted) {
+        continue;
+      }
+      st->cse_expressions++;
+      if (plans[pi].global_ok) {
+        st->cse_global_reuses++;
+      } else {
+        st->cse_local_reuses++;
+      }
+      if (plans[pi].commutative_pair) {
+        st->cse_commutative_reuses++;
+      }
+      if (c.tab.items[plans[pi].eid].op == LIR_LOAD_GLOBAL) {
+        st->cse_global_load_reuses++;
+      }
+    }
+  }
+  *out_changed = 1;
+  free(replace_temp);
+  free(insert_temp);
+  free(nop_mark);
+  free(claimed);
+  free(node_mark);
+  cse_plan_free(plans, n_plans);
+  free(leader_pos);
+  free(groups);
+  free(dom);
+  cse_ctx_free(&c);
+  lang_ssa_cfg_free(&cfg);
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Self tail-call elimination (-O2/-O3)                                   */
+/* ---------------------------------------------------------------------- */
+
+/* Stack net effect for a single instruction in a verified function. Returns
+ * 0 on success, -1 for an opcode shape the tail-call checker does not know. */
+static int opt_stack_effect(const LangIrInstr *in, int *out_pop,
+                            int *out_push) {
+  int pop = 0;
+  int push = 0;
+  switch (in->op) {
+    case LIR_NOP:
+    case LIR_LABEL:
+    case LIR_JMP:
+      break;
+    case LIR_PUSH_I32:
+    case LIR_PUSH_I64:
+    case LIR_PUSH_U32:
+    case LIR_PUSH_U64:
+    case LIR_PUSH_BOOL:
+    case LIR_PUSH_F64:
+    case LIR_PUSH_STR:
+    case LIR_FN_ADDR:
+    case LIR_LOAD_LOCAL:
+    case LIR_LOAD_GLOBAL:
+    case LIR_LADDR_LOCAL:
+    case LIR_LADDR_GLOBAL:
+      push = 1;
+      break;
+    case LIR_STORE_LOCAL:
+    case LIR_STORE_GLOBAL:
+    case LIR_POP:
+    case LIR_BOX_FREE:
+    case LIR_JZ:
+    case LIR_JNZ:
+      pop = 1;
+      break;
+    case LIR_DUP:
+      push = 1;
+      break;
+    case LIR_ARRAY_NEW:
+      pop = (int)in->a;
+      push = 1;
+      break;
+    case LIR_ARRAY_GET:
+    case LIR_STR_GET:
+    case LIR_BOX_SET:
+    case LIR_LARRAY_ADDR:
+    case LIR_PTR_STORE:
+    case LIR_VIEW_SET:
+    case LIR_VIEW_INDEX_ADDR:
+    case LIR_VIEW_INDEX_GET:
+      pop = 2;
+      push = 1;
+      break;
+    case LIR_ARRAY_SET:
+    case LIR_VIEW_INDEX_SET:
+      pop = 3;
+      push = 1;
+      break;
+    case LIR_STR_LEN:
+    case LIR_CAST:
+    case LIR_NEG:
+    case LIR_NOT:
+    case LIR_BITNOT:
+    case LIR_STRUCT_GET:
+    case LIR_ENUM_TAG:
+    case LIR_ENUM_PAYLOAD:
+    case LIR_BOX_GET:
+    case LIR_LFIELD_ADDR:
+    case LIR_PTR_LOAD:
+    case LIR_VIEW_NEW:
+    case LIR_VIEW_GET:
+    case LIR_VIEW_TARGET:
+      pop = 1;
+      push = 1;
+      break;
+    case LIR_BOX_NEW:
+      pop = 1;
+      push = 1;
+      break;
+    case LIR_ADD:
+    case LIR_SUB:
+    case LIR_MUL:
+    case LIR_DIV:
+    case LIR_MOD:
+    case LIR_BITAND:
+    case LIR_BITOR:
+    case LIR_BITXOR:
+    case LIR_SHL:
+    case LIR_SHR:
+    case LIR_EQ:
+    case LIR_NE:
+    case LIR_LT:
+    case LIR_LE:
+    case LIR_GT:
+    case LIR_GE:
+      pop = 2;
+      push = 1;
+      break;
+    case LIR_STRUCT_NEW:
+      pop = (int)in->a;
+      push = 1;
+      break;
+    case LIR_STRUCT_SET:
+      pop = 2;
+      push = 1;
+      break;
+    case LIR_ENUM_NEW:
+      pop = (int)in->b;
+      push = 1;
+      break;
+    case LIR_CALL:
+      pop = (int)in->b;
+      push = (in->type != LIR_T_VOID && in->type != LANG_IR_NO_INDEX) ? 1 : 0;
+      break;
+    case LIR_CALL_BUILTIN: {
+      pop = (int)in->b;
+      uint32_t rt = lang_ir_builtin_ret_type(in->a);
+      push = rt != LIR_T_VOID ? 1 : 0;
+      break;
+    }
+    case LIR_CALL_INDIRECT:
+      pop = (int)in->b + 1;
+      push = (in->type != LIR_T_VOID && in->type != LANG_IR_NO_INDEX) ? 1 : 0;
+      break;
+    case LIR_RET:
+      pop = (in->type != LIR_T_VOID && in->type != LANG_IR_NO_INDEX) ? 1 : 0;
+      break;
+    default:
+      return -1;
+  }
+  *out_pop = pop;
+  *out_push = push;
+  return 0;
+}
+
+static int self_tail_call_pass(const LangIrModule *mod, size_t fi,
+                               LangIrFunction *fn, LangIrOptimizeStats *st) {
+  size_t n = fn->n_instrs;
+  if (fn->is_extern || n < 2u) {
+    return 0;
+  }
+  unsigned char *call_pos = (unsigned char *)calloc(n, 1u);
+  size_t *ret_pos = (size_t *)malloc(n * sizeof(size_t));
+  unsigned char *skip = (unsigned char *)calloc(n, 1u);
+  if (call_pos == NULL || ret_pos == NULL || skip == NULL) {
+    free(call_pos);
+    free(ret_pos);
+    free(skip);
+    return -1;
+  }
+  size_t n_candidates = 0;
+  for (size_t i = 0; i + 1u < n; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if (in->op != LIR_CALL || in->a != (uint32_t)fi ||
+        in->b != (uint32_t)fn->n_params || in->type != fn->ret_type) {
+      continue;
+    }
+    size_t j = i + 1u;
+    while (j < n && fn->instrs[j].op == LIR_NOP) {
+      j++;
+    }
+    if (j >= n || fn->instrs[j].op != LIR_RET ||
+        fn->instrs[j].type != fn->ret_type) {
+      continue;
+    }
+    /* Only a pure NOP run may separate the call from its return. */
+    int ok = 1;
+    for (size_t k = i + 1u; k < j; k++) {
+      if (fn->instrs[k].op != LIR_NOP) {
+        ok = 0;
+        break;
+      }
+    }
+    if (!ok) {
+      continue;
+    }
+    call_pos[i] = 1u;
+    ret_pos[n_candidates] = j;
+    n_candidates++;
+    /* Mark the span [i, j] as replaced; later scanning skips it. */
+    for (size_t k = i; k <= j; k++) {
+      skip[k] = 1u;
+    }
+    i = j;
+  }
+  if (n_candidates == 0u) {
+    free(call_pos);
+    free(ret_pos);
+    free(skip);
+    return 0;
+  }
+  /* Verify every tail call occurs with exactly the argument stack above the
+   * function's stack base so the loop header can be entered with depth 0. */
+  LangSsaCfg cfg;
+  LangIrIssueList tmp_issues;
+  memset(&cfg, 0, sizeof(cfg));
+  lang_ir_issues_init(&tmp_issues);
+  if (lang_ssa_build_cfg(mod, fi, &cfg, &tmp_issues) != 0 ||
+      lang_ssa_validate_cfg(mod, &cfg, &tmp_issues) != 0) {
+    lang_ir_issues_free(&tmp_issues);
+    lang_ssa_cfg_free(&cfg);
+    free(call_pos);
+    free(ret_pos);
+    free(skip);
+    return -1;
+  }
+  lang_ir_issues_free(&tmp_issues);
+  int valid = 1;
+  size_t scan_i = 0;
+  for (size_t c = 0; c < n_candidates && valid; c++) {
+    size_t ci = SIZE_MAX;
+    for (size_t i = scan_i; i < n; i++) {
+      if (call_pos[i]) {
+        ci = i;
+        break;
+      }
+    }
+    if (ci == SIZE_MAX) {
+      valid = 0;
+      break;
+    }
+    size_t cj = ci + 1u;
+    while (cj < n && fn->instrs[cj].op == LIR_NOP) {
+      cj++;
+    }
+    if (cj != ret_pos[c]) {
+      valid = 0;
+      break;
+    }
+    scan_i = ret_pos[c] + 1u;
+    uint32_t bid = UINT32_MAX;
+    for (size_t b = 0; b < cfg.n_blocks; b++) {
+      const LangSsaCfgBlock *blk = &cfg.blocks[b];
+      if (blk->reachable && ci >= blk->start && ci < blk->end) {
+        bid = (uint32_t)b;
+        break;
+      }
+    }
+    if (bid == UINT32_MAX) {
+      valid = 0;
+      break;
+    }
+    const LangSsaCfgBlock *blk = &cfg.blocks[bid];
+    size_t depth = blk->entry_depth;
+    for (size_t p = blk->start; p <= ci; p++) {
+      const LangIrInstr *in = &fn->instrs[p];
+      if (in->op == LIR_NOP || in->op == LIR_LABEL) {
+        continue;
+      }
+      int pop = 0;
+      int push = 0;
+      if (opt_stack_effect(in, &pop, &push) != 0) {
+        valid = 0;
+        break;
+      }
+      if (p == ci) {
+        if (depth != fn->n_params) {
+          valid = 0;
+        }
+        break;
+      }
+      if ((size_t)pop > depth) {
+        valid = 0;
+        break;
+      }
+      depth = depth - (size_t)pop + (size_t)push;
+    }
+  }
+  lang_ssa_cfg_free(&cfg);
+  if (!valid) {
+    free(call_pos);
+    free(ret_pos);
+    free(skip);
+    return 0; /* not eligible; keep original recursion unchanged */
+  }
+  uint32_t loop_label = fn->n_labels;
+  size_t n_params = fn->n_params;
+  size_t added_label = 1u;
+  size_t added_stores = 0u;
+  size_t added_jumps = 0u;
+  for (size_t i = 0; i < n; i++) {
+    if (call_pos[i]) {
+      added_stores += n_params;
+      added_jumps += 1u;
+    }
+  }
+  size_t removed = 0u;
+  for (size_t i = 0; i < n; i++) {
+    if (skip[i]) {
+      removed++;
+    }
+  }
+  if (n - removed > SIZE_MAX - added_label - added_stores - added_jumps) {
+    free(call_pos);
+    free(ret_pos);
+    free(skip);
+    return -1;
+  }
+  size_t new_n = n - removed + added_label + added_stores + added_jumps;
+  LangIrInstr *ni = (LangIrInstr *)malloc(new_n * sizeof(LangIrInstr));
+  if (ni == NULL) {
+    free(call_pos);
+    free(ret_pos);
+    free(skip);
+    return -1;
+  }
+  size_t outn = 0;
+  LangIrInstr loop_lbl;
+  memset(&loop_lbl, 0, sizeof(loop_lbl));
+  loop_lbl.op = LIR_LABEL;
+  loop_lbl.type = LANG_IR_NO_INDEX;
+  loop_lbl.a = loop_label;
+  ni[outn++] = loop_lbl;
+  for (size_t i = 0; i < n; i++) {
+    if (call_pos[i]) {
+      const LangIrInstr *call = &fn->instrs[i];
+      for (size_t k = n_params; k > 0u; k--) {
+        LangIrInstr st_i;
+        memset(&st_i, 0, sizeof(st_i));
+        st_i.op = LIR_STORE_LOCAL;
+        st_i.type = fn->param_types[k - 1u];
+        st_i.a = (uint32_t)(k - 1u);
+        st_i.line = call->line;
+        st_i.col = call->col;
+        ni[outn++] = st_i;
+      }
+      LangIrInstr jmp;
+      memset(&jmp, 0, sizeof(jmp));
+      jmp.op = LIR_JMP;
+      jmp.type = LANG_IR_NO_INDEX;
+      jmp.a = loop_label;
+      jmp.line = call->line;
+      jmp.col = call->col;
+      ni[outn++] = jmp;
+      continue;
+    }
+    if (skip[i]) {
+      continue;
+    }
+    ni[outn++] = fn->instrs[i];
+  }
+  if (outn != new_n) {
+    free(ni);
+    free(call_pos);
+    free(ret_pos);
+    free(skip);
+    return -1;
+  }
+  free(fn->instrs);
+  fn->instrs = ni;
+  fn->n_instrs = new_n;
+  fn->n_labels++;
+  if (st != NULL) {
+    st->self_tail_calls += n_candidates;
+  }
+  free(call_pos);
+  free(ret_pos);
+  free(skip);
+  return 1;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Direct/mutual tail-call trampoline (-O2/-O3)                           */
+/* ---------------------------------------------------------------------- */
+
+/* A direct tail call `CALL g(...); RET` between distinct functions is
+ * lowered without adding a target-specific tail-call ABI. Each function that
+ * participates in a tail-call edge keeps its original name and signature as a
+ * wrapper. Its body moves to a new internal function that receives pointers
+ * to a per-invocation state record (one local per field in the wrapper) and
+ * returns an i32 status: 0 with the result stored in the state record, or 1
+ * with a new target/arguments stored there. The wrapper loops calling the
+ * selected internal function until one returns status 0. State lives in the
+ * wrapper's stack frame, so recursion through normal calls is reentrant and
+ * deep mutual tail recursion runs in constant stack space on every backend
+ * that consumes the shared IR (the AST VM already executes source directly).
+ *
+ * Only sites whose CFG stack depth is exactly the callee argument count and
+ * whose intervening instructions are all NOPs are candidates, matching the
+ * self-tail pass. Defer/drop cleanup emitted before RET is therefore never
+ * crossed, and argument evaluation order/traps stay at the original site. */
+
+typedef struct TailSite {
+  size_t call_pos;
+  size_t ret_pos;
+  uint32_t callee;
+} TailSite;
+
+typedef struct TailSiteList {
+  TailSite *items;
+  size_t count;
+  size_t cap;
+} TailSiteList;
+
+typedef struct TailBuf {
+  LangIrInstr *items;
+  size_t count;
+  size_t cap;
+} TailBuf;
+
+static int tail_buf_push(TailBuf *b, const LangIrInstr *in) {
+  if (b->count == b->cap) {
+    size_t nc = b->cap == 0u ? 64u : b->cap * 2u;
+    if (nc > SIZE_MAX / sizeof(LangIrInstr)) {
+      return -1;
+    }
+    LangIrInstr *grown =
+        (LangIrInstr *)realloc(b->items, nc * sizeof(LangIrInstr));
+    if (grown == NULL) {
+      return -1;
+    }
+    b->items = grown;
+    b->cap = nc;
+  }
+  b->items[b->count++] = *in;
+  return 0;
+}
+
+static void tail_ins_init(LangIrInstr *in, LangIrOp op, uint32_t type,
+                          uint32_t a, uint32_t b, uint32_t line,
+                          uint32_t col) {
+  memset(in, 0, sizeof(*in));
+  in->op = op;
+  in->type = type;
+  in->a = a;
+  in->b = b;
+  in->line = line;
+  in->col = col;
+}
+
+static int tail_site_list_push(TailSiteList *l, const TailSite *s) {
+  if (l->count == l->cap) {
+    size_t nc = l->cap == 0u ? 8u : l->cap * 2u;
+    if (nc > SIZE_MAX / sizeof(TailSite)) {
+      return -1;
+    }
+    TailSite *grown = (TailSite *)realloc(l->items, nc * sizeof(TailSite));
+    if (grown == NULL) {
+      return -1;
+    }
+    l->items = grown;
+    l->cap = nc;
+  }
+  l->items[l->count++] = *s;
+  return 0;
+}
+
+static size_t tail_find_site(const TailSiteList *l, size_t pos) {
+  for (size_t i = 0; i < l->count; i++) {
+    if (l->items[i].call_pos == pos) {
+      return i;
+    }
+  }
+  return SIZE_MAX;
+}
+
+static int tail_collect_sites(const LangIrModule *mod, size_t fi,
+                              const LangIrFunction *fn,
+                              TailSiteList *out) {
+  memset(out, 0, sizeof(*out));
+  size_t n = fn->n_instrs;
+  if (fn->is_extern || n < 2u) {
+    return 0;
+  }
+  unsigned char *call_pos = (unsigned char *)calloc(n, 1u);
+  if (call_pos == NULL) {
+    return -1;
+  }
+  for (size_t i = 0; i + 1u < n; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if (in->op != LIR_CALL) {
+      continue;
+    }
+    if (in->a >= mod->n_funcs || in->a == (uint32_t)fi) {
+      continue;
+    }
+    const LangIrFunction *callee = &mod->funcs[in->a];
+    if (callee->is_extern) {
+      continue;
+    }
+    if (in->type != callee->ret_type ||
+        in->type != fn->ret_type ||
+        in->b != (uint32_t)callee->n_params) {
+      continue;
+    }
+    size_t j = i + 1u;
+    while (j < n && fn->instrs[j].op == LIR_NOP) {
+      j++;
+    }
+    if (j >= n || fn->instrs[j].op != LIR_RET ||
+        fn->instrs[j].type != fn->ret_type) {
+      continue;
+    }
+    call_pos[i] = 1u;
+    TailSite site;
+    site.call_pos = i;
+    site.ret_pos = j;
+    site.callee = in->a;
+    if (tail_site_list_push(out, &site) != 0) {
+      free(call_pos);
+      free(out->items);
+      memset(out, 0, sizeof(*out));
+      return -1;
+    }
+    i = j;
+  }
+  if (out->count == 0u) {
+    free(call_pos);
+    return 0;
+  }
+  /* Validate stack depth at each call site with the shared CFG builder. */
+  LangSsaCfg cfg;
+  LangIrIssueList tmp;
+  memset(&cfg, 0, sizeof(cfg));
+  lang_ir_issues_init(&tmp);
+  if (lang_ssa_build_cfg(mod, fi, &cfg, &tmp) != 0 ||
+      lang_ssa_validate_cfg(mod, &cfg, &tmp) != 0) {
+    lang_ir_issues_free(&tmp);
+    lang_ssa_cfg_free(&cfg);
+    free(call_pos);
+    free(out->items);
+    memset(out, 0, sizeof(*out));
+    return -1;
+  }
+  lang_ir_issues_free(&tmp);
+  size_t kept = 0;
+  for (size_t s = 0; s < out->count; s++) {
+    const TailSite *site = &out->items[s];
+    const LangIrFunction *callee = &mod->funcs[site->callee];
+    uint32_t bid = UINT32_MAX;
+    for (size_t b = 0; b < cfg.n_blocks; b++) {
+      const LangSsaCfgBlock *blk = &cfg.blocks[b];
+      if (blk->reachable && site->call_pos >= blk->start &&
+          site->call_pos < blk->end) {
+        bid = (uint32_t)b;
+        break;
+      }
+    }
+    if (bid == UINT32_MAX) {
+      continue;
+    }
+    const LangSsaCfgBlock *blk = &cfg.blocks[bid];
+    size_t depth = blk->entry_depth;
+    int ok = 1;
+    for (size_t p = blk->start; p <= site->call_pos; p++) {
+      const LangIrInstr *in = &fn->instrs[p];
+      if (in->op == LIR_NOP || in->op == LIR_LABEL) {
+        continue;
+      }
+      int pop = 0;
+      int push = 0;
+      if (opt_stack_effect(in, &pop, &push) != 0) {
+        ok = 0;
+        break;
+      }
+      if (p == site->call_pos) {
+        if (depth != callee->n_params) {
+          ok = 0;
+        }
+        break;
+      }
+      if ((size_t)pop > depth) {
+        ok = 0;
+        break;
+      }
+      depth = depth - (size_t)pop + (size_t)push;
+    }
+    if (ok) {
+      out->items[kept++] = *site;
+    }
+  }
+  out->count = kept;
+  lang_ssa_cfg_free(&cfg);
+  free(call_pos);
+  if (kept == 0u) {
+    free(out->items);
+    memset(out, 0, sizeof(*out));
+  }
+  return 0;
+}
+
+/* Build one internal function body from original function `fi` in a group.
+ * `field_base` gives the state field offset for each member's parameter list;
+ * `group_pos` maps original function index to dense trampoline target id;
+ * `internal_idx` maps original function index to the appended function index.
+ * Returns 0 on success, -1 on allocation failure. */
+static int tail_build_internal(const LangIrModule *mod, size_t fi,
+                               const TailSiteList *sites,
+                               const size_t *field_base,
+                               const size_t *group_pos, size_t n_fields,
+                               size_t result_field, LangIrFunction *out) {
+  const LangIrFunction *fn = &mod->funcs[fi];
+  size_t g = group_pos[fi];
+  size_t old_nl = fn->n_locals;
+  size_t n_sites = sites->count;
+  size_t n_arg_temps = 0;
+  for (size_t s = 0; s < n_sites; s++) {
+    n_arg_temps += mod->funcs[sites->items[s].callee].n_params;
+  }
+  size_t has_ret = fn->ret_type != LIR_T_VOID ? 1u : 0u;
+  if (n_fields > SIZE_MAX - old_nl || n_fields + old_nl > SIZE_MAX - n_arg_temps ||
+      n_fields + old_nl + n_arg_temps > SIZE_MAX - has_ret) {
+    return -1;
+  }
+  size_t n_locals = n_fields + old_nl + n_arg_temps + has_ret;
+  LangIrFunction tmp;
+  memset(&tmp, 0, sizeof(tmp));
+  tmp.is_extern = 0;
+  tmp.ret_type = LIR_T_I32;
+  tmp.decl_line = fn->decl_line;
+  tmp.n_params = n_fields;
+  tmp.n_labels = fn->n_labels;
+  char namebuf[96];
+  (void)snprintf(namebuf, sizeof(namebuf), "$tail$%zu", fi);
+  tmp.name = inline_strdup(namebuf);
+  tmp.param_types =
+      (uint32_t *)malloc((n_fields == 0u ? 1u : n_fields) * sizeof(uint32_t));
+  tmp.locals =
+      (LangIrLocal *)malloc((n_locals == 0u ? 1u : n_locals) * sizeof(LangIrLocal));
+  if (tmp.name == NULL || tmp.param_types == NULL || tmp.locals == NULL) {
+    free(tmp.name);
+    free(tmp.param_types);
+    free(tmp.locals);
+    return -1;
+  }
+  for (size_t k = 0; k < n_fields; k++) {
+    tmp.param_types[k] = LIR_T_I64;
+    char lb[48];
+    (void)snprintf(lb, sizeof(lb), "$tail_p%zu", k);
+    tmp.locals[k].name = inline_strdup(lb);
+    tmp.locals[k].type = LIR_T_I64;
+    if (tmp.locals[k].name == NULL) {
+      for (size_t j = 0; j < k; j++) {
+        free(tmp.locals[j].name);
+      }
+      free(tmp.name);
+      free(tmp.param_types);
+      free(tmp.locals);
+      return -1;
+    }
+  }
+  for (size_t l = 0; l < old_nl; l++) {
+    tmp.locals[n_fields + l].name = inline_strdup(fn->locals[l].name);
+    tmp.locals[n_fields + l].type = fn->locals[l].type;
+    if (tmp.locals[n_fields + l].name == NULL) {
+      for (size_t j = 0; j < n_fields + l; j++) {
+        free(tmp.locals[j].name);
+      }
+      free(tmp.name);
+      free(tmp.param_types);
+      free(tmp.locals);
+      return -1;
+    }
+  }
+  size_t temp_cursor = n_fields + old_nl;
+  size_t *site_temp = (size_t *)malloc((n_sites == 0u ? 1u : n_sites) *
+                                       sizeof(size_t));
+  if (site_temp == NULL) {
+    for (size_t j = 0; j < n_fields + old_nl; j++) {
+      free(tmp.locals[j].name);
+    }
+    free(tmp.name);
+    free(tmp.param_types);
+    free(tmp.locals);
+    return -1;
+  }
+  for (size_t s = 0; s < n_sites; s++) {
+    site_temp[s] = temp_cursor;
+    const LangIrFunction *callee = &mod->funcs[sites->items[s].callee];
+    for (size_t k = 0; k < callee->n_params; k++) {
+      char lb[64];
+      (void)snprintf(lb, sizeof(lb), "$tail_a%zu_%zu", s, k);
+      tmp.locals[temp_cursor].name = inline_strdup(lb);
+      tmp.locals[temp_cursor].type = callee->param_types[k];
+      if (tmp.locals[temp_cursor].name == NULL) {
+        for (size_t j = 0; j < temp_cursor; j++) {
+          free(tmp.locals[j].name);
+        }
+        free(site_temp);
+        free(tmp.name);
+        free(tmp.param_types);
+        free(tmp.locals);
+        return -1;
+      }
+      temp_cursor++;
+    }
+  }
+  size_t ret_temp = SIZE_MAX;
+  if (has_ret) {
+    ret_temp = temp_cursor++;
+    tmp.locals[ret_temp].name = inline_strdup("$tail_r");
+    tmp.locals[ret_temp].type = fn->ret_type;
+    if (tmp.locals[ret_temp].name == NULL) {
+      for (size_t j = 0; j < ret_temp; j++) {
+        free(tmp.locals[j].name);
+      }
+      free(site_temp);
+      free(tmp.name);
+      free(tmp.param_types);
+      free(tmp.locals);
+      return -1;
+    }
+  }
+  tmp.n_locals = n_locals;
+
+  TailBuf buf;
+  memset(&buf, 0, sizeof(buf));
+  int oom = 0;
+  LangIrInstr ins;
+  /* Load this function's parameters out of the state record. */
+  for (size_t p = 0; p < fn->n_params && !oom; p++) {
+    size_t field = field_base[g] + p;
+    tail_ins_init(&ins, LIR_LOAD_LOCAL, LIR_T_I64, (uint32_t)field,
+                  LANG_IR_NO_INDEX, 0, 0);
+    oom = tail_buf_push(&buf, &ins) != 0;
+    if (oom) {
+      break;
+    }
+    tail_ins_init(&ins, LIR_PTR_LOAD, fn->param_types[p], LANG_IR_NO_INDEX,
+                  LANG_IR_NO_INDEX, 0, 0);
+    oom = tail_buf_push(&buf, &ins) != 0;
+    if (oom) {
+      break;
+    }
+    tail_ins_init(&ins, LIR_STORE_LOCAL, fn->param_types[p],
+                  (uint32_t)(n_fields + p), LANG_IR_NO_INDEX, 0, 0);
+    oom = tail_buf_push(&buf, &ins) != 0;
+  }
+  for (size_t i = 0; i < fn->n_instrs && !oom;) {
+    const LangIrInstr *orig = &fn->instrs[i];
+    size_t si = orig->op == LIR_CALL ? tail_find_site(sites, i) : SIZE_MAX;
+    if (si != SIZE_MAX) {
+      const TailSite *site = &sites->items[si];
+      const LangIrFunction *callee = &mod->funcs[site->callee];
+      size_t cg = group_pos[site->callee];
+      size_t nargs = callee->n_params;
+      for (size_t k = nargs; k > 0; k--) {
+        tail_ins_init(&ins, LIR_STORE_LOCAL, callee->param_types[k - 1u],
+                      (uint32_t)(site_temp[si] + k - 1u), LANG_IR_NO_INDEX,
+                      orig->line, orig->col);
+        oom = tail_buf_push(&buf, &ins) != 0;
+        if (oom) {
+          break;
+        }
+      }
+      if (!oom) {
+        tail_ins_init(&ins, LIR_LOAD_LOCAL, LIR_T_I64, 0u, LANG_IR_NO_INDEX,
+                      orig->line, orig->col);
+        oom = tail_buf_push(&buf, &ins) != 0;
+      }
+      if (!oom) {
+        tail_ins_init(&ins, LIR_PUSH_I32, LIR_T_I32, LANG_IR_NO_INDEX,
+                      LANG_IR_NO_INDEX, orig->line, orig->col);
+        ins.i64 = (int64_t)cg;
+        oom = tail_buf_push(&buf, &ins) != 0;
+      }
+      if (!oom) {
+        tail_ins_init(&ins, LIR_PTR_STORE, LIR_T_I32, LANG_IR_NO_INDEX,
+                      LANG_IR_NO_INDEX, orig->line, orig->col);
+        oom = tail_buf_push(&buf, &ins) != 0;
+      }
+      if (!oom) {
+        tail_ins_init(&ins, LIR_POP, LANG_IR_NO_INDEX, LANG_IR_NO_INDEX,
+                      LANG_IR_NO_INDEX, orig->line, orig->col);
+        oom = tail_buf_push(&buf, &ins) != 0;
+      }
+      for (size_t k = 0; k < nargs && !oom; k++) {
+        size_t field = field_base[cg] + k;
+        tail_ins_init(&ins, LIR_LOAD_LOCAL, LIR_T_I64, (uint32_t)field,
+                      LANG_IR_NO_INDEX, orig->line, orig->col);
+        oom = tail_buf_push(&buf, &ins) != 0;
+        if (oom) {
+          break;
+        }
+        tail_ins_init(&ins, LIR_LOAD_LOCAL, callee->param_types[k],
+                      (uint32_t)(site_temp[si] + k), LANG_IR_NO_INDEX,
+                      orig->line, orig->col);
+        oom = tail_buf_push(&buf, &ins) != 0;
+        if (oom) {
+          break;
+        }
+        tail_ins_init(&ins, LIR_PTR_STORE, callee->param_types[k],
+                      LANG_IR_NO_INDEX, LANG_IR_NO_INDEX, orig->line,
+                      orig->col);
+        oom = tail_buf_push(&buf, &ins) != 0;
+        if (oom) {
+          break;
+        }
+        tail_ins_init(&ins, LIR_POP, LANG_IR_NO_INDEX, LANG_IR_NO_INDEX,
+                      LANG_IR_NO_INDEX, orig->line, orig->col);
+        oom = tail_buf_push(&buf, &ins) != 0;
+      }
+      if (!oom) {
+        tail_ins_init(&ins, LIR_PUSH_I32, LIR_T_I32, LANG_IR_NO_INDEX,
+                      LANG_IR_NO_INDEX, orig->line, orig->col);
+        ins.i64 = 1;
+        oom = tail_buf_push(&buf, &ins) != 0;
+      }
+      if (!oom) {
+        tail_ins_init(&ins, LIR_RET, LIR_T_I32, LANG_IR_NO_INDEX,
+                      LANG_IR_NO_INDEX, orig->line, orig->col);
+        oom = tail_buf_push(&buf, &ins) != 0;
+      }
+      i = site->ret_pos + 1u;
+      continue;
+    }
+    if (orig->op == LIR_RET) {
+      if (fn->ret_type == LIR_T_VOID) {
+        tail_ins_init(&ins, LIR_PUSH_I32, LIR_T_I32, LANG_IR_NO_INDEX,
+                      LANG_IR_NO_INDEX, orig->line, orig->col);
+        ins.i64 = 0;
+        oom = tail_buf_push(&buf, &ins) != 0;
+        if (!oom) {
+          tail_ins_init(&ins, LIR_RET, LIR_T_I32, LANG_IR_NO_INDEX,
+                        LANG_IR_NO_INDEX, orig->line, orig->col);
+          oom = tail_buf_push(&buf, &ins) != 0;
+        }
+      } else {
+        tail_ins_init(&ins, LIR_STORE_LOCAL, fn->ret_type,
+                      (uint32_t)ret_temp, LANG_IR_NO_INDEX, orig->line,
+                      orig->col);
+        oom = tail_buf_push(&buf, &ins) != 0;
+        if (!oom) {
+          tail_ins_init(&ins, LIR_LOAD_LOCAL, LIR_T_I64,
+                        (uint32_t)result_field, LANG_IR_NO_INDEX, orig->line,
+                        orig->col);
+          oom = tail_buf_push(&buf, &ins) != 0;
+        }
+        if (!oom) {
+          tail_ins_init(&ins, LIR_LOAD_LOCAL, fn->ret_type,
+                        (uint32_t)ret_temp, LANG_IR_NO_INDEX, orig->line,
+                        orig->col);
+          oom = tail_buf_push(&buf, &ins) != 0;
+        }
+        if (!oom) {
+          tail_ins_init(&ins, LIR_PTR_STORE, fn->ret_type, LANG_IR_NO_INDEX,
+                        LANG_IR_NO_INDEX, orig->line, orig->col);
+          oom = tail_buf_push(&buf, &ins) != 0;
+        }
+        if (!oom) {
+          tail_ins_init(&ins, LIR_POP, LANG_IR_NO_INDEX, LANG_IR_NO_INDEX,
+                        LANG_IR_NO_INDEX, orig->line, orig->col);
+          oom = tail_buf_push(&buf, &ins) != 0;
+        }
+        if (!oom) {
+          tail_ins_init(&ins, LIR_PUSH_I32, LIR_T_I32, LANG_IR_NO_INDEX,
+                        LANG_IR_NO_INDEX, orig->line, orig->col);
+          ins.i64 = 0;
+          oom = tail_buf_push(&buf, &ins) != 0;
+        }
+        if (!oom) {
+          tail_ins_init(&ins, LIR_RET, LIR_T_I32, LANG_IR_NO_INDEX,
+                        LANG_IR_NO_INDEX, orig->line, orig->col);
+          oom = tail_buf_push(&buf, &ins) != 0;
+        }
+      }
+      i++;
+      continue;
+    }
+    LangIrInstr copy = *orig;
+    if (copy.op == LIR_LOAD_LOCAL || copy.op == LIR_STORE_LOCAL ||
+        copy.op == LIR_LADDR_LOCAL) {
+      copy.a = (uint32_t)(n_fields + copy.a);
+    }
+    oom = tail_buf_push(&buf, &copy) != 0;
+    i++;
+  }
+  free(site_temp);
+  if (oom || buf.count == 0u) {
+    free(buf.items);
+    for (size_t j = 0; j < n_locals; j++) {
+      free(tmp.locals[j].name);
+    }
+    free(tmp.name);
+    free(tmp.param_types);
+    free(tmp.locals);
+    return -1;
+  }
+  tmp.instrs = buf.items;
+  tmp.n_instrs = buf.count;
+  *out = tmp;
+  return 0;
+}
+
+static int tail_build_wrapper(const LangIrModule *mod, size_t fi,
+                              const size_t *members, size_t n_members,
+                              const size_t *field_base, size_t n_fields,
+                              const size_t *group_pos,
+                              const size_t *internal_idx,
+                              size_t result_field, LangIrFunction *out) {
+  const LangIrFunction *fn = &mod->funcs[fi];
+  size_t g = group_pos[fi];
+  size_t state_base = fn->n_params;
+  if (state_base > SIZE_MAX - n_fields) {
+    return -1;
+  }
+  size_t n_locals = state_base + n_fields;
+  LangIrFunction tmp;
+  memset(&tmp, 0, sizeof(tmp));
+  tmp.is_extern = 0;
+  tmp.ret_type = fn->ret_type;
+  tmp.decl_line = fn->decl_line;
+  tmp.n_params = fn->n_params;
+  tmp.name = inline_strdup(fn->name);
+  tmp.param_types =
+      (uint32_t *)malloc((fn->n_params == 0u ? 1u : fn->n_params) *
+                         sizeof(uint32_t));
+  tmp.locals =
+      (LangIrLocal *)malloc((n_locals == 0u ? 1u : n_locals) * sizeof(LangIrLocal));
+  if (tmp.name == NULL || tmp.param_types == NULL || tmp.locals == NULL) {
+    free(tmp.name);
+    free(tmp.param_types);
+    free(tmp.locals);
+    return -1;
+  }
+  for (size_t p = 0; p < fn->n_params; p++) {
+    tmp.param_types[p] = fn->param_types[p];
+    tmp.locals[p].name = inline_strdup(fn->locals[p].name);
+    tmp.locals[p].type = fn->param_types[p];
+    if (tmp.locals[p].name == NULL) {
+      for (size_t j = 0; j < p; j++) {
+        free(tmp.locals[j].name);
+      }
+      free(tmp.name);
+      free(tmp.param_types);
+      free(tmp.locals);
+      return -1;
+    }
+  }
+  for (size_t k = 0; k < n_fields; k++) {
+    uint32_t ft = LIR_T_I64;
+    if (k == 0u) {
+      ft = LIR_T_I32;
+    } else if (k == result_field) {
+      ft = fn->ret_type;
+    } else {
+      size_t pos = 1u;
+      for (size_t h = 0; h < n_members; h++) {
+        const LangIrFunction *mf = &mod->funcs[members[h]];
+        if (k >= pos && k < pos + mf->n_params) {
+          ft = mf->param_types[k - pos];
+          break;
+        }
+        pos += mf->n_params;
+      }
+    }
+    char lb[48];
+    (void)snprintf(lb, sizeof(lb), "$tail_s%zu", k);
+    tmp.locals[state_base + k].name = inline_strdup(lb);
+    tmp.locals[state_base + k].type = ft;
+    if (tmp.locals[state_base + k].name == NULL) {
+      for (size_t j = 0; j < state_base + k; j++) {
+        free(tmp.locals[j].name);
+      }
+      free(tmp.name);
+      free(tmp.param_types);
+      free(tmp.locals);
+      return -1;
+    }
+  }
+  tmp.n_locals = n_locals;
+  tmp.n_labels = (uint32_t)(n_members + 1u);
+  TailBuf buf;
+  memset(&buf, 0, sizeof(buf));
+  int oom = 0;
+  LangIrInstr ins;
+  /* Copy original parameters into this member's state fields. */
+  for (size_t p = 0; p < fn->n_params && !oom; p++) {
+    size_t field = field_base[g] + p;
+    tail_ins_init(&ins, LIR_LOAD_LOCAL, fn->param_types[p], (uint32_t)p,
+                  LANG_IR_NO_INDEX, 0, 0);
+    oom = tail_buf_push(&buf, &ins) != 0;
+    if (oom) {
+      break;
+    }
+    tail_ins_init(&ins, LIR_STORE_LOCAL, fn->param_types[p],
+                  (uint32_t)(state_base + field), LANG_IR_NO_INDEX, 0, 0);
+    oom = tail_buf_push(&buf, &ins) != 0;
+  }
+  if (!oom) {
+    tail_ins_init(&ins, LIR_PUSH_I32, LIR_T_I32, LANG_IR_NO_INDEX,
+                  LANG_IR_NO_INDEX, 0, 0);
+    ins.i64 = (int64_t)g;
+    oom = tail_buf_push(&buf, &ins) != 0;
+  }
+  if (!oom) {
+    tail_ins_init(&ins, LIR_STORE_LOCAL, LIR_T_I32, (uint32_t)state_base,
+                  LANG_IR_NO_INDEX, 0, 0);
+    oom = tail_buf_push(&buf, &ins) != 0;
+  }
+  if (!oom) {
+    tail_ins_init(&ins, LIR_LABEL, LANG_IR_NO_INDEX, 0u, LANG_IR_NO_INDEX, 0,
+                  0);
+    oom = tail_buf_push(&buf, &ins) != 0;
+  }
+  uint32_t loop_label = 0u;
+  uint32_t done_label = (uint32_t)n_members;
+  for (size_t h = 0; h < n_members && !oom; h++) {
+    if (h + 1u < n_members) {
+      tail_ins_init(&ins, LIR_LOAD_LOCAL, LIR_T_I32, (uint32_t)state_base,
+                    LANG_IR_NO_INDEX, 0, 0);
+      oom = tail_buf_push(&buf, &ins) != 0;
+      if (oom) {
+        break;
+      }
+      tail_ins_init(&ins, LIR_PUSH_I32, LIR_T_I32, LANG_IR_NO_INDEX,
+                    LANG_IR_NO_INDEX, 0, 0);
+      ins.i64 = (int64_t)h;
+      oom = tail_buf_push(&buf, &ins) != 0;
+      if (oom) {
+        break;
+      }
+      tail_ins_init(&ins, LIR_EQ, LIR_T_I32, LANG_IR_NO_INDEX,
+                    LANG_IR_NO_INDEX, 0, 0);
+      oom = tail_buf_push(&buf, &ins) != 0;
+      if (oom) {
+        break;
+      }
+      tail_ins_init(&ins, LIR_JZ, LANG_IR_NO_INDEX,
+                    (uint32_t)(1u + h), LANG_IR_NO_INDEX, 0, 0);
+      oom = tail_buf_push(&buf, &ins) != 0;
+      if (oom) {
+        break;
+      }
+    }
+    for (size_t k = 0; k < n_fields; k++) {
+      tail_ins_init(&ins, LIR_LADDR_LOCAL, LIR_T_I64,
+                    (uint32_t)(state_base + k), LANG_IR_NO_INDEX, 0, 0);
+      oom = tail_buf_push(&buf, &ins) != 0;
+      if (oom) {
+        break;
+      }
+    }
+    if (oom) {
+      break;
+    }
+    tail_ins_init(&ins, LIR_CALL, LIR_T_I32,
+                  (uint32_t)internal_idx[members[h]], (uint32_t)n_fields, 0,
+                  0);
+    oom = tail_buf_push(&buf, &ins) != 0;
+    if (oom) {
+      break;
+    }
+    tail_ins_init(&ins, LIR_PUSH_I32, LIR_T_I32, LANG_IR_NO_INDEX,
+                  LANG_IR_NO_INDEX, 0, 0);
+    ins.i64 = 0;
+    oom = tail_buf_push(&buf, &ins) != 0;
+    if (oom) {
+      break;
+    }
+    tail_ins_init(&ins, LIR_EQ, LIR_T_I32, LANG_IR_NO_INDEX,
+                  LANG_IR_NO_INDEX, 0, 0);
+    oom = tail_buf_push(&buf, &ins) != 0;
+    if (oom) {
+      break;
+    }
+    tail_ins_init(&ins, LIR_JNZ, LANG_IR_NO_INDEX, done_label,
+                  LANG_IR_NO_INDEX, 0, 0);
+    oom = tail_buf_push(&buf, &ins) != 0;
+    if (oom) {
+      break;
+    }
+    tail_ins_init(&ins, LIR_JMP, LANG_IR_NO_INDEX, loop_label,
+                  LANG_IR_NO_INDEX, 0, 0);
+    oom = tail_buf_push(&buf, &ins) != 0;
+    if (oom) {
+      break;
+    }
+    if (h + 1u < n_members) {
+      tail_ins_init(&ins, LIR_LABEL, LANG_IR_NO_INDEX, (uint32_t)(1u + h),
+                    LANG_IR_NO_INDEX, 0, 0);
+      oom = tail_buf_push(&buf, &ins) != 0;
+    }
+  }
+  if (!oom) {
+    tail_ins_init(&ins, LIR_LABEL, LANG_IR_NO_INDEX, done_label,
+                  LANG_IR_NO_INDEX, 0, 0);
+    oom = tail_buf_push(&buf, &ins) != 0;
+  }
+  if (!oom) {
+    if (fn->ret_type == LIR_T_VOID) {
+      tail_ins_init(&ins, LIR_RET, LIR_T_VOID, LANG_IR_NO_INDEX,
+                    LANG_IR_NO_INDEX, 0, 0);
+      oom = tail_buf_push(&buf, &ins) != 0;
+    } else {
+      tail_ins_init(&ins, LIR_LADDR_LOCAL, LIR_T_I64,
+                    (uint32_t)(state_base + result_field), LANG_IR_NO_INDEX,
+                    0, 0);
+      oom = tail_buf_push(&buf, &ins) != 0;
+      if (!oom) {
+        tail_ins_init(&ins, LIR_PTR_LOAD, fn->ret_type, LANG_IR_NO_INDEX,
+                      LANG_IR_NO_INDEX, 0, 0);
+        oom = tail_buf_push(&buf, &ins) != 0;
+      }
+      if (!oom) {
+        tail_ins_init(&ins, LIR_RET, fn->ret_type, LANG_IR_NO_INDEX,
+                      LANG_IR_NO_INDEX, 0, 0);
+        oom = tail_buf_push(&buf, &ins) != 0;
+      }
+    }
+  }
+  if (oom || buf.count == 0u) {
+    free(buf.items);
+    for (size_t j = 0; j < n_locals; j++) {
+      free(tmp.locals[j].name);
+    }
+    free(tmp.name);
+    free(tmp.param_types);
+    free(tmp.locals);
+    return -1;
+  }
+  tmp.instrs = buf.items;
+  tmp.n_instrs = buf.count;
+  *out = tmp;
+  return 0;
+}
+
+static void tail_function_free_fields(LangIrFunction *fn) {
+  free(fn->name);
+  free(fn->param_types);
+  for (size_t i = 0; i < fn->n_locals; i++) {
+    free(fn->locals[i].name);
+  }
+  free(fn->locals);
+  free(fn->instrs);
+  memset(fn, 0, sizeof(*fn));
+}
+
+static size_t tail_uf_find(size_t *parent, size_t x) {
+  while (parent[x] != x) {
+    parent[x] = parent[parent[x]];
+    x = parent[x];
+  }
+  return x;
+}
+
+static void tail_uf_union(size_t *parent, size_t a, size_t b) {
+  size_t ra = tail_uf_find(parent, a);
+  size_t rb = tail_uf_find(parent, b);
+  if (ra == rb) {
+    return;
+  }
+  if (ra < rb) {
+    parent[rb] = ra;
+  } else {
+    parent[ra] = rb;
+  }
+}
+
+/* Direct/mutual tail-call transformation driver. */
+static int tail_call_pass(LangIrModule *mod, LangIrOptimizeStats *st) {
+  size_t n0 = mod->n_funcs;
+  if (n0 < 2u) {
+    return 0;
+  }
+  TailSiteList *sites = (TailSiteList *)calloc(n0, sizeof(TailSiteList));
+  size_t *parent = (size_t *)malloc(n0 * sizeof(size_t));
+  unsigned char *incident = (unsigned char *)calloc(n0, 1u);
+  size_t *root_gid = (size_t *)malloc(n0 * sizeof(size_t));
+  size_t *group_of = (size_t *)malloc(n0 * sizeof(size_t));
+  size_t *group_pos = (size_t *)malloc(n0 * sizeof(size_t));
+  size_t *internal_idx = (size_t *)malloc(n0 * sizeof(size_t));
+  if (sites == NULL || parent == NULL || incident == NULL ||
+      root_gid == NULL || group_of == NULL || group_pos == NULL ||
+      internal_idx == NULL) {
+    free(sites);
+    free(parent);
+    free(incident);
+    free(root_gid);
+    free(group_of);
+    free(group_pos);
+    free(internal_idx);
+    return -1;
+  }
+  for (size_t i = 0; i < n0; i++) {
+    parent[i] = i;
+    root_gid[i] = SIZE_MAX;
+    group_of[i] = SIZE_MAX;
+    group_pos[i] = SIZE_MAX;
+    internal_idx[i] = SIZE_MAX;
+  }
+  int rc = 0;
+  size_t total_sites = 0;
+  for (size_t fi = 0; fi < n0; fi++) {
+    if (tail_collect_sites(mod, fi, &mod->funcs[fi], &sites[fi]) != 0) {
+      rc = -1;
+      break;
+    }
+    for (size_t s = 0; s < sites[fi].count; s++) {
+      uint32_t callee = sites[fi].items[s].callee;
+      tail_uf_union(parent, fi, (size_t)callee);
+      incident[fi] = 1u;
+      incident[callee] = 1u;
+      total_sites++;
+    }
+  }
+  if (rc != 0 || total_sites == 0u) {
+    for (size_t fi = 0; fi < n0; fi++) {
+      free(sites[fi].items);
+    }
+    free(sites);
+    free(parent);
+    free(incident);
+    free(root_gid);
+    free(group_of);
+    free(group_pos);
+    free(internal_idx);
+    return rc;
+  }
+  size_t n_groups = 0;
+  size_t total_active = 0;
+  for (size_t fi = 0; fi < n0; fi++) {
+    if (!incident[fi]) {
+      continue;
+    }
+    size_t r = tail_uf_find(parent, fi);
+    if (root_gid[r] == SIZE_MAX) {
+      root_gid[r] = n_groups++;
+    }
+    group_of[fi] = root_gid[r];
+    total_active++;
+  }
+  size_t *group_count = (size_t *)calloc(n_groups, sizeof(size_t));
+  size_t *group_off = (size_t *)malloc(n_groups * sizeof(size_t));
+  size_t *members = (size_t *)malloc(total_active * sizeof(size_t));
+  if (group_count == NULL || group_off == NULL || members == NULL) {
+    for (size_t fi = 0; fi < n0; fi++) {
+      free(sites[fi].items);
+    }
+    free(sites);
+    free(parent);
+    free(incident);
+    free(root_gid);
+    free(group_of);
+    free(group_pos);
+    free(internal_idx);
+    free(group_count);
+    free(group_off);
+    free(members);
+    return -1;
+  }
+  for (size_t fi = 0; fi < n0; fi++) {
+    if (incident[fi]) {
+      group_count[group_of[fi]]++;
+    }
+  }
+  size_t off = 0;
+  for (size_t g = 0; g < n_groups; g++) {
+    group_off[g] = off;
+    off += group_count[g];
+  }
+  size_t *fill = (size_t *)calloc(n_groups, sizeof(size_t));
+  if (fill == NULL) {
+    for (size_t fi = 0; fi < n0; fi++) {
+      free(sites[fi].items);
+    }
+    free(sites);
+    free(parent);
+    free(incident);
+    free(root_gid);
+    free(group_of);
+    free(group_pos);
+    free(internal_idx);
+    free(group_count);
+    free(group_off);
+    free(members);
+    return -1;
+  }
+  size_t next_internal = n0;
+  for (size_t fi = 0; fi < n0; fi++) {
+    if (!incident[fi]) {
+      continue;
+    }
+    size_t g = group_of[fi];
+    size_t pos = group_off[g] + fill[g]++;
+    members[pos] = fi;
+    group_pos[fi] = fill[g] - 1u;
+    internal_idx[fi] = next_internal++;
+  }
+  free(fill);
+
+  LangIrFunction *internals =
+      (LangIrFunction *)calloc(total_active, sizeof(LangIrFunction));
+  LangIrFunction *wrappers =
+      (LangIrFunction *)calloc(n0, sizeof(LangIrFunction));
+  unsigned char *wrapper_ready = (unsigned char *)calloc(n0, 1u);
+  if (internals == NULL || wrappers == NULL || wrapper_ready == NULL) {
+    for (size_t fi = 0; fi < n0; fi++) {
+      free(sites[fi].items);
+    }
+    free(sites);
+    free(parent);
+    free(incident);
+    free(root_gid);
+    free(group_of);
+    free(group_pos);
+    free(internal_idx);
+    free(group_count);
+    free(group_off);
+    free(members);
+    free(internals);
+    free(wrappers);
+    free(wrapper_ready);
+    return -1;
+  }
+  int built = 0;
+  for (size_t g = 0; g < n_groups && built == 0; g++) {
+    size_t n_members = group_count[g];
+    size_t first = members[group_off[g]];
+    uint32_t ret_type = mod->funcs[first].ret_type;
+    size_t *field_base = (size_t *)malloc(n_members * sizeof(size_t));
+    if (field_base == NULL) {
+      built = -1;
+      break;
+    }
+    size_t n_fields = 1u;
+    for (size_t h = 0; h < n_members; h++) {
+      const LangIrFunction *mf = &mod->funcs[members[group_off[g] + h]];
+      if (mf->ret_type != ret_type) {
+        built = -1;
+        break;
+      }
+      field_base[h] = n_fields;
+      if (mf->n_params > SIZE_MAX - n_fields) {
+        built = -1;
+        break;
+      }
+      n_fields += mf->n_params;
+    }
+    size_t result_field = SIZE_MAX;
+    if (built == 0 && ret_type != LIR_T_VOID) {
+      result_field = n_fields;
+      if (n_fields == SIZE_MAX) {
+        built = -1;
+      } else {
+        n_fields++;
+      }
+    }
+    for (size_t h = 0; h < n_members && built == 0; h++) {
+      size_t fi = members[group_off[g] + h];
+      size_t ord = internal_idx[fi] - n0;
+      if (tail_build_internal(mod, fi, &sites[fi], field_base, group_pos,
+                              n_fields, result_field, &internals[ord]) != 0) {
+        built = -1;
+        break;
+      }
+      if (tail_build_wrapper(mod, fi, &members[group_off[g]], n_members,
+                             field_base, n_fields, group_pos, internal_idx,
+                             result_field, &wrappers[fi]) != 0) {
+        tail_function_free_fields(&internals[ord]);
+        built = -1;
+        break;
+      }
+      wrapper_ready[fi] = 1u;
+    }
+    free(field_base);
+  }
+  if (built != 0) {
+    for (size_t ord = 0; ord < total_active; ord++) {
+      if (internals[ord].name != NULL) {
+        tail_function_free_fields(&internals[ord]);
+      }
+    }
+    for (size_t fi = 0; fi < n0; fi++) {
+      if (wrapper_ready[fi]) {
+        tail_function_free_fields(&wrappers[fi]);
+      }
+    }
+    for (size_t fi = 0; fi < n0; fi++) {
+      free(sites[fi].items);
+    }
+    free(sites);
+    free(parent);
+    free(incident);
+    free(root_gid);
+    free(group_of);
+    free(group_pos);
+    free(internal_idx);
+    free(group_count);
+    free(group_off);
+    free(members);
+    free(internals);
+    free(wrappers);
+    free(wrapper_ready);
+    return -1;
+  }
+  /* Append internals, then install wrappers in the original slots. */
+  size_t need = n0 + total_active;
+  if (need > mod->cap_funcs) {
+    size_t nc = mod->cap_funcs == 0u ? 16u : mod->cap_funcs;
+    while (nc < need) {
+      if (nc > SIZE_MAX / 2u) {
+        nc = need;
+        break;
+      }
+      nc *= 2u;
+    }
+    if (nc < need || nc > SIZE_MAX / sizeof(LangIrFunction)) {
+      for (size_t ord = 0; ord < total_active; ord++) {
+        tail_function_free_fields(&internals[ord]);
+      }
+      for (size_t fi = 0; fi < n0; fi++) {
+        if (wrapper_ready[fi]) {
+          tail_function_free_fields(&wrappers[fi]);
+        }
+      }
+      for (size_t fi = 0; fi < n0; fi++) {
+        free(sites[fi].items);
+      }
+      free(sites);
+      free(parent);
+      free(incident);
+      free(root_gid);
+      free(group_of);
+      free(group_pos);
+      free(internal_idx);
+      free(group_count);
+      free(group_off);
+      free(members);
+      free(internals);
+      free(wrappers);
+      free(wrapper_ready);
+      return -1;
+    }
+    LangIrFunction *grown =
+        (LangIrFunction *)realloc(mod->funcs, nc * sizeof(LangIrFunction));
+    if (grown == NULL) {
+      for (size_t ord = 0; ord < total_active; ord++) {
+        tail_function_free_fields(&internals[ord]);
+      }
+      for (size_t fi = 0; fi < n0; fi++) {
+        if (wrapper_ready[fi]) {
+          tail_function_free_fields(&wrappers[fi]);
+        }
+      }
+      for (size_t fi = 0; fi < n0; fi++) {
+        free(sites[fi].items);
+      }
+      free(sites);
+      free(parent);
+      free(incident);
+      free(root_gid);
+      free(group_of);
+      free(group_pos);
+      free(internal_idx);
+      free(group_count);
+      free(group_off);
+      free(members);
+      free(internals);
+      free(wrappers);
+      free(wrapper_ready);
+      return -1;
+    }
+    mod->funcs = grown;
+    mod->cap_funcs = nc;
+  }
+  for (size_t ord = 0; ord < total_active; ord++) {
+    mod->funcs[n0 + ord] = internals[ord];
+  }
+  mod->n_funcs = need;
+  for (size_t fi = 0; fi < n0; fi++) {
+    if (!wrapper_ready[fi]) {
+      continue;
+    }
+    tail_function_free_fields(&mod->funcs[fi]);
+    mod->funcs[fi] = wrappers[fi];
+  }
+  if (st != NULL) {
+    st->tail_calls_lowered += total_sites;
+    st->tail_trampoline_groups += n_groups;
+    st->tail_internal_functions += total_active;
+  }
+  for (size_t fi = 0; fi < n0; fi++) {
+    free(sites[fi].items);
+  }
+  free(sites);
+  free(parent);
+  free(incident);
+  free(root_gid);
+  free(group_of);
+  free(group_pos);
+  free(internal_idx);
+  free(group_count);
+  free(group_off);
+  free(members);
+  free(internals);
+  free(wrappers);
+  free(wrapper_ready);
+  return 1;
+}
+
+/* ---------------------------------------------------------------------- */
 /* Pass 2: dead pure-instruction elimination                              */
 /* ---------------------------------------------------------------------- */
 
@@ -1717,7 +4845,7 @@ static int dead_pure_pass(LangIrFunction *fn, int *out_changed) {
 /* ---------------------------------------------------------------------- */
 
 static int jump_cleanup_pass(LangIrFunction *fn, int *out_changed,
-                             LangIrOptimizeStats *st) {
+                             LangIrOptimizeStats *st, int keep_labels) {
   int changed = 0;
   size_t n = fn->n_instrs;
   if (n == 0) {
@@ -1929,8 +5057,10 @@ static int jump_cleanup_pass(LangIrFunction *fn, int *out_changed,
   free(reach);
   free(queue);
   free(label_pos);
-  /* Drop unused labels and renumber the remaining ones densely. */
-  if (fn->n_labels > 0) {
+  /* Drop unused labels and renumber the remaining ones densely, unless an
+   * execution profile is active: profiles address blocks by label id, so
+   * label ids must stay stable across repeated optimization rounds. */
+  if (!keep_labels && fn->n_labels > 0) {
     uint32_t oldn = fn->n_labels;
     unsigned char *used = (unsigned char *)calloc(oldn, 1u);
     uint32_t *remap = (uint32_t *)malloc((size_t)oldn * sizeof(uint32_t));
@@ -2726,6 +5856,1519 @@ static int loop_unroll_pass(LangIrModule *mod, LangIrOptimizeStats *st) {
 }
 
 /* ---------------------------------------------------------------------- */
+/* Affine induction-variable strength reduction (-O2/-O3)                 */
+/* ---------------------------------------------------------------------- */
+
+/* For a straight-line counted loop with literal bounds/step, replace each
+ * `iv * k` expression (k literal) with a loop-carried accumulator `acc`
+ * initialized to `iv * k` and incremented by `k * step` at the latch.
+ * The transform is accepted only when statically simulating the trip count
+ * (bounded by AFFINE_MAX_ITERS) proves every original `iv * k`, the final
+ * post-loop increment product, and `k * step` fit exactly in the declared
+ * integer type, so neither the original per-iteration checked multiply nor
+ * the recurrence's checked add can introduce or move a trap. */
+
+/* ---------------------------------------------------------------------- */
+/* Affine induction strength reduction (-O2/-O3)                          */
+/* ---------------------------------------------------------------------- */
+
+/* Canonical straight-line counted loops with literal step and literal
+ * multipliers k replace each `iv * k` by a loop-carried accumulator. For
+ * loops whose initial value and limit are both literals, bounded static
+ * simulation (AFFINE_MAX_ITERS) proves every original product, the extra
+ * post-latch product and `k * step` fit in the declared integer type, so the
+ * accumulator init/add cannot introduce or move an R0002 trap. Loops with a
+ * non-literal initial value or limit use an exact peeled first iteration:
+ * the preamble evaluates the original condition, the peeled body computes
+ * the first product with the original checked MUL, and the main loop
+ * updates the accumulator with a checked ADD at the original multiply site
+ * before the latch. Since the ADD computes the same mathematical value as
+ * the original MUL at that exact program point, trap outcome and ordering
+ * are preserved without needing a static trip-count proof. The loop backedge
+ * and latch increment are copied verbatim. */
+
+#define AFFINE_MAX_ITERS 65536u
+#define AFFINE_MAX_IVS 8u
+
+typedef struct AffineIv {
+  uint32_t local;
+  uint32_t type;
+  LangIrOp step_op;
+  CVal step;
+  CVal init;
+  int have_init;
+  int multiply_derived; /* latch assignment is `local = base * k` */
+  uint32_t derived_base;
+  uint32_t derived_root; /* root canonical IV of a derived chain */
+  CVal derived_k;
+  CVal derived_total_k; /* product of chain multipliers from root */
+  size_t upd_pos;
+} AffineIv;
+
+typedef struct AffineCand {
+  size_t root_pos;
+  size_t load_pos;
+  size_t push_pos;
+  uint32_t type;
+  uint32_t var;
+  uint32_t var_index;
+  CVal k;
+  int sym_mult_local; /* -1 for a literal multiplier, else invariant local */
+  LangIrOp sym_delta_op; /* ADD/SUB recurrence op for symbolic multipliers */
+  int temp_local; /* static path: local id; peel path unused */
+  int group;      /* peel path: accumulator group, -1 when rejected */
+  int is_first;   /* peel path: first candidate of this group in the body */
+} AffineCand;
+
+typedef struct AffineLoop {
+  size_t h;
+  size_t cond_start;
+  size_t cond_end;
+  size_t body_start;
+  size_t inc_start;
+  size_t latch;
+  size_t pre_start;
+  uint32_t iv;
+  uint32_t t;
+  uint32_t loop_label;
+  uint32_t exit_label;
+  LangIrOp cmp;
+  LangIrOp cond_op;
+  LangIrOp step_op;
+  CVal limit;
+  int limit_is_literal;
+  uint32_t limit_local;
+  CVal step;
+  CVal init;
+  int have_init;
+  size_t n_ivs;
+  AffineIv ivs[AFFINE_MAX_IVS];
+} AffineLoop;
+
+typedef struct AffineInstrBuf {
+  LangIrInstr *items;
+  size_t count;
+  size_t cap;
+} AffineInstrBuf;
+
+static int affine_buf_push(AffineInstrBuf *b, const LangIrInstr *in) {
+  if (b->count == b->cap) {
+    size_t nc = b->cap == 0u ? 64u : b->cap * 2u;
+    if (nc > SIZE_MAX / sizeof(LangIrInstr)) {
+      return -1;
+    }
+    LangIrInstr *grown =
+        (LangIrInstr *)realloc(b->items, nc * sizeof(LangIrInstr));
+    if (grown == NULL) {
+      return -1;
+    }
+    b->items = grown;
+    b->cap = nc;
+  }
+  b->items[b->count++] = *in;
+  return 0;
+}
+
+/* Recognize one canonical `u = u +/- literal;` update block. */
+static int affine_parse_update(const LangIrFunction *fn, size_t bs,
+                               uint32_t t, uint32_t *out_var, CVal *out_step,
+                               LangIrOp *out_op) {
+  const LangIrInstr *ld = &fn->instrs[bs];
+  const LangIrInstr *push = &fn->instrs[bs + 1u];
+  const LangIrInstr *op = &fn->instrs[bs + 2u];
+  const LangIrInstr *dup = &fn->instrs[bs + 3u];
+  const LangIrInstr *store = &fn->instrs[bs + 4u];
+  const LangIrInstr *pop = &fn->instrs[bs + 5u];
+  if (ld->op != LIR_LOAD_LOCAL || ld->a >= fn->n_locals ||
+      fn->locals[ld->a].type != t || ld->type != t ||
+      !unroll_int_literal(push, t, out_step) ||
+      (op->op != LIR_ADD && op->op != LIR_SUB) || op->type != t ||
+      dup->op != LIR_DUP ||
+      store->op != LIR_STORE_LOCAL || store->a != ld->a ||
+      store->type != t || pop->op != LIR_POP) {
+    return 0;
+  }
+  *out_var = ld->a;
+  *out_op = op->op;
+  return 1;
+}
+
+/* Recognize one canonical multiply-derived `j = i * k;` update block, where
+ * `k` is a literal and `i` is another local of the same integer type. The
+ * assignment lowers to six instructions like canonical updates. */
+static int affine_parse_derived_update(const LangIrFunction *fn, size_t bs,
+                                       uint32_t t, uint32_t *out_var,
+                                       uint32_t *out_base, CVal *out_k) {
+  const LangIrInstr *ld = &fn->instrs[bs];
+  const LangIrInstr *lit = &fn->instrs[bs + 1u];
+  const LangIrInstr *mul = &fn->instrs[bs + 2u];
+  const LangIrInstr *dup = &fn->instrs[bs + 3u];
+  const LangIrInstr *store = &fn->instrs[bs + 4u];
+  const LangIrInstr *pop = &fn->instrs[bs + 5u];
+  uint32_t base = 0u;
+  CVal k;
+  memset(&k, 0, sizeof(k));
+  if (ld->op == LIR_LOAD_LOCAL && lit->op != LIR_LOAD_LOCAL) {
+    base = ld->a;
+    if (!unroll_int_literal(lit, t, &k)) {
+      return 0;
+    }
+  } else if (lit->op == LIR_LOAD_LOCAL && ld->op != LIR_LOAD_LOCAL) {
+    base = lit->a;
+    if (!unroll_int_literal(ld, t, &k)) {
+      return 0;
+    }
+  } else {
+    return 0;
+  }
+  if (base >= fn->n_locals || fn->locals[base].type != t) {
+    return 0;
+  }
+  if (mul->op != LIR_MUL || mul->type != t ||
+      dup->op != LIR_DUP ||
+      store->op != LIR_STORE_LOCAL || store->a >= fn->n_locals ||
+      fn->locals[store->a].type != t || store->type != t ||
+      pop->op != LIR_POP || store->a == base) {
+    return 0;
+  }
+  *out_var = store->a;
+  *out_base = base;
+  *out_k = k;
+  return 1;
+}
+
+/* Prove that a derived latch variable `j` satisfies `j == base * k` at loop
+ * entry by matching the preheader's last initialization of `j` to a literal
+ * multiply of `base`, with no later writes to either local before the loop. */
+static int affine_store_literal_value(const LangIrFunction *fn, size_t pre_start,
+                                      size_t store, uint32_t t, CVal *out) {
+  if (store > pre_start && unroll_int_literal(&fn->instrs[store - 1u], t,
+                                              out)) {
+    return 1;
+  }
+  if (store >= pre_start + 2u && store + 1u < fn->n_instrs &&
+      fn->instrs[store + 1u].op == LIR_POP &&
+      fn->instrs[store - 1u].op == LIR_DUP &&
+      unroll_int_literal(&fn->instrs[store - 2u], t, out)) {
+    return 1;
+  }
+  return 0;
+}
+
+static int affine_derived_relation_preheader(LangIrModule *m,
+                                             const LangIrFunction *fn,
+                                             size_t pre_start, size_t h,
+                                             uint32_t t, uint32_t j,
+                                             uint32_t base, const CVal *k) {
+  size_t store_j = SIZE_MAX;
+  size_t store_base = SIZE_MAX;
+  for (size_t i = pre_start; i < h; i++) {
+    if (fn->instrs[i].op == LIR_STORE_LOCAL && fn->instrs[i].a == j) {
+      if (store_j != SIZE_MAX) {
+        return 0;
+      }
+      store_j = i;
+    }
+    if (fn->instrs[i].op == LIR_STORE_LOCAL && fn->instrs[i].a == base) {
+      store_base = i;
+    }
+  }
+  if (store_j == SIZE_MAX) {
+    return 0;
+  }
+  size_t mul_pos = SIZE_MAX;
+  size_t op_a = SIZE_MAX;
+  size_t op_b = SIZE_MAX;
+  if (store_j >= pre_start + 4u &&
+      fn->instrs[store_j - 1u].op == LIR_DUP &&
+      fn->instrs[store_j - 2u].op == LIR_MUL &&
+      fn->instrs[store_j - 2u].type == t) {
+    mul_pos = store_j - 2u;
+    op_a = store_j - 4u;
+    op_b = store_j - 3u;
+  } else if (store_j >= pre_start + 3u &&
+             fn->instrs[store_j - 1u].op == LIR_MUL &&
+             fn->instrs[store_j - 1u].type == t) {
+    mul_pos = store_j - 1u;
+    op_a = store_j - 3u;
+    op_b = store_j - 2u;
+  }
+  if (mul_pos != SIZE_MAX) {
+    const LangIrInstr *a = &fn->instrs[op_a];
+    const LangIrInstr *b = &fn->instrs[op_b];
+    size_t base_load_pos = SIZE_MAX;
+    CVal got_k;
+    memset(&got_k, 0, sizeof(got_k));
+    if (a->op == LIR_LOAD_LOCAL && a->a == base && a->type == t &&
+        unroll_int_literal(b, t, &got_k)) {
+      base_load_pos = op_a;
+    } else if (b->op == LIR_LOAD_LOCAL && b->a == base && b->type == t &&
+               unroll_int_literal(a, t, &got_k)) {
+      base_load_pos = op_b;
+    }
+    if (base_load_pos == SIZE_MAX || !cval_same_value(&got_k, k)) {
+      return 0;
+    }
+    for (size_t i = base_load_pos + 1u; i < h; i++) {
+      if (fn->instrs[i].op == LIR_STORE_LOCAL &&
+          (fn->instrs[i].a == base || fn->instrs[i].a == j)) {
+        return 0;
+      }
+    }
+    return 1;
+  }
+  /* Constant-propagated form: both locals hold literals satisfying j == base*k. */
+  if (store_base == SIZE_MAX || store_base >= h) {
+    return 0;
+  }
+  CVal jv, bv, prod;
+  memset(&jv, 0, sizeof(jv));
+  memset(&bv, 0, sizeof(bv));
+  memset(&prod, 0, sizeof(prod));
+  if (!affine_store_literal_value(fn, pre_start, store_j, t, &jv) ||
+      !affine_store_literal_value(fn, pre_start, store_base, t, &bv)) {
+    return 0;
+  }
+  if (!unroll_eval_step(m, LIR_MUL, t, &bv, k, &prod) ||
+      !cval_same_value(&prod, &jv)) {
+    return 0;
+  }
+  size_t last = store_base > store_j ? store_base : store_j;
+  for (size_t i = last + 1u; i < h; i++) {
+    if (fn->instrs[i].op == LIR_STORE_LOCAL &&
+        (fn->instrs[i].a == base || fn->instrs[i].a == j)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int affine_find_iv(const AffineIv *ivs, size_t n_ivs, uint32_t local) {
+  for (size_t i = 0; i < n_ivs; i++) {
+    if (ivs[i].local == local) {
+      return (int)i;
+    }
+  }
+  return -1;
+}
+
+static int affine_step_unit_sign(const CVal *v, int *out_sign) {
+  if (!v->known) {
+    return 0;
+  }
+  if (v->type == LIR_T_I32 || v->type == LIR_T_I64) {
+    int64_t x = cval_i64(v);
+    if (x == 1) {
+      *out_sign = 1;
+      return 1;
+    }
+    if (x == -1) {
+      *out_sign = -1;
+      return 1;
+    }
+    return 0;
+  }
+  if (v->type == LIR_T_U32 || v->type == LIR_T_U64) {
+    if (cval_u64(v) == 1u) {
+      *out_sign = 1;
+      return 1;
+    }
+    return 0;
+  }
+  return 0;
+}
+
+/* Exact `acc +/- m` recurrence op for a symbolic multiplier when the
+ * induction variable's update magnitude is one. */
+static int affine_symbolic_delta_op(const AffineIv *iv, LangIrOp *out_op) {
+  int sign = 0;
+  if (!affine_step_unit_sign(&iv->step, &sign)) {
+    return 0;
+  }
+  int change = iv->step_op == LIR_ADD ? sign : -sign;
+  if (change == 1) {
+    *out_op = LIR_ADD;
+    return 1;
+  }
+  if (change == -1) {
+    *out_op = LIR_SUB;
+    return 1;
+  }
+  return 0;
+}
+
+/* Match one canonical affine loop header at `h`. Returns 1 with `*out_cands`
+ * allocated (caller frees), 0 when not eligible, -1 on allocation failure. */
+static int affine_match_loop(LangIrModule *m, LangIrFunction *fn,
+                             size_t h, AffineLoop *lp,
+                             AffineCand **out_cands, size_t *out_n) {
+  *out_cands = NULL;
+  *out_n = 0;
+  size_t n = fn->n_instrs;
+  if (n < 8u || fn->n_labels == 0u || h + 7u >= n) {
+    return 0;
+  }
+  const LangIrInstr *hdr = &fn->instrs[h];
+  if (hdr->op != LIR_LABEL || hdr->a >= fn->n_labels) {
+    return 0;
+  }
+  if (h == 0u || fn->instrs[h - 1u].op == LIR_JMP ||
+      fn->instrs[h - 1u].op == LIR_RET) {
+    return 0;
+  }
+  uint32_t loop_label = hdr->a;
+  size_t nl = fn->n_locals;
+  size_t p = h + 1u;
+  if (fn->instrs[p].op != LIR_LOAD_LOCAL) {
+    return 0;
+  }
+  uint32_t iv = fn->instrs[p].a;
+  if (iv >= nl) {
+    return 0;
+  }
+  uint32_t t = fn->locals[iv].type;
+  if (!is_integer_type(t) || fn->instrs[p].type != t) {
+    return 0;
+  }
+  CVal limit;
+  int limit_is_literal = 0;
+  uint32_t limit_local = LANG_IR_NO_INDEX;
+  if (unroll_int_literal(&fn->instrs[p + 1u], t, &limit)) {
+    limit_is_literal = 1;
+  } else if (fn->instrs[p + 1u].op == LIR_LOAD_LOCAL &&
+             fn->instrs[p + 1u].type == t &&
+             fn->instrs[p + 1u].a < nl &&
+             fn->locals[fn->instrs[p + 1u].a].type == t &&
+             fn->instrs[p + 1u].a != iv) {
+    limit_local = fn->instrs[p + 1u].a;
+    memset(&limit, 0, sizeof(limit));
+  } else {
+    return 0;
+  }
+  LangIrOp cmp = fn->instrs[p + 2u].op;
+  if ((cmp != LIR_LT && cmp != LIR_LE && cmp != LIR_GT &&
+       cmp != LIR_GE && cmp != LIR_EQ && cmp != LIR_NE) ||
+      fn->instrs[p + 2u].type != t) {
+    return 0;
+  }
+  LangIrOp cond_op = fn->instrs[p + 3u].op;
+  if (cond_op != LIR_JZ && cond_op != LIR_JNZ) {
+    return 0;
+  }
+  uint32_t exit_label = fn->instrs[p + 3u].a;
+  size_t cond_start = p;
+  size_t cond_end = p + 3u;
+  size_t body_start = cond_end + 1u;
+  size_t latch = SIZE_MAX;
+  for (size_t i = 0; i < n; i++) {
+    LangIrOp op = fn->instrs[i].op;
+    if ((op == LIR_JMP || op == LIR_JZ || op == LIR_JNZ) &&
+        fn->instrs[i].a == loop_label) {
+      if (i < h + 1u || op != LIR_JMP || latch != SIZE_MAX) {
+        return 0;
+      }
+      latch = i;
+    }
+  }
+  if (latch == SIZE_MAX || latch <= cond_end + 6u) {
+    return 0;
+  }
+  if (latch + 1u >= n || fn->instrs[latch + 1u].op != LIR_LABEL ||
+      fn->instrs[latch + 1u].a != exit_label) {
+    return 0;
+  }
+  size_t q = latch;
+  while (q > body_start && fn->instrs[q - 1u].op == LIR_NOP) {
+    q--;
+  }
+  if (q < body_start + 6u) {
+    return 0;
+  }
+  AffineLoop local;
+  memset(&local, 0, sizeof(local));
+  size_t upd_start = q;
+  while (upd_start >= body_start + 6u) {
+    uint32_t u = 0;
+    CVal step;
+    LangIrOp step_op = LIR_NOP;
+    uint32_t dbase = 0u;
+    CVal dk;
+    memset(&dk, 0, sizeof(dk));
+    int is_canon =
+        affine_parse_update(fn, upd_start - 6u, t, &u, &step, &step_op);
+    int is_derived = 0;
+    if (!is_canon) {
+      is_derived = affine_parse_derived_update(fn, upd_start - 6u, t, &u,
+                                               &dbase, &dk);
+    }
+    if (!is_canon && !is_derived) {
+      break;
+    }
+    if (local.n_ivs >= AFFINE_MAX_IVS ||
+        affine_find_iv(local.ivs, local.n_ivs, u) >= 0 ||
+        (limit_local != LANG_IR_NO_INDEX && u == limit_local)) {
+      return 0;
+    }
+    AffineIv *rec = &local.ivs[local.n_ivs++];
+    rec->local = u;
+    rec->type = t;
+    rec->step_op = is_canon ? step_op : LIR_NOP;
+    rec->step = is_canon ? step : dk;
+    rec->multiply_derived = is_derived;
+    rec->derived_base = dbase;
+    rec->derived_root = dbase;
+    rec->derived_k = dk;
+    rec->derived_total_k = dk;
+    rec->upd_pos = upd_start - 6u;
+    upd_start -= 6u;
+  }
+  /* Locate preheader bounds before proving derived-IV invariants. */
+  size_t pre_start = h;
+  while (pre_start > 0) {
+    LangIrOp op = fn->instrs[pre_start - 1u].op;
+    if (op == LIR_LABEL || op == LIR_JMP || op == LIR_JZ ||
+        op == LIR_JNZ || op == LIR_RET) {
+      break;
+    }
+    pre_start--;
+  }
+  /* Resolve multiply-derived latch updates (including chains such as
+   * `j = i * k1; h = j * k2`) in dependency order.  A derived variable becomes
+   * a true additive induction variable whose exact step is the base's
+   * already-resolved effective step times its literal multiplier.  The
+   * preheader relation must hold for every link in the chain, and the
+   * checked product `effective_step * k` must fit the declared type.  Any
+   * unresolved cycle, reverse latch order, missing relation or overflowing
+   * step leaves the loop untouched. */
+  size_t pending = 0u;
+  for (size_t k = 0u; k < local.n_ivs; k++) {
+    if (local.ivs[k].multiply_derived) {
+      pending++;
+    }
+  }
+  while (pending > 0u) {
+    int progress = 0;
+    for (size_t k = 0; k < local.n_ivs; k++) {
+      AffineIv *rec = &local.ivs[k];
+      if (!rec->multiply_derived || rec->step_op != LIR_NOP) {
+        continue;
+      }
+      int bidx = affine_find_iv(local.ivs, local.n_ivs, rec->derived_base);
+      if (bidx < 0) {
+        return 0;
+      }
+      AffineIv *base = &local.ivs[bidx];
+      if (base->multiply_derived && base->step_op == LIR_NOP) {
+        continue; /* resolve the base update first */
+      }
+      if (base->upd_pos >= rec->upd_pos) {
+        return 0;
+      }
+      CVal prod;
+      memset(&prod, 0, sizeof(prod));
+      if (!unroll_eval_step(m, LIR_MUL, t, &base->step, &rec->derived_k,
+                            &prod)) {
+        return 0;
+      }
+      int relation_ok = affine_derived_relation_preheader(
+          m, fn, pre_start, h, t, rec->local, rec->derived_base,
+          &rec->derived_k);
+      if (base->multiply_derived) {
+        rec->derived_root = base->derived_root;
+        CVal total_k;
+        memset(&total_k, 0, sizeof(total_k));
+        if (unroll_eval_step(m, LIR_MUL, t, &base->derived_total_k,
+                             &rec->derived_k, &total_k)) {
+          rec->derived_total_k = total_k;
+          if (!relation_ok) {
+            /* The intermediate derived local may be dead at loop entry after
+             * dead-store cleanup; the transitive literal relation against
+             * the chain root is equally exact. */
+            relation_ok = affine_derived_relation_preheader(
+                m, fn, pre_start, h, t, rec->local, rec->derived_root,
+                &rec->derived_total_k);
+          }
+        }
+      } else {
+        rec->derived_root = rec->derived_base;
+        rec->derived_total_k = rec->derived_k;
+      }
+      if (!relation_ok) {
+        /* An intermediate derived local (or any derived local) whose entry
+         * value is never read before its latch update has no entry relation
+         * obligation; its own accumulator is only materialized if a body
+         * candidate later reads it, and downstream chain links are proved
+         * against the chain root instead. */
+        int read_before = 0;
+        for (size_t scan = cond_start; scan < rec->upd_pos; scan++) {
+          if (fn->instrs[scan].op == LIR_LOAD_LOCAL &&
+              fn->instrs[scan].a == rec->local) {
+            read_before = 1;
+            break;
+          }
+        }
+        if (read_before) {
+          return 0;
+        }
+      }
+      rec->step = prod;
+      rec->step_op = base->step_op;
+      pending--;
+      progress = 1;
+    }
+    if (!progress) {
+      return 0;
+    }
+  }
+  int cond_iv_idx = affine_find_iv(local.ivs, local.n_ivs, iv);
+  if (cond_iv_idx < 0) {
+    return 0;
+  }
+  size_t inc_start = upd_start;
+  for (size_t i = body_start; i < inc_start; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    LangIrOp op = in->op;
+    if (op == LIR_LABEL || op == LIR_JMP || op == LIR_JZ ||
+        op == LIR_JNZ || op == LIR_RET || op == LIR_CALL ||
+        op == LIR_CALL_BUILTIN || op == LIR_CALL_INDIRECT) {
+      return 0;
+    }
+    if (op == LIR_STORE_LOCAL &&
+        (affine_find_iv(local.ivs, local.n_ivs, in->a) >= 0 ||
+         (limit_local != LANG_IR_NO_INDEX && in->a == limit_local))) {
+      return 0;
+    }
+  }
+  size_t max_cands = (inc_start - body_start) / 3u + 1u;
+  AffineCand *cands =
+      (AffineCand *)calloc(max_cands == 0u ? 1u : max_cands,
+                           sizeof(AffineCand));
+  if (cands == NULL) {
+    return -1;
+  }
+  size_t n_cands = 0;
+  for (size_t i = body_start; i + 2u < inc_start;) {
+    const LangIrInstr *a = &fn->instrs[i];
+    const LangIrInstr *b = &fn->instrs[i + 1u];
+    const LangIrInstr *c = &fn->instrs[i + 2u];
+    if (c->op != LIR_MUL || c->type != t) {
+      i++;
+      continue;
+    }
+    const LangIrInstr *vld = NULL;
+    const LangIrInstr *other = NULL;
+    size_t vpos = SIZE_MAX;
+    if (a->op == LIR_LOAD_LOCAL && a->type == t && a->a < nl &&
+        affine_find_iv(local.ivs, local.n_ivs, a->a) >= 0) {
+      vld = a;
+      other = b;
+      vpos = i;
+    } else if (b->op == LIR_LOAD_LOCAL && b->type == t && b->a < nl &&
+               affine_find_iv(local.ivs, local.n_ivs, b->a) >= 0) {
+      vld = b;
+      other = a;
+      vpos = i + 1u;
+    }
+    if (vld == NULL) {
+      i++;
+      continue;
+    }
+    int var_idx = affine_find_iv(local.ivs, local.n_ivs, vld->a);
+    AffineCand *cd = &cands[n_cands];
+    memset(cd, 0, sizeof(*cd));
+    cd->k.type = t;
+    int ok = 0;
+    if (unroll_int_literal(other, t, &cd->k)) {
+      cd->sym_mult_local = -1;
+      ok = 1;
+    } else if (other->op == LIR_LOAD_LOCAL && other->type == t &&
+               other->a < nl && fn->locals[other->a].type == t &&
+               affine_find_iv(local.ivs, local.n_ivs, other->a) < 0) {
+      int stored = 0;
+      for (size_t j = body_start; j < inc_start; j++) {
+        if (fn->instrs[j].op == LIR_STORE_LOCAL &&
+            fn->instrs[j].a == other->a) {
+          stored = 1;
+          break;
+        }
+      }
+      LangIrOp delta_op = LIR_NOP;
+      if (!stored &&
+          affine_symbolic_delta_op(&local.ivs[var_idx], &delta_op)) {
+        cd->sym_mult_local = (int)other->a;
+        cd->sym_delta_op = delta_op;
+        ok = 1;
+      }
+    }
+    if (!ok) {
+      i++;
+      continue;
+    }
+    cd->root_pos = i + 2u;
+    cd->load_pos = vpos;
+    cd->push_pos = vpos == i ? i + 1u : i;
+    cd->type = t;
+    cd->var = vld->a;
+    cd->var_index = (uint32_t)var_idx;
+    cd->temp_local = -1;
+    cd->group = -1;
+    cd->is_first = 0;
+    n_cands++;
+    i += 3u;
+  }
+  if (n_cands == 0u) {
+    free(cands);
+    return 0;
+  }
+  for (size_t k = 0; k < local.n_ivs; k++) {
+    uint32_t u = local.ivs[k].local;
+    size_t sp = SIZE_MAX;
+    for (size_t i = h; i > pre_start; i--) {
+      const LangIrInstr *in_i = &fn->instrs[i - 1u];
+      if (in_i->op == LIR_STORE_LOCAL && in_i->a == u) {
+        sp = i - 1u;
+        break;
+      }
+    }
+    local.ivs[k].init.known = 0;
+    local.ivs[k].init.type = t;
+    local.ivs[k].have_init = 0;
+    if (sp != SIZE_MAX) {
+      if (sp > pre_start &&
+          unroll_int_literal(&fn->instrs[sp - 1u], t, &local.ivs[k].init)) {
+        local.ivs[k].have_init = 1;
+      } else if (sp >= pre_start + 2u && sp + 1u < h &&
+                 fn->instrs[sp - 1u].op == LIR_DUP &&
+                 fn->instrs[sp + 1u].op == LIR_POP &&
+                 unroll_int_literal(&fn->instrs[sp - 2u], t,
+                                    &local.ivs[k].init)) {
+        local.ivs[k].have_init = 1;
+      }
+    }
+  }
+  local.h = h;
+  local.cond_start = cond_start;
+  local.cond_end = cond_end;
+  local.body_start = body_start;
+  local.inc_start = inc_start;
+  local.latch = latch;
+  local.pre_start = pre_start;
+  local.iv = iv;
+  local.t = t;
+  local.loop_label = loop_label;
+  local.exit_label = exit_label;
+  local.cmp = cmp;
+  local.cond_op = cond_op;
+  local.step_op = local.ivs[cond_iv_idx].step_op;
+  local.limit = limit;
+  local.limit_is_literal = limit_is_literal;
+  local.limit_local = limit_local;
+  local.step = local.ivs[cond_iv_idx].step;
+  local.init = local.ivs[cond_iv_idx].init;
+  local.have_init = local.ivs[cond_iv_idx].have_init;
+  *lp = local;
+  *out_cands = cands;
+  *out_n = n_cands;
+  return 1;
+}
+
+/* Exact constant increment `k * step` (or `-k * step` for a SUB latch) in
+ * the induction variable's integer type. Returns 0 when the constant itself
+ * overflows. */
+static int affine_delta_for_iv(LangIrModule *m, const AffineIv *iv,
+                               const CVal *k, CVal *delta) {
+  CVal prod;
+  if (!unroll_eval_step(m, LIR_MUL, iv->type, &iv->step, k, &prod)) {
+    return 0;
+  }
+  if (iv->step_op == LIR_ADD) {
+    *delta = prod;
+    return 1;
+  }
+  CVal zero;
+  memset(&zero, 0, sizeof(zero));
+  zero.known = 1;
+  zero.type = iv->type;
+  return unroll_eval_step(m, LIR_SUB, iv->type, &zero, &prod, delta);
+}
+
+static int affine_cand_same_key(const AffineCand *a, const AffineCand *b) {
+  if (a->var != b->var) {
+    return 0;
+  }
+  if (a->sym_mult_local >= 0 || b->sym_mult_local >= 0) {
+    return a->sym_mult_local == b->sym_mult_local;
+  }
+  return cval_same_value(&a->k, &b->k);
+}
+
+/* Emit one transformed copy of the straight-line body+latch (indices
+ * [lp->body_start, lp->latch)). In peel mode the first occurrence of each
+ * group computes the original checked MUL and saves it; later occurrences
+ * load the saved value. In main-loop mode the first occurrence updates the
+ * accumulator with a checked ADD/SUB at the original MUL site; later
+ * occurrences load it. */
+static int affine_emit_body(AffineInstrBuf *buf, const LangIrFunction *fn,
+                            const AffineLoop *lp, const AffineCand *cands,
+                            const ssize_t *at_load, const ssize_t *at_push,
+                            const ssize_t *at_root, const CVal *deltas,
+                            size_t old_nl, int peel) {
+  for (size_t i = lp->body_start; i < lp->latch; i++) {
+    if (at_load[i] >= 0 || at_push[i] >= 0) {
+      continue;
+    }
+    if (at_root[i] < 0) {
+      if (affine_buf_push(buf, &fn->instrs[i]) != 0) {
+        return -1;
+      }
+      continue;
+    }
+    size_t ci = (size_t)at_root[i];
+    const AffineCand *cd = &cands[ci];
+    uint32_t temp = (uint32_t)(old_nl + (size_t)cd->group);
+    const LangIrInstr *root = &fn->instrs[cd->root_pos];
+    if (!cd->is_first) {
+      LangIrInstr load;
+      memset(&load, 0, sizeof(load));
+      load.op = LIR_LOAD_LOCAL;
+      load.type = lp->t;
+      load.a = temp;
+      load.line = root->line;
+      load.col = root->col;
+      if (affine_buf_push(buf, &load) != 0) {
+        return -1;
+      }
+      continue;
+    }
+    if (peel) {
+      const LangIrInstr *ld = &fn->instrs[cd->load_pos];
+      const LangIrInstr *pu = &fn->instrs[cd->push_pos];
+      if (affine_buf_push(buf, ld) != 0 ||
+          affine_buf_push(buf, pu) != 0 ||
+          affine_buf_push(buf, root) != 0) {
+        return -1;
+      }
+      LangIrInstr dup;
+      memset(&dup, 0, sizeof(dup));
+      dup.op = LIR_DUP;
+      dup.type = LANG_IR_NO_INDEX;
+      dup.a = LANG_IR_NO_INDEX;
+      dup.b = LANG_IR_NO_INDEX;
+      dup.line = root->line;
+      dup.col = root->col;
+      LangIrInstr store;
+      memset(&store, 0, sizeof(store));
+      store.op = LIR_STORE_LOCAL;
+      store.type = lp->t;
+      store.a = temp;
+      store.line = root->line;
+      store.col = root->col;
+      if (affine_buf_push(buf, &dup) != 0 ||
+          affine_buf_push(buf, &store) != 0) {
+        return -1;
+      }
+      continue;
+    }
+    LangIrInstr load;
+    memset(&load, 0, sizeof(load));
+    load.op = LIR_LOAD_LOCAL;
+    load.type = lp->t;
+    load.a = temp;
+    load.line = root->line;
+    load.col = root->col;
+    if (affine_buf_push(buf, &load) != 0) {
+      return -1;
+    }
+    if (cd->sym_mult_local >= 0) {
+      LangIrInstr mload;
+      memset(&mload, 0, sizeof(mload));
+      mload.op = LIR_LOAD_LOCAL;
+      mload.type = lp->t;
+      mload.a = (uint32_t)cd->sym_mult_local;
+      mload.line = root->line;
+      mload.col = root->col;
+      if (affine_buf_push(buf, &mload) != 0) {
+        return -1;
+      }
+    } else {
+      LangIrInstr push;
+      set_const_instr(&push, &deltas[ci], root);
+      if (affine_buf_push(buf, &push) != 0) {
+        return -1;
+      }
+    }
+    LangIrInstr add;
+    memset(&add, 0, sizeof(add));
+    add.op = cd->sym_mult_local >= 0 ? cd->sym_delta_op : LIR_ADD;
+    add.type = lp->t;
+    add.line = root->line;
+    add.col = root->col;
+    LangIrInstr dup;
+    memset(&dup, 0, sizeof(dup));
+    dup.op = LIR_DUP;
+    dup.type = LANG_IR_NO_INDEX;
+    dup.a = LANG_IR_NO_INDEX;
+    dup.b = LANG_IR_NO_INDEX;
+    dup.line = root->line;
+    dup.col = root->col;
+    LangIrInstr store;
+    memset(&store, 0, sizeof(store));
+    store.op = LIR_STORE_LOCAL;
+    store.type = lp->t;
+    store.a = temp;
+    store.line = root->line;
+    store.col = root->col;
+    if (affine_buf_push(buf, &add) != 0 ||
+        affine_buf_push(buf, &dup) != 0 ||
+        affine_buf_push(buf, &store) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+/* Proof-gated path for literal initial values and limits: no code is
+ * duplicated and each accumulator lives in a $aff temporary updated once at
+ * the latch. Returns 1 when applied, 0 when this loop stays unchanged, -1 on
+ * allocation failure. */
+static int affine_static_loop(LangIrModule *m, LangIrFunction *fn,
+                              const AffineLoop *lp, AffineCand *cands,
+                              size_t n_cands, LangIrOptimizeStats *st) {
+  uint32_t t = lp->t;
+  CVal cur = lp->init;
+  CVal final_iv;
+  memset(&final_iv, 0, sizeof(final_iv));
+  size_t count = 0u;
+  int reject = 0;
+  while (count <= AFFINE_MAX_ITERS) {
+    int cmp_true = 0;
+    if (!unroll_eval_cmp(m, lp->cmp, t, &cur, &lp->limit, &cmp_true)) {
+      reject = 1;
+      break;
+    }
+    int enter = lp->cond_op == LIR_JZ ? cmp_true : !cmp_true;
+    if (!enter) {
+      final_iv = cur;
+      break;
+    }
+    if (count >= AFFINE_MAX_ITERS) {
+      reject = 1;
+      break;
+    }
+    CVal next;
+    if (!unroll_eval_step(m, lp->step_op, t, &cur, &lp->step, &next)) {
+      reject = 1;
+      break;
+    }
+    cur = next;
+    count++;
+  }
+  if (reject || count == 0u) {
+    return 0;
+  }
+  (void)final_iv;
+  size_t n_valid = 0;
+  for (size_t ci = 0; ci < n_cands; ci++) {
+    const AffineIv *civ = &lp->ivs[cands[ci].var_index];
+    if (cands[ci].sym_mult_local >= 0 || !civ->have_init) {
+      continue;
+    }
+    CVal k = cands[ci].k;
+    CVal delta;
+    CVal prod;
+    if (!affine_delta_for_iv(m, civ, &k, &delta)) {
+      continue;
+    }
+    (void)delta;
+    CVal v = civ->init;
+    int valid = 1;
+    for (size_t it = 0; valid && it < count; it++) {
+      if (!unroll_eval_step(m, LIR_MUL, civ->type, &v, &k, &prod)) {
+        valid = 0;
+        break;
+      }
+      CVal next;
+      if (!unroll_eval_step(m, civ->step_op, civ->type, &v, &civ->step,
+                            &next)) {
+        valid = 0;
+        break;
+      }
+      v = next;
+    }
+    if (valid && !unroll_eval_step(m, LIR_MUL, civ->type, &v, &k, &prod)) {
+      valid = 0;
+    }
+    if (!valid) {
+      continue;
+    }
+    cands[ci].temp_local = -2;
+    n_valid++;
+  }
+  if (n_valid == 0u) {
+    return 0;
+  }
+  uint32_t *temps = (uint32_t *)malloc(n_valid * sizeof(uint32_t));
+  size_t *rep = (size_t *)malloc(n_valid * sizeof(size_t));
+  if (temps == NULL || rep == NULL) {
+    free(temps);
+    free(rep);
+    return -1;
+  }
+  size_t n_temps = 0;
+  for (size_t ci = 0; ci < n_cands; ci++) {
+    if (cands[ci].temp_local != -2) {
+      continue;
+    }
+    int found = -1;
+    for (size_t k = 0; k < n_temps; k++) {
+      const AffineCand *r = &cands[rep[k]];
+      if (affine_cand_same_key(r, &cands[ci])) {
+        found = (int)k;
+        break;
+      }
+    }
+    if (found >= 0) {
+      cands[ci].temp_local = (int)temps[found];
+    } else {
+      size_t old_nl = fn->n_locals;
+      LangIrLocal *grown =
+          (LangIrLocal *)realloc(fn->locals,
+                                 (old_nl + 1u) * sizeof(LangIrLocal));
+      if (grown == NULL) {
+        free(temps);
+        free(rep);
+        return -1;
+      }
+      fn->locals = grown;
+      char name[64];
+      (void)snprintf(name, sizeof(name), "$aff%zu", old_nl);
+      char *nm = inline_strdup(name);
+      if (nm == NULL) {
+        free(temps);
+        free(rep);
+        return -1;
+      }
+      fn->locals[old_nl].name = nm;
+      fn->locals[old_nl].type = t;
+      fn->n_locals = old_nl + 1u;
+      temps[n_temps] = (uint32_t)old_nl;
+      rep[n_temps] = ci;
+      cands[ci].temp_local = (int)old_nl;
+      n_temps++;
+      if (st != NULL) {
+        st->affine_temporaries++;
+      }
+    }
+  }
+  size_t n = fn->n_instrs;
+  size_t init_count = n_temps * 4u;
+  size_t update_count = n_temps * 4u;
+  size_t n_nop = 0;
+  for (size_t ci = 0; ci < n_cands; ci++) {
+    if (cands[ci].temp_local >= 0) {
+      n_nop += 2u;
+    }
+  }
+  if (n > SIZE_MAX - init_count - update_count) {
+    free(temps);
+    free(rep);
+    return -1;
+  }
+  size_t new_n = n - n_nop + init_count + update_count;
+  LangIrInstr *ni = (LangIrInstr *)malloc(new_n * sizeof(LangIrInstr));
+  if (ni == NULL) {
+    free(temps);
+    free(rep);
+    return -1;
+  }
+  size_t outn = 0;
+  ssize_t *at_load = (ssize_t *)malloc(n * sizeof(ssize_t));
+  ssize_t *at_push = (ssize_t *)malloc(n * sizeof(ssize_t));
+  ssize_t *at_root = (ssize_t *)malloc(n * sizeof(ssize_t));
+  if (at_load == NULL || at_push == NULL || at_root == NULL) {
+    free(at_load);
+    free(at_push);
+    free(at_root);
+    free(ni);
+    free(temps);
+    free(rep);
+    return -1;
+  }
+  for (size_t i = 0; i < n; i++) {
+    at_load[i] = -1;
+    at_push[i] = -1;
+    at_root[i] = -1;
+  }
+  for (size_t ci = 0; ci < n_cands; ci++) {
+    if (cands[ci].temp_local < 0) {
+      continue;
+    }
+    at_load[cands[ci].load_pos] = (ssize_t)ci;
+    at_push[cands[ci].push_pos] = (ssize_t)ci;
+    at_root[cands[ci].root_pos] = (ssize_t)ci;
+  }
+  for (size_t i = 0; i < n && outn < new_n; i++) {
+    if (i == lp->h) {
+      for (size_t k = 0; k < n_temps; k++) {
+        const AffineCand *r = &cands[rep[k]];
+        LangIrInstr ld;
+        memset(&ld, 0, sizeof(ld));
+        ld.op = LIR_LOAD_LOCAL;
+        ld.type = t;
+        ld.a = r->var;
+        ld.line = fn->instrs[i].line;
+        ld.col = fn->instrs[i].col;
+        ni[outn++] = ld;
+        CVal kv = r->k;
+        LangIrInstr push;
+        set_const_instr(&push, &kv, &fn->instrs[i]);
+        ni[outn++] = push;
+        LangIrInstr mul;
+        memset(&mul, 0, sizeof(mul));
+        mul.op = LIR_MUL;
+        mul.type = t;
+        mul.line = fn->instrs[i].line;
+        mul.col = fn->instrs[i].col;
+        ni[outn++] = mul;
+        LangIrInstr sto;
+        memset(&sto, 0, sizeof(sto));
+        sto.op = LIR_STORE_LOCAL;
+        sto.type = t;
+        sto.a = temps[k];
+        sto.line = fn->instrs[i].line;
+        sto.col = fn->instrs[i].col;
+        ni[outn++] = sto;
+      }
+    }
+    if (i == lp->latch) {
+      for (size_t k = 0; k < n_temps; k++) {
+        const AffineCand *r = &cands[rep[k]];
+        CVal delta;
+        CVal kv = r->k;
+        if (!affine_delta_for_iv(m, &lp->ivs[r->var_index], &kv, &delta)) {
+          free(at_load);
+          free(at_push);
+          free(at_root);
+          free(ni);
+          free(temps);
+          free(rep);
+          return -1;
+        }
+        LangIrInstr ld;
+        memset(&ld, 0, sizeof(ld));
+        ld.op = LIR_LOAD_LOCAL;
+        ld.type = t;
+        ld.a = temps[k];
+        ld.line = fn->instrs[i].line;
+        ld.col = fn->instrs[i].col;
+        ni[outn++] = ld;
+        LangIrInstr push;
+        set_const_instr(&push, &delta, &fn->instrs[i]);
+        ni[outn++] = push;
+        LangIrInstr add;
+        memset(&add, 0, sizeof(add));
+        add.op = LIR_ADD;
+        add.type = t;
+        add.line = fn->instrs[i].line;
+        add.col = fn->instrs[i].col;
+        ni[outn++] = add;
+        LangIrInstr sto;
+        memset(&sto, 0, sizeof(sto));
+        sto.op = LIR_STORE_LOCAL;
+        sto.type = t;
+        sto.a = temps[k];
+        sto.line = fn->instrs[i].line;
+        sto.col = fn->instrs[i].col;
+        ni[outn++] = sto;
+      }
+    }
+    if (at_load[i] >= 0 || at_push[i] >= 0) {
+      continue;
+    }
+    if (at_root[i] >= 0) {
+      const LangIrInstr *orig = &fn->instrs[i];
+      LangIrInstr ld;
+      memset(&ld, 0, sizeof(ld));
+      ld.op = LIR_LOAD_LOCAL;
+      ld.type = t;
+      ld.a = (uint32_t)cands[at_root[i]].temp_local;
+      ld.line = orig->line;
+      ld.col = orig->col;
+      ni[outn++] = ld;
+      continue;
+    }
+    ni[outn++] = fn->instrs[i];
+  }
+  free(at_load);
+  free(at_push);
+  free(at_root);
+  if (outn != new_n) {
+    free(ni);
+    free(temps);
+    free(rep);
+    return -1;
+  }
+  free(fn->instrs);
+  fn->instrs = ni;
+  fn->n_instrs = new_n;
+  size_t replaced = 0;
+  for (size_t ci = 0; ci < n_cands; ci++) {
+    if (cands[ci].temp_local >= 0) {
+      replaced++;
+    }
+  }
+  if (st != NULL) {
+    st->affine_strength_reductions += replaced;
+    for (size_t ci = 0; ci < n_cands; ci++) {
+      if (cands[ci].temp_local < 0) {
+        continue;
+      }
+      if (cands[ci].var != lp->iv) {
+        st->affine_derived_reductions++;
+      }
+      if (cands[ci].sym_mult_local >= 0) {
+        st->affine_symbolic_reductions++;
+      }
+    }
+    for (size_t k = 0; k < lp->n_ivs; k++) {
+      if (lp->ivs[k].multiply_derived) {
+        st->affine_multiply_derived_ivs++;
+        int bidx = affine_find_iv(lp->ivs, lp->n_ivs,
+                                  lp->ivs[k].derived_base);
+        if (bidx >= 0 && lp->ivs[bidx].multiply_derived) {
+          st->affine_derived_chains++;
+        }
+      }
+    }
+  }
+  free(temps);
+  free(rep);
+  return 1;
+}
+
+static int affine_static_eligible(const AffineLoop *lp,
+                                  const AffineCand *cands, size_t n_cands) {
+  if (!lp->limit_is_literal || !lp->have_init) {
+    return 0;
+  }
+  for (size_t ci = 0; ci < n_cands; ci++) {
+    if (cands[ci].sym_mult_local >= 0 ||
+        !lp->ivs[cands[ci].var_index].have_init) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* Literal-bounded affine loops use the proof-gated latch recurrence path. */
+static int affine_sr_once(LangIrModule *m, size_t fi, LangIrFunction *fn,
+                          LangIrOptimizeStats *st) {
+  (void)fi;
+  for (size_t h = 0; h < fn->n_instrs; h++) {
+    if (fn->instrs[h].op != LIR_LABEL) {
+      continue;
+    }
+    AffineLoop lp;
+    AffineCand *cands = NULL;
+    size_t n_cands = 0;
+    int mr = affine_match_loop(m, fn, h, &lp, &cands, &n_cands);
+    if (mr < 0) {
+      return -1;
+    }
+    if (mr == 0) {
+      continue;
+    }
+    if (!affine_static_eligible(&lp, cands, n_cands)) {
+      free(cands);
+      continue;
+    }
+    int rc = affine_static_loop(m, fn, &lp, cands, n_cands, st);
+    free(cands);
+    if (rc != 0) {
+      return rc;
+    }
+  }
+  return 0;
+}
+
+/* Exact peeled path for loops with a non-literal initial value or limit. */
+static int affine_peel_once(LangIrModule *m, size_t fi, LangIrFunction *fn,
+                            LangIrOptimizeStats *st) {
+  (void)fi;
+  for (size_t h = 0; h < fn->n_instrs; h++) {
+    if (fn->instrs[h].op != LIR_LABEL) {
+      continue;
+    }
+    AffineLoop lp;
+    AffineCand *cands = NULL;
+    size_t n_cands = 0;
+    int mr = affine_match_loop(m, fn, h, &lp, &cands, &n_cands);
+    if (mr < 0) {
+      return -1;
+    }
+    if (mr == 0) {
+      continue;
+    }
+    if (affine_static_eligible(&lp, cands, n_cands)) {
+      free(cands);
+      continue;
+    }
+    if (!is_signed_type(lp.t)) {
+      free(cands);
+      continue;
+    }
+    CVal *deltas = (CVal *)calloc(n_cands == 0u ? 1u : n_cands,
+                                  sizeof(CVal));
+    if (deltas == NULL) {
+      free(cands);
+      return -1;
+    }
+    size_t n_valid = 0;
+    for (size_t ci = 0; ci < n_cands; ci++) {
+      if (cands[ci].sym_mult_local >= 0) {
+        cands[ci].group = -2;
+        n_valid++;
+      } else if (affine_delta_for_iv(m, &lp.ivs[cands[ci].var_index],
+                                      &cands[ci].k, &deltas[ci])) {
+        cands[ci].group = -2;
+        n_valid++;
+      } else {
+        cands[ci].group = -1;
+      }
+    }
+    if (n_valid == 0u) {
+      free(deltas);
+      free(cands);
+      continue;
+    }
+    size_t *rep = (size_t *)malloc(n_valid * sizeof(size_t));
+    if (rep == NULL) {
+      free(deltas);
+      free(cands);
+      return -1;
+    }
+    size_t n_temps = 0;
+    for (size_t ci = 0; ci < n_cands; ci++) {
+      if (cands[ci].group != -2) {
+        continue;
+      }
+      int found = -1;
+      for (size_t k = 0; k < n_temps; k++) {
+        if (affine_cand_same_key(&cands[rep[k]], &cands[ci])) {
+          found = (int)k;
+          break;
+        }
+      }
+      if (found >= 0) {
+        cands[ci].group = found;
+      } else {
+        cands[ci].group = (int)n_temps;
+        rep[n_temps] = ci;
+        n_temps++;
+      }
+    }
+    unsigned char *group_first = (unsigned char *)calloc(n_temps, 1u);
+    if (group_first == NULL) {
+      free(rep);
+      free(deltas);
+      free(cands);
+      return -1;
+    }
+    for (size_t ci = 0; ci < n_cands; ci++) {
+      if (cands[ci].group < 0) {
+        continue;
+      }
+      size_t g = (size_t)cands[ci].group;
+      if (group_first[g] == 0u) {
+        cands[ci].is_first = 1;
+        group_first[g] = 1u;
+      }
+    }
+    size_t old_nl = fn->n_locals;
+    size_t new_nl = old_nl + n_temps;
+    if (n_temps > SIZE_MAX / sizeof(LangIrLocal) - old_nl) {
+      free(group_first);
+      free(rep);
+      free(deltas);
+      free(cands);
+      return -1;
+    }
+    LangIrLocal *new_locals =
+        (LangIrLocal *)malloc((new_nl == 0u ? 1u : new_nl) *
+                              sizeof(LangIrLocal));
+    if (new_locals == NULL) {
+      free(group_first);
+      free(rep);
+      free(deltas);
+      free(cands);
+      return -1;
+    }
+    if (old_nl > 0u) {
+      memcpy(new_locals, fn->locals, old_nl * sizeof(LangIrLocal));
+    }
+    size_t named = 0;
+    for (size_t k = 0; k < n_temps; k++) {
+      char name[64];
+      (void)snprintf(name, sizeof(name), "$aff%zu", old_nl + k);
+      char *nm = inline_strdup(name);
+      if (nm == NULL) {
+        for (size_t j = 0; j < named; j++) {
+          free(new_locals[old_nl + j].name);
+        }
+        free(new_locals);
+        free(group_first);
+        free(rep);
+        free(deltas);
+        free(cands);
+        return -1;
+      }
+      new_locals[old_nl + k].name = nm;
+      new_locals[old_nl + k].type = lp.t;
+      named++;
+    }
+    size_t n = fn->n_instrs;
+    ssize_t *at_load = (ssize_t *)malloc(n * sizeof(ssize_t));
+    ssize_t *at_push = (ssize_t *)malloc(n * sizeof(ssize_t));
+    ssize_t *at_root = (ssize_t *)malloc(n * sizeof(ssize_t));
+    if (at_load == NULL || at_push == NULL || at_root == NULL) {
+      free(at_load);
+      free(at_push);
+      free(at_root);
+      for (size_t j = 0; j < named; j++) {
+        free(new_locals[old_nl + j].name);
+      }
+      free(new_locals);
+      free(group_first);
+      free(rep);
+      free(deltas);
+      free(cands);
+      return -1;
+    }
+    for (size_t i = 0; i < n; i++) {
+      at_load[i] = -1;
+      at_push[i] = -1;
+      at_root[i] = -1;
+    }
+    for (size_t ci = 0; ci < n_cands; ci++) {
+      if (cands[ci].group < 0) {
+        continue;
+      }
+      at_load[cands[ci].load_pos] = (ssize_t)ci;
+      at_push[cands[ci].push_pos] = (ssize_t)ci;
+      at_root[cands[ci].root_pos] = (ssize_t)ci;
+    }
+    AffineInstrBuf buf;
+    memset(&buf, 0, sizeof(buf));
+    int oom = 0;
+    for (size_t i = 0; i < lp.h && !oom; i++) {
+      oom = affine_buf_push(&buf, &fn->instrs[i]) != 0;
+    }
+    for (size_t i = lp.cond_start; i <= lp.cond_end && !oom; i++) {
+      oom = affine_buf_push(&buf, &fn->instrs[i]) != 0;
+    }
+    if (!oom) {
+      oom = affine_emit_body(&buf, fn, &lp, cands, at_load, at_push, at_root,
+                             deltas, old_nl, 1) != 0;
+    }
+    if (!oom) {
+      oom = affine_buf_push(&buf, &fn->instrs[lp.latch]) != 0;
+    }
+    if (!oom) {
+      oom = affine_buf_push(&buf, &fn->instrs[lp.h]) != 0;
+    }
+    for (size_t i = lp.cond_start; i <= lp.cond_end && !oom; i++) {
+      oom = affine_buf_push(&buf, &fn->instrs[i]) != 0;
+    }
+    if (!oom) {
+      oom = affine_emit_body(&buf, fn, &lp, cands, at_load, at_push, at_root,
+                             deltas, old_nl, 0) != 0;
+    }
+    if (!oom) {
+      oom = affine_buf_push(&buf, &fn->instrs[lp.latch]) != 0;
+    }
+    for (size_t i = lp.latch + 1u; i < n && !oom; i++) {
+      oom = affine_buf_push(&buf, &fn->instrs[i]) != 0;
+    }
+    free(at_load);
+    free(at_push);
+    free(at_root);
+    free(group_first);
+    free(rep);
+    if (oom) {
+      free(buf.items);
+      for (size_t j = 0; j < named; j++) {
+        free(new_locals[old_nl + j].name);
+      }
+      free(new_locals);
+      free(deltas);
+      free(cands);
+      return -1;
+    }
+    free(fn->instrs);
+    fn->instrs = buf.items;
+    fn->n_instrs = buf.count;
+    free(fn->locals);
+    fn->locals = new_locals;
+    fn->n_locals = new_nl;
+    if (st != NULL) {
+      st->affine_temporaries += n_temps;
+      st->affine_strength_reductions += n_valid;
+      st->affine_peeled_loops++;
+      for (size_t ci = 0; ci < n_cands; ci++) {
+        if (cands[ci].group < 0) {
+          continue;
+        }
+        if (cands[ci].var != lp.iv) {
+          st->affine_derived_reductions++;
+        }
+        if (cands[ci].sym_mult_local >= 0) {
+          st->affine_symbolic_reductions++;
+        }
+      }
+      for (size_t k = 0; k < lp.n_ivs; k++) {
+        if (lp.ivs[k].multiply_derived) {
+          st->affine_multiply_derived_ivs++;
+          int bidx = affine_find_iv(lp.ivs, lp.n_ivs,
+                                    lp.ivs[k].derived_base);
+          if (bidx >= 0 && lp.ivs[bidx].multiply_derived) {
+            st->affine_derived_chains++;
+          }
+        }
+      }
+    }
+    free(deltas);
+    free(cands);
+    return 1;
+  }
+  return 0;
+}
+
+static int affine_sr_pass(LangIrModule *mod, LangIrOptimizeStats *st) {
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    LangIrFunction *fn = &mod->funcs[fi];
+    if (fn->is_extern || fn_has_alias_ops(fn)) {
+      continue;
+    }
+    for (int attempt = 0; attempt < 32; attempt++) {
+      int rc = affine_sr_once(mod, fi, fn, st);
+      if (rc < 0) {
+        return -1;
+      }
+      if (rc == 0) {
+        rc = affine_peel_once(mod, fi, fn, st);
+        if (rc < 0) {
+          return -1;
+        }
+      }
+      if (rc == 0) {
+        break;
+      }
+    }
+  }
+  return 0;
+}
+
+/* ---------------------------------------------------------------------- */
 /* 2x partial counted-loop unrolling (-O2/-O3)                            */
 /* ---------------------------------------------------------------------- */
 
@@ -3001,7 +7644,7 @@ static int loop_unroll2_once(LangIrModule *m, LangIrFunction *fn,
 static int loop_unroll2_pass(LangIrModule *mod, LangIrOptimizeStats *st) {
   for (size_t fi = 0; fi < mod->n_funcs; fi++) {
     LangIrFunction *fn = &mod->funcs[fi];
-    if (fn->is_extern) {
+    if (fn->is_extern || fn_has_alias_ops(fn)) {
       continue;
     }
     for (int attempt = 0; attempt < 16; attempt++) {
@@ -3388,7 +8031,7 @@ static int loop_hoist_once(LangIrFunction *fn, LangIrOptimizeStats *st) {
 static int loop_hoist_pass(LangIrModule *mod, LangIrOptimizeStats *st) {
   for (size_t fi = 0; fi < mod->n_funcs; fi++) {
     LangIrFunction *fn = &mod->funcs[fi];
-    if (fn->is_extern) {
+    if (fn->is_extern || fn_has_alias_ops(fn)) {
       continue;
     }
     for (int attempt = 0; attempt < 64; attempt++) {
@@ -3442,6 +8085,7 @@ static int sra_scalar_field_type(const LangIrModule *mod, uint32_t t) {
     case LIR_T_U64:
     case LIR_T_F64:
     case LIR_T_STR:
+    case LIR_T_FN:
       return 1;
     default:
       return 0;
@@ -3596,7 +8240,6 @@ static int sra_stack_io(const LangIrModule *mod, const LangIrFunction *fn,
     case LIR_STRUCT_GET:
     case LIR_LFIELD_ADDR:
     case LIR_PTR_LOAD:
-    case LIR_VIEW_NEW:
     case LIR_VIEW_GET:
     case LIR_VIEW_TARGET:
     case LIR_STR_LEN:
@@ -3605,6 +8248,10 @@ static int sra_stack_io(const LangIrModule *mod, const LangIrFunction *fn,
     case LIR_NOT:
     case LIR_BITNOT:
       *in_n = 1;
+      *out_n = 1;
+      return 1;
+    case LIR_VIEW_NEW:
+      *in_n = 2;
       *out_n = 1;
       return 1;
     case LIR_ADD:
@@ -3639,6 +8286,13 @@ static int sra_stack_io(const LangIrModule *mod, const LangIrFunction *fn,
       }
       *in_n = (int)in->b;
       *out_n = lang_ir_builtin_ret_type(in->a) != LIR_T_VOID ? 1 : 0;
+      return 1;
+    case LIR_CALL_INDIRECT:
+      if (in->a >= mod->n_types || mod->types[in->a].kind != LIR_T_FN) {
+        return 0;
+      }
+      *in_n = (int)in->b + 1;
+      *out_n = mod->types[in->a].fn_ret != LIR_T_VOID ? 1 : 0;
       return 1;
     default:
       return 0;
@@ -4290,11 +8944,15 @@ static int inline_emit_body(InlineBuf *b, const LangIrFunction *src,
       const LangIrFunction *callee = &st->mod->funcs[c.a];
       int inline_it = 0;
       if (!callee->is_extern) {
-        int cyclic = fn_in_call_cycle(st->mod, (size_t)c.a);
+        int cyclic = fn_has_alias_ops(callee)
+                         ? 0
+                         : fn_in_call_cycle(st->mod, (size_t)c.a);
         if (cyclic < 0) {
           return -1;
         }
-        if (cyclic) {
+        if (fn_has_alias_ops(callee)) {
+          st->st->inline_rejected_budget++;
+        } else if (cyclic) {
           st->st->inline_rejected_recursive++;
         } else if (depth >= LANG_IR_INLINE_MAX_DEPTH) {
           st->st->inline_rejected_depth++;
@@ -4403,7 +9061,7 @@ static int inline_pass(LangIrModule *mod, LangIrOptimizeStats *st) {
   state.st = st;
   for (size_t fi = 0; fi < mod->n_funcs; fi++) {
     LangIrFunction *fn = &mod->funcs[fi];
-    if (fn->is_extern) {
+    if (fn->is_extern || fn_has_alias_ops(fn)) {
       continue;
     }
     if (inline_rewrite_function(&state, fn) != 0) {
@@ -4444,12 +9102,13 @@ static size_t count_module_instrs(const LangIrModule *mod) {
 }
 
 static int run_cleanup_rounds(LangIrModule *mod, LangIrIssueList *issues,
-                              LangIrOptimizeStats *local, int max_rounds) {
+                              LangIrOptimizeStats *local, int max_rounds,
+                              int keep_labels) {
   for (int round = 0; round < max_rounds; round++) {
     int round_change = 0;
     for (size_t fi = 0; fi < mod->n_funcs; fi++) {
       LangIrFunction *fn = &mod->funcs[fi];
-      if (fn->is_extern) {
+      if (fn->is_extern || fn_has_alias_ops(fn)) {
         continue;
       }
       if (verify_pass_boundary(mod, issues) != 0) {
@@ -4490,6 +9149,20 @@ static int run_cleanup_rounds(LangIrModule *mod, LangIrIssueList *issues,
       }
       round_change |= changed;
       changed = 0;
+      rc = cse_pass(mod, fi, fn, issues, &changed, local);
+      if (rc != 0) {
+        if (verify_pass_boundary(mod, issues) == 0 && issues->count == 0) {
+          (void)lang_ir_issue_add(issues, "E0000",
+                                  fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                                  "out of memory in optimizer CSE pass");
+        }
+        return 1;
+      }
+      if (verify_pass_boundary(mod, issues) != 0) {
+        return 1;
+      }
+      round_change |= changed;
+      changed = 0;
       rc = dead_store_pass(fn, &changed, local);
       if (rc != 0) {
         (void)lang_ir_issue_add(issues, "E0000",
@@ -4520,7 +9193,7 @@ static int run_cleanup_rounds(LangIrModule *mod, LangIrIssueList *issues,
         return 1;
       }
       changed = 0;
-      rc = jump_cleanup_pass(fn, &changed, local);
+      rc = jump_cleanup_pass(fn, &changed, local, keep_labels);
       if (rc != 0) {
         (void)lang_ir_issue_add(issues, "E0000",
                                 fn->name != NULL ? fn->name : "?", SIZE_MAX,
@@ -4563,7 +9236,7 @@ static int range_check_elision_pass(LangIrModule *mod, LangIrOptimizeStats *st,
   *removed = 0;
   for (size_t fi = 0; fi < mod->n_funcs; fi++) {
     LangIrFunction *fn = &mod->funcs[fi];
-    if (fn->is_extern) {
+    if (fn->is_extern || fn_has_alias_ops(fn)) {
       continue;
     }
     int has_check = 0;
@@ -4602,37 +9275,28 @@ static int range_check_elision_pass(LangIrModule *mod, LangIrOptimizeStats *st,
   return 0;
 }
 
-static int module_has_view_ops(const LangIrModule *mod) {
-  for (size_t f = 0; mod != NULL && f < mod->n_funcs; f++) {
-    const LangIrFunction *fn = &mod->funcs[f];
-    for (size_t i = 0; i < fn->n_instrs; i++) {
-      LangIrOp op = fn->instrs[i].op;
-      if (op >= LIR_LADDR_LOCAL && op <= LIR_VIEW_INDEX_SET) {
-        return 1;
-      }
-    }
-  }
-  return 0;
-}
-
 int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
                                   LangIrIssueList *issues,
                                   LangIrOptimizeStats *stats) {
+  return lang_ir_optimize_module_profile(mod, opt_level, NULL, issues, stats);
+}
+
+int lang_ir_optimize_module_profile_opts(LangIrModule *mod, int opt_level,
+                                         const LangIrProfile *profile,
+                                         LangIrIssueList *issues,
+                                         LangIrOptimizeStats *stats,
+                                         int preserve_labels) {
   if (stats != NULL) {
     memset(stats, 0, sizeof(*stats));
   }
   if (issues == NULL) {
     return 1;
   }
-  if (module_has_view_ops(mod)) {
-    /* Address-taken locals and view handles are kept conservative until the
-     * optimizer models aliasing through view descriptors. */
-    if (stats != NULL) {
-      size_t n = count_module_instrs(mod);
-      stats->instrs_before = n;
-      stats->instrs_after = n;
-    }
-    return 0;
+  int keep_labels = preserve_labels || profile != NULL;
+  if (profile != NULL && opt_level <= 0) {
+    (void)lang_ir_issue_add(issues, "E0372", NULL, SIZE_MAX,
+                            "profile-guided IR layout requires -O1..-O3");
+    return 1;
   }
   if (opt_level <= 0) {
     if (stats != NULL) {
@@ -4648,7 +9312,7 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
   if (verify_pass_boundary(mod, issues) != 0) {
     return 1;
   }
-  if (run_cleanup_rounds(mod, issues, &local, 6) != 0) {
+  if (run_cleanup_rounds(mod, issues, &local, 6, keep_labels) != 0) {
     return 1;
   }
   if (opt_level >= 2) {
@@ -4665,24 +9329,73 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
       return 1;
     }
     if (local.inline_sites != sites_before) {
-      if (run_cleanup_rounds(mod, issues, &local, 6) != 0) {
+      if (run_cleanup_rounds(mod, issues, &local, 6, keep_labels) != 0) {
         return 1;
       }
     }
     if (verify_pass_boundary(mod, issues) != 0) {
       return 1;
     }
-    size_t unroll_before = local.loops_unrolled;
-    if (loop_unroll_pass(mod, &local) != 0) {
+    size_t tail_before = local.self_tail_calls;
+    for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+      LangIrFunction *fn = &mod->funcs[fi];
+      if (fn->is_extern) {
+        continue;
+      }
+      int trc = self_tail_call_pass(mod, fi, fn, &local);
+      if (trc < 0) {
+        (void)lang_ir_issue_add(issues, "E0000",
+                                fn->name != NULL ? fn->name : "?", SIZE_MAX,
+                                "out of memory in optimizer tail-call pass");
+        return 1;
+      }
+      if (verify_pass_boundary(mod, issues) != 0) {
+        return 1;
+      }
+    }
+    if (local.self_tail_calls != tail_before) {
+      if (run_cleanup_rounds(mod, issues, &local, 6, keep_labels) != 0) {
+        return 1;
+      }
+    }
+    if (verify_pass_boundary(mod, issues) != 0) {
+      return 1;
+    }
+    for (int uround = 0; uround < 8; uround++) {
+      size_t unroll_before = local.loops_unrolled;
+      if (loop_unroll_pass(mod, &local) != 0) {
+        (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                                "out of memory in optimizer loop unrolling");
+        return 1;
+      }
+      if (verify_pass_boundary(mod, issues) != 0) {
+        return 1;
+      }
+      if (local.loops_unrolled == unroll_before) {
+        break;
+      }
+      if (run_cleanup_rounds(mod, issues, &local, 6, keep_labels) != 0) {
+        return 1;
+      }
+      if (verify_pass_boundary(mod, issues) != 0) {
+        return 1;
+      }
+    }
+    if (verify_pass_boundary(mod, issues) != 0) {
+      return 1;
+    }
+    size_t affine_before = local.affine_strength_reductions;
+    if (affine_sr_pass(mod, &local) != 0) {
       (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
-                              "out of memory in optimizer loop unrolling");
+                              "out of memory in optimizer affine strength "
+                              "reduction");
       return 1;
     }
     if (verify_pass_boundary(mod, issues) != 0) {
       return 1;
     }
-    if (local.loops_unrolled != unroll_before) {
-      if (run_cleanup_rounds(mod, issues, &local, 6) != 0) {
+    if (local.affine_strength_reductions != affine_before) {
+      if (run_cleanup_rounds(mod, issues, &local, 6, keep_labels) != 0) {
         return 1;
       }
     }
@@ -4699,7 +9412,7 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
       return 1;
     }
     if (local.loops_partially_unrolled != partial_before) {
-      if (run_cleanup_rounds(mod, issues, &local, 6) != 0) {
+      if (run_cleanup_rounds(mod, issues, &local, 6, keep_labels) != 0) {
         return 1;
       }
     }
@@ -4716,9 +9429,21 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
       return 1;
     }
     if (local.loop_invariant_hoisted != hoist_before) {
-      if (run_cleanup_rounds(mod, issues, &local, 6) != 0) {
+      if (run_cleanup_rounds(mod, issues, &local, 6, keep_labels) != 0) {
         return 1;
       }
+    }
+    if (verify_pass_boundary(mod, issues) != 0) {
+      return 1;
+    }
+    int tail_rc = tail_call_pass(mod, &local);
+    if (tail_rc < 0) {
+      (void)lang_ir_issue_add(issues, "E0000", NULL, SIZE_MAX,
+                              "out of memory in optimizer tail-call trampoline");
+      return 1;
+    }
+    if (verify_pass_boundary(mod, issues) != 0) {
+      return 1;
     }
   }
   size_t range_removed = 0;
@@ -4729,8 +9454,16 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
   }
   if (range_removed != 0u) {
     if (verify_pass_boundary(mod, issues) != 0 ||
-        run_cleanup_rounds(mod, issues, &local, 6) != 0 ||
+        run_cleanup_rounds(mod, issues, &local, 6, keep_labels) != 0 ||
         verify_pass_boundary(mod, issues) != 0) {
+      return 1;
+    }
+  }
+  if (profile != NULL) {
+    if (lang_ir_profile_layout_module(mod, profile, issues, &local) != 0) {
+      return 1;
+    }
+    if (verify_pass_boundary(mod, issues) != 0) {
       return 1;
     }
   }
@@ -4744,7 +9477,15 @@ int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
   return 0;
 }
 
+int lang_ir_optimize_module_profile(LangIrModule *mod, int opt_level,
+                                    const LangIrProfile *profile,
+                                    LangIrIssueList *issues,
+                                    LangIrOptimizeStats *stats) {
+  return lang_ir_optimize_module_profile_opts(
+      mod, opt_level, profile, issues, stats, profile != NULL);
+}
+
 int lang_ir_optimize_module(LangIrModule *mod, int opt_level,
                             LangIrIssueList *issues) {
-  return lang_ir_optimize_module_stats(mod, opt_level, issues, NULL);
+  return lang_ir_optimize_module_profile(mod, opt_level, NULL, issues, NULL);
 }

@@ -1,0 +1,366 @@
+import std::collections;
+import std::prelude;
+
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_str(s: str);
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+
+fn map_i32_sum(m: view collections::HashMap[i32, i64]) -> i64 {
+  i64 total = 0i64;
+  i32 i = 0;
+  while collections::hash_map_iter_valid[i32, i64](m, i) {
+    total = total + collections::hash_map_value_at[i32, i64](m, i);
+    i = i + 1;
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  // ---- basic HashMap[i32, i64] API ----
+  collections::HashMap[i32, i64] m =
+    collections::hash_map_new[i32, i64](0, 0i64);
+  assert(collections::hash_map_len[i32, i64](&m) == 0);
+  assert(collections::hash_map_is_empty[i32, i64](&m));
+  assert(collections::hash_map_capacity[i32, i64](&m) == 16);
+  assert(collections::hash_map_tombstone_count[i32, i64](&m) == 0);
+  assert(!collections::hash_map_contains[i32, i64](&m, 7));
+  assert(!prelude::option_is_some[i64](
+    collections::hash_map_lookup[i32, i64](&m, 7)));
+  assert(collections::hash_map_get_or[i32, i64](&m, 7, -1i64) == -1i64);
+  assert(collections::hash_map_put[i32, i64](&mut m, 7, 70i64));
+  assert(!collections::hash_map_put[i32, i64](&mut m, 7, 77i64));
+  assert(collections::hash_map_len[i32, i64](&m) == 1);
+  assert(collections::hash_map_get_or[i32, i64](&m, 7, -1i64) == 77i64);
+  prelude::Option[i64] looked = collections::hash_map_lookup[i32, i64](&m, 7);
+  i64 lv = -1i64;
+  match looked {
+    prelude::Option::Some(v) => { lv = v; },
+    prelude::Option::None => { assert(false); },
+  }
+  assert(lv == 77i64);
+  assert(collections::hash_map_put[i32, i64](&mut m, 4, 40i64));
+  assert(collections::hash_map_key_at[i32, i64](&m, 0) == 7);
+  assert(collections::hash_map_value_at[i32, i64](&m, 0) == 77i64);
+  assert(collections::hash_map_key_at[i32, i64](&m, 1) == 4);
+  assert(collections::hash_map_value_at[i32, i64](&m, 1) == 40i64);
+  assert(collections::hash_map_remove[i32, i64](&mut m, 7));
+  assert(!collections::hash_map_remove[i32, i64](&mut m, 7));
+  assert(collections::hash_map_len[i32, i64](&m) == 1);
+  assert(collections::hash_map_put[i32, i64](&mut m, 7, 700i64));
+  // Reinsertion appends to deterministic insertion order.
+  assert(collections::hash_map_key_at[i32, i64](&m, 0) == 4);
+  assert(collections::hash_map_key_at[i32, i64](&m, 1) == 7);
+  assert(map_i32_sum(&m) == 740i64);
+  collections::hash_map_clear[i32, i64](&mut m);
+  assert(collections::hash_map_len[i32, i64](&m) == 0);
+  assert(collections::hash_map_capacity[i32, i64](&m) == 16);
+  assert(collections::hash_map_tombstone_count[i32, i64](&m) == 0);
+  assert(collections::hash_map_put[i32, i64](&mut m, 9, 90i64));
+  assert(collections::hash_map_get_or[i32, i64](&m, 9, 0i64) == 90i64);
+  collections::hash_map_free[i32, i64](m);
+
+  // ---- explicit collisions (all hash to slot 0 mod 16) ----
+  collections::HashMap[i32, i64] cm =
+    collections::hash_map_new[i32, i64](0, 0i64);
+  assert(collections::hash_map_put[i32, i64](&mut cm, -66, 0i64));
+  assert(collections::hash_map_put[i32, i64](&mut cm, -43, 1i64));
+  assert(collections::hash_map_put[i32, i64](&mut cm, 0, 2i64));
+  assert(collections::hash_map_put[i32, i64](&mut cm, 3, 3i64));
+  assert(collections::hash_map_put[i32, i64](&mut cm, 50, 4i64));
+  assert(collections::hash_map_put[i32, i64](&mut cm, 69, 5i64));
+  assert(collections::hash_map_put[i32, i64](&mut cm, 73, 6i64));
+  assert(collections::hash_map_put[i32, i64](&mut cm, 83, 7i64));
+  assert(collections::hash_map_len[i32, i64](&cm) == 8);
+  assert(collections::hash_map_capacity[i32, i64](&cm) == 16);
+  // Ninth colliding key forces growth/rehash of the probe chain.
+  assert(collections::hash_map_put[i32, i64](&mut cm, 116, 8i64));
+  assert(collections::hash_map_capacity[i32, i64](&cm) == 32);
+  assert(collections::hash_map_put[i32, i64](&mut cm, 143, 9i64));
+  i32 ci = 0;
+  i32[10] ckeys = [-66, -43, 0, 3, 50, 69, 73, 83, 116, 143];
+  while ci < 10 {
+    i32 k = ckeys[ci];
+    assert(collections::hash_map_contains[i32, i64](&cm, k));
+    assert(collections::hash_map_get_or[i32, i64](&cm, k, -1i64) ==
+           ci as i64);
+    ci = ci + 1;
+  }
+  assert(!collections::hash_map_contains[i32, i64](&cm, 1));
+  assert(collections::hash_map_remove[i32, i64](&mut cm, 0));
+  assert(collections::hash_map_remove[i32, i64](&mut cm, 50));
+  assert(!collections::hash_map_contains[i32, i64](&cm, 0));
+  assert(!collections::hash_map_contains[i32, i64](&cm, 50));
+  assert(collections::hash_map_contains[i32, i64](&cm, 69));
+  assert(collections::hash_map_contains[i32, i64](&cm, 143));
+  assert(collections::hash_map_put[i32, i64](&mut cm, 0, 100i64));
+  assert(collections::hash_map_get_or[i32, i64](&cm, 0, -1i64) == 100i64);
+  collections::hash_map_free[i32, i64](cm);
+
+  // ---- growth/rehash, iterator order, shrink and tombstone cleanup ----
+  collections::HashMap[i32, i64] gm =
+    collections::hash_map_new[i32, i64](0, 0i64);
+  i32 i = 0;
+  while i < 100 {
+    assert(collections::hash_map_put[i32, i64](&mut gm, i, (i * 10) as i64));
+    i = i + 1;
+  }
+  assert(collections::hash_map_len[i32, i64](&gm) == 100);
+  assert(collections::hash_map_capacity[i32, i64](&gm) == 256);
+  assert(collections::hash_map_tombstone_count[i32, i64](&gm) == 0);
+  assert(collections::hash_map_get_or[i32, i64](&gm, 0, -1i64) == 0i64);
+  assert(collections::hash_map_get_or[i32, i64](&gm, 63, -1i64) == 630i64);
+  assert(collections::hash_map_get_or[i32, i64](&gm, 99, -1i64) == 990i64);
+  assert(!collections::hash_map_put[i32, i64](&mut gm, 55, 555i64));
+  assert(collections::hash_map_get_or[i32, i64](&gm, 55, -1i64) == 555i64);
+  // Full order preserved across rehash: 0..100.
+  i = 0;
+  while i < 100 {
+    assert(collections::hash_map_key_at[i32, i64](&gm, i) == i);
+    if i == 55 {
+      assert(collections::hash_map_value_at[i32, i64](&gm, i) == 555i64);
+    } else {
+      assert(collections::hash_map_value_at[i32, i64](&gm, i) ==
+             (i * 10) as i64);
+    }
+    i = i + 1;
+  }
+  // Delete a prefix: removals preserve relative order and shrink capacity.
+  i = 0;
+  while i < 70 {
+    assert(collections::hash_map_remove[i32, i64](&mut gm, i));
+    i = i + 1;
+  }
+  assert(collections::hash_map_len[i32, i64](&gm) == 30);
+  assert(collections::hash_map_capacity[i32, i64](&gm) == 64);
+  // Shrink rehash cleaned earlier tombstones; the final delete leaves one.
+  assert(collections::hash_map_tombstone_count[i32, i64](&gm) <= 1);
+  i = 0;
+  while i < 30 {
+    i32 expect_key = i + 70;
+    assert(collections::hash_map_key_at[i32, i64](&gm, i) == expect_key);
+    assert(collections::hash_map_contains[i32, i64](&gm, expect_key));
+    i = i + 1;
+  }
+  // Remove the rest: empty cleanup resets capacity and tombstones.
+  i = 70;
+  while i < 100 {
+    assert(collections::hash_map_remove[i32, i64](&mut gm, i));
+    i = i + 1;
+  }
+  assert(collections::hash_map_len[i32, i64](&gm) == 0);
+  assert(collections::hash_map_capacity[i32, i64](&gm) == 16);
+  assert(collections::hash_map_tombstone_count[i32, i64](&gm) == 0);
+  assert(!collections::hash_map_iter_valid[i32, i64](&gm, 0));
+  collections::hash_map_free[i32, i64](gm);
+
+  // Tombstone cleanup triggered by deletion at high load.
+  collections::HashMap[i32, i64] tm =
+    collections::hash_map_new[i32, i64](0, 0i64);
+  i = 0;
+  while i < 20 {
+    collections::hash_map_put[i32, i64](&mut tm, i, i as i64);
+    i = i + 1;
+  }
+  assert(collections::hash_map_capacity[i32, i64](&tm) == 64);
+  i = 0;
+  while i < 10 {
+    assert(collections::hash_map_remove[i32, i64](&mut tm, i));
+    i = i + 1;
+  }
+  assert(collections::hash_map_len[i32, i64](&tm) == 10);
+  assert(collections::hash_map_capacity[i32, i64](&tm) == 32);
+  assert(collections::hash_map_tombstone_count[i32, i64](&tm) == 5);
+  i = 0;
+  while i < 10 {
+    assert(collections::hash_map_contains[i32, i64](&tm, i + 10));
+    assert(collections::hash_map_key_at[i32, i64](&tm, i) == i + 10);
+    i = i + 1;
+  }
+  // Tombstones accumulate until cleanup threshold, then rehash clears them.
+  assert(collections::hash_map_remove[i32, i64](&mut tm, 10));
+  assert(collections::hash_map_remove[i32, i64](&mut tm, 11));
+  assert(collections::hash_map_remove[i32, i64](&mut tm, 12));
+  assert(collections::hash_map_remove[i32, i64](&mut tm, 13));
+  assert(collections::hash_map_len[i32, i64](&tm) == 6);
+  assert(collections::hash_map_capacity[i32, i64](&tm) == 16);
+  // Cleanup rehash fired on the third removal; the fourth leaves one tombstone.
+  assert(collections::hash_map_tombstone_count[i32, i64](&tm) == 1);
+  i = 0;
+  while i < 6 {
+    assert(collections::hash_map_contains[i32, i64](&tm, i + 14));
+    assert(collections::hash_map_key_at[i32, i64](&tm, i) == i + 14);
+    i = i + 1;
+  }
+  collections::hash_map_free[i32, i64](tm);
+
+  // Larger table crossing level-1/level-2 directory children.
+  collections::HashMap[i32, i32] big =
+    collections::hash_map_new[i32, i32](0, 0);
+  i = 0;
+  while i < 260 {
+    assert(collections::hash_map_put[i32, i32](&mut big, i, i * 3));
+    i = i + 1;
+  }
+  assert(collections::hash_map_capacity[i32, i32](&big) == 1024);
+  i = 0;
+  while i < 260 {
+    assert(collections::hash_map_get_or[i32, i32](&big, i, -1) == i * 3);
+    if i % 7 == 0 {
+      assert(collections::hash_map_key_at[i32, i32](&big, i) == i);
+    }
+    i = i + 1;
+  }
+  i = 0;
+  while i < 10 {
+    assert(collections::hash_map_remove[i32, i32](&mut big, i * 2));
+    i = i + 1;
+  }
+  assert(collections::hash_map_len[i32, i32](&big) == 250);
+  i = 0;
+  while i < 260 {
+    if i < 20 && i % 2 == 0 {
+      assert(!collections::hash_map_contains[i32, i32](&big, i));
+    } else {
+      assert(collections::hash_map_get_or[i32, i32](&big, i, -1) == i * 3);
+    }
+    i = i + 1;
+  }
+  collections::hash_map_free[i32, i32](big);
+
+  // ---- string keys (including explicit FNV collisions) and other key types ----
+  collections::HashMap[str, i64] sm =
+    collections::hash_map_new[str, i64]("", 0i64);
+  collections::hash_map_put[str, i64](&mut sm, "k11", 11i64);
+  collections::hash_map_put[str, i64](&mut sm, "k28", 28i64);
+  collections::hash_map_put[str, i64](&mut sm, "k64", 64i64);
+  collections::hash_map_put[str, i64](&mut sm, "k77", 77i64);
+  collections::hash_map_put[str, i64](&mut sm, "k86", 86i64);
+  assert(collections::hash_map_len[str, i64](&sm) == 5);
+  assert(collections::hash_map_get_or[str, i64](&sm, "k64", -1i64) == 64i64);
+  assert(collections::hash_map_get_or[str, i64](&sm, "k77", -1i64) == 77i64);
+  assert(collections::hash_map_remove[str, i64](&mut sm, "k28"));
+  assert(!collections::hash_map_contains[str, i64](&sm, "k28"));
+  assert(collections::hash_map_contains[str, i64](&sm, "k11"));
+  assert(collections::hash_map_contains[str, i64](&sm, "k86"));
+  assert(collections::hash_map_key_at[str, i64](&sm, 0) == "k11");
+  assert(collections::hash_map_key_at[str, i64](&sm, 1) == "k64");
+  assert(collections::hash_map_key_at[str, i64](&sm, 2) == "k77");
+  assert(collections::hash_map_key_at[str, i64](&sm, 3) == "k86");
+  assert(collections::hash_map_put[str, i64](&mut sm, "", 0i64));
+  assert(collections::hash_map_get_or[str, i64](&sm, "", -1i64) == 0i64);
+  collections::hash_map_free[str, i64](sm);
+
+  collections::HashMap[i64, str] im =
+    collections::hash_map_new[i64, str](0i64, "");
+  collections::hash_map_put[i64, str](&mut im, -9223372036854775807i64, "min");
+  collections::hash_map_put[i64, str](&mut im, 9223372036854775807i64, "max");
+  collections::hash_map_put[i64, str](&mut im, 0i64, "zero");
+  assert(collections::hash_map_get_or[i64, str](
+           &im, -9223372036854775807i64, "x") == "min");
+  assert(collections::hash_map_get_or[i64, str](
+           &im, 9223372036854775807i64, "x") == "max");
+  assert(collections::hash_map_get_or[i64, str](&im, 0i64, "x") == "zero");
+  collections::hash_map_free[i64, str](im);
+
+  collections::HashMap[u64, i32] um =
+    collections::hash_map_new[u64, i32](0u64, 0);
+  collections::hash_map_put[u64, i32](&mut um, 18446744073709551615u64, 1);
+  collections::hash_map_put[u64, i32](&mut um, 0u64, 2);
+  collections::hash_map_put[u64, i32](&mut um, 4294967296u64, 3);
+  assert(collections::hash_map_get_or[u64, i32](
+           &um, 18446744073709551615u64, -1) == 1);
+  assert(collections::hash_map_get_or[u64, i32](&um, 4294967296u64, -1) == 3);
+  collections::hash_map_free[u64, i32](um);
+
+  collections::HashMap[u32, i64] u32m =
+    collections::hash_map_new[u32, i64](0u32, 0i64);
+  collections::hash_map_put[u32, i64](&mut u32m, 4294967295u32, 9i64);
+  collections::hash_map_put[u32, i64](&mut u32m, 0u32, 8i64);
+  assert(collections::hash_map_get_or[u32, i64](&u32m, 4294967295u32, -1i64) ==
+         9i64);
+  assert(collections::hash_map_get_or[u32, i64](&u32m, 0u32, -1i64) == 8i64);
+  collections::hash_map_free[u32, i64](u32m);
+
+  // ---- HashSet[i64] / HashSet[str] ----
+  collections::HashSet[i64] hs = collections::hash_set_new[i64](0i64);
+  assert(collections::hash_set_is_empty[i64](&hs));
+  assert(collections::hash_set_capacity[i64](&hs) == 16);
+  assert(collections::hash_set_insert[i64](&mut hs, 0i64));
+  assert(!collections::hash_set_insert[i64](&mut hs, 0i64));
+  i = 1;
+  while i < 60 {
+    assert(collections::hash_set_insert[i64](&mut hs, i as i64));
+    i = i + 1;
+  }
+  assert(collections::hash_set_len[i64](&hs) == 60);
+  assert(collections::hash_set_capacity[i64](&hs) == 128);
+  assert(collections::hash_set_contains[i64](&hs, 59i64));
+  assert(!collections::hash_set_contains[i64](&hs, 60i64));
+  assert(collections::hash_set_remove[i64](&mut hs, 5i64));
+  assert(!collections::hash_set_remove[i64](&mut hs, 5i64));
+  assert(!collections::hash_set_remove[i64](&mut hs, 100i64));
+  assert(collections::hash_set_len[i64](&hs) == 59);
+  // 0..60 inserted in order; remove 5 => key_at(5) is 6.
+  assert(collections::hash_set_key_at[i64](&hs, 5) == 6i64);
+  assert(collections::hash_set_key_at[i64](&hs, 58) == 59i64);
+  i = 0;
+  while i < 59 {
+    i64 expected = i as i64;
+    if i >= 5 { expected = (i + 1) as i64; }
+    assert(collections::hash_set_key_at[i64](&hs, i) == expected);
+    i = i + 1;
+  }
+  assert(collections::hash_set_remove[i64](&mut hs, 0i64));
+  assert(collections::hash_set_remove[i64](&mut hs, 1i64));
+  collections::hash_set_clear[i64](&mut hs);
+  assert(collections::hash_set_is_empty[i64](&hs));
+  assert(collections::hash_set_capacity[i64](&hs) == 16);
+  assert(collections::hash_set_tombstone_count[i64](&hs) == 0);
+  assert(collections::hash_set_insert[i64](&mut hs, 7i64));
+  assert(collections::hash_set_contains[i64](&hs, 7i64));
+  collections::hash_set_free[i64](hs);
+
+  collections::HashSet[str] hss = collections::hash_set_new[str]("");
+  assert(collections::hash_set_insert[str](&mut hss, "red"));
+  assert(collections::hash_set_insert[str](&mut hss, "green"));
+  assert(!collections::hash_set_insert[str](&mut hss, "red"));
+  assert(collections::hash_set_insert[str](&mut hss, "blue"));
+  assert(collections::hash_set_len[str](&hss) == 3);
+  assert(collections::hash_set_remove[str](&mut hss, "green"));
+  assert(!collections::hash_set_contains[str](&hss, "green"));
+  assert(collections::hash_set_key_at[str](&hss, 0) == "red");
+  assert(collections::hash_set_key_at[str](&hss, 1) == "blue");
+  assert(collections::hash_set_iter_valid[str](&hss, 1));
+  assert(!collections::hash_set_iter_valid[str](&hss, 2));
+  collections::hash_set_clear[str](&mut hss);
+  assert(collections::hash_set_insert[str](&mut hss, "reuse"));
+  assert(collections::hash_set_key_at[str](&hss, 0) == "reuse");
+  collections::hash_set_free[str](hss);
+
+  // Repeated create/clear/free cycles exercise cleanup.
+  i = 0;
+  while i < 20 {
+    collections::HashMap[i32, i64] loop_m =
+      collections::hash_map_new[i32, i64](0, 0i64);
+    i32 j = 0;
+    while j < 40 {
+      collections::hash_map_put[i32, i64](&mut loop_m, j, j as i64);
+      j = j + 1;
+    }
+    collections::hash_map_clear[i32, i64](&mut loop_m);
+    assert(collections::hash_map_is_empty[i32, i64](&loop_m));
+    collections::hash_map_free[i32, i64](loop_m);
+    i = i + 1;
+  }
+
+  print_i32(60);
+  print_nl();
+  print_bool(true);
+  print_nl();
+  print_str("hash-containers-ok");
+  print_nl();
+  return 0;
+}

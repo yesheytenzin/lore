@@ -49,27 +49,59 @@ view i32 e = &arr[1];        // element reference
   overwritten, and moving a `view mut` handle into a `view` binding
   transfers it).
 - Views may be passed as parameters and returned when their origin is a
-  parameter/global that outlives the return; returning a view of a local is
-  rejected (`E0305`).
+  parameter/global that outlives the return; returning a view of a local or
+  a by-value parameter is rejected (`E0305`). Borrowing `*box` borrows the
+  owning `Box` binding, so moving or freeing the Box while the view is live
+  is rejected (`E0302`). View types cannot yet be stored in struct fields,
+  enum payloads, or arrays of aggregates; such declarations are rejected
+  loudly with `E0200` (no dangling aggregate views).
 
 ## Execution and backend status
 
 - VM: fully executes `&`, `&mut`, deref reads/writes, field/index lvalues
   through views, view parameters/returns, and slice indexing with bounds
-  checks. Invalid/dangling handles report `E0305`; mutation through a read
-  view reports `E0302` at runtime as a second line of defense.
-- IR/native: borrowed views and slice views lower through opaque non-null
-  runtime descriptors (`[target, len, mut]` handles) on direct x86-64,
-  fast-dev, ARM64, and LLVM. Lvalue addressing, field/index paths, view
-  parameters/returns and mutable slice element writes are supported; slice
-  indexing performs the same `R0001` bounds trap as VM execution. Sema and
-  ownership continue to enforce compile-time `E0302`/`E0305` rejection.
-  Runtime dangling-handle validation and the read-only runtime defense are
-  not replicated natively because ownership rejects those programs earlier.
-- Raw pointers (`ptr[T]`, nullable pointers, pointer arithmetic) are now
+  checks. Runtime defenses report registered traps: `R0007`
+  (`dangling_view`) for an invalid handle, a view whose owning frame or
+  binding is dead, or a view into a freed `Box`; `R0008`
+  (`read_only_view`) for writes or mutable reborrows through a read-only
+  view.
+- IR/native: borrowed views and slice views lower through 32-byte opaque
+  non-null descriptors `[target, len, flags, owner]` on direct x86-64,
+  fast-dev, ARM64, and LLVM. `flags` carries mutability and the owner kind
+  (static, local frame token, or `Box` heap cell); locals use a per-function
+  liveness token initialized at entry and cleared before every return, and
+  `Box` cells carry a 16-byte header with a live magic word cleared on free.
+  Every view read/write/address/index operation validates the descriptor,
+  owner token/lifetime, and mutability, and slice indexing performs the same
+  `R0001` bounds trap as VM execution; writes require mutable descriptors and
+  otherwise trap `R0008`, and dead/freed/invalid views trap `R0007` across
+  direct x86-64, fast-dev, direct/fast ARM64, and LLVM.
+- Sema and ownership continue to enforce compile-time `E0302`/`E0305`
+  rejection and reject view storage in aggregate fields with `E0200`.
+  The runtime checks are a second line of defense for IR/unsafe paths and
+  for programs built through APIs that bypass ownership.
+- Raw pointers (`ptr[T]`, nullable pointers, pointer arithmetic) are
   implemented with `unchecked` gating; see `docs/pointers.md`.
-- Native optimizer passes skip modules containing view/address operations
-  for now (conservative aliasing).
+- Native optimizer aliasing: functions containing address-taking, raw
+  pointer, or view operations are kept unoptimized as a unit (no proof-check
+  elision, scalar replacement, inlining, unrolling, or hoisting inside them),
+  while alias-free functions in the same module still receive the normal
+  optimizer passes. This avoids miscompiling aliased accesses without
+  skipping whole modules.
+
+## Formal model
+
+`proofs/lean/MemorySemantics.lean` and `MemorySafety.lean` model borrowed views
+as descriptors with an owner token (`frame` or `Box` cell), target address,
+offset, length and read-only flag. They prove explicit traps for dead frame
+tokens (`viewRead_dead_frame_traps`), freed box owners/targets
+(`viewRead_freed_box_owner_traps`, `viewRead_freed_target_traps`), dangling
+targets, read-only writes (`viewWrite_readonly_traps`), and bounds failures
+(`viewRead_oob_traps`, `viewWrite_oob_traps`), with `viewRead_ok_valid` and
+`viewWrite_ok_valid` characterizing successful accesses. The model covers this
+block's memory/trap contract only; aggregate-field embedding, frame semantics
+beyond owner tokens, and correspondence to generated native descriptors remain
+outside the proof.
 
 ## Tests
 
@@ -78,6 +110,12 @@ view i32 e = &arr[1];        // element reference
 - `tests/conformance/slice_coercion.lore` (mut->read weakening, sized->unsized
   slice widening, `T[]` parameters, handle rebinding)
 - `tests/conformance/err_view_widen_mut.lore` (`E0200` for read view -> mut)
+- `tests/conformance/err_view_box_free.lore` (`E0302` Box free while viewed)
+- `tests/conformance/err_view_param_escape.lore` (`E0305` by-value param escape)
+- `tests/conformance/err_view_field_aggregate.lore` (`E0200` aggregate field view)
+- `tests/conformance/trap_view_readonly.lore` (`R0008`)
+- `tests/conformance/trap_view_dangling.lore` (`R0007`)
+- `tests/conformance/trap_view_box_freed.lore` (`R0007`)
 - `tests/ownership/valid_view_slice_coercion.lore`
 - `tests/conformance/err_view_read_mutate.lore` (`E0302`)
 - `tests/conformance/err_view_slice_local_escape.lore` (`E0305`)
@@ -85,4 +123,8 @@ view i32 e = &arr[1];        // element reference
 - `tests/ownership/valid_move_borrow_view.lore`,
   `tests/ownership/err_borrow_mutation.lore`,
   `tests/ownership/err_view_escape.lore`
-- `tests/unit/test_vm.c` (`views_references_slices`)
+- `tests/unit/test_vm.c` (`views_references_slices` plus runtime trap tests)
+- `tests/unit/test_ir.c` (`test_optimizer_view_alias_conservative`)
+- `tests/backend/test_fast_dev.py`, `test_arm64_direct.py`,
+  `test_fast_arm64.py`, and `tests/build/test_llvm_pipeline.py` (runtime view
+  trap parity across direct/fast/ARM64/LLVM)

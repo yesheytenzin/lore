@@ -1,0 +1,14 @@
+// Differential corpus: a packed i64 multiply lane overflow must trap R0002
+// with the same stdout ordering and exit status as the scalar/LLVM path.
+fn main() -> i32 {
+  print_i32(7); print_nl();
+  i64[17] a = [1,2,3,4294967296,5,6,7,8,9,10,11,12,13,14,15,16,17];
+  i64[17] b = [3,3,3,2147483648,3,3,3,3,3,3,3,3,3,3,3,3,3];
+  i32 i = 0;
+  while i < 17 {
+    a[i] = a[i] * b[i];
+    i = i + 1;
+  }
+  print_i64(a[0]); print_nl();
+  return 0;
+}

@@ -1,0 +1,5 @@
+schema_version = 1
+name = "matmul"
+category = "runtime"
+iterations = 40
+description = "Multiply seeded 20x20 f64 matrices for several rounds and checksum the result cells."

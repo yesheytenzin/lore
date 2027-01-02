@@ -1,5 +1,9 @@
 # Versioned simplicity, compile-time, runtime, memory, and binary-size budgets.
 # spec-check verifies that [current] <= [caps]; raising a cap requires an RFC.
+# Task #83 raised prelude_items 30 -> 44 to cover the generic Option/Result
+# callback combinators (map/and_then/or_else/filter/flatten/ok_or_else and
+# Result map/map_err/and_then/or_else/map_or/unwrap_or_else/unwrap_err_or_else);
+# see task.md #83 and docs/stdlib.md for the API budget review.
 
 schema_version = 1
 
@@ -10,16 +14,16 @@ builtins = 90
 compile_diagnostics = 110
 runtime_traps = 20
 lint_warnings = 10
-prelude_items = 30
+prelude_items = 44
 
 [current]
 keywords = 35
-grammar_productions = 64
-builtins = 25
-compile_diagnostics = 18
-runtime_traps = 5
-lint_warnings = 1
-prelude_items = 10
+grammar_productions = 74
+builtins = 70
+compile_diagnostics = 26
+runtime_traps = 8
+lint_warnings = 7
+prelude_items = 44
 
 # Compile-time targets. All are gates in CI on the committed corpora.
 [compile.targets]

@@ -1,0 +1,10 @@
+// test: matching on a drop-typed field by value is rejected loudly
+// expect-error: E0200
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+struct Outer { s: S }
+fn main() -> i32 {
+  Outer o = Outer(S(1));
+  match o.s { _ => { print_i32(1); }, }
+  return 0;
+}

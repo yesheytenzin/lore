@@ -1,0 +1,20 @@
+// Differential corpus: tuple values, destructuring, equality, and generics.
+fn swap[T, U](p: (T, U)) -> (U, T) {
+  match p {
+    (a, b) => { return (b, a); },
+  }
+  return (p.1, p.0);
+}
+
+fn main() -> i32 {
+  (i32, i32) t = (5, 6);
+  (i32, i32) r = swap[i32, i32](t);
+  print_i32(r.0 * 10 + r.1); print_nl();
+  (i32, (i32, i32)) nested = (1, (2, 3));
+  nested.1.1 = 30;
+  if nested == (1, (2, 30)) { print_str("ok\n"); }
+  (str, bool) s = ("ab", true);
+  (str, bool) s2 = ("ab", true);
+  if s == s2 { print_str("str\n"); }
+  return 0;
+}

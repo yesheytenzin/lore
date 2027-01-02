@@ -14,13 +14,16 @@ error) or drops damaged entries/tail, never crashes or misreads.
 <dir>/
   store.log   append-only record log (source of truth), starts with 16-byte header
   store.idx   atomically replaced index (accelerator; validated and rebuildable)
-  lock        flock(2) lock file; absent symlinks are rejected (O_NOFOLLOW)
+  lock        flock(2) lock file (shared readers, exclusive writers/repairs);
+              stale contents are ignored and symlinks are rejected (O_NOFOLLOW)
 ```
 
 All files inside `<dir>` are opened with `openat(dir_fd, name, ..., O_NOFOLLOW)`
 and verified with `fstat` to be regular files. Unique temporary files use
 `O_CREAT | O_EXCL | O_NOFOLLOW`; compaction and index replacement install via
-`fsync(temp)` + `renameat` + `fsync(dir)`.
+`fsync(temp)` + `renameat` + `fsync(dir)`. Stale `store.log.tmp.*` /
+`store.idx.tmp.*` files left by a crashed writer are removed while the
+exclusive lock is held on open.
 
 File names are fixed ASCII; all integer fields are little-endian.
 
@@ -57,6 +60,9 @@ key again after removal appends a new data record; the latest record wins.
 ## Index format (`store.idx`)
 
 Written at close/compaction; optional because the log is authoritative.
+Entries are stored in **strictly ascending key order** so the index bytes are
+deterministic for a given live set and offsets (independent of insertion
+order).
 
 ### Header (32 bytes)
 
@@ -80,11 +86,15 @@ Written at close/compaction; optional because the log is authoritative.
 | 32 | 32 | full SHA-256 digest |
 
 On open the index is accepted only if its header/version/count/size/log header
-hash match, `log_bytes <= log_size` and points at a record boundary, and every
+hash match, `log_bytes <= log_size` and points at a record boundary, entries
+are in strictly ascending key order with zero reserved fields, and every
 entry's `[offset, offset+64+len]` lies within `[16, log_bytes]` with
-`len <= STORE_MAX_PAYLOAD`. Invalid, truncated, wrong-version, or symlinked
-indexes are ignored and rebuilt from the log. Records appended after
-`log_bytes` are scanned starting at `log_bytes`.
+`len <= STORE_MAX_PAYLOAD`. In addition, each indexed record's on-disk header
+(magic, data flag, key, kind, length, digest) must match the entry and the
+full payload SHA-256 must verify. Invalid, truncated, wrong-version,
+unsorted, mismatched, or symlinked indexes are ignored and rebuilt from a
+full log scan; corrupt records found by that scan are skipped, never indexed.
+Records appended after `log_bytes` are scanned starting at `log_bytes`.
 
 ## Content keys and verification
 
@@ -107,30 +117,50 @@ indexes are ignored and rebuilt from the log. Records appended after
 ## Crash safety and recovery
 
 - **Appends**: a record is written at the tracked append offset, then
-  `fsync(log_fd)` before `put`/`remove` returns. A crash mid-write leaves a
-  partial trailing record; recovery detects short header, bad magic, or
-  `len > remaining` and truncates the log back to the last structurally valid
-  record boundary.
+  `fsync(log_fd)` before `put`/`remove` returns. A failed write/fsync truncates
+  back to the previous append offset and fsyncs the rollback. A crash
+  mid-write leaves a partial trailing record; recovery detects short header,
+  bad magic, nonzero reserved field, or `len > remaining`, truncates the log
+  back to the last structurally valid record boundary, fsyncs the truncation,
+  and accounts the removed bytes in `StoreStats.truncated_bytes` (retained
+  until the next append; a crash mid-append never leaves a later record
+  behind a torn one).
 - **Corrupt records**: a structurally valid record whose payload digest or key
-  prefix fails verification is skipped during scanning (not indexed); later
-  valid records remain addressable. `compact` re-verifies every live payload
-  and drops bad ones.
+  prefix fails verification is skipped during scanning (not indexed) and
+  counted in `StoreStats.corrupt_records`; later valid records remain
+  addressable. Invalid index entries are likewise never trusted because index
+  loading verifies both record header and payload digest before accepting the
+  index. `compact` re-verifies every live payload and drops bad ones.
 - **Index crash window**: `rename` of a compacted log or index is atomic. If
   the process dies between log rename and index rename, the old index fails
   validation against the new log and is rebuilt.
 - **Compaction**: live records are streamed through SHA-256 into a unique temp
   file sorted by key, fsynced, atomically renamed over `store.log`, directory
-  fsynced, then the index is written the same way. A crash before rename
-  leaves the old log untouched; stale `*.tmp.*` files are harmless and ignored.
+  fsynced, then the index is written the same way (sorted by key). A crash
+  before rename leaves the old log untouched; stale `*.tmp.*` files are
+  removed on the next exclusive open.
 - **Bounded decoding**: all stored lengths are checked against the remaining
   file size and `STORE_MAX_PAYLOAD` (256 MiB); payload hashing/copying is
   chunked; index count is capped (`STORE_MAX_ENTRIES`, 4M) with overflow checks;
-  no pointer arithmetic or allocation trusts a stored length.
-- **Locking**: every operation takes the in-process `pthread_mutex_t` then
-  `flock(LOCK_EX)` on `<dir>/lock`. Before acting it verifies the path inode
-  matches the open log fd, reopens on replacement (e.g. another instance
-  compacted), and scans any newly appended region. Multiple Store instances
-  and processes therefore cannot corrupt the log or index.
+  no pointer arithmetic or allocation trusts a stored length. Unknown log
+  versions/bad headers fail `store_open` (`STORE_ERR_VERSION`/`STORE_ERR_FORMAT`)
+  without modifying the file.
+- **Locking**: every operation takes the in-process `pthread_mutex_t`. Read
+  paths (`get`/`has`/`bytes`/`stats`) first take `flock(LOCK_SH)` and stay
+  shared when the cached log inode and size match; if another process appended
+  or compacted (inode/size change), they release and upgrade to `LOCK_EX` to
+  run the normal refresh/recovery path. Writers, repair, compaction, budget
+  changes, and close take `LOCK_EX`. Before acting the path inode is checked
+  against the open log fd, replaced logs are reopened, and new appended regions
+  are scanned. `flock` locks are kernel-released when a process dies, so a
+  stale lock file's contents or a dead child never blocks future opens;
+  symlinked `lock`/`store.log`/`store.idx` paths are rejected.
+- **Driver side index**: `driver.idx` (content-hash -> store key/dep-hash) is
+  appended under its own `flock`, with full-write loops, `fsync`, header
+  validation, and trimming of a partial trailing 72-byte entry left by a
+  crash before appending. Entries are always revalidated through `store_get`
+  and the stored payload's content hash, so a corrupt/truncated driver index
+  degrades to cache misses and is repaired on the next write.
 
 ## API summary (`src/store/store.h`)
 
@@ -146,7 +176,12 @@ int  store_remove(Store *s, uint64_t key);
 int  store_compact(Store *s);
 uint64_t store_bytes(Store *s);
 int  store_set_budget(Store *s, uint64_t max_bytes);
+int  store_get_stats(Store *s, StoreStats *out);
 ```
+
+`StoreStats` reports since-open counters and sizes: `live_entries`,
+`live_bytes`, `log_bytes`, `index_bytes`, `evictions`, `compactions`,
+`truncated_bytes`, `corrupt_records`, `index_loads`, `index_rebuilds`.
 
 Return conventions: `store_open`/`put`/`compact`/`set_budget` return `STORE_OK`
 (0) or negative `STORE_ERR_*`; `store_get` returns 1 found (payload malloc'd,
@@ -168,11 +203,17 @@ least-recently-used order using a monotonic access counter bumped by
 tombstone, so it survives reopen, and adjusts `store_bytes`. A new payload
 larger than a nonzero budget is rejected with `STORE_ERR_BUDGET` before writing.
 The budget is runtime configuration and is not persisted in the store files.
+The driver wires `LANG_CACHE_MAX_GB` (unsigned GiB, up to 9 fractional digits,
+computed with exact integer arithmetic, locale-independent) and the explicit
+`LANG_CACHE_MAX_BYTES` override into `store_set_budget`; malformed/overflowing
+values fail the command loudly with an `E0001` diagnostic instead of falling
+back silently. `store_compact` remains the explicit disk-cleanup operation
+(removing tombstones/old records/corrupt records and rewriting both files).
 
 ## SHA-256 choice
 
 `src/store/sha256.c` is a compact self-contained SHA-256 implementation (no
-external dependencies). It streams payloads in 4 KiB/8 KiB chunks so verifying
+external dependencies). It streams payloads in 4 KiB/4 KiB chunks so verifying
 large entries does not require extra allocation during scan/compaction.
 
 ## Tests and commands
@@ -185,8 +226,12 @@ cc -std=c11 -pthread -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
   tests/unit/test_store.c src/store/store.c src/store/sha256.c \
   -o build/test_store
 ./build/test_store
-# test_store: 2010 checks, 0 failures
+# store_scale: entries=256 log_bytes=32784 idx_bytes=16416 peak_rss_kb=4104
+# test_store: 2602 checks, 0 failures
 ```
+
+(Peak RSS in the scale line is measured with `getrusage` and varies by host;
+the entry/size numbers are exact and deterministic.)
 
 Sanitizer run:
 
@@ -200,15 +245,75 @@ cc -std=c11 -pthread -g -O1 -fsanitize=address,undefined \
   -o build/test_store_asan
 ASAN_OPTIONS=detect_leaks=1:abort_on_error=1 \
 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 ./build/test_store_asan
-# test_store: 2010 checks, 0 failures
+# store_scale: entries=256 log_bytes=32784 idx_bytes=16416 peak_rss_kb=...
+# test_store: 2602 checks, 0 failures
 ```
 
 Coverage includes binary/zero/1 MiB roundtrips, dedupe, deterministic known
 SHA-256 key, reopen persistence, remove/tombstone/compaction, budget LRU
-eviction, truncated log, garbage tail, bit-flipped payload, corrupt index,
-absurd length header, wrong/bad version headers, 80 randomized file cases,
-4-thread shared-store stress, and two Store instances writing one directory.
+eviction at small and 256-entry scale, truncated log, garbage tail, torn
+record append (header+partial payload) with exact `truncated_bytes` and
+log-size restoration, malformed reserved-field/bad-magic tails, bit-flipped
+payload with valid index (index rejected, full rescan, corrupt record absent,
+compaction drops it), corrupt/unsorted/tampered index rejection and rebuild,
+deterministic sorted index plus byte-identical log/index across two stores,
+stale temp cleanup, stale lock contents and crash-released `flock`, symlink
+rejection for log/lock, absurd length headers, wrong/bad version headers, 80
+randomized file cases, 4-thread shared-store stress, two Store instances
+writing one directory, concurrent reader Store instances against a
+writer/compactor, and the deterministic 256-entry scale receipt.
 
+Driver integration coverage (`tests/unit/test_driver.c`,
+`tests/cli/test_reports.py`) adds torn/truncated/corrupt `driver.idx`
+recovery, malformed budget env loud failure, valid GB/byte budget acceptance,
+four concurrent compiler processes sharing one store (semantic equivalence and
+full warm cache afterwards), and `--jobs 1`/`4` byte-identical build output.
+
+## Scale test receipt
+
+`test_store.c::test_scale_receipt` writes 256 deterministic 64-byte entries
+(16,384 payload bytes), compacts, reopens, verifies log/index sizes
+(`log_bytes=32784`, `idx_bytes=16416`), checks a deterministic sample, then
+lowers the budget to 4 KiB and verifies LRU eviction leaves
+`live_bytes <= 4096` and persists across reopen. On the current shared
+development host (Linux x86-64, 12 logical CPUs, ~15 GiB RAM; not a 64-core
+host) the test reports peak RSS of about 4–18 MiB for the whole test process across runs.
+This is a deterministic 4K-entry workload and size/RSS report only: it is
+**not** a 100M-LOC corpus run and no 100M-LOC store size/RSS claim is made
+without a ≥64-core host run of the full corpus.
+
+## Limitations
+
+- The API key is 64-bit truncated SHA-256 (full 256-bit digest stored and
+  verified). Collision detection returns an error rather than storing both.
+- Single log file: writers/repair serialize on one advisory `flock`; read-only
+  paths take `LOCK_SH` when the log is unchanged but upgrade to `LOCK_EX` when
+  another process appended/compacted, so read concurrency is per-stable-snapshot,
+  not concurrent with an active writer.
+- Index loading verifies every live payload digest (full trust boundary) so
+  open cost is proportional to live payload bytes even when `store.idx` is
+  valid; the index accelerates layout/lookups, not digest verification.
+- `store.idx` is persisted on close/compaction, not after every append; after
+  an unclean crash reopen rebuilds/extends the index by scanning the log.
+- Corrupt interior records are skipped by scan but remain in the log until
+  `compact`; corrupt trailing bytes are truncated on open (and counted in
+  `StoreStats.truncated_bytes`) rather than preserved in a quarantine file.
+- Payloads larger than 256 MiB are rejected; no compression is implemented
+  (the query layer/codecs in later phases may supply compressed payloads).
+- `store_set_budget` runtime setting is not persisted; `store_get` returns a
+  fresh `malloc` copy (no zero-copy mmap view). The driver opts into a budget
+  only via `LANG_CACHE_MAX_GB`/`LANG_CACHE_MAX_BYTES`; there is no default
+  on-disk byte cap, and cleanup/compaction is explicit (`store_compact`).
+- Compaction allocates an in-memory array proportional to live entry count
+  (bounded by `STORE_MAX_ENTRIES`). The driver's in-process `MemCache` is
+  bounds-by-module-count, not byte-budgeted.
+- The 100M-LOC store size/RSS target remains open: the deterministic scale
+  receipt here is 256 entries on a 12-CPU shared host. Query node metadata
+  `(key, kind, version, hash, deps, inputs)` is persisted in the same store by
+  `src/query/qe.c` (store record kind 16 plus a checksummed `qe-graph-*.idx`
+  index and lock file), while driver per-module result payloads still use
+  `driver.idx`; neither index is byte-budgeted independently of the store
+  record budget.
 ## Limitations
 
 - The API key is 64-bit truncated SHA-256 (full 256-bit digest stored and

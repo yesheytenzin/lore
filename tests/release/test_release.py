@@ -52,6 +52,159 @@ def _write_fixture(root: Path) -> None:
     binary = root / "build" / "lang"
     binary.write_bytes(b"#!/bin/sh\necho lang-fixture\n")
     binary.chmod(0o755)
+    _write_formal_artifacts(root)
+
+
+def _proof_tree_sha256(root: Path) -> str:
+    proofs_dir = root / "proofs" / "lean"
+    lines = []
+    for path in sorted(
+        p for p in proofs_dir.rglob("*")
+        if p.is_file() and (
+            p.suffix == ".lean"
+            or p.name in {"proof-manifest.json", "lean-toolchain"}
+        )
+    ):
+        rel = path.relative_to(root).as_posix()
+        lines.append(f"{rel}:{_sha256(path)}")
+    return hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+
+
+def _write_formal_artifacts(root: Path) -> None:
+    proofs_dir = root / "proofs" / "lean"
+    proofs_dir.mkdir(parents=True)
+    (proofs_dir / "Abi.lean").write_text(
+        "theorem fixture_true : True := trivial\n", encoding="utf-8"
+    )
+    pin = "leanprover/lean4:v4.10.0"
+    (proofs_dir / "lean-toolchain").write_text(pin + "\n", encoding="utf-8")
+    (proofs_dir / "proof-manifest.json").write_text(
+        '{"schema_version": 1, "theorems": []}\n', encoding="utf-8"
+    )
+    report = {
+        "schema_version": 1,
+        "kind": "proof-audit-report",
+        "ok": True,
+        "errors": [],
+        "proof_source_sha256": _proof_tree_sha256(root),
+        "lean_toolchain": {
+            "pinned": pin,
+            "version": "Lean (version 4.10.0, x86_64-linux)",
+        },
+        "modules": {
+            "count": 1,
+            "graph": [{"module": "Abi", "imports": []}],
+            "compile_order": ["Abi"],
+        },
+        "forbidden_token_scan": {
+            "files": ["Abi.lean"],
+            "tokens": [
+                "sorry", "admit", "axiom", "unsafe", "native_decide",
+                "implemented_by",
+            ],
+            "violations": [],
+        },
+        "manifest": {
+            "path": "proofs/lean/proof-manifest.json",
+            "theorem_count": 2,
+            "verified": 2,
+            "violations": [],
+        },
+        "kernel_axiom_audit": {
+            "executed": True,
+            "allowed_axioms": ["Classical.choice", "Quot.sound", "propext"],
+            "theorems": 2,
+            "results": [
+                {"theorem": "fixture_one", "module": "Abi",
+                 "axioms": ["propext"], "ok": True},
+                {"theorem": "fixture_two", "module": "Abi",
+                 "axioms": [], "ok": True},
+            ],
+            "violations": [],
+        },
+        "theorem_graph": {
+            "node_count": 2, "edge_count": 1, "nodes": [], "edges": [],
+        },
+        "coverage_matrix": {
+            "entries": [{"task": "VER-TEST", "status": "infrastructure"}],
+            "status_counts": {"infrastructure": 1},
+        },
+    }
+    (root / "build" / "proof-audit.json").write_text(
+        json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    matrix = {
+        "schema_version": 1,
+        "kind": "release-target-matrix",
+        "supported_targets": [
+            {
+                "id": "x86_64-linux-gnu", "os": "linux", "arch": "x86_64",
+                "abi": "gnu", "object_format": "elf64",
+                "status": "supported", "safety_claim": True,
+            },
+            {
+                "id": "aarch64-linux-gnu", "os": "linux", "arch": "aarch64",
+                "abi": "gnu", "object_format": "elf64",
+                "status": "supported", "safety_claim": True,
+            },
+        ],
+        "excluded_targets": [
+            {
+                "id": "x86_64-apple-darwin", "os": "darwin", "arch": "x86_64",
+                "object_format": "macho", "status": "excluded",
+                "safety_claim": False,
+                "reason": "Mach-O/Darwin targets are excluded from claims.",
+            },
+            {
+                "id": "x86_64-pc-windows-msvc", "os": "windows",
+                "arch": "x86_64", "object_format": "pe",
+                "status": "excluded", "safety_claim": False,
+                "reason": "PE/Windows targets are excluded from claims.",
+            },
+        ],
+    }
+    matrix_path = root / "spec" / "target-matrix.json"
+    matrix_path.parent.mkdir(parents=True)
+    matrix_path.write_text(
+        json.dumps(matrix, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    receipts = {
+        "benchmarks/compile/results/quick-seed1.json": {
+            "schema_version": 1, "kind": "compile-bench", "ok": True,
+            "mode": "quick", "seed": 1,
+            "status": {
+                "schema_version": 1, "kind": "compile-bench-status",
+                "ok": True, "all_tools_available": True,
+                "all_versions_pinned": True, "parity_ok": True,
+                "scaling_ok": True,
+                "scenarios_ok": {"single_clean": True},
+            },
+        },
+        "benchmarks/runtime/results/quick-seed1.json": {
+            "schema_version": 1, "kind": "runtime-bench", "ok": True,
+            "mode": "quick", "seed": 1,
+            "gate": {"requested": False, "ok": False},
+            "status": {
+                "schema_version": 1, "kind": "runtime-bench-status",
+                "ok": True, "all_tools_available": True,
+                "all_versions_pinned": True, "parity_ok": True,
+                "allocation_probe_ok": True,
+                "workloads_ok": {"hello": True},
+            },
+        },
+        "build/perf-gate.json": {
+            "schema_version": 1, "kind": "perf-gate", "mode": "check",
+            "ok": True, "timing_gating": False,
+            "comparison": {"ok": True, "rows": [], "failures": []},
+        },
+    }
+    for rel, payload in receipts.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
 
 
 def _sha256(path: Path) -> str:
@@ -106,6 +259,8 @@ class ReleaseTests(unittest.TestCase):
                 f"lang-{version}.spdx.json",
                 f"lang-{version}.cdx.json",
                 f"lang-{version}.provenance.json",
+                f"lang-{version}.attestation.json",
+                f"lang-{version}.attestation.txt",
                 "SHA256SUMS",
             ]
             for name in names:
@@ -250,6 +405,216 @@ class ReleaseTests(unittest.TestCase):
                 [str(RELEASE_SH), "check", str(out)],
                 capture_output=True, text=True, check=False,
             )
+            self.assertNotEqual(proc.returncode, 0)
+
+    def _check(self, *args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [str(RELEASE_SH), "check", *args],
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_attestation_contents_and_recompute(self):
+        with tempfile.TemporaryDirectory(prefix="lang-release-attest-") as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            _write_fixture(root)
+            out = base / "out"
+            proc = _run_release(root, out, "--sign", "none")
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            version = "1.2.3-test"
+            att_path = out / f"lang-{version}.attestation.json"
+            att_text_path = out / f"lang-{version}.attestation.txt"
+            self.assertTrue(att_path.is_file())
+            self.assertTrue(att_text_path.is_file())
+            att = json.loads(att_path.read_text(encoding="utf-8"))
+            self.assertEqual(att["schema_version"], 1)
+            self.assertEqual(att["kind"], "formal-release-attestation")
+            self.assertEqual(att["version"], version)
+            self.assertEqual(att["proofs"]["commit"], att["commit"])
+            self.assertEqual(att["proofs"]["source_sha256"],
+                             _proof_tree_sha256(root))
+            self.assertEqual(att["proofs"]["toolchain"]["pinned"],
+                             "leanprover/lean4:v4.10.0")
+            self.assertEqual(att["proofs"]["toolchain"]["version"], "4.10.0")
+            audit = att["proofs"]["audit"]
+            self.assertTrue(audit["ok"])
+            self.assertEqual(audit["modules"], 1)
+            self.assertEqual(audit["theorems_total"], 2)
+            self.assertEqual(audit["theorems_verified"], 2)
+            self.assertEqual(audit["forbidden_token_violations"], 0)
+            self.assertTrue(audit["kernel_axiom_audit"]["executed"])
+            self.assertEqual(audit["kernel_axiom_audit"]["violations"], 0)
+            matrix = att["target_matrix"]
+            self.assertEqual(
+                [t["id"] for t in matrix["supported_targets"]],
+                ["aarch64-linux-gnu", "x86_64-linux-gnu"],
+            )
+            self.assertEqual(
+                [t["id"] for t in matrix["excluded_targets"]],
+                ["x86_64-apple-darwin", "x86_64-pc-windows-msvc"],
+            )
+            self.assertEqual(
+                [b["id"] for b in att["benchmarks"]],
+                ["compile-bench", "perf-gate", "runtime-bench"],
+            )
+            for bench in att["benchmarks"]:
+                self.assertTrue(bench["status"]["ok"])
+                self.assertRegex(bench["sha256"], r"^[0-9a-f]{64}$")
+            release = att["release"]
+            compiler = release["compiler"]
+            self.assertEqual(compiler["archive_path"],
+                             f"lang-{version}/bin/lang")
+            self.assertEqual(
+                compiler["binary_sha256"],
+                hashlib.sha256(
+                    (root / "build" / "lang").read_bytes()
+                ).hexdigest(),
+            )
+            self.assertEqual(
+                release["sbom"]["spdx"]["sha256"],
+                _sha256(out / f"lang-{version}.spdx.json"),
+            )
+            sums = {}
+            for line in (out / "SHA256SUMS").read_text().splitlines():
+                digest, name = line.split("  ", 1)
+                sums[name] = digest
+            self.assertEqual(release["checksums"]["covers"],
+                             sorted(sums.keys()))
+            self.assertIn(att_path.name, sums)
+            self.assertIn(att_text_path.name, sums)
+            # Explicitly no timestamp/host keys in the attestation.
+            def walk(value):
+                if isinstance(value, dict):
+                    for key, item in value.items():
+                        self.assertNotIn(
+                            key,
+                            {"created", "timestamp", "time", "built_at",
+                             "host", "hostname", "username"},
+                        )
+                        walk(item)
+                elif isinstance(value, list):
+                    for item in value:
+                        walk(item)
+            walk(att)
+            text = att_text_path.read_text(encoding="utf-8")
+            self.assertIn("lang formal-artifact release attestation v1", text)
+            self.assertIn("proof-modules: 1", text)
+            self.assertIn("attestation-json-sha256:", text)
+            # Recompute verification against the fixture inputs passes.
+            proc = self._check("--recompute", "--root", str(root), str(out))
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertIn("with attestation recompute", proc.stdout)
+
+    def test_attestation_failure_paths(self):
+        with tempfile.TemporaryDirectory(prefix="lang-release-attfail-") as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            _write_fixture(root)
+            out = base / "out"
+            proc = _run_release(root, out, "--sign", "none")
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            version = "1.2.3-test"
+
+            # Missing proof audit input fails the build.
+            missing = base / "missing-proof"
+            import shutil
+            shutil.copytree(root, missing)
+            (missing / "build" / "proof-audit.json").unlink()
+            proc = _run_release(
+                missing, base / "out-missing", "--sign", "none",
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("missing required proof audit", proc.stderr)
+
+            # Malformed proof audit (violations) fails the build.
+            malformed = base / "malformed-proof"
+            shutil.copytree(root, malformed)
+            report_path = malformed / "build" / "proof-audit.json"
+            report = json.loads(report_path.read_text(encoding="utf-8"))
+            report["forbidden_token_scan"]["violations"] = [
+                {"file": "Abi.lean", "line": 1, "token": "sorry"}
+            ]
+            report_path.write_text(
+                json.dumps(report, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            proc = _run_release(
+                malformed, base / "out-malformed", "--sign", "none",
+            )
+            self.assertNotEqual(proc.returncode, 0)
+
+            # Stale proof audit after proof source edit fails the build.
+            stale = base / "stale-proof"
+            shutil.copytree(root, stale)
+            (stale / "proofs" / "lean" / "Abi.lean").write_text(
+                "theorem fixture_true : True := trivial\n-- changed\n",
+                encoding="utf-8",
+            )
+            proc = _run_release(stale, base / "out-stale", "--sign", "none")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("stale proof audit", proc.stderr)
+
+            # Mismatched target matrix fails recompute verification.
+            matrix_root = base / "matrix-root"
+            shutil.copytree(root, matrix_root)
+            matrix_path = matrix_root / "spec" / "target-matrix.json"
+            matrix = json.loads(matrix_path.read_text(encoding="utf-8"))
+            matrix["excluded_targets"][0]["reason"] = "changed"
+            matrix_path.write_text(
+                json.dumps(matrix, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            proc = self._check(
+                "--recompute", "--root", str(matrix_root), str(out)
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("target_matrix", proc.stderr)
+
+            # Stale benchmark receipt digest fails recompute verification.
+            digest_root = base / "digest-root"
+            shutil.copytree(root, digest_root)
+            receipt_path = (
+                digest_root / "benchmarks" / "runtime" / "results"
+                / "quick-seed1.json"
+            )
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            receipt["seed"] = 42
+            receipt_path.write_text(
+                json.dumps(receipt, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            proc = self._check(
+                "--recompute", "--root", str(digest_root), str(out)
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("attestation recompute", proc.stderr)
+
+            # Tampered attestation with refreshed checksums still fails.
+            tampered = base / "tampered-attestation"
+            shutil.copytree(out, tampered)
+            att_path = tampered / f"lang-{version}.attestation.json"
+            att = json.loads(att_path.read_text(encoding="utf-8"))
+            att["proofs"]["audit"]["theorems_verified"] = 999
+            att_path.write_text(
+                json.dumps(att, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+            lines = []
+            for line in (tampered / "SHA256SUMS").read_text().splitlines():
+                _digest, name = line.split("  ", 1)
+                lines.append(f"{_sha256(tampered / name)}  {name}")
+            (tampered / "SHA256SUMS").write_text(
+                "\n".join(sorted(lines)) + "\n", encoding="utf-8"
+            )
+            proc = self._check(str(tampered))
+            self.assertNotEqual(proc.returncode, 0)
+
+            # Tampered artifact is rejected by checksums.
+            tampered_art = base / "tampered-artifact"
+            shutil.copytree(out, tampered_art)
+            tarball = tampered_art / f"lang-{version}-source.tar.gz"
+            tarball.write_bytes(tarball.read_bytes() + b"x")
+            proc = self._check(str(tampered_art))
             self.assertNotEqual(proc.returncode, 0)
 
     def test_self_test_entrypoint(self):

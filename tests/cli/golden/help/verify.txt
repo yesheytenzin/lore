@@ -1,0 +1,11 @@
+lang verify - check contracts and refinement obligations
+
+usage: lang verify [--list] [--json] [--waivers FILE] <file>
+
+options:
+  --list       list obligations
+  --json       print schema_version 1 JSON on stdout
+  --waivers F  load strict waiver registry JSON
+  --help, -h   show this help
+
+exit codes: 0 success, 1 obligation failure, 2 usage error

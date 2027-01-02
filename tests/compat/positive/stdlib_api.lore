@@ -1,0 +1,24 @@
+// Positive compatibility fixture: canonical generic and slice-view stdlib APIs.
+import std::core;
+import std::math;
+import std::format;
+import std::csv;
+import std::json;
+import std::toml;
+
+fn main() -> i32 {
+  i32 lo = core::min(7, 3);
+  i64 g = math::gcd(48i64, 18i64);
+  str[3] parts = ["a", "-", "b"];
+  if format::concat_slice(&parts, 3) != "a-b" { return 1; }
+  str[2] fields = ["plain", "q\"q"];
+  if csv::format_row(&fields, 2) != "plain,\"q\"\"q\"" { return 2; }
+  str[3] elems = [json::boolean(true), json::null(), json::number_i64(123i64)];
+  if json::array_values(&elems, 3) != "[true,null,123]" { return 3; }
+  str[2] keys = ["x", "y"];
+  str[2] values = ["1", toml::quote_string("z")];
+  if toml::inline_table_entries(&keys, &values, 2) != "{x = 1, y = \"z\"}" {
+    return 4;
+  }
+  return lo + (g as i32) - 9;
+}

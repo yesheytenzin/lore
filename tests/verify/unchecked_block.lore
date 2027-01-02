@@ -1,0 +1,6 @@
+fn guarded(x: i32) -> i32 {
+  unchecked "proved precondition" requires 1 == 1 { return x; }
+  unchecked "runtime checked precondition" requires x > 0 { return x; }
+  unchecked "documented reason only" { return x; }
+  return x;
+}

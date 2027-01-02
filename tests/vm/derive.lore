@@ -1,0 +1,39 @@
+// expect-exit: 0
+// Bounded @derive(Copy) and @derive(Eq) execution fixture.
+@derive(Copy, Eq)
+struct Point { x: i32, y: i32 }
+
+@derive(Copy, Eq)
+enum Flag { Off, On }
+
+@derive(Eq)
+enum Value { Empty, Number(i32), Text(str), Point(Point) }
+
+@derive(Eq)
+struct Entry { key: str, value: Value, point: Point }
+
+fn main() -> i32 {
+  Point a = Point(3, 4);
+  Point b = Point(3, 4);
+  Point c = Point(4, 3);
+  if !(a == b) || a == c || a != b || !(a != c) { return 1; }
+  Point d = a;
+  if d.x != 3 || a.y != 4 { return 2; }
+  Flag f = Flag::On;
+  Flag g = f;
+  if f != Flag::On || g != Flag::On { return 3; }
+  Value v = Value::Point(a);
+  Value w = Value::Point(b);
+  Value x = Value::Point(c);
+  if !(v == w) || v == x { return 4; }
+  if Value::Empty != Value::Empty { return 5; }
+  if Value::Text("same") != Value::Text("same") { return 6; }
+  if Value::Text("a") == Value::Text("b") { return 7; }
+  if Value::Number(7) == Value::Number(8) { return 8; }
+  Entry e1 = Entry("k", v, a);
+  Entry e2 = Entry("k", w, b);
+  Entry e3 = Entry("z", w, b);
+  if !(e1 == e2) || e1 == e3 { return 9; }
+  print_str("derive-ok\n");
+  return 0;
+}

@@ -1,0 +1,14 @@
+//! Runnable documentation example for `@repr(c)` layouts.
+/// ```lang-doc-test run
+/// @repr(c)
+/// struct Point { x: i32, y: i64, flag: bool }
+/// @repr(c, u32)
+/// enum Color { Red, Green, Blue }
+/// fn main() -> i32 {
+///   Point p = Point(1, 2, true);
+///   Color c = Color::Green;
+///   if p.x != 1 { return 1; }
+///   return 0;
+/// }
+/// ```
+pub fn example_ffi() -> i32 { return 0; }

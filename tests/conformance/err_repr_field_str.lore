@@ -1,0 +1,5 @@
+// test: @repr(c) struct rejects Lang str fields
+// expect-error: E0200
+@repr(c)
+struct Bad { label: str }
+fn main() -> i32 { return 0; }

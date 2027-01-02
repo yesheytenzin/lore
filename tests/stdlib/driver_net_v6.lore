@@ -1,0 +1,184 @@
+import std::net;
+import std::io;
+import std::encoding;
+
+fn show_parse(s: str) {
+  net::Ipv6 v = net::parse_ipv6(s);
+  io::write_str(s);
+  io::write_str(" => ");
+  io::write_i32(v.status);
+  if v.status == 0 {
+    io::write_str(" ");
+    io::write_str(net::format_ipv6(v.addr));
+  }
+  print_nl();
+}
+
+fn main() -> i32 {
+  show_parse("::");
+  show_parse("::1");
+  show_parse("0:0:0:0:0:0:0:0");
+  show_parse("2001:db8::1");
+  show_parse("2001:0db8:0000:0000:0000:0000:0000:0001");
+  show_parse("2001:db8:0:0:1:0:0:1");
+  show_parse("2001:db8:0:0:0:1:0:0");
+  show_parse("FE80::ABCD");
+  show_parse("1:2:3:4:5:6:7:8");
+  show_parse("1::");
+  show_parse("::ffff:127.0.0.1");
+  show_parse("::ffff:192.0.2.128");
+  show_parse("::ffff:999.1.1.1");
+  show_parse("1.2.3.4");
+  show_parse("");
+  show_parse(":");
+  show_parse(":::");
+  show_parse("1::2::3");
+  show_parse("1:2:3:4:5:6:7:8:9");
+  show_parse("12345::1");
+  show_parse("2001:db8::1:2:3:4:5:6");
+  show_parse("localhost");
+  show_parse("[::1]");
+  show_parse("fe80::1%lo");
+  show_parse("-1::");
+
+  net::Ipv6Addr lo = net::ipv6_loopback();
+  net::Ipv6Addr any = net::ipv6_any();
+  io::write_str(net::format_ipv6(lo));
+  print_nl();
+  io::write_str(net::format_ipv6(any));
+  print_nl();
+  net::Ipv6Addr mapped = net::ipv4_to_ipv6_mapped(net::IPV4_LOOPBACK);
+  io::write_str(net::format_ipv6(mapped));
+  print_nl();
+  net::Ipv4 back = net::ipv6_to_ipv4_mapped(mapped);
+  io::write_i32_line(back.status);
+  io::write_bool_line(back.addr == net::IPV4_LOOPBACK);
+  net::Ipv4 badmap = net::ipv6_to_ipv4_mapped(lo);
+  io::write_i32_line(badmap.status);
+
+  net::Socket bad = net::socket_v6(9);
+  io::write_i32_line(net::raw(bad));
+  io::write_bool_line(net::is_open(bad));
+
+  net::Socket ls = net::socket_v6(net::KIND_TCP);
+  io::write_i32_line(net::bind_v6(ls, lo, 70000));
+  io::write_i32_line(net::bind_v6(ls, lo, -1));
+  io::write_i32_line(net::bind_v6(ls, lo, 0));
+  io::write_i32_line(net::listen(ls, 8));
+  i32 port = net::local_port(ls);
+  io::write_bool_line(port > 0);
+  net::Socket early = net::accept(ls, 0);
+  io::write_i32_line(net::raw(early));
+  net::Socket c6 = net::socket_v6(net::KIND_TCP);
+  io::write_i32_line(net::connect_v6(c6, lo, port, -1));
+  io::write_i32_line(net::connect_v6(c6, lo, port, 65536));
+  io::write_i32_line(net::connect_v6(c6, lo, 70000, 1000));
+  io::write_i32_line(net::connect_v6(c6, lo, port, 1000));
+  net::Socket a6 = net::accept(ls, 1000);
+  io::write_bool_line(net::is_open(a6));
+  io::write_i64_line(net::send_all(c6, "hello-tcp6", 1000));
+  net::RecvResult tr = net::recv(a6, 64, 1000);
+  io::write_i32_line(tr.status);
+  io::write_str(tr.data);
+  print_nl();
+  io::write_i64_line(net::send_all(a6, "pong6", 1000));
+  net::RecvResult tr2 = net::recv(c6, 64, 1000);
+  io::write_i32_line(tr2.status);
+  io::write_str(tr2.data);
+  print_nl();
+  io::write_i32_line(net::close(a6));
+  io::write_i32_line(net::close(c6));
+  io::write_i32_line(net::close(ls));
+
+  net::Socket us = net::socket_v6(net::KIND_UDP);
+  io::write_i32_line(net::bind_v6(us, lo, 0));
+  i32 uport = net::local_port(us);
+  io::write_bool_line(uport > 0);
+  net::Socket uc = net::socket_v6(net::KIND_UDP);
+  io::write_i64_line(net::send_to_v6(uc, lo, uport, "udp6", 1000));
+  net::RecvFrom6Result ur = net::recv_from_v6(us, 64, 1000);
+  io::write_i32_line(ur.status);
+  io::write_str(ur.data);
+  print_nl();
+  io::write_str(net::format_ipv6(ur.addr));
+  print_nl();
+  io::write_bool_line(ur.port == net::local_port(uc));
+  io::write_i64_line(net::send_to_v6(us, ur.addr, ur.port, "back6", 1000));
+  net::RecvFrom6Result urb = net::recv_from_v6(uc, 64, 1000);
+  io::write_str(urb.data);
+  print_nl();
+  io::write_i32_line(net::recv_from_v6(us, 0, 100).status);
+  io::write_i32_line(net::recv_from_v6(us, 1048577, 100).status);
+  io::write_i32_line(net::recv_from_v6(us, 16, -1).status);
+  io::write_i32_line(net::recv_from_v6(us, 16, 65536).status);
+  io::write_i32_line(net::recv_from_v6(us, 16, 0).status);
+  io::write_i64_line(net::send_to_v6(uc, lo, 70000, "x", 1000));
+  io::write_i64_line(net::send_to_v6(uc, lo, uport, "x", -1));
+  str huge = "x";
+  i32 hc = 0;
+  while hc < 20 {
+    huge = str_concat(huge, huge);
+    hc = hc + 1;
+  }
+  huge = str_concat(huge, "x");
+  io::write_i64_line(net::send_to_v6(uc, lo, uport, huge, 1000));
+  io::write_i32_line(net::close(us));
+  io::write_i32_line(net::close(uc));
+
+  // Dual-stack TCP: IPv4 client reaches AF_INET6 wildcard listener.
+  net::Socket ds = net::socket_v6(net::KIND_TCP);
+  io::write_i32_line(net::bind_v6(ds, any, 0));
+  io::write_i32_line(net::listen(ds, 8));
+  i32 dport = net::local_port(ds);
+  net::Socket c4 = net::socket(net::KIND_TCP);
+  io::write_i32_line(net::connect(c4, net::IPV4_LOOPBACK, dport, 1000));
+  net::Socket da = net::accept(ds, 1000);
+  io::write_bool_line(net::is_open(da));
+  io::write_i64_line(net::send_all(c4, "dual", 1000));
+  net::RecvResult dr = net::recv(da, 64, 1000);
+  io::write_i32_line(dr.status);
+  io::write_str(dr.data);
+  print_nl();
+  io::write_i64_line(net::send_all(da, "back", 1000));
+  net::RecvResult dr2 = net::recv(c4, 64, 1000);
+  io::write_str(dr2.data);
+  print_nl();
+  io::write_i32_line(net::close(da));
+  io::write_i32_line(net::close(c4));
+  io::write_i32_line(net::close(ds));
+
+  // Dual-stack UDP: IPv4 datagram arrives on AF_INET6 wildcard as mapped.
+  net::Socket du = net::socket_v6(net::KIND_UDP);
+  io::write_i32_line(net::bind_v6(du, any, 0));
+  i32 duport = net::local_port(du);
+  net::Socket u4 = net::socket(net::KIND_UDP);
+  io::write_i64_line(net::send_to(u4, net::IPV4_LOOPBACK, duport, "v4in6", 1000));
+  net::RecvFrom6Result dg = net::recv_from_v6(du, 64, 1000);
+  io::write_i32_line(dg.status);
+  io::write_str(dg.data);
+  print_nl();
+  io::write_str(net::format_ipv6(dg.addr));
+  print_nl();
+  net::Ipv4 mapback = net::ipv6_to_ipv4_mapped(dg.addr);
+  io::write_i32_line(mapback.status);
+  io::write_bool_line(mapback.addr == net::IPV4_LOOPBACK);
+  io::write_i64_line(net::send_to_v6(du, dg.addr, dg.port, "reply4", 1000));
+  net::RecvFromResult r4 = net::recv_from(u4, 64, 1000);
+  io::write_str(r4.data);
+  print_nl();
+  io::write_i32_line(net::close(du));
+  io::write_i32_line(net::close(u4));
+
+  // Raw ABI malformed specs fail closed with deterministic headers.
+  net::Socket raw = net::socket_v6(net::KIND_UDP);
+  io::write_i32_line(os_net_bind6(raw.fd, "short"));
+  io::write_i32_line(os_net_connect6(raw.fd, "short"));
+  io::write_i64_line(os_net_sendto6(raw.fd, "short"));
+  str br = os_net_recvfrom6(raw.fd, "short");
+  io::write_i32_line(str_len(br) as i32);
+  io::write_i32_line(br[0] as i32);
+  io::write_i32_line(br[1] as i32);
+  io::write_i32_line(os_net_socket6(9));
+  io::write_i32_line(net::close(raw));
+  return 0;
+}

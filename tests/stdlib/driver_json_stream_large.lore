@@ -1,0 +1,34 @@
+import std::json;
+
+fn main() -> i32 {
+  // Streaming accepts input over JSON_MAX_INPUT (65536) while parse rejects it.
+  str ws = " ";
+  i32 wi = 0;
+  while wi < 16 {
+    ws = str_concat(ws, ws);
+    wi = wi + 1;
+  }
+  str doc = str_concat(ws, "0");
+  json::JsonStreamParser p = json::stream_new();
+  json::JsonStreamStatus st1 = json::stream_update(&mut p, ws);
+  print_bool(st1.ok);
+  print_nl();
+  json::JsonStreamStatus st2 = json::stream_update(&mut p, "0");
+  print_bool(st2.ok);
+  print_nl();
+  json::JsonStreamResult r = json::stream_finish(&mut p);
+  print_bool(r.ok);
+  print_str(" ");
+  print_i64(r.offset);
+  print_str(" ");
+  print_str(json::write_compact(r.value));
+  print_nl();
+  json::JsonResult pr = json::parse(doc);
+  print_bool(pr.ok);
+  print_str(" ");
+  print_i32(pr.code);
+  print_str(" ");
+  print_i32(pr.offset);
+  print_nl();
+  return 0;
+}

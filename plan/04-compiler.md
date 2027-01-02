@@ -138,7 +138,10 @@ build path.
   file; no per-node malloc.
 - Items parsed independently (declaration boundary detection with recovery),
   enabling per-item incremental reparse later (start with per-file; item
-  granularity is the target once queries are stable).
+  granularity is the target once queries are stable). Current implementation
+  parses whole modules in parallel waves on `LangParPool` (`--jobs N`) in the
+  check driver and loader, preserving deterministic module order; per-item
+  parse scheduling remains the target.
 - Parse limits: max nesting depth, max tokens, max file bytes; hostile
   input fails cleanly with a diagnostic (`E####`), never overflows.
 

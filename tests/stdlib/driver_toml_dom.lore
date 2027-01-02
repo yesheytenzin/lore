@@ -1,0 +1,250 @@
+import std::toml;
+import std::text;
+import std::format;
+
+fn deep_doc(n: i32) -> str {
+  str out = "x = ";
+  i32 i = 0;
+  while i < n {
+    out = text::concat(out, "[");
+    i = i + 1;
+  }
+  out = text::concat(out, "7");
+  i = 0;
+  while i < n {
+    out = text::concat(out, "]");
+    i = i + 1;
+  }
+  out = text::concat(out, "\n");
+  return out;
+}
+
+fn large_doc(n: i32) -> str {
+  str out = "items = [";
+  i32 i = 0;
+  while i < n {
+    if i > 0 { out = text::concat(out, ", "); }
+    out = text::concat(out, format::i32_to_str(i));
+    i = i + 1;
+  }
+  out = text::concat(out, "]\n");
+  return out;
+}
+
+fn main() -> i32 {
+  str doc = large_doc(150);
+  toml::TomlDomResult lr = toml::dom_parse(doc);
+  assert(lr.ok && lr.code == toml::PARSE_OK);
+  assert(toml::dom_is_valid(&lr.value));
+  assert(toml::dom_node_count(&lr.value) == 152);
+  assert(toml::dom_chunk_count(&lr.value) == 3);
+  i32 arr = toml::dom_table_get(&lr.value, 0, "items");
+  assert(arr >= 0 && toml::dom_child_count(&lr.value, arr) == 150);
+  i32 last = toml::dom_array_get(&lr.value, arr, 149);
+  assert(last >= 0 && toml::dom_text_at(&lr.value, last) == "149");
+  assert(toml::dom_key_at(&lr.value, arr) == "items");
+  assert(toml::dom_offset_at(&lr.value, last) > 0i64);
+  assert(toml::dom_child_count(&lr.value, 0) == 1);
+  assert(toml::dom_child_at(&lr.value, arr, 150) < 0);
+  str canon = toml::dom_write_canonical(&lr.value);
+  assert(toml::dom_total_text_bytes(&lr.value) > 0usize);
+  toml::TomlDomResult lr2 = toml::dom_parse(canon);
+  assert(lr2.ok && toml::dom_write_canonical(&lr2.value) == canon);
+  toml::dom_free(lr2.value);
+  toml::dom_free(lr.value);
+
+  // The fixed tree still fails capacity on the same 151-node document.
+  toml::TomlTreeResult fixed = toml::parse_tree(doc);
+  assert(!fixed.ok && fixed.code == toml::PARSE_ERR_CAPACITY);
+
+  // Depth 40 beyond the fixed tree's 32 levels.
+  str deep = deep_doc(40);
+  toml::TomlTreeResult df = toml::parse_tree(deep);
+  assert(!df.ok && df.code == toml::PARSE_ERR_DEPTH);
+  toml::TomlDomResult dr = toml::dom_parse(deep);
+  assert(dr.ok && toml::dom_is_valid(&dr.value));
+  assert(toml::dom_node_count(&dr.value) == 42);
+  i32 cur = toml::dom_table_get(&dr.value, 0, "x");
+  assert(cur >= 0);
+  i32 di = 0;
+  while di < 39 {
+    cur = toml::dom_array_get(&dr.value, cur, 0);
+    assert(cur >= 0);
+    di = di + 1;
+  }
+  i32 leaf = toml::dom_array_get(&dr.value, cur, 0);
+  assert(leaf >= 0 && toml::dom_text_at(&dr.value, leaf) == "7");
+  str dcanon = toml::dom_write_canonical(&dr.value);
+  toml::TomlDomResult dr2 = toml::dom_parse(dcanon);
+  assert(dr2.ok && toml::dom_write_canonical(&dr2.value) == dcanon);
+  toml::dom_free(dr2.value);
+  toml::dom_free(dr.value);
+
+  // Streaming growable parser across chunk boundaries matches one-shot DOM.
+  toml::TomlDomStreamParser sp = toml::dom_stream_new();
+  i32 off = 0;
+  i32 dn = str_len(doc) as i32;
+  while off < dn {
+    i32 e = off + 13;
+    if e > dn { e = dn; }
+    toml::TomlStreamStatus st =
+      toml::dom_stream_update(&mut sp, text::slice(doc, off as usize,
+                                                   (e - off) as usize));
+    assert(st.ok);
+    off = e;
+  }
+  toml::TomlDomStreamResult fr = toml::dom_stream_finish(&mut sp);
+  assert(fr.ok && fr.code == toml::PARSE_OK);
+  assert(toml::dom_stream_node_count(&sp) == 152);
+  assert(toml::dom_stream_write_canonical(&sp) == canon);
+  toml::TomlDom sd = toml::dom_stream_take(sp);
+  assert(toml::dom_is_valid(&sd));
+  toml::dom_free(sd);
+
+  // Configurable limits: success at exact boundary and deterministic failures.
+  toml::TomlDomLimits lim = toml::dom_limits_default();
+  lim.max_nodes = 152;
+  toml::TomlDomResult exact = toml::dom_parse_limited(doc, lim);
+  assert(exact.ok && toml::dom_node_count(&exact.value) == 152);
+  toml::dom_free(exact.value);
+  lim.max_nodes = 151;
+  toml::TomlDomResult cap = toml::dom_parse_limited(doc, lim);
+  assert(!cap.ok && cap.code == toml::PARSE_ERR_CAPACITY && cap.offset > 0i64);
+  assert(toml::dom_node_count(&cap.value) == 0);
+  assert(!toml::dom_is_valid(&cap.value));
+  i32 cap_code = cap.code;
+  i32 cap_line = cap.line;
+  i32 cap_col = cap.column;
+  toml::dom_free(cap.value);
+  toml::TomlDomResult cap2 = toml::dom_parse_limited(doc, lim);
+  assert(cap2.code == cap_code && cap2.line == cap_line &&
+         cap2.column == cap_col);
+  toml::dom_free(cap2.value);
+
+  toml::TomlDomLimits dlim = toml::dom_limits_default();
+  dlim.max_depth = 3;
+  toml::TomlDomResult depth_fail = toml::dom_parse_limited(deep, dlim);
+  assert(!depth_fail.ok && depth_fail.code == toml::PARSE_ERR_DEPTH);
+  toml::dom_free(depth_fail.value);
+
+  toml::TomlDomLimits slim = toml::dom_limits_default();
+  slim.max_string_bytes = 4usize;
+  toml::TomlDomResult sizef = toml::dom_parse_limited("s = \"abcdef\"\n", slim);
+  assert(!sizef.ok && sizef.code == toml::PARSE_ERR_SIZE);
+  toml::dom_free(sizef.value);
+
+  toml::TomlDomLimits tlim = toml::dom_limits_default();
+  tlim.max_text_bytes = 7usize;
+  toml::TomlDomResult tf = toml::dom_parse_limited(
+    "a = \"abcd\"\nb = \"efgh\"\n", tlim);
+  assert(!tf.ok && tf.code == toml::PARSE_ERR_SIZE);
+  toml::dom_free(tf.value);
+
+  toml::TomlDomLimits ilim = toml::dom_limits_default();
+  ilim.max_input = 5usize;
+  toml::TomlDomResult il = toml::dom_parse_limited("a = 12345\n", ilim);
+  assert(!il.ok && il.code == toml::PARSE_ERR_INPUT_LIMIT &&
+         il.offset == 5i64 && il.line == 1 && il.column == 6);
+  toml::dom_free(il.value);
+
+  toml::TomlDomLimits badlim = toml::dom_limits_default();
+  badlim.max_nodes = 0;
+  toml::TomlDomResult bl = toml::dom_parse_limited("a = 1\n", badlim);
+  assert(!bl.ok && bl.code == toml::PARSE_ERR_LIMITS && bl.offset == 0i64);
+  toml::dom_free(bl.value);
+  toml::TomlDomLimits badlim2 = toml::dom_limits_default();
+  badlim2.max_depth = 100;
+  toml::TomlDomResult bl2 = toml::dom_parse_limited("a = 1\n", badlim2);
+  assert(!bl2.ok && bl2.code == toml::PARSE_ERR_LIMITS);
+  toml::dom_free(bl2.value);
+  toml::TomlDomLimits badlim3 = toml::dom_limits_default();
+  badlim3.max_input = 9999999usize;
+  toml::TomlDomResult bl3 = toml::dom_parse_limited("a = 1\n", badlim3);
+  assert(!bl3.ok && bl3.code == toml::PARSE_ERR_LIMITS);
+  toml::dom_free(bl3.value);
+
+  // Streaming DOM honors configurable limits with sticky global errors.
+  toml::TomlDomLimits nlim = toml::dom_limits_default();
+  nlim.max_nodes = 3;
+  toml::TomlDomStreamParser lsp = toml::dom_stream_new_limits(nlim);
+  toml::TomlStreamStatus ls = toml::dom_stream_update(
+    &mut lsp, "a = 1\nb = 2\nc = 3\n");
+  assert(!ls.ok && ls.code == toml::PARSE_ERR_CAPACITY && ls.offset > 0i64);
+  i64 loff = ls.offset;
+  toml::TomlStreamStatus ls2 = toml::dom_stream_update(&mut lsp, "d = 4\n");
+  assert(!ls2.ok && ls2.code == ls.code && ls2.offset == loff);
+  toml::TomlDomStreamResult lfr = toml::dom_stream_finish(&mut lsp);
+  assert(!lfr.ok && lfr.code == toml::PARSE_ERR_CAPACITY &&
+         lfr.offset == loff);
+  toml::dom_stream_free(lsp);
+  toml::TomlDomStreamParser isp = toml::dom_stream_new_limits(badlim);
+  toml::TomlStreamStatus is = toml::dom_stream_update(&mut isp, "a = 1\n");
+  assert(!is.ok && is.code == toml::PARSE_ERR_LIMITS && is.offset == 0i64);
+  toml::dom_stream_free(isp);
+
+  // Malformed/error cleanup: failed parses leave zero-node invalid DOMs and
+  // totals/accessors stay safe; streaming errors are sticky.
+  toml::TomlDomResult dup = toml::dom_parse("a = 1\na = 2\n");
+  assert(!dup.ok && dup.code == toml::PARSE_ERR_DUPLICATE_KEY);
+  assert(toml::dom_node_count(&dup.value) == 0);
+  assert(!toml::dom_is_valid(&dup.value));
+  assert(toml::dom_offset_at(&dup.value, 0) == -1i64);
+  assert(toml::dom_text_at(&dup.value, 0) == "");
+  assert(toml::dom_table_get(&dup.value, 0, "a") < 0);
+  assert(toml::dom_child_at(&dup.value, 0, 0) < 0);
+  assert(toml::dom_total_text_bytes(&dup.value) == 0usize);
+  assert(toml::dom_write_canonical(&dup.value) == "");
+  toml::dom_free(dup.value);
+  toml::TomlDomResult badstr = toml::dom_parse("x = \"bad\\q\"\n");
+  assert(!badstr.ok && badstr.code == toml::PARSE_ERR_STRING &&
+         toml::dom_node_count(&badstr.value) == 0);
+  toml::dom_free(badstr.value);
+  toml::TomlDomResult badtab = toml::dom_parse("[a]\nx = 1\n[a]\ny = 2\n");
+  assert(!badtab.ok && badtab.code == toml::PARSE_ERR_DUPLICATE_TABLE &&
+         toml::dom_node_count(&badtab.value) == 0);
+  toml::dom_free(badtab.value);
+
+  toml::TomlDomStreamParser bsp = toml::dom_stream_new();
+  toml::TomlStreamStatus bs = toml::dom_stream_update(&mut bsp,
+                                                      "a = 1\na = 2\n");
+  assert(!bs.ok && bs.code == toml::PARSE_ERR_DUPLICATE_KEY);
+  i64 boff = bs.offset;
+  toml::TomlStreamStatus bs2 = toml::dom_stream_update(&mut bsp, "z = 1\n");
+  assert(!bs2.ok && bs2.code == bs.code && bs2.offset == boff);
+  toml::TomlDomStreamResult bfr = toml::dom_stream_finish(&mut bsp);
+  assert(!bfr.ok && bfr.code == bs.code && bfr.offset == boff);
+  toml::dom_stream_free(bsp);
+
+  toml::TomlDomStreamParser psp = toml::dom_stream_new();
+  str huge = text::concat("ok = 1\nx = \"", text::repeat("a", 4100usize));
+  toml::TomlStreamStatus ps = toml::dom_stream_update(&mut psp, huge);
+  assert(!ps.ok && ps.code == toml::PARSE_ERR_LIMIT &&
+         ps.offset == 4103i64 && ps.line == 2 && ps.column == 4097);
+  toml::TomlDomStreamResult pfr = toml::dom_stream_finish(&mut psp);
+  assert(!pfr.ok && pfr.code == toml::PARSE_ERR_LIMIT &&
+         pfr.offset == 4103i64);
+  toml::dom_stream_free(psp);
+
+  toml::TomlDomResult empty = toml::dom_parse("");
+  assert(empty.ok && toml::dom_node_count(&empty.value) == 1);
+  assert(toml::tree_kind_name(toml::dom_kind_at(&empty.value, 0)) == "table");
+  assert(toml::dom_write_canonical(&empty.value) == "");
+  toml::dom_free(empty.value);
+
+  print_str("dom ");
+  print_i32(152);
+  print_str(" ");
+  print_i32(3);
+  print_str(" ");
+  print_i32(42);
+  print_str(" ");
+  print_i32(cap_code);
+  print_str(" ");
+  print_i32(il.line);
+  print_str(":");
+  print_i32(il.column);
+  print_str(" ");
+  print_i64(ps.offset);
+  print_nl();
+  return 0;
+}

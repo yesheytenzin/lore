@@ -1,0 +1,7 @@
+// test: generic aggregate templates cannot contain concrete drop-typed
+// payloads; concrete instantiations with drop fields are supported
+// expect-error: E0200
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+enum Maybe[T] { None, Some(S), Wrap(T) }
+fn main() -> i32 { return 0; }

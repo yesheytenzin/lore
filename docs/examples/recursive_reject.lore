@@ -1,0 +1,6 @@
+//! Runnable documentation example for rejecting recursive aggregates.
+/// ```lang-doc-test expect-fail
+/// struct Node { next: Node }
+/// fn main() -> i32 { return 0; }
+/// ```
+pub fn example_recursive_reject() -> i32 { return 0; }

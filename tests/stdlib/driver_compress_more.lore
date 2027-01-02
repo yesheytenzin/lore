@@ -1,0 +1,71 @@
+import std::compress;
+import std::encoding;
+import std::text;
+
+fn main() -> i32 {
+  // Dynamic encoder is deterministic and always emits BTYPE=10.
+  str dtext = "the quick brown fox jumps over the lazy dog. the quick brown fox jumps over the lazy dog.";
+  str ddyn = compress::deflate_dynamic_encode(dtext);
+  print_bool(ddyn == compress::deflate_dynamic_encode(dtext));
+  print_nl();
+  print_i32(((ddyn[0] as i32) >> 1) & 3);
+  print_nl();
+  print_bool(compress::deflate_fixed_decode(ddyn) == dtext);
+  print_nl();
+  // Streaming encoder with empty updates keeps valid framing.
+  compress::ZlibEncoder ez = compress::zlib_encoder_init();
+  ez = compress::zlib_encoder_update(ez, "");
+  ez = compress::zlib_encoder_update(ez, "ab");
+  ez = compress::zlib_encoder_update(ez, "");
+  ez = compress::zlib_encoder_update(ez, "ab");
+  str ezf = compress::zlib_encoder_final(ez);
+  print_bool(compress::zlib_decompress(ezf) == "abab");
+  print_nl();
+  print_bool(ezf == compress::zlib_encoder_final(ez));
+  print_nl();
+  // Adaptive encoder picks a stored block for short incompressible data
+  // (32 bytes with 9-bit fixed-Huffman literals) and is deterministic.
+  str ramp = "\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf";
+  str ramp_raw = compress::deflate_encode(ramp);
+  print_bool(ramp_raw == compress::deflate_encode(ramp));
+  print_nl();
+  print_i32(((ramp_raw[0] as i32) >> 1) & 3);
+  print_nl();
+  print_bool(compress::deflate_fixed_decode(ramp_raw) == ramp);
+  print_nl();
+  print_bool(compress::zlib_decompress(compress::zlib_compress(ramp)) == ramp);
+  print_nl();
+  // Bounded zstd encoder/decoder: raw/RLE/compressed frames round-trip,
+  // checksummed frames validate, and malformed/dictionary frames fail closed.
+  str zs0 = compress::zstd_compress("");
+  print_bool(compress::zstd_is_valid(zs0));
+  print_nl();
+  print_bool(compress::zstd_decompress(zs0) == "");
+  print_nl();
+  print_bool(compress::zstd_roundtrips("hello hello hello zstd zstd"));
+  print_nl();
+  str zs_run = compress::zstd_compress("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  print_bool(compress::zstd_roundtrips("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+  print_nl();
+  print_i32(compress::zstd_decompress_checked("bad!").error);
+  print_nl();
+  print_i32(compress::zstd_decompress_checked("\x28\xb5\x2f\xfd").error);
+  print_nl();
+  print_i32(compress::zstd_decompress_checked("\x28\xb5\x2f\xfd\x00\x00\x05\x00\x00").error);
+  print_nl();
+  str zchk = "\x28\xb5\x2f\xfd\x24\x03\x19\x00\x00abc\x99\x09\x77\xad";
+  print_bool(compress::zstd_is_valid(zchk));
+  print_nl();
+  print_str(compress::zstd_decompress(zchk));
+  print_nl();
+  print_i32(compress::zstd_decompress_checked(
+    "\x28\xb5\x2f\xfd\x24\x03\x19\x00\x00abc\x99\x09\x77\xac").error);
+  print_nl();
+  print_i32(compress::zstd_decompress_checked("\x28\xb5\x2f\xfd\x04\x00").error);
+  print_nl();
+  print_i32(compress::zstd_decompress_checked("\x28\xb5\x2f\xfd\x21\x01").error);
+  print_nl();
+  print_bool(str_len(zs_run) < str_len(compress::zstd_compress("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab")));
+  print_nl();
+  return 0;
+}

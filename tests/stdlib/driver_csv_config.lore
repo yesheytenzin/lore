@@ -1,0 +1,284 @@
+import std::csv;
+import std::io;
+import std::text;
+
+fn dump_read(rd: csv::CsvRead) {
+  print_bool(rd.ok);
+  print_str("/");
+  print_i32(rd.code);
+  print_str("/");
+  print_i32(rd.offset as i32);
+  print_str("/");
+  print_i32(rd.line);
+  print_str("/");
+  print_i32(rd.column);
+  print_str("/");
+  print_bool(rd.done);
+  print_str("/");
+  print_str(rd.record);
+  print_str("/");
+  print_str(rd.header);
+  print_nl();
+}
+
+fn show_status(st: csv::CsvStatus) {
+  print_bool(st.ok);
+  print_str("/");
+  print_i32(st.code);
+  print_str("/");
+  print_i32(st.offset as i32);
+  print_str("/");
+  print_i32(st.line);
+  print_str("/");
+  print_i32(st.column);
+  print_nl();
+}
+
+fn main() -> i32 {
+  // Default configured reader is strict RFC 4180-ish: doubled quotes,
+  // embedded CR/LF, LF and CRLF records, no header.
+  csv::CsvConfig def = csv::csv_config_new();
+  csv::CsvStatus st = csv::csv_validate("a,\"b,c\",\"d\"\"e\"\r\n\"x\ny\",z\n", def);
+  show_status(st);
+  csv::CsvReaderInit init = csv::csv_reader_configured(
+      "a,\"b,c\",\"d\"\"e\"\r\n\"x\ny\",z\n", def);
+  assert(init.ok && init.code == csv::CSV_OK);
+  csv::CsvReader r = init.reader;
+  csv::CsvRead rd = csv::csv_reader_next(r);
+  dump_read(rd);
+  assert(csv::field_count_with(rd.record, def) == 3);
+  print_str(csv::field_at_with(rd.record, 0, def));
+  print_str("|");
+  print_str(csv::field_at_with(rd.record, 1, def));
+  print_str("|");
+  print_str(csv::field_at_with(rd.record, 2, def));
+  print_nl();
+  rd = csv::csv_reader_next(rd.next);
+  dump_read(rd);
+  assert(csv::field_count_with(rd.record, def) == 2);
+  print_str(csv::field_at_with(rd.record, 0, def));
+  print_str("|");
+  print_str(csv::field_at_with(rd.record, 1, def));
+  print_nl();
+  rd = csv::csv_reader_next(rd.next);
+  dump_read(rd);
+  assert(rd.done && csv::csv_reader_eof(rd.next));
+  assert(csv::csv_reader_error(rd.next) == csv::CSV_OK);
+
+  // Custom delimiter, quote, doubled-quote / escape policies.
+  csv::CsvConfig semi = csv::csv_config_new();
+  semi.delimiter = 59u8;
+  semi.quote = 39u8;
+  semi.double_quote = false;
+  semi.escape = 92u8;
+  semi.newline = csv::CSV_EOL_CRLF;
+  init = csv::csv_reader_configured("a;'b;c';'it\\'s'\r\nx;'y\\'z';q\r\n", semi);
+  assert(init.ok);
+  r = init.reader;
+  rd = csv::csv_reader_next(r);
+  dump_read(rd);
+  assert(csv::field_count_with(rd.record, semi) == 3);
+  print_str(csv::field_at_with(rd.record, 1, semi));
+  print_str("|");
+  print_str(csv::field_at_with(rd.record, 2, semi));
+  print_nl();
+  rd = csv::csv_reader_next(rd.next);
+  dump_read(rd);
+  print_str(csv::field_at_with(rd.record, 1, semi));
+  print_str("|");
+  print_str(csv::field_at_with(rd.record, 2, semi));
+  print_nl();
+
+  // With doubled quotes disabled, an adjacent quote after closing is a
+  // deterministic strict error pointing at the offending second quote.
+  csv::CsvConfig nodouble = csv::csv_config_new();
+  nodouble.double_quote = false;
+  csv::CsvReaderInit bad = csv::csv_reader_configured("\"a\"\"b\",c\n", nodouble);
+  dump_read(csv::csv_reader_next(bad.reader));
+
+  // Escape + doubling both allowed: escape wins when seen first, and a
+  // dangling escape at EOF is reported at its byte offset.
+  csv::CsvConfig esc = csv::csv_config_new();
+  esc.escape = 92u8;
+  init = csv::csv_reader_configured("\"a\\\"b\"\"c\",d", esc);
+  rd = csv::csv_reader_next(init.reader);
+  dump_read(rd);
+  print_str(csv::field_at_with(rd.record, 0, esc));
+  print_nl();
+  bad = csv::csv_reader_configured("\"a\\", esc);
+  rd = csv::csv_reader_next(bad.reader);
+  dump_read(rd);
+  // Sticky error repeats identically.
+  dump_read(csv::csv_reader_next(rd.next));
+
+  // Strict malformed-quoting diagnostics with exact byte/line/column.
+  // Unquoted quote at line 1 byte offset 1.
+  bad = csv::csv_reader_configured("a\"b,c\n", def);
+  dump_read(csv::csv_reader_next(bad.reader));
+  // Character after closing quote at 1-based line 2 column 4, offset 6.
+  bad = csv::csv_reader_configured("ok\n\"a\"x,b\n", def);
+  dump_read(csv::csv_reader_next(bad.reader));
+  rd = csv::csv_reader_next(bad.reader);
+  rd = csv::csv_reader_next(rd.next);
+  dump_read(rd);
+  // Unterminated quote at EOF offset 8, line 2 column 4.
+  bad = csv::csv_reader_configured("a,b\n\"c,d", def);
+  csv::CsvRead first = csv::csv_reader_next(bad.reader);
+  assert(first.ok && first.record == "a,b");
+  dump_read(csv::csv_reader_next(first.next));
+
+  // Newline policies: any/LF/CRLF and bare CR/LF errors.
+  csv::CsvConfig lf = csv::csv_config_new();
+  lf.newline = csv::CSV_EOL_LF;
+  show_status(csv::csv_validate("a,b\r\n", lf));
+  show_status(csv::csv_validate("a,b\n", lf));
+  csv::CsvConfig crlf = csv::csv_config_new();
+  crlf.newline = csv::CSV_EOL_CRLF;
+  show_status(csv::csv_validate("a,b\n", crlf));
+  show_status(csv::csv_validate("a\rb\n", crlf));
+  show_status(csv::csv_validate("a,b\r\n", crlf));
+  // Strict ANY rejects bare CR outside quotes (offset 1, line 1 column 2).
+  show_status(csv::csv_validate("a\rb\n", def));
+  // Lenient legacy default preserves bare CR/trailing CR and leniency.
+  assert(csv::row_count("a\"b,c\r\n1,2\r") == 2);
+  assert(csv::field_at("a\"b,c", 0) == "a\"b");
+  assert(csv::row_at("x\r", 0) == "x");
+
+  // Optional header handling: first record consumed and exposed, then data.
+  csv::CsvConfig hdr = csv::csv_config_new();
+  hdr.delimiter = 59u8;
+  hdr.header = true;
+  init = csv::csv_reader_configured("id;name\n1;Ada\n2;Bob\n", hdr);
+  r = init.reader;
+  assert(csv::csv_reader_header(r) == "");
+  rd = csv::csv_reader_next(r);
+  dump_read(rd);
+  assert(rd.header == "id;name");
+  print_str(csv::field_at_with(rd.header, 1, hdr));
+  print_str("|");
+  print_str(csv::field_at_with(rd.record, 1, hdr));
+  print_nl();
+  rd = csv::csv_reader_next(rd.next);
+  dump_read(rd);
+  rd = csv::csv_reader_next(rd.next);
+  dump_read(rd);
+  // Header-only and empty input.
+  init = csv::csv_reader_configured("col1,col2\r\n", hdr);
+  dump_read(csv::csv_reader_next(init.reader));
+  init = csv::csv_reader_configured("", hdr);
+  dump_read(csv::csv_reader_next(init.reader));
+  // Malformed header fails on first read with header context empty.
+  bad = csv::csv_reader_configured("\"id\n1;Ada\n", hdr);
+  dump_read(csv::csv_reader_next(bad.reader));
+
+  // Invalid configuration fails closed and is sticky.
+  csv::CsvConfig badcfg = csv::csv_config_new();
+  badcfg.delimiter = 10u8;
+  init = csv::csv_reader_configured("a,b\n", badcfg);
+  assert(!init.ok && init.code == csv::CSV_ERR_CONFIG);
+  dump_read(csv::csv_reader_next(init.reader));
+  badcfg = csv::csv_config_new();
+  badcfg.quote = 44u8;
+  show_status(csv::csv_validate("a,b\n", badcfg));
+  badcfg = csv::csv_config_new();
+  badcfg.escape = 34u8;
+  show_status(csv::csv_validate("a,b\n", badcfg));
+  badcfg = csv::csv_config_new();
+  badcfg.newline = 9;
+  show_status(csv::csv_validate("a,b\n", badcfg));
+
+  // Buffer/trait loading: cursor starts from current reader position and uses
+  // configured parsing without hidden I/O.
+  io::StringReader sr = io::sr_new("skip|a;b\nc;d\n");
+  sr = sr.advance(5usize);
+  csv::CsvConfig semi2 = csv::csv_config_new();
+  semi2.delimiter = 59u8;
+  init = csv::csv_reader_from_read(sr, semi2);
+  assert(init.ok);
+  rd = csv::csv_reader_next(init.reader);
+  dump_read(rd);
+  rd = csv::csv_reader_next(rd.next);
+  dump_read(rd);
+  io::BufferedReader br = io::br_new("h1,h2\r\nv1,v2\r\n");
+  csv::CsvConfig hcfg = csv::csv_config_new();
+  hcfg.header = true;
+  init = csv::csv_reader_from_read(br, hcfg);
+  rd = csv::csv_reader_next(init.reader);
+  dump_read(rd);
+
+  // Writer/reader parity: default writer, custom delimiter/quote/CRLF, and
+  // multiline fields round-trip through configured strict reader.
+  csv::CsvWriter w = csv::csv_writer_new();
+  str out = "";
+  out = str_concat(out, csv::csv_writer_field(&mut w, "a").chunk);
+  out = str_concat(out, csv::csv_writer_field(&mut w, "b,c").chunk);
+  out = str_concat(out, csv::csv_writer_field(&mut w, "d\"e").chunk);
+  out = str_concat(out, csv::csv_writer_field(&mut w, "line\nbreak").chunk);
+  out = str_concat(out, csv::csv_writer_end_row(&mut w).chunk);
+  show_status(csv::csv_validate(out, def));
+  init = csv::csv_reader_configured(out, def);
+  rd = csv::csv_reader_next(init.reader);
+  assert(rd.ok && csv::field_count_with(rd.record, def) == 4);
+  print_str(csv::field_at_with(rd.record, 1, def));
+  print_str("|");
+  print_str(csv::field_at_with(rd.record, 2, def));
+  print_str("|");
+  print_str(csv::field_at_with(rd.record, 3, def));
+  print_nl();
+  csv::CsvConfig cwcfg = csv::csv_config_new();
+  cwcfg.delimiter = 59u8;
+  cwcfg.quote = 39u8;
+  cwcfg.newline = csv::CSV_EOL_CRLF;
+  csv::CsvWriter cw = csv::csv_writer_configured(59u8, 39u8, true).writer;
+  str cout = "";
+  cout = str_concat(cout, csv::csv_writer_field(&mut cw, "x;y").chunk);
+  cout = str_concat(cout, csv::csv_writer_field(&mut cw, "it's").chunk);
+  cout = str_concat(cout, csv::csv_writer_field(&mut cw, "multi\nline").chunk);
+  cout = str_concat(cout, csv::csv_writer_end_row(&mut cw).chunk);
+  show_status(csv::csv_validate(cout, cwcfg));
+  init = csv::csv_reader_configured(cout, cwcfg);
+  rd = csv::csv_reader_next(init.reader);
+  assert(rd.ok && csv::field_count_with(rd.record, cwcfg) == 3);
+  print_str(csv::field_at_with(rd.record, 0, cwcfg));
+  print_str("|");
+  print_str(csv::field_at_with(rd.record, 1, cwcfg));
+  print_str("|");
+  print_str(csv::field_at_with(rd.record, 2, cwcfg));
+  print_nl();
+
+  // Large streaming input: cursor processes records incrementally without
+  // re-scanning prior rows; outputs count and checksum.
+  str big = "h1,h2\r\n";
+  i32 rows = 0;
+  i32 i = 0;
+  while i < 2000 {
+    big = str_concat(big, "row,");
+    big = str_concat(big, text::substr("0123456789", (i % 10) as usize,
+                                       (i % 10) as usize + 1usize));
+    big = str_concat(big, "\r\n");
+    i = i + 1;
+  }
+  csv::CsvConfig bcfg = csv::csv_config_new();
+  bcfg.header = true;
+  init = csv::csv_reader_configured(big, bcfg);
+  r = init.reader;
+  i32 sum = 0;
+  str htext = "";
+  while true {
+    rd = csv::csv_reader_next(r);
+    assert(rd.ok);
+    if htext == "" { htext = rd.header; }
+    if rd.done { break; }
+    assert(csv::field_count_with(rd.record, bcfg) == 2);
+    sum = sum + str_len(csv::field_at_with(rd.record, 1, bcfg)) as i32;
+    rows = rows + 1;
+    r = rd.next;
+  }
+  print_i32(rows);
+  print_str("|");
+  print_i32(sum);
+  print_str("|");
+  print_str(htext);
+  print_nl();
+  return 0;
+}

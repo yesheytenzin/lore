@@ -1,0 +1,18 @@
+lang report — auditable status reports (schema_version 1)
+
+usage: lang report <kind> [--json] [--from PATH] [--waivers PATH]
+       lang report --help
+
+kinds:
+  proof-status     summarize build/proof-audit.json
+  safety-status    summarize build/safety-audit.json (lang audit --json)
+  compile-speed    summarize compile-bench receipt or status JSON
+  performance      summarize runtime-bench receipt or status JSON
+
+options:
+  --json           print stable schema_version 1 JSON (default: text)
+  --from PATH      read the source artifact from PATH instead of the default
+  --waivers PATH   attach waiver JSON (object of id -> reason) to safety-status
+  --help           show this help
+
+exit codes: 0 report ok, 1 source artifact reports failure, 2 usage/artifact error

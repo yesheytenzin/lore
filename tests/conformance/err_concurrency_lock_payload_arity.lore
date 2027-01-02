@@ -1,0 +1,5 @@
+// expect-error: E0201
+fn main() -> i32 {
+  mutex[i32] m = mutex_new[i32](1, 2);
+  return 0;
+}

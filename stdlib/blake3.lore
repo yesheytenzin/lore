@@ -1,17 +1,19 @@
-// Lang standard library: pure-Lang BLAKE3 (single-chunk subset).
+// Lang standard library: pure-Lang BLAKE3 hash, keyed, and derive-key modes.
 //
-// Implements the BLAKE3 compression function and hash mode for messages of
-// at most 1024 bytes (one chunk), without keyed/derive-key modes or the
-// multi-chunk Merkle tree. Messages longer than 1024 bytes return "" from
-// `blake3_raw`/`blake3_hex`; use `blake3_supported_len` to check first. The
-// gap is documented in docs/stdlib.md. Tested against the official empty and
-// "abc" BLAKE3 vectors in tests/stdlib/driver_blake3.lore.
+// Implements the BLAKE3 compression function, streaming chunk/block state,
+// a fixed-depth Merkle tree stack supporting inputs up to 256 chunks
+// (256 KiB), XOF/extended output (arbitrary offset/length via ROOT output
+// blocks), recursive full-tree one-shot helpers for arbitrary input lengths,
+// and verify/check helpers. Keyed mode (32-byte key) and derive-key mode
+// (context string) share the same API; wrong-sized keys, over-limit streaming
+// inputs and tree-stack overflow fail closed with empty output and
+// `invalid = true` (`blake3_state_is_valid`). Tested against official BLAKE3
+// vectors in tests/stdlib/driver_blake3*.lore and Python native tests.
 
 import std::hash;
 import std::encoding;
+import std::text;
 
-extern "lang" fn str_len(s: str) -> usize;
-extern "lang" fn str_concat(a: str, b: str) -> str;
 
 fn add32(a: u32, b: u32) -> u32 {
   return hash::add_wrap_u32_wide(a, b) as u32;
@@ -78,7 +80,7 @@ fn compress(cv: u32[8], block: u32[16], counter: u64, block_len: u32, flags: u32
   return st;
 }
 
-fn compress_block_bytes(cv: u32[8], buf: str, counter: u64, flags: u32) -> u32[16] {
+fn bytes_to_block_words(buf: str) -> u32[16] {
   usize blen = str_len(buf);
   u32[16] blk = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32,
                  0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
@@ -93,23 +95,26 @@ fn compress_block_bytes(cv: u32[8], buf: str, counter: u64, flags: u32) -> u32[1
     blk[w] = word;
     w = w + 1usize;
   }
-  return compress(cv, blk, counter, blen as u32, flags);
+  return blk;
+}
+
+fn compress_block_bytes(cv: u32[8], buf: str, counter: u64, flags: u32) -> u32[16] {
+  u32[16] blk = bytes_to_block_words(buf);
+  return compress(cv, blk, counter, str_len(buf) as u32, flags);
 }
 
 fn cv_of(out: u32[16]) -> u32[8] {
   return [out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]];
 }
 
-fn parent_cv(left: u32[8], right: u32[8], root: bool) -> u32[8] {
-  u32[8] iv = [1779033703u32, 3144134277u32, 1013904242u32, 2773480762u32,
-               1359893119u32, 2600822924u32, 528734635u32, 1541459225u32];
+fn parent_cv(key: u32[8], left: u32[8], right: u32[8], base_flags: u32, root: bool) -> u32[8] {
   u32[16] blk = [left[0], left[1], left[2], left[3],
                  left[4], left[5], left[6], left[7],
                  right[0], right[1], right[2], right[3],
                  right[4], right[5], right[6], right[7]];
-  u32 flags = 4u32; // PARENT
+  u32 flags = base_flags | 4u32; // PARENT
   if root { flags = flags | 8u32; }
-  return cv_of(compress(iv, blk, 0u64, 64u32, flags));
+  return cv_of(compress(key, blk, 0u64, 64u32, flags));
 }
 
 /// Incremental BLAKE3 hash state (streaming bytes, block, chunk and Merkle
@@ -117,6 +122,8 @@ fn parent_cv(left: u32[8], right: u32[8], root: bool) -> u32[8] {
 /// saturating the stack; larger inputs should be hashed in independent chunks.
 pub struct Blake3State {
   chunk_cv: u32[8],
+  key: u32[8],
+  flags: u32,
   block_buf: str,
   block_len: i32,
   chunk_blocks: i32,
@@ -124,6 +131,7 @@ pub struct Blake3State {
   chunks: u64,
   stack: u32[64],
   stack_len: i32,
+  invalid: bool,
 }
 
 fn zero_u32_64() -> u32[64] {
@@ -137,9 +145,29 @@ fn IV_CV() -> u32[8] {
           1359893119u32, 2600822924u32, 528734635u32, 1541459225u32];
 }
 
-/// Initialize an incremental BLAKE3 hash state.
+/// Initialize an incremental BLAKE3 hash-mode state.
 pub fn blake3_init() -> Blake3State {
-  return Blake3State(IV_CV(), "", 0, 0, 0, 0u64, zero_u32_64(), 0);
+  return Blake3State(IV_CV(), IV_CV(), 0u32, "", 0, 0, 0, 0u64, zero_u32_64(), 0, false);
+}
+
+fn bytes_to_words(raw: str) -> u32[8] {
+  u32[8] words = [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32];
+  i32 w = 0;
+  while w < 8 {
+    usize base = (w * 4) as usize;
+    u32 word = 0u32;
+    if base < str_len(raw) { word = word | ((raw[base] as u32) << 0u32); }
+    if base + 1usize < str_len(raw) { word = word | ((raw[base + 1usize] as u32) << 8u32); }
+    if base + 2usize < str_len(raw) { word = word | ((raw[base + 2usize] as u32) << 16u32); }
+    if base + 3usize < str_len(raw) { word = word | ((raw[base + 3usize] as u32) << 24u32); }
+    words[w] = word;
+    w = w + 1;
+  }
+  return words;
+}
+
+fn blake3_invalid_state() -> Blake3State {
+  return Blake3State(IV_CV(), IV_CV(), 0u32, "", 0, 0, 0, 0u64, zero_u32_64(), 0, true);
 }
 
 fn blake3_merge_chunk(st: Blake3State, cv: u32[8]) -> Blake3State {
@@ -148,13 +176,17 @@ fn blake3_merge_chunk(st: Blake3State, cv: u32[8]) -> Blake3State {
   u64 chunks = st.chunks;
   u32[8] cur = cv;
   u64 total = chunks + 1u64;
+  bool invalid = st.invalid;
   while (total & 1u64) == 0u64 {
-    if slen <= 0 { break; }
+    if slen <= 0 {
+      invalid = true;
+      break;
+    }
     slen = slen - 1;
     i32 base = slen * 8;
     u32[8] left = [stack[base], stack[base + 1], stack[base + 2], stack[base + 3],
                    stack[base + 4], stack[base + 5], stack[base + 6], stack[base + 7]];
-    cur = parent_cv(left, cur, false);
+    cur = parent_cv(st.key, left, cur, st.flags, false);
     total = total >> 1u64;
   }
   if slen < 8 {
@@ -168,12 +200,14 @@ fn blake3_merge_chunk(st: Blake3State, cv: u32[8]) -> Blake3State {
     stack[base + 6] = cur[6];
     stack[base + 7] = cur[7];
     slen = slen + 1;
+  } else {
+    invalid = true;
   }
-  return Blake3State(IV_CV(), "", 0, 0, 0, chunks + 1u64, stack, slen);
+  return Blake3State(st.key, st.key, st.flags, "", 0, 0, 0, chunks + 1u64, stack, slen, invalid);
 }
 
 fn blake3_flush_chunk(st: Blake3State) -> Blake3State {
-  u32 flags = 2u32; // CHUNK_END
+  u32 flags = st.flags | 2u32; // CHUNK_END + mode flags
   if st.chunk_blocks == 0 { flags = flags | 1u32; } // CHUNK_START
   u32[16] out = compress_block_bytes(st.chunk_cv, st.block_buf, st.chunks, flags);
   return blake3_merge_chunk(st, cv_of(out));
@@ -183,14 +217,21 @@ fn blake3_flush_chunk(st: Blake3State) -> Blake3State {
 /// processed incrementally; full chunks feed the Merkle tree stack.
 pub fn blake3_update(st: Blake3State, s: str) -> Blake3State {
   Blake3State out = st;
+  if out.invalid {
+    return out;
+  }
   usize n = str_len(s);
   usize i = 0usize;
   while i < n {
     if out.chunk_len == 1024 {
       out = blake3_flush_chunk(out);
+      if out.chunks >= 256u64 {
+        out.invalid = true;
+        return out;
+      }
     }
     if out.block_len == 64 {
-      u32 flags = 0u32;
+      u32 flags = out.flags;
       if out.chunk_blocks == 0 { flags = flags | 1u32; } // CHUNK_START
       u32[16] blkout = compress_block_bytes(out.chunk_cv, out.block_buf, out.chunks, flags);
       out.chunk_cv = cv_of(blkout);
@@ -222,15 +263,32 @@ fn words_to_raw(w8: u32[8]) -> str {
   return raw;
 }
 
-/// Finalize an incremental BLAKE3 state to 32 raw digest bytes.
-pub fn blake3_final(st: Blake3State) -> str {
-  if st.chunks == 0u64 {
-    u32 flags = 2u32 | 8u32; // CHUNK_END | ROOT
-    if st.chunk_blocks == 0 { flags = flags | 1u32; }
-    u32[16] out = compress_block_bytes(st.chunk_cv, st.block_buf, 0u64, flags);
-    return words_to_raw(cv_of(out));
+/// Root output descriptor for BLAKE3 XOF/extended output. Each output block
+/// is `compress(cv, block, output_block_counter, block_len, flags | ROOT)`
+/// truncated to 64-byte blocks; the first 32 bytes are the ordinary digest.
+pub struct Blake3Output {
+  cv: u32[8],
+  block: u32[16],
+  block_len: u32,
+  flags: u32,
+  invalid: bool,
+}
+
+fn blake3_invalid_output() -> Blake3Output {
+  return Blake3Output(IV_CV(), bytes_to_block_words(""), 0u32, 0u32, true);
+}
+
+fn blake3_root_of_state(st: Blake3State) -> Blake3Output {
+  if st.invalid {
+    return blake3_invalid_output();
   }
-  u32 flags = 2u32; // CHUNK_END
+  if st.chunks == 0u64 {
+    u32 flags = st.flags | 2u32; // CHUNK_END
+    if st.chunk_blocks == 0 { flags = flags | 1u32; } // CHUNK_START
+    return Blake3Output(st.chunk_cv, bytes_to_block_words(st.block_buf),
+                        str_len(st.block_buf) as u32, flags, false);
+  }
+  u32 flags = st.flags | 2u32; // CHUNK_END
   if st.chunk_blocks == 0 { flags = flags | 1u32; }
   u32[16] blkout = compress_block_bytes(st.chunk_cv, st.block_buf, st.chunks, flags);
   u32[8] cur = cv_of(blkout);
@@ -240,9 +298,86 @@ pub fn blake3_final(st: Blake3State) -> str {
     i32 base = slen * 8;
     u32[8] left = [st.stack[base], st.stack[base + 1], st.stack[base + 2], st.stack[base + 3],
                    st.stack[base + 4], st.stack[base + 5], st.stack[base + 6], st.stack[base + 7]];
-    cur = parent_cv(left, cur, slen == 0);
+    if slen == 0 {
+      u32[16] block = [left[0], left[1], left[2], left[3],
+                       left[4], left[5], left[6], left[7],
+                       cur[0], cur[1], cur[2], cur[3],
+                       cur[4], cur[5], cur[6], cur[7]];
+      return Blake3Output(st.key, block, 64u32, st.flags | 4u32, false);
+    }
+    cur = parent_cv(st.key, left, cur, st.flags, false);
   }
-  return words_to_raw(cur);
+  return blake3_invalid_output();
+}
+
+/// Root output descriptor from an incremental BLAKE3 state (bounded tree
+/// stack), for XOF reads via `blake3_output_read`.
+pub fn blake3_output_from_state(st: Blake3State) -> Blake3Output {
+  return blake3_root_of_state(st);
+}
+
+/// True when a BLAKE3 root output descriptor is valid.
+pub fn blake3_output_is_valid(out: Blake3Output) -> bool {
+  return !out.invalid;
+}
+
+fn root_output_read(root: Blake3Output, offset: usize, out_len: usize) -> str {
+  if root.invalid { return ""; }
+  str out = "";
+  if out_len == 0usize { return out; }
+  u64 counter = (offset / 64usize) as u64;
+  usize skip = offset % 64usize;
+  while str_len(out) < out_len {
+    u32[16] w = compress(root.cv, root.block, counter, root.block_len,
+                         root.flags | 8u32); // ROOT
+    i32 wi = 0;
+    while wi < 16 && str_len(out) < out_len {
+      u32 word = w[wi];
+      u32 k = 0u32;
+      while k < 4u32 && str_len(out) < out_len {
+        usize idx = (wi as usize) * 4usize + (k as usize);
+        if idx >= skip {
+          u8 b = ((word >> (k * 8u32)) & 255u32) as u8;
+          out = str_concat(out, encoding::byte_to_str(b));
+        }
+        k = k + 1u32;
+      }
+      wi = wi + 1;
+    }
+    skip = 0usize;
+    counter = counter + 1u64;
+  }
+  return out;
+}
+
+/// Read `out_len` raw bytes from a BLAKE3 output descriptor starting at byte
+/// offset `offset` (extended/XOF output can be read in arbitrary slices).
+pub fn blake3_output_read(out: Blake3Output, offset: usize, out_len: usize) -> str {
+  return root_output_read(out, offset, out_len);
+}
+
+fn root_digest(root: Blake3Output) -> str {
+  if root.invalid { return ""; }
+  u32[16] out = compress(root.cv, root.block, 0u64, root.block_len,
+                         root.flags | 8u32); // ROOT
+  return words_to_raw(cv_of(out));
+}
+
+/// Finalize an incremental BLAKE3 state to 32 raw digest bytes.
+pub fn blake3_final(st: Blake3State) -> str {
+  return root_digest(blake3_root_of_state(st));
+}
+
+/// Finalize an incremental BLAKE3 state to `out_len` raw XOF bytes (the first
+/// 32 bytes equal `blake3_final`; longer outputs extend the ROOT counter).
+pub fn blake3_final_xof(st: Blake3State, out_len: usize) -> str {
+  return root_output_read(blake3_root_of_state(st), 0usize, out_len);
+}
+
+/// Finalize an incremental BLAKE3 state to `out_len` bytes of XOF output
+/// starting at byte offset `offset`.
+pub fn blake3_final_xof_seek(st: Blake3State, offset: usize, out_len: usize) -> str {
+  return root_output_read(blake3_root_of_state(st), offset, out_len);
 }
 
 /// Finalize an incremental BLAKE3 state to a 64-character lowercase hex digest.
@@ -250,9 +385,14 @@ pub fn blake3_final_hex(st: Blake3State) -> str {
   return encoding::hex_encode(blake3_final(st));
 }
 
-/// True for every input length (kept for compatibility; full multi-chunk
-/// hashing up to the fixed tree-stack capacity of 256 chunks / 256 KiB is
-/// implemented).
+/// True when `st` has not failed closed on invalid key/context length or
+/// tree-stack overflow.
+pub fn blake3_state_is_valid(st: Blake3State) -> bool {
+  return !st.invalid;
+}
+
+/// True for input lengths within the fixed tree-stack capacity (256 chunks,
+/// 256 KiB).
 pub fn blake3_supported_len(s: str) -> bool {
   return str_len(s) <= 262144usize;
 }
@@ -281,4 +421,662 @@ pub fn blake3_chunk_raw(s: str) -> str {
   Blake3State st = blake3_init();
   st = blake3_update(st, s);
   return blake3_final(st);
+}
+
+/// Initialize an incremental keyed-mode BLAKE3 state. `key` must be exactly
+/// 32 raw bytes; any other length yields an invalid state (final returns "").
+pub fn blake3_keyed_init(key: str) -> Blake3State {
+  if str_len(key) != 32usize {
+    return blake3_invalid_state();
+  }
+  u32[8] kw = bytes_to_words(key);
+  return Blake3State(kw, kw, 16u32, "", 0, 0, 0, 0u64, zero_u32_64(), 0, false);
+}
+
+/// Raw 32-byte keyed-mode BLAKE3 digest ("" for wrong key size or over-limit
+/// input).
+pub fn blake3_keyed_raw(key: str, s: str) -> str {
+  if !blake3_supported_len(s) { return ""; }
+  Blake3State st = blake3_keyed_init(key);
+  if !blake3_state_is_valid(st) { return ""; }
+  st = blake3_update(st, s);
+  return blake3_final(st);
+}
+
+/// Lowercase 64-character keyed-mode BLAKE3 hex digest.
+pub fn blake3_keyed_hex(key: str, s: str) -> str {
+  if !blake3_supported_len(s) { return ""; }
+  Blake3State st = blake3_keyed_init(key);
+  if !blake3_state_is_valid(st) { return ""; }
+  st = blake3_update(st, s);
+  return blake3_final_hex(st);
+}
+
+/// Initialize an incremental derive-key-mode BLAKE3 state: `context` is
+/// hashed in hash mode to derive the 32-byte context key (DERIVE_KEY_MATERIAL
+/// mode flags). Over-limit contexts yield an invalid state.
+pub fn blake3_derive_init(context: str) -> Blake3State {
+  if !blake3_supported_len(context) {
+    return blake3_invalid_state();
+  }
+  Blake3State ctx_state = Blake3State(IV_CV(), IV_CV(), 32u32, "", 0, 0, 0,
+                                      0u64, zero_u32_64(), 0, false);
+  ctx_state = blake3_update(ctx_state, context);
+  str ctx_raw = blake3_final(ctx_state);
+  if str_len(ctx_raw) != 32usize {
+    return blake3_invalid_state();
+  }
+  u32[8] kw = bytes_to_words(ctx_raw);
+  return Blake3State(kw, kw, 64u32, "", 0, 0, 0, 0u64, zero_u32_64(), 0, false);
+}
+
+/// Raw 32-byte derive-key-mode BLAKE3 digest ("" on invalid context/input).
+pub fn blake3_derive_raw(context: str, s: str) -> str {
+  if !blake3_supported_len(s) { return ""; }
+  Blake3State st = blake3_derive_init(context);
+  if !blake3_state_is_valid(st) { return ""; }
+  st = blake3_update(st, s);
+  return blake3_final(st);
+}
+
+/// Lowercase 64-character derive-key-mode BLAKE3 hex digest.
+pub fn blake3_derive_hex(context: str, s: str) -> str {
+  if !blake3_supported_len(s) { return ""; }
+  Blake3State st = blake3_derive_init(context);
+  if !blake3_state_is_valid(st) { return ""; }
+  st = blake3_update(st, s);
+  return blake3_final_hex(st);
+}
+
+// ---- Unbounded streaming state (growable Box-backed tree stack) ----------
+
+/// Link between dynamically allocated BLAKE3 tree-stack nodes.
+pub enum Blake3StackLink {
+  Nil,
+  Cons(Box[Blake3StackNode]),
+}
+
+/// One heap-allocated BLAKE3 tree-stack entry (one 32-byte chaining value).
+pub struct Blake3StackNode {
+  cv: u32[8],
+  next: Blake3StackLink,
+}
+
+/// Mutable state behind a `Blake3Stream` handle.
+pub struct Blake3StreamState {
+  chunk_cv: u32[8],
+  key: u32[8],
+  flags: u32,
+  block_buf: str,
+  block_len: i32,
+  chunk_blocks: i32,
+  chunk_len: i32,
+  chunks: u64,
+  head: Blake3StackLink,
+  stack_len: i32,
+  invalid: bool,
+}
+
+/// Unbounded incremental BLAKE3 state. The Merkle tree stack grows on the
+/// heap through `Box[Blake3StreamNode]` nodes, so streaming input has no
+/// 256-chunk/256 KiB cap (only available memory). Borrow with `view mut` for
+/// updates, `view` for final/XOF reads, and consume with `blake3_stream_free`.
+pub struct Blake3Stream {
+  state: Box[Blake3StreamState],
+}
+
+fn blake3_stack_link_free(l: Blake3StackLink) {
+  match l {
+    Blake3StackLink::Cons(node) => {
+      Blake3StackLink nx = (*node).next;
+      box_free(node);
+      blake3_stack_link_free(nx);
+    },
+    Blake3StackLink::Nil => { },
+  }
+}
+
+fn blake3_stream_new(key: u32[8], flags: u32, invalid: bool) -> Blake3Stream {
+  return Blake3Stream(box(Blake3StreamState(key, key, flags, "", 0, 0, 0,
+                                            0u64, Blake3StackLink::Nil, 0,
+                                            invalid)));
+}
+
+/// Initialize an unbounded streaming BLAKE3 hash-mode state.
+pub fn blake3_stream_init() -> Blake3Stream {
+  return blake3_stream_new(IV_CV(), 0u32, false);
+}
+
+/// Initialize an unbounded streaming keyed-mode BLAKE3 state (32-byte key).
+pub fn blake3_stream_keyed_init(key: str) -> Blake3Stream {
+  if str_len(key) != 32usize {
+    return blake3_stream_new(IV_CV(), 0u32, true);
+  }
+  return blake3_stream_new(bytes_to_words(key), 16u32, false);
+}
+
+/// Initialize an unbounded streaming derive-key-mode BLAKE3 state; the
+/// context may be arbitrarily long (hashed with the full-tree helper).
+pub fn blake3_stream_derive_init(context: str) -> Blake3Stream {
+  u32[8] kw = blake3_full_derive_key(context);
+  return blake3_stream_new(kw, 64u32, false);
+}
+
+/// Consume and free an unbounded streaming BLAKE3 state and its stack nodes.
+pub fn blake3_stream_free(st: Blake3Stream) {
+  Box[Blake3StreamState] s = st.state;
+  Blake3StackLink head = (*s).head;
+  box_free(s);
+  blake3_stack_link_free(head);
+}
+
+fn blake3_stream_merge_chunk(st: view mut Blake3Stream, cv: u32[8]) {
+  Box[Blake3StreamState] s = st.state;
+  u32[8] cur = cv;
+  u64 total = (*s).chunks + 1u64;
+  bool invalid = (*s).invalid;
+  i32 slen = (*s).stack_len;
+  while (total & 1u64) == 0u64 {
+    if slen <= 0 {
+      invalid = true;
+      break;
+    }
+    match (*s).head {
+      Blake3StackLink::Cons(node) => {
+        u32[8] left = (*node).cv;
+        Blake3StackLink next = (*node).next;
+        box_free(node);
+        (*s).head = next;
+        slen = slen - 1;
+        cur = parent_cv((*s).key, left, cur, (*s).flags, false);
+      },
+      Blake3StackLink::Nil => {
+        invalid = true;
+        break;
+      },
+    }
+    total = total >> 1u64;
+  }
+  if !invalid {
+    Blake3StackLink old = (*s).head;
+    Blake3StackNode node = Blake3StackNode(cur, old);
+    (*s).head = Blake3StackLink::Cons(box(node));
+    slen = slen + 1;
+  }
+  (*s).stack_len = slen;
+  (*s).chunks = (*s).chunks + 1u64;
+  (*s).chunk_cv = (*s).key;
+  (*s).block_buf = "";
+  (*s).block_len = 0;
+  (*s).chunk_blocks = 0;
+  (*s).chunk_len = 0;
+  (*s).invalid = invalid;
+}
+
+fn blake3_stream_flush_chunk(st: view mut Blake3Stream) {
+  Box[Blake3StreamState] s = st.state;
+  u32 flags = (*s).flags | 2u32; // CHUNK_END
+  if (*s).chunk_blocks == 0 { flags = flags | 1u32; } // CHUNK_START
+  u32[16] out = compress_block_bytes((*s).chunk_cv, (*s).block_buf,
+                                     (*s).chunks, flags);
+  blake3_stream_merge_chunk(st, cv_of(out));
+}
+
+/// Feed an arbitrary byte chunk into an unbounded streaming BLAKE3 state.
+/// Chunk and block boundaries may split anywhere; arbitrary total input
+/// length is supported by heap-allocated tree-stack nodes.
+pub fn blake3_stream_update(st: view mut Blake3Stream, s: str) {
+  Box[Blake3StreamState] b = st.state;
+  if (*b).invalid { return; }
+  usize n = str_len(s);
+  usize i = 0usize;
+  while i < n {
+    if (*b).chunk_len == 1024 {
+      blake3_stream_flush_chunk(st);
+      if (*b).invalid { return; }
+    }
+    if (*b).block_len == 64 {
+      u32 flags = (*b).flags;
+      if (*b).chunk_blocks == 0 { flags = flags | 1u32; } // CHUNK_START
+      u32[16] blkout = compress_block_bytes((*b).chunk_cv, (*b).block_buf,
+                                            (*b).chunks, flags);
+      (*b).chunk_cv = cv_of(blkout);
+      (*b).block_buf = "";
+      (*b).block_len = 0;
+      (*b).chunk_blocks = (*b).chunk_blocks + 1;
+    }
+    (*b).block_buf = str_concat((*b).block_buf, encoding::byte_to_str(s[i]));
+    (*b).block_len = (*b).block_len + 1;
+    (*b).chunk_len = (*b).chunk_len + 1;
+    i = i + 1usize;
+  }
+}
+
+/// True when an unbounded streaming BLAKE3 state has not failed closed on an
+/// invalid key or internal tree-stack invariant error.
+pub fn blake3_stream_is_valid(st: view Blake3Stream) -> bool {
+  Box[Blake3StreamState] s = st.state;
+  return !(*s).invalid;
+}
+
+fn blake3_stream_walk_stack(node: view Blake3StackNode, key: u32[8],
+                            flags: u32, cur: u32[8], rem: i32) -> Blake3Output {
+  u32[8] left = node.cv;
+  if rem <= 1 {
+    u32[16] block = [left[0], left[1], left[2], left[3],
+                     left[4], left[5], left[6], left[7],
+                     cur[0], cur[1], cur[2], cur[3],
+                     cur[4], cur[5], cur[6], cur[7]];
+    return Blake3Output(key, block, 64u32, flags | 4u32, false);
+  }
+  u32[8] nextcur = parent_cv(key, left, cur, flags, false);
+  match node.next {
+    Blake3StackLink::Cons(next) => {
+      return blake3_stream_walk_stack(&*next, key, flags, nextcur, rem - 1);
+    },
+    Blake3StackLink::Nil => {
+      return blake3_invalid_output();
+    },
+  }
+  return blake3_invalid_output();
+}
+
+/// Root output descriptor for an unbounded streaming BLAKE3 state (works for
+/// arbitrary accumulated input length).
+pub fn blake3_stream_output(st: view Blake3Stream) -> Blake3Output {
+  Box[Blake3StreamState] s = st.state;
+  if (*s).invalid {
+    return blake3_invalid_output();
+  }
+  if (*s).chunks == 0u64 {
+    u32 flags = (*s).flags | 2u32; // CHUNK_END
+    if (*s).chunk_blocks == 0 { flags = flags | 1u32; } // CHUNK_START
+    return Blake3Output((*s).chunk_cv, bytes_to_block_words((*s).block_buf),
+                        str_len((*s).block_buf) as u32, flags, false);
+  }
+  u32 flags = (*s).flags | 2u32; // CHUNK_END
+  if (*s).chunk_blocks == 0 { flags = flags | 1u32; }
+  u32[16] blkout = compress_block_bytes((*s).chunk_cv, (*s).block_buf,
+                                        (*s).chunks, flags);
+  u32[8] cur = cv_of(blkout);
+  if (*s).stack_len <= 0 {
+    return blake3_invalid_output();
+  }
+  match (*s).head {
+    Blake3StackLink::Cons(node) => {
+      return blake3_stream_walk_stack(&*node, (*s).key, (*s).flags, cur,
+                                      (*s).stack_len);
+    },
+    Blake3StackLink::Nil => {
+      return blake3_invalid_output();
+    },
+  }
+  return blake3_invalid_output();
+}
+
+/// Finalize an unbounded streaming BLAKE3 state to 32 raw digest bytes.
+pub fn blake3_stream_final(st: view Blake3Stream) -> str {
+  return root_digest(blake3_stream_output(st));
+}
+
+/// Finalize an unbounded streaming BLAKE3 state to 64 lowercase hex chars.
+pub fn blake3_stream_final_hex(st: view Blake3Stream) -> str {
+  return encoding::hex_encode(blake3_stream_final(st));
+}
+
+/// Finalize an unbounded streaming BLAKE3 state to `out_len` raw XOF bytes.
+pub fn blake3_stream_final_xof(st: view Blake3Stream, out_len: usize) -> str {
+  return root_output_read(blake3_stream_output(st), 0usize, out_len);
+}
+
+/// Finalize an unbounded streaming BLAKE3 state to XOF bytes at `offset`.
+pub fn blake3_stream_final_xof_seek(st: view Blake3Stream, offset: usize,
+                                    out_len: usize) -> str {
+  return root_output_read(blake3_stream_output(st), offset, out_len);
+}
+
+/// Finalize an unbounded streaming BLAKE3 state to lowercase hex XOF bytes.
+pub fn blake3_stream_final_xof_hex(st: view Blake3Stream, out_len: usize) -> str {
+  return encoding::hex_encode(blake3_stream_final_xof(st, out_len));
+}
+
+/// One-shot raw BLAKE3 digest using the unbounded streaming implementation
+/// (arbitrary input length, no 256-chunk cap).
+pub fn blake3_stream_raw(s: str) -> str {
+  Blake3Stream st = blake3_stream_init();
+  blake3_stream_update(&mut st, s);
+  str out = blake3_stream_final(&st);
+  blake3_stream_free(st);
+  return out;
+}
+
+/// One-shot lowercase hex BLAKE3 digest via the unbounded stream path.
+pub fn blake3_stream_hex(s: str) -> str {
+  return encoding::hex_encode(blake3_stream_raw(s));
+}
+
+/// One-shot raw XOF output via the unbounded stream path.
+pub fn blake3_stream_xof_raw(s: str, out_len: usize) -> str {
+  Blake3Stream st = blake3_stream_init();
+  blake3_stream_update(&mut st, s);
+  str out = blake3_stream_final_xof(&st, out_len);
+  blake3_stream_free(st);
+  return out;
+}
+
+/// One-shot lowercase hex XOF output via the unbounded stream path.
+pub fn blake3_stream_xof_hex(s: str, out_len: usize) -> str {
+  return encoding::hex_encode(blake3_stream_xof_raw(s, out_len));
+}
+
+/// Constant-time verify an unbounded streaming state against a 32-byte raw
+/// expected digest (returns false on invalid state/size mismatch).
+pub fn blake3_stream_verify_raw(st: view Blake3Stream, expected: str) -> bool {
+  if str_len(expected) != 32usize { return false; }
+  str got = blake3_stream_final(st);
+  return str_len(got) == 32usize && hash::constant_time_eq(got, expected);
+}
+
+/// Constant-time verify an unbounded streaming state against a lowercase
+/// 64-character hex expected digest.
+pub fn blake3_stream_verify_hex(st: view Blake3Stream, expected_hex: str) -> bool {
+  if !blake3_hex_is_valid(expected_hex) { return false; }
+  str got = blake3_stream_final_hex(st);
+  return got != "" && hash::constant_time_eq(got, expected_hex);
+}
+
+/// Constant-time verify a bounded incremental BLAKE3 state against a 32-byte
+/// raw expected digest (incremental update -> verify pattern).
+pub fn blake3_verify_state_raw(st: Blake3State, expected: str) -> bool {
+  if str_len(expected) != 32usize { return false; }
+  str got = blake3_final(st);
+  return str_len(got) == 32usize && hash::constant_time_eq(got, expected);
+}
+
+/// Constant-time verify a bounded incremental BLAKE3 state against a
+/// lowercase 64-character hex expected digest.
+pub fn blake3_verify_state_hex(st: Blake3State, expected_hex: str) -> bool {
+  if !blake3_hex_is_valid(expected_hex) { return false; }
+  str got = blake3_final_hex(st);
+  return got != "" && hash::constant_time_eq(got, expected_hex);
+}
+
+// ---- Extended output (XOF), full trees and verification helpers ----------
+
+/// Finalize an incremental BLAKE3 state to `out_len` bytes of lowercase hex
+/// XOF output.
+pub fn blake3_final_xof_hex(st: Blake3State, out_len: usize) -> str {
+  return encoding::hex_encode(blake3_final_xof(st, out_len));
+}
+
+/// Raw XOF output for one-shot full hash mode within the bounded state tree
+/// ("" above the 256-chunk capacity).
+pub fn blake3_xof_raw(s: str, out_len: usize) -> str {
+  if !blake3_supported_len(s) { return ""; }
+  Blake3State st = blake3_init();
+  st = blake3_update(st, s);
+  return blake3_final_xof(st, out_len);
+}
+
+/// Lowercase hex XOF output for one-shot full hash mode.
+pub fn blake3_xof_hex(s: str, out_len: usize) -> str {
+  return encoding::hex_encode(blake3_xof_raw(s, out_len));
+}
+
+/// Raw XOF output for one-shot keyed mode (32-byte key).
+pub fn blake3_keyed_xof_raw(key: str, s: str, out_len: usize) -> str {
+  if !blake3_supported_len(s) { return ""; }
+  Blake3State st = blake3_keyed_init(key);
+  if !blake3_state_is_valid(st) { return ""; }
+  st = blake3_update(st, s);
+  return blake3_final_xof(st, out_len);
+}
+
+/// Lowercase hex XOF output for one-shot keyed mode.
+pub fn blake3_keyed_xof_hex(key: str, s: str, out_len: usize) -> str {
+  return encoding::hex_encode(blake3_keyed_xof_raw(key, s, out_len));
+}
+
+/// Raw XOF output for one-shot derive-key mode.
+pub fn blake3_derive_xof_raw(context: str, s: str, out_len: usize) -> str {
+  if !blake3_supported_len(s) { return ""; }
+  Blake3State st = blake3_derive_init(context);
+  if !blake3_state_is_valid(st) { return ""; }
+  st = blake3_update(st, s);
+  return blake3_final_xof(st, out_len);
+}
+
+/// Lowercase hex XOF output for one-shot derive-key mode.
+pub fn blake3_derive_xof_hex(context: str, s: str, out_len: usize) -> str {
+  return encoding::hex_encode(blake3_derive_xof_raw(context, s, out_len));
+}
+
+fn b3_min_usize(a: usize, b: usize) -> usize {
+  if a < b { return a; }
+  return b;
+}
+
+fn blake3_chunk_cv_full(key: u32[8], base_flags: u32, s: str,
+                        start: usize, len: usize, counter: u64) -> u32[8] {
+  u32[8] cv = key;
+  usize blocks = 1usize;
+  if len > 0usize { blocks = (len + 63usize) / 64usize; }
+  usize sofar = 0usize;
+  usize b = 0usize;
+  while b < blocks {
+    usize remain = len - sofar;
+    usize blen = b3_min_usize(64usize, remain);
+    str buf = text::slice(s, start + sofar, blen);
+    u32 flags = base_flags;
+    if b == 0usize { flags = flags | 1u32; } // CHUNK_START
+    if b + 1usize == blocks { flags = flags | 2u32; } // CHUNK_END
+    u32[16] out = compress_block_bytes(cv, buf, counter, flags);
+    cv = cv_of(out);
+    sofar = sofar + blen;
+    b = b + 1usize;
+  }
+  return cv;
+}
+
+fn blake3_subtree_cv(key: u32[8], base_flags: u32, s: str, start: usize,
+                     chunk_start: u64, count: usize) -> u32[8] {
+  if count <= 1usize {
+    usize n = str_len(s);
+    usize len = 0usize;
+    if start < n {
+      len = b3_min_usize(1024usize, n - start);
+    }
+    return blake3_chunk_cv_full(key, base_flags, s, start, len, chunk_start);
+  }
+  usize left = 1usize;
+  while left * 2usize < count { left = left * 2usize; }
+  u32[8] lcv = blake3_subtree_cv(key, base_flags, s, start, chunk_start, left);
+  u32[8] rcv = blake3_subtree_cv(key, base_flags, s,
+                                 start + left * 1024usize,
+                                 chunk_start + (left as u64), count - left);
+  return parent_cv(key, lcv, rcv, base_flags, false);
+}
+
+fn blake3_full_root_output(key: u32[8], base_flags: u32, s: str) -> Blake3Output {
+  usize n = str_len(s);
+  if n == 0usize {
+    return Blake3Output(key, bytes_to_block_words(""), 0u32,
+                        base_flags | 1u32 | 2u32, false);
+  }
+  usize chunks = (n + 1023usize) / 1024usize;
+  if chunks == 1usize {
+    usize blocks = (n + 63usize) / 64usize;
+    u32[8] cv = key;
+    usize sofar = 0usize;
+    usize b = 0usize;
+    while b + 1usize < blocks {
+      str buf = text::slice(s, sofar, 64usize);
+      u32 flags = base_flags;
+      if b == 0usize { flags = flags | 1u32; }
+      u32[16] out = compress_block_bytes(cv, buf, 0u64, flags);
+      cv = cv_of(out);
+      sofar = sofar + 64usize;
+      b = b + 1usize;
+    }
+    usize lastlen = n - sofar;
+    str lastbuf = text::slice(s, sofar, lastlen);
+    u32 flags = base_flags | 2u32;
+    if blocks == 1usize { flags = flags | 1u32; }
+    return Blake3Output(cv, bytes_to_block_words(lastbuf), lastlen as u32,
+                        flags, false);
+  }
+  usize left = 1usize;
+  while left * 2usize < chunks { left = left * 2usize; }
+  u32[8] lcv = blake3_subtree_cv(key, base_flags, s, 0usize, 0u64, left);
+  u32[8] rcv = blake3_subtree_cv(key, base_flags, s, left * 1024usize,
+                                 left as u64, chunks - left);
+  u32[16] block = [lcv[0], lcv[1], lcv[2], lcv[3],
+                   lcv[4], lcv[5], lcv[6], lcv[7],
+                   rcv[0], rcv[1], rcv[2], rcv[3],
+                   rcv[4], rcv[5], rcv[6], rcv[7]];
+  return Blake3Output(key, block, 64u32, base_flags | 4u32, false);
+}
+
+/// Raw 32-byte full-tree BLAKE3 digest for any input length (recursive
+/// balanced Merkle tree; no 256-chunk state-stack cap).
+pub fn blake3_full_raw(s: str) -> str {
+  return root_digest(blake3_full_root_output(IV_CV(), 0u32, s));
+}
+
+/// Lowercase 64-character full-tree BLAKE3 hex digest for any input length.
+pub fn blake3_full_hex(s: str) -> str {
+  return encoding::hex_encode(blake3_full_raw(s));
+}
+
+/// Raw XOF output for full-tree BLAKE3 hash mode at byte offset `offset`.
+pub fn blake3_full_xof_seek_raw(s: str, offset: usize, out_len: usize) -> str {
+  return root_output_read(blake3_full_root_output(IV_CV(), 0u32, s),
+                          offset, out_len);
+}
+
+/// Raw XOF output for full-tree BLAKE3 hash mode.
+pub fn blake3_full_xof_raw(s: str, out_len: usize) -> str {
+  return blake3_full_xof_seek_raw(s, 0usize, out_len);
+}
+
+/// Lowercase hex XOF output for full-tree BLAKE3 hash mode.
+pub fn blake3_full_xof_hex(s: str, out_len: usize) -> str {
+  return encoding::hex_encode(blake3_full_xof_raw(s, out_len));
+}
+
+/// Raw full-tree keyed-mode digest ("" for a key other than 32 bytes).
+pub fn blake3_keyed_full_raw(key: str, s: str) -> str {
+  if str_len(key) != 32usize { return ""; }
+  u32[8] kw = bytes_to_words(key);
+  return root_digest(blake3_full_root_output(kw, 16u32, s));
+}
+
+/// Lowercase hex full-tree keyed-mode digest.
+pub fn blake3_keyed_full_hex(key: str, s: str) -> str {
+  return encoding::hex_encode(blake3_keyed_full_raw(key, s));
+}
+
+/// Raw XOF output for full-tree keyed mode.
+pub fn blake3_keyed_full_xof_raw(key: str, s: str, out_len: usize) -> str {
+  if str_len(key) != 32usize { return ""; }
+  u32[8] kw = bytes_to_words(key);
+  return root_output_read(blake3_full_root_output(kw, 16u32, s), 0usize, out_len);
+}
+
+/// Lowercase hex XOF output for full-tree keyed mode.
+pub fn blake3_keyed_full_xof_hex(key: str, s: str, out_len: usize) -> str {
+  return encoding::hex_encode(blake3_keyed_full_xof_raw(key, s, out_len));
+}
+
+fn blake3_full_derive_key(context: str) -> u32[8] {
+  str ctx_raw = root_digest(blake3_full_root_output(IV_CV(), 32u32, context));
+  return bytes_to_words(ctx_raw);
+}
+
+/// Raw full-tree derive-key-mode digest for any context/material length.
+pub fn blake3_derive_full_raw(context: str, s: str) -> str {
+  u32[8] kw = blake3_full_derive_key(context);
+  return root_digest(blake3_full_root_output(kw, 64u32, s));
+}
+
+/// Lowercase hex full-tree derive-key-mode digest.
+pub fn blake3_derive_full_hex(context: str, s: str) -> str {
+  return encoding::hex_encode(blake3_derive_full_raw(context, s));
+}
+
+/// Raw XOF output for full-tree derive-key mode.
+pub fn blake3_derive_full_xof_raw(context: str, s: str, out_len: usize) -> str {
+  u32[8] kw = blake3_full_derive_key(context);
+  return root_output_read(blake3_full_root_output(kw, 64u32, s),
+                          0usize, out_len);
+}
+
+/// Lowercase hex XOF output for full-tree derive-key mode.
+pub fn blake3_derive_full_xof_hex(context: str, s: str, out_len: usize) -> str {
+  return encoding::hex_encode(blake3_derive_full_xof_raw(context, s, out_len));
+}
+
+fn blake3_lower_hex_char(b: u8) -> bool {
+  return (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8);
+}
+
+/// True when `s` is exactly 64 lowercase hex characters (a BLAKE3 digest
+/// spelling).
+pub fn blake3_hex_is_valid(s: str) -> bool {
+  if str_len(s) != 64usize { return false; }
+  usize i = 0usize;
+  while i < 64usize {
+    if !blake3_lower_hex_char(s[i]) { return false; }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+/// True when `expected` is a 32-byte raw BLAKE3 digest of `s` (bounded tree).
+pub fn blake3_verify_raw(expected: str, s: str) -> bool {
+  if str_len(expected) != 32usize { return false; }
+  str got = blake3_raw(s);
+  return str_len(got) == 32usize && hash::constant_time_eq(got, expected);
+}
+
+/// True when `expected_hex` is the lowercase hex BLAKE3 digest of `s`
+/// (bounded tree).
+pub fn blake3_verify_hex(expected_hex: str, s: str) -> bool {
+  if !blake3_hex_is_valid(expected_hex) { return false; }
+  str got = blake3_hex(s);
+  return got != "" && hash::constant_time_eq(got, expected_hex);
+}
+
+/// True when `expected_hex` is the lowercase hex keyed BLAKE3 digest of `s`.
+pub fn blake3_keyed_verify_hex(key: str, expected_hex: str, s: str) -> bool {
+  if !blake3_hex_is_valid(expected_hex) { return false; }
+  str got = blake3_keyed_hex(key, s);
+  return got != "" && hash::constant_time_eq(got, expected_hex);
+}
+
+/// True when `expected_hex` is the lowercase hex derive-key BLAKE3 digest.
+pub fn blake3_derive_verify_hex(context: str, expected_hex: str, s: str) -> bool {
+  if !blake3_hex_is_valid(expected_hex) { return false; }
+  str got = blake3_derive_hex(context, s);
+  return got != "" && hash::constant_time_eq(got, expected_hex);
+}
+
+/// True when `expected_hex` is the full-tree lowercase hex BLAKE3 digest.
+pub fn blake3_full_verify_hex(expected_hex: str, s: str) -> bool {
+  if !blake3_hex_is_valid(expected_hex) { return false; }
+  return hash::constant_time_eq(blake3_full_hex(s), expected_hex);
+}
+
+/// True when `expected_hex` is the full-tree keyed BLAKE3 digest.
+pub fn blake3_keyed_full_verify_hex(key: str, expected_hex: str, s: str) -> bool {
+  if !blake3_hex_is_valid(expected_hex) { return false; }
+  str got = blake3_keyed_full_hex(key, s);
+  return got != "" && hash::constant_time_eq(got, expected_hex);
+}
+
+/// True when `expected_hex` is the full-tree derive-key BLAKE3 digest.
+pub fn blake3_derive_full_verify_hex(context: str, expected_hex: str, s: str) -> bool {
+  if !blake3_hex_is_valid(expected_hex) { return false; }
+  str got = blake3_derive_full_hex(context, s);
+  return got != "" && hash::constant_time_eq(got, expected_hex);
 }

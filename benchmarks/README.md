@@ -18,10 +18,40 @@ benchmarks/
     test_bench_gate.py       stdlib unittest suite for bench_gate.py
   scale/
     gen.py                   deterministic synthetic corpus generator
-  runtime/<workload>/        (pending) lang/c/rust/zig/go/blood impls,
+  compile/
+    compile_bench.py         compile-speed parity harness + edit scenarios +
+                             Lore N-module/1..N scaling receipts (vs C/Go/Rust)
+                             plus --scale synthetic package mode and
+                             --scale-gate/--claim-status pinned-host budgets
+    scale_corpus.py          streaming deterministic synthetic package generator
+                             (module/line control up to 100M LOC, no fixture)
+    scale_budgets.json       claim thresholds + >=64-core host qualification
+    test_compile_bench.py    stdlib unittest suite
+    toolchains.json          pinned gcc/clang/go/rustc/cargo/lang versions
+    results/quick-seed1.json        recorded quick smoke receipt
+    results/scale-quick-seed1.json  recorded 8x400-LOC scale smoke receipt
+    results/claim-status.json       explicit claimed=false/not-claimed status
+  perf-gate/
+    fixture.lore             deterministic backend/opt gate fixture
+    baselines.json           stored ELF size/code baselines (update explicitly)
+    fixture_loops.lore       focused array-sort/matrix/hash gate fixture
+    fixture_loops.expected   committed expected stdout for the focused fixture
+    loops-baselines.json     stored focused fixture ELF baselines
+    test_perf_gate.py        stdlib unittest suite
+  ../scripts/perf-gate.py    deterministic no-regression gate (`make perf-gate`)
+  runtime/
+    runtime_bench.py         runtime/memory/startup/size parity harness
+                             (Lore vs C/Rust/Go/Zig)
+    launcher.c               static measurement parent (accurate child peak RSS)
+    test_runtime_bench.py    stdlib unittest suite (pure + all-tool integration)
+    toolchains.json          pinned lang/gcc/rustc/go/zig versions
+    results/quick-seed1.json recorded quick smoke receipt
+    <workload>/              hello, compute, alloc, chain, sort, matmul, hash,
+                             json, strbuild with lang/c/rust/go/zig impls,
                              bench.toml, expected.txt, notes.md
-  size/<app>/                (pending) size profiles
-  results/<date>/            (pending) receipts + REPORT.md + host.json
+                             (alloc/chain/strbuild have untimed allocation probes)
+  size/<app>/                (pending) larger real-app size suite
+  results/<date>/            (pending) full-suite receipts + REPORT.md + host.json
 ```
 
 ## Current status
@@ -33,11 +63,50 @@ benchmarks/
       table, and deterministic JSON.
 - [x] `test_bench_gate.py`: synthetic-receipt unit tests.
 - [x] `scale/gen.py`: synthetic corpus generator scaffold.
-- [ ] Runtime benchmark implementations and corpora (25–35 workloads, all
-      rival languages) — **pending**.
-- [ ] Size suite and compile-scale receipts — **pending**.
-- [ ] `runtime/<workload>/bench.toml` manifests and pinned `toolchains.toml`.
-- [ ] CI wiring for `bench-full` / `bench-quick` and stored baselines.
+- [x] `compile/compile_bench.py`: deterministic small parity corpus compiled
+      with pinned Lore/gcc/clang/go/rustc/cargo, exact stdout parity, peak RSS,
+      median/p95/variance receipts, single/root/import/whitespace edit
+      scenarios, Lore N-module parallel-build/1→N scaling receipts, `--status`
+      JSON, and fail-loud missing/mismatched-tool errors (see
+      [`../docs/compile-bench.md`](../docs/compile-bench.md)).
+- [x] `compile/test_compile_bench.py`: pure and real-tool integration tests.
+- [~] Compile-speed claim thresholds (`compile/scale_budgets.json`) and
+      pinned-host gate (`--scale-gate`): implemented but not claimed; the
+      explicit committed status remains `claimed=false`/`not-claimed` until a
+      qualified >=64-core host runs the 100M-LOC shape. Deterministic
+      structural no-regression gate below remains the CI blocking gate.
+- [~] Compile-scale harness (`compile_bench.py --scale`, `scale_corpus.py`):
+      deterministic streaming synthetic packages, clean/incremental/root/
+      import/whitespace build scenarios, N-module `--jobs` scaling 1→available
+      cores (cap 64), median/p95/variance wall/CPU/peak RSS, byte-identical
+      output/artifact checks, fail-loud missing tool/oversubscription/claim
+      status; self-tested and smoke-receipted at 8x400 LOC on a 12-CPU host.
+      Full 100M-LOC and 1→64-core runs remain unexecuted/open.
+- [~] Small/medium runtime/memory/startup/binary-size corpus (9 workloads:
+      hello/compute/alloc/chain/sort/matmul/hash/json/strbuild x
+      Lore/gcc/rustc/go/zig, deterministic fixtures, exact stdout parity,
+      median/p95/variance, peak RSS via launcher, untimed deterministic
+      allocation-byte probes for alloc/chain/strbuild, binary sizes, budget
+      checks, `--status`, fail-loud prerequisites; see
+      [`../docs/runtime-bench.md`](../docs/runtime-bench.md)). Recorded quick
+      receipt (~100 s on the shared host): `runtime/results/quick-seed1.json`.
+      Baseline passes the binary-size claim but **does not** meet the
+      runtime/memory targets (no runtime/memory superiority claim).
+- [x] `scripts/perf-gate.py`: deterministic no-regression gate across
+      direct/fast/arm64/llvm, `-O0..-O3`, `--min-size`, LLVM `--lto` with
+      stored ELF image/code baselines for the default fixture and the focused
+      `fixture_loops` fixture (array-view sort/matrix/hash patterns, custom
+      `--expected-stdout-file`) and explicit `--update-baselines`
+      (`make perf-gate`; see [`../docs/perf-gate.md`](../docs/perf-gate.md)).
+- [ ] Full 25–35 workload production corpus (apps, strings, JSON, concurrency)
+      and PMU/A-A/pinned-host methodology.
+- [~] Allocation-byte counters for `alloc`/`chain`/`strbuild` are measured
+      via untimed per-language probes and evaluated by the memory budget;
+      startup allocation counts remain unmeasured.
+- [ ] Size suite for larger real apps and compile-scale receipts.
+- [~] Structural blocking gate `perf-gate` wired into `make perf-gate` and
+      `scripts/gate.sh`; pinned-host wall-time threshold gates and full
+      `bench-full` wiring remain.
 
 ## How to add a benchmark
 
@@ -56,6 +125,24 @@ benchmarks/
    (including losses and waivers) under `results/<date>/REPORT.md`.
 
 ## Running
+
+Deterministic structural no-regression gate:
+
+```sh
+make perf-gate
+python3 scripts/perf-gate.py --update-baselines   # explicit baseline update only
+python3 benchmarks/perf-gate/test_perf_gate.py -v
+```
+
+Runtime/memory/size parity harness:
+
+```sh
+make runtime-bench
+python3 benchmarks/runtime/runtime_bench.py --status --json /tmp/runtime-status.json
+python3 benchmarks/runtime/runtime_bench.py --quick --seed 1 \
+  --workdir /tmp/runtime-bench --json /tmp/runtime-bench.json
+python3 benchmarks/runtime/test_runtime_bench.py -v
+```
 
 Time a command into a receipt:
 

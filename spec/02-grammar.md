@@ -20,11 +20,29 @@ file        := import* item*
 import      := "pub"? ("import" | "use") import_spec ";"
 import_spec := path ("as" IDENT)? | path "::" "*"
 path        := IDENT ("::" IDENT)*
-item        := visibility? (fn_decl | struct_decl | enum_decl | trait_decl
-             | impl_decl | type_decl | const_decl | global_decl
-             | extern_decl | drop_decl | test_decl)
+item        := attribute* visibility? (fn_decl | struct_decl | enum_decl
+             | trait_decl | impl_decl | type_decl | const_decl
+             | global_decl | extern_decl | drop_decl | test_decl
+             | service_decl | provider_decl)
+attribute   := "@" IDENT ("(" IDENT ("," IDENT)? ")")?
 visibility  := "pub"
 ```
+
+Attribute forms in the accepted surface: `@skip`/`@ignore` on test
+declarations, `@repr(c)` / `@repr(c, TAG)` on struct/enum declarations
+(`ffi.md` §11.2), `@derive(Copy)`, `@derive(Eq)`, or `@derive(Copy, Eq)` on
+struct/enum declarations (`06-declarations.md` §06.17), and
+`@deprecated` / `@deprecated(REPLACEMENT)` on fn, struct, enum, trait, type,
+const, global, and extern declarations (`06-declarations.md` §06.16).
+Unknown attributes, wrong targets, duplicate attributes/derive names, and
+`@deprecated(NAME)` where `NAME` equals the declaration name are rejected
+(`E0001`/`E0002`).
+
+Effect forms (`06-declarations.md` §06.13): `provide_clause` entries are
+`path` or `path "=" path`; `service Name { fn op(params) -> Ret; ... }`
+declares capability operations and `provider Name : path { fn op(...) { ... } }`
+implements them for compile-time substitution. `service` and `provider` are
+contextual at item start.
 
 ## §02.3 Types (draft)
 

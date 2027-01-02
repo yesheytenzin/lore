@@ -39,11 +39,16 @@ fast-dev, direct ARM64, fast ARM64, and LLVM), sharing one C ABI classifier in
 `src/backend/ext_abi.h`:
 
 - **Layout:** a fixed-size array `T[N]` uses the by-value `struct { T v[N]; }`
-  C layout; structs use natural C field alignment/padding; `str` uses the
-  two-word fat-pointer struct `struct { const uint8_t *data; uint64_t len; }`
-  (16 bytes, 8-byte aligned). Supported leaf types are `bool`, `i32`, `u32`,
-  `i64`, `u64`, `f64`, and `str` (including nested arrays and structs up to
-  `EXT_ABI_MAX_DEPTH` / `EXT_ABI_MAX_LEAVES` / `EXT_ABI_MAX_NODES`).
+  C layout (nested zero-length arrays contribute zero bytes with element
+  alignment; standalone zero-length arrays and empty structs use a 1-byte
+  placeholder matching LLVM `{ i8 }`); structs use natural C field
+  alignment/padding; `str` uses the two-word fat-pointer struct
+  `struct { const uint8_t *data; uint64_t len; }` (16 bytes, 8-byte aligned);
+  packed enums use a 64-bit integer word and unpacked enums match LLVM's
+  `{ i32 tag, {variant0...}, {variant1...}, ... }` layout. Supported leaf
+  types are `bool`, `i32`, `u32`, `i64`, `u64`, `f64`, `str`, and enums
+  (with dynamically grown leaf/node tables and nesting up to
+  `EXT_ABI_MAX_DEPTH = 64`).
 - **SysV AMD64 (x86-64 — direct, fast, LLVM):**
   - Aggregates `<= 16` bytes are split into 1 or 2 eightbytes, each classified
     as `INTEGER` or `SSE` (`f64`) using SysV eightbyte merge rules, and
@@ -71,10 +76,10 @@ fast-dev, direct ARM64, fast ARM64, and LLVM), sharing one C ABI classifier in
   and aggregate values on LLVM; marshalling happens only at `extern "C"` call
   boundaries.
 - **Unsupported shapes:** unsized array views (`T[]`, `view [T]`) and `void`
-  arrays are rejected in sema (`E0200`). Aggregates with enum leaves, empty
-  structs, zero-length arrays, or nesting/leaf counts exceeding the classifier
-  caps are rejected on the raw backends with an explicit unsupported-ABI
-  diagnostic rather than being mis-marshalled.
+  arrays are rejected in sema (`E0200`). Aggregates exceeding
+  `EXT_ABI_MAX_DEPTH` (64) or containing non-ABI leaves (e.g. `void`) are
+  rejected on the raw backends with an explicit unsupported-ABI diagnostic
+  rather than being mis-marshalled.
 
 Recursive aggregate types through `Box[T]`
 

@@ -1,0 +1,27 @@
+service Clock {
+  fn now() -> i64;
+}
+
+provider FixedClock : Clock {
+  fn now() -> i64 { return 42; }
+}
+
+provider OtherClock : Clock {
+  fn now() -> i64 { return 7; }
+}
+
+fn fixed() -> i64 provide { Clock = FixedClock } {
+  return Clock::now();
+}
+
+fn other() -> i64 provide { Clock = OtherClock } {
+  return Clock::now();
+}
+
+fn main() -> i32 {
+  print_i64(fixed());
+  print_str(":");
+  print_i64(other());
+  print_nl();
+  return 0;
+}

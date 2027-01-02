@@ -1,0 +1,6 @@
+// test: @repr(c) struct field requires @repr(c) aggregate
+// expect-error: E0200
+struct Plain { x: i32 }
+@repr(c)
+struct Outer { inner: Plain }
+fn main() -> i32 { return 0; }

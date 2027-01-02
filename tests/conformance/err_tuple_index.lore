@@ -1,0 +1,6 @@
+// test: tuple element index out of range is rejected
+// expect-error: E0201
+fn main() -> i32 {
+  (i32, i32) t = (1, 2);
+  return t.2;
+}

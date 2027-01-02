@@ -34,6 +34,7 @@ HARNESS = ROOT / "tests" / "backend" / "min_size_harness.c"
 FRONTEND_SRCS = sorted((SRC / "frontend").glob("*.c"))
 IR_SRCS = sorted((SRC / "ir").glob("*.c"))
 DIRECT_X64 = SRC / "backend" / "direct_x64.c"
+VECTOR_LOOP = SRC / "backend" / "vector_loop.c"
 
 CFLAGS = [
     "-std=c11",
@@ -138,7 +139,8 @@ def main() -> int:
         # 2. End-to-end driver with direct x86-64 backend.
         harness = compile_binary(
             cc,
-            [*IR_SRCS, *FRONTEND_SRCS, DIRECT_X64, HARNESS],
+            [*IR_SRCS, *FRONTEND_SRCS, DIRECT_X64, VECTOR_LOOP,
+             SRC / "backend" / "size_pass.c", HARNESS],
             tmp / "min_size_harness",
             "end-to-end harness",
         )
@@ -233,6 +235,57 @@ def main() -> int:
               "folded function symbols still present in assembly")
         check("main" in asm_opt1.stdout and "add_a" in asm_opt1.stdout,
               "expected representative/main symbols missing from assembly")
+
+        # Freestanding `--min-size` hello: the compact size_pass layout
+        # packs code/rodata into the R+X segment, immutable string
+        # descriptors stay read-only, and the ELF needs no R+W page.
+        # Assert the 4 KiB binary-size budget with a traceable stats/ELF
+        # receipt (D5: 4112 -> 248 bytes, -3864 bytes).
+        hello_src = tmp / "hello.lore"
+        hello_src.write_text(
+            'fn main() -> i32 {\n'
+            '  print_str("hello\\n");\n'
+            '  return 0;\n'
+            '}\n',
+            encoding="utf-8",
+        )
+        hello_min = tmp / "hello_min.elf"
+        hr = run_cmd([harness, "emit-exe-min", hello_src, hello_min, 1, 0])
+        check(hr.returncode == 0, f"hello min-size emit failed: {hr.stderr}")
+        hbytes = hello_min.read_bytes()
+        check(len(hbytes) <= 4096,
+              f"freestanding hello {len(hbytes)} B exceeds 4096 B budget")
+        hst = parse_stats(hr.stdout)
+        check(hst.get("output_data_bytes") == 0,
+              f"hello min-size still has writable data bytes: {hst}")
+        check(hst.get("output_rodata_bytes", 0) >= 16,
+              f"hello string descriptor not in rodata: {hst}")
+        check(0 < hst.get("output_image_bytes", 0) < len(hbytes),
+              f"hello size report inconsistent with ELF size: {hst}")
+        # One R+X PT_LOAD, no writable load: W^X preserved without an R+W page.
+        phoff = int.from_bytes(hbytes[32:40], "little")
+        phentsize = int.from_bytes(hbytes[54:56], "little")
+        phnum = int.from_bytes(hbytes[56:58], "little")
+        check(phnum == 1, f"hello expected one PT_LOAD, got {phnum}")
+        p_type = int.from_bytes(hbytes[phoff:phoff + 4], "little")
+        p_flags = int.from_bytes(hbytes[phoff + 4:phoff + 8], "little")
+        check(p_type == 1 and p_flags == 5,
+              f"hello segment type/flags wrong: {p_type}/{p_flags}")
+        check(phentsize == 56, f"unexpected phentsize {phentsize}")
+        hello_min2 = tmp / "hello_min2.elf"
+        hr2 = run_cmd([harness, "emit-exe-min", hello_src, hello_min2, 1, 0])
+        check(hr2.returncode == 0 and hr2.stdout == hr.stdout,
+              "hello min-size stats not deterministic")
+        check(hello_min2.read_bytes() == hbytes,
+              "hello min-size ELF not deterministic")
+        if platform.system() == "Linux" and platform.machine() in (
+            "x86_64", "AMD64"
+        ):
+            os.chmod(hello_min, 0o755)
+            hp = run_cmd([hello_min])
+            check(hp.returncode == 0 and hp.stdout == "hello\n",
+                  f"hello min-size run wrong: rc={hp.returncode} "
+                  f"out={hp.stdout!r}")
 
         # Hot-cold layout: early-return and if/else cold arms are moved out
         # of the hot fallthrough path, with deterministic stats and exact

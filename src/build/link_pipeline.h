@@ -43,7 +43,15 @@ typedef enum {
     LANG_LINK_ERR_UNAVAILABLE = -11 /* built-in linker not linked in */
 } LangLinkError;
 
-/* One in-memory input ELF64 x86-64 or AArch64 relocatable object.  `data` is borrowed
+/* Optional expected input machine for `LangLinkOptions.target_machine`.
+ * 0 accepts either supported machine (the normal auto-detected behavior);
+ * the supported targets are Linux ELF64 x86-64, AArch64 and RISC-V 64. */
+#define LANG_LINK_MACHINE_ANY 0
+#define LANG_LINK_MACHINE_X86_64 62
+#define LANG_LINK_MACHINE_AARCH64 183
+#define LANG_LINK_MACHINE_RISCV64 243
+
+/* One in-memory input ELF64 x86-64, AArch64 or RISC-V 64 relocatable object.  `data` is borrowed
  * for the duration of the link call; `name` is an optional diagnostic
  * label (paths are recommended when linking files). */
 typedef struct {
@@ -155,6 +163,11 @@ typedef struct {
      * page-aligned (4096). */
     uint64_t base_vaddr;
     int output_kind; /* LangLinkOutputKind */
+    /* Optional expected input ELF machine (LANG_LINK_MACHINE_*).  When
+     * nonzero, every preflighted input object must match this machine or
+     * the link fails with LANG_LINK_ERR_UNSUPPORTED.  `--target` sets this
+     * to reject cross-architecture inputs instead of guessing output. */
+    int target_machine;
     int entry_mode;  /* LangLinkEntryMode; ignored for relocatable output */
     const char *entry_symbol; /* NULL picks the entry mode's default */
     unsigned options;    /* LANG_LINK_OPT_* */

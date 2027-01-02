@@ -34,6 +34,7 @@ HARNESS = ROOT / "tests" / "backend" / "arm64_direct_harness.c"
 BACKEND_C = [
     SRC / "backend" / "arm64.c",
     SRC / "backend" / "arm64_direct.c",
+    SRC / "backend" / "vector_loop.c",
     SRC / "backend" / "dwarf_line.c",
     SRC / "backend" / "dwarf_info.c",
 ]
@@ -41,6 +42,8 @@ FRONTEND_C = sorted((SRC / "frontend").glob("*.c"))
 IR_C = [
     SRC / "ir" / "ir.c",
     SRC / "ir" / "optimize.c",
+    SRC / "ir" / "profile.c",
+    SRC / "ir" / "profile_layout.c",
     SRC / "ir" / "ssa.c",
     SRC / "ir" / "verify.c",
 ]
@@ -1217,6 +1220,416 @@ fn main() -> i32 {
     return core, f64, abort, hwfp, hwfpagg, ctraps, agg
 
 
+def parse_vec_stats(text: str):
+    out = {}
+    for line in text.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = int(v.strip())
+    return out
+
+
+def check_neon_vectorize(tmp: Path, harness: Path, qemu, lang_bin: Path,
+                         have_lang: bool):
+    """NEON packed-loop vectorization: execution, trap parity, odd tails,
+    alias/constant-store safety, fallback and deterministic receipts."""
+    qemu_bin = qemu or (shutil.which("qemu-aarch64-static") or
+                        shutil.which("qemu-aarch64"))
+
+    def run_pair(src: Path, want_rc: int, want_trap=None,
+                 expect_out=None, compare_vm=True):
+        exe = tmp / (src.stem + ".neon.arm64")
+        emit(harness, ["emit-exe", str(src), str(exe)])
+        if not qemu_bin:
+            return None
+        got = run_binary(qemu_bin, exe)
+        got_out = got.stdout.decode()
+        got_err = got.stderr.decode()
+        want_out = (expect_out.decode() if isinstance(expect_out, bytes)
+                    else expect_out)
+        want_trap_s = (want_trap.decode() if isinstance(want_trap, bytes)
+                       else want_trap)
+        if got.returncode != want_rc:
+            fail(f"{src.name}: neon rc={got.returncode}, expected {want_rc}; "
+                 f"stderr={got_err!r}")
+        if want_trap_s is not None and want_trap_s not in got_err:
+            fail(f"{src.name}: neon stderr={got_err!r}, expected "
+                 f"{want_trap_s!r}")
+        if want_out is not None and got_out != want_out:
+            fail(f"{src.name}: neon stdout={got_out!r}, expected "
+                 f"{want_out!r}")
+        if have_lang:
+            if compare_vm:
+                vm = run([lang_bin, "run", str(src)])
+                if want_rc == 0 and (vm.returncode, vm.stdout) != (
+                        got.returncode, got_out):
+                    fail(f"{src.name}: neon/VM mismatch: vm="
+                         f"{(vm.returncode, vm.stdout)!r} arm="
+                         f"{(got.returncode, got_out)!r}")
+                if want_trap_s is not None and (vm.returncode != 101 or
+                                                want_trap_s not in vm.stderr):
+                    fail(f"{src.name}: VM trap mismatch: {vm.returncode} "
+                         f"{vm.stderr!r}")
+            x64 = tmp / (src.stem + ".neon.x64")
+            br = run([lang_bin, "build", str(src), "-o", str(x64)])
+            if br.returncode != 0:
+                fail(f"{src.name}: x64 build failed: {br.stderr}")
+            xr = run([x64])
+            if (xr.returncode, xr.stdout) != (got.returncode, got_out):
+                fail(f"{src.name}: neon/x64 mismatch: x64="
+                     f"{(xr.returncode, xr.stdout)!r} arm="
+                     f"{(got.returncode, got_out)!r}")
+            if want_trap_s is not None and (xr.returncode != 101 or
+                                            want_trap_s not in xr.stderr):
+                fail(f"{src.name}: x64 trap mismatch: {xr.stderr!r}")
+        return got
+
+    # 1. Exact receipts and determinism for one f64 loop with an odd tail.
+    f64src = tmp / "neon_f64_odd.lore"
+    f64src.write_text("""\
+fn main() -> i32 {
+  f64[17] a = [1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0,16.0,17.0];
+  f64[17] b = [2.0,4.0,6.0,8.0,10.0,12.0,14.0,16.0,18.0,20.0,22.0,24.0,26.0,28.0,30.0,32.0,34.0];
+  f64[17] c = [0.5,1.0,1.5,2.0,0.5,1.0,1.5,2.0,0.5,1.0,1.5,2.0,0.5,1.0,1.5,2.0,0.5];
+  i32 i = 0;
+  while i < 17 {
+    a[i] = (a[i] + b[i]) * c[i] - b[i] / 2.0;
+    i = i + 1;
+  }
+  i32 k = 0;
+  while k < 17 {
+    print_i32(a[k] as i32); print_nl();
+    k = k + 1;
+  }
+  return 0;
+}
+""")
+    asm = emit(harness, ["emit-asm", str(f64src), "1"]).stdout
+    for marker in ("fadd v", "fmul v", "fsub v", "fdiv v", "ldr q",
+                   "str q", "dup v", "movi v"):
+        if marker not in asm:
+            fail(f"NEON f64 assembly missing {marker!r}")
+    stf1 = tmp / "neon1.elf"
+    stf2 = tmp / "neon2.elf"
+    r1 = run([harness, "emit-exe-stats", str(f64src), str(stf1), "1"])
+    r2 = run([harness, "emit-exe-stats", str(f64src), str(stf2), "1"])
+    if r1.returncode != 0 or r2.returncode != 0:
+        fail(f"neon stats emit failed: {r1.stderr!r} {r2.stderr!r}")
+    if r1.stdout != r2.stdout or stf1.read_bytes() != stf2.read_bytes():
+        fail("NEON stats/ELF not deterministic")
+    st = parse_vec_stats(r1.stdout)
+    if (st.get("loops_vectorized") != 1 or
+            st.get("vector_packed_elements") != 16 or
+            st.get("vector_tail_elements") != 1 or
+            st.get("vector_loop_bytes", 0) <= 0):
+        fail(f"NEON f64 receipt mismatch: {st}")
+    clang = shutil.which("clang")
+    if clang:
+        asmf = tmp / "neon_f64.s"
+        asmf.write_text(asm)
+        res = run([clang, "--target=aarch64-linux-gnu", "-c", str(asmf),
+                   "-o", str(tmp / "neon_f64.o")])
+        if res.returncode != 0:
+            fail(f"clang failed to assemble NEON asm:\n{res.stderr}")
+    run_pair(f64src, 0)
+
+    # 2. Broad integer + f64 operation coverage, odd tails and alias snapshot.
+    ops = tmp / "neon_ops.lore"
+    ops.write_text("""\
+fn main() -> i32 {
+  i32[17] ia = [1,-2,3,-4,5,-6,7,-8,9,-10,11,-12,13,-14,15,-16,17];
+  i32[17] ib = [3,1,4,1,5,9,2,6,5,3,5,8,9,7,9,3,2];
+  i32 i0 = 0;
+  while i0 < 17 { ia[i0] = (ia[i0] + ib[i0]) * 3 - (ia[i0] >> 2); i0 = i0 + 1; }
+  i32 k0 = 0;
+  while k0 < 17 { print_i32(ia[k0]); print_nl(); k0 = k0 + 1; }
+  i32[17] ic = [0,1,-2,3,-4,5,-6,7,-8,9,-10,11,-12,13,-14,15,-16];
+  i32 i1 = 0;
+  while i1 < 17 { ic[i1] = -ic[i1] ^ 5; i1 = i1 + 1; }
+  i32 i2 = 0;
+  while i2 < 17 { ic[i2] = ~ic[i2]; i2 = i2 + 1; }
+  i32 i3 = 0;
+  while i3 < 17 { ic[i3] = ic[i3] & 255; i3 = i3 + 1; }
+  i32 k1 = 0;
+  while k1 < 17 { print_i32(ic[k1]); print_nl(); k1 = k1 + 1; }
+  i64[17] la = [1,-2,3,-4,5,-6,7,-8,9,-10,11,-12,13,-14,15,-16,17];
+  i64[17] lb = [3,1,4,1,5,9,2,6,5,3,5,8,9,7,9,3,2];
+  i32 i4 = 0;
+  while i4 < 17 { la[i4] = (la[i4] * lb[i4] + la[i4]) >> 1; i4 = i4 + 1; }
+  i32 k2 = 0;
+  while k2 < 17 { print_i64(la[k2]); print_nl(); k2 = k2 + 1; }
+  f64[17] fa = [1.0,-2.0,3.0,-4.0,5.0,-6.0,7.0,-8.0,9.0,-10.0,11.0,-12.0,13.0,-14.0,15.0,-16.0,17.0];
+  i32 i5 = 0;
+  while i5 < 17 { fa[i5] = -(fa[i5] * 3.0 - 1.5) / 2.0; i5 = i5 + 1; }
+  i32 k3 = 0;
+  while k3 < 17 { print_i32(fa[k3] as i32); print_nl(); k3 = k3 + 1; }
+  i32[16] copy_src = [3,1,4,1,5,9,2,6,5,3,5,8,9,7,9,3];
+  i32[16] copy_dst = copy_src;
+  i32 i6 = 0;
+  while i6 < 16 { copy_dst[i6] = copy_src[i6]; i6 = i6 + 1; }
+  i32 k4 = 0;
+  while k4 < 16 { print_i32(copy_dst[k4]); print_nl(); k4 = k4 + 1; }
+  return 0;
+}
+""")
+    ops_asm = emit(harness, ["emit-asm", str(ops), "1"]).stdout
+    for marker in ("add v", "sub v", "mul v", "smull v", "umull v",
+                   "shl v", "sshr v", "fneg v", "not v",
+                   "eor v", "and v", "cmeq v"):
+        if marker not in ops_asm:
+            fail(f"NEON integer assembly missing {marker!r}")
+    run_pair(ops, 0)
+    # Unsigned 32/64-bit packed multiply/shift wrap modulo width (native
+    # direct parity; the VM intentionally traps unsigned overflow).
+    uns = tmp / "neon_unsigned.lore"
+    uns.write_text("""\
+fn main() -> i32 {
+  u32[17] ua = [4000000000u32,1u32,2u32,3u32,4u32,5u32,6u32,7u32,8u32,9u32,10u32,11u32,12u32,13u32,14u32,15u32,16u32];
+  u32[17] ub = [7u32,3u32,5u32,2u32,9u32,4u32,6u32,8u32,1u32,3u32,5u32,7u32,9u32,2u32,4u32,6u32,8u32];
+  i32 i0 = 0;
+  while i0 < 17 { ua[i0] = (ua[i0] + ub[i0]) * 3u32; i0 = i0 + 1; }
+  i32 i1 = 0;
+  while i1 < 17 { ua[i1] = ua[i1] >> 5; i1 = i1 + 1; }
+  i32 k0 = 0;
+  while k0 < 17 { print_u32(ua[k0]); print_nl(); k0 = k0 + 1; }
+  u64[17] uu = [1u64,2u64,3u64,4u64,5u64,6u64,7u64,8u64,9u64,10u64,11u64,12u64,13u64,14u64,15u64,16u64,17u64];
+  u64[17] uv = [9000000000u64,1u64,2u64,3u64,4u64,5u64,6u64,7u64,8u64,9u64,10u64,11u64,12u64,13u64,14u64,15u64,16u64];
+  i32 i2 = 0;
+  while i2 < 17 { uu[i2] = uu[i2] * uv[i2] ^ (uv[i2] << 7); i2 = i2 + 1; }
+  i32 k1 = 0;
+  while k1 < 17 { print_u64(uu[k1]); print_nl(); k1 = k1 + 1; }
+  return 0;
+}
+""")
+    uns_asm = emit(harness, ["emit-asm", str(uns), "1"]).stdout
+    for marker in ("mul v", "umull v", "ushr v", "shl v", "eor v"):
+        if marker not in uns_asm:
+            fail(f"NEON unsigned assembly missing {marker!r}")
+    run_pair(uns, 0, compare_vm=False)
+
+    # Constant broadcast stores (i32 and f64) with odd tails.
+    cfill = tmp / "neon_const.lore"
+    cfill.write_text("""\
+fn main() -> i32 {
+  i32[17] a = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+  i32 i = 0;
+  while i < 17 { a[i] = 7; i = i + 1; }
+  f64[17] b = [1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0];
+  i32 i2 = 0;
+  while i2 < 17 { b[i2] = 2.5; i2 = i2 + 1; }
+  i32 k = 0;
+  while k < 17 {
+    print_i32(a[k]); print_nl();
+    print_i32(b[k] as i32); print_nl();
+    k = k + 1;
+  }
+  return 0;
+}
+""")
+    cst = tmp / "neon_const.elf"
+    cr = run([harness, "emit-exe-stats", str(cfill), str(cst), "1"])
+    if cr.returncode != 0:
+        fail(f"neon const stats failed: {cr.stderr!r}")
+    cstv = parse_vec_stats(cr.stdout)
+    if (cstv.get("loops_vectorized") != 2 or
+            cstv.get("vector_packed_elements") != 32 or
+            cstv.get("vector_tail_elements") != 2):
+        fail(f"neon const receipt mismatch: {cstv}")
+    run_pair(cfill, 0)
+
+    # Alias snapshot: b = a then update a from both arrays.
+    alias = tmp / "neon_alias.lore"
+    alias.write_text("""\
+fn main() -> i32 {
+  f64[16] a = [1.0,2.0,3.0,4.0,5.0,6.0,7.0,8.0,9.0,10.0,11.0,12.0,13.0,14.0,15.0,16.0];
+  f64[16] b = a;
+  i32 i = 0;
+  while i < 16 { a[i] = a[i] + b[i]; i = i + 1; }
+  print_i32(a[0] as i32); print_nl();
+  print_i32(a[15] as i32); print_nl();
+  print_i32(b[0] as i32); print_nl();
+  print_i32(b[15] as i32); print_nl();
+  return 0;
+}
+""")
+    run_pair(alias, 0, expect_out=b"2\n32\n1\n16\n")
+
+    # 3. Trap parity in packed lanes and scalar tail, plus scalar fallback.
+    def test_i32_trap(name, body, setup, init_a=None, init_b=None):
+        av = init_a if init_a is not None else [1] * 17
+        bv = init_b if init_b is not None else [1] * 17
+        src = tmp / f"neon_{name}.lore"
+        src.write_text(
+            "fn main() -> i32 {\n"
+            f"  i32[17] a = [{', '.join(map(str, av))}];\n"
+            f"  i32[17] b = [{', '.join(map(str, bv))}];\n"
+            f"{setup}"
+            "  i32 i = 0;\n"
+            f"  while i < 17 {{ a[i] = {body}; i = i + 1; }}\n"
+            "  print_i32(a[0]); print_nl();\n  return 0;\n}\n")
+        run_pair(src, 101, b"R0002", b"")
+
+    for pos in (2, 3, 16):
+        test_i32_trap(f"i32_add_trap_{pos}", "a[i] + b[i]",
+                      f"  a[{pos}] = 2147483647;\n", [1] * 17, [1] * 17)
+        test_i32_trap(f"i32_mul_trap_{pos}", "a[i] * b[i]",
+                      f"  a[{pos}] = 46341;\n  b[{pos}] = 46341;\n",
+                      [2] * 17, [3] * 17)
+        test_i32_trap(f"i32_neg_trap_{pos}", "-a[i]",
+                      f"  a[{pos}] = -2147483647 - 1;\n",
+                      [1] * 17, [0] * 17)
+    for pos in (2, 3, 16):
+        src = tmp / f"neon_i64_add_trap_{pos}.lore"
+        av = ["1"] * 17
+        av[pos] = "9223372036854775807"
+        src.write_text(
+            "fn main() -> i32 {\n"
+            f"  i64[17] a = [{', '.join(av)}];\n"
+            f"  i64[17] b = [{', '.join(['1'] * 17)}];\n"
+            "  i32 i = 0;\n"
+            "  while i < 17 { a[i] = a[i] + b[i]; i = i + 1; }\n"
+            "  print_i64(a[0]); print_nl();\n  return 0;\n}\n")
+        run_pair(src, 101, b"R0002", b"")
+        src = tmp / f"neon_i64_mul_trap_{pos}.lore"
+        av = ["1"] * 17
+        bv = ["3"] * 17
+        if pos == 16:
+            av[pos], bv[pos] = "4611686018427387904", "4"
+        else:
+            av[pos], bv[pos] = "4294967296", "2147483648"
+        src.write_text(
+            "fn main() -> i32 {\n"
+            f"  i64[17] a = [{', '.join(av)}];\n"
+            f"  i64[17] b = [{', '.join(bv)}];\n"
+            "  i32 i = 0;\n"
+            "  while i < 17 { a[i] = a[i] * b[i]; i = i + 1; }\n"
+            "  print_i64(a[0]); print_nl();\n  return 0;\n}\n")
+        run_pair(src, 101, b"R0002", b"")
+    src = tmp / "neon_i64_neg_trap.lore"
+    src.write_text(
+        "fn main() -> i32 {\n"
+        "  i64[17] a = [" + ", ".join(["1"] * 17) + "];\n"
+        "  a[16] = -9223372036854775807 - 1;\n"
+        "  i32 i = 0;\n"
+        "  while i < 17 { a[i] = -a[i]; i = i + 1; }\n"
+        "  print_i64(a[0]); print_nl();\n  return 0;\n}\n")
+    run_pair(src, 101, b"R0002", b"")
+
+    # Integer division falls back to scalar with exact R0003/R0002 traps.
+    div0 = tmp / "neon_div0.lore"
+    div0.write_text(
+        "fn main() -> i32 {\n"
+        "  i32[16] a = [" + ", ".join(["10"] * 16) + "];\n"
+        "  i32[16] b = [" + ", ".join(["1"] * 16) + "];\n"
+        "  b[5] = 0;\n"
+        "  i32 i = 0;\n"
+        "  while i < 16 { a[i] = a[i] / b[i]; i = i + 1; }\n"
+        "  print_i32(a[0]); print_nl();\n  return 0;\n}\n")
+    run_pair(div0, 101, b"R0003", b"")
+    dt = tmp / "neon_div0.elf"
+    dr = run([harness, "emit-exe-stats", str(div0), str(dt), "1"])
+    if parse_vec_stats(dr.stdout).get("loops_vectorized") != 0:
+        fail("division loop must stay scalar")
+    divmin = tmp / "neon_divmin.lore"
+    divmin.write_text(
+        "fn main() -> i32 {\n"
+        "  i32[16] a = [" + ", ".join(["10"] * 16) + "];\n"
+        "  i32[16] b = [" + ", ".join(["1"] * 16) + "];\n"
+        "  a[3] = -2147483647 - 1;\n  b[3] = -1;\n"
+        "  i32 i = 0;\n"
+        "  while i < 16 { a[i] = a[i] / b[i]; i = i + 1; }\n"
+        "  print_i32(a[0]); print_nl();\n  return 0;\n}\n")
+    run_pair(divmin, 101, b"R0002", b"")
+
+    # f64 reduction and dynamic bounds stay scalar and match the reference.
+    fallback = tmp / "neon_fallback.lore"
+    fallback.write_text("""\
+fn sum_all(a: f64[16]) -> f64 {
+  f64 s = 0.0;
+  i32 i = 0;
+  while i < 16 { s = s + a[i]; i = i + 1; }
+  return s;
+}
+fn scale_n(a: f64[16], n: i32) -> i32 {
+  i32 i = 0;
+  while i < n { a[i] = a[i] * 2.0; i = i + 1; }
+  return a[0] as i32;
+}
+fn main() -> i32 {
+  f64[16] a = [10000000000000000.0,1.0,-10000000000000000.0,1.0,10000000000000000.0,1.0,-10000000000000000.0,1.0,10000000000000000.0,1.0,-10000000000000000.0,1.0,10000000000000000.0,1.0,-10000000000000000.0,1.0];
+  print_i32(sum_all(a) as i32); print_nl();
+  print_i32(scale_n(a, 4)); print_nl();
+  return 0;
+}
+""")
+    fb = tmp / "neon_fallback.elf"
+    fbr = run([harness, "emit-exe-stats", str(fallback), str(fb), "1"])
+    if fbr.returncode != 0:
+        fail(f"neon fallback stats failed: {fbr.stderr!r}")
+    fbst = parse_vec_stats(fbr.stdout)
+    if (fbst.get("loops_vectorized") != 0 or
+            fbst.get("vector_packed_elements") != 0 or
+            fbst.get("vector_tail_elements") != 0 or
+            fbst.get("vector_loop_bytes") != 0):
+        fail(f"fallback must not vectorize: {fbst}")
+    run_pair(fallback, 0)
+
+    # NEON integer min/max reductions with odd tails, scalar horizontal
+    # combine, u64 sign-bias, exact receipts and f64 reduction fallback.
+    red = tmp / "neon_reduce.lore"
+    red.write_text("""\
+fn main() -> i32 {
+  i32[17] a = [3,1,4,-1,5,9,2,6,5,3,5,8,9,7,9,3,-7];
+  i32 mn = 100;
+  i32 i0 = 0;
+  while i0 < 17 { if a[i0] < mn { mn = a[i0]; } i0 = i0 + 1; }
+  print_i32(mn); print_nl();
+  u32[17] b = [3u32,1u32,4000000000u32,1u32,5u32,9u32,2u32,6u32,5u32,3u32,5u32,8u32,9u32,7u32,9u32,3u32,4294967200u32];
+  u32 mx = 0u32;
+  i32 i1 = 0;
+  while i1 < 17 { if b[i1] > mx { mx = b[i1]; } i1 = i1 + 1; }
+  print_u32(mx); print_nl();
+  i64[17] c = [3,1,4000000000000000000,-1,5,9,2,6,5,3,5,8,9,7,9,3,-7];
+  i64 ci = 100;
+  i32 i2 = 0;
+  while i2 < 17 { if ci > c[i2] { ci = c[i2]; } i2 = i2 + 1; }
+  print_i64(ci); print_nl();
+  u64[17] d = [3u64,1u64,18446744073709551600u64,1u64,5u64,9u64,2u64,6u64,5u64,3u64,5u64,8u64,9u64,7u64,9u64,3u64,4000000000000000000u64];
+  u64 du = 0u64;
+  i32 i3 = 0;
+  while i3 < 17 { if d[i3] > du { du = d[i3]; } i3 = i3 + 1; }
+  print_u64(du); print_nl();
+  f64[17] f = [1.0,-2.0,3.0,-4.0,5.0,-6.0,7.0,-8.0,9.0,-10.0,11.0,-12.0,13.0,-14.0,15.0,-16.0,-17.0];
+  f64 fm = 100.0;
+  i32 i4 = 0;
+  while i4 < 17 { if f[i4] < fm { fm = f[i4]; } i4 = i4 + 1; }
+  print_i32(fm as i32); print_nl();
+  return 0;
+}
+""")
+    red_asm = emit(harness, ["emit-asm", str(red), "1"]).stdout
+    for marker in ("cmgt v", "not v", "orr v", "umov"):
+        if marker not in red_asm:
+            fail(f"NEON reduction assembly missing {marker!r}")
+    rst1 = tmp / "neon_reduce1.elf"
+    rst2 = tmp / "neon_reduce2.elf"
+    rr1 = run([harness, "emit-exe-stats", str(red), str(rst1), "1"])
+    rr2 = run([harness, "emit-exe-stats", str(red), str(rst2), "1"])
+    if rr1.returncode != 0 or rr2.returncode != 0:
+        fail(f"neon reduction stats failed: {rr1.stderr!r} {rr2.stderr!r}")
+    if rr1.stdout != rr2.stdout or rst1.read_bytes() != rst2.read_bytes():
+        fail("NEON reduction stats/ELF not deterministic")
+    rstat = parse_vec_stats(rr1.stdout)
+    if (rstat.get("loops_vectorized") != 4 or
+            rstat.get("vector_reduction_loops") != 4 or
+            rstat.get("vector_reduction_elements") != 68 or
+            rstat.get("vector_packed_elements") != 64 or
+            rstat.get("vector_tail_elements") != 4):
+        fail(f"NEON reduction receipt mismatch: {rstat}")
+    run_pair(red, 0)
+    print("NEON packed-loop vectorization: OK")
+
+
 def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="lang-arm64-direct-test-"))
     try:
@@ -1366,6 +1779,29 @@ fn main() -> i32 {
              b"f21:41\n31:7\nd:0\n415\n", 0, b""),
             (ROOT / "tests/conformance/try_coalesce_errdefer.lore",
              b"-g7:!-g7:12\nd:de:12\n5:s9:3:s6\n", 0, b""),
+            (ROOT / "tests/conformance/drop_semantics.lore",
+             b"d1::t2d2:m5b5:m6m7d6:d8:t5d5:"
+             b"d1-d2d310:d1+d420:d1d2d31:d7", 0, b""),
+            (ROOT / "tests/conformance/drop_nested_aggregate.lore",
+             b"m:d1d3:c15d4d6::::d13d10d11d7d9", 0, b""),
+            (ROOT / "tests/conformance/drop_match_payload.lore",
+             b"A1d11:d3B22:hd44:hd55:id713::x19d102:w8d81:"
+             b"d1d2d31:e3:", 0, b""),
+            (ROOT / "tests/conformance/drop_owner_nested.lore",
+             b"::Es3O2s1", 0, b""),
+            (ROOT / "tests/conformance/drop_partial_move.lore",
+             b":d2:t1d1:d4d37|:t5d5::t6d6d70|d9:d8:d11d100|", 0, b""),
+            (ROOT / "tests/conformance/drop_match_partial_errdefer.lore",
+             b":t1d1:d23|:t3d3:d44|:t5d5:d66|t10d10!fed20|"
+             b"t10d10;fd20|t1d1d11d2d12d3d131|:t30d30:d318|"
+             b"BAd40d411|Ld50d510|rk", 0, b""),
+            (ROOT / "tests/conformance/drop_array_move.lore",
+             b":t1d1:d2::t3d3:d4|:t11d11:d10:d13d12|"
+             b":d23:t20d20:d21d22d24|:t31d31:d30d32d33"
+             b"t41d41!fed40|t41d41;fd40|"
+             b"t1d1Ld11Ld2d12Ld3d131|rk|", 0, b""),
+            (ROOT / "tests/conformance/drop_generic.lore",
+             b"|t8d8|mmb6d6soki5d1", 0, b""),
             (ROOT / "tests/stdlib/driver_prelude.lore",
              b"4\ntrue\nfalse\n", 0, b""),
             (ROOT / "tests/stdlib/driver_math.lore",
@@ -1409,6 +1845,39 @@ fn main() -> i32 {
         ]
         for trap_src in ctraps:
             cases.append((trap_src, b"", 101, b"R0002"))
+        view_ro = tmp / "view_ro.lore"
+        view_ro.write_text(
+            "fn main() -> i32 {\n"
+            "  i32 x = 1;\n"
+            "  view i32 v = &x;\n"
+            "  *v = 2;\n"
+            "  return 0;\n"
+            "}\n")
+        view_dangle = tmp / "view_dangle.lore"
+        view_dangle.write_text(
+            "fn bad() -> view i32 {\n"
+            "  i32 x = 1;\n"
+            "  return &x;\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "  view i32 v = bad();\n"
+            "  print_i32(*v);\n"
+            "  return 0;\n"
+            "}\n")
+        view_box = tmp / "view_box.lore"
+        view_box.write_text(
+            "fn main() -> i32 {\n"
+            "  Box[i32] b = box(7);\n"
+            "  view i32 v = &*b;\n"
+            "  box_free(b);\n"
+            "  print_i32(*v);\n"
+            "  return 0;\n"
+            "}\n")
+        view_trap_cases = (
+            (view_ro, "view_ro", b"R0008"),
+            (view_dangle, "view_dangle", b"R0007"),
+            (view_box, "view_box", b"R0007"),
+        )
 
         # Range-proof check elision in direct ARM64: masked array index and
         # bounded divisor checks are removed from the emitted assembly, while
@@ -1477,7 +1946,19 @@ fn main() -> i32 {
             print("qemu-aarch64-static not found: skipping execution tests")
         else:
             for idx, (src, want_out, want_rc, want_err) in enumerate(cases):
-                exe = emit_exe(harness, src, tmp / f"case{idx}.arm64")
+                exe = tmp / f"case{idx}.arm64"
+                if have_lang and src.name == "driver_io.lore":
+                    # std::io/os builtins require the shared runtime; the
+                    # in-process harness emits inline-runtime executables
+                    # only, so use the CLI (which auto-selects shared mode).
+                    db = run([lang_bin, "build", "--backend=arm64", str(src),
+                              "-o", str(exe)])
+                    if db.returncode != 0:
+                        fail(f"{src.name}: arm64 CLI build failed: "
+                             f"{db.stderr}")
+                    os.chmod(exe, 0o755)
+                else:
+                    emit_exe(harness, src, exe)
                 res = run_binary(qemu, exe)
                 if res.returncode != want_rc:
                     fail(f"{src.name}: arm64 rc={res.returncode}, "
@@ -1503,12 +1984,23 @@ fn main() -> i32 {
                              f"err={res.stderr!r}\n"
                              f"  x64   rc={xr.returncode} out={xr.stdout!r} "
                              f"err={xr.stderr!r}")
+            for src, name, want_err in view_trap_cases:
+                exe = emit_exe(harness, src, tmp / f"{name}.arm64")
+                res = run_binary(qemu, exe)
+                if res.returncode != 101 or want_err not in res.stderr:
+                    fail(f"{name}: arm64 rc={res.returncode}, "
+                         f"stderr={res.stderr!r}")
             print(f"qemu execution: OK ({len(cases)} programs, {qemu})")
+            print("qemu view runtime traps: OK")
             if have_lang:
                 print("x86-64 direct backend parity: OK")
             else:
                 print("build/lang not built: skipping x86-64 parity comparison")
 
+        check_neon_vectorize(tmp, harness, qemu, lang_bin, have_lang)
+        if not qemu:
+            print("NEON vectorization compiled/deterministic/receipts: OK "
+                  "(execution skipped: no qemu)")
         print("ALL ARM64 DIRECT BACKEND TESTS PASSED")
         return 0
     finally:

@@ -1,0 +1,18 @@
+// expect-error: E0370
+service Clock {
+  fn now() -> i64;
+}
+
+provider FixedClock : Clock {
+  fn now() -> i64 {
+    return 1;
+  }
+}
+
+fn bad() -> i64 {
+  return Clock::now();
+}
+
+fn main() -> i32 {
+  return 0;
+}

@@ -1,0 +1,5 @@
+schema_version = 1
+name = "compute"
+category = "runtime"
+iterations = 2000000
+description = "Deterministic 64-bit LCG recurrence over a seed-derived input."

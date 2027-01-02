@@ -1,0 +1,6 @@
+fn take(move x: i32) {}
+fn main() -> i32 {
+  i32 x = 1;
+  take(x);
+  return 0;
+}

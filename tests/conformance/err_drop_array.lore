@@ -1,0 +1,9 @@
+// test: iteration over drop-typed array elements is rejected loudly
+// expect-error: E0200
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+fn main() -> i32 {
+  S[2] a = [S(1), S(2)];
+  for s in a { print_i32(s.x); }
+  return 0;
+}

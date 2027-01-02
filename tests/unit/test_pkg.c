@@ -1,7 +1,7 @@
 // expect-error: E0345  (forbidden_package_key: lang.toml build/scripts/hooks
 // keys and tables; package-tool diagnostic exercised below and in the
 // tests/pkg/fixtures/forbidden audit test, not via a .lore source fixture)
-#include "pkg/pkg.h"
+#include "pkg/pkg_internal.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -304,20 +304,68 @@ static void test_manifest_parse(void) {
   CHECK(lang_manifest_load(tmp, &m, err, sizeof(err)) != 0);
   CHECK_HAS(err, "invalid dependency path");
 
+  /* git dependencies parse with optional rev/tag/branch refs */
   CHECK(t_write_file(tmp, "lang.toml",
                      "name = \"ok_pkg\"\nversion = \"0.1.0\"\n"
-                     "[dependencies]\ndep = { git = \"https://example/x\" }\n"));
+                     "[dependencies]\n"
+                     "dep = { git = \"file:///tmp/repo\", branch = \"main\" }\n"));
   err[0] = '\0';
-  CHECK(lang_manifest_load(tmp, &m, err, sizeof(err)) != 0);
-  CHECK_HAS(err, "unsupported dependency source");
-  CHECK_HAS(err, "git/registry deferred");
+  CHECK_EQ_INT(lang_manifest_load(tmp, &m, err, sizeof(err)), 0);
+  CHECK_EQ_INT(m.n_deps, 1);
+  CHECK_EQ_INT(m.deps[0].source, LANG_PKG_DEP_GIT);
+  CHECK(m.deps[0].path == NULL);
+  CHECK(strcmp(m.deps[0].git, "file:///tmp/repo") == 0);
+  CHECK(strcmp(m.deps[0].git_ref_kind, "branch") == 0);
+  CHECK(strcmp(m.deps[0].git_ref, "main") == 0);
+  lang_manifest_free(&m);
+
+  CHECK(t_write_file(tmp, "lang.toml",
+                     "name = \"ok_pkg\"\nversion = \"0.1.0\"\n"
+                     "[dependencies]\n"
+                     "dep = { url = \"../repo\", rev = "
+                     "\"0123456789abcdef0123456789abcdef01234567\" }\n"));
+  err[0] = '\0';
+  CHECK_EQ_INT(lang_manifest_load(tmp, &m, err, sizeof(err)), 0);
+  CHECK(strcmp(m.deps[0].git, "../repo") == 0);
+  CHECK(strcmp(m.deps[0].git_ref_kind, "rev") == 0);
+  lang_manifest_free(&m);
 
   CHECK(t_write_file(tmp, "lang.toml",
                      "name = \"ok_pkg\"\nversion = \"0.1.0\"\n"
                      "[dependencies]\ndep = { version = \"^1.0\" }\n"));
   err[0] = '\0';
+  CHECK_EQ_INT(lang_manifest_load(tmp, &m, err, sizeof(err)), 0);
+  CHECK_EQ_INT(m.n_deps, 1);
+  CHECK_EQ_INT(m.deps[0].source, LANG_PKG_DEP_REGISTRY);
+  CHECK(strcmp(m.deps[0].version_req, "^1.0") == 0);
+  CHECK(strcmp(m.deps[0].registry, "default") == 0);
+  lang_manifest_free(&m);
+
+  /* invalid git combinations */
+  CHECK(t_write_file(tmp, "lang.toml",
+                     "name = \"ok_pkg\"\nversion = \"0.1.0\"\n"
+                     "[dependencies]\n"
+                     "dep = { path = \"../a\", git = \"file:///x\" }\n"));
+  err[0] = '\0';
   CHECK(lang_manifest_load(tmp, &m, err, sizeof(err)) != 0);
-  CHECK_HAS(err, "unsupported dependency source");
+  CHECK_HAS(err, "cannot set both path and git");
+
+  CHECK(t_write_file(tmp, "lang.toml",
+                     "name = \"ok_pkg\"\nversion = \"0.1.0\"\n"
+                     "[dependencies]\n"
+                     "dep = { git = \"file:///x\", tag = \"a\", "
+                     "branch = \"b\" }\n"));
+  err[0] = '\0';
+  CHECK(lang_manifest_load(tmp, &m, err, sizeof(err)) != 0);
+  CHECK_HAS(err, "multiple git refs");
+
+  CHECK(t_write_file(tmp, "lang.toml",
+                     "name = \"ok_pkg\"\nversion = \"0.1.0\"\n"
+                     "[dependencies]\n"
+                     "dep = { path = \"../a\", branch = \"main\" }\n"));
+  err[0] = '\0';
+  CHECK(lang_manifest_load(tmp, &m, err, sizeof(err)) != 0);
+  CHECK_HAS(err, "git ref with a path");
 
   CHECK(t_write_file(tmp, "lang.toml",
                      "name = \"ok_pkg\"\nversion = \"0.1.0\"\n"
@@ -401,6 +449,95 @@ static void test_manifest_parse(void) {
   CHECK(strcmp(m.deps[0].path, "dep") == 0);
   lang_manifest_free(&m);
 
+  (void)t_rm_rf(tmp);
+}
+
+static void test_registry_manifest_and_semver(void) {
+  char tmp[] = "/tmp/lang_pkg_regmanifest_XXXXXX";
+  t_make_tmp(tmp);
+  CHECK(t_mkdir_p(tmp));
+  CHECK(t_write_file(tmp, "lang.toml",
+                     "name = \"regapp\"\nversion = \"0.1.0\"\n"
+                     "[dependencies]\n"
+                     "http = { version = \"^1.2\", registry = \"default\" }\n"
+                     "util = { version = \"~2.0.0\" }\n"));
+  LangManifest m;
+  char err[512];
+  CHECK_EQ_INT(lang_manifest_load(tmp, &m, err, sizeof(err)), 0);
+  CHECK_EQ_INT(m.n_deps, 2);
+  CHECK_EQ_INT(m.deps[0].source, LANG_PKG_DEP_REGISTRY);
+  CHECK(strcmp(m.deps[0].name, "http") == 0);
+  CHECK(strcmp(m.deps[0].version_req, "^1.2") == 0);
+  CHECK(m.deps[0].registry != NULL &&
+        strcmp(m.deps[0].registry, "default") == 0);
+  CHECK_EQ_INT(m.deps[1].source, LANG_PKG_DEP_REGISTRY);
+  CHECK(m.deps[1].registry != NULL &&
+        strcmp(m.deps[1].registry, "default") == 0);
+  lang_manifest_free(&m);
+
+  CHECK_EQ_INT(pkg_semver_satisfies("1.2.0", "^1.2"), 1);
+  CHECK_EQ_INT(pkg_semver_satisfies("1.9.9", "^1.2"), 1);
+  CHECK_EQ_INT(pkg_semver_satisfies("2.0.0", "^1.2"), 0);
+  CHECK_EQ_INT(pkg_semver_satisfies("0.2.5", "^0.2.3"), 1);
+  CHECK_EQ_INT(pkg_semver_satisfies("0.3.0", "^0.2.3"), 0);
+  CHECK_EQ_INT(pkg_semver_satisfies("1.2.9", "~1.2.3"), 1);
+  CHECK_EQ_INT(pkg_semver_satisfies("1.3.0", "~1.2.3"), 0);
+  CHECK_EQ_INT(pkg_semver_satisfies("1.5.0", ">=1.2.0, <2.0.0"), 1);
+  CHECK_EQ_INT(pkg_semver_satisfies("2.0.0", ">=1.2.0, <2.0.0"), 0);
+  CHECK_EQ_INT(pkg_semver_satisfies("1.2.3-beta.1", "^1.2.3"), 0);
+  CHECK_EQ_INT(pkg_semver_satisfies("1.2.3", "^"), -1);
+  CHECK_EQ_INT(pkg_semver_satisfies("1.2.3", "^^1.2.3"), -1);
+
+  /* invalid / contradictory dependency forms fail closed */
+  CHECK(t_write_file(tmp, "lang.toml",
+                     "name = \"regapp\"\nversion = \"0.1.0\"\n"
+                     "[dependencies]\n"
+                     "http = { version = \"not a semver\" }\n"));
+  err[0] = '\0';
+  CHECK_EQ_INT(lang_manifest_load(tmp, &m, err, sizeof(err)), -1);
+  CHECK_HAS(err, "invalid SemVer requirement");
+  CHECK(t_write_file(tmp, "lang.toml",
+                     "name = \"regapp\"\nversion = \"0.1.0\"\n"
+                     "[dependencies]\n"
+                     "http = { version = \"^1.0\", path = \"../http\" }\n"));
+  err[0] = '\0';
+  CHECK_EQ_INT(lang_manifest_load(tmp, &m, err, sizeof(err)), -1);
+  CHECK_HAS(err, "cannot combine version");
+  CHECK(t_write_file(tmp, "lang.toml",
+                     "name = \"regapp\"\nversion = \"0.1.0\"\n"
+                     "[dependencies]\n"
+                     "http = { registry = \"default\" }\n"));
+  err[0] = '\0';
+  CHECK_EQ_INT(lang_manifest_load(tmp, &m, err, sizeof(err)), -1);
+  CHECK_HAS(err, "sets registry without version");
+
+  /* git subpath is parsed and normalized; invalid forms fail closed */
+  CHECK(t_write_file(tmp, "lang.toml",
+                     "name = \"regapp\"\nversion = \"0.1.0\"\n"
+                     "[dependencies]\n"
+                     "glib = { git = \"file:///repo\", branch = \"main\", "
+                     "subpath = \"packages/./util\" }\n"));
+  err[0] = '\0';
+  CHECK_EQ_INT(lang_manifest_load(tmp, &m, err, sizeof(err)), 0);
+  CHECK_EQ_INT(m.n_deps, 1);
+  CHECK(m.deps[0].subpath != NULL &&
+        strcmp(m.deps[0].subpath, "packages/util") == 0);
+  lang_manifest_free(&m);
+  CHECK(t_write_file(tmp, "lang.toml",
+                     "name = \"regapp\"\nversion = \"0.1.0\"\n"
+                     "[dependencies]\n"
+                     "glib = { git = \"file:///repo\", "
+                     "subpath = \"../escape\" }\n"));
+  err[0] = '\0';
+  CHECK_EQ_INT(lang_manifest_load(tmp, &m, err, sizeof(err)), -1);
+  CHECK_HAS(err, "invalid git subpath");
+  CHECK(t_write_file(tmp, "lang.toml",
+                     "name = \"regapp\"\nversion = \"0.1.0\"\n"
+                     "[dependencies]\n"
+                     "lib = { path = \"../lib\", subpath = \"src\" }\n"));
+  err[0] = '\0';
+  CHECK_EQ_INT(lang_manifest_load(tmp, &m, err, sizeof(err)), -1);
+  CHECK_HAS(err, "subpath without git");
   (void)t_rm_rf(tmp);
 }
 
@@ -977,10 +1114,127 @@ static void test_lock_vendor_fetch_audit(void) {
   (void)t_rm_rf(tmp);
 }
 
+static void test_add_remove_update_path(void) {
+  char tmp[] = "/tmp/lang_pkg_edit_XXXXXX";
+  t_make_tmp(tmp);
+  char app[2048], lib[2048];
+  (void)snprintf(app, sizeof(app), "%s/app", tmp);
+  (void)snprintf(lib, sizeof(lib), "%s/lib", tmp);
+  CHECK(t_mkdir_p(app) && t_mkdir_p(lib));
+  CHECK(t_write_file(app, "lang.toml",
+                     "name = \"app\"\nversion = \"0.1.0\"\n"));
+  CHECK(t_write_file(app, "src/mod_00.lore", "fn main() {}\n"));
+  CHECK(t_write_file(lib, "lang.toml",
+                     "name = \"lib\"\nversion = \"0.2.0\"\n"));
+  CHECK(t_write_file(lib, "src/lib.lore", "pub fn x() -> i64 { return 1; }\n"));
+  Capture cap;
+  char *out = NULL;
+  char *err = NULL;
+  out = NULL;
+  err = NULL;
+  CHECK(cap_begin(&cap));
+  CHECK_EQ_INT(lang_pkg_add(app, "lib", "../lib", NULL, NULL, NULL, 1), 0);
+  cap_end(&cap, &out, &err);
+  CHECK_HAS(out, "\"schema_version\":1");
+  CHECK_HAS(out, "\"command\":\"pkg add\"");
+  CHECK_HAS(out, "\"ok\":true");
+  CHECK_HAS(out, "\"source\":\"path\"");
+  CHECK_HAS(out, "\"path\":\"../lib\"");
+  CHECK(out != NULL && strstr(out, "\"changed\":true") != NULL);
+  free(out);
+  free(err);
+  char manpath[4096];
+  (void)snprintf(manpath, sizeof(manpath), "%s/lang.toml", app);
+  char *man = t_read_file(manpath, NULL);
+  CHECK_HAS(man, "[dependencies]");
+  CHECK_HAS(man, "lib = { path = \"../lib\" }");
+  free(man);
+  char lockpath[4096];
+  (void)snprintf(lockpath, sizeof(lockpath), "%s/lang.lock", app);
+  char *lock = t_read_file(lockpath, NULL);
+  CHECK_HAS(lock, "[package.lib]");
+  CHECK_HAS(lock, "source = \"path\"");
+  free(lock);
+
+  /* duplicate add fails without changing manifest */
+  char *before = t_read_file(lockpath, NULL);
+  CHECK(before != NULL);
+  out = NULL;
+  err = NULL;
+  CHECK(cap_begin(&cap));
+  CHECK_EQ_INT(lang_pkg_add(app, "lib", "../lib", NULL, NULL, NULL, 1), 1);
+  cap_end(&cap, &out, &err);
+  CHECK_HAS(err, "already exists");
+  free(out);
+  free(err);
+  char *after = t_read_file(lockpath, NULL);
+  CHECK(after != NULL && strcmp(before, after) == 0);
+  free(before);
+  free(after);
+
+  /* invalid name/source usage fails */
+  CHECK(cap_begin(&cap));
+  CHECK_EQ_INT(lang_pkg_add(app, "BadName", "../lib", NULL, NULL, NULL, 0),
+               1);
+  cap_end(&cap, &out, &err);
+  CHECK_HAS(err, "invalid dependency name");
+  free(out);
+  free(err);
+  CHECK(cap_begin(&cap));
+  CHECK_EQ_INT(lang_pkg_add(app, "lib2", "../lib", "file:///x", NULL, NULL,
+                            0),
+               1);
+  cap_end(&cap, &out, &err);
+  CHECK_HAS(err, "exactly one of --path or --git");
+  free(out);
+  free(err);
+
+  /* update succeeds and is deterministic when unchanged */
+  out = NULL;
+  err = NULL;
+  CHECK(cap_begin(&cap));
+  CHECK_EQ_INT(lang_pkg_update(app, 1), 0);
+  cap_end(&cap, &out, &err);
+  CHECK_HAS(out, "\"command\":\"pkg update\"");
+  CHECK_HAS(out, "\"changed\":false");
+  free(out);
+  free(err);
+
+  /* remove rewrites manifest and lock */
+  out = NULL;
+  err = NULL;
+  CHECK(cap_begin(&cap));
+  CHECK_EQ_INT(lang_pkg_remove(app, "lib", 1), 0);
+  cap_end(&cap, &out, &err);
+  CHECK_HAS(out, "\"command\":\"pkg remove\"");
+  free(out);
+  free(err);
+  char *man2 = t_read_file(manpath, NULL);
+  CHECK(man2 != NULL && strstr(man2, "lib =") == NULL);
+  free(man2);
+  char *lock2 = t_read_file(lockpath, NULL);
+  CHECK(lock2 != NULL && strstr(lock2, "package.lib") == NULL);
+  free(lock2);
+
+  /* removing a missing dependency fails */
+  out = NULL;
+  err = NULL;
+  CHECK(cap_begin(&cap));
+  CHECK_EQ_INT(lang_pkg_remove(app, "lib", 0), 1);
+  cap_end(&cap, &out, &err);
+  CHECK_HAS(err, "not found");
+  free(out);
+  free(err);
+
+  (void)t_rm_rf(tmp);
+}
+
 int main(void) {
   test_manifest_parse();
+  test_registry_manifest_and_semver();
   test_graph_tree_and_cycle();
   test_lock_vendor_fetch_audit();
+  test_add_remove_update_path();
   printf("test_pkg: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

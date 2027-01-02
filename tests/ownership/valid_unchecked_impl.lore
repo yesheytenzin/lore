@@ -1,0 +1,9 @@
+// Unchecked marker impl remains checked for ordinary ownership/move rules.
+// expect-exit: 0
+struct Holder { n: i32, p: ptr[i32] }
+unchecked "tested invariant" requires 1 == 1 impl Send for Holder {}
+fn consume(move h: Holder) -> i32 { return h.n; }
+fn main() -> i32 {
+  Holder h = Holder(4, ptr_null[i32]());
+  return consume(move h);
+}

@@ -1,0 +1,4 @@
+// test: unused parameter warning
+// expect-lint: W0103
+fn helper(unused: i32) -> i32 { return 0; }
+fn main() -> i32 { return helper(1); }

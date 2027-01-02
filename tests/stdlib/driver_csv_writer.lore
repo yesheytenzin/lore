@@ -1,0 +1,116 @@
+import std::csv;
+import std::text;
+
+fn main() -> i32 {
+  // Default writer: comma delimiter, double-quote, LF; chunks stream per
+  // field/row and match the existing field formatter.
+  csv::CsvWriter w = csv::csv_writer_new();
+  assert(csv::csv_writer_delimiter(w) == 44u8);
+  assert(csv::csv_writer_quote(w) == 34u8);
+  assert(!csv::csv_writer_uses_crlf(w));
+  assert(csv::csv_writer_column(w) == 0);
+  assert(csv::csv_writer_row_count(w) == 0i64);
+  str out = "";
+  csv::CsvWriteResult r = csv::csv_writer_field(&mut w, "a");
+  assert(r.ok && r.code == csv::CSV_OK && r.chunk == "a" && r.column == 1 && r.row == 0i64);
+  out = str_concat(out, r.chunk);
+  r = csv::csv_writer_field(&mut w, "b,c");
+  assert(r.chunk == ",\"b,c\"" && r.column == 2);
+  out = str_concat(out, r.chunk);
+  r = csv::csv_writer_field(&mut w, "d\"e");
+  assert(r.chunk == ",\"d\"\"e\"" && r.column == 3);
+  out = str_concat(out, r.chunk);
+  r = csv::csv_writer_field(&mut w, "line\nbreak");
+  assert(r.chunk == ",\"line\nbreak\"" && r.column == 4);
+  out = str_concat(out, r.chunk);
+  r = csv::csv_writer_end_row(&mut w);
+  assert(r.ok && r.chunk == "\n" && r.column == 0 && r.row == 1i64);
+  out = str_concat(out, r.chunk);
+  r = csv::csv_writer_field(&mut w, "plain");
+  assert(r.chunk == "plain");
+  out = str_concat(out, r.chunk);
+  r = csv::csv_writer_field(&mut w, "");
+  assert(r.chunk == ",");
+  out = str_concat(out, r.chunk);
+  r = csv::csv_writer_end_row(&mut w);
+  out = str_concat(out, r.chunk);
+  assert(csv::csv_writer_end_row(&mut w).row == 3i64);
+  print_str(text::replace(out, "\n", "\\n"));
+  print_nl();
+  assert(csv::csv_writer_row_count(w) == 3i64);
+  assert(csv::csv_writer_column(w) == 0);
+  assert(csv::csv_writer_error(w) == csv::CSV_OK);
+
+  // Round-trip through the existing streaming reader.
+  assert(csv::row_count(out) == 2);
+  assert(csv::row_field(out, 0, 1) == "b,c");
+  assert(csv::row_field(out, 0, 2) == "d\"e");
+  assert(csv::row_field(out, 0, 3) == "line\nbreak");
+  assert(csv::row_field(out, 1, 1) == "");
+  str[3] row3 = ["a", "b,c", "d\"e"];
+  print_str(csv::format_row(&row3, 3));
+  print_nl();
+
+  // Configured delimiter/quote and CRLF row endings.
+  csv::CsvWriteInit init = csv::csv_writer_configured(59u8, 39u8, true);
+  assert(init.ok && init.code == csv::CSV_OK);
+  csv::CsvWriter cw = init.writer;
+  assert(csv::csv_writer_delimiter(cw) == 59u8);
+  assert(csv::csv_writer_quote(cw) == 39u8);
+  assert(csv::csv_writer_uses_crlf(cw));
+  str cout = "";
+  r = csv::csv_writer_field(&mut cw, "x");
+  assert(r.chunk == "x");
+  cout = str_concat(cout, r.chunk);
+  r = csv::csv_writer_field(&mut cw, "y;z");
+  assert(r.chunk == ";'y;z'");
+  cout = str_concat(cout, r.chunk);
+  r = csv::csv_writer_field(&mut cw, "it's");
+  assert(r.chunk == ";'it''s'");
+  cout = str_concat(cout, r.chunk);
+  r = csv::csv_writer_end_row(&mut cw);
+  assert(r.chunk == "\r\n" && r.row == 1i64);
+  cout = str_concat(cout, r.chunk);
+  printf_crlf_hex(cout);
+  print_nl();
+  assert(cout == "x;'y;z';'it''s'\r\n");
+  assert(str_len(cout) == 17usize);
+  print_i32(str_len(cout) as i32);
+  print_nl();
+
+  // Invalid configurations fail closed with sticky CSV_ERR_CONFIG.
+  csv::CsvWriteInit bad1 = csv::csv_writer_configured(10u8, 34u8, false);
+  assert(!bad1.ok && bad1.code == csv::CSV_ERR_CONFIG);
+  assert(csv::csv_writer_error(bad1.writer) == csv::CSV_ERR_CONFIG);
+  csv::CsvWriteResult br = csv::csv_writer_field(&mut bad1.writer, "x");
+  assert(!br.ok && br.code == csv::CSV_ERR_CONFIG && br.chunk == "");
+  csv::CsvWriteInit bad2 = csv::csv_writer_configured(44u8, 13u8, false);
+  assert(!bad2.ok && bad2.code == csv::CSV_ERR_CONFIG);
+  csv::CsvWriteInit bad3 = csv::csv_writer_configured(44u8, 44u8, false);
+  assert(!bad3.ok && bad3.code == csv::CSV_ERR_CONFIG);
+  assert(csv::csv_writer_end_row(&mut bad3.writer).code == csv::CSV_ERR_CONFIG);
+  print_bool(true);
+  print_nl();
+
+  // Empty row emits a bare terminator.
+  csv::CsvWriter ew = csv::csv_writer_new();
+  r = csv::csv_writer_end_row(&mut ew);
+  assert(r.chunk == "\n" && r.row == 1i64);
+  if r.chunk == "\n" {
+    print_str("empty-row-ok");
+  } else {
+    print_str("bad");
+  }
+  print_nl();
+  return 0;
+}
+
+fn printf_crlf_hex(s: str) {
+  // Confirm CRLF bytes exactly (0d 0a) after the single row.
+  usize n = str_len(s);
+  assert(n >= 2usize);
+  print_i32(s[n - 2usize] as i32);
+  print_str(",");
+  print_i32(s[n - 1usize] as i32);
+  print_str(":");
+}

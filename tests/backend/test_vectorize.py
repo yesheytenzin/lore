@@ -40,6 +40,7 @@ def compile_harness(tmp: Path) -> Path:
     cc = os.environ.get("CC", "cc")
     out = tmp / "direct_harness"
     sources = [HARNESS_SRC, SRC / "backend" / "direct_x64.c",
+               SRC / "backend" / "vector_loop.c",
                SRC / "backend" / "dwarf_line.c",
                SRC / "backend" / "dwarf_info.c",
                SRC / "backend" / "size_pass.c"]
@@ -184,7 +185,9 @@ def main() -> int:
         build_direct(src, exe, 1)
         check(run_ok(exe) == want, "f64 div/const output mismatch")
         asm = emit_asm(src, 1)
-        check("divpd" in asm and "unpcklpd" in asm and "movdqu" in asm,
+        check("divpd" in asm and
+              ("unpcklpd" in asm or "vpbroadcastq" in asm) and
+              "movdqu" in asm,
               "expected divpd + broadcast constant lowering")
         # -O2 partial 2x unroll is recognized as paired lanes (no tail).
         exe2 = tmp / "f64_div_o2"
@@ -499,9 +502,11 @@ def main() -> int:
                 check(vm_output(csrc) == want, f"{name}: VM mismatch")
             st = loop_stats(csrc)
             n = len(av)
+            avx = st.get("vector_avx2_loops", 0) > 0
+            lanes = 4 if avx else 2
             check(st.get("loops_vectorized") == 1 and
-                  st.get("vector_packed_elements") == n - n % 2 and
-                  st.get("vector_tail_elements") == n % 2,
+                  st.get("vector_packed_elements") == n - n % lanes and
+                  st.get("vector_tail_elements") == n % lanes,
                   f"{name} receipt: {st}")
 
         imax = (1 << 63) - 1
@@ -584,7 +589,10 @@ def main() -> int:
                        "a[i] - (b[i] - (a[i] * b[i]))",
                        lambda x, y: x - (y - x * y), ["pmuludq"])
             exact_case(f"{ty}_chain_nested", ty, sa, sb, nested_src, nested,
-                       ["pmuludq", "%xmm8", "%xmm9"])
+                       ["pmuludq"])
+        nested_asm = emit_asm(tmp / "i64_chain_nested.lore", 1)
+        check(re.search(r"%[xy]mm8", nested_asm) is not None,
+              "expected saved nested operand register")
         # VM traps on unsigned wrap-around; native code wraps (docs).
         ua = [(1 << 32) - 1 - v * 977 for v in range(17)]
         ub = [v * 65537 + 9 for v in range(17)]
@@ -713,6 +721,647 @@ def main() -> int:
               r.stdout == "1234", f"bounds trap ordering: {r!r}")
         check("movdqu" not in emit_asm(src, 1),
               "bounds trap loop must stay scalar")
+
+        # 8. Packed unary NEG / BITNOT: signed checked overflow, unsigned
+        # wrapping, f64 sign-bit flip, scalar tails and receipts.
+        ua = [v + 11 for v in range(17)]
+        ub = [0] * 17
+        exact_case("i32_unary_neg", "i32", [-1000 + v * 73 for v in range(17)],
+                   ub, "-a[i]", lambda x, _y: -x, ["psubq", "movmskpd"])
+        exact_case("i32_unary_bitnot", "i32",
+                   [-5000 + v * 91 for v in range(16)], ub[:16], "~a[i]",
+                   lambda x, _y: ~x, ["pcmpeqd", "pxor"])
+        exact_case("u32_unary_neg", "u32", ua, ub, "-a[i]",
+                   lambda x, _y: (-x) & 0xFFFFFFFF, ["psubq", "pand"])
+        exact_case("u32_unary_bitnot", "u32",
+                   [0xF0F00000 + v * 17 for v in range(17)], ub, "~a[i]",
+                   lambda x, _y: (~x) & 0xFFFFFFFF, ["pcmpeqd", "pxor"])
+        exact_case("i64_unary_neg", "i64",
+                   [(-1) ** v * (v * 123456789 + 7) for v in range(17)], ub,
+                   "-a[i]", lambda x, _y: -x, ["psubq", "movmskpd"])
+        exact_case("i64_unary_bitnot", "i64",
+                   [(-1) ** v * ((1 << 40) + v * 99991) for v in range(16)],
+                   ub[:16], "~a[i]", lambda x, _y: ~x,
+                   ["pcmpeqd", "pxor"])
+        exact_case("u64_unary_neg", "u64",
+                   [(1 << 50) + v * 1234567 for v in range(17)], ub, "-a[i]",
+                   lambda x, _y: (-x) & 0xFFFFFFFFFFFFFFFF,
+                   ["psubq", "pxor"])
+        exact_case("u64_unary_bitnot", "u64",
+                   [(1 << 52) + v * 7654321 for v in range(17)], ub, "~a[i]",
+                   lambda x, _y: (~x) & 0xFFFFFFFFFFFFFFFF,
+                   ["pcmpeqd", "pxor"])
+        # Signed unary NEG traps R0002 in packed lanes and the scalar tail.
+        for pos in (2, 3, 16):
+            av = [v + 1 for v in range(17)]
+            av[pos] = -(1 << 31)
+            trap_case(f"i32_unary_neg_trap_{pos}", "i32", av, ub,
+                      "a[i] = -a[i];", 1)
+        av = [v + 1 for v in range(16)]
+        av[5] = -(1 << 31)
+        trap_case("i32_dead_neg_trap", "i32", av, [2] * 16,
+                  "i32 t = -a[i]; a[i] = b[i];", 0)
+        for pos in (1, 16):
+            name = f"i64_unary_neg_trap_{pos}"
+            csrc = tmp / f"{name}.lore"
+            av = [v + 1 for v in range(17)]
+            csrc.write_text(
+                "fn main() -> i32 {\n"
+                "  i64[17] a = [" + ", ".join(map(str, av)) + "];\n"
+                f"  a[{pos}] = -9223372036854775807 - 1;\n"
+                "  i32 i = 0;\n"
+                "  while i < 17 {\n"
+                "    a[i] = -a[i];\n"
+                "    i = i + 1;\n"
+                "  }\n"
+                "  print_i64(a[0]); print_nl();\n"
+                "  return 0;\n"
+                "}\n")
+            vres = run([str(LANG), "run", str(csrc)])
+            check(vres.returncode == 101 and "R0002" in vres.stderr and
+                  vres.stdout == "", f"{name} vm trap: {vres!r}")
+            for opt in (0, 1, 2):
+                cexe = tmp / f"{name}_o{opt}"
+                build_direct(csrc, cexe, opt)
+                got = run([str(cexe)])
+                check(got.returncode == 101 and "R0002" in got.stderr and
+                      got.stdout == "", f"{name} O{opt} trap: {got!r}")
+            check(loop_stats(csrc).get("loops_vectorized") == 1,
+                  f"{name}: expected vectorized loop")
+        # f64 NEG flips the sign bit with packed XOR on 16 lanes + 1 tail.
+        src = tmp / "f64_unary_neg.lore"
+        svals = ["1.0", "-2.0", "0.0", "3.0", "-4.0", "5.0", "-6.0", "7.0",
+                 "-8.0", "9.0", "-10.0", "11.0", "-12.0", "13.0", "-14.0",
+                 "15.0", "-16.0"]
+        src.write_text(
+            "fn main() -> i32 {\n"
+            f"  f64[17] a = {f64_literal_list(svals)};\n"
+            "  i32 i = 0;\n"
+            "  while i < 17 {\n"
+            "    a[i] = -a[i];\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  i32 k = 0;\n"
+            "  while k < 17 {\n"
+            "    print_i64(a[k] as i64); print_nl();\n"
+            "    k = k + 1;\n"
+            "  }\n"
+            "  return 0;\n"
+            "}\n")
+        want = vm_output(src)
+        for opt in (0, 1, 2):
+            exe = tmp / f"f64_unary_neg_o{opt}"
+            build_direct(src, exe, opt)
+            check(run_ok(exe) == want,
+                  f"f64 unary neg O{opt} output mismatch")
+        asm = emit_asm(src, 1)
+        check("pxor" in asm and
+              ("unpcklpd" in asm or "vpbroadcastq" in asm) and
+              "movdqu" in asm,
+              "expected packed f64 neg sign-mask lowering")
+        st = loop_stats(src)
+        check(st.get("loops_vectorized") == 1 and
+              st.get("vector_packed_elements") == 16 and
+              st.get("vector_tail_elements") == 1,
+              f"f64 unary neg receipt: {st}")
+
+        # 9. Constant broadcast stores (additional SSE2 packed op) for i32
+        # and f64 with odd tails, exact receipts and deterministic ELF.
+        src = tmp / "const_fill.lore"
+        src.write_text(
+            "fn main() -> i32 {\n"
+            "  i32[17] a = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];\n"
+            "  i32 i = 0;\n"
+            "  while i < 17 { a[i] = 7; i = i + 1; }\n"
+            "  f64[17] b = [1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,1.0,"
+            "1.0,1.0,1.0,1.0,1.0,1.0,1.0];\n"
+            "  i32 j = 0;\n"
+            "  while j < 17 { b[j] = 2.5; j = j + 1; }\n"
+            "  i32 k = 0;\n"
+            "  while k < 17 {\n"
+            "    print_i32(a[k]); print_nl();\n"
+            "    print_i32(b[k] as i32); print_nl();\n"
+            "    k = k + 1;\n"
+            "  }\n"
+            "  return 0;\n"
+            "}\n")
+        want = vm_output(src)
+        for opt in (0, 1, 2):
+            exe = tmp / f"const_fill_o{opt}"
+            build_direct(src, exe, opt)
+            check(run_ok(exe) == want, f"const fill O{opt} output mismatch")
+        asm = emit_asm(src, 1)
+        bcast = re.findall(r"\b(?:unpcklpd|vpbroadcastq)\b", asm)
+        check(len(bcast) >= 2 and asm.count("movdqu") >= 2,
+              "expected packed constant splat lowering")
+        st = loop_stats(src)
+        check(st.get("loops_vectorized") == 2 and
+              st.get("vector_packed_elements") == 32 and
+              st.get("vector_tail_elements") == 2 and
+              st.get("vector_loop_bytes", 0) > 0,
+              f"const fill receipt mismatch: {st}")
+        e1 = tmp / "const_fill.e1"
+        e2 = tmp / "const_fill.e2"
+        for out in (e1, e2):
+            rr = run([str(harness), "emit-exe-stats", str(src), str(out), "1"])
+            check(rr.returncode == 0, rr.stderr)
+        check(e1.read_bytes() == e2.read_bytes(),
+              "const fill ELF not deterministic")
+
+        # 10. AVX2 runtime dispatch, deterministic receipts, explicit ISA
+        # override (LANG_X64_VECTOR_ISA) and non-AVX2 SSE2 fallback.
+        def env_run(cmd, extra):
+            env = dict(os.environ)
+            env.update(extra)
+            return run(cmd, env=env)
+
+        dispatch = tmp / "dispatch.lore"
+        dispatch.write_text(
+            "fn main() -> i32 {\n"
+            "  i32[16] a = [" + ",".join(str(i + 1) for i in range(16)) + "];\n"
+            "  i32[16] b = [" + ",".join(str(3 * (i + 1)) for i in range(16)) + "];\n"
+            "  f64[16] x = [" + ",".join(f"{i + 1}.5" for i in range(16)) + "];\n"
+            "  f64[16] y = [" + ",".join(f"{i + 2}.25" for i in range(16)) + "];\n"
+            "  i32 i = 0;\n"
+            "  while i < 16 { a[i] = a[i] + b[i]; i = i + 1; }\n"
+            "  i32 j = 0;\n"
+            "  while j < 16 { x[j] = x[j] * y[j]; j = j + 1; }\n"
+            "  i32 k = 0;\n"
+            "  while k < 16 { print_i32(a[k]); print_nl(); "
+            "print_i32(x[k] as i32); print_nl(); k = k + 1; }\n"
+            "  return 0;\n"
+            "}\n")
+        dispatch_want = vm_output(dispatch)
+
+        def stats_env(csrc, tag, extra):
+            env = dict(os.environ)
+            env.update(extra)
+            out = tmp / f"{csrc.stem}.{tag}.exe"
+            r = run([str(harness), "emit-exe-stats", str(csrc), str(out), "1"],
+                    env=env)
+            if r.returncode == 0 and out.exists():
+                out.chmod(0o755)
+            return r, out
+
+        def asm_env(csrc, extra):
+            env = dict(os.environ)
+            env.update(extra)
+            return run([str(harness), "emit-asm", str(csrc), "1"], env=env)
+
+        r_auto, out_auto = stats_env(dispatch, "auto", {"LANG_X64_VECTOR_ISA": "auto"})
+        check(r_auto.returncode == 0, r_auto.stderr)
+        st_auto = parse_kv(r_auto.stdout)
+        host_avx2 = st_auto.get("vector_avx2_loops", 0) > 0
+        check(st_auto.get("loops_vectorized") == 2,
+              f"dispatch auto receipt: {st_auto}")
+        check(run_ok(out_auto) == dispatch_want,
+              "dispatch auto output mismatch")
+        if host_avx2:
+            check(st_auto.get("vector_avx2_loops") == 2 and
+                  st_auto.get("vector_avx2_packed_elements") == 32 and
+                  st_auto.get("vector_avx2_loop_bytes", 0) > 0,
+                  f"dispatch avx2 receipt: {st_auto}")
+            check(st_auto.get("vector_tail_elements") == 0,
+                  f"dispatch avx2 tail receipt: {st_auto}")
+        r_auto2, out_auto2 = stats_env(dispatch, "auto2", {"LANG_X64_VECTOR_ISA": "auto"})
+        check(r_auto2.returncode == 0 and r_auto2.stdout == r_auto.stdout and
+              out_auto2.read_bytes() == out_auto.read_bytes(),
+              "auto vector stats/ELF not deterministic")
+        asm_auto = asm_env(dispatch, {"LANG_X64_VECTOR_ISA": "auto"})
+        check(asm_auto.returncode == 0, asm_auto.stderr)
+        if host_avx2:
+            check("vmovdqu" in asm_auto.stdout and
+                  "vpbroadcastq" in asm_auto.stdout and
+                  "vpaddq" in asm_auto.stdout and
+                  "vmulpd" in asm_auto.stdout,
+                  "expected VEX/AVX2 packed instructions")
+        else:
+            check("vmovdqu" not in asm_auto.stdout and
+                  "vpbroadcastq" not in asm_auto.stdout,
+                  "non-AVX2 host emitted VEX instructions")
+
+        # Forced SSE2 fallback is deterministic, executes identically, and
+        # records zero AVX2 receipts.
+        r_sse, out_sse = stats_env(dispatch, "sse2",
+                                   {"LANG_X64_VECTOR_ISA": "sse2"})
+        check(r_sse.returncode == 0, r_sse.stderr)
+        st_sse = parse_kv(r_sse.stdout)
+        check(st_sse.get("loops_vectorized") == 2 and
+              st_sse.get("vector_avx2_loops") == 0 and
+              st_sse.get("vector_avx2_packed_elements") == 0 and
+              st_sse.get("vector_avx2_loop_bytes") == 0 and
+              st_sse.get("vector_packed_elements") == 32,
+              f"forced SSE2 receipt: {st_sse}")
+        check(run_ok(out_sse) == dispatch_want,
+              "forced SSE2 output mismatch")
+        asm_sse = asm_env(dispatch, {"LANG_X64_VECTOR_ISA": "sse2"})
+        check(asm_sse.returncode == 0, asm_sse.stderr)
+        for tok in ("vmovdqu", "vpbroadcastq", "vpaddq", "vaddpd", "vmulpd"):
+            check(tok not in asm_sse.stdout,
+                  f"forced SSE2 emitted {tok}")
+        check("movdqu" in asm_sse.stdout and "mulpd" in asm_sse.stdout and
+              "paddq" in asm_sse.stdout,
+              "forced SSE2 did not emit baseline packed instructions")
+        r_sse2, out_sse2 = stats_env(dispatch, "sse2_b",
+                                     {"LANG_X64_VECTOR_ISA": "sse2"})
+        check(r_sse2.returncode == 0 and r_sse2.stdout == r_sse.stdout and
+              out_sse2.read_bytes() == out_sse.read_bytes(),
+              "forced SSE2 stats/ELF not deterministic")
+
+        # Explicit avx2 override succeeds only when the host supports it;
+        # otherwise it fails closed with E0000 (never emits illegal code).
+        r_avx, out_avx = stats_env(dispatch, "avx2",
+                                   {"LANG_X64_VECTOR_ISA": "avx2"})
+        if host_avx2:
+            check(r_avx.returncode == 0, r_avx.stderr)
+            st_avx = parse_kv(r_avx.stdout)
+            check(st_avx.get("vector_avx2_loops") == 2,
+                  f"forced AVX2 receipt: {st_avx}")
+            check(run_ok(out_avx) == dispatch_want,
+                  "forced AVX2 output mismatch")
+            check(out_avx.read_bytes() == out_auto.read_bytes(),
+                  "forced AVX2 ELF differs from auto AVX2")
+        else:
+            check(r_avx.returncode != 0 and "E0000" in r_avx.stderr,
+                  f"unsupported forced AVX2 must fail loudly: {r_avx!r}")
+
+        # Invalid ISA selector fails loudly.
+        r_bad, _ = stats_env(dispatch, "bad",
+                             {"LANG_X64_VECTOR_ISA": "bogus-isa"})
+        check(r_bad.returncode != 0 and "E0000" in r_bad.stderr and
+              "LANG_X64_VECTOR_ISA" in r_bad.stderr,
+              f"invalid ISA selector must fail loudly: {r_bad!r}")
+
+        # Min-size stats expose the same AVX2/fallback receipts.
+        env_ms = dict(os.environ)
+        env_ms["DIRECT_MINSIZE_STATS"] = "1"
+        env_ms["LANG_X64_VECTOR_ISA"] = "sse2"
+        ms_out = tmp / "dispatch.min"
+        r_ms = run([str(harness), "emit-exe-min", str(dispatch),
+                    str(ms_out), "1"], env=env_ms)
+        check(r_ms.returncode == 0, r_ms.stderr)
+        mst = parse_kv(r_ms.stdout)
+        check(mst.get("loops_vectorized") == 2 and
+              mst.get("vector_avx2_loops") == 0,
+              f"min-size forced SSE2 receipt: {mst}")
+
+        # 11. AVX2 packed comparisons (i32/i64/f64 EQ/NE/LT/LE/GT/GE) with
+        # odd scalar tails, bool array results and VM parity.  SSE2 hosts
+        # fall back to the exact scalar loop (no compare vectorization).
+        def compare_case(name, ty, op, av, bv, expect_asm, want_trap=None,
+                         body_expr=None):
+            n = len(av)
+            if ty == "f64":
+                al = ", ".join(av)
+                bl = ", ".join(bv)
+            else:
+                al = ", ".join(str(x) for x in av)
+                bl = ", ".join(str(x) for x in bv)
+            csrc = tmp / f"cmp_{name}.lore"
+            csrc.write_text(
+                "fn main() -> i32 {\n"
+                f"  {ty}[{n}] a = [{al}];\n"
+                f"  {ty}[{n}] b = [{bl}];\n"
+                f"  bool[{n}] c = [" + ",".join(["false"] * n) + "];\n"
+                "  i32 i = 0;\n"
+                f"  while i < {n} {{\n"
+                f"    c[i] = {body_expr if body_expr else f'a[i] {op} b[i]'};\n"
+                "    i = i + 1;\n"
+                "  }\n"
+                "  i32 k = 0;\n"
+                f"  while k < {n} {{\n"
+                "    if c[k] { print_i32(1); } else { print_i32(0); }\n"
+                "    print_nl();\n"
+                "    k = k + 1;\n"
+                "  }\n"
+                "  return 0;\n"
+                "}\n")
+            vm = run([str(LANG), "run", str(csrc)])
+            if want_trap is not None:
+                check(vm.returncode == want_trap and "R0002" in vm.stderr,
+                      f"{name}: VM trap mismatch: {vm!r}")
+            else:
+                check(vm.returncode == 0, f"{name}: VM failed: {vm!r}")
+            for opt in (0, 1):
+                exe = tmp / f"cmp_{name}_o{opt}"
+                build_direct(csrc, exe, opt)
+                got = run([str(exe)])
+                check((got.returncode, got.stdout, tuple(
+                    re.findall(r"R\d{4}", got.stderr))) ==
+                      (vm.returncode, vm.stdout, tuple(
+                          re.findall(r"R\d{4}", vm.stderr))),
+                      f"{name} O{opt} mismatch: {got!r} vs {vm!r}")
+            r_a, out_a = stats_env(csrc, "auto", {"LANG_X64_VECTOR_ISA": "auto"})
+            check(r_a.returncode == 0, r_a.stderr)
+            st_a = parse_kv(r_a.stdout)
+            if want_trap is None:
+                check(run_ok(out_a) == vm.stdout,
+                      f"{name}: auto executable mismatch")
+            else:
+                got_a = run([str(out_a)])
+                check(got_a.returncode == want_trap and
+                      "R0002" in got_a.stderr,
+                      f"{name}: auto trap mismatch: {got_a!r}")
+            r_s, out_s = stats_env(csrc, "sse2",
+                                   {"LANG_X64_VECTOR_ISA": "sse2"})
+            check(r_s.returncode == 0, r_s.stderr)
+            st_s = parse_kv(r_s.stdout)
+            check(st_s.get("loops_vectorized") == 0 and
+                  st_s.get("vector_avx2_loops") == 0,
+                  f"{name}: SSE2 compare must stay scalar: {st_s}")
+            if want_trap is None:
+                check(run_ok(out_s) == vm.stdout,
+                      f"{name}: SSE2 compare output mismatch")
+            else:
+                got_s = run([str(out_s)])
+                check(got_s.returncode == want_trap and
+                      "R0002" in got_s.stderr,
+                      f"{name}: SSE2 trap mismatch: {got_s!r}")
+            if host_avx2:
+                check(st_a.get("loops_vectorized") == 1 and
+                      st_a.get("vector_avx2_loops") == 1 and
+                      st_a.get("vector_packed_elements") == n - n % 4 and
+                      st_a.get("vector_tail_elements") == n % 4,
+                      f"{name}: AVX2 compare receipt: {st_a}")
+                aa = asm_env(csrc, {"LANG_X64_VECTOR_ISA": "auto"})
+                check(aa.returncode == 0, aa.stderr)
+                check(expect_asm in aa.stdout,
+                      f"{name}: expected {expect_asm} lowering")
+                as_s = asm_env(csrc, {"LANG_X64_VECTOR_ISA": "sse2"})
+                check(as_s.returncode == 0, as_s.stderr)
+                check(expect_asm not in as_s.stdout,
+                      f"{name}: SSE2 must not emit {expect_asm}")
+            else:
+                check(st_a.get("loops_vectorized") == 0 and
+                      st_a.get("vector_avx2_loops") == 0,
+                      f"{name}: non-AVX2 host must fall back scalar: {st_a}")
+
+        i32a = [1, 5, 3, 9, 2, 7, 4, 8, 0, 6, 10, -1, 12, 15, 14, 13, 11]
+        i32b = [2, 4, 3, 10, 2, 6, 8, 7, 1, 5, 10, -2, 13, 14, 15, 12, 11]
+        i64a = [1, 5, 3, 9000000000, 2, 7, 4, 8, 0, 6, 10, -1, 12, 15,
+                14, 13, -11]
+        i64b = [2, 4, 3, 10000000000, 2, 6, 8, 7, 1, 5, 10, -2, 13, 14,
+                15, 12, -12]
+        f64a = ["1.0", "-5.5", "3.0", "9.25", "2.0", "7.0", "4.0", "-8.0",
+                "0.0", "6.0", "10.0", "-1.5", "12.0", "15.0", "14.0",
+                "13.0", "11.0"]
+        f64b = ["2.0", "-4.5", "3.0", "10.5", "2.0", "6.0", "8.0", "-7.0",
+                "1.0", "5.0", "10.0", "-2.5", "13.0", "14.0", "15.0",
+                "12.0", "11.0"]
+        for op, tag in (("<", "lt"), ("<=", "le"), (">", "gt"),
+                        (">=", "ge"), ("==", "eq"), ("!=", "ne")):
+            compare_case(f"i32_{tag}", "i32", op, i32a, i32b,
+                         "vpcmpgtq" if tag in ("lt", "le", "gt", "ge")
+                         else "vpcmpeqq")
+            compare_case(f"i64_{tag}", "i64", op, i64a, i64b,
+                         "vpcmpgtq" if tag in ("lt", "le", "gt", "ge")
+                         else "vpcmpeqq")
+            compare_case(f"f64_{tag}", "f64", op, f64a, f64b, "vcmppd")
+        # Tail sizes 2 and 3 for AVX2 4-lane loops.
+        for n, tag in ((18, "n18"), (19, "n19")):
+            av = i32a[:16] + [5 + i for i in range(n - 16)]
+            bv = i32b[:16] + [6 + i for i in range(n - 16)]
+            compare_case(f"i32_lt_{tag}", "i32", "<", av, bv, "vpcmpgtq")
+            if host_avx2:
+                st_tail = parse_kv(stats_env(
+                    tmp / f"cmp_i32_lt_{tag}.lore", "auto", {"LANG_X64_VECTOR_ISA": "auto"})[0].stdout)
+                check(st_tail.get("vector_tail_elements") == n % 4,
+                      f"{tag}: tail receipt mismatch: {st_tail}")
+        # Trapping arithmetic inside a comparison operand still traps R0002
+        # in packed lanes and scalar tails.
+        for pos in (3, 16):
+            ta = [1] * 17
+            taut = [2] * 17
+            ta[pos] = (1 << 31) - 1
+            taut[pos] = 1
+            compare_case(f"i32_compare_trap_{pos}", "i32", ">", ta, taut,
+                         "vpcmpgtq", want_trap=101,
+                         body_expr="(a[i] + b[i]) > 0")
+
+        # 12. AVX2 f64 comparison NaN semantics (ordered EQ/LT/LE/GT/GE,
+        # unordered NE) match scalar ucomisd and the VM on both ISA paths.
+        nan_src = tmp / "cmp_f64_nan.lore"
+        nan_ops = (("lt", "<"), ("eq", "=="), ("ne", "!="), ("ge", ">="))
+        nan_code = [
+            "fn main() -> i32 {",
+            "  f64 z = 0.0;",
+            "  f64[16] n = [" + ",".join(["z / z"] * 16) + "];",
+            "  f64[16] a = [" + ",".join(["0.0"] * 16) + "];",
+        ]
+        for nm, _op in nan_ops:
+            nan_code.append("  bool[16] " + nm + " = [" +
+                            ",".join(["false"] * 16) + "];")
+        for idx, (nm, op) in enumerate(nan_ops):
+            nan_code += [
+                f"  i32 i{idx} = 0;",
+                f"  while i{idx} < 16 {{",
+                f"    {nm}[i{idx}] = n[i{idx}] {op} a[i{idx}];",
+                f"    i{idx} = i{idx} + 1;",
+                "  }",
+            ]
+        nan_code += [
+            "  i32 k = 0;",
+            "  while k < 16 {",
+        ]
+        for nm, _op in nan_ops:
+            nan_code.append(
+                f"    if {nm}[k] {{ print_i32(1); }} else {{ print_i32(0); }}")
+        nan_code += [
+            "    print_nl();",
+            "    k = k + 1;",
+            "  }",
+            "  return 0;",
+            "}",
+        ]
+        nan_src.write_text("\n".join(nan_code) + "\n")
+        nan_vm = vm_output(nan_src).splitlines()
+        check(all(line == "0010" for line in nan_vm) and len(nan_vm) == 16,
+              f"f64 NaN VM compare semantics: {nan_vm}")
+        for tag, extra in (("auto", {"LANG_X64_VECTOR_ISA": "auto"}),
+                           ("sse2", {"LANG_X64_VECTOR_ISA": "sse2"})):
+            rr, oo = stats_env(nan_src, tag, extra)
+            check(rr.returncode == 0, rr.stderr)
+            check(run_ok(oo) == "\n".join(nan_vm) + "\n",
+                  f"f64 NaN {tag} compare mismatch")
+            stn = parse_kv(rr.stdout)
+            if host_avx2 and tag == "auto":
+                check(stn.get("vector_avx2_loops") == 4 and
+                      stn.get("loops_vectorized") == 4,
+                      f"f64 NaN AVX2 compare receipt: {stn}")
+                an = asm_env(nan_src, extra)
+                check(an.returncode == 0 and an.stdout.count("vcmppd") >= 4,
+                      "expected packed f64 NaN vcmppd lowering")
+            else:
+                check(stn.get("vector_avx2_loops") == 0,
+                      f"f64 NaN {tag} unexpected AVX2 receipt: {stn}")
+
+        # 13. Packed AVX2 integer min/max reductions, scalar tails, exact
+        # receipts, forced-SSE2 scalar fallback and non-associative f64
+        # reductions staying scalar.
+        red_types = {
+            "i32": ("print_i32", 17, "-7", "9",
+                    [3, 1, 4, -1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3, -7],
+                    "100", "-100"),
+            "u32": ("print_u32", 17, "1", "4294967200",
+                    [3, 1, 4294967200, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9,
+                     3, 4000000000],
+                    "100u32", "0u32"),
+            "i64": ("print_i64", 17, "-7", "4000000000000000000",
+                    [3, 1, 4000000000000000000, -1, 5, 9, 2, 6, 5, 3, 5,
+                     9, 2, 6, 5, 3, -7],
+                    "100", "-100"),
+            "u64": ("print_u64", 17, "1", "18446744073709551600",
+                    [3, 1, 18446744073709551600, 1, 5, 9, 2, 6, 5, 3, 5,
+                     8, 9, 7, 9, 3, 4000000000000000000],
+                    "100u64", "0u64"),
+        }
+        for ty, (pfn, n, minv, maxv, vals, min_init, max_init) in red_types.items():
+            lit = ", ".join(str(v) + ty for v in vals)
+            rsrc = tmp / f"reduce_{ty}.lore"
+            rsrc.write_text(
+                "fn main() -> i32 {\n"
+                f"  {ty}[{n}] a = [{lit}];\n"
+                f"  {ty} mn = {min_init};\n"
+                "  i32 i = 0;\n"
+                f"  while i < {n} {{\n"
+                "    if a[i] < mn { mn = a[i]; }\n"
+                "    i = i + 1;\n"
+                "  }\n"
+                f"  {ty} mx = {max_init};\n"
+                "  i32 j = 0;\n"
+                f"  while j < {n} {{\n"
+                "    if a[j] > mx { mx = a[j]; }\n"
+                "    j = j + 1;\n"
+                "  }\n"
+                f"  {pfn}(mn); print_nl();\n"
+                f"  {pfn}(mx); print_nl();\n"
+                "  return 0;\n"
+                "}\n")
+            want = f"{minv}\n{maxv}\n"
+            check(vm_output(rsrc) == want, f"reduction {ty}: VM output")
+            for opt in (0, 1, 2):
+                rexe = tmp / f"reduce_{ty}_o{opt}"
+                build_direct(rsrc, rexe, opt)
+                check(run_ok(rexe) == want,
+                      f"reduction {ty} O{opt} output mismatch")
+            r_auto, o_auto = stats_env(rsrc, "auto",
+                                       {"LANG_X64_VECTOR_ISA": "auto"})
+            check(r_auto.returncode == 0, r_auto.stderr)
+            st_red = parse_kv(r_auto.stdout)
+            r_sse, o_sse = stats_env(rsrc, "sse2",
+                                     {"LANG_X64_VECTOR_ISA": "sse2"})
+            check(r_sse.returncode == 0, r_sse.stderr)
+            check(run_ok(o_auto) == want and run_ok(o_sse) == want,
+                  f"reduction {ty}: auto/sse2 output mismatch")
+            st_red_sse = parse_kv(r_sse.stdout)
+            check(st_red_sse.get("loops_vectorized") == 0 and
+                  st_red_sse.get("vector_avx2_loops") == 0 and
+                  st_red_sse.get("vector_reduction_loops") == 0 and
+                  st_red_sse.get("vector_reduction_elements") == 0,
+                  f"reduction {ty}: SSE2 must stay scalar: {st_red_sse}")
+            if host_avx2:
+                check(st_red.get("loops_vectorized") == 2 and
+                      st_red.get("vector_avx2_loops") == 2 and
+                      st_red.get("vector_packed_elements") == 32 and
+                      st_red.get("vector_tail_elements") == 2 and
+                      st_red.get("vector_reduction_loops") == 2 and
+                      st_red.get("vector_reduction_elements") == 34,
+                      f"reduction {ty}: AVX2 receipt: {st_red}")
+                ra = asm_env(rsrc, {"LANG_X64_VECTOR_ISA": "auto"})
+                check(ra.returncode == 0, ra.stderr)
+                for tok in ("vpcmpgtq", "vpandn", "vextracti128",
+                            "vpextrq"):
+                    check(tok in ra.stdout,
+                          f"reduction {ty}: expected {tok} lowering")
+                ras = asm_env(rsrc, {"LANG_X64_VECTOR_ISA": "sse2"})
+                check(ras.returncode == 0, ras.stderr)
+                check("vpcmpgtq" not in ras.stdout and
+                      "vextracti128" not in ras.stdout,
+                      f"reduction {ty}: SSE2 emitted AVX2 instructions")
+            else:
+                check(st_red.get("loops_vectorized") == 0 and
+                      st_red.get("vector_reduction_loops") == 0,
+                      f"reduction {ty}: non-AVX2 host must fall back: {st_red}")
+
+        # Condition orientation (m > a[i] / m < a[i]) and <= / >= forms.
+        orient = tmp / "reduce_orient.lore"
+        orient.write_text(
+            "fn main() -> i32 {\n"
+            "  i32[17] a = [3,1,4,1,5,9,2,6,5,3,5,8,9,7,9,3,-7];\n"
+            "  i32 mn = 100;\n  i32 i = 0;\n"
+            "  while i < 17 { if mn > a[i] { mn = a[i]; } i = i + 1; }\n"
+            "  i32 mx = -100;\n  i32 j = 0;\n"
+            "  while j < 17 { if mx < a[j] { mx = a[j]; } j = j + 1; }\n"
+            "  i32 mn2 = 100;\n  i32 k = 0;\n"
+            "  while k < 17 { if a[k] <= mn2 { mn2 = a[k]; } k = k + 1; }\n"
+            "  i32 mx2 = -100;\n  i32 q = 0;\n"
+            "  while q < 17 { if mx2 <= a[q] { mx2 = a[q]; } q = q + 1; }\n"
+            "  print_i32(mn); print_nl(); print_i32(mx); print_nl();\n"
+            "  print_i32(mn2); print_nl(); print_i32(mx2); print_nl();\n"
+            "  return 0;\n}\n")
+        owant = vm_output(orient)
+        check(owant == "-7\n9\n-7\n9\n", f"orient VM: {owant!r}")
+        for opt in (0, 1, 2):
+            oexe = tmp / f"reduce_orient_o{opt}"
+            build_direct(orient, oexe, opt)
+            check(run_ok(oexe) == owant,
+                  f"orient O{opt} output mismatch")
+        if host_avx2:
+            ost = parse_kv(stats_env(orient, "auto",
+                                     {"LANG_X64_VECTOR_ISA": "auto"})[0].stdout)
+            check(ost.get("vector_reduction_loops") == 4 and
+                  ost.get("vector_reduction_elements") == 68,
+                  f"orient reduction receipt: {ost}")
+
+        # Tail sizes 2/3 vectorize on AVX2; below four stays scalar.
+        for n, tail in ((18, 2), (19, 3)):
+            ts = tmp / f"reduce_tail{n}.lore"
+            vals = [str(v) for v in range(n)]
+            ts.write_text(
+                "fn main() -> i32 {\n"
+                f"  i32[{n}] a = [{', '.join(vals)}];\n"
+                "  i32 mn = 999;\n  i32 i = 0;\n"
+                f"  while i < {n} {{ if a[i] < mn {{ mn = a[i]; }} i = i + 1; }}\n"
+                "  print_i32(mn); print_nl();\n  return 0;\n}\n")
+            tst = parse_kv(stats_env(ts, "auto",
+                                     {"LANG_X64_VECTOR_ISA": "auto"})[0].stdout)
+            if host_avx2:
+                check(tst.get("vector_reduction_loops") == 1 and
+                      tst.get("vector_tail_elements") == tail,
+                      f"reduce tail{n} receipt: {tst}")
+        small = tmp / "reduce_small.lore"
+        small.write_text(
+            "fn main() -> i32 {\n"
+            "  i32[3] a = [7,2,9];\n  i32 mn = 100;\n  i32 i = 0;\n"
+            "  while i < 3 { if a[i] < mn { mn = a[i]; } i = i + 1; }\n"
+            "  print_i32(mn); print_nl();\n  return 0;\n}\n")
+        check(vm_output(small) == "2\n", "small reduction VM output")
+        sst = parse_kv(stats_env(small, "auto",
+                                 {"LANG_X64_VECTOR_ISA": "auto"})[0].stdout)
+        check(sst.get("loops_vectorized") == 0 and
+              sst.get("vector_reduction_loops") == 0,
+              f"count<4 reduction must stay scalar: {sst}")
+
+        # ARRAY_MIN/MAX: runtime determinism and min-size receipts.
+        if host_avx2:
+            msred = tmp / "reduce_min_size.lore"
+            msred.write_text((tmp / "reduce_i32.lore").read_text())
+            env_mr = dict(os.environ)
+            env_mr["DIRECT_MINSIZE_STATS"] = "1"
+            env_mr["LANG_X64_VECTOR_ISA"] = "auto"
+            mo1 = tmp / "reduce.min1"
+            mo2 = tmp / "reduce.min2"
+            mr1 = run([str(harness), "emit-exe-min", str(msred), str(mo1),
+                       "1"], env=env_mr)
+            mr2 = run([str(harness), "emit-exe-min", str(msred), str(mo2),
+                       "1"], env=env_mr)
+            check(mr1.returncode == 0 and mr1.stdout == mr2.stdout and
+                  mo1.read_bytes() == mo2.read_bytes(),
+                  "min-size reduction stats/ELF not deterministic")
+            mst_r = parse_kv(mr1.stdout)
+            check(mst_r.get("vector_reduction_loops") == 2 and
+                  mst_r.get("vector_reduction_elements") == 34,
+                  f"min-size reduction receipt: {mst_r}")
 
         print("vectorization execution/trap/differential/determinism/size "
               "receipts: OK")

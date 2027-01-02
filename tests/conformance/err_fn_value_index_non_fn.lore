@@ -1,0 +1,6 @@
+// test: indexing then calling a non-function array element is rejected
+// expect-error: E0200
+fn main() -> i32 {
+  i32[2] xs = [1, 2];
+  return xs[0]();
+}

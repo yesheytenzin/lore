@@ -1,0 +1,7 @@
+// expect-error: E0304
+fn bad(m: mutex[i32]) {
+  MutexGuard[i32] g = mutex_guard_lock(m);
+  bool ok = mutex_guard_unlock(g);
+  i32 v = 0;
+  ok = mutex_guard_get(g, v);
+}

@@ -1,0 +1,6 @@
+// Negative compatibility fixture: unused alias import warns W0105.
+import std::io as unused_io;
+
+fn main() -> i32 {
+    return 0;
+}

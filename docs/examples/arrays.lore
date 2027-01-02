@@ -1,0 +1,11 @@
+//! Runnable documentation example for fixed-size array return types.
+/// ```lang-doc-test run
+/// fn make() -> i32[3] { return [1, 2, 3]; }
+/// fn sum3(xs: i32[3]) -> i32 { return xs[0] + xs[1] + xs[2]; }
+/// fn main() -> i32 {
+///   i32[3] xs = make();
+///   if xs[1] != 2 || sum3(xs) != 6 { return 1; }
+///   return 0;
+/// }
+/// ```
+pub fn example_arrays() -> i32 { return 0; }

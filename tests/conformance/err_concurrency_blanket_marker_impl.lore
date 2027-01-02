@@ -1,0 +1,6 @@
+// test: unbounded blanket Send marker impl is rejected
+// expect-error: E0200
+impl[U] Send for U {}
+fn main() -> i32 {
+  return 0;
+}

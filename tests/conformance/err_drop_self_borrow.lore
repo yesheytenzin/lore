@@ -1,0 +1,8 @@
+// test: drop body exclusive-borrow validation rejects mutation while borrowed
+// expect-error: E0302
+struct S { x: i32 }
+drop S {
+  view mut i32 v = &mut self.x;
+  self.x = 3;
+}
+fn main() -> i32 { return 0; }

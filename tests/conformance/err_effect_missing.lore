@@ -1,4 +1,6 @@
 // expect-error: E0370
+service Clock {}
+
 fn helper() needs { Clock } {
   return;
 }

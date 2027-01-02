@@ -1,0 +1,305 @@
+import std::collections;
+import std::prelude;
+
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_u64(x: u64);
+extern "lang" fn print_u32(x: u32);
+extern "lang" fn print_str(s: str);
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+
+fn push_i64(v: view mut collections::HeapVec[i64], x: i64) {
+  collections::heap_vec_push[i64](v, x);
+}
+
+fn sum_i64_borrow(v: view collections::HeapVec[i64]) -> i64 {
+  i64 total = 0i64;
+  i32 i = 0;
+  while i < collections::heap_vec_len[i64](v) {
+    total = total + collections::heap_vec_get[i64](v, i);
+    i = i + 1;
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  // ---- HeapVec[i64]: growth, boundaries, borrows, interop, cleanup ----
+  collections::HeapVec[i64] vi = collections::heap_vec_new[i64](0i64);
+  assert(collections::heap_vec_len[i64](&vi) == 0);
+  assert(collections::heap_vec_is_empty[i64](&vi));
+  assert(collections::heap_vec_chunk_count[i64](&vi) == 1);
+  assert(collections::heap_vec_get_or[i64](&vi, 0, -9i64) == -9i64);
+  assert(!collections::heap_vec_set[i64](&mut vi, 0, 1i64));
+  assert(!collections::heap_vec_remove_at[i64](&mut vi, 0));
+  assert(collections::heap_vec_first[i64](&vi, -3i64) == -3i64);
+  assert(collections::heap_vec_last[i64](&vi, -4i64) == -4i64);
+  assert(!prelude::option_is_some[i64](collections::heap_vec_try_get[i64](&vi, 0)));
+  i32 i = 0;
+  while i < 70 {
+    push_i64(&mut vi, i as i64);
+    i = i + 1;
+  }
+  assert(collections::heap_vec_len[i64](&vi) == 70);
+  assert(collections::heap_vec_chunk_count[i64](&vi) == 5);
+  assert(collections::heap_vec_get[i64](&vi, 0) == 0i64);
+  assert(collections::heap_vec_get[i64](&vi, 69) == 69i64);
+  assert(collections::heap_vec_get_or[i64](&vi, 70, -1i64) == -1i64);
+  assert(sum_i64_borrow(&vi) == 2415i64);
+  assert(collections::heap_vec_index_of[i64](&vi, 42i64) == 42);
+  assert(collections::heap_vec_contains[i64](&vi, 69i64));
+  assert(!collections::heap_vec_contains[i64](&vi, 70i64));
+  assert(collections::heap_vec_set[i64](&mut vi, 16, 1000i64));
+  assert(collections::heap_vec_set[i64](&mut vi, 69, 2000i64));
+  assert(collections::heap_vec_get[i64](&vi, 16) == 1000i64);
+  assert(!collections::heap_vec_set[i64](&mut vi, 70, 5i64));
+  // move/borrow: mutating view then reading view, then an explicit move
+  collections::HeapVec[i64] mv = collections::heap_vec_new[i64](0i64);
+  push_i64(&mut mv, 12i64);
+  collections::HeapVec[i64] moved = mv;
+  assert(collections::heap_vec_get[i64](&moved, 0) == 12i64);
+  collections::heap_vec_free[i64](moved);
+
+  // fixed-array / slice-view interop
+  i64[4] arr = [5i64, 6i64, 7i64, 8i64];
+  collections::HeapVec[i64] sv = collections::heap_vec_from_slice[i64](&arr, 4, -1i64);
+  assert(collections::heap_vec_len[i64](&sv) == 4);
+  assert(collections::heap_vec_get[i64](&sv, 3) == 8i64);
+  i64[6] dst = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+  assert(collections::heap_vec_copy_to_slice[i64](&sv, &mut dst, 6) == 4);
+  assert(dst[0] == 5i64 && dst[3] == 8i64);
+  i64[2] more = [9i64, 10i64];
+  assert(collections::heap_vec_push_slice[i64](&mut sv, &more, 2) == 2);
+  assert(collections::heap_vec_push_slice[i64](&mut sv, &more, -1) == 0);
+  assert(collections::heap_vec_len[i64](&sv) == 6);
+  assert(collections::heap_vec_get[i64](&sv, 5) == 10i64);
+  i64[8] small_dst = [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+  assert(collections::heap_vec_copy_to_slice[i64](&sv, &mut small_dst, 5) == 5);
+  assert(small_dst[4] == 9i64);
+  collections::heap_vec_clear[i64](&mut sv);
+  assert(collections::heap_vec_len[i64](&sv) == 0);
+  assert(collections::heap_vec_chunk_count[i64](&sv) == 1);
+  collections::heap_vec_free[i64](sv);
+
+  // pop/remove/truncate/resize across chunk boundaries
+  collections::HeapVec[i64] vp = collections::heap_vec_new[i64](0i64);
+  i = 0;
+  while i < 36 {
+    collections::heap_vec_push[i64](&mut vp, (i * 3) as i64);
+    i = i + 1;
+  }
+  assert(collections::heap_vec_chunk_count[i64](&vp) == 3);
+  assert(collections::heap_vec_remove_at[i64](&mut vp, 0));
+  assert(collections::heap_vec_len[i64](&vp) == 35);
+  assert(collections::heap_vec_get[i64](&vp, 0) == 3i64);
+  assert(!collections::heap_vec_remove_at[i64](&mut vp, 35));
+  collections::heap_vec_truncate[i64](&mut vp, 33);
+  assert(collections::heap_vec_len[i64](&vp) == 33);
+  assert(collections::heap_vec_chunk_count[i64](&vp) == 3);
+  prelude::Option[i64] popped = collections::heap_vec_pop[i64](&mut vp);
+  assert(prelude::option_is_some[i64](popped));
+  i64 pv = 0i64;
+  match popped {
+    prelude::Option::Some(x) => { pv = x; },
+    prelude::Option::None => { assert(false); },
+  }
+  assert(pv == 99i64);
+  collections::heap_vec_resize[i64](&mut vp, 40, 1i64);
+  assert(collections::heap_vec_len[i64](&vp) == 40);
+  assert(collections::heap_vec_get[i64](&vp, 39) == 1i64);
+  collections::heap_vec_resize[i64](&mut vp, -5, 1i64);
+  assert(collections::heap_vec_len[i64](&vp) == 0);
+  assert(!prelude::option_is_some[i64](collections::heap_vec_pop[i64](&mut vp)));
+  collections::heap_vec_free[i64](vp);
+
+  // ---- HeapVec[u64], HeapVec[u32], HeapVec[str] ----
+  collections::HeapVec[u64] vu = collections::heap_vec_new[u64](0u64);
+  i = 0;
+  while i < 20 {
+    collections::heap_vec_push[u64](&mut vu, 9223372036854775800u64 + (i as u64));
+    i = i + 1;
+  }
+  assert(collections::heap_vec_len[u64](&vu) == 20);
+  assert(collections::heap_vec_get[u64](&vu, 19) == 9223372036854775819u64);
+  assert(collections::heap_vec_set[u64](&mut vu, 19, 77u64));
+  assert(collections::heap_vec_get[u64](&vu, 19) == 77u64);
+  assert(collections::heap_vec_contains[u64](&vu, 77u64));
+  collections::heap_vec_free[u64](vu);
+
+  collections::HeapVec[u32] v32 = collections::heap_vec_new[u32](0u32);
+  i = 0;
+  while i < 20 {
+    collections::heap_vec_push[u32](&mut v32, (4000000000u32 + (i as u32)));
+    i = i + 1;
+  }
+  assert(collections::heap_vec_len[u32](&v32) == 20);
+  assert(collections::heap_vec_get[u32](&v32, 0) == 4000000000u32);
+  assert(collections::heap_vec_get[u32](&v32, 19) == 4000000019u32);
+  assert(collections::heap_vec_index_of[u32](&v32, 4000000009u32) == 9);
+  collections::heap_vec_free[u32](v32);
+
+  collections::HeapVec[str] vs = collections::heap_vec_new[str]("");
+  collections::heap_vec_push[str](&mut vs, "alpha");
+  collections::heap_vec_push[str](&mut vs, "beta");
+  i = 0;
+  while i < 18 {
+    collections::heap_vec_push[str](&mut vs, "chunk");
+    i = i + 1;
+  }
+  assert(collections::heap_vec_len[str](&vs) == 20);
+  assert(collections::heap_vec_chunk_count[str](&vs) == 2);
+  assert(collections::heap_vec_get[str](&vs, 0) == "alpha");
+  assert(collections::heap_vec_get[str](&vs, 19) == "chunk");
+  assert(collections::heap_vec_contains[str](&vs, "beta"));
+  assert(collections::heap_vec_set[str](&mut vs, 1, "gamma"));
+  assert(collections::heap_vec_get[str](&vs, 1) == "gamma");
+  assert(!collections::heap_vec_contains[str](&vs, "beta"));
+  collections::heap_vec_clear[str](&mut vs);
+  assert(collections::heap_vec_len[str](&vs) == 0);
+  collections::heap_vec_free[str](vs);
+
+  // ---- HeapMap[i64, str] / HeapMap[str, i64] ----
+  collections::HeapMap[i64, str] mis = collections::heap_map_new[i64, str](0i64, "");
+  assert(collections::heap_map_is_empty[i64, str](&mis));
+  assert(!collections::heap_map_contains[i64, str](&mis, 7i64));
+  assert(!prelude::option_is_some[str](collections::heap_map_lookup[i64, str](&mis, 7i64)));
+  i = 0;
+  while i < 40 {
+    collections::heap_map_put[i64, str](&mut mis, i as i64, "v");
+    i = i + 1;
+  }
+  assert(collections::heap_map_len[i64, str](&mis) == 40);
+  collections::heap_map_put[i64, str](&mut mis, 5i64, "override");
+  assert(collections::heap_map_len[i64, str](&mis) == 40);
+  assert(collections::heap_map_get_or[i64, str](&mis, 5i64, "") == "override");
+  assert(collections::heap_map_get_or[i64, str](&mis, 99i64, "none") == "none");
+  prelude::Option[str] found = collections::heap_map_lookup[i64, str](&mis, 17i64);
+  assert(prelude::option_is_some[str](found));
+  i32 okv = 0;
+  match found {
+    prelude::Option::Some(s) => { if s == "v" { okv = 1; } },
+    prelude::Option::None => { assert(false); },
+  }
+  assert(okv == 1);
+  assert(collections::heap_map_remove[i64, str](&mut mis, 0i64));
+  assert(collections::heap_map_remove[i64, str](&mut mis, 17i64));
+  assert(!collections::heap_map_remove[i64, str](&mut mis, 17i64));
+  assert(collections::heap_map_len[i64, str](&mis) == 38);
+  assert(collections::heap_map_key_at[i64, str](&mis, 0) == 1i64);
+  assert(collections::heap_map_value_at[i64, str](&mis, 0) == "v");
+  i32 map_total = 0;
+  i = 0;
+  while collections::heap_map_iter_valid[i64, str](&mis, i) {
+    map_total = map_total + (collections::heap_map_key_at[i64, str](&mis, i) as i32);
+    i = i + 1;
+  }
+  assert(i == 38 && map_total == 780 - 17);
+  collections::heap_map_clear[i64, str](&mut mis);
+  assert(collections::heap_map_len[i64, str](&mis) == 0);
+  collections::heap_map_put[i64, str](&mut mis, -3i64, "neg");
+  assert(collections::heap_map_get_or[i64, str](&mis, -3i64, "") == "neg");
+  collections::heap_map_free[i64, str](mis);
+
+  collections::HeapMap[str, i64] msi = collections::heap_map_new[str, i64]("", 0i64);
+  collections::heap_map_put[str, i64](&mut msi, "k0", 0i64);
+  collections::heap_map_put[str, i64](&mut msi, "k1", 1i64);
+  collections::heap_map_put[str, i64](&mut msi, "k2", 2i64);
+  assert(collections::heap_map_len[str, i64](&msi) == 3);
+  assert(collections::heap_map_get_or[str, i64](&msi, "k1", -1i64) == 1i64);
+  collections::heap_map_put[str, i64](&mut msi, "k1", 100i64);
+  assert(collections::heap_map_len[str, i64](&msi) == 3);
+  assert(collections::heap_map_contains[str, i64](&msi, "k2"));
+  assert(collections::heap_map_remove[str, i64](&mut msi, "k0"));
+  assert(collections::heap_map_len[str, i64](&msi) == 2);
+  assert(collections::heap_map_key_at[str, i64](&msi, 0) == "k1");
+  collections::heap_map_free[str, i64](msi);
+
+  // ---- HeapSet[i64] / HeapSet[str] ----
+  collections::HeapSet[i64] si = collections::heap_set_new[i64](0i64);
+  i = 0;
+  while i < 40 {
+    assert(collections::heap_set_insert[i64](&mut si, i as i64));
+    i = i + 1;
+  }
+  assert(!collections::heap_set_insert[i64](&mut si, 20i64));
+  assert(collections::heap_set_len[i64](&si) == 40);
+  assert(collections::heap_set_contains[i64](&si, 39i64));
+  assert(collections::heap_set_remove[i64](&mut si, 5i64));
+  assert(!collections::heap_set_remove[i64](&mut si, 5i64));
+  assert(collections::heap_set_len[i64](&si) == 39);
+  assert(collections::heap_set_key_at[i64](&si, 5) == 6i64);
+  collections::heap_set_clear[i64](&mut si);
+  assert(collections::heap_set_is_empty[i64](&si));
+  collections::heap_set_free[i64](si);
+
+  collections::HeapSet[str] ss = collections::heap_set_new[str]("");
+  assert(collections::heap_set_insert[str](&mut ss, "red"));
+  assert(collections::heap_set_insert[str](&mut ss, "green"));
+  assert(!collections::heap_set_insert[str](&mut ss, "red"));
+  assert(collections::heap_set_insert[str](&mut ss, "blue"));
+  assert(collections::heap_set_len[str](&ss) == 3);
+  assert(collections::heap_set_contains[str](&ss, "green"));
+  assert(collections::heap_set_remove[str](&mut ss, "green"));
+  assert(!collections::heap_set_contains[str](&ss, "green"));
+  assert(collections::heap_set_key_at[str](&ss, 1) == "blue");
+  bool set_has_blue = collections::heap_set_contains[str](&ss, "blue");
+  assert(set_has_blue);
+  collections::heap_set_free[str](ss);
+
+  // ---- Arena[i64] / Arena[str] ----
+  collections::Arena[i64] ai = collections::arena_new[i64](0i64);
+  assert(collections::arena_len[i64](&ai) == 0);
+  assert(collections::arena_chunk_count[i64](&ai) == 1);
+  assert(collections::arena_get_or[i64](&ai, 0, -1i64) == -1i64);
+  assert(!collections::arena_set[i64](&mut ai, 0, 1i64));
+  i = 0;
+  while i < 70 {
+    i32 id = collections::arena_alloc[i64](&mut ai, (i * 3) as i64);
+    assert(id == i);
+    i = i + 1;
+  }
+  assert(collections::arena_len[i64](&ai) == 70);
+  assert(collections::arena_chunk_count[i64](&ai) == 3);
+  assert(collections::arena_get[i64](&ai, 0) == 0i64);
+  assert(collections::arena_get[i64](&ai, 31) == 93i64);
+  assert(collections::arena_get[i64](&ai, 32) == 96i64);
+  assert(collections::arena_get[i64](&ai, 69) == 207i64);
+  assert(collections::arena_set[i64](&mut ai, 69, 500i64));
+  assert(collections::arena_get[i64](&ai, 69) == 500i64);
+  assert(!collections::arena_set[i64](&mut ai, 70, 1i64));
+  collections::arena_reset[i64](&mut ai);
+  assert(collections::arena_len[i64](&ai) == 0);
+  assert(collections::arena_chunk_count[i64](&ai) == 1);
+  assert(collections::arena_alloc[i64](&mut ai, 42i64) == 0);
+  assert(collections::arena_get[i64](&ai, 0) == 42i64);
+  collections::arena_free[i64](ai);
+
+  collections::Arena[str] ars = collections::arena_new[str]("");
+  i = 0;
+  while i < 40 {
+    i32 id = collections::arena_alloc[str](&mut ars, "item");
+    assert(id == i);
+    i = i + 1;
+  }
+  assert(collections::arena_len[str](&ars) == 40);
+  assert(collections::arena_chunk_count[str](&ars) == 2);
+  assert(collections::arena_get[str](&ars, 39) == "item");
+  assert(collections::arena_set[str](&mut ars, 0, "first"));
+  assert(collections::arena_get[str](&ars, 0) == "first");
+  collections::arena_reset[str](&mut ars);
+  assert(collections::arena_len[str](&ars) == 0);
+  collections::arena_free[str](ars);
+
+  print_i32(collections::heap_vec_len[i64](&vi));
+  print_nl();
+  print_i64(sum_i64_borrow(&vi));
+  print_nl();
+  print_i32(map_total);
+  print_nl();
+  print_bool(set_has_blue);
+  print_nl();
+  // The earlier shared borrow ended; consume vi now.
+  collections::heap_vec_free[i64](vi);
+  return 0;
+}

@@ -204,18 +204,25 @@ and builds on this foundation: it lowers verified Lang IR, uses the AAPCS64
 call/stack conventions, supports integers/floats (hardware scalar FP/SIMD)
 /aggregates/strings/traps, emits `.debug_line`/`.debug_info` with full
 aggregate/enum/array/pointer type DIEs, nested lexical-block ranges and
-range-aware locations, plus `.eh_frame`, executable `.eh_frame_hdr`,
-`.note.GNU-stack`, objects and freestanding
+range-aware locations, plus `.eh_frame`, non-alloc `.eh_frame_hdr` in
+executables and all non-relocatable linked outputs, `.note.GNU-stack`,
+objects and freestanding
 executables, and is covered by
 the direct-vs-ARM64 QEMU parity suite. See
 `docs/arm64-direct.md` and `docs/build.md` for the current feature set and
 limitations.
 
-Remaining ARM64 limitations are tracked in `docs/arm64-direct.md`: inline
-codegen does not implement atomics/threads/channels (the optional
-`lang build --backend=arm64 --runtime=shared` mode links
+Remaining ARM64 limitations are tracked in `docs/arm64-direct.md`: the inline
+runtime does not implement atomics/threads/channels (modules that reference
+concurrency/Box helpers automatically select the shared runtime, and
+`lang build --backend=arm64 --runtime=shared` explicitly links
 `src/runtime/librt_arm64.S`, routes helper call sites to `lang_rt_*`
-directly, and exposes the ABI v6 concurrency/reclamation surface), no
-dynamic linking/PIE, and an internal call convention that still passes `f64`
-values as raw bits in `x` registers rather than AAPCS64 `v` registers (the
-arithmetic itself is hardware scalar FP/SIMD).
+directly, and exposes the ABI v6 concurrency/reclamation surface), the
+built-in linker merges/relocates object debug/unwind sections into linked
+executable/PIE/shared/dynamic/dynamic-PIE outputs (synthesizing
+`.eh_frame_hdr` with final relocated addresses and failing closed on
+unsupported/unresolved debug relocations) and preserves them in relocatable
+output, and an internal call convention still passes `f64` values as raw bits
+in `x` registers rather than AAPCS64 `v` registers (the arithmetic itself is
+hardware scalar FP/SIMD). Static ELF linking, static PIE, `--shared` and
+`--dynamic` outputs are supported through the built-in linker.

@@ -14,25 +14,33 @@ in ordinary source).
 - Moves transfer ownership of the value (bit-copy of header plus ownership
   state in the type system); there is no hidden clone, deep copy,
   allocation, or reference counting (`plan/03-language.md` §2.1).
-- `Copy` is opt-in for small trivial types: a type may be marked/derived
+- `Copy` is opt-in for small trivial types: a named type may be marked/derived
   `Copy` only if all fields are `Copy`, it has no `drop` declaration, and no
-  linear resource fields. Primitive scalars (`bool`, integers, floats) and
-  `fn(...)` pointers are `Copy`; `str`, views, containers, and linear
-  resources are not `Copy`.
+  linear resource fields. The bounded `@derive(Copy)` form (`§06.17`) validates
+  these rules strictly and fails with `E0200` on ineligible fields or targets.
+  Primitive scalars (`bool`, integers, floats) and `fn(...)` pointers are
+  `Copy`; `str`, views, containers, and linear resources are not `Copy`.
+  Tuple types have no declaration to annotate, so a tuple is `Copy` implicitly
+  iff every element type is `Copy`; otherwise it moves by value. A tuple
+  containing a linear element is linear.
 - Passing/copying a `Copy` value copies its bits; original remains usable.
   Passing/copying a non-`Copy` value moves it (`§07.2`).
-- Struct/enum layout is deterministic for a given compiler build and target;
-  release-only field reordering/niche packing (`§12.5`) MUST preserve
+- Struct/enum/tuple layout is deterministic for a given compiler build and
+  target; release-only field reordering/niche packing (`§12.5`) MUST preserve
   semantics and be reflected consistently in the runtime layout metadata.
+  Tuple elements are ordered `0..N-1` and compact layout keeps logical tuple
+  indices stable. Moving/copying a tuple copies or transfers all elements;
+  dropping a tuple drops its elements recursively in element order under the
+  deterministic aggregate cleanup rules.
 
 ## §07.2 Moves, initialization, and use-after-move
 
 - A binding becomes **moved** when its value is transferred by `move x` at a
   call, returned, assigned into another place, captured by a `move` value in
   a `defer`, or matched by value. After a move the old binding MUST NOT be
-  read or moved again until reassigned (`E03xx` ownership code, planned;
-  register in `diagnostics.md` with tests). Reading a moved value or branching
-  on it is a compile error with the move span and use span (dual spans).
+  read or moved again until reassigned (`E0301` `use_after_move`, registered
+  and implemented). Reading a moved value or branching on it is a compile
+  error with the move span and use span (dual spans).
 - Reassignment to a moved local re-initializes it; conditional moves require
   re-initialization on the path before any later use (definite-initialization
   analysis over the CFG). Joining branches where one branch moved and the
@@ -126,15 +134,19 @@ direct or mutual recursive aggregates without indirection remain errors
   read-only slice) are accepted by the frontend, type-checked with
   sized-to-unsized slice coercion plus `view mut` -> `view` weakening at
   initializer/assignment/argument/return sites, and enforced by the
-  ownership/origin checker (`E0302` borrow conflicts and mutation through a
-  read view, `E0305` escape of a local/temporary origin). The VM executes
-  `&place` / `&mut place` (including field and index lvalues), `*view`
-  reads/writes, view parameters/returns and bounds-checked slice indexing
-  (`R0001`); runtime checks reject null/dangling handles (`E0305`) and
-  mutation through a read-only view (`E0302`). Native backends (direct
-  x86-64, fast-dev, ARM64, LLVM) lower views and pointer operations; native
-  runtime dangling/read-only validation remains deferred. See
-  `docs/views.md`.
+  ownership/origin checker (`E0302` borrow conflicts, Box free/move while
+  borrowed, and mutation through a read view; `E0305` escape of a
+  local/temporary or by-value-parameter origin). View storage in struct
+  fields/enum payloads is rejected with `E0200`. The VM executes `&place` /
+  `&mut place` (including field and index lvalues), `*view` reads/writes,
+  view parameters/returns and bounds-checked slice indexing (`R0001`);
+  runtime checks trap `R0007` for dangling/invalid views (dead frame token or
+  freed Box) and `R0008` for mutation through a read-only view. Native
+  backends (direct x86-64, fast-dev, direct/fast ARM64, LLVM) enforce the
+  same `R0001`/`R0007`/`R0008` checks using 32-byte view descriptors with
+  owner tokens and Box liveness headers. Functions containing view/pointer
+  alias operations are excluded from scalar optimizer passes; alias-free
+  functions in the same module still optimize. See `docs/views.md`.
 - Implementation status: nullable raw pointers `ptr[T]` with
   `ptr_null[T]()`, `&place` coerced to `ptr[T]`, `*p` load/store and
   field/index paths, and `p +/- n` arithmetic (inside `unchecked` only).
@@ -146,9 +158,9 @@ direct or mutual recursive aggregates without indirection remain errors
 - A `linear` type (or a type containing a linear field) must be **consumed
   exactly once on every exit path**: by `move` to a function/parameter,
   explicit consumption builtin, or transfer into a `defer`/container that is
-  consumed. Forgetting to consume is a compile error; double consumption is
-  a compile error (`E0303`/`E0304` reserved in `diagnostics.md`, register
-  with tests).
+  consumed. Forgetting to consume is a compile error (`E0303`
+  `linear_unconsumed`); double consumption is a compile error (`E0304`
+  `linear_double_consume`). Both codes are registered and implemented.
 - Linear values cannot be `Copy`, captured by shared reference, dropped
   implicitly, or stored in a scope that exits without consuming them. The
   checker computes consumption state over the CFG and joins branches: a
@@ -156,7 +168,11 @@ direct or mutual recursive aggregates without indirection remain errors
   other path returns/diverges before scope exit.
 - `Task`, `Channel` ends, `MutexGuard`, `Fd`, and scope handles are linear
   (`plan/03-language.md` §1); `defer` is the canonical way to guarantee
-  cleanup on error and normal paths.
+  cleanup on error and normal paths. Implemented `MutexGuard[T]`/
+  `RwLockGuard[T]` values are local-only linear guards (`E0307`
+  `linear_escape` rejects copy/move/escape/reassignment), consumed exactly
+  once either by explicit `*_guard_unlock` or automatically by scope
+  drop-unlock; a second use or unlock is `E0304`.
 - Linear payloads inside enums/structs inherit consumption requirements:
   matching by value consumes the matched payload; dropping an enum with a
   linear payload is rejected unless `drop` explicitly consumes the payload
@@ -192,14 +208,61 @@ direct or mutual recursive aggregates without indirection remain errors
   access values already dropped earlier in the same scope; borrow checking
   of drop bodies enforces exclusive access to `self` only.
 - Implementation status: the VM and all native backends share the
-  deterministic cleanup order — `defer`/`errdefer` blocks LIFO (with
-  `errdefer` only on error exits), then local `drop` bodies in reverse
-  declaration order — across fallthrough, `return`, `?`, `break`, and
-  `continue`. `drop` currently applies to initialized local bindings of
-  concrete struct/enum types and binds `self` by value copy in its body;
-  assignment/overwrite drops, parameter/temporary/match-payload drops,
-  move-aware drop flags, and linear/borrow integration with drop bodies are
-  deferred (checklist items 31 and 70).
+  deterministic cleanup order — all `defer`/`errdefer` blocks of exited
+  scopes in LIFO declaration order (with `errdefer` only on error exits),
+  then all remaining automatic drops in reverse declaration order across
+  fallthrough, `return`, `?`, `break`, and `continue`. Concrete drop types
+  (structs, enums, fixed arrays, their nested aggregates, and concrete
+  monomorphized generic aggregate instantiations) are tracked with
+  deterministic hidden liveness flags: locals and `move` parameters are live
+  after initialization, overwrite assignments drop the old live value before
+  storing the new one, and moves (explicit `move`, implicit non-`Copy`
+  local/assignment/return moves, and `move` parameters) clear the source flag
+  so the destination owns the drop obligation. Struct and tuple fields have
+  independent per-field drop flags to arbitrary nesting depth: moving a field
+  leaves the remaining fields live and dropping the aggregate later runs only
+  the unmoved fields in deterministic field order; overwriting a field drops
+  its old live value (skipping if already moved) and reinitializes its nested
+  flags; overwriting a whole field or local resets the subtree/live flags.
+  Fixed-array elements have independent per-element liveness flags (including
+  nested array dimensions and struct fields inside elements): moving an
+  element with `move arr[i]` or binding/moving it implicitly clears only that
+  element's drop obligation, constant and runtime indices are supported,
+  replacing an element drops its old live value unless it was moved out and
+  resets that element's nested flags, and dropping the array later runs only
+  the remaining live elements in ascending index order. A runtime-indexed
+  element move conservatively marks the owning aggregate as partially moved
+  in the static ownership state until whole reassignment (element overwrites
+  remain allowed; further element reads are rejected), while the runtime
+  liveness flags track the exact moved element. Discarded
+  expression-statement temporaries of drop type are dropped at statement
+  end. Drop bodies receive an exclusive mutable `self` copy validated by the
+  ownership checker (`E0302` borrow conflicts, `E0200` move/overwrite of
+  `self`). Nested aggregate fields, enum payloads, and fixed arrays
+  containing drop types are destroyed recursively in deterministic
+  field/payload/ascending-element order after any owner drop body. Match by
+  value on a drop-containing struct/enum consumes the scrutinee; bound
+  fields/payloads (including partial moves/overwrites within bound aggregate,
+  tuple, or array values) drop at arm exit in reverse binding order unless
+  moved out, unbound wildcard/tag-only parts drop when the arm is selected,
+  failed guards leave the scrutinee owned by the match, and a no-arm match
+  drops the scrutinee before failing closed. Generic aggregates whose
+  concrete monomorphized fields or payloads need drop are supported, and
+  `drop` declarations may target concrete generic instantiations such as
+  `drop Box[i32]` with a body over that instantiation's fields/payloads.
+  Loud `E0200` rejection covers generic drop declarations on a generic
+  template without concrete arguments, generic aggregate templates with
+  concrete drop-typed fields/payloads, `copy` aggregates containing drop
+  fields, recursive drop bodies, globals/consts of drop type, partial moves
+  from a type with its own `drop` body or through an intermediate type with
+  its own `drop` body (including moving a field out of an array element with
+  its own `drop` body), partial moves from temporary/non-local aggregates,
+  partial moves of linear aggregates, overwrites through
+  views/`Box`/non-local roots, non-`move` place arguments into drop-typed
+  aggregate fields/elements, iteration over drop elements, `?`/`??` over
+  drop-containing values, `Box` of drop types, matching a drop-typed
+  field/element by value, temporary drop values passed to borrowed
+  parameters, and flag-state shapes exceeding the partial-move bound.
 
 ## §07.6 Arenas and regions
 
@@ -235,11 +298,25 @@ direct or mutual recursive aggregates without indirection remain errors
   documents ownership transfer; `MutexGuard` is not `Share`. Views are
   `Send`/`Share` only if their origin type is and the loan cannot outlive the
   crossing; by default a view containing a mutable loan is not `Send`.
-- Explicit opt-out/opt-in impls are only via `unchecked impl` with a
-  documented invariant and a test; audit records them (`§07.10`).
+- Explicit opt-out/opt-in impls are only via
+  `unchecked "reason" [requires cond] impl ...` with a documented invariant
+  and a test; audit records them (`§07.10`). Plain built-in `Send`/`Share`
+  marker impls are checked structurally under their generic bounds (including
+  generic and bounded blanket impls) and cannot bypass the structural rules;
+  unbounded or unsound marker impls fail with `E0200`. An `unchecked impl` is
+  restricted to `Send`/`Share` marker impls (or user traits with a `Send` or
+  `Share` supertrait), requires a non-empty reason string, may carry one pure
+  boolean `requires` precondition, rejects a bare generic parameter target
+  (`impl[U] Send for U`), and only bypasses the marker opt-in check; its
+  method bodies remain fully checked, so unsafe operations inside them still
+  require a local `unchecked` block.
 - `scope`/task spawn requires argument/return types satisfying the required
-  `Send`/`Share` bounds; failure is a compile-time ownership/type diagnostic
-  (reserved codes; register with feature).
+  `Send`/`Share` bounds; failure is a compile-time type diagnostic (`E0200`
+  for non-`Send`/`Share` spawn/channel payloads, generic instantiations, and
+  invalid marker impls in the current implementation). Generic parameters
+  satisfy `Send`/`Share` only through declared bounds (including trait
+  supertraits), and aggregate/generic checks substitute type arguments and
+  fail closed on raw pointers, views, function types, and trait objects.
 
 ## §07.8 No GC, no RC, no hidden allocation
 
@@ -283,10 +360,28 @@ direct or mutual recursive aggregates without indirection remain errors
   or an adjacent `// invariant: ...` documentation plus a conformance test. Every
   block is recorded (file, span, reason, waived checks) into
   `build/verify/waivers.json`.
+- `unchecked "reason" [requires cond] impl ...` is the explicit opt-in form
+  for `Send`/`Share` marker impls (including user traits with a `Send`/`Share`
+  supertrait). It requires a non-empty reason string (`E0001` at parse time),
+  accepts an optional pure `bool` `requires` precondition after the reason
+  (`E0200` for impure or non-bool conditions), and rejects non-marker impls
+  and bare generic-parameter blanket targets (`E0200`). `lang verify`
+  records an `unchecked` obligation with stable ID
+  `impl.<Trait>.<Type>.unchecked.0`: a statically proved `requires true` is
+  `proved`, an unsatisfiable one is `failed`, and an undecided/missing
+  precondition is `unproved` until matched by a `--waivers` entry. `lang
+  audit` lists each unchecked impl as an `unchecked` site with its reason.
+  The opt-in does not make method bodies unchecked; raw-pointer dereference/
+  address-taking/arithmetic and FFI calls still require lexical `unchecked`
+  blocks (`E0207`/`E0200`).
 - `lang audit` and `verify` fail on missing justifications unless policy
-  explicitly allows unproved waivers (`allow_unproved_unchecked`, off by
-  default). The stdlib rule is: no `unchecked` without a tested invariant;
-  CI diffs the waiver count.
+  explicitly allows unproved `unchecked` sites (`allow_unproved_unchecked`,
+  off by default). Audit records deterministic site IDs for `unchecked`,
+  `extern "C"`/`extern "lang"`, raw pointers, `@repr(c)`, inline asm, and
+  source waivers; `--waivers FILE` enforces exact-ID registry binding with
+  duplicate/blanket/unknown/stale failures (`E0346`), and `--inventory FILE`
+  checks the machine-readable stdlib/runtime API inventory. The stdlib rule
+  is: no `unchecked` without a tested invariant; CI diffs the waiver count.
 - `unchecked` does NOT disable type checking, move/linear checking, drop
   obligations, or bounds checks outside the explicitly opted-in operation;
   it only enables the listed unsafe primitive inside the block.

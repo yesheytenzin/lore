@@ -1,0 +1,129 @@
+{
+  "arch": "x86-64",
+  "baseline": {
+    "checksum": "1878f4cc328ad600",
+    "median_ns": {
+      "alloc_ns": 7805705,
+      "cmp_ns": 991629672,
+      "concat_ns": 5733241,
+      "eq_ns": 610487946,
+      "memcpy_ns": 17285687,
+      "memset_ns": 14546511
+    },
+    "runs": 5,
+    "samples_ns": {
+      "alloc_ns": [
+        7807117,
+        7805705,
+        7702720,
+        7827859,
+        7787782
+      ],
+      "cmp_ns": [
+        997739396,
+        995783595,
+        979146435,
+        991629672,
+        989463559
+      ],
+      "concat_ns": [
+        5733241,
+        5646192,
+        5697433,
+        5899430,
+        5796969
+      ],
+      "eq_ns": [
+        614381945,
+        616633367,
+        605826956,
+        606116283,
+        610487946
+      ],
+      "memcpy_ns": [
+        22929779,
+        16892182,
+        16474560,
+        17285687,
+        17415447
+      ],
+      "memset_ns": [
+        14546511,
+        14629040,
+        13949561,
+        14241047,
+        14943186
+      ]
+    },
+    "source_sha256": "c8b6f7aaea27f4965c4d24117056e508da8baf958638eceb5b0e9c7d71e4bc13"
+  },
+  "bench_source_sha256": "75e553d9984744b8a1d410536f7f45c1b8c1f066586b540307da8b02cfd60425",
+  "current": {
+    "checksum": "1878f4cc328ad600",
+    "median_ns": {
+      "alloc_ns": 7599672,
+      "cmp_ns": 115146682,
+      "concat_ns": 5173014,
+      "eq_ns": 112716361,
+      "memcpy_ns": 16826070,
+      "memset_ns": 14325776
+    },
+    "runs": 5,
+    "samples_ns": {
+      "alloc_ns": [
+        7599672,
+        7503300,
+        7719162,
+        7538015,
+        7627157
+      ],
+      "cmp_ns": [
+        116520421,
+        115146682,
+        115319697,
+        114423430,
+        114827308
+      ],
+      "concat_ns": [
+        5374150,
+        5198932,
+        5075236,
+        5173014,
+        5068816
+      ],
+      "eq_ns": [
+        113443854,
+        114037569,
+        111602495,
+        112716361,
+        112496318
+      ],
+      "memcpy_ns": [
+        16826070,
+        16755649,
+        18548204,
+        33284484,
+        15089296
+      ],
+      "memset_ns": [
+        14394468,
+        14484354,
+        14218551,
+        14325776,
+        14232407
+      ]
+    },
+    "source_sha256": "a5a6ab584ba775d8e5883823ab28ff1b7e5f61d8e765fa6ba1d30eb5965971da"
+  },
+  "kind": "runtime-helpers-bench",
+  "note": "median wall-clock nanoseconds on the current host are informational; identical deterministic checksums gate correctness and are not a superiority claim",
+  "schema_version": 1,
+  "speedup_baseline_over_current": {
+    "alloc_ns": 1.027110775307145,
+    "cmp_ns": 8.611882294619658,
+    "concat_ns": 1.1082979864349873,
+    "eq_ns": 5.41614314535935,
+    "memcpy_ns": 1.0273157665456045,
+    "memset_ns": 1.0154082403633842
+  }
+}

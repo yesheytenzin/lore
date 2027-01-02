@@ -34,7 +34,11 @@ while leaving room for future primitive types.
 
 `needs` and `provide` are contextual identifiers, recognized only for the
 optional effect clauses (`needs { ... }`, `provide { ... }`) on functions and
-tests; they remain usable as local or parameter names elsewhere. `requires`,
+tests; they remain usable as local or parameter names elsewhere. `service`
+and `provider` are contextual identifiers recognized only at top level before
+a service/provider declaration (`service Name { ... }`, `provider Name :
+Service { ... }`); they remain usable as local or parameter names elsewhere.
+`requires`,
 `ensures`, `invariant`, and `decreases` are contextual identifiers for
 contracts. `spawn` is contextual before a function-call expression
 (`spawn f(args)`) and `scope` is contextual before a `{` block (`scope { ... }`);
@@ -106,9 +110,9 @@ compiler.
 ## §01.6 Operators and punctuation (draft)
 
 `+ - * / % & | ^ ~ ! < > <= >= == != && || << >>` assignments `= += -= *= /=
-%=` (compound assignment decided in Phase 1), `( ) { } [ ] , ; : :: . .. ->
-=> ? ?? @ #`. Exact operator list is frozen with the grammar in Phase 1;
-overloading is never allowed.
+%=` (compound assignment is implemented and accepted), `( ) { } [ ] , ; : :: .
+.. -> => ? ?? @ #`. The operator list is frozen with the grammar and
+validated by `scripts/spec-check.py`; overloading is never allowed.
 
 ## §01.7 Limits (initial)
 

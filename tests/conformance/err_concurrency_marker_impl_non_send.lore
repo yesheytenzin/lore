@@ -1,0 +1,7 @@
+// test: marker impl cannot claim Send for a type containing a raw pointer
+// expect-error: E0200
+struct Holder { p: ptr[i32] }
+impl Send for Holder {}
+fn main() -> i32 {
+  return 0;
+}

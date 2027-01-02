@@ -45,8 +45,11 @@ must trace to a committed receipt produced under these rules.
   metric; also record stddev, min, max, CPU time, and peak RSS per run in the
   raw runs. Runs use the monotonic clock.
 - **Memory:** peak RSS via `os.wait4` (`ru_maxrss`, KiB) is required in every
-  receipt; allocation-byte counters and binary size are recorded separately
-  where applicable.
+  receipt; allocation-byte counters (measured via untimed per-language probes
+  so counters never affect timing) and binary size are recorded separately
+  where applicable. Deterministic structural code/image-size regressions are
+  gated by `scripts/perf-gate.py` against stored baselines; wall-time
+  thresholds are never applied on shared hosts without pinned-host gating.
 - **PMU:** where `perf` is permitted, record `instructions`, `cycles`,
   `branch-misses`, and cache misses; record host load average. Optional CPU
   pinning (`taskset`/`numactl`) is recorded in the receipt.

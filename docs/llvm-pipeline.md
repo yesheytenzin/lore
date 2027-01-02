@@ -8,10 +8,14 @@ the deterministic LLVM IR emitter (`lang_emit_llvm` in
 AArch64 Linux), and adds the release stages requested by the backend
 checklist:
 
-- **Target selection**: `options->target` / `--target=x86_64|aarch64` (CLI
-  alias `--llvm-target`) chooses the x86-64 native target (default) or a
+- **Target selection**: `options->target` / `--target=x86_64|aarch64|riscv64`
+  (CLI alias `--llvm-target`) chooses the x86-64 native target (default), a
   freestanding AArch64 Linux cross-build (`--target=aarch64-linux-gnu
-  -nostdlib -ffreestanding`, `ld.lld` via `--ld-path=` when available);
+  -nostdlib -ffreestanding`, `ld.lld` via `--ld-path=` when available), or
+  RISC-V 64 object/assembly/IR code generation
+  (`--target=riscv64-linux-gnu -march=rv64i -mabi=lp64`). LLVM RISC-V
+  executable/shared linking is fail-closed because no verified RISC-V shared
+  runtime (`librt_riscv64.S`) is shipped;
 - **Shared runtime linking**: emitted IR declares the shared `lang_rt_*` ABI
   helpers and defines none of them; the pipeline assembles the target runtime
   (`librt_x64.S` or `librt_arm64.S`) to a deterministic object and links it
@@ -39,7 +43,11 @@ checklist:
   scalar parameters/locals, and per-instruction `DILocation`s with source
   columns (column 0 when unknown), so objects/assembly and executables expose
   real `.debug_line` *and* `.debug_info` tables for debuggers, AutoFDO sample
-  profiles and post-link symbolization;
+  profiles and post-link symbolization. When LLVM objects are linked through
+  the built-in linker, their standard `zR`-augmented `.eh_frame` and debug
+  sections are merged, PC-relative `.eh_frame` FDE fields are finalized after
+  layout (with `.eh_frame_hdr` synthesized for every non-relocatable output
+  kind), and unsupported/unresolved debug relocations fail closed;
 - deterministic flags and environment (`-frandom-seed`, `LC_ALL=C`, no
   timestamps), atomic output installation, and graceful fallback/skip when
   optional tools or profiles are unavailable.
@@ -110,6 +118,32 @@ executable deterministic: passing a `.S` input directly to a clang link lets
 clang name its temporary object nondeterministically
 (`librt_x64-<random>.o`), which leaks into the executable's `STT_FILE` symbol.
 
+## Build cache integration
+
+When invoked through `lang build --backend=llvm` or the path/link pipeline API
+with the global build cache enabled, deterministic LLVM pipeline outputs are
+cached under the same `--cache-dir`/`LANG_BUILD_CACHE_DIR` cache as native
+builds. Executable/object/assembly/IR/shared artifacts are keyed by the
+compiler version/executable SHA-256 and cache format, output kind, target, optimization/min-size,
+IR-profile/profile-out, LLVM LTO/PGO/AutoFDO/BOLT/seed/tool options, the
+complete ordered module graph for Lang sources (canonical path, source and
+public-interface SHA-256, import edges), ordered input content hashes for
+`.ll`/`.o`/`.a`/`.so` multi-input links, resolved clang/lld/llvm-profdata/
+llvm-bolt path+content fingerprints, shared-runtime source content, sysroot
+path+state, and PGO (primary/extra)/AutoFDO/BOLT profile content hashes.
+Hits install the artifact atomically (mode 0755 executable/shared, 0644
+object/assembly/IR), record the same cache receipt schema (artifact
+`llvm-executable`, `llvm-object`, `llvm-assembly`, `llvm-ir`, `llvm-shared`),
+and return byte-identical output without invoking clang. Miss/stale/corrupt
+entries run the normal pipeline and store the result; corrupt entries warn,
+are removed, and are rebuilt. `--no-cache` records `disabled` entries and
+creates no cache directory. PGO generation/training (`--pgo=generate`,
+`--pgo-train`), `--keep-temps`, and `--verbose` bypass the cache so profile
+writing/training/retained-work-dir/command-log side effects and diagnostics
+are never skipped. Profiles, tool overrides, sysroot, linker selection, target
+or option changes produce distinct keys and stale receipts; the direct
+`lang_llvm_pipeline_build_module` API (no source path graph) is not cached.
+
 ## API
 
 Include `build/llvm_pipeline.h`. All entry points return `0` on success, `1` on
@@ -141,7 +175,7 @@ The main entry points:
 | `void lang_llvm_pipeline_options_init(LangLlvmPipelineOptions *options)` | Deterministic defaults: `opt_level = 2`, AUTO input, all optional stages off, default seed. |
 | `void lang_llvm_pipeline_report_init(LangLlvmPipelineReport *report)` | Zero a report (all stage statuses `SKIPPED`). |
 | `const char *lang_llvm_pipeline_stage_status_name(LangLlvmStageStatus status)` | Stable status names: `skipped`, `used`, `fallback`, `failed`. |
-| `const char *lang_llvm_pipeline_target_name(LangLlvmTarget target)` | Stable target names: `x86_64`, `aarch64`, `unknown`. |
+| `const char *lang_llvm_pipeline_target_name(LangLlvmTarget target)` | Stable target names: `x86_64`, `aarch64`, `riscv64`, `unknown`. |
 | `const char *lang_llvm_pipeline_output_name(LangLlvmOutputKind output)` | Stable output names: `executable`, `object`, `assembly`, `ir`, `unknown`. |
 | `int lang_llvm_pipeline_build_module(const LangIrModule *mod, const char *out_path, const LangLlvmPipelineOptions *options, LangLlvmPipelineReport *report)` | Emit IR with `lang_emit_llvm` and build an executable. The module is not modified. |
 | `int lang_llvm_pipeline_build_path(const char *input_path, const char *out_path, const LangLlvmPipelineOptions *options, LangLlvmPipelineReport *report)` | Build from a Lang source file or textual LLVM IR (`input_kind`). |
@@ -171,7 +205,7 @@ into the final executable.
 |---|---|
 | `opt_level` | LLVM optimization level `0..3`; `-O<n>` is passed to clang. For source input it also drives `lang_ir_optimize_module` (`>= 1`). |
 | `output_kind` | `LANG_LLVM_OUTPUT_EXECUTABLE` (default), `LANG_LLVM_OUTPUT_OBJECT`, `LANG_LLVM_OUTPUT_ASSEMBLY`, or `LANG_LLVM_OUTPUT_IR`. Invalid values return `2`. Object/assembly outputs run `clang -c`/`clang -S` on the emitted IR without linking the runtime or running BOLT/PGO training; IR output installs the emitted textual LLVM IR verbatim (see "Output kinds"). |
-| `target` | `LANG_LLVM_TARGET_X86_64` (default) or `LANG_LLVM_TARGET_AARCH64`. Invalid enum values return `2`. AArch64 selects `librt_arm64.S`, `--target=aarch64-linux-gnu -nostdlib -ffreestanding -static`, the generated `_start` stub, and `--ld-path=<lld>` when lld is found. Emitted IR uses an explicit host-independent target triple (`x86_64-pc-linux-gnu` / `aarch64-unknown-linux-gnu`) via `LANG_LLVM_EMIT_TARGET_*` flags, so `--target=aarch64 --emit=ir` works on an x86-64 host. When no AArch64 linker is found, the pipeline prints a warning naming `ld.lld`/`LANG_LLVM_LLD` and relies on clang's default cross linker. |
+| `target` | `LANG_LLVM_TARGET_X86_64` (default), `LANG_LLVM_TARGET_AARCH64`, or `LANG_LLVM_TARGET_RISCV64`. Invalid enum values return `2`. AArch64 selects `librt_arm64.S`, `--target=aarch64-linux-gnu -nostdlib -ffreestanding -static`, the generated `_start` stub, and `--ld-path=<lld>` when lld is found. RISC-V 64 selects clang `--target=riscv64-linux-gnu -march=rv64i -mabi=lp64 -ffreestanding` for `--emit=obj|asm|ir` and returns `2` with an explicit diagnostic for executable/shared output (no verified RISC-V shared runtime). Emitted IR uses an explicit host-independent target triple (`x86_64-pc-linux-gnu` / `aarch64-unknown-linux-gnu` / `riscv64-unknown-linux-gnu`) via `LANG_LLVM_EMIT_TARGET_*` flags, so `--target=aarch64|riscv64 --emit=ir` works on an x86-64 host. When no AArch64 linker is found, the pipeline prints a warning naming `ld.lld`/`LANG_LLVM_LLD` and relies on clang's default cross linker. |
 | `input_kind` | Input classification as above. |
 | `lto` | Pass `-flto` to clang/clang link. |
 | `pgo_mode` | `NONE`, `GENERATE` (`-fprofile-instr-generate`), or `USE` (`-fprofile-instr-use=<profile>`). |
@@ -210,7 +244,8 @@ BOLT discovery additionally tries:
 
 `LangLlvmPipelineReport` records:
 
-- `target` (`X86_64` or `AARCH64`; stable names `x86_64` / `aarch64`);
+- `target` (`X86_64`, `AARCH64`, or `RISCV64`; stable names `x86_64` /
+  `aarch64` / `riscv64`);
 - `output_kind` (`EXECUTABLE`, `OBJECT`, `ASSEMBLY`, `IR`; stable names
   `executable` / `object` / `assembly` / `ir`);
 - stage statuses `lto`, `pgo`, `autofdo`, `bolt` (`SKIPPED`, `USED`, `FALLBACK`,

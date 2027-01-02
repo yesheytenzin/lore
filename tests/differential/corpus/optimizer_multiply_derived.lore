@@ -1,0 +1,27 @@
+fn derived_cond(n: i32) -> i32 {
+  i32 i = 0;
+  i32 j = i * 2;
+  i32 s = 0;
+  while j < n {
+    s = s + i + j * 3;
+    i = i + 1;
+    j = i * 2;
+  }
+  return s;
+}
+fn derived_body(n: i32) -> i32 {
+  i32 i = 0;
+  i32 j = i * 2;
+  i32 s = 0;
+  while i < n {
+    s = s + j * 3;
+    i = i + 1;
+    j = i * 2;
+  }
+  return s;
+}
+fn main() -> i32 {
+  print_i32(derived_cond(10)); print_nl();
+  print_i32(derived_body(4)); print_nl();
+  return 0;
+}

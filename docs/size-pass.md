@@ -128,9 +128,17 @@ the production executable consumer of this pass (selected by `lang build
 - `size_pass_run()` supplies the exact GC root closure, fixed-point ICF /
   constant merges, aliases and compact per-section item order/offsets.
 - The writer assembles code+rodata in a packed R+X segment (honoring the
-  size pass's section order and inter-section gap) and places writable DATA
-  at a page-aligned R+W segment offset, preserving each item's section-relative
-  offset.  Every output item relocation is patched as:
+  size pass's section order and inter-section gap, with the common file base
+  aligned to the maximum code/rodata section alignment so shifted item
+  offsets remain aligned) and places writable DATA at a page-aligned R+W
+  segment offset, preserving each item's section-relative offset.  In the
+  size profile the direct encoder places immutable string descriptors in
+  RODATA instead of DATA, so programs with only read-only data emit a single
+  R+X `PT_LOAD`; for `hello --min-size` the size report is
+  `output_code_bytes=91`, `output_rodata_bytes=22`, `output_data_bytes=0`,
+  `output_image_bytes=120`, and the ELF file is 248 bytes (<= 4096-byte
+  budget, previously 4112 bytes with a 16-byte R+W segment at `0x1000`).
+  Every output item relocation is patched as:
   - `ABS64`: `(target_addr + addend) & 0xffffffffffffffff`
   - `ABS32`: `(target_addr + addend) & 0xffffffff`
   - `PC32`: `(target_addr + addend - place_addr) & 0xffffffff`

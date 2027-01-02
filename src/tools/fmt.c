@@ -142,7 +142,21 @@ typedef struct FmtItems {
   size_t count;
   size_t cap;
   int oom;
+  int cancelled;
+  LangFmtCancelFn cancel;
+  void *cancel_ud;
 } FmtItems;
+
+static int fmt_cancelled(FmtItems *its) {
+  if (its->cancelled) {
+    return 1;
+  }
+  if (its->cancel != NULL && its->cancel(its->cancel_ud) != 0) {
+    its->cancelled = 1;
+    return 1;
+  }
+  return 0;
+}
 
 static void items_push(FmtItems *its, FmtItem item) {
   if (its->oom) {
@@ -171,7 +185,7 @@ static void scan_gap(const char *src, size_t end, size_t *pos_io,
                      uint32_t *line_io, FmtItems *its) {
   size_t i = *pos_io;
   uint32_t line = *line_io;
-  while (i < end && !its->oom) {
+  while (i < end && !its->oom && !fmt_cancelled(its)) {
     unsigned char c = (unsigned char)src[i];
     if (i == 0 && end >= 3u && (unsigned char)src[0] == 0xEFu &&
         (unsigned char)src[1] == 0xBBu && (unsigned char)src[2] == 0xBFu) {
@@ -258,8 +272,10 @@ static int build_items(const char *src, size_t len, const LangToken *tokens,
                        size_t n_tokens, FmtItems *its) {
   size_t pos = 0;
   uint32_t line = 1;
-  memset(its, 0, sizeof(*its));
   for (size_t i = 0; i < n_tokens; i++) {
+    if ((i & 63u) == 0u && fmt_cancelled(its)) {
+      return 0;
+    }
     if (tokens[i].kind == LANG_TOK_EOF) {
       break;
     }
@@ -285,7 +301,7 @@ static int build_items(const char *src, size_t len, const LangToken *tokens,
     line = tokens[i].end_line;
   }
   scan_gap(src, len, &pos, &line, its);
-  return !its->oom;
+  return !its->oom && !its->cancelled;
 }
 
 /* ---- token classification and spacing -------------------------------- */
@@ -602,6 +618,10 @@ static int organize_imports(const char *src, FmtItems *its) {
   int skip = 0;
 
   while (pos < its->count && !skip) {
+    if (fmt_cancelled(its)) {
+      free_import_stmts(stmts, n);
+      return 0;
+    }
     const FmtItem *it = &its->items[pos];
     if (it->kind != FMT_TOKEN) {
       /* A comment after the import region is fine, but a comment between
@@ -795,7 +815,7 @@ static int can_break_after(LangTokenKind k, int unary) {
   return k == LANG_TOK_ARROW || k == LANG_TOK_FATARROW;
 }
 
-static int format_items(const char *src, const FmtItems *its,
+static int format_items(const char *src, FmtItems *its,
                         const LangFmtOptions *opts, StrBuf *out) {
   int indent = 0;
   int at_line_start = 1;
@@ -813,6 +833,9 @@ static int format_items(const char *src, const FmtItems *its,
   int cand_indent = 0;
 
   for (size_t i = 0; i < its->count; i++) {
+    if ((i & 63u) == 0u && fmt_cancelled(its)) {
+      return 0;
+    }
     const FmtItem *it = &its->items[i];
     int is_comment = it->kind != FMT_TOKEN;
     int same_line = prev_item != NULL && it->start_line == prev_item_end_line;
@@ -1029,14 +1052,18 @@ void lang_fmt_options_init(LangFmtOptions *opts) {
   opts->trailing_newline = 1;
 }
 
-char *lang_fmt_source_with_options(const char *src, size_t len,
-                                   const LangFmtOptions *opts,
-                                   size_t *out_len, int *changed) {
+static char *fmt_source_common(const char *src, size_t len,
+                               const LangFmtOptions *opts, size_t *out_len,
+                               int *changed, int *out_cancelled,
+                               LangFmtCancelFn cancel, void *cancel_ud) {
   if (out_len != NULL) {
     *out_len = 0;
   }
   if (changed != NULL) {
     *changed = 0;
+  }
+  if (out_cancelled != NULL) {
+    *out_cancelled = 0;
   }
   if (src == NULL && len != 0) {
     return NULL;
@@ -1053,6 +1080,12 @@ char *lang_fmt_source_with_options(const char *src, size_t len,
       opts->indent_width > 16) {
     return NULL;
   }
+  if (cancel != NULL && cancel(cancel_ud) != 0) {
+    if (out_cancelled != NULL) {
+      *out_cancelled = 1;
+    }
+    return NULL;
+  }
 
   /* Refuse to format files that do not parse. */
   LangDiag diag;
@@ -1067,6 +1100,12 @@ char *lang_fmt_source_with_options(const char *src, size_t len,
   if (mod != NULL) {
     lang_module_free(mod);
   }
+  if (cancel != NULL && cancel(cancel_ud) != 0) {
+    if (out_cancelled != NULL) {
+      *out_cancelled = 1;
+    }
+    return NULL;
+  }
 
   LangToken *tokens = NULL;
   size_t n_tokens = 0;
@@ -1074,28 +1113,60 @@ char *lang_fmt_source_with_options(const char *src, size_t len,
     lang_tokens_free(tokens);
     return NULL;
   }
+  if (cancel != NULL && cancel(cancel_ud) != 0) {
+    lang_tokens_free(tokens);
+    if (out_cancelled != NULL) {
+      *out_cancelled = 1;
+    }
+    return NULL;
+  }
 
   FmtItems its;
+  memset(&its, 0, sizeof(its));
+  its.cancel = cancel;
+  its.cancel_ud = cancel_ud;
   int ok = build_items(src, len, tokens, n_tokens, &its);
   lang_tokens_free(tokens);
 
   StrBuf out;
   sb_init(&out);
+  if (its.cancelled) {
+    free(its.items);
+    if (out_cancelled != NULL) {
+      *out_cancelled = 1;
+    }
+    return NULL;
+  }
   if (!ok) {
     free(its.items);
     return NULL;
   }
   if (opts->organize_imports && !organize_imports(src, &its)) {
+    int cancelled = its.cancelled;
     free(its.items);
+    if (out_cancelled != NULL) {
+      *out_cancelled = cancelled ? 1 : 0;
+    }
     return NULL;
   }
   if (!format_items(src, &its, opts, &out)) {
+    int cancelled = its.cancelled;
     free(its.items);
     sb_free(&out);
+    if (out_cancelled != NULL) {
+      *out_cancelled = cancelled ? 1 : 0;
+    }
     return NULL;
   }
   free(its.items);
 
+  if (cancel != NULL && cancel(cancel_ud) != 0) {
+    sb_free(&out);
+    if (out_cancelled != NULL) {
+      *out_cancelled = 1;
+    }
+    return NULL;
+  }
   size_t result_len = out.len;
   int differs = (result_len != len) || (len > 0 && memcmp(out.data, src, len) != 0);
   if (out.data == NULL) {
@@ -1112,6 +1183,21 @@ char *lang_fmt_source_with_options(const char *src, size_t len,
     *changed = differs;
   }
   return out.data;
+}
+
+char *lang_fmt_source_with_options(const char *src, size_t len,
+                                   const LangFmtOptions *opts,
+                                   size_t *out_len, int *changed) {
+  return fmt_source_common(src, len, opts, out_len, changed, NULL, NULL,
+                           NULL);
+}
+
+char *lang_fmt_source_cancellable(const char *src, size_t len,
+                                  size_t *out_len, int *changed,
+                                  int *out_cancelled, LangFmtCancelFn cancel,
+                                  void *ud) {
+  return fmt_source_common(src, len, NULL, out_len, changed, out_cancelled,
+                           cancel, ud);
 }
 
 char *lang_fmt_source(const char *src, size_t len, size_t *out_len,

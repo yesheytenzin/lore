@@ -10,14 +10,158 @@ FFI ABI target and benchmark competitor.
 
 `lang build [options] <file>`:
 
-- `--backend=direct|arm64|fast|llvm` (default `direct`; `fast` uses the
-  copy-and-patch development backend; `arm64` emits AArch64 asm/object/ELF);
-- `--emit=ir|asm|obj|elf` writes to stdout by default, or atomically to
-  `-o PATH` when given. `ir` is the textual Lang IR dump (available with
-  the direct backend); `asm`/`obj`/`elf` use the direct x86-64 backend or
-  the AArch64 backend with `--backend=arm64`. `--backend=llvm` and `--backend=fast` build
-  executables only and reject `--emit`; `--backend=arm64` rejects
-  `--emit=ir`;
+- `--jobs N` (or `--jobs=N`, 1..1024; default 1) sets the frontend module
+  parse worker count. Imported modules are pre-parsed in parallel waves on a
+  temporary work-stealing `LangParPool` (per-worker deques with local
+  back-pop, round-robin victim front-steal, and a `lang_par_pool_steals`
+  receipt) when N > 1 and then consumed in the original deterministic DFS
+  order, so diagnostics, IR, objects, executables, and LLVM output are
+  byte-identical to `--jobs 1` (tested for direct builds,
+  `--emit=ir-json`, error diagnostics, missing/cyclic imports, and repeated
+  runs). Invalid or trailing `--jobs` values exit 2 with a `--jobs`
+  diagnostic. `lang check --jobs N` uses the same parse pool for discovery
+  parsing and a work-stealing/help-on-wait `Qe` pool for query check bodies
+  (`docs/query-engine.md`). Parse-result arenas grow geometrically and
+  recycle freed blocks through a bounded per-size-class pool
+  (`LangArenaStats` receipts);
+- Deterministic build cache: `--cache-dir DIR` (or `LANG_BUILD_CACHE_DIR`,
+  default `.lang-cache/build`) stores native executable artifacts (single
+  source `lang build`), per-source relocatable objects and final linked
+  executables for multi-input `lang build <src...> [objects...]` builds,
+  standalone `--emit=*` outputs (`emit-ir`, `emit-ir-json`, `emit-asm`,
+  `emit-obj`, `emit-elf`, `emit-pie`, `emit-c-header`, and direct LLVM text
+  emission), and LLVM pipeline outputs (`llvm-executable`, `llvm-object`,
+  `llvm-assembly`, `llvm-ir`, `llvm-shared`). Keys cover the cache format,
+  compiler version and running compiler executable SHA-256, artifact kind,
+  options (backend, target, opt level,
+  layout, debug, min-size, runtime mode, LLVM LTO/PGO/AutoFDO/BOLT/seed/
+  target/tool overrides, IR-profile and profile-out paths/content), the
+  complete ordered module graph (canonical module path, source SHA-256,
+  public-interface SHA-256, and import edges), and toolchain/profile state:
+  resolved clang/lld/llvm-profdata/llvm-bolt and native assembler tool
+  path + content SHA-256, shared-runtime source content SHA-256, sysroot
+  path + filesystem state, and PGO (primary/extra)/AutoFDO/BOLT profile
+  content SHA-256. LLVM multi-input links hash every ordered input (Lang
+  source module graphs, `.ll` files, `.o`/`.a`/`.so` contents) and all
+  pipeline options. Native multi-input final-link keys cover the ordered
+  source object keys or external object/archive/shared-library path +
+  content SHA-256, backend/target/optimization/min-size/layout and link flags;
+  a hit installs the cached executable atomically without invoking the
+  linker. `--no-cache` (or `LANG_BUILD_CACHE=0|false|off|no|disabled|none`)
+  disables reads and writes without creating cache directories; outputs are
+  byte-identical either way. Multi-input Lang sources are emitted concurrently
+  on the `--jobs N` `LangParPool` (`jobs=1` sequential) and linked in input
+  order; editing one source rebuilds only that object (hit objects are
+  reused), invalidates the final-link key, and relinks, with output
+  byte-identical for any `--jobs` count. Cache entries carry a metadata
+  size/key/digest and are verified on read; malformed, truncated, or
+  digest-mismatched entries emit a `lang: warning: build cache ... is corrupt
+  (...); rebuilding` diagnostic, are removed, and are rebuilt safely. Per-unit
+  reference files report stale entries when content, interface, options,
+  profiles, or toolchain/sysroot/linker state change. `--cache-report PATH`
+  (or `LANG_BUILD_CACHE_REPORT`) writes an atomic deterministic
+  schema-version-1 JSON receipt for builds, multi-input links, LLVM builds,
+  and standalone emits with `summary` (`lookups`, `hits`, `misses`, `stale`,
+  `corrupt`, `disabled`, `writes`, `relinked`) and per-unit `entries`
+  (`artifact`, `unit`, `key`, `status`, backend/options, module paths with
+  content/interface SHA-256 hashes, `artifact_bytes`, `relinked`). Direct
+  `lang_llvm_pipeline_build_module` calls are not cached (the CLI/source-path
+  and `lang_llvm_pipeline_link` entry points are); `--backend=llvm` builds
+  with `--pgo=generate`, `--pgo-train`, `--keep-temps`, or `--verbose` bypass
+  caching to preserve their side effects/diagnostics; import graphs are still
+  one whole-program artifact per root input (no per-import object reuse), and
+  `--backend=lean-x64` executable output is not cached by this cache;
+- Deterministic precompiled stdlib interface/header cache:
+  `lang stdlib-cache build|verify|list [--stdlib DIR] [--out PATH|--cache PATH]
+  [--json]` (and `make stdlib-cache`, writing
+  `build/cache/stdlib-headers.lph` next to the compiler binary by default;
+  `LANG_STDLIB_CACHE` overrides the path or disables the cache with
+  `0|false|off|no|disabled|none`). The artifact is binary little-endian with
+  magic `LOREPHC1`, format version, header size, payload length/SHA-256,
+  compiler SHA-256 (SHA-256 of the running compiler executable), and sorted
+  entries keyed by relative stdlib module path. Each entry carries source
+  content SHA-256, public-interface SHA-256 plus canonical interface text
+  (exports/types/effects/derive markers), export name/kind lists, type
+  declarations, effect (`needs`) names, `@derive` markers, import edges, and
+  an AST payload with its own SHA-256. `lang check`, `lang run`, `lang build`,
+  and package/driver module parsing consult the artifact only for paths
+  resolved from the stdlib tree (or `LANG_STDLIB`) after reading the source
+  and verifying its content SHA-256; a hit strictly validates format/compiler
+  match, payload digest, entry metadata digest, AST codec bounds/limits and
+  re-computed public interface hash, then skips lex/parse and reuses the
+  decoded AST. Any missing artifact/entry, compiler/version mismatch, content
+  change, digest mismatch, malformed/truncated codec payload, or interface
+  mismatch falls back silently to source parsing and never changes
+  diagnostics, IR, executable bytes, or stdout/stderr. `--no-cache` disables
+  the stdlib cache too; missing prebuilt and `--no-cache` produce
+  byte-identical results. `LANG_STDLIB_CACHE_REPORT=PATH` writes a
+  deterministic schema-version-1 JSON receipt (`summary` with lookups/hits/
+  misses/stale/corrupt/disabled/rebuilt/artifact_entries and sorted `entries`
+  with module/status/content+interface SHA-256/metadata counts). Limits: this
+  skips stdlib lex/parse only; merge/rewrite, sema, ownership checking,
+  monomorphization, lowering and backend emission still run in deterministic
+  DFS order, runtime C/assembly headers and builtin injection are outside the
+  artifact, and the artifact must be generated explicitly (`make
+  stdlib-cache` or CLI) rather than by `make all`;
+- `--backend=direct|arm64|fast|llvm|riscv64|lean-x64` (default `direct`;
+  `fast` uses the copy-and-patch development backend; `arm64` emits AArch64
+  asm/object/ELF; `riscv64` emits the bounded direct RV64I subset as
+  asm/object/ELF; `lean-x64` runs the bounded verified Lean x86-64 backend,
+  see below);
+  `--target=x86_64|aarch64|riscv64` or a Linux ELF triple
+  (`x86_64-linux-gnu`, `aarch64-linux-gnu`, `riscv64-linux-gnu`,
+  `*-unknown-linux-musl`, ...) selects the target for LLVM and the
+  direct/ARM64/fast/RISC-V paths.  A Linux `aarch64` triple with
+  `--backend=direct` (default) selects the direct ARM64 backend and links with
+  the built-in AArch64 ELF linker; a `riscv64` target selects the direct
+  RV64I backend and the built-in RISC-V ELF linker (`--backend=riscv64`
+  accepts matching RISC-V targets); `--backend=arm64` accepts matching
+  AArch64 triples and rejects mismatched architectures.
+  macOS/Darwin and Windows triples (for example `x86_64-apple-darwin`,
+  `aarch64-apple-macos`, `x86_64-pc-windows-msvc`, `x86_64-w64-mingw32`) are
+  rejected with an explicit "unsupported target" usage error (exit 2) and no
+  output; they are not silently redirected to ELF output.  `--sysroot DIR`
+  validates that `DIR` is a readable directory and passes `--sysroot=DIR` to
+  every clang/gcc-driver invocation (LLVM pipeline and shared-runtime
+  assembly); direct GNU `as` has no sysroot flag.  Tool discovery for the
+  AArch64 shared runtime probes `LANG_RUNTIME_AS`, `AS`,
+  `aarch64-linux-gnu-as`, `CLANG`/`clang`, then
+  `aarch64-linux-gnu-gcc`/`aarch64-linux-gnu-cc`, failing loudly with the
+  tried tools when none can assemble; x86-64 probes `LANG_RUNTIME_AS`, `AS`,
+  `as`, `CLANG`/`clang`.
+- `--emit=ir|ir-json|asm|obj|elf|pie|shared|c-header` writes to stdout by
+  default, or atomically to `-o PATH` when given. `c-header` emits a
+  deterministic FFI C header from the checked module's `extern "C"` and
+  `@repr(c)` declarations (`docs/ffi.md`). `ir-json` emits versioned
+  `lore-ir` JSON for the
+  Lean backend handoff regardless of backend selection. `ir` is the textual
+  Lang IR dump with the direct backend; `--backend=llvm --emit=ir` emits LLVM
+  IR. `asm`/`obj`/`elf` use the direct x86-64 backend, the AArch64 backend with
+  `--backend=arm64`, or the bounded RV64I backend with
+  `--backend=riscv64`/`--target=riscv64` (which rejects `--emit=pie|shared`). `--backend=fast` also supports
+  `--emit=asm|obj|pie`, and
+  `--backend=llvm` supports object/assembly/IR/shared outputs through its
+  pipeline (see `docs/llvm-pipeline.md`); `--backend=arm64` rejects
+  `--emit=ir`. `--backend=lean-x64` emits a static Linux x86-64 ELF64
+  executable from real compiler `ir-json` through
+  `scripts/lean-x64-backend.py` and `proofs/lean/RealBackendX64.lean` without
+  `cc`/`as`/`ld`/LLVM; it requires the pinned Lean 4.10.0 toolchain and Python
+  only when that backend is explicitly selected, so normal builds never need
+  Lean. Supported source/IR coverage is the bounded scalar/string/call/global/
+  stdio/contract subset (`bool`, `i32`, `i64`, `u32`, `u64`, `str`, direct
+  calls <=6 params, loops, globals, `str_len`, print/eprint/assert/contract,
+  trap outcomes); unsupported features (aggregates/arrays, f64, casts,
+  function values, pointers/views/boxes, extern calls, dynamic linking) fail
+  loudly with no fallback (script exit `3`, CLI exit `1` and no output).
+  `--emit=ir`/`ir-json` remain backend-independent; `--emit=asm|obj|elf|pie|
+  shared|c-header`, `--runtime=shared`, `--target`, `--ir-profile`,
+  `--profile-out`, and extra link inputs are rejected with exit `2`. The
+  standalone wrapper accepts a `.lore` source or `--ir-json FILE` and emits
+  the same deterministic ELF64 (`python3 scripts/lean-x64-backend.py ...`);
+  it verifies the pinned Lean version (`--lean`/`LANG_LEAN`), caches Lean
+  dependency `.olean`s under `build/lean-x64-cache`, runs Lean with
+  `PATH=/nonexistent`, and validates the ELF header/machine before atomic
+  install;
 - `--min-size` runs the deterministic IR min-size pass before direct,
   arm64, fast, and LLVM native builds, and before `--emit=ir` / direct and
   arm64 `--emit` modes.  For direct x86-64 executable output (`lang build
@@ -27,8 +171,10 @@ FFI ABI target and benchmark competitor.
   `--emit=obj` emits per-function/per-constant sections so `lang link
   --gc-sections` / `--icf` / `--min-size` can collect/fold them;
 - `--runtime=inline|shared` (executable builds with `--backend=direct`,
-  `arm64`, or `fast`; default `inline`, selected explicitly; shared mode is
-  not auto-enabled). `--runtime=shared` (synonym `--link-runtime`) suppresses
+  `arm64`, or `fast`; default `inline`, but executable entry points
+  automatically select the shared runtime when a module references shared
+  `__lang_*`/`lang_rt_*` externals or OS builtins such as concurrency/Box
+  helpers). `--runtime=shared` (synonym `--link-runtime`) suppresses
   the inline allocator/print helpers and routes print, alloc, assert, bounds
   checks, trap blocks, `str_len` and checked arithmetic/div/mod calls directly
   to the shared ABI v6 `lang_rt_*` symbols (the fast backend keeps its inline
@@ -37,7 +183,7 @@ FFI ABI target and benchmark competitor.
   `src/runtime/librt_x64.S` or `src/runtime/librt_arm64.S` plus a fixed-name
   adapter object converting the inline descriptor-pointer string convention
   to the shared by-value `LangStr` ABI (`__lang_rt_str_concat`,
-  `__lang_rt_str_eq`, `__lang_rt_str_cmp`); all 160 `lang_rt_*` symbols are
+  `__lang_rt_str_eq`, `__lang_rt_str_cmp`); all 220 `lang_rt_*` symbols are
   exposed, including concurrency, allocation, trap, print, string equality/
   ordering and checked-arithmetic entry points. On ARM64 the adapter also
   keeps `__lang_rt_init` for BSS string descriptors. The runtime and adapter are
@@ -53,6 +199,26 @@ FFI ABI target and benchmark competitor.
 - `-O0..-O3` (IR optimizer for `-O1+`; LLVM optimization level for the
   `llvm` backend). `--emit=ir` defaults to `-O1` when no `-O` flag is given;
   other emit/build modes default to `-O0`;
+- Deterministic profile-guided IR layout: `--ir-profile=PATH` (or
+  `--ir-profile PATH`) with `-O1`..`-O3` applies the strict
+  `lore-ir-profile v1` entry/block/edge/call profile described in
+  `docs/optimizer.md` to the shared IR for all backends (hot/cold block layout
+  plus stable function reordering); legacy entry/block-only v1 profiles remain
+  accepted. Malformed/unknown/duplicate/non-CFG-edge/unknown-call or
+  unreadable profiles fail with `E0372`, and `-O0` rejects the flag. Without it
+  outputs are unchanged;
+- Runtime entry/block/edge/call collection and merging: `--profile-out=PATH`
+  (or `--profile-out PATH`) instruments an executable build with entry/block
+  counters, conditional branch target/fallthrough edge counters and direct
+  call counters, and writes canonical `lore-ir-profile v1` text to `PATH` on
+  normal return from `main` (stale file removed first; traps/early exits leave
+  no profile; single-threaded programs only; supported on direct/fast/ARM64/
+  LLVM and rejected on `riscv64`, `--emit`, multiple inputs, and combined
+  `--ir-profile` with exit 2). `lang profile merge [-o PATH] PROFILE...`
+  deterministically sums/normalizes entry/block/edge/call profiles;
+  malformed/duplicate/unknown/overflow inputs fail with `E0372`, and merged
+  output feeds back directly via `--ir-profile`. The instrumentation path is
+  part of the build-cache key.
 - LLVM release options: `--lto`, `--pgo=generate|use`, `--pgo-profile=PATH`,
   `--pgo-train`, `--autofdo=PATH`, `--bolt`, `--bolt-profile=PATH`,
   `--llvm-report`, `--keep-temps`. These require `--backend=llvm`; the CLI
@@ -71,7 +237,8 @@ FFI ABI target and benchmark competitor.
   check `fflush(stdout)`/`ferror(stdout)` and return exit 2 on stdout write
   failure.
 
-`lang link [-o PATH] [--relocatable|--pie|--shared|--dynamic]
+`lang link [-o PATH] [--relocatable|--pie|--shared|--dynamic|--dynamic-pie]
+[--target=x86_64|aarch64|LINUX-TRIPLE]
 [--dynamic-linker PATH] [--needed LIB]... [--crt PATH]... [--soname NAME]
 [--rpath DIRS|--runpath DIRS] [--enable-new-dtags|--disable-new-dtags]
 [--start-group|--end-group] [--lazy] [--interpose] [--entry SYM]
@@ -104,19 +271,72 @@ are resolved by the dynamic linker through PLT/GOT/`JUMP_SLOT`/`GLOB_DAT`.
 A generated `_start` calls `main` and libc `exit` when no input defines
 `_start`; `--crt PATH` (repeatable) adds a CRT ET_REL object (for example
 `/usr/lib/crt1.o`) before positional inputs, whose `_start` is then used.
-Dynamic executables are `ET_EXEC` only (no dynamic ET_DYN PIE), ignore
-GC/ICF.  GNU hash (`.gnu.hash`/`DT_GNU_HASH`), AArch64 lazy PLT binding,
-shared-library interposition (`--interpose`), thin-archive BSD long names,
-linker-script `MEMORY`/`INCLUDE`/wildcards, and default/weak symbol-version
-metadata (`.gnu.version`/`.gnu.version_d`/`.gnu.version_r` with
-`DT_VERSYM`/`DT_VERDEF`/`DT_VERNEED`) are supported.  Named symbol-version
-binding, versioned relocatable inputs, TLS relocations and `DT_INIT_ARRAY`
-remain unimplemented (structured diagnostics where applicable); see
-`docs/link-pipeline.md` for details.
+Dynamic executables support `ET_EXEC` and dynamic PIE (`ET_DYN` with
+`DF_1_PIE`) and ignore GC/ICF.  GNU hash (`.gnu.hash`/`DT_GNU_HASH`), AArch64
+lazy PLT binding, shared-library interposition (`--interpose`), BSD extended
+and GNU long archive member names (ordinary and thin archives), link-time
+`--gc-sections`/`--icf` for executable, PIE and relocatable output, linker-script
+`MEMORY`/`INCLUDE` plus `.text` placement/alignment and integer symbol
+assignments, and full symbol-version metadata (`.gnu.version`/
+`.gnu.version_d`/`.gnu.version_r` with `DT_VERSYM`/`DT_VERDEF`/`DT_VERNEED`,
+merged versioned relocatable inputs and named `@`/`@@` bindings) are
+supported.  TLS models LE/IE/GD/LD/TLSDESC (x86-64 and AArch64) and LE/IE/
+GD/LD Variant I (RISC-V 64; TLSDESC explicitly rejected) with dynamic TLS
+relocations are supported as documented in `docs/link-pipeline.md`, but
+`DT_INIT_ARRAY`/`DT_FINI_ARRAY`/CTORS, linker instruction relaxation (for
+example TLSDESC to TLSLE in static executables), and GC/ICF on shared/dynamic
+output remain unimplemented.  See `docs/link-pipeline.md` for the complete
+relocation, TLS, script and limitation details.
 `--shared`/`--dynamic` cannot be combined with `--pie` or `--relocatable`;
-GC/ICF are currently ignored for shared and dynamic output (as for
-relocatable output).  Relocation failures report type, section, offset and
-symbol.
+relocation failures report type, section, offset and symbol.  `--target` sets
+the expected input ELF machine (`EM_X86_64`/`EM_AARCH64`) and rejects
+mismatched objects with a diagnostic; unsupported macOS/Windows triples are
+rejected at argument parsing, and `--sysroot` is rejected for `lang link`
+because the built-in linker links explicit object/archive/CRT paths rather
+than searching system libraries.  `STT_GNU_IFUNC` symbols and unknown
+relocation types fail with structured `unsupported` diagnostics for both
+architectures (relocatable output still preserves unknown relocation types
+for a later link).
+
+`lang lint [--json] <file>...` runs deterministic loader/semantic-aware lint
+rules and exits `0` when clean, `1` when any warning (or source diagnostic) is
+produced, and `2` on I/O/usage errors. Registered rules: `W0101` unused value,
+`W0102` unused local (local/loop/pattern binding never referenced), `W0103`
+unused parameter, `W0104` unreachable statement after a guaranteed terminator
+(`return`/`break`/`continue`, exhaustive terminating `if`/`match`/`scope`),
+`W0105` unused explicit `as` alias or wildcard import declaration (plain
+module imports and `pub` re-exports are exempt), `W0106` redundant cast whose
+semantically resolved operand and target types are equal, and `W0200`
+reference to a declaration annotated with `@deprecated` or
+`@deprecated(REPLACEMENT)` (`spec/06-declarations.md` §06.16), including
+references to imported declarations resolved through aliases, wildcards, and
+re-exports. Imported modules are loaded through the shared loader with
+overlay support (`lang_lint_findings_overlay` for unsaved LSP buffers;
+deterministic 64-bit content hashes exposed by `lang_program_module_hash` /
+`lang_program_content_hash`), and type-aware rules use the merged program's
+semantic analysis. Identifiers starting with `_` are exempt from
+`W0102`/`W0103`. Suppression comments use `// @allow(W0102)` /
+`// @suppress(W0101, W0102)` (or `*`/`all`; a W0199 comment naming the code
+also works) and suppress only the named codes on the annotated line and the
+next line. `--json` emits each diagnostic with its optional structured
+`"fix":{"label":...,"edits":[{"start":N,"end":N,"replacement":"..."}]}` and
+reports `"suppressed":N` when non-zero.
+
+`lang fix [--rule NAME] [--check] [--apply|--write] [--json] <file>...`
+applies the shared structured fixes deterministically (atomic temp-file
+rename, conflict detection, convergence checked in bounded passes). Rules:
+`unused-value` (`W0101` statement removal), `unused-local` (`W0102` removal
+only when the initializer is absent or side-effect-free), `unreachable`
+(`W0104` statement removal), `unused-import` (`W0105` unused alias/wildcard
+import removal), `redundant-cast` (`W0106` cast-suffix removal preserving
+source parentheses/order), `deprecated` (alias `migration`; rewrites `W0200`
+reference sites to the `@deprecated(REPLACEMENT)` name when it resolves in
+the reference scope, including across imports), `lint` (all structured lint
+fixes), `whitespace`/`format` (canonical formatter), and `all` (lint fixes
+then formatting). Suppressed findings are never fixed. Compatibility tiers,
+deprecation cycle, and migration corpora are documented in
+`docs/stability.md` and `docs/migration.md` and tested by
+`tests/compat/test_compat.py`.
 
 `lang run` uses the bytecode VM interpreter for conformance/development.
 `lang build` produces freestanding native x86-64 ELF executables with raw
@@ -170,6 +390,9 @@ int lang_build_arm64_file_runtime(const char *path, const char *out_path,
 int lang_build_fast_file_runtime(const char *path, const char *out_path,
                                  int opt_level, int json, int min_size,
                                  int runtime_mode);
+int lang_build_lean_x64_file_runtime(const char *path, const char *out_path,
+                                     int opt_level, int json, int min_size,
+                                     int runtime_mode);
 /* Legacy wrappers kept for the CLI: default optimization level 1. */
 int lang_emit_ir_file(const char *path, int json);
 int lang_run_native_file(const char *path, int json);
@@ -209,6 +432,14 @@ source file
   -> lang_ir_verify_module        (fails closed with E0000 issues)
   -> lang_ir_optimize_module      (only when opt_level >= 1; -O0 is a no-op)
   -> direct x86-64 backend        (default: asm/obj/freestanding ELF64)
+     or direct RV64I backend      (--backend=riscv64/--target=riscv64:
+                                   bounded scalar/string subset -> asm/ET_REL/
+                                   static ELF64, objects link via built-in
+                                   RISC-V linker)
+     or verified Lean x64 backend (--backend=lean-x64: real ir-json through
+                                   proofs/lean/RealBackendX64.lean -> static
+                                   ELF64 with no cc/as/ld; Lean required only
+                                   for this backend)
      or LLVM pipeline             (--backend=llvm: emit IR, assemble
                                    src/runtime/librt_x64.S, clang -O<n>)
      or --runtime=shared          (direct/arm64/fast: emit shared-ABI object,
@@ -275,6 +506,19 @@ cleanup fixpoint runs:
   `STORE_LOCAL` with no path to a subsequent `LOAD_LOCAL` before an overwrite
   is lowered to a stack-balanced `POP`, preserving RHS evaluation, traps and
   side effects;
+- pure-expression CSE/GVN: hash-consed scalar expressions over literals,
+  versioned local loads, versioned/read-only scalar global loads and pure
+  unary/binary/cast/string-length ops are merged within a basic block, and
+  read-only-local/constant/read-only-global expressions are shared across
+  blocks when the first occurrence's block dominates later ones. Integer
+  commutative operators and equality/inequality canonicalize operand value
+  numbers (`a + b` and `b + a` share), while f64 add/mul stay ordered. Global
+  loads are versioned across `STORE_GLOBAL`/`LIR_CALL` or treated as
+  function-wide read-only keys when never mutated or called through. The
+  first computation stores a copy to a `$cse<N>` temporary and later complete
+  expression trees become a load of that temporary; overlapping trees are
+  resolved outermost-first, trapping ops are safe under dominance, and heap
+  accesses/calls are never shared (see `docs/optimizer.md`);
 - safe algebraic identity strength cleanup (`x + 0`, `x - 0`, `x * 1`,
   `x / 1`, `x ^ 0`, `x | 0`, `x & ~0`, shift-by-zero on integer types only);
   operations that can trap on overflow/divide/range (including float
@@ -303,9 +547,25 @@ cleanup fixpoint runs:
   fallthrough-jump removal, and CFG unreachable-block cleanup with dense label
   compaction.
 
-At `-O2`/`-O3` four additional deterministic passes run between cleanup
-fixpoints:
+At `-O2`/`-O3` additional deterministic passes run between cleanup fixpoints
+(see `docs/optimizer.md` for pass details, receipts and remaining scope):
 
+- **Self tail-call elimination**: a direct self call immediately followed by
+  its matching `RET` (with only NOPs between, so `defer`/drop cleanup keeps it
+  out of scope) becomes reverse-order parameter stores and a jump to a loop
+  label at function entry when stack depth at the call is exactly the
+  parameter count. Deep direct tail recursion runs in constant stack space;
+  argument order, checks, traps and stdout are preserved, while eliminated
+  recursive frames no longer appear in trap backtraces. Counter:
+  `self_tail_calls`.
+- **Native tail-call lowering**: independent of `-O2`, direct/fast x86-64,
+  direct/fast AArch64, direct RV64I and LLVM codegen lower eligible direct
+  `CALL`+`RET` tail positions (scalar register-only signatures, exact return
+  type, no aggregate/variadic/ABI-marshal requirement) to native frame-teardown
+  jumps or LLVM `musttail`; unsupported sites remain ordinary calls and RISC-V
+  unsupported constructs fail closed with `E0000`. See `docs/optimizer.md`;
+  counters `DirectX64SizeStats`/`FastDevStats`/`DirectArm64Stats`
+  `tail_calls_native`.
 - **Bounded counted-loop unrolling** for canonical straight-line loops
   (`label L; load iv; push limit; cmp; jz/jnz exit; body; load iv; push step;
   add/sub; dup; store iv; pop; jmp L; label exit`) whose initial `iv` is a
@@ -337,6 +597,23 @@ fixpoints:
   (`LANG_IR_INLINE_MAX_CALLEE_INSTRS=24`, `LANG_IR_INLINE_MAX_SITES=64`,
   `LANG_IR_INLINE_MAX_ADDED=512`, `LANG_IR_INLINE_MAX_DEPTH=2` in
   `src/ir/optimize.h`); call-graph cycles are rejected by a cycle guard.
+- **Affine induction strength reduction** for canonical straight-line counted
+  loops with literal step and no external header entries: adjacent `iv * k`
+  expressions (k literal, either order) become a `$aff` accumulator, with
+  decrement latches (`iv -= step`) deriving the exact negative delta. Loops
+  with literal initial value and limit use bounded static simulation (up to
+  65536 iterations) to prove every original product, the extra post-latch
+  product and the delta exact in the declared integer type, so zero-trip
+  loops and possible R0002 traps are not rewritten. Loops with a non-literal
+  initial value or limit instead use an exact peeled first iteration: the
+  preamble checks the original condition, the peeled body computes the
+  original checked `MUL` into `$aff`, and the main loop performs a checked
+  `ADD` of the exact delta at the same source position, preserving trap
+  outcome/order and zero-trip behavior across the VM and all backends.
+  Counters: `affine_strength_reductions`, `affine_temporaries`,
+  `affine_peeled_loops`. Nested counted loops become fully unrollable after
+  inner cleanup removes the inner labels (driver retries unrolling up to
+  eight rounds within the existing bounds).
 - **Loop-invariant pure-expression hoisting** for natural single-header loop
   regions (validated so no external edge enters the loop interior). Only a
   contiguous, self-contained expression made of literal pushes, loads of
@@ -358,8 +635,12 @@ jump threading, unreachable instructions removed, algebraic simplifications,
 proof-backed strength reductions and elided trap checks, unrolled loops /
 cloned iterations / instructions added by unrolling, 2x partially unrolled
 loops / cloned pairs / instructions added, loop-invariant hoists,
-and inlined sites/added instructions plus recursive/budget/depth rejections. Cross-block rewrites also increment the
-aggregate folded-constant / copy-propagation counters. Stats are zeroed on
+inlined sites/added instructions plus recursive/budget/depth rejections,
+CSE eliminated expressions / local and global reuses / temporaries /
+commutative reuses / global-load reuses, self tail calls lowered, and affine
+induction reductions/temporaries/peeled loops. Cross-block
+rewrites also increment the aggregate folded-constant / copy-propagation
+counters. Stats are zeroed on
 entry and only published on success. Dead-global/string/local-table cleanup
 is performed by the separate `--min-size` pass (`docs/min-size.md`).
 
@@ -407,8 +688,10 @@ parallel binary encoder and AT&T GAS textual emitter:
   runtime-helper symbols plus globals/undefined externs), `.strtab`,
   `.shstrtab`, `.note.GNU-stack`, and non-alloc DWARF v4
   `.debug_line/.debug_info/.debug_abbrev/.debug_str` plus `.eh_frame` when
-  linked with `dwarf_line.c`/`dwarf_info.c`; object debug addresses remain
-  flat-code-relative (deterministic, no debug relocations).  Object emission
+  linked with `dwarf_line.c`/`dwarf_info.c`; object debug addresses use
+  `.text`-relative values plus `.rela.debug_line`/`.rela.debug_info`/
+  `.rela.eh_frame` so the built-in linker can merge and relocate them.
+  Object emission
   does not require `main` and does not define a strong `_start` by default
   (`direct_x64_emit_object_ex(..., include_startup=1)` opts into startup
   emission); `lang link` synthesizes startup when linking objects that define
@@ -435,9 +718,9 @@ parallel binary encoder and AT&T GAS textual emitter:
 
 `src/backend/dwarf_info.{h,c}` builds deterministic DWARF v4 compile-unit
 metadata: one `DW_TAG_compile_unit`, deterministic type DIEs, and one
-`DW_TAG_subprogram` per source function. The direct x86-64 and ARM64 backends
-build a `DwarfTypePool` from `LangIrModule.types` so aggregate kinds are full
-DIE trees instead of opaque base types:
+`DW_TAG_subprogram` per source function. The direct and fast x86-64/ARM64
+backends build a `DwarfTypePool` from `LangIrModule.types` so aggregate kinds
+are full DIE trees instead of opaque base types:
 
 - scalar types are `DW_TAG_base_type` (`bool`, `i32`, `i64`, `u32`, `u64`,
   `f64`, `char`);
@@ -453,8 +736,8 @@ DIE trees instead of opaque base types:
   is a `DW_TAG_structure_type` named `str` with `data` (pointer to `char`)
   and `len` (`u64`) members. Struct member/array element/enum underlying and
   pointer target references are patched after DIE emission, so the pool may
-  reference forward types deterministically. Callers that supply no pool
-  (for example fast-dev) keep the legacy opaque 8-byte base-type encoding;
+  reference forward types deterministically. Callers that supply no pool keep
+  the legacy opaque 8-byte base-type encoding;
 - subprograms carry `DW_AT_name`, `DW_AT_low_pc`/`DW_AT_high_pc`,
   `DW_AT_decl_file` (file 1 of `.debug_line`), `DW_AT_decl_line` (exact
   declaration line from `LangIrFunction.decl_line`, falling back to the
@@ -463,45 +746,74 @@ DIE trees instead of opaque base types:
   the aggregate/scalar return type. Formal parameters are
   `DW_TAG_formal_parameter` children with names, declaration lines, resolved
   types and location expressions. Locals live in nested
-  `DW_TAG_lexical_block` scopes: the direct backends emit a conservative
-  nested chain (ARM64 groups equal-range locals into one block) whose PC ranges are suffix unions of the locals' observed
-  live-range PCs (first/last local reference in the emitted code), so every
-  variable's block contains its live range while sibling blocks never overlap
-  and child ranges stay inside their parent. This is range-aware scoping
-  without requiring a `.debug_loc` section; the builder also accepts an
-  arbitrary nested block tree and a legacy function-body block when no
-  blocks are supplied. Locations are `DW_OP_fbreg` offsets relative to the
-  CFA for both ARM64 stack slots and the direct x86-64 frame/SSA debug home
-  slots (maintained on prologue parameter initialization and local stores);
-  the builder API also supports register location expressions. The builder
+  `DW_TAG_lexical_block` scopes: direct x86-64, direct ARM64 and fast ARM64
+  emit a conservative nested chain (equal-range locals grouped into one
+  block) whose PC ranges are suffix unions of the locals' observed live-range
+  PCs (first/last local reference in the emitted code), so every variable's
+  block contains its live range while sibling blocks never overlap and child
+  ranges stay inside their parent. Fast x86-64 now emits the same
+  suffix-union nested lexical blocks and a `.debug_loc` location list for
+  caller-saved pinned locals (`R10`/`R11`): register locations
+  `DW_OP_reg10`/`DW_OP_reg11` while live and CFA-relative
+  `DW_OP_fbreg` spill slots across clobbering calls, with `.rela.debug_loc`
+  relocations in objects (and absolute base-address lists in executables);
+  locals pinned to RBX/R12/R13 use `DW_OP_regN`, stack-slot locals use
+  `DW_OP_fbreg`, and rematerialised constant pins have no location while
+  clobbered instead of guessing a stale register. The builder also accepts
+  an arbitrary nested block tree and a legacy function-body block when no
+  blocks are supplied. Locations are `DW_OP_fbreg` offsets relative to the CFA for ARM64
+  stack slots and x86-64 frame/SSA debug home slots (maintained on prologue
+  parameter initialization and local stores); the builder API also supports
+  register location expressions. The builder
   emits `.debug_abbrev`, a deduplicated sorted `.debug_str`, and `.eh_frame`
   CIE/FDE records. The x86-64 CFI uses `rsp+8` at entry with `rip` at CFA-8,
   the `push rbp; mov rsp,rbp` prologue (`rbp+16` body rule), and at the
   post-prologue PC emits `DW_CFA_offset` rules for each callee-saved register
-  the SSA allocator stored in the frame (at CFA-16-8*k). The AArch64 CFI uses
+  stored in the frame: direct x86-64 uses CFA-16-8*k, while fast x86-64
+  supplies explicit factored CFA offsets for its spill-area save slots
+  (`DwarfFuncInfo.saved_factored`). The AArch64 CFI uses
   `sp+0` at entry and the `stp x29,x30,[sp,#-16]!` + stack-adjustment
   prologue (`sp+16`..`sp+16+framesize`, `x29` at CFA-16, `x30` at CFA-8).
-  Both emit one FDE with a PC range per source function.
+  The direct RISC-V CFI uses return column `x1` (`ra`), `sp+0` at entry, and
+  the `addi sp,sp,-16`/`sd ra`/`sd s0`/`mv s0,sp` prologue (`sp+16` then
+  `s0+16`, `ra` at CFA-8, `s0` at CFA-16). All emit one FDE with a PC range
+  per source function.
 
 Addresses follow the `.debug_line` convention (`.text`-relative for objects,
-final virtual addresses for executables) and no relocations are emitted;
-`.eh_frame` and the debug sections are non-alloc `SHT_PROGBITS` metadata.
-Direct x86-64 and ARM64 **executables** additionally carry a non-alloc
-`.eh_frame_hdr` section built by `dwarf_eh_frame_hdr_build()` (and the
-equivalent ARM64 writer helper): version 1 with
+final virtual addresses for executables). Relocatable objects emit
+`.rela.debug_line`/`.rela.debug_info`/`.rela.eh_frame` (and `.rela.debug_loc`
+when present) for address-bearing fields; the built-in linker merges and
+relocates those sections into executable/PIE/shared/dynamic outputs.
+`.eh_frame` and debug sections are non-alloc `SHT_PROGBITS` metadata.
+Direct/fast x86-64 and ARM64 **executables**, plus built-in linker
+executable/PIE/shared/dynamic/dynamic-PIE outputs, carry a non-alloc
+`.eh_frame_hdr` section built by `dwarf_eh_frame_hdr_build()` (standalone
+ARM64 also has its equivalent writer helper): version 1 with
 `eh_frame_ptr_enc = DW_EH_PE_pcrel|sdata4 (0x1b)`,
 `fde_count_enc = DW_EH_PE_udata4 (0x03)`,
 `table_enc = DW_EH_PE_datarel|sdata4 (0x3b)`, and a binary-search table
 sorted by FDE initial location whose entries point at the matching FDE
-records in `.eh_frame`. Both header builders validate the CIE shape (version
-1, empty augmentation), reject malformed/truncated records and reject FDEs
-whose CIE pointer does not reference an earlier valid CIE, and reject counts
-or PC/data-relative displacements that do not fit the encoded width. `.eh_frame`/`.eh_frame_hdr` executable section
-headers carry their final virtual addresses so the PC/data-relative encoding
-is self-consistent; the sections remain non-alloc and are not mapped by a
-PT_LOAD, matching the freestanding no-dynamic-unwinder design. Relocatable
-objects omit `.eh_frame_hdr`; the Lang linker ignores debug/unwind sections,
-so object round-trip/link behavior is unchanged.
+records in `.eh_frame`. The header builder accepts both the minimal
+empty-augmentation CIE layout and standard `zR` augmentation records emitted
+by clang/LLVM (including PC-relative FDE initial locations), validates the
+CIE version/augmentation/encoding, rejects malformed/truncated records,
+FDEs whose CIE pointer does not reference an earlier valid CIE, unsupported
+indirect/value encodings, and counts or PC/data-relative displacements that
+do not fit the encoded width. `.eh_frame`/`.eh_frame_hdr` section headers
+carry their final virtual addresses (`link base + file offset`) so
+PC/data-relative encodings are self-consistent for every link mode; the
+sections remain non-alloc and are not mapped by a PT_LOAD, matching the
+freestanding no-dynamic-unwinder design. The linker applies PC-relative debug
+relocations (including clang `R_X86_64_PC32`/`R_AARCH64_PREL32` `.eh_frame`
+fields) after layout using the final debug-section addresses, and fails
+closed with structured diagnostics on unsupported debug relocation types,
+unresolved symbols, out-of-range offsets/values, or malformed header input;
+GC/ICF-dropped local code referenced only by metadata leaves a zero field
+rather than inventing an address. Relocatable objects and relocatable
+`lang link --relocatable` output carry the merged non-alloc
+`.debug_*`/`.debug_loc`/`.eh_frame` sections and their `.rela.*` relocations
+(so a merged object can be linked again); objects/relocatables omit
+`.eh_frame_hdr`.
 
 Debug-line rows are recorded only for instructions that actually emit code:
 zero-code NOP/POP/label rows and unreachable tails produce no rows, duplicate
@@ -517,6 +829,48 @@ via binary32. `str.len` canonicalizes its `u32` result, debug line rows are
 only recorded for emitted code, malformed IR produces analyzer/SSA `E0000`
 diagnostics, and encoder/OOM failures propagate. `lang
 build` defaults to this backend.
+
+## Direct RISC-V 64 backend (bounded subset)
+
+`src/backend/riscv64.{h,c}` is a deterministic RV64I instruction encoder and
+fixup/relocation finalizer, and `src/backend/riscv64_direct.{h,c}` lowers a
+verified `LangIrModule` directly to RV64I machine-code ELF64 objects
+(`--emit=obj`), freestanding `EM_RISCV` executables (`--emit=elf` / build),
+and GAS-style assembly (`--emit=asm`) with no external assembler, linker,
+libc, or CRT. It is selected with `--backend=riscv64` or matching
+`--target=riscv64[‑linux-gnu]`; its objects link through the built-in RISC-V
+ELF linker (`lang link --target=riscv64...` and `docs/link-pipeline.md`) for
+static ET_EXEC/PIE/shared/dynamic/relocatable output, including TLS Variant I
+LE/IE/GD/LD (`R_RISCV_TPREL_*`, `TLS_GOT_HI20`, `TLS_GD_HI20`, `.tdata`/
+`.tbss` merge, `PT_TLS`, dynamic `DTPMOD64`/`DTPREL64`/`TPREL64`;
+`R_RISCV_TLSDESC_*` fail closed). The direct backend has no source-level TLS
+global surface and emits no TLS sections. Direct-backend
+`--emit=pie|shared`, `--runtime=shared`, and mismatched targets are rejected
+with explicit exit-2 diagnostics. `--backend=llvm --target=riscv64...`
+supports object/assembly/IR emission (RV64I) and fails closed for
+executable/shared output (no RISC-V shared runtime). Objects and
+executables carry deterministic non-alloc `.debug_line`/`.debug_info`/
+`.debug_abbrev`/`.debug_str` and RISC-V CFI `.eh_frame` sections (objects also
+carry `.rela.debug_line`/`.rela.debug_info`/`.rela.eh_frame` with
+`R_RISCV_64`/`R_RISCV_32`; executables also carry `.eh_frame_hdr`), with no
+`.debug_loc`, allocated unwind metadata, or strip-debug flag. See
+`docs/riscv64-direct.md` for the complete supported subset, frame/value/ABI
+model, ELF layout, relocations, DWARF/unwind model, and limitations.
+
+Current scope is intentionally bounded and fail-closed: scalars (`bool`,
+`i32`, `u32`, `i64`, `u64`), checked arithmetic/bitwise/shift/comparison
+operations, casts, control flow, calls with at most eight arguments,
+globals, string literals plus length/byte/equality/ordering helpers,
+print/assert/contract/exit builtins, and raw Linux `write`/`exit_group`
+syscalls. `f64`, arrays, structs, enums/match, boxes, pointers/views, string
+concatenation, extern calls, and >8 arguments are rejected with `E0000`
+diagnostics before any bytes are emitted. RV64I multiply/divide are emitted
+as software helpers (no M/A/F/D/C extension instructions). `tests/backend/
+test_riscv64_direct.py` validates ELF objects/executables with `readelf`/
+`llvm-objdump` where available and executes the emitted binaries on an
+independent Python RV64I ELF loader/emulator (stdout/exit parity with the
+VM; no `qemu-riscv64` required). The Lean `RiscvElf` emitter is separate and
+does not refine this C backend.
 
 ## LLVM backend and release pipeline
 
@@ -566,7 +920,10 @@ fixed-name object.
   PIE, relocatable, shared-object (`ET_DYN` with dynamic tables, PLT/GOT and
   `DT_NEEDED` shared-object inputs) and dynamic-executable (`ET_EXEC` with
   `PT_INTERP`, `DT_NEEDED`, libc-symbol PLT/GOT resolution and optional CRT
-  object inputs) output.
+  object inputs) output. GNU as's implicit undefined
+  `_GLOBAL_OFFSET_TABLE_` pseudo-symbol (emitted beside GOT relocations) is
+  ignored by unresolved-symbol diagnostics because the static linker
+  materializes GOT slots directly for each relocation's target symbol.
 - `src/runtime/librt.h` ABI v6 provides 8/16/32/64-bit atomics (including
   fetch-and/or/xor), futex, threads, mutexes, rwlock/condvar/once, bounded
   channels with try/timeout-send/recv, bounded M:N worker-pool tasks with
@@ -577,9 +934,11 @@ fixed-name object.
   `tests/runtime/` (including a best-effort pthread/TSan protocol harness).
   The LLVM backend links this shared runtime (`librt_x64.S`) into every
   executable; the direct/fast/ARM64 backends default to inline syscall
-  helpers and can opt into the shared runtime with `--runtime=shared`.
+  helpers for self-contained modules, opt into the shared runtime with
+  `--runtime=shared`, and automatically select it when a module references
+  shared `__lang_*`/`lang_rt_*` concurrency or Box helpers.
 - `src/runtime/librt_arm64.S` is the AArch64 Linux implementation of the
-  same ABI v6 surface (all 160 symbols, no undefined symbols): freestanding
+  same ABI v6 surface (all 220 symbols, no undefined symbols): freestanding
   GNU-as-compatible AArch64 assembly using raw Linux syscalls, `tpidr_el0`
   thread-local TCBs, LL/SC spinlocks/atomics, the AArch64 raw `clone`
   argument order, and AAPCS64 calling convention. It mirrors the x86-64
@@ -590,11 +949,12 @@ fixed-name object.
   and runtime behavior under `qemu-aarch64-static`/`qemu-aarch64`; the test
   skips cleanly when an AArch64 assembler/linker or QEMU is unavailable and
   is wired into `scripts/gate.sh`. The direct ARM64 backend defaults to its
-  inline syscall helpers and selects this runtime with
-  `lang build --backend=arm64 --runtime=shared` when an AArch64 assembler
-  (`aarch64-linux-gnu-as` or `clang`) is available; linking needs only the
-  built-in AArch64 static ELF linker. The LLVM pipeline selects its target
-  runtime automatically. `tests/runtime/test_shared_runtime.py` covers the
+  inline syscall helpers for standalone modules, selects this runtime with
+  `lang build --backend=arm64 --runtime=shared`, and automatically selects it
+  for modules that reference shared concurrency/Box helpers when an AArch64
+  assembler (`aarch64-linux-gnu-as` or `clang`) is available; linking needs
+  only the built-in AArch64 static ELF linker. The LLVM pipeline selects its
+  target runtime automatically. `tests/runtime/test_shared_runtime.py` covers the
   x86-64 and AArch64 shared-runtime build modes (including a no-external-ld
   AArch64 build) and skips AArch64 execution cleanly without an AArch64
   assembler/QEMU.
@@ -638,8 +998,52 @@ fixed-name object.
   share identical success/error/default semantics; declared non-generic
   `impl From for Target { fn from(src: Source) -> Target { ... } }`
   conversions are lowered as hidden IR functions and invoked on `?` error
-  paths. Local `drop Type { ... }` bodies are inlined after defer cleanup in
-  reverse declaration order on every structured scope exit.
+  paths. Local and `move`-parameter `drop Type { ... }` bodies are inlined
+  after defer cleanup in reverse declaration order on every structured scope
+  exit, guarded by hidden drop flags. On exits from nested scopes, all
+  `defer`/`errdefer` blocks of the exited scopes run in LIFO declaration
+  order first, then all remaining automatic drops run in reverse declaration
+  order; VM and native backends share this ordering. Overwrite assignment
+  drops the old live value before storing the replacement, including local
+  aggregate fields and array elements; implicit/explicit moves and returns
+  clear the source flag so moved-from values are not dropped, and discarded
+  expression-statement temporaries drop at statement end. Drop bodies are
+  validated by ownership (`E0302` borrow conflicts, `E0200` move/overwrite of
+  `self`). Struct/enum/array aggregates containing drop-typed fields,
+  payloads, or elements drop recursively (owner drop body, then fields /
+  active payloads / ascending array elements). Struct/tuple fields support
+  partial moves of any nesting depth with independent per-field drop flags:
+  moving a field or nested field leaves the remaining fields live and they
+  drop at scope exit; overwriting a field drops its old live value (or skips
+  the drop if that field was previously moved out) and resets its nested
+  flags; overwriting a whole field reinitializes its subtree. Fixed-array
+  elements likewise carry move-aware liveness flags: `move arr[i]` and
+  implicit element moves support constant and runtime indices (plus nested
+  fields/arrays inside elements), overwriting an element drops the old live
+  value unless moved and resets its nested flags, and array destruction
+  skips moved elements while preserving ascending index order. Runtime-index
+  element moves conservatively mark the owning aggregate partially moved in
+  static ownership until whole reassignment, while still allowing element
+  overwrites. Generic aggregate instantiations with drop-typed fields and
+  `drop` declarations for concrete generic instantiations (for example
+  `drop Box[i32]`) are supported. Match by value consumes a drop-containing
+  scrutinee: bound payloads/fields (including tuple payloads, arrays, and
+  nested aggregate bindings) drop at arm exit unless moved out, unbound
+  wildcard/tag-only parts drop on arm selection, failed guards leave the
+  scrutinee owned for later arms, and no-arm matches drop the scrutinee
+  before failing closed. Unsupported shapes remain loud `E0200` rejections:
+  recursive drop declarations, generic templates with concrete drop fields
+  or payloads, generic drop declarations without concrete arguments,
+  `copy` aggregates containing drop fields, drop globals/constants, partial
+  moves from a type with its own `drop` body or through another intermediate
+  type with its own `drop` body (including fields inside own-drop array
+  elements), partial moves from temporary/non-local aggregates, partial moves
+  of linear aggregates, overwrites through views/`Box`/non-local roots,
+  non-`move` place arguments into drop fields/elements, iteration over drop
+  elements, `?`/`??` over drop-containing values, `Box` of drop types,
+  matching a drop-typed field/element by value, temporary drop values passed
+  to borrowed parameters, and flag-state shapes exceeding the partial-move
+  bound.
 - Fixed-size arrays with literals, indexing, indexed assignment, `for`
   iteration, and runtime bounds checking.
 - Structs: constructor calls `Pair(a, b)`, field reads `p.a`, field writes
@@ -698,7 +1102,20 @@ lowers functions reachable from `main`.
   alias/wildcard collisions); import-free files keep the driver's incremental
   cache/stats. Package-directory checking keeps per-file checking without
   cross-module name rewriting; use single-file `lang check`/`run`/`build` or
-  the loader for cross-module linking and privacy enforcement.
+  the loader for cross-module linking and privacy enforcement. The driver
+  schedules module checks through the query engine
+  (`docs/query-engine.md`); `lang check --jobs N` runs discovery lex/parse
+  on a work-stealing `LangParPool` and module check bodies on a persistent
+  work-stealing/help-on-wait `Qe` pool with deterministic diagnostics and
+  exposes query (`query_hits`, `query_recomputed`, `query_early_cutoffs`,
+  `query_threads`, `query_cancelled`, `query_steals`, `query_help_waits`,
+  `query_help_tasks`) and parse stats in `LangDriverStats`.
+  `lang build --jobs N` parallelizes imported-module parsing in the loader
+  (`lang_program_load_source_jobs`/`lang_build_set_jobs`) while preserving
+  exact DFS order and outputs; multi-input native builds also emit per-source
+  objects in parallel and reuse the deterministic object cache. Import-graph
+  lowering/codegen/emit, standalone `--emit=*`, and LLVM pipeline stages remain
+  whole-program/sequential, and linking is a single ordered pass.
 - Static traits/impls (methods, default method bodies, supertraits, coherence
   and generic bounds checked during template checking and monomorphization)
   compile to hidden per-impl functions shared by VM/IR/direct/ARM64/fast/LLVM;
@@ -709,8 +1126,8 @@ lowers functions reachable from `main`.
   rules, blanket impls (with `E0100` overlap rejection), and closed-world
   `dyn Trait` trait objects with dynamic dispatch lower through the same
   shared IR path across VM/direct/fast/ARM64/LLVM. Trait objects reject
-  generic/associated-type/supertrait/generic-method forms with `E0200`, and
-  blanket specialization overrides remain rejected rather than selected. `view`/references/pointers and
+  generic-method forms (`E0200`) and support associated-type bindings and
+  supertrait upcasts; blanket specialization is selected by specificity. `view`/references/pointers and
   `for` over non-array/str iterables remain deferred (in-language `test`
   declarations and `lang test` are implemented). `goto`/arbitrary statement
   labels remain deferred (`spec/05-statements.md` §05.11).
@@ -742,9 +1159,10 @@ lowers functions reachable from `main`.
   raw backends); unsized array views in extern signatures and `void` arrays are
   rejected with `E0200`; zero-length arrays have IR length 0 for bounds
   checks; empty structs have a placeholder field. Raw backends also accept
-  extra C object/archive inputs on `lang build --backend=direct|fast|arm64`
-  executable builds, linking them through the built-in linker. See
-  `docs/array-returns.md`.
+  multiple Lang source inputs plus extra C object/archive inputs on
+  `lang build --backend=direct|fast|arm64` executable builds, emitting
+  cacheable per-source objects (in parallel for `--jobs N`) and linking them
+  through the built-in linker in input order. See `docs/array-returns.md`.
 - Generated string concatenation allocates heap memory and does not free it.
 - Build-time `lang build --min-size` uses the IR pass `src/ir/min_size.c`,
   and direct x86-64 builds (`--min-size` / `--emit=elf`) then run the
@@ -753,19 +1171,27 @@ lowers functions reachable from `main`.
   GC/ICF aliases and compact per-section layout, emits a stripped compact
   freestanding executable (no `.eh_frame`/debug/section table) and fills
   `DirectX64SizeStats`; if `size_pass.c` is absent it falls back to the
-  normal direct emitter. The direct SSA emitter also elides provably
-  redundant runtime checks from IR constant/range facts (in-range array and
-  string-literal indices including masked/bounded ranges such as `v & 3` or
-  `(v & 7) + 1`, constant-true `assert`/contract conditions, non-zero or
-  non-`-1` divisors and dividends excluding signed-min where proved by a
-  range, and bounded add/sub/mul overflow checks) while keeping every
-  dynamic check and trap path intact; the count is reported as
+  normal direct emitter. Both the direct SSA emitter and the linear
+  stack/vector lowering consume the shared
+  `lang_ir_range_proof_compute` facts (including CFG joins, branch-refined
+  loop induction-variable intervals, and threshold widening) to elide
+  provably redundant array/string bounds checks, divide-by-zero and
+  signed-div overflow checks, signed add/sub/mul/neg overflow checks,
+  signed power-of-two multiply strength reductions, and proven-true
+  `assert`/contract checks (including loop-carried assertions and
+  `unchecked requires` blocks). Dynamic checks, trap diagnostics, and
+  backtrace frames remain unchanged, and allocation/analysis failures fall
+  back to emitted checks. The deterministic elision count is reported as
   `DirectX64SizeStats.proof_checks_elided`, and shared outlined `lang_trap_*`
   cold stubs are reported by `outlined_trap_functions` /
-  `outlined_trap_bytes`. Safe SSE2 packed loop vectorization for canonical
-  f64/u64/i64/copy array loops (with scalar fallback/tail and deterministic
-  `loops_vectorized` / `vector_packed_elements` / `vector_tail_elements` /
-  `vector_loop_bytes` receipts) is documented in `docs/vectorize.md`. In the
+  `outlined_trap_bytes`. Safe SSE2 packed loop vectorization on direct x86-64 (and NEON on direct
+  AArch64) for canonical array loops (with scalar fallback/tail and
+  deterministic `loops_vectorized` / `vector_packed_elements` /
+  `vector_tail_elements` / `vector_loop_bytes`, AVX2 dispatch
+  `vector_avx2_loops` / `vector_avx2_packed_elements` /
+  `vector_avx2_loop_bytes`, and integer min/max reduction
+  `vector_reduction_loops` / `vector_reduction_elements` receipts) is
+  documented in `docs/vectorize.md`. In the
   `--min-size` (`-Oz`) executable path the encoder also applies size-only ISel
   peepholes (zero-extended 32-bit values use `movl` encoding, sign-extended
   imm32 constants use the 7-byte `movq $imm32` form instead of 10-byte
@@ -785,15 +1211,25 @@ lowers functions reachable from `main`.
   removal.  Limits: `.bss` stays a single retained section, writable data is
   never folded, relocatable output supports GC (all defined globals rooted)
 and ICF, shared/dynamic output ignores GC/ICF, the linker uses the size
-  pass alias/class result rather than its packed layout, and direct-object
-  DWARF sections keep deterministic flat-code-relative addresses (no debug
-  relocations).  Object `--min-size` still relies on the IR pass plus
+  pass alias/class result rather than its packed layout; direct-object DWARF
+  sections carry deterministic `.rela.debug_*`/`.rela.eh_frame` relocations so
+  they merge into linked output.  Object `--min-size` still relies on the IR pass plus
   per-section output and later link-time GC/ICF.
 - Direct, ARM64 and LLVM binaries are deterministic for identical inputs;
-  direct and ARM64 objects/executables carry `.debug_line`, `.debug_info`,
-  `.debug_abbrev`, `.debug_str`, and `.eh_frame` using the attached source
-  path (relative paths are normalized; absolute host directories are stripped
-  to the source filename), and executables also carry `.eh_frame_hdr`.
+  direct/fast x86-64, ARM64, and direct RISC-V 64 objects and executables
+  carry `.debug_line`, `.debug_info`, `.debug_abbrev`, `.debug_str`, and
+  `.eh_frame` using the attached source path (relative paths are normalized;
+  absolute host directories are stripped to the source filename); objects
+  carry `.rela.debug_*`/`.rela.eh_frame` relocations, executables carry
+  `.eh_frame_hdr`, and the built-in linker merges the object debug/unwind
+  sections into linked executable/PIE/shared/dynamic outputs (synthesizing
+  `.eh_frame_hdr` for every non-relocatable output kind with final relocated
+  addresses; RISC-V debug relocations use `R_RISCV_64`/`R_RISCV_32`/
+  `R_RISCV_32_PCREL`); relocatable link output preserves the non-alloc
+  debug/unwind sections and relocations for round-tripping while omitting
+  `.eh_frame_hdr`. There is no strip-debug CLI flag currently; these
+  backends retain debug sections and the linker preserves/merges them by
+  default.
   Modules without an attached path fall back to `input.lore`. ARM64 objects
   also carry `.note.GNU-stack`; ARM64 executables carry section metadata only
   when debug/meta sections are present, and ARM64 objects only use
@@ -803,13 +1239,15 @@ and ICF, shared/dynamic output ignores GC/ICF, the linker uses the size
   build work directory so temp object names do not leak into symbol tables.
 - `src/runtime/librt` ABI v6 is linked into every LLVM backend executable
   and tested standalone by `tests/runtime/`. `librt_x64.S` targets x86-64
-  Linux and `librt_arm64.S` implements the same 160-symbol surface for
+  Linux and `librt_arm64.S` implements the same 220-symbol surface for
   AArch64 Linux. The direct, ARM64 and fast backends keep self-contained
   inline syscall helpers as the default so standalone ELF output needs no
   external runtime object; `lang build --runtime=shared` (or
-  `--link-runtime`) opts into linking the shared runtime instead. In shared
+  `--link-runtime`) opts into linking the shared runtime instead, and
+  modules that reference shared concurrency/Box `__lang_*`/`lang_rt_*`
+  entry points select it automatically. In shared
   mode print/alloc/assert/bounds/trap/checked-arithmetic/`str_len` calls are
-  rewritten to the shared `lang_rt_*` ABI directly, and all 160 ABI v6
+  rewritten to the shared `lang_rt_*` ABI directly, and all 220 ABI v6
   symbols (including concurrency/tasks/threads, trap, string and
   checked-arithmetic entry points) are resolved in the final executable. The
   fixed-name adapter object provides ABI-specific descriptor-to-`LangStr`
@@ -822,8 +1260,20 @@ and ICF, shared/dynamic output ignores GC/ICF, the linker uses the size
   verifies object symbol references, trap/assert parity, clang-only assembler
   fallback, an AArch64 build with only `clang` in `PATH`, and AArch64
   execution under QEMU (skipping cleanly when an assembler/QEMU is
-  unavailable). Lang source
-  syntax for concurrency remains a frontend item (`#76`-`#81`).
+  unavailable). Lang frontend support for the concurrency core subset
+  (`#76`-`#81`) includes channels, tasks/scope, delayed spawn
+  (`spawn f(...) after ns`), one-shot timer handles (`timer f(...)`,
+  `timer_arm`/`timer_cancel`/`timer_destroy`), and linear
+  `MutexGuard[T]`/`RwLockGuard[T]` locals with shared adapter guard wrappers
+  (`__lang_mutex_guard_*`, `__lang_rwlock_*_guard`) for acquisition, access,
+  explicit unlock/drop-unlock, and deterministic `R0006` traps (including
+  write-through-read and self-deadlock/destroyed-handle failures); drop-unlock
+  runs on fallthrough, return, break/continue, `?`, and after defers;
+  recursive `Send`/`Share` checking covers generic nominal types with
+  substituted type arguments, generic bounds/trait supertraits, validated
+  generic/bounded-blanket marker impls, and concrete instantiation bounds
+  (`E0200`/`E0201`); closures, structured timer joins, and remaining
+  combinators stay tracked in `plan/10-master-checklist.md`.
 - Signed shift/overflow corner cases follow checked semantics where
   implemented; floating-point fast-math is never enabled.
 
@@ -843,7 +1293,16 @@ cleanup, bounds trap exit `101`, struct constructors and nested field
 read/write, enums with payloads and match patterns/guards, payload-binding
 and string-literal patterns across `-O0..-O2`, string
 concat/`+`/len/index/comparison/`for`, string bounds trap `R0001`, assert
-failure runtime error, compound assignments, and `lang_run_native_file`.
+failure runtime error, compound assignments, and `lang_run_native_file`. `tests/build/test_build_cache.py` covers the
+deterministic build cache: incremental one-module edit + relink, dependency
+content/interface invalidation and deleted-import failure, option-change keys,
+corrupt data/metadata recovery, byte-identical `--jobs 1` vs `--jobs 4`
+multi-source output, final-link reuse/corruption/external-object invalidation,
+standalone `--emit=*` cache hit parity plus corruption/options/no-cache,
+LLVM executable/object/assembly/IR cache hit parity and corruption recovery,
+LLVM option/PGO-profile/toolchain/sysroot/linker/target invalidation, and
+`--no-cache`/`LANG_BUILD_CACHE=0` behavior with no cache-directory side
+effects.
 Backend foundations have dedicated Python test suites under `tests/backend/`
 and `tests/runtime/` (including `test_librt_arm64.py` for the AArch64 shared
 runtime and `test_shared_runtime.py` for direct/fast/ARM64 shared-runtime
@@ -855,3 +1314,23 @@ allocation, `.debug_line` zero-code/end clamping, richer `.debug_info`
 and `dwarfdump` validation, deterministic debug bytes, XMM8..XMM15 encoding
 execution, malformed-IR diagnostics, runtime allocator overflow/mmap traps,
 and `test_fast_dev.py` covers copy-and-patch parity plus OOM fault injection.
+
+## Tiered fast checks
+
+`make fast-check` runs only the tests affected by the current working-tree
+changes (or pass `BASE=<ref>` to compare against another ref). It maps changed
+paths to targeted test commands in `scripts/affected-tests.py`, rebuilds the
+compiler/tests only when C sources or the Makefile changed, runs affected
+commands in parallel, and caches passing results under `.lang-cache/` keyed by
+command, triggering file hashes, and `HEAD`. Use it as the default edit loop:
+
+```sh
+make fast-check                  # changed paths vs HEAD
+make fast-check BASE=origin/main
+python3 scripts/affected-tests.py --paths src/ir/optimize.c --dry-run
+```
+
+Reserve `make gate` (`scripts/gate.sh`) for batch integration, release, and
+nightly runs, and heavier sanitizer/fuzz/benchmark matrices for release
+validation. `--no-cache` and `--force` disable cache reuse; `--json <path>`
+writes the execution receipt (default `.lang-cache/fast-check-receipt.json`).

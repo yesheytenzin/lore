@@ -36,7 +36,7 @@ fn ask[U: Convert[i32]](b: U) -> i32 { return b.value() + 1; }
   `(trait, type)` with `E0100`; missing/extra associated bindings and
   signature mismatches are `E0200`; trait/bound/type arity errors are `E0201`.
 - Explicit method type arguments are accepted in call syntax (`c.put[bool](true)`), checked for arity (`E0201`), inferred when omitted, and threaded through monomorphization into a concrete per-specialization function.
-- Generic trait default bodies are cloned/substituted onto concrete and generic impls; an impl generic parameter such as `U` in `impl[U] Show for U` can call sibling trait methods through the impl's own trait during checking.
+- Generic trait default bodies are cloned/substituted onto concrete and generic impls in both sema and monomorphization (the VM path runs without sema), including trait generic parameters and associated-type names in body local/cast/nested generic types; an impl generic parameter such as `U` in `impl[U] Show for U` can call sibling trait methods through the impl's own trait during checking.
 - Generic `From` conversions use an impl-level type parameter:
 
 ```lore
@@ -67,7 +67,10 @@ impl[T] From for WrapErr[T] {
 - Orphan checking is source-module based: an impl must be in the module that
   defines the trait or the implementing nominal type (`Box[T]` is judged by
   its element). Foreign trait/foreign type impls report `E0200`, including
-  blanket impls of a foreign trait.
+  blanket impls of a foreign trait. The loader treats `impl` blocks as trait
+  references rather than namespace declarations, so importing a foreign trait
+  for a local type impl and importing a foreign type for a local trait impl
+  both resolve correctly (covered by multi-module conformance fixtures).
 - **Trait objects (`dyn Trait`, `dyn Trait[T]`, `dyn Trait[Item = U]`)** use a
   closed-world tagged representation: monomorphization keys each distinct
   trait-object instantiation by `(trait, canonical type args, sorted
@@ -98,6 +101,56 @@ impl[T] From for WrapErr[T] {
   trait arity is `E0201`; a concrete value without a matching impl is rejected
   at coercion with `E0200`.
 - Trait objects cannot be implemented directly (`E0200`).
+- **Exclusive-borrow receivers**: an impl method may declare an explicit
+  receiver `mut self: T` (first parameter named `self`). The ownership checker
+  treats a call to such a method as an exclusive borrow of the receiver place:
+  immutable parameters/pattern bindings and any live shared or mutable view of
+  the receiver are rejected with `E0302`, matching `mut` parameter rules and
+  `spec/04-expressions.md` §04.8. The receiver's `self` value is still passed
+  as a method argument; copy-out mutation propagation for `mut` parameters
+  remains the separate parameter-mode limitation tracked under #31.
+
+## Concurrency marker impls (`Send` / `Share`)
+
+Generic types, bounds, and `impl` blocks participate in the concurrency marker
+checks used by `chan[T]`, `mutex[T]`, `rwlock[T]`, `atomic[T]`, `Task[T]`,
+`spawn`, and `timer`:
+
+```lore
+struct Payload[T] { value: T, flag: bool }
+
+impl[T: Send] Send for Payload[T] {}
+impl[T: Send + Share] Share for Payload[T] {}
+impl[U: Send] Send for U {}            // bounded blanket marker impl
+
+fn require_send[T: Send](x: T) -> T { return x; }
+fn send_channel[T: Send](v: T) -> chan[T] {
+  chan[T] c = chan_new[T](1);
+  chan_send(c, v);
+  return c;
+}
+```
+
+- A generic parameter satisfies `Send`/`Share` only when a declared bound
+  (or a bound trait's supertrait chain) provides that marker; an unconstrained
+  `T` in `chan[T]`, `spawn`, or `timer` is rejected with `E0200`.
+- Aggregate/generic types are checked recursively after substituting their
+  type arguments, so `Wrap[view i32]` (or a struct containing `ptr[T]`,
+  functions, views, or a non-`Share` `Task`) is rejected even when the
+  template field is just `T`.
+- Marker impls are validated structurally under the impl's own bounds:
+  `impl[T: Send] Send for Payload[T]` is valid, while `impl[T] Share for
+  Payload[T]` (missing `Share` bound), `impl Send for Holder` with a `ptr`
+  field, and unbounded blanket `impl[U] Send for U` are rejected with `E0200`.
+  Marker impls may not declare methods or associated types. Trait impls whose
+  trait has a `Send`/`Share` supertrait validate the target the same way.
+- Mono instantiation re-checks concrete type arguments against marker bounds,
+  so explicit or inferred calls such as `need[T: Send](ptr_null[i32]())` fail
+  with `E0200` on VM and native paths.
+- `atomic[T]`/`rwlock[T]` require `Send + Share` payloads; `chan[T]`/`mutex[T]`
+  are `Send`/`Share` when `T` is `Send`; `Task[T]` is `Send` but never
+  `Share`. Views, raw pointers, function types, trait objects, and unknown
+  types are not `Send`/`Share` (fail closed).
 
 ## Lowering
 
@@ -117,15 +170,36 @@ impl[T] From for WrapErr[T] {
 - **Associated types**: trait signatures substitute associated-type names with
   concrete impl bindings during conformance checking; impl method signatures
   and bodies may refer to the binding type directly. Generic-bound associated
-  projections (`U::Item`, including through supertrait bounds) are resolved in
-  all nested type positions (`Maybe[U::Out]`, `U::Out[2]`, `Box[U::Out]`,
-  `dyn Getter[Item = U::Out]`), expression path/constructor positions
-  (`U::Out::No`, `U::Out::Yes(v)`, `U::Out(a, b)`), and nested match pattern
-  positions (`U::Out::Yes(v)`, `Maybe::Some(U::Out::Yes(v))`, `U::Out(a, b)`).
+  projections (`U::Item`, including through supertrait bounds with generic
+  arguments) are resolved in all nested type positions (`Maybe[U::Out]`,
+  `U::Out[2]`, `Box[U::Out]`, `dyn Getter[Item = U::Out]`), expression
+  path/constructor positions (`U::Out::No`, `U::Out::Yes(v)`, `U::Out(a, b)`),
+  and nested match pattern positions (`U::Out::Yes(v)`,
+  `Maybe::Some(U::Out::Yes(v))`, `U::Out(a, b)`). Bound trait arguments select
+  the matching impl when one type implements the same generic trait multiple
+  times (`Conv[i32]` vs `Conv[bool]`); generic-bound method calls record that
+  trait selection during monomorphization and lower to a direct per-impl
+  specialization, so VM/IR/native dispatch matches template checking.
+  Mis-resolved or ambiguous projections fail with `E0200`/`E0100`.
 
 ## Tests
 
 - `tests/conformance/generics_traits.lore`, `generic_from.lore`
+- `tests/conformance/concurrency_generic_send.lore`
+- `tests/conformance/err_concurrency_generic_unbounded.lore`,
+  `err_concurrency_generic_struct.lore`, `err_concurrency_ptr_field.lore`,
+  `err_concurrency_generic_bound_instantiation.lore`,
+  `err_concurrency_share_bound.lore`,
+  `err_concurrency_marker_impl_non_send.lore`,
+  `err_concurrency_marker_impl_bound.lore`,
+  `err_concurrency_blanket_marker_impl.lore`,
+  `err_concurrency_trait_supertrait.lore`,
+  `err_concurrency_marker_method.lore`,
+  `err_concurrency_generic_assoc.lore`
+- `tests/vm/concurrency_generic_impls.lore`,
+  `tests/differential/corpus/concurrency_generic_impls.lore`,
+  `tests/ownership/valid_generic_send.lore`,
+  `tests/ownership/err_generic_send_non_send.lore`
 - `tests/conformance/err_generic_assoc_missing.lore`,
   `err_generic_assoc_extra.lore`, `err_generic_bound_arity.lore`,
   `err_generic_impl_conflict.lore`
@@ -145,7 +219,19 @@ impl[T] From for WrapErr[T] {
   `tests/conformance/err_dyn_assoc_mismatch.lore`,
   `tests/conformance/err_dyn_upcast_unrelated.lore`,
   `tests/conformance/err_dyn_generic_arity.lore`,
-  `tests/conformance/err_blanket_duplicate.lore`
+  `tests/conformance/err_blanket_duplicate.lore`,
+  `tests/conformance/err_generic_bound_method_ambiguous.lore`,
+  `tests/conformance/err_generic_bound_projection_missing.lore`,
+  `tests/conformance/codes/orphan_foreign_trait_type.lore`,
+  `tests/conformance/codes/orphan_foreign_trait_blanket.lore`,
+  `tests/conformance/codes/orphan_local_trait_foreign_type.lore`,
+  `tests/conformance/codes/orphan_foreign_trait_local_type.lore`
+- `tests/conformance/generic_trait_gaps.lore`,
+  `tests/vm/generic_trait_gaps.lore`,
+  `tests/differential/corpus/generic_trait_gaps.lore`
+- `tests/ownership/valid_mut_receiver.lore`,
+  `tests/ownership/err_mut_receiver_immutable.lore`,
+  `tests/ownership/err_mut_receiver_borrowed.lore`
 - `tests/vm/generics_traits_complete.lore`, `tests/vm/trait_objects.lore`,
   `tests/vm/trait_objects_advanced.lore`,
   `tests/vm/blanket_specialization.lore`,
@@ -154,6 +240,18 @@ impl[T] From for WrapErr[T] {
 
 ## Limitations / remaining work
 
+- Plain `Send`/`Share` marker impls require structural validity. Explicit
+  opt-ins use `unchecked "reason" [requires cond] impl ...` for `Send`/`Share`
+  or a trait with a `Send`/`Share` supertrait; they require a non-empty reason
+  and (for `lang verify`) a proof or waiver, reject non-marker and bare
+  generic blanket targets, and do not disable type/ownership/unsafe-op checks
+  in method bodies. Verified by `tests/conformance/unchecked_impl*.lore`,
+  `tests/conformance/err_unchecked_impl_*.lore`, `tests/vm/unchecked_impl_send.lore`,
+  and `tests/verify/unchecked_impl.lore`.
 - Dynamic dispatch uses a closed-world synthesized tagged enum rather than an
   open-world stable vtable ABI; generic methods on trait objects remain
   rejected (`E0200`).
+- Exclusive-borrow receiver checking is enforced by the ownership pass
+  (`E0302`); like existing `mut` parameters, mutation of a by-value receiver
+  is not written back to the caller until full exclusive-borrow parameter
+  lowering (#31) lands.

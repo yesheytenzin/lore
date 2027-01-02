@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -53,6 +54,8 @@ RAW_ORDER = ("raw_inner", "raw_middle", "main")
 
 # Expected source locations: declaration line and first column = 1.
 ORDER = ("inner", "middle", "main")
+SRC_LINES = {"inner": 1, "middle": 4, "main": 7}
+RAW_LINES = {"raw_inner": 3, "raw_middle": 9, "main": 12}
 
 
 def run(cmd, **kw):
@@ -80,12 +83,69 @@ def check_backtrace(backend: str, res: subprocess.CompletedProcess[str]):
         m = re.fullmatch(r"  at ([A-Za-z0-9_]+) \(([^:()]+):(\d+):(\d+)\)", ln)
         if not m:
             fail(f"{backend}: malformed source frame line {ln!r}")
-        names.append(m.group(1))
+        name, fname, line, col = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+        if fname != "bt_nested.lore":
+            fail(f"{backend}: frame missing logical source file: {ln!r}")
+        if name in SRC_LINES and line != SRC_LINES[name]:
+            fail(f"{backend}: {name} frame line {line} != {SRC_LINES[name]}")
+        if name in SRC_LINES and col != 1:
+            fail(f"{backend}: {name} frame column {col} != 1")
+        names.append(name)
     if tuple(names[:3]) != ORDER:
         fail(f"{backend}: expected innermost-first {ORDER!r}, got {names!r}")
-    for ln in frames[:3]:
-        if "bt_nested.lore" not in ln:
-            fail(f"{backend}: frame missing logical source file: {ln!r}")
+
+
+def check_lbt1_metadata(path: Path, label: str, raw_backend: bool):
+    data = path.read_bytes()
+    want_flags = 0 if raw_backend else 2
+    off = -1
+    scan = 0
+    while True:
+        cand = data.find(b"LBT1", scan)
+        if cand < 0:
+            break
+        scan = cand + 1
+        if cand + 32 > len(data):
+            continue
+        version, flags = struct.unpack_from("<HH", data, cand + 4)
+        count = struct.unpack_from("<I", data, cand + 8)[0]
+        total = struct.unpack_from("<Q", data, cand + 24)[0]
+        if version == 1 and flags == want_flags and 0 < count < 100000 and \
+                32 <= total <= len(data) - cand:
+            off = cand
+            break
+    if off < 0:
+        fail(f"{label}: missing __lang_bt_meta LBT1 table")
+    version, flags = struct.unpack_from("<HH", data, off + 4)
+    count = struct.unpack_from("<I", data, off + 8)[0]
+    cie_off, cie_len = struct.unpack_from("<II", data, off + 16)
+    total = struct.unpack_from("<Q", data, off + 24)[0]
+    if raw_backend:
+        if flags != 0:
+            fail(f"{label}: raw backend metadata flags {flags} != full CFI")
+        if cie_len == 0 or cie_off + cie_len > total:
+            fail(f"{label}: raw backend LBT1 missing CIE CFI")
+        if b"\x0c" not in data[off + cie_off:off + cie_off + cie_len]:
+            fail(f"{label}: raw backend CIE has no CFA opcode")
+        for i in range(count):
+            ent = off + 32 + 48 * i
+            if ent + 48 > off + total:
+                fail(f"{label}: LBT1 entry {i} outside table")
+            size, cfi_off, cfi_len = struct.unpack_from("<Q", data, ent + 8)[0], \
+                struct.unpack_from("<I", data, ent + 32)[0], \
+                struct.unpack_from("<I", data, ent + 36)[0]
+            if size == 0 or cfi_len == 0 or cfi_off + cfi_len > total:
+                fail(f"{label}: LBT1 entry {i} missing range/CFI")
+    else:
+        if flags != 2:
+            fail(f"{label}: LLVM metadata flags {flags} != symbol-only 2")
+        for i in range(count):
+            ent = off + 32 + 48 * i
+            if ent + 48 > off + total:
+                fail(f"{label}: LBT1 entry {i} outside table")
+            size = struct.unpack_from("<Q", data, ent + 8)[0]
+            if size != 0:
+                fail(f"{label}: LLVM symbol-only entry {i} has size {size}")
 
 
 def check_raw_backtrace(backend: str, res: subprocess.CompletedProcess[str]):
@@ -97,7 +157,15 @@ def check_raw_backtrace(backend: str, res: subprocess.CompletedProcess[str]):
     for ln in frames:
         m = re.fullmatch(r"  at ([A-Za-z0-9_]+) \(([^:()]+):(\d+):(\d+)\)", ln)
         if m:
-            names.append(m.group(1))
+            name, fname, line, col = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+            if fname != "bt_raw.lore":
+                fail(f"{backend} raw: bad source file in {ln!r}")
+            if name in RAW_LINES and line != RAW_LINES[name]:
+                fail(f"{backend} raw: {name} line {line} != "
+                     f"{RAW_LINES[name]}")
+            if name in RAW_LINES and col != 1:
+                fail(f"{backend} raw: {name} column {col} != 1")
+            names.append(name)
         elif re.fullmatch(r"  at 0x[0-9a-fA-F]+", ln):
             pass  # runtime/startup frames outside source module
         else:
@@ -119,6 +187,9 @@ def main() -> int:
     if not LANG.is_file():
         print("test_backtrace_native: build/lang missing; run make first")
         return 2
+    if QEMU is None:
+        fail("qemu-aarch64-static/qemu-aarch64 is required for ARM64 "
+             "backtrace parity checks")
     with tempfile.TemporaryDirectory(prefix="lang-bt-native-") as td:
         tmp = Path(td)
         src = tmp / "bt_nested.lore"
@@ -131,35 +202,64 @@ def main() -> int:
              [QEMU] if QEMU else None),
             ("llvm", ["--backend=llvm"], []),
         ]
+        modes = [
+            ("default", []),
+            ("pie", ["--emit=pie"]),
+            ("shared-runtime", ["--runtime=shared"]),
+            ("object-link", ["--emit=obj"]),
+        ]
         tested = 0
         for name, flags, runner in cases:
-            if runner is None:
-                print(f"{name}: qemu-aarch64 not found; skipped")
-                continue
-            exe = tmp / f"bt_{name}"
-            b = run([LANG, "build", *flags, src, "-o", exe])
-            if b.returncode != 0:
-                fail(f"{name}: build failed:\n{b.stderr}")
-            res = run([*runner, exe])
-            check_backtrace(name, res)
-            tested += 1
-            print(f"{name}: nested trap backtrace OK")
+            for mode, mode_flags in modes:
+                if name == "llvm" and mode in ("pie", "object-link"):
+                    continue
+                label = f"{name}/{mode}"
+                if mode == "object-link":
+                    obj = tmp / f"bt_{name}.o"
+                    exe = tmp / f"bt_{name}_{mode}"
+                    b = run([LANG, "build", *flags, *mode_flags,
+                             src, "-o", obj])
+                    if b.returncode != 0:
+                        fail(f"{label}: object build failed:\n{b.stderr}")
+                    l = run([LANG, "link", "-o", exe, obj])
+                    if l.returncode != 0:
+                        fail(f"{label}: link failed:\n{l.stderr}")
+                else:
+                    exe = tmp / f"bt_{name}_{mode}"
+                    b = run([LANG, "build", *flags, *mode_flags,
+                             src, "-o", exe])
+                    if b.returncode != 0:
+                        fail(f"{label}: build failed:\n{b.stderr}")
+                res = run([*runner, exe])
+                check_backtrace(label, res)
+                if mode == "object-link" or name == "llvm":
+                    check_lbt1_metadata(exe, label, name != "llvm")
+                tested += 1
+                print(f"{label}: nested trap backtrace OK")
         if tested == 0:
             fail("no backend tested")
         raw_src = tmp / "bt_raw.lore"
         raw_src.write_text(RAW_SRC, encoding="utf-8")
         raw_tested = 0
+        raw_modes = [
+            ("default", []),
+            ("shared-runtime", ["--runtime=shared"]),
+        ]
         for name, flags, runner in cases:
-            if runner is None:
-                continue
-            exe = tmp / f"bt_raw_{name}"
-            b = run([LANG, "build", *flags, raw_src, "-o", exe])
-            if b.returncode != 0:
-                fail(f"{name} raw: build failed:\n{b.stderr}")
-            res = run([*runner, exe])
-            check_raw_backtrace(name, res)
-            raw_tested += 1
-            print(f"{name}: raw backtrace symbolization OK")
+            for mode, mode_flags in raw_modes:
+                label = f"{name}/{mode}"
+                exe = tmp / f"bt_raw_{name}_{mode}"
+                b = run([LANG, "build", *flags, *mode_flags,
+                         raw_src, "-o", exe])
+                if b.returncode != 0:
+                    fail(f"{label} raw: build failed:\n{b.stderr}")
+                res = run([*runner, exe])
+                check_raw_backtrace(label, res)
+                if b"LBT1" in exe.read_bytes():
+                    check_lbt1_metadata(exe, f"{label}/raw",
+                                        name != "llvm")
+                raw_tested += 1
+                print(f"{label}: raw backtrace symbolization OK")
         if raw_tested == 0:
             fail("no backend tested for raw backtrace")
         print("ALL NATIVE BACKTRACE TESTS PASSED")

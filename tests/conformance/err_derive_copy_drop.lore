@@ -1,0 +1,6 @@
+// test: @derive(Copy) rejects types with a drop declaration
+// expect-error: E0200
+@derive(Copy)
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+fn main() -> i32 { return 0; }

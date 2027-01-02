@@ -19,12 +19,76 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential binutils
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils clang llvm lld qemu-user
+          for pkg in libtsan2 libtsan0 libtsan; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              sudo apt-get install -y "$pkg"
+              break
+            fi
+          done
       - name: Build
         run: make -s all
       - name: Full gate
         run: scripts/gate.sh
+      - name: Upload Lean proof audit report
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-audit-report
+          path: build/proof-audit.json
       - name: Python tooling suites
         run: make -s python-tests
-      - name: Sanitized build/IR tests (ASan + UBSan)
-        run: tests/build/run_build_tests.sh
+      - name: Nightly fuzz + property soak
+        run: |
+          python3 tests/fuzz/run_fuzz.py --iterations 2000 --seed 1 \
+            --receipt build/nightly-fuzz-mutation.json
+          python3 tests/fuzz/run_fuzz.py --iterations 2000 --seed 2 \
+            --receipt build/nightly-fuzz-mutation-seed2.json
+          python3 tests/fuzz/run_properties.py --iterations 150 --seed 1 \
+            --receipt build/nightly-fuzz-properties.json
+          python3 tests/fuzz/run_properties.py --iterations 150 --seed 2 \
+            --receipt build/nightly-fuzz-properties-seed2.json
+          python3 tests/fuzz/run_parser_fuzz.py --iterations 100 --seed 1 \
+            --receipt build/nightly-parser-fuzz-seed1.json \
+            --failure-dir build/nightly-parser-fuzz-failures
+          python3 tests/fuzz/run_parser_fuzz.py --iterations 100 --seed 2 \
+            --receipt build/nightly-parser-fuzz-seed2.json \
+            --failure-dir build/nightly-parser-fuzz-failures
+      - name: Sanitizer matrix (ASan/UBSan + TSan on clang and gcc)
+        run: |
+          tests/build/run_build_tests.sh
+          CC=clang python3 tests/runtime/test_tsan.py
+          CC=gcc python3 tests/runtime/test_tsan.py
+
+  lean-full-differential:
+    name: Lean x86-64 full-corpus differential (nightly)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils
+      - name: Install pinned Lean 4.10.0
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+          sh /tmp/elan-init.sh -y --default-toolchain leanprover/lean4:v4.10.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build compiler
+        run: make -s all
+      - name: Fast Lean differential and CLI/script tests
+        run: make -s lean-diff
+      - name: Full-corpus Lean differential receipts
+        run: make -s lean-diff-full
+      - name: Upload Lean differential receipts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean-x64-differential-receipts
+          path: |
+            build/lean-x64-full-vm-diff.json
+            build/lean-x64-direct-diff.json

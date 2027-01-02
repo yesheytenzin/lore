@@ -40,6 +40,8 @@
     .ascii "sync-ok\n"
 .Lstr_selfdl_ok:
     .ascii "selfdead-ok\n"
+.Lstr_lockpayload_ok:
+    .ascii "lockpayload-ok\n"
 
 .Lstr_hi:
     .ascii "hi"
@@ -153,6 +155,8 @@ _start:
     je .Lmode_sync
     cmpl $0x45, %eax           /* 'E' mutex self-deadlock diagnostics */
     je .Lmode_selfdead
+    cmpl $0x59, %eax           /* 'Y' mutex/rwlock payload guards */
+    je .Lmode_lockpayload
     jmp .Lusage
 
 .Lsuccess:
@@ -947,6 +951,359 @@ _start:
     jnz .Lfail
     leaq .Lstr_selfdl_ok(%rip), %rdi
     movl $12, %esi
+    call lang_rt_print_str
+    jmp .Lsuccess
+
+/* ---- 'Y': embedded mutex/rwlock payload creation and access ---------- */
+.Lmode_lockpayload:
+    /* Invalid payload sizes are rejected without creating a handle. */
+    movq $0, %rdi
+    leaq test_chan_value(%rip), %rsi
+    call lang_rt_mutex_create_typed
+    cmpq $-22, %rax
+    jne .Lfail
+    movq $257, %rdi
+    leaq test_chan_value(%rip), %rsi
+    call lang_rt_mutex_create_typed
+    cmpq $-22, %rax
+    jne .Lfail
+    movq $0, %rdi
+    leaq .Lstr_hi(%rip), %rsi
+    call lang_rt_rwlock_create_typed
+    cmpq $-22, %rax
+    jne .Lfail
+
+    /* Mutex payload initialized from init, read, updated, read again. */
+    movabsq $0x1122334455667788, %rax
+    movq %rax, test_chan_value(%rip)
+    movq $8, %rdi
+    leaq test_chan_value(%rip), %rsi
+    call lang_rt_mutex_create_typed
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq $0, test_chan_out(%rip)
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_mutex_get
+    testq %rax, %rax
+    jnz .Lfail
+    movq test_chan_out(%rip), %rax
+    movq $0x1122334455667788, %rcx
+    cmpq %rcx, %rax
+    jne .Lfail
+    /* Wrong size / null destination / legacy untyped lock fail closed. */
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $4, %edx
+    call lang_rt_mutex_get
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    xorl %esi, %esi
+    movl $8, %edx
+    call lang_rt_mutex_get
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    xorl %edx, %edx
+    call lang_rt_mutex_get
+    cmpq $-22, %rax
+    jne .Lfail
+    movabsq $0xCAFEBABE12345678, %rax
+    movq %rax, test_chan_value(%rip)
+    movq %r12, %rdi
+    leaq test_chan_value(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_mutex_set
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    leaq test_chan_value(%rip), %rsi
+    movl $4, %edx
+    call lang_rt_mutex_set
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_mutex_get
+    testq %rax, %rax
+    jnz .Lfail
+    movq test_chan_out(%rip), %rax
+    movq $0xCAFEBABE12345678, %rcx
+    cmpq %rcx, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_mutex_get
+    cmpq $-22, %rax
+    jne .Lfail
+
+    /* NULL init zero-fills the payload; legacy create has no payload. */
+    xorl %esi, %esi
+    movq $8, %rdi
+    call lang_rt_mutex_create_typed
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq $-1, test_chan_out(%rip)
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_mutex_get
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $0, test_chan_out(%rip)
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    call lang_rt_mutex_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_mutex_get
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_mutex_set
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_destroy
+    testq %rax, %rax
+    jnz .Lfail
+
+    /* RwLock payload uses read lock for get and write lock for set. */
+    movq $41, test_chan_value(%rip)
+    movq $8, %rdi
+    leaq test_chan_value(%rip), %rsi
+    call lang_rt_rwlock_create_typed
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_rwlock_get
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $41, test_chan_out(%rip)
+    jne .Lfail
+    movq $99, test_chan_value(%rip)
+    movq %r12, %rdi
+    leaq test_chan_value(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_rwlock_set
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_rwlock_get
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $99, test_chan_out(%rip)
+    jne .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $4, %edx
+    call lang_rt_rwlock_get
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    leaq test_chan_value(%rip), %rsi
+    movl $4, %edx
+    call lang_rt_rwlock_set
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_rwlock_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    movq $999, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_rwlock_get
+    cmpq $-22, %rax
+    jne .Lfail
+
+    /* Guard payload access while the caller holds the mutex lock. */
+    movq $0x1111222233334444, %rax
+    movq %rax, test_chan_value(%rip)
+    movq $8, %rdi
+    leaq test_chan_value(%rip), %rsi
+    call lang_rt_mutex_create_typed
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    call lang_rt_mutex_lock
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_mutex_guard_get
+    testq %rax, %rax
+    jnz .Lfail
+    movq test_chan_out(%rip), %rax
+    movq $0x1111222233334444, %rcx
+    cmpq %rcx, %rax
+    jne .Lfail
+    movq $0x5555666677778888, %rax
+    movq %rax, test_chan_value(%rip)
+    movq %r12, %rdi
+    leaq test_chan_value(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_mutex_guard_set
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $4, %edx
+    call lang_rt_mutex_guard_get
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    xorl %esi, %esi
+    movl $8, %edx
+    call lang_rt_mutex_guard_get
+    cmpq $-22, %rax
+    jne .Lfail
+    movq $999, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_mutex_guard_get
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    xorl %esi, %esi
+    movl $8, %edx
+    call lang_rt_mutex_guard_set
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_mutex_get
+    testq %rax, %rax
+    jnz .Lfail
+    movq test_chan_out(%rip), %rax
+    movq $0x5555666677778888, %rcx
+    cmpq %rcx, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_destroy
+    testq %rax, %rax
+    jnz .Lfail
+    call lang_rt_mutex_create
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_mutex_guard_get
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_mutex_destroy
+    testq %rax, %rax
+    jnz .Lfail
+
+    /* Guard payload access while holding rwlock read/write locks. */
+    movq $55, test_chan_value(%rip)
+    movq $8, %rdi
+    leaq test_chan_value(%rip), %rsi
+    call lang_rt_rwlock_create_typed
+    testq %rax, %rax
+    js .Lfail
+    movq %rax, %r12
+    movq %r12, %rdi
+    call lang_rt_rwlock_read_lock
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_rwlock_guard_get
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $55, test_chan_out(%rip)
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_rwlock_read_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    call lang_rt_rwlock_write_lock
+    testq %rax, %rax
+    jnz .Lfail
+    movq $88, test_chan_value(%rip)
+    movq %r12, %rdi
+    leaq test_chan_value(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_rwlock_guard_set
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_rwlock_guard_get
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $88, test_chan_out(%rip)
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_rwlock_write_unlock
+    testq %rax, %rax
+    jnz .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_rwlock_get
+    testq %rax, %rax
+    jnz .Lfail
+    cmpq $88, test_chan_out(%rip)
+    jne .Lfail
+    movq %r12, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $4, %edx
+    call lang_rt_rwlock_guard_get
+    cmpq $-22, %rax
+    jne .Lfail
+    movq $999, %rdi
+    leaq test_chan_out(%rip), %rsi
+    movl $8, %edx
+    call lang_rt_rwlock_guard_get
+    cmpq $-22, %rax
+    jne .Lfail
+    movq %r12, %rdi
+    call lang_rt_rwlock_destroy
+    testq %rax, %rax
+    jnz .Lfail
+
+    leaq .Lstr_lockpayload_ok(%rip), %rdi
+    movl $15, %esi
     call lang_rt_print_str
     jmp .Lsuccess
 

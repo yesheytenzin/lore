@@ -1,0 +1,12 @@
+// test: implementing a Send-supertrait trait requires the target type to be Send
+// expect-error: E0200
+trait Worker: Send {
+  fn work() -> i32;
+}
+struct Bad { p: ptr[i32] }
+impl Worker for Bad {
+  fn work() -> i32 { return 0; }
+}
+fn main() -> i32 {
+  return 0;
+}

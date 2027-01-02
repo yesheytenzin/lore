@@ -1,0 +1,9 @@
+// test: function values do not support equality or ordering comparisons
+// expect-error: E0200
+fn f(x: i32) -> i32 { return x; }
+fn main() -> i32 {
+  fn(i32) -> i32 a = f;
+  fn(i32) -> i32 b = f;
+  if a == b { return 1; }
+  return 0;
+}

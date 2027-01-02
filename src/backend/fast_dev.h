@@ -59,6 +59,7 @@ typedef struct FastDevStats {
   size_t debug_info_bytes; /* emitted .debug_info section bytes */
   size_t debug_abbrev_bytes; /* emitted .debug_abbrev section bytes */
   size_t debug_str_bytes;  /* emitted .debug_str section bytes */
+  size_t debug_loc_bytes;  /* emitted .debug_loc section bytes */
   size_t eh_frame_bytes;   /* emitted .eh_frame section bytes */
   size_t debug_rows;       /* source rows recorded in .debug_line */
   size_t accumulator_writes; /* values produced directly in RAX (slot store deferred) */
@@ -95,6 +96,7 @@ typedef struct FastDevStats {
   size_t slot_loads;         /* canonical operand-slot loads emitted */
   size_t slot_stores_elided; /* deferred stores dropped by liveness DSE */
   size_t proof_checks_elided; /* trapping checks removed by range proofs */
+  size_t tail_calls_native; /* CALL;RET sites lowered to frame-teardown jmp */
   /* Cross-block local-variable register allocation (pinned locals). */
   size_t local_register_pins;    /* locals assigned a register for the function */
   size_t local_register_loads;   /* pinned-local reads served from a register */

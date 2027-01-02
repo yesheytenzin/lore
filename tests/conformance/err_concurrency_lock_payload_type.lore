@@ -1,0 +1,5 @@
+// expect-error: E0200
+fn main() -> i32 {
+  mutex[str] m = mutex_new[str]();
+  return 0;
+}

@@ -1,0 +1,8 @@
+// test: negative delayed-spawn delay traps with R0006
+// expect-trap: R0006
+fn target() -> void {
+}
+fn main() -> i32 {
+  Task[void] t = spawn target() after -1;
+  return 0;
+}

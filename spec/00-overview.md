@@ -36,17 +36,22 @@ collector and no hidden reference counting.
 3. Check types, effects, ownership/origins, linearity, moves, contracts.
 4. Lower checked items to verified IR; verify invariants around every pass.
 5. Dev path: interpreted/bytecode VM (`lang run`) for reference semantics.
-6. Release path: fast baseline backend for dev builds; LLVM (-O3+LTO+PGO+BOLT)
-   for `--release`; freestanding ELF for `--min-size`.
+6. Native paths: direct x86-64/AArch64 backend by default (`lang build`),
+   copy-and-patch fast dev backend (`--backend=fast`), LLVM pipeline
+   (`--backend=llvm`, `-O1..-O3`, `--lto`, PGO/AutoFDO/BOLT), and freestanding
+   size profile (`--min-size`).
 7. `lang check` stops after phase 3; `lang verify` stops after phase 3 and
    discharges contract obligations.
 
 ## §00.4 Document map
 
-The specification is a skeleton: sections marked (planned) define normative
-design intent and reservations; their detailed rules, diagnostic codes, and
-conformance tests land in lockstep with each feature (see §00.8 and the
-design-review process in `../plan/03-language.md`).
+The specification is still evolving: sections marked (planned) or
+(reserved) define normative design intent and reservations; implemented
+surface is backed by `features.toml`, the registered codes in
+`diagnostics.md`, grammar/parser checks, and conformance/unit tests.
+Unimplemented slices are marked explicitly in place rather than presented as
+complete (see §00.8 and the design-review process in
+`../plan/03-language.md`).
 
 | File | Normative content |
 |---|---|
@@ -66,10 +71,11 @@ design-review process in `../plan/03-language.md`).
 | `modules.md` | modules, imports/resolution roots, aliases/wildcards/re-exports, prelude, `pub` visibility, cycle/missing/privacy errors `E0340`/`E0341`/`E0371`, limits (§14.1–§14.7) |
 | `packages.md` | `lang.toml` manifest, lockfile, semver, path/git/registry deps, vendor/offline, content-addressed keys, no build scripts (§15.1–§15.8) |
 | `tooling.md` | CLI commands/flags, JSON schemas, formatter, linter/fixer, docs, LSP, bench/pkg/audit/version, determinism (§17.1–§17.9) |
-| `stdlib.md` | module layout (`prelude`, `core`, `io`, `fs`, `os`, `time`, `math`, `text`, `collections`, `json`, `compress`, `regex`, `csv`, `hash`, `sync`, `tasks`, `testing`, `verify`, optional `net`/`sql`/`ui`) and API sketches (§18.1–§18.12) |
+| `stdlib.md` | module layout (`prelude`, `core`, `io`, `fs`, `os`, `time`, `math`, `text`, `collections`, `json`, `compress`, `regex`, `csv`, `hash`, `sync`, `tasks`, `testing`, `verify`, optional `net`/`http`/`sql`/`ui`) and API sketches (§18.1–§18.12) |
 | `bootstrap.md` | self-hosting subset, stage0–stage3, fixpoint equality, exclusions, retirement criteria, bootstrap gates (§19.1–§19.7) |
 | `diagnostics.md` | normative registry of `E####`, `R####`, `W####` (only registered codes may be emitted) |
 | `features.toml` | feature matrix linking spec sections, grammar, status, tests |
+| `rule-matrix.toml` | executable-spec rule matrix mapping every feature/diagnostic/semantic rule to spec section, parser/checker or conformance/unit test, and Lean coverage/theorem status |
 | `budgets.toml` | versioned simplicity, compile, runtime, memory, safety budgets |
 | `version.md` | version source of truth, schema/store versions, compatibility rules |
 
@@ -78,20 +84,28 @@ design-review process in `../plan/03-language.md`).
 - This specification defines the Lang language surface, static semantics,
   runtime behavior, toolchain contracts, and standard library layout for the
   version in `VERSION`. It is normative together with
-  `grammar/grammar.ebnf`, `features.toml`, `diagnostics.md`, and
-  `budgets.toml`.
+  `grammar/grammar.ebnf`, `features.toml`, `rule-matrix.toml`,
+  `diagnostics.md`, and `budgets.toml`.
 - A conforming implementation MUST be checked by `scripts/spec-check.py`
   (grammar/spec/feature/diagnostic/budget lockstep) and MUST pass the
   conformance/differential gates described in `08-errors.md` and `plan/`.
-- Reserved codes/features in this skeleton (notably `E0343`, `E04xx`, and
-  most `E03xx`/`R`/`W` ranges) MUST NOT be emitted until they are registered
-  in `diagnostics.md` with conformance tests. This spec uses "reserved/planned" wording to keep
-  the skeleton honest; each future feature change fills in its sections.
+- Registered codes are listed in `diagnostics.md` (currently
+  `E0000`–`E0002`, `E0100`, `E0200`/`E0201`/`E0207`, `E0301`–`E0307`,
+  `E0340`/`E0341`/`E0345`/`E0346`, `E0350`–`E0353`, `E0370`–`E0373`,
+  `R0001`–`R0008`, `W0101`–`W0106`, `W0200`).
+  Reserved codes/features (notably `E0343`, `E04xx`, and unregistered
+  `R`/`W` ranges) MUST NOT be emitted until they are registered in
+  `diagnostics.md` with conformance tests. This spec uses
+  "reserved/planned/deferred" wording to keep unimplemented surface honest;
+  each future feature change fills in its sections.
 
 ## §00.6 Compatibility and stability
 
 - Stability tiers, deprecation cycles, and migration rules are defined in
-  `version.md` and the compatibility phase of `plan/08-roadmap.md`. Adding
+  `version.md` (`spec/stability.toml`, `docs/stability.md`,
+  `docs/migration.md`) and the compatibility phase of
+  `plan/08-roadmap.md`; `tests/compat/` is the executable compatibility
+  corpus. Adding
   diagnostic codes/features is additive; existing code meanings never
   change silently and breaking changes require a migration/fix path.
 - Implementations MUST guarantee deterministic, byte-identical structured

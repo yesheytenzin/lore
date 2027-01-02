@@ -1,0 +1,23 @@
+global g_cap: i32 = 20;
+
+fn bump(x: i32) -> i32
+  requires x >= 0
+  ensures result == x + 1
+  ensures result <= g_cap
+{
+  assert(x >= 0);
+  return x + 1;
+}
+
+fn checked(x: i32)
+  requires x > 0
+  ensures g_cap == 20
+{
+  assert(x > 0);
+}
+
+fn main() -> i32 {
+  assert(bump(4) == 5);
+  checked(2);
+  return 0;
+}

@@ -1,0 +1,24 @@
+// expect-exit: 0
+fn auto_drop_mutex(m: mutex[i32]) -> void {
+  MutexGuard[i32] g = mutex_guard_lock(m);
+  i32 v = 0;
+  bool ok = mutex_guard_get(g, v);
+  ok = mutex_guard_set(g, v);
+}
+
+fn explicit_unlock_mutex(m: mutex[i32]) -> void {
+  MutexGuard[i32] g = mutex_guard_lock(m);
+  bool ok = mutex_guard_unlock(g);
+}
+
+fn explicit_unlock_rw(rw: rwlock[i32]) -> void {
+  RwLockGuard[i32] g = rwlock_write_guard(rw);
+  bool ok = rwlock_guard_unlock(g);
+}
+
+fn conditional(m: mutex[i32], c: bool) -> void {
+  MutexGuard[i32] g = mutex_guard_lock(m);
+  if c {
+    bool ok = mutex_guard_unlock(g);
+  }
+}

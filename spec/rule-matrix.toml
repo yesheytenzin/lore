@@ -1,0 +1,2903 @@
+# Machine-readable executable-spec rule matrix.
+# Maps every feature in spec/features.toml, every registered diagnostic in
+# spec/diagnostics.md, and every normative semantic/safety rule to its
+# spec section, parser/checker/unit tests, conformance fixtures, and Lean
+# coverage/theorem status. Validated by scripts/spec-check.py; unknown,
+# missing, stale, untested, or mismatched mappings fail the check.
+schema_version = 1
+
+# ---- features (mirrors spec/features.toml; every feature exactly once) ----
+[[feature]]
+id = "core-lexical"
+spec = "spec/01-lexical.md"
+section = "§01.1"
+status = "accepted"
+rules = ["rule-lexical-syntax"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/char_literals.lore",
+  "tests/conformance/string_interpolation.lore",
+  "tests/conformance/string_format_specs.lore",
+  "tests/conformance/byte_strings.lore",
+  "tests/conformance/err_interpolation_type.lore",
+  "tests/conformance/err_interpolation_spec.lore",
+]
+unit_tests = []
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "core-grammar"
+spec = "spec/02-grammar.md"
+section = "§02.1"
+status = "accepted"
+rules = ["rule-lexical-syntax"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/needs_clause.lore",
+  "tests/conformance/effects_needs_provide.lore",
+  "tests/conformance/err_effect_missing.lore",
+]
+unit_tests = []
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "hello-program"
+spec = "spec/03-types.md"
+section = "§03.1"
+status = "accepted"
+rules = ["rule-type-arity"]
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/hello.lore"]
+unit_tests = []
+lean_status = "partial"
+lean_coverage = ["source-subset-type-checker-soundness-to-formal-ir"]
+lean_theorems = [
+  "Lore.SourceTypes.infer_sound",
+  "Lore.SourceTypes.checkFunction_source_wellTyped",
+]
+
+[[feature]]
+id = "tuples"
+spec = "spec/03-types.md"
+section = "§03.1"
+status = "accepted"
+rules = ["rule-tuples-function-values"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/tuples.lore",
+  "tests/conformance/err_tuple_arity.lore",
+  "tests/conformance/err_tuple_pattern_arity.lore",
+  "tests/conformance/err_tuple_index.lore",
+  "tests/conformance/err_tuple_field_name.lore",
+  "tests/conformance/err_tuple_equality.lore",
+  "tests/conformance/err_tuple_empty.lore",
+  "tests/conformance/err_tuple_move.lore",
+]
+unit_tests = []
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "function-values"
+spec = "spec/03-types.md"
+section = "§03.1"
+status = "accepted"
+rules = ["rule-tuples-function-values"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/fn_values.lore",
+  "tests/conformance/err_fn_type_variadic.lore",
+  "tests/conformance/err_fn_value_arity.lore",
+  "tests/conformance/err_fn_value_arg_type.lore",
+  "tests/conformance/err_fn_value_bad_type.lore",
+  "tests/conformance/err_fn_value_call_type_args.lore",
+  "tests/conformance/err_fn_value_closure.lore",
+  "tests/conformance/err_fn_value_equality.lore",
+  "tests/conformance/err_fn_value_extern.lore",
+  "tests/conformance/err_fn_value_extern_sig.lore",
+  "tests/conformance/err_fn_value_generic.lore",
+  "tests/conformance/err_fn_value_generic_bound.lore",
+  "tests/conformance/err_fn_value_index_non_fn.lore",
+  "tests/conformance/err_fn_value_method.lore",
+  "tests/conformance/err_fn_value_method_path.lore",
+  "tests/conformance/err_fn_value_mismatch.lore",
+  "tests/conformance/err_fn_value_mut_param.lore",
+  "tests/conformance/err_fn_value_too_many.lore",
+  "tests/conformance/option_result_combinators.lore",
+  "tests/conformance/err_option_map_callback_type.lore",
+  "tests/conformance/err_option_map_box_payload.lore",
+  "tests/conformance/err_result_map_generic_bound.lore",
+]
+unit_tests = ["tests/backend/test_fn_values.py", "tests/backend/test_option_combinators.py"]
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "diagnostics-registry"
+spec = "spec/diagnostics.md"
+section = "diagnostics"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/err_syntax.lore",
+  "tests/conformance/err_unexpected_token.lore",
+  "tests/conformance/err_undefined_name.lore",
+  "tests/conformance/err_type_mismatch.lore",
+  "tests/conformance/err_arity_mismatch.lore",
+  "tests/conformance/trap_bounds.lore",
+  "tests/conformance/trap_overflow.lore",
+  "tests/conformance/trap_divide_by_zero.lore",
+  "tests/conformance/trap_contract_requires.lore",
+  "tests/conformance/err_ptr_deref_unchecked.lore",
+  "tests/conformance/err_ptr_arith_unchecked.lore",
+  "tests/conformance/trap_ptr_null.lore",
+  "tests/conformance/trap_view_readonly.lore",
+  "tests/conformance/trap_view_dangling.lore",
+  "tests/conformance/trap_view_box_freed.lore",
+  "tests/conformance/err_view_box_free.lore",
+  "tests/conformance/err_view_param_escape.lore",
+  "tests/conformance/err_view_field_aggregate.lore",
+  "tests/conformance/err_effect_missing.lore",
+  "tests/conformance/err_effect_service_call_no_effect.lore",
+  "tests/conformance/err_effect_no_provider.lore",
+  "tests/conformance/err_effect_duplicate_provider.lore",
+  "tests/conformance/err_effect_provider_signature.lore",
+  "tests/conformance/err_effect_unknown_service.lore",
+  "tests/conformance/codes/privacy_error.lore",
+  "tests/conformance/codes/private_wildcard_error.lore",
+  "tests/conformance/lint_unused_value.lore",
+]
+unit_tests = [
+  "tests/unit/test_ir.c",
+  "tests/unit/test_docaudit.c",
+]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "query-engine-core"
+spec = "spec/00-overview.md"
+section = "§00.3"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/unit/test_query.c"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "scale-generator"
+spec = "spec/00-overview.md"
+section = "§00.1"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["benchmarks/scale/gen.py"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "frontend-frontend"
+spec = "spec/04-expressions.md"
+section = "§04.2"
+status = "accepted"
+rules = [
+  "rule-lexical-syntax",
+  "rule-type-arity",
+]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = []
+unit_tests = []
+lean_status = "partial"
+lean_coverage = ["source-subset-type-checker-soundness-to-formal-ir"]
+lean_theorems = [
+  "Lore.SourceTypes.infer_sound",
+  "Lore.SourceTypes.checkFunction_source_wellTyped",
+]
+
+[[feature]]
+id = "driver-incremental-check"
+spec = "spec/modules.md"
+section = "§14.1"
+status = "accepted"
+rules = [
+  "rule-modules-privacy",
+  "rule-diagnostics-determinism",
+]
+parser_checker_tests = ["tests/unit/test_driver.c"]
+conformance_fixtures = [
+  "tests/conformance/codes/import_cycle.lore",
+  "tests/conformance/codes/missing_import.lore",
+]
+unit_tests = []
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "vm-interpreter"
+spec = "spec/05-statements.md"
+section = "§05.1"
+status = "accepted"
+rules = [
+  "rule-arithmetic-casts",
+  "rule-drop-defer-cleanup",
+  "rule-bounds",
+]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/unit/test_vm.c"]
+lean_status = "partial"
+lean_coverage = [
+  "extended-narrow-cast-validator",
+  "aggregates-patterns-casts",
+]
+lean_theorems = [
+  "Lore.Semantics.binary_add_safe",
+  "Lore.SemanticsExt.checked_cast_overflow_traps",
+  "Lore.SemanticsExt.narrow_checked_overflow_traps",
+  "Lore.SemanticsExt.narrow_unchecked_wraps",
+  "Lore.SemanticsExt.cast_safe",
+]
+
+[[feature]]
+id = "ir-verifier-build"
+spec = "spec/runtime.md"
+section = "§12.1"
+status = "accepted"
+rules = [
+  "rule-type-arity",
+  "rule-diagnostics-determinism",
+]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = [
+  "tests/unit/test_ir.c",
+  "tests/build/run_build_tests.sh",
+]
+lean_status = "partial"
+lean_coverage = ["source-subset-type-checker-soundness-to-formal-ir"]
+lean_theorems = [
+  "Lore.SourceTypes.infer_sound",
+  "Lore.SourceTypes.checkFunction_source_wellTyped",
+]
+
+[[feature]]
+id = "contracts-verify"
+spec = "spec/contracts.md"
+section = "§13.1"
+status = "accepted"
+rules = ["rule-contracts-verify"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/contract_runtime_ok.lore",
+  "tests/conformance/trap_contract_requires.lore",
+  "tests/conformance/trap_contract_ensures.lore",
+  "tests/conformance/err_contract_result_scope.lore",
+  "tests/conformance/err_contract_type.lore",
+  "tests/conformance/err_contract_impure.lore",
+]
+unit_tests = ["tests/unit/test_verify.c"]
+lean_status = "partial"
+lean_coverage = ["contract-obligation-model"]
+lean_theorems = [
+  "Lore.Contracts.runtimeCheck_traps_on_false",
+  "Lore.Contracts.runtimeCheck_fail_closed",
+  "Lore.Contracts.classify_proved_sound",
+  "Lore.Contracts.waiver_cannot_masquerade_as_proved",
+]
+
+[[feature]]
+id = "tools-fmt-lint-fix"
+spec = "spec/tooling.md"
+section = "§17.4"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/lint_unused_local.lore",
+  "tests/conformance/lint_unused_parameter.lore",
+  "tests/conformance/lint_unreachable.lore",
+  "tests/conformance/lint_deprecated.lore",
+  "tests/conformance/lint_deprecated_cross.lore",
+  "tests/conformance/lint_unused_import.lore",
+  "tests/conformance/lint_unused_import_wildcard.lore",
+  "tests/conformance/lint_redundant_cast.lore",
+]
+unit_tests = ["tests/unit/test_tools.c"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "report-tooling"
+spec = "spec/tooling.md"
+section = "§17.2"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/cli/test_reports.py"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "pkg-manager"
+spec = "spec/packages.md"
+section = "§15.1"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = [
+  "tests/unit/test_pkg.c",
+  "tests/pkg/unit/test_pkg_workspace.c",
+  "tests/pkg/cli/test_pkg_workspace_cli.py",
+]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "compatibility-corpus"
+spec = "spec/version.md"
+section = "§1.3"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/compat/test_compat.py"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "lsp-server"
+spec = "spec/tooling.md"
+section = "§17.7"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/lsp/test_lsp.py"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "elf-backend"
+spec = "spec/runtime.md"
+section = "§12.8"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/backend/test_elf.py"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "bench-harness"
+spec = "spec/runtime.md"
+section = "§12.7"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/unit/test_query.c"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "persistent-store"
+spec = "spec/runtime.md"
+section = "§12.7"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = ["tests/unit/test_driver.c"]
+conformance_fixtures = []
+unit_tests = ["tests/unit/test_store.c"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "ownership-origin-checker"
+spec = "spec/07-memory.md"
+section = "§07.1"
+status = "accepted"
+rules = [
+  "rule-move-initialization",
+  "rule-borrow-views",
+  "rule-linear-consumption",
+]
+parser_checker_tests = ["tests/unit/test_check.c"]
+conformance_fixtures = [
+  "tests/ownership/err_use_after_move.lore",
+  "tests/ownership/err_borrow_mutation.lore",
+  "tests/ownership/err_linear_unconsumed.lore",
+  "tests/ownership/err_linear_double.lore",
+  "tests/ownership/err_view_escape.lore",
+  "tests/ownership/err_uninit.lore",
+]
+unit_tests = []
+lean_status = "partial"
+lean_coverage = ["ownership-borrowing-view-model"]
+lean_theorems = [
+  "Lore.Ownership.useWhole_moved_traps",
+  "Lore.Ownership.moveSlot_ok_then_use_traps",
+  "Lore.Ownership.dropSlot_then_drop_traps",
+  "Lore.Ownership.moveSlot_ok_then_move_traps",
+]
+
+[[feature]]
+id = "compound-assignment"
+spec = "spec/05-statements.md"
+section = "§05.3"
+status = "accepted"
+rules = ["rule-arithmetic-casts"]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = ["tests/conformance/compound_assignment.lore"]
+unit_tests = ["tests/unit/test_vm.c"]
+lean_status = "partial"
+lean_coverage = [
+  "extended-narrow-cast-validator",
+  "aggregates-patterns-casts",
+]
+lean_theorems = [
+  "Lore.Semantics.binary_add_safe",
+  "Lore.SemanticsExt.checked_cast_overflow_traps",
+  "Lore.SemanticsExt.narrow_checked_overflow_traps",
+  "Lore.SemanticsExt.narrow_unchecked_wraps",
+  "Lore.SemanticsExt.cast_safe",
+]
+
+[[feature]]
+id = "effects-needs-clause"
+spec = "spec/06-declarations.md"
+section = "§06.13"
+status = "accepted"
+rules = ["rule-effects-providers"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/needs_clause.lore",
+  "tests/conformance/effects_needs_provide.lore",
+  "tests/conformance/err_effect_missing.lore",
+]
+unit_tests = []
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "effects-service-providers"
+spec = "spec/06-declarations.md"
+section = "§06.13"
+status = "accepted"
+rules = ["rule-effects-providers"]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/effects_service_provider.lore",
+  "tests/conformance/effects_extra_effect.lore",
+  "tests/conformance/err_effect_service_call_no_effect.lore",
+  "tests/conformance/err_effect_no_provider.lore",
+  "tests/conformance/err_effect_duplicate_provider.lore",
+  "tests/conformance/err_effect_provider_signature.lore",
+  "tests/conformance/err_effect_unknown_service.lore",
+  "tests/conformance/effects_modules/root.lore",
+]
+unit_tests = ["tests/backend/test_direct.py"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "traits-impl-parsing"
+spec = "spec/06-declarations.md"
+section = "§06.8"
+status = "accepted"
+rules = ["rule-generics-traits"]
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/impl_trait.lore"]
+unit_tests = []
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "traits-impl-static-dispatch"
+spec = "spec/06-declarations.md"
+section = "§06.8"
+status = "accepted"
+rules = ["rule-generics-traits"]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/impl_trait.lore",
+  "tests/conformance/traits_impls.lore",
+  "tests/conformance/err_trait_missing_method.lore",
+  "tests/conformance/err_trait_extra_method.lore",
+  "tests/conformance/err_trait_signature.lore",
+  "tests/conformance/err_trait_conflict.lore",
+  "tests/conformance/err_trait_bound_missing.lore",
+  "tests/conformance/err_method_no_bound.lore",
+  "tests/conformance/err_supertrait_missing.lore",
+]
+unit_tests = [
+  "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+  "tests/backend/test_direct.py",
+  "tests/backend/test_arm64_direct.py",
+  "tests/backend/test_fast_dev.py",
+]
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "generic-traits-gaps"
+spec = "spec/06-declarations.md"
+section = "§06.8"
+status = "accepted"
+rules = ["rule-generics-traits"]
+parser_checker_tests = ["tests/unit/test_check.c"]
+conformance_fixtures = [
+  "tests/conformance/generic_trait_gaps.lore",
+  "tests/conformance/err_generic_bound_method_ambiguous.lore",
+  "tests/conformance/err_generic_bound_projection_missing.lore",
+  "tests/conformance/codes/orphan_foreign_trait_type.lore",
+  "tests/conformance/codes/orphan_foreign_trait_blanket.lore",
+  "tests/conformance/codes/orphan_local_trait_foreign_type.lore",
+  "tests/conformance/codes/orphan_foreign_trait_local_type.lore",
+  "tests/vm/generic_trait_gaps.lore",
+  "tests/differential/corpus/generic_trait_gaps.lore",
+  "tests/ownership/valid_mut_receiver.lore",
+  "tests/ownership/err_mut_receiver_immutable.lore",
+  "tests/ownership/err_mut_receiver_borrowed.lore",
+]
+unit_tests = []
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "module-const-global-vm"
+spec = "spec/06-declarations.md"
+section = "§06.7"
+status = "accepted"
+rules = ["rule-type-arity"]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/unit/test_vm.c"]
+lean_status = "partial"
+lean_coverage = ["source-subset-type-checker-soundness-to-formal-ir"]
+lean_theorems = [
+  "Lore.SourceTypes.infer_sound",
+  "Lore.SourceTypes.checkFunction_source_wellTyped",
+]
+
+[[feature]]
+id = "differential-parity-harness"
+spec = "spec/runtime.md"
+section = "§12.1"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = ["tests/differential/corpus/compile_error.lore"]
+unit_tests = ["tests/differential/run_diff.py", "tests/differential/test_differential.py"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "module-privacy"
+spec = "spec/modules.md"
+section = "§14.4"
+status = "accepted"
+rules = ["rule-modules-privacy"]
+parser_checker_tests = [
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_driver.c",
+]
+conformance_fixtures = [
+  "tests/conformance/codes/privacy_ok.lore",
+  "tests/conformance/codes/privacy_error.lore",
+  "tests/conformance/codes/private_wildcard_error.lore",
+]
+unit_tests = []
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "import-alias-wildcard-reexports"
+spec = "spec/modules.md"
+section = "§14.2"
+status = "accepted"
+rules = ["rule-modules-privacy"]
+parser_checker_tests = [
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_driver.c",
+]
+conformance_fixtures = ["tests/conformance/codes/import_alias_ok.lore"]
+unit_tests = [
+  "tests/lsp/test_lsp.py",
+  "tests/cli/test_build_cli.py",
+]
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "frontend-fuzz-harness"
+spec = "spec/08-errors.md"
+section = "§08.1"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/fuzz/run_fuzz.py"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "error-propagation-cleanup"
+spec = "spec/04-expressions.md"
+section = "§04.9"
+status = "accepted"
+rules = [
+  "rule-drop-defer-cleanup",
+  "rule-type-arity",
+]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/try_coalesce_errdefer.lore",
+  "tests/conformance/err_try_no_return.lore",
+  "tests/conformance/err_from_missing.lore",
+  "tests/conformance/err_coalesce_type.lore",
+  "tests/conformance/err_try_in_defer.lore",
+]
+unit_tests = [
+  "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+]
+lean_status = "partial"
+lean_coverage = ["source-subset-type-checker-soundness-to-formal-ir"]
+lean_theorems = [
+  "Lore.SourceTypes.infer_sound",
+  "Lore.SourceTypes.checkFunction_source_wellTyped",
+]
+
+[[feature]]
+id = "deterministic-drop"
+spec = "spec/07-memory.md"
+section = "§07.5"
+status = "accepted"
+rules = [
+  "rule-drop-defer-cleanup",
+  "rule-move-initialization",
+]
+parser_checker_tests = [
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_check.c",
+]
+conformance_fixtures = [
+  "tests/conformance/drop_semantics.lore",
+  "tests/conformance/drop_nested_aggregate.lore",
+  "tests/conformance/drop_owner_nested.lore",
+  "tests/conformance/drop_match_payload.lore",
+  "tests/conformance/drop_array_move.lore",
+  "tests/conformance/drop_generic.lore",
+  "tests/conformance/try_coalesce_errdefer.lore",
+  "tests/conformance/err_drop_duplicate.lore",
+  "tests/conformance/err_drop_generic.lore",
+  "tests/conformance/err_drop_recursive_body.lore",
+  "tests/conformance/err_drop_self_borrow.lore",
+  "tests/conformance/err_drop_move_self.lore",
+  "tests/conformance/err_drop_field_type.lore",
+  "tests/conformance/err_drop_field_assign.lore",
+  "tests/conformance/err_drop_match.lore",
+  "tests/conformance/err_drop_temp_borrow.lore",
+  "tests/conformance/err_drop_array.lore",
+  "tests/conformance/err_drop_generic_aggregate.lore",
+  "tests/conformance/err_drop_partial_field.lore",
+  "tests/conformance/err_drop_try_payload.lore",
+  "tests/conformance/err_drop_recursive_type.lore",
+  "tests/ownership/valid_drop.lore",
+  "tests/ownership/valid_drop_aggregate.lore",
+  "tests/ownership/valid_drop_array_move.lore",
+  "tests/ownership/err_drop_partial_field.lore",
+  "tests/ownership/err_drop_aggregate_arg.lore",
+  "tests/ownership/err_drop_self_borrow.lore",
+  "tests/ownership/err_drop_move_self.lore",
+]
+unit_tests = [
+  "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+]
+lean_status = "partial"
+lean_coverage = ["ownership-borrowing-view-model"]
+lean_theorems = [
+  "Lore.Ownership.useWhole_moved_traps",
+  "Lore.Ownership.moveSlot_ok_then_use_traps",
+  "Lore.Ownership.dropSlot_then_drop_traps",
+  "Lore.Ownership.moveSlot_ok_then_move_traps",
+]
+
+[[feature]]
+id = "payload-string-patterns"
+spec = "spec/05-statements.md"
+section = "§05.8"
+status = "accepted"
+rules = ["rule-patterns-match"]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/payload_patterns.lore",
+  "tests/conformance/string_patterns.lore",
+  "tests/conformance/err_pattern_arity.lore",
+  "tests/conformance/err_pattern_type.lore",
+  "tests/conformance/patterns_struct_float.lore",
+  "tests/conformance/err_pattern_float_type.lore",
+  "tests/conformance/err_pattern_struct_arity.lore",
+  "tests/conformance/err_pattern_struct_type.lore",
+]
+unit_tests = [
+  "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+]
+lean_status = "partial"
+lean_coverage = ["aggregates-patterns-casts"]
+lean_theorems = [
+  "Lore.SemanticsAgg.matchPattern_sound",
+  "Lore.SemanticsAgg.match_nonexhaustive_no_match",
+  "Lore.SemanticsAgg.patternsExhaustive_sound",
+]
+
+[[feature]]
+id = "generics-monomorphization"
+spec = "spec/06-declarations.md"
+section = "§06.4"
+status = "accepted"
+rules = ["rule-generics-traits"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/generics.lore",
+  "tests/conformance/err_generic_instantiation.lore",
+]
+unit_tests = [
+  "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+]
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "concurrency-channels"
+spec = "spec/concurrency.md"
+section = "§10.7"
+status = "accepted"
+rules = [
+  "rule-concurrency-runtime",
+  "rule-send-share",
+]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/concurrency_core.lore",
+  "tests/conformance/concurrency_chan_str_ok.lore",
+  "tests/conformance/concurrency_generic_send.lore",
+  "tests/conformance/err_concurrency_non_send.lore",
+  "tests/conformance/err_concurrency_generic_unbounded.lore",
+  "tests/conformance/err_concurrency_generic_struct.lore",
+  "tests/conformance/err_concurrency_ptr_field.lore",
+  "tests/conformance/err_concurrency_generic_bound_instantiation.lore",
+  "tests/conformance/err_concurrency_share_bound.lore",
+  "tests/conformance/err_concurrency_marker_impl_non_send.lore",
+  "tests/conformance/err_concurrency_marker_impl_bound.lore",
+  "tests/conformance/err_concurrency_blanket_marker_impl.lore",
+  "tests/conformance/err_concurrency_trait_supertrait.lore",
+  "tests/conformance/err_concurrency_marker_method.lore",
+  "tests/conformance/err_concurrency_generic_assoc.lore",
+  "tests/ownership/valid_generic_send.lore",
+  "tests/ownership/err_generic_send_non_send.lore",
+  "tests/vm/concurrency_generic_impls.lore",
+  "tests/differential/corpus/concurrency_generic_impls.lore",
+]
+unit_tests = ["tests/runtime/test_concurrency.py"]
+lean_status = "partial"
+lean_coverage = ["concurrency-model"]
+lean_theorems = [
+  "Lore.Concurrency.data_race_freedom_guarded",
+  "Lore.Concurrency.mutex_mutual_exclusion",
+  "Lore.Concurrency.rwlock_unique_writer",
+  "Lore.Concurrency.exec_atomic_load_bad_ordering_traps",
+]
+
+[[feature]]
+id = "concurrency-tasks-scope"
+spec = "spec/concurrency.md"
+section = "§10.1"
+status = "accepted"
+rules = [
+  "rule-concurrency-runtime",
+  "rule-send-share",
+]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/concurrency_core.lore",
+  "tests/conformance/err_concurrency_spawn_arg.lore",
+  "tests/conformance/err_concurrency_arity.lore",
+]
+unit_tests = ["tests/runtime/test_concurrency.py"]
+lean_status = "partial"
+lean_coverage = ["concurrency-model"]
+lean_theorems = [
+  "Lore.Concurrency.data_race_freedom_guarded",
+  "Lore.Concurrency.mutex_mutual_exclusion",
+  "Lore.Concurrency.rwlock_unique_writer",
+  "Lore.Concurrency.exec_atomic_load_bad_ordering_traps",
+]
+
+[[feature]]
+id = "concurrency-sync-types"
+spec = "spec/concurrency.md"
+section = "§10.8"
+status = "accepted"
+rules = [
+  "rule-concurrency-runtime",
+  "rule-linear-consumption",
+]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/concurrency_core.lore",
+  "tests/conformance/concurrency_guards.lore",
+  "tests/conformance/err_concurrency_non_send.lore",
+  "tests/conformance/err_concurrency_guard_type.lore",
+  "tests/conformance/err_concurrency_guard_payload.lore",
+  "tests/conformance/err_concurrency_guard_return.lore",
+  "tests/conformance/trap_concurrency_guard_readwrite.lore",
+  "tests/conformance/trap_concurrency_guard_lock.lore",
+  "tests/ownership/valid_guard.lore",
+  "tests/ownership/err_guard_move.lore",
+  "tests/ownership/err_guard_escape.lore",
+  "tests/ownership/err_guard_copy.lore",
+  "tests/ownership/err_guard_double_unlock.lore",
+  "tests/ownership/err_guard_use_after_unlock.lore",
+  "tests/ownership/err_linear_unconsumed.lore",
+  "tests/ownership/err_linear_double.lore",
+]
+unit_tests = ["tests/runtime/test_concurrency.py"]
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "concurrency-delayed-timers"
+spec = "spec/concurrency.md"
+section = "§10.6"
+status = "accepted"
+rules = ["rule-concurrency-runtime"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/concurrency_delayed_timers.lore",
+  "tests/conformance/err_concurrency_delayed_delay.lore",
+  "tests/conformance/err_concurrency_timer_result.lore",
+  "tests/conformance/err_concurrency_timer_arg.lore",
+  "tests/conformance/err_concurrency_timer_arity.lore",
+  "tests/conformance/trap_invalid_delay.lore",
+]
+unit_tests = ["tests/runtime/test_concurrency.py"]
+lean_status = "partial"
+lean_coverage = ["concurrency-model"]
+lean_theorems = [
+  "Lore.Concurrency.data_race_freedom_guarded",
+  "Lore.Concurrency.mutex_mutual_exclusion",
+  "Lore.Concurrency.rwlock_unique_writer",
+  "Lore.Concurrency.exec_atomic_load_bad_ordering_traps",
+]
+
+[[feature]]
+id = "array-return-types"
+spec = "spec/03-types.md"
+section = "§03.1"
+status = "accepted"
+rules = ["rule-arrays-extern-abi"]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/array_returns.lore",
+  "tests/conformance/array_extern_abi.lore",
+  "tests/conformance/err_array_extern_return.lore",
+  "tests/conformance/err_array_extern_param.lore",
+  "tests/conformance/err_unsized_array_return.lore",
+]
+unit_tests = [
+  "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+  "tests/backend/test_array_returns.py",
+  "tests/stdlib/test_stdlib.py",
+]
+lean_status = "partial"
+lean_coverage = ["aggregate-globals-calls-validator"]
+lean_theorems = [
+  "Lore.ValidateAggregate.validateModule_sound",
+  "Lore.SemanticsExt.array_get_safe",
+]
+
+[[feature]]
+id = "recursive-aggregate-rejection"
+spec = "spec/06-declarations.md"
+section = "§06.5"
+status = "accepted"
+rules = ["rule-recursive-aggregate"]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/err_recursive_aggregate.lore",
+  "tests/conformance/err_recursive_aggregate_generic.lore",
+]
+unit_tests = []
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "borrowed-views"
+spec = "spec/07-memory.md"
+section = "§07.3"
+status = "accepted"
+rules = [
+  "rule-borrow-views",
+  "rule-box-indirection",
+]
+parser_checker_tests = [
+  "tests/unit/test_check.c",
+  "tests/unit/test_frontend.c",
+]
+conformance_fixtures = [
+  "tests/conformance/views.lore",
+  "tests/conformance/slice_coercion.lore",
+  "tests/conformance/err_view_widen_mut.lore",
+  "tests/conformance/err_view_read_mutate.lore",
+  "tests/conformance/err_view_slice_local_escape.lore",
+  "tests/conformance/err_view_temporary.lore",
+  "tests/conformance/err_view_box_free.lore",
+  "tests/conformance/err_view_param_escape.lore",
+  "tests/conformance/err_view_field_aggregate.lore",
+  "tests/conformance/trap_view_readonly.lore",
+  "tests/conformance/trap_view_dangling.lore",
+  "tests/conformance/trap_view_box_freed.lore",
+  "tests/ownership/err_view_escape.lore",
+  "tests/ownership/err_borrow_mutation.lore",
+  "tests/ownership/valid_view_slice_coercion.lore",
+]
+unit_tests = ["tests/unit/test_vm.c"]
+lean_status = "partial"
+lean_coverage = [
+  "ownership-borrowing-view-model",
+  "memory-ownership-model",
+]
+lean_theorems = [
+  "Lore.Ownership.freeBoxSlot_then_free_traps",
+  "Lore.Ownership.owned_box_free_memory_double_free_trap",
+  "Lore.Memory.boxLoad_freed_slot_traps",
+]
+
+[[feature]]
+id = "nullable-raw-pointers"
+spec = "spec/07-memory.md"
+section = "§07.3"
+status = "accepted"
+rules = ["rule-unchecked-pointers"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/ptr_pointer.lore",
+  "tests/conformance/err_ptr_deref_unchecked.lore",
+  "tests/conformance/err_ptr_arith_unchecked.lore",
+  "tests/conformance/trap_ptr_null.lore",
+  "tests/ownership/valid_ptr.lore",
+]
+unit_tests = ["tests/unit/test_vm.c"]
+lean_status = "partial"
+lean_coverage = [
+  "unchecked-raw-pointer-ffi-boundary-contract",
+  "memory-ownership-model",
+]
+lean_theorems = [
+  "Lore.Escape.unaudited_site_never_authorized",
+  "Lore.Escape.safe_node_never_calls_unsafe_primitive",
+  "Lore.Escape.checkProgram_all_sites_authorized",
+  "Lore.Memory.ptrLoad_freed_traps",
+]
+
+[[feature]]
+id = "unchecked-discipline"
+spec = "spec/07-memory.md"
+section = "§07.10"
+status = "accepted"
+rules = ["rule-unchecked-pointers"]
+parser_checker_tests = [
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_check.c",
+]
+conformance_fixtures = [
+  "tests/conformance/unchecked_requires_ok.lore",
+  "tests/conformance/trap_unchecked_requires.lore",
+  "tests/conformance/err_unchecked_missing_reason.lore",
+  "tests/conformance/err_unchecked_empty_reason.lore",
+  "tests/conformance/err_extern_call_unchecked.lore",
+  "tests/conformance/cast_unchecked_wrap.lore",
+  "tests/conformance/unchecked_impl_send.lore",
+  "tests/conformance/unchecked_impl_generic.lore",
+  "tests/conformance/err_unchecked_impl_missing_reason.lore",
+  "tests/conformance/err_unchecked_impl_empty_reason.lore",
+  "tests/conformance/err_unchecked_impl_requires_type.lore",
+  "tests/conformance/err_unchecked_impl_requires_impure.lore",
+  "tests/conformance/err_unchecked_impl_non_marker.lore",
+  "tests/conformance/err_unchecked_impl_bare_generic.lore",
+  "tests/conformance/err_unchecked_impl_method_unsafe.lore",
+  "tests/conformance/err_unchecked_impl_bound.lore",
+  "tests/conformance/err_ptr_addr_unchecked.lore",
+  "tests/ownership/valid_unchecked_impl.lore",
+  "tests/vm/unchecked_impl_send.lore",
+  "tests/differential/corpus/unchecked_impl_send.lore",
+]
+unit_tests = ["tests/unit/test_verify.c"]
+lean_status = "partial"
+lean_coverage = [
+  "unchecked-raw-pointer-ffi-boundary-contract",
+  "memory-ownership-model",
+]
+lean_theorems = [
+  "Lore.Escape.unaudited_site_never_authorized",
+  "Lore.Escape.safe_node_never_calls_unsafe_primitive",
+  "Lore.Escape.checkProgram_all_sites_authorized",
+  "Lore.Memory.ptrLoad_freed_traps",
+]
+
+[[feature]]
+id = "ffi-repr-c-header"
+spec = "spec/ffi.md"
+section = "§11.2"
+status = "accepted"
+rules = ["rule-ffi-repr"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/ffi_repr_c.lore",
+  "tests/conformance/err_repr_enum_missing_tag.lore",
+  "tests/conformance/err_repr_field_not_repr.lore",
+  "tests/conformance/err_repr_field_str.lore",
+  "tests/conformance/err_repr_generic.lore",
+  "tests/conformance/err_repr_enum_tag_type.lore",
+  "tests/conformance/err_repr_narrow_field.lore",
+  "tests/conformance/err_repr_empty_struct.lore",
+  "tests/conformance/err_extern_abi_unknown.lore",
+  "tests/conformance/err_repr_target.lore",
+]
+unit_tests = ["tests/backend/test_ffi_c.py"]
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "bounded-derive"
+spec = "spec/06-declarations.md"
+section = "§06.17"
+status = "accepted"
+rules = ["rule-derive"]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/derive_ok.lore",
+  "tests/conformance/err_derive_unsupported.lore",
+  "tests/conformance/err_derive_duplicate.lore",
+  "tests/conformance/err_derive_duplicate_attr.lore",
+  "tests/conformance/err_derive_target.lore",
+  "tests/conformance/err_derive_generic.lore",
+  "tests/conformance/err_derive_copy_field.lore",
+  "tests/conformance/err_derive_copy_drop.lore",
+  "tests/conformance/err_derive_copy_linear.lore",
+  "tests/conformance/err_derive_eq_field.lore",
+  "tests/conformance/err_derive_eq_recursive.lore",
+  "tests/conformance/err_derive_eq_recursive_value.lore",
+  "tests/conformance/err_derive_eq_underived.lore",
+  "tests/vm/derive.lore",
+]
+unit_tests = [
+  "tests/backend/test_derive.py",
+  "tests/unit/test_vm.c",
+]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "riscv64-direct"
+spec = "spec/tooling.md"
+section = "§17.10"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/backend/test_riscv64_direct.py"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[feature]]
+id = "riscv64-link"
+spec = "spec/tooling.md"
+section = "§17.10.1"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = [
+  "tests/build/test_riscv64_link.py",
+  "tests/backend/test_riscv64_direct.py",
+]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+# ---- diagnostics (every registered E/R/W code exactly once) ----
+[[diagnostic]]
+code = "E0000"
+name = "internal_error"
+kind = "compile"
+spec = "spec/02-grammar.md"
+section = "§02.5"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "unit"
+trigger = "tests/unit/test_ir.c"
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = [
+  "tests/unit/test_ir.c",
+  "tests/unit/test_ssa.c",
+]
+
+[[diagnostic]]
+code = "E0001"
+name = "syntax_error"
+kind = "compile"
+spec = "spec/02-grammar.md"
+section = "§02.5"
+rule = "rule-lexical-syntax"
+trigger_kind = "conformance"
+trigger = "tests/conformance/err_derive_duplicate.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/err_derive_duplicate.lore",
+  "tests/conformance/err_derive_duplicate_attr.lore",
+  "tests/conformance/err_derive_target.lore",
+  "tests/conformance/err_derive_unsupported.lore",
+  "tests/conformance/err_fn_type_variadic.lore",
+  "tests/conformance/err_fn_value_closure.lore",
+  "tests/conformance/err_interpolation_spec.lore",
+  "tests/conformance/err_repr_target.lore",
+  "tests/conformance/err_syntax.lore",
+  "tests/conformance/err_tuple_empty.lore",
+  "tests/conformance/err_unchecked_empty_reason.lore",
+  "tests/conformance/err_unchecked_impl_empty_reason.lore",
+  "tests/conformance/err_unchecked_impl_missing_reason.lore",
+  "tests/conformance/err_unchecked_missing_reason.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0002"
+name = "unexpected_token"
+kind = "compile"
+spec = "spec/02-grammar.md"
+section = "§02.5"
+rule = "rule-lexical-syntax"
+trigger_kind = "conformance"
+trigger = "tests/conformance/err_unexpected_token.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/err_unexpected_token.lore"]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0100"
+name = "undefined_name"
+kind = "compile"
+spec = "spec/03-types.md"
+section = "§03.6"
+rule = "rule-name-resolution"
+trigger_kind = "conformance"
+trigger = "tests/conformance/err_blanket_duplicate.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/err_blanket_duplicate.lore",
+  "tests/conformance/err_contract_result_scope.lore",
+  "tests/conformance/err_drop_duplicate.lore",
+  "tests/conformance/err_effect_unknown_service.lore",
+  "tests/conformance/err_generic_bound_projection_missing.lore",
+  "tests/conformance/err_generic_impl_conflict.lore",
+  "tests/conformance/err_trait_conflict.lore",
+  "tests/conformance/err_tuple_field_name.lore",
+  "tests/conformance/err_undefined_name.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0200"
+name = "type_mismatch"
+kind = "compile"
+spec = "spec/03-types.md"
+section = "§03.6"
+rule = "rule-type-arity"
+trigger_kind = "conformance"
+trigger = "tests/conformance/codes/orphan_foreign_trait_blanket.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/codes/orphan_foreign_trait_blanket.lore",
+  "tests/conformance/codes/orphan_foreign_trait_type.lore",
+  "tests/conformance/err_array_extern_param.lore",
+  "tests/conformance/err_array_extern_return.lore",
+  "tests/conformance/err_box_deref_nonbox.lore",
+  "tests/conformance/err_box_void.lore",
+  "tests/conformance/err_coalesce_type.lore",
+  "tests/conformance/err_concurrency_blanket_marker_impl.lore",
+  "tests/conformance/err_concurrency_delayed_delay.lore",
+  "tests/conformance/err_concurrency_generic_assoc.lore",
+  "tests/conformance/err_concurrency_generic_bound_instantiation.lore",
+  "tests/conformance/err_concurrency_generic_struct.lore",
+  "tests/conformance/err_concurrency_generic_unbounded.lore",
+  "tests/conformance/err_concurrency_guard_payload.lore",
+  "tests/conformance/err_concurrency_guard_return.lore",
+  "tests/conformance/err_concurrency_guard_type.lore",
+  "tests/conformance/err_concurrency_lock_payload_init.lore",
+  "tests/conformance/err_concurrency_lock_payload_type.lore",
+  "tests/conformance/err_concurrency_marker_impl_bound.lore",
+  "tests/conformance/err_concurrency_marker_impl_non_send.lore",
+  "tests/conformance/err_concurrency_marker_method.lore",
+  "tests/conformance/err_concurrency_non_send.lore",
+  "tests/conformance/err_concurrency_ptr_field.lore",
+  "tests/conformance/err_concurrency_share_bound.lore",
+  "tests/conformance/err_concurrency_spawn_arg.lore",
+  "tests/conformance/err_concurrency_timer_arg.lore",
+  "tests/conformance/err_concurrency_timer_join_arg.lore",
+  "tests/conformance/err_concurrency_timer_result.lore",
+  "tests/conformance/err_concurrency_trait_supertrait.lore",
+  "tests/conformance/err_contract_impure.lore",
+  "tests/conformance/err_contract_type.lore",
+  "tests/conformance/err_derive_copy_drop.lore",
+  "tests/conformance/err_derive_copy_field.lore",
+  "tests/conformance/err_derive_copy_linear.lore",
+  "tests/conformance/err_derive_eq_field.lore",
+  "tests/conformance/err_derive_eq_recursive.lore",
+  "tests/conformance/err_derive_eq_recursive_value.lore",
+  "tests/conformance/err_derive_eq_underived.lore",
+  "tests/conformance/err_derive_generic.lore",
+  "tests/conformance/err_drop_array.lore",
+  "tests/conformance/err_drop_field_assign.lore",
+  "tests/conformance/err_drop_field_type.lore",
+  "tests/conformance/err_drop_generic.lore",
+  "tests/conformance/err_drop_generic_aggregate.lore",
+  "tests/conformance/err_drop_match.lore",
+  "tests/conformance/err_drop_move_self.lore",
+  "tests/conformance/err_drop_own_drop_partial.lore",
+  "tests/conformance/err_drop_partial_field.lore",
+  "tests/conformance/err_drop_recursive_body.lore",
+  "tests/conformance/err_drop_recursive_type.lore",
+  "tests/conformance/err_drop_temp_borrow.lore",
+  "tests/conformance/err_drop_temp_field_move.lore",
+  "tests/conformance/err_drop_try_payload.lore",
+  "tests/conformance/err_dyn_assoc.lore",
+  "tests/conformance/err_dyn_assoc_mismatch.lore",
+  "tests/conformance/err_dyn_not_impl.lore",
+  "tests/conformance/err_dyn_upcast_unrelated.lore",
+  "tests/conformance/err_extern_abi_unknown.lore",
+  "tests/conformance/err_extern_call_unchecked.lore",
+  "tests/conformance/err_fn_value_arg_type.lore",
+  "tests/conformance/err_fn_value_bad_type.lore",
+  "tests/conformance/err_fn_value_equality.lore",
+  "tests/conformance/err_fn_value_extern.lore",
+  "tests/conformance/err_fn_value_extern_sig.lore",
+  "tests/conformance/err_fn_value_generic.lore",
+  "tests/conformance/err_fn_value_mismatch.lore",
+  "tests/conformance/err_fn_value_mut_param.lore",
+  "tests/conformance/err_fn_value_too_many.lore",
+  "tests/conformance/err_from_missing.lore",
+  "tests/conformance/err_generic_assoc_extra.lore",
+  "tests/conformance/err_generic_assoc_missing.lore",
+  "tests/conformance/err_generic_bound_method_ambiguous.lore",
+  "tests/conformance/err_generic_instantiation.lore",
+  "tests/conformance/err_interpolation_type.lore",
+  "tests/conformance/err_method_no_bound.lore",
+  "tests/conformance/err_pattern_float_type.lore",
+  "tests/conformance/err_pattern_struct_type.lore",
+  "tests/conformance/err_pattern_type.lore",
+  "tests/conformance/err_recursive_aggregate.lore",
+  "tests/conformance/err_recursive_aggregate_generic.lore",
+  "tests/conformance/err_repr_empty_struct.lore",
+  "tests/conformance/err_repr_enum_missing_tag.lore",
+  "tests/conformance/err_repr_enum_tag_type.lore",
+  "tests/conformance/err_repr_field_not_repr.lore",
+  "tests/conformance/err_repr_field_str.lore",
+  "tests/conformance/err_repr_generic.lore",
+  "tests/conformance/err_repr_narrow_field.lore",
+  "tests/conformance/err_supertrait_missing.lore",
+  "tests/conformance/err_trait_bound_missing.lore",
+  "tests/conformance/err_trait_extra_method.lore",
+  "tests/conformance/err_trait_missing_method.lore",
+  "tests/conformance/err_trait_signature.lore",
+  "tests/conformance/err_try_in_defer.lore",
+  "tests/conformance/err_try_no_return.lore",
+  "tests/conformance/err_tuple_equality.lore",
+  "tests/conformance/err_type_mismatch.lore",
+  "tests/conformance/err_unchecked_impl_bare_generic.lore",
+  "tests/conformance/err_unchecked_impl_bound.lore",
+  "tests/conformance/err_unchecked_impl_non_marker.lore",
+  "tests/conformance/err_unchecked_impl_requires_impure.lore",
+  "tests/conformance/err_unchecked_impl_requires_type.lore",
+  "tests/conformance/err_unsized_array_return.lore",
+  "tests/conformance/err_view_field_aggregate.lore",
+  "tests/conformance/err_view_widen_mut.lore",
+  "tests/ownership/err_drop_aggregate_arg.lore",
+  "tests/ownership/err_drop_move_self.lore",
+  "tests/ownership/err_drop_partial_field.lore",
+  "tests/ownership/err_generic_send_non_send.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0201"
+name = "arity_mismatch"
+kind = "compile"
+spec = "spec/03-types.md"
+section = "§03.6"
+rule = "rule-type-arity"
+trigger_kind = "conformance"
+trigger = "tests/conformance/err_arity_mismatch.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/err_arity_mismatch.lore",
+  "tests/conformance/err_concurrency_arity.lore",
+  "tests/conformance/err_concurrency_lock_payload_arity.lore",
+  "tests/conformance/err_concurrency_timer_arity.lore",
+  "tests/conformance/err_concurrency_timer_join_arity.lore",
+  "tests/conformance/err_dyn_generic_arity.lore",
+  "tests/conformance/err_explicit_method_arity.lore",
+  "tests/conformance/err_fn_value_arity.lore",
+  "tests/conformance/err_fn_value_call_type_args.lore",
+  "tests/conformance/err_generic_bound_arity.lore",
+  "tests/conformance/err_pattern_arity.lore",
+  "tests/conformance/err_pattern_struct_arity.lore",
+  "tests/conformance/err_tuple_arity.lore",
+  "tests/conformance/err_tuple_index.lore",
+  "tests/conformance/err_tuple_pattern_arity.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0207"
+name = "unsafe_pointer_operation"
+kind = "compile"
+spec = "spec/07-memory.md"
+section = "§07.10"
+rule = "rule-unchecked-pointers"
+trigger_kind = "conformance"
+trigger = "tests/conformance/err_ptr_addr_unchecked.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/err_ptr_addr_unchecked.lore",
+  "tests/conformance/err_ptr_arith_unchecked.lore",
+  "tests/conformance/err_ptr_deref_unchecked.lore",
+  "tests/conformance/err_unchecked_impl_method_unsafe.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0301"
+name = "use_after_move"
+kind = "compile"
+spec = "spec/07-memory.md"
+section = "§07.2"
+rule = "rule-move-initialization"
+trigger_kind = "conformance"
+trigger = "tests/conformance/err_box_use_after_free.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/err_box_use_after_free.lore",
+  "tests/conformance/err_tuple_move.lore",
+  "tests/ownership/err_use_after_move.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0302"
+name = "borrow_conflict"
+kind = "compile"
+spec = "spec/07-memory.md"
+section = "§07.3"
+rule = "rule-borrow-views"
+trigger_kind = "conformance"
+trigger = "tests/conformance/err_drop_self_borrow.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/err_drop_self_borrow.lore",
+  "tests/conformance/err_view_box_free.lore",
+  "tests/conformance/err_view_read_mutate.lore",
+  "tests/ownership/err_borrow_mutation.lore",
+  "tests/ownership/err_drop_self_borrow.lore",
+  "tests/ownership/err_mut_receiver_borrowed.lore",
+  "tests/ownership/err_mut_receiver_immutable.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0303"
+name = "linear_unconsumed"
+kind = "compile"
+spec = "spec/07-memory.md"
+section = "§07.4"
+rule = "rule-linear-consumption"
+trigger_kind = "ownership"
+trigger = "tests/ownership/err_linear_unconsumed.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/ownership/err_linear_unconsumed.lore",
+  "tests/ownership/err_native_linear_unconsumed.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0304"
+name = "linear_double_consume"
+kind = "compile"
+spec = "spec/07-memory.md"
+section = "§07.4"
+rule = "rule-linear-consumption"
+trigger_kind = "ownership"
+trigger = "tests/ownership/err_guard_double_unlock.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/ownership/err_guard_double_unlock.lore",
+  "tests/ownership/err_guard_use_after_unlock.lore",
+  "tests/ownership/err_linear_double.lore",
+  "tests/ownership/err_native_linear_double.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0305"
+name = "view_escape"
+kind = "compile"
+spec = "spec/07-memory.md"
+section = "§07.3"
+rule = "rule-borrow-views"
+trigger_kind = "conformance"
+trigger = "tests/conformance/err_view_param_escape.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/err_view_param_escape.lore",
+  "tests/conformance/err_view_slice_local_escape.lore",
+  "tests/conformance/err_view_temporary.lore",
+  "tests/ownership/err_view_escape.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0306"
+name = "uninitialized_value"
+kind = "compile"
+spec = "spec/07-memory.md"
+section = "§07.2"
+rule = "rule-move-initialization"
+trigger_kind = "ownership"
+trigger = "tests/ownership/err_uninit.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/ownership/err_uninit.lore"]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0307"
+name = "linear_escape"
+kind = "compile"
+spec = "spec/07-memory.md"
+section = "§07.4"
+rule = "rule-linear-consumption"
+trigger_kind = "ownership"
+trigger = "tests/ownership/err_guard_copy.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/ownership/err_guard_copy.lore",
+  "tests/ownership/err_guard_escape.lore",
+  "tests/ownership/err_guard_move.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0340"
+name = "import_cycle"
+kind = "compile"
+spec = "spec/modules.md"
+section = "§14.5"
+rule = "rule-modules-privacy"
+trigger_kind = "conformance"
+trigger = "tests/conformance/codes/import_cycle.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/codes/import_cycle.lore"]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0341"
+name = "missing_module"
+kind = "compile"
+spec = "spec/modules.md"
+section = "§14.6"
+rule = "rule-modules-privacy"
+trigger_kind = "conformance"
+trigger = "tests/conformance/codes/missing_import.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/codes/missing_import.lore"]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0346"
+name = "waiver_registry_error"
+kind = "compile"
+spec = "spec/contracts.md"
+section = "§13.6"
+rule = "rule-contracts-verify"
+trigger_kind = "unit"
+trigger = "tests/unit/test_docaudit.c"
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = [
+  "tests/unit/test_docaudit.c",
+  "tests/unit/test_verify.c",
+]
+
+[[diagnostic]]
+code = "E0345"
+name = "forbidden_package_key"
+kind = "compile"
+spec = "spec/packages.md"
+section = "§15.7"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "unit"
+trigger = "tests/unit/test_pkg.c"
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/unit/test_pkg.c"]
+
+[[diagnostic]]
+code = "E0350"
+name = "report_artifact_missing"
+kind = "compile"
+spec = "spec/tooling.md"
+section = "§17.2"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "unit"
+trigger = "tests/cli/test_reports.py"
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/cli/test_reports.py"]
+
+[[diagnostic]]
+code = "E0351"
+name = "report_artifact_malformed"
+kind = "compile"
+spec = "spec/tooling.md"
+section = "§17.2"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "unit"
+trigger = "tests/cli/test_reports.py"
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/cli/test_reports.py"]
+
+[[diagnostic]]
+code = "E0352"
+name = "doc_reference_invalid"
+kind = "compile"
+spec = "spec/tooling.md"
+section = "§17.6"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "unit"
+trigger = "tests/unit/test_docaudit.c"
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/unit/test_docaudit.c"]
+
+[[diagnostic]]
+code = "E0353"
+name = "verify_formula_error"
+kind = "compile"
+spec = "spec/contracts.md"
+section = "§13.2"
+rule = "rule-contracts-verify"
+trigger_kind = "unit"
+trigger = "tests/unit/test_verify.c"
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/unit/test_verify.c"]
+
+[[diagnostic]]
+code = "E0370"
+name = "effect_undeclared"
+kind = "compile"
+spec = "spec/06-declarations.md"
+section = "§06.13"
+rule = "rule-effects-providers"
+trigger_kind = "conformance"
+trigger = "tests/conformance/err_effect_missing.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/err_effect_missing.lore",
+  "tests/conformance/err_effect_service_call_no_effect.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0371"
+name = "module_privacy"
+kind = "compile"
+spec = "spec/modules.md"
+section = "§14.4"
+rule = "rule-modules-privacy"
+trigger_kind = "conformance"
+trigger = "tests/conformance/codes/privacy_error.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/codes/privacy_error.lore",
+  "tests/conformance/codes/private_wildcard_error.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "E0372"
+name = "profile_error"
+kind = "compile"
+spec = "spec/runtime.md"
+section = "§12.3"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "unit"
+trigger = "tests/unit/test_ir.c"
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = ["tests/unit/test_ir.c"]
+
+[[diagnostic]]
+code = "E0373"
+name = "effect_provider"
+kind = "compile"
+spec = "spec/06-declarations.md"
+section = "§06.13"
+rule = "rule-effects-providers"
+trigger_kind = "conformance"
+trigger = "tests/conformance/err_effect_duplicate_provider.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/err_effect_duplicate_provider.lore",
+  "tests/conformance/err_effect_no_provider.lore",
+  "tests/conformance/err_effect_provider_signature.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "R0001"
+name = "bounds_error"
+kind = "runtime"
+spec = "spec/04-expressions.md"
+section = "§04.7"
+rule = "rule-bounds"
+trigger_kind = "conformance"
+trigger = "tests/conformance/trap_bounds.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/trap_bounds.lore"]
+unit_tests = []
+
+[[diagnostic]]
+code = "R0002"
+name = "overflow"
+kind = "runtime"
+spec = "spec/04-expressions.md"
+section = "§04.3"
+rule = "rule-arithmetic-casts"
+trigger_kind = "conformance"
+trigger = "tests/conformance/trap_cast_narrow.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/trap_cast_narrow.lore",
+  "tests/conformance/trap_cast_signedness.lore",
+  "tests/conformance/trap_overflow.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "R0003"
+name = "divide_by_zero"
+kind = "runtime"
+spec = "spec/04-expressions.md"
+section = "§04.3"
+rule = "rule-arithmetic-casts"
+trigger_kind = "conformance"
+trigger = "tests/conformance/trap_divide_by_zero.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/trap_divide_by_zero.lore"]
+unit_tests = []
+
+[[diagnostic]]
+code = "R0004"
+name = "contract_violation"
+kind = "runtime"
+spec = "spec/contracts.md"
+section = "§13.2"
+rule = "rule-contracts-verify"
+trigger_kind = "conformance"
+trigger = "tests/conformance/trap_contract_ensures.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/trap_contract_ensures.lore",
+  "tests/conformance/trap_contract_requires.lore",
+  "tests/conformance/trap_unchecked_requires.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "R0005"
+name = "null_pointer"
+kind = "runtime"
+spec = "spec/07-memory.md"
+section = "§07.3"
+rule = "rule-unchecked-pointers"
+trigger_kind = "conformance"
+trigger = "tests/conformance/trap_ptr_null.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/trap_ptr_null.lore"]
+unit_tests = []
+
+[[diagnostic]]
+code = "R0006"
+name = "concurrency_error"
+kind = "runtime"
+spec = "spec/concurrency.md"
+section = "§10.8"
+rule = "rule-concurrency-runtime"
+trigger_kind = "conformance"
+trigger = "tests/conformance/trap_concurrency_guard_lock.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/trap_concurrency_guard_lock.lore",
+  "tests/conformance/trap_concurrency_guard_readwrite.lore",
+  "tests/conformance/trap_invalid_delay.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "R0007"
+name = "dangling_view"
+kind = "runtime"
+spec = "spec/07-memory.md"
+section = "§07.3"
+rule = "rule-borrow-views"
+trigger_kind = "conformance"
+trigger = "tests/conformance/trap_view_box_freed.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/trap_view_box_freed.lore",
+  "tests/conformance/trap_view_dangling.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "R0008"
+name = "read_only_view"
+kind = "runtime"
+spec = "spec/07-memory.md"
+section = "§07.3"
+rule = "rule-borrow-views"
+trigger_kind = "conformance"
+trigger = "tests/conformance/trap_view_readonly.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/trap_view_readonly.lore"]
+unit_tests = []
+
+[[diagnostic]]
+code = "W0101"
+name = "unused_value"
+kind = "lint"
+spec = "spec/tooling.md"
+section = "§17.5"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "conformance"
+trigger = "tests/conformance/lint_unused_value.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/lint_unused_value.lore"]
+unit_tests = []
+
+[[diagnostic]]
+code = "W0102"
+name = "unused_local"
+kind = "lint"
+spec = "spec/tooling.md"
+section = "§17.5"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "conformance"
+trigger = "tests/conformance/lint_unused_local.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/lint_unused_local.lore"]
+unit_tests = []
+
+[[diagnostic]]
+code = "W0103"
+name = "unused_parameter"
+kind = "lint"
+spec = "spec/tooling.md"
+section = "§17.5"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "conformance"
+trigger = "tests/conformance/lint_unused_parameter.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/lint_unused_parameter.lore"]
+unit_tests = []
+
+[[diagnostic]]
+code = "W0104"
+name = "unreachable_code"
+kind = "lint"
+spec = "spec/tooling.md"
+section = "§17.5"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "conformance"
+trigger = "tests/conformance/lint_unreachable.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/lint_unreachable.lore"]
+unit_tests = []
+
+[[diagnostic]]
+code = "W0105"
+name = "unused_import"
+kind = "lint"
+spec = "spec/tooling.md"
+section = "§17.5"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "conformance"
+trigger = "tests/conformance/lint_unused_import.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/lint_unused_import.lore",
+  "tests/conformance/lint_unused_import_wildcard.lore",
+]
+unit_tests = []
+
+[[diagnostic]]
+code = "W0106"
+name = "redundant_cast"
+kind = "lint"
+spec = "spec/tooling.md"
+section = "§17.5"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "conformance"
+trigger = "tests/conformance/lint_redundant_cast.lore"
+parser_checker_tests = []
+conformance_fixtures = ["tests/conformance/lint_redundant_cast.lore"]
+unit_tests = []
+
+[[diagnostic]]
+code = "W0200"
+name = "deprecated"
+kind = "lint"
+spec = "spec/tooling.md"
+section = "§17.5"
+rule = "rule-diagnostics-determinism"
+trigger_kind = "conformance"
+trigger = "tests/conformance/lint_deprecated.lore"
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/lint_deprecated.lore",
+  "tests/conformance/lint_deprecated_cross.lore",
+]
+unit_tests = []
+
+# ---- semantic/safety rules ----
+[[feature]]
+id = "lean-x64-backend"
+spec = "spec/tooling.md"
+section = "§17.11"
+status = "accepted"
+rules = ["rule-diagnostics-determinism"]
+parser_checker_tests = []
+conformance_fixtures = []
+unit_tests = [
+  "tests/lean/test_lean_backend_cli.py",
+  "tests/lean/test_lean_differential.py",
+]
+lean_status = "partial"
+lean_coverage = [
+  "x86-64-real-backend-validation-and-elf-self-check",
+  "x86-64-lowering-refinement-slice",
+]
+lean_theorems = [
+  "Lore.RealBackendX64.buildExecutable_elf",
+  "Lore.RealBackendX64.buildExecutable_validates",
+  "Lore.RealBackendX64.validateX64Module_sound",
+]
+
+[[rule]]
+id = "rule-lexical-syntax"
+title = "Lexical and grammar validation and parser error spans"
+kind = "syntax"
+spec = "spec/02-grammar.md"
+section = "§02.5"
+codes = [
+  "E0001",
+  "E0002",
+]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/char_literals.lore",
+  "tests/conformance/string_interpolation.lore",
+  "tests/conformance/string_format_specs.lore",
+  "tests/conformance/byte_strings.lore",
+  "tests/frontend/valid.lore",
+  "tests/frontend/err_syntax.lore",
+  "tests/frontend/err_unexpected_token.lore",
+  "tests/conformance/err_derive_duplicate.lore",
+  "tests/conformance/err_derive_duplicate_attr.lore",
+  "tests/conformance/err_derive_target.lore",
+  "tests/conformance/err_derive_unsupported.lore",
+  "tests/conformance/err_fn_type_variadic.lore",
+  "tests/conformance/err_fn_value_closure.lore",
+  "tests/conformance/err_interpolation_spec.lore",
+  "tests/conformance/err_repr_target.lore",
+  "tests/conformance/err_syntax.lore",
+  "tests/conformance/err_tuple_empty.lore",
+  "tests/conformance/err_unchecked_empty_reason.lore",
+  "tests/conformance/err_unchecked_impl_empty_reason.lore",
+  "tests/conformance/err_unchecked_impl_missing_reason.lore",
+  "tests/conformance/err_unchecked_missing_reason.lore",
+  "tests/conformance/err_unexpected_token.lore",
+]
+unit_tests = []
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[rule]]
+id = "rule-name-resolution"
+title = "Name resolution and undefined-name diagnostics"
+kind = "typing"
+spec = "spec/03-types.md"
+section = "§03.6"
+codes = ["E0100"]
+parser_checker_tests = [
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_driver.c",
+]
+conformance_fixtures = [
+  "tests/frontend/err_undefined_name.lore",
+  "tests/conformance/err_blanket_duplicate.lore",
+  "tests/conformance/err_contract_result_scope.lore",
+  "tests/conformance/err_drop_duplicate.lore",
+  "tests/conformance/err_effect_unknown_service.lore",
+  "tests/conformance/err_generic_bound_projection_missing.lore",
+  "tests/conformance/err_generic_impl_conflict.lore",
+  "tests/conformance/err_trait_conflict.lore",
+  "tests/conformance/err_tuple_field_name.lore",
+  "tests/conformance/err_undefined_name.lore",
+]
+unit_tests = []
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[rule]]
+id = "rule-type-arity"
+title = "Static type, arity, operator, and statement typing rules"
+kind = "typing"
+spec = "spec/03-types.md"
+section = "§03.6"
+codes = [
+  "E0200",
+  "E0201",
+]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/hello.lore",
+  "tests/conformance/err_type_mismatch.lore",
+  "tests/conformance/err_arity_mismatch.lore",
+  "tests/conformance/compound_assignment.lore",
+  "tests/frontend/err_type_mismatch.lore",
+  "tests/frontend/err_arity_mismatch.lore",
+  "tests/conformance/codes/orphan_foreign_trait_blanket.lore",
+  "tests/conformance/codes/orphan_foreign_trait_type.lore",
+  "tests/conformance/err_array_extern_param.lore",
+  "tests/conformance/err_array_extern_return.lore",
+  "tests/conformance/err_box_deref_nonbox.lore",
+  "tests/conformance/err_box_void.lore",
+  "tests/conformance/err_coalesce_type.lore",
+  "tests/conformance/err_concurrency_blanket_marker_impl.lore",
+  "tests/conformance/err_concurrency_delayed_delay.lore",
+  "tests/conformance/err_concurrency_generic_assoc.lore",
+  "tests/conformance/err_concurrency_generic_bound_instantiation.lore",
+  "tests/conformance/err_concurrency_generic_struct.lore",
+  "tests/conformance/err_concurrency_generic_unbounded.lore",
+  "tests/conformance/err_concurrency_guard_payload.lore",
+  "tests/conformance/err_concurrency_guard_return.lore",
+  "tests/conformance/err_concurrency_guard_type.lore",
+  "tests/conformance/err_concurrency_lock_payload_init.lore",
+  "tests/conformance/err_concurrency_lock_payload_type.lore",
+  "tests/conformance/err_concurrency_marker_impl_bound.lore",
+  "tests/conformance/err_concurrency_marker_impl_non_send.lore",
+  "tests/conformance/err_concurrency_marker_method.lore",
+  "tests/conformance/err_concurrency_non_send.lore",
+  "tests/conformance/err_concurrency_ptr_field.lore",
+  "tests/conformance/err_concurrency_share_bound.lore",
+  "tests/conformance/err_concurrency_spawn_arg.lore",
+  "tests/conformance/err_concurrency_timer_arg.lore",
+  "tests/conformance/err_concurrency_timer_join_arg.lore",
+  "tests/conformance/err_concurrency_timer_result.lore",
+  "tests/conformance/err_concurrency_trait_supertrait.lore",
+  "tests/conformance/err_contract_impure.lore",
+  "tests/conformance/err_contract_type.lore",
+  "tests/conformance/err_derive_copy_drop.lore",
+  "tests/conformance/err_derive_copy_field.lore",
+  "tests/conformance/err_derive_copy_linear.lore",
+  "tests/conformance/err_derive_eq_field.lore",
+  "tests/conformance/err_derive_eq_recursive.lore",
+  "tests/conformance/err_derive_eq_recursive_value.lore",
+  "tests/conformance/err_derive_eq_underived.lore",
+  "tests/conformance/err_derive_generic.lore",
+  "tests/conformance/err_drop_array.lore",
+  "tests/conformance/err_drop_field_assign.lore",
+  "tests/conformance/err_drop_field_type.lore",
+  "tests/conformance/err_drop_generic.lore",
+  "tests/conformance/err_drop_generic_aggregate.lore",
+  "tests/conformance/err_drop_match.lore",
+  "tests/conformance/err_drop_move_self.lore",
+  "tests/conformance/err_drop_own_drop_partial.lore",
+  "tests/conformance/err_drop_partial_field.lore",
+  "tests/conformance/err_drop_recursive_body.lore",
+  "tests/conformance/err_drop_recursive_type.lore",
+  "tests/conformance/err_drop_temp_borrow.lore",
+  "tests/conformance/err_drop_temp_field_move.lore",
+  "tests/conformance/err_drop_try_payload.lore",
+  "tests/conformance/err_dyn_assoc.lore",
+  "tests/conformance/err_dyn_assoc_mismatch.lore",
+  "tests/conformance/err_dyn_not_impl.lore",
+  "tests/conformance/err_dyn_upcast_unrelated.lore",
+  "tests/conformance/err_extern_abi_unknown.lore",
+  "tests/conformance/err_extern_call_unchecked.lore",
+  "tests/conformance/err_fn_value_arg_type.lore",
+  "tests/conformance/err_fn_value_bad_type.lore",
+  "tests/conformance/err_fn_value_equality.lore",
+  "tests/conformance/err_fn_value_extern.lore",
+  "tests/conformance/err_fn_value_extern_sig.lore",
+  "tests/conformance/err_fn_value_generic.lore",
+  "tests/conformance/err_fn_value_mismatch.lore",
+  "tests/conformance/err_fn_value_mut_param.lore",
+  "tests/conformance/err_fn_value_too_many.lore",
+  "tests/conformance/err_from_missing.lore",
+  "tests/conformance/err_generic_assoc_extra.lore",
+  "tests/conformance/err_generic_assoc_missing.lore",
+  "tests/conformance/err_generic_bound_method_ambiguous.lore",
+  "tests/conformance/err_generic_instantiation.lore",
+  "tests/conformance/err_interpolation_type.lore",
+  "tests/conformance/err_method_no_bound.lore",
+  "tests/conformance/err_pattern_float_type.lore",
+  "tests/conformance/err_pattern_struct_type.lore",
+  "tests/conformance/err_pattern_type.lore",
+  "tests/conformance/err_recursive_aggregate.lore",
+  "tests/conformance/err_recursive_aggregate_generic.lore",
+  "tests/conformance/err_repr_empty_struct.lore",
+  "tests/conformance/err_repr_enum_missing_tag.lore",
+  "tests/conformance/err_repr_enum_tag_type.lore",
+  "tests/conformance/err_repr_field_not_repr.lore",
+  "tests/conformance/err_repr_field_str.lore",
+  "tests/conformance/err_repr_generic.lore",
+  "tests/conformance/err_repr_narrow_field.lore",
+  "tests/conformance/err_supertrait_missing.lore",
+  "tests/conformance/err_trait_bound_missing.lore",
+  "tests/conformance/err_trait_extra_method.lore",
+  "tests/conformance/err_trait_missing_method.lore",
+  "tests/conformance/err_trait_signature.lore",
+  "tests/conformance/err_try_in_defer.lore",
+  "tests/conformance/err_try_no_return.lore",
+  "tests/conformance/err_tuple_equality.lore",
+  "tests/conformance/err_unchecked_impl_bare_generic.lore",
+  "tests/conformance/err_unchecked_impl_bound.lore",
+  "tests/conformance/err_unchecked_impl_non_marker.lore",
+  "tests/conformance/err_unchecked_impl_requires_impure.lore",
+  "tests/conformance/err_unchecked_impl_requires_type.lore",
+  "tests/conformance/err_unsized_array_return.lore",
+  "tests/conformance/err_view_field_aggregate.lore",
+  "tests/conformance/err_view_widen_mut.lore",
+  "tests/ownership/err_drop_aggregate_arg.lore",
+  "tests/ownership/err_drop_move_self.lore",
+  "tests/ownership/err_drop_partial_field.lore",
+  "tests/ownership/err_generic_send_non_send.lore",
+  "tests/conformance/err_concurrency_arity.lore",
+  "tests/conformance/err_concurrency_lock_payload_arity.lore",
+  "tests/conformance/err_concurrency_timer_arity.lore",
+  "tests/conformance/err_concurrency_timer_join_arity.lore",
+  "tests/conformance/err_dyn_generic_arity.lore",
+  "tests/conformance/err_explicit_method_arity.lore",
+  "tests/conformance/err_fn_value_arity.lore",
+  "tests/conformance/err_fn_value_call_type_args.lore",
+  "tests/conformance/err_generic_bound_arity.lore",
+  "tests/conformance/err_pattern_arity.lore",
+  "tests/conformance/err_pattern_struct_arity.lore",
+  "tests/conformance/err_tuple_arity.lore",
+  "tests/conformance/err_tuple_index.lore",
+  "tests/conformance/err_tuple_pattern_arity.lore",
+]
+unit_tests = [
+  "tests/unit/test_ir.c",
+  "tests/unit/test_vm.c",
+]
+lean_status = "partial"
+lean_coverage = ["source-subset-type-checker-soundness-to-formal-ir"]
+lean_theorems = [
+  "Lore.SourceTypes.infer_sound",
+  "Lore.SourceTypes.checkFunction_source_wellTyped",
+]
+
+[[rule]]
+id = "rule-tuples-function-values"
+title = "Tuple and non-capturing function-value semantics"
+kind = "typing"
+spec = "spec/03-types.md"
+section = "§03.1"
+codes = [
+  "E0200",
+  "E0201",
+]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/tuples.lore",
+  "tests/conformance/fn_values.lore",
+  "tests/conformance/err_tuple_arity.lore",
+  "tests/conformance/err_fn_value_arity.lore",
+  "tests/conformance/err_fn_value_generic.lore",
+  "tests/conformance/err_fn_value_generic_bound.lore",
+  "tests/conformance/err_fn_value_index_non_fn.lore",
+  "tests/conformance/err_fn_value_method.lore",
+  "tests/conformance/err_fn_value_method_path.lore",
+  "tests/ownership/valid_fn_values.lore",
+  "tests/conformance/option_result_combinators.lore",
+  "tests/conformance/err_option_map_callback_type.lore",
+  "tests/conformance/err_option_map_box_payload.lore",
+  "tests/conformance/err_result_map_generic_bound.lore",
+]
+unit_tests = ["tests/backend/test_fn_values.py", "tests/backend/test_option_combinators.py"]
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[rule]]
+id = "rule-arrays-extern-abi"
+title = "Fixed arrays, unsized slice rejection, and extern-C array ABI rules"
+kind = "typing"
+spec = "spec/03-types.md"
+section = "§03.1"
+codes = ["E0200"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/array_returns.lore",
+  "tests/conformance/array_extern_abi.lore",
+  "tests/conformance/err_array_extern_return.lore",
+  "tests/conformance/err_array_extern_param.lore",
+  "tests/conformance/err_unsized_array_return.lore",
+]
+unit_tests = ["tests/backend/test_array_returns.py"]
+lean_status = "partial"
+lean_coverage = ["aggregate-globals-calls-validator"]
+lean_theorems = [
+  "Lore.ValidateAggregate.validateModule_sound",
+  "Lore.SemanticsExt.array_get_safe",
+]
+
+[[rule]]
+id = "rule-generics-traits"
+title = "Generics, trait impl coherence, specialization, associated types, dyn traits, and From conversion"
+kind = "typing"
+spec = "spec/06-declarations.md"
+section = "§06.8"
+codes = [
+  "E0100",
+  "E0200",
+  "E0201",
+]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/generics.lore",
+  "tests/conformance/traits_impls.lore",
+  "tests/conformance/impl_trait.lore",
+  "tests/conformance/generic_trait_gaps.lore",
+  "tests/conformance/blanket_specialization.lore",
+  "tests/conformance/assoc_projections_nested.lore",
+  "tests/conformance/trait_objects.lore",
+  "tests/conformance/trait_objects_advanced.lore",
+  "tests/conformance/generics_traits.lore",
+  "tests/conformance/generics_traits_complete.lore",
+  "tests/conformance/generic_from.lore",
+  "tests/conformance/err_trait_missing_method.lore",
+  "tests/conformance/err_trait_extra_method.lore",
+  "tests/conformance/err_trait_signature.lore",
+  "tests/conformance/err_trait_conflict.lore",
+  "tests/conformance/err_trait_bound_missing.lore",
+  "tests/conformance/err_method_no_bound.lore",
+  "tests/conformance/err_supertrait_missing.lore",
+  "tests/conformance/err_generic_instantiation.lore",
+  "tests/conformance/err_generic_bound_method_ambiguous.lore",
+  "tests/conformance/err_generic_bound_projection_missing.lore",
+  "tests/conformance/err_generic_assoc_extra.lore",
+  "tests/conformance/err_generic_assoc_missing.lore",
+  "tests/conformance/err_generic_bound_arity.lore",
+  "tests/conformance/err_generic_impl_conflict.lore",
+  "tests/conformance/err_blanket_duplicate.lore",
+  "tests/conformance/err_explicit_method_arity.lore",
+  "tests/conformance/err_dyn_assoc.lore",
+  "tests/conformance/err_dyn_assoc_mismatch.lore",
+  "tests/conformance/err_dyn_generic_arity.lore",
+  "tests/conformance/err_dyn_not_impl.lore",
+  "tests/conformance/err_dyn_upcast_unrelated.lore",
+  "tests/conformance/codes/orphan_foreign_trait_type.lore",
+  "tests/conformance/codes/orphan_foreign_trait_blanket.lore",
+  "tests/conformance/codes/orphan_local_trait_foreign_type.lore",
+  "tests/conformance/codes/orphan_foreign_trait_local_type.lore",
+  "tests/conformance/codes/orphan_helper.lore",
+]
+unit_tests = []
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[rule]]
+id = "rule-recursive-aggregate"
+title = "Recursive aggregate by-value rejection and Box indirection"
+kind = "typing"
+spec = "spec/06-declarations.md"
+section = "§06.5"
+codes = ["E0200"]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/err_recursive_aggregate.lore",
+  "tests/conformance/err_recursive_aggregate_generic.lore",
+]
+unit_tests = []
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[rule]]
+id = "rule-derive"
+title = "Bounded @derive(Copy) and @derive(Eq) eligibility and expansion"
+kind = "typing"
+spec = "spec/06-declarations.md"
+section = "§06.17"
+codes = [
+  "E0001",
+  "E0200",
+]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/derive_ok.lore",
+  "tests/conformance/err_derive_unsupported.lore",
+  "tests/conformance/err_derive_duplicate.lore",
+  "tests/conformance/err_derive_duplicate_attr.lore",
+  "tests/conformance/err_derive_target.lore",
+  "tests/conformance/err_derive_generic.lore",
+  "tests/conformance/err_derive_copy_field.lore",
+  "tests/conformance/err_derive_copy_drop.lore",
+  "tests/conformance/err_derive_copy_linear.lore",
+  "tests/conformance/err_derive_eq_field.lore",
+  "tests/conformance/err_derive_eq_recursive.lore",
+  "tests/conformance/err_derive_eq_recursive_value.lore",
+  "tests/conformance/err_derive_eq_underived.lore",
+]
+unit_tests = ["tests/backend/test_derive.py"]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[rule]]
+id = "rule-arithmetic-casts"
+title = "Checked arithmetic, overflow/divide traps, and checked/unchecked casts"
+kind = "runtime"
+spec = "spec/04-expressions.md"
+section = "§04.3"
+codes = [
+  "R0002",
+  "R0003",
+]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/trap_overflow.lore",
+  "tests/conformance/trap_divide_by_zero.lore",
+  "tests/conformance/trap_cast_narrow.lore",
+  "tests/conformance/trap_cast_signedness.lore",
+  "tests/conformance/cast_checked_ok.lore",
+  "tests/conformance/cast_unchecked_wrap.lore",
+  "tests/conformance/compound_assignment.lore",
+]
+unit_tests = [
+  "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+]
+lean_status = "partial"
+lean_coverage = [
+  "extended-narrow-cast-validator",
+  "aggregates-patterns-casts",
+]
+lean_theorems = [
+  "Lore.Semantics.binary_add_safe",
+  "Lore.SemanticsExt.checked_cast_overflow_traps",
+  "Lore.SemanticsExt.narrow_checked_overflow_traps",
+  "Lore.SemanticsExt.narrow_unchecked_wraps",
+  "Lore.SemanticsExt.cast_safe",
+]
+
+[[rule]]
+id = "rule-bounds"
+title = "Array, slice, string, and view bounds checking"
+kind = "runtime"
+spec = "spec/04-expressions.md"
+section = "§04.7"
+codes = ["R0001"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/trap_bounds.lore",
+  "tests/conformance/views.lore",
+  "tests/conformance/slice_coercion.lore",
+  "tests/conformance/views_nested_slice.lore",
+  "tests/conformance/ptr_pointer.lore",
+]
+unit_tests = ["tests/unit/test_vm.c"]
+lean_status = "partial"
+lean_coverage = ["aggregates-patterns-casts"]
+lean_theorems = [
+  "Lore.SemanticsExt.array_get_safe",
+  "Lore.SemanticsExt.array_set_safe",
+  "Lore.SemanticsExt.str_get_safe",
+]
+
+[[rule]]
+id = "rule-patterns-match"
+title = "Pattern matching, guard fallback, equality, and exhaustiveness"
+kind = "typing"
+spec = "spec/05-statements.md"
+section = "§05.8"
+codes = [
+  "E0200",
+  "E0201",
+]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/payload_patterns.lore",
+  "tests/conformance/string_patterns.lore",
+  "tests/conformance/patterns_struct_float.lore",
+  "tests/conformance/err_pattern_arity.lore",
+  "tests/conformance/err_pattern_type.lore",
+  "tests/conformance/err_pattern_float_type.lore",
+  "tests/conformance/err_pattern_struct_arity.lore",
+  "tests/conformance/err_pattern_struct_type.lore",
+]
+unit_tests = ["tests/unit/test_ir.c"]
+lean_status = "partial"
+lean_coverage = ["aggregates-patterns-casts"]
+lean_theorems = [
+  "Lore.SemanticsAgg.matchPattern_sound",
+  "Lore.SemanticsAgg.match_nonexhaustive_no_match",
+  "Lore.SemanticsAgg.patternsExhaustive_sound",
+]
+
+[[rule]]
+id = "rule-move-initialization"
+title = "Move, definite initialization, and use-after-move rules"
+kind = "ownership"
+spec = "spec/07-memory.md"
+section = "§07.2"
+codes = [
+  "E0301",
+  "E0306",
+]
+parser_checker_tests = ["tests/unit/test_check.c"]
+conformance_fixtures = [
+  "tests/ownership/valid_move_borrow_view.lore",
+  "tests/ownership/valid_liveness.lore",
+  "tests/ownership/valid_loops.lore",
+  "tests/ownership/valid_params_modes.lore",
+  "tests/ownership/err_use_after_move.lore",
+  "tests/ownership/err_uninit.lore",
+  "tests/conformance/err_tuple_move.lore",
+  "tests/conformance/err_box_use_after_free.lore",
+  "tests/ownership/err_box_use_after_free.lore",
+]
+unit_tests = []
+lean_status = "partial"
+lean_coverage = ["ownership-borrowing-view-model"]
+lean_theorems = [
+  "Lore.Ownership.useWhole_moved_traps",
+  "Lore.Ownership.moveSlot_ok_then_use_traps",
+  "Lore.Ownership.dropSlot_then_drop_traps",
+  "Lore.Ownership.moveSlot_ok_then_move_traps",
+]
+
+[[rule]]
+id = "rule-box-indirection"
+title = "Box ownership, allocation, dereference, and free rules"
+kind = "ownership"
+spec = "spec/07-memory.md"
+section = "§07.2a"
+codes = [
+  "E0200",
+  "E0301",
+]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/box_indirection.lore",
+  "tests/conformance/err_box_deref_nonbox.lore",
+  "tests/conformance/err_box_use_after_free.lore",
+  "tests/conformance/err_box_void.lore",
+  "tests/ownership/valid_box.lore",
+  "tests/ownership/err_box_use_after_free.lore",
+]
+unit_tests = []
+lean_status = "partial"
+lean_coverage = [
+  "ownership-borrowing-view-model",
+  "memory-ownership-model",
+]
+lean_theorems = [
+  "Lore.Ownership.freeBoxSlot_then_free_traps",
+  "Lore.Ownership.owned_box_free_memory_double_free_trap",
+  "Lore.Memory.boxLoad_freed_slot_traps",
+]
+
+[[rule]]
+id = "rule-borrow-views"
+title = "Borrow conflicts, view origins, escape rejection, and runtime view checks"
+kind = "ownership"
+spec = "spec/07-memory.md"
+section = "§07.3"
+codes = [
+  "E0302",
+  "E0305",
+  "R0007",
+  "R0008",
+]
+parser_checker_tests = ["tests/unit/test_check.c"]
+conformance_fixtures = [
+  "tests/conformance/views.lore",
+  "tests/conformance/slice_coercion.lore",
+  "tests/conformance/views_nested_slice.lore",
+  "tests/conformance/err_view_widen_mut.lore",
+  "tests/conformance/err_view_read_mutate.lore",
+  "tests/conformance/err_view_slice_local_escape.lore",
+  "tests/conformance/err_view_temporary.lore",
+  "tests/conformance/err_view_box_free.lore",
+  "tests/conformance/err_view_param_escape.lore",
+  "tests/conformance/err_view_field_aggregate.lore",
+  "tests/conformance/trap_view_readonly.lore",
+  "tests/conformance/trap_view_dangling.lore",
+  "tests/conformance/trap_view_box_freed.lore",
+  "tests/ownership/err_view_escape.lore",
+  "tests/ownership/err_borrow_mutation.lore",
+  "tests/ownership/valid_view_slice_coercion.lore",
+  "tests/conformance/err_drop_self_borrow.lore",
+  "tests/ownership/err_drop_self_borrow.lore",
+  "tests/ownership/err_mut_receiver_borrowed.lore",
+  "tests/ownership/err_mut_receiver_immutable.lore",
+]
+unit_tests = []
+lean_status = "partial"
+lean_coverage = [
+  "ownership-borrowing-view-model",
+  "memory-ownership-model",
+]
+lean_theorems = [
+  "Lore.Ownership.borrow_shared_conflicts_exclusive",
+  "Lore.Ownership.returnView_local_origin_traps",
+  "Lore.Ownership.frameExit_view_dangling",
+  "Lore.Memory.viewWrite_readonly_traps",
+  "Lore.Memory.viewRead_ok_valid",
+]
+
+[[rule]]
+id = "rule-linear-consumption"
+title = "Linear value exact-once consumption and local guard escape rules"
+kind = "ownership"
+spec = "spec/07-memory.md"
+section = "§07.4"
+codes = [
+  "E0303",
+  "E0304",
+  "E0307",
+]
+parser_checker_tests = ["tests/unit/test_check.c"]
+conformance_fixtures = [
+  "tests/ownership/valid_linear.lore",
+  "tests/ownership/err_linear_unconsumed.lore",
+  "tests/ownership/err_linear_double.lore",
+  "tests/ownership/err_native_linear_unconsumed.lore",
+  "tests/ownership/err_native_linear_double.lore",
+  "tests/ownership/valid_guard.lore",
+  "tests/ownership/err_guard_copy.lore",
+  "tests/ownership/err_guard_escape.lore",
+  "tests/ownership/err_guard_move.lore",
+  "tests/ownership/err_guard_double_unlock.lore",
+  "tests/ownership/err_guard_use_after_unlock.lore",
+]
+unit_tests = []
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[rule]]
+id = "rule-drop-defer-cleanup"
+title = "Deterministic drop/defer/errdefer cleanup and partial-move drop flags"
+kind = "ownership"
+spec = "spec/07-memory.md"
+section = "§07.5"
+codes = ["E0200"]
+parser_checker_tests = ["tests/unit/test_check.c"]
+conformance_fixtures = [
+  "tests/conformance/drop_semantics.lore",
+  "tests/conformance/drop_nested_aggregate.lore",
+  "tests/conformance/drop_owner_nested.lore",
+  "tests/conformance/drop_match_payload.lore",
+  "tests/conformance/drop_match_partial_errdefer.lore",
+  "tests/conformance/drop_array_move.lore",
+  "tests/conformance/drop_partial_move.lore",
+  "tests/conformance/drop_generic.lore",
+  "tests/conformance/defer_labeled.lore",
+  "tests/conformance/try_coalesce_errdefer.lore",
+  "tests/conformance/err_drop_duplicate.lore",
+  "tests/conformance/err_drop_generic.lore",
+  "tests/conformance/err_drop_recursive_body.lore",
+  "tests/conformance/err_drop_self_borrow.lore",
+  "tests/conformance/err_drop_move_self.lore",
+  "tests/conformance/err_drop_field_type.lore",
+  "tests/conformance/err_drop_field_assign.lore",
+  "tests/conformance/err_drop_match.lore",
+  "tests/conformance/err_drop_temp_borrow.lore",
+  "tests/conformance/err_drop_array.lore",
+  "tests/conformance/err_drop_generic_aggregate.lore",
+  "tests/conformance/err_drop_partial_field.lore",
+  "tests/conformance/err_drop_own_drop_partial.lore",
+  "tests/conformance/err_drop_temp_field_move.lore",
+  "tests/conformance/err_drop_try_payload.lore",
+  "tests/conformance/err_drop_recursive_type.lore",
+  "tests/ownership/valid_drop.lore",
+  "tests/ownership/valid_drop_aggregate.lore",
+  "tests/ownership/valid_drop_array_move.lore",
+  "tests/ownership/valid_drop_partial.lore",
+  "tests/ownership/valid_native_flags.lore",
+  "tests/ownership/err_drop_partial_field.lore",
+  "tests/ownership/err_drop_aggregate_arg.lore",
+  "tests/ownership/err_drop_self_borrow.lore",
+  "tests/ownership/err_drop_move_self.lore",
+]
+unit_tests = [
+  "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+]
+lean_status = "partial"
+lean_coverage = ["cleanup-drop-defer-model"]
+lean_theorems = [
+  "Lore.Cleanup.cleanup_defers_before_drops",
+  "Lore.Cleanup.errdefer_skipped_non_error",
+  "Lore.Cleanup.partial_move_drop_exact",
+  "Lore.Cleanup.trap_aborts_cleanup",
+  "Lore.Cleanup.exit_path_cleanup",
+]
+
+[[rule]]
+id = "rule-unchecked-pointers"
+title = "Unchecked discipline, raw pointers, address arithmetic, and null checks"
+kind = "safety"
+spec = "spec/07-memory.md"
+section = "§07.10"
+codes = [
+  "E0207",
+  "R0005",
+]
+parser_checker_tests = ["tests/unit/test_check.c"]
+conformance_fixtures = [
+  "tests/conformance/ptr_pointer.lore",
+  "tests/conformance/err_ptr_deref_unchecked.lore",
+  "tests/conformance/err_ptr_arith_unchecked.lore",
+  "tests/conformance/err_ptr_addr_unchecked.lore",
+  "tests/conformance/trap_ptr_null.lore",
+  "tests/conformance/unchecked_requires_ok.lore",
+  "tests/conformance/trap_unchecked_requires.lore",
+  "tests/conformance/err_unchecked_missing_reason.lore",
+  "tests/conformance/err_unchecked_empty_reason.lore",
+  "tests/conformance/err_extern_call_unchecked.lore",
+  "tests/conformance/unchecked_impl_send.lore",
+  "tests/conformance/unchecked_impl_generic.lore",
+  "tests/conformance/err_unchecked_impl_missing_reason.lore",
+  "tests/conformance/err_unchecked_impl_empty_reason.lore",
+  "tests/conformance/err_unchecked_impl_requires_type.lore",
+  "tests/conformance/err_unchecked_impl_requires_impure.lore",
+  "tests/conformance/err_unchecked_impl_non_marker.lore",
+  "tests/conformance/err_unchecked_impl_bare_generic.lore",
+  "tests/conformance/err_unchecked_impl_method_unsafe.lore",
+  "tests/conformance/err_unchecked_impl_bound.lore",
+  "tests/ownership/valid_ptr.lore",
+  "tests/ownership/valid_unchecked_impl.lore",
+]
+unit_tests = []
+lean_status = "partial"
+lean_coverage = [
+  "unchecked-raw-pointer-ffi-boundary-contract",
+  "memory-ownership-model",
+]
+lean_theorems = [
+  "Lore.Escape.unaudited_site_never_authorized",
+  "Lore.Escape.safe_node_never_calls_unsafe_primitive",
+  "Lore.Escape.checkProgram_all_sites_authorized",
+  "Lore.Memory.ptrLoad_freed_traps",
+]
+
+[[rule]]
+id = "rule-ffi-repr"
+title = "extern-C ABI validation, @repr(c) layout constraints, and header generation"
+kind = "safety"
+spec = "spec/ffi.md"
+section = "§11.2"
+codes = [
+  "E0001",
+  "E0200",
+]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/ffi_repr_c.lore",
+  "tests/conformance/err_repr_enum_missing_tag.lore",
+  "tests/conformance/err_repr_field_not_repr.lore",
+  "tests/conformance/err_repr_field_str.lore",
+  "tests/conformance/err_repr_generic.lore",
+  "tests/conformance/err_repr_enum_tag_type.lore",
+  "tests/conformance/err_repr_narrow_field.lore",
+  "tests/conformance/err_repr_empty_struct.lore",
+  "tests/conformance/err_extern_abi_unknown.lore",
+  "tests/conformance/err_repr_target.lore",
+]
+unit_tests = ["tests/backend/test_ffi_c.py"]
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[rule]]
+id = "rule-effects-providers"
+title = "needs/provide effect checking and service/provider resolution"
+kind = "typing"
+spec = "spec/06-declarations.md"
+section = "§06.13"
+codes = [
+  "E0370",
+  "E0373",
+  "E0100",
+]
+parser_checker_tests = ["tests/unit/test_frontend.c"]
+conformance_fixtures = [
+  "tests/conformance/needs_clause.lore",
+  "tests/conformance/effects_needs_provide.lore",
+  "tests/conformance/effects_extra_effect.lore",
+  "tests/conformance/effects_service_provider.lore",
+  "tests/conformance/err_effect_missing.lore",
+  "tests/conformance/err_effect_service_call_no_effect.lore",
+  "tests/conformance/err_effect_no_provider.lore",
+  "tests/conformance/err_effect_duplicate_provider.lore",
+  "tests/conformance/err_effect_provider_signature.lore",
+  "tests/conformance/err_effect_unknown_service.lore",
+  "tests/conformance/effects_modules/root.lore",
+  "tests/conformance/effects_modules/svc.lore",
+  "tests/conformance/effects_modules/prov.lore",
+]
+unit_tests = []
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []
+
+[[rule]]
+id = "rule-modules-privacy"
+title = "Module resolution, import cycles, aliases/wildcards, and pub privacy"
+kind = "typing"
+spec = "spec/modules.md"
+section = "§14.4"
+codes = [
+  "E0340",
+  "E0341",
+  "E0371",
+  "E0100",
+]
+parser_checker_tests = [
+  "tests/unit/test_driver.c",
+  "tests/unit/test_frontend.c",
+]
+conformance_fixtures = [
+  "tests/conformance/codes/import_cycle.lore",
+  "tests/conformance/codes/missing_import.lore",
+  "tests/conformance/codes/privacy_ok.lore",
+  "tests/conformance/codes/privacy_error.lore",
+  "tests/conformance/codes/private_wildcard_error.lore",
+  "tests/conformance/codes/privacy_helper.lore",
+  "tests/conformance/codes/import_alias_ok.lore",
+]
+unit_tests = []
+lean_status = "unmodeled"
+lean_coverage = []
+lean_theorems = []
+
+[[rule]]
+id = "rule-contracts-verify"
+title = "Contract runtime checks, static obligations, formula errors, and waiver bindings"
+kind = "contracts"
+spec = "spec/contracts.md"
+section = "§13.1"
+codes = [
+  "R0004",
+  "E0353",
+  "E0346",
+]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/contract_runtime_ok.lore",
+  "tests/conformance/trap_contract_requires.lore",
+  "tests/conformance/trap_contract_ensures.lore",
+  "tests/conformance/err_contract_result_scope.lore",
+  "tests/conformance/err_contract_type.lore",
+  "tests/conformance/err_contract_impure.lore",
+  "tests/verify/linear_solver.lore",
+  "tests/conformance/trap_unchecked_requires.lore",
+]
+unit_tests = [
+  "tests/unit/test_verify.c",
+  "tests/unit/test_docaudit.c",
+]
+lean_status = "partial"
+lean_coverage = ["contract-obligation-model"]
+lean_theorems = [
+  "Lore.Contracts.runtimeCheck_traps_on_false",
+  "Lore.Contracts.runtimeCheck_fail_closed",
+  "Lore.Contracts.classify_proved_sound",
+  "Lore.Contracts.waiver_cannot_masquerade_as_proved",
+]
+
+[[rule]]
+id = "rule-concurrency-runtime"
+title = "Scope/task/channel/guard/timer runtime behavior and concurrency traps"
+kind = "concurrency"
+spec = "spec/concurrency.md"
+section = "§10.8"
+codes = ["R0006"]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/concurrency_core.lore",
+  "tests/conformance/concurrency_chan_str_ok.lore",
+  "tests/conformance/concurrency_guards.lore",
+  "tests/conformance/concurrency_delayed_timers.lore",
+  "tests/conformance/concurrency_timer_scope.lore",
+  "tests/conformance/trap_concurrency_guard_lock.lore",
+  "tests/conformance/trap_concurrency_guard_readwrite.lore",
+  "tests/conformance/trap_invalid_delay.lore",
+]
+unit_tests = ["tests/runtime/test_concurrency.py"]
+lean_status = "partial"
+lean_coverage = ["concurrency-model"]
+lean_theorems = [
+  "Lore.Concurrency.data_race_freedom_guarded",
+  "Lore.Concurrency.mutex_mutual_exclusion",
+  "Lore.Concurrency.rwlock_unique_writer",
+  "Lore.Concurrency.exec_atomic_load_bad_ordering_traps",
+]
+
+[[rule]]
+id = "rule-send-share"
+title = "Send/Share marker bounds, generic concurrency types, and spawn/channel type checks"
+kind = "concurrency"
+spec = "spec/concurrency.md"
+section = "§10.11"
+codes = [
+  "E0200",
+  "E0201",
+]
+parser_checker_tests = ["tests/unit/test_check.c"]
+conformance_fixtures = [
+  "tests/conformance/concurrency_generic_send.lore",
+  "tests/conformance/err_concurrency_non_send.lore",
+  "tests/conformance/err_concurrency_generic_unbounded.lore",
+  "tests/conformance/err_concurrency_generic_struct.lore",
+  "tests/conformance/err_concurrency_ptr_field.lore",
+  "tests/conformance/err_concurrency_generic_bound_instantiation.lore",
+  "tests/conformance/err_concurrency_share_bound.lore",
+  "tests/conformance/err_concurrency_marker_impl_non_send.lore",
+  "tests/conformance/err_concurrency_marker_impl_bound.lore",
+  "tests/conformance/err_concurrency_blanket_marker_impl.lore",
+  "tests/conformance/err_concurrency_trait_supertrait.lore",
+  "tests/conformance/err_concurrency_marker_method.lore",
+  "tests/conformance/err_concurrency_generic_assoc.lore",
+  "tests/conformance/err_concurrency_spawn_arg.lore",
+  "tests/conformance/err_concurrency_arity.lore",
+  "tests/conformance/err_concurrency_guard_type.lore",
+  "tests/conformance/err_concurrency_guard_payload.lore",
+  "tests/conformance/err_concurrency_guard_return.lore",
+  "tests/conformance/err_concurrency_lock_payload_arity.lore",
+  "tests/conformance/err_concurrency_lock_payload_init.lore",
+  "tests/conformance/err_concurrency_lock_payload_type.lore",
+  "tests/conformance/err_concurrency_delayed_delay.lore",
+  "tests/conformance/err_concurrency_timer_result.lore",
+  "tests/conformance/err_concurrency_timer_arg.lore",
+  "tests/conformance/err_concurrency_timer_arity.lore",
+  "tests/conformance/err_concurrency_timer_join_arg.lore",
+  "tests/conformance/err_concurrency_timer_join_arity.lore",
+  "tests/ownership/valid_generic_send.lore",
+  "tests/ownership/err_generic_send_non_send.lore",
+]
+unit_tests = []
+lean_status = "partial"
+lean_coverage = ["concurrency-model"]
+lean_theorems = [
+  "Lore.Concurrency.task_not_share",
+  "Lore.Concurrency.channel_no_lost_or_duplicate",
+  "Lore.Concurrency.mutex_mutual_exclusion",
+]
+
+[[rule]]
+id = "rule-diagnostics-determinism"
+title = "Diagnostic schema, determinism, exit codes, traps, lint warnings, and tool diagnostics"
+kind = "tooling"
+spec = "spec/08-errors.md"
+section = "§08.4"
+codes = [
+  "E0000",
+  "E0345",
+  "E0350",
+  "E0351",
+  "E0352",
+  "E0372",
+  "W0101",
+  "W0102",
+  "W0103",
+  "W0104",
+  "W0105",
+  "W0106",
+  "W0200",
+]
+parser_checker_tests = []
+conformance_fixtures = [
+  "tests/conformance/err_syntax.lore",
+  "tests/conformance/err_unexpected_token.lore",
+  "tests/conformance/lint_unused_value.lore",
+  "tests/conformance/lint_unused_local.lore",
+  "tests/conformance/lint_unused_parameter.lore",
+  "tests/conformance/lint_unreachable.lore",
+  "tests/conformance/lint_unused_import.lore",
+  "tests/conformance/lint_unused_import_wildcard.lore",
+  "tests/conformance/lint_redundant_cast.lore",
+  "tests/conformance/lint_deprecated.lore",
+  "tests/conformance/lint_deprecated_cross.lore",
+  "tests/conformance/codes/lint_deprecated_lib.lore",
+]
+unit_tests = [
+  "tests/unit/test_ir.c",
+  "tests/unit/test_ssa.c",
+  "tests/unit/test_pkg.c",
+  "tests/unit/test_docaudit.c",
+  "tests/cli/test_reports.py",
+  "tests/cli/test_cli_snapshots.py",
+  "tests/backend/test_optimizer_backends.py",
+]
+lean_status = "not-safety-relevant"
+lean_coverage = []
+lean_theorems = []

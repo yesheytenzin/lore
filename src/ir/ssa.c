@@ -322,8 +322,10 @@ static int ssa_validate_structure(const LangIrModule *mod, size_t fi,
         }
         break;
       case LIR_FN_ADDR:
-        if (in->type != LIR_T_U64) {
-          ssa_issue(issues, fname, i, "fn.addr requires type u64");
+        if (in->type != LIR_T_U64 &&
+            (in->type >= mod->n_types ||
+             mod->types[in->type].kind != LIR_T_FN)) {
+          ssa_issue(issues, fname, i, "fn.addr requires type u64 or fn");
         }
         if (in->a >= mod->n_funcs) {
           ssa_issue(issues, fname, i, "function index %u out of range",
@@ -426,6 +428,22 @@ static int ssa_validate_structure(const LangIrModule *mod, size_t fi,
           }
           if (in->type != callee->ret_type) {
             ssa_issue(issues, fname, i, "call result type mismatch");
+          }
+        }
+        break;
+      case LIR_CALL_INDIRECT:
+        if (in->a >= mod->n_types || mod->types[in->a].kind != LIR_T_FN) {
+          ssa_issue(issues, fname, i,
+                    "call.indirect requires a function type");
+        } else {
+          const LangIrType *ft = &mod->types[in->a];
+          if (in->b != ft->n_fn_params) {
+            ssa_issue(issues, fname, i,
+                      "call.indirect argument count mismatch");
+          }
+          if (in->type != ft->fn_ret) {
+            ssa_issue(issues, fname, i,
+                      "call.indirect result type mismatch");
           }
         }
         break;
@@ -1306,6 +1324,93 @@ int lang_ssa_validate_cfg(const LangIrModule *mod, LangSsaCfg *cfg,
           }
           break;
         }
+        case LIR_LADDR_LOCAL:
+        case LIR_LADDR_GLOBAL: {
+          if (val_push(&vc, LIR_T_I64, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
+        case LIR_LFIELD_ADDR: {
+          if (val_pop_type(&vc, LIR_T_I64, i) != 0 ||
+              val_push(&vc, LIR_T_I64, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
+        case LIR_LARRAY_ADDR: {
+          uint32_t idx_t = 0u;
+          if (val_pop_any(&vc, &idx_t, i) != 0 ||
+              val_require_integer(&vc, idx_t, i, "array index") != 0 ||
+              val_pop_type(&vc, LIR_T_I64, i) != 0 ||
+              val_push(&vc, LIR_T_I64, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
+        case LIR_PTR_LOAD: {
+          if (val_pop_type(&vc, LIR_T_I64, i) != 0 ||
+              val_push(&vc, in->type, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
+        case LIR_PTR_STORE: {
+          if (val_pop_type(&vc, in->type, i) != 0 ||
+              val_pop_type(&vc, LIR_T_I64, i) != 0 ||
+              val_push(&vc, in->type, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
+        case LIR_VIEW_NEW: {
+          if (val_pop_type(&vc, LIR_T_I64, i) != 0 ||
+              val_pop_type(&vc, LIR_T_I64, i) != 0 ||
+              val_push(&vc, LIR_T_I64, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
+        case LIR_VIEW_GET: {
+          if (val_pop_type(&vc, LIR_T_I64, i) != 0 ||
+              val_push(&vc, in->type, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
+        case LIR_VIEW_SET: {
+          if (val_pop_type(&vc, in->type, i) != 0 ||
+              val_pop_type(&vc, LIR_T_I64, i) != 0 ||
+              val_push(&vc, in->type, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
+        case LIR_VIEW_TARGET: {
+          if (val_pop_type(&vc, LIR_T_I64, i) != 0 ||
+              val_push(&vc, LIR_T_I64, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
+        case LIR_VIEW_INDEX_ADDR:
+        case LIR_VIEW_INDEX_GET:
+        case LIR_VIEW_INDEX_SET: {
+          uint32_t idx_t = 0u;
+          uint32_t push_t = in->op == LIR_VIEW_INDEX_ADDR ? LIR_T_I64
+                                                          : in->type;
+          if (in->op == LIR_VIEW_INDEX_SET &&
+              val_pop_type(&vc, in->type, i) != 0) {
+            goto block_bad;
+          }
+          if (val_pop_any(&vc, &idx_t, i) != 0 ||
+              val_require_integer(&vc, idx_t, i, "view index") != 0 ||
+              val_pop_type(&vc, LIR_T_I64, i) != 0 ||
+              val_push(&vc, push_t, i) != 0) {
+            goto block_bad;
+          }
+          break;
+        }
         case LIR_STR_LEN: {
           if (val_pop_type(&vc, LIR_T_STR, i) != 0) {
             goto block_bad;
@@ -1524,6 +1629,28 @@ int lang_ssa_validate_cfg(const LangIrModule *mod, LangSsaCfg *cfg,
           }
           if (callee->ret_type != LIR_T_VOID) {
             if (val_push(&vc, callee->ret_type, i) != 0) {
+              goto block_bad;
+            }
+          }
+          break;
+        }
+        case LIR_CALL_INDIRECT: {
+          if (in->a >= mod->n_types || mod->types[in->a].kind != LIR_T_FN) {
+            ssa_issue(issues, fname, i,
+                      "call.indirect requires a function type");
+            goto block_bad;
+          }
+          const LangIrType *ft = &mod->types[in->a];
+          for (uint32_t k = in->b; k > 0u; k--) {
+            if (val_pop_type(&vc, ft->fn_params[k - 1u], i) != 0) {
+              goto block_bad;
+            }
+          }
+          if (val_pop_type(&vc, in->a, i) != 0) {
+            goto block_bad;
+          }
+          if (ft->fn_ret != LIR_T_VOID) {
+            if (val_push(&vc, ft->fn_ret, i) != 0) {
               goto block_bad;
             }
           }
@@ -2593,6 +2720,32 @@ static int translate_block(SsaBuilder *b, uint32_t sb) {
         uint32_t base = (uint32_t)((size_t)depth - n);
         int has_result = callee->ret_type != LIR_T_VOID;
         int ridx = builder_append_instr(b, sb, i, in, callee->ret_type,
+                                        has_result, b->stack + base, n);
+        if (ridx < 0) {
+          return -1;
+        }
+        depth = base;
+        if (has_result &&
+            builder_stack_push(b, sb, out->instrs[(size_t)ridx].dest,
+                               &depth) != 0) {
+          return -1;
+        }
+        break;
+      }
+      case LIR_CALL_INDIRECT: {
+        if (in->a >= mod->n_types || mod->types[in->a].kind != LIR_T_FN) {
+          builder_fail(b, "SSA call.indirect requires a function type");
+          return -1;
+        }
+        const LangIrType *ft = &mod->types[in->a];
+        size_t n = (size_t)in->b + 1u;
+        if ((size_t)depth < n || in->b != ft->n_fn_params) {
+          builder_fail(b, "SSA indirect call operand stack underflow");
+          return -1;
+        }
+        uint32_t base = (uint32_t)((size_t)depth - n);
+        int has_result = ft->fn_ret != LIR_T_VOID;
+        int ridx = builder_append_instr(b, sb, i, in, ft->fn_ret,
                                         has_result, b->stack + base, n);
         if (ridx < 0) {
           return -1;
@@ -4511,15 +4664,26 @@ void lang_ir_range_proof_free(LangIrRangeProof *p) {
   memset(p, 0, sizeof(*p));
 }
 
+static void rp_reset_addressed(RpVal *locals, size_t n,
+                               const unsigned char *addr_taken) {
+  if (locals == NULL || addr_taken == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (addr_taken[i] != 0u) {
+      locals[i] = rp_unknown();
+    }
+  }
+}
+
 static int rp_sim_instr(const LangIrModule *mod, const LangIrFunction *fn,
                         RpVal *locals, RpVal **stp, size_t *snp,
-                        size_t *scapp, int *locals_addr_taken_p,
+                        size_t *scapp, const unsigned char *addr_taken,
                         const LangIrInstr *in, int cfg_mode,
                         uint8_t *out_flags, uint64_t *out_slen) {
   RpVal *st = *stp;
   size_t sn = *snp;
   size_t scap = *scapp;
-  int locals_addr_taken = *locals_addr_taken_p;
   int failed = 0;
   uint8_t fl = 0;
   uint64_t slen = 0;
@@ -4691,9 +4855,14 @@ static int rp_sim_instr(const LangIrModule *mod, const LangIrFunction *fn,
         if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
         break;
       }
-      case LIR_LADDR_LOCAL:
-        locals_addr_taken = 1;
-        rp_locals_reset(locals, fn->n_locals);
+      case LIR_LADDR_LOCAL: {
+        RpVal v = rp_unknown();
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
+      case LIR_VIEW_NEW:
+        (void)rp_stack_pop(st, &sn);
+        (void)rp_stack_pop(st, &sn);
         {
           RpVal v = rp_unknown();
           if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
@@ -4701,7 +4870,6 @@ static int rp_sim_instr(const LangIrModule *mod, const LangIrFunction *fn,
         break;
       case LIR_LFIELD_ADDR:
       case LIR_PTR_LOAD:
-      case LIR_VIEW_NEW:
       case LIR_VIEW_GET:
       case LIR_VIEW_TARGET:
       case LIR_STR_LEN:
@@ -4723,14 +4891,27 @@ static int rp_sim_instr(const LangIrModule *mod, const LangIrFunction *fn,
         if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
         break;
       }
-      case LIR_LARRAY_ADDR:
+      case LIR_LARRAY_ADDR: {
+        RpVal idx = rp_stack_pop(st, &sn);
+        (void)rp_stack_pop(st, &sn);
+        if ((size_t)t < mod->n_types) {
+          const LangIrType *ty = &mod->types[t];
+          uint64_t len = ty->len < 0 ? 0u : (uint64_t)ty->len;
+          if (rp_value_in_bounds(&idx, len)) {
+            fl |= LANG_IR_PROOF_INDEX_BOUNDS;
+          }
+        }
+        RpVal v = rp_unknown();
+        if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        break;
+      }
       case LIR_PTR_STORE:
       case LIR_VIEW_SET:
       case LIR_VIEW_INDEX_ADDR:
       case LIR_VIEW_INDEX_GET:
       case LIR_BOX_SET: {
-        if (locals_addr_taken) {
-          rp_locals_reset(locals, fn->n_locals);
+        if (in->op == LIR_PTR_STORE || in->op == LIR_VIEW_SET) {
+          rp_reset_addressed(locals, fn->n_locals, addr_taken);
         }
         (void)rp_stack_pop(st, &sn);
         (void)rp_stack_pop(st, &sn);
@@ -4739,9 +4920,7 @@ static int rp_sim_instr(const LangIrModule *mod, const LangIrFunction *fn,
         break;
       }
       case LIR_VIEW_INDEX_SET: {
-        if (locals_addr_taken) {
-          rp_locals_reset(locals, fn->n_locals);
-        }
+        rp_reset_addressed(locals, fn->n_locals, addr_taken);
         (void)rp_stack_pop(st, &sn);
         (void)rp_stack_pop(st, &sn);
         (void)rp_stack_pop(st, &sn);
@@ -4852,10 +5031,24 @@ static int rp_sim_instr(const LangIrModule *mod, const LangIrFunction *fn,
         for (size_t k = 0; k < argc; k++) {
           (void)rp_stack_pop(st, &sn);
         }
-        if (locals_addr_taken) {
-          rp_locals_reset(locals, fn->n_locals);
-        }
+        rp_reset_addressed(locals, fn->n_locals, addr_taken);
         if (callee != NULL && callee->ret_type != LIR_T_VOID) {
+          RpVal v = rp_unknown();
+          if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
+        }
+        break;
+      }
+      case LIR_CALL_INDIRECT: {
+        size_t argc = (size_t)in->b + 1u;
+        for (size_t k = 0; k < argc; k++) {
+          (void)rp_stack_pop(st, &sn);
+        }
+        rp_reset_addressed(locals, fn->n_locals, addr_taken);
+        int has_ret = in->type != LIR_T_VOID;
+        if (in->a < mod->n_types && mod->types[in->a].kind == LIR_T_FN) {
+          has_ret = mod->types[in->a].fn_ret != LIR_T_VOID;
+        }
+        if (has_ret) {
           RpVal v = rp_unknown();
           if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
         }
@@ -4878,9 +5071,7 @@ static int rp_sim_instr(const LangIrModule *mod, const LangIrFunction *fn,
         for (size_t k = 0; k < argc; k++) {
           (void)rp_stack_pop(st, &sn);
         }
-        if (locals_addr_taken) {
-          rp_locals_reset(locals, fn->n_locals);
-        }
+        rp_reset_addressed(locals, fn->n_locals, addr_taken);
         if (lang_ir_builtin_ret_type(in->a) != LIR_T_VOID) {
           RpVal v = rp_unknown();
           if (rp_stack_push(&st, &sn, &scap, &v) != 0) failed = 1;
@@ -4906,16 +5097,27 @@ static int rp_sim_instr(const LangIrModule *mod, const LangIrFunction *fn,
   *stp = st;
   *snp = sn;
   *scapp = scap;
-  *locals_addr_taken_p = locals_addr_taken;
   return failed;
 }
 
-static int rp_has_local_addr(const LangIrFunction *fn) {
+static int rp_mark_addr_taken(const LangIrFunction *fn,
+                              unsigned char **out_mask) {
+  *out_mask = NULL;
+  if (fn->n_locals == 0u) {
+    return 0;
+  }
+  unsigned char *mask =
+      (unsigned char *)calloc(fn->n_locals, sizeof(unsigned char));
+  if (mask == NULL) {
+    return -1;
+  }
   for (size_t i = 0; i < fn->n_instrs; i++) {
-    if (fn->instrs[i].op == LIR_LADDR_LOCAL) {
-      return 1;
+    if (fn->instrs[i].op == LIR_LADDR_LOCAL &&
+        (size_t)fn->instrs[i].a < fn->n_locals) {
+      mask[fn->instrs[i].a] = 1u;
     }
   }
+  *out_mask = mask;
   return 0;
 }
 
@@ -4940,12 +5142,17 @@ static int rp_compute_linear(const LangIrModule *mod,
     lang_ir_range_proof_free(out);
     return 1;
   }
-  int locals_addr_taken = rp_has_local_addr(fn);
+  unsigned char *addr_taken = NULL;
+  if (rp_mark_addr_taken(fn, &addr_taken) != 0) {
+    free(locals);
+    lang_ir_range_proof_free(out);
+    return 1;
+  }
   for (size_t i = 0; i < n && !failed; i++) {
     uint8_t fl = 0;
     uint64_t slen = 0;
     failed = rp_sim_instr(mod, fn, locals, &st, &sn, &scap,
-                          &locals_addr_taken, &fn->instrs[i], 0, &fl,
+                          addr_taken, &fn->instrs[i], 0, &fl,
                           &slen);
     if (!failed) {
       if (fl != 0u) {
@@ -4956,6 +5163,7 @@ static int rp_compute_linear(const LangIrModule *mod,
       }
     }
   }
+  free(addr_taken);
   free(locals);
   free(st);
   if (failed) {
@@ -5545,7 +5753,10 @@ static int rp_compute_cfg(const LangIrModule *mod,
   int changed = 1;
   int failed = 0;
   size_t rounds = 0;
-  int base_taken = rp_has_local_addr(fn);
+  unsigned char *addr_taken = NULL;
+  if (rp_mark_addr_taken(fn, &addr_taken) != 0) {
+    failed = 1;
+  }
   RpVal *tmp_locals = NULL;
   RpVal *ref_locals = NULL;
   RpVal *tmp_stack = NULL;
@@ -5632,12 +5843,11 @@ static int rp_compute_cfg(const LangIrModule *mod,
       if (depth > 0u && st->stack != NULL) {
         memcpy(tmp_stack, st->stack, depth * sizeof(RpVal));
       }
-      int taken = base_taken;
       for (size_t i = blk->start; i < blk->end && !failed; i++) {
         uint8_t fl = 0;
         uint64_t sl = 0;
         if (rp_sim_instr(mod, fn, tmp_locals, &tmp_stack, &depth,
-                         &tmp_cap, &taken, &fn->instrs[i], 1, &fl,
+                         &tmp_cap, addr_taken, &fn->instrs[i], 1, &fl,
                          &sl) != 0) {
           failed = 1;
         }
@@ -5721,12 +5931,11 @@ static int rp_compute_cfg(const LangIrModule *mod,
       if (depth > 0u && st->stack != NULL) {
         memcpy(tmp_stack, st->stack, depth * sizeof(RpVal));
       }
-      int taken = base_taken;
       for (size_t i = blk->start; i < blk->end && !failed; i++) {
         uint8_t fl = 0;
         uint64_t sl = 0;
         if (rp_sim_instr(mod, fn, tmp_locals, &tmp_stack, &depth,
-                         &tmp_cap, &taken, &fn->instrs[i], 1, &fl,
+                         &tmp_cap, addr_taken, &fn->instrs[i], 1, &fl,
                          &sl) != 0) {
           failed = 1;
           break;
@@ -5740,6 +5949,7 @@ static int rp_compute_cfg(const LangIrModule *mod,
       }
     }
   }
+  free(addr_taken);
   free(tmp_locals);
   free(ref_locals);
   free(tmp_stack);

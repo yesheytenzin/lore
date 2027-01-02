@@ -1,0 +1,4 @@
+fn broken() -> i32 {
+  str s = "unterminated;
+  return 0;
+}

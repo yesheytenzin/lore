@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "description": "Tracked legacy runtime prerequisite skip branches. New or stale entries fail scripts/strict-check.py; burn this down to empty as required tools become mandatory in CI (task.md STRICT-14).",
+  "skip_print_counts": {
+    "tests/build/test_link_pipeline.py": 1,
+    "tests/build/test_linker_gaps.py": 1,
+    "tests/build/test_llvm_pipeline.py": 15,
+    "tests/cli/test_build_cli.py": 6,
+    "tests/runtime/test_shared_runtime.py": 5,
+    "tests/unit/test_llvm_emit.py": 1
+  }
+}

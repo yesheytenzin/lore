@@ -1,0 +1,191 @@
+{
+  "cases": {
+    "bt-meta": {
+      "bad_cie_len.meta": "reject",
+      "bad_cie_off.meta": "reject",
+      "bad_fde_cfi.meta": "accept",
+      "bad_magic.meta": "reject",
+      "bad_version.meta": "reject",
+      "empty.meta": "reject",
+      "hello.meta": "accept",
+      "huge_count.meta": "reject",
+      "oversized_total.meta": "reject",
+      "truncated.meta": "reject"
+    },
+    "dwarf-eh": {
+      "bad_cie_ptr.eh": "reject",
+      "bad_length.eh": "reject",
+      "bad_version.eh": "reject",
+      "empty.eh": "reject",
+      "hello.eh": "accept",
+      "truncated.eh": "reject"
+    },
+    "dwarf-line": {
+      "bad_header_len.line": "reject",
+      "bad_unit_len.line": "reject",
+      "empty.line": "accept",
+      "hello.line": "accept",
+      "truncated.line": "reject"
+    },
+    "dwarf-path": {
+      "absolute.txt": "reject",
+      "backslash.txt": "accept",
+      "drive.txt": "reject",
+      "empty.txt": "reject",
+      "trailing_slash.txt": "reject",
+      "valid.lore": "accept",
+      "valid_dot.lore": "accept",
+      "valid_dotdot.lore": "accept"
+    },
+    "frontend": {
+      "type_error.lore": "reject",
+      "undefined.lore": "reject",
+      "valid_hello.lore": "accept"
+    },
+    "ir-json": {
+      "bad_hex.ir.json": "reject",
+      "bad_json.ir.json": "reject",
+      "bad_label_index.ir.json": "reject",
+      "bad_opcode.ir.json": "reject",
+      "bad_schema.ir.json": "reject",
+      "bad_type_index.ir.json": "reject",
+      "bad_version.ir.json": "reject",
+      "empty.ir.json": "reject",
+      "hello.ir.json": "accept",
+      "missing_types.ir.json": "reject",
+      "truncated.ir.json": "reject"
+    },
+    "ir-profile": {
+      "bad_version.prof": "reject",
+      "duplicate_block.prof": "reject",
+      "duplicate_entry.prof": "reject",
+      "empty.prof": "reject",
+      "junk_line.prof": "reject",
+      "missing_end.prof": "reject",
+      "negative_block.prof": "reject",
+      "overflow_count.prof": "reject",
+      "unknown_directive.prof": "reject",
+      "valid.prof": "accept"
+    },
+    "json": {
+      "bad_escape.json": "reject",
+      "bad_number.json": "reject",
+      "control_char.json": "reject",
+      "deep_nesting.json": "reject",
+      "lone_surrogate.json": "accept",
+      "trailing_garbage.json": "reject",
+      "truncated_object.json": "reject",
+      "unclosed_string.json": "reject",
+      "valid_object.json": "accept",
+      "valid_scalar.json": "accept"
+    },
+    "lexer": {
+      "bad_escape.lore": "reject",
+      "bad_utf8.lore": "reject",
+      "deep_parens.lore": "accept",
+      "nul_byte.lore": "reject",
+      "unterminated_comment.lore": "reject",
+      "unterminated_string.lore": "reject",
+      "valid_basic.lore": "accept"
+    },
+    "link-elf": {
+      "bad_machine.o": "reject",
+      "bad_magic.o": "reject",
+      "bad_shentsize.o": "reject",
+      "bad_shnum.o": "reject",
+      "bad_shoff.o": "reject",
+      "bad_type.o": "reject",
+      "elf_magic_only.o": "reject",
+      "empty.o": "reject",
+      "hello.o": "accept",
+      "truncated_header.o": "reject",
+      "truncated_sections.o": "reject"
+    },
+    "link-script": {
+      "bad_hex.ld": "reject",
+      "missing_paren.ld": "reject",
+      "nested_braces.ld": "reject",
+      "unclosed_sections.ld": "reject",
+      "unknown_directive.ld": "reject",
+      "unterminated_comment.ld": "accept",
+      "valid.ld": "accept",
+      "valid_align.ld": "accept"
+    },
+    "ownership": {
+      "use_after_move.lore": "reject"
+    },
+    "parser": {
+      "bad_types.lore": "reject",
+      "malformed.lore": "reject",
+      "missing_brace.lore": "reject",
+      "nested_unclosed.lore": "reject",
+      "stray_semicolon.lore": "reject",
+      "truncated_expr.lore": "reject",
+      "valid_control.lore": "accept",
+      "valid_hello.lore": "accept"
+    },
+    "pkg-lock": {
+      "bad_escape.lock": "reject",
+      "bad_hex_commit.lock": "reject",
+      "empty.lock": "reject",
+      "long_line.lock": "reject",
+      "nul.lock": "reject",
+      "unclosed_table.lock": "reject",
+      "unterminated_quote.lock": "reject",
+      "valid.lock": "accept",
+      "wrong_version.lock": "reject"
+    },
+    "pkg-manifest": {
+      "bad_array.toml": "reject",
+      "bad_semver.toml": "reject",
+      "dup_key.toml": "reject",
+      "empty.toml": "reject",
+      "forbidden.toml": "reject",
+      "forbidden_table.toml": "reject",
+      "missing_name.toml": "reject",
+      "path_escape.toml": "reject",
+      "unknown_key.toml": "reject",
+      "unterminated_string.toml": "reject",
+      "valid.toml": "accept",
+      "valid_deps.toml": "accept"
+    },
+    "pkg-path": {
+      "absolute.txt": "reject",
+      "dotdot_mid.txt": "reject",
+      "double_slash.txt": "accept",
+      "empty.txt": "reject",
+      "escape.txt": "reject",
+      "valid.txt": "accept",
+      "valid_dot.txt": "accept",
+      "valid_member.txt": "accept"
+    },
+    "stdlib-json": {
+      "bad_escape.json": "ok",
+      "bad_utf8.json": "ok",
+      "control.json": "ok",
+      "deep.json": "ok",
+      "empty.json": "ok",
+      "lone_surrogate.json": "ok",
+      "many_nodes.json": "ok",
+      "trailing.json": "ok",
+      "truncated.json": "ok",
+      "valid.json": "ok",
+      "valid_nested.json": "ok"
+    },
+    "stdlib-toml": {
+      "bad_escape.toml": "ok",
+      "bad_header.toml": "ok",
+      "bad_number.toml": "ok",
+      "control.toml": "ok",
+      "deep_array.toml": "ok",
+      "dup_key.toml": "ok",
+      "empty.toml": "ok",
+      "invalid_utf8.toml": "ok",
+      "overflow.toml": "ok",
+      "unterminated_string.toml": "ok",
+      "valid.toml": "ok",
+      "valid_multiline.toml": "ok"
+    }
+  },
+  "schema_version": 1
+}

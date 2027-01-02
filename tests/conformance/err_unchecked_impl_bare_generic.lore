@@ -1,0 +1,4 @@
+// test: unchecked impl cannot be an unbounded blanket opt-out
+// expect-error: E0200
+unchecked "blanket opt out" impl[U] Send for U {}
+fn main() -> i32 { return 0; }

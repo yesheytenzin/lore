@@ -1,3 +1,7 @@
+// expect-error: E0346  (waiver registry / safety inventory audit diagnostics
+// expect-error: E0352  (docs freshness validation diagnostic)
+// exercised in test_audit_waiver_binding_and_inventory below)
+
 /* Standalone unit tests for the Lang doc and audit tools.
  *
  * Build (from lang/):
@@ -643,6 +647,119 @@ static void test_doc_reference_tree(void) {
   }
 }
 
+static void write_text_file(const char *path, const char *content) {
+  FILE *f = fopen(path, "wb");
+  CHECK(f != NULL);
+  if (f != NULL) {
+    size_t n = strlen(content);
+    CHECK(fwrite(content, 1, n, f) == n);
+    CHECK(fclose(f) == 0);
+  }
+}
+
+static void test_doc_check_docs_tree(void) {
+  /* The repository docs tree must pass freshness validation. */
+  Cap cap;
+  CHECK(cap_begin(&cap, STDOUT_FILENO));
+  int rc = lang_doc_check_file("docs", 1);
+  char *json = cap_end(&cap);
+  CHECK(rc == 0);
+  CHECK(json != NULL);
+  if (json != NULL) {
+    CHECK(strstr(json, "\"schema_version\":1") != NULL);
+    CHECK(strstr(json, "\"command\":\"doc-check\"") != NULL);
+    CHECK(strstr(json, "\"ok\":true") != NULL);
+    CHECK(strstr(json, "\"errors\":0") != NULL);
+  }
+  free(json);
+
+  /* Build a temporary repo with deliberately stale references. */
+  const char *dirs[2] = {"/tmp/opencode/lang_doc_check_XXXXXX",
+                         "/tmp/lang_doc_check_XXXXXX"};
+  char tmpl[256];
+  char *root = NULL;
+  for (int i = 0; i < 2; i++) {
+    (void)snprintf(tmpl, sizeof(tmpl), "%s", dirs[i]);
+    root = mkdtemp(tmpl);
+    if (root != NULL) {
+      break;
+    }
+  }
+  CHECK(root != NULL);
+  if (root == NULL) {
+    return;
+  }
+  char cwd[1024];
+  CHECK(getcwd(cwd, sizeof(cwd)) != NULL);
+  char docs_dir[1024];
+  (void)snprintf(docs_dir, sizeof(docs_dir), "%s/docs", root);
+  CHECK(mkdir(docs_dir, 0755) == 0);
+  const char *links[7] = {"spec", "src", "scripts", "benchmarks", "tests",
+                          "stdlib", "Makefile"};
+  for (size_t i = 0; i < 7; i++) {
+    char src_link[2048];
+    char dst_link[2048];
+    (void)snprintf(src_link, sizeof(src_link), "%s/%s", cwd, links[i]);
+    (void)snprintf(dst_link, sizeof(dst_link), "%s/%s", root, links[i]);
+    CHECK(symlink(src_link, dst_link) == 0);
+  }
+  char readme[2048];
+  char olddoc[2048];
+  char unindexed[2048];
+  (void)snprintf(readme, sizeof(readme), "%s/README.md", docs_dir);
+  (void)snprintf(olddoc, sizeof(olddoc), "%s/old.md", docs_dir);
+  (void)snprintf(unindexed, sizeof(unindexed), "%s/unindexed.md", docs_dir);
+  write_text_file(readme,
+                  "# Index\n\n[Old](old.md) [Missing](missing.md)\n");
+  char old_body[512];
+  (void)snprintf(old_body, sizeof(old_body),
+                 "# Old\n\n"
+                 "Codes E9999, opcode `push.nope`, flag `--no-such-%s`,\n"
+                 "command `lang bogus`, target `make no-such-target`,\n"
+                 "tool `scripts/missing.py`.\n",
+                 "flag");
+  write_text_file(olddoc, old_body);
+  write_text_file(unindexed, "# Unindexed\n");
+
+  CHECK(cap_begin(&cap, STDOUT_FILENO));
+  rc = lang_doc_check_file(root, 1);
+  json = cap_end(&cap);
+  CHECK(rc == 1);
+  CHECK(json != NULL);
+  if (json != NULL) {
+    CHECK(strstr(json, "\"ok\":false") != NULL);
+    CHECK(strstr(json, "\"rule\":\"stale-link\"") != NULL);
+    CHECK(strstr(json, "\"rule\":\"unindexed-doc\"") != NULL);
+    CHECK(strstr(json, "\"rule\":\"unknown-diagnostic-code\"") != NULL);
+    CHECK(strstr(json, "\"rule\":\"unknown-opcode\"") != NULL);
+    CHECK(strstr(json, "\"rule\":\"unknown-flag\"") != NULL);
+    CHECK(strstr(json, "\"rule\":\"unknown-command\"") != NULL);
+    CHECK(strstr(json, "\"rule\":\"unknown-make-target\"") != NULL);
+    CHECK(strstr(json, "\"rule\":\"stale-tool\"") != NULL);
+    CHECK(strstr(json, "\"code\":\"E0352\"") != NULL);
+  }
+  free(json);
+  CHECK(cap_begin(&cap, STDERR_FILENO));
+  rc = lang_doc_check_file(root, 0);
+  char *human = cap_end(&cap);
+  CHECK(rc == 1);
+  CHECK(human != NULL && strstr(human, "E0352") != NULL);
+  free(human);
+
+  char p[2048];
+  const char *files[3] = {"README.md", "old.md", "unindexed.md"};
+  for (size_t i = 0; i < 3; i++) {
+    (void)snprintf(p, sizeof(p), "%s/%s", docs_dir, files[i]);
+    CHECK(unlink(p) == 0);
+  }
+  CHECK(rmdir(docs_dir) == 0);
+  for (size_t i = 0; i < 7; i++) {
+    (void)snprintf(p, sizeof(p), "%s/%s", root, links[i]);
+    CHECK(unlink(p) == 0);
+  }
+  CHECK(rmdir(root) == 0);
+}
+
 static void test_doc_tests(void) {
   const char *src =
       "/// ```lang-doc-test check\n"
@@ -746,14 +863,15 @@ static void test_audit(void) {
     CHECK(strstr(json, "\"command\":\"audit\"") != NULL);
     CHECK(strstr(json, "\"ok\":true") != NULL);
     CHECK(strstr(json, "\"summary\":{\"unchecked\":3,\"extern\":1,"
-                      "\"raw_ptr\":5,\"waivers\":4}") != NULL);
+                      "\"raw_ptr\":5,\"inline_asm\":0,\"ffi\":0,"
+                      "\"runtime\":0,\"waivers\":4,\"apis\":0}") != NULL);
     CHECK(count_substr(json, "\"kind\":\"unchecked\"") == 3);
     CHECK(count_substr(json, "\"kind\":\"extern\"") == 1);
     CHECK(count_substr(json, "\"kind\":\"raw_ptr\"") == 5);
     CHECK(count_substr(json, "\"kind\":\"waiver\"") == 4);
     CHECK(strstr(json, "pointer deref guarded by requires") != NULL);
     CHECK(strstr(json, "invariant: length checked by test_bounds") != NULL);
-    CHECK(strstr(json, "waiver: UNCHK-2 inner waiver has reason") != NULL);
+    CHECK(strstr(json, "waiver: fn.good.unchecked.2 inner waiver has reason") != NULL);
     CHECK(strstr(json, "@allow(W0101)") != NULL);
     CHECK(strstr(json, "@suppress(W0101)") != NULL);
     CHECK(strstr(json, "*mut i32") != NULL);
@@ -786,7 +904,8 @@ static void test_audit(void) {
   if (json != NULL) {
     CHECK(strstr(json, "\"ok\":false") != NULL);
     CHECK(strstr(json, "\"summary\":{\"unchecked\":2,\"extern\":1,"
-                      "\"raw_ptr\":1,\"waivers\":0}") != NULL);
+                      "\"raw_ptr\":1,\"inline_asm\":0,\"ffi\":0,"
+                      "\"runtime\":0,\"waivers\":0,\"apis\":0}") != NULL);
     CHECK(strstr(json, "\"detail\":\"unjustified\"") != NULL);
     CHECK(strstr(json, "justified reason") != NULL);
     CHECK(strstr(json, "@allow") == NULL);
@@ -810,7 +929,8 @@ static void test_audit(void) {
   if (json != NULL) {
     CHECK(strstr(json, "\"ok\":false") != NULL);
     CHECK(strstr(json, "\"summary\":{\"unchecked\":2,\"extern\":0,"
-                      "\"raw_ptr\":0,\"waivers\":2}") != NULL);
+                      "\"raw_ptr\":0,\"inline_asm\":0,\"ffi\":0,"
+                      "\"runtime\":0,\"waivers\":2,\"apis\":0}") != NULL);
     CHECK(strstr(json, "malformed waiver (missing reason)") != NULL);
     CHECK(strstr(json, "malformed waiver (missing id and reason)") != NULL);
   }
@@ -827,9 +947,36 @@ static void test_audit(void) {
     CHECK(strstr(json, "\"ok\":true") != NULL);
     CHECK(strstr(json, "\"sites\":[]") != NULL);
     CHECK(strstr(json, "\"summary\":{\"unchecked\":0,\"extern\":0,"
-                      "\"raw_ptr\":0,\"waivers\":0}") != NULL);
+                      "\"raw_ptr\":0,\"inline_asm\":0,\"ffi\":0,"
+                      "\"runtime\":0,\"waivers\":0,\"apis\":0}") != NULL);
   }
   free(json);
+
+  /* Unchecked impl opt-ins are recorded as justified unchecked sites. */
+  const char *ui_src =
+      "struct H { p: ptr[i32] }\n"
+      "unchecked \"tested invariant\" requires 1 == 1 impl Send for H {}\n"
+      "fn main() -> i32 { return 0; }\n";
+  char *ui_tmp = make_temp_from(ui_src, strlen(ui_src));
+  CHECK(ui_tmp != NULL);
+  if (ui_tmp != NULL) {
+    CHECK(cap_begin(&cap, STDOUT_FILENO));
+    rc = lang_audit_file(ui_tmp, 1);
+    json = cap_end(&cap);
+    CHECK(rc == 0);
+    CHECK(json != NULL);
+    if (json != NULL) {
+      CHECK(strstr(json, "\"summary\":{\"unchecked\":1,\"extern\":0,"
+                        "\"raw_ptr\":0,\"inline_asm\":0,"
+                        "\"ffi\":0,\"runtime\":0,\"waivers\":0,"
+                        "\"apis\":0}") != NULL);
+      CHECK(strstr(json, "tested invariant") != NULL);
+      CHECK(strstr(json, "unjustified") == NULL);
+    }
+    free(json);
+    unlink(ui_tmp);
+    free(ui_tmp);
+  }
 
   /* Directory scan is recursive, *.lore only, and deterministically sorted. */
   fixture_path(path, sizeof(path), "audit_dir");
@@ -840,7 +987,8 @@ static void test_audit(void) {
   CHECK(json != NULL);
   if (json != NULL) {
     CHECK(strstr(json, "\"summary\":{\"unchecked\":1,\"extern\":1,"
-                      "\"raw_ptr\":0,\"waivers\":0}") != NULL);
+                      "\"raw_ptr\":0,\"inline_asm\":0,\"ffi\":0,"
+                      "\"runtime\":0,\"waivers\":0,\"apis\":0}") != NULL);
     CHECK(strstr(json, "not_lore.txt") == NULL);
     const char *pa = strstr(json, "a.lore");
     const char *pb = strstr(json, "b.lore");
@@ -888,7 +1036,8 @@ static void test_audit(void) {
     CHECK(rc == 0);
     CHECK(json != NULL &&
           strstr(json, "\"summary\":{\"unchecked\":0,\"extern\":0,"
-                       "\"raw_ptr\":0,\"waivers\":0}") != NULL);
+                       "\"raw_ptr\":0,\"inline_asm\":0,\"ffi\":0,"
+                       "\"runtime\":0,\"waivers\":0,\"apis\":0}") != NULL);
     free(json);
     unlink(tmp);
     free(tmp);
@@ -970,8 +1119,8 @@ static void test_audit_policy(void) {
   free(json);
 
   /* Waiver ID allowlist restricts source `// waiver: <id>` directives. */
-  CHECK(lang_audit_policy_add_waiver_id(&policy, "UNCHK-1") == 0);
-  CHECK(lang_audit_policy_add_waiver_id(&policy, "UNCHK-2") == 0);
+  CHECK(lang_audit_policy_add_waiver_id(&policy, "fn.good.unchecked.0") == 0);
+  CHECK(lang_audit_policy_add_waiver_id(&policy, "fn.good.unchecked.2") == 0);
   CHECK(cap_begin(&cap, STDOUT_FILENO));
   rc = lang_audit_file_with_policy(path, 1, &policy);
   json = cap_end(&cap);
@@ -981,7 +1130,7 @@ static void test_audit_policy(void) {
   lang_audit_policy_free(&policy);
 
   lang_audit_policy_init(&policy);
-  CHECK(lang_audit_policy_add_waiver_id(&policy, "UNCHK-1") == 0);
+  CHECK(lang_audit_policy_add_waiver_id(&policy, "fn.good.unchecked.0") == 0);
   CHECK(cap_begin(&cap, STDOUT_FILENO));
   rc = lang_audit_file_with_policy(path, 1, &policy);
   json = cap_end(&cap);
@@ -990,7 +1139,7 @@ static void test_audit_policy(void) {
   if (json != NULL) {
     CHECK(strstr(json, "\"ok\":false") != NULL);
     CHECK(strstr(json, "\"rule\":\"waiver_id\"") != NULL);
-    CHECK(strstr(json, "UNCHK-2") != NULL);
+    CHECK(strstr(json, "fn.good.unchecked.2") != NULL);
     CHECK(strstr(json, "not allowed by policy") != NULL);
   }
   free(json);
@@ -1003,7 +1152,7 @@ static void test_audit_policy(void) {
       "require_justifications = false\n"
       "allow_unproved_unchecked = true\n"
       "waiver_budget = 4\n"
-      "waiver_ids = [\"UNCHK-1\", \"UNCHK-2\"]\n";
+      "waiver_ids = [\"fn.good.unchecked.0\", \"fn.good.unchecked.2\"]\n";
   char *cfg_path = make_temp_from(cfg, strlen(cfg));
   CHECK(cfg_path != NULL);
   if (cfg_path != NULL) {
@@ -1017,8 +1166,8 @@ static void test_audit_policy(void) {
     CHECK(policy.waiver_budget == 4);
     CHECK(policy.waiver_id_count == 2);
     CHECK(policy.waiver_id_count == 2 &&
-          strcmp(policy.waiver_ids[0], "UNCHK-1") == 0 &&
-          strcmp(policy.waiver_ids[1], "UNCHK-2") == 0);
+          strcmp(policy.waiver_ids[0], "fn.good.unchecked.0") == 0 &&
+          strcmp(policy.waiver_ids[1], "fn.good.unchecked.2") == 0);
 
     fixture_path(path, sizeof(path), "audit_unjustified.lore");
     CHECK(cap_begin(&cap, STDOUT_FILENO));
@@ -1078,11 +1227,16 @@ static void test_audit_raw_ptr_heuristics(void) {
   lang_audit_policy_init(&policy);
 
   const char *src =
+      "// reason: raw pointer alias fixture\n"
       "type NodePtr = *Node;\n"
+      "// reason: raw pointer field fixture\n"
       "struct Holder {\n"
+      "    // reason: raw pointer field fixture\n"
       "    next: *Node,\n"
       "}\n"
+      "// reason: raw pointer heuristic fixture\n"
       "fn takes(p: *i32, q: *mut Node,\n"
+      "         // reason: raw pointer callback fixture\n"
       "         cb: fn(*i32, *mut Node) -> *Node) -> *Node {\n"
       "    i32 a = 1 * 2;\n"
       "    i32 b = *p;\n"
@@ -1103,7 +1257,8 @@ static void test_audit_raw_ptr_heuristics(void) {
     if (json != NULL) {
       /* 8 genuine raw pointer types in type positions; no deref/mul hits. */
       CHECK(strstr(json, "\"summary\":{\"unchecked\":0,\"extern\":0,"
-                         "\"raw_ptr\":8,\"waivers\":0}") != NULL);
+                         "\"raw_ptr\":8,\"inline_asm\":0,\"ffi\":0,"
+                         "\"runtime\":0,\"waivers\":0,\"apis\":0}") != NULL);
       CHECK(count_substr(json, "\"kind\":\"raw_ptr\"") == 8);
       CHECK(strstr(json, "\"detail\":\"*mut Node\"") != NULL);
       CHECK(strstr(json, "\"detail\":\"*Node\"") != NULL);
@@ -1116,7 +1271,9 @@ static void test_audit_raw_ptr_heuristics(void) {
   }
 
   const char *chain =
+      "// reason: raw pointer heuristic fixture\n"
       "fn chains(p: **Node, q: **mut i32) -> *fn(i32) -> i32;\n"
+      "// reason: raw pointer generic fixture\n"
       "fn generic(b: buf[*Node]) -> i32 {\n"
       "    i32 x = arr[*Ptr];\n"
       "    return x;\n"
@@ -1132,7 +1289,8 @@ static void test_audit_raw_ptr_heuristics(void) {
     if (json != NULL) {
       /* **Node, **mut i32, *fn, and buf[*Node] count; arr[*Ptr] does not. */
       CHECK(strstr(json, "\"summary\":{\"unchecked\":0,\"extern\":0,"
-                         "\"raw_ptr\":4,\"waivers\":0}") != NULL);
+                         "\"raw_ptr\":4,\"inline_asm\":0,\"ffi\":0,"
+                         "\"runtime\":0,\"waivers\":0,\"apis\":0}") != NULL);
       CHECK(strstr(json, "\"detail\":\"**Node\"") != NULL);
       CHECK(strstr(json, "\"detail\":\"**mut i32\"") != NULL);
       CHECK(strstr(json, "\"detail\":\"*fn\"") != NULL);
@@ -1145,6 +1303,307 @@ static void test_audit_raw_ptr_heuristics(void) {
   lang_audit_policy_free(&policy);
 }
 
+
+static void test_audit_waiver_binding_and_inventory(void) {
+  Cap cap;
+  char *json = NULL;
+  LangAuditPolicy policy;
+  lang_audit_policy_init(&policy);
+
+  /* Registry waiver binds to a deterministic site ID. */
+  const char *unchecked_src =
+      "fn f() -> i32 {\n"
+      "    unchecked {\n"
+      "        return 1;\n"
+      "    }\n"
+      "}\n";
+  char *src_path = make_temp_from(unchecked_src, strlen(unchecked_src));
+  CHECK(src_path != NULL);
+  const char *good_reg =
+      "{\"fn.f.unchecked.0\":\"reviewed invariant covered by test_binding\"}";
+  char *reg_path = make_temp_from(good_reg, strlen(good_reg));
+  CHECK(reg_path != NULL);
+  if (src_path != NULL && reg_path != NULL) {
+    CHECK(lang_audit_policy_set_waivers_file(&policy, reg_path) == 0);
+    CHECK(cap_begin(&cap, STDOUT_FILENO));
+    int rc = lang_audit_file_with_policy(src_path, 1, &policy);
+    json = cap_end(&cap);
+    CHECK(rc == 0);
+    CHECK(json != NULL && strstr(json, "\"ok\":true") != NULL);
+    CHECK(json != NULL && strstr(json, "\"id\":\"fn.f.unchecked.0\"") != NULL);
+    CHECK(json != NULL &&
+          strstr(json, "reviewed invariant covered by test_binding") != NULL);
+    free(json);
+    lang_audit_policy_free(&policy);
+
+    /* Missing registry entry leaves the unchecked site unjustified. */
+    lang_audit_policy_init(&policy);
+    CHECK(cap_begin(&cap, STDOUT_FILENO));
+    rc = lang_audit_file_with_policy(src_path, 1, &policy);
+    json = cap_end(&cap);
+    CHECK(rc == 1);
+    CHECK(json != NULL && strstr(json, "\"justified\":false") != NULL);
+    CHECK(json != NULL && strstr(json, "E0346") != NULL);
+    free(json);
+
+    /* Duplicate registry IDs fail closed at load (exit 2). */
+    const char *dup_reg =
+        "{\"fn.f.unchecked.0\":\"one\",\"fn.f.unchecked.0\":\"two\"}";
+    char *dup_path = make_temp_from(dup_reg, strlen(dup_reg));
+    CHECK(dup_path != NULL);
+    if (dup_path != NULL) {
+      lang_audit_policy_init(&policy);
+      CHECK(lang_audit_policy_set_waivers_file(&policy, dup_path) == 0);
+      CHECK(cap_begin(&cap, STDOUT_FILENO));
+      rc = lang_audit_file_with_policy(src_path, 1, &policy);
+      json = cap_end(&cap);
+      CHECK(rc == 2);
+      CHECK(json != NULL && strstr(json, "duplicate waiver ID") != NULL);
+      CHECK(json != NULL && strstr(json, "\"E0346\"") != NULL);
+      free(json);
+      lang_audit_policy_free(&policy);
+      unlink(dup_path);
+      free(dup_path);
+    }
+
+    /* Blanket/wildcard waiver IDs are rejected. */
+    const char *wild_reg = "{\"fn.*\":\"too broad\"}";
+    char *wild_path = make_temp_from(wild_reg, strlen(wild_reg));
+    CHECK(wild_path != NULL);
+    if (wild_path != NULL) {
+      lang_audit_policy_init(&policy);
+      CHECK(lang_audit_policy_set_waivers_file(&policy, wild_path) == 0);
+      CHECK(cap_begin(&cap, STDOUT_FILENO));
+      rc = lang_audit_file_with_policy(src_path, 1, &policy);
+      json = cap_end(&cap);
+      CHECK(rc == 2);
+      CHECK(json != NULL && strstr(json, "blanket/wildcard") != NULL);
+      free(json);
+      lang_audit_policy_free(&policy);
+      unlink(wild_path);
+      free(wild_path);
+    }
+
+    /* Unknown/stale registry IDs fail closed with E0346. */
+    const char *stale_reg = "{\"fn.missing.unchecked.0\":\"stale\"}";
+    char *stale_path = make_temp_from(stale_reg, strlen(stale_reg));
+    CHECK(stale_path != NULL);
+    if (stale_path != NULL) {
+      lang_audit_policy_init(&policy);
+      CHECK(lang_audit_policy_set_waivers_file(&policy, stale_path) == 0);
+      CHECK(cap_begin(&cap, STDOUT_FILENO));
+      rc = lang_audit_file_with_policy(src_path, 1, &policy);
+      json = cap_end(&cap);
+      CHECK(rc == 1);
+      CHECK(json != NULL && strstr(json, "\"rule\":\"waiver_unknown\"") != NULL);
+      CHECK(json != NULL && strstr(json, "\"code\":\"E0346\"") != NULL);
+      free(json);
+      lang_audit_policy_free(&policy);
+      unlink(stale_path);
+      free(stale_path);
+    }
+  }
+  if (reg_path != NULL) {
+    unlink(reg_path);
+    free(reg_path);
+  }
+
+  /* Source waiver ID must match its site ID; mismatches and duplicates fail. */
+  const char *bad_src =
+      "fn g() {\n"
+      "    // waiver: fn.wrong.unchecked.0 reason\n"
+      "    unchecked { i32 x = 1; }\n"
+      "    // waiver: fn.g.dup reason\n"
+      "    // waiver: fn.g.dup reason\n"
+      "    unchecked { i32 y = 2; }\n"
+      "}\n";
+  char *bad_path = make_temp_from(bad_src, strlen(bad_src));
+  CHECK(bad_path != NULL);
+  if (bad_path != NULL) {
+    lang_audit_policy_init(&policy);
+    CHECK(cap_begin(&cap, STDOUT_FILENO));
+    int rc = lang_audit_file_with_policy(bad_path, 1, &policy);
+    json = cap_end(&cap);
+    CHECK(rc == 1);
+    CHECK(json != NULL && strstr(json, "\"rule\":\"waiver_unbound\"") != NULL);
+    CHECK(json != NULL && strstr(json, "\"rule\":\"waiver_duplicate\"") != NULL);
+    CHECK(json != NULL && strstr(json, "\"code\":\"E0346\"") != NULL);
+    free(json);
+    lang_audit_policy_free(&policy);
+    unlink(bad_path);
+    free(bad_path);
+  }
+
+  /* New surface kinds are discovered with deterministic IDs. */
+  const char *surface =
+      "// reason: reviewed FFI layout fixture\n"
+      "@repr(c) struct P { x: i32 }\n"
+      "// reason: reviewed runtime primitive fixture\n"
+      "extern \"lang\" fn rt_probe(x: i32) -> i32;\n"
+      "// reason: reviewed inline asm fixture\n"
+      "fn asm_probe() { asm(\"nop\"); }\n";
+  char *surface_path = make_temp_from(surface, strlen(surface));
+  CHECK(surface_path != NULL);
+  if (surface_path != NULL) {
+    lang_audit_policy_init(&policy);
+    CHECK(cap_begin(&cap, STDOUT_FILENO));
+    int rc = lang_audit_file_with_policy(surface_path, 1, &policy);
+    json = cap_end(&cap);
+    CHECK(rc == 0);
+    CHECK(json != NULL &&
+          strstr(json, "\"inline_asm\":1,\"ffi\":1,\"runtime\":1") != NULL);
+    CHECK(json != NULL && strstr(json, "\"rule\":") == NULL);
+    free(json);
+    lang_audit_policy_free(&policy);
+    unlink(surface_path);
+    free(surface_path);
+  }
+
+  /* Stdlib API discovery + inventory enforcement: missing entry fails. */
+  const char *api_src =
+      "pub fn wrapper() -> i32 {\n"
+      "    return os_args_count();\n"
+      "}\n";
+  char *api_path = make_temp_from(api_src, strlen(api_src));
+  CHECK(api_path != NULL);
+  const char *empty_inv = "{\"schema_version\":1,\"entries\":[]}";
+  char *inv_path = make_temp_from(empty_inv, strlen(empty_inv));
+  CHECK(inv_path != NULL);
+  if (api_path != NULL && inv_path != NULL) {
+    lang_audit_policy_init(&policy);
+    CHECK(lang_audit_policy_set_inventory_file(&policy, inv_path) == 0);
+    CHECK(cap_begin(&cap, STDOUT_FILENO));
+    int rc = lang_audit_file_with_policy(api_path, 1, &policy);
+    json = cap_end(&cap);
+    CHECK(rc == 1);
+    CHECK(json != NULL && strstr(json, "\"apis\":1") != NULL);
+    CHECK(json != NULL && strstr(json, "\"rule\":\"inventory_missing\"") != NULL);
+    CHECK(json != NULL && strstr(json, "os_args_count") != NULL);
+    free(json);
+    lang_audit_policy_free(&policy);
+
+    /* Compute the same deterministic API id as the audit tool, then build a
+     * matching audited inventory entry (reason + evidence) that passes. */
+    char api_id[512];
+    {
+      const char *norm = api_path;
+      while (norm[0] == '.' && norm[1] == '/') {
+        norm += 2;
+      }
+      size_t n = strlen(norm);
+      if (n > 5u && strcmp(norm + n - 5u, ".lore") == 0) {
+        n -= 5u;
+      }
+      size_t u = (size_t)snprintf(api_id, sizeof(api_id), "api.");
+      for (size_t i = 0; i < n && u + 2u < sizeof(api_id); i++) {
+        char c = norm[i] == '/' ? '.' : norm[i];
+        api_id[u++] = c;
+      }
+      api_id[u++] = '.';
+      (void)snprintf(api_id + u, sizeof(api_id) - u, "wrapper");
+    }
+    char inv_buf[2048];
+    (void)snprintf(inv_buf, sizeof(inv_buf),
+                   "{\"schema_version\":1,\"entries\":[{"
+                   "\"id\":\"%s\",\"status\":\"audited\","
+                   "\"reason\":\"thin wrapper over os_args_count\","
+                   "\"evidence\":\"test_audit_waiver_binding_and_inventory\"}]}",
+                   api_id);
+    char *one_path = make_temp_from(inv_buf, strlen(inv_buf));
+    CHECK(one_path != NULL);
+    if (one_path != NULL) {
+      lang_audit_policy_init(&policy);
+      CHECK(lang_audit_policy_set_inventory_file(&policy, one_path) == 0);
+      CHECK(cap_begin(&cap, STDOUT_FILENO));
+      rc = lang_audit_file_with_policy(api_path, 1, &policy);
+      json = cap_end(&cap);
+      CHECK(rc == 0);
+      CHECK(json != NULL && strstr(json, "\"ok\":true") != NULL);
+      free(json);
+      lang_audit_policy_free(&policy);
+
+      /* Waived inventory entries require a matching waiver registry entry. */
+      char waived_buf[2048];
+      (void)snprintf(waived_buf, sizeof(waived_buf),
+                     "{\"schema_version\":1,\"entries\":[{"
+                     "\"id\":\"%s\",\"status\":\"waived\","
+                     "\"reason\":\"explicit policy waiver fixture\","
+                     "\"evidence\":\"test_audit_waiver_binding_and_inventory\"}]}",
+                     api_id);
+      char *waived_path = make_temp_from(waived_buf, strlen(waived_buf));
+      CHECK(waived_path != NULL);
+      if (waived_path != NULL) {
+        lang_audit_policy_init(&policy);
+        CHECK(lang_audit_policy_set_inventory_file(&policy, waived_path) == 0);
+        CHECK(cap_begin(&cap, STDOUT_FILENO));
+        rc = lang_audit_file_with_policy(api_path, 1, &policy);
+        json = cap_end(&cap);
+        CHECK(rc == 1);
+        CHECK(json != NULL &&
+              strstr(json, "\"rule\":\"inventory_waiver_missing\"") != NULL);
+        free(json);
+        char reg_buf[1024];
+        (void)snprintf(reg_buf, sizeof(reg_buf),
+                       "{\"%s\":\"waiver reason for inventory fixture\"}",
+                       api_id);
+        char *reg2 = make_temp_from(reg_buf, strlen(reg_buf));
+        CHECK(reg2 != NULL);
+        if (reg2 != NULL) {
+          CHECK(lang_audit_policy_set_waivers_file(&policy, reg2) == 0);
+          CHECK(cap_begin(&cap, STDOUT_FILENO));
+          rc = lang_audit_file_with_policy(api_path, 1, &policy);
+          json = cap_end(&cap);
+          CHECK(rc == 0);
+          CHECK(json != NULL && strstr(json, "\"ok\":true") != NULL);
+          free(json);
+          unlink(reg2);
+          free(reg2);
+        }
+        lang_audit_policy_free(&policy);
+        unlink(waived_path);
+        free(waived_path);
+      }
+      unlink(one_path);
+      free(one_path);
+    }
+  }
+  if (api_path != NULL) {
+    unlink(api_path);
+    free(api_path);
+  }
+  if (inv_path != NULL) {
+    unlink(inv_path);
+    free(inv_path);
+  }
+
+  /* Inventory loader rejects malformed status/fields and stale entries. */
+  const char *bad_inv =
+      "{\"schema_version\":1,\"entries\":[{\"id\":\"api.nope\","
+      "\"status\":\"maybe\",\"reason\":\"\",\"evidence\":\"\"}]}";
+  char *bad_inv_path = make_temp_from(bad_inv, strlen(bad_inv));
+  CHECK(bad_inv_path != NULL);
+  if (bad_inv_path != NULL && src_path != NULL) {
+    lang_audit_policy_init(&policy);
+    CHECK(lang_audit_policy_set_inventory_file(&policy, bad_inv_path) == 0);
+    CHECK(cap_begin(&cap, STDOUT_FILENO));
+    int rc = lang_audit_file_with_policy(src_path, 1, &policy);
+    json = cap_end(&cap);
+    CHECK(rc == 1);
+    CHECK(json != NULL && strstr(json, "\"rule\":\"inventory_unknown\"") != NULL);
+    CHECK(json != NULL && strstr(json, "\"rule\":\"inventory_status\"") != NULL);
+    CHECK(json != NULL && strstr(json, "\"rule\":\"inventory_reason\"") != NULL);
+    free(json);
+    lang_audit_policy_free(&policy);
+    unlink(bad_inv_path);
+    free(bad_inv_path);
+  }
+  if (src_path != NULL) {
+    unlink(src_path);
+    free(src_path);
+  }
+  lang_audit_policy_free(&policy);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     g_fixture_dir = argv[1];
@@ -1153,9 +1612,11 @@ int main(int argc, char **argv) {
   test_doc_check();
   test_doc_reference_tree();
   test_doc_tests();
+  test_doc_check_docs_tree();
   test_audit();
   test_audit_policy();
   test_audit_raw_ptr_heuristics();
+  test_audit_waiver_binding_and_inventory();
   printf("doc/audit tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

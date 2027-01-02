@@ -1,0 +1,8 @@
+// test: generic function values must satisfy their trait bounds at instantiation
+// expect-error: E0200
+trait Show { fn show() -> i32; }
+fn need_show[T: Show](x: T) -> T { return x; }
+fn main() -> i32 {
+  fn(i32) -> i32 p = need_show;
+  return 0;
+}

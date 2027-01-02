@@ -1,0 +1,10 @@
+// test: partial move from a temporary aggregate is rejected loudly
+// expect-error: E0200
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+struct Outer { a: S }
+fn make() -> Outer { return Outer(S(1)); }
+fn main() -> i32 {
+  S s = move make().a;
+  return s.x;
+}

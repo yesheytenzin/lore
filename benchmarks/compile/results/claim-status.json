@@ -1,0 +1,51 @@
+{
+  "budgets": {
+    "file": "benchmarks/compile/scale_budgets.json",
+    "kind": "compile-scale-budgets",
+    "schema_version": 1,
+    "sha256": "db17c01d8e6b14b5d0c7927bfd5913b8e9165b9d91d331cc2afa447060567059"
+  },
+  "claimed": false,
+  "gate_requested": false,
+  "host": {
+    "cpu_count": 12,
+    "machine": "x86_64",
+    "memory_gib": 15.33,
+    "platform": "Linux-7.4.0-1-omarchy-x86_64-with-glibc2.44",
+    "processor": "unknown"
+  },
+  "host_qualified": false,
+  "kind": "compile-scale-claim-status",
+  "reasons": [
+    "host has 12 logical CPUs; qualified host requires >= 64",
+    "host has 15.330 GiB RAM; qualified host requires >= 64.000 GiB",
+    "pinned-host compile-scale gate has not been run on a qualified host"
+  ],
+  "requirements": {
+    "max_jobs_cap": 64,
+    "min_logical_cpus": 64,
+    "min_memory_gib": 64.0,
+    "required_scale": {
+      "lines_per_module": 25000,
+      "max_jobs": 64,
+      "modules": 4000,
+      "scaling_jobs": 64,
+      "target_loc": 100000000
+    },
+    "thresholds": {
+      "clean_maxrss_kb_max": 8388608.0,
+      "clean_wall_ms_max": 10000.0,
+      "import_edit_maxrss_kb_max": 8388608.0,
+      "import_edit_wall_ms_max": 500.0,
+      "incremental_maxrss_kb_max": 8388608.0,
+      "incremental_wall_ms_max": 500.0,
+      "parallel_speedup_min": 40.0,
+      "root_edit_maxrss_kb_max": 8388608.0,
+      "root_edit_wall_ms_max": 500.0,
+      "whitespace_edit_maxrss_kb_max": 8388608.0,
+      "whitespace_edit_wall_ms_max": 500.0
+    }
+  },
+  "schema_version": 1,
+  "status": "not-claimed"
+}

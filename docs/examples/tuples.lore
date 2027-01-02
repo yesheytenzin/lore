@@ -1,0 +1,12 @@
+//! Runnable documentation example for tuple types, access, equality and destructuring.
+/// ```lang-doc-test run
+/// fn swap[T, U](p: (T, U)) -> (U, T) { return (p.1, p.0); }
+/// fn main() -> i32 {
+///   (i32, bool) t = (7, true);
+///   if t.0 != 7 || !t.1 || !(t == (7, true)) { return 1; }
+///   (bool, i32) s = swap(t);
+///   if s.0 != true || s.1 != 7 { return 2; }
+///   return 0;
+/// }
+/// ```
+pub fn example_tuples() -> i32 { return 0; }

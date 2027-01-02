@@ -1,0 +1,17 @@
+lang test - run in-language tests or conformance fixtures
+
+usage: lang test [options] <file.lore>...
+       lang test [--json] [dirs...]
+
+options:
+  --json                      print schema_version 1 JSON
+  --vm, --native              select VM or native execution engine
+  --engine=vm|native          set execution engine
+  --filter SUBSTR             select tests by name substring
+  --layout=decl|compact       select aggregate layout mode
+  --list                      list selected tests
+  --changed, --all            select incremental or all tests
+  --cache-dir DIR             set test cache directory
+  --help, -h                  show this help
+
+exit codes: 0 success, 1 test failure, 2 usage error

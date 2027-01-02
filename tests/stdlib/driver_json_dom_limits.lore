@@ -1,0 +1,76 @@
+import std::json;
+import std::text;
+
+fn doubled(s: str, n: i32) -> str {
+  str out = s;
+  i32 i = 0;
+  while i < n {
+    out = str_concat(out, out);
+    i = i + 1;
+  }
+  return out;
+}
+
+fn main() -> i32 {
+  // Total DOM text bytes are bounded at 262144 while each string can reach
+  // 131072 (larger than the fixed tree's 65536 input cap).
+  json::JsonDom d = json::dom_new_array();
+  str half = doubled("a", 17);
+  json::JsonNodeResult a = json::dom_array_append_string(&mut d, 0, half);
+  json::JsonNodeResult b = json::dom_array_append_string(&mut d, 0, half);
+  json::JsonNodeResult c = json::dom_array_append_string(&mut d, 0, "x");
+  print_bool(a.ok);
+  print_str(" ");
+  print_bool(b.ok);
+  print_str(" ");
+  print_bool(c.ok);
+  print_str(" ");
+  print_i32(c.code);
+  print_str(" ");
+  print_i32(json::dom_node_count(&d));
+  print_str(" ");
+  print_i32(json::dom_chunk_count(&d));
+  print_nl();
+  json::dom_free(d);
+
+  // Oversized single strings fail with JSON_ERR_SIZE and zero-node create.
+  str big = str_concat(doubled("b", 17), "b");
+  json::JsonDomResult bs = json::dom_new_string(big);
+  print_bool(bs.ok);
+  print_str(" ");
+  print_i32(bs.code);
+  print_str(" ");
+  print_i32(json::dom_node_count(&bs.value));
+  print_nl();
+  json::dom_free(bs.value);
+  json::JsonDom ar = json::dom_new_array();
+  json::JsonNodeResult ba = json::dom_array_append_string(&mut ar, 0, big);
+  print_bool(ba.ok);
+  print_str(" ");
+  print_i32(ba.code);
+  print_nl();
+  json::dom_free(ar);
+
+  // Input length limit for non-streaming DOM parse (262144 bytes).
+  str over = str_concat(doubled(" ", 18), " ");
+  json::JsonDomResult ov = json::dom_parse(over);
+  print_bool(ov.ok);
+  print_str(" ");
+  print_i32(ov.code);
+  print_str(" ");
+  print_i32(ov.offset);
+  print_nl();
+  json::dom_free(ov.value);
+
+  // Moderately large valid string builder roundtrip stays deterministic.
+  str mid = doubled("z", 12);
+  json::JsonDomResult ms = json::dom_new_string(mid);
+  assert(ms.ok);
+  json::JsonStringResult ex = json::dom_extract_string(&ms.value, 0);
+  print_bool(ex.ok);
+  print_str(" ");
+  print_i32(str_len(ex.value) as i32);
+  print_nl();
+  json::dom_free(ms.value);
+  return 0;
+}

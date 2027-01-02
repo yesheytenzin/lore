@@ -1,0 +1,32 @@
+import std::os;
+extern "lang" fn print_u64(x: u64);
+extern "lang" fn print_nl();
+
+fn parse_u64(s: str) -> u64 {
+  u64 v = 0u64;
+  usize i = 0usize;
+  usize n = str_len(s);
+  while (i < n) {
+    u8 c = s[i];
+    v = v * 10u64 + ((c as u64) - 48u64);
+    i = i + 1usize;
+  }
+  return v;
+}
+
+fn main() -> i32 {
+  u64 a = parse_u64(os::arg(1));
+  u64 n = parse_u64(os::arg(2));
+  u64 x = a;
+  u64 h = 2166136261u64;
+  u64 i = 0u64;
+  while (i < n) {
+    x = (x * 1103515245u64 + 12345u64) % 2147483647u64;
+    u64 b = x & 255u64;
+    h = ((h ^ b) * 16777619u64) & 4294967295u64;
+    i = i + 1u64;
+  }
+  print_u64(h);
+  print_nl();
+  return 0;
+}

@@ -1,0 +1,5 @@
+// test: @derive(Copy) rejects non-Copy fields with a field span
+// expect-error: E0200
+@derive(Copy)
+struct S { name: str }
+fn main() -> i32 { return 0; }

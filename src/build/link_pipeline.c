@@ -59,10 +59,12 @@
 #define LP_ELF_SHDR_SIZE 64u
 #define LP_ELF_SYM_SIZE 24u
 #define LP_ELF_RELA_SIZE 24u
+#define LP_ELF_REL_SIZE 16u
 #define LP_ET_REL 1u
 #define LP_ET_DYN 3u
 #define LP_EM_X86_64 62u
 #define LP_EM_AARCH64 183u
+#define LP_EM_RISCV 243u
 #define LP_PT_LOAD 1u
 #define LP_PT_DYNAMIC 2u
 #define LP_DT_NULL 0u
@@ -81,6 +83,8 @@
 #define LP_SHT_RELA 4u
 #define LP_SHT_NOBITS 8u
 #define LP_SHT_REL 9u
+#define LP_SHT_INIT_ARRAY 14u
+#define LP_SHT_FINI_ARRAY 15u
 #define LP_SHT_GNU_VERDEF 0x6ffffffdu
 #define LP_SHT_GNU_VERNEED 0x6ffffffeu
 #define LP_SHT_GNU_VERSYM 0x6fffffffu
@@ -93,6 +97,7 @@
 #define LP_STB_WEAK 2u
 #define LP_STB_GNU_UNIQUE 10u
 #define LP_STT_SECTION 3u
+#define LP_STT_GNU_IFUNC 10u
 #define LP_R_X86_64_NONE 0u
 #define LP_R_X86_64_64 1u
 #define LP_R_X86_64_PC32 2u
@@ -206,6 +211,69 @@
 #define LP_R_AARCH64_ADR_GOT_PAGE 311u
 #define LP_R_AARCH64_LD64_GOT_LO12_NC 312u
 #define LP_R_AARCH64_LD64_GOTPAGE_LO15 313u
+/* RISC-V relocation types used by preflight bounds checks. */
+#define LP_R_RISCV_NONE 0u
+#define LP_R_RISCV_32 1u
+#define LP_R_RISCV_64 2u
+#define LP_R_RISCV_RELATIVE 3u
+#define LP_R_RISCV_COPY 4u
+#define LP_R_RISCV_JUMP_SLOT 5u
+#define LP_R_RISCV_TLS_DTPMOD32 6u
+#define LP_R_RISCV_TLS_DTPMOD64 7u
+#define LP_R_RISCV_TLS_DTPREL32 8u
+#define LP_R_RISCV_TLS_DTPREL64 9u
+#define LP_R_RISCV_TLS_TPREL32 10u
+#define LP_R_RISCV_TLS_TPREL64 11u
+#define LP_R_RISCV_TLSDESC 12u
+#define LP_R_RISCV_BRANCH 16u
+#define LP_R_RISCV_JAL 17u
+#define LP_R_RISCV_CALL 18u
+#define LP_R_RISCV_CALL_PLT 19u
+#define LP_R_RISCV_GOT_HI20 20u
+#define LP_R_RISCV_TLS_GOT_HI20 21u
+#define LP_R_RISCV_TLS_GD_HI20 22u
+#define LP_R_RISCV_PCREL_HI20 23u
+#define LP_R_RISCV_PCREL_LO12_I 24u
+#define LP_R_RISCV_PCREL_LO12_S 25u
+#define LP_R_RISCV_HI20 26u
+#define LP_R_RISCV_LO12_I 27u
+#define LP_R_RISCV_LO12_S 28u
+#define LP_R_RISCV_TPREL_HI20 29u
+#define LP_R_RISCV_TPREL_LO12_I 30u
+#define LP_R_RISCV_TPREL_LO12_S 31u
+#define LP_R_RISCV_TPREL_ADD 32u
+#define LP_R_RISCV_ADD8 33u
+#define LP_R_RISCV_ADD16 34u
+#define LP_R_RISCV_ADD32 35u
+#define LP_R_RISCV_ADD64 36u
+#define LP_R_RISCV_SUB8 37u
+#define LP_R_RISCV_SUB16 38u
+#define LP_R_RISCV_SUB32 39u
+#define LP_R_RISCV_SUB64 40u
+#define LP_R_RISCV_GOT32_PCREL 41u
+#define LP_R_RISCV_ALIGN 43u
+#define LP_R_RISCV_RVC_BRANCH 44u
+#define LP_R_RISCV_RVC_JUMP 45u
+#define LP_R_RISCV_RVC_LUI 46u
+#define LP_R_RISCV_GPREL_I 47u
+#define LP_R_RISCV_GPREL_S 48u
+#define LP_R_RISCV_TPREL_I 49u
+#define LP_R_RISCV_TPREL_S 50u
+#define LP_R_RISCV_RELAX 51u
+#define LP_R_RISCV_SUB6 52u
+#define LP_R_RISCV_SET6 53u
+#define LP_R_RISCV_SET8 54u
+#define LP_R_RISCV_SET16 55u
+#define LP_R_RISCV_SET32 56u
+#define LP_R_RISCV_32_PCREL 57u
+#define LP_R_RISCV_IRELATIVE 58u
+#define LP_R_RISCV_PLT32 59u
+#define LP_R_RISCV_SET_ULEB128 60u
+#define LP_R_RISCV_SUB_ULEB128 61u
+#define LP_R_RISCV_TLSDESC_HI20 62u
+#define LP_R_RISCV_TLSDESC_LOAD_LO12 63u
+#define LP_R_RISCV_TLSDESC_ADD_LO12 64u
+#define LP_R_RISCV_TLSDESC_CALL 65u
 #define LP_KNOWN_OPTIONS \
     ((unsigned)(LANG_LINK_OPT_SECTION_TABLE | \
                 LANG_LINK_OPT_SYMBOL_TABLE | LANG_LINK_OPT_DEBUG_LINE))
@@ -276,7 +344,7 @@ const char *lang_link_error_message(int code) {
     case LANG_LINK_ERR_TOO_LARGE:
         return "output image or input exceeds size limits";
     case LANG_LINK_ERR_BAD_ELF:
-        return "malformed ELF64 x86-64 relocatable object";
+        return "malformed ELF64 relocatable object";
     case LANG_LINK_ERR_UNSUPPORTED:
         return "unsupported ELF or relocation construct";
     case LANG_LINK_ERR_UNDEFINED:
@@ -452,6 +520,17 @@ static int lp_validate_options(const LangLinkOptions *opts) {
                      "invalid output kind %d (expected executable, "
                      "relocatable, pie, shared, dynamic or dynamic-pie)",
                      opts->output_kind);
+        return LANG_LINK_ERR_INVALID;
+    }
+    if (opts->target_machine != LANG_LINK_MACHINE_ANY &&
+        opts->target_machine != LANG_LINK_MACHINE_X86_64 &&
+        opts->target_machine != LANG_LINK_MACHINE_AARCH64 &&
+        opts->target_machine != LANG_LINK_MACHINE_RISCV64) {
+        lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_INVALID,
+                     SIZE_MAX, NULL,
+                     "invalid target machine %d (expected 0, 62 x86-64, "
+                     "183 AArch64, or 243 RISC-V)",
+                     opts->target_machine);
         return LANG_LINK_ERR_INVALID;
     }
     if ((opts->output_kind == LANG_LINK_OUTPUT_PIE ||
@@ -671,6 +750,9 @@ static int lp_section_group(const char *name, uint32_t type) {
     if (type == LP_SHT_NOBITS && lp_name_matches(name, ".tbss")) {
         return LP_GRP_TBSS;
     }
+    if (type == LP_SHT_INIT_ARRAY || type == LP_SHT_FINI_ARRAY) {
+        return LP_GRP_DATA;
+    }
     if (type == LP_SHT_PROGBITS) {
         if (lp_name_matches(name, ".text")) {
             return LP_GRP_TEXT;
@@ -678,7 +760,11 @@ static int lp_section_group(const char *name, uint32_t type) {
         if (lp_name_matches(name, ".rodata")) {
             return LP_GRP_RODATA;
         }
-        if (lp_name_matches(name, ".data")) {
+        if (lp_name_matches(name, ".data") ||
+            lp_name_matches(name, ".init_array") ||
+            lp_name_matches(name, ".fini_array") ||
+            lp_name_matches(name, ".ctors") ||
+            lp_name_matches(name, ".dtors")) {
             return LP_GRP_DATA;
         }
     }
@@ -818,9 +904,86 @@ static uint64_t lp_reloc_width_arm64(uint32_t type) {
     }
 }
 
+static uint64_t lp_reloc_width_riscv(uint32_t type) {
+    switch (type) {
+    case LP_R_RISCV_NONE:
+    case LP_R_RISCV_RELAX:
+    case LP_R_RISCV_ALIGN:
+    case LP_R_RISCV_TPREL_ADD:
+    case LP_R_RISCV_SET_ULEB128:
+    case LP_R_RISCV_SUB_ULEB128:
+        return 0u;
+    case LP_R_RISCV_ADD8:
+    case LP_R_RISCV_SUB8:
+    case LP_R_RISCV_SET8:
+    case LP_R_RISCV_SUB6:
+    case LP_R_RISCV_SET6:
+        return 1u;
+    case LP_R_RISCV_ADD16:
+    case LP_R_RISCV_SUB16:
+    case LP_R_RISCV_SET16:
+    case LP_R_RISCV_RVC_BRANCH:
+    case LP_R_RISCV_RVC_JUMP:
+    case LP_R_RISCV_RVC_LUI:
+        return 2u;
+    case LP_R_RISCV_32:
+    case LP_R_RISCV_BRANCH:
+    case LP_R_RISCV_JAL:
+    case LP_R_RISCV_GOT_HI20:
+    case LP_R_RISCV_TLS_GOT_HI20:
+    case LP_R_RISCV_TLS_GD_HI20:
+    case LP_R_RISCV_PCREL_HI20:
+    case LP_R_RISCV_PCREL_LO12_I:
+    case LP_R_RISCV_PCREL_LO12_S:
+    case LP_R_RISCV_HI20:
+    case LP_R_RISCV_LO12_I:
+    case LP_R_RISCV_LO12_S:
+    case LP_R_RISCV_TPREL_HI20:
+    case LP_R_RISCV_TPREL_LO12_I:
+    case LP_R_RISCV_TPREL_LO12_S:
+    case LP_R_RISCV_ADD32:
+    case LP_R_RISCV_SUB32:
+    case LP_R_RISCV_GOT32_PCREL:
+    case LP_R_RISCV_GPREL_I:
+    case LP_R_RISCV_GPREL_S:
+    case LP_R_RISCV_TPREL_I:
+    case LP_R_RISCV_TPREL_S:
+    case LP_R_RISCV_SET32:
+    case LP_R_RISCV_32_PCREL:
+    case LP_R_RISCV_PLT32:
+    case LP_R_RISCV_TLSDESC_HI20:
+    case LP_R_RISCV_TLSDESC_LOAD_LO12:
+    case LP_R_RISCV_TLSDESC_ADD_LO12:
+    case LP_R_RISCV_TLSDESC_CALL:
+        return 4u;
+    case LP_R_RISCV_64:
+    case LP_R_RISCV_RELATIVE:
+    case LP_R_RISCV_JUMP_SLOT:
+    case LP_R_RISCV_TLS_DTPMOD32:
+    case LP_R_RISCV_TLS_DTPMOD64:
+    case LP_R_RISCV_TLS_DTPREL32:
+    case LP_R_RISCV_TLS_DTPREL64:
+    case LP_R_RISCV_TLS_TPREL32:
+    case LP_R_RISCV_TLS_TPREL64:
+    case LP_R_RISCV_TLSDESC:
+    case LP_R_RISCV_ADD64:
+    case LP_R_RISCV_SUB64:
+    case LP_R_RISCV_IRELATIVE:
+    case LP_R_RISCV_CALL:
+    case LP_R_RISCV_CALL_PLT:
+    case LP_R_RISCV_COPY:
+        return 8u;
+    default:
+        return 0u;
+    }
+}
+
 static uint64_t lp_reloc_width(uint16_t machine, uint32_t type) {
     if (machine == (uint16_t)LP_EM_AARCH64) {
         return lp_reloc_width_arm64(type);
+    }
+    if (machine == (uint16_t)LP_EM_RISCV) {
+        return lp_reloc_width_riscv(type);
     }
     return lp_reloc_width_x86(type);
 }
@@ -963,11 +1126,12 @@ static int lp_preflight_parse(const LangLinkInput *in, size_t index,
     }
     uint16_t e_machine = lp_rd16(data + 18);
     if (e_machine != (uint16_t)LP_EM_X86_64 &&
-        e_machine != (uint16_t)LP_EM_AARCH64) {
+        e_machine != (uint16_t)LP_EM_AARCH64 &&
+        e_machine != (uint16_t)LP_EM_RISCV) {
         lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_UNSUPPORTED,
                      index, name,
-                     "expected an x86-64 object or AArch64 object "
-                     "(e_machine %u)",
+                     "expected an x86-64 object or AArch64 object or "
+                     "RISC-V 64 object (e_machine %u)",
                      (unsigned)e_machine);
         return LANG_LINK_ERR_UNSUPPORTED;
     }
@@ -1161,6 +1325,16 @@ static int lp_preflight_parse(const LangLinkInput *in, size_t index,
                              s, sym_name, (unsigned)bind);
                 return LANG_LINK_ERR_UNSUPPORTED;
             }
+            uint8_t stype = (uint8_t)(info & 0x0fu);
+            if (stype == (uint8_t)LP_STT_GNU_IFUNC) {
+                lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                             LANG_LINK_ERR_UNSUPPORTED, index, name,
+                             "symbol #%zu ('%s') has unsupported type "
+                             "STT_GNU_IFUNC (%u); indirect functions are "
+                             "not supported",
+                             s, sym_name, (unsigned)stype);
+                return LANG_LINK_ERR_UNSUPPORTED;
+            }
             if (shndx == (uint16_t)LP_SHN_COMMON) {
                 int skipped_unnamed =
                     bind != (uint8_t)LP_STB_LOCAL && sym_name[0] == '\0';
@@ -1237,27 +1411,17 @@ static int lp_preflight_relocations(const LpObject *obj,
                          "malformed section header #%u", i);
             return LANG_LINK_ERR_BAD_ELF;
         }
-        if (sh.type == (uint32_t)LP_SHT_REL) {
-            if (sh.info > 0u && sh.info < obj->shnum) {
-                LpShdr target_sh;
-                const char *target_name = "";
-                if (lp_shdr_at(obj, sh.info, &target_sh) == LANG_LINK_OK &&
-                    lp_section_name(obj, &target_sh, &target_name) ==
-                        LANG_LINK_OK &&
-                    lp_section_group(target_name, target_sh.type) >= 0) {
-                    lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
-                                 LANG_LINK_ERR_UNSUPPORTED, obj->index,
-                                 obj->name,
-                                 "relocation section '%s' uses SHT_REL; only "
-                                 "SHT_RELA is supported",
-                                 sec_name);
-                    return LANG_LINK_ERR_UNSUPPORTED;
-                }
-            }
+        int is_rel = sh.type == (uint32_t)LP_SHT_REL;
+        if (!is_rel && sh.type != (uint32_t)LP_SHT_RELA) {
             continue;
         }
-        if (sh.type != (uint32_t)LP_SHT_RELA) {
-            continue;
+        if (is_rel && obj->machine == (uint16_t)LP_EM_RISCV) {
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_UNSUPPORTED, obj->index, obj->name,
+                         "RISC-V relocation section '%s' uses SHT_REL; "
+                         "RISC-V requires SHT_RELA",
+                         sec_name);
+            return LANG_LINK_ERR_UNSUPPORTED;
         }
         if (sh.info == 0u || sh.info >= obj->shnum) {
             lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
@@ -1297,17 +1461,19 @@ static int lp_preflight_relocations(const LpObject *obj,
                          sec_name);
             return LANG_LINK_ERR_BAD_ELF;
         }
-        if (sh.entsize != (uint64_t)LP_ELF_RELA_SIZE) {
+        uint64_t rel_ent = is_rel ? (uint64_t)LP_ELF_REL_SIZE
+                                  : (uint64_t)LP_ELF_RELA_SIZE;
+        if (sh.entsize != rel_ent) {
             lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
                          obj->index, obj->name,
-                         "relocation section '%s' entry size %llu is not %u",
+                         "relocation section '%s' entry size %llu is not %llu",
                          sec_name, (unsigned long long)sh.entsize,
-                         LP_ELF_RELA_SIZE);
+                         (unsigned long long)rel_ent);
             return LANG_LINK_ERR_BAD_ELF;
         }
         if (sh.offset > (uint64_t)obj->size ||
             sh.size > (uint64_t)obj->size - sh.offset ||
-            (sh.size % (uint64_t)LP_ELF_RELA_SIZE) != 0u) {
+            (sh.size % rel_ent) != 0u) {
             lp_diag_emit(opts, LANG_LINK_DIAG_ERROR, LANG_LINK_ERR_BAD_ELF,
                          obj->index, obj->name,
                          "relocation section '%s' is outside the file or "
@@ -1315,10 +1481,10 @@ static int lp_preflight_relocations(const LpObject *obj,
                          sec_name);
             return LANG_LINK_ERR_BAD_ELF;
         }
-        size_t count = (size_t)(sh.size / (uint64_t)LP_ELF_RELA_SIZE);
+        size_t count = (size_t)(sh.size / rel_ent);
         for (size_t r = 0u; r < count; r++) {
             const uint8_t *p = obj->data + (size_t)sh.offset +
-                               r * (size_t)LP_ELF_RELA_SIZE;
+                               r * (size_t)rel_ent;
             uint64_t r_offset = lp_rd64(p);
             uint64_t r_info = lp_rd64(p + 8);
             uint32_t sym_idx = (uint32_t)(r_info >> 32);
@@ -1520,6 +1686,14 @@ static int lp_collect_symbols(const LangLinkInput *inputs,
                 }
             }
             if (name[0] == '\0') {
+                continue;
+            }
+            /* GNU as emits an undefined strong `_GLOBAL_OFFSET_TABLE_`
+             * pseudo-symbol whenever a GOT relocation is present.  The
+             * relocation itself names its target symbol (and the static
+             * linker materializes GOT slots directly), so the pseudo-symbol
+             * is not a real unresolved reference. */
+            if (strcmp(name, "_GLOBAL_OFFSET_TABLE_") == 0) {
                 continue;
             }
             size_t idx = 0u;
@@ -1724,8 +1898,13 @@ static void lp_diag_unsupported_relocs(const LangLinkOptions *opts,
         const LpObject *obj = &views[oi];
         for (uint32_t i = 1u; i < obj->shnum; i++) {
             LpShdr sh;
-            if (lp_shdr_at(obj, i, &sh) != LANG_LINK_OK ||
-                sh.type != (uint32_t)LP_SHT_RELA) {
+            int is_rel = 0;
+            if (lp_shdr_at(obj, i, &sh) != LANG_LINK_OK) {
+                continue;
+            }
+            if (sh.type == (uint32_t)LP_SHT_REL) {
+                is_rel = 1;
+            } else if (sh.type != (uint32_t)LP_SHT_RELA) {
                 continue;
             }
             if (sh.offset > (uint64_t)obj->size ||
@@ -1748,11 +1927,12 @@ static void lp_diag_unsupported_relocs(const LangLinkOptions *opts,
             if (lp_section_name(obj, &sh, &sec_name) != LANG_LINK_OK) {
                 continue;
             }
-            size_t entries =
-                (size_t)(sh.size / (uint64_t)LP_ELF_RELA_SIZE);
+            uint64_t rel_ent = is_rel ? (uint64_t)LP_ELF_REL_SIZE
+                                      : (uint64_t)LP_ELF_RELA_SIZE;
+            size_t entries = (size_t)(sh.size / rel_ent);
             for (size_t r = 0u; r < entries; r++) {
                 const uint8_t *p = obj->data + (size_t)sh.offset +
-                                   r * (size_t)LP_ELF_RELA_SIZE;
+                                   r * (size_t)rel_ent;
                 uint64_t r_offset = lp_rd64(p);
                 uint64_t r_info = lp_rd64(p + 8);
                 uint32_t type = (uint32_t)(r_info & 0xffffffffu);
@@ -1993,7 +2173,8 @@ static int lp_view_init_quiet(const uint8_t *data, size_t size,
     uint16_t machine = lp_rd16(data + 18);
     if (lp_rd16(data + 16) != (uint16_t)LP_ET_REL ||
         (machine != (uint16_t)LP_EM_X86_64 &&
-         machine != (uint16_t)LP_EM_AARCH64) ||
+         machine != (uint16_t)LP_EM_AARCH64 &&
+         machine != (uint16_t)LP_EM_RISCV) ||
         lp_rd32(data + 20) != 1u ||
         lp_rd16(data + 52) != (uint16_t)LP_ELF_HDR_SIZE) {
         return -1;
@@ -2890,9 +3071,12 @@ fail:
 static const char *lp_reloc_name(const LpObject *views, size_t count,
                                   size_t oi, uint32_t type) {
     int machine = ELF_EXEC_MACHINE_X86_64;
-    if (oi < count && views != NULL && views[oi].machine ==
-                                         (uint16_t)LP_EM_AARCH64) {
+    if (oi < count && views != NULL &&
+        views[oi].machine == (uint16_t)LP_EM_AARCH64) {
         machine = ELF_EXEC_MACHINE_AARCH64;
+    } else if (oi < count && views != NULL &&
+               views[oi].machine == (uint16_t)LP_EM_RISCV) {
+        machine = ELF_EXEC_MACHINE_RISCV64;
     }
     return elf_reloc_type_name_for_machine(machine, type);
 }
@@ -2959,6 +3143,10 @@ static void lp_diag_unsupported_info(const LangLinkOptions *opts,
         uint32_t t = info->reloc_type;
         if (views[oi].machine == (uint16_t)LP_EM_AARCH64) {
             is_tls = (t >= 541u && t <= 573u);
+        } else if (views[oi].machine == (uint16_t)LP_EM_RISCV) {
+            is_tls = ((t >= 6u && t <= 12u) || t == 21u || t == 22u ||
+                      (t >= 29u && t <= 32u) ||
+                      (t >= 62u && t <= 65u));
         } else {
             is_tls = ((t >= 16u && t <= 23u) ||
                       (t >= 34u && t <= 36u));
@@ -4638,6 +4826,30 @@ static int lp_link_objects_core(const LangLinkInput *objects,
             lp_resolved_free(&resolved);
             return rc;
         }
+        if (opts->target_machine != LANG_LINK_MACHINE_ANY &&
+            views[i].machine != (uint16_t)opts->target_machine) {
+            const char *want = opts->target_machine ==
+                                       LANG_LINK_MACHINE_AARCH64
+                                   ? "AArch64"
+                                   : (opts->target_machine ==
+                                              LANG_LINK_MACHINE_RISCV64
+                                          ? "RISC-V 64"
+                                          : "x86-64");
+            const char *got = views[i].machine ==
+                                      LANG_LINK_MACHINE_AARCH64
+                                  ? "AArch64"
+                                  : (views[i].machine ==
+                                             LANG_LINK_MACHINE_RISCV64
+                                         ? "RISC-V 64"
+                                         : "x86-64");
+            lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
+                         LANG_LINK_ERR_UNSUPPORTED, i, inputs[i].name,
+                         "input object is %s but --target requires %s", got,
+                         want);
+            free(views);
+            lp_resolved_free(&resolved);
+            return LANG_LINK_ERR_UNSUPPORTED;
+        }
     }
     for (size_t i = 0u; i < input_count; i++) {
         rc = lp_check_symbol_versioning(&views[i], i, opts);
@@ -4653,8 +4865,8 @@ static int lp_link_objects_core(const LangLinkInput *objects,
             if (views[i].machine != first_machine) {
                 lp_diag_emit(opts, LANG_LINK_DIAG_ERROR,
                              LANG_LINK_ERR_UNSUPPORTED, i, inputs[i].name,
-                             "cannot mix x86-64 and AArch64 input objects in "
-                             "one link");
+                             "cannot mix x86-64 and AArch64 or RISC-V 64 "
+                             "input objects in one link");
                 free(views);
                 lp_resolved_free(&resolved);
                 return LANG_LINK_ERR_UNSUPPORTED;

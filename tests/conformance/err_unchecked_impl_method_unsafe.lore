@@ -1,0 +1,8 @@
+// test: unchecked impl does not unlock unsafe operations in method bodies
+// expect-error: E0207
+trait Worker: Send { fn work() -> i32; }
+struct Holder { p: ptr[i32] }
+unchecked "Send opt-in for holder" requires 1 == 1 impl Worker for Holder {
+  fn work() -> i32 { return *self.p; }
+}
+fn main() -> i32 { return 0; }

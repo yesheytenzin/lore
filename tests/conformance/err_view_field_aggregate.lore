@@ -1,0 +1,6 @@
+// test: view types cannot be stored in struct aggregate fields
+// expect-error: E0200
+struct S { v: view i32 }
+fn main() -> i32 {
+  return 0;
+}

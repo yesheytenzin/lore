@@ -9,7 +9,19 @@ typing rules are added with each feature and linked from `features.toml`.
   `isize/usize`, `f32/f64`, `str` (UTF-8 byte string, 24-byte header with
   inline small-string ≤ 23 bytes in release layout).
 - Aggregates: structs, enums (tagged unions with niche packing where
-  possible), fixed arrays `T[N]`, tuples (planned), generic aggregate types.
+  possible), fixed arrays `T[N]`, tuples `(T1, T2, ...)`, and generic aggregate types.
+  Tuple types require at least two elements; zero-element `()` and
+  one-element `(T,)` tuples are rejected (`E0001`), and `(T)` is a
+  parenthesized type, not a tuple. Tuple elements cannot be `void` or views
+  (`E0200`). Tuple types are structural: `(i32, bool)` equals `(i32, bool)`
+  and is distinct from every nominal struct/enum and from tuples with other
+  element types or arity. Tuple elements are accessed with numeric fields
+  `.0`, `.1`, ... in declaration order. Tuples are deterministic value types
+  laid out as an ordered aggregate; `--layout=compact` preserves logical field
+  indices while compacting storage (narrow `i8/i16/u8/u16`/`bool` fields and
+  array elements may use 1/2-byte cells, packed enums may use compact scalar
+  storage, and `@repr(c)`/address-taken cells remain pinned; VM semantics are
+  layout-independent).
   Fixed arrays are first-class values: locals, parameters, copies, indexing,
   nested array/field assignment and returns are supported; mutation uses
   value semantics (copy-on-write on native, copy on assignment in the VM).
@@ -22,8 +34,46 @@ typing rules are added with each feature and linked from `features.toml`.
   `buf[T]`/`Vec[T]` (stdlib).
 - References in function signatures use borrow modes: `x: T` read borrow,
   `mut x: T` exclusive borrow, `move x: T` ownership transfer.
-- Function values: `fn(T...) -> R` (planned Phase 2+; no closures capturing
-  by reference; captures are Copy values).
+- Copy/move: a tuple is `Copy` implicitly iff every element type is `Copy`;
+  a tuple containing a linear element is linear, and any other tuple moves by
+  value (`E0301` use-after-move is enforced like other aggregates). Tuples are
+  not `Copy` when an element is `str`, a view, `Box[T]`, or another non-`Copy`
+  aggregate. Drops of tuple fields run recursively with the deterministic
+  aggregate cleanup order. Nominal structs/enums opt into `Copy` with the
+  `copy` marker or bounded `@derive(Copy)` (`§06.17`).
+- Equality: `==`/`!=` are defined for tuples whose elements are all `bool`,
+  numeric types, `str`, recursively comparable tuples, or structs/enums that
+  `@derive(Eq)` (`§06.17`); structural equality compares elements/fields in
+  declaration order. Ordering comparisons (`<`, `<=`, `>`, `>=`) and equality
+  on tuples containing non-comparable aggregates are rejected with `E0200`;
+  there is no implicit structural equality for structs, enums, or arrays
+  without `@derive(Eq)`.
+- Function values: `fn(T...) -> R` denotes a non-capturing 64-bit function
+  pointer. First-slice implementation accepts a top-level `fn` name
+  (non-generic, or generic when a concrete target function type resolves all
+  type arguments and trait bounds) as a value and supports passing, returning
+  (including function-typed returns), storing in locals, parameters,
+  constants, globals, struct/tuple fields, fixed arrays, and enum payloads
+  (including generic `Option`/`Result`), and indirect calls through any
+  expression callee of function type (bindings, struct/tuple fields, array
+  indexing/literals, and call results such as `make_fn()(x)`). Function types
+  allow at most 8 parameters; parameter and return types are `bool`, integer,
+  float, `str`, `void` (missing or explicit return), or owning aggregate
+  values: named structs/enums/tuples, fixed arrays, and generic type
+  parameters (aggregates are passed as opaque pointer-sized values, with
+  moves/drops checked by the ownership pass). Views, trait objects, raw
+  pointers, `Box`/linear values, and nested function types remain rejected
+  with `E0200`. Function handles are `Copy`, non-null, have no equality/
+  ordering operators (`E0200`), and are not `Send`/`Share` or `@derive(Eq)`
+  eligible. Closures/captures and variadic forms are rejected (`E0001`);
+  using an `extern` function as a value, a function-pointer type in an
+  `extern` signature, a `mut`/`move`-parameter function as a value, a
+  bound/path method as a value, or a generic function without a concrete
+  matching target function type is rejected (`E0200`; indirect-call
+  arity/type-argument errors are `E0201`). Indirect calls use the same value
+  ABI as direct calls on all supported backends (scalar/`str` on direct
+  RISC-V 64; aggregate payloads/enum-returning callbacks remain fail-closed
+  there because RISC-V aggregate/enum lowering is unsupported).
 - No implicit numeric conversions, no truthiness, no `null`, no implicit
   `void*`/pointer coercions.
 
@@ -55,19 +105,29 @@ deterministic at scope exit/early exit. Details in `07-memory.md` (Phase 2).
 
 ## §03.4 Effects and services
 
-Functions declare `needs { Service, ... }`; callers may only call functions
-whose requirements are a subset of their own declared needs (plus ambient
-standard capabilities if any — decided in Phase 2). `provide { Impl } { ... }`
-substitutes services at compile time for tests. Error sets/`Result`:
-`fails { E }` annotation planned; `?` propagation and explicit conversion.
+Services are declared with operation signatures (`service Clock {
+fn now() -> i64; }`, `§06.13`). Functions declare `needs { Service, ... }`;
+callers may only call functions whose requirements are a subset of their own
+declared needs plus `provide` labels. `provide { Service = Provider }`
+selects a compile-time provider implementation used to rewrite service
+operation calls in the enclosing body/test directly to provider functions;
+bare `provide { Service }` only marks the label available. Unknown services
+or providers are `E0100`; missing/unbound/conflicting providers and provider
+signature errors are `E0373`; missing call-site effects are `E0370`. Error
+sets/`Result`: `fails { E }` annotation planned; `?` propagation and explicit
+conversion are implemented for supported error shapes/generic conversions
+(`§04.9`).
 
 ## §03.5 Refinement types and contracts
 
 `type T = U where predicate;` — checked at construction/boundaries; facts
 given to the optimizer and the SMT verifier. Function contracts
-`requires`/`ensures`; loop contracts `invariant`/`decreases`. Runtime-checked
-by default in debug/test builds; statically discharged by `lang verify`
-where possible; unproved = failure in verified modules.
+`requires`/`ensures`; loop contracts `invariant`/`decreases`. Function
+contracts are runtime-checked across VM and native backends (release retains
+checks until proof elision lands) and statically discharged by `lang verify`
+where its interval/linear analysis proves them; unproved = failure in
+verified modules. Loop-contract grammar and Z3/refinement proof obligations
+remain planned (`contracts.md` §13).
 
 ## §03.6 Arity/typing rules (initial diagnostics)
 

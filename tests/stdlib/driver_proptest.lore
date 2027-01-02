@@ -33,5 +33,84 @@ fn main() -> i32 {
   print_nl();
   print_bool(proptest::sample_ascii_str(9u64, 3, 8) == s);
   print_nl();
+  print_str(format::i64_to_str(proptest::sample_i64(42u64, 0)));
+  print_nl();
+  print_u32(proptest::sample_range_u32(7u64, 3, 10u32, 20u32));
+  print_nl();
+  print_i32(str_len(proptest::sample_bytes(9u64, 2, 5)) as i32);
+  print_nl();
+  print_bool(proptest::sample_bytes(9u64, 2, 5) ==
+             proptest::sample_bytes(9u64, 2, 5));
+  print_nl();
+  print_str(format::i64_to_str(proptest::shrink_i64_at(-100i64, 2)));
+  print_nl();
+  proptest::PropStats a = proptest::stats_record_n(proptest::stats_new(), true, 2);
+  proptest::PropStats b = proptest::stats_record_n(proptest::stats_new(), false, 3);
+  print_str(proptest::stats_summary(proptest::stats_merge(a, b)));
+  print_nl();
+  print_str(format::i64_to_str(
+      proptest::sample_range_i64(11u64, 2, -5i64, 5i64)));
+  print_nl();
+  print_str(format::u64_to_str(
+      proptest::sample_range_u64(11u64, 2, 10u64, 20u64)));
+  print_nl();
+  print_bool(proptest::sample_f64_unit(11u64, 2) >= 0.0 &&
+             proptest::sample_f64_unit(11u64, 2) < 1.0);
+  print_nl();
+  proptest::ShrinkRun sr = proptest::shrink_begin_i64(100i64);
+  while !proptest::shrink_done(sr) {
+    i64 c = proptest::shrink_candidate_i64(sr);
+    sr = proptest::shrink_step(sr, c >= 5i64);
+  }
+  print_str(format::i64_to_str(proptest::shrink_current_i64(sr)));
+  print_nl();
+  print_i32(proptest::shrink_steps(sr));
+  print_nl();
+  print_str(proptest::shrink_trace(sr));
+  print_nl();
+  proptest::ShrinkRun sr2 = proptest::shrink_begin_i32(-20);
+  while !proptest::shrink_done(sr2) {
+    i32 c = proptest::shrink_candidate_i32(sr2);
+    sr2 = proptest::shrink_step(sr2, c <= -7);
+  }
+  print_i32(proptest::shrink_current_i32(sr2));
+  print_nl();
+  proptest::PropReceipt rc = proptest::receipt_new(42u64, 8);
+  i32 k = 0;
+  while k < 8 {
+    i64 v = proptest::sample_range_i64(42u64, k, -100i64, 100i64);
+    rc = proptest::receipt_record_i64(rc, v != 0i64, v);
+    k = k + 1;
+  }
+  rc = proptest::receipt_set_shrink(rc, sr);
+  print_u64(proptest::receipt_seed(rc));
+  print_nl();
+  print_i32(proptest::receipt_checks(rc));
+  print_nl();
+  print_i32(proptest::receipt_failures(rc));
+  print_nl();
+  print_bool(proptest::receipt_ok(rc));
+  print_nl();
+  print_str(proptest::receipt_summary(rc));
+  print_nl();
+  print_str(proptest::stats_receipt(7u64, st));
+  print_nl();
+  proptest::PropReceipt fr = proptest::receipt_new(42u64, 8);
+  i32 j = 0;
+  while j < 8 {
+    i64 v = proptest::sample_range_i64(42u64, j, -100i64, 100i64);
+    fr = proptest::receipt_record_i64(fr, j != 3, v);
+    j = j + 1;
+  }
+  fr = proptest::receipt_set_shrink(fr, sr);
+  print_str(proptest::receipt_summary(fr));
+  print_nl();
+  print_bool(proptest::sample_range_i64(1u64, 2, -9223372036854775807i64 - 1i64,
+                                        9223372036854775807i64) ==
+             proptest::sample_range_i64(1u64, 2, -9223372036854775807i64 - 1i64,
+                                        9223372036854775807i64));
+  print_nl();
+  print_i64(proptest::sample_range_i64(1u64, 0, 7i64, 3i64));
+  print_nl();
   return 0;
 }

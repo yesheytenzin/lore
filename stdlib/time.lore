@@ -4,11 +4,12 @@
 // No libc or timezone database is available in the freestanding native build
 // and the VM has no extern-C dispatch, so this module provides pure proleptic
 // Gregorian calendar conversions (Howard Hinnant's civil/days algorithms)
-// plus monotonic clock/sleep wrappers around `monotonic_ns`/`sleep_ns`.
-// Wall-clock epoch access, timezone conversion and calendar parsing remain
-// documented gaps in docs/stdlib.md.
+// plus monotonic clock/sleep wrappers around `monotonic_ns`/`sleep_ns`,
+// wall-clock wrappers over std::os, strict UTC date/time parsing and
+// fixed-offset RFC 3339-style formatting.
 
 import std::format;
+import std::os;
 
 /// Civil calendar date (proleptic Gregorian).
 pub struct Date {
@@ -149,8 +150,8 @@ fn pad4(x: i64) -> str {
 pub fn format_date_from_days(days: i64) -> str {
   Date d = civil_from_days(days);
   str out = pad4(d.year);
-  out = format::concat3(out, "-", pad2(d.month));
-  out = format::concat3(out, "-", pad2(d.day));
+  out = str_concat(str_concat(out, "-"), pad2(d.month));
+  out = str_concat(str_concat(out, "-"), pad2(d.day));
   return out;
 }
 
@@ -177,12 +178,12 @@ pub fn datetime_from_epoch_seconds(secs: i64) -> DateTime {
 pub fn format_datetime(secs: i64) -> str {
   DateTime dt = datetime_from_epoch_seconds(secs);
   str out = pad4(dt.year);
-  out = format::concat3(out, "-", pad2(dt.month));
-  out = format::concat3(out, "-", pad2(dt.day));
-  out = format::concat3(out, "T", pad2(dt.hour));
-  out = format::concat3(out, ":", pad2(dt.minute));
-  out = format::concat3(out, ":", pad2(dt.second));
-  return format::concat3(out, "Z", "");
+  out = str_concat(str_concat(out, "-"), pad2(dt.month));
+  out = str_concat(str_concat(out, "-"), pad2(dt.day));
+  out = str_concat(str_concat(out, "T"), pad2(dt.hour));
+  out = str_concat(str_concat(out, ":"), pad2(dt.minute));
+  out = str_concat(str_concat(out, ":"), pad2(dt.second));
+  return str_concat(str_concat(out, "Z"), "");
 }
 
 /// Current monotonic clock reading in nanoseconds (wraps `monotonic_ns`).
@@ -231,4 +232,208 @@ pub fn elapsed_since_ms(start_ns: i64) -> i64 {
 /// Sleep for `seconds` seconds (wraps `sleep_ns`).
 pub fn sleep_seconds(seconds: i64) -> bool {
   return sleep_ns(seconds * 1000000000i64);
+}
+
+
+/// True when `(year, month, day)` is a valid proleptic Gregorian date.
+pub fn is_valid_date(year: i64, month: i32, day: i32) -> bool {
+  if month < 1 || month > 12 { return false; }
+  i32 dim = days_in_month(year, month);
+  return day >= 1 && day <= dim;
+}
+
+/// True when `(hour, minute, second)` is a valid wall-clock time of day.
+pub fn is_valid_time(hour: i32, minute: i32, second: i32) -> bool {
+  return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 &&
+         second >= 0 && second <= 59;
+}
+
+/// True when all six date/time fields form a valid civil datetime.
+pub fn is_valid_datetime(year: i64, month: i32, day: i32,
+                         hour: i32, minute: i32, second: i32) -> bool {
+  return is_valid_date(year, month, day) &&
+         is_valid_time(hour, minute, second);
+}
+
+/// Unix epoch seconds for a civil date at 00:00:00 UTC.
+pub fn epoch_seconds_from_date(year: i64, month: i32, day: i32) -> i64 {
+  return days_from_civil(year, month, day) * 86400i64;
+}
+
+/// Calendar date for Unix epoch seconds (floor division into UTC days).
+pub fn date_from_epoch_seconds(secs: i64) -> Date {
+  return civil_from_days(floor_div_i64(secs, 86400i64));
+}
+
+/// Weekday (0 = Sunday .. 6 = Saturday) for a civil date.
+pub fn weekday_from_civil(year: i64, month: i32, day: i32) -> i32 {
+  return weekday_from_days(days_from_civil(year, month, day));
+}
+
+/// Short English weekday name for `weekday` (0 = Sunday .. 6 = Saturday),
+/// or "" when out of range.
+pub fn weekday_name_short(weekday: i32) -> str {
+  if weekday == 0 { return "Sun"; }
+  if weekday == 1 { return "Mon"; }
+  if weekday == 2 { return "Tue"; }
+  if weekday == 3 { return "Wed"; }
+  if weekday == 4 { return "Thu"; }
+  if weekday == 5 { return "Fri"; }
+  if weekday == 6 { return "Sat"; }
+  return "";
+}
+
+/// Format an hour/minute/second as `HH:MM:SS` (caller supplies valid fields).
+pub fn format_time(hour: i32, minute: i32, second: i32) -> str {
+  str out = pad2(hour);
+  out = str_concat(str_concat(out, ":"), pad2(minute));
+  return str_concat(str_concat(out, ":"), pad2(second));
+}
+
+/// Format a fixed UTC offset in seconds as `+HH:MM` or `-HH:MM`.
+pub fn format_offset(offset_seconds: i32) -> str {
+  i64 off = offset_seconds as i64;
+  bool neg = off < 0i64;
+  if neg { off = 0i64 - off; }
+  i64 hours = off / 3600i64;
+  i64 minutes = (off % 3600i64) / 60i64;
+  str sign = "+";
+  if neg { sign = "-"; }
+  str out = pad2(hours as i32);
+  out = str_concat(str_concat(sign, out), "");
+  return str_concat(str_concat(out, ":"), pad2(minutes as i32));
+}
+
+/// Format Unix epoch seconds with a fixed UTC offset as
+/// `YYYY-MM-DDTHH:MM:SS+HH:MM` (zero offset is `+00:00`, not `Z`).
+pub fn format_datetime_with_offset(secs: i64, offset_seconds: i32) -> str {
+  DateTime dt = datetime_from_epoch_seconds(secs + (offset_seconds as i64));
+  str out = pad4(dt.year);
+  out = str_concat(str_concat(out, "-"), pad2(dt.month));
+  out = str_concat(str_concat(out, "-"), pad2(dt.day));
+  out = str_concat(str_concat(out, "T"), pad2(dt.hour));
+  out = str_concat(str_concat(out, ":"), pad2(dt.minute));
+  out = str_concat(str_concat(out, ":"), pad2(dt.second));
+  return str_concat(str_concat(out, format_offset(offset_seconds)), "");
+}
+
+/// Result of parsing `YYYY-MM-DD`.
+pub struct ParsedDate {
+  ok: bool,
+  year: i64,
+  month: i32,
+  day: i32,
+}
+
+/// Result of parsing `YYYY-MM-DDTHH:MM:SSZ`.
+pub struct ParsedDateTime {
+  ok: bool,
+  year: i64,
+  month: i32,
+  day: i32,
+  hour: i32,
+  minute: i32,
+  second: i32,
+}
+
+fn digit_at(s: str, i: usize) -> i32 {
+  u8 b = s[i];
+  if b >= 48u8 && b <= 57u8 {
+    return b as i32 - 48;
+  }
+  return -1;
+}
+
+fn parse_fixed_i32(s: str, start: usize, count: usize) -> i32 {
+  i32 acc = 0;
+  usize i = 0usize;
+  while i < count {
+    i32 d = digit_at(s, start + i);
+    if d < 0 { return -1; }
+    acc = acc * 10 + d;
+    i = i + 1usize;
+  }
+  return acc;
+}
+
+/// Strictly parse a `YYYY-MM-DD` UTC civil date. Requires exactly 10 ASCII
+/// bytes, valid digits, and a real proleptic Gregorian date; invalid input
+/// returns `{ ok: false, year: 0, month: 0, day: 0 }`.
+pub fn parse_date(s: str) -> ParsedDate {
+  if str_len(s) != 10usize || s[4usize] != 45u8 || s[7usize] != 45u8 {
+    return ParsedDate(false, 0i64, 0, 0);
+  }
+  i32 year = parse_fixed_i32(s, 0usize, 4usize);
+  i32 month = parse_fixed_i32(s, 5usize, 2usize);
+  i32 day = parse_fixed_i32(s, 8usize, 2usize);
+  if year < 0 || month < 0 || day < 0 {
+    return ParsedDate(false, 0i64, 0, 0);
+  }
+  i64 y = year as i64;
+  if !is_valid_date(y, month, day) {
+    return ParsedDate(false, 0i64, 0, 0);
+  }
+  return ParsedDate(true, y, month, day);
+}
+
+/// Strictly parse a UTC `YYYY-MM-DDTHH:MM:SSZ` timestamp. Requires exactly 20
+/// ASCII bytes and valid calendar/time fields; invalid input returns all-zero
+/// fields with `ok = false`.
+pub fn parse_datetime(s: str) -> ParsedDateTime {
+  if str_len(s) != 20usize || s[4usize] != 45u8 || s[7usize] != 45u8 ||
+     s[10usize] != 84u8 || s[13usize] != 58u8 || s[16usize] != 58u8 ||
+     s[19usize] != 90u8 {
+    return ParsedDateTime(false, 0i64, 0, 0, 0, 0, 0);
+  }
+  i32 year = parse_fixed_i32(s, 0usize, 4usize);
+  i32 month = parse_fixed_i32(s, 5usize, 2usize);
+  i32 day = parse_fixed_i32(s, 8usize, 2usize);
+  i32 hour = parse_fixed_i32(s, 11usize, 2usize);
+  i32 minute = parse_fixed_i32(s, 14usize, 2usize);
+  i32 second = parse_fixed_i32(s, 17usize, 2usize);
+  if year < 0 || month < 0 || day < 0 || hour < 0 || minute < 0 ||
+     second < 0 {
+    return ParsedDateTime(false, 0i64, 0, 0, 0, 0, 0);
+  }
+  i64 y = year as i64;
+  if !is_valid_datetime(y, month, day, hour, minute, second) {
+    return ParsedDateTime(false, 0i64, 0, 0, 0, 0, 0);
+  }
+  return ParsedDateTime(true, y, month, day, hour, minute, second);
+}
+
+/// Days from civil date `a` to civil date `b` (b - a).
+pub fn days_between(y1: i64, m1: i32, d1: i32,
+                    y2: i64, m2: i32, d2: i32) -> i64 {
+  return days_from_civil(y2, m2, d2) - days_from_civil(y1, m1, d1);
+}
+
+/// Shift an epoch-second timestamp by `delta_seconds`.
+pub fn add_seconds(secs: i64, delta_seconds: i64) -> i64 {
+  return secs + delta_seconds;
+}
+
+/// Shift an epoch day by `delta_days`.
+pub fn add_days(days: i64, delta_days: i64) -> i64 {
+  return days + delta_days;
+}
+
+/// Non-negative elapsed microseconds since monotonic `start_ns` (clamped 0).
+pub fn elapsed_since_us(start_ns: i64) -> i64 {
+  return elapsed_since_ns(start_ns) / 1000i64;
+}
+
+/// Wall-clock Unix epoch seconds (wraps `std::os::wall_time_secs`).
+pub fn wall_time_secs() -> i64 {
+  return os::wall_time_secs();
+}
+
+/// Wall-clock Unix epoch nanoseconds (wraps `std::os::wall_time_ns`).
+pub fn wall_time_ns() -> i64 {
+  return os::wall_time_ns();
+}
+
+/// Format wall-clock seconds as UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_now() -> str {
+  return format_datetime(os::wall_time_secs());
 }

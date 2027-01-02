@@ -9,8 +9,6 @@
 // lowercase hex digits only. String building is quadratic in the digit count
 // (linear concatenation), which is irrelevant for the bounded widths here.
 
-extern "lang" fn str_len(s: str) -> usize;
-extern "lang" fn str_concat(a: str, b: str) -> str;
 
 /// Single decimal digit (`0`-`9`) for `d` in `0..=9`; other values clamp to `0`.
 pub fn decimal_digit(d: i32) -> str {
@@ -138,7 +136,20 @@ pub fn pad_space_left(s: str, width: usize) -> str {
   return out;
 }
 
-/// Concatenate `a`, `b`, and `c` in order.
+/// Concatenate the first `count` strings of `parts` in order. A non-positive
+/// `count` returns `""`; `count` past the view extent traps `R0001`.
+pub fn concat_slice(parts: view [str], count: i32) -> str {
+  str out = "";
+  i32 i = 0;
+  while i < count {
+    out = str_concat(out, parts[i]);
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Deprecated arity-suffixed helper: use `concat_slice` with a local `str[3]` and count `3`.
+@deprecated
 pub fn concat3(a: str, b: str, c: str) -> str {
   return str_concat(str_concat(a, b), c);
 }

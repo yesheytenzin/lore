@@ -2009,6 +2009,122 @@ static void test_range_proof_joins_and_local_guards(void) {
   lang_ir_module_free(irm);
 }
 
+static void test_range_proof_derived_nested_and_larray(void) {
+  const char *src =
+      "fn pick_loop(a: i32[8]) -> i32 {\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < 8 {\n"
+      "    view i32 v = &a[i];\n"
+      "    s = s + *v;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn pick_over(a: i32[8]) -> i32 {\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < 9 {\n"
+      "    view i32 v = &a[i];\n"
+      "    s = s + *v;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn nested_chain() -> i32 {\n"
+      "  i32[16] a = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15];\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < 4 {\n"
+      "    i32 j = 0;\n"
+      "    while j < 4 {\n"
+      "      i32 idx = i * 4 + j;\n"
+      "      i32 scaled = idx * 2 + j * 4;\n"
+      "      s = s + a[idx] + scaled;\n"
+      "      j = j + 1;\n"
+      "    }\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn nested_chain_bad() -> i32 {\n"
+      "  i32[16] a = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < 5 {\n"
+      "    i32 j = 0;\n"
+      "    while j < 4 {\n"
+      "      i32 idx = i * 4 + j;\n"
+      "      s = s + a[idx];\n"
+      "      j = j + 1;\n"
+      "    }\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  i32[8] a = [1,2,3,4,5,6,7,8];\n"
+      "  return pick_loop(a) + pick_over(a) + nested_chain() +\n"
+      "         nested_chain_bad();\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "derived/nested/larray range-proof fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  const unsigned bounds = LANG_IR_PROOF_INDEX_BOUNDS;
+  const unsigned no_ovf = LANG_IR_PROOF_NO_SIGNED_OVERFLOW;
+  int total_larray = 0;
+  for (size_t fi = 0; fi < irm->n_funcs; fi++) {
+    const LangIrFunction *fn = &irm->funcs[fi];
+    LangIrRangeProof proof;
+    check(lang_ir_range_proof_compute(irm, fn, &proof) == 0,
+          "derived/nested/larray range proof computes");
+    size_t larray = 0, larray_bounds = 0, gets = 0, get_bounds = 0;
+    size_t mul_no_ovf = 0;
+    for (size_t i = 0; i < proof.n_instrs; i++) {
+      const LangIrInstr *in = &fn->instrs[i];
+      uint8_t fl = proof.flags[i];
+      if (in->op == LIR_LARRAY_ADDR) {
+        larray++;
+        if ((fl & bounds) != 0u) larray_bounds++;
+      }
+      if (in->op == LIR_ARRAY_GET) {
+        gets++;
+        if ((fl & bounds) != 0u) get_bounds++;
+      }
+      if (in->op == LIR_MUL && (fl & no_ovf) != 0u) {
+        mul_no_ovf++;
+      }
+    }
+    if (fn->name != NULL && strcmp(fn->name, "pick_loop") == 0) {
+      check(larray == 1u && larray_bounds == 1u,
+            "address-taken array element in a counted loop proves bounds");
+      total_larray += (int)larray_bounds;
+    } else if (fn->name != NULL && strcmp(fn->name, "pick_over") == 0) {
+      check(larray == 1u && larray_bounds == 0u,
+            "out-of-range address-taken array element keeps its bounds check");
+    } else if (fn->name != NULL &&
+               strcmp(fn->name, "nested_chain") == 0) {
+      check(gets == 1u && get_bounds == 1u,
+            "nested multiply-derived address scaling proves array bounds");
+      check(mul_no_ovf >= 2u,
+            "nested multiply-derived address scaling proves multiply safety");
+    } else if (fn->name != NULL &&
+               strcmp(fn->name, "nested_chain_bad") == 0) {
+      check(gets == 1u && get_bounds == 0u,
+            "out-of-range nested multiply-derived index keeps bounds check");
+    }
+    lang_ir_range_proof_free(&proof);
+  }
+  check(total_larray == 1, "LARRAY_ADDR range proof exercised");
+  lang_ir_module_free(irm);
+}
+
 int main(void) {
   test_register_metadata();
   test_range_proof_joins_and_local_guards();
@@ -2019,6 +2135,7 @@ int main(void) {
   test_manual_misc_ops();
   test_range_proof_cfg_facts();
   test_range_proof_branch_refinement();
+  test_range_proof_derived_nested_and_larray();
   test_malformed_and_unreachable();
   printf("test_ssa: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

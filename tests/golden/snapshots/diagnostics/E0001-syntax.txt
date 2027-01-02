@@ -1,0 +1,4 @@
+<ROOT>/tests/golden/fixtures/diagnostics/syntax.lore:2:11: error: unterminated string literal [E0001]
+    str s = "unterminated;
+            ^~~~~~~~~~~~~~
+lang: check failed: 1 error(s)

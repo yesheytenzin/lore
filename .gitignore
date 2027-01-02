@@ -4,7 +4,10 @@
 benchmarks/scale/out/
 benchmarks/results/local/
 *.o
+!tests/fuzz/corpus_parser/link-elf/*.o
 *.d
 __pycache__/
 *.pyc
 .lang-cache/
+
+*.olean

@@ -1,0 +1,11 @@
+// test: partial move from a type with its own drop body is rejected loudly
+// expect-error: E0200
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+struct Outer { a: S, b: S }
+drop Outer { print_i32(self.b.x); }
+fn main() -> i32 {
+  Outer o = Outer(S(1), S(2));
+  S s = move o.a;
+  return s.x;
+}

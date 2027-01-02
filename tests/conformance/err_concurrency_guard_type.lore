@@ -1,0 +1,3 @@
+// expect-error: E0200
+struct Bad { g: MutexGuard[i32] }
+fn main() -> i32 { return 0; }

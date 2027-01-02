@@ -45,5 +45,93 @@ fn main() -> i32 {
   print_nl();
   print_i32(str_len(encoding::hex_decode("4869ff")) as i32);
   print_nl();
+  // Streaming Base64 encoding/decoding
+  encoding::Base64Encoder e = encoding::base64_encoder_init();
+  e = encoding::base64_encoder_update(e, "M");
+  e = encoding::base64_encoder_update(e, "a");
+  e = encoding::base64_encoder_update(e, "n");
+  assert(encoding::base64_encoder_final(e) == "TWFu");
+  assert(encoding::base64_encoder_text(e) == "TWFu");
+  encoding::Base64Encoder e2 = encoding::base64_encoder_update(
+    encoding::base64_encoder_update(encoding::base64_encoder_init(), "Hi"), "!");
+  assert(encoding::base64_encoder_final(e2) == "SGkh");
+  assert(encoding::base64_encoder_final(encoding::base64_encoder_update(
+    encoding::base64_encoder_init(), "M")) == "TQ==");
+  assert(encoding::base64_encoder_final(encoding::base64_encoder_init()) == "");
+  assert(encoding::base64_encoder_final(encoding::base64_encoder_update(
+    encoding::base64_encoder_init(), "Hello, streaming!")) ==
+    encoding::base64_encode("Hello, streaming!"));
+
+  encoding::Base64Decoder d = encoding::base64_decoder_init();
+  d = encoding::base64_decoder_update(d, "TW");
+  d = encoding::base64_decoder_update(d, "Fu");
+  assert(encoding::base64_decoder_is_valid(d));
+  assert(encoding::base64_decoder_final(d) == "Man");
+  d = encoding::base64_decoder_update(
+    encoding::base64_decoder_update(encoding::base64_decoder_init(), "SG"), "kh");
+  assert(encoding::base64_decoder_final(d) == "Hi!");
+  d = encoding::base64_decoder_update(encoding::base64_decoder_init(), "TQ==");
+  assert(encoding::base64_decoder_is_valid(d));
+  assert(encoding::base64_decoder_final(d) == "M");
+  d = encoding::base64_decoder_update(d, "A");
+  assert(!encoding::base64_decoder_is_valid(d));
+  assert(encoding::base64_decoder_final(d) == "");
+  d = encoding::base64_decoder_update(encoding::base64_decoder_init(), "SGk");
+  assert(!encoding::base64_decoder_is_valid(d));
+  assert(encoding::base64_decoder_final(d) == "");
+  d = encoding::base64_decoder_update(encoding::base64_decoder_init(), "SG!h");
+  assert(!encoding::base64_decoder_is_valid(d));
+  assert(encoding::base64_decoder_final(d) == "");
+  d = encoding::base64_decoder_update(
+    encoding::base64_decoder_update(encoding::base64_decoder_init(), "SGkh"), "");
+  assert(encoding::base64_decoder_final(d) == "Hi!");
+
+  // Streaming hex encoding/decoding (arbitrary chunk boundaries)
+  encoding::HexEncoder he = encoding::hex_encoder_init();
+  he = encoding::hex_encoder_update(he, "H");
+  he = encoding::hex_encoder_update(he, "i!");
+  print_str(encoding::hex_encoder_text(he));
+  print_nl();
+  print_str(encoding::hex_encoder_final(he));
+  print_nl();
+  encoding::HexDecoder hd = encoding::hex_decoder_init();
+  hd = encoding::hex_decoder_update(hd, "486");
+  print_bool(encoding::hex_decoder_is_valid(hd));
+  print_nl();
+  hd = encoding::hex_decoder_update(hd, "9");
+  print_bool(encoding::hex_decoder_is_valid(hd));
+  print_nl();
+  print_str(encoding::hex_decoder_final(hd));
+  print_nl();
+  hd = encoding::hex_decoder_update(encoding::hex_decoder_init(), "4g");
+  print_bool(encoding::hex_decoder_is_valid(hd));
+  print_nl();
+  hd = encoding::hex_decoder_update(encoding::hex_decoder_init(), "486");
+  print_str(encoding::hex_decoder_final(hd));
+  print_nl();
+
+  // Streaming URL encoding/decoding (escapes may split across chunks)
+  encoding::UrlEncoder ue = encoding::url_encoder_init();
+  ue = encoding::url_encoder_update(ue, "a b");
+  print_str(encoding::url_encoder_text(ue));
+  print_nl();
+  ue = encoding::url_encoder_update(ue, "/");
+  print_str(encoding::url_encoder_final(ue));
+  print_nl();
+  encoding::UrlDecoder ud = encoding::url_decoder_init();
+  ud = encoding::url_decoder_update(ud, "a%2");
+  print_bool(encoding::url_decoder_is_valid(ud));
+  print_nl();
+  ud = encoding::url_decoder_update(ud, "0b+c");
+  print_bool(encoding::url_decoder_is_valid(ud));
+  print_nl();
+  print_str(encoding::url_decoder_final(ud));
+  print_nl();
+  ud = encoding::url_decoder_update(encoding::url_decoder_init(), "%2");
+  print_bool(encoding::url_decoder_is_valid(ud));
+  print_nl();
+  print_str(encoding::url_decoder_final(ud));
+  print_nl();
+
   return 0;
 }

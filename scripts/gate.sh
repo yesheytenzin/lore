@@ -17,28 +17,106 @@ step() {
 }
 
 step "python syntax check"
-"$PYTHON" -m py_compile scripts/spec-check.py scripts/run_conformance.py \
-  scripts/check-tree-sitter.py scripts/release.py \
+"$PYTHON" -m py_compile scripts/spec-check.py scripts/proof_audit.py \
+  scripts/lean-x64-backend.py \
+  tests/lean/test_proof_audit.py \
+  tests/lean/test_lean_backend_cli.py tests/lean/test_lean_differential.py \
+  scripts/run_conformance.py \
+  scripts/strict-check.py scripts/agent-check.py scripts/agent-eval.py \
+  scripts/report.py scripts/check-tree-sitter.py scripts/release.py \
   benchmarks/scale/gen.py benchmarks/harness/bbench.py \
   benchmarks/harness/bench_gate.py benchmarks/harness/test_bench_gate.py \
+  benchmarks/compile/compile_bench.py benchmarks/compile/scale_corpus.py \
+  benchmarks/compile/test_compile_bench.py \
+  benchmarks/runtime/runtime_bench.py benchmarks/runtime/test_runtime_bench.py \
+  scripts/perf-gate.py benchmarks/perf-gate/test_perf_gate.py \
   tests/lsp/test_lsp.py tests/release/test_release.py \
   tests/editors/test_tree_sitter.py tests/backend/test_direct.py \
+  tests/backend/test_optimizer_backends.py \
+  tests/backend/test_backtrace_native.py tests/backend/test_dwarf_info.py \
+  tests/build/test_tls_runtime.py \
   tests/cli/test_build_cli.py tests/backend/test_array_returns.py \
+  tests/backend/test_tuples.py \
+  tests/backend/test_layout_compact.py \
+  tests/backend/test_ffi_c.py \
   tests/runtime/test_tsan.py \
-  tests/runtime/test_librt_arm64.py tests/runtime/test_concurrency.py
+  tests/runtime/test_librt_arm64.py tests/runtime/test_concurrency.py \
+  tests/runtime/test_runtime_opt.py tests/runtime/bench_runtime_helpers.py \
+  tests/backend/test_runtime_strings.py \
+  tests/fuzz/run_fuzz.py tests/fuzz/run_properties.py \
+  tests/fuzz/run_parser_fuzz.py tests/fuzz/test_fuzz.py \
+  scripts/regression-gate.py tests/tools/test_regression_gate.py \
+  tests/cli/test_reports.py \
+  tests/cli/test_cli_snapshots.py \
+  tests/tools/test_agent_eval.py \
+  tests/tools/test_proof_separation.py \
+  scripts/bootstrap.py tests/bootstrap/test_bootstrap.py \
+  tests/golden/run_golden.py tests/golden/test_golden.py
 
 step "tree-sitter grammar validation"
 "$PYTHON" scripts/check-tree-sitter.py --root .
 "$PYTHON" tests/editors/test_tree_sitter.py
 
+step "strict engineering policy"
+"$PYTHON" scripts/strict-check.py
+
 step "build"
 make -s all
+
+step "proof-check separation guard"
+"$PYTHON" tests/tools/test_proof_separation.py
+
+step "bootstrap frontend self-parse fixpoint"
+make -s bootstrap-check
+
+step "AI-agent ergonomics"
+"$PYTHON" scripts/agent-check.py
+
+step "AI-agent evaluation harness"
+"$PYTHON" scripts/agent-eval.py --quick --json build/agent-eval.json
+"$PYTHON" -c '
+import json
+d = json.load(open("build/agent-eval.json"))
+assert d["schema_version"] == 1 and d["ok"] is True, d
+for key in ("check_latency", "diagnostics", "machine_surface",
+            "proof_boundedness", "repeated_mistakes"):
+    assert key in d["metrics"] and d["metrics"][key]["ok"] is True, key
+'
+"$PYTHON" tests/tools/test_agent_eval.py
 
 step "unit tests"
 make -s unit
 
 step "spec-check"
 "$PYTHON" scripts/spec-check.py --root .
+
+step "Lean proof audit, backend proofs and differential tests"
+make -s lean-proofs
+"$PYTHON" -c '
+import json
+d = json.load(open("build/proof-audit.json"))
+assert d["schema_version"] == 1 and d["kind"] == "proof-audit-report", d
+assert d["ok"] is True, d["errors"]
+assert d["forbidden_token_scan"]["violations"] == [], d
+assert d["manifest"]["verified"] == d["manifest"]["theorem_count"], d
+assert d["kernel_axiom_audit"]["executed"] is True, d
+assert d["kernel_axiom_audit"]["violations"] == [], d
+assert d["theorem_graph"]["node_count"] > 0, d
+assert d["coverage_matrix"]["entries"], d
+'
+build/lang report proof-status --json --from build/proof-audit.json \
+  > build/report-proof-status.json
+"$PYTHON" -c '
+import json
+d = json.load(open("build/report-proof-status.json"))
+assert d["schema_version"] == 1 and d["kind"] == "proof-status-report", d
+assert d["ok"] is True and d["sources"][0]["path"] == "build/proof-audit.json", d
+'
+"$PYTHON" tests/cli/test_reports.py
+"$PYTHON" tests/cli/test_cli_snapshots.py
+
+step "Lean x86-64 backend differential (fast)"
+make -s lean-diff
 
 step "conformance (check/run/lint directives)"
 "$PYTHON" scripts/run_conformance.py --bin build/lang tests/conformance
@@ -131,6 +209,31 @@ d = json.load(open("build/audit_budget.json"))
 assert d["ok"] is False, d
 assert any(v["rule"] == "waiver_budget" for v in d["policy_violations"]), d
 '
+build/lang audit --json --inventory spec/safety-inventory.json stdlib \
+  > build/safety-audit.json
+"$PYTHON" -c '
+import json
+d = json.load(open("build/safety-audit.json"))
+assert d["schema_version"] == 1 and d["ok"] is True, d
+assert d["summary"]["apis"] >= 1, d
+assert d["summary"]["unchecked"] == 0 and d["summary"]["extern"] == 0, d
+assert d["summary"]["raw_ptr"] == 0 and d["summary"]["inline_asm"] == 0, d
+assert d["summary"]["runtime"] == 2, d
+'
+printf '{"fn.good.unchecked.99":"stale waiver"}' > build/audit_bad_waivers.json
+set +e
+build/lang audit --json --waivers build/audit_bad_waivers.json \
+  tests/tools/doc/audit_justified.lore > build/audit_unknown_waiver.json
+rc_audit_waiver=$?
+set -e
+test "$rc_audit_waiver" -eq 1
+"$PYTHON" -c '
+import json
+d = json.load(open("build/audit_unknown_waiver.json"))
+assert d["ok"] is False, d
+assert any(v["rule"] == "waiver_unknown" for v in d["policy_violations"]), d
+assert any(x["code"] == "E0346" for x in d["diagnostics"]), d
+'
 # bench delegate (quick compile-scale gate)
 build/lang bench --quick --workdir build/gate-scale --json build/gate-scale.json >/dev/null
 "$PYTHON" -c '
@@ -219,9 +322,22 @@ test "$rc_usage" -eq 2
 test "$rc_badflag" -eq 2
 test "$rc_unknown" -eq 2
 
+step "proof-coverage/safety regression gate"
+"$PYTHON" scripts/regression-gate.py --root . \
+  --baseline spec/regression-baseline.json \
+  --proof-audit build/proof-audit.json \
+  --safety-audit build/safety-audit.json
+"$PYTHON" tests/tools/test_regression_gate.py
+
 step "direct x86-64 backend (asm/obj/elf, LLVM parity)"
 "$PYTHON" tests/backend/test_direct.py
+"$PYTHON" tests/backend/test_optimizer_backends.py
 "$PYTHON" tests/backend/test_array_returns.py
+"$PYTHON" tests/backend/test_tuples.py
+"$PYTHON" tests/backend/test_layout_compact.py
+"$PYTHON" tests/backend/test_fn_values.py
+"$PYTHON" tests/backend/test_option_combinators.py
+"$PYTHON" tests/backend/test_ffi_c.py
 "$PYTHON" tests/cli/test_build_cli.py
 
 step "backend foundation suites"
@@ -229,6 +345,7 @@ step "backend foundation suites"
 "$PYTHON" tests/backend/test_elf_exec.py
 "$PYTHON" tests/backend/test_dwarf_line.py
 "$PYTHON" tests/backend/test_dwarf_info.py
+"$PYTHON" tests/backend/test_backtrace_native.py
 "$PYTHON" tests/backend/test_size_pass.py
 "$PYTHON" tests/backend/test_arm64.py
 "$PYTHON" tests/backend/test_arm64_direct.py
@@ -240,12 +357,15 @@ step "backend foundation suites"
 "$PYTHON" tests/build/test_shared_link.py
 "$PYTHON" tests/build/test_dynamic_link.py
 "$PYTHON" tests/build/test_linker_gaps.py
+"$PYTHON" tests/build/test_tls_runtime.py
 "$PYTHON" tests/backend/test_size_pass_link.py
 "$PYTHON" tests/build/test_llvm_pipeline.py
 "$PYTHON" tests/unit/test_llvm_emit.py
 "$PYTHON" tests/runtime/test_librt.py
 "$PYTHON" tests/runtime/test_tsan.py
 "$PYTHON" tests/runtime/test_librt_arm64.py
+"$PYTHON" tests/runtime/test_runtime_opt.py
+"$PYTHON" tests/backend/test_runtime_strings.py
 "$PYTHON" tests/runtime/test_shared_runtime.py
 "$PYTHON" tests/runtime/test_concurrency.py
 cc -std=c11 -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
@@ -256,6 +376,16 @@ cc -std=c11 -Isrc -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE=1 \
   src/ir/verify.c src/frontend/*.c -o build/test_ssa
 build/test_ssa
 
+step "fuzz + property/mutation tests"
+"$PYTHON" tests/fuzz/run_fuzz.py --iterations 40 --seed 1 \
+  --receipt build/fuzz-mutation.json
+"$PYTHON" tests/fuzz/run_properties.py --iterations 8 --seed 1 \
+  --receipt build/fuzz-properties.json
+"$PYTHON" tests/fuzz/run_parser_fuzz.py --iterations 4 --seed 1 \
+  --receipt build/parser-fuzz-smoke.json \
+  --failure-dir build/parser-fuzz-failures
+"$PYTHON" tests/fuzz/test_fuzz.py
+
 step "ELF backend (freestanding hello <= 4 KiB)"
 "$PYTHON" tests/backend/test_elf.py
 
@@ -263,6 +393,69 @@ step "benchmark harness + scale + stdlib + LSP self-tests"
 "$PYTHON" benchmarks/harness/bbench.py self-test
 "$PYTHON" benchmarks/harness/test_bench_gate.py
 "$PYTHON" benchmarks/scale/test_scale_gate.py
+"$PYTHON" benchmarks/compile/compile_bench.py --status \
+  --json build/compile-bench-status.json
+"$PYTHON" -c '
+import json
+d = json.load(open("build/compile-bench-status.json"))
+assert d["schema_version"] == 1 and d["kind"] == "compile-bench-status", d
+assert d["ok"] is True and d["missing"] == [] and d["mismatched"] == [], d
+for name, tool in d["tools"].items():
+    assert tool["available"] and tool["pinned"], (name, tool)
+'
+build/lang report compile-speed --json --from build/compile-bench-status.json \
+  > build/compile-speed-report.json
+"$PYTHON" -c '
+import json
+d = json.load(open("build/compile-speed-report.json"))
+assert d["schema_version"] == 1 and d["kind"] == "compile-speed-report", d
+assert d["ok"] is True and d["summary"]["measurements_available"] is False, d
+'
+"$PYTHON" benchmarks/compile/test_compile_bench.py
+"$PYTHON" benchmarks/runtime/runtime_bench.py --status \
+  --json build/runtime-bench-status.json
+"$PYTHON" -c '
+import json
+d = json.load(open("build/runtime-bench-status.json"))
+assert d["schema_version"] == 1 and d["kind"] == "runtime-bench-status", d
+assert d["ok"] is True and d["missing"] == [] and d["mismatched"] == [], d
+for name, tool in d["tools"].items():
+    assert tool["available"] and tool["pinned"], (name, tool)
+'
+build/lang report performance --json --from build/runtime-bench-status.json \
+  > build/performance-report.json
+"$PYTHON" -c '
+import json
+d = json.load(open("build/performance-report.json"))
+assert d["schema_version"] == 1 and d["kind"] == "performance-report", d
+assert d["ok"] is True and d["summary"]["measurements_available"] is False, d
+'
+"$PYTHON" benchmarks/runtime/test_runtime_bench.py PureTests
+"$PYTHON" benchmarks/perf-gate/test_perf_gate.py
+"$PYTHON" scripts/perf-gate.py --workdir build/perf-gate-work \
+  --json build/perf-gate.json
+"$PYTHON" -c '
+import json
+d = json.load(open("build/perf-gate.json"))
+assert d["schema_version"] == 1 and d["kind"] == "perf-gate", d
+assert d["ok"] is True and d["mode"] == "check", d
+assert d["timing_gating"] is False, d
+assert d["comparison"]["ok"] is True and d["comparison"]["failures"] == [], d
+'
+"$PYTHON" scripts/perf-gate.py \
+  --fixture benchmarks/perf-gate/fixture_loops.lore \
+  --expected-stdout-file benchmarks/perf-gate/fixture_loops.expected \
+  --baseline benchmarks/perf-gate/loops-baselines.json \
+  --workdir build/perf-gate-loops-work \
+  --json build/perf-gate-loops.json
+"$PYTHON" -c '
+import json
+d = json.load(open("build/perf-gate-loops.json"))
+assert d["schema_version"] == 1 and d["kind"] == "perf-gate", d
+assert d["ok"] is True and d["mode"] == "check", d
+assert d["timing_gating"] is False, d
+assert d["comparison"]["ok"] is True and d["comparison"]["failures"] == [], d
+'
 "$PYTHON" tests/stdlib/test_stdlib.py
 "$PYTHON" tests/lsp/test_lsp.py
 
@@ -274,9 +467,14 @@ step "direct-vs-LLVM differential + reproducibility"
 "$PYTHON" tests/differential/test_differential.py
 "$PYTHON" tests/backend/test_reproducibility.py
 
+step "golden snapshots (diagnostics/IR/asm/obj/ELF)"
+"$PYTHON" tests/golden/run_golden.py --verify --receipt build/golden-receipt.json
+"$PYTHON" tests/golden/test_golden.py
+
 step "release tooling self-test"
 "$PYTHON" scripts/release.py self-test
 "$PYTHON" tests/release/test_release.py
+"$PYTHON" scripts/release.py verify-inputs --root .
 
 step "scale generator determinism"
 rm -rf build/gate-corpus-a build/gate-corpus-b

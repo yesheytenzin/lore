@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "kind": "runtime-bench",
+  "ok": true,
+  "mode": "quick",
+  "seed": 1,
+  "config": {"runs": 3, "warmups": 1, "workloads": ["hello", "compute"]},
+  "status": {
+    "schema_version": 1,
+    "kind": "runtime-bench-status",
+    "ok": true,
+    "all_tools_available": true,
+    "all_versions_pinned": true,
+    "parity_ok": true,
+    "workloads_ok": {"hello": true, "compute": true}
+  },
+  "aggregates": {
+    "wall_ratio_geomean_vs": {"gcc": 0.5},
+    "rss_ratio_geomean_vs": {"gcc": 0.4}
+  },
+  "budget_checks": {
+    "ok": false,
+    "superiority_claims": {"runtime": false, "memory": false, "binary_size": true}
+  },
+  "gate": {"requested": false, "ok": false},
+  "reasons": []
+}

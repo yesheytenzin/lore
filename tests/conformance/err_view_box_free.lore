@@ -1,0 +1,9 @@
+// test: freeing a Box while a view into it is live is rejected
+// expect-error: E0302
+fn main() -> i32 {
+  Box[i32] b = box(7);
+  view i32 v = &*b;
+  box_free(b);
+  print_i32(*v);
+  return 0;
+}

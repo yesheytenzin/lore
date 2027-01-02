@@ -17,10 +17,8 @@ fn main() -> i32 {
   print_nl();
   v = collections::vec_i32_set(v, 1, 5);
   collections::VecI32 r = collections::vec_i32_reverse(v);
-  print_str(format::concat3(
-    format::i32_to_str(collections::vec_i32_get(r, 0)),
-    ",",
-    format::i32_to_str(collections::vec_i32_get(r, 2))));
+  str[3] parts = [format::i32_to_str(collections::vec_i32_get(r, 0)), ",", format::i32_to_str(collections::vec_i32_get(r, 2))];
+  print_str(format::concat_slice(&parts, 3));
   print_nl();
   v = collections::vec_i32_pop(v);
   print_i32(collections::vec_i32_len(v));
@@ -139,6 +137,87 @@ fn main() -> i32 {
   print_nl();
   print_i32(total);
   print_nl();
+  // Extended VecI32 operations: insert/remove/sort/search/truncate/resize/extend
+  collections::VecI32 vx = collections::vec_i32_new();
+  vx = collections::vec_i32_push(vx, 5);
+  vx = collections::vec_i32_push(vx, 1);
+  vx = collections::vec_i32_push(vx, 9);
+  vx = collections::vec_i32_push(vx, 3);
+  vx = collections::vec_i32_insert(vx, 1, 7);
+  assert(collections::vec_i32_len(vx) == 5);
+  assert(collections::vec_i32_get(vx, 0) == 5);
+  assert(collections::vec_i32_get(vx, 1) == 7);
+  assert(collections::vec_i32_get(vx, 2) == 1);
+  vx = collections::vec_i32_insert(vx, 99, 100);
+  assert(collections::vec_i32_len(vx) == 5);
+  vx = collections::vec_i32_insert(vx, -1, 100);
+  assert(collections::vec_i32_len(vx) == 5);
+  vx = collections::vec_i32_remove(vx, 2);
+  assert(collections::vec_i32_len(vx) == 4);
+  assert(collections::vec_i32_get(vx, 2) == 9);
+  vx = collections::vec_i32_remove(vx, 9);
+  assert(collections::vec_i32_len(vx) == 4);
+  vx = collections::vec_i32_sort(vx);
+  assert(collections::vec_i32_get(vx, 0) == 3);
+  assert(collections::vec_i32_get(vx, 1) == 5);
+  assert(collections::vec_i32_get(vx, 2) == 7);
+  assert(collections::vec_i32_get(vx, 3) == 9);
+  collections::VecSearchResult sr = collections::vec_i32_binary_search(vx, 7);
+  assert(sr.found && sr.index == 2);
+  collections::VecSearchResult miss = collections::vec_i32_binary_search(vx, 6);
+  assert(!miss.found && miss.index == 2);
+  vx = collections::vec_i32_truncate(vx, 2);
+  assert(collections::vec_i32_len(vx) == 2);
+  vx = collections::vec_i32_truncate(vx, -1);
+  assert(collections::vec_i32_len(vx) == 0);
+  vx = collections::vec_i32_resize(vx, 3, 8);
+  assert(collections::vec_i32_len(vx) == 3);
+  assert(collections::vec_i32_get(vx, 2) == 8);
+  vx = collections::vec_i32_resize(vx, -5, 8);
+  assert(collections::vec_i32_len(vx) == 0);
+  vx = collections::vec_i32_resize(vx, 40, 4);
+  assert(collections::vec_i32_len(vx) == 16);
+  assert(collections::vec_i32_get(vx, 15) == 4);
+  vx = collections::vec_i32_insert(vx, 0, 99);
+  assert(collections::vec_i32_len(vx) == 16 && collections::vec_i32_get(vx, 0) == 4);
+  collections::VecI32 vy = collections::vec_i32_resize(collections::vec_i32_new(), 2, 6);
+  collections::VecI32 vz = collections::vec_i32_extend(vy, vy);
+  assert(collections::vec_i32_len(vz) == 4);
+  assert(collections::vec_i32_sum(vz) == 24);
+
+  // Extended VecI64 and VecU32 operations
+  collections::VecI64 w = collections::vec_i64_new();
+  w = collections::vec_i64_push(w, 9i64);
+  w = collections::vec_i64_push(w, -2i64);
+  w = collections::vec_i64_insert(w, 1, 4i64);
+  w = collections::vec_i64_sort(w);
+  assert(collections::vec_i64_get(w, 0) == -2i64);
+  assert(collections::vec_i64_get(w, 1) == 4i64);
+  assert(collections::vec_i64_get(w, 2) == 9i64);
+  collections::VecSearchResult s64 = collections::vec_i64_binary_search(w, 9i64);
+  assert(s64.found && s64.index == 2);
+  w = collections::vec_i64_remove(w, 1);
+  assert(collections::vec_i64_len(w) == 2);
+  w = collections::vec_i64_resize(w, 4, 7i64);
+  w = collections::vec_i64_truncate(w, 3);
+  assert(collections::vec_i64_len(w) == 3);
+  assert(collections::vec_i64_sum(w) == 14i64);
+
+  collections::VecU32 ux = collections::vec_u32_new();
+  ux = collections::vec_u32_push(ux, 9u32);
+  ux = collections::vec_u32_push(ux, 1u32);
+  ux = collections::vec_u32_insert(ux, 1, 5u32);
+  ux = collections::vec_u32_sort(ux);
+  assert(collections::vec_u32_get(ux, 0) == 1u32);
+  assert(collections::vec_u32_get(ux, 2) == 9u32);
+  collections::VecSearchResult su = collections::vec_u32_binary_search(ux, 5u32);
+  assert(su.found && su.index == 1);
+  ux = collections::vec_u32_remove(ux, 0);
+  ux = collections::vec_u32_resize(ux, 4, 2u32);
+  ux = collections::vec_u32_truncate(ux, 3);
+  assert(collections::vec_u32_len(ux) == 3);
+  assert(collections::vec_u32_sum(ux) == 16u32);
+
   print_i32(collections::vec_i32_first(v, -1));
   print_nl();
   print_i32(collections::vec_i32_last(v, -1));

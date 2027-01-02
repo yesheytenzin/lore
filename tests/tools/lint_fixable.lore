@@ -1,0 +1,14 @@
+@deprecated(replacement)
+fn old_api(x: i32) -> i32 {
+    return x;
+}
+
+fn replacement(x: i32) -> i32 {
+    return x;
+}
+
+fn main() -> i32 {
+    i32 unused = 1;
+    return old_api(2);
+    i32 dead = 3;
+}

@@ -417,9 +417,12 @@ def build_driver(tmp: Path) -> Path:
         str(REPO / "src/frontend/diag.c"),
         str(REPO / "src/frontend/sema.c"),
         str(REPO / "src/frontend/mono.c"),
+        str(REPO / "src/frontend/marker.c"),
         str(REPO / "src/ir/ir.c"),
         str(REPO / "src/ir/verify.c"),
         str(REPO / "src/ir/optimize.c"),
+        str(REPO / "src/ir/profile.c"),
+        str(REPO / "src/ir/profile_layout.c"),
         str(REPO / "src/ir/ssa.c"),
         str(REPO / "src/codegen/emit_llvm.c"),
     ]

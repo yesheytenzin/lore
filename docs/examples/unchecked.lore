@@ -1,0 +1,10 @@
+//! Runnable documentation example for unchecked reasons and preconditions.
+/// ```lang-doc-test run
+/// fn main() -> i32 {
+///   i32 ok = 0;
+///   unchecked "precondition holds" requires 1 == 1 { ok += 1; }
+///   unchecked "inner precondition holds" { requires 2 > 1; ok += 1; }
+///   return ok - 2;
+/// }
+/// ```
+pub fn example_unchecked() -> i32 { return 0; }

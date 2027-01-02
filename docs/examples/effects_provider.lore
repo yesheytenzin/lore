@@ -1,0 +1,11 @@
+//! Runnable documentation example for service provider substitution.
+/// ```lang-doc-test run
+/// service Clock { fn now() -> i64; }
+/// provider FixedClock : Clock { fn now() -> i64 { return 42; } }
+/// fn fixed() -> i64 provide { Clock = FixedClock } { return Clock::now(); }
+/// fn main() -> i32 {
+///   if fixed() != 42 { return 1; }
+///   return 0;
+/// }
+/// ```
+pub fn example_provider() -> i32 { return 0; }

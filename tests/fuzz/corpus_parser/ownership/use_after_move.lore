@@ -1,0 +1,6 @@
+struct P { x: i32 }
+fn take(move p: P) {}
+fn bad(p: P) {
+    take(move p);
+    P q = p;
+}

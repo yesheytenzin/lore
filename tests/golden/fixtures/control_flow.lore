@@ -1,0 +1,36 @@
+struct Pair {
+  a: i32,
+  b: i32,
+}
+
+enum Kind {
+  Zero,
+  One(i32),
+}
+
+fn sum_to(n: i32) -> i32 {
+  i32 total = 0;
+  i32 i = 0;
+  while i <= n {
+    total = total + i;
+    i = i + 1;
+  }
+  return total;
+}
+
+fn kind_value(k: Kind) -> i32 {
+  match k {
+    Kind::Zero => { return 0; }
+    Kind::One(v) => { return v; }
+  }
+  return -1;
+}
+
+fn main() -> i32 {
+  Pair p = Pair(2, 3);
+  i32[3] xs = [1, 2, 3];
+  Kind k = Kind::One(4);
+  print_i32(sum_to(p.a + p.b) + xs[1] + kind_value(k));
+  print_nl();
+  return 0;
+}

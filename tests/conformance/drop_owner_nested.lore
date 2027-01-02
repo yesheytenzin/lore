@@ -1,0 +1,15 @@
+// expect: ok
+// Owner drop body runs before nested fields/payloads drop recursively.
+struct S { x: i32 }
+drop S { print_str("s"); print_i32(self.x); }
+struct O { s: S, n: i32 }
+drop O { print_str("O"); print_i32(self.n); }
+enum E { V(S), Z }
+drop E { print_str("E"); }
+fn main() -> i32 {
+  O o = O(S(1), 2);
+  print_str(":");
+  E e = E::V(S(3));
+  print_str(":");
+  return 0;
+}

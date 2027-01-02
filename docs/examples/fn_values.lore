@@ -1,0 +1,19 @@
+//! Runnable documentation example for non-capturing function values.
+/// ```lang-doc-test run
+/// fn inc(x: i32) -> i32 { return x + 1; }
+/// fn dbl(x: i32) -> i32 { return x * 2; }
+/// fn id[T](x: T) -> T { return x; }
+/// fn apply(f: fn(i32) -> i32, x: i32) -> i32 { return f(x); }
+/// fn make() -> fn(i32) -> i32 { return inc; }
+/// fn main() -> i32 {
+///   fn(i32) -> i32 g = inc;
+///   if g(4) != 5 || apply(inc, 5) != 6 { return 1; }
+///   (fn(i32) -> i32)[2] ops = [inc, dbl];
+///   if ops[0](6) != 7 || ops[1](7) != 14 { return 2; }
+///   if make()(8) != 9 { return 3; }
+///   fn(i32) -> i32 gid = id;
+///   if gid(9) != 9 { return 4; }
+///   return 0;
+/// }
+/// ```
+pub fn example_fn_values() -> i32 { return 0; }

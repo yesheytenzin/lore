@@ -1,0 +1,7 @@
+struct Holder { p: ptr[i32] }
+unchecked "proved by constant precondition" requires 1 == 1 impl Send for Holder {}
+struct Boxed { p: ptr[i32] }
+unchecked "needs explicit waiver" impl Share for Boxed {}
+struct Broken { p: ptr[i32] }
+unchecked "unsatisfiable precondition" requires 1 == 2 impl Send for Broken {}
+fn main() -> i32 { return 0; }

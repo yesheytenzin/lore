@@ -1,11 +1,14 @@
 // expect-error: E0000  (internal_error: verifier/optimizer fail closed on
 // corrupted or out-of-range IR; internal-only, not triggerable by source)
+// expect-error: E0372  (profile_error: malformed/unknown IR execution profile)
+#include "../../src/backend/ext_abi.h"
 #include "../../src/backend/direct_x64.h"
 #include "../../src/frontend/frontend.h"
 #include "../../src/ir/ir.h"
 #include "../../src/ir/layout.h"
 #include "../../src/ir/min_size.h"
 #include "../../src/ir/optimize.h"
+#include "../../src/ir/profile.h"
 #include "../../src/ir/verify.h"
 
 #include <stdio.h>
@@ -2194,6 +2197,123 @@ static void test_optimizer_range_assert_elision(void) {
 #endif
 }
 
+static void test_drop_move_lowering(void) {
+  const char *src =
+      "struct S { x: i32 }\n"
+      "drop S { print_str(\"d\"); print_i32(self.x); }\n"
+      "fn make(x: i32) -> S { print_i32(x); return S(x); }\n"
+      "fn take(move s: S) { print_i32(s.x); }\n"
+      "fn main() -> i32 {\n"
+      "  S a = S(1);\n"
+      "  a = S(2);\n"
+      "  S b = a;\n"
+      "  take(move b);\n"
+      "  S c = make(3);\n"
+      "  S(4);\n"
+      "  print_str(\":\");\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  int rc = parse_check_lower(src, &irm, &issues);
+  check(rc == 0, "drop move fixture lowers");
+  check(irm != NULL, "drop move module exists");
+  if (irm != NULL) {
+    size_t flags = 0;
+    for (size_t f = 0; f < irm->n_funcs; f++) {
+      for (size_t l = 0; l < irm->funcs[f].n_locals; l++) {
+        if (irm->funcs[f].locals[l].name != NULL &&
+            strcmp(irm->funcs[f].locals[l].name, "$dropflag") == 0) {
+          flags++;
+        }
+      }
+    }
+    check(flags >= 5u, "drop flags allocated for locals and move params");
+    lang_ir_issues_init(&issues);
+    int vrc = lang_ir_verify_module(irm, &issues);
+    check(vrc == 0 && issues.count == 0, "drop move IR verifies");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+  lang_ir_issues_free(&issues);
+  const char *simple =
+      "struct S { x: i32 }\n"
+      "drop S { print_str(\"d\"); print_i32(self.x); }\n"
+      "fn take(move s: S) { print_i32(s.x); }\n"
+      "fn main() -> i32 {\n"
+      "  S a = S(1);\n"
+      "  a = S(2);\n"
+      "  S b = a;\n"
+      "  take(move b);\n"
+      "  print_str(\":\");\n"
+      "  return 0;\n"
+      "}\n";
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(simple, 0, "d12d2:");
+#endif
+}
+
+static void test_drop_aggregate_lowering(void) {
+  const char *src =
+      "struct S { x: i32 }\n"
+      "drop S { print_str(\"d\"); print_i32(self.x); }\n"
+      "struct Outer { a: S, b: i32, c: S }\n"
+      "enum E { One(S), Two(i32, S), None }\n"
+      "fn main() -> i32 {\n"
+      "  Outer o = Outer(S(1), 2, S(3));\n"
+      "  match o { Outer(a,b,c) => { print_i32(a.x+b+c.x); } }\n"
+      "  print_str(\":\");\n"
+      "  E e = E::Two(4, S(5));\n"
+      "  match e { E::One(s) => { print_i32(s.x); }, "
+      "E::Two(n, _) => { print_i32(n); }, E::None => {} }\n"
+      "  print_str(\":\");\n"
+      "  S[2] arr = [S(7), S(8)];\n"
+      "  print_str(\":\");\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  int rc = parse_check_lower(src, &irm, &issues);
+  check(rc == 0, "drop aggregate/match fixture lowers");
+  check(irm != NULL, "drop aggregate/match module exists");
+  if (irm != NULL) {
+    size_t flags = 0;
+    int array_gets = 0;
+    int payloads = 0;
+    for (size_t f = 0; f < irm->n_funcs; f++) {
+      for (size_t l = 0; l < irm->funcs[f].n_locals; l++) {
+        if (irm->funcs[f].locals[l].name != NULL &&
+            strcmp(irm->funcs[f].locals[l].name, "$dropflag") == 0) {
+          flags++;
+        }
+      }
+      for (size_t i = 0; i < irm->funcs[f].n_instrs; i++) {
+        if (irm->funcs[f].instrs[i].op == LIR_ARRAY_GET) {
+          array_gets++;
+        }
+        if (irm->funcs[f].instrs[i].op == LIR_ENUM_PAYLOAD) {
+          payloads++;
+        }
+      }
+    }
+    check(flags >= 4u, "aggregate and match drop flags allocated");
+    check(array_gets >= 1, "array element destruction lowered");
+    check(payloads >= 1, "enum payload destruction/binding lowered");
+    lang_ir_issues_init(&issues);
+    int vrc = lang_ir_verify_module(irm, &issues);
+    check(vrc == 0 && issues.count == 0,
+          "drop aggregate/match IR verifies");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+  lang_ir_issues_free(&issues);
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "6d3d1:d54::d7d8");
+#endif
+}
+
 static void test_try_coalesce_drop_lower(void) {
   const char *src =
       "enum A { Bad }\n"
@@ -2740,6 +2860,312 @@ static void test_compact_layout_enum_packing(void) {
   lang_ir_module_free(irm);
 }
 
+static uint32_t find_struct_type(const LangIrModule *m, const char *name) {
+  for (size_t i = LANG_IR_PRIM_COUNT; i < m->n_types; i++) {
+    if (m->types[i].kind == LIR_T_STRUCT && m->types[i].name != NULL &&
+        strcmp(m->types[i].name, name) == 0) {
+      return (uint32_t)i;
+    }
+  }
+  return LANG_IR_NO_INDEX;
+}
+
+static uint32_t find_field_index(const LangIrModule *m, uint32_t stype,
+                                 const char *name) {
+  if (stype >= m->n_types || m->types[stype].fields == NULL) {
+    return LANG_IR_NO_INDEX;
+  }
+  for (uint32_t f = 0; f < m->types[stype].n_fields; f++) {
+    if (m->types[stype].fields[f].name != NULL &&
+        strcmp(m->types[stype].fields[f].name, name) == 0) {
+      return f;
+    }
+  }
+  return LANG_IR_NO_INDEX;
+}
+
+static uint32_t find_array_type(const LangIrModule *m, uint32_t elem,
+                                int64_t len) {
+  for (size_t i = LANG_IR_PRIM_COUNT; i < m->n_types; i++) {
+    if (m->types[i].kind == LIR_T_ARRAY && m->types[i].elem == elem &&
+        m->types[i].len == len) {
+      return (uint32_t)i;
+    }
+  }
+  return LANG_IR_NO_INDEX;
+}
+
+static void test_compact_layout_narrow_wide_niche(void) {
+  const char *src =
+      "struct Pack { b: u8, h: i16, s: i8, u: u16, w: i32, f: bool,"
+      " q: i64 }\n"
+      "enum Color { Red, Green, Blue }\n"
+      "enum OptU8 { None, Yes(u8) }\n"
+      "enum OptI16 { No, Y(i16) }\n"
+      "enum Wide { Only(i64) }\n"
+      "enum HandleOpt { Empty, Full(Box[i32]) }\n"
+      "enum Big { Left(i64), Right(i64) }\n"
+      "enum FloatEn { F(f64) }\n"
+      "enum ThreeEmpty { A, B, C(Box[i32]) }\n"
+      "fn main() -> i32 {\n"
+      "  Pack p = Pack(250, -1234, -7, 65000, -123, true, 5000000000i64);\n"
+      "  i8[4] bytes = [p.s, -1i8, 0i8, 3i8];\n"
+      "  i8[9] more = [1i8, 2i8, 3i8, 4i8, 5i8, 6i8, 7i8, 8i8, 9i8];\n"
+      "  u16[3] halves = [p.u, 1u16, 2u16];\n"
+      "  Color c = Color::Green;\n"
+      "  OptU8 a = OptU8::Yes(200u8);\n"
+      "  OptI16 b = OptI16::Y(-30000i16);\n"
+      "  Wide w = Wide::Only(-9999999999i64);\n"
+      "  Box[i32] bx = box(42);\n"
+      "  HandleOpt h = HandleOpt::Full(bx);\n"
+      "  Big big = Big::Left(1i64);\n"
+      "  FloatEn fe = FloatEn::F(1.5);\n"
+      "  ThreeEmpty te = ThreeEmpty::A;\n"
+      "  i32 r = (bytes[0] as i32) + (more[8] as i32) +\n"
+      "          (halves[0] as i32) + (p.w as i32);\n"
+      "  match c { Color::Red => { r = r + 1; },\n"
+      "            Color::Green => { r = r + 2; },\n"
+      "            Color::Blue => { r = r + 3; } }\n"
+      "  match a { OptU8::None => { r = r + 4; },\n"
+      "            OptU8::Yes(v) => { r = r + v as i32; } }\n"
+      "  match b { OptI16::No => { r = r + 5; },\n"
+      "            OptI16::Y(v) => { r = r + v as i32; } }\n"
+      "  match w { Wide::Only(v) => { r = r + v as i32; } }\n"
+      "  match h { HandleOpt::Empty => { r = r + 6; },\n"
+      "            HandleOpt::Full(pv) => { r = r + *pv; } }\n"
+      "  match big { Big::Left(v) => { r = r + v as i32; },\n"
+      "              Big::Right(_) => { r = r + 7; } }\n"
+      "  match fe { FloatEn::F(v) => { r = r + v as i32; } }\n"
+      "  match te { ThreeEmpty::A => { r = r + 8; },\n"
+      "             ThreeEmpty::B => { r = r + 9; },\n"
+      "             ThreeEmpty::C(_) => { r = r + 10; } }\n"
+      "  if r == 0 { print_i32(r); }\n"
+      "  box_free(bx);\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "narrow/wide/niche layout fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  uint32_t pack = find_struct_type(irm, "Pack");
+  uint32_t color = find_enum_type(irm, "Color");
+  uint32_t ou8 = find_enum_type(irm, "OptU8");
+  uint32_t oi16 = find_enum_type(irm, "OptI16");
+  uint32_t wide = find_enum_type(irm, "Wide");
+  uint32_t hop = find_enum_type(irm, "HandleOpt");
+  uint32_t big = find_enum_type(irm, "Big");
+  uint32_t fen = find_enum_type(irm, "FloatEn");
+  uint32_t three = find_enum_type(irm, "ThreeEmpty");
+  check(pack != LANG_IR_NO_INDEX && color != LANG_IR_NO_INDEX &&
+            ou8 != LANG_IR_NO_INDEX && oi16 != LANG_IR_NO_INDEX &&
+            wide != LANG_IR_NO_INDEX && hop != LANG_IR_NO_INDEX &&
+            big != LANG_IR_NO_INDEX && fen != LANG_IR_NO_INDEX &&
+            three != LANG_IR_NO_INDEX,
+        "narrow/wide/niche fixture has expected types");
+  LangIrLayoutStats st;
+  uint64_t sz = 0u, al = 0u;
+  check(lang_ir_layout_module(irm, LANG_IR_LAYOUT_COMPACT, &issues, &st) == 0,
+        "narrow/wide/niche compact layout succeeds");
+  check(lang_ir_verify_module(irm, &issues) == 0 &&
+            issues.count == 0,
+        "narrow/wide/niche compact IR verifies");
+  check(lang_ir_enum_packing(irm, color) == LANG_IR_ENUM_PACK_BOOL &&
+            lang_ir_enum_storage_width(irm, color) == 1u,
+        "three-variant bool-payload enum packs into one byte");
+  check(lang_ir_enum_packing(irm, ou8) == LANG_IR_ENUM_PACK_FIELDS &&
+            lang_ir_enum_payload_bits(irm, ou8) == 8u &&
+            lang_ir_enum_storage_width(irm, ou8) == 2u &&
+            lang_ir_enum_payload_signed(irm, ou8, 1u, 0u) == 0,
+        "u8 payload enum packs into a 2-byte unsigned slot");
+  check(lang_ir_enum_packing(irm, oi16) == LANG_IR_ENUM_PACK_FIELDS &&
+            lang_ir_enum_payload_bits(irm, oi16) == 16u &&
+            lang_ir_enum_storage_width(irm, oi16) == 4u &&
+            lang_ir_enum_payload_signed(irm, oi16, 1u, 0u) == 1,
+        "i16 payload enum packs into a signed 4-byte slot");
+  check(lang_ir_enum_packing(irm, wide) == LANG_IR_ENUM_PACK_FIELDS &&
+            lang_ir_enum_payload_bits(irm, wide) == 64u &&
+            lang_ir_enum_payload_width(irm, wide, 0u, 0u) == 64u,
+        "single-variant i64 enum packs into one 64-bit scalar");
+  check(lang_ir_enum_packing(irm, hop) == LANG_IR_ENUM_PACK_NICHE64 &&
+            lang_ir_enum_niche_nullary(irm, hop) == 0 &&
+            lang_ir_enum_niche_payload(irm, hop) == 1 &&
+            lang_ir_enum_storage_width(irm, hop) == 8u,
+        "Box handle option uses null-handle niche");
+  check(lang_ir_enum_packing(irm, big) == LANG_IR_ENUM_PACK_NONE &&
+            lang_ir_enum_packing(irm, fen) == LANG_IR_ENUM_PACK_NONE &&
+            lang_ir_enum_packing(irm, three) == LANG_IR_ENUM_PACK_NONE &&
+            lang_ir_enum_niche_nullary(irm, hop) == 0 &&
+            lang_ir_enum_niche_nullary(irm, big) == -1,
+        "wide two-variant, float, and multi-nullary enums fall back safely");
+  check(st.enum_types_packed == 5u && st.enum_bool_niche_packed == 1u &&
+            st.enum_fields_packed == 3u && st.enum_niche64_packed == 1u &&
+            st.enum_wide_payload_packed == 1u &&
+            st.enum_narrow_storage == 3u,
+        "enum layout stats count narrow, wide-payload and niche64 packs");
+  check(st.compact_fields_narrowed == 4u && st.compact_arrays_narrowed == 3u,
+        "LLVM-model compact field/array width stats count narrow slots");
+  check(lang_ir_layout_type_measure(irm, pack, &sz, &al) == 0 &&
+            sz == 24u && al == 8u,
+        "Pack measures 24 bytes with 8-byte alignment");
+  uint64_t fo = 0, fs = 0, fa = 0;
+  uint32_t fi_b = find_field_index(irm, pack, "b");
+  uint32_t fi_h = find_field_index(irm, pack, "h");
+  uint32_t fi_s = find_field_index(irm, pack, "s");
+  uint32_t fi_u = find_field_index(irm, pack, "u");
+  uint32_t fi_w = find_field_index(irm, pack, "w");
+  uint32_t fi_f = find_field_index(irm, pack, "f");
+  uint32_t fi_q = find_field_index(irm, pack, "q");
+  check(fi_b != LANG_IR_NO_INDEX && fi_h != LANG_IR_NO_INDEX &&
+            fi_s != LANG_IR_NO_INDEX && fi_u != LANG_IR_NO_INDEX &&
+            fi_w != LANG_IR_NO_INDEX && fi_f != LANG_IR_NO_INDEX &&
+            fi_q != LANG_IR_NO_INDEX,
+        "Pack fields retain names after reorder");
+  check(irm->types[pack].fields[fi_q].compact_width == 0u &&
+            irm->types[pack].fields[fi_w].compact_width == 0u &&
+            irm->types[pack].fields[fi_f].compact_width == 0u &&
+            irm->types[pack].fields[fi_b].compact_width == 1u &&
+            irm->types[pack].fields[fi_s].compact_width == 1u &&
+            irm->types[pack].fields[fi_h].compact_width == 2u &&
+            irm->types[pack].fields[fi_u].compact_width == 2u,
+        "Pack field compact widths distinguish narrow source types");
+  check(lang_ir_layout_field_span(irm, pack, fi_b, &fo, &fs, &fa) == 0 &&
+            fs == 1u && fa == 1u && fo % fa == 0u &&
+            lang_ir_layout_field_span(irm, pack, fi_h, &fo, &fs, &fa) == 0 &&
+            fs == 2u && fa == 2u && fo % fa == 0u &&
+            lang_ir_layout_field_span(irm, pack, fi_w, &fo, &fs, &fa) == 0 &&
+            fs == 4u && fa == 4u && fo % fa == 0u &&
+            lang_ir_layout_field_span(irm, pack, fi_q, &fo, &fs, &fa) == 0 &&
+            fs == 8u && fa == 8u && fo % fa == 0u,
+        "layout field spans align to 1/2/4/8-byte natural widths");
+  LangIrNativeSlot nq = lang_ir_native_field(irm, pack, fi_q);
+  LangIrNativeSlot nw = lang_ir_native_field(irm, pack, fi_w);
+  LangIrNativeSlot nh = lang_ir_native_field(irm, pack, fi_h);
+  LangIrNativeSlot nu = lang_ir_native_field(irm, pack, fi_u);
+  LangIrNativeSlot nb = lang_ir_native_field(irm, pack, fi_b);
+  LangIrNativeSlot ns = lang_ir_native_field(irm, pack, fi_s);
+  LangIrNativeSlot nf = lang_ir_native_field(irm, pack, fi_f);
+  check(nq.width == 8u && nw.width == 4u && nh.width == 2u &&
+            nu.width == 2u && nb.width == 1u && ns.width == 1u &&
+            nf.width == 1u && nq.offset == 0u && nw.offset == 8u &&
+            nh.offset == 12u && nu.offset == 14u && nb.offset == 16u &&
+            ns.offset == 17u && nf.offset == 18u,
+        "native cell layout packs byte/half/word/wide fields at aligned offsets");
+  check(nh.is_signed == 1u && nu.is_signed == 0u &&
+            ns.is_signed == 1u && nb.is_signed == 0u &&
+            nf.is_signed == 0u,
+        "native half/byte slots preserve signedness");
+  check(lang_ir_native_struct_words(irm, pack) == 3u,
+        "native Pack cell is word-rounded to 3 words");
+  uint32_t a8 = find_array_type(irm, LIR_T_I32, 4);
+  uint32_t u16a = find_array_type(irm, LIR_T_U32, 3);
+  uint32_t a9 = find_array_type(irm, LIR_T_I32, 9);
+  check(a8 != LANG_IR_NO_INDEX && u16a != LANG_IR_NO_INDEX &&
+            a9 != LANG_IR_NO_INDEX,
+        "fixture has narrow arrays");
+  LangIrNativeSlot e8 = lang_ir_native_elem(irm, a8);
+  LangIrNativeSlot e16 = lang_ir_native_elem(irm, u16a);
+  check(e8.width == 1u && e8.shift == 0u && e8.is_signed == 1u &&
+            e16.width == 2u && e16.shift == 1u && e16.is_signed == 0u &&
+            lang_ir_native_array_words(irm, a9, 9u) == 2u,
+        "native narrow arrays use byte/halfword cells and word rounding");
+  check(st.native_struct_bytes == 24u && st.native_fields_narrowed == 6u &&
+            st.native_fields_byte == 3u && st.native_fields_half == 2u &&
+            st.native_fields_word == 1u &&
+            st.native_arrays_narrowed == 3u &&
+            st.struct_compact_bytes < st.struct_slot_bytes,
+        "native size stats record packed cell and array receipts");
+  LangIrLayoutStats st2;
+  check(lang_ir_layout_module(irm, LANG_IR_LAYOUT_COMPACT, &issues, &st2) == 0,
+        "narrow/wide/niche compact layout is idempotent");
+  check(st2.struct_types_reordered == 0u && st2.enum_types_packed == 0u &&
+            st2.struct_new_rewritten == 0u &&
+            lang_ir_enum_packing(irm, hop) == LANG_IR_ENUM_PACK_NICHE64 &&
+            lang_ir_enum_storage_width(irm, ou8) == 2u,
+        "second compact pass preserves narrow/wide/niche layout");
+  check(lang_ir_verify_module(irm, &issues) == 0,
+        "idempotent narrow/wide/niche IR verifies");
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+}
+
+static void test_compact_layout_pinning_and_fail_closed(void) {
+  const char *pin_src =
+      "struct Pinned { a: i8, b: u16, c: i32 }\n"
+      "fn touch(p: Pinned) -> i32 {\n"
+      "  view mut i8 va = &mut p.a;\n"
+      "  *va = -5i8;\n"
+      "  view mut u16 vb = &mut p.b;\n"
+      "  *vb = 65000u16;\n"
+      "  return (p.a as i32) + (p.b as i32) + p.c;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  Pinned p = Pinned(-1i8, 2u16, 3);\n"
+      "  print_i32(touch(p)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(pin_src, &irm, &issues) == 0 && irm != NULL,
+        "pinned narrow layout fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm != NULL) {
+    uint32_t pin = find_struct_type(irm, "Pinned");
+    LangIrLayoutStats st;
+    lang_ir_issues_init(&issues);
+    check(pin != LANG_IR_NO_INDEX &&
+              lang_ir_layout_module(irm, LANG_IR_LAYOUT_COMPACT, &issues,
+                                    &st) == 0,
+          "addressed narrow fields compact layout succeeds");
+    check(pin != LANG_IR_NO_INDEX &&
+              irm->types[pin].fields[0].compact_width == 0u &&
+              irm->types[pin].fields[1].compact_width == 0u &&
+              lang_ir_native_field(irm, pin, 0u).width == 8u &&
+              lang_ir_native_field(irm, pin, 1u).width == 8u &&
+              st.compact_fields_narrowed == 0u &&
+              st.native_slots_pinned >= 2u,
+          "address-taken narrow fields stay 8-byte pinned");
+    check(lang_ir_verify_module(irm, &issues) == 0,
+          "pinned narrow layout IR verifies");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+  const char *bad_src =
+      "struct Broken { a: i32, b: i32 }\n"
+      "fn main() -> i32 { Broken b = Broken(1, 2); return b.a; }\n";
+  irm = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(bad_src, &irm, &issues) == 0 && irm != NULL,
+        "fail-closed layout fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm != NULL) {
+    uint32_t broken = find_struct_type(irm, "Broken");
+    LangIrLayoutStats st;
+    LangIrField *saved =
+        broken != LANG_IR_NO_INDEX ? irm->types[broken].fields : NULL;
+    lang_ir_issues_init(&issues);
+    if (broken != LANG_IR_NO_INDEX) {
+      irm->types[broken].fields = NULL;
+      check(lang_ir_layout_module(irm, LANG_IR_LAYOUT_COMPACT, &issues,
+                                  &st) != 0,
+            "malformed struct layout fails closed");
+      check(issues.count > 0 &&
+                strcmp(issues.items[0].code, "E0000") == 0 &&
+                st.struct_types_total == 0u &&
+                st.native_fields_narrowed == 0u,
+            "fail-closed layout reports E0000 and zeroes stats");
+      irm->types[broken].fields = saved;
+    }
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+}
+
 /* SRA must fail closed on dynamic indexing and aggregate escapes. */
 static void test_optimizer_sra_dynamic_escape_fail_closed(void) {
   const char *src =
@@ -2778,6 +3204,18 @@ static void test_optimizer_sra_dynamic_escape_fail_closed(void) {
     check(lang_ir_optimize_module_stats(irm, 1, &issues, &st2) == 0 &&
               st2.scalar_replacements == 0u,
           "SRA fail-closed optimization is idempotent");
+    lang_ir_issues_free(&issues);
+    LangIrOptimizeStats st_o2;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(irm, 2, &issues, &st_o2) == 0 &&
+              issues.count == 0,
+          "escaped aggregate fixture optimizes at -O2 after inlining");
+    lang_ir_issues_free(&issues);
+    check(st_o2.inline_sites >= 1u && st_o2.scalar_replacements >= 1u,
+          "small inlined callee makes escaped local aggregate scalar-replaced");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+          "-O2 inlined/SRA escaped aggregate IR verifies");
     lang_ir_issues_free(&issues);
     lang_ir_module_free(irm);
   }
@@ -2890,6 +3328,2439 @@ static void test_optimizer_scalar_replacement_stats(void) {
 #endif
 }
 
+static int module_has_local_prefix(const LangIrModule *m, const char *prefix) {
+  for (size_t f = 0; f < m->n_funcs; f++) {
+    for (size_t l = 0; l < m->funcs[f].n_locals; l++) {
+      const char *name = m->funcs[f].locals[l].name;
+      if (name != NULL && strncmp(name, prefix, strlen(prefix)) == 0) {
+        return 1;
+      }
+    }
+  }
+  return 0;
+}
+
+static void test_optimizer_cse_stats(void) {
+  const char *src =
+      "global bump_g: i32 = 0;\n"
+      "fn f(n: i32, c: bool) -> i32 {\n"
+      "  i32 s = (n & 255) + (n & 255);\n"
+      "  if c { s = s + ((n & 255) * 2); }\n"
+      "  else { s = s + ((n & 255) + 3); }\n"
+      "  return s + (n & 255) + bump_g;\n"
+      "}\n"
+      "fn write_local(x: i32) -> i32 {\n"
+      "  i32 a = x + 1;\n"
+      "  i32 b = x + 1;\n"
+      "  x = x + 2;\n"
+      "  i32 c = x + 1;\n"
+      "  return a + b + c;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(f(300, true)); print_nl();\n"
+      "  print_i32(f(300, false)); print_nl();\n"
+      "  print_i32(write_local(5)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  const char *out = "220\n179\n20\n";
+  LangIrIssueList issues;
+  LangIrModule *a = NULL;
+  LangIrModule *b = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &a, &issues) == 0 && a != NULL,
+        "CSE fixture a lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &b, &issues) == 0 && b != NULL,
+        "CSE fixture b lowers");
+  lang_ir_issues_free(&issues);
+  if (a == NULL || b == NULL) {
+    lang_ir_module_free(a);
+    lang_ir_module_free(b);
+    return;
+  }
+  LangIrOptimizeStats st1;
+  LangIrOptimizeStats st2;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(a, 1, &issues, &st1) == 0 &&
+            issues.count == 0,
+        "CSE fixture optimizes at -O1");
+  lang_ir_issues_free(&issues);
+  check(st1.cse_expressions >= 2u && st1.cse_temporaries >= 1u,
+        "CSE eliminates repeated pure expressions with a temporary");
+  check(st1.cse_local_reuses >= 1u &&
+            st1.cse_global_reuses >= 1u,
+        "CSE reports both local and dominating-block reuses");
+  check(st1.cse_local_reuses + st1.cse_global_reuses ==
+            st1.cse_expressions,
+        "CSE reuse counters partition eliminated expressions");
+  check(module_has_local_prefix(a, "$cse"),
+        "CSE materializes a $cse temporary local");
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(a, &issues) == 0 && issues.count == 0,
+        "CSE optimized IR verifies");
+  lang_ir_issues_free(&issues);
+  /* A write to a local between expressions prevents cross-version reuse;
+   * the second x + 1 must remain recomputed rather than aliasing x + 1 from
+   * before the assignment. Runtime parity below also checks the value. */
+  LangIrOptimizeStats st_second;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(a, 1, &issues, &st_second) == 0 &&
+            issues.count == 0,
+        "CSE optimized IR re-optimizes cleanly");
+  lang_ir_issues_free(&issues);
+  check(st_second.cse_expressions == 0u,
+        "CSE reaches a fixed point after one rewrite round");
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(b, 1, &issues, &st2) == 0 &&
+            issues.count == 0,
+        "CSE determinism fixture optimizes at -O1");
+  lang_ir_issues_free(&issues);
+  check(st1.cse_expressions == st2.cse_expressions &&
+            st1.cse_local_reuses == st2.cse_local_reuses &&
+            st1.cse_global_reuses == st2.cse_global_reuses &&
+            st1.cse_temporaries == st2.cse_temporaries &&
+            st1.instrs_after == st2.instrs_after,
+        "CSE stats are deterministic across runs");
+  size_t alen = 0;
+  size_t blen = 0;
+  char *air = emit_ir_to_string(a, &alen);
+  char *bir = emit_ir_to_string(b, &blen);
+  check(air != NULL && bir != NULL && alen == blen &&
+            memcmp(air, bir, blen) == 0,
+        "CSE optimized IR is deterministic across runs");
+  free(air);
+  free(bir);
+  lang_ir_module_free(a);
+  lang_ir_module_free(b);
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, out);
+  /* Shared trapping expression keeps the first trap exactly once per path:
+   * the first division traps before the second can be reused. */
+  const char *trap_src =
+      "fn divtwice(x: i32) -> i32 {\n"
+      "  i32 a = 10 / (x - 1);\n"
+      "  i32 b = 10 / (x - 1);\n"
+      "  return a + b;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(divtwice(2)); print_nl();\n"
+      "  print_i32(divtwice(1)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(trap_src, 101, "20\n");
+  const char *ovf_src =
+      "fn addtwice(x: i32) -> i32 {\n"
+      "  i32 a = x + 1;\n"
+      "  i32 b = x + 1;\n"
+      "  return a + b;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(addtwice(2147483647)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(ovf_src, 101, "");
+#endif
+}
+
+static void test_optimizer_self_tail_call_stats(void) {
+  const char *src =
+      "fn sum(n: i32, acc: i32) -> i32 {\n"
+      "  if n <= 0 { return acc; }\n"
+      "  return sum(n - 1, acc + n);\n"
+      "}\n"
+      "fn fact(n: i32) -> i32 {\n"
+      "  if n <= 1 { return 1; }\n"
+      "  return n * fact(n - 1);\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(sum(100, 0)); print_nl();\n"
+      "  print_i32(fact(5)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *o1 = NULL;
+  LangIrModule *o2 = NULL;
+  LangIrModule *o2b = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o1, &issues) == 0 && o1 != NULL,
+        "tail-call O1 fixture lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o2, &issues) == 0 && o2 != NULL,
+        "tail-call O2 fixture lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &o2b, &issues) == 0 && o2b != NULL,
+        "tail-call O2 determinism fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (o1 == NULL || o2 == NULL || o2b == NULL) {
+    lang_ir_module_free(o1);
+    lang_ir_module_free(o2);
+    lang_ir_module_free(o2b);
+    return;
+  }
+  LangIrOptimizeStats st1;
+  LangIrOptimizeStats st2;
+  LangIrOptimizeStats st2b;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o1, 1, &issues, &st1) == 0 &&
+            issues.count == 0,
+        "tail-call fixture optimizes at -O1");
+  lang_ir_issues_free(&issues);
+  check(st1.self_tail_calls == 0u,
+        "-O1 leaves self tail calls alone");
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o2, 2, &issues, &st2) == 0 &&
+            issues.count == 0,
+        "tail-call fixture optimizes at -O2");
+  lang_ir_issues_free(&issues);
+  check(st2.self_tail_calls == 1u,
+        "-O2 lowers the direct self tail call to a loop backedge");
+  check(count_calls_in_function(o2, "sum") == 0,
+        "self tail recursion no longer calls sum");
+  check(count_calls_in_function(o2, "fact") == 1,
+        "non-tail recursive call remains a call");
+  check(module_has_local_prefix(o2, "$cse") == 0,
+        "tail fixture does not require CSE temps");
+#if defined(__linux__) && defined(__x86_64__)
+  {
+    LangIrIssueList nissues;
+    LangIrModule *native = NULL;
+    DirectX64SizeStats nst;
+    uint8_t *nbin = NULL;
+    size_t nlen = 0;
+    lang_ir_issues_init(&nissues);
+    check(parse_check_lower(src, &native, &nissues) == 0 && native != NULL,
+          "native tail-call stats fixture lowers");
+    lang_ir_issues_free(&nissues);
+    if (native != NULL) {
+      LangIrOptimizeStats nopt;
+      lang_ir_issues_init(&nissues);
+      check(lang_ir_optimize_module_stats(native, 1, &nissues, &nopt) == 0 &&
+                nissues.count == 0,
+            "native tail-call stats fixture optimizes at -O1");
+      lang_ir_issues_free(&nissues);
+      lang_ir_issues_init(&nissues);
+      check(direct_x64_emit_executable_stats(native, &nbin, &nlen,
+                                             &nissues, &nst) == 0 &&
+                nissues.count == 0 && nbin != NULL &&
+                nst.tail_calls_native >= 1u,
+            "direct x86-64 reports deterministic native tail-jump receipt");
+      lang_ir_issues_free(&nissues);
+      direct_x64_free(nbin);
+      lang_ir_module_free(native);
+    }
+  }
+#endif
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(o2, &issues) == 0 && issues.count == 0,
+        "tail-call optimized IR verifies");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o2b, 2, &issues, &st2b) == 0 &&
+            issues.count == 0,
+        "tail-call determinism fixture optimizes at -O2");
+  lang_ir_issues_free(&issues);
+  check(st2.self_tail_calls == st2b.self_tail_calls &&
+            st2.instrs_after == st2b.instrs_after &&
+            st2.cse_expressions == st2b.cse_expressions,
+        "tail-call stats are deterministic across runs");
+  size_t alen = 0;
+  size_t blen = 0;
+  char *air = emit_ir_to_string(o2, &alen);
+  char *bir = emit_ir_to_string(o2b, &blen);
+  check(air != NULL && bir != NULL && alen == blen &&
+            memcmp(air, bir, blen) == 0,
+        "tail-call optimized IR is deterministic across runs");
+  free(air);
+  free(bir);
+  LangIrOptimizeStats st3;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(o2, 2, &issues, &st3) == 0 &&
+            issues.count == 0,
+        "tail-call optimized IR re-optimizes cleanly");
+  lang_ir_issues_free(&issues);
+  check(st3.self_tail_calls == 0u,
+        "self tail-call lowering is idempotent");
+  lang_ir_module_free(o1);
+  lang_ir_module_free(o2);
+  lang_ir_module_free(o2b);
+
+  /* A defer inserts cleanup between the call and return, so the direct tail
+   * call pattern must remain a call and run the cleanup at every level. */
+  const char *defer_src =
+      "fn rec(n: i32) -> i32 {\n"
+      "  defer { print_i32(9); print_nl(); }\n"
+      "  if n <= 0 { return 0; }\n"
+      "  return rec(n - 1);\n"
+      "}\n"
+      "fn main() -> i32 { print_i32(rec(2)); print_nl(); return 0; }\n";
+  LangIrModule *df = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(defer_src, &df, &issues) == 0 && df != NULL,
+        "defer tail fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (df != NULL) {
+    LangIrOptimizeStats dst;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(df, 2, &issues, &dst) == 0 &&
+              issues.count == 0,
+          "defer tail fixture optimizes at -O2");
+    lang_ir_issues_free(&issues);
+    check(dst.self_tail_calls == 0u,
+          "defer cleanup blocks self tail-call elimination");
+    lang_ir_issues_free(&issues);
+    check(lang_ir_verify_module(df, &issues) == 0 && issues.count == 0,
+          "defer tail optimized IR verifies");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(df);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(
+      src, 0, "5050\n120\n");
+  const char *trap_src =
+      "fn boom(n: i32) -> i32 {\n"
+      "  if n == 0 { return 10 / 0; }\n"
+      "  return boom(n - 1);\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(1); print_nl();\n"
+      "  print_i32(boom(4)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(trap_src, 101, "1\n");
+  check_optimizer_execution_parity(defer_src, 0, "9\n9\n9\n0\n");
+  /* A deep tail-recursive call must run in constant stack space at -O2. */
+  const char *deep_src =
+      "fn walk(n: i32, acc: i32) -> i32 {\n"
+      "  if n <= 0 { return acc; }\n"
+      "  return walk(n - 1, acc + 1);\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(walk(200000, 0)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList deep_issues;
+  LangIrModule *deep = NULL;
+  lang_ir_issues_init(&deep_issues);
+  check(parse_check_lower(deep_src, &deep, &deep_issues) == 0 &&
+            deep != NULL,
+        "deep tail-recursion fixture lowers");
+  lang_ir_issues_free(&deep_issues);
+  if (deep != NULL) {
+    LangIrOptimizeStats deep_st;
+    lang_ir_issues_init(&deep_issues);
+    check(lang_ir_optimize_module_stats(deep, 2, &deep_issues, &deep_st) == 0 &&
+              deep_issues.count == 0,
+          "deep tail fixture optimizes at -O2");
+    lang_ir_issues_free(&deep_issues);
+    check(deep_st.self_tail_calls == 1u,
+          "deep tail fixture lowers its tail call");
+    char *text = NULL;
+    size_t len = 0;
+    int exit_code = -1;
+    check(emit_and_run_module(deep, &text, &len, &exit_code) == 0 &&
+              exit_code == 0 && text != NULL &&
+              strcmp(text, "200000\n") == 0,
+          "deep tail recursion runs in constant stack space");
+    free(text);
+    lang_ir_module_free(deep);
+  }
+#endif
+}
+
+static void test_optimizer_affine_and_nested_stats(void) {
+  const char *nested_src =
+      "fn nested() -> i32 {\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < 2 {\n"
+      "    i32 j = 0;\n"
+      "    while j < 3 {\n"
+      "      s = s + i * 10 + j;\n"
+      "      j = j + 1;\n"
+      "    }\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 { print_i32(nested()); print_nl(); return 0; }\n";
+  const char *affine_src =
+      "fn affine() -> i32 {\n"
+      "  i32 i = 1;\n"
+      "  i32 s = 0;\n"
+      "  while i < 100 {\n"
+      "    s = s + i * 7;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 { print_i32(affine()); print_nl(); return 0; }\n";
+  const char *affine_trap_src =
+      "fn main() -> i32 {\n"
+      "  i32 i = 1;\n"
+      "  i32 s = 0;\n"
+      "  while i < 1000 {\n"
+      "    s = s + i * 3000000;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  print_i32(s); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  const char *zero_trip_src =
+      "fn main() -> i32 {\n"
+      "  i32 i = 1;\n"
+      "  i32 s = 0;\n"
+      "  while i < 1 {\n"
+      "    s = s + i * 2147483647;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  print_i32(s + 5); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *nested = NULL;
+  LangIrModule *affine = NULL;
+  LangIrModule *trap = NULL;
+  LangIrModule *zero = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(nested_src, &nested, &issues) == 0 && nested != NULL,
+        "nested counted-loop fixture lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(affine_src, &affine, &issues) == 0 && affine != NULL,
+        "affine induction fixture lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(affine_trap_src, &trap, &issues) == 0 && trap != NULL,
+        "affine trap fixture lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(zero_trip_src, &zero, &issues) == 0 && zero != NULL,
+        "affine zero-trip fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (nested != NULL) {
+    LangIrOptimizeStats nst;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(nested, 2, &issues, &nst) == 0 &&
+              issues.count == 0,
+          "nested counted-loop fixture optimizes at -O2");
+    lang_ir_issues_free(&issues);
+    check(nst.loops_unrolled >= 2u,
+          "nested counted loops are fully unrolled after inner cleanup");
+    check(nst.loop_unrolled_iterations == 5u,
+          "nested unroll visits three inner and two outer iterations");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(nested, &issues) == 0 && issues.count == 0,
+          "nested unrolled IR verifies");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(nested);
+  }
+  if (affine != NULL) {
+    LangIrOptimizeStats ast;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(affine, 2, &issues, &ast) == 0 &&
+              issues.count == 0,
+          "affine induction fixture optimizes at -O2");
+    lang_ir_issues_free(&issues);
+    check(ast.affine_strength_reductions >= 1u &&
+              ast.affine_temporaries >= 1u,
+          "affine source loop lowers iv * k to a recurrence accumulator");
+    check(module_has_local_prefix(affine, "$aff"),
+          "affine strength reduction allocates a $aff temporary");
+    size_t alen = 0;
+    char *air = emit_ir_to_string(affine, &alen);
+    check(air != NULL, "affine IR dumps");
+    if (air != NULL) {
+      size_t muls = 0;
+      for (const char *p = air; (p = strstr(p, "mul ")) != NULL; p++) {
+        muls++;
+      }
+      check(muls == 0u,
+            "affine loop removes body multiply (init folds constant)");
+      free(air);
+    }
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(affine, &issues) == 0 && issues.count == 0,
+          "affine strength-reduced IR verifies");
+    lang_ir_issues_free(&issues);
+    LangIrOptimizeStats ast2;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(affine, 2, &issues, &ast2) == 0 &&
+              issues.count == 0,
+          "affine optimized IR re-optimizes cleanly");
+    lang_ir_issues_free(&issues);
+    check(ast2.affine_strength_reductions == 0u,
+          "affine strength reduction is idempotent");
+    lang_ir_module_free(affine);
+  }
+  if (trap != NULL) {
+    LangIrOptimizeStats tst;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(trap, 2, &issues, &tst) == 0 &&
+              issues.count == 0,
+          "affine trap fixture optimizes at -O2");
+    lang_ir_issues_free(&issues);
+    check(tst.affine_strength_reductions == 0u,
+          "affine strength reduction rejects loops whose product can trap");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(trap, &issues) == 0 && issues.count == 0,
+          "rejected affine trap fixture verifies");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(trap);
+  }
+  if (zero != NULL) {
+    LangIrOptimizeStats zst;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(zero, 2, &issues, &zst) == 0 &&
+              issues.count == 0,
+          "affine zero-trip fixture optimizes at -O2");
+    lang_ir_issues_free(&issues);
+    check(zst.affine_strength_reductions == 0u,
+          "zero-trip loop is not rewritten to trap during init");
+    lang_ir_issues_free(&issues);
+    check(lang_ir_verify_module(zero, &issues) == 0 && issues.count == 0,
+          "zero-trip affine fixture verifies");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(zero);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(nested_src, 0, "36\n");
+  check_optimizer_execution_parity(affine_src, 0, "34650\n");
+  check_optimizer_execution_parity(affine_trap_src, 101, "");
+  check_optimizer_execution_parity(zero_trip_src, 0, "5\n");
+#endif
+}
+
+static void test_optimizer_view_alias_conservative(void) {
+  const char *src =
+      "fn pure(a: i32) -> i32 {\n"
+      "  return a + (1 + 2);\n"
+      "}\n"
+      "fn via_view(x: i32) -> i32 {\n"
+      "  i32 y = x;\n"
+      "  view mut i32 v = &mut y;\n"
+      "  *v = *v + 1;\n"
+      "  i32 z = y;\n"
+      "  y = z + 2;\n"
+      "  return y;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(via_view(5));\n"
+      "  print_str(\":\");\n"
+      "  print_i32(pure(4));\n"
+      "  print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "view alias optimizer fixture lowers");
+  if (irm != NULL) {
+    size_t view_before = 0, pure_before = 0;
+    for (size_t i = 0; i < irm->n_funcs; i++) {
+      if (irm->funcs[i].name != NULL &&
+          strcmp(irm->funcs[i].name, "via_view") == 0) {
+        view_before = irm->funcs[i].n_instrs;
+      }
+      if (irm->funcs[i].name != NULL &&
+          strcmp(irm->funcs[i].name, "pure") == 0) {
+        pure_before = irm->funcs[i].n_instrs;
+      }
+    }
+    check(view_before > 0 && pure_before > 0,
+          "view alias fixture has both functions");
+    LangIrOptimizeStats st;
+    check(lang_ir_optimize_module_stats(irm, 2, &issues, &st) == 0 &&
+              issues.count == 0,
+          "view alias fixture optimizes safely");
+    size_t view_after = 0, pure_after = 0;
+    for (size_t i = 0; i < irm->n_funcs; i++) {
+      if (irm->funcs[i].name != NULL &&
+          strcmp(irm->funcs[i].name, "via_view") == 0) {
+        view_after = irm->funcs[i].n_instrs;
+      }
+      if (irm->funcs[i].name != NULL &&
+          strcmp(irm->funcs[i].name, "pure") == 0) {
+        pure_after = irm->funcs[i].n_instrs;
+      }
+    }
+    check(view_after == view_before,
+          "alias-bearing view function is left unoptimized");
+    check(pure_after < pure_before,
+          "alias-free function in view module still optimizes");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "8:7\n");
+#endif
+}
+
+static void test_optimizer_cse_commutative_and_global_loads(void) {
+  const char *src =
+      "global g_ro: i32 = 7;\n"
+      "global g_mut: i32 = 3;\n"
+      "fn bump() -> i32 {\n"
+      "  g_mut = g_mut + 1;\n"
+      "  return g_mut;\n"
+      "}\n"
+      "fn comm(a: i32, b: i32) -> i32 {\n"
+      "  i32 x = a + b;\n"
+      "  i32 y = b + a;\n"
+      "  i32 z = (a & b) + (b & a);\n"
+      "  i32 w = a * b + b * a;\n"
+      "  return x + y + z + w;\n"
+      "}\n"
+      "fn globals(x: i32) -> i32 {\n"
+      "  i32 a = g_ro + x;\n"
+      "  i32 b = g_ro * x;\n"
+      "  return a + b;\n"
+      "}\n"
+      "fn side_effect(x: i32) -> i32 {\n"
+      "  i32 a = g_mut;\n"
+      "  bump();\n"
+      "  i32 b = g_mut;\n"
+      "  g_mut = 9;\n"
+      "  i32 c = g_mut;\n"
+      "  return a + b + c + x;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(comm(3, 4)); print_nl();\n"
+      "  print_i32(globals(5)); print_nl();\n"
+      "  print_i32(side_effect(1)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  const char *fadd_src =
+      "fn fadd(a: f64, b: f64) -> f64 {\n"
+      "  f64 x = a + b;\n"
+      "  f64 y = b + a;\n"
+      "  return x + y;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *a = NULL;
+  LangIrModule *b = NULL;
+  LangIrModule *fadd = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &a, &issues) == 0 && a != NULL,
+        "CSE extension fixture a lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &b, &issues) == 0 && b != NULL,
+        "CSE extension fixture b lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(fadd_src, &fadd, &issues) == 0 && fadd != NULL,
+        "CSE f64 add fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (a != NULL) {
+    LangIrOptimizeStats st1;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(a, 1, &issues, &st1) == 0 &&
+              issues.count == 0,
+          "CSE extension fixture optimizes at -O1");
+    lang_ir_issues_free(&issues);
+    check(st1.cse_commutative_reuses >= 3u,
+          "CSE canonicalizes commutative integer operands");
+    check(st1.cse_global_load_reuses >= 1u,
+          "CSE shares a read-only global load across expressions");
+    check(st1.cse_local_reuses + st1.cse_global_reuses ==
+              st1.cse_expressions,
+          "CSE extension reuse counters still partition expressions");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(a, &issues) == 0 && issues.count == 0,
+          "CSE extension optimized IR verifies");
+    lang_ir_issues_free(&issues);
+    LangIrOptimizeStats st2;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(a, 1, &issues, &st2) == 0 &&
+              issues.count == 0,
+          "CSE extension IR re-optimizes cleanly");
+    lang_ir_issues_free(&issues);
+    check(st2.cse_expressions == 0u && st2.cse_commutative_reuses == 0u &&
+              st2.cse_global_load_reuses == 0u,
+          "CSE extension reaches a fixed point");
+    if (b != NULL) {
+      LangIrOptimizeStats stb;
+      lang_ir_issues_init(&issues);
+      check(lang_ir_optimize_module_stats(b, 1, &issues, &stb) == 0 &&
+                issues.count == 0,
+            "CSE extension determinism fixture optimizes");
+      lang_ir_issues_free(&issues);
+      check(stb.cse_expressions == st1.cse_expressions &&
+                stb.cse_commutative_reuses == st1.cse_commutative_reuses &&
+                stb.cse_global_load_reuses ==
+                    st1.cse_global_load_reuses &&
+                stb.cse_temporaries == st1.cse_temporaries,
+            "CSE extension stats are deterministic");
+      size_t alen = 0, blen = 0;
+      char *air = emit_ir_to_string(a, &alen);
+      char *bir = emit_ir_to_string(b, &blen);
+      check(air != NULL && bir != NULL && alen == blen &&
+                memcmp(air, bir, blen) == 0,
+            "CSE extension optimized IR is deterministic");
+      free(air);
+      free(bir);
+    }
+    lang_ir_module_free(a);
+    lang_ir_module_free(b);
+  }
+  if (fadd != NULL) {
+    LangIrOptimizeStats fst;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(fadd, 1, &issues, &fst) == 0 &&
+              issues.count == 0,
+          "f64 add fixture optimizes at -O1");
+    lang_ir_issues_free(&issues);
+    check(fst.cse_commutative_reuses == 0u && fst.cse_expressions == 0u,
+          "f64 add operand order is not canonicalized");
+    lang_ir_module_free(fadd);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "38\n47\n17\n");
+#endif
+}
+
+static void test_optimizer_affine_peeled_nonliteral(void) {
+  const char *src =
+      "fn sum_to(n: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 s = 0;\n"
+      "  while i < n {\n"
+      "    s = s + i * 7;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn down(n: i32) -> i32 {\n"
+      "  i32 i = n;\n"
+      "  i32 s = 0;\n"
+      "  while i > 0 {\n"
+      "    s = s + i * 3;\n"
+      "    i = i - 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn from_start(start: i32) -> i32 {\n"
+      "  i32 i = start;\n"
+      "  i32 s = 0;\n"
+      "  while i < 20 {\n"
+      "    s = s + i * 5;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn zero_i(n: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 s = 0;\n"
+      "  while i < n {\n"
+      "    s = s + i * 9;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return i * 100 + s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(sum_to(100)); print_nl();\n"
+      "  print_i32(down(10)); print_nl();\n"
+      "  print_i32(from_start(7)); print_nl();\n"
+      "  print_i32(zero_i(0)); print_nl();\n"
+      "  print_i32(zero_i(3)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  const char *trap_src =
+      "fn ovf(n: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 s = 0;\n"
+      "  while i < n {\n"
+      "    s = s + i * 100000;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(1); print_nl();\n"
+      "  print_i32(ovf(30000)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *a = NULL;
+  LangIrModule *b = NULL;
+  LangIrModule *trap = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &a, &issues) == 0 && a != NULL,
+        "peeled affine fixture a lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &b, &issues) == 0 && b != NULL,
+        "peeled affine fixture b lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(trap_src, &trap, &issues) == 0 && trap != NULL,
+        "peeled affine trap fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (a != NULL) {
+    LangIrOptimizeStats st1;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(a, 2, &issues, &st1) == 0 &&
+              issues.count == 0,
+          "peeled affine fixture optimizes at -O2");
+    lang_ir_issues_free(&issues);
+    check(st1.affine_peeled_loops >= 4u &&
+              st1.affine_strength_reductions >= 4u &&
+              st1.affine_temporaries >= 4u,
+          "non-literal affine loops peel and keep $aff accumulators");
+    check(module_has_local_prefix(a, "$aff"),
+          "peeled affine loops materialize $aff locals");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(a, &issues) == 0 && issues.count == 0,
+          "peeled affine IR verifies");
+    lang_ir_issues_free(&issues);
+    LangIrOptimizeStats st2;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(a, 2, &issues, &st2) == 0 &&
+              issues.count == 0,
+          "peeled affine IR re-optimizes cleanly");
+    lang_ir_issues_free(&issues);
+    check(st2.affine_peeled_loops == 0u &&
+              st2.affine_strength_reductions == 0u,
+          "peeled affine strength reduction is idempotent");
+    if (b != NULL) {
+      LangIrOptimizeStats stb;
+      lang_ir_issues_init(&issues);
+      check(lang_ir_optimize_module_stats(b, 2, &issues, &stb) == 0 &&
+                issues.count == 0,
+            "peeled affine determinism fixture optimizes");
+      lang_ir_issues_free(&issues);
+      check(stb.affine_peeled_loops == st1.affine_peeled_loops &&
+                stb.affine_strength_reductions ==
+                    st1.affine_strength_reductions &&
+                stb.affine_temporaries == st1.affine_temporaries,
+            "peeled affine stats are deterministic");
+      size_t alen = 0, blen = 0;
+      char *air = emit_ir_to_string(a, &alen);
+      char *bir = emit_ir_to_string(b, &blen);
+      check(air != NULL && bir != NULL && alen == blen &&
+                memcmp(air, bir, blen) == 0,
+            "peeled affine optimized IR is deterministic");
+      free(air);
+      free(bir);
+    }
+    lang_ir_module_free(a);
+    lang_ir_module_free(b);
+  }
+  if (trap != NULL) {
+    LangIrOptimizeStats tst;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(trap, 2, &issues, &tst) == 0 &&
+              issues.count == 0,
+          "peeled affine trap fixture optimizes at -O2");
+    lang_ir_issues_free(&issues);
+    check(tst.affine_peeled_loops >= 1u,
+          "peeled affine transforms the non-literal trap loop");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(trap, &issues) == 0 && issues.count == 0,
+          "peeled affine trap IR verifies");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(trap);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "34650\n165\n845\n0\n327\n");
+  check_optimizer_execution_parity(trap_src, 101, "1\n");
+#endif
+}
+
+static void test_optimizer_mutual_tail_calls(void) {
+  const char *src =
+      "fn is_even(n: i32) -> i32 {\n"
+      "  if n == 0 { return 1; }\n"
+      "  return is_odd(n - 1);\n"
+      "}\n"
+      "fn is_odd(n: i32) -> i32 {\n"
+      "  if n == 0 { return 0; }\n"
+      "  return is_even(n - 1);\n"
+      "}\n"
+      "fn count(n: i32, acc: i32) -> i32 {\n"
+      "  if n <= 0 { return acc; }\n"
+      "  return relay(n - 1, acc + 1);\n"
+      "}\n"
+      "fn relay(n: i32, acc: i32) -> i32 {\n"
+      "  if n <= 0 { return acc; }\n"
+      "  return count(n - 1, acc + 1);\n"
+      "}\n"
+      "fn one_way_src(n: i32) -> i32 {\n"
+      "  if n <= 0 { return 42; }\n"
+      "  return one_way_dst(n - 1);\n"
+      "}\n"
+      "fn one_way_dst(n: i32) -> i32 {\n"
+      "  return n + 7;\n"
+      "}\n"
+      "fn arg_a(x: i32) -> i32 {\n"
+      "  print_i32(x); print_nl();\n"
+      "  return x;\n"
+      "}\n"
+      "fn arg_src(x: i32) -> i32 {\n"
+      "  if x <= 0 { return 0; }\n"
+      "  return arg_dst(arg_a(x), arg_a(x + 1));\n"
+      "}\n"
+      "fn arg_dst(a: i32, b: i32) -> i32 { return a + b; }\n"
+      "fn deferred_even(n: i32) -> i32 {\n"
+      "  defer { print_i32(9); print_nl(); }\n"
+      "  if n <= 0 { return 1; }\n"
+      "  return deferred_odd(n - 1);\n"
+      "}\n"
+      "fn deferred_odd(n: i32) -> i32 {\n"
+      "  defer { print_i32(8); print_nl(); }\n"
+      "  if n <= 0 { return 0; }\n"
+      "  return deferred_even(n - 1);\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(is_even(101)); print_nl();\n"
+      "  print_i32(count(100, 0)); print_nl();\n"
+      "  print_i32(one_way_src(5)); print_nl();\n"
+      "  print_i32(arg_src(2)); print_nl();\n"
+      "  print_i32(deferred_even(2)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *a = NULL;
+  LangIrModule *b = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &a, &issues) == 0 && a != NULL,
+        "mutual tail-call fixture a lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &b, &issues) == 0 && b != NULL,
+        "mutual tail-call fixture b lowers");
+  lang_ir_issues_free(&issues);
+  if (a == NULL || b == NULL) {
+    lang_ir_module_free(a);
+    lang_ir_module_free(b);
+    return;
+  }
+  size_t funcs_before = a->n_funcs;
+  LangIrOptimizeStats st1;
+  LangIrOptimizeStats st2;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(a, 2, &issues, &st1) == 0 &&
+            issues.count == 0,
+        "mutual tail-call fixture optimizes at -O2");
+  lang_ir_issues_free(&issues);
+  check(st1.tail_calls_lowered >= 4u && st1.tail_trampoline_groups >= 2u &&
+            st1.tail_internal_functions >= 4u,
+        "direct/mutual tail calls lower through trampoline wrappers");
+  check(a->n_funcs == funcs_before + st1.tail_internal_functions,
+        "trampoline appends exactly one internal function per wrapped member");
+  check(st1.self_tail_calls == 0u,
+        "distinct-function tail calls do not use the self-tail receipt");
+  check(module_has_local_prefix(a, "$tail_s"),
+        "trampoline wrapper allocates state locals");
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(a, &issues) == 0 && issues.count == 0,
+        "mutual tail-call optimized IR verifies");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(b, 2, &issues, &st2) == 0 &&
+            issues.count == 0,
+        "mutual tail-call determinism fixture optimizes");
+  lang_ir_issues_free(&issues);
+  check(st2.tail_calls_lowered == st1.tail_calls_lowered &&
+            st2.tail_trampoline_groups == st1.tail_trampoline_groups &&
+            st2.tail_internal_functions == st1.tail_internal_functions &&
+            st2.instrs_after == st1.instrs_after,
+        "mutual tail-call stats are deterministic");
+  size_t alen = 0;
+  size_t blen = 0;
+  char *air = emit_ir_to_string(a, &alen);
+  char *bir = emit_ir_to_string(b, &blen);
+  check(air != NULL && bir != NULL && alen == blen &&
+            memcmp(air, bir, blen) == 0,
+        "mutual tail-call optimized IR is deterministic");
+  free(air);
+  free(bir);
+  LangIrOptimizeStats st_idem;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(a, 2, &issues, &st_idem) == 0 &&
+            issues.count == 0,
+        "mutual tail-call IR re-optimizes cleanly");
+  lang_ir_issues_free(&issues);
+  check(st_idem.tail_calls_lowered == 0u &&
+            st_idem.tail_trampoline_groups == 0u &&
+            st_idem.tail_internal_functions == 0u,
+        "mutual tail-call trampoline lowering is idempotent");
+  lang_ir_module_free(a);
+  lang_ir_module_free(b);
+
+  /* Defer cleanup sits between call and return, so no edge is eligible. */
+  const char *defer_src =
+      "fn de(n: i32) -> i32 {\n"
+      "  defer { print_i32(9); print_nl(); }\n"
+      "  if n <= 0 { return 1; }\n"
+      "  return do(n - 1);\n"
+      "}\n"
+      "fn do(n: i32) -> i32 {\n"
+      "  defer { print_i32(8); print_nl(); }\n"
+      "  if n <= 0 { return 0; }\n"
+      "  return de(n - 1);\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  i32 x = de(2); print_i32(x); print_nl(); return 0;\n"
+      "}\n";
+  LangIrModule *df = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(defer_src, &df, &issues) == 0 && df != NULL,
+        "mutual defer fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (df != NULL) {
+    LangIrOptimizeStats dst;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(df, 2, &issues, &dst) == 0 &&
+              issues.count == 0,
+          "mutual defer fixture optimizes at -O2");
+    lang_ir_issues_free(&issues);
+    check(dst.tail_calls_lowered == 0u && dst.tail_trampoline_groups == 0u,
+          "defer cleanup blocks mutual tail-call lowering");
+    lang_ir_module_free(df);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0,
+                                   "0\n100\n11\n2\n3\n5\n"
+                                   "9\n8\n9\n1\n");
+  const char *trap_src =
+      "fn ta(n: i32) -> i32 {\n"
+      "  if n == 0 { return 10 / 0; }\n"
+      "  return tb(n - 1);\n"
+      "}\n"
+      "fn tb(n: i32) -> i32 {\n"
+      "  if n == 0 { return 20 / 0; }\n"
+      "  return ta(n - 1);\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(5); print_nl();\n"
+      "  print_i32(ta(4)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  check_optimizer_execution_parity(trap_src, 101, "5\n");
+  /* Deep mutual tail recursion must also run in constant stack space. */
+  const char *deep_src =
+      "fn ping(n: i32, acc: i32) -> i32 {\n"
+      "  if n <= 0 { return acc; }\n"
+      "  return pong(n - 1, acc + 1);\n"
+      "}\n"
+      "fn pong(n: i32, acc: i32) -> i32 {\n"
+      "  if n <= 0 { return acc; }\n"
+      "  return ping(n - 1, acc + 1);\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(ping(200000, 0)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList deep_issues;
+  LangIrModule *deep = NULL;
+  lang_ir_issues_init(&deep_issues);
+  check(parse_check_lower(deep_src, &deep, &deep_issues) == 0 &&
+            deep != NULL,
+        "deep mutual tail fixture lowers");
+  lang_ir_issues_free(&deep_issues);
+  if (deep != NULL) {
+    LangIrOptimizeStats deep_st;
+    lang_ir_issues_init(&deep_issues);
+    check(lang_ir_optimize_module_stats(deep, 2, &deep_issues, &deep_st) == 0 &&
+              deep_issues.count == 0,
+          "deep mutual tail fixture optimizes at -O2");
+    lang_ir_issues_free(&deep_issues);
+    check(deep_st.tail_calls_lowered >= 2u,
+          "deep mutual tail fixture lowers both tail edges");
+    char *text = NULL;
+    size_t len = 0;
+    int exit_code = -1;
+    check(emit_and_run_module(deep, &text, &len, &exit_code) == 0 &&
+              exit_code == 0 && text != NULL &&
+              strcmp(text, "200000\n") == 0,
+          "deep mutual tail recursion runs in constant stack space");
+    free(text);
+    lang_ir_module_free(deep);
+  }
+#endif
+}
+
+static void test_optimizer_affine_derived_symbolic(void) {
+  const char *src =
+      "fn derived(n: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 j = 0;\n"
+      "  i32 s = 0;\n"
+      "  while i < n {\n"
+      "    s = s + j * 3;\n"
+      "    i = i + 1;\n"
+      "    j = j + 2;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn derived_lit() -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 j = 5;\n"
+      "  i32 s = 0;\n"
+      "  while i < 20 {\n"
+      "    s = s + j * 4;\n"
+      "    i = i + 1;\n"
+      "    j = j - 3;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn symbolic(n: i32, k: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 s = 0;\n"
+      "  while i < n {\n"
+      "    s = s + i * k;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn symbolic_down(n: i32, k: i32) -> i32 {\n"
+      "  i32 i = n;\n"
+      "  i32 s = 0;\n"
+      "  while i > 0 {\n"
+      "    s = s + i * k;\n"
+      "    i = i - 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(derived(10)); print_nl();\n"
+      "  print_i32(derived_lit()); print_nl();\n"
+      "  print_i32(symbolic(10, 7)); print_nl();\n"
+      "  print_i32(symbolic_down(10, 3)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  const char *trap_src =
+      "fn sym_ovf(n: i32, k: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 s = 0;\n"
+      "  while i < n {\n"
+      "    s = s + i * k;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(1); print_nl();\n"
+      "  print_i32(sym_ovf(100000, 100000)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *a = NULL;
+  LangIrModule *b = NULL;
+  LangIrModule *trap = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &a, &issues) == 0 && a != NULL,
+        "derived/symbolic affine fixture a lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &b, &issues) == 0 && b != NULL,
+        "derived/symbolic affine fixture b lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(trap_src, &trap, &issues) == 0 && trap != NULL,
+        "symbolic affine trap fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (a != NULL) {
+    LangIrOptimizeStats st1;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(a, 2, &issues, &st1) == 0 &&
+              issues.count == 0,
+          "derived/symbolic affine fixture optimizes at -O2");
+    lang_ir_issues_free(&issues);
+    check(st1.affine_strength_reductions >= 4u &&
+              st1.affine_derived_reductions >= 2u &&
+              st1.affine_symbolic_reductions >= 2u &&
+              st1.affine_temporaries >= 4u,
+          "derived and symbolic-multiplier loops strength-reduce");
+    check(module_has_local_prefix(a, "$aff"),
+          "derived/symbolic affine loops allocate $aff locals");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(a, &issues) == 0 && issues.count == 0,
+          "derived/symbolic affine IR verifies");
+    lang_ir_issues_free(&issues);
+    LangIrOptimizeStats st_idem;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(a, 2, &issues, &st_idem) == 0 &&
+              issues.count == 0,
+          "derived/symbolic affine IR re-optimizes cleanly");
+    lang_ir_issues_free(&issues);
+    check(st_idem.affine_strength_reductions == 0u &&
+              st_idem.affine_derived_reductions == 0u &&
+              st_idem.affine_symbolic_reductions == 0u,
+          "derived/symbolic affine reduction is idempotent");
+    if (b != NULL) {
+      LangIrOptimizeStats st2;
+      lang_ir_issues_init(&issues);
+      check(lang_ir_optimize_module_stats(b, 2, &issues, &st2) == 0 &&
+                issues.count == 0,
+            "derived/symbolic determinism fixture optimizes");
+      lang_ir_issues_free(&issues);
+      check(st2.affine_strength_reductions ==
+                st1.affine_strength_reductions &&
+                st2.affine_derived_reductions ==
+                    st1.affine_derived_reductions &&
+                st2.affine_symbolic_reductions ==
+                    st1.affine_symbolic_reductions &&
+                st2.affine_temporaries == st1.affine_temporaries,
+            "derived/symbolic affine stats are deterministic");
+      size_t alen = 0, blen = 0;
+      char *air = emit_ir_to_string(a, &alen);
+      char *bir = emit_ir_to_string(b, &blen);
+      check(air != NULL && bir != NULL && alen == blen &&
+                memcmp(air, bir, blen) == 0,
+            "derived/symbolic affine optimized IR is deterministic");
+      free(air);
+      free(bir);
+    }
+    lang_ir_module_free(a);
+    lang_ir_module_free(b);
+  }
+  if (trap != NULL) {
+    LangIrOptimizeStats tst;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(trap, 2, &issues, &tst) == 0 &&
+              issues.count == 0,
+          "symbolic affine trap fixture optimizes at -O2");
+    lang_ir_issues_free(&issues);
+    check(tst.affine_symbolic_reductions >= 1u,
+          "symbolic trap loop takes the exact peeled path");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(trap, &issues) == 0 && issues.count == 0,
+          "symbolic affine trap IR verifies");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(trap);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "270\n-1880\n315\n165\n");
+  check_optimizer_execution_parity(trap_src, 101, "1\n");
+#endif
+}
+
+static void test_optimizer_affine_derived_chains(void) {
+  const char *src =
+      "fn chain_lit() -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 j = 0;\n"
+      "  i32 k = 0;\n"
+      "  i32 s = 0;\n"
+      "  while i < 10 {\n"
+      "    s = s + k * 3;\n"
+      "    i = i + 1;\n"
+      "    j = i * 2;\n"
+      "    k = j * 4;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn chain_n(n: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 j = 0;\n"
+      "  i32 k = 0;\n"
+      "  i32 s = 0;\n"
+      "  while i < n {\n"
+      "    s = s + k * 3;\n"
+      "    i = i + 1;\n"
+      "    j = i * 2;\n"
+      "    k = j * 4;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(chain_lit()); print_nl();\n"
+      "  print_i32(chain_n(10)); print_nl();\n"
+      "  print_i32(chain_n(0)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  const char *trap_src =
+      "fn chain_trap(n: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 j = 0;\n"
+      "  i32 k = 0;\n"
+      "  i32 s = 0;\n"
+      "  while i < n {\n"
+      "    s = s + k * 100000;\n"
+      "    i = i + 1;\n"
+      "    j = i * 20;\n"
+      "    k = j * 30;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(7); print_nl();\n"
+      "  print_i32(chain_trap(40000)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *a = NULL;
+  LangIrModule *b = NULL;
+  LangIrModule *trap = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &a, &issues) == 0 && a != NULL,
+        "derived-chain affine fixture a lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &b, &issues) == 0 && b != NULL,
+        "derived-chain affine fixture b lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(trap_src, &trap, &issues) == 0 && trap != NULL,
+        "derived-chain trap fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (a != NULL) {
+    LangIrOptimizeStats st1;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(a, 2, &issues, &st1) == 0 &&
+              issues.count == 0,
+          "derived-chain affine fixture optimizes at -O2");
+    lang_ir_issues_free(&issues);
+    check(st1.affine_derived_chains >= 2u &&
+              st1.affine_multiply_derived_ivs >= 4u &&
+              st1.affine_strength_reductions >= 2u &&
+              st1.affine_temporaries >= 2u,
+          "multiply-derived chains canonicalize and strength-reduce");
+    check(st1.affine_peeled_loops >= 1u,
+          "non-literal derived chain uses the exact peeled path");
+    check(module_has_local_prefix(a, "$aff"),
+          "derived-chain loops allocate $aff accumulators");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(a, &issues) == 0 && issues.count == 0,
+          "derived-chain affine IR verifies");
+    lang_ir_issues_free(&issues);
+    LangIrOptimizeStats st_idem;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(a, 2, &issues, &st_idem) == 0 &&
+              issues.count == 0,
+          "derived-chain affine IR re-optimizes cleanly");
+    lang_ir_issues_free(&issues);
+    check(st_idem.affine_strength_reductions == 0u &&
+              st_idem.affine_derived_chains == 0u,
+          "derived-chain affine reduction is idempotent");
+    if (b != NULL) {
+      LangIrOptimizeStats st2;
+      lang_ir_issues_init(&issues);
+      check(lang_ir_optimize_module_stats(b, 2, &issues, &st2) == 0 &&
+                issues.count == 0,
+            "derived-chain determinism fixture optimizes");
+      lang_ir_issues_free(&issues);
+      check(st2.affine_derived_chains == st1.affine_derived_chains &&
+                st2.affine_multiply_derived_ivs ==
+                    st1.affine_multiply_derived_ivs &&
+                st2.affine_strength_reductions ==
+                    st1.affine_strength_reductions &&
+                st2.affine_temporaries == st1.affine_temporaries,
+            "derived-chain affine stats are deterministic");
+      size_t alen = 0, blen = 0;
+      char *air = emit_ir_to_string(a, &alen);
+      char *bir = emit_ir_to_string(b, &blen);
+      check(air != NULL && bir != NULL && alen == blen &&
+                memcmp(air, bir, blen) == 0,
+            "derived-chain optimized IR is deterministic");
+      free(air);
+      free(bir);
+    }
+    lang_ir_module_free(a);
+    lang_ir_module_free(b);
+  }
+  if (trap != NULL) {
+    LangIrOptimizeStats tst;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(trap, 2, &issues, &tst) == 0 &&
+              issues.count == 0,
+          "derived-chain trap fixture optimizes at -O2");
+    lang_ir_issues_free(&issues);
+    check(tst.affine_derived_chains >= 1u &&
+              tst.affine_peeled_loops >= 1u,
+          "derived-chain trap loop takes the exact peeled path");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(trap, &issues) == 0 && issues.count == 0,
+          "derived-chain trap IR verifies");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(trap);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "1080\n1080\n0\n");
+  check_optimizer_execution_parity(trap_src, 101, "7\n");
+#endif
+}
+
+static void test_ext_abi_checked_arithmetic(void) {
+  uint64_t out = 0u;
+  check(lang_ext_abi_add_u64(2u, 3u, &out) == 0 && out == 5u,
+        "extern ABI checked addition accepts in-range values");
+  check(lang_ext_abi_add_u64(UINT64_MAX, 1u, &out) != 0,
+        "extern ABI checked addition rejects overflow");
+  check(lang_ext_abi_mul_u64(7u, 8u, &out) == 0 && out == 56u,
+        "extern ABI checked multiplication accepts in-range values");
+  check(lang_ext_abi_mul_u64(UINT64_MAX, 2u, &out) != 0,
+        "extern ABI checked multiplication rejects overflow");
+  check(lang_ext_abi_align_u64(17u, 8u, &out) == 0 && out == 24u,
+        "extern ABI checked alignment rounds up");
+  check(lang_ext_abi_align_u64(UINT64_MAX, 8u, &out) != 0,
+        "extern ABI checked alignment rejects overflow");
+  check(lang_ext_abi_word_bytes((uint64_t)INT64_MAX / 8u, &out) == 0 &&
+            out == ((uint64_t)INT64_MAX / 8u) * 8u,
+        "extern ABI word byte count accepts the signed size limit");
+  check(lang_ext_abi_word_bytes((uint64_t)INT64_MAX / 8u + 1u, &out) != 0,
+        "extern ABI word byte count rejects unrepresentable offsets");
+
+  LangIrType types[2];
+  memset(types, 0, sizeof(types));
+  types[0].kind = LIR_T_STR;
+  types[1].kind = LIR_T_ARRAY;
+  types[1].elem = 0u;
+  types[1].len = INT64_MAX;
+  LangIrModule mod;
+  memset(&mod, 0, sizeof(mod));
+  mod.types = types;
+  mod.n_types = 2u;
+  uint64_t size = 0u, align = 0u;
+  check(lang_ext_abi_measure(&mod, 1u, 0u, &size, &align) != 0,
+        "extern ABI measure rejects oversized array layout");
+  ExtAbiInfo info;
+  check(lang_ext_abi_classify(&mod, 1u, &info) == 0,
+        "extern ABI classifier rejects oversized array layout");
+  lang_ext_abi_info_free(&info);
+}
+
+static void test_profile_parse_errors(void) {
+  LangIrProfile *prof = NULL;
+  char err[256];
+  const char *valid_prof =
+      "lore-ir-profile v1\nfunction f\nentry 10\nblock 2 5\nend\n";
+  check(lang_ir_profile_parse_text(valid_prof, strlen(valid_prof), "ok",
+                                   &prof, err, sizeof(err)) == 0 &&
+            prof != NULL,
+        "valid deterministic IR profile parses");
+  check(prof->n_funcs == 1u && prof->funcs[0].has_entry &&
+            prof->funcs[0].entry_count == 10u &&
+            prof->funcs[0].n_blocks == 1u &&
+            prof->funcs[0].blocks[0].label == 2u &&
+            prof->funcs[0].blocks[0].count == 5u,
+        "profile parser preserves function/block records");
+  lang_ir_profile_free(prof);
+  prof = NULL;
+  const char *valid_ext =
+      "lore-ir-profile v1\nfunction f\nentry 10\nblock 2 5\n"
+      "edge 2 3 7\nedge 2 4 3\ncall g 2\nend\n";
+  check(lang_ir_profile_parse_text(valid_ext, strlen(valid_ext), "ext", &prof,
+                                   err, sizeof(err)) == 0 &&
+            prof != NULL,
+        "legacy v1 profile with edge and call records parses");
+  check(prof != NULL && prof->funcs[0].n_edges == 2u &&
+            prof->funcs[0].edges[0].from == 2u &&
+            prof->funcs[0].edges[0].to == 3u &&
+            prof->funcs[0].edges[0].count == 7u &&
+            prof->funcs[0].n_calls == 1u &&
+            strcmp(prof->funcs[0].calls[0].callee, "g") == 0 &&
+            prof->funcs[0].calls[0].count == 2u,
+        "profile parser preserves edge and call records");
+  lang_ir_profile_free(prof);
+  prof = NULL;
+  const char *bad_cases[] = {
+      "",
+      "lore-ir-profile v2\nfunction f\nentry 1\nend\n",
+      "lore-ir-profile v1\n",
+      "lore-ir-profile v1\nfunction f\nentry -1\nend\n",
+      "lore-ir-profile v1\nfunction f\nentry 1\nentry 2\nend\n",
+      "lore-ir-profile v1\nfunction f\nblock 1 2\nblock 1 3\nend\n",
+      "lore-ir-profile v1\nfunction f\nedge 1 2 3\nedge 1 2 4\nend\n",
+      "lore-ir-profile v1\nfunction f\nedge 1 x 3\nend\n",
+      "lore-ir-profile v1\nfunction f\nedge 1 2 x\nend\n",
+      "lore-ir-profile v1\nfunction f\nedge 1 2\nend\n",
+      "lore-ir-profile v1\nfunction f\ncall g 1\ncall g 2\nend\n",
+      "lore-ir-profile v1\nfunction f\ncall g x\nend\n",
+      "lore-ir-profile v1\nfunction f\ncall g\nend\n",
+      "lore-ir-profile v1\nfunction f\ncall 1\nend\n",
+      "lore-ir-profile v1\nfunction f\nunknown 1\nend\n",
+      "lore-ir-profile v1\nfunction f\nend\n",
+      "lore-ir-profile v1\nfunction f\nentry 1\n",
+      "lore-ir-profile v1\nfunction f\nentry 99999999999999999999999\nend\n",
+      "lore-ir-profile v1\nfunction f\nentry 1\nfunction f\nentry 1\nend\n",
+      "lore-ir-profile v1\nfunction f\nentry 1 junk\nend\n",
+  };
+  for (size_t i = 0; i < sizeof(bad_cases) / sizeof(bad_cases[0]); i++) {
+    check(lang_ir_profile_parse_text(bad_cases[i], strlen(bad_cases[i]),
+                                     "bad.prof", &prof, err,
+                                     sizeof(err)) != 0 &&
+              prof == NULL && err[0] != '\0',
+          "malformed IR profile is rejected with a diagnostic message");
+    lang_ir_profile_free(prof);
+    prof = NULL;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_profile_parse_file("/nonexistent/ir-profile.prof", &prof,
+                                   &issues) != 0 &&
+            prof == NULL && issues.count == 1u &&
+            strcmp(issues.items[0].code, "E0372") == 0,
+        "missing IR profile file reports E0372");
+  lang_ir_issues_free(&issues);
+}
+
+static void test_profile_layout_guided(void) {
+  const char *src =
+      "fn f(n: i32, cold: bool) -> i32 {\n"
+      "  defer { print_i32(9); print_nl(); }\n"
+      "  i32 s = 0;\n"
+      "  if cold {\n"
+      "    print_i32(111); print_nl();\n"
+      "    s = n / 0;\n"
+      "  } else {\n"
+      "    s = n + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(f(5, false)); print_nl();\n"
+      "  print_i32(f(5, true)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *base = NULL;
+  LangIrModule *guided = NULL;
+  LangIrModule *again = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &base, &issues) == 0 && base != NULL,
+        "profile layout fixture base lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &guided, &issues) == 0 && guided != NULL,
+        "profile layout fixture guided lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &again, &issues) == 0 && again != NULL,
+        "profile layout fixture repeat lowers");
+  lang_ir_issues_free(&issues);
+  if (base == NULL || guided == NULL || again == NULL) {
+    lang_ir_module_free(base);
+    lang_ir_module_free(guided);
+    lang_ir_module_free(again);
+    return;
+  }
+  LangIrOptimizeStats bst;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(base, 2, &issues, &bst) == 0 &&
+            issues.count == 0,
+        "profile layout baseline optimizes");
+  lang_ir_issues_free(&issues);
+  check(bst.pg_layout_functions == 0u && bst.pg_layout_blocks_reordered == 0u,
+        "optimization without a profile leaves layout receipts untouched");
+  /* Discover the else branch label from the optimized baseline IR. */
+  uint32_t target_label = LANG_IR_NO_INDEX;
+  const LangIrFunction *ffn = NULL;
+  for (size_t fi = 0; fi < base->n_funcs; fi++) {
+    if (base->funcs[fi].name != NULL &&
+        strcmp(base->funcs[fi].name, "f") == 0) {
+      ffn = &base->funcs[fi];
+      for (size_t i = 0; i < ffn->n_instrs; i++) {
+        if ((ffn->instrs[i].op == LIR_JZ ||
+             ffn->instrs[i].op == LIR_JNZ) &&
+            ffn->instrs[i].line == 4u) {
+          target_label = ffn->instrs[i].a;
+          break;
+        }
+      }
+    }
+  }
+  check(target_label != LANG_IR_NO_INDEX,
+        "profile fixture exposes a branch target label");
+  char profile_text[512];
+  (void)snprintf(profile_text, sizeof(profile_text),
+                 "lore-ir-profile v1\nfunction f\nentry 1000\n"
+                 "block %u 990\nend\n",
+                 (unsigned)target_label);
+  LangIrProfile *prof = NULL;
+  char err[128];
+  check(lang_ir_profile_parse_text(profile_text, strlen(profile_text),
+                                   "fixture.prof", &prof, err,
+                                   sizeof(err)) == 0 && prof != NULL,
+        "fixture profile text parses");
+  if (prof == NULL) {
+    lang_ir_module_free(base);
+    lang_ir_module_free(guided);
+    lang_ir_module_free(again);
+    return;
+  }
+  LangIrOptimizeStats gst;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_profile(guided, 2, prof, &issues, &gst) == 0 &&
+            issues.count == 0,
+        "profile-guided optimization succeeds");
+  lang_ir_issues_free(&issues);
+  check(gst.pg_layout_functions >= 1u &&
+            gst.pg_layout_blocks_reordered >= 1u &&
+            gst.pg_layout_profile_blocks >= 2u &&
+            gst.pg_layout_branch_weights >= 1u &&
+            gst.pg_layout_hot_blocks >= 1u &&
+            gst.pg_layout_jumps_added + gst.pg_layout_branches_inverted >=
+                1u,
+        "profile-guided layout reports hot/cold and fallthrough receipts");
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(guided, &issues) == 0 && issues.count == 0,
+        "profile-guided layout preserves IR verifier validity");
+  lang_ir_issues_free(&issues);
+  LangIrOptimizeStats again_st;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_profile(again, 2, prof, &issues, &again_st) ==
+            0 && issues.count == 0,
+        "profile-guided layout repeat succeeds");
+  lang_ir_issues_free(&issues);
+  check(again_st.pg_layout_functions == gst.pg_layout_functions &&
+            again_st.pg_layout_blocks_reordered ==
+                gst.pg_layout_blocks_reordered &&
+            again_st.pg_layout_jumps_added == gst.pg_layout_jumps_added &&
+            again_st.pg_layout_branches_inverted ==
+                gst.pg_layout_branches_inverted &&
+            again_st.pg_layout_branch_weights == gst.pg_layout_branch_weights,
+        "profile-guided layout stats are deterministic across runs");
+  size_t glen = 0, alen = 0;
+  char *gir = emit_ir_to_string(guided, &glen);
+  char *air = emit_ir_to_string(again, &alen);
+  check(gir != NULL && air != NULL && glen == alen &&
+            memcmp(gir, air, glen) == 0,
+        "profile-guided layout IR is deterministic across runs");
+  free(gir);
+  free(air);
+  LangIrOptimizeStats idem;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_profile(guided, 2, prof, &issues, &idem) ==
+            0 && issues.count == 0,
+        "profile-guided layout re-optimizes cleanly");
+  lang_ir_issues_free(&issues);
+  check(idem.pg_layout_functions == 0u && idem.pg_layout_blocks_reordered == 0u &&
+            idem.pg_layout_jumps_added == 0u &&
+            idem.pg_layout_branches_inverted == 0u,
+        "profile-guided layout is idempotent");
+  /* A profile mismatch fails closed with E0372 and does not silently skip. */
+  LangIrProfile *badprof = NULL;
+  const char *bad_label_prof =
+      "lore-ir-profile v1\nfunction f\nblock 999999 1\nend\n";
+  check(lang_ir_profile_parse_text(bad_label_prof,
+                                   strlen(bad_label_prof), "bad.prof",
+                                   &badprof, err, sizeof(err)) == 0 &&
+            badprof != NULL,
+        "unknown-label profile parses structurally");
+  LangIrModule *badmin = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &badmin, &issues) == 0 && badmin != NULL,
+        "unknown-label fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (badprof != NULL && badmin != NULL) {
+    LangIrOptimizeStats bst2;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_profile(badmin, 2, badprof, &issues,
+                                          &bst2) != 0 &&
+              issues.count >= 1u &&
+              strcmp(issues.items[0].code, "E0372") == 0,
+          "profile unknown block label fails closed with E0372");
+    lang_ir_issues_free(&issues);
+    LangIrOptimizeStats zst;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_profile(badmin, 0, badprof, &issues,
+                                          &zst) != 0 &&
+              issues.count >= 1u &&
+              strcmp(issues.items[0].code, "E0372") == 0,
+          "profile layout at -O0 fails closed with E0372");
+    lang_ir_issues_free(&issues);
+  }
+  lang_ir_profile_free(badprof);
+  lang_ir_module_free(badmin);
+  lang_ir_profile_free(prof);
+#if defined(__linux__) && defined(__x86_64__)
+  {
+    char *out_a = NULL, *out_b = NULL;
+    size_t len_a = 0, len_b = 0;
+    int exit_a = -1, exit_b = -1;
+    int rca = emit_and_run_module(base, &out_a, &len_a, &exit_a);
+    int rcb = emit_and_run_module(guided, &out_b, &len_b, &exit_b);
+    check(rca == 0 && rcb == 0 && exit_a == exit_b &&
+              parity_outputs_match(out_a, len_a, out_b, len_b, exit_a,
+                                   exit_b),
+          "profile-guided layout preserves stdout/trap/defer behavior");
+    free(out_a);
+    free(out_b);
+  }
+#endif
+  lang_ir_module_free(base);
+  lang_ir_module_free(guided);
+  lang_ir_module_free(again);
+}
+
+static void test_profile_merge_and_instrument(void) {
+  const char *p1 = "lore-ir-profile v1\n"
+                   "function f\nentry 10\nblock 3 4\nend\n"
+                   "function a\nentry 7\nend\n";
+  const char *p2 = "lore-ir-profile v1\n"
+                   "function f\nentry 20\nblock 3 5\nblock 1 2\nend\n";
+  char err[256];
+  LangIrProfile *pa = NULL, *pb = NULL, *merged = NULL;
+  check(lang_ir_profile_parse_text(p1, strlen(p1), "p1", &pa, err,
+                                   sizeof(err)) == 0 && pa != NULL,
+        "profile merge input A parses");
+  check(lang_ir_profile_parse_text(p2, strlen(p2), "p2", &pb, err,
+                                   sizeof(err)) == 0 && pb != NULL,
+        "profile merge input B parses");
+  const LangIrProfile *inputs[2] = {pa, pb};
+  check(lang_ir_profile_merge(inputs, 2u, &merged, err, sizeof(err)) == 0 &&
+            merged != NULL && merged->n_funcs == 2u,
+        "profile merge succeeds and unions functions");
+  if (merged != NULL && merged->n_funcs == 2u) {
+    check(strcmp(merged->funcs[0].name, "a") == 0 &&
+              strcmp(merged->funcs[1].name, "f") == 0,
+          "profile merge sorts functions by name");
+    check(merged->funcs[0].has_entry &&
+              merged->funcs[0].entry_count == 7u,
+          "profile merge preserves single-run function counts");
+    check(merged->funcs[1].entry_count == 30u &&
+              merged->funcs[1].n_blocks == 2u &&
+              merged->funcs[1].blocks[0].label == 1u &&
+              merged->funcs[1].blocks[0].count == 2u &&
+              merged->funcs[1].blocks[1].label == 3u &&
+              merged->funcs[1].blocks[1].count == 9u,
+          "profile merge sums counts and sorts blocks by label");
+    char *text = NULL;
+    size_t tlen = 0;
+    FILE *mf = open_memstream(&text, &tlen);
+    check(mf != NULL && lang_ir_profile_emit_text(merged, mf) == 0 &&
+              fclose(mf) == 0,
+          "merged profile emits canonical text");
+    const char *expected =
+        "lore-ir-profile v1\n"
+        "function a\nentry 7\nend\n"
+        "function f\nentry 30\nblock 1 2\nblock 3 9\nend\n";
+    check(text != NULL && tlen == strlen(expected) &&
+              memcmp(text, expected, tlen) == 0,
+          "merged profile canonical text is exact");
+    free(text);
+  }
+  lang_ir_profile_free(merged);
+  merged = NULL;
+  const char *pmax = "lore-ir-profile v1\nfunction f\nentry "
+                     "18446744073709551615\nend\n";
+  const char *pone = "lore-ir-profile v1\nfunction f\nentry 1\nend\n";
+  LangIrProfile *pma = NULL, *pmo = NULL;
+  check(lang_ir_profile_parse_text(pmax, strlen(pmax), "max", &pma, err,
+                                   sizeof(err)) == 0 && pma != NULL &&
+            lang_ir_profile_parse_text(pone, strlen(pone), "one", &pmo, err,
+                                       sizeof(err)) == 0 && pmo != NULL,
+        "profile overflow inputs parse");
+  const LangIrProfile *ov_in[2] = {pma, pmo};
+  err[0] = '\0';
+  check(lang_ir_profile_merge(ov_in, 2u, &merged, err, sizeof(err)) != 0 &&
+            merged == NULL && strstr(err, "overflow") != NULL,
+        "profile merge counter overflow fails closed");
+  check(lang_ir_profile_merge(NULL, 0u, &merged, err, sizeof(err)) != 0 &&
+            merged == NULL,
+        "profile merge rejects empty input list");
+  lang_ir_profile_free(pma);
+  lang_ir_profile_free(pmo);
+  lang_ir_profile_free(pa);
+  lang_ir_profile_free(pb);
+
+  const char *src =
+      "fn f(n: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 s = 0;\n"
+      "  while i < n {\n"
+      "    if i % 2 == 0 { s = s + i; } else { s = s - i; }\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(f(4)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *mod = NULL;
+  check(parse_check_lower(src, &mod, &issues) == 0 && mod != NULL,
+        "profile instrumentation fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (mod != NULL) {
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(mod, 2, &issues, NULL) == 0,
+          "profile instrumentation fixture optimizes");
+    lang_ir_issues_free(&issues);
+    size_t globals_before = mod->n_globals;
+    size_t funcs_before = mod->n_funcs;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_instrument_profile(mod, "/tmp/lang-profile-test.prof",
+                                     &issues) == 0 &&
+              issues.count == 0,
+          "IR profile instrumentation succeeds");
+    lang_ir_issues_free(&issues);
+    check(mod->n_globals >= globals_before + 6u &&
+              mod->n_funcs == funcs_before + 2u,
+          "profile instrumentation adds counters, helper and wrapper");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(mod, &issues) == 0 && issues.count == 0,
+          "instrumented IR verifies");
+    lang_ir_issues_free(&issues);
+    int has_main = 0, has_orig = 0, has_helper = 0;
+    for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+      const char *nm = mod->funcs[fi].name;
+      if (nm == NULL) {
+        continue;
+      }
+      if (strcmp(nm, "main") == 0) {
+        has_main++;
+      } else if (strncmp(nm, "__lang_profile_orig_main", 24u) == 0) {
+        has_orig++;
+      } else if (strncmp(nm, "__lang_profile_u64_str", 23u) == 0) {
+        has_helper++;
+      }
+    }
+    check(has_main == 1 && has_orig == 1 && has_helper == 1,
+          "profile instrumentation renames main and adds deterministic "
+          "helpers");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_instrument_profile(mod, "", &issues) != 0 &&
+              issues.count == 1u &&
+              strcmp(issues.items[0].code, "E0372") == 0,
+          "profile instrumentation rejects an empty output path with E0372");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(mod);
+  }
+}
+
+static void test_profile_edge_call_merge(void) {
+  const char *p1 = "lore-ir-profile v1\n"
+                   "function f\nentry 10\nedge 2 3 4\nedge 2 1 1\n"
+                   "call g 2\ncall h 5\nend\n";
+  const char *p2 = "lore-ir-profile v1\n"
+                   "function f\nentry 20\nedge 2 3 6\ncall g 3\nend\n";
+  char err[256];
+  LangIrProfile *pa = NULL, *pb = NULL, *merged = NULL;
+  check(lang_ir_profile_parse_text(p1, strlen(p1), "p1", &pa, err,
+                                   sizeof(err)) == 0 &&
+            lang_ir_profile_parse_text(p2, strlen(p2), "p2", &pb, err,
+                                       sizeof(err)) == 0,
+        "edge/call merge inputs parse");
+  const LangIrProfile *inputs[2] = {pa, pb};
+  check(lang_ir_profile_merge(inputs, 2u, &merged, err, sizeof(err)) == 0 &&
+            merged != NULL && merged->n_funcs == 1u &&
+            merged->funcs[0].n_edges == 2u &&
+            merged->funcs[0].edges[0].from == 2u &&
+            merged->funcs[0].edges[0].to == 1u &&
+            merged->funcs[0].edges[0].count == 1u &&
+            merged->funcs[0].edges[1].to == 3u &&
+            merged->funcs[0].edges[1].count == 10u &&
+            merged->funcs[0].n_calls == 2u &&
+            strcmp(merged->funcs[0].calls[0].callee, "g") == 0 &&
+            merged->funcs[0].calls[0].count == 5u &&
+            strcmp(merged->funcs[0].calls[1].callee, "h") == 0 &&
+            merged->funcs[0].calls[1].count == 5u,
+        "profile merge sums and sorts edge and call records");
+  if (merged != NULL) {
+    char *text = NULL;
+    size_t tlen = 0;
+    FILE *mf = open_memstream(&text, &tlen);
+    check(mf != NULL && lang_ir_profile_emit_text(merged, mf) == 0 &&
+              fclose(mf) == 0,
+          "edge/call merged profile emits canonical text");
+    const char *expected =
+        "lore-ir-profile v1\n"
+        "function f\nentry 30\nedge 2 1 1\nedge 2 3 10\n"
+        "call g 5\ncall h 5\nend\n";
+    check(text != NULL && tlen == strlen(expected) &&
+              memcmp(text, expected, tlen) == 0,
+          "merged edge/call canonical text is exact");
+    free(text);
+  }
+  lang_ir_profile_free(merged);
+  merged = NULL;
+  const char *emax = "lore-ir-profile v1\nfunction f\n"
+                     "edge 1 2 18446744073709551615\nend\n";
+  const char *cmax = "lore-ir-profile v1\nfunction f\n"
+                     "call g 18446744073709551615\nend\n";
+  const char *one = "lore-ir-profile v1\nfunction f\n"
+                    "edge 1 2 1\ncall g 1\nend\n";
+  LangIrProfile *pe = NULL, *pc = NULL, *po = NULL;
+  check(lang_ir_profile_parse_text(emax, strlen(emax), "emax", &pe, err,
+                                   sizeof(err)) == 0 &&
+            lang_ir_profile_parse_text(cmax, strlen(cmax), "cmax", &pc, err,
+                                       sizeof(err)) == 0 &&
+            lang_ir_profile_parse_text(one, strlen(one), "one", &po, err,
+                                       sizeof(err)) == 0,
+        "edge/call overflow inputs parse");
+  const LangIrProfile *ov_edge[2] = {pe, po};
+  const LangIrProfile *ov_call[2] = {pc, po};
+  err[0] = '\0';
+  check(lang_ir_profile_merge(ov_edge, 2u, &merged, err, sizeof(err)) != 0 &&
+            merged == NULL && strstr(err, "edge") != NULL &&
+            strstr(err, "overflow") != NULL,
+        "profile merge edge counter overflow fails closed");
+  err[0] = '\0';
+  check(lang_ir_profile_merge(ov_call, 2u, &merged, err, sizeof(err)) != 0 &&
+            merged == NULL && strstr(err, "call") != NULL &&
+            strstr(err, "overflow") != NULL,
+        "profile merge call counter overflow fails closed");
+  lang_ir_profile_free(pe);
+  lang_ir_profile_free(pc);
+  lang_ir_profile_free(po);
+  lang_ir_profile_free(pa);
+  lang_ir_profile_free(pb);
+}
+
+static void test_profile_edges_layout_and_function_order(void) {
+  const char *src =
+      "fn cold(n: i32) -> i32 {\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < n {\n"
+      "    s = s + i * 3 + (i ^ 5) * 7;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s + 1;\n"
+      "}\n"
+      "fn hot(n: i32) -> i32 {\n"
+      "  i32 s = 0;\n"
+      "  i32 i = 0;\n"
+      "  while i < n {\n"
+      "    s = s + i * 5 + (i ^ 9) * 11;\n"
+      "    i = i + 1;\n"
+      "  }\n"
+      "  return s + 2;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(cold(5)); print_nl();\n"
+      "  print_i32(hot(5)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *base = NULL;
+  LangIrModule *guided = NULL;
+  LangIrModule *again = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &base, &issues) == 0 && base != NULL,
+        "function-order fixture base lowers");
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &guided, &issues) == 0 && guided != NULL &&
+            parse_check_lower(src, &again, &issues) == 0 && again != NULL,
+        "function-order fixture guided modules lower");
+  lang_ir_issues_free(&issues);
+  if (base == NULL || guided == NULL || again == NULL) {
+    lang_ir_module_free(base);
+    lang_ir_module_free(guided);
+    lang_ir_module_free(again);
+    return;
+  }
+  LangIrOptimizeStats bst;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_stats(base, 2, &issues, &bst) == 0 &&
+            issues.count == 0,
+        "function-order baseline optimizes");
+  lang_ir_issues_free(&issues);
+  const char *base_order[3] = {NULL, NULL, NULL};
+  for (size_t i = 0; i < base->n_funcs && i < 3u; i++) {
+    base_order[i] = base->funcs[i].name;
+  }
+  check(base->n_funcs == 3u && base_order[0] != NULL &&
+            strcmp(base_order[0], "cold") == 0 &&
+            strcmp(base_order[1], "hot") == 0,
+        "function-order fixture preserves source order without profile");
+  /* Call counts also seed weights when entry is absent. */
+  const char *prof_text =
+      "lore-ir-profile v1\n"
+      "function cold\nentry 1\nend\n"
+      "function hot\nentry 100\nend\n"
+      "function main\nentry 1\ncall cold 1\ncall hot 1\nend\n";
+  LangIrProfile *prof = NULL;
+  char err[256];
+  check(lang_ir_profile_parse_text(prof_text, strlen(prof_text), "fn.prof",
+                                   &prof, err, sizeof(err)) == 0 &&
+            prof != NULL,
+        "function-order profile parses");
+  LangIrOptimizeStats gst;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_profile(guided, 2, prof, &issues, &gst) == 0 &&
+            issues.count == 0,
+        "profile function and block layout succeeds");
+  lang_ir_issues_free(&issues);
+  check(guided->n_funcs == 3u && guided->funcs[0].name != NULL &&
+            strcmp(guided->funcs[0].name, "hot") == 0 &&
+            gst.pg_layout_function_reorders >= 1u &&
+            gst.pg_layout_profile_calls == 2u,
+        "profile reorders hot function first and reports function receipts");
+  lang_ir_issues_init(&issues);
+  check(lang_ir_verify_module(guided, &issues) == 0 && issues.count == 0,
+        "profile function reorder preserves IR verifier validity");
+  lang_ir_issues_free(&issues);
+  /* Determinism across fresh modules. */
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_profile(again, 2, prof, &issues, &gst) == 0 &&
+            issues.count == 0,
+        "function-order repeat guided optimize succeeds");
+  lang_ir_issues_free(&issues);
+  size_t la = 0, lb = 0;
+  char *ia = emit_ir_to_string(guided, &la);
+  char *ib = emit_ir_to_string(again, &lb);
+  check(ia != NULL && ib != NULL && la == lb &&
+            memcmp(ia, ib, la) == 0,
+        "profile function reorder IR is deterministic");
+  free(ia);
+  free(ib);
+  LangIrOptimizeStats idem;
+  lang_ir_issues_init(&issues);
+  check(lang_ir_optimize_module_profile(guided, 2, prof, &issues, &idem) == 0 &&
+            issues.count == 0,
+        "profile function reorder re-optimizes cleanly");
+  lang_ir_issues_free(&issues);
+  check(idem.pg_layout_function_reorders == 0u &&
+            idem.pg_layout_functions == 0u &&
+            idem.pg_layout_blocks_reordered == 0u,
+        "profile function and block layout is idempotent");
+  /* A second profile module with edge weights can change fallthrough layout
+   * deterministically even when block counts are identical. */
+  const char *branch_src =
+      "fn f(n: i32, hot: bool) -> i32 {\n"
+      "  defer { print_i32(9); print_nl(); }\n"
+      "  i32 s = 0;\n"
+      "  if hot { s = n + 1; } else { print_i32(111); print_nl(); "
+      "s = n + 2; }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(f(5, true)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrModule *bbase = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(branch_src, &bbase, &issues) == 0 &&
+            bbase != NULL,
+        "edge-layout fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (bbase != NULL) {
+    LangIrOptimizeStats bbst;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(bbase, 2, &issues, &bbst) == 0 &&
+              issues.count == 0,
+          "edge-layout baseline optimizes");
+    lang_ir_issues_free(&issues);
+    const LangIrFunction *ffn = NULL;
+    for (size_t fi = 0; fi < bbase->n_funcs; fi++) {
+      if (bbase->funcs[fi].name != NULL &&
+          strcmp(bbase->funcs[fi].name, "f") == 0) {
+        ffn = &bbase->funcs[fi];
+      }
+    }
+    uint32_t target = LANG_IR_NO_INDEX;
+    uint32_t branch_pos = 0;
+    if (ffn != NULL) {
+      for (size_t ii = 0; ii < ffn->n_instrs; ii++) {
+        if ((ffn->instrs[ii].op == LIR_JZ ||
+             ffn->instrs[ii].op == LIR_JNZ) &&
+            ffn->instrs[ii].line == 4u) {
+          target = ffn->instrs[ii].a;
+          branch_pos = (uint32_t)ii;
+          break;
+        }
+      }
+    }
+    check(ffn != NULL && target != LANG_IR_NO_INDEX &&
+              branch_pos < ffn->n_instrs,
+          "edge-layout fixture exposes branch target");
+    if (ffn != NULL && target != LANG_IR_NO_INDEX) {
+      uint32_t source = ffn->n_labels;
+      uint32_t fallthrough = ffn->n_labels + 1u;
+      char edge_prof[512];
+      (void)snprintf(edge_prof, sizeof(edge_prof),
+                     "lore-ir-profile v1\nfunction f\nentry 100\n"
+                     "block %u 50\nblock %u 50\n"
+                     "edge %u %u 90\nedge %u %u 10\nend\n",
+                     (unsigned)target, (unsigned)fallthrough,
+                     (unsigned)source, (unsigned)target,
+                     (unsigned)source, (unsigned)fallthrough);
+      LangIrProfile *ep = NULL;
+      check(lang_ir_profile_parse_text(edge_prof, strlen(edge_prof),
+                                       "edge.prof", &ep, err,
+                                       sizeof(err)) == 0 &&
+                ep != NULL,
+            "edge-weighted profile parses");
+      LangIrModule *eguided = NULL;
+      lang_ir_issues_init(&issues);
+      check(parse_check_lower(branch_src, &eguided, &issues) == 0 &&
+                eguided != NULL,
+            "edge-layout guided fixture lowers");
+      lang_ir_issues_free(&issues);
+      /* Discover the fallthrough block label from the predicted assignment;
+       * if the optimizer made the entry branch block labeled instead, use
+       * the branch's containing block label by scanning backwards. */
+      if (eguided != NULL) {
+        LangIrFunction *efn = NULL;
+        for (size_t fi = 0; fi < eguided->n_funcs; fi++) {
+          if (eguided->funcs[fi].name != NULL &&
+              strcmp(eguided->funcs[fi].name, "f") == 0) {
+            efn = &eguided->funcs[fi];
+          }
+        }
+        uint32_t epos = branch_pos;
+        uint32_t src_label = LANG_IR_NO_INDEX;
+        if (efn != NULL) {
+          for (size_t j = epos; j > 0u; j--) {
+            if (efn->instrs[j - 1u].op == LIR_LABEL) {
+              src_label = efn->instrs[j - 1u].a;
+              break;
+            }
+          }
+          if (src_label == LANG_IR_NO_INDEX) {
+            src_label = efn->n_labels;
+          }
+          uint32_t fall_label = LANG_IR_NO_INDEX;
+          if (epos + 1u < efn->n_instrs &&
+              efn->instrs[epos + 1u].op == LIR_LABEL) {
+            fall_label = efn->instrs[epos + 1u].a;
+          } else if (src_label != LANG_IR_NO_INDEX) {
+            /* Entry block was freshly labeled; the fallthrough block receives
+             * the next deterministic fresh label. */
+            fall_label = efn->n_labels + 1u;
+          }
+          (void)snprintf(edge_prof, sizeof(edge_prof),
+                         "lore-ir-profile v1\nfunction f\nentry 100\n"
+                         "edge %u %u 90\nedge %u %u 10\nend\n",
+                         (unsigned)src_label, (unsigned)target,
+                         (unsigned)src_label, (unsigned)fall_label);
+          lang_ir_profile_free(ep);
+          ep = NULL;
+          check(lang_ir_profile_parse_text(edge_prof, strlen(edge_prof),
+                                           "edge.prof", &ep, err,
+                                           sizeof(err)) == 0 &&
+                    ep != NULL,
+                "resolved edge-weighted profile parses");
+        }
+        if (ep != NULL) {
+          LangIrOptimizeStats est;
+          lang_ir_issues_init(&issues);
+          check(lang_ir_optimize_module_profile(eguided, 2, ep, &issues,
+                                                &est) == 0 &&
+                    issues.count == 0,
+                "edge-weighted profile layout succeeds");
+          lang_ir_issues_free(&issues);
+          check(est.pg_layout_profile_edges == 2u &&
+                    est.pg_layout_branch_weights >= 1u,
+                "edge-weighted profile reports edge layout receipts");
+          lang_ir_issues_init(&issues);
+          check(lang_ir_verify_module(eguided, &issues) == 0 &&
+                    issues.count == 0,
+                "edge-weighted profile layout preserves verifier validity");
+          lang_ir_issues_free(&issues);
+        }
+        lang_ir_profile_free(ep);
+        lang_ir_module_free(eguided);
+      }
+    }
+  }
+  /* Malformed/unknown edges, non-CFG edges and unknown call targets fail
+   * closed with E0372. */
+  const char *bad_edge =
+      "lore-ir-profile v1\nfunction hot\nentry 1\n"
+      "edge 999999 999998 1\nend\n";
+  LangIrProfile *bep = NULL;
+  check(lang_ir_profile_parse_text(bad_edge, strlen(bad_edge), "bad",
+                                   &bep, err, sizeof(err)) == 0 &&
+            bep != NULL,
+        "unknown-edge profile parses structurally");
+  const char *bad_call =
+      "lore-ir-profile v1\nfunction hot\nentry 1\ncall nope 1\nend\n";
+  LangIrProfile *bcp = NULL;
+  check(lang_ir_profile_parse_text(bad_call, strlen(bad_call), "badc",
+                                   &bcp, err, sizeof(err)) == 0 &&
+            bcp != NULL,
+        "unknown-call profile parses structurally");
+  LangIrModule *badmod = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &badmod, &issues) == 0 && badmod != NULL,
+        "bad-profile fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (badmod != NULL && bep != NULL) {
+    LangIrOptimizeStats bst2;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_profile(badmod, 2, bep, &issues, &bst2) !=
+              0 &&
+              issues.count >= 1u &&
+              strcmp(issues.items[0].code, "E0372") == 0,
+          "profile unknown edge fails closed with E0372");
+    lang_ir_issues_free(&issues);
+  }
+  if (badmod != NULL && bcp != NULL) {
+    LangIrOptimizeStats bst2;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_profile(badmod, 2, bcp, &issues, &bst2) !=
+              0 &&
+              issues.count >= 1u &&
+              strcmp(issues.items[0].code, "E0372") == 0,
+          "profile unknown call target fails closed with E0372");
+    lang_ir_issues_free(&issues);
+  }
+  lang_ir_profile_free(bep);
+  lang_ir_profile_free(bcp);
+  lang_ir_module_free(badmod);
+  lang_ir_profile_free(prof);
+  lang_ir_module_free(base);
+  lang_ir_module_free(guided);
+  lang_ir_module_free(again);
+
+}
+
+static void test_optimizer_multiply_derived_iv(void) {
+  const char *src =
+      "fn derived_cond(n: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 j = i * 2;\n"
+      "  i32 s = 0;\n"
+      "  while j < n {\n"
+      "    s = s + i + j * 3;\n"
+      "    i = i + 1;\n"
+      "    j = i * 2;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn derived_body(n: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 j = i * 2;\n"
+      "  i32 s = 0;\n"
+      "  while i < n {\n"
+      "    s = s + j * 3;\n"
+      "    i = i + 1;\n"
+      "    j = i * 2;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(derived_cond(10)); print_nl();\n"
+      "  print_i32(derived_body(4)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  const char *trap_src =
+      "fn derived_ovf(n: i32) -> i32 {\n"
+      "  i32 i = 0;\n"
+      "  i32 j = i * 2;\n"
+      "  i32 s = 0;\n"
+      "  while j < n {\n"
+      "    s = s + j * 3;\n"
+      "    i = i + 1;\n"
+      "    j = i * 2;\n"
+      "  }\n"
+      "  return s;\n"
+      "}\n"
+      "fn main() -> i32 {\n"
+      "  print_i32(1); print_nl();\n"
+      "  print_i32(derived_ovf(1500000000)); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *irm = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "multiply-derived IV fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm != NULL) {
+    LangIrOptimizeStats st1, st2;
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(irm, 2, &issues, &st1) == 0 &&
+              issues.count == 0,
+          "multiply-derived IV fixture optimizes");
+    lang_ir_issues_free(&issues);
+    check(st1.affine_multiply_derived_ivs >= 2u &&
+              st1.affine_strength_reductions >= 2u &&
+              st1.affine_derived_reductions >= 1u &&
+              st1.affine_peeled_loops >= 2u,
+          "multiply-derived IV condition/body reduction reported");
+    lang_ir_issues_init(&issues);
+    check(lang_ir_verify_module(irm, &issues) == 0 && issues.count == 0,
+          "multiply-derived IV IR verifies");
+    lang_ir_issues_free(&issues);
+    lang_ir_issues_init(&issues);
+    check(lang_ir_optimize_module_stats(irm, 2, &issues, &st2) == 0 &&
+              issues.count == 0 && st2.affine_strength_reductions == 0u &&
+              st2.affine_multiply_derived_ivs == 0u,
+          "multiply-derived IV transformation is idempotent");
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+  }
+#if defined(__linux__) && defined(__x86_64__)
+  check_optimizer_execution_parity(src, 0, "70\n36\n");
+  check_optimizer_execution_parity(trap_src, 101, "1\n");
+#endif
+}
+
+#if defined(__linux__) && defined(__x86_64__)
+static void test_vector_avx2_dispatch_unit(void) {
+  const char *src =
+      "fn main() -> i32 {\n"
+      "  i32[16] a = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];\n"
+      "  i32[16] b = [2,4,3,5,6,7,8,9,10,11,12,13,14,15,16,17];\n"
+      "  bool[16] c = [false,false,false,false,false,false,false,false,"
+      "false,false,false,false,false,false,false,false];\n"
+      "  i32 i = 0;\n"
+      "  while i < 16 { c[i] = a[i] < b[i]; i = i + 1; }\n"
+      "  if c[0] { return 0; }\n"
+      "  return 1;\n"
+      "}\n";
+  LangIrIssueList issues;
+  LangIrModule *irm = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(src, &irm, &issues) == 0 && irm != NULL,
+        "vector avx2 fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (irm == NULL) {
+    return;
+  }
+  char saved[32];
+  const char *old = getenv("LANG_X64_VECTOR_ISA");
+  int had_old = old != NULL && strlen(old) < sizeof(saved);
+  if (had_old) {
+    memcpy(saved, old, strlen(old) + 1u);
+  }
+  DirectX64SizeStats st_sse;
+  memset(&st_sse, 0, sizeof(st_sse));
+  setenv("LANG_X64_VECTOR_ISA", "sse2", 1);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  lang_ir_issues_init(&issues);
+  int rc = direct_x64_emit_executable_stats(irm, &buf, &len, &issues,
+                                            &st_sse);
+  check(rc == 0 && issues.count == 0, "vector avx2 forced sse2 emits");
+  check(st_sse.loops_vectorized == 0 && st_sse.vector_avx2_loops == 0,
+        "forced sse2 keeps compare loop scalar");
+  direct_x64_free(buf);
+  lang_ir_issues_free(&issues);
+
+  DirectX64SizeStats st_avx;
+  memset(&st_avx, 0, sizeof(st_avx));
+  setenv("LANG_X64_VECTOR_ISA", "avx2", 1);
+  buf = NULL;
+  len = 0;
+  lang_ir_issues_init(&issues);
+  rc = direct_x64_emit_executable_stats(irm, &buf, &len, &issues, &st_avx);
+  int host_avx2 = rc == 0;
+  if (host_avx2) {
+    check(st_avx.loops_vectorized == 1 && st_avx.vector_avx2_loops == 1 &&
+              st_avx.vector_avx2_packed_elements == 16 &&
+              st_avx.vector_tail_elements == 0,
+          "forced avx2 compare receipts");
+  } else {
+    check(issues.count > 0 && strcmp(issues.items[0].code, "E0000") == 0,
+          "unsupported forced avx2 fails with E0000");
+  }
+  direct_x64_free(buf);
+  lang_ir_issues_free(&issues);
+
+  DirectX64SizeStats st_auto;
+  memset(&st_auto, 0, sizeof(st_auto));
+  setenv("LANG_X64_VECTOR_ISA", "auto", 1);
+  buf = NULL;
+  len = 0;
+  lang_ir_issues_init(&issues);
+  rc = direct_x64_emit_executable_stats(irm, &buf, &len, &issues, &st_auto);
+  check(rc == 0 && issues.count == 0, "auto vector dispatch emits");
+  check(st_auto.loops_vectorized == (host_avx2 ? 1u : 0u) &&
+            st_auto.vector_avx2_loops == (host_avx2 ? 1u : 0u),
+        "auto dispatch matches detected host ISA");
+  if (host_avx2) {
+    check(st_auto.vector_avx2_packed_elements ==
+              st_avx.vector_avx2_packed_elements &&
+              st_auto.vector_avx2_loop_bytes ==
+              st_avx.vector_avx2_loop_bytes,
+          "auto and forced avx2 receipts agree");
+  }
+  direct_x64_free(buf);
+  lang_ir_issues_free(&issues);
+
+  DirectX64SizeStats st_bad;
+  memset(&st_bad, 0, sizeof(st_bad));
+  setenv("LANG_X64_VECTOR_ISA", "bogus", 1);
+  buf = NULL;
+  len = 0;
+  lang_ir_issues_init(&issues);
+  rc = direct_x64_emit_executable_stats(irm, &buf, &len, &issues, &st_bad);
+  check(rc != 0 && issues.count > 0 &&
+            strcmp(issues.items[0].code, "E0000") == 0,
+        "invalid vector ISA selector fails with E0000");
+  direct_x64_free(buf);
+  lang_ir_issues_free(&issues);
+
+  if (had_old) {
+    setenv("LANG_X64_VECTOR_ISA", saved, 1);
+  } else {
+    unsetenv("LANG_X64_VECTOR_ISA");
+  }
+  lang_ir_module_free(irm);
+
+  /* Packed integer min/max reductions: AVX2-only with scalar fallback. */
+  const char *red_src =
+      "fn main() -> i32 {\n"
+      "  i32[17] a = [3,1,4,-1,5,9,2,6,5,3,5,8,9,7,9,3,-7];\n"
+      "  i32 mn = 100;\n"
+      "  i32 i = 0;\n"
+      "  while i < 17 { if a[i] < mn { mn = a[i]; } i = i + 1; }\n"
+      "  i32 mx = -100;\n"
+      "  i32 j = 0;\n"
+      "  while j < 17 { if a[j] > mx { mx = a[j]; } j = j + 1; }\n"
+      "  print_i32(mn + mx); print_nl();\n"
+      "  return 0;\n"
+      "}\n";
+  LangIrModule *red_ir = NULL;
+  lang_ir_issues_init(&issues);
+  check(parse_check_lower(red_src, &red_ir, &issues) == 0 &&
+            red_ir != NULL,
+        "vector reduction fixture lowers");
+  lang_ir_issues_free(&issues);
+  if (red_ir != NULL) {
+    DirectX64SizeStats r_sse;
+    memset(&r_sse, 0, sizeof(r_sse));
+    setenv("LANG_X64_VECTOR_ISA", "sse2", 1);
+    buf = NULL;
+    len = 0;
+    lang_ir_issues_init(&issues);
+    int rrc = direct_x64_emit_executable_stats(red_ir, &buf, &len,
+                                               &issues, &r_sse);
+    check(rrc == 0 && issues.count == 0 &&
+              r_sse.loops_vectorized == 0 &&
+              r_sse.vector_reduction_loops == 0 &&
+              r_sse.vector_reduction_elements == 0,
+          "forced sse2 keeps reductions scalar");
+    direct_x64_free(buf);
+    lang_ir_issues_free(&issues);
+
+    DirectX64SizeStats r_avx;
+    memset(&r_avx, 0, sizeof(r_avx));
+    setenv("LANG_X64_VECTOR_ISA", "avx2", 1);
+    buf = NULL;
+    len = 0;
+    lang_ir_issues_init(&issues);
+    rrc = direct_x64_emit_executable_stats(red_ir, &buf, &len, &issues,
+                                           &r_avx);
+    if (host_avx2) {
+      check(rrc == 0 && issues.count == 0 &&
+                r_avx.loops_vectorized == 2 &&
+                r_avx.vector_avx2_loops == 2 &&
+                r_avx.vector_reduction_loops == 2 &&
+                r_avx.vector_reduction_elements == 34 &&
+                r_avx.vector_packed_elements == 32 &&
+                r_avx.vector_tail_elements == 2,
+            "forced avx2 reduction receipts");
+    } else {
+      check(rrc != 0 && issues.count > 0 &&
+                strcmp(issues.items[0].code, "E0000") == 0,
+            "forced avx2 reductions fail closed without AVX2");
+    }
+    direct_x64_free(buf);
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(red_ir);
+  }
+}
+#endif
+
 int main(void) {
   test_lower_and_verify();
   test_verifier_rejects_corruption();
@@ -2899,6 +5770,8 @@ int main(void) {
   test_compound_assignment_lowers();
   test_array_returns_lower();
   test_contracts_lower();
+  test_drop_move_lowering();
+  test_drop_aggregate_lowering();
   test_try_coalesce_drop_lower();
   test_traits_dispatch_lower();
   test_payload_string_patterns_lower();
@@ -2908,6 +5781,8 @@ int main(void) {
   test_optimizer_sra_dynamic_escape_fail_closed();
   test_optimizer_scalar_array_replacement();
   test_compact_layout_enum_packing();
+  test_compact_layout_narrow_wide_niche();
+  test_compact_layout_pinning_and_fail_closed();
   test_optimizer_copy_propagation_stats();
   test_optimizer_inlining_stats();
   test_optimizer_inlining_depth_guard();
@@ -2921,9 +5796,28 @@ int main(void) {
   test_optimizer_dup_self_peepholes();
   test_optimizer_proof_check_elision();
   test_optimizer_range_assert_elision();
+  test_optimizer_cse_stats();
+  test_optimizer_cse_commutative_and_global_loads();
+  test_optimizer_self_tail_call_stats();
+  test_optimizer_affine_and_nested_stats();
+  test_optimizer_affine_peeled_nonliteral();
+  test_optimizer_mutual_tail_calls();
+  test_optimizer_affine_derived_symbolic();
+  test_optimizer_affine_derived_chains();
+  test_optimizer_multiply_derived_iv();
+  test_profile_parse_errors();
+  test_profile_layout_guided();
+  test_profile_merge_and_instrument();
+  test_profile_edge_call_merge();
+  test_profile_edges_layout_and_function_order();
+  test_optimizer_view_alias_conservative();
   test_lower_test_module();
   test_generics_lower();
   test_box_indirection_lower();
+  test_ext_abi_checked_arithmetic();
+#if defined(__linux__) && defined(__x86_64__)
+  test_vector_avx2_dispatch_unit();
+#endif
   printf("test_ir: %d checks, %d failure(s)\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

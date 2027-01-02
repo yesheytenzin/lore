@@ -1,0 +1,118 @@
+import std::toml;
+import std::text;
+
+fn show_schema(doc: str, sc: toml::Schema) {
+  toml::SchemaResult r = toml::validate_schema(doc, sc);
+  print_bool(r.ok);
+  print_str(" ");
+  print_i32(r.code);
+  print_str(" ");
+  print_i32(r.parse_code);
+  print_str(" ");
+  print_i32(r.rule);
+  print_str(" ");
+  print_str(r.path);
+  print_str(" ");
+  print_i32(r.offset);
+  print_str(" ");
+  print_i32(r.line);
+  print_str(":");
+  print_i32(r.column);
+  print_nl();
+}
+
+fn add1(sc: toml::Schema, rule: toml::SchemaRule) -> toml::Schema {
+  toml::SchemaAdd a = toml::schema_add(sc, rule);
+  assert(a.ok);
+  return a.schema;
+}
+
+fn main() -> i32 {
+  str doc = "ratio = 1.5\nname = \"abc-123\"\n\"a.b\" = \"quoted\"\n'a b' = 7\ndotted.\"x y\" = 2.5\n[[items]]\n\"k[0]\" = \"v\"\nscore = 2\n";
+  toml::Schema sc = toml::schema_new();
+  sc = add1(sc, toml::schema_float_range("ratio", true, 1.0, 2.0));
+  sc = add1(sc, toml::schema_string_regex("name", true, "^[a-z]+-[0-9]+$"));
+  sc = add1(sc, toml::schema_string_regex_len("name", true, "^[a-z]+-[0-9]+$", 3, 10));
+  sc = add1(sc, toml::schema_string_len("\"a.b\"", true, 1, 10));
+  sc = add1(sc, toml::schema_int_range("'a b'", true, 1, 10));
+  sc = add1(sc, toml::schema_float_range("dotted.\"x y\"", true, 0.0, 10.0));
+  sc = add1(sc, toml::schema_string_len("items[].\"k[0]\"", true, 1, 5));
+  sc = add1(sc, toml::schema_int_range("items[].score", true, 1, 3));
+  assert(toml::schema_count(sc) == 8);
+  show_schema(doc, sc);
+
+  // Float bounds and special values.
+  toml::Schema f = toml::schema_new();
+  f = add1(f, toml::schema_float_range("v", true, 0.0, 2.0));
+  show_schema("v = 2.5\n", f);
+  show_schema("v = nan\n", f);
+  show_schema("v = inf\n", f);
+  show_schema("v = -inf\n", f);
+  show_schema("v = \"x\"\n", f);
+  show_schema("v = 1.5\n", f);
+  toml::Schema badr = toml::schema_new();
+  badr = add1(badr, toml::schema_float_range("v", true, 2.0, 1.0));
+  show_schema("v = 1.5\n", badr);
+  toml::Schema badr2 = toml::schema_new();
+  badr2 = add1(badr2, toml::schema_float_range("v", true, toml::parse_f64("nan"), 1.0));
+  show_schema("v = 1.5\n", badr2);
+
+  // Regex constraints: mismatch, malformed/unsupported pattern, length order,
+  // and bounded runtime failure.
+  toml::Schema rx = toml::schema_new();
+  rx = add1(rx, toml::schema_string_regex("name", true, "^[a-z]+$"));
+  show_schema("name = \"ABC\"\n", rx);
+  show_schema("name = \"abc\"\n", rx);
+  toml::Schema badp = toml::schema_new();
+  badp = add1(badp, toml::schema_string_regex("name", true, "("));
+  show_schema("name = \"abc\"\n", badp);
+  toml::Schema badp2 = toml::schema_new();
+  badp2 = add1(badp2, toml::schema_string_regex("name", true, "(?<=a)"));
+  show_schema("name = \"abc\"\n", badp2);
+  toml::Schema rxl = toml::schema_new();
+  rxl = add1(rxl, toml::schema_string_regex_len("name", true, "^[a-z]+-[0-9]+$", 3, 10));
+  show_schema("name = \"a\"\n", rxl);
+  show_schema("name = \"abcdefghijkl\"\n", rxl);
+  show_schema("name = \"abc\"\n", rxl);
+  toml::Schema slow = toml::schema_new();
+  slow = add1(slow, toml::schema_string_regex("val", true, "a*"));
+  str arun = text::repeat("a", 600usize);
+  str slowdoc = text::concat("val = \"", text::concat(arun, "\""));
+  show_schema(slowdoc, slow);
+
+  // Quoted/encoded-key path rules and display.
+  toml::Schema q = toml::schema_new();
+  q = add1(q, toml::schema_string_len("\"missing.key\"", true, 1, 5));
+  show_schema("a = 1\n", q);
+  toml::Schema q2 = toml::schema_new();
+  q2 = add1(q2, toml::schema_float_range("\"a.b\"", true, 0.0, 10.0));
+  show_schema("\"a.b\" = \"x\"\n", q2);
+  toml::Schema q3 = toml::schema_new();
+  q3 = add1(q3, toml::schema_string_len("'a b'", true, 1, 5));
+  show_schema("'a b' = \"ok\"\n", q3);
+  toml::Schema q4 = toml::schema_new();
+  q4 = add1(q4, toml::schema_string_regex("\"a.b\".c", true, "x+"));
+  show_schema("\"a.b\" = { c = \"xxx\" }\n", q4);
+  show_schema("\"a.b\" = { c = \"y\" }\n", q4);
+  toml::Schema q5 = toml::schema_new();
+  q5 = add1(q5, toml::schema_string_len("\"a\\\"b\"", true, 1, 5));
+  show_schema("\"a\\\"b\" = \"q\"\n", q5);
+
+  // Malformed path rules.
+  toml::Schema bp = toml::schema_new();
+  bp = add1(bp, toml::schema_any("\"unterminated", true));
+  show_schema("a = 1\n", bp);
+  toml::Schema bp2 = toml::schema_new();
+  bp2 = add1(bp2, toml::schema_any("a.", true));
+  show_schema("a = 1\n", bp2);
+  toml::Schema bp3 = toml::schema_new();
+  bp3 = add1(bp3, toml::schema_any("a[1]", true));
+  show_schema("a = 1\n", bp3);
+  toml::Schema bp4 = toml::schema_new();
+  bp4 = add1(bp4, toml::schema_any("a[]x", true));
+  show_schema("a = 1\n", bp4);
+  toml::Schema bp5 = toml::schema_new();
+  bp5 = add1(bp5, toml::schema_any("", true));
+  show_schema("a = 1\n", bp5);
+  return 0;
+}

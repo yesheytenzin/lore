@@ -1,0 +1,35 @@
+fn scale_view() -> i32 {
+  i32[16] a = [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15];
+  i32 s = 0;
+  i32 i = 0;
+  while i < 4 {
+    i32 j = 0;
+    while j < 4 {
+      i32 idx = i * 4 + j;
+      view i32 v = &a[idx];
+      s = s + *v + idx * 2;
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  return s;
+}
+fn scale_chain(n: i32) -> i32 {
+  i32[16] a = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];
+  i32 s = 0;
+  i32 i = 0;
+  i32 j = 0;
+  i32 k = 0;
+  while i < n {
+    s = s + a[k & 15] + k;
+    i = i + 1;
+    j = i * 2;
+    k = j * 4;
+  }
+  return s;
+}
+fn main() -> i32 {
+  print_i32(scale_view()); print_nl();
+  print_i32(scale_chain(3)); print_nl();
+  return 0;
+}

@@ -1,0 +1,13 @@
+// Negative compatibility fixture: using a deprecated declaration warns W0200.
+@deprecated(new_api)
+fn old_api() -> i32 {
+    return 1;
+}
+
+fn new_api() -> i32 {
+    return 2;
+}
+
+fn main() -> i32 {
+    return old_api();
+}

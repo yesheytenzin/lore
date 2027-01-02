@@ -1,0 +1,9 @@
+lang qe-demo - query-engine smoke demo
+
+usage: lang qe-demo [--json] [--help]
+
+options:
+  --json       print schema_version 1 JSON on stdout
+  --help, -h   show this help
+
+exit codes: 0 consistent, 1 inconsistent, 2 usage error

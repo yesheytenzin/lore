@@ -242,11 +242,15 @@ typedef enum {
     A64_S31 = 31
 } A64SReg;
 
+/* 128-bit Advanced SIMD/FP view of the same 32 architectural registers. */
+typedef A64DReg A64VReg;
+
 /* Canonical lowercase names ("x0".."x30", "xzr", "sp"), or NULL. */
 const char *a64_reg_name(A64Reg reg);
 /* Canonical lowercase FP names ("d0".."d31" / "s0".."s31"), or NULL. */
 const char *a64_dreg_name(A64DReg reg);
 const char *a64_sreg_name(A64SReg reg);
+const char *a64_vreg_name(A64VReg reg);
 /* Canonical lowercase condition name ("eq", "ne", ...), or NULL. */
 const char *a64_cond_name(A64Cond cond);
 
@@ -432,6 +436,42 @@ int a64_fcvtzu_x(A64Code *code, A64Reg xd, A64DReg dn);
 int a64_fcvt_d_from_s(A64Code *code, A64DReg dd, A64SReg sn);
 int a64_fcvt_s_from_d(A64Code *code, A64SReg sd, A64DReg dn);
 
+/* --- Advanced SIMD / NEON packed lanes ----------------------------- */
+
+/* These emitters use Q/V register views of the FP/SIMD register file.
+ * All helpers validate the 0..31 architectural register range. */
+int a64_neon_fadd_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_fsub_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_fmul_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_fdiv_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_fneg_2d(A64Code *code, A64VReg vd, A64VReg vn);
+int a64_neon_add_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_sub_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_mul_4s(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_neg_2d(A64Code *code, A64VReg vd, A64VReg vn);
+int a64_neon_and_16b(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_orr_16b(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_eor_16b(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_not_16b(A64Code *code, A64VReg vd, A64VReg vn);
+int a64_neon_mov_16b(A64Code *code, A64VReg vd, A64VReg vn);
+int a64_neon_shl_2d(A64Code *code, A64VReg vd, A64VReg vn, unsigned shift);
+int a64_neon_sshr_2d(A64Code *code, A64VReg vd, A64VReg vn, unsigned shift);
+int a64_neon_ushr_2d(A64Code *code, A64VReg vd, A64VReg vn, unsigned shift);
+int a64_neon_cmeq_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_addp_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_cmgt_2d(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_cmlt_zero_2d(A64Code *code, A64VReg vd, A64VReg vn);
+int a64_neon_smull_2d_2s(A64Code *code, A64VReg vd, A64VReg vn,
+                         A64VReg vm);
+int a64_neon_umull_2d_2s(A64Code *code, A64VReg vd, A64VReg vn,
+                         A64VReg vm);
+int a64_neon_uzp1_4s(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_uzp2_4s(A64Code *code, A64VReg vd, A64VReg vn, A64VReg vm);
+int a64_neon_movi_zero_2d(A64Code *code, A64VReg vd);
+int a64_neon_dup_d0_2d(A64Code *code, A64VReg vd, A64VReg vn);
+int a64_neon_dup_x_2d(A64Code *code, A64VReg vd, A64Reg xn);
+int a64_neon_umov_d(A64Code *code, A64Reg xd, A64VReg vn, unsigned index);
+
 /* --- Memory -------------------------------------------------------- */
 
 /* ldr/str xt, [xn, #offset] (unsigned scaled offset, multiple of 8,
@@ -445,7 +485,11 @@ int a64_ldrsw_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
 int a64_ldr_w_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
 int a64_str_w_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
 int a64_ldrb_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
+int a64_ldrsb_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
 int a64_strb_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
+int a64_ldrh_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
+int a64_ldrsh_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
+int a64_strh_imm(A64Code *code, A64Reg rt, A64Reg rn, uint32_t offset_bytes);
 /* ldur/stur xt, [xn, #simm9] (unscaled signed byte offset -256..255). */
 int a64_ldur(A64Code *code, A64Reg rt, A64Reg rn, int32_t offset_bytes);
 int a64_stur(A64Code *code, A64Reg rt, A64Reg rn, int32_t offset_bytes);
@@ -457,6 +501,13 @@ int a64_str_d_imm(A64Code *code, A64DReg rt, A64Reg rn,
                   uint32_t offset_bytes);
 int a64_ldur_d(A64Code *code, A64DReg rt, A64Reg rn, int32_t offset_bytes);
 int a64_stur_d(A64Code *code, A64DReg rt, A64Reg rn, int32_t offset_bytes);
+/* ldr/str qt, [xn, #offset] (unsigned scaled by 16, multiple of 16,
+ * 0..65520 bytes); unaligned normal-memory addresses are architecturally
+ * permitted on AArch64. */
+int a64_ldr_q_imm(A64Code *code, A64VReg rt, A64Reg rn,
+                  uint32_t offset_bytes);
+int a64_str_q_imm(A64Code *code, A64VReg rt, A64Reg rn,
+                  uint32_t offset_bytes);
 /* ldp/stp rt, rt2, [rn, #offset] (signed scaled offset, multiple of 8,
  * -512..504 bytes). */
 int a64_ldp(A64Code *code, A64Reg rt, A64Reg rt2, A64Reg rn,
@@ -612,6 +663,16 @@ typedef struct {
     uint64_t align;
 } A64DataSection;
 
+/* One relocation site inside an optional DWARF/unwind metadata section.
+ * target: 0=.text (unsplit code offset in addend), 1=.debug_abbrev,
+ * 2=.debug_str, 3=.debug_line. */
+typedef struct {
+    size_t offset;
+    uint8_t size;
+    uint8_t target;
+    uint64_t addend;
+} A64MetaReloc;
+
 /* Input for a relocatable ET_REL object.
  *
  * .text comes from code, .data from data/data_len, .bss is bss_size zero
@@ -656,6 +717,13 @@ typedef struct {
     size_t debug_str_len;
     const uint8_t *eh_frame;
     size_t eh_frame_len;
+    /* Optional relocations for .debug_line / .debug_info / .eh_frame. */
+    const A64MetaReloc *debug_line_relocs;
+    size_t debug_line_reloc_count;
+    const A64MetaReloc *debug_info_relocs;
+    size_t debug_info_reloc_count;
+    const A64MetaReloc *eh_frame_relocs;
+    size_t eh_frame_reloc_count;
 } A64ObjectSpec;
 
 /* Input for a freestanding ET_EXEC image (Linux AArch64).

@@ -8,6 +8,18 @@ or documented (`07-memory.md` §07.10, `plan/06-safety.md` §4).
 
 ## §11.1 `extern "C"` declarations
 
+Implementation status: `extern "C"` declarations and calls are implemented
+for the supported C ABI subset (including checked fixed-size array aggregate
+parameters/returns on native backends); calls outside `unchecked` are
+rejected with `E0200`, unknown ABI strings are rejected with `E0200`, and
+unresolved/unsupported shapes fail loudly. `@repr(c)` struct/enum annotations
+and deterministic `--emit=c-header` generation are implemented for the
+accepted C layout subset (see `§11.2`/`§11.6`); C compile-time layout tests
+run in `tests/backend/test_ffi_c.py`. Callback wrappers, variadic C
+functions, ownership helper APIs, and Lang-exported `pub extern "C"` function
+definitions/C headers consuming them remain planned/deferred as described
+below.
+
 - Syntax: `extern "C" fn name(params) -> Ret;` (`§06.10`). The string names
   the ABI; only `"C"` is accepted initially (other ABIs are later additions
   with explicit grammar/rules). Unknown ABI is a compile error.
@@ -38,6 +50,16 @@ or documented (`07-memory.md` §07.10, `plan/06-safety.md` §4).
   C-compatible layout for a struct or enum: field order preserved, C
   alignment/padding rules for the target ABI, tag representation fixed for
   enums (tag type/values documented and checked against a C header test).
+  Implementation status: `@repr(c)` is accepted on non-generic, non-empty
+  structs (`@repr(c)`) and enums with an explicit `i32`/`u32` tag
+  (`@repr(c, u32)`); fixed order and layout are preserved even under
+  `--layout=compact`. Accepted fields/payloads are the C ABI primitives
+  `bool`, `i32`, `u32`, `i64`, `u64`, `isize`, `usize`, `f64`, raw `ptr[T]`
+  (including recursive pointer fields), fixed positive arrays, and other
+  `@repr(c)` structs/enums. `str`, views, `Box`, concurrency handles,
+  generics, narrow primitives without a distinct native ABI representation
+  (`i8`/`i16`/`u8`/`u16`/`f32`), and non-`@repr(c)` nested aggregates are
+  rejected with `E0200`.
 - `@repr(c)` structs MUST contain only FFI-safe field types (as `§11.1`);
   recursion is only through raw pointers (opaque/incomplete types allowed via
   a forward-declared C type handle). Zero-sized types and Lang-specific
@@ -46,10 +68,15 @@ or documented (`07-memory.md` §07.10, `plan/06-safety.md` §4).
 - `@repr(c)` enums are allowed only with an explicit fixed tag type (e.g.
   `@repr(c, u32)`) and unit/tuple variants compatible with C tagged unions;
   otherwise they are rejected with a clear error. Plain Lang enums are not
-  FFI-safe by default.
+  FFI-safe by default. Implementation status: the declaration/layout order
+  `{ tag; variant payload structs... }` is emitted in generated headers and
+  checked by C `_Static_assert` layout tests; a true C `union` payload
+  representation remains planned.
 - Layout verification: generated C headers and a C compile-time layout test
   (`_Static_assert(sizeof/offsetof/alignment)`) MUST run in CI for the
   supported targets; a mismatch is a build/test failure, never silent UB.
+  `tests/backend/test_ffi_c.py` compiles a C harness against the generated
+  header and exercises layout and calling in both directions on x86-64.
 - Opaque C types are represented as named opaque pointer handles
   (`Opaque`/`*c_void`-like wrapper) with no arithmetic; only passing them
   back to the owning C API is allowed in safe wrappers, inside `unchecked`.
@@ -60,6 +87,10 @@ or documented (`07-memory.md` §07.10, `plan/06-safety.md` §4).
   code and FFI signatures; nullability is explicit (`Ptr[T]` vs nullable
   pointer type with a documented representation). Dereference, offset, and
   casts are unchecked primitives with mandatory reason/invariant.
+  Implementation status: the accepted spelling is nullable `ptr[T]` with
+  `ptr_null[T]()`, `&place` coercion, `*p` load/store/field/index, and
+  `p +/- n`; operations outside `unchecked` are `E0207` and null dereference
+  traps `R0005` (`docs/pointers.md`).
 - Slices across FFI: a Lang view (`view [T]`) is NOT ABI-compatible with a
   C pointer+length pair directly; crossing requires explicit conversion in
   `unchecked` via documented helpers that construct `(ptr, len)` from a
@@ -144,7 +175,13 @@ or documented (`07-memory.md` §07.10, `plan/06-safety.md` §4).
   documented in `tooling.md` §17.3) for C consumers calling Lang-exported
   functions. The generated header includes include guards, `stdint.h`-style
   fixed-width types, correct calling-convention/visibility attributes, and
-  no host paths/timestamps (deterministic output).
+  no host paths/timestamps (deterministic output). Implementation status:
+  `lang build --emit=c-header` is implemented for checked modules; it emits
+  include guards, fixed-width types, `LangStr`, fixed-array wrapper structs,
+  typedef/definitions for all `@repr(c)` types and `extern "C"`-referenced
+  aggregates, and `extern "C"` function prototypes (with C++ linkage guard),
+  byte-identically across repeated runs and working directories. Lang
+  `pub extern "C" fn` definitions for C consumers to call remain planned.
 - Exporting Lang functions to C: a `pub extern "C" fn` definition (syntax
   finalized with the feature) has C ABI and FFI-safe signature; it must not
   let traps unwind into C (abort semantics documented), and any Lang-side

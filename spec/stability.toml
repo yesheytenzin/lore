@@ -1,0 +1,39 @@
+# Machine-readable stability tiers and deprecation policy.
+# Kept in lockstep with spec/version.md, docs/stability.md, docs/migration.md,
+# VERSION, and tests/compat/test_compat.py.
+schema_version = 1
+
+version = "0.0.1-scaffold"
+current_tier = "experimental"
+frozen_line = true
+
+[[tiers]]
+name = "experimental"
+summary = "Scaffold line; syntax, diagnostics, ABI, and tool JSON may change with a migration note and fix rule."
+compatibility_guarantee = "No source/binary compatibility promise; every breaking change requires a diagnostic, migration path, changelog entry, and compatibility fixture."
+promotion_gate = "None; current line is explicitly experimental."
+
+[[tiers]]
+name = "preview"
+summary = "Feature-frozen candidate for the next minor release."
+compatibility_guarantee = "Additive changes only within the minor line; breaking changes follow the deprecation cycle."
+promotion_gate = "No open P0 correctness/security defects, full strict/spec/gate receipts, and published migration notes."
+
+[[tiers]]
+name = "stable"
+summary = "Committed source, tool-JSON (schema_version 1 additive), and documented CLI contract."
+compatibility_guarantee = "Breaking changes require a deprecation cycle (W0200), migration fix rule, compatibility corpus fixture, and release notes."
+promotion_gate = "Complete proof/safety gates, supported-target parity, and two consecutive clean gate releases."
+
+[[tiers]]
+name = "deprecated"
+summary = "Still accepted but scheduled for removal."
+compatibility_guarantee = "At least the declared deprecation window; emits W0200 with @deprecated(REPLACEMENT) where a replacement resolves and has an automated fix."
+
+[deprecation]
+warning_code = "W0200"
+migration_rule = "lang fix --rule migration"
+minimum_releases = 1
+minimum_days = 30
+migration_required = true
+removal_requires = "migration diagnostic, lang fix rule, compatibility corpus negative+migration fixtures, changelog and spec update"

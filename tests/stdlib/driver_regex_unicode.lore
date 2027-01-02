@@ -1,0 +1,186 @@
+import std::regex;
+import std::encoding;
+import std::text;
+
+fn main() -> i32 {
+  // Unicode general categories, scripts and aliases (deterministic BMP tables).
+  print_bool(regex::full_match("\\p{L}+", "hélloΩД漢字"));
+  print_nl();
+  print_bool(regex::full_match("\\p{Letter}+", "abcXYZ") &&
+             !regex::full_match("\\p{L}+", "abc1"));
+  print_nl();
+  print_bool(regex::full_match("\\p{Lu}+", "ABCÉΩД") &&
+             !regex::full_match("\\p{Lu}+", "abc") &&
+             regex::full_match("\\p{Ll}+", "abcéωд") &&
+             !regex::full_match("\\p{Ll}+", "ABC") &&
+             !regex::matches("\\p{Lu}", "漢") &&
+             !regex::matches("\\p{Ll}", "漢"));
+  print_nl();
+  print_bool(regex::full_match("\\p{N}+", "١٢3९") &&
+             regex::full_match("\\p{Nd}+", "١٢3९") &&
+             !regex::full_match("\\p{Nd}+", "12a"));
+  print_nl();
+  print_bool(regex::full_match("\\p{P}+", "!?,.«»") &&
+             regex::full_match("\\p{S}+", "€+=$±") &&
+             regex::full_match("\\p{Z}+", "   ") &&
+             regex::full_match("\\p{Zs}+", " 　") &&
+             regex::full_match("e\\p{M}", "é") &&
+             regex::full_match("\\p{Cc}+", "\t\n") &&
+             regex::full_match("\\p{Control}+", "\t"));
+  print_nl();
+  print_bool(regex::full_match("\\p{White_Space}+", " \t\n 　") &&
+             !regex::full_match("\\p{White_Space}+", "x"));
+  print_nl();
+  print_bool(regex::full_match("\\p{Latin}+", "abcé") &&
+             regex::full_match("\\p{Greek}+", "αβΩ") &&
+             regex::full_match("\\p{Cyrillic}+", "Привет") &&
+             regex::full_match("\\p{Arabic}+", "مرحبا") &&
+             regex::full_match("\\p{Hebrew}+", "שלום") &&
+             regex::full_match("\\p{Devanagari}+", "नमस्ते") &&
+             regex::full_match("\\p{Thai}+", "ไทย") &&
+             regex::full_match("\\p{Hiragana}+", "ひらがな") &&
+             regex::full_match("\\p{Katakana}+", "カタカナ") &&
+             regex::full_match("\\p{Hangul}+", "한글") &&
+             regex::full_match("\\p{Han}+", "漢字"));
+  print_nl();
+  print_bool(regex::full_match("\\P{L}+", "123!?") &&
+             !regex::full_match("\\P{L}+", "123a") &&
+             regex::full_match("[\\p{Greek}\\p{Latin}]+", "αβabcé") &&
+             regex::full_match("[^\\p{L}]+", "123!?") &&
+             !regex::full_match("[^\\p{L}]+", "12a") &&
+             regex::full_match("[\\P{L}]+", "123!?"));
+  print_nl();
+  regex::MatchSpan usp = regex::find("\\p{L}+", "12éé34");
+  print_bool(usp.found && usp.start == 2 && usp.end == 6);
+  print_nl();
+  str bad = encoding::byte_to_str(255u8);
+  print_bool(!regex::matches("\\p{L}", bad) &&
+             !regex::matches("\\P{L}", bad) &&
+             !regex::matches("[^\\p{L}]", bad) &&
+             !regex::matches("[\\p{Greek}]", bad) &&
+             !regex::full_match("\\p{L}+", text::concat("a", bad)) &&
+             !regex::full_match("\\p{L}+", text::concat(bad, "a")));
+  print_nl();
+
+  // Case-insensitive Unicode folding (simple one-to-one folds).
+  print_bool(regex::full_match("(?i)é", "É") &&
+             regex::full_match("(?i)É", "é") &&
+             regex::full_match("(?i)Ω", "ω") &&
+             regex::full_match("(?i)σ", "ς") &&
+             regex::full_match("(?i)Д", "д") &&
+             regex::full_match("(?i)k", "K") &&
+             regex::full_match("(?i)s", "ſ") &&
+             !regex::full_match("(?i)ß", "SS"));
+  print_nl();
+  print_bool(regex::full_match("(?i:abc)d", "ABCd") &&
+             !regex::full_match("(?i:abc)d", "ABCD") &&
+             regex::full_match("a(?i:bc)d", "aBCd"));
+  print_nl();
+  print_bool(regex::full_match("(?i)abc(?-i)D", "ABCD") &&
+             !regex::full_match("(?i)abc(?-i)D", "ABCd"));
+  print_nl();
+  print_bool(regex::full_match("(?i)[a-z]+", "AbC") &&
+             regex::full_match("(?i)[α-ω]+", "ΑΒγ") &&
+             regex::full_match("(?i)[é]", "É") &&
+             regex::full_match("(?i)\\p{Lu}", "A") &&
+             !regex::full_match("(?i)\\p{Lu}", "a"));
+  print_nl();
+  print_bool(regex::full_match("(?<w>[a-z]+)-\\k<w>", "abc-abc") &&
+             !regex::full_match("(?<w>[a-z]+)-\\k<w>", "abc-ABC") &&
+             regex::full_match("(?i)(?<w>[a-z]+)-\\k<w>", "AbC-aBc") &&
+             regex::full_match("(?P<w>\\p{L}+)-(?P=w)", "é-é") &&
+             !regex::full_match("(?P<w>\\p{L}+)-(?P=w)", "é-É") &&
+             regex::full_match("(?i)(?P<w>\\p{L}+)-(?P=w)", "é-É"));
+  print_nl();
+
+  // Unicode escapes and classes.
+  print_bool(regex::full_match("\\u00e9\\U0001F600", "é😀") &&
+             regex::full_match("\\u0041+", "AAA") &&
+             regex::full_match("\\x41", "A") &&
+             regex::full_match("[\\u03b1-\\u03c9]+", "αβγ") &&
+             regex::full_match("[\\u00e9]+", "éé") &&
+             regex::full_match("(?i)[\\u03b1-\\u03c9]+", "ΑΒΓ"));
+  print_nl();
+  regex::RegexError err = regex::validate("\\u12");
+  print_i32(err.code); print_str("@"); print_i32(err.offset); print_nl();
+  err = regex::validate("\\uD800");
+  print_i32(err.code); print_str("@"); print_i32(err.offset); print_nl();
+  err = regex::validate("\\U00110000");
+  print_i32(err.code); print_str("@"); print_i32(err.offset); print_nl();
+  err = regex::validate("\\U0000D800");
+  print_i32(err.code); print_nl();
+  err = regex::validate("\\uZZZZ");
+  print_i32(err.code); print_nl();
+  err = regex::validate("[\\u12]");
+  print_i32(err.code); print_nl();
+  err = regex::validate("\\p{Unknown}");
+  print_i32(err.code); print_str("@"); print_i32(err.offset); print_nl();
+  err = regex::validate("\\p{}");
+  print_i32(err.code); print_nl();
+  err = regex::validate("\\p{alpha-");
+  print_i32(err.code); print_nl();
+  err = regex::validate("\\k<missing>");
+  print_i32(err.code); print_str("@"); print_i32(err.offset); print_nl();
+  err = regex::validate("(?P=missing)");
+  print_i32(err.code); print_nl();
+  err = regex::validate("\\k<>");
+  print_i32(err.code); print_nl();
+  err = regex::validate("\\k");
+  print_i32(err.code); print_nl();
+
+  // Bounded matching, fail-loud limits and deterministic behavior.
+  str many = "";
+  i32 i = 0;
+  while i < 700 {
+    many = text::concat(many, "a");
+    i = i + 1;
+  }
+  regex::MatchResult r = regex::search("(a?)*b", many);
+  print_bool(!r.ok && r.error == regex::ERROR_RESOURCE_LIMIT && r.offset == -1);
+  print_nl();
+  r = regex::search_limited("abc", "abc", 0);
+  print_bool(!r.ok && r.error == regex::ERROR_STEP_LIMIT && r.offset == -1);
+  print_nl();
+  r = regex::search_limited("abc", "abc", -5);
+  print_bool(!r.ok && r.error == regex::ERROR_STEP_LIMIT && r.offset == -1);
+  print_nl();
+  r = regex::search_limited("(a+)+b", "aaaaaaaaaaaaaaaaaaaaaaaaaac", 200);
+  print_bool(!r.ok && r.error == regex::ERROR_STEP_LIMIT && r.offset == -1);
+  print_nl();
+  regex::RegexProgram badp = regex::compile("a");
+  badp.n = 999;
+  r = regex::search_program(badp, "a");
+  print_bool(!r.ok && r.error == regex::ERROR_RESOURCE_LIMIT && r.offset == -1);
+  print_nl();
+  badp = regex::compile("a");
+  badp.ops[0] = 999;
+  r = regex::search_program(badp, "a");
+  print_bool(!r.ok && r.error == regex::ERROR_RESOURCE_LIMIT && r.offset == -1);
+  print_nl();
+  badp = regex::compile("a");
+  badp.groups = 99;
+  r = regex::search_program(badp, "a");
+  print_bool(!r.ok && r.error == regex::ERROR_RESOURCE_LIMIT && r.offset == -1);
+  print_nl();
+  badp = regex::compile("a");
+  badp.ops[0] = 3;
+  badp.a[0] = 0;
+  badp.b[0] = 999;
+  r = regex::search_program(badp, "a");
+  print_bool(!r.ok && r.error == regex::ERROR_RESOURCE_LIMIT && r.offset == -1);
+  print_nl();
+  print_bool(!regex::matches("\\p{Unknown}", "a") &&
+             !regex::matches("\\uD800", "a"));
+  print_nl();
+  regex::MatchResult d1 = regex::search("(?i)(?<g>\\p{L}+)-(\\d+)", "AB-42");
+  regex::MatchResult d2 = regex::search("(?i)(?<g>\\p{L}+)-(\\d+)", "AB-42");
+  print_bool(d1.ok && d1.found && d2.ok && d2.found &&
+             d1.start == d2.start && d1.end == d2.end &&
+             d1.starts[1] == d2.starts[1] && d1.ends[1] == d2.ends[1] &&
+             d1.starts[2] == d2.starts[2] && d1.ends[2] == d2.ends[2]);
+  print_nl();
+  print_bool(regex::group_name(badp, 0) == "" &&
+             regex::error_message(regex::ERROR_RESOURCE_LIMIT) == "resource limit exceeded");
+  print_nl();
+  return 0;
+}

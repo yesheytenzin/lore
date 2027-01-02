@@ -1,0 +1,27 @@
+// test: bounded @derive(Copy) and @derive(Eq) on eligible structs and enums
+// expect-exit: 0
+@derive(Copy, Eq)
+struct Point { x: i32, y: i32 }
+
+@derive(Copy)
+struct Pixel { p: Point, flags: bool[2] }
+
+@derive(Eq)
+enum Token { Empty, Number(i32), Text(str) }
+
+@derive(Eq)
+struct Span { start: Point, label: str, token: Token }
+
+fn main() -> i32 {
+  Point a = Point(1, 2);
+  Point b = a;
+  Point c = Point(1, 2);
+  if !(a == b) || !(b == c) || a != c { return 1; }
+  Pixel p = Pixel(a, [true, false]);
+  Pixel q = p;
+  if q.p.x != 1 { return 2; }
+  Span s = Span(a, "x", Token::Text("x"));
+  Span t = Span(c, "x", Token::Text("x"));
+  if !(s == t) { return 3; }
+  return 0;
+}

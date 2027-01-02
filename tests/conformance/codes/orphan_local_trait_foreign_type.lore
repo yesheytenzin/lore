@@ -1,0 +1,12 @@
+// Local trait for an imported type is allowed.
+// expect-exit: 0
+import orphan_helper::*;
+trait LocalTrait { fn g() -> i32; }
+impl LocalTrait for ForeignType {
+  fn g() -> i32 { return self.x + 1; }
+}
+fn main() -> i32 {
+  ForeignType x = make_foreign();
+  print_i32(x.g()); print_nl();
+  return 0;
+}

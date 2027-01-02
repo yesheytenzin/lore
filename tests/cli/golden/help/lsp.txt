@@ -1,0 +1,9 @@
+lang lsp - JSON-RPC language server
+
+usage: lang lsp [--stdio]
+
+options:
+  --stdio      run the language server over stdin/stdout
+  --help, -h   show this help
+
+exit codes: 0 clean shutdown, 2 usage error

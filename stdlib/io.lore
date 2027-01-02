@@ -1,21 +1,13 @@
-// Lang standard library: thin wrappers over the VM print/stdout builtins.
+// Lang standard library: thin wrappers over the prelude print/stdout builtins
+// plus in-memory buffered writers/readers and static Read/Write traits.
 //
-// The frontend does not pre-register VM builtins in the type checker, so this
-// module declares them as `extern "lang"` declarations (which typecheck and
-// resolve to the VM builtins at run time) and exposes documented wrappers.
+// Builtins are pre-registered by the frontend and injected into IR modules, so
+// no `extern "lang"` declarations are needed here.
 
 import std::format;
+import std::os;
 import std::text;
 
-extern "lang" fn print_str(s: str);
-extern "lang" fn print_i32(x: i32);
-extern "lang" fn print_i64(x: i64);
-extern "lang" fn print_u32(x: u32);
-extern "lang" fn print_u64(x: u64);
-extern "lang" fn print_bool(b: bool);
-extern "lang" fn print_nl();
-extern "lang" fn eprint_str(s: str);
-extern "lang" fn eprint_nl();
 
 /// Write `s` to stdout without a newline.
 pub fn write_str(s: str) {
@@ -100,6 +92,78 @@ pub fn write_err_line(s: str) {
 }
 
 
+// ---- raw standard-stream handles ----------------------------------------
+//
+// These wrappers expose the process standard descriptors through `std::os`
+// raw-fd operations. They borrow fds 0/1/2 and must not be closed by callers
+// unless ownership is intentionally transferred; use `os::fd_open*` for owned
+// descriptors that must be closed with `os::fd_close`.
+
+/// Wrapper for standard input (descriptor 0).
+pub fn stdin_fd() -> os::Fd {
+  return os::fd_wrap(0);
+}
+
+/// Wrapper for standard output (descriptor 1).
+pub fn stdout_fd() -> os::Fd {
+  return os::fd_wrap(1);
+}
+
+/// Wrapper for standard error (descriptor 2).
+pub fn stderr_fd() -> os::Fd {
+  return os::fd_wrap(2);
+}
+
+/// Read up to `max` raw bytes from standard input.
+pub fn stdin_read(max: i32) -> os::FdRead {
+  return os::fd_read(stdin_fd(), max);
+}
+
+/// Write all bytes of `s` to standard output as one descriptor stream.
+pub fn stdout_write_all(s: str) -> i64 {
+  return os::fd_write_all(stdout_fd(), s);
+}
+
+/// Write all bytes of `s` to standard error as one descriptor stream.
+pub fn stderr_write_all(s: str) -> i64 {
+  return os::fd_write_all(stderr_fd(), s);
+}
+
+/// Read up to `max` bytes from a raw descriptor handle.
+pub fn stream_read(f: os::Fd, max: i32) -> os::FdRead {
+  return os::fd_read(f, max);
+}
+
+/// Write one chunk to a raw descriptor handle.
+pub fn stream_write(f: os::Fd, s: str) -> i64 {
+  return os::fd_write(f, s);
+}
+
+/// Write all bytes to a raw descriptor handle.
+pub fn stream_write_all(f: os::Fd, s: str) -> i64 {
+  return os::fd_write_all(f, s);
+}
+
+/// Seek a raw descriptor handle to an absolute offset.
+pub fn stream_seek_set(f: os::Fd, offset: i64) -> i64 {
+  return os::fd_seek_set(f, offset);
+}
+
+/// Seek a raw descriptor handle relative to its current offset.
+pub fn stream_seek_cur(f: os::Fd, offset: i64) -> i64 {
+  return os::fd_seek_cur(f, offset);
+}
+
+/// Seek a raw descriptor handle relative to its end.
+pub fn stream_seek_end(f: os::Fd, offset: i64) -> i64 {
+  return os::fd_seek_end(f, offset);
+}
+
+/// Close an owned raw descriptor handle.
+pub fn stream_close(f: os::Fd) -> i32 {
+  return os::fd_close(f);
+}
+
 // ---- in-memory buffered writer ------------------------------------------
 //
 // Lang has no mutable string buffer or trait objects yet. `StringWriter` is a
@@ -122,12 +186,12 @@ pub fn sw_new() -> StringWriter {
 pub fn sw_write(w: StringWriter, s: str) -> StringWriter {
   str data = w.data;
   i32 writes = w.writes;
-  return StringWriter(format::concat3(data, s, ""), writes + 1);
+  return StringWriter(str_concat(str_concat(data, s), ""), writes + 1);
 }
 
 /// Append text followed by `\n`.
 pub fn sw_write_line(w: StringWriter, s: str) -> StringWriter {
-  return sw_write(w, format::concat3(s, "\n", ""));
+  return sw_write(w, str_concat(str_concat(s, "\n"), ""));
 }
 
 /// Append the decimal form of an `i32`.
@@ -344,4 +408,307 @@ pub fn sr_parse_i32(r: StringReader) -> ParseI32 {
     return ParseI32(false, 0, 0usize);
   }
   return ParseI32(true, acc as i32, i - start);
+}
+
+
+// ---- extended reader helpers, buffered file readers/writers, traits ------
+
+/// Read all remaining bytes from the cursor.
+pub fn sr_read_all(r: StringReader) -> str {
+  usize n = str_len(r.data);
+  if r.pos >= n { return ""; }
+  return text::substr(r.data, r.pos, n);
+}
+
+/// Read up to `count` bytes from the cursor. `found` is true when exactly
+/// `count` bytes were available; `eof` is true on a short read at end of input.
+pub fn sr_read_upto(r: StringReader, count: usize) -> ReadSpan {
+  usize rem = sr_remaining(r);
+  usize take = count;
+  if take > rem { take = rem; }
+  if take == 0usize {
+    return ReadSpan("", 0usize, count == 0usize, rem == 0usize);
+  }
+  str text = text::substr(r.data, r.pos, r.pos + take);
+  return ReadSpan(text, take, take == count, take < count);
+}
+
+/// Buffered immutable cursor over loaded file/string content.
+pub struct BufferedReader {
+  data: str,
+  pos: usize,
+}
+
+/// Wrap a string in a fresh buffered reader.
+pub fn br_new(s: str) -> BufferedReader {
+  return BufferedReader(s, 0usize);
+}
+
+/// Open a file into a buffered reader. Missing/error paths yield an empty
+/// reader (check os::file_exists first when the distinction matters). File
+/// contents are capped by the runtime file-read limit (64 KiB).
+pub fn br_open(path: str) -> BufferedReader {
+  if !os::file_exists(path) {
+    return BufferedReader("", 0usize);
+  }
+  return BufferedReader(os::file_read(path), 0usize);
+}
+
+/// Current byte offset.
+pub fn br_pos(r: BufferedReader) -> usize {
+  return r.pos;
+}
+
+/// Remaining byte count.
+pub fn br_remaining(r: BufferedReader) -> usize {
+  usize n = str_len(r.data);
+  if r.pos >= n { return 0usize; }
+  return n - r.pos;
+}
+
+/// True when the cursor is at or past end of input.
+pub fn br_eof(r: BufferedReader) -> bool {
+  return br_remaining(r) == 0usize;
+}
+
+/// Advance the buffered cursor by `count` bytes (clamped at EOF).
+pub fn br_advance(r: BufferedReader, count: usize) -> BufferedReader {
+  usize n = str_len(r.data);
+  usize next = r.pos + count;
+  if next > n { next = n; }
+  return BufferedReader(r.data, next);
+}
+
+/// Read up to the next `sep` byte (does not advance the cursor).
+pub fn br_read_until(r: BufferedReader, sep: u8) -> ReadSpan {
+  return sr_read_until(StringReader(r.data, r.pos), sep);
+}
+
+/// Read one CRLF-aware line (does not advance the cursor).
+pub fn br_read_line(r: BufferedReader) -> ReadSpan {
+  return sr_read_line(StringReader(r.data, r.pos));
+}
+
+/// Read up to `count` bytes (does not advance the cursor).
+pub fn br_read_upto(r: BufferedReader, count: usize) -> ReadSpan {
+  return sr_read_upto(StringReader(r.data, r.pos), count);
+}
+
+/// Read all remaining bytes (does not advance the cursor).
+pub fn br_read_all(r: BufferedReader) -> str {
+  return sr_read_all(StringReader(r.data, r.pos));
+}
+
+/// Buffered file writer: appends chunks into a memory buffer and commits the
+/// whole buffer on `bw_flush` (truncating by default, or appending when made
+/// with `bw_new_append`).
+pub struct BufferedWriter {
+  path: str,
+  data: str,
+  writes: i32,
+  append: bool,
+}
+
+/// Buffered writer that creates/truncates `path` on flush.
+pub fn bw_new(path: str) -> BufferedWriter {
+  return BufferedWriter(path, "", 0, false);
+}
+
+/// Buffered writer that creates/appends to `path` on flush.
+pub fn bw_new_append(path: str) -> BufferedWriter {
+  return BufferedWriter(path, "", 0, true);
+}
+
+/// Append raw text to the in-memory buffer.
+pub fn bw_write(w: BufferedWriter, s: str) -> BufferedWriter {
+  return BufferedWriter(w.path, str_concat(str_concat(w.data, s), ""),
+                         w.writes + 1, w.append);
+}
+
+/// Append text followed by `\n`.
+pub fn bw_write_line(w: BufferedWriter, s: str) -> BufferedWriter {
+  return bw_write(w, str_concat(str_concat(s, "\n"), ""));
+}
+
+/// Append the decimal form of an `i32`.
+pub fn bw_write_i32(w: BufferedWriter, x: i32) -> BufferedWriter {
+  return bw_write(w, format::i32_to_str(x));
+}
+
+/// Append `i32` and newline.
+pub fn bw_write_i32_line(w: BufferedWriter, x: i32) -> BufferedWriter {
+  return bw_write_line(w, format::i32_to_str(x));
+}
+
+/// Append the decimal form of an `i64`.
+pub fn bw_write_i64(w: BufferedWriter, x: i64) -> BufferedWriter {
+  return bw_write(w, format::i64_to_str(x));
+}
+
+/// Append `true`/`false`.
+pub fn bw_write_bool(w: BufferedWriter, b: bool) -> BufferedWriter {
+  return bw_write(w, format::bool_to_str(b));
+}
+
+/// Buffered bytes so far.
+pub fn bw_len(w: BufferedWriter) -> usize {
+  return str_len(w.data);
+}
+
+/// Number of chunks appended since creation/clear.
+pub fn bw_writes(w: BufferedWriter) -> i32 {
+  return w.writes;
+}
+
+/// True when nothing has been appended.
+pub fn bw_is_empty(w: BufferedWriter) -> bool {
+  return w.writes == 0;
+}
+
+/// Buffered text without flushing.
+pub fn bw_contents(w: BufferedWriter) -> str {
+  return w.data;
+}
+
+/// Drop buffered text and reset the write counter, preserving path/mode.
+pub fn bw_clear(w: BufferedWriter) -> BufferedWriter {
+  return BufferedWriter(w.path, "", 0, w.append);
+}
+
+/// Commit the buffered bytes to `path`. Returns bytes written or a negative
+/// errno.
+pub fn bw_flush(w: BufferedWriter) -> i32 {
+  if w.append {
+    return os::file_append(w.path, w.data);
+  }
+  return os::file_write(w.path, w.data);
+}
+
+/// Static `Write` trait for functional buffered writers: each write returns
+/// the next writer state (`Next`), and `flush` commits/emits the buffer.
+pub trait Write {
+  type Next;
+  fn write(s: str) -> Next;
+  fn write_line(s: str) -> Next;
+  fn write_i32(x: i32) -> Next;
+  fn bytes_written() -> i32;
+  fn is_empty() -> bool;
+  fn flush() -> i32;
+}
+
+impl Write for StringWriter {
+  type Next = StringWriter;
+  fn write(s: str) -> StringWriter {
+    return sw_write(self, s);
+  }
+  fn write_line(s: str) -> StringWriter {
+    return sw_write_line(self, s);
+  }
+  fn write_i32(x: i32) -> StringWriter {
+    return sw_write_i32(self, x);
+  }
+  fn bytes_written() -> i32 {
+    return str_len(self.data) as i32;
+  }
+  fn is_empty() -> bool {
+    return sw_is_empty(self);
+  }
+  fn flush() -> i32 {
+    return sw_flush(self) as i32;
+  }
+}
+
+impl Write for BufferedWriter {
+  type Next = BufferedWriter;
+  fn write(s: str) -> BufferedWriter {
+    return bw_write(self, s);
+  }
+  fn write_line(s: str) -> BufferedWriter {
+    return bw_write_line(self, s);
+  }
+  fn write_i32(x: i32) -> BufferedWriter {
+    return bw_write_i32(self, x);
+  }
+  fn bytes_written() -> i32 {
+    return str_len(self.data) as i32;
+  }
+  fn is_empty() -> bool {
+    return bw_is_empty(self);
+  }
+  fn flush() -> i32 {
+    return bw_flush(self);
+  }
+}
+
+/// Static `Read` trait for immutable cursor readers: read methods inspect the
+/// cursor without consuming it; `advance` returns the next cursor state.
+pub trait Read {
+  type Next;
+  fn read_line() -> ReadSpan;
+  fn read_until(sep: u8) -> ReadSpan;
+  fn read_upto(count: usize) -> ReadSpan;
+  fn read_all() -> str;
+  fn remaining() -> usize;
+  fn is_eof() -> bool;
+  fn advance(count: usize) -> Next;
+}
+
+impl Read for StringReader {
+  type Next = StringReader;
+  fn read_line() -> ReadSpan {
+    return sr_read_line(self);
+  }
+  fn read_until(sep: u8) -> ReadSpan {
+    return sr_read_until(self, sep);
+  }
+  fn read_upto(count: usize) -> ReadSpan {
+    return sr_read_upto(self, count);
+  }
+  fn read_all() -> str {
+    return sr_read_all(self);
+  }
+  fn remaining() -> usize {
+    return sr_remaining(self);
+  }
+  fn is_eof() -> bool {
+    return sr_eof(self);
+  }
+  fn advance(count: usize) -> StringReader {
+    return sr_advance(self, count);
+  }
+}
+
+impl Read for BufferedReader {
+  type Next = BufferedReader;
+  fn read_line() -> ReadSpan {
+    return br_read_line(self);
+  }
+  fn read_until(sep: u8) -> ReadSpan {
+    return br_read_until(self, sep);
+  }
+  fn read_upto(count: usize) -> ReadSpan {
+    return br_read_upto(self, count);
+  }
+  fn read_all() -> str {
+    return br_read_all(self);
+  }
+  fn remaining() -> usize {
+    return br_remaining(self);
+  }
+  fn is_eof() -> bool {
+    return br_eof(self);
+  }
+  fn advance(count: usize) -> BufferedReader {
+    return br_advance(self, count);
+  }
+}
+
+/// Generic helper bound by `Write`: write a chunk and return the next state.
+pub fn write_chunk[W: Write](w: W, s: str) -> W::Next {
+  return w.write(s);
+}
+
+/// Generic helper bound by `Read`: return all remaining bytes.
+pub fn read_rest[R: Read](r: R) -> str {
+  return r.read_all();
 }

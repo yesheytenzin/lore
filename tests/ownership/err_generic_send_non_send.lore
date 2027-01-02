@@ -1,0 +1,6 @@
+// expect-error: E0200
+struct Wrap[T] { v: T }
+fn main() -> i32 {
+  chan[Wrap[view i32]] c = chan_new[Wrap[view i32]](1);
+  return 0;
+}

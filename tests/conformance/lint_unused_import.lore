@@ -1,0 +1,7 @@
+// test: unused explicit alias import warning
+// expect-lint: W0105
+import codes::privacy_helper as unused_alias;
+
+fn main() -> i32 {
+  return 0;
+}

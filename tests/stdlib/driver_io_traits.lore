@@ -1,0 +1,81 @@
+import std::io;
+import std::os;
+
+fn main() -> i32 {
+  str p = "/tmp/lang_io_traits_bw.tmp";
+  if os::file_exists(p) { os::file_remove(p); }
+
+  io::StringWriter w = io::sw_new();
+  w = w.write("ab");
+  w = io::write_chunk(w, "cd");
+  io::write_bool_line(w.is_empty());
+  io::write_i32_line(w.bytes_written());
+  w = w.write_line("!");
+  io::write_str(io::sw_contents(w));
+  print_nl();
+  io::write_i32_line(w.flush());
+  print_nl();
+
+  io::BufferedWriter bw = io::bw_new(p);
+  bw = bw.write("x=");
+  bw = io::write_chunk(bw, "7");
+  bw = bw.write_line("!");
+  io::write_i32_line(bw.bytes_written());
+  io::write_bool_line(bw.is_empty());
+  io::write_i32_line(bw.flush());
+  io::write_str(os::file_read(p));
+  print_nl();
+  bw = io::bw_clear(bw);
+  bw = bw.write_i32(42);
+  io::write_i32_line(bw.flush());
+  io::BufferedWriter app = io::bw_new_append(p);
+  app = app.write("+ok");
+  io::write_i32_line(app.flush());
+  io::write_str(os::file_read(p));
+  print_nl();
+
+  io::BufferedReader fr = io::br_open(p);
+  io::ReadSpan fl = fr.read_line();
+  io::write_str(fl.text);
+  print_nl();
+  io::BufferedReader br = io::br_new("A\r\nB\nC");
+  io::ReadSpan l1 = br.read_line();
+  io::write_str(l1.text);
+  print_nl();
+  io::write_i32_line(l1.consumed as i32);
+  br = br.advance(l1.consumed);
+  io::ReadSpan l2 = br.read_line();
+  io::write_str(l2.text);
+  print_nl();
+  io::write_i32_line(l2.consumed as i32);
+  br = br.advance(l2.consumed);
+  io::write_str(io::read_rest(br));
+  print_nl();
+
+  io::StringReader sr = io::sr_new("abcdef");
+  io::ReadSpan up = sr.read_upto(3usize);
+  io::write_str(up.text);
+  print_nl();
+  io::write_i32_line(up.consumed as i32);
+  io::write_bool_line(up.found);
+  io::write_bool_line(up.eof);
+  io::write_i32_line(sr.remaining() as i32);
+  sr = sr.advance(3usize);
+  io::write_i32_line(sr.remaining() as i32);
+  io::write_str(sr.read_all());
+  print_nl();
+  sr = sr.advance(100usize);
+  io::write_bool_line(sr.is_eof());
+  io::ReadSpan past = io::sr_new("xy").read_upto(5usize);
+  io::write_str(past.text);
+  print_nl();
+  io::write_bool_line(past.found);
+  io::write_bool_line(past.eof);
+
+  io::BufferedReader missing = io::br_open("/tmp/lang_io_traits_missing.tmp");
+  io::write_bool_line(missing.is_eof());
+  io::write_str(io::br_read_all(missing));
+  print_nl();
+  io::write_i32_line(os::file_remove(p));
+  return 0;
+}

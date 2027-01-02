@@ -1,0 +1,45 @@
+// x86-64 ELF backend corpus fixture: strings, globals, contracts, calls,
+// arithmetic, control flow, and print output.
+global g_bias: i32 = 3;
+
+fn add_checked(a: i32, b: i32) -> i32
+  requires a >= 0
+  requires b >= 0
+  ensures result == a + b
+{
+  return a + b;
+}
+
+fn main() -> i32 {
+  str a = "hello";
+  str b = " world";
+  str c = str_concat(a, b);
+  print_str(c);
+  print_nl();
+  if a == "hello" && b != a {
+    print_str("str-ok");
+  } else {
+    print_str("str-bad");
+  }
+  print_nl();
+  i32 x = add_checked(4, 5) + g_bias;
+  if x == 12 {
+    print_str("math-ok");
+  } else {
+    print_str("math-bad");
+  }
+  print_nl();
+  i32 i = 0;
+  i32 total = 0;
+  while i < 4 {
+    total = total + i;
+    i = i + 1;
+  }
+  if total == 6 {
+    print_str("loop-ok");
+  } else {
+    print_str("loop-bad");
+  }
+  print_nl();
+  return 0;
+}

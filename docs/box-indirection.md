@@ -44,9 +44,24 @@ struct Node { value: i32, next: Opt }
   as well as by ownership checking.
 - Direct x86-64, fast-dev, ARM64 direct, and LLVM backends lower alloc/free to
   the existing runtime allocation helpers (`lang_rt_alloc`/`lang_rt_free`) and
-  lower loads/stores through the box pointer.
+  lower loads/stores through the box pointer. The cell is allocated with a
+  16-byte header (`magic` live word) before the payload; `box_free` clears the
+  magic before freeing so borrowed views into the cell trap `R0007`.
 - Ownership checking treats `box(x)`/`box_free(x)` as consuming operations and
   permits mutation through `*box` places.
+
+## Formal model
+
+`proofs/lean/MemorySemantics.lean` and `MemorySafety.lean` model `Box`
+ownership in unique local slots with explicit `.owns`/`.moved`/`.freed`
+tombstones and a heap-cell liveness bit. They prove progress/preservation for
+well-typed configurations, the heap/slot ownership invariant across
+alloc/move/free/store, and explicit traps for use-after-free/use-after-move
+(`boxLoad_freed_slot_traps`, `boxLoad_moved_slot_traps`), double free
+(`freeSlot_freed_traps`, `freeSlot_dead_cell_traps`), move-after-move and
+move-after-free (`moveSlot_moved_src_traps`, `moveSlot_freed_src_traps`), and
+out-of-bounds box access. The model abstracts surface variables to slots and
+does not prove the ownership checker or native runtime implementation.
 
 ## Scope
 

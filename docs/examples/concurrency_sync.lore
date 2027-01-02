@@ -1,0 +1,17 @@
+//! Runnable documentation example for mutex, rwlock and atomic sync types.
+/// ```lang-doc-test run
+/// fn main() -> i32 {
+///   mutex[i32] m = mutex_new[i32](5);
+///   MutexGuard[i32] g = mutex_guard_lock(m);
+///   i32 v = 0;
+///   if !mutex_guard_get(g, v) || v != 5 { return 1; }
+///   rwlock[i32] rw = rwlock_new[i32](7);
+///   RwLockGuard[i32] rg = rwlock_read_guard(rw);
+///   if !rwlock_guard_get(rg, v) || v != 7 { return 2; }
+///   atomic[i32] a = atomic_new[i32](0);
+///   if atomic_fetch_add(a, 1, 0) != 0 { return 3; }
+///   if atomic_load(a, 0) != 1 { return 4; }
+///   return 0;
+/// }
+/// ```
+pub fn example_sync() -> i32 { return 0; }

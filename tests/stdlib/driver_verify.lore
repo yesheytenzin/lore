@@ -1,0 +1,130 @@
+import std::verify;
+import std::collections;
+import std::format;
+
+fn print_result(r: verify::VerifyResult) {
+  print_str(verify::result_summary(r));
+  print_nl();
+}
+
+fn main() -> i32 {
+  print_i32(verify::verify_error_code(verify::VerifyError::None));
+  print_str("/");
+  print_str(verify::verify_error_name(verify::VerifyError::Bounds));
+  print_str("/");
+  print_str(verify::verify_error_name(verify::VerifyError::Monotonic));
+  print_str("/");
+  print_str(verify::verify_error_name(verify::VerifyError::Linear));
+  print_str("/");
+  print_str(verify::verify_error_name(verify::VerifyError::Sorted));
+  print_str("/");
+  print_str(verify::verify_error_name(verify::VerifyError::Unique));
+  print_str("/");
+  print_str(verify::verify_error_name(verify::VerifyError::MapInvariant));
+  print_str("/");
+  print_str(verify::verify_error_name(verify::VerifyError::VectorInvariant));
+  print_str("/");
+  print_str(verify::verify_error_name(verify::VerifyError::InvalidArgument));
+  print_str("/");
+  print_str(verify::verify_error_name(verify::VerifyError::Contract));
+  print_nl();
+
+  print_bool(verify::in_range_i32(3, 1, 5));
+  print_bool(verify::in_range_i32(7, 1, 5));
+  print_bool(verify::in_range_i64(-2i64, -2i64, 9i64));
+  print_nl();
+  print_result(verify::check_range_i32(3, 1, 5));
+  print_result(verify::check_range_i32(0, 1, 5));
+  print_result(verify::check_range_i32(9, 1, 5));
+  print_result(verify::check_range_i32(0, 5, 1));
+  print_result(verify::check_range_i64(5i64, 1i64, 9i64));
+  print_result(verify::check_range_i64(11i64, 1i64, 9i64));
+  print_result(verify::check_contract(true, "ok-detail"));
+  print_result(verify::check_contract(false, "bad-detail"));
+  print_result(verify::check_implies(false, false));
+  print_result(verify::check_implies(true, true));
+  print_result(verify::check_implies(true, false));
+  print_result(verify::check_refines_i32(4, 4));
+  print_result(verify::check_refines_i32(4, 5));
+  print_result(verify::check_refines_i64(8i64, 8i64));
+  print_result(verify::check_refines_i64(8i64, 9i64));
+
+  i32[4] ok = [1, 2, 3, 4];
+  i32[4] bad = [1, 9, 3, 4];
+  i32[4] desc = [4, 3, 2, 1];
+  i32[4] mixed = [1, 3, 2, 4];
+  i32[4] dup = [1, 2, 1, 4];
+  i32[4] lin = [2, 5, 8, 11];
+  i32[4] nonlin = [2, 5, 9, 11];
+  print_result(verify::check_bounds_i32(&ok, 4, 1, 4));
+  print_result(verify::check_bounds_i32(&bad, 4, 1, 8));
+  print_result(verify::check_bounds_i32(&ok, -1, 1, 4));
+  print_result(verify::check_bounds_i32(&ok, 4, 5, 1));
+  print_result(verify::check_monotonic_i32(&ok, 4));
+  print_result(verify::check_monotonic_i32(&desc, 4));
+  print_result(verify::check_monotonic_i32(&mixed, 4));
+  print_result(verify::check_sorted_i32(&ok, 4));
+  print_result(verify::check_sorted_i32(&desc, 4));
+  print_result(verify::check_sorted_i32(&dup, 4));
+  print_result(verify::check_unique_i32(&ok, 4));
+  print_result(verify::check_unique_i32(&dup, 4));
+  print_result(verify::check_linear_i32(&lin, 4));
+  print_result(verify::check_linear_i32(&nonlin, 4));
+  print_result(verify::check_linear_i32(&ok, 2));
+  print_result(verify::check_linear_i32(&ok, -1));
+
+  i64[4] ok64 = [1i64, 2i64, 3i64, 4i64];
+  i64[4] bad64 = [1i64, 2i64, 9i64, 4i64];
+  i64[4] dup64 = [1i64, 2i64, 1i64, 4i64];
+  print_result(verify::check_bounds_i64(&ok64, 4, 1i64, 4i64));
+  print_result(verify::check_bounds_i64(&bad64, 4, 1i64, 4i64));
+  print_result(verify::check_monotonic_i64(&ok64, 4));
+  print_result(verify::check_monotonic_i64(&bad64, 4));
+  print_result(verify::check_sorted_i64(&ok64, 4));
+  print_result(verify::check_sorted_i64(&bad64, 4));
+  print_result(verify::check_unique_i64(&ok64, 4));
+  print_result(verify::check_unique_i64(&dup64, 4));
+
+  collections::VecI32 v = collections::vec_i32_new();
+  v = collections::vec_i32_push(v, 1);
+  v = collections::vec_i32_push(v, 2);
+  print_result(verify::check_vec_i32(v));
+  collections::VecI32 vbad = collections::vec_i32_new();
+  vbad.len = 99;
+  print_result(verify::check_vec_i32(vbad));
+  collections::VecI64 v64 = collections::vec_i64_new();
+  print_result(verify::check_vec_i64(v64));
+  collections::VecU32 vu = collections::vec_u32_new();
+  print_result(verify::check_vec_u32(vu));
+
+  collections::MapI32 m = collections::map_i32_new();
+  m = collections::map_i32_put(m, 7, 70);
+  m = collections::map_i32_put(m, -3, 300);
+  print_result(verify::check_map_i32(m));
+  collections::MapI32 mlen = collections::map_i32_new();
+  mlen.len = 1;
+  print_result(verify::check_map_i32(mlen));
+  collections::MapI32 mstate = collections::map_i32_new();
+  mstate.states[0] = 9;
+  print_result(verify::check_map_i32(mstate));
+  collections::MapI32 mdup = collections::map_i32_new();
+  mdup.states[0] = 1;
+  mdup.keys[0] = 5;
+  mdup.states[1] = 1;
+  mdup.keys[1] = 5;
+  mdup.len = 2;
+  print_result(verify::check_map_i32(mdup));
+
+  collections::MapString ms = collections::map_string_new();
+  ms = collections::map_string_put(ms, "alpha", 1);
+  ms = collections::map_string_put(ms, "beta", 2);
+  print_result(verify::check_map_string(ms));
+  collections::MapString mslen = collections::map_string_new();
+  mslen.len = 1;
+  print_result(verify::check_map_string(mslen));
+
+  verify::assert_ok(verify::check_range_i32(2, 1, 3));
+  print_str("verify-ok");
+  print_nl();
+  return 0;
+}

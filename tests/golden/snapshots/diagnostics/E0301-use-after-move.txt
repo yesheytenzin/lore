@@ -1,0 +1,4 @@
+<ROOT>/tests/golden/fixtures/diagnostics/use_after_move.lore:5:9: error: use of moved value 'p' [E0301]
+    P q = p;
+          ^
+lang: check failed: 1 error(s)

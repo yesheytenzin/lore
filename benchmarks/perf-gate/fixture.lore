@@ -1,0 +1,33 @@
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_u64(x: u64);
+extern "lang" fn print_nl();
+
+fn fib(n: i32) -> i32 {
+  if n < 2 { return n; }
+  return fib(n - 1) + fib(n - 2);
+}
+
+fn weighted(n: i32) -> u64 {
+  u64 acc = 0u64;
+  i32 i = 0;
+  while i < n {
+    if (i % 3) == 0 {
+      acc = acc + (i as u64) * 7u64;
+    } else {
+      acc = acc ^ ((i as u64) + 11u64);
+    }
+    i = i + 1;
+  }
+  return acc;
+}
+
+fn main() -> i32 {
+  print_i32(fib(12));
+  print_nl();
+  print_u64(weighted(1000));
+  print_nl();
+  print_i64(-123456789i64);
+  print_nl();
+  return 0;
+}

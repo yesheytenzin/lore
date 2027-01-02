@@ -1,0 +1,49 @@
+fn tail_sum(n: i32, acc: i32) -> i32 {
+  if n <= 0 { return acc; }
+  return tail_sum(n - 1, acc + n);
+}
+fn cse_f(n: i32, c: bool) -> i32 {
+  i32 s = (n & 255) + (n & 255);
+  if c {
+    s = s + ((n & 255) * 2);
+  } else {
+    s = s + ((n & 255) + 3);
+  }
+  return s + (n & 255);
+}
+fn affine() -> i32 {
+  i32 i = 1;
+  i32 s = 0;
+  while i < 100 {
+    s = s + i * 7;
+    i = i + 1;
+  }
+  return s;
+}
+fn nested() -> i32 {
+  i32 s = 0;
+  i32 i = 0;
+  while i < 2 {
+    i32 j = 0;
+    while j < 3 {
+      s = s + i * 10 + j;
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  return s;
+}
+fn deferred(n: i32) -> i32 {
+  defer { print_i32(9); print_nl(); }
+  if n <= 0 { return 0; }
+  return deferred(n - 1);
+}
+fn main() -> i32 {
+  print_i32(tail_sum(50, 0)); print_nl();
+  print_i32(cse_f(300, true)); print_nl();
+  print_i32(cse_f(300, false)); print_nl();
+  print_i32(affine()); print_nl();
+  print_i32(nested()); print_nl();
+  print_i32(deferred(2)); print_nl();
+  return 0;
+}

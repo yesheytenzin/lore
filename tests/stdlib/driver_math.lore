@@ -7,23 +7,23 @@ extern "lang" fn print_nl();
 extern "lang" fn assert(cond: bool);
 
 fn main() -> i32 {
-  assert(math::gcd_i32(48, 18) == 6);
-  assert(math::gcd_i32(-48, 18) == 6);
-  assert(math::gcd_i32(0, 5) == 5);
-  assert(math::gcd_i64(48i64, 18i64) == 6i64);
+  assert(math::gcd(48, 18) == 6);
+  assert(math::gcd(-48, 18) == 6);
+  assert(math::gcd(0, 5) == 5);
+  assert(math::gcd(48i64, 18i64) == 6i64);
 
-  assert(math::lcm_i32(4, 6) == 12);
-  assert(math::lcm_i32(-4, 6) == 12);
-  assert(math::lcm_i32(21, 6) == 42);
-  assert(math::lcm_i32(0, 6) == 0);
-  assert(math::lcm_i64(4i64, 6i64) == 12i64);
-  assert(math::lcm_i64(-21i64, 6i64) == 42i64);
+  assert(math::lcm(4, 6) == 12);
+  assert(math::lcm(-4, 6) == 12);
+  assert(math::lcm(21, 6) == 42);
+  assert(math::lcm(0, 6) == 0);
+  assert(math::lcm(4i64, 6i64) == 12i64);
+  assert(math::lcm(-21i64, 6i64) == 42i64);
 
-  assert(math::pow_i32(2, 10) == 1024);
-  assert(math::pow_i32(5, 0) == 1);
-  assert(math::pow_i32(3, 5) == 243);
-  assert(math::pow_i32(2, -3) == 0);
-  assert(math::pow_u64(2u64, 20u64) == 1048576u64);
+  assert(math::pow(2, 10) == 1024);
+  assert(math::pow(5, 0) == 1);
+  assert(math::pow(3, 5) == 243);
+  assert(math::pow(2, -3) == 0);
+  assert(math::pow(2u64, 20u64) == 1048576u64);
 
   assert(math::pow_mod_u64(2u64, 10u64, 1000u64) == 24u64);
   assert(math::pow_mod_u64(3u64, 200u64, 50u64) == 1u64);
@@ -57,11 +57,11 @@ fn main() -> i32 {
   assert(math::f64_is_nan(0.0 / 0.0));
   assert(!math::f64_is_nan(1.0));
 
-  print_i32(math::gcd_i32(48, 18));
+  print_i32(math::gcd(48, 18));
   print_nl();
-  print_i32(math::lcm_i32(21, 6));
+  print_i32(math::lcm(21, 6));
   print_nl();
-  print_i32(math::pow_i32(2, 10));
+  print_i32(math::pow(2, 10));
   print_nl();
   print_u64(math::pow_mod_u64(2u64, 10u64, 1000u64));
   print_nl();

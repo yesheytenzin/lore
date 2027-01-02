@@ -1,0 +1,35 @@
+// Tuple VM/native/differential fixture: expected deterministic output.
+struct Pair { a: i32, b: i32 }
+drop Pair {
+  print_str("d");
+  print_i32(self.a);
+}
+
+fn swap[T, U](p: (T, U)) -> (U, T) {
+  match p {
+    (a, b) => { return (b, a); },
+  }
+  return (p.1, p.0);
+}
+
+fn main() -> i32 {
+  (i32, i32) t = (3, 4);
+  print_i32(t.0 + t.1); print_nl();
+  (i32, i32) u = t;
+  u.0 = 9;
+  print_i32(t.0); print_str(":"); print_i32(u.0); print_nl();
+  if t == (3, 4) && !(t == u) { print_str("eq\n"); }
+  (i64, str) s = swap[str, i64](("x", 21i64));
+  print_i32(s.0 as i32 + 1); print_str(":"); print_str(s.1); print_nl();
+  (i32, (bool, i32)) nested = (5, (true, 8));
+  match nested {
+    (5, (true, n)) => { print_i32(n); print_nl(); },
+    (_, _) => { print_str("bad\n"); },
+  }
+  (str, i32) a = ("same", 1);
+  (str, i32) b = ("same", 1);
+  if a == b { print_str("streq\n"); }
+  (Pair, i32) d = (Pair(7, 8), 9);
+  print_i32(d.0.b); print_nl();
+  return 0;
+}

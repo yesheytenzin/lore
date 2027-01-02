@@ -1,0 +1,8 @@
+@deprecated(new_api)
+pub fn old_api(value: i32) -> i32 {
+    return value + 1;
+}
+
+pub fn new_api(value: i32) -> i32 {
+    return value + 1;
+}

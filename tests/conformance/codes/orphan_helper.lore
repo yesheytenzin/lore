@@ -1,0 +1,5 @@
+// Helper module for orphan-rule conformance fixtures.
+// expect-exit: 0
+pub trait ForeignTrait { fn f() -> i32; }
+pub struct ForeignType { x: i32 }
+pub fn make_foreign() -> ForeignType { return ForeignType(1); }

@@ -1,0 +1,14 @@
+// test: generic associated projection must not cross a channel boundary unconstrained
+// expect-error: E0200
+trait Getter {
+  type Item;
+  fn item() -> Item;
+}
+fn hold[U: Getter](x: U::Item) -> chan[U::Item] {
+  chan[U::Item] c = chan_new[U::Item](1);
+  chan_send(c, x);
+  return c;
+}
+fn main() -> i32 {
+  return 0;
+}

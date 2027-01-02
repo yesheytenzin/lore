@@ -1,0 +1,47 @@
+fn derived(n: i32) -> i32 {
+  i32 i = 0;
+  i32 j = 0;
+  i32 s = 0;
+  while i < n {
+    s = s + j * 3;
+    i = i + 1;
+    j = j + 2;
+  }
+  return s;
+}
+fn derived_lit() -> i32 {
+  i32 i = 0;
+  i32 j = 5;
+  i32 s = 0;
+  while i < 20 {
+    s = s + j * 4;
+    i = i + 1;
+    j = j - 3;
+  }
+  return s;
+}
+fn symbolic(n: i32, k: i32) -> i32 {
+  i32 i = 0;
+  i32 s = 0;
+  while i < n {
+    s = s + i * k;
+    i = i + 1;
+  }
+  return s;
+}
+fn symbolic_down(n: i32, k: i32) -> i32 {
+  i32 i = n;
+  i32 s = 0;
+  while i > 0 {
+    s = s + i * k;
+    i = i - 1;
+  }
+  return s;
+}
+fn main() -> i32 {
+  print_i32(derived(10)); print_nl();
+  print_i32(derived_lit()); print_nl();
+  print_i32(symbolic(10, 7)); print_nl();
+  print_i32(symbolic_down(10, 3)); print_nl();
+  return 0;
+}

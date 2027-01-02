@@ -1,0 +1,5 @@
+schema_version = 1
+name = "hash"
+category = "runtime"
+iterations = 2000000
+description = "Stream seeded bytes through FNV-1a 32-bit mixing."

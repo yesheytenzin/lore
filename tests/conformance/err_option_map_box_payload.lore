@@ -1,0 +1,9 @@
+// test: callback combinators fail closed on Box/linear payload callbacks
+// expect-error: E0200
+import std::prelude;
+fn take_box(b: Box[i32]) -> i32 { return 1; }
+fn main() -> i32 {
+  prelude::Option[Box[i32]] o = prelude::Option::None;
+  prelude::Option[i32] r = prelude::option_map[Box[i32], i32](o, take_box);
+  return 0;
+}

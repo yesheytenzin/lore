@@ -1,0 +1,6 @@
+fn main() -> i32 {
+  str s = "abc";
+  i32 i = 3;
+  u8 c = s[i];
+  return c as i32;
+}

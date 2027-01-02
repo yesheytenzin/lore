@@ -1,0 +1,10 @@
+// test: ? over a drop-typed Result payload is rejected loudly
+// expect-error: E0200
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+enum R { Ok(i32), Err(S) }
+fn f(r: R) -> R {
+  i32 v = r?;
+  return R::Ok(v);
+}
+fn main() -> i32 { return 0; }

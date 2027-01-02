@@ -1,0 +1,10 @@
+// Helper module for cross-module deprecated reference lint fixtures.
+// expect-exit: 0
+@deprecated(new_api)
+pub fn old_api() -> i32 {
+  return 1;
+}
+
+pub fn new_api() -> i32 {
+  return 2;
+}

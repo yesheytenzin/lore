@@ -3,7 +3,7 @@
 
 Assembles src/runtime/librt_arm64.S and tests/runtime/selftest_arm64.S with
 aarch64-linux-gnu-as or clang (AArch64 target), verifies the ABI v6 header /
-assembly constants, checks that the runtime exports exactly the 160-symbol
+assembly constants, checks that the runtime exports exactly the 220-symbol
 librt ABI surface with no undefined symbols, links a freestanding static
 AArch64 executable, and runs the assembly selftest under qemu-aarch64-static
 (or qemu-aarch64) when available.  If no AArch64 assembler or linker is
@@ -114,6 +114,7 @@ EXPECTED_EXPORTS = {
     "lang_rt_free",
     "lang_rt_futex_wait",
     "lang_rt_futex_wake",
+    "lang_rt_heap_alloc_bytes",
     "lang_rt_heap_stats",
     "lang_rt_memcpy",
     "lang_rt_memset",
@@ -125,22 +126,72 @@ EXPECTED_EXPORTS = {
     "lang_rt_os_arg",
     "lang_rt_os_args_count",
     "lang_rt_os_chdir",
+    "lang_rt_os_chmod",
     "lang_rt_os_cwd",
     "lang_rt_os_env",
     "lang_rt_os_env_exists",
+    "lang_rt_os_env_raw",
     "lang_rt_os_exit",
+    "lang_rt_os_dir_exists",
+    "lang_rt_os_fchmod",
+    "lang_rt_os_fd_close",
+    "lang_rt_os_fd_open",
+    "lang_rt_os_fd_read",
+    "lang_rt_os_fd_seek_cur",
+    "lang_rt_os_fd_seek_end",
+    "lang_rt_os_fd_seek_set",
+    "lang_rt_os_fd_stat",
+    "lang_rt_os_fd_truncate",
+    "lang_rt_os_fd_write",
+    "lang_rt_os_file_append",
+    "lang_rt_os_file_copy",
     "lang_rt_os_file_exists",
     "lang_rt_os_file_read",
     "lang_rt_os_file_remove",
+    "lang_rt_os_file_size",
     "lang_rt_os_file_write",
+    "lang_rt_os_list_dir",
+    "lang_rt_os_lstat",
+    "lang_rt_os_mkdir",
+    "lang_rt_os_net_accept",
+    "lang_rt_os_net_bind",
+    "lang_rt_os_net_bind6",
+    "lang_rt_os_net_close",
+    "lang_rt_os_net_connect",
+    "lang_rt_os_net_connect6",
+    "lang_rt_os_net_listen",
+    "lang_rt_os_net_local_port",
+    "lang_rt_os_net_recv",
+    "lang_rt_os_net_recvfrom",
+    "lang_rt_os_net_recvfrom6",
+    "lang_rt_os_net_send",
+    "lang_rt_os_net_sendto",
+    "lang_rt_os_net_sendto6",
+    "lang_rt_os_net_socket",
+    "lang_rt_os_net_socket6",
+    "lang_rt_os_pipe",
+    "lang_rt_os_readlink",
+    "lang_rt_os_rename",
+    "lang_rt_os_rmdir",
+    "lang_rt_os_spawn",
+    "lang_rt_os_spawn_ex",
+    "lang_rt_os_stat",
+    "lang_rt_os_symlink",
+    "lang_rt_os_truncate",
+    "lang_rt_os_wait",
     "lang_rt_os_wall_time_ns",
     "lang_rt_os_wall_time_secs",
     "lang_rt_mul_i32",
     "lang_rt_mul_i64",
     "lang_rt_mutex_create",
+    "lang_rt_mutex_create_typed",
     "lang_rt_mutex_destroy",
+    "lang_rt_mutex_get",
+    "lang_rt_mutex_guard_get",
+    "lang_rt_mutex_guard_set",
     "lang_rt_mutex_lock",
     "lang_rt_mutex_lock_timeout",
+    "lang_rt_mutex_set",
     "lang_rt_mutex_trylock",
     "lang_rt_mutex_unlock",
     "lang_rt_neg_i32",
@@ -157,7 +208,12 @@ EXPECTED_EXPORTS = {
     "lang_rt_print_u64",
     "lang_rt_realloc",
     "lang_rt_rwlock_create",
+    "lang_rt_rwlock_create_typed",
     "lang_rt_rwlock_destroy",
+    "lang_rt_rwlock_get",
+    "lang_rt_rwlock_guard_get",
+    "lang_rt_rwlock_guard_set",
+    "lang_rt_rwlock_set",
     "lang_rt_rwlock_read_lock",
     "lang_rt_rwlock_read_lock_timeout",
     "lang_rt_rwlock_read_trylock",
@@ -193,8 +249,12 @@ EXPECTED_EXPORTS = {
     "lang_rt_thread_yield",
     "lang_rt_timer_arm",
     "lang_rt_timer_cancel",
+    "lang_rt_timer_close",
     "lang_rt_timer_create",
+    "lang_rt_timer_create_owned",
     "lang_rt_timer_destroy",
+    "lang_rt_timer_join",
+    "lang_rt_timer_join_timeout",
     "lang_rt_trap",
     "lang_rt_trap_bounds",
     "lang_rt_trap_divzero",
@@ -408,7 +468,7 @@ def main():
                 not re.search(r"Type:\s+REL", re_head):
             fail("readelf -h on runtime object did not report AArch64 REL")
 
-        # Exported symbol parity: exactly the 160-symbol ABI v6 surface.
+        # Exported symbol parity: exactly the 220-symbol ABI v6 surface.
         nm_out = require([nm_bin, "-g", "--defined-only", str(rt_obj)]).stdout
         exported = set()
         for line in nm_out.splitlines():
@@ -577,6 +637,16 @@ def main():
         if res.stderr:
             fail(f"mode 'c': unexpected stderr={res.stderr!r}")
 
+        # Embedded mutex/rwlock payload guards (creation, get/set, errors).
+        res = run_mode("y", timeout=90)
+        if res.returncode != 0:
+            fail(f"mode 'y': exit {res.returncode}\n"
+                 f"stdout={res.stdout!r}\nstderr={res.stderr!r}")
+        if res.stdout != b"lockpayload-ok\n":
+            fail(f"mode 'y': stdout={res.stdout!r}")
+        if res.stderr:
+            fail(f"mode 'y': unexpected stderr={res.stderr!r}")
+
         # Bounded-pool blocked worker / dedicated timer / cancel mode.
         res = run_mode("q", timeout=90)
         if res.returncode != 0:
@@ -647,7 +717,7 @@ def main():
             if res.stderr:
                 fail(f"wfg mode {mode!r}: unexpected stderr={res.stderr!r}")
 
-        total_modes = (2 + len(trap_cases) + 4 + len(stress_cases) +
+        total_modes = (2 + len(trap_cases) + 5 + len(stress_cases) +
                        len(wfg_cases))
         print(f"test_librt_arm64: OK — {total_modes} modes, ABI "
               f"v{hdr_version}, {len(exported)} exported symbols "

@@ -51,7 +51,8 @@ typedef enum LangIrTypeKind {
   LIR_T_STR = 7,
   LIR_T_ARRAY = 8,
   LIR_T_STRUCT = 9,
-  LIR_T_ENUM = 10
+  LIR_T_ENUM = 10,
+  LIR_T_FN = 11
 } LangIrTypeKind;
 
 #define LANG_IR_PRIM_COUNT 8u
@@ -62,11 +63,17 @@ typedef enum LangIrTypeKind {
 typedef struct LangIrField {
   char *name;
   uint32_t type;
+  uint8_t src_kind;      /* source LangTypeKind (0 when unavailable) */
+  uint8_t compact_width; /* compact storage bytes (0 = full IR type) */
 } LangIrField;
+
+#define LANG_IR_SRC_KIND_MASK 0x1fu
+#define LANG_IR_SRC_NONNULL_HANDLE 0x80u
 
 typedef struct LangIrVariant {
   char *name;
   uint32_t *payload_types;
+  uint8_t *payload_kinds; /* source kind bits + nonnull-handle marker */
   uint32_t n_payload;
 } LangIrVariant;
 
@@ -81,7 +88,8 @@ typedef enum LangIrEnumPacking {
   LANG_IR_ENUM_PACK_NONE = 0,
   LANG_IR_ENUM_PACK_BOOL = 1,
   LANG_IR_ENUM_PACK_WORD32 = 2,
-  LANG_IR_ENUM_PACK_FIELDS = 3
+  LANG_IR_ENUM_PACK_FIELDS = 3,
+  LANG_IR_ENUM_PACK_NICHE64 = 4
 } LangIrEnumPacking;
 
 /* One scalar cell slot of a native heap aggregate: byte offset from the cell
@@ -105,6 +113,11 @@ typedef struct LangIrType {
   uint32_t n_variants;
   uint8_t enum_packing;      /* LangIrEnumPacking; layout pass metadata */
   uint8_t enum_payload_bits; /* FIELDS: total payload bit width */
+  uint32_t niche_nullary_variant; /* NICHE64: zero-valued nullary variant */
+  uint32_t niche_payload_variant; /* NICHE64: non-null handle variant */
+  uint8_t repr_c;            /* source `@repr(c)` fixed C layout */
+  uint8_t elem_src_kind;     /* LIR_T_ARRAY: source LangTypeKind */
+  uint8_t compact_elem_width; /* LIR_T_ARRAY: compact element bytes (0 = full) */
   /* Compact layout metadata (natural byte offsets/sizes). Populated by the
    * compact layout pass; backends that use the byte-slot model may ignore it
    * while IR dumps/tools/tests and byte-addressable lowerings consume it. */
@@ -121,6 +134,10 @@ typedef struct LangIrType {
   uint8_t native_elem_width;       /* LIR_T_ARRAY: 1, 4 or 8 */
   uint64_t native_words;           /* LIR_T_STRUCT: cell size / 8 */
   LangIrNativeSlot *native_fields; /* LIR_T_STRUCT: n_fields slots */
+  /* LIR_T_FN: non-capturing function pointer (one 64-bit word). */
+  uint32_t *fn_params;
+  uint32_t n_fn_params;
+  uint32_t fn_ret;
 } LangIrType;
 
 typedef enum LangIrBuiltin {
@@ -147,8 +164,53 @@ typedef enum LangIrBuiltin {
   LIR_B_OS_FILE_READ,
   LIR_B_OS_FILE_WRITE,
   LIR_B_OS_FILE_REMOVE,
+  LIR_B_OS_FILE_APPEND,
+  LIR_B_OS_FILE_SIZE,
+  LIR_B_OS_FILE_COPY,
+  LIR_B_OS_MKDIR,
+  LIR_B_OS_RMDIR,
+  LIR_B_OS_RENAME,
+  LIR_B_OS_DIR_EXISTS,
+  LIR_B_OS_SPAWN,
+  LIR_B_OS_WAIT,
   LIR_B_OS_WALL_TIME_SECS,
   LIR_B_OS_WALL_TIME_NS,
+  LIR_B_OS_FD_OPEN,
+  LIR_B_OS_FD_READ,
+  LIR_B_OS_FD_WRITE,
+  LIR_B_OS_FD_SEEK_SET,
+  LIR_B_OS_FD_SEEK_CUR,
+  LIR_B_OS_FD_SEEK_END,
+  LIR_B_OS_FD_CLOSE,
+  LIR_B_OS_FD_STAT,
+  LIR_B_OS_STAT,
+  LIR_B_OS_LSTAT,
+  LIR_B_OS_FD_TRUNCATE,
+  LIR_B_OS_TRUNCATE,
+  LIR_B_OS_CHMOD,
+  LIR_B_OS_FCHMOD,
+  LIR_B_OS_SYMLINK,
+  LIR_B_OS_READLINK,
+  LIR_B_OS_PIPE,
+  LIR_B_OS_LIST_DIR,
+  LIR_B_OS_ENV_RAW,
+  LIR_B_OS_SPAWN_EX,
+  LIR_B_OS_NET_SOCKET,
+  LIR_B_OS_NET_BIND,
+  LIR_B_OS_NET_LISTEN,
+  LIR_B_OS_NET_ACCEPT,
+  LIR_B_OS_NET_CONNECT,
+  LIR_B_OS_NET_SEND,
+  LIR_B_OS_NET_RECV,
+  LIR_B_OS_NET_SENDTO,
+  LIR_B_OS_NET_RECVFROM,
+  LIR_B_OS_NET_CLOSE,
+  LIR_B_OS_NET_LOCAL_PORT,
+  LIR_B_OS_NET_SOCKET6,
+  LIR_B_OS_NET_BIND6,
+  LIR_B_OS_NET_CONNECT6,
+  LIR_B_OS_NET_SENDTO6,
+  LIR_B_OS_NET_RECVFROM6,
   /* Internal: runtime contract check (R0004) on a bool condition. Not part
    * of the source-level prelude builtin table. */
   LIR_B_CONTRACT,
@@ -230,6 +292,8 @@ typedef enum LangIrOp {
   LIR_VIEW_INDEX_ADDR, /* type = elem; [handle, idx] -> ptr */
   LIR_VIEW_INDEX_GET,  /* type = elem; [handle, idx] -> value */
   LIR_VIEW_INDEX_SET,  /* type = elem; [handle, idx, value] -> value */
+  LIR_CALL_INDIRECT, /* a = fn type index, b = arg count, type = ret type;
+                        stack: [callee, args...] -> ret */
   LIR_OP_COUNT
 } LangIrOp;
 
@@ -335,6 +399,10 @@ int lang_ir_lower_test_module(const LangModule *mod, const char *src,
 
 /* Deterministic textual IR dump. Returns 0 on success, -1 on write error. */
 int lang_ir_emit_text(const LangIrModule *mod, FILE *out);
+/* Deterministic, versioned JSON serialization used by non-C compiler tools.
+ * String constant payloads are hexadecimal byte strings to preserve arbitrary
+ * bytes and embedded NULs. Returns 0 on success, -1 on invalid IR/output. */
+int lang_ir_emit_json(const LangIrModule *mod, FILE *out);
 
 /* Type table helpers used by verifier and backends. */
 /* Enum value packing selected by the compact layout pass (NONE when the
@@ -347,6 +415,13 @@ unsigned lang_ir_enum_payload_width(const LangIrModule *mod, uint32_t type,
                                     uint32_t variant, uint32_t payload);
 unsigned lang_ir_enum_payload_shift(const LangIrModule *mod, uint32_t type,
                                     uint32_t variant, uint32_t payload);
+/* Packed enum storage width in bytes (1, 2, 4 or 8); unpacked enums are 8. */
+unsigned lang_ir_enum_storage_width(const LangIrModule *mod, uint32_t type);
+int lang_ir_enum_payload_signed(const LangIrModule *mod, uint32_t type,
+                                uint32_t variant, uint32_t payload);
+/* NICHE64 helpers: return -1 unless `type` uses NICHE64 packing. */
+int lang_ir_enum_niche_nullary(const LangIrModule *mod, uint32_t type);
+int lang_ir_enum_niche_payload(const LangIrModule *mod, uint32_t type);
 /* Compact layout metadata lookup. Returns 0 when planned, -1 when absent or
  * out of range. */
 int lang_ir_layout_field_offset(const LangIrModule *mod, uint32_t struct_type,

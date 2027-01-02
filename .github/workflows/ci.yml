@@ -22,6 +22,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential binutils clang llvm lld qemu-user
+          # ThreadSanitizer runtime packaging varies across Ubuntu/Debian
+          # releases (libtsan0/libtsan2); install whichever package exists and
+          # let tests/runtime/test_tsan.py fail loudly if none provides TSan.
+          for pkg in libtsan2 libtsan0 libtsan; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              sudo apt-get install -y "$pkg"
+              break
+            fi
+          done
           # BOLT is packaged differently across Ubuntu/Debian releases.
           # Install a provider when apt knows one; never fail the job for it.
           if ! command -v llvm-bolt >/dev/null 2>&1 && \
@@ -70,6 +79,11 @@ jobs:
         run: make -s all
       - name: Gate
         run: scripts/gate.sh
+      - name: Upload Lean proof audit report
+        uses: actions/upload-artifact@v4
+        with:
+          name: proof-audit-report
+          path: build/proof-audit.json
 
   python-tests:
     name: Python tooling tests
@@ -81,8 +95,39 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install build dependencies
-        run: sudo apt-get update && sudo apt-get install -y build-essential binutils clang llvm lld qemu-user
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils clang llvm lld qemu-user
+          for pkg in libtsan2 libtsan0 libtsan; do
+            if apt-cache show "$pkg" >/dev/null 2>&1; then
+              sudo apt-get install -y "$pkg"
+              break
+            fi
+          done
       - name: Build
         run: make -s all
       - name: Run Python test suites
         run: make -s python-tests
+
+  lean-diff:
+    name: Lean x86-64 backend differential (fast)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential binutils
+      - name: Install pinned Lean 4.10.0
+        run: |
+          curl -sSfL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh
+          sh /tmp/elan-init.sh -y --default-toolchain leanprover/lean4:v4.10.0
+          echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+      - name: Build compiler
+        run: make -s all
+      - name: Fast Lean differential and CLI/script tests
+        run: make -s lean-diff

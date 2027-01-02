@@ -1,0 +1,57 @@
+import std::tasks;
+import std::prelude;
+
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_i64(x: i64);
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+
+fn answer_i32(n: i32) -> i32 { return n * 2; }
+fn answer_i64(n: i64) -> i64 { return n + 1i64; }
+fn answer_bool(flag: bool) -> bool { return !flag; }
+
+fn main() -> i32 {
+  assert(tasks::yield_now());
+  assert(!tasks::cancelled());
+  assert(tasks::sleep_millis(0i64));
+  assert(tasks::sleep_micros(0i64));
+  i64 t0 = tasks::now_ns();
+  i64 t1 = tasks::now_ns();
+  assert(t1 >= t0);
+
+  Task[i32] ti = spawn answer_i32(21);
+  prelude::OptionI32 ri = tasks::join_i32(ti);
+  i32 got_i = 0;
+  match ri {
+    prelude::OptionI32::Some(v) => { got_i = v; },
+    prelude::OptionI32::None => { assert(false); },
+  }
+  assert(got_i == 42);
+
+  Task[i64] tl = spawn answer_i64(9000000000i64);
+  tasks::OptionI64 rl = tasks::join_i64(tl);
+  i64 got_l = 0i64;
+  match rl {
+    tasks::OptionI64::Some(v) => { got_l = v; },
+    tasks::OptionI64::None => { assert(false); },
+  }
+  assert(got_l == 9000000001i64);
+
+  Task[bool] tb = spawn answer_bool(false);
+  tasks::OptionBool rb = tasks::join_bool(tb);
+  bool got_b = false;
+  match rb {
+    tasks::OptionBool::Some(v) => { got_b = v; },
+    tasks::OptionBool::None => { assert(false); },
+  }
+  assert(got_b);
+
+  print_i32(got_i);
+  print_nl();
+  print_i64(got_l);
+  print_nl();
+  print_bool(got_b);
+  print_nl();
+  return 0;
+}

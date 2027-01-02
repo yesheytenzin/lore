@@ -1,0 +1,1 @@
+{"schema_version":1,"command":"fix","ok":true,"changed":true,"rule":"all","files":[{"path":"tests/tools/lint_unused.lore","changed":true}]}

@@ -1,0 +1,953 @@
+{
+  "budgets": {
+    "checks": [],
+    "claimed": false,
+    "file": "benchmarks/compile/scale_budgets.json",
+    "gate_requested": false,
+    "host_qualified": false,
+    "loaded": true,
+    "reasons": [
+      "pinned-host compile-scale gate not requested"
+    ],
+    "sha256": "db17c01d8e6b14b5d0c7927bfd5913b8e9165b9d91d331cc2afa447060567059",
+    "status": "not-claimed"
+  },
+  "claim": {
+    "claimed": false,
+    "host_qualified": false,
+    "reasons": [
+      "measurement-only compile-scale run; pinned-host gate not requested"
+    ],
+    "status": "not-claimed"
+  },
+  "config": {
+    "available_cores": 12,
+    "capped_jobs": 12,
+    "gate_requested": false,
+    "jobs": [
+      1,
+      2,
+      4,
+      8,
+      12
+    ],
+    "lines_per_module": 400,
+    "max_jobs": 64,
+    "modules": 8,
+    "runs": 2,
+    "scenario_jobs": 1,
+    "source_lines": 3207,
+    "steps_per_module": 30,
+    "target_loc": 3200,
+    "timeout_s": 120.0,
+    "warmups": 0
+  },
+  "corpus": {
+    "corpus_sha256": "9be37096a46ae3a58ba37ff2c3c3ab3530dddb10471b700d6383b2127dcb93ae",
+    "edit_files": {
+      "clean": [],
+      "import_edit": [
+        "src/main.lore"
+      ],
+      "incremental": [
+        "src/part_7.lore"
+      ],
+      "root_edit": [
+        "src/main.lore"
+      ],
+      "whitespace_edit": [
+        "src/main.lore"
+      ]
+    },
+    "expected_stdout": {
+      "clean": "17965\n",
+      "import_edit": "17965\n",
+      "incremental": "17096\n",
+      "root_edit": "20112\n",
+      "whitespace_edit": "17965\n"
+    },
+    "expected_stdout_sha256": {
+      "clean": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+      "import_edit": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+      "incremental": "93107efae0eacc72daade3c8cd3aba8032c0f9182dce0a94ca1a3416d3a686c3",
+      "root_edit": "49bdb00e8c4de87685686c32c1f6947d468a6e07f351a9793b12c591b8afd965",
+      "whitespace_edit": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2"
+    },
+    "files": 9,
+    "generator": "benchmarks/compile/scale_corpus.py",
+    "lines_per_module": 400,
+    "modules": 8,
+    "source_lines": 3207,
+    "steps_per_module": 30,
+    "target_loc": 3200
+  },
+  "host": {
+    "cpu_count": 12,
+    "machine": "x86_64",
+    "memory_gib": 15.33,
+    "platform": "Linux-7.4.0-1-omarchy-x86_64-with-glibc2.44",
+    "processor": "unknown"
+  },
+  "kind": "compile-scale",
+  "measurement_ok": true,
+  "mode": "quick",
+  "ok": true,
+  "reasons": [],
+  "scaling": {
+    "available_cores": 12,
+    "binary_identical_across_jobs": true,
+    "capped_jobs": 12,
+    "curve": [
+      {
+        "artifact_identical": true,
+        "binary_sha256": [
+          "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749"
+        ],
+        "command": [
+          "<lang>",
+          "build",
+          "src/main.lore",
+          "-o",
+          "app",
+          "--jobs",
+          "1"
+        ],
+        "jobs": 1,
+        "ok": true,
+        "output_matches": true,
+        "raw_runs": [
+          {
+            "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+            "cpu_sys_ms": 4.977,
+            "cpu_user_ms": 29.867,
+            "exit": 0,
+            "maxrss_kb": 28608,
+            "output_matches": true,
+            "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+            "timed_out": false,
+            "wall_ms": 77.976
+          },
+          {
+            "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+            "cpu_sys_ms": 2.145,
+            "cpu_user_ms": 32.908,
+            "exit": 0,
+            "maxrss_kb": 28608,
+            "output_matches": true,
+            "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+            "timed_out": false,
+            "wall_ms": 66.216
+          }
+        ],
+        "runs": 2,
+        "source_lines": 3207,
+        "summary": {
+          "cpu_ms": {
+            "max": 35.053,
+            "median": 34.949,
+            "min": 34.844,
+            "p95": 35.053,
+            "stdev": 0.148,
+            "variance": 0.022
+          },
+          "lines_per_second_median": 44482.357,
+          "maxrss_kb": {
+            "max": 28608.0,
+            "median": 28608.0,
+            "min": 28608.0,
+            "p95": 28608.0,
+            "stdev": 0.0,
+            "variance": 0.0
+          },
+          "wall_ms": {
+            "max": 77.976,
+            "median": 72.096,
+            "min": 66.216,
+            "p95": 77.976,
+            "stdev": 8.316,
+            "variance": 69.149
+          }
+        },
+        "warmups": 0
+      },
+      {
+        "artifact_identical": true,
+        "binary_sha256": [
+          "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749"
+        ],
+        "command": [
+          "<lang>",
+          "build",
+          "src/main.lore",
+          "-o",
+          "app",
+          "--jobs",
+          "2"
+        ],
+        "jobs": 2,
+        "ok": true,
+        "output_matches": true,
+        "raw_runs": [
+          {
+            "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+            "cpu_sys_ms": 5.02,
+            "cpu_user_ms": 33.24,
+            "exit": 0,
+            "maxrss_kb": 28608,
+            "output_matches": true,
+            "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+            "timed_out": false,
+            "wall_ms": 69.104
+          },
+          {
+            "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+            "cpu_sys_ms": 2.997,
+            "cpu_user_ms": 35.436,
+            "exit": 0,
+            "maxrss_kb": 28608,
+            "output_matches": true,
+            "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+            "timed_out": false,
+            "wall_ms": 72.021
+          }
+        ],
+        "runs": 2,
+        "source_lines": 3207,
+        "summary": {
+          "cpu_ms": {
+            "max": 38.433,
+            "median": 38.347,
+            "min": 38.26,
+            "p95": 38.433,
+            "stdev": 0.122,
+            "variance": 0.015
+          },
+          "lines_per_second_median": 45449.392,
+          "maxrss_kb": {
+            "max": 28608.0,
+            "median": 28608.0,
+            "min": 28608.0,
+            "p95": 28608.0,
+            "stdev": 0.0,
+            "variance": 0.0
+          },
+          "wall_ms": {
+            "max": 72.021,
+            "median": 70.562,
+            "min": 69.104,
+            "p95": 72.021,
+            "stdev": 2.063,
+            "variance": 4.254
+          }
+        },
+        "warmups": 0
+      },
+      {
+        "artifact_identical": true,
+        "binary_sha256": [
+          "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749"
+        ],
+        "command": [
+          "<lang>",
+          "build",
+          "src/main.lore",
+          "-o",
+          "app",
+          "--jobs",
+          "4"
+        ],
+        "jobs": 4,
+        "ok": true,
+        "output_matches": true,
+        "raw_runs": [
+          {
+            "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+            "cpu_sys_ms": 1.62,
+            "cpu_user_ms": 35.608,
+            "exit": 0,
+            "maxrss_kb": 28608,
+            "output_matches": true,
+            "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+            "timed_out": false,
+            "wall_ms": 78.849
+          },
+          {
+            "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+            "cpu_sys_ms": 3.811,
+            "cpu_user_ms": 34.06,
+            "exit": 0,
+            "maxrss_kb": 28608,
+            "output_matches": true,
+            "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+            "timed_out": false,
+            "wall_ms": 71.719
+          }
+        ],
+        "runs": 2,
+        "source_lines": 3207,
+        "summary": {
+          "cpu_ms": {
+            "max": 37.871,
+            "median": 37.549,
+            "min": 37.228,
+            "p95": 37.871,
+            "stdev": 0.455,
+            "variance": 0.207
+          },
+          "lines_per_second_median": 42598.693,
+          "maxrss_kb": {
+            "max": 28608.0,
+            "median": 28608.0,
+            "min": 28608.0,
+            "p95": 28608.0,
+            "stdev": 0.0,
+            "variance": 0.0
+          },
+          "wall_ms": {
+            "max": 78.849,
+            "median": 75.284,
+            "min": 71.719,
+            "p95": 78.849,
+            "stdev": 5.042,
+            "variance": 25.418
+          }
+        },
+        "warmups": 0
+      },
+      {
+        "artifact_identical": true,
+        "binary_sha256": [
+          "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749"
+        ],
+        "command": [
+          "<lang>",
+          "build",
+          "src/main.lore",
+          "-o",
+          "app",
+          "--jobs",
+          "8"
+        ],
+        "jobs": 8,
+        "ok": true,
+        "output_matches": true,
+        "raw_runs": [
+          {
+            "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+            "cpu_sys_ms": 8.027,
+            "cpu_user_ms": 31.594,
+            "exit": 0,
+            "maxrss_kb": 28608,
+            "output_matches": true,
+            "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+            "timed_out": false,
+            "wall_ms": 73.481
+          },
+          {
+            "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+            "cpu_sys_ms": 2.057,
+            "cpu_user_ms": 36.508,
+            "exit": 0,
+            "maxrss_kb": 28608,
+            "output_matches": true,
+            "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+            "timed_out": false,
+            "wall_ms": 69.092
+          }
+        ],
+        "runs": 2,
+        "source_lines": 3207,
+        "summary": {
+          "cpu_ms": {
+            "max": 39.621,
+            "median": 39.093,
+            "min": 38.565,
+            "p95": 39.621,
+            "stdev": 0.747,
+            "variance": 0.558
+          },
+          "lines_per_second_median": 44987.796,
+          "maxrss_kb": {
+            "max": 28608.0,
+            "median": 28608.0,
+            "min": 28608.0,
+            "p95": 28608.0,
+            "stdev": 0.0,
+            "variance": 0.0
+          },
+          "wall_ms": {
+            "max": 73.481,
+            "median": 71.286,
+            "min": 69.092,
+            "p95": 73.481,
+            "stdev": 3.103,
+            "variance": 9.632
+          }
+        },
+        "warmups": 0
+      },
+      {
+        "artifact_identical": true,
+        "binary_sha256": [
+          "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749"
+        ],
+        "command": [
+          "<lang>",
+          "build",
+          "src/main.lore",
+          "-o",
+          "app",
+          "--jobs",
+          "12"
+        ],
+        "jobs": 12,
+        "ok": true,
+        "output_matches": true,
+        "raw_runs": [
+          {
+            "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+            "cpu_sys_ms": 3.13,
+            "cpu_user_ms": 36.22,
+            "exit": 0,
+            "maxrss_kb": 28608,
+            "output_matches": true,
+            "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+            "timed_out": false,
+            "wall_ms": 80.253
+          },
+          {
+            "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+            "cpu_sys_ms": 3.148,
+            "cpu_user_ms": 35.933,
+            "exit": 0,
+            "maxrss_kb": 28608,
+            "output_matches": true,
+            "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+            "timed_out": false,
+            "wall_ms": 79.09
+          }
+        ],
+        "runs": 2,
+        "source_lines": 3207,
+        "summary": {
+          "cpu_ms": {
+            "max": 39.35,
+            "median": 39.216,
+            "min": 39.081,
+            "p95": 39.35,
+            "stdev": 0.19,
+            "variance": 0.036
+          },
+          "lines_per_second_median": 40252.535,
+          "maxrss_kb": {
+            "max": 28608.0,
+            "median": 28608.0,
+            "min": 28608.0,
+            "p95": 28608.0,
+            "stdev": 0.0,
+            "variance": 0.0
+          },
+          "wall_ms": {
+            "max": 80.253,
+            "median": 79.672,
+            "min": 79.09,
+            "p95": 80.253,
+            "stdev": 0.822,
+            "variance": 0.676
+          }
+        },
+        "warmups": 0
+      }
+    ],
+    "expected_stdout_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+    "jobs": [
+      1,
+      2,
+      4,
+      8,
+      12
+    ],
+    "max_jobs": 64,
+    "modules": 8,
+    "ok": true,
+    "output_matches": true,
+    "oversubscribed": false,
+    "parallel_build": {
+      "binary_identical_across_jobs": true,
+      "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+      "jobs": 12,
+      "modules": 8,
+      "ok": true,
+      "output_matches": true,
+      "raw_runs": [
+        {
+          "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+          "cpu_sys_ms": 3.13,
+          "cpu_user_ms": 36.22,
+          "exit": 0,
+          "maxrss_kb": 28608,
+          "output_matches": true,
+          "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+          "timed_out": false,
+          "wall_ms": 80.253
+        },
+        {
+          "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+          "cpu_sys_ms": 3.148,
+          "cpu_user_ms": 35.933,
+          "exit": 0,
+          "maxrss_kb": 28608,
+          "output_matches": true,
+          "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+          "timed_out": false,
+          "wall_ms": 79.09
+        }
+      ],
+      "summary": {
+        "cpu_ms": {
+          "max": 39.35,
+          "median": 39.216,
+          "min": 39.081,
+          "p95": 39.35,
+          "stdev": 0.19,
+          "variance": 0.036
+        },
+        "lines_per_second_median": 40252.535,
+        "maxrss_kb": {
+          "max": 28608.0,
+          "median": 28608.0,
+          "min": 28608.0,
+          "p95": 28608.0,
+          "stdev": 0.0,
+          "variance": 0.0
+        },
+        "wall_ms": {
+          "max": 80.253,
+          "median": 79.672,
+          "min": 79.09,
+          "p95": 80.253,
+          "stdev": 0.822,
+          "variance": 0.676
+        }
+      }
+    },
+    "reasons": [],
+    "tool": "lang"
+  },
+  "scenarios": {
+    "clean": {
+      "artifact_identical": true,
+      "artifact_sha256": [
+        "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749"
+      ],
+      "changed_files": [],
+      "command": [
+        "<lang>",
+        "build",
+        "src/main.lore",
+        "-o",
+        "app",
+        "--jobs",
+        "1"
+      ],
+      "edit": "none",
+      "env": {},
+      "expected_stdout_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+      "ok": true,
+      "output_matches": true,
+      "raw_runs": [
+        {
+          "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+          "cpu_sys_ms": 4.074,
+          "cpu_user_ms": 31.83,
+          "exit": 0,
+          "maxrss_kb": 28352,
+          "output_matches": true,
+          "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+          "timed_out": false,
+          "wall_ms": 108.888
+        },
+        {
+          "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+          "cpu_sys_ms": 2.074,
+          "cpu_user_ms": 34.202,
+          "exit": 0,
+          "maxrss_kb": 28480,
+          "output_matches": true,
+          "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+          "timed_out": false,
+          "wall_ms": 54.98
+        }
+      ],
+      "runs": 2,
+      "source_lines": 3207,
+      "summary": {
+        "cpu_ms": {
+          "max": 36.276,
+          "median": 36.09,
+          "min": 35.904,
+          "p95": 36.276,
+          "stdev": 0.263,
+          "variance": 0.069
+        },
+        "lines_per_second_median": 39141.26,
+        "maxrss_kb": {
+          "max": 28480.0,
+          "median": 28416.0,
+          "min": 28352.0,
+          "p95": 28480.0,
+          "stdev": 90.51,
+          "variance": 8192.0
+        },
+        "wall_ms": {
+          "max": 108.888,
+          "median": 81.934,
+          "min": 54.98,
+          "p95": 108.888,
+          "stdev": 38.119,
+          "variance": 1453.036
+        }
+      },
+      "warmups": 0
+    },
+    "import_edit": {
+      "artifact_identical": true,
+      "artifact_sha256": [
+        "03e3aaf5f9306e7c79710713b98a50e7d49a7a7abeb45cf35c9c050eaa177557"
+      ],
+      "changed_files": [
+        "src/main.lore"
+      ],
+      "command": [
+        "<lang>",
+        "build",
+        "src/main.lore",
+        "-o",
+        "app",
+        "--jobs",
+        "1"
+      ],
+      "edit": "import",
+      "env": {},
+      "expected_stdout_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+      "ok": true,
+      "output_matches": true,
+      "raw_runs": [
+        {
+          "binary_sha256": "03e3aaf5f9306e7c79710713b98a50e7d49a7a7abeb45cf35c9c050eaa177557",
+          "cpu_sys_ms": 5.038,
+          "cpu_user_ms": 30.091,
+          "exit": 0,
+          "maxrss_kb": 28608,
+          "output_matches": true,
+          "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+          "timed_out": false,
+          "wall_ms": 67.86
+        },
+        {
+          "binary_sha256": "03e3aaf5f9306e7c79710713b98a50e7d49a7a7abeb45cf35c9c050eaa177557",
+          "cpu_sys_ms": 5.944,
+          "cpu_user_ms": 29.984,
+          "exit": 0,
+          "maxrss_kb": 28608,
+          "output_matches": true,
+          "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+          "timed_out": false,
+          "wall_ms": 78.663
+        }
+      ],
+      "runs": 2,
+      "source_lines": 3207,
+      "summary": {
+        "cpu_ms": {
+          "max": 35.928,
+          "median": 35.529,
+          "min": 35.129,
+          "p95": 35.928,
+          "stdev": 0.565,
+          "variance": 0.319
+        },
+        "lines_per_second_median": 43774.996,
+        "maxrss_kb": {
+          "max": 28608.0,
+          "median": 28608.0,
+          "min": 28608.0,
+          "p95": 28608.0,
+          "stdev": 0.0,
+          "variance": 0.0
+        },
+        "wall_ms": {
+          "max": 78.663,
+          "median": 73.261,
+          "min": 67.86,
+          "p95": 78.663,
+          "stdev": 7.639,
+          "variance": 58.352
+        }
+      },
+      "warmups": 0
+    },
+    "incremental": {
+      "artifact_identical": true,
+      "artifact_sha256": [
+        "cf21ac0afd3f88d1b42dbda913e288f2a1f716ec9898e9b8e90b495f045840e9"
+      ],
+      "changed_files": [
+        "src/part_7.lore"
+      ],
+      "command": [
+        "<lang>",
+        "build",
+        "src/main.lore",
+        "-o",
+        "app",
+        "--jobs",
+        "1"
+      ],
+      "edit": "value",
+      "env": {},
+      "expected_stdout_sha256": "93107efae0eacc72daade3c8cd3aba8032c0f9182dce0a94ca1a3416d3a686c3",
+      "ok": true,
+      "output_matches": true,
+      "raw_runs": [
+        {
+          "binary_sha256": "cf21ac0afd3f88d1b42dbda913e288f2a1f716ec9898e9b8e90b495f045840e9",
+          "cpu_sys_ms": 1.877,
+          "cpu_user_ms": 34.135,
+          "exit": 0,
+          "maxrss_kb": 28608,
+          "output_matches": true,
+          "output_sha256": "93107efae0eacc72daade3c8cd3aba8032c0f9182dce0a94ca1a3416d3a686c3",
+          "timed_out": false,
+          "wall_ms": 61.261
+        },
+        {
+          "binary_sha256": "cf21ac0afd3f88d1b42dbda913e288f2a1f716ec9898e9b8e90b495f045840e9",
+          "cpu_sys_ms": 1.036,
+          "cpu_user_ms": 34.707,
+          "exit": 0,
+          "maxrss_kb": 28608,
+          "output_matches": true,
+          "output_sha256": "93107efae0eacc72daade3c8cd3aba8032c0f9182dce0a94ca1a3416d3a686c3",
+          "timed_out": false,
+          "wall_ms": 63.283
+        }
+      ],
+      "runs": 2,
+      "source_lines": 3207,
+      "summary": {
+        "cpu_ms": {
+          "max": 36.012,
+          "median": 35.877,
+          "min": 35.743,
+          "p95": 36.012,
+          "stdev": 0.19,
+          "variance": 0.036
+        },
+        "lines_per_second_median": 51499.872,
+        "maxrss_kb": {
+          "max": 28608.0,
+          "median": 28608.0,
+          "min": 28608.0,
+          "p95": 28608.0,
+          "stdev": 0.0,
+          "variance": 0.0
+        },
+        "wall_ms": {
+          "max": 63.283,
+          "median": 62.272,
+          "min": 61.261,
+          "p95": 63.283,
+          "stdev": 1.43,
+          "variance": 2.044
+        }
+      },
+      "warmups": 0
+    },
+    "root_edit": {
+      "artifact_identical": true,
+      "artifact_sha256": [
+        "65ecaa6f01216ef6518a99d23be07be48f0df8f13a5c584837aea9d51a2a5bb1"
+      ],
+      "changed_files": [
+        "src/main.lore"
+      ],
+      "command": [
+        "<lang>",
+        "build",
+        "src/main.lore",
+        "-o",
+        "app",
+        "--jobs",
+        "1"
+      ],
+      "edit": "root",
+      "env": {},
+      "expected_stdout_sha256": "49bdb00e8c4de87685686c32c1f6947d468a6e07f351a9793b12c591b8afd965",
+      "ok": true,
+      "output_matches": true,
+      "raw_runs": [
+        {
+          "binary_sha256": "65ecaa6f01216ef6518a99d23be07be48f0df8f13a5c584837aea9d51a2a5bb1",
+          "cpu_sys_ms": 3.98,
+          "cpu_user_ms": 32.605,
+          "exit": 0,
+          "maxrss_kb": 28608,
+          "output_matches": true,
+          "output_sha256": "49bdb00e8c4de87685686c32c1f6947d468a6e07f351a9793b12c591b8afd965",
+          "timed_out": false,
+          "wall_ms": 67.819
+        },
+        {
+          "binary_sha256": "65ecaa6f01216ef6518a99d23be07be48f0df8f13a5c584837aea9d51a2a5bb1",
+          "cpu_sys_ms": 3.966,
+          "cpu_user_ms": 31.95,
+          "exit": 0,
+          "maxrss_kb": 28608,
+          "output_matches": true,
+          "output_sha256": "49bdb00e8c4de87685686c32c1f6947d468a6e07f351a9793b12c591b8afd965",
+          "timed_out": false,
+          "wall_ms": 61.339
+        }
+      ],
+      "runs": 2,
+      "source_lines": 3207,
+      "summary": {
+        "cpu_ms": {
+          "max": 36.585,
+          "median": 36.25,
+          "min": 35.916,
+          "p95": 36.585,
+          "stdev": 0.473,
+          "variance": 0.224
+        },
+        "lines_per_second_median": 49660.106,
+        "maxrss_kb": {
+          "max": 28608.0,
+          "median": 28608.0,
+          "min": 28608.0,
+          "p95": 28608.0,
+          "stdev": 0.0,
+          "variance": 0.0
+        },
+        "wall_ms": {
+          "max": 67.819,
+          "median": 64.579,
+          "min": 61.339,
+          "p95": 67.819,
+          "stdev": 4.582,
+          "variance": 20.995
+        }
+      },
+      "warmups": 0
+    },
+    "whitespace_edit": {
+      "artifact_identical": true,
+      "artifact_sha256": [
+        "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749"
+      ],
+      "changed_files": [
+        "src/main.lore"
+      ],
+      "command": [
+        "<lang>",
+        "build",
+        "src/main.lore",
+        "-o",
+        "app",
+        "--jobs",
+        "1"
+      ],
+      "edit": "whitespace",
+      "env": {},
+      "expected_stdout_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+      "ok": true,
+      "output_matches": true,
+      "raw_runs": [
+        {
+          "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+          "cpu_sys_ms": 2.005,
+          "cpu_user_ms": 34.21,
+          "exit": 0,
+          "maxrss_kb": 28608,
+          "output_matches": true,
+          "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+          "timed_out": false,
+          "wall_ms": 70.818
+        },
+        {
+          "binary_sha256": "4a570d0829dfa18ec38aa637935ef59132feb4769076370e48e9787665994749",
+          "cpu_sys_ms": 3.385,
+          "cpu_user_ms": 31.845,
+          "exit": 0,
+          "maxrss_kb": 28608,
+          "output_matches": true,
+          "output_sha256": "17549693fb73767e7f5f238164ef3e81fe7ceb2852f0d935a4985d7baa88cdc2",
+          "timed_out": false,
+          "wall_ms": 69.753
+        }
+      ],
+      "runs": 2,
+      "source_lines": 3207,
+      "summary": {
+        "cpu_ms": {
+          "max": 36.215,
+          "median": 35.722,
+          "min": 35.23,
+          "p95": 36.215,
+          "stdev": 0.697,
+          "variance": 0.485
+        },
+        "lines_per_second_median": 45628.512,
+        "maxrss_kb": {
+          "max": 28608.0,
+          "median": 28608.0,
+          "min": 28608.0,
+          "p95": 28608.0,
+          "stdev": 0.0,
+          "variance": 0.0
+        },
+        "wall_ms": {
+          "max": 70.818,
+          "median": 70.285,
+          "min": 69.753,
+          "p95": 70.818,
+          "stdev": 0.753,
+          "variance": 0.567
+        }
+      },
+      "warmups": 0
+    }
+  },
+  "schema_version": 1,
+  "seed": 1,
+  "status": {
+    "all_tools_available": true,
+    "all_versions_pinned": true,
+    "claim_status": "not-claimed",
+    "claimed": false,
+    "host_qualified": false,
+    "kind": "compile-scale-status",
+    "measurement_ok": true,
+    "ok": true,
+    "parity_ok": true,
+    "scaling_ok": true,
+    "scenarios_ok": {
+      "clean": true,
+      "import_edit": true,
+      "incremental": true,
+      "root_edit": true,
+      "whitespace_edit": true
+    },
+    "schema_version": 1
+  },
+  "tools": {
+    "lang": {
+      "available": true,
+      "binary": "build/lang",
+      "pinned": true,
+      "pinned_version": "0.0.1-scaffold",
+      "version": "0.0.1-scaffold"
+    }
+  }
+}

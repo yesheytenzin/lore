@@ -1,0 +1,148 @@
+import std::toml;
+
+fn show_schema(doc: str, sc: toml::Schema) {
+  toml::SchemaResult r = toml::validate_schema(doc, sc);
+  print_bool(r.ok);
+  print_str(" ");
+  print_i32(r.code);
+  print_str(" ");
+  print_i32(r.parse_code);
+  print_str(" ");
+  print_i32(r.rule);
+  print_str(" ");
+  print_str(r.path);
+  print_str(" ");
+  print_i32(r.offset);
+  print_str(" ");
+  print_i32(r.line);
+  print_str(":");
+  print_i32(r.column);
+  print_nl();
+}
+
+fn main() -> i32 {
+  str doc = "name = \"lore\"\ncount = 7\nratio = 1.5\nenabled = true\nnested.dotted = 0x10\narr = [1, 2]\n[server]\nhost = 'localhost'\nport = 8080\ntags = [\"a\", \"b\"]\n[server.meta]\nregion = \"eu\"\n[[products]]\nname = \"x\"\n[[products.reviews]]\nstars = 5\n[[products]]\nname = \"y\"\n[[products.reviews]]\nstars = 3\n";
+
+  // Declarative schema over nested tables and arrays of tables.
+  toml::Schema sc = toml::schema_new();
+  toml::SchemaAdd a0 = toml::schema_add(sc, toml::schema_string_len("name", true, 1, 16));
+  sc = a0.schema;
+  toml::SchemaAdd a1 = toml::schema_add(sc, toml::schema_int_range("count", true, 1, 10));
+  sc = a1.schema;
+  toml::SchemaAdd a2 = toml::schema_add(sc, toml::schema_field("ratio", toml::VALUE_FLOAT, true));
+  sc = a2.schema;
+  toml::SchemaAdd a3 = toml::schema_add(sc, toml::schema_field("enabled", toml::VALUE_BOOL, true));
+  sc = a3.schema;
+  toml::SchemaAdd a4 = toml::schema_add(sc, toml::schema_field("nested.dotted", toml::VALUE_INTEGER, true));
+  sc = a4.schema;
+  toml::SchemaAdd a5 = toml::schema_add(sc, toml::schema_array_len("arr", true, 2, 3));
+  sc = a5.schema;
+  toml::SchemaAdd a6 = toml::schema_add(sc, toml::schema_table("server", true));
+  sc = a6.schema;
+  toml::SchemaAdd a7 = toml::schema_add(sc, toml::schema_string_len("server.host", true, 1, 20));
+  sc = a7.schema;
+  toml::SchemaAdd a8 = toml::schema_add(sc, toml::schema_int_range("server.port", true, 1, 65535));
+  sc = a8.schema;
+  toml::SchemaAdd a9 = toml::schema_add(sc, toml::schema_array_len("server.tags", true, 1, 4));
+  sc = a9.schema;
+  toml::SchemaAdd a10 = toml::schema_add(sc, toml::schema_table("server.meta", true));
+  sc = a10.schema;
+  toml::SchemaAdd a11 = toml::schema_add(sc, toml::schema_string_len("server.meta.region", true, 2, 4));
+  sc = a11.schema;
+  toml::SchemaAdd a12 = toml::schema_add(sc, toml::schema_array_len("products", true, 1, 2));
+  sc = a12.schema;
+  toml::SchemaAdd a13 = toml::schema_add(sc, toml::schema_string_len("products[].name", true, 1, 8));
+  sc = a13.schema;
+  toml::SchemaAdd a14 = toml::schema_add(sc, toml::schema_int_range("products[].reviews[].stars", true, 1, 5));
+  sc = a14.schema;
+  toml::SchemaAdd a15 = toml::schema_add(sc, toml::schema_any("optional_missing", false));
+  sc = a15.schema;
+  print_i32(toml::schema_count(sc));
+  print_nl();
+  show_schema(doc, sc);
+
+  // Failure paths use small documents so each path is isolated.
+  toml::Schema s_missing = toml::schema_new();
+  toml::SchemaAdd m1 = toml::schema_add(s_missing, toml::schema_any("missing", true));
+  s_missing = m1.schema;
+  show_schema("count = 1\n", s_missing);
+
+  toml::Schema s_kind = toml::schema_new();
+  toml::SchemaAdd k1 = toml::schema_add(s_kind, toml::schema_field("name", toml::VALUE_STRING, true));
+  s_kind = k1.schema;
+  show_schema("name = 7\n", s_kind);
+
+  toml::Schema s_range = toml::schema_new();
+  toml::SchemaAdd rs1 = toml::schema_add(s_range, toml::schema_int_range("count", true, 10, 20));
+  s_range = rs1.schema;
+  show_schema("count = 99\n", s_range);
+
+  toml::Schema s_short = toml::schema_new();
+  toml::SchemaAdd s1 = toml::schema_add(s_short, toml::schema_string_len("name", true, 2, 4));
+  s_short = s1.schema;
+  show_schema("name = \"a\"\n", s_short);
+
+  toml::Schema s_long = toml::schema_new();
+  toml::SchemaAdd l1 = toml::schema_add(s_long, toml::schema_string_len("name", true, 1, 1));
+  s_long = l1.schema;
+  show_schema("name = \"long\"\n", s_long);
+
+  toml::Schema s_arrshort = toml::schema_new();
+  toml::SchemaAdd as1 = toml::schema_add(s_arrshort, toml::schema_array_len("tags", true, 2, 3));
+  s_arrshort = as1.schema;
+  show_schema("tags = [\"a\"]\n", s_arrshort);
+
+  toml::Schema s_arrlong = toml::schema_new();
+  toml::SchemaAdd al1 = toml::schema_add(s_arrlong, toml::schema_array_len("tags", true, 1, 2));
+  s_arrlong = al1.schema;
+  show_schema("tags = [1, 2, 3]\n", s_arrlong);
+
+  toml::Schema s_nested = toml::schema_new();
+  toml::SchemaAdd n1 = toml::schema_add(s_nested, toml::schema_int_range("products[].reviews[].stars", true, 1, 5));
+  s_nested = n1.schema;
+  show_schema("[[products]]\nname = \"x\"\n[[products.reviews]]\nstars = 9\n", s_nested);
+
+  // Wrong traversal kind (wildcard over a scalar / nested key absent).
+  toml::Schema s_wrong = toml::schema_new();
+  toml::SchemaAdd w1 = toml::schema_add(s_wrong, toml::schema_any("products[].name", true));
+  s_wrong = w1.schema;
+  show_schema("products = 1\n", s_wrong);
+
+  toml::Schema s_badpath = toml::schema_new();
+  toml::SchemaAdd bp = toml::schema_add(s_badpath, toml::schema_any("products[", true));
+  s_badpath = bp.schema;
+  show_schema("a = 1\n", s_badpath);
+
+  // Schema parse errors carry the underlying TOML parse diagnostic.
+  toml::Schema s_parse = toml::schema_new();
+  toml::SchemaAdd pe = toml::schema_add(s_parse, toml::schema_any("name", true));
+  s_parse = pe.schema;
+  show_schema("x = 01\n", s_parse);
+  show_schema("a = 1\na = 2\n", s_parse);
+  show_schema("a = 1\na.b = 2\n", s_parse);
+
+  // Optional fields may be absent; empty arrays satisfy wildcard rules.
+  toml::Schema s_optional = toml::schema_new();
+  toml::SchemaAdd o1 = toml::schema_add(s_optional, toml::schema_any("missing", false));
+  s_optional = o1.schema;
+  show_schema("count = 1\n", s_optional);
+  toml::Schema s_emptyarr = toml::schema_new();
+  toml::SchemaAdd e1 = toml::schema_add(s_emptyarr, toml::schema_any("items[].name", true));
+  s_emptyarr = e1.schema;
+  show_schema("items = []\n", s_emptyarr);
+
+  // Schema capacity failure is explicit and leaves count unchanged.
+  toml::Schema cap = toml::schema_new();
+  i32 ci = 0;
+  bool last_ok = true;
+  while ci < 33 {
+    toml::SchemaAdd ca = toml::schema_add(cap, toml::schema_any("k", false));
+    last_ok = ca.ok;
+    cap = ca.schema;
+    ci = ci + 1;
+  }
+  print_bool(last_ok);
+  print_i32(toml::schema_count(cap));
+  print_nl();
+  return 0;
+}

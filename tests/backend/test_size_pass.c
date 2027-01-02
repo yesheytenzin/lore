@@ -1144,6 +1144,76 @@ static void test_constant_merging_and_permissions(void)
     size_pass_result_free(&res);
 }
 
+/* Test 4a: read-only data item alignment and compact padding accounting  */
+/* ---------------------------------------------------------------------- */
+
+static void test_rodata_alignment_layout(void)
+{
+    static const uint8_t k_desc16[16] = {0};
+    SpSection sections[2] = {
+        { .name = ".text", .kind = SP_SECTION_CODE, .alignment = 1u,
+          .flags = 0u },
+        { .name = ".rodata", .kind = SP_SECTION_RODATA, .alignment = 1u,
+          .flags = 0u },
+    };
+    SpReloc start_relocs[2] = {
+        { .offset = 0u, .kind = SP_RELOC_ABS64,
+          .target_kind = SP_TARGET_CONSTANT, .target_index = 0u,
+          .addend = 0 },
+        { .offset = 8u, .kind = SP_RELOC_ABS64,
+          .target_kind = SP_TARGET_CONSTANT, .target_index = 1u,
+          .addend = 0 },
+    };
+    SpFunction functions[1] = {
+        { .name = "_start", .section = 0u, .code = k_start16,
+          .code_len = sizeof k_start16, .alignment = 1u,
+          .relocs = start_relocs, .reloc_count = 2u },
+    };
+    SpConstant constants[2] = {
+        { .name = "str", .section = 1u, .kind = SP_CONST_STRING,
+          .data = k_dup, .len = sizeof k_dup - 1u, .alignment = 1u,
+          .relocs = NULL, .reloc_count = 0u },
+        { .name = "desc", .section = 1u, .kind = SP_CONST_BLOB,
+          .data = k_desc16, .len = sizeof k_desc16, .alignment = 8u,
+          .relocs = NULL, .reloc_count = 0u },
+    };
+    SpInput input = {
+        .sections = sections,
+        .section_count = 2u,
+        .functions = functions,
+        .function_count = 1u,
+        .constants = constants,
+        .constant_count = 2u,
+        .symbols = NULL,
+        .symbol_count = 0u,
+        .entry_function = 0u,
+    };
+
+    SpResult res;
+    int rc = size_pass_run(&input, &res);
+    CHECK(rc == SP_OK);
+    check_result(&input, &res);
+
+    CHECK(res.section_count == 2u);
+    CHECK(res.sections[0].alignment == 1u);
+    CHECK(res.sections[1].alignment == 8u);
+    CHECK(res.sections[1].offset == 16u);
+    CHECK(res.sections[1].size == 24u);
+    CHECK(res.sections[1].payload_bytes == 19u);
+    CHECK(res.sections[1].padding_bytes == 5u);
+    CHECK(res.constants[0].input_index == 0u);
+    CHECK(res.constants[0].offset == 0u);
+    CHECK(res.constants[1].input_index == 1u);
+    CHECK(res.constants[1].offset == 8u);
+    CHECK(res.constants[1].image_offset == 24u);
+    CHECK(res.constants[1].image_offset % 8u == 0u);
+    CHECK(res.report.output_payload_bytes == 35u);
+    CHECK(res.report.layout_padding_bytes == 5u);
+    CHECK(res.image_size == 40u);
+
+    size_pass_result_free(&res);
+}
+
 /* ---------------------------------------------------------------------- */
 /* Test 4b: relocations inside constants, retained empty section          */
 /* ---------------------------------------------------------------------- */
@@ -1538,6 +1608,7 @@ int main(void)
     test_icf_with_relocations();
     test_icf_self_recursive();
     test_constant_merging_and_permissions();
+    test_rodata_alignment_layout();
     test_constant_relocations_and_retained_section();
     test_determinism();
     test_empty_and_zero_live_results();

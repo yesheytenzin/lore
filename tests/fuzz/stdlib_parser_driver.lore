@@ -1,0 +1,113 @@
+import std::json;
+import std::toml;
+import std::text;
+import std::os;
+import std::io;
+
+fn stream_checks(doc: str) -> i64 {
+  json::JsonStreamParser p = json::stream_new();
+  i32 n = str_len(doc) as i32;
+  i32 i = 0;
+  while i < n {
+    i32 e = i + 7;
+    if e > n { e = n; }
+    str part = text::substr(doc, i as usize, e as usize);
+    json::JsonStreamStatus st = json::stream_update(&mut p, part);
+    if !st.ok {
+      return (st.code as i64) * 1000000i64 + st.offset;
+    }
+    i = e;
+  }
+  json::JsonStreamResult r = json::stream_finish(&mut p);
+  if !r.ok {
+    return (r.code as i64) * 1000000i64 + r.offset;
+  }
+  return 0i64;
+}
+
+fn main() -> i32 {
+  if os::args_count() < 2 {
+    io::write_line("missing input path");
+    return 2;
+  }
+  str doc = os::file_read(os::arg(1));
+  // JSON: validation, compact/pretty, bounded AST parse/traversal, streaming.
+  bool jv = json::validate(doc);
+  json::JsonResult jr = json::parse(doc);
+  i64 jn = -1i64;
+  if jr.ok {
+    jn = json::node_count(jr.value) as i64;
+    str compact = json::write_compact(jr.value);
+    str pretty = json::write_pretty(jr.value, 2);
+    if str_len(compact) > 1048576usize || str_len(pretty) > 2097152usize {
+      return 3;
+    }
+  }
+  i64 js = stream_checks(doc);
+  str compact_raw = json::compact(doc);
+  str pretty_raw = json::pretty(doc, 2);
+  if str_len(compact_raw) > 1048576usize || str_len(pretty_raw) > 2097152usize {
+    return 3;
+  }
+  // TOML: validation, status, bounded AST parse/traversal/serialization.
+  bool tv = toml::validate(doc);
+  toml::ParseResult ts = toml::parse_status(doc);
+  toml::TomlTreeResult tr = toml::parse_tree(doc);
+  i64 tn = -1i64;
+  i64 written_len = -1i64;
+  if tr.ok {
+    toml::TomlTree t = tr.value;
+    tn = toml::tree_node_count(t) as i64;
+    str written = toml::write_tree(t);
+    written_len = str_len(written) as i64;
+    if written_len > 1048576i64 {
+      return 3;
+    }
+    // Exercise typed/query accessors on arbitrary malformed-input ASTs.
+    i32 g1 = toml::tree_table_get(t, 0, "server");
+    i32 g2 = toml::tree_table_get(t, 0, "dependencies");
+    i32 g3 = toml::tree_table_get(t, 0, "package");
+    print_i32(g1 + g2 + g3);
+    print_nl();
+  }
+  str q1 = toml::get_path_raw(doc, "server.host");
+  str q2 = toml::get_path_raw(doc, "package.name");
+  bool q3 = toml::get_path_bool(doc, "enabled");
+  bool q4 = toml::has_path(doc, "a.b.c");
+  print_str(q1);
+  print_nl();
+  print_str(q2);
+  print_nl();
+  print_bool(q3);
+  print_nl();
+  print_bool(q4);
+  print_nl();
+  // Print a deterministic summary line (kept small; runner ignores contents).
+  print_bool(jv);
+  print_nl();
+  print_bool(jr.ok);
+  print_nl();
+  print_i32(jr.code);
+  print_nl();
+  print_i64(jn);
+  print_nl();
+  print_i64(js);
+  print_nl();
+  print_bool(tv);
+  print_nl();
+  print_bool(ts.ok);
+  print_nl();
+  print_i32(ts.code);
+  print_nl();
+  print_i32(ts.offset);
+  print_nl();
+  print_bool(tr.ok);
+  print_nl();
+  print_i32(tr.code);
+  print_nl();
+  print_i64(tn);
+  print_nl();
+  print_i64(written_len);
+  print_nl();
+  return 0;
+}

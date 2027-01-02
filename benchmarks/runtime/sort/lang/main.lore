@@ -1,0 +1,92 @@
+import std::os;
+extern "lang" fn print_u64(x: u64);
+extern "lang" fn print_nl();
+
+const N: i32 = 256;
+const ZERO: u64[256] = [0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64];
+
+fn parse_u64(s: str) -> u64 {
+  u64 v = 0u64;
+  usize i = 0usize;
+  usize n = str_len(s);
+  while (i < n) {
+    u8 c = s[i];
+    v = v * 10u64 + ((c as u64) - 48u64);
+    i = i + 1usize;
+  }
+  return v;
+}
+
+fn sift(a: view mut [u64], start: i32, end: i32) {
+  i32 root = start;
+  while true {
+    i32 child = root * 2 + 1;
+    if child > end { return; }
+    i32 swap_i = root;
+    if a[swap_i as usize] < a[child as usize] { swap_i = child; }
+    if child + 1 <= end && a[swap_i as usize] < a[(child + 1) as usize] {
+      swap_i = child + 1;
+    }
+    if swap_i == root { return; }
+    u64 t = a[root as usize];
+    a[root as usize] = a[swap_i as usize];
+    a[swap_i as usize] = t;
+    root = swap_i;
+  }
+}
+
+fn heap_sort(a: view mut [u64], n: i32) {
+  i32 start = n / 2 - 1;
+  while start >= 0 {
+    sift(a, start, n - 1);
+    start = start - 1;
+  }
+  i32 end = n - 1;
+  while end > 0 {
+    u64 t = a[0usize];
+    a[0usize] = a[end as usize];
+    a[end as usize] = t;
+    end = end - 1;
+    sift(a, 0, end);
+  }
+}
+
+fn fill(a: view mut [u64], x_in: u64) -> u64 {
+  u64 x = x_in;
+  i32 i = 0;
+  while i < N {
+    x = (x * 1103515245u64 + 12345u64) % 2147483647u64;
+    a[i as usize] = x % 100000u64;
+    i = i + 1;
+  }
+  return x;
+}
+
+fn total(a: view [u64]) -> u64 {
+  u64 sum = 0u64;
+  i32 i = 0;
+  while i < N {
+    sum = sum + a[i as usize];
+    i = i + 1;
+  }
+  return sum;
+}
+
+fn main() -> i32 {
+  u64 seed = parse_u64(os::arg(1));
+  u64 rounds = parse_u64(os::arg(2));
+  u64[256] a = ZERO;
+  u64 acc = 0u64;
+  u64 r = 0u64;
+  u64 x = seed;
+  while r < rounds {
+    x = fill(&mut a, x);
+    heap_sort(&mut a, N);
+    u64 sum = total(&a);
+    acc = (acc * 1000003u64 + sum) % 1000000007u64;
+    r = r + 1u64;
+  }
+  print_u64(acc);
+  print_nl();
+  return 0;
+}

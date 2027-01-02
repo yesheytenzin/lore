@@ -1,0 +1,1 @@
+{"schema_version":1,"command":"qe-demo","consistent":true,"hash":4068713303513120995,"cold":{"recomputed":3,"hits":0,"early_cutoffs":0,"cycle_errors":0,"max_depth":3},"warm":{"recomputed":0,"hits":3,"early_cutoffs":0,"cycle_errors":0,"max_depth":0},"cutoff":{"recomputed":1,"hits":2,"early_cutoffs":1,"cycle_errors":0,"max_depth":1}}

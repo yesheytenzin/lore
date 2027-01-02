@@ -1,0 +1,249 @@
+import std::json;
+import std::text;
+import std::format;
+import std::encoding;
+
+fn stream_doc(doc: str, chunk: i32) -> str {
+  json::JsonStreamParser p = json::stream_new();
+  i32 n = str_len(doc) as i32;
+  i32 i = 0;
+  while i < n {
+    i32 e = i + chunk;
+    if e > n { e = n; }
+    str part = text::substr(doc, i as usize, e as usize);
+    json::JsonStreamStatus st = json::stream_update(&mut p, part);
+    if !st.ok {
+      return str_concat(str_concat("err ", format::i32_to_str(st.code)),
+                        str_concat("@", format::i64_to_str(st.offset)));
+    }
+    i = e;
+  }
+  json::JsonStreamResult r = json::stream_finish(&mut p);
+  if !r.ok {
+    return str_concat(str_concat("err ", format::i32_to_str(r.code)),
+                      str_concat("@", format::i64_to_str(r.offset)));
+  }
+  return str_concat("ok ", json::write_compact(r.value));
+}
+
+fn show_stream(doc: str, chunk: i32) {
+  print_str(stream_doc(doc, chunk));
+  print_nl();
+}
+
+fn show_extract(doc: str) {
+  json::JsonResult pr = json::parse(doc);
+  print_bool(pr.ok);
+  print_nl();
+  json::JsonTree t = pr.value;
+  json::JsonNodeResult root = json::extract_object(t, 0);
+  print_bool(root.ok);
+  print_i32(root.code);
+  print_nl();
+  json::JsonNodeResult s = json::object_field(t, 0, "s");
+  print_bool(s.ok);
+  print_str(json::extract_string(t, s.node).value);
+  print_nl();
+  json::JsonNodeResult miss = json::object_field(t, 0, "missing");
+  print_bool(miss.ok);
+  print_i32(miss.code);
+  print_nl();
+  json::JsonNodeResult intfield = json::object_field(t, 0, "n");
+  json::JsonI64Result ir = json::extract_i64(t, intfield.node);
+  print_bool(ir.ok);
+  print_i64(ir.value);
+  print_nl();
+  json::JsonNodeResult maxf = json::object_field(t, 0, "max");
+  json::JsonI64Result mr = json::extract_i64(t, maxf.node);
+  print_bool(mr.ok);
+  print_i64(mr.value);
+  print_nl();
+  json::JsonNodeResult overf = json::object_field(t, 0, "over");
+  json::JsonI64Result orr = json::extract_i64(t, overf.node);
+  print_bool(orr.ok);
+  print_i32(orr.code);
+  print_nl();
+  json::JsonNodeResult frac = json::object_field(t, 0, "f");
+  print_i32(json::extract_i64(t, frac.node).code);
+  print_nl();
+  json::JsonNodeResult exp = json::object_field(t, 0, "e");
+  print_i32(json::extract_i64(t, exp.node).code);
+  print_nl();
+  json::JsonNodeResult uf = json::object_field(t, 0, "u");
+  json::JsonU64Result ur = json::extract_u64(t, uf.node);
+  print_bool(ur.ok);
+  print_u64(ur.value);
+  print_nl();
+  json::JsonNodeResult negf = json::object_field(t, 0, "n");
+  print_i32(json::extract_u64(t, negf.node).code);
+  print_nl();
+  json::JsonNodeResult uoverf = json::object_field(t, 0, "uover");
+  print_i32(json::extract_u64(t, uoverf.node).code);
+  print_nl();
+  json::JsonNodeResult bf = json::object_field(t, 0, "t");
+  json::JsonBoolResult br = json::extract_bool(t, bf.node);
+  print_bool(br.ok);
+  print_bool(br.value);
+  print_nl();
+  json::JsonNodeResult ff = json::object_field(t, 0, "f2");
+  json::JsonBoolResult fr = json::extract_bool(t, ff.node);
+  print_bool(fr.ok);
+  print_bool(fr.value);
+  print_nl();
+  json::JsonNodeResult nf = json::object_field(t, 0, "nil");
+  json::JsonStatus nr = json::extract_null(t, nf.node);
+  print_bool(nr.ok);
+  print_i32(nr.code);
+  print_nl();
+  print_i32(json::extract_null(t, bf.node).code);
+  print_nl();
+  print_i32(json::extract_string(t, nf.node).code);
+  print_nl();
+  print_i32(json::extract_bool(t, s.node).code);
+  print_nl();
+  json::JsonNodeResult arr = json::object_field(t, 0, "arr");
+  json::JsonNodeResult ae = json::array_element(t, arr.node, 1);
+  print_bool(ae.ok);
+  print_str(json::extract_string(t, ae.node).value);
+  print_nl();
+  print_i32(json::array_element(t, arr.node, 2).code);
+  print_nl();
+  print_i32(json::array_element(t, arr.node, -1).code);
+  print_nl();
+  print_i32(json::array_element(t, 0, 0).code);
+  print_nl();
+  print_i32(json::extract_array(t, 0).code);
+  print_nl();
+  print_i32(json::extract_object(t, arr.node).code);
+  print_nl();
+  print_i32(json::extract_object(t, 999).code);
+  print_nl();
+  print_i32(json::extract_i64(t, 999).code);
+  print_nl();
+}
+
+fn main() -> i32 {
+  // Valid documents across chunk boundaries (including 1-byte splits).
+  str doc = "{\"a\": [1, -2.5e+3, true, null, \"x\\n\\u00e9\\ud83d\\ude00\"], \"b\": {}}";
+  show_stream(doc, 1);
+  show_stream(doc, 2);
+  show_stream(doc, 5);
+  show_stream(doc, 1000);
+  show_stream(" [1, 2, {\"k\": \"v\"}] \n", 1);
+  show_stream("true", 1);
+  show_stream("false", 1);
+  show_stream("null", 1);
+  show_stream("0", 1);
+  show_stream("-0.25e-2", 1);
+  show_stream("-0", 1);
+  show_stream("\"\\\\\\\"\\/\\b\\f\\n\\r\\t\"", 1);
+  show_stream("  [ \n ]  ", 1);
+
+  // Empty chunks between pieces.
+  json::JsonStreamParser ep = json::stream_new();
+  print_bool(json::stream_update(&mut ep, "").ok);
+  print_nl();
+  json::JsonStreamStatus ep1 = json::stream_update(&mut ep, "{\"a\"");
+  print_bool(ep1.ok);
+  print_bool(ep1.done);
+  print_nl();
+  print_bool(json::stream_update(&mut ep, "").ok);
+  print_nl();
+  json::JsonStreamStatus ep2 = json::stream_update(&mut ep, ":1}");
+  print_bool(ep2.ok);
+  print_bool(ep2.done);
+  print_nl();
+  json::JsonStreamStatus ep3 = json::stream_status(&ep);
+  print_bool(ep3.ok);
+  print_i64(ep3.offset);
+  print_nl();
+  json::JsonStreamResult epf = json::stream_finish(&mut ep);
+  print_bool(epf.ok);
+  print_str(json::write_compact(epf.value));
+  print_nl();
+
+  // Malformed, truncated, duplicate and invalid escape paths.
+  show_stream("", 1);
+  show_stream("   ", 1);
+  show_stream("{", 1);
+  show_stream("[1,", 1);
+  show_stream("[1,]", 1);
+  show_stream("{\"a\":1,}", 1);
+  show_stream("{\"a\":1 \"b\":2}", 1);
+  show_stream("{\"a\":1,\"a\":2}", 1);
+  show_stream("{\"a\":1,\"\\u0061\":2}", 1);
+  show_stream("\"unterminated", 1);
+  show_stream("\"bad\\q\"", 1);
+  show_stream("\"\\ud800\"", 1);
+  show_stream("1 2", 1);
+  show_stream("[1] x", 1);
+  show_stream("01", 1);
+  show_stream("-", 1);
+  show_stream("1.", 1);
+  show_stream("1e", 1);
+  show_stream("1e+", 1);
+  show_stream("tru", 1);
+  show_stream("truex", 1);
+  show_stream("[1}", 1);
+  show_stream("{\"a\":}", 1);
+
+  // Depth limit (32 containers match `parse`; 33 fail at the 33rd opener).
+  str deep32 = str_concat(text::repeat("[", 32), "0");
+  deep32 = str_concat(deep32, text::repeat("]", 32));
+  show_stream(deep32, 3);
+  str deep33 = str_concat(text::repeat("[", 33), "0");
+  deep33 = str_concat(deep33, text::repeat("]", 33));
+  show_stream(deep33, 3);
+
+  // Once an error is recorded, later chunks leave it unchanged.
+  json::JsonStreamParser badp = json::stream_new();
+  json::JsonStreamStatus b1 = json::stream_update(&mut badp, "[1,");
+  print_bool(b1.ok);
+  print_i32(b1.code);
+  print_nl();
+  json::JsonStreamStatus b2 = json::stream_update(&mut badp, "]");
+  print_i32(b2.code);
+  print_i64(b2.offset);
+  print_nl();
+  json::JsonStreamResult bf = json::stream_finish(&mut badp);
+  print_bool(bf.ok);
+  print_i32(bf.code);
+  print_nl();
+
+  // Finish is idempotent; updates after finish reject trailing bytes.
+  json::JsonStreamParser fp = json::stream_new();
+  json::stream_update(&mut fp, "{\"x\": 3}");
+  json::JsonStreamResult f1 = json::stream_finish(&mut fp);
+  json::JsonStreamResult f2 = json::stream_finish(&mut fp);
+  print_bool(f1.ok);
+  print_bool(f2.ok);
+  print_str(json::write_compact(f2.value));
+  print_nl();
+  json::JsonStreamStatus aft = json::stream_update(&mut fp, " ");
+  print_bool(aft.ok);
+  print_i32(aft.code);
+  print_i64(aft.offset);
+  print_nl();
+
+  // Typed extraction success and deterministic error paths.
+  str typed = "{\"s\":\"hi\",\"n\":-42,\"max\":9223372036854775807,\"over\":9223372036854775808,\"f\":1.5,\"e\":1e3,\"u\":18446744073709551615,\"uover\":18446744073709551616,\"t\":true,\"f2\":false,\"nil\":null,\"arr\":[10,\"x\"],\"obj\":{\"k\":\"v\"}}";
+  show_extract(typed);
+  print_str(json::error_message(json::JSON_ERR_MISSING));
+  print_nl();
+  print_str(json::error_message(json::JSON_ERR_RANGE));
+  print_nl();
+  print_str(json::error_message(json::JSON_ERR_OVERFLOW));
+  print_nl();
+  print_str(json::error_message(json::JSON_ERR_NOT_INTEGER));
+  print_nl();
+
+  // Ensure the stream parser stores the same tree node count as `parse`.
+  json::JsonStreamParser cp = json::stream_new();
+  json::stream_update(&mut cp, "{\"a\":[1,2,3]}");
+  json::JsonStreamResult cr = json::stream_finish(&mut cp);
+  json::JsonResult pr = json::parse("{\"a\":[1,2,3]}");
+  print_i32(json::node_count(cr.value));
+  print_i32(json::node_count(pr.value));
+  print_nl();
+  return 0;
+}

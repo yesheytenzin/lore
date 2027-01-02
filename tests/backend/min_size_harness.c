@@ -1,9 +1,10 @@
 /* End-to-end harness for the IR-level --min-size pass.
  *
  * Usage:
- *   min_size_harness stats    <in.lore> [min_size] [opt]
- *   min_size_harness emit-asm <in.lore> [min_size] [opt]
- *   min_size_harness emit-exe <in.lore> <out> [min_size] [opt]
+ *   min_size_harness stats       <in.lore> [min_size] [opt]
+ *   min_size_harness emit-asm    <in.lore> [min_size] [opt]
+ *   min_size_harness emit-exe    <in.lore> <out> [min_size] [opt]
+ *   min_size_harness emit-exe-min <in.lore> <out> [min_size] [opt]
  *
  * The source is lowered and verified, optionally optimised, optionally run
  * through lang_ir_min_size_module(), verified again, and then consumed by the
@@ -148,6 +149,39 @@ static int compile_ir(const char *path, int run_min_size, int opt,
   return 0;
 }
 
+static void print_size_stats(const DirectX64SizeStats *st) {
+  printf("input_functions=%zu output_functions=%zu dead_functions=%zu "
+         "folded_functions=%zu input_constants=%zu output_constants=%zu "
+         "dead_constants=%zu merged_constants=%zu input_code_bytes=%zu "
+         "input_data_bytes=%zu live_code_bytes=%zu live_data_bytes=%zu "
+         "dead_bytes=%zu icf_saved_bytes=%zu merged_saved_bytes=%zu "
+         "gross_saved_bytes=%zu output_code_bytes=%zu "
+         "output_rodata_bytes=%zu output_data_bytes=%zu "
+         "output_payload_bytes=%zu output_image_bytes=%zu "
+         "outlined_trap_functions=%zu outlined_trap_bytes=%zu "
+         "proof_checks_elided=%zu isel_peepholes=%zu "
+         "isel_peephole_saved_bytes=%zu loops_vectorized=%zu "
+         "vector_packed_elements=%zu vector_tail_elements=%zu "
+         "vector_loop_bytes=%zu vector_avx2_loops=%zu "
+         "vector_avx2_packed_elements=%zu vector_avx2_loop_bytes=%zu "
+         "vector_reduction_loops=%zu vector_reduction_elements=%zu\n",
+         st->input_functions, st->output_functions, st->dead_functions,
+         st->folded_functions, st->input_constants, st->output_constants,
+         st->dead_constants, st->merged_constants, st->input_code_bytes,
+         st->input_data_bytes, st->live_code_bytes, st->live_data_bytes,
+         st->dead_bytes, st->icf_saved_bytes, st->merged_saved_bytes,
+         st->gross_saved_bytes, st->output_code_bytes,
+         st->output_rodata_bytes, st->output_data_bytes,
+         st->output_payload_bytes, st->output_image_bytes,
+         st->outlined_trap_functions, st->outlined_trap_bytes,
+         st->proof_checks_elided, st->isel_peepholes,
+         st->isel_peephole_saved_bytes, st->loops_vectorized,
+         st->vector_packed_elements, st->vector_tail_elements,
+         st->vector_loop_bytes, st->vector_avx2_loops,
+         st->vector_avx2_packed_elements, st->vector_avx2_loop_bytes,
+         st->vector_reduction_loops, st->vector_reduction_elements);
+}
+
 static void print_stats(const LangIrMinSizeStats *st) {
   printf("functions_before=%zu functions_after=%zu functions_removed=%zu "
          "functions_dead=%zu functions_folded=%zu "
@@ -182,14 +216,16 @@ int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr,
             "usage: min_size_harness stats <in> [min] [opt] | "
-            "emit-asm <in> [min] [opt] | emit-exe <in> <out> [min] [opt]\n");
+            "emit-asm <in> [min] [opt] | emit-exe <in> <out> [min] [opt] | "
+            "emit-exe-min <in> <out> [min] [opt]\n");
     return 2;
   }
   const char *cmd = argv[1];
   const char *in = argv[2];
   const char *out_path = NULL;
   int arg_base = 3;
-  if (strcmp(cmd, "emit-exe") == 0) {
+  if (strcmp(cmd, "emit-exe") == 0 ||
+      strcmp(cmd, "emit-exe-min") == 0) {
     if (argc < 4) {
       return 2;
     }
@@ -215,6 +251,20 @@ int main(int argc, char **argv) {
     print_stats(&st);
   } else if (strcmp(cmd, "emit-asm") == 0) {
     erc = direct_x64_emit_asm(irm, stdout, &issues);
+  } else if (strcmp(cmd, "emit-exe-min") == 0) {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    DirectX64SizeStats sst;
+    memset(&sst, 0, sizeof(sst));
+    erc = direct_x64_emit_executable_min_size_ex(irm, &buf, &len, &issues,
+                                                 &sst);
+    if (erc == 0) {
+      erc = write_file(out_path, buf, len);
+      if (erc == 0) {
+        print_size_stats(&sst);
+      }
+    }
+    direct_x64_free(buf);
   } else {
     uint8_t *buf = NULL;
     size_t len = 0;

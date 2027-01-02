@@ -166,6 +166,7 @@
 .equ TCB_ALLOC_NEXT, 2496   /* per-OS-thread magazine counts:
                              * HEAP_CACHE_CLASSES bytes */
 .equ TCB_ARENA_ID, 2528     /* u32: 0 = unassigned, 1..16 = home arena_id + 1 */
+.equ TCB_OS_TID, 2532       /* u32: cached gettid(2) of this OS thread */
 .equ TCB_PAGE_BYTES, 4096
 .equ THREAD_STACK_BYTES, 524288
 .equ THREAD_STACK_TOTAL, (THREAD_STACK_BYTES + PAGE_BYTES)
@@ -184,7 +185,8 @@
 .equ TIMER_DEADLINE, 24     /* u64 absolute monotonic deadline */
 .equ TIMER_CB, 32           /* u64 callback */
 .equ TIMER_ARG, 40          /* u64 callback arg */
-.equ TIMER_STRUCT_BYTES, 48
+.equ TIMER_DTOR, 48         /* u64 optional owned-arg destructor */
+.equ TIMER_STRUCT_BYTES, 56
 .equ TIMER_IDLE, 0
 .equ TIMER_ARMED, 1
 .equ TIMER_RUNNING, 2
@@ -235,6 +237,7 @@
 .equ CHAN_SLOT_PTR, 0
 .equ CHAN_SLOT_LEN, 8
 .equ CHAN_SLOT_SEQ, 16
+.equ CHAN_SLOT_INLINE, 24  /* <=8-byte payloads stored inline (ptr = 0) */
 
 /* Mutex layout (allocated with lang_rt_alloc).  Protected by MUTEX_LOCK
  * for fair FIFO turnstile handoff, owner-checked unlock, recursion detection,
@@ -248,8 +251,11 @@
 .equ MUTEX_WAIT_HEAD, 32    /* u64: head of FIFO MutexWaiter queue */
 .equ MUTEX_WAIT_TAIL, 40    /* u64: tail of FIFO MutexWaiter queue */
 .equ MUTEX_WAITERS, 48      /* u32: queued FIFO waiter count */
+.equ MUTEX_PAYLOAD_SIZE, 52 /* u32: embedded payload byte size (0 = none) */
+.equ MUTEX_PAYLOAD_OFF, 64  /* embedded payload bytes begin here */
 .equ MUTEX_STRUCT_BYTES, 64
 .equ MUTEX_DESTROYED, 0x80000000
+.equ LOCK_PAYLOAD_MAX, 256  /* max embedded lock payload bytes */
 
 /* Stack-allocated FIFO turnstile waiter node (32 bytes, 16-byte aligned). */
 .equ MW_NEXT, 0             /* u64: next waiter node */
@@ -272,6 +278,8 @@
 .equ RW_POISON, 48          /* u32: writer exited while holding the lock */
 .equ RW_RWAIT, 52           /* u32 waiting readers */
 .equ RW_TURN, 56            /* u32 waiting readers admitted before writers */
+.equ RW_PAYLOAD_SIZE, 60    /* u32: embedded payload byte size (0 = none) */
+.equ RW_PAYLOAD_OFF, 64     /* embedded payload bytes begin here */
 .equ RW_STRUCT_BYTES, 64
 .equ RW_DESTROYED, 1
 
@@ -394,6 +402,8 @@ lang_rt_heap_live_bytes:
 lang_rt_heap_peak_live_bytes:
     .zero 8
 lang_rt_heap_alloc_count:
+    .zero 8
+lang_rt_heap_alloc_bytes_counter:
     .zero 8
 lang_rt_heap_free_count:
     .zero 8
@@ -1098,10 +1108,56 @@ lang_rt_mod_u64:
 /* Memory helpers                                                        */
 /* ===================================================================== */
 
+/* Small copies use exact-range overlapping 8/4/2/1-byte moves (no reads
+ * or writes outside [0,len)); larger copies stream forward with rep movsb.
+ * This preserves the previous forward-copy semantics and return value. */
 .globl lang_rt_memcpy
 .type lang_rt_memcpy, @function
 lang_rt_memcpy:
     movq %rdi, %rax
+    cmpq $16, %rdx
+    ja .Lmemcpy_gt16
+    cmpq $8, %rdx
+    jb .Lmemcpy_lt8
+    movq (%rsi), %rcx
+    movq -8(%rsi,%rdx), %r8
+    movq %rcx, (%rdi)
+    movq %r8, -8(%rdi,%rdx)
+    ret
+.Lmemcpy_lt8:
+    cmpq $4, %rdx
+    jb .Lmemcpy_lt4
+    movl (%rsi), %ecx
+    movl -4(%rsi,%rdx), %r8d
+    movl %ecx, (%rdi)
+    movl %r8d, -4(%rdi,%rdx)
+    ret
+.Lmemcpy_lt4:
+    testq %rdx, %rdx
+    jz .Lmemcpy_ret
+    movzbl (%rsi), %ecx
+    movzbl -1(%rsi,%rdx), %r8d
+    movb %cl, (%rdi)
+    movb %r8b, -1(%rdi,%rdx)
+    cmpq $3, %rdx
+    jne .Lmemcpy_ret
+    movzbl 1(%rsi), %ecx
+    movb %cl, 1(%rdi)
+.Lmemcpy_ret:
+    ret
+.Lmemcpy_gt16:
+    cmpq $32, %rdx
+    ja .Lmemcpy_big
+    movq (%rsi), %rcx
+    movq 8(%rsi), %r8
+    movq -16(%rsi,%rdx), %r9
+    movq -8(%rsi,%rdx), %r10
+    movq %rcx, (%rdi)
+    movq %r8, 8(%rdi)
+    movq %r9, -16(%rdi,%rdx)
+    movq %r10, -8(%rdi,%rdx)
+    ret
+.Lmemcpy_big:
     movq %rdx, %rcx
     cld
     rep movsb
@@ -1111,12 +1167,51 @@ lang_rt_memcpy:
 .globl lang_rt_memset
 .type lang_rt_memset, @function
 lang_rt_memset:
-    movq %rdi, %r8
-    movl %esi, %eax
+    movq %rdi, %r10           /* return value */
+    testq %rdx, %rdx
+    jz .Lmemset_ret
+    movzbl %sil, %r8d
+    movabsq $0x0101010101010101, %r9
+    imulq %r9, %r8            /* replicated byte */
+    cmpq $16, %rdx
+    ja .Lmemset_gt16
+    cmpq $8, %rdx
+    jb .Lmemset_lt8
+    movq %r8, (%rdi)
+    movq %r8, -8(%rdi,%rdx)
+    movq %r10, %rax
+    ret
+.Lmemset_lt8:
+    cmpq $4, %rdx
+    jb .Lmemset_lt4
+    movl %r8d, (%rdi)
+    movl %r8d, -4(%rdi,%rdx)
+    movq %r10, %rax
+    ret
+.Lmemset_lt4:
+    movb %r8b, (%rdi)
+    movb %r8b, -1(%rdi,%rdx)
+    cmpq $3, %rdx
+    jne .Lmemset_ret
+    movb %r8b, 1(%rdi)
+.Lmemset_ret:
+    movq %r10, %rax
+    ret
+.Lmemset_gt16:
+    cmpq $32, %rdx
+    ja .Lmemset_big
+    movq %r8, (%rdi)
+    movq %r8, 8(%rdi)
+    movq %r8, -16(%rdi,%rdx)
+    movq %r8, -8(%rdi,%rdx)
+    movq %r10, %rax
+    ret
+.Lmemset_big:
+    movl %esi, %eax           /* stosb uses al */
     movq %rdx, %rcx
     cld
     rep stosb
-    movq %r8, %rax
+    movq %r10, %rax
     ret
 .size lang_rt_memset, .-lang_rt_memset
 
@@ -1490,6 +1585,11 @@ lang_rt_memset:
 /* Return the current OS thread's full TCB pointer (never a task TCB), or 0
  * if TLS setup failed.  Clobbers rax/rcx/r11; preserves rdi/rsi. */
 .Lalloc_cache_tcb:
+    cmpl $0, lang_rt_tls_ready(%rip)
+    je .Lact_slow
+    movq %gs:8, %rax
+    ret
+.Lact_slow:
     subq $8, %rsp
     call .Lensure_tls
     movq %gs:8, %rax
@@ -1538,11 +1638,15 @@ lang_rt_memset:
 .type lang_rt_alloc, @function
 lang_rt_alloc:
     pushq %rbx
-    pushq %r12
-    pushq %r13
     movq %rdi, %rbx
     /* Thread-local magazine fast path for small exact-size classes. */
+    cmpl $0, lang_rt_tls_ready(%rip)
+    je .Lalloc_tls_slow
+    movq %gs:8, %rax
+    jmp .Lalloc_have_tcb
+.Lalloc_tls_slow:
     call .Lalloc_cache_tcb
+.Lalloc_have_tcb:
     testq %rax, %rax
     jz .Lalloc_global
     movq %rbx, %rdx
@@ -1575,13 +1679,14 @@ lang_rt_alloc:
     lock cmpxchgq %rcx, lang_rt_heap_peak_live_bytes(%rip)
     jne .Lalloc_fast_peak
 .Lalloc_fast_stats:
+    lock addq %r8, lang_rt_heap_alloc_bytes_counter(%rip)
     lock incq lang_rt_heap_alloc_count(%rip)
     movq %r9, %rax
-    popq %r13
-    popq %r12
     popq %rbx
     ret
 .Lalloc_global:
+    pushq %r12
+    pushq %r13
     call .Lalloc_cur_arena_id
     movl %eax, %r12d          /* arena_id */
     movq %rax, %rdi
@@ -1862,6 +1967,7 @@ lang_rt_alloc:
     jne .Lalloc_ret_peak
 .Lalloc_ret_cnt:
     movq %r9, %rax
+    lock addq %rdx, lang_rt_heap_alloc_bytes_counter(%rip)
     lock incq lang_rt_heap_alloc_count(%rip)
 .Lalloc_ret_done:
     addq $8, %rsp
@@ -1887,7 +1993,13 @@ lang_rt_free:
     andq $HEAP_CAP_MASK, %rax
     cmpq $HEAP_CACHE_MAX, %rax
     ja .Lfree_global
+    cmpl $0, lang_rt_tls_ready(%rip)
+    je .Lfree_tls_slow
+    movq %gs:8, %rax
+    jmp .Lfree_have_tcb
+.Lfree_tls_slow:
     call .Lalloc_cache_tcb
+.Lfree_have_tcb:
     testq %rax, %rax
     jz .Lfree_global
     movq -16(%rbx), %rdx
@@ -2050,6 +2162,17 @@ lang_rt_heap_stats:
     movq $-ERR_EINVAL, %rax
     ret
 .size lang_rt_heap_stats, .-lang_rt_heap_stats
+
+/* uint64_t lang_rt_heap_alloc_bytes(void)
+ * Cumulative bytes of successful allocations (rounded block capacity,
+ * including realloc growth).  Lock-free aligned 64-bit snapshot; used by
+ * deterministic allocation-byte benchmarks. */
+.globl lang_rt_heap_alloc_bytes
+.type lang_rt_heap_alloc_bytes, @function
+lang_rt_heap_alloc_bytes:
+    movq lang_rt_heap_alloc_bytes_counter(%rip), %rax
+    ret
+.size lang_rt_heap_alloc_bytes, .-lang_rt_heap_alloc_bytes
 
 /* int64_t lang_rt_str_free(LangStr s)
  * ABI v6 explicit reclamation for heap-owned string buffers (e.g. results
@@ -2389,13 +2512,43 @@ lang_rt_str_eq:
     testq %rsi, %rsi
     jz .Lstr_eq_true
     xorl %r8d, %r8d
+    movq %rsi, %r10
+.Lstr_eq_q32:
+    cmpq $32, %r10
+    jb .Lstr_eq_q
+    movq (%rdi,%r8), %rax
+    cmpq (%rdx,%r8), %rax
+    jne .Lstr_eq_false
+    movq 8(%rdi,%r8), %rax
+    cmpq 8(%rdx,%r8), %rax
+    jne .Lstr_eq_false
+    movq 16(%rdi,%r8), %rax
+    cmpq 16(%rdx,%r8), %rax
+    jne .Lstr_eq_false
+    movq 24(%rdi,%r8), %rax
+    cmpq 24(%rdx,%r8), %rax
+    jne .Lstr_eq_false
+    addq $32, %r8
+    subq $32, %r10
+    jmp .Lstr_eq_q32
+.Lstr_eq_q:
+    cmpq $8, %r10
+    jb .Lstr_eq_loop
+    movq (%rdi,%r8), %rax
+    cmpq (%rdx,%r8), %rax
+    jne .Lstr_eq_false
+    addq $8, %r8
+    subq $8, %r10
+    jmp .Lstr_eq_q
 .Lstr_eq_loop:
+    testq %r10, %r10
+    jz .Lstr_eq_true
     movzbl (%rdi,%r8), %eax
     cmpb (%rdx,%r8), %al
     jne .Lstr_eq_false
     incq %r8
-    cmpq %rsi, %r8
-    jb .Lstr_eq_loop
+    decq %r10
+    jmp .Lstr_eq_loop
 .Lstr_eq_true:
     movl $1, %eax
     ret
@@ -2415,15 +2568,44 @@ lang_rt_str_cmp:
     movq %rcx, %r8
 .Lstr_cmp_min:
     xorq %r9, %r9
+    movq %r8, %r11
+.Lstr_cmp_q32:
+    cmpq $32, %r11
+    jb .Lstr_cmp_q
+    movq (%rdi,%r9), %rax
+    cmpq (%rdx,%r9), %rax
+    jne .Lstr_cmp_loop
+    movq 8(%rdi,%r9), %rax
+    cmpq 8(%rdx,%r9), %rax
+    jne .Lstr_cmp_loop
+    movq 16(%rdi,%r9), %rax
+    cmpq 16(%rdx,%r9), %rax
+    jne .Lstr_cmp_loop
+    movq 24(%rdi,%r9), %rax
+    cmpq 24(%rdx,%r9), %rax
+    jne .Lstr_cmp_loop
+    addq $32, %r9
+    subq $32, %r11
+    jmp .Lstr_cmp_q32
+.Lstr_cmp_q:
+    cmpq $8, %r11
+    jb .Lstr_cmp_loop
+    movq (%rdi,%r9), %rax
+    cmpq (%rdx,%r9), %rax
+    jne .Lstr_cmp_loop
+    addq $8, %r9
+    subq $8, %r11
+    jmp .Lstr_cmp_q
 .Lstr_cmp_loop:
-    cmpq %r8, %r9
-    jae .Lstr_cmp_tail
+    testq %r11, %r11
+    jz .Lstr_cmp_tail
     movzbl (%rdi,%r9), %eax
     movzbl (%rdx,%r9), %r10d
     cmpl %r10d, %eax
     jb .Lstr_cmp_less
     ja .Lstr_cmp_greater
     incq %r9
+    decq %r11
     jmp .Lstr_cmp_loop
 .Lstr_cmp_tail:
     cmpq %rcx, %rsi
@@ -2498,11 +2680,77 @@ lang_rt_str_concat:
 .equ SYS_GETCWD, 79
 .equ SYS_CHDIR, 80
 .equ SYS_UNLINK, 87
+.equ SYS_RENAME, 82
+.equ SYS_MKDIR, 83
+.equ SYS_RMDIR, 84
+.equ SYS_FORK, 57
+.equ SYS_EXECVE, 59
+.equ SYS_WAIT4, 61
+.equ SYS_PIPE2, 293
 .equ SYS_OPENAT, 257
+.equ SYS_DUP2, 33
+.equ SYS_FSTAT, 5
+.equ SYS_FTRUNCATE, 77
+.equ SYS_TRUNCATE, 76
+.equ SYS_SYMLINK, 88
+.equ SYS_READLINK, 89
+.equ SYS_CHMOD, 90
+.equ SYS_FCHMOD, 91
+.equ SYS_NEWFSTATAT, 262
+.equ SYS_GETDENTS64, 217
+.equ SYS_NET_SOCKET, 41
+.equ SYS_NET_CONNECT, 42
+.equ SYS_NET_SENDTO, 44
+.equ SYS_NET_RECVFROM, 45
+.equ SYS_NET_BIND, 49
+.equ SYS_NET_LISTEN, 50
+.equ SYS_NET_GETSOCKNAME, 51
+.equ SYS_NET_SETSOCKOPT, 54
+.equ SYS_NET_GETSOCKOPT, 55
+.equ SYS_NET_POLL, 7
+.equ SYS_NET_ACCEPT4, 288
+.equ NET_AF_INET, 2
+.equ NET_AF_INET6, 10
+.equ NET_IPPROTO_IPV6, 41
+.equ NET_IPV6_V6ONLY, 26
+.equ NET_EAFNOSUPPORT, 97
+.equ NET_SOCK_STREAM, 1
+.equ NET_SOCK_DGRAM, 2
+.equ NET_SOCK_FLAGS, 526336
+.equ NET_SOL_SOCKET, 1
+.equ NET_SO_REUSEADDR, 2
+.equ NET_SO_ERROR, 4
+.equ NET_MSG_NOSIGNAL, 16384
+.equ NET_POLLIN, 1
+.equ NET_POLLOUT, 4
+.equ NET_EINTR, 4
+.equ NET_EAGAIN, 11
+.equ NET_EBADF, 9
+.equ NET_EINVAL, 22
+.equ NET_ETIMEDOUT, 110
+.equ NET_EINPROGRESS, 115
+.equ NET_E2BIG, 7
+.equ NET_IO_MAX, 1048576
+.equ NET_TIMEOUT_MAX, 65535
 .equ AT_FDCWD, -100
+.equ AT_SYMLINK_NOFOLLOW, 256
+.equ O_RDONLY, 0
+.equ O_WRONLY, 1
+.equ O_RDWR, 2
+.equ O_CREAT, 64
+.equ O_EXCL, 128
+.equ O_TRUNC, 512
+.equ O_APPEND, 1024
+.equ O_DIRECTORY, 65536
 .equ O_WRONLY_CREAT_TRUNC, 577
+.equ O_WRONLY_CREAT_APPEND, 1089
+.equ O_DIRECTORY_CLOEXEC, 589824
+.equ O_CLOEXEC, 524288
 .equ FILE_MODE_0644, 420
-.equ PROT_BUF_BYTES, 65536
+.equ FILE_MODE_0755, 493
+.equ PROT_BUF_BYTES, 262144
+.equ FD_READ_MAX, 16777216
+.equ DIR_LIST_MAX, 262148
 
 .section .rodata
 .Lproc_cmdline:
@@ -2946,6 +3194,330 @@ lang_rt_os_file_remove:
     ret
 .size lang_rt_os_file_remove, .-lang_rt_os_file_remove
 
+/* int64_t lang_rt_os_file_append(const LangRtStrDesc *path,
+ *                                const LangRtStrDesc *data) */
+.globl lang_rt_os_file_append
+.type lang_rt_os_file_append, @function
+lang_rt_os_file_append:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsi, %r15
+    call .Los_cstr_alloc
+    movq %rax, %r12
+    movq $AT_FDCWD, %rdi
+    movq %r12, %rsi
+    movq $O_WRONLY_CREAT_APPEND, %rdx
+    movq $FILE_MODE_0644, %r10
+    movl $SYS_OPENAT, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_fa_ret
+    movq %rax, %r13
+    movq 0(%r15), %r14
+    movq 8(%r15), %r15
+    xorq %rbx, %rbx
+.Los_fa_loop:
+    cmpq %r15, %rbx
+    jae .Los_fa_done
+    movq %r13, %rdi
+    leaq (%r14,%rbx), %rsi
+    movq %r15, %rdx
+    subq %rbx, %rdx
+    movl $SYS_WRITE, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_fa_werr
+    jz .Los_fa_done
+    addq %rax, %rbx
+    jmp .Los_fa_loop
+.Los_fa_werr:
+    cmpq $-4, %rax
+    je .Los_fa_loop
+    movq %rax, %r12
+    movq %r13, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq %r12, %rax
+    jmp .Los_fa_ret
+.Los_fa_done:
+    movq %r13, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq %rbx, %rax
+.Los_fa_ret:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_file_append, .-lang_rt_os_file_append
+
+/* int64_t lang_rt_os_file_size(const LangRtStrDesc *path) */
+.globl lang_rt_os_file_size
+.type lang_rt_os_file_size, @function
+lang_rt_os_file_size:
+    pushq %rbx
+    pushq %r12
+    subq $8, %rsp
+    call .Los_cstr_alloc
+    movq %rax, %r12
+    movq $AT_FDCWD, %rdi
+    movq %r12, %rsi
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    movl $SYS_OPENAT, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_fs_ret
+    movq %rax, %rbx
+    movq %rbx, %rdi
+    xorl %esi, %esi
+    movl $2, %edx
+    movl $SYS_LSEEK, %eax
+    syscall
+    movq %rax, %r12
+    movq %rbx, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq %r12, %rax
+.Los_fs_ret:
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_file_size, .-lang_rt_os_file_size
+
+/* int64_t lang_rt_os_file_copy(const LangRtStrDesc *src,
+ *                              const LangRtStrDesc *dst) */
+.globl lang_rt_os_file_copy
+.type lang_rt_os_file_copy, @function
+lang_rt_os_file_copy:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $8, %rsp
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movq %r12, %rdi
+    call .Los_cstr_alloc
+    movq %rax, %r12
+    movq %r13, %rdi
+    call .Los_cstr_alloc
+    movq %rax, %r13
+    movq $AT_FDCWD, %rdi
+    movq %r12, %rsi
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    movl $SYS_OPENAT, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_fc_ret
+    movq %rax, %r14
+    movq $AT_FDCWD, %rdi
+    movq %r13, %rsi
+    movq $O_WRONLY_CREAT_TRUNC, %rdx
+    movq $FILE_MODE_0644, %r10
+    movl $SYS_OPENAT, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_fc_err_src
+    movq %rax, %r15
+    movq $PROT_BUF_BYTES, %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_fc_oom
+    movq %rax, %rbx
+    xorq %rbp, %rbp
+.Los_fc_read:
+    movq %r14, %rdi
+    movq %rbx, %rsi
+    movq $PROT_BUF_BYTES, %rdx
+    xorl %eax, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_fc_rerr
+    jz .Los_fc_done
+    movq %rax, %r8
+    xorq %r9, %r9
+.Los_fc_write:
+    cmpq %r8, %r9
+    jae .Los_fc_wrote
+    movq %r15, %rdi
+    leaq (%rbx,%r9), %rsi
+    movq %r8, %rdx
+    subq %r9, %rdx
+    movl $SYS_WRITE, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_fc_werr
+    jz .Los_fc_short
+    addq %rax, %r9
+    jmp .Los_fc_write
+.Los_fc_werr:
+    cmpq $-4, %rax
+    je .Los_fc_write
+    movq %rax, %r12
+    jmp .Los_fc_close_both
+.Los_fc_short:
+    movq $-5, %r12
+    jmp .Los_fc_close_both
+.Los_fc_wrote:
+    addq %r8, %rbp
+    jmp .Los_fc_read
+.Los_fc_rerr:
+    cmpq $-4, %rax
+    je .Los_fc_read
+    movq %rax, %r12
+    jmp .Los_fc_close_both
+.Los_fc_oom:
+    movq $-12, %r12
+    jmp .Los_fc_close_both
+.Los_fc_done:
+    movq %r14, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_fc_close_dst
+    movq %r15, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_fc_ret
+    movq %rbp, %rax
+    jmp .Los_fc_ret
+.Los_fc_err_src:
+    movq %rax, %r12
+    movq %r14, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq %r12, %rax
+    jmp .Los_fc_ret
+.Los_fc_close_both:
+    movq %r14, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq %r15, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq %r12, %rax
+    jmp .Los_fc_ret
+.Los_fc_close_dst:
+    movq %rax, %r12
+    movq %r15, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq %r12, %rax
+.Los_fc_ret:
+    addq $8, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    ret
+.size lang_rt_os_file_copy, .-lang_rt_os_file_copy
+
+/* int64_t lang_rt_os_mkdir(const LangRtStrDesc *path) */
+.globl lang_rt_os_mkdir
+.type lang_rt_os_mkdir, @function
+lang_rt_os_mkdir:
+    pushq %rbx
+    call .Los_cstr_alloc
+    movq %rax, %rdi
+    movq $FILE_MODE_0755, %rsi
+    movl $SYS_MKDIR, %eax
+    syscall
+    testq %rax, %rax
+    jle .Los_mk_ret
+    xorl %eax, %eax
+.Los_mk_ret:
+    popq %rbx
+    ret
+.size lang_rt_os_mkdir, .-lang_rt_os_mkdir
+
+/* int64_t lang_rt_os_rmdir(const LangRtStrDesc *path) */
+.globl lang_rt_os_rmdir
+.type lang_rt_os_rmdir, @function
+lang_rt_os_rmdir:
+    pushq %rbx
+    call .Los_cstr_alloc
+    movq %rax, %rdi
+    movl $SYS_RMDIR, %eax
+    syscall
+    testq %rax, %rax
+    jle .Los_rmd_ret
+    xorl %eax, %eax
+.Los_rmd_ret:
+    popq %rbx
+    ret
+.size lang_rt_os_rmdir, .-lang_rt_os_rmdir
+
+/* int64_t lang_rt_os_rename(const LangRtStrDesc *old_path,
+ *                           const LangRtStrDesc *new_path) */
+.globl lang_rt_os_rename
+.type lang_rt_os_rename, @function
+lang_rt_os_rename:
+    pushq %rbx
+    pushq %r12
+    subq $8, %rsp
+    movq %rsi, %r12
+    call .Los_cstr_alloc
+    movq %rax, %rbx
+    movq %r12, %rdi
+    call .Los_cstr_alloc
+    movq %rbx, %rdi
+    movq %rax, %rsi
+    movl $SYS_RENAME, %eax
+    syscall
+    testq %rax, %rax
+    jle .Los_rn_ret
+    xorl %eax, %eax
+.Los_rn_ret:
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_rename, .-lang_rt_os_rename
+
+/* int64_t lang_rt_os_dir_exists(const LangRtStrDesc *path) */
+.globl lang_rt_os_dir_exists
+.type lang_rt_os_dir_exists, @function
+lang_rt_os_dir_exists:
+    pushq %rbx
+    pushq %r12
+    subq $8, %rsp
+    call .Los_cstr_alloc
+    movq $AT_FDCWD, %rdi
+    movq %rax, %rsi
+    movq $O_DIRECTORY_CLOEXEC, %rdx
+    xorl %r10d, %r10d
+    movl $SYS_OPENAT, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_de_no
+    movq %rax, %r12
+    movq %r12, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movl $1, %eax
+    jmp .Los_de_ret
+.Los_de_no:
+    xorl %eax, %eax
+.Los_de_ret:
+    addq $8, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_dir_exists, .-lang_rt_os_dir_exists
+
 /* int64_t lang_rt_os_file_write(const LangRtStrDesc *path,
  *                               const LangRtStrDesc *data) */
 .globl lang_rt_os_file_write
@@ -3043,6 +3615,2434 @@ lang_rt_os_wall_time_ns:
     addq $24, %rsp
     ret
 .size lang_rt_os_wall_time_ns, .-lang_rt_os_wall_time_ns
+
+/* Internal: format a struct stat buffer into the packed 40-byte result
+ * layout: i32 status, i32 kind, u32 mode, u32 uid, u32 gid, u32 nlink,
+ * i64 size, i64 mtime_sec. rdi = statbuf, rsi = status. */
+.Los_stat_emit:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movl $40, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_stat_oom
+    movq %rax, %r14
+    testq %r13, %r13
+    jz .Los_stat_ok
+    movl %r13d, 0(%r14)
+    movq $0, 4(%r14)
+    movq $0, 12(%r14)
+    movq $0, 20(%r14)
+    movq $0, 28(%r14)
+    movl $0, 36(%r14)
+    jmp .Los_stat_desc
+.Los_stat_ok:
+    movl $0, 0(%r14)
+    movl 24(%r12), %eax
+    movl %eax, %edx
+    andl $61440, %edx
+    movl $0, %ecx
+    cmpl $32768, %edx
+    jne .Los_stat_k2
+    movl $1, %ecx
+    jmp .Los_stat_kdone
+.Los_stat_k2:
+    cmpl $16384, %edx
+    jne .Los_stat_k3
+    movl $2, %ecx
+    jmp .Los_stat_kdone
+.Los_stat_k3:
+    cmpl $40960, %edx
+    jne .Los_stat_k4
+    movl $3, %ecx
+    jmp .Los_stat_kdone
+.Los_stat_k4:
+    cmpl $4096, %edx
+    jne .Los_stat_k5
+    movl $4, %ecx
+    jmp .Los_stat_kdone
+.Los_stat_k5:
+    cmpl $49152, %edx
+    jne .Los_stat_k6
+    movl $5, %ecx
+    jmp .Los_stat_kdone
+.Los_stat_k6:
+    cmpl $8192, %edx
+    jne .Los_stat_k7
+    movl $6, %ecx
+    jmp .Los_stat_kdone
+.Los_stat_k7:
+    cmpl $24576, %edx
+    jne .Los_stat_kdone
+    movl $7, %ecx
+.Los_stat_kdone:
+    movl %ecx, 4(%r14)
+    andl $4095, %eax
+    movl %eax, 8(%r14)
+    movl 28(%r12), %eax
+    movl %eax, 12(%r14)
+    movl 32(%r12), %eax
+    movl %eax, 16(%r14)
+    movl 16(%r12), %eax
+    movl %eax, 20(%r14)
+    movq 48(%r12), %rax
+    movq %rax, 24(%r14)
+    movq 88(%r12), %rax
+    movq %rax, 32(%r14)
+.Los_stat_desc:
+    movq %r14, %rdi
+    movq $40, %rsi
+    call .Los_make_desc
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.Los_stat_oom:
+    leaq .Lmsg_oom(%rip), %rdi
+    call lang_rt_fatal
+    ud2
+
+/* int64_t lang_rt_os_fd_open(const LangRtStrDesc *path, int32_t flags) */
+.globl lang_rt_os_fd_open
+.type lang_rt_os_fd_open, @function
+lang_rt_os_fd_open:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movl %esi, %r12d
+    movl %r12d, %eax
+    andl $0xffffffc0, %eax
+    jne .Los_fdo_bad
+    movl %r12d, %eax
+    andl $3, %eax
+    cmpl $1, %eax
+    jne .Los_fdo_w
+    xorl %edx, %edx
+    jmp .Los_fdo_acc
+.Los_fdo_w:
+    cmpl $2, %eax
+    jne .Los_fdo_rw
+    movl $O_WRONLY, %edx
+    jmp .Los_fdo_acc
+.Los_fdo_rw:
+    cmpl $3, %eax
+    jne .Los_fdo_bad
+    movl $O_RDWR, %edx
+.Los_fdo_acc:
+    orl $O_CLOEXEC, %edx
+    testl $4, %r12d
+    jz .Los_fdo_nc
+    orl $O_CREAT, %edx
+.Los_fdo_nc:
+    testl $8, %r12d
+    jz .Los_fdo_nt
+    orl $O_TRUNC, %edx
+.Los_fdo_nt:
+    testl $16, %r12d
+    jz .Los_fdo_na
+    orl $O_APPEND, %edx
+.Los_fdo_na:
+    testl $32, %r12d
+    jz .Los_fdo_ne
+    orl $O_EXCL, %edx
+.Los_fdo_ne:
+    movq %rdx, %r13
+    call .Los_cstr_alloc
+    movq $AT_FDCWD, %rdi
+    movq %rax, %rsi
+    movq %r13, %rdx
+    movq $FILE_MODE_0644, %r10
+    movl $SYS_OPENAT, %eax
+    syscall
+    jmp .Los_fdo_ret
+.Los_fdo_bad:
+    movq $-22, %rax
+.Los_fdo_ret:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_fd_open, .-lang_rt_os_fd_open
+
+/* LangRtStrDesc *lang_rt_os_fd_read(int32_t fd, int32_t count) */
+.globl lang_rt_os_fd_read
+.type lang_rt_os_fd_read, @function
+lang_rt_os_fd_read:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movslq %edi, %r12
+    movslq %esi, %r13
+    testq %r13, %r13
+    js .Los_fdr_bad
+    cmpq $FD_READ_MAX, %r13
+    jg .Los_fdr_bad
+    leaq 4(%r13), %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_fdr_oom
+    movq %rax, %r14
+.Los_fdr_retry:
+    movq %r12, %rdi
+    leaq 4(%r14), %rsi
+    movq %r13, %rdx
+    movl $SYS_READ, %eax
+    syscall
+    cmpq $-4, %rax
+    je .Los_fdr_retry
+    testq %rax, %rax
+    js .Los_fdr_err
+    movl %eax, 0(%r14)
+    movq %rax, %r15
+    addq $4, %r15
+    movq %r14, %rdi
+    movq %r15, %rsi
+    call .Los_make_desc
+    jmp .Los_fdr_ret
+.Los_fdr_err:
+    movl %eax, 0(%r14)
+    movq %r14, %rdi
+    movq $4, %rsi
+    call .Los_make_desc
+    jmp .Los_fdr_ret
+.Los_fdr_bad:
+    movl $4, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_fdr_oom
+    movl $-22, 0(%rax)
+    movq %rax, %rdi
+    movq $4, %rsi
+    call .Los_make_desc
+    jmp .Los_fdr_ret
+.Los_fdr_oom:
+    leaq .Lmsg_oom(%rip), %rdi
+    call lang_rt_fatal
+    ud2
+.Los_fdr_ret:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_fd_read, .-lang_rt_os_fd_read
+
+/* int64_t lang_rt_os_fd_write(int32_t fd, const LangRtStrDesc *data) */
+.globl lang_rt_os_fd_write
+.type lang_rt_os_fd_write, @function
+lang_rt_os_fd_write:
+    movslq %edi, %rdi
+    movq %rsi, %r8
+    movq 0(%r8), %rsi
+    movq 8(%r8), %rdx
+.Los_fdw_retry:
+    movl $SYS_WRITE, %eax
+    syscall
+    cmpq $-4, %rax
+    je .Los_fdw_retry
+    ret
+.size lang_rt_os_fd_write, .-lang_rt_os_fd_write
+
+/* int64_t lang_rt_os_fd_seek_set/cur/end(int32_t fd, int64_t offset) */
+.globl lang_rt_os_fd_seek_set
+.type lang_rt_os_fd_seek_set, @function
+lang_rt_os_fd_seek_set:
+    movslq %edi, %rdi
+    movq %rsi, %r8
+    xorl %edx, %edx
+    jmp .Los_fds_common
+.size lang_rt_os_fd_seek_set, .-lang_rt_os_fd_seek_set
+
+.globl lang_rt_os_fd_seek_cur
+.type lang_rt_os_fd_seek_cur, @function
+lang_rt_os_fd_seek_cur:
+    movslq %edi, %rdi
+    movq %rsi, %r8
+    movl $1, %edx
+    jmp .Los_fds_common
+.size lang_rt_os_fd_seek_cur, .-lang_rt_os_fd_seek_cur
+
+.globl lang_rt_os_fd_seek_end
+.type lang_rt_os_fd_seek_end, @function
+lang_rt_os_fd_seek_end:
+    movslq %edi, %rdi
+    movq %rsi, %r8
+    movl $2, %edx
+.Los_fds_common:
+    movq %r8, %rsi
+.Los_fds_retry:
+    movl $SYS_LSEEK, %eax
+    syscall
+    cmpq $-4, %rax
+    je .Los_fds_retry
+    ret
+.size lang_rt_os_fd_seek_end, .-lang_rt_os_fd_seek_end
+
+/* int64_t lang_rt_os_fd_close(int32_t fd) */
+.globl lang_rt_os_fd_close
+.type lang_rt_os_fd_close, @function
+lang_rt_os_fd_close:
+    movslq %edi, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_fdc_ret
+    xorl %eax, %eax
+.Los_fdc_ret:
+    ret
+.size lang_rt_os_fd_close, .-lang_rt_os_fd_close
+
+/* LangRtStrDesc *lang_rt_os_fd_stat(int32_t fd) */
+.globl lang_rt_os_fd_stat
+.type lang_rt_os_fd_stat, @function
+lang_rt_os_fd_stat:
+    pushq %rbx
+    pushq %r12
+    subq $152, %rsp
+    movslq %edi, %rdi
+    movq %rsp, %rsi
+    movl $SYS_FSTAT, %eax
+    syscall
+    movq %rax, %rsi
+    movq %rsp, %rdi
+    call .Los_stat_emit
+    addq $152, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_fd_stat, .-lang_rt_os_fd_stat
+
+/* LangRtStrDesc *lang_rt_os_stat/lstat(const LangRtStrDesc *path) */
+.globl lang_rt_os_stat
+.type lang_rt_os_stat, @function
+lang_rt_os_stat:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    subq $144, %rsp
+    call .Los_cstr_alloc
+    movq $AT_FDCWD, %rdi
+    movq %rax, %rsi
+    movq %rsp, %rdx
+    xorl %r10d, %r10d
+    movl $SYS_NEWFSTATAT, %eax
+    syscall
+    movq %rax, %rsi
+    movq %rsp, %rdi
+    call .Los_stat_emit
+    addq $144, %rsp
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_stat, .-lang_rt_os_stat
+
+.globl lang_rt_os_lstat
+.type lang_rt_os_lstat, @function
+lang_rt_os_lstat:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    subq $144, %rsp
+    call .Los_cstr_alloc
+    movq $AT_FDCWD, %rdi
+    movq %rax, %rsi
+    movq %rsp, %rdx
+    movq $AT_SYMLINK_NOFOLLOW, %r10
+    movl $SYS_NEWFSTATAT, %eax
+    syscall
+    movq %rax, %rsi
+    movq %rsp, %rdi
+    call .Los_stat_emit
+    addq $144, %rsp
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_lstat, .-lang_rt_os_lstat
+
+/* int64_t lang_rt_os_fd_truncate(int32_t fd, int64_t size) */
+.globl lang_rt_os_fd_truncate
+.type lang_rt_os_fd_truncate, @function
+lang_rt_os_fd_truncate:
+    movslq %edi, %rdi
+.Los_fdt_retry:
+    movl $SYS_FTRUNCATE, %eax
+    syscall
+    cmpq $-4, %rax
+    je .Los_fdt_retry
+    testq %rax, %rax
+    js .Los_fdt_ret
+    xorl %eax, %eax
+.Los_fdt_ret:
+    ret
+.size lang_rt_os_fd_truncate, .-lang_rt_os_fd_truncate
+
+/* int64_t lang_rt_os_truncate(const LangRtStrDesc *path, int64_t size) */
+.globl lang_rt_os_truncate
+.type lang_rt_os_truncate, @function
+lang_rt_os_truncate:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rsi, %r12
+    call .Los_cstr_alloc
+    movq %rax, %rdi
+    movq %r12, %rsi
+.Los_tr_retry:
+    movl $SYS_TRUNCATE, %eax
+    syscall
+    cmpq $-4, %rax
+    je .Los_tr_retry
+    testq %rax, %rax
+    js .Los_tr_ret
+    xorl %eax, %eax
+.Los_tr_ret:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_truncate, .-lang_rt_os_truncate
+
+/* int64_t lang_rt_os_chmod(const LangRtStrDesc *path, int32_t mode) */
+.globl lang_rt_os_chmod
+.type lang_rt_os_chmod, @function
+lang_rt_os_chmod:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movl %esi, %r12d
+    call .Los_cstr_alloc
+    movq %rax, %rdi
+    movl %r12d, %esi
+    movl $SYS_CHMOD, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_ch_ret
+    xorl %eax, %eax
+.Los_ch_ret:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_chmod, .-lang_rt_os_chmod
+
+/* int64_t lang_rt_os_fchmod(int32_t fd, int32_t mode) */
+.globl lang_rt_os_fchmod
+.type lang_rt_os_fchmod, @function
+lang_rt_os_fchmod:
+    movslq %edi, %rdi
+    movl %esi, %esi
+    movl $SYS_FCHMOD, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_fch_ret
+    xorl %eax, %eax
+.Los_fch_ret:
+    ret
+.size lang_rt_os_fchmod, .-lang_rt_os_fchmod
+
+/* int64_t lang_rt_os_symlink(const LangRtStrDesc *target,
+ *                             const LangRtStrDesc *link_path) */
+.globl lang_rt_os_symlink
+.type lang_rt_os_symlink, @function
+lang_rt_os_symlink:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movq %rsi, %r12
+    call .Los_cstr_alloc
+    movq %rax, %rbx
+    movq %r12, %rdi
+    call .Los_cstr_alloc
+    movq %rbx, %rdi
+    movq %rax, %rsi
+    movl $SYS_SYMLINK, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_sym_ret
+    xorl %eax, %eax
+.Los_sym_ret:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_symlink, .-lang_rt_os_symlink
+
+/* LangRtStrDesc *lang_rt_os_readlink(const LangRtStrDesc *path) */
+.globl lang_rt_os_readlink
+.type lang_rt_os_readlink, @function
+lang_rt_os_readlink:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    call .Los_cstr_alloc
+    movq %rax, %r12
+    movl $4100, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_rl_oom
+    movq %rax, %rbx
+.Los_rl_retry:
+    movq %r12, %rdi
+    leaq 4(%rbx), %rsi
+    movq $4096, %rdx
+    movl $SYS_READLINK, %eax
+    syscall
+    cmpq $-4, %rax
+    je .Los_rl_retry
+    testq %rax, %rax
+    js .Los_rl_err
+    movq %rax, %r13
+    movl %eax, 0(%rbx)
+    movq %rbx, %rdi
+    leaq 4(%r13), %rsi
+    call .Los_make_desc
+    jmp .Los_rl_ret
+.Los_rl_err:
+    movl %eax, 0(%rbx)
+    movq %rbx, %rdi
+    movq $4, %rsi
+    call .Los_make_desc
+    jmp .Los_rl_ret
+.Los_rl_oom:
+    leaq .Lmsg_oom(%rip), %rdi
+    call lang_rt_fatal
+    ud2
+.Los_rl_ret:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_readlink, .-lang_rt_os_readlink
+
+/* int64_t lang_rt_os_pipe(void) */
+.globl lang_rt_os_pipe
+.type lang_rt_os_pipe, @function
+lang_rt_os_pipe:
+    subq $16, %rsp
+    leaq 0(%rsp), %rdi
+    movq $O_CLOEXEC, %rsi
+    movl $SYS_PIPE2, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_pi_ret
+    movl 0(%rsp), %eax
+    movl 4(%rsp), %edx
+    shlq $32, %rax
+    orq %rdx, %rax
+.Los_pi_ret:
+    addq $16, %rsp
+    ret
+.size lang_rt_os_pipe, .-lang_rt_os_pipe
+
+/* LangRtStrDesc *lang_rt_os_list_dir(const LangRtStrDesc *path) */
+.globl lang_rt_os_list_dir
+.type lang_rt_os_list_dir, @function
+lang_rt_os_list_dir:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $40, %rsp
+    call .Los_cstr_alloc
+    movq %rax, %rsi
+    movq $AT_FDCWD, %rdi
+    movq $O_DIRECTORY_CLOEXEC, %rdx
+    xorl %r10d, %r10d
+    movl $SYS_OPENAT, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_ld_open_err
+    movq %rax, %r12
+    movl $32768, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_ld_oom
+    movq %rax, %r13
+    movl $DIR_LIST_MAX, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_ld_oom
+    movq %rax, %r14
+    movq $4, %r15
+.Los_ld_get:
+    movq %r12, %rdi
+    movq %r13, %rsi
+    movq $32768, %rdx
+    movl $SYS_GETDENTS64, %eax
+    syscall
+    cmpq $-4, %rax
+    je .Los_ld_get
+    testq %rax, %rax
+    js .Los_ld_read_err
+    jz .Los_ld_done
+    movq %rax, %rbx
+    movq %r13, %rbp
+.Los_ld_rec:
+    testq %rbx, %rbx
+    jz .Los_ld_get
+    cmpq $19, %rbx
+    jb .Los_ld_eio
+    movzwl 16(%rbp), %ecx
+    cmpq $19, %rcx
+    jb .Los_ld_eio
+    cmpq %rbx, %rcx
+    ja .Los_ld_eio
+    leaq 19(%rbp), %rdx
+    cmpb $46, 0(%rdx)
+    jne .Los_ld_copy
+    cmpb $0, 1(%rdx)
+    je .Los_ld_next
+    cmpb $46, 1(%rdx)
+    jne .Los_ld_copy
+    cmpb $0, 2(%rdx)
+    je .Los_ld_next
+.Los_ld_copy:
+    movq %rcx, %r8
+    subq $19, %r8
+    xorq %r9, %r9
+.Los_ld_scan:
+    cmpq %r8, %r9
+    jae .Los_ld_eio
+    cmpb $0, (%rdx,%r9)
+    je .Los_ld_found
+    incq %r9
+    jmp .Los_ld_scan
+.Los_ld_found:
+    leaq 1(%r15,%r9), %rax
+    cmpq $DIR_LIST_MAX, %rax
+    ja .Los_ld_e2big
+    xorq %r10, %r10
+.Los_ld_cp:
+    cmpq %r9, %r10
+    jae .Los_ld_cpdone
+    movzbl (%rdx,%r10), %eax
+    movb %al, (%r14,%r15)
+    incq %r15
+    incq %r10
+    jmp .Los_ld_cp
+.Los_ld_cpdone:
+    movb $0, (%r14,%r15)
+    incq %r15
+.Los_ld_next:
+    addq %rcx, %rbp
+    subq %rcx, %rbx
+    jmp .Los_ld_rec
+.Los_ld_done:
+    movq %r12, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_ld_close_err
+    movl $0, 0(%r14)
+    movq %r14, %rdi
+    movq %r15, %rsi
+    call .Los_make_desc
+    jmp .Los_ld_ret
+.Los_ld_close_err:
+    movl %eax, 0(%r14)
+    movq %r14, %rdi
+    movq $4, %rsi
+    call .Los_make_desc
+    jmp .Los_ld_ret
+.Los_ld_read_err:
+    movq %rax, %rbx
+    jmp .Los_ld_fail_close
+.Los_ld_eio:
+    movq $-5, %rbx
+    jmp .Los_ld_fail_close
+.Los_ld_e2big:
+    movq $-7, %rbx
+.Los_ld_fail_close:
+    movq %r12, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movl %ebx, 0(%r14)
+    movq %r14, %rdi
+    movq $4, %rsi
+    call .Los_make_desc
+    jmp .Los_ld_ret
+.Los_ld_open_err:
+    movq %rax, %r12
+    movl $4, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_ld_oom
+    movl %r12d, 0(%rax)
+    movq %rax, %rdi
+    movq $4, %rsi
+    call .Los_make_desc
+    jmp .Los_ld_ret
+.Los_ld_oom:
+    leaq .Lmsg_oom(%rip), %rdi
+    call lang_rt_fatal
+    ud2
+.Los_ld_ret:
+    addq $40, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    ret
+.size lang_rt_os_list_dir, .-lang_rt_os_list_dir
+
+/* LangRtStrDesc *lang_rt_os_env_raw(void) */
+.globl lang_rt_os_env_raw
+.type lang_rt_os_env_raw, @function
+lang_rt_os_env_raw:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    leaq .Lproc_environ(%rip), %rdi
+    call .Los_read_proc
+    testq %rax, %rax
+    jz .Los_er_empty
+    movq %rax, %rdi
+    movq %rdx, %rsi
+    call .Los_make_desc
+    jmp .Los_er_ret
+.Los_er_empty:
+    xorl %edi, %edi
+    xorl %esi, %esi
+    call .Los_make_desc
+.Los_er_ret:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_env_raw, .-lang_rt_os_env_raw
+
+/* int64_t lang_rt_os_spawn(const LangRtStrDesc *path,
+ *                           const LangRtStrDesc *args) */
+.globl lang_rt_os_spawn
+.type lang_rt_os_spawn, @function
+lang_rt_os_spawn:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movq 8(%r13), %rbx
+    movq $4294967280, %rax
+    cmpq %rax, %rbx
+    ja .Los_sp_bad
+    leaq 28(%rbx), %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_sp_oom
+    movq %rax, %r14
+    movl $-1, 0(%r14)
+    movl $-1, 4(%r14)
+    movl $-1, 8(%r14)
+    movl $0, 12(%r14)
+    movl %ebx, 16(%r14)
+    movl $0, 20(%r14)
+    movl $0, 24(%r14)
+    testq %rbx, %rbx
+    jz .Los_sp_copy_done
+    movq %r14, %rdi
+    addq $28, %rdi
+    movq 0(%r13), %rsi
+    movq %rbx, %rdx
+    call lang_rt_memcpy
+.Los_sp_copy_done:
+    movl $16, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Los_sp_oom
+    movq %r14, 0(%rax)
+    leaq 28(%rbx), %rcx
+    movq %rcx, 8(%rax)
+    movq %rax, %rsi
+    movq %r12, %rdi
+    call lang_rt_os_spawn_ex
+    jmp .Los_sp_ret
+.Los_sp_bad:
+    movq $-22, %rax
+    jmp .Los_sp_ret
+.Los_sp_oom:
+    movq $-12, %rax
+.Los_sp_ret:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_spawn, .-lang_rt_os_spawn
+
+/* int64_t lang_rt_os_spawn_ex(const LangRtStrDesc *path,
+ *                              const LangRtStrDesc *spec) */
+.globl lang_rt_os_spawn_ex
+.type lang_rt_os_spawn_ex, @function
+lang_rt_os_spawn_ex:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $264, %rsp
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movq $0, 48(%rsp)
+    movq $0, 56(%rsp)
+    movq $0, 64(%rsp)
+    movq $0, 72(%rsp)
+    movq $0, 80(%rsp)
+    movq 8(%r13), %r15
+    cmpq $28, %r15
+    jb .Lse_einval
+    movq 0(%r13), %r14
+    movq %r14, 8(%rsp)
+    movq %r15, 16(%rsp)
+    movslq 0(%r14), %rax
+    movq %rax, 24(%rsp)
+    movslq 4(%r14), %rax
+    movq %rax, 32(%rsp)
+    movslq 8(%r14), %rax
+    movq %rax, 40(%rsp)
+    movl 12(%r14), %eax
+    movq %rax, 88(%rsp)
+    movl 16(%r14), %eax
+    movq %rax, 104(%rsp)
+    movl 20(%r14), %eax
+    movq %rax, 96(%rsp)
+    movl 24(%r14), %eax
+    cmpq $1, %rax
+    ja .Lse_einval
+    movq %rax, 112(%rsp)
+    movq 24(%rsp), %rax
+    cmpq $-1, %rax
+    jl .Lse_einval
+    movq 32(%rsp), %rax
+    cmpq $-1, %rax
+    jl .Lse_einval
+    movq 40(%rsp), %rax
+    cmpq $-1, %rax
+    jl .Lse_einval
+    movq 88(%rsp), %rax
+    addq 96(%rsp), %rax
+    addq 104(%rsp), %rax
+    addq $28, %rax
+    cmpq %r15, %rax
+    jne .Lse_einval
+    movq %r12, %rdi
+    call .Los_cstr_alloc
+    movq %rax, 0(%rsp)
+    movq $28, %rax
+    movq %rax, 144(%rsp)
+    cmpq $0, 88(%rsp)
+    je .Lse_no_cwd
+    movq 8(%rsp), %rsi
+    addq 144(%rsp), %rsi
+    movq 88(%rsp), %rcx
+    xorq %rdx, %rdx
+.Lse_cwd_v:
+    cmpq %rcx, %rdx
+    jae .Lse_cwd_vok
+    cmpb $0, (%rsi,%rdx)
+    je .Lse_einval
+    incq %rdx
+    jmp .Lse_cwd_v
+.Lse_cwd_vok:
+    leaq 1(%rcx), %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lse_oom
+    movq %rax, 48(%rsp)
+    movq %rax, %rdi
+    movq 8(%rsp), %rsi
+    addq 144(%rsp), %rsi
+    movq 88(%rsp), %rdx
+    call lang_rt_memcpy
+    movq 48(%rsp), %rax
+    movq 88(%rsp), %rcx
+    movb $0, (%rax,%rcx)
+    movq 88(%rsp), %rax
+    addq %rax, 144(%rsp)
+.Lse_no_cwd:
+    cmpq $1, 112(%rsp)
+    jne .Lse_env_inherit
+    movq 96(%rsp), %rdi
+    incq %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lse_oom
+    movq %rax, 56(%rsp)
+    movq 96(%rsp), %rdx
+    testq %rdx, %rdx
+    jz .Lse_env_present_nocp
+    movq %rax, %rdi
+    movq 8(%rsp), %rsi
+    addq 144(%rsp), %rsi
+    call lang_rt_memcpy
+.Lse_env_present_nocp:
+    movq 56(%rsp), %rax
+    movq 96(%rsp), %rcx
+    movb $0, (%rax,%rcx)
+    movq 96(%rsp), %rax
+    movq %rax, 160(%rsp)
+    jmp .Lse_env_build
+.Lse_env_inherit:
+    leaq .Lproc_environ(%rip), %rdi
+    call .Los_read_proc
+    testq %rax, %rax
+    jnz .Lse_env_have
+    movl $1, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lse_oom
+    movb $0, (%rax)
+    movq %rax, 56(%rsp)
+    movq $0, 160(%rsp)
+    jmp .Lse_env_build
+.Lse_env_have:
+    movq %rdx, %rcx
+    cmpq $262144, %rcx
+    jb .Lse_env_fit
+    movq $262143, %rcx
+.Lse_env_fit:
+    movq %rax, 56(%rsp)
+    movq %rcx, 160(%rsp)
+    movb $0, (%rax,%rcx)
+.Lse_env_build:
+    movq 56(%rsp), %rdi
+    movq 160(%rsp), %rsi
+    xorq %rdx, %rdx
+    xorq %rcx, %rcx
+.Lse_eb_loop:
+    cmpq %rsi, %rdx
+    jae .Lse_eb_counted
+    cmpb $0, (%rdi,%rdx)
+    jne .Lse_eb_entry
+    incq %rdx
+    jmp .Lse_eb_loop
+.Lse_eb_entry:
+    movq %rdx, %r8
+    xorq %r9, %r9
+.Lse_eb_scan:
+    cmpq %rsi, %rdx
+    jae .Lse_eb_end
+    cmpb $0, (%rdi,%rdx)
+    je .Lse_eb_end
+    cmpb $61, (%rdi,%rdx)
+    jne .Lse_eb_nextc
+    cmpq %r8, %rdx
+    jne .Lse_eb_has_eq
+    cmpq $1, 112(%rsp)
+    je .Lse_einval
+    jmp .Lse_eb_nextc
+.Lse_eb_has_eq:
+    movq $1, %r9
+.Lse_eb_nextc:
+    incq %rdx
+    jmp .Lse_eb_scan
+.Lse_eb_end:
+    testq %r9, %r9
+    jnz .Lse_eb_ok
+    cmpq $1, 112(%rsp)
+    je .Lse_einval
+.Lse_eb_ok:
+    incq %rcx
+    cmpq %rsi, %rdx
+    jae .Lse_eb_loop
+    incq %rdx
+    jmp .Lse_eb_loop
+.Lse_eb_counted:
+    movq %rcx, 152(%rsp)
+    leaq 1(%rcx), %rdi
+    shlq $3, %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lse_oom
+    movq %rax, 64(%rsp)
+    movq 56(%rsp), %rdi
+    movq 160(%rsp), %rsi
+    xorq %rdx, %rdx
+    xorq %rcx, %rcx
+    movq 64(%rsp), %r8
+.Lse_ef_loop:
+    cmpq %rsi, %rdx
+    jae .Lse_ef_done
+    cmpb $0, (%rdi,%rdx)
+    jne .Lse_ef_entry
+    incq %rdx
+    jmp .Lse_ef_loop
+.Lse_ef_entry:
+    leaq (%rdi,%rdx), %rax
+    movq %rax, (%r8,%rcx,8)
+    incq %rcx
+.Lse_ef_scan:
+    cmpq %rsi, %rdx
+    jae .Lse_ef_done
+    cmpb $0, (%rdi,%rdx)
+    je .Lse_ef_nul
+    incq %rdx
+    jmp .Lse_ef_scan
+.Lse_ef_nul:
+    incq %rdx
+    jmp .Lse_ef_loop
+.Lse_ef_done:
+    movq $0, (%r8,%rcx,8)
+    movq 96(%rsp), %rax
+    addq %rax, 144(%rsp)
+    movq 104(%rsp), %rdi
+    incq %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lse_oom
+    movq %rax, 80(%rsp)
+    movq 104(%rsp), %rdx
+    testq %rdx, %rdx
+    jz .Lse_args_nocp
+    movq %rax, %rdi
+    movq 8(%rsp), %rsi
+    addq 144(%rsp), %rsi
+    call lang_rt_memcpy
+.Lse_args_nocp:
+    movq 80(%rsp), %rax
+    movq 104(%rsp), %rcx
+    movb $0, (%rax,%rcx)
+    movq 80(%rsp), %rdi
+    movq 104(%rsp), %rsi
+    xorq %rdx, %rdx
+    movq $1, %rcx
+.Lse_ac_loop:
+    cmpq %rsi, %rdx
+    jae .Lse_ac_done
+    incq %rcx
+.Lse_ac_scan:
+    cmpq %rsi, %rdx
+    jae .Lse_ac_done
+    cmpb $0, (%rdi,%rdx)
+    je .Lse_ac_nul
+    incq %rdx
+    jmp .Lse_ac_scan
+.Lse_ac_nul:
+    incq %rdx
+    jmp .Lse_ac_loop
+.Lse_ac_done:
+    leaq 1(%rcx), %rdi
+    shlq $3, %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lse_oom
+    movq %rax, 72(%rsp)
+    movq 0(%rsp), %r8
+    movq %r8, 0(%rax)
+    movq 80(%rsp), %rdi
+    movq 104(%rsp), %rsi
+    xorq %rdx, %rdx
+    movq $1, %rcx
+.Lse_af_loop:
+    cmpq %rsi, %rdx
+    jae .Lse_af_done
+    leaq (%rdi,%rdx), %r8
+    movq 72(%rsp), %r9
+    movq %r8, (%r9,%rcx,8)
+    incq %rcx
+.Lse_af_scan:
+    cmpq %rsi, %rdx
+    jae .Lse_af_done
+    cmpb $0, (%rdi,%rdx)
+    je .Lse_af_nul
+    incq %rdx
+    jmp .Lse_af_scan
+.Lse_af_nul:
+    incq %rdx
+    jmp .Lse_af_loop
+.Lse_af_done:
+    movq 72(%rsp), %r9
+    movq $0, (%r9,%rcx,8)
+    leaq 120(%rsp), %rdi
+    movq $O_CLOEXEC, %rsi
+    movl $SYS_PIPE2, %eax
+    syscall
+    testq %rax, %rax
+    js .Lse_ret
+    movl 120(%rsp), %edx
+    movl 124(%rsp), %ecx
+    movq 24(%rsp), %rax
+    cmpq $0, %rax
+    jl .Lse_chk2
+    cmpl %edx, %eax
+    je .Lse_collide
+    cmpl %ecx, %eax
+    je .Lse_collide
+.Lse_chk2:
+    movq 32(%rsp), %rax
+    cmpq $0, %rax
+    jl .Lse_chk3
+    cmpl %edx, %eax
+    je .Lse_collide
+    cmpl %ecx, %eax
+    je .Lse_collide
+.Lse_chk3:
+    movq 40(%rsp), %rax
+    cmpq $0, %rax
+    jl .Lse_chk_done
+    cmpl %edx, %eax
+    je .Lse_collide
+    cmpl %ecx, %eax
+    je .Lse_collide
+    jmp .Lse_chk_done
+.Lse_collide:
+    movl 120(%rsp), %edi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movl 124(%rsp), %edi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq $-9, %rax
+    jmp .Lse_ret
+.Lse_chk_done:
+    movl $SYS_FORK, %eax
+    syscall
+    testq %rax, %rax
+    js .Lse_fork_err
+    jz .Lse_child
+    movq %rax, 128(%rsp)
+    movl 124(%rsp), %edi
+    movl $SYS_CLOSE, %eax
+    syscall
+.Lse_read_retry:
+    movl 120(%rsp), %edi
+    leaq 136(%rsp), %rsi
+    movq $4, %rdx
+    xorl %eax, %eax
+    syscall
+    cmpq $-4, %rax
+    je .Lse_read_retry
+    movq %rax, %r12
+    movl 120(%rsp), %edi
+    movl $SYS_CLOSE, %eax
+    syscall
+    cmpq $4, %r12
+    je .Lse_child_failed
+    testq %r12, %r12
+    js .Lse_read_failed
+    movq 128(%rsp), %rax
+    jmp .Lse_ret
+.Lse_child_failed:
+    movl 136(%rsp), %r12d
+    movq 128(%rsp), %rdi
+    leaq 136(%rsp), %rsi
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    movl $SYS_WAIT4, %eax
+    syscall
+    negl %r12d
+    movslq %r12d, %rax
+    jmp .Lse_ret
+.Lse_read_failed:
+    movq 128(%rsp), %rdi
+    leaq 136(%rsp), %rsi
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    movl $SYS_WAIT4, %eax
+    syscall
+    movq %r12, %rax
+    jmp .Lse_ret
+.Lse_fork_err:
+    movq %rax, %r12
+    movl 120(%rsp), %edi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movl 124(%rsp), %edi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq %r12, %rax
+    jmp .Lse_ret
+.Lse_child:
+    movl 120(%rsp), %edi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq 48(%rsp), %rdi
+    testq %rdi, %rdi
+    jz .Lse_child_redir
+    movl $SYS_CHDIR, %eax
+    syscall
+    testq %rax, %rax
+    js .Lse_child_fail
+.Lse_child_redir:
+    movq 24(%rsp), %rdi
+    cmpq $0, %rdi
+    jl .Lse_child_stdout
+    xorq %rsi, %rsi
+    movl $SYS_DUP2, %eax
+    syscall
+    testq %rax, %rax
+    js .Lse_child_fail
+.Lse_child_stdout:
+    movq 32(%rsp), %rdi
+    cmpq $0, %rdi
+    jl .Lse_child_stderr
+    movq $1, %rsi
+    movl $SYS_DUP2, %eax
+    syscall
+    testq %rax, %rax
+    js .Lse_child_fail
+.Lse_child_stderr:
+    movq 40(%rsp), %rdi
+    cmpq $0, %rdi
+    jl .Lse_child_exec
+    movq $2, %rsi
+    movl $SYS_DUP2, %eax
+    syscall
+    testq %rax, %rax
+    js .Lse_child_fail
+.Lse_child_exec:
+    movq 0(%rsp), %rdi
+    movq 72(%rsp), %rsi
+    movq 64(%rsp), %rdx
+    movl $SYS_EXECVE, %eax
+    syscall
+.Lse_child_fail:
+    negl %eax
+    movl %eax, 136(%rsp)
+    movl 124(%rsp), %edi
+    leaq 136(%rsp), %rsi
+    movq $4, %rdx
+    movl $SYS_WRITE, %eax
+    syscall
+    movl 124(%rsp), %edi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movl $127, %edi
+    movl $SYS_EXIT_GROUP, %eax
+    syscall
+    ud2
+.Lse_einval:
+    movq $-22, %rax
+    jmp .Lse_ret
+.Lse_oom:
+    movq $-12, %rax
+.Lse_ret:
+    addq $264, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    ret
+.size lang_rt_os_spawn_ex, .-lang_rt_os_spawn_ex
+
+/* ---------------------------------------------------------------------- */
+/* IPv4 numeric socket surface (AF_INET only, nonblocking, close-on-exec, */
+/* SO_REUSEADDR; bounded timeouts).                                       */
+/* ---------------------------------------------------------------------- */
+
+/* Internal: allocator failure path for network helpers. */
+.Lnet_desc_oom:
+    leaq .Lmsg_oom(%rip), %rdi
+    call lang_rt_fatal
+    ud2
+
+/* Internal: build a 4-byte status descriptor. edi = status -> rax = desc. */
+.Lnet_err_desc:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movl %edi, %ebx
+    movl $4, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lnet_desc_oom
+    movl %ebx, 0(%rax)
+    movq %rax, %rdi
+    movq $4, %rsi
+    call .Los_make_desc
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* Internal: monotonic deadline for timeout_ms in edi -> rax = deadline ns. */
+.Lnet_deadline:
+    subq $40, %rsp
+    movl %edi, 16(%rsp)
+    movl $1, %edi
+    leaq 0(%rsp), %rsi
+    movl $SYS_CLOCK_GETTIME, %eax
+    syscall
+    testq %rax, %rax
+    js .Lnd_ret
+    movq 0(%rsp), %rax
+    imulq $1000000000, %rax, %rax
+    addq 8(%rsp), %rax
+    movl 16(%rsp), %ecx
+    imulq $1000000, %rcx, %rcx
+    addq %rcx, %rax
+.Lnd_ret:
+    addq $40, %rsp
+    ret
+
+/* Internal: wait for events on fd until deadline.
+ * edi = fd, esi = events, rdx = deadline_ns.
+ * Returns rax = 0 ready, -ETIMEDOUT on expiry, or negative errno. */
+.Lnet_wait_fd:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $32, %rsp
+    movslq %edi, %rbx
+    testq %rbx, %rbx
+    js .Lnf_bad
+    movl %esi, %r12d
+    movq %rdx, %r13
+.Lnf_loop:
+    movl $1, %edi
+    leaq 16(%rsp), %rsi
+    movl $SYS_CLOCK_GETTIME, %eax
+    syscall
+    testq %rax, %rax
+    js .Lnf_ret
+    movq 16(%rsp), %rax
+    imulq $1000000000, %rax, %rax
+    addq 24(%rsp), %rax
+    movq %r13, %rcx
+    subq %rax, %rcx
+    js .Lnf_timeout
+    addq $999999, %rcx
+    movq %rcx, %rax
+    xorl %edx, %edx
+    movl $1000000, %r14d
+    divq %r14
+    movl %eax, %edx
+    movl %ebx, 0(%rsp)
+    movw %r12w, 4(%rsp)
+    movw $0, 6(%rsp)
+    leaq 0(%rsp), %rdi
+    movl $1, %esi
+    movl $SYS_NET_POLL, %eax
+    syscall
+    testq %rax, %rax
+    jg .Lnf_ready
+    jz .Lnf_timeout
+    cmpq $-NET_EINTR, %rax
+    je .Lnf_loop
+    jmp .Lnf_ret
+.Lnf_ready:
+    xorl %eax, %eax
+    jmp .Lnf_ret
+.Lnf_timeout:
+    movq $-NET_ETIMEDOUT, %rax
+    jmp .Lnf_ret
+.Lnf_bad:
+    movq $-NET_EBADF, %rax
+.Lnf_ret:
+    addq $32, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* int64_t lang_rt_os_net_socket(int32_t kind) */
+.globl lang_rt_os_net_socket
+.type lang_rt_os_net_socket, @function
+lang_rt_os_net_socket:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    subq $16, %rsp
+    movl %edi, %r12d
+    cmpl $1, %r12d
+    je .Lns_tcp
+    cmpl $2, %r12d
+    jne .Lns_bad
+    movl $NET_SOCK_DGRAM, %ebx
+    jmp .Lns_mk
+.Lns_tcp:
+    movl $NET_SOCK_STREAM, %ebx
+.Lns_mk:
+    orl $NET_SOCK_FLAGS, %ebx
+    movl $NET_AF_INET, %edi
+    movl %ebx, %esi
+    xorl %edx, %edx
+    movl $SYS_NET_SOCKET, %eax
+    syscall
+    testq %rax, %rax
+    js .Lns_ret
+    movq %rax, %rbx
+    movl $1, 0(%rsp)
+    movl %ebx, %edi
+    movl $NET_SOL_SOCKET, %esi
+    movl $NET_SO_REUSEADDR, %edx
+    leaq 0(%rsp), %r10
+    movl $4, %r8d
+    movl $SYS_NET_SETSOCKOPT, %eax
+    syscall
+    testq %rax, %rax
+    js .Lns_setfail
+    movq %rbx, %rax
+    jmp .Lns_ret
+.Lns_setfail:
+    movq %rax, %r12
+    movl %ebx, %edi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq %r12, %rax
+    jmp .Lns_ret
+.Lns_bad:
+    movq $-NET_EINVAL, %rax
+.Lns_ret:
+    addq $16, %rsp
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_socket, .-lang_rt_os_net_socket
+
+/* int64_t lang_rt_os_net_bind(int32_t fd, int64_t spec) */
+.globl lang_rt_os_net_bind
+.type lang_rt_os_net_bind, @function
+lang_rt_os_net_bind:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    subq $16, %rsp
+    movl %edi, %ebx
+    movq %rsi, %rax
+    movq %rax, %rcx
+    shrq $48, %rcx
+    jne .Lnb_bad
+    testq %rax, %rax
+    js .Lnb_bad
+    movq $0, 0(%rsp)
+    movq $0, 8(%rsp)
+    movw $NET_AF_INET, 0(%rsp)
+    movl %eax, %ecx
+    andl $65535, %ecx
+    rolw $8, %cx
+    movw %cx, 2(%rsp)
+    shrq $16, %rax
+    bswapl %eax
+    movl %eax, 4(%rsp)
+    movl %ebx, %edi
+    leaq 0(%rsp), %rsi
+    movl $16, %edx
+    movl $SYS_NET_BIND, %eax
+    syscall
+    jmp .Lnb_ret
+.Lnb_bad:
+    movq $-NET_EINVAL, %rax
+.Lnb_ret:
+    addq $16, %rsp
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_bind, .-lang_rt_os_net_bind
+
+/* int64_t lang_rt_os_net_listen(int32_t fd, int32_t backlog) */
+.globl lang_rt_os_net_listen
+.type lang_rt_os_net_listen, @function
+lang_rt_os_net_listen:
+    cmpl $0, %esi
+    jl .Lnl_bad
+    cmpl $128, %esi
+    jg .Lnl_bad
+    movslq %edi, %rdi
+    movslq %esi, %rsi
+    movl $SYS_NET_LISTEN, %eax
+    syscall
+    ret
+.Lnl_bad:
+    movq $-NET_EINVAL, %rax
+    ret
+.size lang_rt_os_net_listen, .-lang_rt_os_net_listen
+
+/* int64_t lang_rt_os_net_accept(int32_t fd, int32_t timeout_ms) */
+.globl lang_rt_os_net_accept
+.type lang_rt_os_net_accept, @function
+lang_rt_os_net_accept:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movslq %edi, %rbx
+    movl %esi, %r13d
+    cmpl $0, %r13d
+    jl .Lnac_bad
+    cmpl $NET_TIMEOUT_MAX, %r13d
+    jg .Lnac_bad
+    movl %r13d, %edi
+    call .Lnet_deadline
+    testq %rax, %rax
+    js .Lnac_ret
+    movq %rax, %r12
+.Lnac_loop:
+    movl %ebx, %edi
+    movl $NET_POLLIN, %esi
+    movq %r12, %rdx
+    call .Lnet_wait_fd
+    testq %rax, %rax
+    js .Lnac_ret
+    movl %ebx, %edi
+    xorl %esi, %esi
+    xorl %edx, %edx
+    movl $NET_SOCK_FLAGS, %r10d
+    movl $SYS_NET_ACCEPT4, %eax
+    syscall
+    cmpq $-NET_EAGAIN, %rax
+    je .Lnac_loop
+    cmpq $-NET_EINTR, %rax
+    je .Lnac_loop
+    jmp .Lnac_ret
+.Lnac_bad:
+    movq $-NET_EINVAL, %rax
+.Lnac_ret:
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_accept, .-lang_rt_os_net_accept
+
+/* int64_t lang_rt_os_net_connect(int32_t fd, int64_t spec) */
+.globl lang_rt_os_net_connect
+.type lang_rt_os_net_connect, @function
+lang_rt_os_net_connect:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    subq $32, %rsp
+    movslq %edi, %rbx
+    movq %rsi, %r13
+    movq %r13, %rax
+    shrq $48, %rax
+    movl %eax, %edi
+    call .Lnet_deadline
+    testq %rax, %rax
+    js .Lnc_ret
+    movq %rax, %r12
+    movq $0, 0(%rsp)
+    movq $0, 8(%rsp)
+    movw $NET_AF_INET, 0(%rsp)
+    movl %r13d, %ecx
+    andl $65535, %ecx
+    rolw $8, %cx
+    movw %cx, 2(%rsp)
+    movq %r13, %rax
+    shrq $16, %rax
+    bswapl %eax
+    movl %eax, 4(%rsp)
+    movl %ebx, %edi
+    leaq 0(%rsp), %rsi
+    movl $16, %edx
+    movl $SYS_NET_CONNECT, %eax
+    syscall
+    testq %rax, %rax
+    jz .Lnc_ok
+    cmpq $-NET_EINPROGRESS, %rax
+    jne .Lnc_ret
+.Lnc_wait:
+    movl %ebx, %edi
+    movl $NET_POLLOUT, %esi
+    movq %r12, %rdx
+    call .Lnet_wait_fd
+    testq %rax, %rax
+    js .Lnc_ret
+    movl $0, 16(%rsp)
+    movl $4, 20(%rsp)
+    movl %ebx, %edi
+    movl $NET_SOL_SOCKET, %esi
+    movl $NET_SO_ERROR, %edx
+    leaq 16(%rsp), %r10
+    leaq 20(%rsp), %r8
+    movl $SYS_NET_GETSOCKOPT, %eax
+    syscall
+    testq %rax, %rax
+    js .Lnc_ret
+    movslq 16(%rsp), %rax
+    testq %rax, %rax
+    jz .Lnc_ok
+    negq %rax
+    jmp .Lnc_ret
+.Lnc_ok:
+    xorl %eax, %eax
+.Lnc_ret:
+    addq $32, %rsp
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_connect, .-lang_rt_os_net_connect
+
+/* int64_t lang_rt_os_net_send(int32_t fd, const LangRtStrDesc *spec) */
+.globl lang_rt_os_net_send
+.type lang_rt_os_net_send, @function
+lang_rt_os_net_send:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movslq %edi, %rbx
+    movq %rsi, %rax
+    testq %rax, %rax
+    jz .Lnsd_bad
+    movq 0(%rax), %r12
+    movq 8(%rax), %r13
+    cmpq $4, %r13
+    jb .Lnsd_bad
+    movl 0(%r12), %edi
+    cmpl $0, %edi
+    jl .Lnsd_bad
+    cmpl $NET_TIMEOUT_MAX, %edi
+    jg .Lnsd_bad
+    subq $4, %r13
+    cmpq $NET_IO_MAX, %r13
+    jg .Lnsd_big
+    call .Lnet_deadline
+    testq %rax, %rax
+    js .Lnsd_ret
+    movq %rax, %r14
+.Lnsd_loop:
+    movl %ebx, %edi
+    movl $NET_POLLOUT, %esi
+    movq %r14, %rdx
+    call .Lnet_wait_fd
+    testq %rax, %rax
+    js .Lnsd_ret
+    movl %ebx, %edi
+    leaq 4(%r12), %rsi
+    movq %r13, %rdx
+    movl $NET_MSG_NOSIGNAL, %r10d
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    movl $SYS_NET_SENDTO, %eax
+    syscall
+    cmpq $-NET_EAGAIN, %rax
+    je .Lnsd_loop
+    cmpq $-NET_EINTR, %rax
+    je .Lnsd_loop
+    jmp .Lnsd_ret
+.Lnsd_bad:
+    movq $-NET_EINVAL, %rax
+    jmp .Lnsd_ret
+.Lnsd_big:
+    movq $-NET_E2BIG, %rax
+.Lnsd_ret:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_send, .-lang_rt_os_net_send
+
+/* LangRtStrDesc *lang_rt_os_net_recv(int32_t fd, const LangRtStrDesc *spec)
+ * Success returns payload bytes directly (length n, 0 on EOF); errors return
+ * a zeroed string of length max_bytes + 4 with the i32 errno at offset 0. */
+.globl lang_rt_os_net_recv
+.type lang_rt_os_net_recv, @function
+lang_rt_os_net_recv:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movslq %edi, %rbx
+    movq %rsi, %rax
+    testq %rax, %rax
+    jz .Lrvc_bad
+    movq 0(%rax), %r12
+    movq 8(%rax), %r13
+    cmpq $8, %r13
+    jne .Lrvc_bad
+    movl 0(%r12), %edi
+    cmpl $0, %edi
+    jl .Lrvc_bad
+    cmpl $NET_TIMEOUT_MAX, %edi
+    jg .Lrvc_bad
+    movl 4(%r12), %eax
+    cmpl $1, %eax
+    jl .Lrvc_bad
+    cmpl $NET_IO_MAX, %eax
+    jg .Lrvc_big
+    movslq %eax, %r13
+    call .Lnet_deadline
+    testq %rax, %rax
+    js .Lrvc_err
+    movq %rax, %r14
+    movq %r13, %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lnet_desc_oom
+    movq %rax, %r15
+.Lrvc_loop:
+    movl %ebx, %edi
+    movl $NET_POLLIN, %esi
+    movq %r14, %rdx
+    call .Lnet_wait_fd
+    testq %rax, %rax
+    js .Lrvc_err
+    movl %ebx, %edi
+    movq %r15, %rsi
+    movq %r13, %rdx
+    xorl %r10d, %r10d
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    movl $SYS_NET_RECVFROM, %eax
+    syscall
+    testq %rax, %rax
+    js .Lrvc_sys_err
+    movq %rax, %rsi
+    movq %r15, %rdi
+    call .Los_make_desc
+    jmp .Lrvc_ret
+.Lrvc_sys_err:
+    cmpq $-NET_EINTR, %rax
+    je .Lrvc_loop
+    cmpq $-NET_EAGAIN, %rax
+    je .Lrvc_loop
+.Lrvc_err:
+    movl %eax, %r12d
+    leaq 4(%r13), %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lnet_desc_oom
+    movq %rax, %r15
+    movq %r15, %rdi
+    leaq 4(%r13), %rcx
+    xorl %eax, %eax
+    cld
+    rep stosb
+    movl %r12d, 0(%r15)
+    movq %r15, %rdi
+    leaq 4(%r13), %rsi
+    call .Los_make_desc
+    jmp .Lrvc_ret
+.Lrvc_bad:
+    movq $NET_IO_MAX, %r13
+    movl $-NET_EINVAL, %eax
+    jmp .Lrvc_err
+.Lrvc_big:
+    movq $NET_IO_MAX, %r13
+    movl $-NET_E2BIG, %eax
+    jmp .Lrvc_err
+.Lrvc_ret:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_recv, .-lang_rt_os_net_recv
+
+/* int64_t lang_rt_os_net_sendto(int32_t fd, const LangRtStrDesc *spec) */
+.globl lang_rt_os_net_sendto
+.type lang_rt_os_net_sendto, @function
+lang_rt_os_net_sendto:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $16, %rsp
+    movslq %edi, %rbx
+    movq %rsi, %rax
+    testq %rax, %rax
+    jz .Lnto_bad
+    movq 0(%rax), %r12
+    movq 8(%rax), %r13
+    cmpq $12, %r13
+    jb .Lnto_bad
+    movl 0(%r12), %edi
+    cmpl $0, %edi
+    jl .Lnto_bad
+    cmpl $NET_TIMEOUT_MAX, %edi
+    jg .Lnto_bad
+    movl 4(%r12), %eax
+    cmpl $0, %eax
+    jl .Lnto_bad
+    cmpl $65535, %eax
+    jg .Lnto_bad
+    subq $12, %r13
+    cmpq $NET_IO_MAX, %r13
+    jg .Lnto_big
+    movq $0, 0(%rsp)
+    movq $0, 8(%rsp)
+    movw $NET_AF_INET, 0(%rsp)
+    rolw $8, %ax
+    movw %ax, 2(%rsp)
+    movl 8(%r12), %edx
+    bswapl %edx
+    movl %edx, 4(%rsp)
+    call .Lnet_deadline
+    testq %rax, %rax
+    js .Lnto_ret
+    movq %rax, %r14
+.Lnto_loop:
+    movl %ebx, %edi
+    movl $NET_POLLOUT, %esi
+    movq %r14, %rdx
+    call .Lnet_wait_fd
+    testq %rax, %rax
+    js .Lnto_ret
+    movl %ebx, %edi
+    leaq 12(%r12), %rsi
+    movq %r13, %rdx
+    movl $NET_MSG_NOSIGNAL, %r10d
+    leaq 0(%rsp), %r8
+    movl $16, %r9d
+    movl $SYS_NET_SENDTO, %eax
+    syscall
+    cmpq $-NET_EAGAIN, %rax
+    je .Lnto_loop
+    cmpq $-NET_EINTR, %rax
+    je .Lnto_loop
+    jmp .Lnto_ret
+.Lnto_bad:
+    movq $-NET_EINVAL, %rax
+    jmp .Lnto_ret
+.Lnto_big:
+    movq $-NET_E2BIG, %rax
+.Lnto_ret:
+    addq $16, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_sendto, .-lang_rt_os_net_sendto
+
+/* LangRtStrDesc *lang_rt_os_net_recvfrom(int32_t fd, const LangRtStrDesc *spec) */
+.globl lang_rt_os_net_recvfrom
+.type lang_rt_os_net_recvfrom, @function
+lang_rt_os_net_recvfrom:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $32, %rsp
+    movslq %edi, %rbx
+    movq %rsi, %rax
+    testq %rax, %rax
+    jz .Lrqf_bad
+    movq 0(%rax), %r12
+    movq 8(%rax), %r13
+    cmpq $8, %r13
+    jne .Lrqf_bad
+    movl 0(%r12), %edi
+    cmpl $0, %edi
+    jl .Lrqf_bad
+    cmpl $NET_TIMEOUT_MAX, %edi
+    jg .Lrqf_bad
+    movl 4(%r12), %eax
+    cmpl $1, %eax
+    jl .Lrqf_bad
+    cmpl $NET_IO_MAX, %eax
+    jg .Lrqf_big
+    movslq %eax, %r13
+    call .Lnet_deadline
+    testq %rax, %rax
+    js .Lrqf_early
+    movq %rax, %r14
+    leaq 12(%r13), %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lnet_desc_oom
+    movq %rax, %r15
+.Lrqf_loop:
+    movl %ebx, %edi
+    movl $NET_POLLIN, %esi
+    movq %r14, %rdx
+    call .Lnet_wait_fd
+    testq %rax, %rax
+    js .Lrqf_wait_err
+    movl $16, 16(%rsp)
+    movl %ebx, %edi
+    leaq 12(%r15), %rsi
+    movq %r13, %rdx
+    xorl %r10d, %r10d
+    leaq 0(%rsp), %r8
+    leaq 16(%rsp), %r9
+    movl $SYS_NET_RECVFROM, %eax
+    syscall
+    testq %rax, %rax
+    js .Lrqf_sys_err
+    movl %eax, 0(%r15)
+    movzwl 2(%rsp), %ecx
+    rolw $8, %cx
+    movl %ecx, 4(%r15)
+    movl 4(%rsp), %ecx
+    bswapl %ecx
+    movl %ecx, 8(%r15)
+    leaq 12(%rax), %rsi
+    movq %r15, %rdi
+    call .Los_make_desc
+    jmp .Lrqf_ret
+.Lrqf_sys_err:
+    cmpq $-NET_EINTR, %rax
+    je .Lrqf_loop
+    cmpq $-NET_EAGAIN, %rax
+    je .Lrqf_loop
+    movl %eax, 0(%r15)
+    movl $0, 4(%r15)
+    movl $0, 8(%r15)
+    movq %r15, %rdi
+    movq $12, %rsi
+    call .Los_make_desc
+    jmp .Lrqf_ret
+.Lrqf_wait_err:
+    movl %eax, 0(%r15)
+    movl $0, 4(%r15)
+    movl $0, 8(%r15)
+    movq %r15, %rdi
+    movq $12, %rsi
+    call .Los_make_desc
+    jmp .Lrqf_ret
+.Lrqf_early:
+    /* Return a 12-byte error descriptor with status in first i32. */
+    movl %eax, %edi
+    call .Lrqf_hdr_err
+    jmp .Lrqf_ret
+.Lrqf_bad:
+    movl $-NET_EINVAL, %edi
+    call .Lrqf_hdr_err
+    jmp .Lrqf_ret
+.Lrqf_big:
+    movl $-NET_E2BIG, %edi
+    call .Lrqf_hdr_err
+.Lrqf_ret:
+    addq $32, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+/* Internal helper inside recvfrom: edi = status -> descriptor (12 bytes). */
+.Lrqf_hdr_err:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movl %edi, %ebx
+    movl $12, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lnet_desc_oom
+    movl %ebx, 0(%rax)
+    movl $0, 4(%rax)
+    movl $0, 8(%rax)
+    movq %rax, %rdi
+    movq $12, %rsi
+    call .Los_make_desc
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_recvfrom, .-lang_rt_os_net_recvfrom
+
+/* int64_t lang_rt_os_net_close(int32_t fd) */
+.globl lang_rt_os_net_close
+.type lang_rt_os_net_close, @function
+lang_rt_os_net_close:
+    movslq %edi, %rdi
+    movl $SYS_CLOSE, %eax
+    syscall
+    ret
+.size lang_rt_os_net_close, .-lang_rt_os_net_close
+
+/* int64_t lang_rt_os_net_local_port(int32_t fd) */
+.globl lang_rt_os_net_local_port
+.type lang_rt_os_net_local_port, @function
+lang_rt_os_net_local_port:
+    subq $48, %rsp
+    movq $0, 0(%rsp)
+    movq $0, 8(%rsp)
+    movq $0, 16(%rsp)
+    movl $0, 24(%rsp)
+    movl $28, 32(%rsp)
+    movslq %edi, %rdi
+    leaq 0(%rsp), %rsi
+    leaq 32(%rsp), %rdx
+    movl $SYS_NET_GETSOCKNAME, %eax
+    syscall
+    testq %rax, %rax
+    js .Lnlp_ret
+    movzwl 2(%rsp), %eax
+    rolw $8, %ax
+    movzwl %ax, %eax
+.Lnlp_ret:
+    addq $48, %rsp
+    ret
+.size lang_rt_os_net_local_port, .-lang_rt_os_net_local_port
+
+/* int64_t lang_rt_os_net_socket6(int32_t kind) */
+.globl lang_rt_os_net_socket6
+.type lang_rt_os_net_socket6, @function
+lang_rt_os_net_socket6:
+    pushq %rbx
+    pushq %r12
+    subq $16, %rsp
+    movl %edi, %r12d
+    cmpl $1, %r12d
+    je .Lns6_tcp
+    cmpl $2, %r12d
+    jne .Lns6_bad
+    movl $NET_SOCK_DGRAM, %ebx
+    jmp .Lns6_mk
+.Lns6_tcp:
+    movl $NET_SOCK_STREAM, %ebx
+.Lns6_mk:
+    orl $NET_SOCK_FLAGS, %ebx
+    movl $NET_AF_INET6, %edi
+    movl %ebx, %esi
+    xorl %edx, %edx
+    movl $SYS_NET_SOCKET, %eax
+    syscall
+    testq %rax, %rax
+    js .Lns6_ret
+    movq %rax, %rbx
+    movl $1, 0(%rsp)
+    movl %ebx, %edi
+    movl $NET_SOL_SOCKET, %esi
+    movl $NET_SO_REUSEADDR, %edx
+    leaq 0(%rsp), %r10
+    movl $4, %r8d
+    movl $SYS_NET_SETSOCKOPT, %eax
+    syscall
+    testq %rax, %rax
+    js .Lns6_setfail
+    movl $0, 4(%rsp)
+    movl %ebx, %edi
+    movl $NET_IPPROTO_IPV6, %esi
+    movl $NET_IPV6_V6ONLY, %edx
+    leaq 4(%rsp), %r10
+    movl $4, %r8d
+    movl $SYS_NET_SETSOCKOPT, %eax
+    syscall
+    testq %rax, %rax
+    js .Lns6_setfail
+    movq %rbx, %rax
+    jmp .Lns6_ret
+.Lns6_setfail:
+    movq %rax, %r12
+    movl %ebx, %edi
+    movl $SYS_CLOSE, %eax
+    syscall
+    movq %r12, %rax
+    jmp .Lns6_ret
+.Lns6_bad:
+    movq $-NET_EINVAL, %rax
+.Lns6_ret:
+    addq $16, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_socket6, .-lang_rt_os_net_socket6
+
+/* int64_t lang_rt_os_net_bind6(int32_t fd, const LangRtStrDesc *spec) */
+.globl lang_rt_os_net_bind6
+.type lang_rt_os_net_bind6, @function
+lang_rt_os_net_bind6:
+    pushq %rbx
+    pushq %r12
+    subq $32, %rsp
+    movl %edi, %ebx
+    testq %rsi, %rsi
+    jz .Lnb6_bad
+    movq 0(%rsi), %r12
+    cmpq $20, 8(%rsi)
+    jne .Lnb6_bad
+    movl 0(%r12), %eax
+    cmpl $0, %eax
+    jl .Lnb6_bad
+    cmpl $65535, %eax
+    jg .Lnb6_bad
+    movq $0, 0(%rsp)
+    movq $0, 8(%rsp)
+    movq $0, 16(%rsp)
+    movl $0, 24(%rsp)
+    movw $NET_AF_INET6, 0(%rsp)
+    rolw $8, %ax
+    movw %ax, 2(%rsp)
+    movq 4(%r12), %rax
+    movq %rax, 8(%rsp)
+    movq 12(%r12), %rax
+    movq %rax, 16(%rsp)
+    movl %ebx, %edi
+    leaq 0(%rsp), %rsi
+    movl $28, %edx
+    movl $SYS_NET_BIND, %eax
+    syscall
+    jmp .Lnb6_ret
+.Lnb6_bad:
+    movq $-NET_EINVAL, %rax
+.Lnb6_ret:
+    addq $32, %rsp
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_bind6, .-lang_rt_os_net_bind6
+
+/* int64_t lang_rt_os_net_connect6(int32_t fd, const LangRtStrDesc *spec) */
+.globl lang_rt_os_net_connect6
+.type lang_rt_os_net_connect6, @function
+lang_rt_os_net_connect6:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    subq $48, %rsp
+    movslq %edi, %rbx
+    testq %rsi, %rsi
+    jz .Lnc6_bad
+    movq 0(%rsi), %r12
+    cmpq $24, 8(%rsi)
+    jne .Lnc6_bad
+    movl 0(%r12), %edi
+    cmpl $0, %edi
+    jl .Lnc6_bad
+    cmpl $65535, %edi
+    jg .Lnc6_bad
+    movl 4(%r12), %eax
+    cmpl $0, %eax
+    jl .Lnc6_bad
+    cmpl $65535, %eax
+    jg .Lnc6_bad
+    call .Lnet_deadline
+    testq %rax, %rax
+    js .Lnc6_ret
+    movq %rax, %r13
+    movq $0, 0(%rsp)
+    movq $0, 8(%rsp)
+    movq $0, 16(%rsp)
+    movl $0, 24(%rsp)
+    movw $NET_AF_INET6, 0(%rsp)
+    movl 4(%r12), %eax
+    rolw $8, %ax
+    movw %ax, 2(%rsp)
+    movq 8(%r12), %rax
+    movq %rax, 8(%rsp)
+    movq 16(%r12), %rax
+    movq %rax, 16(%rsp)
+    movl %ebx, %edi
+    leaq 0(%rsp), %rsi
+    movl $28, %edx
+    movl $SYS_NET_CONNECT, %eax
+    syscall
+    testq %rax, %rax
+    jz .Lnc6_ok
+    cmpq $-NET_EINPROGRESS, %rax
+    jne .Lnc6_ret
+.Lnc6_wait:
+    movl %ebx, %edi
+    movl $NET_POLLOUT, %esi
+    movq %r13, %rdx
+    call .Lnet_wait_fd
+    testq %rax, %rax
+    js .Lnc6_ret
+    movl $0, 32(%rsp)
+    movl $4, 36(%rsp)
+    movl %ebx, %edi
+    movl $NET_SOL_SOCKET, %esi
+    movl $NET_SO_ERROR, %edx
+    leaq 32(%rsp), %r10
+    leaq 36(%rsp), %r8
+    movl $SYS_NET_GETSOCKOPT, %eax
+    syscall
+    testq %rax, %rax
+    js .Lnc6_ret
+    movslq 32(%rsp), %rax
+    testq %rax, %rax
+    jz .Lnc6_ok
+    negq %rax
+    jmp .Lnc6_ret
+.Lnc6_ok:
+    xorl %eax, %eax
+    jmp .Lnc6_ret
+.Lnc6_bad:
+    movq $-NET_EINVAL, %rax
+.Lnc6_ret:
+    addq $48, %rsp
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_connect6, .-lang_rt_os_net_connect6
+
+/* int64_t lang_rt_os_net_sendto6(int32_t fd, const LangRtStrDesc *spec) */
+.globl lang_rt_os_net_sendto6
+.type lang_rt_os_net_sendto6, @function
+lang_rt_os_net_sendto6:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $32, %rsp
+    movslq %edi, %rbx
+    testq %rsi, %rsi
+    jz .Lnto6_bad
+    movq 0(%rsi), %r12
+    movq 8(%rsi), %r13
+    cmpq $24, %r13
+    jb .Lnto6_bad
+    movl 0(%r12), %eax
+    cmpl $0, %eax
+    jl .Lnto6_bad
+    cmpl $65535, %eax
+    jg .Lnto6_bad
+    movl 4(%r12), %ecx
+    cmpl $0, %ecx
+    jl .Lnto6_bad
+    cmpl $65535, %ecx
+    jg .Lnto6_bad
+    subq $24, %r13
+    cmpq $NET_IO_MAX, %r13
+    jg .Lnto6_big
+    movq $0, 0(%rsp)
+    movq $0, 8(%rsp)
+    movq $0, 16(%rsp)
+    movl $0, 24(%rsp)
+    movw $NET_AF_INET6, 0(%rsp)
+    rolw $8, %cx
+    movw %cx, 2(%rsp)
+    movq 8(%r12), %rax
+    movq %rax, 8(%rsp)
+    movq 16(%r12), %rax
+    movq %rax, 16(%rsp)
+    movl 0(%r12), %edi
+    call .Lnet_deadline
+    testq %rax, %rax
+    js .Lnto6_ret
+    movq %rax, %r14
+.Lnto6_loop:
+    movl %ebx, %edi
+    movl $NET_POLLOUT, %esi
+    movq %r14, %rdx
+    call .Lnet_wait_fd
+    testq %rax, %rax
+    js .Lnto6_ret
+    movl %ebx, %edi
+    leaq 24(%r12), %rsi
+    movq %r13, %rdx
+    movl $NET_MSG_NOSIGNAL, %r10d
+    leaq 0(%rsp), %r8
+    movl $28, %r9d
+    movl $SYS_NET_SENDTO, %eax
+    syscall
+    cmpq $-NET_EAGAIN, %rax
+    je .Lnto6_loop
+    cmpq $-NET_EINTR, %rax
+    je .Lnto6_loop
+    jmp .Lnto6_ret
+.Lnto6_bad:
+    movq $-NET_EINVAL, %rax
+    jmp .Lnto6_ret
+.Lnto6_big:
+    movq $-NET_E2BIG, %rax
+.Lnto6_ret:
+    addq $32, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_sendto6, .-lang_rt_os_net_sendto6
+
+/* LangRtStrDesc *lang_rt_os_net_recvfrom6(int32_t fd, const LangRtStrDesc *spec) */
+.globl lang_rt_os_net_recvfrom6
+.type lang_rt_os_net_recvfrom6, @function
+lang_rt_os_net_recvfrom6:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $48, %rsp
+    movslq %edi, %rbx
+    testq %rsi, %rsi
+    jz .Lrf6_bad
+    movq 0(%rsi), %r12
+    cmpq $8, 8(%rsi)
+    jne .Lrf6_bad
+    movl 0(%r12), %edi
+    cmpl $0, %edi
+    jl .Lrf6_bad
+    cmpl $65535, %edi
+    jg .Lrf6_bad
+    movl 4(%r12), %eax
+    cmpl $1, %eax
+    jl .Lrf6_bad
+    cmpl $NET_IO_MAX, %eax
+    jg .Lrf6_big
+    movslq %eax, %r13
+    call .Lnet_deadline
+    testq %rax, %rax
+    js .Lrf6_early
+    movq %rax, %r14
+    leaq 24(%r13), %rdi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lnet_desc_oom
+    movq %rax, %r15
+.Lrf6_loop:
+    movl %ebx, %edi
+    movl $NET_POLLIN, %esi
+    movq %r14, %rdx
+    call .Lnet_wait_fd
+    testq %rax, %rax
+    js .Lrf6_errbuf
+    movl $28, 32(%rsp)
+    movl %ebx, %edi
+    leaq 24(%r15), %rsi
+    movq %r13, %rdx
+    xorl %r10d, %r10d
+    leaq 0(%rsp), %r8
+    leaq 32(%rsp), %r9
+    movl $SYS_NET_RECVFROM, %eax
+    syscall
+    testq %rax, %rax
+    js .Lrf6_syserr
+    movzwl 0(%rsp), %ecx
+    cmpl $NET_AF_INET6, %ecx
+    jne .Lrf6_famerr
+    movl %eax, 0(%r15)
+    movzwl 2(%rsp), %ecx
+    rolw $8, %cx
+    movzwl %cx, %ecx
+    movl %ecx, 4(%r15)
+    movq 8(%rsp), %rcx
+    movq %rcx, 8(%r15)
+    movq 16(%rsp), %rcx
+    movq %rcx, 16(%r15)
+    leaq 24(%rax), %rsi
+    movq %r15, %rdi
+    call .Los_make_desc
+    jmp .Lrf6_ret
+.Lrf6_famerr:
+    movl $-NET_EAFNOSUPPORT, %eax
+    jmp .Lrf6_errbuf
+.Lrf6_syserr:
+    cmpq $-NET_EINTR, %rax
+    je .Lrf6_loop
+    cmpq $-NET_EAGAIN, %rax
+    je .Lrf6_loop
+.Lrf6_errbuf:
+    movl %eax, 0(%r15)
+    movl $0, 4(%r15)
+    movq $0, 8(%r15)
+    movq $0, 16(%r15)
+    movq %r15, %rdi
+    movl $24, %esi
+    call .Los_make_desc
+    jmp .Lrf6_ret
+.Lrf6_early:
+    movl %eax, %edi
+    call .Lrqf6_hdr_err
+    jmp .Lrf6_ret
+.Lrf6_bad:
+    movl $-NET_EINVAL, %edi
+    call .Lrqf6_hdr_err
+    jmp .Lrf6_ret
+.Lrf6_big:
+    movl $-NET_E2BIG, %edi
+    call .Lrqf6_hdr_err
+.Lrf6_ret:
+    addq $48, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+/* Internal helper: edi = status -> 24-byte zeroed header descriptor. */
+.Lrqf6_hdr_err:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    movl %edi, %ebx
+    movl $24, %edi
+    call lang_rt_alloc
+    testq %rax, %rax
+    jz .Lnet_desc_oom
+    movl %ebx, 0(%rax)
+    movl $0, 4(%rax)
+    movq $0, 8(%rax)
+    movq $0, 16(%rax)
+    movq %rax, %rdi
+    movl $24, %esi
+    call .Los_make_desc
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_os_net_recvfrom6, .-lang_rt_os_net_recvfrom6
+
+/* int64_t lang_rt_os_wait(int32_t pid) */
+.globl lang_rt_os_wait
+.type lang_rt_os_wait, @function
+lang_rt_os_wait:
+    pushq %rbx
+    subq $16, %rsp
+    movl %edi, %ebx
+    cmpl $0, %ebx
+    jle .Los_wt_inval
+.Los_wt_retry:
+    movslq %ebx, %rdi
+    movq %rsp, %rsi
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    movl $SYS_WAIT4, %eax
+    syscall
+    testq %rax, %rax
+    js .Los_wt_err
+    movl 0(%rsp), %eax
+    movl %eax, %ecx
+    andl $127, %ecx
+    jne .Los_wt_signal
+    shrl $8, %eax
+    andl $255, %eax
+    jmp .Los_wt_out
+.Los_wt_signal:
+    cmpl $127, %ecx
+    je .Los_wt_other
+    addl $128, %ecx
+    movl %ecx, %eax
+    jmp .Los_wt_out
+.Los_wt_other:
+    movl $255, %eax
+    jmp .Los_wt_out
+.Los_wt_err:
+    cmpq $-4, %rax
+    je .Los_wt_retry
+    jmp .Los_wt_out
+.Los_wt_inval:
+    movl $-22, %eax
+    cltq
+.Los_wt_out:
+    addq $16, %rsp
+    popq %rbx
+    ret
+.size lang_rt_os_wait, .-lang_rt_os_wait
 
 /* ===================================================================== */
 /* Frame / backtrace hook                                                */
@@ -3368,6 +6368,32 @@ lang_rt_sleep_ns:
 .Lct_none:
     xorl %eax, %eax
     addq $8, %rsp
+    ret
+
+/* .Los_tid: returns eax = kernel tid of the current OS thread, cached in
+ * the thread's TCB after the first call.  The cache is only ever written by
+ * its owning OS thread (TCB_OS_TID is per-TCB), so no atomics are needed.
+ * Preserves rdi/rsi/rdx/r8/r9; clobbers rax, rcx, r10, r11. */
+.Los_tid:
+    cmpl $0, lang_rt_tls_ready(%rip)
+    jne .Lhot_fast
+    subq $8, %rsp
+    call .Lensure_tls
+    addq $8, %rsp
+.Lhot_fast:
+    movq %gs:8, %r10
+    testq %r10, %r10
+    jz .Lhot_syscall
+    movl TCB_OS_TID(%r10), %eax
+    testl %eax, %eax
+    jnz .Lhot_done
+.Lhot_syscall:
+    movl $SYS_GETTID, %eax
+    syscall
+    testq %r10, %r10
+    jz .Lhot_done
+    movl %eax, TCB_OS_TID(%r10)
+.Lhot_done:
     ret
 
 /* .Lcancelled_now: returns eax = current thread/task cancellation flag.
@@ -3961,12 +6987,38 @@ lang_rt_futex_wake:
 /* Mutex handles: fair FIFO turnstile, robust poisoning, owner-checked   */
 /* ===================================================================== */
 
-/* int64_t lang_rt_mutex_create(void) */
+/* int64_t lang_rt_mutex_create(void)
+ * Legacy untyped mutex creation (no embedded payload). */
 .globl lang_rt_mutex_create
 .type lang_rt_mutex_create, @function
 lang_rt_mutex_create:
+    xorl %edi, %edi
+    xorl %esi, %esi
+    jmp .Lmutex_create_common
+.size lang_rt_mutex_create, .-lang_rt_mutex_create
+
+/* int64_t lang_rt_mutex_create_typed(uint64_t payload_size,
+ *                                     const void *init) */
+.globl lang_rt_mutex_create_typed
+.type lang_rt_mutex_create_typed, @function
+lang_rt_mutex_create_typed:
+    testq %rdi, %rdi
+    jz .Lmct_bad
+    cmpq $LOCK_PAYLOAD_MAX, %rdi
+    ja .Lmct_bad
+    jmp .Lmutex_create_common
+.Lmct_bad:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size lang_rt_mutex_create_typed, .-lang_rt_mutex_create_typed
+
+.Lmutex_create_common:
     pushq %rbx
-    movl $MUTEX_STRUCT_BYTES, %edi
+    pushq %r12
+    pushq %r13
+    movq %rdi, %r12           /* payload_size */
+    movq %rsi, %r13           /* init pointer (or NULL) */
+    leaq MUTEX_PAYLOAD_OFF(%r12), %rdi
     call lang_rt_alloc
     testq %rax, %rax
     jz .Lmc_nomem
@@ -3980,11 +7032,27 @@ lang_rt_mutex_create:
     movq $0, MUTEX_WAIT_HEAD(%rbx)
     movq $0, MUTEX_WAIT_TAIL(%rbx)
     movl $0, MUTEX_WAITERS(%rbx)
+    movl %r12d, MUTEX_PAYLOAD_SIZE(%rbx)
+    testq %r12, %r12
+    jz .Lmc_payload_done
+    leaq MUTEX_PAYLOAD_OFF(%rbx), %rdi
+    xorl %esi, %esi
+    movq %r12, %rdx
+    call lang_rt_memset
+    testq %r13, %r13
+    jz .Lmc_payload_done
+    leaq MUTEX_PAYLOAD_OFF(%rbx), %rdi
+    movq %r13, %rsi
+    movq %r12, %rdx
+    call lang_rt_memcpy
+.Lmc_payload_done:
     leaq lang_rt_mutex_handles(%rip), %rdi
     movq %rbx, %rsi
     call .Lhandle_insert
     cmpq $-1, %rax
     je .Lmc_full
+    popq %r13
+    popq %r12
     popq %rbx
     ret
 .Lmc_full:
@@ -3992,13 +7060,16 @@ lang_rt_mutex_create:
     leaq .Lfree_mutex_obj(%rip), %rsi
     call .Lobj_release
     movq $-ERR_EAGAIN, %rax
+    popq %r13
+    popq %r12
     popq %rbx
     ret
 .Lmc_nomem:
     movq $-ERR_ENOMEM, %rax
+    popq %r13
+    popq %r12
     popq %rbx
     ret
-.size lang_rt_mutex_create, .-lang_rt_mutex_create
 
 /* Internal helper: unlink waiter node rsi from mutex rdi's FIFO queue.
  * Caller holds MUTEX_LOCK(rdi).  Clobbers rax, rcx. */
@@ -4102,8 +7173,7 @@ lang_rt_mutex_lock_timeout:
     movq %rax, %r13           /* absolute deadline */
     call .Lcancel_tcb
     movq %rax, %r15           /* self TCB */
-    movl $SYS_GETTID, %eax
-    syscall
+    call .Los_tid
     movl %eax, %ebp           /* self tid */
 
     leaq MUTEX_LOCK(%rbx), %rdi
@@ -4705,8 +7775,7 @@ lang_rt_mutex_trylock:
     movq %rax, %rbx
     call .Lcancel_tcb
     movq %rax, %r13           /* self TCB */
-    movl $SYS_GETTID, %eax
-    syscall
+    call .Los_tid
     movl %eax, %r12d          /* self tid */
     leaq MUTEX_LOCK(%rbx), %rdi
     call .Lspin_lock
@@ -4885,6 +7954,238 @@ lang_rt_mutex_destroy:
     ret
 .size lang_rt_mutex_destroy, .-lang_rt_mutex_destroy
 
+/* int64_t lang_rt_mutex_get(int64_t mutex, void *out, uint64_t size)
+ * Acquires the mutex, copies its embedded payload to out, and unlocks.
+ * Returns 0, -EINVAL for bad handles/pointers/size mismatch, or the lock
+ * error (e.g. -EDEADLK when called while already holding the mutex). */
+.globl lang_rt_mutex_get
+.type lang_rt_mutex_get, @function
+lang_rt_mutex_get:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movq %rdx, %r14
+    testq %r14, %r14
+    jz .Lmg_bad
+    cmpq $LOCK_PAYLOAD_MAX, %r14
+    ja .Lmg_bad
+    testq %r13, %r13
+    jz .Lmg_bad
+    movq %r12, %rdi
+    call lang_rt_mutex_lock
+    testq %rax, %rax
+    jnz .Lmg_done
+    movq %r12, %rdi
+    leaq lang_rt_mutex_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lmg_unlock_inval
+    movq %rax, %rbx
+    movl MUTEX_PAYLOAD_SIZE(%rbx), %eax
+    testl %eax, %eax
+    jz .Lmg_release_inval
+    cmpq %r14, %rax
+    jne .Lmg_release_inval
+    leaq MUTEX_PAYLOAD_OFF(%rbx), %rsi
+    movq %r13, %rdi
+    movq %r14, %rdx
+    call lang_rt_memcpy
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rdi
+    call lang_rt_mutex_unlock
+    jmp .Lmg_done
+.Lmg_release_inval:
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
+.Lmg_unlock_inval:
+    movq %r12, %rdi
+    call lang_rt_mutex_unlock
+.Lmg_bad:
+    movq $-ERR_EINVAL, %rax
+.Lmg_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_mutex_get, .-lang_rt_mutex_get
+
+/* int64_t lang_rt_mutex_set(int64_t mutex, const void *value, uint64_t size) */
+.globl lang_rt_mutex_set
+.type lang_rt_mutex_set, @function
+lang_rt_mutex_set:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movq %rdx, %r14
+    testq %r14, %r14
+    jz .Lms_bad
+    cmpq $LOCK_PAYLOAD_MAX, %r14
+    ja .Lms_bad
+    testq %r13, %r13
+    jz .Lms_bad
+    movq %r12, %rdi
+    call lang_rt_mutex_lock
+    testq %rax, %rax
+    jnz .Lms_done
+    movq %r12, %rdi
+    leaq lang_rt_mutex_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lms_unlock_inval
+    movq %rax, %rbx
+    movl MUTEX_PAYLOAD_SIZE(%rbx), %eax
+    testl %eax, %eax
+    jz .Lms_release_inval
+    cmpq %r14, %rax
+    jne .Lms_release_inval
+    leaq MUTEX_PAYLOAD_OFF(%rbx), %rdi
+    movq %r13, %rsi
+    movq %r14, %rdx
+    call lang_rt_memcpy
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rdi
+    call lang_rt_mutex_unlock
+    jmp .Lms_done
+.Lms_release_inval:
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
+.Lms_unlock_inval:
+    movq %r12, %rdi
+    call lang_rt_mutex_unlock
+.Lms_bad:
+    movq $-ERR_EINVAL, %rax
+.Lms_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_mutex_set, .-lang_rt_mutex_set
+
+/* int64_t lang_rt_mutex_guard_get(int64_t handle, void *ptr, uint64_t size) */
+.globl lang_rt_mutex_guard_get
+.type lang_rt_mutex_guard_get, @function
+lang_rt_mutex_guard_get:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movq %rdx, %r14
+    testq %r14, %r14
+    jz .Lmutex_guard_get_bad
+    cmpq $LOCK_PAYLOAD_MAX, %r14
+    ja .Lmutex_guard_get_bad
+    testq %r13, %r13
+    jz .Lmutex_guard_get_bad
+    movq %r12, %rdi
+    leaq lang_rt_mutex_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lmutex_guard_get_bad
+    movq %rax, %rbx
+    movl MUTEX_PAYLOAD_SIZE(%rbx), %eax
+    testl %eax, %eax
+    jz .Lmutex_guard_get_rel_bad
+    cmpq %r14, %rax
+    jne .Lmutex_guard_get_rel_bad
+    leaq MUTEX_PAYLOAD_OFF(%rbx), %rsi
+    movq %r13, %rdi
+    movq %r14, %rdx
+    call lang_rt_memcpy
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
+    xorl %eax, %eax
+    jmp .Lmutex_guard_get_done
+.Lmutex_guard_get_rel_bad:
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
+.Lmutex_guard_get_bad:
+    movq $-ERR_EINVAL, %rax
+.Lmutex_guard_get_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_mutex_guard_get, .-lang_rt_mutex_guard_get
+
+
+/* int64_t lang_rt_mutex_guard_set(int64_t handle, void *ptr, uint64_t size) */
+.globl lang_rt_mutex_guard_set
+.type lang_rt_mutex_guard_set, @function
+lang_rt_mutex_guard_set:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movq %rdx, %r14
+    testq %r14, %r14
+    jz .Lmutex_guard_set_bad
+    cmpq $LOCK_PAYLOAD_MAX, %r14
+    ja .Lmutex_guard_set_bad
+    testq %r13, %r13
+    jz .Lmutex_guard_set_bad
+    movq %r12, %rdi
+    leaq lang_rt_mutex_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lmutex_guard_set_bad
+    movq %rax, %rbx
+    movl MUTEX_PAYLOAD_SIZE(%rbx), %eax
+    testl %eax, %eax
+    jz .Lmutex_guard_set_rel_bad
+    cmpq %r14, %rax
+    jne .Lmutex_guard_set_rel_bad
+    leaq MUTEX_PAYLOAD_OFF(%rbx), %rdi
+    movq %r13, %rsi
+    movq %r14, %rdx
+    call lang_rt_memcpy
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
+    xorl %eax, %eax
+    jmp .Lmutex_guard_set_done
+.Lmutex_guard_set_rel_bad:
+    movq %rbx, %rdi
+    leaq .Lfree_mutex_obj(%rip), %rsi
+    call .Lobj_release
+.Lmutex_guard_set_bad:
+    movq $-ERR_EINVAL, %rax
+.Lmutex_guard_set_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_mutex_guard_set, .-lang_rt_mutex_guard_set
+
 /* ===================================================================== */
 /* Bounded channels: ring of heap-owned messages + futex epoch waits     */
 /* ===================================================================== */
@@ -4941,7 +8242,9 @@ lang_rt_chan_create_typed:
     movq $0, CHAN_SEND_WAIT_TCB(%rbx)
     movq $0, CHAN_RECV_WAIT_TCB(%rbx)
     /* Capacity 0 is an unbuffered rendezvous channel: the internal ring
-     * holds one in-flight slot and send blocks until recv consumes it. */
+     * holds one in-flight slot and send blocks until recv consumes it.
+     * CHAN_RING_CAP stays exactly capacity (or 1) so ring-slot sequence
+     * numbers enforce the logical bound under concurrent producers. */
     movq %r12, %rax
     testq %rax, %rax
     jnz .Lcc_ring_cap_ok
@@ -5105,15 +8408,25 @@ lang_rt_chan_try_send:
 .Lcs_loop:
     cmpl $0, CHAN_STATE(%r12)
     jne .Lcs_closed
-    /* Prepare payload only when the ring appears to have space. */
+    /* Payloads up to 8 bytes live inline in the ring slot (no alloc);
+     * larger payloads are prepared once the ring appears to have space. */
     testq %r14, %r14
     jz .Lcs_attempt
+    cmpq $8, %r14
+    jbe .Lcs_check_room
     testq %r15, %r15
     jnz .Lcs_attempt
+.Lcs_check_room:
     movq CHAN_HEAD(%r12), %rax
     subq CHAN_TAIL(%r12), %rax
-    cmpq CHAN_RING_CAP(%r12), %rax
+    movq CHAN_CAP(%r12), %rcx
+    testq %rcx, %rcx
+    jz .Lcs_has_room
+    cmpq %rcx, %rax
     jae .Lcs_full
+.Lcs_has_room:
+    cmpq $8, %r14
+    jbe .Lcs_attempt
     movq %r14, %rdi
     call lang_rt_alloc
     testq %rax, %rax
@@ -5130,9 +8443,18 @@ lang_rt_chan_try_send:
     jne .Lcs_attempt_closed
 .Lcs_prod_retry:
     movq CHAN_HEAD(%r12), %rbx /* production position */
+    movq CHAN_RING_CAP(%r12), %rcx
+    leaq -1(%rcx), %rax
+    testq %rcx, %rax
+    jnz .Lcs_prod_div
+    movq %rbx, %rdx
+    andq %rax, %rdx            /* power-of-two capacity: pos & (cap-1) */
+    jmp .Lcs_prod_slot
+.Lcs_prod_div:
     movq %rbx, %rax
     xorl %edx, %edx
-    divq CHAN_RING_CAP(%r12)   /* rdx = pos % ring capacity */
+    divq %rcx
+.Lcs_prod_slot:
     shlq $5, %rdx
     addq CHAN_SLOTS(%r12), %rdx /* rdx = slot */
     movq CHAN_SLOT_SEQ(%rdx), %rax
@@ -5147,6 +8469,16 @@ lang_rt_chan_try_send:
     jne .Lcs_prod_retry
     movq %r15, CHAN_SLOT_PTR(%rdx)
     movq %r14, CHAN_SLOT_LEN(%rdx)
+    testq %r15, %r15
+    jnz .Lcs_publish
+    testq %r14, %r14
+    jz .Lcs_publish
+    leaq CHAN_SLOT_INLINE(%rdx), %rdi
+    movq %r13, %rsi
+    movq %r14, %rcx
+    cld
+    rep movsb
+.Lcs_publish:
     leaq 1(%rbx), %rax
     movq %rax, CHAN_SLOT_SEQ(%rdx) /* release slot (x86 TSO) */
     cmpq $0, CHAN_CAP(%r12)
@@ -5381,9 +8713,18 @@ lang_rt_chan_try_recv:
     movq %rax, 0(%rsp)
 .Lcr_loop:
     movq CHAN_TAIL(%r12), %rbx /* consumption position */
+    movq CHAN_RING_CAP(%r12), %rcx
+    leaq -1(%rcx), %rax
+    testq %rcx, %rax
+    jnz .Lcr_div
+    movq %rbx, %rdx
+    andq %rax, %rdx
+    jmp .Lcr_slot
+.Lcr_div:
     movq %rbx, %rax
     xorl %edx, %edx
-    divq CHAN_RING_CAP(%r12)
+    divq %rcx
+.Lcr_slot:
     shlq $5, %rdx
     addq CHAN_SLOTS(%r12), %rdx /* rdx = slot */
     movq CHAN_SLOT_SEQ(%rdx), %rax
@@ -5400,6 +8741,17 @@ lang_rt_chan_try_recv:
     lock cmpxchgq %rcx, CHAN_TAIL(%r12)
     jne .Lcr_loop
     movq CHAN_SLOT_PTR(%rdx), %r15
+    testq %r14, %r14
+    jz .Lcr_release_slot
+    testq %r15, %r15
+    jnz .Lcr_release_slot
+    /* Inline payload must be copied before the slot is published back. */
+    movq %r13, %rdi
+    leaq CHAN_SLOT_INLINE(%rdx), %rsi
+    movq %r14, %rcx
+    cld
+    rep movsb
+.Lcr_release_slot:
     movq CHAN_RING_CAP(%r12), %rax
     addq %rbx, %rax
     movq %rax, CHAN_SLOT_SEQ(%rdx) /* release slot to producers */
@@ -5407,6 +8759,8 @@ lang_rt_chan_try_recv:
     call .Lchan_bump_wake
     testq %r14, %r14
     jz .Lcr_after_copy
+    testq %r15, %r15
+    jz .Lcr_ok
     movq %r13, %rdi
     movq %r15, %rsi
     movq %r14, %rcx
@@ -5554,9 +8908,18 @@ lang_rt_chan_destroy:
     jmp .Lcd_wait_active
 .Lcd_drain_loop:
     movq CHAN_TAIL(%rbx), %r14
+    movq CHAN_RING_CAP(%rbx), %rcx
+    leaq -1(%rcx), %rax
+    testq %rcx, %rax
+    jnz .Lcd_div
+    movq %r14, %rdx
+    andq %rax, %rdx
+    jmp .Lcd_slot
+.Lcd_div:
     movq %r14, %rax
     xorl %edx, %edx
-    divq CHAN_RING_CAP(%rbx)
+    divq %rcx
+.Lcd_slot:
     shlq $5, %rdx
     addq CHAN_SLOTS(%rbx), %rdx
     movq CHAN_SLOT_SEQ(%rdx), %rax
@@ -5618,12 +8981,38 @@ lang_rt_chan_destroy:
 /* RwLock handles: reader/writer exclusion via spinlock + futex epoch     */
 /* ===================================================================== */
 
-/* int64_t lang_rt_rwlock_create(void) */
+/* int64_t lang_rt_rwlock_create(void)
+ * Legacy untyped rwlock creation (no embedded payload). */
 .globl lang_rt_rwlock_create
 .type lang_rt_rwlock_create, @function
 lang_rt_rwlock_create:
+    xorl %edi, %edi
+    xorl %esi, %esi
+    jmp .Lrwlock_create_common
+.size lang_rt_rwlock_create, .-lang_rt_rwlock_create
+
+/* int64_t lang_rt_rwlock_create_typed(uint64_t payload_size,
+ *                                      const void *init) */
+.globl lang_rt_rwlock_create_typed
+.type lang_rt_rwlock_create_typed, @function
+lang_rt_rwlock_create_typed:
+    testq %rdi, %rdi
+    jz .Lrwct_bad
+    cmpq $LOCK_PAYLOAD_MAX, %rdi
+    ja .Lrwct_bad
+    jmp .Lrwlock_create_common
+.Lrwct_bad:
+    movq $-ERR_EINVAL, %rax
+    ret
+.size lang_rt_rwlock_create_typed, .-lang_rt_rwlock_create_typed
+
+.Lrwlock_create_common:
     pushq %rbx
-    movl $RW_STRUCT_BYTES, %edi
+    pushq %r12
+    pushq %r13
+    movq %rdi, %r12
+    movq %rsi, %r13
+    leaq RW_PAYLOAD_OFF(%r12), %rdi
     call lang_rt_alloc
     testq %rax, %rax
     jz .Lrwc_nomem
@@ -5640,11 +9029,27 @@ lang_rt_rwlock_create:
     movl $0, RW_POISON(%rbx)
     movl $0, RW_RWAIT(%rbx)
     movl $0, RW_TURN(%rbx)
+    movl %r12d, RW_PAYLOAD_SIZE(%rbx)
+    testq %r12, %r12
+    jz .Lrwc_payload_done
+    leaq RW_PAYLOAD_OFF(%rbx), %rdi
+    xorl %esi, %esi
+    movq %r12, %rdx
+    call lang_rt_memset
+    testq %r13, %r13
+    jz .Lrwc_payload_done
+    leaq RW_PAYLOAD_OFF(%rbx), %rdi
+    movq %r13, %rsi
+    movq %r12, %rdx
+    call lang_rt_memcpy
+.Lrwc_payload_done:
     leaq lang_rt_rwlock_handles(%rip), %rdi
     movq %rbx, %rsi
     call .Lhandle_insert
     cmpq $-1, %rax
     je .Lrwc_full
+    popq %r13
+    popq %r12
     popq %rbx
     ret
 .Lrwc_full:
@@ -5652,13 +9057,16 @@ lang_rt_rwlock_create:
     leaq .Lfree_rwlock_obj(%rip), %rsi
     call .Lobj_release
     movq $-ERR_EAGAIN, %rax
+    popq %r13
+    popq %r12
     popq %rbx
     ret
 .Lrwc_nomem:
     movq $-ERR_ENOMEM, %rax
+    popq %r13
+    popq %r12
     popq %rbx
     ret
-.size lang_rt_rwlock_create, .-lang_rt_rwlock_create
 
 /* int64_t lang_rt_rwlock_read_lock(int64_t rwlock) */
 .globl lang_rt_rwlock_read_lock
@@ -6323,6 +9731,237 @@ lang_rt_rwlock_destroy:
     popq %rbx
     ret
 .size lang_rt_rwlock_destroy, .-lang_rt_rwlock_destroy
+
+/* int64_t lang_rt_rwlock_get(int64_t rwlock, void *out, uint64_t size)
+ * Acquires the read lock, copies the embedded payload to out, unlocks. */
+.globl lang_rt_rwlock_get
+.type lang_rt_rwlock_get, @function
+lang_rt_rwlock_get:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movq %rdx, %r14
+    testq %r14, %r14
+    jz .Lrwg_bad
+    cmpq $LOCK_PAYLOAD_MAX, %r14
+    ja .Lrwg_bad
+    testq %r13, %r13
+    jz .Lrwg_bad
+    movq %r12, %rdi
+    call lang_rt_rwlock_read_lock
+    testq %rax, %rax
+    jnz .Lrwg_done
+    movq %r12, %rdi
+    leaq lang_rt_rwlock_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lrwg_unlock_inval
+    movq %rax, %rbx
+    movl RW_PAYLOAD_SIZE(%rbx), %eax
+    testl %eax, %eax
+    jz .Lrwg_release_inval
+    cmpq %r14, %rax
+    jne .Lrwg_release_inval
+    leaq RW_PAYLOAD_OFF(%rbx), %rsi
+    movq %r13, %rdi
+    movq %r14, %rdx
+    call lang_rt_memcpy
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rdi
+    call lang_rt_rwlock_read_unlock
+    jmp .Lrwg_done
+.Lrwg_release_inval:
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+.Lrwg_unlock_inval:
+    movq %r12, %rdi
+    call lang_rt_rwlock_read_unlock
+.Lrwg_bad:
+    movq $-ERR_EINVAL, %rax
+.Lrwg_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_rwlock_get, .-lang_rt_rwlock_get
+
+/* int64_t lang_rt_rwlock_set(int64_t rwlock, const void *value,
+ *                            uint64_t size) */
+.globl lang_rt_rwlock_set
+.type lang_rt_rwlock_set, @function
+lang_rt_rwlock_set:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movq %rdx, %r14
+    testq %r14, %r14
+    jz .Lrws_bad
+    cmpq $LOCK_PAYLOAD_MAX, %r14
+    ja .Lrws_bad
+    testq %r13, %r13
+    jz .Lrws_bad
+    movq %r12, %rdi
+    call lang_rt_rwlock_write_lock
+    testq %rax, %rax
+    jnz .Lrws_done
+    movq %r12, %rdi
+    leaq lang_rt_rwlock_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lrws_unlock_inval
+    movq %rax, %rbx
+    movl RW_PAYLOAD_SIZE(%rbx), %eax
+    testl %eax, %eax
+    jz .Lrws_release_inval
+    cmpq %r14, %rax
+    jne .Lrws_release_inval
+    leaq RW_PAYLOAD_OFF(%rbx), %rdi
+    movq %r13, %rsi
+    movq %r14, %rdx
+    call lang_rt_memcpy
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+    movq %r12, %rdi
+    call lang_rt_rwlock_write_unlock
+    jmp .Lrws_done
+.Lrws_release_inval:
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+.Lrws_unlock_inval:
+    movq %r12, %rdi
+    call lang_rt_rwlock_write_unlock
+.Lrws_bad:
+    movq $-ERR_EINVAL, %rax
+.Lrws_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_rwlock_set, .-lang_rt_rwlock_set
+
+/* int64_t lang_rt_rwlock_guard_get(int64_t handle, void *ptr, uint64_t size) */
+.globl lang_rt_rwlock_guard_get
+.type lang_rt_rwlock_guard_get, @function
+lang_rt_rwlock_guard_get:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movq %rdx, %r14
+    testq %r14, %r14
+    jz .Lrwlock_guard_get_bad
+    cmpq $LOCK_PAYLOAD_MAX, %r14
+    ja .Lrwlock_guard_get_bad
+    testq %r13, %r13
+    jz .Lrwlock_guard_get_bad
+    movq %r12, %rdi
+    leaq lang_rt_rwlock_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lrwlock_guard_get_bad
+    movq %rax, %rbx
+    movl RW_PAYLOAD_SIZE(%rbx), %eax
+    testl %eax, %eax
+    jz .Lrwlock_guard_get_rel_bad
+    cmpq %r14, %rax
+    jne .Lrwlock_guard_get_rel_bad
+    leaq RW_PAYLOAD_OFF(%rbx), %rsi
+    movq %r13, %rdi
+    movq %r14, %rdx
+    call lang_rt_memcpy
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+    xorl %eax, %eax
+    jmp .Lrwlock_guard_get_done
+.Lrwlock_guard_get_rel_bad:
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+.Lrwlock_guard_get_bad:
+    movq $-ERR_EINVAL, %rax
+.Lrwlock_guard_get_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_rwlock_guard_get, .-lang_rt_rwlock_guard_get
+
+
+/* int64_t lang_rt_rwlock_guard_set(int64_t handle, void *ptr, uint64_t size) */
+.globl lang_rt_rwlock_guard_set
+.type lang_rt_rwlock_guard_set, @function
+lang_rt_rwlock_guard_set:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rdi, %r12
+    movq %rsi, %r13
+    movq %rdx, %r14
+    testq %r14, %r14
+    jz .Lrwlock_guard_set_bad
+    cmpq $LOCK_PAYLOAD_MAX, %r14
+    ja .Lrwlock_guard_set_bad
+    testq %r13, %r13
+    jz .Lrwlock_guard_set_bad
+    movq %r12, %rdi
+    leaq lang_rt_rwlock_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Lrwlock_guard_set_bad
+    movq %rax, %rbx
+    movl RW_PAYLOAD_SIZE(%rbx), %eax
+    testl %eax, %eax
+    jz .Lrwlock_guard_set_rel_bad
+    cmpq %r14, %rax
+    jne .Lrwlock_guard_set_rel_bad
+    leaq RW_PAYLOAD_OFF(%rbx), %rdi
+    movq %r13, %rsi
+    movq %r14, %rdx
+    call lang_rt_memcpy
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+    xorl %eax, %eax
+    jmp .Lrwlock_guard_set_done
+.Lrwlock_guard_set_rel_bad:
+    movq %rbx, %rdi
+    leaq .Lfree_rwlock_obj(%rip), %rsi
+    call .Lobj_release
+.Lrwlock_guard_set_bad:
+    movq $-ERR_EINVAL, %rax
+.Lrwlock_guard_set_done:
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+.size lang_rt_rwlock_guard_set, .-lang_rt_rwlock_guard_set
 
 /* ===================================================================== */
 /* Condvar handles: futex sequence epoch with mutex handoff              */
@@ -8001,6 +11640,9 @@ lang_rt_task_cancelled:
     movl $TIMER_IDLE, TIMER_STATE(%rbx)
     leaq lang_rt_sched_lock(%rip), %rdi
     call .Lspin_unlock
+    leaq TIMER_STATE(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
     movq %rbx, %rdi
     leaq .Lfree_timer_obj(%rip), %rsi
     call .Lobj_release
@@ -9035,17 +12677,28 @@ lang_rt_task_scheduler_shutdown:
 .globl lang_rt_timer_create
 .type lang_rt_timer_create, @function
 lang_rt_timer_create:
+    xorl %edx, %edx
+    jmp lang_rt_timer_create_owned
+.size lang_rt_timer_create, .-lang_rt_timer_create
+
+/* int64_t lang_rt_timer_create_owned(callback, arg, destroy_arg) */
+.globl lang_rt_timer_create_owned
+.type lang_rt_timer_create_owned, @function
+lang_rt_timer_create_owned:
     testq %rdi, %rdi
-    jz .Ltc_einval
+    jz .Ltco_einval
     pushq %rbx
     pushq %r12
     pushq %r13
+    pushq %r14
+    pushq %r15
     movq %rdi, %r12
     movq %rsi, %r13
+    movq %rdx, %r14
     movl $TIMER_STRUCT_BYTES, %edi
     call lang_rt_alloc
     testq %rax, %rax
-    jz .Ltc_nomem
+    jz .Ltco_nomem
     movq %rax, %rbx
     movq $1, OBJ_REF(%rbx)
     movl $TIMER_IDLE, TIMER_STATE(%rbx)
@@ -9053,32 +12706,37 @@ lang_rt_timer_create:
     movq $0, TIMER_DEADLINE(%rbx)
     movq %r12, TIMER_CB(%rbx)
     movq %r13, TIMER_ARG(%rbx)
+    movq %r14, TIMER_DTOR(%rbx)
     leaq lang_rt_timer_handles(%rip), %rdi
     movq %rbx, %rsi
     call .Lhandle_insert
     cmpq $-1, %rax
-    je .Ltc_full
+    je .Ltco_full
+    popq %r15
+    popq %r14
     popq %r13
     popq %r12
     popq %rbx
     ret
-.Ltc_full:
+.Ltco_full:
     movq %rbx, %rdi
     leaq .Lfree_timer_obj(%rip), %rsi
     call .Lobj_release
     movq $-ERR_EAGAIN, %rax
-    jmp .Ltc_ret
-.Ltc_nomem:
+    jmp .Ltco_ret
+.Ltco_nomem:
     movq $-ERR_ENOMEM, %rax
-.Ltc_ret:
+.Ltco_ret:
+    popq %r15
+    popq %r14
     popq %r13
     popq %r12
     popq %rbx
     ret
-.Ltc_einval:
+.Ltco_einval:
     movq $-ERR_EINVAL, %rax
     ret
-.size lang_rt_timer_create, .-lang_rt_timer_create
+.size lang_rt_timer_create_owned, .-lang_rt_timer_create_owned
 
 /* int64_t lang_rt_timer_arm(int64_t timer, int64_t delay_ns) */
 .globl lang_rt_timer_arm
@@ -9212,6 +12870,9 @@ lang_rt_timer_cancel:
 .Ltcn_ok:
     leaq lang_rt_sched_lock(%rip), %rdi
     call .Lspin_unlock
+    leaq TIMER_STATE(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
     xorl %r13d, %r13d
     jmp .Ltcn_release
 .Ltcn_bad:
@@ -9262,6 +12923,9 @@ lang_rt_timer_destroy:
     movl $TIMER_DESTROYED, TIMER_STATE(%rbx)
     leaq lang_rt_sched_lock(%rip), %rdi
     call .Lspin_unlock
+    leaq TIMER_STATE(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
     movq %r12, %rdi
     leaq lang_rt_timer_handles(%rip), %rsi
     movq %rbx, %rdx
@@ -9271,6 +12935,12 @@ lang_rt_timer_destroy:
     movq %rbx, %rdi
     leaq .Lfree_timer_obj(%rip), %rsi
     call .Lobj_release         /* table reference */
+    movq TIMER_DTOR(%rbx), %rax
+    testq %rax, %rax
+    jz .Ltd_dtor_done
+    movq TIMER_ARG(%rbx), %rdi
+    call *%rax
+.Ltd_dtor_done:
     xorl %r13d, %r13d
     jmp .Ltd_release_op
 .Ltd_bad:
@@ -9298,6 +12968,149 @@ lang_rt_timer_destroy:
     popq %rbx
     ret
 .size lang_rt_timer_destroy, .-lang_rt_timer_destroy
+
+/* Shared wait/close helper.
+ * rdi=handle, rsi=timeout_ns (<0 infinite), edx=mode (0 join, 1 close).
+ * Join waits until the timer is idle (not armed/running); close also
+ * destroys an idle timer, unlinks its handle, and invokes its owned-arg
+ * destructor.  Returns 0, -EINVAL for stale/destroyed handles, -ETIMEDOUT
+ * for timed joins, or another negative errno. */
+.Ltimer_wait_common:
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $16, %rsp
+    movq %rdi, %r12           /* handle */
+    movq %rsi, %r13           /* raw timeout */
+    movl %edx, %r14d          /* mode */
+    leaq lang_rt_timer_handles(%rip), %rsi
+    call .Lhandle_acquire
+    testq %rax, %rax
+    jz .Ltw_invalid
+    movq %rax, %rbx
+    movq %r13, %rdi
+    call .Ltimeout_deadline
+    testq %rax, %rax
+    js .Ltw_badtime
+    movq %rax, %r13           /* absolute deadline */
+.Ltw_loop:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_lock
+    movl TIMER_STATE(%rbx), %eax
+    cmpl $TIMER_DESTROYED, %eax
+    je .Ltw_destroyed
+    cmpl $TIMER_IDLE, %eax
+    je .Ltw_idle
+    movl %eax, %r15d          /* expected state for futex wait */
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    leaq TIMER_STATE(%rbx), %rdi
+    movl %r15d, %esi
+    movq %r13, %rdx
+    xorl %ecx, %ecx
+    testl %r14d, %r14d
+    jnz .Ltw_wait_ready
+    movl $1, %ecx             /* public joins are cancellation points */
+.Ltw_wait_ready:
+    call .Lwait_deadline
+    testq %rax, %rax
+    js .Ltw_wait_error
+    jmp .Ltw_loop
+.Ltw_wait_error:
+    movq %rax, 0(%rsp)
+    jmp .Ltw_release_error
+.Ltw_destroyed:
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    movq $-ERR_EINVAL, 0(%rsp)
+    jmp .Ltw_release_error
+.Ltw_idle:
+    testl %r14d, %r14d
+    jnz .Ltw_close
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    xorl %eax, %eax
+    jmp .Ltw_release_ok
+.Ltw_close:
+    movl $TIMER_DESTROYED, TIMER_STATE(%rbx)
+    leaq lang_rt_sched_lock(%rip), %rdi
+    call .Lspin_unlock
+    leaq TIMER_STATE(%rbx), %rdi
+    movl $0x7fffffff, %esi
+    call lang_rt_futex_wake
+    movq %r12, %rdi
+    leaq lang_rt_timer_handles(%rip), %rsi
+    movq %rbx, %rdx
+    call .Lhandle_unlink
+    testq %rax, %rax
+    jnz .Ltw_unlink_fail
+    movq %rbx, %rdi
+    leaq .Lfree_timer_obj(%rip), %rsi
+    call .Lobj_release         /* table reference */
+    movq TIMER_DTOR(%rbx), %rax
+    testq %rax, %rax
+    jz .Ltw_close_done
+    movq TIMER_ARG(%rbx), %rdi
+    call *%rax
+.Ltw_close_done:
+    xorl %eax, %eax
+    jmp .Ltw_release_ok
+.Ltw_unlink_fail:
+    movq $-ERR_EINVAL, 0(%rsp)
+    jmp .Ltw_release_error
+.Ltw_badtime:
+    movq %rax, 0(%rsp)
+    jmp .Ltw_release_error
+.Ltw_release_ok:
+    movq %rbx, %rdi
+    leaq .Lfree_timer_obj(%rip), %rsi
+    call .Lobj_release         /* operation reference */
+    xorl %eax, %eax
+    jmp .Ltw_done
+.Ltw_release_error:
+    movq %rbx, %rdi
+    leaq .Lfree_timer_obj(%rip), %rsi
+    call .Lobj_release         /* operation reference */
+    movq 0(%rsp), %rax
+    jmp .Ltw_done
+.Ltw_invalid:
+    movq $-ERR_EINVAL, %rax
+.Ltw_done:
+    addq $16, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    ret
+
+/* int64_t lang_rt_timer_join(int64_t timer) */
+.globl lang_rt_timer_join
+.type lang_rt_timer_join, @function
+lang_rt_timer_join:
+    movq $-1, %rsi
+    xorl %edx, %edx
+    jmp .Ltimer_wait_common
+.size lang_rt_timer_join, .-lang_rt_timer_join
+
+/* int64_t lang_rt_timer_join_timeout(int64_t timer, int64_t timeout_ns) */
+.globl lang_rt_timer_join_timeout
+.type lang_rt_timer_join_timeout, @function
+lang_rt_timer_join_timeout:
+    xorl %edx, %edx
+    jmp .Ltimer_wait_common
+.size lang_rt_timer_join_timeout, .-lang_rt_timer_join_timeout
+
+/* int64_t lang_rt_timer_close(int64_t timer) */
+.globl lang_rt_timer_close
+.type lang_rt_timer_close, @function
+lang_rt_timer_close:
+    movq $-1, %rsi
+    movl $1, %edx
+    jmp .Ltimer_wait_common
+.size lang_rt_timer_close, .-lang_rt_timer_close
 
 /* Non-executable stack note for GNU ld. */
 .section .note.GNU-stack,"",@progbits

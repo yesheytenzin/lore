@@ -1,0 +1,6 @@
+lang help - show top-level or command help
+
+usage: lang help [command]
+
+options:
+  --help, -h   show top-level help when used as `lang --help`

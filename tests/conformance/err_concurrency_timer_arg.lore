@@ -1,0 +1,9 @@
+// test: timer callback arguments must satisfy Send and be non-void
+// expect-error: E0200
+fn target(x: view i32) -> void {
+}
+fn main() -> i32 {
+  i32 v = 1;
+  Timer t = timer target(&v);
+  return 0;
+}

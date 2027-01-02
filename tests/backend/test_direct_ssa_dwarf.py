@@ -98,6 +98,7 @@ def compile_direct_harness(tmp: Path) -> Path:
     cc = os.environ.get("CC", "cc")
     out = tmp / "direct_harness"
     sources = [DIRECT_HARNESS, SRC / "backend" / "direct_x64.c",
+               SRC / "backend" / "vector_loop.c",
                SRC / "backend" / "dwarf_line.c",
                SRC / "backend" / "dwarf_info.c",
                SRC / "backend" / "size_pass.c"]
@@ -921,6 +922,168 @@ def main() -> int:
         check(dpr.returncode == 101 and dpr.stdout == "2\n",
               f"dynamic bounds trap regressed: rc={dpr.returncode} "
               f"out={dpr.stdout!r} err={dpr.stderr!r}")
+
+        # 7f. Direct x86-64 consumes the shared range-proof flags at -O0 in
+        #     both SSA and stack/vector lowering: branch-refined loop
+        #     assertions/contracts, induction-array bounds, signed
+        #     power-of-two multiply strength reduction, deterministic
+        #     receipts, and fail-closed dynamic traps with backtrace parity.
+        direct_proof_src = tmpd / "direct_proof.lore"
+        direct_proof_src.write_text(
+            "fn work() -> i32 {\n"
+            "  i32 s = 0;\n"
+            "  i32 i = 0;\n"
+            "  while i < 4 {\n"
+            "    s = s + i;\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  assert(i == 4);\n"
+            "  unchecked \"loop\" requires i == 4 { i32 z = i; }\n"
+            "  i32[4] a = [1, 2, 3, 4];\n"
+            "  i32 t = 0;\n"
+            "  i32 j = 0;\n"
+            "  while j < 4 {\n"
+            "    t = t + a[j];\n"
+            "    j = j + 1;\n"
+            "  }\n"
+            "  assert(i == 4);\n"
+            "  return s + t;\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "  print_i32(work()); print_nl();\n"
+            "  return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        dp1 = tmpd / "direct_proof1"
+        dp2 = tmpd / "direct_proof2"
+        dpr1 = run([str(harness), "emit-exe-stats", str(direct_proof_src),
+                    str(dp1), "0"])
+        dpr2 = run([str(harness), "emit-exe-stats", str(direct_proof_src),
+                    str(dp2), "0"])
+        check(dpr1.returncode == 0, f"direct proof emit failed: {dpr1.stderr!r}")
+        check(dpr2.returncode == 0 and dpr1.stdout == dpr2.stdout and
+              dp1.read_bytes() == dp2.read_bytes(),
+              "direct proof output/stats not deterministic")
+        dstat = parse_kv(dpr1.stdout)
+        check(dstat.get("proof_checks_elided", 0) >= 6,
+              f"direct x64 shared proof receipts too low: {dstat}")
+        os.chmod(dp1, 0o755)
+        dppr = run([str(dp1)])
+        check(dppr.returncode == 0 and dppr.stdout == "16\n",
+              f"direct proof run mismatch: rc={dppr.returncode} "
+              f"out={dppr.stdout!r} err={dppr.stderr!r}")
+
+        vec_proof_src = tmpd / "direct_vec_proof.lore"
+        vec_proof_src.write_text(
+            "fn vf() -> i32 {\n"
+            "  i32[4] a = [0, 0, 0, 0];\n"
+            "  i32[4] b = [1, 2, 3, 4];\n"
+            "  i32 i = 0;\n"
+            "  while i < 4 { a[i] = b[i]; i = i + 1; }\n"
+            "  assert(i == 4);\n"
+            "  unchecked \"loop\" requires i == 4 { i32 z = i; }\n"
+            "  return a[2];\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "  print_i32(vf()); print_nl();\n"
+            "  return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        vp = tmpd / "direct_vec_proof"
+        vrp = run([str(harness), "emit-exe-stats", str(vec_proof_src),
+                   str(vp), "0"])
+        check(vrp.returncode == 0, f"vector proof emit failed: {vrp.stderr!r}")
+        vstat = parse_kv(vrp.stdout)
+        check(vstat.get("loops_vectorized", 0) >= 1 and
+              vstat.get("proof_checks_elided", 0) >= 3,
+              f"stack/vector shared proof receipts too low: {vstat}")
+        os.chmod(vp, 0o755)
+        vpr = run([str(vp)])
+        check(vpr.returncode == 0 and vpr.stdout == "3\n",
+              f"vector proof run mismatch: rc={vpr.returncode} "
+              f"out={vpr.stdout!r} err={vpr.stderr!r}")
+
+        mul_proof_src = tmpd / "direct_mul_proof.lore"
+        mul_proof_src.write_text(
+            "fn mul_loop() -> i32 {\n"
+            "  i32 s = 0;\n"
+            "  i32 i = 0;\n"
+            "  while i < 4 {\n"
+            "    s = s + i * 2;\n"
+            "    i = i + 1;\n"
+            "  }\n"
+            "  return s;\n"
+            "}\n"
+            "fn main() -> i32 {\n"
+            "  print_i32(mul_loop()); print_nl();\n"
+            "  return 0;\n"
+            "}\n",
+            encoding="utf-8",
+        )
+        mp = tmpd / "direct_mul_proof"
+        mrp = run([str(harness), "emit-exe-stats", str(mul_proof_src),
+                   str(mp), "0"])
+        check(mrp.returncode == 0, f"mul proof emit failed: {mrp.stderr!r}")
+        mstat = parse_kv(mrp.stdout)
+        check(mstat.get("proof_checks_elided", 0) >= 2,
+              f"shared induction multiply proof receipt missing: {mstat}")
+        masm = run([str(harness), "emit-asm", str(mul_proof_src), "0"])
+        check(masm.returncode == 0 and "imul" not in masm.stdout and
+              "shll $1" in masm.stdout,
+              "shared range proof did not strength-reduce signed multiply")
+        os.chmod(mp, 0o755)
+        mpr = run([str(mp)])
+        check(mpr.returncode == 0 and mpr.stdout == "12\n",
+              f"mul proof run mismatch: rc={mpr.returncode} "
+              f"out={mpr.stdout!r} err={mpr.stderr!r}")
+
+        trap_cases = [
+            ("contract_fail",
+             "fn contract_fail(x: i32) -> i32\n  requires x > 0\n"
+             "{ return x; }\n",
+             "contract_fail(0)", 101, "R0004", "at contract_fail"),
+            ("assert_fail",
+             "fn assert_fail(x: i32) -> i32 { assert(x > 0); return x; }\n",
+             "assert_fail(0)", 1, "assertion failed", "at assert_fail"),
+            ("bounds_fail",
+             "fn bounds_fail(i: i32) -> i32 {\n"
+             "  i32[3] a = [1, 2, 3];\n  return a[i];\n}\n",
+             "bounds_fail(5)", 101, "R0001", "at bounds_fail"),
+            ("mul_fail",
+             "fn mul_fail(x: i32) -> i32 { return x * 2; }\n",
+             "mul_fail(2147483647)", 101, "R0002", "at mul_fail"),
+        ]
+        for name, decl, call, want_rc, needle, frame in trap_cases:
+            tsrc = tmpd / f"{name}.lore"
+            tsrc.write_text(
+                decl +
+                "fn main() -> i32 {\n"
+                f"  if {call} == 0 {{ return 1; }}\n"
+                "  return 0;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            t0 = tmpd / f"{name}_o0"
+            t1 = tmpd / f"{name}_o1"
+            r0 = run([str(LANG), "build", "-O0", str(tsrc), "-o", str(t0)])
+            check(r0.returncode == 0, f"{name} -O0 build failed: {r0.stderr!r}")
+            r1 = run([str(LANG), "build", "-O1", str(tsrc), "-o", str(t1)])
+            check(r1.returncode == 0, f"{name} -O1 build failed: {r1.stderr!r}")
+            os.chmod(t0, 0o755)
+            os.chmod(t1, 0o755)
+            p0 = run([str(t0)])
+            p1 = run([str(t1)])
+            for label, pr in (("-O0", p0), ("-O1", p1)):
+                check(pr.returncode == want_rc and pr.stdout == "" and
+                      needle in pr.stderr and frame in pr.stderr,
+                      f"{name} {label} trap/backtrace mismatch: "
+                      f"rc={pr.returncode} out={pr.stdout!r} "
+                      f"err={pr.stderr!r}")
+            check(p0.stderr == p1.stderr,
+                  f"{name} trap/backtrace not preserved across -O0/-O1: "
+                  f"{p0.stderr!r} vs {p1.stderr!r}")
 
         # 8. Runtime allocator hardening: a synthetic executable calls
         #    __lang_rt_alloc with a size that wraps the +7/-8 alignment

@@ -46,10 +46,9 @@ class TreeSitterPackageTests(unittest.TestCase):
         for kw in lexer:
             self.assertRegex(grammar_body, r"""['"]%s['"]""" % kw)
 
-    def test_grammar_js_parses_when_node_available(self):
+    def test_grammar_js_parses(self):
         node = shutil.which("node")
-        if node is None:
-            self.skipTest("node not available")
+        self.assertIsNotNone(node, "node is required to validate grammar JS (no skip policy)")
         res = subprocess.run(
             [node, "--check", GRAMMAR], capture_output=True, text=True
         )

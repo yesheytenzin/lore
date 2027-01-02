@@ -1,0 +1,4 @@
+// test: function pointer types are rejected in extern declarations
+// expect-error: E0200
+extern "C" fn cb(f: fn(i32) -> i32) -> i32;
+fn main() -> i32 { return 0; }

@@ -1,0 +1,46 @@
+// RISC-V 64 emulator ABI fixture for non-capturing function values.
+// Uses only the RV64I direct-backend scalar/str subset (no f64/aggregates).
+// expect-exit: 0
+fn inc(x: i32) -> i32 { return x + 1; }
+fn dbl(x: i32) -> i32 { return x * 2; }
+fn choose(b: bool) -> fn(i32) -> i32 {
+  if b { return inc; }
+  return dbl;
+}
+fn pick() -> fn(i32) -> i32 { return inc; }
+fn id[T](x: T) -> T { return x; }
+fn touch(x: i32) { print_str("v"); print_nl(); }
+
+fn wide(a: i32, s: str, b: bool, q: i64, w: u32, z: u64, p: i32,
+        t: i32) -> i32 {
+  if b && q == -3i64 && w == 9u32 && z == 4u64 && p == 5 && t == 6 {
+    print_str(s);
+    return a;
+  }
+  return -1;
+}
+
+const CF: fn(i32) -> i32 = inc;
+global GF: fn(i32) -> i32 = dbl;
+
+fn main() -> i32 {
+  fn(i32) -> i32 f = inc;
+  print_i32(f(2)); print_nl();
+  fn(i32) -> i32 g = f;
+  print_i32(g(10)); print_nl();
+  fn(i32) -> i32 c = choose(false);
+  print_i32(c(7)); print_nl();
+  print_i32(pick()(4)); print_nl();
+  fn(i32) -> i32 gid = id;
+  print_i32(gid(5)); print_nl();
+  fn(i32) -> i32 g2 = id;
+  print_i32(g2(6)); print_nl();
+  fn(i32) nv = touch;
+  nv(9);
+  print_i32(CF(4)); print_nl();
+  print_i32(GF(6)); print_nl();
+  fn(i32, str, bool, i64, u32, u64, i32, i32) -> i32 w = wide;
+  print_i32(w(42, "wide", true, -3i64, 9u32, 4u64, 5, 6));
+  print_nl();
+  return 0;
+}

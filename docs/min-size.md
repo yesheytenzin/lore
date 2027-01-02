@@ -357,7 +357,19 @@ descriptor pointers become ABS64 relocations, and `_start` is the GC root.
 `size_pass_run()` drives GC, ICF/constant merging and compact layout; the
 direct writer emits a compatible stripped `ET_EXEC` from the result (code +
 rodata in the R+X segment, page-aligned R+W data, no debug/unwind/section
-header table) and reports `DirectX64SizeStats`.  `lang build --min-size`
+header table) and reports `DirectX64SizeStats`.  In the size profile,
+immutable string descriptors (`{data pointer, length}`) are emitted in
+`RODATA` rather than `DATA`, so read-only-only programs need no R+W page; the
+writer also aligns the common R+X file base to the largest code/rodata section
+alignment so each size-pass item keeps its required alignment.  For
+`benchmarks/runtime/hello/lang/main.lore`, `lang build --min-size` now emits
+248 bytes: `output_code_bytes=91`, `output_rodata_bytes=22`,
+`output_data_bytes=0`, `output_payload_bytes=113`, `output_image_bytes=120`
+(7 bytes layout padding), ELF header + one 56-byte R+X `PT_LOAD` header (120
+bytes) and 8 bytes of file-base alignment to 0x80, with entry `0x400080`.
+Previously the 16-byte descriptor stayed writable, forcing a second
+page-aligned R+W `PT_LOAD` at `0x1000` and a 4112-byte file (two PT_LOADs:
+`0x111` bytes R+X plus 16-byte R+W).  `lang build --min-size`
 (and `--emit=elf`) uses this path; `lang build --min-size --emit=obj` uses the
 IR pass plus per-function/per-constant object sections so link-time
 `--gc-sections` / `--icf` / `--min-size` can collect/fold them individually.
@@ -384,7 +396,10 @@ counts, and `DirectX64SizeStats` provides the native section-level report.
 - `tests/backend/test_min_size.py` – compiles and runs the unit harness and
   end-to-end driver with the project's strict warnings-as-errors flags, then
   asserts reported reductions, smaller assembly/executable output, identical
-  program stdout/exit status, and deterministic output.
+  program stdout/exit status, deterministic output, and a freestanding
+  `hello --min-size` regression: `<= 4096` bytes, one R+X `PT_LOAD`, zero
+  writable data bytes, non-empty RODATA/byte receipt, identical rebuild bytes,
+  and `hello\n` output/exit status.
 
 Run:
 
@@ -445,7 +460,10 @@ python3 tests/backend/test_min_size.py
   identity folds (`+0`, `-1` masks, `x^x`/`x-x`, `*0`/`*1`, `/1`, `%1`,
   shift-by-0), and
   `loops_vectorized` / `vector_packed_elements` / `vector_tail_elements` /
-  `vector_loop_bytes` for safe SSE2 packed loop vectorization documented in
+  `vector_loop_bytes`, AVX2 dispatch `vector_avx2_loops` /
+  `vector_avx2_packed_elements` / `vector_avx2_loop_bytes`, and integer
+  min/max reduction `vector_reduction_loops` / `vector_reduction_elements`)
+  for safe packed loop vectorization/reductions documented in
   `docs/vectorize.md`), and
   direct objects plus `lang link --gc-sections` /
   `--icf` / `--min-size` provide per-function/per-constant link-time

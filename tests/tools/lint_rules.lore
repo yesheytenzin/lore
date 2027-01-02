@@ -1,0 +1,29 @@
+@deprecated(replacement)
+fn old_api(x: i32) -> i32 {
+    i32 stale = x;
+    return x;
+}
+
+fn replacement(x: i32) -> i32 {
+    return x;
+}
+
+fn effect(x: i32) -> i32 {
+    return x;
+}
+
+fn helper(x: i32, unused_param: i32) -> i32 {
+    i32 pure_unused = x + 1;
+    i32 impure_unused = effect(x);
+    if x > 0 {
+        return old_api(x);
+        i32 unreachable_local = 1;
+    }
+    return x;
+}
+
+fn main() -> i32 {
+    // @allow(W0102)
+    i32 hidden_unused = 1;
+    return helper(1, 2);
+}

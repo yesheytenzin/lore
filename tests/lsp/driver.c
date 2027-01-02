@@ -3,6 +3,7 @@
  * Default mode serves JSON-RPC on stdin/stdout. `--utf16-test` runs the
  * built-in UTF-16 conversion and single-message API self tests. */
 #include "lsp/lsp.h"
+#include "tools/fmt.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -17,6 +18,18 @@ static int check_utf16(const char *line, size_t len, uint32_t scalar_col,
             (unsigned)got, (unsigned)want);
     return 1;
   }
+  return 0;
+}
+
+static int cancel_now(void *ud) {
+  int *calls = (int *)ud;
+  (*calls)++;
+  return 1;
+}
+
+static int cancel_never(void *ud) {
+  int *calls = (int *)ud;
+  (*calls)++;
   return 0;
 }
 
@@ -59,6 +72,33 @@ static int run_self_tests(void) {
     failures++;
   }
   free(out);
+
+  const char *src = "fn f() -> i32 {\nreturn 1;\n}\n";
+  size_t run_len = 0;
+  int run_changed = 0;
+  int run_cancelled = 0;
+  int calls = 0;
+  char *canceled = lang_fmt_source_cancellable(
+      src, strlen(src), &run_len, &run_changed, &run_cancelled, cancel_now,
+      &calls);
+  if (canceled != NULL || run_cancelled != 1 || calls != 1) {
+    fprintf(stderr, "fmt cancellation test failed\n");
+    failures++;
+  }
+  free(canceled);
+  calls = 0;
+  run_len = 0;
+  run_changed = 0;
+  run_cancelled = 0;
+  char *formatted = lang_fmt_source_cancellable(
+      src, strlen(src), &run_len, &run_changed, &run_cancelled, cancel_never,
+      &calls);
+  if (formatted == NULL || run_cancelled != 0 || run_changed != 1 ||
+      calls == 0) {
+    fprintf(stderr, "fmt cancellation success-path test failed\n");
+    failures++;
+  }
+  free(formatted);
   return failures == 0 ? 0 : 1;
 }
 

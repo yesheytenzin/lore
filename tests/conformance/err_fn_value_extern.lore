@@ -1,0 +1,7 @@
+// test: extern C function cannot be used as a function value
+// expect-error: E0200
+extern "C" fn puts(s: str) -> i32;
+fn main() -> i32 {
+  fn(str) -> i32 f = puts;
+  return 0;
+}

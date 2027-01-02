@@ -1,0 +1,14 @@
+lang fix - deterministic codemods and formatting
+
+usage: lang fix [options] <file>...
+
+options:
+  --rule RULE       rule: unused-value, unused-local, unreachable,
+                    unused-import, redundant-cast, deprecated, lint,
+                    whitespace, format, or all
+  --check           report changes without writing
+  --apply, --write, -w
+  --json            print schema_version 1 JSON
+  --help, -h        show this help
+
+exit codes: 0 success, 1 findings/check difference, 2 usage error

@@ -8,7 +8,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 static int g_checks;
@@ -889,6 +892,609 @@ static void test_concurrent(void) {
   }
 }
 
+
+static uint64_t load_le64(const uint8_t *p) {
+  uint64_t v = 0;
+  unsigned i;
+  for (i = 0; i < 8u; i++) {
+    v |= ((uint64_t)p[i]) << (i * 8u);
+  }
+  return v;
+}
+
+static void test_torn_write_recovery(void) {
+  char dir[] = "/tmp/langstore-torn-XXXXXX";
+  Store *s = NULL;
+  char logpath[512];
+  uint8_t p1[100];
+  uint8_t p2[120];
+  uint8_t p3[80];
+  uint64_t k1 = 0;
+  uint64_t k2 = 0;
+  uint64_t k3 = 0;
+  uint64_t k4 = 0;
+  uint8_t *logbuf = NULL;
+  size_t loglen = 0;
+  size_t original_len;
+  StoreStats st;
+
+  fill_payload(p1, sizeof(p1), 501u);
+  fill_payload(p2, sizeof(p2), 502u);
+  fill_payload(p3, sizeof(p3), 503u);
+  CHECK_EQ_INT(make_dir(dir), 0);
+  CHECK_EQ_INT(join_path(logpath, sizeof(logpath), dir, "store.log"), 0);
+  CHECK_EQ_INT(store_open(&s, dir, 1), STORE_OK);
+  CHECK_EQ_INT(store_put(s, 1u, p1, sizeof(p1), &k1), STORE_OK);
+  CHECK_EQ_INT(store_put(s, 2u, p2, sizeof(p2), &k2), STORE_OK);
+  CHECK_EQ_INT(store_put(s, 3u, p3, sizeof(p3), &k3), STORE_OK);
+  store_close(s);
+  s = NULL;
+
+  /* Append the first 80 bytes of a valid record (header + partial payload)
+   * to simulate a torn write at the tail. */
+  CHECK_EQ_INT(read_file(logpath, &logbuf, &loglen), 0);
+  CHECK(loglen > 80u);
+  original_len = loglen;
+  CHECK_EQ_INT(append_file(logpath, logbuf + 16u, 80u), 0);
+  free(logbuf);
+  logbuf = NULL;
+  CHECK_EQ_INT(join_path(logpath, sizeof(logpath), dir, "store.log"), 0);
+
+  CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+  CHECK_EQ_INT(store_get_stats(s, &st), STORE_OK);
+  CHECK_EQ_U64(st.truncated_bytes, 80u);
+  CHECK_EQ_U64(st.live_entries, 3u);
+  CHECK_EQ_INT(store_has(s, k1), 1);
+  CHECK_EQ_INT(store_has(s, k2), 1);
+  CHECK_EQ_INT(store_has(s, k3), 1);
+  {
+    struct stat fst;
+    CHECK_EQ_INT(stat(logpath, &fst), 0);
+    CHECK_EQ_U64((uint64_t)fst.st_size, original_len);
+  }
+  /* The store remains writable and clean after truncation repair. */
+  CHECK_EQ_INT(store_put(s, 4u, p1, sizeof(p1), &k4), STORE_OK);
+  CHECK_EQ_U64(k4, k1);
+  store_close(s);
+  s = NULL;
+  CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+  CHECK_EQ_INT(store_get_stats(s, &st), STORE_OK);
+  CHECK_EQ_U64(st.truncated_bytes, 0u);
+  CHECK_EQ_INT(store_has(s, k1), 1);
+  CHECK_EQ_INT(store_has(s, k2), 1);
+  CHECK_EQ_INT(store_has(s, k3), 1);
+  store_close(s);
+
+  /* Header-only trailing fragment and a bad-record-magic tail are also
+   * truncated to the last valid boundary. */
+  CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+  store_close(s);
+  {
+    uint8_t frag[64];
+    memset(frag, 0, sizeof(frag));
+    memcpy(frag, "LSR1", 4);
+    frag[4] = 0;
+    frag[24] = 5; /* payload_len = 5, but no payload follows */
+    CHECK_EQ_INT(append_file(logpath, frag, sizeof(frag)), 0);
+    CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+    CHECK_EQ_INT(store_get_stats(s, &st), STORE_OK);
+    CHECK_EQ_U64(st.truncated_bytes, sizeof(frag));
+    CHECK_EQ_INT(store_has(s, k1), 1);
+    store_close(s);
+  }
+
+  /* A record with a nonzero reserved field is rejected as malformed. */
+  CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+  store_close(s);
+  {
+    uint8_t hdr[64];
+    memset(hdr, 0, sizeof(hdr));
+    memcpy(hdr, "LSR1", 4);
+    hdr[12] = 1; /* reserved field must be zero */
+    CHECK_EQ_INT(append_file(logpath, hdr, sizeof(hdr)), 0);
+    CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+    CHECK_EQ_INT(store_get_stats(s, &st), STORE_OK);
+    CHECK_EQ_U64(st.truncated_bytes, sizeof(hdr));
+    CHECK_EQ_INT(store_put(s, 7u, p2, sizeof(p2), &k4), STORE_OK);
+    CHECK_EQ_U64(k4, k2);
+    store_close(s);
+  }
+  rm_rf(dir);
+}
+
+static void test_index_validation_and_order(void) {
+  char dir[] = "/tmp/langstore-idx-XXXXXX";
+  char logpath[512];
+  char idxpath[512];
+  Store *s = NULL;
+  uint8_t payloads[24][40];
+  uint64_t keys[24];
+  uint32_t i;
+  StoreStats st;
+  uint8_t *idx = NULL;
+  size_t idxlen = 0;
+
+  CHECK_EQ_INT(make_dir(dir), 0);
+  CHECK_EQ_INT(join_path(logpath, sizeof(logpath), dir, "store.log"), 0);
+  CHECK_EQ_INT(join_path(idxpath, sizeof(idxpath), dir, "store.idx"), 0);
+  CHECK_EQ_INT(store_open(&s, dir, 1), STORE_OK);
+  for (i = 0; i < 24u; i++) {
+    fill_payload(payloads[i], sizeof(payloads[i]), 700u + i);
+    CHECK_EQ_INT(store_put(s, i + 1u, payloads[i], sizeof(payloads[i]),
+                           &keys[i]),
+                 STORE_OK);
+  }
+  store_close(s);
+  s = NULL;
+
+  /* Index entries are strictly sorted by key, independent of insert order. */
+  CHECK_EQ_INT(read_file(idxpath, &idx, &idxlen), 0);
+  CHECK_EQ_U64(idxlen, 32u + 24u * 64u);
+  {
+    uint64_t prev = 0;
+    for (i = 0; i < 24u; i++) {
+      uint64_t key = load_le64(idx + 32u + (size_t)i * 64u);
+      if (i > 0u) {
+        CHECK(key > prev);
+      }
+      prev = key;
+    }
+  }
+  free(idx);
+  idx = NULL;
+
+  /* A valid index is loaded and verified (payload hashes checked). */
+  CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+  CHECK_EQ_INT(store_get_stats(s, &st), STORE_OK);
+  CHECK_EQ_U64(st.index_loads, 1u);
+  CHECK_EQ_U64(st.index_rebuilds, 0u);
+  CHECK_EQ_U64(st.live_entries, 24u);
+  CHECK_EQ_U64(st.index_bytes, 32u + 24u * 64u);
+  store_close(s);
+  s = NULL;
+
+  /* Swapping two index entries breaks strict key order: index rejected and
+   * rebuilt from the log; no entries are lost. */
+  CHECK_EQ_INT(read_file(idxpath, &idx, &idxlen), 0);
+  {
+    uint8_t tmp[64];
+    memcpy(tmp, idx + 32u, 64u);
+    memcpy(idx + 32u, idx + 32u + 2u * 64u, 64u);
+    memcpy(idx + 32u + 2u * 64u, tmp, 64u);
+  }
+  CHECK_EQ_INT(write_file(idxpath, idx, idxlen), 0);
+  free(idx);
+  idx = NULL;
+  CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+  CHECK_EQ_INT(store_get_stats(s, &st), STORE_OK);
+  CHECK_EQ_U64(st.index_loads, 0u);
+  CHECK_EQ_U64(st.index_rebuilds, 1u);
+  CHECK_EQ_U64(st.live_entries, 24u);
+  CHECK_EQ_INT(store_has(s, keys[0]), 1);
+  CHECK_EQ_INT(store_has(s, keys[23]), 1);
+  store_close(s);
+  s = NULL;
+
+  /* Tampering with an index key while keeping order valid also fails record
+   * header verification and falls back to a full scan. */
+  CHECK_EQ_INT(read_file(idxpath, &idx, &idxlen), 0);
+  idx[32u + 8u] ^= 0x01u; /* corrupt low byte of first key */
+  CHECK_EQ_INT(write_file(idxpath, idx, idxlen), 0);
+  CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+  CHECK_EQ_INT(store_get_stats(s, &st), STORE_OK);
+  CHECK_EQ_U64(st.index_loads, 0u);
+  CHECK_EQ_U64(st.index_rebuilds, 1u);
+  CHECK_EQ_U64(st.live_entries, 24u);
+  store_close(s);
+  s = NULL;
+  free(idx);
+  idx = NULL;
+
+  /* Bit-flip a payload while the index is valid: the index entry must not be
+   * trusted; full rescan skips the corrupt record (recomputed as absent). */
+  {
+    uint8_t *log = NULL;
+    size_t loglen = 0;
+    uint64_t victim = keys[23]; /* last record in insertion order */
+    CHECK_EQ_INT(read_file(logpath, &log, &loglen), 0);
+    CHECK(loglen > 0);
+    log[loglen - 1u] ^= 0x40u;
+    CHECK_EQ_INT(write_file(logpath, log, loglen), 0);
+    free(log);
+    CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+    CHECK_EQ_INT(store_get_stats(s, &st), STORE_OK);
+    CHECK_EQ_U64(st.index_loads, 0u);
+    CHECK_EQ_U64(st.index_rebuilds, 1u);
+    CHECK(st.corrupt_records >= 1u);
+    CHECK_EQ_U64(st.live_entries, 23u);
+    CHECK_EQ_INT(store_has(s, victim), 0);
+    {
+      void *out = NULL;
+      size_t outlen = 0;
+      uint32_t kind = 0;
+      CHECK_EQ_INT(store_get(s, victim, &kind, &out, &outlen), 0);
+      free(out);
+    }
+    CHECK_EQ_INT(store_has(s, keys[9]), 1);
+    CHECK_EQ_INT(store_compact(s), STORE_OK);
+    CHECK_EQ_INT(store_get_stats(s, &st), STORE_OK);
+    CHECK_EQ_U64(st.compactions, 1u);
+    CHECK_EQ_U64(st.live_entries, 23u);
+    store_close(s);
+  }
+  rm_rf(dir);
+}
+
+static void test_deterministic_layout(void) {
+  char dir1[] = "/tmp/langstore-det1-XXXXXX";
+  char dir2[] = "/tmp/langstore-det2-XXXXXX";
+  char *dirs[2] = {dir1, dir2};
+  int d;
+  uint8_t payloads[16][50];
+  uint32_t i;
+
+  for (i = 0; i < 16u; i++) {
+    fill_payload(payloads[i], sizeof(payloads[i]), 900u + i);
+  }
+  for (d = 0; d < 2; d++) {
+    Store *s = NULL;
+    uint64_t keys[16];
+    CHECK_EQ_INT(make_dir(dirs[d]), 0);
+    CHECK_EQ_INT(store_open(&s, dirs[d], 1), STORE_OK);
+    for (i = 0; i < 16u; i++) {
+      CHECK_EQ_INT(store_put(s, i + 1u, payloads[i], sizeof(payloads[i]),
+                             &keys[i]),
+                   STORE_OK);
+    }
+    CHECK_EQ_INT(store_remove(s, keys[3]), 1);
+    CHECK_EQ_INT(store_put(s, 1u, payloads[0], sizeof(payloads[0]), &keys[0]),
+                 STORE_OK);
+    CHECK_EQ_INT(store_compact(s), STORE_OK);
+    store_close(s);
+  }
+  {
+    char p1[512];
+    char p2[512];
+    uint8_t *b1 = NULL;
+    uint8_t *b2 = NULL;
+    size_t l1 = 0;
+    size_t l2 = 0;
+    CHECK_EQ_INT(join_path(p1, sizeof(p1), dir1, "store.log"), 0);
+    CHECK_EQ_INT(join_path(p2, sizeof(p2), dir2, "store.log"), 0);
+    CHECK_EQ_INT(read_file(p1, &b1, &l1), 0);
+    CHECK_EQ_INT(read_file(p2, &b2, &l2), 0);
+    CHECK_EQ_U64(l1, l2);
+    CHECK(l1 > 0u && memcmp(b1, b2, l1) == 0);
+    free(b1);
+    free(b2);
+    CHECK_EQ_INT(join_path(p1, sizeof(p1), dir1, "store.idx"), 0);
+    CHECK_EQ_INT(join_path(p2, sizeof(p2), dir2, "store.idx"), 0);
+    CHECK_EQ_INT(read_file(p1, &b1, &l1), 0);
+    CHECK_EQ_INT(read_file(p2, &b2, &l2), 0);
+    CHECK_EQ_U64(l1, l2);
+    CHECK(l1 > 0u && memcmp(b1, b2, l1) == 0);
+    free(b1);
+    free(b2);
+  }
+  rm_rf(dir1);
+  rm_rf(dir2);
+}
+
+static void test_stale_temps_and_locks(void) {
+  char dir[] = "/tmp/langstore-stale-XXXXXX";
+  char path[512];
+  Store *s = NULL;
+  uint64_t key = 0;
+
+  CHECK_EQ_INT(make_dir(dir), 0);
+  CHECK_EQ_INT(store_open(&s, dir, 1), STORE_OK);
+  CHECK_EQ_INT(store_put(s, 1u, "stale", 5u, &key), STORE_OK);
+  store_close(s);
+  s = NULL;
+
+  /* Stale temp files and lock contents are cleaned up on open. */
+  CHECK_EQ_INT(join_path(path, sizeof(path), dir, "store.log.tmp.123.1"), 0);
+  CHECK_EQ_INT(write_file(path, (const uint8_t *)"partial", 7u), 0);
+  CHECK_EQ_INT(join_path(path, sizeof(path), dir, "store.idx.tmp.456.2"), 0);
+  CHECK_EQ_INT(write_file(path, (const uint8_t *)"partial", 7u), 0);
+  CHECK_EQ_INT(join_path(path, sizeof(path), dir, "lock"), 0);
+  CHECK_EQ_INT(write_file(path, (const uint8_t *)"999999 stale\n", 13u), 0);
+  CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+  CHECK_EQ_INT(store_has(s, key), 1);
+  store_close(s);
+  s = NULL;
+  CHECK_EQ_INT(join_path(path, sizeof(path), dir, "store.log.tmp.123.1"), 0);
+  CHECK(access(path, F_OK) != 0);
+  CHECK_EQ_INT(join_path(path, sizeof(path), dir, "store.idx.tmp.456.2"), 0);
+  CHECK(access(path, F_OK) != 0);
+
+  /* A child that holds flock and exits without unlocking leaves no stale
+   * lock (kernel releases flock on process death). */
+  {
+    pid_t pid = fork();
+    int status = 0;
+    CHECK(pid >= 0);
+    if (pid == 0) {
+      char lockpath[512];
+      int lfd;
+      if (join_path(lockpath, sizeof(lockpath), dir, "lock") != 0) {
+        _exit(2);
+      }
+      lfd = open(lockpath, O_RDWR);
+      if (lfd < 0 || flock(lfd, LOCK_EX) != 0) {
+        _exit(3);
+      }
+      _exit(0); /* no close/unlock: simulate crash while locked */
+    }
+    if (pid > 0) {
+      CHECK(waitpid(pid, &status, 0) == pid);
+      CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+    CHECK_EQ_INT(store_has(s, key), 1);
+    CHECK_EQ_INT(store_put(s, 2u, "after-stale", 11u, &key), STORE_OK);
+    store_close(s);
+    s = NULL;
+  }
+
+  /* Symlinked store.log/lock are rejected without touching the target. */
+  {
+    char dir2[] = "/tmp/langstore-sym-XXXXXX";
+    char target[512];
+    char linkpath[512];
+    CHECK_EQ_INT(make_dir(dir2), 0);
+    CHECK_EQ_INT(join_path(target, sizeof(target), dir2, "target"), 0);
+    CHECK_EQ_INT(write_file(target, (const uint8_t *)"untouched", 9u), 0);
+    CHECK_EQ_INT(join_path(linkpath, sizeof(linkpath), dir2, "lock"), 0);
+    CHECK(symlink(target, linkpath) == 0);
+    CHECK_EQ_INT(store_open(&s, dir2, 1), STORE_ERR_IO);
+    CHECK(s == NULL);
+    CHECK(unlink(linkpath) == 0);
+    CHECK_EQ_INT(join_path(linkpath, sizeof(linkpath), dir2, "store.log"), 0);
+    CHECK(symlink(target, linkpath) == 0);
+    CHECK_EQ_INT(store_open(&s, dir2, 1), STORE_ERR_IO);
+    CHECK(s == NULL);
+    {
+      uint8_t *buf = NULL;
+      size_t len = 0;
+      CHECK_EQ_INT(read_file(target, &buf, &len), 0);
+      CHECK_EQ_U64(len, 9u);
+      CHECK(memcmp(buf, "untouched", 9u) == 0);
+      free(buf);
+    }
+    rm_rf(dir2);
+  }
+  rm_rf(dir);
+}
+
+typedef struct {
+  Store *s;
+  uint64_t *stable_keys;
+  size_t n_stable;
+  uint32_t tid;
+  int iters;
+  int errors;
+} ReaderArg;
+
+static void *reader_thread_main(void *ud) {
+  ReaderArg *a = (ReaderArg *)ud;
+  size_t i;
+  for (i = 0; i < a->n_stable; i++) {
+    uint32_t kind = 0;
+    void *out = NULL;
+    size_t outlen = 0;
+    int r = store_get(a->s, a->stable_keys[i], &kind, &out, &outlen);
+    if (r != 1 || kind != (uint32_t)(i + 1u) || outlen != 48u) {
+      a->errors++;
+    } else {
+      uint8_t expect[48];
+      fill_payload(expect, sizeof(expect), 1200u + (uint32_t)i);
+      if (memcmp(out, expect, sizeof(expect)) != 0) {
+        a->errors++;
+      }
+    }
+    free(out);
+    if (store_has(a->s, a->stable_keys[i]) != 1) {
+      a->errors++;
+    }
+    {
+      StoreStats st;
+      if (store_get_stats(a->s, &st) != STORE_OK) {
+        a->errors++;
+      }
+    }
+  }
+  return NULL;
+}
+
+typedef struct {
+  Store *s;
+  int iters;
+  int errors;
+  uint64_t churn_key;
+  uint64_t removed_key;
+} WriterArg;
+
+static void *writer_thread_main(void *ud) {
+  WriterArg *a = (WriterArg *)ud;
+  int i;
+  for (i = 0; i < a->iters; i++) {
+    uint8_t payload[96];
+    uint64_t key = 0;
+    fill_payload(payload, sizeof(payload), 5000u + (uint32_t)i);
+    if (store_put(a->s, 77u, payload, sizeof(payload), &key) != STORE_OK) {
+      a->errors++;
+    }
+    if ((i % 7) == 3) {
+      if (store_remove(a->s, key) < 0) {
+        a->errors++;
+      }
+    }
+    if ((i % 11) == 5) {
+      if (store_compact(a->s) != STORE_OK) {
+        a->errors++;
+      }
+    }
+    {
+      uint8_t p2[48];
+      fill_payload(p2, sizeof(p2), 6500u);
+      if (store_put(a->s, 78u, p2, sizeof(p2), &a->churn_key) != STORE_OK) {
+        a->errors++;
+      }
+      if (store_remove(a->s, a->churn_key) < 0) {
+        a->errors++;
+      }
+    }
+  }
+  (void)a->removed_key;
+  return NULL;
+}
+
+static void test_concurrent_readers_writer(void) {
+  char dir[] = "/tmp/langstore-rw-XXXXXX";
+  Store *seed = NULL;
+  uint64_t stable[16];
+  uint32_t i;
+  pthread_t writers[1];
+  pthread_t readers[4];
+  ReaderArg rargs[4];
+  WriterArg warg;
+  Store *ws = NULL;
+  int t;
+  StoreStats st;
+  uint8_t *out = NULL;
+  size_t outlen = 0;
+  uint32_t kind = 0;
+
+  CHECK_EQ_INT(make_dir(dir), 0);
+  CHECK_EQ_INT(store_open(&seed, dir, 1), STORE_OK);
+  for (i = 0; i < 16u; i++) {
+    uint8_t payload[48];
+    fill_payload(payload, sizeof(payload), 1200u + i);
+    CHECK_EQ_INT(store_put(seed, i + 1u, payload, sizeof(payload),
+                           &stable[i]),
+                 STORE_OK);
+  }
+  store_close(seed);
+  seed = NULL;
+
+  CHECK_EQ_INT(store_open(&ws, dir, 0), STORE_OK);
+  memset(&warg, 0, sizeof(warg));
+  warg.s = ws;
+  warg.iters = 40;
+  for (t = 0; t < 4; t++) {
+    Store *rs = NULL;
+    CHECK_EQ_INT(store_open(&rs, dir, 0), STORE_OK);
+    memset(&rargs[t], 0, sizeof(rargs[t]));
+    rargs[t].s = rs;
+    rargs[t].stable_keys = stable;
+    rargs[t].n_stable = 16u;
+    rargs[t].tid = (uint32_t)t;
+    rargs[t].iters = 1;
+    CHECK_EQ_INT(pthread_create(&readers[t], NULL, reader_thread_main,
+                                &rargs[t]),
+                 0);
+  }
+  CHECK_EQ_INT(pthread_create(&writers[0], NULL, writer_thread_main, &warg), 0);
+  for (t = 0; t < 4; t++) {
+    (void)pthread_join(readers[t], NULL);
+    CHECK_EQ_INT(rargs[t].errors, 0);
+    store_close(rargs[t].s);
+  }
+  (void)pthread_join(writers[0], NULL);
+  CHECK_EQ_INT(warg.errors, 0);
+  for (i = 0; i < 16u; i++) {
+    CHECK_EQ_INT(store_get(ws, stable[i], &kind, (void **)&out, &outlen), 1);
+    CHECK(kind == i + 1u);
+    CHECK_EQ_U64(outlen, 48u);
+    free(out);
+    out = NULL;
+  }
+  CHECK_EQ_INT(store_get_stats(ws, &st), STORE_OK);
+  CHECK(st.live_entries >= 16u);
+  CHECK_EQ_U64(st.live_entries, 50u);
+  store_close(ws);
+  rm_rf(dir);
+}
+
+static void test_scale_receipt(void) {
+  enum { N = 256 };
+  char dir[] = "/tmp/langstore-scale-XXXXXX";
+  Store *s = NULL;
+  uint64_t *keys;
+  uint8_t payload[64];
+  uint32_t i;
+  StoreStats st;
+  struct rusage ru;
+  uint64_t expect_log;
+  uint64_t expect_idx;
+  uint64_t live = 0;
+
+  keys = (uint64_t *)calloc(N, sizeof(uint64_t));
+  CHECK(keys != NULL);
+  CHECK_EQ_INT(make_dir(dir), 0);
+  CHECK_EQ_INT(store_open(&s, dir, 1), STORE_OK);
+  for (i = 0; i < (uint32_t)N; i++) {
+    fill_payload(payload, sizeof(payload), 20000u + i);
+    CHECK_EQ_INT(store_put(s, 9u, payload, sizeof(payload), &keys[i]),
+                 STORE_OK);
+    live += sizeof(payload);
+  }
+  CHECK_EQ_U64(store_bytes(s), live);
+  CHECK_EQ_INT(store_compact(s), STORE_OK);
+  store_close(s);
+  s = NULL;
+
+  CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+  CHECK_EQ_INT(store_get_stats(s, &st), STORE_OK);
+  CHECK_EQ_U64(st.live_entries, (uint64_t)N);
+  CHECK_EQ_U64(st.live_bytes, live);
+  CHECK_EQ_U64(st.evictions, 0u);
+  CHECK_EQ_U64(st.compactions, 0u);
+  expect_log = 16u + (uint64_t)N * (64u + sizeof(payload));
+  expect_idx = 32u + (uint64_t)N * 64u;
+  CHECK_EQ_U64(st.log_bytes, expect_log);
+  CHECK_EQ_U64(st.index_bytes, expect_idx);
+
+  /* Deterministic sample lookups, then budget eviction at scale. */
+  for (i = 0; i < (uint32_t)N; i += 127u) {
+    void *out = NULL;
+    size_t outlen = 0;
+    uint32_t kind = 0;
+    CHECK_EQ_INT(store_get(s, keys[i], &kind, &out, &outlen), 1);
+    CHECK(kind == 9u);
+    CHECK_EQ_U64(outlen, sizeof(payload));
+    free(out);
+  }
+  CHECK_EQ_INT(store_set_budget(s, 4u * 1024u), STORE_OK);
+  CHECK_EQ_INT(store_get_stats(s, &st), STORE_OK);
+  CHECK(st.live_bytes <= 4u * 1024u);
+  CHECK(st.evictions >= (uint64_t)(N - 64));
+  CHECK_EQ_U64(store_bytes(s), st.live_bytes);
+  store_close(s);
+  s = NULL;
+
+  CHECK_EQ_INT(store_open(&s, dir, 0), STORE_OK);
+  CHECK_EQ_INT(store_get_stats(s, &st), STORE_OK);
+  CHECK(st.live_bytes <= 4u * 1024u);
+  CHECK_EQ_U64(st.live_entries, st.live_bytes / sizeof(payload));
+  store_close(s);
+
+  if (getrusage(RUSAGE_SELF, &ru) == 0) {
+    printf("store_scale: entries=%d log_bytes=%llu idx_bytes=%llu "
+           "peak_rss_kb=%ld\n",
+           N, (unsigned long long)expect_log,
+           (unsigned long long)expect_idx, (long)ru.ru_maxrss);
+  } else {
+    printf("store_scale: entries=%d log_bytes=%llu idx_bytes=%llu "
+           "peak_rss_kb=unavailable\n",
+           N, (unsigned long long)expect_log,
+           (unsigned long long)expect_idx);
+  }
+  free(keys);
+  rm_rf(dir);
+}
+
 int main(void) {
   test_roundtrip();
   test_dedupe_determinism();
@@ -897,6 +1503,12 @@ int main(void) {
   test_corruption_recovery();
   test_random_bytes();
   test_concurrent();
+  test_torn_write_recovery();
+  test_index_validation_and_order();
+  test_deterministic_layout();
+  test_stale_temps_and_locks();
+  test_concurrent_readers_writer();
+  test_scale_receipt();
 
   printf("test_store: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;

@@ -1,0 +1,16 @@
+fn branchy(n: i32, cold: bool) -> i32 {
+  defer { print_i32(9); print_nl(); }
+  i32 s = 0;
+  if cold {
+    print_i32(111); print_nl();
+    s = n / 0;
+  } else {
+    s = n + 1;
+  }
+  return s;
+}
+fn main() -> i32 {
+  print_i32(branchy(5, false)); print_nl();
+  print_i32(branchy(5, true)); print_nl();
+  return 0;
+}

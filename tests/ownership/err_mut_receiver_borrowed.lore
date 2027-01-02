@@ -1,0 +1,17 @@
+// expect-error: E0302
+// A `mut self` receiver conflicts with a live shared view of the same place.
+struct Counter { x: i32 }
+trait Bump { fn bump() -> i32; }
+impl Bump for Counter {
+  fn bump(mut self: Counter) -> i32 {
+    self.x = self.x + 1;
+    return self.x;
+  }
+}
+fn main() -> i32 {
+  Counter c = Counter(1);
+  view Counter v = &c;
+  print_i32(c.bump());
+  print_i32(v.x);
+  return 0;
+}

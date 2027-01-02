@@ -9,10 +9,15 @@
  *      content->result index so unchanged files are never re-parsed.
  */
 #include "driver/driver.h"
+#include "pkg/pkg.h"
 
 #include "check/ownership.h"
 #include "frontend/frontend.h"
+#include "frontend/iface.h"
+#include "frontend/precompiled.h"
 #include "frontend/loader.h"
+#include "query/qe.h"
+#include "frontend/par.h"
 #include "store/sha256.h"
 #include "store/store.h"
 
@@ -25,6 +30,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -32,6 +38,8 @@
 #define DRIVER_REC_VERSION 3u
 #define DRIVER_IDX_VERSION 1u
 #define DRIVER_CACHE_KIND 2u
+#define DRIVER_QE_KIND 1u
+#define DRIVER_QE_VERSION 1u
 #define DRIVER_STORE_SUBDIR ".lang/store"
 #define DRIVER_IDX_NAME "driver.idx"
 
@@ -89,6 +97,25 @@ static char *xstrdup(const char *s) {
     memcpy(p, s, n + 1u);
   }
   return p;
+}
+
+static int pwrite_all_fd(int fd, const void *buf, size_t len, off_t off) {
+  const unsigned char *p = (const unsigned char *)buf;
+  size_t done = 0;
+  while (done < len) {
+    ssize_t n = pwrite(fd, p + done, len - done, off + (off_t)done);
+    if (n < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return 0;
+    }
+    if (n == 0) {
+      return 0;
+    }
+    done += (size_t)n;
+  }
+  return 1;
 }
 
 static char *path_join(const char *a, const char *b) {
@@ -271,10 +298,6 @@ static void bb_bytes(ByteBuf *b, const void *data, size_t len) {
     memcpy(b->data + b->len, data, len);
   }
   b->len += len;
-}
-
-static void bb_str(ByteBuf *b, const char *s) {
-  bb_bytes(b, s, strlen(s));
 }
 
 static void bb_u32(ByteBuf *b, uint32_t v) {
@@ -579,6 +602,7 @@ typedef struct MemCache {
 } MemCache;
 
 static MemCache g_cache;
+static int g_no_cache = 0;
 static LangDriverStats g_stats;
 static int g_driver_init = 0;
 
@@ -628,11 +652,19 @@ static void memcache_put(CachedRec *rec) {
 typedef struct ManifestDep {
   char *name;
   char *path;
+  char *git;
+  char *ref_kind;
+  char *ref;
+  char *version_req; /* registry dependency SemVer requirement */
+  char *registry;    /* registry dependency name */
+  int workspace; /* { workspace = true } resolves by workspace member name */
 } ManifestDep;
 
 typedef struct Manifest {
   int present;
   int parsed_ok;
+  int is_workspace;
+  int symlink_policy; /* LANG_PKG_SYMLINK_REJECT/FOLLOW */
   char *entry; /* NULL when absent */
   ManifestDep *deps;
   size_t n_deps;
@@ -645,6 +677,11 @@ static void manifest_free(Manifest *m) {
   for (size_t i = 0; i < m->n_deps; i++) {
     free(m->deps[i].name);
     free(m->deps[i].path);
+    free(m->deps[i].git);
+    free(m->deps[i].ref_kind);
+    free(m->deps[i].ref);
+    free(m->deps[i].version_req);
+    free(m->deps[i].registry);
   }
   free(m->deps);
   m->deps = NULL;
@@ -652,7 +689,9 @@ static void manifest_free(Manifest *m) {
   m->cap_deps = 0;
 }
 
-static int manifest_add_dep(Manifest *m, char *name, char *path) {
+static int manifest_add_dep(Manifest *m, char *name, char *path, char *git,
+                            char *ref_kind, char *ref, char *version_req,
+                            char *registry, int workspace) {
   if (m->n_deps == m->cap_deps) {
     size_t ncap = m->cap_deps == 0 ? 8u : m->cap_deps * 2u;
     ManifestDep *nd =
@@ -665,6 +704,12 @@ static int manifest_add_dep(Manifest *m, char *name, char *path) {
   }
   m->deps[m->n_deps].name = name;
   m->deps[m->n_deps].path = path;
+  m->deps[m->n_deps].git = git;
+  m->deps[m->n_deps].ref_kind = ref_kind;
+  m->deps[m->n_deps].ref = ref;
+  m->deps[m->n_deps].version_req = version_req;
+  m->deps[m->n_deps].registry = registry;
+  m->deps[m->n_deps].workspace = workspace;
   m->n_deps++;
   return 1;
 }
@@ -790,7 +835,7 @@ static int parse_manifest_text(const char *manifest_path, const char *text,
   memset(out, 0, sizeof(*out));
   out->present = 1;
   out->parsed_ok = 0;
-  int section = 0; /* 0 top, 1 package, 2 dependencies */
+  int section = 0; /* 0 top, 1 package, 2 dependencies, 3 workspace */
   size_t line_no = 0;
   const char *p = text;
   while (*p != '\0' || line_no == 0) {
@@ -839,6 +884,9 @@ static int parse_manifest_text(const char *manifest_path, const char *text,
           section = 2;
         } else if (strcmp(tname, "package") == 0) {
           section = 1;
+        } else if (strcmp(tname, "workspace") == 0) {
+          section = 3;
+          out->is_workspace = 1;
         } else {
           (void)lang_diag_set(out_diag, "E0001", manifest_path, sp,
                               "unknown lang.toml table '[%s]'", tname);
@@ -872,9 +920,43 @@ static int parse_manifest_text(const char *manifest_path, const char *text,
           manifest_free(out);
           return 1;
         }
-        if (section == 0 || section == 1) {
-          if (strcmp(key, "name") == 0 || strcmp(key, "version") == 0 ||
-              strcmp(key, "edition") == 0 || strcmp(key, "entry") == 0) {
+        if (section == 0 || section == 1 || section == 3) {
+          if (section == 3 && (strcmp(key, "members") == 0 ||
+                               strcmp(key, "exclude") == 0)) {
+            if (*val != '[') {
+              (void)lang_diag_set(out_diag, "E0001", manifest_path, sp,
+                                  "invalid workspace array for '%s'", key);
+              free(line);
+              manifest_free(out);
+              return 1;
+            }
+          } else if (strcmp(key, "symlink_policy") == 0) {
+            char *sv = parse_toml_string(val);
+            if (sv == NULL) {
+              (void)lang_diag_set(out_diag, "E0001", manifest_path, sp,
+                                  "invalid symlink_policy");
+              free(line);
+              manifest_free(out);
+              return 1;
+            }
+            if (strcmp(sv, "reject") == 0) {
+              out->symlink_policy = LANG_PKG_SYMLINK_REJECT;
+            } else if (strcmp(sv, "follow") == 0) {
+              out->symlink_policy = LANG_PKG_SYMLINK_FOLLOW;
+            } else {
+              (void)lang_diag_set(out_diag, "E0001", manifest_path, sp,
+                                  "invalid symlink_policy '%s' "
+                                  "(expected reject or follow)", sv);
+              free(sv);
+              free(line);
+              manifest_free(out);
+              return 1;
+            }
+            free(sv);
+          } else if (strcmp(key, "name") == 0 ||
+                     strcmp(key, "version") == 0 ||
+                     strcmp(key, "edition") == 0 ||
+                     strcmp(key, "entry") == 0) {
             char *sv = parse_toml_string(val);
             if (sv == NULL) {
               (void)lang_diag_set(out_diag, "E0001", manifest_path, sp,
@@ -909,8 +991,15 @@ static int parse_manifest_text(const char *manifest_path, const char *text,
             return 1;
           }
         } else {
-          /* [dependencies]: name = "path" | { path = "..." } */
+          /* [dependencies]: name = "path" | { path = "..." } |
+           * { git = "...", rev|tag|branch = "..." } */
           char *dpath = NULL;
+          char *dgit = NULL;
+          char *dref_kind = NULL;
+          char *dref = NULL;
+          char *dversion = NULL;
+          char *dregistry = NULL;
+          int dworkspace = 0;
           char *dcopy = xstrdup(val);
           if (dcopy == NULL) {
             free(line);
@@ -930,10 +1019,7 @@ static int parse_manifest_text(const char *manifest_path, const char *text,
             }
             dv[dl - 1] = '\0';
             char *inner = trim_inplace(dv + 1);
-            /* Parse comma/space separated key = "value" entries; only path
-             * is part of the scaffold manifest schema. */
             char *cursor = inner;
-            int found_path = 0;
             while (*cursor != '\0') {
               while (*cursor == ' ' || *cursor == '\t' || *cursor == ',') {
                 cursor++;
@@ -953,7 +1039,6 @@ static int parse_manifest_text(const char *manifest_path, const char *text,
               *peq = '\0';
               char *ik = trim_inplace(cursor);
               char *iv = trim_inplace(peq + 1);
-              /* Find end of the quoted value (if any) or comma. */
               char *next = iv;
               if (*iv == '"') {
                 int esc = 0;
@@ -968,6 +1053,11 @@ static int parse_manifest_text(const char *manifest_path, const char *text,
                   } else {
                     esc = 0;
                   }
+                  next++;
+                }
+              } else {
+                while (*next != '\0' && *next != ',' && *next != '}' &&
+                       *next != ' ' && *next != '\t') {
                   next++;
                 }
               }
@@ -985,10 +1075,69 @@ static int parse_manifest_text(const char *manifest_path, const char *text,
                   manifest_free(out);
                   return 1;
                 }
-                found_path = 1;
+              } else if (strcmp(ik, "git") == 0 ||
+                         strcmp(ik, "url") == 0) {
+                free(dgit);
+                dgit = parse_toml_string(iv);
+                if (dgit == NULL) {
+                  (void)lang_diag_set(out_diag, "E0001", manifest_path, sp,
+                                      "invalid dependency git URL for '%s'",
+                                      key);
+                  *next = save;
+                  free(dcopy);
+                  free(line);
+                  manifest_free(out);
+                  return 1;
+                }
+              } else if (strcmp(ik, "rev") == 0 ||
+                         strcmp(ik, "tag") == 0 ||
+                         strcmp(ik, "branch") == 0) {
+                char *rv = parse_toml_string(iv);
+                if (rv == NULL || dref_kind != NULL) {
+                  free(rv);
+                  (void)lang_diag_set(out_diag, "E0001", manifest_path, sp,
+                                      "invalid dependency git ref for '%s'",
+                                      key);
+                  *next = save;
+                  free(dcopy);
+                  free(line);
+                  manifest_free(out);
+                  return 1;
+                }
+                dref_kind = xstrdup(ik);
+                dref = rv;
+              } else if (strcmp(ik, "workspace") == 0) {
+                if (strcmp(iv, "true") != 0 || dworkspace) {
+                  (void)lang_diag_set(out_diag, "E0001", manifest_path, sp,
+                                      "invalid dependency workspace value "
+                                      "for '%s'", key);
+                  *next = save;
+                  free(dcopy);
+                  free(line);
+                  manifest_free(out);
+                  return 1;
+                }
+                dworkspace = 1;
               } else if (strcmp(ik, "version") == 0 ||
                          strcmp(ik, "registry") == 0) {
-                /* accepted metadata; not resolved in the scaffold */
+                char *rv = parse_toml_string(iv);
+                if (rv == NULL) {
+                  (void)lang_diag_set(
+                      out_diag, "E0001", manifest_path, sp,
+                      "invalid dependency %s for '%s'", ik, key);
+                  *next = save;
+                  free(dcopy);
+                  free(line);
+                  manifest_free(out);
+                  return 1;
+                }
+                if (strcmp(ik, "version") == 0) {
+                  free(dversion);
+                  dversion = rv;
+                } else {
+                  free(dregistry);
+                  dregistry = rv;
+                }
               } else {
                 (void)lang_diag_set(out_diag, "E0001", manifest_path, sp,
                                     "unknown dependency key '%s'", ik);
@@ -1001,13 +1150,26 @@ static int parse_manifest_text(const char *manifest_path, const char *text,
               *next = save;
               cursor = next;
             }
-            if (!found_path || dpath == NULL) {
+            int sources = (dpath != NULL) + (dgit != NULL) +
+                          (dversion != NULL) + dworkspace;
+            if (sources != 1 || (dregistry != NULL && dversion == NULL)) {
               (void)lang_diag_set(out_diag, "E0001", manifest_path, sp,
-                                  "dependency '%s' is missing path", key);
+                                  "dependency '%s' must specify exactly one "
+                                  "of path, git, version, or workspace = true",
+                                  key);
               free(dcopy);
               free(line);
               manifest_free(out);
               return 1;
+            }
+            if (dversion != NULL && dregistry == NULL) {
+              dregistry = xstrdup("default");
+              if (dregistry == NULL) {
+                free(dcopy);
+                free(line);
+                manifest_free(out);
+                return 1;
+              }
             }
           } else {
             dpath = parse_toml_string(dv);
@@ -1022,9 +1184,16 @@ static int parse_manifest_text(const char *manifest_path, const char *text,
           }
           free(dcopy);
           char *kname = xstrdup(key);
-          if (kname == NULL || !manifest_add_dep(out, kname, dpath)) {
+          if (kname == NULL ||
+              !manifest_add_dep(out, kname, dpath, dgit, dref_kind, dref,
+                                dversion, dregistry, dworkspace)) {
             free(kname);
             free(dpath);
+            free(dgit);
+            free(dref_kind);
+            free(dref);
+            free(dversion);
+            free(dregistry);
             free(line);
             manifest_free(out);
             return 1;
@@ -1116,6 +1285,8 @@ typedef struct Module {
   int parse_failed;
   int from_cache;
   int checked_now;
+  struct QDriveNode *qnode;
+  unsigned char eval_dep_hash[32];
 } Module;
 
 typedef struct Run {
@@ -1132,7 +1303,53 @@ typedef struct Run {
   Store *store;
   char *store_dir;
   int store_active;
+  char *workspace_root;
+  LangPkgMember *ws_members;
+  size_t n_ws_members;
 } Run;
+
+/* Persistent per-module query identity and latest materialized outcome.
+ * The Qe engine owns only hashes/validation; this side table holds the
+ * diagnostics/interface payloads that are applied to each Run's Modules. */
+typedef struct QDriveNode {
+  QeKey key;
+  uint32_t input_tag;
+  char *path;
+  Module *cur;
+  Run *run;
+  unsigned char iface_hash[32];
+  LangDiag *out_diags;
+  size_t n_out_diags;
+  uint64_t last_body_seq;
+  int last_body_cached;
+  int has_outcome;
+} QDriveNode;
+
+static QDriveNode **g_qnodes;
+static size_t g_qnodes_n;
+static size_t g_qnodes_cap;
+static Qe *g_qe;
+static unsigned g_qe_jobs;
+static LangParPool *g_parse_pool;
+static unsigned g_parse_pool_jobs;
+static unsigned g_requested_jobs = 1u;
+static uint32_t g_next_tag;
+static uint64_t g_eval_seq;
+
+static void append_driver_diag(Run *run, const char *code, const char *msg);
+
+static LangParPool *driver_parse_pool_ensure(void) {
+  if (g_parse_pool != NULL && g_parse_pool_jobs == g_requested_jobs) {
+    return g_parse_pool;
+  }
+  if (g_parse_pool != NULL) {
+    lang_par_pool_free(g_parse_pool);
+    g_parse_pool = NULL;
+  }
+  g_parse_pool = lang_par_pool_new(g_requested_jobs);
+  g_parse_pool_jobs = g_parse_pool != NULL ? g_requested_jobs : 0u;
+  return g_parse_pool;
+}
 
 static Package *run_find_package(Run *run, const char *root) {
   for (size_t i = 0; i < run->n_pkgs; i++) {
@@ -1312,340 +1529,6 @@ static int read_whole_file(const char *path, unsigned char **out,
   return 0;
 }
 
-/* ---- interface hash --------------------------------------------------- */
-
-static const char *prim_type_name(LangTypeKind kind) {
-  switch (kind) {
-  case LANG_TYPE_VOID:
-    return "void";
-  case LANG_TYPE_BOOL:
-    return "bool";
-  case LANG_TYPE_I8:
-    return "i8";
-  case LANG_TYPE_I16:
-    return "i16";
-  case LANG_TYPE_I32:
-    return "i32";
-  case LANG_TYPE_I64:
-    return "i64";
-  case LANG_TYPE_U8:
-    return "u8";
-  case LANG_TYPE_U16:
-    return "u16";
-  case LANG_TYPE_U32:
-    return "u32";
-  case LANG_TYPE_U64:
-    return "u64";
-  case LANG_TYPE_ISIZE:
-    return "isize";
-  case LANG_TYPE_USIZE:
-    return "usize";
-  case LANG_TYPE_F32:
-    return "f32";
-  case LANG_TYPE_F64:
-    return "f64";
-  case LANG_TYPE_STR:
-    return "str";
-  case LANG_TYPE_ERROR:
-    return "<error>";
-  default:
-    return NULL;
-  }
-}
-
-static void iface_type(ByteBuf *b, const LangType *t, int depth) {
-  if (t == NULL) {
-    bb_str(b, "<void>");
-    return;
-  }
-  if (depth > 32) {
-    bb_str(b, "<deep>");
-    return;
-  }
-  if (t->is_view) {
-    bb_str(b, t->view_mut ? "view mut " : "view ");
-  }
-  const char *prim = prim_type_name(t->kind);
-  if (prim != NULL) {
-    bb_str(b, prim);
-    return;
-  }
-  if (t->kind == LANG_TYPE_NAMED) {
-    for (size_t i = 0; i < t->path.count; i++) {
-      if (i > 0) {
-        bb_str(b, "::");
-      }
-      bb_str(b, t->path.parts[i] != NULL ? t->path.parts[i] : "?");
-    }
-    if (t->n_generic_args > 0) {
-      bb_str(b, "<");
-      for (size_t i = 0; i < t->n_generic_args; i++) {
-        if (i > 0) {
-          bb_str(b, ",");
-        }
-        iface_type(b, t->generic_args[i], depth + 1);
-      }
-      bb_str(b, ">");
-    }
-    return;
-  }
-  if (t->kind == LANG_TYPE_ARRAY) {
-    iface_type(b, t->elem, depth + 1);
-    if (t->array_len < 0) {
-      bb_str(b, "[]");
-    } else {
-      char num[32];
-      (void)snprintf(num, sizeof(num), "[%lld]", (long long)t->array_len);
-      bb_str(b, num);
-    }
-    return;
-  }
-  if (t->kind == LANG_TYPE_FN) {
-    bb_str(b, "fn(");
-    for (size_t i = 0; i < t->n_param_types; i++) {
-      if (i > 0) {
-        bb_str(b, ",");
-      }
-      iface_type(b, t->param_types[i], depth + 1);
-    }
-    bb_str(b, ")");
-    if (t->return_type != NULL) {
-      bb_str(b, "->");
-      iface_type(b, t->return_type, depth + 1);
-    }
-    return;
-  }
-  bb_str(b, "<type>");
-}
-
-static void iface_path(ByteBuf *b, const LangNamePath *p) {
-  for (size_t i = 0; i < p->count; i++) {
-    if (i > 0) {
-      bb_str(b, "::");
-    }
-    bb_str(b, p->parts[i] != NULL ? p->parts[i] : "?");
-  }
-}
-
-static void iface_generics(ByteBuf *b, const LangItem *it) {
-  if (it->n_generics == 0) {
-    return;
-  }
-  bb_str(b, "<");
-  for (size_t i = 0; i < it->n_generics; i++) {
-    if (i > 0) {
-      bb_str(b, ",");
-    }
-    bb_str(b, it->generics[i].name != NULL ? it->generics[i].name : "?");
-    for (size_t j = 0; j < it->generics[i].n_bounds; j++) {
-      bb_str(b, j == 0 ? ":" : "+");
-      iface_path(b, &it->generics[i].bounds[j].path);
-    }
-  }
-  bb_str(b, ">");
-}
-
-static void iface_fn_sig(ByteBuf *b, const LangItem *it) {
-  const char *name = it->name != NULL ? it->name : "?";
-  bb_str(b, "fn ");
-  bb_str(b, name);
-  iface_generics(b, it);
-  bb_str(b, "(");
-  for (size_t i = 0; i < it->as.fn.n_params; i++) {
-    if (i > 0) {
-      bb_str(b, ",");
-    }
-    if (it->as.fn.params[i].is_move) {
-      bb_str(b, "move ");
-    }
-    if (it->as.fn.params[i].is_mut) {
-      bb_str(b, "mut ");
-    }
-    iface_type(b, it->as.fn.params[i].type, 0);
-  }
-  bb_str(b, ")");
-  if (it->as.fn.return_type != NULL) {
-    bb_str(b, "->");
-    iface_type(b, it->as.fn.return_type, 0);
-  }
-  if (it->as.fn.n_needs > 0) {
-    bb_str(b, " needs{");
-    for (size_t i = 0; i < it->as.fn.n_needs; i++) {
-      if (i > 0) {
-        bb_str(b, ",");
-      }
-      iface_path(b, &it->as.fn.needs[i]);
-    }
-    bb_str(b, "}");
-  }
-  if (it->as.fn.n_contracts > 0) {
-    bb_str(b, " contracts{");
-    for (size_t i = 0; i < it->as.fn.n_contracts; i++) {
-      if (i > 0) {
-        bb_str(b, ";");
-      }
-      bb_str(b, it->as.fn.contracts[i].keyword != NULL
-                     ? it->as.fn.contracts[i].keyword
-                     : "");
-    }
-    bb_str(b, "}");
-  }
-}
-
-static void iface_item(ByteBuf *b, const LangItem *it, int depth);
-
-static void iface_methods(ByteBuf *b, const LangItem *it, int depth) {
-  const char *name = it->name != NULL ? it->name : "?";
-  bb_str(b, " type? ");
-  bb_str(b, name);
-  for (size_t i = 0; i < it->as.methods.n_methods; i++) {
-    bb_str(b, " {");
-    iface_item(b, it->as.methods.methods[i], depth + 1);
-    bb_str(b, "}");
-  }
-}
-
-static void iface_item(ByteBuf *b, const LangItem *it, int depth) {
-  if (it == NULL || depth > 8) {
-    return;
-  }
-  if (!it->is_pub) {
-    return;
-  }
-  switch (it->kind) {
-  case LANG_ITEM_FN:
-    iface_fn_sig(b, it);
-    break;
-  case LANG_ITEM_STRUCT: {
-    bb_str(b, "struct ");
-    bb_str(b, it->name != NULL ? it->name : "?");
-    iface_generics(b, it);
-    bb_str(b, "{");
-    for (size_t i = 0; i < it->as.struct_decl.n_fields; i++) {
-      if (i > 0) {
-        bb_str(b, ";");
-      }
-      bb_str(b, it->as.struct_decl.fields[i].name != NULL
-                     ? it->as.struct_decl.fields[i].name
-                     : "?");
-      bb_str(b, ":");
-      iface_type(b, it->as.struct_decl.fields[i].type, 0);
-    }
-    bb_str(b, "}");
-    break;
-  }
-  case LANG_ITEM_ENUM: {
-    bb_str(b, "enum ");
-    bb_str(b, it->name != NULL ? it->name : "?");
-    iface_generics(b, it);
-    bb_str(b, "{");
-    for (size_t i = 0; i < it->as.enum_decl.n_variants; i++) {
-      if (i > 0) {
-        bb_str(b, ";");
-      }
-      bb_str(b, it->as.enum_decl.variants[i].name != NULL
-                     ? it->as.enum_decl.variants[i].name
-                     : "?");
-      if (it->as.enum_decl.variants[i].n_payload > 0) {
-        bb_str(b, "(");
-        for (size_t j = 0; j < it->as.enum_decl.variants[i].n_payload; j++) {
-          if (j > 0) {
-            bb_str(b, ",");
-          }
-          iface_type(b, it->as.enum_decl.variants[i].payload[j], 0);
-        }
-        bb_str(b, ")");
-      }
-    }
-    bb_str(b, "}");
-    break;
-  }
-  case LANG_ITEM_TYPE:
-    bb_str(b, "type ");
-    bb_str(b, it->name != NULL ? it->name : "?");
-    bb_str(b, "=");
-    iface_type(b, it->as.type_decl.type, 0);
-    break;
-  case LANG_ITEM_CONST:
-  case LANG_ITEM_GLOBAL:
-    bb_str(b, it->kind == LANG_ITEM_GLOBAL ? "global " : "const ");
-    bb_str(b, it->name != NULL ? it->name : "?");
-    bb_str(b, ":");
-    iface_type(b, it->as.const_decl.type, 0);
-    break;
-  case LANG_ITEM_EXTERN:
-    bb_str(b, "extern ");
-    bb_str(b, it->as.extern_decl.extern_name != NULL
-                   ? it->as.extern_decl.extern_name
-                   : "?");
-    bb_str(b, "(");
-    for (size_t i = 0; i < it->as.extern_decl.n_params; i++) {
-      if (i > 0) {
-        bb_str(b, ",");
-      }
-      iface_type(b, it->as.extern_decl.params[i].type, 0);
-    }
-    bb_str(b, ")");
-    if (it->as.extern_decl.return_type != NULL) {
-      bb_str(b, "->");
-      iface_type(b, it->as.extern_decl.return_type, 0);
-    }
-    break;
-  case LANG_ITEM_DROP:
-    bb_str(b, "drop ");
-    bb_str(b, it->name != NULL ? it->name : "?");
-    bb_str(b, " ");
-    iface_type(b, it->as.drop_decl.type, 0);
-    break;
-  case LANG_ITEM_TRAIT:
-  case LANG_ITEM_IMPL:
-    bb_str(b, it->kind == LANG_ITEM_TRAIT ? "trait " : "impl ");
-    bb_str(b, it->name != NULL ? it->name : "?");
-    if (it->kind == LANG_ITEM_IMPL) {
-      iface_type(b, it->as.methods.for_type, 0);
-    } else {
-      iface_generics(b, it);
-    }
-    iface_methods(b, it, depth);
-    break;
-  case LANG_ITEM_TEST:
-    /* tests are not part of the public interface */
-    break;
-  }
-}
-
-static void compute_interface_hash(const LangModule *mod,
-                                   const unsigned char content_hash[32],
-                                   int parse_error, unsigned char out[32]) {
-  if (parse_error || mod == NULL) {
-    Sha256 s;
-    sha256_init(&s);
-    const char *tag = "LDR-ERROR-IFACE";
-    sha256_update(&s, tag, strlen(tag));
-    sha256_update(&s, content_hash, 32);
-    sha256_final(&s, out);
-    return;
-  }
-  ByteBuf b;
-  memset(&b, 0, sizeof(b));
-  bb_str(&b, "LDR-IFACE-v1\n");
-  for (size_t i = 0; i < mod->n_items; i++) {
-    const LangItem *it = mod->items[i];
-    if (it == NULL || !it->is_pub) {
-      continue;
-    }
-    iface_item(&b, it, 0);
-    bb_str(&b, "\n");
-  }
-  Sha256 s;
-  sha256_init(&s);
-  if (b.len > 0 && b.data != NULL) {
-    sha256_update(&s, b.data, b.len);
-  }
-  sha256_final(&s, out);
-  bb_free(&b);
-}
-
 /* ---- import extraction and parse -------------------------------------- */
 
 static void extract_imports(const LangModule *mod, ImportRec **out,
@@ -1724,6 +1607,17 @@ static void module_parse(Module *m) {
   m->parse_attempted = 1;
   m->parse_failed = 0;
   diaglist_free(&m->diags);
+  LangModule *cached = NULL;
+  if (lang_precompiled_parse_source(m->path, (const char *)m->src,
+                                    m->src_len, m->content_hash, &cached)) {
+    m->ast = cached;
+    imports_free(m->imports, m->n_imports);
+    m->imports = NULL;
+    m->n_imports = 0;
+    extract_imports(cached, &m->imports, &m->n_imports);
+    lang_module_interface_hash(cached, m->content_hash, 0, m->iface_hash);
+    return;
+  }
   LangToken *tokens = NULL;
   size_t n_tokens = 0;
   LangDiag d;
@@ -1738,7 +1632,7 @@ static void module_parse(Module *m) {
     imports_free(m->imports, m->n_imports);
     m->imports = NULL;
     m->n_imports = 0;
-    compute_interface_hash(NULL, m->content_hash, 1, m->iface_hash);
+    lang_module_interface_hash(NULL, m->content_hash, 1, m->iface_hash);
     return;
   }
   LangModule *ast = NULL;
@@ -1753,7 +1647,7 @@ static void module_parse(Module *m) {
     imports_free(m->imports, m->n_imports);
     m->imports = NULL;
     m->n_imports = 0;
-    compute_interface_hash(NULL, m->content_hash, 1, m->iface_hash);
+    lang_module_interface_hash(NULL, m->content_hash, 1, m->iface_hash);
     return;
   }
   m->ast = ast;
@@ -1761,7 +1655,7 @@ static void module_parse(Module *m) {
   m->imports = NULL;
   m->n_imports = 0;
   extract_imports(ast, &m->imports, &m->n_imports);
-  compute_interface_hash(ast, m->content_hash, 0, m->iface_hash);
+  lang_module_interface_hash(ast, m->content_hash, 0, m->iface_hash);
 }
 
 /* ---- persistent index ------------------------------------------------- */
@@ -1834,30 +1728,69 @@ static void append_index_entry(Run *run, const unsigned char chash[32],
   if (ipath == NULL) {
     return;
   }
-  int fd = open(ipath, O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+  int fd = open(ipath, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+  free(ipath);
   if (fd < 0) {
-    free(ipath);
     return;
   }
+  while (flock(fd, LOCK_EX) != 0) {
+    if (errno == EINTR) {
+      continue;
+    }
+    close(fd);
+    return;
+  }
+  unsigned char hdr[8];
+  memcpy(hdr, "LDRV", 4);
+  hdr[4] = (unsigned char)(DRIVER_IDX_VERSION & 0xffu);
+  hdr[5] = 0;
+  hdr[6] = 0;
+  hdr[7] = 0;
   struct stat st;
-  if (fstat(fd, &st) == 0 && st.st_size == 0) {
-    unsigned char hdr[8];
-    memcpy(hdr, "LDRV", 4);
-    hdr[4] = (unsigned char)(DRIVER_IDX_VERSION & 0xffu);
-    hdr[5] = 0;
-    hdr[6] = 0;
-    hdr[7] = 0;
-    (void)write(fd, hdr, sizeof(hdr));
+  int ok = fstat(fd, &st) == 0 && st.st_size >= 0;
+  off_t size = ok ? st.st_size : 0;
+  /* Reject a wrong/legacy header and trim a partial trailing entry left by
+   * a crashed writer so subsequent entries stay 72-byte aligned. */
+  if (ok && size >= 8) {
+    unsigned char old[8];
+    ssize_t n = pread(fd, old, sizeof(old), 0);
+    if (n != (ssize_t)sizeof(old) || memcmp(old, hdr, 4) != 0 ||
+        old[4] != hdr[4] || old[5] != 0 || old[6] != 0 || old[7] != 0) {
+      ok = ftruncate(fd, 0) == 0;
+      size = 0;
+    }
+  } else if (ok) {
+    ok = ftruncate(fd, 0) == 0;
+    size = 0;
   }
-  unsigned char ent[72];
-  memcpy(ent, chash, 32);
-  memcpy(ent + 32, dhash, 32);
-  for (unsigned i = 0; i < 8u; i++) {
-    ent[64u + i] = (unsigned char)((key >> (i * 8u)) & 0xffu);
+  if (ok && size == 0) {
+    ok = pwrite_all_fd(fd, hdr, sizeof(hdr), 0) != 0;
+    if (ok) {
+      size = 8;
+    }
   }
-  (void)write(fd, ent, sizeof(ent));
+  if (ok && size >= 8 && ((size - 8) % 72) != 0) {
+    off_t aligned = 8 + ((size - 8) / 72) * 72;
+    if (ftruncate(fd, aligned) != 0) {
+      ok = 0;
+    } else {
+      size = aligned;
+    }
+  }
+  if (ok) {
+    unsigned char ent[72];
+    memcpy(ent, chash, 32);
+    memcpy(ent + 32, dhash, 32);
+    for (unsigned i = 0; i < 8u; i++) {
+      ent[64u + i] = (unsigned char)((key >> (i * 8u)) & 0xffu);
+    }
+    ok = pwrite_all_fd(fd, ent, sizeof(ent), size) != 0;
+    if (ok && fsync(fd) != 0) {
+      ok = 0;
+    }
+  }
+  (void)flock(fd, LOCK_UN);
   close(fd);
-  free(ipath);
 }
 
 /* ---- import resolution ------------------------------------------------ */
@@ -2048,8 +1981,48 @@ static int resolve_import(Run *run, Module *m, const char *imp_path,
   /* Dependency packages declared in the current package manifest. */
   const ManifestDep *dep =
       pkg != NULL ? manifest_find_dep(&pkg->manifest, parts[0]) : NULL;
-  if (dep != NULL && dep->path != NULL) {
-    char *dep_root_raw = path_join(m->pkg_root, dep->path);
+  if (dep != NULL && (dep->path != NULL || dep->git != NULL ||
+                      dep->version_req != NULL || dep->workspace)) {
+    char *dep_root_raw = NULL;
+    if (dep->workspace) {
+      for (size_t wi = 0; wi < run->n_ws_members; wi++) {
+        if (strcmp(run->ws_members[wi].name, dep->name) == 0) {
+          dep_root_raw = xstrdup(run->ws_members[wi].abs_path);
+          break;
+        }
+      }
+    } else if (dep->path != NULL) {
+      dep_root_raw = path_join(m->pkg_root, dep->path);
+    } else {
+      /* Git deps resolve strictly offline from the fetched cache or vendor
+       * tree; the package manager writes these directories at the package
+       * root and, for workspace packages, at the workspace root. */
+      const char *roots[2];
+      size_t nroots = 0;
+      roots[nroots++] = m->pkg_root;
+      if (run->workspace_root != NULL &&
+          strcmp(run->workspace_root, m->pkg_root) != 0) {
+        roots[nroots++] = run->workspace_root;
+      }
+      for (size_t ri = 0; ri < nroots && dep_root_raw == NULL; ri++) {
+        char *cache = path_join(roots[ri], ".lang/pkg");
+        char *cached = cache != NULL ? path_join(cache, dep->name) : NULL;
+        if (cached != NULL && is_dir_path(cached)) {
+          dep_root_raw = cached;
+        } else {
+          free(cached);
+          char *vendor = path_join(roots[ri], "vendor");
+          char *vend = vendor != NULL ? path_join(vendor, dep->name) : NULL;
+          if (vend != NULL && is_dir_path(vend)) {
+            dep_root_raw = vend;
+          } else {
+            free(vend);
+          }
+          free(vendor);
+        }
+        free(cache);
+      }
+    }
     if (dep_root_raw != NULL) {
       char *dep_root = canonical_or_dup(dep_root_raw);
       free(dep_root_raw);
@@ -2108,21 +2081,75 @@ static int resolve_import(Run *run, Module *m, const char *imp_path,
 
 /* ---- directory scan --------------------------------------------------- */
 
-static void scan_lore_dir(const char *dir, StrList *out, int depth) {
-  if (depth > 64) {
-    return;
+typedef struct {
+  const char *root; /* canonical package root */
+  int policy;
+  int depth;
+  char *ancestors[64];
+} ScanCtx;
+
+static int scan_path_within(const char *root, const char *target) {
+  size_t rl = strlen(root);
+  if (strncmp(root, target, rl) != 0) {
+    return 0;
+  }
+  return target[rl] == '\0' || target[rl] == '/';
+}
+
+static int scan_push_dir(ScanCtx *ctx, const char *dir, char *err,
+                         size_t err_sz) {
+  if (ctx->depth >= 64) {
+    snprintf(err, err_sz, "package source tree exceeds depth limit");
+    return 0;
+  }
+  char canon[PATH_MAX];
+  if (realpath(dir, canon) == NULL) {
+    snprintf(err, err_sz, "cannot resolve directory %s: %s", dir,
+             strerror(errno));
+    return 0;
+  }
+  for (int i = 0; i < ctx->depth; i++) {
+    if (strcmp(ctx->ancestors[i], canon) == 0) {
+      snprintf(err, err_sz, "symlink cycle detected in package tree");
+      return 0;
+    }
+  }
+  char *dup = xstrdup(canon);
+  if (dup == NULL) {
+    snprintf(err, err_sz, "out of memory");
+    return 0;
+  }
+  ctx->ancestors[ctx->depth++] = dup;
+  return 1;
+}
+
+static void scan_pop_dir(ScanCtx *ctx) {
+  if (ctx->depth > 0) {
+    ctx->depth--;
+    free(ctx->ancestors[ctx->depth]);
+    ctx->ancestors[ctx->depth] = NULL;
+  }
+}
+
+static int scan_lore_dir(ScanCtx *ctx, const char *dir, StrList *out,
+                         char *err, size_t err_sz) {
+  if (!scan_push_dir(ctx, dir, err, err_sz)) {
+    return 0;
   }
   DIR *dp = opendir(dir);
   if (dp == NULL) {
-    return;
+    scan_pop_dir(ctx);
+    return 1;
   }
+  int ok = 1;
   struct dirent *de;
   while ((de = readdir(dp)) != NULL) {
     const char *name = de->d_name;
     if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
       continue;
     }
-    if (strcmp(name, ".lang") == 0 || strcmp(name, "build") == 0) {
+    if (strcmp(name, ".lang") == 0 || strcmp(name, "build") == 0 ||
+        strcmp(name, ".git") == 0) {
       continue;
     }
     char *full = path_join(dir, name);
@@ -2134,28 +2161,145 @@ static void scan_lore_dir(const char *dir, StrList *out, int depth) {
       free(full);
       continue;
     }
-    if (S_ISLNK(st.st_mode)) {
-      free(full);
-      continue;
+    int is_link = S_ISLNK(st.st_mode) ? 1 : 0;
+    char target[PATH_MAX];
+    struct stat resolved_st;
+    if (is_link) {
+      if (ctx->policy != LANG_PKG_SYMLINK_FOLLOW) {
+        snprintf(err, err_sz,
+                 "symlinks are not supported in package trees: %s", name);
+        free(full);
+        ok = 0;
+        break;
+      }
+      if (realpath(full, target) == NULL) {
+        snprintf(err, err_sz,
+                 "broken symlink or symlink loop in package tree: %s", name);
+        free(full);
+        ok = 0;
+        break;
+      }
+      if (!scan_path_within(ctx->root, target)) {
+        snprintf(err, err_sz, "symlink escapes package tree: %s -> %s", name,
+                 target);
+        free(full);
+        ok = 0;
+        break;
+      }
+      if (lstat(target, &resolved_st) != 0) {
+        snprintf(err, err_sz, "cannot stat symlink target %s: %s", name,
+                 strerror(errno));
+        free(full);
+        ok = 0;
+        break;
+      }
+    } else {
+      resolved_st = st;
     }
-    if (S_ISDIR(st.st_mode)) {
-      scan_lore_dir(full, out, depth + 1);
-    } else if (S_ISREG(st.st_mode) && has_suffix(name, ".lore")) {
-      char *rp = realpath(full, NULL);
-      char *use = rp != NULL ? rp : xstrdup(full);
-      if (use != NULL) {
-        if (file_exists_canonical(use, &rp)) {
-          free(use);
-          use = rp;
-        }
-        if (!strlist_push(out, use)) {
-          free(use);
-        }
+    if (S_ISDIR(resolved_st.st_mode)) {
+      if (!scan_lore_dir(ctx, full, out, err, err_sz)) {
+        free(full);
+        ok = 0;
+        break;
+      }
+    } else if (S_ISREG(resolved_st.st_mode) && has_suffix(name, ".lore")) {
+      char *rp = NULL;
+      if (!file_exists_canonical(full, &rp)) {
+        free(full);
+        continue;
+      }
+      if (rp != NULL && !strlist_push(out, rp)) {
+        free(rp);
       }
     }
     free(full);
   }
   closedir(dp);
+  scan_pop_dir(ctx);
+  return ok;
+}
+
+/* Parse deterministic unsigned decimal byte budget. No locale or floating
+ * point: "N" (bytes) or "G" (GiB, up to 9 fractional digits, truncated to
+ * whole bytes). Returns 1 valid set, 0 unset or -1 malformed/overflow. */
+static int parse_u64_decimal(const char *s, uint64_t *out) {
+  uint64_t v = 0;
+  if (s == NULL || s[0] == '\0') {
+    return -1;
+  }
+  for (const char *p = s; *p != '\0'; p++) {
+    unsigned d;
+    if (*p < '0' || *p > '9') {
+      return -1;
+    }
+    d = (unsigned)(*p - '0');
+    if (v > (UINT64_MAX - d) / 10u) {
+      return -1;
+    }
+    v = v * 10u + d;
+  }
+  *out = v;
+  return 1;
+}
+
+static int parse_gb_budget(const char *s, uint64_t *out) {
+  const uint64_t gb = 1024ULL * 1024ULL * 1024ULL;
+  uint64_t whole = 0;
+  uint64_t frac = 0;
+  uint64_t scale = 1;
+  int frac_digits = 0;
+  int seen_dot = 0;
+  int any_digit = 0;
+  if (s == NULL || s[0] == '\0') {
+    return -1;
+  }
+  for (const char *p = s; *p != '\0'; p++) {
+    if (*p == '.') {
+      if (seen_dot) {
+        return -1;
+      }
+      seen_dot = 1;
+      continue;
+    }
+    if (*p < '0' || *p > '9') {
+      return -1;
+    }
+    any_digit = 1;
+    unsigned d = (unsigned)(*p - '0');
+    if (!seen_dot) {
+      if (whole > (UINT64_MAX / gb - d) / 10u) {
+        return -1;
+      }
+      whole = whole * 10u + d;
+    } else {
+      if (frac_digits >= 9) {
+        return -1;
+      }
+      frac = frac * 10u + d;
+      scale *= 10u;
+      frac_digits++;
+    }
+  }
+  if (!any_digit) {
+    return -1;
+  }
+  if (whole > UINT64_MAX / gb) {
+    return -1;
+  }
+  {
+    uint64_t bytes = whole * gb;
+    uint64_t add = (frac / scale) * gb;
+    uint64_t rem = frac % scale;
+    if (rem > 0u) {
+      /* Compute rem * gb / scale without overflow (gb*10 <= 2^63). */
+      add += (rem * gb) / scale;
+    }
+    if (bytes > UINT64_MAX - add) {
+      return -1;
+    }
+    *out = bytes + add;
+  }
+  return 1;
 }
 
 /* ---- store setup ------------------------------------------------------ */
@@ -2164,6 +2308,9 @@ static void run_setup_store(Run *run) {
   run->store = NULL;
   run->store_active = 0;
   run->store_dir = NULL;
+  if (g_no_cache) {
+    return;
+  }
   const char *env_store = getenv("LANG_STORE");
   if (env_store != NULL && env_store[0] != '\0') {
     run->store_dir = xstrdup(env_store);
@@ -2186,6 +2333,33 @@ static void run_setup_store(Run *run) {
   if (rc == STORE_OK && s != NULL) {
     run->store = s;
     run->store_active = 1;
+    uint64_t budget = 0;
+    int have_budget = 0;
+    int bad_budget = 0;
+    const char *bytes_env = getenv("LANG_CACHE_MAX_BYTES");
+    const char *gb_env = getenv("LANG_CACHE_MAX_GB");
+    if (bytes_env != NULL && bytes_env[0] != '\0') {
+      if (parse_u64_decimal(bytes_env, &budget) < 0) {
+        bad_budget = 1;
+      } else {
+        have_budget = 1;
+      }
+    } else if (gb_env != NULL && gb_env[0] != '\0') {
+      if (parse_gb_budget(gb_env, &budget) < 0) {
+        bad_budget = 1;
+      } else {
+        have_budget = 1;
+      }
+    }
+    if (bad_budget != 0) {
+      append_driver_diag(run, "E0001",
+                         "invalid LANG_CACHE_MAX_BYTES/LANG_CACHE_MAX_GB value");
+    } else if (have_budget != 0) {
+      if (store_set_budget(s, budget) != STORE_OK) {
+        append_driver_diag(run, "E0001",
+                           "cannot apply configured store cache budget");
+      }
+    }
   }
 }
 
@@ -2199,7 +2373,7 @@ static void run_finish_store(Run *run) {
 
 /* ---- discovery, dependency hashes, topological order ------------------ */
 
-static int module_read_and_cache(Run *run, Module *m) {
+static int module_read_source(Run *run, Module *m) {
   (void)run;
   int rr = read_whole_file(m->path, &m->src, &m->src_len);
   if (rr != 0) {
@@ -2218,7 +2392,7 @@ static int module_read_and_cache(Run *run, Module *m) {
     m->parse_attempted = 1;
     m->parse_failed = 1;
     sha256_buf(m->path, strlen(m->path), m->content_hash);
-    compute_interface_hash(NULL, m->content_hash, 1, m->iface_hash);
+    lang_module_interface_hash(NULL, m->content_hash, 1, m->iface_hash);
     return 0;
   }
   sha256_buf(m->src, m->src_len, m->content_hash);
@@ -2227,8 +2401,12 @@ static int module_read_and_cache(Run *run, Module *m) {
     module_apply_cached(m, rec);
     return 1;
   }
-  module_parse(m);
   return 1;
+}
+
+static void parse_wave_task(void *ctx, size_t index) {
+  Module **mods = (Module **)ctx;
+  module_parse(mods[index]);
 }
 
 static void discover_modules(Run *run, StrList *roots, const char *root_dir) {
@@ -2243,48 +2421,93 @@ static void discover_modules(Run *run, StrList *roots, const char *root_dir) {
       continue;
     }
   }
-  /* Queue grows as imports resolve; run->mods is a stable array of pointers. */
-  for (size_t idx = 0; idx < run->n_mods; idx++) {
-    Module *m = run->mods[idx];
-    if (!module_read_and_cache(run, m)) {
-      continue;
+  /* Discovery runs in deterministic waves: read/parse every module known at
+   * the start of the wave (parallel parse on the worker pool when jobs > 1),
+   * then resolve its imports sequentially in module order. Import resolution
+   * order, module indices, and diagnostics are therefore identical for any
+   * worker count. */
+  size_t wave_start = 0;
+  while (wave_start < run->n_mods) {
+    size_t wave_end = run->n_mods;
+    size_t nparse = 0;
+    Module **wave = (Module **)calloc(wave_end - wave_start,
+                                      sizeof(Module *));
+    if (wave == NULL) {
+      append_driver_diag(run, "E0001",
+                         "out of memory while scheduling module parses");
+      return;
     }
-    if (run->single_file) {
-      continue;
-    }
-    if (m->n_imports == 0) {
-      continue;
-    }
-    m->targets = (int *)malloc(m->n_imports * sizeof(int));
-    m->edge_missing = (int *)calloc(m->n_imports, sizeof(int));
-    if (m->targets == NULL || m->edge_missing == NULL) {
-      free(m->targets);
-      m->targets = NULL;
-      free(m->edge_missing);
-      m->edge_missing = NULL;
-      continue;
-    }
-    for (size_t i = 0; i < m->n_imports; i++) {
-      m->targets[i] = -1;
-      char *tpath = NULL;
-      char *tpkg = NULL;
-      if (resolve_import(run, m, m->imports[i].path, &tpath, &tpkg)) {
-        Module *tm = run_add_module(run, tpath, tpkg);
-        if (tm != NULL) {
-          int ti = run_module_index(run, tm);
-          m->targets[i] = ti;
-          run->stats.imports_resolved++;
-        }
-        free(tpath);
-        free(tpkg);
-      } else {
-        m->edge_missing[i] = 1;
+    for (size_t idx = wave_start; idx < wave_end; idx++) {
+      Module *m = run->mods[idx];
+      if (!module_read_source(run, m)) {
+        continue;
+      }
+      if (!m->parse_attempted && !m->has_cached && !m->parse_failed &&
+          m->ast == NULL) {
+        wave[nparse++] = m;
       }
     }
+    if (nparse > 0) {
+      run->stats.parse_modules += (uint64_t)nparse;
+      run->stats.parse_waves++;
+      run->stats.parse_threads = (uint64_t)g_requested_jobs;
+      if (g_requested_jobs > 1u && nparse > 1u) {
+        LangParPool *pool = driver_parse_pool_ensure();
+        if (pool == NULL) {
+          free(wave);
+          append_driver_diag(run, "E0001",
+                             "out of memory while creating parse worker pool");
+          return;
+        }
+        lang_par_pool_map(pool, nparse, parse_wave_task, wave);
+        run->stats.parse_parallel_modules += (uint64_t)nparse;
+      } else {
+        for (size_t i = 0; i < nparse; i++) {
+          module_parse(wave[i]);
+        }
+      }
+    }
+    free(wave);
+    for (size_t idx = wave_start; idx < wave_end; idx++) {
+      Module *m = run->mods[idx];
+      if (run->single_file) {
+        continue;
+      }
+      if (m->n_imports == 0) {
+        continue;
+      }
+      m->targets = (int *)malloc(m->n_imports * sizeof(int));
+      m->edge_missing = (int *)calloc(m->n_imports, sizeof(int));
+      if (m->targets == NULL || m->edge_missing == NULL) {
+        free(m->targets);
+        m->targets = NULL;
+        free(m->edge_missing);
+        m->edge_missing = NULL;
+        continue;
+      }
+      for (size_t i = 0; i < m->n_imports; i++) {
+        m->targets[i] = -1;
+        char *tpath = NULL;
+        char *tpkg = NULL;
+        if (resolve_import(run, m, m->imports[i].path, &tpath, &tpkg)) {
+          Module *tm = run_add_module(run, tpath, tpkg);
+          if (tm != NULL) {
+            int ti = run_module_index(run, tm);
+            m->targets[i] = ti;
+            run->stats.imports_resolved++;
+          }
+          free(tpath);
+          free(tpkg);
+        } else {
+          m->edge_missing[i] = 1;
+        }
+      }
+    }
+    wave_start = wave_end;
   }
   /* Note: run->mods may have reallocated while processing a module; use
-   * index access each iteration (done above) rather than caching pointers
-   * across run_add_module calls. */
+   * index access each iteration rather than caching pointers across
+   * run_add_module calls. */
 }
 
 static void compute_dep_hash(const Run *run, const Module *m,
@@ -2403,55 +2626,17 @@ static void topo_visit(TopoCtx *tc, size_t idx) {
 
 /* ---- checking and caching --------------------------------------------- */
 
-static void cache_store_result(Run *run, Module *m,
-                               const unsigned char dep_hash[32]) {
-  CachedRec rec;
-  memset(&rec, 0, sizeof(rec));
-  memcpy(rec.content_hash, m->content_hash, 32);
-  memcpy(rec.dep_hash, dep_hash, 32);
-  memcpy(rec.iface_hash, m->iface_hash, 32);
-  (void)cached_rec_copy_diags(&rec, m->diags.items, m->diags.n);
-  rec.imports = m->imports;
-  rec.n_imports = m->n_imports;
-  if (run->store_active && run->store != NULL) {
-    unsigned char *payload = NULL;
-    size_t plen = 0;
-    if (serialize_record(&rec, &payload, &plen)) {
-      uint64_t key = 0;
-      int pr = store_put(run->store, DRIVER_CACHE_KIND, payload, plen, &key);
-      free(payload);
-      if (pr == STORE_OK) {
-        append_index_entry(run, m->content_hash, dep_hash, key);
-      } else {
-        run->store_active = 0;
-      }
-    }
-  } else {
-    /* keep computing with the in-memory cache */
-  }
-  free(rec.diags);
-  CachedRec *mem = (CachedRec *)calloc(1, sizeof(CachedRec));
-  if (mem != NULL) {
-    rec_copy_from_module(mem, m->content_hash, dep_hash, m->iface_hash,
-                         m->diags.items, m->diags.n, m->imports,
-                         m->n_imports);
-    memcache_put(mem);
-  }
-}
-
-static void module_check(Run *run, Module *m) {
-  unsigned char dep_hash[32];
-  compute_dep_hash(run, m, dep_hash);
-  int cache_hit = 0;
+/* Evaluate one module's parse cache/check. Runs concurrently for independent
+ * modules inside query bodies; only per-module state is touched. Global store
+ * and memcache writes happen later on the scheduling thread. */
+static void module_evaluate(Module *m, const unsigned char dep_hash[32],
+                            int *out_cached) {
   if (m->has_cached && memcmp(m->cached_dep_hash, dep_hash, 32) == 0 &&
       !m->parse_failed) {
-    cache_hit = 1;
-  }
-  if (cache_hit) {
-    m->from_cache = 1;
-    run->stats.files_cached++;
+    *out_cached = 1;
     return;
   }
+  *out_cached = 0;
   /* Cache miss: ensure we have a freshly parsed AST (cached entries with a
    * changed dependency interface must be re-parsed and re-checked). */
   if (!m->parse_attempted) {
@@ -2489,12 +2674,360 @@ static void module_check(Run *run, Module *m) {
     lang_module_free(m->ast);
     m->ast = NULL;
   }
-  m->checked_now = 1;
-  run->stats.files_checked++;
-  /* Ensure targets/diags consistent if cached entry had dep mismatch and we
-   * re-parsed: imports and iface should match discovery, targets already
-   * resolved. */
-  cache_store_result(run, m, dep_hash);
+}
+
+static void cache_store_result(Run *run, Module *m,
+                               const unsigned char dep_hash[32]) {
+  CachedRec rec;
+  memset(&rec, 0, sizeof(rec));
+  memcpy(rec.content_hash, m->content_hash, 32);
+  memcpy(rec.dep_hash, dep_hash, 32);
+  memcpy(rec.iface_hash, m->iface_hash, 32);
+  (void)cached_rec_copy_diags(&rec, m->diags.items, m->diags.n);
+  rec.imports = m->imports;
+  rec.n_imports = m->n_imports;
+  if (run->store_active && run->store != NULL) {
+    unsigned char *payload = NULL;
+    size_t plen = 0;
+    if (serialize_record(&rec, &payload, &plen)) {
+      uint64_t key = 0;
+      int pr = store_put(run->store, DRIVER_CACHE_KIND, payload, plen, &key);
+      free(payload);
+      if (pr == STORE_OK) {
+        append_index_entry(run, m->content_hash, dep_hash, key);
+      } else {
+        run->store_active = 0;
+      }
+    }
+  }
+  free(rec.diags);
+  CachedRec *mem = (CachedRec *)calloc(1, sizeof(CachedRec));
+  if (mem != NULL) {
+    rec_copy_from_module(mem, m->content_hash, dep_hash, m->iface_hash,
+                         m->diags.items, m->diags.n, m->imports,
+                         m->n_imports);
+    memcache_put(mem);
+  }
+}
+
+/* ---- query-engine scheduling ------------------------------------------ */
+
+static uint64_t load_le64(const unsigned char b[8]) {
+  uint64_t v = 0;
+  for (unsigned i = 0; i < 8u; i++) {
+    v |= ((uint64_t)b[i]) << (i * 8u);
+  }
+  return v;
+}
+
+static uint64_t iface_hash64(const unsigned char h[32]) {
+  return load_le64(h);
+}
+
+static Qe *driver_qe_ensure(void) {
+  if (g_qe != NULL && g_qe_jobs == g_requested_jobs) {
+    return g_qe;
+  }
+  if (g_qe != NULL) {
+    qe_free(g_qe);
+    g_qe = NULL;
+  }
+  g_qe = qe_new_threads(g_requested_jobs);
+  g_qe_jobs = g_requested_jobs;
+  return g_qe;
+}
+
+static void driver_query_reset(void) {
+  if (g_qe != NULL) {
+    qe_free(g_qe);
+    g_qe = NULL;
+  }
+  g_qe_jobs = 0;
+  if (g_parse_pool != NULL) {
+    lang_par_pool_free(g_parse_pool);
+    g_parse_pool = NULL;
+  }
+  g_parse_pool_jobs = 0;
+  for (size_t i = 0; i < g_qnodes_n; i++) {
+    free(g_qnodes[i]->path);
+    free(g_qnodes[i]->out_diags);
+    free(g_qnodes[i]);
+  }
+  free(g_qnodes);
+  g_qnodes = NULL;
+  g_qnodes_n = 0;
+  g_qnodes_cap = 0;
+  g_next_tag = 0;
+  g_eval_seq = 0;
+  g_requested_jobs = 1u;
+}
+
+static QDriveNode *qnode_find(const char *path) {
+  for (size_t i = 0; i < g_qnodes_n; i++) {
+    if (strcmp(g_qnodes[i]->path, path) == 0) {
+      return g_qnodes[i];
+    }
+  }
+  return NULL;
+}
+
+static int qnode_key_used(QeKey key) {
+  for (size_t i = 0; i < g_qnodes_n; i++) {
+    if (g_qnodes[i]->key == key) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static QDriveNode *qnode_ensure(const char *path) {
+  QDriveNode *n = qnode_find(path);
+  if (n != NULL) {
+    return n;
+  }
+  if (g_qnodes_n == g_qnodes_cap) {
+    size_t ncap = g_qnodes_cap == 0 ? 16u : g_qnodes_cap * 2u;
+    QDriveNode **nn =
+        (QDriveNode **)realloc(g_qnodes, ncap * sizeof(QDriveNode *));
+    if (nn == NULL) {
+      return NULL;
+    }
+    g_qnodes = nn;
+    g_qnodes_cap = ncap;
+  }
+  n = (QDriveNode *)calloc(1, sizeof(QDriveNode));
+  if (n == NULL) {
+    return NULL;
+  }
+  n->path = xstrdup(path);
+  if (n->path == NULL) {
+    free(n);
+    return NULL;
+  }
+  unsigned char digest[32];
+  sha256_buf(path, strlen(path), digest);
+  QeKey key = load_le64(digest);
+  uint64_t salt = 1u;
+  while (qnode_key_used(key)) {
+    key = qe_mix(key ^ salt);
+    salt++;
+  }
+  uint32_t tag = g_next_tag + 1u;
+  if (tag == 0u) {
+    free(n->path);
+    free(n);
+    return NULL;
+  }
+  g_next_tag = tag;
+  n->key = key;
+  n->input_tag = tag;
+  g_qnodes[g_qnodes_n++] = n;
+  return n;
+}
+
+static void qnode_set_outcome(QDriveNode *n, const unsigned char iface[32],
+                              const LangDiag *diags, size_t n_diags) {
+  memcpy(n->iface_hash, iface, 32);
+  n->has_outcome = 1;
+  free(n->out_diags);
+  n->out_diags = NULL;
+  n->n_out_diags = 0;
+  if (n_diags == 0 || diags == NULL) {
+    return;
+  }
+  n->out_diags = (LangDiag *)calloc(n_diags, sizeof(LangDiag));
+  if (n->out_diags == NULL) {
+    return;
+  }
+  memcpy(n->out_diags, diags, n_diags * sizeof(LangDiag));
+  n->n_out_diags = n_diags;
+}
+
+static void module_apply_outcome(Module *m, const QDriveNode *n) {
+  memcpy(m->iface_hash, n->iface_hash, 32);
+  diaglist_free(&m->diags);
+  if (n->n_out_diags == 0 || n->out_diags == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < n->n_out_diags; i++) {
+    LangDiag d = n->out_diags[i];
+    d.has_error = 1;
+    (void)snprintf(d.file, sizeof(d.file), "%s", m->path);
+    (void)diaglist_push(&m->diags, &d);
+  }
+}
+
+/* Input version = content hash + imported interface hashes. An unchanged
+ * public interface cuts off invalidation at the module boundary. */
+static uint64_t query_input_version(const Module *m) {
+  Sha256 s;
+  sha256_init(&s);
+  const char *tag = "LDR-QIN-v1\n";
+  sha256_update(&s, tag, strlen(tag));
+  sha256_update(&s, m->content_hash, 32);
+  sha256_update(&s, m->eval_dep_hash, 32);
+  sha256_update(&s, m->path, strlen(m->path));
+  unsigned char out[32];
+  sha256_final(&s, out);
+  return load_le64(out);
+}
+
+static uint64_t drive_module_query(Qe *q, void *ud) {
+  QDriveNode *n = (QDriveNode *)ud;
+  Module *m = n->cur;
+  Run *run = n->run;
+  if (m == NULL || run == NULL) {
+    return 0;
+  }
+  (void)qe_input(q, n->input_tag);
+  int cached = 0;
+  module_evaluate(m, m->eval_dep_hash, &cached);
+  qnode_set_outcome(n, m->iface_hash, m->diags.items, m->diags.n);
+  n->last_body_seq = g_eval_seq;
+  n->last_body_cached = cached;
+  return iface_hash64(m->iface_hash);
+}
+
+static void append_driver_diag(Run *run, const char *code, const char *msg) {
+  LangSpan sp;
+  memset(&sp, 0, sizeof(sp));
+  sp.line = 1;
+  sp.column = 1;
+  sp.end_line = 1;
+  sp.end_column = 1;
+  LangDiag d;
+  lang_diag_init(&d);
+  (void)lang_diag_set(&d, code, "<driver>", sp, "%s", msg);
+  (void)diaglist_push(&run->extra, &d);
+}
+
+static void run_eval_modules(Run *run) {
+  if (run->n_mods == 0) {
+    return;
+  }
+  Qe *qe = driver_qe_ensure();
+  if (qe == NULL) {
+    append_driver_diag(run, "E0001",
+                       "out of memory while creating query engine");
+    return;
+  }
+  qe_stats_reset(qe);
+  g_eval_seq++;
+  if (g_eval_seq == 0) {
+    g_eval_seq = 1;
+  }
+  QeRequest *roots =
+      (QeRequest *)calloc(run->n_mods, sizeof(QeRequest));
+  if (roots == NULL) {
+    append_driver_diag(run, "E0001",
+                       "out of memory while scheduling module queries");
+    return;
+  }
+  int persist_active = 0;
+  if (run->store_active && run->store != NULL) {
+    if (qe_persist_attach(qe, run->store, "driver-modules-v1") != 0) {
+      free(roots);
+      append_driver_diag(run, "E0001",
+                         "cannot attach persistent query graph");
+      return;
+    }
+    QePersistStats pload;
+    memset(&pload, 0, sizeof(pload));
+    if (qe_persist_load(qe, &pload) < 0) {
+      qe_persist_detach(qe);
+      free(roots);
+      append_driver_diag(run, "E0001",
+                         "cannot read persistent query graph");
+      return;
+    }
+    persist_active = 1;
+  }
+  for (size_t i = 0; i < run->n_mods; i++) {
+    Module *m = run->mods[i];
+    QDriveNode *qn = qnode_ensure(m->path);
+    if (qn == NULL) {
+      if (persist_active) {
+        qe_persist_detach(qe);
+      }
+      free(roots);
+      append_driver_diag(run, "E0001",
+                         "out of memory while interning module query");
+      return;
+    }
+    m->qnode = qn;
+    qn->cur = m;
+    qn->run = run;
+    qn->last_body_seq = 0;
+    qn->last_body_cached = 0;
+    compute_dep_hash(run, m, m->eval_dep_hash);
+    qe_set_input(qe, qn->input_tag, query_input_version(m));
+    if (!m->has_cached ||
+        memcmp(m->cached_dep_hash, m->eval_dep_hash, 32) != 0) {
+      qe_invalidate(qe, qn->key);
+    }
+    roots[i].key = qn->key;
+    roots[i].fn = drive_module_query;
+    roots[i].ud = qn;
+    roots[i].kind = DRIVER_QE_KIND;
+    roots[i].version = DRIVER_QE_VERSION;
+  }
+  uint64_t failures = qe_eval_roots(qe, roots, run->n_mods, NULL);
+  free(roots);
+  QeStats qs = qe_stats(qe);
+  run->stats.query_hits = qs.hits;
+  run->stats.query_recomputed = qs.recomputed;
+  run->stats.query_early_cutoffs = qs.early_cutoffs;
+  run->stats.query_threads = (uint64_t)qe_threads(qe);
+  run->stats.query_cancelled = qs.cancelled;
+  run->stats.query_steals = qs.steals;
+  run->stats.query_help_waits = qs.help_waits;
+  run->stats.query_help_tasks = qs.help_tasks;
+  if (failures != 0) {
+    append_driver_diag(run, "E0000",
+                       "query evaluation failed for one or more modules");
+  }
+  for (size_t i = 0; i < run->n_mods; i++) {
+    Module *m = run->mods[i];
+    QDriveNode *qn = m->qnode;
+    int body_ran = qn != NULL && qn->last_body_seq == g_eval_seq;
+    if (qn != NULL && (body_ran || qn->has_outcome)) {
+      module_apply_outcome(m, qn);
+    } else if (!m->has_cached ||
+               memcmp(m->cached_dep_hash, m->eval_dep_hash, 32) != 0) {
+      append_driver_diag(run, "E0001",
+                         "query cache hit without materialized module outcome");
+    }
+    if (body_ran && qn != NULL && !qn->last_body_cached) {
+      m->checked_now = 1;
+      run->stats.files_checked++;
+    } else {
+      m->from_cache = 1;
+      run->stats.files_cached++;
+    }
+  }
+  for (size_t i = 0; i < run->n_mods; i++) {
+    Module *m = run->mods[i];
+    if (m->checked_now) {
+      cache_store_result(run, m, m->eval_dep_hash);
+    }
+  }
+  if (persist_active) {
+    QePersistStats psave;
+    memset(&psave, 0, sizeof(psave));
+    if (qe_persist_save(qe, &psave) != 0 || psave.write_errors != 0) {
+      append_driver_diag(run, "E0001",
+                         "cannot persist query graph metadata");
+    }
+    qe_persist_detach(qe);
+  }
+  for (size_t i = 0; i < run->n_mods; i++) {
+    Module *m = run->mods[i];
+    if (m->qnode != NULL) {
+      m->qnode->cur = NULL;
+      m->qnode->run = NULL;
+      m->qnode = NULL;
+    }
+  }
 }
 
 /* ---- diagnostics / output --------------------------------------------- */
@@ -2676,8 +3209,9 @@ static int check_single_file_linked(Run *run, Module *root_mod,
   LangProgram *prog = NULL;
   LangDiag ldiag;
   lang_diag_init(&ldiag);
-  int lrc = lang_program_load_source(canon, (const char *)root_mod->src,
-                                     root_mod->src_len, &prog, &ldiag);
+  int lrc = lang_program_load_source_jobs(
+      canon, (const char *)root_mod->src, root_mod->src_len,
+      g_requested_jobs, &prog, &ldiag);
   run->stats.files_total = 1;
   run->stats.modules = 1;
   if (lrc != 0) {
@@ -2776,9 +3310,7 @@ static int check_single_file(Run *run, const char *path, int json) {
     for (size_t i = 0; i < run->n_mods; i++) {
       topo_visit(&tc, i);
     }
-    for (size_t i = 0; i < tc.n_order; i++) {
-      module_check(run, run->mods[tc.order[i]]);
-    }
+    run_eval_modules(run);
   }
   free(tc.state);
   free(tc.stack);
@@ -2795,6 +3327,28 @@ static int check_single_file(Run *run, const char *path, int json) {
 }
 
 /* ---- directory / package driver --------------------------------------- */
+
+/* Check whether an external dependency package is present in the offline
+ * cache or vendor tree under root. */
+static int driver_offline_dep_present(const char *root, const char *name) {
+  if (root == NULL || name == NULL) {
+    return 0;
+  }
+  char *cache = path_join(root, ".lang/pkg");
+  char *cached = cache != NULL ? path_join(cache, name) : NULL;
+  int found = cached != NULL && is_dir_path(cached);
+  free(cached);
+  free(cache);
+  if (found) {
+    return 1;
+  }
+  char *vendor = path_join(root, "vendor");
+  char *vend = vendor != NULL ? path_join(vendor, name) : NULL;
+  found = vend != NULL && is_dir_path(vend);
+  free(vend);
+  free(vendor);
+  return found;
+}
 
 static int check_directory(Run *run, const char *dir_path, int json) {
   char *root = canonical_or_dup(dir_path);
@@ -2842,6 +3396,45 @@ static int check_directory(Run *run, const char *dir_path, int json) {
   } else {
     memset(&manifest, 0, sizeof(manifest));
   }
+  if (has_manifest) {
+    char werr[512];
+    werr[0] = '\0';
+    int ws_root_flag = 0;
+    if (!lang_pkg_workspace_info(root, &run->workspace_root, &ws_root_flag,
+                                 &run->ws_members, &run->n_ws_members, werr,
+                                 sizeof(werr))) {
+      fprintf(stderr, "lang: error: %s\n", werr);
+      manifest_free(&manifest);
+      free(mpath);
+      free(root);
+      run->root = NULL;
+      return 1;
+    }
+    (void)ws_root_flag;
+    for (size_t di = 0; di < manifest.n_deps; di++) {
+      const ManifestDep *dep = &manifest.deps[di];
+      if (dep->git == NULL && dep->version_req == NULL) {
+        continue;
+      }
+      int present = driver_offline_dep_present(root, dep->name);
+      if (!present && run->workspace_root != NULL &&
+          strcmp(run->workspace_root, root) != 0) {
+        present = driver_offline_dep_present(run->workspace_root, dep->name);
+      }
+      if (!present) {
+        fprintf(stderr,
+                "lang: error: %s dependency '%s' needs fetch: not present in "
+                ".lang/pkg or vendor (build/check/test never access the "
+                "network; run `lang pkg fetch` first)\n",
+                dep->version_req != NULL ? "registry" : "git", dep->name);
+        manifest_free(&manifest);
+        free(mpath);
+        free(root);
+        run->root = NULL;
+        return 1;
+      }
+    }
+  }
   run_setup_store(run);
   load_persistent_cache(run);
 
@@ -2885,10 +3478,26 @@ static int check_directory(Run *run, const char *dir_path, int json) {
     run_finish_store(run);
     return 2;
   }
-  if (is_dir_path(scan_root)) {
-    scan_lore_dir(scan_root, &roots, 0);
-  } else {
-    scan_lore_dir(root, &roots, 0);
+  {
+    ScanCtx sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    sctx.root = root;
+    sctx.policy = pkg->manifest.symlink_policy;
+    char serr[512];
+    serr[0] = '\0';
+    const char *start_dir = is_dir_path(scan_root) ? scan_root : root;
+    int sok = scan_lore_dir(&sctx, start_dir, &roots, serr, sizeof(serr));
+    while (sctx.depth > 0) {
+      scan_pop_dir(&sctx);
+    }
+    if (!sok) {
+      fprintf(stderr, "lang: error: %s\n", serr);
+      free(scan_root);
+      strlist_free(&roots);
+      free(mpath);
+      run_finish_store(run);
+      return 1;
+    }
   }
   free(scan_root);
 
@@ -2966,9 +3575,7 @@ static int check_directory(Run *run, const char *dir_path, int json) {
     for (size_t i = 0; i < run->n_mods; i++) {
       topo_visit(&tc, i);
     }
-    for (size_t i = 0; i < tc.n_order; i++) {
-      module_check(run, run->mods[tc.order[i]]);
-    }
+    run_eval_modules(run);
   }
   free(tc.state);
   free(tc.stack);
@@ -2991,6 +3598,7 @@ static int check_directory(Run *run, const char *dir_path, int json) {
 
 void lang_driver_reset(void) {
   memcache_clear();
+  driver_query_reset();
   memset(&g_stats, 0, sizeof(g_stats));
   g_driver_init = 1;
 }
@@ -3003,7 +3611,25 @@ LangDriverStats lang_driver_stats(void) {
   return g_stats;
 }
 
+void lang_driver_set_no_cache(int no_cache) {
+  g_no_cache = no_cache != 0;
+}
+
 int lang_check_path(const char *path, int json) {
+  return lang_check_path_jobs(path, json, 1u);
+}
+
+int lang_check_path_jobs(const char *path, int json, unsigned jobs) {
+  return lang_check_path_jobs_opts(path, json, jobs, g_no_cache);
+}
+
+int lang_check_path_jobs_opts(const char *path, int json, unsigned jobs,
+                              int no_cache) {
+  if (jobs < 1u) {
+    jobs = 1u;
+  }
+  g_requested_jobs = jobs;
+  g_no_cache = no_cache != 0;
   if (!g_driver_init) {
     memset(&g_cache, 0, sizeof(g_cache));
     memset(&g_stats, 0, sizeof(g_stats));

@@ -1,0 +1,18 @@
+//! Runnable documentation example for generic monomorphization.
+/// ```lang-doc-test run
+/// struct Box[T] { value: T }
+/// enum Maybe[T] { None, Some(T) }
+/// fn id[T](x: T) -> T { return x; }
+/// fn wrap[T](x: T) -> Maybe[T] { return Maybe::Some(x); }
+/// fn main() -> i32 {
+///   Box[i32] b = Box[i32](7);
+///   Maybe[i32] m = wrap(3);
+///   if id(b.value) != 7 { return 1; }
+///   match m {
+///     Maybe::Some(v) => { if v != 3 { return 2; } },
+///     Maybe::None => { return 3; },
+///   }
+///   return 0;
+/// }
+/// ```
+pub fn example_generics() -> i32 { return 0; }

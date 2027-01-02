@@ -115,6 +115,7 @@ def compile_harness(tmp: Path):
         *sorted((SRC / "ir").glob("*.c")),
         *sorted((SRC / "codegen").glob("*.c")),
         SRC / "backend" / "direct_x64.c",
+        SRC / "backend" / "vector_loop.c",
         *sorted((SRC / "frontend").glob("*.c")),
     ]
     cmd = [cc, *CFLAGS, *[str(s) for s in sources], "-o", str(direct)]
@@ -162,7 +163,8 @@ class Obj:
         ordered = [s for s in self.symbols if s["bind"] == "local"] + \
                   [s for s in self.symbols if s["bind"] != "local"]
         bind_val = {"local": 0, "global": 1, "weak": 2}
-        type_val = {"notype": 0, "object": 1, "func": 2, "section": 3}
+        type_val = {"notype": 0, "object": 1, "func": 2, "section": 3,
+                    "ifunc": 10}
         strtab = bytearray(b"\0")
 
         def add_str(st, s):
@@ -640,6 +642,20 @@ def main():
             if slot != got_info["syms"]["answer"]["value"]:
                 fail(f"{tag}: GOT slot does not contain answer address")
         print("PASS: GOTPCREL / GOTPCRELX / REX_GOTPCRELX resolution")
+
+        # GNU as's implicit undefined `_GLOBAL_OFFSET_TABLE_` pseudo-symbol
+        # must not be reported as an unresolved symbol alongside real ones.
+        pseudo_undef = build_undef_object()
+        pseudo_undef.sym("_GLOBAL_OFFSET_TABLE_", "undef", 0, 0, "global",
+                         "notype")
+        pseudo_o = write_obj(tmp, "pseudo_undef.o", pseudo_undef.build())
+        res = run_cmd([harness, "link-exe", tmp / "pseudo_fail.bin", "3", "0",
+                       "auto", "-", pseudo_o], expect=1)
+        if "undefined symbol 'missing'" not in res.stderr:
+            fail(f"missing real undefined diagnostic: {res.stderr}")
+        if "_GLOBAL_OFFSET_TABLE_" in res.stderr:
+            fail(f"pseudo GOT symbol leaked into diagnostics: {res.stderr}")
+        print("PASS: linker ignores _GLOBAL_OFFSET_TABLE_ pseudo-symbol")
 
         # Merged relocatable output and round-trip.
         merged = tmp / "merged.o"
@@ -1359,6 +1375,21 @@ def main():
         rbi = parse_elf(rel_bad.read_bytes())
         if 99 not in {r["type"] for r in rbi["relas"].get(".rela.text", [])}:
             fail("relocatable output did not preserve unknown relocation type")
+
+        # STT_GNU_IFUNC symbols fail loudly instead of being mis-applied as
+        # ordinary functions (no resolver call is synthesized).
+        ifunc = Obj()
+        ifunc.text = b"\xc3"
+        ifunc.sym("main", "text", 0, 1, "global", "func")
+        ifunc.sym("resolver", "text", 0, 1, "global", "ifunc")
+        ifunc_o = write_obj(tmp, "ifunc.o", ifunc.build())
+        for mode in ("exe", "rel"):
+            rc, diags = run_diag(harness, [mode, "0", "0", "auto", "-",
+                                           ifunc_o])
+            if rc != -5 or not any(d["code"] == -5 and
+                                   "STT_GNU_IFUNC" in d["message"]
+                                   for d in diags):
+                fail(f"IFUNC rejection ({mode}) wrong: rc={rc} diags={diags}")
         print("PASS: structured diagnostics for errors and edge cases")
 
         # Default human-readable diagnostics on stderr for object failures.

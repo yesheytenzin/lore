@@ -88,6 +88,7 @@ static int measure_rec(const LangIrModule *mod, uint32_t type,
     case LIR_T_I64:
     case LIR_T_U64:
     case LIR_T_F64:
+    case LIR_T_FN:
       *out_size = 8u;
       *out_align = 8u;
       return 0;
@@ -99,7 +100,12 @@ static int measure_rec(const LangIrModule *mod, uint32_t type,
     case LIR_T_ARRAY: {
       uint64_t es = 0u;
       uint64_t ea = 1u;
-      (void)measure_rec(mod, t->elem, depth + 1u, &es, &ea);
+      if (t->compact_elem_width != 0u) {
+        es = (uint64_t)t->compact_elem_width;
+        ea = es;
+      } else {
+        (void)measure_rec(mod, t->elem, depth + 1u, &es, &ea);
+      }
       uint64_t len = t->len > 0 ? (uint64_t)t->len : 0u;
       *out_align = ea;
       *out_size = len * es;
@@ -116,7 +122,12 @@ static int measure_rec(const LangIrModule *mod, uint32_t type,
       for (uint32_t f = 0; f < t->n_fields; f++) {
         uint64_t fs = 0u;
         uint64_t fa = 1u;
-        (void)measure_rec(mod, t->fields[f].type, depth + 1u, &fs, &fa);
+        if (t->fields[f].compact_width != 0u) {
+          fs = (uint64_t)t->fields[f].compact_width;
+          fa = fs;
+        } else {
+          (void)measure_rec(mod, t->fields[f].type, depth + 1u, &fs, &fa);
+        }
         if (fa > align) {
           align = fa;
         }
@@ -180,6 +191,88 @@ int lang_ir_layout_type_measure(const LangIrModule *mod, uint32_t type,
     return -1;
   }
   return measure_rec(mod, type, 0u, out_size, out_align);
+}
+
+/* Natural LLVM/IR storage width of a scalar type in bytes; 0 for aggregates
+ * whose layout is computed recursively. */
+static uint8_t ir_storage_width(const LangIrModule *mod, uint32_t type) {
+  if (mod == NULL || type >= mod->n_types) {
+    return 0u;
+  }
+  switch (mod->types[type].kind) {
+    case LIR_T_BOOL:
+      return 1u;
+    case LIR_T_I32:
+    case LIR_T_U32:
+      return 4u;
+    case LIR_T_I64:
+    case LIR_T_U64:
+    case LIR_T_F64:
+    case LIR_T_FN:
+    case LIR_T_ENUM:
+      return 8u;
+    default:
+      return 0u;
+  }
+}
+
+/* Source-type-directed compact width: NULL means keep the natural IR width.
+ * Source narrow integers are distinct source types even though lowering maps
+ * them onto i32/u32; packed enums have their own scalar storage width. */
+static uint8_t compact_scalar_width(const LangIrModule *mod, uint32_t type,
+                                    uint8_t src_kind) {
+  if (mod == NULL || type >= mod->n_types) {
+    return 0u;
+  }
+  const LangIrType *t = &mod->types[type];
+  if (t->kind == LIR_T_ENUM) {
+    if (t->enum_packing != LANG_IR_ENUM_PACK_NONE) {
+      unsigned w = lang_ir_enum_storage_width(mod, type);
+      return w < 8u ? (uint8_t)w : 0u;
+    }
+    return 0u;
+  }
+  switch (src_kind & LANG_IR_SRC_KIND_MASK) {
+    case LANG_TYPE_I8:
+    case LANG_TYPE_U8:
+      return t->kind == LIR_T_I32 || t->kind == LIR_T_U32 ? 1u : 0u;
+    case LANG_TYPE_I16:
+    case LANG_TYPE_U16:
+      return t->kind == LIR_T_I32 || t->kind == LIR_T_U32 ? 2u : 0u;
+    default:
+      break;
+  }
+  uint8_t natural = ir_storage_width(mod, type);
+  if ((t->kind == LIR_T_I32 || t->kind == LIR_T_U32) && natural > 4u) {
+    return 4u;
+  }
+  return 0u;
+}
+
+static uint8_t compact_field_width(const LangIrModule *mod,
+                                   const LangIrField *f) {
+  if (f == NULL) {
+    return 0u;
+  }
+  uint8_t w = compact_scalar_width(mod, f->type, f->src_kind);
+  if (w == 0u) {
+    return 0u;
+  }
+  uint8_t natural = ir_storage_width(mod, f->type);
+  return natural != 0u && w < natural ? w : 0u;
+}
+
+static uint8_t compact_array_elem_width(const LangIrModule *mod,
+                                        const LangIrType *t) {
+  if (t == NULL || t->kind != LIR_T_ARRAY || t->elem >= mod->n_types) {
+    return 0u;
+  }
+  uint8_t w = compact_scalar_width(mod, t->elem, t->elem_src_kind);
+  if (w == 0u) {
+    return 0u;
+  }
+  uint8_t natural = ir_storage_width(mod, t->elem);
+  return natural != 0u && w < natural ? w : 0u;
 }
 
 typedef struct LayoutFieldKey {
@@ -268,6 +361,61 @@ static int fn_add_locals(LangIrFunction *fn, size_t count, uint32_t *out_base) {
  * variant table declines packing. Multi-payload variants are bit-packed by
  * FIELDS when all payload bits plus the tag fit in 64 bits. */
 
+static unsigned enum_payload_bits(const LangIrVariant *var,
+                                  uint32_t payload) {
+  if (var->payload_types == NULL || payload >= var->n_payload) {
+    return 0u;
+  }
+  uint32_t pt = var->payload_types[payload];
+  uint8_t sk = 0u;
+  if (var->payload_kinds != NULL) {
+    sk = var->payload_kinds[payload];
+  }
+  switch (sk & LANG_IR_SRC_KIND_MASK) {
+    case LANG_TYPE_BOOL:
+      return pt == (uint32_t)LIR_T_BOOL ? 1u : 0u;
+    case LANG_TYPE_I8:
+    case LANG_TYPE_U8:
+      return pt == (uint32_t)LIR_T_I32 || pt == (uint32_t)LIR_T_U32 ? 8u
+                                                                   : 0u;
+    case LANG_TYPE_I16:
+    case LANG_TYPE_U16:
+      return pt == (uint32_t)LIR_T_I32 || pt == (uint32_t)LIR_T_U32 ? 16u
+                                                                   : 0u;
+    case LANG_TYPE_I32:
+    case LANG_TYPE_U32:
+      return pt == (uint32_t)LIR_T_I32 || pt == (uint32_t)LIR_T_U32 ? 32u
+                                                                   : 0u;
+    case LANG_TYPE_I64:
+    case LANG_TYPE_U64:
+    case LANG_TYPE_ISIZE:
+    case LANG_TYPE_USIZE:
+      return pt == (uint32_t)LIR_T_I64 || pt == (uint32_t)LIR_T_U64 ? 64u
+                                                                   : 0u;
+    default:
+      break;
+  }
+  if (pt == (uint32_t)LIR_T_BOOL) {
+    return 1u;
+  }
+  if (pt == (uint32_t)LIR_T_I32 || pt == (uint32_t)LIR_T_U32) {
+    return 32u;
+  }
+  if (pt == (uint32_t)LIR_T_I64 || pt == (uint32_t)LIR_T_U64) {
+    return 64u;
+  }
+  return 0u;
+}
+
+static uint8_t enum_tag_bits(uint32_t n_variants) {
+  uint64_t nv = (uint64_t)n_variants;
+  uint8_t bits = 0u;
+  while (bits < 64u && (UINT64_C(1) << bits) < nv) {
+    bits++;
+  }
+  return bits;
+}
+
 static uint8_t plan_enum_packing(const LangIrType *t, int *malformed,
                                  uint8_t *out_payload_bits) {
   *malformed = 0;
@@ -297,58 +445,83 @@ static uint8_t plan_enum_packing(const LangIrType *t, int *malformed,
     }
     uint32_t bits = 0u;
     for (uint32_t p = 0; p < var->n_payload; p++) {
-      uint32_t pt = var->payload_types[p];
-      if (pt != LIR_T_BOOL && pt != LIR_T_I32 && pt != LIR_T_U32) {
+      unsigned w = enum_payload_bits(var, p);
+      if (w == 0u) {
         return LANG_IR_ENUM_PACK_NONE;
       }
-      if (pt != LIR_T_BOOL) {
+      if (w != 1u) {
         all_bool = 0;
-        bits += 32u;
-      } else {
-        bits += 1u;
       }
+      bits += w;
     }
     if (bits > max_bits) {
       max_bits = bits;
     }
   }
   if (all_bool && !multi_payload) {
-    /* ((tag << 1) | bool): uint32 tag fits comfortably in 63 bits. */
     if (t->n_variants > 0x7fffffffu) {
       return LANG_IR_ENUM_PACK_NONE;
     }
     *out_payload_bits = 1u;
     return LANG_IR_ENUM_PACK_BOOL;
   }
-  if (!multi_payload) {
-    /* ((tag << 32) | low32): tag must stay a non-negative i32. */
-    if (max_bits > 32u || t->n_variants > 0x7fffffffu) {
+  if (!multi_payload && max_bits == 32u) {
+    if (t->n_variants > 0x7fffffffu) {
       return LANG_IR_ENUM_PACK_NONE;
     }
     *out_payload_bits = 32u;
     return LANG_IR_ENUM_PACK_WORD32;
   }
-  /* Multi-payload variants: pack each payload into a bit field (bool = 1
-   * bit, i32/u32 = 32 bits) with the variant tag above all payload bits:
-   * ((tag << payload_bits) | packed_payload). The tag and payload must fit
-   * in one 64-bit scalar. A single-variant enum needs no tag bits and may
-   * use the full 64 payload bits; otherwise reserve ceil(log2(n_variants))
-   * tag bits. */
-  {
-    uint64_t tag_bits = 0u;
-    uint64_t nv = (uint64_t)t->n_variants;
-    while (tag_bits < 64u && (UINT64_C(1) << tag_bits) < nv) {
-      tag_bits++;
-    }
-    if (tag_bits < 64u && nv > (UINT64_C(1) << tag_bits)) {
-      tag_bits = 64u;
-    }
-    if (max_bits > 64u || (uint64_t)max_bits + tag_bits > 64u) {
-      return LANG_IR_ENUM_PACK_NONE;
-    }
-    *out_payload_bits = (uint8_t)max_bits;
-    return LANG_IR_ENUM_PACK_FIELDS;
+  uint8_t tag_bits = enum_tag_bits(t->n_variants);
+  if (t->n_variants > 1u && tag_bits >= 64u) {
+    return LANG_IR_ENUM_PACK_NONE;
   }
+  if (max_bits == 0u || max_bits > 64u ||
+      (uint64_t)max_bits + (t->n_variants > 1u ? tag_bits : 0u) > 64u) {
+    return LANG_IR_ENUM_PACK_NONE;
+  }
+  *out_payload_bits = (uint8_t)max_bits;
+  return LANG_IR_ENUM_PACK_FIELDS;
+}
+
+/* A two-variant option-like enum with one nullary variant and one non-null
+ * 64-bit handle payload needs no tag: 0 encodes the nullary variant and a
+ * non-zero handle encodes the payload variant. */
+static int plan_enum_niche64(const LangIrType *t, uint32_t *out_nullary,
+                             uint32_t *out_payload) {
+  if (t->n_variants != 2u || t->variants == NULL) {
+    return 0;
+  }
+  int nullary = -1;
+  int payload = -1;
+  for (uint32_t v = 0; v < t->n_variants; v++) {
+    const LangIrVariant *var = &t->variants[v];
+    if (var->n_payload == 0u) {
+      if (nullary >= 0) {
+        return 0;
+      }
+      nullary = (int)v;
+      continue;
+    }
+    if (var->n_payload != 1u || var->payload_types == NULL ||
+        var->payload_types[0] != (uint32_t)LIR_T_I64) {
+      return 0;
+    }
+    uint8_t sk = var->payload_kinds != NULL ? var->payload_kinds[0] : 0u;
+    if ((sk & LANG_IR_SRC_NONNULL_HANDLE) == 0u) {
+      return 0;
+    }
+    if (payload >= 0) {
+      return 0;
+    }
+    payload = (int)v;
+  }
+  if (nullary < 0 || payload < 0) {
+    return 0;
+  }
+  *out_nullary = (uint32_t)nullary;
+  *out_payload = (uint32_t)payload;
+  return 1;
 }
 
 static int rewrite_function(LangIrFunction *fn, const LangIrModule *mod,
@@ -520,7 +693,12 @@ static int plan_type_metadata(LangIrModule *mod, LangIrLayoutStats *st) {
         uint64_t max_align = 1u;
         for (uint32_t f = 0; f < t->n_fields; f++) {
           uint64_t fs = 0u, fa = 1u;
-          (void)measure_rec(mod, t->fields[f].type, 0u, &fs, &fa);
+          if (t->fields[f].compact_width != 0u) {
+            fs = (uint64_t)t->fields[f].compact_width;
+            fa = fs;
+          } else {
+            (void)measure_rec(mod, t->fields[f].type, 0u, &fs, &fa);
+          }
           if (fa > max_align) {
             max_align = fa;
           }
@@ -539,7 +717,12 @@ static int plan_type_metadata(LangIrModule *mod, LangIrLayoutStats *st) {
       }
     } else if (t->kind == LIR_T_ARRAY) {
       uint64_t es = 0u, ea = 1u;
-      (void)measure_rec(mod, t->elem, 0u, &es, &ea);
+      if (t->compact_elem_width != 0u) {
+        es = (uint64_t)t->compact_elem_width;
+        ea = es;
+      } else {
+        (void)measure_rec(mod, t->elem, 0u, &es, &ea);
+      }
       t->layout_stride = es;
       if (st != NULL) {
         st->array_types_measured++;
@@ -556,15 +739,33 @@ static int plan_type_metadata(LangIrModule *mod, LangIrLayoutStats *st) {
   return 0;
 }
 
-/* Natural width of a value inside a native heap cell. */
-static uint8_t native_width(uint32_t type) {
-  if (type == (uint32_t)LIR_T_BOOL) {
+/* Natural width of a value inside a native heap cell. Narrow source integer
+ * kinds map onto i32/u32 in IR but keep their byte/halfword storage width. */
+static uint8_t native_width(const LangIrModule *mod, uint32_t type,
+                            uint8_t src_kind) {
+  if (mod == NULL || type >= mod->n_types) {
+    return 8u;
+  }
+  const LangIrType *t = &mod->types[type];
+  if (t->kind == LIR_T_ENUM && t->enum_packing != LANG_IR_ENUM_PACK_NONE) {
+    return (uint8_t)lang_ir_enum_storage_width(mod, type);
+  }
+  if (t->kind == LIR_T_BOOL) {
     return 1u;
   }
-  if (type == (uint32_t)LIR_T_I32 || type == (uint32_t)LIR_T_U32) {
-    return 4u;
+  if (t->kind != LIR_T_I32 && t->kind != LIR_T_U32) {
+    return 8u;
   }
-  return 8u;
+  switch (src_kind & LANG_IR_SRC_KIND_MASK) {
+    case LANG_TYPE_I8:
+    case LANG_TYPE_U8:
+      return 1u;
+    case LANG_TYPE_I16:
+    case LANG_TYPE_U16:
+      return 2u;
+    default:
+      return 4u;
+  }
 }
 
 static void native_mark(const LangIrModule *mod, uint8_t *mark,
@@ -597,6 +798,16 @@ static void native_mark_reachable(const LangIrModule *mod, uint8_t *mark) {
           if (ft < mod->n_types && mark[ft] == 0u) {
             mark[ft] = 1u;
           }
+        }
+      } else if (t->kind == LIR_T_FN && t->fn_params != NULL) {
+        for (uint32_t p = 0; p < t->n_fn_params; p++) {
+          uint32_t pt = t->fn_params[p];
+          if (pt < mod->n_types && mark[pt] == 0u) {
+            mark[pt] = 1u;
+          }
+        }
+        if (t->fn_ret < mod->n_types && mark[t->fn_ret] == 0u) {
+          mark[t->fn_ret] = 1u;
         }
       } else if (t->kind == LIR_T_ENUM && t->variants != NULL) {
         for (uint32_t v = 0; v < t->n_variants; v++) {
@@ -713,10 +924,10 @@ static void native_pin_addressed(LangIrModule *mod) {
 /* Assign struct offsets by descending slot width. Widths are powers of two,
  * so every slot is naturally aligned and no interior padding is needed. */
 static void native_assign_offsets(LangIrType *t) {
-  static const uint8_t k_widths[3] = {8u, 4u, 1u};
-  static const uint8_t k_shifts[3] = {3u, 2u, 0u};
+  static const uint8_t k_widths[4] = {8u, 4u, 2u, 1u};
+  static const uint8_t k_shifts[4] = {3u, 2u, 1u, 0u};
   uint64_t off = 0u;
-  for (size_t w = 0; w < 3u; w++) {
+  for (size_t w = 0; w < 4u; w++) {
     for (uint32_t f = 0; f < t->n_fields; f++) {
       LangIrNativeSlot *slot = &t->native_fields[f];
       if (slot->width != k_widths[w]) {
@@ -724,7 +935,7 @@ static void native_assign_offsets(LangIrType *t) {
       }
       slot->offset = off;
       slot->shift = k_shifts[w];
-      slot->is_signed = slot->width == 4u &&
+      slot->is_signed = slot->width < 8u &&
                                 t->fields[f].type == (uint32_t)LIR_T_I32
                             ? 1u
                             : 0u;
@@ -732,6 +943,96 @@ static void native_assign_offsets(LangIrType *t) {
     }
   }
   t->native_words = layout_align_up(off, 8u) / 8u;
+}
+
+/* Plan compact storage widths for inline/LLVM aggregates. Fields/array
+ * elements narrower than their IR type get a compact_width/compact_elem_width
+ * live byte slot. @repr(c), extern-reachable aggregates, and address-taken
+ * fields/arrays stay at their natural IR width because external ABI, pointers,
+ * and views access whole IR values. */
+static int plan_compact_storage(LangIrModule *mod, LangIrLayoutStats *st) {
+  size_t n_types = mod->n_types;
+  for (size_t ti = 0; ti < n_types; ti++) {
+    LangIrType *t = &mod->types[ti];
+    if (t->kind == LIR_T_STRUCT && t->fields != NULL) {
+      for (uint32_t f = 0; f < t->n_fields; f++) {
+        t->fields[f].compact_width = 0u;
+      }
+    }
+    if (t->kind == LIR_T_ARRAY) {
+      t->compact_elem_width = 0u;
+    }
+  }
+  uint8_t *external = (uint8_t *)calloc(n_types == 0u ? 1u : n_types, 1u);
+  if (external == NULL) {
+    return 1;
+  }
+  native_mark_external(mod, external);
+  for (size_t ti = 0; ti < n_types; ti++) {
+    LangIrType *t = &mod->types[ti];
+    if (external[ti] != 0u) {
+      continue;
+    }
+    if (t->kind == LIR_T_STRUCT && t->repr_c == 0u && t->fields != NULL) {
+      for (uint32_t f = 0; f < t->n_fields; f++) {
+        t->fields[f].compact_width = compact_field_width(mod, &t->fields[f]);
+      }
+    } else if (t->kind == LIR_T_ARRAY) {
+      t->compact_elem_width = compact_array_elem_width(mod, t);
+    }
+  }
+  free(external);
+  for (size_t fi = 0; fi < mod->n_funcs; fi++) {
+    const LangIrFunction *fn = &mod->funcs[fi];
+    for (size_t i = 0; i < fn->n_instrs; i++) {
+      const LangIrInstr *in = &fn->instrs[i];
+      if (in->type >= mod->n_types) {
+        continue;
+      }
+      LangIrType *t = &mod->types[in->type];
+      switch (in->op) {
+        case LIR_LFIELD_ADDR:
+          if (t->kind == LIR_T_STRUCT && t->fields != NULL &&
+              in->a < t->n_fields) {
+            t->fields[in->a].compact_width = 0u;
+          }
+          break;
+        case LIR_LARRAY_ADDR:
+        case LIR_VIEW_NEW:
+          if (t->kind == LIR_T_ARRAY) {
+            t->compact_elem_width = 0u;
+          }
+          break;
+        case LIR_VIEW_INDEX_ADDR:
+        case LIR_VIEW_INDEX_GET:
+        case LIR_VIEW_INDEX_SET:
+          for (size_t ti = 0; ti < mod->n_types; ti++) {
+            if (mod->types[ti].kind == LIR_T_ARRAY &&
+                mod->types[ti].elem == in->type) {
+              mod->types[ti].compact_elem_width = 0u;
+            }
+          }
+          break;
+        default:
+          break;
+      }
+    }
+  }
+  if (st != NULL) {
+    for (size_t ti = 0; ti < n_types; ti++) {
+      LangIrType *t = &mod->types[ti];
+      if (t->kind == LIR_T_STRUCT && t->fields != NULL) {
+        for (uint32_t f = 0; f < t->n_fields; f++) {
+          if (t->fields[f].compact_width != 0u) {
+            st->compact_fields_narrowed++;
+          }
+        }
+      } else if (t->kind == LIR_T_ARRAY && t->compact_elem_width != 0u) {
+        st->compact_arrays_narrowed++;
+      }
+    }
+  }
+  return 0;
 }
 
 /* Plan native heap cells. native_valid is set only after every type has been
@@ -755,7 +1056,9 @@ static int plan_native_cells(LangIrModule *mod, LangIrLayoutStats *st) {
     LangIrType *t = &mod->types[ti];
     if (t->kind == LIR_T_ARRAY) {
       t->native_elem_width =
-          external[ti] != 0u ? (uint8_t)8u : native_width(t->elem);
+          external[ti] != 0u
+              ? (uint8_t)8u
+              : native_width(mod, t->elem, t->elem_src_kind);
     } else if (t->kind == LIR_T_STRUCT && t->n_fields > 0u) {
       t->native_fields = (LangIrNativeSlot *)calloc((size_t)t->n_fields,
                                                     sizeof(LangIrNativeSlot));
@@ -764,9 +1067,11 @@ static int plan_native_cells(LangIrModule *mod, LangIrLayoutStats *st) {
         return 1;
       }
       for (uint32_t f = 0; f < t->n_fields; f++) {
-        t->native_fields[f].width = external[ti] != 0u
-                                        ? (uint8_t)8u
-                                        : native_width(t->fields[f].type);
+        t->native_fields[f].width =
+            external[ti] != 0u
+                ? (uint8_t)8u
+                : native_width(mod, t->fields[f].type,
+                               t->fields[f].src_kind);
       }
     }
   }
@@ -782,9 +1087,18 @@ static int plan_native_cells(LangIrModule *mod, LangIrLayoutStats *st) {
       if (st != NULL) {
         st->native_struct_bytes += (size_t)(8u * t->native_words);
         for (uint32_t f = 0; f < t->n_fields; f++) {
-          if (t->native_fields[f].width != 8u) {
+          uint8_t w = t->native_fields[f].width;
+          if (w != 8u) {
             st->native_fields_narrowed++;
-          } else if (native_width(t->fields[f].type) != 8u) {
+            if (w == 1u) {
+              st->native_fields_byte++;
+            } else if (w == 2u) {
+              st->native_fields_half++;
+            } else if (w == 4u) {
+              st->native_fields_word++;
+            }
+          } else if (native_width(mod, t->fields[f].type,
+                                  t->fields[f].src_kind) != 8u) {
             st->native_slots_pinned++;
           }
         }
@@ -794,7 +1108,7 @@ static int plan_native_cells(LangIrModule *mod, LangIrLayoutStats *st) {
       if (st != NULL) {
         if (t->native_elem_width != 8u) {
           st->native_arrays_narrowed++;
-        } else if (native_width(t->elem) != 8u) {
+        } else if (native_width(mod, t->elem, t->elem_src_kind) != 8u) {
           st->native_slots_pinned++;
         }
       }
@@ -827,7 +1141,12 @@ int lang_ir_layout_field_span(const LangIrModule *mod, uint32_t struct_type,
     return -1;
   }
   uint64_t fs = 8u, fa = 8u;
-  (void)measure_rec(mod, st->fields[field].type, 0u, &fs, &fa);
+  if (st->fields[field].compact_width != 0u) {
+    fs = (uint64_t)st->fields[field].compact_width;
+    fa = fs;
+  } else {
+    (void)measure_rec(mod, st->fields[field].type, 0u, &fs, &fa);
+  }
   if (out_offset != NULL) {
     *out_offset = st->field_offsets[field];
   }
@@ -973,7 +1292,8 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
     if (stats != NULL) {
       stats->enum_types_total++;
     }
-    if (t->enum_packing != LANG_IR_ENUM_PACK_NONE) {
+    if (t->repr_c != 0u ||
+        t->enum_packing != LANG_IR_ENUM_PACK_NONE) {
       continue;
     }
     int malformed = 0;
@@ -985,11 +1305,22 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
       failed = 1;
       break;
     }
+    uint32_t niche_nullary = 0u;
+    uint32_t niche_payload = 0u;
+    if (pack == LANG_IR_ENUM_PACK_NONE &&
+        plan_enum_niche64(t, &niche_nullary, &niche_payload)) {
+      pack = LANG_IR_ENUM_PACK_NICHE64;
+      pbits = 64u;
+    }
     if (pack == LANG_IR_ENUM_PACK_NONE) {
       continue;
     }
     t->enum_packing = pack;
     t->enum_payload_bits = pbits;
+    if (pack == LANG_IR_ENUM_PACK_NICHE64) {
+      t->niche_nullary_variant = niche_nullary;
+      t->niche_payload_variant = niche_payload;
+    }
     if (stats != NULL) {
       stats->enum_types_packed++;
       if (pack == LANG_IR_ENUM_PACK_BOOL) {
@@ -998,8 +1329,24 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
         stats->enum_word32_packed++;
       } else if (pack == LANG_IR_ENUM_PACK_FIELDS) {
         stats->enum_fields_packed++;
+      } else if (pack == LANG_IR_ENUM_PACK_NICHE64) {
+        stats->enum_niche64_packed++;
+      }
+      if (pack == LANG_IR_ENUM_PACK_FIELDS && pbits > 32u) {
+        stats->enum_wide_payload_packed++;
+      }
+      if (lang_ir_enum_storage_width(mod, (uint32_t)ti) < 8u) {
+        stats->enum_narrow_storage++;
       }
     }
+  }
+
+  /* Compute narrow field/array storage before struct ordering so the
+   * deterministic order uses compact byte widths where available. */
+  if (!failed && plan_compact_storage(mod, stats) != 0) {
+    (void)lang_ir_issue_add(issues, "E0000", "?", SIZE_MAX,
+                            "out of memory planning compact field widths");
+    failed = 1;
   }
 
   /* Build all plans before mutating types so type measurements see the
@@ -1013,7 +1360,7 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
       stats->struct_types_total++;
     }
     uint32_t n = t->n_fields;
-    if (n <= 1u) {
+    if (t->repr_c != 0u || n <= 1u) {
       continue;
     }
     if (t->fields == NULL) {
@@ -1039,7 +1386,12 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
     for (uint32_t f = 0; f < n; f++) {
       uint64_t fs = 0u;
       uint64_t fa = 1u;
-      (void)lang_ir_layout_type_measure(mod, t->fields[f].type, &fs, &fa);
+      if (t->fields[f].compact_width != 0u) {
+        fs = (uint64_t)t->fields[f].compact_width;
+        fa = fs;
+      } else {
+        (void)lang_ir_layout_type_measure(mod, t->fields[f].type, &fs, &fa);
+      }
       keys[f].align = fa;
       keys[f].size = fs;
       keys[f].old_index = f;
@@ -1110,6 +1462,18 @@ int lang_ir_layout_module(LangIrModule *mod, LangIrLayoutMode mode,
       if (mod->types[ti].kind == LIR_T_ENUM) {
         mod->types[ti].enum_packing = enum_old[ti];
         mod->types[ti].enum_payload_bits = enum_bits_old[ti];
+        if (enum_old[ti] != LANG_IR_ENUM_PACK_NICHE64) {
+          mod->types[ti].niche_nullary_variant = 0u;
+          mod->types[ti].niche_payload_variant = 0u;
+        }
+      }
+      if (mod->types[ti].kind == LIR_T_ARRAY) {
+        mod->types[ti].compact_elem_width = 0u;
+      }
+      if (mod->types[ti].fields != NULL) {
+        for (uint32_t f = 0; f < mod->types[ti].n_fields; f++) {
+          mod->types[ti].fields[f].compact_width = 0u;
+        }
       }
     }
     free(enum_old);

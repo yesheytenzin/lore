@@ -92,10 +92,10 @@ static int cmp_node_ptr_v(const void *a, const void *b) {
   return strcmp((*na)->name, (*nb)->name);
 }
 
-static PkgNode **sorted_deps_v(const PkgGraph *g, size_t *out_n) {
+static PkgNode **sorted_external_v(const PkgGraph *g, size_t *out_n) {
   size_t n = 0;
   for (size_t i = 0; i < g->n_nodes; i++) {
-    if (!g->nodes[i].is_root) {
+    if (!g->nodes[i].is_root && !g->nodes[i].workspace_member) {
       n++;
     }
   }
@@ -107,7 +107,7 @@ static PkgNode **sorted_deps_v(const PkgGraph *g, size_t *out_n) {
     }
     size_t k = 0;
     for (size_t i = 0; i < g->n_nodes; i++) {
-      if (!g->nodes[i].is_root) {
+      if (!g->nodes[i].is_root && !g->nodes[i].workspace_member) {
         arr[k++] = &g->nodes[i];
       }
     }
@@ -130,8 +130,28 @@ static int build_vendor_text(const PkgGraph *g, PkgNode *const *deps, size_t n,
     PkgNode *node = deps[i];
     vb_appendf(&b, "\n[package.%s]\nversion = ", node->name);
     vb_quoted(&b, node->version);
-    vb_append(&b, "\nsource = \"path\"\npath = ", 24);
-    vb_quoted(&b, node->rel_path);
+    if (node->source_kind == LANG_PKG_DEP_GIT) {
+      char ref_norm[300];
+      pkg_git_norm_ref(node->git_ref_kind, node->git_ref, ref_norm,
+                       sizeof(ref_norm));
+      vb_append(&b, "\nsource = \"git\"\ngit = ", 22);
+      vb_quoted(&b, node->git_url);
+      vb_append(&b, "\nref = ", 7);
+      vb_quoted(&b, ref_norm);
+      vb_append(&b, "\ncommit = ", 10);
+      vb_quoted(&b, node->git_commit);
+      if (node->git_subpath != NULL) {
+        vb_append(&b, "\nsubpath = ", 11);
+        vb_quoted(&b, node->git_subpath);
+      }
+    } else if (node->source_kind == LANG_PKG_DEP_REGISTRY) {
+      vb_append(&b, "\nsource = \"registry\"\nregistry = ", 32);
+      vb_quoted(&b, node->registry_name != NULL ? node->registry_name
+                                                : "default");
+    } else {
+      vb_append(&b, "\nsource = \"path\"\npath = ", 24);
+      vb_quoted(&b, node->rel_path);
+    }
     vb_append(&b, "\nvendor_path = ", 15);
     char vp[PKG_PATH_MAX];
     (void)snprintf(vp, sizeof(vp), "vendor/%s", node->name);
@@ -162,20 +182,25 @@ static int build_vendor_text(const PkgGraph *g, PkgNode *const *deps, size_t n,
   return 1;
 }
 
-int lang_pkg_vendor(const char *dir, const char *out_dir) {
+int lang_pkg_vendor_opts(const char *dir, const char *out_dir,
+                         const LangPkgOptions *options) {
   char err[PKG_ERR_MAX];
   err[0] = '\0';
   if (dir == NULL || out_dir == NULL) {
     fprintf(stderr, "lang: error: pkg vendor requires <dir> and --out DIR\n");
     return LANG_PKG_FAIL;
   }
+  PkgResolveOpts ropts;
+  memset(&ropts, 0, sizeof(ropts));
+  ropts.symlink_policy =
+      options != NULL ? options->symlink_policy : LANG_PKG_SYMLINK_DEFAULT;
   PkgGraph g;
-  if (!pkg_graph_resolve(dir, &g, err, sizeof(err))) {
+  if (!pkg_graph_resolve_ex(dir, &ropts, &g, err, sizeof(err))) {
     fprintf(stderr, "lang: error: %s\n", err);
     return LANG_PKG_FAIL;
   }
   size_t n = 0;
-  PkgNode **deps = sorted_deps_v(&g, &n);
+  PkgNode **deps = sorted_external_v(&g, &n);
   if (n > 0 && deps == NULL) {
     fprintf(stderr, "lang: error: out of memory\n");
     pkg_graph_free(&g);
@@ -211,7 +236,8 @@ int lang_pkg_vendor(const char *dir, const char *out_dir) {
       rc = LANG_PKG_FAIL;
       break;
     }
-    if (!pkg_copy_tree(node->abs_path, dst, err, sizeof(err))) {
+    if (!pkg_copy_tree_policy(node->abs_path, dst, g.symlink_policy, err,
+                              sizeof(err))) {
       fprintf(stderr, "lang: error: cannot vendor '%s': %s\n", node->name,
               err);
       rc = LANG_PKG_FAIL;
@@ -261,6 +287,10 @@ int lang_pkg_vendor(const char *dir, const char *out_dir) {
            vendor_root);
   }
   return rc;
+}
+
+int lang_pkg_vendor(const char *dir, const char *out_dir) {
+  return lang_pkg_vendor_opts(dir, out_dir, NULL);
 }
 
 /* ---- verification ----------------------------------------------------- */
@@ -513,7 +543,10 @@ int lang_pkg_vendor_verify_err(const char *out_dir, char *err, size_t err_sz) {
           goto done;
         }
       } else if (strcmp(key, "version") == 0 || strcmp(key, "path") == 0 ||
-                 strcmp(key, "source") == 0 ||
+                 strcmp(key, "source") == 0 || strcmp(key, "git") == 0 ||
+                 strcmp(key, "ref") == 0 || strcmp(key, "commit") == 0 ||
+                 strcmp(key, "registry") == 0 ||
+                 strcmp(key, "subpath") == 0 ||
                  strcmp(key, "dependencies") == 0) {
         /* accepted and not needed for verification */
       } else {

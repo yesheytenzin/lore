@@ -1,3 +1,5 @@
+#define _GNU_SOURCE
+#include "frontend/effects.h"
 #include "vm.h"
 
 #include "frontend/frontend.h"
@@ -5,16 +7,25 @@
 #include "frontend/mono.h"
 
 #include <errno.h>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#include <poll.h>
 #include <time.h>
 #include <unistd.h>
 #include <inttypes.h>
 #include <math.h>
 #include <stdarg.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern char **environ;
 
 /* ------------------------------------------------------------------ */
 /* Values                                                              */
@@ -42,10 +53,13 @@ typedef enum VKind {
   VK_ENUM,
   VK_BOX,
   VK_REF,
-  VK_PTR
+  VK_PTR,
+  VK_GUARD,
+  VK_FN
 } VKind;
 
 typedef struct VmBox VmBox;
+typedef struct Binding Binding;
 typedef struct Value Value;
 struct Value {
   VKind kind;
@@ -77,11 +91,15 @@ struct Value {
     struct {
       Value *place;
       int is_mut;
+      struct Binding *binding;
+      VmBox *box;
     } ref;
     struct {
       Value *base;
       int64_t off;
     } ptr;
+    struct VmGuard *guard;
+    const LangItem *fn;
   } as;
 };
 
@@ -90,12 +108,18 @@ struct VmBox {
   int freed;
 };
 
-typedef struct Binding {
+struct Binding {
   const char *name;
   Value val;
   const LangType *decl_type;
+  int drop_live; /* owned drop-typed binding whose value is still live */
+  int alive;
   struct Binding *next;
-} Binding;
+};
+
+typedef struct PendingDrop {
+  Value val;
+} PendingDrop;
 
 typedef struct VmMsg {
   Value value;
@@ -115,7 +139,17 @@ typedef struct VmLock {
   int kind; /* 0 mutex, 1 rwlock */
   int readers;
   int writer;
+  int destroyed;
+  Value payload;
+  const LangType *payload_type;
 } VmLock;
+
+typedef struct VmGuard {
+  VmLock *lock;
+  int is_rw;
+  int write;
+  int released;
+} VmGuard;
 
 typedef struct VmAtomic {
   const LangType *elem_type;
@@ -130,16 +164,39 @@ typedef struct VmTask {
   int state; /* 0 new, 1 running, 2 done */
   int canceled;
   int joined;
+  uint64_t due_ns;
   const LangStmt *scope_owner;
   struct VmTask *next;
 } VmTask;
+
+typedef struct VmTimer {
+  const LangItem *fn;
+  Value *args;
+  size_t nargs;
+  uint64_t due_ns;
+  unsigned long long seq;
+  int armed;
+  int running;
+  int destroyed;
+  struct VmTimer *next;
+} VmTimer;
 
 typedef struct VmScopeFrame {
   struct VmScopeFrame *prev;
   VmTask **tasks;
   size_t n_tasks;
   size_t cap_tasks;
+  VmTimer **timers;
+  size_t n_timers;
+  size_t cap_timers;
 } VmScopeFrame;
+
+typedef struct VmCallFrame {
+  const char *path;
+  LangSpan span;
+  const char *caller;
+  const char *callee;
+} VmCallFrame;
 
 typedef struct LangVm {
   const LangModule *mod;
@@ -159,9 +216,16 @@ typedef struct LangVm {
   char trap_code[8];
   Binding *env;
   Binding *module_env;
+  struct PendingDrop *pending_drops;
+  size_t n_pending_drops;
+  size_t cap_pending_drops;
   unsigned const_depth;
   const char *fn_name;
   const LangItem *cur_fn;
+  VmCallFrame frames[LANG_VM_MAX_CALL_DEPTH + 1u];
+  size_t n_frames;
+  LangSpan last_error_span;
+  LangSpan last_user_span;
   unsigned depth;
   unsigned max_depth;
   uint64_t steps;
@@ -178,6 +242,8 @@ typedef struct LangVm {
   size_t cap_allocs;
   VmTask *tasks;
   VmTask *current_task;
+  VmTimer *timers;
+  unsigned long long next_timer_seq;
   VmScopeFrame *scope_top;
   uint64_t clock_ns;
   int prog_argc;
@@ -206,7 +272,15 @@ static Flow exec_block(LangVm *vm, const LangBlock *blk);
 static Flow exec_stmt(LangVm *vm, const LangStmt *st);
 static int vm_coerce(LangVm *vm, Value *v, const LangType *t, LangSpan span);
 static int value_copy(LangVm *vm, const Value *src, Value *dst);
+static int eval_const_item(LangVm *vm, const LangItem *ci,
+                           const LangExpr *use, Value *out);
 static Value zero_value(LangVm *vm, const LangType *raw_t);
+static int vm_run_drop_body(LangVm *vm, const LangItem *drop,
+                            const Binding *b);
+static int vm_run_drop_value(LangVm *vm, const Value *val, unsigned depth);
+static int vm_value_needs_drop(LangVm *vm, const Value *val, unsigned depth);
+static int vm_run_pending_from(LangVm *vm, size_t mark);
+static int vm_queue_pending_drop(LangVm *vm, const Value *val);
 
 static Flow take_pending(LangVm *vm) {
   Flow f = (Flow)vm->pending_flow;
@@ -309,6 +383,10 @@ static const char *vkind_name(VKind k) {
       return "view";
     case VK_PTR:
       return "ptr";
+    case VK_GUARD:
+      return "guard";
+    case VK_FN:
+      return "fn";
   }
   return "value";
 }
@@ -451,6 +529,53 @@ static void vm_err_printf(LangVm *vm, const char *fmt, ...) {
   }
 }
 
+static const char *vm_display_source_path(const LangVm *vm,
+                                          const char *path) {
+  if (path == NULL) {
+    return vm->path;
+  }
+  if (strcmp(path, vm->path) == 0) {
+    return vm->path;
+  }
+  const char *base = strrchr(path, '/');
+  return base != NULL ? base + 1 : path;
+}
+
+static const char *vm_current_source_path(const LangVm *vm) {
+  if (vm->cur_fn != NULL && vm->cur_fn->src_path != NULL) {
+    return vm_display_source_path(vm, vm->cur_fn->src_path);
+  }
+  return vm->path;
+}
+
+static void vm_record_user_span(LangVm *vm, LangSpan fallback) {
+  LangSpan chosen = fallback;
+  for (size_t i = vm->n_frames; i > 0u; i--) {
+    const VmCallFrame *fr = &vm->frames[i - 1u];
+    if (fr->path != NULL && strcmp(fr->path, vm->path) == 0) {
+      chosen = fr->span;
+      break;
+    }
+  }
+  if (chosen.line == 0) {
+    chosen.line = 1;
+  }
+  if (chosen.column == 0) {
+    chosen.column = 1;
+  }
+  vm->last_user_span = chosen;
+}
+
+static void vm_print_call_trace(LangVm *vm) {
+  for (size_t i = vm->n_frames; i > 0u; i--) {
+    const VmCallFrame *fr = &vm->frames[i - 1u];
+    vm_err_printf(vm, "  at %s (%s:%u:%u)\n",
+                  fr->callee != NULL ? fr->callee : "?",
+                  vm_display_source_path(vm, fr->path), fr->span.line,
+                  fr->span.column);
+  }
+}
+
 static void vm_error(LangVm *vm, const char *code, LangSpan span,
                      const char *fmt, ...) {
   if (vm->aborted) {
@@ -458,6 +583,14 @@ static void vm_error(LangVm *vm, const char *code, LangSpan span,
   }
   vm->aborted = 1;
   vm->result = 1;
+  if (span.line == 0) {
+    span.line = 1;
+  }
+  if (span.column == 0) {
+    span.column = 1;
+  }
+  vm->last_error_span = span;
+  vm_record_user_span(vm, span);
   char msg[256];
   va_list ap;
   va_start(ap, fmt);
@@ -474,8 +607,10 @@ static void vm_error(LangVm *vm, const char *code, LangSpan span,
   if (span.column == 0) {
     span.column = 1;
   }
-  vm_err_printf(vm, "%s:%u:%u: error: %s [%s]\n", vm->path, span.line,
-                span.column, msg, code);
+  vm_err_printf(vm, "%s:%u:%u: error: %s [%s]\n",
+                vm_current_source_path(vm), span.line, span.column, msg,
+                code);
+  vm_print_call_trace(vm);
 }
 
 static void vm_trap(LangVm *vm, const char *code, const char *msg,
@@ -491,10 +626,13 @@ static void vm_trap(LangVm *vm, const char *code, const char *msg,
   if (span.column == 0) {
     span.column = 1;
   }
+  vm->last_error_span = span;
+  vm_record_user_span(vm, span);
   (void)snprintf(vm->trap_code, sizeof(vm->trap_code), "%s", code);
-  vm_err_printf(vm, "trap: %s %s at %s:%u:%u in %s\n", code, msg, vm->path,
-                span.line, span.column,
+  vm_err_printf(vm, "trap: %s %s at %s:%u:%u in %s\n", code, msg,
+                vm_current_source_path(vm), span.line, span.column,
                 vm->fn_name != NULL ? vm->fn_name : "main");
+  vm_print_call_trace(vm);
 }
 
 static void vm_oom(LangVm *vm) {
@@ -565,14 +703,15 @@ static Binding *env_find(LangVm *vm, const char *name) {
 
 static int env_push(LangVm *vm, const char *name, Value val,
                     const LangType *decl_type) {
-  Binding *b = (Binding *)malloc(sizeof(Binding));
+  Binding *b = (Binding *)vm_alloc(vm, sizeof(Binding));
   if (b == NULL) {
-    vm_oom(vm);
     return -1;
   }
   b->name = name;
   b->val = val;
   b->decl_type = decl_type;
+  b->drop_live = 0;
+  b->alive = 1;
   b->next = vm->env;
   vm->env = b;
   return 0;
@@ -584,8 +723,8 @@ static void env_pop(LangVm *vm, Binding *marker) {
     if (b == NULL) {
       break;
     }
+    b->alive = 0;
     vm->env = b->next;
-    free(b);
   }
 }
 
@@ -608,6 +747,92 @@ static Binding *lookup_binding(LangVm *vm, const char *name) {
   return module_find(vm, name);
 }
 
+/* True when evaluating `e` produces an owned temporary value rather than a
+ * place (local/field/index/dereference) or an assignment result. */
+static int vm_expr_is_temp_value(const LangExpr *e) {
+  if (e == NULL) {
+    return 0;
+  }
+  switch (e->kind) {
+    case LANG_EXPR_IDENT:
+    case LANG_EXPR_FIELD:
+    case LANG_EXPR_INDEX:
+    case LANG_EXPR_ASSIGN:
+      return 0;
+    case LANG_EXPR_UNARY:
+      return e->as.unary.op == LANG_UN_DEREF ? 0 : 1;
+    default:
+      return 1;
+  }
+}
+
+static int resolve_place(LangVm *vm, const LangExpr *e, Value **out,
+                         Binding **out_binding, VmBox **out_box,
+                         int for_write);
+static int vm_type_has_drop_decl(LangVm *vm, const LangType *t);
+
+/* Clear the drop obligation of the owning local behind a moved-out place.
+ * Field moves from a drop-tracked local mark only that field moved by
+ * replacing the source field with a unit sentinel; remaining fields still
+ * drop deterministically. */
+static int vm_mark_place_moved(LangVm *vm, const LangExpr *raw) {
+  if (vm == NULL || raw == NULL) {
+    return 0;
+  }
+  const LangExpr *e = raw;
+  while (e != NULL && e->kind == LANG_EXPR_UNARY &&
+         (e->as.unary.op == LANG_UN_MOVE ||
+          e->as.unary.op == LANG_UN_MUT)) {
+    e = e->as.unary.operand;
+  }
+  if (e == NULL) {
+    return 0;
+  }
+  const LangExpr *root = e;
+  int has_non_place = 0;
+  while (root != NULL &&
+         (root->kind == LANG_EXPR_FIELD || root->kind == LANG_EXPR_INDEX)) {
+    root = root->kind == LANG_EXPR_FIELD ? root->as.field.base
+                                         : root->as.index.base;
+  }
+  if (root != NULL && root->kind == LANG_EXPR_UNARY) {
+    has_non_place = 1;
+  }
+  if (root == NULL || root->kind != LANG_EXPR_IDENT || has_non_place) {
+    return 0;
+  }
+  Binding *b = lookup_binding(vm, root->as.ident.name);
+  if (b == NULL) {
+    return 0;
+  }
+  if (e->kind == LANG_EXPR_IDENT) {
+    b->drop_live = 0;
+    return 0;
+  }
+  if (!b->drop_live) {
+    /* Untracked values have no drop obligation to transfer. */
+    return 0;
+  }
+  if (vm_type_has_drop_decl(vm, b->decl_type)) {
+    vm_error(vm, "E0200", e->span,
+             "partial move from a drop-typed aggregate with its own drop "
+             "body is not supported; move the whole value");
+    return -1;
+  }
+  Value *slot = NULL;
+  if (resolve_place(vm, e, &slot, NULL, NULL, 0) != 0) {
+    return -1;
+  }
+  if (slot == NULL) {
+    return 0;
+  }
+  if (vm_value_needs_drop(vm, slot, 0u)) {
+    memset(slot, 0, sizeof(*slot));
+    slot->kind = VK_UNIT;
+  }
+  return 0;
+}
+
 static int module_push(LangVm *vm, const char *name, Value val,
                        const LangType *decl_type) {
   Binding *b = (Binding *)malloc(sizeof(Binding));
@@ -618,6 +843,8 @@ static int module_push(LangVm *vm, const char *name, Value val,
   b->name = name;
   b->val = val;
   b->decl_type = decl_type;
+  b->drop_live = 0;
+  b->alive = 1;
   b->next = vm->module_env;
   vm->module_env = b;
   return 0;
@@ -726,6 +953,52 @@ static const LangItem *find_item_any(LangVm *vm, const char *name) {
   return NULL;
 }
 
+static const LangType *resolve_type(LangVm *vm, const LangType *t);
+
+static const LangItem *vm_tuple_decl(LangVm *vm, const LangType *t,
+                                    size_t arity) {
+  if (arity < 2u) {
+    return NULL;
+  }
+  if (t != NULL && t->kind == LANG_TYPE_NAMED && t->path.count > 0 &&
+      t->path.parts != NULL) {
+    const LangItem *it = find_item(vm, (t->path.parts[t->path.count - 1u] != NULL ? t->path.parts[t->path.count - 1u] : ""), LANG_ITEM_STRUCT);
+    if (it != NULL && it->as.struct_decl.n_fields == arity) {
+      return it;
+    }
+  }
+  char name[64];
+  lang_tuple_type_name(arity, name, sizeof(name));
+  const LangItem *it = find_item(vm, name, LANG_ITEM_STRUCT);
+  if (it != NULL && it->as.struct_decl.n_fields == arity) {
+    return it;
+  }
+  return NULL;
+}
+
+static int vm_tuple_elements(LangVm *vm, const LangType *raw,
+                             LangType ***out_elems,
+                             size_t *out_n) {
+  const LangType *t = resolve_type(vm, raw);
+  if (t == NULL || lang_tuple_type_arity(t) <= 0) {
+    return 0;
+  }
+  if (lang_tuple_type_elements(t, out_elems, out_n)) {
+    return 1;
+  }
+  if (t->mono_template != NULL && t->n_mono_args > 0 &&
+      t->mono_args != NULL) {
+    if (out_elems != NULL) {
+      *out_elems = (LangType **)t->mono_args;
+    }
+    if (out_n != NULL) {
+      *out_n = t->n_mono_args;
+    }
+    return 1;
+  }
+  return 0;
+}
+
 static const LangType *resolve_type(LangVm *vm, const LangType *t) {
   for (int d = 0; d < 16 && t != NULL; d++) {
     if (t->kind != LANG_TYPE_NAMED) {
@@ -789,6 +1062,10 @@ static int vm_type_is_ptr(const LangType *t) {
 }
 
 static int langtype_to_vkind(const LangType *t, VKind *out) {
+  if (lang_type_is_timer(t)) {
+    *out = VK_U64;
+    return 1;
+  }
   switch (t->kind) {
     case LANG_TYPE_VOID:
       *out = VK_UNIT;
@@ -849,6 +1126,10 @@ static int langtype_to_vkind(const LangType *t, VKind *out) {
       }
       LangBuiltinGeneric bg = LANG_BG_NONE;
       if (lang_type_is_builtin_generic(t, &bg)) {
+        if (bg == LANG_BG_MUTEX_GUARD || bg == LANG_BG_RWLOCK_GUARD) {
+          *out = VK_GUARD;
+          return 1;
+        }
         *out = VK_U64;
         return 1;
       }
@@ -997,6 +1278,12 @@ static int vm_coerce(LangVm *vm, Value *v, const LangType *raw_t,
         return 0;
       }
       break;
+    case LANG_TYPE_FN:
+      if (v->kind == VK_FN && v->as.fn != NULL &&
+          v->as.fn->kind == LANG_ITEM_FN) {
+        return 0;
+      }
+      break;
     case LANG_TYPE_ARRAY: {
       if (v->kind != VK_ARRAY) {
         break;
@@ -1028,12 +1315,47 @@ static int vm_coerce(LangVm *vm, Value *v, const LangType *raw_t,
         }
         break;
       }
-      LangBuiltinGeneric bg = LANG_BG_NONE;
-      if (lang_type_is_builtin_generic(t, &bg)) {
+      if (lang_type_is_timer(t)) {
         if (v->kind == VK_U64) {
           return 0;
         }
         break;
+      }
+      LangBuiltinGeneric bg = LANG_BG_NONE;
+      if (lang_type_is_builtin_generic(t, &bg)) {
+        if (bg == LANG_BG_MUTEX_GUARD || bg == LANG_BG_RWLOCK_GUARD) {
+          if (v->kind == VK_GUARD) {
+            return 0;
+          }
+          break;
+        }
+        if (v->kind == VK_U64) {
+          return 0;
+        }
+        break;
+      }
+      int tup_arity = lang_tuple_type_arity(t);
+      if (tup_arity > 0) {
+        if (v->kind != VK_STRUCT || v->as.st.decl == NULL ||
+            (size_t)tup_arity != v->as.st.decl->as.struct_decl.n_fields ||
+            (v->as.st.fields == NULL && tup_arity > 0)) {
+          break;
+        }
+        LangType **elems = NULL;
+        size_t nelems = 0;
+        if (vm_tuple_elements(vm, t, &elems, &nelems) &&
+            nelems == (size_t)tup_arity) {
+          for (size_t i = 0; i < nelems; i++) {
+            if (vm_coerce(vm, &v->as.st.fields[i], elems[i], span) != 0) {
+              return -1;
+            }
+          }
+        }
+        const LangItem *decl = vm_tuple_decl(vm, t, (size_t)tup_arity);
+        if (decl != NULL) {
+          v->as.st.decl = decl;
+        }
+        return 0;
       }
       const char *name = path_last(&t->path);
       const LangItem *it = find_item_any(vm, name);
@@ -1265,6 +1587,30 @@ static const LangType *static_target_type(LangVm *vm, const LangExpr *e) {
       return NULL;
     }
     bt = resolve_type(vm, bt);
+    if (bt != NULL && lang_tuple_type_arity(bt) > 0) {
+      LangType **elems = NULL;
+      size_t nelems = 0;
+      if (vm_tuple_elements(vm, bt, &elems, &nelems) &&
+          e->as.field.field != NULL) {
+        size_t idx = 0;
+        int ok = 1;
+        for (const char *p = e->as.field.field; *p != '\0'; p++) {
+          if (*p < '0' || *p > '9') {
+            ok = 0;
+            break;
+          }
+          idx = idx * 10u + (size_t)(*p - '0');
+          if (idx > 1024u) {
+            ok = 0;
+            break;
+          }
+        }
+        if (ok && idx < nelems) {
+          return elems[idx];
+        }
+      }
+      return NULL;
+    }
     if (bt != NULL && bt->kind == LANG_TYPE_NAMED) {
       const LangItem *it = find_item_any(vm, path_last(&bt->path));
       if (it != NULL && it->kind == LANG_ITEM_STRUCT) {
@@ -1324,6 +1670,22 @@ static int vm_types_equal(LangVm *vm, const LangType *raw_a,
     return 0;
   }
   if (a->kind == LANG_TYPE_NAMED) {
+    if (lang_tuple_type_arity(a) > 0 || lang_tuple_type_arity(b) > 0) {
+      LangType **ae = NULL;
+      LangType **be = NULL;
+      size_t an = 0;
+      size_t bn = 0;
+      if (!vm_tuple_elements(vm, a, &ae, &an) ||
+          !vm_tuple_elements(vm, b, &be, &bn) || an != bn) {
+        return 0;
+      }
+      for (size_t i = 0; i < an; i++) {
+        if (!vm_types_equal(vm, ae[i], be[i])) {
+          return 0;
+        }
+      }
+      return 1;
+    }
     const char *pa = path_last(&a->path);
     const char *pb = path_last(&b->path);
     return pa != NULL && pb != NULL && strcmp(pa, pb) == 0 &&
@@ -1377,21 +1739,107 @@ static const LangItem *vm_find_from_method(LangVm *vm, const LangType *src,
   return NULL;
 }
 
-static const LangItem *vm_find_drop_for_type(LangVm *vm,
-                                             const LangType *raw_t) {
-  if (vm == NULL || vm->mod == NULL) {
+static int vm_type_has_drop_decl(LangVm *vm, const LangType *t) {
+  if (vm == NULL || vm->mod == NULL || t == NULL ||
+      t->kind != LANG_TYPE_NAMED || t->path.count == 0 ||
+      t->path.parts == NULL) {
+    return 0;
+  }
+  const char *tn = t->path.parts[t->path.count - 1u];
+  if (tn == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < vm->mod->n_items; i++) {
+    const LangItem *it = vm->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_DROP ||
+        it->as.drop_decl.type == NULL) {
+      continue;
+    }
+    const LangNamePath *p = &it->as.drop_decl.type->path;
+    if (p->count > 0 && p->parts != NULL &&
+        p->parts[p->count - 1u] != NULL &&
+        str_eq(p->parts[p->count - 1u], tn)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static const LangItem *vm_find_drop_for_item(LangVm *vm,
+                                            const LangItem *decl) {
+  if (vm == NULL || vm->mod == NULL || decl == NULL || decl->name == NULL) {
     return NULL;
   }
   for (size_t i = 0; i < vm->mod->n_items; i++) {
     const LangItem *it = vm->mod->items[i];
-    if (it == NULL || it->kind != LANG_ITEM_DROP) {
+    if (it == NULL || it->kind != LANG_ITEM_DROP ||
+        it->as.drop_decl.type == NULL) {
       continue;
     }
-    if (vm_types_equal(vm, it->as.drop_decl.type, raw_t)) {
+    const LangNamePath *p = &it->as.drop_decl.type->path;
+    if (p->count > 0 && p->parts != NULL &&
+        p->parts[p->count - 1u] != NULL &&
+        str_eq(p->parts[p->count - 1u], decl->name)) {
       return it;
     }
   }
   return NULL;
+}
+
+static int vm_value_needs_drop(LangVm *vm, const Value *val,
+                               unsigned depth) {
+  if (vm == NULL || val == NULL || depth > 64u) {
+    return 0;
+  }
+  if (val->kind == VK_STRUCT) {
+    const LangItem *decl = val->as.st.decl;
+    if (decl == NULL) {
+      return 0;
+    }
+    if (vm_find_drop_for_item(vm, decl) != NULL) {
+      return 1;
+    }
+    for (size_t i = 0; i < decl->as.struct_decl.n_fields; i++) {
+      if (val->as.st.fields != NULL &&
+          vm_value_needs_drop(vm, &val->as.st.fields[i], depth + 1u)) {
+        return 1;
+      }
+    }
+    return 0;
+  }
+  if (val->kind == VK_ENUM) {
+    const LangItem *decl = val->as.en.decl;
+    if (decl == NULL) {
+      return 0;
+    }
+    if (vm_find_drop_for_item(vm, decl) != NULL) {
+      return 1;
+    }
+    int tag = val->as.en.tag;
+    if (tag < 0 ||
+        (size_t)tag >= decl->as.enum_decl.n_variants) {
+      return 0;
+    }
+    const LangVariant *var = &decl->as.enum_decl.variants[(size_t)tag];
+    for (size_t i = 0; i < var->n_payload; i++) {
+      if (val->as.en.payload != NULL && i < val->as.en.npayload &&
+          vm_value_needs_drop(vm, &val->as.en.payload[i], depth + 1u)) {
+        return 1;
+      }
+    }
+    return 0;
+  }
+  if (val->kind == VK_ARRAY) {
+    for (size_t i = 0; i < val->as.arr.len; i++) {
+      if (val->as.arr.elems != NULL &&
+          vm_value_needs_drop(vm, &val->as.arr.elems[i], depth + 1u)) {
+        return 1;
+      }
+    }
+    return 0;
+  }
+  return val->kind == VK_GUARD && val->as.guard != NULL &&
+         !val->as.guard->released;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1970,8 +2418,53 @@ typedef enum Builtin {
   BI_OS_FILE_READ,
   BI_OS_FILE_WRITE,
   BI_OS_FILE_REMOVE,
+  BI_OS_FILE_APPEND,
+  BI_OS_FILE_SIZE,
+  BI_OS_FILE_COPY,
+  BI_OS_MKDIR,
+  BI_OS_RMDIR,
+  BI_OS_RENAME,
+  BI_OS_DIR_EXISTS,
+  BI_OS_SPAWN,
+  BI_OS_WAIT,
   BI_OS_WALL_TIME_SECS,
-  BI_OS_WALL_TIME_NS
+  BI_OS_WALL_TIME_NS,
+  BI_OS_FD_OPEN,
+  BI_OS_FD_READ,
+  BI_OS_FD_WRITE,
+  BI_OS_FD_SEEK_SET,
+  BI_OS_FD_SEEK_CUR,
+  BI_OS_FD_SEEK_END,
+  BI_OS_FD_CLOSE,
+  BI_OS_FD_STAT,
+  BI_OS_STAT,
+  BI_OS_LSTAT,
+  BI_OS_FD_TRUNCATE,
+  BI_OS_TRUNCATE,
+  BI_OS_CHMOD,
+  BI_OS_FCHMOD,
+  BI_OS_SYMLINK,
+  BI_OS_READLINK,
+  BI_OS_PIPE,
+  BI_OS_LIST_DIR,
+  BI_OS_ENV_RAW,
+  BI_OS_SPAWN_EX,
+  BI_OS_NET_SOCKET,
+  BI_OS_NET_BIND,
+  BI_OS_NET_LISTEN,
+  BI_OS_NET_ACCEPT,
+  BI_OS_NET_CONNECT,
+  BI_OS_NET_SEND,
+  BI_OS_NET_RECV,
+  BI_OS_NET_SENDTO,
+  BI_OS_NET_RECVFROM,
+  BI_OS_NET_CLOSE,
+  BI_OS_NET_LOCAL_PORT,
+  BI_OS_NET_SOCKET6,
+  BI_OS_NET_BIND6,
+  BI_OS_NET_CONNECT6,
+  BI_OS_NET_SENDTO6,
+  BI_OS_NET_RECVFROM6
 } Builtin;
 
 static Builtin builtin_id(const char *name) {
@@ -2050,11 +2543,146 @@ static Builtin builtin_id(const char *name) {
   if (strcmp(name, "os_file_remove") == 0) {
     return BI_OS_FILE_REMOVE;
   }
+  if (strcmp(name, "os_file_append") == 0) {
+    return BI_OS_FILE_APPEND;
+  }
+  if (strcmp(name, "os_file_size") == 0) {
+    return BI_OS_FILE_SIZE;
+  }
+  if (strcmp(name, "os_file_copy") == 0) {
+    return BI_OS_FILE_COPY;
+  }
+  if (strcmp(name, "os_mkdir") == 0) {
+    return BI_OS_MKDIR;
+  }
+  if (strcmp(name, "os_rmdir") == 0) {
+    return BI_OS_RMDIR;
+  }
+  if (strcmp(name, "os_rename") == 0) {
+    return BI_OS_RENAME;
+  }
+  if (strcmp(name, "os_dir_exists") == 0) {
+    return BI_OS_DIR_EXISTS;
+  }
+  if (strcmp(name, "os_spawn") == 0) {
+    return BI_OS_SPAWN;
+  }
+  if (strcmp(name, "os_wait") == 0) {
+    return BI_OS_WAIT;
+  }
   if (strcmp(name, "os_wall_time_secs") == 0) {
     return BI_OS_WALL_TIME_SECS;
   }
   if (strcmp(name, "os_wall_time_ns") == 0) {
     return BI_OS_WALL_TIME_NS;
+  }
+  if (strcmp(name, "os_fd_open") == 0) {
+    return BI_OS_FD_OPEN;
+  }
+  if (strcmp(name, "os_fd_read") == 0) {
+    return BI_OS_FD_READ;
+  }
+  if (strcmp(name, "os_fd_write") == 0) {
+    return BI_OS_FD_WRITE;
+  }
+  if (strcmp(name, "os_fd_seek_set") == 0) {
+    return BI_OS_FD_SEEK_SET;
+  }
+  if (strcmp(name, "os_fd_seek_cur") == 0) {
+    return BI_OS_FD_SEEK_CUR;
+  }
+  if (strcmp(name, "os_fd_seek_end") == 0) {
+    return BI_OS_FD_SEEK_END;
+  }
+  if (strcmp(name, "os_fd_close") == 0) {
+    return BI_OS_FD_CLOSE;
+  }
+  if (strcmp(name, "os_fd_stat") == 0) {
+    return BI_OS_FD_STAT;
+  }
+  if (strcmp(name, "os_stat") == 0) {
+    return BI_OS_STAT;
+  }
+  if (strcmp(name, "os_lstat") == 0) {
+    return BI_OS_LSTAT;
+  }
+  if (strcmp(name, "os_fd_truncate") == 0) {
+    return BI_OS_FD_TRUNCATE;
+  }
+  if (strcmp(name, "os_truncate") == 0) {
+    return BI_OS_TRUNCATE;
+  }
+  if (strcmp(name, "os_chmod") == 0) {
+    return BI_OS_CHMOD;
+  }
+  if (strcmp(name, "os_fchmod") == 0) {
+    return BI_OS_FCHMOD;
+  }
+  if (strcmp(name, "os_symlink") == 0) {
+    return BI_OS_SYMLINK;
+  }
+  if (strcmp(name, "os_readlink") == 0) {
+    return BI_OS_READLINK;
+  }
+  if (strcmp(name, "os_pipe") == 0) {
+    return BI_OS_PIPE;
+  }
+  if (strcmp(name, "os_list_dir") == 0) {
+    return BI_OS_LIST_DIR;
+  }
+  if (strcmp(name, "os_env_raw") == 0) {
+    return BI_OS_ENV_RAW;
+  }
+  if (strcmp(name, "os_spawn_ex") == 0) {
+    return BI_OS_SPAWN_EX;
+  }
+  if (strcmp(name, "os_net_socket") == 0) {
+    return BI_OS_NET_SOCKET;
+  }
+  if (strcmp(name, "os_net_bind") == 0) {
+    return BI_OS_NET_BIND;
+  }
+  if (strcmp(name, "os_net_listen") == 0) {
+    return BI_OS_NET_LISTEN;
+  }
+  if (strcmp(name, "os_net_accept") == 0) {
+    return BI_OS_NET_ACCEPT;
+  }
+  if (strcmp(name, "os_net_connect") == 0) {
+    return BI_OS_NET_CONNECT;
+  }
+  if (strcmp(name, "os_net_send") == 0) {
+    return BI_OS_NET_SEND;
+  }
+  if (strcmp(name, "os_net_recv") == 0) {
+    return BI_OS_NET_RECV;
+  }
+  if (strcmp(name, "os_net_sendto") == 0) {
+    return BI_OS_NET_SENDTO;
+  }
+  if (strcmp(name, "os_net_recvfrom") == 0) {
+    return BI_OS_NET_RECVFROM;
+  }
+  if (strcmp(name, "os_net_close") == 0) {
+    return BI_OS_NET_CLOSE;
+  }
+  if (strcmp(name, "os_net_local_port") == 0) {
+    return BI_OS_NET_LOCAL_PORT;
+  }
+  if (strcmp(name, "os_net_socket6") == 0) {
+    return BI_OS_NET_SOCKET6;
+  }
+  if (strcmp(name, "os_net_bind6") == 0) {
+    return BI_OS_NET_BIND6;
+  }
+  if (strcmp(name, "os_net_connect6") == 0) {
+    return BI_OS_NET_CONNECT6;
+  }
+  if (strcmp(name, "os_net_sendto6") == 0) {
+    return BI_OS_NET_SENDTO6;
+  }
+  if (strcmp(name, "os_net_recvfrom6") == 0) {
+    return BI_OS_NET_RECVFROM6;
   }
   return BI_NONE;
 }
@@ -2096,6 +2724,451 @@ static int print_integer(LangVm *vm, Builtin bi, const Value *v,
   }
   size_t len = (size_t)n < sizeof(buf) ? (size_t)n : sizeof(buf) - 1u;
   return vm_write(vm, buf, len, 0);
+}
+
+#define VM_FD_READ_MAX 16777216
+#define VM_PATH_BYTES 4096
+#define VM_DIR_LIST_MAX 262144
+#define VM_ENV_RAW_MAX 262144
+
+static void vm_put_u32le(uint8_t *p, uint32_t v) {
+  p[0] = (uint8_t)(v & 0xffu);
+  p[1] = (uint8_t)((v >> 8) & 0xffu);
+  p[2] = (uint8_t)((v >> 16) & 0xffu);
+  p[3] = (uint8_t)((v >> 24) & 0xffu);
+}
+
+static uint32_t vm_get_u32le(const uint8_t *p) {
+  return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+         ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void vm_put_i64le(uint8_t *p, int64_t v) {
+  uint64_t u = (uint64_t)v;
+  for (unsigned i = 0; i < 8u; i++) {
+    p[i] = (uint8_t)((u >> (8u * i)) & 0xffu);
+  }
+}
+
+static int vm_make_bytes(LangVm *vm, const void *data, size_t len, Value *out) {
+  char *p = (char *)vm_alloc(vm, len + 1u);
+  if (p == NULL) {
+    return -1;
+  }
+  if (len > 0u && data != NULL) {
+    memcpy(p, data, len);
+  }
+  p[len] = '\0';
+  memset(out, 0, sizeof(*out));
+  out->kind = VK_STR;
+  out->as.str.data = p;
+  out->as.str.len = len;
+  return 0;
+}
+
+static int vm_pipe_cloexec(int fds[2]) {
+  if (pipe(fds) != 0) {
+    return -1;
+  }
+  if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) != 0 ||
+      fcntl(fds[1], F_SETFD, FD_CLOEXEC) != 0) {
+    int e = errno;
+    close(fds[0]);
+    close(fds[1]);
+    errno = e;
+    return -1;
+  }
+  return 0;
+}
+
+static int vm_pack_status_bytes(LangVm *vm, int32_t status,
+                                const uint8_t *payload, size_t len,
+                                Value *out) {
+  uint8_t *buf = (uint8_t *)vm_alloc(vm, len + 4u);
+  if (buf == NULL) {
+    return -1;
+  }
+  vm_put_u32le(buf, (uint32_t)status);
+  if (len > 0u && payload != NULL) {
+    memcpy(buf + 4u, payload, len);
+  }
+  return vm_make_bytes(vm, buf, len + 4u, out);
+}
+
+#define VM_NET_IO_MAX 1048576
+#define VM_NET_TIMEOUT_MAX 65535
+#define VM_NET_BACKLOG_MAX 128
+
+/* os_net_recv returns payload bytes directly on success (length 1..max),
+ * empty string on EOF, and a status-prefixed string longer than max_bytes on
+ * error so the stdlib wrapper can distinguish failures without slicing. */
+static int vm_net_recv_error(LangVm *vm, int32_t status, int32_t max_bytes,
+                             Value *out) {
+  size_t pad = (max_bytes > 0 && max_bytes <= VM_NET_IO_MAX)
+                   ? (size_t)max_bytes
+                   : (size_t)VM_NET_IO_MAX;
+  size_t len = pad + 4u;
+  uint8_t *buf = (uint8_t *)vm_alloc(vm, len);
+  if (buf == NULL) {
+    return -1;
+  }
+  memset(buf, 0, len);
+  vm_put_u32le(buf, (uint32_t)status);
+  return vm_make_bytes(vm, buf, len, out);
+}
+
+static int vm_net_deadline_ns(int32_t timeout_ms, int64_t *deadline) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    return -errno;
+  }
+  *deadline = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec +
+              (int64_t)timeout_ms * 1000000LL;
+  return 0;
+}
+
+static int vm_net_wait_fd(int fd, short events, int64_t deadline) {
+  for (;;) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+      return -errno;
+    }
+    int64_t now = (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+    int64_t rem = deadline - now;
+    if (rem < 0) {
+      return -ETIMEDOUT;
+    }
+    int64_t ms = (rem + 999999LL) / 1000000LL;
+    if (ms > 2147483647LL) {
+      ms = 2147483647LL;
+    }
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = events;
+    pfd.revents = 0;
+    int r = poll(&pfd, 1, (int)ms);
+    if (r > 0) {
+      return 0;
+    }
+    if (r == 0) {
+      return -ETIMEDOUT;
+    }
+    if (errno == EINTR) {
+      continue;
+    }
+    return -errno;
+  }
+}
+
+static int vm_pack_net_recvfrom(LangVm *vm, int32_t status, int32_t port,
+                                uint32_t addr, const uint8_t *payload,
+                                size_t len, Value *out) {
+  uint8_t *buf = (uint8_t *)vm_alloc(vm, 12u + len);
+  if (buf == NULL) {
+    return -1;
+  }
+  vm_put_u32le(buf, (uint32_t)status);
+  vm_put_u32le(buf + 4, (uint32_t)port);
+  vm_put_u32le(buf + 8, addr);
+  if (len > 0u && payload != NULL) {
+    memcpy(buf + 12u, payload, len);
+  }
+  return vm_make_bytes(vm, buf, 12u + len, out);
+}
+
+static int vm_pack_net_recvfrom6(LangVm *vm, int32_t status, int32_t port,
+                                 const uint8_t addr[16],
+                                 const uint8_t *payload, size_t len,
+                                 Value *out) {
+  uint8_t *buf = (uint8_t *)vm_alloc(vm, 24u + len);
+  if (buf == NULL) {
+    return -1;
+  }
+  vm_put_u32le(buf, (uint32_t)status);
+  vm_put_u32le(buf + 4, (uint32_t)port);
+  if (addr != NULL) {
+    memcpy(buf + 8u, addr, 16u);
+  } else {
+    memset(buf + 8u, 0, 16u);
+  }
+  if (len > 0u && payload != NULL) {
+    memcpy(buf + 24u, payload, len);
+  }
+  return vm_make_bytes(vm, buf, 24u + len, out);
+}
+
+static int vm_stat_kind(mode_t mode) {
+  if (S_ISREG(mode)) return 1;
+  if (S_ISDIR(mode)) return 2;
+  if (S_ISLNK(mode)) return 3;
+  if (S_ISFIFO(mode)) return 4;
+  if (S_ISSOCK(mode)) return 5;
+  if (S_ISCHR(mode)) return 6;
+  if (S_ISBLK(mode)) return 7;
+  return 0;
+}
+
+static int vm_pack_stat(LangVm *vm, const struct stat *st, int32_t status,
+                        Value *out) {
+  uint8_t buf[40];
+  memset(buf, 0, sizeof(buf));
+  vm_put_u32le(buf, (uint32_t)status);
+  if (status == 0 && st != NULL) {
+    vm_put_u32le(buf + 4, (uint32_t)vm_stat_kind(st->st_mode));
+    vm_put_u32le(buf + 8, (uint32_t)(st->st_mode & 07777));
+    vm_put_u32le(buf + 12, (uint32_t)st->st_uid);
+    vm_put_u32le(buf + 16, (uint32_t)st->st_gid);
+    vm_put_u32le(buf + 20, (uint32_t)st->st_nlink);
+    vm_put_i64le(buf + 24, (int64_t)st->st_size);
+    vm_put_i64le(buf + 32, (int64_t)st->st_mtime);
+  }
+  return vm_make_bytes(vm, buf, sizeof(buf), out);
+}
+
+static void vm_flush_stdio_fd(LangVm *vm, int32_t fd) {
+  if (fd == 1 && !vm->capture) {
+    fflush(vm->out);
+  } else if (fd == 2 && !vm->capture_err) {
+    fflush(vm->err);
+  }
+}
+
+static char *vm_copy_cstr(LangVm *vm, const char *src, size_t len) {
+  char *p = (char *)vm_alloc(vm, len + 1u);
+  if (p == NULL) {
+    return NULL;
+  }
+  if (len > 0u) {
+    memcpy(p, src, len);
+  }
+  p[len] = '\0';
+  return p;
+}
+
+static int vm_copy_str_cstr(LangVm *vm, const Value *arg, char **out) {
+  *out = vm_copy_cstr(vm, arg->as.str.data, arg->as.str.len);
+  return *out == NULL ? -1 : 0;
+}
+
+static int vm_spawn_ex_impl(LangVm *vm, const char *program, size_t plen,
+                            const uint8_t *spec, size_t spec_len,
+                            int32_t *out_status) {
+  if (spec_len < 28u) {
+    *out_status = -EINVAL;
+    return 0;
+  }
+  int32_t fds[3];
+  fds[0] = (int32_t)vm_get_u32le(spec + 0u);
+  fds[1] = (int32_t)vm_get_u32le(spec + 4u);
+  fds[2] = (int32_t)vm_get_u32le(spec + 8u);
+  for (unsigned i = 0; i < 3u; i++) {
+    if (fds[i] < -1) {
+      *out_status = -EINVAL;
+      return 0;
+    }
+  }
+  uint32_t cwd_len = vm_get_u32le(spec + 12u);
+  uint32_t args_len = vm_get_u32le(spec + 16u);
+  uint32_t env_len = vm_get_u32le(spec + 20u);
+  uint32_t env_present = vm_get_u32le(spec + 24u);
+  if (env_present > 1u) {
+    *out_status = -EINVAL;
+    return 0;
+  }
+  uint64_t total = 28ull + (uint64_t)cwd_len + (uint64_t)env_len +
+                   (uint64_t)args_len;
+  if (total != (uint64_t)spec_len) {
+    *out_status = -EINVAL;
+    return 0;
+  }
+  size_t pos = 28u;
+  const uint8_t *cwd_src = spec + pos;
+  pos += (size_t)cwd_len;
+  const uint8_t *env_src = spec + pos;
+  pos += (size_t)env_len;
+  const uint8_t *args_src = spec + pos;
+
+  char *path = vm_copy_cstr(vm, program, plen);
+  if (path == NULL) {
+    return -1;
+  }
+  char *cwd = NULL;
+  if (cwd_len > 0u) {
+    cwd = vm_copy_cstr(vm, (const char *)cwd_src, (size_t)cwd_len);
+    if (cwd == NULL) {
+      return -1;
+    }
+  }
+
+  char **envp = environ;
+  if (env_present == 1u) {
+    char *env_copy = vm_copy_cstr(vm, (const char *)env_src,
+                                  (size_t)env_len);
+    if (env_copy == NULL) {
+      return -1;
+    }
+    size_t ecount = 0u;
+    size_t p = 0u;
+    while (p < (size_t)env_len) {
+      if (env_copy[p] == '\0') {
+        p++;
+        continue;
+      }
+      size_t start = p;
+      bool has_eq = false;
+      while (p < (size_t)env_len && env_copy[p] != '\0') {
+        if (env_copy[p] == '=' && p > start) {
+          has_eq = true;
+        }
+        p++;
+      }
+      if (!has_eq) {
+        *out_status = -EINVAL;
+        return 0;
+      }
+      if (p < (size_t)env_len) {
+        p++;
+      }
+      ecount++;
+    }
+    char **built = (char **)vm_alloc(vm, (ecount + 1u) * sizeof(char *));
+    if (built == NULL) {
+      return -1;
+    }
+    size_t ei = 0u;
+    p = 0u;
+    while (p < (size_t)env_len) {
+      if (env_copy[p] == '\0') {
+        p++;
+        continue;
+      }
+      size_t start = p;
+      while (p < (size_t)env_len && env_copy[p] != '\0') {
+        p++;
+      }
+      char save = env_copy[p];
+      env_copy[p] = '\0';
+      built[ei++] = env_copy + start;
+      if (p < (size_t)env_len) {
+        env_copy[p] = save;
+      }
+      if (p < (size_t)env_len) {
+        p++;
+      }
+    }
+    built[ei] = NULL;
+    envp = built;
+  } else {
+    static char *empty_env[1] = {NULL};
+    if (envp == NULL) {
+      envp = empty_env;
+    }
+  }
+
+  char *args_copy = vm_copy_cstr(vm, (const char *)args_src,
+                                 (size_t)args_len);
+  if (args_copy == NULL) {
+    return -1;
+  }
+  size_t acount = 1u;
+  {
+    size_t p = 0u;
+    while (p < (size_t)args_len) {
+      acount++;
+      while (p < (size_t)args_len && args_copy[p] != '\0') {
+        p++;
+      }
+      if (p < (size_t)args_len) {
+        p++;
+      }
+    }
+  }
+  char **argv = (char **)vm_alloc(vm, (acount + 1u) * sizeof(char *));
+  if (argv == NULL) {
+    return -1;
+  }
+  size_t ai = 0u;
+  argv[ai++] = path;
+  {
+    size_t p = 0u;
+    while (p < (size_t)args_len) {
+      argv[ai++] = args_copy + p;
+      while (p < (size_t)args_len && args_copy[p] != '\0') {
+        p++;
+      }
+      if (p < (size_t)args_len) {
+        p++;
+      }
+    }
+  }
+  argv[ai] = NULL;
+
+  int pipe_fds[2];
+  if (vm_pipe_cloexec(pipe_fds) != 0) {
+    *out_status = -errno;
+    return 0;
+  }
+  for (unsigned i = 0; i < 3u; i++) {
+    if (fds[i] >= 0 && (fds[i] == pipe_fds[0] || fds[i] == pipe_fds[1])) {
+      close(pipe_fds[0]);
+      close(pipe_fds[1]);
+      *out_status = -EBADF;
+      return 0;
+    }
+  }
+  vm_flush_stdio_fd(vm, 1);
+  vm_flush_stdio_fd(vm, 2);
+  pid_t pid = fork();
+  if (pid < 0) {
+    int e = errno;
+    close(pipe_fds[0]);
+    close(pipe_fds[1]);
+    *out_status = -e;
+    return 0;
+  }
+  if (pid == 0) {
+    close(pipe_fds[0]);
+    if (cwd != NULL && chdir(cwd) != 0) {
+      goto child_fail;
+    }
+    for (unsigned i = 0; i < 3u; i++) {
+      if (fds[i] >= 0 && dup2(fds[i], (int)i) < 0) {
+        goto child_fail;
+      }
+    }
+    execve(path, argv, envp);
+  child_fail: {
+      int e = errno;
+      ssize_t ignored = write(pipe_fds[1], &e, sizeof(e));
+      (void)ignored;
+      close(pipe_fds[1]);
+      _exit(127);
+    }
+  }
+  close(pipe_fds[1]);
+  int child_err = 0;
+  ssize_t r;
+  do {
+    r = read(pipe_fds[0], &child_err, sizeof(child_err));
+  } while (r < 0 && errno == EINTR);
+  close(pipe_fds[0]);
+  if (r == (ssize_t)sizeof(child_err)) {
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    *out_status = -child_err;
+    return 0;
+  }
+  if (r < 0) {
+    int e = errno;
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {
+    }
+    *out_status = -e;
+    return 0;
+  }
+  *out_status = (int32_t)pid;
+  return 0;
 }
 
 static int eval_builtin(LangVm *vm, Builtin bi, const LangExpr *call,
@@ -2424,7 +3497,7 @@ static int eval_builtin(LangVm *vm, Builtin bi, const LangExpr *call,
           long sz = ftell(f);
           if (sz >= 0 && fseek(f, 0, SEEK_SET) == 0) {
             size_t cap = (size_t)sz;
-            if (cap > 65536u) cap = 65536u;
+            if (cap > 262144u) cap = 262144u;
             data = (char *)vm_alloc(vm, cap + 1u);
             if (data == NULL) { fclose(f); return -1; }
             if (cap > 0u) len = fread(data, 1, cap, f);
@@ -2469,6 +3542,276 @@ static int eval_builtin(LangVm *vm, Builtin bi, const LangExpr *call,
       }
       return 0;
     }
+    case BI_OS_FILE_APPEND: {
+      if (nargs != 2 || args[0].kind != VK_STR || args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_file_append expects str, str");
+        return -1;
+      }
+      char *path = (char *)vm_alloc(vm, args[0].as.str.len + 1u);
+      if (path == NULL) return -1;
+      memcpy(path, args[0].as.str.data, args[0].as.str.len);
+      path[args[0].as.str.len] = '\0';
+      int fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+      if (fd < 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+      const char *data = args[1].as.str.data;
+      size_t want = args[1].as.str.len;
+      size_t done = 0;
+      int err = 0;
+      while (done < want) {
+        ssize_t n = write(fd, data + done, want - done);
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          err = errno;
+          break;
+        }
+        if (n == 0) { err = EIO; break; }
+        done += (size_t)n;
+      }
+      if (close(fd) != 0 && err == 0) err = errno;
+      if (err != 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-err));
+      } else {
+        *out = int_from_bits(VK_I32, (uint64_t)(uint32_t)done);
+      }
+      return 0;
+    }
+    case BI_OS_FILE_SIZE: {
+      if (nargs != 1 || args[0].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_file_size expects str");
+        return -1;
+      }
+      char *path = (char *)vm_alloc(vm, args[0].as.str.len + 1u);
+      if (path == NULL) return -1;
+      memcpy(path, args[0].as.str.data, args[0].as.str.len);
+      path[args[0].as.str.len] = '\0';
+      struct stat st;
+      if (stat(path, &st) != 0) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+      if (S_ISDIR(st.st_mode)) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-EISDIR));
+        return 0;
+      }
+      *out = int_from_bits(VK_I64, (uint64_t)(int64_t)st.st_size);
+      return 0;
+    }
+    case BI_OS_FILE_COPY: {
+      if (nargs != 2 || args[0].kind != VK_STR || args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_file_copy expects str, str");
+        return -1;
+      }
+      char *src = (char *)vm_alloc(vm, args[0].as.str.len + 1u);
+      char *dst = (char *)vm_alloc(vm, args[1].as.str.len + 1u);
+      if (src == NULL || dst == NULL) return -1;
+      memcpy(src, args[0].as.str.data, args[0].as.str.len);
+      src[args[0].as.str.len] = '\0';
+      memcpy(dst, args[1].as.str.data, args[1].as.str.len);
+      dst[args[1].as.str.len] = '\0';
+      int in = open(src, O_RDONLY);
+      if (in < 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+      int fd = open(dst, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+      if (fd < 0) {
+        int e = errno;
+        close(in);
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-e));
+        return 0;
+      }
+      char buf[65536];
+      int64_t total = 0;
+      int err = 0;
+      for (;;) {
+        ssize_t n = read(in, buf, sizeof(buf));
+        if (n < 0) {
+          if (errno == EINTR) continue;
+          err = errno;
+          break;
+        }
+        if (n == 0) break;
+        size_t off = 0;
+        while (off < (size_t)n) {
+          ssize_t w = write(fd, buf + off, (size_t)n - off);
+          if (w < 0) {
+            if (errno == EINTR) continue;
+            err = errno;
+            break;
+          }
+          if (w == 0) { err = EIO; break; }
+          off += (size_t)w;
+        }
+        if (err != 0) break;
+        total += n;
+      }
+      if (close(in) != 0 && err == 0) err = errno;
+      if (close(fd) != 0 && err == 0) err = errno;
+      if (err != 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-err));
+      } else if (total > 2147483647LL) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EFBIG));
+      } else {
+        *out = int_from_bits(VK_I32, (uint64_t)(uint32_t)total);
+      }
+      return 0;
+    }
+    case BI_OS_MKDIR:
+    case BI_OS_RMDIR: {
+      if (nargs != 1 || args[0].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "directory path must be str");
+        return -1;
+      }
+      char *path = (char *)vm_alloc(vm, args[0].as.str.len + 1u);
+      if (path == NULL) return -1;
+      memcpy(path, args[0].as.str.data, args[0].as.str.len);
+      path[args[0].as.str.len] = '\0';
+      int rc = bi == BI_OS_MKDIR ? mkdir(path, 0755) : rmdir(path);
+      *out = int_from_bits(VK_I32, rc == 0 ? 0u
+                              : (uint64_t)(int64_t)(-errno));
+      return 0;
+    }
+    case BI_OS_RENAME: {
+      if (nargs != 2 || args[0].kind != VK_STR || args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_rename expects str, str");
+        return -1;
+      }
+      char *old_path = (char *)vm_alloc(vm, args[0].as.str.len + 1u);
+      char *new_path = (char *)vm_alloc(vm, args[1].as.str.len + 1u);
+      if (old_path == NULL || new_path == NULL) return -1;
+      memcpy(old_path, args[0].as.str.data, args[0].as.str.len);
+      old_path[args[0].as.str.len] = '\0';
+      memcpy(new_path, args[1].as.str.data, args[1].as.str.len);
+      new_path[args[1].as.str.len] = '\0';
+      int rc = rename(old_path, new_path);
+      *out = int_from_bits(VK_I32, rc == 0 ? 0u
+                              : (uint64_t)(int64_t)(-errno));
+      return 0;
+    }
+    case BI_OS_DIR_EXISTS: {
+      if (nargs != 1 || args[0].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_dir_exists expects str");
+        return -1;
+      }
+      char *path = (char *)vm_alloc(vm, args[0].as.str.len + 1u);
+      if (path == NULL) return -1;
+      memcpy(path, args[0].as.str.data, args[0].as.str.len);
+      path[args[0].as.str.len] = '\0';
+      struct stat st;
+      *out = bool_value(stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+      return 0;
+    }
+    case BI_OS_SPAWN: {
+      if (nargs != 2 || args[0].kind != VK_STR || args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_spawn expects str, str");
+        return -1;
+      }
+      char *path = (char *)vm_alloc(vm, args[0].as.str.len + 1u);
+      if (path == NULL) return -1;
+      memcpy(path, args[0].as.str.data, args[0].as.str.len);
+      path[args[0].as.str.len] = '\0';
+      size_t alen = args[1].as.str.len;
+      char *blob = (char *)vm_alloc(vm, alen + 1u);
+      if (blob == NULL) return -1;
+      if (alen > 0u) memcpy(blob, args[1].as.str.data, alen);
+      blob[alen] = '\0';
+      size_t count = 1u;
+      size_t pos = 0u;
+      while (pos < alen) {
+        while (pos < alen && blob[pos] != '\0') pos++;
+        count++;
+        pos++;
+      }
+      char **argv = (char **)vm_alloc(vm, (count + 1u) * sizeof(char *));
+      if (argv == NULL) return -1;
+      argv[0] = path;
+      size_t ai = 1u;
+      pos = 0u;
+      while (pos < alen) {
+        argv[ai++] = blob + pos;
+        while (pos < alen && blob[pos] != '\0') pos++;
+        pos++;
+      }
+      argv[ai] = NULL;
+      int fds[2];
+      if (pipe(fds) != 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+      (void)fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+      pid_t pid = fork();
+      if (pid < 0) {
+        int e = errno;
+        close(fds[0]);
+        close(fds[1]);
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-e));
+        return 0;
+      }
+      if (pid == 0) {
+        close(fds[0]);
+        execve(path, argv, environ);
+        int e = errno;
+        ssize_t ignored = write(fds[1], &e, sizeof(e));
+        (void)ignored;
+        close(fds[1]);
+        _exit(127);
+      }
+      close(fds[1]);
+      int child_err = 0;
+      ssize_t r;
+      do {
+        r = read(fds[0], &child_err, sizeof(child_err));
+      } while (r < 0 && errno == EINTR);
+      close(fds[0]);
+      if (r == (ssize_t)sizeof(child_err)) {
+        int st;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-child_err));
+        return 0;
+      }
+      if (r < 0) {
+        int e = errno;
+        int st;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-e));
+        return 0;
+      }
+      *out = int_from_bits(VK_I32, (uint64_t)(uint32_t)pid);
+      return 0;
+    }
+    case BI_OS_WAIT: {
+      if (nargs != 1 || !vk_is_int(args[0].kind)) {
+        vm_error(vm, "E0200", span, "os_wait expects an integer");
+        return -1;
+      }
+      int64_t pid64 = (int32_t)args[0].as.u;
+      if (pid64 <= 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int status = 0;
+      pid_t r;
+      do {
+        r = waitpid((pid_t)pid64, &status, 0);
+      } while (r < 0 && errno == EINTR);
+      if (r < 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+      int code;
+      if (WIFEXITED(status)) {
+        code = WEXITSTATUS(status);
+      } else if (WIFSIGNALED(status)) {
+        code = 128 + WTERMSIG(status);
+      } else {
+        code = 255;
+      }
+      *out = int_from_bits(VK_I32, (uint64_t)(uint32_t)code);
+      return 0;
+    }
     case BI_OS_WALL_TIME_SECS:
     case BI_OS_WALL_TIME_NS: {
       if (nargs != 0) { vm_error(vm, "E0201", span, "expected 0 arguments"); return -1; }
@@ -2483,6 +3826,1097 @@ static int eval_builtin(LangVm *vm, Builtin bi, const LangExpr *call,
       }
       *out = int_from_bits(VK_I64, (uint64_t)v);
       return 0;
+    }
+    case BI_OS_FD_OPEN: {
+      if (nargs != 2 || args[0].kind != VK_STR ||
+          !vk_is_int(args[1].kind)) {
+        vm_error(vm, "E0200", span, "os_fd_open expects str, i32");
+        return -1;
+      }
+      int32_t flags = (int32_t)args[1].as.u;
+      if ((flags & ~63) != 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int acc = flags & 3;
+      int oflags;
+      if (acc == 1) {
+        oflags = O_RDONLY;
+      } else if (acc == 2) {
+        oflags = O_WRONLY;
+      } else if (acc == 3) {
+        oflags = O_RDWR;
+      } else {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      oflags |= O_CLOEXEC;
+      if ((flags & 4) != 0) oflags |= O_CREAT;
+      if ((flags & 8) != 0) oflags |= O_TRUNC;
+      if ((flags & 16) != 0) oflags |= O_APPEND;
+      if ((flags & 32) != 0) oflags |= O_EXCL;
+      char *path = NULL;
+      if (vm_copy_str_cstr(vm, &args[0], &path) != 0) {
+        return -1;
+      }
+      int fd = open(path, oflags, 0644);
+      if (fd < 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+      } else {
+        *out = int_from_bits(VK_I32, (uint64_t)(uint32_t)fd);
+      }
+      return 0;
+    }
+    case BI_OS_FD_READ: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          !vk_is_int(args[1].kind)) {
+        vm_error(vm, "E0200", span, "os_fd_read expects i32, i32");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      int32_t count = (int32_t)args[1].as.u;
+      if (count < 0 || count > VM_FD_READ_MAX) {
+        if (vm_pack_status_bytes(vm, -EINVAL, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      char *buf = (char *)vm_alloc(vm, (size_t)count + 1u);
+      if (buf == NULL) {
+        return -1;
+      }
+      ssize_t n;
+      do {
+        n = read(fd, buf, (size_t)count);
+      } while (n < 0 && errno == EINTR);
+      if (n < 0) {
+        if (vm_pack_status_bytes(vm, -errno, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      if (vm_pack_status_bytes(vm, (int32_t)n, (const uint8_t *)buf,
+                               (size_t)n, out) != 0) {
+        return -1;
+      }
+      return 0;
+    }
+    case BI_OS_FD_WRITE: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_fd_write expects i32, str");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      vm_flush_stdio_fd(vm, fd);
+      ssize_t n;
+      do {
+        n = write(fd, args[1].as.str.data, args[1].as.str.len);
+      } while (n < 0 && errno == EINTR);
+      int64_t rv = n < 0 ? -(int64_t)errno : (int64_t)n;
+      *out = int_from_bits(VK_I64, (uint64_t)rv);
+      return 0;
+    }
+    case BI_OS_FD_SEEK_SET:
+    case BI_OS_FD_SEEK_CUR:
+    case BI_OS_FD_SEEK_END: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          !vk_is_int(args[1].kind)) {
+        vm_error(vm, "E0200", span, "os_fd_seek_* expects i32, i64");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      off_t off = (off_t)(int64_t)args[1].as.u;
+      int whence = bi == BI_OS_FD_SEEK_SET ? SEEK_SET
+                   : bi == BI_OS_FD_SEEK_CUR ? SEEK_CUR : SEEK_END;
+      off_t r;
+      do {
+        r = lseek(fd, off, whence);
+      } while (r < 0 && errno == EINTR);
+      int64_t rv = r < 0 ? -(int64_t)errno : (int64_t)r;
+      *out = int_from_bits(VK_I64, (uint64_t)rv);
+      return 0;
+    }
+    case BI_OS_FD_CLOSE: {
+      if (nargs != 1 || !vk_is_int(args[0].kind)) {
+        vm_error(vm, "E0200", span, "os_fd_close expects i32");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      vm_flush_stdio_fd(vm, fd);
+      int rc = close(fd);
+      int32_t st = rc == 0 ? 0 : -errno;
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)st);
+      return 0;
+    }
+    case BI_OS_FD_STAT: {
+      if (nargs != 1 || !vk_is_int(args[0].kind)) {
+        vm_error(vm, "E0200", span, "os_fd_stat expects i32");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      struct stat st;
+      memset(&st, 0, sizeof(st));
+      if (fstat(fd, &st) != 0) {
+        if (vm_pack_stat(vm, NULL, -errno, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      if (vm_pack_stat(vm, &st, 0, out) != 0) {
+        return -1;
+      }
+      return 0;
+    }
+    case BI_OS_STAT:
+    case BI_OS_LSTAT: {
+      if (nargs != 1 || args[0].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_stat/os_lstat expects str");
+        return -1;
+      }
+      char *path = NULL;
+      if (vm_copy_str_cstr(vm, &args[0], &path) != 0) {
+        return -1;
+      }
+      struct stat st;
+      memset(&st, 0, sizeof(st));
+      int rc = bi == BI_OS_STAT ? stat(path, &st) : lstat(path, &st);
+      if (rc != 0) {
+        if (vm_pack_stat(vm, NULL, -errno, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      if (vm_pack_stat(vm, &st, 0, out) != 0) {
+        return -1;
+      }
+      return 0;
+    }
+    case BI_OS_FD_TRUNCATE: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          !vk_is_int(args[1].kind)) {
+        vm_error(vm, "E0200", span, "os_fd_truncate expects i32, i64");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      int64_t size = (int64_t)args[1].as.u;
+      int rc;
+      do {
+        rc = ftruncate(fd, (off_t)size);
+      } while (rc != 0 && errno == EINTR);
+      int32_t stt = rc == 0 ? 0 : -errno;
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)stt);
+      return 0;
+    }
+    case BI_OS_TRUNCATE: {
+      if (nargs != 2 || args[0].kind != VK_STR ||
+          !vk_is_int(args[1].kind)) {
+        vm_error(vm, "E0200", span, "os_truncate expects str, i64");
+        return -1;
+      }
+      char *path = NULL;
+      if (vm_copy_str_cstr(vm, &args[0], &path) != 0) {
+        return -1;
+      }
+      int64_t size = (int64_t)args[1].as.u;
+      int rc;
+      do {
+        rc = truncate(path, (off_t)size);
+      } while (rc != 0 && errno == EINTR);
+      int32_t stt = rc == 0 ? 0 : -errno;
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)stt);
+      return 0;
+    }
+    case BI_OS_CHMOD: {
+      if (nargs != 2 || args[0].kind != VK_STR ||
+          !vk_is_int(args[1].kind)) {
+        vm_error(vm, "E0200", span, "os_chmod expects str, i32");
+        return -1;
+      }
+      char *path = NULL;
+      if (vm_copy_str_cstr(vm, &args[0], &path) != 0) {
+        return -1;
+      }
+      mode_t mode = (mode_t)(args[1].as.u & 07777u);
+      int rc = chmod(path, mode);
+      int32_t stt = rc == 0 ? 0 : -errno;
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)stt);
+      return 0;
+    }
+    case BI_OS_FCHMOD: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          !vk_is_int(args[1].kind)) {
+        vm_error(vm, "E0200", span, "os_fchmod expects i32, i32");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      mode_t mode = (mode_t)(args[1].as.u & 07777u);
+      int rc = fchmod(fd, mode);
+      int32_t stt = rc == 0 ? 0 : -errno;
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)stt);
+      return 0;
+    }
+    case BI_OS_SYMLINK: {
+      if (nargs != 2 || args[0].kind != VK_STR ||
+          args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_symlink expects str, str");
+        return -1;
+      }
+      char *target = NULL;
+      char *linkp = NULL;
+      if (vm_copy_str_cstr(vm, &args[0], &target) != 0 ||
+          vm_copy_str_cstr(vm, &args[1], &linkp) != 0) {
+        return -1;
+      }
+      int rc = symlink(target, linkp);
+      int32_t stt = rc == 0 ? 0 : -errno;
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)stt);
+      return 0;
+    }
+    case BI_OS_READLINK: {
+      if (nargs != 1 || args[0].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_readlink expects str");
+        return -1;
+      }
+      char *path = NULL;
+      if (vm_copy_str_cstr(vm, &args[0], &path) != 0) {
+        return -1;
+      }
+      char buf[VM_PATH_BYTES];
+      ssize_t n;
+      do {
+        n = readlink(path, buf, sizeof(buf));
+      } while (n < 0 && errno == EINTR);
+      if (n < 0) {
+        if (vm_pack_status_bytes(vm, -errno, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      if (vm_pack_status_bytes(vm, (int32_t)n, (const uint8_t *)buf,
+                               (size_t)n, out) != 0) {
+        return -1;
+      }
+      return 0;
+    }
+    case BI_OS_PIPE: {
+      if (nargs != 0) {
+        vm_error(vm, "E0201", span, "os_pipe expects 0 arguments");
+        return -1;
+      }
+      int pfds[2];
+      if (vm_pipe_cloexec(pfds) != 0) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+      uint64_t packed = ((uint64_t)(uint32_t)pfds[0] << 32) |
+                        (uint64_t)(uint32_t)pfds[1];
+      *out = int_from_bits(VK_I64, packed);
+      return 0;
+    }
+    case BI_OS_LIST_DIR: {
+      if (nargs != 1 || args[0].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_list_dir expects str");
+        return -1;
+      }
+      char *path = NULL;
+      if (vm_copy_str_cstr(vm, &args[0], &path) != 0) {
+        return -1;
+      }
+      DIR *dir = opendir(path);
+      if (dir == NULL) {
+        if (vm_pack_status_bytes(vm, -errno, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      char *buf = (char *)vm_alloc(vm, VM_DIR_LIST_MAX);
+      if (buf == NULL) {
+        closedir(dir);
+        return -1;
+      }
+      size_t used = 0u;
+      int32_t err = 0;
+      for (;;) {
+        errno = 0;
+        struct dirent *de = readdir(dir);
+        if (de == NULL) {
+          if (errno != 0) {
+            err = -errno;
+          }
+          break;
+        }
+        const char *nm = de->d_name;
+        if (strcmp(nm, ".") == 0 || strcmp(nm, "..") == 0) {
+          continue;
+        }
+        size_t nl = strlen(nm);
+        if (nl + 1u > VM_DIR_LIST_MAX - used) {
+          err = -E2BIG;
+          break;
+        }
+        memcpy(buf + used, nm, nl);
+        used += nl;
+        buf[used++] = '\0';
+      }
+      closedir(dir);
+      if (err != 0) {
+        if (vm_pack_status_bytes(vm, err, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      if (vm_pack_status_bytes(vm, 0, (const uint8_t *)buf, used, out) != 0) {
+        return -1;
+      }
+      return 0;
+    }
+    case BI_OS_ENV_RAW: {
+      if (nargs != 0) {
+        vm_error(vm, "E0201", span, "os_env_raw expects 0 arguments");
+        return -1;
+      }
+      size_t total = 0u;
+      if (environ != NULL) {
+        for (char **e = environ; *e != NULL; e++) {
+          size_t l = strlen(*e);
+          if (l > SIZE_MAX - total - 1u) {
+            return -1;
+          }
+          total += l + 1u;
+        }
+      }
+      if (total > 16777216u) {
+        vm_error(vm, "E0001", span, "environment too large");
+        return -1;
+      }
+      char *buf = (char *)vm_alloc(vm, total + 1u);
+      if (buf == NULL) {
+        return -1;
+      }
+      size_t off = 0u;
+      if (environ != NULL) {
+        for (char **e = environ; *e != NULL; e++) {
+          size_t l = strlen(*e);
+          memcpy(buf + off, *e, l);
+          off += l;
+          buf[off++] = '\0';
+        }
+      }
+      if (vm_make_bytes(vm, buf, off, out) != 0) {
+        return -1;
+      }
+      return 0;
+    }
+    case BI_OS_SPAWN_EX: {
+      if (nargs != 2 || args[0].kind != VK_STR ||
+          args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_spawn_ex expects str, str");
+        return -1;
+      }
+      int32_t status = 0;
+      if (vm_spawn_ex_impl(vm, args[0].as.str.data, args[0].as.str.len,
+                           (const uint8_t *)args[1].as.str.data,
+                           args[1].as.str.len, &status) != 0) {
+        return -1;
+      }
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)status);
+      return 0;
+    }
+    case BI_OS_NET_SOCKET: {
+      if (nargs != 1 || !vk_is_int(args[0].kind)) {
+        vm_error(vm, "E0200", span, "os_net_socket expects i32");
+        return -1;
+      }
+      int32_t kind = (int32_t)args[0].as.u;
+      if (kind != 1 && kind != 2) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int type = kind == 1 ? SOCK_STREAM : SOCK_DGRAM;
+      int fd;
+      do {
+        fd = socket(AF_INET, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+      } while (fd < 0 && errno == EINTR);
+      if (fd < 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+      int one = 1;
+      if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0) {
+        int e = errno;
+        close(fd);
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-e));
+        return 0;
+      }
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)fd);
+      return 0;
+    }
+    case BI_OS_NET_BIND: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          !vk_is_int(args[1].kind)) {
+        vm_error(vm, "E0200", span, "os_net_bind expects i32, i64");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      int64_t spec = (int64_t)args[1].as.u;
+      if (spec < 0 || ((uint64_t)spec >> 48) != 0u) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      struct sockaddr_in sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sin_family = AF_INET;
+      sa.sin_port = htons((uint16_t)((uint64_t)spec & 0xffffu));
+      sa.sin_addr.s_addr = htonl((uint32_t)(((uint64_t)spec >> 16) & 0xffffffffu));
+      int r;
+      do {
+        r = bind(fd, (struct sockaddr *)&sa, sizeof(sa));
+      } while (r != 0 && errno == EINTR);
+      int32_t st = r == 0 ? 0 : -errno;
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)st);
+      return 0;
+    }
+    case BI_OS_NET_LISTEN: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          !vk_is_int(args[1].kind)) {
+        vm_error(vm, "E0200", span, "os_net_listen expects i32, i32");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      int32_t backlog = (int32_t)args[1].as.u;
+      if (backlog < 0 || backlog > VM_NET_BACKLOG_MAX) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int r = listen(fd, backlog);
+      int32_t st = r == 0 ? 0 : -errno;
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)st);
+      return 0;
+    }
+    case BI_OS_NET_ACCEPT: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          !vk_is_int(args[1].kind)) {
+        vm_error(vm, "E0200", span, "os_net_accept expects i32, i32");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      int32_t timeout_ms = (int32_t)args[1].as.u;
+      if (timeout_ms < 0 || timeout_ms > VM_NET_TIMEOUT_MAX) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int64_t deadline = 0;
+      int derr = vm_net_deadline_ns(timeout_ms, &deadline);
+      if (derr != 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)derr);
+        return 0;
+      }
+      for (;;) {
+        int wr = vm_net_wait_fd(fd, POLLIN, deadline);
+        if (wr < 0) {
+          *out = int_from_bits(VK_I32, (uint64_t)(int64_t)wr);
+          return 0;
+        }
+        int cfd = accept4(fd, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC);
+        if (cfd >= 0) {
+          *out = int_from_bits(VK_I32, (uint64_t)(int64_t)cfd);
+          return 0;
+        }
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+          continue;
+        }
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+    }
+    case BI_OS_NET_CONNECT: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          !vk_is_int(args[1].kind)) {
+        vm_error(vm, "E0200", span, "os_net_connect expects i32, i64");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      uint64_t spec = (uint64_t)args[1].as.u;
+      int32_t timeout_ms = (int32_t)((spec >> 48) & 0xffffu);
+      uint16_t port = (uint16_t)(spec & 0xffffu);
+      uint32_t addr = (uint32_t)((spec >> 16) & 0xffffffffu);
+      int64_t deadline = 0;
+      int derr = vm_net_deadline_ns(timeout_ms, &deadline);
+      if (derr != 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)derr);
+        return 0;
+      }
+      struct sockaddr_in sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sin_family = AF_INET;
+      sa.sin_port = htons(port);
+      sa.sin_addr.s_addr = htonl(addr);
+      int r = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+      if (r == 0) {
+        *out = int_from_bits(VK_I32, 0u);
+        return 0;
+      }
+      if (errno != EINPROGRESS) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+      for (;;) {
+        int wr = vm_net_wait_fd(fd, POLLOUT, deadline);
+        if (wr < 0) {
+          *out = int_from_bits(VK_I32, (uint64_t)(int64_t)wr);
+          return 0;
+        }
+        int err = 0;
+        socklen_t elen = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0) {
+          *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+          return 0;
+        }
+        if (err != 0) {
+          *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-err));
+          return 0;
+        }
+        *out = int_from_bits(VK_I32, 0u);
+        return 0;
+      }
+    }
+    case BI_OS_NET_SEND: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_net_send expects i32, str");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      const uint8_t *spec = (const uint8_t *)args[1].as.str.data;
+      size_t slen = args[1].as.str.len;
+      if (slen < 4u) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int32_t timeout_ms = (int32_t)vm_get_u32le(spec);
+      if (timeout_ms < 0 || timeout_ms > VM_NET_TIMEOUT_MAX) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      size_t payload_len = slen - 4u;
+      if (payload_len > (size_t)VM_NET_IO_MAX) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-E2BIG));
+        return 0;
+      }
+      int64_t deadline = 0;
+      int derr = vm_net_deadline_ns(timeout_ms, &deadline);
+      if (derr != 0) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)derr);
+        return 0;
+      }
+      for (;;) {
+        int wr = vm_net_wait_fd(fd, POLLOUT, deadline);
+        if (wr < 0) {
+          *out = int_from_bits(VK_I64, (uint64_t)(int64_t)wr);
+          return 0;
+        }
+        ssize_t n = send(fd, spec + 4u, payload_len, MSG_NOSIGNAL);
+        if (n >= 0) {
+          *out = int_from_bits(VK_I64, (uint64_t)(int64_t)n);
+          return 0;
+        }
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+          continue;
+        }
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+    }
+    case BI_OS_NET_RECV: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_net_recv expects i32, str");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      const uint8_t *spec = (const uint8_t *)args[1].as.str.data;
+      size_t slen = args[1].as.str.len;
+      if (slen != 8u) {
+        if (vm_net_recv_error(vm, -EINVAL, 0, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      int32_t timeout_ms = (int32_t)vm_get_u32le(spec);
+      int32_t max_bytes = (int32_t)vm_get_u32le(spec + 4u);
+      if (timeout_ms < 0 || timeout_ms > VM_NET_TIMEOUT_MAX) {
+        if (vm_net_recv_error(vm, -EINVAL, 0, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      if (max_bytes <= 0) {
+        if (vm_net_recv_error(vm, -EINVAL, 0, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      if (max_bytes > VM_NET_IO_MAX) {
+        if (vm_net_recv_error(vm, -E2BIG, 0, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      int64_t deadline = 0;
+      int derr = vm_net_deadline_ns(timeout_ms, &deadline);
+      if (derr != 0) {
+        if (vm_net_recv_error(vm, derr, max_bytes, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      uint8_t *buf = (uint8_t *)vm_alloc(vm, (size_t)max_bytes);
+      if (buf == NULL) {
+        return -1;
+      }
+      for (;;) {
+        int wr = vm_net_wait_fd(fd, POLLIN, deadline);
+        if (wr < 0) {
+          if (vm_net_recv_error(vm, wr, max_bytes, out) != 0) {
+            return -1;
+          }
+          return 0;
+        }
+        ssize_t n = recv(fd, buf, (size_t)max_bytes, 0);
+        if (n >= 0) {
+          if (vm_make_bytes(vm, buf, (size_t)n, out) != 0) {
+            return -1;
+          }
+          return 0;
+        }
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+          continue;
+        }
+        if (vm_net_recv_error(vm, -errno, max_bytes, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+    }
+    case BI_OS_NET_SENDTO: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_net_sendto expects i32, str");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      const uint8_t *spec = (const uint8_t *)args[1].as.str.data;
+      size_t slen = args[1].as.str.len;
+      if (slen < 12u) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int32_t timeout_ms = (int32_t)vm_get_u32le(spec);
+      int32_t port = (int32_t)vm_get_u32le(spec + 4u);
+      uint32_t addr = vm_get_u32le(spec + 8u);
+      if (timeout_ms < 0 || timeout_ms > VM_NET_TIMEOUT_MAX ||
+          port < 0 || port > 65535) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      size_t payload_len = slen - 12u;
+      if (payload_len > (size_t)VM_NET_IO_MAX) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-E2BIG));
+        return 0;
+      }
+      struct sockaddr_in sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sin_family = AF_INET;
+      sa.sin_port = htons((uint16_t)port);
+      sa.sin_addr.s_addr = htonl(addr);
+      int64_t deadline = 0;
+      int derr = vm_net_deadline_ns(timeout_ms, &deadline);
+      if (derr != 0) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)derr);
+        return 0;
+      }
+      for (;;) {
+        int wr = vm_net_wait_fd(fd, POLLOUT, deadline);
+        if (wr < 0) {
+          *out = int_from_bits(VK_I64, (uint64_t)(int64_t)wr);
+          return 0;
+        }
+        ssize_t n = sendto(fd, spec + 12u, payload_len, MSG_NOSIGNAL,
+                           (struct sockaddr *)&sa, sizeof(sa));
+        if (n >= 0) {
+          *out = int_from_bits(VK_I64, (uint64_t)(int64_t)n);
+          return 0;
+        }
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+          continue;
+        }
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+    }
+    case BI_OS_NET_RECVFROM: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_net_recvfrom expects i32, str");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      const uint8_t *spec = (const uint8_t *)args[1].as.str.data;
+      size_t slen = args[1].as.str.len;
+      if (slen != 8u) {
+        if (vm_pack_net_recvfrom(vm, -EINVAL, 0, 0u, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      int32_t timeout_ms = (int32_t)vm_get_u32le(spec);
+      int32_t max_bytes = (int32_t)vm_get_u32le(spec + 4u);
+      if (timeout_ms < 0 || timeout_ms > VM_NET_TIMEOUT_MAX ||
+          max_bytes <= 0) {
+        if (vm_pack_net_recvfrom(vm, -EINVAL, 0, 0u, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      if (max_bytes > VM_NET_IO_MAX) {
+        if (vm_pack_net_recvfrom(vm, -E2BIG, 0, 0u, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      int64_t deadline = 0;
+      int derr = vm_net_deadline_ns(timeout_ms, &deadline);
+      if (derr != 0) {
+        if (vm_pack_net_recvfrom(vm, derr, 0, 0u, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      uint8_t *buf = (uint8_t *)vm_alloc(vm, (size_t)max_bytes);
+      if (buf == NULL) {
+        return -1;
+      }
+      for (;;) {
+        int wr = vm_net_wait_fd(fd, POLLIN, deadline);
+        if (wr < 0) {
+          if (vm_pack_net_recvfrom(vm, wr, 0, 0u, NULL, 0u, out) != 0) {
+            return -1;
+          }
+          return 0;
+        }
+        struct sockaddr_in src;
+        memset(&src, 0, sizeof(src));
+        socklen_t slen_addr = sizeof(src);
+        ssize_t n = recvfrom(fd, buf, (size_t)max_bytes, 0,
+                             (struct sockaddr *)&src, &slen_addr);
+        if (n >= 0) {
+          int32_t sport = (int32_t)ntohs(src.sin_port);
+          uint32_t saddr = ntohl(src.sin_addr.s_addr);
+          if (vm_pack_net_recvfrom(vm, (int32_t)n, sport, saddr, buf,
+                                   (size_t)n, out) != 0) {
+            return -1;
+          }
+          return 0;
+        }
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+          continue;
+        }
+        if (vm_pack_net_recvfrom(vm, -errno, 0, 0u, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+    }
+    case BI_OS_NET_CLOSE: {
+      if (nargs != 1 || !vk_is_int(args[0].kind)) {
+        vm_error(vm, "E0200", span, "os_net_close expects i32");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      int r = close(fd);
+      int32_t st = r == 0 ? 0 : -errno;
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)st);
+      return 0;
+    }
+    case BI_OS_NET_LOCAL_PORT: {
+      if (nargs != 1 || !vk_is_int(args[0].kind)) {
+        vm_error(vm, "E0200", span, "os_net_local_port expects i32");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      struct sockaddr_in6 sa;
+      memset(&sa, 0, sizeof(sa));
+      socklen_t slen_addr = sizeof(sa);
+      if (getsockname(fd, (struct sockaddr *)&sa, &slen_addr) != 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+      int32_t port = (int32_t)ntohs(sa.sin6_port);
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)port);
+      return 0;
+    }
+    case BI_OS_NET_SOCKET6: {
+      if (nargs != 1 || !vk_is_int(args[0].kind)) {
+        vm_error(vm, "E0200", span, "os_net_socket6 expects i32");
+        return -1;
+      }
+      int32_t kind = (int32_t)args[0].as.u;
+      if (kind != 1 && kind != 2) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int type = kind == 1 ? SOCK_STREAM : SOCK_DGRAM;
+      int fd;
+      do {
+        fd = socket(AF_INET6, type | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+      } while (fd < 0 && errno == EINTR);
+      if (fd < 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+      int one = 1;
+      if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) != 0) {
+        int e = errno;
+        close(fd);
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-e));
+        return 0;
+      }
+      int zero = 0;
+      if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero)) != 0) {
+        int e = errno;
+        close(fd);
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-e));
+        return 0;
+      }
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)fd);
+      return 0;
+    }
+    case BI_OS_NET_BIND6: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_net_bind6 expects i32, str");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      const uint8_t *spec = (const uint8_t *)args[1].as.str.data;
+      size_t slen = args[1].as.str.len;
+      if (slen != 20u) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int32_t port = (int32_t)vm_get_u32le(spec);
+      if (port < 0 || port > 65535) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      struct sockaddr_in6 sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sin6_family = AF_INET6;
+      sa.sin6_port = htons((uint16_t)port);
+      memcpy(&sa.sin6_addr, spec + 4u, 16u);
+      int r;
+      do {
+        r = bind(fd, (struct sockaddr *)&sa, sizeof(sa));
+      } while (r != 0 && errno == EINTR);
+      int32_t st = r == 0 ? 0 : -errno;
+      *out = int_from_bits(VK_I32, (uint64_t)(int64_t)st);
+      return 0;
+    }
+    case BI_OS_NET_CONNECT6: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_net_connect6 expects i32, str");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      const uint8_t *spec = (const uint8_t *)args[1].as.str.data;
+      size_t slen = args[1].as.str.len;
+      if (slen != 24u) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int32_t timeout_ms = (int32_t)vm_get_u32le(spec);
+      int32_t port = (int32_t)vm_get_u32le(spec + 4u);
+      if (timeout_ms < 0 || timeout_ms > VM_NET_TIMEOUT_MAX ||
+          port < 0 || port > 65535) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int64_t deadline = 0;
+      int derr = vm_net_deadline_ns(timeout_ms, &deadline);
+      if (derr != 0) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)derr);
+        return 0;
+      }
+      struct sockaddr_in6 sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sin6_family = AF_INET6;
+      sa.sin6_port = htons((uint16_t)port);
+      memcpy(&sa.sin6_addr, spec + 8u, 16u);
+      int r = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+      if (r == 0) {
+        *out = int_from_bits(VK_I32, 0u);
+        return 0;
+      }
+      if (errno != EINPROGRESS) {
+        *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+      for (;;) {
+        int wr = vm_net_wait_fd(fd, POLLOUT, deadline);
+        if (wr < 0) {
+          *out = int_from_bits(VK_I32, (uint64_t)(int64_t)wr);
+          return 0;
+        }
+        int err = 0;
+        socklen_t elen = sizeof(err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) != 0) {
+          *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-errno));
+          return 0;
+        }
+        if (err != 0) {
+          *out = int_from_bits(VK_I32, (uint64_t)(int64_t)(-err));
+          return 0;
+        }
+        *out = int_from_bits(VK_I32, 0u);
+        return 0;
+      }
+    }
+    case BI_OS_NET_SENDTO6: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_net_sendto6 expects i32, str");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      const uint8_t *spec = (const uint8_t *)args[1].as.str.data;
+      size_t slen = args[1].as.str.len;
+      if (slen < 24u) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      int32_t timeout_ms = (int32_t)vm_get_u32le(spec);
+      int32_t port = (int32_t)vm_get_u32le(spec + 4u);
+      if (timeout_ms < 0 || timeout_ms > VM_NET_TIMEOUT_MAX ||
+          port < 0 || port > 65535) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-EINVAL));
+        return 0;
+      }
+      size_t payload_len = slen - 24u;
+      if (payload_len > (size_t)VM_NET_IO_MAX) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-E2BIG));
+        return 0;
+      }
+      struct sockaddr_in6 sa;
+      memset(&sa, 0, sizeof(sa));
+      sa.sin6_family = AF_INET6;
+      sa.sin6_port = htons((uint16_t)port);
+      memcpy(&sa.sin6_addr, spec + 8u, 16u);
+      int64_t deadline = 0;
+      int derr = vm_net_deadline_ns(timeout_ms, &deadline);
+      if (derr != 0) {
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)derr);
+        return 0;
+      }
+      for (;;) {
+        int wr = vm_net_wait_fd(fd, POLLOUT, deadline);
+        if (wr < 0) {
+          *out = int_from_bits(VK_I64, (uint64_t)(int64_t)wr);
+          return 0;
+        }
+        ssize_t n = sendto(fd, spec + 24u, payload_len, MSG_NOSIGNAL,
+                           (struct sockaddr *)&sa, sizeof(sa));
+        if (n >= 0) {
+          *out = int_from_bits(VK_I64, (uint64_t)(int64_t)n);
+          return 0;
+        }
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+          continue;
+        }
+        *out = int_from_bits(VK_I64, (uint64_t)(int64_t)(-errno));
+        return 0;
+      }
+    }
+    case BI_OS_NET_RECVFROM6: {
+      if (nargs != 2 || !vk_is_int(args[0].kind) ||
+          args[1].kind != VK_STR) {
+        vm_error(vm, "E0200", span, "os_net_recvfrom6 expects i32, str");
+        return -1;
+      }
+      int32_t fd = (int32_t)args[0].as.u;
+      const uint8_t *spec = (const uint8_t *)args[1].as.str.data;
+      size_t slen = args[1].as.str.len;
+      if (slen != 8u) {
+        if (vm_pack_net_recvfrom6(vm, -EINVAL, 0, NULL, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      int32_t timeout_ms = (int32_t)vm_get_u32le(spec);
+      int32_t max_bytes = (int32_t)vm_get_u32le(spec + 4u);
+      if (timeout_ms < 0 || timeout_ms > VM_NET_TIMEOUT_MAX ||
+          max_bytes <= 0) {
+        if (vm_pack_net_recvfrom6(vm, -EINVAL, 0, NULL, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      if (max_bytes > VM_NET_IO_MAX) {
+        if (vm_pack_net_recvfrom6(vm, -E2BIG, 0, NULL, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      int64_t deadline = 0;
+      int derr = vm_net_deadline_ns(timeout_ms, &deadline);
+      if (derr != 0) {
+        if (vm_pack_net_recvfrom6(vm, derr, 0, NULL, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
+      uint8_t *buf = (uint8_t *)vm_alloc(vm, (size_t)max_bytes);
+      if (buf == NULL) {
+        return -1;
+      }
+      for (;;) {
+        int wr = vm_net_wait_fd(fd, POLLIN, deadline);
+        if (wr < 0) {
+          if (vm_pack_net_recvfrom6(vm, wr, 0, NULL, NULL, 0u, out) != 0) {
+            return -1;
+          }
+          return 0;
+        }
+        struct sockaddr_in6 src;
+        memset(&src, 0, sizeof(src));
+        socklen_t alen = sizeof(src);
+        ssize_t n = recvfrom(fd, buf, (size_t)max_bytes, 0,
+                             (struct sockaddr *)&src, &alen);
+        if (n >= 0) {
+          if (src.sin6_family != AF_INET6) {
+            if (vm_pack_net_recvfrom6(vm, -EAFNOSUPPORT, 0, NULL, NULL, 0u,
+                                      out) != 0) {
+              return -1;
+            }
+            return 0;
+          }
+          int32_t sport = (int32_t)ntohs(src.sin6_port);
+          if (vm_pack_net_recvfrom6(vm, (int32_t)n, sport,
+                                    (const uint8_t *)&src.sin6_addr, buf,
+                                    (size_t)n, out) != 0) {
+            return -1;
+          }
+          return 0;
+        }
+        if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+          continue;
+        }
+        if (vm_pack_net_recvfrom6(vm, -errno, 0, NULL, NULL, 0u, out) != 0) {
+          return -1;
+        }
+        return 0;
+      }
     }
     case BI_NONE:
       break;
@@ -2608,12 +5042,23 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
     return -1;
   }
   vm->depth++;
+  if (call != NULL && vm->n_frames < LANG_VM_MAX_CALL_DEPTH + 1u) {
+    VmCallFrame *fr = &vm->frames[vm->n_frames++];
+    const LangItem *caller = vm->cur_fn;
+    fr->path = caller != NULL && caller->src_path != NULL
+                   ? caller->src_path
+                   : vm->path;
+    fr->span = call->span;
+    fr->caller = vm->fn_name;
+    fr->callee = fn->name;
+  }
   Binding *saved_env = vm->env;
   const char *saved_fn = vm->fn_name;
   const LangItem *saved_cur = vm->cur_fn;
   Value saved_ret = vm->ret_val;
   const char *saved_flow_label = vm->flow_label;
   int saved_error_exit = vm->error_exit;
+  size_t saved_pending = vm->n_pending_drops;
   vm->env = NULL;
   vm->fn_name = fn->name != NULL ? fn->name : "?";
   vm->cur_fn = fn;
@@ -2628,6 +5073,9 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
     if (env_push(vm, fn_params[i].name, copy,
                  fn_params[i].type) != 0) {
       goto fail;
+    }
+    if (fn_params[i].is_move && vm_value_needs_drop(vm, &copy, 0u)) {
+      vm->env->drop_live = 1;
     }
   }
   for (size_t ci = 0; ci < item_call_n_contracts(fn); ci++) {
@@ -2668,6 +5116,18 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
     vm_error(vm, "E0001", span, "'break'/'continue' outside a loop");
     goto fail;
   }
+  if (vm_run_pending_from(vm, saved_pending) != 0) {
+    goto fail;
+  }
+  for (Binding *pb = vm->env; pb != NULL; pb = pb->next) {
+    if (!pb->drop_live) {
+      continue;
+    }
+    pb->drop_live = 0;
+    if (vm_run_drop_value(vm, &pb->val, 0u) != 0) {
+      goto fail;
+    }
+  }
   if (visa_contract_kind(fn, "invariant") ||
       visa_contract_kind(fn, "ensures")) {
     for (size_t ci = 0; ci < item_call_n_contracts(fn); ci++) {
@@ -2705,6 +5165,9 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
   vm->fn_name = saved_fn;
   vm->cur_fn = saved_cur;
   vm->depth--;
+  if (call != NULL && vm->n_frames > 0u) {
+    vm->n_frames--;
+  }
   vm->ret_val = saved_ret;
   vm->flow_label = saved_flow_label;
   vm->error_exit = saved_error_exit;
@@ -2714,11 +5177,16 @@ static int invoke_function(LangVm *vm, const LangItem *fn, const LangExpr *call,
   return 0;
 
 fail:
+  vm->n_pending_drops = saved_pending;
   env_pop(vm, NULL);
   vm->env = saved_env;
   vm->fn_name = saved_fn;
   vm->cur_fn = saved_cur;
   vm->depth--;
+  if (call != NULL && vm->n_frames > 0u) {
+    vm->n_frames--;
+  }
+  vm->flow_label = saved_flow_label;
   vm->error_exit = saved_error_exit;
   return -1;
 }
@@ -2793,6 +5261,19 @@ static VmTask *vm_task_find(LangVm *vm, uint64_t handle) {
   return NULL;
 }
 
+static VmTimer *vm_timer_find(LangVm *vm, uint64_t handle) {
+  if (handle == 0u) {
+    return NULL;
+  }
+  VmTimer *want = (VmTimer *)(uintptr_t)handle;
+  for (VmTimer *t = vm->timers; t != NULL; t = t->next) {
+    if (t == want) {
+      return t;
+    }
+  }
+  return NULL;
+}
+
 static int vm_run_task(LangVm *vm, VmTask *t) {
   if (t == NULL || t->state == 2 || t->state == 1) {
     return 0;
@@ -2812,14 +5293,50 @@ static int vm_run_task(LangVm *vm, VmTask *t) {
   return rc;
 }
 
-static int vm_drain_pending(LangVm *vm) {
+static VmTimer *vm_pick_timer(LangVm *vm, uint64_t limit, int has_limit) {
+  VmTimer *pick = NULL;
+  for (VmTimer *t = vm->timers; t != NULL; t = t->next) {
+    if (!t->armed || t->destroyed || t->running) {
+      continue;
+    }
+    if (has_limit && t->due_ns > limit) {
+      continue;
+    }
+    if (pick == NULL || t->due_ns < pick->due_ns ||
+        (t->due_ns == pick->due_ns && t->seq < pick->seq)) {
+      pick = t;
+    }
+  }
+  return pick;
+}
+
+static int vm_run_timer(LangVm *vm, VmTimer *tm) {
+  tm->armed = 0;
+  tm->running = 1;
+  VmTask *saved = vm->current_task;
+  vm->current_task = NULL;
+  Value ret = unit_value();
+  int rc = invoke_function(vm, tm->fn, NULL, tm->args, tm->nargs, &ret);
+  vm->current_task = saved;
+  tm->running = 0;
+  return rc;
+}
+
+static int vm_drain_ready(LangVm *vm) {
   for (;;) {
     if (vm->aborted) {
       return -1;
     }
+    VmTimer *tm = vm_pick_timer(vm, vm->clock_ns, 1);
+    if (tm != NULL) {
+      if (vm_run_timer(vm, tm) != 0) {
+        return -1;
+      }
+      continue;
+    }
     VmTask *pick = NULL;
     for (VmTask *t = vm->tasks; t != NULL; t = t->next) {
-      if (t->state == 0) {
+      if (t->state == 0 && t->due_ns <= vm->clock_ns) {
         pick = t;
         break;
       }
@@ -2833,11 +5350,55 @@ static int vm_drain_pending(LangVm *vm) {
   }
 }
 
+static int vm_advance_time(LangVm *vm, uint64_t target) {
+  for (;;) {
+    if (vm->aborted) {
+      return -1;
+    }
+    uint64_t next = UINT64_MAX;
+    int have = 0;
+    for (VmTimer *t = vm->timers; t != NULL; t = t->next) {
+      if (t->armed && !t->destroyed && !t->running &&
+          t->due_ns <= target && (!have || t->due_ns < next)) {
+        next = t->due_ns;
+        have = 1;
+      }
+    }
+    for (VmTask *t = vm->tasks; t != NULL; t = t->next) {
+      if (t->state == 0 && t->due_ns <= target &&
+          (!have || t->due_ns < next)) {
+        next = t->due_ns;
+        have = 1;
+      }
+    }
+    if (!have) {
+      break;
+    }
+    if (next > vm->clock_ns) {
+      vm->clock_ns = next;
+    }
+    if (vm_drain_ready(vm) != 0) {
+      return -1;
+    }
+  }
+  if (target > vm->clock_ns) {
+    vm->clock_ns = target;
+  }
+  return vm_drain_ready(vm);
+}
+
+static int vm_drain_pending(LangVm *vm) {
+  return vm_drain_ready(vm);
+}
+
 static int vm_scope_push(LangVm *vm, VmScopeFrame *frame) {
   frame->prev = vm->scope_top;
   frame->tasks = NULL;
   frame->n_tasks = 0;
   frame->cap_tasks = 0;
+  frame->timers = NULL;
+  frame->n_timers = 0;
+  frame->cap_timers = 0;
   vm->scope_top = frame;
   return 0;
 }
@@ -2862,14 +5423,126 @@ static int vm_scope_track(LangVm *vm, VmTask *t) {
   return 0;
 }
 
+static int vm_scope_track_timer(LangVm *vm, VmTimer *tm) {
+  VmScopeFrame *f = vm->scope_top;
+  if (f == NULL) {
+    return 0;
+  }
+  if (f->n_timers == f->cap_timers) {
+    size_t nc = f->cap_timers == 0 ? 8u : f->cap_timers * 2u;
+    VmTimer **grown =
+        (VmTimer **)realloc(f->timers, nc * sizeof(VmTimer *));
+    if (grown == NULL) {
+      vm_oom(vm);
+      return -1;
+    }
+    f->timers = grown;
+    f->cap_timers = nc;
+  }
+  f->timers[f->n_timers++] = tm;
+  return 0;
+}
+
 static int vm_scope_exit(LangVm *vm, VmScopeFrame *frame) {
   vm->scope_top = frame->prev;
-  int rc = vm_drain_pending(vm);
+  int rc = 0;
+  for (;;) {
+    if (vm->aborted) {
+      rc = -1;
+      break;
+    }
+    int pending = 0;
+    uint64_t max_due = vm->clock_ns;
+    for (size_t i = 0; i < frame->n_tasks; i++) {
+      VmTask *t = frame->tasks[i];
+      if (t != NULL && t->state != 2) {
+        pending = 1;
+        if (t->due_ns > max_due) {
+          max_due = t->due_ns;
+        }
+      }
+    }
+    if (!pending) {
+      break;
+    }
+    if (vm_advance_time(vm, max_due) != 0) {
+      rc = -1;
+      break;
+    }
+    for (size_t i = 0; i < frame->n_tasks; i++) {
+      VmTask *t = frame->tasks[i];
+      if (t != NULL && t->state == 0 && t->due_ns <= vm->clock_ns) {
+        if (vm_run_task(vm, t) != 0) {
+          rc = -1;
+        }
+        break;
+      }
+    }
+    if (rc != 0) {
+      break;
+    }
+  }
   for (size_t i = 0; i < frame->n_tasks; i++) {
     if (frame->tasks[i] != NULL) {
       frame->tasks[i]->joined = 1;
     }
   }
+  /* Structured scope-owned timers join (wait for armed timers to fire and
+   * running callbacks to complete) in deterministic deadline order, then
+   * destroy their handles. */
+  if (rc == 0) {
+    for (;;) {
+      if (vm->aborted) {
+        rc = -1;
+        break;
+      }
+      int pending = 0;
+      uint64_t next = UINT64_MAX;
+      for (size_t i = 0; i < frame->n_timers; i++) {
+        VmTimer *tm = frame->timers[i];
+        if (tm == NULL || tm->destroyed) {
+          continue;
+        }
+        if (tm->running) {
+          pending = 1;
+          continue;
+        }
+        if (tm->armed) {
+          pending = 1;
+          if (tm->due_ns < next) {
+            next = tm->due_ns;
+          }
+        }
+      }
+      if (!pending) {
+        break;
+      }
+      if (next == UINT64_MAX) {
+        /* A running callback cannot complete synchronously; fail closed. */
+        vm_error(vm, "E0000", (LangSpan){0},
+                 "scope timer callback did not complete");
+        rc = -1;
+        break;
+      }
+      if (vm_advance_time(vm, next) != 0) {
+        rc = -1;
+        break;
+      }
+    }
+  }
+  for (size_t i = 0; i < frame->n_timers; i++) {
+    VmTimer *tm = frame->timers[i];
+    if (tm != NULL && !tm->destroyed) {
+      if (tm->armed && !vm->aborted) {
+        tm->armed = 0;
+      }
+      tm->destroyed = 1;
+    }
+  }
+  free(frame->timers);
+  frame->timers = NULL;
+  frame->n_timers = 0;
+  frame->cap_timers = 0;
   free(frame->tasks);
   frame->tasks = NULL;
   frame->n_tasks = 0;
@@ -2878,7 +5551,7 @@ static int vm_scope_exit(LangVm *vm, VmScopeFrame *frame) {
 }
 
 static int vm_spawn_task(LangVm *vm, const LangItem *fn, Value *args,
-                         size_t nargs, uint64_t *out_handle) {
+                         size_t nargs, uint64_t due_ns, uint64_t *out_handle) {
   VmTask *t = (VmTask *)vm_alloc(vm, sizeof(VmTask));
   if (t == NULL) {
     return -1;
@@ -2900,6 +5573,7 @@ static int vm_spawn_task(LangVm *vm, const LangItem *fn, Value *args,
   }
   t->result = unit_value();
   t->state = 0;
+  t->due_ns = due_ns;
   VmTask *tail = vm->tasks;
   if (tail == NULL) {
     vm->tasks = t;
@@ -2914,6 +5588,130 @@ static int vm_spawn_task(LangVm *vm, const LangItem *fn, Value *args,
   }
   *out_handle = (uint64_t)(uintptr_t)t;
   return 0;
+}
+
+static int vm_join_task(LangVm *vm, VmTask *t, int timed,
+                        int64_t timeout_ns, int *out_ok) {
+  *out_ok = 0;
+  if (t == NULL || t->joined) {
+    return 0;
+  }
+  if (t->state == 0 && t->due_ns > vm->clock_ns) {
+    if (timed) {
+      if (timeout_ns == 0) {
+        return 0;
+      }
+      if (timeout_ns > 0) {
+        uint64_t rem = (uint64_t)timeout_ns;
+        uint64_t deadline = rem > UINT64_MAX - vm->clock_ns
+                                ? UINT64_MAX
+                                : vm->clock_ns + rem;
+        if (t->due_ns > deadline) {
+          return 0;
+        }
+      }
+    }
+    if (vm_advance_time(vm, t->due_ns) != 0) {
+      return -1;
+    }
+  }
+  if (t->state == 0) {
+    if (vm_run_task(vm, t) != 0) {
+      return -1;
+    }
+  }
+  t->joined = 1;
+  *out_ok = t->canceled ? 0 : 1;
+  return 0;
+}
+
+static int vm_timer_join(LangVm *vm, VmTimer *tm, int timed,
+                         uint64_t timeout_ns, int *out_ok) {
+  *out_ok = 0;
+  if (tm == NULL || tm->destroyed || tm->running) {
+    return 0;
+  }
+  uint64_t deadline = UINT64_MAX;
+  if (timed) {
+    deadline = timeout_ns > UINT64_MAX - vm->clock_ns
+                   ? UINT64_MAX
+                   : vm->clock_ns + timeout_ns;
+  }
+  for (;;) {
+    if (tm->destroyed || tm->running) {
+      return 0;
+    }
+    if (!tm->armed) {
+      *out_ok = 1;
+      return 0;
+    }
+    if (timed && tm->due_ns > deadline) {
+      return 0;
+    }
+    if (vm_advance_time(vm, tm->due_ns) != 0) {
+      return -1;
+    }
+  }
+}
+
+static int vm_eval_forward_args(LangVm *vm, const LangItem *fn,
+                                const LangExpr *call, Value **out_args,
+                                size_t *out_nargs) {
+  size_t nargs = call->as.call.n_args;
+  Value *args = NULL;
+  if (nargs > 0) {
+    args = (Value *)vm_alloc(vm, nargs * sizeof(Value));
+    if (args == NULL) {
+      return EVAL_ABORT;
+    }
+    for (size_t ai = 0; ai < nargs; ai++) {
+      const LangType *pt = ai < fn->as.fn.n_params
+                               ? fn->as.fn.params[ai].type
+                               : NULL;
+      int rc = eval_expr(vm, call->as.call.args[ai], pt, &args[ai]);
+      if (rc != EVAL_OK) {
+        return rc;
+      }
+      if (pt != NULL &&
+          vm_coerce(vm, &args[ai], pt, call->as.call.args[ai]->span) != 0) {
+        return EVAL_ABORT;
+      }
+    }
+  }
+  *out_args = args;
+  *out_nargs = nargs;
+  return EVAL_OK;
+}
+
+static int vm_delay_ns(LangVm *vm, const Value *v, LangSpan span,
+                       uint64_t *out) {
+  if (!vk_is_int(v->kind)) {
+    vm_error(vm, "E0200", span, "delay must be an integer nanosecond value");
+    return 0;
+  }
+  if (vk_is_signed_int(v->kind)) {
+    int64_t sv = (int64_t)v->as.u;
+    if (sv < 0) {
+      vm_trap(vm, "R0006", "invalid delay", span);
+      return 0;
+    }
+    *out = (uint64_t)sv;
+    return 1;
+  }
+  if (v->as.u > (uint64_t)INT64_MAX) {
+    vm_trap(vm, "R0006", "invalid delay", span);
+    return 0;
+  }
+  *out = v->as.u;
+  return 1;
+}
+
+static uint64_t vm_deadline_ns(const LangVm *vm, uint64_t delay) {
+  if (delay > UINT64_MAX - vm->clock_ns) {
+    /* Match the runtime's saturating far-future deadline on overflow. */
+    return (uint64_t)INT64_MAX;
+  }
+  return vm->clock_ns + delay;
 }
 
 static int vm_eval_arg(LangVm *vm, const LangExpr *e, Value *out) {
@@ -2953,6 +5751,51 @@ static const LangType *vm_call_type_arg(const LangExpr *e, size_t idx,
     return expect->generic_args[0];
   }
   return NULL;
+}
+
+static int vm_guard_release_guard(VmGuard *g) {
+  if (g == NULL || g->released || g->lock == NULL) {
+    return 0;
+  }
+  VmLock *l = g->lock;
+  g->released = 1;
+  if (!g->is_rw) {
+    if (l->writer == 0) {
+      return 0;
+    }
+    l->writer = 0;
+    return 1;
+  }
+  if (g->write) {
+    if (l->writer == 0) {
+      return 0;
+    }
+    l->writer = 0;
+    return 1;
+  }
+  if (l->readers == 0) {
+    return 0;
+  }
+  l->readers--;
+  return 1;
+}
+
+static VmGuard *vm_expect_guard(LangVm *vm, Value *v, int want_rw,
+                                LangSpan span) {
+  if (v->kind != VK_GUARD || v->as.guard == NULL) {
+    vm_trap(vm, "R0006", "invalid guard handle", span);
+    return NULL;
+  }
+  VmGuard *g = v->as.guard;
+  if (g->is_rw != want_rw) {
+    vm_trap(vm, "R0006", "guard kind mismatch", span);
+    return NULL;
+  }
+  if (g->released) {
+    vm_trap(vm, "R0006", "guard already released", span);
+    return NULL;
+  }
+  return g;
 }
 
 static int vm_eval_concurrency(LangVm *vm, const char *name,
@@ -3153,14 +5996,148 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
     return EVAL_OK;
   }
   if (strcmp(name, "mutex_new") == 0 || strcmp(name, "rwlock_new") == 0) {
+    int is_mutex = strcmp(name, "mutex_new") == 0;
     VmLock *l = (VmLock *)vm_alloc(vm, sizeof(VmLock));
     if (l == NULL) {
       return EVAL_ABORT;
     }
     memset(l, 0, sizeof(*l));
-    l->kind = strcmp(name, "mutex_new") == 0 ? 0 : 1;
+    l->kind = is_mutex ? 0 : 1;
+    const LangType *pt = vm_call_type_arg(e, 0, expect,
+                                          is_mutex ? "mutex" : "rwlock");
+    if (pt == NULL) {
+      pt = vm_generic_arg_of(expect);
+    }
+    l->payload_type = pt;
+    if (n == 1) {
+      Value initv;
+      int rc = vm_eval_arg(vm, e->as.call.args[0], &initv);
+      if (rc != 0) {
+        return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+      }
+      if (value_copy(vm, &initv, &l->payload) != 0) {
+        return EVAL_ABORT;
+      }
+    } else if (pt != NULL) {
+      l->payload = zero_value(vm, pt);
+    } else {
+      l->payload = unit_value();
+    }
     out->kind = VK_U64;
     out->as.u = (uint64_t)(uintptr_t)l;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "mutex_guard_lock") == 0 ||
+      strcmp(name, "rwlock_read_guard") == 0 ||
+      strcmp(name, "rwlock_write_guard") == 0) {
+    Value hv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &hv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    VmLock *l = hv.kind == VK_U64 ? (VmLock *)(uintptr_t)hv.as.u : NULL;
+    if (l == NULL || l->destroyed) {
+      vm_trap(vm, "R0006", "lock acquisition failed", e->span);
+      return EVAL_ABORT;
+    }
+    int is_mutex = strcmp(name, "mutex_guard_lock") == 0;
+    int is_read = strcmp(name, "rwlock_read_guard") == 0;
+    if (is_mutex) {
+      if (l->writer != 0) {
+        vm_trap(vm, "R0006", "lock acquisition failed", e->span);
+        return EVAL_ABORT;
+      }
+      l->writer = 1;
+    } else if (is_read) {
+      if (l->writer != 0) {
+        vm_trap(vm, "R0006", "lock acquisition failed", e->span);
+        return EVAL_ABORT;
+      }
+      l->readers++;
+    } else {
+      if (l->writer != 0 || l->readers != 0) {
+        vm_trap(vm, "R0006", "lock acquisition failed", e->span);
+        return EVAL_ABORT;
+      }
+      l->writer = 1;
+    }
+    VmGuard *g = (VmGuard *)vm_alloc(vm, sizeof(VmGuard));
+    if (g == NULL) {
+      return EVAL_ABORT;
+    }
+    memset(g, 0, sizeof(*g));
+    g->lock = l;
+    g->is_rw = is_mutex ? 0 : 1;
+    g->write = is_mutex || !is_read;
+    memset(out, 0, sizeof(*out));
+    out->kind = VK_GUARD;
+    out->as.guard = g;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "mutex_guard_get") == 0 ||
+      strcmp(name, "mutex_guard_set") == 0 ||
+      strcmp(name, "rwlock_guard_get") == 0 ||
+      strcmp(name, "rwlock_guard_set") == 0) {
+    int is_mutex = strncmp(name, "mutex_", 6) == 0;
+    int is_get = strstr(name, "_get") != NULL;
+    Value gv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &gv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    VmGuard *g = vm_expect_guard(vm, &gv, is_mutex ? 0 : 1, e->span);
+    if (g == NULL) {
+      return EVAL_ABORT;
+    }
+    if (!is_mutex && !is_get && !g->write) {
+      vm_trap(vm, "R0006", "write through read guard", e->span);
+      return EVAL_ABORT;
+    }
+    if (is_get) {
+      const LangExpr *oute = e->as.call.args[1];
+      Binding *b = oute->kind == LANG_EXPR_IDENT
+                       ? lookup_binding(vm, oute->as.ident.name)
+                       : NULL;
+      if (b == NULL) {
+        vm_error(vm, "E0200", oute->span,
+                 "guard output variable is not bound");
+        return EVAL_ABORT;
+      }
+      if (value_copy(vm, &g->lock->payload, &b->val) != 0) {
+        return EVAL_ABORT;
+      }
+    } else {
+      Value valv;
+      rc = vm_eval_arg(vm, e->as.call.args[1], &valv);
+      if (rc != 0) {
+        return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+      }
+      if (value_copy(vm, &valv, &g->lock->payload) != 0) {
+        return EVAL_ABORT;
+      }
+    }
+    out->kind = VK_BOOL;
+    out->as.b = 1;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "mutex_guard_unlock") == 0 ||
+      strcmp(name, "rwlock_guard_unlock") == 0) {
+    Value gv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &gv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    int want_rw = strncmp(name, "rwlock_", 7) == 0;
+    VmGuard *g = vm_expect_guard(vm, &gv, want_rw, e->span);
+    if (g == NULL) {
+      return EVAL_ABORT;
+    }
+    int released = vm_guard_release_guard(g);
+    if (vm_mark_place_moved(vm, e->as.call.args[0]) != 0) {
+      return EVAL_ABORT;
+    }
+    out->kind = VK_BOOL;
+    out->as.b = released ? 1 : 0;
     return EVAL_OK;
   }
   if (strcmp(name, "mutex_lock") == 0 || strcmp(name, "mutex_trylock") == 0 ||
@@ -3173,15 +6150,88 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
     }
     VmLock *l = hv.kind == VK_U64 ? (VmLock *)(uintptr_t)hv.as.u : NULL;
     int ok = 0;
-    if (l != NULL) {
+    if (l != NULL && !l->destroyed) {
       if (strcmp(name, "mutex_unlock") == 0) {
         ok = l->writer != 0;
         l->writer = 0;
       } else if (strcmp(name, "mutex_destroy") == 0) {
         ok = l->writer == 0;
+        if (ok) {
+          l->destroyed = 1;
+        }
       } else if (l->writer == 0) {
         l->writer = 1;
         ok = 1;
+      }
+    }
+    out->kind = VK_BOOL;
+    out->as.b = ok;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "mutex_get") == 0 || strcmp(name, "mutex_set") == 0 ||
+      strcmp(name, "rwlock_get") == 0 || strcmp(name, "rwlock_set") == 0) {
+    int is_mutex = strncmp(name, "mutex_", 6) == 0;
+    int is_get = strstr(name, "_get") != NULL;
+    Value hv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &hv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    VmLock *l = hv.kind == VK_U64 ? (VmLock *)(uintptr_t)hv.as.u : NULL;
+    int ok = 0;
+    if (is_get) {
+      const LangExpr *oute = e->as.call.args[1];
+      Binding *b = oute->kind == LANG_EXPR_IDENT
+                       ? lookup_binding(vm, oute->as.ident.name)
+                       : NULL;
+      if (b == NULL) {
+        vm_error(vm, "E0200", oute->span,
+                 "lock output variable is not bound");
+        return EVAL_ABORT;
+      }
+      if (l != NULL && !l->destroyed) {
+        if (is_mutex) {
+          if (l->writer == 0) {
+            l->writer = 1;
+            if (value_copy(vm, &l->payload, &b->val) != 0) {
+              return EVAL_ABORT;
+            }
+            l->writer = 0;
+            ok = 1;
+          }
+        } else if (l->writer == 0) {
+          l->readers++;
+          if (value_copy(vm, &l->payload, &b->val) != 0) {
+            return EVAL_ABORT;
+          }
+          l->readers--;
+          ok = 1;
+        }
+      }
+    } else {
+      Value valv;
+      rc = vm_eval_arg(vm, e->as.call.args[1], &valv);
+      if (rc != 0) {
+        return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+      }
+      if (l != NULL && !l->destroyed) {
+        if (is_mutex) {
+          if (l->writer == 0) {
+            l->writer = 1;
+            if (value_copy(vm, &valv, &l->payload) != 0) {
+              return EVAL_ABORT;
+            }
+            l->writer = 0;
+            ok = 1;
+          }
+        } else if (l->writer == 0 && l->readers == 0) {
+          l->writer = 1;
+          if (value_copy(vm, &valv, &l->payload) != 0) {
+            return EVAL_ABORT;
+          }
+          l->writer = 0;
+          ok = 1;
+        }
       }
     }
     out->kind = VK_BOOL;
@@ -3200,7 +6250,7 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
     }
     VmLock *l = hv.kind == VK_U64 ? (VmLock *)(uintptr_t)hv.as.u : NULL;
     int ok = 0;
-    if (l != NULL && l->writer == 0) {
+    if (l != NULL && !l->destroyed && l->writer == 0) {
       l->writer = 1;
       ok = 1;
     }
@@ -3223,7 +6273,7 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
     }
     VmLock *l = hv.kind == VK_U64 ? (VmLock *)(uintptr_t)hv.as.u : NULL;
     int ok = 0;
-    if (l != NULL) {
+    if (l != NULL && !l->destroyed) {
       int is_read = strstr(name, "read") != NULL;
       int is_unlock = strstr(name, "unlock") != NULL;
       if (is_unlock) {
@@ -3238,6 +6288,9 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
         }
       } else if (strstr(name, "destroy") != NULL) {
         ok = l->readers == 0 && l->writer == 0;
+        if (ok) {
+          l->destroyed = 1;
+        }
       } else if (is_read) {
         if (l->writer == 0) {
           l->readers++;
@@ -3345,6 +6398,75 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
                                old);
     return EVAL_OK;
   }
+  if (strcmp(name, "timer_join") == 0 ||
+      strcmp(name, "timer_join_timeout") == 0) {
+    Value hv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &hv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    VmTimer *tm = hv.kind == VK_U64 ? vm_timer_find(vm, hv.as.u) : NULL;
+    uint64_t timeout_ns = 0;
+    int timed = strcmp(name, "timer_join_timeout") == 0;
+    if (timed) {
+      Value tv;
+      rc = vm_eval_arg(vm, e->as.call.args[1], &tv);
+      if (rc != 0) {
+        return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+      }
+      if (!vm_delay_ns(vm, &tv, e->as.call.args[1]->span, &timeout_ns)) {
+        return EVAL_ABORT;
+      }
+    }
+    int ok = 0;
+    if (vm_timer_join(vm, tm, timed, timeout_ns, &ok) != 0) {
+      return EVAL_ABORT;
+    }
+    out->kind = VK_BOOL;
+    out->as.b = ok;
+    return EVAL_OK;
+  }
+  if (strcmp(name, "timer_arm") == 0 || strcmp(name, "timer_cancel") == 0 ||
+      strcmp(name, "timer_destroy") == 0) {
+    Value hv;
+    int rc = vm_eval_arg(vm, e->as.call.args[0], &hv);
+    if (rc != 0) {
+      return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+    }
+    VmTimer *tm = hv.kind == VK_U64 ? vm_timer_find(vm, hv.as.u) : NULL;
+    int ok = 0;
+    if (tm != NULL && !tm->destroyed) {
+      if (strcmp(name, "timer_arm") == 0) {
+        Value dv;
+        rc = vm_eval_arg(vm, e->as.call.args[1], &dv);
+        if (rc != 0) {
+          return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
+        }
+        uint64_t delay = 0;
+        if (!vm_delay_ns(vm, &dv, e->as.call.args[1]->span, &delay)) {
+          return EVAL_ABORT;
+        }
+        if (!tm->running) {
+          tm->armed = 1;
+          tm->due_ns = vm_deadline_ns(vm, delay);
+          ok = 1;
+        }
+      } else if (strcmp(name, "timer_cancel") == 0) {
+        if (!tm->running) {
+          tm->armed = 0;
+          ok = 1;
+        }
+      } else {
+        if (!tm->armed && !tm->running) {
+          tm->destroyed = 1;
+          ok = 1;
+        }
+      }
+    }
+    out->kind = VK_BOOL;
+    out->as.b = ok;
+    return EVAL_OK;
+  }
   if (strcmp(name, "join") == 0 || strcmp(name, "cancel") == 0) {
     Value hv;
     int rc = vm_eval_arg(vm, e->as.call.args[0], &hv);
@@ -3363,17 +6485,12 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
       out->as.b = 1;
       return EVAL_OK;
     }
-    if (t->joined) {
-      out->kind = VK_BOOL;
-      out->as.b = 0;
-      return EVAL_OK;
-    }
-    if (vm_run_task(vm, t) != 0) {
+    int ok = 0;
+    if (vm_join_task(vm, t, 0, 0, &ok) != 0) {
       return EVAL_ABORT;
     }
-    t->joined = 1;
     out->kind = VK_BOOL;
-    out->as.b = t->canceled ? 0 : 1;
+    out->as.b = ok;
     return EVAL_OK;
   }
   if (strcmp(name, "join_timeout") == 0) {
@@ -3387,17 +6504,20 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
       return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
     }
     VmTask *t = hv.kind == VK_U64 ? vm_task_find(vm, hv.as.u) : NULL;
-    if (t == NULL || t->joined) {
-      out->kind = VK_BOOL;
-      out->as.b = 0;
-      return EVAL_OK;
+    int64_t timeout_ns = 0;
+    if (vk_is_signed_int(tv.kind)) {
+      timeout_ns = (int64_t)tv.as.u;
+    } else if (tv.as.u > (uint64_t)INT64_MAX) {
+      timeout_ns = INT64_MAX;
+    } else {
+      timeout_ns = (int64_t)tv.as.u;
     }
-    if (vm_run_task(vm, t) != 0) {
+    int ok = 0;
+    if (vm_join_task(vm, t, 1, timeout_ns, &ok) != 0) {
       return EVAL_ABORT;
     }
-    t->joined = 1;
     out->kind = VK_BOOL;
-    out->as.b = t->canceled ? 0 : 1;
+    out->as.b = ok;
     return EVAL_OK;
   }
   if (strcmp(name, "join_value") == 0 ||
@@ -3408,25 +6528,28 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
     if (rc != 0) {
       return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
     }
+    int64_t timeout_ns = 0;
     if (timed) {
       Value tv;
       rc = vm_eval_arg(vm, e->as.call.args[1], &tv);
       if (rc != 0) {
         return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
       }
+      if (vk_is_signed_int(tv.kind)) {
+        timeout_ns = (int64_t)tv.as.u;
+      } else if (tv.as.u > (uint64_t)INT64_MAX) {
+        timeout_ns = INT64_MAX;
+      } else {
+        timeout_ns = (int64_t)tv.as.u;
+      }
     }
     const LangExpr *oute = e->as.call.args[timed ? 2u : 1u];
     VmTask *t = hv.kind == VK_U64 ? vm_task_find(vm, hv.as.u) : NULL;
-    if (t == NULL || t->joined) {
-      out->kind = VK_BOOL;
-      out->as.b = 0;
-      return EVAL_OK;
-    }
-    if (vm_run_task(vm, t) != 0) {
+    int ok = 0;
+    if (vm_join_task(vm, t, timed, timeout_ns, &ok) != 0) {
       return EVAL_ABORT;
     }
-    t->joined = 1;
-    if (t->canceled) {
+    if (!ok) {
       out->kind = VK_BOOL;
       out->as.b = 0;
       return EVAL_OK;
@@ -3465,8 +6588,13 @@ static int vm_eval_concurrency(LangVm *vm, const char *name,
     if (rc != 0) {
       return rc > 0 ? EVAL_FLOW : EVAL_ABORT;
     }
-    if (vk_is_int(tv.kind)) {
-      vm->clock_ns += tv.as.u;
+    uint64_t delay = 0;
+    if (!vm_delay_ns(vm, &tv, e->as.call.args[0]->span, &delay)) {
+      return EVAL_ABORT;
+    }
+    uint64_t target = vm_deadline_ns(vm, delay);
+    if (vm_advance_time(vm, target) != 0) {
+      return EVAL_ABORT;
     }
     out->kind = VK_BOOL;
     out->as.b = 1;
@@ -3516,7 +6644,7 @@ static int index_value(LangVm *vm, const Value *idx, size_t len,
 }
 
 /* Follow a view reference to the borrowed storage.  Returns NULL for a
- * dangling/invalid view so callers can report a deterministic runtime error. */
+ * dangling/invalid view so callers can report a deterministic runtime trap. */
 static Value *deref_view_place(Value *p) {
   while (p != NULL && p->kind == VK_REF) {
     if (p->as.ref.place == NULL) {
@@ -3527,7 +6655,31 @@ static Value *deref_view_place(Value *p) {
   return p;
 }
 
-static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
+static int view_ref_check(LangVm *vm, const Value *v, LangSpan span) {
+  if (v == NULL || v->kind != VK_REF || v->as.ref.place == NULL) {
+    vm_trap(vm, "R0007", "dangling view reference", span);
+    return -1;
+  }
+  if (v->as.ref.binding != NULL && !v->as.ref.binding->alive) {
+    vm_trap(vm, "R0007", "dangling view reference", span);
+    return -1;
+  }
+  if (v->as.ref.box != NULL && v->as.ref.box->freed) {
+    vm_trap(vm, "R0007", "dangling view reference", span);
+    return -1;
+  }
+  return 0;
+}
+
+static int resolve_place(LangVm *vm, const LangExpr *e, Value **out,
+                         Binding **out_binding, VmBox **out_box,
+                         int for_write) {
+  if (out_binding != NULL) {
+    *out_binding = NULL;
+  }
+  if (out_box != NULL) {
+    *out_box = NULL;
+  }
   if (e->kind == LANG_EXPR_IDENT) {
     Binding *b = lookup_binding(vm, e->as.ident.name);
     if (b == NULL) {
@@ -3541,16 +6693,33 @@ static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
       return -1;
     }
     *out = &b->val;
+    if (out_binding != NULL) {
+      *out_binding = b;
+    }
     return 0;
   }
   if (e->kind == LANG_EXPR_FIELD) {
     Value *base = NULL;
-    if (resolve_place(vm, e->as.field.base, &base) != 0) {
+    Binding *bb = NULL;
+    VmBox *bx = NULL;
+    if (resolve_place(vm, e->as.field.base, &base, &bb, &bx, 0) != 0) {
       return -1;
     }
-    base = deref_view_place(base);
+    Value *raw = base;
+    if (raw->kind == VK_REF) {
+      if (view_ref_check(vm, raw, e->span) != 0) {
+        return -1;
+      }
+      if (for_write && !raw->as.ref.is_mut) {
+        vm_trap(vm, "R0008", "mutation through read-only view", e->span);
+        return -1;
+      }
+      bb = raw->as.ref.binding;
+      bx = raw->as.ref.box;
+    }
+    base = deref_view_place(raw);
     if (base == NULL) {
-      vm_error(vm, "E0305", e->span, "dangling view reference");
+      vm_trap(vm, "R0007", "dangling view reference", e->span);
       return -1;
     }
     if (base->kind != VK_STRUCT) {
@@ -3565,16 +6734,36 @@ static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
       return -1;
     }
     *out = &base->as.st.fields[idx];
+    if (out_binding != NULL) {
+      *out_binding = bb;
+    }
+    if (out_box != NULL) {
+      *out_box = bx;
+    }
     return 0;
   }
   if (e->kind == LANG_EXPR_INDEX) {
     Value *base = NULL;
-    if (resolve_place(vm, e->as.index.base, &base) != 0) {
+    Binding *bb = NULL;
+    VmBox *bx = NULL;
+    if (resolve_place(vm, e->as.index.base, &base, &bb, &bx, 0) != 0) {
       return -1;
     }
-    base = deref_view_place(base);
+    Value *raw = base;
+    if (raw->kind == VK_REF) {
+      if (view_ref_check(vm, raw, e->span) != 0) {
+        return -1;
+      }
+      if (for_write && !raw->as.ref.is_mut) {
+        vm_trap(vm, "R0008", "mutation through read-only view", e->span);
+        return -1;
+      }
+      bb = raw->as.ref.binding;
+      bx = raw->as.ref.box;
+    }
+    base = deref_view_place(raw);
     if (base == NULL) {
-      vm_error(vm, "E0305", e->span, "dangling view reference");
+      vm_trap(vm, "R0007", "dangling view reference", e->span);
       return -1;
     }
     if (base->kind != VK_ARRAY) {
@@ -3595,6 +6784,12 @@ static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
       return -1;
     }
     *out = &base->as.arr.elems[pos];
+    if (out_binding != NULL) {
+      *out_binding = bb;
+    }
+    if (out_box != NULL) {
+      *out_box = bx;
+    }
     return 0;
   }
   if (e->kind == LANG_EXPR_UNARY && e->as.unary.op == LANG_UN_DEREF) {
@@ -3615,16 +6810,20 @@ static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
       return 0;
     }
     if (boxv.kind == VK_REF) {
-      if (boxv.as.ref.place == NULL) {
-        vm_error(vm, "E0305", e->span, "dangling view reference");
+      if (view_ref_check(vm, &boxv, e->span) != 0) {
         return -1;
       }
-      if (!boxv.as.ref.is_mut) {
-        vm_error(vm, "E0302", e->span,
-                 "cannot mutate through read-only view");
+      if (for_write && !boxv.as.ref.is_mut) {
+        vm_trap(vm, "R0008", "mutation through read-only view", e->span);
         return -1;
       }
       *out = boxv.as.ref.place;
+      if (out_binding != NULL) {
+        *out_binding = boxv.as.ref.binding;
+      }
+      if (out_box != NULL) {
+        *out_box = boxv.as.ref.box;
+      }
       return 0;
     }
     if (boxv.kind != VK_BOX || boxv.as.box == NULL) {
@@ -3637,6 +6836,9 @@ static int resolve_place(LangVm *vm, const LangExpr *e, Value **out) {
       return -1;
     }
     *out = &boxv.as.box->value;
+    if (out_box != NULL) {
+      *out_box = boxv.as.box;
+    }
     return 0;
   }
   vm_error(vm, "E0001", e->span, "invalid assignment target");
@@ -3849,7 +7051,11 @@ static int eval_unary(LangVm *vm, const LangExpr *e, const LangType *expect,
       return 0;
     }
     case LANG_UN_MOVE: {
-      return eval_expr(vm, operand, expect, out);
+      int mrc = eval_expr(vm, operand, expect, out);
+      if (mrc == EVAL_OK && vm_mark_place_moved(vm, operand) != 0) {
+        return EVAL_ABORT;
+      }
+      return mrc;
     }
     case LANG_UN_MUT: {
       return eval_expr(vm, operand, expect, out);
@@ -3868,8 +7074,7 @@ static int eval_unary(LangVm *vm, const LangExpr *e, const LangType *expect,
         return value_copy(vm, bv.as.ptr.base + bv.as.ptr.off, out);
       }
       if (bv.kind == VK_REF) {
-        if (bv.as.ref.place == NULL) {
-          vm_error(vm, "E0305", e->span, "dangling view reference");
+        if (view_ref_check(vm, &bv, e->span) != 0) {
           return -1;
         }
         return value_copy(vm, bv.as.ref.place, out);
@@ -3888,7 +7093,9 @@ static int eval_unary(LangVm *vm, const LangExpr *e, const LangType *expect,
     case LANG_UN_ADDR:
     case LANG_UN_ADDR_MUT: {
       Value *place = NULL;
-      if (resolve_place(vm, operand, &place) != 0) {
+      Binding *ob = NULL;
+      VmBox *ox = NULL;
+      if (resolve_place(vm, operand, &place, &ob, &ox, 0) != 0) {
         return -1;
       }
       if (place == NULL) {
@@ -3906,6 +7113,8 @@ static int eval_unary(LangVm *vm, const LangExpr *e, const LangType *expect,
       out->kind = VK_REF;
       out->as.ref.place = place;
       out->as.ref.is_mut = e->as.unary.op == LANG_UN_ADDR_MUT ? 1 : 0;
+      out->as.ref.binding = ob;
+      out->as.ref.box = ox;
       return 0;
     }
     default:
@@ -3946,6 +7155,10 @@ static int unify_int_pair(LangVm *vm, Value *a, Value *b, LangSpan span,
   *out_kind = a->kind;
   return 0;
 }
+
+static int vm_structural_values_equal(LangVm *vm, const Value *a,
+                                       const Value *b, int *equal,
+                                       unsigned depth);
 
 static int eval_binary(LangVm *vm, const LangExpr *e, const LangType *expect,
                        Value *out) {
@@ -4118,6 +7331,46 @@ static int eval_binary(LangVm *vm, const LangExpr *e, const LangType *expect,
 
   int is_cmp = op == LANG_BIN_EQ || op == LANG_BIN_NE || op == LANG_BIN_LT ||
                op == LANG_BIN_LE || op == LANG_BIN_GT || op == LANG_BIN_GE;
+
+  if (l.kind == VK_STRUCT || r.kind == VK_STRUCT) {
+    if ((op != LANG_BIN_EQ && op != LANG_BIN_NE) || l.kind != VK_STRUCT ||
+        r.kind != VK_STRUCT || l.as.st.decl == NULL ||
+        r.as.st.decl == NULL) {
+      vm_error(vm, "E0200", span,
+               "operator is not supported for aggregate values");
+      return -1;
+    }
+    int ltuple = lang_tuple_name_arity(l.as.st.decl->name) > 0;
+    int rtuple = lang_tuple_name_arity(r.as.st.decl->name) > 0;
+    if (ltuple != rtuple ||
+        (!ltuple && (l.as.st.decl != r.as.st.decl ||
+                     !l.as.st.decl->derive_eq))) {
+      vm_error(vm, "E0200", span,
+               "equality for aggregate values requires @derive(Eq)");
+      return -1;
+    }
+    int eq = 0;
+    if (vm_structural_values_equal(vm, &l, &r, &eq, 0u) != 0) {
+      return -1;
+    }
+    *out = bool_value(op == LANG_BIN_EQ ? eq : !eq);
+    return 0;
+  }
+  if (l.kind == VK_ENUM || r.kind == VK_ENUM) {
+    if ((op != LANG_BIN_EQ && op != LANG_BIN_NE) || l.kind != VK_ENUM ||
+        r.kind != VK_ENUM || l.as.en.decl == NULL || r.as.en.decl == NULL ||
+        l.as.en.decl != r.as.en.decl || !l.as.en.decl->derive_eq) {
+      vm_error(vm, "E0200", span,
+               "equality for enum values requires @derive(Eq)");
+      return -1;
+    }
+    int eq = 0;
+    if (vm_structural_values_equal(vm, &l, &r, &eq, 0u) != 0) {
+      return -1;
+    }
+    *out = bool_value(op == LANG_BIN_EQ ? eq : !eq);
+    return 0;
+  }
 
   if (l.kind == VK_STR || r.kind == VK_STR) {
     if (l.kind != VK_STR || r.kind != VK_STR) {
@@ -4405,11 +7658,173 @@ static int eval_array_literal(LangVm *vm, const LangExpr *e,
   return 0;
 }
 
+static int eval_tuple_literal(LangVm *vm, const LangExpr *e,
+                              const LangType *expect, Value *out) {
+  size_t count = e->as.tuple.count;
+  const LangType *et = expect != NULL ? resolve_type(vm, expect) : NULL;
+  LangType **elems = NULL;
+  size_t nelems = 0;
+  if (et != NULL && lang_tuple_type_arity(et) > 0) {
+    if ((size_t)lang_tuple_type_arity(et) != count) {
+      vm_error(vm, "E0201", e->span,
+               "tuple literal has %zu element(s), expected %d", count,
+               lang_tuple_type_arity(et));
+      return -1;
+    }
+    (void)vm_tuple_elements(vm, et, &elems, &nelems);
+  }
+  const LangItem *decl = vm_tuple_decl(vm, et, count);
+  if (decl == NULL) {
+    vm_error(vm, "E0001", e->span,
+             "internal error: missing generated tuple type for arity %zu",
+             count);
+    return -1;
+  }
+  Value *fields = NULL;
+  if (count > 0) {
+    if (count > SIZE_MAX / sizeof(Value)) {
+      vm_oom(vm);
+      return -1;
+    }
+    fields = (Value *)vm_alloc(vm, count * sizeof(Value));
+    if (fields == NULL) {
+      return -1;
+    }
+    for (size_t i = 0; i < count; i++) {
+      const LangType *want = elems != NULL && i < nelems ? elems[i] : NULL;
+      int rc = eval_expr(vm, e->as.tuple.elems[i], want, &fields[i]);
+      if (rc == EVAL_FLOW) {
+        return EVAL_FLOW;
+      }
+      if (rc != EVAL_OK) {
+        return -1;
+      }
+      if (want != NULL &&
+          vm_coerce(vm, &fields[i], want, e->as.tuple.elems[i]->span) != 0) {
+        return -1;
+      }
+    }
+  }
+  memset(out, 0, sizeof(*out));
+  out->kind = VK_STRUCT;
+  out->as.st.decl = decl;
+  out->as.st.fields = fields;
+  return 0;
+}
+
+/* Structural equality for comparable tuple values and aggregates carrying
+ * @derive(Eq). Recursion is bounded and rejects unsupported value shapes. */
+static int vm_structural_values_equal(LangVm *vm, const Value *a,
+                                       const Value *b, int *equal,
+                                       unsigned depth) {
+  if (depth > 64u) {
+    vm_error(vm, "E0200", (LangSpan){0},
+             "structural equality nesting too deep");
+    return -1;
+  }
+  if (a->kind == VK_STRUCT && b->kind == VK_STRUCT) {
+    if (a->as.st.decl == NULL || b->as.st.decl == NULL ||
+        a->as.st.decl->as.struct_decl.n_fields !=
+            b->as.st.decl->as.struct_decl.n_fields ||
+        a->as.st.fields == NULL || b->as.st.fields == NULL) {
+      *equal = 0;
+      return 0;
+    }
+    int atuple = lang_tuple_name_arity(a->as.st.decl->name) > 0;
+    int btuple = lang_tuple_name_arity(b->as.st.decl->name) > 0;
+    if (atuple != btuple) {
+      *equal = 0;
+      return 0;
+    }
+    if (!atuple &&
+        (a->as.st.decl != b->as.st.decl || !a->as.st.decl->derive_eq)) {
+      vm_error(vm, "E0200", (LangSpan){0},
+               "struct equality requires @derive(Eq)");
+      return -1;
+    }
+    size_t nf = a->as.st.decl->as.struct_decl.n_fields;
+    for (size_t i = 0; i < nf; i++) {
+      int sub = 0;
+      if (vm_structural_values_equal(vm, &a->as.st.fields[i],
+                                     &b->as.st.fields[i], &sub,
+                                     depth + 1u) != 0) {
+        return -1;
+      }
+      if (!sub) {
+        *equal = 0;
+        return 0;
+      }
+    }
+    *equal = 1;
+    return 0;
+  }
+  if (a->kind == VK_ENUM && b->kind == VK_ENUM) {
+    if (a->as.en.decl == NULL || b->as.en.decl == NULL ||
+        a->as.en.decl != b->as.en.decl || !a->as.en.decl->derive_eq) {
+      vm_error(vm, "E0200", (LangSpan){0},
+               "enum equality requires @derive(Eq)");
+      return -1;
+    }
+    if (a->as.en.tag != b->as.en.tag ||
+        a->as.en.npayload != b->as.en.npayload ||
+        (a->as.en.npayload > 0 &&
+         (a->as.en.payload == NULL || b->as.en.payload == NULL))) {
+      *equal = 0;
+      return 0;
+    }
+    for (size_t i = 0; i < a->as.en.npayload; i++) {
+      int sub = 0;
+      if (vm_structural_values_equal(vm, &a->as.en.payload[i],
+                                     &b->as.en.payload[i], &sub,
+                                     depth + 1u) != 0) {
+        return -1;
+      }
+      if (!sub) {
+        *equal = 0;
+        return 0;
+      }
+    }
+    *equal = 1;
+    return 0;
+  }
+  if (vk_is_int(a->kind) && vk_is_int(b->kind)) {
+    int64_t av = (int64_t)a->as.u;
+    int64_t bv = (int64_t)b->as.u;
+    if (vk_is_signed_int(a->kind) || vk_is_signed_int(b->kind)) {
+      *equal = av == bv;
+    } else {
+      *equal = a->as.u == b->as.u;
+    }
+    return 0;
+  }
+  if (a->kind == VK_BOOL && b->kind == VK_BOOL) {
+    *equal = a->as.b == b->as.b;
+    return 0;
+  }
+  if ((a->kind == VK_F32 || a->kind == VK_F64) &&
+      (b->kind == VK_F32 || b->kind == VK_F64)) {
+    *equal = a->as.f == b->as.f;
+    return 0;
+  }
+  if (a->kind == VK_STR && b->kind == VK_STR) {
+    *equal = a->as.str.len == b->as.str.len &&
+             (a->as.str.len == 0 ||
+              memcmp(a->as.str.data, b->as.str.data, a->as.str.len) == 0);
+    return 0;
+  }
+  vm_error(vm, "E0200", (LangSpan){0},
+           "unsupported structural equality operand values");
+  return -1;
+}
+
 static int vm_value_matches_type(LangVm *vm, const LangType *raw_t,
                                  const Value *v) {
   const LangType *t = resolve_type(vm, raw_t);
   if (t == NULL || v == NULL) {
     return 0;
+  }
+  if (lang_type_is_timer(t)) {
+    return v->kind == VK_U64;
   }
   {
     LangBuiltinGeneric bg = LANG_BG_NONE;
@@ -4418,6 +7833,25 @@ static int vm_value_matches_type(LangVm *vm, const LangType *raw_t,
     }
   }
   if (v->kind == VK_STRUCT) {
+    if (lang_tuple_type_arity(t) > 0) {
+      if (v->as.st.decl == NULL ||
+          (size_t)lang_tuple_type_arity(t) !=
+              v->as.st.decl->as.struct_decl.n_fields) {
+        return 0;
+      }
+      LangType **elems = NULL;
+      size_t nelems = 0;
+      if (vm_tuple_elements(vm, t, &elems, &nelems) &&
+          nelems == (size_t)lang_tuple_type_arity(t) &&
+          v->as.st.fields != NULL) {
+        for (size_t i = 0; i < nelems; i++) {
+          if (!vm_value_matches_type(vm, elems[i], &v->as.st.fields[i])) {
+            return 0;
+          }
+        }
+      }
+      return 1;
+    }
     return t->kind == LANG_TYPE_NAMED && t->path.count > 0 &&
            t->path.parts != NULL && v->as.st.decl != NULL &&
            v->as.st.decl->name != NULL &&
@@ -4682,6 +8116,51 @@ static const LangItem *vm_find_impl_method(LangVm *vm, const Value *recv,
   return found;
 }
 
+static int vm_call_fn_item(LangVm *vm, const LangExpr *e,
+                           const LangItem *fn, Value *out) {
+  size_t nargs = e->as.call.n_args;
+  if (fn == NULL || fn->kind != LANG_ITEM_FN || fn->as.fn.body == NULL) {
+    vm_error(vm, "E0200", e->span, "function value has no body");
+    return -1;
+  }
+  if (nargs != fn->as.fn.n_params) {
+    vm_error(vm, "E0201", e->span,
+             "function '%s' expects %zu arguments, got %zu",
+             fn->name != NULL ? fn->name : "?", fn->as.fn.n_params, nargs);
+    return -1;
+  }
+  Value *args = NULL;
+  if (nargs > 0) {
+    if (nargs > SIZE_MAX / sizeof(Value)) {
+      vm_oom(vm);
+      return -1;
+    }
+    args = (Value *)vm_alloc(vm, nargs * sizeof(Value));
+    if (args == NULL) {
+      return -1;
+    }
+    for (size_t i = 0; i < nargs; i++) {
+      const LangType *pt = fn->as.fn.params[i].type;
+      int rc = eval_expr(vm, e->as.call.args[i], pt, &args[i]);
+      if (rc == EVAL_FLOW) {
+        return EVAL_FLOW;
+      }
+      if (rc != EVAL_OK) {
+        return -1;
+      }
+      if (fn->as.fn.params[i].is_move) {
+        if (vm_mark_place_moved(vm, e->as.call.args[i]) != 0) {
+          return -1;
+        }
+      }
+      if (vm_coerce(vm, &args[i], pt, e->as.call.args[i]->span) != 0) {
+        return -1;
+      }
+    }
+  }
+  return invoke_function(vm, fn, e, args, nargs, out);
+}
+
 static int eval_call(LangVm *vm, const LangExpr *e, const LangType *expect,
                      Value *out) {
   const LangExpr *callee = e->as.call.callee;
@@ -4695,6 +8174,22 @@ static int eval_call(LangVm *vm, const LangExpr *e, const LangType *expect,
     }
     if (rrc != EVAL_OK) {
       return -1;
+    }
+    if (recv.kind == VK_STRUCT && recv.as.st.decl != NULL &&
+        recv.as.st.fields != NULL) {
+      const LangItem *sdecl = recv.as.st.decl;
+      for (size_t fi = 0; fi < sdecl->as.struct_decl.n_fields; fi++) {
+        if (sdecl->as.struct_decl.fields[fi].name == NULL ||
+            strcmp(sdecl->as.struct_decl.fields[fi].name,
+                   callee->as.field.field) != 0) {
+          continue;
+        }
+        if (fi < sdecl->as.struct_decl.n_fields &&
+            recv.as.st.fields[fi].kind == VK_FN) {
+          return vm_call_fn_item(vm, e, recv.as.st.fields[fi].as.fn, out);
+        }
+        break;
+      }
     }
     const LangItem *impl_item = NULL;
     int ambiguous = 0;
@@ -4757,6 +8252,12 @@ static int eval_call(LangVm *vm, const LangExpr *e, const LangType *expect,
       if (arc != EVAL_OK) {
         free(args);
         return -1;
+      }
+      if (method->as.fn.params[(has_self ? 1u : 0u) + i].is_move) {
+        if (vm_mark_place_moved(vm, e->as.call.args[i]) != 0) {
+          free(args);
+          return -1;
+        }
       }
       if (pt != NULL &&
           vm_coerce(vm, &args[i + 1u], pt, e->as.call.args[i]->span) != 0) {
@@ -4852,11 +8353,41 @@ static int eval_call(LangVm *vm, const LangExpr *e, const LangType *expect,
   }
 
   if (callee->kind != LANG_EXPR_IDENT) {
-    vm_error(vm, "E0001", e->span,
-             "unsupported call target (method/indirect calls are not in the VM)");
+    Value cv = unit_value();
+    int crc = eval_expr(vm, callee, NULL, &cv);
+    if (crc == EVAL_FLOW) {
+      return EVAL_FLOW;
+    }
+    if (crc != EVAL_OK) {
+      return -1;
+    }
+    if (cv.kind == VK_FN) {
+      return vm_call_fn_item(vm, e, cv.as.fn, out);
+    }
+    vm_error(vm, "E0200", e->span, "expression is not callable");
     return -1;
   }
   const char *name = callee->as.ident.name;
+  Binding *local_callee = lookup_binding(vm, name);
+  if (local_callee != NULL) {
+    if (local_callee->val.kind == VK_FN) {
+      return vm_call_fn_item(vm, e, local_callee->val.as.fn, out);
+    }
+    vm_error(vm, "E0200", e->span, "cannot call non-function '%s'", name);
+    return -1;
+  }
+  const LangItem *const_callee = find_item(vm, name, LANG_ITEM_CONST);
+  if (const_callee != NULL) {
+    Value cv = unit_value();
+    if (eval_const_item(vm, const_callee, e, &cv) != 0) {
+      return -1;
+    }
+    if (cv.kind == VK_FN) {
+      return vm_call_fn_item(vm, e, cv.as.fn, out);
+    }
+    vm_error(vm, "E0200", e->span, "cannot call non-function '%s'", name);
+    return -1;
+  }
   const LangItem *ext_decl = find_item(vm, name, LANG_ITEM_EXTERN);
   if (ext_decl != NULL) {
     const char *abi = ext_decl->as.extern_decl.extern_name;
@@ -4873,37 +8404,14 @@ static int eval_call(LangVm *vm, const LangExpr *e, const LangType *expect,
   }
   const LangItem *fn = find_item(vm, name, LANG_ITEM_FN);
   if (fn != NULL && fn->as.fn.body != NULL) {
-    if (nargs != fn->as.fn.n_params) {
-      vm_error(vm, "E0201", e->span,
-               "function '%s' expects %zu arguments, got %zu", name,
-               fn->as.fn.n_params, nargs);
+    if (fn->n_generics > 0) {
+      vm_error(vm, "E0200", e->span,
+               "generic function '%s' cannot be used as a function value "
+               "without a concrete target function type",
+               name);
       return -1;
     }
-    Value *args = NULL;
-    if (nargs > 0) {
-      if (nargs > SIZE_MAX / sizeof(Value)) {
-        vm_oom(vm);
-        return -1;
-      }
-      args = (Value *)vm_alloc(vm, nargs * sizeof(Value));
-      if (args == NULL) {
-        return -1;
-      }
-      for (size_t i = 0; i < nargs; i++) {
-        const LangType *pt = fn->as.fn.params[i].type;
-        int rc = eval_expr(vm, e->as.call.args[i], pt, &args[i]);
-        if (rc == EVAL_FLOW) {
-          return EVAL_FLOW;
-        }
-        if (rc != EVAL_OK) {
-          return -1;
-        }
-        if (vm_coerce(vm, &args[i], pt, e->as.call.args[i]->span) != 0) {
-          return -1;
-        }
-      }
-    }
-    return invoke_function(vm, fn, e, args, nargs, out);
+    return vm_call_fn_item(vm, e, fn, out);
   }
 
   if (strcmp(name, "ptr_null") == 0) {
@@ -5279,6 +8787,27 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
         }
         return EVAL_OK;
       }
+      const LangItem *fnv = find_item(vm, e->as.ident.name, LANG_ITEM_FN);
+      if (fnv != NULL && fnv->as.fn.body != NULL) {
+        if (fnv->n_generics > 0) {
+          vm_error(vm, "E0200", e->span,
+                   "generic function '%s' cannot be used as a function value "
+                   "without a concrete target function type",
+                   e->as.ident.name);
+          return EVAL_ABORT;
+        }
+        memset(out, 0, sizeof(*out));
+        out->kind = VK_FN;
+        out->as.fn = fnv;
+        return EVAL_OK;
+      }
+      const LangItem *extv = find_item(vm, e->as.ident.name, LANG_ITEM_EXTERN);
+      if (extv != NULL) {
+        vm_error(vm, "E0200", e->span,
+                 "extern function '%s' cannot be used as a function value",
+                 e->as.ident.name);
+        return EVAL_ABORT;
+      }
       vm_error(vm, "E0100", e->span, "undefined name '%s'",
                e->as.ident.name);
       return EVAL_ABORT;
@@ -5347,13 +8876,65 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
       if (rc != EVAL_OK) {
         return rc;
       }
+      if (e->as.assign.value != NULL &&
+          e->as.assign.value->kind == LANG_EXPR_IDENT) {
+        if (vm_mark_place_moved(vm, e->as.assign.value) != 0) {
+          return EVAL_ABORT;
+        }
+      } else if (e->as.assign.value != NULL &&
+                 (e->as.assign.value->kind == LANG_EXPR_FIELD ||
+                  e->as.assign.value->kind == LANG_EXPR_INDEX) &&
+                 vm_value_needs_drop(vm, &rhs, 0u)) {
+        if (vm_mark_place_moved(vm, e->as.assign.value) != 0) {
+          return EVAL_ABORT;
+        }
+      }
+      Binding *target_root = NULL;
+      if (target != NULL && target->kind != LANG_EXPR_IDENT &&
+          (target->kind == LANG_EXPR_FIELD ||
+           target->kind == LANG_EXPR_INDEX)) {
+        const LangExpr *r = target;
+        int place_only = 1;
+        while (r != NULL &&
+               (r->kind == LANG_EXPR_FIELD || r->kind == LANG_EXPR_INDEX)) {
+          r = r->kind == LANG_EXPR_FIELD ? r->as.field.base
+                                         : r->as.index.base;
+        }
+        if (r == NULL || r->kind != LANG_EXPR_IDENT) {
+          place_only = 0;
+        } else {
+          target_root = lookup_binding(vm, r->as.ident.name);
+          if (target_root != NULL &&
+              ((target_root->decl_type != NULL &&
+                target_root->decl_type->is_view) ||
+               target_root->val.kind == VK_REF)) {
+            place_only = 0;
+          }
+        }
+        if (!place_only) {
+          target_root = NULL;
+        }
+      }
       Value *slot = NULL;
-      int prc = resolve_place(vm, e->as.assign.target, &slot);
+      int prc = resolve_place(vm, e->as.assign.target, &slot, NULL, NULL, 1);
       if (prc == EVAL_FLOW) {
         return EVAL_FLOW;
       }
       if (prc != 0) {
         return EVAL_ABORT;
+      }
+      if (target != NULL && target->kind != LANG_EXPR_IDENT &&
+          vm_value_needs_drop(vm, &rhs, 0u)) {
+        if (target_root == NULL) {
+          vm_error(vm, "E0200", target->span,
+                   "overwrite of a drop-typed place through a view, Box, or "
+                   "non-local root is not supported");
+          return EVAL_ABORT;
+        }
+        if (vm_value_needs_drop(vm, slot, 0u) &&
+            vm_run_drop_value(vm, slot, 0u) != 0) {
+          return EVAL_ABORT;
+        }
       }
       if (tt != NULL) {
         if (vm_coerce(vm, &rhs, tt, e->span) != 0) {
@@ -5366,11 +8947,24 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
           }
         }
       }
+      Binding *tb = NULL;
+      if (target != NULL && target->kind == LANG_EXPR_IDENT) {
+        tb = lookup_binding(vm, target->as.ident.name);
+      }
+      if (tb != NULL && tb->drop_live) {
+        tb->drop_live = 0;
+        if (vm_run_drop_value(vm, &tb->val, 0u) != 0) {
+          return EVAL_ABORT;
+        }
+      }
       Value copy;
       if (value_copy(vm, &rhs, &copy) != 0) {
         return EVAL_ABORT;
       }
       *slot = copy;
+      if (tb != NULL && vm_value_needs_drop(vm, &copy, 0u)) {
+        tb->drop_live = 1;
+      }
       *out = unit_value();
       return EVAL_OK;
     }
@@ -5391,9 +8985,12 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
       }
       const Value *bp = &base;
       if (base.kind == VK_REF) {
+        if (view_ref_check(vm, &base, e->span) != 0) {
+          return EVAL_ABORT;
+        }
         bp = deref_view_place(&base);
         if (bp == NULL) {
-          vm_error(vm, "E0305", e->span, "dangling view reference");
+          vm_trap(vm, "R0007", "dangling view reference", e->span);
           return EVAL_ABORT;
         }
       }
@@ -5428,9 +9025,12 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
       }
       const Value *bp = &base;
       if (base.kind == VK_REF) {
+        if (view_ref_check(vm, &base, e->span) != 0) {
+          return EVAL_ABORT;
+        }
         bp = deref_view_place(&base);
         if (bp == NULL) {
-          vm_error(vm, "E0305", e->span, "dangling view reference");
+          vm_trap(vm, "R0007", "dangling view reference", e->span);
           return EVAL_ABORT;
         }
       }
@@ -5453,6 +9053,10 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
     }
     case LANG_EXPR_ARRAY: {
       int rc = eval_array_literal(vm, e, expect, out);
+      return rc == EVAL_FLOW ? EVAL_FLOW : (rc == 0 ? EVAL_OK : EVAL_ABORT);
+    }
+    case LANG_EXPR_TUPLE: {
+      int rc = eval_tuple_literal(vm, e, expect, out);
       return rc == EVAL_FLOW ? EVAL_FLOW : (rc == 0 ? EVAL_OK : EVAL_ABORT);
     }
     case LANG_EXPR_BLOCK: {
@@ -5566,35 +9170,72 @@ static int eval_expr(LangVm *vm, const LangExpr *e, const LangType *expect,
                  "spawn target '%s' is not a function with a body", fname);
         return EVAL_ABORT;
       }
-      size_t nargs = call->as.call.n_args;
-      Value *args = NULL;
-      if (nargs > 0) {
-        args = (Value *)vm_alloc(vm, nargs * sizeof(Value));
-        if (args == NULL) {
+      uint64_t due_ns = vm->clock_ns;
+      if (e->as.spawn.delay != NULL) {
+        Value dv;
+        int drc = eval_expr(vm, e->as.spawn.delay, NULL, &dv);
+        if (drc != EVAL_OK) {
+          return drc;
+        }
+        uint64_t delay = 0;
+        if (!vm_delay_ns(vm, &dv, e->as.spawn.delay->span, &delay)) {
           return EVAL_ABORT;
         }
-        for (size_t ai = 0; ai < nargs; ai++) {
-          const LangType *pt = ai < fn->as.fn.n_params
-                                   ? fn->as.fn.params[ai].type
-                                   : NULL;
-          int rc = eval_expr(vm, call->as.call.args[ai], pt, &args[ai]);
-          if (rc != EVAL_OK) {
-            return rc;
-          }
-          if (pt != NULL &&
-              vm_coerce(vm, &args[ai], pt,
-                        call->as.call.args[ai]->span) != 0) {
-            return EVAL_ABORT;
-          }
-        }
+        due_ns = vm_deadline_ns(vm, delay);
+      }
+      Value *args = NULL;
+      size_t nargs = 0;
+      int arc = vm_eval_forward_args(vm, fn, call, &args, &nargs);
+      if (arc != EVAL_OK) {
+        return arc;
       }
       uint64_t handle = 0;
-      if (vm_spawn_task(vm, fn, args, nargs, &handle) != 0) {
+      if (vm_spawn_task(vm, fn, args, nargs, due_ns, &handle) != 0) {
         return EVAL_ABORT;
       }
       memset(out, 0, sizeof(*out));
       out->kind = VK_U64;
       out->as.u = handle;
+      return EVAL_OK;
+    }
+    case LANG_EXPR_TIMER: {
+      const LangExpr *call = e->as.timer.call;
+      if (call == NULL || call->kind != LANG_EXPR_CALL ||
+          call->as.call.callee == NULL ||
+          call->as.call.callee->kind != LANG_EXPR_IDENT) {
+        vm_error(vm, "E0200", e->span, "malformed timer expression");
+        return EVAL_ABORT;
+      }
+      const char *fname = call->as.call.callee->as.ident.name;
+      const LangItem *fn = find_item(vm, fname, LANG_ITEM_FN);
+      if (fn == NULL || fn->as.fn.body == NULL) {
+        vm_error(vm, "E0100", e->span,
+                 "timer target '%s' is not a function with a body", fname);
+        return EVAL_ABORT;
+      }
+      Value *args = NULL;
+      size_t nargs = 0;
+      int arc = vm_eval_forward_args(vm, fn, call, &args, &nargs);
+      if (arc != EVAL_OK) {
+        return arc;
+      }
+      VmTimer *tm = (VmTimer *)vm_alloc(vm, sizeof(VmTimer));
+      if (tm == NULL) {
+        return EVAL_ABORT;
+      }
+      memset(tm, 0, sizeof(*tm));
+      tm->fn = fn;
+      tm->args = args;
+      tm->nargs = nargs;
+      tm->seq = vm->next_timer_seq++;
+      tm->next = vm->timers;
+      vm->timers = tm;
+      if (vm_scope_track_timer(vm, tm) != 0) {
+        return EVAL_ABORT;
+      }
+      memset(out, 0, sizeof(*out));
+      out->kind = VK_U64;
+      out->as.u = (uint64_t)(uintptr_t)tm;
       return EVAL_OK;
     }
     case LANG_EXPR_COALESCE: {
@@ -5676,12 +9317,13 @@ static int match_pattern(LangVm *vm, const LangPattern *pat, const Value *val,
         *matched = actual == pat->float_value;
       }
       return 0;
+    case LANG_PAT_TUPLE:
     case LANG_PAT_STRUCT: {
       if (val->kind != VK_STRUCT || val->as.st.decl == NULL) {
         return 0;
       }
       const LangItem *decl = val->as.st.decl;
-      if (!str_eq(decl->name, pat->name)) {
+      if (pat->kind == LANG_PAT_STRUCT && !str_eq(decl->name, pat->name)) {
         return 0;
       }
       if (pat->n_subpatterns != decl->as.struct_decl.n_fields) {
@@ -5807,6 +9449,232 @@ static int vm_run_drop_body(LangVm *vm, const LangItem *drop,
   return 0;
 }
 
+static void vm_item_decl_type(const LangItem *decl, LangType *out,
+                              const char **name_storage) {
+  memset(out, 0, sizeof(*out));
+  out->kind = LANG_TYPE_NAMED;
+  *name_storage = decl->name;
+  out->path.parts = name_storage;
+  out->path.count = 1;
+}
+
+static int vm_run_drop_value(LangVm *vm, const Value *val, unsigned depth) {
+  if (vm == NULL || val == NULL || depth > 64u) {
+    return 0;
+  }
+  if (val->kind == VK_GUARD) {
+    if (val->as.guard != NULL && !val->as.guard->released) {
+      (void)vm_guard_release_guard(val->as.guard);
+    }
+    return 0;
+  }
+  if (val->kind == VK_STRUCT) {
+    const LangItem *decl = val->as.st.decl;
+    if (decl == NULL) {
+      return 0;
+    }
+    const LangItem *drop = vm_find_drop_for_item(vm, decl);
+    if (drop != NULL) {
+      Binding tmp;
+      memset(&tmp, 0, sizeof(tmp));
+      tmp.name = "$drop";
+      tmp.val = *val;
+      tmp.drop_live = 1;
+      LangType decl_type;
+      const char *dname = NULL;
+      vm_item_decl_type(decl, &decl_type, &dname);
+      tmp.decl_type = &decl_type;
+      if (vm_run_drop_body(vm, drop, &tmp) != 0) {
+        return -1;
+      }
+    }
+    for (size_t i = 0; i < decl->as.struct_decl.n_fields; i++) {
+      if (val->as.st.fields != NULL &&
+          vm_value_needs_drop(vm, &val->as.st.fields[i], depth + 1u) &&
+          vm_run_drop_value(vm, &val->as.st.fields[i], depth + 1u) != 0) {
+        return -1;
+      }
+    }
+    return 0;
+  }
+  if (val->kind == VK_ENUM) {
+    const LangItem *decl = val->as.en.decl;
+    if (decl == NULL) {
+      return 0;
+    }
+    const LangItem *drop = vm_find_drop_for_item(vm, decl);
+    if (drop != NULL) {
+      Binding tmp;
+      memset(&tmp, 0, sizeof(tmp));
+      tmp.name = "$drop";
+      tmp.val = *val;
+      tmp.drop_live = 1;
+      LangType decl_type;
+      const char *dname = NULL;
+      vm_item_decl_type(decl, &decl_type, &dname);
+      tmp.decl_type = &decl_type;
+      if (vm_run_drop_body(vm, drop, &tmp) != 0) {
+        return -1;
+      }
+    }
+    int tag = val->as.en.tag;
+    if (tag < 0 ||
+        (size_t)tag >= decl->as.enum_decl.n_variants) {
+      return 0;
+    }
+    const LangVariant *var = &decl->as.enum_decl.variants[(size_t)tag];
+    for (size_t i = 0; i < var->n_payload; i++) {
+      if (val->as.en.payload != NULL && i < val->as.en.npayload &&
+          vm_value_needs_drop(vm, &val->as.en.payload[i], depth + 1u) &&
+          vm_run_drop_value(vm, &val->as.en.payload[i], depth + 1u) != 0) {
+        return -1;
+      }
+    }
+    return 0;
+  }
+  if (val->kind == VK_ARRAY) {
+    for (size_t i = 0; i < val->as.arr.len; i++) {
+      if (val->as.arr.elems != NULL &&
+          vm_value_needs_drop(vm, &val->as.arr.elems[i], depth + 1u) &&
+          vm_run_drop_value(vm, &val->as.arr.elems[i], depth + 1u) != 0) {
+        return -1;
+      }
+    }
+    return 0;
+  }
+  return 0;
+}
+
+static int vm_queue_pending_drop(LangVm *vm, const Value *val) {
+  if (vm->n_pending_drops == vm->cap_pending_drops) {
+    size_t nc = vm->cap_pending_drops == 0 ? 8u : vm->cap_pending_drops * 2u;
+    if (nc < vm->cap_pending_drops ||
+        nc > SIZE_MAX / sizeof(PendingDrop)) {
+      vm_oom(vm);
+      return -1;
+    }
+    PendingDrop *grown =
+        (PendingDrop *)realloc(vm->pending_drops, nc * sizeof(PendingDrop));
+    if (grown == NULL) {
+      vm_oom(vm);
+      return -1;
+    }
+    vm->pending_drops = grown;
+    vm->cap_pending_drops = nc;
+  }
+  vm->pending_drops[vm->n_pending_drops++].val = *val;
+  return 0;
+}
+
+static int vm_run_pending_from(LangVm *vm, size_t mark) {
+  if (mark > vm->n_pending_drops) {
+    mark = vm->n_pending_drops;
+  }
+  for (size_t i = mark; i < vm->n_pending_drops; i++) {
+    if (vm_run_drop_value(vm, &vm->pending_drops[i].val, 0u) != 0) {
+      vm->n_pending_drops = mark;
+      return -1;
+    }
+  }
+  vm->n_pending_drops = mark;
+  return 0;
+}
+
+static int vm_queue_bindings_until(LangVm *vm, Binding *marker) {
+  for (Binding *b = vm->env; b != NULL && b != marker; b = b->next) {
+    if (!b->drop_live) {
+      continue;
+    }
+    b->drop_live = 0;
+    if (vm_queue_pending_drop(vm, &b->val) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int vm_drop_bindings_until(LangVm *vm, Binding *marker) {
+  for (Binding *b = vm->env; b != NULL && b != marker; b = b->next) {
+    if (!b->drop_live) {
+      continue;
+    }
+    b->drop_live = 0;
+    if (vm_run_drop_value(vm, &b->val, 0u) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int vm_drop_pattern_unmatched(LangVm *vm, const LangPattern *pat,
+                                     const Value *val, unsigned depth) {
+  if (pat == NULL || val == NULL || depth > 64u) {
+    return 0;
+  }
+  switch (pat->kind) {
+    case LANG_PAT_WILD:
+      return vm_value_needs_drop(vm, val, depth)
+                 ? vm_run_drop_value(vm, val, depth)
+                 : 0;
+    case LANG_PAT_IDENT:
+      return 0;
+    case LANG_PAT_TUPLE:
+    case LANG_PAT_STRUCT: {
+      if (val->kind != VK_STRUCT || val->as.st.decl == NULL ||
+          val->as.st.fields == NULL) {
+        return 0;
+      }
+      const LangItem *decl = val->as.st.decl;
+      for (size_t i = 0; i < pat->n_subpatterns &&
+                         i < decl->as.struct_decl.n_fields; i++) {
+        const LangPattern *sub = &pat->subpatterns[i];
+        if (sub->kind == LANG_PAT_IDENT) {
+          continue;
+        }
+        if (vm_drop_pattern_unmatched(vm, sub, &val->as.st.fields[i],
+                                      depth + 1u) != 0) {
+          return -1;
+        }
+      }
+      return 0;
+    }
+    case LANG_PAT_PATH: {
+      if (val->kind != VK_ENUM || val->as.en.decl == NULL ||
+          val->as.en.payload == NULL) {
+        return 0;
+      }
+      const LangItem *decl = val->as.en.decl;
+      int tag = val->as.en.tag;
+      if (tag < 0 || (size_t)tag >= decl->as.enum_decl.n_variants) {
+        return 0;
+      }
+      const LangVariant *var =
+          &decl->as.enum_decl.variants[(size_t)tag];
+      for (size_t i = 0; i < var->n_payload && i < val->as.en.npayload;
+           i++) {
+        if (i < pat->n_subpatterns) {
+          const LangPattern *sub = &pat->subpatterns[i];
+          if (sub->kind == LANG_PAT_IDENT) {
+            continue;
+          }
+          if (vm_drop_pattern_unmatched(vm, sub, &val->as.en.payload[i],
+                                        depth + 1u) != 0) {
+            return -1;
+          }
+        } else if (vm_value_needs_drop(vm, &val->as.en.payload[i],
+                                       depth + 1u) &&
+                   vm_run_drop_value(vm, &val->as.en.payload[i],
+                                     depth + 1u) != 0) {
+          return -1;
+        }
+      }
+      return 0;
+    }
+    default:
+      return 0;
+  }
+}
+
 static Flow exec_block(LangVm *vm, const LangBlock *blk) {
   if (vm->aborted) {
     return FLOW_ABORT;
@@ -5894,10 +9762,19 @@ static Flow exec_block(LangVm *vm, const LangBlock *blk) {
       }
     }
     if (flow != FLOW_ABORT && !vm->aborted) {
+      int queue_drops = (flow != FLOW_NORMAL);
       for (size_t i = n_locals; i > 0; i--) {
         Binding *b = locals[i - 1u];
-        const LangItem *drop = vm_find_drop_for_type(vm, b->decl_type);
-        if (drop != NULL && vm_run_drop_body(vm, drop, b) != 0) {
+        if (!b->drop_live) {
+          continue;
+        }
+        b->drop_live = 0;
+        if (queue_drops) {
+          if (vm_queue_pending_drop(vm, &b->val) != 0) {
+            flow = FLOW_ABORT;
+            break;
+          }
+        } else if (vm_run_drop_value(vm, &b->val, 0u) != 0) {
           flow = FLOW_ABORT;
           break;
         }
@@ -5933,6 +9810,17 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
       if (rc != EVAL_OK) {
         return FLOW_ABORT;
       }
+      if (st->as.local.init->kind == LANG_EXPR_IDENT) {
+        if (vm_mark_place_moved(vm, st->as.local.init) != 0) {
+          return FLOW_ABORT;
+        }
+      } else if ((st->as.local.init->kind == LANG_EXPR_FIELD ||
+                  st->as.local.init->kind == LANG_EXPR_INDEX) &&
+                 vm_value_needs_drop(vm, &v, 0u)) {
+        if (vm_mark_place_moved(vm, st->as.local.init) != 0) {
+          return FLOW_ABORT;
+        }
+      }
       if (vm_coerce(vm, &v, lt, st->as.local.init->span) != 0) {
         return FLOW_ABORT;
       }
@@ -5943,16 +9831,25 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
       if (env_push(vm, st->as.local.name, copy, lt) != 0) {
         return FLOW_ABORT;
       }
+      if (vm_value_needs_drop(vm, &copy, 0u)) {
+        vm->env->drop_live = 1;
+      }
       return FLOW_NORMAL;
     }
     case LANG_STMT_EXPR: {
+      const LangExpr *e = st->as.expr_stmt.expr;
       Value v;
-      int rc = eval_expr(vm, st->as.expr_stmt.expr, NULL, &v);
+      int rc = eval_expr(vm, e, NULL, &v);
       if (rc == EVAL_FLOW) {
         return take_pending(vm);
       }
       if (rc != EVAL_OK) {
         return FLOW_ABORT;
+      }
+      if (vm_value_needs_drop(vm, &v, 0u) && vm_expr_is_temp_value(e)) {
+        if (vm_run_drop_value(vm, &v, 0u) != 0) {
+          return FLOW_ABORT;
+        }
       }
       return FLOW_NORMAL;
     }
@@ -5983,6 +9880,7 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
       return FLOW_NORMAL;
     }
     case LANG_STMT_WHILE: {
+      size_t loop_pending_mark = vm->n_pending_drops;
       for (;;) {
         if (vm_step(vm, st->span) != 0) {
           return FLOW_ABORT;
@@ -6013,6 +9911,9 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
             return f;
           }
           vm->flow_label = NULL;
+          if (vm_run_pending_from(vm, loop_pending_mark) != 0) {
+            return FLOW_ABORT;
+          }
           return FLOW_NORMAL;
         }
         if (f == FLOW_CONTINUE) {
@@ -6020,6 +9921,9 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
             return f;
           }
           vm->flow_label = NULL;
+          if (vm_run_pending_from(vm, loop_pending_mark) != 0) {
+            return FLOW_ABORT;
+          }
           continue;
         }
         if (f == FLOW_ABORT) {
@@ -6028,6 +9932,7 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
       }
     }
     case LANG_STMT_LOOP: {
+      size_t loop_pending_mark = vm->n_pending_drops;
       for (;;) {
         if (vm_step(vm, st->span) != 0) {
           return FLOW_ABORT;
@@ -6041,6 +9946,9 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
             return f;
           }
           vm->flow_label = NULL;
+          if (vm_run_pending_from(vm, loop_pending_mark) != 0) {
+            return FLOW_ABORT;
+          }
           return FLOW_NORMAL;
         }
         if (f == FLOW_CONTINUE) {
@@ -6048,6 +9956,9 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
             return f;
           }
           vm->flow_label = NULL;
+          if (vm_run_pending_from(vm, loop_pending_mark) != 0) {
+            return FLOW_ABORT;
+          }
           continue;
         }
         if (f == FLOW_ABORT) {
@@ -6056,6 +9967,7 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
       }
     }
     case LANG_STMT_FOR: {
+      size_t loop_pending_mark = vm->n_pending_drops;
       Value iter;
       int rc = eval_expr(vm, st->as.for_stmt.iter, NULL, &iter);
       if (rc == EVAL_FLOW) {
@@ -6090,6 +10002,9 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
               return f;
             }
             vm->flow_label = NULL;
+            if (vm_run_pending_from(vm, loop_pending_mark) != 0) {
+              return FLOW_ABORT;
+            }
             return FLOW_NORMAL;
           }
           if (f == FLOW_CONTINUE) {
@@ -6097,6 +10012,9 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
               return f;
             }
             vm->flow_label = NULL;
+            if (vm_run_pending_from(vm, loop_pending_mark) != 0) {
+              return FLOW_ABORT;
+            }
             continue;
           }
           if (f == FLOW_ABORT) {
@@ -6127,6 +10045,9 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
               return f;
             }
             vm->flow_label = NULL;
+            if (vm_run_pending_from(vm, loop_pending_mark) != 0) {
+              return FLOW_ABORT;
+            }
             return FLOW_NORMAL;
           }
           if (f == FLOW_CONTINUE) {
@@ -6134,6 +10055,9 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
               return f;
             }
             vm->flow_label = NULL;
+            if (vm_run_pending_from(vm, loop_pending_mark) != 0) {
+              return FLOW_ABORT;
+            }
             continue;
           }
           if (f == FLOW_ABORT) {
@@ -6179,6 +10103,9 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
               return f;
             }
             vm->flow_label = NULL;
+            if (vm_run_pending_from(vm, loop_pending_mark) != 0) {
+              return FLOW_ABORT;
+            }
             return FLOW_NORMAL;
           }
           if (f == FLOW_CONTINUE) {
@@ -6186,6 +10113,9 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
               return f;
             }
             vm->flow_label = NULL;
+            if (vm_run_pending_from(vm, loop_pending_mark) != 0) {
+              return FLOW_ABORT;
+            }
             continue;
           }
           if (f == FLOW_ABORT) {
@@ -6213,6 +10143,17 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
         }
         if (rc != EVAL_OK) {
           return FLOW_ABORT;
+        }
+        if (st->as.return_stmt.value->kind == LANG_EXPR_IDENT) {
+          if (vm_mark_place_moved(vm, st->as.return_stmt.value) != 0) {
+            return FLOW_ABORT;
+          }
+        } else if ((st->as.return_stmt.value->kind == LANG_EXPR_FIELD ||
+                    st->as.return_stmt.value->kind == LANG_EXPR_INDEX) &&
+                   vm_value_needs_drop(vm, &v, 0u)) {
+          if (vm_mark_place_moved(vm, st->as.return_stmt.value) != 0) {
+            return FLOW_ABORT;
+          }
         }
         if (ret_t != NULL && ret_t->kind != LANG_TYPE_VOID) {
           if (vm_coerce(vm, &v, ret_t,
@@ -6278,19 +10219,43 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
       return f;
     }
     case LANG_STMT_MATCH: {
+      const LangExpr *scrut_expr = st->as.match_stmt.scrutinee;
       Value scrut;
-      int rc = eval_expr(vm, st->as.match_stmt.scrutinee, NULL, &scrut);
+      int rc = eval_expr(vm, scrut_expr, NULL, &scrut);
       if (rc == EVAL_FLOW) {
         return take_pending(vm);
       }
       if (rc != EVAL_OK) {
         return FLOW_ABORT;
       }
+      int scrut_drop = vm_value_needs_drop(vm, &scrut, 0u);
+      if (scrut_drop) {
+        const LangExpr *se = scrut_expr;
+        if (se != NULL && se->kind == LANG_EXPR_UNARY &&
+            se->as.unary.op == LANG_UN_MOVE) {
+          se = se->as.unary.operand;
+        }
+        if (se != NULL &&
+            (se->kind == LANG_EXPR_FIELD || se->kind == LANG_EXPR_INDEX ||
+             (se->kind == LANG_EXPR_UNARY &&
+              se->as.unary.op == LANG_UN_DEREF))) {
+          vm_error(vm, "E0200", se->span,
+                   "matching a drop-typed field or element by value is not "
+                   "supported; match the whole value");
+          return FLOW_ABORT;
+        }
+        if (scrut_expr != NULL && scrut_expr->kind == LANG_EXPR_IDENT) {
+          if (vm_mark_place_moved(vm, scrut_expr) != 0) {
+            return FLOW_ABORT;
+          }
+        }
+      }
       for (size_t i = 0; i < st->as.match_stmt.n_arms; i++) {
         const LangMatchArm *arm = &st->as.match_stmt.arms[i];
         Binding *marker = vm->env;
         int matched = 0;
         if (match_pattern(vm, &arm->pattern, &scrut, &matched) != 0) {
+          (void)vm_drop_bindings_until(vm, marker);
           env_pop(vm, marker);
           return FLOW_ABORT;
         }
@@ -6299,10 +10264,23 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
           int grc = eval_expr(vm, arm->guard, NULL, &g);
           if (grc == EVAL_FLOW) {
             Flow f = take_pending(vm);
+            int brc = vm_drop_bindings_until(vm, marker);
+            if (brc == 0 && scrut_drop) {
+              if (f == FLOW_NORMAL) {
+                brc = vm_run_drop_value(vm, &scrut, 0u);
+              } else {
+                brc = vm_queue_pending_drop(vm, &scrut);
+              }
+            }
+            if (brc != 0) {
+              env_pop(vm, marker);
+              return FLOW_ABORT;
+            }
             env_pop(vm, marker);
             return f;
           }
           if (grc != EVAL_OK) {
+            (void)vm_drop_bindings_until(vm, marker);
             env_pop(vm, marker);
             return FLOW_ABORT;
           }
@@ -6310,6 +10288,7 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
             vm_error(vm, "E0200", arm->guard->span,
                      "match guard must be bool, found %s",
                      vkind_name(g.kind));
+            (void)vm_drop_bindings_until(vm, marker);
             env_pop(vm, marker);
             return FLOW_ABORT;
           }
@@ -6318,6 +10297,19 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
           }
         }
         if (matched) {
+          for (Binding *pb = vm->env; pb != NULL && pb != marker;
+               pb = pb->next) {
+            if (vm_value_needs_drop(vm, &pb->val, 0u)) {
+              pb->drop_live = 1;
+            }
+          }
+          if (scrut_drop &&
+              vm_drop_pattern_unmatched(vm, &arm->pattern, &scrut, 0u) !=
+                  0) {
+            (void)vm_drop_bindings_until(vm, marker);
+            env_pop(vm, marker);
+            return FLOW_ABORT;
+          }
           Flow f = FLOW_NORMAL;
           if (arm->block != NULL) {
             f = exec_block(vm, arm->block);
@@ -6328,12 +10320,32 @@ static Flow exec_stmt(LangVm *vm, const LangStmt *st) {
               f = take_pending(vm);
             } else if (erc != EVAL_OK) {
               f = FLOW_ABORT;
+            } else if (vm_value_needs_drop(vm, &discarded, 0u) &&
+                       vm_expr_is_temp_value(arm->expr)) {
+              if (vm_run_drop_value(vm, &discarded, 0u) != 0) {
+                f = FLOW_ABORT;
+              }
+            }
+          }
+          if (f != FLOW_ABORT && !vm->aborted) {
+            int brc = (f == FLOW_NORMAL)
+                          ? vm_drop_bindings_until(vm, marker)
+                          : vm_queue_bindings_until(vm, marker);
+            if (brc != 0) {
+              f = FLOW_ABORT;
             }
           }
           env_pop(vm, marker);
           return f;
         }
+        if (vm_drop_bindings_until(vm, marker) != 0) {
+          env_pop(vm, marker);
+          return FLOW_ABORT;
+        }
         env_pop(vm, marker);
+      }
+      if (scrut_drop && vm_run_drop_value(vm, &scrut, 0u) != 0) {
+        return FLOW_ABORT;
       }
       vm_error(vm, "E0001", st->span, "non-exhaustive match");
       return FLOW_ABORT;
@@ -6518,6 +10530,16 @@ static void vm_init(LangVm *vm, const LangModule *mod, const char *path,
   vm->capture = capture;
   vm->max_depth = LANG_VM_MAX_CALL_DEPTH;
   vm->max_steps = LANG_VM_MAX_STEPS;
+  {
+    const char *steps_env = getenv("LANG_VM_MAX_STEPS");
+    if (steps_env != NULL && steps_env[0] != '\0') {
+      char *end = NULL;
+      unsigned long long parsed = strtoull(steps_env, &end, 10);
+      if (end != NULL && *end == '\0' && parsed > 0ull) {
+        vm->max_steps = (uint64_t)parsed;
+      }
+    }
+  }
   vm->fn_name = "main";
   vm->ret_val = unit_value();
   vm->prog_argc = 0;
@@ -6537,6 +10559,10 @@ static void vm_cleanup(LangVm *vm) {
     free(vm->allocs[i]);
   }
   free(vm->allocs);
+  free(vm->pending_drops);
+  vm->pending_drops = NULL;
+  vm->n_pending_drops = 0;
+  vm->cap_pending_drops = 0;
   free(vm->err_buf);
   vm->err_buf = NULL;
   vm->err_len = 0;
@@ -6704,6 +10730,17 @@ int lang_vm_run_test_item(const struct LangModule *mod, const char *path,
       (void)snprintf(out->message, sizeof(out->message), "runtime trap");
     }
   }
+  LangSpan loc = vm.last_user_span;
+  if (loc.line == 0) {
+    loc.line = 1;
+  }
+  if (loc.column == 0) {
+    loc.column = 1;
+  }
+  out->line = (int)loc.line;
+  out->column = (int)loc.column;
+  out->end_line = (int)(loc.end_line != 0 ? loc.end_line : loc.line);
+  out->end_column = (int)(loc.end_column != 0 ? loc.end_column : loc.column);
   char *captured = vm.cap_buf;
   if (captured == NULL) {
     captured = (char *)malloc(1);
@@ -6764,6 +10801,23 @@ int lang_vm_run_source(const char *path, const char *src, size_t len,
   LangModule *mod = lang_program_module(prog);
   LangDiag mdiag;
   lang_diag_init(&mdiag);
+  if (lang_effects_prepare(mod, &mdiag) != 0) {
+    if (mdiag.has_error) {
+      lang_diag_print(stderr, &mdiag, src, len, 0);
+    }
+    lang_program_free(prog);
+    if (out_exit_code != NULL) {
+      *out_exit_code = 1;
+    }
+    if (out_stdout != NULL) {
+      char *empty = (char *)malloc(1);
+      if (empty != NULL) {
+        empty[0] = '\0';
+      }
+      *out_stdout = empty;
+    }
+    return 1;
+  }
   size_t created = 0;
   if (lang_monomorphize_module(mod, 0, &created, &mdiag) != 0) {
     if (mdiag.has_error) {
@@ -6888,6 +10942,21 @@ static int vm_run_file_ex_args(const char *path, int json,
   LangModule *mod = lang_program_module(prog);
   LangDiag mdiag;
   lang_diag_init(&mdiag);
+  if (lang_effects_prepare(mod, &mdiag) != 0) {
+    if (mdiag.has_error) {
+      if (json) {
+        lang_diag_render_json(stdout, &mdiag);
+      } else {
+        lang_diag_print(stderr, &mdiag, src, len, 0);
+      }
+    }
+    lang_program_free(prog);
+    free(src);
+    if (out_exit_code != NULL) {
+      *out_exit_code = 1;
+    }
+    return 1;
+  }
   size_t created = 0;
   if (lang_monomorphize_module(mod, 0, &created, &mdiag) != 0) {
     if (mdiag.has_error) {

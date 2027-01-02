@@ -1,0 +1,37 @@
+struct Handler {
+  run: fn(i32) -> i32,
+  tag: fn(str) -> str,
+}
+
+enum MaybeFn { None, Some(fn(i32) -> i32) }
+
+fn inc(x: i32) -> i32 { return x + 1; }
+fn copy_str(s: str) -> str { return s; }
+fn id[T](x: T) -> T { return x; }
+
+fn select(flag: bool) -> fn(i32) -> i32 {
+  if flag { return inc; }
+  return inc;
+}
+
+fn main() -> i32 {
+  fn(i32) -> i32 a = inc;
+  fn(i32) -> i32 b = a;
+  fn(i32) -> i32 c = select(true);
+  Handler h = Handler(inc, copy_str);
+  i32 x = a(1) + b(2) + c(3) + h.run(4);
+  fn(str) -> str t = h.tag;
+  str s = t("ok");
+  fn(i32) -> i32 d = a;
+  d = b;
+  (fn(i32) -> i32)[2] arr = [inc, inc];
+  fn(i32) -> i32 e = arr[0];
+  fn(i32) -> i32 gid = id;
+  MaybeFn m = MaybeFn::Some(e);
+  match m {
+    MaybeFn::Some(f) => { x = x + f(5) + gid(6); },
+    MaybeFn::None => { x = 0; },
+  }
+  if s == "" { return 1; }
+  return x;
+}

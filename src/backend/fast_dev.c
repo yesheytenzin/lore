@@ -15,6 +15,7 @@
  */
 #include "fast_dev.h"
 #include "ext_abi.h"
+#include "../ir/tailcall.h"
 
 #include "../ir/ssa.h"
 #include "dwarf_info.h"
@@ -25,6 +26,40 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern DwarfTypePool *dwarf_type_pool_new(void) __attribute__((weak));
+extern void dwarf_type_pool_free(DwarfTypePool *pool) __attribute__((weak));
+extern uint32_t dwarf_type_pool_alloc(DwarfTypePool *pool, DwarfTypeKind kind,
+                                      const char *name)
+    __attribute__((weak));
+extern int dwarf_type_pool_set_pointer(DwarfTypePool *pool, uint32_t index,
+                                       uint32_t target)
+    __attribute__((weak));
+extern int dwarf_type_pool_set_array(DwarfTypePool *pool, uint32_t index,
+                                     uint32_t elem, int64_t len)
+    __attribute__((weak));
+extern int dwarf_type_pool_set_fields(DwarfTypePool *pool, uint32_t index,
+                                      const DwarfFieldInfo *fields,
+                                      size_t n_fields)
+    __attribute__((weak));
+extern int dwarf_type_pool_set_enum(DwarfTypePool *pool, uint32_t index,
+                                    uint32_t underlying,
+                                    const DwarfEnumValueInfo *values,
+                                    size_t n_values)
+    __attribute__((weak));
+extern int dwarf_type_pool_set_size(DwarfTypePool *pool, uint32_t index,
+                                    uint64_t byte_size)
+    __attribute__((weak));
+extern uint32_t dwarf_type_pool_add_int(DwarfTypePool *pool, uint8_t bytes,
+                                        int is_signed)
+    __attribute__((weak));
+
+extern int dwarf_eh_frame_hdr_build(const uint8_t *eh_frame,
+                                    size_t eh_frame_len,
+                                    uint64_t eh_frame_vaddr,
+                                    uint64_t hdr_vaddr,
+                                    uint8_t **out_buf,
+                                    size_t *out_len) __attribute__((weak));
 
 /* Deterministic allocation fault injection for error-path tests.  Compiled
  * only when the test harness defines FAST_DEV_ENABLE_TEST_HOOKS so the
@@ -88,6 +123,7 @@ typedef enum FastPatchKind {
   X(POP_RDI, PATCH_NONE, 0, 0x5F)                                             \
   X(MOV_RBP_RSP, PATCH_NONE, 0, 0x48, 0x89, 0xE5)                             \
   X(MOV_RSP_RBP, PATCH_NONE, 0, 0x48, 0x89, 0xEC)                             \
+  X(MOV_RDX_RSP, PATCH_NONE, 0, 0x48, 0x89, 0xE2)                             \
   X(RET, PATCH_NONE, 0, 0xC3)                                                 \
   X(SYSCALL, PATCH_NONE, 0, 0x0F, 0x05)                                       \
   X(REP_MOVSB, PATCH_NONE, 0, 0xF3, 0xA4)                                     \
@@ -392,15 +428,24 @@ typedef enum FastPatchKind {
   X(MOV32_RAX_PTR_TO_RAX, PATCH_NONE, 0, 0x8B, 0x00)                          \
   X(MOVSXD_RAX_PTR_TO_RAX, PATCH_NONE, 0, 0x48, 0x63, 0x00)                    \
   X(MOVZX8_RAX_PTR_TO_RAX, PATCH_NONE, 0, 0x0F, 0xB6, 0x00)                    \
+  X(MOVSX8_RAX_PTR_TO_RAX, PATCH_NONE, 0, 0x48, 0x0F, 0xBE, 0x00)              \
+  X(MOVZX16_RAX_PTR_TO_RAX, PATCH_NONE, 0, 0x0F, 0xB7, 0x00)                   \
+  X(MOVSX16_RAX_PTR_TO_RAX, PATCH_NONE, 0, 0x48, 0x0F, 0xBF, 0x00)             \
   X(MOV32_RAX_DISP_TO_RAX, PATCH_DISP32, 2, 0x8B, 0x80, 0x00, 0x00, 0x00, 0x00) \
   X(MOVSXD_RAX_DISP_TO_RAX, PATCH_DISP32, 3, 0x48, 0x63, 0x80, 0x00, 0x00, 0x00, 0x00) \
   X(MOVZX8_RAX_DISP_TO_RAX, PATCH_DISP32, 3, 0x0F, 0xB6, 0x80, 0x00, 0x00, 0x00, 0x00) \
+  X(MOVSX8_RAX_DISP_TO_RAX, PATCH_DISP32, 4, 0x48, 0x0F, 0xBE, 0x80, 0x00, 0x00, 0x00, 0x00) \
+  X(MOVZX16_RAX_DISP_TO_RAX, PATCH_DISP32, 3, 0x0F, 0xB7, 0x80, 0x00, 0x00, 0x00, 0x00) \
+  X(MOVSX16_RAX_DISP_TO_RAX, PATCH_DISP32, 4, 0x48, 0x0F, 0xBF, 0x80, 0x00, 0x00, 0x00, 0x00) \
   X(MOV32_RAX_TO_R8_DISP32, PATCH_DISP32, 3, 0x41, 0x89, 0x80, 0x00, 0x00, 0x00, 0x00) \
   X(MOV8_RAX_TO_R8_DISP32, PATCH_DISP32, 3, 0x41, 0x88, 0x80, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV16_RAX_TO_R8_DISP32, PATCH_DISP32, 4, 0x66, 0x41, 0x89, 0x80, 0x00, 0x00, 0x00, 0x00) \
   X(MOV32_RDX_TO_R8_DISP32, PATCH_DISP32, 3, 0x41, 0x89, 0x90, 0x00, 0x00, 0x00, 0x00) \
   X(MOV8_RDX_TO_R8_DISP32, PATCH_DISP32, 3, 0x41, 0x88, 0x90, 0x00, 0x00, 0x00, 0x00) \
+  X(MOV16_RDX_TO_R8_DISP32, PATCH_DISP32, 4, 0x66, 0x41, 0x89, 0x90, 0x00, 0x00, 0x00, 0x00) \
   X(MOV32_RDX_TO_RAX_MEM, PATCH_NONE, 0, 0x89, 0x10)                           \
   X(MOV8_RDX_TO_RAX_MEM, PATCH_NONE, 0, 0x88, 0x10)                            \
+  X(MOV16_RDX_TO_RAX_MEM, PATCH_NONE, 0, 0x66, 0x89, 0x10)                     \
   X(MOV_RDI_DISP8_8_TO_RAX, PATCH_NONE, 0, 0x48, 0x8B, 0x47, 0x08)             \
   X(MOV_RDI_DISP8_8_TO_RCX, PATCH_NONE, 0, 0x48, 0x8B, 0x4F, 0x08)             \
   X(MOV_RSI_DISP8_8_TO_RAX, PATCH_NONE, 0, 0x48, 0x8B, 0x46, 0x08)             \
@@ -415,6 +460,8 @@ typedef enum FastPatchKind {
   X(MOV_R8_DISP8_8_TO_RCX, PATCH_NONE, 0, 0x49, 0x8B, 0x48, 0x08)              \
   X(MOV_R8_DISP8_16_TO_RCX, PATCH_NONE, 0, 0x49, 0x8B, 0x48, 0x10)             \
   X(MOV_R8_DISP8_24_TO_RCX, PATCH_NONE, 0, 0x49, 0x8B, 0x48, 0x18)             \
+  X(MOV_RDX_DISP8_16_TO_RCX, PATCH_NONE, 0, 0x48, 0x8B, 0x4A, 0x10)             \
+  X(MOV_RDX_DISP8_24_TO_RCX, PATCH_NONE, 0, 0x48, 0x8B, 0x4A, 0x18)             \
   X(MOV_R8_DISP8_28_TO_RCX, PATCH_NONE, 0, 0x49, 0x8B, 0x48, 0x1C)             \
   X(MOV_RDX_MEM_TO_RCX, PATCH_NONE, 0, 0x48, 0x8B, 0x0A)                      \
   X(MOV_RDI_TO_RDX_MEM, PATCH_NONE, 0, 0x48, 0x89, 0x3A)                      \
@@ -467,6 +514,7 @@ typedef enum FastPatchKind {
   /* --- branches and calls --- */                                            \
   X(JMP_REL32, PATCH_REL32, 1, 0xE9, 0x00, 0x00, 0x00, 0x00) \
   X(CALL_REL32, PATCH_REL32, 1, 0xE8, 0x00, 0x00, 0x00, 0x00) \
+  X(CALL_R11, PATCH_NONE, 0, 0x41, 0xFF, 0xD3) \
   X(JE_REL32, PATCH_REL32, 2, 0x0F, 0x84, 0x00, 0x00, 0x00, 0x00) \
   X(JNE_REL32, PATCH_REL32, 2, 0x0F, 0x85, 0x00, 0x00, 0x00, 0x00) \
   X(JL_REL32, PATCH_REL32, 2, 0x0F, 0x8C, 0x00, 0x00, 0x00, 0x00) \
@@ -1133,11 +1181,30 @@ typedef struct FdDataSym {
   int global;
 } FdDataSym;
 
+#define FD_CS_REGS 3u
+/* Local-variable pin register codes (0 = not pinned).  1..FD_CS_REGS map to
+ * RBX/R12/R13; the remaining codes are caller-saved R10/R11. */
+#define FD_PIN_NONE 0u
+#define FD_PIN_R10 4u
+#define FD_PIN_R11 5u
+#define FD_PIN_MAX 5u
+
 typedef struct FdFunc {
   char *name;
   size_t low_off;
   size_t high_off;
+  size_t body_off;
   uint32_t decl_line;
+  DwarfType ret_type;
+  DwarfVarInfo *params;
+  size_t n_params;
+  DwarfVarInfo *locals;
+  size_t n_locals;
+  DwarfLexBlock *blocks;
+  size_t n_blocks;
+  uint32_t saved_regs[FD_CS_REGS];
+  uint64_t saved_factored[FD_CS_REGS];
+  size_t n_saved;
 } FdFunc;
 
 typedef struct FdLineRow {
@@ -1147,14 +1214,6 @@ typedef struct FdLineRow {
   size_t seq; /* per-function sequence ordinal */
 } FdLineRow;
 
-#define FD_CS_REGS 3u
-/* Local-variable pin register codes (0 = not pinned).  1..FD_CS_REGS map to
- * RBX/R12/R13; the remaining codes are caller-saved R10/R11. */
-#define FD_PIN_NONE 0u
-#define FD_PIN_R10 4u
-#define FD_PIN_R11 5u
-#define FD_PIN_MAX 5u
-
 typedef struct FdInsert {
   size_t off;
   uint8_t bytes[7u * FD_CS_REGS];
@@ -1162,7 +1221,8 @@ typedef struct FdInsert {
 } FdInsert;
 
 typedef struct Fd {
-  int shared_runtime; /* resolve alloc/print/string helpers from shared librt */
+  int shared_runtime;
+  int emit_view_traps; /* resolve alloc/print/string helpers from shared librt */
   int object_mode; /* ET_REL layout: descriptors in writable .data for PIE/so */
   int compact; /* size-optimised executable: no section table/DWARF metadata */
   Buf code;
@@ -1228,9 +1288,15 @@ typedef struct Fd {
   size_t len_oom;
   size_t off_msg_null;
   size_t len_null;
+  size_t off_msg_dangling_view;
+  size_t len_dangling_view;
+  size_t off_msg_readonly_view;
+  size_t len_readonly_view;
   size_t off_code_r0002;
   size_t off_code_r0004;
   size_t off_code_r0005;
+  size_t off_code_r0006;
+  size_t off_code_r0007;
   /* Automatic shadow-frame descriptors and inline frame-stack state. */
   size_t *frame_desc;
   size_t off_shadow_count;
@@ -1249,6 +1315,8 @@ typedef struct Fd {
   size_t lbl_trap_contract;
   size_t lbl_trap_oom;
   size_t lbl_trap_null;
+  size_t lbl_trap_dangling_view;
+  size_t lbl_trap_readonly_view;
   /* DWARF .debug_line row collection. */
   const char *source_path;
   FdLineRow *dline_rows;
@@ -1261,6 +1329,9 @@ typedef struct Fd {
   FdFunc *dfuncs;
   size_t n_dfuncs;
   size_t cap_dfuncs;
+  DwarfTypePool *type_pool;
+  uint32_t *type_map;
+  size_t n_type_map;
 } Fd;
 
 static void fd_fail(Fd *fd, const char *msg) {
@@ -1405,7 +1476,11 @@ static void fd_load_cell_disp(Fd *fd, LangIrNativeSlot slot, int32_t disp) {
   if (slot.width == 8u) {
     fd_disp(fd, TPL_MOV_RAX_DISP_TO_RAX, disp);
   } else if (slot.width == 1u) {
-    fd_disp(fd, TPL_MOVZX8_RAX_DISP_TO_RAX, disp);
+    fd_disp(fd, slot.is_signed != 0u ? TPL_MOVSX8_RAX_DISP_TO_RAX
+                                     : TPL_MOVZX8_RAX_DISP_TO_RAX, disp);
+  } else if (slot.width == 2u) {
+    fd_disp(fd, slot.is_signed != 0u ? TPL_MOVSX16_RAX_DISP_TO_RAX
+                                     : TPL_MOVZX16_RAX_DISP_TO_RAX, disp);
   } else if (slot.is_signed != 0u) {
     fd_disp(fd, TPL_MOVSXD_RAX_DISP_TO_RAX, disp);
   } else {
@@ -1417,7 +1492,11 @@ static void fd_load_cell_ptr(Fd *fd, LangIrNativeSlot slot) {
   if (slot.width == 8u) {
     fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
   } else if (slot.width == 1u) {
-    fd_plain(fd, TPL_MOVZX8_RAX_PTR_TO_RAX);
+    fd_plain(fd, slot.is_signed != 0u ? TPL_MOVSX8_RAX_PTR_TO_RAX
+                                      : TPL_MOVZX8_RAX_PTR_TO_RAX);
+  } else if (slot.width == 2u) {
+    fd_plain(fd, slot.is_signed != 0u ? TPL_MOVSX16_RAX_PTR_TO_RAX
+                                      : TPL_MOVZX16_RAX_PTR_TO_RAX);
   } else if (slot.is_signed != 0u) {
     fd_plain(fd, TPL_MOVSXD_RAX_PTR_TO_RAX);
   } else {
@@ -1433,6 +1512,9 @@ static void fd_store_r8_cell(Fd *fd, int src_rdx, LangIrNativeSlot slot,
   } else if (slot.width == 1u) {
     fd_disp(fd, src_rdx ? TPL_MOV8_RDX_TO_R8_DISP32
                         : TPL_MOV8_RAX_TO_R8_DISP32, disp);
+  } else if (slot.width == 2u) {
+    fd_disp(fd, src_rdx ? TPL_MOV16_RDX_TO_R8_DISP32
+                        : TPL_MOV16_RAX_TO_R8_DISP32, disp);
   } else {
     fd_disp(fd, src_rdx ? TPL_MOV32_RDX_TO_R8_DISP32
                         : TPL_MOV32_RAX_TO_R8_DISP32, disp);
@@ -1444,6 +1526,8 @@ static void fd_store_rax_mem_cell(Fd *fd, LangIrNativeSlot slot) {
     fd_plain(fd, TPL_MOV_RDX_TO_RAX_MEM);
   } else if (slot.width == 1u) {
     fd_plain(fd, TPL_MOV8_RDX_TO_RAX_MEM);
+  } else if (slot.width == 2u) {
+    fd_plain(fd, TPL_MOV16_RDX_TO_RAX_MEM);
   } else {
     fd_plain(fd, TPL_MOV32_RDX_TO_RAX_MEM);
   }
@@ -1590,9 +1674,11 @@ static void fd_emit_rip_imm32(Fd *fd, FastTpl tpl, size_t data_off,
   }
   uint64_t imms[4] = {0, (uint64_t)imm, 0, 0};
   size_t start = fd_emit_raw4(fd, tpl, imms);
+  /* The 4-byte immediate follows the 4-byte displacement, so the
+   * instruction ends 4 bytes later than a plain RIP-relative template. */
   fd_add_fixup(fd, FIX_DATA_RIP,
                start + (size_t)k_templates[(size_t)tpl].patch_off[0], data_off,
-               0);
+               -4);
 }
 
 /* RIP-relative load of a code symbol's address (function pointers). */
@@ -1658,8 +1744,16 @@ static const char k_msg_oom[] =
 static const char k_code_r0002[] = "R0002";
 static const char k_code_r0004[] = "R0004";
 static const char k_code_r0005[] = "R0005";
+static const char k_code_r0006[] = "R0007";
+static const char k_code_r0007[] = "R0008";
 static const char k_msg_null[] =
     "lang: runtime error [R0005]: null pointer dereference\n";
+static const char k_msg_dangling_view[] =
+    "lang: runtime error [R0007]: dangling view reference\n";
+static const char k_msg_readonly_view[] =
+    "lang: runtime error [R0008]: mutation through read-only view\n";
+static const char k_rt_msg_dangling_view[] = "dangling view reference";
+static const char k_rt_msg_readonly_view[] = "mutation through read-only view";
 
 static size_t fd_data_append(Fd *fd, const void *bytes, size_t len) {
   if (fd->failed) {
@@ -1780,6 +1874,16 @@ static const char *fd_debug_file_name(const char *source_path, char *buf,
                                       size_t cap);
 
 static int fd_init_data(Fd *fd, const LangIrModule *mod) {
+  for (size_t fi = 0; mod != NULL && fi < mod->n_funcs; fi++) {
+    const LangIrFunction *fn = &mod->funcs[fi];
+    for (size_t ii = 0; ii < fn->n_instrs; ii++) {
+      LangIrOp op = fn->instrs[ii].op;
+      if (op == LIR_BOX_FREE ||
+          (op >= LIR_VIEW_NEW && op <= LIR_VIEW_INDEX_SET)) {
+        fd->emit_view_traps = 1;
+      }
+    }
+  }
   fd->n_strings = mod->n_strings;
   fd->n_globals = mod->n_globals;
   size_t ns = mod->n_strings == 0 ? 1u : mod->n_strings;
@@ -1831,12 +1935,31 @@ static int fd_init_data(Fd *fd, const LangIrModule *mod) {
   fd->off_msg_null = fd_data_literal(fd, "lang_msg_R0005", k_msg_null,
                                      sizeof(k_msg_null) - 1u, &fd->len_null);
   if (fd->shared_runtime) {
+    fd->off_msg_dangling_view = fd_data_literal(
+        fd, "lang_msg_R0007", k_rt_msg_dangling_view,
+        sizeof(k_rt_msg_dangling_view), &fd->len_dangling_view);
+    fd->off_msg_readonly_view = fd_data_literal(
+        fd, "lang_msg_R0008", k_rt_msg_readonly_view,
+        sizeof(k_rt_msg_readonly_view), &fd->len_readonly_view);
+  } else {
+    fd->off_msg_dangling_view = fd_data_literal(
+        fd, "lang_msg_R0007", k_msg_dangling_view,
+        sizeof(k_msg_dangling_view) - 1u, &fd->len_dangling_view);
+    fd->off_msg_readonly_view = fd_data_literal(
+        fd, "lang_msg_R0008", k_msg_readonly_view,
+        sizeof(k_msg_readonly_view) - 1u, &fd->len_readonly_view);
+  }
+  if (fd->shared_runtime) {
     fd->off_code_r0002 = fd_data_literal(fd, "lang_code_R0002", k_code_r0002,
                                          sizeof(k_code_r0002) - 1u, NULL);
     fd->off_code_r0004 = fd_data_literal(fd, "lang_code_R0004", k_code_r0004,
                                          sizeof(k_code_r0004) - 1u, NULL);
     fd->off_code_r0005 = fd_data_literal(fd, "lang_code_R0005", k_code_r0005,
                                          sizeof(k_code_r0005) - 1u, NULL);
+    fd->off_code_r0006 = fd_data_literal(fd, "lang_code_R0007", k_code_r0006,
+                                         sizeof(k_code_r0006), NULL);
+    fd->off_code_r0007 = fd_data_literal(fd, "lang_code_R0008", k_code_r0007,
+                                         sizeof(k_code_r0007), NULL);
   }
   if (fd->object_mode) {
     /* Seal read-only literals before frame descriptors: descriptor pointer
@@ -2140,6 +2263,14 @@ static void instr_slot_rw(const LangIrModule *mod, const LangIrFunction *fn,
     }
     case LIR_CALL_BUILTIN: {
       size_t argc = (size_t)in->b;
+      live_set_range(reads, words, d - argc, argc);
+      if (argc > 0u || in->type != LIR_T_VOID) {
+        live_set_range(writes, words, d - argc, 1u);
+      }
+      break;
+    }
+    case LIR_CALL_INDIRECT: {
+      size_t argc = (size_t)in->b + 1u;
       live_set_range(reads, words, d - argc, argc);
       if (argc > 0u || in->type != LIR_T_VOID) {
         live_set_range(writes, words, d - argc, 1u);
@@ -2585,7 +2716,7 @@ static int analyze_function(Fd *fd, const LangIrModule *mod,
         }
         break;
       case LIR_VIEW_NEW:
-        if (tstate_pop(&cur, 1u) != 0 ||
+        if (tstate_pop(&cur, 2u) != 0 ||
             tstate_push(&cur, LIR_T_I64) != 0) {
           rc = 1;
         }
@@ -2728,6 +2859,24 @@ static int analyze_function(Fd *fd, const LangIrModule *mod,
         }
         break;
       }
+      case LIR_CALL_INDIRECT: {
+        if (in->a >= mod->n_types || mod->types[in->a].kind != LIR_T_FN) {
+          rc = 1;
+          break;
+        }
+        const LangIrType *ft = &mod->types[in->a];
+        if (in->b != ft->n_fn_params || in->type != ft->fn_ret) {
+          rc = 1;
+          break;
+        }
+        if (tstate_pop(&cur, (size_t)in->b + 1u) != 0) {
+          rc = 1;
+        } else if (ft->fn_ret != LIR_T_VOID &&
+                   tstate_push(&cur, ft->fn_ret) != 0) {
+          rc = 1;
+        }
+        break;
+      }
       case LIR_CALL_BUILTIN: {
         if (in->a >= (uint32_t)LIR_B_COUNT) {
           rc = 1;
@@ -2812,6 +2961,33 @@ static int analyze_function(Fd *fd, const LangIrModule *mod,
     size_t spill = 0;
     for (size_t k = 0; k < callee->n_params; k++) {
       if (callee->param_types[k] == LIR_T_F64) {
+        if (fi < 8u) {
+          fi++;
+        } else {
+          spill++;
+        }
+      } else if (gi < 6u) {
+        gi++;
+      } else {
+        spill++;
+      }
+    }
+    if (spill > out->max_spill) {
+      out->max_spill = spill;
+    }
+  }
+  for (size_t i = 0; i < n; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if (in->op != LIR_CALL_INDIRECT || in->a >= mod->n_types ||
+        mod->types[in->a].kind != LIR_T_FN) {
+      continue;
+    }
+    const LangIrType *ft = &mod->types[in->a];
+    size_t gi = 0;
+    size_t fi = 0;
+    size_t spill = 0;
+    for (uint32_t k = 0; k < ft->n_fn_params; k++) {
+      if (ft->fn_params[k] == LIR_T_F64) {
         if (fi < 8u) {
           fi++;
         } else {
@@ -3447,6 +3623,7 @@ static int instr_clobbers_pins(const LangIrInstr *in) {
   switch (in->op) {
     case LIR_CALL:
     case LIR_CALL_BUILTIN:
+    case LIR_CALL_INDIRECT:
     case LIR_ARRAY_NEW:
     case LIR_STRUCT_NEW:
     case LIR_ARRAY_SET:
@@ -4584,6 +4761,69 @@ static uint32_t enum_total_payloads(const LangIrModule *mod,
     total += t->variants[v].n_payload;
   }
   return total;
+}
+
+static void fd_enum_mask_rax(Fd *fd, unsigned bits) {
+  if (bits >= 64u) {
+    return;
+  }
+  if (bits == 1u) {
+    fd_imm32(fd, TPL_AND_RAX_IMM32, 1u);
+  } else if (bits == 8u) {
+    fd_imm32(fd, TPL_AND_RAX_IMM32, 0xffu);
+  } else if (bits == 16u) {
+    fd_imm32(fd, TPL_AND_RAX_IMM32, 0xffffu);
+  } else if (bits == 32u) {
+    fd_plain(fd, TPL_MOV_EAX_EAX);
+  }
+}
+
+static void fd_enum_mask_rcx(Fd *fd, unsigned bits) {
+  if (bits >= 64u) {
+    return;
+  }
+  if (bits == 1u) {
+    fd_imm32(fd, TPL_AND_RCX_IMM32, 1u);
+  } else if (bits == 8u) {
+    fd_imm32(fd, TPL_AND_RCX_IMM32, 0xffu);
+  } else if (bits == 16u) {
+    fd_imm32(fd, TPL_AND_RCX_IMM32, 0xffffu);
+  } else if (bits == 32u) {
+    fd_plain(fd, TPL_MOV_ECX_ECX);
+  }
+}
+
+static void fd_enum_decode_payload(Fd *fd, const LangIrModule *mod,
+                                   uint32_t etype, uint32_t variant,
+                                   uint32_t payload) {
+  unsigned bits =
+      lang_ir_enum_payload_width(mod, etype, variant, payload);
+  if (bits == 0u) {
+    bits = 32u;
+  }
+  if (lang_ir_enum_payload_signed(mod, etype, variant, payload)) {
+    if (bits < 64u) {
+      fd_imm8(fd, TPL_SHL_RAX_IMM8, (uint8_t)(64u - bits));
+      fd_imm8(fd, TPL_SAR_RAX_IMM8, (uint8_t)(64u - bits));
+    }
+  } else {
+    fd_enum_mask_rax(fd, bits);
+  }
+}
+
+static void fd_enum_niche_tag(Fd *fd, const LangIrModule *mod,
+                              uint32_t etype) {
+  int nullary = lang_ir_enum_niche_nullary(mod, etype);
+  int payload = lang_ir_enum_niche_payload(mod, etype);
+  size_t lbl_nz = fd_label_new(fd);
+  size_t lbl_done = fd_label_new(fd);
+  fd_plain(fd, TPL_TEST_RAX_RAX);
+  fd_emit_label(fd, TPL_JNE_REL32, lbl_nz);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, nullary >= 0 ? (uint64_t)nullary : 0u);
+  fd_emit_label(fd, TPL_JMP_REL32, lbl_done);
+  fd_label_def(fd, lbl_nz);
+  fd_imm64(fd, TPL_MOV_IMM64_RAX, payload >= 0 ? (uint64_t)payload : 0u);
+  fd_label_def(fd, lbl_done);
 }
 
 static void emit_bounds_check_imm(EmitCtx *g, uint64_t len) {
@@ -5860,15 +6100,57 @@ static void fd_ext_zero(Fd *fd, int32_t disp, uint64_t bytes) {
   }
 }
 
+static void fd_ext_emit_guards(Fd *fd, const ExtAbiInfo *info,
+                               const ExtAbiLeaf *lf, int32_t rtemp,
+                               int from_c, size_t skip) {
+  for (uint32_t i = 0u; i < lf->guard_count; i++) {
+    const ExtAbiGuard *g = &info->guards[lf->guard_start + i];
+    if (from_c) {
+      fd_disp(fd, TPL_MOV32_RAX_RSP_DISP,
+              rtemp + (int32_t)g->c_tag_off);
+      fd_imm32(fd, TPL_CMP_EAX_IMM32, g->variant);
+      fd_emit_label(fd, TPL_JNE_REL32, skip);
+    } else {
+      uint32_t chain[EXT_ABI_MAX_DEPTH + 1u];
+      size_t n = 0u;
+      int32_t node = (int32_t)g->enum_node;
+      while (node >= 0 && n < EXT_ABI_MAX_DEPTH + 1u) {
+        chain[n++] = (uint32_t)node;
+        node = info->nodes[(uint32_t)node].parent;
+      }
+      for (size_t j = n; j > 1u; j--) {
+        const ExtAbiNode *child = &info->nodes[chain[j - 2u]];
+        fd_disp(fd, j == n ? TPL_MOV_R11_R10_DISP
+                           : TPL_MOV_R11_R11_DISP,
+                (int32_t)child->parent_slot_off);
+      }
+      fd_disp(fd, TPL_MOV_RAX_R11_DISP, 0);
+      fd_imm64(fd, TPL_MOV_IMM64_RCX, (uint64_t)g->variant);
+      fd_plain(fd, TPL_CMP_RAX_RCX);
+      fd_emit_label(fd, TPL_JNE_REL32, skip);
+    }
+  }
+}
+
 static void fd_ext_copy_out(Fd *fd, const ExtAbiInfo *info, int32_t temp) {
   for (uint32_t i = 0u; i < info->leaf_count; i++) {
     const ExtAbiLeaf *lf = &info->leaves[i];
+    size_t skip = lf->depth > 0u || lf->guard_count > 0u
+                      ? fd_label_new(fd)
+                      : 0u;
+    if (lf->guard_count > 0u) {
+      fd_ext_emit_guards(fd, info, lf, 0, 0, skip);
+    }
     if (lf->depth == 0u) {
       fd_disp(fd, TPL_MOV_RAX_R10_DISP, (int32_t)lf->slot_off[0]);
     } else {
       fd_disp(fd, TPL_MOV_R11_R10_DISP, (int32_t)lf->slot_off[0]);
+      fd_plain(fd, TPL_MOV_RAX_R11);
+      fd_emit_label(fd, TPL_TEST_RAX_RAX_JE_REL32, skip);
       for (uint8_t d = 1u; d < lf->depth; d++) {
         fd_disp(fd, TPL_MOV_R11_R11_DISP, (int32_t)lf->slot_off[d]);
+        fd_plain(fd, TPL_MOV_RAX_R11);
+        fd_emit_label(fd, TPL_TEST_RAX_RAX_JE_REL32, skip);
       }
       fd_disp(fd, TPL_MOV_RAX_R11_DISP, (int32_t)lf->slot_off[lf->depth]);
     }
@@ -5879,6 +6161,9 @@ static void fd_ext_copy_out(Fd *fd, const ExtAbiInfo *info, int32_t temp) {
       fd_disp(fd, TPL_MOV32_RAX_RSP_DISP_STORE, dst);
     } else {
       fd_disp(fd, TPL_MOV_RAX_RSP_DISP_STORE, dst);
+    }
+    if (lf->depth > 0u || lf->guard_count > 0u) {
+      fd_label_def(fd, skip);
     }
   }
 }
@@ -5898,6 +6183,10 @@ static void fd_ext_copy_in(Fd *fd, const ExtAbiInfo *info, int32_t rtemp,
   }
   for (uint32_t i = 0u; i < info->leaf_count; i++) {
     const ExtAbiLeaf *lf = &info->leaves[i];
+    size_t skip = lf->guard_count > 0u ? fd_label_new(fd) : 0u;
+    if (lf->guard_count > 0u) {
+      fd_ext_emit_guards(fd, info, lf, rtemp, 1, skip);
+    }
     int32_t src = rtemp + (int32_t)lf->c_off;
     fd_disp(fd, TPL_MOV_R10_RSP_DISP, nbase + (int32_t)(8u * (uint32_t)lf->node));
     if (lf->width == 1u) {
@@ -5911,6 +6200,9 @@ static void fd_ext_copy_in(Fd *fd, const ExtAbiInfo *info, int32_t rtemp,
       fd_disp(fd, TPL_MOV_RAX_RSP_DISP, src);
     }
     fd_disp(fd, TPL_MOV_RAX_TO_R10_DISP, (int32_t)lf->slot_off[lf->depth]);
+    if (lf->guard_count > 0u) {
+      fd_label_def(fd, skip);
+    }
   }
   fd_disp(fd, TPL_MOV_RAX_RSP_DISP, nbase);
 }
@@ -5945,6 +6237,7 @@ static void fd_ext_call_core(EmitCtx *g, const LangIrModule *mod, size_t fi,
   if (ret_info.is_agg && !ret_info.supported) {
     fd_fail(fd, "extern C aggregate return shape is not supported by the "
                 "fast x86-64 ABI marshaller");
+    lang_ext_abi_info_free(&ret_info);
     return;
   }
   cache_flush(g);
@@ -5958,6 +6251,8 @@ static void fd_ext_call_core(EmitCtx *g, const LangIrModule *mod, size_t fi,
     if (info.is_agg && !info.supported) {
       fd_fail(fd, "extern C aggregate parameter shape is not supported by "
                   "the fast x86-64 ABI marshaller");
+      lang_ext_abi_info_free(&info);
+      lang_ext_abi_info_free(&ret_info);
       return;
     }
     if (agg) {
@@ -5987,6 +6282,7 @@ static void fd_ext_call_core(EmitCtx *g, const LangIrModule *mod, size_t fi,
     } else {
       stack_bytes += 8u;
     }
+    lang_ext_abi_info_free(&info);
   }
   size_t tbase = stack_bytes;
   size_t rtemp = tbase + temp_bytes;
@@ -5996,6 +6292,7 @@ static void fd_ext_call_core(EmitCtx *g, const LangIrModule *mod, size_t fi,
   size_t scratch = (nbase + node_bytes + 15u) & ~(size_t)15u;
   if (scratch > (size_t)INT32_MAX) {
     fd_fail(fd, "extern C scratch frame overflow");
+    lang_ext_abi_info_free(&ret_info);
     return;
   }
   fd_imm32(fd, TPL_SUB_RSP_IMM32, (uint32_t)scratch);
@@ -6011,6 +6308,7 @@ static void fd_ext_call_core(EmitCtx *g, const LangIrModule *mod, size_t fi,
     fd_ext_zero(fd, toff, info.size);
     load(ctx, k, FREG_R10);
     fd_ext_copy_out(fd, &info, toff);
+    lang_ext_abi_info_free(&info);
   }
 
   if (ret_sret) {
@@ -6084,6 +6382,7 @@ static void fd_ext_call_core(EmitCtx *g, const LangIrModule *mod, size_t fi,
       fd_disp(fd, TPL_MOV_RAX_RSP_DISP_STORE, (int32_t)stack_off);
       stack_off += 8u;
     }
+    lang_ext_abi_info_free(&info);
   }
   char name[160];
   fn_symbol_name(mod, fi, name, sizeof(name));
@@ -6113,6 +6412,7 @@ static void fd_ext_call_core(EmitCtx *g, const LangIrModule *mod, size_t fi,
     fd_plain(fd, TPL_MOVQ_RAX_XMM0);
   }
   fd_imm32(fd, TPL_ADD_RSP_IMM32, (uint32_t)scratch);
+  lang_ext_abi_info_free(&ret_info);
 }
 
 static void emit_user_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
@@ -6162,6 +6462,51 @@ static void emit_user_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
   fn_symbol_name(g->mod, in->a, name, sizeof(name));
   fd_emit_call(fd, name);
   if (callee->ret_type != LIR_T_VOID && callee->ret_type == LIR_T_F64) {
+    fd_plain(fd, TPL_MOVQ_RAX_XMM0);
+  }
+}
+
+static void emit_indirect_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
+  Fd *fd = g->fd;
+  const LangIrType *ft = &g->mod->types[in->a];
+  size_t n = (size_t)in->b;
+  size_t base = d - (n + 1u);
+  size_t gi = 0;
+  size_t xi = 0;
+  size_t spill = 0;
+  int saved_call_args = g->in_call_args;
+  g->in_call_args = 1;
+  for (size_t k = 0; k < n; k++) {
+    uint32_t pt = ft->fn_params[k];
+    if (pt == LIR_T_F64) {
+      if (xi < 8u) {
+        emit_load_slot(g, base + 1u + k, TPL_MOV_RBP_TO_RAX);
+        fd_plain(fd, k_fp_arg_set[xi]);
+        xi++;
+      } else {
+        emit_load_slot(g, base + 1u + k, TPL_MOV_RBP_TO_RAX);
+        fd_disp(fd, TPL_MOV_RAX_TO_RBP, fn_out_off(g, spill));
+        spill++;
+      }
+    } else {
+      if (gi < 6u) {
+        emit_load_slot(g, base + 1u + k, k_arg_load[gi]);
+        gi++;
+      } else {
+        emit_load_slot(g, base + 1u + k, TPL_MOV_RBP_TO_RAX);
+        fd_disp(fd, TPL_MOV_RAX_TO_RBP, fn_out_off(g, spill));
+        spill++;
+      }
+    }
+  }
+  /* Load the indirect target after argument setup so RAX/R11 clobbers from
+   * argument loading cannot lose it. */
+  emit_load_slot_rax(g, base);
+  fd_plain(fd, TPL_MOV_R11_RAX);
+  cache_prepare_call(g, base);
+  g->in_call_args = saved_call_args;
+  fd_plain(fd, TPL_CALL_R11);
+  if (ft->fn_ret != LIR_T_VOID && ft->fn_ret == LIR_T_F64) {
     fd_plain(fd, TPL_MOVQ_RAX_XMM0);
   }
 }
@@ -6314,9 +6659,625 @@ static void emit_builtin_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
   }
 }
 
+static void fd_free_vars(DwarfVarInfo *vars, size_t n) {
+  if (vars == NULL) {
+    return;
+  }
+  for (size_t i = 0u; i < n; i++) {
+    free(vars[i].loc_ranges);
+    vars[i].loc_ranges = NULL;
+    vars[i].n_loc_ranges = 0u;
+  }
+  free(vars);
+}
+
+static int fd_copy_vars(const DwarfVarInfo *src, size_t n, uint64_t add,
+                        DwarfVarInfo **out) {
+  *out = NULL;
+  if (n == 0u || src == NULL) {
+    return 0;
+  }
+  DwarfVarInfo *dst = (DwarfVarInfo *)calloc(n, sizeof(DwarfVarInfo));
+  if (dst == NULL) {
+    return -1;
+  }
+  for (size_t i = 0u; i < n; i++) {
+    dst[i] = src[i];
+    dst[i].loc_ranges = NULL;
+    dst[i].n_loc_ranges = 0u;
+    if (src[i].loc_low != 0u || src[i].loc_high != 0u) {
+      if (src[i].loc_low > UINT64_MAX - add ||
+          src[i].loc_high > UINT64_MAX - add) {
+        fd_free_vars(dst, n);
+        return -1;
+      }
+      dst[i].loc_low = src[i].loc_low + add;
+      dst[i].loc_high = src[i].loc_high + add;
+    }
+    if (src[i].n_loc_ranges > 0u && src[i].loc_ranges != NULL) {
+      DwarfLocRange *ranges = (DwarfLocRange *)calloc(
+          src[i].n_loc_ranges, sizeof(DwarfLocRange));
+      if (ranges == NULL) {
+        fd_free_vars(dst, n);
+        return -1;
+      }
+      for (size_t r = 0u; r < src[i].n_loc_ranges; r++) {
+        const DwarfLocRange *sr = &src[i].loc_ranges[r];
+        if (sr->low_pc > UINT64_MAX - add ||
+            sr->high_pc > UINT64_MAX - add) {
+          free(ranges);
+          fd_free_vars(dst, n);
+          return -1;
+        }
+        ranges[r] = *sr;
+        ranges[r].low_pc = sr->low_pc + add;
+        ranges[r].high_pc = sr->high_pc + add;
+      }
+      dst[i].loc_ranges = ranges;
+      dst[i].n_loc_ranges = src[i].n_loc_ranges;
+    }
+  }
+  *out = dst;
+  return 0;
+}
+
+static void fd_free_lex_blocks(DwarfLexBlock *blocks, size_t n) {
+  if (blocks == NULL) {
+    return;
+  }
+  for (size_t i = 0u; i < n; i++) {
+    fd_free_vars(blocks[i].vars, blocks[i].n_vars);
+    fd_free_lex_blocks(blocks[i].children, blocks[i].n_children);
+  }
+  free(blocks);
+}
+
+static int fd_clone_lex_blocks(const DwarfLexBlock *src, size_t n,
+                               uint64_t add, DwarfLexBlock **out) {
+  *out = NULL;
+  if (n == 0u || src == NULL) {
+    return 0;
+  }
+  DwarfLexBlock *dst = (DwarfLexBlock *)calloc(n, sizeof(DwarfLexBlock));
+  if (dst == NULL) {
+    return -1;
+  }
+  for (size_t i = 0u; i < n; i++) {
+    if (src[i].low_pc > UINT64_MAX - add ||
+        src[i].high_pc > UINT64_MAX - add) {
+      fd_free_lex_blocks(dst, n);
+      return -1;
+    }
+    dst[i].low_pc = src[i].low_pc + add;
+    dst[i].high_pc = src[i].high_pc + add;
+    if (src[i].n_vars > 0u && src[i].vars != NULL) {
+      if (fd_copy_vars(src[i].vars, src[i].n_vars, add,
+                       &dst[i].vars) != 0) {
+        fd_free_lex_blocks(dst, n);
+        return -1;
+      }
+      dst[i].n_vars = src[i].n_vars;
+    }
+    if (src[i].n_children > 0u && src[i].children != NULL) {
+      if (fd_clone_lex_blocks(src[i].children, src[i].n_children, add,
+                              &dst[i].children) != 0) {
+        fd_free_lex_blocks(dst, n);
+        return -1;
+      }
+      dst[i].n_children = src[i].n_children;
+    }
+  }
+  *out = dst;
+  return 0;
+}
+
+static void fd_shift_ranges(DwarfVarInfo *vars, size_t n, size_t off,
+                            size_t len) {
+  if (vars == NULL) {
+    return;
+  }
+  for (size_t i = 0u; i < n; i++) {
+    if (vars[i].n_loc_ranges > 0u && vars[i].loc_ranges != NULL) {
+      DwarfLocRange *ranges = vars[i].loc_ranges;
+      for (size_t r = 0u; r < vars[i].n_loc_ranges; r++) {
+        if (ranges[r].low_pc >= off) {
+          ranges[r].low_pc += len;
+        }
+        if (ranges[r].high_pc >= off) {
+          ranges[r].high_pc += len;
+        }
+      }
+    }
+    if (vars[i].loc_low >= off) {
+      vars[i].loc_low += len;
+    }
+    if (vars[i].loc_high >= off) {
+      vars[i].loc_high += len;
+    }
+  }
+}
+
+static void fd_shift_lex_blocks(DwarfLexBlock *blocks, size_t n, size_t off,
+                                size_t len) {
+  for (size_t i = 0u; i < n; i++) {
+    if (blocks[i].low_pc >= off) {
+      blocks[i].low_pc += len;
+    }
+    if (blocks[i].high_pc >= off) {
+      blocks[i].high_pc += len;
+    }
+    fd_shift_ranges(blocks[i].vars, blocks[i].n_vars, off, len);
+    fd_shift_lex_blocks(blocks[i].children, blocks[i].n_children, off, len);
+  }
+}
+
+static DwarfTypeKind fd_ir_type_kind(LangIrTypeKind k) {
+  switch (k) {
+  case LIR_T_VOID: return DWARF_TYPE_VOID;
+  case LIR_T_BOOL: return DWARF_TYPE_BOOL;
+  case LIR_T_I32: return DWARF_TYPE_I32;
+  case LIR_T_I64: return DWARF_TYPE_I64;
+  case LIR_T_U32: return DWARF_TYPE_U32;
+  case LIR_T_U64: return DWARF_TYPE_U64;
+  case LIR_T_F64: return DWARF_TYPE_F64;
+  case LIR_T_STR: return DWARF_TYPE_STR;
+  case LIR_T_ARRAY: return DWARF_TYPE_ARRAY;
+  case LIR_T_STRUCT: return DWARF_TYPE_STRUCT;
+  case LIR_T_ENUM: return DWARF_TYPE_ENUM;
+  default: return DWARF_TYPE_OPAQUE;
+  }
+}
+
+static void fd_init_type_pool(Fd *fd, const LangIrModule *mod) {
+  if (mod == NULL || mod->n_types == 0u) {
+    return;
+  }
+  if (dwarf_type_pool_new == NULL || dwarf_type_pool_free == NULL ||
+      dwarf_type_pool_alloc == NULL || dwarf_type_pool_set_pointer == NULL ||
+      dwarf_type_pool_set_array == NULL ||
+      dwarf_type_pool_set_fields == NULL ||
+      dwarf_type_pool_set_enum == NULL || dwarf_type_pool_set_size == NULL ||
+      dwarf_type_pool_add_int == NULL) {
+    return;
+  }
+  size_t n = mod->n_types;
+  uint32_t *map = (uint32_t *)FD_CALLOC(n, sizeof(uint32_t));
+  uint32_t *desc = (uint32_t *)FD_CALLOC(n, sizeof(uint32_t));
+  uint32_t *aux = (uint32_t *)FD_CALLOC(n, sizeof(uint32_t));
+  DwarfTypePool *pool = dwarf_type_pool_new();
+  if (map == NULL || desc == NULL || aux == NULL || pool == NULL) {
+    free(map);
+    free(desc);
+    free(aux);
+    if (pool != NULL) dwarf_type_pool_free(pool);
+    fd_fail(fd, "out of memory building DWARF type pool");
+    return;
+  }
+  uint32_t char_idx = 0u;
+  int failed = 0;
+  for (size_t i = 0u; i < n && !failed; i++) {
+    const LangIrType *t = &mod->types[i];
+    if (t->kind == LIR_T_VOID) {
+      continue;
+    }
+    if (t->kind == LIR_T_STR) {
+      if (char_idx == 0u) {
+        char_idx = dwarf_type_pool_alloc(pool, DWARF_TYPE_CHAR, "char");
+        if (char_idx == 0u) { failed = 1; break; }
+      }
+      uint32_t data_ptr =
+          dwarf_type_pool_alloc(pool, DWARF_TYPE_POINTER, NULL);
+      uint32_t sdesc = dwarf_type_pool_alloc(pool, DWARF_TYPE_STRUCT, "str");
+      uint32_t vptr = dwarf_type_pool_alloc(pool, DWARF_TYPE_POINTER, NULL);
+      if (data_ptr == 0u || sdesc == 0u || vptr == 0u ||
+          dwarf_type_pool_set_pointer(pool, data_ptr, char_idx) != 0) {
+        failed = 1;
+        break;
+      }
+      desc[i] = sdesc;
+      aux[i] = data_ptr;
+      map[i] = vptr;
+      continue;
+    }
+    if (t->kind == LIR_T_ARRAY || t->kind == LIR_T_STRUCT ||
+        t->kind == LIR_T_ENUM) {
+      uint32_t d = dwarf_type_pool_alloc(pool, fd_ir_type_kind(t->kind),
+                                         t->name);
+      uint32_t vptr = dwarf_type_pool_alloc(pool, DWARF_TYPE_POINTER, NULL);
+      if (d == 0u || vptr == 0u) {
+        failed = 1;
+        break;
+      }
+      desc[i] = d;
+      map[i] = vptr;
+      continue;
+    }
+    uint32_t idx = dwarf_type_pool_alloc(pool, fd_ir_type_kind(t->kind),
+                                         NULL);
+    if (idx == 0u) {
+      failed = 1;
+      break;
+    }
+    map[i] = idx;
+  }
+  for (size_t i = 0u; i < n && !failed; i++) {
+    const LangIrType *t = &mod->types[i];
+    if (t->kind == LIR_T_STR) {
+      if (LIR_T_U64 >= n || map[LIR_T_U64] == 0u) {
+        failed = 1;
+        break;
+      }
+      DwarfFieldInfo fields[2];
+      memset(fields, 0, sizeof(fields));
+      fields[0].name = "data";
+      fields[0].type = aux[i];
+      fields[0].byte_offset = 0u;
+      fields[1].name = "len";
+      fields[1].type = map[LIR_T_U64];
+      fields[1].byte_offset = 8u;
+      if (dwarf_type_pool_set_fields(pool, desc[i], fields, 2u) != 0 ||
+          dwarf_type_pool_set_pointer(pool, map[i], desc[i]) != 0) {
+        failed = 1;
+      }
+      continue;
+    }
+    if (t->kind == LIR_T_ARRAY) {
+      uint32_t elem_dbg = t->elem < n ? map[t->elem] : 0u;
+      if (elem_dbg == 0u) {
+        failed = 1;
+        continue;
+      }
+      if (t->compact_elem_width != 0u && t->elem < n) {
+        uint32_t ek = (uint32_t)mod->types[t->elem].kind;
+        if (ek == (uint32_t)LIR_T_I32) {
+          elem_dbg = dwarf_type_pool_add_int(pool, t->compact_elem_width, 1);
+        } else if (ek == (uint32_t)LIR_T_U32 || ek == (uint32_t)LIR_T_ENUM) {
+          elem_dbg = dwarf_type_pool_add_int(pool, t->compact_elem_width, 0);
+        }
+        if (elem_dbg == 0u) {
+          failed = 1;
+          continue;
+        }
+      }
+      if (dwarf_type_pool_set_array(pool, desc[i], elem_dbg, t->len) != 0 ||
+          dwarf_type_pool_set_pointer(pool, map[i], desc[i]) != 0) {
+        failed = 1;
+        continue;
+      }
+      if (t->compact_elem_width != 0u) {
+        uint64_t bytes = t->len > 0
+                             ? (uint64_t)t->compact_elem_width *
+                                   (uint64_t)t->len
+                             : (uint64_t)t->compact_elem_width;
+        if (dwarf_type_pool_set_size(pool, desc[i], bytes) != 0) {
+          failed = 1;
+        }
+      }
+      continue;
+    }
+    if (t->kind == LIR_T_STRUCT) {
+      DwarfFieldInfo *fields = NULL;
+      if (t->n_fields > 0u) {
+        if (t->fields == NULL) { failed = 1; break; }
+        fields = (DwarfFieldInfo *)FD_CALLOC(t->n_fields,
+                                             sizeof(DwarfFieldInfo));
+        if (fields == NULL) { failed = 1; break; }
+        for (uint32_t k = 0u; k < t->n_fields; k++) {
+          uint32_t ft = t->fields[k].type;
+          if (ft >= n || map[ft] == 0u) {
+            failed = 1;
+            break;
+          }
+          uint32_t dbg_ft = map[ft];
+          if (t->fields[k].compact_width != 0u) {
+            uint32_t fk = (uint32_t)mod->types[ft].kind;
+            if (fk == (uint32_t)LIR_T_I32) {
+              dbg_ft = dwarf_type_pool_add_int(
+                  pool, t->fields[k].compact_width, 1);
+            } else if (fk == (uint32_t)LIR_T_U32 ||
+                       fk == (uint32_t)LIR_T_ENUM) {
+              dbg_ft = dwarf_type_pool_add_int(
+                  pool, t->fields[k].compact_width, 0);
+            }
+            if (dbg_ft == 0u) {
+              failed = 1;
+              break;
+            }
+          }
+          fields[k].name = t->fields[k].name;
+          fields[k].type = dbg_ft;
+          fields[k].byte_offset =
+              lang_ir_native_field(mod, (uint32_t)i, k).offset;
+        }
+      }
+      if (!failed &&
+          (dwarf_type_pool_set_fields(pool, desc[i], fields, t->n_fields) != 0 ||
+           dwarf_type_pool_set_size(
+               pool, desc[i],
+               t->n_fields > 0u
+                   ? 8u * lang_ir_native_struct_words(mod, (uint32_t)i)
+                   : 8u) != 0 ||
+           dwarf_type_pool_set_pointer(pool, map[i], desc[i]) != 0)) {
+        failed = 1;
+      }
+      free(fields);
+      continue;
+    }
+    if (t->kind == LIR_T_ENUM) {
+      if (LIR_T_I64 >= n || map[LIR_T_I64] == 0u) {
+        failed = 1;
+        break;
+      }
+      DwarfEnumValueInfo *vals = NULL;
+      if (t->n_variants > 0u) {
+        if (t->variants == NULL) { failed = 1; break; }
+        vals = (DwarfEnumValueInfo *)FD_CALLOC(t->n_variants,
+                                               sizeof(DwarfEnumValueInfo));
+        if (vals == NULL) { failed = 1; break; }
+        for (uint32_t k = 0u; k < t->n_variants; k++) {
+          vals[k].name = t->variants[k].name;
+          vals[k].value = (int64_t)k;
+        }
+      }
+      if (!failed &&
+          (dwarf_type_pool_set_enum(pool, desc[i], map[LIR_T_I64], vals,
+                                    t->n_variants) != 0 ||
+           dwarf_type_pool_set_pointer(pool, map[i], desc[i]) != 0)) {
+        failed = 1;
+      }
+      free(vals);
+      continue;
+    }
+  }
+  free(desc);
+  free(aux);
+  if (failed) {
+    free(map);
+    dwarf_type_pool_free(pool);
+    fd_fail(fd, "failed to build DWARF type pool");
+    return;
+  }
+  fd->type_pool = pool;
+  fd->type_map = map;
+  fd->n_type_map = n;
+}
+
+static DwarfType fd_dwarf_type_for_ir(const Fd *fd, const LangIrModule *mod,
+                                      uint32_t type) {
+  DwarfType dt;
+  memset(&dt, 0, sizeof(dt));
+  dt.kind = DWARF_TYPE_NONE;
+  if (mod == NULL || type == LANG_IR_NO_INDEX || (size_t)type >= mod->n_types) {
+    return dt;
+  }
+  if (fd != NULL && fd->type_map != NULL && (size_t)type < fd->n_type_map &&
+      fd->type_map[type] != 0u && mod->types[type].kind != LIR_T_VOID) {
+    dt.type_index = fd->type_map[type];
+  }
+  switch (mod->types[type].kind) {
+  case LIR_T_VOID: dt.kind = DWARF_TYPE_VOID; break;
+  case LIR_T_BOOL: dt.kind = DWARF_TYPE_BOOL; break;
+  case LIR_T_I32: dt.kind = DWARF_TYPE_I32; break;
+  case LIR_T_I64: dt.kind = DWARF_TYPE_I64; break;
+  case LIR_T_U32: dt.kind = DWARF_TYPE_U32; break;
+  case LIR_T_U64: dt.kind = DWARF_TYPE_U64; break;
+  case LIR_T_F64: dt.kind = DWARF_TYPE_F64; break;
+  case LIR_T_STR: dt.kind = DWARF_TYPE_STR; break;
+  case LIR_T_ARRAY: dt.kind = DWARF_TYPE_ARRAY; break;
+  case LIR_T_STRUCT:
+    dt.kind = DWARF_TYPE_STRUCT;
+    dt.name = mod->types[type].name;
+    break;
+  case LIR_T_ENUM:
+    dt.kind = DWARF_TYPE_ENUM;
+    dt.name = mod->types[type].name;
+    break;
+  default: dt.kind = DWARF_TYPE_OPAQUE; break;
+  }
+  return dt;
+}
+
+static uint32_t fd_local_decl_line(const LangIrFunction *fn, uint32_t idx,
+                                   uint32_t fallback) {
+  for (size_t i = 0u; i < fn->n_instrs; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if ((in->op == LIR_LOAD_LOCAL || in->op == LIR_STORE_LOCAL) &&
+        in->a == idx && in->line != 0u) {
+      return in->line;
+    }
+  }
+  return fallback;
+}
+
+static const char *fd_local_name(const LangIrFunction *fn, size_t k) {
+  if (fn->locals != NULL && k < fn->n_locals) {
+    return fn->locals[k].name;
+  }
+  return NULL;
+}
+
+static uint32_t fd_pin_dwarf_reg(unsigned char pin) {
+  switch (pin) {
+  case 1u: return 3u;  /* RBX */
+  case 2u: return 12u; /* R12 */
+  case 3u: return 13u; /* R13 */
+  case FD_PIN_R10: return 10u;
+  case FD_PIN_R11: return 11u;
+  default: return 0u;
+  }
+}
+
+static void fd_build_vars(Fd *fd, const LangIrModule *mod,
+                          const LangIrFunction *fn,
+                          const unsigned char *pins, uint32_t decl_line,
+                          DwarfVarInfo **out_params, size_t *out_nparams,
+                          DwarfVarInfo **out_locals, size_t *out_nlocals) {
+  *out_params = NULL;
+  *out_nparams = 0u;
+  *out_locals = NULL;
+  *out_nlocals = 0u;
+  size_t np = fn->n_params;
+  size_t start = fn->n_params;
+  size_t nl = fn->n_locals > start ? fn->n_locals - start : 0u;
+  if (np > 0u) {
+    DwarfVarInfo *vars =
+        (DwarfVarInfo *)FD_CALLOC(np, sizeof(DwarfVarInfo));
+    if (vars == NULL) {
+      fd_fail(fd, "out of memory recording debug variables");
+      return;
+    }
+    for (size_t k = 0u; k < np; k++) {
+      vars[k].name = fd_local_name(fn, k);
+      vars[k].decl_line = decl_line;
+      if (k < fn->n_locals) {
+        vars[k].type = fd_dwarf_type_for_ir(
+            fd, mod, fn->locals != NULL
+                         ? fn->locals[k].type
+                         : (fn->param_types != NULL ? fn->param_types[k]
+                                                    : LANG_IR_NO_INDEX));
+      } else if (fn->param_types != NULL) {
+        vars[k].type = fd_dwarf_type_for_ir(fd, mod, fn->param_types[k]);
+      } else {
+        vars[k].type = fd_dwarf_type_for_ir(fd, mod, LANG_IR_NO_INDEX);
+      }
+      unsigned char pin = (k < fn->n_locals && pins != NULL) ? pins[k] : 0u;
+      if (pin != FD_PIN_NONE) {
+        vars[k].loc.kind = DWARF_LOC_REG;
+        vars[k].loc.reg = fd_pin_dwarf_reg(pin);
+      } else if (k < fn->n_locals) {
+        vars[k].loc.kind = DWARF_LOC_FBREG;
+        vars[k].loc.offset =
+            -(int64_t)(8u * (k + 1u)) - (int64_t)16u;
+      }
+    }
+    *out_params = vars;
+    *out_nparams = np;
+  }
+  if (nl > 0u) {
+    DwarfVarInfo *vars =
+        (DwarfVarInfo *)FD_CALLOC(nl, sizeof(DwarfVarInfo));
+    if (vars == NULL) {
+      free(*out_params);
+      *out_params = NULL;
+      *out_nparams = 0u;
+      fd_fail(fd, "out of memory recording debug variables");
+      return;
+    }
+    for (size_t j = 0u; j < nl; j++) {
+      size_t idx = start + j;
+      vars[j].name = fd_local_name(fn, idx);
+      vars[j].type = fd_dwarf_type_for_ir(
+          fd, mod,
+          fn->locals != NULL ? fn->locals[idx].type : LANG_IR_NO_INDEX);
+      vars[j].decl_line =
+          fd_local_decl_line(fn, (uint32_t)idx, decl_line);
+      unsigned char pin = (pins != NULL) ? pins[idx] : 0u;
+      if (pin != FD_PIN_NONE) {
+        vars[j].loc.kind = DWARF_LOC_REG;
+        vars[j].loc.reg = fd_pin_dwarf_reg(pin);
+      } else {
+        vars[j].loc.kind = DWARF_LOC_FBREG;
+        vars[j].loc.offset =
+            -(int64_t)(8u * (idx + 1u)) - (int64_t)16u;
+      }
+    }
+    *out_locals = vars;
+    *out_nlocals = nl;
+  }
+}
+
+static int fd_build_lex_blocks(const LangIrFunction *fn,
+                               const DwarfVarInfo *locals, size_t n_locals,
+                               size_t low_off, size_t high_off,
+                               const size_t *local_low,
+                               const size_t *local_high,
+                               DwarfLexBlock **out_blocks, size_t *out_n) {
+  *out_blocks = NULL;
+  *out_n = 0u;
+  if (n_locals == 0u || locals == NULL || high_off <= low_off) {
+    return 0;
+  }
+  size_t *lo = (size_t *)calloc(n_locals, sizeof(size_t));
+  size_t *hi = (size_t *)calloc(n_locals, sizeof(size_t));
+  size_t *suf_lo = (size_t *)calloc(n_locals, sizeof(size_t));
+  size_t *suf_hi = (size_t *)calloc(n_locals, sizeof(size_t));
+  if (lo == NULL || hi == NULL || suf_lo == NULL || suf_hi == NULL) {
+    free(lo);
+    free(hi);
+    free(suf_lo);
+    free(suf_hi);
+    return -1;
+  }
+  for (size_t j = 0u; j < n_locals; j++) {
+    size_t idx = fn->n_params + j;
+    size_t l = (local_low != NULL && idx < fn->n_locals)
+                   ? local_low[idx]
+                   : SIZE_MAX;
+    size_t h = (local_high != NULL && idx < fn->n_locals)
+                   ? local_high[idx]
+                   : 0u;
+    if (l == SIZE_MAX || h == 0u || h <= l || l < low_off || h > high_off) {
+      l = low_off;
+      h = high_off;
+    }
+    lo[j] = l;
+    hi[j] = h;
+  }
+  suf_lo[n_locals - 1u] = lo[n_locals - 1u];
+  suf_hi[n_locals - 1u] = hi[n_locals - 1u];
+  for (size_t j = n_locals - 1u; j > 0u; j--) {
+    size_t k = j - 1u;
+    suf_lo[k] = lo[k] < suf_lo[j] ? lo[k] : suf_lo[j];
+    suf_hi[k] = hi[k] > suf_hi[j] ? hi[k] : suf_hi[j];
+  }
+  DwarfLexBlock *child = NULL;
+  size_t j = n_locals;
+  while (j > 0u) {
+    size_t first = j - 1u;
+    while (first > 0u && suf_lo[first - 1u] == suf_lo[first] &&
+           suf_hi[first - 1u] == suf_hi[first]) {
+      first--;
+    }
+    size_t nv = j - first;
+    DwarfLexBlock *node =
+        (DwarfLexBlock *)calloc(1u, sizeof(DwarfLexBlock));
+    DwarfVarInfo *vars = NULL;
+    if (node == NULL ||
+        fd_copy_vars(&locals[first], nv, 0u, &vars) != 0) {
+      free(node);
+      fd_free_lex_blocks(child, 1u);
+      free(lo);
+      free(hi);
+      free(suf_lo);
+      free(suf_hi);
+      return -1;
+    }
+    node->vars = vars;
+    node->n_vars = nv;
+    node->low_pc = suf_lo[first];
+    node->high_pc = suf_hi[first];
+    if (child != NULL) {
+      node->children = child;
+      node->n_children = 1u;
+    }
+    child = node;
+    j = first;
+  }
+  free(lo);
+  free(hi);
+  free(suf_lo);
+  free(suf_hi);
+  *out_blocks = child;
+  *out_n = 1u;
+  return 0;
+}
+
 static uint32_t fn_decl_line(const LangIrFunction *fn) {
   if (fn == NULL) {
     return 1u;
+  }
+  if (fn->decl_line != 0u) {
+    return fn->decl_line;
   }
   for (size_t i = 0; i < fn->n_instrs; i++) {
     if (fn->instrs[i].line != 0u) {
@@ -6327,7 +7288,13 @@ static uint32_t fn_decl_line(const LangIrFunction *fn) {
 }
 
 static void fd_add_dfunc(Fd *fd, const char *name, size_t low_off,
-                         size_t high_off, uint32_t decl_line) {
+                         size_t high_off, uint32_t decl_line,
+                         size_t body_off, DwarfType ret_type,
+                         const DwarfVarInfo *params, size_t n_params,
+                         const DwarfVarInfo *locals, size_t n_locals,
+                         const DwarfLexBlock *blocks, size_t n_blocks,
+                         const uint32_t *saved_regs,
+                         const uint64_t *saved_factored, size_t n_saved) {
   if (fd->failed || high_off <= low_off) {
     return;
   }
@@ -6350,11 +7317,64 @@ static void fd_add_dfunc(Fd *fd, const char *name, size_t low_off,
     return;
   }
   memcpy(copy, src, n + 1u);
+  DwarfVarInfo *pcopy = NULL;
+  DwarfVarInfo *lcopy = NULL;
+  if (n_params > 0u && params != NULL) {
+    if (fd_copy_vars(params, n_params, 0u, &pcopy) != 0) {
+      free(copy);
+      fd_fail(fd, "out of memory recording debug functions");
+      return;
+    }
+  } else {
+    n_params = 0u;
+  }
+  if (n_locals > 0u && locals != NULL) {
+    if (fd_copy_vars(locals, n_locals, 0u, &lcopy) != 0) {
+      free(copy);
+      fd_free_vars(pcopy, n_params);
+      fd_fail(fd, "out of memory recording debug functions");
+      return;
+    }
+  } else {
+    n_locals = 0u;
+  }
+  DwarfLexBlock *bcopy = NULL;
+  if (fd_clone_lex_blocks(blocks, n_blocks, 0u, &bcopy) != 0) {
+    free(copy);
+    fd_free_vars(pcopy, n_params);
+    fd_free_vars(lcopy, n_locals);
+    fd_fail(fd, "out of memory recording debug lexical blocks");
+    return;
+  }
+  if (blocks == NULL) {
+    n_blocks = 0u;
+  }
   FdFunc *df = &fd->dfuncs[fd->n_dfuncs++];
+  memset(df, 0, sizeof(*df));
   df->name = copy;
   df->low_off = low_off;
   df->high_off = high_off;
+  df->body_off = body_off;
   df->decl_line = decl_line == 0u ? 1u : decl_line;
+  df->ret_type = ret_type;
+  df->params = pcopy;
+  df->n_params = n_params;
+  df->locals = lcopy;
+  df->n_locals = n_locals;
+  df->blocks = bcopy;
+  df->n_blocks = n_blocks;
+  if (n_saved > FD_CS_REGS) {
+    n_saved = FD_CS_REGS;
+  }
+  df->n_saved = n_saved;
+  if (n_saved > 0u && saved_regs != NULL && saved_factored != NULL) {
+    for (size_t i = 0u; i < n_saved; i++) {
+      df->saved_regs[i] = saved_regs[i];
+      df->saved_factored[i] = saved_factored[i];
+    }
+  } else {
+    df->n_saved = 0u;
+  }
 }
 
 /* True when the next reachable instruction consumes the newly pushed top
@@ -6396,6 +7416,7 @@ static int fd_next_prefers_rdx(const LangIrFunction *fn,
     case LIR_FN_ADDR:
     case LIR_CALL:
     case LIR_CALL_BUILTIN:
+    case LIR_CALL_INDIRECT:
       return 1;
     default:
       return 0;
@@ -6788,6 +7809,79 @@ static void cache_flush_below(EmitCtx *g, size_t boundary,
 
 /* Flush all cached values using the live-in row of instruction `pos` (used
  * before instructions that reload canonical operands from stack slots). */
+#define VIEW_FLAG_MUT 1u
+#define VIEW_KIND_SHIFT 1u
+#define VIEW_KIND_MASK 3u
+#define VIEW_KIND_LOCAL 1u
+#define VIEW_KIND_BOX 2u
+#define VIEW_KIND_INHERIT 3u
+#define VIEW_DESC_BYTES 32u
+#define BOX_HEADER_BYTES 16u
+#define BOX_CELL_MAGIC UINT64_C(0x4C4F5245424F5831)
+
+static void fd_cmp_rax_imm_branch(Fd *fd, uint32_t imm, int je,
+                                  size_t label) {
+  FastTpl tpl = je ? TPL_CMP_RAX_IMM32_JE_REL32
+                   : TPL_CMP_RAX_IMM32_JNE_REL32;
+  uint64_t imms[4] = {(uint64_t)imm, 0, 0, 0};
+  size_t start = fd_emit_raw4(fd, tpl, imms);
+  fd_add_fixup(fd, FIX_LABEL,
+               start + (size_t)k_templates[(size_t)tpl].patch_off[1],
+               label, 0);
+}
+
+static void fd_view_validate(EmitCtx *g, size_t hslot, int require_mut) {
+  Fd *fd = g->fd;
+  size_t done = fd_label_new(fd);
+  size_t local_chk = fd_label_new(fd);
+  size_t box_chk = fd_label_new(fd);
+  fd_disp(fd, TPL_MOV_RBP_TO_R8, fn_slot_off(g, hslot));
+  fd_plain(fd, TPL_MOV_RAX_R8);
+  fd_plain(fd, TPL_TEST_RAX_RAX);
+  fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_dangling_view);
+  fd_plain(fd, TPL_MOV_R8_DISP8_16_TO_RCX);
+  if (require_mut) {
+    fd_plain(fd, TPL_MOV_RAX_RCX);
+    fd_imm32(fd, TPL_AND_RAX_IMM32, 1u);
+    fd_plain(fd, TPL_TEST_RAX_RAX);
+    fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_readonly_view);
+  }
+  fd_plain(fd, TPL_MOV_R8_MEM_TO_RCX);
+  fd_plain(fd, TPL_MOV_RAX_RCX);
+  fd_plain(fd, TPL_TEST_RAX_RAX);
+  fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_dangling_view);
+  fd_plain(fd, TPL_MOV_R9_RAX);
+  fd_plain(fd, TPL_MOV_R8_DISP8_16_TO_RCX);
+  fd_plain(fd, TPL_MOV_RAX_RCX);
+  fd_imm8(fd, TPL_SHR_RAX_IMM8, 1u);
+  fd_imm32(fd, TPL_AND_RAX_IMM32, VIEW_KIND_MASK);
+  fd_cmp_rax_imm_branch(fd, VIEW_KIND_LOCAL, 1, local_chk);
+  fd_cmp_rax_imm_branch(fd, VIEW_KIND_BOX, 1, box_chk);
+  fd_emit_label(fd, TPL_JMP_REL32, done);
+  fd_label_def(fd, local_chk);
+  fd_plain(fd, TPL_MOV_R8_DISP8_24_TO_RCX);
+  fd_plain(fd, TPL_MOV_RAX_RCX);
+  fd_plain(fd, TPL_TEST_RAX_RAX);
+  fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_dangling_view);
+  fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+  fd_plain(fd, TPL_TEST_RAX_RAX);
+  fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_dangling_view);
+  fd_plain(fd, TPL_MOV_R8_DISP8_24_TO_RCX);
+  fd_plain(fd, TPL_MOV_RAX_RCX);
+  fd_plain(fd, TPL_MOV_RDX_RSP);
+  fd_emit_label(fd, TPL_CMP_RAX_RDX_JB_REL32, fd->lbl_trap_dangling_view);
+  fd_emit_label(fd, TPL_JMP_REL32, done);
+  fd_label_def(fd, box_chk);
+  fd_plain(fd, TPL_MOV_R8_DISP8_24_TO_RCX);
+  fd_plain(fd, TPL_MOV_RAX_RCX);
+  fd_plain(fd, TPL_TEST_RAX_RAX);
+  fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_dangling_view);
+  fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
+  fd_imm64(fd, TPL_MOV_IMM64_RDX, BOX_CELL_MAGIC);
+  fd_emit_label(fd, TPL_CMP_RAX_RDX_JNE_REL32, fd->lbl_trap_dangling_view);
+  fd_label_def(fd, done);
+}
+
 static void preflush_canonical(EmitCtx *g, size_t pos) {
   const unsigned char *saved = g->live_row;
   g->live_row = live_row_for(&g->an, g->an.live_in, pos);
@@ -7753,6 +8847,44 @@ static void emit_frame_pop(Fd *fd) {
                                       : "__lang_frame_pop");
 }
 
+/* Native tail-position direct call lowering: flush cached slot values to the
+ * frame, pop the shadow frame, reload arguments into ABI registers, restore
+ * any dirty callee-saved registers and tail-jump to the callee.  Only
+ * register-only scalar signatures are routed here by tailcall.h. */
+static void emit_tail_user_call(EmitCtx *g, const LangIrInstr *in, size_t d) {
+  Fd *fd = g->fd;
+  const LangIrFunction *callee = &g->mod->funcs[in->a];
+  size_t n = callee->n_params;
+  size_t base = d - n;
+  cache_flush(g);
+  emit_frame_pop(fd);
+  size_t gi = 0u;
+  size_t xi = 0u;
+  for (size_t k = 0u; k < n; k++) {
+    uint32_t pt = callee->param_types[k];
+    int32_t disp = fn_slot_off(g, base + k);
+    if (pt == LIR_T_F64) {
+      fd_disp(fd, TPL_MOV_RBP_TO_RAX, disp);
+      fd_plain(fd, k_fp_arg_set[xi]);
+      xi++;
+    } else {
+      fd_disp(fd, k_arg_load[gi], disp);
+      gi++;
+    }
+  }
+  for (size_t i = 0u; i < FD_CS_REGS; i++) {
+    if (g->cs_dirty[i]) {
+      fd_disp(fd, cs_load_tpl(i), fn_cs_save_off(g, i));
+    }
+  }
+  char name[160];
+  fn_symbol_name(g->mod, in->a, name, sizeof(name));
+  fd_plain(fd, TPL_MOV_RSP_RBP);
+  fd_plain(fd, TPL_POP_RBP);
+  fd_emit_jmp_code(fd, name);
+  fd->stats.tail_calls_native++;
+}
+
 static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
   const LangIrFunction *fn = &mod->funcs[fi];
   EmitCtx g;
@@ -7769,6 +8901,11 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
   size_t *label_pos = NULL;
   unsigned char *is_target = NULL;
   unsigned char *skip = NULL;
+  size_t *local_low = NULL;
+  size_t *local_high = NULL;
+  size_t *inst_start = NULL;
+  size_t *inst_end = NULL;
+  unsigned char *clobber_spilled = NULL;
   if (analyze_function(fd, mod, fn, &g.an) != 0) {
     goto cleanup;
   }
@@ -7784,6 +8921,37 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
   }
   size_t n_in = fn->n_instrs;
   size_t nl_lbl = fn->n_labels == 0 ? 1u : (size_t)fn->n_labels;
+  size_t lwords = (fn->n_locals + 7u) / 8u;
+  if (fn->n_locals > 0u) {
+    local_low = (size_t *)FD_MALLOC(fn->n_locals * sizeof(size_t));
+    local_high = (size_t *)FD_CALLOC(fn->n_locals, sizeof(size_t));
+    if (local_low == NULL || local_high == NULL) {
+      fd_fail(fd, "out of memory tracking local debug ranges");
+      goto cleanup;
+    }
+    for (size_t i = 0u; i < fn->n_locals; i++) {
+      local_low[i] = SIZE_MAX;
+    }
+  }
+  if (n_in > 0u) {
+    inst_start = (size_t *)FD_MALLOC(n_in * sizeof(size_t));
+    inst_end = (size_t *)FD_MALLOC(n_in * sizeof(size_t));
+    if (inst_start == NULL || inst_end == NULL) {
+      fd_fail(fd, "out of memory tracking instruction debug ranges");
+      goto cleanup;
+    }
+    for (size_t i = 0u; i < n_in; i++) {
+      inst_start[i] = SIZE_MAX;
+      inst_end[i] = SIZE_MAX;
+    }
+    if (lwords > 0u && n_in <= SIZE_MAX / lwords) {
+      clobber_spilled = (unsigned char *)FD_CALLOC(n_in * lwords, 1u);
+      if (clobber_spilled == NULL) {
+        fd_fail(fd, "out of memory tracking caller-saved debug spills");
+        goto cleanup;
+      }
+    }
+  }
   if (n_in > 0) {
     label_pos = (size_t *)FD_MALLOC(nl_lbl * sizeof(size_t));
     is_target = (unsigned char *)FD_CALLOC(n_in, 1u);
@@ -7915,7 +9083,26 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
     const LangIrInstr *in = &fn->instrs[pos];
     g.live_row = live_row_for(&g.an, g.an.live_out, pos);
     size_t line_off = fd->code.len;
+    if (inst_start != NULL) {
+      inst_start[pos] = line_off;
+    }
     int clobber_spills = spill_caller_pins_before(&g, pos, in);
+    if (clobber_spilled != NULL && g.local_pin != NULL &&
+        instr_clobbers_pins(in)) {
+      for (size_t a = 0u; a < fn->n_locals; a++) {
+        unsigned char pin = g.local_pin[a];
+        if (!pin_is_caller(pin) ||
+            !local_live_bit(g.an.local_live_out, &g.an, pos, a)) {
+          continue;
+        }
+        uint64_t known = 0u;
+        if (pin_const_lookup(&g, a, &known)) {
+          continue;
+        }
+        clobber_spilled[pos * lwords + (a >> 3)] |=
+            (unsigned char)(1u << (a & 7u));
+      }
+    }
 
     /* Coalesced move elimination: a copy between two locals that share one
      * pinned register emits no code.  Cached operands below `d` stay valid;
@@ -7932,6 +9119,15 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       pin_const_note(&g, fn->instrs[copy_st].a, copy_known, copy_val);
       for (size_t k = pos + 1u; k <= copy_last; k++) {
         skip[k] = 1u;
+      }
+      if (inst_end != NULL) {
+        inst_end[pos] = fd->code.len;
+      }
+      if (local_low != NULL && in->a < fn->n_locals) {
+        if (line_off < local_low[in->a]) local_low[in->a] = line_off;
+        if (fd->code.len > local_high[in->a]) {
+          local_high[in->a] = fd->code.len;
+        }
       }
       fd->stats.local_register_moves_elided++;
       continue;
@@ -7973,6 +9169,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         if (!fd->failed && fd->code.len > line_off) {
           fd_record_line(fd, line_off, in->line, in->col);
         }
+        if (inst_end != NULL) inst_end[pos] = fd->code.len;
         continue;
       }
     }
@@ -8032,6 +9229,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           if (!fd->failed && fd->code.len > line_off) {
             fd_record_line(fd, line_off, in->line, in->col);
           }
+          if (inst_end != NULL) inst_end[pos] = fd->code.len;
           continue;
         }
       }
@@ -8048,6 +9246,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         if (!fd->failed && fd->code.len > line_off) {
           fd_record_line(fd, line_off, in->line, in->col);
         }
+        if (inst_end != NULL) inst_end[pos] = fd->code.len;
         continue;
       }
     }
@@ -8068,6 +9267,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         if (!fd->failed && fd->code.len > line_off) {
           fd_record_line(fd, line_off, in->line, in->col);
         }
+        if (inst_end != NULL) inst_end[pos] = fd->code.len;
         continue;
       }
     }
@@ -8569,12 +9769,17 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       }
       case LIR_BOX_NEW: {
         preflush_canonical(&g, pos);
-        fd_imm64(fd, TPL_MOV_IMM64_RDI, 8u);
+        cache_drop(&g);
+        fd_imm64(fd, TPL_MOV_IMM64_RDI, BOX_HEADER_BYTES + 8u);
         fd_emit_alloc_call(fd);
         fd_plain(fd, TPL_MOV_R8_RAX);
-        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_imm64(fd, TPL_MOV_IMM64_RAX, BOX_CELL_MAGIC);
         fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, 0);
-        fd_disp(fd, TPL_MOV_R8_TO_RBP, fn_slot_off(&g, d - 1u));
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, (int32_t)BOX_HEADER_BYTES);
+        fd_imm32(fd, TPL_ADD_R8_IMM32, BOX_HEADER_BYTES);
+        fd_plain(fd, TPL_MOV_RAX_R8);
+        cache_set_result(&g, d - 1u);
         break;
       }
       case LIR_BOX_GET:
@@ -8591,9 +9796,16 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         cache_set_result(&g, d - 2u);
         break;
       case LIR_BOX_FREE:
+        preflush_canonical(&g, pos);
+        cache_drop(&g);
+        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
+        fd_plain(fd, TPL_TEST_RAX_RAX);
+        fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_dangling_view);
+        fd_imm32(fd, TPL_SUB_RAX_IMM32, BOX_HEADER_BYTES);
+        fd_plain(fd, TPL_XOR_EDX_EDX);
+        fd_plain(fd, TPL_MOV_RDX_TO_RAX_MEM);
         if (fd->shared_runtime) {
-          preflush_canonical(&g, pos);
-          emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RDI);
+          fd_plain(fd, TPL_MOV_RDI_RAX);
           fd_emit_call(fd, "lang_rt_free");
         }
         break;
@@ -8634,9 +9846,11 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         fd_disp(fd, TPL_MOV_RBP_TO_RCX, fn_slot_off(&g, d - 2u));
         fd_plain(fd, TPL_MOV_RCX_PTR_TO_RCX);
         fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
-        fd_imm64(fd, TPL_MOV_IMM64_RDX, len);
-        fd_plain(fd, TPL_CMP_RAX_RDX);
-        fd_emit_label(fd, TPL_JAE_REL32, fd->lbl_trap_r0001);
+        if (!fd_proof_elide(&g, in, LANG_IR_PROOF_INDEX_BOUNDS)) {
+          fd_imm64(fd, TPL_MOV_IMM64_RDX, len);
+          fd_plain(fd, TPL_CMP_RAX_RDX);
+          fd_emit_label(fd, TPL_JAE_REL32, fd->lbl_trap_r0001);
+        }
         if (elem.shift > 0u) {
           fd_imm8(fd, TPL_SHL_RAX_IMM8, elem.shift);
         }
@@ -8664,24 +9878,62 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         fd_plain(fd, TPL_MOV_RAX_RDX);
         cache_set_result(&g, d - 2u);
         break;
-      case LIR_VIEW_NEW:
+      case LIR_VIEW_NEW: {
+        uint64_t kind = in->u64;
+        size_t rslot = d - 2u;
         preflush_canonical(&g, pos);
         cache_drop(&g);
-        fd_imm64(fd, TPL_MOV_IMM64_RDI, 24u);
+        fd_imm64(fd, TPL_MOV_IMM64_RDI, VIEW_DESC_BYTES);
         fd_emit_alloc_call(fd);
         fd_plain(fd, TPL_MOV_R8_RAX);
-        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
-        fd_plain(fd, TPL_MOV_RAX_TO_R8_MEM);
+        emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+        fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, 0);
         fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)in->a);
         fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, 8);
-        fd_imm64(fd, TPL_MOV_IMM64_RAX, (uint64_t)in->b);
-        fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, 16);
+        if (kind == VIEW_KIND_INHERIT) {
+          fd_disp(fd, TPL_MOV_RBP_TO_RDX, fn_slot_off(&g, d - 2u));
+          fd_plain(fd, TPL_TEST_RDX_RDX);
+          fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_dangling_view);
+          fd_plain(fd, TPL_MOV_RDX_DISP8_16_TO_RCX);
+          fd_plain(fd, TPL_MOV_RAX_RCX);
+          fd_imm32(fd, TPL_AND_RAX_IMM32,
+                   (uint32_t)(int32_t)~(int32_t)VIEW_FLAG_MUT);
+          if (in->b != 0u) {
+            fd_imm32(fd, TPL_OR_RAX_IMM32, VIEW_FLAG_MUT);
+          }
+          fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, 16);
+          fd_plain(fd, TPL_MOV_RDX_DISP8_24_TO_RCX);
+          fd_plain(fd, TPL_MOV_RAX_RCX);
+          fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, 24);
+        } else {
+          uint64_t flags = (kind << VIEW_KIND_SHIFT) |
+                           (in->b != 0u ? VIEW_FLAG_MUT : 0u);
+          fd_imm64(fd, TPL_MOV_IMM64_RAX, flags);
+          fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, 16);
+          if (kind == VIEW_KIND_BOX) {
+            emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RAX);
+            fd_plain(fd, TPL_TEST_RAX_RAX);
+            fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_dangling_view);
+            fd_imm32(fd, TPL_SUB_RAX_IMM32, BOX_HEADER_BYTES);
+            fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, 24);
+          } else if (kind == VIEW_KIND_LOCAL) {
+            emit_load_slot(&g, d - 2u, TPL_MOV_RBP_TO_RAX);
+            fd_plain(fd, TPL_TEST_RAX_RAX);
+            fd_emit_label(fd, TPL_JE_REL32, fd->lbl_trap_dangling_view);
+            fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, 24);
+          } else {
+            fd_plain(fd, TPL_XOR_EAX_EAX);
+            fd_disp(fd, TPL_MOV_RAX_TO_R8_DISP32, 24);
+          }
+        }
         fd_plain(fd, TPL_MOV_RAX_R8);
-        cache_set_result(&g, d - 1u);
+        cache_set_result(&g, rslot);
         break;
+      }
       case LIR_VIEW_GET:
         preflush_canonical(&g, pos);
         cache_drop(&g);
+        fd_view_validate(&g, d - 1u, 0);
         fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
         fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
         fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
@@ -8690,16 +9942,17 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_VIEW_SET:
         preflush_canonical(&g, pos);
         cache_drop(&g);
-        fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 2u));
-        fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
-        fd_plain(fd, TPL_MOV_RAX_RCX);
+        fd_view_validate(&g, d - 2u, 1);
         fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
+        fd_disp(fd, TPL_MOV_RBP_TO_RCX, fn_slot_off(&g, d - 2u));
+        fd_plain(fd, TPL_MOV_RCX_PTR_TO_RCX);
         fd_plain(fd, TPL_MOV_RAX_TO_RCX_MEM);
         cache_set_result(&g, d - 2u);
         break;
       case LIR_VIEW_TARGET:
         preflush_canonical(&g, pos);
         cache_drop(&g);
+        fd_view_validate(&g, d - 1u, in->a != 0u);
         fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, d - 1u));
         fd_plain(fd, TPL_MOV_RAX_PTR_TO_RAX);
         cache_set_result(&g, d - 1u);
@@ -8713,8 +9966,11 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           hslot = d - 3u;
           islot = d - 2u;
         }
+        int require_mut = in->op == LIR_VIEW_INDEX_SET ||
+                          (in->op == LIR_VIEW_INDEX_ADDR && in->a != 0u);
         preflush_canonical(&g, pos);
         cache_drop(&g);
+        fd_view_validate(&g, hslot, require_mut);
         fd_disp(fd, TPL_MOV_RBP_TO_R8, fn_slot_off(&g, hslot));
         fd_disp(fd, TPL_MOV_RBP_TO_RAX, fn_slot_off(&g, islot));
         fd_plain(fd, TPL_MOV_R8_DISP8_8_TO_RCX);
@@ -8742,6 +9998,17 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         uint32_t variant = in->a;
         uint32_t payload = in->b;
         int packing = lang_ir_enum_packing(mod, in->type);
+        if (packing == LANG_IR_ENUM_PACK_NICHE64) {
+          cache_drop(&g);
+          int pv = lang_ir_enum_niche_payload(mod, in->type);
+          if ((int)variant == pv && payload == 1u) {
+            emit_load_slot(&g, d - 1u, TPL_MOV_RBP_TO_RAX);
+          } else {
+            fd_imm64(fd, TPL_MOV_IMM64_RAX, 0u);
+          }
+          fd_disp(fd, TPL_MOV_RAX_TO_RBP, fn_slot_off(&g, d - (size_t)payload));
+          break;
+        }
         if (packing != LANG_IR_ENUM_PACK_NONE) {
           cache_drop(&g);
           unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
@@ -8749,17 +10016,16 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
                           : ((uint64_t)variant << tshift);
           fd_imm64(fd, TPL_MOV_IMM64_RAX, base);
           for (uint32_t k = 0; k < payload; k++) {
-            uint32_t pt = mod->types[in->type]
-                              .variants[variant].payload_types[k];
+            unsigned pwidth = lang_ir_enum_payload_width(
+                mod, in->type, variant, k);
+            if (pwidth == 0u) {
+              pwidth = 32u;
+            }
             unsigned pshift = lang_ir_enum_payload_shift(mod, in->type,
                                                          variant, k);
             emit_load_slot(&g, d - (size_t)payload + (size_t)k,
                            TPL_MOV_RBP_TO_RCX);
-            if (pt == LIR_T_BOOL) {
-              fd_imm32(fd, TPL_AND_RCX_IMM32, 1u);
-            } else {
-              fd_plain(fd, TPL_MOV_ECX_ECX);
-            }
+            fd_enum_mask_rcx(fd, pwidth);
             if (pshift > 0u && pshift < 64u) {
               fd_imm8(fd, TPL_SHL_RCX_IMM8, (uint8_t)pshift);
             }
@@ -8788,7 +10054,9 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_ENUM_TAG: {
         int packing = lang_ir_enum_packing(mod, in->type);
         emit_load_slot_rax(&g, d - 1u);
-        if (packing != LANG_IR_ENUM_PACK_NONE) {
+        if (packing == LANG_IR_ENUM_PACK_NICHE64) {
+          fd_enum_niche_tag(fd, mod, in->type);
+        } else if (packing != LANG_IR_ENUM_PACK_NONE) {
           unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
           if (tshift >= 64u) {
             fd_imm64(fd, TPL_MOV_IMM64_RAX, 0u);
@@ -8805,10 +10073,11 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
       case LIR_ENUM_PAYLOAD: {
         int packing = lang_ir_enum_packing(mod, in->type);
         emit_load_slot_rax(&g, d - 1u);
+        if (packing == LANG_IR_ENUM_PACK_NICHE64) {
+          cache_set_result(&g, d - 1u);
+          break;
+        }
         if (packing != LANG_IR_ENUM_PACK_NONE) {
-          uint32_t pt = mod->types[in->type]
-                            .variants[in->a]
-                            .payload_types[in->b];
           unsigned pshift = lang_ir_enum_payload_shift(mod, in->type,
                                                        in->a, in->b);
           if (pshift >= 64u) {
@@ -8816,13 +10085,7 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
           } else if (pshift > 0u) {
             fd_imm8(fd, TPL_SHR_RAX_IMM8, (uint8_t)pshift);
           }
-          if (pt == LIR_T_BOOL) {
-            fd_imm32(fd, TPL_AND_RAX_IMM32, 1u);
-          } else if (pt == LIR_T_I32) {
-            fd_plain(fd, TPL_MOVSXD_RAX_EAX);
-          } else {
-            fd_plain(fd, TPL_MOV_EAX_EAX);
-          }
+          fd_enum_decode_payload(fd, mod, in->type, in->a, in->b);
           cache_set_result(&g, d - 1u);
           break;
         }
@@ -9130,10 +10393,35 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
         }
         const unsigned char *out_row = g.live_row;
         g.live_row = live_row_for(&g.an, g.an.live_in, pos);
+        if (lang_ir_tail_call_eligible(mod, fn, pos,
+                                       LANG_IR_TAIL_X64) &&
+            !x64_ext_call_needs_marshal_fast(mod, &mod->funcs[in->a])) {
+          emit_tail_user_call(&g, in, d);
+          g.live_row = out_row;
+          cache_drop(&g);
+          break;
+        }
         emit_user_call(&g, in, d);
         g.live_row = out_row;
         if (mod->funcs[in->a].ret_type != LIR_T_VOID) {
           cache_set_result(&g, d - mod->funcs[in->a].n_params);
+        }
+        break;
+      }
+      case LIR_CALL_INDIRECT: {
+        if (in->a >= mod->n_types || mod->types[in->a].kind != LIR_T_FN) {
+          fd_fail(fd, "call.indirect requires a function type");
+          break;
+        }
+        const LangIrType *ft = &mod->types[in->a];
+        const unsigned char *out_row = g.live_row;
+        g.live_row = live_row_for(&g.an, g.an.live_in, pos);
+        emit_indirect_call(&g, in, d);
+        g.live_row = out_row;
+        if (ft->fn_ret != LIR_T_VOID) {
+          cache_set_result(&g, d - ((size_t)in->b + 1u));
+        } else {
+          cache_drop_from(&g, d - ((size_t)in->b + 1u));
         }
         break;
       }
@@ -9169,6 +10457,17 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
     }
     if (!fd->failed && clobber_spills) {
       reload_caller_pins_after(&g, pos, in);
+    }
+    if (inst_end != NULL) {
+      inst_end[pos] = fd->code.len;
+    }
+    if (!fd->failed && local_low != NULL &&
+        (in->op == LIR_LOAD_LOCAL || in->op == LIR_STORE_LOCAL) &&
+        in->a < fn->n_locals) {
+      if (line_off < local_low[in->a]) local_low[in->a] = line_off;
+      if (fd->code.len > local_high[in->a]) {
+        local_high[in->a] = fd->code.len;
+      }
     }
     if (!fd->failed && fd->code.len > line_off) {
       fd_record_line(fd, line_off, in->line, in->col);
@@ -9243,7 +10542,137 @@ static void emit_function(Fd *fd, const LangIrModule *mod, size_t fi) {
     fd_plain(fd, TPL_MOV_RSP_RBP);
     fd_plain(fd, TPL_POP_RBP);
     fd_plain(fd, TPL_RET);
-    fd_add_dfunc(fd, fn->name, start_off, fd->code.len, decl_line);
+    DwarfVarInfo *params = NULL;
+    DwarfVarInfo *locals = NULL;
+    size_t n_params = 0u, n_locals = 0u;
+    fd_build_vars(fd, mod, fn, g.local_pin, decl_line, &params, &n_params,
+                  &locals, &n_locals);
+    if (!fd->failed && g.local_pin != NULL && inst_start != NULL &&
+        inst_end != NULL) {
+      for (size_t a = 0u; a < fn->n_locals; a++) {
+        unsigned char pin = g.local_pin[a];
+        if (!pin_is_caller(pin)) {
+          continue;
+        }
+        DwarfLocRange *ranges = NULL;
+        size_t nr = 0u, cap = 0u;
+        unsigned char rpin = pin;
+        for (size_t pos = 0u; pos < n_in; pos++) {
+          if (inst_start[pos] == SIZE_MAX || inst_end[pos] == SIZE_MAX ||
+              inst_end[pos] <= inst_start[pos]) {
+            continue;
+          }
+          int live_in =
+              local_live_bit(g.an.local_live_in, &g.an, pos, a);
+          int live_out =
+              local_live_bit(g.an.local_live_out, &g.an, pos, a);
+          if (!live_in && !live_out) {
+            continue;
+          }
+          const LangIrInstr *ii = &fn->instrs[pos];
+          DwarfLoc loc;
+          memset(&loc, 0, sizeof(loc));
+          if (instr_clobbers_pins(ii)) {
+            if (!live_out || clobber_spilled == NULL ||
+                (clobber_spilled[pos * lwords + (a >> 3)] &
+                 (unsigned char)(1u << (a & 7u))) == 0u) {
+              continue; /* caller-saved pin is unavailable here */
+            }
+            loc.kind = DWARF_LOC_FBREG;
+            loc.offset = -(int64_t)(8u * (a + 1u)) - (int64_t)16u;
+          } else {
+            loc.kind = DWARF_LOC_REG;
+            loc.reg = fd_pin_dwarf_reg(rpin);
+          }
+          uint64_t low = (uint64_t)inst_start[pos];
+          uint64_t high = (uint64_t)inst_end[pos];
+          if (nr > 0u &&
+              ranges[nr - 1u].high_pc == low &&
+              ranges[nr - 1u].loc.kind == loc.kind &&
+              ranges[nr - 1u].loc.reg == loc.reg &&
+              ranges[nr - 1u].loc.offset == loc.offset) {
+            ranges[nr - 1u].high_pc = high;
+            continue;
+          }
+          if (nr == cap) {
+            size_t ncap = cap == 0u ? 4u : cap * 2u;
+            DwarfLocRange *grown = (DwarfLocRange *)realloc(
+                ranges, ncap * sizeof(DwarfLocRange));
+            if (grown == NULL) {
+              free(ranges);
+              fd_fail(fd, "out of memory recording DWARF location lists");
+              break;
+            }
+            ranges = grown;
+            cap = ncap;
+          }
+          ranges[nr].low_pc = low;
+          ranges[nr].high_pc = high;
+          ranges[nr].loc = loc;
+          nr++;
+        }
+        if (fd->failed) {
+          free(ranges);
+          break;
+        }
+        DwarfVarInfo *var = NULL;
+        if (a < n_params) {
+          var = &params[a];
+        } else if (a >= fn->n_params &&
+                   a - fn->n_params < n_locals) {
+          var = &locals[a - fn->n_params];
+        }
+        if (var == NULL) {
+          free(ranges);
+          continue;
+        }
+        if (nr == 0u) {
+          free(ranges);
+          var->loc.kind = DWARF_LOC_NONE;
+          var->loc_ranges = NULL;
+          var->n_loc_ranges = 0u;
+          continue;
+        }
+        var->loc_ranges = ranges;
+        var->n_loc_ranges = nr;
+      }
+    }
+    DwarfLexBlock *blocks = NULL;
+    size_t n_blocks = 0u;
+    if (!fd->failed &&
+        fd_build_lex_blocks(fn, locals, n_locals, start_off, fd->code.len,
+                            local_low, local_high, &blocks,
+                            &n_blocks) != 0) {
+      fd_fail(fd, "out of memory recording debug lexical blocks");
+    }
+    uint32_t saved_regs[FD_CS_REGS];
+    uint64_t saved_factored[FD_CS_REGS];
+    size_t n_saved = 0u;
+    if (!fd->failed) {
+      for (size_t i = 0u; i < FD_CS_REGS; i++) {
+        if (!g.cs_dirty[i]) {
+          continue;
+        }
+        uint32_t reg = 3u;
+        if (i == 1u) reg = 12u;
+        else if (i == 2u) reg = 13u;
+        saved_regs[n_saved] = reg;
+        saved_factored[n_saved] =
+            (uint64_t)fn->n_locals + (uint64_t)g.an.max_depth +
+            (uint64_t)i + 3u;
+        n_saved++;
+      }
+    }
+    if (!fd->failed) {
+      fd_add_dfunc(fd, fn->name, start_off, fd->code.len, decl_line,
+                   cs_insert_off,
+                   fd_dwarf_type_for_ir(fd, mod, fn->ret_type),
+                   params, n_params, locals, n_locals, blocks, n_blocks,
+                   saved_regs, saved_factored, n_saved);
+    }
+    fd_free_vars(params, n_params);
+    fd_free_vars(locals, n_locals);
+    fd_free_lex_blocks(blocks, n_blocks);
     fd_end_debug_sequence(fd);
   }
 cleanup:
@@ -9251,6 +10680,11 @@ cleanup:
   free(label_pos);
   free(is_target);
   free(skip);
+  free(local_low);
+  free(local_high);
+  free(inst_start);
+  free(inst_end);
+  free(clobber_spilled);
   free(g.local_pin);
   free(g.remat_valid);
   free(g.remat_val);
@@ -9783,6 +11217,14 @@ static void emit_traps(Fd *fd) {
                              fd->off_msg_contract);
     emit_shared_generic_trap(fd, fd->lbl_trap_null, fd->off_code_r0005,
                              fd->off_msg_null);
+    if (fd->emit_view_traps) {
+      emit_shared_generic_trap(fd, fd->lbl_trap_dangling_view,
+                               fd->off_code_r0006,
+                               fd->off_msg_dangling_view);
+      emit_shared_generic_trap(fd, fd->lbl_trap_readonly_view,
+                               fd->off_code_r0007,
+                               fd->off_msg_readonly_view);
+    }
     return;
   }
   emit_trap_block(fd, fd->lbl_trap_r0001, fd->off_msg_r0001, fd->len_r0001,
@@ -9799,6 +11241,12 @@ static void emit_traps(Fd *fd) {
                   fd->len_contract, 101);
   emit_fatal_block(fd, fd->lbl_trap_oom, fd->off_msg_oom, fd->len_oom, 1);
   emit_trap_block(fd, fd->lbl_trap_null, fd->off_msg_null, fd->len_null, 101);
+  if (fd->emit_view_traps) {
+    emit_trap_block(fd, fd->lbl_trap_dangling_view,
+                    fd->off_msg_dangling_view, fd->len_dangling_view, 101);
+    emit_trap_block(fd, fd->lbl_trap_readonly_view,
+                    fd->off_msg_readonly_view, fd->len_readonly_view, 101);
+  }
 }
 
 static void emit_start(Fd *fd, const LangIrModule *mod, size_t main_idx) {
@@ -9857,8 +11305,15 @@ static void fd_free(Fd *fd) {
   free(fd->dsyms);
   for (size_t i = 0; i < fd->n_dfuncs; i++) {
     free(fd->dfuncs[i].name);
+    fd_free_vars(fd->dfuncs[i].params, fd->dfuncs[i].n_params);
+    fd_free_vars(fd->dfuncs[i].locals, fd->dfuncs[i].n_locals);
+    fd_free_lex_blocks(fd->dfuncs[i].blocks, fd->dfuncs[i].n_blocks);
   }
   free(fd->dfuncs);
+  if (fd->type_pool != NULL && dwarf_type_pool_free != NULL) {
+    dwarf_type_pool_free(fd->type_pool);
+  }
+  free(fd->type_map);
   free(fd->str_data);
   free(fd->str_desc);
   free(fd->frame_desc);
@@ -9921,13 +11376,22 @@ static int fd_apply_inserts(Fd *fd) {
       if (fd->dfuncs[i].high_off >= off) {
         fd->dfuncs[i].high_off += len;
       }
+      if (fd->dfuncs[i].body_off >= off) {
+        fd->dfuncs[i].body_off += len;
+      }
+      fd_shift_ranges(fd->dfuncs[i].params, fd->dfuncs[i].n_params,
+                      off, len);
+      fd_shift_ranges(fd->dfuncs[i].locals, fd->dfuncs[i].n_locals,
+                      off, len);
+      fd_shift_lex_blocks(fd->dfuncs[i].blocks, fd->dfuncs[i].n_blocks,
+                          off, len);
     }
   }
   return 0;
 }
 
-/* Append the runtime backtrace metadata table (`__lang_bt_meta`, symbol-only
- * flag 2) to the end of the data buffer.  Object/shared builds only: inline
+/* Append the runtime backtrace metadata table (`__lang_bt_meta`, full CFI
+ * table) to the end of the data buffer.  Object/shared builds only: inline
  * cheap executables use shadow frames and keep read-only/writable .data
  * layout untouched. */
 static void fd_build_bt_meta(Fd *fd) {
@@ -9960,8 +11424,12 @@ static void fd_build_bt_meta(Fd *fd) {
     fi[i].high_pc = (uint64_t)df->high_off;
     fi[i].decl_file = 1u;
     fi[i].decl_line = df->decl_line;
-    fi[i].body_pc = (uint64_t)df->low_off;
+    fi[i].body_pc = (uint64_t)df->body_off;
     fi[i].frame_size = 0u;
+    fi[i].saved_regs = df->n_saved > 0u ? df->saved_regs : NULL;
+    fi[i].saved_factored =
+        df->n_saved > 0u ? df->saved_factored : NULL;
+    fi[i].n_saved = df->n_saved;
   }
   char rel_buf[512];
   const char *debug_file =
@@ -9985,12 +11453,8 @@ static void fd_build_bt_meta(Fd *fd) {
     fd_fail(fd, "failed to build backtrace metadata");
     return;
   }
-  /* Symbol-only table: runtime uses the frame-pointer chain and prints
-   * source names/locations; no CFI interpretation. */
-  if (meta.len >= 8u) {
-    meta.data[6] = 2u;
-    meta.data[7] = 0u;
-  }
+  /* Full CFI table: the runtime interprets the embedded CFI instructions
+   * (including callee-saved spill-slot rules) during raw-frame unwinding. */
   fd_data_align(fd, 8u);
   if (!fd->failed) {
     size_t off = fd->data.len;
@@ -10042,6 +11506,10 @@ static int fd_build_ex(const LangIrModule *mod, LangIrIssueList *issues,
   if (fd_init_data(fd, mod) != 0) {
     return 1;
   }
+  fd_init_type_pool(fd, mod);
+  if (fd->failed) {
+    return 1;
+  }
   fd->lbl_trap_r0001 = fd_label_new(fd);
   fd->lbl_trap_r0002 = fd_label_new(fd);
   fd->lbl_trap_cast = fd_label_new(fd);
@@ -10050,6 +11518,8 @@ static int fd_build_ex(const LangIrModule *mod, LangIrIssueList *issues,
   fd->lbl_trap_contract = fd_label_new(fd);
   fd->lbl_trap_oom = fd_label_new(fd);
   fd->lbl_trap_null = fd_label_new(fd);
+  fd->lbl_trap_dangling_view = fd_label_new(fd);
+  fd->lbl_trap_readonly_view = fd_label_new(fd);
   for (size_t i = 0; i < mod->n_funcs; i++) {
     if (mod->funcs[i].is_extern) {
       continue;
@@ -10186,7 +11656,9 @@ enum {
   FD_SEC_DEBUG_INFO,
   FD_SEC_DEBUG_ABBREV,
   FD_SEC_DEBUG_STR,
+  FD_SEC_DEBUG_LOC,
   FD_SEC_EH_FRAME,
+  FD_SEC_EH_FRAME_HDR,
   FD_SEC_SHSTRTAB,
   FD_SEC_COUNT
 };
@@ -10196,7 +11668,9 @@ typedef struct FdMetaLayout {
   size_t info_off;
   size_t abbrev_off;
   size_t dstr_off;
+  size_t loc_off;
   size_t eh_off;
+  size_t hdr_off;
   size_t sym_off;
   size_t str_off;
   size_t shstr_off;
@@ -10426,8 +11900,9 @@ static int fd_meta_advance(size_t *pos, size_t len) {
 }
 
 static int fd_meta_layout(size_t base, size_t debug_len, size_t info_len,
-                          size_t abbrev_len, size_t dstr_len, size_t eh_len,
-                          size_t sym_len, size_t str_len, size_t shstr_len,
+                          size_t abbrev_len, size_t dstr_len, size_t loc_len,
+                          size_t eh_len, size_t hdr_len, size_t sym_len,
+                          size_t str_len, size_t shstr_len,
                           FdMetaLayout *out) {
   if (out == NULL) {
     return -1;
@@ -10449,11 +11924,22 @@ static int fd_meta_layout(size_t base, size_t debug_len, size_t info_len,
   if (fd_meta_advance(&pos, dstr_len) != 0) {
     return -1;
   }
+  out->loc_off = pos;
+  if (fd_meta_advance(&pos, loc_len) != 0) {
+    return -1;
+  }
   if (align_up_checked(pos, 8u, &pos) != 0) {
     return -1;
   }
   out->eh_off = pos;
   if (fd_meta_advance(&pos, eh_len) != 0) {
+    return -1;
+  }
+  if (align_up_checked(pos, 8u, &pos) != 0) {
+    return -1;
+  }
+  out->hdr_off = pos;
+  if (fd_meta_advance(&pos, hdr_len) != 0) {
     return -1;
   }
   if (align_up_checked(pos, 8u, &pos) != 0) {
@@ -10506,8 +11992,13 @@ typedef struct FdoDwarf {
   size_t abbrev_len;
   uint8_t *str;
   size_t str_len;
+  uint8_t *loc;
+  size_t loc_len;
   uint8_t *eh_frame;
   size_t eh_frame_len;
+  DwarfRelocList info_relocs;
+  DwarfRelocList loc_relocs;
+  DwarfRelocList eh_frame_relocs;
 } FdoDwarf;
 
 static void fdo_dwarf_free(FdoDwarf *d) {
@@ -10520,9 +12011,15 @@ static void fdo_dwarf_free(FdoDwarf *d) {
   if (d->str != NULL) {
     dwarf_info_free_buffer(d->str);
   }
+  if (d->loc != NULL) {
+    dwarf_info_free_buffer(d->loc);
+  }
   if (d->eh_frame != NULL) {
     dwarf_info_free_buffer(d->eh_frame);
   }
+  free(d->info_relocs.v);
+  free(d->loc_relocs.v);
+  free(d->eh_frame_relocs.v);
   memset(d, 0, sizeof(*d));
 }
 
@@ -10537,9 +12034,13 @@ static int fd_build_dwarf(Fd *fd, int for_exec, size_t code_off,
                       : 0u;
   size_t nf = fd->n_dfuncs;
   DwarfFuncInfo *fi = NULL;
+  DwarfLexBlock **tblocks = NULL;
   if (nf > 0u) {
     fi = (DwarfFuncInfo *)FD_CALLOC(nf, sizeof(DwarfFuncInfo));
-    if (fi == NULL) {
+    tblocks = (DwarfLexBlock **)FD_CALLOC(nf, sizeof(DwarfLexBlock *));
+    if (fi == NULL || tblocks == NULL) {
+      free(fi);
+      free(tblocks);
       fd_fail(fd, "out of memory building DWARF info");
       return 1;
     }
@@ -10550,8 +12051,31 @@ static int fd_build_dwarf(Fd *fd, int for_exec, size_t code_off,
       fi[i].high_pc = base + (uint64_t)df->high_off;
       fi[i].decl_file = 1u;
       fi[i].decl_line = df->decl_line;
-      fi[i].body_pc = base + (uint64_t)df->low_off;
+      fi[i].body_pc = base + (uint64_t)df->body_off;
       fi[i].frame_size = 0u;
+      fi[i].ret_type = df->ret_type;
+      fi[i].params = df->params;
+      fi[i].n_params = df->n_params;
+      fi[i].locals = df->locals;
+      fi[i].n_locals = df->n_locals;
+      if (df->blocks != NULL && df->n_blocks > 0u) {
+        if (fd_clone_lex_blocks(df->blocks, df->n_blocks, base,
+                                &tblocks[i]) != 0) {
+          for (size_t k = 0u; k < i; k++) {
+            fd_free_lex_blocks(tblocks[k], fd->dfuncs[k].n_blocks);
+          }
+          free(tblocks);
+          free(fi);
+          fd_fail(fd, "out of memory translating DWARF lexical blocks");
+          return 1;
+        }
+        fi[i].blocks = tblocks[i];
+        fi[i].n_blocks = df->n_blocks;
+      }
+      fi[i].saved_regs = df->n_saved > 0u ? df->saved_regs : NULL;
+      fi[i].saved_factored =
+          df->n_saved > 0u ? df->saved_factored : NULL;
+      fi[i].n_saved = df->n_saved;
     }
   }
   char rel_buf[512];
@@ -10566,9 +12090,38 @@ static int fd_build_dwarf(Fd *fd, int for_exec, size_t code_off,
   mod.text_high = base + (uint64_t)fd->code.len;
   mod.funcs = fi;
   mod.n_funcs = nf;
-  int rc = dwarf_info_build(&mod, &out->info, &out->info_len, &out->abbrev,
-                            &out->abbrev_len, &out->str, &out->str_len,
-                            &out->eh_frame, &out->eh_frame_len);
+  mod.type_pool = fd->type_pool;
+  int rc = 0;
+  DwarfInfoImages imgs;
+  memset(&imgs, 0, sizeof(imgs));
+  unsigned dw_flags = DWARF_INFO_LOC_LISTS |
+                      (!for_exec ? (unsigned)DWARF_INFO_RELOCATABLE : 0u);
+  rc = dwarf_info_build_ex(&mod, dw_flags, &imgs);
+  if (rc == 0) {
+    out->info = imgs.info;
+    out->info_len = imgs.info_len;
+    out->abbrev = imgs.abbrev;
+    out->abbrev_len = imgs.abbrev_len;
+    out->str = imgs.str;
+    out->str_len = imgs.str_len;
+    out->loc = imgs.loc;
+    out->loc_len = imgs.loc_len;
+    out->eh_frame = imgs.eh_frame;
+    out->eh_frame_len = imgs.eh_frame_len;
+    out->info_relocs = imgs.info_relocs;
+    out->loc_relocs = imgs.loc_relocs;
+    out->eh_frame_relocs = imgs.eh_frame_relocs;
+  } else {
+    dwarf_info_images_free(&imgs);
+  }
+  if (tblocks != NULL) {
+    for (size_t i = 0; i < nf; i++) {
+      if (tblocks[i] != NULL) {
+        fd_free_lex_blocks(tblocks[i], fd->dfuncs[i].n_blocks);
+      }
+    }
+    free(tblocks);
+  }
   free(fi);
   if (rc != 0) {
     fdo_dwarf_free(out);
@@ -10743,6 +12296,7 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
     fd->stats.debug_info_bytes = 0u;
     fd->stats.debug_abbrev_bytes = 0u;
     fd->stats.debug_str_bytes = 0u;
+    fd->stats.debug_loc_bytes = 0u;
     fd->stats.eh_frame_bytes = 0u;
     fd->stats.debug_rows = 0u;
     fd->stats.compact_image = 1u;
@@ -10776,6 +12330,24 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
     dwarf_line_free_buffer(debug_data);
     return 1;
   }
+  uint8_t *hdr_data = NULL;
+  size_t hdr_len = 0u;
+  if (dw.eh_frame_len > 0u && dwarf_eh_frame_hdr_build == NULL) {
+    fd_fail(fd, "failed to build .eh_frame_hdr section");
+    fdo_dwarf_free(&dw);
+    dwarf_line_free_buffer(debug_data);
+    return 1;
+  }
+  if (dw.eh_frame_len > 0u &&
+      (dwarf_eh_frame_hdr_build(dw.eh_frame, dw.eh_frame_len, 0u, 0u,
+                                &hdr_data, &hdr_len) != 0 ||
+       hdr_data == NULL || hdr_len == 0u)) {
+    fd_fail(fd, "failed to build .eh_frame_hdr section");
+    free(hdr_data);
+    fdo_dwarf_free(&dw);
+    dwarf_line_free_buffer(debug_data);
+    return 1;
+  }
   Buf shstr;
   Buf strtab;
   Buf symtab;
@@ -10797,7 +12369,9 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   uint32_t n_info = fd_strtab_add(&shstr, ".debug_info");
   uint32_t n_abbrev = fd_strtab_add(&shstr, ".debug_abbrev");
   uint32_t n_dstr = fd_strtab_add(&shstr, ".debug_str");
+  uint32_t n_loc = fd_strtab_add(&shstr, ".debug_loc");
   uint32_t n_eh = fd_strtab_add(&shstr, ".eh_frame");
+  uint32_t n_hdr = fd_strtab_add(&shstr, ".eh_frame_hdr");
   uint32_t n_shstr = fd_strtab_add(&shstr, ".shstrtab");
   if (shstr.oom) {
     err = "out of memory writing ELF section names";
@@ -10808,8 +12382,8 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   }
   FdMetaLayout layout;
   if (fd_meta_layout(code_end, debug_len, dw.info_len, dw.abbrev_len,
-                     dw.str_len, dw.eh_frame_len, symtab.len, strtab.len,
-                     shstr.len, &layout) != 0) {
+                     dw.str_len, dw.loc_len, dw.eh_frame_len, hdr_len,
+                     symtab.len, strtab.len, shstr.len, &layout) != 0) {
     err = "ELF metadata layout overflow";
     goto cleanup;
   }
@@ -10818,8 +12392,8 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
     size_t meta_start = 0;
     if (align_up_checked(image_size, 8u, &meta_start) != 0 ||
         fd_meta_layout(meta_start, debug_len, dw.info_len, dw.abbrev_len,
-                       dw.str_len, dw.eh_frame_len, symtab.len, strtab.len,
-                       shstr.len, &layout) != 0) {
+                       dw.str_len, dw.loc_len, dw.eh_frame_len, hdr_len,
+                       symtab.len, strtab.len, shstr.len, &layout) != 0) {
       err = "ELF metadata layout overflow";
       goto cleanup;
     }
@@ -10828,6 +12402,22 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
       err = "ELF metadata layout overflow";
       goto cleanup;
     }
+  }
+  if (hdr_data != NULL && hdr_len > 0u) {
+    uint8_t *rebuilt = NULL;
+    size_t rebuilt_len = 0u;
+    if (dwarf_eh_frame_hdr_build(
+            dw.eh_frame, dw.eh_frame_len,
+            (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)layout.eh_off,
+            (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)layout.hdr_off,
+            &rebuilt, &rebuilt_len) != 0 ||
+        rebuilt == NULL || rebuilt_len != hdr_len) {
+      free(rebuilt);
+      err = "failed to build .eh_frame_hdr section";
+      goto cleanup;
+    }
+    free(hdr_data);
+    hdr_data = rebuilt;
   }
   if (buf_zeros(&out, code_off) != 0 ||
       buf_append(&out, fd->code.data, code_len) != 0 ||
@@ -10852,7 +12442,11 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   buf_write(&out, layout.info_off, dw.info, dw.info_len);
   buf_write(&out, layout.abbrev_off, dw.abbrev, dw.abbrev_len);
   buf_write(&out, layout.dstr_off, dw.str, dw.str_len);
+  buf_write(&out, layout.loc_off, dw.loc, dw.loc_len);
   buf_write(&out, layout.eh_off, dw.eh_frame, dw.eh_frame_len);
+  if (hdr_data != NULL && hdr_len > 0u) {
+    buf_write(&out, layout.hdr_off, hdr_data, hdr_len);
+  }
   buf_write(&out, layout.sym_off, symtab.data, symtab.len);
   buf_write(&out, layout.str_off, strtab.data, strtab.len);
   buf_write(&out, layout.shstr_off, shstr.data, shstr.len);
@@ -10937,9 +12531,18 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   fd_write_shdr(&out, sh + (size_t)FD_SEC_DEBUG_STR * 64u, n_dstr, 1u, 0u,
                 (uint64_t)layout.dstr_off, (uint64_t)dw.str_len, 0u, 0u, 1u,
                 0u);
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_DEBUG_LOC * 64u, n_loc, 1u, 0u,
+                (uint64_t)layout.loc_off, (uint64_t)dw.loc_len, 0u, 0u, 1u,
+                0u);
   fd_write_shdr(&out, sh + (size_t)FD_SEC_EH_FRAME * 64u, n_eh, 1u, 0u,
                 (uint64_t)layout.eh_off, (uint64_t)dw.eh_frame_len, 0u, 0u,
                 8u, 0u);
+  buf_patch64(&out, sh + (size_t)FD_SEC_EH_FRAME * 64u + 16u,
+              (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)layout.eh_off);
+  fd_write_shdr(&out, sh + (size_t)FD_SEC_EH_FRAME_HDR * 64u, n_hdr, 1u, 0u,
+                (uint64_t)layout.hdr_off, (uint64_t)hdr_len, 0u, 0u, 8u, 0u);
+  buf_patch64(&out, sh + (size_t)FD_SEC_EH_FRAME_HDR * 64u + 16u,
+              (uint64_t)FAST_DEV_BASE_VADDR + (uint64_t)layout.hdr_off);
   fd_write_shdr(&out, sh + (size_t)FD_SEC_SHSTRTAB * 64u, n_shstr, 3u, 0u,
                 (uint64_t)layout.shstr_off, (uint64_t)shstr.len, 0u, 0u, 1u,
                 0u);
@@ -10957,6 +12560,7 @@ static int fd_write_elf(Fd *fd, FastDevResult *res) {
   fd->stats.debug_info_bytes = dw.info_len;
   fd->stats.debug_abbrev_bytes = dw.abbrev_len;
   fd->stats.debug_str_bytes = dw.str_len;
+  fd->stats.debug_loc_bytes = dw.loc_len;
   fd->stats.eh_frame_bytes = dw.eh_frame_len;
   fd->stats.debug_rows = debug_rows;
   res->image = out.data;
@@ -10977,6 +12581,7 @@ cleanup:
   buf_free(&shstr);
   buf_free(&strtab);
   buf_free(&symtab);
+  free(hdr_data);
   if (debug_data != NULL) {
     dwarf_line_free_buffer(debug_data);
   }
@@ -11004,7 +12609,12 @@ enum {
   FDO_DEBUG_INFO,
   FDO_DEBUG_ABBREV,
   FDO_DEBUG_STR,
+  FDO_DEBUG_LOC,
   FDO_EH_FRAME,
+  FDO_RELA_DEBUG_LINE,
+  FDO_RELA_DEBUG_INFO,
+  FDO_RELA_DEBUG_LOC,
+  FDO_RELA_EH_FRAME,
   FDO_COUNT
 };
 
@@ -11200,18 +12810,28 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
   Buf rela_text;
   Buf rela_rodata;
   Buf rela_data;
+  Buf rela_dline;
+  Buf rela_dinfo;
+  Buf rela_dloc;
+  Buf rela_eh;
   Buf symtab;
   Buf shstr;
   Buf out;
   memset(&rela_text, 0, sizeof(rela_text));
   memset(&rela_rodata, 0, sizeof(rela_rodata));
   memset(&rela_data, 0, sizeof(rela_data));
+  memset(&rela_dline, 0, sizeof(rela_dline));
+  memset(&rela_dinfo, 0, sizeof(rela_dinfo));
+  memset(&rela_dloc, 0, sizeof(rela_dloc));
+  memset(&rela_eh, 0, sizeof(rela_eh));
   memset(&symtab, 0, sizeof(symtab));
   memset(&shstr, 0, sizeof(shstr));
   memset(&out, 0, sizeof(out));
   uint8_t *debug_data = NULL;
   size_t debug_len = 0u;
   size_t debug_rows = 0u;
+  DwarfRelocList line_relocs;
+  memset(&line_relocs, 0, sizeof(line_relocs));
   FdoDwarf dw;
   memset(&dw, 0, sizeof(dw));
 
@@ -11223,6 +12843,17 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
     if (fdo_sym_add(fd, &st, 0u, 0u, 3u, (uint16_t)sec, 0u, 0u, NULL) != 0) {
       goto cleanup;
     }
+  }
+  size_t sym_dline = 0u, sym_dabbrev = 0u, sym_dstr = 0u, sym_dloc = 0u;
+  if (fdo_sym_add(fd, &st, 0u, 0u, 3u, (uint16_t)FDO_DEBUG_LINE, 0u, 0u,
+                  &sym_dline) != 0 ||
+      fdo_sym_add(fd, &st, 0u, 0u, 3u, (uint16_t)FDO_DEBUG_ABBREV, 0u, 0u,
+                  &sym_dabbrev) != 0 ||
+      fdo_sym_add(fd, &st, 0u, 0u, 3u, (uint16_t)FDO_DEBUG_STR, 0u, 0u,
+                  &sym_dstr) != 0 ||
+      fdo_sym_add(fd, &st, 0u, 0u, 3u, (uint16_t)FDO_DEBUG_LOC, 0u, 0u,
+                  &sym_dloc) != 0) {
+    goto cleanup;
   }
   data_idx = (size_t *)FD_CALLOC(fd->n_dsyms == 0u ? 1u : fd->n_dsyms,
                                  sizeof(size_t));
@@ -11436,7 +13067,8 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
       ".bss",      ".rela.text",   ".rela.rodata", ".rela.data",
       ".symtab",   ".strtab",      ".shstrtab",   ".note.GNU-stack",
       ".debug_line", ".debug_info", ".debug_abbrev", ".debug_str",
-      ".eh_frame"};
+      ".debug_loc", ".eh_frame", ".rela.debug_line", ".rela.debug_info",
+      ".rela.debug_loc", ".rela.eh_frame"};
   uint32_t shname[FDO_COUNT];
   shname[FDO_NULL] = 0u;
   buf_u8(&shstr, 0u);
@@ -11448,20 +13080,66 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
     goto cleanup;
   }
 
-  /* Debug/unwind metadata uses .text-relative addresses for objects. */
+  /* Debug/unwind metadata uses .text-relative addresses plus .rela.* entries. */
   if (fd_build_debug_line(fd, 0, 0u, &debug_data, &debug_len,
                           &debug_rows) != 0) {
     err = "failed to build DWARF debug line section";
+    goto cleanup;
+  }
+  if (debug_len > 0u &&
+      dwarf_line_collect_relocs(debug_data, debug_len, &line_relocs) != 0) {
+    err = "failed to collect DWARF debug line relocations";
     goto cleanup;
   }
   if (fd_build_dwarf(fd, 0, 0u, &dw) != 0) {
     err = "failed to build DWARF info/unwind sections";
     goto cleanup;
   }
+  {
+    const DwarfRelocList *dlists[4] = {
+        &line_relocs, &dw.info_relocs, &dw.eh_frame_relocs, &dw.loc_relocs
+    };
+    Buf *dbufs[4] = { &rela_dline, &rela_dinfo, &rela_eh, &rela_dloc };
+    for (int li = 0; li < 4; li++) {
+      for (size_t k = 0; k < dlists[li]->n; k++) {
+        const DwarfReloc *dr = &dlists[li]->v[k];
+        size_t sym = 0u;
+        if (dr->target == DWARF_RELOC_TEXT) {
+          sym = 1u; /* FDO_TEXT section symbol */
+        } else if (dr->target == DWARF_RELOC_ABBREV) {
+          sym = sym_dabbrev;
+        } else if (dr->target == DWARF_RELOC_STR) {
+          sym = sym_dstr;
+        } else if (dr->target == DWARF_RELOC_LINE) {
+          sym = sym_dline;
+        } else if (dr->target == DWARF_RELOC_LOC) {
+          sym = sym_dloc;
+        } else {
+          err = "unsupported DWARF relocation target";
+          goto cleanup;
+        }
+        if (dr->size != 4u && dr->size != 8u) {
+          err = "unsupported DWARF relocation width";
+          goto cleanup;
+        }
+        uint32_t rtype = dr->size == 4u ? 10u /* R_X86_64_32 */
+                                        : 1u /* R_X86_64_64 */;
+        uint64_t info = ((uint64_t)(uint32_t)sym << 32) | (uint64_t)rtype;
+        buf_u64(dbufs[li], (uint64_t)dr->offset);
+        buf_u64(dbufs[li], info);
+        buf_u64(dbufs[li], dr->addend);
+      }
+      if (dbufs[li]->oom) {
+        err = "out of memory emitting DWARF relocations";
+        goto cleanup;
+      }
+    }
+  }
   fd->stats.debug_line_bytes = debug_len;
   fd->stats.debug_info_bytes = dw.info_len;
   fd->stats.debug_abbrev_bytes = dw.abbrev_len;
   fd->stats.debug_str_bytes = dw.str_len;
+  fd->stats.debug_loc_bytes = dw.loc_len;
   fd->stats.eh_frame_bytes = dw.eh_frame_len;
   fd->stats.debug_rows = debug_rows;
   fd->stats.code_bytes = fd->code.len;
@@ -11529,8 +13207,18 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
       fdo_place_section(&out, dw.abbrev, dw.abbrev_len, 1u);
   size_t debug_str_off =
       fdo_place_section(&out, dw.str, dw.str_len, 1u);
+  size_t debug_loc_off =
+      fdo_place_section(&out, dw.loc, dw.loc_len, 1u);
   size_t eh_off =
       fdo_place_section(&out, dw.eh_frame, dw.eh_frame_len, 8u);
+  size_t rela_dline_off =
+      fdo_place_section(&out, rela_dline.data, rela_dline.len, 8u);
+  size_t rela_dinfo_off =
+      fdo_place_section(&out, rela_dinfo.data, rela_dinfo.len, 8u);
+  size_t rela_dloc_off =
+      fdo_place_section(&out, rela_dloc.data, rela_dloc.len, 8u);
+  size_t rela_eh_off =
+      fdo_place_section(&out, rela_eh.data, rela_eh.len, 8u);
   size_t shoff = 0u;
   if (align_up_checked(out.len, 8u, &shoff) != 0 ||
       (shoff > out.len && buf_zeros(&out, shoff - out.len) != 0) ||
@@ -11585,9 +13273,28 @@ static int fd_write_object(Fd *fd, uint8_t **out_buf, size_t *out_len) {
   fd_write_shdr(&out, sh + (size_t)FDO_DEBUG_STR * 64u,
                 shname[FDO_DEBUG_STR], 1u, 0u, (uint64_t)debug_str_off,
                 (uint64_t)dw.str_len, 0u, 0u, 1u, 0u);
+  fd_write_shdr(&out, sh + (size_t)FDO_DEBUG_LOC * 64u,
+                shname[FDO_DEBUG_LOC], 1u, 0u, (uint64_t)debug_loc_off,
+                (uint64_t)dw.loc_len, 0u, 0u, 1u, 0u);
   fd_write_shdr(&out, sh + (size_t)FDO_EH_FRAME * 64u,
                 shname[FDO_EH_FRAME], 1u, 0u, (uint64_t)eh_off,
                 (uint64_t)dw.eh_frame_len, 0u, 0u, 8u, 0u);
+  fd_write_shdr(&out, sh + (size_t)FDO_RELA_DEBUG_LINE * 64u,
+                shname[FDO_RELA_DEBUG_LINE], 4u, 0x40u,
+                (uint64_t)rela_dline_off, (uint64_t)rela_dline.len,
+                (uint32_t)FDO_SYMTAB, (uint32_t)FDO_DEBUG_LINE, 8u, 24u);
+  fd_write_shdr(&out, sh + (size_t)FDO_RELA_DEBUG_INFO * 64u,
+                shname[FDO_RELA_DEBUG_INFO], 4u, 0x40u,
+                (uint64_t)rela_dinfo_off, (uint64_t)rela_dinfo.len,
+                (uint32_t)FDO_SYMTAB, (uint32_t)FDO_DEBUG_INFO, 8u, 24u);
+  fd_write_shdr(&out, sh + (size_t)FDO_RELA_DEBUG_LOC * 64u,
+                shname[FDO_RELA_DEBUG_LOC], 4u, 0x40u,
+                (uint64_t)rela_dloc_off, (uint64_t)rela_dloc.len,
+                (uint32_t)FDO_SYMTAB, (uint32_t)FDO_DEBUG_LOC, 8u, 24u);
+  fd_write_shdr(&out, sh + (size_t)FDO_RELA_EH_FRAME * 64u,
+                shname[FDO_RELA_EH_FRAME], 4u, 0x40u,
+                (uint64_t)rela_eh_off, (uint64_t)rela_eh.len,
+                (uint32_t)FDO_SYMTAB, (uint32_t)FDO_EH_FRAME, 8u, 24u);
   if (out.oom || fd->failed || out.len < (size_t)FDO_COUNT * 64u + 64u ||
       shoff > out.len || out.len - shoff < (size_t)FDO_COUNT * 64u) {
     err = "out of memory writing ELF object";
@@ -11628,6 +13335,10 @@ cleanup:
   buf_free(&out);
   buf_free(&shstr);
   buf_free(&symtab);
+  buf_free(&rela_eh);
+  buf_free(&rela_dloc);
+  buf_free(&rela_dinfo);
+  buf_free(&rela_dline);
   buf_free(&rela_data);
   buf_free(&rela_rodata);
   buf_free(&rela_text);
@@ -11635,6 +13346,7 @@ cleanup:
   free(st.v);
   free(data_idx);
   free(code_idx);
+  free(line_relocs.v);
   if (debug_data != NULL) {
     dwarf_line_free_buffer(debug_data);
   }

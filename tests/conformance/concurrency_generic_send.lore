@@ -1,0 +1,42 @@
+// test: generic Send/Share bounds, substitution, marker impls and blanket impls
+// expect-exit: 0
+struct Payload[T] { value: T, flag: bool }
+struct Envelope[T] { inner: Payload[T] }
+trait Worker: Send {
+  fn work() -> i32;
+}
+struct WorkerImpl { n: i32 }
+impl Worker for WorkerImpl {
+  fn work() -> i32 { return self.n; }
+}
+impl[T: Send] Send for Payload[T] {}
+impl[T: Send + Share] Share for Payload[T] {}
+impl[U: Send] Send for U {}
+fn require_send[T: Send](x: T) -> T { return x; }
+fn require_share[T: Share](x: T) -> T { return x; }
+fn make_chan[T: Send](v: T) -> chan[T] {
+  chan[T] c = chan_new[T](1);
+  chan_send(c, v);
+  return c;
+}
+fn take_env[T: Send](ch: chan[Envelope[T]]) -> Envelope[T] {
+  return chan_recv(ch);
+}
+fn via_worker[T: Worker](x: T) -> i32 { return x.work(); }
+fn timer_worker[T: Send](ch: chan[i32], v: T) -> void {
+  chan_send(ch, 1);
+}
+fn main() -> i32 {
+  Payload[i32] p = require_send(Payload[i32](7, true));
+  i32 i = require_share(1);
+  chan[Envelope[i32]] c = make_chan[Envelope[i32]](Envelope[i32](p));
+  Envelope[i32] e = take_env[i32](c);
+  WorkerImpl w = WorkerImpl(3);
+  i32 total = e.inner.value + i + via_worker(w);
+  if e.inner.flag { total = total + 1; }
+  chan[i32] q = chan_new[i32](1);
+  Timer tm = timer timer_worker[i32](q, 5);
+  bool cancelled = timer_cancel(tm);
+  bool destroyed = timer_destroy(tm);
+  return 0;
+}

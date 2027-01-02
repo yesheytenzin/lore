@@ -1,0 +1,5 @@
+// test: @repr(c) rejects zero-sized structs
+// expect-error: E0200
+@repr(c)
+struct Empty {}
+fn main() -> i32 { return 0; }

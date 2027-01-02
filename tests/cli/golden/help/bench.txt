@@ -1,0 +1,10 @@
+lang bench - compile-scale gate helper (delegates to scale_gate.py)
+
+usage: lang bench [--quick|--standard|--full] [--loc N] [options]
+
+options:
+  --quick, --standard, --full   select corpus scale
+  --loc N                       generated lines of code
+  --help, -h                    show this help
+
+exit codes: 0 gate passed, 1 gate failed, 2 usage error

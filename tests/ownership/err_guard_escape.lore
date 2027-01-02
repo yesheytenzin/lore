@@ -1,0 +1,6 @@
+// expect-error: E0307
+fn sink(x: i32) -> void { }
+fn bad(m: mutex[i32]) {
+  MutexGuard[i32] g = mutex_guard_lock(m);
+  sink(g);
+}

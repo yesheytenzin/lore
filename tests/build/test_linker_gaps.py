@@ -18,6 +18,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_link_pipeline as T  # noqa: E402
 
 
+QEMU_AARCH64 = shutil.which("qemu-aarch64-static") or \
+    shutil.which("qemu-aarch64")
+
+
 def fail(msg):
     raise AssertionError(msg)
 
@@ -63,14 +67,248 @@ def parse_dynamic_tags(data):
 
 
 
-def build_custom_obj(machine, sections, symbols, relocs):
+def _eh_uleb(data, pos, end):
+    v = 0
+    shift = 0
+    while pos < end:
+        b = data[pos]
+        pos += 1
+        v |= (b & 0x7f) << shift
+        if (b & 0x80) == 0:
+            return v, pos
+        shift += 7
+        if shift > 63:
+            break
+    fail("malformed encoded LEB128 in .eh_frame")
+
+
+def _eh_sleb(data, pos, end):
+    v = 0
+    shift = 0
+    while pos < end:
+        b = data[pos]
+        pos += 1
+        v |= (b & 0x7f) << shift
+        shift += 7
+        if (b & 0x80) == 0:
+            if shift < 64 and (b & 0x40):
+                v |= -(1 << shift)
+            return v, pos
+        if shift > 70:
+            break
+    fail("malformed signed LEB128 in .eh_frame")
+
+
+def _eh_skip(data, pos, end, enc):
+    fmt = enc & 0x0f
+    if fmt in (0x01, 0x09):
+        if fmt == 0x01:
+            _, pos = _eh_uleb(data, pos, end)
+        else:
+            _, pos = _eh_sleb(data, pos, end)
+        return pos
+    widths = {0x00: 8, 0x02: 2, 0x03: 4, 0x04: 8,
+              0x0a: 2, 0x0b: 4, 0x0c: 8}
+    if fmt not in widths:
+        fail(f"unsupported .eh_frame encoding {enc:#x}")
+    if pos + widths[fmt] > end:
+        fail("truncated .eh_frame augmentation")
+    return pos + widths[fmt]
+
+
+def _eh_read_value(data, pos, end, enc, field_addr):
+    if enc == 0xff or (enc & 0x80):
+        fail(f"unsupported .eh_frame value encoding {enc:#x}")
+    fmt = enc & 0x0f
+    app = enc & 0x70
+    if app not in (0x00, 0x10):
+        fail(f"unsupported .eh_frame application bits {enc:#x}")
+    if fmt == 0x01:
+        val, pos = _eh_uleb(data, pos, end)
+    elif fmt == 0x09:
+        val, pos = _eh_sleb(data, pos, end)
+    else:
+        widths = {0x00: 8, 0x02: 2, 0x03: 4, 0x04: 8,
+                  0x0a: 2, 0x0b: 4, 0x0c: 8}
+        if fmt not in widths:
+            fail(f"unsupported .eh_frame value format {enc:#x}")
+        w = widths[fmt]
+        if pos + w > end:
+            fail("truncated .eh_frame value")
+        raw = int.from_bytes(data[pos:pos + w], "little")
+        pos += w
+        if fmt in (0x0a, 0x0b, 0x0c) and raw & (1 << (8 * w - 1)):
+            raw -= 1 << (8 * w)
+        val = raw
+    if app == 0x10:
+        val += field_addr
+    return val, pos
+
+
+def parse_eh_frame_fdes(eh: bytes, eh_vaddr: int):
+    """Parse CIE/FDE records including standard zR augmentation encodings."""
+    cies = {}
+    fdes = []
+    off = 0
+    while off + 4 <= len(eh):
+        length = struct.unpack_from("<I", eh, off)[0]
+        if length == 0:
+            break
+        end = off + 4 + length
+        if length < 4 or end > len(eh):
+            fail(f"malformed .eh_frame record at {off:#x}")
+        cie_id = struct.unpack_from("<I", eh, off + 4)[0]
+        if cie_id == 0:
+            pos = off + 8
+            version = eh[pos]
+            pos += 1
+            if version not in (1, 3):
+                fail(f"unsupported CIE version {version}")
+            aug_end = eh.index(0, pos, end)
+            aug = eh[pos:aug_end].decode("ascii")
+            pos = aug_end + 1
+            if aug and not aug.startswith("z"):
+                fail(f"unsupported CIE augmentation {aug!r}")
+            _, pos = _eh_uleb(eh, pos, end)
+            _, pos = _eh_sleb(eh, pos, end)
+            if version == 1:
+                pos += 1
+            else:
+                _, pos = _eh_uleb(eh, pos, end)
+            fde_enc = 0
+            if aug:
+                alen, pos = _eh_uleb(eh, pos, end)
+                aug_data_end = pos + alen
+                if aug_data_end > end:
+                    fail("CIE augmentation data overruns record")
+                for ch in aug[1:]:
+                    if ch == "R":
+                        fde_enc = eh[pos]
+                        pos += 1
+                    elif ch == "L":
+                        pos += 1
+                    elif ch == "P":
+                        penc = eh[pos]
+                        pos += 1
+                        pos = _eh_skip(eh, pos, aug_data_end, penc)
+                    elif ch == "S":
+                        pass
+                    else:
+                        fail(f"unsupported CIE augmentation char {ch!r}")
+                if pos != aug_data_end:
+                    fail("CIE augmentation length mismatch")
+            cies[off] = fde_enc
+        else:
+            cie_off = off + 4 - cie_id
+            if cie_off not in cies:
+                fail(f"FDE at {off:#x} references missing CIE {cie_off:#x}")
+            enc = cies[cie_off]
+            pos = off + 8
+            field_addr = eh_vaddr + pos
+            low, pos = _eh_read_value(eh, pos, end, enc, field_addr)
+            rng, pos = _eh_read_value(eh, pos, end, enc & 0x0f, 0)
+            if rng < 0:
+                fail(f"negative FDE range at {off:#x}")
+            if rng > 0:
+                fdes.append((low, off, rng))
+        off = end
+    return fdes
+
+
+def check_eh_hdr_sections(data: bytes, label: str, expect_hdr: bool):
+    info = T.parse_elf(data)
+    by = {s["name"]: s for s in info["sections"]}
+    if ".eh_frame" not in by:
+        fail(f"{label}: missing .eh_frame")
+    eh = by[".eh_frame"]
+    if ".eh_frame_hdr" in by and not expect_hdr:
+        fail(f"{label}: relocatable object must not have .eh_frame_hdr")
+    if not expect_hdr:
+        return info
+    if ".eh_frame_hdr" not in by:
+        fail(f"{label}: missing .eh_frame_hdr")
+    hdr = by[".eh_frame_hdr"]
+    for name, sec in ((".eh_frame", eh), (".eh_frame_hdr", hdr)):
+        if sec["flags"] & 0x7:
+            fail(f"{label}: {name} must be non-alloc flags={sec['flags']:#x}")
+        if sec["align"] != 8:
+            fail(f"{label}: {name} alignment {sec['align']} != 8")
+        if sec["addr"] == 0:
+            fail(f"{label}: {name} lacks a final virtual sh_addr")
+    if eh["addr"] - eh["offset"] != hdr["addr"] - hdr["offset"]:
+        fail(f"{label}: .eh_frame/.eh_frame_hdr address bases differ")
+    ehb = data[eh["offset"]:eh["offset"] + eh["size"]]
+    hb = data[hdr["offset"]:hdr["offset"] + hdr["size"]]
+    if len(hb) < 12 or hb[:4] != bytes((1, 0x1b, 0x03, 0x3b)):
+        fail(f"{label}: malformed .eh_frame_hdr header {hb[:4].hex()}")
+    rel = struct.unpack_from("<i", hb, 4)[0]
+    if hdr["addr"] + 4 + rel != eh["addr"]:
+        fail(f"{label}: .eh_frame_hdr eh_frame_ptr mismatch")
+    count = struct.unpack_from("<I", hb, 8)[0]
+    if len(hb) != 12 + 8 * count:
+        fail(f"{label}: .eh_frame_hdr size/count mismatch")
+    fdes = parse_eh_frame_fdes(ehb, eh["addr"])
+    if count != len(fdes):
+        fail(f"{label}: .eh_frame_hdr count {count} != {len(fdes)} FDEs")
+    entries = []
+    for i in range(count):
+        low_rel, fde_rel = struct.unpack_from("<ii", hb, 12 + 8 * i)
+        entries.append((hdr["addr"] + low_rel, hdr["addr"] + fde_rel))
+    want = sorted((low, eh["addr"] + off) for low, off, _rng in fdes)
+    if entries != want:
+        fail(f"{label}: .eh_frame_hdr table mismatch\n{entries}\n{want}")
+    if [e[0] for e in entries] != sorted(e[0] for e in entries):
+        fail(f"{label}: .eh_frame_hdr table not sorted")
+    text = by.get(".text")
+    if text is not None:
+        for low, _fde in entries:
+            if not (text["addr"] <= low < text["addr"] + text["size"]):
+                fail(f"{label}: FDE low {low:#x} outside .text "
+                     f"[{text['addr']:#x},{text['addr'] + text['size']:#x})")
+    return info
+
+
+def check_eh_tools(path: Path, label: str, expect_hdr: bool):
+    fr = run_cmd(["readelf", "--debug-dump=frames", str(path)])
+    if "CIE" not in fr.stdout or "FDE" not in fr.stdout or \
+            "DW_CFA_def_cfa" not in fr.stdout:
+        fail(f"{label}: readelf frames missing CIE/FDE/CFA")
+    if expect_hdr and "Contents of the .eh_frame_hdr section:" not in \
+            fr.stdout:
+        fail(f"{label}: readelf did not decode .eh_frame_hdr")
+    interp = run_cmd(["readelf", "--debug-dump=frames-interp", str(path)])
+    if "CFA" not in interp.stdout or "FDE" not in interp.stdout:
+        fail(f"{label}: readelf frames-interp missing CFA/FDE")
+    run_cmd(["readelf", "--unwind", str(path)])
+    llvm_readelf = shutil.which("llvm-readelf")
+    if llvm_readelf:
+        lr = run_cmd([llvm_readelf, "--unwind", str(path)])
+        if "return_address_register" not in lr.stdout:
+            fail(f"{label}: llvm-readelf --unwind missing RA column")
+    llvm_dwarf = shutil.which("llvm-dwarfdump")
+    if llvm_dwarf:
+        vr = run_cmd([llvm_dwarf, "--verify", str(path)], expect=None)
+        if vr.returncode != 0 or "No errors" not in vr.stdout:
+            fail(f"{label}: llvm-dwarfdump --verify failed:\n"
+                 f"{vr.stdout}{vr.stderr}")
+    dd = shutil.which("dwarfdump")
+    if dd and expect_hdr:
+        dr = run_cmd([dd, "-F", str(path)])
+        if "fde:" not in dr.stdout or "cfa=" not in dr.stdout:
+            fail(f"{label}: dwarfdump -F missing FDE/CFA")
+
+
+def build_custom_obj(machine, sections, symbols, relocs, rel_format="rela"):
     """Minimal ET_REL builder supporting extra sections (.tdata/.tbss,
-    .gnu.version*) for TLS and symbol-versioning tests."""
+    .gnu.version*) for TLS and symbol-versioning tests. `rel_format="rel"`
+    emits SHT_REL entries with addends stored in the target section bytes."""
     SHT_PROGBITS = 1
     SHT_SYMTAB = 2
     SHT_STRTAB = 3
     SHT_RELA = 4
+    SHT_REL = 9
     SHT_NOBITS = 8
+    use_rel = rel_format == "rel"
     sec_index = {sec["name"]: i + 1 for i, sec in enumerate(sections)}
     blob = bytearray(b"\0" * 64)
     sec_off = {}
@@ -92,7 +330,8 @@ def build_custom_obj(machine, sections, symbols, relocs):
     ordered = sorted(symbols, key=lambda x: 0 if x.get("bind") == "local"
                      else 1)
     bindv = {"local": 0, "global": 1, "weak": 2}
-    typev = {"notype": 0, "object": 1, "func": 2, "section": 3, "tls": 6}
+    typev = {"notype": 0, "object": 1, "func": 2, "section": 3,
+             "tls": 6, "ifunc": 10}
     symtab = bytearray(b"\0" * 24)
     sym_index = {}
     for idx, sym in enumerate(ordered, 1):
@@ -132,13 +371,16 @@ def build_custom_obj(machine, sections, symbols, relocs):
         grouped.setdefault(rel["target"], []).append(rel)
     rela_defs = []
     for target, rels in grouped.items():
-        rname = ".rela." + target
+        rname = (".rel." if use_rel else ".rela.") + target
         names[rname] = addsh(rname)
         payload = bytearray()
         for rel in rels:
             info = (sym_index[rel["sym"]] << 32) | rel["type"]
-            payload.extend(struct.pack("<QQq", rel["offset"], info,
-                                       rel.get("addend", 0)))
+            if use_rel:
+                payload.extend(struct.pack("<QQ", rel["offset"], info))
+            else:
+                payload.extend(struct.pack("<QQq", rel["offset"], info,
+                                           rel.get("addend", 0)))
         rela_defs.append((rname, target, bytes(payload)))
     shstr_off = len(blob)
     blob.extend(shstr)
@@ -175,8 +417,9 @@ def build_custom_obj(machine, sections, symbols, relocs):
         len(shstr), 0, 0, 1, 0))
     for rname, target, off, size in rela_off:
         shdrs.append(struct.pack(
-            "<IIQQQQIIQQ", names[rname], SHT_RELA, 0x40, 0, off, size,
-            symtab_idx, sec_index[target], 8, 24))
+            "<IIQQQQIIQQ", names[rname], SHT_REL if use_rel else SHT_RELA,
+            0x40, 0, off, size, symtab_idx, sec_index[target], 8,
+            16 if use_rel else 24))
     blob.extend(b"".join(shdrs))
     hdr = b"\x7fELF\x02\x01\x01" + b"\0" * 9 + struct.pack(
         "<HHIQQQIHHHHHH", 1, machine, 1, 0, 0, shoff, 0, 64, 0, 0, 64,
@@ -187,6 +430,9 @@ def build_custom_obj(machine, sections, symbols, relocs):
 
 def main():
     ensure_lang()
+    if QEMU_AARCH64 is None:
+        fail("qemu-aarch64-static/qemu-aarch64 is required for AArch64 "
+             "debug/unwind tests")
     cc = os.environ.get("CC", "cc")
     if shutil.which(cc) is None:
         print("SKIP: no C compiler")
@@ -636,12 +882,13 @@ def main():
         print("PASS: AArch64 lazy PLT binding structure/tags")
 
         # ---- 8. TLS impossible-case structured diagnostics ----
-        # TLSDESC in a static executable (no dynamic loader) is rejected cleanly.
+        # TLSDESC targeting a non-TLS symbol in a static executable is rejected cleanly.
         to = T.Obj()
         to.text = b"\x48\x8d\x05\x00\x00\x00\x00\xc3"
+        to.data = b"\x01\x00\x00\x00"
         to.sym("main", "text", 0, 8, "global", "func")
-        to.sym("tlsvar", "undef", 0, 0, "global", "object")
-        to.reloc("text", 3, "tlsvar", 34, -4)  # R_X86_64_GOTPC32_TLSDESC
+        to.sym("not_tls", "data", 0, 4, "global", "object")
+        to.reloc("text", 3, "not_tls", 34, -4)  # R_X86_64_GOTPC32_TLSDESC
         tobj = tmp / "tls_desc_static.o"
         tobj.write_bytes(to.build())
         res = run_cmd([LANG, "link", "--json", "-o", tmp / "tls.exe",
@@ -1318,6 +1565,582 @@ def main():
             fail(f"shared merged DT_VERNEEDNUM expected 2: {mshtags}")
         print("PASS: deterministic merging of multiple .gnu.version_d / _r "
               "(relocatable + shared)")
+
+        # ---- 19. SHT_REL input relocations with implicit addends ----
+        # x86-64 main loads a 32-bit value from .rodata with R_X86_64_PC32
+        # whose addend -4 lives in the instruction displacement field.
+        rel_text = b"\x8b\x05" + struct.pack("<i", -4) + b"\xc3"
+        rel_o = build_custom_obj(
+            62,
+            [{"name": ".text", "flags": SHF_ALLOC | SHF_EXECINSTR,
+              "data": rel_text, "align": 16},
+             {"name": ".rodata", "flags": SHF_ALLOC,
+              "data": struct.pack("<I", 42), "align": 8}],
+            [{"name": "main", "sec": ".text", "value": 0,
+              "size": len(rel_text), "bind": "global", "type": "func"},
+             {"name": "val", "sec": ".rodata", "value": 0, "size": 4,
+              "bind": "global", "type": "object"}],
+            [{"target": ".text", "offset": 2, "sym": "val",
+              "type": 2}],  # R_X86_64_PC32
+            rel_format="rel")
+        rel_path = tmp / "sht_rel.o"
+        rel_path.write_bytes(rel_o)
+        rel_exe = tmp / "sht_rel.exe"
+        run_cmd([LANG, "link", "-o", rel_exe, rel_path])
+        run_prog(rel_exe, 42)
+        print("PASS: x86-64 SHT_REL PC32 implicit addend linking")
+
+        # AArch64 SHT_REL with ABS64 implicit addend.
+        arm_rel_o = build_custom_obj(
+            183,
+            [{"name": ".text", "flags": SHF_ALLOC | SHF_EXECINSTR,
+              "data": b"\x1f\x20\x03\xd5" * 2, "align": 16},
+             {"name": ".data", "flags": SHF_ALLOC | SHF_WRITE,
+              "data": struct.pack("<QQ", 0, 0), "align": 8}],
+            [{"name": "main", "sec": ".text", "value": 0, "size": 8,
+              "bind": "global", "type": "func"},
+             {"name": "target", "sec": ".data", "value": 0, "size": 8,
+              "bind": "global", "type": "object"}],
+            [{"target": ".data", "offset": 0, "sym": "target",
+              "type": 257},  # R_AARCH64_ABS64
+             {"target": ".data", "offset": 8, "sym": "target",
+              "type": 257}],
+            rel_format="rel")
+        arm_rel_path = tmp / "arm_sht_rel.o"
+        arm_rel_path.write_bytes(arm_rel_o)
+        arm_rel_exe = tmp / "arm_sht_rel.exe"
+        run_cmd([LANG, "link", "-o", arm_rel_exe, arm_rel_path])
+        arm_rel_so = tmp / "arm_sht_rel.so"
+        run_cmd([LANG, "link", "--shared", "-o", arm_rel_so, arm_rel_path])
+        ar_data = [s for s in T.parse_elf(
+            arm_rel_so.read_bytes())["sections"] if s["name"] == ".data"][0]
+        raw = arm_rel_so.read_bytes()
+        ptr = struct.unpack_from("<Q", raw, ar_data["offset"])[0]
+        ptr2 = struct.unpack_from("<Q", raw, ar_data["offset"] + 8)[0]
+        if ptr == 0 or ptr != ptr2:
+            fail(f"AArch64 SHT_REL implicit addends wrong: {ptr:#x} {ptr2:#x}")
+        print("PASS: AArch64 SHT_REL ABS64 implicit addend linking")
+
+        # ---- 20. AArch64 R_AARCH64_LD64_GOTPAGE_LO15 ----
+        R_AARCH64_LD64_GOTPAGE_LO15 = 313
+        import test_arm64_link as A2  # noqa: E402
+        gp = A2.Arm64Obj()
+        # adrp x9, :got:dummy; ldr x10, [x9, #:gotpage_lo15:dummy]
+        # ldr x10, [x9, #:gotpage_lo15:val]; ldr w0, [x10]; ret
+        gp.text = struct.pack(
+            "<IIIII",
+            0x90000009,  # adrp x9, ...
+            0xF940012A,  # ldr x10, [x9, ...] (first GOT slot)
+            0xF940012A,  # ldr x10, [x9, ...] (second GOT slot)
+            0xB9400140,  # ldr w0, [x10]
+            0xD65F03C0)  # ret
+        gp.rodata = struct.pack("<I", 0) + struct.pack("<I", 42)
+        gp.sym("main", "text", 0, 20, "global", "func")
+        gp.sym("dummy", "rodata", 0, 4, "global", "object")
+        gp.sym("val", "rodata", 4, 4, "global", "object")
+        gp.reloc("text", 0, "dummy", A2.R_AARCH64_ADR_GOT_PAGE)
+        gp.reloc("text", 4, "dummy", R_AARCH64_LD64_GOTPAGE_LO15)
+        gp.reloc("text", 8, "val", R_AARCH64_LD64_GOTPAGE_LO15)
+        gp_o = tmp / "arm_gotpage.o"
+        gp_o.write_bytes(gp.build())
+        gp_exe = tmp / "arm_gotpage.exe"
+        run_cmd([LANG, "link", "-o", gp_exe, gp_o])
+        # QEMU execution check when available.
+        qemu = shutil.which("qemu-aarch64-static") or shutil.which(
+            "qemu-aarch64")
+        if qemu is not None:
+            qres = subprocess.run([qemu, str(gp_exe)], capture_output=True)
+            if qres.returncode != 42:
+                fail(f"LD64_GOTPAGE_LO15 qemu rc={qres.returncode} "
+                     f"stderr={qres.stderr!r}")
+        # Shared output carries section headers; verify the patched immediate
+        # fields encode consecutive GOT slot offsets from the GOT page base.
+        gp_so = tmp / "libarm_gotpage.so"
+        run_cmd([LANG, "link", "--shared", "-o", gp_so, gp_o])
+        gdata = gp_so.read_bytes()
+        ginfo = T.parse_elf(gdata)
+        gtext = [x for x in ginfo["sections"] if x["name"] == ".text"][0]
+        w = [struct.unpack_from("<I", gdata, gtext["offset"] + i * 4)[0]
+             for i in range(3)]
+        imm0 = (w[1] >> 10) & 0xfff
+        imm1 = (w[2] >> 10) & 0xfff
+        if imm1 != imm0 + 1:
+            fail(f"LD64_GOTPAGE_LO15 immediates not consecutive: "
+                 f"{imm0:#x} {imm1:#x}")
+        print("PASS: AArch64 R_AARCH64_LD64_GOTPAGE_LO15 static/shared")
+
+        # ---- 21. TLSDESC -> TLSLE relaxation in static executables ----
+        # x86-64: lea x@tlsdesc(%rip), %rax; call *x@tlscall(%rax); ret
+        # relaxes to: mov $tpoff, %rax; data16 nop; ret
+        tx = build_custom_obj(
+            62,
+            [{"name": ".text", "type": 1, "flags": 6, "align": 16,
+              "data": b"\x48\x8d\x05\x00\x00\x00\x00\xff\x10\xc3"},
+             {"name": ".tdata", "type": 1, "flags": 0x403, "align": 8,
+              "data": struct.pack("<Q", 0x1122334455667788)}],
+            [{"name": "main", "sec": ".text", "value": 0, "size": 10,
+              "bind": "global", "type": "func"},
+             {"name": "tvar", "sec": ".tdata", "value": 0, "size": 8,
+              "bind": "global", "type": "tls"}],
+            [{"target": ".text", "offset": 3, "sym": "tvar",
+              "type": 34, "addend": -4},
+             {"target": ".text", "offset": 7, "sym": "tvar",
+              "type": 35, "addend": 0}])
+        tx_o = tmp / "tlsdesc_relax_x64.o"
+        tx_o.write_bytes(tx)
+        tx_exe = tmp / "tlsdesc_relax_x64.exe"
+        run_cmd([LANG, "link", "-o", tx_exe, tx_o])
+        tx_data = tx_exe.read_bytes()
+        tx_info = T.parse_elf(tx_data)
+        tx_seg = [p for p in tx_info["phdrs"]
+                  if p["type"] == 1 and (p["flags"] & 1)][0]
+        tx_bytes = tx_data[tx_seg["offset"]:tx_seg["offset"] + tx_seg["filesz"]]
+        # Startup stub precedes user .text; find the relaxed mov $tpoff, %rax; data16 nop; ret
+        expected_x64 = b"\x48\xc7\xc0" + struct.pack("<i", -8) + b"\x66\x90\xc3"
+        if expected_x64 not in tx_bytes:
+            fail(f"x86-64 TLSDESC relaxation bytes {expected_x64.hex()} not found in RX segment")
+
+        # AArch64: adrp/ldr/add/blr relaxes to nop/nop/movz/movk
+        ta = build_custom_obj(
+            183,
+            [{"name": ".text", "type": 1, "flags": 6, "align": 16,
+              "data": struct.pack(
+                  "<IIIII",
+                  0x90000000,  # adrp x0, ...
+                  0xf9400001,  # ldr x1, [x0, ...]
+                  0x91000000,  # add x0, x0, ...
+                  0xd63f0020,  # blr x1
+                  0xd65f03c0,  # ret
+              )},
+             {"name": ".tdata", "type": 1, "flags": 0x403, "align": 8,
+              "data": struct.pack("<Q", 0x1122334455667788)}],
+            [{"name": "main", "sec": ".text", "value": 0, "size": 20,
+              "bind": "global", "type": "func"},
+             {"name": "tvar", "sec": ".tdata", "value": 0, "size": 8,
+              "bind": "global", "type": "tls"}],
+            [{"target": ".text", "offset": 0, "sym": "tvar",
+              "type": 562, "addend": 0},
+             {"target": ".text", "offset": 4, "sym": "tvar",
+              "type": 563, "addend": 0},
+             {"target": ".text", "offset": 8, "sym": "tvar",
+              "type": 564, "addend": 0},
+             {"target": ".text", "offset": 12, "sym": "tvar",
+              "type": 569, "addend": 0}])
+        ta_o = tmp / "tlsdesc_relax_a64.o"
+        ta_o.write_bytes(ta)
+        ta_exe = tmp / "tlsdesc_relax_a64.exe"
+        run_cmd([LANG, "link", "-o", ta_exe, ta_o])
+        ta_data = ta_exe.read_bytes()
+        ta_info = T.parse_elf(ta_data)
+        ta_seg = [p for p in ta_info["phdrs"]
+                  if p["type"] == 1 and (p["flags"] & 1)][0]
+        ta_bytes = ta_data[ta_seg["offset"]:ta_seg["offset"] + ta_seg["filesz"]]
+        expected_a64 = struct.pack(
+            "<IIIII",
+            0xd503201f,                 # nop
+            0xd503201f,                 # nop
+            0xd2a00000 | (0 << 5),      # movz x0, #0, lsl #16
+            0xf2800000 | (0 << 5),      # movk x0, #0
+            0xd65f03c0,                 # ret
+        )
+        if expected_a64 not in ta_bytes:
+            fail(f"AArch64 TLSDESC relaxation sequence not found in RX segment")
+        print("PASS: x86-64 and AArch64 TLSDESC -> TLSLE static relaxation")
+
+        # ---- 22. DT_INIT_ARRAY / DT_FINI_ARRAY in shared/dynamic outputs ----
+        cc = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
+        if cc is not None:
+            init_c = tmp / "init_fini.c"
+            init_c.write_text(
+                "static int g_val = 0;\n"
+                "__attribute__((constructor)) static void my_ctor(void) { g_val = 77; }\n"
+                "__attribute__((destructor)) static void my_dtor(void) { g_val = 0; }\n"
+                "int get_init_val(void) { return g_val; }\n"
+            )
+            init_o = tmp / "init_fini.o"
+            run_cmd([cc, "-c", "-fPIC", "-O1", "-fno-stack-protector",
+                     "-ffunction-sections", str(init_c), "-o", init_o])
+            init_so = tmp / "libinit_fini.so"
+            run_cmd([LANG, "link", "--shared", "--gc-sections",
+                     "-o", init_so, init_o])
+            idata = init_so.read_bytes()
+            iinfo, idyn = parse_dynamic_tags(idata)
+            inames = {s["name"] for s in iinfo["sections"]}
+            if ".init_array" not in inames or ".fini_array" not in inames:
+                fail(f"Missing .init_array/.fini_array in shared lib: {inames}")
+            # DT_INIT_ARRAY=25, DT_FINI_ARRAY=26, DT_INIT_ARRAYSZ=27, DT_FINI_ARRAYSZ=28
+            for tag in (25, 26, 27, 28):
+                if tag not in idyn or idyn[tag] == 0:
+                    fail(f"Missing dynamic tag {tag} in shared lib: {idyn}")
+            # Actually dlopen() the shared library and verify constructor ran!
+            import ctypes
+            lib = ctypes.CDLL(str(init_so))
+            lib.get_init_val.restype = ctypes.c_int
+            got = lib.get_init_val()
+            if got != 77:
+                fail(f"Shared library constructor did not run: got {got}")
+            print("PASS: DT_INIT_ARRAY / DT_FINI_ARRAY shared emission and execution")
+
+            # ---- 23. --gc-sections and --icf on --shared + R_X86_64_PC64 ICF ----
+            gc_c = tmp / "shared_gc_icf.c"
+            gc_c.write_text(
+                "static int dead_helper(int x) { return x * 13 + 7; }\n"
+                "__attribute__((visibility(\"hidden\"))) int dead_hidden(int x) { return dead_helper(x) + 1; }\n"
+                "int dup_a(int x) { return x + 42; }\n"
+                "int dup_b(int x) { return x + 42; }\n"
+                "int live_entry(int x) { return dup_a(x) + dup_b(x); }\n"
+            )
+            gc_o = tmp / "shared_gc_icf.o"
+            run_cmd([cc, "-c", "-fPIC", "-O1", "-fno-stack-protector",
+                     "-ffunction-sections", str(gc_c), "-o", gc_o])
+            so_plain = tmp / "libplain.so"
+            so_gc_icf = tmp / "libgc_icf.so"
+            run_cmd([LANG, "link", "--shared", "-o", so_plain, gc_o])
+            run_cmd([LANG, "link", "--shared", "--gc-sections", "--icf",
+                     "-o", so_gc_icf, gc_o])
+            p_info = T.parse_elf(so_plain.read_bytes())
+            g_info = T.parse_elf(so_gc_icf.read_bytes())
+            p_text = [s for s in p_info["sections"] if s["name"] == ".text"][0]
+            g_text = [s for s in g_info["sections"] if s["name"] == ".text"][0]
+            if g_text["size"] >= p_text["size"]:
+                fail(f"Shared --gc-sections --icf did not shrink .text: "
+                     f"{g_text['size']} vs {p_text['size']}")
+            # Verify dup_a and dup_b folded to the same address and execute!
+            lib2 = ctypes.CDLL(str(so_gc_icf))
+            addr_a = ctypes.cast(lib2.dup_a, ctypes.c_void_p).value
+            addr_b = ctypes.cast(lib2.dup_b, ctypes.c_void_p).value
+            if addr_a != addr_b:
+                fail(f"Shared --icf did not fold dup_a/dup_b: "
+                     f"{addr_a:#x} vs {addr_b:#x}")
+            lib2.live_entry.argtypes = [ctypes.c_int]
+            lib2.live_entry.restype = ctypes.c_int
+            if lib2.live_entry(5) != 94:
+                fail(f"Shared GC+ICF lib returned wrong value: {lib2.live_entry(5)}")
+
+            # Verify R_X86_64_PC64 (type 24) is accepted by ICF.
+            pc64_o1 = T.Obj()
+            pc64_o1.text = b"\x48\xb8" + b"\x00" * 8 + b"\xc3"
+            pc64_o1.rodata = b"hello\0"
+            pc64_o1.sym("main", "text", 0, 11, "global", "func")
+            pc64_o1.sym("s0", "rodata", 0, 6, "global", "object")
+            pc64_o1.reloc("text", 2, "s0", 24, 0)  # R_X86_64_PC64
+            pc64_o2 = T.Obj()
+            pc64_o2.text = b"\x48\xb8" + b"\x00" * 8 + b"\xc3"
+            pc64_o2.sym("dup_pc64", "text", 0, 11, "global", "func")
+            pc64_o2.sym("s0", "undef", 0, 0, "global", "object")
+            pc64_o2.reloc("text", 2, "s0", 24, 0)  # R_X86_64_PC64
+            p1 = tmp / "pc64_1.o"
+            p2 = tmp / "pc64_2.o"
+            p1.write_bytes(pc64_o1.build())
+            p2.write_bytes(pc64_o2.build())
+            e_no = tmp / "pc64_no.exe"
+            e_icf = tmp / "pc64_icf.exe"
+            run_cmd([LANG, "link", "-o", e_no, p1, p2])
+            run_cmd([LANG, "link", "--icf", "-o", e_icf, p1, p2])
+            t_no = [p for p in T.parse_elf(e_no.read_bytes())["phdrs"]
+                    if p["type"] == 1 and (p["flags"] & 1)][0]["filesz"]
+            t_icf = [p for p in T.parse_elf(e_icf.read_bytes())["phdrs"]
+                     if p["type"] == 1 and (p["flags"] & 1)][0]["filesz"]
+            if t_icf >= t_no:
+                fail(f"ICF did not fold R_X86_64_PC64 sections: {t_icf} vs {t_no}")
+            print("PASS: --gc-sections / --icf on --shared and R_X86_64_PC64 ICF")
+
+        # ---- 23b. IFUNC and unsupported-relocation diagnostics on both arches ----
+        for machine, label, badtype in (
+            (62, "x86_64", 99),
+            (183, "aarch64", 999),
+        ):
+            ifunc_obj = build_custom_obj(
+                machine,
+                [{"name": ".text", "flags": 0x6, "data": b"\xc3", "align": 16}],
+                [{"name": "main", "sec": ".text", "value": 0, "size": 1,
+                  "bind": "global", "type": "func"},
+                 {"name": "resolver", "sec": ".text", "value": 0, "size": 1,
+                  "bind": "global", "type": "ifunc"}],
+                [])
+            ip = tmp / f"{label}_ifunc.o"
+            ip.write_bytes(ifunc_obj)
+            res = run_cmd([LANG, "link", "--json", "-o", tmp / "ifunc_out",
+                           ip], expect=None)
+            if res.returncode == 0 or "STT_GNU_IFUNC" not in res.stdout:
+                fail(f"{label} STT_GNU_IFUNC diagnostic wrong: rc="
+                     f"{res.returncode} out={res.stdout!r} err={res.stderr!r}")
+            if (tmp / "ifunc_out").exists():
+                fail(f"{label} IFUNC link created output")
+            badrel_obj = build_custom_obj(
+                machine,
+                [{"name": ".text", "flags": 0x6, "data": b"\x00" * 8,
+                  "align": 16}],
+                [{"name": "main", "sec": ".text", "value": 0, "size": 8,
+                  "bind": "global", "type": "func"}],
+                [{"target": ".text", "offset": 0, "sym": "main",
+                  "type": badtype}])
+            bp = tmp / f"{label}_badrel.o"
+            bp.write_bytes(badrel_obj)
+            res = run_cmd([LANG, "link", "--json", "-o",
+                           tmp / f"{label}_badrel_out", bp], expect=None)
+            if res.returncode == 0 or \
+                    "unsupported relocation" not in res.stdout or \
+                    f"type {badtype}" not in res.stdout:
+                fail(f"{label} unsupported relocation diagnostic wrong: "
+                     f"rc={res.returncode} out={res.stdout!r} "
+                     f"err={res.stderr!r}")
+            if (tmp / f"{label}_badrel_out").exists():
+                fail(f"{label} unsupported relocation created output")
+        print("PASS: IFUNC and unsupported relocation fail-loud diagnostics")
+
+        # ---- 24. Debug/unwind metadata across backends/link modes ----
+        hello_lore = ROOT / "tests" / "conformance" / "hello.lore"
+        raw_backends = (
+            ("direct", ["--backend=direct"], "x86_64"),
+            ("fast", ["--backend=fast"], "x86_64"),
+            ("arm64", ["--backend=arm64"], "aarch64"),
+            ("fast-arm64", ["--backend=fast", "--target=aarch64"],
+             "aarch64"),
+        )
+        # Minimal freestanding runtime stubs so LLVM clang objects can be
+        # linked by the built-in linker for metadata-mode validation.
+        stub_c = tmp / "llvm_rt_stub.c"
+        stub_c.write_text(
+            "#include <stddef.h>\n"
+            "void *lang_rt_alloc(size_t n){(void)n;return 0;}\n"
+            "void lang_rt_free(void *p){(void)p;}\n"
+            "void lang_rt_trap(const char *c,const char *m){(void)c;"
+            "(void)m;for(;;){}}\n"
+            "void lang_rt_frame_push(const void *f){(void)f;}\n"
+            "void lang_rt_frame_pop(void){}\n")
+        clang = shutil.which("clang")
+        if clang is None:
+            fail("clang is required for LLVM backend metadata tests")
+        stub_x86 = tmp / "llvm_rt_stub_x86.o"
+        run_cmd([clang, "-c", "-ffreestanding", "-fno-pie",
+                 "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+                 "-O0", str(stub_c), "-o", str(stub_x86)])
+        stub_arm = tmp / "llvm_rt_stub_arm.o"
+        run_cmd([clang, "--target=aarch64-linux-gnu", "-c",
+                 "-ffreestanding", "-fno-pie",
+                 "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+                 "-O0", str(stub_c), "-o", str(stub_arm)])
+        libc_candidates = (
+            "/usr/lib/libc.so.6", "/usr/lib64/libc.so.6",
+            "/lib/x86_64-linux-gnu/libc.so.6", "/lib64/libc.so.6")
+        libc_path = next((p for p in libc_candidates
+                          if Path(p).exists()), None)
+        if libc_path is None:
+            fail("a system x86-64 libc.so.6 is required for dynamic "
+                 "debug/unwind execution tests")
+        all_backends = list(raw_backends) + [
+            ("llvm", ["--backend=llvm"], "x86_64"),
+            ("llvm-arm64", ["--backend=llvm", "--target=aarch64"],
+             "aarch64"),
+        ]
+        for name, args, arch in all_backends:
+            dobj = tmp / f"dbg_{name}.o"
+            run_cmd([LANG, "build", *args, "--emit=obj", hello_lore,
+                     "-o", dobj])
+            obj_bytes = dobj.read_bytes()
+            oinfo = check_eh_hdr_sections(obj_bytes, f"{name}/object", False)
+            onames = {sec["name"] for sec in oinfo["sections"]}
+            for need in (".debug_line", ".debug_info", ".debug_abbrev",
+                         ".debug_str", ".eh_frame", ".rela.debug_line",
+                         ".rela.debug_info", ".rela.eh_frame"):
+                if need not in onames:
+                    fail(f"{name} ET_REL missing {need}: {sorted(onames)}")
+            check_eh_tools(dobj, f"{name}/object", False)
+            link_inputs = [str(dobj)]
+            if name.startswith("llvm"):
+                link_inputs.append(str(stub_x86 if arch == "x86_64"
+                                       else stub_arm))
+            # static linked executable
+            dstatic = tmp / f"dbg_{name}.static"
+            run_cmd([LANG, "link", "-o", dstatic, *link_inputs])
+            dstatic.chmod(0o755)
+            check_eh_hdr_sections(dstatic.read_bytes(),
+                                  f"{name}/static", True)
+            check_eh_tools(dstatic, f"{name}/static", True)
+            if arch == "x86_64":
+                run_prog(dstatic, 0)
+            else:
+                run_cmd([QEMU_AARCH64, str(dstatic)])
+            # PIE linked executable
+            dpie = tmp / f"dbg_{name}.pie"
+            run_cmd([LANG, "link", "--pie", "-o", dpie, *link_inputs])
+            dpie.chmod(0o755)
+            check_eh_hdr_sections(dpie.read_bytes(), f"{name}/pie", True)
+            check_eh_tools(dpie, f"{name}/pie", True)
+            if arch == "x86_64":
+                run_prog(dpie, 0)
+            else:
+                run_cmd([QEMU_AARCH64, str(dpie)])
+            # shared object
+            dso = tmp / f"dbg_{name}.so"
+            run_cmd([LANG, "link", "--shared", "-o", dso, *link_inputs])
+            check_eh_hdr_sections(dso.read_bytes(), f"{name}/shared", True)
+            check_eh_tools(dso, f"{name}/shared", True)
+            if arch == "x86_64":
+                import ctypes
+                lib = ctypes.CDLL(str(dso))
+                if lib.main() != 0:
+                    fail(f"{name}/shared: loaded main returned nonzero")
+            # dynamic executable and dynamic PIE
+            dyn_inputs = list(link_inputs)
+            if arch == "x86_64":
+                dyn_inputs.append(libc_path)
+                dyn_needed = []
+            else:
+                dyn_needed = ["--needed", "libc.so.6"]
+            ddy = tmp / f"dbg_{name}.dyn"
+            run_cmd([LANG, "link", "--dynamic", *dyn_needed, "-o", ddy,
+                     *dyn_inputs])
+            ddy.chmod(0o755)
+            check_eh_hdr_sections(ddy.read_bytes(), f"{name}/dynamic", True)
+            check_eh_tools(ddy, f"{name}/dynamic", True)
+            if arch == "x86_64":
+                run_prog(ddy, 0)
+            ddyp = tmp / f"dbg_{name}.dynpie"
+            run_cmd([LANG, "link", "--dynamic-pie", *dyn_needed, "-o",
+                     ddyp, *dyn_inputs])
+            ddyp.chmod(0o755)
+            check_eh_hdr_sections(ddyp.read_bytes(),
+                                  f"{name}/dynamic-pie", True)
+            check_eh_tools(ddyp, f"{name}/dynamic-pie", True)
+            if arch == "x86_64":
+                run_prog(ddyp, 0)
+            # relocatable output and round-trip
+            drel = tmp / f"dbg_{name}.rel.o"
+            run_cmd([LANG, "link", "--relocatable", "-o", drel, *link_inputs])
+            rinfo = check_eh_hdr_sections(drel.read_bytes(),
+                                          f"{name}/relocatable", False)
+            if rinfo["type"] != 1:
+                fail(f"{name} relocatable debug output is not ET_REL")
+            rnames = {sec["name"] for sec in rinfo["sections"]}
+            for need in (".debug_line", ".debug_info", ".debug_abbrev",
+                         ".debug_str", ".eh_frame", ".rela.debug_line",
+                         ".rela.debug_info", ".rela.eh_frame"):
+                if need not in rnames:
+                    fail(f"{name} relocatable debug output missing {need}: "
+                         f"{sorted(rnames)}")
+            for sec in rinfo["sections"]:
+                if (sec["name"].startswith(".debug_") or
+                        sec["name"] in (".eh_frame",)):
+                    if sec["flags"] & 2:
+                        fail(f"{name} debug section {sec['name']} unexpectedly "
+                             f"allocated")
+            check_eh_tools(drel, f"{name}/relocatable", False)
+            drel_exe = tmp / f"dbg_{name}_rel.exe"
+            run_cmd([LANG, "link", "-o", drel_exe, str(drel)])
+            drel_exe.chmod(0o755)
+            check_eh_hdr_sections(drel_exe.read_bytes(),
+                                  f"{name}/relocatable-relink", True)
+            check_eh_tools(drel_exe, f"{name}/relocatable-relink", True)
+            if arch == "x86_64":
+                run_prog(drel_exe, 0)
+            else:
+                run_cmd([QEMU_AARCH64, str(drel_exe)])
+            # fast x86-64 also emits non-empty .debug_loc for pinned locals
+            if name == "fast":
+                loc_src = tmp / "dbg_fast_loc.lore"
+                loc_src.write_text("""fn add(a: i32, b: i32) -> i32 {
+  return a + b;
+}
+fn main() -> i32 {
+  i32 a = 1;
+  i32 b = 2;
+  i32 c = 3;
+  i32 d = 4;
+  i32 e = 5;
+  i32 f = 6;
+  while a < 10 {
+    a = add(a, 1);
+    b = add(b, 2);
+    c = add(c, 3);
+    d = add(d, 4);
+    e = add(e, 5);
+    f = add(f, 6);
+  }
+  return a + b + c + d + e + f - 210;
+}
+""")
+                floc = tmp / "dbg_fast_loc.o"
+                run_cmd([LANG, "build", "--backend=fast", "--emit=obj",
+                         loc_src, "-o", floc])
+                fl_info = T.parse_elf(floc.read_bytes())
+                fl_by = {sec["name"]: sec for sec in fl_info["sections"]}
+                if fl_by.get(".debug_loc", {}).get("size", 0) <= 0 or \
+                        ".rela.debug_loc" not in fl_by:
+                    fail("fast object missing non-empty .debug_loc/"
+                         ".rela.debug_loc")
+                for mode, link_flags in (
+                        ("static", []), ("pie", ["--pie"]),
+                        ("shared", ["--shared"]),
+                        ("dynamic", ["--dynamic"]),
+                        ("dynamic-pie", ["--dynamic-pie"]),
+                        ("relocatable", ["--relocatable"])):
+                    out = tmp / f"dbg_fast_loc.{mode}"
+                    extra = [libc_path] if mode in ("dynamic",
+                                                    "dynamic-pie") else []
+                    run_cmd([LANG, "link", *link_flags, "-o", out, floc,
+                             *extra])
+                    loc_expected = mode != "relocatable"
+                    check_eh_hdr_sections(out.read_bytes(),
+                                          f"fast-loc/{mode}", loc_expected)
+                    linfo = T.parse_elf(out.read_bytes())
+                    lby = {sec["name"]: sec for sec in linfo["sections"]}
+                    if lby.get(".debug_loc", {}).get("size", 0) <= 0:
+                        fail(f"fast-loc/{mode}: missing merged .debug_loc")
+                floc_dump = run_cmd(["readelf", "--debug-dump=loc", str(floc)])
+                for marker in ("DW_OP_reg10", "DW_OP_reg11", "DW_OP_fbreg"):
+                    if marker not in floc_dump.stdout:
+                        fail(f"fast .debug_loc missing {marker}")
+        print("PASS: DWARF/unwind metadata across backends "
+              "(static/PIE/shared/dynamic/dynamic-pie/relocatable + tools)")
+
+        # Fail-closed diagnostics for unsupported/unresolved debug relocations.
+        bad_debug = build_custom_obj(
+            62,
+            [{"name": ".text", "flags": 0x6, "data": b"\x31\xc0\xc3",
+              "align": 16},
+             {"name": ".debug_info", "flags": 0, "data": b"\0" * 8,
+              "align": 1}],
+            [{"name": "main", "sec": ".text", "value": 0, "size": 3,
+              "bind": "global", "type": "func"}],
+            [{"target": ".debug_info", "offset": 0, "sym": "main",
+              "type": 99}])
+        badp = tmp / "bad_debug_reloc.o"
+        badp.write_bytes(bad_debug)
+        res = run_cmd([LANG, "link", "--json", "-o", tmp / "bad_debug_out",
+                       badp], expect=None)
+        if res.returncode == 0 or '"code":-5' not in res.stdout or \
+                "unsupported relocation type in debug/unwind section" \
+                not in res.stdout:
+            fail(f"unsupported debug reloc diagnostic wrong: rc="
+                 f"{res.returncode} out={res.stdout!r} err={res.stderr!r}")
+        if (tmp / "bad_debug_out").exists():
+            fail("unsupported debug relocation created output")
+        undef_debug = build_custom_obj(
+            62,
+            [{"name": ".text", "flags": 0x6, "data": b"\x31\xc0\xc3",
+              "align": 16},
+             {"name": ".debug_info", "flags": 0, "data": b"\0" * 8,
+              "align": 1}],
+            [{"name": "main", "sec": ".text", "value": 0, "size": 3,
+              "bind": "global", "type": "func"},
+             {"name": "ghost_debug", "sec": "undef", "value": 0, "size": 0,
+              "bind": "global", "type": "object"}],
+            [{"target": ".debug_info", "offset": 0, "sym": "ghost_debug",
+              "type": 1}])
+        undefp = tmp / "undef_debug_reloc.o"
+        undefp.write_bytes(undef_debug)
+        res = run_cmd([LANG, "link", "--json", "-o",
+                       tmp / "undef_debug_out", undefp], expect=None)
+        if res.returncode == 0 or '"code":-6' not in res.stdout or \
+                "ghost_debug" not in res.stdout:
+            fail(f"unresolved debug reloc diagnostic wrong: rc="
+                 f"{res.returncode} out={res.stdout!r} err={res.stderr!r}")
+        if (tmp / "undef_debug_out").exists():
+            fail("unresolved debug relocation created output")
+        print("PASS: fail-closed unsupported/unresolved debug reloc "
+              "diagnostics")
 
         print("ALL LINKER GAP TESTS PASSED")
     finally:

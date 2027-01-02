@@ -1,0 +1,41 @@
+{
+  "diagnostics": [],
+  "kind": "safety-status-report",
+  "ok": true,
+  "report": "safety-status",
+  "schema_version": 1,
+  "sources": [
+    {
+      "path": "tests/cli/fixtures/reports/safety-audit.json",
+      "role": "primary",
+      "schema_version": 1,
+      "sha256": "2de7cf8908f1f77861516933d379a8e3cd45513cc20558e97d992997685001d4",
+      "source_kind": "audit"
+    },
+    {
+      "path": "tests/cli/fixtures/reports/waivers.json",
+      "role": "waivers",
+      "schema_version": null,
+      "sha256": "56136825a177bbcd32d6f63d37db8c84942ccca2751cada868bb745ff8c54e08",
+      "source_kind": "waivers"
+    }
+  ],
+  "summary": {
+    "attached_waivers": {
+      "count": 1,
+      "ids": [
+        "fn.a.requires.0"
+      ]
+    },
+    "audit_ok": true,
+    "diagnostic_count": 0,
+    "extern": 1,
+    "policy_allow_unproved_unchecked": false,
+    "policy_require_justifications": true,
+    "policy_violation_count": 0,
+    "policy_waiver_budget": -1,
+    "raw_ptr": 0,
+    "unchecked": 2,
+    "waivers": 1
+  }
+}

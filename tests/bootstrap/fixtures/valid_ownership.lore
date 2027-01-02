@@ -1,0 +1,17 @@
+fn take(move x: i32) {}
+fn make() -> i32 {
+  return 2;
+}
+fn main() -> i32 {
+  i32 x = 1;
+  take(move x);
+  x = make();
+  view i32 shared = &x;
+  i32 seen = *shared;
+  i32 z = 3;
+  view mut i32 exclusive = &mut z;
+  *exclusive = *exclusive + seen;
+  linear i32 ticket = 1;
+  defer { take(move ticket); }
+  return *exclusive;
+}

@@ -1,0 +1,9 @@
+lang own - ownership, origin, and linearity check
+
+usage: lang own [--json] <file>
+
+options:
+  --json       print schema_version 1 JSON on stdout
+  --help, -h   show this help
+
+exit codes: 0 success, 1 ownership failure, 2 usage error

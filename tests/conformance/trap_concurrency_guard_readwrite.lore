@@ -1,0 +1,7 @@
+// expect-trap: R0006
+fn main() -> i32 {
+  rwlock[i32] rw = rwlock_new[i32](1);
+  RwLockGuard[i32] g = rwlock_read_guard(rw);
+  bool ok = rwlock_guard_set(g, 2);
+  return 0;
+}

@@ -1,0 +1,5 @@
+fn main() -> i32 {
+  i32 x = 7;
+  i32 y = 0;
+  return x / y;
+}

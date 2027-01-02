@@ -1,0 +1,6 @@
+// test: drop-typed aggregate field requires explicit move for place args
+// expect-error: E0200
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+struct Outer { a: S }
+fn f() { S s = S(1); Outer o = Outer(s); }

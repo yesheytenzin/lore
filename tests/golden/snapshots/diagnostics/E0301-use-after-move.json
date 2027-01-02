@@ -1,0 +1,1 @@
+{"schema_version":1,"ok":false,"files_total":1,"files_checked":1,"files_cached":0,"diagnostics":[{"code":"E0301","message":"use of moved value 'p'","file":"<ROOT>/tests/golden/fixtures/diagnostics/use_after_move.lore","line":5,"column":9,"end_line":5,"end_column":10,"severity":"error"}]}

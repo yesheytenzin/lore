@@ -1,0 +1,7 @@
+// test: function value signature mismatch is E0200
+// expect-error: E0200
+fn f(x: i32) -> i32 { return x; }
+fn main() -> i32 {
+  fn(str) -> str g = f;
+  return 0;
+}

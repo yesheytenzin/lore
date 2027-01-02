@@ -19,6 +19,9 @@ governed by `diagnostics.md`.
   iteration or recursive call).
 - Loop contracts attach to `while`/`for`/`loop` statements (grammar
   extension planned with the feature) using the same clause keywords.
+  Function-level `requires`/`ensures`/`invariant`/`decreases` clauses are
+  implemented in the parser/checker and all execution engines; loop-level
+  clauses remain planned.
 - Contract expressions MUST be pure expressions following `§04.10` (no
   mutation, no side-effecting calls, no `unchecked` blocks); they may refer
   to parameters, `result`, immutable globals/constants, and prior bindings as
@@ -31,10 +34,12 @@ governed by `diagnostics.md`.
 - Recursive functions with `decreases` must have the measure checked on every
   recursive call; missing/provably non-decreasing measure is a verification
   diagnostic (reserved code; register with feature). Currently the measure is
-  typechecked and checked non-negative at runtime on entry; strict
-  call-to-call decrease checking remains planned. Termination is not inferred
-  without `decreases` (loops/recursion may run forever unless a contract
-  requires termination).
+  typechecked, checked non-negative at runtime on entry, and `lang verify`
+  emits a `decreases` obligation that is `proved` when the measure is
+  statically non-negative under the entry assumptions, `failed` when known
+  negative, and `runtime-checked` otherwise; strict call-to-call decrease
+  checking remains planned. Termination is not inferred without `decreases`
+  (loops/recursion may run forever unless a contract requires termination).
 
 ## §13.2 Semantics: runtime checks vs static proof
 
@@ -69,6 +74,15 @@ governed by `diagnostics.md`.
   discharge callee `requires` or keep a runtime check when calling). The
   verifier checks that a caller can prove the callee's precondition when the
   caller is in a verified module, otherwise inserts a runtime check.
+- Implementation status: `lang verify` emits deterministic call-site
+  `requires` obligations (`fn.<caller>.call.<callee>.<call_ordinal>.requires.<clause_ordinal>`)
+  by substituting actual argument expressions for callee parameters. Callee
+  `ensures` clauses are propagated as assumption facts for direct call
+  bindings (`let`-style local declaration) and direct call returns, so caller
+  postconditions can use the callee result contract. This is a bounded local
+  same-module analysis; it does not yet model behavior for calls through
+  function values, trait dispatch, externs, or cross-module summaries, and it
+  does not analyze callee side effects on caller variables.
 - Provision for tests: `provide` can mark deterministic services available
   to a function/test body (`§06.13`); contract failures are testable with
   `// expect-trap: R0004`.
@@ -90,10 +104,15 @@ governed by `diagnostics.md`.
   for SMT. Conversely, arithmetic producing a `Base` requires re-checking to
   produce the refined type.
 - Predicates are local predicate-level refinements (no general dependent
-  types, no quantifiers initially); unsupported predicate forms are rejected
-  with a clear diagnostic (reserved code). Predicate evaluation MUST be pure
-  and total within its domain; division by zero/overflow in a predicate is a
-  verification error, not runtime UB.
+  types, no quantifiers initially); unsupported or malformed predicate forms
+  are rejected with registered diagnostic `E0353` and an `unproved`
+  obligation (never silently proved). Predicate evaluation MUST be pure and
+  total within its domain; constant division/modulo by zero, constant
+  arithmetic overflow at the declared integer width, and out-of-range
+  constant shifts in a predicate are
+  `E0353` verification errors, not runtime UB. Potential non-constant
+  overflow/division-by-zero in a predicate remains `runtime-checked` rather
+  than statically assumed total.
 - Refinement type identity: the name is distinct from `Base` for type
   checking at boundaries (no implicit widening without an explicit `as`
   checked against the predicate); representation layout is that of `Base`.
@@ -110,7 +129,10 @@ governed by `diagnostics.md`.
   order) and tested.
 - Obligation records include: ID, kind, source span, normalized expression/
   formula, assumptions (in-scope facts/refinements/contracts), expected
-  status, and links to the consuming check/elision.
+  status, and links to the consuming check/elision. The production JSON
+  record emits `id`, `kind`, `status`, `subject`, `file`, `line`, `column`,
+  `message`, normalized `formula`, `solver` method, deterministic `receipt`
+  (`solver=verify-v1;method=<method>;verdict=<status>`), and `waiver_reason`.
 - Statuses: `proved` (discharged statically), `runtime-checked` (kept as
   runtime check, valid in non-verified modules), `unproved` (failed proof and
   not runtime-checked or disallowed by module policy), `waived` (explicit
@@ -118,12 +140,30 @@ governed by `diagnostics.md`.
   `lang verify --list`/JSON (`§13.8`, `08-errors.md` §08.4 schema v1).
 - Obligations are generated for: each function `requires` (assumed at entry),
   each `ensures` (checked at exits), loop `invariant`/`decreases`, refinement
-  construction/boundaries, `unchecked` preconditions/invariants, and
-  optimizer check-elision sites (bounds/overflow/casts). Memoization key is
-  obligation ID + solver/version + relevant assumption hash.
+  construction/boundaries, `unchecked` preconditions/invariants (including
+  `unchecked impl` opt-ins), and optimizer check-elision sites
+  (bounds/overflow/casts). `unchecked` block obligations have stable IDs
+  `fn.<fn>.unchecked.<ordinal>` and report `runtime-checked` when undecided;
+  `unchecked impl` obligations have stable IDs
+  `impl.<Trait>.<Type>.unchecked.0` and report `proved`/`failed`/`unproved`
+  (an undecided or missing impl precondition requires a waiver). Memoization
+  key is obligation ID + solver/version + relevant assumption hash.
 
 ## §13.5 Solver
 
+- Implementation status: current `lang verify` discharges obligations with a
+  deterministic bounded in-process solver and reports
+  proved/runtime-checked/unproved/failed/waived obligations. The solver
+  combines interval/constant evaluation, boolean DNF splitting (bounded
+  branches/literals), and exact integer linear Fourier-Motzkin refutation
+  over bounded variable/constraint sets (documented limits: 12 variables,
+  160 constraints, 24 branches, 48 literals per branch). This handles linear
+  inequalities/equalities, conjunctions/disjunctions/negation, constants,
+  boolean equality, and `!=` splitting. Exceeding a bound or leaving the
+  fragment yields `runtime-checked`/`unproved`, never `proved`; syntactically
+  unsupported or malformed formulas emit `E0353`. The Z3/SMT backend, proof
+  cache, non-linear arithmetic, float/array/record theory, and general
+  infinite-state verification remain planned, not yet wired into the CLI.
 - The default static prover is Z3 (SMT-LIB2-compatible interface) over
   decidable fragments: linear arithmetic, booleans, bit-vectors (bounded
   widths), simple arrays/records as needed for local predicates. Other
@@ -150,23 +190,54 @@ governed by `diagnostics.md`.
 
 - Waivers live in a project-controlled registry `build/verify/waivers.json`
   (generated/updated by tooling, human-reviewable) plus source-level
-  `// invariant: ...` annotations and `requires` on `unchecked` blocks
-  (`§07.10`).
+  `// invariant: ...` annotations and `requires` on `unchecked` blocks and
+  `unchecked impl` opt-ins (`§07.10`). Implementation status: `lang verify
+  --waivers FILE` accepts a JSON mapping of obligation ID to justification,
+  including `fn.<fn>.unchecked.<n>` and
+  `impl.<Trait>.<Type>.unchecked.0` IDs (fixtures:
+  `tests/verify/waivers.json`, `tests/verify/unchecked_waivers.json`,
+  malformed input fails loudly with exit 2); automatic registry generation
+  remains planned.
 - A waiver entry MUST include: obligation/`unchecked` site ID, file/span,
   reason string, justification (discharged precondition, tested invariant
   reference/test name, or explicit policy waiver), author/change reference
   when tooling supports it, and expiry/review metadata if policy requires.
-- `lang audit` lists every `unchecked` block and waiver, fails (exit `1`) on
-  missing justifications, and reports diffs in waiver count. The
-  `allow_unproved_unchecked` policy setting is off by default; enabling it
-  requires explicit project config and is reported in JSON output as
+  Implemented JSON shape is a map from exact ID to a non-empty reason string
+  (shared loader in `src/tools/waiver.c`); malformed JSON, duplicate keys,
+  empty reasons, and blanket/wildcard IDs (`*`, `all`, `unchecked.*`, etc.)
+  fail closed. Both `lang verify --waivers FILE` and `lang audit --waivers
+  FILE` bind every entry to an actual obligation/site/API; unknown or stale
+  IDs fail with registered diagnostic `E0346` (verify exit `1`, malformed
+  registry exit `2`). Waivers bind exact IDs, so there is no blanket waiver.
+  Applied waivers produce status `waived`, preserve obligation ID/site and
+  formula, emit `waiver_reason`, and carry deterministic receipt
+  `solver=verify-v1;method=waiver;verdict=waived`; they never promote an
+  obligation to `proved`.
+- `lang audit` lists every `unchecked` block/impl, raw pointer type,
+  `extern "C"`/`extern "lang"` declaration, FFI `@repr(c)` attribute, inline
+  asm token, source waiver, and discovered stdlib/runtime API with
+  deterministic IDs, fails (exit `1`) on missing justifications, and reports
+  diffs in waiver count. Source `// waiver: <id> <reason>` directives must
+  name the exact ID of the site they justify and are unique; unbound source
+  waivers fail with `E0346`. The `allow_unproved_unchecked` policy setting is
+  off by default, only bypasses missing justifications for `unchecked` sites,
+  and enabling it requires explicit project config reported in JSON output as
   non-default.
 - Waiving a check-elision site must be impossible (optimizer only elides on
   proof); waivers apply to `unchecked` preconditions/invariants and to
   unproved contracts only under documented policy. Removing/renaming a waived
-  site causes stale-waiver diagnostics (reserved) so registries do not rot.
+  site causes stale-waiver diagnostics (`E0346`) instead of silently leaving
+  stale registry entries.
 - Stdlib rule: no `unchecked` without a tested invariant; audits and waiver
-  counts are published in CI (`plan/06-safety.md` §4).
+  counts are published in CI (`plan/06-safety.md` §4). `spec/safety-inventory.json`
+  enumerates every safe stdlib API discovered to touch runtime/unsafe
+  internals (currently 766 APIs plus 2 `extern "lang"` runtime primitive
+  declarations) with `proved`/`audited`/`waived` status, reason, and evidence;
+  `lang audit --inventory spec/safety-inventory.json stdlib` fails on missing,
+  duplicate, stale, or unjustified inventory entries (`E0346`). `audited`
+  means source-level wrapper audit over TCB runtime primitives, not a formal
+  S1 refinement proof; `proved`/`waived` require evidence or a matching
+  waiver-registry entry.
 
 ## §13.7 Proof cache
 
@@ -192,8 +263,9 @@ governed by `diagnostics.md`.
 - `lang verify [paths]` checks the project (or single file) through semantic
   analysis and generates/discharges obligations; it stops before codegen
   (`plan/03-language.md` §4). Flags include `--list`, `--json` (schema v1),
-  `--verified-modules <pattern>` policy, solver budget/timeout overrides, and
-  `--no-cache` (exact flag set frozen in `tooling.md` §17.2–17.3).
+  `--waivers FILE`, with `--verified-modules <pattern>` policy, solver
+  budget/timeout overrides, and `--no-cache` planned (exact flag set frozen
+  in `tooling.md` §17.2–17.3).
 - Module policy: modules marked verified (policy/config) MUST have zero
   `unproved` obligations; any unproved obligation fails verification with
   exit `1` and a diagnostic referencing the obligation ID and source span.
@@ -201,9 +273,15 @@ governed by `diagnostics.md`.
   `--strict`/policy requires proof; `unproved` when a check is elided without
   proof is always an error (compiler bug or policy violation).
 - Output: human report on stderr, structured JSON on stdout when `--json`;
-  `--list` shows obligation ID, kind, status, span, solver time; reports order
-  deterministically by file/span/ID (`§08.5`). Exit codes follow `§08.2`
-  (`0` all required discharged, `1` failure/unproved in verified module,
+  `--list` shows obligation ID, kind, status, span, message, and solver method
+  (the JSON record additionally carries the normalized formula, subject,
+  deterministic proof/waiver receipt, `waiver_reason`, and top-level
+  `receipt` with solver limits); reports order deterministically by
+  file/line/column/ID and diagnostics by file/line/column/code (`§08.5`).
+  JSON always includes a `diagnostics` array (currently `E0353` formula
+  errors and `E0346` waiver-binding errors) plus `summary` and `receipt`.
+  Exit codes follow `§08.2` (`0` all required discharged and no formula
+  diagnostics, `1` failure/unproved/formula diagnostic in verified module,
   `2` usage).
 - `lang verify` MUST NOT mutate source files; waiver registry updates are via
   explicit tooling commands/flags, and `audit` reports are read-only. Rust-

@@ -1,0 +1,35 @@
+lang build - lower, verify, and compile a program
+
+usage: lang build [options] <file> [objects...]
+
+options:
+  -O0..-O3                  set optimization level
+  -o PATH                   write output to PATH
+  --json                    print JSON diagnostics where supported
+  --jobs N                  set parallel worker count (1..1024)
+  --no-cache                disable build cache reads and writes
+  --cache-dir DIR           set build cache directory
+  --cache-report PATH       write deterministic cache report JSON
+  --backend=direct|arm64|fast|llvm|riscv64|lean-x64
+  --emit=ir|ir-json|asm|obj|elf|pie|shared|c-header
+  --min-size                enable size-focused passes
+  --layout=decl|compact     select aggregate layout mode
+  --ir-profile=PATH         apply deterministic IR profile layout
+  --runtime=inline|shared   select runtime linking mode
+  --link-runtime            synonym for --runtime=shared
+  --target=TARGET           x86_64, aarch64, riscv64, or Linux ELF triple
+  --sysroot DIR             sysroot directory
+  --lto                     enable LLVM LTO
+  --pgo=generate|use        LLVM PGO mode
+  --pgo-profile=PATH        LLVM PGO profile
+  --pgo-train               run LLVM PGO training
+  --pgo-runs=N              set LLVM PGO training runs
+  --autofdo=PATH            LLVM AutoFDO profile
+  --bolt                    enable LLVM BOLT
+  --bolt-profile=PATH       BOLT profile path
+  --lld PATH, --llvm-lld PATH
+  --llvm-report             write LLVM pipeline report
+  --keep-temps              keep temporary build files
+  --help, -h                show this help
+
+exit codes: 0 success, 1 compile/link failure, 2 usage error

@@ -1,0 +1,6 @@
+// test: @derive(Eq) rejects fields whose type does not derive Eq
+// expect-error: E0200
+struct Inner { x: i32 }
+@derive(Eq)
+struct Outer { inner: Inner }
+fn main() -> i32 { return 0; }

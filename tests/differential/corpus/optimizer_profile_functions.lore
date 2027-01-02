@@ -1,0 +1,29 @@
+fn cold(n: i32) -> i32 {
+  i32 i = 0;
+  i32 s = 0;
+  while i < n {
+    s = s + i * 3 + (i ^ 5) * 7 + (i % 3);
+    i = i + 1;
+  }
+  return s + 1;
+}
+fn hot(n: i32) -> i32 {
+  i32 i = 0;
+  i32 s = 0;
+  while i < n {
+    s = s + i * 5 + (i ^ 9) * 11 + (i % 5);
+    i = i + 1;
+  }
+  return s + 2;
+}
+fn main() -> i32 {
+  i32 k = 0;
+  i32 total = 0;
+  while k < 6 {
+    total = total + hot(k + 2);
+    k = k + 1;
+  }
+  total = total + cold(4);
+  print_i32(total); print_nl();
+  return 0;
+}

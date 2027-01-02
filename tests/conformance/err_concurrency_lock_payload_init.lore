@@ -1,0 +1,5 @@
+// expect-error: E0200
+fn main() -> i32 {
+  rwlock[i32] rw = rwlock_new[i32](true);
+  return 0;
+}

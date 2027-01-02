@@ -91,10 +91,17 @@ def compile_harness(tmp: Path) -> Path:
     return out
 
 
+BACKEND_ARGS = {
+    "direct": [],
+    "fast": ["--backend=fast"],
+    "arm64": ["--backend=arm64"],
+    "fast-arm64": ["--backend=fast", "--target=aarch64"],
+}
+
+
 def build_emit(src: Path, out: Path, emit: str, backend: str):
     cmd = [str(LANG), "build", "-O0", f"--emit={emit}"]
-    if backend == "arm64":
-        cmd.append("--backend=arm64")
+    cmd.extend(BACKEND_ARGS[backend])
     cmd.append(str(src))
     res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     check(res.returncode == 0,
@@ -386,7 +393,8 @@ def check_types(info_text: str, dies, label: str):
           attr_name(chain[-1]) == "str", f"{label}: label->str chain")
 
 
-def check_lexical_blocks(info_text: str, dies, label: str):
+def check_lexical_blocks(info_text: str, dies, label: str,
+                         require_nested: bool = True):
     by_sub = [d for d in dies if d["tag"] == "DW_TAG_subprogram"]
     check(by_sub, f"{label}: no subprograms")
     for sub in by_sub:
@@ -415,7 +423,7 @@ def check_lexical_blocks(info_text: str, dies, label: str):
                   f"{fn_lo:#x}..{fn_hi:#x}")
             check(any(c["tag"] == "DW_TAG_variable" for c in b["children"]),
                   f"{label}: lexical block has no local variable")
-        if attr_name(sub) == "main":
+        if require_nested and attr_name(sub) == "main":
             check(max_rel >= 3,
                   f"{label}: main lexical blocks are not nested (max depth "
                   f"{max_rel})")
@@ -453,7 +461,8 @@ def check_dwarf(path: Path, executable: bool, backend: str):
         check(marker in info, f"{label}: .debug_info missing {marker!r}")
     dies = parse_info(info)
     check_types(info, dies, label)
-    check_lexical_blocks(info, dies, label)
+    check_lexical_blocks(info, dies, label,
+                         require_nested=backend != "fast")
 
     # Frames and unwind records.
     fr = run(["readelf", "--debug-dump=frames", str(path)])
@@ -462,17 +471,19 @@ def check_dwarf(path: Path, executable: bool, backend: str):
     for marker in ("CIE", "FDE", "Version:               1",
                    "DW_CFA_def_cfa", "DW_CFA_offset"):
         check(marker in frames, f"{label}: .eh_frame missing {marker!r}")
-    ra = 16 if backend == "direct" else 30
+    is_x64 = backend in ("direct", "fast")
+    ra = 16 if is_x64 else 30
     check(f"Return address column: {ra}" in frames,
           f"{label}: wrong return address column")
-    if backend == "direct":
+    if is_x64:
         check("DW_CFA_def_cfa_register" in frames,
               f"{label}: missing CFA register rule")
         check("r6 (rbp)" in frames and "r7 (rsp)" in frames,
               f"{label}: missing rbp/rsp CFI rules")
-        check("DW_CFA_offset: r3 (rbx)" in frames or
-              "DW_CFA_offset: r12 (r12)" in frames,
-              f"{label}: missing callee-saved register unwind rules")
+        if backend == "direct":
+            check("DW_CFA_offset: r3 (rbx)" in frames or
+                  "DW_CFA_offset: r12 (r12)" in frames,
+                  f"{label}: missing callee-saved register unwind rules")
     else:
         check("DW_CFA_def_cfa_offset" in frames,
               f"{label}: missing post-prologue CFA offset")
@@ -526,7 +537,7 @@ def main() -> int:
 
         src = tmp / "agg.lore"
         src.write_text(AGG_SRC, encoding="utf-8")
-        for backend in ("direct", "arm64"):
+        for backend in ("direct", "fast", "arm64", "fast-arm64"):
             obj = tmp / f"agg_{backend}.o"
             obj2 = tmp / f"agg2_{backend}.o"
             b1 = build_emit(src, obj, "obj", backend)
@@ -541,18 +552,59 @@ def main() -> int:
             check(e1 == e2, f"{backend}: executable bytes not deterministic")
             os.chmod(exe, 0o755)
             check_dwarf(exe, True, backend)
-            if backend == "direct":
+            if backend in ("direct", "fast"):
                 rr = run([str(exe)])
                 check(rr.returncode == 0 and rr.stdout == "11\n",
-                      f"direct executable output wrong: rc={rr.returncode} "
-                      f"out={rr.stdout!r}")
-                linked = tmp / "agg_linked"
-                lr = run([str(LANG), "link", "-o", str(linked), str(obj)])
-                check(lr.returncode == 0,
-                      f"link of debug object failed: {lr.stderr}")
+                      f"{backend} executable output wrong: "
+                      f"rc={rr.returncode} out={rr.stdout!r}")
+            linked = tmp / f"agg_linked_{backend}"
+            lr = run([str(LANG), "link", "-o", str(linked), str(obj)])
+            check(lr.returncode == 0,
+                  f"link of {backend} debug object failed: {lr.stderr}")
+            check_dwarf(linked, True, backend)
+            if backend in ("direct", "fast"):
                 lrun = run([str(linked)])
                 check(lrun.returncode == 0 and lrun.stdout == "11\n",
-                      f"linked object output wrong: {lrun.stdout!r}")
+                      f"linked {backend} object output wrong: "
+                      f"{lrun.stdout!r}")
+        # Fast x86-64 CFI records callee-saved spill slots with explicit
+        # factored CFA offsets after the post-prologue insert point.
+        cs_src = tmp / "callee_saved.lore"
+        cs_src.write_text("""fn add(a: i32, b: i32) -> i32 { return a + b; }
+fn main() -> i32 {
+    i32 a = 1;
+    i32 b = 2;
+    i32 c = 3;
+    i32 d = 4;
+    i32 e = 5;
+    i32 f = 6;
+    while a < 10 {
+        a = add(a, 1);
+        b = add(b, 2);
+        c = add(c, 3);
+        d = add(d, 4);
+        e = add(e, 5);
+        f = add(f, 6);
+    }
+    print_i32(a + b + c + d + e + f);
+    print_nl();
+    return 0;
+}
+""", encoding="utf-8")
+        cs_exe = tmp / "callee_saved_fast.elf"
+        build_emit(cs_src, cs_exe, "elf", "fast")
+        cs_frames = run(["readelf", "--debug-dump=frames", str(cs_exe)]).stdout
+        for reg in ("rbx", "r12"):
+            m = re.search(rf"DW_CFA_offset: r\d+ \({reg}\) at cfa-(\d+)",
+                          cs_frames)
+            check(m is not None,
+                  f"fast callee-saved CFI missing {reg} rule:\n{cs_frames}")
+            check(int(m.group(1)) >= 24,
+                  f"fast callee-saved CFI {reg} offset too small: "
+                  f"{m.group(1)}")
+        vr = run(["llvm-dwarfdump", "--verify", str(cs_exe)])
+        check(vr.returncode == 0,
+              f"fast callee-saved .eh_frame verify failed: {vr.stdout}")
         print("DWARF info/type/lexical-block/eh_frame tests: OK")
     return 0
 

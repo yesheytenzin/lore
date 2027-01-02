@@ -1,0 +1,19 @@
+lang audit - scan unchecked, extern, raw-pointer, and FFI sites
+
+usage: lang audit [options] <path>
+
+options:
+  --json                       print schema_version 1 JSON
+  --config FILE                load audit policy config
+  --no-config                  disable audit policy discovery
+  --waivers FILE               load strict waiver registry JSON
+  --inventory FILE             validate safety inventory JSON
+  --waiver-budget N            cap waiver count
+  --waiver-id ID               attach waiver id
+  --require-justifications     require justifications (default)
+  --no-require-justifications  disable justification requirement
+  --allow-unproved-unchecked   permit unproved unchecked sites
+  --no-allow-unproved-unchecked
+  --help, -h                   show this help
+
+exit codes: 0 success, 1 policy violations, 2 usage error

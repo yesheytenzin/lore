@@ -1,0 +1,35 @@
+// Bounded contract and assert corpus fixture.
+global g_max: i32 = 100;
+
+fn add_checked(a: i32, b: i32) -> i32
+  requires a >= 0
+  requires b >= 0
+  ensures result == a + b
+  ensures result <= g_max
+{
+  i32 sum = a + b;
+  return sum;
+}
+
+fn within(x: i32) -> i32
+  requires x >= 0 && x <= g_max
+  ensures result >= 0 && result <= g_max
+{
+  return x;
+}
+
+fn guarded(x: i32) -> i32
+  requires x > 0
+{
+  assert(x > 0);
+  return x;
+}
+
+fn main() -> i32 {
+  assert(add_checked(2, 3) == 5);
+  assert(within(7) == 7);
+  assert(guarded(1) == 1);
+  print_str("ok");
+  print_nl();
+  return 0;
+}

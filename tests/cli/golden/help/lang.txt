@@ -1,0 +1,113 @@
+lang 0.0.1-scaffold — systems language scaffold
+
+usage: lang <command> [options]
+
+commands:
+  version [--json]                 print version (schema_version 1)
+  check [--json] [--jobs N] [--no-cache] <path>
+                                   lex/parse/typecheck file or package
+  own [--json] <file>              ownership/origin/linearity check
+  run [--json] <file>              execute on the VM (traps exit 101)
+  build [-O0..-O3] [--jobs N] [--no-cache] [--cache-dir DIR]
+        [--cache-report PATH] [--backend=direct|arm64|fast|llvm|riscv64|lean-x64] [--emit=ir|ir-json|asm|obj|elf|pie|shared|c-header]
+        (fast accepts --target=x86_64|aarch64; aarch64 selects the fast ARM64 slice)
+        [--min-size] [--layout=decl|compact] [--ir-profile=PATH]
+        [--profile-out=PATH]
+        (--min-size fast x86-64 executables omit sections/debug info)
+        [--runtime=inline|shared] [--link-runtime]
+        [--target=x86_64|aarch64|riscv64|TRIPLE] [--sysroot DIR] [--lto]
+                                   Linux ELF triples select the direct/ARM64
+                                   backend; macOS/Darwin/Windows triples are
+                                   rejected explicitly
+        [--pgo=generate|use] [--pgo-profile=PATH] [--pgo-train]
+        [--pgo-runs=N] [--autofdo=PATH] [--bolt] [--bolt-profile=PATH]
+        [--lld=PATH] [--llvm-report] [-o PATH] <file> [objects...]
+                                   --backend=llvm executables accept
+                                   multiple .o/.a/.so/.ll inputs and
+                                   --lld for AArch64 linking
+                                   --runtime=shared links src/runtime/
+                                   librt_x64.S / librt_arm64.S (ABI v6)
+                                   instead of inline helpers for direct/
+                                   arm64/fast executables; --link-runtime
+                                   is a synonym (default --runtime=inline)
+                                   --profile-out=PATH instruments
+                                   runtime block counters that write a
+                                   lore-ir-profile v1 file on normal main
+                                   return (not with --emit/--ir-profile/
+                                   riscv64)
+                                   lower, verify, emit/compile
+  profile merge [-o PATH] PROFILE...
+                                   deterministically merge block-count
+                                   profiles (count overflow/diagnostics
+                                   fail with E0372)
+  link [-o PATH] [--relocatable|--pie|--shared|--dynamic|
+       --dynamic-pie] [--target=x86_64|aarch64|riscv64|TRIPLE]
+       [--dynamic-linker PATH] [--needed LIB]... [--crt PATH]...
+       [--soname NAME] [--rpath DIRS|--runpath DIRS]
+       [--enable-new-dtags|--disable-new-dtags]
+       [--start-group | --end-group] [--lazy] [--interpose]
+       [-T SCRIPT|--script=SCRIPT] [--entry SYM]
+       [--force-plt] [--gc-sections] [--icf]
+       [--min-size] [--json] <object.o|lib.a|lib.so>...
+                                   link ELF64 x86-64/AArch64/RISC-V 64
+                                   objects/archives (built-in linker;
+                                   --pie emits
+                                   a static ET_DYN PIE with self-relocating
+                                   _start on x86-64/AArch64/RISC-V 64; --shared
+                                   emits a deterministic x86-64/AArch64/RISC-V
+                                   ET_DYN shared library with dynsym/dynstr/
+                                   hash, rela.dyn/rela.plt, PLT and GOT;
+                                   --dynamic emits an ET_EXEC dynamic
+                                   executable with PT_INTERP (default
+                                   /lib/ld-linux-aarch64.so.1 on AArch64),
+                                   DT_NEEDED (default libc.so.6), PLT/GOT;
+                                   --dynamic-pie emits an ET_DYN dynamic
+                                   executable (PT_INTERP + dynamic tables,
+                                   DF_1_PIE) linked at address 0;
+                                   --soname sets DT_SONAME, --rpath emits
+                                   DT_RUNPATH (DT_RPATH with
+                                   --disable-new-dtags);
+                                   --lazy uses lazy PLT binding instead of
+                                   the default eager BIND_NOW;
+                                   and libc-symbol resolution;
+                                   --crt adds a CRT ET_REL object; --icf
+                                   folds identical sections via size_pass,
+                                   --min-size enables GC + ICF)
+  verify [--list] [--json] [--waivers FILE] <file>
+                                   contract/refinement obligations
+  fmt [--check] [--write] [--json] [--config FILE] [--width N]
+      [--indent N] [--organize-imports] <file>...
+                                   canonical formatter
+  lint [--json] <file>...          semantic-AST lint (W0101-W0106, W0200)
+  fix [--rule unused-value|unused-local|unreachable|unused-import|
+      redundant-cast|deprecated|lint|whitespace|format|all]
+      [--check] [--apply|--write] [--json]
+      <file>...                   deterministic codemods
+  pkg <tree|lock|vendor|fetch|audit|add|remove|update> [options] [dir]
+                                   package manager (path/git deps;
+                                   local registry, vendor, offline)
+  pkg publish <dir> [--registry NAME] [--key PEM] [--json]
+                                   publish to a local registry
+  lsp [--stdio]                    JSON-RPC language server
+  doc [--check] [--json] [--test] [--out DIR] <path>
+  audit [--json] [--config FILE] [--waivers FILE] [--inventory FILE]
+        [--waiver-budget N] [--waiver-id ID]
+        [--allow-unproved-unchecked] <path>
+                                   scan unchecked/extern/raw-ptr sites
+  report <proof-status|safety-status|compile-speed|performance>
+         [--json] [--from PATH] [--waivers PATH]
+                                   auditable artifact reports
+                                   (schema_version 1; --help lists kinds)
+  bench [options]                  compile-scale gate (delegates)
+  test [--json] [--vm|--native|--engine=vm|native] [--filter SUBSTR]
+       [--layout=decl|compact] [--seed N]
+       [--list] [--changed|--all] [--cache-dir DIR] <file.lore>...
+                                   run in-language tests (VM or direct
+                                   native executable); --list prints
+                                   selected tests, --changed skips tests
+                                   whose source/import receipt is unchanged
+  test [--json] [dirs...]          conformance runner (delegates)
+  stdlib-cache <build|verify|list> [--json] [options]
+                                   precompiled stdlib interface cache
+  qe-demo [--json]                 query-engine smoke demo
+  help                             show this help

@@ -1,6 +1,6 @@
 /*
- * elf_exec.h — deterministic ELF64 x86-64/AArch64 executable emitter and
- * built-in static linker for the direct backends.
+ * elf_exec.h — deterministic ELF64 x86-64/AArch64/RISC-V 64 executable
+ * emitter and built-in static linker for the direct backends.
  *
  * The emitter builds Linux ET_EXEC/ET_DYN images directly from code,
  * read-only data, writable data and bss sections, optionally prepending a
@@ -53,7 +53,8 @@ extern "C" {
 /* Target machine for elf_exec_emit() and linker input selection. */
 enum {
     ELF_EXEC_MACHINE_X86_64 = 0,
-    ELF_EXEC_MACHINE_AARCH64 = 1
+    ELF_EXEC_MACHINE_AARCH64 = 1,
+    ELF_EXEC_MACHINE_RISCV64 = 2
 };
 
 typedef enum {
@@ -142,6 +143,18 @@ typedef struct {
     uint64_t addend;
 } ElfExecRela;
 
+/* One deferred PC-relative relocation in a non-alloc debug/unwind section.
+ * The linker writes a section-relative placeholder during merging; the final
+ * emitter subtracts the section's virtual address once layout is known.
+ * `section` uses the linker's internal debug-section ordinal (0 debug_line,
+ * 1 debug_info, 2 debug_abbrev, 3 debug_str, 4 debug_loc, 5 eh_frame,
+ * 6 eh_frame_hdr); `width` is 4 or 8 bytes. */
+typedef struct {
+    uint8_t section;
+    uint8_t width;
+    uint64_t offset;
+} ElfExecDbgPcrel;
+
 /* Description of an executable image. */
 typedef struct {
     int machine; /* ELF_EXEC_MACHINE_*; 0 (x86-64) when zero-initialized */
@@ -188,6 +201,24 @@ typedef struct {
     /* Optional linker-script .text placement (non-PIE executables). */
     uint64_t script_text_vaddr;
     uint64_t script_text_align;
+    /* Optional prebuilt non-alloc debug/unwind sections (merged & relocated
+     * from input objects by the built-in linker). */
+    const uint8_t *raw_debug_line;
+    size_t raw_debug_line_len;
+    const uint8_t *debug_info;
+    size_t debug_info_len;
+    const uint8_t *debug_abbrev;
+    size_t debug_abbrev_len;
+    const uint8_t *debug_str;
+    size_t debug_str_len;
+    const uint8_t *debug_loc;
+    size_t debug_loc_len;
+    const uint8_t *eh_frame;
+    size_t eh_frame_len;
+    /* Optional deferred PC-relative fixups in the debug/unwind sections
+     * above; applied by elf_exec_emit() with the final section addresses. */
+    const ElfExecDbgPcrel *debug_pcrels;
+    size_t debug_pcrel_count;
 } ElfExecImage;
 
 /* Emit an ET_EXEC (or ET_DYN static PIE when image->pie is set) Linux

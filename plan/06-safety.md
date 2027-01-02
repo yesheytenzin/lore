@@ -120,15 +120,22 @@ Registered codes and behavior:
 
 ## 7. Trusted computing base (TCB)
 
-Keep small and documented:
+The current audited TCB, trust boundary, supply-chain/toolchain pinning,
+FFI/runtime/OS/hardware assumptions, and threat model live in
+[`docs/tcb.md`](../docs/tcb.md). Keep the TCB small and documented:
+
 - Front end (lexer/parser/typechecker/borrow checker) + **IR verifier** +
   runtime checks + `librt` primitives (allocation, synchronization,
   syscalls).
 - Optimizer and codegen backends are trusted only via: verifier around
   each pass, translation validation tests, golden IR snapshots,
   differential execution vs reference interpreter, and benchmark gates.
-- Document every unsafe primitive in `docs/internals/trusted-core.md`
-  (like Lore's TCB doc) and review additions with an RFC.
+- Document every unsafe primitive in `docs/tcb.md` and review additions with
+  an RFC.
+- Proof checking is audited by `scripts/proof_audit.py` and the checked
+  manifest (`proofs/lean/proof-manifest.json`): forbidden proof tokens,
+  exact key-theorem signatures, pinned Lean toolchain, kernel `#print axioms`,
+  theorem dependency graph, and coverage report.
 - Later: Lean proof of type safety/move/origin core rules and verifier
   soundness properties (as in Lore's `verification/lean` direction).
 

@@ -6,7 +6,7 @@ schema_version = 1
 
 [[feature]]
 id = "core-lexical"
-status = "planned"
+status = "accepted"
 spec = "spec/01-lexical.md"
 section = "§01.1"
 grammar = "grammar/grammar.ebnf"
@@ -21,7 +21,7 @@ tests = [
 
 [[feature]]
 id = "core-grammar"
-status = "planned"
+status = "accepted"
 spec = "spec/02-grammar.md"
 section = "§02.1"
 grammar = "grammar/grammar.ebnf"
@@ -40,6 +40,56 @@ grammar = "grammar/grammar.ebnf"
 tests = ["tests/conformance/hello.lore"]
 
 [[feature]]
+id = "tuples"
+status = "accepted"
+spec = "spec/03-types.md"
+section = "§03.1"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/tuples.lore",
+  "tests/conformance/err_tuple_arity.lore",
+  "tests/conformance/err_tuple_pattern_arity.lore",
+  "tests/conformance/err_tuple_index.lore",
+  "tests/conformance/err_tuple_field_name.lore",
+  "tests/conformance/err_tuple_equality.lore",
+  "tests/conformance/err_tuple_empty.lore",
+  "tests/conformance/err_tuple_move.lore",
+]
+
+[[feature]]
+id = "function-values"
+status = "accepted"
+spec = "spec/03-types.md"
+section = "§03.1"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/fn_values.lore",
+  "tests/conformance/err_fn_type_variadic.lore",
+  "tests/conformance/err_fn_value_arity.lore",
+  "tests/conformance/err_fn_value_arg_type.lore",
+  "tests/conformance/err_fn_value_bad_type.lore",
+  "tests/conformance/err_fn_value_call_type_args.lore",
+  "tests/conformance/err_fn_value_closure.lore",
+  "tests/conformance/err_fn_value_equality.lore",
+  "tests/conformance/err_fn_value_extern.lore",
+  "tests/conformance/err_fn_value_extern_sig.lore",
+  "tests/conformance/err_fn_value_generic.lore",
+  "tests/conformance/err_fn_value_generic_bound.lore",
+  "tests/conformance/err_fn_value_index_non_fn.lore",
+  "tests/conformance/err_fn_value_method.lore",
+  "tests/conformance/err_fn_value_method_path.lore",
+  "tests/conformance/err_fn_value_mismatch.lore",
+  "tests/conformance/err_fn_value_mut_param.lore",
+  "tests/conformance/err_fn_value_too_many.lore",
+  "tests/conformance/option_result_combinators.lore",
+  "tests/conformance/err_option_map_callback_type.lore",
+  "tests/conformance/err_option_map_box_payload.lore",
+  "tests/conformance/err_result_map_generic_bound.lore",
+  "tests/backend/test_fn_values.py",
+  "tests/backend/test_option_combinators.py",
+]
+
+[[feature]]
 id = "diagnostics-registry"
 status = "accepted"
 spec = "spec/diagnostics.md"
@@ -47,6 +97,7 @@ section = "diagnostics"
 grammar = "grammar/grammar.ebnf"
 tests = [
   "tests/unit/test_ir.c",
+  "tests/unit/test_docaudit.c",
   "tests/conformance/err_syntax.lore",
   "tests/conformance/err_unexpected_token.lore",
   "tests/conformance/err_undefined_name.lore",
@@ -59,7 +110,18 @@ tests = [
   "tests/conformance/err_ptr_deref_unchecked.lore",
   "tests/conformance/err_ptr_arith_unchecked.lore",
   "tests/conformance/trap_ptr_null.lore",
+  "tests/conformance/trap_view_readonly.lore",
+  "tests/conformance/trap_view_dangling.lore",
+  "tests/conformance/trap_view_box_freed.lore",
+  "tests/conformance/err_view_box_free.lore",
+  "tests/conformance/err_view_param_escape.lore",
+  "tests/conformance/err_view_field_aggregate.lore",
   "tests/conformance/err_effect_missing.lore",
+  "tests/conformance/err_effect_service_call_no_effect.lore",
+  "tests/conformance/err_effect_no_provider.lore",
+  "tests/conformance/err_effect_duplicate_provider.lore",
+  "tests/conformance/err_effect_provider_signature.lore",
+  "tests/conformance/err_effect_unknown_service.lore",
   "tests/conformance/codes/privacy_error.lore",
   "tests/conformance/codes/private_wildcard_error.lore",
   "tests/conformance/lint_unused_value.lore",
@@ -139,7 +201,25 @@ status = "accepted"
 spec = "spec/tooling.md"
 section = "§17.4"
 grammar = "grammar/grammar.ebnf"
-tests = ["tests/unit/test_tools.c"]
+tests = [
+  "tests/unit/test_tools.c",
+  "tests/conformance/lint_unused_local.lore",
+  "tests/conformance/lint_unused_parameter.lore",
+  "tests/conformance/lint_unreachable.lore",
+  "tests/conformance/lint_deprecated.lore",
+  "tests/conformance/lint_deprecated_cross.lore",
+  "tests/conformance/lint_unused_import.lore",
+  "tests/conformance/lint_unused_import_wildcard.lore",
+  "tests/conformance/lint_redundant_cast.lore",
+]
+
+[[feature]]
+id = "report-tooling"
+status = "accepted"
+spec = "spec/tooling.md"
+section = "§17.2"
+grammar = "grammar/grammar.ebnf"
+tests = ["tests/cli/test_reports.py"]
 
 [[feature]]
 id = "pkg-manager"
@@ -149,7 +229,17 @@ section = "§15.1"
 grammar = "grammar/grammar.ebnf"
 tests = [
   "tests/unit/test_pkg.c",
+  "tests/pkg/unit/test_pkg_workspace.c",
+  "tests/pkg/cli/test_pkg_workspace_cli.py",
 ]
+
+[[feature]]
+id = "compatibility-corpus"
+status = "accepted"
+spec = "spec/version.md"
+section = "§1.3"
+grammar = "grammar/grammar.ebnf"
+tests = ["tests/compat/test_compat.py"]
 
 [[feature]]
 id = "lsp-server"
@@ -174,6 +264,14 @@ spec = "spec/runtime.md"
 section = "§12.7"
 grammar = "grammar/grammar.ebnf"
 tests = ["tests/unit/test_query.c"]
+
+[[feature]]
+id = "persistent-store"
+status = "accepted"
+spec = "spec/runtime.md"
+section = "§12.7"
+grammar = "grammar/grammar.ebnf"
+tests = ["tests/unit/test_store.c", "tests/unit/test_driver.c"]
 
 [[feature]]
 id = "ownership-origin-checker"
@@ -216,6 +314,25 @@ tests = [
 ]
 
 [[feature]]
+id = "effects-service-providers"
+status = "accepted"
+spec = "spec/06-declarations.md"
+section = "§06.13"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/effects_service_provider.lore",
+  "tests/conformance/effects_extra_effect.lore",
+  "tests/conformance/err_effect_service_call_no_effect.lore",
+  "tests/conformance/err_effect_no_provider.lore",
+  "tests/conformance/err_effect_duplicate_provider.lore",
+  "tests/conformance/err_effect_provider_signature.lore",
+  "tests/conformance/err_effect_unknown_service.lore",
+  "tests/conformance/effects_modules/root.lore",
+  "tests/unit/test_frontend.c",
+  "tests/backend/test_direct.py",
+]
+
+[[feature]]
 id = "traits-impl-parsing"
 status = "accepted"
 spec = "spec/06-declarations.md"
@@ -245,6 +362,28 @@ tests = [
   "tests/backend/test_direct.py",
   "tests/backend/test_arm64_direct.py",
   "tests/backend/test_fast_dev.py",
+]
+
+[[feature]]
+id = "generic-traits-gaps"
+status = "accepted"
+spec = "spec/06-declarations.md"
+section = "§06.8"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/generic_trait_gaps.lore",
+  "tests/conformance/err_generic_bound_method_ambiguous.lore",
+  "tests/conformance/err_generic_bound_projection_missing.lore",
+  "tests/conformance/codes/orphan_foreign_trait_type.lore",
+  "tests/conformance/codes/orphan_foreign_trait_blanket.lore",
+  "tests/conformance/codes/orphan_local_trait_foreign_type.lore",
+  "tests/conformance/codes/orphan_foreign_trait_local_type.lore",
+  "tests/vm/generic_trait_gaps.lore",
+  "tests/differential/corpus/generic_trait_gaps.lore",
+  "tests/ownership/valid_mut_receiver.lore",
+  "tests/ownership/err_mut_receiver_immutable.lore",
+  "tests/ownership/err_mut_receiver_borrowed.lore",
+  "tests/unit/test_check.c",
 ]
 
 [[feature]]
@@ -323,10 +462,38 @@ spec = "spec/07-memory.md"
 section = "§07.5"
 grammar = "grammar/grammar.ebnf"
 tests = [
+  "tests/conformance/drop_semantics.lore",
+  "tests/conformance/drop_nested_aggregate.lore",
+  "tests/conformance/drop_owner_nested.lore",
+  "tests/conformance/drop_match_payload.lore",
+  "tests/conformance/drop_array_move.lore",
+  "tests/conformance/drop_generic.lore",
   "tests/conformance/try_coalesce_errdefer.lore",
   "tests/conformance/err_drop_duplicate.lore",
+  "tests/conformance/err_drop_generic.lore",
+  "tests/conformance/err_drop_recursive_body.lore",
+  "tests/conformance/err_drop_self_borrow.lore",
+  "tests/conformance/err_drop_move_self.lore",
+  "tests/conformance/err_drop_field_type.lore",
+  "tests/conformance/err_drop_field_assign.lore",
+  "tests/conformance/err_drop_match.lore",
+  "tests/conformance/err_drop_temp_borrow.lore",
+  "tests/conformance/err_drop_array.lore",
+  "tests/conformance/err_drop_generic_aggregate.lore",
+  "tests/conformance/err_drop_partial_field.lore",
+  "tests/conformance/err_drop_try_payload.lore",
+  "tests/conformance/err_drop_recursive_type.lore",
+  "tests/ownership/valid_drop.lore",
+  "tests/ownership/valid_drop_aggregate.lore",
+  "tests/ownership/valid_drop_array_move.lore",
+  "tests/ownership/err_drop_partial_field.lore",
+  "tests/ownership/err_drop_aggregate_arg.lore",
+  "tests/ownership/err_drop_self_borrow.lore",
+  "tests/ownership/err_drop_move_self.lore",
   "tests/unit/test_frontend.c",
   "tests/unit/test_vm.c",
+  "tests/unit/test_ir.c",
+  "tests/unit/test_check.c",
 ]
 
 [[feature]]
@@ -372,7 +539,23 @@ grammar = "grammar/grammar.ebnf"
 tests = [
   "tests/conformance/concurrency_core.lore",
   "tests/conformance/concurrency_chan_str_ok.lore",
+  "tests/conformance/concurrency_generic_send.lore",
   "tests/conformance/err_concurrency_non_send.lore",
+  "tests/conformance/err_concurrency_generic_unbounded.lore",
+  "tests/conformance/err_concurrency_generic_struct.lore",
+  "tests/conformance/err_concurrency_ptr_field.lore",
+  "tests/conformance/err_concurrency_generic_bound_instantiation.lore",
+  "tests/conformance/err_concurrency_share_bound.lore",
+  "tests/conformance/err_concurrency_marker_impl_non_send.lore",
+  "tests/conformance/err_concurrency_marker_impl_bound.lore",
+  "tests/conformance/err_concurrency_blanket_marker_impl.lore",
+  "tests/conformance/err_concurrency_trait_supertrait.lore",
+  "tests/conformance/err_concurrency_marker_method.lore",
+  "tests/conformance/err_concurrency_generic_assoc.lore",
+  "tests/ownership/valid_generic_send.lore",
+  "tests/ownership/err_generic_send_non_send.lore",
+  "tests/vm/concurrency_generic_impls.lore",
+  "tests/differential/corpus/concurrency_generic_impls.lore",
   "tests/runtime/test_concurrency.py",
 ]
 
@@ -397,7 +580,37 @@ section = "§10.8"
 grammar = "grammar/grammar.ebnf"
 tests = [
   "tests/conformance/concurrency_core.lore",
+  "tests/conformance/concurrency_guards.lore",
   "tests/conformance/err_concurrency_non_send.lore",
+  "tests/conformance/err_concurrency_guard_type.lore",
+  "tests/conformance/err_concurrency_guard_payload.lore",
+  "tests/conformance/err_concurrency_guard_return.lore",
+  "tests/conformance/trap_concurrency_guard_readwrite.lore",
+  "tests/conformance/trap_concurrency_guard_lock.lore",
+  "tests/ownership/valid_guard.lore",
+  "tests/ownership/err_guard_move.lore",
+  "tests/ownership/err_guard_escape.lore",
+  "tests/ownership/err_guard_copy.lore",
+  "tests/ownership/err_guard_double_unlock.lore",
+  "tests/ownership/err_guard_use_after_unlock.lore",
+  "tests/ownership/err_linear_unconsumed.lore",
+  "tests/ownership/err_linear_double.lore",
+  "tests/runtime/test_concurrency.py",
+]
+
+[[feature]]
+id = "concurrency-delayed-timers"
+status = "accepted"
+spec = "spec/concurrency.md"
+section = "§10.6"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/concurrency_delayed_timers.lore",
+  "tests/conformance/err_concurrency_delayed_delay.lore",
+  "tests/conformance/err_concurrency_timer_result.lore",
+  "tests/conformance/err_concurrency_timer_arg.lore",
+  "tests/conformance/err_concurrency_timer_arity.lore",
+  "tests/conformance/trap_invalid_delay.lore",
   "tests/runtime/test_concurrency.py",
 ]
 
@@ -445,6 +658,12 @@ tests = [
   "tests/conformance/err_view_read_mutate.lore",
   "tests/conformance/err_view_slice_local_escape.lore",
   "tests/conformance/err_view_temporary.lore",
+  "tests/conformance/err_view_box_free.lore",
+  "tests/conformance/err_view_param_escape.lore",
+  "tests/conformance/err_view_field_aggregate.lore",
+  "tests/conformance/trap_view_readonly.lore",
+  "tests/conformance/trap_view_dangling.lore",
+  "tests/conformance/trap_view_box_freed.lore",
   "tests/ownership/err_view_escape.lore",
   "tests/ownership/err_borrow_mutation.lore",
   "tests/ownership/valid_view_slice_coercion.lore",
@@ -466,4 +685,113 @@ tests = [
   "tests/conformance/trap_ptr_null.lore",
   "tests/ownership/valid_ptr.lore",
   "tests/unit/test_vm.c",
+]
+
+[[feature]]
+id = "unchecked-discipline"
+status = "accepted"
+spec = "spec/07-memory.md"
+section = "§07.10"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/unchecked_requires_ok.lore",
+  "tests/conformance/trap_unchecked_requires.lore",
+  "tests/conformance/err_unchecked_missing_reason.lore",
+  "tests/conformance/err_unchecked_empty_reason.lore",
+  "tests/conformance/err_extern_call_unchecked.lore",
+  "tests/conformance/cast_unchecked_wrap.lore",
+  "tests/conformance/unchecked_impl_send.lore",
+  "tests/conformance/unchecked_impl_generic.lore",
+  "tests/conformance/err_unchecked_impl_missing_reason.lore",
+  "tests/conformance/err_unchecked_impl_empty_reason.lore",
+  "tests/conformance/err_unchecked_impl_requires_type.lore",
+  "tests/conformance/err_unchecked_impl_requires_impure.lore",
+  "tests/conformance/err_unchecked_impl_non_marker.lore",
+  "tests/conformance/err_unchecked_impl_bare_generic.lore",
+  "tests/conformance/err_unchecked_impl_method_unsafe.lore",
+  "tests/conformance/err_unchecked_impl_bound.lore",
+  "tests/conformance/err_ptr_addr_unchecked.lore",
+  "tests/ownership/valid_unchecked_impl.lore",
+  "tests/vm/unchecked_impl_send.lore",
+  "tests/differential/corpus/unchecked_impl_send.lore",
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_verify.c",
+  "tests/unit/test_check.c",
+]
+
+[[feature]]
+id = "ffi-repr-c-header"
+status = "accepted"
+spec = "spec/ffi.md"
+section = "§11.2"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/ffi_repr_c.lore",
+  "tests/conformance/err_repr_enum_missing_tag.lore",
+  "tests/conformance/err_repr_field_not_repr.lore",
+  "tests/conformance/err_repr_field_str.lore",
+  "tests/conformance/err_repr_generic.lore",
+  "tests/conformance/err_repr_enum_tag_type.lore",
+  "tests/conformance/err_repr_narrow_field.lore",
+  "tests/conformance/err_repr_empty_struct.lore",
+  "tests/conformance/err_extern_abi_unknown.lore",
+  "tests/conformance/err_repr_target.lore",
+  "tests/backend/test_ffi_c.py",
+]
+
+[[feature]]
+id = "bounded-derive"
+status = "accepted"
+spec = "spec/06-declarations.md"
+section = "§06.17"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/conformance/derive_ok.lore",
+  "tests/conformance/err_derive_unsupported.lore",
+  "tests/conformance/err_derive_duplicate.lore",
+  "tests/conformance/err_derive_duplicate_attr.lore",
+  "tests/conformance/err_derive_target.lore",
+  "tests/conformance/err_derive_generic.lore",
+  "tests/conformance/err_derive_copy_field.lore",
+  "tests/conformance/err_derive_copy_drop.lore",
+  "tests/conformance/err_derive_copy_linear.lore",
+  "tests/conformance/err_derive_eq_field.lore",
+  "tests/conformance/err_derive_eq_recursive.lore",
+  "tests/conformance/err_derive_eq_recursive_value.lore",
+  "tests/conformance/err_derive_eq_underived.lore",
+  "tests/vm/derive.lore",
+  "tests/backend/test_derive.py",
+  "tests/unit/test_frontend.c",
+  "tests/unit/test_vm.c",
+]
+
+[[feature]]
+id = "riscv64-direct"
+status = "accepted"
+spec = "spec/tooling.md"
+section = "§17.10"
+grammar = "grammar/grammar.ebnf"
+tests = ["tests/backend/test_riscv64_direct.py"]
+
+[[feature]]
+id = "riscv64-link"
+status = "accepted"
+spec = "spec/tooling.md"
+section = "§17.10.1"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/build/test_riscv64_link.py",
+  "tests/backend/test_riscv64_direct.py",
+]
+
+[[feature]]
+id = "lean-x64-backend"
+status = "accepted"
+spec = "spec/tooling.md"
+section = "§17.11"
+grammar = "grammar/grammar.ebnf"
+tests = [
+  "tests/lean/test_lean_backend_cli.py",
+  "tests/lean/test_lean_differential.py",
+  "tests/differential/run_diff.py",
 ]

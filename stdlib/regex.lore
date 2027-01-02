@@ -1,33 +1,1689 @@
-// Lang standard library: small regular-expression matcher subset.
+// Lang standard library: byte-oriented regular-expression engine.
 //
-// Supported syntax: literals, `.` (any byte), `^` and `$` anchors, character
-// classes `[abc]`, ranges `[a-z]`, negated classes `[^...]`, escapes `\x`
-// (``\n``, ``\t``, ``\r`` and literal punctuation), and the quantifiers
-// `*`, `+`, `?` applied to the preceding atom. There is no alternation,
-// grouping, back-reference or Unicode class support yet; matching is
-// byte-oriented and backtracking is recursive (bounded by pattern/text size).
+// Supports literals, `.` (any byte), `^`/`$`/`\A`/`\z` text anchors, `\b`/`\B`
+// ASCII word boundaries, character classes `[abc]`, ranges `[a-z]`, negated
+// classes, ASCII shorthand classes `\d \D \w \W \s \S`, escapes (`\n`, `\t`,
+// `\r`, `\xHH`, literal punctuation), capturing `(...)` and non-capturing
+// `(?:...)` groups, alternation at any group level, greedy and lazy (`*?`,
+// `+?`, `??`, `{m,n}?`) quantifiers, bounded repeats `{m}`, `{m,}`, `{m,n}`,
+// and numbered backreferences `\1`..`\9`.
+//
+// Patterns compile to a bounded instruction program and run on an iterative
+// backtracking VM with explicit step, backtrack-stack, undo-log and capture
+// limits. Matching is byte-oriented and deterministic leftmost-first:
+// search starts at the earliest byte offset, alternatives are tried in
+// written order, greedy quantifiers prefer longer matches, lazy quantifiers
+// prefer shorter matches, and the first successful path wins its captures.
+// Unsupported (`\p{...}`, lookaround, inline flags) and malformed patterns
+// report explicit error codes and pattern byte offsets through `compile`,
+// `validate` and the `try_*`/`search*` result APIs; the legacy bool/span APIs
+// fail closed (no match) on any error.
 
-extern "lang" fn str_len(s: str) -> usize;
+import std::text;
+import std::unicode;
 
-fn pat_byte(pat: str, i: i32) -> u8 {
-  return pat[i as usize];
+
+/// Maximum pattern length in bytes accepted by the compiler.
+pub const MAX_PATTERN_BYTES: i32 = 256;
+/// Maximum capturing groups (group 0 is the whole match).
+pub const MAX_CAPTURE_GROUPS: i32 = 15;
+/// Capture array slots (group 0 plus up to 15 capturing groups).
+pub const CAPTURE_SLOTS: i32 = 16;
+/// Maximum compiled instructions.
+pub const MAX_CODE: i32 = 256;
+/// Maximum compiled loop-guard slots.
+pub const MAX_LOOPS: i32 = 32;
+/// Maximum explicit repeat bound in `{m,n}`.
+pub const MAX_REPEAT: i32 = 64;
+/// Maximum backtracking choices held at once.
+pub const MAX_BACKTRACK: i32 = 512;
+/// Maximum undo-log entries held at once.
+pub const MAX_UNDO: i32 = 1024;
+/// Default per-call VM instruction budget.
+pub const DEFAULT_MAX_STEPS: i32 = 100000;
+/// Maximum nested lookahead depth.
+pub const MAX_LOOKAROUND_DEPTH: i32 = 8;
+/// Maximum named capture name length in bytes.
+pub const MAX_GROUP_NAME_BYTES: i32 = 32;
+
+/// Error code: pattern accepted.
+pub const ERROR_OK: i32 = 0;
+/// Error code: malformed pattern syntax.
+pub const ERROR_MALFORMED: i32 = 1;
+/// Error code: recognized but unsupported construct.
+pub const ERROR_UNSUPPORTED: i32 = 2;
+/// Error code: pattern/repeat compiled form exceeds fixed capacity.
+pub const ERROR_TOO_LARGE: i32 = 3;
+/// Error code: more capturing groups than supported.
+pub const ERROR_TOO_MANY_GROUPS: i32 = 4;
+/// Error code: backreference does not name an earlier group.
+pub const ERROR_BAD_BACKREFERENCE: i32 = 5;
+/// Error code: VM instruction budget exhausted at run time.
+pub const ERROR_STEP_LIMIT: i32 = 6;
+/// Error code: VM backtrack or undo capacity exhausted at run time.
+pub const ERROR_RESOURCE_LIMIT: i32 = 7;
+/// Error code: two named capture groups share the same name.
+pub const ERROR_DUPLICATE_NAME: i32 = 8;
+
+const OP_CHAR: i32 = 1;
+const OP_ANY: i32 = 2;
+const OP_CLASS: i32 = 3;
+const OP_SHORTHAND: i32 = 4;
+const OP_SPLIT: i32 = 5;
+const OP_JMP: i32 = 6;
+const OP_SAVE_START: i32 = 7;
+const OP_SAVE_END: i32 = 8;
+const OP_ASSERT_START: i32 = 9;
+const OP_ASSERT_END: i32 = 10;
+const OP_WORD_BOUNDARY: i32 = 11;
+const OP_BACKREF: i32 = 12;
+const OP_GUARD: i32 = 13;
+const OP_MATCH: i32 = 14;
+const OP_PROPERTY: i32 = 15;
+const OP_LOOKAROUND_POS: i32 = 16;
+const OP_LOOKAROUND_NEG: i32 = 17;
+const OP_LOOKAROUND_END: i32 = 18;
+const OP_UCHAR: i32 = 19;
+
+const AK_CHAR: i32 = 1;
+const AK_ANY: i32 = 2;
+const AK_CLASS: i32 = 3;
+const AK_SHORTHAND: i32 = 4;
+const AK_ASSERT: i32 = 5;
+const AK_CAPTURE_GROUP: i32 = 6;
+const AK_NONCAP_GROUP: i32 = 7;
+const AK_BACKREF: i32 = 8;
+const AK_PROPERTY: i32 = 9;
+const AK_LOOKAROUND_POS: i32 = 10;
+const AK_LOOKAROUND_NEG: i32 = 11;
+const AK_UCHAR: i32 = 12;
+const AK_NONCAP_GROUP_CI: i32 = 13;
+const AK_NONCAP_GROUP_NOCI: i32 = 14;
+
+const Q_NONE: i32 = 0;
+const Q_STAR: i32 = 1;
+const Q_PLUS: i32 = 2;
+const Q_OPTIONAL: i32 = 3;
+const Q_BOUNDS: i32 = 4;
+
+const MAX_NESTING: i32 = 128;
+
+/// Compilation diagnostic (`code == ERROR_OK` means the pattern is valid;
+/// `offset` is the byte offset in the pattern for compile errors, `-1` for
+/// errors without a pattern location).
+pub struct RegexError {
+  code: i32,
+  offset: i32,
 }
 
-fn escape_byte(e: u8) -> u8 {
-  if e == 110u8 { return 10u8; }
-  if e == 116u8 { return 9u8; }
-  if e == 114u8 { return 13u8; }
-  return e;
+/// Match span result (`found = false`, `start = -1`, `end = -1` when absent).
+pub struct MatchSpan {
+  found: bool,
+  start: i32,
+  end: i32,
+}
+
+/// Checked match result with captures. `ok` is false on compile or runtime
+/// limit errors (see `error`/`offset`); otherwise `found` reports whether a
+/// match exists and `starts`/`ends` hold byte spans for group 0 (whole match)
+/// through `group_count`; unmatched groups have `-1` spans.
+pub struct MatchResult {
+  ok: bool,
+  error: i32,
+  offset: i32,
+  found: bool,
+  start: i32,
+  end: i32,
+  group_count: i32,
+  starts: i32[16],
+  ends: i32[16],
+}
+
+/// Compiled bounded pattern handle. Check `error`/`offset` before use; the
+/// legacy entry points fail closed when `error != 0`.
+pub struct RegexProgram {
+  source: str,
+  ops: i32[256],
+  a: i32[256],
+  b: i32[256],
+  n: i32,
+  groups: i32,
+  loops: i32,
+  error: i32,
+  offset: i32,
+  names: str[16],
+}
+
+struct Atom {
+  kind: i32,
+  a: i32,
+  b: i32,
+  end: i32,
+  pos: i32,
+  name: str,
+}
+
+struct PropParse {
+  ok: bool,
+  pid: i32,
+  neg: bool,
+  next: i32,
+  err: i32,
+  off: i32,
+}
+
+struct Quant {
+  kind: i32,
+  min: i32,
+  max: i32,
+  greedy: bool,
+  end: i32,
+}
+
+struct CItem {
+  ok: bool,
+  single: bool,
+  val: i32,
+  next: i32,
+  err: i32,
+  off: i32,
+  wide: bool,
+}
+
+struct VmState {
+  starts: i32[16],
+  ends: i32[16],
+  loops: i32[32],
+  bt_pc: i32[512],
+  bt_pos: i32[512],
+  bt_undo: i32[512],
+  undo_slot: i32[1024],
+  undo_old: i32[1024],
+  bt_n: i32,
+  undo_n: i32,
+  steps: i32,
+  max_steps: i32,
+  error: i32,
+  error_offset: i32,
+  pc: i32,
+  pos: i32,
+  matched: bool,
+  match_end: i32,
+  look_depth: i32,
+  in_lookaround: i32,
+}
+
+fn zero16() -> i32[16] { return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; }
+fn zero32() -> i32[32] { return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; }
+fn zero256() -> i32[256] { return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; }
+fn zero512() -> i32[512] { return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; }
+fn zero1024() -> i32[1024] { return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]; }
+fn neg16() -> i32[16] { return [-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1]; }
+fn zero_names() -> str[16] { return ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""]; }
+
+const PROP_ASCII: i32 = 1;
+const PROP_ALPHA: i32 = 2;
+const PROP_DIGIT: i32 = 3;
+const PROP_ALNUM: i32 = 4;
+const PROP_SPACE: i32 = 5;
+const PROP_WORD: i32 = 6;
+const PROP_UPPER: i32 = 7;
+const PROP_LOWER: i32 = 8;
+const PROP_PUNCT: i32 = 9;
+const PROP_XDIGIT: i32 = 10;
+const PROP_PRINT: i32 = 11;
+const PROP_CNTRL: i32 = 12;
+const PROP_BLANK: i32 = 13;
+const PROP_GRAPH: i32 = 14;
+
+const PROP_U_L: i32 = 100;
+const PROP_U_LU: i32 = 101;
+const PROP_U_LL: i32 = 102;
+const PROP_U_N: i32 = 103;
+const PROP_U_ND: i32 = 104;
+const PROP_U_P: i32 = 105;
+const PROP_U_S: i32 = 106;
+const PROP_U_Z: i32 = 107;
+const PROP_U_ZS: i32 = 108;
+const PROP_U_M: i32 = 109;
+const PROP_U_CC: i32 = 110;
+const PROP_U_WHITE: i32 = 111;
+const PROP_U_LATIN: i32 = 112;
+const PROP_U_GREEK: i32 = 113;
+const PROP_U_CYRILLIC: i32 = 114;
+const PROP_U_ARABIC: i32 = 115;
+const PROP_U_HEBREW: i32 = 116;
+const PROP_U_DEVANAGARI: i32 = 117;
+const PROP_U_THAI: i32 = 118;
+const PROP_U_HIRAGANA: i32 = 119;
+const PROP_U_KATAKANA: i32 = 120;
+const PROP_U_HANGUL: i32 = 121;
+const PROP_U_HAN: i32 = 122;
+
+fn property_id(name: str) -> i32 {
+  if name == "ASCII" { return PROP_ASCII; }
+  if name == "alpha" { return PROP_ALPHA; }
+  if name == "digit" { return PROP_DIGIT; }
+  if name == "alnum" { return PROP_ALNUM; }
+  if name == "space" { return PROP_SPACE; }
+  if name == "word" { return PROP_WORD; }
+  if name == "upper" { return PROP_UPPER; }
+  if name == "lower" { return PROP_LOWER; }
+  if name == "punct" { return PROP_PUNCT; }
+  if name == "xdigit" { return PROP_XDIGIT; }
+  if name == "print" { return PROP_PRINT; }
+  if name == "cntrl" { return PROP_CNTRL; }
+  if name == "blank" { return PROP_BLANK; }
+  if name == "graph" { return PROP_GRAPH; }
+  if name == "L" || name == "Letter" { return PROP_U_L; }
+  if name == "Lu" || name == "Uppercase_Letter" { return PROP_U_LU; }
+  if name == "Ll" || name == "Lowercase_Letter" { return PROP_U_LL; }
+  if name == "N" || name == "Number" { return PROP_U_N; }
+  if name == "Nd" || name == "Decimal_Number" { return PROP_U_ND; }
+  if name == "P" || name == "Punctuation" { return PROP_U_P; }
+  if name == "S" || name == "Symbol" { return PROP_U_S; }
+  if name == "Z" || name == "Separator" { return PROP_U_Z; }
+  if name == "Zs" || name == "Space_Separator" { return PROP_U_ZS; }
+  if name == "M" || name == "Mark" { return PROP_U_M; }
+  if name == "Cc" || name == "Control" { return PROP_U_CC; }
+  if name == "White_Space" { return PROP_U_WHITE; }
+  if name == "Latin" { return PROP_U_LATIN; }
+  if name == "Greek" { return PROP_U_GREEK; }
+  if name == "Cyrillic" { return PROP_U_CYRILLIC; }
+  if name == "Arabic" { return PROP_U_ARABIC; }
+  if name == "Hebrew" { return PROP_U_HEBREW; }
+  if name == "Devanagari" { return PROP_U_DEVANAGARI; }
+  if name == "Thai" { return PROP_U_THAI; }
+  if name == "Hiragana" { return PROP_U_HIRAGANA; }
+  if name == "Katakana" { return PROP_U_KATAKANA; }
+  if name == "Hangul" { return PROP_U_HANGUL; }
+  if name == "Han" { return PROP_U_HAN; }
+  return -1;
+}
+
+fn utf8_cp_len_at(s: str, pos: i32) -> i32 {
+  i32 n = str_len(s) as i32;
+  if pos < 0 || pos >= n { return 0; }
+  u32 cp = unicode::utf8_decode_at(s, pos as usize);
+  if cp == unicode::invalid_codepoint() { return 0; }
+  return unicode::char_len(s[pos as usize]) as i32;
+}
+
+fn fold_cp(cp: u32) -> u32 {
+  if cp < 128u32 {
+    if cp >= 65u32 && cp <= 90u32 { return cp + 32u32; }
+    return cp;
+  }
+  str s = unicode::utf8_encode(cp);
+  if s == "" { return cp; }
+  str lowered = unicode::to_lower(s);
+  u32 f = unicode::utf8_decode_at(lowered, 0usize);
+  if f == unicode::invalid_codepoint() { return cp; }
+  if f == 962u32 { return 963u32; }
+  if f == 383u32 { return 115u32; }
+  if f == 8490u32 { return 107u32; }
+  if f == 304u32 { return 105u32; }
+  return f;
+}
+
+fn upper_cp(cp: u32) -> u32 {
+  if cp < 128u32 {
+    if cp >= 97u32 && cp <= 122u32 { return cp - 32u32; }
+    return cp;
+  }
+  str s = unicode::utf8_encode(cp);
+  if s == "" { return cp; }
+  str uppered = unicode::to_upper(s);
+  u32 u = unicode::utf8_decode_at(uppered, 0usize);
+  if u == unicode::invalid_codepoint() { return cp; }
+  return u;
+}
+
+fn uprop_L(cp: u32) -> bool {
+  if cp >= 65u32 && cp <= 90u32 { return true; }
+  if cp >= 97u32 && cp <= 122u32 { return true; }
+  if cp == 170u32 { return true; }
+  if cp == 181u32 { return true; }
+  if cp == 186u32 { return true; }
+  if cp >= 192u32 && cp <= 214u32 { return true; }
+  if cp >= 216u32 && cp <= 246u32 { return true; }
+  if cp >= 248u32 && cp <= 705u32 { return true; }
+  if cp >= 710u32 && cp <= 721u32 { return true; }
+  if cp >= 736u32 && cp <= 740u32 { return true; }
+  if cp == 748u32 { return true; }
+  if cp == 750u32 { return true; }
+  if cp >= 880u32 && cp <= 884u32 { return true; }
+  if cp >= 886u32 && cp <= 887u32 { return true; }
+  if cp >= 890u32 && cp <= 893u32 { return true; }
+  if cp == 895u32 { return true; }
+  if cp == 902u32 { return true; }
+  if cp >= 904u32 && cp <= 906u32 { return true; }
+  if cp == 908u32 { return true; }
+  if cp >= 910u32 && cp <= 929u32 { return true; }
+  if cp >= 931u32 && cp <= 1013u32 { return true; }
+  if cp >= 1015u32 && cp <= 1153u32 { return true; }
+  if cp >= 1162u32 && cp <= 1327u32 { return true; }
+  if cp >= 1329u32 && cp <= 1366u32 { return true; }
+  if cp == 1369u32 { return true; }
+  if cp >= 1376u32 && cp <= 1416u32 { return true; }
+  if cp >= 1488u32 && cp <= 1514u32 { return true; }
+  if cp >= 1519u32 && cp <= 1522u32 { return true; }
+  if cp >= 1568u32 && cp <= 1610u32 { return true; }
+  if cp >= 1646u32 && cp <= 1647u32 { return true; }
+  if cp >= 1649u32 && cp <= 1747u32 { return true; }
+  if cp == 1749u32 { return true; }
+  if cp >= 1765u32 && cp <= 1766u32 { return true; }
+  if cp >= 1774u32 && cp <= 1775u32 { return true; }
+  if cp >= 1786u32 && cp <= 1788u32 { return true; }
+  if cp == 1791u32 { return true; }
+  if cp == 1808u32 { return true; }
+  if cp >= 1810u32 && cp <= 1839u32 { return true; }
+  if cp >= 1869u32 && cp <= 1957u32 { return true; }
+  if cp == 1969u32 { return true; }
+  if cp >= 1994u32 && cp <= 2026u32 { return true; }
+  if cp >= 2036u32 && cp <= 2037u32 { return true; }
+  if cp == 2042u32 { return true; }
+  if cp >= 2048u32 && cp <= 2069u32 { return true; }
+  if cp == 2074u32 { return true; }
+  if cp == 2084u32 { return true; }
+  if cp == 2088u32 { return true; }
+  if cp >= 2112u32 && cp <= 2136u32 { return true; }
+  if cp >= 2144u32 && cp <= 2154u32 { return true; }
+  if cp >= 2160u32 && cp <= 2183u32 { return true; }
+  if cp >= 2185u32 && cp <= 2190u32 { return true; }
+  if cp >= 2208u32 && cp <= 2249u32 { return true; }
+  if cp >= 2308u32 && cp <= 2361u32 { return true; }
+  if cp == 2365u32 { return true; }
+  if cp == 2384u32 { return true; }
+  if cp >= 2392u32 && cp <= 2401u32 { return true; }
+  if cp >= 2417u32 && cp <= 2432u32 { return true; }
+  if cp >= 2437u32 && cp <= 2444u32 { return true; }
+  if cp >= 2447u32 && cp <= 2448u32 { return true; }
+  if cp >= 2451u32 && cp <= 2472u32 { return true; }
+  if cp >= 2474u32 && cp <= 2480u32 { return true; }
+  if cp == 2482u32 { return true; }
+  if cp >= 2486u32 && cp <= 2489u32 { return true; }
+  if cp == 2493u32 { return true; }
+  if cp == 2510u32 { return true; }
+  if cp >= 2524u32 && cp <= 2525u32 { return true; }
+  if cp >= 2527u32 && cp <= 2529u32 { return true; }
+  if cp >= 2544u32 && cp <= 2545u32 { return true; }
+  if cp == 2556u32 { return true; }
+  if cp >= 2565u32 && cp <= 2570u32 { return true; }
+  if cp >= 2575u32 && cp <= 2576u32 { return true; }
+  if cp >= 2579u32 && cp <= 2600u32 { return true; }
+  if cp >= 2602u32 && cp <= 2608u32 { return true; }
+  if cp >= 2610u32 && cp <= 2611u32 { return true; }
+  if cp >= 2613u32 && cp <= 2614u32 { return true; }
+  if cp >= 2616u32 && cp <= 2617u32 { return true; }
+  if cp >= 2649u32 && cp <= 2652u32 { return true; }
+  if cp == 2654u32 { return true; }
+  if cp >= 2674u32 && cp <= 2676u32 { return true; }
+  if cp >= 2693u32 && cp <= 2701u32 { return true; }
+  if cp >= 2703u32 && cp <= 2705u32 { return true; }
+  if cp >= 2707u32 && cp <= 2728u32 { return true; }
+  if cp >= 2730u32 && cp <= 2736u32 { return true; }
+  if cp >= 2738u32 && cp <= 2739u32 { return true; }
+  if cp >= 2741u32 && cp <= 2745u32 { return true; }
+  if cp == 2749u32 { return true; }
+  if cp == 2768u32 { return true; }
+  if cp >= 2784u32 && cp <= 2785u32 { return true; }
+  if cp == 2809u32 { return true; }
+  if cp >= 2821u32 && cp <= 2828u32 { return true; }
+  if cp >= 2831u32 && cp <= 2832u32 { return true; }
+  if cp >= 2835u32 && cp <= 2856u32 { return true; }
+  if cp >= 2858u32 && cp <= 2864u32 { return true; }
+  if cp >= 2866u32 && cp <= 2867u32 { return true; }
+  if cp >= 2869u32 && cp <= 2873u32 { return true; }
+  if cp == 2877u32 { return true; }
+  if cp >= 2908u32 && cp <= 2909u32 { return true; }
+  if cp >= 2911u32 && cp <= 2913u32 { return true; }
+  if cp == 2929u32 { return true; }
+  if cp == 2947u32 { return true; }
+  if cp >= 2949u32 && cp <= 2954u32 { return true; }
+  if cp >= 2958u32 && cp <= 2960u32 { return true; }
+  if cp >= 2962u32 && cp <= 2965u32 { return true; }
+  if cp >= 2969u32 && cp <= 2970u32 { return true; }
+  if cp == 2972u32 { return true; }
+  if cp >= 2974u32 && cp <= 2975u32 { return true; }
+  if cp >= 2979u32 && cp <= 2980u32 { return true; }
+  if cp >= 2984u32 && cp <= 2986u32 { return true; }
+  if cp >= 2990u32 && cp <= 3001u32 { return true; }
+  if cp == 3024u32 { return true; }
+  if cp >= 3077u32 && cp <= 3084u32 { return true; }
+  if cp >= 3086u32 && cp <= 3088u32 { return true; }
+  if cp >= 3090u32 && cp <= 3112u32 { return true; }
+  if cp >= 3114u32 && cp <= 3129u32 { return true; }
+  if cp == 3133u32 { return true; }
+  if cp >= 3160u32 && cp <= 3162u32 { return true; }
+  if cp == 3165u32 { return true; }
+  if cp >= 3168u32 && cp <= 3169u32 { return true; }
+  if cp == 3200u32 { return true; }
+  if cp >= 3205u32 && cp <= 3212u32 { return true; }
+  if cp >= 3214u32 && cp <= 3216u32 { return true; }
+  if cp >= 3218u32 && cp <= 3240u32 { return true; }
+  if cp >= 3242u32 && cp <= 3251u32 { return true; }
+  if cp >= 3253u32 && cp <= 3257u32 { return true; }
+  if cp == 3261u32 { return true; }
+  if cp >= 3293u32 && cp <= 3294u32 { return true; }
+  if cp >= 3296u32 && cp <= 3297u32 { return true; }
+  if cp >= 3313u32 && cp <= 3314u32 { return true; }
+  if cp >= 3332u32 && cp <= 3340u32 { return true; }
+  if cp >= 3342u32 && cp <= 3344u32 { return true; }
+  if cp >= 3346u32 && cp <= 3386u32 { return true; }
+  if cp == 3389u32 { return true; }
+  if cp == 3406u32 { return true; }
+  if cp >= 3412u32 && cp <= 3414u32 { return true; }
+  if cp >= 3423u32 && cp <= 3425u32 { return true; }
+  if cp >= 3450u32 && cp <= 3455u32 { return true; }
+  if cp >= 3461u32 && cp <= 3478u32 { return true; }
+  if cp >= 3482u32 && cp <= 3505u32 { return true; }
+  if cp >= 3507u32 && cp <= 3515u32 { return true; }
+  if cp == 3517u32 { return true; }
+  if cp >= 3520u32 && cp <= 3526u32 { return true; }
+  if cp >= 3585u32 && cp <= 3632u32 { return true; }
+  if cp >= 3634u32 && cp <= 3635u32 { return true; }
+  if cp >= 3648u32 && cp <= 3654u32 { return true; }
+  if cp >= 3713u32 && cp <= 3714u32 { return true; }
+  if cp == 3716u32 { return true; }
+  if cp >= 3718u32 && cp <= 3722u32 { return true; }
+  if cp >= 3724u32 && cp <= 3747u32 { return true; }
+  if cp == 3749u32 { return true; }
+  if cp >= 3751u32 && cp <= 3760u32 { return true; }
+  if cp >= 3762u32 && cp <= 3763u32 { return true; }
+  if cp == 3773u32 { return true; }
+  if cp >= 3776u32 && cp <= 3780u32 { return true; }
+  if cp == 3782u32 { return true; }
+  if cp >= 3804u32 && cp <= 3807u32 { return true; }
+  if cp == 3840u32 { return true; }
+  if cp >= 3904u32 && cp <= 3911u32 { return true; }
+  if cp >= 3913u32 && cp <= 3948u32 { return true; }
+  if cp >= 3976u32 && cp <= 3980u32 { return true; }
+  if cp >= 4096u32 && cp <= 4138u32 { return true; }
+  if cp == 4159u32 { return true; }
+  if cp >= 4176u32 && cp <= 4181u32 { return true; }
+  if cp >= 4186u32 && cp <= 4189u32 { return true; }
+  if cp == 4193u32 { return true; }
+  if cp >= 4197u32 && cp <= 4198u32 { return true; }
+  if cp >= 4206u32 && cp <= 4208u32 { return true; }
+  if cp >= 4213u32 && cp <= 4225u32 { return true; }
+  if cp == 4238u32 { return true; }
+  if cp >= 4256u32 && cp <= 4293u32 { return true; }
+  if cp == 4295u32 { return true; }
+  if cp == 4301u32 { return true; }
+  if cp >= 4304u32 && cp <= 4346u32 { return true; }
+  if cp >= 4348u32 && cp <= 4680u32 { return true; }
+  if cp >= 4682u32 && cp <= 4685u32 { return true; }
+  if cp >= 4688u32 && cp <= 4694u32 { return true; }
+  if cp == 4696u32 { return true; }
+  if cp >= 4698u32 && cp <= 4701u32 { return true; }
+  if cp >= 4704u32 && cp <= 4744u32 { return true; }
+  if cp >= 4746u32 && cp <= 4749u32 { return true; }
+  if cp >= 4752u32 && cp <= 4784u32 { return true; }
+  if cp >= 4786u32 && cp <= 4789u32 { return true; }
+  if cp >= 4792u32 && cp <= 4798u32 { return true; }
+  if cp == 4800u32 { return true; }
+  if cp >= 4802u32 && cp <= 4805u32 { return true; }
+  if cp >= 4808u32 && cp <= 4822u32 { return true; }
+  if cp >= 4824u32 && cp <= 4880u32 { return true; }
+  if cp >= 4882u32 && cp <= 4885u32 { return true; }
+  if cp >= 4888u32 && cp <= 4954u32 { return true; }
+  if cp >= 4992u32 && cp <= 5007u32 { return true; }
+  if cp >= 5024u32 && cp <= 5109u32 { return true; }
+  if cp >= 5112u32 && cp <= 5117u32 { return true; }
+  if cp >= 5121u32 && cp <= 5740u32 { return true; }
+  if cp >= 5743u32 && cp <= 5759u32 { return true; }
+  if cp >= 5761u32 && cp <= 5786u32 { return true; }
+  if cp >= 5792u32 && cp <= 5866u32 { return true; }
+  if cp >= 5873u32 && cp <= 5880u32 { return true; }
+  if cp >= 5888u32 && cp <= 5905u32 { return true; }
+  if cp >= 5919u32 && cp <= 5937u32 { return true; }
+  if cp >= 5952u32 && cp <= 5969u32 { return true; }
+  if cp >= 5984u32 && cp <= 5996u32 { return true; }
+  if cp >= 5998u32 && cp <= 6000u32 { return true; }
+  if cp >= 6016u32 && cp <= 6067u32 { return true; }
+  if cp == 6103u32 { return true; }
+  if cp == 6108u32 { return true; }
+  if cp >= 6176u32 && cp <= 6264u32 { return true; }
+  if cp >= 6272u32 && cp <= 6276u32 { return true; }
+  if cp >= 6279u32 && cp <= 6312u32 { return true; }
+  if cp == 6314u32 { return true; }
+  if cp >= 6320u32 && cp <= 6389u32 { return true; }
+  if cp >= 6400u32 && cp <= 6430u32 { return true; }
+  if cp >= 6480u32 && cp <= 6509u32 { return true; }
+  if cp >= 6512u32 && cp <= 6516u32 { return true; }
+  if cp >= 6528u32 && cp <= 6571u32 { return true; }
+  if cp >= 6576u32 && cp <= 6601u32 { return true; }
+  if cp >= 6656u32 && cp <= 6678u32 { return true; }
+  if cp >= 6688u32 && cp <= 6740u32 { return true; }
+  if cp == 6823u32 { return true; }
+  if cp >= 6917u32 && cp <= 6963u32 { return true; }
+  if cp >= 6981u32 && cp <= 6988u32 { return true; }
+  if cp >= 7043u32 && cp <= 7072u32 { return true; }
+  if cp >= 7086u32 && cp <= 7087u32 { return true; }
+  if cp >= 7098u32 && cp <= 7141u32 { return true; }
+  if cp >= 7168u32 && cp <= 7203u32 { return true; }
+  if cp >= 7245u32 && cp <= 7247u32 { return true; }
+  if cp >= 7258u32 && cp <= 7293u32 { return true; }
+  if cp >= 7296u32 && cp <= 7306u32 { return true; }
+  if cp >= 7312u32 && cp <= 7354u32 { return true; }
+  if cp >= 7357u32 && cp <= 7359u32 { return true; }
+  if cp >= 7401u32 && cp <= 7404u32 { return true; }
+  if cp >= 7406u32 && cp <= 7411u32 { return true; }
+  if cp >= 7413u32 && cp <= 7414u32 { return true; }
+  if cp == 7418u32 { return true; }
+  if cp >= 7424u32 && cp <= 7615u32 { return true; }
+  if cp >= 7680u32 && cp <= 7957u32 { return true; }
+  if cp >= 7960u32 && cp <= 7965u32 { return true; }
+  if cp >= 7968u32 && cp <= 8005u32 { return true; }
+  if cp >= 8008u32 && cp <= 8013u32 { return true; }
+  if cp >= 8016u32 && cp <= 8023u32 { return true; }
+  if cp == 8025u32 { return true; }
+  if cp == 8027u32 { return true; }
+  if cp == 8029u32 { return true; }
+  if cp >= 8031u32 && cp <= 8061u32 { return true; }
+  if cp >= 8064u32 && cp <= 8116u32 { return true; }
+  if cp >= 8118u32 && cp <= 8124u32 { return true; }
+  if cp == 8126u32 { return true; }
+  if cp >= 8130u32 && cp <= 8132u32 { return true; }
+  if cp >= 8134u32 && cp <= 8140u32 { return true; }
+  if cp >= 8144u32 && cp <= 8147u32 { return true; }
+  if cp >= 8150u32 && cp <= 8155u32 { return true; }
+  if cp >= 8160u32 && cp <= 8172u32 { return true; }
+  if cp >= 8178u32 && cp <= 8180u32 { return true; }
+  if cp >= 8182u32 && cp <= 8188u32 { return true; }
+  if cp == 8305u32 { return true; }
+  if cp == 8319u32 { return true; }
+  if cp >= 8336u32 && cp <= 8348u32 { return true; }
+  if cp == 8450u32 { return true; }
+  if cp == 8455u32 { return true; }
+  if cp >= 8458u32 && cp <= 8467u32 { return true; }
+  if cp == 8469u32 { return true; }
+  if cp >= 8473u32 && cp <= 8477u32 { return true; }
+  if cp == 8484u32 { return true; }
+  if cp == 8486u32 { return true; }
+  if cp == 8488u32 { return true; }
+  if cp >= 8490u32 && cp <= 8493u32 { return true; }
+  if cp >= 8495u32 && cp <= 8505u32 { return true; }
+  if cp >= 8508u32 && cp <= 8511u32 { return true; }
+  if cp >= 8517u32 && cp <= 8521u32 { return true; }
+  if cp == 8526u32 { return true; }
+  if cp >= 8579u32 && cp <= 8580u32 { return true; }
+  if cp >= 11264u32 && cp <= 11492u32 { return true; }
+  if cp >= 11499u32 && cp <= 11502u32 { return true; }
+  if cp >= 11506u32 && cp <= 11507u32 { return true; }
+  if cp >= 11520u32 && cp <= 11557u32 { return true; }
+  if cp == 11559u32 { return true; }
+  if cp == 11565u32 { return true; }
+  if cp >= 11568u32 && cp <= 11623u32 { return true; }
+  if cp == 11631u32 { return true; }
+  if cp >= 11648u32 && cp <= 11670u32 { return true; }
+  if cp >= 11680u32 && cp <= 11686u32 { return true; }
+  if cp >= 11688u32 && cp <= 11694u32 { return true; }
+  if cp >= 11696u32 && cp <= 11702u32 { return true; }
+  if cp >= 11704u32 && cp <= 11710u32 { return true; }
+  if cp >= 11712u32 && cp <= 11718u32 { return true; }
+  if cp >= 11720u32 && cp <= 11726u32 { return true; }
+  if cp >= 11728u32 && cp <= 11734u32 { return true; }
+  if cp >= 11736u32 && cp <= 11742u32 { return true; }
+  if cp == 11823u32 { return true; }
+  if cp >= 12293u32 && cp <= 12294u32 { return true; }
+  if cp >= 12337u32 && cp <= 12341u32 { return true; }
+  if cp >= 12347u32 && cp <= 12348u32 { return true; }
+  if cp >= 12353u32 && cp <= 12438u32 { return true; }
+  if cp >= 12445u32 && cp <= 12447u32 { return true; }
+  if cp >= 12449u32 && cp <= 12538u32 { return true; }
+  if cp >= 12540u32 && cp <= 12543u32 { return true; }
+  if cp >= 12549u32 && cp <= 12591u32 { return true; }
+  if cp >= 12593u32 && cp <= 12686u32 { return true; }
+  if cp >= 12704u32 && cp <= 12735u32 { return true; }
+  if cp >= 12784u32 && cp <= 12799u32 { return true; }
+  if cp >= 13312u32 && cp <= 19903u32 { return true; }
+  if cp >= 19968u32 && cp <= 42124u32 { return true; }
+  if cp >= 42192u32 && cp <= 42237u32 { return true; }
+  if cp >= 42240u32 && cp <= 42508u32 { return true; }
+  if cp >= 42512u32 && cp <= 42527u32 { return true; }
+  if cp >= 42538u32 && cp <= 42539u32 { return true; }
+  if cp >= 42560u32 && cp <= 42606u32 { return true; }
+  if cp >= 42623u32 && cp <= 42653u32 { return true; }
+  if cp >= 42656u32 && cp <= 42725u32 { return true; }
+  if cp >= 42775u32 && cp <= 42783u32 { return true; }
+  if cp >= 42786u32 && cp <= 42888u32 { return true; }
+  if cp >= 42891u32 && cp <= 42957u32 { return true; }
+  if cp >= 42960u32 && cp <= 42961u32 { return true; }
+  if cp == 42963u32 { return true; }
+  if cp >= 42965u32 && cp <= 42972u32 { return true; }
+  if cp >= 42994u32 && cp <= 43009u32 { return true; }
+  if cp >= 43011u32 && cp <= 43013u32 { return true; }
+  if cp >= 43015u32 && cp <= 43018u32 { return true; }
+  if cp >= 43020u32 && cp <= 43042u32 { return true; }
+  if cp >= 43072u32 && cp <= 43123u32 { return true; }
+  if cp >= 43138u32 && cp <= 43187u32 { return true; }
+  if cp >= 43250u32 && cp <= 43255u32 { return true; }
+  if cp == 43259u32 { return true; }
+  if cp >= 43261u32 && cp <= 43262u32 { return true; }
+  if cp >= 43274u32 && cp <= 43301u32 { return true; }
+  if cp >= 43312u32 && cp <= 43334u32 { return true; }
+  if cp >= 43360u32 && cp <= 43388u32 { return true; }
+  if cp >= 43396u32 && cp <= 43442u32 { return true; }
+  if cp == 43471u32 { return true; }
+  if cp >= 43488u32 && cp <= 43492u32 { return true; }
+  if cp >= 43494u32 && cp <= 43503u32 { return true; }
+  if cp >= 43514u32 && cp <= 43518u32 { return true; }
+  if cp >= 43520u32 && cp <= 43560u32 { return true; }
+  if cp >= 43584u32 && cp <= 43586u32 { return true; }
+  if cp >= 43588u32 && cp <= 43595u32 { return true; }
+  if cp >= 43616u32 && cp <= 43638u32 { return true; }
+  if cp == 43642u32 { return true; }
+  if cp >= 43646u32 && cp <= 43695u32 { return true; }
+  if cp == 43697u32 { return true; }
+  if cp >= 43701u32 && cp <= 43702u32 { return true; }
+  if cp >= 43705u32 && cp <= 43709u32 { return true; }
+  if cp == 43712u32 { return true; }
+  if cp == 43714u32 { return true; }
+  if cp >= 43739u32 && cp <= 43741u32 { return true; }
+  if cp >= 43744u32 && cp <= 43754u32 { return true; }
+  if cp >= 43762u32 && cp <= 43764u32 { return true; }
+  if cp >= 43777u32 && cp <= 43782u32 { return true; }
+  if cp >= 43785u32 && cp <= 43790u32 { return true; }
+  if cp >= 43793u32 && cp <= 43798u32 { return true; }
+  if cp >= 43808u32 && cp <= 43814u32 { return true; }
+  if cp >= 43816u32 && cp <= 43822u32 { return true; }
+  if cp >= 43824u32 && cp <= 43866u32 { return true; }
+  if cp >= 43868u32 && cp <= 43881u32 { return true; }
+  if cp >= 43888u32 && cp <= 44002u32 { return true; }
+  if cp >= 44032u32 && cp <= 55203u32 { return true; }
+  if cp >= 55216u32 && cp <= 55238u32 { return true; }
+  if cp >= 55243u32 && cp <= 55291u32 { return true; }
+  if cp >= 63744u32 && cp <= 64109u32 { return true; }
+  if cp >= 64112u32 && cp <= 64217u32 { return true; }
+  if cp >= 64256u32 && cp <= 64262u32 { return true; }
+  if cp >= 64275u32 && cp <= 64279u32 { return true; }
+  if cp == 64285u32 { return true; }
+  if cp >= 64287u32 && cp <= 64296u32 { return true; }
+  if cp >= 64298u32 && cp <= 64310u32 { return true; }
+  if cp >= 64312u32 && cp <= 64316u32 { return true; }
+  if cp == 64318u32 { return true; }
+  if cp >= 64320u32 && cp <= 64321u32 { return true; }
+  if cp >= 64323u32 && cp <= 64324u32 { return true; }
+  if cp >= 64326u32 && cp <= 64433u32 { return true; }
+  if cp >= 64467u32 && cp <= 64829u32 { return true; }
+  if cp >= 64848u32 && cp <= 64911u32 { return true; }
+  if cp >= 64914u32 && cp <= 64967u32 { return true; }
+  if cp >= 65008u32 && cp <= 65019u32 { return true; }
+  if cp >= 65136u32 && cp <= 65140u32 { return true; }
+  if cp >= 65142u32 && cp <= 65276u32 { return true; }
+  if cp >= 65313u32 && cp <= 65338u32 { return true; }
+  if cp >= 65345u32 && cp <= 65370u32 { return true; }
+  if cp >= 65382u32 && cp <= 65470u32 { return true; }
+  if cp >= 65474u32 && cp <= 65479u32 { return true; }
+  if cp >= 65482u32 && cp <= 65487u32 { return true; }
+  if cp >= 65490u32 && cp <= 65495u32 { return true; }
+  if cp >= 65498u32 && cp <= 65500u32 { return true; }
+  return false;
+}
+
+fn uprop_N(cp: u32) -> bool {
+  if cp >= 48u32 && cp <= 57u32 { return true; }
+  if cp >= 178u32 && cp <= 179u32 { return true; }
+  if cp == 185u32 { return true; }
+  if cp >= 188u32 && cp <= 190u32 { return true; }
+  if cp >= 1632u32 && cp <= 1641u32 { return true; }
+  if cp >= 1776u32 && cp <= 1785u32 { return true; }
+  if cp >= 1984u32 && cp <= 1993u32 { return true; }
+  if cp >= 2406u32 && cp <= 2415u32 { return true; }
+  if cp >= 2534u32 && cp <= 2543u32 { return true; }
+  if cp >= 2548u32 && cp <= 2553u32 { return true; }
+  if cp >= 2662u32 && cp <= 2671u32 { return true; }
+  if cp >= 2790u32 && cp <= 2799u32 { return true; }
+  if cp >= 2918u32 && cp <= 2927u32 { return true; }
+  if cp >= 2930u32 && cp <= 2935u32 { return true; }
+  if cp >= 3046u32 && cp <= 3058u32 { return true; }
+  if cp >= 3174u32 && cp <= 3183u32 { return true; }
+  if cp >= 3192u32 && cp <= 3198u32 { return true; }
+  if cp >= 3302u32 && cp <= 3311u32 { return true; }
+  if cp >= 3416u32 && cp <= 3422u32 { return true; }
+  if cp >= 3430u32 && cp <= 3448u32 { return true; }
+  if cp >= 3558u32 && cp <= 3567u32 { return true; }
+  if cp >= 3664u32 && cp <= 3673u32 { return true; }
+  if cp >= 3792u32 && cp <= 3801u32 { return true; }
+  if cp >= 3872u32 && cp <= 3891u32 { return true; }
+  if cp >= 4160u32 && cp <= 4169u32 { return true; }
+  if cp >= 4240u32 && cp <= 4249u32 { return true; }
+  if cp >= 4969u32 && cp <= 4988u32 { return true; }
+  if cp >= 5870u32 && cp <= 5872u32 { return true; }
+  if cp >= 6112u32 && cp <= 6121u32 { return true; }
+  if cp >= 6128u32 && cp <= 6137u32 { return true; }
+  if cp >= 6160u32 && cp <= 6169u32 { return true; }
+  if cp >= 6470u32 && cp <= 6479u32 { return true; }
+  if cp >= 6608u32 && cp <= 6618u32 { return true; }
+  if cp >= 6784u32 && cp <= 6793u32 { return true; }
+  if cp >= 6800u32 && cp <= 6809u32 { return true; }
+  if cp >= 6992u32 && cp <= 7001u32 { return true; }
+  if cp >= 7088u32 && cp <= 7097u32 { return true; }
+  if cp >= 7232u32 && cp <= 7241u32 { return true; }
+  if cp >= 7248u32 && cp <= 7257u32 { return true; }
+  if cp == 8304u32 { return true; }
+  if cp >= 8308u32 && cp <= 8313u32 { return true; }
+  if cp >= 8320u32 && cp <= 8329u32 { return true; }
+  if cp >= 8528u32 && cp <= 8578u32 { return true; }
+  if cp >= 8581u32 && cp <= 8585u32 { return true; }
+  if cp >= 9312u32 && cp <= 9371u32 { return true; }
+  if cp >= 9450u32 && cp <= 9471u32 { return true; }
+  if cp >= 10102u32 && cp <= 10131u32 { return true; }
+  if cp == 11517u32 { return true; }
+  if cp == 12295u32 { return true; }
+  if cp >= 12321u32 && cp <= 12329u32 { return true; }
+  if cp >= 12344u32 && cp <= 12346u32 { return true; }
+  if cp >= 12690u32 && cp <= 12693u32 { return true; }
+  if cp >= 12832u32 && cp <= 12841u32 { return true; }
+  if cp >= 12872u32 && cp <= 12879u32 { return true; }
+  if cp >= 12881u32 && cp <= 12895u32 { return true; }
+  if cp >= 12928u32 && cp <= 12937u32 { return true; }
+  if cp >= 12977u32 && cp <= 12991u32 { return true; }
+  if cp >= 42528u32 && cp <= 42537u32 { return true; }
+  if cp >= 42726u32 && cp <= 42735u32 { return true; }
+  if cp >= 43056u32 && cp <= 43061u32 { return true; }
+  if cp >= 43216u32 && cp <= 43225u32 { return true; }
+  if cp >= 43264u32 && cp <= 43273u32 { return true; }
+  if cp >= 43472u32 && cp <= 43481u32 { return true; }
+  if cp >= 43504u32 && cp <= 43513u32 { return true; }
+  if cp >= 43600u32 && cp <= 43609u32 { return true; }
+  if cp >= 44016u32 && cp <= 44025u32 { return true; }
+  if cp >= 65296u32 && cp <= 65305u32 { return true; }
+  return false;
+}
+
+fn uprop_P(cp: u32) -> bool {
+  if cp >= 33u32 && cp <= 35u32 { return true; }
+  if cp >= 37u32 && cp <= 42u32 { return true; }
+  if cp >= 44u32 && cp <= 47u32 { return true; }
+  if cp >= 58u32 && cp <= 59u32 { return true; }
+  if cp >= 63u32 && cp <= 64u32 { return true; }
+  if cp >= 91u32 && cp <= 93u32 { return true; }
+  if cp == 95u32 { return true; }
+  if cp == 123u32 { return true; }
+  if cp == 125u32 { return true; }
+  if cp == 161u32 { return true; }
+  if cp == 167u32 { return true; }
+  if cp == 171u32 { return true; }
+  if cp >= 182u32 && cp <= 183u32 { return true; }
+  if cp == 187u32 { return true; }
+  if cp == 191u32 { return true; }
+  if cp == 894u32 { return true; }
+  if cp == 903u32 { return true; }
+  if cp >= 1370u32 && cp <= 1375u32 { return true; }
+  if cp >= 1417u32 && cp <= 1418u32 { return true; }
+  if cp == 1470u32 { return true; }
+  if cp == 1472u32 { return true; }
+  if cp == 1475u32 { return true; }
+  if cp == 1478u32 { return true; }
+  if cp >= 1523u32 && cp <= 1524u32 { return true; }
+  if cp >= 1545u32 && cp <= 1546u32 { return true; }
+  if cp >= 1548u32 && cp <= 1549u32 { return true; }
+  if cp == 1563u32 { return true; }
+  if cp >= 1565u32 && cp <= 1567u32 { return true; }
+  if cp >= 1642u32 && cp <= 1645u32 { return true; }
+  if cp == 1748u32 { return true; }
+  if cp >= 1792u32 && cp <= 1805u32 { return true; }
+  if cp >= 2039u32 && cp <= 2041u32 { return true; }
+  if cp >= 2096u32 && cp <= 2110u32 { return true; }
+  if cp == 2142u32 { return true; }
+  if cp >= 2404u32 && cp <= 2405u32 { return true; }
+  if cp == 2416u32 { return true; }
+  if cp == 2557u32 { return true; }
+  if cp == 2678u32 { return true; }
+  if cp == 2800u32 { return true; }
+  if cp == 3191u32 { return true; }
+  if cp == 3204u32 { return true; }
+  if cp == 3572u32 { return true; }
+  if cp == 3663u32 { return true; }
+  if cp >= 3674u32 && cp <= 3675u32 { return true; }
+  if cp >= 3844u32 && cp <= 3858u32 { return true; }
+  if cp == 3860u32 { return true; }
+  if cp >= 3898u32 && cp <= 3901u32 { return true; }
+  if cp == 3973u32 { return true; }
+  if cp >= 4048u32 && cp <= 4052u32 { return true; }
+  if cp >= 4057u32 && cp <= 4058u32 { return true; }
+  if cp >= 4170u32 && cp <= 4175u32 { return true; }
+  if cp == 4347u32 { return true; }
+  if cp >= 4960u32 && cp <= 4968u32 { return true; }
+  if cp == 5120u32 { return true; }
+  if cp == 5742u32 { return true; }
+  if cp >= 5787u32 && cp <= 5788u32 { return true; }
+  if cp >= 5867u32 && cp <= 5869u32 { return true; }
+  if cp >= 5941u32 && cp <= 5942u32 { return true; }
+  if cp >= 6100u32 && cp <= 6102u32 { return true; }
+  if cp >= 6104u32 && cp <= 6106u32 { return true; }
+  if cp >= 6144u32 && cp <= 6154u32 { return true; }
+  if cp >= 6468u32 && cp <= 6469u32 { return true; }
+  if cp >= 6686u32 && cp <= 6687u32 { return true; }
+  if cp >= 6816u32 && cp <= 6822u32 { return true; }
+  if cp >= 6824u32 && cp <= 6829u32 { return true; }
+  if cp >= 6990u32 && cp <= 6991u32 { return true; }
+  if cp >= 7002u32 && cp <= 7008u32 { return true; }
+  if cp >= 7037u32 && cp <= 7039u32 { return true; }
+  if cp >= 7164u32 && cp <= 7167u32 { return true; }
+  if cp >= 7227u32 && cp <= 7231u32 { return true; }
+  if cp >= 7294u32 && cp <= 7295u32 { return true; }
+  if cp >= 7360u32 && cp <= 7367u32 { return true; }
+  if cp == 7379u32 { return true; }
+  if cp >= 8208u32 && cp <= 8231u32 { return true; }
+  if cp >= 8240u32 && cp <= 8259u32 { return true; }
+  if cp >= 8261u32 && cp <= 8273u32 { return true; }
+  if cp >= 8275u32 && cp <= 8286u32 { return true; }
+  if cp >= 8317u32 && cp <= 8318u32 { return true; }
+  if cp >= 8333u32 && cp <= 8334u32 { return true; }
+  if cp >= 8968u32 && cp <= 8971u32 { return true; }
+  if cp >= 9001u32 && cp <= 9002u32 { return true; }
+  if cp >= 10088u32 && cp <= 10101u32 { return true; }
+  if cp >= 10181u32 && cp <= 10182u32 { return true; }
+  if cp >= 10214u32 && cp <= 10223u32 { return true; }
+  if cp >= 10627u32 && cp <= 10648u32 { return true; }
+  if cp >= 10712u32 && cp <= 10715u32 { return true; }
+  if cp >= 10748u32 && cp <= 10749u32 { return true; }
+  if cp >= 11513u32 && cp <= 11516u32 { return true; }
+  if cp >= 11518u32 && cp <= 11519u32 { return true; }
+  if cp == 11632u32 { return true; }
+  if cp >= 11776u32 && cp <= 11822u32 { return true; }
+  if cp >= 11824u32 && cp <= 11855u32 { return true; }
+  if cp >= 11858u32 && cp <= 11869u32 { return true; }
+  if cp >= 12289u32 && cp <= 12291u32 { return true; }
+  if cp >= 12296u32 && cp <= 12305u32 { return true; }
+  if cp >= 12308u32 && cp <= 12319u32 { return true; }
+  if cp == 12336u32 { return true; }
+  if cp == 12349u32 { return true; }
+  if cp == 12448u32 { return true; }
+  if cp == 12539u32 { return true; }
+  if cp >= 42238u32 && cp <= 42239u32 { return true; }
+  if cp >= 42509u32 && cp <= 42511u32 { return true; }
+  if cp == 42611u32 { return true; }
+  if cp == 42622u32 { return true; }
+  if cp >= 42738u32 && cp <= 42743u32 { return true; }
+  if cp >= 43124u32 && cp <= 43127u32 { return true; }
+  if cp >= 43214u32 && cp <= 43215u32 { return true; }
+  if cp >= 43256u32 && cp <= 43258u32 { return true; }
+  if cp == 43260u32 { return true; }
+  if cp >= 43310u32 && cp <= 43311u32 { return true; }
+  if cp == 43359u32 { return true; }
+  if cp >= 43457u32 && cp <= 43469u32 { return true; }
+  if cp >= 43486u32 && cp <= 43487u32 { return true; }
+  if cp >= 43612u32 && cp <= 43615u32 { return true; }
+  if cp >= 43742u32 && cp <= 43743u32 { return true; }
+  if cp >= 43760u32 && cp <= 43761u32 { return true; }
+  if cp == 44011u32 { return true; }
+  if cp >= 64830u32 && cp <= 64831u32 { return true; }
+  if cp >= 65040u32 && cp <= 65049u32 { return true; }
+  if cp >= 65072u32 && cp <= 65106u32 { return true; }
+  if cp >= 65108u32 && cp <= 65121u32 { return true; }
+  if cp == 65123u32 { return true; }
+  if cp == 65128u32 { return true; }
+  if cp >= 65130u32 && cp <= 65131u32 { return true; }
+  if cp >= 65281u32 && cp <= 65283u32 { return true; }
+  if cp >= 65285u32 && cp <= 65290u32 { return true; }
+  if cp >= 65292u32 && cp <= 65295u32 { return true; }
+  if cp >= 65306u32 && cp <= 65307u32 { return true; }
+  if cp >= 65311u32 && cp <= 65312u32 { return true; }
+  if cp >= 65339u32 && cp <= 65341u32 { return true; }
+  if cp == 65343u32 { return true; }
+  if cp == 65371u32 { return true; }
+  if cp == 65373u32 { return true; }
+  if cp >= 65375u32 && cp <= 65381u32 { return true; }
+  return false;
+}
+
+fn uprop_S(cp: u32) -> bool {
+  if cp == 36u32 { return true; }
+  if cp == 43u32 { return true; }
+  if cp >= 60u32 && cp <= 62u32 { return true; }
+  if cp == 94u32 { return true; }
+  if cp == 96u32 { return true; }
+  if cp == 124u32 { return true; }
+  if cp == 126u32 { return true; }
+  if cp >= 162u32 && cp <= 166u32 { return true; }
+  if cp >= 168u32 && cp <= 169u32 { return true; }
+  if cp == 172u32 { return true; }
+  if cp >= 174u32 && cp <= 177u32 { return true; }
+  if cp == 180u32 { return true; }
+  if cp == 184u32 { return true; }
+  if cp == 215u32 { return true; }
+  if cp == 247u32 { return true; }
+  if cp >= 706u32 && cp <= 709u32 { return true; }
+  if cp >= 722u32 && cp <= 735u32 { return true; }
+  if cp >= 741u32 && cp <= 747u32 { return true; }
+  if cp == 749u32 { return true; }
+  if cp >= 751u32 && cp <= 767u32 { return true; }
+  if cp == 885u32 { return true; }
+  if cp >= 900u32 && cp <= 901u32 { return true; }
+  if cp == 1014u32 { return true; }
+  if cp == 1154u32 { return true; }
+  if cp >= 1421u32 && cp <= 1423u32 { return true; }
+  if cp >= 1542u32 && cp <= 1544u32 { return true; }
+  if cp == 1547u32 { return true; }
+  if cp >= 1550u32 && cp <= 1551u32 { return true; }
+  if cp == 1758u32 { return true; }
+  if cp == 1769u32 { return true; }
+  if cp >= 1789u32 && cp <= 1790u32 { return true; }
+  if cp == 2038u32 { return true; }
+  if cp >= 2046u32 && cp <= 2047u32 { return true; }
+  if cp == 2184u32 { return true; }
+  if cp >= 2546u32 && cp <= 2547u32 { return true; }
+  if cp >= 2554u32 && cp <= 2555u32 { return true; }
+  if cp == 2801u32 { return true; }
+  if cp == 2928u32 { return true; }
+  if cp >= 3059u32 && cp <= 3066u32 { return true; }
+  if cp == 3199u32 { return true; }
+  if cp == 3407u32 { return true; }
+  if cp == 3449u32 { return true; }
+  if cp == 3647u32 { return true; }
+  if cp >= 3841u32 && cp <= 3843u32 { return true; }
+  if cp == 3859u32 { return true; }
+  if cp >= 3861u32 && cp <= 3863u32 { return true; }
+  if cp >= 3866u32 && cp <= 3871u32 { return true; }
+  if cp == 3892u32 { return true; }
+  if cp == 3894u32 { return true; }
+  if cp == 3896u32 { return true; }
+  if cp >= 4030u32 && cp <= 4037u32 { return true; }
+  if cp >= 4039u32 && cp <= 4044u32 { return true; }
+  if cp >= 4046u32 && cp <= 4047u32 { return true; }
+  if cp >= 4053u32 && cp <= 4056u32 { return true; }
+  if cp >= 4254u32 && cp <= 4255u32 { return true; }
+  if cp >= 5008u32 && cp <= 5017u32 { return true; }
+  if cp == 5741u32 { return true; }
+  if cp == 6107u32 { return true; }
+  if cp == 6464u32 { return true; }
+  if cp >= 6622u32 && cp <= 6655u32 { return true; }
+  if cp >= 7009u32 && cp <= 7018u32 { return true; }
+  if cp >= 7028u32 && cp <= 7036u32 { return true; }
+  if cp == 8125u32 { return true; }
+  if cp >= 8127u32 && cp <= 8129u32 { return true; }
+  if cp >= 8141u32 && cp <= 8143u32 { return true; }
+  if cp >= 8157u32 && cp <= 8159u32 { return true; }
+  if cp >= 8173u32 && cp <= 8175u32 { return true; }
+  if cp >= 8189u32 && cp <= 8190u32 { return true; }
+  if cp == 8260u32 { return true; }
+  if cp == 8274u32 { return true; }
+  if cp >= 8314u32 && cp <= 8316u32 { return true; }
+  if cp >= 8330u32 && cp <= 8332u32 { return true; }
+  if cp >= 8352u32 && cp <= 8384u32 { return true; }
+  if cp >= 8448u32 && cp <= 8449u32 { return true; }
+  if cp >= 8451u32 && cp <= 8454u32 { return true; }
+  if cp >= 8456u32 && cp <= 8457u32 { return true; }
+  if cp == 8468u32 { return true; }
+  if cp >= 8470u32 && cp <= 8472u32 { return true; }
+  if cp >= 8478u32 && cp <= 8483u32 { return true; }
+  if cp == 8485u32 { return true; }
+  if cp == 8487u32 { return true; }
+  if cp == 8489u32 { return true; }
+  if cp == 8494u32 { return true; }
+  if cp >= 8506u32 && cp <= 8507u32 { return true; }
+  if cp >= 8512u32 && cp <= 8516u32 { return true; }
+  if cp >= 8522u32 && cp <= 8525u32 { return true; }
+  if cp == 8527u32 { return true; }
+  if cp >= 8586u32 && cp <= 8587u32 { return true; }
+  if cp >= 8592u32 && cp <= 8967u32 { return true; }
+  if cp >= 8972u32 && cp <= 9000u32 { return true; }
+  if cp >= 9003u32 && cp <= 9257u32 { return true; }
+  if cp >= 9280u32 && cp <= 9290u32 { return true; }
+  if cp >= 9372u32 && cp <= 9449u32 { return true; }
+  if cp >= 9472u32 && cp <= 10087u32 { return true; }
+  if cp >= 10132u32 && cp <= 10180u32 { return true; }
+  if cp >= 10183u32 && cp <= 10213u32 { return true; }
+  if cp >= 10224u32 && cp <= 10626u32 { return true; }
+  if cp >= 10649u32 && cp <= 10711u32 { return true; }
+  if cp >= 10716u32 && cp <= 10747u32 { return true; }
+  if cp >= 10750u32 && cp <= 11123u32 { return true; }
+  if cp >= 11126u32 && cp <= 11157u32 { return true; }
+  if cp >= 11159u32 && cp <= 11263u32 { return true; }
+  if cp >= 11493u32 && cp <= 11498u32 { return true; }
+  if cp >= 11856u32 && cp <= 11857u32 { return true; }
+  if cp >= 11904u32 && cp <= 11929u32 { return true; }
+  if cp >= 11931u32 && cp <= 12019u32 { return true; }
+  if cp >= 12032u32 && cp <= 12245u32 { return true; }
+  if cp >= 12272u32 && cp <= 12287u32 { return true; }
+  if cp == 12292u32 { return true; }
+  if cp >= 12306u32 && cp <= 12307u32 { return true; }
+  if cp == 12320u32 { return true; }
+  if cp >= 12342u32 && cp <= 12343u32 { return true; }
+  if cp >= 12350u32 && cp <= 12351u32 { return true; }
+  if cp >= 12443u32 && cp <= 12444u32 { return true; }
+  if cp >= 12688u32 && cp <= 12689u32 { return true; }
+  if cp >= 12694u32 && cp <= 12703u32 { return true; }
+  if cp >= 12736u32 && cp <= 12773u32 { return true; }
+  if cp == 12783u32 { return true; }
+  if cp >= 12800u32 && cp <= 12830u32 { return true; }
+  if cp >= 12842u32 && cp <= 12871u32 { return true; }
+  if cp == 12880u32 { return true; }
+  if cp >= 12896u32 && cp <= 12927u32 { return true; }
+  if cp >= 12938u32 && cp <= 12976u32 { return true; }
+  if cp >= 12992u32 && cp <= 13311u32 { return true; }
+  if cp >= 19904u32 && cp <= 19967u32 { return true; }
+  if cp >= 42128u32 && cp <= 42182u32 { return true; }
+  if cp >= 42752u32 && cp <= 42774u32 { return true; }
+  if cp >= 42784u32 && cp <= 42785u32 { return true; }
+  if cp >= 42889u32 && cp <= 42890u32 { return true; }
+  if cp >= 43048u32 && cp <= 43051u32 { return true; }
+  if cp >= 43062u32 && cp <= 43065u32 { return true; }
+  if cp >= 43639u32 && cp <= 43641u32 { return true; }
+  if cp == 43867u32 { return true; }
+  if cp >= 43882u32 && cp <= 43883u32 { return true; }
+  if cp == 64297u32 { return true; }
+  if cp >= 64434u32 && cp <= 64450u32 { return true; }
+  if cp >= 64832u32 && cp <= 64847u32 { return true; }
+  if cp == 64975u32 { return true; }
+  if cp >= 65020u32 && cp <= 65023u32 { return true; }
+  if cp == 65122u32 { return true; }
+  if cp >= 65124u32 && cp <= 65126u32 { return true; }
+  if cp == 65129u32 { return true; }
+  if cp == 65284u32 { return true; }
+  if cp == 65291u32 { return true; }
+  if cp >= 65308u32 && cp <= 65310u32 { return true; }
+  if cp == 65342u32 { return true; }
+  if cp == 65344u32 { return true; }
+  if cp == 65372u32 { return true; }
+  if cp == 65374u32 { return true; }
+  if cp >= 65504u32 && cp <= 65510u32 { return true; }
+  if cp >= 65512u32 && cp <= 65518u32 { return true; }
+  if cp >= 65532u32 && cp <= 65533u32 { return true; }
+  return false;
+}
+
+fn uprop_Z(cp: u32) -> bool {
+  if cp == 32u32 { return true; }
+  if cp == 160u32 { return true; }
+  if cp == 5760u32 { return true; }
+  if cp >= 8192u32 && cp <= 8202u32 { return true; }
+  if cp >= 8232u32 && cp <= 8233u32 { return true; }
+  if cp == 8239u32 { return true; }
+  if cp == 8287u32 { return true; }
+  if cp == 12288u32 { return true; }
+  return false;
+}
+
+fn uprop_M(cp: u32) -> bool {
+  if cp >= 768u32 && cp <= 879u32 { return true; }
+  if cp >= 1155u32 && cp <= 1161u32 { return true; }
+  if cp >= 1425u32 && cp <= 1469u32 { return true; }
+  if cp == 1471u32 { return true; }
+  if cp >= 1473u32 && cp <= 1474u32 { return true; }
+  if cp >= 1476u32 && cp <= 1477u32 { return true; }
+  if cp == 1479u32 { return true; }
+  if cp >= 1552u32 && cp <= 1562u32 { return true; }
+  if cp >= 1611u32 && cp <= 1631u32 { return true; }
+  if cp == 1648u32 { return true; }
+  if cp >= 1750u32 && cp <= 1756u32 { return true; }
+  if cp >= 1759u32 && cp <= 1764u32 { return true; }
+  if cp >= 1767u32 && cp <= 1768u32 { return true; }
+  if cp >= 1770u32 && cp <= 1773u32 { return true; }
+  if cp == 1809u32 { return true; }
+  if cp >= 1840u32 && cp <= 1866u32 { return true; }
+  if cp >= 1958u32 && cp <= 1968u32 { return true; }
+  if cp >= 2027u32 && cp <= 2035u32 { return true; }
+  if cp == 2045u32 { return true; }
+  if cp >= 2070u32 && cp <= 2073u32 { return true; }
+  if cp >= 2075u32 && cp <= 2083u32 { return true; }
+  if cp >= 2085u32 && cp <= 2087u32 { return true; }
+  if cp >= 2089u32 && cp <= 2093u32 { return true; }
+  if cp >= 2137u32 && cp <= 2139u32 { return true; }
+  if cp >= 2199u32 && cp <= 2207u32 { return true; }
+  if cp >= 2250u32 && cp <= 2273u32 { return true; }
+  if cp >= 2275u32 && cp <= 2307u32 { return true; }
+  if cp >= 2362u32 && cp <= 2364u32 { return true; }
+  if cp >= 2366u32 && cp <= 2383u32 { return true; }
+  if cp >= 2385u32 && cp <= 2391u32 { return true; }
+  if cp >= 2402u32 && cp <= 2403u32 { return true; }
+  if cp >= 2433u32 && cp <= 2435u32 { return true; }
+  if cp == 2492u32 { return true; }
+  if cp >= 2494u32 && cp <= 2500u32 { return true; }
+  if cp >= 2503u32 && cp <= 2504u32 { return true; }
+  if cp >= 2507u32 && cp <= 2509u32 { return true; }
+  if cp == 2519u32 { return true; }
+  if cp >= 2530u32 && cp <= 2531u32 { return true; }
+  if cp == 2558u32 { return true; }
+  if cp >= 2561u32 && cp <= 2563u32 { return true; }
+  if cp == 2620u32 { return true; }
+  if cp >= 2622u32 && cp <= 2626u32 { return true; }
+  if cp >= 2631u32 && cp <= 2632u32 { return true; }
+  if cp >= 2635u32 && cp <= 2637u32 { return true; }
+  if cp == 2641u32 { return true; }
+  if cp >= 2672u32 && cp <= 2673u32 { return true; }
+  if cp == 2677u32 { return true; }
+  if cp >= 2689u32 && cp <= 2691u32 { return true; }
+  if cp == 2748u32 { return true; }
+  if cp >= 2750u32 && cp <= 2757u32 { return true; }
+  if cp >= 2759u32 && cp <= 2761u32 { return true; }
+  if cp >= 2763u32 && cp <= 2765u32 { return true; }
+  if cp >= 2786u32 && cp <= 2787u32 { return true; }
+  if cp >= 2810u32 && cp <= 2815u32 { return true; }
+  if cp >= 2817u32 && cp <= 2819u32 { return true; }
+  if cp == 2876u32 { return true; }
+  if cp >= 2878u32 && cp <= 2884u32 { return true; }
+  if cp >= 2887u32 && cp <= 2888u32 { return true; }
+  if cp >= 2891u32 && cp <= 2893u32 { return true; }
+  if cp >= 2901u32 && cp <= 2903u32 { return true; }
+  if cp >= 2914u32 && cp <= 2915u32 { return true; }
+  if cp == 2946u32 { return true; }
+  if cp >= 3006u32 && cp <= 3010u32 { return true; }
+  if cp >= 3014u32 && cp <= 3016u32 { return true; }
+  if cp >= 3018u32 && cp <= 3021u32 { return true; }
+  if cp == 3031u32 { return true; }
+  if cp >= 3072u32 && cp <= 3076u32 { return true; }
+  if cp == 3132u32 { return true; }
+  if cp >= 3134u32 && cp <= 3140u32 { return true; }
+  if cp >= 3142u32 && cp <= 3144u32 { return true; }
+  if cp >= 3146u32 && cp <= 3149u32 { return true; }
+  if cp >= 3157u32 && cp <= 3158u32 { return true; }
+  if cp >= 3170u32 && cp <= 3171u32 { return true; }
+  if cp >= 3201u32 && cp <= 3203u32 { return true; }
+  if cp == 3260u32 { return true; }
+  if cp >= 3262u32 && cp <= 3268u32 { return true; }
+  if cp >= 3270u32 && cp <= 3272u32 { return true; }
+  if cp >= 3274u32 && cp <= 3277u32 { return true; }
+  if cp >= 3285u32 && cp <= 3286u32 { return true; }
+  if cp >= 3298u32 && cp <= 3299u32 { return true; }
+  if cp == 3315u32 { return true; }
+  if cp >= 3328u32 && cp <= 3331u32 { return true; }
+  if cp >= 3387u32 && cp <= 3388u32 { return true; }
+  if cp >= 3390u32 && cp <= 3396u32 { return true; }
+  if cp >= 3398u32 && cp <= 3400u32 { return true; }
+  if cp >= 3402u32 && cp <= 3405u32 { return true; }
+  if cp == 3415u32 { return true; }
+  if cp >= 3426u32 && cp <= 3427u32 { return true; }
+  if cp >= 3457u32 && cp <= 3459u32 { return true; }
+  if cp == 3530u32 { return true; }
+  if cp >= 3535u32 && cp <= 3540u32 { return true; }
+  if cp == 3542u32 { return true; }
+  if cp >= 3544u32 && cp <= 3551u32 { return true; }
+  if cp >= 3570u32 && cp <= 3571u32 { return true; }
+  if cp == 3633u32 { return true; }
+  if cp >= 3636u32 && cp <= 3642u32 { return true; }
+  if cp >= 3655u32 && cp <= 3662u32 { return true; }
+  if cp == 3761u32 { return true; }
+  if cp >= 3764u32 && cp <= 3772u32 { return true; }
+  if cp >= 3784u32 && cp <= 3790u32 { return true; }
+  if cp >= 3864u32 && cp <= 3865u32 { return true; }
+  if cp == 3893u32 { return true; }
+  if cp == 3895u32 { return true; }
+  if cp == 3897u32 { return true; }
+  if cp >= 3902u32 && cp <= 3903u32 { return true; }
+  if cp >= 3953u32 && cp <= 3972u32 { return true; }
+  if cp >= 3974u32 && cp <= 3975u32 { return true; }
+  if cp >= 3981u32 && cp <= 3991u32 { return true; }
+  if cp >= 3993u32 && cp <= 4028u32 { return true; }
+  if cp == 4038u32 { return true; }
+  if cp >= 4139u32 && cp <= 4158u32 { return true; }
+  if cp >= 4182u32 && cp <= 4185u32 { return true; }
+  if cp >= 4190u32 && cp <= 4192u32 { return true; }
+  if cp >= 4194u32 && cp <= 4196u32 { return true; }
+  if cp >= 4199u32 && cp <= 4205u32 { return true; }
+  if cp >= 4209u32 && cp <= 4212u32 { return true; }
+  if cp >= 4226u32 && cp <= 4237u32 { return true; }
+  if cp == 4239u32 { return true; }
+  if cp >= 4250u32 && cp <= 4253u32 { return true; }
+  if cp >= 4957u32 && cp <= 4959u32 { return true; }
+  if cp >= 5906u32 && cp <= 5909u32 { return true; }
+  if cp >= 5938u32 && cp <= 5940u32 { return true; }
+  if cp >= 5970u32 && cp <= 5971u32 { return true; }
+  if cp >= 6002u32 && cp <= 6003u32 { return true; }
+  if cp >= 6068u32 && cp <= 6099u32 { return true; }
+  if cp == 6109u32 { return true; }
+  if cp >= 6155u32 && cp <= 6157u32 { return true; }
+  if cp == 6159u32 { return true; }
+  if cp >= 6277u32 && cp <= 6278u32 { return true; }
+  if cp == 6313u32 { return true; }
+  if cp >= 6432u32 && cp <= 6443u32 { return true; }
+  if cp >= 6448u32 && cp <= 6459u32 { return true; }
+  if cp >= 6679u32 && cp <= 6683u32 { return true; }
+  if cp >= 6741u32 && cp <= 6750u32 { return true; }
+  if cp >= 6752u32 && cp <= 6780u32 { return true; }
+  if cp == 6783u32 { return true; }
+  if cp >= 6832u32 && cp <= 6862u32 { return true; }
+  if cp >= 6912u32 && cp <= 6916u32 { return true; }
+  if cp >= 6964u32 && cp <= 6980u32 { return true; }
+  if cp >= 7019u32 && cp <= 7027u32 { return true; }
+  if cp >= 7040u32 && cp <= 7042u32 { return true; }
+  if cp >= 7073u32 && cp <= 7085u32 { return true; }
+  if cp >= 7142u32 && cp <= 7155u32 { return true; }
+  if cp >= 7204u32 && cp <= 7223u32 { return true; }
+  if cp >= 7376u32 && cp <= 7378u32 { return true; }
+  if cp >= 7380u32 && cp <= 7400u32 { return true; }
+  if cp == 7405u32 { return true; }
+  if cp == 7412u32 { return true; }
+  if cp >= 7415u32 && cp <= 7417u32 { return true; }
+  if cp >= 7616u32 && cp <= 7679u32 { return true; }
+  if cp >= 8400u32 && cp <= 8432u32 { return true; }
+  if cp >= 11503u32 && cp <= 11505u32 { return true; }
+  if cp == 11647u32 { return true; }
+  if cp >= 11744u32 && cp <= 11775u32 { return true; }
+  if cp >= 12330u32 && cp <= 12335u32 { return true; }
+  if cp >= 12441u32 && cp <= 12442u32 { return true; }
+  if cp >= 42607u32 && cp <= 42610u32 { return true; }
+  if cp >= 42612u32 && cp <= 42621u32 { return true; }
+  if cp >= 42654u32 && cp <= 42655u32 { return true; }
+  if cp >= 42736u32 && cp <= 42737u32 { return true; }
+  if cp == 43010u32 { return true; }
+  if cp == 43014u32 { return true; }
+  if cp == 43019u32 { return true; }
+  if cp >= 43043u32 && cp <= 43047u32 { return true; }
+  if cp == 43052u32 { return true; }
+  if cp >= 43136u32 && cp <= 43137u32 { return true; }
+  if cp >= 43188u32 && cp <= 43205u32 { return true; }
+  if cp >= 43232u32 && cp <= 43249u32 { return true; }
+  if cp == 43263u32 { return true; }
+  if cp >= 43302u32 && cp <= 43309u32 { return true; }
+  if cp >= 43335u32 && cp <= 43347u32 { return true; }
+  if cp >= 43392u32 && cp <= 43395u32 { return true; }
+  if cp >= 43443u32 && cp <= 43456u32 { return true; }
+  if cp == 43493u32 { return true; }
+  if cp >= 43561u32 && cp <= 43574u32 { return true; }
+  if cp == 43587u32 { return true; }
+  if cp >= 43596u32 && cp <= 43597u32 { return true; }
+  if cp >= 43643u32 && cp <= 43645u32 { return true; }
+  if cp == 43696u32 { return true; }
+  if cp >= 43698u32 && cp <= 43700u32 { return true; }
+  if cp >= 43703u32 && cp <= 43704u32 { return true; }
+  if cp >= 43710u32 && cp <= 43711u32 { return true; }
+  if cp == 43713u32 { return true; }
+  if cp >= 43755u32 && cp <= 43759u32 { return true; }
+  if cp >= 43765u32 && cp <= 43766u32 { return true; }
+  if cp >= 44003u32 && cp <= 44010u32 { return true; }
+  if cp >= 44012u32 && cp <= 44013u32 { return true; }
+  if cp == 64286u32 { return true; }
+  if cp >= 65024u32 && cp <= 65039u32 { return true; }
+  if cp >= 65056u32 && cp <= 65071u32 { return true; }
+  return false;
+}
+
+fn uprop_ND(cp: u32) -> bool {
+  if cp >= 48u32 && cp <= 57u32 { return true; }
+  if cp >= 1632u32 && cp <= 1641u32 { return true; }
+  if cp >= 1776u32 && cp <= 1785u32 { return true; }
+  if cp >= 1984u32 && cp <= 1993u32 { return true; }
+  if cp >= 2406u32 && cp <= 2415u32 { return true; }
+  if cp >= 2534u32 && cp <= 2543u32 { return true; }
+  if cp >= 2662u32 && cp <= 2671u32 { return true; }
+  if cp >= 2790u32 && cp <= 2799u32 { return true; }
+  if cp >= 2918u32 && cp <= 2927u32 { return true; }
+  if cp >= 3046u32 && cp <= 3055u32 { return true; }
+  if cp >= 3174u32 && cp <= 3183u32 { return true; }
+  if cp >= 3302u32 && cp <= 3311u32 { return true; }
+  if cp >= 3430u32 && cp <= 3439u32 { return true; }
+  if cp >= 3558u32 && cp <= 3567u32 { return true; }
+  if cp >= 3664u32 && cp <= 3673u32 { return true; }
+  if cp >= 3792u32 && cp <= 3801u32 { return true; }
+  if cp >= 3872u32 && cp <= 3881u32 { return true; }
+  if cp >= 4160u32 && cp <= 4169u32 { return true; }
+  if cp >= 4240u32 && cp <= 4249u32 { return true; }
+  if cp >= 6112u32 && cp <= 6121u32 { return true; }
+  if cp >= 6160u32 && cp <= 6169u32 { return true; }
+  if cp >= 6470u32 && cp <= 6479u32 { return true; }
+  if cp >= 6608u32 && cp <= 6617u32 { return true; }
+  if cp >= 6784u32 && cp <= 6793u32 { return true; }
+  if cp >= 6800u32 && cp <= 6809u32 { return true; }
+  if cp >= 6992u32 && cp <= 7001u32 { return true; }
+  if cp >= 7088u32 && cp <= 7097u32 { return true; }
+  if cp >= 7232u32 && cp <= 7241u32 { return true; }
+  if cp >= 7248u32 && cp <= 7257u32 { return true; }
+  if cp >= 42528u32 && cp <= 42537u32 { return true; }
+  if cp >= 43216u32 && cp <= 43225u32 { return true; }
+  if cp >= 43264u32 && cp <= 43273u32 { return true; }
+  if cp >= 43472u32 && cp <= 43481u32 { return true; }
+  if cp >= 43504u32 && cp <= 43513u32 { return true; }
+  if cp >= 43600u32 && cp <= 43609u32 { return true; }
+  if cp >= 44016u32 && cp <= 44025u32 { return true; }
+  if cp >= 65296u32 && cp <= 65305u32 { return true; }
+  return false;
+}
+
+fn uprop_ZS(cp: u32) -> bool {
+  if cp == 32u32 { return true; }
+  if cp == 160u32 { return true; }
+  if cp == 5760u32 { return true; }
+  if cp >= 8192u32 && cp <= 8202u32 { return true; }
+  if cp == 8239u32 { return true; }
+  if cp == 8287u32 { return true; }
+  if cp == 12288u32 { return true; }
+  return false;
+}
+
+fn uprop_LATIN(cp: u32) -> bool {
+  if cp >= 65u32 && cp <= 90u32 { return true; }
+  if cp >= 97u32 && cp <= 122u32 { return true; }
+  if cp >= 192u32 && cp <= 214u32 { return true; }
+  if cp >= 216u32 && cp <= 246u32 { return true; }
+  if cp >= 248u32 && cp <= 687u32 { return true; }
+  if cp >= 7424u32 && cp <= 7461u32 { return true; }
+  if cp >= 7522u32 && cp <= 7525u32 { return true; }
+  if cp >= 7531u32 && cp <= 7543u32 { return true; }
+  if cp >= 7545u32 && cp <= 7578u32 { return true; }
+  if cp >= 7680u32 && cp <= 7935u32 { return true; }
+  if cp == 8305u32 { return true; }
+  if cp == 8319u32 { return true; }
+  if cp >= 8336u32 && cp <= 8348u32 { return true; }
+  if cp == 8580u32 { return true; }
+  if cp == 11310u32 { return true; }
+  if cp == 11358u32 { return true; }
+  if cp >= 11360u32 && cp <= 11388u32 { return true; }
+  if cp >= 11390u32 && cp <= 11391u32 { return true; }
+  if cp >= 42786u32 && cp <= 42863u32 { return true; }
+  if cp >= 42865u32 && cp <= 42887u32 { return true; }
+  if cp >= 42891u32 && cp <= 42957u32 { return true; }
+  if cp >= 42960u32 && cp <= 42961u32 { return true; }
+  if cp == 42963u32 { return true; }
+  if cp >= 42965u32 && cp <= 42972u32 { return true; }
+  if cp >= 42997u32 && cp <= 42999u32 { return true; }
+  if cp >= 43002u32 && cp <= 43007u32 { return true; }
+  if cp >= 43824u32 && cp <= 43866u32 { return true; }
+  if cp >= 43872u32 && cp <= 43876u32 { return true; }
+  if cp >= 43878u32 && cp <= 43880u32 { return true; }
+  if cp >= 64256u32 && cp <= 64262u32 { return true; }
+  if cp >= 65313u32 && cp <= 65338u32 { return true; }
+  if cp >= 65345u32 && cp <= 65370u32 { return true; }
+  return false;
+}
+
+fn uprop_GREEK(cp: u32) -> bool {
+  if cp >= 834u32 && cp <= 837u32 { return true; }
+  if cp >= 880u32 && cp <= 887u32 { return true; }
+  if cp >= 890u32 && cp <= 895u32 { return true; }
+  if cp >= 900u32 && cp <= 906u32 { return true; }
+  if cp == 908u32 { return true; }
+  if cp >= 910u32 && cp <= 929u32 { return true; }
+  if cp >= 931u32 && cp <= 993u32 { return true; }
+  if cp >= 1008u32 && cp <= 1023u32 { return true; }
+  if cp >= 7462u32 && cp <= 7466u32 { return true; }
+  if cp == 7518u32 { return true; }
+  if cp == 7520u32 { return true; }
+  if cp >= 7526u32 && cp <= 7530u32 { return true; }
+  if cp >= 7936u32 && cp <= 7957u32 { return true; }
+  if cp >= 7960u32 && cp <= 7965u32 { return true; }
+  if cp >= 7968u32 && cp <= 8005u32 { return true; }
+  if cp >= 8008u32 && cp <= 8013u32 { return true; }
+  if cp >= 8016u32 && cp <= 8023u32 { return true; }
+  if cp == 8025u32 { return true; }
+  if cp == 8027u32 { return true; }
+  if cp == 8029u32 { return true; }
+  if cp >= 8031u32 && cp <= 8061u32 { return true; }
+  if cp >= 8064u32 && cp <= 8116u32 { return true; }
+  if cp >= 8118u32 && cp <= 8132u32 { return true; }
+  if cp >= 8134u32 && cp <= 8147u32 { return true; }
+  if cp >= 8150u32 && cp <= 8155u32 { return true; }
+  if cp >= 8157u32 && cp <= 8175u32 { return true; }
+  if cp >= 8178u32 && cp <= 8180u32 { return true; }
+  if cp >= 8182u32 && cp <= 8190u32 { return true; }
+  if cp == 8489u32 { return true; }
+  if cp >= 10009u32 && cp <= 10010u32 { return true; }
+  if cp == 43877u32 { return true; }
+  return false;
+}
+
+fn uprop_CYRILLIC(cp: u32) -> bool {
+  if cp >= 1024u32 && cp <= 1327u32 { return true; }
+  if cp >= 7296u32 && cp <= 7306u32 { return true; }
+  if cp == 7467u32 { return true; }
+  if cp == 7544u32 { return true; }
+  if cp >= 11744u32 && cp <= 11775u32 { return true; }
+  if cp >= 42560u32 && cp <= 42610u32 { return true; }
+  if cp >= 42612u32 && cp <= 42655u32 { return true; }
+  if cp >= 65070u32 && cp <= 65071u32 { return true; }
+  return false;
+}
+
+fn uprop_ARABIC(cp: u32) -> bool {
+  if cp >= 1536u32 && cp <= 1546u32 { return true; }
+  if cp >= 1548u32 && cp <= 1791u32 { return true; }
+  if cp >= 1872u32 && cp <= 1919u32 { return true; }
+  if cp >= 2160u32 && cp <= 2190u32 { return true; }
+  if cp >= 2192u32 && cp <= 2193u32 { return true; }
+  if cp >= 2199u32 && cp <= 2303u32 { return true; }
+  if cp >= 8300u32 && cp <= 8301u32 { return true; }
+  if cp >= 64336u32 && cp <= 64450u32 { return true; }
+  if cp >= 64467u32 && cp <= 64829u32 { return true; }
+  if cp >= 64832u32 && cp <= 64911u32 { return true; }
+  if cp >= 64914u32 && cp <= 64967u32 { return true; }
+  if cp == 64975u32 { return true; }
+  if cp >= 65008u32 && cp <= 65019u32 { return true; }
+  if cp >= 65021u32 && cp <= 65023u32 { return true; }
+  if cp >= 65136u32 && cp <= 65140u32 { return true; }
+  if cp >= 65142u32 && cp <= 65276u32 { return true; }
+  return false;
+}
+
+fn uprop_HEBREW(cp: u32) -> bool {
+  if cp >= 1425u32 && cp <= 1479u32 { return true; }
+  if cp >= 1488u32 && cp <= 1514u32 { return true; }
+  if cp >= 1519u32 && cp <= 1524u32 { return true; }
+  if cp >= 64285u32 && cp <= 64310u32 { return true; }
+  if cp >= 64312u32 && cp <= 64316u32 { return true; }
+  if cp == 64318u32 { return true; }
+  if cp >= 64320u32 && cp <= 64321u32 { return true; }
+  if cp >= 64323u32 && cp <= 64324u32 { return true; }
+  if cp >= 64326u32 && cp <= 64335u32 { return true; }
+  return false;
+}
+
+fn uprop_DEVANAGARI(cp: u32) -> bool {
+  if cp >= 2304u32 && cp <= 2431u32 { return true; }
+  if cp >= 43232u32 && cp <= 43263u32 { return true; }
+  return false;
+}
+
+fn uprop_THAI(cp: u32) -> bool {
+  if cp >= 3585u32 && cp <= 3642u32 { return true; }
+  if cp >= 3647u32 && cp <= 3675u32 { return true; }
+  return false;
+}
+
+fn uprop_HIRAGANA(cp: u32) -> bool {
+  if cp >= 12353u32 && cp <= 12438u32 { return true; }
+  if cp >= 12441u32 && cp <= 12448u32 { return true; }
+  if cp == 12540u32 { return true; }
+  if cp == 65392u32 { return true; }
+  return false;
+}
+
+fn uprop_KATAKANA(cp: u32) -> bool {
+  if cp >= 12441u32 && cp <= 12444u32 { return true; }
+  if cp >= 12448u32 && cp <= 12543u32 { return true; }
+  if cp >= 12784u32 && cp <= 12799u32 { return true; }
+  if cp >= 13008u32 && cp <= 13054u32 { return true; }
+  if cp >= 65381u32 && cp <= 65439u32 { return true; }
+  return false;
+}
+
+fn uprop_HANGUL(cp: u32) -> bool {
+  if cp >= 4352u32 && cp <= 4607u32 { return true; }
+  if cp >= 12334u32 && cp <= 12335u32 { return true; }
+  if cp >= 12593u32 && cp <= 12686u32 { return true; }
+  if cp >= 12800u32 && cp <= 12828u32 { return true; }
+  if cp >= 12896u32 && cp <= 12923u32 { return true; }
+  if cp == 12926u32 { return true; }
+  if cp >= 43360u32 && cp <= 43388u32 { return true; }
+  if cp >= 44032u32 && cp <= 55203u32 { return true; }
+  if cp >= 55216u32 && cp <= 55238u32 { return true; }
+  if cp >= 55243u32 && cp <= 55291u32 { return true; }
+  if cp >= 65440u32 && cp <= 65470u32 { return true; }
+  if cp >= 65474u32 && cp <= 65479u32 { return true; }
+  if cp >= 65482u32 && cp <= 65487u32 { return true; }
+  if cp >= 65490u32 && cp <= 65495u32 { return true; }
+  if cp >= 65498u32 && cp <= 65500u32 { return true; }
+  return false;
+}
+
+fn uprop_HAN(cp: u32) -> bool {
+  if cp >= 13312u32 && cp <= 19903u32 { return true; }
+  if cp >= 19968u32 && cp <= 40959u32 { return true; }
+  if cp >= 63744u32 && cp <= 64109u32 { return true; }
+  if cp >= 64112u32 && cp <= 64217u32 { return true; }
+  return false;
+}
+
+fn uprop_match(pid: i32, cp: u32) -> bool {
+  if cp > 1114111u32 { return false; }
+  if pid == PROP_U_L { return uprop_L(cp); }
+  if pid == PROP_U_LU { return uprop_L(cp) && fold_cp(cp) != cp; }
+  if pid == PROP_U_LL { return uprop_L(cp) && upper_cp(cp) != cp; }
+  if pid == PROP_U_N { return uprop_N(cp); }
+  if pid == PROP_U_ND { return uprop_ND(cp); }
+  if pid == PROP_U_P { return uprop_P(cp); }
+  if pid == PROP_U_S { return uprop_S(cp); }
+  if pid == PROP_U_Z { return uprop_Z(cp); }
+  if pid == PROP_U_ZS { return uprop_ZS(cp); }
+  if pid == PROP_U_M { return uprop_M(cp); }
+  if pid == PROP_U_CC { return cp < 32u32 || (cp >= 127u32 && cp <= 159u32); }
+  if pid == PROP_U_WHITE { return unicode::is_whitespace_codepoint(cp); }
+  if pid == PROP_U_LATIN { return uprop_LATIN(cp); }
+  if pid == PROP_U_GREEK { return uprop_GREEK(cp); }
+  if pid == PROP_U_CYRILLIC { return uprop_CYRILLIC(cp); }
+  if pid == PROP_U_ARABIC { return uprop_ARABIC(cp); }
+  if pid == PROP_U_HEBREW { return uprop_HEBREW(cp); }
+  if pid == PROP_U_DEVANAGARI { return uprop_DEVANAGARI(cp); }
+  if pid == PROP_U_THAI { return uprop_THAI(cp); }
+  if pid == PROP_U_HIRAGANA { return uprop_HIRAGANA(cp); }
+  if pid == PROP_U_KATAKANA { return uprop_KATAKANA(cp); }
+  if pid == PROP_U_HANGUL { return uprop_HANGUL(cp); }
+  if pid == PROP_U_HAN { return uprop_HAN(cp); }
+  return false;
+}
+
+fn property_match_cp(pid: i32, cp: u32) -> bool {
+  if pid >= 100 { return uprop_match(pid, cp); }
+  if cp > 255u32 { return false; }
+  return property_match(pid, cp as u8);
+}
+
+fn property_op_match_cp(pid: i32, neg: i32, cp: u32) -> bool {
+  bool hit = property_match_cp(pid, cp);
+  if neg != 0 { return !hit; }
+  return hit;
+}
+
+fn property_match(pid: i32, c: u8) -> bool {
+  bool alpha = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8);
+  bool digit = c >= 48u8 && c <= 57u8;
+  if pid == PROP_ASCII { return c < 128u8; }
+  if pid == PROP_ALPHA { return alpha; }
+  if pid == PROP_DIGIT { return digit; }
+  if pid == PROP_ALNUM { return alpha || digit; }
+  if pid == PROP_SPACE {
+    return c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 ||
+           c == 12u8 || c == 11u8;
+  }
+  if pid == PROP_WORD { return alpha || digit || c == 95u8; }
+  if pid == PROP_UPPER { return c >= 65u8 && c <= 90u8; }
+  if pid == PROP_LOWER { return c >= 97u8 && c <= 122u8; }
+  if pid == PROP_PUNCT {
+    if c < 33u8 || c > 126u8 { return false; }
+    return !alpha && !digit;
+  }
+  if pid == PROP_XDIGIT {
+    return digit || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8);
+  }
+  if pid == PROP_PRINT { return c >= 32u8 && c <= 126u8; }
+  if pid == PROP_CNTRL { return c < 32u8 || c == 127u8; }
+  if pid == PROP_BLANK { return c == 32u8 || c == 9u8; }
+  if pid == PROP_GRAPH { return c >= 33u8 && c <= 126u8; }
+  return false;
+}
+
+fn property_op_match(pid: i32, neg: i32, c: u8) -> bool {
+  bool hit = property_match(pid, c);
+  if neg != 0 {
+    return !hit;
+  }
+  return hit;
+}
+
+// Parse a `\p{name}` / `\P{name}` property escape at `pos` (the backslash),
+// bounded by `limit` (exclusive). Legacy lowercase ASCII property names and
+// the documented Unicode property/script subset are supported; other names
+// report ERROR_UNSUPPORTED.
+fn parse_prop_at(pat: str, pos: i32, limit: i32) -> PropParse {
+  i32 i = pos + 2;
+  if i >= limit || pat[i as usize] != 123u8 {
+    return PropParse(false, 0, false, pos, ERROR_MALFORMED, pos);
+  }
+  i = i + 1;
+  i32 start = i;
+  while i < limit && pat[i as usize] != 125u8 {
+    u8 pc = pat[i as usize];
+    bool okc = (pc >= 65u8 && pc <= 90u8) || (pc >= 97u8 && pc <= 122u8) ||
+               (pc >= 48u8 && pc <= 57u8) || pc == 95u8;
+    if !okc {
+      return PropParse(false, 0, false, pos, ERROR_MALFORMED, pos);
+    }
+    i = i + 1;
+  }
+  if i >= limit || i == start {
+    return PropParse(false, 0, false, pos, ERROR_MALFORMED, pos);
+  }
+  str name = text::slice(pat, start as usize, (i - start) as usize);
+  i32 pid = property_id(name);
+  if pid < 0 {
+    return PropParse(false, 0, false, i + 1, ERROR_UNSUPPORTED, pos);
+  }
+  bool neg = pat[(pos + 1) as usize] == 80u8;
+  return PropParse(true, pid, neg, i + 1, ERROR_OK, 0);
+}
+
+fn set_error(p: view mut RegexProgram, code: i32, offset: i32) {
+  if (*p).error == ERROR_OK {
+    (*p).error = code;
+    (*p).offset = offset;
+  }
+}
+
+fn hex_val(c: u8) -> i32 {
+  if c >= 48u8 && c <= 57u8 { return (c - 48u8) as i32; }
+  if c >= 65u8 && c <= 70u8 { return ((c - 65u8) + 10u8) as i32; }
+  if c >= 97u8 && c <= 102u8 { return ((c - 97u8) + 10u8) as i32; }
+  return -1;
+}
+
+fn is_digit_byte(c: u8) -> bool {
+  return c >= 48u8 && c <= 57u8;
+}
+
+fn is_word_byte(c: u8) -> bool {
+  if c >= 48u8 && c <= 57u8 { return true; }
+  if c >= 65u8 && c <= 90u8 { return true; }
+  if c >= 97u8 && c <= 122u8 { return true; }
+  return c == 95u8;
+}
+
+fn shorthand_match(code: i32, c: u8) -> bool {
+  bool digit = c >= 48u8 && c <= 57u8;
+  bool word = is_word_byte(c);
+  bool space = c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 ||
+               c == 12u8 || c == 11u8;
+  if code == 100 { return digit; }
+  if code == 68 { return !digit; }
+  if code == 119 { return word; }
+  if code == 87 { return !word; }
+  if code == 115 { return space; }
+  if code == 83 { return !space; }
+  return false;
+}
+
+fn error_is_unsupported_escape(e: u8) -> bool {
+  return e == 112u8 || e == 80u8 || e == 117u8 || e == 85u8 ||
+         e == 81u8 || e == 69u8 || e == 75u8 || e == 82u8 ||
+         e == 88u8 || e == 67u8 || e == 71u8 || e == 90u8 ||
+         e == 78u8;
 }
 
 // Index just past the character class starting at `open` (`[`), or -1.
 fn class_end(pat: str, open: i32) -> i32 {
   i32 pn = str_len(pat) as i32;
   i32 i = open + 1;
+  if i < pn && pat[i as usize] == 94u8 { i = i + 1; }
+  if i < pn && pat[i as usize] == 93u8 { i = i + 1; }
   while i < pn {
-    if pat[i as usize] == 92u8 {
+    u8 c = pat[i as usize];
+    if c == 92u8 {
+      if i + 1 >= pn { return -1; }
       i = i + 2;
-    } else if pat[i as usize] == 93u8 {
+    } else if c == 93u8 {
       return i + 1;
     } else {
       i = i + 1;
@@ -36,186 +1692,1758 @@ fn class_end(pat: str, open: i32) -> i32 {
   return -1;
 }
 
-fn class_match(pat: str, open: i32, c: u8) -> bool {
-  i32 pn = str_len(pat) as i32;
-  i32 end = class_end(pat, open);
-  if end < 0 {
-    return false;
+fn parse_cp_escape(pat: str, esc_pos: i32, pend: i32, digits: i32,
+                   err_pos: i32) -> PropParse {
+  i32 hstart = esc_pos + 1;
+  if hstart + digits > pend {
+    return PropParse(false, 0, false, esc_pos, ERROR_MALFORMED, err_pos);
   }
-  i32 i = open + 1;
-  bool neg = false;
-  if i < end - 1 && pat[i as usize] == 94u8 {
-    neg = true;
-    i = i + 1;
-  }
-  bool hit = false;
-  while i < end - 1 {
-    u8 a = pat[i as usize];
-    if a == 92u8 && i + 1 < end - 1 {
-      i = i + 1;
-      a = escape_byte(pat[i as usize]);
+  u32 cp = 0u32;
+  i32 k = 0;
+  while k < digits {
+    i32 hv = hex_val(pat[(hstart + k) as usize]);
+    if hv < 0 {
+      return PropParse(false, 0, false, esc_pos, ERROR_MALFORMED, err_pos);
     }
-    i = i + 1;
-    if i + 1 < end - 1 && pat[i as usize] == 45u8 {
-      i = i + 1;
-      u8 b = pat[i as usize];
-      if b == 92u8 && i + 1 < end - 1 {
-        i = i + 1;
-        b = escape_byte(pat[i as usize]);
-      }
-      i = i + 1;
-      if c >= a && c <= b {
-        hit = true;
-      }
-    } else if c == a {
-      hit = true;
+    cp = cp * 16u32 + (hv as u32);
+    if cp > 1114111u32 {
+      return PropParse(false, 0, false, esc_pos, ERROR_MALFORMED, err_pos);
     }
+    k = k + 1;
   }
-  if neg {
-    return !hit;
+  if cp >= 55296u32 && cp <= 57343u32 {
+    return PropParse(false, 0, false, esc_pos, ERROR_MALFORMED, err_pos);
   }
-  return hit;
+  return PropParse(true, cp as i32, false, hstart + digits, ERROR_OK, 0);
 }
 
-// End offset of the atom starting at `p`, or -1 when malformed.
-fn atom_end(pat: str, p: i32) -> i32 {
-  i32 pn = str_len(pat) as i32;
-  if p >= pn {
-    return -1;
+// One class item starting at `i`; `end` is just past the closing `]`.
+fn class_item(pat: str, i: i32, end: i32) -> CItem {
+  i32 close = end - 1;
+  if i >= close {
+    return CItem(false, true, 0, i, ERROR_MALFORMED, i, false);
   }
-  u8 c = pat[p as usize];
+  u8 c = pat[i as usize];
   if c == 92u8 {
-    if p + 1 >= pn {
-      return -1;
+    if i + 1 >= close {
+      return CItem(false, true, 0, i, ERROR_MALFORMED, i, false);
     }
-    return p + 2;
-  }
-  if c == 91u8 {
-    return class_end(pat, p);
-  }
-  return p + 1;
-}
-
-fn atom_matches(pat: str, p: i32, c: u8) -> bool {
-  i32 pn = str_len(pat) as i32;
-  if p >= pn {
-    return false;
-  }
-  u8 a = pat[p as usize];
-  if a == 92u8 {
-    if p + 1 >= pn {
-      return false;
+    u8 e = pat[(i + 1) as usize];
+    if e == 100u8 || e == 68u8 || e == 119u8 || e == 87u8 ||
+       e == 115u8 || e == 83u8 {
+      return CItem(true, false, e as i32, i + 2, ERROR_OK, 0, false);
     }
-    return c == escape_byte(pat[(p + 1) as usize]);
-  }
-  if a == 91u8 {
-    return class_match(pat, p, c);
-  }
-  if a == 46u8 {
-    return true;
-  }
-  return c == a;
-}
-
-fn is_quant(c: u8) -> bool {
-  return c == 42u8 || c == 43u8 || c == 63u8;
-}
-
-fn match_from(pat: str, p: i32, txt: str, t: i32, whole: bool) -> bool {
-  i32 pn = str_len(pat) as i32;
-  i32 tn = str_len(txt) as i32;
-  if p >= pn {
-    if whole {
-      return t == tn;
-    }
-    return true;
-  }
-  u8 c = pat[p as usize];
-  if c == 94u8 {
-    if t != 0 {
-      return false;
-    }
-    return match_from(pat, p + 1, txt, t, whole);
-  }
-  if c == 36u8 {
-    if t != tn {
-      return false;
-    }
-    return match_from(pat, p + 1, txt, t, whole);
-  }
-  i32 ae = atom_end(pat, p);
-  if ae < 0 {
-    return false;
-  }
-  i32 after = ae;
-  u8 q = 0u8;
-  if ae < pn && is_quant(pat[ae as usize]) {
-    q = pat[ae as usize];
-    after = ae + 1;
-  }
-  if q == 42u8 {
-    i32 max = t;
-    while max < tn && atom_matches(pat, p, txt[max as usize]) {
-      max = max + 1;
-    }
-    i32 k = max;
-    while k >= t {
-      if match_from(pat, after, txt, k, whole) {
-        return true;
+    if e == 112u8 || e == 80u8 {
+      PropParse pr = parse_prop_at(pat, i, close);
+      if !pr.ok {
+        return CItem(false, true, 0, i, pr.err, pr.off, false);
       }
-      k = k - 1;
+      i32 encoded = 1000 + pr.pid * 2;
+      if pr.neg { encoded = encoded + 1; }
+      return CItem(true, false, encoded, pr.next, ERROR_OK, 0, false);
     }
-    return false;
-  }
-  if q == 43u8 {
-    if t >= tn || !atom_matches(pat, p, txt[t as usize]) {
-      return false;
-    }
-    i32 max = t + 1;
-    while max < tn && atom_matches(pat, p, txt[max as usize]) {
-      max = max + 1;
-    }
-    i32 k = max;
-    while k > t {
-      if match_from(pat, after, txt, k, whole) {
-        return true;
+    if e == 117u8 || e == 85u8 {
+      i32 digits = 4;
+      if e == 85u8 { digits = 8; }
+      PropParse cp = parse_cp_escape(pat, i + 1, close, digits, i);
+      if !cp.ok {
+        return CItem(false, true, 0, i, cp.err, cp.off, false);
       }
-      k = k - 1;
+      bool wide = cp.pid > 127;
+      return CItem(true, true, cp.pid, cp.next, ERROR_OK, 0, wide);
     }
-    return false;
+    if e == 98u8 { return CItem(true, true, 8, i + 2, ERROR_OK, 0, false); }
+    if e == 110u8 { return CItem(true, true, 10, i + 2, ERROR_OK, 0, false); }
+    if e == 116u8 { return CItem(true, true, 9, i + 2, ERROR_OK, 0, false); }
+    if e == 114u8 { return CItem(true, true, 13, i + 2, ERROR_OK, 0, false); }
+    if e == 120u8 {
+      if i + 4 > close {
+        return CItem(false, true, 0, i, ERROR_MALFORMED, i, false);
+      }
+      i32 hi = hex_val(pat[(i + 2) as usize]);
+      i32 lo = hex_val(pat[(i + 3) as usize]);
+      if hi < 0 || lo < 0 {
+        return CItem(false, true, 0, i, ERROR_MALFORMED, i, false);
+      }
+      return CItem(true, true, hi * 16 + lo, i + 4, ERROR_OK, 0, false);
+    }
+    if e >= 49u8 && e <= 57u8 {
+      return CItem(false, true, 0, i, ERROR_UNSUPPORTED, i, false);
+    }
+    bool alpha = (e >= 65u8 && e <= 90u8) || (e >= 97u8 && e <= 122u8);
+    if alpha {
+      if error_is_unsupported_escape(e) {
+        return CItem(false, true, 0, i, ERROR_UNSUPPORTED, i, false);
+      }
+      return CItem(false, true, 0, i, ERROR_MALFORMED, i, false);
+    }
+    return CItem(true, true, e as i32, i + 2, ERROR_OK, 0, false);
   }
-  if q == 63u8 {
-    if t < tn && atom_matches(pat, p, txt[t as usize]) {
-      if match_from(pat, after, txt, t + 1, whole) {
-        return true;
+  if c >= 128u8 {
+    u32 cp = unicode::utf8_decode_at(pat, i as usize);
+    if cp != unicode::invalid_codepoint() {
+      i32 adv = unicode::char_len(c) as i32;
+      if adv > 0 && i + adv <= close {
+        return CItem(true, true, cp as i32, i + adv, ERROR_OK, 0, true);
       }
     }
-    return match_from(pat, after, txt, t, whole);
   }
-  if t >= tn || !atom_matches(pat, p, txt[t as usize]) {
-    return false;
-  }
-  return match_from(pat, ae, txt, t + 1, whole);
+  return CItem(true, true, c as i32, i + 1, ERROR_OK, 0, false);
 }
 
-/// True when `pattern` matches anywhere in `text` (leading `^` restricts the
-/// match to the start).
-pub fn matches(pattern: str, text: str) -> bool {
-  i32 tn = str_len(text) as i32;
-  if str_len(pattern) > 0usize && pat_byte(pattern, 0) == 94u8 {
-    return match_from(pattern, 0, text, 0, false);
-  }
-  i32 t = 0;
-  while t <= tn {
-    if match_from(pattern, 0, text, t, false) {
-      return true;
+fn validate_class(p: view mut RegexProgram, open: i32, end: i32) -> bool {
+  str pat = (*p).source;
+  i32 close = end - 1;
+  i32 i = open + 1;
+  if i < close && pat[i as usize] == 94u8 { i = i + 1; }
+  if i < close && pat[i as usize] == 93u8 { i = i + 1; }
+  while i < close {
+    CItem it = class_item(pat, i, end);
+    if !it.ok {
+      set_error(p, it.err, it.off);
+      return false;
     }
-    t = t + 1;
+    if !it.single {
+      if it.next < close && pat[it.next as usize] == 45u8 &&
+         it.next + 1 < close {
+        set_error(p, ERROR_MALFORMED, it.next);
+        return false;
+      }
+      i = it.next;
+      continue;
+    }
+    if it.next < close && pat[it.next as usize] == 45u8 &&
+       it.next + 1 < close {
+      CItem it2 = class_item(pat, it.next + 1, end);
+      if !it2.ok {
+        set_error(p, it2.err, it2.off);
+        return false;
+      }
+      if !it2.single {
+        set_error(p, ERROR_MALFORMED, it.next);
+        return false;
+      }
+      if it.val > it2.val {
+        set_error(p, ERROR_MALFORMED, it.next);
+        return false;
+      }
+      i = it2.next;
+    } else {
+      i = it.next;
+    }
+  }
+  return true;
+}
+
+fn class_is_wide(pat: str, open: i32, end: i32) -> bool {
+  i32 close = end - 1;
+  i32 i = open + 1;
+  if i < close && pat[i as usize] == 94u8 { i = i + 1; }
+  if i < close && pat[i as usize] == 93u8 { i = i + 1; }
+  while i < close {
+    CItem it = class_item(pat, i, end);
+    if !it.ok { return false; }
+    if it.wide { return true; }
+    if !it.single {
+      if it.val >= 1000 {
+        i32 pv = it.val - 1000;
+        if (pv / 2) >= 100 { return true; }
+      }
+      i = it.next;
+    } else if it.next < close && pat[it.next as usize] == 45u8 &&
+              it.next + 1 < close {
+      CItem it2 = class_item(pat, it.next + 1, end);
+      if !it2.ok { return false; }
+      if it2.wide { return true; }
+      i = it2.next;
+    } else {
+      i = it.next;
+    }
   }
   return false;
 }
 
+fn ascii_fold_byte(b: u8) -> u8 {
+  if b >= 65u8 && b <= 90u8 { return b + 32u8; }
+  return b;
+}
+
+fn shorthand_match_cp(code: i32, cp: u32) -> bool {
+  if cp <= 255u32 { return shorthand_match(code, cp as u8); }
+  bool positive = code == 100 || code == 119 || code == 115;
+  if positive { return false; }
+  return true;
+}
+
+fn cp_in_range(cp: u32, lo: u32, hi: u32, ci: bool) -> bool {
+  if cp >= lo && cp <= hi { return true; }
+  if ci {
+    u32 fc = fold_cp(cp);
+    u32 fl = fold_cp(lo);
+    u32 fh = fold_cp(hi);
+    if fl > fh {
+      u32 t = fl;
+      fl = fh;
+      fh = t;
+    }
+    if fc >= fl && fc <= fh { return true; }
+  }
+  return false;
+}
+
+fn class_match(pat: str, open: i32, end: i32, txt: str, pos: i32,
+               ci: bool) -> i32 {
+  i32 close = end - 1;
+  i32 i = open + 1;
+  bool neg = false;
+  if i < close && pat[i as usize] == 94u8 {
+    neg = true;
+    i = i + 1;
+  }
+  if i < close && pat[i as usize] == 93u8 { i = i + 1; }
+  bool wide = class_is_wide(pat, open, end);
+  if wide {
+    i32 blen = utf8_cp_len_at(txt, pos);
+    if blen == 0 { return 0; }
+    u32 cp = unicode::utf8_decode_at(txt, pos as usize);
+    bool hit = false;
+    while i < close {
+      CItem it = class_item(pat, i, end);
+      if !it.ok { return 0; }
+      if !it.single {
+        if it.val >= 1000 {
+          i32 pv = it.val - 1000;
+          i32 pid = pv / 2;
+          bool negp = (pv % 2) != 0;
+          bool pm = property_match_cp(pid, cp);
+          if negp { pm = !pm; }
+          if pm { hit = true; }
+        } else if shorthand_match_cp(it.val, cp) {
+          hit = true;
+        }
+        i = it.next;
+      } else if it.next < close && pat[it.next as usize] == 45u8 &&
+                it.next + 1 < close {
+        CItem it2 = class_item(pat, it.next + 1, end);
+        if it2.single && cp_in_range(cp, it.val as u32, it2.val as u32, ci) {
+          hit = true;
+        }
+        i = it2.next;
+      } else {
+        if cp_in_range(cp, it.val as u32, it.val as u32, ci) { hit = true; }
+        i = it.next;
+      }
+    }
+    if neg {
+      if hit { return 0; }
+      return blen;
+    }
+    if hit { return blen; }
+    return 0;
+  }
+  i32 tn = str_len(txt) as i32;
+  if pos < 0 || pos >= tn { return 0; }
+  u8 c = txt[pos as usize];
+  bool hit = false;
+  while i < close {
+    CItem it = class_item(pat, i, end);
+    if !it.ok { return 0; }
+    if !it.single {
+      if it.val >= 1000 {
+        i32 pv = it.val - 1000;
+        i32 pid = pv / 2;
+        bool negp = (pv % 2) != 0;
+        bool pm = property_match(pid, c);
+        if negp { pm = !pm; }
+        if pm { hit = true; }
+      } else if shorthand_match(it.val, c) {
+        hit = true;
+      }
+      i = it.next;
+    } else if it.next < close && pat[it.next as usize] == 45u8 &&
+              it.next + 1 < close {
+      CItem it2 = class_item(pat, it.next + 1, end);
+      if it2.single {
+        if (c as i32) >= it.val && (c as i32) <= it2.val {
+          hit = true;
+        } else if ci {
+          u8 lc = ascii_fold_byte(c);
+          u8 ll = ascii_fold_byte(it.val as u8);
+          u8 lh = ascii_fold_byte(it2.val as u8);
+          if ll > lh {
+            u8 t = ll;
+            ll = lh;
+            lh = t;
+          }
+          if lc >= ll && lc <= lh { hit = true; }
+        }
+      }
+      i = it2.next;
+    } else {
+      if (c as i32) == it.val {
+        hit = true;
+      } else if ci && ascii_fold_byte(c) == ascii_fold_byte(it.val as u8) {
+        hit = true;
+      }
+      i = it.next;
+    }
+  }
+  if neg {
+    if hit { return 0; }
+    return 1;
+  }
+  if hit { return 1; }
+  return 0;
+}
+
+fn find_group_close(p: view mut RegexProgram, body_start: i32,
+                    pend: i32) -> i32 {
+  str pat = (*p).source;
+  i32 i = body_start;
+  i32 depth = 1;
+  while i < pend {
+    u8 c = pat[i as usize];
+    if c == 92u8 {
+      if i + 1 >= pend {
+        set_error(p, ERROR_MALFORMED, i);
+        return -1;
+      }
+      i = i + 2;
+    } else if c == 91u8 {
+      i32 e = class_end(pat, i);
+      if e < 0 || e > pend {
+        set_error(p, ERROR_MALFORMED, i);
+        return -1;
+      }
+      i = e;
+    } else if c == 40u8 {
+      depth = depth + 1;
+      i = i + 1;
+    } else if c == 41u8 {
+      depth = depth - 1;
+      if depth == 0 { return i; }
+      i = i + 1;
+    } else {
+      i = i + 1;
+    }
+  }
+  set_error(p, ERROR_MALFORMED, body_start - 1);
+  return -1;
+}
+
+fn valid_group_name(pat: str, start: i32, stop: i32) -> bool {
+  i32 len = stop - start;
+  if len <= 0 || len > MAX_GROUP_NAME_BYTES {
+    return false;
+  }
+  u8 c0 = pat[start as usize];
+  bool first = (c0 >= 65u8 && c0 <= 90u8) || (c0 >= 97u8 && c0 <= 122u8) ||
+               c0 == 95u8;
+  if !first {
+    return false;
+  }
+  i32 i = start + 1;
+  while i < stop {
+    u8 c = pat[i as usize];
+    bool ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) ||
+              (c >= 48u8 && c <= 57u8) || c == 95u8;
+    if !ok {
+      return false;
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn find_group_by_name(p: view RegexProgram, name: str) -> i32 {
+  i32 i = 1;
+  while i <= (*p).groups {
+    if (*p).names[i] == name { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn parse_atom(p: view mut RegexProgram, pos: i32, pend: i32,
+               ci: bool) -> Atom {
+  str pat = (*p).source;
+  i32 pn = pend;
+  if pos >= pn {
+    set_error(p, ERROR_MALFORMED, pos);
+    return Atom(0, 0, 0, pos, pos, "");
+  }
+  u8 c = pat[pos as usize];
+  if c == 40u8 {
+    if pos + 1 >= pn {
+      set_error(p, ERROR_MALFORMED, pos);
+      return Atom(0, 0, 0, pos, pos, "");
+    }
+    i32 kind = AK_CAPTURE_GROUP;
+    i32 body = pos + 1;
+    str name = "";
+    if pat[(pos + 1) as usize] == 63u8 {
+      if pos + 2 >= pn {
+        set_error(p, ERROR_MALFORMED, pos);
+        return Atom(0, 0, 0, pos, pos, "");
+      }
+      u8 k = pat[(pos + 2) as usize];
+      if k == 58u8 {
+        kind = AK_NONCAP_GROUP;
+        body = pos + 3;
+      } else if k == 61u8 {
+        kind = AK_LOOKAROUND_POS;
+        body = pos + 3;
+      } else if k == 33u8 {
+        kind = AK_LOOKAROUND_NEG;
+        body = pos + 3;
+      } else if k == 105u8 {
+        if pos + 3 < pn && pat[(pos + 3) as usize] == 58u8 {
+          kind = AK_NONCAP_GROUP_CI;
+          body = pos + 4;
+        } else {
+          set_error(p, ERROR_UNSUPPORTED, pos);
+          return Atom(0, 0, 0, pos, pos, "");
+        }
+      } else if k == 45u8 {
+        if pos + 4 < pn && pat[(pos + 3) as usize] == 105u8 &&
+           pat[(pos + 4) as usize] == 58u8 {
+          kind = AK_NONCAP_GROUP_NOCI;
+          body = pos + 5;
+        } else {
+          set_error(p, ERROR_UNSUPPORTED, pos);
+          return Atom(0, 0, 0, pos, pos, "");
+        }
+      } else if k == 60u8 {
+        if pos + 3 < pn && (pat[(pos + 3) as usize] == 61u8 ||
+                            pat[(pos + 3) as usize] == 33u8) {
+          set_error(p, ERROR_UNSUPPORTED, pos);
+          return Atom(0, 0, 0, pos, pos, "");
+        }
+        i32 ns = pos + 3;
+        i32 gt = ns;
+        while gt < pn && pat[gt as usize] != 62u8 {
+          gt = gt + 1;
+        }
+        if gt >= pn || !valid_group_name(pat, ns, gt) {
+          set_error(p, ERROR_MALFORMED, pos);
+          return Atom(0, 0, 0, pos, pos, "");
+        }
+        name = text::slice(pat, ns as usize, (gt - ns) as usize);
+        body = gt + 1;
+        kind = AK_CAPTURE_GROUP;
+      } else if k == 80u8 {
+        if pos + 3 < pn && pat[(pos + 3) as usize] == 60u8 {
+          i32 ns = pos + 4;
+          i32 gt = ns;
+          while gt < pn && pat[gt as usize] != 62u8 {
+            gt = gt + 1;
+          }
+          if gt >= pn || !valid_group_name(pat, ns, gt) {
+            set_error(p, ERROR_MALFORMED, pos);
+            return Atom(0, 0, 0, pos, pos, "");
+          }
+          name = text::slice(pat, ns as usize, (gt - ns) as usize);
+          body = gt + 1;
+          kind = AK_CAPTURE_GROUP;
+        } else if pos + 3 < pn && pat[(pos + 3) as usize] == 61u8 {
+          i32 ns = pos + 4;
+          i32 stop = ns;
+          while stop < pn && pat[stop as usize] != 41u8 {
+            stop = stop + 1;
+          }
+          if stop >= pn || !valid_group_name(pat, ns, stop) {
+            set_error(p, ERROR_MALFORMED, pos);
+            return Atom(0, 0, 0, pos, pos, "");
+          }
+          str bname = text::slice(pat, ns as usize, (stop - ns) as usize);
+          i32 gid = find_group_by_name(p, bname);
+          if gid < 0 {
+            set_error(p, ERROR_BAD_BACKREFERENCE, pos);
+            return Atom(0, 0, 0, pos, pos, "");
+          }
+          return Atom(AK_BACKREF, gid, 0, stop + 1, pos, "");
+        } else {
+          set_error(p, ERROR_MALFORMED, pos);
+          return Atom(0, 0, 0, pos, pos, "");
+        }
+      } else {
+        set_error(p, ERROR_UNSUPPORTED, pos);
+        return Atom(0, 0, 0, pos, pos, "");
+      }
+    }
+    i32 close = find_group_close(p, body, pn);
+    if close < 0 {
+      return Atom(0, 0, 0, pos, pos, "");
+    }
+    return Atom(kind, body, close, close + 1, pos, name);
+  }
+  if c == 91u8 {
+    i32 e = class_end(pat, pos);
+    if e < 0 || e > pn {
+      set_error(p, ERROR_MALFORMED, pos);
+      return Atom(0, 0, 0, pos, pos, "");
+    }
+    if !validate_class(p, pos, e) {
+      return Atom(0, 0, 0, pos, pos, "");
+    }
+    return Atom(AK_CLASS, pos, e, e, pos, "");
+  }
+  if c == 92u8 {
+    if pos + 1 >= pn {
+      set_error(p, ERROR_MALFORMED, pos);
+      return Atom(0, 0, 0, pos, pos, "");
+    }
+    u8 e = pat[(pos + 1) as usize];
+    if e == 110u8 { return Atom(AK_CHAR, 10, 0, pos + 2, pos, ""); }
+    if e == 116u8 { return Atom(AK_CHAR, 9, 0, pos + 2, pos, ""); }
+    if e == 114u8 { return Atom(AK_CHAR, 13, 0, pos + 2, pos, ""); }
+    if e == 98u8 { return Atom(AK_ASSERT, 3, 0, pos + 2, pos, ""); }
+    if e == 66u8 { return Atom(AK_ASSERT, 4, 0, pos + 2, pos, ""); }
+    if e == 65u8 { return Atom(AK_ASSERT, 1, 0, pos + 2, pos, ""); }
+    if e == 122u8 { return Atom(AK_ASSERT, 2, 0, pos + 2, pos, ""); }
+    if e == 100u8 || e == 68u8 || e == 119u8 || e == 87u8 ||
+       e == 115u8 || e == 83u8 {
+      return Atom(AK_SHORTHAND, e as i32, 0, pos + 2, pos, "");
+    }
+    if e == 112u8 || e == 80u8 {
+      PropParse pr = parse_prop_at(pat, pos, pn);
+      if !pr.ok {
+        set_error(p, pr.err, pr.off);
+        return Atom(0, 0, 0, pos, pos, "");
+      }
+      i32 neg = 0;
+      if pr.neg { neg = 1; }
+      return Atom(AK_PROPERTY, pr.pid, neg, pr.next, pos, "");
+    }
+    if e == 107u8 {
+      if pos + 2 >= pn || pat[(pos + 2) as usize] != 60u8 {
+        set_error(p, ERROR_MALFORMED, pos);
+        return Atom(0, 0, 0, pos, pos, "");
+      }
+      i32 ns = pos + 3;
+      i32 gt = ns;
+      while gt < pn && pat[gt as usize] != 62u8 {
+        gt = gt + 1;
+      }
+      if gt >= pn || !valid_group_name(pat, ns, gt) {
+        set_error(p, ERROR_MALFORMED, pos);
+        return Atom(0, 0, 0, pos, pos, "");
+      }
+      str bname = text::slice(pat, ns as usize, (gt - ns) as usize);
+      i32 gid = find_group_by_name(p, bname);
+      if gid < 0 {
+        set_error(p, ERROR_BAD_BACKREFERENCE, pos);
+        return Atom(0, 0, 0, pos, pos, "");
+      }
+      return Atom(AK_BACKREF, gid, 0, gt + 1, pos, "");
+    }
+    if e == 117u8 || e == 85u8 {
+      i32 digits = 4;
+      if e == 85u8 { digits = 8; }
+      PropParse cp = parse_cp_escape(pat, pos + 1, pn, digits, pos);
+      if !cp.ok {
+        set_error(p, cp.err, cp.off);
+        return Atom(0, 0, 0, pos, pos, "");
+      }
+      return Atom(AK_UCHAR, cp.pid, 0, cp.next, pos, "");
+    }
+    if e >= 49u8 && e <= 57u8 {
+      i32 gid = (e - 48u8) as i32;
+      if gid > (*p).groups {
+        set_error(p, ERROR_BAD_BACKREFERENCE, pos);
+        return Atom(0, 0, 0, pos, pos, "");
+      }
+      return Atom(AK_BACKREF, gid, 0, pos + 2, pos, "");
+    }
+    if e == 120u8 {
+      if pos + 4 > pn {
+        set_error(p, ERROR_MALFORMED, pos);
+        return Atom(0, 0, 0, pos, pos, "");
+      }
+      i32 hi = hex_val(pat[(pos + 2) as usize]);
+      i32 lo = hex_val(pat[(pos + 3) as usize]);
+      if hi < 0 || lo < 0 {
+        set_error(p, ERROR_MALFORMED, pos);
+        return Atom(0, 0, 0, pos, pos, "");
+      }
+      i32 bv = hi * 16 + lo;
+      if ci {
+        return Atom(AK_UCHAR, bv, 0, pos + 4, pos, "");
+      }
+      return Atom(AK_CHAR, bv, 0, pos + 4, pos, "");
+    }
+    bool alpha = (e >= 65u8 && e <= 90u8) || (e >= 97u8 && e <= 122u8);
+    if alpha || e == 48u8 {
+      if error_is_unsupported_escape(e) {
+        set_error(p, ERROR_UNSUPPORTED, pos);
+      } else {
+        set_error(p, ERROR_MALFORMED, pos);
+      }
+      return Atom(0, 0, 0, pos, pos, "");
+    }
+    if ci {
+      return Atom(AK_UCHAR, e as i32, 0, pos + 2, pos, "");
+    }
+    return Atom(AK_CHAR, e as i32, 0, pos + 2, pos, "");
+  }
+  if c == 46u8 { return Atom(AK_ANY, 0, 0, pos + 1, pos, ""); }
+  if c == 94u8 { return Atom(AK_ASSERT, 1, 0, pos + 1, pos, ""); }
+  if c == 36u8 { return Atom(AK_ASSERT, 2, 0, pos + 1, pos, ""); }
+  if c == 42u8 || c == 43u8 || c == 63u8 || c == 123u8 {
+    set_error(p, ERROR_MALFORMED, pos);
+    return Atom(0, 0, 0, pos, pos, "");
+  }
+  if c == 41u8 || c == 124u8 {
+    set_error(p, ERROR_MALFORMED, pos);
+    return Atom(0, 0, 0, pos, pos, "");
+  }
+  if ci {
+    if c < 128u8 {
+      return Atom(AK_UCHAR, c as i32, 0, pos + 1, pos, "");
+    }
+    u32 cp = unicode::utf8_decode_at(pat, pos as usize);
+    if cp == unicode::invalid_codepoint() {
+      set_error(p, ERROR_MALFORMED, pos);
+      return Atom(0, 0, 0, pos, pos, "");
+    }
+    i32 adv = unicode::char_len(c) as i32;
+    if adv <= 0 || pos + adv > pn {
+      set_error(p, ERROR_MALFORMED, pos);
+      return Atom(0, 0, 0, pos, pos, "");
+    }
+    return Atom(AK_UCHAR, cp as i32, 0, pos + adv, pos, "");
+  }
+  return Atom(AK_CHAR, c as i32, 0, pos + 1, pos, "");
+}
+
+fn parse_quant(p: view mut RegexProgram, pos: i32, pend: i32) -> Quant {
+  str pat = (*p).source;
+  if pos >= pend {
+    return Quant(Q_NONE, 0, 0, true, pos);
+  }
+  u8 c = pat[pos as usize];
+  if c == 42u8 || c == 43u8 || c == 63u8 {
+    i32 kind = Q_STAR;
+    if c == 43u8 { kind = Q_PLUS; }
+    if c == 63u8 { kind = Q_OPTIONAL; }
+    i32 end = pos + 1;
+    bool greedy = true;
+    if end < pend && pat[end as usize] == 63u8 {
+      greedy = false;
+      end = end + 1;
+    }
+    return Quant(kind, 0, 0, greedy, end);
+  }
+  if c != 123u8 {
+    return Quant(Q_NONE, 0, 0, true, pos);
+  }
+  i32 i = pos + 1;
+  if i >= pend || !is_digit_byte(pat[i as usize]) {
+    set_error(p, ERROR_MALFORMED, pos);
+    return Quant(Q_NONE, 0, 0, true, pos);
+  }
+  i32 lo = 0;
+  while i < pend && is_digit_byte(pat[i as usize]) {
+    if lo <= MAX_REPEAT {
+      lo = lo * 10 + ((pat[i as usize] - 48u8) as i32);
+    }
+    i = i + 1;
+  }
+  if lo > MAX_REPEAT {
+    set_error(p, ERROR_TOO_LARGE, pos);
+    return Quant(Q_NONE, 0, 0, true, pos);
+  }
+  i32 hi = lo;
+  if i < pend && pat[i as usize] == 125u8 {
+    i = i + 1;
+  } else if i < pend && pat[i as usize] == 44u8 {
+    i = i + 1;
+    if i < pend && pat[i as usize] == 125u8 {
+      hi = -1;
+      i = i + 1;
+    } else if i >= pend || !is_digit_byte(pat[i as usize]) {
+      set_error(p, ERROR_MALFORMED, pos);
+      return Quant(Q_NONE, 0, 0, true, pos);
+    } else {
+      hi = 0;
+      while i < pend && is_digit_byte(pat[i as usize]) {
+        if hi <= MAX_REPEAT {
+          hi = hi * 10 + ((pat[i as usize] - 48u8) as i32);
+        }
+        i = i + 1;
+      }
+      if hi > MAX_REPEAT {
+        set_error(p, ERROR_TOO_LARGE, pos);
+        return Quant(Q_NONE, 0, 0, true, pos);
+      }
+      if i >= pend || pat[i as usize] != 125u8 {
+        set_error(p, ERROR_MALFORMED, pos);
+        return Quant(Q_NONE, 0, 0, true, pos);
+      }
+      i = i + 1;
+    }
+  } else {
+    set_error(p, ERROR_MALFORMED, pos);
+    return Quant(Q_NONE, 0, 0, true, pos);
+  }
+  if hi >= 0 && lo > hi {
+    set_error(p, ERROR_MALFORMED, pos);
+    return Quant(Q_NONE, 0, 0, true, pos);
+  }
+  bool greedy = true;
+  if i < pend && pat[i as usize] == 63u8 {
+    greedy = false;
+    i = i + 1;
+  }
+  if lo == 0 && hi == -1 {
+    return Quant(Q_STAR, 0, -1, greedy, i);
+  }
+  if lo == 1 && hi == -1 {
+    return Quant(Q_PLUS, 1, -1, greedy, i);
+  }
+  return Quant(Q_BOUNDS, lo, hi, greedy, i);
+}
+
+fn find_bar(pat: str, start: i32, pend: i32) -> i32 {
+  i32 i = start;
+  i32 depth = 0;
+  while i < pend {
+    u8 c = pat[i as usize];
+    if c == 92u8 {
+      i = i + 2;
+    } else if c == 91u8 {
+      i32 e = class_end(pat, i);
+      if e < 0 || e > pend { return -1; }
+      i = e;
+    } else if c == 40u8 {
+      depth = depth + 1;
+      i = i + 1;
+    } else if c == 41u8 {
+      if depth > 0 { depth = depth - 1; }
+      i = i + 1;
+    } else if c == 124u8 && depth == 0 {
+      return i;
+    } else {
+      i = i + 1;
+    }
+  }
+  return -1;
+}
+
+fn emit(p: view mut RegexProgram, op: i32, a: i32, b: i32) -> i32 {
+  if (*p).error != ERROR_OK { return -1; }
+  if (*p).n >= MAX_CODE {
+    set_error(p, ERROR_TOO_LARGE, 0);
+    return -1;
+  }
+  i32 idx = (*p).n;
+  (*p).ops[idx] = op;
+  (*p).a[idx] = a;
+  (*p).b[idx] = b;
+  (*p).n = idx + 1;
+  return idx;
+}
+
+fn alloc_loop(p: view mut RegexProgram) -> i32 {
+  if (*p).error != ERROR_OK { return 0; }
+  if (*p).loops >= MAX_LOOPS {
+    set_error(p, ERROR_TOO_LARGE, 0);
+    return 0;
+  }
+  i32 id = (*p).loops;
+  (*p).loops = id + 1;
+  return id;
+}
+
+fn emit_copy(p: view mut RegexProgram, src_start: i32, src_end: i32) {
+  if (*p).error != ERROR_OK { return; }
+  i32 len = src_end - src_start;
+  if (*p).n + len > MAX_CODE {
+    set_error(p, ERROR_TOO_LARGE, 0);
+    return;
+  }
+  i32 dest = (*p).n;
+  i32 delta = dest - src_start;
+  i32 k = 0;
+  while k < len && (*p).error == ERROR_OK {
+    i32 s = src_start + k;
+    i32 op = (*p).ops[s];
+    i32 a = (*p).a[s];
+    i32 b = (*p).b[s];
+    if op == OP_SPLIT {
+      a = a + delta;
+      b = b + delta;
+    } else if op == OP_JMP {
+      a = a + delta;
+    } else if op == OP_LOOKAROUND_POS || op == OP_LOOKAROUND_NEG {
+      a = a + delta;
+      b = b + delta;
+    } else if op == OP_GUARD {
+      i32 nl = alloc_loop(p);
+      if (*p).error != ERROR_OK { return; }
+      a = nl;
+    }
+    (*p).ops[dest + k] = op;
+    (*p).a[dest + k] = a;
+    (*p).b[dest + k] = b;
+    k = k + 1;
+  }
+  if (*p).error == ERROR_OK {
+    (*p).n = dest + len;
+  }
+}
+
+fn compile_atom_once(p: view mut RegexProgram, atom: Atom, depth: i32,
+                     ci: bool) {
+  if (*p).error != ERROR_OK { return; }
+  if atom.kind == AK_CHAR {
+    emit(p, OP_CHAR, atom.a, 0);
+  } else if atom.kind == AK_UCHAR {
+    i32 fl = 0;
+    if ci { fl = 1; }
+    emit(p, OP_UCHAR, atom.a, fl);
+  } else if atom.kind == AK_ANY {
+    emit(p, OP_ANY, 0, 0);
+  } else if atom.kind == AK_CLASS {
+    i32 open = atom.a;
+    if ci { open = open + 1000; }
+    emit(p, OP_CLASS, open, atom.b);
+  } else if atom.kind == AK_SHORTHAND {
+    emit(p, OP_SHORTHAND, atom.a, 0);
+  } else if atom.kind == AK_PROPERTY {
+    emit(p, OP_PROPERTY, atom.a, atom.b);
+  } else if atom.kind == AK_ASSERT {
+    if atom.a == 1 {
+      emit(p, OP_ASSERT_START, 0, 0);
+    } else if atom.a == 2 {
+      emit(p, OP_ASSERT_END, 0, 0);
+    } else if atom.a == 3 {
+      emit(p, OP_WORD_BOUNDARY, 1, 0);
+    } else {
+      emit(p, OP_WORD_BOUNDARY, 0, 0);
+    }
+  } else if atom.kind == AK_BACKREF {
+    i32 arg = atom.a * 2;
+    if ci { arg = arg + 1; }
+    emit(p, OP_BACKREF, arg, 0);
+  } else if atom.kind == AK_CAPTURE_GROUP {
+    if (*p).groups >= MAX_CAPTURE_GROUPS {
+      set_error(p, ERROR_TOO_MANY_GROUPS, atom.pos);
+      return;
+    }
+    if atom.name != "" {
+      i32 k = 1;
+      while k <= (*p).groups {
+        if (*p).names[k] == atom.name {
+          set_error(p, ERROR_DUPLICATE_NAME, atom.pos);
+          return;
+        }
+        k = k + 1;
+      }
+    }
+    (*p).groups = (*p).groups + 1;
+    i32 gid = (*p).groups;
+    (*p).names[gid] = atom.name;
+    emit(p, OP_SAVE_START, gid, 0);
+    compile_alt(p, atom.a, atom.b, depth + 1, ci);
+    if (*p).error != ERROR_OK { return; }
+    emit(p, OP_SAVE_END, gid, 0);
+  } else if atom.kind == AK_NONCAP_GROUP {
+    compile_alt(p, atom.a, atom.b, depth + 1, ci);
+  } else if atom.kind == AK_NONCAP_GROUP_CI {
+    compile_alt(p, atom.a, atom.b, depth + 1, true);
+  } else if atom.kind == AK_NONCAP_GROUP_NOCI {
+    compile_alt(p, atom.a, atom.b, depth + 1, false);
+  } else if atom.kind == AK_LOOKAROUND_POS ||
+             atom.kind == AK_LOOKAROUND_NEG {
+    i32 lop = OP_LOOKAROUND_POS;
+    if atom.kind == AK_LOOKAROUND_NEG {
+      lop = OP_LOOKAROUND_NEG;
+    }
+    i32 look = emit(p, lop, 0, 0);
+    if (*p).error != ERROR_OK { return; }
+    i32 skip = emit(p, OP_JMP, 0, 0);
+    if (*p).error != ERROR_OK { return; }
+    i32 body_start = (*p).n;
+    compile_alt(p, atom.a, atom.b, depth + 1, ci);
+    if (*p).error != ERROR_OK { return; }
+    emit(p, OP_LOOKAROUND_END, 0, 0);
+    if (*p).error != ERROR_OK { return; }
+    i32 body_end = (*p).n;
+    (*p).a[look] = body_start;
+    (*p).b[look] = body_end;
+    (*p).a[skip] = body_end;
+  }
+}
+
+fn emit_unbounded_copy(p: view mut RegexProgram, t0: i32, t1: i32,
+                       greedy: bool) {
+  i32 split = emit(p, OP_SPLIT, 0, 0);
+  if (*p).error != ERROR_OK { return; }
+  i32 loop_id = alloc_loop(p);
+  if (*p).error != ERROR_OK { return; }
+  i32 body = (*p).n;
+  emit(p, OP_GUARD, loop_id, 0);
+  emit_copy(p, t0, t1);
+  if (*p).error != ERROR_OK { return; }
+  emit(p, OP_JMP, split, 0);
+  if (*p).error != ERROR_OK { return; }
+  i32 exitp = (*p).n;
+  if greedy {
+    (*p).a[split] = body;
+    (*p).b[split] = exitp;
+  } else {
+    (*p).a[split] = exitp;
+    (*p).b[split] = body;
+  }
+}
+
+fn apply_atom(p: view mut RegexProgram, atom: Atom, q: Quant, depth: i32,
+              ci: bool) {
+  if (*p).error != ERROR_OK { return; }
+  if q.kind == Q_NONE {
+    compile_atom_once(p, atom, depth, ci);
+    return;
+  }
+  if q.kind == Q_STAR {
+    i32 split = emit(p, OP_SPLIT, 0, 0);
+    if (*p).error != ERROR_OK { return; }
+    i32 loop_id = alloc_loop(p);
+    if (*p).error != ERROR_OK { return; }
+    i32 body = (*p).n;
+    emit(p, OP_GUARD, loop_id, 0);
+    compile_atom_once(p, atom, depth, ci);
+    if (*p).error != ERROR_OK { return; }
+    emit(p, OP_JMP, split, 0);
+    if (*p).error != ERROR_OK { return; }
+    i32 exitp = (*p).n;
+    if q.greedy {
+      (*p).a[split] = body;
+      (*p).b[split] = exitp;
+    } else {
+      (*p).a[split] = exitp;
+      (*p).b[split] = body;
+    }
+  } else if q.kind == Q_PLUS {
+    i32 loop_id = alloc_loop(p);
+    if (*p).error != ERROR_OK { return; }
+    i32 body = (*p).n;
+    emit(p, OP_GUARD, loop_id, 0);
+    compile_atom_once(p, atom, depth, ci);
+    if (*p).error != ERROR_OK { return; }
+    i32 split = emit(p, OP_SPLIT, 0, 0);
+    if (*p).error != ERROR_OK { return; }
+    i32 exitp = (*p).n;
+    if q.greedy {
+      (*p).a[split] = body;
+      (*p).b[split] = exitp;
+    } else {
+      (*p).a[split] = exitp;
+      (*p).b[split] = body;
+    }
+  } else if q.kind == Q_OPTIONAL {
+    i32 split = emit(p, OP_SPLIT, 0, 0);
+    if (*p).error != ERROR_OK { return; }
+    i32 body = (*p).n;
+    compile_atom_once(p, atom, depth, ci);
+    if (*p).error != ERROR_OK { return; }
+    i32 exitp = (*p).n;
+    if q.greedy {
+      (*p).a[split] = body;
+      (*p).b[split] = exitp;
+    } else {
+      (*p).a[split] = exitp;
+      (*p).b[split] = body;
+    }
+  } else {
+    i32 lo = q.min;
+    i32 hi = q.max;
+    if hi == 0 {
+      i32 saved = (*p).n;
+      compile_atom_once(p, atom, depth, ci);
+      if (*p).error != ERROR_OK { return; }
+      (*p).n = saved;
+      return;
+    }
+    if lo > 0 {
+      i32 t0 = (*p).n;
+      compile_atom_once(p, atom, depth, ci);
+      if (*p).error != ERROR_OK { return; }
+      i32 t1 = (*p).n;
+      i32 i = 1;
+      while i < lo && (*p).error == ERROR_OK {
+        emit_copy(p, t0, t1);
+        i = i + 1;
+      }
+      if (*p).error != ERROR_OK { return; }
+      if hi == -1 {
+        emit_unbounded_copy(p, t0, t1, q.greedy);
+      } else {
+        i32 opt = hi - lo;
+        i = 0;
+        while i < opt && (*p).error == ERROR_OK {
+          i32 split = emit(p, OP_SPLIT, 0, 0);
+          if (*p).error != ERROR_OK { return; }
+          i32 body = (*p).n;
+          emit_copy(p, t0, t1);
+          if (*p).error != ERROR_OK { return; }
+          i32 exitp = (*p).n;
+          if q.greedy {
+            (*p).a[split] = body;
+            (*p).b[split] = exitp;
+          } else {
+            (*p).a[split] = exitp;
+            (*p).b[split] = body;
+          }
+          i = i + 1;
+        }
+      }
+    } else {
+      // lo == 0, hi > 0: first optional compiles the atom template.
+      i32 split = emit(p, OP_SPLIT, 0, 0);
+      if (*p).error != ERROR_OK { return; }
+      i32 t0 = (*p).n;
+      compile_atom_once(p, atom, depth, ci);
+      if (*p).error != ERROR_OK { return; }
+      i32 t1 = (*p).n;
+      if q.greedy {
+        (*p).a[split] = t0;
+        (*p).b[split] = t1;
+      } else {
+        (*p).a[split] = t1;
+        (*p).b[split] = t0;
+      }
+      i32 opt = hi - 1;
+      i32 i = 0;
+      while i < opt && (*p).error == ERROR_OK {
+        split = emit(p, OP_SPLIT, 0, 0);
+        if (*p).error != ERROR_OK { return; }
+        i32 body = (*p).n;
+        emit_copy(p, t0, t1);
+        if (*p).error != ERROR_OK { return; }
+        i32 exitp = (*p).n;
+        if q.greedy {
+          (*p).a[split] = body;
+          (*p).b[split] = exitp;
+        } else {
+          (*p).a[split] = exitp;
+          (*p).b[split] = body;
+        }
+        i = i + 1;
+      }
+    }
+  }
+}
+
+fn compile_seq(p: view mut RegexProgram, start: i32, pend: i32, depth: i32,
+               start_ci: bool) {
+  str pat = (*p).source;
+  i32 pos = start;
+  bool ci = start_ci;
+  while pos < pend && (*p).error == ERROR_OK {
+    if pat[pos as usize] == 40u8 {
+      if pos + 3 < pend && pat[(pos + 1) as usize] == 63u8 &&
+         pat[(pos + 2) as usize] == 105u8 &&
+         pat[(pos + 3) as usize] == 41u8 {
+        ci = true;
+        pos = pos + 4;
+        continue;
+      }
+      if pos + 4 < pend && pat[(pos + 1) as usize] == 63u8 &&
+         pat[(pos + 2) as usize] == 45u8 &&
+         pat[(pos + 3) as usize] == 105u8 &&
+         pat[(pos + 4) as usize] == 41u8 {
+        ci = false;
+        pos = pos + 5;
+        continue;
+      }
+    }
+    Atom atom = parse_atom(p, pos, pend, ci);
+    if (*p).error != ERROR_OK { return; }
+    Quant q = parse_quant(p, atom.end, pend);
+    if (*p).error != ERROR_OK { return; }
+    if (atom.kind == AK_ASSERT || atom.kind == AK_LOOKAROUND_POS ||
+        atom.kind == AK_LOOKAROUND_NEG) && q.kind != Q_NONE {
+      set_error(p, ERROR_MALFORMED, atom.end);
+      return;
+    }
+    if q.end < pend {
+      u8 nx = pat[q.end as usize];
+      if nx == 42u8 || nx == 43u8 || nx == 63u8 || nx == 123u8 {
+        set_error(p, ERROR_MALFORMED, q.end);
+        return;
+      }
+    }
+    apply_atom(p, atom, q, depth, ci);
+    if (*p).error != ERROR_OK { return; }
+    pos = q.end;
+  }
+}
+
+fn compile_alt(p: view mut RegexProgram, start: i32, pend: i32, depth: i32,
+               ci: bool) {
+  if (*p).error != ERROR_OK { return; }
+  if depth > MAX_NESTING {
+    set_error(p, ERROR_TOO_LARGE, start);
+    return;
+  }
+  str pat = (*p).source;
+  i32 bar = find_bar(pat, start, pend);
+  if bar < 0 {
+    compile_seq(p, start, pend, depth, ci);
+    return;
+  }
+  i32 split = emit(p, OP_SPLIT, 0, 0);
+  if (*p).error != ERROR_OK { return; }
+  (*p).a[split] = split + 1;
+  compile_seq(p, start, bar, depth, ci);
+  if (*p).error != ERROR_OK { return; }
+  i32 jmp = emit(p, OP_JMP, 0, 0);
+  if (*p).error != ERROR_OK { return; }
+  i32 right_start = (*p).n;
+  (*p).b[split] = right_start;
+  compile_alt(p, bar + 1, pend, depth + 1, ci);
+  if (*p).error != ERROR_OK { return; }
+  (*p).a[jmp] = (*p).n;
+}
+
+/// Compile `pattern` into a bounded program. Inspect `error`/`offset` for
+/// diagnostics; valid programs have `error == ERROR_OK`.
+pub fn compile(pattern: str) -> RegexProgram {
+  RegexProgram prog = RegexProgram(pattern, zero256(), zero256(), zero256(),
+                                   0, 0, 0, ERROR_OK, 0, zero_names());
+  view mut RegexProgram p = &mut prog;
+  i32 pn = str_len(pattern) as i32;
+  if pn > MAX_PATTERN_BYTES {
+    set_error(p, ERROR_TOO_LARGE, MAX_PATTERN_BYTES);
+  } else {
+    compile_alt(p, 0, pn, 0, false);
+    if (*p).error == ERROR_OK {
+      emit(p, OP_MATCH, 0, 0);
+    }
+  }
+  return prog;
+}
+
+/// Validate a pattern, returning `code == ERROR_OK` and `offset == 0` when
+/// accepted, otherwise an explicit error code and pattern byte offset.
+pub fn validate(pattern: str) -> RegexError {
+  RegexProgram prog = compile(pattern);
+  return RegexError(prog.error, prog.offset);
+}
+
+/// Human-readable name for a regex error code.
+pub fn error_message(code: i32) -> str {
+  if code == ERROR_OK { return "ok"; }
+  if code == ERROR_MALFORMED { return "malformed pattern"; }
+  if code == ERROR_UNSUPPORTED { return "unsupported regex feature"; }
+  if code == ERROR_TOO_LARGE { return "pattern exceeds capacity"; }
+  if code == ERROR_TOO_MANY_GROUPS { return "too many capturing groups"; }
+  if code == ERROR_BAD_BACKREFERENCE { return "bad backreference"; }
+  if code == ERROR_STEP_LIMIT { return "step limit exceeded"; }
+  if code == ERROR_RESOURCE_LIMIT { return "resource limit exceeded"; }
+  if code == ERROR_DUPLICATE_NAME { return "duplicate group name"; }
+  return "unknown regex error";
+}
+
+fn vm_new() -> VmState {
+  return VmState(zero16(), zero16(), zero32(), zero512(), zero512(), zero512(),
+                 zero1024(), zero1024(), 0, 0, 0, 0, ERROR_OK, 0, 0, 0,
+                 false, 0, 0, 0);
+}
+
+fn vm_copy_captures(dst: view mut VmState, src: view VmState) {
+  i32 i = 0;
+  while i < 16 {
+    (*dst).starts[i] = (*src).starts[i];
+    (*dst).ends[i] = (*src).ends[i];
+    i = i + 1;
+  }
+}
+
+fn vm_reset_start(v: view mut VmState, start_pos: i32) {
+  i32 i = 0;
+  while i < 16 {
+    (*v).starts[i] = -1;
+    (*v).ends[i] = -1;
+    i = i + 1;
+  }
+  i = 0;
+  while i < 32 {
+    (*v).loops[i] = -1;
+    i = i + 1;
+  }
+  (*v).bt_n = 0;
+  (*v).undo_n = 0;
+  (*v).pc = 0;
+  (*v).pos = start_pos;
+  (*v).matched = false;
+  (*v).match_end = -1;
+}
+
+fn vm_record_undo(v: view mut VmState, slot: i32, old: i32) -> bool {
+  if (*v).undo_n >= MAX_UNDO {
+    (*v).error = ERROR_RESOURCE_LIMIT;
+    (*v).error_offset = -1;
+    return false;
+  }
+  (*v).undo_slot[(*v).undo_n] = slot;
+  (*v).undo_old[(*v).undo_n] = old;
+  (*v).undo_n = (*v).undo_n + 1;
+  return true;
+}
+
+fn vm_set_slot(v: view mut VmState, slot: i32, val: i32) -> bool {
+  if slot < 16 {
+    i32 old = (*v).starts[slot];
+    if old == val { return true; }
+    if !vm_record_undo(v, slot, old) { return false; }
+    (*v).starts[slot] = val;
+  } else if slot < 32 {
+    i32 idx = slot - 16;
+    i32 old = (*v).ends[idx];
+    if old == val { return true; }
+    if !vm_record_undo(v, slot, old) { return false; }
+    (*v).ends[idx] = val;
+  } else {
+    i32 idx = slot - 32;
+    i32 old = (*v).loops[idx];
+    if old == val { return true; }
+    if !vm_record_undo(v, slot, old) { return false; }
+    (*v).loops[idx] = val;
+  }
+  return true;
+}
+
+fn vm_push(v: view mut VmState, pc: i32, pos: i32) -> bool {
+  if (*v).bt_n >= MAX_BACKTRACK {
+    (*v).error = ERROR_RESOURCE_LIMIT;
+    (*v).error_offset = -1;
+    return false;
+  }
+  (*v).bt_pc[(*v).bt_n] = pc;
+  (*v).bt_pos[(*v).bt_n] = pos;
+  (*v).bt_undo[(*v).bt_n] = (*v).undo_n;
+  (*v).bt_n = (*v).bt_n + 1;
+  return true;
+}
+
+fn vm_backtrack(v: view mut VmState) -> bool {
+  if (*v).bt_n <= 0 { return false; }
+  i32 k = (*v).bt_n - 1;
+  (*v).bt_n = k;
+  i32 target = (*v).bt_undo[k];
+  while (*v).undo_n > target {
+    (*v).undo_n = (*v).undo_n - 1;
+    i32 slot = (*v).undo_slot[(*v).undo_n];
+    i32 old = (*v).undo_old[(*v).undo_n];
+    if slot < 16 {
+      (*v).starts[slot] = old;
+    } else if slot < 32 {
+      (*v).ends[slot - 16] = old;
+    } else {
+      (*v).loops[slot - 32] = old;
+    }
+  }
+  (*v).pc = (*v).bt_pc[k];
+  (*v).pos = (*v).bt_pos[k];
+  return true;
+}
+
+fn vm_exec(v: view mut VmState, prog: RegexProgram, txt: str,
+           require_end: bool) -> bool {
+  i32 tn = str_len(txt) as i32;
+  while true {
+    if (*v).error != ERROR_OK { return false; }
+    i32 pc = (*v).pc;
+    if pc < 0 || pc >= prog.n {
+      (*v).error = ERROR_RESOURCE_LIMIT;
+      (*v).error_offset = -1;
+      return false;
+    }
+    (*v).steps = (*v).steps + 1;
+    if (*v).steps > (*v).max_steps {
+      (*v).error = ERROR_STEP_LIMIT;
+      (*v).error_offset = -1;
+      return false;
+    }
+    i32 op = prog.ops[pc];
+    i32 a = prog.a[pc];
+    i32 b = prog.b[pc];
+    if op == OP_CHAR {
+      if (*v).pos < tn && txt[(*v).pos as usize] == (a as u8) {
+        (*v).pos = (*v).pos + 1;
+        (*v).pc = pc + 1;
+      } else if !vm_backtrack(v) {
+        return false;
+      }
+    } else if op == OP_UCHAR {
+      i32 bl = utf8_cp_len_at(txt, (*v).pos);
+      bool hit = false;
+      if bl > 0 {
+        u32 cp = unicode::utf8_decode_at(txt, (*v).pos as usize);
+        u32 want = a as u32;
+        if b != 0 {
+          if fold_cp(cp) == fold_cp(want) { hit = true; }
+        } else if cp == want {
+          hit = true;
+        }
+        if hit {
+          (*v).pos = (*v).pos + bl;
+          (*v).pc = pc + 1;
+        }
+      }
+      if !hit {
+        if !vm_backtrack(v) { return false; }
+      }
+    } else if op == OP_ANY {
+      if (*v).pos < tn {
+        (*v).pos = (*v).pos + 1;
+        (*v).pc = pc + 1;
+      } else if !vm_backtrack(v) {
+        return false;
+      }
+    } else if op == OP_CLASS {
+      i32 open = a;
+      bool ci = false;
+      if open >= 1000 {
+        ci = true;
+        open = open - 1000;
+      }
+      i32 adv = 0;
+      if open >= 0 && b > open && b <= str_len(prog.source) as i32 &&
+         (*v).pos < tn {
+        adv = class_match(prog.source, open, b, txt, (*v).pos, ci);
+      }
+      if adv > 0 {
+        (*v).pos = (*v).pos + adv;
+        (*v).pc = pc + 1;
+      } else if !vm_backtrack(v) {
+        return false;
+      }
+    } else if op == OP_SHORTHAND {
+      if (*v).pos < tn && shorthand_match(a, txt[(*v).pos as usize]) {
+        (*v).pos = (*v).pos + 1;
+        (*v).pc = pc + 1;
+      } else if !vm_backtrack(v) {
+        return false;
+      }
+    } else if op == OP_PROPERTY {
+      bool hit = false;
+      i32 adv = 0;
+      if (*v).pos < tn {
+        if a >= 100 {
+          i32 bl = utf8_cp_len_at(txt, (*v).pos);
+          if bl > 0 {
+            u32 cp = unicode::utf8_decode_at(txt, (*v).pos as usize);
+            if property_op_match_cp(a, b, cp) {
+              hit = true;
+              adv = bl;
+            }
+          }
+        } else {
+          if property_op_match(a, b, txt[(*v).pos as usize]) {
+            hit = true;
+            adv = 1;
+          }
+        }
+      }
+      if hit {
+        (*v).pos = (*v).pos + adv;
+        (*v).pc = pc + 1;
+      } else if !vm_backtrack(v) {
+        return false;
+      }
+    } else if op == OP_SPLIT {
+      if !vm_push(v, b, (*v).pos) { return false; }
+      (*v).pc = a;
+    } else if op == OP_JMP {
+      (*v).pc = a;
+    } else if op == OP_SAVE_START {
+      if a < 0 || a >= 16 {
+        (*v).error = ERROR_RESOURCE_LIMIT;
+        (*v).error_offset = -1;
+        return false;
+      }
+      if !vm_set_slot(v, a, (*v).pos) { return false; }
+      (*v).pc = pc + 1;
+    } else if op == OP_SAVE_END {
+      if a < 0 || a >= 16 {
+        (*v).error = ERROR_RESOURCE_LIMIT;
+        (*v).error_offset = -1;
+        return false;
+      }
+      if !vm_set_slot(v, 16 + a, (*v).pos) { return false; }
+      (*v).pc = pc + 1;
+    } else if op == OP_ASSERT_START {
+      if (*v).pos == 0 {
+        (*v).pc = pc + 1;
+      } else if !vm_backtrack(v) {
+        return false;
+      }
+    } else if op == OP_ASSERT_END {
+      if (*v).pos == tn {
+        (*v).pc = pc + 1;
+      } else if !vm_backtrack(v) {
+        return false;
+      }
+    } else if op == OP_WORD_BOUNDARY {
+      bool left_word = (*v).pos > 0 && is_word_byte(txt[((*v).pos - 1) as usize]);
+      bool right_word = (*v).pos < tn && is_word_byte(txt[(*v).pos as usize]);
+      bool boundary = left_word != right_word;
+      bool want = a != 0;
+      if boundary == want {
+        (*v).pc = pc + 1;
+      } else if !vm_backtrack(v) {
+        return false;
+      }
+    } else if op == OP_BACKREF {
+      i32 gid = a / 2;
+      bool ci = (a % 2) != 0;
+      bool ok = false;
+      if gid < 0 || gid >= 16 {
+        (*v).error = ERROR_RESOURCE_LIMIT;
+        (*v).error_offset = -1;
+        return false;
+      }
+      if (*v).starts[gid] >= 0 && (*v).ends[gid] >= 0 {
+        i32 gs = (*v).starts[gid];
+        i32 ge = (*v).ends[gid];
+        if !ci {
+          i32 len = ge - gs;
+          if (*v).pos + len <= tn {
+            ok = true;
+            i32 k = 0;
+            while k < len {
+              if txt[(gs + k) as usize] != txt[((*v).pos + k) as usize] {
+                ok = false;
+                break;
+              }
+              k = k + 1;
+            }
+            if ok {
+              (*v).pos = (*v).pos + len;
+              (*v).pc = pc + 1;
+            }
+          }
+        } else {
+          i32 gp = gs;
+          i32 tp = (*v).pos;
+          bool same = true;
+          while gp < ge && tp < tn {
+            i32 gl = utf8_cp_len_at(txt, gp);
+            if gl == 0 { same = false; break; }
+            i32 tl = utf8_cp_len_at(txt, tp);
+            if tl == 0 { same = false; break; }
+            if gp + gl > ge { same = false; break; }
+            u32 gcp = unicode::utf8_decode_at(txt, gp as usize);
+            u32 tcp = unicode::utf8_decode_at(txt, tp as usize);
+            if fold_cp(gcp) != fold_cp(tcp) {
+              same = false;
+              break;
+            }
+            gp = gp + gl;
+            tp = tp + tl;
+          }
+          if gp != ge { same = false; }
+          if same {
+            ok = true;
+            (*v).pos = tp;
+            (*v).pc = pc + 1;
+          }
+        }
+      }
+      if !ok && !vm_backtrack(v) { return false; }
+    } else if op == OP_LOOKAROUND_POS || op == OP_LOOKAROUND_NEG {
+      if (*v).look_depth >= MAX_LOOKAROUND_DEPTH {
+        (*v).error = ERROR_RESOURCE_LIMIT;
+        (*v).error_offset = -1;
+        return false;
+      }
+      VmState nst = vm_new();
+      view mut VmState nv = &mut nst;
+      vm_reset_start(nv, (*v).pos);
+      vm_copy_captures(nv, v);
+      (*nv).max_steps = (*v).max_steps - (*v).steps;
+      (*nv).look_depth = (*v).look_depth + 1;
+      (*nv).in_lookaround = 1;
+      (*nv).pc = a;
+      (*nv).pos = (*v).pos;
+      bool sub = vm_exec(nv, prog, txt, false);
+      (*v).steps = (*v).steps + (*nv).steps;
+      if (*nv).error != ERROR_OK {
+        (*v).error = (*nv).error;
+        (*v).error_offset = (*nv).error_offset;
+        return false;
+      }
+      bool positive = op == OP_LOOKAROUND_POS;
+      bool asserted = sub;
+      if positive == false { asserted = !sub; }
+      if asserted {
+        if positive {
+          i32 g = 0;
+          while g < 16 {
+            if (*nv).starts[g] != (*v).starts[g] {
+              if !vm_set_slot(v, g, (*nv).starts[g]) { return false; }
+            }
+            if (*nv).ends[g] != (*v).ends[g] {
+              if !vm_set_slot(v, 16 + g, (*nv).ends[g]) { return false; }
+            }
+            g = g + 1;
+          }
+        }
+        (*v).pc = pc + 1;
+      } else if !vm_backtrack(v) {
+        return false;
+      }
+    } else if op == OP_LOOKAROUND_END {
+      if (*v).in_lookaround != 0 {
+        (*v).matched = true;
+        (*v).match_end = (*v).pos;
+        return true;
+      }
+      (*v).error = ERROR_RESOURCE_LIMIT;
+      (*v).error_offset = -1;
+      return false;
+    } else if op == OP_GUARD {
+      if a < 0 || a >= MAX_LOOPS {
+        (*v).error = ERROR_RESOURCE_LIMIT;
+        (*v).error_offset = -1;
+        return false;
+      }
+      if (*v).loops[a] == (*v).pos {
+        if !vm_backtrack(v) { return false; }
+      } else {
+        if !vm_set_slot(v, 32 + a, (*v).pos) { return false; }
+        (*v).pc = pc + 1;
+      }
+    } else if op == OP_MATCH {
+      if require_end && (*v).pos != tn {
+        if !vm_backtrack(v) { return false; }
+      } else {
+        (*v).matched = true;
+        (*v).match_end = (*v).pos;
+        return true;
+      }
+    } else {
+      (*v).error = ERROR_RESOURCE_LIMIT;
+      (*v).error_offset = -1;
+      return false;
+    }
+  }
+}
+
+fn validate_program(prog: RegexProgram) -> bool {
+  if prog.n <= 0 || prog.n > MAX_CODE || prog.groups < 0 ||
+     prog.groups > MAX_CAPTURE_GROUPS || prog.loops < 0 ||
+     prog.loops > MAX_LOOPS {
+    return false;
+  }
+  i32 src_n = str_len(prog.source) as i32;
+  i32 i = 0;
+  while i < prog.n {
+    i32 op = prog.ops[i];
+    i32 a = prog.a[i];
+    i32 b = prog.b[i];
+    if op < OP_CHAR || op > OP_UCHAR { return false; }
+    if op == OP_CHAR {
+      if a < 0 || a > 255 { return false; }
+    } else if op == OP_UCHAR {
+      if a < 0 || a > 1114111 || (a >= 55296 && a <= 57343) ||
+         (b != 0 && b != 1) {
+        return false;
+      }
+    } else if op == OP_CLASS {
+      i32 open = a;
+      if open >= 1000 { open = open - 1000; }
+      if open < 0 || b <= open || b > src_n { return false; }
+    } else if op == OP_SHORTHAND {
+      if a != 100 && a != 68 && a != 119 && a != 87 && a != 115 && a != 83 {
+        return false;
+      }
+    } else if op == OP_SPLIT {
+      if a < 0 || a >= prog.n || b < 0 || b >= prog.n { return false; }
+    } else if op == OP_JMP {
+      if a < 0 || a >= prog.n { return false; }
+    } else if op == OP_SAVE_START || op == OP_SAVE_END {
+      if a < 0 || a >= 16 { return false; }
+    } else if op == OP_ASSERT_START || op == OP_ASSERT_END {
+      if a != 0 || b != 0 { return false; }
+    } else if op == OP_WORD_BOUNDARY {
+      if a != 0 && a != 1 { return false; }
+    } else if op == OP_BACKREF {
+      i32 gid = a / 2;
+      if a < 2 || gid < 1 || gid > MAX_CAPTURE_GROUPS { return false; }
+    } else if op == OP_GUARD {
+      if a < 0 || a >= MAX_LOOPS { return false; }
+    } else if op == OP_PROPERTY {
+      bool legacy = a >= PROP_ASCII && a <= PROP_GRAPH;
+      bool uni = a >= PROP_U_L && a <= PROP_U_HAN;
+      if (!legacy && !uni) || (b != 0 && b != 1) { return false; }
+    } else if op == OP_LOOKAROUND_POS || op == OP_LOOKAROUND_NEG {
+      if a < 0 || a >= prog.n || b < 0 || b >= prog.n { return false; }
+    } else if op == OP_LOOKAROUND_END || op == OP_MATCH {
+      if a != 0 || b != 0 { return false; }
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn search_impl(prog: RegexProgram, text: str, full: bool,
+               max_steps: i32) -> MatchResult {
+  i32 gc = prog.groups;
+  if prog.error != ERROR_OK {
+    return MatchResult(false, prog.error, prog.offset, false, -1, -1, gc,
+                       neg16(), neg16());
+  }
+  if !validate_program(prog) {
+    return MatchResult(false, ERROR_RESOURCE_LIMIT, -1, false, -1, -1, gc,
+                       neg16(), neg16());
+  }
+  VmState st = vm_new();
+  view mut VmState v = &mut st;
+  (*v).max_steps = max_steps;
+  i32 tn = str_len(text) as i32;
+  i32 t = 0;
+  i32 last = tn;
+  if full { last = 0; }
+  while t <= last && (*v).error == ERROR_OK {
+    vm_reset_start(v, t);
+    if vm_exec(v, prog, text, full) {
+      i32[16] ss = neg16();
+      i32[16] ee = neg16();
+      i32 g = 0;
+      while g < 16 {
+        ss[g] = (*v).starts[g];
+        ee[g] = (*v).ends[g];
+        g = g + 1;
+      }
+      ss[0] = t;
+      ee[0] = (*v).match_end;
+      return MatchResult(true, ERROR_OK, 0, true, t, (*v).match_end, gc,
+                         ss, ee);
+    }
+    if full { break; }
+    t = t + 1;
+  }
+  if (*v).error != ERROR_OK {
+    return MatchResult(false, (*v).error, (*v).error_offset, false, -1, -1, gc,
+                       neg16(), neg16());
+  }
+  return MatchResult(true, ERROR_OK, 0, false, -1, -1, gc,
+                     neg16(), neg16());
+}
+
+/// Checked leftmost search returning captures and explicit errors.
+pub fn search(pattern: str, text: str) -> MatchResult {
+  return search_impl(compile(pattern), text, false, DEFAULT_MAX_STEPS);
+}
+
+/// Checked leftmost search with an explicit VM step budget.
+pub fn search_limited(pattern: str, text: str, max_steps: i32) -> MatchResult {
+  return search_impl(compile(pattern), text, false, max_steps);
+}
+
+/// Checked whole-text match returning captures and explicit errors.
+pub fn full_search(pattern: str, text: str) -> MatchResult {
+  return search_impl(compile(pattern), text, true, DEFAULT_MAX_STEPS);
+}
+
+/// Checked whole-text match with an explicit VM step budget.
+pub fn full_search_limited(pattern: str, text: str,
+                           max_steps: i32) -> MatchResult {
+  return search_impl(compile(pattern), text, true, max_steps);
+}
+
+/// True when `pattern` matches anywhere in `text`. Malformed/unsupported
+/// patterns, or runs exceeding resource limits, fail closed as `false`.
+pub fn matches(pattern: str, text: str) -> bool {
+  MatchResult r = search_impl(compile(pattern), text, false,
+                              DEFAULT_MAX_STEPS);
+  return r.ok && r.found;
+}
+
 /// True when `pattern` matches the entire `text` (anchors are still honored).
+/// Malformed/unsupported patterns, or runs exceeding resource limits, fail
+/// closed as `false`.
 pub fn full_match(pattern: str, text: str) -> bool {
-  return match_from(pattern, 0, text, 0, true);
+  MatchResult r = search_impl(compile(pattern), text, true,
+                              DEFAULT_MAX_STEPS);
+  return r.ok && r.found;
+}
+
+/// Leftmost match span (`found = false`, `-1` offsets when absent or on any
+/// compile/resource error).
+pub fn find(pattern: str, text: str) -> MatchSpan {
+  MatchResult r = search_impl(compile(pattern), text, false,
+                              DEFAULT_MAX_STEPS);
+  if r.ok && r.found {
+    return MatchSpan(true, r.start, r.end);
+  }
+  return MatchSpan(false, -1, -1);
+}
+
+/// Capture span for `group` (`0` is the whole match) from a leftmost search.
+/// Returns an absent span for unmatched/out-of-range groups or any error.
+pub fn find_group(pattern: str, text: str, group: i32) -> MatchSpan {
+  MatchResult r = search(pattern, text);
+  if r.ok && r.found && group >= 0 && group < CAPTURE_SLOTS &&
+     r.starts[group] >= 0 && r.ends[group] >= 0 {
+    return MatchSpan(true, r.starts[group], r.ends[group]);
+  }
+  return MatchSpan(false, -1, -1);
+}
+
+/// Checked search against an already-compiled program (reuses compilation and
+/// avoids recompiling per call, e.g. schema pattern checks).
+pub fn search_program(prog: RegexProgram, text: str) -> MatchResult {
+  return search_impl(prog, text, false, DEFAULT_MAX_STEPS);
+}
+
+/// Checked whole-text search against an already-compiled program.
+pub fn full_search_program(prog: RegexProgram, text: str) -> MatchResult {
+  return search_impl(prog, text, true, DEFAULT_MAX_STEPS);
+}
+
+/// Capture group name for `group` (`1..=groups`), or `""` for unnamed/invalid
+/// groups.
+pub fn group_name(prog: RegexProgram, group: i32) -> str {
+  if group < 1 || group > prog.groups {
+    return "";
+  }
+  return prog.names[group];
+}
+
+/// Capture group index (1-based) for `name`, or `-1` when absent.
+pub fn group_index(prog: RegexProgram, name: str) -> i32 {
+  if name == "" {
+    return -1;
+  }
+  i32 i = 1;
+  while i <= prog.groups {
+    if prog.names[i] == name {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// Capture span for named group `name` from a leftmost search. Returns an
+/// absent span for unknown/unmatched groups or any compile/run error.
+pub fn find_named_group(pattern: str, text: str, name: str) -> MatchSpan {
+  RegexProgram prog = compile(pattern);
+  if prog.error != ERROR_OK {
+    return MatchSpan(false, -1, -1);
+  }
+  i32 gid = group_index(prog, name);
+  if gid < 0 {
+    return MatchSpan(false, -1, -1);
+  }
+  MatchResult r = search_impl(prog, text, false, DEFAULT_MAX_STEPS);
+  if r.ok && r.found && r.starts[gid] >= 0 && r.ends[gid] >= 0 {
+    return MatchSpan(true, r.starts[gid], r.ends[gid]);
+  }
+  return MatchSpan(false, -1, -1);
 }

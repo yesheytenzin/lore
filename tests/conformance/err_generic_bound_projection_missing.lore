@@ -1,0 +1,5 @@
+// test: projection through a bound whose trait has no such associated type is E0100
+// expect-error: E0100
+trait A { fn f() -> i32; }
+fn ask[T: A]() -> T::Missing { return 0; }
+fn main() -> i32 { return 0; }

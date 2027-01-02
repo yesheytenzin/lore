@@ -3,18 +3,21 @@
  * Layout under `dir`:
  *   store.log   append-only record log (magic + version header records)
  *   store.idx   atomically replaced sorted index (cache of the log)
- *   lock        flock(2) inter-process writer lock
+ *   lock        flock(2) inter-process lock (shared readers, exclusive writers)
  *
  * Keys are deterministic 64-bit truncated SHA-256 hashes of the payload;
  * every record carries the full 32-byte SHA-256 digest, which is verified on
- * read. Content is immutable and deduplicated by key. The store is a cache:
- * corruption or truncation of trailing records is recovered by ignoring the
- * damaged tail; unknown log format versions are rejected with
+ * read and before an index entry is trusted. Content is immutable and
+ * deduplicated by key. The store is a cache: a torn/corrupt trailing record
+ * is detected, recorded in StoreStats, and truncated back to the last valid
+ * record boundary; corrupt interior records are skipped on scan and dropped
+ * by compaction; unknown log format versions are rejected with
  * STORE_ERR_VERSION and never modified.
  *
  * All APIs are thread-safe for a single Store instance (internal mutex) and
  * safe across multiple Store instances/processes sharing a directory
- * (flock-serialized mutations and refresh-on-change reads).
+ * (shared flock for read-only paths, exclusive flock for mutations/repairs,
+ * refresh-on-change, and atomic temp+fsync+rename replacement of log/index).
  */
 #ifndef LANG_STORE_H
 #define LANG_STORE_H
@@ -72,6 +75,9 @@ int store_get(Store *s, uint64_t key, uint32_t *kind_out, void **payload_out,
 /* Return 1 if present, 0 if absent, negative on refresh/IO error. */
 int store_has(Store *s, uint64_t key);
 
+/* Borrowed directory path passed to store_open (NULL if s == NULL). */
+const char *store_root(const Store *s);
+
 /* Remove an entry (appends a durable tombstone). Returns 1 if removed,
  * 0 if absent, negative on error. */
 int store_remove(Store *s, uint64_t key);
@@ -88,6 +94,25 @@ uint64_t store_bytes(Store *s);
  * max_bytes, least-recently-used entries are evicted via durable tombstones
  * until within budget. Returns STORE_OK or negative on eviction error. */
 int store_set_budget(Store *s, uint64_t max_bytes);
+
+/* Recovery/operation counters and on-disk sizes since this Store was opened.
+ * Counters are deterministic for a given operation sequence (no wall clock);
+ * log_bytes/index_bytes are current file sizes (0 when absent). Returns
+ * STORE_OK or negative on lock/IO error. */
+typedef struct StoreStats {
+  uint64_t live_entries;
+  uint64_t live_bytes;
+  uint64_t log_bytes;
+  uint64_t index_bytes;
+  uint64_t evictions;
+  uint64_t compactions;
+  uint64_t truncated_bytes;
+  uint64_t corrupt_records;
+  uint64_t index_loads;
+  uint64_t index_rebuilds;
+} StoreStats;
+
+int store_get_stats(Store *s, StoreStats *out);
 
 #ifdef __cplusplus
 }

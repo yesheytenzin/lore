@@ -1,0 +1,30 @@
+{
+  "schema_version": 1,
+  "tools": {
+    "lang": {
+      "binary": "build/lang",
+      "version_args": ["version"],
+      "pinned_version": "0.0.1-scaffold"
+    },
+    "gcc": {
+      "binary": "gcc",
+      "version_args": ["--version"],
+      "pinned_version": "16.2.1"
+    },
+    "rustc": {
+      "binary": "rustc",
+      "version_args": ["--version"],
+      "pinned_version": "1.100.1"
+    },
+    "go": {
+      "binary": "go",
+      "version_args": ["version"],
+      "pinned_version": "go1.27.5"
+    },
+    "zig": {
+      "binary": "zig",
+      "version_args": ["version"],
+      "pinned_version": "0.17.1"
+    }
+  }
+}

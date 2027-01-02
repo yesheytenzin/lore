@@ -1,1 +1,2 @@
+// reason: audit directory fixture extern declaration
 extern "C" fn a_ext() -> i32;

@@ -1,0 +1,31 @@
+lang link - link ELF64 objects, archives, and shared libraries
+
+usage: lang link [options] [-o PATH] <object.o|lib.a|lib.so>...
+
+options:
+  -o PATH                     output path (default a.out)
+  --relocatable, -r           emit ET_REL output
+  --pie                       emit static PIE executable
+  --shared                    emit ET_DYN shared library
+  --dynamic                   emit dynamic executable
+  --dynamic-pie               emit dynamic PIE executable
+  --target=TARGET             x86_64, aarch64, riscv64, or Linux ELF triple
+  --dynamic-linker PATH       set PT_INTERP loader
+  --needed LIB                add DT_NEEDED entry
+  --crt PATH                  add CRT object
+  --soname NAME               set DT_SONAME
+  --rpath DIRS, --runpath DIRS
+  --enable-new-dtags, --disable-new-dtags
+  --start-group, --end-group
+  --lazy                       use lazy PLT binding
+  --interpose                  allow symbol interposition
+  -T SCRIPT, --script SCRIPT  linker script path
+  --entry SYM                 set entry symbol
+  --force-plt                 force PLT entries
+  --gc-sections               garbage-collect sections
+  --icf                       fold identical sections
+  --min-size                  enable GC and ICF
+  --json                      print structured JSON diagnostics
+  --help, -h                  show this help
+
+exit codes: 0 success, 1 link failure, 2 usage error

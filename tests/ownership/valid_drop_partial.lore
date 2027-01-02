@@ -1,0 +1,26 @@
+// expect: ok
+// Partial moves of drop-typed struct/tuple fields and field/element overwrite.
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+struct Pair { a: S, b: S }
+struct Outer { p: Pair, c: S }
+
+fn take(move s: S) { print_i32(s.x); }
+
+fn f() {
+  Outer o = Outer(Pair(S(1), S(2)), S(3));
+  S x = move o.p.a;
+  o.p.b = S(4);
+  take(move x);
+  (S, S) t = (S(5), S(6));
+  S y = t.0;
+  t.1 = S(7);
+  take(move y);
+  S[2] arr = [S(8), S(9)];
+  arr[0] = S(10);
+}
+
+fn main() -> i32 {
+  f();
+  return 0;
+}

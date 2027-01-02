@@ -1,0 +1,197 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "diagnostics/E0001-syntax-text",
+      "kind": "text",
+      "source": "tests/golden/fixtures/diagnostics/syntax.lore",
+      "command": ["check", "{source_abs}"],
+      "stream": "stderr",
+      "expect_exit": 1,
+      "snapshot": "diagnostics/E0001-syntax.txt"
+    },
+    {
+      "id": "diagnostics/E0001-syntax-json",
+      "kind": "text",
+      "source": "tests/golden/fixtures/diagnostics/syntax.lore",
+      "command": ["check", "{source_abs}", "--json"],
+      "stream": "stdout",
+      "expect_exit": 1,
+      "snapshot": "diagnostics/E0001-syntax.json"
+    },
+    {
+      "id": "diagnostics/E0200-type-mismatch-text",
+      "kind": "text",
+      "source": "tests/golden/fixtures/diagnostics/type_mismatch.lore",
+      "command": ["check", "{source_abs}"],
+      "stream": "stderr",
+      "expect_exit": 1,
+      "snapshot": "diagnostics/E0200-type-mismatch.txt"
+    },
+    {
+      "id": "diagnostics/E0200-type-mismatch-json",
+      "kind": "text",
+      "source": "tests/golden/fixtures/diagnostics/type_mismatch.lore",
+      "command": ["check", "{source_abs}", "--json"],
+      "stream": "stdout",
+      "expect_exit": 1,
+      "snapshot": "diagnostics/E0200-type-mismatch.json"
+    },
+    {
+      "id": "diagnostics/E0201-arity-mismatch-text",
+      "kind": "text",
+      "source": "tests/golden/fixtures/diagnostics/arity_mismatch.lore",
+      "command": ["check", "{source_abs}"],
+      "stream": "stderr",
+      "expect_exit": 1,
+      "snapshot": "diagnostics/E0201-arity-mismatch.txt"
+    },
+    {
+      "id": "diagnostics/E0201-arity-mismatch-json",
+      "kind": "text",
+      "source": "tests/golden/fixtures/diagnostics/arity_mismatch.lore",
+      "command": ["check", "{source_abs}", "--json"],
+      "stream": "stdout",
+      "expect_exit": 1,
+      "snapshot": "diagnostics/E0201-arity-mismatch.json"
+    },
+    {
+      "id": "diagnostics/E0301-use-after-move-text",
+      "kind": "text",
+      "source": "tests/golden/fixtures/diagnostics/use_after_move.lore",
+      "command": ["check", "{source_abs}"],
+      "stream": "stderr",
+      "expect_exit": 1,
+      "snapshot": "diagnostics/E0301-use-after-move.txt"
+    },
+    {
+      "id": "diagnostics/E0301-use-after-move-json",
+      "kind": "text",
+      "source": "tests/golden/fixtures/diagnostics/use_after_move.lore",
+      "command": ["check", "{source_abs}", "--json"],
+      "stream": "stdout",
+      "expect_exit": 1,
+      "snapshot": "diagnostics/E0301-use-after-move.json"
+    },
+    {
+      "id": "ir/hello-O0",
+      "kind": "text",
+      "source": "tests/golden/fixtures/hello.lore",
+      "command": ["build", "--emit=ir", "-O0", "{source_abs}"],
+      "stream": "stdout",
+      "expect_exit": 0,
+      "snapshot": "ir/hello-O0.ir"
+    },
+    {
+      "id": "ir/hello-O2",
+      "kind": "text",
+      "source": "tests/golden/fixtures/hello.lore",
+      "command": ["build", "--emit=ir", "-O2", "{source_abs}"],
+      "stream": "stdout",
+      "expect_exit": 0,
+      "snapshot": "ir/hello-O2.ir"
+    },
+    {
+      "id": "ir/control-flow-O0",
+      "kind": "text",
+      "source": "tests/golden/fixtures/control_flow.lore",
+      "command": ["build", "--emit=ir", "-O0", "{source_abs}"],
+      "stream": "stdout",
+      "expect_exit": 0,
+      "snapshot": "ir/control-flow-O0.ir"
+    },
+    {
+      "id": "ir/control-flow-O2",
+      "kind": "text",
+      "source": "tests/golden/fixtures/control_flow.lore",
+      "command": ["build", "--emit=ir", "-O2", "{source_abs}"],
+      "stream": "stdout",
+      "expect_exit": 0,
+      "snapshot": "ir/control-flow-O2.ir"
+    },
+    {
+      "id": "ir-json/hello-O1",
+      "kind": "text",
+      "source": "tests/golden/fixtures/hello.lore",
+      "command": ["build", "--emit=ir-json", "-O1", "{source_abs}"],
+      "stream": "stdout",
+      "expect_exit": 0,
+      "snapshot": "ir_json/hello-O1.json"
+    },
+    {
+      "id": "ir-json/control-flow-O1",
+      "kind": "text",
+      "source": "tests/golden/fixtures/control_flow.lore",
+      "command": ["build", "--emit=ir-json", "-O1", "{source_abs}"],
+      "stream": "stdout",
+      "expect_exit": 0,
+      "snapshot": "ir_json/control-flow-O1.json"
+    },
+    {
+      "id": "asm/x86_64/hello-O0",
+      "kind": "text",
+      "source": "tests/golden/fixtures/hello.lore",
+      "command": ["build", "--emit=asm", "-O0", "{source_abs}"],
+      "stream": "stdout",
+      "expect_exit": 0,
+      "snapshot": "asm/x86_64/hello-O0.s"
+    },
+    {
+      "id": "asm/x86_64/hello-O2",
+      "kind": "text",
+      "source": "tests/golden/fixtures/hello.lore",
+      "command": ["build", "--emit=asm", "-O2", "{source_abs}"],
+      "stream": "stdout",
+      "expect_exit": 0,
+      "snapshot": "asm/x86_64/hello-O2.s"
+    },
+    {
+      "id": "asm/x86_64/control-flow-O1",
+      "kind": "text",
+      "source": "tests/golden/fixtures/control_flow.lore",
+      "command": ["build", "--emit=asm", "-O1", "{source_abs}"],
+      "stream": "stdout",
+      "expect_exit": 0,
+      "snapshot": "asm/x86_64/control-flow-O1.s"
+    },
+    {
+      "id": "asm/aarch64/hello-O1",
+      "kind": "text",
+      "source": "tests/golden/fixtures/hello.lore",
+      "command": ["build", "--backend=arm64", "--emit=asm", "-O1", "{source_abs}"],
+      "stream": "stdout",
+      "expect_exit": 0,
+      "snapshot": "asm/aarch64/hello-O1.s"
+    },
+    {
+      "id": "obj/x86_64/hello-O1",
+      "kind": "binary",
+      "arch": "x86_64",
+      "source": "tests/golden/fixtures/hello.lore",
+      "command": ["build", "--emit=obj", "-O1", "{source}", "-o", "{output}"],
+      "expect_exit": 0,
+      "binary_snapshot": "obj/x86_64/hello.bin",
+      "metadata_snapshot": "obj/x86_64/hello.meta.json"
+    },
+    {
+      "id": "obj/aarch64/hello-O1",
+      "kind": "binary",
+      "arch": "aarch64",
+      "source": "tests/golden/fixtures/hello.lore",
+      "command": ["build", "--backend=arm64", "--emit=obj", "-O1", "{source}", "-o", "{output}"],
+      "expect_exit": 0,
+      "binary_snapshot": "obj/aarch64/hello.bin",
+      "metadata_snapshot": "obj/aarch64/hello.meta.json"
+    },
+    {
+      "id": "elf/x86_64/hello-O1",
+      "kind": "binary",
+      "arch": "x86_64",
+      "source": "tests/golden/fixtures/hello.lore",
+      "command": ["build", "--emit=elf", "-O1", "{source}", "-o", "{output}"],
+      "expect_exit": 0,
+      "binary_snapshot": "elf/x86_64/hello.bin",
+      "metadata_snapshot": "elf/x86_64/hello.meta.json"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "build_backend": "direct",
+  "build_flags": [
+    "-O2",
+    "--backend=direct"
+  ],
+  "host_compiler": "lang",
+  "host_source_tree_sha256": "6fb10d181c6e6f2974206cfb42a2ba245e3b50c91a0981536e4c85efda0ec57a",
+  "host_version": "0.0.1-scaffold",
+  "kind": "bootstrap-stage0-lock",
+  "network": false,
+  "schema_version": 1,
+  "stage0_source": "bootstrap/src/stage0.lore",
+  "stdlib_digest_sha256": "36a8735097411a74d419cbada091736c45438dd53900e5c2d2878205e932b27b",
+  "subset_manifest": "bootstrap/subset.json",
+  "subset_manifest_sha256": "bb60c77f85950db48e73fbfe115a2c97aed12ad488ae1d296f360bdd14a4e1c3",
+  "version_file": "VERSION",
+  "version_sha256": "81dda9cd6fbdf35b45c19faaf93550268e84209ecc72bb5ebeca5bdb0dcdf5e1"
+}

@@ -1,0 +1,197 @@
+import std::regex;
+import std::text;
+
+fn nest_look(n: i32) -> str {
+  str pat = "a";
+  i32 i = 0;
+  while i < n {
+    pat = text::concat("(?=", text::concat(pat, ")"));
+    i = i + 1;
+  }
+  return pat;
+}
+
+fn main() -> i32 {
+  // Named captures: both (?<name>...) and (?P<name>...) syntaxes.
+  regex::RegexProgram p = regex::compile("(?<year>\\d{4})-(?<mon>\\d{2})");
+  print_bool(p.error == regex::ERROR_OK);
+  print_nl();
+  print_bool(regex::group_name(p, 1) == "year" &&
+             regex::group_name(p, 2) == "mon" &&
+             regex::group_name(p, 0) == "" &&
+             regex::group_name(p, 3) == "" &&
+             regex::group_index(p, "year") == 1 &&
+             regex::group_index(p, "mon") == 2 &&
+             regex::group_index(p, "missing") == -1 &&
+             regex::group_index(p, "") == -1);
+  print_nl();
+  regex::MatchResult r = regex::search("(?<year>\\d{4})-(?<mon>\\d{2})", "on 2024-07!");
+  print_bool(r.ok && r.found && r.group_count == 2);
+  print_nl();
+  print_i32(r.starts[1]);
+  print_text_sep(r.ends[1], r.starts[2], r.ends[2]);
+  regex::RegexProgram pp = regex::compile("(?P<tag>[a-z]+)");
+  print_bool(pp.error == regex::ERROR_OK &&
+             regex::group_name(pp, 1) == "tag" &&
+             regex::group_index(pp, "tag") == 1);
+  print_nl();
+  regex::MatchSpan ng = regex::find_named_group("(?<w>[a-z]+)", "12ab34", "w");
+  print_bool(ng.found && ng.start == 2 && ng.end == 4);
+  print_nl();
+  ng = regex::find_named_group("(?<w>[a-z]+)", "12ab34", "missing");
+  print_bool(!ng.found && ng.start == -1 && ng.end == -1);
+  print_nl();
+  regex::RegexError ne = regex::validate("(?<a>x)(?<a>y)");
+  print_i32(ne.code);
+  print_str("@");
+  print_i32(ne.offset);
+  print_nl();
+  ne = regex::validate("(?<>x)");
+  print_i32(ne.code);
+  print_nl();
+  ne = regex::validate("(?<1a>x)");
+  print_i32(ne.code);
+  print_nl();
+  regex::MatchResult alt = regex::search("(?<x>a)|(?<y>b)", "b");
+  print_bool(alt.ok && alt.found && alt.starts[1] == -1 &&
+             alt.starts[2] == 0 && alt.ends[2] == 1);
+  print_nl();
+
+  // ASCII property classes exactly as documented (byte-oriented, ASCII only).
+  print_bool(regex::matches("^\\p{ASCII}+$", "abc123~"));
+  print_nl();
+  print_bool(regex::matches("^\\p{ASCII}+$", "é"));
+  print_nl();
+  print_bool(regex::matches("^\\p{alpha}+$", "Zabc") &&
+             !regex::matches("^\\p{alpha}+$", "abc1") &&
+             !regex::matches("^\\p{alpha}+$", "é"));
+  print_nl();
+  print_bool(regex::matches("^\\p{digit}+$", "0123") &&
+             regex::matches("^\\p{alnum}+$", "a1Z") &&
+             regex::matches("^\\p{space}+$", " \t") &&
+             regex::matches("^\\p{word}+$", "a_9") &&
+             regex::matches("^\\p{upper}+$", "ABC") &&
+             regex::matches("^\\p{lower}+$", "abc"));
+  print_nl();
+  print_bool(regex::matches("^\\p{punct}+$", "!?,") &&
+             regex::matches("^\\p{xdigit}+$", "0aF") &&
+             regex::matches("^\\p{print}+$", " ~") &&
+             regex::matches("^\\p{cntrl}+$", "\t\n") &&
+             regex::matches("^\\p{blank}+$", " \t") &&
+             regex::matches("^\\p{graph}+$", "!~"));
+  print_nl();
+  print_bool(regex::full_match("\\P{digit}+", "abc") &&
+             !regex::full_match("\\P{digit}+", "a1") &&
+             regex::full_match("[\\p{alpha}\\d]+", "a1Z") &&
+             !regex::full_match("[\\p{alpha}\\d]+", "a_") &&
+             regex::full_match("[^\\p{digit}]+", "abc") &&
+             !regex::full_match("[^\\p{digit}]+", "ab1") &&
+             regex::matches("[\\p{alpha}]", "x"));
+  print_nl();
+  ne = regex::validate("\\p{L}");
+  print_i32(ne.code);
+  print_str("@");
+  print_i32(ne.offset);
+  print_nl();
+  ne = regex::validate("\\p{Letter}");
+  print_i32(ne.code);
+  print_nl();
+  ne = regex::validate("\\p{}");
+  print_i32(ne.code);
+  print_nl();
+  ne = regex::validate("\\p{alpha");
+  print_i32(ne.code);
+  print_nl();
+  ne = regex::validate("\\P{greek}");
+  print_i32(ne.code);
+  print_nl();
+  ne = regex::validate("[\\p{L}]");
+  print_i32(ne.code);
+  print_str("@");
+  print_i32(ne.offset);
+  print_nl();
+
+  // Positive/negative lookahead (zero-width, captures visible on success).
+  regex::MatchSpan sp = regex::find("foo(?=bar)", "xxfoobar");
+  print_bool(sp.found && sp.start == 2 && sp.end == 5);
+  print_nl();
+  print_bool(regex::matches("foo(?!bar)", "foobaz") &&
+             !regex::matches("foo(?!bar)", "foobar"));
+  print_nl();
+  print_bool(regex::full_match("(?=abc)abc", "abc") &&
+             regex::full_match("(?=(?=a))a", "a"));
+  print_nl();
+  regex::MatchResult lr = regex::search("(?=(a+))a+b", "aaab");
+  print_bool(lr.ok && lr.found && lr.start == 0 && lr.end == 4 &&
+             lr.starts[1] == 0 && lr.ends[1] == 3);
+  print_nl();
+  lr = regex::search("(?!(a))b", "b");
+  print_bool(lr.ok && lr.found && lr.start == 0 && lr.end == 1 &&
+             lr.starts[1] == -1);
+  print_nl();
+  print_bool(regex::matches("foo(?=bar|baz)", "foobaz") &&
+             !regex::matches("foo(?=bar|baz)", "foobax"));
+  print_nl();
+  print_bool(regex::full_match("(?:(?=ab)ab)+", "abab"));
+  print_nl();
+  ne = regex::validate("(?=a)*");
+  print_i32(ne.code);
+  print_str("@");
+  print_i32(ne.offset);
+  print_nl();
+  ne = regex::validate("(?<=a)b");
+  print_i32(ne.code);
+  print_str("@");
+  print_i32(ne.offset);
+  print_nl();
+  ne = regex::validate("(?<!a)b");
+  print_i32(ne.code);
+  print_nl();
+  ne = regex::validate("(?P=name)");
+  print_i32(ne.code);
+  print_nl();
+
+  // Nested lookahead is bounded (8 levels succeed, 9 fail resource limit).
+  regex::MatchResult d8 = regex::search(nest_look(8), "a");
+  print_bool(d8.ok && d8.found);
+  print_nl();
+  regex::MatchResult d9 = regex::search(nest_look(9), "a");
+  print_bool(!d9.ok && d9.error == regex::ERROR_RESOURCE_LIMIT &&
+             d9.offset == -1);
+  print_nl();
+  regex::MatchResult lim = regex::search_limited("(?=(a+)+b)c",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaac", 100);
+  print_bool(!lim.ok && lim.error == regex::ERROR_STEP_LIMIT &&
+             lim.offset == -1);
+  print_nl();
+
+  // Reusing a compiled program avoids recompilation and reports compile errors.
+  regex::RegexProgram pre = regex::compile("(\\d+)");
+  regex::MatchResult pr = regex::search_program(pre, "x123");
+  print_bool(pr.ok && pr.found && pr.start == 1 && pr.end == 4 &&
+             pr.starts[1] == 1 && pr.ends[1] == 4);
+  print_nl();
+  regex::MatchResult pf = regex::full_search_program(pre, "x123");
+  print_bool(pf.ok && !pf.found);
+  print_nl();
+  pf = regex::full_search_program(pre, "123");
+  print_bool(pf.ok && pf.found && pf.start == 0 && pf.end == 3);
+  print_nl();
+  regex::RegexProgram badp = regex::compile("(");
+  regex::MatchResult br = regex::search_program(badp, "abc");
+  print_bool(!br.ok && br.error == regex::ERROR_MALFORMED && br.offset == 0);
+  print_nl();
+  print_str(regex::error_message(regex::ERROR_DUPLICATE_NAME));
+  print_nl();
+  return 0;
+}
+
+fn print_text_sep(a: i32, b: i32, c: i32) {
+  print_str(" ");
+  print_i32(a);
+  print_str(" ");
+  print_i32(b);
+  print_str(" ");
+  print_i32(c);
+  print_nl();
+}

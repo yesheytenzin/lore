@@ -1,0 +1,26 @@
+// test: @repr(c) structs/enums force C layout and support FFI fields
+// expect-exit: 0
+@repr(c)
+struct Point { x: i32, y: i64, flag: bool }
+
+@repr(c)
+struct Node { next: ptr[Node], value: i32, arr: i32[2] }
+
+@repr(c)
+struct Nested { p: Point, tag: u32 }
+
+@repr(c, u32)
+enum Color { Red, Green, Blue }
+
+@repr(c, i32)
+enum Maybe { None, Some(i32) }
+
+extern "C" fn c_point(p: Point) -> Point;
+extern "C" fn c_color(c: Color) -> Color;
+extern "C" fn c_maybe(m: Maybe) -> Maybe;
+
+fn main() -> i32 {
+  Point p = Point(1, 2, true);
+  Nested n = Nested(p, 3);
+  return n.tag as i32 - 3;
+}

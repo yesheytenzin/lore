@@ -1,0 +1,9 @@
+// test: nominal aggregate equality requires @derive(Eq)
+// expect-error: E0200
+struct P { x: i32 }
+fn main() -> i32 {
+  P a = P(1);
+  P b = P(2);
+  if a == b { return 1; }
+  return 0;
+}

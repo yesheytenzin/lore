@@ -24,8 +24,10 @@ Exit 0 on success; prints a one-line summary. Exit 1 with reasons otherwise.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
+import subprocess
 import sys
 import tomllib
 
@@ -38,6 +40,9 @@ REQUIRED = [
     "spec/03-types.md",
     "spec/diagnostics.md",
     "spec/features.toml",
+    "spec/rule-matrix.toml",
+    "spec/doc-coverage.toml",
+    "proofs/lean/proof-manifest.json",
     "spec/budgets.toml",
     "spec/version.md",
 ]
@@ -47,13 +52,22 @@ DIRECTIVE_RE = re.compile(
     r"//\s*(expect-error|expect-trap|expect-lint)\s*:\s*([ERW]\d{4})\b")
 ANY_DIRECTIVE_RE = re.compile(
     r"//\s*expect(?:-exit)?\s*:|//\s*expect-(?:error|trap|lint)\s*:")
+EXPECT_KIND_BY_PREFIX = {"E": "expect-error", "R": "expect-trap",
+                           "W": "expect-lint"}
+LEAN_STATUSES = {"proved", "partial", "model-only", "unmodeled",
+                 "not-safety-relevant"}
+RULE_KINDS = {"syntax", "typing", "ownership", "runtime", "safety",
+              "concurrency", "contracts", "tooling"}
+SAFETY_RULE_KINDS = {"ownership", "runtime", "safety", "concurrency",
+                     "contracts"}
 EBNF_TOKEN_RE = re.compile(
     r'\s*(?:(?P<string>"[^"\\]*(?:\\.[^"\\]*)*")'
     r'|(?P<ident>[A-Za-z_][A-Za-z0-9_]*)'
     r'|(?P<op>[=;,\|{}\[\]()?*+]))')
 TOKEN_CLASSES = {"IDENT", "INT", "FLOAT", "STRING"}
 CONTEXTUAL_KEYWORDS = {"needs", "provide", "requires", "ensures", "invariant",
-                       "decreases", "use", "spawn", "scope"}
+                       "decreases", "use", "spawn", "scope", "after", "timer",
+                       "service", "provider"}
 
 
 def read_text(path: str) -> str:
@@ -269,6 +283,383 @@ def validate_grammar(productions: dict[str, list[tuple[str, str, int]]],
                      f"not handled by the parser")
 
 
+def read_directives(path: str) -> list[tuple[str, str]]:
+  text = read_text(path)
+  out: list[tuple[str, str]] = []
+  for line in text.splitlines():
+    m = DIRECTIVE_RE.search(line)
+    if m:
+      out.append((m.group(1), m.group(2)))
+  return out
+
+
+def path_category(path: str) -> str:
+  if path.startswith("tests/conformance/"):
+    return "conformance"
+  if path.startswith("tests/ownership/"):
+    return "ownership"
+  return "unit"
+
+
+def validate_rule_matrix(root: str, features: list[dict],
+                         codes: dict[str, str],
+                         errors: list[str]) -> int:
+  with open(os.path.join(root, "spec/rule-matrix.toml"), "rb") as fh:
+    matrix = tomllib.load(fh)
+  if matrix.get("schema_version") != 1:
+    fail(errors, "rule-matrix.toml schema_version must be 1")
+  with open(os.path.join(root, "proofs/lean/proof-manifest.json"),
+            encoding="utf-8") as fh:
+    manifest = json.load(fh)
+  coverage_by_feature = {c.get("feature"): c for c in manifest.get("coverage", [])}
+  theorem_names = {t.get("full_name") for t in manifest.get("theorems", [])}
+  if not coverage_by_feature or not theorem_names:
+    fail(errors, "proof-manifest.json has empty coverage or theorems")
+  # Sanity-check manifest references point at existing Lean modules.
+  for cov in manifest.get("coverage", []):
+    for mod in cov.get("modules", []):
+      if not os.path.isfile(os.path.join(root, "proofs/lean", f"{mod}.lean")):
+        fail(errors, f"proof-manifest coverage {cov.get('feature')}: "
+                     f"missing module {mod}")
+
+  rules = matrix.get("rule", [])
+  mfeatures = matrix.get("feature", [])
+  mdiags = matrix.get("diagnostic", [])
+  if not rules or not mfeatures or not mdiags:
+    fail(errors, "rule-matrix.toml must define feature, diagnostic, and rule entries")
+    return 0
+
+  rule_by_id: dict[str, dict] = {}
+  referenced_rule_ids: set[str] = set()
+  referenced_files: set[str] = set()
+  referenced_codes: set[str] = set()
+  matrix_test_fields = ("parser_checker_tests", "conformance_fixtures",
+                        "unit_tests")
+
+  # ----- rules ------------------------------------------------------------
+  for i, rule in enumerate(rules):
+    rid = rule.get("id", f"rule#{i}")
+    for key in ("id", "title", "kind", "spec", "section", "codes",
+                "parser_checker_tests", "conformance_fixtures", "unit_tests",
+                "lean_status", "lean_coverage", "lean_theorems"):
+      if key not in rule:
+        fail(errors, f"rule-matrix rule {rid}: missing key '{key}'")
+    if rid in rule_by_id:
+      fail(errors, f"rule-matrix rule {rid}: duplicate id")
+    rule_by_id[rid] = rule
+    if not rule.get("title"):
+      fail(errors, f"rule-matrix rule {rid}: empty title")
+    if rule.get("kind") not in RULE_KINDS:
+      fail(errors, f"rule-matrix rule {rid}: invalid kind {rule.get('kind')!r}")
+    spec_rel = rule.get("spec", "")
+    spec_path = os.path.join(root, spec_rel)
+    if not os.path.isfile(spec_path):
+      fail(errors, f"rule-matrix rule {rid}: spec file missing: {spec_rel}")
+    elif not section_exists(read_text(spec_path), rule.get("section", "")):
+      fail(errors, f"rule-matrix rule {rid}: section "
+                   f"{rule.get('section')!r} not found in {spec_rel}")
+    rcodes = rule.get("codes", [])
+    if not isinstance(rcodes, list):
+      fail(errors, f"rule-matrix rule {rid}: codes must be a list")
+      rcodes = []
+    for code in rcodes:
+      if code not in codes:
+        fail(errors, f"rule-matrix rule {rid}: unknown diagnostic code {code}")
+      referenced_codes.add(code)
+    if len(rcodes) != len(set(rcodes)):
+      fail(errors, f"rule-matrix rule {rid}: duplicate code in codes")
+    tests_total = 0
+    for key in matrix_test_fields:
+      vals = rule.get(key, [])
+      if not isinstance(vals, list):
+        fail(errors, f"rule-matrix rule {rid}: {key} must be a list")
+        continue
+      tests_total += len(vals)
+      for t in vals:
+        if not os.path.isfile(os.path.join(root, t)):
+          fail(errors, f"rule-matrix rule {rid}: test file missing: {t}")
+        else:
+          referenced_files.add(t)
+    if tests_total == 0:
+      fail(errors, f"rule-matrix rule {rid}: has no parser/checker, fixture, "
+                   f"or unit test")
+    lean_status = rule.get("lean_status")
+    if lean_status not in LEAN_STATUSES:
+      fail(errors, f"rule-matrix rule {rid}: invalid lean_status "
+                   f"{lean_status!r}")
+    if rule.get("kind") in SAFETY_RULE_KINDS and \
+        lean_status == "not-safety-relevant":
+      fail(errors, f"rule-matrix rule {rid}: safety-relevant rule must not be "
+                   f"marked not-safety-relevant")
+    covs = rule.get("lean_coverage", [])
+    ths = rule.get("lean_theorems", [])
+    if not isinstance(covs, list) or not isinstance(ths, list):
+      fail(errors, f"rule-matrix rule {rid}: lean_coverage/lean_theorems "
+                   f"must be lists")
+      covs, ths = [], []
+    if lean_status in ("proved", "partial", "model-only"):
+      if not covs:
+        fail(errors, f"rule-matrix rule {rid}: lean_status={lean_status} "
+                     f"requires lean_coverage")
+      if not ths:
+        fail(errors, f"rule-matrix rule {rid}: lean_status={lean_status} "
+                     f"requires lean_theorems")
+    else:
+      if covs or ths:
+        fail(errors, f"rule-matrix rule {rid}: lean_status={lean_status} "
+                     f"must not claim coverage/theorems")
+    for cname in covs:
+      if cname not in coverage_by_feature:
+        fail(errors, f"rule-matrix rule {rid}: unknown/stale lean_coverage "
+                     f"{cname!r}")
+      else:
+        cstat = coverage_by_feature[cname].get("status")
+        if lean_status == "partial" and cstat != "partial":
+          fail(errors, f"rule-matrix rule {rid}: lean_status=partial but "
+                       f"coverage {cname!r} has status {cstat!r}")
+        if lean_status == "proved" and cstat != "proved":
+          fail(errors, f"rule-matrix rule {rid}: lean_status=proved but "
+                       f"coverage {cname!r} has status {cstat!r}")
+    for thm in ths:
+      if thm not in theorem_names:
+        fail(errors, f"rule-matrix rule {rid}: unknown/stale Lean theorem "
+                     f"{thm!r}")
+  if not rule_by_id:
+    fail(errors, "rule-matrix.toml defines no rules")
+
+  # ----- features ---------------------------------------------------------
+  feat_by_id = {f.get("id"): f for f in features}
+  seen_feature_ids: set[str] = set()
+  for i, mf in enumerate(mfeatures):
+    fid = mf.get("id", f"feature#{i}")
+    for key in ("id", "spec", "section", "status", "rules",
+                "parser_checker_tests", "conformance_fixtures", "unit_tests",
+                "lean_status", "lean_coverage", "lean_theorems"):
+      if key not in mf:
+        fail(errors, f"rule-matrix feature {fid}: missing key '{key}'")
+    if fid in seen_feature_ids:
+      fail(errors, f"rule-matrix feature {fid}: duplicate id")
+    seen_feature_ids.add(fid)
+    src = feat_by_id.get(fid)
+    if src is None:
+      fail(errors, f"rule-matrix feature {fid}: unknown/stale id not in "
+                   f"features.toml")
+    else:
+      for key in ("spec", "section", "status"):
+        if mf.get(key) != src.get(key):
+          fail(errors, f"rule-matrix feature {fid}: {key} does not match "
+                       f"features.toml ({mf.get(key)!r} != {src.get(key)!r})")
+    frules = mf.get("rules", [])
+    if not isinstance(frules, list) or not frules:
+      fail(errors, f"rule-matrix feature {fid}: rules must be a non-empty list")
+      frules = []
+    for rid in frules:
+      if rid not in rule_by_id:
+        fail(errors, f"rule-matrix feature {fid}: unknown rule {rid!r}")
+      else:
+        referenced_rule_ids.add(rid)
+    tests_total = 0
+    for key in matrix_test_fields:
+      vals = mf.get(key, [])
+      if not isinstance(vals, list):
+        fail(errors, f"rule-matrix feature {fid}: {key} must be a list")
+        continue
+      tests_total += len(vals)
+      for t in vals:
+        if not os.path.isfile(os.path.join(root, t)):
+          fail(errors, f"rule-matrix feature {fid}: test file missing: {t}")
+        else:
+          referenced_files.add(t)
+    if tests_total == 0:
+      fail(errors, f"rule-matrix feature {fid}: has no parser/checker, "
+                   f"fixture, or unit test")
+    if mf.get("lean_status") not in LEAN_STATUSES:
+      fail(errors, f"rule-matrix feature {fid}: invalid lean_status "
+                   f"{mf.get('lean_status')!r}")
+    mf_cov = mf.get("lean_coverage", [])
+    mf_th = mf.get("lean_theorems", [])
+    if mf.get("lean_status") in ("proved", "partial", "model-only"):
+      if not mf_cov or not mf_th:
+        fail(errors, f"rule-matrix feature {fid}: Lean status requires "
+                     f"coverage and theorems")
+      for cname in mf_cov:
+        if cname not in coverage_by_feature:
+          fail(errors, f"rule-matrix feature {fid}: unknown/stale "
+                       f"lean_coverage {cname!r}")
+      for thm in mf_th:
+        if thm not in theorem_names:
+          fail(errors, f"rule-matrix feature {fid}: unknown/stale Lean "
+                       f"theorem {thm!r}")
+    elif mf_cov or mf_th:
+      fail(errors, f"rule-matrix feature {fid}: non-Lean status must not "
+                   f"claim coverage/theorems")
+  for fid in sorted(set(feat_by_id) - seen_feature_ids):
+    fail(errors, f"rule-matrix: feature {fid} from features.toml is missing")
+  if seen_feature_ids != set(feat_by_id):
+    # unknown ids were already reported per entry
+    pass
+
+  # ----- diagnostics ------------------------------------------------------
+  seen_codes: set[str] = set()
+  for i, md in enumerate(mdiags):
+    code = md.get("code", f"diag#{i}")
+    for key in ("code", "name", "kind", "spec", "section", "rule",
+                "trigger_kind", "trigger", "parser_checker_tests",
+                "conformance_fixtures", "unit_tests"):
+      if key not in md:
+        fail(errors, f"rule-matrix diagnostic {code}: missing key '{key}'")
+    if code in seen_codes:
+      fail(errors, f"rule-matrix diagnostic {code}: duplicate code")
+    seen_codes.add(code)
+    if code not in codes:
+      fail(errors, f"rule-matrix diagnostic {code}: unknown/stale code not in "
+                   f"diagnostics.md")
+      continue
+    if md.get("name") != codes[code]:
+      fail(errors, f"rule-matrix diagnostic {code}: name {md.get('name')!r} "
+                   f"does not match registry {codes[code]!r}")
+    want_kind = {"E": "compile", "R": "runtime", "W": "lint"}[code[0]]
+    if md.get("kind") != want_kind:
+      fail(errors, f"rule-matrix diagnostic {code}: kind {md.get('kind')!r} "
+                   f"must be {want_kind!r}")
+    spec_rel = md.get("spec", "")
+    spec_path = os.path.join(root, spec_rel)
+    if not os.path.isfile(spec_path):
+      fail(errors, f"rule-matrix diagnostic {code}: spec file missing: "
+                   f"{spec_rel}")
+    elif not section_exists(read_text(spec_path), md.get("section", "")):
+      fail(errors, f"rule-matrix diagnostic {code}: section "
+                   f"{md.get('section')!r} not found in {spec_rel}")
+    rid = md.get("rule")
+    if rid not in rule_by_id:
+      fail(errors, f"rule-matrix diagnostic {code}: unknown rule {rid!r}")
+    else:
+      referenced_rule_ids.add(rid)
+    trigger = md.get("trigger", "")
+    trigger_path = os.path.join(root, trigger)
+    if not os.path.isfile(trigger_path):
+      fail(errors, f"rule-matrix diagnostic {code}: trigger test missing: "
+                   f"{trigger}")
+    else:
+      kind_ok = {"conformance": "conformance",
+                 "ownership": "ownership",
+                 "unit": "unit"}.get(md.get("trigger_kind"))
+      if kind_ok is None:
+        fail(errors, f"rule-matrix diagnostic {code}: invalid trigger_kind "
+                     f"{md.get('trigger_kind')!r}")
+      elif path_category(trigger) != kind_ok:
+        fail(errors, f"rule-matrix diagnostic {code}: trigger {trigger} "
+                     f"does not match trigger_kind {kind_ok}")
+      want_directive = EXPECT_KIND_BY_PREFIX[code[0]]
+      dirs = read_directives(trigger)
+      if not any(dk == want_directive and dc == code for dk, dc in dirs):
+        fail(errors, f"rule-matrix diagnostic {code}: trigger {trigger} does "
+                     f"not contain a matching // {want_directive}: {code} "
+                     f"directive (untested/stale trigger)")
+    tests_total = 0
+    all_tests: list[str] = []
+    for key in matrix_test_fields:
+      vals = md.get(key, [])
+      if not isinstance(vals, list):
+        fail(errors, f"rule-matrix diagnostic {code}: {key} must be a list")
+        continue
+      tests_total += len(vals)
+      all_tests.extend(vals)
+      for t in vals:
+        if not os.path.isfile(os.path.join(root, t)):
+          fail(errors, f"rule-matrix diagnostic {code}: test file missing: "
+                       f"{t}")
+        else:
+          referenced_files.add(t)
+    if tests_total == 0:
+      fail(errors, f"rule-matrix diagnostic {code}: has no trigger fixture/"
+                   f"unit test")
+    if trigger not in all_tests:
+      fail(errors, f"rule-matrix diagnostic {code}: trigger {trigger} is not "
+                   f"listed in its test arrays")
+    want_directive = EXPECT_KIND_BY_PREFIX[code[0]]
+    covered = False
+    for t in all_tests:
+      if not os.path.isfile(os.path.join(root, t)):
+        continue
+      if any(dk == want_directive and dc == code
+             for dk, dc in read_directives(t)):
+        covered = True
+        break
+    if not covered:
+      fail(errors, f"rule-matrix diagnostic {code}: no listed fixture/unit "
+                   f"test carries a matching {want_directive} directive")
+  for code in sorted(set(codes) - seen_codes):
+    fail(errors, f"rule-matrix: diagnostic {code} ({codes[code]}) is missing")
+  for rid in sorted(set(rule_by_id) - referenced_rule_ids):
+    fail(errors, f"rule-matrix rule {rid}: stale/unreferenced by any feature "
+                 f"or diagnostic")
+  for code in sorted(set(codes) - referenced_codes):
+    fail(errors, f"rule-matrix: diagnostic {code} is not mapped by any rule")
+
+  # ----- test-fixture coverage and stale markers --------------------------
+  conformance_fixtures = []
+  fixture_roots = ("tests/conformance", "tests/ownership")
+  for base in fixture_roots:
+    for dirpath, _dirnames, filenames in os.walk(os.path.join(root, base)):
+      for name in sorted(filenames):
+        if name.endswith(".lore"):
+          rel = os.path.relpath(os.path.join(dirpath, name), root).replace(
+              os.sep, "/")
+          conformance_fixtures.append(rel)
+  for rel in sorted(conformance_fixtures):
+    if rel not in referenced_files:
+      fail(errors, f"rule-matrix: fixture {rel} is not mapped to any "
+                   f"feature/diagnostic/rule")
+    base = os.path.basename(rel)
+    dirs = read_directives(os.path.join(root, rel))
+    text = read_text(os.path.join(root, rel))
+    positive = re.search(r"//\s*expect-exit\s*:\s*0\b", text) is not None
+    if base.startswith(("err_", "trap_", "lint_")) and not positive:
+      want = ("expect-error" if base.startswith("err_")
+              else "expect-trap" if base.startswith("trap_")
+              else "expect-lint")
+      if not any(dk == want for dk, _dc in dirs):
+        fail(errors, f"{rel}: negative fixture lacks // {want}: directive")
+    for dk, dc in dirs:
+      if dc not in codes:
+        fail(errors, f"{rel}: directive references unregistered code {dc}")
+      want = EXPECT_KIND_BY_PREFIX[dc[0]]
+      if dk != want:
+        fail(errors, f"{rel}: directive {dk} does not match code {dc}")
+
+  # Scan all test trees for directives: registered codes only and every
+  # directive-bearing test is mapped in the matrix.
+  scanned = 0
+  for base in ("tests",):
+    for dirpath, dirnames, filenames in os.walk(os.path.join(root, base)):
+      dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+      for name in sorted(filenames):
+        path = os.path.join(dirpath, name)
+        if os.path.splitext(name)[1] not in (".lore", ".c", ".py", ".sh"):
+          continue
+        rel = os.path.relpath(path, root).replace(os.sep, "/")
+        try:
+          dirs = read_directives(path)
+        except (OSError, UnicodeDecodeError):
+          continue
+        if not dirs:
+          continue
+        scanned += 1
+        if rel not in referenced_files:
+          fail(errors, f"rule-matrix: directive-bearing test {rel} is not "
+                       f"mapped to any feature/diagnostic/rule")
+        for dk, dc in dirs:
+          if dc not in codes:
+            fail(errors, f"{rel}: directive references unregistered code {dc}")
+          want = EXPECT_KIND_BY_PREFIX[dc[0]]
+          if dk != want:
+            fail(errors, f"{rel}: directive {dk} does not match code {dc}")
+  if scanned == 0:
+    fail(errors, "rule-matrix: no directive-bearing tests found under tests/")
+  return len(mfeatures) + len(mdiags) + len(rules)
+
+
 def main(argv: list[str]) -> int:
   ap = argparse.ArgumentParser()
   ap.add_argument("--root", default=os.path.dirname(
@@ -464,6 +855,164 @@ def main(argv: list[str]) -> int:
       if not any(ANY_DIRECTIVE_RE.search(line) for line in content.splitlines()):
         fail(errors, f"{t}: conformance test has no expect-* directive")
 
+  # ---- rule matrix ------------------------------------------------------
+  matrix_entries = validate_rule_matrix(root, features, codes, errors)
+
+  # ---- documentation coverage manifest --------------------------------
+  cov_path = os.path.join(root, "spec/doc-coverage.toml")
+  if os.path.isfile(cov_path):
+    with open(cov_path, "rb") as fh:
+      cov_doc = tomllib.load(fh)
+    if cov_doc.get("schema_version") != 1:
+      fail(errors, "doc-coverage.toml schema_version must be 1")
+    feat_by_id = {f.get("id"): f for f in features}
+    readme_path = os.path.join(root, "docs/README.md")
+    indexed: set[str] = set()
+    if os.path.isfile(readme_path):
+      readme_text = read_text(readme_path)
+      # Drop fenced code blocks and inline code before link extraction.
+      cleaned_lines: list[str] = []
+      in_fence = False
+      for line in readme_text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+          in_fence = not in_fence
+          cleaned_lines.append("")
+          continue
+        if in_fence:
+          cleaned_lines.append("")
+        else:
+          cleaned_lines.append(re.sub(r"`[^`]*`", "", line))
+      cleaned = "\n".join(cleaned_lines)
+      for m in re.finditer(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)",
+                           cleaned):
+        target = m.group(1).split("#", 1)[0]
+        if not target or target.startswith(("http://", "https://",
+                                            "mailto:")):
+          continue
+        resolved = os.path.realpath(os.path.join(root, "docs", target))
+        indexed.add(resolved)
+    seen_cov: set[str] = set()
+    doc_test_files: dict[str, str] = {}
+    for i, cov in enumerate(cov_doc.get("feature", [])):
+      fid = cov.get("id", f"#{i}")
+      for key in ("id", "spec", "section", "docs", "example",
+                  "example_kind"):
+        if key not in cov:
+          fail(errors, f"doc-coverage {fid}: missing key '{key}'")
+      if fid in seen_cov:
+        fail(errors, f"doc-coverage {fid}: duplicate id")
+      seen_cov.add(fid)
+      if fid not in feat_by_id:
+        fail(errors, f"doc-coverage {fid}: stale id not in features.toml")
+        continue
+      feat = feat_by_id[fid]
+      if cov.get("spec") != feat.get("spec") or \
+          cov.get("section") != feat.get("section"):
+        fail(errors, f"doc-coverage {fid}: spec/section does not match "
+                     f"features.toml ({feat.get('spec')} {feat.get('section')})")
+      docs_rel = cov.get("docs", "")
+      docs_path = os.path.join(root, docs_rel)
+      if not os.path.isfile(docs_path):
+        fail(errors, f"doc-coverage {fid}: docs file missing: {docs_rel}")
+      elif os.path.realpath(docs_path) not in indexed:
+        fail(errors, f"doc-coverage {fid}: docs file {docs_rel} is not linked "
+                     f"from docs/README.md")
+      ex_rel = cov.get("example", "")
+      ex_path = os.path.join(root, ex_rel)
+      if not os.path.isfile(ex_path):
+        fail(errors, f"doc-coverage {fid}: example missing: {ex_rel}")
+        continue
+      kind = cov.get("example_kind")
+      if kind == "doc-test":
+        if not ex_rel.endswith(".lore"):
+          fail(errors, f"doc-coverage {fid}: doc-test example must be .lore: "
+                       f"{ex_rel}")
+          continue
+        body = read_text(ex_path)
+        if "```lang-doc-test" not in body and "```lore-doc-test" not in body:
+          fail(errors, f"doc-coverage {fid}: doc-test example {ex_rel} has no "
+                       f"lang-doc-test fence")
+          continue
+        doc_test_files[ex_rel] = fid
+      elif kind == "test":
+        pass
+      else:
+        fail(errors, f"doc-coverage {fid}: invalid example_kind {kind!r}")
+    missing_cov = sorted(set(feat_by_id) - seen_cov)
+    for fid in missing_cov:
+      fail(errors, f"doc-coverage: feature {fid} has no coverage entry")
+    for i, area in enumerate(cov_doc.get("area", [])):
+      aid = area.get("id", f"#{i}")
+      for key in ("id", "spec", "section", "docs", "example",
+                  "example_kind"):
+        if key not in area:
+          fail(errors, f"doc-coverage area {aid}: missing key '{key}'")
+      spec_path = os.path.join(root, area.get("spec", ""))
+      if not os.path.isfile(spec_path) or not section_exists(
+          read_text(spec_path), area.get("section", "")):
+        fail(errors, f"doc-coverage area {aid}: spec section missing")
+      docs_path = os.path.join(root, area.get("docs", ""))
+      if not os.path.isfile(docs_path):
+        fail(errors, f"doc-coverage area {aid}: docs file missing")
+      elif os.path.realpath(docs_path) not in indexed:
+        fail(errors, f"doc-coverage area {aid}: docs file is not indexed")
+      ex_rel = area.get("example", "")
+      ex_path = os.path.join(root, ex_rel)
+      if not os.path.isfile(ex_path):
+        fail(errors, f"doc-coverage area {aid}: example missing: {ex_rel}")
+      elif area.get("example_kind") == "doc-test":
+        body = read_text(ex_path)
+        if "```lang-doc-test" not in body:
+          fail(errors, f"doc-coverage area {aid}: doc-test fence missing")
+        else:
+          doc_test_files[ex_rel] = aid
+      elif area.get("example_kind") != "test":
+        fail(errors, f"doc-coverage area {aid}: invalid example_kind")
+    # Validate docs index/links/references and execute doc-tested examples.
+    lang_bin = os.path.join(root, "build", "lang")
+    if os.path.isdir(os.path.join(root, "docs")):
+      if not os.path.isfile(lang_bin) or not os.access(lang_bin, os.X_OK):
+        fail(errors, "doc-coverage: build/lang is missing; run make first")
+      else:
+        proc = subprocess.run(
+            [lang_bin, "doc", "--check", "docs", "--json"],
+            cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=60, check=False)
+        try:
+          out = json.loads(proc.stdout.decode("utf-8"))
+        except Exception as exc:
+          fail(errors, f"docs check emitted invalid JSON ({exc})")
+        else:
+          if (proc.returncode != 0 or out.get("ok") is not True or
+              out.get("summary", {}).get("errors", 1) != 0):
+            rules = sorted({d.get("rule", "?")
+                            for d in out.get("diagnostics", [])})
+            fail(errors, "docs freshness check failed: "
+                         + (", ".join(rules) if rules else f"rc={proc.returncode}"))
+    if doc_test_files:
+      if not os.path.isfile(lang_bin) or not os.access(lang_bin, os.X_OK):
+        fail(errors, "doc-coverage: build/lang is missing; run make first")
+      else:
+        for rel, owner in sorted(doc_test_files.items()):
+          proc = subprocess.run(
+              [lang_bin, "doc", "--test", rel, "--json"],
+              cwd=root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+              timeout=60, check=False)
+          try:
+            out = json.loads(proc.stdout.decode("utf-8"))
+          except Exception as exc:
+            fail(errors, f"doc-coverage {owner}: doc --test {rel} emitted "
+                         f"invalid JSON ({exc})")
+            continue
+          summary = out.get("summary", {})
+          if (proc.returncode != 0 or out.get("ok") is not True or
+              summary.get("failed", 1) != 0 or
+              summary.get("skipped", 1) != 0 or
+              summary.get("passed", 0) < 1):
+            fail(errors, f"doc-coverage {owner}: doc --test {rel} failed or "
+                         f"did not execute an example: {out!r}")
+
   if errors:
     for e in errors:
       print(f"spec-check: FAIL: {e}", file=sys.stderr)
@@ -475,7 +1024,8 @@ def main(argv: list[str]) -> int:
         f"R{computed['runtime_traps']} W{computed['lint_warnings']}) "
         f"grammar_draft_productions={draft_productions}/"
         f"{caps.get('grammar_productions')} conformance_files="
-        f"{len(set(conformance_tests))}")
+        f"{len(set(conformance_tests))} rule_matrix_entries="
+        f"{matrix_entries}")
   return 0
 
 

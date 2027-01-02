@@ -1,0 +1,106 @@
+// VM/native/differential fixture for non-capturing function values.
+// expect-exit: 0
+import std::prelude;
+
+struct Ops {
+  inc: fn(i32) -> i32,
+  dbl: fn(i32) -> i32,
+}
+
+enum MaybeFn { None, Some(fn(i32) -> i32) }
+enum ResultFn { Ok(fn(i32) -> i32), Err(i32) }
+
+fn inc(x: i32) -> i32 { return x + 1; }
+fn twice(x: i32) -> i32 { return x * 2; }
+fn apply(f: fn(i32) -> i32, x: i32) -> i32 { return f(x); }
+
+fn choose(b: bool) -> fn(i32) -> i32 {
+  if b { return inc; }
+  return twice;
+}
+
+fn make_ops() -> Ops { return Ops(twice, inc); }
+fn greet(s: str) -> str { return s; }
+fn touch(x: i32) { print_str("v"); print_nl(); }
+
+fn wide(a: i32, s: str, d: f64, b: bool, u: u8, q: i64, w: u32,
+        z: usize) -> i32 {
+  if b && d > 1.5 && u == 7u8 && q == -3i64 && w == 9u32 && z == 4usize {
+    print_str(s);
+    return a;
+  }
+  return -1;
+}
+
+fn id[T](x: T) -> T { return x; }
+fn pick_first[T, U](a: T, b: U) -> T { return a; }
+
+const CF: fn(i32) -> i32 = inc;
+global GF: fn(i32) -> i32 = twice;
+
+fn main() -> i32 {
+  fn(i32) -> i32 f = inc;
+  fn(i32) -> i32 g = f;
+  print_i32(f(2)); print_nl();
+  print_i32(g(10)); print_nl();
+  print_i32(apply(twice, 5)); print_nl();
+  fn(i32) -> i32 c = choose(false);
+  print_i32(c(7)); print_nl();
+  Ops p = Ops(inc, twice);
+  print_i32(p.inc(20)); print_nl();
+  fn(i32) -> i32 h = p.dbl;
+  print_i32(h(8)); print_nl();
+  fn(i32) -> i32 shadow = inc;
+  fn(i32) -> i32 dbl = shadow;
+  print_i32(dbl(3)); print_nl();
+  print_str(greet("fn")); print_nl();
+  fn(i32) nv = touch;
+  nv(9);
+  print_i32(CF(4)); print_nl();
+  print_i32(GF(6)); print_nl();
+  fn(i32, str, f64, bool, u8, i64, u32, usize) -> i32 w = wide;
+  print_i32(w(42, "wide", 2.0, true, 7u8, -3i64, 9u32, 4usize));
+  print_nl();
+
+  (fn(i32) -> i32)[2] arr = [inc, twice];
+  i32 idx = 1;
+  print_i32(arr[0](21)); print_nl();
+  print_i32(arr[idx](5)); print_nl();
+  print_i32(choose(true)(7)); print_nl();
+  Ops mo = make_ops();
+  print_i32(mo.inc(8)); print_nl();
+  (fn(i32) -> i32, fn(i32) -> i32) tup = (inc, twice);
+  print_i32(tup.0(9)); print_nl();
+  print_i32(tup.1(10)); print_nl();
+  MaybeFn m = MaybeFn::Some(inc);
+  match m {
+    MaybeFn::Some(mf) => { print_i32(mf(11)); },
+    MaybeFn::None => { print_i32(-1); },
+  }
+  print_nl();
+  ResultFn r = ResultFn::Ok(twice);
+  match r {
+    ResultFn::Ok(rf) => { print_i32(rf(12)); },
+    ResultFn::Err(e) => { print_i32(e); },
+  }
+  print_nl();
+  fn(i32) -> i32 gid = id;
+  print_i32(gid(13)); print_nl();
+  fn(i32, str) -> i32 first = pick_first;
+  print_i32(first(14, "ok")); print_nl();
+  (fn(i32) -> i32)[2] garr = [id, inc];
+  print_i32(garr[0](15) + garr[1](15)); print_nl();
+  prelude::Option[fn(i32) -> i32] opt = prelude::Option::Some(inc);
+  match opt {
+    prelude::Option::Some(of) => { print_i32(of(16)); },
+    prelude::Option::None => { print_i32(-1); },
+  }
+  print_nl();
+  prelude::Result[fn(i32) -> i32, i32] res = prelude::Result::Ok(twice);
+  match res {
+    prelude::Result::Ok(rf) => { print_i32(rf(9)); },
+    prelude::Result::Err(e) => { print_i32(e); },
+  }
+  print_nl();
+  return 0;
+}

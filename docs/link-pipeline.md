@@ -1,8 +1,8 @@
 # CLI-Ready Static Linker Pipeline
 
 `src/build/link_pipeline.{h,c}` wraps the built-in static ELF64 x86-64 /
-AArch64 linker in `src/backend/elf_exec.{h,c}` with the pieces a CLI linker
-command needs:
+AArch64 / RISC-V 64 linker in `src/backend/elf_exec.{h,c}` with the pieces a
+CLI linker command needs:
 
 - a small public header API (`lang_link_objects`, `lang_link_files`, ...);
 - input preflight and structured, object-attributed diagnostics;
@@ -12,9 +12,10 @@ command needs:
   destination directory, written through the open fd, `fchmod`, file `fsync`,
   `rename`, and parent-directory `fsync`).
 
-It handles the checklist #12 foundation: ELF64 x86-64 and AArch64
-(EM_AARCH64) ET_REL inputs (including objects emitted by
-`direct_x64_emit_object` and `direct_arm64_emit_object`), Unix `ar` archives
+It handles the checklist #12 foundation: ELF64 x86-64, AArch64 (EM_AARCH64)
+and RISC-V 64 (EM_RISCV) ET_REL inputs (including objects emitted by
+`direct_x64_emit_object`, `direct_arm64_emit_object` and
+`direct_riscv64_emit_object`), Unix `ar` archives
 (`.a`) with on-demand member extraction, section merging, global/weak/common
 symbol resolution, supported RELA relocations, GOT slots for GOTPCREL-family
 relocations, optional PLT stubs, optional `--gc-sections` section garbage
@@ -84,6 +85,12 @@ linker was not linked into the current binary (see Build integration).
   section GC (`lang link --gc-sections`), and `LANG_LINK_FLAG_ICF` for
   executable identical-section folding through the section-level size pass
   (`lang link --icf`; `lang link --min-size` sets GC + ICF);
+- `target_machine`: optional expected input ELF machine
+  (`LANG_LINK_MACHINE_ANY` = 0, `LANG_LINK_MACHINE_X86_64` = 62,
+  `LANG_LINK_MACHINE_AARCH64` = 183, `LANG_LINK_MACHINE_RISCV64` = 243);
+  nonzero rejects mismatched inputs with
+  a structured `LANG_LINK_ERR_UNSUPPORTED` diagnostic instead of emitting an
+  image for the wrong architecture (`lang link --target=...` sets this);
 - optional debug-line rows (`lines`, `line_count`, `debug_file`);
 - `file_mode` (0 picks the default mode above);
 - `on_diagnostic` / `diag_user_data`, or default stderr rendering.
@@ -119,9 +126,13 @@ With `on_diagnostic` set, the callback receives each record and may call
 Preflight mirrors the linker's structural checks so malformed inputs are tied
 to a specific object: truncated headers, bad magic/class/endianness, non-ET_REL
 or unsupported-machine inputs, bad section/symbol/relocation bounds, unsupported
-symbol bindings or alignments, `SHT_REL` relocations, and (for
-executable/shared/dynamic output) relocations that target `.bss`; relocatable
-output accepts and preserves `.bss` relocations.  Linker failures are enriched
+symbol bindings or alignments, and (for executable/shared/dynamic output)
+relocations that target `.bss`; relocatable output accepts and preserves
+`.bss` relocations.  SHT_REL inputs are accepted with implicit addends read
+from the target field (the signedness follows the relocation width), and
+`STT_GNU_IFUNC` symbols are rejected with a structured unsupported-symbol
+diagnostic (no resolver call is synthesized, so an indirect function is never
+mis-applied as a plain function).  Linker failures are enriched
 where possible:
 
 - undefined strong symbols (with a referencing object) and missing/invalid
@@ -176,8 +187,27 @@ The pipeline preserves the behavior of the built-in linker:
   `.tbss` (SHF_TLS, NOBITS) plus `.text.*`, `.rodata.*`, `.data.*`, `.bss.*`
   subsections are merged in input order with alignment.  TLS `.tdata` is laid
   out first, followed by `.tbss` aligned to the combined TLS alignment.
-  Non-allocated or unknown sections are ignored (version metadata sections are
-  preserved for relocatable output).
+  Non-alloc debug/unwind input sections `.debug_line`, `.debug_info`,
+  `.debug_abbrev`, `.debug_str`, `.debug_loc` and `.eh_frame` are merged with
+  their `.rela.debug_*`/`.rela.eh_frame` relocations applied for executable,
+  PIE, shared, dynamic and dynamic-PIE output; every non-relocatable output
+  kind synthesizes a non-alloc `.eh_frame_hdr` (version 1,
+  pcrel/udata4/datarel encodings) when `.eh_frame` is present, using final
+  relocated section/function addresses. `.debug_line`/`.debug_info`/
+  `.debug_loc`/`.eh_frame` address fields are relocated to the final image
+  (`.text`-relative object values are resolved to code/section symbols);
+  PC-relative debug relocations (for example clang `.eh_frame` zR FDE
+  entries) are finalized after layout using each debug section's final
+  virtual address. Unsupported debug relocation types, unresolved debug
+  symbols, out-of-range offsets/values, and malformed `.eh_frame`/CIE/FDE
+  records fail closed with structured `LANG_LINK_ERR_UNSUPPORTED`/
+  `UNDEFINED`/`RELOC`/`RANGE` diagnostics rather than emitting guessed
+  metadata; GC/ICF-discarded local code referenced only by metadata leaves a
+  zero relocation field. Relocatable output preserves the same non-alloc
+  `.debug_*`/`.debug_loc`/`.eh_frame` sections and their `.rela.*`
+  relocation sections (section symbols and merged offsets are remapped) so
+  merged objects can be linked again; version metadata sections are
+  preserved too, while `.eh_frame_hdr` is omitted from relocatable output.
 - **Linker script subset** (`-T script.ld` / `--script=script.ld`,
   `LangLinkOptions.linker_script_path`): supports `ENTRY(sym)` (used when no
   explicit entry mode was configured), `OUTPUT_FORMAT`/`OUTPUT_ARCH`/
@@ -188,7 +218,9 @@ The pipeline preserves the behavior of the built-in linker:
   `SECTIONS` `. = ADDR;` base placement (page-aligned; also accepted as
   `.text ADDR` exact VMA with automatic header padding), `.text ALIGN(n)`
   (`n` a power of two up to 4096), `SECTIONS` entries for `.text`,
-  `.rodata`, `.data`, `.bss` with wildcard `*(.section*)` bodies, absolute symbol
+  `.rodata`, `.data`, `.bss` with wildcard `*(.section*)` bodies (bodies are
+  accepted and skipped; only `.text` placement/`ALIGN` and script assignments/
+  base settings take effect), absolute symbol
   assignments `sym = 0x...;` plus `PROVIDE(sym = 0x...);` and top-level
   `ASSERT(expr, "message")` (a zero expression fails the link with the
   message as a `LANG_LINK_ERR_INVALID` diagnostic).  Assignment/ASSERT
@@ -625,7 +657,22 @@ python3 tests/build/test_link_pipeline.py
 python3 tests/build/test_shared_link.py
 python3 tests/build/test_dynamic_link.py
 python3 tests/build/test_linker_gaps.py
+python3 tests/build/test_riscv64_link.py
 ```
+
+`tests/build/test_riscv64_link.py` compiles the strict linker harness and checks
+RISC-V ET_EXEC/PIE/shared/relocatable linking: HI20/LO12, PCREL_HI20/
+PCREL_LO12_I/S, BRANCH, JAL, CALL/CALL_PLT (+forced PLT), GOT_HI20, 32/64,
+ADD32/SUB32, RELAX/ALIGN no-ops, TLS Variant I LE/IE/GD (multi-object
+`.tdata`/`.tbss` merge, `PT_TLS`, relocatable TLS round-trip, shared
+`DTPMOD64`/`DTPREL64`/`TPREL64`/`STATIC_TLS`, fail-closed TLSDESC/shared LE),
+deterministic bytes, shared dynamic RELATIVE/R_RISCV_64/JUMP_SLOT tables,
+`--lazy` and unsupported-reloc/overflow/unpaired-LO12/machine-mismatch
+failures, direct `--backend=riscv64` object linking,
+`lang build --target=riscv64...`, and LLVM pipeline RISC-V object/assembly
+target selection.  Static executables/PIE (including TLS) run on the
+independent RV64I ELF emulator from `tests/backend/test_riscv64_direct.py`
+(and `qemu-riscv64-static` when available).
 
 `tests/build/test_shared_link.py` compiles `tests/build/shared_link_harness.c`
 with `link_pipeline.c`, `elf_exec.c` and `size_pass.c` and additionally checks
@@ -669,14 +716,95 @@ merged relocatables.  Relocations implemented for executable/PIE output:
 - `--force-plt` builds 16-byte AArch64 PLT stubs for defined `CALL26`/
   `JUMP26` targets.
 
-`R_AARCH64_LD64_GOTPAGE_LO15` and GOTOFF relocation forms are not
-implemented; unsupported types fail with a structured diagnostic.  AArch64
+`R_AARCH64_LD64_GOTPAGE_LO15` is implemented for static/shared GOT page-relative
+addressing; other unlisted GOTOFF/relaxation relocation forms are not
+implemented and unsupported types fail with a structured diagnostic.  AArch64
 supports static ET_EXEC, static PIE ET_DYN, `--shared` ET_DYN shared objects,
 `--dynamic` ET_EXEC and dynamic PIE executables (with
 `/lib/ld-linux-aarch64.so.1` default `PT_INTERP` and libc symbol resolution),
 merged relocatable output, `.so` positional inputs, `--lazy` PLT binding,
 TLS (LE/IE/GD/LD/TLSDESC), symbol versioning, `--gc-sections` and `--icf`
 (relocation-aware folding via size_pass, see above).
+
+## RISC-V 64 support
+
+When all inputs are `EM_RISCV` ET_REL objects/archive members and/or clang/
+`--backend=riscv64` objects, `lang link --target=riscv64` (or
+`--target=riscv64-linux-gnu`, setting `LANG_LINK_MACHINE_RISCV64`) emits
+deterministic W^X `ET_EXEC`, static PIE `ET_DYN`, shared `ET_DYN`, dynamic
+`ET_EXEC`/dynamic PIE, or merged relocatable `ET_REL` output.  Input machine
+homogeneity is checked strictly: mixing x86-64/AArch64/RISC-V objects or
+targeting the wrong architecture fails with a structured `unsupported`
+diagnostic, and unsupported relocation types are never guessed.
+
+Supported relocations (little-endian ELF64 `RELA` inputs only; `SHT_REL` is
+rejected for RISC-V) include:
+
+- absolute data/debug: `R_RISCV_32`, `R_RISCV_64`;
+- PC-relative branches/calls: `R_RISCV_BRANCH` (12-bit B-type),
+  `R_RISCV_JAL` (20-bit J-type), `R_RISCV_CALL`/`CALL_PLT` (AUIPC+JALR pair),
+  `R_RISCV_32_PCREL`, `R_RISCV_PLT32`;
+- local/PC-relative data addressing: `R_RISCV_PCREL_HI20` with paired
+  `R_RISCV_PCREL_LO12_I`/`LO12_S` (the LO12 resolves the AUIPC/GOT_HI20 at
+  its referenced local label), and absolute `R_RISCV_HI20` with
+  `LO12_I`/`LO12_S`;
+- PIC/GOT: `R_RISCV_GOT_HI20` (GOT slot in `.rodata` for static ET_EXEC,
+  writable `.data` + `R_RISCV_RELATIVE` for PIE, `.got` for shared/dynamic);
+- arithmetic/relaxation markers: `R_RISCV_ADD8/16/32/64`,
+  `R_RISCV_SUB8/16/32/64`; `R_RISCV_RELAX` and `R_RISCV_ALIGN` are accepted
+  as no-ops (no linker relaxation/alignment compaction is performed);
+- `R_RISCV_NONE`.
+
+Static PIE/`--pie` uses `R_RISCV_RELATIVE` entries in `.rela.dyn` and a
+fixed-length RV64I self-relocating `_start` that computes the load bias,
+applies relative relocations, optionally calls `__lang_rt_init`/global
+initialization, calls the entry function, and exits with `exit_group`.  Shared
+and dynamic output emits RISC-V dynamic tables and:
+- `R_RISCV_RELATIVE` for local section data/GOT slots,
+- `R_RISCV_64` for dynamic absolute/GOT references to external symbols,
+- `R_RISCV_JUMP_SLOT` in `.rela.plt` with 16-byte
+  `auipc t3; ld t3; jalr t1,t3; nop` PLT stubs for `CALL_PLT` calls,
+and defaults to eager `BIND_NOW` binding.  `--lazy` is rejected for RISC-V
+(explicit fail-closed diagnostic); `--interpose`/`--force-plt` work through
+the same PLT/GOT machinery.  RISC-V uses TLS Variant I like AArch64 (`tp`
+points to the start of the TLS block, so `TPREL = S + A`, no negative memsz
+bias) and supports:
+- local-exec (TLSLE) `R_RISCV_TPREL_HI20`, `TPREL_LO12_I`, `TPREL_LO12_S`,
+  `TPREL_ADD`, and the `TPREL_I`/`TPREL_S` 12-bit forms in static ET_EXEC,
+  static PIE, and dynamic executables with a defined thread-local target;
+- initial-exec `R_RISCV_TLS_GOT_HI20` with paired `PCREL_LO12_I/S` (8-byte
+  GOT slot holding the static TP offset; `R_RISCV_TLS_TPREL64` in `.rela.dyn`
+  and `DF_STATIC_TLS` for shared output);
+- general-dynamic/local-dynamic `R_RISCV_TLS_GD_HI20` with paired
+  `PCREL_LO12_I/S` (16-byte GOT pair `[1, dtpoff]` in static/PIE, or
+  `R_RISCV_TLS_DTPMOD64` + `R_RISCV_TLS_DTPREL64` in `.rela.dyn` for
+  shared/dynamic output; RISC-V has no separate `TLSLD` relocation, local
+  dynamic uses `TLS_GD_HI20` on the local symbol);
+- `.tdata`/`.tbss` merge and `PT_TLS` emission for all RISC-V output kinds.
+`R_RISCV_TLSDESC_*`/`R_RISCV_TLSDESC` fail closed with an explicit
+`RISC-V TLSDESC TLS model is not supported` diagnostic (no instruction
+relaxation or descriptor resolver is implemented), as do local-exec
+relocations in `--shared`, compressed-instruction (`RVC_*`), GP-relative,
+ULEB128, `IRELATIVE`, and unknown types.  Missing `PCREL_LO12` pairs, malformed
+instruction encodings for patched fields, `R_RISCV_32`/branch/jal/call/pcrel
+range overflows, and absolute relocations against sections in PIE/shared
+output fail with structured `LANG_LINK_ERR_RELOC`/`LANG_LINK_ERR_UNSUPPORTED`
+diagnostics naming the type, section, offset, symbol and addend.  Merged
+relocatable output preserves RISC-V relocation sections (including TLS and
+`RELAX`/`ALIGN`) and round-trips through a later link.
+
+Non-alloc debug/unwind merging accepts RISC-V `R_RISCV_64`, `R_RISCV_32`, and
+`R_RISCV_32_PCREL` (deferred section-relative fixup), and `.eh_frame_hdr`
+synthesis uses the linked final addresses. Direct `--backend=riscv64` objects
+emit `.debug_line`/`.debug_info`/`.debug_abbrev`/`.debug_str`/`.eh_frame`
+with `.rela.debug_*`/`.rela.eh_frame` section-symbol `R_RISCV_64`/`R_RISCV_32`
+relocations; linking merges and relocates them, `--relocatable` preserves
+them for a later link, and unsupported debug relocation types fail closed.  RISC-V dynamic/shared output has
+not been executed under a RISC-V dynamic loader in this environment; its
+tables/relocations are checked structurally and via `readelf`/`llvm-readelf`,
+while static ET_EXEC/PIE (including TLSLE/TLSIE/TLSGD with a local
+`__tls_get_addr`) and relocatable round-trips are executed by the independent
+Python RV64I emulator (and by `qemu-riscv64-static` when installed).
 
 ## Static PIE
 
@@ -721,20 +849,27 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   locally via `RELATIVE` unless `--interpose` routes them through
   `JUMP_SLOT` stubs.
 - **Archive/linker-script limits**: ordinary and GNU thin `ar` archives are
-  supported for ELF64 ET_REL members, but 32-bit/big-endian/non-ELF members,
-  BSD extended names inside thin archives and archive symbol tables (members
-  are scanned) are not.  `--start-group`/`--end-group` (and the `-(` / `-)`
+  supported for ELF64 ET_REL members, including BSD `#1/<len>` extended
+  names in both ordinary and thin archives; 32-bit/big-endian/non-ELF members
+  are not supported.  Archive symbol tables are not required because members
+  are scanned.  `--start-group`/`--end-group` (and the `-(` / `-)`
   short forms) are accepted and validated (unbalanced delimiters are
   rejected with exit code 2), but the built-in linker already rescans every
   archive to a fixed point, so group delimiters do not change resolution
   order; there is no single-pass positional archive semantics.  Thin archive
   members are read eagerly from disk when the archive is parsed, so a
   missing member fails even if it would not be selected.  Linker scripts
-  support only the
-  subset listed above (no explicit non-`.text` section VMAs, `AT>`, `MEMORY`,
-  `OVERLAY`, `INCLUDE`, pattern wildcard matching semantics, symbol or
-  `.`-relative expressions, or comparison operators; expressions cover
-  integer/hex constants with `+ - * / % << >> & | ~` and parentheses).
+  support the subset listed above: `ENTRY`, no-op `OUTPUT*`/`SEARCH_DIR`/
+  `INPUT`/`GROUP`, `MEMORY` (first ORIGIN supplies the base), `INCLUDE`
+  (merged relative to the including script), `. = ADDR` base placement,
+  `.text ADDR`/`ALIGN(n)`, absolute `sym = ...`/`PROVIDE`, integer-constant
+  `ASSERT` arithmetic, and syntactically accepted `.text`/`.rodata`/`.data`/
+  `.bss` entries with `*(...)` bodies.  Section bodies are parsed and skipped,
+  so there is no wildcard matching/placement semantics.  Explicit VMAs or
+  alignment for non-`.text` sections, `AT>`, `OVERLAY`, symbol or
+  `.`-relative expressions, and comparison operators are rejected; expression
+  arithmetic covers integer/hex constants with `+ - * / % << >> & | ~` and
+  parentheses.
 - **GC/ICF limits**: `--gc-sections` and `--icf` are section-granular
   (functions in one shared `.text` section stay together; use `.text.*`
   input sections to collect or fold functions individually), retain `.bss`,
@@ -755,29 +890,55 @@ emits a deterministic `ET_DYN` static PIE based at virtual address 0:
   excluded from folding.  Relocatable GC roots every defined global symbol and
 collects unreferenced local-only sections; relocatable ICF folds duplicate
 live sections onto one representative and is deterministic.
-- **x86-64/AArch64 little-endian ET_REL inputs only**: the machine type must
-  be EM_X86_64 or EM_AARCH64 and homogeneous across a link (mixing the two
-  is rejected with a diagnostic).  32-bit objects, big-endian files, and
-  non-ET_REL inputs are rejected.  AArch64 supports static ET_EXEC, static
-  PIE ET_DYN, `--shared`, `--dynamic`, merged relocatable output, archives,
-  GC and ICF; AArch64 `.so` positional inputs are accepted for `--shared`/
-  `--dynamic` output (x86-64 retains CRT/archive/GC/ICF behavior).
-- **RELA only**: `SHT_REL` relocation sections targeting allocated sections are
-  rejected as unsupported.
-- **Fixed relocation set**: only the relocation types listed above are
-  resolved for executables; any other type fails with a precise diagnostic.
-  Relocatable output passes unknown relocation types through unchanged.
+- **x86-64/AArch64/RISC-V 64 little-endian ET_REL inputs only**: the machine
+  type must be EM_X86_64, EM_AARCH64, or EM_RISCV and homogeneous across a
+  link (mixing them is rejected with a diagnostic).  32-bit objects,
+  big-endian files, and non-ET_REL inputs are rejected.  AArch64 supports
+  static ET_EXEC, static PIE ET_DYN, `--shared`, `--dynamic`, merged
+  relocatable output, archives, GC and ICF; AArch64 `.so` positional inputs
+  are accepted for `--shared`/`--dynamic` output (x86-64 retains
+  CRT/archive/GC/ICF behavior).  RISC-V 64 supports static ET_EXEC, static
+  PIE, `--shared`, `--dynamic`/`--dynamic-pie`, merged relocatable output,
+  archives, GC and ICF for the relocation subset above, but not `--lazy`,
+  RISC-V TLSDESC, or RISC-V `.so` inputs (`EM_RISCV` `.so` inputs are not
+  parsed).  RISC-V TLSLE/TLSIE/TLSGD/LD (Variant I) are supported as
+  documented above.
+- **RELA and REL inputs**: `SHT_RELA` and `SHT_REL` relocation sections are
+  accepted; `SHT_REL` addends are read from the relocation field in the target
+  section (including signed 32-bit PC-relative and 64-bit absolute cases).
+- **Fixed relocation set and loud rejection**: only the relocation types listed
+  above are resolved for executables/shared/dynamic output (plus the TLS and
+  dynamic-relocation forms documented in those sections); any other type,
+  and any `STT_GNU_IFUNC` symbol, fails with a precise
+  `LANG_LINK_ERR_UNSUPPORTED` diagnostic.  Relocatable output preserves
+  unknown relocation types unchanged for a later link.
 - **`.bss` relocations**: relocatable output preserves relocations targeting
   `.bss` (`.rela.bss`); executable/shared/dynamic output rejects them because
   the section has no file-backed bytes to patch.  Direct per-symbol `.bss.*`
   sections are still merged into the single output `.bss` section/group.
 - **TLS scope**: local-exec, initial-exec, general-dynamic, local-dynamic,
-  and TLSDESC TLS models (x86-64 and AArch64), `.tdata`/`.tbss` merge,
-  `PT_TLS` emission, and dynamic TLS relocations (`DTPMOD`, `DTPOFF`/
-  `DTPREL`, `TPOFF`/`TPREL`, `TLSDESC`) are supported; impossible
-  combinations (such as local-exec relocations in `--shared`, or `TLSDESC`
-  in a static executable without instruction relaxation) produce structured
-  `LANG_LINK_ERR_UNSUPPORTED` diagnostics.
+  and TLSDESC TLS models (x86-64 and AArch64; LE/IE/GD/LD for RISC-V 64 with
+  TLSDESC explicitly unsupported/fail-closed), `.tdata`/`.tbss` merge across
+  multiple objects, `PT_TLS` emission, and dynamic TLS relocations (`DTPMOD`,
+  `DTPOFF`/`DTPREL`, `TPOFF`/`TPREL`, plus `TLSDESC` on x86-64/AArch64) are
+  supported; impossible combinations (such as local-exec relocations in
+  `--shared`, or `TLSDESC` in a static executable without instruction
+  relaxation) produce structured `LANG_LINK_ERR_UNSUPPORTED` diagnostics.
+  x86-64 uses Variant II TLS (`TPOFF = S + A - align_up(tls_memsz,
+  tls_align)`), while AArch64 and RISC-V 64 use Variant I offset addressing
+  relative to the TLS block base (`TPREL = S + A`).  `tests/build/test_tls_runtime.py`
+  validates `readelf`/`llvm-readelf` structure and actual execution: x86-64
+  multi-object local-exec static/PIE/relocatable, initial-exec static/shared,
+  shared GD/LD/TLSDESC/IE with per-thread isolation, dynamic and dynamic-PIE
+  TLSGD, and AArch64 TLSLE/TLSIE static/PIE under QEMU plus shared
+  dynamic-relocation tables. `tests/build/test_riscv64_link.py` validates
+  RISC-V multi-object TLSLE/TLSIE/TLSGD static/PIE execution on the Python
+  RV64I emulator (and qemu-riscv64-static when installed), relocatable TLS
+  round-trips, shared `PT_TLS`/`DF_STATIC_TLS`/`DTPMOD64`/`DTPREL64`/`TPREL64`
+  readelf tables, and fail-closed TLSDESC/shared-LE/non-TLS/malformed
+  diagnostics.  Thread-local storage is not part of the safe-language surface
+  (`spec/concurrency.md`); this is an ELF/FFI ABI surface for runtime and
+  foreign objects.
 - **PLT policy**: for executable output PLT stubs are only generated with
   `LANG_LINK_FLAG_FORCE_PLT`; for shared output undefined `PLT32` calls
   always use PLT stubs with `JUMP_SLOT` entries and `FORCE_PLT` also routes
@@ -793,11 +954,22 @@ live sections onto one representative and is deterministic.
   versioned `.so` inputs.
 - **Output layout**: default base `0x400000` (configurable page-aligned or
   via linker script `. = ADDR` / `.text ADDR`) and simple input-order section
-  concatenation; no linker relaxation beyond
-  the built-in emitter, no debug info
-  beyond optional `.debug_line`, and no relocation/addend diagnostics beyond
-  the reported
-  section/offset/type and width overflow errors.
+  concatenation; no linker relaxation beyond the built-in emitter.  Merged
+  debug/unwind sections are non-alloc metadata (not mapped by `PT_LOAD`);
+  `.eh_frame_hdr` is emitted for executable/PIE/shared/dynamic/dynamic-PIE
+  output when `.eh_frame` is present, and relocatable output preserves those
+  sections/relocations unchanged (remapping merged offsets and section
+  symbols) while omitting `.eh_frame_hdr`. Relocation diagnostics remain
+  section/offset/type/width based.
 - **Error detail**: relocation overflow diagnostics report the first failing
   relocation site (type/name, input section, section offset, symbol, addend
   and reason) via `ElfLinkErrorInfo`; subsequent sites are not enumerated.
+
+## Linker-provided pseudo-symbols
+
+GNU `as` emits an undefined strong `_GLOBAL_OFFSET_TABLE_` symbol whenever a
+GOT relocation is present; the pipeline ignores this pseudo-symbol in
+unresolved-symbol diagnostics because `elf_exec` materializes GOT slots
+directly for each relocation's named target (weak undefined `__lang_bt_meta`
+still resolves to zero when absent). Real unresolved symbols continue to fail
+closed with their object/reference diagnostics.

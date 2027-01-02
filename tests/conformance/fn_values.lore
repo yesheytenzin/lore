@@ -1,0 +1,72 @@
+// test: non-capturing function values, function types, indirect calls, and struct fields
+// expect-exit: 0
+struct Ops {
+  inc: fn(i32) -> i32,
+  dbl: fn(i32) -> i32,
+}
+
+enum MaybeFn { None, Some(fn(i32) -> i32) }
+enum ResultFn { Ok(fn(i32) -> i32), Err(i32) }
+
+fn inc(x: i32) -> i32 { return x + 1; }
+fn dbl(x: i32) -> i32 { return x * 2; }
+fn apply(f: fn(i32) -> i32, x: i32) -> i32 { return f(x); }
+
+fn choose(b: bool) -> fn(i32) -> i32 {
+  if b { return inc; }
+  return dbl;
+}
+
+fn make_ops() -> Ops { return Ops(inc, dbl); }
+fn call_field(o: Ops, x: i32) -> i32 { return o.inc(x); }
+
+fn id[T](x: T) -> T { return x; }
+fn pick_first[T, U](a: T, b: U) -> T { return a; }
+
+fn main() -> i32 {
+  fn(i32) -> i32 a = inc;
+  fn(i32) -> i32 b = a;
+  if b(4) != 5 { return 1; }
+  if apply(dbl, 6) != 12 { return 2; }
+  fn(i32) -> i32 c = choose(false);
+  if c(7) != 14 { return 3; }
+  Ops o = Ops(inc, dbl);
+  if call_field(o, 10) != 11 { return 4; }
+  if o.dbl(9) != 18 { return 5; }
+  if inc(0) != 1 { return 5; }
+
+  // Function values in fixed arrays, indexed and called through arbitrary
+  // expression results.
+  (fn(i32) -> i32)[2] arr = [inc, dbl];
+  if arr[0](1) != 2 { return 6; }
+  i32 i = 1;
+  if arr[i](2) != 4 { return 7; }
+  if [inc, dbl][1](3) != 6 { return 8; }
+  if choose(true)(4) != 5 { return 9; }
+  if make_ops().inc(5) != 6 { return 10; }
+  if make_ops().dbl(6) != 12 { return 11; }
+
+  // Tuple fields and enum payloads holding function values.
+  (fn(i32) -> i32, fn(i32) -> i32) pair = (inc, dbl);
+  if pair.0(7) != 8 || pair.1(8) != 16 { return 12; }
+  MaybeFn m = MaybeFn::Some(inc);
+  match m {
+    MaybeFn::Some(f) => { if f(9) != 10 { return 13; } },
+    MaybeFn::None => { return 14; },
+  }
+  ResultFn r = ResultFn::Ok(dbl);
+  match r {
+    ResultFn::Ok(f) => { if f(10) != 20 { return 15; } },
+    ResultFn::Err(e) => { return 16; },
+  }
+
+  // Generic functions used as values monomorphize from the concrete target
+  // function type.
+  fn(i32) -> i32 gid = id;
+  if gid(11) != 11 { return 17; }
+  fn(i32, str) -> i32 first = pick_first;
+  if first(12, "x") != 12 { return 18; }
+  (fn(i32) -> i32)[2] garr = [id, inc];
+  if garr[0](13) != 13 || garr[1](13) != 14 { return 19; }
+  return 0;
+}

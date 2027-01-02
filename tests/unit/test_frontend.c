@@ -12,10 +12,17 @@
  *
  * Default fixture_dir is "tests/frontend". */
 #include "frontend/frontend.h"
+#include "frontend/ast.h"
+#include "frontend/par.h"
+#include "frontend/ast_codec.h"
+#include "frontend/iface.h"
 
+#include <dirent.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 static int g_checks;
@@ -1022,6 +1029,27 @@ static void test_test_declarations(void) {
   expect_error("@bogus test \"x\" {}\n", "E0001");
 }
 
+static void test_deprecated_attribute(void) {
+  CHECK(expect_ok("@deprecated\nfn old() -> i32 { return 1; }\n"
+                  "fn main() -> i32 { return old(); }\n"));
+  CHECK(expect_ok("@deprecated(new_fn)\nfn old_fn() -> i32 { return 1; }\n"
+                  "fn new_fn() -> i32 { return 2; }\n"
+                  "fn main() -> i32 { return old_fn(); }\n"));
+  CHECK(expect_ok("@deprecated\nstruct Old { x: i32 }\n"
+                  "@deprecated(New)\nenum E { A }\n"
+                  "@deprecated(C2)\nconst C1: i32 = 1;\nconst C2: i32 = 2;\n"
+                  "type Alias = Old;\n"
+                  "fn main() -> i32 { Old o = Old(1); return o.x + C1; }\n"));
+  CHECK(expect_ok("@deprecated\ntrait Tr { fn f() -> i32; }\n"));
+  CHECK(expect_ok("@deprecated\nextern \"C\" fn ext(x: i32) -> i32;\n"));
+  expect_error("@deprecated\n@deprecated\nfn f() -> i32 { return 0; }\n",
+               "E0001");
+  expect_error("@deprecated()\nfn f() -> i32 { return 0; }\n", "E0001");
+  expect_error("@deprecated(f)\nfn f() -> i32 { return 0; }\n", "E0001");
+  expect_error("@deprecated\ntest \"x\" { assert(true); }\n", "E0001");
+  expect_error("@deprecated\ndrop Old { let x = 1; }\n", "E0001");
+}
+
 static void test_linear_copy_sema(void) {
   CHECK(expect_ok(
       "linear struct Fd { h: linear i32 }\n"
@@ -1042,13 +1070,98 @@ static void test_linear_copy_sema(void) {
       "}\n"));
   CHECK(expect_ok("linear struct Fd { x: i32 }\n"
                   "fn f(fd: Fd) -> i32 { return fd.x; }\n"));
-  CHECK(expect_ok("copy enum Flag { On, Off }\n"
+  CHECK(expect_ok("@derive(Eq) copy enum Flag { On, Off }\n"
                   "fn f(a: Flag, b: Flag) -> bool { return a == b; }\n"));
   /* Base types still typecheck despite the markers. */
   expect_error("fn f(x: linear i32) -> i32 { return true; }", "E0200");
   expect_error("copy struct P { x: i32 }\n"
                "fn f(p: P) -> i32 { return p.z; }",
                "E0100");
+}
+
+static void test_derive_attributes(void) {
+  CHECK(expect_ok(
+      "@derive(Copy, Eq) struct P { x: i32, y: i32 }\n"
+      "@derive(Copy) enum Flag { On, Off }\n"
+      "@derive(Eq) enum Value { None, Some(i32), Text(i32, str) }\n"
+      "fn main() -> i32 {\n"
+      "  P a = P(1, 2); P b = a;\n"
+      "  if !(a == b) { return 1; }\n"
+      "  Value v = Value::Some(3); Value w = Value::Some(3);\n"
+      "  if v != w { return 2; }\n"
+      "  return 0;\n"
+      "}\n"));
+  /* Attribute parsing records spans for each derived name. */
+  {
+    LangModule *mod = NULL;
+    LangDiag d;
+    lang_diag_init(&d);
+    const char *src = "@derive(Copy, Eq)\nstruct S { x: i32 }\n";
+    CHECK(lang_parse_source("derive.lore", src, strlen(src), &mod, &d) == 0);
+    int found = 0;
+    if (mod != NULL) {
+      for (size_t i = 0; i < mod->n_items; i++) {
+        LangItem *it = mod->items[i];
+        if (it != NULL && it->kind == LANG_ITEM_STRUCT &&
+            it->name != NULL && strcmp(it->name, "S") == 0) {
+          found = 1;
+          CHECK(it->derive_copy == 1 && it->derive_eq == 1);
+          CHECK(it->derive_copy_span.line == 1);
+          CHECK(it->derive_eq_span.line == 1);
+          CHECK(it->derive_eq_span.column > it->derive_copy_span.column);
+        }
+      }
+    }
+    CHECK(found == 1);
+    lang_module_free(mod);
+  }
+  /* Unsupported, duplicate, and misplaced derives fail at parse time. */
+  CHECK(expect_error("@derive(Bogus) struct S { x: i32 }\n", "E0001"));
+  CHECK(expect_error("@derive(Copy, Copy) struct S { x: i32 }\n", "E0001"));
+  CHECK(expect_error("@derive(Copy) @derive(Eq) struct S { x: i32 }\n",
+                     "E0001"));
+  CHECK(expect_error("@derive(Copy, Eq, Copy) struct S { x: i32 }\n",
+                     "E0001"));
+  CHECK(expect_error("@derive() struct S { x: i32 }\n", "E0001"));
+  CHECK(expect_error("@derive\nstruct S { x: i32 }\n", "E0001"));
+  CHECK(expect_error("@derive(Copy) fn f() {}\n", "E0001"));
+  CHECK(expect_error("@derive(Eq) type T = i32;\n", "E0001"));
+  /* Generic derives are rejected with bounded type checks. */
+  CHECK(expect_error("@derive(Copy) struct S[T] { x: T }\n", "E0200"));
+  CHECK(expect_error("@derive(Eq) enum E[T] { A(T) }\n", "E0200"));
+  /* Copy eligibility fails closed on non-Copy, linear, drop, and recursive
+   * fields. */
+  CHECK(expect_error("@derive(Copy) struct S { x: str }\n", "E0200"));
+  CHECK(expect_error("@derive(Copy) struct S { x: linear i32 }\n", "E0200"));
+  CHECK(expect_error("@derive(Copy) struct S { x: P }\n"
+                     "struct P { y: str }\n", "E0200"));
+  CHECK(expect_error("@derive(Copy) struct S { x: i32 }\n"
+                     "drop S { print_i32(self.x); }\n", "E0200"));
+  CHECK(expect_error("@derive(Copy) struct S { x: Box[S] }\n", "E0200"));
+  CHECK(expect_error("@derive(Copy) struct S { x: S }\n", "E0200"));
+  CHECK(expect_ok("@derive(Copy) struct P { x: i32 }\n"
+                  "@derive(Copy) struct S { p: P, a: i32[2] }\n"
+                  "@derive(Copy) struct Node { next: ptr[Node] }\n"));
+  /* Eq eligibility fails closed on non-derived, indirection, array, generic,
+   * and recursive fields. */
+  CHECK(expect_error("@derive(Eq) struct S { p: P }\n"
+                     "struct P { x: i32 }\n", "E0200"));
+  CHECK(expect_error("@derive(Eq) struct S { x: Box[S] }\n", "E0200"));
+  CHECK(expect_error("@derive(Eq) struct S { x: ptr[S] }\n", "E0200"));
+  CHECK(expect_error("@derive(Eq) struct S { x: i32[2] }\n", "E0200"));
+  CHECK(expect_error("@derive(Eq) struct S { x: S }\n", "E0200"));
+  CHECK(expect_error("@derive(Eq) struct S { x: i32 }\n"
+                     "struct P { y: i32 }\n"
+                     "fn f(a: P, b: P) -> bool { return a == b; }\n",
+                     "E0200"));
+  CHECK(expect_error("@derive(Eq) struct S { x: i32 }\n"
+                     "fn f(a: S, b: S) -> bool { return a < b; }\n",
+                     "E0200"));
+  CHECK(expect_ok("@derive(Eq) struct P { x: i32, s: str }\n"
+                  "@derive(Eq) struct S { p: P, flag: bool }\n"
+                  "@derive(Eq) enum E { A, B(P), C(i64, str) }\n"
+                  "fn f(a: S, b: S) -> bool { return a == b; }\n"
+                  "fn g(x: E, y: E) -> bool { return x != y; }\n"));
 }
 
 static void test_fixture_check(void) {
@@ -1320,6 +1433,44 @@ static void test_sema_errors(void) {
   expect_error("copy struct S { x: i32 }\n"
                "drop S { print_i32(self.x); }\n"
                "fn f() -> i32 { return 0; }", "E0200");
+  CHECK(expect_ok("struct Box[T] { v: T }\n"
+                  "drop Box[i32] { print_i32(self.v); }\n"
+                  "fn f() -> i32 { return 0; }"));
+  expect_error("struct S { x: i32 }\n"
+               "drop S { print_i32(self.x); }\n"
+               "struct G[T] { s: S, t: T }\n"
+               "fn f() -> i32 { return 0; }", "E0200");
+  expect_error("struct S { x: i32 }\n"
+               "drop S { S nested = S(1); }\n"
+               "fn f() -> i32 { return 0; }", "E0200");
+  CHECK(expect_ok("struct S { x: i32 }\n"
+                  "drop S { print_i32(self.x); }\n"
+                  "struct Outer { s: S }\n"
+                  "fn f() -> i32 { return 0; }"));
+  CHECK(expect_ok("struct S { x: i32 }\n"
+                  "drop S { print_i32(self.x); }\n"
+                  "fn f() -> i32 {\n"
+                  "  S s = S(1);\n"
+                  "  match s { _ => { print_i32(1); }, }\n"
+                  "  return 0;\n"
+                  "}"));
+  CHECK(expect_ok("struct S { x: i32 }\n"
+                  "drop S { print_i32(self.x); }\n"
+                  "struct Outer { s: S }\n"
+                  "fn f() -> i32 {\n"
+                  "  Outer o = Outer(S(1));\n"
+                  "  o.s = S(2);\n"
+                  "  return 0;\n"
+                  "}"));
+  expect_error("struct S { x: i32 }\n"
+               "drop S { print_i32(self.x); }\n"
+               "struct Outer { s: S }\n"
+               "fn f() -> i32 {\n"
+               "  Outer o = Outer(S(1));\n"
+               "  view mut Outer v = &mut o;\n"
+               "  v.s = S(2);\n"
+               "  return 0;\n"
+               "}", "E0200");
 }
 
 /* ---- JSON output and lang_check_file tests ---------------------------- */
@@ -1780,6 +1931,637 @@ static void test_array_returns_and_recursive_aggregates(void) {
   CHECK(expect_error("fn f() -> i32[] { return [1]; }\n"
                      "fn main() -> i32 { return 0; }\n",
                      "E0200"));
+  /* @repr(c) FFI layouts validate fields/tags and permit pointer recursion. */
+  CHECK(expect_ok("@repr(c)\nstruct P { x: i32, y: i64, flag: bool }\n"
+                  "@repr(c, u32)\nenum E { A, B }\n"
+                  "struct Link { next: ptr[Link], v: i32 }\n"
+                  "extern \"C\" fn f(p: P) -> P;\n"
+                  "fn main() -> i32 { return 0; }\n"));
+  CHECK(expect_error("@repr(c)\nenum E { A }\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0200"));
+  CHECK(expect_error("struct Plain { x: i32 }\n@repr(c)\n"
+                     "struct O { p: Plain }\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0200"));
+  CHECK(expect_error("@repr(c, f64)\nenum E { A }\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0200"));
+  CHECK(expect_error("extern \"Rust\" fn f(x: i32) -> i32;\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0200"));
+}
+
+static void test_unchecked_impl(void) {
+  const char *src =
+      "struct Holder { p: ptr[i32] }\n"
+      "unchecked \"tested invariant\" requires 1 == 1 impl Send for Holder {}\n"
+      "fn main() -> i32 { return 0; }\n";
+  LangModule *mod = NULL;
+  LangDiag d;
+  lang_diag_init(&d);
+  CHECK(lang_parse_source("unchecked_impl.lore", src, strlen(src), &mod,
+                          &d) == 0);
+  int saw = 0;
+  if (mod != NULL) {
+    for (size_t i = 0; i < mod->n_items; i++) {
+      LangItem *it = mod->items[i];
+      if (it != NULL && it->kind == LANG_ITEM_IMPL) {
+        saw = 1;
+        CHECK(it->as.methods.is_unchecked == 1);
+        CHECK(it->as.methods.unchecked_reason != NULL);
+        CHECK(strcmp(it->as.methods.unchecked_reason, "tested invariant") ==
+              0);
+        CHECK(it->as.methods.unchecked_requires != NULL);
+        CHECK(it->as.methods.unchecked_span.line == 2);
+      }
+    }
+  }
+  CHECK(saw == 1);
+  lang_module_free(mod);
+  CHECK(expect_ok(src));
+  CHECK(expect_error("struct H { p: ptr[i32] }\n"
+                     "unchecked \" \" impl Send for H {}\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0001"));
+  CHECK(expect_error("struct H { p: ptr[i32] }\n"
+                     "unchecked \"bad\" requires 1 impl Send for H {}\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0200"));
+  CHECK(expect_error("struct H { p: ptr[i32] }\n"
+                     "unchecked \"bad\" Send for H {}\n"
+                     "fn main() -> i32 { return 0; }\n",
+                     "E0001"));
+}
+
+typedef struct {
+  uint64_t *out;
+  _Atomic uint64_t *seen;
+} ParMapTestCtx;
+
+static void par_map_task(void *ctx, size_t index) {
+  ParMapTestCtx *c = (ParMapTestCtx *)ctx;
+  c->out[index] = (uint64_t)index * (uint64_t)index + 1u;
+  atomic_fetch_add_explicit(c->seen, 1u, memory_order_relaxed);
+}
+
+static void test_parallel_map(void) {
+  enum { N = 257 };
+  uint64_t seq[N];
+  uint64_t par[N];
+  uint64_t empty_seq[1] = {0};
+  uint64_t empty_par[1] = {1};
+  _Atomic uint64_t seen_seq = 0;
+  _Atomic uint64_t seen_par = 0;
+  ParMapTestCtx cs = {seq, &seen_seq};
+  ParMapTestCtx cp = {par, &seen_par};
+  CHECK(lang_par_pool_jobs(NULL) == 0u);
+  LangParPool *p1 = lang_par_pool_new(1);
+  LangParPool *p4 = lang_par_pool_new(4);
+  CHECK(p1 != NULL && p4 != NULL);
+  if (p1 != NULL && p4 != NULL) {
+    CHECK(lang_par_pool_jobs(p1) == 1u);
+    CHECK(lang_par_pool_jobs(p4) == 4u);
+    lang_par_pool_map(p1, N, par_map_task, &cs);
+    lang_par_pool_map(p4, N, par_map_task, &cp);
+    for (size_t i = 0; i < N; i++) {
+      CHECK(par[i] == seq[i]);
+      CHECK(par[i] == (uint64_t)i * (uint64_t)i + 1u);
+    }
+    CHECK_EQ_U64(seen_seq, N);
+    CHECK_EQ_U64(seen_par, N);
+    ParMapTestCtx es = {empty_seq, &seen_seq};
+    ParMapTestCtx ep = {empty_par, &seen_par};
+    lang_par_pool_map(p1, 0, par_map_task, &es);
+    lang_par_pool_map(p4, 0, par_map_task, &ep);
+    CHECK(empty_seq[0] == 0 && empty_par[0] == 1);
+    /* Reuse the same pools for a second map (serialized batches). */
+    lang_par_pool_map(p4, N, par_map_task, &cp);
+    CHECK_EQ_U64(seen_par, 2 * N);
+    lang_par_pool_map(p1, N, par_map_task, &cp);
+    CHECK_EQ_U64(seen_par, 3 * N);
+  }
+  lang_par_pool_free(p1);
+  lang_par_pool_free(p4);
+  /* NULL pool falls back to caller-only execution. */
+  ParMapTestCtx cn = {par, &seen_par};
+  lang_par_pool_map(NULL, N, par_map_task, &cn);
+  CHECK_EQ_U64(seen_par, 4 * N);
+}
+
+static void test_arena_lifecycle(void) {
+  LangArenaStats before;
+  lang_arena_stats(&before);
+  LangArena a;
+  lang_arena_init(&a);
+  CHECK(lang_arena_alloc(&a, 8) != NULL);
+  int all_ok = 1;
+  for (int i = 0; i < 9000; i++) {
+    if (lang_arena_alloc(&a, 32) == NULL) {
+      all_ok = 0;
+      break;
+    }
+  }
+  CHECK(all_ok);
+  LangArenaStats after_alloc;
+  lang_arena_stats(&after_alloc);
+  CHECK(after_alloc.bytes_live > before.bytes_live);
+  /* Geometric growth: ~300 KiB needs far fewer than fixed-4 KiB blocks. */
+  CHECK(after_alloc.blocks_allocated - before.blocks_allocated < 20u);
+  lang_arena_free(&a);
+
+  LangArena b;
+  lang_arena_init(&b);
+  CHECK(lang_arena_alloc(&b, 16) != NULL);
+  lang_arena_free(&b);
+  LangArenaStats after_reuse;
+  lang_arena_stats(&after_reuse);
+  CHECK(after_reuse.blocks_reused > before.blocks_reused);
+  CHECK(after_reuse.bytes_live == before.bytes_live);
+
+  LangArena big;
+  lang_arena_init(&big);
+  CHECK(lang_arena_alloc(&big, 200000) != NULL);
+  lang_arena_stats(&after_reuse);
+  CHECK(after_reuse.oversized_blocks > before.oversized_blocks);
+  lang_arena_free(&big);
+  LangArenaStats final_stats;
+  lang_arena_stats(&final_stats);
+  CHECK(final_stats.bytes_live == before.bytes_live);
+}
+
+
+typedef struct {
+  _Atomic int *done;
+  int wait_others;
+} ParStealCtx;
+
+static void par_steal_task(void *ctx, size_t index) {
+  ParStealCtx *c = (ParStealCtx *)ctx;
+  if (index == 2 && c->wait_others) {
+    struct timespec now;
+    long long deadline = 0;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+      deadline = (long long)now.tv_sec * 1000LL +
+                 (long long)now.tv_nsec / 1000000LL + 5000;
+    }
+    while (atomic_load_explicit(c->done, memory_order_acquire) < 2) {
+      if (clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+        long long cur = (long long)now.tv_sec * 1000LL +
+                        (long long)now.tv_nsec / 1000000LL;
+        if (cur >= deadline) {
+          break;
+        }
+      }
+      struct timespec nap = {0, 100000L};
+      (void)nanosleep(&nap, NULL);
+    }
+  } else {
+    atomic_fetch_add_explicit(c->done, 1, memory_order_release);
+  }
+}
+
+static void test_parallel_map_work_stealing(void) {
+  LangParPool *p = lang_par_pool_new(2);
+  CHECK(p != NULL);
+  if (p == NULL) {
+    return;
+  }
+  _Atomic int done = 0;
+  ParStealCtx ctx = {&done, 1};
+  uint64_t before = lang_par_pool_steals(p);
+  lang_par_pool_map(p, 3, par_steal_task, &ctx);
+  CHECK(atomic_load_explicit(&done, memory_order_acquire) == 2);
+  CHECK(lang_par_pool_steals(p) > before);
+  /* Repeated map on the same pool stays deterministic. */
+  atomic_store_explicit(&done, 0, memory_order_release);
+  lang_par_pool_map(p, 3, par_steal_task, &ctx);
+  CHECK(atomic_load_explicit(&done, memory_order_acquire) == 2);
+  lang_par_pool_free(p);
+}
+
+static void test_effects_services(void) {
+  CHECK(expect_ok(
+      "service Clock { fn now() -> i64; }\n"
+      "provider FixedClock : Clock { fn now() -> i64 { return 42; } }\n"
+      "fn f() -> i64 provide { Clock = FixedClock } {\n"
+      "  return Clock::now();\n"
+      "}\n"
+      "fn main() -> i32 { return 0; }\n"));
+  CHECK(expect_error(
+      "service Clock { fn now() -> i64; }\n"
+      "provider Bad : Clock { fn now() -> i32 { return 1; } }\n"
+      "fn main() -> i32 { return 0; }\n", "E0373"));
+  CHECK(expect_error(
+      "service Clock { fn now() -> i64; fn tick() -> i64; }\n"
+      "provider Bad : Clock { fn now() -> i64 { return 1; } }\n"
+      "fn main() -> i32 { return 0; }\n", "E0373"));
+  CHECK(expect_error(
+      "service Clock { fn now() -> i64; }\n"
+      "provider Bad : Clock {\n"
+      "  fn now() -> i64 { return 1; }\n"
+      "  fn extra() -> i64 { return 2; }\n"
+      "}\n"
+      "fn main() -> i32 { return 0; }\n", "E0373"));
+  CHECK(expect_error(
+      "service Clock {}\n"
+      "provider Bad : Clock { fn now() -> i64 needs { Clock } { return 1; } }\n"
+      "fn main() -> i32 { return 0; }\n", "E0373"));
+  CHECK(expect_error(
+      "service Clock {}\nservice Clock {}\n"
+      "fn main() -> i32 { return 0; }\n", "E0100"));
+  CHECK(expect_error(
+      "service Clock { fn now() -> i64; }\n"
+      "provider A : Clock { fn now() -> i64 { return 1; } }\n"
+      "provider A : Clock { fn now() -> i64 { return 2; } }\n"
+      "fn main() -> i32 { return 0; }\n", "E0100"));
+  CHECK(expect_error(
+      "service Clock { fn now() -> i64; }\n"
+      "fn f() -> i64 provide { Clock = Missing } { return Clock::now(); }\n"
+      "fn main() -> i32 { return 0; }\n", "E0100"));
+  CHECK(expect_error(
+      "service Clock { fn now() -> i64; }\n"
+      "provider P : Clock { fn now() -> i64 { return 1; } }\n"
+      "fn f() -> i64 provide { Clock } { return Clock::now(); }\n"
+      "fn main() -> i32 { return 0; }\n", "E0373"));
+  CHECK(expect_error(
+      "service Clock { fn now() -> i64; }\n"
+      "provider P : Clock { fn now() -> i64 { return 1; } }\n"
+      "fn f() -> i64 { return Clock::now(); }\n"
+      "fn main() -> i32 { return 0; }\n", "E0370"));
+  CHECK(expect_error(
+      "service Clock { fn now() -> i64; }\n"
+      "provider P : Clock { fn now() -> i64 { return 1; } }\n"
+      "fn f() -> i64 provide { Clock = P } { return Clock::missing(); }\n"
+      "fn main() -> i32 { return 0; }\n", "E0100"));
+  CHECK(expect_error(
+      "service Clock {}\n"
+      "trait T { fn work() needs { Clock }; }\n"
+      "struct S {}\n"
+      "impl T for S { fn work() needs { Clock } { return; } }\n"
+      "fn bad(s: S) { s.work(); }\n"
+      "fn main() -> i32 { return 0; }\n", "E0370"));
+  CHECK(expect_error(
+      "service Clock { fn now() -> i64; }\n"
+      "fn f() needs { Missing } { return; }\n"
+      "fn main() -> i32 { return 0; }\n", "E0100"));
+}
+
+typedef struct LexParityResult {
+  int rc;
+  LangToken *tokens;
+  size_t count;
+  LangDiag diag;
+} LexParityResult;
+
+static int lex_parity_run(LangLexIsa isa, const char *src, size_t len,
+                          LexParityResult *out) {
+  if (lang_lex_set_isa(isa) != 0) {
+    return 0;
+  }
+  memset(out, 0, sizeof(*out));
+  lang_diag_init(&out->diag);
+  out->rc = lang_lex_all(src, len, "parity.lore", &out->tokens,
+                         &out->count, &out->diag);
+  return 1;
+}
+
+static void lex_result_free(LexParityResult *r) {
+  lang_tokens_free(r->tokens);
+  r->tokens = NULL;
+  r->count = 0;
+}
+
+static int lex_results_equal(const LexParityResult *a,
+                             const LexParityResult *b) {
+  if (a->rc != b->rc || a->count != b->count) {
+    return 0;
+  }
+  if (memcmp(&a->diag, &b->diag, sizeof(LangDiag)) != 0) {
+    return 0;
+  }
+  if (a->count != 0 && a->tokens != NULL && b->tokens != NULL) {
+    if (memcmp(a->tokens, b->tokens,
+               a->count * sizeof(LangToken)) != 0) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static void check_lex_isa_parity(const char *src, size_t len) {
+  LexParityResult ref;
+  CHECK(lex_parity_run(LANG_LEX_ISA_SCALAR, src, len, &ref));
+  const LangLexIsa isas[] = {LANG_LEX_ISA_SSE2, LANG_LEX_ISA_AVX2,
+                             LANG_LEX_ISA_AUTO};
+  for (size_t i = 0; i < sizeof(isas) / sizeof(isas[0]); i++) {
+    LexParityResult got;
+    if (!lex_parity_run(isas[i], src, len, &got)) {
+      /* Unsupported requests fail closed and leave the old selection. */
+      CHECK(lang_lex_active_isa() != isas[i]);
+      continue;
+    }
+    g_checks++;
+    if (!lex_results_equal(&ref, &got)) {
+      g_failures++;
+      fprintf(stderr, "FAIL lexer parity isa=%s len=%zu ref_rc=%d got_rc=%d "
+                      "ref_n=%zu got_n=%zu\n",
+              lang_lex_isa_name(isas[i]), len, ref.rc, got.rc, ref.count,
+              got.count);
+    }
+    lex_result_free(&got);
+  }
+  lex_result_free(&ref);
+}
+
+static void lex_parity_file(const char *path) {
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) {
+    return;
+  }
+  char buf[65536];
+  size_t n = fread(buf, 1, sizeof(buf), f);
+  fclose(f);
+  if (n > 0 && n < sizeof(buf)) {
+    check_lex_isa_parity(buf, n);
+    g_checks++;
+  }
+}
+
+static void lex_parity_dir(const char *dir) {
+  DIR *d = opendir(dir);
+  if (d == NULL) {
+    return;
+  }
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    size_t nl = strlen(ent->d_name);
+    if (nl < 5 || strcmp(ent->d_name + nl - 5, ".lore") != 0) {
+      continue;
+    }
+    char path[1024];
+    int n = snprintf(path, sizeof(path), "%s/%s", dir, ent->d_name);
+    if (n > 0 && (size_t)n < sizeof(path)) {
+      lex_parity_file(path);
+    }
+  }
+  closedir(d);
+}
+
+static uint64_t lex_fuzz_next(uint64_t *state) {
+  uint64_t x = *state;
+  x ^= x << 13;
+  x ^= x >> 7;
+  x ^= x << 17;
+  *state = x;
+  return x;
+}
+
+static void test_lexer_simd_parity(void) {
+  CHECK(unsetenv("LANG_LEX_ISA") == 0);
+  CHECK(lang_lex_set_isa((LangLexIsa)99) == -1);
+  CHECK(strcmp(lang_lex_isa_name(LANG_LEX_ISA_SCALAR), "scalar") == 0);
+  CHECK(strcmp(lang_lex_isa_name(LANG_LEX_ISA_SSE2), "sse2") == 0);
+  CHECK(strcmp(lang_lex_isa_name(LANG_LEX_ISA_AVX2), "avx2") == 0);
+
+  static const char *kEdgeCases[] = {
+      "",
+      " ",
+      "                                                            \t \t  ",
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_",
+      "long_identifier_abcdefghijklmnopqrstuvwxyz_0123456789_$$$",
+      "12345678901234567890123456789012345678901234567890",
+      "0xABCDEF0123456789abcdefABCDEF_00112233445566778899aabbccddeeff",
+      "0b1010101010101010101010101010101010101010101010101010101010",
+      "0o12345670123456701234567012345670123456701234567012345670",
+      "1.234567890123456789012345678901234567890e+1234567890123456789f64",
+      "1_000_000_000i64 0xff_ff_u32 0b10_10 0o77",
+      "// a long ASCII comment long enough to cross multiple SIMD blocks ok\n"
+      "fn f() -> i32 { return 1; }",
+      "// é unicode comment column check\nfn g() -> i32 { return 2; }",
+      "/* block /* nested */ comment */ fn h() { str s = \"\\u{41}\\x42\"; }",
+      "fn bad() { str s = \"\\q\"; }",
+      "fn bad() { i32 n = 1__2; }",
+      "fn bad() { i32 n = 0x_1; }",
+      "fn bad() { i32 n = 1e+_; }",
+      "/* unterminated",
+      "fn f() { str s = \"unterminated",
+      "fn f() { str s = $\"x{\"nested\"}y\"; }",
+      "fn f() { str s = $\"{{}}\"; }",
+      "fn f() { i32 x = '\u00e9'; }",
+  };
+  for (size_t i = 0; i < sizeof(kEdgeCases) / sizeof(kEdgeCases[0]); i++) {
+    check_lex_isa_parity(kEdgeCases[i], strlen(kEdgeCases[i]));
+  }
+  static const unsigned char kBadUtf8Cases[][4] = {
+      {0xC0, 0xAF, 0, 0},
+      {0xE0, 0x80, 0x80, 0},
+      {0xF4, 0x90, 0x80, 0x80},
+      {0x80, 0x61, 0, 0},
+  };
+  static const size_t kBadUtf8Lens[] = {2, 3, 4, 2};
+  for (size_t i = 0; i < sizeof(kBadUtf8Lens) / sizeof(kBadUtf8Lens[0]);
+       i++) {
+    check_lex_isa_parity((const char *)kBadUtf8Cases[i], kBadUtf8Lens[i]);
+  }
+  const char with_nul[] = {'f', 'n', '\0', ' ', 'x'};
+  check_lex_isa_parity(with_nul, sizeof(with_nul));
+
+  /* Deterministic fuzz: bytes from the lexer alphabet plus malformed UTF-8,
+   * comments, escapes, identifiers, and numbers across 240 inputs. */
+  static const char alphabet[] =
+      " \t\r\n"
+      "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+      "(){}[]<>=+-*/%!&|^~?.,:;@#\"'\\$"
+      "\x80\xC0\xC3\xE2\xF0\xA9\xFF";
+  const size_t alpha = sizeof(alphabet) - 1u;
+  uint64_t rng = 0x9E3779B97F4A7C15ULL;
+  char fuzz[384];
+  for (int iter = 0; iter < 240; iter++) {
+    size_t len = (size_t)(lex_fuzz_next(&rng) % sizeof(fuzz));
+    for (size_t i = 0; i < len; i++) {
+      uint64_t r = lex_fuzz_next(&rng);
+      if ((r & 31u) == 0u) {
+        static const char *fragments[] = {
+            "fn", "return", "//comment\n", "/*", "*/", "\"str\"",
+            "0x1F", "1234567890123456789", "ident_with_long_body_1234567890",
+            "\\u{41}", "\\x41", "''", "\"", "1.5f64", "0b101010101010101010",
+            "                                                            "};
+        size_t fi = (size_t)((r >> 8) %
+                             (sizeof(fragments) / sizeof(fragments[0])));
+        const char *frag = fragments[fi];
+        size_t fl = strlen(frag);
+        if (i + fl > len) {
+          break;
+        }
+        memcpy(fuzz + i, frag, fl);
+        i += fl - 1u;
+      } else {
+        fuzz[i] = alphabet[(size_t)(r % alpha)];
+      }
+    }
+    check_lex_isa_parity(fuzz, len);
+  }
+
+  /* Corpus fixtures when present in the test working tree. */
+  char path[1024];
+  int pn = snprintf(path, sizeof(path), "%s/valid.lore", g_fixture_dir);
+  if (pn > 0 && (size_t)pn < sizeof(path)) {
+    lex_parity_file(path);
+  }
+  lex_parity_dir("tests/fuzz/corpus_parser/lexer");
+
+  /* Stats/counters are deterministic and ISA-specific, fail-loud on bad ISA. */
+  const char *stats_src =
+      "                                                              \n"
+      "long_identifier_abcdefghijklmnopqrstuvwxyz_0123456789_ABCDEFGHIJKLMN\n"
+      "0000000000000000000000000000000000000000000000123 + "
+      "0x00000000000000000000ABCDEF0123456789 + "
+      "3.141592653589793238462643383279e1234567890123456789012345f64\n"
+      "// long ascii comment long enough to cross several vector blocks\n"
+      "fn main() -> i32 { str s = \"héllo\"; return 42; }\n";
+  size_t stats_len = strlen(stats_src);
+  LangLexStats scalar_stats;
+  CHECK(lang_lex_set_isa(LANG_LEX_ISA_SCALAR) == 0);
+  lang_lex_stats_reset();
+  LexParityResult sr;
+  CHECK(lex_parity_run(LANG_LEX_ISA_SCALAR, stats_src, stats_len, &sr));
+  lang_lex_stats(&scalar_stats);
+  CHECK_EQ_U64(scalar_stats.buffers, 1);
+  CHECK_EQ_U64(scalar_stats.input_bytes, stats_len);
+  CHECK_EQ_U64(scalar_stats.tokens, sr.count);
+  CHECK(scalar_stats.scan_bytes > 100u);
+  CHECK_EQ_U64(scalar_stats.simd_bytes, 0);
+  CHECK_EQ_U64(scalar_stats.scalar_bytes, scalar_stats.scan_bytes);
+  CHECK_EQ_U64(scalar_stats.simd_blocks_sse2, 0);
+  CHECK_EQ_U64(scalar_stats.simd_blocks_avx2, 0);
+  CHECK(scalar_stats.ident_scan_bytes > 0u);
+  CHECK(scalar_stats.number_scan_bytes > 0u);
+  CHECK(scalar_stats.whitespace_scan_bytes > 0u);
+  CHECK(scalar_stats.comment_scan_bytes > 0u);
+  lex_result_free(&sr);
+
+  LangLexIsa prev = lang_lex_active_isa();
+  if (lang_lex_set_isa(LANG_LEX_ISA_SSE2) == 0) {
+    LangLexStats sse2_stats;
+    lang_lex_stats_reset();
+    LexParityResult r2;
+    CHECK(lex_parity_run(LANG_LEX_ISA_SSE2, stats_src, stats_len, &r2));
+    lang_lex_stats(&sse2_stats);
+    CHECK_EQ_U64(sse2_stats.buffers, 1);
+    CHECK_EQ_U64(sse2_stats.tokens, scalar_stats.tokens);
+    CHECK(sse2_stats.simd_bytes > 0u);
+    CHECK_EQ_U64(sse2_stats.simd_bytes + sse2_stats.scalar_bytes,
+                 sse2_stats.scan_bytes);
+    CHECK(sse2_stats.simd_blocks_sse2 > 0u);
+    CHECK_EQ_U64(sse2_stats.simd_blocks_avx2, 0);
+    lex_result_free(&r2);
+  } else {
+    CHECK(lang_lex_active_isa() == prev);
+  }
+  prev = lang_lex_active_isa();
+  if (lang_lex_set_isa(LANG_LEX_ISA_AVX2) == 0) {
+    LangLexStats avx2_stats;
+    lang_lex_stats_reset();
+    LexParityResult r3;
+    CHECK(lex_parity_run(LANG_LEX_ISA_AVX2, stats_src, stats_len, &r3));
+    lang_lex_stats(&avx2_stats);
+    CHECK_EQ_U64(avx2_stats.tokens, scalar_stats.tokens);
+    CHECK(avx2_stats.simd_bytes > 0u);
+    CHECK(avx2_stats.simd_blocks_avx2 > 0u);
+    CHECK_EQ_U64(avx2_stats.simd_blocks_sse2, 0);
+    lex_result_free(&r3);
+  } else {
+    CHECK(lang_lex_active_isa() == prev);
+  }
+  CHECK(lang_lex_set_isa(LANG_LEX_ISA_AUTO) == 0);
+  CHECK(lang_lex_active_isa() == LANG_LEX_ISA_SCALAR ||
+        lang_lex_active_isa() == LANG_LEX_ISA_SSE2 ||
+        lang_lex_active_isa() == LANG_LEX_ISA_AVX2);
+
+  /* LANG_LEX_ISA override is fail-loud and deterministic. */
+  CHECK(setenv("LANG_LEX_ISA", "bogus", 1) == 0);
+  LangDiag env_diag;
+  lang_diag_init(&env_diag);
+  LangToken *env_toks = NULL;
+  size_t env_n = 0;
+  int env_rc = lang_lex_all("fn", 2, "env.lore", &env_toks, &env_n,
+                            &env_diag);
+  CHECK(env_rc == 1);
+  CHECK(env_diag.has_error != 0);
+  CHECK(strcmp(env_diag.code, "E0000") == 0);
+  lang_tokens_free(env_toks);
+  CHECK(setenv("LANG_LEX_ISA", "scalar", 1) == 0);
+  lang_lex_stats_reset();
+  LexParityResult env_res;
+  CHECK(lex_parity_run(LANG_LEX_ISA_AUTO, stats_src, stats_len, &env_res));
+  LangLexStats env_stats;
+  lang_lex_stats(&env_stats);
+  CHECK_EQ_U64(env_stats.simd_bytes, 0);
+  CHECK_EQ_U64(env_stats.tokens, scalar_stats.tokens);
+  CHECK(lang_lex_active_isa() == LANG_LEX_ISA_SCALAR);
+  lex_result_free(&env_res);
+  CHECK(unsetenv("LANG_LEX_ISA") == 0);
+  CHECK(lang_lex_set_isa(LANG_LEX_ISA_AUTO) == 0);
+}
+
+static void test_ast_codec_roundtrip(void) {
+  const char *src =
+      "import std::math;\n"
+      "service Clock {}\n"
+      "@derive(Copy, Eq)\n"
+      "pub struct Point { x: i32, y: i32 }\n"
+      "@derive(Eq)\n"
+      "pub enum Token { Empty, Number(i32), Text(str) }\n"
+      "pub fn helper(a: i32, s: str) -> i32 needs { Clock } {\n"
+      "  Point p = Point(a, a + 1);\n"
+      "  return p.x;\n"
+      "}\n";
+  LangModule *mod = NULL;
+  LangDiag d;
+  lang_diag_init(&d);
+  CHECK(lang_parse_source("codec.lore", src, strlen(src), &mod, &d) == 0);
+  if (mod == NULL) {
+    return;
+  }
+  unsigned char *enc1 = NULL;
+  size_t len1 = 0;
+  CHECK(lang_ast_serialize_module(mod, &enc1, &len1) == 0);
+  CHECK(enc1 != NULL && len1 > 16u);
+  LangModule *dec =
+      lang_ast_deserialize_module("codec.lore", enc1, len1);
+  CHECK(dec != NULL);
+  if (dec != NULL) {
+    unsigned char h1[32];
+    unsigned char h2[32];
+    unsigned char content[32];
+    memset(content, 0x5a, sizeof(content));
+    lang_module_interface_hash(mod, content, 0, h1);
+    lang_module_interface_hash(dec, content, 0, h2);
+    CHECK(memcmp(h1, h2, 32) == 0);
+    CHECK(dec->path != NULL && strcmp(dec->path, "codec.lore") == 0);
+    unsigned char *enc2 = NULL;
+    size_t len2 = 0;
+    CHECK(lang_ast_serialize_module(dec, &enc2, &len2) == 0);
+    CHECK(enc2 != NULL && len2 == len1 &&
+          memcmp(enc1, enc2, len1) == 0);
+    free(enc2);
+    lang_module_free(dec);
+  }
+  CHECK(lang_ast_deserialize_module("codec.lore", enc1, len1 - 1u) == NULL);
+  CHECK(lang_ast_deserialize_module("codec.lore", enc1, 0) == NULL);
+  unsigned char *bad = (unsigned char *)malloc(len1 + 1u);
+  if (bad != NULL) {
+    memcpy(bad, enc1, len1);
+    bad[0] = (unsigned char)(bad[0] ^ 0xffu);
+    CHECK(lang_ast_deserialize_module("codec.lore", bad, len1) == NULL);
+    memcpy(bad, enc1, len1);
+    bad[len1] = 0x7eu;
+    CHECK(lang_ast_deserialize_module("codec.lore", bad, len1 + 1u) == NULL);
+    free(bad);
+  }
+  free(enc1);
+  lang_module_free(mod);
 }
 
 int main(int argc, char **argv) {
@@ -1793,13 +2575,22 @@ int main(int argc, char **argv) {
   test_linear_copy_markers();
   test_linear_copy_sema();
   test_test_declarations();
+  test_deprecated_attribute();
+  test_derive_attributes();
   test_fixture_check();
   test_sema_valid();
   test_sema_errors();
   test_json_and_cli();
   test_import_forms();
   test_traits_and_impls();
+  test_unchecked_impl();
   test_array_returns_and_recursive_aggregates();
+  test_effects_services();
+  test_parallel_map();
+  test_parallel_map_work_stealing();
+  test_arena_lifecycle();
+  test_lexer_simd_parity();
+  test_ast_codec_roundtrip();
   if (g_failures != 0) {
     fprintf(stderr, "%d/%d checks failed\n", g_failures, g_checks);
     return 1;

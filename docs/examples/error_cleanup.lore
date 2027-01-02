@@ -1,0 +1,15 @@
+//! Runnable documentation example for `?`/`??` propagation and errdefer.
+/// ```lang-doc-test run
+/// enum Res { Ok(i32), Err(i32) }
+/// fn unwrap(r: Res) -> i32 {
+///   errdefer { print_str("!"); }
+///   i32 v = r?;
+///   return v + 1;
+/// }
+/// fn main() -> i32 {
+///   if unwrap(Res::Ok(4)) != 5 { return 1; }
+///   if (Res::Err(2) ?? 9) != 9 { return 2; }
+///   return 0;
+/// }
+/// ```
+pub fn example_error_cleanup() -> i32 { return 0; }

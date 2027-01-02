@@ -1,0 +1,5 @@
+schema_version = 1
+name = "json"
+category = "runtime"
+iterations = 400
+description = "Validate and compact a seeded pretty-printed JSON document repeatedly."

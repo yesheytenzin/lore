@@ -1,0 +1,7 @@
+//! Runnable documentation example for a compile diagnostic (expected failure).
+/// ```lang-doc-test expect-fail
+/// fn main() -> i32 {
+///   return true;
+/// }
+/// ```
+pub fn example_diagnostic() -> i32 { return 0; }

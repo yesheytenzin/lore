@@ -1,0 +1,20 @@
+// test: unchecked marker impls cross channels/tasks in the VM and native backends
+// expect-exit: 0
+struct Holder { n: i32, p: ptr[i32] }
+unchecked "tested invariant: raw pointer value never escapes dereference" requires 1 == 1 impl Send for Holder {}
+unchecked "tested invariant: immutable holder payload" requires 2 > 1 impl Share for Holder {}
+fn require_send[T: Send](x: T) -> T { return x; }
+fn send_holder[T: Send](ch: chan[T], v: T) -> i32 {
+  chan_send(ch, v);
+  return 0;
+}
+fn main() -> i32 {
+  Holder h = Holder(7, ptr_null[i32]());
+  Holder checked = require_send(h);
+  chan[Holder] c = chan_new[Holder](1);
+  scope { spawn send_holder[Holder](c, checked); }
+  Holder got = chan_recv(c);
+  print_i32(got.n);
+  print_nl();
+  return 0;
+}

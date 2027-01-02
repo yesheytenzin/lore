@@ -1,0 +1,12 @@
+// test: bound receiver methods cannot be used as function values without closures
+// expect-error: E0200
+trait Named { fn name(x: i32) -> i32; }
+struct Point { x: i32 }
+impl Named for Point {
+  fn name(x: i32) -> i32 { return x + self.x; }
+}
+fn main() -> i32 {
+  Point p = Point(1);
+  fn(i32) -> i32 f = p.name;
+  return 0;
+}

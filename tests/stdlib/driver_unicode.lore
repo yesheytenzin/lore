@@ -97,5 +97,26 @@ fn main() -> i32 {
   print_nl();
   print_str(unicode::grapheme_at("e\xcc\x81x", 0usize));
   print_nl();
+  // Streaming UTF-8 validation across chunk boundaries
+  unicode::Utf8Stream vs = unicode::utf8_stream_init();
+  vs = unicode::utf8_stream_update(vs, "h\xc3");
+  print_bool(unicode::utf8_stream_is_valid(vs));
+  print_nl();
+  vs = unicode::utf8_stream_update(vs, "\xa9llo");
+  print_bool(unicode::utf8_stream_is_valid(vs));
+  print_nl();
+  print_i32(unicode::utf8_stream_error_offset(unicode::utf8_stream_finish(vs)));
+  print_nl();
+  vs = unicode::utf8_stream_update(unicode::utf8_stream_init(), "a\xc3");
+  vs = unicode::utf8_stream_update(vs, "\x28");
+  vs = unicode::utf8_stream_finish(vs);
+  print_i32(unicode::utf8_stream_error_offset(vs));
+  print_nl();
+  vs = unicode::utf8_stream_update(unicode::utf8_stream_init(), "\xc3");
+  vs = unicode::utf8_stream_finish(vs);
+  print_bool(unicode::utf8_stream_is_valid(vs));
+  print_nl();
+  print_i32(unicode::utf8_stream_error_offset(vs));
+  print_nl();
   return 0;
 }

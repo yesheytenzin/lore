@@ -1,0 +1,32 @@
+// expect: ok
+// Generic aggregates and concrete instantiations with drop declarations,
+// nested generic fields, and copy aggregates inside drop owners.
+struct S { x: i32 }
+drop S { print_str("d"); print_i32(self.x); }
+copy struct Point { x: i32, y: i32 }
+struct W[T] { v: T }
+struct Box[T] { v: T }
+drop Box[i32] { print_str("i"); print_i32(self.v); }
+drop Box[str] { print_str("s"); print_str(self.v); }
+drop Box[S] { print_str("b"); print_i32(self.v.x); }
+enum Maybe[T] { None, Some(T) }
+drop Maybe[i32] { print_str("m"); }
+struct Holder { p: Point, w: W[S], n: i32 }
+
+fn take(move w: W[S]) { print_str("t"); print_i32(w.v.x); }
+
+fn main() -> i32 {
+  W[S] w = W[S](S(1));
+  Holder h = Holder(Point(2, 3), move w, 4);
+  Box[i32] a = Box[i32](5);
+  Box[str] b = Box[str]("ok");
+  Box[S] c = Box[S](S(6));
+  Maybe[i32] m = Maybe::Some(7);
+  Maybe[i32] z = Maybe::None;
+  print_str("|");
+  W[S] moved = W[S](S(8));
+  W[S] dest = move moved;
+  take(move dest);
+  print_str("|");
+  return 0;
+}

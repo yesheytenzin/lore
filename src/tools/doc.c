@@ -7,8 +7,11 @@
 #include "../frontend/parser.h"
 #include "../vm/vm.h"
 
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <limits.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -457,6 +460,10 @@ static const char *doc_item_kind_name(LangItemKind kind) {
       return "drop";
     case LANG_ITEM_TEST:
       return "test";
+    case LANG_ITEM_SERVICE:
+      return "service";
+    case LANG_ITEM_PROVIDER:
+      return "provider";
   }
   return "item";
 }
@@ -554,7 +561,12 @@ static char *doc_build_signature(const LangItem *it) {
           if (i > 0) {
             db_append_cstr(&b, ", ");
           }
-          sig_append_path(&b, &it->as.fn.provides[i]);
+          const LangEffectProvide *pv = &it->as.fn.provides[i];
+          sig_append_path(&b, &pv->service);
+          if (pv->has_provider) {
+            db_append_cstr(&b, " = ");
+            sig_append_path(&b, &pv->provider);
+          }
         }
         db_append_cstr(&b, " }");
       }
@@ -621,6 +633,16 @@ static char *doc_build_signature(const LangItem *it) {
       db_append_cstr(&b, "test \"");
       db_append_cstr(&b, name);
       db_append_cstr(&b, "\"");
+      break;
+    case LANG_ITEM_SERVICE:
+      db_append_cstr(&b, "service ");
+      db_append_cstr(&b, name);
+      break;
+    case LANG_ITEM_PROVIDER:
+      db_append_cstr(&b, "provider ");
+      db_append_cstr(&b, name);
+      db_append_cstr(&b, ": ");
+      sig_append_path(&b, &it->as.provider_decl.service);
       break;
   }
   return doc_take_buf(&b);
@@ -1152,10 +1174,22 @@ char *lang_doc_extract_source(const char *src, size_t len, const char *path,
   return md;
 }
 
+static int doc_check_docs_tree(const char *path, int json);
+static int doc_has_suffix(const char *s, const char *suffix);
+
 int lang_doc_check_file(const char *path, int json) {
   if (path == NULL) {
     fprintf(stderr, "lang: error: missing input file for 'doc'\n");
     return 2;
+  }
+  {
+    struct stat st_check;
+    if (stat(path, &st_check) == 0) {
+      if (S_ISDIR(st_check.st_mode) ||
+          (S_ISREG(st_check.st_mode) && doc_has_suffix(path, ".md"))) {
+        return doc_check_docs_tree(path, json);
+      }
+    }
   }
   char *src = NULL;
   size_t len = 0;
@@ -1568,6 +1602,1160 @@ static int doc_cmp_modules(const void *a, const void *b) {
   const DocModuleRef *ma = (const DocModuleRef *)a;
   const DocModuleRef *mb = (const DocModuleRef *)b;
   return strcmp(ma->id, mb->id);
+}
+
+
+/* ---- docs index / reference freshness validation --------------------- */
+
+typedef struct DocCheckIssue {
+  char *file;
+  uint32_t line;
+  const char *rule;
+  char *message;
+} DocCheckIssue;
+
+typedef struct DocCheckIssueList {
+  DocCheckIssue *items;
+  size_t n;
+  size_t cap;
+} DocCheckIssueList;
+
+typedef DocCheckIssueList DocIssueList;
+
+typedef struct DocCheckStats {
+  size_t files;
+  size_t links;
+  size_t refs;
+} DocCheckStats;
+
+typedef struct DocStrSet {
+  char **items;
+  size_t n;
+  size_t cap;
+} DocStrSet;
+
+static void doc_dss_free(DocStrSet *s) {
+  if (s == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < s->n; i++) {
+    free(s->items[i]);
+  }
+  free(s->items);
+  memset(s, 0, sizeof(*s));
+}
+
+static int doc_dss_has(const DocStrSet *s, const char *value) {
+  if (s == NULL || value == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < s->n; i++) {
+    if (strcmp(s->items[i], value) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int doc_dss_add(DocStrSet *s, const char *value) {
+  if (value == NULL) {
+    return 1;
+  }
+  if (doc_dss_has(s, value)) {
+    return 1;
+  }
+  if (s->n == s->cap) {
+    size_t nc = s->cap == 0 ? 32u : s->cap * 2u;
+    char **grown = (char **)realloc(s->items, nc * sizeof(*grown));
+    if (grown == NULL) {
+      return 0;
+    }
+    s->items = grown;
+    s->cap = nc;
+  }
+  char *copy = doc_strdup(value);
+  if (copy == NULL) {
+    return 0;
+  }
+  s->items[s->n++] = copy;
+  return 1;
+}
+
+static void doc_dci_free(DocCheckIssueList *l) {
+  if (l == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < l->n; i++) {
+    free(l->items[i].file);
+    free(l->items[i].message);
+  }
+  free(l->items);
+  memset(l, 0, sizeof(*l));
+}
+
+static void doc_dci_add(DocCheckIssueList *l, const char *file, uint32_t line,
+                        const char *rule, const char *fmt, ...) {
+  if (l->n == l->cap) {
+    size_t nc = l->cap == 0 ? 16u : l->cap * 2u;
+    DocCheckIssue *grown =
+        (DocCheckIssue *)realloc(l->items, nc * sizeof(*grown));
+    if (grown == NULL) {
+      return;
+    }
+    l->items = grown;
+    l->cap = nc;
+  }
+  char msg[768];
+  va_list ap;
+  va_start(ap, fmt);
+  int wrote = vsnprintf(msg, sizeof(msg), fmt, ap);
+  va_end(ap);
+  if (wrote < 0) {
+    msg[0] = '\0';
+  }
+  DocCheckIssue *it = &l->items[l->n];
+  it->file = doc_strdup(file);
+  it->line = line;
+  it->rule = rule;
+  it->message = doc_strdup(msg);
+  if (it->file == NULL || it->message == NULL) {
+    free(it->file);
+    free(it->message);
+    return;
+  }
+  l->n++;
+}
+
+static char *doc_dirname_copy(const char *path) {
+  size_t n = strlen(path);
+  while (n > 1u && path[n - 1u] == '/') {
+    n--;
+  }
+  const char *slash = NULL;
+  for (size_t i = 0; i < n; i++) {
+    if (path[i] == '/') {
+      slash = path + i;
+    }
+  }
+  if (slash == NULL) {
+    return doc_strdup(".");
+  }
+  if (slash == path) {
+    return doc_strdup("/");
+  }
+  return doc_strdup_n(path, (size_t)(slash - path));
+}
+
+static char *doc_basename_copy(const char *path) {
+  size_t n = strlen(path);
+  while (n > 1u && path[n - 1u] == '/') {
+    n--;
+  }
+  size_t start = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (path[i] == '/') {
+      start = i + 1u;
+    }
+  }
+  return doc_strdup_n(path + start, n - start);
+}
+
+static int doc_path_stat_ok(const char *path, int want_dir) {
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    return 0;
+  }
+  if (want_dir) {
+    return S_ISDIR(st.st_mode) ? 1 : 0;
+  }
+  return S_ISREG(st.st_mode) ? 1 : 0;
+}
+
+static void doc_collect_regular(const char *path, DocPathList *out) {
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    return;
+  }
+  if (S_ISREG(st.st_mode)) {
+    char *copy = doc_strdup(path);
+    if (copy != NULL && !doc_paths_push(out, copy)) {
+      free(copy);
+    }
+    return;
+  }
+  if (!S_ISDIR(st.st_mode)) {
+    return;
+  }
+  DIR *d = opendir(path);
+  if (d == NULL) {
+    return;
+  }
+  DocPathList names;
+  memset(&names, 0, sizeof(names));
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+      continue;
+    }
+    char *copy = doc_strdup(ent->d_name);
+    if (copy == NULL || !doc_paths_push(&names, copy)) {
+      free(copy);
+      closedir(d);
+      doc_paths_free(&names);
+      return;
+    }
+  }
+  closedir(d);
+  if (names.n > 1) {
+    qsort(names.items, names.n, sizeof(char *), doc_cmp_str_ptr);
+  }
+  for (size_t i = 0; i < names.n; i++) {
+    char *child = doc_path_join(path, names.items[i]);
+    if (child != NULL) {
+      doc_collect_regular(child, out);
+      free(child);
+    }
+  }
+  doc_paths_free(&names);
+}
+
+static void doc_collect_top_md(const char *dir, DocPathList *out) {
+  DIR *d = opendir(dir);
+  if (d == NULL) {
+    return;
+  }
+  struct dirent *ent;
+  while ((ent = readdir(d)) != NULL) {
+    if (!doc_has_suffix(ent->d_name, ".md")) {
+      continue;
+    }
+    char *child = doc_path_join(dir, ent->d_name);
+    if (child == NULL) {
+      continue;
+    }
+    if (!doc_path_stat_ok(child, 0)) {
+      free(child);
+      continue;
+    }
+    if (!doc_paths_push(out, child)) {
+      free(child);
+    }
+  }
+  closedir(d);
+  if (out->n > 1) {
+    qsort(out->items, out->n, sizeof(char *), doc_cmp_str_ptr);
+  }
+}
+
+static int doc_has_text_ext(const char *path) {
+  static const char *const exts[] = {
+      ".c", ".h", ".py", ".sh", ".lore", ".toml", ".json",
+      ".s", ".S", ".txt", ".md", ".lean", NULL};
+  for (size_t i = 0; exts[i] != NULL; i++) {
+    if (doc_has_suffix(path, exts[i])) {
+      return 1;
+    }
+  }
+  const char *base = strrchr(path, '/');
+  base = base != NULL ? base + 1 : path;
+  return strcmp(base, "Makefile") == 0;
+}
+
+static int doc_scan_file_bytes_for_flags(const char *path, DocStrSet *flags) {
+  size_t len = 0;
+  char *text = NULL;
+  if (doc_read_file(path, &text, &len) != 0) {
+    return 0;
+  }
+  (void)len;
+  size_t n = strlen(text);
+  for (size_t i = 0; i + 2u < n; i++) {
+    if (text[i] != '-' || text[i + 1u] != '-' ||
+        !(text[i + 2u] >= 'a' && text[i + 2u] <= 'z')) {
+      continue;
+    }
+    size_t start = i;
+    size_t j = i + 2u;
+    while (j < n) {
+      char c = text[j];
+      if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') {
+        j++;
+      } else {
+        break;
+      }
+    }
+    size_t end = j;
+    while (end > start + 2u && text[end - 1u] == '-') {
+      end--;
+    }
+    char *tok = doc_strdup_n(text + start, end - start);
+    if (tok == NULL || !doc_dss_add(flags, tok)) {
+      free(tok);
+      free(text);
+      return 0;
+    }
+    free(tok);
+    i = j > start ? j - 1u : i;
+  }
+  free(text);
+  return 1;
+}
+
+static int doc_load_flag_refs(const char *repo, DocStrSet *flags) {
+  static const char *const dirs[] = {"src", "scripts", "benchmarks",
+                                     "tests", NULL};
+  int ok = 1;
+  for (size_t i = 0; dirs[i] != NULL && ok; i++) {
+    char *dir = doc_path_join(repo, dirs[i]);
+    if (dir == NULL) {
+      return 0;
+    }
+    DocPathList files;
+    memset(&files, 0, sizeof(files));
+    doc_collect_regular(dir, &files);
+    for (size_t k = 0; k < files.n && ok; k++) {
+      if (doc_has_text_ext(files.items[k])) {
+        ok = doc_scan_file_bytes_for_flags(files.items[k], flags);
+      }
+    }
+    doc_paths_free(&files);
+    free(dir);
+  }
+  if (ok) {
+    char *mk = doc_path_join(repo, "Makefile");
+    if (mk == NULL) {
+      return 0;
+    }
+    if (doc_path_stat_ok(mk, 0)) {
+      ok = doc_scan_file_bytes_for_flags(mk, flags);
+    }
+    free(mk);
+  }
+  return ok;
+}
+
+static int doc_is_code_char(char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_';
+}
+
+static int doc_is_diag_code(const char *p) {
+  if (p == NULL) {
+    return 0;
+  }
+  if (p[0] != 'E' && p[0] != 'R' && p[0] != 'W') {
+    return 0;
+  }
+  for (int i = 1; i <= 4; i++) {
+    if (p[i] < '0' || p[i] > '9') {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int doc_load_diag_set(const char *repo, DocStrSet *codes) {
+  char *path = doc_path_join(repo, "spec/diagnostics.md");
+  if (path == NULL) {
+    return 0;
+  }
+  size_t len = 0;
+  char *text = NULL;
+  if (doc_read_file(path, &text, &len) != 0) {
+    free(path);
+    return 0;
+  }
+  free(path);
+  (void)len;
+  char *line = text;
+  int ok = 1;
+  while (*line != '\0' && ok) {
+    char *end = strchr(line, '\n');
+    size_t llen = end != NULL ? (size_t)(end - line) : strlen(line);
+    char *copy = doc_strdup_n(line, llen);
+    if (copy == NULL) {
+      ok = 0;
+      break;
+    }
+    char *p = copy;
+    while (*p == ' ' || *p == '\t') {
+      p++;
+    }
+    if (*p == '|') {
+      p++;
+      while (*p == ' ' || *p == '\t') {
+        p++;
+      }
+      if (*p == '`' && doc_is_diag_code(p + 1) && p[6] == '`') {
+        char tok[6];
+        memcpy(tok, p + 1, 5u);
+        tok[5] = '\0';
+        if (!doc_dss_add(codes, tok)) {
+          ok = 0;
+        }
+      }
+    } else if (strstr(copy, "Reserved") != NULL) {
+      for (size_t i = 0; copy[i] != '\0'; i++) {
+        if (copy[i] == '`' && doc_is_diag_code(copy + i + 1) &&
+            copy[i + 6] == '`') {
+          char tok[6];
+          memcpy(tok, copy + i + 1, 5u);
+          tok[5] = '\0';
+          if (!doc_dss_add(codes, tok)) {
+            ok = 0;
+            break;
+          }
+          i += 5u;
+        }
+      }
+    }
+    free(copy);
+    line = end != NULL ? end + 1u : line + llen;
+  }
+  free(text);
+  return ok;
+}
+
+static int doc_load_opcode_set(const char *repo, DocStrSet *ops) {
+  char *path = doc_path_join(repo, "src/ir/ir.c");
+  if (path == NULL) {
+    return 0;
+  }
+  size_t len = 0;
+  char *text = NULL;
+  if (doc_read_file(path, &text, &len) != 0) {
+    free(path);
+    return 0;
+  }
+  free(path);
+  (void)len;
+  const char *start = strstr(text, "static const char *op_name(LangIrOp op)");
+  if (start == NULL) {
+    free(text);
+    return 0;
+  }
+  const char *end = strstr(start, "\n}\n");
+  if (end == NULL) {
+    end = start + strlen(start);
+  }
+  const char *p = start;
+  int ok = 1;
+  while (p < end) {
+    const char *ret = strstr(p, "return \"");
+    if (ret == NULL || ret >= end) {
+      break;
+    }
+    ret += 8;
+    const char *q = strchr(ret, '"');
+    if (q == NULL || q > end) {
+      break;
+    }
+    char *tok = doc_strdup_n(ret, (size_t)(q - ret));
+    if (tok == NULL || !doc_dss_add(ops, tok)) {
+      free(tok);
+      ok = 0;
+      break;
+    }
+    free(tok);
+    p = q + 1u;
+  }
+  free(text);
+  return ok;
+}
+
+static int doc_load_command_set(const char *repo, DocStrSet *cmds) {
+  char *path = doc_path_join(repo, "src/main.c");
+  if (path == NULL) {
+    return 0;
+  }
+  size_t len = 0;
+  char *text = NULL;
+  if (doc_read_file(path, &text, &len) != 0) {
+    free(path);
+    return 0;
+  }
+  free(path);
+  (void)len;
+  const char *p = text;
+  const char *needle = "strcmp(cmd, \"";
+  int ok = 1;
+  while ((p = strstr(p, needle)) != NULL) {
+    p += strlen(needle);
+    const char *q = strchr(p, '"');
+    if (q == NULL) {
+      break;
+    }
+    char *tok = doc_strdup_n(p, (size_t)(q - p));
+    if (tok == NULL || !doc_dss_add(cmds, tok)) {
+      free(tok);
+      ok = 0;
+      break;
+    }
+    free(tok);
+    p = q + 1u;
+  }
+  if (ok) {
+    ok = doc_dss_add(cmds, "help") && doc_dss_add(cmds, "version");
+  }
+  free(text);
+  return ok;
+}
+
+static int doc_load_make_targets(const char *repo, DocStrSet *targets) {
+  char *path = doc_path_join(repo, "Makefile");
+  if (path == NULL) {
+    return 0;
+  }
+  size_t len = 0;
+  char *text = NULL;
+  if (doc_read_file(path, &text, &len) != 0) {
+    free(path);
+    return 0;
+  }
+  free(path);
+  (void)len;
+  char *line = text;
+  int ok = 1;
+  while (*line != '\0' && ok) {
+    char *end = strchr(line, '\n');
+    size_t llen = end != NULL ? (size_t)(end - line) : strlen(line);
+    char *copy = doc_strdup_n(line, llen);
+    if (copy == NULL) {
+      ok = 0;
+      break;
+    }
+    char *colon = strchr(copy, ':');
+    if (colon != NULL && colon != copy) {
+      int valid = 1;
+      for (char *p = copy; p < colon; p++) {
+        if (!doc_is_code_char(*p) && *p != '-' && *p != '.' && *p != ' ') {
+          valid = 0;
+          break;
+        }
+      }
+      if (valid) {
+        char *p = copy;
+        while (p < colon) {
+          while (p < colon && (*p == ' ' || *p == '\t')) {
+            p++;
+          }
+          char *toks = p;
+          while (p < colon && *p != ' ' && *p != '\t') {
+            p++;
+          }
+          if (p > toks) {
+            char *tok = doc_strdup_n(toks, (size_t)(p - toks));
+            if (tok == NULL || !doc_dss_add(targets, tok)) {
+              free(tok);
+              ok = 0;
+              break;
+            }
+            free(tok);
+          }
+        }
+      }
+    }
+    free(copy);
+    line = end != NULL ? end + 1u : line + llen;
+  }
+  free(text);
+  return ok;
+}
+
+static int doc_is_opcode_token(const DocStrSet *ops, const char *tok) {
+  const char *dot = strchr(tok, '.');
+  if (dot == NULL || dot == tok || *tok == '\0') {
+    return 0;
+  }
+  size_t plen = (size_t)(dot - tok);
+  char prefix[32];
+  if (plen >= sizeof(prefix)) {
+    return 0;
+  }
+  memcpy(prefix, tok, plen);
+  prefix[plen] = '\0';
+  static const char *const ns[] = {
+      "push", "array", "struct", "enum", "call", "box",
+      "laddr", "lfield", "larray", "ptr", "view", "fn", "str",
+      "load", "store", NULL};
+  int known_ns = 0;
+  for (size_t i = 0; ns[i] != NULL; i++) {
+    if (strcmp(prefix, ns[i]) == 0) {
+      known_ns = 1;
+      break;
+    }
+  }
+  if (!known_ns) {
+    return 0;
+  }
+  if (strcmp(prefix, "load") == 0 || strcmp(prefix, "store") == 0) {
+    if (strcmp(dot + 1, "local") != 0 && strcmp(dot + 1, "global") != 0) {
+      return 0;
+    }
+  }
+  return doc_dss_has(ops, tok) ? 1 : -1;
+}
+
+static char *doc_strip_inline_code(const char *line, size_t len) {
+  char *out = (char *)malloc(len + 1u);
+  if (out == NULL) {
+    return NULL;
+  }
+  int in_code = 0;
+  size_t j = 0;
+  for (size_t i = 0; i < len; i++) {
+    if (line[i] == '`') {
+      in_code = !in_code;
+      out[j++] = ' ';
+    } else if (in_code) {
+      out[j++] = ' ';
+    } else {
+      out[j++] = line[i];
+    }
+  }
+  out[j] = '\0';
+  return out;
+}
+
+static int doc_path_join_link(const char *md_file, const char *target,
+                              char *out, size_t cap) {
+  if (target[0] == '/') {
+    int n = snprintf(out, cap, "%s", target);
+    return n > 0 && (size_t)n < cap;
+  }
+  char *dir = doc_dirname_copy(md_file);
+  if (dir == NULL) {
+    return 0;
+  }
+  int n;
+  if (strcmp(dir, ".") == 0) {
+    n = snprintf(out, cap, "%s", target);
+  } else if (strcmp(dir, "/") == 0) {
+    n = snprintf(out, cap, "/%s", target);
+  } else {
+    n = snprintf(out, cap, "%s/%s", dir, target);
+  }
+  free(dir);
+  return n > 0 && (size_t)n < cap;
+}
+
+static void doc_md_process_links(const char *file, const char *line,
+                                 uint32_t lineno, DocIssueList *issues,
+                                 DocCheckStats *stats,
+                                 DocStrSet *readme_targets, int is_readme) {
+  char *stripped = doc_strip_inline_code(line, strlen(line));
+  if (stripped == NULL) {
+    return;
+  }
+  const char *p = stripped;
+  while ((p = strstr(p, "](")) != NULL) {
+    p += 2;
+    while (*p == ' ' || *p == '\t') {
+      p++;
+    }
+    const char *start = p;
+    const char *end = NULL;
+    if (*p == '<') {
+      p++;
+      start = p;
+      end = strchr(p, '>');
+    } else {
+      while (*p != '\0' && *p != ')' && *p != ' ' && *p != '\t') {
+        p++;
+      }
+      end = p;
+    }
+    if (end == NULL) {
+      break;
+    }
+    char *target = doc_strdup_n(start, (size_t)(end - start));
+    if (target == NULL) {
+      break;
+    }
+    const char *q = p;
+    while (q != NULL && *q != '\0' && *q != ')') {
+      q++;
+    }
+    p = q != NULL && *q == ')' ? q + 1u : end;
+    if (target[0] == '\0' || target[0] == '#' ||
+        strncmp(target, "http://", 7) == 0 ||
+        strncmp(target, "https://", 8) == 0 ||
+        strncmp(target, "mailto:", 7) == 0) {
+      free(target);
+      continue;
+    }
+    char *hash = strchr(target, '#');
+    if (hash != NULL) {
+      *hash = '\0';
+    }
+    if (target[0] == '\0') {
+      free(target);
+      continue;
+    }
+    char dest[PATH_MAX];
+    if (!doc_path_join_link(file, target, dest, sizeof(dest))) {
+      free(target);
+      continue;
+    }
+    stats->links++;
+    struct stat st;
+    if (stat(dest, &st) != 0) {
+      doc_dci_add(issues, file, lineno, "stale-link",
+                  "markdown link target does not exist: %s", target);
+    } else if (is_readme && readme_targets != NULL) {
+      char real[PATH_MAX];
+      if (realpath(dest, real) != NULL) {
+        (void)doc_dss_add(readme_targets, real);
+      }
+    }
+    free(target);
+  }
+  free(stripped);
+}
+
+static void doc_md_check_span_token(const char *file, uint32_t lineno,
+                                    const char *tok, const char *repo,
+                                    const DocStrSet *opcodes,
+                                    const DocStrSet *commands,
+                                    const DocStrSet *make_targets,
+                                    DocIssueList *issues,
+                                    DocCheckStats *stats) {
+  if (strchr(tok, '/') == NULL && strchr(tok, '.') != NULL) {
+    int opc = doc_is_opcode_token(opcodes, tok);
+    if (opc != 0) {
+      stats->refs++;
+      if (opc < 0) {
+        doc_dci_add(issues, file, lineno, "unknown-opcode",
+                    "IR opcode reference '%s' does not exist", tok);
+      }
+    }
+  }
+  if (strncmp(tok, "scripts/", 8) == 0 && strchr(tok, '*') == NULL &&
+      strchr(tok, '<') == NULL && strchr(tok, ':') == NULL &&
+      strchr(tok, '[') == NULL && strchr(tok, ']') == NULL) {
+    char check[PATH_MAX];
+    int n = snprintf(check, sizeof(check), "%s/%s", repo, tok);
+    if (n > 0 && (size_t)n < sizeof(check)) {
+      stats->refs++;
+      struct stat st;
+      if (stat(check, &st) != 0) {
+        doc_dci_add(issues, file, lineno, "stale-tool",
+                    "referenced tool path does not exist: %s", tok);
+      }
+    }
+  }
+  if (strcmp(tok, "lang") == 0 || doc_has_suffix(tok, "/lang")) {
+    /* Command name validation is done by the span walker. */
+  }
+  (void)commands;
+  (void)make_targets;
+  (void)repo;
+  (void)issues;
+}
+
+static int doc_is_command_word(const char *tok) {
+  if (tok == NULL || tok[0] == '\0' ||
+      !(tok[0] >= 'a' && tok[0] <= 'z')) {
+    return 0;
+  }
+  for (size_t i = 0; tok[i] != '\0'; i++) {
+    char c = tok[i];
+    if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static void doc_md_scan_codes_flags(const char *file, uint32_t lineno,
+                                    const char *text, size_t len,
+                                    const DocStrSet *diags,
+                                    const DocStrSet *flags,
+                                    DocIssueList *issues,
+                                    DocCheckStats *stats,
+                                    int check_flags) {
+  for (size_t i = 0; i < len; i++) {
+    if ((text[i] == 'E' || text[i] == 'R' || text[i] == 'W') &&
+        (i == 0 || !doc_is_code_char(text[i - 1u])) &&
+        doc_is_diag_code(text + i) &&
+        (i + 5u >= len || !doc_is_code_char(text[i + 5u]))) {
+      char tok[6];
+      memcpy(tok, text + i, 5u);
+      tok[5] = '\0';
+      stats->refs++;
+      if (!doc_dss_has(diags, tok)) {
+        doc_dci_add(issues, file, lineno, "unknown-diagnostic-code",
+                    "diagnostic code %s is not registered or reserved", tok);
+      }
+      i += 4u;
+      continue;
+    }
+    if (check_flags && text[i] == '-' && i + 2u < len &&
+        text[i + 1u] == '-' && text[i + 2u] >= 'a' &&
+        text[i + 2u] <= 'z') {
+      size_t j = i + 2u;
+      while (j < len && ((text[j] >= 'a' && text[j] <= 'z') ||
+                         (text[j] >= '0' && text[j] <= '9') ||
+                         text[j] == '-')) {
+        j++;
+      }
+      size_t end = j;
+      while (end > i + 2u && text[end - 1u] == '-') {
+        end--;
+      }
+      char *tok = doc_strdup_n(text + i, end - i);
+      if (tok != NULL) {
+        stats->refs++;
+        if (!doc_dss_has(flags, tok)) {
+          doc_dci_add(issues, file, lineno, "unknown-flag",
+                      "flag %s is not used by any tool or script in the "
+                      "repository", tok);
+        }
+        free(tok);
+      }
+      i = j > i ? j - 1u : i;
+    }
+  }
+}
+
+static void doc_md_scan_line_refs(const char *file, const char *line,
+                                  uint32_t lineno, const char *repo,
+                                  const DocStrSet *diags,
+                                  const DocStrSet *flags,
+                                  const DocStrSet *opcodes,
+                                  const DocStrSet *commands,
+                                  const DocStrSet *make_targets,
+                                  DocIssueList *issues, DocCheckStats *stats,
+                                  int check_flags) {
+  size_t len = strlen(line);
+  doc_md_scan_codes_flags(file, lineno, line, len, diags, flags, issues,
+                          stats, check_flags);
+  for (size_t i = 0; i < len; i++) {
+    if (line[i] != '`') {
+      continue;
+    }
+    {
+      const char *close = strchr(line + i + 1u, '`');
+      if (close == NULL) {
+        break;
+      }
+      size_t slen = (size_t)(close - (line + i + 1u));
+      char *span = doc_strdup_n(line + i + 1u, slen);
+      if (span != NULL) {
+        size_t cap = slen / 2u + 4u;
+        char **toks = (char **)calloc(cap, sizeof(*toks));
+        if (toks != NULL) {
+          size_t nt = 0;
+          char *q = span;
+          while (*q != '\0' && nt < cap) {
+            while (*q == ' ' || *q == '\t' || *q == '\n' || *q == '\r') {
+              q++;
+            }
+            if (*q == '\0') {
+              break;
+            }
+            char *start = q;
+            while (*q != '\0' && *q != ' ' && *q != '\t' && *q != '\n' &&
+                   *q != '\r') {
+              q++;
+            }
+            if (*q != '\0') {
+              *q++ = '\0';
+            }
+            toks[nt++] = start;
+          }
+          for (size_t ti = 0; ti < nt; ti++) {
+            char *tok = toks[ti];
+            size_t tlen = strlen(tok);
+            while (tlen > 0 && (tok[tlen - 1u] == ',' ||
+                                tok[tlen - 1u] == ';' ||
+                                tok[tlen - 1u] == ')' ||
+                                tok[tlen - 1u] == ':')) {
+              tok[--tlen] = '\0';
+            }
+            while (*tok == '(' && tlen > 0) {
+              tok++;
+              tlen--;
+            }
+            if (tlen == 0) {
+              continue;
+            }
+            doc_md_check_span_token(file, lineno, tok, repo, opcodes,
+                                    commands, make_targets, issues, stats);
+            if ((strcmp(tok, "lang") == 0 || doc_has_suffix(tok, "/lang")) &&
+                ti + 1u < nt) {
+              size_t ci = ti + 1u;
+              while (ci < nt) {
+                const char *ct = toks[ci];
+                if (ct[0] == '-') {
+                  ci++;
+                  continue;
+                }
+                size_t cl = strlen(ct);
+                while (cl > 0 && (ct[cl - 1u] == ',' || ct[cl - 1u] == ';' ||
+                                  ct[cl - 1u] == ')' || ct[cl - 1u] == ':')) {
+                  cl--;
+                }
+                char cmdword[64];
+                if (cl < sizeof(cmdword) && cl > 0) {
+                  memcpy(cmdword, ct, cl);
+                  cmdword[cl] = '\0';
+                  if (doc_is_command_word(cmdword)) {
+                    stats->refs++;
+                    if (!doc_dss_has(commands, cmdword)) {
+                      doc_dci_add(issues, file, lineno, "unknown-command",
+                                  "lang command '%s' is not dispatched by main.c",
+                                  cmdword);
+                    }
+                  }
+                }
+                break;
+              }
+            }
+            if (strcmp(tok, "make") == 0 && ti + 1u < nt) {
+              size_t mi = ti + 1u;
+              while (mi < nt && toks[mi][0] == '-') {
+                mi++;
+              }
+              if (mi < nt) {
+                size_t ml = strlen(toks[mi]);
+                while (ml > 0 && (toks[mi][ml - 1u] == ',' ||
+                                  toks[mi][ml - 1u] == ';' ||
+                                  toks[mi][ml - 1u] == ')' ||
+                                  toks[mi][ml - 1u] == ':')) {
+                  ml--;
+                }
+                char target[64];
+                if (ml < sizeof(target) && ml > 0) {
+                  memcpy(target, toks[mi], ml);
+                  target[ml] = '\0';
+                  if (doc_is_command_word(target)) {
+                    stats->refs++;
+                    if (!doc_dss_has(make_targets, target)) {
+                      doc_dci_add(issues, file, lineno, "unknown-make-target",
+                                  "Make target '%s' is not defined in Makefile",
+                                  target);
+                    }
+                  }
+                }
+              }
+            }
+          }
+          free(toks);
+        }
+        free(span);
+      }
+      i = (size_t)(close - line);
+    }
+  }
+}
+
+static void doc_check_emit_issues(FILE *out, const DocCheckIssueList *issues,
+                                  const DocCheckStats *stats, int json) {
+  if (json) {
+    fputs("{\"schema_version\":1,\"command\":\"doc-check\",\"ok\":", out);
+    fputs(issues->n == 0 ? "true" : "false", out);
+    fprintf(out,
+            ",\"summary\":{\"files\":%lu,\"links\":%lu,\"references\":%lu,"
+            "\"errors\":%lu},\"diagnostics\":[",
+            (unsigned long)stats->files, (unsigned long)stats->links,
+            (unsigned long)stats->refs, (unsigned long)issues->n);
+    for (size_t i = 0; i < issues->n; i++) {
+      const DocCheckIssue *it = &issues->items[i];
+      if (i > 0) {
+        fputc(',', out);
+      }
+      fputs("{\"code\":\"E0352\",\"rule\":", out);
+      doc_json_string(out, it->rule);
+      fputs(",\"message\":", out);
+      doc_json_string(out, it->message);
+      fputs(",\"file\":", out);
+      doc_json_string(out, it->file);
+      fprintf(out, ",\"line\":%lu,\"column\":1,\"severity\":\"error\"}",
+              (unsigned long)it->line);
+    }
+    fputs("]}\n", out);
+  } else {
+    for (size_t i = 0; i < issues->n; i++) {
+      const DocCheckIssue *it = &issues->items[i];
+      fprintf(stderr, "%s:%lu: error: E0352: [%s] %s\n", it->file,
+              (unsigned long)it->line, it->rule, it->message);
+    }
+  }
+}
+
+static int doc_check_docs_tree(const char *path, int json) {
+  struct stat st;
+  if (stat(path, &st) != 0) {
+    fprintf(stderr, "lang: error: cannot read '%s': %s\n", path,
+            strerror(errno));
+    return 2;
+  }
+  char *docs_dir = NULL;
+  char *repo = NULL;
+  if (S_ISDIR(st.st_mode)) {
+    char *base = doc_basename_copy(path);
+    char *docs_readme = doc_path_join(path, "docs/README.md");
+    char *readme = doc_path_join(path, "README.md");
+    if (base != NULL && strcmp(base, "docs") == 0) {
+      docs_dir = doc_strdup(path);
+      repo = doc_dirname_copy(path);
+    } else if (docs_readme != NULL && doc_path_stat_ok(docs_readme, 0)) {
+      docs_dir = doc_path_join(path, "docs");
+      repo = doc_strdup(path);
+    } else if (readme != NULL && doc_path_stat_ok(readme, 0)) {
+      docs_dir = doc_strdup(path);
+      repo = doc_dirname_copy(path);
+    }
+    free(base);
+    free(docs_readme);
+    free(readme);
+  } else if (S_ISREG(st.st_mode)) {
+    docs_dir = doc_dirname_copy(path);
+    repo = doc_dirname_copy(docs_dir);
+  }
+  if (docs_dir == NULL || repo == NULL) {
+    free(docs_dir);
+    free(repo);
+    fprintf(stderr,
+            "lang: error: '%s' is not a docs directory or Markdown file\n",
+            path);
+    return 2;
+  }
+
+  DocIssueList issues;
+  memset(&issues, 0, sizeof(issues));
+  DocCheckStats stats;
+  memset(&stats, 0, sizeof(stats));
+  DocStrSet diags;
+  DocStrSet flags;
+  DocStrSet opcodes;
+  DocStrSet commands;
+  DocStrSet make_targets;
+  DocStrSet readme_targets;
+  memset(&diags, 0, sizeof(diags));
+  memset(&flags, 0, sizeof(flags));
+  memset(&opcodes, 0, sizeof(opcodes));
+  memset(&commands, 0, sizeof(commands));
+  memset(&make_targets, 0, sizeof(make_targets));
+  memset(&readme_targets, 0, sizeof(readme_targets));
+
+  int ok = doc_load_diag_set(repo, &diags) &&
+           doc_load_flag_refs(repo, &flags) &&
+           doc_load_opcode_set(repo, &opcodes) &&
+           doc_load_command_set(repo, &commands) &&
+           doc_load_make_targets(repo, &make_targets);
+
+  DocPathList files;
+  memset(&files, 0, sizeof(files));
+  if (ok) {
+    doc_collect_top_md(docs_dir, &files);
+    if (files.n == 0) {
+      ok = 0;
+    }
+  }
+  char *readme_path = doc_path_join(docs_dir, "README.md");
+  if (ok && readme_path != NULL && !doc_path_stat_ok(readme_path, 0)) {
+    doc_dci_add(&issues, readme_path, 1, "missing-docs-index",
+                "docs index README.md is missing");
+  }
+  for (size_t fi = 0; fi < files.n && ok; fi++) {
+    const char *file = files.items[fi];
+    size_t len = 0;
+    char *text = NULL;
+    if (doc_read_file(file, &text, &len) != 0) {
+      ok = 0;
+      break;
+    }
+    (void)len;
+    stats.files++;
+    int is_readme = readme_path != NULL && strcmp(file, readme_path) == 0;
+    int in_fence = 0;
+    char *line = text;
+    uint32_t lineno = 1;
+    while (*line != '\0') {
+      char *end = strchr(line, '\n');
+      size_t llen = end != NULL ? (size_t)(end - line) : strlen(line);
+      if (llen > 0 && line[llen - 1u] == '\r') {
+        llen--;
+      }
+      char *copy = doc_strdup_n(line, llen);
+      if (copy == NULL) {
+        ok = 0;
+        break;
+      }
+      const char *trim = copy;
+      while (*trim == ' ' || *trim == '\t') {
+        trim++;
+      }
+      if ((strncmp(trim, "```", 3) == 0) ||
+          (strncmp(trim, "~~~", 3) == 0)) {
+        in_fence = !in_fence;
+        free(copy);
+        line = end != NULL ? end + 1u : line + llen;
+        lineno++;
+        continue;
+      }
+      doc_md_scan_line_refs(file, copy, lineno, repo, &diags, &flags,
+                            &opcodes, &commands, &make_targets, &issues,
+                            &stats, 1);
+      if (!in_fence) {
+        doc_md_process_links(file, copy, lineno, &issues, &stats,
+                             &readme_targets, is_readme);
+      }
+      free(copy);
+      line = end != NULL ? end + 1u : line + llen;
+      lineno++;
+    }
+    free(text);
+  }
+  if (ok && readme_path != NULL) {
+    for (size_t fi = 0; fi < files.n; fi++) {
+      const char *file = files.items[fi];
+      if (strcmp(file, readme_path) == 0) {
+        continue;
+      }
+      char real[PATH_MAX];
+      if (realpath(file, real) != NULL &&
+          !doc_dss_has(&readme_targets, real)) {
+        doc_dci_add(&issues, readme_path, 1, "unindexed-doc",
+                    "docs index README.md does not link %s", file);
+      }
+    }
+  } else if (ok && readme_path == NULL) {
+    ok = 0;
+  }
+
+  if (!ok) {
+    fprintf(stderr, "lang: error: cannot validate docs tree '%s' (%s)\n", path,
+            repo != NULL ? repo : "unknown root");
+    doc_dci_free(&issues);
+    doc_paths_free(&files);
+    doc_dss_free(&diags);
+    doc_dss_free(&flags);
+    doc_dss_free(&opcodes);
+    doc_dss_free(&commands);
+    doc_dss_free(&make_targets);
+    doc_dss_free(&readme_targets);
+    free(readme_path);
+    free(docs_dir);
+    free(repo);
+    return 2;
+  }
+  doc_check_emit_issues(stdout, &issues, &stats, json);
+  int rc = issues.n == 0 ? 0 : 1;
+  doc_dci_free(&issues);
+  doc_paths_free(&files);
+  doc_dss_free(&diags);
+  doc_dss_free(&flags);
+  doc_dss_free(&opcodes);
+  doc_dss_free(&commands);
+  doc_dss_free(&make_targets);
+  doc_dss_free(&readme_targets);
+  free(readme_path);
+  free(docs_dir);
+  free(repo);
+  return rc;
 }
 
 static int doc_write_tree(const char *out_dir, const DocOutList *outs) {

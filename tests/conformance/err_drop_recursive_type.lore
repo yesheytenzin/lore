@@ -1,0 +1,5 @@
+// test: by-value recursive aggregate with a drop declaration is rejected
+// expect-error: E0200
+struct Node { next: Node, value: i32 }
+drop Node { print_i32(self.value); }
+fn main() -> i32 { return 0; }

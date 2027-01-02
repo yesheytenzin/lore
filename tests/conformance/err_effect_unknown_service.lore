@@ -1,0 +1,8 @@
+// expect-error: E0100
+fn bad() needs { MissingService } {
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}

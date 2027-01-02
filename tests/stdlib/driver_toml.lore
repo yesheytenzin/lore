@@ -1,4 +1,20 @@
 import std::toml;
+import std::format;
+import std::text;
+
+fn show_status(doc: str) {
+  toml::ParseResult r = toml::parse_status(doc);
+  print_bool(r.ok);
+  print_str(" ");
+  print_i32(r.code);
+  print_str(" ");
+  print_i32(r.line);
+  print_str(":");
+  print_i32(r.column);
+  print_str(" ");
+  print_i32(r.offset);
+  print_nl();
+}
 
 fn main() -> i32 {
   str doc = "# config\nname = \"lore\"\ncount = 1_000\nenabled = true\narr = [1, 2, 3]\n\n[server]\nhost = 'localhost'\nport = 8080\nmsg = \"a\\nb\\u00e9\"\n";
@@ -41,6 +57,146 @@ fn main() -> i32 {
   print_str(toml::array_strings("x", "y"));
   print_nl();
   print_i64(toml::parse_i64("-9223372036854775808"));
+  print_nl();
+
+  // Values: floats, booleans, date-times.
+  str values = "f = 1.5\ne = -2_000.5e-1\ninf = +inf\nnan = nan\nd = 1979-05-27\ndt = 1979-05-27T07:32:00Z\ndl = 1979-05-27T07:32:00\nlt = 07:32:00.999\nflag = false\n";
+  print_bool(toml::validate(values));
+  print_nl();
+  print_str(format::f64_to_str(toml::get_f64(values, "", "f")));
+  print_nl();
+  print_str(format::f64_to_str(toml::get_f64(values, "", "e")));
+  print_nl();
+  print_str(format::f64_to_str(toml::parse_f64("-inf")));
+  print_nl();
+  print_bool(toml::get_bool(values, "", "flag"));
+  print_nl();
+  print_i32(toml::datetime_kind(toml::get_raw(values, "", "dt")));
+  print_nl();
+  print_i32(toml::datetime_kind(toml::get_raw(values, "", "dl")));
+  print_nl();
+  print_i32(toml::datetime_kind(toml::get_raw(values, "", "d")));
+  print_nl();
+  print_i32(toml::datetime_kind(toml::get_raw(values, "", "lt")));
+  print_nl();
+  print_bool(toml::is_datetime("1979-02-29"));
+  print_nl();
+  print_bool(toml::is_datetime("2024-02-29"));
+  print_nl();
+  print_bool(toml::validate("x = 01.5"));
+  print_nl();
+  print_bool(toml::validate("x = 1."));
+  print_nl();
+  print_bool(toml::validate("x = 1979-13-01"));
+  print_nl();
+
+  // Inline tables and multi-line arrays.
+  str nested = "a.b = 1\n[t]\n[t.c.d]\nx = 2\narr = [\n  1, # one\n  [3, 4],\n]\ntab = { k = 3, p = { z = \"q\" } }\n";
+  print_bool(toml::validate(nested));
+  print_nl();
+  print_i64(toml::get_i64(nested, "a", "b"));
+  print_nl();
+  print_i64(toml::get_i64(nested, "t.c.d", "x"));
+  print_nl();
+  print_str(toml::get_raw(nested, "t.c.d", "arr"));
+  print_nl();
+  print_str(toml::get_raw(nested, "t.c.d", "tab"));
+  print_nl();
+  print_bool(toml::validate("p = { x = 1, y = { z = \"q\" }, a.b = true }"));
+  print_nl();
+  print_bool(toml::validate("p = { x = 1, }"));
+  print_nl();
+  print_bool(toml::validate("p = { x = 1\n}"));
+  print_nl();
+  print_bool(toml::validate("x = [1 2]"));
+  print_nl();
+  print_bool(toml::validate("x = [,]"));
+  print_nl();
+  print_bool(toml::validate("x = [1, \"a\", true, 2.5, 1979-05-27, {k=1}, [2]]"));
+  print_nl();
+
+  // Arrays of tables and indexed lookup.
+  str products = "[[products]]\nname = \"a\"\nflag = true\nscore = 1.5\n[products.meta]\nk = 1\n[[products.reviews]]\nstars = 5\n[[products]]\nname = \"b\"\n[products.meta]\nk = 2\n";
+  print_bool(toml::validate(products));
+  print_nl();
+  print_i32(toml::array_table_count(products, "products"));
+  print_nl();
+  print_i32(toml::array_table_count(products, "products.reviews"));
+  print_nl();
+  print_str(toml::get_string_at(products, "products", 1, "name"));
+  print_nl();
+  print_i64(toml::get_i64_at(products, "products.meta", 1, "k"));
+  print_nl();
+  print_i32(toml::get_i64_at(products, "products.reviews", 0, "stars") as i32);
+  print_nl();
+  print_bool(toml::get_bool_at(products, "products", 0, "flag"));
+  print_nl();
+  print_str(format::f64_to_str(toml::get_f64_at(products, "products", 0, "score")));
+  print_nl();
+  print_str(toml::get_raw_at(products, "products", 1, "name"));
+  print_nl();
+
+  // Duplicate/conflict diagnostics: stable code, line, column, offset.
+  show_status("a = 1\na = 2\n");
+  show_status("[a]\nx = 1\n[a]\ny = 2\n");
+  show_status("a = 1\na.b = 2\n");
+  show_status("a.b = 1\n[a]\nx = 2\n");
+  show_status("x = 1.\n");
+  show_status("x = \"bad\\q\"\n");
+  show_status("x = 1 2\n");
+  show_status("p = { x = 1, x = 2 }\n");
+  print_bool(toml::validate("x = [{a=1,a=2}]\n"));
+  print_nl();
+  toml::ParseResult r1 = toml::parse_status("a = 1\na = 2\n");
+  toml::ParseResult r2 = toml::parse_status("a = 1\na = 2\n");
+  print_bool(!r1.ok && r1.code == r2.code && r1.line == r2.line &&
+             r1.column == r2.column && r1.offset == r2.offset);
+  print_nl();
+
+  // Serializer round-trip with new helpers.
+  str serialized = "# generated\n";
+  serialized = text::concat(serialized, toml::entry_str("name", "lore"));
+  serialized = text::concat(serialized, toml::entry_i64("n", -7i64));
+  serialized = text::concat(serialized, toml::entry_f64("f", 3.5));
+  serialized = text::concat(serialized, toml::entry_bool("b", true));
+  serialized = text::concat(serialized, toml::entry_dotted_raw("server.host", toml::quote_string("localhost")));
+  str[2] inline_keys = ["x", "y"];
+  str[2] inline_vals = ["1", toml::quote_string("z")];
+  serialized = text::concat(serialized, toml::entry_raw("inline", toml::inline_table_entries(&inline_keys, &inline_vals, 2)));
+  serialized = text::concat(serialized, toml::entry_raw("arr", toml::array_strings_multiline("p", "q")));
+  serialized = text::concat(serialized, toml::header_array("items"));
+  serialized = text::concat(serialized, toml::entry_i64("id", 1i64));
+  serialized = text::concat(serialized, toml::header_array("items"));
+  serialized = text::concat(serialized, toml::entry_i64("id", 2i64));
+  print_bool(toml::validate(serialized));
+  print_nl();
+  print_str(toml::get_string(serialized, "", "name"));
+  print_nl();
+  print_i64(toml::get_i64(serialized, "", "n"));
+  print_nl();
+  print_str(format::f64_to_str(toml::get_f64(serialized, "", "f")));
+  print_nl();
+  print_str(toml::get_string(serialized, "server", "host"));
+  print_nl();
+  print_str(toml::get_raw(serialized, "", "inline"));
+  print_nl();
+  print_i32(toml::array_table_count(serialized, "items"));
+  print_nl();
+  print_i64(toml::get_i64_at(serialized, "items", 1, "id"));
+  print_nl();
+  print_i32(toml::section_count(serialized));
+  print_nl();
+  print_str(toml::section_at(serialized, 0));
+  print_nl();
+  print_str(toml::entry_f64("pi", 3.141592653589793));
+  print_nl();
+  print_str(toml::inline_table_empty());
+  print_nl();
+  str[1] one_key = ["a"];
+  str[1] one_val = ["1"];
+  print_str(toml::inline_table_entries(&one_key, &one_val, 1));
+  print_nl();
+  print_str(toml::header_array("t"));
   print_nl();
   return 0;
 }

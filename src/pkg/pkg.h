@@ -1,9 +1,17 @@
 /* Package manager for the Lang scaffold: manifest, lockfile, vendor, fetch,
  * and audit.
  *
- * Scope (wave 1): path dependencies only. Registry and git sources, network
- * access, and package add/remove/update are intentionally deferred; manifests
- * requesting them fail with a clear "unsupported dependency source" error.
+ * Scope: path, git, and local/file registry dependencies with SemVer
+ * resolution and content hashes, optional Ed25519 registry metadata
+ * verification (OpenSSL libcrypto), deterministic lockfile pinning, offline
+ * fetch/vendor, and add/remove/update manifest commands. Git sources support
+ * local `file://` URLs and local repository paths offline; remote URLs are only
+ * contacted by explicit fetch/update/add commands and require network opt-in.
+ * Remote registry fetch supports opt-in numeric-IPv4 `http://a.b.c.d` URLs
+ * with bounded POSIX-socket transport (no DNS/IPv6), strict HTTP parsing,
+ * timeouts, same-origin redirect restrictions, tar.gz package archives,
+ * lock/signature/hash verification, and atomic cache staging/swap; `https://`
+ * fails loudly (no TLS backend) and remote publish is refused.
  *
  * Manifest (`lang.toml`) accepted subset (strict schema, unknown keys are
  * errors):
@@ -18,6 +26,7 @@
  *
  *   [dependencies]
  *   util = { path = "../util" }     # relative path only
+ *   lib = { git = "file:///repo", branch = "main" }  # rev/tag/branch optional
  *
  * `schema_version`, `name`, `version`, `entry`, `compiler`, `features` may
  * also be placed in a `[package]` table (spec/packages.md layout); the flat
@@ -52,7 +61,11 @@
  *   tree_sha256 = "<64 hex>"
  *   dependencies = ["a", "b"]
  *
- * The root package is not listed as a package entry; every path dependency
+ * Git entries use `source = "git"`, `git = "<url>"`, `ref = "branch:main"`
+ * (or `tag:...`/`rev:...`/`head`), and `commit = "<40-hex>"` instead of
+ * `path = ...`; the locked commit is authoritative for locked builds.
+ *
+ * The root package is not listed as a package entry; every path/git dependency
  * reachable from it is. `tree_sha256` is SHA-256 over the canonical stream
  *   "lang-tree-v1\n" then, for each regular file sorted by relative path,
  *   relpath || "\0" || sha256_hex(file bytes) || "\n"
@@ -73,12 +86,42 @@ extern "C" {
 #define LANG_PKG_FAIL 1
 #define LANG_PKG_USAGE 2
 
+typedef enum {
+  LANG_PKG_DEP_PATH = 0,
+  LANG_PKG_DEP_GIT = 1,
+  LANG_PKG_DEP_REGISTRY = 2
+} LangPkgDepSource;
+
+/* Symlink policy for package trees. `reject` is the fail-closed default:
+ * any symlink encountered in a package/workspace tree is an error. `follow`
+ * follows symlinks whose canonical target remains inside the package/workspace
+ * tree, rejecting escapes, dangling links, loops, and special files. */
+#define LANG_PKG_SYMLINK_DEFAULT (-1)
+#define LANG_PKG_SYMLINK_REJECT 0
+#define LANG_PKG_SYMLINK_FOLLOW 1
+
+typedef struct {
+  /* -1 (LANG_PKG_SYMLINK_DEFAULT) uses the root/workspace manifest value
+   * (defaulting to reject); 0/1 explicitly overrides it. */
+  int symlink_policy;
+} LangPkgOptions;
+
 typedef struct {
   char *name;
-  char *path; /* normalized relative path as written in the manifest */
+  char *path; /* normalized relative path for path dependencies */
+  int source; /* LangPkgDepSource */
+  char *git;      /* git URL or local repository path for git dependencies */
+  char *git_ref_kind; /* NULL for default HEAD, or "rev"/"tag"/"branch" */
+  char *git_ref;      /* requested ref value for git dependencies */
+  char *subpath;      /* optional package subpath within git repository */
+  char *version_req;  /* SemVer requirement for registry dependencies */
+  char *registry;     /* registry name; defaults to "default" */
+  int workspace;      /* `{ workspace = true }` resolves a workspace member */
 } LangPkgDep;
 
 typedef struct {
+  int has_package; /* name/version/entry package fields present */
+  int is_workspace;
   char *name;
   char *version;
   char *entry;
@@ -89,6 +132,12 @@ typedef struct {
   size_t n_deps;
   char **keys; /* section-qualified manifest keys present, for audit */
   size_t n_keys;
+  char **workspace_members;
+  size_t n_workspace_members;
+  char **workspace_exclude;
+  size_t n_workspace_exclude;
+  int symlink_policy; /* LANG_PKG_SYMLINK_REJECT/FOLLOW */
+  int symlink_policy_set;
 } LangManifest;
 
 /* Load and validate `<dir>/lang.toml`. On success fills `out` (caller must
@@ -130,9 +179,40 @@ int lang_pkg_vendor_verify_err(const char *out_dir, char *err, size_t err_sz);
  * requires a current lockfile with `locked`). Online (offline == 0)
  * materializes verified snapshots under `<dir>/.lang/pkg/`; offline performs
  * no writes and fails with a "needs fetch" error if a dependency is missing.
- * Network/git fetching is deferred: missing path dependencies always fail.
- * JSON output has `schema_version: 1`. Returns 0/1. */
+ * Git dependencies support local `file://` URLs and local repository paths
+ * deterministically; remote URLs are only contacted by explicit fetch/update
+ * commands and pinned commits are always verified. JSON output has
+ * `schema_version: 1`. Returns 0/1. */
 int lang_pkg_fetch(const char *dir, int offline, int locked, int json);
+
+/* `lang pkg add <dir> <name> --path REL | --git URL [--rev|--tag|--branch REF]
+ * [--subpath REL]`. Updates `lang.toml` deterministically, resolves the
+ * dependency graph, and rewrites `lang.lock`. On failure the original
+ * manifest is restored. With json != 0 prints a schema_version 1 receipt.
+ * Returns 0/1. */
+int lang_pkg_add(const char *dir, const char *name, const char *path,
+                 const char *git, const char *ref_kind, const char *ref,
+                 int json);
+/* `lang pkg add <dir> <name>@<version> [--registry NAME]` /
+ * `lang pkg add <dir> <name> --version <req> [--registry NAME]`: add a
+ * registry dependency with a SemVer requirement and rewrite the lock. */
+int lang_pkg_add_registry(const char *dir, const char *name,
+                          const char *version_req, const char *registry,
+                          int json);
+/* `lang pkg publish <dir> [--registry NAME] [--key PEM] [--json]`: publish a
+ * package into a local/file:// registry at packages/<name>/<version>,
+ * updating index.toml deterministically and optionally signing it with an
+ * Ed25519 PEM key written to index.toml.sig. Remote registries are refused. */
+int lang_pkg_publish(const char *dir, const char *registry,
+                     const char *key_path, int json);
+
+/* `lang pkg remove <dir> <name> [--json]`: removes a dependency from
+ * `lang.toml`, resolves the remaining graph, and rewrites `lang.lock`. */
+int lang_pkg_remove(const char *dir, const char *name, int json);
+
+/* `lang pkg update <dir> [--json]`: re-resolves moving git refs and rewrites
+ * `lang.lock` deterministically. */
+int lang_pkg_update(const char *dir, int json);
 
 /* `lang pkg audit <dir> [--json]`: report manifest keys and dependency
  * summary. Manifest schema violations (including forbidden build/scripts/
@@ -140,10 +220,38 @@ int lang_pkg_fetch(const char *dir, int offline, int locked, int json);
  * `schema_version: 1`. */
 int lang_pkg_audit(const char *dir, int json);
 
+/* Preflight offline dependency availability for non-mutating commands
+ * (build/check/test/run): locate the enclosing package/workspace manifest and
+ * fail loudly if any git or registry dependency is absent from .lang/pkg or
+ * vendor. Never accesses the network. Returns 1 when okay (or no package
+ * context), 0 with err set when a dependency needs fetch. */
+int lang_pkg_preflight_path(const char *input_path, char *err, size_t err_sz);
+
+/* Workspace member discovery for callers such as the compiler driver.
+ * When `dir` is a workspace root or a member of an enclosing workspace,
+ * returns the canonical workspace root, whether `dir` is a workspace root
+ * (`out_is_workspace_root` if non-NULL), and the discovered member packages
+ * (including the root package as "." when the workspace root has a [package]
+ * table). For an ordinary non-workspace package `*out_members` is NULL and
+ * `*out_n_members` is 0. Release with lang_pkg_workspace_info_free(). */
+typedef struct {
+  char *name;
+  char *rel_path;
+  char *abs_path;
+} LangPkgMember;
+
+int lang_pkg_workspace_info(const char *dir, char **out_root,
+                            int *out_is_workspace_root,
+                            LangPkgMember **out_members, size_t *out_n_members,
+                            char *err, size_t err_sz);
+void lang_pkg_workspace_info_free(char *root, LangPkgMember *members,
+                                  size_t n_members);
+
 /* CLI helper usable by src/main.c (optional integration):
  *   lang_pkg_cli(argc, argv) where argv[0] is the subcommand ("tree", "lock",
- *   "vendor", "fetch", "audit") followed by `<dir>` and flags. Parses
- *   --json, --check, --offline, --locked, --out DIR. Returns 0/1/2. */
+ *   "vendor", "fetch", "audit", "add", "remove", "update", "publish")
+ *   followed by
+ *   `<dir>` and flags. Returns 0/1/2. */
 int lang_pkg_cli(int argc, char **argv);
 
 #ifdef __cplusplus

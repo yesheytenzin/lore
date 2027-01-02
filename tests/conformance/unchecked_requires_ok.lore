@@ -1,4 +1,5 @@
 // test: unchecked reason plus requires precondition (both forms) succeeds
+// expect-exit: 0
 fn main() -> i32 {
   i32 ok = 0;
   unchecked "precondition holds" requires 1 == 1 {

@@ -233,6 +233,7 @@ def build_harness(tmp: Path) -> Path:
     sources = [
         str(REPO / "tests/build/test_llvm_pipeline.c"),
         str(REPO / "src/build/llvm_pipeline.c"),
+        str(REPO / "src/build/build_cache.c"),
         str(REPO / "src/codegen/emit_llvm.c"),
     ]
     sources += sorted(glob.glob(str(REPO / "src/frontend/*.c")))
@@ -631,6 +632,46 @@ def test_real_build(harness_exe: Path, tmp: Path, clang: str | None) -> None:
     if mod_out.read_bytes() != out1.read_bytes():
         fail("module build differs from source path build")
     run_program(mod_out)
+
+    # View runtime traps (ownership is bypassed by the build API harness):
+    # mutation through a read-only view and dangling stack/Box views trap.
+    for name, text, code in (
+        ("view_ro",
+         "fn main() -> i32 {\n"
+         "  i32 x = 1;\n"
+         "  view i32 v = &x;\n"
+         "  *v = 2;\n"
+         "  return 0;\n"
+         "}\n", "R0008"),
+        ("view_dangle",
+         "fn bad() -> view i32 {\n"
+         "  i32 x = 1;\n"
+         "  return &x;\n"
+         "}\n"
+         "fn main() -> i32 {\n"
+         "  view i32 v = bad();\n"
+         "  print_i32(*v);\n"
+         "  return 0;\n"
+         "}\n", "R0007"),
+        ("view_box",
+         "fn main() -> i32 {\n"
+         "  Box[i32] b = box(7);\n"
+         "  view i32 v = &*b;\n"
+         "  box_free(b);\n"
+         "  print_i32(*v);\n"
+         "  return 0;\n"
+         "}\n", "R0007"),
+    ):
+        vsrc = tmp / f"{name}.lore"
+        vsrc.write_text(text)
+        vout = tmp / name
+        harness(harness_exe,
+                ["build", str(vsrc), str(vout), "--opt=2", "--json"])
+        vres = subprocess.run([str(vout)], text=True, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=20)
+        expect(vres.returncode == 101 and code in vres.stderr,
+               f"{name}: expected rc 101 + {code}, got rc={vres.returncode} "
+               f"stderr={vres.stderr!r}")
 
     # Textual LLVM IR input via AUTO detection and explicit --input=ir.
     ll_path = tmp / "prog.ll"
@@ -1313,11 +1354,13 @@ def test_target_fake(harness_exe: Path, tmp: Path) -> None:
     env.pop("LANG_LLVM_RUNTIME", None)
     env["FAKE_CLANG_LOG"] = str(log_path)
     env["LANG_LLVM_LLD"] = str(fake_lld)
+    sysroot = tmp / "target_sysroot"
+    sysroot.mkdir()
     out = tmp / "target_arm64_out"
     _, rep = harness(
         harness_exe,
         ["build", str(src), str(out), "--opt=2", "--target=aarch64",
-         f"--clang={fake_clang}", "--json"],
+         f"--clang={fake_clang}", f"--sysroot={sysroot}", "--json"],
         env=env,
     )
     check_report(rep, {
@@ -1328,6 +1371,10 @@ def test_target_fake(harness_exe: Path, tmp: Path) -> None:
     invocations = read_invocations(log_path)
     expect(len(invocations) == 3,
            f"expected 3 arm64 clang invocations, got {invocations}")
+    sysflag = f"--sysroot={sysroot}"
+    for invocation in invocations:
+        expect(sysflag in invocation,
+               f"sysroot flag missing from clang invocation: {invocation}")
     asm_calls = runtime_asm_invocations(invocations)
     expect(len(asm_calls) == 2,
            f"expected runtime + startup assembly, got {asm_calls}")

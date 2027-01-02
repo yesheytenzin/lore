@@ -89,3 +89,338 @@ pub fn is_err(r: ResultI32) -> bool {
   }
   return true;
 }
+
+// ---- generic Option[T] combinators --------------------------------------
+//
+// These helpers operate on the generic `Option[T]` directly.  Callback
+// combinators take non-capturing function values (`fn(T) -> U`, etc.); the
+// callback payload/result types may be Copy scalars/str or owning aggregates
+// (e.g. nested `Option`/`Result` values).  Closures/captures remain
+// unsupported and are rejected by the frontend with E0001/E0200.
+
+extern "lang" fn assert(cond: bool);
+
+/// True when `o` is `Some`.
+pub fn option_is_some[T](o: Option[T]) -> bool {
+  match o {
+    Option::Some(_) => { return true; },
+    Option::None => { return false; },
+  }
+  return false;
+}
+
+/// True when `o` is `None`.
+pub fn option_is_none[T](o: Option[T]) -> bool {
+  match o {
+    Option::Some(_) => { return false; },
+    Option::None => { return true; },
+  }
+  return true;
+}
+
+/// Payload of `Some`, or `fallback` for `None`.
+pub fn option_unwrap_or[T](move o: Option[T], move fallback: T) -> T {
+  match o {
+    Option::Some(v) => { return v; },
+    Option::None => { return fallback; },
+  }
+  return fallback;
+}
+
+/// Assert `o` is `Some` and return its payload; otherwise fails the test
+/// assertion (the `fallback` is only returned if the abort path is bypassed).
+pub fn option_expect[T](move o: Option[T], move fallback: T) -> T {
+  match o {
+    Option::Some(v) => { return v; },
+    Option::None => { assert(false); return fallback; },
+  }
+  return fallback;
+}
+
+/// `o` when it is `Some`, otherwise `other`.
+pub fn option_or[T](move o: Option[T], move other: Option[T]) -> Option[T] {
+  match o {
+    Option::Some(v) => { return Option::Some(move v); },
+    Option::None => { return other; },
+  }
+  return other;
+}
+
+/// `other` when `o` is `Some`, otherwise `None`.
+pub fn option_and[T](move o: Option[T], move other: Option[T]) -> Option[T] {
+  match o {
+    Option::Some(_) => { return other; },
+    Option::None => { return Option::None; },
+  }
+  return Option::None;
+}
+
+/// Convert `Some(v)` to `Ok(v)` and `None` to `Err(err)`.
+pub fn option_ok_or[T, E](move o: Option[T], move err: E) -> Result[T, E] {
+  match o {
+    Option::Some(v) => { return Result::Ok(move v); },
+    Option::None => { return Result::Err(err); },
+  }
+  return Result::Err(err);
+}
+
+/// Apply `f` to the payload of `Some`, leaving `None` unchanged.
+pub fn option_map[T, U](move o: Option[T], f: fn(T) -> U) -> Option[U] {
+  match o {
+    Option::Some(v) => { return Option::Some(f(v)); },
+    Option::None => { return Option::None; },
+  }
+  return Option::None;
+}
+
+/// Apply `f` to `Some` payload or return `fallback` for `None`.
+pub fn option_map_or[T, U](move o: Option[T], move fallback: U,
+                           f: fn(T) -> U) -> U {
+  match o {
+    Option::Some(v) => { return f(v); },
+    Option::None => { return fallback; },
+  }
+  return fallback;
+}
+
+/// Chain an `Option`-returning callback over `Some`; `None` short-circuits.
+pub fn option_and_then[T, U](move o: Option[T], f: fn(T) -> Option[U]) ->
+    Option[U] {
+  match o {
+    Option::Some(v) => { return f(v); },
+    Option::None => { return Option::None; },
+  }
+  return Option::None;
+}
+
+/// Return `o` when it is `Some`, otherwise evaluate `f` to produce an Option.
+pub fn option_or_else[T](move o: Option[T], f: fn() -> Option[T]) -> Option[T] {
+  match o {
+    Option::Some(v) => { return Option::Some(move v); },
+    Option::None => {},
+  }
+  return f();
+}
+
+/// Keep `Some(v)` only when `pred(v)` is true; otherwise return `None`.
+pub fn option_filter[T](move o: Option[T], pred: fn(T) -> bool) -> Option[T] {
+  match o {
+    Option::Some(v) => {
+      if pred(v) { return Option::Some(move v); }
+      return Option::None;
+    },
+    Option::None => { return Option::None; },
+  }
+  return Option::None;
+}
+
+/// Flatten a nested `Option[Option[T]]`.
+pub fn option_flatten[T](move o: Option[Option[T]]) -> Option[T] {
+  match o {
+    Option::Some(inner) => { return move inner; },
+    Option::None => { return Option::None; },
+  }
+  return Option::None;
+}
+
+/// Convert `Some(v)` to `Ok(v)` and `None` to `Err(f())`.
+pub fn option_ok_or_else[T, E](move o: Option[T], f: fn() -> E) ->
+    Result[T, E] {
+  match o {
+    Option::Some(v) => { return Result::Ok(move v); },
+    Option::None => {},
+  }
+  return Result::Err(f());
+}
+
+// ---- generic Result[T, E] combinators -----------------------------------
+
+/// True when `r` is `Ok`.
+pub fn result_is_ok[T, E](r: Result[T, E]) -> bool {
+  match r {
+    Result::Ok(_) => { return true; },
+    Result::Err(_) => { return false; },
+  }
+  return false;
+}
+
+/// True when `r` is `Err`.
+pub fn result_is_err[T, E](r: Result[T, E]) -> bool {
+  match r {
+    Result::Ok(_) => { return false; },
+    Result::Err(_) => { return true; },
+  }
+  return true;
+}
+
+/// Payload of `Ok`, or `fallback` for `Err`.
+pub fn result_unwrap_or[T, E](move r: Result[T, E], move fallback: T) -> T {
+  match r {
+    Result::Ok(v) => { return v; },
+    Result::Err(_) => { return fallback; },
+  }
+  return fallback;
+}
+
+/// Error payload of `Err`, or `fallback` for `Ok`.
+pub fn result_unwrap_err_or[T, E](move r: Result[T, E], move fallback: E) -> E {
+  match r {
+    Result::Ok(_) => { return fallback; },
+    Result::Err(e) => { return e; },
+  }
+  return fallback;
+}
+
+/// Assert `r` is `Ok` and return its payload; otherwise fails the test
+/// assertion (the `fallback` is only returned if the abort path is bypassed).
+pub fn result_expect_ok[T, E](move r: Result[T, E], move fallback: T) -> T {
+  match r {
+    Result::Ok(v) => { return v; },
+    Result::Err(_) => { assert(false); return fallback; },
+  }
+  return fallback;
+}
+
+/// Assert `r` is `Err` and return its error; otherwise fails the test
+/// assertion (the `fallback` is only returned if the abort path is bypassed).
+pub fn result_expect_err[T, E](move r: Result[T, E], move fallback: E) -> E {
+  match r {
+    Result::Ok(_) => { assert(false); return fallback; },
+    Result::Err(e) => { return e; },
+  }
+  return fallback;
+}
+
+/// `Ok` payload as `Option[T]`; `Err` becomes `None`.
+pub fn result_ok[T, E](move r: Result[T, E]) -> Option[T] {
+  match r {
+    Result::Ok(v) => { return Option::Some(move v); },
+    Result::Err(_) => { return Option::None; },
+  }
+  return Option::None;
+}
+
+/// `Err` payload as `Option[E]`; `Ok` becomes `None`.
+pub fn result_err[T, E](move r: Result[T, E]) -> Option[E] {
+  match r {
+    Result::Ok(_) => { return Option::None; },
+    Result::Err(e) => { return Option::Some(move e); },
+  }
+  return Option::None;
+}
+
+/// `r` when it is `Ok`, otherwise `fallback`.
+pub fn result_or[T, E](move r: Result[T, E], move fallback: Result[T, E]) -> Result[T, E] {
+  match r {
+    Result::Ok(v) => { return Result::Ok(move v); },
+    Result::Err(_) => { return fallback; },
+  }
+  return fallback;
+}
+
+/// `next` when `r` is `Ok`, otherwise the original `Err`.
+pub fn result_and[T, E, U](move r: Result[T, E], move next: Result[U, E]) ->
+    Result[U, E] {
+  match r {
+    Result::Ok(_) => { return next; },
+    Result::Err(e) => { return Result::Err(move e); },
+  }
+  return next;
+}
+
+/// Apply `f` to the `Ok` payload, leaving `Err` unchanged.
+pub fn result_map[T, E, U](move r: Result[T, E], f: fn(T) -> U) ->
+    Result[U, E] {
+  match r {
+    Result::Ok(v) => { return Result::Ok(f(v)); },
+    Result::Err(e) => { return Result::Err(move e); },
+  }
+}
+
+/// Apply `f` to the `Err` payload, leaving `Ok` unchanged.
+pub fn result_map_err[T, E, F](move r: Result[T, E], f: fn(E) -> F) ->
+    Result[T, F] {
+  match r {
+    Result::Ok(v) => { return Result::Ok(move v); },
+    Result::Err(e) => { return Result::Err(f(e)); },
+  }
+}
+
+/// Chain a `Result`-returning callback over `Ok`; `Err` short-circuits.
+pub fn result_and_then[T, E, U](move r: Result[T, E],
+                                f: fn(T) -> Result[U, E]) ->
+    Result[U, E] {
+  match r {
+    Result::Ok(v) => { return f(v); },
+    Result::Err(e) => { return Result::Err(move e); },
+  }
+}
+
+/// Return `r` when it is `Ok`, otherwise evaluate `f` to produce a Result.
+pub fn result_or_else[T, E, F](move r: Result[T, E],
+                               f: fn(E) -> Result[T, F]) ->
+    Result[T, F] {
+  match r {
+    Result::Ok(v) => { return Result::Ok(move v); },
+    Result::Err(e) => { return f(e); },
+  }
+}
+
+/// Apply `f` to the `Ok` payload, or return `fallback` for `Err`.
+pub fn result_map_or[T, E, U](move r: Result[T, E], move fallback: U,
+                              f: fn(T) -> U) -> U {
+  match r {
+    Result::Ok(v) => { return f(v); },
+    Result::Err(_) => { return fallback; },
+  }
+  return fallback;
+}
+
+/// Extract the `Ok` payload, or evaluate `f` on the `Err` payload.
+pub fn result_unwrap_or_else[T, E](move r: Result[T, E], f: fn(E) -> T) -> T {
+  match r {
+    Result::Ok(v) => { return move v; },
+    Result::Err(e) => { return f(e); },
+  }
+}
+
+/// Extract the `Err` payload, or evaluate `f` on the `Ok` payload.
+pub fn result_unwrap_err_or_else[T, E](move r: Result[T, E],
+                                       f: fn(T) -> E) -> E {
+  match r {
+    Result::Ok(v) => { return f(v); },
+    Result::Err(e) => { return move e; },
+  }
+}
+
+// ---- concrete OptionI32 / ResultI32 extraction helpers -------------------
+
+/// Payload of `OptionI32::Some`, or `fallback` for `None`.
+pub fn unwrap_or_i32(o: OptionI32, fallback: i32) -> i32 {
+  match o {
+    OptionI32::Some(v) => { return v; },
+    OptionI32::None => { return fallback; },
+  }
+  return fallback;
+}
+
+
+/// Payload of `ResultI32::Ok`, or `fallback` for `Err`.
+pub fn unwrap_or_result_i32(r: ResultI32, fallback: i32) -> i32 {
+  match r {
+    ResultI32::Ok(v) => { return v; },
+    ResultI32::Err(_) => { return fallback; },
+  }
+  return fallback;
+}
+
+
+
+/// `ResultI32::Ok` payload as `OptionI32`.
+pub fn ok_i32(r: ResultI32) -> OptionI32 {
+  match r {
+    ResultI32::Ok(v) => { return OptionI32::Some(v); },
+    ResultI32::Err(_) => { return OptionI32::None; },
+  }
+  return OptionI32::None;
+}

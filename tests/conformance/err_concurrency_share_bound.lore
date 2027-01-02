@@ -1,0 +1,9 @@
+// test: instantiating a Share-bounded generic with a non-Share Task is rejected
+// expect-error: E0200
+fn noop() -> i32 { return 1; }
+fn need[T: Share](x: T) -> i32 { return 0; }
+fn main() -> i32 {
+  Task[i32] t = spawn noop();
+  i32 r = need[Task[i32]](t);
+  return r;
+}

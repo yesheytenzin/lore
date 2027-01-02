@@ -1,14 +1,17 @@
 // expect: ok
+service Clock {}
+service File {}
+
 fn helper() needs {
     Clock,
-    fs::File}
+    File}
 {
     return;
 }
 
 fn wrapper() provide {
     Clock,
-    fs::File}
+    File}
 {
     helper();
     return;
@@ -16,7 +19,7 @@ fn wrapper() provide {
 
 fn forwards() needs {
     Clock,
-    fs::File}
+    File}
 {
     helper();
     return;

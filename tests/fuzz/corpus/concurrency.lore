@@ -1,0 +1,9 @@
+fn main() -> i32 {
+  chan[i64] ch = chan_new[i64](1);
+  print_bool(chan_send(ch, 9));
+  print_nl();
+  i64 v = chan_recv(ch);
+  print_i64(v);
+  print_nl();
+  return 0;
+}

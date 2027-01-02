@@ -1,0 +1,200 @@
+import std::proptest;
+import std::format;
+import std::prelude;
+import std::encoding;
+
+fn print_option(o: prelude::OptionI32) {
+  if prelude::is_some(o) {
+    print_str("some:");
+    print_i32(prelude::unwrap_or_i32(o, 0));
+  } else {
+    print_str("none");
+  }
+}
+
+fn main() -> i32 {
+  proptest::Strategy sb = proptest::strategy_bool();
+  proptest::Strategy sbyte = proptest::strategy_byte();
+  proptest::Strategy ssmall = proptest::strategy_small_int();
+  proptest::Strategy srange = proptest::strategy_range_i32(10, 3);
+  proptest::Strategy sascii = proptest::strategy_ascii_str(2, 4);
+  proptest::Strategy sbytes = proptest::strategy_bytes(-3, 2);
+  proptest::Strategy sopt = proptest::strategy_option_i32(7, 2);
+  print_str(proptest::strategy_encode(sb));
+  print_nl();
+  print_str(proptest::strategy_encode(sbyte));
+  print_nl();
+  print_str(proptest::strategy_encode(ssmall));
+  print_nl();
+  print_str(proptest::strategy_encode(srange));
+  print_nl();
+  print_str(proptest::strategy_encode(sascii));
+  print_nl();
+  print_str(proptest::strategy_encode(sbytes));
+  print_nl();
+  print_str(proptest::strategy_encode(sopt));
+  print_nl();
+  str[3] kind_parts = [format::i32_to_str(proptest::strategy_kind_code(proptest::strategy_kind(sb))), "/", proptest::strategy_kind_name(proptest::strategy_kind(sb))];
+  print_str(format::concat_slice(&kind_parts, 3));
+  print_nl();
+  print_str(proptest::strategy_kind_name(proptest::strategy_kind_from_code(99)));
+  print_nl();
+  print_bool(proptest::strategy_generate_bool(sb, 42u64, 0));
+  print_nl();
+  print_i32(proptest::strategy_generate_i32(ssmall, 7u64, 3));
+  print_nl();
+  print_i32(proptest::strategy_generate_i32(sbyte, 9u64, 2));
+  print_nl();
+  print_i32(proptest::strategy_generate_i32(sb, 11u64, 4));
+  print_nl();
+  print_str(format::u32_to_str(
+      proptest::strategy_generate_byte(sbyte, 11u64, 4) as u32));
+  print_nl();
+  str ascii = proptest::strategy_generate_str(sascii, 9u64, 3);
+  print_i32(str_len(ascii) as i32);
+  print_nl();
+  print_str(ascii);
+  print_nl();
+  str raw = proptest::strategy_generate_str(sbytes, 5u64, 1);
+  print_i32(str_len(raw) as i32);
+  print_nl();
+  print_str(encoding::hex_encode(raw));
+  print_nl();
+  i32 oi = 0;
+  while oi < 8 {
+    print_option(proptest::strategy_generate_option_i32(sopt, 17u64, oi));
+    print_str(",");
+    oi = oi + 1;
+  }
+  print_nl();
+
+  proptest::Exhaustive eb = proptest::exhaust_bool();
+  print_i32(proptest::exhaust_count(eb));
+  print_str(":");
+  while !proptest::exhaust_done(eb) {
+    if proptest::exhaust_value_bool(eb) { print_str("T"); } else { print_str("F"); }
+    eb = proptest::exhaust_next(eb);
+  }
+  print_nl();
+  proptest::Exhaustive eby = proptest::exhaust_byte(3);
+  while !proptest::exhaust_done(eby) {
+    print_u32(proptest::exhaust_value_byte(eby) as u32);
+    print_str(",");
+    eby = proptest::exhaust_next(eby);
+  }
+  print_str("/done=");
+  print_bool(proptest::exhaust_done(eby));
+  print_nl();
+  proptest::Exhaustive er = proptest::exhaust_range_i32(-2, 2, 10);
+  print_i32(proptest::exhaust_count(er));
+  print_str(":");
+  while !proptest::exhaust_done(er) {
+    print_i32(proptest::exhaust_value_i32(er));
+    print_str(",");
+    er = proptest::exhaust_next(er);
+  }
+  print_nl();
+  proptest::Exhaustive er2 = proptest::exhaust_range_i32(7, 3, 10);
+  print_bool(proptest::exhaust_done(er2));
+  print_str("/");
+  print_i32(proptest::exhaust_count(er2));
+  print_nl();
+  proptest::Exhaustive eo = proptest::exhaust_option_i32(7, 9, 10);
+  print_i32(proptest::exhaust_count(eo));
+  print_str(":");
+  while !proptest::exhaust_done(eo) {
+    print_option(proptest::exhaust_value_option_i32(eo));
+    print_str(",");
+    eo = proptest::exhaust_next(eo);
+  }
+  print_nl();
+  proptest::Exhaustive es = proptest::exhaust_ascii_str(2, 100);
+  print_i32(proptest::exhaust_count(es));
+  print_str(":");
+  while !proptest::exhaust_done(es) {
+    print_str(proptest::exhaust_value_str(es));
+    print_str(",");
+    es = proptest::exhaust_next(es);
+  }
+  print_nl();
+  proptest::Exhaustive es5 = proptest::exhaust_ascii_str(2, 5);
+  print_i32(proptest::exhaust_count(es5));
+  es5 = proptest::exhaust_next(proptest::exhaust_next(es5));
+  es5 = proptest::exhaust_reset(es5);
+  print_i32(proptest::exhaust_index(es5));
+  print_nl();
+
+  print_bool(proptest::shrink_bool(true));
+  print_nl();
+  print_u32(proptest::shrink_byte(100u8) as u32);
+  print_nl();
+  print_str(proptest::shrink_str("abcdef"));
+  print_nl();
+  print_i32(str_len(proptest::shrink_str("a")) as i32);
+  print_nl();
+  print_bool(prelude::is_some(
+      proptest::shrink_option_i32(prelude::OptionI32::Some(5))));
+  print_nl();
+
+  proptest::FailureReport f0 = proptest::failure_ok();
+  print_bool(proptest::failure_failed(f0));
+  print_str("/");
+  print_i32(proptest::failure_code(f0));
+  print_nl();
+  proptest::FailureReport f1 =
+      proptest::check_range_i32(5, -2, 4, 42u64, 3, "input.x");
+  print_bool(proptest::failure_failed(f1));
+  print_str("/");
+  print_i32(proptest::failure_code(f1));
+  print_str("/");
+  print_u64(proptest::failure_seed(f1));
+  print_str("/");
+  print_i32(proptest::failure_sample_index(f1));
+  print_str("/");
+  print_str(proptest::failure_path(f1));
+  print_str("/");
+  print_str(format::i64_to_str(proptest::failure_value(f1)));
+  print_str("/");
+  print_str(proptest::failure_detail(f1));
+  print_nl();
+  proptest::ShrinkRun sr = proptest::shrink_begin_i64(100i64);
+  while !proptest::shrink_done(sr) {
+    i64 c = proptest::shrink_candidate_i64(sr);
+    sr = proptest::shrink_step(sr, c >= 5i64);
+  }
+  f1 = proptest::failure_attach_shrink(f1, sr);
+  print_str(format::i64_to_str(proptest::failure_shrunk(f1)));
+  print_str("/");
+  print_i32(proptest::failure_shrink_steps(f1));
+  print_nl();
+  print_str(proptest::failure_summary(f1));
+  print_nl();
+  proptest::FailureReport f2 =
+      proptest::check_range_i32(2, -2, 4, 42u64, 1, "input.y");
+  print_bool(proptest::failure_failed(f2));
+  print_str("/");
+  print_str(format::i64_to_str(proptest::failure_value(f2)));
+  print_nl();
+  proptest::assert_failure_ok(f2);
+  i32[3] xs = [1, 2, 9];
+  proptest::FailureReport f3 =
+      proptest::check_bounds_i32_slice(&xs, 3, 0, 5, 7u64, 2, "xs");
+  print_str(proptest::failure_summary(f3));
+  print_nl();
+  i32[3] ys = [1, 3, 2];
+  proptest::FailureReport f4 =
+      proptest::check_monotonic_i32_slice(&ys, 3, 8u64, 1, "ys");
+  print_bool(proptest::failure_failed(f4));
+  print_str("/");
+  print_i32(proptest::failure_code(f4));
+  print_str("/");
+  print_str(format::i64_to_str(proptest::failure_value(f4)));
+  print_nl();
+  i32[3] zs = [1, 2, 3];
+  print_bool(proptest::failure_failed(
+      proptest::check_monotonic_i32_slice(&zs, 3, 8u64, 0, "zs")));
+  print_bool(proptest::failure_failed(
+      proptest::check_monotonic_i32_slice(&zs, -1, 8u64, 0, "zs")));
+  print_nl();
+  return 0;
+}

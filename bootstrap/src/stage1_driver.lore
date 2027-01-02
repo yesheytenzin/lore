@@ -1,0 +1,283 @@
+// Lore-written stage1 artifact driver.
+//
+// This program is compiled by the Lore-written stage0 frontend/lowerer and the
+// Lore-written backend_x64 (stage0 `ir` -> backend_x64 ELF) and then executed
+// by the independent Python x86-64 emulator with an offline virtual file
+// table.  It consumes stage0 artifacts (canonical AST JSON, bootstrap IR JSON,
+// and backend_x64 ELF bytes) and checks their canonical envelopes/structural
+// invariants plus deterministic byte fixpoint equality, printing stable
+// summaries.  Unsupported arguments/constructs fail loudly.
+//
+// Modes:
+//   ast <ast.json>                 canonical AST envelope + JSON byte-syntax check
+//   ir <ir.json>                   canonical IR envelope + JSON byte-syntax check
+//   fixpoint <kind> <a> <b>        byte-identical canonical artifact check
+
+import std::encoding;
+
+global g_fail: bool = false;
+global g_errmsg: str = "";
+
+fn set_fail(msg: str) {
+  if !g_fail {
+    g_fail = true;
+    g_errmsg = msg;
+  }
+}
+
+fn fail_now(msg: str) -> i32 {
+  set_fail(msg);
+  eprint_str("stage1: error: ");
+  eprint_str(g_errmsg);
+  eprint_nl();
+  return 1;
+}
+
+fn usage() {
+  eprint_str("usage: stage1_driver <ast|ir> <file> | fixpoint <kind> <a> <b>\n");
+}
+
+fn dec_str(x: i32) -> str {
+  if x == 0 {
+    return "0";
+  }
+  i32 v = x;
+  bool neg = false;
+  if v < 0 {
+    neg = true;
+    v = 0 - v;
+  }
+  str digits = "";
+  while v > 0 {
+    i32 d = v % 10;
+    digits = str_concat(encoding::byte_to_str((48 + d) as u8), digits);
+    v = v / 10;
+  }
+  if neg {
+    return str_concat("-", digits);
+  }
+  return digits;
+}
+
+fn starts_with(s: str, p: str) -> bool {
+  usize n = str_len(s);
+  usize m = str_len(p);
+  if m > n {
+    return false;
+  }
+  usize i = 0usize;
+  while i < m {
+    if s[i] != p[i] {
+      return false;
+    }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn ends_with(s: str, p: str) -> bool {
+  usize n = str_len(s);
+  usize m = str_len(p);
+  if m > n {
+    return false;
+  }
+  usize base = n - m;
+  usize i = 0usize;
+  while i < m {
+    if s[base + i] != p[i] {
+      return false;
+    }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn json_ok(s: str) -> bool {
+  usize n = str_len(s);
+  if n == 0usize {
+    return false;
+  }
+  usize i = 0usize;
+  i32 curly = 0;
+  i32 square = 0;
+  bool in_str = false;
+  bool esc = false;
+  while i < n {
+    u8 c = s[i];
+    if in_str {
+      if esc {
+        esc = false;
+      } else if c == 92u8 {
+        esc = true;
+      } else if c == 34u8 {
+        in_str = false;
+      } else if c < 32u8 {
+        return false;
+      }
+    } else if c == 34u8 {
+      in_str = true;
+    } else if c == 123u8 {
+      curly = curly + 1;
+    } else if c == 125u8 {
+      curly = curly - 1;
+      if curly < 0 {
+        return false;
+      }
+    } else if c == 91u8 {
+      square = square + 1;
+    } else if c == 93u8 {
+      square = square - 1;
+      if square < 0 {
+        return false;
+      }
+    } else if c == 32u8 {
+      return false;
+    } else if c == 9u8 {
+      return false;
+    } else if c == 13u8 {
+      return false;
+    } else if c == 10u8 {
+      if i + 1usize != n {
+        return false;
+      }
+    } else if c < 33u8 {
+      return false;
+    } else if c > 126u8 {
+      return false;
+    }
+    i = i + 1usize;
+  }
+  if in_str {
+    return false;
+  }
+  if esc {
+    return false;
+  }
+  if curly != 0 {
+    return false;
+  }
+  if square != 0 {
+    return false;
+  }
+  return true;
+}
+
+fn load_file(path: str) -> str {
+  if !os_file_exists(path) {
+    set_fail(str_concat("file not found: ", path));
+    return "";
+  }
+  i64 sz = os_file_size(path);
+  if sz < 0i64 {
+    set_fail(str_concat("cannot size file: ", path));
+    return "";
+  }
+  if sz > 262144i64 {
+    set_fail(str_concat("file exceeds 262144-byte stage1 read limit: ", path));
+    return "";
+  }
+  str s = os_file_read(path);
+  if (str_len(s) as i64) != sz {
+    set_fail(str_concat("short read: ", path));
+    return "";
+  }
+  return s;
+}
+
+fn check_ast(path: str) -> i32 {
+  str s = load_file(path);
+  if g_fail {
+    return fail_now(g_errmsg);
+  }
+  if !starts_with(s, "{\"schema_version\":1,\"items\":[") {
+    return fail_now("ast canonical envelope prefix mismatch");
+  }
+  if !ends_with(s, "]}\n") {
+    return fail_now("ast canonical envelope suffix mismatch");
+  }
+  if !json_ok(s) {
+    return fail_now("ast is not canonical JSON");
+  }
+  i32 n = str_len(s) as i32;
+  print_str("ast-ok bytes=");
+  print_str(dec_str(n));
+  print_nl();
+  return 0;
+}
+
+fn check_ir(path: str) -> i32 {
+  str s = load_file(path);
+  if g_fail {
+    return fail_now(g_errmsg);
+  }
+  if !starts_with(s, "{\"schema_version\":1,\"kind\":\"bootstrap-ir\",\"items\":[") {
+    return fail_now("ir canonical envelope prefix mismatch");
+  }
+  if !ends_with(s, "]}\n") {
+    return fail_now("ir canonical envelope suffix mismatch");
+  }
+  if !json_ok(s) {
+    return fail_now("ir is not canonical JSON");
+  }
+  i32 n = str_len(s) as i32;
+  print_str("ir-ok bytes=");
+  print_str(dec_str(n));
+  print_nl();
+  return 0;
+}
+
+fn check_fixpoint(kind: str, a_path: str, b_path: str) -> i32 {
+  str a = load_file(a_path);
+  if g_fail {
+    return fail_now(g_errmsg);
+  }
+  str b = load_file(b_path);
+  if g_fail {
+    return fail_now(g_errmsg);
+  }
+  if str_len(a) != str_len(b) {
+    return fail_now(str_concat("fixpoint mismatch for kind ", kind));
+  }
+  if a != b {
+    return fail_now(str_concat("fixpoint mismatch for kind ", kind));
+  }
+  i32 n = str_len(a) as i32;
+  print_str("fixpoint-ok kind=");
+  print_str(kind);
+  print_str(" bytes=");
+  print_str(dec_str(n));
+  print_nl();
+  return 0;
+}
+
+fn main() -> i32 {
+  i32 argc = os_args_count();
+  if argc < 2 {
+    usage();
+    return 2;
+  }
+  str cmd = os_arg(1);
+  if cmd == "ast" {
+    if argc != 3 {
+      usage();
+      return 2;
+    }
+    return check_ast(os_arg(2));
+  }
+  if cmd == "ir" {
+    if argc != 3 {
+      usage();
+      return 2;
+    }
+    return check_ir(os_arg(2));
+  }
+  if cmd == "fixpoint" {
+    if argc != 5 {
+      usage();
+      return 2;
+    }
+    return check_fixpoint(os_arg(2), os_arg(3), os_arg(4));
+  }
+  usage();
+  return 2;
+}

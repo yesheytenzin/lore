@@ -7,6 +7,14 @@ privacy boundary; imports form an acyclic dependency graph (`plan/03-language.md
 
 ## §14.1 Modules and files
 
+Implementation status: single-file and directory incremental checking,
+`import`/`use`/aliases/wildcards/re-exports, `self::`/`super::`, `pub`
+visibility (`E0371`), missing imports (`E0341`), cycles (`E0340`), and
+cross-module interface hashing are implemented and covered by
+`tests/unit/test_driver.c`, `tests/conformance/codes/`, and the LSP suite.
+Workspace/multi-package layout and duplicate-module-path layout diagnostics
+remain planned.
+
 - Each source file defines one module; a directory may be a module namespace
   whose children are modules (layout mapping frozen with the module feature).
   The entry file's directory is the package root for module lookup.
@@ -85,7 +93,7 @@ identifier elsewhere):
 
 - Every module implicitly has access to the prelude (`std::prelude` or
   canonical `prelude` module) containing at most 30 public items per
-  `spec/budgets.toml` (`prelude_items = 30` cap; initial set `Option`,
+  `spec/budgets.toml` (`prelude_items = 44` cap; initial set `Option`,
   `Result`, core error/marker traits, `?` support types, etc. per
   `stdlib.md` §18.2).
 - Prelude names are in scope without an import at lowest precedence; an

@@ -85,6 +85,54 @@ def main() -> int:
         check((pd.returncode, pd.stdout) == (pl.returncode, pl.stdout),
               f"try/coalesce/cleanup direct/llvm mismatch: {pd!r} vs {pl!r}")
 
+        # Deterministic drop flags, overwrite drops, moves, params and temps.
+        ds_src = os.path.join(ROOT, "tests/conformance/drop_semantics.lore")
+        ds_direct = os.path.join(tmp, "drop_direct")
+        ds_llvm = os.path.join(tmp, "drop_llvm")
+        build(ds_src, ds_direct)
+        build(ds_src, ds_llvm, "--backend=llvm")
+        pd = run_exe(ds_direct)
+        pl = run_exe(ds_llvm)
+        want_ds = ("d1::t2d2:m5b5:m6m7d6:d8:t5d5:"
+                   "d1-d2d310:d1+d420:d1d2d31:d7")
+        check(pd.returncode == 0 and pd.stdout == want_ds,
+              f"drop semantics direct: {pd}")
+        check((pd.returncode, pd.stdout) == (pl.returncode, pl.stdout),
+              f"drop semantics direct/llvm mismatch: {pd!r} vs {pl!r}")
+
+        # Nested aggregate/array drops and match-payload drops: direct vs LLVM.
+        for name, want in (
+            ("drop_nested_aggregate",
+             "m:d1d3:c15d4d6::::d13d10d11d7d9"),
+            ("drop_match_payload",
+             "A1d11:d3B22:hd44:hd55:id713::x19d102:w8d81:"
+             "d1d2d31:e3:"),
+            ("drop_owner_nested", "::Es3O2s1"),
+            ("drop_partial_move",
+             ":d2:t1d1:d4d37|:t5d5::t6d6d70|d9:d8:d11d100|"),
+            ("drop_match_partial_errdefer",
+             ":t1d1:d23|:t3d3:d44|:t5d5:d66|t10d10!fed20|"
+             "t10d10;fd20|t1d1d11d2d12d3d131|:t30d30:d318|"
+             "BAd40d411|Ld50d510|rk"),
+            ("drop_array_move",
+             ":t1d1:d2::t3d3:d4|:t11d11:d10:d13d12|"
+             ":d23:t20d20:d21d22d24|:t31d31:d30d32d33"
+             "t41d41!fed40|t41d41;fd40|"
+             "t1d1Ld11Ld2d12Ld3d131|rk|"),
+            ("drop_generic", "|t8d8|mmb6d6soki5d1"),
+        ):
+            src = os.path.join(ROOT, "tests/conformance", name + ".lore")
+            d_bin = os.path.join(tmp, name + "_direct")
+            l_bin = os.path.join(tmp, name + "_llvm")
+            build(src, d_bin)
+            build(src, l_bin, "--backend=llvm")
+            pd = run_exe(d_bin)
+            pl = run_exe(l_bin)
+            check(pd.returncode == 0 and pd.stdout == want,
+                  f"{name} direct output: {pd}")
+            check((pd.returncode, pd.stdout) == (pl.returncode, pl.stdout),
+                  f"{name} direct/llvm mismatch: {pd!r} vs {pl!r}")
+
         # Payload-binding and string-literal patterns match direct vs LLVM.
         for name, want in (
             ("payload_patterns", "41\n100\n12\n3\n70\n"),
@@ -456,6 +504,19 @@ fn main() -> i32 { f64 x = 1.0 / 0.0; print_i64(x as i64); return 0; }
             rg = run_exe(neg_exe)
             check(rg.returncode == 0 and rg.stdout == "-5\n",
                   f"imm32 movq constant mismatch {flags}: {rg!r}")
+
+        # Compile-time service provider substitution across VM/direct/LLVM/fast.
+        eff_src = os.path.join(ROOT, "tests/backend/effects_services.lore")
+        rv = run([LANG, "run", eff_src])
+        check(rv.returncode == 0 and rv.stdout == "42:7\n",
+              f"service provider VM output: {rv!r}")
+        for backend in ("direct", "llvm", "fast"):
+            flags = () if backend == "direct" else (f"--backend={backend}",)
+            eff_exe = os.path.join(tmp, "effects_" + backend)
+            build(eff_src, eff_exe, *flags)
+            re = run_exe(eff_exe)
+            check(re.returncode == 0 and re.stdout == "42:7\n",
+                  f"service provider {backend} output: {re!r}")
 
         # Direct x86-64 DWARF scope DIEs coalesce equal-range locals into a
         # shared lexical block (matching the direct AArch64 layout).

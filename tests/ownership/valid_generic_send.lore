@@ -1,0 +1,16 @@
+// expect-exit: 0
+struct Payload[T] { value: T }
+impl[T: Send] Send for Payload[T] {}
+fn make[T: Send](v: T) -> chan[T] {
+  chan[T] c = chan_new[T](1);
+  chan_send(c, v);
+  return c;
+}
+fn take[T: Send](c: chan[T]) -> T {
+  return chan_recv(c);
+}
+fn main() -> i32 {
+  chan[Payload[i32]] c = make[Payload[i32]](Payload[i32](5));
+  Payload[i32] p = take[Payload[i32]](c);
+  return p.value - 5;
+}

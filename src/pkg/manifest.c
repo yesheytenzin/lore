@@ -264,6 +264,197 @@ int pkg_semver_cmp(const char *a, const char *b) {
   return cmp_pre(&pa, &pb);
 }
 
+static int normalize_req_version(const char *vs, char *out, size_t out_sz) {
+  if (vs == NULL || vs[0] == '\0') {
+    return 0;
+  }
+  size_t n = 0;
+  while (vs[n] != '\0' && vs[n] != '-' && vs[n] != '+') {
+    n++;
+  }
+  int dots = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (vs[i] == '.') {
+      dots++;
+    }
+  }
+  if (dots > 2) {
+    return 0;
+  }
+  size_t base = strlen(vs);
+  size_t extra = (size_t)(2 - dots) * 2u;
+  if (base + extra + 1 > out_sz) {
+    return 0;
+  }
+  if (dots == 2) {
+    strcpy(out, vs);
+    return 1;
+  }
+  if (dots == 1) {
+    if (base + 3 > out_sz) {
+      return 0;
+    }
+    strcpy(out, vs);
+    strcat(out, ".0");
+  } else {
+    if (base + 5 > out_sz) {
+      return 0;
+    }
+    strcpy(out, vs);
+    strcat(out, ".0.0");
+  }
+  return 1;
+}
+
+static int semver_token_ok(const char *ver, const SemVerParts *cand,
+                           const char *op, const char *vs_in) {
+  char vs[160];
+  if (!normalize_req_version(vs_in, vs, sizeof(vs))) {
+    return 0;
+  }
+  SemVerParts req;
+  if (!parse_semver(vs, &req)) {
+    return 0;
+  }
+  int cmp = pkg_semver_cmp(ver, vs);
+  if (cand->has_pre && !req.has_pre) {
+    return 0;
+  }
+  if (strcmp(op, "=") == 0) {
+    return cmp == 0;
+  }
+  if (strcmp(op, ">=") == 0) {
+    return cmp >= 0;
+  }
+  if (strcmp(op, "<=") == 0) {
+    return cmp <= 0;
+  }
+  if (strcmp(op, ">") == 0) {
+    return cmp > 0;
+  }
+  if (strcmp(op, "<") == 0) {
+    return cmp < 0;
+  }
+  if (strcmp(op, "^") == 0) {
+    if (cmp < 0 || cand->major != req.major) {
+      return 0;
+    }
+    if (req.major > 0) {
+      return 1;
+    }
+    if (cand->minor != req.minor) {
+      return 0;
+    }
+    if (req.minor > 0) {
+      return 1;
+    }
+    return cand->patch == req.patch;
+  }
+  if (strcmp(op, "~") == 0) {
+    return cmp >= 0 && cand->major == req.major && cand->minor == req.minor;
+  }
+  return 0;
+}
+
+int pkg_semver_satisfies(const char *version, const char *constraint) {
+  SemVerParts cand;
+  if (!parse_semver(version, &cand)) {
+    return 0;
+  }
+  if (constraint == NULL || constraint[0] == '\0') {
+    return 0;
+  }
+  if (strlen(constraint) > 256) {
+    return -1;
+  }
+  const char *p = constraint;
+  int any = 0;
+  for (;;) {
+    while (*p == ' ' || *p == '\t' || *p == ',') {
+      p++;
+    }
+    if (*p == '\0') {
+      break;
+    }
+    const char *ts = p;
+    while (*p != '\0' && *p != ',' && *p != ' ' && *p != '\t') {
+      p++;
+    }
+    size_t tl = (size_t)(p - ts);
+    if (tl == 0 || tl >= 128) {
+      return -1;
+    }
+    char tok[128];
+    memcpy(tok, ts, tl);
+    tok[tl] = '\0';
+    const char *vs = tok;
+    if (tok[0] == '>' && tok[1] == '=') {
+      vs = tok + 2;
+    } else if (tok[0] == '<' && tok[1] == '=') {
+      vs = tok + 2;
+    } else if (tok[0] == '>' || tok[0] == '<' || tok[0] == '^' ||
+               tok[0] == '~' || tok[0] == '=') {
+      vs = tok + 1;
+    }
+    SemVerParts dummy;
+    char nvs[160];
+    if (*vs == '\0' || *vs == '=' || *vs == '>' || *vs == '<' ||
+        !normalize_req_version(vs, nvs, sizeof(nvs)) ||
+        !parse_semver(nvs, &dummy)) {
+      return -1;
+    }
+    any = 1;
+  }
+  if (!any) {
+    return -1;
+  }
+  p = constraint;
+  while (*p != '\0') {
+    while (*p == ' ' || *p == '\t' || *p == ',') {
+      p++;
+    }
+    if (*p == '\0') {
+      break;
+    }
+    const char *ts = p;
+    while (*p != '\0' && *p != ',' && *p != ' ' && *p != '\t') {
+      p++;
+    }
+    size_t tl = (size_t)(p - ts);
+    char tok[128];
+    memcpy(tok, ts, tl);
+    tok[tl] = '\0';
+    char op[3] = "=";
+    const char *vs = tok;
+    if (tok[0] == '>' && tok[1] == '=') {
+      strcpy(op, ">=");
+      vs = tok + 2;
+    } else if (tok[0] == '<' && tok[1] == '=') {
+      strcpy(op, "<=");
+      vs = tok + 2;
+    } else if (tok[0] == '>') {
+      strcpy(op, ">");
+      vs = tok + 1;
+    } else if (tok[0] == '<') {
+      strcpy(op, "<");
+      vs = tok + 1;
+    } else if (tok[0] == '^') {
+      strcpy(op, "^");
+      vs = tok + 1;
+    } else if (tok[0] == '~') {
+      strcpy(op, "~");
+      vs = tok + 1;
+    } else if (tok[0] == '=') {
+      strcpy(op, "=");
+      vs = tok + 1;
+    }
+    if (!semver_token_ok(version, &cand, op, vs)) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 int pkg_compiler_compatible(const char *constraint, const char *compiler) {
   SemVerParts target;
   if (!parse_semver(compiler, &target)) {
@@ -418,6 +609,8 @@ static int ident_valid(const char *s) {
   }
   return 1;
 }
+
+int pkg_dep_name_valid(const char *s) { return ident_valid(s); }
 
 static int key_name_valid(const char *s) {
   if (s == NULL || s[0] == '\0') {
@@ -585,8 +778,8 @@ static int strlist_push(char ***v, size_t *n, char *s) {
 }
 
 static int parse_string_array(const char *s, size_t *pos, char ***out,
-                              size_t *out_n, char *err, size_t err_sz,
-                              int line) {
+                              size_t *out_n, int ident_items, char *err,
+                              size_t err_sz, int line) {
   size_t p = *pos;
   if (s[p] != '[') {
     pkg_err_set(err, err_sz, "lang.toml:%d: expected array of strings", line);
@@ -608,7 +801,7 @@ static int parse_string_array(const char *s, size_t *pos, char ***out,
       strlist_free(arr, n);
       return 0;
     }
-    if (!ident_valid(item)) {
+    if (ident_items && !ident_valid(item)) {
       pkg_err_set(err, err_sz,
                   "lang.toml:%d: invalid feature name '%s' "
                   "(expected [a-z][a-z0-9_-]*)",
@@ -643,7 +836,48 @@ static int parse_string_array(const char *s, size_t *pos, char ***out,
   return 1;
 }
 
-/* Parse `{ path = "../x" }` dependency inline table. */
+static int ref_text_valid(const char *s) {
+  if (s == NULL || s[0] == '\0' || strlen(s) > 256) {
+    return 0;
+  }
+  for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+    if (*p < 0x20u || *p == 0x7fu) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int url_text_valid(const char *s) {
+  if (s == NULL || s[0] == '\0' || s[0] == '-' || strlen(s) > 2048) {
+    return 0;
+  }
+  for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+    if (*p < 0x20u || *p == 0x7fu) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+int pkg_symlink_policy_parse(const char *s, int *out) {
+  if (s != NULL && strcmp(s, "reject") == 0) {
+    *out = LANG_PKG_SYMLINK_REJECT;
+    return 1;
+  }
+  if (s != NULL && strcmp(s, "follow") == 0) {
+    *out = LANG_PKG_SYMLINK_FOLLOW;
+    return 1;
+  }
+  return 0;
+}
+
+const char *pkg_symlink_policy_name(int policy) {
+  return policy == LANG_PKG_SYMLINK_FOLLOW ? "follow" : "reject";
+}
+
+/* Parse dependency inline table: `{ path = "../x" }` or
+ * `{ git = "file:///repo", branch = "main" }`. */
 static int parse_dep_table(const char *s, size_t *pos, const char *dep_name,
                            LangPkgDep *dep, char *err, size_t err_sz,
                            int line) {
@@ -657,6 +891,13 @@ static int parse_dep_table(const char *s, size_t *pos, const char *dep_name,
   }
   p++;
   char *path = NULL;
+  char *git = NULL;
+  char *ref_kind = NULL;
+  char *ref_val = NULL;
+  char *version_req = NULL;
+  char *registry_name = NULL;
+  char *subpath = NULL;
+  int workspace_dep = 0;
   for (;;) {
     while (s[p] == ' ' || s[p] == '\t') {
       p++;
@@ -675,6 +916,12 @@ static int parse_dep_table(const char *s, size_t *pos, const char *dep_name,
     }
     if (ke == ks || s[p] != '=') {
       free(path);
+      free(git);
+      free(ref_kind);
+      free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
       pkg_err_set(err, err_sz, "lang.toml:%d: malformed dependency table",
                   line);
       return 0;
@@ -682,6 +929,12 @@ static int parse_dep_table(const char *s, size_t *pos, const char *dep_name,
     char *k = pkg_strndup(s + ks, ke - ks);
     if (k == NULL) {
       free(path);
+      free(git);
+      free(ref_kind);
+      free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
       pkg_err_set(err, err_sz, "lang.toml:%d: out of memory", line);
       return 0;
     }
@@ -690,15 +943,38 @@ static int parse_dep_table(const char *s, size_t *pos, const char *dep_name,
       p++;
     }
     char *val = NULL;
+    int bool_val = -1;
     if (s[p] == '"') {
       if (!parse_string_token(s, &p, &val, err, err_sz, line)) {
         free(k);
         free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
         return 0;
       }
+    } else if (strncmp(s + p, "true", 4) == 0 &&
+               !(isalnum((unsigned char)s[p + 4]) || s[p + 4] == '_' ||
+                 s[p + 4] == '-')) {
+      p += 4;
+      bool_val = 1;
+    } else if (strncmp(s + p, "false", 5) == 0 &&
+               !(isalnum((unsigned char)s[p + 5]) || s[p + 5] == '_' ||
+                 s[p + 5] == '-')) {
+      p += 5;
+      bool_val = 0;
     } else {
       free(k);
       free(path);
+      free(git);
+      free(ref_kind);
+      free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
       pkg_err_set(err, err_sz,
                   "lang.toml:%d: unsupported value for dependency key", line);
       return 0;
@@ -711,31 +987,253 @@ static int parse_dep_table(const char *s, size_t *pos, const char *dep_name,
       free(k);
       free(val);
       free(path);
+      free(git);
+      free(ref_kind);
+      free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
       return 0;
     }
-    if (strcmp(k, "path") == 0) {
-      if (path != NULL) {
-        pkg_err_set(err, err_sz, "lang.toml:%d: duplicate dependency key "
-                    "'path'", line);
+    if (strcmp(k, "workspace") == 0) {
+      if (bool_val != 1 || workspace_dep) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: dependency '%s' workspace must be true "
+                    "and set once",
+                    line, dep_name);
         free(k);
         free(val);
         free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
+        return 0;
+      }
+      workspace_dep = 1;
+      free(k);
+      while (s[p] == ' ' || s[p] == '\t') {
+        p++;
+      }
+      if (s[p] == ',') {
+        p++;
+        continue;
+      }
+      if (s[p] != '}') {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: expected ',' or '}' in dependency table",
+                    line);
+        free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
+        return 0;
+      }
+      continue;
+    }
+    if (strcmp(k, "path") == 0) {
+      if (path != NULL) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: duplicate dependency key 'path'", line);
+        free(k);
+        free(val);
+        free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
         return 0;
       }
       path = val;
-    } else if (strcmp(k, "version") == 0 || strcmp(k, "registry") == 0 ||
-               strcmp(k, "git") == 0 || strcmp(k, "rev") == 0 ||
-               strcmp(k, "tag") == 0 || strcmp(k, "branch") == 0 ||
-               strcmp(k, "url") == 0) {
-      pkg_err_set(err, err_sz,
-                  "lang.toml:%d: unsupported dependency source for '%s' "
-                  "(key '%s'): only path dependencies are supported in this "
-                  "scaffold (git/registry deferred)",
-                  line, dep_name, k);
-      free(k);
+    } else if (strcmp(k, "git") == 0 || strcmp(k, "url") == 0) {
+      if (git != NULL) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: duplicate dependency git source for '%s'",
+                    line, dep_name);
+        free(k);
+        free(val);
+        free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
+        return 0;
+      }
+      if (!url_text_valid(val)) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: invalid git URL for dependency '%s'",
+                    line, dep_name);
+        free(k);
+        free(val);
+        free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
+        return 0;
+      }
+      git = val;
+    } else if (strcmp(k, "rev") == 0 || strcmp(k, "tag") == 0 ||
+               strcmp(k, "branch") == 0) {
+      if (ref_kind != NULL) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: dependency '%s' sets multiple git refs "
+                    "(use only one of rev/tag/branch)",
+                    line, dep_name);
+        free(k);
+        free(val);
+        free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
+        return 0;
+      }
+      if (!ref_text_valid(val)) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: invalid git %s for dependency '%s'",
+                    line, k, dep_name);
+        free(k);
+        free(val);
+        free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
+        return 0;
+      }
+      ref_kind = k;
+      k = NULL;
+      ref_val = val;
+      val = NULL;
+    } else if (strcmp(k, "version") == 0) {
+      if (version_req != NULL) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: duplicate dependency key 'version' for "
+                    "'%s'", line, dep_name);
+        free(k);
+        free(val);
+        free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
+        return 0;
+      }
+      if (val == NULL || pkg_semver_satisfies("0.0.0", val) < 0) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: invalid SemVer requirement for dependency "
+                    "'%s'", line, dep_name);
+        free(k);
+        free(val);
+        free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
+        return 0;
+      }
+      version_req = val;
+      val = NULL;
+    } else if (strcmp(k, "registry") == 0) {
+      if (registry_name != NULL) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: duplicate dependency key 'registry' for "
+                    "'%s'", line, dep_name);
+        free(k);
+        free(val);
+        free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
+        return 0;
+      }
+      if (val == NULL || !pkg_dep_name_valid(val)) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: invalid registry name for dependency "
+                    "'%s'", line, dep_name);
+        free(k);
+        free(val);
+        free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
+        return 0;
+      }
+      registry_name = val;
+      val = NULL;
+    } else if (strcmp(k, "subpath") == 0) {
+      if (subpath != NULL) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: duplicate dependency key 'subpath' for "
+                    "'%s'", line, dep_name);
+        free(k);
+        free(val);
+        free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+        free(version_req);
+        free(registry_name);
+        free(subpath);
+        return 0;
+      }
+      char norm[PKG_PATH_MAX];
+      if (val == NULL || !pkg_normalize_rel(val, norm, sizeof(norm), 1) ||
+          strcmp(norm, ".") == 0) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: invalid git subpath '%s' for dependency "
+                    "'%s' (must be a relative path inside the repository)",
+                    line, val != NULL ? val : "", dep_name);
+        free(k);
+        free(val);
+        free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+        free(version_req);
+        free(registry_name);
+        free(subpath);
+        return 0;
+      }
       free(val);
-      free(path);
-      return 0;
+      subpath = pkg_strdup(norm);
+      if (subpath == NULL) {
+        pkg_err_set(err, err_sz, "lang.toml:%d: out of memory", line);
+        free(k);
+        free(path);
+        free(git);
+        free(ref_kind);
+        free(ref_val);
+        free(version_req);
+        free(registry_name);
+        return 0;
+      }
     } else {
       pkg_err_set(err, err_sz,
                   "lang.toml:%d: unknown dependency key '%s' for '%s'",
@@ -743,6 +1241,12 @@ static int parse_dep_table(const char *s, size_t *pos, const char *dep_name,
       free(k);
       free(val);
       free(path);
+      free(git);
+      free(ref_kind);
+      free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
       return 0;
     }
     free(k);
@@ -758,37 +1262,171 @@ static int parse_dep_table(const char *s, size_t *pos, const char *dep_name,
                   "lang.toml:%d: expected ',' or '}' in dependency table",
                   line);
       free(path);
+      free(git);
+      free(ref_kind);
+      free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
       return 0;
     }
   }
-  if (path == NULL || path[0] == '\0') {
+  if (version_req != NULL &&
+      (path != NULL || git != NULL || ref_kind != NULL || workspace_dep)) {
     pkg_err_set(err, err_sz,
-                "lang.toml:%d: dependency '%s' missing 'path'", line,
-                dep_name);
+                "lang.toml:%d: dependency '%s' cannot combine version/"
+                "registry with path/git/workspace",
+                line, dep_name);
     free(path);
+    free(git);
+    free(ref_kind);
+    free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
     return 0;
   }
-  char norm[PKG_PATH_MAX];
-  if (!pkg_normalize_rel(path, norm, sizeof(norm), 0)) {
+  if (registry_name != NULL && version_req == NULL) {
     pkg_err_set(err, err_sz,
-                "lang.toml:%d: invalid dependency path '%s' for '%s' "
-                "(must be a relative path without escaping root)",
-                line, path, dep_name);
+                "lang.toml:%d: dependency '%s' sets registry without "
+                "version", line, dep_name);
     free(path);
+    free(git);
+    free(ref_kind);
+    free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
     return 0;
   }
-  if (strcmp(norm, ".") == 0) {
-    pkg_err_set(err, err_sz, "lang.toml:%d: dependency '%s' path must not "
-                "be '.'", line, dep_name);
+  if (workspace_dep && (path != NULL || git != NULL || ref_kind != NULL)) {
+    pkg_err_set(err, err_sz,
+                "lang.toml:%d: dependency '%s' cannot combine workspace with "
+                "path/git/ref",
+                line, dep_name);
     free(path);
+    free(git);
+    free(ref_kind);
+    free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
     return 0;
   }
-  free(path);
-  dep->path = pkg_strdup(norm);
-  if (dep->path == NULL) {
-    pkg_err_set(err, err_sz, "lang.toml:%d: out of memory", line);
+  if (path != NULL && git != NULL) {
+    pkg_err_set(err, err_sz,
+                "lang.toml:%d: dependency '%s' cannot set both path and git",
+                line, dep_name);
+    free(path);
+    free(git);
+    free(ref_kind);
+    free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
     return 0;
   }
+  if (path != NULL && ref_kind != NULL) {
+    pkg_err_set(err, err_sz,
+                "lang.toml:%d: dependency '%s' sets a git ref with a path "
+                "source", line, dep_name);
+    free(path);
+    free(ref_kind);
+    free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
+    return 0;
+  }
+  if (subpath != NULL && git == NULL) {
+    pkg_err_set(err, err_sz,
+                "lang.toml:%d: dependency '%s' sets subpath without git "
+                "source", line, dep_name);
+    free(path);
+    free(git);
+    free(ref_kind);
+    free(ref_val);
+    free(version_req);
+    free(registry_name);
+    free(subpath);
+    return 0;
+  }
+  if (path != NULL) {
+    if (path[0] == '\0') {
+      pkg_err_set(err, err_sz,
+                  "lang.toml:%d: dependency '%s' missing 'path'", line,
+                  dep_name);
+      free(path);
+      return 0;
+    }
+    char norm[PKG_PATH_MAX];
+    if (!pkg_normalize_rel(path, norm, sizeof(norm), 0)) {
+      pkg_err_set(err, err_sz,
+                  "lang.toml:%d: invalid dependency path '%s' for '%s' "
+                  "(must be a relative path without escaping root)",
+                  line, path, dep_name);
+      free(path);
+      return 0;
+    }
+    if (strcmp(norm, ".") == 0) {
+      pkg_err_set(err, err_sz,
+                  "lang.toml:%d: dependency '%s' path must not be '.'", line,
+                  dep_name);
+      free(path);
+      return 0;
+    }
+    free(path);
+    dep->source = LANG_PKG_DEP_PATH;
+    dep->path = pkg_strdup(norm);
+    if (dep->path == NULL) {
+      pkg_err_set(err, err_sz, "lang.toml:%d: out of memory", line);
+      return 0;
+    }
+  } else if (git != NULL) {
+    dep->source = LANG_PKG_DEP_GIT;
+    dep->git = git;
+    dep->git_ref_kind = ref_kind;
+    dep->git_ref = ref_val;
+    dep->subpath = subpath;
+    subpath = NULL;
+  } else if (version_req != NULL) {
+    dep->source = LANG_PKG_DEP_REGISTRY;
+    dep->version_req = version_req;
+    dep->registry =
+        registry_name != NULL ? registry_name : pkg_strdup("default");
+    if (dep->version_req == NULL || dep->registry == NULL) {
+      pkg_err_set(err, err_sz, "lang.toml:%d: out of memory", line);
+      free(path);
+      free(git);
+      free(ref_kind);
+      free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
+      return 0;
+    }
+    version_req = NULL;
+    registry_name = NULL;
+  } else if (workspace_dep) {
+    dep->source = LANG_PKG_DEP_PATH;
+    dep->workspace = 1;
+  } else {
+    pkg_err_set(err, err_sz,
+                "lang.toml:%d: dependency '%s' must specify 'path', 'git', "
+                "version, or workspace = true",
+                line, dep_name);
+    free(path);
+    free(git);
+    free(ref_kind);
+    free(ref_val);
+      free(version_req);
+      free(registry_name);
+      free(subpath);
+    return 0;
+  }
+  free(version_req);
+  free(registry_name);
+      free(subpath);
   *pos = p;
   return 1;
 }
@@ -826,9 +1464,17 @@ void lang_manifest_free(LangManifest *m) {
   for (size_t i = 0; i < m->n_deps; i++) {
     free(m->deps[i].name);
     free(m->deps[i].path);
+    free(m->deps[i].git);
+    free(m->deps[i].git_ref_kind);
+    free(m->deps[i].git_ref);
+    free(m->deps[i].subpath);
+    free(m->deps[i].version_req);
+    free(m->deps[i].registry);
   }
   free(m->deps);
   strlist_free(m->keys, m->n_keys);
+  strlist_free(m->workspace_members, m->n_workspace_members);
+  strlist_free(m->workspace_exclude, m->n_workspace_exclude);
   memset(m, 0, sizeof(*m));
 }
 
@@ -859,9 +1505,11 @@ int lang_manifest_load(const char *dir, LangManifest *out, char *err,
   }
   (void)len;
 
-  enum { SEC_ROOT, SEC_PACKAGE, SEC_DEPS } sec = SEC_ROOT;
+  enum { SEC_ROOT, SEC_PACKAGE, SEC_DEPS, SEC_WORKSPACE } sec = SEC_ROOT;
   int seen_name = 0, seen_version = 0, seen_entry = 0, seen_compiler = 0;
   int seen_features = 0, seen_schema = 0;
+  int seen_ws_members = 0, seen_ws_exclude = 0, seen_symlink_policy = 0;
+  int seen_edition = 0;
   int line = 0;
   char *p = content;
   int rc = -1;
@@ -937,6 +1585,9 @@ int lang_manifest_load(const char *dir, LangManifest *out, char *err,
         sec = SEC_PACKAGE;
       } else if (strcmp(tn, "dependencies") == 0) {
         sec = SEC_DEPS;
+      } else if (strcmp(tn, "workspace") == 0) {
+        sec = SEC_WORKSPACE;
+        out->is_workspace = 1;
       } else {
         pkg_err_set(err, err_sz, "lang.toml:%d: unknown table '[%s]'", line,
                     tn);
@@ -1029,9 +1680,46 @@ int lang_manifest_load(const char *dir, LangManifest *out, char *err,
         goto done;
       }
       dep.name = name_copy;
-      if (!parse_dep_table(raw, &vp, key, &dep, err, err_sz, line)) {
+      if (raw[vp] == '"') {
+        /* Shorthand path dependency: name = "../util" (same as spec's
+         * inline-table form, accepted by the offline driver too). */
+        char *pval = NULL;
+        if (!parse_string_token(raw, &vp, &pval, err, err_sz, line)) {
+          free(dep.name);
+          free(key);
+          free(raw);
+          goto done;
+        }
+        char norm[PKG_PATH_MAX];
+        if (pval[0] == '\0' || !pkg_normalize_rel(pval, norm, sizeof(norm), 0) ||
+            strcmp(norm, ".") == 0) {
+          pkg_err_set(err, err_sz,
+                      "lang.toml:%d: invalid dependency path '%s' for '%s' "
+                      "(must be a relative path that is not '.')",
+                      line, pval, key);
+          free(pval);
+          free(dep.name);
+          free(key);
+          free(raw);
+          goto done;
+        }
+        free(pval);
+        dep.source = LANG_PKG_DEP_PATH;
+        dep.path = pkg_strdup(norm);
+        if (dep.path == NULL) {
+          pkg_err_set(err, err_sz, "lang.toml:%d: out of memory", line);
+          free(dep.name);
+          free(key);
+          free(raw);
+          goto done;
+        }
+      } else if (!parse_dep_table(raw, &vp, key, &dep, err, err_sz, line)) {
         free(dep.name);
         free(dep.path);
+        free(dep.git);
+        free(dep.git_ref_kind);
+        free(dep.git_ref);
+        free(dep.subpath);
         free(key);
         free(raw);
         goto done;
@@ -1044,6 +1732,10 @@ int lang_manifest_load(const char *dir, LangManifest *out, char *err,
                     "table", line);
         free(dep.name);
         free(dep.path);
+        free(dep.git);
+        free(dep.git_ref_kind);
+        free(dep.git_ref);
+        free(dep.subpath);
         free(key);
         free(raw);
         goto done;
@@ -1054,6 +1746,10 @@ int lang_manifest_load(const char *dir, LangManifest *out, char *err,
         pkg_err_set(err, err_sz, "lang.toml:%d: out of memory", line);
         free(dep.name);
         free(dep.path);
+        free(dep.git);
+        free(dep.git_ref_kind);
+        free(dep.git_ref);
+        free(dep.subpath);
         free(key);
         free(raw);
         goto done;
@@ -1074,8 +1770,200 @@ int lang_manifest_load(const char *dir, LangManifest *out, char *err,
       free(raw);
       continue;
     }
+    /* [workspace] keys */
+    if (sec == SEC_WORKSPACE) {
+      char kq[128];
+      if (strcmp(key, "members") == 0 || strcmp(key, "exclude") == 0) {
+        int is_members = strcmp(key, "members") == 0;
+        if ((is_members && seen_ws_members) ||
+            (!is_members && seen_ws_exclude)) {
+          pkg_err_set(err, err_sz, "lang.toml:%d: duplicate key '%s'", line,
+                      key);
+          free(key);
+          free(raw);
+          goto done;
+        }
+        char **arr = NULL;
+        size_t n = 0;
+        if (!parse_string_array(raw, &vp, &arr, &n, 0, err, err_sz, line)) {
+          free(key);
+          free(raw);
+          goto done;
+        }
+        size_t tr = vp;
+        trim_span(raw, &tr, &en);
+        if (tr != en) {
+          pkg_err_set(err, err_sz,
+                      "lang.toml:%d: trailing characters after array", line);
+          strlist_free(arr, n);
+          free(key);
+          free(raw);
+          goto done;
+        }
+        /* Validate and normalize workspace member/exclude paths. Glob
+         * wildcards `*` and `?` are allowed per path segment. */
+        for (size_t ai = 0; ai < n; ai++) {
+          char norm[PKG_PATH_MAX];
+          if (!pkg_normalize_member_pattern(arr[ai], norm, sizeof(norm))) {
+            pkg_err_set(err, err_sz,
+                        "lang.toml:%d: invalid workspace %s pattern '%s' "
+                        "(must be relative and stay inside the workspace)",
+                        line, is_members ? "member" : "exclude", arr[ai]);
+            for (size_t j = ai; j < n; j++) {
+              free(arr[j]);
+            }
+            free(arr);
+            free(key);
+            free(raw);
+            goto done;
+          }
+          free(arr[ai]);
+          arr[ai] = pkg_strdup(norm);
+          if (arr[ai] == NULL) {
+            pkg_err_set(err, err_sz, "lang.toml:%d: out of memory", line);
+            for (size_t j = ai + 1; j < n; j++) {
+              free(arr[j]);
+            }
+            free(arr);
+            free(key);
+            free(raw);
+            goto done;
+          }
+        }
+        if (is_members) {
+          out->workspace_members = arr;
+          out->n_workspace_members = n;
+          seen_ws_members = 1;
+        } else {
+          out->workspace_exclude = arr;
+          out->n_workspace_exclude = n;
+          seen_ws_exclude = 1;
+        }
+        (void)snprintf(kq, sizeof(kq), "workspace.%s", key);
+        char *kd = pkg_strdup(kq);
+        if (kd == NULL || !strlist_push(&out->keys, &out->n_keys, kd)) {
+          free(kd);
+          pkg_err_set(err, err_sz, "lang.toml:%d: out of memory", line);
+          free(key);
+          free(raw);
+          goto done;
+        }
+        free(key);
+        free(raw);
+        continue;
+      }
+      if (strcmp(key, "symlink_policy") == 0) {
+        char *val = NULL;
+        if (!parse_string_token(raw, &vp, &val, err, err_sz, line)) {
+          free(key);
+          free(raw);
+          goto done;
+        }
+        size_t tr = vp;
+        trim_span(raw, &tr, &en);
+        if (tr != en) {
+          pkg_err_set(err, err_sz,
+                      "lang.toml:%d: trailing characters after string", line);
+          free(val);
+          free(key);
+          free(raw);
+          goto done;
+        }
+        int pol = 0;
+        if (!pkg_symlink_policy_parse(val, &pol)) {
+          pkg_err_set(err, err_sz,
+                      "lang.toml:%d: invalid symlink_policy '%s' "
+                      "(supported: reject, follow)",
+                      line, val);
+          free(val);
+          free(key);
+          free(raw);
+          goto done;
+        }
+        free(val);
+        if (seen_symlink_policy) {
+          pkg_err_set(err, err_sz,
+                      "lang.toml:%d: duplicate key 'symlink_policy'", line);
+          free(key);
+          free(raw);
+          goto done;
+        }
+        seen_symlink_policy = 1;
+        out->symlink_policy = pol;
+        out->symlink_policy_set = 1;
+        char *kd = pkg_strdup("workspace.symlink_policy");
+        if (kd == NULL || !strlist_push(&out->keys, &out->n_keys, kd)) {
+          free(kd);
+          pkg_err_set(err, err_sz, "lang.toml:%d: out of memory", line);
+          free(key);
+          free(raw);
+          goto done;
+        }
+        free(key);
+        free(raw);
+        continue;
+      }
+      pkg_err_set(err, err_sz,
+                  "lang.toml:%d: unknown workspace key '%s'", line, key);
+      free(key);
+      free(raw);
+      goto done;
+    }
     /* root or [package] scalar/list keys */
     const char *prefix = sec == SEC_PACKAGE ? "package." : "";
+    if (strcmp(key, "symlink_policy") == 0) {
+      char *val = NULL;
+      if (!parse_string_token(raw, &vp, &val, err, err_sz, line)) {
+        free(key);
+        free(raw);
+        goto done;
+      }
+      size_t tr = vp;
+      trim_span(raw, &tr, &en);
+      if (tr != en) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: trailing characters after string", line);
+        free(val);
+        free(key);
+        free(raw);
+        goto done;
+      }
+      int pol = 0;
+      if (!pkg_symlink_policy_parse(val, &pol)) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: invalid symlink_policy '%s' "
+                    "(supported: reject, follow)",
+                    line, val);
+        free(val);
+        free(key);
+        free(raw);
+        goto done;
+      }
+      free(val);
+      if (seen_symlink_policy) {
+        pkg_err_set(err, err_sz,
+                    "lang.toml:%d: duplicate key 'symlink_policy'", line);
+        free(key);
+        free(raw);
+        goto done;
+      }
+      seen_symlink_policy = 1;
+      out->symlink_policy = pol;
+      out->symlink_policy_set = 1;
+      char kq[128];
+      (void)snprintf(kq, sizeof(kq), "%ssymlink_policy", prefix);
+      char *kd = pkg_strdup(kq);
+      if (kd == NULL || !strlist_push(&out->keys, &out->n_keys, kd)) {
+        free(kd);
+        pkg_err_set(err, err_sz, "lang.toml:%d: out of memory", line);
+        free(key);
+        free(raw);
+        goto done;
+      }
+      free(key);
+      free(raw);
+      continue;
+    }
     if (strcmp(key, "schema_version") == 0) {
       long v = 0;
       size_t p2 = vp;
@@ -1311,7 +2199,7 @@ int lang_manifest_load(const char *dir, LangManifest *out, char *err,
       }
       char **arr = NULL;
       size_t n = 0;
-      if (!parse_string_array(raw, &vp, &arr, &n, err, err_sz, line)) {
+      if (!parse_string_array(raw, &vp, &arr, &n, 1, err, err_sz, line)) {
         free(key);
         free(raw);
         goto done;
@@ -1340,6 +2228,14 @@ int lang_manifest_load(const char *dir, LangManifest *out, char *err,
         goto done;
       }
     } else if (strcmp(key, "edition") == 0 && sec == SEC_PACKAGE) {
+      if (seen_edition) {
+        pkg_err_set(err, err_sz, "lang.toml:%d: duplicate key 'edition'",
+                    line);
+        free(key);
+        free(raw);
+        goto done;
+      }
+      seen_edition = 1;
       char *val = NULL;
       if (!parse_string_token(raw, &vp, &val, err, err_sz, line)) {
         free(key);
@@ -1376,20 +2272,45 @@ int lang_manifest_load(const char *dir, LangManifest *out, char *err,
     free(raw);
   }
 
-  if (!seen_name) {
-    pkg_err_set(err, err_sz, "lang.toml: missing required key 'name'");
-    goto done;
-  }
-  if (!seen_version) {
-    pkg_err_set(err, err_sz, "lang.toml: missing required key 'version'");
-    goto done;
-  }
-  if (!seen_entry) {
-    out->entry = pkg_strdup("src/mod_00.lore");
-    if (out->entry == NULL) {
-      pkg_err_set(err, err_sz, "lang.toml: out of memory");
+  out->has_package = seen_name || seen_version || seen_entry ||
+                     seen_compiler || seen_features || out->n_deps > 0;
+  if (out->is_workspace) {
+    if (!seen_ws_members || out->n_workspace_members == 0) {
+      pkg_err_set(err, err_sz,
+                  "lang.toml: workspace requires a non-empty "
+                  "'[workspace] members' list");
       goto done;
     }
+    if (out->n_deps > 0 && !(seen_name && seen_version)) {
+      pkg_err_set(err, err_sz,
+                  "lang.toml: virtual workspace root cannot declare "
+                  "'[dependencies]' (add dependencies to member packages)");
+      goto done;
+    }
+    if (seen_name != seen_version) {
+      pkg_err_set(err, err_sz,
+                  "lang.toml: package in workspace root must declare both "
+                  "'name' and 'version'");
+      goto done;
+    }
+  }
+  if (seen_name != seen_version) {
+    pkg_err_set(err, err_sz, "lang.toml: missing required key '%s'",
+                !seen_name ? "name" : "version");
+    goto done;
+  }
+  if (seen_name) {
+    out->has_package = 1;
+    if (!seen_entry) {
+      out->entry = pkg_strdup("src/mod_00.lore");
+      if (out->entry == NULL) {
+        pkg_err_set(err, err_sz, "lang.toml: out of memory");
+        goto done;
+      }
+    }
+  } else if (!out->is_workspace) {
+    pkg_err_set(err, err_sz, "lang.toml: missing required key 'name'");
+    goto done;
   }
   if (out->compiler != NULL) {
     int cc = pkg_compiler_compatible(out->compiler, "0.0.1-scaffold");

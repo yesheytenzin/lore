@@ -47,7 +47,8 @@ extern "C" {
 
 typedef enum LangLlvmTarget {
   LANG_LLVM_TARGET_X86_64 = 0,
-  LANG_LLVM_TARGET_AARCH64 = 1
+  LANG_LLVM_TARGET_AARCH64 = 1,
+  LANG_LLVM_TARGET_RISCV64 = 2
 } LangLlvmTarget;
 
 typedef enum LangLlvmInputKind {
@@ -88,12 +89,18 @@ typedef enum LangLlvmStageStatus {
 typedef struct LangLlvmPipelineOptions {
   /* LLVM optimization level 0..3. `lang_llvm_pipeline_options_init` sets 2. */
   int opt_level;
-  /* Native target: x86-64 (default, links against the host libc/CRT) or
+  /* Native target: x86-64 (default, links against the host libc/CRT),
    * AArch64 Linux (freestanding `--target=aarch64-linux-gnu -nostdlib`).
+   * RISC-V 64 Linux (`--target=riscv64-linux-gnu`) is supported for
+   * object/assembly/IR emission; executable/shared linking requires a
+   * RISC-V shared runtime that is not provided and fails closed.
    * `lang_llvm_pipeline_options_init` sets X86_64. */
   LangLlvmTarget target;
   /* Run the deterministic IR min-size pass before LLVM emission. */
   int min_size;
+  /* Frontend module parse workers (1 = sequential; default). Parsed IR and
+   * output artifacts are identical for any worker count. */
+  unsigned jobs;
   /* Output product: linked executable (default), relocatable object,
    * textual assembly, or textual LLVM IR.  Object/assembly outputs compile the
    * emitted LLVM IR with `clang -c` / `clang -S` and do not link the runtime
@@ -137,6 +144,14 @@ typedef struct LangLlvmPipelineOptions {
   /* AutoFDO sample profile for `-fprofile-sample-use=<path>`. */
   const char *autofdo_profile_path;
 
+  /* Optional deterministic Lang IR execution profile for the shared IR
+   * hot/cold basic-block layout pass before LLVM emission. NULL disables. */
+  const char *ir_profile_path;
+
+  /* Optional runtime block-counter instrumentation output path embedded in
+   * executable builds. NULL disables. */
+  const char *profile_out_path;
+
   /* Optional optimization toggles. */
   int lto;
   int bolt;
@@ -155,6 +170,11 @@ typedef struct LangLlvmPipelineOptions {
    * `--ld-path=<path>`). NULL/empty falls back to the LANG_LLVM_LLD
    * environment variable, then `ld.lld`/`lld` discovery. */
   const char *lld_path;
+  /* Optional target sysroot passed to every clang invocation as
+   * `--sysroot=<path>` (target headers/libraries/CRT are resolved inside
+   * this directory; no guessed fallback). NULL/empty leaves clang's default
+   * search paths for the selected target. */
+  const char *sysroot;
 
   /* Shared Lang runtime assembly source. NULL/empty uses the target default
    * (`src/runtime/librt_x64.S` for x86-64, `src/runtime/librt_arm64.S` for

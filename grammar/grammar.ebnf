@@ -15,10 +15,16 @@ import          = [ "pub" ] , ( "import" | "use" ) , import_spec , ";" ;
 import_spec     = path , [ "as" , IDENT ] | path , "::" , "*" ;
 path            = IDENT , { "::" , IDENT } ;
 
-item            = { "@" , IDENT } , [ "pub" ] , [ "linear" | "copy" ] , ( fn_decl
+item            = { attribute } , [ "pub" ] , [ "linear" | "copy" ] , ( fn_decl
                 | struct_decl | enum_decl | trait_decl | impl_decl
+                | unchecked_impl_decl
                 | type_decl | const_decl | global_decl | extern_decl
-                | drop_decl | test_decl ) ;
+                | drop_decl | test_decl | service_decl | provider_decl ) ;
+% Accepted attribute names: @skip/@ignore (tests), @repr (structs/enums),
+% @deprecated or @deprecated(REPLACEMENT) (declarations), @derive(Copy[, Eq])
+% or @derive(Eq) (structs/enums); arguments are IDENTs.
+attribute       = "@" , IDENT ,
+                [ "(" , IDENT , [ "," , IDENT ] , ")" ] ;
 
 fn_decl         = "fn" , IDENT , [ generics ] , "(" , [ params ] , ")"
                 , [ "->" , type ] , [ needs_clause ] , [ provide_clause ]
@@ -33,7 +39,13 @@ params          = param , { "," , param } ;
 param           = [ "mut" | "move" ] , IDENT , ":" , type ;
 
 needs_clause    = "needs" , "{" , [ path , { "," , path } ] , "}" ;
-provide_clause  = "provide" , "{" , [ path , { "," , path } ] , "}" ;
+provide_clause  = "provide" , "{" , [ provide_item , { "," , provide_item } ] , "}" ;
+provide_item    = path , [ "=" , path ] ;
+
+service_decl    = "service" , IDENT , "{" , { service_op } , "}" ;
+service_op      = "fn" , IDENT , "(" , [ params ] , ")" , [ "->" , type ] , ";" ;
+provider_decl   = "provider" , IDENT , ":" , path , "{" , { provider_op } , "}" ;
+provider_op     = fn_decl ;
 
 contract        = { contract_clause } ;
 contract_clause = ( "requires" | "ensures" | "invariant" | "decreases" )
@@ -55,6 +67,7 @@ assoc_type_decl = "type" , IDENT , ";" ;
 
 impl_decl       = "impl" , [ generics ] , IDENT , [ "[" , type_list , "]" ]
                 , "for" , type , "{" , { impl_item } , "}" ;
+unchecked_impl_decl = "unchecked" , STRING , [ "requires" , expr ] , impl_decl ;
 impl_item       = fn_decl | assoc_type_binding ;
 assoc_type_binding = "type" , IDENT , "=" , type , ";" ;
 % Generic traits/impls: `impl[T] Convert[T] for Boxed[T] { type Out = bool; ... }`.
@@ -72,7 +85,10 @@ type            = { "linear" | "copy" } , [ "view" , [ "mut" ] ]
                 , base_type , { type_suffix } ;
 base_type       = IDENT (* includes prelude primitive type names:
                   void, bool, str, i8..i64, u8..u64, isize, usize, f32, f64 *)
-                | "fn" , "(" , [ type_list ] , ")" , [ "->" , type ] ;
+                | "fn" , "(" , [ type_list ] , ")" , [ "->" , type ]
+                | tuple_type
+                | "(" , type , ")" ;
+tuple_type      = "(" , type , "," , type , { "," , type } , [ "," ] , ")" ;
 type_suffix     = "[" , [ INT ] , "]" | "[" , type_list , "]" ;
 
 type_list       = type , { "," , type } ;
@@ -99,19 +115,24 @@ loop_stmt       = [ IDENT , ":" ] , "loop" , block ;
 match_stmt      = "match" , expr , "{" , { match_arm } , "}" ;
 match_arm       = pattern , [ "if" , expr ] , "=>" , ( block | expr ) , [ "," ] ;
 pattern         = "_" | IDENT | IDENT , "(" , [ pattern_list ] , ")"
-                | path , [ "(" , [ pattern_list ] , ")" ] | literal ;
+                | path , [ "(" , [ pattern_list ] , ")" ] | tuple_pattern
+                | literal ;
+tuple_pattern   = "(" , pattern , "," , pattern , { "," , pattern }
+                , [ "," ] , ")" ;
 pattern_list    = pattern , { "," , pattern } , [ "," ] ;
 literal         = INT | FLOAT | STRING | "true" | "false" ;
 
 expr            = cast , { binary_op , cast } , [ "??" , expr ] ;
 unary           = [ unary_op ] , postfix ;
-postfix         = primary , { call_args | index | "." , IDENT | "?" } ;
+postfix         = primary , { call_args | index | "." , ( IDENT | INT ) | "?" } ;
 cast            = unary , { "as" , type } ;
+tuple_literal   = "(" , expr , "," , expr , { "," , expr } , [ "," ] , ")" ;
 call_args       = "(" , [ expr , { "," , expr } ] , ")" ;
 index           = "[" , expr , "]" ;
-primary         = literal | IDENT | path | "(" , expr , ")"
+primary         = literal | IDENT | path | "(" , expr , ")" | tuple_literal
                 | "{" , expr , "}" | block
-                | "spawn" , IDENT , call_args ;
+                | "spawn" , IDENT , call_args , [ "after" , expr ]
+                | "timer" , IDENT , call_args ;
 
 binary_op       = "+" | "-" | "*" | "/" | "%" | "&" | "|" | "^"
                 | "<<" | ">>" | "==" | "!=" | "<" | "<=" | ">" | ">="

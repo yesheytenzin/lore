@@ -14,6 +14,7 @@
 #       wait graph (rwlock/mutex/once/join+cancel), owner tracking (harden-ok)
 #   m : allocator magazines: cap/overflow, double-free safety, str_free
 #       rejection, stats, thread-exit flush (magazines-ok)
+#   y : mutex/rwlock embedded payload guards (lockpayload-ok)
 
 .equ SYS_EXIT_GROUP, 94
 
@@ -40,6 +41,7 @@
 .Ls_bounded_ok: .ascii "bounded-ok\n"
 .Ls_harden_ok:  .ascii "harden-ok\n"
 .Ls_mag_ok:     .ascii "magazines-ok\n"
+.Ls_lockpayload_ok: .ascii "lockpayload-ok\n"
 .Ls_fail:       .ascii "FAIL "
 .Ls_got:        .ascii " got="
 .Ls_want:       .ascii " want="
@@ -85,6 +87,7 @@
 .Lg_handle:     .zero 8
 .Lg_thread_res: .zero 8
 .Lg_timer2:     .zero 8
+.Lg_timer_dtor: .zero 8
 .Lg_rwlock:     .zero 8
 .Lg_args:       .zero 64
 .Lg_cond_mutex: .zero 8
@@ -176,6 +179,8 @@ _start:
     b.eq .Lmode_magazines
     cmp w0, #119            /* 'w' raw frame-pointer walk */
     b.eq .Lmode_fp_backtrace
+    cmp w0, #121            /* 'y' lock payload guards */
+    b.eq .Lmode_lockpayload
     b .Lmode_basic
 .size _start, .-_start
 
@@ -1214,6 +1219,14 @@ fp_bt_outer:
     mov x1, #1
     mov w2, #0
     b lang_rt_atomic_fetch_add_i64
+/* Timer owned-arg destructor: increment *arg. */
+.Ltimer_dtor_cb:
+    cbz x0, .Ltimer_dtor_ret
+    ldr x1, [x0]
+    add x1, x1, #1
+    str x1, [x0]
+.Ltimer_dtor_ret:
+    ret
 
 /* ---- Bounded/blocked/timer/cancel mode helpers ---------------------- */
 
@@ -2124,6 +2137,420 @@ fp_bt_outer:
     ldp x19, x20, [sp], #16
     ldp x29, x30, [sp], #16
     ret
+
+/* ---- 'y': embedded mutex/rwlock payload creation and access ------- */
+.Lmode_lockpayload:
+    /* Invalid payload sizes are rejected without creating a handle. */
+    mov x0, #0
+    LOAD_ADDR x1, .Lg_val1
+    bl lang_rt_mutex_create_typed
+    mov x1, #-22
+    ASSERT_EQ 900
+    mov x0, #257
+    LOAD_ADDR x1, .Lg_val1
+    bl lang_rt_mutex_create_typed
+    mov x1, #-22
+    ASSERT_EQ 901
+    mov x0, #0
+    LOAD_ADDR x1, .Lg_val1
+    bl lang_rt_rwlock_create_typed
+    mov x1, #-22
+    ASSERT_EQ 902
+
+    /* Mutex payload initialized from init, read, updated, read again. */
+    LOAD_ADDR x1, .Lg_val1
+    ldr x2, =0x1122334455667788
+    str x2, [x1]
+    mov x0, #8
+    LOAD_ADDR x1, .Lg_val1
+    bl lang_rt_mutex_create_typed
+    LOAD_ADDR x1, .Lg_recv_buf
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 903
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_mutex_get
+    mov x1, #0
+    ASSERT_EQ 904
+    LOAD_ADDR x1, .Lg_val2
+    ldr x0, [x1]
+    ldr x1, =0x1122334455667788
+    ASSERT_EQ 905
+    /* Wrong size / null destination fail closed. */
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #4
+    bl lang_rt_mutex_get
+    mov x1, #-22
+    ASSERT_EQ 906
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    mov x1, #0
+    mov x2, #8
+    bl lang_rt_mutex_get
+    mov x1, #-22
+    ASSERT_EQ 907
+    LOAD_ADDR x1, .Lg_val1
+    ldr x2, =0xCAFEBABE12345678
+    str x2, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #8
+    bl lang_rt_mutex_set
+    mov x1, #0
+    ASSERT_EQ 908
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #4
+    bl lang_rt_mutex_set
+    mov x1, #-22
+    ASSERT_EQ 909
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_mutex_get
+    mov x1, #0
+    ASSERT_EQ 910
+    LOAD_ADDR x1, .Lg_val2
+    ldr x0, [x1]
+    ldr x1, =0xCAFEBABE12345678
+    ASSERT_EQ 911
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    bl lang_rt_mutex_destroy
+    mov x1, #0
+    ASSERT_EQ 912
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_mutex_get
+    mov x1, #-22
+    ASSERT_EQ 913
+
+    /* NULL init zero-fills; legacy create has no payload. */
+    mov x0, #8
+    mov x1, #0
+    bl lang_rt_mutex_create_typed
+    LOAD_ADDR x1, .Lg_recv_buf
+    str x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    ldr x2, =-1
+    str x2, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_mutex_get
+    mov x1, #0
+    ASSERT_EQ 914
+    LOAD_ADDR x1, .Lg_val2
+    ldr x0, [x1]
+    mov x1, #0
+    ASSERT_EQ 915
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    bl lang_rt_mutex_destroy
+    mov x1, #0
+    ASSERT_EQ 916
+    bl lang_rt_mutex_create
+    LOAD_ADDR x1, .Lg_recv_buf
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 917
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_mutex_get
+    mov x1, #-22
+    ASSERT_EQ 918
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #8
+    bl lang_rt_mutex_set
+    mov x1, #-22
+    ASSERT_EQ 919
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    bl lang_rt_mutex_destroy
+    mov x1, #0
+    ASSERT_EQ 920
+
+    /* RwLock payload uses read lock for get and write lock for set. */
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #41
+    str x2, [x1]
+    mov x0, #8
+    LOAD_ADDR x1, .Lg_val1
+    bl lang_rt_rwlock_create_typed
+    LOAD_ADDR x1, .Lg_recv_buf
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 921
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_rwlock_get
+    mov x1, #0
+    ASSERT_EQ 922
+    LOAD_ADDR x1, .Lg_val2
+    ldr x0, [x1]
+    mov x1, #41
+    ASSERT_EQ 923
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #99
+    str x2, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #8
+    bl lang_rt_rwlock_set
+    mov x1, #0
+    ASSERT_EQ 924
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_rwlock_get
+    mov x1, #0
+    ASSERT_EQ 925
+    LOAD_ADDR x1, .Lg_val2
+    ldr x0, [x1]
+    mov x1, #99
+    ASSERT_EQ 926
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #4
+    bl lang_rt_rwlock_get
+    mov x1, #-22
+    ASSERT_EQ 927
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #4
+    bl lang_rt_rwlock_set
+    mov x1, #-22
+    ASSERT_EQ 928
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    bl lang_rt_rwlock_destroy
+    mov x1, #0
+    ASSERT_EQ 929
+    /* Guard payload access while the caller holds the mutex lock. */
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #19
+    str x2, [x1]
+    mov x0, #8
+    LOAD_ADDR x1, .Lg_val1
+    bl lang_rt_mutex_create_typed
+    LOAD_ADDR x1, .Lg_recv_buf
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 931
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    bl lang_rt_mutex_lock
+    mov x1, #0
+    ASSERT_EQ 932
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_mutex_guard_get
+    mov x1, #0
+    ASSERT_EQ 933
+    LOAD_ADDR x1, .Lg_val2
+    ldr x0, [x1]
+    mov x1, #19
+    ASSERT_EQ 934
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #29
+    str x2, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #8
+    bl lang_rt_mutex_guard_set
+    mov x1, #0
+    ASSERT_EQ 935
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #4
+    bl lang_rt_mutex_guard_get
+    mov x1, #-22
+    ASSERT_EQ 936
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    mov x1, #0
+    mov x2, #8
+    bl lang_rt_mutex_guard_get
+    mov x1, #-22
+    ASSERT_EQ 937
+    mov x0, #999
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_mutex_guard_get
+    mov x1, #-22
+    ASSERT_EQ 938
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    mov x1, #0
+    mov x2, #8
+    bl lang_rt_mutex_guard_set
+    mov x1, #-22
+    ASSERT_EQ 939
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    bl lang_rt_mutex_unlock
+    mov x1, #0
+    ASSERT_EQ 940
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_mutex_get
+    mov x1, #0
+    ASSERT_EQ 941
+    LOAD_ADDR x1, .Lg_val2
+    ldr x0, [x1]
+    mov x1, #29
+    ASSERT_EQ 942
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    bl lang_rt_mutex_destroy
+    mov x1, #0
+    ASSERT_EQ 943
+    bl lang_rt_mutex_create
+    LOAD_ADDR x1, .Lg_recv_buf
+    str x0, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_mutex_guard_get
+    mov x1, #-22
+    ASSERT_EQ 944
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    bl lang_rt_mutex_destroy
+    mov x1, #0
+    ASSERT_EQ 945
+
+    /* Guard payload access while holding rwlock read/write locks. */
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #55
+    str x2, [x1]
+    mov x0, #8
+    LOAD_ADDR x1, .Lg_val1
+    bl lang_rt_rwlock_create_typed
+    LOAD_ADDR x1, .Lg_recv_buf
+    str x0, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_lock
+    mov x1, #0
+    ASSERT_EQ 946
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_rwlock_guard_get
+    mov x1, #0
+    ASSERT_EQ 947
+    LOAD_ADDR x1, .Lg_val2
+    ldr x0, [x1]
+    mov x1, #55
+    ASSERT_EQ 948
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    bl lang_rt_rwlock_read_unlock
+    mov x1, #0
+    ASSERT_EQ 949
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_lock
+    mov x1, #0
+    ASSERT_EQ 950
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #88
+    str x2, [x1]
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val1
+    mov x2, #8
+    bl lang_rt_rwlock_guard_set
+    mov x1, #0
+    ASSERT_EQ 951
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_rwlock_guard_get
+    mov x1, #0
+    ASSERT_EQ 952
+    LOAD_ADDR x1, .Lg_val2
+    ldr x0, [x1]
+    mov x1, #88
+    ASSERT_EQ 953
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    bl lang_rt_rwlock_write_unlock
+    mov x1, #0
+    ASSERT_EQ 954
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_rwlock_get
+    mov x1, #0
+    ASSERT_EQ 955
+    LOAD_ADDR x1, .Lg_val2
+    ldr x0, [x1]
+    mov x1, #88
+    ASSERT_EQ 956
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #4
+    bl lang_rt_rwlock_guard_get
+    mov x1, #-22
+    ASSERT_EQ 957
+    mov x0, #999
+    LOAD_ADDR x1, .Lg_val2
+    mov x2, #8
+    bl lang_rt_rwlock_guard_get
+    mov x1, #-22
+    ASSERT_EQ 958
+    LOAD_ADDR x1, .Lg_recv_buf
+    ldr x0, [x1]
+    bl lang_rt_rwlock_destroy
+    mov x1, #0
+    ASSERT_EQ 959
+    LOAD_ADDR x0, .Ls_lockpayload_ok
+    mov x1, #15
+    bl lang_rt_print_str
+    mov x0, #0
+    bl lang_rt_exit
 
 .Lmode_magazines:
     stp x29, x30, [sp, #-16]!
@@ -3478,6 +3905,82 @@ fp_bt_outer:
     bl lang_rt_timer_destroy
     mov x1, #-22
     ASSERT_EQ 290
+
+    /* Owned-arg destructor, join_timeout, join, and close. */
+    LOAD_ADDR x1, .Lg_timer_dtor
+    str xzr, [x1]
+    LOAD_ADDR x0, .Ltimer_cb
+    LOAD_ADDR x1, .Lg_timer_dtor
+    LOAD_ADDR x2, .Ltimer_dtor_cb
+    bl lang_rt_timer_create_owned
+    LOAD_ADDR x1, .Lg_timer
+    str x0, [x1]
+    cmp x0, #0
+    cset x0, ge
+    mov x1, #1
+    ASSERT_EQ 600
+    LOAD_ADDR x1, .Lg_timer
+    ldr x0, [x1]
+    ldr x1, =5000000
+    bl lang_rt_timer_arm
+    mov x1, #0
+    ASSERT_EQ 601
+    LOAD_ADDR x1, .Lg_timer
+    ldr x0, [x1]
+    mov x1, #0
+    bl lang_rt_timer_join_timeout
+    mov x1, #-110
+    ASSERT_EQ 602
+    LOAD_ADDR x1, .Lg_timer
+    ldr x0, [x1]
+    bl lang_rt_timer_join
+    mov x1, #0
+    ASSERT_EQ 603
+    LOAD_ADDR x1, .Lg_timer_dtor
+    ldr x0, [x1]
+    mov x1, #0
+    ASSERT_EQ 604
+    LOAD_ADDR x1, .Lg_timer
+    ldr x0, [x1]
+    bl lang_rt_timer_destroy
+    mov x1, #0
+    ASSERT_EQ 605
+    LOAD_ADDR x1, .Lg_timer_dtor
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 606
+    LOAD_ADDR x1, .Lg_timer
+    ldr x0, [x1]
+    bl lang_rt_timer_close
+    mov x1, #-22
+    ASSERT_EQ 607
+    LOAD_ADDR x1, .Lg_timer_dtor
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 608
+    LOAD_ADDR x1, .Lg_timer_dtor
+    str xzr, [x1]
+    LOAD_ADDR x0, .Ltimer_cb
+    LOAD_ADDR x1, .Lg_timer_dtor
+    LOAD_ADDR x2, .Ltimer_dtor_cb
+    bl lang_rt_timer_create_owned
+    LOAD_ADDR x1, .Lg_timer
+    str x0, [x1]
+    LOAD_ADDR x1, .Lg_timer
+    ldr x0, [x1]
+    ldr x1, =5000000
+    bl lang_rt_timer_arm
+    mov x1, #0
+    ASSERT_EQ 609
+    LOAD_ADDR x1, .Lg_timer
+    ldr x0, [x1]
+    bl lang_rt_timer_close
+    mov x1, #0
+    ASSERT_EQ 610
+    LOAD_ADDR x1, .Lg_timer_dtor
+    ldr x0, [x1]
+    mov x1, #1
+    ASSERT_EQ 611
     LOAD_ADDR x0, .Lstats
     mov x1, #96
     bl lang_rt_task_scheduler_stats

@@ -31,6 +31,7 @@
  * silently fall back to the direct backend.  See docs/fast-arm64.md.
  */
 #include "fast_arm64.h"
+#include "../ir/tailcall.h"
 #include "ext_abi.h"
 
 #include "arm64.h"
@@ -42,6 +43,33 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern DwarfTypePool *dwarf_type_pool_new(void) __attribute__((weak));
+extern void dwarf_type_pool_free(DwarfTypePool *pool) __attribute__((weak));
+extern uint32_t dwarf_type_pool_alloc(DwarfTypePool *pool, DwarfTypeKind kind,
+                                      const char *name)
+    __attribute__((weak));
+extern int dwarf_type_pool_set_pointer(DwarfTypePool *pool, uint32_t index,
+                                       uint32_t target)
+    __attribute__((weak));
+extern int dwarf_type_pool_set_array(DwarfTypePool *pool, uint32_t index,
+                                     uint32_t elem, int64_t len)
+    __attribute__((weak));
+extern int dwarf_type_pool_set_fields(DwarfTypePool *pool, uint32_t index,
+                                      const DwarfFieldInfo *fields,
+                                      size_t n_fields)
+    __attribute__((weak));
+extern int dwarf_type_pool_set_enum(DwarfTypePool *pool, uint32_t index,
+                                    uint32_t underlying,
+                                    const DwarfEnumValueInfo *values,
+                                    size_t n_values)
+    __attribute__((weak));
+extern int dwarf_type_pool_set_size(DwarfTypePool *pool, uint32_t index,
+                                    uint64_t byte_size)
+    __attribute__((weak));
+extern uint32_t dwarf_type_pool_add_int(DwarfTypePool *pool, uint8_t bytes,
+                                        int is_signed)
+    __attribute__((weak));
 
 #define TRY(cg, expr)                                                       \
   do {                                                                      \
@@ -87,8 +115,14 @@ typedef struct FastDFunc {
   size_t high_off;
   size_t body_off;
   uint32_t decl_line;
-  uint32_t ret_type;
+  DwarfType ret_type;
   uint32_t frame_size;
+  DwarfVarInfo *params;
+  size_t n_params;
+  DwarfVarInfo *locals;
+  size_t n_locals;
+  DwarfLexBlock *blocks;
+  size_t n_blocks;
 } FastDFunc;
 typedef struct Cg {
   A64Code *code;
@@ -102,6 +136,7 @@ typedef struct Cg {
   size_t cap_csyms;
   LangIrIssueList *issues;
   int failed;
+  int emit_view_traps;
   int shared_runtime;
   const char *source_path;
   /* DWARF .debug_line row collection (code offsets, source positions). */
@@ -112,12 +147,17 @@ typedef struct Cg {
   FastDFunc *dfuncs;
   size_t n_dfuncs;
   size_t cap_dfuncs;
+  DwarfTypePool *type_pool;
+  uint32_t *type_map;
+  size_t n_type_map;
   DataLinkReloc *drelocs;
   size_t n_drelocs;
   size_t cap_drelocs;
   int shadow_enabled;
   A64Label trap_r0001, trap_r0002, trap_cast, trap_r0003;
   A64Label trap_assert, trap_contract, trap_oom, trap_null;
+  A64Label trap_dangling_view, trap_readonly_view;
+  size_t tail_calls_native;
 } Cg;
 
 static void buf_free(Buf *b) { free(b->data); b->data=NULL; b->len=0; b->cap=0; }
@@ -337,8 +377,15 @@ static int cg_dfunc_add(Cg *cg, const char *name, size_t low_off,
   cg->dfuncs[cg->n_dfuncs].high_off = low_off;
   cg->dfuncs[cg->n_dfuncs].body_off = low_off;
   cg->dfuncs[cg->n_dfuncs].decl_line = decl_line;
-  cg->dfuncs[cg->n_dfuncs].ret_type = LIR_T_VOID;
+  memset(&cg->dfuncs[cg->n_dfuncs].ret_type, 0,
+         sizeof(cg->dfuncs[cg->n_dfuncs].ret_type));
   cg->dfuncs[cg->n_dfuncs].frame_size = 0u;
+  cg->dfuncs[cg->n_dfuncs].params = NULL;
+  cg->dfuncs[cg->n_dfuncs].n_params = 0u;
+  cg->dfuncs[cg->n_dfuncs].locals = NULL;
+  cg->dfuncs[cg->n_dfuncs].n_locals = 0u;
+  cg->dfuncs[cg->n_dfuncs].blocks = NULL;
+  cg->dfuncs[cg->n_dfuncs].n_blocks = 0u;
   cg->n_dfuncs++;
   return id;
 }
@@ -842,11 +889,36 @@ static void emit_ld_cell(Cg *cg, LangIrNativeSlot slot, A64Reg rt, A64Reg rn,
   }
   if (slot.width == 1u) {
     if (total >= 0 && total <= 4095) {
-      TRY(cg, a64_ldrb_imm(cg->code, rt, rn, (uint32_t)total));
+      if (slot.is_signed != 0u) {
+        TRY(cg, a64_ldrsb_imm(cg->code, rt, rn, (uint32_t)total));
+      } else {
+        TRY(cg, a64_ldrb_imm(cg->code, rt, rn, (uint32_t)total));
+      }
       return;
     }
     emit_addr_off(cg, tmp, rn, total);
-    TRY(cg, a64_ldrb_imm(cg->code, rt, tmp, 0u));
+    if (slot.is_signed != 0u) {
+      TRY(cg, a64_ldrsb_imm(cg->code, rt, tmp, 0u));
+    } else {
+      TRY(cg, a64_ldrb_imm(cg->code, rt, tmp, 0u));
+    }
+    return;
+  }
+  if (slot.width == 2u) {
+    if (total >= 0 && total <= 8190 && (total & 1) == 0) {
+      if (slot.is_signed != 0u) {
+        TRY(cg, a64_ldrsh_imm(cg->code, rt, rn, (uint32_t)total));
+      } else {
+        TRY(cg, a64_ldrh_imm(cg->code, rt, rn, (uint32_t)total));
+      }
+      return;
+    }
+    emit_addr_off(cg, tmp, rn, total);
+    if (slot.is_signed != 0u) {
+      TRY(cg, a64_ldrsh_imm(cg->code, rt, tmp, 0u));
+    } else {
+      TRY(cg, a64_ldrh_imm(cg->code, rt, tmp, 0u));
+    }
     return;
   }
   if (total >= 0 && total <= 16380 && (total & 3) == 0) {
@@ -886,6 +958,15 @@ static void emit_st_cell(Cg *cg, LangIrNativeSlot slot, A64Reg rt, A64Reg rn,
     }
     emit_addr_off(cg, tmp, rn, total);
     TRY(cg, a64_strb_imm(cg->code, rt, tmp, 0u));
+    return;
+  }
+  if (slot.width == 2u) {
+    if (total >= 0 && total <= 8190 && (total & 1) == 0) {
+      TRY(cg, a64_strh_imm(cg->code, rt, rn, (uint32_t)total));
+      return;
+    }
+    emit_addr_off(cg, tmp, rn, total);
+    TRY(cg, a64_strh_imm(cg->code, rt, tmp, 0u));
     return;
   }
   if (total >= 0 && total <= 16380 && (total & 3) == 0) {
@@ -1094,8 +1175,14 @@ static const char k_msg_oom[] =
 static const char k_code_r0002[] = "R0002";
 static const char k_code_r0004[] = "R0004";
 static const char k_code_r0005[] = "R0005";
+static const char k_code_r0006[] = "R0007";
+static const char k_code_r0007[] = "R0008";
 static const char k_msg_null[] =
     "lang: runtime error [R0005]: null pointer dereference\n";
+static const char k_msg_dangling_view[] =
+    "lang: runtime error [R0007]: dangling view reference\n";
+static const char k_msg_readonly_view[] =
+    "lang: runtime error [R0008]: mutation through read-only view\n";
 /* Shared-runtime message bodies: lang_rt_trap/lang_rt_fatal add the prefix,
  * code and trailing newline. */
 static const char k_rt_msg_cast_range[] = "cast out of range";
@@ -1103,6 +1190,9 @@ static const char k_rt_msg_assert[] = "assertion failed";
 static const char k_rt_msg_contract[] = "contract violation";
 static const char k_rt_msg_oom[] = "out of memory";
 static const char k_rt_msg_null[] = "null pointer dereference";
+static const char k_rt_msg_dangling_view[] = "dangling view reference";
+static const char k_rt_msg_readonly_view[] =
+    "mutation through read-only view";
 
 static int cg_literal(Cg *cg, const char *name, const char *bytes,
                       size_t len) {
@@ -1221,6 +1311,16 @@ static int module_may_trap_fast(const LangIrModule *mod) {
 static const char *cg_debug_source_name_fast(Cg *cg, char *buf, size_t cap);
 
 static void cg_init_data(Cg *cg, const LangIrModule *mod) {
+  for (size_t fi = 0; mod != NULL && fi < mod->n_funcs; fi++) {
+    const LangIrFunction *fn = &mod->funcs[fi];
+    for (size_t ii = 0; ii < fn->n_instrs; ii++) {
+      LangIrOp op = fn->instrs[ii].op;
+      if (op == LIR_BOX_FREE ||
+          (op >= LIR_VIEW_NEW && op <= LIR_VIEW_INDEX_SET)) {
+        cg->emit_view_traps = 1;
+      }
+    }
+  }
   for (size_t i = 0; i < mod->n_strings; i++) {
     char nm[64];
     const LangIrString *s = &mod->strings[i];
@@ -1312,8 +1412,16 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
                      sizeof(k_code_r0002));
     (void)cg_literal(cg, "lang_code_R0004", k_code_r0004,
                      sizeof(k_code_r0004));
+    (void)cg_literal(cg, "lang_msg_R0007", k_rt_msg_dangling_view,
+                     sizeof(k_rt_msg_dangling_view));
+    (void)cg_literal(cg, "lang_msg_R0008", k_rt_msg_readonly_view,
+                     sizeof(k_rt_msg_readonly_view));
     (void)cg_literal(cg, "lang_code_R0005", k_code_r0005,
                      sizeof(k_code_r0005));
+    (void)cg_literal(cg, "lang_code_R0007", k_code_r0006,
+                     sizeof(k_code_r0006));
+    (void)cg_literal(cg, "lang_code_R0008", k_code_r0007,
+                     sizeof(k_code_r0007));
     return;
   }
   (void)cg_literal(cg, "lang_msg_R0001", k_msg_r0001,
@@ -1332,6 +1440,10 @@ static void cg_init_data(Cg *cg, const LangIrModule *mod) {
                    sizeof(k_msg_oom) - 1u);
   (void)cg_literal(cg, "lang_msg_R0005", k_msg_null,
                    sizeof(k_msg_null) - 1u);
+  (void)cg_literal(cg, "lang_msg_R0007", k_msg_dangling_view,
+                   sizeof(k_msg_dangling_view) - 1u);
+  (void)cg_literal(cg, "lang_msg_R0008", k_msg_readonly_view,
+                   sizeof(k_msg_readonly_view) - 1u);
 }
 typedef struct TState {
   int seen;
@@ -1661,8 +1773,10 @@ static int analyze_function(const LangIrModule *mod,
         break;
       }
       case LIR_FN_ADDR:
-        if (in->type != LIR_T_U64) {
-          analysis_issue(issues, fn, pos, "fn.addr requires type u64");
+        if (in->type != LIR_T_U64 &&
+            (in->type >= mod->n_types ||
+             mod->types[in->type].kind != LIR_T_FN)) {
+          analysis_issue(issues, fn, pos, "fn.addr requires type u64 or fn");
           rc = 1;
           type_ok = 0;
         } else if (in->a >= mod->n_funcs) {
@@ -1850,7 +1964,8 @@ static int analyze_function(const LangIrModule *mod,
       case LIR_STRUCT_NEW: {
         if (in->type >= mod->n_types ||
             mod->types[in->type].kind != LIR_T_STRUCT ||
-            mod->types[in->type].fields == NULL) {
+            (mod->types[in->type].n_fields > 0u &&
+             mod->types[in->type].fields == NULL)) {
           analysis_issue(issues, fn, pos, "struct.new requires a struct type");
           rc = 1;
           type_ok = 0;
@@ -2052,6 +2167,8 @@ static int analyze_function(const LangIrModule *mod,
         break;
       case LIR_VIEW_NEW:
         if (in->type >= mod->n_types || in->type == LIR_T_VOID ||
+            analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
+                                "view.new") != 0 ||
             analysis_pop_expect(mod, fn, &cur, LIR_T_I64, pos, issues,
                                 "view.new") != 0 ||
             tstate_push(&cur, LIR_T_I64) != 0) {
@@ -2485,6 +2602,49 @@ static int analyze_function(const LangIrModule *mod,
         }
         break;
       }
+      case LIR_CALL_INDIRECT: {
+        if (in->a >= mod->n_types || mod->types[in->a].kind != LIR_T_FN) {
+          analysis_issue(issues, fn, pos,
+                         "call.indirect requires a function type");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        const LangIrType *ft = &mod->types[in->a];
+        if (in->b != ft->n_fn_params || in->type != ft->fn_ret) {
+          analysis_issue(issues, fn, pos,
+                         "call.indirect signature mismatch");
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        for (uint32_t k = in->b; k > 0; k--) {
+          if (analysis_pop_expect(mod, fn, &cur,
+                                  ft->fn_params[k - 1u], pos, issues,
+                                  "call.indirect") != 0) {
+            rc = 1;
+            type_ok = 0;
+            break;
+          }
+        }
+        if (!type_ok) {
+          break;
+        }
+        if (analysis_pop_expect(mod, fn, &cur, in->a, pos, issues,
+                                "call.indirect") != 0) {
+          rc = 1;
+          type_ok = 0;
+          break;
+        }
+        if (ft->fn_ret != LIR_T_VOID &&
+            tstate_push(&cur, ft->fn_ret) != 0) {
+          analysis_issue(issues, fn, pos,
+                         "out of memory in direct arm64 analysis");
+          rc = 1;
+          type_ok = 0;
+        }
+        break;
+      }
       case LIR_CALL_BUILTIN: {
         if (in->a >= (uint32_t)LIR_B_COUNT ||
             lang_ir_builtin_arity(in->a) != (int)in->b) {
@@ -2604,6 +2764,42 @@ static int analyze_function(const LangIrModule *mod,
     }
     const LangIrFunction *callee = &mod->funcs[fn->instrs[i].a];
     size_t spill = arm64_call_spill_count(mod, callee);
+    if (spill > out->max_spill) {
+      out->max_spill = spill;
+    }
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (out->depth[i] == SIZE_MAX ||
+        fn->instrs[i].op != LIR_CALL_INDIRECT) {
+      continue;
+    }
+    const LangIrInstr *in = &fn->instrs[i];
+    if (in->a >= mod->n_types || mod->types[in->a].kind != LIR_T_FN) {
+      continue;
+    }
+    const LangIrType *ft = &mod->types[in->a];
+    size_t gi = 0, fi = 0, spill = 0;
+    int spilled = 0;
+    for (uint32_t k = 0; k < ft->n_fn_params; k++) {
+      uint32_t pt = ft->fn_params[k];
+      if (spilled) {
+        spill++;
+        continue;
+      }
+      if (pt == LIR_T_F64) {
+        if (fi < 8u) {
+          fi++;
+        } else {
+          spill++;
+          spilled = 1;
+        }
+      } else if (gi < 8u) {
+        gi++;
+      } else {
+        spill++;
+        spilled = 1;
+      }
+    }
     if (spill > out->max_spill) {
       out->max_spill = spill;
     }
@@ -2764,44 +2960,38 @@ static void emit_rt_alloc(Cg *cg) {
   e_ret(cg);
 }
 
-/* Byte copy helper: x0=dst, x1=src, x2=count.  Clobbers x9..x17. */
+/* Optimized copy helper: x0=dst, x1=src, x2=count.  Copies 8-byte
+ * chunks (AArch64 permits unaligned normal-memory loads/stores) with a
+ * byte tail.  Clobbers x9..x14. */
 static void emit_rt_memcpy(Cg *cg) {
   (void)cg_begin_code(cg, "__lang_rt_memcpy", 0, 1);
   e_mov_reg(cg, A64_X9, A64_X0);
   e_mov_reg(cg, A64_X10, A64_X1);
   e_mov_reg(cg, A64_X11, A64_X2);
-  A64Label loop = cg_new_label(cg);
+  A64Label qloop = cg_new_label(cg);
+  A64Label bloop = cg_new_label(cg);
   A64Label done = cg_new_label(cg);
   if (cg->failed) {
     return;
   }
-  bind_label(cg, loop);
   e_cbz(cg, A64_X11, done);
-  /* load byte at x10 into x14 */
-  e_and_imm(cg, A64_X13, A64_X10, UINT64_C(7));
-  e_lsl_imm(cg, A64_X13, A64_X13, 3u);
-  e_lsr_imm(cg, A64_X14, A64_X10, 3u);
-  e_lsl_imm(cg, A64_X14, A64_X14, 3u);
-  TRY(cg, a64_ldr_imm(cg->code, A64_X14, A64_X14, 0u));
-  e_lsr_reg(cg, A64_X14, A64_X14, A64_X13);
-  e_and_imm(cg, A64_X14, A64_X14, UINT64_C(0xff));
-  /* store byte into aligned word at x9 */
-  e_and_imm(cg, A64_X13, A64_X9, UINT64_C(7));
-  e_lsl_imm(cg, A64_X13, A64_X13, 3u);
-  e_lsr_imm(cg, A64_X15, A64_X9, 3u);
-  e_lsl_imm(cg, A64_X15, A64_X15, 3u);
-  TRY(cg, a64_ldr_imm(cg->code, A64_X16, A64_X15, 0u));
-  e_mov_imm(cg, A64_X17, UINT64_C(0xff));
-  e_lsl_reg(cg, A64_X17, A64_X17, A64_X13);
-  e_not(cg, A64_X17, A64_X17);
-  e_and_reg(cg, A64_X16, A64_X16, A64_X17);
-  e_lsl_reg(cg, A64_X14, A64_X14, A64_X13);
-  e_orr_reg(cg, A64_X16, A64_X16, A64_X14);
-  TRY(cg, a64_str_imm(cg->code, A64_X16, A64_X15, 0u));
+  bind_label(cg, qloop);
+  e_cmp_imm(cg, A64_X11, 8u, 0u);
+  e_b_cond(cg, A64_COND_CC, bloop);
+  TRY(cg, a64_ldr_imm(cg->code, A64_X14, A64_X10, 0u));
+  TRY(cg, a64_str_imm(cg->code, A64_X14, A64_X9, 0u));
+  e_add_imm(cg, A64_X10, A64_X10, 8u, 0u);
+  e_add_imm(cg, A64_X9, A64_X9, 8u, 0u);
+  e_sub_imm(cg, A64_X11, A64_X11, 8u, 0u);
+  e_cbnz(cg, A64_X11, qloop);
+  e_b(cg, done);
+  bind_label(cg, bloop);
+  TRY(cg, a64_ldrb_imm(cg->code, A64_X14, A64_X10, 0u));
+  TRY(cg, a64_strb_imm(cg->code, A64_X14, A64_X9, 0u));
   e_add_imm(cg, A64_X10, A64_X10, 1u, 0u);
   e_add_imm(cg, A64_X9, A64_X9, 1u, 0u);
   e_sub_imm(cg, A64_X11, A64_X11, 1u, 0u);
-  e_b(cg, loop);
+  e_cbnz(cg, A64_X11, bloop);
   bind_label(cg, done);
   e_ret(cg);
 }
@@ -2901,41 +3091,43 @@ static void emit_rt_print_bool(Cg *cg) {
 }
 
 static void emit_rt_str_eq(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_str_eq", 0, 1);
+  (void)cg_begin_code(cg, "__lang_rt_str_eq", 0, 2);
   A64Label ret0 = cg_new_label(cg);
   A64Label ret1 = cg_new_label(cg);
-  A64Label loop = cg_new_label(cg);
+  A64Label qloop = cg_new_label(cg);
+  A64Label bloop = cg_new_label(cg);
   if (cg->failed) {
     return;
   }
-  TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X0, 0u)); /* data a */
+  TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X0, 0u));  /* data a */
   TRY(cg, a64_ldr_imm(cg->code, A64_X10, A64_X0, 8u)); /* len a */
   TRY(cg, a64_ldr_imm(cg->code, A64_X11, A64_X1, 0u)); /* data b */
   TRY(cg, a64_ldr_imm(cg->code, A64_X12, A64_X1, 8u)); /* len b */
   e_cmp_reg(cg, A64_X10, A64_X12);
   e_b_cond(cg, A64_COND_NE, ret0);
   e_cbz(cg, A64_X10, ret1);
-  bind_label(cg, loop);
-  e_and_imm(cg, A64_X14, A64_X9, UINT64_C(7));
-  e_lsl_imm(cg, A64_X14, A64_X14, 3u);
-  e_lsr_imm(cg, A64_X15, A64_X9, 3u);
-  e_lsl_imm(cg, A64_X15, A64_X15, 3u);
-  TRY(cg, a64_ldr_imm(cg->code, A64_X15, A64_X15, 0u));
-  e_lsr_reg(cg, A64_X15, A64_X15, A64_X14);
-  e_and_imm(cg, A64_X15, A64_X15, UINT64_C(0xff));
-  e_and_imm(cg, A64_X14, A64_X11, UINT64_C(7));
-  e_lsl_imm(cg, A64_X14, A64_X14, 3u);
-  e_lsr_imm(cg, A64_X16, A64_X11, 3u);
-  e_lsl_imm(cg, A64_X16, A64_X16, 3u);
-  TRY(cg, a64_ldr_imm(cg->code, A64_X16, A64_X16, 0u));
-  e_lsr_reg(cg, A64_X16, A64_X16, A64_X14);
-  e_and_imm(cg, A64_X16, A64_X16, UINT64_C(0xff));
+  e_mov_reg(cg, A64_X14, A64_X10);
+  bind_label(cg, qloop);
+  e_cmp_imm(cg, A64_X14, 8u, 0u);
+  e_b_cond(cg, A64_COND_CC, bloop);
+  TRY(cg, a64_ldr_imm(cg->code, A64_X15, A64_X9, 0u));
+  TRY(cg, a64_ldr_imm(cg->code, A64_X16, A64_X11, 0u));
+  e_cmp_reg(cg, A64_X15, A64_X16);
+  e_b_cond(cg, A64_COND_NE, ret0);
+  e_add_imm(cg, A64_X9, A64_X9, 8u, 0u);
+  e_add_imm(cg, A64_X11, A64_X11, 8u, 0u);
+  e_sub_imm(cg, A64_X14, A64_X14, 8u, 0u);
+  e_b(cg, qloop);
+  bind_label(cg, bloop);
+  e_cbz(cg, A64_X14, ret1);
+  TRY(cg, a64_ldrb_imm(cg->code, A64_X15, A64_X9, 0u));
+  TRY(cg, a64_ldrb_imm(cg->code, A64_X16, A64_X11, 0u));
   e_cmp_reg(cg, A64_X15, A64_X16);
   e_b_cond(cg, A64_COND_NE, ret0);
   e_add_imm(cg, A64_X9, A64_X9, 1u, 0u);
   e_add_imm(cg, A64_X11, A64_X11, 1u, 0u);
-  e_sub_imm(cg, A64_X10, A64_X10, 1u, 0u);
-  e_cbnz(cg, A64_X10, loop);
+  e_sub_imm(cg, A64_X14, A64_X14, 1u, 0u);
+  e_b(cg, bloop);
   bind_label(cg, ret1);
   e_mov_imm(cg, A64_X0, 1u);
   e_ret(cg);
@@ -2945,49 +3137,49 @@ static void emit_rt_str_eq(Cg *cg) {
 }
 
 static void emit_rt_str_cmp(Cg *cg) {
-  (void)cg_begin_code(cg, "__lang_rt_str_cmp", 0, 1);
-  A64Label loop = cg_new_label(cg);
+  (void)cg_begin_code(cg, "__lang_rt_str_cmp", 0, 2);
+  A64Label min_ok = cg_new_label(cg);
+  A64Label qloop = cg_new_label(cg);
+  A64Label bloop = cg_new_label(cg);
   A64Label tail = cg_new_label(cg);
   A64Label less = cg_new_label(cg);
   A64Label greater = cg_new_label(cg);
-  A64Label min_ok = cg_new_label(cg);
   if (cg->failed) {
     return;
   }
-  TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X0, 0u));
-  TRY(cg, a64_ldr_imm(cg->code, A64_X11, A64_X0, 8u));
-  TRY(cg, a64_ldr_imm(cg->code, A64_X10, A64_X1, 0u));
-  TRY(cg, a64_ldr_imm(cg->code, A64_X12, A64_X1, 8u));
-  e_mov_reg(cg, A64_X13, A64_X11);
-  e_cmp_reg(cg, A64_X11, A64_X12);
+  TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X0, 0u));  /* data a */
+  TRY(cg, a64_ldr_imm(cg->code, A64_X10, A64_X0, 8u)); /* len a */
+  TRY(cg, a64_ldr_imm(cg->code, A64_X11, A64_X1, 0u)); /* data b */
+  TRY(cg, a64_ldr_imm(cg->code, A64_X12, A64_X1, 8u)); /* len b */
+  e_mov_reg(cg, A64_X13, A64_X10);
+  e_cmp_reg(cg, A64_X10, A64_X12);
   e_b_cond(cg, A64_COND_LS, min_ok);
   e_mov_reg(cg, A64_X13, A64_X12);
   bind_label(cg, min_ok);
-  bind_label(cg, loop);
+  bind_label(cg, qloop);
+  e_cmp_imm(cg, A64_X13, 8u, 0u);
+  e_b_cond(cg, A64_COND_CC, bloop);
+  TRY(cg, a64_ldr_imm(cg->code, A64_X14, A64_X9, 0u));
+  TRY(cg, a64_ldr_imm(cg->code, A64_X15, A64_X11, 0u));
+  e_cmp_reg(cg, A64_X14, A64_X15);
+  e_b_cond(cg, A64_COND_NE, bloop);
+  e_add_imm(cg, A64_X9, A64_X9, 8u, 0u);
+  e_add_imm(cg, A64_X11, A64_X11, 8u, 0u);
+  e_sub_imm(cg, A64_X13, A64_X13, 8u, 0u);
+  e_b(cg, qloop);
+  bind_label(cg, bloop);
   e_cbz(cg, A64_X13, tail);
-  e_and_imm(cg, A64_X14, A64_X9, UINT64_C(7));
-  e_lsl_imm(cg, A64_X14, A64_X14, 3u);
-  e_lsr_imm(cg, A64_X15, A64_X9, 3u);
-  e_lsl_imm(cg, A64_X15, A64_X15, 3u);
-  TRY(cg, a64_ldr_imm(cg->code, A64_X15, A64_X15, 0u));
-  e_lsr_reg(cg, A64_X15, A64_X15, A64_X14);
-  e_and_imm(cg, A64_X15, A64_X15, UINT64_C(0xff));
-  e_and_imm(cg, A64_X14, A64_X10, UINT64_C(7));
-  e_lsl_imm(cg, A64_X14, A64_X14, 3u);
-  e_lsr_imm(cg, A64_X16, A64_X10, 3u);
-  e_lsl_imm(cg, A64_X16, A64_X16, 3u);
-  TRY(cg, a64_ldr_imm(cg->code, A64_X16, A64_X16, 0u));
-  e_lsr_reg(cg, A64_X16, A64_X16, A64_X14);
-  e_and_imm(cg, A64_X16, A64_X16, UINT64_C(0xff));
-  e_cmp_reg(cg, A64_X15, A64_X16);
+  TRY(cg, a64_ldrb_imm(cg->code, A64_X14, A64_X9, 0u));
+  TRY(cg, a64_ldrb_imm(cg->code, A64_X15, A64_X11, 0u));
+  e_cmp_reg(cg, A64_X14, A64_X15);
   e_b_cond(cg, A64_COND_CC, less);
   e_b_cond(cg, A64_COND_HI, greater);
   e_add_imm(cg, A64_X9, A64_X9, 1u, 0u);
-  e_add_imm(cg, A64_X10, A64_X10, 1u, 0u);
+  e_add_imm(cg, A64_X11, A64_X11, 1u, 0u);
   e_sub_imm(cg, A64_X13, A64_X13, 1u, 0u);
-  e_b(cg, loop);
+  e_b(cg, bloop);
   bind_label(cg, tail);
-  e_cmp_reg(cg, A64_X11, A64_X12);
+  e_cmp_reg(cg, A64_X10, A64_X12);
   e_b_cond(cg, A64_COND_CC, less);
   e_b_cond(cg, A64_COND_HI, greater);
   e_mov_imm(cg, A64_X0, 0u);
@@ -3497,6 +3689,62 @@ static void emit_store_stack(FnGen *g, size_t idx, A64Reg r) {
   emit_st_off(g->cg, r, A64_SP, (int64_t)fn_stack_off(g, idx));
 }
 
+#define VIEW_FLAG_MUT 1u
+#define VIEW_KIND_SHIFT 1u
+#define VIEW_KIND_MASK 3u
+#define VIEW_KIND_LOCAL 1u
+#define VIEW_KIND_BOX 2u
+#define VIEW_KIND_INHERIT 3u
+#define VIEW_DESC_BYTES 32u
+#define BOX_HEADER_BYTES 16u
+#define BOX_CELL_MAGIC UINT64_C(0x4C4F5245424F5831)
+
+static void emit_view_validate(FnGen *g, size_t hslot, int require_mut) {
+  Cg *cg = g->cg;
+  A64Label done = cg_new_label(cg);
+  A64Label local_chk = cg_new_label(cg);
+  A64Label box_chk = cg_new_label(cg);
+  emit_load_stack(g, hslot, A64_X9);
+  e_cmp_imm(cg, A64_X9, 0u, 0u);
+  emit_trap_if(cg, A64_COND_EQ, cg->trap_dangling_view);
+  emit_ld_off(cg, A64_X10, A64_X9, 16);
+  if (require_mut) {
+    e_and_imm(cg, A64_X11, A64_X10, 1u);
+    e_cmp_imm(cg, A64_X11, 0u, 0u);
+    emit_trap_if(cg, A64_COND_EQ, cg->trap_readonly_view);
+  }
+  emit_ld_off(cg, A64_X11, A64_X9, 0);
+  e_cmp_imm(cg, A64_X11, 0u, 0u);
+  emit_trap_if(cg, A64_COND_EQ, cg->trap_dangling_view);
+  e_lsr_imm(cg, A64_X12, A64_X10, VIEW_KIND_SHIFT);
+  e_and_imm(cg, A64_X12, A64_X12, VIEW_KIND_MASK);
+  e_cmp_imm(cg, A64_X12, VIEW_KIND_LOCAL, 0u);
+  e_b_cond(cg, A64_COND_EQ, local_chk);
+  e_cmp_imm(cg, A64_X12, VIEW_KIND_BOX, 0u);
+  e_b_cond(cg, A64_COND_EQ, box_chk);
+  e_b(cg, done);
+  bind_label(cg, local_chk);
+  emit_ld_off(cg, A64_X11, A64_X9, 24);
+  e_cmp_imm(cg, A64_X11, 0u, 0u);
+  emit_trap_if(cg, A64_COND_EQ, cg->trap_dangling_view);
+  emit_ld_off(cg, A64_X12, A64_X11, 0);
+  e_cmp_imm(cg, A64_X12, 0u, 0u);
+  emit_trap_if(cg, A64_COND_EQ, cg->trap_dangling_view);
+  e_add_imm(cg, A64_X14, A64_SP, 0u, 0u);
+  e_cmp_reg(cg, A64_X11, A64_X14);
+  emit_trap_if(cg, A64_COND_CC, cg->trap_dangling_view);
+  e_b(cg, done);
+  bind_label(cg, box_chk);
+  emit_ld_off(cg, A64_X12, A64_X9, 24);
+  e_cmp_imm(cg, A64_X12, 0u, 0u);
+  emit_trap_if(cg, A64_COND_EQ, cg->trap_dangling_view);
+  emit_ld_off(cg, A64_X12, A64_X12, 0);
+  e_mov_imm(cg, A64_X13, BOX_CELL_MAGIC);
+  e_cmp_reg(cg, A64_X12, A64_X13);
+  emit_trap_if(cg, A64_COND_NE, cg->trap_dangling_view);
+  bind_label(cg, done);
+}
+
 /* f64 stack slots hold raw IEEE-754 bits, so they can be loaded/stored either
  * through an integer register or directly into/from a D register. */
 static void emit_load_d_stack(FnGen *g, size_t idx, A64DReg r) {
@@ -3524,6 +3772,54 @@ static uint32_t enum_total_payloads(const LangIrModule *mod,
     total += t->variants[v].n_payload;
   }
   return total;
+}
+
+static void e_enum_mask_low(Cg *cg, A64Reg r, unsigned bits) {
+  if (bits >= 64u) {
+    return;
+  }
+  if (bits == 1u) {
+    e_and_imm(cg, r, r, 1u);
+  } else if (bits == 8u) {
+    e_and_imm(cg, r, r, UINT64_C(0xff));
+  } else if (bits == 16u) {
+    e_and_imm(cg, r, r, UINT64_C(0xffff));
+  } else if (bits == 32u) {
+    e_lsl_imm(cg, r, r, 32u);
+    e_lsr_imm(cg, r, r, 32u);
+  }
+}
+
+static void e_enum_decode_payload(Cg *cg, const LangIrModule *mod,
+                                  uint32_t etype, uint32_t variant,
+                                  uint32_t payload, A64Reg r) {
+  unsigned bits =
+      lang_ir_enum_payload_width(mod, etype, variant, payload);
+  if (bits == 0u) {
+    bits = 32u;
+  }
+  if (lang_ir_enum_payload_signed(mod, etype, variant, payload)) {
+    if (bits < 64u) {
+      e_lsl_imm(cg, r, r, 64u - bits);
+      e_asr_imm(cg, r, r, 64u - bits);
+    }
+  } else {
+    e_enum_mask_low(cg, r, bits);
+  }
+}
+
+static void e_enum_niche_tag(Cg *cg, const LangIrModule *mod,
+                             uint32_t etype, A64Reg r) {
+  int nullary = lang_ir_enum_niche_nullary(mod, etype);
+  int payload = lang_ir_enum_niche_payload(mod, etype);
+  A64Label null_lbl = cg_new_label(cg);
+  A64Label done = cg_new_label(cg);
+  e_cbz(cg, r, null_lbl);
+  e_mov_imm(cg, r, payload >= 0 ? (uint64_t)payload : 0u);
+  e_b(cg, done);
+  bind_label(cg, null_lbl);
+  e_mov_imm(cg, r, nullary >= 0 ? (uint64_t)nullary : 0u);
+  bind_label(cg, done);
 }
 
 typedef struct FastIntTypes {
@@ -4052,16 +4348,56 @@ static void fast_arm64_ext_zero(Cg *cg, int64_t off, uint64_t bytes) {
   }
 }
 
+static void fast_arm64_ext_emit_guards(Cg *cg, const ExtAbiInfo *info,
+                                       const ExtAbiLeaf *lf, int64_t rtemp,
+                                       int from_c, A64Label skip) {
+  for (uint32_t i = 0u; i < lf->guard_count; i++) {
+    const ExtAbiGuard *g = &info->guards[lf->guard_start + i];
+    if (from_c) {
+      fast_arm64_ext_ld_sp(cg, A64_X9, rtemp + (int64_t)g->c_tag_off, 4u,
+                           0u);
+    } else {
+      uint32_t chain[EXT_ABI_MAX_DEPTH + 1u];
+      size_t n = 0u;
+      int32_t node = (int32_t)g->enum_node;
+      while (node >= 0 && n < EXT_ABI_MAX_DEPTH + 1u) {
+        chain[n++] = (uint32_t)node;
+        node = info->nodes[(uint32_t)node].parent;
+      }
+      A64Reg cur = A64_X10;
+      for (size_t j = n; j > 1u; j--) {
+        const ExtAbiNode *child = &info->nodes[chain[j - 2u]];
+        emit_ld_off(cg, A64_X11, cur, child->parent_slot_off);
+        cur = A64_X11;
+      }
+      emit_ld_off(cg, A64_X9, cur, 0);
+    }
+    e_mov_imm(cg, A64_X12, g->variant);
+    e_cmp_reg(cg, A64_X9, A64_X12);
+    e_b_cond(cg, A64_COND_NE, skip);
+  }
+}
+
 static void fast_arm64_ext_copy_out(Cg *cg, const ExtAbiInfo *info, int64_t temp) {
   for (uint32_t i = 0u; i < info->leaf_count; i++) {
     const ExtAbiLeaf *lf = &info->leaves[i];
+    A64Label skip = lf->depth > 0u || lf->guard_count > 0u
+                        ? cg_new_label(cg)
+                        : 0u;
+    if (lf->guard_count > 0u) {
+      fast_arm64_ext_emit_guards(cg, info, lf, 0, 0, skip);
+    }
     A64Reg cur = A64_X10;
     for (uint8_t d = 0u; d < lf->depth; d++) {
       emit_ld_off(cg, A64_X11, cur, lf->slot_off[d]);
+      e_cbz(cg, A64_X11, skip);
       cur = A64_X11;
     }
     emit_ld_off(cg, A64_X9, cur, lf->slot_off[lf->depth]);
     fast_arm64_ext_st_sp(cg, A64_X9, temp + (int64_t)lf->c_off, lf->width);
+    if (lf->depth > 0u || lf->guard_count > 0u) {
+      bind_label(cg, skip);
+    }
   }
 }
 
@@ -4080,11 +4416,18 @@ static void fast_arm64_ext_copy_in(Cg *cg, const ExtAbiInfo *info, int64_t rtemp
   }
   for (uint32_t i = 0u; i < info->leaf_count; i++) {
     const ExtAbiLeaf *lf = &info->leaves[i];
+    A64Label skip = lf->guard_count > 0u ? cg_new_label(cg) : 0u;
+    if (lf->guard_count > 0u) {
+      fast_arm64_ext_emit_guards(cg, info, lf, rtemp, 1, skip);
+    }
     emit_ld_off(cg, A64_X10, A64_SP,
                 nbase + 8 * (int64_t)(uint32_t)lf->node);
     fast_arm64_ext_ld_sp(cg, A64_X9, rtemp + (int64_t)lf->c_off, lf->width,
                     lf->sign_ext);
     emit_st_off(cg, A64_X9, A64_X10, lf->slot_off[lf->depth]);
+    if (lf->guard_count > 0u) {
+      bind_label(cg, skip);
+    }
   }
   emit_ld_off(cg, A64_X0, A64_SP, nbase);
 }
@@ -4110,6 +4453,7 @@ static void fast_arm64_ext_call_core(FnGen *g, const LangIrModule *mod, size_t f
   if (ret_info.is_agg && !ret_info.supported) {
     cg_fail(cg, "extern C aggregate return shape is not supported by the "
                 "fast AArch64 ABI marshaller");
+    lang_ext_abi_info_free(&ret_info);
     return;
   }
   size_t gi = 0u, fpi = 0u, stack_bytes = 0u, temp_bytes = 0u;
@@ -4120,6 +4464,8 @@ static void fast_arm64_ext_call_core(FnGen *g, const LangIrModule *mod, size_t f
     if (info.is_agg && !info.supported) {
       cg_fail(cg, "extern C aggregate parameter shape is not supported by "
                   "the fast AArch64 ABI marshaller");
+      lang_ext_abi_info_free(&info);
+      lang_ext_abi_info_free(&ret_info);
       return;
     }
     if (agg) {
@@ -4161,6 +4507,7 @@ static void fast_arm64_ext_call_core(FnGen *g, const LangIrModule *mod, size_t f
         stack_bytes += 8u;
       }
     }
+    lang_ext_abi_info_free(&info);
   }
   size_t tbase = stack_bytes;
   size_t rtemp = tbase + temp_bytes;
@@ -4183,6 +4530,7 @@ static void fast_arm64_ext_call_core(FnGen *g, const LangIrModule *mod, size_t f
     fast_arm64_ext_zero(cg, toff, info.size);
     load(ctx, k, A64_X10);
     fast_arm64_ext_copy_out(cg, &info, toff);
+    lang_ext_abi_info_free(&info);
   }
 
   if (ret_agg && ret_info.arm_kind == EXT_ARM_INDIRECT) {
@@ -4262,6 +4610,7 @@ static void fast_arm64_ext_call_core(FnGen *g, const LangIrModule *mod, size_t f
         stack_off += 8u;
       }
     }
+    lang_ext_abi_info_free(&info);
   }
   char name[160];
   fn_symbol_name(mod, fi, name, sizeof(name));
@@ -4281,6 +4630,7 @@ static void fast_arm64_ext_call_core(FnGen *g, const LangIrModule *mod, size_t f
     fast_arm64_ext_copy_in(cg, &ret_info, (int64_t)rtemp, (int64_t)nbase);
   }
   emit_adjust_sp(cg, scratch, 0);
+  lang_ext_abi_info_free(&ret_info);
 }
 
 static void emit_user_call(FnGen *g, const LangIrInstr *in, size_t d) {
@@ -4331,6 +4681,49 @@ static void emit_user_call(FnGen *g, const LangIrInstr *in, size_t d) {
   }
   if (callee->ret_type != LIR_T_VOID) {
     if (callee->ret_type == LIR_T_F64) {
+      e_fmov_x_from_d(cg, A64_X0, A64_D0);
+    }
+    emit_store_stack(g, base, A64_X0);
+  }
+}
+
+static void emit_indirect_call(FnGen *g, const LangIrInstr *in, size_t d) {
+  Cg *cg = g->cg;
+  if (in->a >= g->mod->n_types || g->mod->types[in->a].kind != LIR_T_FN) {
+    cg_fail(cg, "call.indirect requires a function type");
+    return;
+  }
+  const LangIrType *ft = &g->mod->types[in->a];
+  size_t n = (size_t)in->b;
+  size_t base = d - (n + 1u);
+  size_t gi = 0;
+  size_t fpi = 0;
+  size_t spill = 0;
+  int spilled = 0;
+  for (size_t k = 0; k < n; k++) {
+    uint32_t pt = ft->fn_params[k];
+    if (!spilled && pt == LIR_T_F64) {
+      if (fpi < 8u) {
+        emit_load_d_stack(g, base + 1u + k, (A64DReg)fpi);
+        fpi++;
+        continue;
+      }
+      spilled = 1;
+    } else if (!spilled && gi < 8u) {
+      emit_load_stack(g, base + 1u + k, k_arg_reg[gi]);
+      gi++;
+      continue;
+    } else {
+      spilled = 1;
+    }
+    emit_load_stack(g, base + 1u + k, A64_X9);
+    emit_st_off(cg, A64_X9, A64_SP, (int64_t)(8u * spill));
+    spill++;
+  }
+  emit_load_stack(g, base, A64_X16);
+  TRY(cg, a64_blr(cg->code, A64_X16));
+  if (ft->fn_ret != LIR_T_VOID) {
+    if (ft->fn_ret == LIR_T_F64) {
       e_fmov_x_from_d(cg, A64_X0, A64_D0);
     }
     emit_store_stack(g, base, A64_X0);
@@ -4415,8 +4808,53 @@ static void emit_builtin_call(FnGen *g, const LangIrInstr *in, size_t d) {
     case LIR_B_OS_FILE_READ:
     case LIR_B_OS_FILE_WRITE:
     case LIR_B_OS_FILE_REMOVE:
+    case LIR_B_OS_FILE_APPEND:
+    case LIR_B_OS_FILE_SIZE:
+    case LIR_B_OS_FILE_COPY:
+    case LIR_B_OS_MKDIR:
+    case LIR_B_OS_RMDIR:
+    case LIR_B_OS_RENAME:
+    case LIR_B_OS_DIR_EXISTS:
+    case LIR_B_OS_SPAWN:
+    case LIR_B_OS_WAIT:
     case LIR_B_OS_WALL_TIME_SECS:
-    case LIR_B_OS_WALL_TIME_NS: {
+    case LIR_B_OS_WALL_TIME_NS:
+    case LIR_B_OS_FD_OPEN:
+    case LIR_B_OS_FD_READ:
+    case LIR_B_OS_FD_WRITE:
+    case LIR_B_OS_FD_SEEK_SET:
+    case LIR_B_OS_FD_SEEK_CUR:
+    case LIR_B_OS_FD_SEEK_END:
+    case LIR_B_OS_FD_CLOSE:
+    case LIR_B_OS_FD_STAT:
+    case LIR_B_OS_STAT:
+    case LIR_B_OS_LSTAT:
+    case LIR_B_OS_FD_TRUNCATE:
+    case LIR_B_OS_TRUNCATE:
+    case LIR_B_OS_CHMOD:
+    case LIR_B_OS_FCHMOD:
+    case LIR_B_OS_SYMLINK:
+    case LIR_B_OS_READLINK:
+    case LIR_B_OS_PIPE:
+    case LIR_B_OS_LIST_DIR:
+    case LIR_B_OS_ENV_RAW:
+    case LIR_B_OS_SPAWN_EX:
+    case LIR_B_OS_NET_SOCKET:
+    case LIR_B_OS_NET_BIND:
+    case LIR_B_OS_NET_LISTEN:
+    case LIR_B_OS_NET_ACCEPT:
+    case LIR_B_OS_NET_CONNECT:
+    case LIR_B_OS_NET_SEND:
+    case LIR_B_OS_NET_RECV:
+    case LIR_B_OS_NET_SENDTO:
+    case LIR_B_OS_NET_RECVFROM:
+    case LIR_B_OS_NET_CLOSE:
+    case LIR_B_OS_NET_LOCAL_PORT:
+    case LIR_B_OS_NET_SOCKET6:
+    case LIR_B_OS_NET_BIND6:
+    case LIR_B_OS_NET_CONNECT6:
+    case LIR_B_OS_NET_SENDTO6:
+    case LIR_B_OS_NET_RECVFROM6: {
       const char *sym = lang_ir_os_builtin_symbol(b);
       if (argc > 0u) {
         emit_load_stack(g, base, A64_X0);
@@ -4457,6 +4895,543 @@ static void emit_frame_pop_fast(Cg *cg) {
                                      : "__lang_frame_pop");
 }
 
+/* Native tail-jump direct call lowering for the fast AArch64 backend. */
+static void emit_tail_user_call(FnGen *g, const LangIrInstr *in, size_t d) {
+  Cg *cg = g->cg;
+  const LangIrFunction *callee = &g->mod->funcs[in->a];
+  size_t n = callee->n_params;
+  size_t base = d - n;
+  emit_frame_pop_fast(cg);
+  size_t gi = 0u;
+  size_t fpi = 0u;
+  for (size_t k = 0u; k < n; k++) {
+    uint32_t pt = callee->param_types != NULL ? callee->param_types[k]
+                                               : LIR_T_I64;
+    if (pt == LIR_T_F64) {
+      emit_load_stack(g, base + k, A64_X9);
+      e_fmov_d_from_x(cg, (A64DReg)fpi, A64_X9);
+      fpi++;
+    } else {
+      emit_load_stack(g, base + k, k_arg_reg[gi]);
+      gi++;
+    }
+  }
+  char name[160];
+  fn_symbol_name(g->mod, in->a, name, sizeof(name));
+  emit_adjust_sp(cg, g->framesize, 0);
+  TRY(cg, a64_ldp_post(cg->code, A64_X29, A64_X30, A64_SP, 16));
+  e_b_symbol(cg, name);
+  cg->tail_calls_native++;
+}
+
+static void free_lex_blocks_fast(DwarfLexBlock *blocks, size_t n) {
+  if (blocks == NULL) {
+    return;
+  }
+  for (size_t i = 0u; i < n; i++) {
+    free(blocks[i].vars);
+    free_lex_blocks_fast(blocks[i].children, blocks[i].n_children);
+  }
+  free(blocks);
+}
+
+static int clone_lex_blocks_fast(const DwarfLexBlock *src, size_t n,
+                                 uint64_t add, DwarfLexBlock **out) {
+  *out = NULL;
+  if (n == 0u || src == NULL) {
+    return 0;
+  }
+  DwarfLexBlock *dst = (DwarfLexBlock *)calloc(n, sizeof(DwarfLexBlock));
+  if (dst == NULL) {
+    return -1;
+  }
+  for (size_t i = 0u; i < n; i++) {
+    dst[i].low_pc = src[i].low_pc + add;
+    dst[i].high_pc = src[i].high_pc + add;
+    if (src[i].n_vars > 0u && src[i].vars != NULL) {
+      dst[i].vars =
+          (DwarfVarInfo *)calloc(src[i].n_vars, sizeof(DwarfVarInfo));
+      if (dst[i].vars == NULL) {
+        free_lex_blocks_fast(dst, n);
+        return -1;
+      }
+      memcpy(dst[i].vars, src[i].vars,
+             src[i].n_vars * sizeof(DwarfVarInfo));
+      dst[i].n_vars = src[i].n_vars;
+    }
+    if (src[i].n_children > 0u && src[i].children != NULL) {
+      if (clone_lex_blocks_fast(src[i].children, src[i].n_children, add,
+                                &dst[i].children) != 0) {
+        free_lex_blocks_fast(dst, n);
+        return -1;
+      }
+      dst[i].n_children = src[i].n_children;
+    }
+  }
+  *out = dst;
+  return 0;
+}
+
+static DwarfTypeKind fast_ir_type_kind(LangIrTypeKind k) {
+  switch (k) {
+  case LIR_T_VOID: return DWARF_TYPE_VOID;
+  case LIR_T_BOOL: return DWARF_TYPE_BOOL;
+  case LIR_T_I32: return DWARF_TYPE_I32;
+  case LIR_T_I64: return DWARF_TYPE_I64;
+  case LIR_T_U32: return DWARF_TYPE_U32;
+  case LIR_T_U64: return DWARF_TYPE_U64;
+  case LIR_T_F64: return DWARF_TYPE_F64;
+  case LIR_T_STR: return DWARF_TYPE_STR;
+  case LIR_T_ARRAY: return DWARF_TYPE_ARRAY;
+  case LIR_T_STRUCT: return DWARF_TYPE_STRUCT;
+  case LIR_T_ENUM: return DWARF_TYPE_ENUM;
+  default: return DWARF_TYPE_OPAQUE;
+  }
+}
+
+static void cg_init_type_pool_fast(Cg *cg, const LangIrModule *mod) {
+  if (mod == NULL || mod->n_types == 0u) {
+    return;
+  }
+  if (dwarf_type_pool_new == NULL || dwarf_type_pool_free == NULL ||
+      dwarf_type_pool_alloc == NULL || dwarf_type_pool_set_pointer == NULL ||
+      dwarf_type_pool_set_array == NULL ||
+      dwarf_type_pool_set_fields == NULL ||
+      dwarf_type_pool_set_enum == NULL || dwarf_type_pool_set_size == NULL ||
+      dwarf_type_pool_add_int == NULL) {
+    return;
+  }
+  size_t n = mod->n_types;
+  uint32_t *map = (uint32_t *)calloc(n, sizeof(uint32_t));
+  uint32_t *desc = (uint32_t *)calloc(n, sizeof(uint32_t));
+  uint32_t *aux = (uint32_t *)calloc(n, sizeof(uint32_t));
+  DwarfTypePool *pool = dwarf_type_pool_new();
+  if (map == NULL || desc == NULL || aux == NULL || pool == NULL) {
+    free(map);
+    free(desc);
+    free(aux);
+    if (pool != NULL) dwarf_type_pool_free(pool);
+    cg_fail(cg, "out of memory building DWARF type pool");
+    return;
+  }
+  uint32_t char_idx = 0u;
+  int failed = 0;
+  for (size_t i = 0u; i < n && !failed; i++) {
+    const LangIrType *t = &mod->types[i];
+    if (t->kind == LIR_T_VOID) {
+      continue;
+    }
+    if (t->kind == LIR_T_STR) {
+      if (char_idx == 0u) {
+        char_idx = dwarf_type_pool_alloc(pool, DWARF_TYPE_CHAR, "char");
+        if (char_idx == 0u) { failed = 1; break; }
+      }
+      uint32_t data_ptr =
+          dwarf_type_pool_alloc(pool, DWARF_TYPE_POINTER, NULL);
+      uint32_t sdesc = dwarf_type_pool_alloc(pool, DWARF_TYPE_STRUCT, "str");
+      uint32_t vptr = dwarf_type_pool_alloc(pool, DWARF_TYPE_POINTER, NULL);
+      if (data_ptr == 0u || sdesc == 0u || vptr == 0u ||
+          dwarf_type_pool_set_pointer(pool, data_ptr, char_idx) != 0) {
+        failed = 1;
+        break;
+      }
+      desc[i] = sdesc;
+      aux[i] = data_ptr;
+      map[i] = vptr;
+      continue;
+    }
+    if (t->kind == LIR_T_ARRAY || t->kind == LIR_T_STRUCT ||
+        t->kind == LIR_T_ENUM) {
+      uint32_t d = dwarf_type_pool_alloc(pool, fast_ir_type_kind(t->kind),
+                                         t->name);
+      uint32_t vptr = dwarf_type_pool_alloc(pool, DWARF_TYPE_POINTER, NULL);
+      if (d == 0u || vptr == 0u) {
+        failed = 1;
+        break;
+      }
+      desc[i] = d;
+      map[i] = vptr;
+      continue;
+    }
+    uint32_t idx = dwarf_type_pool_alloc(pool, fast_ir_type_kind(t->kind),
+                                         NULL);
+    if (idx == 0u) {
+      failed = 1;
+      break;
+    }
+    map[i] = idx;
+  }
+  for (size_t i = 0u; i < n && !failed; i++) {
+    const LangIrType *t = &mod->types[i];
+    if (t->kind == LIR_T_STR) {
+      if (LIR_T_U64 >= n || map[LIR_T_U64] == 0u) {
+        failed = 1;
+        break;
+      }
+      DwarfFieldInfo fields[2];
+      memset(fields, 0, sizeof(fields));
+      fields[0].name = "data";
+      fields[0].type = aux[i];
+      fields[0].byte_offset = 0u;
+      fields[1].name = "len";
+      fields[1].type = map[LIR_T_U64];
+      fields[1].byte_offset = 8u;
+      if (dwarf_type_pool_set_fields(pool, desc[i], fields, 2u) != 0 ||
+          dwarf_type_pool_set_pointer(pool, map[i], desc[i]) != 0) {
+        failed = 1;
+      }
+      continue;
+    }
+    if (t->kind == LIR_T_ARRAY) {
+      uint32_t elem_dbg = t->elem < n ? map[t->elem] : 0u;
+      if (elem_dbg == 0u) {
+        failed = 1;
+        continue;
+      }
+      if (t->compact_elem_width != 0u && t->elem < n) {
+        uint32_t ek = (uint32_t)mod->types[t->elem].kind;
+        if (ek == (uint32_t)LIR_T_I32) {
+          elem_dbg = dwarf_type_pool_add_int(pool, t->compact_elem_width, 1);
+        } else if (ek == (uint32_t)LIR_T_U32 || ek == (uint32_t)LIR_T_ENUM) {
+          elem_dbg = dwarf_type_pool_add_int(pool, t->compact_elem_width, 0);
+        }
+        if (elem_dbg == 0u) {
+          failed = 1;
+          continue;
+        }
+      }
+      if (dwarf_type_pool_set_array(pool, desc[i], elem_dbg, t->len) != 0 ||
+          dwarf_type_pool_set_pointer(pool, map[i], desc[i]) != 0) {
+        failed = 1;
+        continue;
+      }
+      if (t->compact_elem_width != 0u) {
+        uint64_t bytes = t->len > 0
+                             ? (uint64_t)t->compact_elem_width *
+                                   (uint64_t)t->len
+                             : (uint64_t)t->compact_elem_width;
+        if (dwarf_type_pool_set_size(pool, desc[i], bytes) != 0) {
+          failed = 1;
+        }
+      }
+      continue;
+    }
+    if (t->kind == LIR_T_STRUCT) {
+      DwarfFieldInfo *fields = NULL;
+      if (t->n_fields > 0u) {
+        if (t->fields == NULL) { failed = 1; break; }
+        fields = (DwarfFieldInfo *)calloc(t->n_fields,
+                                          sizeof(DwarfFieldInfo));
+        if (fields == NULL) { failed = 1; break; }
+        for (uint32_t k = 0u; k < t->n_fields; k++) {
+          uint32_t ft = t->fields[k].type;
+          if (ft >= n || map[ft] == 0u) {
+            failed = 1;
+            break;
+          }
+          uint32_t dbg_ft = map[ft];
+          if (t->fields[k].compact_width != 0u) {
+            uint32_t fk = (uint32_t)mod->types[ft].kind;
+            if (fk == (uint32_t)LIR_T_I32) {
+              dbg_ft = dwarf_type_pool_add_int(
+                  pool, t->fields[k].compact_width, 1);
+            } else if (fk == (uint32_t)LIR_T_U32 ||
+                       fk == (uint32_t)LIR_T_ENUM) {
+              dbg_ft = dwarf_type_pool_add_int(
+                  pool, t->fields[k].compact_width, 0);
+            }
+            if (dbg_ft == 0u) {
+              failed = 1;
+              break;
+            }
+          }
+          fields[k].name = t->fields[k].name;
+          fields[k].type = dbg_ft;
+          fields[k].byte_offset =
+              lang_ir_native_field(mod, (uint32_t)i, k).offset;
+        }
+      }
+      if (!failed &&
+          (dwarf_type_pool_set_fields(pool, desc[i], fields, t->n_fields) != 0 ||
+           dwarf_type_pool_set_size(
+               pool, desc[i],
+               t->n_fields > 0u
+                   ? 8u * lang_ir_native_struct_words(mod, (uint32_t)i)
+                   : 8u) != 0 ||
+           dwarf_type_pool_set_pointer(pool, map[i], desc[i]) != 0)) {
+        failed = 1;
+      }
+      free(fields);
+      continue;
+    }
+    if (t->kind == LIR_T_ENUM) {
+      if (LIR_T_I64 >= n || map[LIR_T_I64] == 0u) {
+        failed = 1;
+        break;
+      }
+      DwarfEnumValueInfo *vals = NULL;
+      if (t->n_variants > 0u) {
+        if (t->variants == NULL) { failed = 1; break; }
+        vals = (DwarfEnumValueInfo *)calloc(t->n_variants,
+                                            sizeof(DwarfEnumValueInfo));
+        if (vals == NULL) { failed = 1; break; }
+        for (uint32_t k = 0u; k < t->n_variants; k++) {
+          vals[k].name = t->variants[k].name;
+          vals[k].value = (int64_t)k;
+        }
+      }
+      if (!failed &&
+          (dwarf_type_pool_set_enum(pool, desc[i], map[LIR_T_I64], vals,
+                                    t->n_variants) != 0 ||
+           dwarf_type_pool_set_pointer(pool, map[i], desc[i]) != 0)) {
+        failed = 1;
+      }
+      free(vals);
+      continue;
+    }
+  }
+  free(desc);
+  free(aux);
+  if (failed) {
+    free(map);
+    dwarf_type_pool_free(pool);
+    cg_fail(cg, "failed to build DWARF type pool");
+    return;
+  }
+  cg->type_pool = pool;
+  cg->type_map = map;
+  cg->n_type_map = n;
+}
+
+static DwarfType fast_dwarf_type_for_ir(const Cg *cg,
+                                        const LangIrModule *mod,
+                                        uint32_t type) {
+  DwarfType dt;
+  memset(&dt, 0, sizeof(dt));
+  dt.kind = DWARF_TYPE_NONE;
+  if (mod == NULL || type == LANG_IR_NO_INDEX || (size_t)type >= mod->n_types) {
+    return dt;
+  }
+  if (cg != NULL && cg->type_map != NULL && (size_t)type < cg->n_type_map &&
+      cg->type_map[type] != 0u && mod->types[type].kind != LIR_T_VOID) {
+    dt.type_index = cg->type_map[type];
+  }
+  switch (mod->types[type].kind) {
+  case LIR_T_VOID: dt.kind = DWARF_TYPE_VOID; break;
+  case LIR_T_BOOL: dt.kind = DWARF_TYPE_BOOL; break;
+  case LIR_T_I32: dt.kind = DWARF_TYPE_I32; break;
+  case LIR_T_I64: dt.kind = DWARF_TYPE_I64; break;
+  case LIR_T_U32: dt.kind = DWARF_TYPE_U32; break;
+  case LIR_T_U64: dt.kind = DWARF_TYPE_U64; break;
+  case LIR_T_F64: dt.kind = DWARF_TYPE_F64; break;
+  case LIR_T_STR: dt.kind = DWARF_TYPE_STR; break;
+  case LIR_T_ARRAY: dt.kind = DWARF_TYPE_ARRAY; break;
+  case LIR_T_STRUCT:
+    dt.kind = DWARF_TYPE_STRUCT;
+    dt.name = mod->types[type].name;
+    break;
+  case LIR_T_ENUM:
+    dt.kind = DWARF_TYPE_ENUM;
+    dt.name = mod->types[type].name;
+    break;
+  default: dt.kind = DWARF_TYPE_OPAQUE; break;
+  }
+  return dt;
+}
+
+static uint32_t fast_local_decl_line(const LangIrFunction *fn, uint32_t idx,
+                                     uint32_t fallback) {
+  for (size_t i = 0u; i < fn->n_instrs; i++) {
+    const LangIrInstr *in = &fn->instrs[i];
+    if ((in->op == LIR_LOAD_LOCAL || in->op == LIR_STORE_LOCAL) &&
+        in->a == idx && in->line != 0u) {
+      return in->line;
+    }
+  }
+  return fallback;
+}
+
+static const char *fast_local_name(const LangIrFunction *fn, size_t k) {
+  if (fn->locals != NULL && k < fn->n_locals) {
+    return fn->locals[k].name;
+  }
+  return NULL;
+}
+
+static DwarfType fast_param_dwarf_type(const Cg *cg,
+                                       const LangIrModule *mod,
+                                       const LangIrFunction *fn, size_t k) {
+  if (fn->locals != NULL && k < fn->n_locals) {
+    return fast_dwarf_type_for_ir(cg, mod, fn->locals[k].type);
+  }
+  if (fn->param_types != NULL && k < fn->n_params) {
+    return fast_dwarf_type_for_ir(cg, mod, fn->param_types[k]);
+  }
+  return fast_dwarf_type_for_ir(cg, mod, LANG_IR_NO_INDEX);
+}
+
+static DwarfType fast_local_dwarf_type(const Cg *cg,
+                                       const LangIrModule *mod,
+                                       const LangIrFunction *fn, size_t k) {
+  if (fn->locals != NULL && k < fn->n_locals) {
+    return fast_dwarf_type_for_ir(cg, mod, fn->locals[k].type);
+  }
+  return fast_dwarf_type_for_ir(cg, mod, LANG_IR_NO_INDEX);
+}
+
+static void fast_build_vars(Cg *cg, const LangIrModule *mod,
+                            const LangIrFunction *fn, size_t outbytes,
+                            size_t framesize, uint32_t decl_line,
+                            DwarfVarInfo **out_params, size_t *out_nparams,
+                            DwarfVarInfo **out_locals, size_t *out_nlocals) {
+  *out_params = NULL;
+  *out_nparams = 0u;
+  *out_locals = NULL;
+  *out_nlocals = 0u;
+  if (framesize > (size_t)INT64_MAX - 16u) {
+    cg_fail(cg, "debug frame offset overflow");
+    return;
+  }
+  int64_t cfa_off = (int64_t)framesize + (int64_t)16u;
+  size_t np = fn->n_params;
+  size_t start = fn->n_params;
+  size_t nl = fn->n_locals > start ? fn->n_locals - start : 0u;
+  if (np > 0u) {
+    DwarfVarInfo *vars =
+        (DwarfVarInfo *)calloc(np, sizeof(DwarfVarInfo));
+    if (vars == NULL) {
+      cg_fail(cg, "out of memory recording debug variables");
+      return;
+    }
+    for (size_t k = 0u; k < np; k++) {
+      vars[k].name = fast_local_name(fn, k);
+      vars[k].type = fast_param_dwarf_type(cg, mod, fn, k);
+      vars[k].decl_line = decl_line;
+      if (k < fn->n_locals) {
+        int64_t slot = (int64_t)(outbytes + 8u * k);
+        vars[k].loc.kind = DWARF_LOC_FBREG;
+        vars[k].loc.offset = slot - cfa_off;
+      }
+    }
+    *out_params = vars;
+    *out_nparams = np;
+  }
+  if (nl > 0u) {
+    DwarfVarInfo *vars =
+        (DwarfVarInfo *)calloc(nl, sizeof(DwarfVarInfo));
+    if (vars == NULL) {
+      free(*out_params);
+      *out_params = NULL;
+      *out_nparams = 0u;
+      cg_fail(cg, "out of memory recording debug variables");
+      return;
+    }
+    for (size_t j = 0u; j < nl; j++) {
+      size_t idx = start + j;
+      vars[j].name = fast_local_name(fn, idx);
+      vars[j].type = fast_local_dwarf_type(cg, mod, fn, idx);
+      vars[j].decl_line =
+          fast_local_decl_line(fn, (uint32_t)idx, decl_line);
+      int64_t slot = (int64_t)(outbytes + 8u * idx);
+      vars[j].loc.kind = DWARF_LOC_FBREG;
+      vars[j].loc.offset = slot - cfa_off;
+    }
+    *out_locals = vars;
+    *out_nlocals = nl;
+  }
+}
+
+static int fast_build_lex_blocks(const LangIrFunction *fn,
+                                 const DwarfVarInfo *locals, size_t n_locals,
+                                 size_t low_off, size_t high_off,
+                                 const size_t *local_low,
+                                 const size_t *local_high,
+                                 DwarfLexBlock **out_blocks,
+                                 size_t *out_n) {
+  *out_blocks = NULL;
+  *out_n = 0u;
+  if (n_locals == 0u || locals == NULL || high_off <= low_off) {
+    return 0;
+  }
+  size_t *lo = (size_t *)calloc(n_locals, sizeof(size_t));
+  size_t *hi = (size_t *)calloc(n_locals, sizeof(size_t));
+  size_t *suf_lo = (size_t *)calloc(n_locals, sizeof(size_t));
+  size_t *suf_hi = (size_t *)calloc(n_locals, sizeof(size_t));
+  if (lo == NULL || hi == NULL || suf_lo == NULL || suf_hi == NULL) {
+    free(lo);
+    free(hi);
+    free(suf_lo);
+    free(suf_hi);
+    return -1;
+  }
+  for (size_t j = 0u; j < n_locals; j++) {
+    size_t idx = fn->n_params + j;
+    size_t l = (local_low != NULL && idx < fn->n_locals)
+                   ? local_low[idx]
+                   : SIZE_MAX;
+    size_t h = (local_high != NULL && idx < fn->n_locals)
+                   ? local_high[idx]
+                   : 0u;
+    if (l == SIZE_MAX || h == 0u || h <= l || l < low_off || h > high_off) {
+      l = low_off;
+      h = high_off;
+    }
+    lo[j] = l;
+    hi[j] = h;
+  }
+  suf_lo[n_locals - 1u] = lo[n_locals - 1u];
+  suf_hi[n_locals - 1u] = hi[n_locals - 1u];
+  for (size_t j = n_locals - 1u; j > 0u; j--) {
+    size_t k = j - 1u;
+    suf_lo[k] = lo[k] < suf_lo[j] ? lo[k] : suf_lo[j];
+    suf_hi[k] = hi[k] > suf_hi[j] ? hi[k] : suf_hi[j];
+  }
+  DwarfLexBlock *child = NULL;
+  size_t j = n_locals;
+  while (j > 0u) {
+    size_t first = j - 1u;
+    while (first > 0u && suf_lo[first - 1u] == suf_lo[first] &&
+           suf_hi[first - 1u] == suf_hi[first]) {
+      first--;
+    }
+    size_t nv = j - first;
+    DwarfLexBlock *node =
+        (DwarfLexBlock *)calloc(1u, sizeof(DwarfLexBlock));
+    DwarfVarInfo *vars =
+        (DwarfVarInfo *)calloc(nv, sizeof(DwarfVarInfo));
+    if (node == NULL || vars == NULL) {
+      free(node);
+      free(vars);
+      free_lex_blocks_fast(child, 1u);
+      free(lo);
+      free(hi);
+      free(suf_lo);
+      free(suf_hi);
+      return -1;
+    }
+    for (size_t v = 0u; v < nv; v++) {
+      vars[v] = locals[first + v];
+    }
+    node->vars = vars;
+    node->n_vars = nv;
+    node->low_pc = suf_lo[first];
+    node->high_pc = suf_hi[first];
+    if (child != NULL) {
+      node->children = child;
+      node->n_children = 1u;
+    }
+    child = node;
+    j = first;
+  }
+  free(lo);
+  free(hi);
+  free(suf_lo);
+  free(suf_hi);
+  *out_blocks = child;
+  *out_n = 1u;
+  return 0;
+}
+
 static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
   const LangIrFunction *fn = &mod->funcs[fi];
   FnGen g;
@@ -4476,6 +5451,21 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
   size_t total = g.outbytes + 8u * (fn->n_locals + g.an.max_depth);
   total = (total + 15u) & ~(size_t)15u;
   g.framesize = total;
+  size_t *local_low = NULL;
+  size_t *local_high = NULL;
+  if (fn->n_locals > 0u) {
+    local_low = (size_t *)calloc(fn->n_locals, sizeof(size_t));
+    local_high = (size_t *)calloc(fn->n_locals, sizeof(size_t));
+    if (local_low == NULL || local_high == NULL) {
+      free(local_low);
+      free(local_high);
+      cg_fail(cg, "out of memory recording debug local ranges");
+      goto cleanup;
+    }
+    for (size_t z = 0u; z < fn->n_locals; z++) {
+      local_low[z] = SIZE_MAX;
+    }
+  }
   g.epi_label = cg_new_label(cg);
   size_t nl = fn->n_labels == 0 ? 1u : (size_t)fn->n_labels;
   g.ulabels = (A64Label *)calloc(nl, sizeof(A64Label));
@@ -4489,14 +5479,17 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
   }
   char sym[160];
   fn_symbol_name(mod, fi, sym, sizeof(sym));
+  size_t func_start = a64_code_size(cg->code);
+  uint32_t decl_line = fn_decl_line_fast(fn);
   (void)cg_begin_code(cg, sym, 1, 1);
   size_t fn_low = a64_code_size(cg->code);
-  int dfunc = cg_dfunc_add(cg, fn->name, fn_low, fn->decl_line);
+  int dfunc = cg_dfunc_add(cg, fn->name, fn_low, decl_line);
   TRY(cg, a64_stp_pre(cg->code, A64_X29, A64_X30, A64_SP, -16));
   emit_adjust_sp(cg, g.framesize, 1);
   if (dfunc >= 0 && !cg->failed) {
     cg->dfuncs[dfunc].body_off = a64_code_size(cg->code);
-    cg->dfuncs[dfunc].ret_type = fn->ret_type;
+    cg->dfuncs[dfunc].ret_type =
+        fast_dwarf_type_for_ir(cg, mod, fn->ret_type);
     cg->dfuncs[dfunc].frame_size = (uint32_t)g.framesize;
   }
   size_t gi = 0;
@@ -4532,6 +5525,7 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
       continue;
     }
     const LangIrInstr *in = &fn->instrs[pos];
+    size_t instr_off = a64_code_size(cg->code);
     cg_dline_row(cg, in->line, in->col);
     switch (in->op) {
       case LIR_NOP:
@@ -4734,11 +5728,14 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
         break;
       }
       case LIR_BOX_NEW: {
-        e_mov_imm(cg, A64_X0, 8u);
+        e_mov_imm(cg, A64_X0, BOX_HEADER_BYTES + 8u);
         emit_rt_alloc_call(cg);
         e_mov_reg(cg, A64_X9, A64_X0);
+        e_mov_imm(cg, A64_X10, BOX_CELL_MAGIC);
+        emit_st_off(cg, A64_X10, A64_X9, 0);
         emit_load_stack(&g, d - 1u, A64_X10);
-        TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
+        emit_st_off(cg, A64_X10, A64_X9, (int64_t)BOX_HEADER_BYTES);
+        e_add_imm(cg, A64_X9, A64_X9, BOX_HEADER_BYTES, 0u);
         emit_store_stack(&g, d - 1u, A64_X9);
         break;
       }
@@ -4754,10 +5751,14 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
         emit_store_stack(&g, d - 2u, A64_X9);
         break;
       case LIR_BOX_FREE:
+        emit_load_stack(&g, d - 1u, A64_X9);
+        e_cmp_imm(cg, A64_X9, 0u, 0u);
+        emit_trap_if(cg, A64_COND_EQ, cg->trap_dangling_view);
+        e_sub_imm(cg, A64_X9, A64_X9, BOX_HEADER_BYTES, 0u);
+        e_mov_imm(cg, A64_X10, 0u);
+        emit_st_off(cg, A64_X10, A64_X9, 0);
         if (cg->shared_runtime) {
-          /* Shared cells come from lang_rt_alloc, so hand them back to the
-           * runtime allocator; the inline bump allocator never frees. */
-          emit_load_stack(&g, d - 1u, A64_X0);
+          e_mov_reg(cg, A64_X0, A64_X9);
           e_bl_symbol(cg, "lang_rt_free");
         }
         break;
@@ -4784,10 +5785,6 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
         emit_store_stack(&g, d - 1u, A64_X9);
         break;
       case LIR_LARRAY_ADDR: {
-        if (in->type >= mod->n_types) {
-          cg_fail(cg, "invalid array type");
-          break;
-        }
         const LangIrType *t = &mod->types[in->type];
         uint64_t len = t->len < 0 ? 0u : (uint64_t)t->len;
         LangIrNativeSlot elem = lang_ir_native_elem(mod, in->type);
@@ -4815,32 +5812,69 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
         TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
         emit_store_stack(&g, d - 2u, A64_X10);
         break;
-      case LIR_VIEW_NEW:
-        e_mov_imm(cg, A64_X0, 24u);
+      case LIR_VIEW_NEW: {
+        uint64_t kind = in->u64;
+        size_t rslot = d - 2u;
+        e_mov_imm(cg, A64_X0, VIEW_DESC_BYTES);
         emit_rt_alloc_call(cg);
         e_mov_reg(cg, A64_X9, A64_X0);
         emit_load_stack(&g, d - 1u, A64_X10);
-        TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
-        e_mov_imm(cg, A64_X11, (uint64_t)in->a);
-        emit_st_off(cg, A64_X11, A64_X9, 8);
-        e_mov_imm(cg, A64_X11, (uint64_t)in->b);
-        emit_st_off(cg, A64_X11, A64_X9, 16);
-        emit_store_stack(&g, d - 1u, A64_X9);
+        emit_st_off(cg, A64_X10, A64_X9, 0);
+        e_mov_imm(cg, A64_X10, (uint64_t)in->a);
+        emit_st_off(cg, A64_X10, A64_X9, 8);
+        if (kind == VIEW_KIND_INHERIT) {
+          emit_load_stack(&g, d - 2u, A64_X11);
+          e_cmp_imm(cg, A64_X11, 0u, 0u);
+          emit_trap_if(cg, A64_COND_EQ, cg->trap_dangling_view);
+          emit_ld_off(cg, A64_X12, A64_X11, 16);
+          e_and_imm(cg, A64_X10, A64_X12, ~UINT64_C(1));
+          if (in->b != 0u) {
+            e_add_imm(cg, A64_X10, A64_X10, 1u, 0u);
+          }
+          emit_st_off(cg, A64_X10, A64_X9, 16);
+          emit_ld_off(cg, A64_X12, A64_X11, 24);
+          emit_st_off(cg, A64_X12, A64_X9, 24);
+        } else {
+          uint64_t flags = (kind << VIEW_KIND_SHIFT) |
+                           (in->b != 0u ? VIEW_FLAG_MUT : 0u);
+          e_mov_imm(cg, A64_X10, flags);
+          emit_st_off(cg, A64_X10, A64_X9, 16);
+          if (kind == VIEW_KIND_BOX) {
+            emit_load_stack(&g, d - 2u, A64_X11);
+            e_cmp_imm(cg, A64_X11, 0u, 0u);
+            emit_trap_if(cg, A64_COND_EQ, cg->trap_dangling_view);
+            e_sub_imm(cg, A64_X11, A64_X11, BOX_HEADER_BYTES, 0u);
+            emit_st_off(cg, A64_X11, A64_X9, 24);
+          } else if (kind == VIEW_KIND_LOCAL) {
+            emit_load_stack(&g, d - 2u, A64_X11);
+            e_cmp_imm(cg, A64_X11, 0u, 0u);
+            emit_trap_if(cg, A64_COND_EQ, cg->trap_dangling_view);
+            emit_st_off(cg, A64_X11, A64_X9, 24);
+          } else {
+            e_mov_imm(cg, A64_X10, 0u);
+            emit_st_off(cg, A64_X10, A64_X9, 24);
+          }
+        }
+        emit_store_stack(&g, rslot, A64_X9);
         break;
+      }
       case LIR_VIEW_GET:
+        emit_view_validate(&g, d - 1u, 0);
         emit_load_stack(&g, d - 1u, A64_X9);
         TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
         TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
         emit_store_stack(&g, d - 1u, A64_X9);
         break;
       case LIR_VIEW_SET:
+        emit_view_validate(&g, d - 2u, 1);
+        emit_load_stack(&g, d - 1u, A64_X10);
         emit_load_stack(&g, d - 2u, A64_X9);
         TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
-        emit_load_stack(&g, d - 1u, A64_X10);
         TRY(cg, a64_str_imm(cg->code, A64_X10, A64_X9, 0u));
         emit_store_stack(&g, d - 2u, A64_X10);
         break;
       case LIR_VIEW_TARGET:
+        emit_view_validate(&g, d - 1u, in->a != 0u);
         emit_load_stack(&g, d - 1u, A64_X9);
         TRY(cg, a64_ldr_imm(cg->code, A64_X9, A64_X9, 0u));
         emit_store_stack(&g, d - 1u, A64_X9);
@@ -4854,6 +5888,9 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
           hslot = d - 2u;
           islot = d - 1u;
         }
+        int require_mut = in->op == LIR_VIEW_INDEX_SET ||
+                          (in->op == LIR_VIEW_INDEX_ADDR && in->a != 0u);
+        emit_view_validate(&g, hslot, require_mut);
         emit_load_stack(&g, hslot, A64_X9);
         emit_load_stack(&g, islot, A64_X10);
         emit_ld_off(cg, A64_X11, A64_X9, 8);
@@ -4884,23 +5921,31 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
           break;
         }
         int packing = lang_ir_enum_packing(mod, in->type);
+        if (packing == LANG_IR_ENUM_PACK_NICHE64) {
+          int pv = lang_ir_enum_niche_payload(mod, in->type);
+          if ((int)variant == pv && payload == 1u) {
+            emit_load_stack(&g, d - 1u, A64_X9);
+          } else {
+            e_mov_imm(cg, A64_X9, 0u);
+          }
+          emit_store_stack(&g, d - (size_t)payload, A64_X9);
+          break;
+        }
         if (packing != LANG_IR_ENUM_PACK_NONE) {
           unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
           uint64_t base = tshift >= 64u ? 0u
                           : ((uint64_t)variant << tshift);
           e_mov_imm(cg, A64_X9, base);
           for (uint32_t k = 0; k < payload; k++) {
-            uint32_t pt = mod->types[in->type]
-                              .variants[variant].payload_types[k];
+            unsigned pwidth = lang_ir_enum_payload_width(
+                mod, in->type, variant, k);
+            if (pwidth == 0u) {
+              pwidth = 32u;
+            }
             unsigned pshift = lang_ir_enum_payload_shift(mod, in->type,
                                                          variant, k);
             emit_load_stack(&g, d - (size_t)payload + (size_t)k, A64_X11);
-            if (pt == LIR_T_BOOL) {
-              e_and_imm(cg, A64_X11, A64_X11, 1u);
-            } else {
-              e_lsl_imm(cg, A64_X11, A64_X11, 32u);
-              e_lsr_imm(cg, A64_X11, A64_X11, 32u);
-            }
+            e_enum_mask_low(cg, A64_X11, pwidth);
             if (pshift > 0u && pshift < 64u) {
               e_lsl_imm(cg, A64_X11, A64_X11, pshift);
             }
@@ -4928,7 +5973,9 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
       case LIR_ENUM_TAG: {
         int packing = lang_ir_enum_packing(mod, in->type);
         emit_load_stack(&g, d - 1u, A64_X9);
-        if (packing != LANG_IR_ENUM_PACK_NONE) {
+        if (packing == LANG_IR_ENUM_PACK_NICHE64) {
+          e_enum_niche_tag(cg, mod, in->type, A64_X9);
+        } else if (packing != LANG_IR_ENUM_PACK_NONE) {
           unsigned tshift = lang_ir_enum_tag_shift(mod, in->type);
           if (tshift >= 64u) {
             e_mov_imm(cg, A64_X9, 0u);
@@ -4950,10 +5997,11 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
         }
         int packing = lang_ir_enum_packing(mod, in->type);
         emit_load_stack(&g, d - 1u, A64_X9);
+        if (packing == LANG_IR_ENUM_PACK_NICHE64) {
+          emit_store_stack(&g, d - 1u, A64_X9);
+          break;
+        }
         if (packing != LANG_IR_ENUM_PACK_NONE) {
-          uint32_t pt = mod->types[in->type]
-                            .variants[in->a]
-                            .payload_types[in->b];
           unsigned pshift = lang_ir_enum_payload_shift(mod, in->type,
                                                        in->a, in->b);
           if (pshift >= 64u) {
@@ -4961,15 +6009,7 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
           } else if (pshift > 0u) {
             e_lsr_imm(cg, A64_X9, A64_X9, pshift);
           }
-          if (pt == LIR_T_BOOL) {
-            e_and_imm(cg, A64_X9, A64_X9, 1u);
-          } else if (pt == LIR_T_I32) {
-            e_lsl_imm(cg, A64_X9, A64_X9, 32u);
-            e_asr_imm(cg, A64_X9, A64_X9, 32u);
-          } else {
-            e_lsl_imm(cg, A64_X9, A64_X9, 32u);
-            e_lsr_imm(cg, A64_X9, A64_X9, 32u);
-          }
+          e_enum_decode_payload(cg, mod, in->type, in->a, in->b, A64_X9);
           emit_store_stack(&g, d - 1u, A64_X9);
           break;
         }
@@ -5129,7 +6169,21 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
                  g.ulabels[in->a]);
         break;
       case LIR_CALL:
-        emit_user_call(&g, in, d);
+        if (lang_ir_tail_call_eligible(g.mod, g.fn, pos,
+                                       LANG_IR_TAIL_ARM64) &&
+            !fast_arm64_ext_call_needs_marshal(g.mod,
+                                               &g.mod->funcs[in->a])) {
+          emit_tail_user_call(&g, in, d);
+        } else {
+          emit_user_call(&g, in, d);
+        }
+        break;
+      case LIR_CALL_INDIRECT:
+        if (in->a >= mod->n_types || mod->types[in->a].kind != LIR_T_FN) {
+          cg_fail(cg, "call.indirect requires a function type");
+          break;
+        }
+        emit_indirect_call(&g, in, d);
         break;
       case LIR_CALL_BUILTIN:
         emit_builtin_call(&g, in, d);
@@ -5151,6 +6205,13 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
         break;
       }
     }
+    if (!cg->failed && local_low != NULL &&
+        (in->op == LIR_LOAD_LOCAL || in->op == LIR_STORE_LOCAL) &&
+        in->a < fn->n_locals) {
+      size_t cur = a64_code_size(cg->code);
+      if (instr_off < local_low[in->a]) local_low[in->a] = instr_off;
+      if (cur > local_high[in->a]) local_high[in->a] = cur;
+    }
   }
   if (!cg->failed) {
     emit_frame_pop_fast(cg);
@@ -5168,6 +6229,39 @@ static void emit_function_fast(Cg *cg, const LangIrModule *mod, size_t fi) {
       cg->dfuncs[dfunc].high_off = a64_code_size(cg->code);
     }
   }
+  if (!cg->failed && dfunc >= 0) {
+    DwarfVarInfo *params = NULL;
+    DwarfVarInfo *locals = NULL;
+    size_t n_params = 0u, n_locals = 0u;
+    fast_build_vars(cg, mod, fn, g.outbytes, g.framesize, decl_line,
+                    &params, &n_params, &locals, &n_locals);
+    if (!cg->failed) {
+      DwarfLexBlock *blocks = NULL;
+      size_t n_blocks = 0u;
+      if (fast_build_lex_blocks(fn, locals, n_locals, func_start,
+                                a64_code_size(cg->code), local_low,
+                                local_high, &blocks, &n_blocks) != 0) {
+        cg_fail(cg, "out of memory recording debug lexical blocks");
+      }
+      if (!cg->failed) {
+        FastDFunc *df = &cg->dfuncs[dfunc];
+        df->params = params;
+        df->n_params = n_params;
+        df->locals = locals;
+        df->n_locals = n_locals;
+        df->blocks = blocks;
+        df->n_blocks = n_blocks;
+        params = NULL;
+        locals = NULL;
+        blocks = NULL;
+      }
+      free_lex_blocks_fast(blocks, n_blocks);
+    }
+    free(params);
+    free(locals);
+  }
+  free(local_low);
+  free(local_high);
 cleanup:
   free(g.ulabels);
   free(g.ulabel_def);
@@ -5237,6 +6331,12 @@ static void emit_traps_fast(Cg *cg) {
                            "lang_msg_contract");
     emit_shared_trap_block(cg, cg->trap_null, "lang_code_R0005",
                            "lang_msg_R0005");
+    if (cg->emit_view_traps) {
+      emit_shared_trap_block(cg, cg->trap_dangling_view, "lang_code_R0007",
+                             "lang_msg_R0007");
+      emit_shared_trap_block(cg, cg->trap_readonly_view, "lang_code_R0008",
+                             "lang_msg_R0008");
+    }
     return;
   }
   emit_trap_block(cg, cg->trap_r0001, "lang_msg_R0001",
@@ -5255,6 +6355,12 @@ static void emit_traps_fast(Cg *cg) {
                   (uint64_t)(sizeof(k_msg_oom) - 1u), 1u);
   emit_trap_block(cg, cg->trap_null, "lang_msg_R0005",
                   (uint64_t)(sizeof(k_msg_null) - 1u), 101u);
+  if (cg->emit_view_traps) {
+    emit_trap_block(cg, cg->trap_dangling_view, "lang_msg_R0007",
+                    (uint64_t)(sizeof(k_msg_dangling_view) - 1u), 101u);
+    emit_trap_block(cg, cg->trap_readonly_view, "lang_msg_R0008",
+                    (uint64_t)(sizeof(k_msg_readonly_view) - 1u), 101u);
+  }
 }
 
 /* ---------------------------------------------------------------------- */
@@ -5278,9 +6384,16 @@ static void cg_free_fast(Cg *cg) {
   free(cg->dline_rows);
   for (size_t i = 0; i < cg->n_dfuncs; i++) {
     free(cg->dfuncs[i].name);
+    free(cg->dfuncs[i].params);
+    free(cg->dfuncs[i].locals);
+    free_lex_blocks_fast(cg->dfuncs[i].blocks, cg->dfuncs[i].n_blocks);
   }
   free(cg->dfuncs);
   free(cg->drelocs);
+  if (cg->type_pool != NULL && dwarf_type_pool_free != NULL) {
+    dwarf_type_pool_free(cg->type_pool);
+  }
+  free(cg->type_map);
   memset(cg, 0, sizeof(*cg));
 }
 
@@ -5409,7 +6522,10 @@ static int cg_build_fast(const LangIrModule *mod, LangIrIssueList *issues,
   cg->trap_contract = cg_new_label(cg);
   cg->trap_oom = cg_new_label(cg);
   cg->trap_null = cg_new_label(cg);
+  cg->trap_dangling_view = cg_new_label(cg);
+  cg->trap_readonly_view = cg_new_label(cg);
   cg_init_data(cg, mod);
+  cg_init_type_pool_fast(cg, mod);
   if (!cg->failed) {
     for (size_t i = 0; i < mod->n_funcs; i++) {
       if (mod->funcs[i].is_extern) {
@@ -5522,6 +6638,9 @@ typedef struct FastDebugSections {
   size_t str_len;
   uint8_t *eh_frame;
   size_t eh_frame_len;
+  DwarfRelocList line_relocs;
+  DwarfRelocList info_relocs;
+  DwarfRelocList eh_frame_relocs;
 } FastDebugSections;
 
 static void fast_debug_sections_free(FastDebugSections *d) {
@@ -5530,27 +6649,47 @@ static void fast_debug_sections_free(FastDebugSections *d) {
   dwarf_info_free_buffer(d->abbrev);
   dwarf_info_free_buffer(d->str);
   dwarf_info_free_buffer(d->eh_frame);
+  free(d->line_relocs.v);
+  free(d->info_relocs.v);
+  free(d->eh_frame_relocs.v);
   memset(d, 0, sizeof(*d));
 }
 
-static DwarfType fast_dwarf_type(uint32_t t) {
-  DwarfType dt;
-  memset(&dt, 0, sizeof(dt));
-  switch ((LangIrTypeKind)t) {
-    case LIR_T_VOID: dt.kind = DWARF_TYPE_VOID; break;
-    case LIR_T_BOOL: dt.kind = DWARF_TYPE_BOOL; break;
-    case LIR_T_I32: dt.kind = DWARF_TYPE_I32; break;
-    case LIR_T_I64: dt.kind = DWARF_TYPE_I64; break;
-    case LIR_T_U32: dt.kind = DWARF_TYPE_U32; break;
-    case LIR_T_U64: dt.kind = DWARF_TYPE_U64; break;
-    case LIR_T_F64: dt.kind = DWARF_TYPE_F64; break;
-    case LIR_T_STR: dt.kind = DWARF_TYPE_STR; break;
-    case LIR_T_ARRAY: dt.kind = DWARF_TYPE_ARRAY; break;
-    case LIR_T_STRUCT: dt.kind = DWARF_TYPE_STRUCT; break;
-    case LIR_T_ENUM: dt.kind = DWARF_TYPE_ENUM; break;
-    default: dt.kind = DWARF_TYPE_NONE; break;
+static int fast_a64_meta_relocs(const DwarfRelocList *rl, A64MetaReloc **out,
+                                size_t *out_n) {
+  *out = NULL;
+  *out_n = 0u;
+  if (rl == NULL || rl->n == 0u) {
+    return 0;
   }
-  return dt;
+  A64MetaReloc *arr = (A64MetaReloc *)calloc(rl->n, sizeof(A64MetaReloc));
+  if (arr == NULL) {
+    return 1;
+  }
+  size_t n = 0u;
+  for (size_t i = 0u; i < rl->n; i++) {
+    uint8_t tgt = 0u;
+    if (rl->v[i].target == DWARF_RELOC_TEXT) {
+      tgt = 0u;
+    } else if (rl->v[i].target == DWARF_RELOC_ABBREV) {
+      tgt = 1u;
+    } else if (rl->v[i].target == DWARF_RELOC_STR) {
+      tgt = 2u;
+    } else if (rl->v[i].target == DWARF_RELOC_LINE) {
+      tgt = 3u;
+    } else {
+      free(arr);
+      return 1;
+    }
+    arr[n].offset = rl->v[i].offset;
+    arr[n].size = rl->v[i].size;
+    arr[n].target = tgt;
+    arr[n].addend = rl->v[i].addend;
+    n++;
+  }
+  *out = arr;
+  *out_n = n;
+  return 0;
 }
 
 /* Build deterministic .debug_line/.debug_info/.debug_abbrev/.debug_str and
@@ -5616,9 +6755,13 @@ static int cg_build_debug_fast(Cg *cg, int for_exec, size_t code_file_off,
 
   size_t nf = cg->n_dfuncs;
   DwarfFuncInfo *fi = NULL;
+  DwarfLexBlock **tblocks = NULL;
   if (nf > 0u) {
     fi = (DwarfFuncInfo *)calloc(nf, sizeof(DwarfFuncInfo));
-    if (fi == NULL) {
+    tblocks = (DwarfLexBlock **)calloc(nf, sizeof(DwarfLexBlock *));
+    if (fi == NULL || tblocks == NULL) {
+      free(fi);
+      free(tblocks);
       fast_debug_sections_free(out);
       cg_fail(cg, "out of memory building DWARF info");
       return 1;
@@ -5632,7 +6775,26 @@ static int cg_build_debug_fast(Cg *cg, int for_exec, size_t code_file_off,
       fi[i].decl_line = df->decl_line == 0u ? 1u : df->decl_line;
       fi[i].body_pc = base + (uint64_t)df->body_off;
       fi[i].frame_size = df->frame_size;
-      fi[i].ret_type = fast_dwarf_type(df->ret_type);
+      fi[i].ret_type = df->ret_type;
+      fi[i].params = df->params;
+      fi[i].n_params = df->n_params;
+      fi[i].locals = df->locals;
+      fi[i].n_locals = df->n_locals;
+      if (df->blocks != NULL && df->n_blocks > 0u) {
+        if (clone_lex_blocks_fast(df->blocks, df->n_blocks, base,
+                                  &tblocks[i]) != 0) {
+          for (size_t k = 0u; k < i; k++) {
+            free_lex_blocks_fast(tblocks[k], cg->dfuncs[k].n_blocks);
+          }
+          free(tblocks);
+          free(fi);
+          fast_debug_sections_free(out);
+          cg_fail(cg, "out of memory translating DWARF lexical blocks");
+          return 1;
+        }
+        fi[i].blocks = tblocks[i];
+        fi[i].n_blocks = df->n_blocks;
+      }
     }
   }
   DwarfInfoModule dm;
@@ -5644,9 +6806,44 @@ static int cg_build_debug_fast(Cg *cg, int for_exec, size_t code_file_off,
   dm.text_high = text_end;
   dm.funcs = fi;
   dm.n_funcs = nf;
-  rc = dwarf_info_build(&dm, &out->info, &out->info_len, &out->abbrev,
-                        &out->abbrev_len, &out->str, &out->str_len,
-                        &out->eh_frame, &out->eh_frame_len);
+  dm.type_pool = cg->type_pool;
+  if (!for_exec) {
+    if (out->line_len > 0u) {
+      rc = dwarf_line_collect_relocs(out->line, out->line_len,
+                                     &out->line_relocs);
+    }
+    DwarfInfoImages imgs;
+    memset(&imgs, 0, sizeof(imgs));
+    if (rc == 0) {
+      rc = dwarf_info_build_ex(&dm, DWARF_INFO_RELOCATABLE, &imgs);
+    }
+    if (rc == 0) {
+      out->info = imgs.info;
+      out->info_len = imgs.info_len;
+      out->abbrev = imgs.abbrev;
+      out->abbrev_len = imgs.abbrev_len;
+      out->str = imgs.str;
+      out->str_len = imgs.str_len;
+      out->eh_frame = imgs.eh_frame;
+      out->eh_frame_len = imgs.eh_frame_len;
+      out->info_relocs = imgs.info_relocs;
+      out->eh_frame_relocs = imgs.eh_frame_relocs;
+      free(imgs.loc);
+      free(imgs.loc_relocs.v);
+    }
+  } else {
+    rc = dwarf_info_build(&dm, &out->info, &out->info_len, &out->abbrev,
+                          &out->abbrev_len, &out->str, &out->str_len,
+                          &out->eh_frame, &out->eh_frame_len);
+  }
+  if (tblocks != NULL) {
+    for (size_t i = 0u; i < nf; i++) {
+      if (tblocks[i] != NULL) {
+        free_lex_blocks_fast(tblocks[i], cg->dfuncs[i].n_blocks);
+      }
+    }
+    free(tblocks);
+  }
   free(fi);
   if (rc != 0) {
     fast_debug_sections_free(out);
@@ -5724,7 +6921,30 @@ static int cg_write_object_fast(Cg *cg, uint8_t **out_buf, size_t *out_len) {
   spec.debug_str_len = dbg.str_len;
   spec.eh_frame = dbg.eh_frame;
   spec.eh_frame_len = dbg.eh_frame_len;
+  size_t n_mr_line = 0u, n_mr_info = 0u, n_mr_eh = 0u;
+  A64MetaReloc *mr_line = NULL, *mr_info = NULL, *mr_eh = NULL;
+  if (fast_a64_meta_relocs(&dbg.line_relocs, &mr_line, &n_mr_line) != 0 ||
+      fast_a64_meta_relocs(&dbg.info_relocs, &mr_info, &n_mr_info) != 0 ||
+      fast_a64_meta_relocs(&dbg.eh_frame_relocs, &mr_eh, &n_mr_eh) != 0) {
+    cg_fail(cg, "failed to prepare AArch64 DWARF relocations");
+    free(mr_eh);
+    free(mr_info);
+    free(mr_line);
+    free(drel);
+    free(syms);
+    fast_debug_sections_free(&dbg);
+    return 1;
+  }
+  spec.debug_line_relocs = mr_line;
+  spec.debug_line_reloc_count = n_mr_line;
+  spec.debug_info_relocs = mr_info;
+  spec.debug_info_reloc_count = n_mr_info;
+  spec.eh_frame_relocs = mr_eh;
+  spec.eh_frame_reloc_count = n_mr_eh;
   int rc = a64_emit_object(&spec, out_buf, out_len);
+  free(mr_eh);
+  free(mr_info);
+  free(mr_line);
   free(drel);
   free(syms);
   fast_debug_sections_free(&dbg);

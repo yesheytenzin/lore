@@ -132,6 +132,43 @@ static char *make_temp_copy(const char *src_path) {
   return path;
 }
 
+static char *make_temp_dir(void) {
+  const char *dirs[2] = {"/tmp/opencode", "/tmp"};
+  char tmpl[256];
+  for (int i = 0; i < 2; i++) {
+    (void)snprintf(tmpl, sizeof(tmpl), "%s/lang_tools_dir_XXXXXX", dirs[i]);
+    if (mkdtemp(tmpl) != NULL) {
+      char *out = (char *)malloc(strlen(tmpl) + 1u);
+      if (out != NULL) {
+        strcpy(out, tmpl);
+      }
+      return out;
+    }
+  }
+  return NULL;
+}
+
+static int write_text_file(const char *path, const char *content) {
+  FILE *f = fopen(path, "wb");
+  if (f == NULL) {
+    return 0;
+  }
+  size_t len = strlen(content);
+  size_t wrote = len > 0 ? fwrite(content, 1, len, f) : 0;
+  int ok = (wrote == len) && fclose(f) == 0;
+  return ok;
+}
+
+static void remove_temp_dir_files(const char *dir, const char *names[],
+                                  size_t n_names) {
+  char path[512];
+  for (size_t i = 0; i < n_names; i++) {
+    (void)snprintf(path, sizeof(path), "%s/%s", dir, names[i]);
+    unlink(path);
+  }
+  rmdir(dir);
+}
+
 static int count_substr(const char *haystack, const char *needle) {
   int count = 0;
   size_t nlen = strlen(needle);
@@ -725,7 +762,8 @@ static void test_lint(void) {
   json = cap_end(&cap);
   CHECK(rc == 0);
   CHECK(json != NULL &&
-        strcmp(json, "{\"schema_version\":1,\"diagnostics\":[]}\n") == 0);
+        strcmp(json, "{\"schema_version\":1,\"diagnostics\":[],"
+                     "\"suppressed\":2}\n") == 0);
   free(json);
 
   fixture_path(path, sizeof(path), "lint_syntax.lore");
@@ -756,9 +794,72 @@ static void test_lint(void) {
     CHECK(nfind == 4);
     CHECK(findings != NULL && findings[0].code != NULL &&
           strcmp(findings[0].code, "W0101") == 0);
-    lang_lint_findings_free(findings);
+    lang_lint_findings_free(findings, nfind);
   }
   free(src);
+
+  /* New rules on a mixed fixture: W0102 local, W0103 parameter, W0104
+   * unreachable, W0200 deprecated, per-code suppression, and structured fixes. */
+  fixture_path(path, sizeof(path), "lint_rules.lore");
+  CHECK(cap_begin(&cap, path));
+  rc = lang_lint_file(path, 1);
+  json = cap_end(&cap);
+  CHECK(rc == 1);
+  CHECK(json != NULL);
+  if (json != NULL) {
+    CHECK(count_substr(json, "\"code\":\"W0102\"") == 3);
+    CHECK(count_substr(json, "\"code\":\"W0103\"") == 1);
+    CHECK(count_substr(json, "\"code\":\"W0104\"") == 1);
+    CHECK(count_substr(json, "\"code\":\"W0200\"") == 1);
+    CHECK(strstr(json, "unused local variable 'stale'") != NULL);
+    CHECK(strstr(json, "unused local variable 'impure_unused'") != NULL);
+    CHECK(strstr(json, "hidden_unused") == NULL);
+    CHECK(strstr(json, "\"suppressed\":1") != NULL);
+    CHECK(strstr(json, "\"fix\":{\"label\":\"Remove unused local\"") != NULL);
+    CHECK(strstr(json, "\"fix\":{\"label\":\"Apply deprecated replacement\"") != NULL);
+    CHECK(strstr(json, "\"replacement\":\"replacement\"") != NULL);
+    /* The impure unused local has no structured fix. */
+    const char *impure = strstr(json, "unused local variable 'impure_unused'");
+    const char *next = impure != NULL ? strstr(impure, "\"code\":") : NULL;
+    const char *impure_fix = impure != NULL ? strstr(impure, "\"fix\"") : NULL;
+    CHECK(impure != NULL && next != NULL &&
+          (impure_fix == NULL || impure_fix > next));
+  }
+  free(json);
+
+  /* Per-code suppression does not hide other rules on the same line. */
+  const char *mixed_suppress =
+      "@deprecated(NewT)\nstruct OldT { x: i32 }\nstruct NewT { x: i32 }\n"
+      "fn main() -> i32 {\n"
+      "    // @allow(W0102)\n"
+      "    i32 unused = OldT(1).x;\n"
+      "    return 0;\n"
+      "}\n";
+  char *supp_path = make_temp_from(mixed_suppress, strlen(mixed_suppress));
+  CHECK(supp_path != NULL);
+  if (supp_path != NULL) {
+    LangLintFinding *findings = NULL;
+    size_t nfind = 0;
+    LangDiag diag;
+    lang_diag_init(&diag);
+    CHECK(lang_lint_findings(mixed_suppress, strlen(mixed_suppress), supp_path,
+                             &findings, &nfind, &diag) == 0);
+    CHECK(nfind == 1);
+    int saw_local = 0;
+    int saw_dep = 0;
+    for (size_t i = 0; i < nfind; i++) {
+      if (strcmp(findings[i].code, "W0102") == 0) {
+        saw_local++;
+      } else if (strcmp(findings[i].code, "W0200") == 0) {
+        saw_dep++;
+      }
+    }
+    CHECK(saw_local == 0);
+    CHECK(saw_dep == 1);
+    lang_lint_findings_free(findings, nfind);
+    unlink(supp_path);
+    free(supp_path);
+  }
 
   CHECK(lang_lint_file("/tmp/opencode/definitely_missing_lang_tools.lore", 1) ==
         2);
@@ -823,7 +924,8 @@ static void test_fix(void) {
     json = cap_end(&cap);
     CHECK(rc == 0);
     CHECK(json != NULL &&
-          strcmp(json, "{\"schema_version\":1,\"diagnostics\":[]}\n") == 0);
+          strcmp(json, "{\"schema_version\":1,\"diagnostics\":[],"
+                       "\"suppressed\":3}\n") == 0);
     free(json);
     CHECK(lang_fix_file(tmp, "unused-value", 1, 0, 0) == 0);
     CHECK(lang_fix_file(tmp, "unused-value", 0, 1, 0) == 0);
@@ -881,6 +983,83 @@ static void test_fix(void) {
     free(tmp);
   }
 
+  /* New structured fixes: unused-local, unreachable, deprecated, lint/all. */
+  fixture_path(path, sizeof(path), "lint_fixable.lore");
+  tmp = make_temp_copy(path);
+  CHECK(tmp != NULL);
+  if (tmp != NULL) {
+    StdoutCap cap;
+    /* unused-local only removes the W0102 declaration, not other warnings. */
+    CHECK(cap_begin(&cap, tmp));
+    CHECK(lang_fix_file(tmp, "unused-local", 0, 1, 1) == 0);
+    char *json = cap_end(&cap);
+    CHECK(json != NULL && strstr(json, "\"rule\":\"unused-local\"") != NULL &&
+          strstr(json, "\"changed\":true") != NULL);
+    free(json);
+    size_t partial_len = 0;
+    char *partial = read_file(tmp, &partial_len);
+    CHECK(partial != NULL && strstr(partial, "i32 unused") == NULL &&
+          strstr(partial, "old_api(2)") != NULL &&
+          strstr(partial, "i32 dead") != NULL);
+    free(partial);
+    CHECK(lang_fix_file(tmp, "unused-local", 1, 0, 0) == 0);
+
+    /* deprecated rewrites reference sites to the replacement name. */
+    CHECK(lang_fix_file(tmp, "deprecated", 0, 1, 0) == 0);
+    size_t dep_len = 0;
+    char *after_dep = read_file(tmp, &dep_len);
+    CHECK(after_dep != NULL && strstr(after_dep, "return old_api(2);") == NULL &&
+          strstr(after_dep, "@deprecated(replacement)") != NULL &&
+          strstr(after_dep, "fn old_api(") != NULL);
+    free(after_dep);
+    CHECK(lang_fix_file(tmp, "deprecated", 1, 0, 0) == 0);
+
+    /* unreachable removes the dead statement. */
+    CHECK(lang_fix_file(tmp, "unreachable", 0, 1, 0) == 0);
+    size_t unr_len = 0;
+    char *after_unr = read_file(tmp, &unr_len);
+    CHECK(after_unr != NULL && strstr(after_unr, "i32 dead") == NULL);
+    free(after_unr);
+    CHECK(lang_fix_file(tmp, "unreachable", 1, 0, 0) == 0);
+
+    /* Lint is clean and repeated fixes converge. */
+    CHECK(cap_begin(&cap, tmp));
+    CHECK(lang_lint_file(tmp, 1) == 0);
+    json = cap_end(&cap);
+    CHECK(json != NULL &&
+          strcmp(json, "{\"schema_version\":1,\"diagnostics\":[]}\n") == 0);
+    free(json);
+    CHECK(lang_fix_file(tmp, "lint", 1, 0, 0) == 0);
+    unlink(tmp);
+    free(tmp);
+  }
+
+  /* "all" applies all structured lint fixes then formatting; idempotent. */
+  fixture_path(path, sizeof(path), "lint_fixable.lore");
+  tmp = make_temp_copy(path);
+  CHECK(tmp != NULL);
+  if (tmp != NULL) {
+    StdoutCap cap;
+    CHECK(lang_fix_file(tmp, "all", 1, 0, 0) == 1);
+    CHECK(lang_fix_file(tmp, "all", 0, 1, 0) == 0);
+    size_t all_len = 0;
+    char *all_fixed = read_file(tmp, &all_len);
+    CHECK(all_fixed != NULL && strstr(all_fixed, "i32 unused") == NULL &&
+          strstr(all_fixed, "old_api(2)") == NULL &&
+          strstr(all_fixed, "i32 dead") == NULL &&
+          strstr(all_fixed, "@deprecated(replacement)") != NULL);
+    free(all_fixed);
+    CHECK(lang_fix_file(tmp, "all", 1, 0, 0) == 0);
+    CHECK(cap_begin(&cap, tmp));
+    CHECK(lang_lint_file(tmp, 1) == 0);
+    char *json = cap_end(&cap);
+    CHECK(json != NULL &&
+          strcmp(json, "{\"schema_version\":1,\"diagnostics\":[]}\n") == 0);
+    free(json);
+    unlink(tmp);
+    free(tmp);
+  }
+
   /* Syntax error: report error and leave file untouched. */
   fixture_path(path, sizeof(path), "lint_syntax.lore");
   tmp = make_temp_copy(path);
@@ -924,6 +1103,423 @@ static void test_fix(void) {
   }
 }
 
+static void test_lint_cross_module(void) {
+  char *dir = make_temp_dir();
+  CHECK(dir != NULL);
+  if (dir == NULL) {
+    return;
+  }
+  char lib_path[512];
+  char lib2_path[512];
+  char main_path[512];
+  (void)snprintf(lib_path, sizeof(lib_path), "%s/lib.lore", dir);
+  (void)snprintf(lib2_path, sizeof(lib2_path), "%s/lib2.lore", dir);
+  (void)snprintf(main_path, sizeof(main_path), "%s/main.lore", dir);
+  const char *lib_src =
+      "@deprecated(new_fn)\n"
+      "pub fn old_fn() -> i32 { return 1; }\n"
+      "pub fn new_fn() -> i32 { return 2; }\n";
+  const char *lib2_src =
+      "@deprecated(missing_fn)\n"
+      "pub fn old_fn() -> i32 { return 1; }\n";
+  CHECK(write_text_file(lib_path, lib_src));
+  CHECK(write_text_file(lib2_path, lib2_src));
+
+  /* Imported deprecated declaration through an explicit alias: warn and
+   * rewrite the qualified reference to the replacement. */
+  const char *alias_src =
+      "import lib as l;\n"
+      "fn main() -> i32 {\n"
+      "    return l::old_fn();\n"
+      "}\n";
+  CHECK(write_text_file(main_path, alias_src));
+  StdoutCap cap;
+  CHECK(cap_begin(&cap, main_path));
+  int rc = lang_lint_file(main_path, 1);
+  char *json = cap_end(&cap);
+  CHECK(rc == 1);
+  CHECK(json != NULL);
+  if (json != NULL) {
+    CHECK(count_substr(json, "\"code\":\"W0200\"") == 1);
+    CHECK(strstr(json, "\"code\":\"W0105\"") == NULL);
+    CHECK(strstr(json, "\"replacement\":\"new_fn\"") != NULL);
+    CHECK(strstr(json,
+                 "\"fix\":{\"label\":\"Apply deprecated replacement\"") !=
+          NULL);
+  }
+  free(json);
+  CHECK(lang_fix_file(main_path, "deprecated", 0, 1, 0) == 0);
+  char *after = read_file(main_path, NULL);
+  CHECK(after != NULL && strstr(after, "l::new_fn()") != NULL &&
+        strstr(after, "l::old_fn()") == NULL);
+  free(after);
+  CHECK(cap_begin(&cap, main_path));
+  CHECK(lang_lint_file(main_path, 1) == 0);
+  json = cap_end(&cap);
+  CHECK(json != NULL &&
+        strcmp(json, "{\"schema_version\":1,\"diagnostics\":[]}\n") == 0);
+  free(json);
+
+  /* Imported deprecated declaration through a wildcard import: unqualified
+   * reference is rewritten to the replacement identifier. */
+  const char *wild_src =
+      "import lib::*;\n"
+      "fn main() -> i32 {\n"
+      "    return old_fn();\n"
+      "}\n";
+  CHECK(write_text_file(main_path, wild_src));
+  CHECK(cap_begin(&cap, main_path));
+  rc = lang_lint_file(main_path, 1);
+  json = cap_end(&cap);
+  CHECK(rc == 1);
+  CHECK(json != NULL &&
+        strstr(json, "\"code\":\"W0200\"") != NULL &&
+        strstr(json, "\"replacement\":\"new_fn\"") != NULL);
+  free(json);
+  CHECK(lang_fix_file(main_path, "migration", 0, 1, 0) == 0);
+  after = read_file(main_path, NULL);
+  CHECK(after != NULL && strstr(after, "return new_fn();") != NULL &&
+        strstr(after, "old_fn") == NULL);
+  free(after);
+  CHECK(cap_begin(&cap, main_path));
+  CHECK(lang_lint_file(main_path, 1) == 0);
+  json = cap_end(&cap);
+  CHECK(json != NULL &&
+        strcmp(json, "{\"schema_version\":1,\"diagnostics\":[]}\n") == 0);
+  free(json);
+
+  /* Replacement resolves across an import for a root-local deprecation. */
+  const char *root_rep_src =
+      "import lib::*;\n"
+      "@deprecated(new_fn)\n"
+      "fn old_local() -> i32 { return 1; }\n"
+      "fn main() -> i32 { return old_local() + new_fn(); }\n";
+  CHECK(write_text_file(main_path, root_rep_src));
+  CHECK(cap_begin(&cap, main_path));
+  rc = lang_lint_file(main_path, 1);
+  json = cap_end(&cap);
+  CHECK(rc == 1);
+  CHECK(json != NULL &&
+        strstr(json, "\"code\":\"W0200\"") != NULL &&
+        strstr(json, "\"replacement\":\"new_fn\"") != NULL);
+  free(json);
+  CHECK(lang_fix_file(main_path, "deprecated", 0, 1, 0) == 0);
+  after = read_file(main_path, NULL);
+  CHECK(after != NULL && strstr(after, "return new_fn() + new_fn();") != NULL);
+  free(after);
+  CHECK(cap_begin(&cap, main_path));
+  CHECK(lang_lint_file(main_path, 1) == 0);
+  json = cap_end(&cap);
+  CHECK(json != NULL &&
+        strcmp(json, "{\"schema_version\":1,\"diagnostics\":[]}\n") == 0);
+  free(json);
+
+  /* Unresolvable replacement still warns, without a structured fix. */
+  const char *unresolved_src =
+      "import lib2::*;\n"
+      "fn main() -> i32 { return old_fn(); }\n";
+  CHECK(write_text_file(main_path, unresolved_src));
+  CHECK(cap_begin(&cap, main_path));
+  rc = lang_lint_file(main_path, 1);
+  json = cap_end(&cap);
+  CHECK(rc == 1);
+  CHECK(json != NULL &&
+        strstr(json, "\"code\":\"W0200\"") != NULL &&
+        strstr(json, "missing_fn") != NULL &&
+        strstr(json, "\"fix\"") == NULL);
+  free(json);
+  CHECK(lang_fix_file(main_path, "deprecated", 1, 0, 0) == 0);
+  after = read_file(main_path, NULL);
+  CHECK(after != NULL && strstr(after, "old_fn()") != NULL);
+  free(after);
+
+  /* Unused explicit alias import: W0105 with statement-removal fix. */
+  const char *unused_alias_src =
+      "import lib as unused;\n"
+      "fn main() -> i32 { return 0; }\n";
+  CHECK(write_text_file(main_path, unused_alias_src));
+  CHECK(cap_begin(&cap, main_path));
+  rc = lang_lint_file(main_path, 1);
+  json = cap_end(&cap);
+  CHECK(rc == 1);
+  CHECK(json != NULL);
+  if (json != NULL) {
+    CHECK(strstr(json, "\"code\":\"W0105\"") != NULL);
+    CHECK(strstr(json, "unused import alias 'unused'") != NULL);
+    CHECK(strstr(json, "\"label\":\"Remove unused import\"") != NULL);
+    CHECK(strstr(json, "\"replacement\":\"\"") != NULL);
+  }
+  free(json);
+  CHECK(lang_fix_file(main_path, "unused-import", 0, 1, 0) == 0);
+  after = read_file(main_path, NULL);
+  CHECK(after != NULL && strstr(after, "import lib") == NULL &&
+        strstr(after, "fn main()") != NULL);
+  free(after);
+  CHECK(cap_begin(&cap, main_path));
+  CHECK(lang_lint_file(main_path, 1) == 0);
+  json = cap_end(&cap);
+  CHECK(json != NULL &&
+        strcmp(json, "{\"schema_version\":1,\"diagnostics\":[]}\n") == 0);
+  free(json);
+
+  /* Unused wildcard import warning, deterministic JSON, and fix. */
+  const char *unused_wild_src =
+      "import lib::*;\n"
+      "fn main() -> i32 { return 0; }\n";
+  CHECK(write_text_file(main_path, unused_wild_src));
+  char *json1 = NULL;
+  char *json2 = NULL;
+  CHECK(cap_begin(&cap, main_path));
+  rc = lang_lint_file(main_path, 1);
+  json1 = cap_end(&cap);
+  CHECK(cap_begin(&cap, main_path));
+  CHECK(lang_lint_file(main_path, 1) == rc);
+  json2 = cap_end(&cap);
+  CHECK(rc == 1);
+  CHECK(json1 != NULL && json2 != NULL && strcmp(json1, json2) == 0);
+  if (json1 != NULL) {
+    CHECK(strstr(json1, "\"code\":\"W0105\"") != NULL);
+    CHECK(strstr(json1, "unused wildcard import 'lib::*'") != NULL);
+  }
+  free(json1);
+  free(json2);
+  CHECK(lang_fix_file(main_path, "unused-import", 0, 1, 0) == 0);
+  after = read_file(main_path, NULL);
+  CHECK(after != NULL && strstr(after, "import lib") == NULL);
+  free(after);
+
+  /* Plain (non-alias, non-wildcard) and pub imports are not warned. */
+  const char *plain_src =
+      "import lib;\n"
+      "fn main() -> i32 { return 0; }\n";
+  CHECK(write_text_file(main_path, plain_src));
+  CHECK(cap_begin(&cap, main_path));
+  CHECK(lang_lint_file(main_path, 1) == 0);
+  json = cap_end(&cap);
+  CHECK(json != NULL &&
+        strcmp(json, "{\"schema_version\":1,\"diagnostics\":[]}\n") == 0);
+  free(json);
+  const char *pub_src =
+      "pub import lib as reexported;\n"
+      "fn main() -> i32 { return 0; }\n";
+  CHECK(write_text_file(main_path, pub_src));
+  CHECK(cap_begin(&cap, main_path));
+  CHECK(lang_lint_file(main_path, 1) == 0);
+  json = cap_end(&cap);
+  CHECK(json != NULL &&
+        strcmp(json, "{\"schema_version\":1,\"diagnostics\":[]}\n") == 0);
+  free(json);
+
+  /* Suppression directives apply per-code to W0105 and cross-module W0200. */
+  const char *supp_import_src =
+      "// @allow(W0105)\n"
+      "import lib::*;\n"
+      "fn main() -> i32 { return 0; }\n";
+  CHECK(write_text_file(main_path, supp_import_src));
+  CHECK(cap_begin(&cap, main_path));
+  rc = lang_lint_file(main_path, 1);
+  json = cap_end(&cap);
+  CHECK(rc == 0);
+  CHECK(json != NULL &&
+        strcmp(json, "{\"schema_version\":1,\"diagnostics\":[],"
+                     "\"suppressed\":1}\n") == 0);
+  free(json);
+  CHECK(lang_fix_file(main_path, "unused-import", 1, 0, 0) == 0);
+
+  const char *supp_dep_src =
+      "import lib as l;\n"
+      "fn main() -> i32 {\n"
+      "    // @allow(W0200)\n"
+      "    return l::old_fn();\n"
+      "}\n";
+  CHECK(write_text_file(main_path, supp_dep_src));
+  CHECK(cap_begin(&cap, main_path));
+  rc = lang_lint_file(main_path, 1);
+  json = cap_end(&cap);
+  CHECK(rc == 0);
+  CHECK(json != NULL &&
+        strcmp(json, "{\"schema_version\":1,\"diagnostics\":[],"
+                     "\"suppressed\":1}\n") == 0);
+  free(json);
+  CHECK(lang_fix_file(main_path, "deprecated", 1, 0, 0) == 0);
+
+  /* A '*' inside a quoted reason is not a wildcard code selector. */
+  const char *reason_star_src =
+      "import lib as l;\n"
+      "fn main() -> i32 {\n"
+      "    // @allow(W0105, \"keep * literal\")\n"
+      "    1 + 2;\n"
+      "    return l::old_fn();\n"
+      "}\n";
+  CHECK(write_text_file(main_path, reason_star_src));
+  CHECK(cap_begin(&cap, main_path));
+  rc = lang_lint_file(main_path, 1);
+  json = cap_end(&cap);
+  CHECK(rc == 1);
+  CHECK(json != NULL);
+  if (json != NULL) {
+    CHECK(strstr(json, "\"code\":\"W0101\"") != NULL);
+    CHECK(strstr(json, "\"code\":\"W0200\"") != NULL);
+  }
+  free(json);
+
+  const char *names[] = {"lib.lore", "lib2.lore", "main.lore"};
+  remove_temp_dir_files(dir, names, 3);
+  free(dir);
+}
+
+static void test_lint_semantic_overlays(void) {
+  /* W0106 redundant cast is semantic/type-aware and structured-fixable. */
+  const char *cast_src =
+      "fn main() -> i32 {\n"
+      "    i32 x = 1;\n"
+      "    i32 y = 2;\n"
+      "    return (x as i32) + ((x + y) as i32);\n"
+      "}\n";
+  LangLintFinding *findings = NULL;
+  size_t nfind = 0;
+  LangDiag diag;
+  lang_diag_init(&diag);
+  CHECK(lang_lint_findings(cast_src, strlen(cast_src),
+                           "/tmp/opencode/cast_lint.lore", &findings, &nfind,
+                           &diag) == 0);
+  CHECK(nfind == 2);
+  int saw_parenthesized = 0;
+  for (size_t i = 0; i < nfind; i++) {
+    CHECK(strcmp(findings[i].code, "W0106") == 0);
+    CHECK(findings[i].has_fix);
+    CHECK(findings[i].fix_replacement_len == 0);
+    if (findings[i].fix_start > (size_t)findings[i].span.offset &&
+        findings[i].fix_end ==
+            (size_t)findings[i].span.offset + (size_t)findings[i].span.length) {
+      saw_parenthesized = 1;
+    }
+  }
+  CHECK(saw_parenthesized == 1);
+  lang_lint_findings_free(findings, nfind);
+
+  char *tmp = make_temp_from(cast_src, strlen(cast_src));
+  CHECK(tmp != NULL);
+  if (tmp != NULL) {
+    CHECK(lang_fix_file(tmp, "redundant-cast", 0, 1, 0) == 0);
+    char *fixed = read_file(tmp, NULL);
+    CHECK(fixed != NULL && strstr(fixed, "(x) + ((x + y))") != NULL &&
+          strstr(fixed, " as i32") == NULL);
+    free(fixed);
+    CHECK(lang_fix_file(tmp, "redundant-cast", 1, 0, 0) == 0);
+    CHECK(lang_lint_file(tmp, 1) == 0);
+    unlink(tmp);
+    free(tmp);
+  }
+
+  /* Overlay-aware cross-module analysis and content hashes. */
+  char *dir = make_temp_dir();
+  CHECK(dir != NULL);
+  if (dir == NULL) {
+    return;
+  }
+  char lib_path[512];
+  char main_path[512];
+  char virt_path[512];
+  (void)snprintf(lib_path, sizeof(lib_path), "%s/lib.lore", dir);
+  (void)snprintf(main_path, sizeof(main_path), "%s/main.lore", dir);
+  (void)snprintf(virt_path, sizeof(virt_path), "%s/virtual.lore", dir);
+  const char *lib_dep =
+      "@deprecated(new_fn)\n"
+      "pub fn old_fn() -> i32 { return 1; }\n"
+      "pub fn new_fn() -> i32 { return 2; }\n";
+  const char *lib_plain =
+      "pub fn old_fn() -> i32 { return 1; }\n"
+      "pub fn new_fn() -> i32 { return 2; }\n";
+  const char *main_src =
+      "import lib as l;\n"
+      "fn main() -> i32 { return l::old_fn(); }\n";
+  CHECK(write_text_file(lib_path, lib_dep));
+  CHECK(write_text_file(main_path, main_src));
+
+  /* Disk (no overlay): deprecated warning. */
+  CHECK(lang_lint_findings(main_src, strlen(main_src), main_path, &findings,
+                           &nfind, &diag) == 0);
+  CHECK(nfind == 1 && strcmp(findings[0].code, "W0200") == 0);
+  lang_lint_findings_free(findings, nfind);
+
+  /* Safer overlay removes @deprecated even though disk still has it. */
+  LangOverlay ov_lib = {lib_path, lib_plain, strlen(lib_plain)};
+  findings = NULL;
+  nfind = 0;
+  CHECK(lang_lint_findings_overlay(main_src, strlen(main_src), main_path,
+                                   &ov_lib, 1, &findings, &nfind, &diag) == 0);
+  CHECK(nfind == 0);
+  lang_lint_findings_free(findings, nfind);
+
+  /* Reverse: disk is clean but unsaved overlay marks old_fn deprecated. */
+  CHECK(write_text_file(lib_path, lib_plain));
+  LangOverlay ov_dep = {lib_path, lib_dep, strlen(lib_dep)};
+  findings = NULL;
+  nfind = 0;
+  CHECK(lang_lint_findings_overlay(main_src, strlen(main_src), main_path,
+                                   &ov_dep, 1, &findings, &nfind, &diag) == 0);
+  CHECK(nfind == 1 && strcmp(findings[0].code, "W0200") == 0);
+  CHECK(nfind == 1 && findings[0].has_fix &&
+        strcmp(findings[0].fix_replacement, "new_fn") == 0);
+  lang_lint_findings_free(findings, nfind);
+
+  /* Overlay-only imported file resolves without existing on disk. */
+  const char *virt_src =
+      "@deprecated(new_v)\n"
+      "pub fn old_v() -> i32 { return 1; }\n"
+      "pub fn new_v() -> i32 { return 2; }\n";
+  const char *virt_main =
+      "import virtual::*;\n"
+      "fn main() -> i32 { return old_v(); }\n";
+  const char *virt_main_path = main_path;
+  LangOverlay ov_virt = {virt_path, virt_src, strlen(virt_src)};
+  CHECK(lang_lint_findings_overlay(virt_main, strlen(virt_main),
+                                   virt_main_path, &ov_virt, 1, &findings,
+                                   &nfind, &diag) == 0);
+  CHECK(nfind == 1 && strcmp(findings[0].code, "W0200") == 0 &&
+        strcmp(findings[0].fix_replacement, "new_v") == 0);
+  lang_lint_findings_free(findings, nfind);
+
+  /* Content hashes change with overlaid source and stay deterministic. */
+  LangProgram *prog_a = NULL;
+  LangProgram *prog_b = NULL;
+  LangProgram *prog_c = NULL;
+  LangDiag ldiag;
+  lang_diag_init(&ldiag);
+  CHECK(lang_program_load_source_overlays(virt_main_path, virt_main,
+                                          strlen(virt_main), &ov_virt, 1, 1u,
+                                          &prog_a, &ldiag) == 0);
+  CHECK(prog_a != NULL && lang_program_content_hash(prog_a) != 0);
+  CHECK(lang_program_load_source_overlays(virt_main_path, virt_main,
+                                          strlen(virt_main), &ov_virt, 1, 1u,
+                                          &prog_b, &ldiag) == 0);
+  CHECK(prog_b != NULL &&
+        lang_program_content_hash(prog_a) ==
+            lang_program_content_hash(prog_b));
+  const char *virt_changed =
+      "pub fn old_v() -> i32 { return 9; }\n"
+      "pub fn new_v() -> i32 { return 2; }\n";
+  LangOverlay ov_virt2 = {virt_path, virt_changed, strlen(virt_changed)};
+  CHECK(lang_program_load_source_overlays(virt_main_path, virt_main,
+                                          strlen(virt_main), &ov_virt2, 1, 1u,
+                                          &prog_c, &ldiag) == 0);
+  CHECK(prog_c != NULL &&
+        lang_program_content_hash(prog_a) !=
+            lang_program_content_hash(prog_c));
+  CHECK(lang_program_module_hash(prog_a, 0) ==
+        lang_program_module_hash(prog_b, 0));
+  CHECK(lang_program_module_hash(prog_a, 1) !=
+        lang_program_module_hash(prog_c, 1));
+  lang_program_free(prog_a);
+  lang_program_free(prog_b);
+  lang_program_free(prog_c);
+
+  const char *names[] = {"lib.lore", "main.lore"};
+  remove_temp_dir_files(dir, names, 2);
+  free(dir);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     g_fixture_dir = argv[1];
@@ -933,6 +1529,8 @@ int main(int argc, char **argv) {
   test_fmt_file();
   test_lint();
   test_fix();
+  test_lint_cross_module();
+  test_lint_semantic_overlays();
   printf("tools tests: %d checks, %d failures\n", g_checks, g_failures);
   return g_failures == 0 ? 0 : 1;
 }

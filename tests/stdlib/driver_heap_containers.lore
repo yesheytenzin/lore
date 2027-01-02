@@ -1,0 +1,315 @@
+import std::collections;
+import std::prelude;
+
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_nl();
+extern "lang" fn assert(cond: bool);
+
+fn main() -> i32 {
+  // ---- HeapVecI32: empty/boundary behavior ----
+  collections::HeapVecI32 v = collections::heap_vec_i32_new();
+  assert(collections::heap_vec_i32_len(&v) == 0);
+  assert(collections::heap_vec_i32_is_empty(&v));
+  assert(collections::heap_vec_i32_chunk_count(&v) == 1);
+  assert(collections::heap_vec_i32_get_or(&v, 0, -9) == -9);
+  assert(collections::heap_vec_i32_get_or(&v, -1, -9) == -9);
+  assert(!prelude::is_some(collections::heap_vec_i32_try_get(&v, 0)));
+  assert(!prelude::is_some(collections::heap_vec_i32_pop(&mut v)));
+  assert(!collections::heap_vec_i32_set(&mut v, 0, 1));
+  assert(!collections::heap_vec_i32_set(&mut v, -1, 1));
+  assert(!collections::heap_vec_i32_remove_at(&mut v, 0));
+  assert(collections::heap_vec_i32_first(&v, -1) == -1);
+  assert(collections::heap_vec_i32_last(&v, -1) == -1);
+  assert(collections::heap_vec_i32_index_of(&v, 0) == -1);
+  assert(!collections::heap_vec_i32_iter_valid(&v, 0));
+
+  // ---- growth across many heap chunks ----
+  i32 i = 0;
+  while i < 70 {
+    collections::heap_vec_i32_push(&mut v, i * 2);
+    i = i + 1;
+  }
+  assert(collections::heap_vec_i32_len(&v) == 70);
+  assert(!collections::heap_vec_i32_is_empty(&v));
+  assert(collections::heap_vec_i32_chunk_count(&v) == 5);
+  assert(collections::heap_vec_i32_get(&v, 0) == 0);
+  assert(collections::heap_vec_i32_get(&v, 15) == 30);
+  assert(collections::heap_vec_i32_get(&v, 16) == 32);
+  assert(collections::heap_vec_i32_get(&v, 34) == 68);
+  assert(collections::heap_vec_i32_get(&v, 69) == 138);
+  assert(collections::heap_vec_i32_first(&v, -1) == 0);
+  assert(collections::heap_vec_i32_last(&v, -1) == 138);
+  assert(collections::heap_vec_i32_index_of(&v, 68) == 34);
+  assert(collections::heap_vec_i32_index_of(&v, 67) == -1);
+  assert(collections::heap_vec_i32_contains(&v, 100));
+  assert(!collections::heap_vec_i32_contains(&v, 101));
+  assert(collections::heap_vec_i32_sum(&v) == 4830);
+  i32 iter_total = 0;
+  i32 iter_count = 0;
+  i = 0;
+  while collections::heap_vec_i32_iter_valid(&v, i) {
+    iter_total = iter_total + collections::heap_vec_i32_iter_get(&v, i);
+    iter_count = iter_count + 1;
+    i = i + 1;
+  }
+  assert(iter_count == 70 && iter_total == 4830);
+  assert(collections::heap_vec_i32_set(&mut v, 0, 1000));
+  assert(collections::heap_vec_i32_set(&mut v, 16, 1001));
+  assert(collections::heap_vec_i32_set(&mut v, 69, 1002));
+  assert(collections::heap_vec_i32_get(&v, 0) == 1000);
+  assert(collections::heap_vec_i32_get(&v, 16) == 1001);
+  assert(collections::heap_vec_i32_get(&v, 69) == 1002);
+
+  // ---- remove_at shifts across chunk boundaries ----
+  assert(collections::heap_vec_i32_remove_at(&mut v, 0));
+  assert(collections::heap_vec_i32_len(&v) == 69);
+  assert(collections::heap_vec_i32_get(&v, 0) == 2);
+  assert(collections::heap_vec_i32_get_or(&v, 68, -1) == 1002);
+  assert(!collections::heap_vec_i32_remove_at(&mut v, 69));
+  assert(collections::heap_vec_i32_remove_at(&mut v, 68));
+  assert(collections::heap_vec_i32_len(&v) == 68);
+  assert(collections::heap_vec_i32_last(&v, -1) == 136);
+
+  // ---- pop across chunk boundaries ----
+  i32 popped = 0;
+  i32 expected = 67;
+  while popped < 68 {
+    prelude::OptionI32 item = collections::heap_vec_i32_pop(&mut v);
+    assert(prelude::is_some(item));
+    i32 got = 0;
+    match item {
+      prelude::OptionI32::Some(x) => { got = x; },
+      prelude::OptionI32::None => { assert(false); },
+    }
+    if popped == 0 { assert(got == 136); }
+    if popped == 51 { assert(got == 34); }
+    assert(collections::heap_vec_i32_len(&v) == expected);
+    popped = popped + 1;
+    expected = expected - 1;
+  }
+  assert(collections::heap_vec_i32_is_empty(&v));
+  assert(!prelude::is_some(collections::heap_vec_i32_pop(&mut v)));
+
+  // ---- resize/truncate/clear/reuse ----
+  collections::heap_vec_i32_resize(&mut v, 40, 7);
+  assert(collections::heap_vec_i32_len(&v) == 40);
+  assert(collections::heap_vec_i32_get(&v, 0) == 7);
+  assert(collections::heap_vec_i32_get(&v, 39) == 7);
+  assert(collections::heap_vec_i32_chunk_count(&v) == 3);
+  collections::heap_vec_i32_resize(&mut v, 5, 9);
+  assert(collections::heap_vec_i32_len(&v) == 5);
+  assert(collections::heap_vec_i32_sum(&v) == 35);
+  assert(collections::heap_vec_i32_chunk_count(&v) == 1);
+  collections::heap_vec_i32_resize(&mut v, -4, 9);
+  assert(collections::heap_vec_i32_len(&v) == 0);
+  collections::heap_vec_i32_resize(&mut v, 36, 1);
+  assert(collections::heap_vec_i32_chunk_count(&v) == 3);
+  collections::heap_vec_i32_truncate(&mut v, 20);
+  assert(collections::heap_vec_i32_len(&v) == 20);
+  assert(collections::heap_vec_i32_chunk_count(&v) == 2);
+  collections::heap_vec_i32_truncate(&mut v, -1);
+  assert(collections::heap_vec_i32_len(&v) == 0);
+  collections::heap_vec_i32_resize(&mut v, 34, 3);
+  collections::heap_vec_i32_clear(&mut v);
+  assert(collections::heap_vec_i32_len(&v) == 0);
+  assert(collections::heap_vec_i32_chunk_count(&v) == 1);
+  collections::heap_vec_i32_push(&mut v, 77);
+  assert(collections::heap_vec_i32_len(&v) == 1);
+  assert(collections::heap_vec_i32_get(&v, 0) == 77);
+  collections::heap_vec_i32_clear(&mut v);
+  assert(collections::heap_vec_i32_len(&v) == 0);
+  collections::heap_vec_i32_push(&mut v, 78);
+  collections::heap_vec_i32_free(v);
+
+  // ---- HeapListI32 ----
+  collections::HeapListI32 l = collections::heap_list_i32_new();
+  assert(collections::heap_list_i32_is_empty(&l));
+  assert(collections::heap_list_i32_len(&l) == 0);
+  assert(!prelude::is_some(collections::heap_list_i32_peek(&l)));
+  assert(!prelude::is_some(collections::heap_list_i32_pop_front(&mut l)));
+  assert(collections::heap_list_i32_get_or(&l, 0, -1) == -1);
+  i = 0;
+  while i < 40 {
+    collections::heap_list_i32_push_front(&mut l, i);
+    i = i + 1;
+  }
+  assert(collections::heap_list_i32_len(&l) == 40);
+  assert(collections::heap_list_i32_get(&l, 0) == 39);
+  assert(collections::heap_list_i32_get(&l, 39) == 0);
+  assert(collections::heap_list_i32_get_or(&l, 40, -5) == -5);
+  assert(collections::heap_list_i32_iter_valid(&l, 39));
+  assert(!collections::heap_list_i32_iter_valid(&l, 40));
+  assert(collections::heap_list_i32_iter_get(&l, 1) == 38);
+  prelude::OptionI32 head = collections::heap_list_i32_peek(&l);
+  assert(prelude::is_some(head));
+  i32 side = 0;
+  match head {
+    prelude::OptionI32::Some(x) => { side = x; },
+    prelude::OptionI32::None => { assert(false); },
+  }
+  assert(side == 39);
+  i = 39;
+  while i >= 0 {
+    prelude::OptionI32 item = collections::heap_list_i32_pop_front(&mut l);
+    i32 got = 0;
+    match item {
+      prelude::OptionI32::Some(x) => { got = x; },
+      prelude::OptionI32::None => { assert(false); },
+    }
+    if got != i {
+      assert(false);
+    }
+    i = i - 1;
+  }
+  assert(collections::heap_list_i32_is_empty(&l));
+  collections::heap_list_i32_push_front(&mut l, 1);
+  collections::heap_list_i32_push_front(&mut l, 2);
+  collections::heap_list_i32_clear(&mut l);
+  assert(collections::heap_list_i32_len(&l) == 0);
+  assert(!prelude::is_some(collections::heap_list_i32_peek(&l)));
+  collections::heap_list_i32_push_front(&mut l, 3);
+  collections::heap_list_i32_free(l);
+
+  // ---- HeapMapI32 ----
+  collections::HeapMapI32 m = collections::heap_map_i32_new();
+  assert(collections::heap_map_i32_is_empty(&m));
+  assert(collections::heap_map_i32_len(&m) == 0);
+  assert(!prelude::is_some(collections::heap_map_i32_lookup(&m, 1)));
+  assert(collections::heap_map_i32_get(&m, 1) == 0);
+  assert(collections::heap_map_i32_get_or(&m, 1, -7) == -7);
+  assert(!collections::heap_map_i32_contains(&m, 1));
+  assert(!collections::heap_map_i32_remove(&mut m, 1));
+  i = 0;
+  while i < 40 {
+    collections::heap_map_i32_put(&mut m, i, i * 10);
+    i = i + 1;
+  }
+  assert(collections::heap_map_i32_len(&m) == 40);
+  collections::heap_map_i32_put(&mut m, 5, 999);
+  assert(collections::heap_map_i32_len(&m) == 40);
+  assert(collections::heap_map_i32_get(&m, 5) == 999);
+  assert(collections::heap_map_i32_get_or(&m, 5, -1) == 999);
+  prelude::OptionI32 found = collections::heap_map_i32_lookup(&m, 17);
+  assert(prelude::is_some(found));
+  i32 fv = 0;
+  match found {
+    prelude::OptionI32::Some(x) => { fv = x; },
+    prelude::OptionI32::None => { assert(false); },
+  }
+  assert(fv == 170);
+  assert(collections::heap_map_i32_contains(&m, 39));
+  assert(collections::heap_map_i32_remove(&mut m, 0));
+  assert(collections::heap_map_i32_remove(&mut m, 17));
+  assert(!collections::heap_map_i32_remove(&mut m, 17));
+  assert(collections::heap_map_i32_len(&m) == 38);
+  assert(!collections::heap_map_i32_contains(&m, 0));
+  assert(!collections::heap_map_i32_contains(&m, 17));
+  // deterministic insertion-order iteration after removals and overwrite
+  i32 iter_pos = 0;
+  i32 prev_key = -1;
+  i32 iter_sum = 0;
+  while collections::heap_map_i32_iter_valid(&m, iter_pos) {
+    i32 k = collections::heap_map_i32_key_at(&m, iter_pos);
+    i32 val = collections::heap_map_i32_value_at(&m, iter_pos);
+    assert(k > prev_key);
+    if k == 5 { assert(val == 999); } else { assert(val == k * 10); }
+    prev_key = k;
+    iter_sum = iter_sum + k;
+    iter_pos = iter_pos + 1;
+  }
+  assert(iter_pos == 38);
+  assert(prev_key == 39);
+  assert(iter_sum == 780 - 17);
+  collections::heap_map_i32_put(&mut m, 100, 1000);
+  assert(collections::heap_map_i32_len(&m) == 39);
+  assert(collections::heap_map_i32_key_at(&m, 38) == 100);
+  assert(collections::heap_map_i32_value_at(&m, 38) == 1000);
+  collections::heap_map_i32_clear(&mut m);
+  assert(collections::heap_map_i32_len(&m) == 0);
+  assert(collections::heap_map_i32_is_empty(&m));
+  collections::heap_map_i32_put(&mut m, -3, 33);
+  assert(collections::heap_map_i32_get(&m, -3) == 33);
+  collections::heap_map_i32_free(m);
+
+  // ---- HeapSetI32 ----
+  collections::HeapSetI32 s = collections::heap_set_i32_new();
+  assert(collections::heap_set_i32_is_empty(&s));
+  assert(collections::heap_set_i32_len(&s) == 0);
+  assert(!collections::heap_set_i32_contains(&s, 4));
+  i = 0;
+  while i < 40 {
+    assert(collections::heap_set_i32_insert(&mut s, i));
+    i = i + 1;
+  }
+  assert(!collections::heap_set_i32_insert(&mut s, 20));
+  assert(collections::heap_set_i32_len(&s) == 40);
+  assert(collections::heap_set_i32_contains(&s, 0));
+  assert(collections::heap_set_i32_contains(&s, 39));
+  assert(collections::heap_set_i32_remove(&mut s, 5));
+  assert(!collections::heap_set_i32_remove(&mut s, 5));
+  assert(collections::heap_set_i32_len(&s) == 39);
+  assert(collections::heap_set_i32_key_at(&s, 5) == 6);
+  i32 set_sum = 0;
+  i32 set_count = 0;
+  i = 0;
+  while collections::heap_set_i32_iter_valid(&s, i) {
+    set_sum = set_sum + collections::heap_set_i32_key_at(&s, i);
+    set_count = set_count + 1;
+    i = i + 1;
+  }
+  assert(set_count == 39);
+  assert(set_sum == 780 - 5);
+  collections::heap_set_i32_clear(&mut s);
+  assert(collections::heap_set_i32_len(&s) == 0);
+  assert(collections::heap_set_i32_insert(&mut s, 7));
+  assert(collections::heap_set_i32_contains(&s, 7));
+  collections::heap_set_i32_free(s);
+
+  // ---- ArenaI32 ----
+  collections::ArenaI32 a = collections::arena_i32_new();
+  assert(collections::arena_i32_len(&a) == 0);
+  assert(collections::arena_i32_chunk_count(&a) == 1);
+  assert(collections::arena_i32_get_or(&a, 0, -1) == -1);
+  assert(!collections::arena_i32_set(&mut a, 0, 1));
+  i = 0;
+  while i < 70 {
+    i32 id = collections::arena_i32_alloc(&mut a, i * 3);
+    assert(id == i);
+    i = i + 1;
+  }
+  assert(collections::arena_i32_len(&a) == 70);
+  assert(collections::arena_i32_chunk_count(&a) == 3);
+  assert(collections::arena_i32_get(&a, 0) == 0);
+  assert(collections::arena_i32_get(&a, 31) == 93);
+  assert(collections::arena_i32_get(&a, 32) == 96);
+  assert(collections::arena_i32_get(&a, 69) == 207);
+  assert(collections::arena_i32_get_or(&a, 70, -1) == -1);
+  assert(collections::arena_i32_get_or(&a, -1, -1) == -1);
+  assert(collections::arena_i32_set(&mut a, 0, 1000));
+  assert(collections::arena_i32_set(&mut a, 69, 2000));
+  assert(!collections::arena_i32_set(&mut a, 70, 5));
+  assert(!collections::arena_i32_set(&mut a, -1, 5));
+  assert(collections::arena_i32_get(&a, 0) == 1000);
+  assert(collections::arena_i32_get(&a, 69) == 2000);
+  collections::arena_i32_reset(&mut a);
+  assert(collections::arena_i32_len(&a) == 0);
+  assert(collections::arena_i32_chunk_count(&a) == 1);
+  i32 fresh = collections::arena_i32_alloc(&mut a, 42);
+  assert(fresh == 0);
+  assert(collections::arena_i32_get(&a, 0) == 42);
+  collections::arena_i32_free(a);
+
+  collections::HeapVecI32 outv = collections::heap_vec_i32_new();
+  collections::heap_vec_i32_push(&mut outv, 4);
+  collections::heap_vec_i32_push(&mut outv, 5);
+  collections::HeapMapI32 outm = collections::heap_map_i32_new();
+  collections::heap_map_i32_put(&mut outm, -3, 33);
+  print_i32(collections::heap_vec_i32_sum(&outv));
+  print_nl();
+  print_bool(collections::heap_map_i32_contains(&outm, -3));
+  print_nl();
+  collections::heap_map_i32_free(outm);
+  collections::heap_vec_i32_free(outv);
+  return 0;
+}

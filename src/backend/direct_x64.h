@@ -121,6 +121,9 @@ typedef struct DirectX64SizeStats {
    * (in-range bounds, true assert/contract conditions, non-zero/non-overflow
    * division and bounded arithmetic). */
   size_t proof_checks_elided;
+  /* Direct CALL immediately followed by RET lowered to a native tail jump
+   * (frame teardown + jmp) on the stack-slot and SSA paths. */
+  size_t tail_calls_native;
   /* -Oz instruction-selection peepholes (short imm32 mov, imm8 ALU, count-1
    * shift encodings) and their deterministic saved-byte receipt. */
   size_t isel_peepholes;
@@ -133,6 +136,14 @@ typedef struct DirectX64SizeStats {
   size_t vector_packed_elements;
   size_t vector_tail_elements;
   size_t vector_loop_bytes;
+  /* AVX2 (4x64-bit lane) subset of the above receipts; zero on SSE2-only
+   * hosts or when LANG_X64_VECTOR_ISA=sse2 forced the baseline path. */
+  size_t vector_avx2_loops;
+  size_t vector_avx2_packed_elements;
+  size_t vector_avx2_loop_bytes;
+  /* Packed integer min/max reduction loops (subset of loops_vectorized). */
+  size_t vector_reduction_loops;
+  size_t vector_reduction_elements;
 } DirectX64SizeStats;
 
 /* Emit a compact freestanding ELF64 executable via the section-level

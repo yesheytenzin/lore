@@ -1,0 +1,148 @@
+import std::toml;
+import std::text;
+import std::format;
+
+fn show(b: bool) {
+  print_bool(b);
+  print_nl();
+}
+
+fn stream_all(doc: str, chunk: i32) -> toml::TomlStreamResult {
+  toml::TomlStreamParser p = toml::stream_new();
+  i32 n = str_len(doc) as i32;
+  i32 i = 0;
+  while i < n {
+    i32 e = i + chunk;
+    if e > n { e = n; }
+    str part = text::slice(doc, i as usize, (e - i) as usize);
+    toml::TomlStreamStatus st = toml::stream_update(&mut p, part);
+    if !st.ok {
+      // First error is sticky; a repeated update must preserve code/offset.
+      toml::TomlStreamStatus again = toml::stream_update(&mut p, "x = 1\n");
+      if again.code != st.code || again.offset != st.offset ||
+         again.line != st.line || again.column != st.column {
+        return toml::TomlStreamResult(false, -1, 0i64, 0, 0, toml::stream_finish(&mut p).value);
+      }
+      return toml::stream_finish(&mut p);
+    }
+    i = e;
+  }
+  return toml::stream_finish(&mut p);
+}
+
+fn match_parse(doc: str, chunk: i32) -> bool {
+  toml::ParseResult pr = toml::parse_status(doc);
+  toml::TomlTreeResult pt = toml::parse_tree(doc);
+  toml::TomlStreamResult sr = stream_all(doc, chunk);
+  if sr.ok != pr.ok || sr.code != pr.code {
+    return false;
+  }
+  if !sr.ok {
+    return sr.offset == (pr.offset as i64) && sr.line == pr.line &&
+           sr.column == pr.column;
+  }
+  if !pt.ok || toml::tree_node_count(sr.value) != toml::tree_node_count(pt.value) {
+    return false;
+  }
+  return toml::write_canonical(sr.value) == toml::write_canonical(pt.value);
+}
+
+fn main() -> i32 {
+  str doc = "# header\nname = \"lore\"\narr = [\n  1,\n  2, # note\n]\nml = \"\"\"\nline1\nline2\"\"\"\nlit = '''\nraw'''\n[server]\nhost = \"localhost\"\nflags = { a = 1, b = [true, false] }\n[[items]]\nid = 1\n[[items]]\nid = 2\n";
+  show(match_parse(doc, 1));
+  show(match_parse(doc, 2));
+  show(match_parse(doc, 7));
+  show(match_parse(doc, 1000));
+  // CRLF document split so CR/LF straddle chunk boundaries.
+  str crlf = "a = 1\r\nb = [\r\n  2,\r\n]\r\n[t]\r\nc = \"x\"\r\n";
+  show(match_parse(crlf, 1));
+  show(match_parse(crlf, 2));
+  // Final statement without a trailing newline.
+  show(match_parse("a = 1", 1));
+  show(match_parse("a = 1\nb = 2", 3));
+  // Empty/comment-only documents.
+  show(match_parse("", 5));
+  show(match_parse("# only comment", 1));
+  // Malformed/duplicate/conflict diagnostics match parse_status.
+  show(match_parse("a = 1\na = 2\n", 1));
+  show(match_parse("a = 1\na.b = 2\n", 2));
+  show(match_parse("[a]\nx = 1\n[a]\ny = 2\n", 1));
+  show(match_parse("[[p]]\nx = 1\n[p]\ny = 2\n", 3));
+  show(match_parse("x = \"bad\\q\"\n", 1));
+  show(match_parse("x = [1 2]\n", 1));
+  show(match_parse("x = \"\"\"unterminated\n", 2));
+  show(match_parse("x = { a = 1\ny = 2 }\n", 1));
+  show(match_parse("x = 0x8000000000000000\n", 1));
+  show(match_parse("x = 1\rbad", 1));
+
+  // Non-canonical source offsets remain global across statements.
+  toml::TomlStreamParser p = toml::stream_new();
+  toml::TomlStreamStatus s0 = toml::stream_update(&mut p, "a = 1\nb = ");
+  show(s0.ok);
+  toml::TomlStreamStatus s1 = toml::stream_update(&mut p, "2\n");
+  show(s1.ok);
+  toml::TomlStreamResult sr = toml::stream_finish(&mut p);
+  show(sr.ok);
+  i32 bnode = toml::tree_table_get(sr.value, 0, "b");
+  print_i32(toml::tree_offset_at(sr.value, bnode));
+  print_nl();
+
+  // Capacity and depth overflow fail closed with stable codes.
+  str many = "x = [";
+  i32 k = 0;
+  while k < 130 {
+    many = text::concat(many, "1, ");
+    k = k + 1;
+  }
+  many = text::concat(many, "]\n");
+  toml::ParseResult mp = toml::parse_status(many);
+  toml::TomlTreeResult mt = toml::parse_tree(many);
+  toml::TomlStreamResult ms = stream_all(many, 11);
+  show(mp.ok);
+  show(!mt.ok && mt.code == toml::PARSE_ERR_CAPACITY);
+  show(!ms.ok && ms.code == toml::PARSE_ERR_CAPACITY);
+  str deep = "x = ";
+  k = 0;
+  while k < 40 {
+    deep = text::concat(deep, "[");
+    k = k + 1;
+  }
+  deep = text::concat(deep, "1");
+  k = 0;
+  while k < 40 {
+    deep = text::concat(deep, "]");
+    k = k + 1;
+  }
+  deep = text::concat(deep, "\n");
+  toml::TomlTreeResult dt = toml::parse_tree(deep);
+  toml::TomlStreamResult ds = stream_all(deep, 5);
+  show(!dt.ok && dt.code == toml::PARSE_ERR_DEPTH);
+  show(!ds.ok && ds.code == toml::PARSE_ERR_DEPTH);
+
+  // Pending-statement byte limit is strict and reports global offset/line/col.
+  str huge = text::concat("ok = 1\nx = \"", text::repeat("a", 4100usize));
+  toml::TomlStreamParser lp = toml::stream_new();
+  toml::TomlStreamStatus ls = toml::stream_update(&mut lp, huge);
+  show(!ls.ok && ls.code == toml::PARSE_ERR_LIMIT);
+  print_i64(ls.offset);
+  print_nl();
+  print_i32(ls.line);
+  print_str(":");
+  print_i32(ls.column);
+  print_nl();
+  toml::TomlStreamResult lr = toml::stream_finish(&mut lp);
+  show(!lr.ok && lr.code == toml::PARSE_ERR_LIMIT);
+
+  // Finish is idempotent; updates after finish reject trailing bytes.
+  toml::TomlStreamParser fp = toml::stream_new();
+  toml::TomlStreamStatus f0 = toml::stream_update(&mut fp, "z = 3\n");
+  show(f0.ok && !f0.done);
+  toml::TomlStreamResult fr1 = toml::stream_finish(&mut fp);
+  toml::TomlStreamResult fr2 = toml::stream_finish(&mut fp);
+  show(fr1.ok && fr2.ok && toml::tree_text_at(fr1.value, toml::tree_table_get(fr1.value, 0, "z")) == "3");
+  toml::TomlStreamStatus fs = toml::stream_status(&fp);
+  show(fs.ok && fs.done);
+  toml::TomlStreamStatus ft = toml::stream_update(&mut fp, "w = 1\n");
+  show(!ft.ok && ft.code == toml::PARSE_ERR_SYNTAX && ft.offset == 6i64);
+  return 0;
+}

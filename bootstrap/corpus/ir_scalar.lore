@@ -1,0 +1,23 @@
+// Scalar/print bootstrap IR corpus fixture.
+fn add(a: i32, b: i32) -> i32 {
+  i32 c = a + b;
+  if c > 10 {
+    return c;
+  }
+  return c + 1;
+}
+
+fn main() -> i32 {
+  i32 total = 0;
+  i32 i = 0;
+  while i < 4 {
+    total = add(total, i);
+    i = i + 1;
+  }
+  if total == 10 {
+    print_str("ok");
+    print_nl();
+    return 0;
+  }
+  return 1;
+}

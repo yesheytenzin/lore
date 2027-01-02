@@ -1,0 +1,11 @@
+//! Runnable documentation example for deterministic drop cleanup.
+/// ```lang-doc-test run
+/// struct S { x: i32 }
+/// drop S { print_i32(self.x); }
+/// fn main() -> i32 {
+///   S a = S(1);
+///   a = S(2);
+///   return 0;
+/// }
+/// ```
+pub fn example_drops() -> i32 { return 0; }

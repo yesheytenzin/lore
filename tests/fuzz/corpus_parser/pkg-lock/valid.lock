@@ -1,0 +1,15 @@
+lock_version = 1
+schema_version = 1
+
+[package.dep]
+version = "1.0.0"
+source = "registry"
+registry = "default"
+tree_sha256 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+[package.gitdep]
+version = "0.1.0"
+source = "git"
+git = "file:///repo"
+ref = "branch:main"
+commit = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"

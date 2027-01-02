@@ -1,0 +1,56 @@
+{
+  "diagnostics": [],
+  "kind": "performance-report",
+  "ok": false,
+  "report": "performance",
+  "schema_version": 1,
+  "sources": [
+    {
+      "path": "tests/cli/fixtures/reports/runtime-receipt.json",
+      "role": "primary",
+      "schema_version": 1,
+      "sha256": "930f5c863e832c2f01bddaded56bb201d1ea382510a61e70f898e57511df9ab3",
+      "source_kind": "runtime-bench"
+    }
+  ],
+  "summary": {
+    "aggregates": {
+      "rss_ratio_geomean_vs": {
+        "gcc": 0.4
+      },
+      "wall_ratio_geomean_vs": {
+        "gcc": 0.5
+      }
+    },
+    "all_tools_available": true,
+    "all_versions_pinned": true,
+    "budget_checks_ok": false,
+    "config": {
+      "runs": 3,
+      "warmups": 1,
+      "workloads": [
+        "hello",
+        "compute"
+      ]
+    },
+    "gate": {
+      "ok": false,
+      "requested": false
+    },
+    "measurements_available": true,
+    "mode": "quick",
+    "parity_ok": true,
+    "reasons": [],
+    "receipt_ok": true,
+    "seed": 1,
+    "superiority_claims": {
+      "binary_size": true,
+      "memory": false,
+      "runtime": false
+    },
+    "workloads_ok": {
+      "compute": true,
+      "hello": true
+    }
+  }
+}

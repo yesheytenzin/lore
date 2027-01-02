@@ -1,0 +1,6 @@
+x = """
+line1
+line2\nline3"""
+y = '''
+raw\ntext'''
+z = 0b1010_0101

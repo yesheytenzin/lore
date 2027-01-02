@@ -1,0 +1,77 @@
+import std::sync;
+extern "lang" fn print_i32(x: i32);
+extern "lang" fn print_bool(b: bool);
+extern "lang" fn print_nl();
+
+fn main() -> i32 {
+  mutex[i32] m = sync::mutex_i32_new_init(5);
+  sync::LockI32 r = sync::mutex_i32_get(m);
+  print_bool(r.ok); print_nl();
+  print_i32(r.value); print_nl();
+  print_bool(sync::mutex_i32_set(m, 9)); print_nl();
+  sync::LockI32 r2 = sync::mutex_i32_get(m);
+  print_i32(r2.value); print_nl();
+  print_bool(sync::mutex_i32_destroy(m)); print_nl();
+
+  rwlock[i32] rw = sync::rwlock_i32_new_init(4);
+  sync::LockI32 r3 = sync::rwlock_i32_get(rw);
+  print_i32(r3.value); print_nl();
+  print_bool(sync::rwlock_i32_set(rw, 6)); print_nl();
+  sync::LockI32 r4 = sync::rwlock_i32_get(rw);
+  print_i32(r4.value); print_nl();
+  print_bool(sync::rwlock_i32_destroy(rw)); print_nl();
+
+  // Ordering constants and i64 lock/atomic/channel wrappers.
+  assert(sync::ORDERING_RELAXED == 0);
+  assert(sync::ORDERING_ACQUIRE == 1);
+  assert(sync::ORDERING_RELEASE == 2);
+  assert(sync::ORDERING_ACQREL == 3);
+  assert(sync::ORDERING_SEQCST == 4);
+
+  mutex[i64] m64 = sync::mutex_i64_new_init(10000000000i64);
+  sync::LockI64 ml = sync::mutex_i64_get(m64);
+  assert(ml.ok && ml.value == 10000000000i64);
+  assert(!sync::mutex_i64_trylock(m64) || sync::mutex_i64_unlock(m64));
+  assert(sync::mutex_i64_lock_timeout(m64, 1000000i64));
+  assert(sync::mutex_i64_unlock(m64));
+  assert(sync::mutex_i64_set(m64, -9i64));
+  sync::LockI64 ml2 = sync::mutex_i64_get(m64);
+  assert(ml2.ok && ml2.value == -9i64);
+  assert(sync::mutex_i64_destroy(m64));
+
+  rwlock[i64] rw64 = sync::rwlock_i64_new_init(77i64);
+  sync::LockI64 rl = sync::rwlock_i64_get(rw64);
+  assert(rl.ok && rl.value == 77i64);
+  assert(sync::rwlock_i64_read_lock(rw64));
+  assert(sync::rwlock_i64_read_unlock(rw64));
+  assert(sync::rwlock_i64_write_lock(rw64));
+  assert(sync::rwlock_i64_write_unlock(rw64));
+  assert(sync::rwlock_i64_set(rw64, 88i64));
+  sync::LockI64 rl2 = sync::rwlock_i64_get(rw64);
+  assert(rl2.ok && rl2.value == 88i64);
+  assert(sync::rwlock_i64_destroy(rw64));
+
+  atomic[i64] a64 = sync::atomic_i64(50i64);
+  assert(sync::atomic_i64_load(a64, sync::ORDERING_SEQCST) == 50i64);
+  assert(sync::atomic_i64_store(a64, 60i64, sync::ORDERING_RELEASE));
+  assert(sync::atomic_i64_swap(a64, 70i64, sync::ORDERING_ACQREL) == 60i64);
+  assert(sync::atomic_i64_fetch_add(a64, 5i64, sync::ORDERING_RELAXED) == 70i64);
+  assert(sync::atomic_i64_fetch_sub(a64, 15i64, sync::ORDERING_ACQREL) == 75i64);
+  assert(sync::atomic_i64_load(a64, sync::ORDERING_ACQUIRE) == 60i64);
+  assert(sync::atomic_i64_cas(a64, 60i64, 61i64, sync::ORDERING_SEQCST) == 60i64);
+  assert(sync::atomic_i64_load(a64, sync::ORDERING_SEQCST) == 61i64);
+
+  chan[i64] c64 = sync::chan_i64(2);
+  assert(sync::send_i64(c64, 100i64));
+  assert(sync::try_send_i64(c64, 200i64));
+  assert(!sync::try_send_i64(c64, 300i64));
+  assert(sync::send_timeout_i64(c64, 300i64, 1000000i64) == false);
+  assert(sync::recv_i64(c64) == 100i64);
+  sync::RecvI64 r64 = sync::try_recv_i64(c64);
+  assert(r64.ok && r64.value == 200i64);
+  sync::RecvI64 r64b = sync::recv_timeout_i64(c64, 1000000i64);
+  assert(!r64b.ok);
+  assert(sync::close_i64(c64));
+  assert(sync::destroy_chan_i64(c64));
+  return 0;
+}

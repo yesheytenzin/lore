@@ -1,0 +1,50 @@
+// x86-64 ELF backend aggregate/view/ownership corpus fixture:
+// structs, nested arrays, string bytes, local views, linear defer and contracts.
+struct Pair {
+  left: i32,
+  right: str,
+}
+
+global g_pair: Pair = Pair(40, "base");
+global g_seed: i32 = 2;
+
+fn take(move x: i32) {}
+
+fn make_sum(a: i32, b: i32) -> i32
+  requires a > 0
+  ensures result > g_seed
+{
+  Pair p = Pair(a, "tag");
+  p.left = p.left + b;
+  Pair[2] pairs = [Pair(1, "a"), Pair(2, "b")];
+  pairs[1].left = 9;
+  i32[3] nums = [10, 20, 30];
+  nums[1] = p.left;
+  str label = str_concat(p.right, "!");
+  g_pair.right = label;
+  u8 ch = "abc"[1];
+  i32 total = nums[0] + nums[1] + nums[2] + pairs[0].left + pairs[1].left + (ch as i32) - 98;
+  view Pair shared = &p;
+  assert((*shared).left == 12);
+  view mut i32 v = &mut total;
+  *v = *v + 1;
+  i32 x = 4;
+  view i32 xv = &x;
+  i32 mirror = *xv;
+  i32 seen = *v + mirror - 4;
+  linear i32 ticket = 5;
+  defer { take(move ticket); }
+  return seen;
+}
+
+fn main() -> i32 {
+  i32 value = make_sum(5, 7);
+  if value == 63 && g_pair.left == 40 && g_pair.right == "tag!" {
+    print_str("agg-ok");
+    print_nl();
+    return 0;
+  }
+  print_str("agg-bad");
+  print_nl();
+  return 1;
+}

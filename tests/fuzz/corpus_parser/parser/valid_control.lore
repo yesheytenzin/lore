@@ -1,0 +1,17 @@
+fn classify(n: i64) -> i64 {
+  i64 acc = 0;
+  while n > 0 {
+    if n % 2 == 0 {
+      acc += 1;
+    } else {
+      acc -= 1;
+    }
+    n = n - 1;
+  }
+  return acc;
+}
+fn main() -> i32 {
+  print_i64(classify(7));
+  print_nl();
+  return 0;
+}

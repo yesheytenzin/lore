@@ -1,0 +1,80 @@
+// Differential corpus: packed integer min/max reduction loops (AVX2 x86-64
+// and AArch64 NEON, scalar fallback on SSE2) must match VM/scalar/LLVM
+// results for signed/unsigned widths, compare orientations, arbitrary
+// initial accumulators and odd scalar tails.  f64 min reductions remain
+// scalar and preserve ordered compare-and-branch semantics.
+fn main() -> i32 {
+  i32[17] a = [3,1,4,-1,5,9,2,6,5,3,5,8,9,7,9,3,-7];
+  i32 mn = 100;
+  i32 i = 0;
+  while i < 17 {
+    if a[i] < mn { mn = a[i]; }
+    i = i + 1;
+  }
+  print_i32(mn); print_nl();
+  i32 mx = -100;
+  i32 j = 0;
+  while j < 17 {
+    if mx < a[j] { mx = a[j]; }
+    j = j + 1;
+  }
+  print_i32(mx); print_nl();
+
+  u32[17] u = [3u32,1u32,4000000000u32,1u32,5u32,9u32,2u32,6u32,5u32,3u32,5u32,8u32,9u32,7u32,9u32,3u32,4294967200u32];
+  u32 umin = 4294967295u32;
+  i32 iu = 0;
+  while iu < 17 {
+    if u[iu] <= umin { umin = u[iu]; }
+    iu = iu + 1;
+  }
+  print_u32(umin); print_nl();
+  u32 umax = 0u32;
+  i32 ju = 0;
+  while ju < 17 {
+    if u[ju] > umax { umax = u[ju]; }
+    ju = ju + 1;
+  }
+  print_u32(umax); print_nl();
+
+  i64[17] l = [3,1,4000000000000000000,-1,5,9,2,6,5,3,5,8,9,7,9,3,-7];
+  i64 lmin = 100;
+  i32 il = 0;
+  while il < 17 {
+    if lmin > l[il] { lmin = l[il]; }
+    il = il + 1;
+  }
+  print_i64(lmin); print_nl();
+  i64 lmax = -100;
+  i32 jl = 0;
+  while jl < 17 {
+    if l[jl] >= lmax { lmax = l[jl]; }
+    jl = jl + 1;
+  }
+  print_i64(lmax); print_nl();
+
+  u64[17] q = [3u64,1u64,18446744073709551600u64,1u64,5u64,9u64,2u64,6u64,5u64,3u64,5u64,8u64,9u64,7u64,9u64,3u64,4000000000000000000u64];
+  u64 qmin = 18446744073709551615u64;
+  i32 iq = 0;
+  while iq < 17 {
+    if q[iq] < qmin { qmin = q[iq]; }
+    iq = iq + 1;
+  }
+  print_u64(qmin); print_nl();
+  u64 qmax = 0u64;
+  i32 jq = 0;
+  while jq < 17 {
+    if qmax < q[jq] { qmax = q[jq]; }
+    jq = jq + 1;
+  }
+  print_u64(qmax); print_nl();
+
+  f64[17] f = [1.0,-2.0,3.0,-4.0,5.0,-6.0,7.0,-8.0,9.0,-10.0,11.0,-12.0,13.0,-14.0,15.0,-16.0,-17.0];
+  f64 fm = 100.0;
+  i32 k = 0;
+  while k < 17 {
+    if f[k] < fm { fm = f[k]; }
+    k = k + 1;
+  }
+  print_i32(fm as i32); print_nl();
+  return 0;
+}

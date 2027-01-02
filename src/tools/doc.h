@@ -18,16 +18,24 @@
  * successes return 0.
  */
 
-/* Validate documentation on one .lore file.
+/* Validate documentation on one .lore file, or a docs tree when `path` is a
+ * directory or Markdown file.
  *
- * With json != 0 writes one schema_version 1 JSON document to stdout:
+ * For a .lore file, with json != 0 writes one schema_version 1 JSON document:
  *   {"schema_version":1,"command":"doc","ok":bool,"module_doc":"...",
  *    "items":[{"name":"...","kind":"fn","is_pub":bool,"line":N,
  *              "has_docs":bool,"doc":"..."}]}
  * Otherwise undocumented `pub` items are reported on stderr.
  *
- * Returns 0 when all pub items are documented, 1 on a source diagnostic or
- * documentation check failure, and 2 on I/O/usage errors. */
+ * For a docs tree (e.g. `docs` or the repository root) validates docs index
+ * coverage, Markdown link targets, diagnostic code references, IR opcode
+ * references, tool paths, CLI flags/commands, and Make targets. With json != 0
+ * writes a schema_version 1 `doc-check` document with summary counts and
+ * `E0352` diagnostics; otherwise reports `file:line: error: E0352: [rule] ...`
+ * on stderr.
+ *
+ * Returns 0 when clean, 1 on a source diagnostic or documentation/freshness
+ * check failure, and 2 on I/O/usage errors. */
 int lang_doc_check_file(const char *path, int json);
 
 /* Extract deterministic Markdown documentation from an in-memory source

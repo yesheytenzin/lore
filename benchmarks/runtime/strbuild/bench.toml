@@ -1,0 +1,5 @@
+schema_version = 1
+name = "strbuild"
+category = "memory"
+iterations = 6000
+description = "Append seeded word tokens by immutable string concatenation and hash the result."

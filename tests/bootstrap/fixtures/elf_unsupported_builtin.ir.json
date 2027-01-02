@@ -1,0 +1,1 @@
+{"schema_version":1,"kind":"bootstrap-ir","items":[{"kind":"fn","name":"main","params":[],"returns":"i32","locals":[],"instrs":[{"op":"call_builtin","type":"void","name":"os_spawn","args":0},{"op":"const","type":"i32","literal":"0"},{"op":"ret","type":"i32"}]}]}

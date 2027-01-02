@@ -1,0 +1,14 @@
+// expect-error: E0373
+service Clock {
+  fn now() -> i64;
+}
+
+provider BadClock : Clock {
+  fn now() -> i32 {
+    return 1;
+  }
+}
+
+fn main() -> i32 {
+  return 0;
+}

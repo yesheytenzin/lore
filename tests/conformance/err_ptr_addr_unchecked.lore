@@ -1,0 +1,7 @@
+// test: taking a raw pointer requires unchecked
+// expect-error: E0207
+fn main() -> i32 {
+  i32 x = 1;
+  ptr[i32] p = &x;
+  return 0;
+}

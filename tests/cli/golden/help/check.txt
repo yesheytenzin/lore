@@ -1,0 +1,11 @@
+lang check - lex, parse, and typecheck a source file or package
+
+usage: lang check [--json] [--jobs N] [--no-cache] <path>
+
+options:
+  --json       print schema_version 1 JSON on stdout
+  --jobs N     set frontend module worker count (1..1024)
+  --no-cache   disable persistent store reads and writes
+  --help, -h   show this help
+
+exit codes: 0 success, 1 compile failure, 2 usage error

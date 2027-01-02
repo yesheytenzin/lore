@@ -1,5 +1,6 @@
 import std::compress;
 import std::encoding;
+import std::text;
 
 fn main() -> i32 {
   str enc = compress::rle_encode("aaaaaaabbbcccd");
@@ -66,6 +67,157 @@ fn main() -> i32 {
   print_bool(compress::zlib_is_valid(badz));
   print_nl();
   print_bool(compress::deflate_fixed_is_valid("\xff\xff"));
+  print_nl();
+  str gtxt = "hello hello hello world";
+  print_bool(compress::gzip_roundtrips(""));
+  print_nl();
+  print_bool(compress::gzip_roundtrips(gtxt));
+  print_nl();
+  print_str(encoding::hex_encode(compress::gzip_compress(gtxt)));
+  print_nl();
+  print_bool(compress::gzip_is_valid(compress::gzip_compress(gtxt)));
+  print_nl();
+  print_bool(compress::gzip_is_valid("\x1f\x8b"));
+  print_nl();
+  str gzall = "\x1f\x8b\x08\x1e\x00\x00\x00\x00\x00\xff\x03\x00\x61\x62\x63\x6e\x61\x6d\x65\x2e\x74\x78\x74\x00\x61\x20\x63\x6f\x6d\x6d\x65\x6e\x74\x00\x28\x2b\x01\x12\x00\xed\xff\x6f\x70\x74\x69\x6f\x6e\x61\x6c\x20\x66\x69\x65\x6c\x64\x73\x20\x6f\x6b\x17\xb2\x2d\xf6\x12\x00\x00\x00";
+  print_bool(compress::gzip_is_valid(gzall));
+  print_nl();
+  print_str(compress::gzip_decompress(gzall));
+  print_nl();
+  str gzpy = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x04\xff\x01\x12\x00\xed\xff\x6f\x70\x74\x69\x6f\x6e\x61\x6c\x20\x66\x69\x65\x6c\x64\x73\x20\x6f\x6b\x17\xb2\x2d\xf6\x12\x00\x00\x00";
+  print_bool(compress::gzip_is_valid(gzpy));
+  print_nl();
+  print_str(compress::gzip_decompress(gzpy));
+  print_nl();
+  str gz = compress::gzip_compress(gtxt);
+  usize gn = str_len(gz);
+  str badcrc = str_concat(text::substr(gz, 0usize, gn - 8usize),
+                          "\x00\x00\x00\x00");
+  badcrc = str_concat(badcrc, text::substr(gz, gn - 4usize, gn));
+  print_bool(compress::gzip_is_valid(badcrc));
+  print_nl();
+  str badsize = str_concat(text::slice(gz, 0usize, gn - 4usize),
+                           "\x01\x00\x00\x00");
+  print_bool(compress::gzip_is_valid(badsize));
+  print_nl();
+  print_bool(compress::gzip_is_valid(text::slice(gz, 0usize, 20usize)));
+  print_nl();
+  // Dynamic-Huffman DEFLATE decoding (Python zlib level 6 produced BTYPE=10).
+  str dyn_data = "\x31\x68\x28\x40\x2f\x5f\x59\x5c\x73\x50\x3a\x2c\x5e\x23\x51\x57\x6d\x20\x79\x59\x42\x7c\x3d\x6b\x2d\x48\x23\x22\x23\x73\x65\x21\x50\x77\x3b\x56\x7c\x23\x63\x3c\x58\x5f\x66\x3d\x4c\x3d\x76\x3c\x5a\x45\x22\x55\x67\x72\x2c\x37\x70\x7c\x45\x2f\x4a\x7c\x7b\x60\x56\x60\x75\x38\x46\x44\x6b\x5f\x60\x52\x6b\x24\x5d\x3f\x53\x55\x75\x36\x4e\x66\x79\x76\x7e\x4f\x2b\x58\x74\x61\x2d\x34\x62\x52\x4f\x5e\x7d\x23\x5c\x25\x47\x7a\x6e\x6b\x6a\x52\x72\x35\x35\x60\x3d\x21\x39\x65\x66\x3d\x53\x61\x4c\x69\x4d\x5a\x42\x74\x66\x6d\x7d\x20\x51\x7e\x61\x30\x62\x67\x3a\x56\x27\x5d\x4e\x68\x66\x39\x60\x54\x5e\x4d\x55\x4c\x20\x64\x65\x6f\x6e\x4a\x5a\x6c\x23\x3d\x71\x36\x66\x6a\x37\x2b\x66\x40\x24\x76\x29\x2a\x22\x59\x21\x43\x3f\x42\x2e\x6f\x37\x4c\x45\x28\x35\x34\x40\x63\x35\x74\x42\x72\x7b\x45\x5a\x79\x49\x5f\x5c\x2e";
+  str dyn_z = "\x78\x9c\x05\xc1\x89\x12\x81\x40\x00\x00\xd0\x5f\xa9\x96\x71\x5f\x33\x25\xd7\x8e\x26\x72\x4d\xae\x28\x6a\x52\x1b\xda\x10\x22\xc9\x44\x7c\xbb\xf7\x2a\x87\x34\x57\x32\x55\xfd\x31\x6b\xe4\x0d\x30\x5f\x5d\x88\x48\xe5\x63\xe8\x16\x06\x80\x02\x0f\x9b\x9c\xbd\x9a\x4a\x0c\x76\xad\xb5\x89\xa1\x08\xc3\x96\x26\x50\xb2\xe3\xe7\xd9\x5b\x2c\x94\x46\xf1\x07\x29\xe8\x59\xeb\x75\x5d\x13\x49\x6e\x62\xd3\x5e\xc8\xcf\xea\x04\x47\xe1\x6f\x9a\x5b\x07\x56\x81\xde\x4a\x53\xe3\x0b\xf4\x64\xff\x7d\x75\x4f\x92\xcf\x30\x08\x92\x75\x1b\xc3\x85\x25\x1e\xc7\x1a\x1f\xe0\xcb\x97\x98\xff\xac\xf2\xd6\x69\x28\xa9\xcd\xe4\x80\xeb\x68\x69\x8c\x65\x91\xd8\xdb\xde\x75\xa4\x9d\x01\xbc\x57\xf1\x89\xcd\x61\x2e\x11\x66\xb2\x94\x4a\x76\xda\x7c\xd1\x63\x45\x21\xcd\xd0\xdc\x8e\x09\x78\xff\x23\x68\xd1\xd0\xd4\x8b\x7f\xcb\x09\x3e\xf8";
+  print_bool(compress::zlib_is_valid(dyn_z));
+  print_nl();
+  print_bool(compress::zlib_decompress(dyn_z) == dyn_data);
+  print_nl();
+  // Dynamic-Huffman encoding (balanced canonical codes) round-trips and
+  // decodes in zlib/gzip frames.
+  str dtext = "hello hello hello world world world dynamic huffman";
+  str ddyn = compress::deflate_dynamic_encode(dtext);
+  print_bool(compress::deflate_fixed_is_valid(ddyn));
+  print_nl();
+  print_bool(compress::deflate_fixed_decode(ddyn) == dtext);
+  print_nl();
+  print_bool(compress::zlib_decompress(compress::zlib_compress_dynamic(dtext)) == dtext);
+  print_nl();
+  print_bool(compress::gzip_decompress(compress::gzip_compress_dynamic(dtext)) == dtext);
+  print_nl();
+  // Malformed dynamic headers: oversubscribed code-length tree and repeat
+  // previous at index 0 are rejected.
+  print_bool(compress::deflate_fixed_is_valid("\x05\x00\x92\x04"));
+  print_nl();
+  print_bool(compress::deflate_fixed_is_valid("\x05\x00\x02\x24"));
+  print_nl();
+  print_bool(compress::deflate_fixed_is_valid(text::slice(ddyn, 0usize, str_len(ddyn) - 1usize)));
+  print_nl();
+  // Concatenated gzip members with per-member CRC/ISIZE trailers.
+  str gm1 = compress::gzip_compress("first ");
+  str gm2 = compress::gzip_compress("second");
+  str gcat = str_concat(gm1, gm2);
+  print_bool(compress::gzip_is_valid(gcat));
+  print_nl();
+  print_str(compress::gzip_decompress(gcat));
+  print_nl();
+  usize m2n = str_len(gm2);
+  str gbad = str_concat(gm1, text::substr(gm2, 0usize, m2n - 8usize));
+  gbad = str_concat(gbad, "\x00\x00\x00\x00");
+  gbad = str_concat(gbad, text::slice(gm2, m2n - 4usize, m2n));
+  print_bool(compress::gzip_is_valid(gbad));
+  print_nl();
+  print_i32(compress::gzip_decompress_checked(gbad).error);
+  print_nl();
+  print_bool(compress::gzip_is_valid(str_concat(gm1, "x")));
+  print_nl();
+  print_bool(compress::gzip_is_valid(text::slice(gcat, 0usize, str_len(gcat) - 1usize)));
+  print_nl();
+  // Preset dictionary zlib streams.
+  str dict = "the quick brown fox jumps over the lazy dog";
+  str dictmsg = "the quick brown fox jumps over the lazy dog again";
+  str zd = compress::zlib_compress_dict(dictmsg, dict);
+  print_bool(compress::zlib_is_valid_dict(zd, dict));
+  print_nl();
+  print_str(compress::zlib_decompress_dict(zd, dict));
+  print_nl();
+  print_bool(compress::zlib_is_valid(zd));
+  print_nl();
+  print_bool(compress::zlib_is_valid_dict(zd, "wrong dictionary"));
+  print_nl();
+  print_i32(compress::zlib_decompress_dict_checked(zd, "wrong dictionary").error);
+  print_nl();
+  // Streaming zlib/gzip states across arbitrary chunk splits with online
+  // output bytes emitted before finalization.
+  compress::ZlibEncoder ze = compress::zlib_encoder_init();
+  ze = compress::zlib_encoder_update(ze, "hello ");
+  str zmid1 = compress::zlib_encoder_output(ze);
+  print_bool(str_len(zmid1) > 2usize);
+  print_nl();
+  ze = compress::zlib_encoder_update(ze, "stream");
+  str zmid2 = compress::zlib_encoder_output(ze);
+  print_bool(str_len(zmid2) >= str_len(zmid1));
+  print_nl();
+  str zfin = compress::zlib_encoder_final(ze);
+  print_bool(text::slice(zfin, 0usize, str_len(zmid2)) == zmid2);
+  print_nl();
+  print_bool(compress::zlib_decompress(zfin) == "hello stream");
+  print_nl();
+  str zstream = compress::zlib_compress("hello stream");
+  usize zn = str_len(zstream);
+  compress::ZlibDecoder zdec = compress::zlib_decoder_init();
+  zdec = compress::zlib_decoder_update(zdec, text::slice(zstream, 0usize, 5usize));
+  zdec = compress::zlib_decoder_update(zdec, text::slice(zstream, 5usize, zn - 5usize));
+  print_bool(compress::zlib_decoder_is_valid(zdec));
+  print_nl();
+  print_str(compress::zlib_decoder_final(zdec));
+  print_nl();
+  compress::ZlibDecoder zbad = compress::zlib_decoder_update(
+    compress::zlib_decoder_init(), text::slice(zstream, 0usize, zn - 1usize));
+  compress::CompressResult zr = compress::zlib_decoder_finish(zbad);
+  print_bool(zr.ok);
+  print_nl();
+  print_i32(zr.error);
+  print_nl();
+  compress::GzipEncoder ge = compress::gzip_encoder_init();
+  print_bool(str_len(compress::gzip_encoder_output(ge)) == 10usize);
+  print_nl();
+  ge = compress::gzip_encoder_update(ge, "hello ");
+  ge = compress::gzip_encoder_update(ge, "stream");
+  str gfin = compress::gzip_encoder_final(ge);
+  str gmid = compress::gzip_encoder_output(ge);
+  print_bool(text::slice(gfin, 0usize, str_len(gmid)) == gmid);
+  print_nl();
+  print_bool(compress::gzip_decompress(gfin) == "hello stream");
+  print_nl();
+  str gstream = compress::gzip_compress("hello stream");
+  usize gsn = str_len(gstream);
+  compress::GzipDecoder gdec = compress::gzip_decoder_init();
+  gdec = compress::gzip_decoder_update(gdec, text::slice(gstream, 0usize, 10usize));
+  gdec = compress::gzip_decoder_update(gdec, text::slice(gstream, 10usize, gsn - 10usize));
+  print_bool(compress::gzip_decoder_is_valid(gdec));
+  print_nl();
+  print_str(compress::gzip_decoder_final(gdec));
+  print_nl();
+  compress::CompressResult gr = compress::gzip_decoder_finish(
+    compress::gzip_decoder_update(compress::gzip_decoder_init(), "\x1f\x8b"));
+  print_i32(gr.error);
   print_nl();
   return 0;
 }

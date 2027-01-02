@@ -121,7 +121,7 @@ fn main() -> i32 {
   assert(first(sl) == 5);
   view i32 e = ref_first(sl);
   assert(*e == 5);
-  view [i32] sl2 = sl;
+  view mut [i32] sl2 = &mut xs;
   sl2[1] = 60;
   assert(xs[1] == 60);
   i32 acc = 0;

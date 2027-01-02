@@ -1,0 +1,748 @@
+// Lang standard library: bounded numeric IPv4/IPv6 sockets (TCP and UDP).
+//
+// Thin pure-Lang wrappers over the runtime `os_net_*` builtins. Native builds
+// use freestanding Linux syscalls (librt_x64.S / librt_arm64.S); the VM maps
+// the same operations onto host POSIX sockets. IPv4 sockets are AF_INET;
+// `socket_v6` creates dual-stack AF_INET6 sockets (`IPV6_V6ONLY=0`), all
+// nonblocking internally, close-on-exec, and created with SO_REUSEADDR.
+// Numeric IPv4/IPv6 parsing is explicit (`parse_ipv4`/`parse_ipv6`); DNS names
+// and IPv6 zone IDs fail loudly with `ERR_UNSUPPORTED` and are never resolved.
+// Ownership is explicit: callers must invoke `close` exactly once for every
+// successful `socket`/`socket_v6` and `accept`, matching `std::os` descriptor
+// conventions; traps abort without running implicit cleanup. All timeouts are
+// bounded milliseconds in `0..TIMEOUT_MAX`, and payloads are bounded by
+// `IO_MAX`. No socket is opened at import time or implicitly.
+
+import std::encoding;
+import std::format;
+import std::text;
+
+/// Socket transport kinds accepted by `socket`.
+pub const KIND_TCP: i32 = 1;
+/// Dgram socket kind.
+pub const KIND_UDP: i32 = 2;
+
+/// Numeric IPv4 loopback address (127.0.0.1).
+pub const IPV4_LOOPBACK: u32 = 2130706433u32;
+/// Numeric IPv4 wildcard address (0.0.0.0).
+pub const IPV4_ANY: u32 = 0u32;
+
+/// Negative errno returned for invalid arguments.
+pub const ERR_INVALID: i32 = -22;
+/// Negative errno returned when an operation exceeds its timeout.
+pub const ERR_TIMEOUT: i32 = -110;
+/// Negative errno returned for IPv6 or DNS-name inputs (EAFNOSUPPORT).
+pub const ERR_UNSUPPORTED: i32 = -97;
+/// Negative errno returned for payloads larger than `IO_MAX`.
+pub const ERR_TOO_LARGE: i32 = -7;
+
+/// Maximum timeout accepted by socket operations (milliseconds).
+pub const TIMEOUT_MAX: i32 = 65535;
+/// Maximum payload or receive buffer size accepted by one call (bytes).
+pub const IO_MAX: i32 = 1048576;
+/// Maximum listen backlog accepted by `listen`.
+pub const BACKLOG_MAX: i32 = 128;
+
+/// Result of numeric IPv4 parsing: `status` is 0 or a negative errno and
+/// `addr` is the canonical host-order 32-bit address (for example
+/// `0x7f000001` for 127.0.0.1).
+pub struct Ipv4 {
+  status: i32,
+  addr: u32,
+}
+
+/// Numeric 128-bit IPv6 address split into high and low host-order 64-bit
+/// words (`hi` holds bits 127..64, `lo` holds bits 63..0).
+pub struct Ipv6Addr {
+  hi: u64,
+  lo: u64,
+}
+
+/// Result of numeric IPv6 parsing: `status` is 0 or a negative errno and
+/// `addr` is the parsed 128-bit address.
+pub struct Ipv6 {
+  status: i32,
+  addr: Ipv6Addr,
+}
+
+/// Owned socket descriptor handle. Callers must close it explicitly exactly
+/// once; `Socket` has no implicit destructor.
+pub struct Socket {
+  fd: i32,
+}
+
+/// Result of `recv`: `status` is the byte count (0 at end of stream), or a
+/// negative errno; `data` holds exactly `status` bytes on success.
+pub struct RecvResult {
+  status: i32,
+  data: str,
+}
+
+/// Result of `recv_from`: `status` is the datagram length or a negative
+/// errno; on success `port` and `addr` identify the source endpoint and
+/// `data` holds exactly `status` bytes.
+pub struct RecvFromResult {
+  status: i32,
+  port: i32,
+  addr: u32,
+  data: str,
+}
+
+/// Result of `recv_from_v6`: `status` is the datagram length or a negative
+/// errno; on success `port` and `addr` identify the source endpoint (IPv4
+/// peers appear as IPv4-mapped addresses `::ffff:a.b.c.d`) and `data` holds
+/// exactly `status` bytes.
+pub struct RecvFrom6Result {
+  status: i32,
+  port: i32,
+  addr: Ipv6Addr,
+  data: str,
+}
+
+/// Parse strict numeric dotted-decimal IPv4 (`a.b.c.d`, each octet 0..255).
+/// IPv6 literals and DNS names fail with `ERR_UNSUPPORTED`; malformed numeric
+/// text fails with `ERR_INVALID`. No name resolution is performed.
+pub fn parse_ipv4(s: str) -> Ipv4 {
+  usize n = str_len(s);
+  if n == 0usize {
+    return Ipv4(ERR_INVALID, 0u32);
+  }
+  usize i = 0usize;
+  while i < n {
+    u8 c = s[i];
+    if c == 58u8 || c == 45u8 ||
+       (c >= 65u8 && c <= 90u8) ||
+       (c >= 97u8 && c <= 122u8) {
+      return Ipv4(ERR_UNSUPPORTED, 0u32);
+    }
+    i = i + 1usize;
+  }
+  u32 addr = 0u32;
+  i32 part = 0;
+  i = 0usize;
+  while i < n {
+    i32 val = 0;
+    i32 digits = 0;
+    while i < n && s[i] >= 48u8 && s[i] <= 57u8 {
+      if digits >= 3 {
+        return Ipv4(ERR_INVALID, 0u32);
+      }
+      val = val * 10 + ((s[i] as i32) - 48);
+      digits = digits + 1;
+      if val > 255 {
+        return Ipv4(ERR_INVALID, 0u32);
+      }
+      i = i + 1usize;
+    }
+    if digits == 0 {
+      return Ipv4(ERR_INVALID, 0u32);
+    }
+    addr = (addr << 8u32) | (val as u32);
+    part = part + 1;
+    if part == 4 {
+      if i != n {
+        return Ipv4(ERR_INVALID, 0u32);
+      }
+      return Ipv4(0, addr);
+    }
+    if i >= n || s[i] != 46u8 {
+      return Ipv4(ERR_INVALID, 0u32);
+    }
+    i = i + 1usize;
+    if i >= n {
+      return Ipv4(ERR_INVALID, 0u32);
+    }
+  }
+  return Ipv4(ERR_INVALID, 0u32);
+}
+
+/// Format a canonical host-order IPv4 address as dotted decimal.
+pub fn format_ipv4(addr: u32) -> str {
+  str out = format::u32_to_str((addr >> 24u32) & 255u32);
+  out = str_concat(out, ".");
+  out = str_concat(out, format::u32_to_str((addr >> 16u32) & 255u32));
+  out = str_concat(out, ".");
+  out = str_concat(out, format::u32_to_str((addr >> 8u32) & 255u32));
+  out = str_concat(out, ".");
+  out = str_concat(out, format::u32_to_str(addr & 255u32));
+  return out;
+}
+
+fn ipv6_unsupported_char(c: u8) -> bool {
+  if c == 37u8 || c == 91u8 || c == 93u8 || c == 45u8 {
+    return true;
+  }
+  if c >= 65u8 && c <= 90u8 && c > 70u8 {
+    return true;
+  }
+  if c >= 97u8 && c <= 122u8 && c > 102u8 {
+    return true;
+  }
+  return false;
+}
+
+fn ipv6_hex_val(c: u8) -> i32 {
+  if c >= 48u8 && c <= 57u8 {
+    return (c as i32) - 48;
+  }
+  if c >= 65u8 && c <= 70u8 {
+    return (c as i32) - 55;
+  }
+  if c >= 97u8 && c <= 102u8 {
+    return (c as i32) - 87;
+  }
+  return -1;
+}
+
+/// Parse a strict numeric IPv6 literal (RFC 4291 text forms: `::` compression
+/// at most once, 1..4 hex digits per group, and an optional dotted-decimal
+/// IPv4 tail). Brackets, zone IDs (`%...`), and DNS names fail with
+/// `ERR_UNSUPPORTED`; malformed numeric text fails with `ERR_INVALID`. No
+/// name resolution is performed.
+pub fn parse_ipv6(s: str) -> Ipv6 {
+  usize n = str_len(s);
+  if n == 0usize || n > 45usize {
+    return Ipv6(ERR_INVALID, Ipv6Addr(0u64, 0u64));
+  }
+  usize p = 0usize;
+  while p < n {
+    if ipv6_unsupported_char(s[p]) {
+      return Ipv6(ERR_UNSUPPORTED, Ipv6Addr(0u64, 0u64));
+    }
+    p = p + 1usize;
+  }
+  u64[8] g = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+  i32 count = 0;
+  i32 ellipsis = -1;
+  usize i = 0usize;
+  while i < n {
+    if s[i] == 58u8 {
+      if i + 1usize >= n || s[i + 1usize] != 58u8 {
+        return Ipv6(ERR_INVALID, Ipv6Addr(0u64, 0u64));
+      }
+      if ellipsis >= 0 {
+        return Ipv6(ERR_INVALID, Ipv6Addr(0u64, 0u64));
+      }
+      ellipsis = count;
+      i = i + 2usize;
+      continue;
+    }
+    usize start = i;
+    i32 has_dot = 0;
+    while i < n && s[i] != 58u8 {
+      if s[i] == 46u8 {
+        has_dot = 1;
+      }
+      i = i + 1usize;
+    }
+    usize tlen = i - start;
+    if tlen == 0usize {
+      return Ipv6(ERR_INVALID, Ipv6Addr(0u64, 0u64));
+    }
+    if has_dot == 1 {
+      if i != n || count + 2 > 8 {
+        return Ipv6(ERR_INVALID, Ipv6Addr(0u64, 0u64));
+      }
+      Ipv4 v4 = parse_ipv4(text::slice(s, start, tlen));
+      if v4.status != 0 {
+        return Ipv6(v4.status, Ipv6Addr(0u64, 0u64));
+      }
+      g[count] = ((v4.addr >> 16u32) as u64) & 65535u64;
+      g[count + 1] = (v4.addr as u64) & 65535u64;
+      count = count + 2;
+    } else {
+      if tlen > 4usize || count >= 8 {
+        return Ipv6(ERR_INVALID, Ipv6Addr(0u64, 0u64));
+      }
+      u64 val = 0u64;
+      usize k = 0usize;
+      while k < tlen {
+        i32 hv = ipv6_hex_val(s[start + k]);
+        if hv < 0 {
+          return Ipv6(ERR_INVALID, Ipv6Addr(0u64, 0u64));
+        }
+        val = (val << 4u64) | (hv as u64);
+        k = k + 1usize;
+      }
+      g[count] = val;
+      count = count + 1;
+    }
+    if i < n {
+      if i + 1usize < n && s[i + 1usize] == 58u8 {
+        // Leave both colons for the compression branch above.
+      } else if i + 1usize < n {
+        i = i + 1usize;
+      } else {
+        return Ipv6(ERR_INVALID, Ipv6Addr(0u64, 0u64));
+      }
+    }
+  }
+  u64[8] full = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+  if ellipsis >= 0 {
+    if count >= 8 || ellipsis > count {
+      return Ipv6(ERR_INVALID, Ipv6Addr(0u64, 0u64));
+    }
+    i32 missing = 8 - count;
+    i32 j = 0;
+    while j < 8 {
+      if j < ellipsis {
+        full[j] = g[j];
+      } else if j >= ellipsis + missing {
+        full[j] = g[j - missing];
+      }
+      j = j + 1;
+    }
+  } else {
+    if count != 8 {
+      return Ipv6(ERR_INVALID, Ipv6Addr(0u64, 0u64));
+    }
+    i32 j = 0;
+    while j < 8 {
+      full[j] = g[j];
+      j = j + 1;
+    }
+  }
+  u64 hi = 0u64;
+  u64 lo = 0u64;
+  i32 j = 0;
+  while j < 4 {
+    hi = (hi << 16u64) | full[j];
+    lo = (lo << 16u64) | full[j + 4];
+    j = j + 1;
+  }
+  return Ipv6(0, Ipv6Addr(hi, lo));
+}
+
+fn ipv6_append_hex16(out: str, v: u64) -> str {
+  str r = out;
+  i32 started = 0;
+  i32 sh = 12;
+  while sh >= 0 {
+    i32 d = ((v >> (sh as u64)) & 15u64) as i32;
+    if d != 0 || started == 1 || sh == 0 {
+      if d < 10 {
+        r = str_concat(r, encoding::byte_to_str((48 + d) as u8));
+      } else {
+        r = str_concat(r, encoding::byte_to_str((87 + d) as u8));
+      }
+      started = 1;
+    }
+    sh = sh - 4;
+  }
+  return r;
+}
+
+/// Format an IPv6 address canonically (RFC 5952): lowercase, no leading
+/// zeroes, one longest `::` zero-run (earliest on ties), and dotted-quad
+/// notation for IPv4-mapped addresses (`::ffff:a.b.c.d`).
+pub fn format_ipv6(a: Ipv6Addr) -> str {
+  if a.hi == 0u64 &&
+     ((a.lo >> 48u64) & 65535u64) == 0u64 &&
+     ((a.lo >> 32u64) & 65535u64) == 65535u64 {
+    return str_concat("::ffff:", format_ipv4((a.lo & 4294967295u64) as u32));
+  }
+  u64[8] g = [
+    (a.hi >> 48u64) & 65535u64,
+    (a.hi >> 32u64) & 65535u64,
+    (a.hi >> 16u64) & 65535u64,
+    a.hi & 65535u64,
+    (a.lo >> 48u64) & 65535u64,
+    (a.lo >> 32u64) & 65535u64,
+    (a.lo >> 16u64) & 65535u64,
+    a.lo & 65535u64,
+  ];
+  i32 best_start = -1;
+  i32 best_len = 0;
+  i32 i = 0;
+  while i < 8 {
+    if g[i] == 0u64 {
+      i32 j = i;
+      while j < 8 && g[j] == 0u64 {
+        j = j + 1;
+      }
+      i32 run = j - i;
+      if run > best_len {
+        best_len = run;
+        best_start = i;
+      }
+      i = j;
+    } else {
+      i = i + 1;
+    }
+  }
+  if best_len < 2 {
+    best_start = -1;
+    best_len = 0;
+  }
+  str out = "";
+  i32 b = 0;
+  i32 boundary = 1;
+  while b < 8 {
+    if b == best_start {
+      out = str_concat(out, "::");
+      boundary = 1;
+      b = b + best_len;
+    } else {
+      if boundary == 0 {
+        out = str_concat(out, ":");
+      }
+      out = ipv6_append_hex16(out, g[b]);
+      boundary = 0;
+      b = b + 1;
+    }
+  }
+  return out;
+}
+
+/// IPv6 loopback address `::1`.
+pub fn ipv6_loopback() -> Ipv6Addr {
+  return Ipv6Addr(0u64, 1u64);
+}
+
+/// IPv6 unspecified/any address `::`.
+pub fn ipv6_any() -> Ipv6Addr {
+  return Ipv6Addr(0u64, 0u64);
+}
+
+/// Convert an IPv4 address to its IPv4-mapped IPv6 form `::ffff:a.b.c.d`.
+pub fn ipv4_to_ipv6_mapped(addr: u32) -> Ipv6Addr {
+  return Ipv6Addr(0u64, (65535u64 << 32u64) | (addr as u64));
+}
+
+/// Extract the IPv4 address from an IPv4-mapped IPv6 address; other forms
+/// yield `Ipv4(ERR_INVALID, 0)`.
+pub fn ipv6_to_ipv4_mapped(a: Ipv6Addr) -> Ipv4 {
+  if a.hi != 0u64 ||
+     ((a.lo >> 32u64) & 4294967295u64) != 65535u64 {
+    return Ipv4(ERR_INVALID, 0u32);
+  }
+  return Ipv4(0, (a.lo & 4294967295u64) as u32);
+}
+
+fn append_u64_be(out: str, v: u64) -> str {
+  str t = out;
+  i32 sh = 56;
+  while sh >= 0 {
+    u8 byte = ((v >> (sh as u64)) & 255u64) as u8;
+    t = str_concat(t, encoding::byte_to_str(byte));
+    sh = sh - 8;
+  }
+  return t;
+}
+
+fn ipv6_bytes(a: Ipv6Addr) -> str {
+  str t = append_u64_be("", a.hi);
+  return append_u64_be(t, a.lo);
+}
+
+fn read_u64_be(s: str, off: usize) -> u64 {
+  u64 v = 0u64;
+  usize i = 0usize;
+  while i < 8usize {
+    v = (v << 8u64) | (s[off + i] as u64);
+    i = i + 1usize;
+  }
+  return v;
+}
+
+fn unpack_ipv6(s: str, off: usize) -> Ipv6Addr {
+  return Ipv6Addr(read_u64_be(s, off), read_u64_be(s, off + 8usize));
+}
+
+fn le_i32(out: str, v: i32) -> str {
+  str t = str_concat(out, encoding::byte_to_str((v & 255) as u8));
+  t = str_concat(t, encoding::byte_to_str(((v >> 8) & 255) as u8));
+  t = str_concat(t, encoding::byte_to_str(((v >> 16) & 255) as u8));
+  t = str_concat(t, encoding::byte_to_str(((v >> 24) & 255) as u8));
+  return t;
+}
+
+fn le_u32(out: str, v: u32) -> str {
+  str t = str_concat(out, encoding::byte_to_str((v & 255u32) as u8));
+  t = str_concat(t, encoding::byte_to_str(((v >> 8u32) & 255u32) as u8));
+  t = str_concat(t, encoding::byte_to_str(((v >> 16u32) & 255u32) as u8));
+  t = str_concat(t, encoding::byte_to_str(((v >> 24u32) & 255u32) as u8));
+  return t;
+}
+
+fn read_i32(s: str, off: usize) -> i32 {
+  if off + 4usize > str_len(s) {
+    return ERR_INVALID;
+  }
+  return (s[off] as i32) |
+         ((s[off + 1usize] as i32) << 8) |
+         ((s[off + 2usize] as i32) << 16) |
+         ((s[off + 3usize] as i32) << 24);
+}
+
+fn read_u32(s: str, off: usize) -> u32 {
+  if off + 4usize > str_len(s) {
+    return 0u32;
+  }
+  return (s[off] as u32) |
+         ((s[off + 1usize] as u32) << 8u32) |
+         ((s[off + 2usize] as u32) << 16u32) |
+         ((s[off + 3usize] as u32) << 24u32);
+}
+
+/// Create a new AF_INET socket of `kind` (`KIND_TCP` or `KIND_UDP`). The
+/// descriptor is close-on-exec, nonblocking internally, and has SO_REUSEADDR
+/// enabled. Invalid kinds yield a `Socket` whose `fd` is `ERR_INVALID`.
+pub fn socket(kind: i32) -> Socket {
+  return Socket(os_net_socket(kind));
+}
+
+/// Raw descriptor value (non-negative when open, negative errno on failure).
+pub fn raw(s: Socket) -> i32 {
+  return s.fd;
+}
+
+/// True when the socket descriptor is non-negative.
+pub fn is_open(s: Socket) -> bool {
+  return s.fd >= 0;
+}
+
+/// Close an owned socket. Returns 0 or a negative errno. Callers must close
+/// every successful `socket` and `accept` exactly once.
+pub fn close(s: Socket) -> i32 {
+  return os_net_close(s.fd);
+}
+
+/// Bind `s` to numeric IPv4 `addr` and `port` (0 selects an ephemeral port).
+/// Returns 0 or a negative errno.
+pub fn bind(s: Socket, addr: u32, port: i32) -> i32 {
+  if port < 0 || port > 65535 {
+    return ERR_INVALID;
+  }
+  i64 spec = ((addr as i64) << 16i64) | (port as i64);
+  return os_net_bind(s.fd, spec);
+}
+
+/// Mark a bound TCP socket as listening with `backlog` in `0..BACKLOG_MAX`.
+/// Returns 0 or a negative errno.
+pub fn listen(s: Socket, backlog: i32) -> i32 {
+  return os_net_listen(s.fd, backlog);
+}
+
+/// Accept one TCP connection, waiting at most `timeout_ms` milliseconds.
+/// Returns a new owned `Socket` (nonblocking internally, close-on-exec), or a
+/// socket whose `fd` is a negative errno (for example `ERR_TIMEOUT`).
+pub fn accept(s: Socket, timeout_ms: i32) -> Socket {
+  if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX {
+    return Socket(ERR_INVALID);
+  }
+  return Socket(os_net_accept(s.fd, timeout_ms));
+}
+
+/// Connect `s` to numeric IPv4 `addr` and `port`, waiting at most
+/// `timeout_ms` milliseconds. Returns 0 or a negative errno (including
+/// `ERR_TIMEOUT`).
+pub fn connect(s: Socket, addr: u32, port: i32, timeout_ms: i32) -> i32 {
+  if port < 0 || port > 65535 ||
+     timeout_ms < 0 || timeout_ms > TIMEOUT_MAX {
+    return ERR_INVALID;
+  }
+  i64 spec = ((timeout_ms as i64) << 48i64) |
+             ((addr as i64) << 16i64) |
+             (port as i64);
+  return os_net_connect(s.fd, spec);
+}
+
+/// Local bound port for `s` (for example after binding port 0), or a negative
+/// errno.
+pub fn local_port(s: Socket) -> i32 {
+  return os_net_local_port(s.fd);
+}
+
+/// Send up to one payload chunk on `s`, waiting at most `timeout_ms`
+/// milliseconds. Returns bytes sent (possibly short) or a negative errno.
+/// Payloads larger than `IO_MAX` fail with `ERR_TOO_LARGE`.
+pub fn send(s: Socket, data: str, timeout_ms: i32) -> i64 {
+  if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX {
+    return ERR_INVALID as i64;
+  }
+  if str_len(data) > (IO_MAX as usize) {
+    return ERR_TOO_LARGE as i64;
+  }
+  str spec = le_i32("", timeout_ms);
+  spec = str_concat(spec, data);
+  return os_net_send(s.fd, spec);
+}
+
+/// Send all bytes of `data` on `s` in bounded `IO_MAX` chunks, retrying short
+/// sends. Returns total bytes sent or a negative errno.
+pub fn send_all(s: Socket, data: str, timeout_ms: i32) -> i64 {
+  if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX {
+    return ERR_INVALID as i64;
+  }
+  usize total = str_len(data);
+  usize done = 0usize;
+  while done < total {
+    usize rem = total - done;
+    usize chunk = rem;
+    if chunk > (IO_MAX as usize) {
+      chunk = IO_MAX as usize;
+    }
+    str part = text::slice(data, done, chunk);
+    i64 n = send(s, part, timeout_ms);
+    if n < 0i64 {
+      return n;
+    }
+    if n == 0i64 {
+      return -5i64;
+    }
+    done = done + (n as usize);
+  }
+  return total as i64;
+}
+
+/// Receive up to `max_bytes` (1..`IO_MAX`) on `s`, waiting at most
+/// `timeout_ms` milliseconds. Returns `status` = bytes received (0 at end of
+/// stream) or a negative errno such as `ERR_TIMEOUT`.
+pub fn recv(s: Socket, max_bytes: i32, timeout_ms: i32) -> RecvResult {
+  if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX ||
+     max_bytes < 1 {
+    return RecvResult(ERR_INVALID, "");
+  }
+  if max_bytes > IO_MAX {
+    return RecvResult(ERR_TOO_LARGE, "");
+  }
+  str spec = le_i32(le_i32("", timeout_ms), max_bytes);
+  str raw_bytes = os_net_recv(s.fd, spec);
+  usize got = str_len(raw_bytes);
+  if got == 0usize {
+    return RecvResult(0, "");
+  }
+  if got > (max_bytes as usize) {
+    return RecvResult(read_i32(raw_bytes, 0usize), "");
+  }
+  return RecvResult(got as i32, raw_bytes);
+}
+
+/// Send one UDP datagram to numeric IPv4 `addr` and `port`, waiting at most
+/// `timeout_ms` milliseconds. Returns bytes sent or a negative errno.
+pub fn send_to(s: Socket, addr: u32, port: i32, data: str,
+               timeout_ms: i32) -> i64 {
+  if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX ||
+     port < 0 || port > 65535 {
+    return ERR_INVALID as i64;
+  }
+  if str_len(data) > (IO_MAX as usize) {
+    return ERR_TOO_LARGE as i64;
+  }
+  str spec = le_i32("", timeout_ms);
+  spec = le_i32(spec, port);
+  spec = le_u32(spec, addr);
+  spec = str_concat(spec, data);
+  return os_net_sendto(s.fd, spec);
+}
+
+/// Receive one datagram of at most `max_bytes` (1..`IO_MAX`), waiting at most
+/// `timeout_ms` milliseconds. Returns the source endpoint and payload, or a
+/// negative `status` such as `ERR_TIMEOUT`.
+pub fn recv_from(s: Socket, max_bytes: i32, timeout_ms: i32) -> RecvFromResult {
+  if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX ||
+     max_bytes < 1 {
+    return RecvFromResult(ERR_INVALID, 0, 0u32, "");
+  }
+  if max_bytes > IO_MAX {
+    return RecvFromResult(ERR_TOO_LARGE, 0, 0u32, "");
+  }
+  str spec = le_i32(le_i32("", timeout_ms), max_bytes);
+  str raw_bytes = os_net_recvfrom(s.fd, spec);
+  if str_len(raw_bytes) < 12usize {
+    return RecvFromResult(ERR_INVALID, 0, 0u32, "");
+  }
+  i32 status = read_i32(raw_bytes, 0usize);
+  if status < 0 {
+    return RecvFromResult(status, 0, 0u32, "");
+  }
+  i32 port = read_i32(raw_bytes, 4usize);
+  u32 addr = read_u32(raw_bytes, 8usize);
+  if status == 0 {
+    return RecvFromResult(0, port, addr, "");
+  }
+  if (status as usize) + 12usize > str_len(raw_bytes) {
+    return RecvFromResult(ERR_INVALID, 0, 0u32, "");
+  }
+  return RecvFromResult(status, port, addr,
+                        text::slice(raw_bytes, 12usize, status as usize));
+}
+
+/// Create a dual-stack AF_INET6 socket of `kind` (`KIND_TCP` or `KIND_UDP`).
+/// The descriptor is close-on-exec, nonblocking internally, has SO_REUSEADDR
+/// enabled, and clears `IPV6_V6ONLY` so IPv4-mapped peers are accepted.
+pub fn socket_v6(kind: i32) -> Socket {
+  return Socket(os_net_socket6(kind));
+}
+
+/// Bind dual-stack socket `s` to numeric IPv6 `addr` and `port` (0 selects an
+/// ephemeral port). Returns 0 or a negative errno.
+pub fn bind_v6(s: Socket, addr: Ipv6Addr, port: i32) -> i32 {
+  if port < 0 || port > 65535 {
+    return ERR_INVALID;
+  }
+  str spec = le_i32("", port);
+  spec = str_concat(spec, ipv6_bytes(addr));
+  return os_net_bind6(s.fd, spec);
+}
+
+/// Connect dual-stack socket `s` to numeric IPv6 `addr` and `port`, waiting
+/// at most `timeout_ms` milliseconds. Returns 0 or a negative errno.
+pub fn connect_v6(s: Socket, addr: Ipv6Addr, port: i32, timeout_ms: i32) -> i32 {
+  if port < 0 || port > 65535 ||
+     timeout_ms < 0 || timeout_ms > TIMEOUT_MAX {
+    return ERR_INVALID;
+  }
+  str spec = le_i32(le_i32("", timeout_ms), port);
+  spec = str_concat(spec, ipv6_bytes(addr));
+  return os_net_connect6(s.fd, spec);
+}
+
+/// Send one UDP datagram from `s` to numeric IPv6 `addr` and `port`, waiting
+/// at most `timeout_ms` milliseconds. Returns bytes sent or a negative errno.
+pub fn send_to_v6(s: Socket, addr: Ipv6Addr, port: i32, data: str,
+                  timeout_ms: i32) -> i64 {
+  if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX ||
+     port < 0 || port > 65535 {
+    return ERR_INVALID as i64;
+  }
+  if str_len(data) > (IO_MAX as usize) {
+    return ERR_TOO_LARGE as i64;
+  }
+  str spec = le_i32(le_i32("", timeout_ms), port);
+  spec = str_concat(spec, ipv6_bytes(addr));
+  spec = str_concat(spec, data);
+  return os_net_sendto6(s.fd, spec);
+}
+
+/// Receive one datagram of at most `max_bytes` (1..`IO_MAX`) on `s`, waiting
+/// at most `timeout_ms` milliseconds. Returns the source endpoint (IPv4 peers
+/// are reported as IPv4-mapped addresses) and payload, or a negative `status`.
+pub fn recv_from_v6(s: Socket, max_bytes: i32, timeout_ms: i32) -> RecvFrom6Result {
+  if timeout_ms < 0 || timeout_ms > TIMEOUT_MAX || max_bytes < 1 {
+    return RecvFrom6Result(ERR_INVALID, 0, Ipv6Addr(0u64, 0u64), "");
+  }
+  if max_bytes > IO_MAX {
+    return RecvFrom6Result(ERR_TOO_LARGE, 0, Ipv6Addr(0u64, 0u64), "");
+  }
+  str spec = le_i32(le_i32("", timeout_ms), max_bytes);
+  str raw_bytes = os_net_recvfrom6(s.fd, spec);
+  if str_len(raw_bytes) < 24usize {
+    return RecvFrom6Result(ERR_INVALID, 0, Ipv6Addr(0u64, 0u64), "");
+  }
+  i32 status = read_i32(raw_bytes, 0usize);
+  if status < 0 {
+    return RecvFrom6Result(status, 0, Ipv6Addr(0u64, 0u64), "");
+  }
+  i32 port = read_i32(raw_bytes, 4usize);
+  Ipv6Addr addr = unpack_ipv6(raw_bytes, 8usize);
+  if status == 0 {
+    return RecvFrom6Result(0, port, addr, "");
+  }
+  if (status as usize) + 24usize > str_len(raw_bytes) {
+    return RecvFrom6Result(ERR_INVALID, 0, Ipv6Addr(0u64, 0u64), "");
+  }
+  return RecvFrom6Result(status, port, addr,
+                         text::slice(raw_bytes, 24usize, status as usize));
+}

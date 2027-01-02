@@ -2,6 +2,7 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <inttypes.h>
 #include <limits.h>
 #include <stdarg.h>
 #include <stdlib.h>
@@ -186,6 +187,53 @@ int lang_ir_enum_packing(const LangIrModule *mod, uint32_t type) {
   return (int)mod->types[type].enum_packing;
 }
 
+static unsigned enum_src_kind_bits(uint8_t src_kind, uint32_t ir_kind) {
+  switch (src_kind & LANG_IR_SRC_KIND_MASK) {
+    case LANG_TYPE_BOOL:
+      return 1u;
+    case LANG_TYPE_I8:
+    case LANG_TYPE_U8:
+      return 8u;
+    case LANG_TYPE_I16:
+    case LANG_TYPE_U16:
+      return 16u;
+    case LANG_TYPE_I32:
+    case LANG_TYPE_U32:
+      return 32u;
+    case LANG_TYPE_I64:
+    case LANG_TYPE_U64:
+    case LANG_TYPE_ISIZE:
+    case LANG_TYPE_USIZE:
+      return 64u;
+    default:
+      break;
+  }
+  if (ir_kind == LIR_T_BOOL) {
+    return 1u;
+  }
+  if (ir_kind == LIR_T_I32 || ir_kind == LIR_T_U32) {
+    return 32u;
+  }
+  if (ir_kind == LIR_T_I64 || ir_kind == LIR_T_U64) {
+    return 64u;
+  }
+  return 0u;
+}
+
+static unsigned enum_payload_width_at(const LangIrModule *mod,
+                                      const LangIrVariant *var,
+                                      uint32_t payload) {
+  (void)mod;
+  if (var->payload_types == NULL || payload >= var->n_payload) {
+    return 0u;
+  }
+  uint8_t sk = 0u;
+  if (var->payload_kinds != NULL) {
+    sk = var->payload_kinds[payload];
+  }
+  return enum_src_kind_bits(sk, var->payload_types[payload]);
+}
+
 unsigned lang_ir_enum_payload_bits(const LangIrModule *mod, uint32_t type) {
   if (mod == NULL || type >= mod->n_types ||
       mod->types[type].kind != LIR_T_ENUM) {
@@ -199,6 +247,8 @@ unsigned lang_ir_enum_payload_bits(const LangIrModule *mod, uint32_t type) {
       return 32u;
     case LANG_IR_ENUM_PACK_FIELDS:
       return t->enum_payload_bits > 64u ? 64u : t->enum_payload_bits;
+    case LANG_IR_ENUM_PACK_NICHE64:
+      return 64u;
     default:
       return 64u;
   }
@@ -222,10 +272,6 @@ unsigned lang_ir_enum_tag_shift(const LangIrModule *mod, uint32_t type) {
   }
 }
 
-static unsigned enum_payload_width_kind(uint32_t kind) {
-  return kind == LIR_T_BOOL ? 1u : 32u;
-}
-
 unsigned lang_ir_enum_payload_width(const LangIrModule *mod, uint32_t type,
                                     uint32_t variant, uint32_t payload) {
   if (mod == NULL || type >= mod->n_types ||
@@ -237,15 +283,11 @@ unsigned lang_ir_enum_payload_width(const LangIrModule *mod, uint32_t type,
       t->variants == NULL || variant >= t->n_variants) {
     return 0u;
   }
+  if (t->enum_packing == LANG_IR_ENUM_PACK_NICHE64) {
+    return 64u;
+  }
   const LangIrVariant *var = &t->variants[variant];
-  if (var->payload_types == NULL || payload >= var->n_payload) {
-    return 0u;
-  }
-  uint32_t pt = var->payload_types[payload];
-  if (pt != LIR_T_BOOL && pt != LIR_T_I32 && pt != LIR_T_U32) {
-    return 0u;
-  }
-  return enum_payload_width_kind(pt);
+  return enum_payload_width_at(mod, var, payload);
 }
 
 unsigned lang_ir_enum_payload_shift(const LangIrModule *mod, uint32_t type,
@@ -267,9 +309,94 @@ unsigned lang_ir_enum_payload_shift(const LangIrModule *mod, uint32_t type,
   }
   unsigned shift = 0u;
   for (uint32_t p = 0; p < payload; p++) {
-    shift += enum_payload_width_kind(var->payload_types[p]);
+    shift += enum_payload_width_at(mod, var, p);
   }
   return shift;
+}
+
+int lang_ir_enum_payload_signed(const LangIrModule *mod, uint32_t type,
+                                uint32_t variant, uint32_t payload) {
+  if (mod == NULL || type >= mod->n_types ||
+      mod->types[type].kind != LIR_T_ENUM ||
+      mod->types[type].variants == NULL ||
+      variant >= mod->types[type].n_variants) {
+    return 0;
+  }
+  const LangIrVariant *var = &mod->types[type].variants[variant];
+  if (var->payload_types == NULL || payload >= var->n_payload) {
+    return 0;
+  }
+  if (var->payload_kinds != NULL) {
+    switch (var->payload_kinds[payload] & LANG_IR_SRC_KIND_MASK) {
+      case LANG_TYPE_I8:
+      case LANG_TYPE_I16:
+      case LANG_TYPE_I32:
+        return 1;
+      case LANG_TYPE_U8:
+      case LANG_TYPE_U16:
+      case LANG_TYPE_U32:
+        return 0;
+      default:
+        break;
+    }
+  }
+  return var->payload_types[payload] == LIR_T_I32 ? 1 : 0;
+}
+
+unsigned lang_ir_enum_storage_width(const LangIrModule *mod, uint32_t type) {
+  if (mod == NULL || type >= mod->n_types ||
+      mod->types[type].kind != LIR_T_ENUM) {
+    return 8u;
+  }
+  const LangIrType *t = &mod->types[type];
+  uint64_t bits = 64u;
+  uint64_t nv = (uint64_t)t->n_variants;
+  uint64_t tag_bits = 0u;
+  while (tag_bits < 64u && (UINT64_C(1) << tag_bits) < nv) {
+    tag_bits++;
+  }
+  switch (t->enum_packing) {
+    case LANG_IR_ENUM_PACK_BOOL:
+      bits = 1u + tag_bits;
+      break;
+    case LANG_IR_ENUM_PACK_WORD32:
+      bits = 32u + tag_bits;
+      break;
+    case LANG_IR_ENUM_PACK_FIELDS:
+      bits = (uint64_t)t->enum_payload_bits +
+             (nv > 1u ? tag_bits : 0u);
+      break;
+    default:
+      return 8u;
+  }
+  if (bits <= 8u) {
+    return 1u;
+  }
+  if (bits <= 16u) {
+    return 2u;
+  }
+  if (bits <= 32u) {
+    return 4u;
+  }
+  return 8u;
+}
+
+int lang_ir_enum_niche_nullary(const LangIrModule *mod, uint32_t type) {
+  if (mod == NULL || type >= mod->n_types ||
+      mod->types[type].kind != LIR_T_ENUM ||
+      mod->types[type].enum_packing != LANG_IR_ENUM_PACK_NICHE64) {
+    return -1;
+  }
+  return (int)mod->types[type].niche_nullary_variant;
+}
+
+int lang_ir_enum_niche_payload(const LangIrModule *mod, uint32_t type) {
+  if (mod == NULL || type >= mod->n_types ||
+      mod->types[type].kind != LIR_T_ENUM ||
+      mod->types[type].enum_packing != LANG_IR_ENUM_PACK_NICHE64) {
+    return -1;
+  }
+  return (int)mod->types[type].niche_payload_variant;
 }
 
 int lang_ir_layout_field_offset(const LangIrModule *mod, uint32_t struct_type,
@@ -330,9 +457,14 @@ LangIrNativeSlot lang_ir_native_elem(const LangIrModule *mod, uint32_t type) {
         slot.width = 4u;
         slot.shift = 2u;
         slot.is_signed = t->elem == (uint32_t)LIR_T_I32 ? 1u : 0u;
+      } else if (t->native_elem_width == 2u) {
+        slot.width = 2u;
+        slot.shift = 1u;
+        slot.is_signed = t->elem == (uint32_t)LIR_T_I32 ? 1u : 0u;
       } else if (t->native_elem_width == 1u) {
         slot.width = 1u;
         slot.shift = 0u;
+        slot.is_signed = t->elem == (uint32_t)LIR_T_I32 ? 1u : 0u;
       }
     }
   }
@@ -459,6 +591,30 @@ void lang_ir_type_format(const LangIrModule *mod, uint32_t type, char *buf,
     case LIR_T_ENUM:
       snprintf(buf, cap, "enum %s", t->name != NULL ? t->name : "<anon>");
       break;
+    case LIR_T_FN: {
+      size_t used = 0;
+      int n = snprintf(buf, cap, "fn(");
+      if (n > 0) used = (size_t)n < cap ? (size_t)n : cap - 1u;
+      for (uint32_t j = 0; j < t->n_fn_params &&
+                          t->fn_params != NULL && used < cap - 1u; j++) {
+        char pb[64];
+        lang_ir_type_format(mod, t->fn_params[j], pb, sizeof(pb));
+        n = snprintf(buf + used, cap - used, "%s%s",
+                     j == 0u ? "" : ", ", pb);
+        if (n > 0) used = used + (size_t)n < cap ? used + (size_t)n : cap - 1u;
+      }
+      if (used < cap - 1u) {
+        if (t->fn_ret == LIR_T_VOID) {
+          (void)snprintf(buf + used, cap - used, ")");
+        } else {
+          char rb[64];
+          lang_ir_type_format(mod, t->fn_ret, rb, sizeof(rb));
+          (void)snprintf(buf + used, cap - used, ") -> %s", rb);
+        }
+      }
+      buf[cap - 1u] = '\0';
+      break;
+    }
     default:
       snprintf(buf, cap, "<bad-type>");
       break;
@@ -527,8 +683,53 @@ const char *lang_ir_os_builtin_symbol(unsigned id) {
     case LIR_B_OS_FILE_READ: return "lang_rt_os_file_read";
     case LIR_B_OS_FILE_WRITE: return "lang_rt_os_file_write";
     case LIR_B_OS_FILE_REMOVE: return "lang_rt_os_file_remove";
+    case LIR_B_OS_FILE_APPEND: return "lang_rt_os_file_append";
+    case LIR_B_OS_FILE_SIZE: return "lang_rt_os_file_size";
+    case LIR_B_OS_FILE_COPY: return "lang_rt_os_file_copy";
+    case LIR_B_OS_MKDIR: return "lang_rt_os_mkdir";
+    case LIR_B_OS_RMDIR: return "lang_rt_os_rmdir";
+    case LIR_B_OS_RENAME: return "lang_rt_os_rename";
+    case LIR_B_OS_DIR_EXISTS: return "lang_rt_os_dir_exists";
+    case LIR_B_OS_SPAWN: return "lang_rt_os_spawn";
+    case LIR_B_OS_WAIT: return "lang_rt_os_wait";
     case LIR_B_OS_WALL_TIME_SECS: return "lang_rt_os_wall_time_secs";
     case LIR_B_OS_WALL_TIME_NS: return "lang_rt_os_wall_time_ns";
+    case LIR_B_OS_FD_OPEN: return "lang_rt_os_fd_open";
+    case LIR_B_OS_FD_READ: return "lang_rt_os_fd_read";
+    case LIR_B_OS_FD_WRITE: return "lang_rt_os_fd_write";
+    case LIR_B_OS_FD_SEEK_SET: return "lang_rt_os_fd_seek_set";
+    case LIR_B_OS_FD_SEEK_CUR: return "lang_rt_os_fd_seek_cur";
+    case LIR_B_OS_FD_SEEK_END: return "lang_rt_os_fd_seek_end";
+    case LIR_B_OS_FD_CLOSE: return "lang_rt_os_fd_close";
+    case LIR_B_OS_FD_STAT: return "lang_rt_os_fd_stat";
+    case LIR_B_OS_STAT: return "lang_rt_os_stat";
+    case LIR_B_OS_LSTAT: return "lang_rt_os_lstat";
+    case LIR_B_OS_FD_TRUNCATE: return "lang_rt_os_fd_truncate";
+    case LIR_B_OS_TRUNCATE: return "lang_rt_os_truncate";
+    case LIR_B_OS_CHMOD: return "lang_rt_os_chmod";
+    case LIR_B_OS_FCHMOD: return "lang_rt_os_fchmod";
+    case LIR_B_OS_SYMLINK: return "lang_rt_os_symlink";
+    case LIR_B_OS_READLINK: return "lang_rt_os_readlink";
+    case LIR_B_OS_PIPE: return "lang_rt_os_pipe";
+    case LIR_B_OS_LIST_DIR: return "lang_rt_os_list_dir";
+    case LIR_B_OS_ENV_RAW: return "lang_rt_os_env_raw";
+    case LIR_B_OS_SPAWN_EX: return "lang_rt_os_spawn_ex";
+    case LIR_B_OS_NET_SOCKET: return "lang_rt_os_net_socket";
+    case LIR_B_OS_NET_BIND: return "lang_rt_os_net_bind";
+    case LIR_B_OS_NET_LISTEN: return "lang_rt_os_net_listen";
+    case LIR_B_OS_NET_ACCEPT: return "lang_rt_os_net_accept";
+    case LIR_B_OS_NET_CONNECT: return "lang_rt_os_net_connect";
+    case LIR_B_OS_NET_SEND: return "lang_rt_os_net_send";
+    case LIR_B_OS_NET_RECV: return "lang_rt_os_net_recv";
+    case LIR_B_OS_NET_SENDTO: return "lang_rt_os_net_sendto";
+    case LIR_B_OS_NET_RECVFROM: return "lang_rt_os_net_recvfrom";
+    case LIR_B_OS_NET_CLOSE: return "lang_rt_os_net_close";
+    case LIR_B_OS_NET_LOCAL_PORT: return "lang_rt_os_net_local_port";
+    case LIR_B_OS_NET_SOCKET6: return "lang_rt_os_net_socket6";
+    case LIR_B_OS_NET_BIND6: return "lang_rt_os_net_bind6";
+    case LIR_B_OS_NET_CONNECT6: return "lang_rt_os_net_connect6";
+    case LIR_B_OS_NET_SENDTO6: return "lang_rt_os_net_sendto6";
+    case LIR_B_OS_NET_RECVFROM6: return "lang_rt_os_net_recvfrom6";
     default: return NULL;
   }
 }
@@ -884,6 +1085,13 @@ static int str_rewrite_expr(LangModule *mod, StrScope *sc, LangExpr *e) {
         }
       }
       return 0;
+    case LANG_EXPR_TUPLE:
+      for (size_t i = 0; i < e->as.tuple.count; i++) {
+        if (str_rewrite_expr(mod, sc, e->as.tuple.elems[i]) != 0) {
+          return -1;
+        }
+      }
+      return 0;
     case LANG_EXPR_BLOCK:
       str_rewrite_block(mod, sc, e->as.block.block);
       return 0;
@@ -898,7 +1106,13 @@ static int str_rewrite_expr(LangModule *mod, StrScope *sc, LangExpr *e) {
       }
       return 0;
     case LANG_EXPR_SPAWN:
-      return str_rewrite_expr(mod, sc, e->as.spawn.call);
+      if (str_rewrite_expr(mod, sc, e->as.spawn.delay) != 0 ||
+          str_rewrite_expr(mod, sc, e->as.spawn.call) != 0) {
+        return -1;
+      }
+      return 0;
+    case LANG_EXPR_TIMER:
+      return str_rewrite_expr(mod, sc, e->as.timer.call);
     default:
       return 0;
   }
@@ -952,6 +1166,18 @@ static void strscope_push_pattern(const LangModule *mod, StrScope *sc,
          i++) {
       strscope_push_pattern(mod, sc, &pat->subpatterns[i],
                             st->as.struct_decl.fields[i].type);
+    }
+    return;
+  }
+  if (pat->kind == LANG_PAT_TUPLE) {
+    LangType **elems = NULL;
+    size_t nelems = 0;
+    if (type == NULL || !lang_tuple_type_elements(type, &elems, &nelems)) {
+      return;
+    }
+    for (size_t i = 0; i < pat->n_subpatterns && i < nelems; i++) {
+      strscope_push_pattern(mod, sc, &pat->subpatterns[i],
+                            elems[i]);
     }
     return;
   }
@@ -1243,6 +1469,11 @@ static void rewrite_ctor_expr(LangModule *mod, LangExpr *e) {
         rewrite_ctor_expr(mod, e->as.array.elems[i]);
       }
       break;
+    case LANG_EXPR_TUPLE:
+      for (size_t i = 0; i < e->as.tuple.count; i++) {
+        rewrite_ctor_expr(mod, e->as.tuple.elems[i]);
+      }
+      break;
     case LANG_EXPR_BLOCK:
       rewrite_ctor_block(mod, e->as.block.block);
       break;
@@ -1257,7 +1488,11 @@ static void rewrite_ctor_expr(LangModule *mod, LangExpr *e) {
       rewrite_ctor_expr(mod, e->as.coalesce.rhs);
       break;
     case LANG_EXPR_SPAWN:
+      rewrite_ctor_expr(mod, e->as.spawn.delay);
       rewrite_ctor_expr(mod, e->as.spawn.call);
+      break;
+    case LANG_EXPR_TIMER:
+      rewrite_ctor_expr(mod, e->as.timer.call);
       break;
     default:
       break;
@@ -1617,8 +1852,10 @@ void lang_ir_module_free(LangIrModule *mod) {
     for (uint32_t v = 0; v < t->n_variants; v++) {
       free(t->variants[v].name);
       free(t->variants[v].payload_types);
+      free(t->variants[v].payload_kinds);
     }
     free(t->variants);
+    free(t->fn_params);
   }
   free(mod->types);
   for (size_t i = 0; i < mod->n_strings; i++) {
@@ -1741,6 +1978,8 @@ static const char *op_name(LangIrOp op) {
       return "call";
     case LIR_CALL_BUILTIN:
       return "call.builtin";
+    case LIR_CALL_INDIRECT:
+      return "call.indirect";
     case LIR_RET:
       return "ret";
     case LIR_STRUCT_NEW:
@@ -1929,6 +2168,10 @@ int lang_ir_emit_text(const LangIrModule *mod, FILE *out) {
           fprintf(out, " %s argc=%u", bn != NULL ? bn : "?", (unsigned)in->b);
           break;
         }
+        case LIR_CALL_INDIRECT:
+          fprintf(out, " fn=%%%u argc=%u", (unsigned)in->a,
+                  (unsigned)in->b);
+          break;
         case LIR_STRUCT_NEW:
           fprintf(out, " count=%u", (unsigned)in->a);
           break;
@@ -1965,6 +2208,182 @@ int lang_ir_emit_text(const LangIrModule *mod, FILE *out) {
   return ferror(out) ? -1 : 0;
 }
 
+static void json_put_nullable_string(FILE *out, const char *s) {
+  if (s == NULL) {
+    fputs("null", out);
+  } else {
+    json_put_string(out, s);
+  }
+}
+
+int lang_ir_emit_json(const LangIrModule *mod, FILE *out) {
+  if (mod == NULL || out == NULL ||
+      (mod->n_types > 0u && mod->types == NULL) ||
+      (mod->n_strings > 0u && mod->strings == NULL) ||
+      (mod->n_globals > 0u && mod->globals == NULL) ||
+      (mod->n_funcs > 0u && mod->funcs == NULL)) {
+    return -1;
+  }
+  fputs("{\"schema\":\"lore-ir\",\"version\":1,\"has_init\":", out);
+  fputs(mod->has_init ? "true" : "false", out);
+  fprintf(out, ",\"init_func\":%u,\"source_path\":",
+          (unsigned)mod->init_func);
+  json_put_nullable_string(out, mod->source_path);
+  fputs(",\"types\":[", out);
+  for (size_t i = 0u; i < mod->n_types; i++) {
+    const LangIrType *t = &mod->types[i];
+    if (i != 0u) fputc(',', out);
+    fprintf(out,
+            "{\"kind\":%u,\"elem\":%u,\"len\":%" PRId64
+            ",\"name\":",
+            (unsigned)t->kind, (unsigned)t->elem, t->len);
+    json_put_nullable_string(out, t->name);
+    fputs(",\"fields\":[", out);
+    if (t->n_fields > 0u && t->fields == NULL) return -1;
+    for (uint32_t j = 0u; j < t->n_fields; j++) {
+      if (j != 0u) fputc(',', out);
+      fputs("{\"name\":", out);
+      json_put_nullable_string(out, t->fields[j].name);
+      fprintf(out, ",\"type\":%u", (unsigned)t->fields[j].type);
+      if (t->fields[j].compact_width != 0u) {
+        fprintf(out, ",\"compact_width\":%u",
+                (unsigned)t->fields[j].compact_width);
+      }
+      fputc('}', out);
+    }
+    fputs("],\"variants\":[", out);
+    if (t->n_variants > 0u && t->variants == NULL) return -1;
+    for (uint32_t j = 0u; j < t->n_variants; j++) {
+      const LangIrVariant *v = &t->variants[j];
+      if (j != 0u) fputc(',', out);
+      fputs("{\"name\":", out);
+      json_put_nullable_string(out, v->name);
+      fputs(",\"payload_types\":[", out);
+      if (v->n_payload > 0u && v->payload_types == NULL) return -1;
+      for (uint32_t k = 0u; k < v->n_payload; k++) {
+        if (k != 0u) fputc(',', out);
+        fprintf(out, "%u", (unsigned)v->payload_types[k]);
+      }
+      fputs("]}", out);
+    }
+    fprintf(out,
+            "],\"enum_packing\":%u,\"enum_payload_bits\":%u",
+            (unsigned)t->enum_packing, (unsigned)t->enum_payload_bits);
+    if (t->enum_packing == LANG_IR_ENUM_PACK_NICHE64) {
+      fprintf(out,
+              ",\"enum_niche_nullary\":%u,\"enum_niche_payload\":%u",
+              (unsigned)t->niche_nullary_variant,
+              (unsigned)t->niche_payload_variant);
+    }
+    if (t->compact_elem_width != 0u) {
+      fprintf(out, ",\"compact_elem_width\":%u",
+              (unsigned)t->compact_elem_width);
+    }
+    fprintf(out,
+            ",\"layout_valid\":%u,\"layout_size\":%" PRIu64
+            ",\"layout_align\":%" PRIu64 ",\"layout_stride\":%" PRIu64
+            ",\"field_offsets\":[",
+            (unsigned)t->layout_valid, t->layout_size, t->layout_align,
+            t->layout_stride);
+    if (t->layout_valid != 0u && t->n_fields > 0u &&
+        t->field_offsets == NULL) {
+      return -1;
+    }
+    for (uint32_t j = 0u; j < t->n_fields && t->layout_valid != 0u; j++) {
+      if (j != 0u) fputc(',', out);
+      fprintf(out, "%" PRIu64, t->field_offsets[j]);
+    }
+    fprintf(out, "],\"native_valid\":%u,\"native_elem_width\":%u,"
+                 "\"native_words\":%" PRIu64 ",\"native_fields\":[",
+            (unsigned)t->native_valid, (unsigned)t->native_elem_width,
+            t->native_words);
+    if (t->native_valid != 0u && t->n_fields > 0u &&
+        t->native_fields == NULL) {
+      return -1;
+    }
+    for (uint32_t j = 0u; j < t->n_fields && t->native_valid != 0u; j++) {
+      const LangIrNativeSlot *slot = &t->native_fields[j];
+      if (j != 0u) fputc(',', out);
+      fprintf(out,
+              "{\"offset\":%" PRIu64 ",\"width\":%u,\"shift\":%u,"
+              "\"is_signed\":%u}",
+              slot->offset, (unsigned)slot->width, (unsigned)slot->shift,
+              (unsigned)slot->is_signed);
+    }
+    fputs("],\"fn_params\":[", out);
+    if (t->n_fn_params > 0u && t->fn_params == NULL) return -1;
+    for (uint32_t j = 0u; j < t->n_fn_params; j++) {
+      if (j != 0u) fputc(',', out);
+      fprintf(out, "%u", (unsigned)t->fn_params[j]);
+    }
+    fprintf(out, "],\"fn_ret\":%u}", (unsigned)t->fn_ret);
+  }
+  fputs("],\"strings\":[", out);
+  for (size_t i = 0u; i < mod->n_strings; i++) {
+    const LangIrString *s = &mod->strings[i];
+    if (s->len > 0u && s->data == NULL) return -1;
+    if (i != 0u) fputc(',', out);
+    fprintf(out, "{\"len\":%zu,\"hex\":\"", s->len);
+    for (size_t j = 0u; j < s->len; j++) {
+      fprintf(out, "%02x", (unsigned)s->data[j]);
+    }
+    fputs("\"}", out);
+  }
+  fputs("],\"globals\":[", out);
+  for (size_t i = 0u; i < mod->n_globals; i++) {
+    if (i != 0u) fputc(',', out);
+    fputs("{\"name\":", out);
+    json_put_nullable_string(out, mod->globals[i].name);
+    fprintf(out, ",\"type\":%u}", (unsigned)mod->globals[i].type);
+  }
+  fputs("],\"functions\":[", out);
+  for (size_t i = 0u; i < mod->n_funcs; i++) {
+    const LangIrFunction *fn = &mod->funcs[i];
+    if ((fn->n_params > 0u && fn->param_types == NULL) ||
+        (fn->n_locals > 0u && fn->locals == NULL) ||
+        (fn->n_instrs > 0u && fn->instrs == NULL)) {
+      return -1;
+    }
+    if (i != 0u) fputc(',', out);
+    fputs("{\"name\":", out);
+    json_put_nullable_string(out, fn->name);
+    fprintf(out, ",\"is_extern\":%s,\"ret_type\":%u,\"decl_line\":%u,"
+                 "\"n_labels\":%u,\"params\":[",
+            fn->is_extern ? "true" : "false", (unsigned)fn->ret_type,
+            (unsigned)fn->decl_line, (unsigned)fn->n_labels);
+    for (size_t j = 0u; j < fn->n_params; j++) {
+      if (j != 0u) fputc(',', out);
+      fprintf(out, "%u", (unsigned)fn->param_types[j]);
+    }
+    fputs("],\"locals\":[", out);
+    for (size_t j = 0u; j < fn->n_locals; j++) {
+      if (j != 0u) fputc(',', out);
+      fputs("{\"name\":", out);
+      json_put_nullable_string(out, fn->locals[j].name);
+      fprintf(out, ",\"type\":%u}", (unsigned)fn->locals[j].type);
+    }
+    fputs("],\"instrs\":[", out);
+    for (size_t j = 0u; j < fn->n_instrs; j++) {
+      const LangIrInstr *in = &fn->instrs[j];
+      uint64_t f64_bits = 0u;
+      if (in->op == LIR_PUSH_F64) {
+        memcpy(&f64_bits, &in->f64, sizeof(f64_bits));
+      }
+      if (j != 0u) fputc(',', out);
+      fprintf(out,
+              "{\"op\":%u,\"type\":%u,\"a\":%u,\"b\":%u,"
+              "\"i64\":%" PRId64 ",\"u64\":%" PRIu64
+              ",\"f64_bits\":%" PRIu64 ",\"line\":%u,\"col\":%u}",
+              (unsigned)in->op, (unsigned)in->type, (unsigned)in->a,
+              (unsigned)in->b, in->i64, in->u64, f64_bits,
+              (unsigned)in->line, (unsigned)in->col);
+    }
+    fputs("]}", out);
+  }
+  fputs("]}\n", out);
+  return ferror(out) ? -1 : 0;
+}
+
 /* ---------------------------------------------------------------------- */
 /* Lowering                                                               */
 /* ---------------------------------------------------------------------- */
@@ -1986,11 +2405,32 @@ typedef struct DeferEntry {
   size_t scope_depth;
 } DeferEntry;
 
+#define LIR_MAX_DROP_DIMS 8u
+#define LIR_MAX_DROP_FLAG_BITS 65536u
+
+typedef struct DropFlagState {
+  uint32_t type;
+  uint32_t flag; /* hidden local: bool scalar or [u64] chunk mask */
+  uint32_t flag_type;
+  int is_mask;
+  uint32_t n_dims;
+  uint32_t dims[LIR_MAX_DROP_DIMS];
+  uint32_t flat_len;
+  uint32_t chunks;
+  uint32_t field; /* parent struct field index; UINT32_MAX for root/elem */
+  struct DropFlagState *children;
+  size_t n_children;
+  struct DropFlagState *elem; /* array element state */
+} DropFlagState;
+
 typedef struct DropEntry {
   uint32_t slot;
   uint32_t type;
-  const LangItem *drop;
+  uint32_t flag; /* hidden bool local: 1 when the value is live */
+  uint32_t guard_kind; /* 0 normal drop, 1 MutexGuard, 2 RwLockGuard */
+  LangSpan span;
   size_t scope_depth;
+  DropFlagState *state;
 } DropEntry;
 
 typedef struct Lower {
@@ -2004,7 +2444,8 @@ typedef struct Lower {
 } Lower;
 
 typedef struct ScopeSite {
-  const LangExpr *spawn_expr;
+  const LangExpr *expr;
+  int kind; /* 0 = spawn task, 1 = timer */
   uint32_t slot;
   uint32_t scratch;
 } ScopeSite;
@@ -2033,6 +2474,8 @@ typedef struct FnLower {
   DropEntry *drops;
   size_t n_drops;
   size_t cap_drops;
+  const LangItem *drop_stack[64];
+  size_t n_drop_stack;
   size_t scope_depth;
   int in_defer;
   int skip_locals;
@@ -2041,6 +2484,12 @@ typedef struct FnLower {
   const LangItem *contract_item; /* function whose contracts are active */
   uint32_t result_slot;        /* hidden local slot for `result` in ensures */
   int has_result_slot;
+  uint32_t view_token_slot;    /* hidden i64 owner-liveness token for views */
+  int has_view_token;
+  uint32_t drop_tmp_slot;      /* hidden u64 scratch for drop flag updates */
+  int has_drop_tmp;
+  uint32_t drop_flat_slot;     /* hidden u64 scratch for flattened flag bit */
+  int has_drop_flat;
 } FnLower;
 
 #define MAX_IR_DEPTH 256
@@ -2277,6 +2726,22 @@ static int ir_lang_type_equal(const LangType *a, const LangType *b) {
     return 0;
   }
   if (a->kind == LANG_TYPE_NAMED) {
+    if (lang_tuple_type_arity(a) > 0 || lang_tuple_type_arity(b) > 0) {
+      LangType **ae = NULL;
+      LangType **be = NULL;
+      size_t an = 0;
+      size_t bn = 0;
+      if (!lang_tuple_type_elements(a, &ae, &an) ||
+          !lang_tuple_type_elements(b, &be, &bn) || an != bn) {
+        return 0;
+      }
+      for (size_t i = 0; i < an; i++) {
+        if (!ir_lang_type_equal(ae[i], be[i])) {
+          return 0;
+        }
+      }
+      return 1;
+    }
     return strcmp(lang_path_last(&a->path), lang_path_last(&b->path)) == 0 &&
            a->n_generic_args == b->n_generic_args;
   }
@@ -2358,7 +2823,8 @@ static int find_from_conversion(Lower *L, const LangType *src,
  * hidden implementation function. Returns 1 when found, 0 when absent, -1
  * when multiple traits provide an ambiguous method. */
 static int find_impl_method_ir(Lower *L, const LangType *recv,
-                               const char *mname, uint32_t *out_fidx) {
+                               const char *mname, uint32_t *out_fidx,
+                               const LangItem **out_method) {
   if (L == NULL || L->mod == NULL || recv == NULL || mname == NULL) {
     return 0;
   }
@@ -2400,7 +2866,9 @@ static int find_impl_method_ir(Lower *L, const LangType *recv,
   if (!find_func_index(L, nm, out_fidx)) {
     return 0;
   }
-  (void)found;
+  if (out_method != NULL) {
+    *out_method = found;
+  }
   return 1;
 }
 
@@ -2424,6 +2892,21 @@ static const LangType *enum_error_payload_type(const LangModule *mod,
     return it->as.enum_decl.variants[(size_t)sh.err_variant].payload[0];
   }
   return NULL;
+}
+
+static uint8_t ir_payload_kind_byte(const LangType *t) {
+  if (t == NULL) {
+    return 0u;
+  }
+  uint8_t bits = (uint8_t)t->kind;
+  if (t->is_view && !t->is_ptr) {
+    bits |= LANG_IR_SRC_NONNULL_HANDLE;
+  } else if (t->kind == LANG_TYPE_FN) {
+    bits |= LANG_IR_SRC_NONNULL_HANDLE;
+  } else if (t->kind == LANG_TYPE_NAMED && lang_type_is_box(t, NULL)) {
+    bits |= LANG_IR_SRC_NONNULL_HANDLE;
+  }
+  return bits;
 }
 
 static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
@@ -2487,6 +2970,11 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
         *out = LIR_T_I64;
         return 0;
       }
+      if (lang_type_is_timer(t)) {
+        /* Timer handles are opaque 64-bit runtime tokens. */
+        *out = LIR_T_I64;
+        return 0;
+      }
       LangBuiltinGeneric bg = LANG_BG_NONE;
       if (lang_type_is_builtin_generic(t, &bg)) {
         /* Built-in concurrency handles are opaque 64-bit tokens. */
@@ -2501,7 +2989,8 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
       }
       if (t->n_generic_args != 0) {
         mod_issue(L, "E0200",
-                  "generic named types are not supported by the native backend");
+                  "generic named type '%s' is not supported by the native "
+                  "backend", t->path.parts[0]);
         return 1;
       }
       const char *name = t->path.parts[0];
@@ -2582,6 +3071,8 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
             return 1;
           }
           fields[fi].type = ft;
+          fields[fi].src_kind =
+              (uint8_t)decl->as.struct_decl.fields[fi].type->kind;
           fields[fi].name = ir_strdup(decl->as.struct_decl.fields[fi].name);
           if (fields[fi].name == NULL) {
             for (size_t k = 0; k <= fi; k++) {
@@ -2613,6 +3104,7 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
         memset(nt, 0, sizeof(*nt));
         nt->kind = LIR_T_STRUCT;
         nt->elem = LANG_IR_NO_INDEX;
+        nt->repr_c = decl->repr_c ? 1u : 0u;
         nt->name = ir_strdup(name);
         if (nt->name == NULL) {
           for (size_t k = 0; k < nf; k++) {
@@ -2646,6 +3138,7 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
             for (size_t k = 0; k < vi; k++) {
               free(vars[k].name);
               free(vars[k].payload_types);
+              free(vars[k].payload_kinds);
             }
             free(vars);
             L->n_resolving--;
@@ -2655,11 +3148,17 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
           if (np > 0) {
             vars[vi].payload_types =
                 (uint32_t *)calloc(np, sizeof(uint32_t));
-            if (vars[vi].payload_types == NULL) {
+            vars[vi].payload_kinds =
+                (uint8_t *)calloc(np, sizeof(uint8_t));
+            if (vars[vi].payload_types == NULL ||
+                vars[vi].payload_kinds == NULL) {
               free(vars[vi].name);
+              free(vars[vi].payload_types);
+              free(vars[vi].payload_kinds);
               for (size_t k = 0; k < vi; k++) {
                 free(vars[k].name);
                 free(vars[k].payload_types);
+                free(vars[k].payload_kinds);
               }
               free(vars);
               L->n_resolving--;
@@ -2676,12 +3175,15 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
               for (size_t k = 0; k <= vi; k++) {
                 free(vars[k].name);
                 free(vars[k].payload_types);
+                free(vars[k].payload_kinds);
               }
               free(vars);
               L->n_resolving--;
               return 1;
             }
             vars[vi].payload_types[pi] = pt;
+            vars[vi].payload_kinds[pi] =
+                ir_payload_kind_byte(srcv->payload[pi]);
           }
           vars[vi].n_payload = (uint32_t)np;
         }
@@ -2693,6 +3195,7 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
             for (size_t k = 0; k < nv; k++) {
               free(vars[k].name);
               free(vars[k].payload_types);
+              free(vars[k].payload_kinds);
             }
             free(vars);
             L->n_resolving--;
@@ -2706,11 +3209,13 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
         memset(nt, 0, sizeof(*nt));
         nt->kind = LIR_T_ENUM;
         nt->elem = LANG_IR_NO_INDEX;
+        nt->repr_c = decl->repr_c ? 1u : 0u;
         nt->name = ir_strdup(name);
         if (nt->name == NULL) {
           for (size_t k = 0; k < nv; k++) {
             free(vars[k].name);
             free(vars[k].payload_types);
+            free(vars[k].payload_kinds);
           }
           free(vars);
           L->n_resolving--;
@@ -2745,7 +3250,8 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
       for (size_t i = LANG_IR_PRIM_COUNT; i < L->irm->n_types; i++) {
         LangIrType *et = &L->irm->types[i];
         if (et->kind == LIR_T_ARRAY && et->elem == elem &&
-            et->len == t->array_len) {
+            et->len == t->array_len &&
+            et->elem_src_kind == (uint8_t)t->elem->kind) {
           *out = (uint32_t)i;
           return 0;
         }
@@ -2766,6 +3272,68 @@ static int lower_type(Lower *L, const LangType *t, uint32_t *out) {
       nt->kind = LIR_T_ARRAY;
       nt->elem = elem;
       nt->len = t->array_len;
+      nt->elem_src_kind = (uint8_t)t->elem->kind;
+      *out = (uint32_t)L->irm->n_types;
+      L->irm->n_types++;
+      return 0;
+    }
+    case LANG_TYPE_FN: {
+      if (t->n_param_types > LANG_FN_VALUE_MAX_PARAMS) {
+        mod_issue(L, "E0200",
+                  "function type has too many parameters (max %u)",
+                  (unsigned)LANG_FN_VALUE_MAX_PARAMS);
+        return 1;
+      }
+      uint32_t ret = LIR_T_VOID;
+      if (t->return_type != NULL && t->return_type->kind != LANG_TYPE_VOID &&
+          lower_type(L, t->return_type, &ret) != 0) {
+        return 1;
+      }
+      uint32_t *params = NULL;
+      if (t->n_param_types > 0) {
+        params = (uint32_t *)calloc(t->n_param_types, sizeof(uint32_t));
+        if (params == NULL) {
+          mod_issue(L, "E0000", "out of memory adding function type");
+          return 1;
+        }
+        for (size_t i = 0; i < t->n_param_types; i++) {
+          if (lower_type(L, t->param_types[i], &params[i]) != 0) {
+            free(params);
+            return 1;
+          }
+        }
+      }
+      for (size_t i = LANG_IR_PRIM_COUNT; i < L->irm->n_types; i++) {
+        const LangIrType *et = &L->irm->types[i];
+        if (et->kind == LIR_T_FN && et->fn_ret == ret &&
+            et->n_fn_params == (uint32_t)t->n_param_types &&
+            (t->n_param_types == 0 ||
+             (et->fn_params != NULL &&
+              memcmp(et->fn_params, params, t->n_param_types * sizeof(uint32_t)) == 0))) {
+          free(params);
+          *out = (uint32_t)i;
+          return 0;
+        }
+      }
+      if (L->irm->n_types == L->irm->cap_types) {
+        size_t nc = L->irm->cap_types == 0 ? 16u : L->irm->cap_types * 2u;
+        LangIrType *grown =
+            (LangIrType *)realloc(L->irm->types, nc * sizeof(LangIrType));
+        if (grown == NULL) {
+          free(params);
+          mod_issue(L, "E0000", "out of memory adding IR type");
+          return 1;
+        }
+        L->irm->types = grown;
+        L->irm->cap_types = nc;
+      }
+      LangIrType *nt = &L->irm->types[L->irm->n_types];
+      memset(nt, 0, sizeof(*nt));
+      nt->kind = LIR_T_FN;
+      nt->elem = LANG_IR_NO_INDEX;
+      nt->fn_ret = ret;
+      nt->fn_params = params;
+      nt->n_fn_params = (uint32_t)t->n_param_types;
       *out = (uint32_t)L->irm->n_types;
       L->irm->n_types++;
       return 0;
@@ -2817,8 +3385,14 @@ static uint32_t add_string(Lower *L, const char *data, size_t len) {
 }
 
 static int lower_expr(FnLower *F, const LangExpr *e);
+static int lower_expr_type(FnLower *F, const LangExpr *e, uint32_t *out);
 static int lower_stmt(FnLower *F, const LangStmt *st);
 static int lower_block(FnLower *F, const LangBlock *blk);
+static int ir_call_extern(FnLower *F, const char *name, uint32_t ret,
+                          const uint32_t *params, size_t n_params,
+                          LangSpan span);
+static int emit_int_push(FnLower *F, uint32_t ptype, uint64_t value,
+                         LangSpan span);
 
 /* Run one deferred block. `errdefer` blocks only run on error exits. */
 static int fn_emit_defer_one(FnLower *F, const LangStmt *st, int is_error) {
@@ -2922,8 +3496,580 @@ static const LangItem *find_drop_item_for_type(Lower *L, const LangType *t) {
   return NULL;
 }
 
+static const LangItem *find_drop_item_for_ir_type(Lower *L, uint32_t type) {
+  if (L == NULL || L->mod == NULL || L->irm == NULL ||
+      type >= L->irm->n_types) {
+    return NULL;
+  }
+  const LangIrType *t = &L->irm->types[type];
+  if ((t->kind != LIR_T_STRUCT && t->kind != LIR_T_ENUM) ||
+      t->name == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < L->mod->n_items; i++) {
+    const LangItem *it = L->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_DROP ||
+        it->as.drop_decl.type == NULL) {
+      continue;
+    }
+    const LangNamePath *p = &it->as.drop_decl.type->path;
+    if (p->count > 0 && p->parts != NULL &&
+        p->parts[p->count - 1u] != NULL &&
+        strcmp(p->parts[p->count - 1u], t->name) == 0 &&
+        it->as.drop_decl.type->n_generic_args == 0) {
+      return it;
+    }
+  }
+  return NULL;
+}
+
+static int ir_type_needs_drop_rec(Lower *L, uint32_t type,
+                                  unsigned depth) {
+  if (L == NULL || L->irm == NULL || type >= L->irm->n_types ||
+      depth > 64u) {
+    return 0;
+  }
+  if (find_drop_item_for_ir_type(L, type) != NULL) {
+    return 1;
+  }
+  const LangIrType *t = &L->irm->types[type];
+  if (t->kind == LIR_T_STRUCT) {
+    for (uint32_t f = 0; f < t->n_fields; f++) {
+      if (ir_type_needs_drop_rec(L, t->fields[f].type, depth + 1u)) {
+        return 1;
+      }
+    }
+  } else if (t->kind == LIR_T_ENUM) {
+    for (uint32_t v = 0; v < t->n_variants; v++) {
+      const LangIrVariant *var = &t->variants[v];
+      for (uint32_t p = 0; p < var->n_payload; p++) {
+        if (ir_type_needs_drop_rec(L, var->payload_types[p], depth + 1u)) {
+          return 1;
+        }
+      }
+    }
+  } else if (t->kind == LIR_T_ARRAY) {
+    return ir_type_needs_drop_rec(L, t->elem, depth + 1u);
+  }
+  return 0;
+}
+
+static int fn_type_needs_drop(FnLower *F, uint32_t type) {
+  return ir_type_needs_drop_rec(F->L, type, 0u);
+}
+
+static uint32_t ir_lang_type_guard_kind(const LangType *t) {
+  LangBuiltinGeneric bg = LANG_BG_NONE;
+  if (t == NULL || !lang_type_is_builtin_generic(t, &bg)) {
+    return 0u;
+  }
+  if (bg == LANG_BG_MUTEX_GUARD) {
+    return 1u;
+  }
+  if (bg == LANG_BG_RWLOCK_GUARD) {
+    return 2u;
+  }
+  return 0u;
+}
+
+static int ir_lang_type_needs_drop_rec(Lower *L, const LangType *t,
+                                       unsigned depth) {
+  if (L == NULL || L->mod == NULL || t == NULL || depth > 64u) {
+    return 0;
+  }
+  if (find_drop_item_for_type(L, t) != NULL) {
+    return 1;
+  }
+  if (t->kind == LANG_TYPE_ARRAY) {
+    return ir_lang_type_needs_drop_rec(L, t->elem, depth + 1u);
+  }
+  if (t->kind != LANG_TYPE_NAMED || t->path.count == 0 ||
+      t->path.parts == NULL || t->path.parts[t->path.count - 1u] == NULL) {
+    return 0;
+  }
+  const char *name = t->path.parts[t->path.count - 1u];
+  for (size_t i = 0; i < L->mod->n_items; i++) {
+    const LangItem *it = L->mod->items[i];
+    if (it == NULL || it->name == NULL || strcmp(it->name, name) != 0) {
+      continue;
+    }
+    if (it->kind == LANG_ITEM_TYPE) {
+      return ir_lang_type_needs_drop_rec(L, it->as.type_decl.type,
+                                         depth + 1u);
+    }
+    if (it->kind == LANG_ITEM_STRUCT) {
+      for (size_t f = 0; f < it->as.struct_decl.n_fields; f++) {
+        if (ir_lang_type_needs_drop_rec(
+                L, it->as.struct_decl.fields[f].type, depth + 1u)) {
+          return 1;
+        }
+      }
+      return 0;
+    }
+    if (it->kind == LANG_ITEM_ENUM) {
+      for (size_t v = 0; v < it->as.enum_decl.n_variants; v++) {
+        const LangVariant *var = &it->as.enum_decl.variants[v];
+        for (size_t p = 0; p < var->n_payload; p++) {
+          if (ir_lang_type_needs_drop_rec(L, var->payload[p],
+                                          depth + 1u)) {
+            return 1;
+          }
+        }
+      }
+      return 0;
+    }
+  }
+  return 0;
+}
+
+static int fn_set_flag(FnLower *F, uint32_t flag, int live, LangSpan span) {
+  size_t pi = fn_emit(F, LIR_PUSH_BOOL, LIR_T_BOOL, span);
+  if (pi == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[pi].u64 = live ? 1u : 0u;
+  size_t si = fn_emit(F, LIR_STORE_LOCAL, LIR_T_BOOL, span);
+  if (si == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[si].a = flag;
+  return 0;
+}
+
+static DropEntry *fn_find_drop_for_slot(FnLower *F, uint32_t slot) {
+  for (size_t i = F->n_drops; i > 0; i--) {
+    if (F->drops[i - 1u].slot == slot) {
+      return &F->drops[i - 1u];
+    }
+  }
+  return NULL;
+}
+
+static void fn_free_flag_state_parts(DropFlagState *st) {
+  if (st == NULL) {
+    return;
+  }
+  if (st->children != NULL) {
+    for (size_t i = 0; i < st->n_children; i++) {
+      fn_free_flag_state_parts(&st->children[i]);
+    }
+    free(st->children);
+    st->children = NULL;
+  }
+  if (st->elem != NULL) {
+    fn_free_flag_state_parts(st->elem);
+    free(st->elem);
+    st->elem = NULL;
+  }
+}
+
+static void fn_free_flag_state(DropFlagState *st) {
+  if (st == NULL) {
+    return;
+  }
+  fn_free_flag_state_parts(st);
+  free(st);
+}
+
+static void fn_free_drop_entries(FnLower *F) {
+  if (F == NULL || F->drops == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < F->n_drops; i++) {
+    fn_free_flag_state(F->drops[i].state);
+  }
+  free(F->drops);
+  F->drops = NULL;
+  F->n_drops = 0;
+  F->cap_drops = 0;
+}
+
+static int fn_intern_array_type(FnLower *F, uint32_t elem, uint32_t len,
+                                uint32_t *out) {
+  Lower *L = F->L;
+  for (size_t i = LANG_IR_PRIM_COUNT; i < L->irm->n_types; i++) {
+    const LangIrType *et = &L->irm->types[i];
+    if (et->kind == LIR_T_ARRAY && et->elem == elem &&
+        et->len == (int64_t)len) {
+      *out = (uint32_t)i;
+      return 0;
+    }
+  }
+  if (L->irm->n_types == L->irm->cap_types) {
+    size_t nc = L->irm->cap_types == 0 ? 16u : L->irm->cap_types * 2u;
+    LangIrType *grown =
+        (LangIrType *)realloc(L->irm->types, nc * sizeof(LangIrType));
+    if (grown == NULL) {
+      fn_issue(F, SIZE_MAX, "E0000", "out of memory adding IR type");
+      return 1;
+    }
+    L->irm->types = grown;
+    L->irm->cap_types = nc;
+  }
+  LangIrType *nt = &L->irm->types[L->irm->n_types];
+  memset(nt, 0, sizeof(*nt));
+  nt->kind = LIR_T_ARRAY;
+  nt->elem = elem;
+  nt->len = (int64_t)len;
+  *out = (uint32_t)L->irm->n_types;
+  L->irm->n_types++;
+  return 0;
+}
+
+static uint32_t fn_ir_prim_lang_kind(uint32_t t) {
+  switch (t) {
+    case LIR_T_BOOL:
+      return (uint32_t)LANG_TYPE_BOOL;
+    case LIR_T_I32:
+      return (uint32_t)LANG_TYPE_I32;
+    case LIR_T_I64:
+      return (uint32_t)LANG_TYPE_I64;
+    case LIR_T_U32:
+      return (uint32_t)LANG_TYPE_U32;
+    case LIR_T_U64:
+      return (uint32_t)LANG_TYPE_U64;
+    case LIR_T_F64:
+      return (uint32_t)LANG_TYPE_F64;
+    default:
+      return (uint32_t)LANG_TYPE_I64;
+  }
+}
+
+typedef struct DropIndex {
+  int is_const;
+  uint64_t value;
+  uint32_t slot;
+  uint32_t type;
+} DropIndex;
+
+static int emit_u64_const(FnLower *F, uint64_t v, LangSpan span) {
+  size_t idx = fn_emit(F, LIR_PUSH_U64, LIR_T_U64, span);
+  if (idx == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[idx].u64 = v;
+  return 0;
+}
+
+static int fn_drop_tmp_slot(FnLower *F, uint32_t *out) {
+  if (!F->has_drop_tmp) {
+    if (fn_add_local(F, "$droptmp", LIR_T_U64, &F->drop_tmp_slot) != 0) {
+      return 1;
+    }
+    F->has_drop_tmp = 1;
+  }
+  *out = F->drop_tmp_slot;
+  return 0;
+}
+
+static int emit_index_u64(FnLower *F, const DropIndex *ix, LangSpan span) {
+  if (ix->is_const) {
+    return emit_u64_const(F, ix->value, span);
+  }
+  size_t li = fn_emit(F, LIR_LOAD_LOCAL, ix->type, span);
+  if (li == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[li].a = ix->slot;
+  if (ix->type == LIR_T_U64) {
+    return 0;
+  }
+  size_t ci = fn_emit(F, LIR_CAST, LIR_T_U64, span);
+  if (ci == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[ci].a = (uint32_t)LANG_TYPE_U64;
+  F->fn->instrs[ci].b = fn_ir_prim_lang_kind(ix->type);
+  return 0;
+}
+
+static int emit_flat_index(FnLower *F, const DropFlagState *st,
+                           const DropIndex *idxs, LangSpan span) {
+  if (st->n_dims == 0) {
+    return emit_u64_const(F, 0, span);
+  }
+  if (emit_index_u64(F, &idxs[0], span) != 0) {
+    return 1;
+  }
+  for (uint32_t d = 1; d < st->n_dims; d++) {
+    if (emit_u64_const(F, st->dims[d], span) != 0) {
+      return 1;
+    }
+    size_t mul = fn_emit(F, LIR_MUL, LIR_T_U64, span);
+    if (mul == SIZE_MAX) {
+      return 1;
+    }
+    if (emit_index_u64(F, &idxs[d], span) != 0) {
+      return 1;
+    }
+    size_t add = fn_emit(F, LIR_ADD, LIR_T_U64, span);
+    if (add == SIZE_MAX) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int emit_state_flag_read(FnLower *F, const DropFlagState *st,
+                                const DropIndex *idxs, LangSpan span) {
+  if (!st->is_mask) {
+    size_t li = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_BOOL, span);
+    if (li == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[li].a = st->flag;
+    return 0;
+  }
+  size_t la = fn_emit(F, LIR_LOAD_LOCAL, st->flag_type, span);
+  if (la == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[la].a = st->flag;
+  if (emit_flat_index(F, st, idxs, span) != 0 ||
+      emit_u64_const(F, 6, span) != 0) {
+    return 1;
+  }
+  if (fn_emit(F, LIR_SHR, LIR_T_U64, span) == SIZE_MAX) {
+    return 1;
+  }
+  if (fn_emit(F, LIR_ARRAY_GET, st->flag_type, span) == SIZE_MAX) {
+    return 1;
+  }
+  if (emit_u64_const(F, 1, span) != 0 ||
+      emit_flat_index(F, st, idxs, span) != 0 ||
+      emit_u64_const(F, 63, span) != 0) {
+    return 1;
+  }
+  if (fn_emit(F, LIR_BITAND, LIR_T_U64, span) == SIZE_MAX) {
+    return 1;
+  }
+  if (fn_emit(F, LIR_SHL, LIR_T_U64, span) == SIZE_MAX) {
+    return 1;
+  }
+  if (fn_emit(F, LIR_BITAND, LIR_T_U64, span) == SIZE_MAX) {
+    return 1;
+  }
+  if (emit_u64_const(F, 0, span) != 0) {
+    return 1;
+  }
+  return fn_emit(F, LIR_NE, LIR_T_U64, span) == SIZE_MAX ? 1 : 0;
+}
+
+static int emit_state_flag_set(FnLower *F, const DropFlagState *st,
+                               const DropIndex *idxs, int live,
+                               LangSpan span) {
+  if (!st->is_mask) {
+    return fn_set_flag(F, st->flag, live, span);
+  }
+  uint32_t tmp = 0;
+  if (fn_drop_tmp_slot(F, &tmp) != 0) {
+    return 1;
+  }
+  size_t la = fn_emit(F, LIR_LOAD_LOCAL, st->flag_type, span);
+  if (la == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[la].a = st->flag;
+  if (emit_flat_index(F, st, idxs, span) != 0 ||
+      emit_u64_const(F, 6, span) != 0) {
+    return 1;
+  }
+  if (fn_emit(F, LIR_SHR, LIR_T_U64, span) == SIZE_MAX) {
+    return 1;
+  }
+  if (fn_emit(F, LIR_ARRAY_GET, st->flag_type, span) == SIZE_MAX) {
+    return 1;
+  }
+  if (emit_u64_const(F, 1, span) != 0 ||
+      emit_flat_index(F, st, idxs, span) != 0 ||
+      emit_u64_const(F, 63, span) != 0) {
+    return 1;
+  }
+  if (fn_emit(F, LIR_BITAND, LIR_T_U64, span) == SIZE_MAX) {
+    return 1;
+  }
+  if (fn_emit(F, LIR_SHL, LIR_T_U64, span) == SIZE_MAX) {
+    return 1;
+  }
+  if (live) {
+    if (fn_emit(F, LIR_BITOR, LIR_T_U64, span) == SIZE_MAX) {
+      return 1;
+    }
+  } else {
+    if (fn_emit(F, LIR_BITNOT, LIR_T_U64, span) == SIZE_MAX) {
+      return 1;
+    }
+    if (fn_emit(F, LIR_BITAND, LIR_T_U64, span) == SIZE_MAX) {
+      return 1;
+    }
+  }
+  size_t sim = fn_emit(F, LIR_STORE_LOCAL, LIR_T_U64, span);
+  if (sim == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[sim].a = tmp;
+  la = fn_emit(F, LIR_LOAD_LOCAL, st->flag_type, span);
+  if (la == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[la].a = st->flag;
+  if (emit_flat_index(F, st, idxs, span) != 0 ||
+      emit_u64_const(F, 6, span) != 0) {
+    return 1;
+  }
+  if (fn_emit(F, LIR_SHR, LIR_T_U64, span) == SIZE_MAX) {
+    return 1;
+  }
+  size_t lv = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_U64, span);
+  if (lv == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[lv].a = tmp;
+  if (fn_emit(F, LIR_ARRAY_SET, st->flag_type, span) == SIZE_MAX) {
+    return 1;
+  }
+  size_t sf = fn_emit(F, LIR_STORE_LOCAL, st->flag_type, span);
+  if (sf == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[sf].a = st->flag;
+  return 0;
+}
+
+static int drop_state_build(FnLower *F, uint32_t type, const uint32_t *dims,
+                            uint32_t ndims, uint32_t field, int live,
+                            LangSpan span, DropFlagState **out) {
+  *out = NULL;
+  if (type >= F->L->irm->n_types) {
+    return 0;
+  }
+  if (ndims > LIR_MAX_DROP_DIMS) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "aggregate drop flag shape exceeds partial-move nesting bound");
+    return 1;
+  }
+  DropFlagState *st = (DropFlagState *)calloc(1, sizeof(DropFlagState));
+  if (st == NULL) {
+    fn_issue(F, SIZE_MAX, "E0000", "out of memory recording drop state");
+    return 1;
+  }
+  st->type = type;
+  st->field = field;
+  st->n_dims = ndims;
+  uint64_t flat = 1;
+  for (uint32_t d = 0; d < ndims; d++) {
+    st->dims[d] = dims[d];
+    flat *= dims[d];
+    if (flat > (uint64_t)LIR_MAX_DROP_FLAG_BITS) {
+      fn_free_flag_state(st);
+      fn_issue(F, SIZE_MAX, "E0200",
+               "array drop flag state exceeds partial-move flag bound");
+      return 1;
+    }
+  }
+  st->flat_len = (uint32_t)flat;
+  if (ndims == 0) {
+    if (fn_add_local(F, "$dropflag", LIR_T_BOOL, &st->flag) != 0 ||
+        fn_set_flag(F, st->flag, live, span) != 0) {
+      fn_free_flag_state(st);
+      return 1;
+    }
+    st->flag_type = LIR_T_BOOL;
+    st->is_mask = 0;
+  } else {
+    uint32_t chunks = (st->flat_len + 63u) / 64u;
+    if (chunks == 0) {
+      chunks = 1;
+    }
+    st->chunks = chunks;
+    if (fn_intern_array_type(F, LIR_T_U64, chunks, &st->flag_type) != 0 ||
+        fn_add_local(F, "$dropflags", st->flag_type, &st->flag) != 0) {
+      fn_free_flag_state(st);
+      return 1;
+    }
+    st->is_mask = 1;
+    uint64_t fill = live ? UINT64_MAX : 0u;
+    for (uint32_t c = 0; c < chunks; c++) {
+      if (emit_u64_const(F, fill, span) != 0) {
+        fn_free_flag_state(st);
+        return 1;
+      }
+    }
+    size_t an = fn_emit(F, LIR_ARRAY_NEW, st->flag_type, span);
+    if (an == SIZE_MAX) {
+      fn_free_flag_state(st);
+      return 1;
+    }
+    F->fn->instrs[an].a = chunks;
+    size_t si = fn_emit(F, LIR_STORE_LOCAL, st->flag_type, span);
+    if (si == SIZE_MAX) {
+      fn_free_flag_state(st);
+      return 1;
+    }
+    F->fn->instrs[si].a = st->flag;
+  }
+  const LangIrType *t = &F->L->irm->types[type];
+  if (t->kind == LIR_T_STRUCT) {
+    uint32_t count = 0;
+    for (uint32_t f = 0; f < t->n_fields; f++) {
+      if (fn_type_needs_drop(F, t->fields[f].type)) {
+        count++;
+      }
+    }
+    if (count > 0) {
+      st->children =
+          (DropFlagState *)calloc(count, sizeof(DropFlagState));
+      if (st->children == NULL) {
+        fn_free_flag_state(st);
+        fn_issue(F, SIZE_MAX, "E0000",
+                 "out of memory recording drop fields");
+        return 1;
+      }
+      size_t w = 0;
+      for (uint32_t f = 0; f < t->n_fields; f++) {
+        uint32_t ft = t->fields[f].type;
+        if (!fn_type_needs_drop(F, ft)) {
+          continue;
+        }
+        DropFlagState *child = NULL;
+        if (drop_state_build(F, ft, dims, ndims, f, live, span, &child) != 0) {
+          st->n_children = w;
+          fn_free_flag_state(st);
+          return 1;
+        }
+        st->children[w++] = *child;
+        free(child);
+      }
+      st->n_children = w;
+    }
+  } else if (t->kind == LIR_T_ARRAY && t->len > 0 &&
+             fn_type_needs_drop(F, t->elem)) {
+    if (ndims + 1u > LIR_MAX_DROP_DIMS) {
+      fn_free_flag_state(st);
+      fn_issue(F, SIZE_MAX, "E0200",
+               "nested array drop flags exceed partial-move nesting bound");
+      return 1;
+    }
+    uint32_t ndims2 = ndims + 1u;
+    uint32_t dims2[LIR_MAX_DROP_DIMS];
+    for (uint32_t d = 0; d < ndims; d++) {
+      dims2[d] = dims[d];
+    }
+    dims2[ndims] = (uint32_t)t->len;
+    DropFlagState *elem = NULL;
+    if (drop_state_build(F, t->elem, dims2, ndims2, UINT32_MAX, live, span,
+                         &elem) != 0) {
+      fn_free_flag_state(st);
+      return 1;
+    }
+    st->elem = elem;
+  }
+  *out = st;
+  return 0;
+}
+
 static int fn_add_drop(FnLower *F, uint32_t slot, uint32_t type,
-                       const LangItem *drop) {
+                       size_t scope_depth, LangSpan span, int live) {
   if (F->n_drops == F->cap_drops) {
     size_t nc = F->cap_drops == 0 ? 8u : F->cap_drops * 2u;
     if (nc < F->cap_drops || nc > SIZE_MAX / sizeof(DropEntry)) {
@@ -2939,29 +4085,198 @@ static int fn_add_drop(FnLower *F, uint32_t slot, uint32_t type,
     F->drops = grown;
     F->cap_drops = nc;
   }
-  DropEntry *e = &F->drops[F->n_drops++];
+  DropFlagState *state = NULL;
+  if (drop_state_build(F, type, NULL, 0u, UINT32_MAX, live, span, &state) !=
+      0) {
+    return 1;
+  }
+  size_t idx = F->n_drops++;
+  DropEntry *e = &F->drops[idx];
+  memset(e, 0, sizeof(*e));
   e->slot = slot;
   e->type = type;
-  e->drop = drop;
-  e->scope_depth = F->scope_depth;
+  e->flag = state->flag;
+  e->guard_kind = 0u;
+  e->span = span;
+  e->scope_depth = scope_depth;
+  e->state = state;
   return 0;
 }
 
-static int fn_emit_drop_one(FnLower *F, const DropEntry *d, LangSpan span) {
-  if (d == NULL || d->drop == NULL ||
-      d->drop->as.drop_decl.body == NULL) {
+static const DropFlagState *drop_state_field_child(const DropFlagState *st,
+                                                   uint32_t field) {
+  if (st == NULL) {
+    return NULL;
+  }
+  for (size_t i = 0; i < st->n_children; i++) {
+    if (st->children[i].field == field) {
+      return &st->children[i];
+    }
+  }
+  return NULL;
+}
+
+static int emit_state_reset_subtree(FnLower *F, const DropFlagState *st,
+                                    const DropIndex *idxs, uint32_t n_idxs,
+                                    int live, LangSpan span) {
+  if (st == NULL) {
     return 0;
   }
-  uint32_t tmp = 0;
-  if (fn_add_local(F, "$drop_self", d->type, &tmp) != 0) {
+  if (n_idxs != st->n_dims) {
+    fn_issue(F, SIZE_MAX, "E0000", "drop flag index depth mismatch");
     return 1;
   }
-  size_t ld = fn_emit(F, LIR_LOAD_LOCAL, d->type, span);
+  if (emit_state_flag_set(F, st, idxs, live, span) != 0) {
+    return 1;
+  }
+  const LangIrType *t = &F->L->irm->types[st->type];
+  if (t->kind == LIR_T_STRUCT) {
+    for (size_t i = 0; i < st->n_children; i++) {
+      if (emit_state_reset_subtree(F, &st->children[i], idxs, n_idxs, live,
+                                   span) != 0) {
+        return 1;
+      }
+    }
+    return 0;
+  }
+  if (t->kind == LIR_T_ARRAY && st->elem != NULL) {
+    if (n_idxs >= LIR_MAX_DROP_DIMS) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "nested array drop flags exceed partial-move nesting bound");
+      return 1;
+    }
+    uint32_t idx_slot = 0;
+    if (fn_add_local(F, "$dropridx", LIR_T_U64, &idx_slot) != 0 ||
+        emit_u64_const(F, 0, span) != 0) {
+      return 1;
+    }
+    size_t zi = fn_emit(F, LIR_STORE_LOCAL, LIR_T_U64, span);
+    if (zi == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[zi].a = idx_slot;
+    uint32_t loop = fn_new_label(F);
+    uint32_t done = fn_new_label(F);
+    size_t ll = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, span);
+    if (ll == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[ll].a = loop;
+    size_t li = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_U64, span);
+    if (li == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[li].a = idx_slot;
+    if (emit_u64_const(F, (uint64_t)t->len, span) != 0) {
+      return 1;
+    }
+    if (fn_emit(F, LIR_LT, LIR_T_U64, span) == SIZE_MAX) {
+      return 1;
+    }
+    size_t jz = fn_emit(F, LIR_JZ, LIR_T_BOOL, span);
+    if (jz == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[jz].a = done;
+    DropIndex next[LIR_MAX_DROP_DIMS];
+    for (uint32_t d = 0; d < n_idxs; d++) {
+      next[d] = idxs[d];
+    }
+    next[n_idxs].is_const = 0;
+    next[n_idxs].value = 0;
+    next[n_idxs].slot = idx_slot;
+    next[n_idxs].type = LIR_T_U64;
+    if (emit_state_reset_subtree(F, st->elem, next, n_idxs + 1u, live,
+                                 span) != 0) {
+      return 1;
+    }
+    li = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_U64, span);
+    if (li == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[li].a = idx_slot;
+    if (emit_u64_const(F, 1, span) != 0) {
+      return 1;
+    }
+    if (fn_emit(F, LIR_ADD, LIR_T_U64, span) == SIZE_MAX) {
+      return 1;
+    }
+    size_t si = fn_emit(F, LIR_STORE_LOCAL, LIR_T_U64, span);
+    if (si == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[si].a = idx_slot;
+    size_t jm = fn_emit(F, LIR_JMP, LANG_IR_NO_INDEX, span);
+    if (jm == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[jm].a = loop;
+    size_t le = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, span);
+    if (le == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[le].a = done;
+  }
+  return 0;
+}
+
+static int fn_set_entry_flags(FnLower *F, DropEntry *d, int live,
+                              LangSpan span) {
+  if (d == NULL || d->state == NULL) {
+    return 0;
+  }
+  return emit_state_reset_subtree(F, d->state, NULL, 0u, live, span);
+}
+
+static int fn_add_guard_drop(FnLower *F, uint32_t slot, uint32_t guard_kind,
+                             size_t scope_depth, LangSpan span) {
+  if (fn_add_drop(F, slot, LIR_T_I64, scope_depth, span, 1) != 0) {
+    return 1;
+  }
+  if (F->n_drops > 0) {
+    F->drops[F->n_drops - 1u].guard_kind = guard_kind;
+  }
+  return 0;
+}
+
+static int fn_emit_destroy_state(FnLower *F, uint32_t slot, uint32_t type,
+                                 const DropFlagState *state,
+                                 const DropIndex *idxs, uint32_t n_idxs,
+                                 LangSpan span, unsigned depth);
+
+static int fn_emit_destroy_body(FnLower *F, uint32_t slot, uint32_t type,
+                                const LangItem *drop, LangSpan span) {
+  if (drop == NULL || drop->as.drop_decl.body == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < F->n_drop_stack; i++) {
+    if (F->drop_stack[i] == drop) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "recursive drop body for type '%s' is not supported",
+               drop->as.drop_decl.type != NULL &&
+                       drop->as.drop_decl.type->path.count > 0
+                   ? drop->as.drop_decl.type
+                         ->path.parts[drop->as.drop_decl.type->path.count -
+                                      1u]
+                   : "?");
+      return 1;
+    }
+  }
+  if (F->n_drop_stack >= sizeof(F->drop_stack) /
+                             sizeof(F->drop_stack[0])) {
+    fn_issue(F, SIZE_MAX, "E0000", "drop nesting too deep");
+    return 1;
+  }
+  uint32_t tmp = 0;
+  if (fn_add_local(F, "$drop_self", type, &tmp) != 0) {
+    return 1;
+  }
+  size_t ld = fn_emit(F, LIR_LOAD_LOCAL, type, span);
   if (ld == SIZE_MAX) {
     return 1;
   }
-  F->fn->instrs[ld].a = d->slot;
-  size_t st = fn_emit(F, LIR_STORE_LOCAL, d->type, span);
+  F->fn->instrs[ld].a = slot;
+  size_t st = fn_emit(F, LIR_STORE_LOCAL, type, span);
   if (st == SIZE_MAX) {
     return 1;
   }
@@ -2970,16 +4285,927 @@ static int fn_emit_drop_one(FnLower *F, const DropEntry *d, LangSpan span) {
   if (fn_push_entry(F, "self", tmp) != 0) {
     return 1;
   }
+  F->drop_stack[F->n_drop_stack++] = drop;
   F->in_defer++;
-  int rc = lower_block(F, d->drop->as.drop_decl.body);
+  int rc = lower_block(F, drop->as.drop_decl.body);
   F->in_defer--;
+  F->n_drop_stack--;
   F->n_entries = save_entries;
   return rc;
 }
 
+static int fn_emit_destroy_state(FnLower *F, uint32_t slot, uint32_t type,
+                                 const DropFlagState *state,
+                                 const DropIndex *idxs, uint32_t n_idxs,
+                                 LangSpan span, unsigned depth) {
+  if (F == NULL || F->L == NULL || F->L->irm == NULL ||
+      type >= F->L->irm->n_types || depth > 64u) {
+    return 0;
+  }
+  const LangItem *drop = find_drop_item_for_ir_type(F->L, type);
+  if (drop != NULL && fn_emit_destroy_body(F, slot, type, drop, span) != 0) {
+    return 1;
+  }
+  const LangIrType *t = &F->L->irm->types[type];
+  if (t->kind == LIR_T_STRUCT) {
+    for (uint32_t f = 0; f < t->n_fields; f++) {
+      uint32_t ftype = t->fields[f].type;
+      if (!fn_type_needs_drop(F, ftype)) {
+        continue;
+      }
+      const DropFlagState *child =
+          state != NULL ? drop_state_field_child(state, f) : NULL;
+      if (state != NULL && child == NULL) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "missing drop flag for nested aggregate field");
+        return 1;
+      }
+      uint32_t skip = LANG_IR_NO_INDEX;
+      if (child != NULL) {
+        skip = fn_new_label(F);
+        if (emit_state_flag_read(F, child, idxs, span) != 0) {
+          return 1;
+        }
+        size_t jz = fn_emit(F, LIR_JZ, LIR_T_BOOL, span);
+        if (jz == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[jz].a = skip;
+      }
+      uint32_t tmp = 0;
+      if (fn_add_local(F, "$drop_field", ftype, &tmp) != 0) {
+        return 1;
+      }
+      size_t ld = fn_emit(F, LIR_LOAD_LOCAL, type, span);
+      if (ld == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[ld].a = slot;
+      size_t gi = fn_emit(F, LIR_STRUCT_GET, type, span);
+      if (gi == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[gi].a = f;
+      size_t st = fn_emit(F, LIR_STORE_LOCAL, ftype, span);
+      if (st == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[st].a = tmp;
+      if (fn_emit_destroy_state(F, tmp, ftype, child, idxs, n_idxs, span,
+                                depth + 1u) != 0) {
+        return 1;
+      }
+      if (child != NULL) {
+        size_t le = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, span);
+        if (le == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[le].a = skip;
+      }
+    }
+    return 0;
+  }
+  if (t->kind == LIR_T_ENUM) {
+    int any = 0;
+    for (uint32_t v = 0; v < t->n_variants && !any; v++) {
+      const LangIrVariant *var = &t->variants[v];
+      for (uint32_t p = 0; p < var->n_payload; p++) {
+        if (fn_type_needs_drop(F, var->payload_types[p])) {
+          any = 1;
+          break;
+        }
+      }
+    }
+    if (!any) {
+      return 0;
+    }
+    uint32_t tag = 0;
+    if (fn_add_local(F, "$drop_tag", LIR_T_I32, &tag) != 0) {
+      return 1;
+    }
+    size_t ld = fn_emit(F, LIR_LOAD_LOCAL, type, span);
+    if (ld == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[ld].a = slot;
+    if (fn_emit(F, LIR_ENUM_TAG, type, span) == SIZE_MAX) {
+      return 1;
+    }
+    size_t st = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I32, span);
+    if (st == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[st].a = tag;
+    uint32_t done = fn_new_label(F);
+    for (uint32_t v = 0; v < t->n_variants; v++) {
+      const LangIrVariant *var = &t->variants[v];
+      int has_drop_payload = 0;
+      for (uint32_t p = 0; p < var->n_payload; p++) {
+        if (fn_type_needs_drop(F, var->payload_types[p])) {
+          has_drop_payload = 1;
+          break;
+        }
+      }
+      if (!has_drop_payload) {
+        continue;
+      }
+      uint32_t next = fn_new_label(F);
+      size_t lt = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I32, span);
+      if (lt == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[lt].a = tag;
+      if (emit_int_push(F, LIR_T_I32, (uint64_t)v, span) != 0) {
+        return 1;
+      }
+      if (fn_emit(F, LIR_EQ, LIR_T_I32, span) == SIZE_MAX) {
+        return 1;
+      }
+      size_t jz = fn_emit(F, LIR_JZ, LIR_T_BOOL, span);
+      if (jz == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[jz].a = next;
+      for (uint32_t p = 0; p < var->n_payload; p++) {
+        uint32_t ptype = var->payload_types[p];
+        if (!fn_type_needs_drop(F, ptype)) {
+          continue;
+        }
+        uint32_t tmp = 0;
+        if (fn_add_local(F, "$drop_payload", ptype, &tmp) != 0) {
+          return 1;
+        }
+        size_t lp = fn_emit(F, LIR_LOAD_LOCAL, type, span);
+        if (lp == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[lp].a = slot;
+        size_t pe = fn_emit(F, LIR_ENUM_PAYLOAD, type, span);
+        if (pe == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[pe].a = v;
+        F->fn->instrs[pe].b = p;
+        size_t pst = fn_emit(F, LIR_STORE_LOCAL, ptype, span);
+        if (pst == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[pst].a = tmp;
+        if (fn_emit_destroy_state(F, tmp, ptype, NULL, NULL, 0u, span,
+                                  depth + 1u) != 0) {
+          return 1;
+        }
+      }
+      size_t jd = fn_emit(F, LIR_JMP, LANG_IR_NO_INDEX, span);
+      if (jd == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[jd].a = done;
+      size_t ln = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, span);
+      if (ln == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[ln].a = next;
+    }
+    size_t le = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, span);
+    if (le == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[le].a = done;
+    return 0;
+  }
+  if (t->kind == LIR_T_ARRAY && t->len > 0 &&
+      fn_type_needs_drop(F, t->elem)) {
+    if (state != NULL && state->elem == NULL) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "missing drop flag for array element");
+      return 1;
+    }
+    uint32_t idx = 0;
+    if (fn_add_local(F, "$drop_idx", LIR_T_I64, &idx) != 0) {
+      return 1;
+    }
+    size_t z = fn_emit(F, LIR_PUSH_I64, LIR_T_I64, span);
+    if (z == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[z].i64 = 0;
+    size_t zi = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, span);
+    if (zi == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[zi].a = idx;
+    uint32_t loop = fn_new_label(F);
+    uint32_t done = fn_new_label(F);
+    size_t ll = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, span);
+    if (ll == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[ll].a = loop;
+    size_t li = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, span);
+    if (li == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[li].a = idx;
+    size_t lenp = fn_emit(F, LIR_PUSH_I64, LIR_T_I64, span);
+    if (lenp == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[lenp].i64 = t->len;
+    if (fn_emit(F, LIR_LT, LIR_T_I64, span) == SIZE_MAX) {
+      return 1;
+    }
+    size_t jz = fn_emit(F, LIR_JZ, LIR_T_BOOL, span);
+    if (jz == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[jz].a = done;
+    DropIndex next[LIR_MAX_DROP_DIMS];
+    const DropIndex *elem_idxs = NULL;
+    uint32_t n_elem_idxs = 0;
+    if (state != NULL && state->elem != NULL) {
+      if (n_idxs >= LIR_MAX_DROP_DIMS) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "nested array drop flags exceed partial-move nesting bound");
+        return 1;
+      }
+      for (uint32_t d = 0; d < n_idxs; d++) {
+        next[d] = idxs[d];
+      }
+      next[n_idxs].is_const = 0;
+      next[n_idxs].value = 0;
+      next[n_idxs].slot = idx;
+      next[n_idxs].type = LIR_T_I64;
+      elem_idxs = next;
+      n_elem_idxs = n_idxs + 1u;
+    }
+    uint32_t skip = LANG_IR_NO_INDEX;
+    if (state != NULL && state->elem != NULL) {
+      skip = fn_new_label(F);
+      if (emit_state_flag_read(F, state->elem, next, span) != 0) {
+        return 1;
+      }
+      size_t sjz = fn_emit(F, LIR_JZ, LIR_T_BOOL, span);
+      if (sjz == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[sjz].a = skip;
+    }
+    uint32_t tmp = 0;
+    if (fn_add_local(F, "$drop_elem", t->elem, &tmp) != 0) {
+      return 1;
+    }
+    size_t la = fn_emit(F, LIR_LOAD_LOCAL, type, span);
+    if (la == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[la].a = slot;
+    size_t lj = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, span);
+    if (lj == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[lj].a = idx;
+    if (fn_emit(F, LIR_ARRAY_GET, type, span) == SIZE_MAX) {
+      return 1;
+    }
+    size_t es = fn_emit(F, LIR_STORE_LOCAL, t->elem, span);
+    if (es == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[es].a = tmp;
+    if (fn_emit_destroy_state(F, tmp, t->elem,
+                              state != NULL ? state->elem : NULL, elem_idxs,
+                              n_elem_idxs, span, depth + 1u) != 0) {
+      return 1;
+    }
+    if (skip != LANG_IR_NO_INDEX) {
+      size_t sk = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, span);
+      if (sk == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[sk].a = skip;
+    }
+    size_t li2 = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, span);
+    if (li2 == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[li2].a = idx;
+    size_t one = fn_emit(F, LIR_PUSH_I64, LIR_T_I64, span);
+    if (one == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[one].i64 = 1;
+    if (fn_emit(F, LIR_ADD, LIR_T_I64, span) == SIZE_MAX) {
+      return 1;
+    }
+    size_t si = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, span);
+    if (si == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[si].a = idx;
+    size_t jm = fn_emit(F, LIR_JMP, LANG_IR_NO_INDEX, span);
+    if (jm == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[jm].a = loop;
+    size_t le = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, span);
+    if (le == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[le].a = done;
+    return 0;
+  }
+  return 0;
+}
+
+static int fn_emit_destroy_value(FnLower *F, uint32_t slot, uint32_t type,
+                                 LangSpan span, unsigned depth) {
+  return fn_emit_destroy_state(F, slot, type, NULL, NULL, 0u, span, depth);
+}
+
+static int fn_emit_drop_one(FnLower *F, const DropEntry *d, LangSpan span) {
+  if (d == NULL) {
+    return 0;
+  }
+  uint32_t slot = d->slot;
+  uint32_t type = d->type;
+  uint32_t flag = d->flag;
+  uint32_t end_label = fn_new_label(F);
+  size_t lf = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_BOOL, span);
+  if (lf == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[lf].a = flag;
+  size_t jz = fn_emit(F, LIR_JZ, LIR_T_BOOL, span);
+  if (jz == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[jz].a = end_label;
+  if (fn_set_flag(F, flag, 0, span) != 0) {
+    return 1;
+  }
+  if (d->guard_kind != 0u) {
+    size_t gv = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, span);
+    if (gv == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[gv].a = slot;
+    uint32_t p1[1] = {LIR_T_I64};
+    const char *sym = d->guard_kind == 1u ? "__lang_mutex_guard_drop"
+                                          : "__lang_rwlock_guard_drop";
+    if (ir_call_extern(F, sym, LIR_T_I64, p1, 1u, span) != 0) {
+      return 1;
+    }
+    if (fn_emit(F, LIR_POP, LANG_IR_NO_INDEX, span) == SIZE_MAX) {
+      return 1;
+    }
+  } else if (fn_emit_destroy_state(F, slot, type, d->state, NULL, 0u, span,
+                                   0u) != 0) {
+    return 1;
+  }
+  size_t le = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, span);
+  if (le == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[le].a = end_label;
+  return 0;
+}
+
+static int fn_mark_slot_moved(FnLower *F, uint32_t slot, LangSpan span) {
+  DropEntry *d = fn_find_drop_for_slot(F, slot);
+  if (d == NULL) {
+    return 0;
+  }
+  if (d->state != NULL) {
+    return emit_state_flag_set(F, d->state, NULL, 0, span);
+  }
+  return fn_set_flag(F, d->flag, 0, span);
+}
+
+#define LIR_MAX_FIELD_PATH 16u
+#define LIR_PATH_ARRAY_FLAG 0x80000000u
+#define LIR_PATH_IS_ARRAY(seg) (((seg) & LIR_PATH_ARRAY_FLAG) != 0u)
+#define LIR_PATH_ARRAY_INDEX(seg) ((seg) & ~LIR_PATH_ARRAY_FLAG)
+
+static int ir_field_index(const LangIrModule *m, uint32_t stype,
+                          const char *name);
+
+typedef struct FnFieldPathInfo {
+  uint32_t slot;
+  uint32_t path[LIR_MAX_FIELD_PATH];
+  size_t n;
+  int has_index;
+  int invalid_path;
+  int has_leaf_type;
+  uint32_t leaf_type;
+} FnFieldPathInfo;
+
+static int fn_collect_field_path(FnLower *F, const LangExpr *raw,
+                                 FnFieldPathInfo *out, int *out_found) {
+  memset(out, 0, sizeof(*out));
+  *out_found = 0;
+  const LangExpr *e = raw;
+  while (e != NULL && e->kind == LANG_EXPR_UNARY &&
+         (e->as.unary.op == LANG_UN_MOVE ||
+          e->as.unary.op == LANG_UN_MUT)) {
+    e = e->as.unary.operand;
+  }
+  if (e == NULL) {
+    return 0;
+  }
+  if (e->type != NULL &&
+      lower_type(F->L, e->type, &out->leaf_type) == 0) {
+    out->has_leaf_type = 1;
+  }
+  uint32_t rev[LIR_MAX_FIELD_PATH];
+  size_t n = 0;
+  int has_index = 0;
+  int invalid = 0;
+  const LangExpr *cur = e;
+  while (cur != NULL &&
+         (cur->kind == LANG_EXPR_FIELD || cur->kind == LANG_EXPR_INDEX)) {
+    if (cur->kind == LANG_EXPR_INDEX) {
+      has_index = 1;
+      const LangExpr *base = cur->as.index.base;
+      uint32_t atype = 0;
+      uint32_t seg = 0;
+      int konst = 0;
+      if (!invalid && base != NULL && base->type != NULL &&
+          lower_type(F->L, base->type, &atype) == 0 &&
+          atype < F->L->irm->n_types &&
+          F->L->irm->types[atype].kind == LIR_T_ARRAY &&
+          cur->as.index.index != NULL &&
+          cur->as.index.index->kind == LANG_EXPR_INT) {
+        uint64_t v = cur->as.index.index->as.int_lit.value;
+        if (F->L->irm->types[atype].len >= 0 &&
+            v < (uint64_t)F->L->irm->types[atype].len) {
+          seg = LIR_PATH_ARRAY_FLAG | (uint32_t)v;
+          konst = 1;
+        }
+      }
+      if (!konst || n >= LIR_MAX_FIELD_PATH) {
+        invalid = 1;
+        n = 0;
+      } else {
+        rev[n++] = seg;
+      }
+      cur = base;
+      continue;
+    }
+    const LangExpr *base = cur->as.field.base;
+    if (!invalid) {
+      uint32_t stype = 0;
+      if (base == NULL || base->type == NULL ||
+          lower_type(F->L, base->type, &stype) != 0 ||
+          stype >= F->L->irm->n_types ||
+          F->L->irm->types[stype].kind != LIR_T_STRUCT ||
+          n >= LIR_MAX_FIELD_PATH) {
+        invalid = 1;
+        n = 0;
+      } else {
+        int fi = ir_field_index(F->L->irm, stype, cur->as.field.field);
+        if (fi < 0) {
+          invalid = 1;
+          n = 0;
+        } else {
+          rev[n++] = (uint32_t)fi;
+        }
+      }
+    }
+    cur = base;
+  }
+  if (cur == NULL || cur->kind != LANG_EXPR_IDENT) {
+    return 0;
+  }
+  uint32_t slot = 0;
+  if (!fn_find_local(F, cur->as.ident.name, &slot)) {
+    return 0;
+  }
+  out->slot = slot;
+  out->has_index = has_index;
+  out->invalid_path = invalid;
+  if (!invalid) {
+    for (size_t i = 0; i < n; i++) {
+      out->path[i] = rev[n - 1u - i];
+    }
+    out->n = n;
+  }
+  *out_found = 1;
+  return 0;
+}
+
+static int fn_path_has_own_drop(FnLower *F, uint32_t root_type,
+                                const uint32_t *path, size_t len) {
+  if (find_drop_item_for_ir_type(F->L, root_type) != NULL) {
+    return 1;
+  }
+  uint32_t cur = root_type;
+  for (size_t i = 0; i < len; i++) {
+    uint32_t seg = path[i];
+    if (LIR_PATH_IS_ARRAY(seg)) {
+      if (cur >= F->L->irm->n_types ||
+          F->L->irm->types[cur].kind != LIR_T_ARRAY) {
+        return 1;
+      }
+      cur = F->L->irm->types[cur].elem;
+    } else {
+      if (cur >= F->L->irm->n_types ||
+          F->L->irm->types[cur].kind != LIR_T_STRUCT ||
+          seg >= F->L->irm->types[cur].n_fields) {
+        return 1;
+      }
+      cur = F->L->irm->types[cur].fields[seg].type;
+    }
+    if (i + 1u < len && find_drop_item_for_ir_type(F->L, cur) != NULL) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int fn_resolve_state_path(FnLower *F, const DropEntry *d,
+                                 const uint32_t *path, size_t len,
+                                 const DropFlagState **out_state,
+                                 DropIndex *idxs, uint32_t *out_nidxs) {
+  *out_state = NULL;
+  if (out_nidxs != NULL) {
+    *out_nidxs = 0;
+  }
+  if (d == NULL || d->state == NULL) {
+    return 0;
+  }
+  const DropFlagState *st = d->state;
+  uint32_t count = 0;
+  for (size_t i = 0; i < len; i++) {
+    uint32_t seg = path[i];
+    if (st->type >= F->L->irm->n_types) {
+      return 0;
+    }
+    const LangIrType *t = &F->L->irm->types[st->type];
+    if (LIR_PATH_IS_ARRAY(seg)) {
+      if (t->kind != LIR_T_ARRAY || st->elem == NULL ||
+          count >= LIR_MAX_DROP_DIMS) {
+        return 0;
+      }
+      idxs[count].is_const = 1;
+      idxs[count].value = (uint64_t)LIR_PATH_ARRAY_INDEX(seg);
+      idxs[count].slot = 0;
+      idxs[count].type = LIR_T_U64;
+      count++;
+      st = st->elem;
+    } else {
+      if (t->kind != LIR_T_STRUCT) {
+        return 0;
+      }
+      const DropFlagState *child = drop_state_field_child(st, seg);
+      if (child == NULL) {
+        return 0;
+      }
+      st = child;
+    }
+  }
+  if (st->n_dims != count) {
+    fn_issue(F, SIZE_MAX, "E0000", "drop flag path depth mismatch");
+    return 1;
+  }
+  *out_state = st;
+  if (out_nidxs != NULL) {
+    *out_nidxs = count;
+  }
+  return 0;
+}
+
+static int fn_mark_moved_expr(FnLower *F, const LangExpr *e, LangSpan span) {
+  if (e == NULL) {
+    return 0;
+  }
+  FnFieldPathInfo pi;
+  int found = 0;
+  if (fn_collect_field_path(F, e, &pi, &found) != 0) {
+    return 1;
+  }
+  if (!found) {
+    if (e != NULL &&
+        (e->kind == LANG_EXPR_FIELD || e->kind == LANG_EXPR_INDEX ||
+         (e->kind == LANG_EXPR_UNARY && e->as.unary.op == LANG_UN_MOVE &&
+          e->as.unary.operand != NULL &&
+          (e->as.unary.operand->kind == LANG_EXPR_FIELD ||
+           e->as.unary.operand->kind == LANG_EXPR_INDEX))) &&
+        pi.has_leaf_type && fn_type_needs_drop(F, pi.leaf_type)) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "cannot partially move a drop-typed field from a temporary or "
+               "non-local aggregate; bind it to a local first");
+      return 1;
+    }
+    return 0;
+  }
+  DropEntry *d = fn_find_drop_for_slot(F, pi.slot);
+  if (d == NULL) {
+    return 0;
+  }
+  if (pi.invalid_path) {
+    if (pi.has_leaf_type && fn_type_needs_drop(F, pi.leaf_type)) {
+      if (pi.has_index) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "moving an array element with a non-constant index is not "
+                 "supported; use a constant index");
+      } else {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "unsupported partial move path on drop-typed value");
+      }
+      return 1;
+    }
+    return 0;
+  }
+  if (pi.n == 0) {
+    return fn_mark_slot_moved(F, pi.slot, span);
+  }
+  if (fn_path_has_own_drop(F, d->type, pi.path, pi.n)) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "partial move from a drop-typed aggregate with its own drop "
+             "body is not supported; move the whole value");
+    return 1;
+  }
+  const DropFlagState *target = NULL;
+  DropIndex idxs[LIR_MAX_DROP_DIMS];
+  uint32_t n_idxs = 0;
+  if (fn_resolve_state_path(F, d, pi.path, pi.n, &target, idxs,
+                            &n_idxs) != 0) {
+    return 1;
+  }
+  if (target == NULL) {
+    if (pi.has_leaf_type && fn_type_needs_drop(F, pi.leaf_type)) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "missing drop flag for moved field");
+      return 1;
+    }
+    return 0;
+  }
+  return emit_state_flag_set(F, target, idxs, 0, span);
+}
+
+typedef struct MovePlaceSeg {
+  int is_index;
+  uint32_t field;
+  const LangExpr *idx_expr;
+} MovePlaceSeg;
+
+static int expr_has_dynamic_drop_index(FnLower *F, const LangExpr *raw,
+                                       int *out_has_dyn) {
+  *out_has_dyn = 0;
+  if (raw == NULL) {
+    return 0;
+  }
+  const LangExpr *e = raw;
+  while (e != NULL && e->kind == LANG_EXPR_UNARY &&
+         (e->as.unary.op == LANG_UN_MOVE ||
+          e->as.unary.op == LANG_UN_MUT)) {
+    e = e->as.unary.operand;
+  }
+  if (e == NULL || (e->kind != LANG_EXPR_FIELD &&
+                    e->kind != LANG_EXPR_INDEX)) {
+    return 0;
+  }
+  uint32_t t = 0;
+  if (e->type == NULL || lower_type(F->L, e->type, &t) != 0 ||
+      !fn_type_needs_drop(F, t)) {
+    return 0;
+  }
+  const LangExpr *cur = e;
+  int dyn = 0;
+  while (cur != NULL && (cur->kind == LANG_EXPR_FIELD ||
+                         cur->kind == LANG_EXPR_INDEX)) {
+    if (cur->kind == LANG_EXPR_INDEX) {
+      const LangExpr *ix = cur->as.index.index;
+      if (ix == NULL || ix->kind != LANG_EXPR_INT) {
+        dyn = 1;
+      }
+      cur = cur->as.index.base;
+    } else {
+      cur = cur->as.field.base;
+    }
+  }
+  if (cur == NULL || cur->kind != LANG_EXPR_IDENT) {
+    return 0;
+  }
+  uint32_t slot = 0;
+  if (!fn_find_local(F, cur->as.ident.name, &slot)) {
+    return 0;
+  }
+  *out_has_dyn = dyn;
+  return 1;
+}
+
+static int fn_lower_dynamic_move(FnLower *F, const LangExpr *raw,
+                                 LangSpan span) {
+  const LangExpr *e = raw;
+  while (e != NULL && e->kind == LANG_EXPR_UNARY &&
+         (e->as.unary.op == LANG_UN_MOVE ||
+          e->as.unary.op == LANG_UN_MUT)) {
+    e = e->as.unary.operand;
+  }
+  if (e == NULL) {
+    return 0;
+  }
+  MovePlaceSeg rev[LIR_MAX_FIELD_PATH];
+  size_t nrev = 0;
+  const LangExpr *cur = e;
+  while (cur != NULL && (cur->kind == LANG_EXPR_FIELD ||
+                         cur->kind == LANG_EXPR_INDEX)) {
+    if (nrev >= LIR_MAX_FIELD_PATH) {
+      fn_issue(F, SIZE_MAX, "E0200", "move place path too deep");
+      return 1;
+    }
+    MovePlaceSeg *sg = &rev[nrev++];
+    memset(sg, 0, sizeof(*sg));
+    if (cur->kind == LANG_EXPR_INDEX) {
+      sg->is_index = 1;
+      sg->idx_expr = cur->as.index.index;
+      cur = cur->as.index.base;
+    } else {
+      const LangExpr *base = cur->as.field.base;
+      uint32_t stype = 0;
+      if (base == NULL || base->type == NULL ||
+          lower_type(F->L, base->type, &stype) != 0 ||
+          stype >= F->L->irm->n_types ||
+          F->L->irm->types[stype].kind != LIR_T_STRUCT) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "field access on non-struct value");
+        return 1;
+      }
+      int fi = ir_field_index(F->L->irm, stype, cur->as.field.field);
+      if (fi < 0) {
+        fn_issue(F, SIZE_MAX, "E0100", "struct has no field '%s'",
+                 cur->as.field.field);
+        return 1;
+      }
+      sg->field = (uint32_t)fi;
+      cur = base;
+    }
+  }
+  if (cur == NULL || cur->kind != LANG_EXPR_IDENT) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "moving an array element requires a local aggregate root");
+    return 1;
+  }
+  uint32_t slot = 0;
+  if (!fn_find_local(F, cur->as.ident.name, &slot)) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "cannot partially move a drop-typed field from a temporary or "
+             "non-local aggregate; bind it to a local first");
+    return 1;
+  }
+  uint32_t cur_type = F->fn->locals[slot].type;
+  DropEntry *d = fn_find_drop_for_slot(F, slot);
+  const DropFlagState *st = d != NULL ? d->state : NULL;
+  DropIndex idxs[LIR_MAX_DROP_DIMS];
+  uint32_t n_idxs = 0;
+  size_t li = fn_emit(F, LIR_LOAD_LOCAL, cur_type, span);
+  if (li == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[li].a = slot;
+  for (size_t i = nrev; i > 0; i--) {
+    const MovePlaceSeg *sg = &rev[i - 1u];
+    if (cur_type >= F->L->irm->n_types) {
+      fn_issue(F, SIZE_MAX, "E0000", "invalid move place type");
+      return 1;
+    }
+    const LangIrType *t = &F->L->irm->types[cur_type];
+    if (sg->is_index) {
+      if (t->kind != LIR_T_ARRAY) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "indexed element move requires an array");
+        return 1;
+      }
+      if (sg->idx_expr == NULL) {
+        fn_issue(F, SIZE_MAX, "E0000", "missing array index expression");
+        return 1;
+      }
+      uint32_t it = 0;
+      if (lower_expr_type(F, sg->idx_expr, &it) != 0 ||
+          !lang_ir_type_is_integer(F->L->irm, it)) {
+        fn_issue(F, SIZE_MAX, "E0200", "array index must be an integer");
+        return 1;
+      }
+      char nm[32];
+      (void)snprintf(nm, sizeof(nm), "$midx%zu", i);
+      uint32_t idx_slot = 0;
+      if (fn_add_local(F, nm, it, &idx_slot) != 0) {
+        return 1;
+      }
+      if (lower_expr(F, sg->idx_expr) != 0) {
+        return 1;
+      }
+      size_t sti = fn_emit(F, LIR_STORE_LOCAL, it, sg->idx_expr->span);
+      if (sti == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[sti].a = idx_slot;
+      size_t lj = fn_emit(F, LIR_LOAD_LOCAL, it, sg->idx_expr->span);
+      if (lj == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[lj].a = idx_slot;
+      if (fn_emit(F, LIR_ARRAY_GET, cur_type, span) == SIZE_MAX) {
+        return 1;
+      }
+      if (st != NULL) {
+        const LangIrType *stt = &F->L->irm->types[st->type];
+        if (stt->kind == LIR_T_ARRAY && st->elem != NULL &&
+            n_idxs < LIR_MAX_DROP_DIMS) {
+          idxs[n_idxs].is_const = 0;
+          idxs[n_idxs].value = 0;
+          idxs[n_idxs].slot = idx_slot;
+          idxs[n_idxs].type = it;
+          n_idxs++;
+          st = st->elem;
+        } else {
+          st = NULL;
+        }
+      }
+      cur_type = t->elem;
+    } else {
+      if (t->kind != LIR_T_STRUCT || sg->field >= t->n_fields) {
+        fn_issue(F, SIZE_MAX, "E0200", "field access on non-struct value");
+        return 1;
+      }
+      size_t gi = fn_emit(F, LIR_STRUCT_GET, cur_type, span);
+      if (gi == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[gi].a = sg->field;
+      if (st != NULL) {
+        const LangIrType *stt = &F->L->irm->types[st->type];
+        if (stt->kind == LIR_T_STRUCT) {
+          st = drop_state_field_child(st, sg->field);
+        } else {
+          st = NULL;
+        }
+      }
+      cur_type = t->fields[sg->field].type;
+    }
+  }
+  if (fn_type_needs_drop(F, cur_type)) {
+    if (st == NULL || st->n_dims != n_idxs) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "missing drop flag for moved array element");
+      return 1;
+    }
+    if (emit_state_flag_set(F, st, idxs, 0, span) != 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int lower_expr_implicit_move(FnLower *F, const LangExpr *e) {
+  if (e == NULL) {
+    return lower_expr(F, e);
+  }
+  int has_dyn = 0;
+  if ((e->kind == LANG_EXPR_FIELD || e->kind == LANG_EXPR_INDEX) &&
+      expr_has_dynamic_drop_index(F, e, &has_dyn) && has_dyn) {
+    return fn_lower_dynamic_move(F, e, e->span);
+  }
+  if (lower_expr(F, e) != 0) {
+    return 1;
+  }
+  if (e->kind == LANG_EXPR_IDENT) {
+    return fn_mark_moved_expr(F, e, e->span);
+  }
+  if (e->kind == LANG_EXPR_FIELD || e->kind == LANG_EXPR_INDEX) {
+    uint32_t t = 0;
+    if (e->type != NULL && lower_type(F->L, e->type, &t) == 0 &&
+        fn_type_needs_drop(F, t)) {
+      return fn_mark_moved_expr(F, e, e->span);
+    }
+  }
+  return 0;
+}
+
+/* True when evaluating `e` produces an owned temporary value rather than a
+ * place (local/field/index/dereference) or an assignment result. */
+static int expr_is_temp_value(const LangExpr *e) {
+  if (e == NULL) {
+    return 0;
+  }
+  switch (e->kind) {
+    case LANG_EXPR_IDENT:
+    case LANG_EXPR_FIELD:
+    case LANG_EXPR_INDEX:
+    case LANG_EXPR_ASSIGN:
+      return 0;
+    case LANG_EXPR_UNARY:
+      return e->as.unary.op == LANG_UN_DEREF ? 0 : 1;
+    default:
+      return 1;
+  }
+}
+
 static int fn_emit_drops_from(FnLower *F, size_t lower_bound) {
   for (size_t i = F->n_drops; i > lower_bound; i--) {
-    if (fn_emit_drop_one(F, &F->drops[i - 1u], F->drops[i - 1u].drop->span) !=
+    if (fn_emit_drop_one(F, &F->drops[i - 1u], F->drops[i - 1u].span) !=
         0) {
       return 1;
     }
@@ -2992,7 +5218,7 @@ static int fn_emit_drops_exiting_depth(FnLower *F, size_t keep_depth) {
     if (F->drops[i - 1u].scope_depth <= keep_depth) {
       continue;
     }
-    if (fn_emit_drop_one(F, &F->drops[i - 1u], F->drops[i - 1u].drop->span) !=
+    if (fn_emit_drop_one(F, &F->drops[i - 1u], F->drops[i - 1u].span) !=
         0) {
       return 1;
     }
@@ -3040,6 +5266,25 @@ static int fn_enter_loop(FnLower *F, uint32_t break_label,
 
 static int lower_expr_type(FnLower *F, const LangExpr *e, uint32_t *out) {
   return lower_type(F->L, e->type, out);
+}
+
+/* Clear a function's local-view liveness token before a return so any view
+ * whose origin is this frame traps when used after the frame is gone. */
+static int fn_emit_view_token_clear(FnLower *F, LangSpan span) {
+  if (!F->has_view_token) {
+    return 0;
+  }
+  size_t zi = fn_emit(F, LIR_PUSH_I64, LIR_T_I64, span);
+  if (zi == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[zi].i64 = 0;
+  size_t si = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, span);
+  if (si == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[si].a = F->view_token_slot;
+  return 0;
 }
 
 static int emit_int_push(FnLower *F, uint32_t ptype, uint64_t value,
@@ -3132,6 +5377,18 @@ static int emit_zero_value(FnLower *F, uint32_t ptype, LangSpan span) {
           idx = fn_emit(F, LIR_STRUCT_NEW, ptype, span);
           if (idx != SIZE_MAX) {
             F->fn->instrs[idx].a = (uint32_t)ti->n_fields;
+          }
+          return idx == SIZE_MAX ? 1 : 0;
+        }
+        if (ti->kind == LIR_T_ARRAY && ti->len >= 0) {
+          for (int64_t ei = 0; ei < ti->len; ei++) {
+            if (emit_zero_value(F, ti->elem, span) != 0) {
+              return 1;
+            }
+          }
+          idx = fn_emit(F, LIR_ARRAY_NEW, ptype, span);
+          if (idx != SIZE_MAX) {
+            F->fn->instrs[idx].a = (uint32_t)ti->len;
           }
           return idx == SIZE_MAX ? 1 : 0;
         }
@@ -3312,7 +5569,8 @@ static int fn_emit_contract_exit(FnLower *F, uint32_t rt, LangSpan span) {
   return 0;
 }
 
-static int lower_ident_load(FnLower *F, const char *name, LangSpan span) {
+static int lower_ident_load(FnLower *F, const char *name,
+                            const LangType *value_type, LangSpan span) {
   uint32_t slot = 0;
   if (fn_find_local(F, name, &slot)) {
     uint32_t t = F->fn->locals[slot].type;
@@ -3343,6 +5601,42 @@ static int lower_ident_load(FnLower *F, const char *name, LangSpan span) {
     F->skip_locals--;
     F->const_depth--;
     return rc;
+  }
+  const LangItem *fi = mod_find_item(F->L->mod, LANG_ITEM_FN, name);
+  if (fi != NULL) {
+    if (fi->n_generics > 0) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "generic function '%s' cannot be used as a function value",
+               name);
+      return 1;
+    }
+    if (value_type == NULL || value_type->kind != LANG_TYPE_FN) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "function '%s' used as a value requires a function type",
+               name);
+      return 1;
+    }
+    uint32_t fidx = 0;
+    if (!find_func_index(F->L, name, &fidx)) {
+      fn_issue(F, SIZE_MAX, "E0100", "unresolved function '%s'", name);
+      return 1;
+    }
+    uint32_t ftype = 0;
+    if (lower_type(F->L, value_type, &ftype) != 0) {
+      return 1;
+    }
+    size_t idx = fn_emit(F, LIR_FN_ADDR, ftype, span);
+    if (idx != SIZE_MAX) {
+      F->fn->instrs[idx].a = fidx;
+    }
+    return idx == SIZE_MAX ? 1 : 0;
+  }
+  const LangItem *ex = mod_find_item(F->L->mod, LANG_ITEM_EXTERN, name);
+  if (ex != NULL) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "extern function '%s' cannot be used as a function value",
+             name);
+    return 1;
   }
   fn_issue(F, SIZE_MAX, "E0100", "unresolved name '%s'", name);
   return 1;
@@ -3885,10 +6179,18 @@ static int scan_collect_spawns_expr(const LangExpr *e, const LangExpr ***arr,
       if (scan_push_spawn(e, arr, n, cap) != 0) {
         return 1;
       }
+      if (scan_collect_spawns_expr(e->as.spawn.delay, arr, n, cap) != 0) {
+        return 1;
+      }
       if (e->as.spawn.call != NULL) {
         return scan_collect_spawns_expr(e->as.spawn.call, arr, n, cap);
       }
       return 0;
+    case LANG_EXPR_TIMER:
+      if (scan_push_spawn(e, arr, n, cap) != 0) {
+        return 1;
+      }
+      return scan_collect_spawns_expr(e->as.timer.call, arr, n, cap);
     case LANG_EXPR_UNARY:
       return scan_collect_spawns_expr(e->as.unary.operand, arr, n, cap);
     case LANG_EXPR_BINARY:
@@ -3918,6 +6220,13 @@ static int scan_collect_spawns_expr(const LangExpr *e, const LangExpr ***arr,
     case LANG_EXPR_ARRAY:
       for (size_t i = 0; i < e->as.array.count; i++) {
         if (scan_collect_spawns_expr(e->as.array.elems[i], arr, n, cap) != 0) {
+          return 1;
+        }
+      }
+      return 0;
+    case LANG_EXPR_TUPLE:
+      for (size_t i = 0; i < e->as.tuple.count; i++) {
+        if (scan_collect_spawns_expr(e->as.tuple.elems[i], arr, n, cap) != 0) {
           return 1;
         }
       }
@@ -3966,19 +6275,26 @@ static int fn_emit_scope_joins(FnLower *F, ScopeCtx *sc) {
       return 1;
     }
     F->fn->instrs[ld2].a = site->slot;
-    uint32_t boxp[2] = {LIR_T_I64, LIR_T_I64};
-    size_t zi = fn_emit(F, LIR_PUSH_I64, LIR_T_I64, (LangSpan){0});
-    if (zi == SIZE_MAX) {
-      return 1;
-    }
-    F->fn->instrs[zi].i64 = 0;
-    if (ir_call_extern(F, "__lang_box_get", LIR_T_I64, boxp, 2u,
-                       (LangSpan){0}) != 0) {
-      return 1;
-    }
-    if (ir_call_extern(F, "lang_rt_task_join", LIR_T_I64, params, 1u,
-                       (LangSpan){0}) != 0) {
-      return 1;
+    if (site->kind == 1) {
+      if (ir_call_extern(F, "__lang_timer_scope_close", LIR_T_I64, params,
+                         1u, (LangSpan){0}) != 0) {
+        return 1;
+      }
+    } else {
+      uint32_t boxp[2] = {LIR_T_I64, LIR_T_I64};
+      size_t zi = fn_emit(F, LIR_PUSH_I64, LIR_T_I64, (LangSpan){0});
+      if (zi == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[zi].i64 = 0;
+      if (ir_call_extern(F, "__lang_box_get", LIR_T_I64, boxp, 2u,
+                         (LangSpan){0}) != 0) {
+        return 1;
+      }
+      if (ir_call_extern(F, "lang_rt_task_join", LIR_T_I64, params, 1u,
+                         (LangSpan){0}) != 0) {
+        return 1;
+      }
     }
     if (fn_emit(F, LIR_POP, LANG_IR_NO_INDEX, (LangSpan){0}) == SIZE_MAX) {
       return 1;
@@ -4042,7 +6358,8 @@ static int lower_scope_stmt(FnLower *F, const LangStmt *st) {
       free(spawns);
       return 1;
     }
-    sc->sites[i].spawn_expr = spawns[i];
+    sc->sites[i].expr = spawns[i];
+    sc->sites[i].kind = spawns[i]->kind == LANG_EXPR_TIMER ? 1 : 0;
     sc->sites[i].slot = slot;
     sc->sites[i].scratch = scratch;
     sc->n_sites = i + 1u;
@@ -4237,6 +6554,271 @@ static int make_spawn_thunk(FnLower *F, uint32_t target_idx, size_t nargs,
   return T.failed ? 1 : 0;
 }
 
+static int timer_ensure_externs(FnLower *F) {
+  uint32_t p1[1] = {LIR_T_I64};
+  uint32_t p2[2] = {LIR_T_I64, LIR_T_I64};
+  uint32_t p3[3] = {LIR_T_I64, LIR_T_I64, LIR_T_I64};
+  uint32_t t2[2] = {LIR_T_U64, LIR_T_U64};
+  uint32_t idx = 0;
+  if (ir_ensure_extern(F, "__lang_box_new", LIR_T_I64, p1, 1u, &idx) != 0 ||
+      ir_ensure_extern(F, "__lang_box_get", LIR_T_I64, p2, 2u, &idx) != 0 ||
+      ir_ensure_extern(F, "__lang_box_set", LIR_T_I64, p3, 3u, &idx) != 0 ||
+      ir_ensure_extern(F, "__lang_timer_create", LIR_T_I64, t2, 2u, &idx) !=
+          0) {
+    return 1;
+  }
+  return 0;
+}
+
+/* Build a synthetic thunk `void thunk(void *box)` that unpacks boxed timer
+ * callback arguments (slots 0..n-1), invokes the target, and returns. */
+static int make_timer_thunk(FnLower *F, uint32_t target_idx, size_t nargs,
+                            LangSpan span, uint32_t *out_idx) {
+  LangIrModule *m = F->L->irm;
+  uint32_t target_ret = m->funcs[target_idx].ret_type;
+  if (ir_grow_funcs(F->L, F, 1u) != 0) {
+    return 1;
+  }
+  uint32_t tidx = (uint32_t)m->n_funcs;
+  char nm[64];
+  (void)snprintf(nm, sizeof(nm), "__lang_timer_thunk_%u", (unsigned)tidx);
+  LangIrFunction *tf = &m->funcs[m->n_funcs];
+  memset(tf, 0, sizeof(*tf));
+  tf->name = ir_strdup(nm);
+  if (tf->name == NULL) {
+    fn_issue(F, SIZE_MAX, "E0000", "out of memory adding timer thunk");
+    return 1;
+  }
+  tf->is_extern = 0;
+  tf->ret_type = LIR_T_VOID;
+  tf->decl_line = span.line;
+  tf->n_params = 1;
+  tf->param_types = (uint32_t *)calloc(1, sizeof(uint32_t));
+  tf->locals = (LangIrLocal *)calloc(1, sizeof(LangIrLocal));
+  if (tf->param_types == NULL || tf->locals == NULL) {
+    free(tf->name);
+    free(tf->param_types);
+    free(tf->locals);
+    memset(tf, 0, sizeof(*tf));
+    fn_issue(F, SIZE_MAX, "E0000", "out of memory adding timer thunk");
+    return 1;
+  }
+  tf->param_types[0] = LIR_T_I64;
+  tf->locals[0].name = ir_strdup("$box");
+  tf->locals[0].type = LIR_T_I64;
+  tf->n_locals = 1;
+  if (tf->locals[0].name == NULL) {
+    free(tf->name);
+    free(tf->param_types);
+    free(tf->locals);
+    memset(tf, 0, sizeof(*tf));
+    fn_issue(F, SIZE_MAX, "E0000", "out of memory adding timer thunk");
+    return 1;
+  }
+  m->n_funcs++;
+  *out_idx = tidx;
+  FnLower T;
+  memset(&T, 0, sizeof(T));
+  T.L = F->L;
+  T.fn = tf;
+  T.fidx = tidx;
+  uint32_t boxp[2] = {LIR_T_I64, LIR_T_I64};
+  for (size_t i = 0; i < nargs; i++) {
+    size_t ld = fn_emit(&T, LIR_LOAD_LOCAL, LIR_T_I64, span);
+    if (ld == SIZE_MAX) {
+      return 1;
+    }
+    T.fn->instrs[ld].a = 0;
+    size_t zi = fn_emit(&T, LIR_PUSH_I64, LIR_T_I64, span);
+    if (zi == SIZE_MAX) {
+      return 1;
+    }
+    T.fn->instrs[zi].i64 = (int64_t)i;
+    if (ir_call_extern(&T, "__lang_box_get", LIR_T_I64, boxp, 2u, span) !=
+        0) {
+      return 1;
+    }
+    uint32_t pt = m->funcs[target_idx].param_types[i];
+    if (ir_cast_ir(&T, LIR_T_I64, pt, LANG_TYPE_I64,
+                   ir_kind_for_ir(m, pt), span) != 0) {
+      return 1;
+    }
+  }
+  size_t ci = fn_emit(&T, LIR_CALL, target_ret, span);
+  if (ci == SIZE_MAX) {
+    return 1;
+  }
+  T.fn->instrs[ci].a = target_idx;
+  T.fn->instrs[ci].b = (uint32_t)nargs;
+  if (target_ret != LIR_T_VOID) {
+    if (fn_emit(&T, LIR_POP, LANG_IR_NO_INDEX, span) == SIZE_MAX) {
+      return 1;
+    }
+  }
+  if (fn_emit(&T, LIR_RET, LIR_T_VOID, span) == SIZE_MAX) {
+    return 1;
+  }
+  return T.failed ? 1 : 0;
+}
+
+static int lower_timer_expr(FnLower *F, const LangExpr *e) {
+  const LangExpr *call = e->as.timer.call;
+  const char *fname = call->as.call.callee->as.ident.name;
+  uint32_t fidx = 0;
+  if (!find_func_index(F->L, fname, &fidx)) {
+    fn_issue(F, SIZE_MAX, "E0100", "undefined timer target '%s'", fname);
+    return 1;
+  }
+  if (F->L->irm->funcs[fidx].is_extern) {
+    fn_issue(F, SIZE_MAX, "E0200", "timer target '%s' must have a body",
+             fname);
+    return 1;
+  }
+  size_t nargs = call->as.call.n_args;
+  if (nargs > 6u) {
+    fn_issue(F, SIZE_MAX, "E0201", "timer supports at most 6 arguments");
+    return 1;
+  }
+  if (timer_ensure_externs(F) != 0) {
+    return 1;
+  }
+  uint32_t thunk_idx = 0;
+  if (make_timer_thunk(F, fidx, nargs, e->span, &thunk_idx) != 0) {
+    return 1;
+  }
+  uint32_t box_slot = 0;
+  if (fn_add_local(F, "$timer_box", LIR_T_I64, &box_slot) != 0) {
+    return 1;
+  }
+  uint32_t p1[1] = {LIR_T_I64};
+  uint32_t p3[3] = {LIR_T_I64, LIR_T_I64, LIR_T_I64};
+  uint32_t t2[2] = {LIR_T_U64, LIR_T_U64};
+  size_t zcnt = fn_emit(F, LIR_PUSH_I64, LIR_T_I64, e->span);
+  if (zcnt == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[zcnt].i64 = (int64_t)nargs;
+  if (ir_call_extern(F, "__lang_box_new", LIR_T_I64, p1, 1u, e->span) != 0) {
+    return 1;
+  }
+  size_t stb = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, e->span);
+  if (stb == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[stb].a = box_slot;
+  for (size_t ai = 0; ai < nargs; ai++) {
+    size_t lb = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, e->span);
+    if (lb == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[lb].a = box_slot;
+    size_t zi = fn_emit(F, LIR_PUSH_I64, LIR_T_I64, e->span);
+    if (zi == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[zi].i64 = (int64_t)ai;
+    if (ir_lower_arg_ir(F, call->as.call.args[ai], LIR_T_I64,
+                        LANG_TYPE_I64) != 0) {
+      return 1;
+    }
+    if (ir_call_extern(F, "__lang_box_set", LIR_T_I64, p3, 3u, e->span) != 0) {
+      return 1;
+    }
+    if (fn_emit(F, LIR_POP, LANG_IR_NO_INDEX, e->span) == SIZE_MAX) {
+      return 1;
+    }
+  }
+  size_t fa = fn_emit(F, LIR_FN_ADDR, LIR_T_U64, e->span);
+  if (fa == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[fa].a = thunk_idx;
+  size_t lb = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, e->span);
+  if (lb == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[lb].a = box_slot;
+  if (ir_cast_ir(F, LIR_T_I64, LIR_T_U64, LANG_TYPE_I64, LANG_TYPE_U64,
+                 e->span) != 0) {
+    return 1;
+  }
+  if (ir_call_extern(F, "__lang_timer_create", LIR_T_I64, t2, 2u, e->span) !=
+      0) {
+    return 1;
+  }
+  /* Structured scope ownership: remember the timer handle in the innermost
+   * scope slot for this timer site, closing any previous timer from a
+   * repeated execution of the same site before overwriting it. */
+  if (F->n_scopes > 0) {
+    ScopeCtx *sc = &F->scopes[F->n_scopes - 1u];
+    ScopeSite *site = NULL;
+    for (size_t i = 0; i < sc->n_sites; i++) {
+      if (sc->sites[i].kind == 1 && sc->sites[i].expr == e) {
+        site = &sc->sites[i];
+        break;
+      }
+    }
+    if (site != NULL) {
+      uint32_t params1[1] = {LIR_T_I64};
+      if (fn_emit(F, LIR_DUP, LIR_T_I64, e->span) == SIZE_MAX) {
+        return 1;
+      }
+      size_t st = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, e->span);
+      if (st == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[st].a = site->scratch;
+      uint32_t skip = fn_new_label(F);
+      size_t lo = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, e->span);
+      if (lo == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[lo].a = site->slot;
+      size_t z0 = fn_emit(F, LIR_PUSH_I64, LIR_T_I64, e->span);
+      if (z0 == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[z0].i64 = 0;
+      if (fn_emit(F, LIR_EQ, LIR_T_I64, e->span) == SIZE_MAX) {
+        return 1;
+      }
+      size_t jz = fn_emit(F, LIR_JNZ, LIR_T_BOOL, e->span);
+      if (jz == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[jz].a = skip;
+      size_t lo2 = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, e->span);
+      if (lo2 == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[lo2].a = site->slot;
+      if (ir_call_extern(F, "__lang_timer_scope_close", LIR_T_I64, params1,
+                         1u, e->span) != 0) {
+        return 1;
+      }
+      if (fn_emit(F, LIR_POP, LANG_IR_NO_INDEX, e->span) == SIZE_MAX) {
+        return 1;
+      }
+      size_t lsk = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, e->span);
+      if (lsk == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[lsk].a = skip;
+      size_t ls = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, e->span);
+      if (ls == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[ls].a = site->scratch;
+      size_t ss = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, e->span);
+      if (ss == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[ss].a = site->slot;
+    }
+  }
+  return 0;
+}
+
 static int lower_spawn_expr(FnLower *F, const LangExpr *e) {
   const LangExpr *call = e->as.spawn.call;
   const char *fname = call->as.call.callee->as.ident.name;
@@ -4268,12 +6850,27 @@ static int lower_spawn_expr(FnLower *F, const LangExpr *e) {
   uint32_t box_slot = 0;
   uint32_t h_slot = 0;
   uint32_t ch_slot = 0;
+  uint32_t delay_slot = 0;
+  int delayed = e->as.spawn.delay != NULL;
   if (fn_add_local(F, "$spawn_box", LIR_T_I64, &box_slot) != 0 ||
       fn_add_local(F, "$spawn_handle", LIR_T_I64, &h_slot) != 0) {
     return 1;
   }
   if (transfer && fn_add_local(F, "$spawn_chan", LIR_T_I64, &ch_slot) != 0) {
     return 1;
+  }
+  if (delayed) {
+    if (fn_add_local(F, "$spawn_delay", LIR_T_I64, &delay_slot) != 0) {
+      return 1;
+    }
+    if (ir_lower_arg_ir(F, e->as.spawn.delay, LIR_T_I64, LANG_TYPE_I64) != 0) {
+      return 1;
+    }
+    size_t sd = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, e->span);
+    if (sd == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[sd].a = delay_slot;
   }
   uint32_t p1[1] = {LIR_T_I64};
   uint32_t p2[2] = {LIR_T_I64, LIR_T_I64};
@@ -4393,8 +6990,19 @@ static int lower_spawn_expr(FnLower *F, const LangExpr *e) {
                  e->span) != 0) {
     return 1;
   }
-  if (ir_call_extern(F, "lang_rt_task_spawn", LIR_T_I64, u2, 2u, e->span) !=
-      0) {
+  if (delayed) {
+    uint32_t sdparams[3] = {LIR_T_U64, LIR_T_U64, LIR_T_I64};
+    size_t ld = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, e->span);
+    if (ld == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[ld].a = delay_slot;
+    if (ir_call_extern(F, "__lang_task_spawn_delayed", LIR_T_I64, sdparams,
+                       3u, e->span) != 0) {
+      return 1;
+    }
+  } else if (ir_call_extern(F, "lang_rt_task_spawn", LIR_T_I64, u2, 2u,
+                            e->span) != 0) {
     return 1;
   }
   size_t sth = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, e->span);
@@ -4437,7 +7045,7 @@ static int lower_spawn_expr(FnLower *F, const LangExpr *e) {
     ScopeCtx *sc = &F->scopes[F->n_scopes - 1u];
     ScopeSite *site = NULL;
     for (size_t i = 0; i < sc->n_sites; i++) {
-      if (sc->sites[i].spawn_expr == e) {
+      if (sc->sites[i].kind == 0 && sc->sites[i].expr == e) {
         site = &sc->sites[i];
         break;
       }
@@ -4652,6 +7260,214 @@ static int ir_lower_task_join_value(FnLower *F, const LangExpr *e,
   return 0;
 }
 
+static int ir_lower_lock_new(FnLower *F, const LangExpr *e,
+                             const char *sym) {
+  uint32_t p2[2] = {LIR_T_U64, LIR_T_I64};
+  uint32_t init_slot = 0;
+  if (e->as.call.n_args == 1) {
+    if (fn_add_local(F, "$lock_init", LIR_T_I64, &init_slot) != 0) {
+      return 1;
+    }
+    if (ir_lower_arg_ir(F, e->as.call.args[0], LIR_T_I64, LANG_TYPE_I64) !=
+        0) {
+      return 1;
+    }
+    size_t st = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, e->span);
+    if (st == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[st].a = init_slot;
+  }
+  size_t sz = fn_emit(F, LIR_PUSH_U64, LIR_T_U64, e->span);
+  if (sz == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[sz].u64 = 8;
+  if (e->as.call.n_args == 1) {
+    size_t ad = fn_emit(F, LIR_LADDR_LOCAL, LIR_T_I64, e->span);
+    if (ad == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[ad].a = init_slot;
+  } else {
+    size_t z = fn_emit(F, LIR_PUSH_I64, LIR_T_I64, e->span);
+    if (z == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[z].i64 = 0;
+  }
+  return ir_call_extern(F, sym, LIR_T_I64, p2, 2u, e->span);
+}
+
+static int ir_lower_lock_get(FnLower *F, const LangExpr *e,
+                             const char *sym, int guard) {
+  const LangExpr *out = e->as.call.args[1];
+  if (out->kind != LANG_EXPR_IDENT) {
+    fn_issue(F, SIZE_MAX, "E0200", "lock output must be a variable");
+    return 1;
+  }
+  uint32_t target_slot = 0;
+  if (!ir_find_local_slot(F, out->as.ident.name, &target_slot)) {
+    fn_issue(F, SIZE_MAX, "E0200", "lock output variable '%s' is not a local",
+             out->as.ident.name);
+    return 1;
+  }
+  LangType *elem = out->type;
+  uint32_t elem_ir = 0;
+  if (elem == NULL || lower_type(F->L, elem, &elem_ir) != 0) {
+    fn_issue(F, SIZE_MAX, "E0200", "lock output has unknown type");
+    return 1;
+  }
+  uint32_t val_slot = 0;
+  uint32_t ok_slot = 0;
+  if (fn_add_local(F, "$lock_value", LIR_T_I64, &val_slot) != 0 ||
+      fn_add_local(F, "$lock_ok", LIR_T_BOOL, &ok_slot) != 0) {
+    return 1;
+  }
+  uint32_t handle_slot = 0;
+  if (fn_add_local(F, "$lock_handle", LIR_T_I64, &handle_slot) != 0) {
+    return 1;
+  }
+  if (ir_lower_arg_ir(F, e->as.call.args[0], LIR_T_I64, LANG_TYPE_I64) != 0) {
+    return 1;
+  }
+  size_t sh = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, e->span);
+  if (sh == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[sh].a = handle_slot;
+  size_t z = fn_emit(F, LIR_PUSH_I64, LIR_T_I64, e->span);
+  if (z == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[z].i64 = 0;
+  size_t sv = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, e->span);
+  if (sv == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[sv].a = val_slot;
+  size_t lh = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, e->span);
+  if (lh == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[lh].a = handle_slot;
+  size_t av = fn_emit(F, LIR_LADDR_LOCAL, LIR_T_I64, e->span);
+  if (av == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[av].a = val_slot;
+  if (guard) {
+    uint32_t p2[2] = {LIR_T_I64, LIR_T_I64};
+    if (ir_call_extern(F, sym, LIR_T_I64, p2, 2u, e->span) != 0) {
+      return 1;
+    }
+  } else {
+    size_t sz = fn_emit(F, LIR_PUSH_U64, LIR_T_U64, e->span);
+    if (sz == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[sz].u64 = 8;
+    uint32_t p3[3] = {LIR_T_I64, LIR_T_I64, LIR_T_U64};
+    if (ir_call_extern(F, sym, LIR_T_I64, p3, 3u, e->span) != 0) {
+      return 1;
+    }
+  }
+  if (ir_emit_status_bool(F, e->span) != 0) {
+    return 1;
+  }
+  if (fn_emit(F, LIR_DUP, LIR_T_BOOL, e->span) == SIZE_MAX) {
+    return 1;
+  }
+  size_t so = fn_emit(F, LIR_STORE_LOCAL, LIR_T_BOOL, e->span);
+  if (so == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[so].a = ok_slot;
+  uint32_t skip = fn_new_label(F);
+  size_t jz = fn_emit(F, LIR_JZ, LIR_T_BOOL, e->span);
+  if (jz == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[jz].a = skip;
+  size_t lv = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, e->span);
+  if (lv == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[lv].a = val_slot;
+  if (ir_cast_i64_to(F, elem, elem_ir, e->span) != 0) {
+    return 1;
+  }
+  size_t st = fn_emit(F, LIR_STORE_LOCAL, elem_ir, e->span);
+  if (st == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[st].a = target_slot;
+  size_t lsk = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, e->span);
+  if (lsk == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[lsk].a = skip;
+  size_t lo = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_BOOL, e->span);
+  if (lo == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[lo].a = ok_slot;
+  return 0;
+}
+
+static int ir_lower_lock_set(FnLower *F, const LangExpr *e,
+                             const char *sym, int guard) {
+  uint32_t handle_slot = 0;
+  uint32_t val_slot = 0;
+  if (fn_add_local(F, "$lock_handle", LIR_T_I64, &handle_slot) != 0 ||
+      fn_add_local(F, "$lock_value", LIR_T_I64, &val_slot) != 0) {
+    return 1;
+  }
+  if (ir_lower_arg_ir(F, e->as.call.args[0], LIR_T_I64, LANG_TYPE_I64) != 0) {
+    return 1;
+  }
+  size_t sh = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, e->span);
+  if (sh == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[sh].a = handle_slot;
+  if (ir_lower_arg_ir(F, e->as.call.args[1], LIR_T_I64, LANG_TYPE_I64) != 0) {
+    return 1;
+  }
+  size_t sv = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I64, e->span);
+  if (sv == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[sv].a = val_slot;
+  size_t lh = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I64, e->span);
+  if (lh == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[lh].a = handle_slot;
+  size_t av = fn_emit(F, LIR_LADDR_LOCAL, LIR_T_I64, e->span);
+  if (av == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[av].a = val_slot;
+  if (guard) {
+    uint32_t p2[2] = {LIR_T_I64, LIR_T_I64};
+    if (ir_call_extern(F, sym, LIR_T_I64, p2, 2u, e->span) != 0) {
+      return 1;
+    }
+  } else {
+    size_t sz = fn_emit(F, LIR_PUSH_U64, LIR_T_U64, e->span);
+    if (sz == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[sz].u64 = 8;
+    uint32_t p3[3] = {LIR_T_I64, LIR_T_I64, LIR_T_U64};
+    if (ir_call_extern(F, sym, LIR_T_I64, p3, 3u, e->span) != 0) {
+      return 1;
+    }
+  }
+  return ir_emit_status_bool(F, e->span);
+}
+
 static int lower_concurrency_call(FnLower *F, const LangExpr *e,
                                   const char *name) {
   size_t n = e->as.call.n_args;
@@ -4733,9 +7549,57 @@ static int lower_concurrency_call(FnLower *F, const LangExpr *e,
     }
     return ir_emit_status_bool(F, e->span);
   }
+  if (strcmp(name, "mutex_guard_lock") == 0 ||
+      strcmp(name, "rwlock_read_guard") == 0 ||
+      strcmp(name, "rwlock_write_guard") == 0) {
+    if (ir_lower_arg_ir(F, e->as.call.args[0], LIR_T_I64, LANG_TYPE_I64) !=
+        0) {
+      return 1;
+    }
+    const char *sym = strcmp(name, "mutex_guard_lock") == 0
+                          ? "__lang_mutex_guard_lock"
+                      : strcmp(name, "rwlock_read_guard") == 0
+                          ? "__lang_rwlock_read_guard"
+                          : "__lang_rwlock_write_guard";
+    return ir_call_extern(F, sym, LIR_T_I64, i64p, 1u, e->span);
+  }
+  if (strcmp(name, "mutex_guard_get") == 0) {
+    return ir_lower_lock_get(F, e, "__lang_mutex_guard_get", 1);
+  }
+  if (strcmp(name, "mutex_guard_set") == 0) {
+    return ir_lower_lock_set(F, e, "__lang_mutex_guard_set", 1);
+  }
+  if (strcmp(name, "rwlock_guard_get") == 0) {
+    return ir_lower_lock_get(F, e, "__lang_rwlock_guard_get", 1);
+  }
+  if (strcmp(name, "rwlock_guard_set") == 0) {
+    return ir_lower_lock_set(F, e, "__lang_rwlock_guard_set", 1);
+  }
+  if (strcmp(name, "mutex_guard_unlock") == 0 ||
+      strcmp(name, "rwlock_guard_unlock") == 0) {
+    if (ir_lower_arg_ir(F, e->as.call.args[0], LIR_T_I64, LANG_TYPE_I64) !=
+        0) {
+      return 1;
+    }
+    const char *sym = strcmp(name, "mutex_guard_unlock") == 0
+                          ? "__lang_mutex_guard_unlock"
+                          : "__lang_rwlock_guard_unlock";
+    if (ir_call_extern(F, sym, LIR_T_I64, i64p, 1u, e->span) != 0) {
+      return 1;
+    }
+    if (fn_mark_moved_expr(F, e->as.call.args[0], e->span) != 0) {
+      return 1;
+    }
+    return ir_emit_status_bool(F, e->span);
+  }
   if (strcmp(name, "mutex_new") == 0) {
-    return ir_call_extern(F, "lang_rt_mutex_create", LIR_T_I64, i64p, 0u,
-                          e->span);
+    return ir_lower_lock_new(F, e, "lang_rt_mutex_create_typed");
+  }
+  if (strcmp(name, "mutex_get") == 0) {
+    return ir_lower_lock_get(F, e, "lang_rt_mutex_get", 0);
+  }
+  if (strcmp(name, "mutex_set") == 0) {
+    return ir_lower_lock_set(F, e, "lang_rt_mutex_set", 0);
   }
   if (strcmp(name, "mutex_lock") == 0 || strcmp(name, "mutex_trylock") == 0 ||
       strcmp(name, "mutex_unlock") == 0 ||
@@ -4770,8 +7634,13 @@ static int lower_concurrency_call(FnLower *F, const LangExpr *e,
     return ir_emit_status_bool(F, e->span);
   }
   if (strcmp(name, "rwlock_new") == 0) {
-    return ir_call_extern(F, "lang_rt_rwlock_create", LIR_T_I64, i64p, 0u,
-                          e->span);
+    return ir_lower_lock_new(F, e, "lang_rt_rwlock_create_typed");
+  }
+  if (strcmp(name, "rwlock_get") == 0) {
+    return ir_lower_lock_get(F, e, "lang_rt_rwlock_get", 0);
+  }
+  if (strcmp(name, "rwlock_set") == 0) {
+    return ir_lower_lock_set(F, e, "lang_rt_rwlock_set", 0);
   }
   if (strncmp(name, "rwlock_", 7) == 0) {
     const char *tail = name + 7;
@@ -4904,6 +7773,54 @@ static int lower_concurrency_call(FnLower *F, const LangExpr *e,
   if (strcmp(name, "join_timeout_value") == 0) {
     return ir_lower_task_join_value(F, e, 1);
   }
+  if (strcmp(name, "timer_join") == 0 ||
+      strcmp(name, "timer_join_timeout") == 0) {
+    if (ir_lower_arg_ir(F, e->as.call.args[0], LIR_T_I64, LANG_TYPE_I64) !=
+        0) {
+      return 1;
+    }
+    if (strcmp(name, "timer_join_timeout") == 0) {
+      if (ir_lower_arg_ir(F, e->as.call.args[1], LIR_T_I64,
+                          LANG_TYPE_I64) != 0) {
+        return 1;
+      }
+      if (ir_call_extern(F, "__lang_timer_join_timeout", LIR_T_I64, i64p,
+                         2u, e->span) != 0) {
+        return 1;
+      }
+    } else if (ir_call_extern(F, "lang_rt_timer_join", LIR_T_I64, i64p, 1u,
+                              e->span) != 0) {
+      return 1;
+    }
+    return ir_emit_status_bool(F, e->span);
+  }
+  if (strcmp(name, "timer_arm") == 0 || strcmp(name, "timer_cancel") == 0 ||
+      strcmp(name, "timer_destroy") == 0) {
+    if (strcmp(name, "timer_arm") == 0) {
+      if (ir_lower_arg_ir(F, e->as.call.args[0], LIR_T_I64, LANG_TYPE_I64) !=
+              0 ||
+          ir_lower_arg_ir(F, e->as.call.args[1], LIR_T_I64,
+                          LANG_TYPE_I64) != 0) {
+        return 1;
+      }
+      if (ir_call_extern(F, "__lang_timer_arm", LIR_T_I64, i64p, 2u,
+                         e->span) != 0) {
+        return 1;
+      }
+      return ir_emit_status_bool(F, e->span);
+    }
+    if (ir_lower_arg_ir(F, e->as.call.args[0], LIR_T_I64, LANG_TYPE_I64) !=
+        0) {
+      return 1;
+    }
+    const char *sym = strcmp(name, "timer_cancel") == 0
+                          ? "lang_rt_timer_cancel"
+                          : "lang_rt_timer_destroy";
+    if (ir_call_extern(F, sym, LIR_T_I64, i64p, 1u, e->span) != 0) {
+      return 1;
+    }
+    return ir_emit_status_bool(F, e->span);
+  }
   if (strcmp(name, "task_cancelled") == 0 ||
       strcmp(name, "task_yield") == 0) {
     const char *sym = strcmp(name, "task_cancelled") == 0
@@ -4945,13 +7862,19 @@ static int is_concurrency_builtin_name(const char *name) {
   static const char *const names[] = {
       "chan_new", "chan_send", "chan_try_send", "chan_send_timeout",
       "chan_recv", "chan_try_recv", "chan_recv_timeout", "chan_close",
-      "chan_destroy", "mutex_new", "mutex_lock", "mutex_trylock",
-      "mutex_unlock", "mutex_destroy", "mutex_lock_timeout", "rwlock_new",
+      "chan_destroy", "mutex_new", "mutex_get", "mutex_set", "mutex_lock",
+      "mutex_guard_lock", "mutex_guard_get", "mutex_guard_set",
+      "mutex_guard_unlock", "rwlock_read_guard", "rwlock_write_guard",
+      "rwlock_guard_get", "rwlock_guard_set", "rwlock_guard_unlock",
+      "mutex_trylock", "mutex_unlock", "mutex_destroy",
+      "mutex_lock_timeout", "rwlock_new", "rwlock_get", "rwlock_set",
       "atomic_new", "atomic_load", "atomic_store", "atomic_swap",
       "atomic_fetch_add", "atomic_fetch_sub", "atomic_fetch_and",
       "atomic_fetch_or", "atomic_fetch_xor", "atomic_cas", "join",
       "join_timeout", "join_value", "join_timeout_value", "cancel",
-      "task_cancelled", "task_yield", "sleep_ns", "monotonic_ns"};
+      "task_cancelled", "task_yield", "sleep_ns", "monotonic_ns",
+      "timer_arm", "timer_cancel", "timer_destroy", "timer_join",
+      "timer_join_timeout"};
   for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
     if (strcmp(name, names[i]) == 0) {
       return 1;
@@ -4963,6 +7886,40 @@ static int is_concurrency_builtin_name(const char *name) {
   return 0;
 }
 
+static int lower_call_args_and_indirect(FnLower *F, const LangExpr *e,
+                                        const LangType *ft) {
+  if (ft == NULL || ft->kind != LANG_TYPE_FN) {
+    fn_issue(F, SIZE_MAX, "E0200", "indirect call has no function type");
+    return 1;
+  }
+  if (e->as.call.n_args != ft->n_param_types) {
+    fn_issue(F, SIZE_MAX, "E0201",
+             "function value expects %zu argument(s), got %zu",
+             ft->n_param_types, e->as.call.n_args);
+    return 1;
+  }
+  uint32_t ftype = 0;
+  if (lower_type(F->L, ft, &ftype) != 0) {
+    return 1;
+  }
+  uint32_t ret = LIR_T_VOID;
+  if (ft->return_type != NULL && ft->return_type->kind != LANG_TYPE_VOID &&
+      lower_type(F->L, ft->return_type, &ret) != 0) {
+    return 1;
+  }
+  for (size_t i = 0; i < e->as.call.n_args; i++) {
+    if (lower_expr(F, e->as.call.args[i]) != 0) {
+      return 1;
+    }
+  }
+  size_t idx = fn_emit(F, LIR_CALL_INDIRECT, ret, e->span);
+  if (idx != SIZE_MAX) {
+    F->fn->instrs[idx].a = ftype;
+    F->fn->instrs[idx].b = (uint32_t)e->as.call.n_args;
+  }
+  return idx == SIZE_MAX ? 1 : 0;
+}
+
 static int lower_call(FnLower *F, const LangExpr *e) {
   const LangExpr *callee = e->as.call.callee;
   if (callee == NULL) {
@@ -4970,6 +7927,18 @@ static int lower_call(FnLower *F, const LangExpr *e) {
     return 1;
   }
   if (callee->kind == LANG_EXPR_FIELD) {
+    if (callee->type != NULL && callee->type->kind == LANG_TYPE_FN) {
+      if (callee->as.field.base == NULL || callee->as.field.field == NULL ||
+          callee->as.field.base->type == NULL) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "malformed field function-value call");
+        return 1;
+      }
+      if (lower_expr(F, callee) != 0) {
+        return 1;
+      }
+      return lower_call_args_and_indirect(F, e, callee->type);
+    }
     const LangExpr *recv = callee->as.field.base;
     const char *mname = callee->as.field.field;
     if (recv == NULL || mname == NULL || recv->type == NULL) {
@@ -4977,7 +7946,9 @@ static int lower_call(FnLower *F, const LangExpr *e) {
       return 1;
     }
     uint32_t midx = 0;
-    int mres = find_impl_method_ir(F->L, recv->type, mname, &midx);
+    const LangItem *mitem = NULL;
+    int mres = find_impl_method_ir(F->L, recv->type, mname, &midx,
+                                   &mitem);
     if (mres < 0) {
       char tb[128];
       lang_type_format(recv->type, tb, sizeof(tb));
@@ -5004,7 +7975,26 @@ static int lower_call(FnLower *F, const LangExpr *e) {
       return 1;
     }
     for (size_t i = 0; i < e->as.call.n_args; i++) {
-      if (lower_expr(F, e->as.call.args[i]) != 0) {
+      const LangExpr *arg = e->as.call.args[i];
+      int pmove = mitem != NULL && i + 1u < mitem->as.fn.n_params &&
+                  mitem->as.fn.params[i + 1u].is_move;
+      int explicit_move =
+          arg != NULL && arg->kind == LANG_EXPR_UNARY &&
+          arg->as.unary.op == LANG_UN_MOVE;
+      int has_dyn = 0;
+      if (pmove && !explicit_move && arg != NULL &&
+          (arg->kind == LANG_EXPR_FIELD || arg->kind == LANG_EXPR_INDEX) &&
+          expr_has_dynamic_drop_index(F, arg, &has_dyn) && has_dyn) {
+        if (fn_lower_dynamic_move(F, arg, arg->span) != 0) {
+          return 1;
+        }
+        continue;
+      }
+      if (lower_expr(F, arg) != 0) {
+        return 1;
+      }
+      if (pmove && !explicit_move &&
+          fn_mark_moved_expr(F, arg, arg->span) != 0) {
         return 1;
       }
     }
@@ -5058,9 +8048,22 @@ static int lower_call(FnLower *F, const LangExpr *e) {
     return idx == SIZE_MAX ? 1 : 0;
   }
   if (callee->kind != LANG_EXPR_IDENT) {
+    if (callee->type != NULL && callee->type->kind == LANG_TYPE_FN) {
+      if (lower_expr(F, callee) != 0) {
+        return 1;
+      }
+      return lower_call_args_and_indirect(F, e, callee->type);
+    }
     fn_issue(F, SIZE_MAX, "E0200",
-             "only direct calls to named functions are supported");
+             "only direct calls to named functions and function values are "
+             "supported");
     return 1;
+  }
+  if (callee->type != NULL && callee->type->kind == LANG_TYPE_FN) {
+    if (lower_expr(F, callee) != 0) {
+      return 1;
+    }
+    return lower_call_args_and_indirect(F, e, callee->type);
   }
   const char *name = callee->as.ident.name;
   int box_user_fn = mod_find_item(F->L->mod, LANG_ITEM_FN, name) != NULL;
@@ -5228,7 +8231,26 @@ static int lower_call(FnLower *F, const LangExpr *e) {
     return 1;
   }
   for (size_t i = 0; i < e->as.call.n_args; i++) {
-    if (lower_expr(F, e->as.call.args[i]) != 0) {
+    const LangExpr *arg = e->as.call.args[i];
+    int pmove = fndecl != NULL && i < fndecl->as.fn.n_params &&
+                fndecl->as.fn.params[i].is_move;
+    int explicit_move =
+        arg != NULL && arg->kind == LANG_EXPR_UNARY &&
+        arg->as.unary.op == LANG_UN_MOVE;
+    int has_dyn = 0;
+    if (pmove && !explicit_move && arg != NULL &&
+        (arg->kind == LANG_EXPR_FIELD || arg->kind == LANG_EXPR_INDEX) &&
+        expr_has_dynamic_drop_index(F, arg, &has_dyn) && has_dyn) {
+      if (fn_lower_dynamic_move(F, arg, arg->span) != 0) {
+        return 1;
+      }
+      continue;
+    }
+    if (lower_expr(F, arg) != 0) {
+      return 1;
+    }
+    if (pmove && !explicit_move &&
+        fn_mark_moved_expr(F, arg, arg->span) != 0) {
       return 1;
     }
   }
@@ -5418,7 +8440,7 @@ static int lvalue_uses_view(const LangExpr *e) {
 /* Push the I64 storage address of lvalue `e` according to the native value
  * layout (x64/arm64 holes store handles, LLVM backends translate their own
  * aggregate layouts through the same IR ops). */
-static int lower_lvalue_addr(FnLower *F, const LangExpr *e) {
+static int lower_lvalue_addr(FnLower *F, const LangExpr *e, int write_access) {
   if (e == NULL || F->failed) {
     return 1;
   }
@@ -5447,7 +8469,7 @@ static int lower_lvalue_addr(FnLower *F, const LangExpr *e) {
   }
   if (e->kind == LANG_EXPR_UNARY &&
       (e->as.unary.op == LANG_UN_MUT || e->as.unary.op == LANG_UN_MOVE)) {
-    return lower_lvalue_addr(F, e->as.unary.operand);
+    return lower_lvalue_addr(F, e->as.unary.operand, write_access);
   }
   if (e->kind == LANG_EXPR_UNARY && e->as.unary.op == LANG_UN_DEREF) {
     const LangType *ot = e->as.unary.operand != NULL
@@ -5455,6 +8477,10 @@ static int lower_lvalue_addr(FnLower *F, const LangExpr *e) {
                              : NULL;
     if (ot != NULL && ot->is_ptr) {
       /* `*p` lvalue uses the raw address stored in `p` directly. */
+      return lower_expr(F, e->as.unary.operand);
+    }
+    if (ot != NULL && lang_type_is_box(ot, NULL)) {
+      /* Box handles are pointers to the boxed payload in native IR. */
       return lower_expr(F, e->as.unary.operand);
     }
     if (ot == NULL || !ot->is_view) {
@@ -5471,7 +8497,12 @@ static int lower_lvalue_addr(FnLower *F, const LangExpr *e) {
     if (lower_expr(F, e->as.unary.operand) != 0) {
       return 1;
     }
-    return fn_emit(F, LIR_VIEW_TARGET, ut, e->span) == SIZE_MAX ? 1 : 0;
+    size_t ti = fn_emit(F, LIR_VIEW_TARGET, ut, e->span);
+    if (ti == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[ti].a = write_access ? 1u : 0u;
+    return 0;
   }
   if (e->kind == LANG_EXPR_FIELD) {
     const LangExpr *base = e->as.field.base;
@@ -5507,10 +8538,12 @@ static int lower_lvalue_addr(FnLower *F, const LangExpr *e) {
       if (lower_expr(F, base) != 0) {
         return 1;
       }
-      if (fn_emit(F, LIR_VIEW_TARGET, ut, base->span) == SIZE_MAX) {
+      size_t ti = fn_emit(F, LIR_VIEW_TARGET, ut, base->span);
+      if (ti == SIZE_MAX) {
         return 1;
       }
-    } else if (lower_lvalue_addr(F, base) != 0) {
+      F->fn->instrs[ti].a = write_access ? 1u : 0u;
+    } else if (lower_lvalue_addr(F, base, write_access) != 0) {
       return 1;
     }
     size_t idx = fn_emit(F, LIR_LFIELD_ADDR, stype, e->span);
@@ -5536,15 +8569,18 @@ static int lower_lvalue_addr(FnLower *F, const LangExpr *e) {
           lower_expr(F, e->as.index.index) != 0) {
         return 1;
       }
-      return fn_emit(F, LIR_VIEW_INDEX_ADDR, elem, e->span) == SIZE_MAX
-                 ? 1
-                 : 0;
+      size_t ia = fn_emit(F, LIR_VIEW_INDEX_ADDR, elem, e->span);
+      if (ia == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[ia].a = write_access ? 1u : 0u;
+      return 0;
     }
     uint32_t atype = 0;
     if (lower_type(F->L, bt, &atype) != 0) {
       return 1;
     }
-    if (lower_lvalue_addr(F, base) != 0 ||
+    if (lower_lvalue_addr(F, base, write_access) != 0 ||
         lower_expr(F, e->as.index.index) != 0) {
       return 1;
     }
@@ -5553,6 +8589,113 @@ static int lower_lvalue_addr(FnLower *F, const LangExpr *e) {
   fn_issue(F, SIZE_MAX, "E0200",
            "expression is not an addressable lvalue");
   return 1;
+}
+
+/* Classify the storage owner of a borrowed lvalue for runtime lifetime
+ * checks.  Returns owner kind 0=static/unknown, 1=current stack frame,
+ * 2=Box heap cell, 3=reborrow inheriting from an existing view. */
+static int view_owner_plan(FnLower *F, const LangExpr *e,
+                           const LangExpr **out_owner, int *out_kind) {
+  *out_owner = NULL;
+  *out_kind = 0;
+  if (e == NULL) {
+    return 0;
+  }
+  if (e->kind == LANG_EXPR_UNARY &&
+      (e->as.unary.op == LANG_UN_MUT || e->as.unary.op == LANG_UN_MOVE)) {
+    return view_owner_plan(F, e->as.unary.operand, out_owner, out_kind);
+  }
+  if (e->kind == LANG_EXPR_UNARY && e->as.unary.op == LANG_UN_DEREF) {
+    const LangExpr *op = e->as.unary.operand;
+    const LangType *ot = op != NULL ? op->type : NULL;
+    if (ot != NULL && ot->is_view) {
+      *out_owner = op;
+      *out_kind = 3;
+      return 0;
+    }
+    if (ot != NULL && lang_type_is_box(ot, NULL)) {
+      *out_owner = op;
+      *out_kind = 2;
+      return 0;
+    }
+    return 0;
+  }
+  if (e->kind == LANG_EXPR_FIELD) {
+    const LangExpr *base = e->as.field.base;
+    const LangType *bt = base != NULL ? base->type : NULL;
+    if (bt != NULL && bt->is_view) {
+      if (base->kind == LANG_EXPR_UNARY &&
+          base->as.unary.op == LANG_UN_DEREF) {
+        *out_owner = base->as.unary.operand;
+      } else {
+        *out_owner = base;
+      }
+      *out_kind = 3;
+      return 0;
+    }
+    if (view_owner_plan(F, base, out_owner, out_kind) != 0) {
+      return 1;
+    }
+    if (*out_kind == 1) {
+      *out_kind = 0;
+    }
+    return 0;
+  }
+  if (e->kind == LANG_EXPR_INDEX) {
+    const LangExpr *base = e->as.index.base;
+    const LangType *bt = base != NULL ? base->type : NULL;
+    if (bt != NULL && bt->is_view) {
+      if (base->kind == LANG_EXPR_UNARY &&
+          base->as.unary.op == LANG_UN_DEREF) {
+        *out_owner = base->as.unary.operand;
+      } else {
+        *out_owner = base;
+      }
+      *out_kind = 3;
+      return 0;
+    }
+    if (view_owner_plan(F, base, out_owner, out_kind) != 0) {
+      return 1;
+    }
+    if (*out_kind == 1) {
+      *out_kind = 0;
+    }
+    return 0;
+  }
+  if (e->kind == LANG_EXPR_IDENT) {
+    uint32_t slot = 0;
+    if (fn_find_local(F, e->as.ident.name, &slot)) {
+      *out_kind = 1;
+    } else {
+      *out_kind = 0;
+    }
+    return 0;
+  }
+  return 0;
+}
+
+static int expr_has_side_effects(const LangExpr *e) {
+  if (e == NULL) {
+    return 0;
+  }
+  switch (e->kind) {
+    case LANG_EXPR_INT:
+    case LANG_EXPR_FLOAT:
+    case LANG_EXPR_BOOL:
+    case LANG_EXPR_STRING:
+    case LANG_EXPR_IDENT:
+    case LANG_EXPR_PATH:
+      return 0;
+    case LANG_EXPR_FIELD:
+      return expr_has_side_effects(e->as.field.base);
+    case LANG_EXPR_INDEX:
+      return expr_has_side_effects(e->as.index.base) ||
+             expr_has_side_effects(e->as.index.index);
+    case LANG_EXPR_UNARY:
+      return expr_has_side_effects(e->as.unary.operand);
+    default:
+      return 1;
+  }
 }
 
 /* Lower `&place` / `&mut place` into a freshly allocated view descriptor. */
@@ -5580,7 +8723,35 @@ static int lower_view_new(FnLower *F, const LangExpr *e) {
       return 1;
     }
   }
-  if (lower_lvalue_addr(F, operand) != 0) {
+  const LangExpr *owner = NULL;
+  int kind = 0;
+  if (view_owner_plan(F, operand, &owner, &kind) != 0) {
+    return 1;
+  }
+  if ((kind == 2 || kind == 3) && owner != NULL) {
+    if (expr_has_side_effects(owner)) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "borrowing through a temporary Box or view expression is not "
+               "supported");
+      return 1;
+    }
+    if (lower_expr(F, owner) != 0) {
+      return 1;
+    }
+  } else if (kind == 1 && F->has_view_token) {
+    size_t ti = fn_emit(F, LIR_LADDR_LOCAL, LIR_T_I64, e->span);
+    if (ti == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[ti].a = F->view_token_slot;
+  } else {
+    size_t zi = fn_emit(F, LIR_PUSH_I64, LIR_T_I64, e->span);
+    if (zi == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[zi].i64 = 0;
+  }
+  if (lower_lvalue_addr(F, operand, mut ? 1 : 0) != 0) {
     return 1;
   }
   size_t idx = fn_emit(F, LIR_VIEW_NEW, vt, e->span);
@@ -5589,6 +8760,7 @@ static int lower_view_new(FnLower *F, const LangExpr *e) {
   }
   F->fn->instrs[idx].a = len;
   F->fn->instrs[idx].b = mut;
+  F->fn->instrs[idx].u64 = (uint64_t)kind;
   return 0;
 }
 
@@ -5596,7 +8768,7 @@ static int lower_view_new(FnLower *F, const LangExpr *e) {
  * `count` segments (all index operands are read from saved temp slots). */
 static int lower_path_load_prefix(FnLower *F, const char *root,
                                   const AssignSeg *segs, size_t count) {
-  if (lower_ident_load(F, root, (LangSpan){0}) != 0) {
+  if (lower_ident_load(F, root, NULL, (LangSpan){0}) != 0) {
     return 1;
   }
   for (size_t i = 0; i < count; i++) {
@@ -5914,6 +9086,18 @@ static int lower_assign(FnLower *F, const LangExpr *e) {
     fn_issue(F, SIZE_MAX, "E0000", "malformed assignment");
     return 1;
   }
+  if (target->kind != LANG_EXPR_IDENT && target->type != NULL &&
+      ir_lang_type_needs_drop_rec(F->L, target->type, 0u)) {
+    FnFieldPathInfo tpi;
+    int tfound = 0;
+    (void)fn_collect_field_path(F, target, &tpi, &tfound);
+    if (!tfound || lvalue_uses_view(target)) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "overwrite of a drop-typed place through a view, Box, or "
+               "non-local root is not supported");
+      return 1;
+    }
+  }
   if (target->kind == LANG_EXPR_IDENT) {
     const char *name = target->as.ident.name;
     uint32_t slot = 0;
@@ -5927,7 +9111,42 @@ static int lower_assign(FnLower *F, const LangExpr *e) {
     }
     uint32_t ttype = is_local ? F->fn->locals[slot].type
                               : F->L->irm->globals[gidx].type;
-    if (lower_expr(F, value) != 0) {
+    DropEntry *tdrop =
+        is_local ? fn_find_drop_for_slot(F, slot) : NULL;
+    if (tdrop != NULL) {
+      uint32_t tmp_result = 0;
+      if (fn_add_local(F, "$assign_drop", ttype, &tmp_result) != 0) {
+        return 1;
+      }
+      if (lower_expr_implicit_move(F, value) != 0) {
+        return 1;
+      }
+      size_t str = fn_emit(F, LIR_STORE_LOCAL, ttype, value->span);
+      if (str == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[str].a = tmp_result;
+      tdrop = fn_find_drop_for_slot(F, slot);
+      if (tdrop == NULL || fn_emit_drop_one(F, tdrop, target->span) != 0) {
+        return 1;
+      }
+      size_t ld = fn_emit(F, LIR_LOAD_LOCAL, ttype, e->span);
+      if (ld == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[ld].a = tmp_result;
+      size_t didx = fn_emit(F, LIR_DUP, LANG_IR_NO_INDEX, e->span);
+      if (didx == SIZE_MAX) {
+        return 1;
+      }
+      size_t sidx = fn_emit(F, LIR_STORE_LOCAL, ttype, target->span);
+      if (sidx == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[sidx].a = slot;
+      return fn_set_entry_flags(F, tdrop, 1, e->span);
+    }
+    if (lower_expr_implicit_move(F, value) != 0) {
       return 1;
     }
     size_t didx = fn_emit(F, LIR_DUP, LANG_IR_NO_INDEX, e->span);
@@ -5965,7 +9184,7 @@ static int lower_assign(FnLower *F, const LangExpr *e) {
       return 1;
     }
     /* Evaluate the RHS first, matching the VM's assignment order. */
-    if (lower_expr(F, value) != 0) {
+    if (lower_expr_implicit_move(F, value) != 0) {
       return 1;
     }
     size_t str = fn_emit(F, LIR_STORE_LOCAL, target_type, value->span);
@@ -6058,7 +9277,7 @@ static int lower_assign(FnLower *F, const LangExpr *e) {
       return 1;
     }
     /* Evaluate the RHS first, matching the VM's assignment order. */
-    if (lower_expr(F, value) != 0) {
+    if (lower_expr_implicit_move(F, value) != 0) {
       return 1;
     }
     size_t str = fn_emit(F, LIR_STORE_LOCAL, target_type, value->span);
@@ -6066,7 +9285,7 @@ static int lower_assign(FnLower *F, const LangExpr *e) {
       return 1;
     }
     F->fn->instrs[str].a = tmp_result;
-    if (lower_lvalue_addr(F, target) != 0) {
+    if (lower_lvalue_addr(F, target, 1) != 0) {
       return 1;
     }
     size_t ld = fn_emit(F, LIR_LOAD_LOCAL, target_type, target->span);
@@ -6095,7 +9314,7 @@ static int lower_assign(FnLower *F, const LangExpr *e) {
     return 1;
   }
   /* Evaluate the RHS first, matching the VM's assignment order. */
-  if (lower_expr(F, value) != 0) {
+  if (lower_expr_implicit_move(F, value) != 0) {
     return 1;
   }
   size_t str = fn_emit(F, LIR_STORE_LOCAL, target_type, value->span);
@@ -6133,6 +9352,99 @@ static int lower_assign(FnLower *F, const LangExpr *e) {
     }
     F->fn->instrs[sti].a = sg->idx_slot;
   }
+  const DropFlagState *assign_state = NULL;
+  DropIndex assign_idxs[LIR_MAX_DROP_DIMS];
+  uint32_t assign_nidxs = 0;
+  if (nsegs > 0 && target_type != 0 &&
+      ir_type_needs_drop_rec(F->L, target_type, 0u)) {
+    uint32_t rslot = 0;
+    if (!fn_find_local(F, root, &rslot)) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "overwrite of a drop-typed place through a view, Box, or "
+               "non-local root is not supported");
+      return 1;
+    }
+    DropEntry *tdrop = fn_find_drop_for_slot(F, rslot);
+    if (tdrop == NULL || tdrop->state == NULL) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "missing drop flag for overwritten aggregate field");
+      return 1;
+    }
+    const DropFlagState *st = tdrop->state;
+    for (size_t si = 0; si < nsegs; si++) {
+      const AssignSeg *sg = &segs[si];
+      if (st->type >= F->L->irm->n_types) {
+        fn_issue(F, SIZE_MAX, "E0000", "invalid drop state type");
+        return 1;
+      }
+      const LangIrType *stt = &F->L->irm->types[st->type];
+      if (sg->is_index) {
+        if (stt->kind != LIR_T_ARRAY || st->elem == NULL ||
+            assign_nidxs >= LIR_MAX_DROP_DIMS) {
+          fn_issue(F, SIZE_MAX, "E0200",
+                   "missing drop flag for overwritten array element");
+          return 1;
+        }
+        assign_idxs[assign_nidxs].is_const = 0;
+        assign_idxs[assign_nidxs].value = 0;
+        assign_idxs[assign_nidxs].slot = sg->idx_slot;
+        assign_idxs[assign_nidxs].type = sg->idx_type;
+        assign_nidxs++;
+        st = st->elem;
+      } else {
+        if (stt->kind != LIR_T_STRUCT) {
+          fn_issue(F, SIZE_MAX, "E0200",
+                   "missing drop flag for overwritten aggregate field");
+          return 1;
+        }
+        const DropFlagState *child =
+            drop_state_field_child(st, sg->field_index);
+        if (child == NULL) {
+          fn_issue(F, SIZE_MAX, "E0200",
+                   "missing drop flag for overwritten aggregate field");
+          return 1;
+        }
+        st = child;
+      }
+    }
+    if (st->n_dims != assign_nidxs) {
+      fn_issue(F, SIZE_MAX, "E0000", "drop flag assignment depth mismatch");
+      return 1;
+    }
+    assign_state = st;
+    uint32_t old_slot = 0;
+    if (fn_add_local(F, "$old_target", target_type, &old_slot) != 0) {
+      return 1;
+    }
+    if (lower_path_load_prefix(F, root, segs, nsegs) != 0) {
+      return 1;
+    }
+    size_t old_st = fn_emit(F, LIR_STORE_LOCAL, target_type, target->span);
+    if (old_st == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[old_st].a = old_slot;
+    uint32_t skip_drop = fn_new_label(F);
+    if (emit_state_flag_read(F, assign_state, assign_idxs, target->span) !=
+        0) {
+      return 1;
+    }
+    size_t jz = fn_emit(F, LIR_JZ, LIR_T_BOOL, target->span);
+    if (jz == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[jz].a = skip_drop;
+    if (fn_emit_destroy_state(F, old_slot, target_type, assign_state,
+                              assign_idxs, assign_nidxs, target->span,
+                              0u) != 0) {
+      return 1;
+    }
+    size_t lskip = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, target->span);
+    if (lskip == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[lskip].a = skip_drop;
+  }
   if (nsegs == 0) {
     size_t ld = fn_emit(F, LIR_LOAD_LOCAL, root_type, target->span);
     if (ld == SIZE_MAX) {
@@ -6168,6 +9480,11 @@ static int lower_assign(FnLower *F, const LangExpr *e) {
     }
     F->fn->instrs[ld].a = tmp_result;
     if (lower_path_store(F, root, root_type, segs, nsegs - 1u) != 0) {
+      return 1;
+    }
+    if (assign_state != NULL &&
+        emit_state_reset_subtree(F, assign_state, assign_idxs, assign_nidxs,
+                                 1, target->span) != 0) {
       return 1;
     }
   }
@@ -6725,6 +10042,9 @@ static int lower_try(FnLower *F, const LangExpr *e) {
   if (fn_emit_contract_exit(F, rtype, e->span) != 0) {
     return 1;
   }
+  if (fn_emit_view_token_clear(F, e->span) != 0) {
+    return 1;
+  }
   if (fn_emit(F, LIR_RET, rtype, e->span) == SIZE_MAX) {
     return 1;
   }
@@ -6733,6 +10053,265 @@ static int lower_try(FnLower *F, const LangExpr *e) {
     return 1;
   }
   F->fn->instrs[lend].a = lbl_end;
+  return 0;
+}
+
+static int ir_emit_value_eq(FnLower *F, uint32_t ty, uint32_t lslot,
+                            uint32_t rslot, uint32_t false_label,
+                            unsigned depth, LangSpan span) {
+  if (F == NULL || F->L == NULL || F->L->irm == NULL ||
+      ty >= F->L->irm->n_types) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "structural equality type is not available");
+    return 1;
+  }
+  if (depth > 64u) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "structural equality nesting exceeds depth bound");
+    return 1;
+  }
+  const LangIrModule *irm = F->L->irm;
+  const LangIrType *t = &irm->types[ty];
+  if (t->kind == LIR_T_STRUCT) {
+    for (uint32_t f = 0; f < t->n_fields; f++) {
+      uint32_t ftype = t->fields[f].type;
+      uint32_t lf = 0;
+      uint32_t rf = 0;
+      if (fn_add_local(F, "$eqlf", ftype, &lf) != 0 ||
+          fn_add_local(F, "$eqrf", ftype, &rf) != 0) {
+        return 1;
+      }
+      size_t ll = fn_emit(F, LIR_LOAD_LOCAL, ty, span);
+      if (ll == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[ll].a = lslot;
+      size_t lg = fn_emit(F, LIR_STRUCT_GET, ty, span);
+      if (lg == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[lg].a = f;
+      size_t ls = fn_emit(F, LIR_STORE_LOCAL, ftype, span);
+      if (ls == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[ls].a = lf;
+      size_t rl = fn_emit(F, LIR_LOAD_LOCAL, ty, span);
+      if (rl == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[rl].a = rslot;
+      size_t rg = fn_emit(F, LIR_STRUCT_GET, ty, span);
+      if (rg == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[rg].a = f;
+      size_t rs = fn_emit(F, LIR_STORE_LOCAL, ftype, span);
+      if (rs == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[rs].a = rf;
+      if (ir_emit_value_eq(F, ftype, lf, rf, false_label, depth + 1u,
+                           span) != 0) {
+        return 1;
+      }
+    }
+    return 0;
+  }
+  if (t->kind == LIR_T_ENUM) {
+    uint32_t ltag = 0;
+    uint32_t rtag = 0;
+    if (fn_add_local(F, "$eqltag", LIR_T_I32, &ltag) != 0 ||
+        fn_add_local(F, "$eqrtag", LIR_T_I32, &rtag) != 0) {
+      return 1;
+    }
+    for (int side = 0; side < 2; side++) {
+      size_t ld = fn_emit(F, LIR_LOAD_LOCAL, ty, span);
+      if (ld == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[ld].a = side == 0 ? lslot : rslot;
+      if (fn_emit(F, LIR_ENUM_TAG, ty, span) == SIZE_MAX) {
+        return 1;
+      }
+      size_t st = fn_emit(F, LIR_STORE_LOCAL, LIR_T_I32, span);
+      if (st == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[st].a = side == 0 ? ltag : rtag;
+    }
+    size_t ll = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I32, span);
+    if (ll == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[ll].a = ltag;
+    size_t rl = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I32, span);
+    if (rl == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[rl].a = rtag;
+    if (fn_emit(F, LIR_EQ, LIR_T_I32, span) == SIZE_MAX) {
+      return 1;
+    }
+    size_t tagjz = fn_emit(F, LIR_JZ, LIR_T_BOOL, span);
+    if (tagjz == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[tagjz].a = false_label;
+    for (uint32_t v = 0; v < t->n_variants; v++) {
+      const LangIrVariant *var = &t->variants[v];
+      if (var->n_payload == 0) {
+        continue;
+      }
+      uint32_t skip_label = fn_new_label(F);
+      size_t gl = fn_emit(F, LIR_LOAD_LOCAL, LIR_T_I32, span);
+      if (gl == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[gl].a = ltag;
+      if (emit_int_push(F, LIR_T_I32, (uint64_t)v, span) != 0) {
+        return 1;
+      }
+      if (fn_emit(F, LIR_EQ, LIR_T_I32, span) == SIZE_MAX) {
+        return 1;
+      }
+      size_t jz = fn_emit(F, LIR_JZ, LIR_T_BOOL, span);
+      if (jz == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[jz].a = skip_label;
+      for (uint32_t p = 0; p < var->n_payload; p++) {
+        uint32_t ptype = var->payload_types[p];
+        uint32_t lp = 0;
+        uint32_t rp = 0;
+        if (fn_add_local(F, "$eqlp", ptype, &lp) != 0 ||
+            fn_add_local(F, "$eqrp", ptype, &rp) != 0) {
+          return 1;
+        }
+        for (int side = 0; side < 2; side++) {
+          size_t ld = fn_emit(F, LIR_LOAD_LOCAL, ty, span);
+          if (ld == SIZE_MAX) {
+            return 1;
+          }
+          F->fn->instrs[ld].a = side == 0 ? lslot : rslot;
+          size_t pe = fn_emit(F, LIR_ENUM_PAYLOAD, ty, span);
+          if (pe == SIZE_MAX) {
+            return 1;
+          }
+          F->fn->instrs[pe].a = v;
+          F->fn->instrs[pe].b = p;
+          size_t st = fn_emit(F, LIR_STORE_LOCAL, ptype, span);
+          if (st == SIZE_MAX) {
+            return 1;
+          }
+          F->fn->instrs[st].a = side == 0 ? lp : rp;
+        }
+        if (ir_emit_value_eq(F, ptype, lp, rp, false_label, depth + 1u,
+                             span) != 0) {
+          return 1;
+        }
+      }
+      size_t sk = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, span);
+      if (sk == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[sk].a = skip_label;
+    }
+    return 0;
+  }
+  if (!lang_ir_type_is_numeric(irm, ty) && ty != LIR_T_BOOL &&
+      ty != LIR_T_STR) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "structural equality is not supported for this field type");
+    return 1;
+  }
+  size_t ll = fn_emit(F, LIR_LOAD_LOCAL, ty, span);
+  if (ll == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[ll].a = lslot;
+  size_t rl = fn_emit(F, LIR_LOAD_LOCAL, ty, span);
+  if (rl == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[rl].a = rslot;
+  if (fn_emit(F, LIR_EQ, ty, span) == SIZE_MAX) {
+    return 1;
+  }
+  size_t jz = fn_emit(F, LIR_JZ, LIR_T_BOOL, span);
+  if (jz == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[jz].a = false_label;
+  return 0;
+}
+
+static int lower_structural_equality(FnLower *F, const LangExpr *e,
+                                     LangBinaryOp op) {
+  const LangType *tt = e->as.binary.lhs != NULL ? e->as.binary.lhs->type
+                                                : NULL;
+  uint32_t ttype = 0;
+  if (tt == NULL || lower_type(F->L, tt, &ttype) != 0) {
+    return 1;
+  }
+  if (lower_expr(F, e->as.binary.lhs) != 0) {
+    return 1;
+  }
+  uint32_t lslot = 0;
+  if (fn_add_local(F, "$eqlhs", ttype, &lslot) != 0) {
+    return 1;
+  }
+  size_t sl = fn_emit(F, LIR_STORE_LOCAL, ttype, e->span);
+  if (sl == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[sl].a = lslot;
+  if (lower_expr(F, e->as.binary.rhs) != 0) {
+    return 1;
+  }
+  uint32_t rslot = 0;
+  if (fn_add_local(F, "$eqrhs", ttype, &rslot) != 0) {
+    return 1;
+  }
+  size_t sr = fn_emit(F, LIR_STORE_LOCAL, ttype, e->span);
+  if (sr == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[sr].a = rslot;
+  uint32_t false_label = fn_new_label(F);
+  uint32_t end_label = fn_new_label(F);
+  if (ir_emit_value_eq(F, ttype, lslot, rslot, false_label, 0u,
+                       e->span) != 0) {
+    return 1;
+  }
+  size_t pt = fn_emit(F, LIR_PUSH_BOOL, LIR_T_BOOL, e->span);
+  if (pt == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[pt].u64 = 1u;
+  size_t jm = fn_emit(F, LIR_JMP, LANG_IR_NO_INDEX, e->span);
+  if (jm == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[jm].a = end_label;
+  size_t lf = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, e->span);
+  if (lf == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[lf].a = false_label;
+  size_t pf = fn_emit(F, LIR_PUSH_BOOL, LIR_T_BOOL, e->span);
+  if (pf == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[pf].u64 = 0u;
+  size_t le = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, e->span);
+  if (le == SIZE_MAX) {
+    return 1;
+  }
+  F->fn->instrs[le].a = end_label;
+  if (op == LANG_BIN_NE) {
+    return fn_emit(F, LIR_NOT, LIR_T_BOOL, e->span) == SIZE_MAX ? 1 : 0;
+  }
   return 0;
 }
 
@@ -6795,7 +10374,7 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
       return 0;
     }
     case LANG_EXPR_IDENT:
-      return lower_ident_load(F, e->as.ident.name, e->span);
+      return lower_ident_load(F, e->as.ident.name, e->type, e->span);
     case LANG_EXPR_PATH: {
       const LangNamePath *p = &e->as.path.path;
       if (p->count < 2 || p->parts == NULL) {
@@ -6877,12 +10456,27 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
       }
       if (op == LANG_UN_ADDR || op == LANG_UN_ADDR_MUT) {
         if (e->type != NULL && e->type->is_ptr) {
-          return lower_lvalue_addr(F, e->as.unary.operand);
+          return lower_lvalue_addr(F, e->as.unary.operand,
+                                   e->as.unary.op == LANG_UN_ADDR_MUT ? 1 : 0);
         }
         return lower_view_new(F, e);
       }
-      if (op == LANG_UN_MUT || op == LANG_UN_MOVE) {
+      if (op == LANG_UN_MUT) {
         return lower_expr(F, e->as.unary.operand);
+      }
+      if (op == LANG_UN_MOVE) {
+        const LangExpr *operand = e->as.unary.operand;
+        int has_dyn = 0;
+        if (operand != NULL &&
+            (operand->kind == LANG_EXPR_FIELD ||
+             operand->kind == LANG_EXPR_INDEX) &&
+            expr_has_dynamic_drop_index(F, operand, &has_dyn) && has_dyn) {
+          return fn_lower_dynamic_move(F, operand, e->span);
+        }
+        if (lower_expr(F, operand) != 0) {
+          return 1;
+        }
+        return fn_mark_moved_expr(F, operand, e->span);
       }
       uint32_t pt = 0;
       if (lower_expr_type(F, e->as.unary.operand, &pt) != 0) {
@@ -6994,6 +10588,27 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
         F->fn->instrs[ai].a = 1u;
         F->fn->instrs[ai].b = elem_ir;
         return 0;
+      }
+      if ((op == LANG_BIN_EQ || op == LANG_BIN_NE) && blt != NULL) {
+        int is_agg = lang_tuple_type_arity(blt) > 0;
+        if (!is_agg && blt->kind == LANG_TYPE_NAMED && !blt->is_ptr &&
+            !blt->is_box && !blt->is_view && !blt->is_dyn) {
+          LangBuiltinGeneric bg = LANG_BG_NONE;
+          if (!lang_type_is_builtin_generic(blt, &bg)) {
+            uint32_t probe = 0;
+            if (lower_type(F->L, blt, &probe) != 0) {
+              return 1;
+            }
+            if (probe < F->L->irm->n_types &&
+                (F->L->irm->types[probe].kind == LIR_T_STRUCT ||
+                 F->L->irm->types[probe].kind == LIR_T_ENUM)) {
+              is_agg = 1;
+            }
+          }
+        }
+        if (is_agg) {
+          return lower_structural_equality(F, e, op);
+        }
       }
       uint32_t pt = 0;
       if (lower_expr_type(F, e->as.binary.lhs, &pt) != 0) {
@@ -7174,6 +10789,31 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
       F->fn->instrs[idx].a = (uint32_t)e->as.array.count;
       return 0;
     }
+    case LANG_EXPR_TUPLE: {
+      uint32_t tt = 0;
+      if (lower_type(F->L, e->type, &tt) != 0) {
+        return 1;
+      }
+      if (tt >= F->L->irm->n_types ||
+          F->L->irm->types[tt].kind != LIR_T_STRUCT ||
+          F->L->irm->types[tt].n_fields !=
+              (uint32_t)e->as.tuple.count) {
+        fn_issue(F, SIZE_MAX, "E0200",
+                 "tuple literal with non-tuple result type");
+        return 1;
+      }
+      for (size_t i = 0; i < e->as.tuple.count; i++) {
+        if (lower_expr(F, e->as.tuple.elems[i]) != 0) {
+          return 1;
+        }
+      }
+      size_t idx = fn_emit(F, LIR_STRUCT_NEW, tt, e->span);
+      if (idx == SIZE_MAX) {
+        return 1;
+      }
+      F->fn->instrs[idx].a = (uint32_t)e->as.tuple.count;
+      return 0;
+    }
     case LANG_EXPR_BLOCK: {
       if (lower_block(F, e->as.block.block) != 0) {
         return 1;
@@ -7210,6 +10850,8 @@ static int lower_expr(FnLower *F, const LangExpr *e) {
       return lower_coalesce(F, e);
     case LANG_EXPR_SPAWN:
       return lower_spawn_expr(F, e);
+    case LANG_EXPR_TIMER:
+      return lower_timer_expr(F, e);
   }
   fn_issue(F, SIZE_MAX, "E0200", "expression is not supported");
   return 1;
@@ -7225,14 +10867,114 @@ static int lower_pattern_jz(FnLower *F, uint32_t fail_label,
   return 0;
 }
 
-/* Bind src_slot's value to a fresh immutable local visible in the arm
- * body/guard. Locals are value copies, so binding payloads aliases no storage. */
-static int lower_pattern_bind(FnLower *F, const char *name, uint32_t type,
-                              uint32_t src_slot, LangSpan span) {
-  const char *nm = name != NULL ? name : "$pat";
-  uint32_t bind_slot = 0;
-  if (fn_add_local(F, nm, type, &bind_slot) != 0) {
-    return 1;
+static int ir_pattern_variant_index(FnLower *F, const LangPattern *pat,
+                                    uint32_t src_type, uint32_t *out_vidx);
+
+#define LIR_MAX_PATTERN_BINDINGS 128u
+
+typedef struct PatternBindSlot {
+  const LangPattern *pat;
+  uint32_t slot;
+} PatternBindSlot;
+
+static int lower_pattern_prepare(FnLower *F, const LangPattern *pat,
+                                 uint32_t type, PatternBindSlot *slots,
+                                 size_t *n_slots, LangSpan span) {
+  if (pat == NULL) {
+    return 0;
+  }
+  if (pat->kind == LANG_PAT_IDENT) {
+    if (!fn_type_needs_drop(F, type)) {
+      return 0;
+    }
+    if (*n_slots >= LIR_MAX_PATTERN_BINDINGS) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "match pattern has too many bindings");
+      return 1;
+    }
+    uint32_t slot = 0;
+    if (fn_add_local(F, pat->name != NULL ? pat->name : "$pat", type,
+                     &slot) != 0) {
+      return 1;
+    }
+    if (emit_zero_value(F, type, span) != 0) {
+      return 1;
+    }
+    size_t si = fn_emit(F, LIR_STORE_LOCAL, type, span);
+    if (si == SIZE_MAX) {
+      return 1;
+    }
+    F->fn->instrs[si].a = slot;
+    slots[*n_slots].pat = pat;
+    slots[*n_slots].slot = slot;
+    (*n_slots)++;
+    return 0;
+  }
+  if (pat->kind == LANG_PAT_STRUCT || pat->kind == LANG_PAT_TUPLE) {
+    if (type >= F->L->irm->n_types ||
+        F->L->irm->types[type].kind != LIR_T_STRUCT) {
+      return 0;
+    }
+    const LangIrType *st = &F->L->irm->types[type];
+    if (pat->n_subpatterns != (size_t)st->n_fields) {
+      return 0;
+    }
+    for (size_t i = 0; i < pat->n_subpatterns; i++) {
+      if (lower_pattern_prepare(F, &pat->subpatterns[i],
+                                st->fields[i].type, slots, n_slots,
+                                span) != 0) {
+        return 1;
+      }
+    }
+    return 0;
+  }
+  if (pat->kind == LANG_PAT_PATH) {
+    uint32_t vidx = 0;
+    if (ir_pattern_variant_index(F, pat, type, &vidx) != 0) {
+      return 1;
+    }
+    const LangIrVariant *var = &F->L->irm->types[type].variants[vidx];
+    if (pat->n_subpatterns > var->n_payload) {
+      return 0;
+    }
+    for (size_t i = 0; i < pat->n_subpatterns; i++) {
+      if (lower_pattern_prepare(F, &pat->subpatterns[i],
+                                var->payload_types[i], slots, n_slots,
+                                span) != 0) {
+        return 1;
+      }
+    }
+    return 0;
+  }
+  return 0;
+}
+
+static uint32_t lower_pattern_slot_for(const PatternBindSlot *slots,
+                                       size_t n_slots,
+                                       const LangPattern *pat) {
+  for (size_t i = 0; i < n_slots; i++) {
+    if (slots[i].pat == pat) {
+      return slots[i].slot;
+    }
+  }
+  return UINT32_MAX;
+}
+
+/* Bind src_slot's value to an immutable local visible in the arm
+ * body/guard. Locals are value copies, so binding payloads alias no storage. */
+static int lower_pattern_bind(FnLower *F, const LangPattern *pat,
+                              uint32_t type, uint32_t src_slot,
+                              uint32_t bind_slot) {
+  const char *nm = pat->name != NULL ? pat->name : "$pat";
+  LangSpan span = pat->span;
+  if (bind_slot == UINT32_MAX) {
+    if (fn_type_needs_drop(F, type)) {
+      fn_issue(F, SIZE_MAX, "E0000", "pattern binding slot missing");
+      return 1;
+    }
+    if (fn_add_local(F, nm, type, &bind_slot) != 0) {
+      return 1;
+    }
   }
   size_t l0 = fn_emit(F, LIR_LOAD_LOCAL, type, span);
   if (l0 == SIZE_MAX) {
@@ -7244,7 +10986,14 @@ static int lower_pattern_bind(FnLower *F, const char *name, uint32_t type,
     return 1;
   }
   F->fn->instrs[s0].a = bind_slot;
-  return fn_push_entry(F, nm, bind_slot);
+  if (fn_push_entry(F, nm, bind_slot) != 0) {
+    return 1;
+  }
+  if (fn_type_needs_drop(F, type) &&
+      fn_add_drop(F, bind_slot, type, F->scope_depth, span, 0) != 0) {
+    return 1;
+  }
+  return 0;
 }
 
 /* Lower a pattern against the value held in src_slot. Any failing test jumps
@@ -7252,7 +11001,9 @@ static int lower_pattern_bind(FnLower *F, const char *name, uint32_t type,
  * enum.payload + store.local operations so every backend inherits them. */
 static int lower_pattern_match(FnLower *F, const LangPattern *pat,
                                uint32_t src_type, uint32_t src_slot,
-                               uint32_t fail_label) {
+                               uint32_t fail_label,
+                               const PatternBindSlot *slots,
+                               size_t n_slots) {
   if (F->failed || pat == NULL) {
     return 1;
   }
@@ -7260,7 +11011,9 @@ static int lower_pattern_match(FnLower *F, const LangPattern *pat,
     case LANG_PAT_WILD:
       return 0;
     case LANG_PAT_IDENT:
-      return lower_pattern_bind(F, pat->name, src_type, src_slot, pat->span);
+      return lower_pattern_bind(
+          F, pat, src_type, src_slot,
+          lower_pattern_slot_for(slots, n_slots, pat));
     case LANG_PAT_BOOL: {
       if (src_type != LIR_T_BOOL) {
         fn_issue(F, SIZE_MAX, "E0200",
@@ -7322,16 +11075,18 @@ static int lower_pattern_match(FnLower *F, const LangPattern *pat,
       }
       return lower_pattern_jz(F, fail_label, pat->span);
     }
+    case LANG_PAT_TUPLE:
     case LANG_PAT_STRUCT: {
       if (src_type >= F->L->irm->n_types ||
           F->L->irm->types[src_type].kind != LIR_T_STRUCT) {
         fn_issue(F, SIZE_MAX, "E0200",
-                 "struct pattern used with non-struct scrutinee");
+                 "struct/tuple pattern used with non-aggregate scrutinee");
         return 1;
       }
       const LangIrType *st = &F->L->irm->types[src_type];
-      if (pat->name == NULL || st->name == NULL ||
-          strcmp(st->name, pat->name) != 0) {
+      if (pat->kind == LANG_PAT_STRUCT &&
+          (pat->name == NULL || st->name == NULL ||
+           strcmp(st->name, pat->name) != 0)) {
         fn_issue(F, SIZE_MAX, "E0200",
                  "struct pattern '%s' does not match scrutinee struct '%s'",
                  pat->name != NULL ? pat->name : "?",
@@ -7370,7 +11125,8 @@ static int lower_pattern_match(FnLower *F, const LangPattern *pat,
           return 1;
         }
         F->fn->instrs[stf].a = fslot;
-        if (lower_pattern_match(F, sub, ftype, fslot, fail_label) != 0) {
+        if (lower_pattern_match(F, sub, ftype, fslot, fail_label, slots,
+                                n_slots) != 0) {
           return 1;
         }
       }
@@ -7492,7 +11248,8 @@ static int lower_pattern_match(FnLower *F, const LangPattern *pat,
           return 1;
         }
         F->fn->instrs[st].a = pslot;
-        if (lower_pattern_match(F, sub, ptype, pslot, fail_label) != 0) {
+        if (lower_pattern_match(F, sub, ptype, pslot, fail_label, slots,
+                                n_slots) != 0) {
           return 1;
         }
       }
@@ -7500,6 +11257,153 @@ static int lower_pattern_match(FnLower *F, const LangPattern *pat,
     }
   }
   return 1;
+}
+
+static int ir_pattern_variant_index(FnLower *F, const LangPattern *pat,
+                                    uint32_t src_type, uint32_t *out_vidx) {
+  if (src_type >= F->L->irm->n_types ||
+      F->L->irm->types[src_type].kind != LIR_T_ENUM) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "enum pattern used with non-enum scrutinee");
+    return 1;
+  }
+  const LangNamePath *p = &pat->path;
+  if (p->count < 2 || p->parts == NULL) {
+    fn_issue(F, SIZE_MAX, "E0200", "malformed enum pattern path");
+    return 1;
+  }
+  const char *ename = p->parts[p->count - 2u];
+  const char *vname = p->parts[p->count - 1u];
+  const LangIrType *et = &F->L->irm->types[src_type];
+  if (et->name == NULL || strcmp(et->name, ename) != 0) {
+    fn_issue(F, SIZE_MAX, "E0200",
+             "enum pattern '%s' does not match scrutinee enum '%s'", ename,
+             et->name != NULL ? et->name : "?");
+    return 1;
+  }
+  for (uint32_t vi = 0; vi < et->n_variants; vi++) {
+    if (et->variants[vi].name != NULL &&
+        strcmp(et->variants[vi].name, vname) == 0) {
+      *out_vidx = vi;
+      return 0;
+    }
+  }
+  fn_issue(F, SIZE_MAX, "E0100", "enum '%s' has no variant '%s'", ename,
+           vname);
+  return 1;
+}
+
+static int lower_pattern_unmatched(FnLower *F, const LangPattern *pat,
+                                   uint32_t src_type, uint32_t src_slot,
+                                   LangSpan span, unsigned depth) {
+  if (pat == NULL || depth > 64u) {
+    return 0;
+  }
+  if (!fn_type_needs_drop(F, src_type)) {
+    return 0;
+  }
+  switch (pat->kind) {
+    case LANG_PAT_WILD:
+      return fn_emit_destroy_value(F, src_slot, src_type, span, depth);
+    case LANG_PAT_IDENT:
+      return 0;
+    case LANG_PAT_TUPLE:
+    case LANG_PAT_STRUCT: {
+      if (src_type >= F->L->irm->n_types ||
+          F->L->irm->types[src_type].kind != LIR_T_STRUCT) {
+        return 0;
+      }
+      const LangIrType *st = &F->L->irm->types[src_type];
+      if (pat->n_subpatterns != (size_t)st->n_fields) {
+        return 0;
+      }
+      for (size_t i = 0; i < pat->n_subpatterns; i++) {
+        const LangPattern *sub = &pat->subpatterns[i];
+        if (sub->kind == LANG_PAT_IDENT) {
+          continue;
+        }
+        uint32_t ftype = st->fields[i].type;
+        if (!fn_type_needs_drop(F, ftype)) {
+          continue;
+        }
+        uint32_t tmp = 0;
+        if (fn_add_local(F, "$unmatched", ftype, &tmp) != 0) {
+          return 1;
+        }
+        size_t ld = fn_emit(F, LIR_LOAD_LOCAL, src_type, sub->span);
+        if (ld == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[ld].a = src_slot;
+        size_t gi = fn_emit(F, LIR_STRUCT_GET, src_type, sub->span);
+        if (gi == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[gi].a = (uint32_t)i;
+        size_t sti = fn_emit(F, LIR_STORE_LOCAL, ftype, sub->span);
+        if (sti == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[sti].a = tmp;
+        if (lower_pattern_unmatched(F, sub, ftype, tmp, sub->span,
+                                    depth + 1u) != 0) {
+          return 1;
+        }
+      }
+      return 0;
+    }
+    case LANG_PAT_PATH: {
+      uint32_t vidx = 0;
+      if (ir_pattern_variant_index(F, pat, src_type, &vidx) != 0) {
+        return 1;
+      }
+      const LangIrType *et = &F->L->irm->types[src_type];
+      const LangIrVariant *var = &et->variants[vidx];
+      for (uint32_t p = 0; p < var->n_payload; p++) {
+        uint32_t ptype = var->payload_types[p];
+        if (!fn_type_needs_drop(F, ptype)) {
+          continue;
+        }
+        const LangPattern *sub =
+            p < pat->n_subpatterns ? &pat->subpatterns[p] : NULL;
+        if (sub != NULL && sub->kind == LANG_PAT_IDENT) {
+          continue;
+        }
+        uint32_t tmp = 0;
+        LangSpan us = sub != NULL ? sub->span : span;
+        if (fn_add_local(F, "$unmatched", ptype, &tmp) != 0) {
+          return 1;
+        }
+        size_t ld = fn_emit(F, LIR_LOAD_LOCAL, src_type, us);
+        if (ld == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[ld].a = src_slot;
+        size_t pe = fn_emit(F, LIR_ENUM_PAYLOAD, src_type, us);
+        if (pe == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[pe].a = vidx;
+        F->fn->instrs[pe].b = p;
+        size_t sti = fn_emit(F, LIR_STORE_LOCAL, ptype, us);
+        if (sti == SIZE_MAX) {
+          return 1;
+        }
+        F->fn->instrs[sti].a = tmp;
+        if (sub != NULL) {
+          if (lower_pattern_unmatched(F, sub, ptype, tmp, us,
+                                      depth + 1u) != 0) {
+            return 1;
+          }
+        } else if (fn_emit_destroy_value(F, tmp, ptype, us, depth) != 0) {
+          return 1;
+        }
+      }
+      return 0;
+    }
+    default:
+      return 0;
+  }
 }
 
 static int lower_match(FnLower *F, const LangStmt *st) {
@@ -7511,6 +11415,22 @@ static int lower_match(FnLower *F, const LangStmt *st) {
   uint32_t stype = 0;
   if (lower_expr_type(F, scrut, &stype) != 0) {
     return 1;
+  }
+  int stype_drop = fn_type_needs_drop(F, stype);
+  if (stype_drop) {
+    const LangExpr *se = scrut;
+    if (se->kind == LANG_EXPR_UNARY && se->as.unary.op == LANG_UN_MOVE) {
+      se = se->as.unary.operand;
+    }
+    if (se != NULL &&
+        (se->kind == LANG_EXPR_FIELD || se->kind == LANG_EXPR_INDEX ||
+         (se->kind == LANG_EXPR_UNARY &&
+          se->as.unary.op == LANG_UN_DEREF))) {
+      fn_issue(F, SIZE_MAX, "E0200",
+               "matching a drop-typed field or element by value is not "
+               "supported; match the whole value");
+      return 1;
+    }
   }
   uint32_t tmp = 0;
   if (fn_add_local(F, "$match", stype, &tmp) != 0) {
@@ -7524,74 +11444,195 @@ static int lower_match(FnLower *F, const LangStmt *st) {
     return 1;
   }
   F->fn->instrs[stmp].a = tmp;
+  size_t match_mark = F->n_drops;
+  size_t temp_drop_idx = SIZE_MAX;
+  if (stype_drop) {
+    temp_drop_idx = F->n_drops;
+    if (fn_add_drop(F, tmp, stype, F->scope_depth, scrut->span, 1) != 0) {
+      return 1;
+    }
+    const LangExpr *se = scrut;
+    if (se->kind == LANG_EXPR_UNARY && se->as.unary.op == LANG_UN_MOVE) {
+      se = se->as.unary.operand;
+    }
+    if (se != NULL && se->kind == LANG_EXPR_IDENT) {
+      if (fn_mark_moved_expr(F, se, scrut->span) != 0) {
+        return 1;
+      }
+    }
+  }
   uint32_t end_label = fn_new_label(F);
   for (size_t ai = 0; ai < st->as.match_stmt.n_arms; ai++) {
     const LangMatchArm *arm = &st->as.match_stmt.arms[ai];
+    size_t arm_mark = F->n_drops;
+    uint32_t arm_fail = fn_new_label(F);
     uint32_t next_label = fn_new_label(F);
     size_t save_entries = F->n_entries;
-    if (lower_pattern_match(F, &arm->pattern, stype, tmp, next_label) != 0) {
+    PatternBindSlot pb_slots[LIR_MAX_PATTERN_BINDINGS];
+    size_t n_pb_slots = 0;
+    F->scope_depth++;
+    if (lower_pattern_prepare(F, &arm->pattern, stype, pb_slots,
+                              &n_pb_slots, arm->span) != 0 ||
+        lower_pattern_match(F, &arm->pattern, stype, tmp, arm_fail,
+                            pb_slots, n_pb_slots) != 0) {
+      F->scope_depth--;
+      F->n_drops = arm_mark;
       F->n_entries = save_entries;
       return 1;
     }
     if (arm->guard != NULL) {
       if (lower_expr(F, arm->guard) != 0) {
+        F->scope_depth--;
+        F->n_drops = arm_mark;
         F->n_entries = save_entries;
         return 1;
       }
       size_t gj = fn_emit(F, LIR_JZ, LIR_T_BOOL, arm->guard->span);
       if (gj == SIZE_MAX) {
+        F->scope_depth--;
+        F->n_drops = arm_mark;
         F->n_entries = save_entries;
         return 1;
       }
-      F->fn->instrs[gj].a = next_label;
+      F->fn->instrs[gj].a = arm_fail;
     }
+    for (size_t di = arm_mark; di < F->n_drops; di++) {
+      if (fn_set_entry_flags(F, &F->drops[di], 1, arm->span) != 0) {
+        F->scope_depth--;
+        F->n_drops = arm_mark;
+        F->n_entries = save_entries;
+        return 1;
+      }
+    }
+    if (stype_drop) {
+      if (fn_set_entry_flags(F, &F->drops[temp_drop_idx], 0,
+                             scrut->span) != 0 ||
+          lower_pattern_unmatched(F, &arm->pattern, stype, tmp, arm->span,
+                                  0u) != 0) {
+        F->scope_depth--;
+        F->n_drops = arm_mark;
+        F->n_entries = save_entries;
+        return 1;
+      }
+    }
+    int arm_exits = 0;
     if (arm->block != NULL) {
       if (lower_block(F, arm->block) != 0) {
+        F->scope_depth--;
+        F->n_drops = arm_mark;
         F->n_entries = save_entries;
         return 1;
       }
+      arm_exits = block_always_exits(arm->block);
     } else if (arm->expr != NULL) {
       if (lower_expr(F, arm->expr) != 0) {
+        F->scope_depth--;
+        F->n_drops = arm_mark;
         F->n_entries = save_entries;
         return 1;
       }
       if (arm->expr->type != NULL &&
           arm->expr->type->kind != LANG_TYPE_VOID) {
-        if (fn_emit(F, LIR_POP, LANG_IR_NO_INDEX, arm->expr->span) ==
-            SIZE_MAX) {
+        uint32_t et = 0;
+        if (lower_expr_type(F, arm->expr, &et) != 0) {
+          F->scope_depth--;
+          F->n_drops = arm_mark;
+          F->n_entries = save_entries;
+          return 1;
+        }
+        if (fn_type_needs_drop(F, et) &&
+            expr_is_temp_value(arm->expr)) {
+          uint32_t rtmp = 0;
+          if (fn_add_local(F, "$matchres", et, &rtmp) != 0) {
+            F->scope_depth--;
+            F->n_drops = arm_mark;
+            F->n_entries = save_entries;
+            return 1;
+          }
+          size_t rsi = fn_emit(F, LIR_STORE_LOCAL, et, arm->expr->span);
+          if (rsi == SIZE_MAX) {
+            F->scope_depth--;
+            F->n_drops = arm_mark;
+            F->n_entries = save_entries;
+            return 1;
+          }
+          F->fn->instrs[rsi].a = rtmp;
+          if (fn_emit_destroy_value(F, rtmp, et, arm->expr->span, 0u) !=
+              0) {
+            F->scope_depth--;
+            F->n_drops = arm_mark;
+            F->n_entries = save_entries;
+            return 1;
+          }
+        } else if (fn_emit(F, LIR_POP, LANG_IR_NO_INDEX,
+                           arm->expr->span) == SIZE_MAX) {
+          F->scope_depth--;
+          F->n_drops = arm_mark;
           F->n_entries = save_entries;
           return 1;
         }
       }
     }
-    int arm_exits =
-        arm->block != NULL && block_always_exits(arm->block);
     if (!arm_exits) {
+      if (fn_emit_drops_from(F, arm_mark) != 0) {
+        F->scope_depth--;
+        F->n_drops = arm_mark;
+        F->n_entries = save_entries;
+        return 1;
+      }
       size_t jm = fn_emit(F, LIR_JMP, LANG_IR_NO_INDEX, arm->span);
       if (jm == SIZE_MAX) {
+        F->scope_depth--;
+        F->n_drops = arm_mark;
         F->n_entries = save_entries;
         return 1;
       }
       F->fn->instrs[jm].a = end_label;
     }
+    size_t lf = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, arm->span);
+    if (lf == SIZE_MAX) {
+      F->scope_depth--;
+      F->n_drops = arm_mark;
+      F->n_entries = save_entries;
+      return 1;
+    }
+    F->fn->instrs[lf].a = arm_fail;
+    if (fn_emit_drops_from(F, arm_mark) != 0) {
+      F->scope_depth--;
+      F->n_drops = arm_mark;
+      F->n_entries = save_entries;
+      return 1;
+    }
     size_t ln = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, arm->span);
     if (ln == SIZE_MAX) {
+      F->scope_depth--;
+      F->n_drops = arm_mark;
       F->n_entries = save_entries;
       return 1;
     }
     F->fn->instrs[ln].a = next_label;
+    F->scope_depth--;
+    F->n_drops = arm_mark;
     F->n_entries = save_entries;
+  }
+  if (temp_drop_idx != SIZE_MAX) {
+    if (fn_emit_drop_one(F, &F->drops[temp_drop_idx], st->span) != 0) {
+      F->n_drops = match_mark;
+      return 1;
+    }
   }
   /* No arm matched: fail closed with a clear runtime error (exit 1). */
   {
     LangSpan sp = st->span;
     size_t pf = fn_emit(F, LIR_PUSH_BOOL, LIR_T_BOOL, sp);
     if (pf == SIZE_MAX) {
+      F->n_drops = match_mark;
       return 1;
     }
     F->fn->instrs[pf].u64 = 0;
     size_t af = fn_emit(F, LIR_CALL_BUILTIN, LIR_T_VOID, sp);
     if (af == SIZE_MAX) {
+      F->n_drops = match_mark;
       return 1;
     }
     F->fn->instrs[af].a = LIR_B_ASSERT;
@@ -7599,9 +11640,11 @@ static int lower_match(FnLower *F, const LangStmt *st) {
   }
   size_t le = fn_emit(F, LIR_LABEL, LANG_IR_NO_INDEX, st->span);
   if (le == SIZE_MAX) {
+    F->n_drops = match_mark;
     return 1;
   }
   F->fn->instrs[le].a = end_label;
+  F->n_drops = match_mark;
   return 0;
 }
 
@@ -7619,7 +11662,7 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
         fn_issue(F, SIZE_MAX, "E0200", "local cannot have type void");
         return 1;
       }
-      if (lower_expr(F, st->as.local.init) != 0) {
+      if (lower_expr_implicit_move(F, st->as.local.init) != 0) {
         return 1;
       }
       uint32_t slot = 0;
@@ -7634,9 +11677,14 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
       if (fn_push_entry(F, st->as.local.name, slot) != 0) {
         return 1;
       }
-      const LangItem *drop = find_drop_item_for_type(F->L,
-                                                     st->as.local.type);
-      if (drop != NULL && fn_add_drop(F, slot, t, drop) != 0) {
+      uint32_t gkind = ir_lang_type_guard_kind(st->as.local.type);
+      if (gkind != 0u) {
+        if (fn_add_guard_drop(F, slot, gkind, F->scope_depth,
+                              st->span) != 0) {
+          return 1;
+        }
+      } else if (fn_type_needs_drop(F, t) &&
+                 fn_add_drop(F, slot, t, F->scope_depth, st->span, 1) != 0) {
         return 1;
       }
       return 0;
@@ -7647,6 +11695,30 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
         return 1;
       }
       if (e->type != NULL && e->type->kind != LANG_TYPE_VOID) {
+        uint32_t t = 0;
+        if (lower_expr_type(F, e, &t) != 0) {
+          return 1;
+        }
+        if (fn_type_needs_drop(F, t) && expr_is_temp_value(e)) {
+          uint32_t tmp = 0;
+          if (fn_add_local(F, "$drop_temp", t, &tmp) != 0) {
+            return 1;
+          }
+          size_t si = fn_emit(F, LIR_STORE_LOCAL, t, st->span);
+          if (si == SIZE_MAX) {
+            return 1;
+          }
+          F->fn->instrs[si].a = tmp;
+          size_t mark = F->n_drops;
+          if (fn_add_drop(F, tmp, t, F->scope_depth, st->span, 1) != 0) {
+            return 1;
+          }
+          if (fn_emit_drop_one(F, &F->drops[mark], st->span) != 0) {
+            return 1;
+          }
+          F->n_drops = mark;
+          return 0;
+        }
         return fn_emit(F, LIR_POP, LANG_IR_NO_INDEX, st->span) == SIZE_MAX
                    ? 1
                    : 0;
@@ -7785,6 +11857,9 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
         if (fn_emit_contract_exit(F, LIR_T_VOID, st->span) != 0) {
           return 1;
         }
+        if (fn_emit_view_token_clear(F, st->span) != 0) {
+          return 1;
+        }
         return fn_emit(F, LIR_RET, LIR_T_VOID, st->span) == SIZE_MAX ? 1 : 0;
       }
       if (rt == LIR_T_VOID) {
@@ -7792,7 +11867,7 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
                  "return with a value in void function");
         return 1;
       }
-      if (lower_expr(F, st->as.return_stmt.value) != 0) {
+      if (lower_expr_implicit_move(F, st->as.return_stmt.value) != 0) {
         return 1;
       }
       LangTryShape rshape;
@@ -7886,6 +11961,9 @@ static int lower_stmt(FnLower *F, const LangStmt *st) {
         F->fn->instrs[li].a = tmp;
       }
       if (fn_emit_contract_exit(F, rt, st->span) != 0) {
+        return 1;
+      }
+      if (fn_emit_view_token_clear(F, st->span) != 0) {
         return 1;
       }
       return fn_emit(F, LIR_RET, rt, st->span) == SIZE_MAX ? 1 : 0;
@@ -8058,6 +12136,161 @@ static int fn_add_header(Lower *L, const LangItem *it, int is_extern,
   return 0;
 }
 
+static int expr_has_view_addr(const LangExpr *e);
+
+static int block_has_view_addr(const LangBlock *blk) {
+  if (blk == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < blk->count; i++) {
+    const LangStmt *st = blk->stmts[i];
+    if (st == NULL) {
+      continue;
+    }
+    switch (st->kind) {
+      case LANG_STMT_LOCAL:
+        if (expr_has_view_addr(st->as.local.init)) {
+          return 1;
+        }
+        break;
+      case LANG_STMT_EXPR:
+        if (expr_has_view_addr(st->as.expr_stmt.expr)) {
+          return 1;
+        }
+        break;
+      case LANG_STMT_IF: {
+        const LangStmt *ei = st;
+        while (ei != NULL && ei->kind == LANG_STMT_IF) {
+          if (expr_has_view_addr(ei->as.if_stmt.cond) ||
+              block_has_view_addr(ei->as.if_stmt.then_block) ||
+              block_has_view_addr(ei->as.if_stmt.else_block)) {
+            return 1;
+          }
+          ei = ei->as.if_stmt.else_if;
+        }
+        break;
+      }
+      case LANG_STMT_WHILE:
+        if (expr_has_view_addr(st->as.while_stmt.cond) ||
+            block_has_view_addr(st->as.while_stmt.body)) {
+          return 1;
+        }
+        break;
+      case LANG_STMT_FOR:
+        if (expr_has_view_addr(st->as.for_stmt.iter) ||
+            block_has_view_addr(st->as.for_stmt.body)) {
+          return 1;
+        }
+        break;
+      case LANG_STMT_LOOP:
+        if (block_has_view_addr(st->as.loop_stmt.body)) {
+          return 1;
+        }
+        break;
+      case LANG_STMT_RETURN:
+        if (expr_has_view_addr(st->as.return_stmt.value)) {
+          return 1;
+        }
+        break;
+      case LANG_STMT_DEFER:
+        if (block_has_view_addr(st->as.defer_stmt.body)) {
+          return 1;
+        }
+        break;
+      case LANG_STMT_UNCHECKED:
+        if (expr_has_view_addr(st->as.unchecked_stmt.requires) ||
+            block_has_view_addr(st->as.unchecked_stmt.body)) {
+          return 1;
+        }
+        break;
+      case LANG_STMT_SCOPE:
+        if (block_has_view_addr(st->as.scope_stmt.body)) {
+          return 1;
+        }
+        break;
+      case LANG_STMT_MATCH:
+        if (expr_has_view_addr(st->as.match_stmt.scrutinee)) {
+          return 1;
+        }
+        for (size_t a = 0; a < st->as.match_stmt.n_arms; a++) {
+          const LangMatchArm *arm = &st->as.match_stmt.arms[a];
+          if (expr_has_view_addr(arm->guard) ||
+              block_has_view_addr(arm->block) ||
+              expr_has_view_addr(arm->expr)) {
+            return 1;
+          }
+        }
+        break;
+      default:
+        break;
+    }
+  }
+  return 0;
+}
+
+static int expr_has_view_addr(const LangExpr *e) {
+  if (e == NULL) {
+    return 0;
+  }
+  if (e->kind == LANG_EXPR_UNARY &&
+      (e->as.unary.op == LANG_UN_ADDR || e->as.unary.op == LANG_UN_ADDR_MUT) &&
+      e->type != NULL && e->type->is_view) {
+    return 1;
+  }
+  switch (e->kind) {
+    case LANG_EXPR_UNARY:
+      return expr_has_view_addr(e->as.unary.operand);
+    case LANG_EXPR_BINARY:
+      return expr_has_view_addr(e->as.binary.lhs) ||
+             expr_has_view_addr(e->as.binary.rhs);
+    case LANG_EXPR_ASSIGN:
+      return expr_has_view_addr(e->as.assign.target) ||
+             expr_has_view_addr(e->as.assign.value);
+    case LANG_EXPR_CALL:
+      if (expr_has_view_addr(e->as.call.callee)) {
+        return 1;
+      }
+      for (size_t i = 0; i < e->as.call.n_args; i++) {
+        if (expr_has_view_addr(e->as.call.args[i])) {
+          return 1;
+        }
+      }
+      return 0;
+    case LANG_EXPR_INDEX:
+      return expr_has_view_addr(e->as.index.base) ||
+             expr_has_view_addr(e->as.index.index);
+    case LANG_EXPR_FIELD:
+      return expr_has_view_addr(e->as.field.base);
+    case LANG_EXPR_ARRAY:
+      for (size_t i = 0; i < e->as.array.count; i++) {
+        if (expr_has_view_addr(e->as.array.elems[i])) {
+          return 1;
+        }
+      }
+      return 0;
+    case LANG_EXPR_TUPLE:
+      for (size_t i = 0; i < e->as.tuple.count; i++) {
+        if (expr_has_view_addr(e->as.tuple.elems[i])) {
+          return 1;
+        }
+      }
+      return 0;
+    case LANG_EXPR_BLOCK:
+      return block_has_view_addr(e->as.block.block);
+    case LANG_EXPR_CAST:
+      return expr_has_view_addr(e->as.cast.operand);
+    case LANG_EXPR_TRY:
+      return expr_has_view_addr(e->as.try_expr.operand);
+    case LANG_EXPR_COALESCE:
+      return expr_has_view_addr(e->as.coalesce.lhs) ||
+             expr_has_view_addr(e->as.coalesce.rhs);
+    case LANG_EXPR_SPAWN:
+      return expr_has_view_addr(e->as.spawn.call);
+    default:
+      return 0;
+  }
+}
+
 static int lower_one_function(Lower *L, uint32_t fidx, const LangItem *it) {
   LangIrFunction *fn = &L->irm->funcs[fidx];
   FnLower F;
@@ -8076,25 +12309,64 @@ static int lower_one_function(Lower *L, uint32_t fidx, const LangItem *it) {
                      fn->param_types[i], &slot) != 0) {
       free(F.entries);
       free(F.defers);
-      free(F.drops);
+      fn_free_drop_entries(&F);
       return 1;
     }
     if (slot != (uint32_t)i) {
       fn_issue(&F, SIZE_MAX, "E0000", "parameter slot mismatch");
       free(F.entries);
       free(F.defers);
-      free(F.drops);
+      fn_free_drop_entries(&F);
       return 1;
     }
     if (fn_push_entry(&F, fn->locals[slot].name, slot) != 0) {
       free(F.entries);
       free(F.defers);
-      free(F.drops);
+      fn_free_drop_entries(&F);
       return 1;
     }
   }
-  int rc = fn_emit_contract_entry(&F);
+  if (params != NULL) {
+    for (size_t i = 0; i < fn->n_params && i < ast_n_params; i++) {
+      if (!params[i].is_move || params[i].type == NULL) {
+        continue;
+      }
+      if (fn_type_needs_drop(&F, fn->param_types[i]) &&
+          fn_add_drop(&F, (uint32_t)i, fn->param_types[i], 1u,
+                      params[i].span, 1) != 0) {
+        free(F.entries);
+        free(F.defers);
+        fn_free_drop_entries(&F);
+        return 1;
+      }
+    }
+  }
+  int rc = 0;
   const LangBlock *body = ir_item_body(it);
+  if (body != NULL && block_has_view_addr(body)) {
+    uint32_t tok = 0;
+    if (fn_add_local(&F, "$view_owner", LIR_T_I64, &tok) != 0) {
+      rc = 1;
+    } else {
+      F.view_token_slot = tok;
+      F.has_view_token = 1;
+      size_t zi = fn_emit(&F, LIR_PUSH_I64, LIR_T_I64, it->span);
+      if (zi == SIZE_MAX) {
+        rc = 1;
+      } else {
+        F.fn->instrs[zi].i64 = 1;
+        size_t si = fn_emit(&F, LIR_STORE_LOCAL, LIR_T_I64, it->span);
+        if (si == SIZE_MAX) {
+          rc = 1;
+        } else {
+          F.fn->instrs[si].a = tok;
+        }
+      }
+    }
+  }
+  if (rc == 0) {
+    rc = fn_emit_contract_entry(&F);
+  }
   if (body == NULL) {
     rc = 1;
   }
@@ -8112,22 +12384,117 @@ static int lower_one_function(Lower *L, uint32_t fidx, const LangItem *it) {
           sp.line = fn->instrs[fn->n_instrs - 1u].line;
           sp.column = fn->instrs[fn->n_instrs - 1u].col;
         }
-        if (fn->ret_type == LIR_T_VOID) {
+        if (fn_emit_drops_exiting_depth(&F, 0) != 0) {
+          rc = 1;
+        } else if (fn->ret_type == LIR_T_VOID) {
           if (fn_emit_contract_exit(&F, LIR_T_VOID, sp) != 0 ||
+              fn_emit_view_token_clear(&F, sp) != 0 ||
               fn_emit(&F, LIR_RET, LIR_T_VOID, sp) == SIZE_MAX) {
             rc = 1;
           }
         } else if (emit_zero_value(&F, fn->ret_type, sp) != 0 ||
                    fn_emit_contract_exit(&F, fn->ret_type, sp) != 0 ||
+                   fn_emit_view_token_clear(&F, sp) != 0 ||
                    fn_emit(&F, LIR_RET, fn->ret_type, sp) == SIZE_MAX) {
           rc = 1;
         }
       }
     }
   }
+  if (rc == 0 && !F.failed) {
+    size_t nflags = 0;
+    size_t add = 0;
+    for (size_t i = 0; i < fn->n_locals; i++) {
+      const LangIrLocal *lc = &fn->locals[i];
+      if (lc->name != NULL && strcmp(lc->name, "$dropflag") == 0) {
+        nflags++;
+        add += 2u;
+      } else if (lc->name != NULL &&
+                 strcmp(lc->name, "$dropflags") == 0 &&
+                 lc->type < F.L->irm->n_types &&
+                 F.L->irm->types[lc->type].kind == LIR_T_ARRAY &&
+                 F.L->irm->types[lc->type].len >= 0) {
+        nflags++;
+        add += (size_t)F.L->irm->types[lc->type].len + 2u;
+      }
+    }
+    if (nflags > 0) {
+      size_t oldn = fn->n_instrs;
+      if (oldn > SIZE_MAX / sizeof(LangIrInstr) - add) {
+        fn_issue(&F, SIZE_MAX, "E0000", "instruction count overflow");
+        rc = 1;
+      } else {
+        LangIrInstr *old = fn->instrs;
+        LangIrInstr *ni = (LangIrInstr *)calloc(oldn + add,
+                                                sizeof(LangIrInstr));
+        if (ni == NULL) {
+          fn_issue(&F, SIZE_MAX, "E0000",
+                   "out of memory lowering function");
+          rc = 1;
+        } else {
+          uint32_t pline = oldn > 0 ? old[0].line : 0u;
+          uint32_t pcol = oldn > 0 ? old[0].col : 0u;
+          size_t w = 0;
+          for (size_t i = 0; i < fn->n_locals; i++) {
+            const LangIrLocal *lc = &fn->locals[i];
+            if (lc->name == NULL) {
+              continue;
+            }
+            if (strcmp(lc->name, "$dropflag") == 0) {
+              LangIrInstr *p = &ni[w++];
+              p->op = LIR_PUSH_BOOL;
+              p->type = LIR_T_BOOL;
+              p->a = LANG_IR_NO_INDEX;
+              p->u64 = 0;
+              p->line = pline;
+              p->col = pcol;
+              LangIrInstr *s = &ni[w++];
+              s->op = LIR_STORE_LOCAL;
+              s->type = LIR_T_BOOL;
+              s->a = (uint32_t)i;
+              s->line = pline;
+              s->col = pcol;
+            } else if (strcmp(lc->name, "$dropflags") == 0 &&
+                       lc->type < F.L->irm->n_types &&
+                       F.L->irm->types[lc->type].kind == LIR_T_ARRAY &&
+                       F.L->irm->types[lc->type].len >= 0) {
+              int64_t chunks = F.L->irm->types[lc->type].len;
+              for (int64_t c = 0; c < chunks; c++) {
+                LangIrInstr *p = &ni[w++];
+                p->op = LIR_PUSH_U64;
+                p->type = LIR_T_U64;
+                p->a = LANG_IR_NO_INDEX;
+                p->u64 = 0;
+                p->line = pline;
+                p->col = pcol;
+              }
+              LangIrInstr *a = &ni[w++];
+              a->op = LIR_ARRAY_NEW;
+              a->type = lc->type;
+              a->a = (uint32_t)chunks;
+              a->line = pline;
+              a->col = pcol;
+              LangIrInstr *s = &ni[w++];
+              s->op = LIR_STORE_LOCAL;
+              s->type = lc->type;
+              s->a = (uint32_t)i;
+              s->line = pline;
+              s->col = pcol;
+            }
+          }
+          if (oldn > 0) {
+            memcpy(ni + add, old, oldn * sizeof(LangIrInstr));
+          }
+          free(old);
+          fn->instrs = ni;
+          fn->n_instrs = oldn + add;
+        }
+      }
+    }
+  }
   free(F.entries);
   free(F.defers);
-  free(F.drops);
+  fn_free_drop_entries(&F);
   return (rc != 0 || F.failed) ? 1 : 0;
 }
 
@@ -8174,7 +12541,7 @@ static int lower_init_function(Lower *L, uint32_t fidx) {
   }
   free(F.entries);
   free(F.defers);
-  free(F.drops);
+  fn_free_drop_entries(&F);
   return (rc != 0 || F.failed) ? 1 : 0;
 }
 
@@ -8265,6 +12632,11 @@ static void reach_expr(ReachCtx *rc, const LangExpr *e) {
         reach_expr(rc, e->as.array.elems[i]);
       }
       break;
+    case LANG_EXPR_TUPLE:
+      for (size_t i = 0; i < e->as.tuple.count; i++) {
+        reach_expr(rc, e->as.tuple.elems[i]);
+      }
+      break;
     case LANG_EXPR_BLOCK:
       reach_block(rc, e->as.block.block);
       break;
@@ -8286,7 +12658,18 @@ static void reach_expr(ReachCtx *rc, const LangExpr *e) {
         reach_name(rc,
                    e->as.spawn.call->as.call.callee->as.ident.name);
       }
+      reach_expr(rc, e->as.spawn.delay);
       reach_expr(rc, e->as.spawn.call);
+      break;
+    case LANG_EXPR_TIMER:
+      if (e->as.timer.call != NULL &&
+          e->as.timer.call->kind == LANG_EXPR_CALL &&
+          e->as.timer.call->as.call.callee != NULL &&
+          e->as.timer.call->as.call.callee->kind == LANG_EXPR_IDENT) {
+        reach_name(rc,
+                   e->as.timer.call->as.call.callee->as.ident.name);
+      }
+      reach_expr(rc, e->as.timer.call);
       break;
     default:
       break;
@@ -8477,7 +12860,7 @@ static int lower_test_main(Lower *L, uint32_t main_fidx, uint32_t test_fidx,
     if (emit_zero_value(&F, test_fn->param_types[i], span) != 0) {
       free(F.entries);
       free(F.defers);
-      free(F.drops);
+      fn_free_drop_entries(&F);
       return 1;
     }
   }
@@ -8485,14 +12868,14 @@ static int lower_test_main(Lower *L, uint32_t main_fidx, uint32_t test_fidx,
   if (ret_type != LIR_T_VOID && ret_type != LIR_T_BOOL) {
     free(F.entries);
     free(F.defers);
-    free(F.drops);
+    fn_free_drop_entries(&F);
     return 1;
   }
   size_t ci = fn_emit(&F, LIR_CALL, ret_type, span);
   if (ci == SIZE_MAX) {
     free(F.entries);
     free(F.defers);
-    free(F.drops);
+    fn_free_drop_entries(&F);
     return 1;
   }
   main_fn->instrs[ci].a = test_fidx;
@@ -8503,7 +12886,7 @@ static int lower_test_main(Lower *L, uint32_t main_fidx, uint32_t test_fidx,
     if (jz == SIZE_MAX) {
       free(F.entries);
       free(F.defers);
-      free(F.drops);
+      fn_free_drop_entries(&F);
       return 1;
     }
     main_fn->instrs[jz].a = fail_label;
@@ -8511,21 +12894,21 @@ static int lower_test_main(Lower *L, uint32_t main_fidx, uint32_t test_fidx,
     if (z == SIZE_MAX) {
       free(F.entries);
       free(F.defers);
-      free(F.drops);
+      fn_free_drop_entries(&F);
       return 1;
     }
     main_fn->instrs[z].i64 = 0;
     if (fn_emit(&F, LIR_RET, LIR_T_I32, span) == SIZE_MAX) {
       free(F.entries);
       free(F.defers);
-      free(F.drops);
+      fn_free_drop_entries(&F);
       return 1;
     }
     size_t lab = fn_emit(&F, LIR_LABEL, LANG_IR_NO_INDEX, span);
     if (lab == SIZE_MAX) {
       free(F.entries);
       free(F.defers);
-      free(F.drops);
+      fn_free_drop_entries(&F);
       return 1;
     }
     main_fn->instrs[lab].a = fail_label;
@@ -8533,14 +12916,14 @@ static int lower_test_main(Lower *L, uint32_t main_fidx, uint32_t test_fidx,
     if (o == SIZE_MAX) {
       free(F.entries);
       free(F.defers);
-      free(F.drops);
+      fn_free_drop_entries(&F);
       return 1;
     }
     main_fn->instrs[o].i64 = 1;
     if (fn_emit(&F, LIR_RET, LIR_T_I32, span) == SIZE_MAX) {
       free(F.entries);
       free(F.defers);
-      free(F.drops);
+      fn_free_drop_entries(&F);
       return 1;
     }
   } else {
@@ -8548,20 +12931,20 @@ static int lower_test_main(Lower *L, uint32_t main_fidx, uint32_t test_fidx,
     if (z == SIZE_MAX) {
       free(F.entries);
       free(F.defers);
-      free(F.drops);
+      fn_free_drop_entries(&F);
       return 1;
     }
     main_fn->instrs[z].i64 = 0;
     if (fn_emit(&F, LIR_RET, LIR_T_I32, span) == SIZE_MAX) {
       free(F.entries);
       free(F.defers);
-      free(F.drops);
+      fn_free_drop_entries(&F);
       return 1;
     }
   }
   free(F.entries);
   free(F.defers);
-  free(F.drops);
+  fn_free_drop_entries(&F);
   return F.failed ? 1 : 0;
 }
 

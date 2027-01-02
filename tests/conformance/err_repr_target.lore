@@ -1,0 +1,4 @@
+// test: @repr is only valid on struct and enum declarations
+// expect-error: E0001
+@repr(c)
+fn main() -> i32 { return 0; }

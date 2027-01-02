@@ -1,0 +1,7 @@
+import svc;
+
+pub provider FixedClock : svc::Clock {
+  fn now() -> i64 {
+    return 42;
+  }
+}

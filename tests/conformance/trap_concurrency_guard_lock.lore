@@ -1,0 +1,7 @@
+// expect-trap: R0006
+fn main() -> i32 {
+  mutex[i32] m = mutex_new[i32](1);
+  bool ok = mutex_lock(m);
+  MutexGuard[i32] g = mutex_guard_lock(m);
+  return 0;
+}

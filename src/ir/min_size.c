@@ -91,6 +91,9 @@ static void free_type_contents(LangIrType *t) {
   free(t->variants);
   t->variants = NULL;
   t->n_variants = 0u;
+  free(t->fn_params);
+  t->fn_params = NULL;
+  t->n_fn_params = 0u;
 }
 
 static int count_module_locals(const LangIrModule *mod, size_t *out) {
@@ -146,11 +149,13 @@ static int mark_reachable(const LangIrModule *mod, uint8_t *live_func,
     const LangIrFunction *fn = &mod->funcs[fi];
     for (size_t i = 0; i < fn->n_instrs; i++) {
       const LangIrInstr *in = &fn->instrs[i];
-      if (in->op != LIR_CALL) {
+      if (in->op != LIR_CALL && in->op != LIR_FN_ADDR) {
         continue;
       }
       if ((size_t)in->a >= nf) {
-        ms_issue_internal(issues, "call target out of range");
+        ms_issue_internal(issues, in->op == LIR_CALL
+                                      ? "call target out of range"
+                                      : "function address target out of range");
         return 1;
       }
       if (!live_func[in->a]) {
@@ -1568,7 +1573,8 @@ static int phase_locals(LangIrModule *mod, LangIrIssueList *issues) {
     }
     for (size_t ii = 0; ii < fn->n_instrs; ii++) {
       const LangIrInstr *in = &fn->instrs[ii];
-      if (in->op != LIR_LOAD_LOCAL && in->op != LIR_STORE_LOCAL) {
+      if (in->op != LIR_LOAD_LOCAL && in->op != LIR_STORE_LOCAL &&
+          in->op != LIR_LADDR_LOCAL) {
         continue;
       }
       if ((size_t)in->a >= n_local) {
@@ -1623,7 +1629,8 @@ static int phase_locals(LangIrModule *mod, LangIrIssueList *issues) {
     fn->n_locals = new_n;
     for (size_t ii = 0; ii < fn->n_instrs; ii++) {
       LangIrInstr *in = &fn->instrs[ii];
-      if (in->op != LIR_LOAD_LOCAL && in->op != LIR_STORE_LOCAL) {
+      if (in->op != LIR_LOAD_LOCAL && in->op != LIR_STORE_LOCAL &&
+          in->op != LIR_LADDR_LOCAL) {
         continue;
       }
       if ((size_t)in->a >= n_local || map[in->a] == LANG_IR_NO_INDEX) {
@@ -1718,6 +1725,12 @@ static int phase_types(LangIrModule *mod, LangIrIssueList *issues) {
     }
     for (size_t ii = 0; ii < fn->n_instrs; ii++) {
       const LangIrInstr *in = &fn->instrs[ii];
+      if (in->op == LIR_CALL_INDIRECT &&
+          mark_type_ref(in->a, n_types, used, issues) != 0) {
+        free(used);
+        free(map);
+        return 1;
+      }
       if (in->type == LANG_IR_NO_INDEX) {
         continue;
       }
@@ -1762,6 +1775,20 @@ static int phase_types(LangIrModule *mod, LangIrIssueList *issues) {
             return 1;
           }
         }
+      }
+    } else if (t->kind == LIR_T_FN) {
+      for (uint32_t p = 0; p < t->n_fn_params; p++) {
+        if (mark_type_ref(t->fn_params[p], n_types, used, issues) != 0) {
+          free(used);
+          free(map);
+          return 1;
+        }
+      }
+      if (t->fn_ret != LIR_T_VOID &&
+          mark_type_ref(t->fn_ret, n_types, used, issues) != 0) {
+        free(used);
+        free(map);
+        return 1;
       }
     } else {
       free(used);
@@ -1827,6 +1854,12 @@ static int phase_types(LangIrModule *mod, LangIrIssueList *issues) {
     }
     for (size_t ii = 0; ii < fn->n_instrs; ii++) {
       const LangIrInstr *in = &fn->instrs[ii];
+      if (in->op == LIR_CALL_INDIRECT &&
+          validate_type_map_ref(in->a, n_types, map, issues) != 0) {
+        free(used);
+        free(map);
+        return 1;
+      }
       if (in->type != LANG_IR_NO_INDEX &&
           validate_type_map_ref(in->type, n_types, map, issues) != 0) {
         free(used);
@@ -1865,6 +1898,21 @@ static int phase_types(LangIrModule *mod, LangIrIssueList *issues) {
             return 1;
           }
         }
+      }
+    } else if (t->kind == LIR_T_FN) {
+      for (uint32_t p = 0; p < t->n_fn_params; p++) {
+        if (validate_type_map_ref(t->fn_params[p], n_types, map, issues) !=
+            0) {
+          free(used);
+          free(map);
+          return 1;
+        }
+      }
+      if (t->fn_ret != LIR_T_VOID &&
+          validate_type_map_ref(t->fn_ret, n_types, map, issues) != 0) {
+        free(used);
+        free(map);
+        return 1;
       }
     }
   }
@@ -1905,6 +1953,13 @@ static int phase_types(LangIrModule *mod, LangIrIssueList *issues) {
           var->payload_types[p] = map[var->payload_types[p]];
         }
       }
+    } else if (t->kind == LIR_T_FN) {
+      for (uint32_t p = 0; p < t->n_fn_params; p++) {
+        t->fn_params[p] = map[t->fn_params[p]];
+      }
+      if (t->fn_ret != LIR_T_VOID) {
+        t->fn_ret = map[t->fn_ret];
+      }
     }
   }
   for (size_t g = 0; g < mod->n_globals; g++) {
@@ -1921,6 +1976,9 @@ static int phase_types(LangIrModule *mod, LangIrIssueList *issues) {
     }
     for (size_t ii = 0; ii < fn->n_instrs; ii++) {
       LangIrInstr *in = &fn->instrs[ii];
+      if (in->op == LIR_CALL_INDIRECT) {
+        in->a = map[in->a];
+      }
       if (in->type != LANG_IR_NO_INDEX) {
         in->type = map[in->type];
       }
@@ -2516,7 +2574,7 @@ static int phase_functions(LangIrModule *mod, const uint8_t *live_func,
     const LangIrFunction *fn = &mod->funcs[f];
     for (size_t i = 0; i < fn->n_instrs; i++) {
       const LangIrInstr *in = &fn->instrs[i];
-      if (in->op != LIR_CALL) {
+      if (in->op != LIR_CALL && in->op != LIR_FN_ADDR) {
         continue;
       }
       if ((size_t)in->a >= nf || fold_to[in->a] == LANG_IR_NO_INDEX ||
@@ -2542,7 +2600,7 @@ static int phase_functions(LangIrModule *mod, const uint8_t *live_func,
     LangIrFunction *fn = &mod->funcs[f];
     for (size_t i = 0; i < fn->n_instrs; i++) {
       LangIrInstr *in = &fn->instrs[i];
-      if (in->op == LIR_CALL) {
+      if (in->op == LIR_CALL || in->op == LIR_FN_ADDR) {
         uint32_t rep_old = fold_to[in->a];
         in->a = func_new[rep_old];
       }

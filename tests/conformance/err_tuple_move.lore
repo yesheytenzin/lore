@@ -1,0 +1,8 @@
+// test: non-copy tuple moves and rejects use after move
+// expect-error: E0301
+fn main() -> i32 {
+  (str, i32) t = ("a", 1);
+  (str, i32) u = t;
+  str x = t.0;
+  return 0;
+}

@@ -2,6 +2,7 @@
 
 #include "store/sha256.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -106,7 +107,16 @@ struct Store {
   uint32_t tmp_counter;
   int dirty;
 
+  /* Counters since open (deterministic, no wall clock). */
+  uint64_t stat_evictions;
+  uint64_t stat_compactions;
+  uint64_t stat_truncated_bytes;
+  uint64_t stat_corrupt_records;
+  uint64_t stat_index_loads;
+  uint64_t stat_index_rebuilds;
+
   pthread_mutex_t mu;
+  char *root_path;
 };
 
 /* ---- low-level I/O ---------------------------------------------------- */
@@ -187,6 +197,9 @@ static int decode_log_header(const uint8_t h[LOG_HDR_SIZE]) {
   if (get_le32(h + 8) != LOG_HDR_SIZE) {
     return STORE_ERR_FORMAT;
   }
+  if (get_le32(h + 12) != 0u) {
+    return STORE_ERR_FORMAT;
+  }
   return STORE_OK;
 }
 
@@ -218,10 +231,24 @@ static int decode_rec_header(const uint8_t h[REC_HDR_SIZE], RecHeader *out) {
   if (out->flags != REC_FLAG_DATA && out->flags != REC_FLAG_TOMBSTONE) {
     return STORE_ERR_FORMAT;
   }
+  if (get_le32(h + 12) != 0u) {
+    return STORE_ERR_FORMAT;
+  }
   out->kind = get_le32(h + 8);
   out->key = get_le64(h + 16);
   out->len = get_le64(h + 24);
   memcpy(out->digest, h + 32, 32);
+  if (out->flags == REC_FLAG_TOMBSTONE) {
+    unsigned i;
+    if (out->len != 0u) {
+      return STORE_ERR_FORMAT;
+    }
+    for (i = 0; i < 32u; i++) {
+      if (out->digest[i] != 0u) {
+        return STORE_ERR_FORMAT;
+      }
+    }
+  }
   return STORE_OK;
 }
 
@@ -505,6 +532,7 @@ static int scan_range(Store *s, uint64_t start, uint64_t file_size,
 
     /* Data record: verify key prefix and full digest before indexing. */
     if (get_le64(rh.digest) != rh.key) {
+      s->stat_corrupt_records++;
       off += REC_HDR_SIZE + rh.len;
       continue;
     }
@@ -530,6 +558,7 @@ static int scan_range(Store *s, uint64_t start, uint64_t file_size,
       sha256_final(&sha, digest);
       if (memcmp(digest, rh.digest, 32) != 0) {
         bad = 1;
+        s->stat_corrupt_records++;
       }
       if (bad == 0) {
         r = state_put_entry(s, rh.key, rh.kind, off, rh.len, rh.digest, 1);
@@ -554,8 +583,52 @@ static int load_log_header(int fd, uint8_t hdr[LOG_HDR_SIZE]) {
   return r;
 }
 
+/* Verify that the log record at `off` is a data record with the exact
+ * header metadata claimed by an index entry, and that its payload hashes to
+ * the claimed 32-byte digest. Returns 1 valid, 0 invalid, negative on IO. */
+static int verify_data_record(Store *s, uint64_t off, uint64_t key,
+                              uint32_t kind, uint64_t len,
+                              const uint8_t digest[32]) {
+  uint8_t hdr[REC_HDR_SIZE];
+  RecHeader rh;
+  uint8_t buf[8192];
+  Sha256 sha;
+  uint8_t actual[32];
+  uint64_t remaining = len;
+  uint64_t pos = off + REC_HDR_SIZE;
+
+  if (read_at_full(s->log_fd, off, hdr, REC_HDR_SIZE) != 0) {
+    return STORE_ERR_IO;
+  }
+  if (decode_rec_header(hdr, &rh) != STORE_OK ||
+      rh.flags != REC_FLAG_DATA || rh.key != key || rh.kind != kind ||
+      rh.len != len || memcmp(rh.digest, digest, 32) != 0) {
+    return 0;
+  }
+  sha256_init(&sha);
+  while (remaining > 0u) {
+    size_t chunk = remaining > (uint64_t)sizeof(buf)
+                       ? sizeof(buf)
+                       : (size_t)remaining;
+    if (read_at_full(s->log_fd, pos, buf, chunk) != 0) {
+      return STORE_ERR_IO;
+    }
+    sha256_update(&sha, buf, chunk);
+    pos += chunk;
+    remaining -= chunk;
+  }
+  sha256_final(&sha, actual);
+  if (memcmp(actual, digest, 32) != 0) {
+    return 0;
+  }
+  return 1;
+}
+
 /* Try to load store.idx. Returns 1 if loaded, 0 if missing/invalid (caller
- * rebuilds from the log), or negative on fatal error. */
+ * rebuilds from the log), or negative on fatal error. An index is trusted
+ * only after its header matches the log, its entries are strictly sorted by
+ * key (deterministic layout), and every indexed record's header and full
+ * payload digest verify against the bytes on disk. */
 static int load_index(Store *s, uint64_t log_size,
                       const uint8_t log_hdr[LOG_HDR_SIZE],
                       uint64_t *synced_out) {
@@ -566,6 +639,7 @@ static int load_index(Store *s, uint64_t log_size,
   uint64_t count;
   uint64_t log_bytes;
   uint64_t i;
+  uint64_t prev_key = 0;
   size_t expected;
 
   fd = openat(s->dir_fd, "store.idx", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
@@ -636,9 +710,32 @@ static int load_index(Store *s, uint64_t log_size,
     kind = get_le32(eh + 8);
     offset = get_le64(eh + 16);
     len = get_le64(eh + 24);
+    if (get_le32(eh + 12) != 0u) {
+      close(fd);
+      state_clear(s);
+      return 0;
+    }
+    if (i > 0u && key <= prev_key) {
+      /* Index entries must be in strictly ascending key order. */
+      close(fd);
+      state_clear(s);
+      return 0;
+    }
+    prev_key = key;
     if (offset < LOG_HDR_SIZE || len > STORE_MAX_PAYLOAD ||
         offset > log_bytes || log_bytes - offset < REC_HDR_SIZE ||
         len > log_bytes - offset - REC_HDR_SIZE) {
+      close(fd);
+      state_clear(s);
+      return 0;
+    }
+    r = verify_data_record(s, offset, key, kind, len, eh + 32);
+    if (r < 0) {
+      close(fd);
+      state_clear(s);
+      return r;
+    }
+    if (r == 0) {
       close(fd);
       state_clear(s);
       return 0;
@@ -652,6 +749,7 @@ static int load_index(Store *s, uint64_t log_size,
   }
   close(fd);
   *synced_out = log_bytes;
+  s->stat_index_loads++;
   return 1;
 }
 
@@ -678,6 +776,7 @@ static int load_from_file(Store *s, uint64_t file_size) {
   }
   if (loaded == 0) {
     synced = LOG_HDR_SIZE;
+    s->stat_index_rebuilds++;
   }
   r = scan_range(s, synced, file_size, &end, &truncated);
   if (r < 0) {
@@ -688,6 +787,10 @@ static int load_from_file(Store *s, uint64_t file_size) {
     if (truncate_to(s->log_fd, end) != 0) {
       return STORE_ERR_IO;
     }
+    if (fsync(s->log_fd) != 0) {
+      return STORE_ERR_IO;
+    }
+    s->stat_truncated_bytes += file_size - end;
   }
   s->append_off = end;
   s->synced_bytes = end;
@@ -753,6 +856,10 @@ static int refresh_locked(Store *s) {
         if (truncate_to(s->log_fd, end) != 0) {
           return STORE_ERR_IO;
         }
+        if (fsync(s->log_fd) != 0) {
+          return STORE_ERR_IO;
+        }
+        s->stat_truncated_bytes += size - end;
       }
       s->append_off = end;
       s->synced_bytes = end;
@@ -777,17 +884,20 @@ static int append_record(Store *s, uint32_t flags, uint32_t kind,
   encode_rec_header(hdr, flags, kind, key, len, digest);
   if (write_at_full(s->log_fd, old, hdr, REC_HDR_SIZE) != 0) {
     (void)truncate_to(s->log_fd, old);
+    (void)fsync(s->log_fd);
     return STORE_ERR_IO;
   }
   if (len > 0u) {
     if (write_at_full(s->log_fd, old + REC_HDR_SIZE, payload,
                       (size_t)len) != 0) {
       (void)truncate_to(s->log_fd, old);
+      (void)fsync(s->log_fd);
       return STORE_ERR_IO;
     }
   }
   if (fsync(s->log_fd) != 0) {
     (void)truncate_to(s->log_fd, old);
+    (void)fsync(s->log_fd);
     return STORE_ERR_IO;
   }
   if (off_out != NULL) {
@@ -806,14 +916,18 @@ static int append_tombstone(Store *s, uint64_t key) {
 
 /* ---- lock helpers ----------------------------------------------------- */
 
-static int lock_acquire(Store *s) {
-  while (flock(s->lock_fd, LOCK_EX) != 0) {
+static int lock_acquire_mode(Store *s, int op) {
+  while (flock(s->lock_fd, op) != 0) {
     if (errno == EINTR) {
       continue;
     }
     return STORE_ERR_IO;
   }
   return STORE_OK;
+}
+
+static int lock_acquire(Store *s) {
+  return lock_acquire_mode(s, LOCK_EX);
 }
 
 static void lock_release(Store *s) {
@@ -847,6 +961,8 @@ static int create_temp_file(Store *s, const char *prefix, char *name_out,
   return STORE_ERR_IO;
 }
 
+static int cmp_entry_key(const void *a, const void *b);
+
 static int write_index_locked(Store *s) {
   char tmpname[128];
   int fd;
@@ -854,22 +970,42 @@ static int write_index_locked(Store *s) {
   uint8_t log_hdr[LOG_HDR_SIZE];
   uint8_t log_hash[32];
   uint64_t off = 0;
+  Entry *sorted = NULL;
+  size_t nlive = 0;
   size_t i;
   int r;
 
+  /* Deterministic index layout: live entries sorted strictly by key. */
+  if (s->live_count > 0u) {
+    sorted = (Entry *)malloc(s->live_count * sizeof(Entry));
+    if (sorted == NULL) {
+      return STORE_ERR_NOMEM;
+    }
+    for (i = 0; i < s->entry_count; i++) {
+      if (s->entries[i].live != 0u) {
+        sorted[nlive++] = s->entries[i];
+      }
+    }
+    if (nlive > 1u) {
+      qsort(sorted, nlive, sizeof(Entry), cmp_entry_key);
+    }
+  }
+
   fd = create_temp_file(s, "store.idx", tmpname, sizeof(tmpname));
   if (fd < 0) {
+    free(sorted);
     return fd;
   }
   if (read_at_full(s->log_fd, 0, log_hdr, LOG_HDR_SIZE) != 0) {
     close(fd);
     (void)unlinkat(s->dir_fd, tmpname, 0);
+    free(sorted);
     return STORE_ERR_IO;
   }
   sha256_buf(log_hdr, LOG_HDR_SIZE, log_hash);
   memcpy(hdr, IDX_MAGIC, 4);
   put_le32(hdr + 4, IDX_VERSION);
-  put_le64(hdr + 8, (uint64_t)s->live_count);
+  put_le64(hdr + 8, (uint64_t)nlive);
   put_le64(hdr + 16, s->append_off);
   put_le64(hdr + 24, get_le64(log_hash));
   if (write_at_full(fd, off, hdr, IDX_HDR_SIZE) != 0) {
@@ -877,12 +1013,9 @@ static int write_index_locked(Store *s) {
     goto fail;
   }
   off += IDX_HDR_SIZE;
-  for (i = 0; i < s->entry_count; i++) {
-    const Entry *e = &s->entries[i];
+  for (i = 0; i < nlive; i++) {
+    const Entry *e = &sorted[i];
     uint8_t eh[IDX_ENTRY_SIZE];
-    if (e->live == 0u) {
-      continue;
-    }
     memset(eh, 0, sizeof(eh));
     put_le64(eh, e->key);
     put_le32(eh + 8, e->kind);
@@ -901,19 +1034,23 @@ static int write_index_locked(Store *s) {
   }
   if (close(fd) != 0) {
     (void)unlinkat(s->dir_fd, tmpname, 0);
+    free(sorted);
     return STORE_ERR_IO;
   }
   if (renameat(s->dir_fd, tmpname, s->dir_fd, "store.idx") != 0) {
     (void)unlinkat(s->dir_fd, tmpname, 0);
+    free(sorted);
     return STORE_ERR_IO;
   }
   sync_dir_fd(s->dir_fd);
+  free(sorted);
   s->dirty = 0;
   return STORE_OK;
 
 fail:
   close(fd);
   (void)unlinkat(s->dir_fd, tmpname, 0);
+  free(sorted);
   return r;
 }
 
@@ -956,6 +1093,7 @@ static int evict_one_lru(Store *s, uint64_t exclude_key) {
       return r;
     }
     state_remove_key(s, key);
+    s->stat_evictions++;
     s->dirty = 1;
     return 1;
   }
@@ -1117,6 +1255,7 @@ static int compact_locked(Store *s) {
   if (r < 0) {
     return r;
   }
+  s->stat_compactions++;
   return write_index_locked(s);
 
 fail:
@@ -1124,6 +1263,64 @@ fail:
   (void)unlinkat(s->dir_fd, tmpname, 0);
   free(live);
   return r;
+}
+
+/* Remove stale temporary files left by a crashed writer. Caller holds the
+ * exclusive store lock, so no live process owns a temp file. */
+static void cleanup_stale_temps(Store *s) {
+  int dupfd = dup(s->dir_fd);
+  DIR *d;
+  struct dirent *ent;
+  if (dupfd < 0) {
+    return;
+  }
+  d = fdopendir(dupfd);
+  if (d == NULL) {
+    close(dupfd);
+    return;
+  }
+  while ((ent = readdir(d)) != NULL) {
+    const char *name = ent->d_name;
+    if (strncmp(name, "store.log.tmp.", 14u) == 0 ||
+        strncmp(name, "store.idx.tmp.", 14u) == 0) {
+      (void)unlinkat(s->dir_fd, name, 0);
+    }
+  }
+  closedir(d);
+}
+
+/* Prepare a read-only operation: take a shared lock when the cached log is
+ * unchanged (allowing concurrent readers), otherwise upgrade to the exclusive
+ * lock and run the normal refresh/recovery path. On OK the lock is held and
+ * *exclusive_out reports which mode; caller always calls lock_release(). */
+static int prepare_read_locked(Store *s, int *exclusive_out) {
+  struct stat st_path;
+  struct stat st_fd;
+  *exclusive_out = 0;
+  if (lock_acquire_mode(s, LOCK_SH) != 0) {
+    return STORE_ERR_IO;
+  }
+  if (s->have_ident != 0 && s->synced_bytes >= LOG_HDR_SIZE &&
+      fstatat(s->dir_fd, "store.log", &st_path, AT_SYMLINK_NOFOLLOW) == 0 &&
+      S_ISREG(st_path.st_mode) && st_path.st_dev == s->log_dev &&
+      st_path.st_ino == s->log_ino && fstat(s->log_fd, &st_fd) == 0 &&
+      st_fd.st_size >= 0 &&
+      (uint64_t)st_fd.st_size == s->synced_bytes) {
+    return STORE_OK;
+  }
+  lock_release(s);
+  if (lock_acquire(s) != 0) {
+    return STORE_ERR_IO;
+  }
+  {
+    int r = refresh_locked(s);
+    if (r < 0) {
+      lock_release(s);
+      return r;
+    }
+  }
+  *exclusive_out = 1;
+  return STORE_OK;
 }
 
 /* ---- public API ------------------------------------------------------- */
@@ -1183,6 +1380,7 @@ int store_open(Store **out, const char *dir, int create) {
     close(dir_fd);
     return STORE_ERR_IO;
   }
+  cleanup_stale_temps(s);
 
   log_fd = openat(dir_fd, "store.log", O_RDWR | O_CLOEXEC | O_NOFOLLOW);
   if (log_fd < 0 && errno == ENOENT) {
@@ -1288,6 +1486,21 @@ int store_open(Store **out, const char *dir, int create) {
       return r;
     }
   }
+  {
+    size_t dlen = strlen(dir);
+    s->root_path = (char *)malloc(dlen + 1u);
+    if (s->root_path == NULL) {
+      state_clear(s);
+      close(log_fd);
+      lock_release(s);
+      pthread_mutex_destroy(&s->mu);
+      free(s);
+      close(lock_fd);
+      close(dir_fd);
+      return STORE_ERR_NOMEM;
+    }
+    memcpy(s->root_path, dir, dlen + 1u);
+  }
   *out = s;
   return STORE_OK;
 }
@@ -1311,7 +1524,12 @@ void store_close(Store *s) {
   close(s->lock_fd);
   close(s->dir_fd);
   pthread_mutex_destroy(&s->mu);
+  free(s->root_path);
   free(s);
+}
+
+const char *store_root(const Store *s) {
+  return s != NULL ? s->root_path : NULL;
 }
 
 int store_put(Store *s, uint32_t kind, const void *payload, size_t len,
@@ -1417,15 +1635,14 @@ int store_get(Store *s, uint64_t key, uint32_t *kind_out, void **payload_out,
     return STORE_ERR_RANGE;
   }
   pthread_mutex_lock(&s->mu);
-  r = lock_acquire(s);
+  {
+    int read_excl = 0;
+    r = prepare_read_locked(s, &read_excl);
+  }
   if (r < 0) {
     goto done;
   }
   file_locked = 1;
-  r = refresh_locked(s);
-  if (r < 0) {
-    goto done;
-  }
   if (!map_find(s, key, &idx)) {
     r = 0;
     goto done;
@@ -1498,15 +1715,14 @@ int store_has(Store *s, uint64_t key) {
     return STORE_ERR_RANGE;
   }
   pthread_mutex_lock(&s->mu);
-  r = lock_acquire(s);
+  {
+    int read_excl = 0;
+    r = prepare_read_locked(s, &read_excl);
+  }
   if (r < 0) {
     goto done;
   }
   file_locked = 1;
-  r = refresh_locked(s);
-  if (r < 0) {
-    goto done;
-  }
   r = map_find(s, key, &idx) ? 1 : 0;
 done:
   if (file_locked != 0) {
@@ -1581,10 +1797,10 @@ uint64_t store_bytes(Store *s) {
     return 0;
   }
   pthread_mutex_lock(&s->mu);
-  if (lock_acquire(s) == STORE_OK) {
-    file_locked = 1;
-    if (refresh_locked(s) < 0) {
-      /* On error report the last known live byte count. */
+  {
+    int read_excl = 0;
+    if (prepare_read_locked(s, &read_excl) == STORE_OK) {
+      file_locked = 1;
     }
   }
   {
@@ -1595,6 +1811,49 @@ uint64_t store_bytes(Store *s) {
     pthread_mutex_unlock(&s->mu);
     return v;
   }
+}
+
+int store_get_stats(Store *s, StoreStats *out) {
+  int r;
+  int file_locked = 0;
+  struct stat st;
+  if (s == NULL || out == NULL) {
+    return STORE_ERR_RANGE;
+  }
+  memset(out, 0, sizeof(*out));
+  pthread_mutex_lock(&s->mu);
+  {
+    int read_excl = 0;
+    r = prepare_read_locked(s, &read_excl);
+  }
+  if (r < 0) {
+    pthread_mutex_unlock(&s->mu);
+    return r;
+  }
+  file_locked = 1;
+  out->live_entries = (uint64_t)s->live_count;
+  out->live_bytes = s->live_bytes;
+  if (fstat(s->log_fd, &st) == 0 && st.st_size >= 0) {
+    out->log_bytes = (uint64_t)st.st_size;
+  } else {
+    r = STORE_ERR_IO;
+  }
+  if (r == STORE_OK &&
+      fstatat(s->dir_fd, "store.idx", &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+      S_ISREG(st.st_mode) && st.st_size >= 0) {
+    out->index_bytes = (uint64_t)st.st_size;
+  }
+  out->evictions = s->stat_evictions;
+  out->compactions = s->stat_compactions;
+  out->truncated_bytes = s->stat_truncated_bytes;
+  out->corrupt_records = s->stat_corrupt_records;
+  out->index_loads = s->stat_index_loads;
+  out->index_rebuilds = s->stat_index_rebuilds;
+  if (file_locked != 0) {
+    lock_release(s);
+  }
+  pthread_mutex_unlock(&s->mu);
+  return r;
 }
 
 int store_set_budget(Store *s, uint64_t max_bytes) {

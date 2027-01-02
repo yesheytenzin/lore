@@ -1,8 +1,9 @@
 // Lang standard library: deterministic property-testing helpers.
 //
 // Provides a reproducible SplitMix64 sample stream (indexed by seed + sample
-// number, so tests never depend on call order), bounded i32/byte/string
-// generators, simple shrinking candidates, and a `PropStats` accumulator for
+// number, so tests never depend on call order), bounded integer/byte/string
+// generators, simple i32/i64 shrinking candidates, and a mergeable `PropStats`
+// accumulator for
 // caller-written properties. The language has no function values or closures
 // yet, so predicates are written by the caller and evaluated inside a loop
 // that records outcomes with `stats_record`; see docs/stdlib.md.
@@ -11,9 +12,9 @@ import std::hash;
 import std::format;
 import std::testing;
 import std::encoding;
+import std::prelude;
+import std::text;
 
-extern "lang" fn str_len(s: str) -> usize;
-extern "lang" fn str_concat(a: str, b: str) -> str;
 
 /// SplitMix64 finalizer applied to `state`.
 pub fn splitmix64(state: u64) -> u64 {
@@ -44,12 +45,98 @@ pub fn sample_i32(seed: u64, index: i32) -> i32 {
   return raw as i32;
 }
 
+/// Deterministic signed `i64` sample covering the full i64 range.
+pub fn sample_i64(seed: u64, index: i32) -> i64 {
+  u64 raw = sample_u64(seed, index);
+  if raw >= 9223372036854775808u64 {
+    if raw == 9223372036854775808u64 {
+      return -9223372036854775807i64 - 1i64;
+    }
+    u64 mag = (18446744073709551615u64 - raw) + 1u64;
+    return -(mag as i64);
+  }
+  return raw as i64;
+}
+
 /// Deterministic `i32` in `[lo, hi]`; returns `lo` when `hi < lo`.
 pub fn sample_range_i32(seed: u64, index: i32, lo: i32, hi: i32) -> i32 {
   if hi < lo { return lo; }
   u64 span = ((hi as i64) - (lo as i64)) as u64 + 1u64;
   u64 pick = sample_u64(seed, index) % span;
   return ((lo as i64) + (pick as i64)) as i32;
+}
+
+/// Deterministic `u32` in `[lo, hi]`; returns `lo` when `hi < lo`.
+pub fn sample_range_u32(seed: u64, index: i32, lo: u32, hi: u32) -> u32 {
+  if hi < lo { return lo; }
+  u64 span = ((hi as u64) - (lo as u64)) + 1u64;
+  u64 pick = sample_u64(seed, index) % span;
+  return ((lo as u64) + pick) as u32;
+}
+
+fn i64_bits_to_u64(x: i64) -> u64 {
+  if x >= 0i64 {
+    return x as u64;
+  }
+  u64 mag = (0i64 - (x + 1i64)) as u64 + 1u64;
+  return hash::sub_wrap_u64(0u64, mag);
+}
+
+fn u64_bits_to_i64(raw: u64) -> i64 {
+  if raw <= 9223372036854775807u64 {
+    return raw as i64;
+  }
+  if raw == 9223372036854775808u64 {
+    return -9223372036854775807i64 - 1i64;
+  }
+  u64 mag = (18446744073709551615u64 - raw) + 1u64;
+  return -(mag as i64);
+}
+
+/// Deterministic `i64` in `[lo, hi]` (full-width ranges supported); returns
+/// `lo` when `hi < lo`.
+pub fn sample_range_i64(seed: u64, index: i32, lo: i64, hi: i64) -> i64 {
+  if hi < lo { return lo; }
+  u64 span = hash::add_wrap_u64(
+      hash::sub_wrap_u64(i64_bits_to_u64(hi), i64_bits_to_u64(lo)), 1u64);
+  u64 pick = sample_u64(seed, index);
+  if span != 0u64 {
+    pick = pick % span;
+  }
+  return u64_bits_to_i64(hash::add_wrap_u64(i64_bits_to_u64(lo), pick));
+}
+
+/// Deterministic `u64` in `[lo, hi]` (full-width ranges supported); returns
+/// `lo` when `hi < lo`.
+pub fn sample_range_u64(seed: u64, index: i32, lo: u64, hi: u64) -> u64 {
+  if hi < lo { return lo; }
+  u64 span = hash::add_wrap_u64(hash::sub_wrap_u64(hi, lo), 1u64);
+  u64 pick = sample_u64(seed, index);
+  if span != 0u64 {
+    pick = pick % span;
+  }
+  return hash::add_wrap_u64(lo, pick);
+}
+
+/// Deterministic `f64` in `[0.0, 1.0)` using the top 53 bits of one sample.
+pub fn sample_f64_unit(seed: u64, index: i32) -> f64 {
+  u64 top = sample_u64(seed, index) >> 11u64;
+  return (top as f64) * 0.00000000000000011102230246251565404236316680908203125;
+}
+
+/// Deterministic raw byte string of `len` bytes (0 when `len <= 0`), seeded
+/// from `sample_u64(seed, index)` and advanced with SplitMix64 per byte.
+pub fn sample_bytes(seed: u64, index: i32, len: i32) -> str {
+  str out = "";
+  u64 state = sample_u64(seed, index);
+  i32 i = 0;
+  while i < len {
+    state = hash::add_wrap_u64(state, 11400714819323198485u64);
+    u64 v = splitmix64(state);
+    out = str_concat(out, encoding::byte_to_str((v & 255u64) as u8));
+    i = i + 1;
+  }
+  return out;
 }
 
 /// Deterministic boolean sample (one bit of the stream).
@@ -100,6 +187,22 @@ pub fn shrink_i32_at(x: i32, attempt: i32) -> i32 {
   return v;
 }
 
+/// Next shrinking candidate for an `i64` (repeated halving toward zero).
+pub fn shrink_i64(x: i64) -> i64 {
+  return x / 2i64;
+}
+
+/// `attempt`-th shrinking candidate in the `i64` halving chain.
+pub fn shrink_i64_at(x: i64, attempt: i32) -> i64 {
+  i64 v = x;
+  i32 i = 0;
+  while i < attempt {
+    v = shrink_i64(v);
+    i = i + 1;
+  }
+  return v;
+}
+
 /// Counter of checks and failures accumulated by a property loop.
 pub struct PropStats {
   checks: i32,
@@ -143,6 +246,11 @@ pub fn stats_failures(stats: PropStats) -> i32 {
   return stats.failures;
 }
 
+/// Combine two statistics accumulators by summing checks and failures.
+pub fn stats_merge(a: PropStats, b: PropStats) -> PropStats {
+  return PropStats(a.checks + b.checks, a.failures + b.failures);
+}
+
 /// True when at least one check ran and none failed.
 pub fn stats_all_ok(stats: PropStats) -> bool {
   return stats.checks > 0 && stats.failures == 0;
@@ -150,17 +258,32 @@ pub fn stats_all_ok(stats: PropStats) -> bool {
 
 /// Assert the property run had at least one check and zero failures.
 pub fn assert_all_ok(stats: PropStats) {
-  testing::check(stats_all_ok(stats));
+  testing::check_msg(stats_all_ok(stats),
+                     str_concat("assert_all_ok ", stats_summary(stats)));
 }
 
 /// Assert `value` lies in `[lo, hi]`.
 pub fn assert_in_range_i32(value: i32, lo: i32, hi: i32) {
-  testing::check(value >= lo && value <= hi);
+  if value < lo || value > hi {
+    str line = "assert_in_range_i32 value=";
+    line = str_concat(line, format::i32_to_str(value));
+    line = str_concat(line, " lo=");
+    line = str_concat(line, format::i32_to_str(lo));
+    line = str_concat(line, " hi=");
+    line = str_concat(line, format::i32_to_str(hi));
+    testing::check_msg(false, line);
+  }
 }
 
 /// Assert two `u64` samples match (stream reproducibility checks).
 pub fn assert_same_u64(a: u64, b: u64) {
-  testing::check(a == b);
+  if a != b {
+    str line = "assert_same_u64 left=";
+    line = str_concat(line, format::u64_to_str(a));
+    line = str_concat(line, " right=");
+    line = str_concat(line, format::u64_to_str(b));
+    testing::check_msg(false, line);
+  }
 }
 
 /// One-line summary `"checks=<n> failures=<n>"`.
@@ -168,4 +291,923 @@ pub fn stats_summary(stats: PropStats) -> str {
   str out = str_concat("checks=", format::i32_to_str(stats.checks));
   out = str_concat(out, " failures=");
   return str_concat(out, format::i32_to_str(stats.failures));
+}
+
+
+/// One-line deterministic summary of a property seed receipt.
+pub fn stats_receipt(seed: u64, stats: PropStats) -> str {
+  str out = str_concat("seed=", format::u64_to_str(seed));
+  out = str_concat(out, " ");
+  return str_concat(out, stats_summary(stats));
+}
+
+/// State for automatic deterministic shrinking toward zero. Drive it with
+/// `shrink_done`/`shrink_candidate_*`/`shrink_step(run, still_fails)`, where
+/// `still_fails` is true when the predicate still fails on the candidate.
+pub struct ShrinkRun {
+  active: bool,
+  negative: bool,
+  magnitude: u64,
+  delta: u64,
+  original: i64,
+  steps: i32,
+  accepted: i32,
+  trace_text: str
+}
+
+fn i64_magnitude(x: i64) -> u64 {
+  if x < 0i64 {
+    return hash::sub_wrap_u64(0u64, i64_bits_to_u64(x));
+  }
+  return x as u64;
+}
+
+fn i64_from_magnitude(mag: u64, negative: bool) -> i64 {
+  if !negative {
+    if mag > 9223372036854775807u64 {
+      return 9223372036854775807i64;
+    }
+    return mag as i64;
+  }
+  if mag >= 9223372036854775808u64 {
+    return -9223372036854775807i64 - 1i64;
+  }
+  return u64_bits_to_i64(hash::sub_wrap_u64(0u64, mag));
+}
+
+fn shrink_start(value: i64) -> ShrinkRun {
+  u64 mag = i64_magnitude(value);
+  bool neg = value < 0i64;
+  bool active = value != 0i64;
+  u64 delta = mag / 2u64;
+  if active && delta == 0u64 {
+    delta = 1u64;
+  }
+  return ShrinkRun(active, neg, mag, delta, value, 0, 0,
+                   str_concat("start=", format::i64_to_str(value)));
+}
+
+/// Start automatic shrinking for an `i64` counterexample value.
+pub fn shrink_begin_i64(value: i64) -> ShrinkRun {
+  return shrink_start(value);
+}
+
+/// Start automatic shrinking for an `i32` counterexample value.
+pub fn shrink_begin_i32(value: i32) -> ShrinkRun {
+  return shrink_start(value as i64);
+}
+
+/// True once the shrink search has no remaining candidate.
+pub fn shrink_done(run: ShrinkRun) -> bool {
+  return !run.active;
+}
+
+/// Current best known failing value as `i64`.
+pub fn shrink_current_i64(run: ShrinkRun) -> i64 {
+  return i64_from_magnitude(run.magnitude, run.negative);
+}
+
+/// Current best known failing value as `i32`.
+pub fn shrink_current_i32(run: ShrinkRun) -> i32 {
+  return shrink_current_i64(run) as i32;
+}
+
+fn shrink_next_magnitude(run: ShrinkRun) -> u64 {
+  if run.delta > run.magnitude {
+    return 0u64;
+  }
+  return run.magnitude - run.delta;
+}
+
+/// Next candidate value to test, as `i64`.
+pub fn shrink_candidate_i64(run: ShrinkRun) -> i64 {
+  if !run.active {
+    return shrink_current_i64(run);
+  }
+  return i64_from_magnitude(shrink_next_magnitude(run), run.negative);
+}
+
+/// Next candidate value to test, as `i32`.
+pub fn shrink_candidate_i32(run: ShrinkRun) -> i32 {
+  return shrink_candidate_i64(run) as i32;
+}
+
+/// Advance the shrink search. `still_fails` is true when the predicate still
+/// fails for `shrink_candidate_*`; accepted candidates become the new current
+/// value and rejected candidates shrink the step size. The trace records
+/// every attempted candidate in order (`start=...; try=...:accept|reject`).
+pub fn shrink_step(run: ShrinkRun, still_fails: bool) -> ShrinkRun {
+  if !run.active {
+    return run;
+  }
+  ShrinkRun out = run;
+  u64 cand_mag = shrink_next_magnitude(out);
+  i64 candidate = i64_from_magnitude(cand_mag, out.negative);
+  out.steps = out.steps + 1;
+  out.trace_text = str_concat(out.trace_text, "; try=");
+  out.trace_text = str_concat(out.trace_text, format::i64_to_str(candidate));
+  if still_fails {
+    out.accepted = out.accepted + 1;
+    out.magnitude = cand_mag;
+    out.trace_text = str_concat(out.trace_text, ":accept");
+    if out.magnitude == 0u64 {
+      out.active = false;
+      out.delta = 0u64;
+      return out;
+    }
+    out.delta = out.magnitude / 2u64;
+    if out.delta == 0u64 {
+      out.delta = 1u64;
+    }
+    return out;
+  }
+  out.trace_text = str_concat(out.trace_text, ":reject");
+  out.delta = out.delta / 2u64;
+  if out.delta == 0u64 {
+    out.active = false;
+  }
+  return out;
+}
+
+/// Number of candidates tried so far.
+pub fn shrink_steps(run: ShrinkRun) -> i32 {
+  return run.steps;
+}
+
+/// Number of candidates accepted as smaller failing values.
+pub fn shrink_accepted(run: ShrinkRun) -> i32 {
+  return run.accepted;
+}
+
+/// Deterministic full shrink trace ending in the final value and step count.
+pub fn shrink_trace(run: ShrinkRun) -> str {
+  str out = str_concat(run.trace_text, "; final=");
+  out = str_concat(out, format::i64_to_str(shrink_current_i64(run)));
+  out = str_concat(out, "; steps=");
+  return str_concat(out, format::i32_to_str(run.steps));
+}
+
+/// Mergeable receipt for a deterministic property run: seed, sample count,
+/// checks/failures, first failing sample/value, and shrink summary.
+pub struct PropReceipt {
+  seed: u64,
+  samples: i32,
+  checks: i32,
+  failures: i32,
+  first_failure_index: i32,
+  first_failure_value: i64,
+  shrunk_value: i64,
+  shrink_steps: i32,
+  shrink_trace_text: str
+}
+
+/// Fresh seed receipt for `samples` planned samples (negative counts clamp 0).
+pub fn receipt_new(seed: u64, samples: i32) -> PropReceipt {
+  i32 planned = samples;
+  if planned < 0 {
+    planned = 0;
+  }
+  return PropReceipt(seed, planned, 0, 0, -1, 0i64, 0i64, 0, "");
+}
+
+/// Record one boolean outcome without a counterexample value.
+pub fn receipt_record(receipt: PropReceipt, ok: bool) -> PropReceipt {
+  return receipt_record_i64(receipt, ok, 0i64);
+}
+
+/// Record one boolean outcome and its `i64` sample value.
+pub fn receipt_record_i64(receipt: PropReceipt, ok: bool,
+                          value: i64) -> PropReceipt {
+  PropReceipt out = receipt;
+  i32 index = out.checks;
+  out.checks = out.checks + 1;
+  if !ok {
+    out.failures = out.failures + 1;
+    if out.first_failure_index < 0 {
+      out.first_failure_index = index;
+      out.first_failure_value = value;
+    }
+  }
+  return out;
+}
+
+/// Attach the final result/trace of an automatic shrink search to `receipt`.
+pub fn receipt_set_shrink(receipt: PropReceipt,
+                          run: ShrinkRun) -> PropReceipt {
+  PropReceipt out = receipt;
+  out.shrunk_value = shrink_current_i64(run);
+  out.shrink_steps = shrink_steps(run);
+  out.shrink_trace_text = shrink_trace(run);
+  return out;
+}
+
+/// Seed recorded in a receipt.
+pub fn receipt_seed(receipt: PropReceipt) -> u64 {
+  return receipt.seed;
+}
+
+/// Number of checks recorded in a receipt.
+pub fn receipt_checks(receipt: PropReceipt) -> i32 {
+  return receipt.checks;
+}
+
+/// Number of failures recorded in a receipt.
+pub fn receipt_failures(receipt: PropReceipt) -> i32 {
+  return receipt.failures;
+}
+
+/// True when a receipt recorded at least one check and zero failures.
+pub fn receipt_ok(receipt: PropReceipt) -> bool {
+  return receipt.checks > 0 && receipt.failures == 0;
+}
+
+/// One-line deterministic receipt: seed/sample counts, failure summary, and
+/// shrink trace (`trace=` is empty when no shrink run was attached).
+pub fn receipt_summary(receipt: PropReceipt) -> str {
+  str out = str_concat("seed=", format::u64_to_str(receipt.seed));
+  out = str_concat(out, " samples=");
+  out = str_concat(out, format::i32_to_str(receipt.samples));
+  out = str_concat(out, " checks=");
+  out = str_concat(out, format::i32_to_str(receipt.checks));
+  out = str_concat(out, " failures=");
+  out = str_concat(out, format::i32_to_str(receipt.failures));
+  out = str_concat(out, " first_failure_index=");
+  out = str_concat(out, format::i32_to_str(receipt.first_failure_index));
+  out = str_concat(out, " first_failure_value=");
+  out = str_concat(out, format::i64_to_str(receipt.first_failure_value));
+  out = str_concat(out, " shrunk_value=");
+  out = str_concat(out, format::i64_to_str(receipt.shrunk_value));
+  out = str_concat(out, " shrink_steps=");
+  out = str_concat(out, format::i32_to_str(receipt.shrink_steps));
+  out = str_concat(out, " trace=");
+  return str_concat(out, receipt.shrink_trace_text);
+}
+
+/// Assert a prop receipt recorded checks and no failures, reporting the full
+/// deterministic receipt on failure.
+pub fn assert_receipt_ok(receipt: PropReceipt) {
+  testing::check_msg(receipt_ok(receipt),
+                     str_concat("proptest ", receipt_summary(receipt)));
+}
+
+// ---- bounded strategy descriptors ---------------------------------------
+
+/// Canonical kind tag for a deterministic generation `Strategy`.
+pub enum StrategyKind {
+  Invalid,
+  Bool,
+  Byte,
+  RangeI32,
+  AsciiStr,
+  Bytes,
+  OptionI32
+}
+
+/// Deterministic bounded generation strategy with no hidden RNG state.
+/// Range strategies normalize `hi < lo` to the singleton `[lo, lo]`; length
+/// fields clamp negative values to zero and `max_len < min_len` to `min_len`.
+pub struct Strategy {
+  kind: StrategyKind,
+  lo: i32,
+  hi: i32,
+  min_len: i32,
+  max_len: i32
+}
+
+/// Strategy generating `bool` values.
+pub fn strategy_bool() -> Strategy {
+  return Strategy(StrategyKind::Bool, 0, 0, 0, 0);
+}
+
+/// Strategy generating every `u8` byte value uniformly from the stream.
+pub fn strategy_byte() -> Strategy {
+  return Strategy(StrategyKind::Byte, 0, 255, 0, 0);
+}
+
+/// Strategy producing a deterministic `i32` in `[lo, hi]`.
+pub fn strategy_range_i32(lo: i32, hi: i32) -> Strategy {
+  i32 h = hi;
+  if h < lo {
+    h = lo;
+  }
+  return Strategy(StrategyKind::RangeI32, lo, h, 0, 0);
+}
+
+/// Strategy producing a small deterministic `i32` in `[-16, 16]`.
+pub fn strategy_small_int() -> Strategy {
+  return strategy_range_i32(-16, 16);
+}
+
+/// Strategy producing a deterministic printable ASCII string (`a-zA-Z0-9_`)
+/// with byte length in `[min_len, max_len]`.
+pub fn strategy_ascii_str(min_len: i32, max_len: i32) -> Strategy {
+  i32 mn = min_len;
+  if mn < 0 {
+    mn = 0;
+  }
+  i32 mx = max_len;
+  if mx < mn {
+    mx = mn;
+  }
+  return Strategy(StrategyKind::AsciiStr, 0, 0, mn, mx);
+}
+
+/// Strategy producing a deterministic raw byte string with length in
+/// `[min_len, max_len]`.
+pub fn strategy_bytes(min_len: i32, max_len: i32) -> Strategy {
+  i32 mn = min_len;
+  if mn < 0 {
+    mn = 0;
+  }
+  i32 mx = max_len;
+  if mx < mn {
+    mx = mn;
+  }
+  return Strategy(StrategyKind::Bytes, 0, 0, mn, mx);
+}
+
+/// Strategy producing `OptionI32` values: `None` or `Some(x)` with `x` in
+/// `[lo, hi]` (normalized like `strategy_range_i32`).
+pub fn strategy_option_i32(lo: i32, hi: i32) -> Strategy {
+  i32 h = hi;
+  if h < lo {
+    h = lo;
+  }
+  return Strategy(StrategyKind::OptionI32, lo, h, 0, 0);
+}
+
+/// Kind of a strategy.
+pub fn strategy_kind(s: Strategy) -> StrategyKind {
+  return s.kind;
+}
+
+/// Stable numeric code for a `StrategyKind` (`0` = Invalid ... `6` =
+/// OptionI32).
+pub fn strategy_kind_code(k: StrategyKind) -> i32 {
+  match k {
+    StrategyKind::Invalid => { return 0; },
+    StrategyKind::Bool => { return 1; },
+    StrategyKind::Byte => { return 2; },
+    StrategyKind::RangeI32 => { return 3; },
+    StrategyKind::AsciiStr => { return 4; },
+    StrategyKind::Bytes => { return 5; },
+    StrategyKind::OptionI32 => { return 6; },
+  }
+  return 0;
+}
+
+/// Decode a stable numeric code; unknown codes map to `Invalid`.
+pub fn strategy_kind_from_code(code: i32) -> StrategyKind {
+  if code == 1 { return StrategyKind::Bool; }
+  if code == 2 { return StrategyKind::Byte; }
+  if code == 3 { return StrategyKind::RangeI32; }
+  if code == 4 { return StrategyKind::AsciiStr; }
+  if code == 5 { return StrategyKind::Bytes; }
+  if code == 6 { return StrategyKind::OptionI32; }
+  return StrategyKind::Invalid;
+}
+
+/// Stable lowercase name for a `StrategyKind`.
+pub fn strategy_kind_name(k: StrategyKind) -> str {
+  match k {
+    StrategyKind::Invalid => { return "invalid"; },
+    StrategyKind::Bool => { return "bool"; },
+    StrategyKind::Byte => { return "byte"; },
+    StrategyKind::RangeI32 => { return "range_i32"; },
+    StrategyKind::AsciiStr => { return "ascii_str"; },
+    StrategyKind::Bytes => { return "bytes"; },
+    StrategyKind::OptionI32 => { return "option_i32"; },
+  }
+  return "invalid";
+}
+
+/// Canonical one-line strategy encoding:
+/// `kind=<code>;lo=<lo>;hi=<hi>;min=<min_len>;max=<max_len>`.
+pub fn strategy_encode(s: Strategy) -> str {
+  str out = str_concat("kind=", format::i32_to_str(strategy_kind_code(s.kind)));
+  out = str_concat(out, ";lo=");
+  out = str_concat(out, format::i32_to_str(s.lo));
+  out = str_concat(out, ";hi=");
+  out = str_concat(out, format::i32_to_str(s.hi));
+  out = str_concat(out, ";min=");
+  out = str_concat(out, format::i32_to_str(s.min_len));
+  out = str_concat(out, ";max=");
+  out = str_concat(out, format::i32_to_str(s.max_len));
+  return out;
+}
+
+fn strategy_pick_len(s: Strategy, seed: u64, index: i32) -> i32 {
+  return sample_range_i32(seed, index, s.min_len, s.max_len);
+}
+
+/// Deterministic `bool` sample from a `Bool` strategy (`false` otherwise).
+pub fn strategy_generate_bool(s: Strategy, seed: u64, index: i32) -> bool {
+  match s.kind {
+    StrategyKind::Bool => { return sample_bool(seed, index); },
+    _ => { return false; },
+  }
+  return false;
+}
+
+/// Deterministic `i32` sample from a range/byte/bool strategy (`0` otherwise).
+pub fn strategy_generate_i32(s: Strategy, seed: u64, index: i32) -> i32 {
+  match s.kind {
+    StrategyKind::RangeI32 => {
+      return sample_range_i32(seed, index, s.lo, s.hi);
+    },
+    StrategyKind::Byte => {
+      return sample_range_i32(seed, index, 0, 255);
+    },
+    StrategyKind::Bool => {
+      if sample_bool(seed, index) { return 1; }
+      return 0;
+    },
+    _ => { return 0; },
+  }
+  return 0;
+}
+
+/// Deterministic `u8` sample from a `Byte` strategy (`0` otherwise).
+pub fn strategy_generate_byte(s: Strategy, seed: u64, index: i32) -> u8 {
+  match s.kind {
+    StrategyKind::Byte => { return sample_byte(seed, index); },
+    _ => { return 0u8; },
+  }
+  return 0u8;
+}
+
+/// Deterministic string sample from an `AsciiStr` or `Bytes` strategy
+/// (`""` otherwise).
+pub fn strategy_generate_str(s: Strategy, seed: u64, index: i32) -> str {
+  match s.kind {
+    StrategyKind::AsciiStr => {
+      i32 len = strategy_pick_len(s, seed, index);
+      return sample_ascii_str(seed, index, len);
+    },
+    StrategyKind::Bytes => {
+      i32 len = strategy_pick_len(s, seed, index);
+      return sample_bytes(seed, index, len);
+    },
+    _ => { return ""; },
+  }
+  return "";
+}
+
+/// Deterministic `OptionI32` sample from an `OptionI32` strategy (`None`
+/// otherwise). One stream bit selects `None` (`00` two-bit pattern) vs
+/// `Some(range_sample)`.
+pub fn strategy_generate_option_i32(s: Strategy, seed: u64,
+                                    index: i32) -> prelude::OptionI32 {
+  match s.kind {
+    StrategyKind::OptionI32 => {
+      if (sample_u64(seed, index) & 3u64) == 0u64 {
+        return prelude::OptionI32::None;
+      }
+      return prelude::OptionI32::Some(
+          sample_range_i32(seed, index, s.lo, s.hi));
+    },
+    _ => { return prelude::OptionI32::None; },
+  }
+  return prelude::OptionI32::None;
+}
+
+// ---- bounded exhaustive enumerators -------------------------------------
+
+/// Bounded exhaustive enumerator state. `index` runs `0..count-1`; `count`
+/// is always clamped to the caller-provided limit and to the finite strategy
+/// domain. String enumeration covers all strings over the fixed alphabet
+/// `"abc"` with lengths `0..max_len` (all lengths clamped to `0..8`).
+pub struct Exhaustive {
+  kind: StrategyKind,
+  lo: i32,
+  hi: i32,
+  min_len: i32,
+  max_len: i32,
+  index: i32,
+  count: i32
+}
+
+/// Enumerate both bool values (`false`, `true`).
+pub fn exhaust_bool() -> Exhaustive {
+  return Exhaustive(StrategyKind::Bool, 0, 1, 0, 0, 0, 2);
+}
+
+/// Enumerate byte values `0..limit-1` (clamped to `0..256`).
+pub fn exhaust_byte(limit: i32) -> Exhaustive {
+  i32 count = 0;
+  if limit > 0 {
+    count = limit;
+    if count > 256 { count = 256; }
+  }
+  return Exhaustive(StrategyKind::Byte, 0, 255, 0, 0, 0, count);
+}
+
+/// Enumerate `lo..=hi` in ascending order, capped at `limit` items. A
+/// negative `limit`, `limit == 0`, or `hi < lo` yields an empty enumerator.
+pub fn exhaust_range_i32(lo: i32, hi: i32, limit: i32) -> Exhaustive {
+  i32 count = 0;
+  if limit > 0 && hi >= lo {
+    i64 span = ((hi as i64) - (lo as i64)) + 1i64;
+    i64 cap = limit as i64;
+    i64 n = span;
+    if cap < n { n = cap; }
+    if n > 2147483647i64 { n = 2147483647i64; }
+    count = n as i32;
+  }
+  return Exhaustive(StrategyKind::RangeI32, lo, hi, 0, 0, 0, count);
+}
+
+/// Enumerate `None` followed by `Some(lo)..=Some(hi)`, capped at `limit`.
+pub fn exhaust_option_i32(lo: i32, hi: i32, limit: i32) -> Exhaustive {
+  i32 count = 0;
+  if limit > 0 && hi >= lo {
+    i64 span = ((hi as i64) - (lo as i64)) + 1i64;
+    i64 total = span + 1i64;
+    i64 cap = limit as i64;
+    i64 n = total;
+    if cap < n { n = cap; }
+    if n > 2147483647i64 { n = 2147483647i64; }
+    count = n as i32;
+  }
+  return Exhaustive(StrategyKind::OptionI32, lo, hi, 0, 0, 0, count);
+}
+
+/// Enumerate all strings over `"abc"` with lengths `0..=max_len` in
+/// length-then-lexicographic order, capped at `limit` items. `max_len` is
+/// clamped to `0..8`; an empty enumerator results from `limit <= 0`.
+pub fn exhaust_ascii_str(max_len: i32, limit: i32) -> Exhaustive {
+  i32 mx = max_len;
+  if mx < 0 { mx = 0; }
+  if mx > 8 { mx = 8; }
+  i32 count = 0;
+  if limit > 0 {
+    i64 total = 0i64;
+    i64 pow = 1i64;
+    i32 k = 0;
+    while k <= mx {
+      total = total + pow;
+      if total > 2147483647i64 {
+        total = 2147483647i64;
+      }
+      if pow < 2147483647i64 {
+        pow = pow * 3i64;
+        if pow > 2147483647i64 { pow = 2147483647i64; }
+      }
+      k = k + 1;
+    }
+    i64 cap = limit as i64;
+    i64 n = total;
+    if cap < n { n = cap; }
+    count = n as i32;
+  }
+  return Exhaustive(StrategyKind::AsciiStr, 0, 0, 0, mx, 0, count);
+}
+
+/// Kind of an exhaustive enumerator.
+pub fn exhaust_kind(e: Exhaustive) -> StrategyKind {
+  return e.kind;
+}
+
+/// Current zero-based enumerator index (equals `count` when done).
+pub fn exhaust_index(e: Exhaustive) -> i32 {
+  return e.index;
+}
+
+/// Total number of enumerated items after bounds/limit clamping.
+pub fn exhaust_count(e: Exhaustive) -> i32 {
+  return e.count;
+}
+
+/// True when every enumerated item has been visited.
+pub fn exhaust_done(e: Exhaustive) -> bool {
+  return e.index >= e.count;
+}
+
+/// Advance to the next item, saturating at `count`.
+pub fn exhaust_next(e: Exhaustive) -> Exhaustive {
+  Exhaustive out = e;
+  if out.index < out.count {
+    out.index = out.index + 1;
+  }
+  return out;
+}
+
+/// Reset an enumerator to index `0`, keeping its domain and count.
+pub fn exhaust_reset(e: Exhaustive) -> Exhaustive {
+  Exhaustive out = e;
+  out.index = 0;
+  return out;
+}
+
+/// Current `bool` item of a `Bool` enumerator (`false` when done/inapplicable).
+pub fn exhaust_value_bool(e: Exhaustive) -> bool {
+  if strategy_kind_code(e.kind) == 1 {
+    if e.index >= 0 && e.index < e.count {
+      return e.index == 1;
+    }
+  }
+  return false;
+}
+
+/// Current `i32` item of a `RangeI32`, `Byte`, or `Bool` enumerator (`0` when
+/// done/inapplicable).
+pub fn exhaust_value_i32(e: Exhaustive) -> i32 {
+  if e.index >= e.count { return 0; }
+  i32 code = strategy_kind_code(e.kind);
+  if code == 1 {
+    if e.index == 1 { return 1; }
+    return 0;
+  }
+  if code == 2 {
+    return e.index;
+  }
+  if code == 3 {
+    return (((e.lo as i64) + (e.index as i64))) as i32;
+  }
+  return 0;
+}
+
+/// Current `u8` item of a `Byte` enumerator (`0` when done/inapplicable).
+pub fn exhaust_value_byte(e: Exhaustive) -> u8 {
+  if strategy_kind_code(e.kind) == 2 {
+    if e.index >= 0 && e.index < e.count {
+      return e.index as u8;
+    }
+  }
+  return 0u8;
+}
+
+/// Current `OptionI32` item of an `OptionI32` enumerator (`None` when
+/// done/inapplicable): index 0 is `None`, index `k > 0` is `Some(lo + k - 1)`.
+pub fn exhaust_value_option_i32(e: Exhaustive) -> prelude::OptionI32 {
+  if strategy_kind_code(e.kind) == 6 {
+    if e.index >= 0 && e.index < e.count {
+      if e.index == 0 {
+        return prelude::OptionI32::None;
+      }
+      i64 v = (e.lo as i64) + ((e.index - 1) as i64);
+      return prelude::OptionI32::Some(v as i32);
+    }
+  }
+  return prelude::OptionI32::None;
+}
+
+/// Current string item of an `AsciiStr` enumerator (`""` when done or
+/// inapplicable). Strings use alphabet `"abc"` in length-then-lexicographic
+/// order.
+pub fn exhaust_value_str(e: Exhaustive) -> str {
+  if strategy_kind_code(e.kind) != 4 {
+    return "";
+  }
+  if e.index < 0 || e.index >= e.count {
+    return "";
+  }
+  i64 idx = e.index as i64;
+  i64 offset = 0i64;
+  i64 pow = 1i64;
+  i32 len = 0;
+  bool found = false;
+  while len <= e.max_len {
+    if idx < offset + pow {
+      found = true;
+      break;
+    }
+    offset = offset + pow;
+    pow = pow * 3i64;
+    len = len + 1;
+  }
+  if !found {
+    return "";
+  }
+  i64 rem = idx - offset;
+  i64 div = 1i64;
+  i32 k = 1;
+  while k < len {
+    div = div * 3i64;
+    k = k + 1;
+  }
+  str out = "";
+  i32 pos = 0;
+  while pos < len {
+    i64 digit = rem / div;
+    rem = rem % div;
+    u8 ch = (97i64 + digit) as u8;
+    out = str_concat(out, encoding::byte_to_str(ch));
+    if div > 1i64 { div = div / 3i64; }
+    pos = pos + 1;
+  }
+  return out;
+}
+
+// ---- deterministic value shrinking helpers ------------------------------
+
+/// Shrink a counterexample `bool` toward `false`.
+pub fn shrink_bool(x: bool) -> bool {
+  return false;
+}
+
+/// Shrink a counterexample byte toward `0` by halving.
+pub fn shrink_byte(x: u8) -> u8 {
+  return (((x as i32) / 2)) as u8;
+}
+
+/// Shrink a counterexample string by halving its byte length (empty string
+/// for lengths 0 and 1).
+pub fn shrink_str(s: str) -> str {
+  usize n = str_len(s);
+  if n <= 1usize { return ""; }
+  return text::slice(s, 0usize, n / 2usize);
+}
+
+/// Shrink a counterexample `OptionI32` toward `None`.
+pub fn shrink_option_i32(o: prelude::OptionI32) -> prelude::OptionI32 {
+  match o {
+    prelude::OptionI32::Some(_) => { return prelude::OptionI32::None; },
+    prelude::OptionI32::None => { return prelude::OptionI32::None; },
+  }
+  return prelude::OptionI32::None;
+}
+
+// ---- structured failure reports -----------------------------------------
+
+/// Structured deterministic property failure report with seed, sample index,
+/// logical path, failing value, optional shrink result, and detail text.
+pub struct FailureReport {
+  failed: bool,
+  code: i32,
+  seed: u64,
+  sample_index: i32,
+  path: str,
+  value: i64,
+  shrunk: i64,
+  shrink_steps: i32,
+  shrink_trace_text: str,
+  detail: str
+}
+
+/// Passing report with zeroed metadata.
+pub fn failure_ok() -> FailureReport {
+  return FailureReport(false, 0, 0u64, -1, "", 0i64, 0i64, 0, "", "");
+}
+
+fn failure_pass(seed: u64, sample_index: i32, path: str,
+                value: i64) -> FailureReport {
+  return FailureReport(false, 0, seed, sample_index, path, value, value, 0,
+                       "", "");
+}
+
+/// Failing report carrying `seed`, `sample_index`, `path`, numeric `code`,
+/// failing `value`, and `detail`.
+pub fn failure_report(seed: u64, sample_index: i32, path: str, code: i32,
+                      value: i64, detail: str) -> FailureReport {
+  return FailureReport(true, code, seed, sample_index, path, value,
+                       value, 0, "", detail);
+}
+
+/// Attach the final result/trace of an automatic `ShrinkRun` to a report.
+pub fn failure_attach_shrink(report: FailureReport,
+                             run: ShrinkRun) -> FailureReport {
+  FailureReport out = report;
+  out.shrunk = shrink_current_i64(run);
+  out.shrink_steps = shrink_steps(run);
+  out.shrink_trace_text = shrink_trace(run);
+  return out;
+}
+
+/// True when the report records a failing property/invariant.
+pub fn failure_failed(report: FailureReport) -> bool {
+  return report.failed;
+}
+
+/// Numeric failure code (`0` when passing).
+pub fn failure_code(report: FailureReport) -> i32 {
+  return report.code;
+}
+
+/// Seed recorded in the report.
+pub fn failure_seed(report: FailureReport) -> u64 {
+  return report.seed;
+}
+
+/// Sample index recorded in the report.
+pub fn failure_sample_index(report: FailureReport) -> i32 {
+  return report.sample_index;
+}
+
+/// Logical generation/shrink path recorded in the report.
+pub fn failure_path(report: FailureReport) -> str {
+  return report.path;
+}
+
+/// Original failing value as `i64`.
+pub fn failure_value(report: FailureReport) -> i64 {
+  return report.value;
+}
+
+/// Shrunk failing value as `i64` (equal to `failure_value` before shrink).
+pub fn failure_shrunk(report: FailureReport) -> i64 {
+  return report.shrunk;
+}
+
+/// Number of shrink candidates tried.
+pub fn failure_shrink_steps(report: FailureReport) -> i32 {
+  return report.shrink_steps;
+}
+
+/// Free-form deterministic detail text.
+pub fn failure_detail(report: FailureReport) -> str {
+  return report.detail;
+}
+
+/// Canonical one-line report summary:
+/// `ok=<bool> code=<code> seed=<seed> sample_index=<index> path=<path>
+/// value=<value> shrunk=<shrunk> shrink_steps=<steps> trace=<trace>
+/// detail=<detail>`.
+pub fn failure_summary(report: FailureReport) -> str {
+  str out = str_concat("ok=",
+                       format::bool_to_str(!report.failed));
+  out = str_concat(out, " code=");
+  out = str_concat(out, format::i32_to_str(report.code));
+  out = str_concat(out, " seed=");
+  out = str_concat(out, format::u64_to_str(report.seed));
+  out = str_concat(out, " sample_index=");
+  out = str_concat(out, format::i32_to_str(report.sample_index));
+  out = str_concat(out, " path=");
+  out = str_concat(out, report.path);
+  out = str_concat(out, " value=");
+  out = str_concat(out, format::i64_to_str(report.value));
+  out = str_concat(out, " shrunk=");
+  out = str_concat(out, format::i64_to_str(report.shrunk));
+  out = str_concat(out, " shrink_steps=");
+  out = str_concat(out, format::i32_to_str(report.shrink_steps));
+  out = str_concat(out, " trace=");
+  out = str_concat(out, report.shrink_trace_text);
+  out = str_concat(out, " detail=");
+  return str_concat(out, report.detail);
+}
+
+/// Assert that a failure report did not record a failure.
+pub fn assert_failure_ok(report: FailureReport) {
+  testing::check_msg(!report.failed,
+                     str_concat("proptest ", failure_summary(report)));
+}
+
+/// Invariant checker: report failure when `value` is outside `[lo, hi]`.
+/// Returns a passing report with the same seed/index/path/value otherwise.
+pub fn check_range_i32(value: i32, lo: i32, hi: i32, seed: u64,
+                       sample_index: i32, path: str) -> FailureReport {
+  if value < lo || value > hi {
+    return failure_report(seed, sample_index, path, 1, value as i64,
+                          "range");
+  }
+  return failure_pass(seed, sample_index, path, value as i64);
+}
+
+/// Invariant checker: report when `xs[0..count]` contains a value outside
+/// `[lo, hi]`. Negative `count` is treated as zero.
+pub fn check_bounds_i32_slice(xs: view [i32], count: i32, lo: i32,
+                              hi: i32, seed: u64, sample_index: i32,
+                              path: str) -> FailureReport {
+  i32 n = count;
+  if n < 0 { n = 0; }
+  i32 i = 0;
+  while i < n {
+    i32 v = xs[i];
+    if v < lo || v > hi {
+      return failure_report(seed, sample_index, path, 2, v as i64,
+                            "bounds");
+    }
+    i = i + 1;
+  }
+  return failure_pass(seed, sample_index, path, 0i64);
+}
+
+/// Invariant checker: report when `xs[0..count]` is neither non-decreasing
+/// nor non-increasing. Negative `count` is treated as zero.
+pub fn check_monotonic_i32_slice(xs: view [i32], count: i32, seed: u64,
+                                 sample_index: i32,
+                                 path: str) -> FailureReport {
+  i32 n = count;
+  if n < 0 { n = 0; }
+  i32 dir = 0;
+  i32 i = 1;
+  while i < n {
+    i32 prev = xs[i - 1];
+    i32 cur = xs[i];
+    if cur > prev {
+      if dir < 0 {
+        return failure_report(seed, sample_index, path, 3, cur as i64,
+                              "monotonic");
+      }
+      dir = 1;
+    } else if cur < prev {
+      if dir > 0 {
+        return failure_report(seed, sample_index, path, 3, cur as i64,
+                              "monotonic");
+      }
+      dir = -1;
+    }
+    i = i + 1;
+  }
+  return failure_pass(seed, sample_index, path, 0i64);
 }

@@ -122,8 +122,8 @@ class IntegrationTests(unittest.TestCase):
   def setUpClass(cls) -> None:
     candidate = LANG_ROOT / "build" / "lang"
     if not candidate.is_file() or not os.access(candidate, os.X_OK):
-      raise unittest.SkipTest(
-          f"{candidate} not built; run 'make' in {LANG_ROOT} first")
+      raise RuntimeError(
+          f"{candidate} not built; run 'make' in {LANG_ROOT} first (no skip policy)")
     cls.binary = str(candidate)
     cls.tmp_obj = tempfile.TemporaryDirectory(prefix="lang_scale_gate_test_")
     cls.base = Path(cls.tmp_obj.name)

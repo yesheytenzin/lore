@@ -1,20 +1,25 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "build.h"
+#include "c_header.h"
 #include "link_pipeline.h"
 #include "llvm_pipeline.h"
 
 #include "../codegen/emit_llvm.h"
 #include "../backend/direct_x64.h"
 #include "../backend/arm64_direct.h"
+#include "../backend/riscv64_direct.h"
 #include "../backend/fast_dev.h"
 #include "../backend/fast_arm64.h"
 #include "../frontend/frontend.h"
 #include "../frontend/loader.h"
+#include "../frontend/par.h"
+#include "build_cache.h"
 #include "../ir/ir.h"
 #include "../ir/layout.h"
 #include "../ir/min_size.h"
 #include "../ir/optimize.h"
+#include "../ir/profile.h"
 #include "../ir/verify.h"
 
 #include <errno.h>
@@ -28,6 +33,42 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+static unsigned g_build_jobs = 1u;
+static char *g_ir_profile_path = NULL;
+static char *g_profile_out_path = NULL;
+static int atomic_write_buffer(const char *out_path, const uint8_t *buf,
+                               size_t len, unsigned mode, const char *what);
+
+void lang_build_set_jobs(unsigned jobs) { g_build_jobs = jobs < 1u ? 1u : jobs; }
+
+unsigned lang_build_jobs(void) { return g_build_jobs; }
+
+void lang_build_set_ir_profile(const char *path) {
+  free(g_ir_profile_path);
+  g_ir_profile_path = NULL;
+  if (path != NULL && path[0] != '\0') {
+    size_t n = strlen(path);
+    g_ir_profile_path = (char *)malloc(n + 1u);
+    if (g_ir_profile_path != NULL) {
+      memcpy(g_ir_profile_path, path, n + 1u);
+    }
+  }
+}
+
+void lang_build_set_profile_out(const char *path) {
+  free(g_profile_out_path);
+  g_profile_out_path = NULL;
+  if (path != NULL && path[0] != '\0') {
+    size_t n = strlen(path);
+    g_profile_out_path = (char *)malloc(n + 1u);
+    if (g_profile_out_path != NULL) {
+      memcpy(g_profile_out_path, path, n + 1u);
+    }
+  }
+}
+
+const char *lang_build_profile_out(void) { return g_profile_out_path; }
 
 #ifndef O_DIRECTORY
 #define O_DIRECTORY 0
@@ -144,17 +185,21 @@ static int read_whole_file(const char *path, char **out_buf,
   return 0;
 }
 
-/* Parse, inject builtins, type-check, lower, verify and optionally optimize.
- * On success returns 0 and sets *out_ir (caller frees with
- * lang_ir_module_free). */
-static int compile_to_ir_opts(const char *path, int opt_level, int json,
-                              int min_size, LangIrModule **out_ir) {
-  if (out_ir != NULL) {
-    *out_ir = NULL;
-  }
+/* Parse, load imports, inject builtins, and type-check one source file.
+ * On success returns 0 with out_prog/out_src owned by the caller. On
+ * failure prints the diagnostic and returns 1 with *out_rc set to the CLI
+ * result code. */
+static int load_program_only(const char *path, int json, unsigned parse_jobs,
+                             LangProgram **out_prog, char **out_src,
+                             size_t *out_len, int *out_rc) {
+  *out_prog = NULL;
+  *out_src = NULL;
+  *out_len = 0;
+  *out_rc = 1;
   if (path == NULL) {
     fprintf(stderr, "lang: error: missing input file\n");
-    return 2;
+    *out_rc = 2;
+    return 1;
   }
   char *src = NULL;
   size_t src_len = 0;
@@ -171,22 +216,36 @@ static int compile_to_ir_opts(const char *path, int opt_level, int json,
     (void)lang_diag_set(&diag, "E0001", path, sp,
                         "file exceeds maximum size (256 MiB)");
     int drc = print_diag(&diag, NULL, 0, json);
-    return drc != 0 ? drc : 1;
+    *out_rc = drc != 0 ? drc : 1;
+    return 1;
   }
   if (rr != 0) {
     int saved = errno != 0 ? errno : EIO;
     fprintf(stderr, "lang: error: cannot read '%s': %s\n", path,
             strerror(saved));
-    return 2;
+    *out_rc = 2;
+    return 1;
   }
   LangDiag diag;
   lang_diag_init(&diag);
   LangProgram *prog = NULL;
-  if (lang_program_load_source(path, src, src_len, &prog, &diag) != 0) {
+  if (lang_program_load_source_jobs(path, src, src_len, parse_jobs, &prog,
+                                  &diag) != 0) {
     int drc = print_diag(&diag, src, src_len, json);
     free(src);
-    return drc != 0 ? drc : 1;
+    *out_rc = drc != 0 ? drc : 1;
+    return 1;
   }
+  *out_prog = prog;
+  *out_src = src;
+  *out_len = src_len;
+  return 0;
+}
+
+static int check_loaded_program(const char *path, LangProgram *prog,
+                                const char *src, size_t src_len, int json,
+                                int *out_rc) {
+  *out_rc = 1;
   LangModule *mod = lang_program_module(prog);
   if (lang_ir_inject_builtins(mod) != 0) {
     LangDiag oom;
@@ -200,28 +259,67 @@ static int compile_to_ir_opts(const char *path, int opt_level, int json,
     (void)lang_diag_set(&oom, "E0000", path, sp,
                         "out of memory preparing builtins");
     int drc = print_diag(&oom, src, src_len, json);
-    lang_program_free(prog);
-    free(src);
-    return drc != 0 ? drc : 1;
+    *out_rc = drc != 0 ? drc : 1;
+    return 1;
   }
+  LangDiag diag;
+  lang_diag_init(&diag);
   if (lang_check_module(mod, &diag) != 0) {
     int drc = print_diag(&diag, src, src_len, json);
+    *out_rc = drc != 0 ? drc : 1;
+    return 1;
+  }
+  return 0;
+}
+
+static int load_checked_program(const char *path, int json,
+                                LangProgram **out_prog, char **out_src,
+                                size_t *out_len, int *out_rc) {
+  LangProgram *prog = NULL;
+  char *src = NULL;
+  size_t src_len = 0;
+  int lrc = 0;
+  if (load_program_only(path, json, g_build_jobs, &prog, &src, &src_len,
+                        &lrc) != 0) {
+    *out_rc = lrc;
+    return 1;
+  }
+  int crc = 0;
+  if (check_loaded_program(path, prog, src, src_len, json, &crc) != 0) {
     lang_program_free(prog);
     free(src);
-    return drc != 0 ? drc : 1;
+    *out_rc = crc;
+    return 1;
   }
+  *out_prog = prog;
+  *out_src = src;
+  *out_len = src_len;
+  return 0;
+}
+
+/* Type-check an already loaded program, lower, verify and optionally
+ * optimize/layout/min-size it. Returns 0 on success with *out_ir; on failure
+ * prints diagnostics and returns the CLI result code. Caller owns prog/src. */
+static int compile_program_to_ir(const char *path, LangProgram *prog,
+                                 const char *src, size_t src_len,
+                                 int opt_level, int json, int min_size,
+                                 LangIrModule **out_ir) {
+  if (out_ir != NULL) {
+    *out_ir = NULL;
+  }
+  int crc = 0;
+  if (check_loaded_program(path, prog, src, src_len, json, &crc) != 0) {
+    return crc;
+  }
+  LangModule *mod = lang_program_module(prog);
   LangIrIssueList issues;
   lang_ir_issues_init(&issues);
   LangIrModule *irm = NULL;
   if (lang_ir_lower_module(mod, src, src_len, &irm, &issues) != 0) {
     int drc = print_issues(&issues, path, json);
     lang_ir_issues_free(&issues);
-    lang_program_free(prog);
-    free(src);
     return drc != 0 ? drc : 1;
   }
-  lang_program_free(prog);
-  free(src);
   lang_ir_issues_free(&issues);
   lang_ir_module_set_source_path(irm, path);
   lang_ir_issues_init(&issues);
@@ -240,8 +338,28 @@ static int compile_to_ir_opts(const char *path, int opt_level, int json,
     lang_ir_module_free(irm);
     return drc != 0 ? drc : 1;
   }
+  if (g_ir_profile_path != NULL && opt_level < 1) {
+    (void)lang_ir_issue_add(&issues, "E0372", NULL, SIZE_MAX,
+                            "profile-guided IR layout requires -O1..-O3");
+    int drc = print_issues(&issues, path, json);
+    lang_ir_issues_free(&issues);
+    lang_ir_module_free(irm);
+    return drc != 0 ? drc : 1;
+  }
   if (opt_level >= 1) {
-    if (lang_ir_optimize_module(irm, opt_level, &issues) != 0) {
+    LangIrProfile *profile = NULL;
+    if (g_ir_profile_path != NULL &&
+        lang_ir_profile_parse_file(g_ir_profile_path, &profile, &issues) != 0) {
+      int drc = print_issues(&issues, path, json);
+      lang_ir_issues_free(&issues);
+      lang_ir_module_free(irm);
+      return drc != 0 ? drc : 1;
+    }
+    int orc = lang_ir_optimize_module_profile_opts(
+        irm, opt_level, profile, &issues, NULL,
+        g_profile_out_path != NULL);
+    lang_ir_profile_free(profile);
+    if (orc != 0) {
       int drc = print_issues(&issues, path, json);
       lang_ir_issues_free(&issues);
       lang_ir_module_free(irm);
@@ -256,9 +374,203 @@ static int compile_to_ir_opts(const char *path, int opt_level, int json,
       return drc != 0 ? drc : 1;
     }
   }
+  if (g_profile_out_path != NULL) {
+    if (lang_ir_instrument_profile(irm, g_profile_out_path, &issues) != 0 ||
+        lang_ir_verify_module(irm, &issues) != 0) {
+      int drc = print_issues(&issues, path, json);
+      lang_ir_issues_free(&issues);
+      lang_ir_module_free(irm);
+      return drc != 0 ? drc : 1;
+    }
+  }
   lang_ir_issues_free(&issues);
   *out_ir = irm;
   return 0;
+}
+
+/* Parse, inject builtins, type-check, lower, verify and optionally optimize.
+ * On success returns 0 and sets *out_ir (caller frees with
+ * lang_ir_module_free). */
+static int compile_to_ir_opts(const char *path, int opt_level, int json,
+                              int min_size, LangIrModule **out_ir) {
+  if (out_ir != NULL) {
+    *out_ir = NULL;
+  }
+  LangProgram *prog = NULL;
+  char *src = NULL;
+  size_t src_len = 0;
+  int lrc = 0;
+  if (load_program_only(path, json, g_build_jobs, &prog, &src, &src_len,
+                        &lrc) != 0) {
+    return lrc;
+  }
+  int rc = compile_program_to_ir(path, prog, src, src_len, opt_level, json,
+                                 min_size, out_ir);
+  lang_program_free(prog);
+  free(src);
+  return rc;
+}
+
+/* ---------------------------------------------------------------------- */
+/* Build cache helpers                                                    */
+/* ---------------------------------------------------------------------- */
+
+#define NATIVE_CACHE_PATH_MAX 4096
+
+typedef struct NativeCacheFingerprint {
+  char toolchain_path[NATIVE_CACHE_PATH_MAX];
+  char runtime_path[NATIVE_CACHE_PATH_MAX];
+  char pgo_profile_path[NATIVE_CACHE_PATH_MAX];
+  char tag[1024];
+} NativeCacheFingerprint;
+
+static void native_fill_cache_toolchain(LangBuildCacheOptions *o,
+                                        NativeCacheFingerprint *fp,
+                                        int backend);
+
+typedef struct CachedBuildCtx {
+  LangProgram *prog;
+  char *src;
+  size_t src_len;
+  LangBuildCacheOptions opts;
+  NativeCacheFingerprint fp;
+  unsigned char key[32];
+  int key_valid;
+  const char *unit_path;
+  LangBuildCacheStatus status;
+  uint8_t *cached_data;
+  size_t cached_len;
+  const char *artifact;
+} CachedBuildCtx;
+
+static void cached_ctx_free(CachedBuildCtx *ctx) {
+  if (ctx == NULL) {
+    return;
+  }
+  if (ctx->prog != NULL) {
+    lang_program_free(ctx->prog);
+  }
+  free(ctx->src);
+  free(ctx->cached_data);
+  memset(ctx, 0, sizeof(*ctx));
+}
+
+static void cached_opts_init(LangBuildCacheOptions *o,
+                             NativeCacheFingerprint *fp, int backend,
+                             int target, int opt_level, int min_size,
+                             int runtime_mode) {
+  memset(o, 0, sizeof(*o));
+  if (fp != NULL) {
+    memset(fp, 0, sizeof(*fp));
+  }
+  o->backend = backend;
+  o->target = target;
+  o->opt_level = opt_level;
+  o->min_size = min_size != 0;
+  o->runtime_mode = runtime_mode;
+  o->layout_mode = (int)lang_ir_get_layout_mode();
+  o->debug_mode = 0;
+  o->ir_profile_path = g_ir_profile_path;
+  o->profile_out_path = g_profile_out_path;
+  o->sysroot = getenv("LANG_SYSROOT");
+  o->extra_tag = "native";
+  native_fill_cache_toolchain(o, fp, backend);
+}
+
+/* Load the program graph (parse only) and consult the cache. On a cache hit
+ * the cached artifact is installed atomically at out_path and *out_done is set
+ * to 1. On a miss/stale/corrupt/disabled miss *out_done is 0 and ctx keeps the
+ * loaded program for compilation. Returns 0 or a CLI result code. */
+static int cached_build_prepare(const char *path, int json, int backend,
+                                int target, int opt_level, int min_size,
+                                int runtime_mode, const char *artifact,
+                                const char *out_path, unsigned out_mode,
+                                CachedBuildCtx *ctx, int *out_done) {
+  memset(ctx, 0, sizeof(*ctx));
+  *out_done = 0;
+  ctx->artifact = artifact;
+  ctx->status = LANG_BUILD_CACHE_DISABLED;
+  int lrc = 0;
+  if (load_program_only(path, json, g_build_jobs, &ctx->prog, &ctx->src,
+                        &ctx->src_len, &lrc) != 0) {
+    return lrc;
+  }
+  ctx->unit_path = lang_program_module_path(ctx->prog, 0);
+  if (ctx->unit_path == NULL) {
+    ctx->unit_path = path;
+  }
+  cached_opts_init(&ctx->opts, &ctx->fp, backend, target, opt_level, min_size,
+                   runtime_mode);
+  if (lang_build_cache_compute_key(ctx->prog, &ctx->opts, ctx->key) == 0) {
+    ctx->key_valid = 1;
+  }
+  if (lang_build_cache_is_enabled() && ctx->key_valid) {
+    uint8_t *data = NULL;
+    size_t len = 0;
+    LangBuildCacheStatus st = LANG_BUILD_CACHE_MISS;
+    if (lang_build_cache_fetch(ctx->key, artifact, ctx->unit_path, &data,
+                               &len, &st) == 0) {
+      ctx->status = st;
+      if (st == LANG_BUILD_CACHE_HIT) {
+        int wrc = atomic_write_buffer(out_path, data, len, out_mode,
+                                      strcmp(artifact, "object") == 0
+                                          ? "object"
+                                          : "executable");
+        free(data);
+        if (wrc != 0) {
+          lang_build_cache_record(artifact, ctx->unit_path, ctx->prog,
+                                  &ctx->opts, ctx->key, st, len, 0);
+          cached_ctx_free(ctx);
+          return wrc;
+        }
+        lang_build_cache_record(artifact, ctx->unit_path, ctx->prog,
+                                &ctx->opts, ctx->key, st, len, 0);
+        cached_ctx_free(ctx);
+        *out_done = 1;
+        return 0;
+      }
+      ctx->cached_data = data;
+      ctx->cached_len = len;
+    }
+  } else {
+    ctx->status = LANG_BUILD_CACHE_DISABLED;
+  }
+  return 0;
+}
+
+static void cached_build_finish(CachedBuildCtx *ctx, const uint8_t *bytes,
+                                size_t len, int relinked) {
+  if (ctx == NULL) {
+    return;
+  }
+  int stored = 0;
+  if (ctx->key_valid && len > 0) {
+    stored = 1;
+  }
+  if (stored) {
+    (void)lang_build_cache_store(ctx->key, ctx->artifact, ctx->unit_path,
+                                 bytes, len);
+  }
+  LangBuildCacheStatus rec_status = ctx->status;
+  if (rec_status == LANG_BUILD_CACHE_HIT) {
+    rec_status = LANG_BUILD_CACHE_MISS;
+  }
+  lang_build_cache_record(ctx->artifact, ctx->unit_path, ctx->prog,
+                          &ctx->opts, ctx->key, rec_status, len, relinked);
+}
+
+static void cached_build_finish_file(CachedBuildCtx *ctx,
+                                     const char *out_path, int relinked) {
+  char *buf = NULL;
+  size_t len = 0;
+  if (read_whole_file(out_path, &buf, &len) != 0) {
+    LangBuildCacheStatus rec_status = ctx->status;
+    lang_build_cache_record(ctx->artifact, ctx->unit_path, ctx->prog,
+                            &ctx->opts, ctx->key, rec_status, 0, relinked);
+    return;
+  }
+  cached_build_finish(ctx, (const uint8_t *)buf, len, relinked);
+  free(buf);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -661,6 +973,122 @@ static int make_temp_path(const char *dir, const char *prefix, char **out) {
   return 0;
 }
 
+/* ---------------------------------------------------------------------- */
+/* Cached standalone emit wrappers                                        */
+/* ---------------------------------------------------------------------- */
+
+typedef int (*EmitPathFn)(const char *path, int opt_level, int json,
+                          int min_size, const char *out_path);
+
+static int cached_emit_path(const char *path, int opt_level, int json,
+                            int min_size, const char *out_path, int backend,
+                            int target, const char *artifact,
+                            const char *tag, unsigned out_mode,
+                            const char *what, EmitPathFn raw_fn) {
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  int same = reject_same_path(path, out_path);
+  if (same != 0) {
+    return same;
+  }
+  LangProgram *prog = NULL;
+  char *src = NULL;
+  size_t src_len = 0;
+  int lrc = 0;
+  if (load_program_only(path, json, g_build_jobs, &prog, &src, &src_len,
+                        &lrc) != 0) {
+    return lrc;
+  }
+  const char *unit = lang_program_module_path(prog, 0);
+  if (unit == NULL) {
+    unit = path;
+  }
+  NativeCacheFingerprint fp;
+  LangBuildCacheOptions opts;
+  cached_opts_init(&opts, &fp, backend, target, opt_level, min_size, 0);
+  opts.extra_tag = tag;
+  unsigned char key[32];
+  int key_valid = lang_build_cache_compute_key(prog, &opts, key) == 0;
+  LangBuildCacheStatus status = LANG_BUILD_CACHE_DISABLED;
+  if (lang_build_cache_is_enabled() && key_valid) {
+    uint8_t *data = NULL;
+    size_t len = 0;
+    LangBuildCacheStatus st = LANG_BUILD_CACHE_MISS;
+    if (lang_build_cache_fetch(key, artifact, unit, &data, &len, &st) == 0) {
+      status = st;
+      if (st == LANG_BUILD_CACHE_HIT) {
+        int wrc = out_path == NULL
+                      ? write_stdout_bytes(data, len, what)
+                      : atomic_write_buffer(out_path, data, len, out_mode,
+                                            what);
+        if (wrc == 0) {
+          lang_build_cache_record(artifact, unit, prog, &opts, key, st, len,
+                                  0);
+        }
+        free(data);
+        lang_program_free(prog);
+        free(src);
+        return wrc;
+      }
+      free(data);
+    }
+  }
+  int rc = 1;
+  char *captured = NULL;
+  size_t captured_len = 0;
+  char *tmp_path = NULL;
+  if (out_path == NULL && lang_build_cache_is_enabled() && key_valid) {
+    if (make_temp_path(temp_dir(), "lang-emit-", &tmp_path) != 0) {
+      fprintf(stderr, "lang: error: cannot create temporary output path: "
+                      "%s\n", strerror(errno));
+      return 2;
+    }
+    rc = raw_fn(path, opt_level, json, min_size, tmp_path);
+    if (rc == 0) {
+      if (read_whole_file(tmp_path, &captured, &captured_len) != 0) {
+        fprintf(stderr, "lang: error: failed to read emitted output: %s\n",
+                strerror(errno));
+        rc = 2;
+      }
+    }
+    (void)unlink(tmp_path);
+    free(tmp_path);
+  } else {
+    rc = raw_fn(path, opt_level, json, min_size, out_path);
+    if (rc == 0 && out_path != NULL && key_valid) {
+      if (read_whole_file(out_path, &captured, &captured_len) != 0) {
+        fprintf(stderr, "lang: error: failed to read emitted output '%s': "
+                        "%s\n", out_path, strerror(errno));
+        rc = 2;
+      }
+    }
+  }
+  if (rc != 0) {
+    free(captured);
+    lang_program_free(prog);
+    free(src);
+    return rc;
+  }
+  if (key_valid) {
+    if (lang_build_cache_is_enabled() && captured != NULL) {
+      (void)lang_build_cache_store(key, artifact, unit,
+                                   (const uint8_t *)captured, captured_len);
+    }
+    lang_build_cache_record(artifact, unit, prog, &opts, key, status,
+                            captured != NULL ? captured_len : 0, 0);
+  }
+  int wrc = 0;
+  if (out_path == NULL && captured != NULL) {
+    wrc = write_stdout_bytes((const uint8_t *)captured, captured_len, what);
+  }
+  free(captured);
+  lang_program_free(prog);
+  free(src);
+  return wrc;
+}
+
 
 /* ---------------------------------------------------------------------- */
 /* Shared-runtime optional linkage (librt_x64.S / librt_arm64.S)          */
@@ -963,6 +1391,163 @@ static int rt_collect_assemblers(int arm64, RtToolList *list) {
     rt_tool_list_add(list, rt_find_executable("aarch64-linux-gnu-cc"), 3);
   }
   return list->n > 0;
+}
+
+static const char *cache_env_or_empty(const char *name) {
+  const char *v = getenv(name);
+  return v != NULL ? v : "";
+}
+
+static int cache_copy_exec_path(const char *name, char *out, size_t cap,
+                                int require_path_only) {
+  if (name == NULL || name[0] == '\0') {
+    return 0;
+  }
+  char *p = rt_find_executable(name);
+  if (p == NULL) {
+    return 0;
+  }
+  (void)require_path_only;
+  size_t n = strlen(p);
+  if (n < cap) {
+    memcpy(out, p, n + 1u);
+    free(p);
+    return 1;
+  }
+  free(p);
+  return 0;
+}
+
+/* Silently fingerprint the toolchain inputs that can affect a native build:
+ * the target shared-runtime source and the first assembler/compiler driver
+ * selected by the shared-runtime assembler probe. Missing/invalid explicit
+ * overrides are also represented in the tag so changing them invalidates. */
+static void native_fill_cache_toolchain(LangBuildCacheOptions *o,
+                                        NativeCacheFingerprint *fp,
+                                        int backend) {
+  if (o == NULL || fp == NULL) {
+    return;
+  }
+  int arm64 = backend == 2 || backend == 3;
+  fp->toolchain_path[0] = '\0';
+  fp->runtime_path[0] = '\0';
+  fp->pgo_profile_path[0] = '\0';
+  if (backend != 4) {
+    const char *env_src = getenv("LANG_RUNTIME_SRC");
+    if (env_src != NULL && env_src[0] != '\0') {
+      if (strlen(env_src) < sizeof(fp->runtime_path)) {
+        memcpy(fp->runtime_path, env_src, strlen(env_src) + 1u);
+      }
+    } else {
+      const char *rel = arm64 ? "src/runtime/librt_arm64.S"
+                              : "src/runtime/librt_x64.S";
+      char resolved[LANG_RT_PATH_MAX];
+      const char *src = __FILE__;
+      if (realpath(__FILE__, resolved) != NULL) {
+        src = resolved;
+      }
+      char cwd[LANG_RT_PATH_MAX];
+      char exe[LANG_RT_PATH_MAX];
+      int found = 0;
+      if (strlen(src) < sizeof(resolved)) {
+        char dir[LANG_RT_PATH_MAX];
+        size_t sl = strlen(src);
+        if (sl < sizeof(dir)) {
+          memcpy(dir, src, sl + 1u);
+          char *slash = strrchr(dir, '/');
+          if (slash != NULL) {
+            *slash = '\0';
+            found = rt_try_runtime_ancestors(dir, rel, fp->runtime_path,
+                                             sizeof(fp->runtime_path));
+          }
+        }
+      }
+      if (!found && getcwd(cwd, sizeof(cwd)) != NULL) {
+        found = rt_try_runtime_ancestors(cwd, rel, fp->runtime_path,
+                                         sizeof(fp->runtime_path));
+      }
+      if (!found) {
+        ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1u);
+        if (n > 0) {
+          exe[(size_t)n] = '\0';
+          char *slash = strrchr(exe, '/');
+          if (slash != NULL) {
+            *slash = '\0';
+            found = rt_try_runtime_ancestors(exe, rel, fp->runtime_path,
+                                             sizeof(fp->runtime_path));
+          }
+        }
+      }
+    }
+    if (fp->runtime_path[0] != '\0') {
+      o->runtime_path = fp->runtime_path;
+    }
+    const char *rt_as = getenv("LANG_RUNTIME_AS");
+    int picked = 0;
+    if (rt_as != NULL && rt_as[0] != '\0') {
+      picked = cache_copy_exec_path(rt_as, fp->toolchain_path,
+                                    sizeof(fp->toolchain_path), 0);
+    } else if (!arm64) {
+      const char *as_env = getenv("AS");
+      if (as_env != NULL && as_env[0] != '\0') {
+        picked = cache_copy_exec_path(as_env, fp->toolchain_path,
+                                      sizeof(fp->toolchain_path), 0);
+      } else {
+        picked = cache_copy_exec_path("as", fp->toolchain_path,
+                                      sizeof(fp->toolchain_path), 0);
+      }
+      if (!picked) {
+        const char *clang_env = getenv("CLANG");
+        if (clang_env != NULL && clang_env[0] != '\0') {
+          picked = cache_copy_exec_path(clang_env, fp->toolchain_path,
+                                        sizeof(fp->toolchain_path), 0);
+        } else {
+          picked = cache_copy_exec_path("clang", fp->toolchain_path,
+                                        sizeof(fp->toolchain_path), 0);
+        }
+      }
+    } else {
+      const char *as_env = getenv("AS");
+      if (as_env != NULL && as_env[0] != '\0') {
+        picked = cache_copy_exec_path(as_env, fp->toolchain_path,
+                                      sizeof(fp->toolchain_path), 0);
+      }
+      if (!picked) {
+        picked = cache_copy_exec_path("aarch64-linux-gnu-as",
+                                      fp->toolchain_path,
+                                      sizeof(fp->toolchain_path), 0);
+      }
+      if (!picked) {
+        const char *clang_env = getenv("CLANG");
+        if (clang_env != NULL && clang_env[0] != '\0') {
+          picked = cache_copy_exec_path(clang_env, fp->toolchain_path,
+                                        sizeof(fp->toolchain_path), 0);
+        } else {
+          picked = cache_copy_exec_path("clang", fp->toolchain_path,
+                                        sizeof(fp->toolchain_path), 0);
+        }
+      }
+      if (!picked) {
+        picked = cache_copy_exec_path("aarch64-linux-gnu-gcc",
+                                      fp->toolchain_path,
+                                      sizeof(fp->toolchain_path), 0);
+      }
+    }
+    if (fp->toolchain_path[0] != '\0') {
+      o->toolchain_path = fp->toolchain_path;
+    }
+  }
+  (void)snprintf(fp->tag, sizeof(fp->tag),
+                 "rt-as=%.180s;as=%.180s;clang=%.180s;rt-src=%.180s;"
+                 "rt=%.180s",
+                 cache_env_or_empty("LANG_RUNTIME_AS"),
+                 cache_env_or_empty("AS"), cache_env_or_empty("CLANG"),
+                 cache_env_or_empty("LANG_RUNTIME_SRC"),
+                 fp->runtime_path);
+  o->toolchain_tag = fp->tag;
+  o->pgo_profile_path = fp->pgo_profile_path[0] != '\0'
+                            ? fp->pgo_profile_path
+                            : NULL;
 }
 
 typedef struct RtArgs {
@@ -1350,7 +1935,179 @@ static const char kRtWrapConcX64[] =
     "  popq %rbx\n"
     "  popq %rbp\n"
     "  ret\n"
-    ".size __lang_atomic_new_i64, .-__lang_atomic_new_i64\n";
+    ".size __lang_atomic_new_i64, .-__lang_atomic_new_i64\n"
+;
+
+static const char kRtWrapGuardX64[] =
+    "  /* Linear mutex/rwlock guard wrappers (x86-64). */\n"
+    ".globl __lang_mutex_guard_lock\n"
+    ".type __lang_mutex_guard_lock,@function\n"
+    "__lang_mutex_guard_lock:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  pushq %rbx\n"
+    "  subq $8, %rsp\n"
+    "  movq %rdi, %rbx\n"
+    "  call lang_rt_mutex_lock\n"
+    "  testq %rax, %rax\n"
+    "  js .L__lang_gc_fail_trap\n"
+    "  movq %rbx, %rax\n"
+    "  addq $8, %rsp\n"
+    "  popq %rbx\n"
+    "  popq %rbp\n"
+    "  ret\n"
+    ".size __lang_mutex_guard_lock, .-__lang_mutex_guard_lock\n"
+    ".globl __lang_rwlock_read_guard\n"
+    ".type __lang_rwlock_read_guard,@function\n"
+    "__lang_rwlock_read_guard:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  pushq %rbx\n"
+    "  subq $8, %rsp\n"
+    "  movq %rdi, %rbx\n"
+    "  call lang_rt_rwlock_read_lock\n"
+    "  testq %rax, %rax\n"
+    "  js .L__lang_gc_fail_trap\n"
+    "  movq %rbx, %rax\n"
+    "  btsq $62, %rax\n"
+    "  addq $8, %rsp\n"
+    "  popq %rbx\n"
+    "  popq %rbp\n"
+    "  ret\n"
+    ".size __lang_rwlock_read_guard, .-__lang_rwlock_read_guard\n"
+    ".globl __lang_rwlock_write_guard\n"
+    ".type __lang_rwlock_write_guard,@function\n"
+    "__lang_rwlock_write_guard:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  pushq %rbx\n"
+    "  subq $8, %rsp\n"
+    "  movq %rdi, %rbx\n"
+    "  call lang_rt_rwlock_write_lock\n"
+    "  testq %rax, %rax\n"
+    "  js .L__lang_gc_fail_trap\n"
+    "  movq %rbx, %rax\n"
+    "  addq $8, %rsp\n"
+    "  popq %rbx\n"
+    "  popq %rbp\n"
+    "  ret\n"
+    ".size __lang_rwlock_write_guard, .-__lang_rwlock_write_guard\n"
+    ".globl __lang_mutex_guard_get\n"
+    ".type __lang_mutex_guard_get,@function\n"
+    "__lang_mutex_guard_get:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  movq $8, %rdx\n"
+    "  call lang_rt_mutex_guard_get\n"
+    "  testq %rax, %rax\n"
+    "  js .L__lang_gc_fail_trap\n"
+    "  xorl %eax, %eax\n"
+    "  popq %rbp\n"
+    "  ret\n"
+    ".size __lang_mutex_guard_get, .-__lang_mutex_guard_get\n"
+    ".globl __lang_mutex_guard_set\n"
+    ".type __lang_mutex_guard_set,@function\n"
+    "__lang_mutex_guard_set:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  movq $8, %rdx\n"
+    "  call lang_rt_mutex_guard_set\n"
+    "  testq %rax, %rax\n"
+    "  js .L__lang_gc_fail_trap\n"
+    "  xorl %eax, %eax\n"
+    "  popq %rbp\n"
+    "  ret\n"
+    ".size __lang_mutex_guard_set, .-__lang_mutex_guard_set\n"
+    ".globl __lang_rwlock_guard_get\n"
+    ".type __lang_rwlock_guard_get,@function\n"
+    "__lang_rwlock_guard_get:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  btrq $62, %rdi\n"
+    "  movq $8, %rdx\n"
+    "  call lang_rt_rwlock_guard_get\n"
+    "  testq %rax, %rax\n"
+    "  js .L__lang_gc_fail_trap\n"
+    "  xorl %eax, %eax\n"
+    "  popq %rbp\n"
+    "  ret\n"
+    ".size __lang_rwlock_guard_get, .-__lang_rwlock_guard_get\n"
+    ".globl __lang_rwlock_guard_set\n"
+    ".type __lang_rwlock_guard_set,@function\n"
+    "__lang_rwlock_guard_set:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  btq $62, %rdi\n"
+    "  jc .L__lang_gc_rw_trap\n"
+    "  btrq $62, %rdi\n"
+    "  movq $8, %rdx\n"
+    "  call lang_rt_rwlock_guard_set\n"
+    "  testq %rax, %rax\n"
+    "  js .L__lang_gc_fail_trap\n"
+    "  xorl %eax, %eax\n"
+    "  popq %rbp\n"
+    "  ret\n"
+    ".size __lang_rwlock_guard_set, .-__lang_rwlock_guard_set\n";
+
+static const char kRtWrapGuardTX64[] =
+    ".globl __lang_mutex_guard_unlock\n"
+    ".type __lang_mutex_guard_unlock,@function\n"
+    "__lang_mutex_guard_unlock:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  call lang_rt_mutex_unlock\n"
+    "  testq %rax, %rax\n"
+    "  js .L__lang_gc_fail_trap\n"
+    "  xorl %eax, %eax\n"
+    "  popq %rbp\n"
+    "  ret\n"
+    ".size __lang_mutex_guard_unlock, .-__lang_mutex_guard_unlock\n"
+    ".globl __lang_mutex_guard_drop\n"
+    ".type __lang_mutex_guard_drop,@function\n"
+    "__lang_mutex_guard_drop:\n"
+    "  jmp __lang_mutex_guard_unlock\n"
+    ".size __lang_mutex_guard_drop, .-__lang_mutex_guard_drop\n"
+    ".globl __lang_rwlock_guard_unlock\n"
+    ".type __lang_rwlock_guard_unlock,@function\n"
+    "__lang_rwlock_guard_unlock:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  btq $62, %rdi\n"
+    "  jc .L__lang_gc_unlock_read\n"
+    "  btrq $62, %rdi\n"
+    "  call lang_rt_rwlock_write_unlock\n"
+    "  jmp .L__lang_gc_unlock_check\n"
+    ".L__lang_gc_unlock_read:\n"
+    "  btrq $62, %rdi\n"
+    "  call lang_rt_rwlock_read_unlock\n"
+    ".L__lang_gc_unlock_check:\n"
+    "  testq %rax, %rax\n"
+    "  js .L__lang_gc_fail_trap\n"
+    "  xorl %eax, %eax\n"
+    "  popq %rbp\n"
+    "  ret\n"
+    ".size __lang_rwlock_guard_unlock, .-__lang_rwlock_guard_unlock\n"
+    ".globl __lang_rwlock_guard_drop\n"
+    ".type __lang_rwlock_guard_drop,@function\n"
+    "__lang_rwlock_guard_drop:\n"
+    "  jmp __lang_rwlock_guard_unlock\n"
+    ".size __lang_rwlock_guard_drop, .-__lang_rwlock_guard_drop\n"
+    ".L__lang_gc_fail_trap:\n"
+    "  leaq .L__lang_gc_code(%rip), %rdi\n"
+    "  leaq .L__lang_gc_msg_fail(%rip), %rsi\n"
+    "  jmp lang_rt_trap\n"
+    ".L__lang_gc_rw_trap:\n"
+    "  leaq .L__lang_gc_code(%rip), %rdi\n"
+    "  leaq .L__lang_gc_msg_rw(%rip), %rsi\n"
+    "  jmp lang_rt_trap\n"
+    ".section .rodata\n"
+    ".L__lang_gc_code:\n"
+    "  .asciz \"R0006\"\n"
+    ".L__lang_gc_msg_fail:\n"
+    "  .asciz \"lock guard operation failed\"\n"
+    ".L__lang_gc_msg_rw:\n"
+    "  .asciz \"write through read guard\"\n"
+    ".text\n";
 
 static const char kRtWrapBoxX64[] =
     ".text\n"
@@ -1388,6 +2145,85 @@ static const char kRtWrapBoxX64[] =
     "  movq %rdi, %rax\n"
     "  ret\n"
     ".size __lang_box_set, .-__lang_box_set\n"
+    "  /* Concurrency guard wrappers: delayed spawn and timer handles. */\n"
+    ".globl __lang_task_spawn_delayed\n"
+    ".type __lang_task_spawn_delayed,@function\n"
+    "__lang_task_spawn_delayed:\n"
+    "  testq %rdx, %rdx\n"
+    "  js .L__lang_guard_delay_trap\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  call lang_rt_task_spawn_delayed\n"
+    "  popq %rbp\n"
+    "  testq %rax, %rax\n"
+    "  js .L__lang_guard_resource_trap\n"
+    "  ret\n"
+    ".size __lang_task_spawn_delayed, .-__lang_task_spawn_delayed\n"
+    ".globl __lang_timer_create\n"
+    ".type __lang_timer_create,@function\n"
+    "__lang_timer_create:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  leaq .L__lang_timer_box_free(%rip), %rdx\n"
+    "  call lang_rt_timer_create_owned\n"
+    "  popq %rbp\n"
+    "  testq %rax, %rax\n"
+    "  js .L__lang_guard_resource_trap\n"
+    "  ret\n"
+    ".size __lang_timer_create, .-__lang_timer_create\n"
+    ".globl __lang_timer_arm\n"
+    ".type __lang_timer_arm,@function\n"
+    "__lang_timer_arm:\n"
+    "  testq %rsi, %rsi\n"
+    "  js .L__lang_guard_delay_trap\n"
+    "  jmp lang_rt_timer_arm\n"
+    ".size __lang_timer_arm, .-__lang_timer_arm\n"
+    ".globl __lang_timer_join_timeout\n"
+    ".type __lang_timer_join_timeout,@function\n"
+    "__lang_timer_join_timeout:\n"
+    "  testq %rsi, %rsi\n"
+    "  js .L__lang_guard_delay_trap\n"
+    "  jmp lang_rt_timer_join_timeout\n"
+    ".size __lang_timer_join_timeout, .-__lang_timer_join_timeout\n"
+    ".globl __lang_timer_scope_close\n"
+    ".type __lang_timer_scope_close,@function\n"
+    "__lang_timer_scope_close:\n"
+    "  pushq %rbp\n"
+    "  movq %rsp, %rbp\n"
+    "  call lang_rt_timer_close\n"
+    "  popq %rbp\n"
+    "  testq %rax, %rax\n"
+    "  jns .L__lang_timer_scope_close_ok\n"
+    "  cmpq $-22, %rax\n"
+    "  je .L__lang_timer_scope_close_ok\n"
+    "  leaq .L__lang_guard_code_r0006(%rip), %rdi\n"
+    "  leaq .L__lang_guard_msg_resource(%rip), %rsi\n"
+    "  jmp lang_rt_trap\n"
+    ".L__lang_timer_scope_close_ok:\n"
+    "  xorl %eax, %eax\n"
+    "  ret\n"
+    ".size __lang_timer_scope_close, .-__lang_timer_scope_close\n"
+    ".L__lang_timer_box_free:\n"
+    "  testq %rdi, %rdi\n"
+    "  jz .L__lang_timer_box_free_done\n"
+    "  jmp lang_rt_free\n"
+    ".L__lang_timer_box_free_done:\n"
+    "  ret\n"
+    ".L__lang_guard_delay_trap:\n"
+    "  leaq .L__lang_guard_code_r0006(%rip), %rdi\n"
+    "  leaq .L__lang_guard_msg_delay(%rip), %rsi\n"
+    "  jmp lang_rt_trap\n"
+    ".L__lang_guard_resource_trap:\n"
+    "  leaq .L__lang_guard_code_r0006(%rip), %rdi\n"
+    "  leaq .L__lang_guard_msg_resource(%rip), %rsi\n"
+    "  jmp lang_rt_trap\n"
+    ".section .rodata\n"
+    ".L__lang_guard_code_r0006:\n"
+    "  .asciz \"R0006\"\n"
+    ".L__lang_guard_msg_delay:\n"
+    "  .asciz \"invalid delay\"\n"
+    ".L__lang_guard_msg_resource:\n"
+    "  .asciz \"concurrency resource failure\"\n"
     ".section .note.GNU-stack,\"\",@progbits\n";
 
 static const char kRtWrapArm64[] =
@@ -1610,6 +2446,182 @@ static const char kRtWrapConcArm64[] =
     ".size __lang_atomic_new_i64, .-__lang_atomic_new_i64\n"
 ;
 
+static const char kRtWrapGuardArm64[] =
+    "  /* Linear mutex/rwlock guard wrappers (AArch64). */\n"
+    ".globl __lang_mutex_guard_lock\n"
+    ".type __lang_mutex_guard_lock,%function\n"
+    "__lang_mutex_guard_lock:\n"
+    "  stp x29, x30, [sp, #-32]!\n"
+    "  mov x29, sp\n"
+    "  str x19, [sp, #16]\n"
+    "  mov x19, x0\n"
+    "  bl lang_rt_mutex_lock\n"
+    "  cmp x0, #0\n"
+    "  b.lt .L__lang_gc_fail_trap\n"
+    "  mov x0, x19\n"
+    "  ldr x19, [sp, #16]\n"
+    "  ldp x29, x30, [sp], #32\n"
+    "  ret\n"
+    ".size __lang_mutex_guard_lock, .-__lang_mutex_guard_lock\n"
+    ".globl __lang_rwlock_read_guard\n"
+    ".type __lang_rwlock_read_guard,%function\n"
+    "__lang_rwlock_read_guard:\n"
+    "  stp x29, x30, [sp, #-32]!\n"
+    "  mov x29, sp\n"
+    "  str x19, [sp, #16]\n"
+    "  mov x19, x0\n"
+    "  bl lang_rt_rwlock_read_lock\n"
+    "  cmp x0, #0\n"
+    "  b.lt .L__lang_gc_fail_trap\n"
+    "  mov x0, x19\n"
+    "  movz x9, #0x4000, lsl #48\n"
+    "  orr x0, x0, x9\n"
+    "  ldr x19, [sp, #16]\n"
+    "  ldp x29, x30, [sp], #32\n"
+    "  ret\n"
+    ".size __lang_rwlock_read_guard, .-__lang_rwlock_read_guard\n"
+    ".globl __lang_rwlock_write_guard\n"
+    ".type __lang_rwlock_write_guard,%function\n"
+    "__lang_rwlock_write_guard:\n"
+    "  stp x29, x30, [sp, #-32]!\n"
+    "  mov x29, sp\n"
+    "  str x19, [sp, #16]\n"
+    "  mov x19, x0\n"
+    "  bl lang_rt_rwlock_write_lock\n"
+    "  cmp x0, #0\n"
+    "  b.lt .L__lang_gc_fail_trap\n"
+    "  mov x0, x19\n"
+    "  ldr x19, [sp, #16]\n"
+    "  ldp x29, x30, [sp], #32\n"
+    "  ret\n"
+    ".size __lang_rwlock_write_guard, .-__lang_rwlock_write_guard\n"
+    ".globl __lang_mutex_guard_get\n"
+    ".type __lang_mutex_guard_get,%function\n"
+    "__lang_mutex_guard_get:\n"
+    "  stp x29, x30, [sp, #-16]!\n"
+    "  mov x29, sp\n"
+    "  mov x2, #8\n"
+    "  bl lang_rt_mutex_guard_get\n"
+    "  cmp x0, #0\n"
+    "  b.lt .L__lang_gc_fail_trap\n"
+    "  mov x0, #0\n"
+    "  ldp x29, x30, [sp], #16\n"
+    "  ret\n"
+    ".size __lang_mutex_guard_get, .-__lang_mutex_guard_get\n"
+    ".globl __lang_mutex_guard_set\n"
+    ".type __lang_mutex_guard_set,%function\n"
+    "__lang_mutex_guard_set:\n"
+    "  stp x29, x30, [sp, #-16]!\n"
+    "  mov x29, sp\n"
+    "  mov x2, #8\n"
+    "  bl lang_rt_mutex_guard_set\n"
+    "  cmp x0, #0\n"
+    "  b.lt .L__lang_gc_fail_trap\n"
+    "  mov x0, #0\n"
+    "  ldp x29, x30, [sp], #16\n"
+    "  ret\n"
+    ".size __lang_mutex_guard_set, .-__lang_mutex_guard_set\n"
+    ".globl __lang_rwlock_guard_get\n"
+    ".type __lang_rwlock_guard_get,%function\n"
+    "__lang_rwlock_guard_get:\n"
+    "  stp x29, x30, [sp, #-16]!\n"
+    "  mov x29, sp\n"
+    "  movz x9, #0x4000, lsl #48\n"
+    "  bic x0, x0, x9\n"
+    "  mov x2, #8\n"
+    "  bl lang_rt_rwlock_guard_get\n"
+    "  cmp x0, #0\n"
+    "  b.lt .L__lang_gc_fail_trap\n"
+    "  mov x0, #0\n"
+    "  ldp x29, x30, [sp], #16\n"
+    "  ret\n"
+    ".size __lang_rwlock_guard_get, .-__lang_rwlock_guard_get\n"
+    ".globl __lang_rwlock_guard_set\n"
+    ".type __lang_rwlock_guard_set,%function\n"
+    "__lang_rwlock_guard_set:\n"
+    "  stp x29, x30, [sp, #-16]!\n"
+    "  mov x29, sp\n"
+    "  movz x9, #0x4000, lsl #48\n"
+    "  tst x0, x9\n"
+    "  b.ne .L__lang_gc_rw_trap\n"
+    "  bic x0, x0, x9\n"
+    "  mov x2, #8\n"
+    "  bl lang_rt_rwlock_guard_set\n"
+    "  cmp x0, #0\n"
+    "  b.lt .L__lang_gc_fail_trap\n"
+    "  mov x0, #0\n"
+    "  ldp x29, x30, [sp], #16\n"
+    "  ret\n"
+    ".size __lang_rwlock_guard_set, .-__lang_rwlock_guard_set\n";
+
+static const char kRtWrapGuardTArm64[] =
+    ".globl __lang_mutex_guard_unlock\n"
+    ".type __lang_mutex_guard_unlock,%function\n"
+    "__lang_mutex_guard_unlock:\n"
+    "  stp x29, x30, [sp, #-16]!\n"
+    "  mov x29, sp\n"
+    "  bl lang_rt_mutex_unlock\n"
+    "  cmp x0, #0\n"
+    "  b.lt .L__lang_gc_fail_trap\n"
+    "  mov x0, #0\n"
+    "  ldp x29, x30, [sp], #16\n"
+    "  ret\n"
+    ".size __lang_mutex_guard_unlock, .-__lang_mutex_guard_unlock\n"
+    ".globl __lang_mutex_guard_drop\n"
+    ".type __lang_mutex_guard_drop,%function\n"
+    "__lang_mutex_guard_drop:\n"
+    "  b __lang_mutex_guard_unlock\n"
+    ".size __lang_mutex_guard_drop, .-__lang_mutex_guard_drop\n"
+    ".globl __lang_rwlock_guard_unlock\n"
+    ".type __lang_rwlock_guard_unlock,%function\n"
+    "__lang_rwlock_guard_unlock:\n"
+    "  stp x29, x30, [sp, #-16]!\n"
+    "  mov x29, sp\n"
+    "  movz x9, #0x4000, lsl #48\n"
+    "  tst x0, x9\n"
+    "  b.ne .L__lang_gc_unlock_read\n"
+    "  bic x0, x0, x9\n"
+    "  bl lang_rt_rwlock_write_unlock\n"
+    "  b .L__lang_gc_unlock_check\n"
+    ".L__lang_gc_unlock_read:\n"
+    "  bic x0, x0, x9\n"
+    "  bl lang_rt_rwlock_read_unlock\n"
+    ".L__lang_gc_unlock_check:\n"
+    "  cmp x0, #0\n"
+    "  b.lt .L__lang_gc_fail_trap\n"
+    "  mov x0, #0\n"
+    "  ldp x29, x30, [sp], #16\n"
+    "  ret\n"
+    ".size __lang_rwlock_guard_unlock, .-__lang_rwlock_guard_unlock\n"
+    ".globl __lang_rwlock_guard_drop\n"
+    ".type __lang_rwlock_guard_drop,%function\n"
+    "__lang_rwlock_guard_drop:\n"
+    "  b __lang_rwlock_guard_unlock\n"
+    ".size __lang_rwlock_guard_drop, .-__lang_rwlock_guard_drop\n"
+    ".L__lang_gc_fail_trap:\n"
+    "  adrp x0, .L__lang_gc_code\n"
+    "  add x0, x0, :lo12:.L__lang_gc_code\n"
+    "  adrp x1, .L__lang_gc_msg_fail\n"
+    "  add x1, x1, :lo12:.L__lang_gc_msg_fail\n"
+    "  b lang_rt_trap\n"
+    ".L__lang_gc_rw_trap:\n"
+    "  adrp x0, .L__lang_gc_code\n"
+    "  add x0, x0, :lo12:.L__lang_gc_code\n"
+    "  adrp x1, .L__lang_gc_msg_rw\n"
+    "  add x1, x1, :lo12:.L__lang_gc_msg_rw\n"
+    "  b lang_rt_trap\n"
+    ".section .rodata\n"
+    ".L__lang_gc_code:\n"
+    "  .asciz \"R0006\"\n"
+    ".L__lang_gc_msg_fail:\n"
+    "  .asciz \"lock guard operation failed\"\n"
+    ".L__lang_gc_msg_rw:\n"
+    "  .asciz \"write through read guard\"\n"
+    ".text\n"
+;
+
+
+
 static const char kRtWrapBoxArm64[] =
     ".text\n"
     "  /* Task spawn argument/result boxes (AArch64, 8-byte slots). */\n"
@@ -1647,6 +2659,91 @@ static const char kRtWrapBoxArm64[] =
     "  str x2, [x0, x1, lsl #3]\n"
     "  ret\n"
     ".size __lang_box_set, .-__lang_box_set\n"
+    "  /* Concurrency guard wrappers: delayed spawn and timer handles. */\n"
+    ".globl __lang_task_spawn_delayed\n"
+    ".type __lang_task_spawn_delayed,%function\n"
+    "__lang_task_spawn_delayed:\n"
+    "  cmp x2, #0\n"
+    "  b.lt .L__lang_guard_delay_trap\n"
+    "  stp x29, x30, [sp, #-16]!\n"
+    "  mov x29, sp\n"
+    "  bl lang_rt_task_spawn_delayed\n"
+    "  ldp x29, x30, [sp], #16\n"
+    "  cmp x0, #0\n"
+    "  b.lt .L__lang_guard_resource_trap\n"
+    "  ret\n"
+    ".size __lang_task_spawn_delayed, .-__lang_task_spawn_delayed\n"
+    ".globl __lang_timer_create\n"
+    ".type __lang_timer_create,%function\n"
+    "__lang_timer_create:\n"
+    "  stp x29, x30, [sp, #-16]!\n"
+    "  mov x29, sp\n"
+    "  adrp x2, .L__arm_timer_box_free\n"
+    "  add x2, x2, :lo12:.L__arm_timer_box_free\n"
+    "  bl lang_rt_timer_create_owned\n"
+    "  ldp x29, x30, [sp], #16\n"
+    "  cmp x0, #0\n"
+    "  b.lt .L__lang_guard_resource_trap\n"
+    "  ret\n"
+    ".size __lang_timer_create, .-__lang_timer_create\n"
+    ".globl __lang_timer_arm\n"
+    ".type __lang_timer_arm,%function\n"
+    "__lang_timer_arm:\n"
+    "  cmp x1, #0\n"
+    "  b.lt .L__lang_guard_delay_trap\n"
+    "  b lang_rt_timer_arm\n"
+    ".size __lang_timer_arm, .-__lang_timer_arm\n"
+    ".globl __lang_timer_join_timeout\n"
+    ".type __lang_timer_join_timeout,%function\n"
+    "__lang_timer_join_timeout:\n"
+    "  cmp x1, #0\n"
+    "  b.lt .L__lang_guard_delay_trap\n"
+    "  b lang_rt_timer_join_timeout\n"
+    ".size __lang_timer_join_timeout, .-__lang_timer_join_timeout\n"
+    ".globl __lang_timer_scope_close\n"
+    ".type __lang_timer_scope_close,%function\n"
+    "__lang_timer_scope_close:\n"
+    "  stp x29, x30, [sp, #-16]!\n"
+    "  mov x29, sp\n"
+    "  bl lang_rt_timer_close\n"
+    "  ldp x29, x30, [sp], #16\n"
+    "  cmp x0, #0\n"
+    "  b.ge .L__arm_timer_scope_close_ok\n"
+    "  cmn x0, #22\n"
+    "  b.eq .L__arm_timer_scope_close_ok\n"
+    "  adrp x0, .L__lang_guard_code_r0006\n"
+    "  add x0, x0, :lo12:.L__lang_guard_code_r0006\n"
+    "  adrp x1, .L__lang_guard_msg_resource\n"
+    "  add x1, x1, :lo12:.L__lang_guard_msg_resource\n"
+    "  b lang_rt_trap\n"
+    ".L__arm_timer_scope_close_ok:\n"
+    "  mov x0, #0\n"
+    "  ret\n"
+    ".size __lang_timer_scope_close, .-__lang_timer_scope_close\n"
+    ".L__arm_timer_box_free:\n"
+    "  cbz x0, .L__arm_timer_box_free_done\n"
+    "  b lang_rt_free\n"
+    ".L__arm_timer_box_free_done:\n"
+    "  ret\n"
+    ".L__lang_guard_delay_trap:\n"
+    "  adrp x0, .L__lang_guard_code_r0006\n"
+    "  add x0, x0, :lo12:.L__lang_guard_code_r0006\n"
+    "  adrp x1, .L__lang_guard_msg_delay\n"
+    "  add x1, x1, :lo12:.L__lang_guard_msg_delay\n"
+    "  b lang_rt_trap\n"
+    ".L__lang_guard_resource_trap:\n"
+    "  adrp x0, .L__lang_guard_code_r0006\n"
+    "  add x0, x0, :lo12:.L__lang_guard_code_r0006\n"
+    "  adrp x1, .L__lang_guard_msg_resource\n"
+    "  add x1, x1, :lo12:.L__lang_guard_msg_resource\n"
+    "  b lang_rt_trap\n"
+    ".section .rodata\n"
+    ".L__lang_guard_code_r0006:\n"
+    "  .asciz \"R0006\"\n"
+    ".L__lang_guard_msg_delay:\n"
+    "  .asciz \"invalid delay\"\n"
+    ".L__lang_guard_msg_resource:\n"
+    "  .asciz \"concurrency resource failure\"\n"
     ".section .note.GNU-stack,\"\",@progbits\n"
     "\n"
 ;
@@ -1663,9 +2760,11 @@ int lang_runtime_write_wrapper_source(int arm64, const char *path) {
   size_t alen = strlen(a);
   int ok = fwrite(a, 1, alen, f) == alen;
   if (ok) {
-    const char *parts[2] = {arm64 ? kRtWrapConcArm64 : kRtWrapConcX64,
+    const char *parts[4] = {arm64 ? kRtWrapConcArm64 : kRtWrapConcX64,
+                            arm64 ? kRtWrapGuardArm64 : kRtWrapGuardX64,
+                            arm64 ? kRtWrapGuardTArm64 : kRtWrapGuardTX64,
                             arm64 ? kRtWrapBoxArm64 : kRtWrapBoxX64};
-    for (int i = 0; i < 2 && ok; i++) {
+    for (int i = 0; i < 4 && ok; i++) {
       size_t plen = strlen(parts[i]);
       ok = fwrite(parts[i], 1, plen, f) == plen;
     }
@@ -1674,6 +2773,11 @@ int lang_runtime_write_wrapper_source(int arm64, const char *path) {
     ok = 0;
   }
   return ok ? 0 : 2;
+}
+
+static const char *rt_sysroot(void) {
+  const char *sr = getenv("LANG_SYSROOT");
+  return (sr != NULL && sr[0] != '\0') ? sr : NULL;
 }
 
 static int rt_assemble_file(int arm64, const char *src, const char *obj,
@@ -1693,6 +2797,7 @@ static int rt_assemble_file(int arm64, const char *src, const char *obj,
     RtArgs a;
     memset(&a, 0, sizeof(a));
     rt_args_add(&a, tool);
+    const char *sysroot = rt_sysroot();
     if (kind == 1) {
       if (!arm64) {
         rt_args_add(&a, "--64");
@@ -1706,6 +2811,17 @@ static int rt_assemble_file(int arm64, const char *src, const char *obj,
         rt_args_add(&a, "--target=aarch64-linux-gnu");
         rt_args_add(&a, "-nostdlib");
         rt_args_add(&a, "-ffreestanding");
+      }
+      if (sysroot != NULL && kind != 1) {
+        char sr_arg[4096];
+        if (snprintf(sr_arg, sizeof(sr_arg), "--sysroot=%s", sysroot) >=
+            (int)sizeof(sr_arg)) {
+          rt_args_free(&a);
+          rt_tool_list_free(&tools);
+          fprintf(stderr, "lang: error: LANG_SYSROOT path is too long\n");
+          return 2;
+        }
+        rt_args_add(&a, sr_arg);
       }
       rt_args_add(&a, "-c");
       rt_args_add(&a, "-x");
@@ -1820,6 +2936,14 @@ static int rt_emit_and_link_shared(const LangIrModule *mod,
   }
   if (wrc == 0) {
     wrc = rt_append_text_file(wrap_src,
+                              arm64 ? kRtWrapGuardArm64 : kRtWrapGuardX64);
+  }
+  if (wrc == 0) {
+    wrc = rt_append_text_file(wrap_src,
+                              arm64 ? kRtWrapGuardTArm64 : kRtWrapGuardTX64);
+  }
+  if (wrc == 0) {
+    wrc = rt_append_text_file(wrap_src,
                               arm64 ? kRtWrapBoxArm64 : kRtWrapBoxX64);
   }
   if (wrc != 0) {
@@ -1916,6 +3040,21 @@ static int write_ir_text(FILE *out, void *ctx) {
   return lang_ir_emit_text(c->irm, out);
 }
 
+static int write_ir_json_text(FILE *out, void *ctx) {
+  const ModuleEmitCtx *c = (const ModuleEmitCtx *)ctx;
+  return lang_ir_emit_json(c->irm, out) == 0 ? 0 : 1;
+}
+
+typedef struct {
+  const LangModule *mod;
+  LangIrIssueList *issues;
+} CHeaderEmitCtx;
+
+static int write_c_header(FILE *out, void *ctx) {
+  const CHeaderEmitCtx *c = (const CHeaderEmitCtx *)ctx;
+  return lang_c_header_emit_module(c->mod, out, c->issues) == 0 ? 0 : 1;
+}
+
 typedef struct {
   const LangIrModule *irm;
   int opt_level;
@@ -1942,6 +3081,11 @@ static int write_arm64_asm(FILE *out, void *ctx) {
   return direct_arm64_emit_asm(c->irm, out, c->issues);
 }
 
+static int write_riscv64_asm(FILE *out, void *ctx) {
+  const AsmEmitCtx *c = (const AsmEmitCtx *)ctx;
+  return direct_riscv64_emit_asm(c->irm, out, c->issues);
+}
+
 static int write_fast_asm(FILE *out, void *ctx) {
   const AsmEmitCtx *c = (const AsmEmitCtx *)ctx;
   return fast_dev_emit_asm(c->irm, out, c->issues);
@@ -1956,8 +3100,8 @@ static int write_fast_arm64_asm(FILE *out, void *ctx) {
 /* Public API: IR / LLVM emit                                             */
 /* ---------------------------------------------------------------------- */
 
-int lang_emit_ir_file_opts_path(const char *path, int opt_level, int json,
-                                int min_size, const char *out_path) {
+static int raw_emit_ir_file(const char *path, int opt_level, int json,
+                            int min_size, const char *out_path) {
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
     return 2;
@@ -1980,9 +3124,89 @@ int lang_emit_ir_file_opts_path(const char *path, int opt_level, int json,
   return erc;
 }
 
+int lang_emit_ir_file_opts_path(const char *path, int opt_level, int json,
+                                int min_size, const char *out_path) {
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 0, 0,
+                          "emit-ir", "emit-ir", 0644u, "IR",
+                          raw_emit_ir_file);
+}
+
+static int raw_emit_ir_json_file(const char *path, int opt_level, int json,
+                                 int min_size, const char *out_path) {
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  int same = reject_same_path(path, out_path);
+  if (same != 0) {
+    return same;
+  }
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  if (rc != 0) {
+    return rc;
+  }
+  ModuleEmitCtx ctx = {irm};
+  int erc =
+      write_stream_output(out_path, 0644u, write_ir_json_text, &ctx,
+                                "IR JSON");
+  if (erc == 1) {
+    fprintf(stderr, "lang: error: failed to write IR JSON\n");
+  }
+  lang_ir_module_free(irm);
+  return erc;
+}
+
+int lang_emit_ir_json_file_opts_path(const char *path, int opt_level,
+                                     int json, int min_size,
+                                     const char *out_path) {
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 0, 0,
+                          "emit-ir-json", "emit-ir-json", 0644u, "IR JSON",
+                          raw_emit_ir_json_file);
+}
+
 int lang_emit_ir_file_opts(const char *path, int opt_level, int json,
                            int min_size) {
   return lang_emit_ir_file_opts_path(path, opt_level, json, min_size, NULL);
+}
+
+static int raw_emit_c_header_file(const char *path, int opt_level, int json,
+                                  int min_size, const char *out_path) {
+  (void)opt_level;
+  (void)min_size;
+  int same = reject_same_path(path, out_path);
+  if (same != 0) {
+    return same;
+  }
+  LangProgram *prog = NULL;
+  char *src = NULL;
+  size_t src_len = 0;
+  int lrc = 0;
+  if (load_checked_program(path, json, &prog, &src, &src_len, &lrc) != 0) {
+    return lrc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  CHeaderEmitCtx ctx = {lang_program_module(prog), &issues};
+  int erc = write_stream_output(out_path, 0644u, write_c_header, &ctx,
+                                "C header");
+  if (erc == 1) {
+    int drc = print_issues(&issues, path, json);
+    if (drc != 0) {
+      erc = drc;
+    }
+  }
+  lang_ir_issues_free(&issues);
+  lang_program_free(prog);
+  free(src);
+  return erc;
+}
+
+int lang_emit_c_header_file_opts_path(const char *path, int json,
+                                      const char *out_path) {
+  return cached_emit_path(path, 0, json, 0, out_path, 0, 0,
+                          "emit-c-header", "emit-c-header", 0644u,
+                          "C header", raw_emit_c_header_file);
 }
 
 int lang_emit_ir_file_opt(const char *path, int opt_level, int json) {
@@ -1993,8 +3217,8 @@ int lang_emit_ir_file(const char *path, int json) {
   return lang_emit_ir_file_opt(path, 1, json);
 }
 
-int lang_emit_llvm_file_opts_path(const char *path, int opt_level, int json,
-                                  int min_size, const char *out_path) {
+static int raw_emit_llvm_text_file(const char *path, int opt_level, int json,
+                                   int min_size, const char *out_path) {
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
     return 2;
@@ -2022,6 +3246,13 @@ int lang_emit_llvm_file_opts_path(const char *path, int opt_level, int json,
   lang_ir_issues_free(&issues);
   lang_ir_module_free(irm);
   return erc;
+}
+
+int lang_emit_llvm_file_opts_path(const char *path, int opt_level, int json,
+                                  int min_size, const char *out_path) {
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 5, 0,
+                          "emit-llvm-ir", "emit-llvm-ir", 0644u, "LLVM IR",
+                          raw_emit_llvm_text_file);
 }
 
 int lang_emit_llvm_file_opts(const char *path, int opt_level, int json,
@@ -2059,8 +3290,8 @@ int lang_build_llvm_file(const char *path, const char *out_path, int opt_level,
 /* Public API: direct x86-64 emit and build                               */
 /* ---------------------------------------------------------------------- */
 
-int lang_emit_asm_file_opts_path(const char *path, int opt_level, int json,
-                                 int min_size, const char *out_path) {
+static int raw_emit_direct_asm_file(const char *path, int opt_level, int json,
+                                    int min_size, const char *out_path) {
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
     return 2;
@@ -2088,6 +3319,13 @@ int lang_emit_asm_file_opts_path(const char *path, int opt_level, int json,
   lang_ir_issues_free(&issues);
   lang_ir_module_free(irm);
   return erc;
+}
+
+int lang_emit_asm_file_opts_path(const char *path, int opt_level, int json,
+                                 int min_size, const char *out_path) {
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 0, 0,
+                          "emit-asm", "emit-asm", 0644u, "assembly",
+                          raw_emit_direct_asm_file);
 }
 
 int lang_emit_asm_file_opts(const char *path, int opt_level, int json,
@@ -2143,14 +3381,28 @@ static int emit_direct_binary_to(const char *path, int opt_level, int json,
   return wrc;
 }
 
+static int raw_emit_direct_obj_file(const char *path, int opt_level, int json,
+                                    int min_size, const char *out_path) {
+  return emit_direct_binary_to(path, opt_level, json, 1, min_size, out_path);
+}
+
+static int raw_emit_direct_elf_file(const char *path, int opt_level, int json,
+                                    int min_size, const char *out_path) {
+  return emit_direct_binary_to(path, opt_level, json, 0, min_size, out_path);
+}
+
 int lang_emit_obj_file_opts_path(const char *path, int opt_level, int json,
                                  int min_size, const char *out_path) {
-  return emit_direct_binary_to(path, opt_level, json, 1, min_size, out_path);
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 0, 0,
+                          "emit-obj", "emit-obj", 0644u, "object",
+                          raw_emit_direct_obj_file);
 }
 
 int lang_emit_elf_file_opts_path(const char *path, int opt_level, int json,
                                  int min_size, const char *out_path) {
-  return emit_direct_binary_to(path, opt_level, json, 0, min_size, out_path);
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 0, 0,
+                          "emit-elf", "emit-elf", 0755u, "executable",
+                          raw_emit_direct_elf_file);
 }
 
 int lang_emit_obj_file_opts(const char *path, int opt_level, int json,
@@ -2218,9 +3470,22 @@ int lang_build_direct_file_runtime(const char *path, const char *out_path,
   if (same != 0) {
     return same;
   }
+  CachedBuildCtx ctx;
+  int done = 0;
+  int prc = cached_build_prepare(path, json, 0, 0, opt_level, min_size,
+                                 runtime_mode, "executable", out_path, 0755u,
+                                 &ctx, &done);
+  if (prc != 0) {
+    return prc;
+  }
+  if (done) {
+    return 0;
+  }
   LangIrModule *irm = NULL;
-  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  int rc = compile_program_to_ir(path, ctx.prog, ctx.src, ctx.src_len,
+                                 opt_level, json, min_size, &irm);
   if (rc != 0) {
+    cached_ctx_free(&ctx);
     return rc;
   }
   if (runtime_mode == LANG_RUNTIME_INLINE &&
@@ -2255,6 +3520,10 @@ int lang_build_direct_file_runtime(const char *path, const char *out_path,
   }
   lang_ir_issues_free(&issues);
   lang_ir_module_free(irm);
+  if (result == 0) {
+    cached_build_finish_file(&ctx, out_path, 0);
+  }
+  cached_ctx_free(&ctx);
   return result;
 }
 
@@ -2278,9 +3547,8 @@ int lang_build_file(const char *path, const char *out_path, int opt_level,
 /* Public API: arm64 emit and build                                       */
 /* ---------------------------------------------------------------------- */
 
-int lang_emit_arm64_asm_file_opts_path(const char *path, int opt_level,
-                                       int json, int min_size,
-                                       const char *out_path) {
+static int raw_emit_arm64_asm_file(const char *path, int opt_level, int json,
+                                   int min_size, const char *out_path) {
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
     return 2;
@@ -2308,6 +3576,14 @@ int lang_emit_arm64_asm_file_opts_path(const char *path, int opt_level,
   lang_ir_issues_free(&issues);
   lang_ir_module_free(irm);
   return erc;
+}
+
+int lang_emit_arm64_asm_file_opts_path(const char *path, int opt_level,
+                                       int json, int min_size,
+                                       const char *out_path) {
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 2, 1,
+                          "emit-asm", "emit-arm64-asm", 0644u,
+                          "AArch64 assembly", raw_emit_arm64_asm_file);
 }
 
 int lang_emit_arm64_asm_file_opts(const char *path, int opt_level, int json,
@@ -2401,16 +3677,30 @@ static int emit_arm64_binary_to(const char *path, int opt_level, int json,
   return wrc;
 }
 
+static int raw_emit_arm64_obj_file(const char *path, int opt_level, int json,
+                                   int min_size, const char *out_path) {
+  return emit_arm64_binary_to(path, opt_level, json, 1, min_size, out_path);
+}
+
+static int raw_emit_arm64_elf_file(const char *path, int opt_level, int json,
+                                   int min_size, const char *out_path) {
+  return emit_arm64_binary_to(path, opt_level, json, 0, min_size, out_path);
+}
+
 int lang_emit_arm64_obj_file_opts_path(const char *path, int opt_level,
                                        int json, int min_size,
                                        const char *out_path) {
-  return emit_arm64_binary_to(path, opt_level, json, 1, min_size, out_path);
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 2, 1,
+                          "emit-obj", "emit-arm64-obj", 0644u, "object",
+                          raw_emit_arm64_obj_file);
 }
 
 int lang_emit_arm64_elf_file_opts_path(const char *path, int opt_level,
                                        int json, int min_size,
                                        const char *out_path) {
-  return emit_arm64_binary_to(path, opt_level, json, 0, min_size, out_path);
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 2, 1,
+                          "emit-elf", "emit-arm64-elf", 0755u, "executable",
+                          raw_emit_arm64_elf_file);
 }
 
 int lang_emit_arm64_obj_file_opts(const char *path, int opt_level, int json,
@@ -2445,9 +3735,22 @@ int lang_build_arm64_file_runtime(const char *path, const char *out_path,
   if (same != 0) {
     return same;
   }
+  CachedBuildCtx ctx;
+  int done = 0;
+  int prc = cached_build_prepare(path, json, 2, 1, opt_level, min_size,
+                                 runtime_mode, "executable", out_path, 0755u,
+                                 &ctx, &done);
+  if (prc != 0) {
+    return prc;
+  }
+  if (done) {
+    return 0;
+  }
   LangIrModule *irm = NULL;
-  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  int rc = compile_program_to_ir(path, ctx.prog, ctx.src, ctx.src_len,
+                                 opt_level, json, min_size, &irm);
   if (rc != 0) {
+    cached_ctx_free(&ctx);
     return rc;
   }
   if (runtime_mode == LANG_RUNTIME_INLINE &&
@@ -2477,6 +3780,10 @@ int lang_build_arm64_file_runtime(const char *path, const char *out_path,
   }
   lang_ir_issues_free(&issues);
   lang_ir_module_free(irm);
+  if (result == 0) {
+    cached_build_finish_file(&ctx, out_path, 0);
+  }
+  cached_ctx_free(&ctx);
   return result;
 }
 
@@ -2484,6 +3791,166 @@ int lang_build_arm64_file(const char *path, const char *out_path, int opt_level,
                           int json, int min_size) {
   return lang_build_arm64_file_runtime(path, out_path, opt_level, json,
                                        min_size, LANG_RUNTIME_INLINE);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Public API: direct RV64I emit and build                                */
+/* ---------------------------------------------------------------------- */
+
+static int raw_emit_riscv64_asm_file(const char *path, int opt_level,
+                                     int json, int min_size,
+                                     const char *out_path) {
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  int same = reject_same_path(path, out_path);
+  if (same != 0) return same;
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  if (rc != 0) return rc;
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  AsmEmitCtx ctx = {irm, &issues};
+  int erc = write_stream_output(out_path, 0644u, write_riscv64_asm, &ctx,
+                                "RISC-V assembly");
+  if (erc == 1) {
+    int drc = print_issues(&issues, path, json);
+    if (drc != 0) erc = drc;
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  return erc;
+}
+
+int lang_emit_riscv64_asm_file_opts_path(const char *path, int opt_level,
+                                         int json, int min_size,
+                                         const char *out_path) {
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 4, 2,
+                          "emit-asm", "emit-riscv64-asm", 0644u,
+                          "RISC-V assembly", raw_emit_riscv64_asm_file);
+}
+
+static int emit_riscv64_binary_to(const char *path, int opt_level, int json,
+                                  int want_obj, int min_size,
+                                  const char *out_path) {
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  int same = reject_same_path(path, out_path);
+  if (same != 0) return same;
+  LangIrModule *irm = NULL;
+  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  if (rc != 0) return rc;
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int wrc = 0;
+  int erc = want_obj
+                ? direct_riscv64_emit_object(irm, &buf, &len, &issues)
+                : direct_riscv64_emit_executable(irm, &buf, &len, &issues);
+  if (erc != 0) {
+    int drc = print_issues(&issues, path, json);
+    wrc = drc != 0 ? drc : 1;
+  } else if (out_path == NULL) {
+    wrc = write_stdout_bytes(buf, len, want_obj ? "object" : "executable");
+  } else {
+    wrc = atomic_write_buffer(out_path, buf, len, want_obj ? 0644u : 0755u,
+                              want_obj ? "object" : "executable");
+  }
+  direct_riscv64_free(buf);
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  return wrc;
+}
+
+static int raw_emit_riscv64_obj_file(const char *path, int opt_level,
+                                     int json, int min_size,
+                                     const char *out_path) {
+  return emit_riscv64_binary_to(path, opt_level, json, 1, min_size, out_path);
+}
+
+static int raw_emit_riscv64_elf_file(const char *path, int opt_level,
+                                     int json, int min_size,
+                                     const char *out_path) {
+  return emit_riscv64_binary_to(path, opt_level, json, 0, min_size, out_path);
+}
+
+int lang_emit_riscv64_obj_file_opts_path(const char *path, int opt_level,
+                                         int json, int min_size,
+                                         const char *out_path) {
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 4, 2,
+                          "emit-obj", "emit-riscv64-obj", 0644u, "object",
+                          raw_emit_riscv64_obj_file);
+}
+
+int lang_emit_riscv64_elf_file_opts_path(const char *path, int opt_level,
+                                         int json, int min_size,
+                                         const char *out_path) {
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 4, 2,
+                          "emit-elf", "emit-riscv64-elf", 0755u,
+                          "executable", raw_emit_riscv64_elf_file);
+}
+
+int lang_build_riscv64_file_runtime(const char *path, const char *out_path,
+                                    int opt_level, int json, int min_size,
+                                    int runtime_mode) {
+  if (path == NULL || out_path == NULL) {
+    fprintf(stderr, "lang: error: missing input or output path\n");
+    return 2;
+  }
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  if (runtime_mode == LANG_RUNTIME_SHARED) {
+    fprintf(stderr,
+            "lang: error: --runtime=shared is not supported with "
+            "--backend=riscv64 (no RISC-V shared runtime)\n");
+    return 2;
+  }
+  if (runtime_mode != LANG_RUNTIME_INLINE) {
+    fprintf(stderr, "lang: error: unknown runtime mode %d\n", runtime_mode);
+    return 2;
+  }
+  int same = reject_same_path(path, out_path);
+  if (same != 0) return same;
+  CachedBuildCtx ctx;
+  int done = 0;
+  int prc = cached_build_prepare(path, json, 4, 2, opt_level, min_size,
+                                 LANG_RUNTIME_INLINE, "executable", out_path,
+                                 0755u, &ctx, &done);
+  if (prc != 0) return prc;
+  if (done) return 0;
+  LangIrModule *irm = NULL;
+  int rc = compile_program_to_ir(path, ctx.prog, ctx.src, ctx.src_len,
+                                 opt_level, json, min_size, &irm);
+  if (rc != 0) {
+    cached_ctx_free(&ctx);
+    return rc;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int erc = direct_riscv64_emit_executable(irm, &buf, &len, &issues);
+  int result = 0;
+  if (erc != 0) {
+    int drc = print_issues(&issues, path, json);
+    result = drc != 0 ? drc : 1;
+  } else {
+    result = atomic_write_buffer(out_path, buf, len, 0755u, "executable");
+  }
+  direct_riscv64_free(buf);
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  if (result == 0) {
+    cached_build_finish_file(&ctx, out_path, 0);
+  }
+  cached_ctx_free(&ctx);
+  return result;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2521,9 +3988,22 @@ int lang_build_fast_file_runtime(const char *path, const char *out_path,
   if (same != 0) {
     return same;
   }
+  CachedBuildCtx ctx;
+  int done = 0;
+  int prc = cached_build_prepare(path, json, 1, 0, opt_level, min_size,
+                                 runtime_mode, "executable", out_path, 0755u,
+                                 &ctx, &done);
+  if (prc != 0) {
+    return prc;
+  }
+  if (done) {
+    return 0;
+  }
   LangIrModule *irm = NULL;
-  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  int rc = compile_program_to_ir(path, ctx.prog, ctx.src, ctx.src_len,
+                                 opt_level, json, min_size, &irm);
   if (rc != 0) {
+    cached_ctx_free(&ctx);
     return rc;
   }
   if (runtime_mode == LANG_RUNTIME_INLINE &&
@@ -2553,6 +4033,10 @@ int lang_build_fast_file_runtime(const char *path, const char *out_path,
   }
   lang_ir_issues_free(&issues);
   lang_ir_module_free(irm);
+  if (result == 0) {
+    cached_build_finish_file(&ctx, out_path, 0);
+  }
+  cached_ctx_free(&ctx);
   return result;
 }
 
@@ -2562,9 +4046,8 @@ int lang_build_fast_file(const char *path, const char *out_path, int opt_level,
                                       min_size, LANG_RUNTIME_INLINE);
 }
 
-int lang_emit_fast_asm_file_opts_path(const char *path, int opt_level,
-                                      int json, int min_size,
-                                      const char *out_path) {
+static int raw_emit_fast_asm_file(const char *path, int opt_level, int json,
+                                  int min_size, const char *out_path) {
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
     return 2;
@@ -2594,9 +4077,16 @@ int lang_emit_fast_asm_file_opts_path(const char *path, int opt_level,
   return erc;
 }
 
-int lang_emit_fast_obj_file_opts_path(const char *path, int opt_level,
+int lang_emit_fast_asm_file_opts_path(const char *path, int opt_level,
                                       int json, int min_size,
                                       const char *out_path) {
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 1, 0,
+                          "emit-asm", "emit-fast-asm", 0644u, "assembly",
+                          raw_emit_fast_asm_file);
+}
+
+static int raw_emit_fast_obj_file(const char *path, int opt_level, int json,
+                                  int min_size, const char *out_path) {
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
     return 2;
@@ -2630,9 +4120,16 @@ int lang_emit_fast_obj_file_opts_path(const char *path, int opt_level,
   return wrc;
 }
 
-int lang_emit_fast_elf_file_opts_path(const char *path, int opt_level,
+int lang_emit_fast_obj_file_opts_path(const char *path, int opt_level,
                                       int json, int min_size,
                                       const char *out_path) {
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 1, 0,
+                          "emit-obj", "emit-fast-obj", 0644u, "object",
+                          raw_emit_fast_obj_file);
+}
+
+static int raw_emit_fast_elf_file(const char *path, int opt_level, int json,
+                                  int min_size, const char *out_path) {
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
     return 2;
@@ -2666,6 +4163,14 @@ int lang_emit_fast_elf_file_opts_path(const char *path, int opt_level,
   return wrc;
 }
 
+int lang_emit_fast_elf_file_opts_path(const char *path, int opt_level,
+                                      int json, int min_size,
+                                      const char *out_path) {
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 1, 0,
+                          "emit-elf", "emit-fast-elf", 0755u, "executable",
+                          raw_emit_fast_elf_file);
+}
+
 
 /* ---------------------------------------------------------------------- */
 /* Public API: fast AArch64 backend slice                                 */
@@ -2691,9 +4196,22 @@ int lang_build_fast_arm64_file_runtime(const char *path, const char *out_path,
   if (same != 0) {
     return same;
   }
+  CachedBuildCtx ctx;
+  int done = 0;
+  int prc = cached_build_prepare(path, json, 3, 1, opt_level, min_size,
+                                 runtime_mode, "executable", out_path, 0755u,
+                                 &ctx, &done);
+  if (prc != 0) {
+    return prc;
+  }
+  if (done) {
+    return 0;
+  }
   LangIrModule *irm = NULL;
-  int rc = compile_to_ir_opts(path, opt_level, json, min_size, &irm);
+  int rc = compile_program_to_ir(path, ctx.prog, ctx.src, ctx.src_len,
+                                 opt_level, json, min_size, &irm);
   if (rc != 0) {
+    cached_ctx_free(&ctx);
     return rc;
   }
   if (runtime_mode == LANG_RUNTIME_INLINE &&
@@ -2723,12 +4241,16 @@ int lang_build_fast_arm64_file_runtime(const char *path, const char *out_path,
   }
   lang_ir_issues_free(&issues);
   lang_ir_module_free(irm);
+  if (result == 0) {
+    cached_build_finish_file(&ctx, out_path, 0);
+  }
+  cached_ctx_free(&ctx);
   return result;
 }
 
-int lang_emit_fast_arm64_asm_file_opts_path(const char *path, int opt_level,
-                                            int json, int min_size,
-                                            const char *out_path) {
+static int raw_emit_fast_arm64_asm_file(const char *path, int opt_level,
+                                        int json, int min_size,
+                                        const char *out_path) {
   if (opt_level < 0 || opt_level > 3) {
     fprintf(stderr, "lang: error: optimization level must be 0..3\n");
     return 2;
@@ -2756,6 +4278,14 @@ int lang_emit_fast_arm64_asm_file_opts_path(const char *path, int opt_level,
   lang_ir_issues_free(&issues);
   lang_ir_module_free(irm);
   return erc;
+}
+
+int lang_emit_fast_arm64_asm_file_opts_path(const char *path, int opt_level,
+                                            int json, int min_size,
+                                            const char *out_path) {
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 3, 1,
+                          "emit-asm", "emit-fast-arm64-asm", 0644u,
+                          "assembly", raw_emit_fast_arm64_asm_file);
 }
 
 static int emit_fast_arm64_binary_to(const char *path, int opt_level, int json,
@@ -2845,18 +4375,739 @@ static int emit_fast_arm64_binary_to(const char *path, int opt_level, int json,
   return wrc;
 }
 
+static int raw_emit_fast_arm64_obj_file(const char *path, int opt_level,
+                                        int json, int min_size,
+                                        const char *out_path) {
+  return emit_fast_arm64_binary_to(path, opt_level, json, 1, min_size,
+                                   out_path);
+}
+
+static int raw_emit_fast_arm64_elf_file(const char *path, int opt_level,
+                                        int json, int min_size,
+                                        const char *out_path) {
+  return emit_fast_arm64_binary_to(path, opt_level, json, 0, min_size,
+                                   out_path);
+}
+
 int lang_emit_fast_arm64_obj_file_opts_path(const char *path, int opt_level,
                                             int json, int min_size,
                                             const char *out_path) {
-  return emit_fast_arm64_binary_to(path, opt_level, json, 1, min_size,
-                                   out_path);
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 3, 1,
+                          "emit-obj", "emit-fast-arm64-obj", 0644u,
+                          "object", raw_emit_fast_arm64_obj_file);
 }
 
 int lang_emit_fast_arm64_elf_file_opts_path(const char *path, int opt_level,
                                             int json, int min_size,
                                             const char *out_path) {
-  return emit_fast_arm64_binary_to(path, opt_level, json, 0, min_size,
-                                   out_path);
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 3, 1,
+                          "emit-elf", "emit-fast-arm64-elf", 0755u,
+                          "executable", raw_emit_fast_arm64_elf_file);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Cached standalone PIE emit                                             */
+/* ---------------------------------------------------------------------- */
+
+static int raw_emit_pie_backend(const char *path, int opt_level, int json,
+                                int min_size, const char *out_path,
+                                int backend) {
+  char *tmpl = NULL;
+  if (make_temp_path(temp_dir(), "lang-pie-", &tmpl) != 0) {
+    fprintf(stderr, "lang: error: cannot create temporary object: %s\n",
+            strerror(errno));
+    return 1;
+  }
+  int erc;
+  if (backend == 1) {
+    erc = raw_emit_fast_obj_file(path, opt_level, json, min_size, tmpl);
+  } else if (backend == 2) {
+    erc = raw_emit_arm64_obj_file(path, opt_level, json, min_size, tmpl);
+  } else if (backend == 3) {
+    erc = raw_emit_fast_arm64_obj_file(path, opt_level, json, min_size, tmpl);
+  } else {
+    erc = raw_emit_direct_obj_file(path, opt_level, json, min_size, tmpl);
+  }
+  if (erc != 0) {
+    (void)unlink(tmpl);
+    free(tmpl);
+    return erc;
+  }
+  LangLinkOptions opts;
+  lang_link_options_init(&opts);
+  opts.output_kind = LANG_LINK_OUTPUT_PIE;
+  if (min_size != 0) {
+    opts.link_flags |= LANG_LINK_FLAG_GC_SECTIONS | LANG_LINK_FLAG_ICF;
+  }
+  const char *paths[1] = {tmpl};
+  int rc;
+  if (out_path != NULL) {
+    rc = lang_link_files(paths, 1, &opts, out_path);
+  } else {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    rc = lang_link_object_files(paths, 1, &opts, &buf, &len);
+    if (rc == LANG_LINK_OK) {
+      int wrc = write_stdout_bytes(buf, len, "pie executable");
+      if (wrc != 0) {
+        rc = LANG_LINK_ERR_IO;
+      }
+    }
+    lang_link_free(buf);
+  }
+  (void)unlink(tmpl);
+  free(tmpl);
+  if (rc == LANG_LINK_OK) {
+    return 0;
+  }
+  if (rc == LANG_LINK_ERR_IO || rc == LANG_LINK_ERR_INVALID) {
+    return 2;
+  }
+  return 1;
+}
+
+static int raw_emit_pie_direct(const char *path, int opt_level, int json,
+                               int min_size, const char *out_path) {
+  return raw_emit_pie_backend(path, opt_level, json, min_size, out_path, 0);
+}
+
+static int raw_emit_pie_fast(const char *path, int opt_level, int json,
+                             int min_size, const char *out_path) {
+  return raw_emit_pie_backend(path, opt_level, json, min_size, out_path, 1);
+}
+
+static int raw_emit_pie_arm64(const char *path, int opt_level, int json,
+                              int min_size, const char *out_path) {
+  return raw_emit_pie_backend(path, opt_level, json, min_size, out_path, 2);
+}
+
+static int raw_emit_pie_fast_arm64(const char *path, int opt_level, int json,
+                                   int min_size, const char *out_path) {
+  return raw_emit_pie_backend(path, opt_level, json, min_size, out_path, 3);
+}
+
+int lang_emit_pie_file_opts_path(const char *path, int opt_level, int json,
+                                 int min_size, const char *out_path,
+                                 int backend) {
+  if (backend == 1) {
+    return cached_emit_path(path, opt_level, json, min_size, out_path, 1, 0,
+                            "emit-pie", "emit-fast-pie", 0755u,
+                            "pie executable", raw_emit_pie_fast);
+  }
+  if (backend == 2) {
+    return cached_emit_path(path, opt_level, json, min_size, out_path, 2, 1,
+                            "emit-pie", "emit-arm64-pie", 0755u,
+                            "pie executable", raw_emit_pie_arm64);
+  }
+  if (backend == 3) {
+    return cached_emit_path(path, opt_level, json, min_size, out_path, 3, 1,
+                            "emit-pie", "emit-fast-arm64-pie", 0755u,
+                            "pie executable", raw_emit_pie_fast_arm64);
+  }
+  return cached_emit_path(path, opt_level, json, min_size, out_path, 0, 0,
+                          "emit-pie", "emit-direct-pie", 0755u,
+                          "pie executable", raw_emit_pie_direct);
+}
+
+/* ---------------------------------------------------------------------- */
+/* Multi-input native object emit cache + link                           */
+/* ---------------------------------------------------------------------- */
+
+typedef struct MultiLinkTask {
+  const char *input;
+  int is_source;
+  int json;
+  int backend;
+  int opt_level;
+  int min_size;
+  char *obj_path;
+  int rc;
+  int has_diag;
+  LangDiag diag;
+  char *diag_src;
+  size_t diag_src_len;
+  int has_issues;
+  LangIrIssueList issues;
+  char io_msg[512];
+  LangProgram *prog;
+  LangBuildCacheOptions opts;
+  NativeCacheFingerprint fp;
+  unsigned char key[32];
+  int key_valid;
+  LangBuildCacheStatus status;
+  size_t artifact_bytes;
+} MultiLinkTask;
+
+static int path_has_suffix(const char *path, const char *suffix) {
+  size_t n = strlen(path);
+  size_t m = strlen(suffix);
+  return n >= m && strcmp(path + n - m, suffix) == 0;
+}
+
+static int multi_input_is_source(const char *path) {
+  if (path == NULL) {
+    return 0;
+  }
+  if (path_has_suffix(path, ".lore")) {
+    return 1;
+  }
+  if (path_has_suffix(path, ".o") || path_has_suffix(path, ".obj") ||
+      path_has_suffix(path, ".a") || path_has_suffix(path, ".so") ||
+      path_has_suffix(path, ".dylib") || path_has_suffix(path, ".lo")) {
+    return 0;
+  }
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) {
+    return 1;
+  }
+  unsigned char magic[8];
+  size_t got = fread(magic, 1u, sizeof(magic), f);
+  (void)fclose(f);
+  if (got >= 4u && magic[0] == 0x7fu && magic[1] == 'E' &&
+      magic[2] == 'L' && magic[3] == 'F') {
+    return 0;
+  }
+  if (got >= 8u && (memcmp(magic, "!<arch>\n", 8u) == 0 ||
+                    memcmp(magic, "!<thin>\n", 8u) == 0)) {
+    return 0;
+  }
+  return 1;
+}
+
+static char *multi_obj_path(const char *workdir, size_t index) {
+  char name[64];
+  int n = snprintf(name, sizeof(name), "m%zu.o", index);
+  if (n < 0 || (size_t)n >= sizeof(name)) {
+    return NULL;
+  }
+  size_t need = strlen(workdir) + 1u + strlen(name) + 1u;
+  char *out = (char *)malloc(need);
+  if (out == NULL) {
+    return NULL;
+  }
+  (void)snprintf(out, need, "%s/%s", workdir, name);
+  return out;
+}
+
+static void multi_capture_issues(MultiLinkTask *t, LangIrIssueList *issues) {
+  t->has_issues = 1;
+  t->issues = *issues;
+  memset(issues, 0, sizeof(*issues));
+  t->rc = 1;
+}
+
+static void multi_fail_diag(MultiLinkTask *t, const LangDiag *diag, char *src,
+                            size_t src_len) {
+  t->has_diag = 1;
+  t->diag = *diag;
+  t->diag_src = src;
+  t->diag_src_len = src_len;
+  t->rc = 1;
+}
+
+static void multi_task_free_result(MultiLinkTask *t) {
+  if (t->prog != NULL) {
+    lang_program_free(t->prog);
+    t->prog = NULL;
+  }
+  if (t->has_issues) {
+    lang_ir_issues_free(&t->issues);
+    t->has_issues = 0;
+  }
+  free(t->diag_src);
+  t->diag_src = NULL;
+  free(t->obj_path);
+  t->obj_path = NULL;
+}
+
+static void multi_task_compile(MultiLinkTask *t) {
+  if (!t->is_source) {
+    return;
+  }
+  t->status = LANG_BUILD_CACHE_DISABLED;
+  char *src = NULL;
+  size_t src_len = 0;
+  int rr = read_whole_file(t->input, &src, &src_len);
+  if (rr != 0) {
+    int saved = errno != 0 ? errno : EIO;
+    if (rr == -2) {
+      (void)snprintf(t->io_msg, sizeof(t->io_msg),
+                     "%s: file exceeds maximum size (256 MiB)", t->input);
+      t->rc = 1;
+    } else {
+      (void)snprintf(t->io_msg, sizeof(t->io_msg), "cannot read '%s': %s",
+                     t->input, strerror(saved));
+      t->rc = 2;
+    }
+    return;
+  }
+  LangDiag diag;
+  lang_diag_init(&diag);
+  LangProgram *prog = NULL;
+  if (lang_program_load_source_jobs(t->input, src, src_len, 1u, &prog,
+                                    &diag) != 0) {
+    multi_fail_diag(t, &diag, src, src_len);
+    return;
+  }
+  t->prog = prog;
+  const char *unit = lang_program_module_path(prog, 0);
+  if (unit == NULL) {
+    unit = t->input;
+  }
+  cached_opts_init(&t->opts, &t->fp, t->backend,
+                   t->backend == 2 || t->backend == 3 || t->backend == 4
+                       ? (t->backend == 4 ? 2 : 1)
+                       : 0,
+                   t->opt_level, t->min_size, 0);
+  t->opts.extra_tag = "object";
+  if (lang_build_cache_compute_key(prog, &t->opts, t->key) == 0) {
+    t->key_valid = 1;
+  }
+  if (lang_build_cache_is_enabled() && t->key_valid) {
+    uint8_t *cdata = NULL;
+    size_t clen = 0;
+    LangBuildCacheStatus st = LANG_BUILD_CACHE_MISS;
+    if (lang_build_cache_fetch(t->key, "object", unit, &cdata, &clen, &st) ==
+        0) {
+      t->status = st;
+      if (st == LANG_BUILD_CACHE_HIT) {
+        int wrc = atomic_write_buffer(t->obj_path, cdata, clen, 0644u,
+                                      "object");
+        free(cdata);
+        free(src);
+        t->artifact_bytes = clen;
+        t->rc = wrc;
+        return;
+      }
+      free(cdata);
+    }
+  }
+  LangModule *mod = lang_program_module(prog);
+  if (lang_ir_inject_builtins(mod) != 0) {
+    LangDiag oom;
+    lang_diag_init(&oom);
+    LangSpan sp;
+    memset(&sp, 0, sizeof(sp));
+    sp.line = 1;
+    sp.column = 1;
+    sp.end_line = 1;
+    sp.end_column = 2;
+    (void)lang_diag_set(&oom, "E0000", t->input, sp,
+                        "out of memory preparing builtins");
+    multi_fail_diag(t, &oom, src, src_len);
+    lang_program_free(prog);
+    t->prog = NULL;
+    return;
+  }
+  lang_diag_init(&diag);
+  if (lang_check_module(mod, &diag) != 0) {
+    multi_fail_diag(t, &diag, src, src_len);
+    lang_program_free(prog);
+    t->prog = NULL;
+    return;
+  }
+  LangIrIssueList issues;
+  lang_ir_issues_init(&issues);
+  LangIrModule *irm = NULL;
+  if (lang_ir_lower_library_module(mod, src, src_len, &irm, &issues) != 0) {
+    multi_capture_issues(t, &issues);
+    free(src);
+    lang_program_free(prog);
+    t->prog = NULL;
+    return;
+  }
+  free(src);
+  lang_ir_issues_free(&issues);
+  lang_ir_module_set_source_path(irm, t->input);
+  lang_ir_issues_init(&issues);
+  if (lang_ir_get_layout_mode() != LANG_IR_LAYOUT_DECL &&
+      lang_ir_layout_module(irm, lang_ir_get_layout_mode(), &issues, NULL) !=
+          0) {
+    multi_capture_issues(t, &issues);
+    lang_ir_module_free(irm);
+    lang_program_free(prog);
+    t->prog = NULL;
+    return;
+  }
+  if (lang_ir_verify_module(irm, &issues) != 0) {
+    multi_capture_issues(t, &issues);
+    lang_ir_module_free(irm);
+    lang_program_free(prog);
+    t->prog = NULL;
+    return;
+  }
+  if (g_ir_profile_path != NULL && t->opt_level < 1) {
+    (void)lang_ir_issue_add(&issues, "E0372", NULL, SIZE_MAX,
+                            "profile-guided IR layout requires -O1..-O3");
+    multi_capture_issues(t, &issues);
+    lang_ir_module_free(irm);
+    lang_program_free(prog);
+    t->prog = NULL;
+    return;
+  }
+  if (t->opt_level >= 1) {
+    LangIrProfile *profile = NULL;
+    if (g_ir_profile_path != NULL &&
+        lang_ir_profile_parse_file(g_ir_profile_path, &profile, &issues) !=
+            0) {
+      multi_capture_issues(t, &issues);
+      lang_ir_module_free(irm);
+      lang_program_free(prog);
+      t->prog = NULL;
+      return;
+    }
+    int orc = lang_ir_optimize_module_profile_opts(
+        irm, t->opt_level, profile, &issues, NULL,
+        g_profile_out_path != NULL);
+    lang_ir_profile_free(profile);
+    if (orc != 0) {
+      multi_capture_issues(t, &issues);
+      lang_ir_module_free(irm);
+      lang_program_free(prog);
+      t->prog = NULL;
+      return;
+    }
+  }
+  if (t->min_size &&
+      lang_ir_min_size_module(irm, NULL, &issues) != 0) {
+    multi_capture_issues(t, &issues);
+    lang_ir_module_free(irm);
+    lang_program_free(prog);
+    t->prog = NULL;
+    return;
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_issues_init(&issues);
+  uint8_t *buf = NULL;
+  size_t len = 0;
+  int erc = 1;
+  if (t->backend == 0) {
+    erc = direct_x64_emit_object(irm, &buf, &len, &issues);
+  } else if (t->backend == 1) {
+    erc = fast_dev_emit_object(irm, &buf, &len, &issues);
+  } else if (t->backend == 2) {
+    erc = direct_arm64_emit_object(irm, &buf, &len, &issues);
+  } else if (t->backend == 3) {
+    erc = fast_arm64_emit_object(irm, &buf, &len, &issues);
+  } else if (t->backend == 4) {
+    erc = direct_riscv64_emit_object(irm, &buf, &len, &issues);
+  }
+  if (erc != 0) {
+    multi_capture_issues(t, &issues);
+    lang_ir_module_free(irm);
+    lang_program_free(prog);
+    t->prog = NULL;
+    return;
+  }
+  lang_ir_issues_free(&issues);
+  lang_ir_module_free(irm);
+  int wrc = atomic_write_buffer(t->obj_path, buf, len, 0644u, "object");
+  if (wrc != 0) {
+    free(buf);
+    t->rc = wrc;
+    lang_program_free(prog);
+    t->prog = NULL;
+    return;
+  }
+  if (t->key_valid && lang_build_cache_is_enabled()) {
+    (void)lang_build_cache_store(t->key, "object", unit, buf, len);
+  }
+  t->artifact_bytes = len;
+  free(buf);
+  t->rc = 0;
+}
+
+typedef struct MultiTaskCtx {
+  MultiLinkTask *tasks;
+} MultiTaskCtx;
+
+static void multi_task_entry(void *ctx, size_t index) {
+  MultiTaskCtx *mc = (MultiTaskCtx *)ctx;
+  multi_task_compile(&mc->tasks[index]);
+}
+
+static char *multi_make_workdir(void) {
+  const char *base = temp_dir();
+  static const char suffix[] = "lang-obj-XXXXXX";
+  size_t need = strlen(base) + 1u + sizeof(suffix) + 1u;
+  char *tmpl = (char *)malloc(need);
+  if (tmpl == NULL) {
+    return NULL;
+  }
+  (void)snprintf(tmpl, need, "%s%s%s", base,
+                 (base[0] != '\0' && base[strlen(base) - 1u] == '/') ? ""
+                                                                    : "/",
+                 suffix);
+  if (mkdtemp(tmpl) == NULL) {
+    int saved = errno;
+    free(tmpl);
+    errno = saved;
+    return NULL;
+  }
+  return tmpl;
+}
+
+int lang_build_link_multi_files(const char *const *inputs, size_t n_inputs,
+                                const char *out_path, int backend,
+                                int opt_level, int json, int min_size) {
+  if (inputs == NULL || n_inputs == 0 || out_path == NULL) {
+    fprintf(stderr, "lang: error: missing input or output path\n");
+    return 2;
+  }
+  if (opt_level < 0 || opt_level > 3) {
+    fprintf(stderr, "lang: error: optimization level must be 0..3\n");
+    return 2;
+  }
+  if (backend < 0 || backend > 4) {
+    fprintf(stderr, "lang: error: unsupported multi-input backend %d\n",
+            backend);
+    return 2;
+  }
+  char *workdir = multi_make_workdir();
+  if (workdir == NULL) {
+    fprintf(stderr, "lang: error: cannot create temporary object directory: "
+                    "%s\n",
+            strerror(errno != 0 ? errno : EIO));
+    return 2;
+  }
+  MultiLinkTask *tasks =
+      (MultiLinkTask *)calloc(n_inputs, sizeof(MultiLinkTask));
+  if (tasks == NULL) {
+    (void)rmdir(workdir);
+    free(workdir);
+    fprintf(stderr, "lang: error: out of memory\n");
+    return 2;
+  }
+  size_t n_sources = 0;
+  int setup_rc = 0;
+  for (size_t i = 0; i < n_inputs; i++) {
+    tasks[i].input = inputs[i];
+    tasks[i].is_source = multi_input_is_source(inputs[i]);
+    tasks[i].json = json;
+    tasks[i].backend = backend;
+    tasks[i].opt_level = opt_level;
+    tasks[i].min_size = min_size;
+    if (tasks[i].is_source) {
+      n_sources++;
+      tasks[i].obj_path = multi_obj_path(workdir, i);
+      if (tasks[i].obj_path == NULL) {
+        setup_rc = 2;
+        break;
+      }
+    }
+  }
+  int result = 0;
+  const char **paths = NULL;
+  if (setup_rc != 0) {
+    result = setup_rc;
+    goto cleanup;
+  }
+  if (n_sources == 0) {
+    /* All inputs are objects/archives: link them directly. */
+  } else if (g_build_jobs > 1u && n_sources > 1u) {
+    LangParPool *pool = lang_par_pool_new(g_build_jobs);
+    if (pool == NULL) {
+      fprintf(stderr, "lang: error: out of memory creating build worker "
+                      "pool\n");
+      result = 2;
+      goto cleanup;
+    }
+    MultiTaskCtx mc;
+    mc.tasks = tasks;
+    lang_par_pool_map(pool, n_inputs, multi_task_entry, &mc);
+    lang_par_pool_free(pool);
+  } else {
+    MultiTaskCtx mc;
+    mc.tasks = tasks;
+    for (size_t i = 0; i < n_inputs; i++) {
+      multi_task_entry(&mc, i);
+    }
+  }
+  for (size_t i = 0; i < n_inputs; i++) {
+    MultiLinkTask *t = &tasks[i];
+    if (!t->is_source || t->rc == 0) {
+      continue;
+    }
+    if (t->has_diag) {
+      int drc = print_diag(&t->diag, t->diag_src, t->diag_src_len, json);
+      result = drc != 0 ? drc : t->rc;
+    } else if (t->has_issues) {
+      int drc = print_issues(&t->issues, t->input, json);
+      result = drc != 0 ? drc : t->rc;
+    } else if (t->io_msg[0] != '\0') {
+      fprintf(stderr, "lang: error: %s\n", t->io_msg);
+      result = t->rc;
+    } else {
+      result = t->rc != 0 ? t->rc : 1;
+    }
+    goto record_receipts;
+  }
+  NativeCacheFingerprint link_fp;
+  LangBuildCacheOptions link_opts;
+  cached_opts_init(&link_opts, &link_fp, backend,
+                   backend == 2 || backend == 3 ? 1 : 0, opt_level, min_size,
+                   0);
+  link_opts.extra_tag = "link";
+  unsigned char link_key[32];
+  {
+    LangBuildCacheKey lk;
+    lang_build_cache_key_init(&lk);
+    lang_build_cache_key_str(&lk, "link");
+    lang_build_cache_key_u32(&lk, (uint32_t)backend);
+    lang_build_cache_key_u32(&lk, (uint32_t)link_opts.target);
+    lang_build_cache_key_u32(&lk, (uint32_t)opt_level);
+    lang_build_cache_key_u32(&lk, (uint32_t)(min_size != 0));
+    lang_build_cache_key_u32(&lk, (uint32_t)link_opts.layout_mode);
+    lang_build_cache_key_u32(&lk, (uint32_t)n_inputs);
+    for (size_t i = 0; i < n_inputs; i++) {
+      MultiLinkTask *t = &tasks[i];
+      if (t->is_source) {
+        lang_build_cache_key_str(&lk, "source");
+        if (t->key_valid) {
+          lang_build_cache_key_bytes(&lk, t->key, 32u);
+        } else {
+          lang_build_cache_key_str(&lk, "nokey");
+          lang_build_cache_key_str(&lk, t->input);
+        }
+      } else {
+        lang_build_cache_key_str(&lk, "file");
+        lang_build_cache_key_file(&lk, t->input);
+      }
+    }
+    lang_build_cache_key_final(&lk, link_key);
+  }
+  LangBuildCacheStatus link_status = LANG_BUILD_CACHE_DISABLED;
+  if (lang_build_cache_is_enabled()) {
+    uint8_t *ldata = NULL;
+    size_t llen = 0;
+    LangBuildCacheStatus lst = LANG_BUILD_CACHE_MISS;
+    const char *link_unit = inputs[0] != NULL ? inputs[0] : out_path;
+    if (lang_build_cache_fetch(link_key, "link", link_unit, &ldata, &llen,
+                               &lst) == 0) {
+      link_status = lst;
+      if (lst == LANG_BUILD_CACHE_HIT) {
+        int wrc = atomic_write_buffer(out_path, ldata, llen, 0755u,
+                                      "executable");
+        if (wrc == 0) {
+          for (size_t i = 0; i < n_inputs; i++) {
+            MultiLinkTask *t = &tasks[i];
+            if (!t->is_source || t->rc != 0) {
+              continue;
+            }
+            const char *unit = t->prog != NULL
+                                   ? lang_program_module_path(t->prog, 0)
+                                   : t->input;
+            if (unit == NULL) {
+              unit = t->input;
+            }
+            lang_build_cache_record("object", unit, t->prog, &t->opts,
+                                    t->key, t->status, t->artifact_bytes, 0);
+          }
+          lang_build_cache_record("link", link_unit, NULL, &link_opts,
+                                  link_key, LANG_BUILD_CACHE_HIT, llen, 0);
+        }
+        free(ldata);
+        result = wrc;
+        goto cleanup;
+      }
+      free(ldata);
+    }
+  }
+  paths = (const char **)calloc(n_inputs, sizeof(const char *));
+  if (paths == NULL) {
+    fprintf(stderr, "lang: error: out of memory\n");
+    result = 2;
+    goto cleanup;
+  }
+  for (size_t i = 0; i < n_inputs; i++) {
+    paths[i] = tasks[i].is_source ? tasks[i].obj_path : tasks[i].input;
+  }
+  {
+    LangLinkOptions opts;
+    lang_link_options_init(&opts);
+    opts.output_kind = LANG_LINK_OUTPUT_EXECUTABLE;
+    if (min_size != 0) {
+      opts.link_flags |= LANG_LINK_FLAG_GC_SECTIONS | LANG_LINK_FLAG_ICF;
+    }
+    int lrc = lang_link_files(paths, n_inputs, &opts, out_path);
+    if (lrc == LANG_LINK_OK) {
+      result = 0;
+    } else if (lrc == LANG_LINK_ERR_IO || lrc == LANG_LINK_ERR_INVALID) {
+      result = 2;
+    } else {
+      result = 1;
+    }
+    char *link_bytes = NULL;
+    size_t link_len = 0;
+    if (result == 0) {
+      if (read_whole_file(out_path, &link_bytes, &link_len) != 0) {
+        free(link_bytes);
+        link_bytes = NULL;
+        link_len = 0;
+      }
+      const char *link_unit = inputs[0] != NULL ? inputs[0] : out_path;
+      if (link_bytes != NULL && lang_build_cache_is_enabled()) {
+        (void)lang_build_cache_store(link_key, "link", link_unit,
+                                     (const uint8_t *)link_bytes, link_len);
+      }
+    }
+    for (size_t i = 0; i < n_inputs; i++) {
+      MultiLinkTask *t = &tasks[i];
+      if (!t->is_source || t->rc != 0) {
+        continue;
+      }
+      const char *unit = t->prog != NULL
+                             ? lang_program_module_path(t->prog, 0)
+                             : t->input;
+      if (unit == NULL) {
+        unit = t->input;
+      }
+      int obj_relinked =
+          t->status == LANG_BUILD_CACHE_HIT ? 0 : 1;
+      lang_build_cache_record("object", unit, t->prog, &t->opts, t->key,
+                              t->status, t->artifact_bytes, obj_relinked);
+    }
+    if (result == 0) {
+      const char *link_unit = inputs[0] != NULL ? inputs[0] : out_path;
+      lang_build_cache_record("link", link_unit, NULL, &link_opts, link_key,
+                              link_status, link_len, 1);
+    }
+    free(link_bytes);
+  }
+  goto cleanup;
+
+record_receipts:
+  for (size_t i = 0; i < n_inputs; i++) {
+    MultiLinkTask *t = &tasks[i];
+    if (!t->is_source || t->rc != 0) {
+      continue;
+    }
+    const char *unit = t->prog != NULL
+                           ? lang_program_module_path(t->prog, 0)
+                           : t->input;
+    if (unit == NULL) {
+      unit = t->input;
+    }
+    lang_build_cache_record("object", unit, t->prog, &t->opts, t->key,
+                            t->status, t->artifact_bytes, 0);
+  }
+
+cleanup:
+  free(paths);
+  if (tasks != NULL) {
+    for (size_t i = 0; i < n_inputs; i++) {
+      if (tasks[i].obj_path != NULL) {
+        (void)unlink(tasks[i].obj_path);
+      }
+      multi_task_free_result(&tasks[i]);
+    }
+    free(tasks);
+  }
+  if (workdir != NULL) {
+    (void)rmdir(workdir);
+    free(workdir);
+  }
+  return result;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -2994,7 +5245,10 @@ int lang_run_native_file(const char *path, int json) {
             strerror(saved));
     return 2;
   }
+  int cache_saved = lang_build_cache_is_enabled();
+  lang_build_set_cache_enabled(0);
   int brc = lang_build_file(path, tmp_out, 0, json);
+  lang_build_set_cache_enabled(cache_saved);
   if (brc != 0) {
     (void)unlink(tmp_out);
     free(tmp_out);
@@ -3010,12 +5264,16 @@ int lang_run_native_test_item(const LangModule *mod, const char *path,
                               const char *src, size_t src_len,
                               size_t item_index, int json,
                               int *out_exit_code, char *out_trap_code,
-                              size_t out_trap_cap) {
+                              size_t out_trap_cap, char *out_message,
+                              size_t out_message_cap) {
   if (out_exit_code != NULL) {
     *out_exit_code = 1;
   }
   if (out_trap_code != NULL && out_trap_cap > 0) {
     out_trap_code[0] = '\0';
+  }
+  if (out_message != NULL && out_message_cap > 0) {
+    out_message[0] = '\0';
   }
   if (mod == NULL || path == NULL || (src == NULL && src_len > 0)) {
     return 2;
@@ -3092,7 +5350,7 @@ int lang_run_native_test_item(const LangModule *mod, const char *path,
     *out_exit_code = rc;
   }
   if (err_sink != NULL) {
-    char errbuf[1024];
+    char errbuf[4096];
     size_t got = 0;
     if (fseek(err_sink, 0, SEEK_SET) == 0) {
       got = fread(errbuf, 1, sizeof(errbuf) - 1u, err_sink);
@@ -3102,6 +5360,17 @@ int lang_run_native_test_item(const LangModule *mod, const char *path,
     if (got > 0) {
       (void)fwrite(errbuf, 1, got, stderr);
       fflush(stderr);
+    }
+    if (out_message != NULL && out_message_cap > 0 && got > 0) {
+      size_t n = 0;
+      while (n < got && errbuf[n] != '\n' && errbuf[n] != '\r') {
+        n++;
+      }
+      if (n >= out_message_cap) {
+        n = out_message_cap - 1u;
+      }
+      memcpy(out_message, errbuf, n);
+      out_message[n] = '\0';
     }
     if (out_trap_code != NULL && out_trap_cap > 0 && rc == 101) {
       const char *p = strstr(errbuf, "[R");

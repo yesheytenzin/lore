@@ -1,0 +1,17 @@
+// test: structured scope-owned timer joins/timeouts and timer_join builtins
+// expect-exit: 0
+fn tick() -> void {
+}
+fn main() -> i32 {
+  Timer outer = timer tick();
+  bool ok = timer_arm(outer, 1000);
+  ok = timer_join(outer);
+  ok = timer_join_timeout(outer, 0);
+  ok = timer_destroy(outer);
+  scope {
+    Timer scoped = timer tick();
+    ok = timer_arm(scoped, 1000);
+    ok = timer_join_timeout(scoped, 0);
+  }
+  return 0;
+}

@@ -1,0 +1,63 @@
+// expect: ok
+// Deterministic drop semantics: assignment overwrite drops, move-aware drop
+// suppression, move-parameter drops, temporary expression drops, and drops on
+// every structured scope exit (return/break/continue/fallthrough).
+struct S { x: i32 }
+drop S { print_str("d"); print_i32(self.x); }
+
+fn make(x: i32) -> S { print_str("m"); print_i32(x); return S(x); }
+fn take(move s: S) { print_str("t"); print_i32(s.x); }
+fn borrow(s: S) { print_str("b"); print_i32(s.x); }
+
+fn branch(c: bool) -> i32 {
+  S a = S(1);
+  if c {
+    S b = S(2);
+    a = S(3);
+    print_str("-");
+    return 10;
+  }
+  S c2 = S(4);
+  a = move c2;
+  print_str("+");
+  return 20;
+}
+
+fn loop_drops() -> i32 {
+  i32 total = 0;
+  for i in [1, 2, 3] {
+    S t = S(i);
+    if i == 2 { continue; }
+    if i == 3 { break; }
+    total = total + t.x;
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  S a = S(1);
+  a = S(2);
+  print_str(":");
+  S b = a;
+  S c = move b;
+  print_str(":");
+  take(move c);
+  print_str(":");
+  S d = make(5);
+  borrow(d);
+  print_str(":");
+  S e = make(6);
+  e = make(7);
+  print_str(":");
+  S(8);
+  print_str(":");
+  take(move d);
+  print_str(":");
+  print_i32(branch(true));
+  print_str(":");
+  print_i32(branch(false));
+  print_str(":");
+  print_i32(loop_drops());
+  print_str(":");
+  return 0;
+}

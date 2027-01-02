@@ -1,0 +1,9 @@
+// test: Option callback combinators reject mismatched callback signatures
+// expect-error: E0200
+import std::prelude;
+fn bad(x: str) -> i32 { return 1; }
+fn main() -> i32 {
+  prelude::Option[i32] o = prelude::Option::Some(1);
+  prelude::Option[i32] r = prelude::option_map[i32, i32](o, bad);
+  return 0;
+}

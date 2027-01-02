@@ -1,0 +1,14 @@
+//! Runnable documentation example for bounded `@derive(Copy, Eq)`.
+/// ```lang-doc-test run
+/// @derive(Copy, Eq)
+/// struct Point { x: i32, y: i32 }
+/// @derive(Eq)
+/// enum Token { Empty, Number(i32) }
+/// fn main() -> i32 {
+///   Point a = Point(1, 2);
+///   Point b = a;
+///   if !(a == b) || !(Token::Number(3) == Token::Number(3)) { return 1; }
+///   return 0;
+/// }
+/// ```
+pub fn example_derive() -> i32 { return 0; }

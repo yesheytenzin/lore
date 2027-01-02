@@ -14,11 +14,14 @@
  *   - `.debug_abbrev`  : fixed deterministic abbreviation table,
  *   - `.debug_str`     : deduplicated, sorted string table,
  *   - `.eh_frame`      : one CIE plus one FDE per function with PC ranges
- *                        and CFA/return-address rules for x86-64 or AArch64.
+ *                        and CFA/return-address rules for x86-64, AArch64
+ *                        or RISC-V 64 (RV64I).
  *
- * dwarf_eh_frame_hdr_build() optionally builds a matching `.eh_frame_hdr`
- * binary-search table for executables (version 1, pcrel/sdata4 pointer,
- * udata4 count, datarel/sdata4 sorted table).
+ * dwarf_eh_frame_hdr_build() builds a matching `.eh_frame_hdr`
+ * binary-search table for executable, PIE, shared and dynamic linked outputs
+ * (version 1, pcrel/sdata4 pointer, udata4 count, datarel/sdata4 sorted
+ * table), accepting both the minimal empty-augmentation CIE layout and
+ * standard zR augmentation records with fixed-size/LEB128 FDE encodings.
  *
  * All emitted bytes are a pure function of the input module: no timestamps,
  * host paths, PIDs, randomness or build IDs. Absolute host paths are never
@@ -44,7 +47,8 @@ extern "C" {
 
 typedef enum {
     DWARF_ARCH_X86_64 = 0,
-    DWARF_ARCH_AARCH64 = 1
+    DWARF_ARCH_AARCH64 = 1,
+    DWARF_ARCH_RISCV64 = 2
 } DwarfArch;
 
 /* One source-level function for DWARF DIEs and CFI FDEs.
@@ -124,6 +128,15 @@ int dwarf_type_pool_set_enum(DwarfTypePool *pool, uint32_t index,
                              uint32_t underlying,
                              const DwarfEnumValueInfo *values,
                              size_t n_values);
+/* Explicit aggregate byte size override (0 keeps the legacy field/array
+ * default). Used by compact layouts whose native cells are smaller than
+ * 8 bytes per field/element. */
+int dwarf_type_pool_set_size(DwarfTypePool *pool, uint32_t index,
+                             uint64_t byte_size);
+/* Allocate a narrow integer basic type (1/2/4 bytes, signed or unsigned) for
+ * compact field/array DWARF types. Returns 0 on error. */
+uint32_t dwarf_type_pool_add_int(DwarfTypePool *pool, uint8_t bytes,
+                                 int is_signed);
 
 /* Convenience wrappers for leaf types used by IR/type-lowering callers. */
 uint32_t dwarf_type_pool_add_pointer(DwarfTypePool *pool, uint32_t target);
@@ -151,6 +164,12 @@ typedef struct {
 } DwarfLoc;
 
 typedef struct {
+    uint64_t low_pc;  /* inclusive PC range start (function address space) */
+    uint64_t high_pc; /* exclusive PC range end */
+    DwarfLoc loc;     /* location valid throughout [low_pc, high_pc) */
+} DwarfLocRange;
+
+typedef struct {
     const char *name; /* non-empty source variable name */
     DwarfType type;
     uint32_t decl_line; /* 1-based declaration line; 0 treated as 1 */
@@ -161,6 +180,13 @@ typedef struct {
      * blocks when DWARF_INFO_LOC_LISTS is requested. */
     uint64_t loc_low;
     uint64_t loc_high;
+    /* Optional multi-range location list.  When non-NULL and non-empty these
+     * ranges replace loc/loc_low/loc_high and are emitted as one sorted
+     * DWARF v4 .debug_loc list (ranges are in the same address space as the
+     * function's low_pc).  Entries must be sorted, non-overlapping and have
+     * high_pc > low_pc; malformed input fails the build. */
+    DwarfLocRange *loc_ranges;
+    size_t n_loc_ranges;
 } DwarfVarInfo;
 
 /* Nested lexical block with a PC range and optional local variables. */
@@ -195,8 +221,12 @@ typedef struct {
     const DwarfLexBlock *blocks;
     size_t n_blocks;
     /* Optional callee-saved registers saved in the frame as 8-byte words at
-     * CFA - 16 - 8*k (x86-64 SSA lowering).  DWARF register numbers. */
+     * CFA - 16 - 8*k (x86-64 SSA lowering).  DWARF register numbers.  When
+     * saved_factored is non-NULL its entries replace the default k+3
+     * factored CFA offsets (used by the fast x86-64 backend whose frame
+     * slots live below its spill area). */
     const uint32_t *saved_regs;
+    const uint64_t *saved_factored;
     size_t n_saved;
     /* Optional linker/code symbol name for runtime backtrace metadata
      * (`__lang_bt_meta`).  Ignored by .debug_info/.eh_frame emission. */

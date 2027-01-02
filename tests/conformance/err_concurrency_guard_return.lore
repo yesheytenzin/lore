@@ -1,0 +1,6 @@
+// expect-error: E0200
+fn make(m: mutex[i32]) -> MutexGuard[i32] {
+  MutexGuard[i32] g = mutex_guard_lock(m);
+  return g;
+}
+fn main() -> i32 { return 0; }

@@ -20,10 +20,29 @@ void lang_arena_free(LangArena *arena);
  * `src` is left empty. */
 void lang_arena_adopt(LangArena *dst, LangArena *src);
 
+/* Arena allocation receipts: blocks are grown geometrically (4 KiB doubling
+ * up to 64 KiB) and freed blocks are recycled through a bounded per-size-class
+ * pool shared by parser workers. */
+typedef struct {
+  uint64_t blocks_allocated; /* new OS block allocations */
+  uint64_t blocks_reused;    /* blocks handed out from the recycle pool */
+  uint64_t blocks_freed;     /* blocks returned to the OS */
+  uint64_t blocks_pooled;    /* blocks currently held in the recycle pool */
+  uint64_t bytes_live;       /* arena-owned block bytes */
+  uint64_t bytes_peak;       /* high-water mark of bytes_live */
+  uint64_t oversized_blocks; /* blocks larger than the 64 KiB class */
+} LangArenaStats;
+
+void lang_arena_stats(LangArenaStats *out);
+void lang_arena_stats_reset(void);
+
 /* Compiler-reserved conversion the parser wraps around each `$"...{expr}..."`
  * hole. Sema resolves it to a concrete formatter from the operand type; the
  * VM (which also runs un-sema'd ASTs) formats the runtime value directly. */
 #define LANG_INTERP_TO_STR "__lang_to_str"
+
+/* First-slice function values accept at most this many parameters. */
+#define LANG_FN_VALUE_MAX_PARAMS 8u
 
 typedef struct LangType LangType;
 typedef struct LangAssocType LangAssocType;
@@ -85,6 +104,12 @@ struct LangType {
   LangType **param_types; /* LANG_TYPE_FN */
   size_t n_param_types;
   LangType *return_type; /* LANG_TYPE_FN, NULL means void */
+  /* Mono: a monomorphized nominal instance keeps its original template name
+   * and mapped type arguments so semantic comparison can match it against
+   * the unexpanded generic type in a re-check pass. */
+  const char *mono_template;
+  LangType **mono_args;
+  size_t n_mono_args;
 };
 
 typedef struct LangBound {
@@ -174,11 +199,13 @@ typedef enum LangExprKind {
   LANG_EXPR_INDEX,
   LANG_EXPR_FIELD,
   LANG_EXPR_ARRAY,
+  LANG_EXPR_TUPLE,
   LANG_EXPR_BLOCK,
   LANG_EXPR_CAST,
   LANG_EXPR_TRY,
   LANG_EXPR_COALESCE,
-  LANG_EXPR_SPAWN
+  LANG_EXPR_SPAWN,
+  LANG_EXPR_TIMER
 } LangExprKind;
 
 struct LangExpr {
@@ -228,6 +255,11 @@ struct LangExpr {
       size_t n_type_args;
       LangExpr **args;
       size_t n_args;
+      /* Mono: trait bound selected for a method call on a generic-parameter
+       * receiver, so instantiation can disambiguate generic-trait impls. */
+      const char *method_trait;
+      LangType **method_trait_args;
+      size_t n_method_trait_args;
     } call;
     struct {
       LangExpr *base;
@@ -241,6 +273,10 @@ struct LangExpr {
       LangExpr **elems;
       size_t count;
     } array;
+    struct {
+      LangExpr **elems;
+      size_t count;
+    } tuple;
     struct {
       LangBlock *block;
     } block;
@@ -257,8 +293,12 @@ struct LangExpr {
       LangExpr *rhs;
     } coalesce;
     struct {
-      LangExpr *call; /* LANG_EXPR_CALL for `f(args)` */
+      LangExpr *call;  /* LANG_EXPR_CALL for `f(args)` */
+      LangExpr *delay; /* optional `after <expr>` nanosecond delay */
     } spawn;
+    struct {
+      LangExpr *call; /* LANG_EXPR_CALL callback `f(args)` */
+    } timer;
   } as;
 };
 
@@ -286,7 +326,8 @@ typedef enum LangPatternKind {
   LANG_PAT_FLOAT,
   LANG_PAT_BOOL,
   LANG_PAT_STRING,
-  LANG_PAT_STRUCT
+  LANG_PAT_STRUCT,
+  LANG_PAT_TUPLE
 } LangPatternKind;
 
 struct LangPattern {
@@ -395,7 +436,9 @@ typedef enum LangItemKind {
   LANG_ITEM_GLOBAL,
   LANG_ITEM_EXTERN,
   LANG_ITEM_DROP,
-  LANG_ITEM_TEST
+  LANG_ITEM_TEST,
+  LANG_ITEM_SERVICE,
+  LANG_ITEM_PROVIDER
 } LangItemKind;
 
 typedef struct LangContractClause {
@@ -404,6 +447,16 @@ typedef struct LangContractClause {
   LangExpr *expr;
 } LangContractClause;
 
+/* One entry in a `provide { ... }` clause. A bare service path only marks the
+ * service as locally available; `Service = Provider` selects a compile-time
+ * provider implementation for service operation calls in the declaration. */
+typedef struct LangEffectProvide {
+  LangNamePath service;
+  LangNamePath provider;
+  int has_provider;
+  LangSpan span;
+} LangEffectProvide;
+
 struct LangItem {
   LangItemKind kind;
   LangSpan span;
@@ -411,6 +464,18 @@ struct LangItem {
   int is_linear; /* `linear struct/enum/type` marker */
   int is_copy;   /* `copy struct/enum/type` marker */
   int attr_skip; /* `@skip`/`@ignore` attribute on a test declaration */
+  int deprecated; /* `@deprecated` marker on a declaration */
+  const char *deprecated_replacement; /* optional `@deprecated(NAME)` target */
+  LangSpan deprecated_span;
+  int repr_c;    /* `@repr(c)` forced C layout on struct/enum */
+  const char *repr_tag_name; /* `@repr(c, TAG)` enum tag spelling */
+  LangSpan repr_span;
+  LangSpan repr_tag_span;
+  LangTypeKind repr_c_tag; /* resolved enum tag kind when repr_c */
+  int derive_copy; /* `@derive(Copy)` bounded derive request */
+  int derive_eq;   /* `@derive(Eq)` bounded derive request */
+  LangSpan derive_copy_span; /* span of the `Copy` derive name */
+  LangSpan derive_eq_span;   /* span of the `Eq` derive name */
   const char *name;
   LangSpan name_span;
   const char *src_path; /* originating module path after loader merge */
@@ -426,7 +491,7 @@ struct LangItem {
       LangType *return_type; /* NULL means void */
       LangNamePath *needs;
       size_t n_needs;
-      LangNamePath *provides;
+      LangEffectProvide *provides;
       size_t n_provides;
       LangContractClause *contracts;
       size_t n_contracts;
@@ -464,10 +529,20 @@ struct LangItem {
       LangType *return_type; /* NULL/void or bool */
       LangNamePath *needs;
       size_t n_needs;
-      LangNamePath *provides;
+      LangEffectProvide *provides;
       size_t n_provides;
       LangBlock *body;
     } test_decl;
+    struct {
+      LangItem **methods;
+      size_t n_methods;
+    } service_decl;
+    struct {
+      LangNamePath service;
+      LangSpan service_span;
+      LangItem **methods;
+      size_t n_methods;
+    } provider_decl;
     struct {
       LangItem **methods;
       size_t n_methods;
@@ -476,6 +551,10 @@ struct LangItem {
       size_t n_trait_args;
       LangAssocType *assoc;  /* associated types on traits/impls */
       size_t n_assoc;
+      int is_unchecked;      /* `unchecked "reason" impl ...` */
+      const char *unchecked_reason;
+      LangExpr *unchecked_requires; /* optional precondition expression */
+      LangSpan unchecked_span;      /* span of the `unchecked` keyword */
     } methods;
   } as;
 };
@@ -508,6 +587,7 @@ struct LangModule {
   LangPrivateImport *private_imports;
   size_t n_private_imports;
   int uses_interpolation; /* a hole needs the formatter helpers in sema */
+  int effects_prepared;   /* provider lowering completed */
 };
 
 /* Resolve a built-in primitive type name ("i32", "str", ...). Returns 1 and
@@ -524,7 +604,9 @@ typedef enum LangBuiltinGeneric {
   LANG_BG_ATOMIC,
   LANG_BG_RWLOCK,
   LANG_BG_TASK,
-  LANG_BG_BOX
+  LANG_BG_BOX,
+  LANG_BG_MUTEX_GUARD,
+  LANG_BG_RWLOCK_GUARD
 } LangBuiltinGeneric;
 
 LangBuiltinGeneric lang_builtin_generic_kind(const char *name);
@@ -533,6 +615,8 @@ int lang_type_is_builtin_generic(const LangType *t, LangBuiltinGeneric *out);
 int lang_type_is_box(const LangType *t, const LangType **elem);
 /* True when `t` is the built-in nullable raw pointer ptr[T]. */
 int lang_type_is_ptr(const LangType *t, const LangType **elem);
+/* True when `t` is the built-in opaque timer handle type `Timer`. */
+int lang_type_is_timer(const LangType *t);
 
 /* Builtin (prelude) function surface shared by the frontend type checker and
  * IR lowering. The declaration order matches LangIrBuiltin in ir.h. */
@@ -567,6 +651,23 @@ LangTryEnumKind lang_enum_try_shape(const LangItem *item, LangTryShape *out);
 /* Find a named enum item in a module by the last component of a type path. */
 const LangItem *lang_module_find_enum(const LangModule *mod,
                                       const LangNamePath *path);
+
+/* Tuple types are represented internally as generated generic struct
+ * templates named `__lang_tupleN` (N >= 2) with fields `"0"`, `"1"`, ...
+ * Tuple syntax is lowered to those types by the parser. */
+int lang_tuple_template_arity(const char *name);
+int lang_tuple_name_arity(const char *name);
+int lang_tuple_type_arity(const LangType *type);
+/* Element types of a resolved tuple type (never NULL when arity > 0). The
+ * layout is generic_args for un-monomorphized tuple types and mono_args for
+ * monomorphized instances. */
+int lang_tuple_type_elements(const LangType *type,
+                             LangType ***out_elems,
+                             size_t *out_count);
+void lang_tuple_type_name(size_t arity, char *buf, size_t cap);
+/* Ensure the generated tuple struct templates referenced by the module AST
+ * exist as top-level struct items. Returns 0 on success, -1 on OOM. */
+int lang_module_prepare_tuples(LangModule *module);
 
 /* Format a type for diagnostics into buf; always NUL-terminated. */
 void lang_type_format(const LangType *type, char *buf, size_t cap);

@@ -1,0 +1,8 @@
+import std::core;
+import std::math;
+
+fn main() -> i32 {
+  i32 lo = core::min(7, 3);
+  i32 factor = math::gcd(48, 18);
+  return lo + factor;
+}

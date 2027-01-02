@@ -50,6 +50,21 @@ fn main() -> i32 {
   assert(text::is_ascii_space(10u8));
   assert(!text::is_ascii_space(65u8));
 
+  assert(text::compare("abc", "abc") == 0);
+  assert(text::compare("abc", "abd") == -1);
+  assert(text::compare("abd", "abc") == 1);
+  assert(text::compare("ab", "abc") == -1);
+  assert(text::compare("abc", "ab") == 1);
+  assert(text::compare("", "") == 0);
+  assert(text::compare("\x7f", "\x80") == -1);
+  assert(text::compare("\xff", "\x00") == 1);
+  assert(text::replace("a-b-c", "-", "--") == "a--b--c");
+  assert(text::replace("aaa", "aa", "b") == "ba");
+  assert(text::replace("abc", "", "x") == "abc");
+  assert(text::replace("abc", "z", "x") == "abc");
+  assert(text::replace_byte("banana", 97u8, 111u8) == "bonono");
+  assert(text::replace_byte("abc", 97u8, 97u8) == "abc");
+
   print_i32(5);
   print_nl();
   print_bool(text::contains("abc", "b"));

@@ -13,8 +13,14 @@ Usage:
                      [--binary PATH] [--source-date-epoch N]
                      [--sign auto|none|minisign|gpg]
                      [--minisign-key PATH] [--gpg-key KEYID]
+                     [--proof-audit PATH] [--target-matrix PATH]
+                     [--compile-bench-receipt PATH]
+                     [--runtime-bench-receipt PATH]
+                     [--perf-gate-receipt PATH]
                      [--require-clean] [--no-build]
   scripts/release.sh check [--version VERSION] DIR
+  scripts/release.sh check --recompute [--root DIR] [inputs...] DIR
+  scripts/release.sh verify-inputs [--root DIR] [inputs...]
   scripts/release.sh self-test
 """
 from __future__ import annotations
@@ -66,6 +72,29 @@ STANDARD_BINARY_FILES = (
     "SECURITY.md",
     "docs/releases.md",
 )
+ATTESTATION_SCHEMA_VERSION = 1
+ATTESTATION_KIND = "formal-release-attestation"
+TARGET_MATRIX_SCHEMA_VERSION = 1
+TARGET_MATRIX_KIND = "release-target-matrix"
+DEFAULT_PROOF_AUDIT = "build/proof-audit.json"
+DEFAULT_TARGET_MATRIX = "spec/target-matrix.json"
+DEFAULT_COMPILE_RECEIPT = "benchmarks/compile/results/quick-seed1.json"
+DEFAULT_RUNTIME_RECEIPT = "benchmarks/runtime/results/quick-seed1.json"
+DEFAULT_PERF_GATE_RECEIPT = "build/perf-gate.json"
+EXPECTED_SUPPORTED_TARGETS = {
+    "x86_64-linux-gnu": "x86_64",
+    "aarch64-linux-gnu": "aarch64",
+}
+REQUIRED_EXCLUDED_OS = {"darwin", "windows"}
+FB_FORMAT_KEYS = {
+    "created",
+    "timestamp",
+    "time",
+    "built_at",
+    "host",
+    "hostname",
+    "username",
+}
 
 
 class ReleaseError(Exception):
@@ -82,6 +111,106 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: fh.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def canonical_json_bytes(data: dict) -> bytes:
+    return (
+        json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
+    ).encode("utf-8")
+
+
+def proof_source_sha256(root: Path) -> str:
+    """SHA-256 of the proof tree, matching scripts/proof_audit.py."""
+    proofs_dir = root / "proofs" / "lean"
+    lines: list[str] = []
+    if proofs_dir.is_dir():
+        candidates = sorted(
+            p for p in proofs_dir.rglob("*")
+            if p.is_file() and not p.is_symlink() and (
+                p.suffix == ".lean"
+                or p.name in {"proof-manifest.json", "lean-toolchain"}
+            )
+        )
+        for path in candidates:
+            rel = path.relative_to(root).as_posix()
+            lines.append(f"{rel}:{sha256_file(path)}")
+    return sha256_bytes("\n".join(lines).encode("utf-8"))
+
+
+def _input_display(root: Path, path: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.name
+
+
+def _resolve_input(root: Path, value: str) -> Path:
+    path = Path(value)
+    return path if path.is_absolute() else root / path
+
+
+def _require_json_object(path: Path, label: str) -> dict:
+    if not path.is_file():
+        raise ReleaseError(f"missing required {label}: {path}")
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ReleaseError(f"malformed {label} {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ReleaseError(f"malformed {label} {path}: root is not an object")
+    return data
+
+
+def _get_dict(data: dict, key: str, label: str) -> dict:
+    value = data.get(key)
+    if not isinstance(value, dict):
+        raise ReleaseError(f"malformed {label}: missing object field '{key}'")
+    return value
+
+
+def _get_int(data: dict, key: str, label: str) -> int:
+    value = data.get(key)
+    if type(value) is not int:
+        raise ReleaseError(f"malformed {label}: field '{key}' must be an integer")
+    return value
+
+
+def _get_bool(data: dict, key: str, label: str) -> bool:
+    value = data.get(key)
+    if type(value) is not bool:
+        raise ReleaseError(f"malformed {label}: field '{key}' must be a boolean")
+    return value
+
+
+def _get_str(data: dict, key: str, label: str) -> str:
+    value = data.get(key)
+    if not isinstance(value, str) or not value:
+        raise ReleaseError(f"malformed {label}: field '{key}' must be a non-empty string")
+    return value
+
+
+def _get_str_list(data: dict, key: str, label: str) -> list[str]:
+    value = data.get(key)
+    if not isinstance(value, list) or any(
+        not isinstance(item, str) or not item for item in value
+    ):
+        raise ReleaseError(
+            f"malformed {label}: field '{key}' must be a list of strings"
+        )
+    return value
+
+
+def _assert_no_format_time_fields(value: object, where: str = "attestation") -> None:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if key in FB_FORMAT_KEYS:
+                raise ReleaseError(
+                    f"{where}: nondeterministic field {key!r} is forbidden"
+                )
+            _assert_no_format_time_fields(item, f"{where}.{key}")
+    elif isinstance(value, list):
+        for idx, item in enumerate(value):
+            _assert_no_format_time_fields(item, f"{where}[{idx}]")
 
 
 def validate_version(version: str) -> str:
@@ -506,8 +635,509 @@ def build_cyclonedx(
 
 
 def write_json(path: Path, data: dict) -> None:
-    text = json.dumps(data, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
-    path.write_text(text, encoding="utf-8")
+    path.write_bytes(canonical_json_bytes(data))
+
+
+def validate_proof_audit(root: Path, path: Path) -> tuple[dict, str]:
+    """Validate a proof-audit report against the current proof tree."""
+    data = _require_json_object(path, "proof audit artifact")
+    label = f"proof audit {path.name}"
+    if _get_int(data, "schema_version", label) != 1:
+        raise ReleaseError(f"{label}: schema_version must be 1")
+    if data.get("kind") != "proof-audit-report":
+        raise ReleaseError(f"{label}: kind must be 'proof-audit-report'")
+    if not _get_bool(data, "ok", label):
+        raise ReleaseError(f"{label}: audit reports ok=false")
+    errors = data.get("errors")
+    if not isinstance(errors, list) or errors:
+        raise ReleaseError(f"{label}: audit errors must be an empty list")
+
+    modules = _get_dict(data, "modules", label)
+    module_count = _get_int(modules, "count", f"{label}.modules")
+    if module_count <= 0:
+        raise ReleaseError(f"{label}: module count must be positive")
+    compile_order = modules.get("compile_order")
+    if not isinstance(compile_order, list) or len(compile_order) != module_count:
+        raise ReleaseError(
+            f"{label}: compile_order must contain exactly {module_count} modules"
+        )
+
+    manifest = _get_dict(data, "manifest", label)
+    theorem_count = _get_int(manifest, "theorem_count", f"{label}.manifest")
+    verified = _get_int(manifest, "verified", f"{label}.manifest")
+    if theorem_count <= 0 or verified != theorem_count:
+        raise ReleaseError(
+            f"{label}: manifest must verify all theorems "
+            f"({verified}/{theorem_count})"
+        )
+    if manifest.get("violations") != []:
+        raise ReleaseError(f"{label}: manifest violations must be empty")
+
+    forbidden = _get_dict(data, "forbidden_token_scan", label)
+    tokens = _get_str_list(forbidden, "tokens", f"{label}.forbidden_token_scan")
+    if not tokens:
+        raise ReleaseError(f"{label}: forbidden token list is empty")
+    if forbidden.get("violations") != []:
+        raise ReleaseError(f"{label}: forbidden-token violations must be empty")
+
+    kernel = _get_dict(data, "kernel_axiom_audit", label)
+    if not _get_bool(kernel, "executed", f"{label}.kernel_axiom_audit"):
+        raise ReleaseError(f"{label}: kernel axiom audit was not executed")
+    if kernel.get("violations") != []:
+        raise ReleaseError(f"{label}: kernel axiom violations must be empty")
+    allowed = sorted(
+        _get_str_list(kernel, "allowed_axioms", f"{label}.kernel_axiom_audit")
+    )
+    if not set(allowed) <= {"propext", "Classical.choice", "Quot.sound"}:
+        raise ReleaseError(f"{label}: nonstandard allowed axiom declared")
+    results = kernel.get("results")
+    if not isinstance(results, list) or len(results) != theorem_count:
+        raise ReleaseError(
+            f"{label}: kernel axiom results must cover {theorem_count} theorems"
+        )
+    for result in results:
+        if not isinstance(result, dict):
+            raise ReleaseError(f"{label}: malformed kernel axiom result")
+        if not _get_bool(result, "ok", f"{label}.kernel_axiom_audit.result"):
+            raise ReleaseError(f"{label}: kernel axiom result failed")
+        axioms = _get_str_list(
+            result, "axioms", f"{label}.kernel_axiom_audit.result"
+        )
+        if not set(axioms) <= set(allowed):
+            raise ReleaseError(f"{label}: theorem uses disallowed axiom")
+
+    toolchain = _get_dict(data, "lean_toolchain", label)
+    pin_path = root / "proofs" / "lean" / "lean-toolchain"
+    if pin_path.is_file():
+        pin = pin_path.read_text(encoding="utf-8").strip()
+    else:
+        raise ReleaseError("missing Lean toolchain pin: proofs/lean/lean-toolchain")
+    pin_match = re.match(r"^leanprover/lean4:v([0-9][0-9A-Za-z.+-]*)$", pin)
+    if not pin_match:
+        raise ReleaseError(f"unsupported Lean toolchain pin format: {pin!r}")
+    pinned = _get_str(toolchain, "pinned", f"{label}.lean_toolchain")
+    if pinned != pin:
+        raise ReleaseError(
+            f"{label}: pinned Lean toolchain {pinned!r} does not match {pin!r}"
+        )
+    version_text = _get_str(toolchain, "version", f"{label}.lean_toolchain")
+    pinned_version = pin_match.group(1)
+    if not re.search(rf"\bversion {re.escape(pinned_version)}\b", version_text):
+        raise ReleaseError(
+            f"{label}: detected Lean version {version_text!r} does not match "
+            f"pin {pinned_version!r}"
+        )
+
+    recorded_tree = data.get("proof_source_sha256")
+    if not isinstance(recorded_tree, str) or not re.fullmatch(
+        r"[0-9a-f]{64}", recorded_tree
+    ):
+        raise ReleaseError(
+            f"{label}: missing deterministic proof_source_sha256 digest"
+        )
+    current_tree = proof_source_sha256(root)
+    if recorded_tree != current_tree:
+        raise ReleaseError(
+            f"{label}: stale proof audit digest {recorded_tree} != current "
+            f"proof tree {current_tree}"
+        )
+
+    coverage_counts: dict[str, int] = {}
+    coverage = data.get("coverage_matrix")
+    if isinstance(coverage, dict) and isinstance(coverage.get("status_counts"), dict):
+        counts = coverage["status_counts"]
+        if any(
+            not isinstance(k, str) or type(v) is not int
+            for k, v in counts.items()
+        ):
+            raise ReleaseError(f"{label}: malformed coverage status_counts")
+        coverage_counts = {k: counts[k] for k in sorted(counts)}
+
+    audit_summary = {
+        "report_sha256": sha256_file(path),
+        "ok": True,
+        "modules": module_count,
+        "theorems_total": theorem_count,
+        "theorems_verified": verified,
+        "forbidden_token_files": len(_get_str_list(
+            forbidden, "files", f"{label}.forbidden_token_scan"
+        )),
+        "forbidden_token_violations": 0,
+        "kernel_axiom_audit": {
+            "executed": True,
+            "results": len(results),
+            "violations": 0,
+        },
+        "coverage_status_counts": coverage_counts,
+    }
+    proofs = {
+        "source_sha256": recorded_tree,
+        "toolchain": {
+            "pinned": pinned,
+            "version": pinned_version,
+        },
+        "audit": audit_summary,
+    }
+    return proofs, sha256_file(path)
+
+
+def validate_target_matrix(root: Path, path: Path) -> tuple[dict, str]:
+    data = _require_json_object(path, "target matrix")
+    label = f"target matrix {path.name}"
+    if _get_int(data, "schema_version", label) != 1:
+        raise ReleaseError(f"{label}: schema_version must be 1")
+    if data.get("kind") != TARGET_MATRIX_KIND:
+        raise ReleaseError(f"{label}: kind must be '{TARGET_MATRIX_KIND}'")
+    supported_raw = data.get("supported_targets")
+    excluded_raw = data.get("excluded_targets")
+    if not isinstance(supported_raw, list) or not supported_raw:
+        raise ReleaseError(f"{label}: supported_targets must be non-empty")
+    if not isinstance(excluded_raw, list) or not excluded_raw:
+        raise ReleaseError(f"{label}: excluded_targets must be non-empty")
+
+    supported: list[dict] = []
+    seen: set[str] = set()
+    for entry in supported_raw:
+        if not isinstance(entry, dict):
+            raise ReleaseError(f"{label}: supported target must be an object")
+        ident = _get_str(entry, "id", f"{label}.supported")
+        if ident in seen:
+            raise ReleaseError(f"{label}: duplicate target id {ident!r}")
+        seen.add(ident)
+        os_name = _get_str(entry, "os", f"{label}.supported[{ident}]")
+        arch = _get_str(entry, "arch", f"{label}.supported[{ident}]")
+        abi = _get_str(entry, "abi", f"{label}.supported[{ident}]")
+        obj = _get_str(entry, "object_format", f"{label}.supported[{ident}]")
+        status = _get_str(entry, "status", f"{label}.supported[{ident}]")
+        claim = _get_bool(entry, "safety_claim", f"{label}.supported[{ident}]")
+        if ident not in EXPECTED_SUPPORTED_TARGETS:
+            raise ReleaseError(
+                f"{label}: target {ident!r} is not an approved supported target"
+            )
+        if os_name != "linux" or obj != "elf64":
+            raise ReleaseError(
+                f"{label}: supported target {ident!r} must be Linux ELF64"
+            )
+        if arch != EXPECTED_SUPPORTED_TARGETS[ident]:
+            raise ReleaseError(
+                f"{label}: supported target {ident!r} has wrong arch {arch!r}"
+            )
+        if status != "supported" or not claim:
+            raise ReleaseError(
+                f"{label}: supported target {ident!r} must declare supported "
+                "status and safety_claim=true"
+            )
+        supported.append({
+            "id": ident,
+            "os": os_name,
+            "arch": arch,
+            "abi": abi,
+            "object_format": obj,
+            "status": status,
+            "safety_claim": claim,
+        })
+    if {item["id"] for item in supported} != set(EXPECTED_SUPPORTED_TARGETS):
+        raise ReleaseError(
+            f"{label}: supported target set must be exactly "
+            + ", ".join(sorted(EXPECTED_SUPPORTED_TARGETS))
+        )
+
+    excluded: list[dict] = []
+    excluded_os: set[str] = set()
+    for entry in excluded_raw:
+        if not isinstance(entry, dict):
+            raise ReleaseError(f"{label}: excluded target must be an object")
+        ident = _get_str(entry, "id", f"{label}.excluded")
+        if ident in seen:
+            raise ReleaseError(
+                f"{label}: duplicate or supported id in exclusions {ident!r}"
+            )
+        seen.add(ident)
+        os_name = _get_str(entry, "os", f"{label}.excluded[{ident}]")
+        arch = _get_str(entry, "arch", f"{label}.excluded[{ident}]")
+        obj = _get_str(entry, "object_format", f"{label}.excluded[{ident}]")
+        status = _get_str(entry, "status", f"{label}.excluded[{ident}]")
+        claim = _get_bool(entry, "safety_claim", f"{label}.excluded[{ident}]")
+        reason = _get_str(entry, "reason", f"{label}.excluded[{ident}]")
+        if status != "excluded" or claim:
+            raise ReleaseError(
+                f"{label}: excluded target {ident!r} must declare excluded "
+                "status and safety_claim=false"
+            )
+        if os_name == "linux" and arch in {"x86_64", "aarch64"} and \
+                obj == "elf64":
+            raise ReleaseError(
+                f"{label}: excluded target {ident!r} overlaps supported Linux "
+                "ELF64 claim"
+            )
+        excluded_os.add(os_name)
+        excluded.append({
+            "id": ident,
+            "os": os_name,
+            "arch": arch,
+            "object_format": obj,
+            "status": status,
+            "safety_claim": claim,
+            "reason": reason,
+        })
+    if not REQUIRED_EXCLUDED_OS <= excluded_os:
+        missing = sorted(REQUIRED_EXCLUDED_OS - excluded_os)
+        raise ReleaseError(
+            f"{label}: missing explicit exclusions for "
+            + ", ".join(missing)
+        )
+    supported.sort(key=lambda item: item["id"])
+    excluded.sort(key=lambda item: item["id"])
+    normalized = {
+        "schema_version": TARGET_MATRIX_SCHEMA_VERSION,
+        "kind": TARGET_MATRIX_KIND,
+        "supported_targets": supported,
+        "excluded_targets": excluded,
+    }
+    declaration_digest = sha256_bytes(canonical_json_bytes(normalized))
+    matrix = {
+        "declaration_sha256": declaration_digest,
+        "supported_targets": supported,
+        "excluded_targets": excluded,
+    }
+    return matrix, declaration_digest
+
+
+def validate_benchmark_receipt(
+    root: Path,
+    role: str,
+    path: Path,
+    expected_kind: str,
+    expected_status_kind: str | None,
+) -> dict:
+    data = _require_json_object(path, f"benchmark receipt ({role})")
+    label = f"benchmark receipt {path.name} ({role})"
+    if _get_int(data, "schema_version", label) != 1:
+        raise ReleaseError(f"{label}: schema_version must be 1")
+    if data.get("kind") != expected_kind:
+        raise ReleaseError(
+            f"{label}: kind must be {expected_kind!r}, got {data.get('kind')!r}"
+        )
+    if not _get_bool(data, "ok", label):
+        raise ReleaseError(f"{label}: receipt reports ok=false")
+    status_summary: dict = {
+        "ok": True,
+        "kind": data.get("kind"),
+        "mode": data.get("mode"),
+        "seed": data.get("seed"),
+    }
+    if expected_status_kind is not None:
+        status = _get_dict(data, "status", label)
+        if _get_int(status, "schema_version", f"{label}.status") != 1:
+            raise ReleaseError(f"{label}: status schema_version must be 1")
+        if status.get("kind") != expected_status_kind:
+            raise ReleaseError(
+                f"{label}: status kind must be {expected_status_kind!r}"
+            )
+        if not _get_bool(status, "ok", f"{label}.status"):
+            raise ReleaseError(f"{label}: status reports ok=false")
+        for field in ("all_tools_available", "all_versions_pinned", "parity_ok"):
+            if not _get_bool(status, field, f"{label}.status"):
+                raise ReleaseError(f"{label}: status.{field} must be true")
+        status_summary["kind"] = expected_status_kind
+        status_summary["all_tools_available"] = True
+        status_summary["all_versions_pinned"] = True
+        status_summary["parity_ok"] = True
+        if role == "compile-bench":
+            scenarios = _get_dict(status, "scenarios_ok", f"{label}.status")
+            if not scenarios or any(value is not True for value in scenarios.values()):
+                raise ReleaseError(f"{label}: scenario results must all be ok")
+            if not _get_bool(status, "scaling_ok", f"{label}.status"):
+                raise ReleaseError(f"{label}: status.scaling_ok must be true")
+        if role == "runtime-bench":
+            workloads = _get_dict(status, "workloads_ok", f"{label}.status")
+            if not workloads or any(value is not True for value in workloads.values()):
+                raise ReleaseError(f"{label}: workload results must all be ok")
+            gate = data.get("gate")
+            if isinstance(gate, dict) and gate.get("requested") is True and \
+                    gate.get("ok") is not True:
+                raise ReleaseError(f"{label}: requested budget gate failed")
+            status_summary["allocation_probe_ok"] = _get_bool(
+                status, "allocation_probe_ok", f"{label}.status"
+            )
+    if role == "perf-gate":
+        if data.get("mode") != "check":
+            raise ReleaseError(f"{label}: perf-gate receipt mode must be 'check'")
+        if data.get("timing_gating") is not False:
+            raise ReleaseError(f"{label}: timing_gating must be false")
+        comparison = _get_dict(data, "comparison", label)
+        if not _get_bool(comparison, "ok", f"{label}.comparison"):
+            raise ReleaseError(f"{label}: comparison reports ok=false")
+        if comparison.get("failures") != []:
+            raise ReleaseError(f"{label}: comparison failures must be empty")
+        status_summary["kind"] = "perf-gate"
+        status_summary["timing_gating"] = False
+    return {
+        "id": role,
+        "kind": expected_kind,
+        "file": _input_display(root, path),
+        "sha256": sha256_file(path),
+        "size": path.stat().st_size,
+        "status": status_summary,
+    }
+
+
+def load_attestation_inputs(root: Path, args: argparse.Namespace
+                            ) -> tuple[dict, dict, list[dict]]:
+    proof_path = _resolve_input(
+        root, getattr(args, "proof_audit", None) or DEFAULT_PROOF_AUDIT
+    )
+    matrix_path = _resolve_input(
+        root, getattr(args, "target_matrix", None) or DEFAULT_TARGET_MATRIX
+    )
+    proofs, _proof_digest = validate_proof_audit(root, proof_path)
+    matrix, _matrix_digest = validate_target_matrix(root, matrix_path)
+    receipts = [
+        ("compile-bench", "compile-bench", "compile-bench-status",
+         getattr(args, "compile_bench_receipt", None) or DEFAULT_COMPILE_RECEIPT),
+        ("runtime-bench", "runtime-bench", "runtime-bench-status",
+         getattr(args, "runtime_bench_receipt", None) or DEFAULT_RUNTIME_RECEIPT),
+        ("perf-gate", "perf-gate", None,
+         getattr(args, "perf_gate_receipt", None) or DEFAULT_PERF_GATE_RECEIPT),
+    ]
+    benchmarks = []
+    for role, expected_kind, status_kind, configured in receipts:
+        receipt_path = _resolve_input(root, configured)
+        benchmarks.append(
+            validate_benchmark_receipt(
+                root, role, receipt_path, expected_kind, status_kind
+            )
+        )
+    benchmarks.sort(key=lambda item: item["id"])
+    return proofs, matrix, benchmarks
+
+
+def build_attestation(
+    version: str,
+    commit: str,
+    dirty: bool,
+    proofs: dict,
+    target_matrix: dict,
+    benchmarks: list[dict],
+    source_name: str,
+    source_sha256: str,
+    source_tree_sha256: str,
+    binary_name: str,
+    binary_sha256: str,
+    compiler_archive_path: str,
+    compiler_binary_sha256: str,
+    compiler_binary_size: int,
+    spdx_name: str,
+    spdx_sha256: str,
+    cdx_name: str,
+    cdx_sha256: str,
+    prov_name: str,
+    prov_sha256: str,
+    checksum_covers: list[str],
+) -> dict:
+    attestation = {
+        "schema_version": ATTESTATION_SCHEMA_VERSION,
+        "kind": ATTESTATION_KIND,
+        "project": "lang",
+        "version": version,
+        "commit": commit,
+        "dirty": dirty,
+        "proofs": {
+            "commit": commit,
+            **proofs,
+        },
+        "target_matrix": target_matrix,
+        "benchmarks": benchmarks,
+        "release": {
+            "source_archive": {
+                "name": source_name,
+                "sha256": source_sha256,
+            },
+            "source_tree_sha256": source_tree_sha256,
+            "binary_archive": {
+                "name": binary_name,
+                "sha256": binary_sha256,
+            },
+            "compiler": {
+                "archive_path": compiler_archive_path,
+                "binary_sha256": compiler_binary_sha256,
+                "binary_size": compiler_binary_size,
+            },
+            "sbom": {
+                "spdx": {"name": spdx_name, "sha256": spdx_sha256},
+                "cyclonedx": {"name": cdx_name, "sha256": cdx_sha256},
+            },
+            "provenance": {"name": prov_name, "sha256": prov_sha256},
+            "checksums": {
+                "name": "SHA256SUMS",
+                "algorithm": "SHA-256",
+                "covers": sorted(checksum_covers),
+            },
+        },
+    }
+    _assert_no_format_time_fields(attestation)
+    return attestation
+
+
+def render_attestation_text(attestation: dict) -> bytes:
+    """Render a deterministic canonical text statement from attestation JSON."""
+    json_digest = sha256_bytes(canonical_json_bytes(attestation))
+    proofs = attestation["proofs"]
+    audit = proofs["audit"]
+    matrix = attestation["target_matrix"]
+    release = attestation["release"]
+    lines = [
+        "lang formal-artifact release attestation v1",
+        f"version: {attestation['version']}",
+        f"commit: {attestation['commit']}",
+        f"dirty: {str(attestation['dirty']).lower()}",
+        f"proof-commit: {proofs['commit']}",
+        f"proof-source-sha256: {proofs['source_sha256']}",
+        f"lean-toolchain-pinned: {proofs['toolchain']['pinned']}",
+        f"lean-toolchain-version: {proofs['toolchain']['version']}",
+        f"proof-audit-sha256: {audit['report_sha256']}",
+        f"proof-audit-ok: {str(audit['ok']).lower()}",
+        f"proof-modules: {audit['modules']}",
+        f"proof-theorems: {audit['theorems_verified']}/{audit['theorems_total']}",
+        "proof-forbidden-token-violations: "
+        f"{audit['forbidden_token_violations']}",
+        "proof-kernel-axiom-executed: "
+        f"{str(audit['kernel_axiom_audit']['executed']).lower()}",
+        "proof-kernel-axiom-results: "
+        f"{audit['kernel_axiom_audit']['results']}",
+        "proof-kernel-axiom-violations: "
+        f"{audit['kernel_axiom_audit']['violations']}",
+        f"target-matrix-sha256: {matrix['declaration_sha256']}",
+        "supported-targets: "
+        + ",".join(item["id"] for item in matrix["supported_targets"]),
+        "excluded-targets: "
+        + ",".join(item["id"] for item in matrix["excluded_targets"]),
+        f"source-archive: {release['source_archive']['name']} "
+        f"sha256={release['source_archive']['sha256']}",
+        f"source-tree-sha256: {release['source_tree_sha256']}",
+        f"binary-archive: {release['binary_archive']['name']} "
+        f"sha256={release['binary_archive']['sha256']}",
+        f"compiler-binary: {release['compiler']['archive_path']} "
+        f"sha256={release['compiler']['binary_sha256']} "
+        f"size={release['compiler']['binary_size']}",
+        f"sbom-spdx: {release['sbom']['spdx']['name']} "
+        f"sha256={release['sbom']['spdx']['sha256']}",
+        f"sbom-cyclonedx: {release['sbom']['cyclonedx']['name']} "
+        f"sha256={release['sbom']['cyclonedx']['sha256']}",
+        f"provenance: {release['provenance']['name']} "
+        f"sha256={release['provenance']['sha256']}",
+        f"checksums: {release['checksums']['name']} "
+        f"algorithm={release['checksums']['algorithm']} "
+        f"covers={len(release['checksums']['covers'])}",
+    ]
+    for bench in attestation["benchmarks"]:
+        lines.append(
+            f"benchmark-{bench['id']}: {bench['file']} "
+            f"sha256={bench['sha256']} ok=true "
+            f"kind={bench['status']['kind']}"
+        )
+    lines.append(f"attestation-json-sha256: {json_digest}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 class Signer:
@@ -602,6 +1232,7 @@ def build_release(args: argparse.Namespace) -> Path:
         raise ReleaseError("working tree is dirty (required clean tree)")
     epoch = resolve_epoch(args.source_date_epoch, os.environ.get("SOURCE_DATE_EPOCH"),
                           commit_epoch)
+    proofs, target_matrix, benchmarks = load_attestation_inputs(root, args)
 
     extra_excludes: list[str] = []
     try:
@@ -622,6 +1253,8 @@ def build_release(args: argparse.Namespace) -> Path:
     spdx_name = f"{prefix}.spdx.json"
     cdx_name = f"{prefix}.cdx.json"
     prov_name = f"{prefix}.provenance.json"
+    att_json_name = f"{prefix}.attestation.json"
+    att_text_name = f"{prefix}.attestation.txt"
 
     source_tar = out_dir / source_name
     binary_tar = out_dir / binary_name
@@ -676,6 +1309,11 @@ def build_release(args: argparse.Namespace) -> Path:
         )
     artifacts.sort(key=lambda item: item["name"])
 
+    source_tree_sha = sha256_bytes(
+        "\n".join(
+            f"{name}:{digest}" for name, digest in sorted(source_inv.items())
+        ).encode()
+    )
     provenance = {
         "schema_version": 1,
         "predicateType": "https://slsa.dev/provenance/v1",
@@ -685,11 +1323,7 @@ def build_release(args: argparse.Namespace) -> Path:
         "dirty": dirty,
         "source_date_epoch": epoch,
         "created": epoch_iso(epoch),
-        "source_tree_sha256": sha256_bytes(
-            "\n".join(
-                f"{name}:{digest}" for name, digest in sorted(source_inv.items())
-            ).encode()
-        ),
+        "source_tree_sha256": source_tree_sha,
         "build": {
             "tool": f"scripts/release.py ({TOOL_NAME} {TOOL_VERSION})",
             "command": "scripts/release.sh",
@@ -719,8 +1353,64 @@ def build_release(args: argparse.Namespace) -> Path:
         sig = signer.sign(prov_path)
         signed_names.append(sig.name)
 
-    checksum_names = [source_name, binary_name, spdx_name, cdx_name, prov_name]
-    checksum_names.extend(signed_names)
+    compiler_path = f"{prefix}/bin/lang"
+    compiler_size = next(
+        len(data) for name, data, _mode in binary_entries
+        if name == compiler_path
+    )
+    base_checksum_names = [
+        source_name, binary_name, spdx_name, cdx_name, prov_name,
+        att_json_name, att_text_name,
+    ]
+    if signer is not None:
+        sig_suffix = ".minisig" if signer.method == "minisign" else ".asc"
+        expected_signed = [name + sig_suffix for name in base_checksum_names]
+        if not set(signed_names) <= set(expected_signed):
+            raise ReleaseError("internal signing bookkeeping mismatch")
+        expected_checksum_names = sorted(
+            set(signed_names) | set(expected_signed) | set(base_checksum_names)
+        )
+    else:
+        expected_checksum_names = sorted(base_checksum_names)
+
+    attestation = build_attestation(
+        version=version,
+        commit=commit,
+        dirty=dirty,
+        proofs=proofs,
+        target_matrix=target_matrix,
+        benchmarks=benchmarks,
+        source_name=source_name,
+        source_sha256=artifact_hashes[source_name],
+        source_tree_sha256=source_tree_sha,
+        binary_name=binary_name,
+        binary_sha256=artifact_hashes[binary_name],
+        compiler_archive_path=compiler_path,
+        compiler_binary_sha256=binary_inv[compiler_path],
+        compiler_binary_size=compiler_size,
+        spdx_name=spdx_name,
+        spdx_sha256=sha256_file(spdx_path),
+        cdx_name=cdx_name,
+        cdx_sha256=sha256_file(cdx_path),
+        prov_name=prov_name,
+        prov_sha256=sha256_file(prov_path),
+        checksum_covers=expected_checksum_names,
+    )
+    att_json_path = out_dir / att_json_name
+    att_text_path = out_dir / att_text_name
+    att_json_path.write_bytes(canonical_json_bytes(attestation))
+    att_text_path.write_bytes(render_attestation_text(attestation))
+    if signer is not None:
+        for path in (att_json_path, att_text_path):
+            sig = signer.sign(path)
+            signed_names.append(sig.name)
+
+    checksum_names = base_checksum_names + [
+        name for name in signed_names if name not in base_checksum_names
+    ]
+    checksum_names = sorted(set(checksum_names))
+    if checksum_names != expected_checksum_names:
+        raise ReleaseError("internal checksum coverage mismatch")
     sums_path = write_checksums(out_dir, checksum_names)
     if signer is not None:
         signer.sign(sums_path)
@@ -736,6 +1426,8 @@ def build_release(args: argparse.Namespace) -> Path:
     print(f"release:   {spdx_name}")
     print(f"release:   {cdx_name}")
     print(f"release:   {prov_name}")
+    print(f"release:   {att_json_name}")
+    print(f"release:   {att_text_name}")
     print(f"release:   SHA256SUMS")
     if signer is not None:
         print(f"release: signed with {signer.method}")
@@ -843,6 +1535,241 @@ def _collect_sbom_hashes_cdx(data: dict) -> tuple[dict[str, str], list[str]]:
     return hashes, errors
 
 
+def _validate_attestation_document(
+    out_dir: Path,
+    version: str,
+    prefix: str,
+    sums: dict[str, str],
+    source_files: dict[str, tuple[str, int]],
+    binary_files: dict[str, tuple[str, int]],
+    prov: dict,
+    source_tar: Path,
+    binary_tar: Path,
+    spdx_path: Path,
+    cdx_path: Path,
+    prov_path: Path,
+) -> list[str]:
+    errors: list[str] = []
+    att_json_path = out_dir / f"{prefix}.attestation.json"
+    att_text_path = out_dir / f"{prefix}.attestation.txt"
+    if not att_json_path.is_file() or not att_text_path.is_file():
+        return errors
+    try:
+        att = json.loads(att_json_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return [f"attestation: invalid JSON: {exc}"]
+    if not isinstance(att, dict):
+        return ["attestation: root is not an object"]
+    try:
+        _assert_no_format_time_fields(att)
+    except ReleaseError as exc:
+        errors.append(str(exc))
+    if att.get("schema_version") != ATTESTATION_SCHEMA_VERSION:
+        errors.append("attestation: schema_version must be 1")
+    if att.get("kind") != ATTESTATION_KIND:
+        errors.append(f"attestation: kind must be {ATTESTATION_KIND!r}")
+    if att.get("project") != "lang":
+        errors.append("attestation: project must be 'lang'")
+    if att.get("version") != version:
+        errors.append("attestation: version mismatch")
+    if not isinstance(att.get("commit"), str) or not att.get("commit"):
+        errors.append("attestation: missing commit")
+    if type(att.get("dirty")) is not bool:
+        errors.append("attestation: dirty must be boolean")
+    if prov:
+        if att.get("commit") != prov.get("commit"):
+            errors.append("attestation: commit does not match provenance")
+        if att.get("dirty") != prov.get("dirty"):
+            errors.append("attestation: dirty flag does not match provenance")
+
+    proofs = att.get("proofs")
+    if not isinstance(proofs, dict):
+        errors.append("attestation: missing proofs object")
+    else:
+        if proofs.get("commit") != att.get("commit"):
+            errors.append("attestation: proof commit does not match release commit")
+        if not isinstance(proofs.get("source_sha256"), str) or not re.fullmatch(
+            r"[0-9a-f]{64}", proofs["source_sha256"]
+        ):
+            errors.append("attestation: malformed proof source_sha256")
+        toolchain = proofs.get("toolchain")
+        if not isinstance(toolchain, dict) or not isinstance(
+            toolchain.get("pinned"), str
+        ) or not toolchain.get("pinned") or not isinstance(
+            toolchain.get("version"), str
+        ) or not toolchain.get("version"):
+            errors.append("attestation: malformed Lean toolchain")
+        audit = proofs.get("audit")
+        if not isinstance(audit, dict):
+            errors.append("attestation: missing proof audit summary")
+        else:
+            if not isinstance(audit.get("report_sha256"), str) or not re.fullmatch(
+                r"[0-9a-f]{64}", audit["report_sha256"]
+            ):
+                errors.append("attestation: malformed proof audit digest")
+            if audit.get("ok") is not True:
+                errors.append("attestation: proof audit is not ok")
+            modules = audit.get("modules")
+            total = audit.get("theorems_total")
+            verified = audit.get("theorems_verified")
+            if type(modules) is not int or modules <= 0:
+                errors.append("attestation: invalid proof module count")
+            if type(total) is not int or total <= 0 or verified != total:
+                errors.append("attestation: invalid proof theorem counts")
+            if audit.get("forbidden_token_violations") != 0:
+                errors.append("attestation: forbidden-token violations present")
+            kernel = audit.get("kernel_axiom_audit")
+            if not isinstance(kernel, dict):
+                errors.append("attestation: missing kernel axiom summary")
+            else:
+                if kernel.get("executed") is not True:
+                    errors.append("attestation: kernel axiom audit not executed")
+                if kernel.get("violations") != 0:
+                    errors.append("attestation: kernel axiom violations present")
+                if kernel.get("results") != total:
+                    errors.append(
+                        "attestation: kernel axiom results do not cover theorems"
+                    )
+
+    matrix = att.get("target_matrix")
+    if not isinstance(matrix, dict):
+        errors.append("attestation: missing target_matrix")
+    else:
+        if not isinstance(matrix.get("declaration_sha256"), str) or not re.fullmatch(
+            r"[0-9a-f]{64}", matrix["declaration_sha256"]
+        ):
+            errors.append("attestation: malformed target matrix digest")
+        supported = matrix.get("supported_targets")
+        excluded = matrix.get("excluded_targets")
+        if not isinstance(supported, list) or not supported:
+            errors.append("attestation: missing supported targets")
+        else:
+            supported_ids = []
+            for entry in supported:
+                if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+                    errors.append("attestation: malformed supported target")
+                    continue
+                supported_ids.append(entry["id"])
+                if entry.get("status") != "supported" or entry.get("safety_claim") is not True:
+                    errors.append(
+                        f"attestation: supported target {entry['id']!r} has invalid claims"
+                    )
+                if entry.get("os") != "linux" or entry.get("object_format") != "elf64":
+                    errors.append(
+                        f"attestation: supported target {entry['id']!r} is not Linux ELF64"
+                    )
+            if sorted(supported_ids) != sorted(EXPECTED_SUPPORTED_TARGETS) or \
+                    len(set(supported_ids)) != len(supported_ids):
+                errors.append("attestation: supported target set does not match approved targets")
+        if not isinstance(excluded, list) or not excluded:
+            errors.append("attestation: missing excluded targets")
+        else:
+            excluded_os = set()
+            for entry in excluded:
+                if not isinstance(entry, dict) or not isinstance(entry.get("id"), str):
+                    errors.append("attestation: malformed excluded target")
+                    continue
+                excluded_os.add(entry.get("os"))
+                if entry.get("status") != "excluded" or entry.get("safety_claim") is not False:
+                    errors.append(
+                        f"attestation: excluded target {entry['id']!r} has invalid claims"
+                    )
+                if not isinstance(entry.get("reason"), str) or not entry.get("reason"):
+                    errors.append(
+                        f"attestation: excluded target {entry['id']!r} lacks a reason"
+                    )
+            if not REQUIRED_EXCLUDED_OS <= excluded_os:
+                errors.append("attestation: missing darwin/windows exclusions")
+
+    benchmarks = att.get("benchmarks")
+    if not isinstance(benchmarks, list):
+        errors.append("attestation: missing benchmarks list")
+    else:
+        seen_roles = set()
+        for entry in benchmarks:
+            if not isinstance(entry, dict):
+                errors.append("attestation: malformed benchmark entry")
+                continue
+            role = entry.get("id")
+            if role not in {"compile-bench", "runtime-bench", "perf-gate"}:
+                errors.append(f"attestation: unknown benchmark role {role!r}")
+                continue
+            seen_roles.add(role)
+            if not isinstance(entry.get("sha256"), str) or not re.fullmatch(
+                r"[0-9a-f]{64}", entry["sha256"]
+            ):
+                errors.append(f"attestation: malformed benchmark digest for {role}")
+            status = entry.get("status")
+            if not isinstance(status, dict) or status.get("ok") is not True:
+                errors.append(f"attestation: benchmark {role} is not ok")
+        if seen_roles != {"compile-bench", "runtime-bench", "perf-gate"}:
+            errors.append("attestation: incomplete benchmark receipt set")
+
+    release = att.get("release")
+    if not isinstance(release, dict):
+        errors.append("attestation: missing release object")
+    else:
+        def check_ref(block: object, expected_name: str, path: Path,
+                      label: str) -> None:
+            if not isinstance(block, dict):
+                errors.append(f"attestation: missing {label} reference")
+                return
+            if block.get("name") != expected_name:
+                errors.append(f"attestation: {label} name mismatch")
+            if path.is_file() and block.get("sha256") != sha256_file(path):
+                errors.append(f"attestation: {label} digest mismatch")
+
+        check_ref(release.get("source_archive"), source_tar.name, source_tar,
+                  "source archive")
+        check_ref(release.get("binary_archive"), binary_tar.name, binary_tar,
+                  "binary archive")
+        if prov and release.get("source_tree_sha256") != prov.get("source_tree_sha256"):
+            errors.append("attestation: source tree hash mismatch")
+        compiler = release.get("compiler")
+        compiler_path = f"{prefix}/bin/lang"
+        if not isinstance(compiler, dict):
+            errors.append("attestation: missing compiler reference")
+        else:
+            if compiler.get("archive_path") != compiler_path:
+                errors.append("attestation: compiler archive path mismatch")
+            expected = binary_files.get(compiler_path)
+            if expected is None or compiler.get("binary_sha256") != expected[0] \
+                    or compiler.get("binary_size") != expected[1]:
+                errors.append("attestation: compiler binary hash/size mismatch")
+        sbom = release.get("sbom")
+        if not isinstance(sbom, dict):
+            errors.append("attestation: missing SBOM references")
+        else:
+            check_ref(sbom.get("spdx"), spdx_path.name, spdx_path, "SPDX SBOM")
+            check_ref(sbom.get("cyclonedx"), cdx_path.name, cdx_path,
+                      "CycloneDX SBOM")
+        check_ref(release.get("provenance"), prov_path.name, prov_path,
+                  "provenance")
+        checksums = release.get("checksums")
+        if not isinstance(checksums, dict):
+            errors.append("attestation: missing checksum manifest reference")
+        else:
+            if checksums.get("name") != "SHA256SUMS":
+                errors.append("attestation: checksum manifest name mismatch")
+            if checksums.get("algorithm") != "SHA-256":
+                errors.append("attestation: checksum manifest algorithm mismatch")
+            covers = checksums.get("covers")
+            if not isinstance(covers, list) or any(
+                not isinstance(name, str) for name in covers
+            ) or sorted(covers) != sorted(sums.keys()) or \
+                    len(covers) != len(set(covers)):
+                errors.append("attestation: checksum coverage mismatch")
+
+    if att_text_path.is_file():
+        try:
+            expected_text = render_attestation_text(att)
+            if att_text_path.read_bytes() != expected_text:
+                errors.append("attestation: canonical text mismatch")
+        except (KeyError, TypeError, ValueError) as exc:
+            errors.append(f"attestation: cannot render canonical text: {exc}")
+    return errors
+
+
 def validate_release(out_dir: Path, version: str | None = None,
                      epoch: int | None = None) -> list[str]:
     """Validate a release directory; returns a list of error strings."""
@@ -887,8 +1814,11 @@ def validate_release(out_dir: Path, version: str | None = None,
     spdx_path = out_dir / f"{prefix}.spdx.json"
     cdx_path = out_dir / f"{prefix}.cdx.json"
     prov_path = out_dir / f"{prefix}.provenance.json"
+    att_json_path = out_dir / f"{prefix}.attestation.json"
+    att_text_path = out_dir / f"{prefix}.attestation.txt"
 
-    for path in (source_tar, spdx_path, cdx_path, prov_path):
+    for path in (source_tar, spdx_path, cdx_path, prov_path,
+                 att_json_path, att_text_path):
         if not path.is_file():
             errors.append(f"missing required artifact: {path.name}")
     if len(binary_tars) != 1:
@@ -898,7 +1828,8 @@ def validate_release(out_dir: Path, version: str | None = None,
         return errors
     binary_tar = binary_tars[0]
 
-    for path in (source_tar, binary_tar, spdx_path, cdx_path, prov_path):
+    for path in (source_tar, binary_tar, spdx_path, cdx_path, prov_path,
+                 att_json_path, att_text_path):
         if path.is_file() and path.name not in sums:
             errors.append(f"SHA256SUMS does not cover {path.name}")
 
@@ -977,6 +1908,7 @@ def validate_release(out_dir: Path, version: str | None = None,
 
     prov_epoch = epoch
     signing_method = "none"
+    prov: dict = {}
     if prov_path.is_file():
         try:
             prov = json.loads(prov_path.read_text(encoding="utf-8"))
@@ -1033,26 +1965,361 @@ def validate_release(out_dir: Path, version: str | None = None,
                     except (OSError, tarfile.TarError):
                         pass
 
+    errors.extend(_validate_attestation_document(
+        out_dir, version, prefix, sums, source_files, binary_files, prov,
+        source_tar, binary_tar, spdx_path, cdx_path, prov_path,
+    ))
+
     if signing_method not in ("none", "minisign", "gpg"):
         errors.append(f"provenance: unknown signing method {signing_method!r}")
     elif signing_method != "none":
         suffix = ".minisig" if signing_method == "minisign" else ".asc"
         for path in (source_tar, binary_tar, spdx_path, cdx_path, prov_path,
-                     sums_path):
+                     att_json_path, att_text_path, sums_path):
             sig = Path(str(path) + suffix)
             if not sig.is_file() or sig.stat().st_size == 0:
                 errors.append(f"missing {signing_method} signature: {sig.name}")
     return errors
 
 
+def _diff_values(expected: object, actual: object, where: str,
+                 out: list[str]) -> None:
+    if type(expected) is not type(actual):
+        out.append(f"{where}: expected {expected!r}, found {actual!r}")
+        return
+    if isinstance(expected, dict):
+        for key in sorted(set(expected) | set(actual)):
+            if key not in expected:
+                out.append(f"{where}.{key}: unexpected field")
+            elif key not in actual:
+                out.append(f"{where}.{key}: missing field")
+            else:
+                _diff_values(expected[key], actual[key], f"{where}.{key}", out)
+        return
+    if isinstance(expected, list):
+        if len(expected) != len(actual):
+            out.append(
+                f"{where}: expected {len(expected)} entries, found {len(actual)}"
+            )
+            return
+        for idx, (exp_item, act_item) in enumerate(zip(expected, actual)):
+            _diff_values(exp_item, act_item, f"{where}[{idx}]", out)
+        return
+    if expected != actual:
+        out.append(f"{where}: expected {expected!r}, found {actual!r}")
+
+
+def recompute_attestation_errors(
+    out_dir: Path,
+    version: str,
+    root: Path,
+    args: argparse.Namespace,
+) -> list[str]:
+    """Recompute the attestation from current formal inputs and bundle files."""
+    out_dir = Path(out_dir).resolve()
+    prefix = f"lang-{version}"
+    try:
+        proofs, matrix, benchmarks = load_attestation_inputs(root, args)
+        prov_path = out_dir / f"{prefix}.provenance.json"
+        prov = _require_json_object(prov_path, "provenance artifact")
+        commit = prov.get("commit")
+        dirty = prov.get("dirty")
+        if not isinstance(commit, str) or not commit:
+            raise ReleaseError("provenance artifact has no commit")
+        if type(dirty) is not bool:
+            raise ReleaseError("provenance artifact has no boolean dirty flag")
+        source_tar = out_dir / f"{prefix}-source.tar.gz"
+        binary_tars = sorted(
+            p for p in out_dir.glob(f"{prefix}-*.tar.gz")
+            if p.name != source_tar.name
+        )
+        if not source_tar.is_file() or len(binary_tars) != 1:
+            raise ReleaseError("cannot locate source/binary tarballs for recompute")
+        binary_tar = binary_tars[0]
+        source_files, source_errors = _read_tar(source_tar)
+        binary_files, binary_errors = _read_tar(binary_tar)
+        if source_errors or binary_errors:
+            raise ReleaseError(
+                "cannot read tarballs for recompute: "
+                + "; ".join(source_errors + binary_errors)
+            )
+        source_tree_sha = sha256_bytes(
+            "\n".join(
+                f"{name}:{digest}"
+                for name, (digest, _size) in sorted(source_files.items())
+            ).encode("utf-8")
+        )
+        compiler_path = f"{prefix}/bin/lang"
+        if compiler_path not in binary_files:
+            raise ReleaseError("binary tarball missing compiler for recompute")
+        compiler_digest, compiler_size = binary_files[compiler_path]
+        sums_path = out_dir / "SHA256SUMS"
+        sums, sum_errors = _parse_checksums(sums_path)
+        if sum_errors:
+            raise ReleaseError("; ".join(sum_errors))
+        spdx_path = out_dir / f"{prefix}.spdx.json"
+        cdx_path = out_dir / f"{prefix}.cdx.json"
+        expected = build_attestation(
+            version=version,
+            commit=commit,
+            dirty=dirty,
+            proofs=proofs,
+            target_matrix=matrix,
+            benchmarks=benchmarks,
+            source_name=source_tar.name,
+            source_sha256=sha256_file(source_tar),
+            source_tree_sha256=source_tree_sha,
+            binary_name=binary_tar.name,
+            binary_sha256=sha256_file(binary_tar),
+            compiler_archive_path=compiler_path,
+            compiler_binary_sha256=compiler_digest,
+            compiler_binary_size=compiler_size,
+            spdx_name=spdx_path.name,
+            spdx_sha256=sha256_file(spdx_path),
+            cdx_name=cdx_path.name,
+            cdx_sha256=sha256_file(cdx_path),
+            prov_name=prov_path.name,
+            prov_sha256=sha256_file(prov_path),
+            checksum_covers=sorted(sums.keys()),
+        )
+        att_path = out_dir / f"{prefix}.attestation.json"
+        actual = _require_json_object(att_path, "attestation artifact")
+    except ReleaseError as exc:
+        return [f"attestation recompute: {exc}"]
+    diffs: list[str] = []
+    _diff_values(expected, actual, "attestation", diffs)
+    return [f"attestation recompute: {item}" for item in diffs]
+
+
 def cmd_check(args: argparse.Namespace) -> int:
-    errors = validate_release(Path(args.dir), version=args.version)
+    out_dir = Path(args.dir)
+    input_flags = {
+        "proof_audit": args.proof_audit,
+        "target_matrix": args.target_matrix,
+        "compile_bench_receipt": args.compile_bench_receipt,
+        "runtime_bench_receipt": args.runtime_bench_receipt,
+        "perf_gate_receipt": args.perf_gate_receipt,
+        "root": args.root,
+    }
+    if not args.recompute and any(value is not None for value in input_flags.values()):
+        print(
+            "release check: error: input flags require --recompute",
+            file=sys.stderr,
+        )
+        return 2
+    errors = validate_release(out_dir, version=args.version)
+    if args.recompute:
+        version = args.version
+        if version is None:
+            candidates = sorted(out_dir.glob("lang-*.provenance.json"))
+            if len(candidates) == 1:
+                try:
+                    version = str(json.loads(
+                        candidates[0].read_text(encoding="utf-8")
+                    ).get("version", ""))
+                except (OSError, ValueError):
+                    version = None
+        if not version:
+            errors.append("attestation recompute: cannot determine release version")
+        else:
+            try:
+                version = validate_version(version)
+            except ReleaseError as exc:
+                errors.append(f"attestation recompute: {exc}")
+            else:
+                root = (
+                    Path(args.root).resolve()
+                    if args.root is not None
+                    else Path(__file__).resolve().parent.parent
+                )
+                errors.extend(
+                    recompute_attestation_errors(out_dir, version, root, args)
+                )
     if errors:
         for err in errors:
             print(f"release check: {err}", file=sys.stderr)
         return 1
-    print(f"release check: OK ({Path(args.dir).resolve()})")
+    suffix = " with attestation recompute" if args.recompute else ""
+    print(f"release check: OK ({out_dir.resolve()}){suffix}")
     return 0
+
+
+def cmd_verify_inputs(args: argparse.Namespace) -> int:
+    root = Path(args.root).resolve()
+    try:
+        proofs, matrix, benchmarks = load_attestation_inputs(root, args)
+    except ReleaseError as exc:
+        print(f"release verify-inputs: {exc}", file=sys.stderr)
+        return 1
+    audit = proofs["audit"]
+    print(
+        "release verify-inputs: OK "
+        f"(proof modules={audit['modules']} "
+        f"theorems={audit['theorems_verified']}/{audit['theorems_total']} "
+        f"lean={proofs['toolchain']['version']}; "
+        f"targets={len(matrix['supported_targets'])} supported/"
+        f"{len(matrix['excluded_targets'])} excluded; "
+        "benchmarks="
+        + ",".join(item["id"] for item in benchmarks)
+        + ")"
+    )
+    return 0
+
+
+def _write_fixture_formal_artifacts(root: Path) -> None:
+    proofs_dir = root / "proofs" / "lean"
+    proofs_dir.mkdir(parents=True, exist_ok=True)
+    (proofs_dir / "Abi.lean").write_text(
+        "theorem fixture_true : True := trivial\n", encoding="utf-8"
+    )
+    pin = "leanprover/lean4:v4.10.0"
+    (proofs_dir / "lean-toolchain").write_text(pin + "\n", encoding="utf-8")
+    (proofs_dir / "proof-manifest.json").write_text(
+        json.dumps({"schema_version": 1, "theorems": []}) + "\n",
+        encoding="utf-8",
+    )
+    proof_tree = proof_source_sha256(root)
+    proof_report = {
+        "schema_version": 1,
+        "kind": "proof-audit-report",
+        "ok": True,
+        "errors": [],
+        "proof_source_sha256": proof_tree,
+        "lean_toolchain": {
+            "pinned": pin,
+            "version": "Lean (version 4.10.0, x86_64-linux)",
+        },
+        "modules": {
+            "count": 1,
+            "graph": [{"module": "Abi", "imports": []}],
+            "compile_order": ["Abi"],
+        },
+        "forbidden_token_scan": {
+            "files": ["Abi.lean"],
+            "tokens": [
+                "sorry", "admit", "axiom", "unsafe", "native_decide",
+                "implemented_by",
+            ],
+            "violations": [],
+        },
+        "manifest": {
+            "path": "proofs/lean/proof-manifest.json",
+            "theorem_count": 2,
+            "verified": 2,
+            "violations": [],
+        },
+        "kernel_axiom_audit": {
+            "executed": True,
+            "allowed_axioms": ["Classical.choice", "Quot.sound", "propext"],
+            "theorems": 2,
+            "results": [
+                {"theorem": "fixture_one", "module": "Abi",
+                 "axioms": ["propext"], "ok": True},
+                {"theorem": "fixture_two", "module": "Abi",
+                 "axioms": [], "ok": True},
+            ],
+            "violations": [],
+        },
+        "theorem_graph": {
+            "node_count": 2,
+            "edge_count": 1,
+            "nodes": [],
+            "edges": [],
+        },
+        "coverage_matrix": {
+            "entries": [{"task": "VER-TEST", "status": "infrastructure"}],
+            "status_counts": {"infrastructure": 1},
+        },
+    }
+    (root / "build" / "proof-audit.json").write_bytes(
+        canonical_json_bytes(proof_report)
+    )
+
+    matrix = {
+        "schema_version": 1,
+        "kind": "release-target-matrix",
+        "supported_targets": [
+            {
+                "id": "x86_64-linux-gnu", "os": "linux", "arch": "x86_64",
+                "abi": "gnu", "object_format": "elf64",
+                "status": "supported", "safety_claim": True,
+            },
+            {
+                "id": "aarch64-linux-gnu", "os": "linux", "arch": "aarch64",
+                "abi": "gnu", "object_format": "elf64",
+                "status": "supported", "safety_claim": True,
+            },
+        ],
+        "excluded_targets": [
+            {
+                "id": "x86_64-apple-darwin", "os": "darwin", "arch": "x86_64",
+                "object_format": "macho", "status": "excluded",
+                "safety_claim": False,
+                "reason": "Mach-O/Darwin targets are excluded from claims.",
+            },
+            {
+                "id": "x86_64-pc-windows-msvc", "os": "windows",
+                "arch": "x86_64", "object_format": "pe",
+                "status": "excluded", "safety_claim": False,
+                "reason": "PE/Windows targets are excluded from claims.",
+            },
+        ],
+    }
+    matrix_path = root / "spec" / "target-matrix.json"
+    matrix_path.parent.mkdir(parents=True, exist_ok=True)
+    matrix_path.write_bytes(canonical_json_bytes(matrix))
+
+    compile_receipt = {
+        "schema_version": 1,
+        "kind": "compile-bench",
+        "ok": True,
+        "mode": "quick",
+        "seed": 1,
+        "status": {
+            "schema_version": 1,
+            "kind": "compile-bench-status",
+            "ok": True,
+            "all_tools_available": True,
+            "all_versions_pinned": True,
+            "parity_ok": True,
+            "scaling_ok": True,
+            "scenarios_ok": {"single_clean": True},
+        },
+    }
+    runtime_receipt = {
+        "schema_version": 1,
+        "kind": "runtime-bench",
+        "ok": True,
+        "mode": "quick",
+        "seed": 1,
+        "gate": {"requested": False, "ok": False},
+        "status": {
+            "schema_version": 1,
+            "kind": "runtime-bench-status",
+            "ok": True,
+            "all_tools_available": True,
+            "all_versions_pinned": True,
+            "parity_ok": True,
+            "allocation_probe_ok": True,
+            "workloads_ok": {"hello": True},
+        },
+    }
+    perf_receipt = {
+        "schema_version": 1,
+        "kind": "perf-gate",
+        "mode": "check",
+        "ok": True,
+        "timing_gating": False,
+        "comparison": {"ok": True, "rows": [], "failures": []},
+    }
+    for rel, payload in (
+        (DEFAULT_COMPILE_RECEIPT, compile_receipt),
+        (DEFAULT_RUNTIME_RECEIPT, runtime_receipt),
+        (DEFAULT_PERF_GATE_RECEIPT, perf_receipt),
+    ):
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(canonical_json_bytes(payload))
 
 
 def _write_fixture_root(root: Path) -> None:
@@ -1077,6 +2344,7 @@ def _write_fixture_root(root: Path) -> None:
     binary = root / "build" / "lang"
     binary.write_bytes(b"#!/bin/sh\necho lang fixture\n")
     binary.chmod(0o755)
+    _write_fixture_formal_artifacts(root)
 
 
 def _make_stub_tool(directory: Path, name: str) -> None:
@@ -1149,42 +2417,191 @@ def self_test() -> int:
         _run([*common, "--out-dir", str(out_b)])
 
         version = "9.8.7-rc1"
-        for name in (
+        binary_name = f"lang-{version}-{sys.platform}-{os.uname().machine}.tar.gz"
+        artifact_names = (
             f"lang-{version}-source.tar.gz",
-            f"lang-{version}-{sys.platform}-{os.uname().machine}.tar.gz",
+            binary_name,
             f"lang-{version}.spdx.json",
             f"lang-{version}.cdx.json",
             f"lang-{version}.provenance.json",
-            "SHA256SUMS",
-        ):
+            f"lang-{version}.attestation.json",
+            f"lang-{version}.attestation.txt",
+        )
+        for name in (*artifact_names, "SHA256SUMS"):
             if not (out_a / name).is_file():
                 raise ReleaseError(f"self-test: missing output {name}")
-        for name in (
-            f"lang-{version}-source.tar.gz",
-            f"lang-{version}-{sys.platform}-{os.uname().machine}.tar.gz",
-            f"lang-{version}.spdx.json",
-            f"lang-{version}.cdx.json",
-            f"lang-{version}.provenance.json",
-        ):
+        for name in artifact_names:
             if (out_a / name).read_bytes() != (out_b / name).read_bytes():
                 raise ReleaseError(f"self-test: output not deterministic: {name}")
-        results.append("deterministic tarballs/SBOM/provenance")
+        att = json.loads(
+            (out_a / f"lang-{version}.attestation.json").read_text(encoding="utf-8")
+        )
+        try:
+            _assert_no_format_time_fields(att)
+        except ReleaseError as exc:
+            raise ReleaseError(f"self-test: {exc}") from exc
+        if att["proofs"]["audit"]["modules"] != 1 or \
+                att["proofs"]["audit"]["theorems_verified"] != 2:
+            raise ReleaseError("self-test: attestation proof summary mismatch")
+        if len(att["target_matrix"]["supported_targets"]) != 2 or \
+                len(att["target_matrix"]["excluded_targets"]) != 2:
+            raise ReleaseError("self-test: attestation target matrix mismatch")
+        results.append("deterministic tarballs/SBOM/provenance/attestation")
 
-        # Explicit check subcommand.
+        # Explicit check subcommand plus recompute verification.
         _run(["check", str(out_a)])
+        _run(["check", "--recompute", "--root", str(root), str(out_a)])
+        _run(["verify-inputs", "--root", str(root)])
+        results.append("attestation recompute positive")
+
+        def _expect_fail(argv: list[str], label: str) -> None:
+            proc = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), *argv],
+                capture_output=True, text=True, check=False,
+            )
+            if proc.returncode == 0:
+                raise ReleaseError(f"self-test: {label} was not rejected")
 
         # Validate a tampered checksum is detected.
         tampered = base / "out-tampered"
         shutil.copytree(out_a, tampered)
         sums = tampered / "SHA256SUMS"
         sums.write_text("0" * 64 + "  SHA256SUMS\n", encoding="utf-8")
-        proc = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "check", str(tampered)],
-            capture_output=True, text=True, check=False,
-        )
-        if proc.returncode == 0:
-            raise ReleaseError("self-test: tampered release was not rejected")
+        _expect_fail(["check", str(tampered)], "tampered checksum")
         results.append("tamper detection")
+
+        # Tampered attestation JSON with refreshed checksums still fails
+        # internal/canonical-text validation.
+        tampered_att = base / "out-tampered-attestation"
+        shutil.copytree(out_a, tampered_att)
+        att_file = tampered_att / f"lang-{version}.attestation.json"
+        att_data = json.loads(att_file.read_text(encoding="utf-8"))
+        att_data["proofs"]["audit"]["theorems_verified"] = 999
+        att_file.write_bytes(canonical_json_bytes(att_data))
+        sums_lines = []
+        for line in (tampered_att / "SHA256SUMS").read_text().splitlines():
+            digest, name = line.split("  ", 1)
+            sums_lines.append(f"{sha256_file(tampered_att / name)}  {name}")
+        (tampered_att / "SHA256SUMS").write_text(
+            "\n".join(sorted(sums_lines)) + "\n", encoding="utf-8"
+        )
+        _expect_fail(["check", str(tampered_att)], "tampered attestation")
+        results.append("attestation internal/canonical-text validation")
+
+        # Missing or malformed proof audit inputs fail loudly at build time.
+        missing_root = base / "repo-missing-proof"
+        shutil.copytree(root, missing_root)
+        (missing_root / "build" / "proof-audit.json").unlink()
+        _expect_fail([
+            "--root", str(missing_root),
+            "--binary", str(missing_root / "build" / "lang"),
+            "--out-dir", str(base / "bad-missing-proof"),
+            "--sign", "none", "--source-date-epoch", "0",
+        ], "missing proof audit")
+
+        malformed_root = base / "repo-malformed-proof"
+        shutil.copytree(root, malformed_root)
+        bad_proof = malformed_root / "build" / "proof-audit.json"
+        bad_data = json.loads(bad_proof.read_text(encoding="utf-8"))
+        bad_data["forbidden_token_scan"]["violations"] = [
+            {"file": "Abi.lean", "line": 1, "token": "sorry"}
+        ]
+        bad_proof.write_bytes(canonical_json_bytes(bad_data))
+        _expect_fail([
+            "--root", str(malformed_root),
+            "--binary", str(malformed_root / "build" / "lang"),
+            "--out-dir", str(base / "bad-malformed-proof"),
+            "--sign", "none", "--source-date-epoch", "0",
+        ], "malformed proof audit")
+
+        stale_proof_root = base / "repo-stale-proof"
+        shutil.copytree(root, stale_proof_root)
+        (stale_proof_root / "proofs" / "lean" / "Abi.lean").write_text(
+            "theorem fixture_true : True := trivial\n-- edited after audit\n",
+            encoding="utf-8",
+        )
+        _expect_fail([
+            "--root", str(stale_proof_root),
+            "--binary", str(stale_proof_root / "build" / "lang"),
+            "--out-dir", str(base / "bad-stale-proof"),
+            "--sign", "none", "--source-date-epoch", "0",
+        ], "stale proof audit")
+        results.append("missing/malformed/stale proof audit rejection")
+
+        # Missing or failed benchmark receipts fail loudly.
+        missing_bench_root = base / "repo-missing-bench"
+        shutil.copytree(root, missing_bench_root)
+        (missing_bench_root / DEFAULT_PERF_GATE_RECEIPT).unlink()
+        _expect_fail([
+            "--root", str(missing_bench_root),
+            "--binary", str(missing_bench_root / "build" / "lang"),
+            "--out-dir", str(base / "bad-missing-bench"),
+            "--sign", "none", "--source-date-epoch", "0",
+        ], "missing benchmark receipt")
+
+        failed_bench_root = base / "repo-failed-bench"
+        shutil.copytree(root, failed_bench_root)
+        bad_bench = failed_bench_root / DEFAULT_COMPILE_RECEIPT
+        bad_bench_data = json.loads(bad_bench.read_text(encoding="utf-8"))
+        bad_bench_data["ok"] = False
+        bad_bench.write_bytes(canonical_json_bytes(bad_bench_data))
+        _expect_fail([
+            "--root", str(failed_bench_root),
+            "--binary", str(failed_bench_root / "build" / "lang"),
+            "--out-dir", str(base / "bad-failed-bench"),
+            "--sign", "none", "--source-date-epoch", "0",
+        ], "failed benchmark receipt")
+        results.append("missing/failed benchmark receipt rejection")
+
+        # Mismatched target matrix is rejected at build and recompute time.
+        matrix_root = base / "repo-mismatch-matrix"
+        shutil.copytree(root, matrix_root)
+        matrix_path = matrix_root / "spec" / "target-matrix.json"
+        matrix_data = json.loads(matrix_path.read_text(encoding="utf-8"))
+        matrix_data["excluded_targets"][0]["reason"] = "Changed claim reason."
+        matrix_path.write_bytes(canonical_json_bytes(matrix_data))
+        _expect_fail([
+            "check", "--recompute", "--root", str(matrix_root), str(out_a),
+        ], "mismatched target matrix recompute")
+
+        invalid_matrix_root = base / "repo-invalid-matrix"
+        shutil.copytree(root, invalid_matrix_root)
+        invalid_matrix_path = invalid_matrix_root / "spec" / "target-matrix.json"
+        invalid_matrix_data = json.loads(
+            invalid_matrix_path.read_text(encoding="utf-8")
+        )
+        invalid_matrix_data["supported_targets"].append({
+            "id": "x86_64-apple-darwin", "os": "darwin", "arch": "x86_64",
+            "abi": "gnu", "object_format": "macho",
+            "status": "supported", "safety_claim": True,
+        })
+        invalid_matrix_path.write_bytes(canonical_json_bytes(invalid_matrix_data))
+        _expect_fail([
+            "--root", str(invalid_matrix_root),
+            "--binary", str(invalid_matrix_root / "build" / "lang"),
+            "--out-dir", str(base / "bad-invalid-matrix"),
+            "--sign", "none", "--source-date-epoch", "0",
+        ], "unsupported target matrix claim")
+        results.append("target matrix claim mismatch rejection")
+
+        # Stale benchmark digest is rejected by recompute verification.
+        stale_digest_root = base / "repo-stale-digest"
+        shutil.copytree(root, stale_digest_root)
+        stale_bench = stale_digest_root / DEFAULT_RUNTIME_RECEIPT
+        stale_data = json.loads(stale_bench.read_text(encoding="utf-8"))
+        stale_data["seed"] = 99
+        stale_bench.write_bytes(canonical_json_bytes(stale_data))
+        _expect_fail([
+            "check", "--recompute", "--root", str(stale_digest_root), str(out_a),
+        ], "stale benchmark digest recompute")
+        results.append("stale digest rejection")
+
+        # Missing attestation artifact is rejected by check.
+        no_att = base / "out-no-attestation"
+        shutil.copytree(out_a, no_att)
+        (no_att / f"lang-{version}.attestation.json").unlink()
+        _expect_fail(["check", str(no_att)], "missing attestation")
+        results.append("missing attestation rejection")
 
         # Optional signing with an offline stub on PATH (both tools).
         stub_bin = base / "bin"
@@ -1207,6 +2624,8 @@ def self_test() -> int:
         for sig in (
             f"lang-{version}-source.tar.gz.minisig",
             f"lang-{version}.provenance.json.minisig",
+            f"lang-{version}.attestation.json.minisig",
+            f"lang-{version}.attestation.txt.minisig",
             "SHA256SUMS.minisig",
         ):
             if not (signed_out / sig).is_file():
@@ -1267,6 +2686,29 @@ def self_test() -> int:
     return 0
 
 
+def _add_attestation_input_args(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--proof-audit", default=None,
+        help=f"proof-audit report path relative to root (default: {DEFAULT_PROOF_AUDIT})",
+    )
+    parser.add_argument(
+        "--target-matrix", default=None,
+        help=f"target-matrix declaration path relative to root (default: {DEFAULT_TARGET_MATRIX})",
+    )
+    parser.add_argument(
+        "--compile-bench-receipt", default=None,
+        help=f"compile benchmark receipt path (default: {DEFAULT_COMPILE_RECEIPT})",
+    )
+    parser.add_argument(
+        "--runtime-bench-receipt", default=None,
+        help=f"runtime benchmark receipt path (default: {DEFAULT_RUNTIME_RECEIPT})",
+    )
+    parser.add_argument(
+        "--perf-gate-receipt", default=None,
+        help=f"perf-gate receipt path (default: {DEFAULT_PERF_GATE_RECEIPT})",
+    )
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Build and validate deterministic Lang release artifacts"
@@ -1291,6 +2733,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--minisign-key", default=None,
                         help="minisign secret key path")
     parser.add_argument("--gpg-key", default=None, help="GPG key id/fingerprint")
+    _add_attestation_input_args(parser)
     parser.add_argument("--require-clean", action="store_true",
                         help="fail if the git working tree is dirty")
     parser.add_argument("--no-build", action="store_true",
@@ -1309,8 +2752,26 @@ def main(argv: list[str]) -> int:
         parser = argparse.ArgumentParser(prog="release.py check")
         parser.add_argument("dir")
         parser.add_argument("--version", default=None)
+        parser.add_argument(
+            "--recompute", action="store_true",
+            help="recompute attestation from current formal inputs and compare",
+        )
+        parser.add_argument(
+            "--root", default=None,
+            help="source root for --recompute (default: this repository)",
+        )
+        _add_attestation_input_args(parser)
         args = parser.parse_args(argv[1:])
         return cmd_check(args)
+    if argv and argv[0] == "verify-inputs":
+        parser = argparse.ArgumentParser(prog="release.py verify-inputs")
+        parser.add_argument(
+            "--root", default=str(Path(__file__).resolve().parent.parent),
+            help="repository root (default: this checkout)",
+        )
+        _add_attestation_input_args(parser)
+        args = parser.parse_args(argv[1:])
+        return cmd_verify_inputs(args)
 
     parser = build_arg_parser()
     args = parser.parse_args(argv)

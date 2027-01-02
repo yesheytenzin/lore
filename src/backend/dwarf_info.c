@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include <stdlib.h>
+#include <stdio.h>
 #include <string.h>
 
 /* ---------------------------------------------------------------------- */
@@ -234,6 +235,9 @@ typedef struct PoolEntry {
     uint32_t elem;   /* ARRAY */
     int64_t len;     /* ARRAY */
     uint32_t underlying; /* ENUM */
+    uint64_t byte_size; /* explicit aggregate size; 0 = legacy default */
+    uint8_t scalar_size; /* explicit basic-type byte size; 0 = kind default */
+    uint8_t scalar_encoding; /* explicit DW_ATE encoding; 0 = kind default */
     PoolField *fields;
     size_t n_fields;
     PoolValue *values;
@@ -448,6 +452,36 @@ int dwarf_type_pool_set_enum(DwarfTypePool *pool, uint32_t index,
     e->underlying = underlying;
     e->kind = DWARF_TYPE_ENUM;
     return 0;
+}
+
+int dwarf_type_pool_set_size(DwarfTypePool *pool, uint32_t index,
+                             uint64_t byte_size)
+{
+    if (!pool_valid_index(pool, index)) {
+        return -1;
+    }
+    pool->v[index - 1u].byte_size = byte_size;
+    return 0;
+}
+
+uint32_t dwarf_type_pool_add_int(DwarfTypePool *pool, uint8_t bytes,
+                                 int is_signed)
+{
+    if (bytes == 0u || bytes > 8u || (bytes & (bytes - 1u)) != 0u) {
+        return 0u;
+    }
+    char name[16];
+    (void)snprintf(name, sizeof(name), "%c%u", is_signed ? 'i' : 'u',
+                   (unsigned)bytes * 8u);
+    uint32_t idx = dwarf_type_pool_alloc(
+        pool, is_signed ? DWARF_TYPE_I32 : DWARF_TYPE_U32, name);
+    if (idx == 0u) {
+        return 0u;
+    }
+    PoolEntry *e = &pool->v[idx - 1u];
+    e->scalar_size = bytes;
+    e->scalar_encoding = is_signed ? 0x05u : 0x07u;
+    return idx;
 }
 
 uint32_t dwarf_type_pool_add_pointer(DwarfTypePool *pool, uint32_t target)
@@ -1123,7 +1157,16 @@ static const char *producer_for(DwarfArch arch)
     if (arch == DWARF_ARCH_AARCH64) {
         return "Lang direct backend (aarch64)";
     }
+    if (arch == DWARF_ARCH_RISCV64) {
+        return "Lang direct backend (riscv64)";
+    }
     return "Lang direct backend (x86-64)";
+}
+
+static int dwarf_arch_supported(DwarfArch arch)
+{
+    return arch == DWARF_ARCH_X86_64 || arch == DWARF_ARCH_AARCH64 ||
+           arch == DWARF_ARCH_RISCV64;
 }
 
 static int sleb128_size(int64_t v)
@@ -1174,30 +1217,69 @@ static int write_location_expr(Buf *out, const DwarfLoc *loc)
     return -1;
 }
 
-/* Append one single-entry DWARF v4 location list to .debug_loc.  A base
- * address selection entry makes the list independent of the compile unit's
- * base address, which relocatable units do not have. */
-static int write_location_list(Buf *out, const DwarfVarInfo *v,
-                               uint64_t fn_low, uint32_t *out_off)
+/* Append one location-list range entry: two address offsets relative to the
+ * list base followed by a 2-byte expression length and the expression. */
+static int write_location_entry(Buf *out, uint64_t low, uint64_t high,
+                                const DwarfLoc *loc, uint64_t fn_low)
 {
-    if (v->loc_low < fn_low || out->len > UINT32_MAX) {
+    if (low < fn_low || high <= low || loc == NULL ||
+        loc->kind == DWARF_LOC_NONE) {
         return -1;
     }
-    *out_off = (uint32_t)out->len;
-    if (buf_u64(out, UINT64_MAX) != 0) return -1;
-    if (buf_addr(out, fn_low) != 0) return -1;
-    if (buf_u64(out, v->loc_low - fn_low) != 0) return -1;
-    if (buf_u64(out, v->loc_high - fn_low) != 0) return -1;
+    if (buf_u64(out, low - fn_low) != 0) return -1;
+    if (buf_u64(out, high - fn_low) != 0) return -1;
     /* A list entry stores its expression length as a 2-byte field instead of
      * the exprloc ULEB128; every expression built here is under 128 bytes,
      * so the ULEB128 length is the low byte. */
     size_t len_off = out->len;
-    if (write_location_expr(out, &v->loc) != 0) return -1;
+    if (write_location_expr(out, loc) != 0) return -1;
     size_t expr_len = out->len - len_off - 1u;
     if (expr_len > 127u) return -1;
     if (buf_u8(out, 0u) != 0) return -1;
     memmove(out->data + len_off + 2u, out->data + len_off + 1u, expr_len);
     out->data[len_off + 1u] = 0u;
+    return 0;
+}
+
+/* Append one DWARF v4 location list to .debug_loc.  A base address selection
+ * entry makes the list independent of the compile unit's base address, which
+ * relocatable units do not have.  Multi-range lists are validated and emitted
+ * in order; an empty/malformed range fails closed. */
+static int write_location_list(Buf *out, const DwarfVarInfo *v,
+                               uint64_t fn_low, uint32_t *out_off)
+{
+    if (out->len > UINT32_MAX) {
+        return -1;
+    }
+    *out_off = (uint32_t)out->len;
+    if (buf_u64(out, UINT64_MAX) != 0) return -1;
+    if (buf_addr(out, fn_low) != 0) return -1;
+    if (v->n_loc_ranges > 0u) {
+        if (v->loc_ranges == NULL) {
+            return -1;
+        }
+        uint64_t prev_high = 0u;
+        int have_prev = 0;
+        for (size_t i = 0u; i < v->n_loc_ranges; i++) {
+            const DwarfLocRange *r = &v->loc_ranges[i];
+            if (r->low_pc < fn_low || r->high_pc <= r->low_pc ||
+                r->loc.kind == DWARF_LOC_NONE) {
+                return -1;
+            }
+            if (have_prev && r->low_pc < prev_high) {
+                return -1; /* unsorted or overlapping ranges */
+            }
+            if (write_location_entry(out, r->low_pc, r->high_pc, &r->loc,
+                                     fn_low) != 0) {
+                return -1;
+            }
+            prev_high = r->high_pc;
+            have_prev = 1;
+        }
+    } else if (write_location_entry(out, v->loc_low, v->loc_high, &v->loc,
+                                    fn_low) != 0) {
+        return -1;
+    }
     if (buf_u64(out, 0u) != 0) return -1;
     return buf_u64(out, 0u);
 }
@@ -1321,9 +1403,15 @@ static int emit_info_var(Buf *out, const StrTable *st,
     if (line == 0u) {
         line = 1u;
     }
-    int with_loc = v->loc.kind != DWARF_LOC_NONE;
-    int with_list = with_loc && !is_param && ctx->loc != NULL &&
-                    v->loc_high > v->loc_low;
+    int has_ranges = v->n_loc_ranges > 0u;
+    if ((has_ranges || (ctx->loc != NULL && v->loc_high > v->loc_low)) &&
+        is_param) {
+        return -1; /* formal parameters use expression locations only */
+    }
+    int with_loc = v->loc.kind != DWARF_LOC_NONE || has_ranges;
+    int with_list = ctx->loc != NULL &&
+                    (has_ranges || (v->loc.kind != DWARF_LOC_NONE &&
+                                    v->loc_high > v->loc_low));
     uint32_t list_off = 0u;
     if (with_list &&
         write_location_list(ctx->loc, v, ctx->fn_low, &list_off) != 0) {
@@ -1446,9 +1534,11 @@ static int emit_pool_types(const DwarfInfoModule *mod, const StrTable *st,
                 rc = -1;
                 break;
             }
-            uint64_t bytes = e->n_fields == 0u
-                                 ? 8u
-                                 : 8u * (uint64_t)e->n_fields;
+            uint64_t bytes = e->byte_size != 0u
+                                 ? e->byte_size
+                                 : (e->n_fields == 0u
+                                        ? 8u
+                                        : 8u * (uint64_t)e->n_fields);
             if (buf_uleb(out, DWARF_ABBREV_STRUCT_TYPE) != 0 ||
                 buf_strp(out, off_name) != 0 || buf_uleb(out, bytes) != 0) {
                 rc = -1;
@@ -1472,8 +1562,9 @@ static int emit_pool_types(const DwarfInfoModule *mod, const StrTable *st,
             break;
         }
         case DWARF_TYPE_ARRAY: {
-            uint64_t bytes =
-                e->len > 0 ? 8u * (uint64_t)e->len : 8u;
+            uint64_t bytes = e->byte_size != 0u
+                                 ? e->byte_size
+                                 : (e->len > 0 ? 8u * (uint64_t)e->len : 8u);
             if (buf_uleb(out, DWARF_ABBREV_ARRAY_TYPE) != 0 ||
                 emit_member_ref(out, &patches, e->elem) != 0 ||
                 buf_uleb(out, bytes) != 0 || buf_uleb(out, 8u) != 0) {
@@ -1552,10 +1643,16 @@ static int emit_pool_types(const DwarfInfoModule *mod, const StrTable *st,
                 rc = -1;
                 break;
             }
+            uint8_t enc = e->scalar_encoding != 0u
+                              ? e->scalar_encoding
+                              : dwarf_type_encoding(e->kind);
+            uint8_t siz = e->scalar_size != 0u
+                              ? e->scalar_size
+                              : dwarf_type_size(e->kind);
             if (buf_uleb(out, DWARF_ABBREV_BASE_TYPE) != 0 ||
                 buf_strp(out, off_name) != 0 ||
-                buf_u8(out, dwarf_type_encoding(e->kind)) != 0 ||
-                buf_u8(out, dwarf_type_size(e->kind)) != 0) {
+                buf_u8(out, enc) != 0 ||
+                buf_u8(out, siz) != 0) {
                 rc = -1;
                 break;
             }
@@ -1624,7 +1721,8 @@ static int emit_lex_blocks(Buf *out, const StrTable *st,
         }
         for (size_t k = 0u; k < b->n_vars; k++) {
             DwarfVarInfo var = b->vars[k];
-            if (var.loc_low <= b->low_pc && var.loc_high >= b->high_pc) {
+            if (var.n_loc_ranges == 0u &&
+                var.loc_low <= b->low_pc && var.loc_high >= b->high_pc) {
                 /* Valid throughout the block: a plain expression is exact. */
                 var.loc_low = 0u;
                 var.loc_high = 0u;
@@ -1915,33 +2013,96 @@ static int eh_finish_record(Buf *out, size_t start)
     return out->oom ? -1 : 0;
 }
 
-static int cfi_emit_fde_ops(const DwarfFuncInfo *f, int x64, Buf *out)
+static int cfi_validate_func(const DwarfFuncInfo *f, DwarfArch arch)
 {
-    if (x64) {
+    if (f == NULL || f->high_pc <= f->low_pc) {
+        return 0;
+    }
+    if (f->body_pc < f->low_pc || f->body_pc > f->high_pc) {
+        return -1;
+    }
+    uint64_t range = f->high_pc - f->low_pc;
+    if (range < 4u) {
+        return -1;
+    }
+    if (arch == DWARF_ARCH_X86_64) {
+        if (f->body_pc > f->low_pc + 4u &&
+            f->body_pc - (f->low_pc + 4u) > range - 4u) {
+            return -1;
+        }
+        if (f->n_saved > 0u && f->saved_regs == NULL) {
+            return -1;
+        }
+        for (size_t r = 0u; r < f->n_saved; r++) {
+            if (f->saved_regs[r] >= 64u) {
+                return -1;
+            }
+            uint64_t factored = f->saved_factored != NULL
+                                    ? f->saved_factored[r]
+                                    : (uint64_t)r + 3u;
+            if (factored > (UINT64_MAX - 16u) / 8u) {
+                return -1;
+            }
+        }
+    } else if (arch == DWARF_ARCH_RISCV64) {
+        /* RV64I prologue is addi sp,sp,-16; sd ra,8(sp); sd s0,0(sp);
+         * mv s0,sp; [frame adjustment...] (16 bytes before body). */
+        if (range < 16u || f->body_pc < f->low_pc + 16u ||
+            f->body_pc - f->low_pc > range) {
+            return -1;
+        }
+    } else {
+        if (f->body_pc > f->low_pc + 4u &&
+            f->body_pc - (f->low_pc + 4u) > range) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int cfi_emit_fde_ops(const DwarfFuncInfo *f, DwarfArch arch, Buf *out)
+{
+    if (cfi_validate_func(f, arch) != 0) {
+        return -1;
+    }
+    if (arch == DWARF_ARCH_X86_64) {
         /* push %rbp; mov %rsp,%rbp; sub $imm,%rsp (optional). */
         if (cfi_advance(out, 1u) != 0) return -1;
         if (cfi_def_cfa_offset(out, 16u) != 0) return -1;
         if (cfi_offset(out, 6u, 2u) != 0) return -1; /* rbp at CFA-16 */
         if (cfi_advance(out, 3u) != 0) return -1;
         if (cfi_def_cfa_register(out, 6u) != 0) return -1;
-        uint64_t range = f->high_pc - f->low_pc;
         uint64_t body_delta = 0u;
         if (f->body_pc > f->low_pc + 4u) {
             body_delta = f->body_pc - (f->low_pc + 4u);
-            if (body_delta > range - 4u) {
-                body_delta = range > 4u ? range - 4u : 0u;
-            }
         }
         if (body_delta != 0u && cfi_advance(out, body_delta) != 0)
             return -1;
         /* Callee-saved registers are stored at CFA - 16 - 8*k. */
         for (size_t r = 0u; r < f->n_saved; r++) {
-            if (f->saved_regs == NULL) break;
-            if (cfi_offset(out, f->saved_regs[r],
-                           (uint64_t)r + 3u) != 0) {
+            uint64_t factored = f->saved_factored != NULL
+                                    ? f->saved_factored[r]
+                                    : (uint64_t)r + 3u;
+            if (cfi_offset(out, f->saved_regs[r], factored) != 0) {
                 return -1;
             }
         }
+    } else if (arch == DWARF_ARCH_RISCV64) {
+        /* addi sp,sp,-16 -> CFA = sp+16; save ra(x1) at CFA-8 and
+         * s0(x8) at CFA-16.  After mv s0,sp at offset 12 (PC 16) the
+         * stable body CFA is s0+16. */
+        if (cfi_advance(out, 4u) != 0) return -1;
+        if (cfi_def_cfa_offset(out, 16u) != 0) return -1;
+        if (cfi_offset(out, 1u, 1u) != 0) return -1;
+        if (cfi_offset(out, 8u, 2u) != 0) return -1;
+        if (cfi_advance(out, 12u) != 0) return -1;
+        if (cfi_def_cfa_register(out, 8u) != 0) return -1;
+        uint64_t body_delta = 0u;
+        if (f->body_pc > f->low_pc + 16u) {
+            body_delta = f->body_pc - (f->low_pc + 16u);
+        }
+        if (body_delta != 0u && cfi_advance(out, body_delta) != 0)
+            return -1;
     } else {
         /* stp x29,x30,[sp,#-16]!; then optional stack adjustment. */
         if (cfi_advance(out, 4u) != 0) return -1;
@@ -1951,9 +2112,6 @@ static int cfi_emit_fde_ops(const DwarfFuncInfo *f, int x64, Buf *out)
         uint64_t body_delta = 0u;
         if (f->body_pc > f->low_pc + 4u) {
             body_delta = f->body_pc - (f->low_pc + 4u);
-            if (body_delta > f->high_pc - f->low_pc) {
-                body_delta = 0u;
-            }
         }
         if (body_delta != 0u) {
             if (cfi_advance(out, body_delta) != 0) return -1;
@@ -1969,8 +2127,10 @@ static int cfi_emit_fde_ops(const DwarfFuncInfo *f, int x64, Buf *out)
 
 static int build_eh_frame(const DwarfInfoModule *mod, Buf *out)
 {
-    int x64 = mod->arch != DWARF_ARCH_AARCH64;
-    uint8_t ra_reg = x64 ? 16u : 30u;
+    DwarfArch arch = mod->arch;
+    uint8_t ra_reg = arch == DWARF_ARCH_X86_64
+                         ? 16u
+                         : (arch == DWARF_ARCH_RISCV64 ? 1u : 30u);
     size_t cie_start = out->len;
 
     /* CIE record. */
@@ -1981,10 +2141,13 @@ static int build_eh_frame(const DwarfInfoModule *mod, Buf *out)
     if (buf_uleb(out, 1u) != 0) return -1; /* code alignment factor */
     if (buf_sleb(out, -8) != 0) return -1; /* data alignment factor */
     if (buf_u8(out, ra_reg) != 0) return -1;
-    if (x64) {
+    if (arch == DWARF_ARCH_X86_64) {
         /* CFA = rsp+8; return address at CFA-8. */
         if (cfi_def_cfa(out, 7u, 8u) != 0) return -1;
         if (cfi_offset(out, 16u, 1u) != 0) return -1;
+    } else if (arch == DWARF_ARCH_RISCV64) {
+        /* At entry CFA = sp+0; ra(x1) holds the return address. */
+        if (cfi_def_cfa(out, 2u, 0u) != 0) return -1;
     } else {
         /* At entry CFA = sp+0; x30 holds the return address in a register. */
         if (cfi_def_cfa(out, 31u, 0u) != 0) return -1;
@@ -2004,7 +2167,7 @@ static int build_eh_frame(const DwarfInfoModule *mod, Buf *out)
         if (buf_addr(out, f->low_pc) != 0) return -1;
         if (buf_u64(out, f->high_pc - f->low_pc) != 0) return -1;
 
-        if (cfi_emit_fde_ops(f, x64, out) != 0) return -1;
+        if (cfi_emit_fde_ops(f, arch, out) != 0) return -1;
         if (eh_finish_record(out, fde_start) != 0) return -1;
     }
     return out->oom ? -1 : 0;
@@ -2095,11 +2258,15 @@ int dwarf_bt_meta_build(const DwarfInfoModule *mod, DwarfBtMeta *out)
             goto fail;
         }
     }
-    int x64 = mod->arch != DWARF_ARCH_AARCH64;
+    DwarfArch arch = mod->arch;
     size_t cie_off = b.len;
-    if (x64) {
+    if (arch == DWARF_ARCH_X86_64) {
         if (cfi_def_cfa(&b, 7u, 8u) != 0 ||
             cfi_offset(&b, 16u, 1u) != 0) {
+            goto fail;
+        }
+    } else if (arch == DWARF_ARCH_RISCV64) {
+        if (cfi_def_cfa(&b, 2u, 0u) != 0) {
             goto fail;
         }
     } else {
@@ -2122,7 +2289,7 @@ int dwarf_bt_meta_build(const DwarfInfoModule *mod, DwarfBtMeta *out)
         uint64_t size = f->high_pc - f->low_pc;
         buf_patch64(&b, ent + 8u, size);
         size_t cfi_off = b.len;
-        if (cfi_emit_fde_ops(f, x64, &b) != 0) {
+        if (cfi_emit_fde_ops(f, arch, &b) != 0) {
             goto fail;
         }
         size_t cfi_len = b.len - cfi_off;
@@ -2311,7 +2478,7 @@ int dwarf_info_build_ex(const DwarfInfoModule *mod, unsigned flags,
     if (mod == NULL || (mod->n_funcs > 0u && mod->funcs == NULL)) {
         return -1;
     }
-    if (mod->arch != DWARF_ARCH_X86_64 && mod->arch != DWARF_ARCH_AARCH64) {
+    if (!dwarf_arch_supported(mod->arch)) {
         return -1;
     }
 
@@ -2430,9 +2597,14 @@ int dwarf_info_build_ex(const DwarfInfoModule *mod, unsigned flags,
 /* ---------------------------------------------------------------------- */
 
 typedef struct {
-    uint64_t low;
-    uint64_t fde_addr;
+    int64_t low;
+    int64_t fde_addr;
 } EhHdrEntry;
+
+typedef struct {
+    uint64_t off;
+    uint8_t fde_enc;
+} EhCieInfo;
 
 static uint32_t read_u32_le(const uint8_t *p)
 {
@@ -2458,10 +2630,37 @@ static int read_uleb(const uint8_t *p, size_t end, size_t *pos,
         uint8_t byte = p[(*pos)++];
         if (shift < 64u) {
             v |= (uint64_t)(byte & 0x7fu) << shift;
+        } else if ((byte & 0x7fu) != 0u) {
+            return -1;
         }
         shift += 7u;
         if ((byte & 0x80u) == 0u) {
             *out = v;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static int read_sleb(const uint8_t *p, size_t end, size_t *pos,
+                     int64_t *out)
+{
+    uint64_t v = 0u;
+    unsigned shift = 0u;
+    while (*pos < end) {
+        uint8_t byte = p[(*pos)++];
+        if (shift < 64u) {
+            v |= (uint64_t)(byte & 0x7fu) << shift;
+        } else if ((byte & 0x7fu) != 0u &&
+                   !(byte == 0x7fu && (v >> 63) != 0u)) {
+            return -1;
+        }
+        shift += 7u;
+        if ((byte & 0x80u) == 0u) {
+            if (shift < 64u && (byte & 0x40u) != 0u) {
+                v |= (~UINT64_C(0)) << shift;
+            }
+            *out = (int64_t)v;
             return 0;
         }
     }
@@ -2543,6 +2742,220 @@ int dwarf_line_collect_relocs(const uint8_t *line, size_t len,
     return 0;
 }
 
+/* Format part of a DW_EH_PE_* encoding.  Returns byte width for fixed-size
+ * formats, 0 for ULEB/SLEB, or -1 for reserved/unsupported encodings. */
+static int eh_enc_width(unsigned fmt)
+{
+    switch (fmt) {
+    case 0x00u: return 8u; /* absptr */
+    case 0x01u: return 0u; /* uleb128 */
+    case 0x02u: return 2u;
+    case 0x03u: return 4u;
+    case 0x04u: return 8u;
+    case 0x09u: return 0u; /* sleb128 */
+    case 0x0au: return 2u;
+    case 0x0bu: return 4u;
+    case 0x0cu: return 8u;
+    default: return -1;
+    }
+}
+
+static int eh_enc_signed(unsigned fmt)
+{
+    return fmt == 0x09u || fmt == 0x0au || fmt == 0x0bu ||
+           fmt == 0x0cu;
+}
+
+static int eh_enc_uleb(unsigned fmt)
+{
+    return fmt == 0x01u;
+}
+
+static int eh_read_encoded(const uint8_t *p, size_t end, size_t *pos,
+                           uint8_t enc, int64_t field_vaddr,
+                           int64_t *out)
+{
+    if ((enc & 0x80u) != 0u || enc == 0xffu) {
+        return -1; /* indirect/omit not supported */
+    }
+    unsigned fmt = enc & 0x0fu;
+    unsigned app = enc & 0x70u;
+    if (app != 0x00u && app != 0x10u) {
+        return -1; /* only absolute and PC-relative values are supported */
+    }
+    int width = eh_enc_width(fmt);
+    if (width < 0) {
+        return -1;
+    }
+    uint64_t raw = 0u;
+    int64_t sval = 0;
+    int is_signed = eh_enc_signed(fmt) || eh_enc_uleb(fmt);
+    if (width == 0) {
+        if (fmt == 0x01u) {
+            if (read_uleb(p, end, pos, &raw) != 0 ||
+                raw > (uint64_t)INT64_MAX) {
+                return -1;
+            }
+            sval = (int64_t)raw;
+        } else {
+            if (read_sleb(p, end, pos, &sval) != 0) {
+                return -1;
+            }
+            raw = (uint64_t)sval;
+        }
+    } else {
+        if ((size_t)width > end - *pos) {
+            return -1;
+        }
+        for (int i = 0; i < width; i++) {
+            raw |= (uint64_t)p[*pos + (size_t)i] << (8u * (unsigned)i);
+        }
+        *pos += (size_t)width;
+        if (is_signed && width < 8) {
+            unsigned shift = (unsigned)(64 - 8 * width);
+            int64_t tmp = 0;
+            memcpy(&tmp, &raw, sizeof tmp);
+            tmp = (tmp << shift) >> shift;
+            sval = tmp;
+        } else if (is_signed) {
+            sval = (int64_t)raw;
+        } else {
+            if (raw > (uint64_t)INT64_MAX) {
+                return -1;
+            }
+            sval = (int64_t)raw;
+        }
+    }
+    (void)is_signed;
+    if (app == 0x10u) {
+        if ((sval > 0 && field_vaddr > INT64_MAX - sval) ||
+            (sval < 0 && field_vaddr < INT64_MIN - sval)) {
+            return -1;
+        }
+        *out = field_vaddr + sval;
+    } else {
+        *out = sval;
+    }
+    return 0;
+}
+
+static int eh_skip_encoded(const uint8_t *p, size_t end, size_t *pos,
+                           uint8_t enc)
+{
+    unsigned fmt = enc & 0x0fu;
+    if ((enc & 0x80u) != 0u && enc != 0xffu) {
+        return -1;
+    }
+    int width = eh_enc_width(fmt);
+    if (width < 0) {
+        return -1;
+    }
+    if (width == 0) {
+        uint64_t u = 0u;
+        int64_t sv = 0;
+        return fmt == 0x01u ? read_uleb(p, end, pos, &u)
+                            : read_sleb(p, end, pos, &sv);
+    }
+    if ((size_t)width > end - *pos) {
+        return -1;
+    }
+    *pos += (size_t)width;
+    return 0;
+}
+
+static int eh_parse_cie(const uint8_t *eh, size_t eh_len, size_t off,
+                        size_t end, EhCieInfo *out)
+{
+    size_t pos = off + 8u;
+    if (pos >= end) {
+        return -1;
+    }
+    unsigned version = eh[pos++];
+    if (version != 1u && version != 3u) {
+        return -1;
+    }
+    size_t aug_start = pos;
+    while (pos < end && eh[pos] != 0u) {
+        pos++;
+    }
+    if (pos >= end) {
+        return -1;
+    }
+    const char *aug = (const char *)(eh + aug_start);
+    size_t aug_len = pos - aug_start;
+    pos++; /* NUL */
+    if (aug_len > 0u && aug[0] != 'z') {
+        return -1;
+    }
+    for (size_t i = 1u; i < aug_len; i++) {
+        char c = aug[i];
+        if (c != 'R' && c != 'L' && c != 'P' && c != 'S') {
+            return -1;
+        }
+    }
+    uint64_t code_align = 0u;
+    int64_t data_align = 0;
+    if (read_uleb(eh, end, &pos, &code_align) != 0 ||
+        read_sleb(eh, end, &pos, &data_align) != 0) {
+        return -1;
+    }
+    if (pos >= end) {
+        return -1;
+    }
+    if (version == 1u) {
+        pos++; /* return address register: one byte */
+    } else {
+        uint64_t ra = 0u;
+        if (read_uleb(eh, end, &pos, &ra) != 0 || ra >= 64u) {
+            return -1;
+        }
+    }
+    uint8_t fde_enc = 0u; /* DW_EH_PE_absptr default */
+    if (aug_len > 0u) {
+        uint64_t alen = 0u;
+        if (read_uleb(eh, end, &pos, &alen) != 0 ||
+            (uint64_t)(end - pos) < alen) {
+            return -1;
+        }
+        size_t aug_end = pos + (size_t)alen;
+        for (size_t i = 1u; i < aug_len; i++) {
+            char c = aug[i];
+            if (c == 'R') {
+                if (pos >= aug_end) {
+                    return -1;
+                }
+                fde_enc = eh[pos++];
+                if (eh_enc_width(fde_enc & 0x0fu) < 0 ||
+                    (fde_enc & 0x80u) != 0u || fde_enc == 0xffu) {
+                    return -1;
+                }
+            } else if (c == 'L') {
+                if (pos >= aug_end) {
+                    return -1;
+                }
+                pos++;
+            } else if (c == 'P') {
+                if (pos >= aug_end) {
+                    return -1;
+                }
+                uint8_t penc = eh[pos++];
+                if (eh_skip_encoded(eh, aug_end, &pos, penc) != 0) {
+                    return -1;
+                }
+            } else if (c == 'S') {
+                /* signal frame marker: no augmentation bytes */
+            }
+        }
+        if (pos != aug_end) {
+            return -1;
+        }
+    }
+    (void)eh_len;
+    out->off = (uint64_t)off;
+    out->fde_enc = fde_enc;
+    return 0;
+}
+
 static int eh_hdr_entry_cmp(const void *a, const void *b)
 {
     const EhHdrEntry *ea = (const EhHdrEntry *)a;
@@ -2562,13 +2975,25 @@ static int eh_hdr_entry_cmp(const void *a, const void *b)
     return 0;
 }
 
-static int eh_s32_delta(uint64_t target, uint64_t base, uint32_t *out)
+static int eh_s32_delta(int64_t target, int64_t base, uint32_t *out)
 {
-    int64_t delta = (int64_t)(target - base);
-    if (delta < INT32_MIN || delta > INT32_MAX) {
+    if (target >= base) {
+        uint64_t d = (uint64_t)target - (uint64_t)base;
+        if (d > (uint64_t)INT32_MAX) {
+            return -1;
+        }
+        *out = (uint32_t)d;
+        return 0;
+    }
+    uint64_t d = (uint64_t)base - (uint64_t)target;
+    if (d > (uint64_t)INT32_MAX + 1u) {
         return -1;
     }
-    *out = (uint32_t)(int32_t)delta;
+    if (d == (uint64_t)INT32_MAX + 1u) {
+        *out = (uint32_t)INT32_MIN;
+        return 0;
+    }
+    *out = (uint32_t)(-(int32_t)d);
     return 0;
 }
 
@@ -2588,7 +3013,7 @@ int dwarf_eh_frame_hdr_build(const uint8_t *eh_frame, size_t eh_frame_len,
     EhHdrEntry *entries = NULL;
     size_t n_entries = 0u;
     size_t cap_entries = 0u;
-    uint64_t *cies = NULL;
+    EhCieInfo *cies = NULL;
     size_t n_cies = 0u;
     size_t cap_cies = 0u;
     int malformed = 0;
@@ -2602,19 +3027,13 @@ int dwarf_eh_frame_hdr_build(const uint8_t *eh_frame, size_t eh_frame_len,
             malformed = 1;
             break;
         }
+        size_t end = off + 4u + (size_t)length;
         uint32_t cie_id = read_u32_le(eh_frame + off + 4u);
         if (cie_id == 0u) {
-            /* CIE: verify the fixed version-1, empty-augmentation shape the
-             * FDE layout assumption depends on, then remember its offset. */
-            if (length < 9u || eh_frame[off + 8u] != 1u ||
-                eh_frame[off + 9u] != 0u) {
-                malformed = 1;
-                break;
-            }
             if (n_cies == cap_cies) {
                 size_t nc = cap_cies == 0u ? 4u : cap_cies * 2u;
-                uint64_t *grown =
-                    (uint64_t *)realloc(cies, nc * sizeof(uint64_t));
+                EhCieInfo *grown =
+                    (EhCieInfo *)realloc(cies, nc * sizeof(EhCieInfo));
                 if (grown == NULL) {
                     malformed = 1;
                     break;
@@ -2622,33 +3041,49 @@ int dwarf_eh_frame_hdr_build(const uint8_t *eh_frame, size_t eh_frame_len,
                 cies = grown;
                 cap_cies = nc;
             }
-            cies[n_cies++] = (uint64_t)off;
-        } else {
-            /* FDE: 4-byte CIE pointer + 8-byte initial_location + 8-byte
-             * address_range (target address size 8, augmentation none). */
-            if (length < 20u) {
+            if (eh_parse_cie(eh_frame, eh_frame_len, off, end,
+                             &cies[n_cies]) != 0) {
                 malformed = 1;
                 break;
             }
+            n_cies++;
+        } else {
             if (cie_id > off + 4u) {
                 malformed = 1;
                 break;
             }
             uint64_t cie_off = (uint64_t)(off + 4u) - (uint64_t)cie_id;
-            int found = 0;
+            const EhCieInfo *cie = NULL;
             for (size_t c = 0u; c < n_cies; c++) {
-                if (cies[c] == cie_off) {
-                    found = 1;
+                if (cies[c].off == cie_off) {
+                    cie = &cies[c];
                     break;
                 }
             }
-            if (!found) {
+            if (cie == NULL) {
                 malformed = 1;
                 break;
             }
-            uint64_t low = read_u64_le(eh_frame + off + 8u);
-            uint64_t range = read_u64_le(eh_frame + off + 16u);
-            if (range > 0u) {
+            size_t pos = off + 8u;
+            int64_t field_vaddr =
+                (int64_t)(eh_frame_vaddr + (uint64_t)(pos));
+            int64_t low = 0;
+            if (eh_read_encoded(eh_frame, end, &pos, cie->fde_enc,
+                                field_vaddr, &low) != 0) {
+                malformed = 1;
+                break;
+            }
+            /* The address-range field uses the same format with relative
+             * application bits cleared. */
+            uint8_t range_enc = (uint8_t)(cie->fde_enc & 0x0fu);
+            int64_t range = 0;
+            if (eh_read_encoded(eh_frame, end, &pos, range_enc, 0,
+                                &range) != 0 ||
+                range < 0) {
+                malformed = 1;
+                break;
+            }
+            if (range > 0) {
                 if (n_entries == cap_entries) {
                     size_t nc = cap_entries == 0u ? 8u : cap_entries * 2u;
                     EhHdrEntry *grown = (EhHdrEntry *)realloc(
@@ -2661,11 +3096,12 @@ int dwarf_eh_frame_hdr_build(const uint8_t *eh_frame, size_t eh_frame_len,
                     cap_entries = nc;
                 }
                 entries[n_entries].low = low;
-                entries[n_entries].fde_addr = eh_frame_vaddr + (uint64_t)off;
+                entries[n_entries].fde_addr =
+                    (int64_t)(eh_frame_vaddr + (uint64_t)off);
                 n_entries++;
             }
         }
-        off += 4u + (size_t)length;
+        off = end;
     }
     free(cies);
     if (malformed || n_entries > UINT32_MAX) {
@@ -2687,15 +3123,17 @@ int dwarf_eh_frame_hdr_build(const uint8_t *eh_frame, size_t eh_frame_len,
     }
     uint32_t rel_ptr = 0u;
     if (rc == 0 &&
-        eh_s32_delta(eh_frame_vaddr, hdr_vaddr + 4u, &rel_ptr) != 0) {
+        eh_s32_delta((int64_t)eh_frame_vaddr, (int64_t)hdr_vaddr + 4,
+                     &rel_ptr) != 0) {
         rc = -1;
     }
     if (rc == 0 && buf_u32(&hdr, rel_ptr) != 0) rc = -1;
     if (rc == 0 && buf_u32(&hdr, (uint32_t)n_entries) != 0) rc = -1;
     for (size_t i = 0u; rc == 0 && i < n_entries; i++) {
         uint32_t low_rel = 0u, fde_rel = 0u;
-        if (eh_s32_delta(entries[i].low, hdr_vaddr, &low_rel) != 0 ||
-            eh_s32_delta(entries[i].fde_addr, hdr_vaddr, &fde_rel) != 0) {
+        if (eh_s32_delta(entries[i].low, (int64_t)hdr_vaddr, &low_rel) != 0 ||
+            eh_s32_delta(entries[i].fde_addr, (int64_t)hdr_vaddr,
+                         &fde_rel) != 0) {
             rc = -1;
             break;
         }

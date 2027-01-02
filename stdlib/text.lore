@@ -8,8 +8,6 @@
 
 import std::encoding;
 
-extern "lang" fn str_len(s: str) -> usize;
-extern "lang" fn str_concat(a: str, b: str) -> str;
 
 /// Length of `s` in bytes.
 pub fn len(s: str) -> usize {
@@ -34,6 +32,27 @@ pub fn byte_at(s: str, idx: usize) -> u8 {
 /// Lexicographic byte-for-byte equality.
 pub fn eq(a: str, b: str) -> bool {
   return a == b;
+}
+
+/// Lexicographic comparison of the raw byte sequences of `a` and `b`.
+/// Returns `-1` when `a < b`, `0` when equal, and `1` when `a > b`, comparing
+/// bytes as unsigned values (`0..=255`) and shorter prefixes as smaller.
+pub fn compare(a: str, b: str) -> i32 {
+  usize na = str_len(a);
+  usize nb = str_len(b);
+  usize n = na;
+  if nb < n { n = nb; }
+  usize i = 0usize;
+  while i < n {
+    u8 ca = a[i];
+    u8 cb = b[i];
+    if ca < cb { return -1; }
+    if ca > cb { return 1; }
+    i = i + 1usize;
+  }
+  if na < nb { return -1; }
+  if na > nb { return 1; }
+  return 0;
 }
 
 /// True when `s` starts with `prefix`.
@@ -172,18 +191,31 @@ pub fn is_ascii_space(c: u8) -> bool {
 
 /// Copy `count` bytes starting at `start` into a new string. Out-of-range
 /// spans clamp to the bytes actually available (never traps).
+fn slice_build(s: str, start: usize, end: usize) -> str {
+  usize n = end - start;
+  if n == 0usize { return ""; }
+  if n <= 32usize {
+    str out = "";
+    usize i = start;
+    while i < end {
+      out = str_concat(out, encoding::byte_to_str(s[i]));
+      i = i + 1usize;
+    }
+    return out;
+  }
+  usize mid = start + n / 2usize;
+  str left = slice_build(s, start, mid);
+  str right = slice_build(s, mid, end);
+  return str_concat(left, right);
+}
+
 pub fn slice(s: str, start: usize, count: usize) -> str {
   usize n = str_len(s);
   if start >= n || count == 0usize { return ""; }
   usize end = start + count;
   if end > n { end = n; }
-  str out = "";
-  usize i = start;
-  while i < end {
-    out = str_concat(out, encoding::byte_to_str(s[i]));
-    i = i + 1usize;
-  }
-  return out;
+  if end <= start { return ""; }
+  return slice_build(s, start, end);
 }
 
 /// Copy bytes in `[start, end)`; bounds clamp and `end <= start` yields "".
@@ -259,4 +291,59 @@ pub fn field_at(s: str, sep: u8, index: usize) -> str {
     i = i + 1usize;
   }
   return "";
+}
+
+fn find_str_from(s: str, needle: str, start: usize) -> usize {
+  usize n = str_len(s);
+  usize m = str_len(needle);
+  if m == 0usize { return start; }
+  if start >= n || m > n - start { return n; }
+  usize i = start;
+  while i <= n - m {
+    if matches_at(s, needle, i) { return i; }
+    i = i + 1usize;
+  }
+  return n;
+}
+
+/// Replace every non-overlapping, left-to-right occurrence of `needle` in `s`
+/// with `replacement`. An empty `needle` returns `s` unchanged; replacement
+/// text is not rescanned.
+pub fn replace(s: str, needle: str, replacement: str) -> str {
+  usize n = str_len(s);
+  usize m = str_len(needle);
+  if m == 0usize { return s; }
+  str out = "";
+  usize i = 0usize;
+  while i < n {
+    usize at = find_str_from(s, needle, i);
+    if at == n {
+      out = str_concat(out, substr(s, i, n));
+      return out;
+    }
+    if at > i {
+      out = str_concat(out, substr(s, i, at));
+    }
+    out = str_concat(out, replacement);
+    i = at + m;
+  }
+  return out;
+}
+
+/// Replace every byte equal to `from` with the byte `to`.
+pub fn replace_byte(s: str, from: u8, to: u8) -> str {
+  if from == to { return s; }
+  usize n = str_len(s);
+  str out = "";
+  usize i = 0usize;
+  while i < n {
+    u8 c = s[i];
+    if c == from {
+      out = str_concat(out, encoding::byte_to_str(to));
+    } else {
+      out = str_concat(out, encoding::byte_to_str(c));
+    }
+    i = i + 1usize;
+  }
+  return out;
 }

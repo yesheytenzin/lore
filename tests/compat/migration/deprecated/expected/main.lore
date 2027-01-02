@@ -1,0 +1,5 @@
+import lib as dep;
+
+fn main() -> i32 {
+    return dep::new_api(41);
+}

@@ -1,0 +1,36 @@
+fn main() -> i32 {
+  i32 n = os_args_count();
+  if n != 2 {
+    return 9;
+  }
+  str p = os_arg(1);
+  if p != "/hello.txt" {
+    return 8;
+  }
+  if !os_file_exists(p) {
+    return 7;
+  }
+  if os_file_size(p) != 5i64 {
+    return 6;
+  }
+  str body = os_file_read(p);
+  if body != "hello" {
+    return 5;
+  }
+  if os_file_exists("/missing") {
+    return 4;
+  }
+  if os_file_size("/missing") >= 0i64 {
+    return 3;
+  }
+  if os_file_read("/missing") != "" {
+    return 2;
+  }
+  str a = encoding::byte_to_str(65u8);
+  if a != "A" {
+    return 1;
+  }
+  print_str(body);
+  print_nl();
+  return 0;
+}

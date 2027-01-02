@@ -164,6 +164,11 @@ void lang_own_render_human(FILE *out, const LangOwnResult *r, const char *src,
 
 #define LANG_OWN_MAX_TEMP 64u
 #define LANG_OWN_MAX_LOOP_ITERS 6
+#define OWN_MAX_FIELD_DEPTH 8u
+#define OWN_MAX_FIELD_NODES 64u
+#define OWN_PATH_ARRAY_FLAG 0x80000000u
+#define OWN_PATH_IS_ARRAY(seg) (((seg) & OWN_PATH_ARRAY_FLAG) != 0u)
+#define OWN_PATH_ARRAY_INDEX(seg) ((seg) & ~OWN_PATH_ARRAY_FLAG)
 
 typedef enum OriginKind {
   ORIGIN_NONE = 0,
@@ -227,6 +232,7 @@ typedef struct VarInfo {
   int view_mut;
   int is_mut_binding;
   int is_param;
+  int is_drop_self; /* synthetic exclusive-borrow receiver of a drop body */
   int is_pattern_binding; /* immutable arm payload binding */
   int scope_depth;
   int active;
@@ -244,6 +250,15 @@ typedef struct VState {
   int origin_kind;
   int origin_depth;
   uint32_t creation_off;
+  /* Per-field moved state for partial moves of struct/tuple fields.
+   * Bit indices are deterministic DFS pre-order field positions. */
+  uint64_t moved_fields_may;
+  uint64_t moved_fields_must;
+  /* A runtime-indexed array element move makes the specific moved element
+   * unknown statically; conservatively mark the aggregate until it is
+   * reassigned as a whole. */
+  unsigned char moved_dynamic_may;
+  unsigned char moved_dynamic_must;
 } VState;
 
 typedef struct State {
@@ -323,6 +338,7 @@ typedef struct Analysis {
   size_t n_temps;
   uint32_t cur_stmt_end;
   int executing_defer;
+  int mark_drop_self;
   int recursion_depth;
 } Analysis;
 
@@ -514,6 +530,18 @@ static const char *type_named_name(const LangType *t) {
   return t->path.parts[t->path.count - 1u];
 }
 
+static int type_is_box_named(const LangType *t) {
+  const char *nm = type_named_name(t);
+  return nm != NULL && strcmp(nm, "Box") == 0;
+}
+
+static int type_is_guard(const LangType *t) {
+  const char *nm = type_named_name(t);
+  return nm != NULL &&
+         (strcmp(nm, "MutexGuard") == 0 ||
+          strcmp(nm, "RwLockGuard") == 0);
+}
+
 static int type_is_linear_raw(const Analysis *a, const LangType *t) {
   if (t == NULL) {
     return 0;
@@ -521,8 +549,23 @@ static int type_is_linear_raw(const Analysis *a, const LangType *t) {
   if (t->is_view) {
     return 0;
   }
+  if (type_is_guard(t)) {
+    return 1;
+  }
   if (t->is_linear) {
     return 1;
+  }
+  if (lang_tuple_type_arity(t) > 0) {
+    LangType **elems = NULL;
+    size_t nelems = 0;
+    if (lang_tuple_type_elements(t, &elems, &nelems)) {
+      for (size_t i = 0; i < nelems; i++) {
+        if (type_is_linear_raw(a, elems[i])) {
+          return 1;
+        }
+      }
+    }
+    return 0;
   }
   if (t->kind == LANG_TYPE_ARRAY) {
     return type_is_linear_raw(a, t->elem);
@@ -559,8 +602,21 @@ static int type_is_copy_raw(const Analysis *a, const LangType *t) {
       type_named_name(t) != NULL && strcmp(type_named_name(t), "ptr") == 0) {
     return 1;
   }
-  if (t->is_linear) {
+  if (t->is_linear || type_is_guard(t)) {
     return 0;
+  }
+  if (lang_tuple_type_arity(t) > 0) {
+    LangType **elems = NULL;
+    size_t nelems = 0;
+    if (!lang_tuple_type_elements(t, &elems, &nelems)) {
+      return 0;
+    }
+    for (size_t i = 0; i < nelems; i++) {
+      if (!type_is_copy_raw(a, elems[i])) {
+        return 0;
+      }
+    }
+    return 1;
   }
   switch (t->kind) {
     case LANG_TYPE_VOID:
@@ -614,6 +670,18 @@ static int type_is_linear(const Analysis *a, const LangType *t) {
   if (type_is_linear_raw(a, t)) {
     return 1;
   }
+  if (lang_tuple_type_arity(t) > 0) {
+    LangType **elems = NULL;
+    size_t nelems = 0;
+    if (lang_tuple_type_elements(t, &elems, &nelems)) {
+      for (size_t i = 0; i < nelems; i++) {
+        if (type_is_linear(a, elems[i])) {
+          return 1;
+        }
+      }
+    }
+    return 0;
+  }
   if (t->kind == LANG_TYPE_ARRAY) {
     return type_is_linear(a, t->elem);
   }
@@ -625,6 +693,145 @@ static int type_is_copy(const Analysis *a, const LangType *t) {
     return 0;
   }
   return type_is_copy_raw(a, t);
+}
+
+static int own_type_equal(const LangType *a, const LangType *b) {
+  if (a == b) {
+    return 1;
+  }
+  if (a == NULL || b == NULL || a->kind != b->kind) {
+    return 0;
+  }
+  if (a->kind == LANG_TYPE_ARRAY) {
+    return a->array_len == b->array_len &&
+           own_type_equal(a->elem, b->elem);
+  }
+  if (lang_tuple_type_arity(a) > 0 || lang_tuple_type_arity(b) > 0) {
+    LangType **ae = NULL;
+    LangType **be = NULL;
+    size_t an = 0;
+    size_t bn = 0;
+    if (!lang_tuple_type_elements(a, &ae, &an) ||
+        !lang_tuple_type_elements(b, &be, &bn) || an != bn) {
+      return 0;
+    }
+    for (size_t i = 0; i < an; i++) {
+      if (!own_type_equal(ae[i], be[i])) {
+        return 0;
+      }
+    }
+    return 1;
+  }
+  if (a->kind != LANG_TYPE_NAMED) {
+    return 1;
+  }
+  if (a->n_generic_args != b->n_generic_args) {
+    return 0;
+  }
+  const char *an = a->path.count > 0 ? a->path.parts[a->path.count - 1u]
+                                     : NULL;
+  const char *bn = b->path.count > 0 ? b->path.parts[b->path.count - 1u]
+                                     : NULL;
+  if (an == NULL || bn == NULL || strcmp(an, bn) != 0) {
+    return 0;
+  }
+  for (size_t i = 0; i < a->n_generic_args; i++) {
+    if (!own_type_equal(a->generic_args[i], b->generic_args[i])) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+static int own_type_has_drop(const Analysis *a, const LangType *t) {
+  if (a == NULL || a->mod == NULL || t == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < a->mod->n_items; i++) {
+    const LangItem *it = a->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_DROP ||
+        it->as.drop_decl.type == NULL) {
+      continue;
+    }
+    if (own_type_equal(it->as.drop_decl.type, t)) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+static int own_type_needs_drop(const Analysis *a, const LangType *t,
+                               unsigned depth);
+
+static int own_item_needs_drop(const Analysis *a, const LangItem *it,
+                               unsigned depth) {
+  if (a == NULL || it == NULL || depth > 64u) {
+    return 0;
+  }
+  if (it->kind == LANG_ITEM_TYPE) {
+    return own_type_needs_drop(a, it->as.type_decl.type, depth + 1u);
+  }
+  if (it->kind == LANG_ITEM_STRUCT) {
+    for (size_t f = 0; f < it->as.struct_decl.n_fields; f++) {
+      if (own_type_needs_drop(a, it->as.struct_decl.fields[f].type,
+                              depth + 1u)) {
+        return 1;
+      }
+    }
+  } else if (it->kind == LANG_ITEM_ENUM) {
+    for (size_t v = 0; v < it->as.enum_decl.n_variants; v++) {
+      const LangVariant *var = &it->as.enum_decl.variants[v];
+      for (size_t p = 0; p < var->n_payload; p++) {
+        if (own_type_needs_drop(a, var->payload[p], depth + 1u)) {
+          return 1;
+        }
+      }
+    }
+  }
+  return 0;
+}
+
+static int own_type_needs_drop(const Analysis *a, const LangType *t,
+                               unsigned depth) {
+  if (a == NULL || a->mod == NULL || t == NULL || depth > 64u) {
+    return 0;
+  }
+  if (own_type_has_drop(a, t)) {
+    return 1;
+  }
+  if (lang_tuple_type_arity(t) > 0) {
+    LangType **elems = NULL;
+    size_t nelems = 0;
+    if (lang_tuple_type_elements(t, &elems, &nelems)) {
+      for (size_t i = 0; i < nelems; i++) {
+        if (own_type_needs_drop(a, elems[i], depth + 1u)) {
+          return 1;
+        }
+      }
+    }
+    return 0;
+  }
+  if (t->kind == LANG_TYPE_ARRAY) {
+    return own_type_needs_drop(a, t->elem, depth + 1u);
+  }
+  if (t->kind != LANG_TYPE_NAMED) {
+    return 0;
+  }
+  const char *name = type_named_name(t);
+  if (name == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < a->mod->n_items; i++) {
+    const LangItem *it = a->mod->items[i];
+    if (it == NULL || it->name == NULL || strcmp(it->name, name) != 0) {
+      continue;
+    }
+    if (it->kind == LANG_ITEM_STRUCT || it->kind == LANG_ITEM_ENUM ||
+        it->kind == LANG_ITEM_TYPE) {
+      return own_item_needs_drop(a, it, depth + 1u);
+    }
+  }
+  return 0;
 }
 
 static void build_type_table(Analysis *a) {
@@ -733,6 +940,9 @@ static void build_type_table(Analysis *a) {
             }
           }
         }
+      }
+      if (cp && own_item_needs_drop(a, it, 0u)) {
+        cp = 0;
       }
       if (cp) {
         ti->copy = 1;
@@ -947,6 +1157,11 @@ static void pre_expr(UsePass *u, const LangExpr *e) {
         pre_expr(u, e->as.array.elems[i]);
       }
       return;
+    case LANG_EXPR_TUPLE:
+      for (size_t i = 0; i < e->as.tuple.count; i++) {
+        pre_expr(u, e->as.tuple.elems[i]);
+      }
+      return;
     case LANG_EXPR_BLOCK:
       pre_block(u, e->as.block.block);
       return;
@@ -961,7 +1176,11 @@ static void pre_expr(UsePass *u, const LangExpr *e) {
       pre_expr(u, e->as.coalesce.rhs);
       return;
     case LANG_EXPR_SPAWN:
+      pre_expr(u, e->as.spawn.delay);
       pre_expr(u, e->as.spawn.call);
+      return;
+    case LANG_EXPR_TIMER:
+      pre_expr(u, e->as.timer.call);
       return;
   }
 }
@@ -986,10 +1205,8 @@ static void use_push_pattern(UsePass *u, const LangPattern *pat) {
     use_push(u, pat->name, pat->span.offset);
     return;
   }
-  if (pat->kind == LANG_PAT_PATH) {
-    for (size_t i = 0; i < pat->n_subpatterns; i++) {
-      use_push_pattern(u, &pat->subpatterns[i]);
-    }
+  for (size_t i = 0; i < pat->n_subpatterns; i++) {
+    use_push_pattern(u, &pat->subpatterns[i]);
   }
 }
 
@@ -1163,6 +1380,12 @@ static void state_merge_into(State *dst, State *other, size_t boundary) {
     r->init_must = (unsigned char)(old_iM && b->init_must);
     r->moved_may = (unsigned char)(old_mm || b->moved_may);
     r->moved_must = (unsigned char)(old_mM && b->moved_must);
+    r->moved_fields_may = r->moved_fields_may | b->moved_fields_may;
+    r->moved_fields_must = r->moved_fields_must & b->moved_fields_must;
+    r->moved_dynamic_may = (unsigned char)(r->moved_dynamic_may ||
+                                           b->moved_dynamic_may);
+    r->moved_dynamic_must = (unsigned char)(r->moved_dynamic_must &&
+                                            b->moved_dynamic_must);
     if (old_ho && b->has_origin && old_oid == b->origin_id &&
         old_ok == b->origin_kind) {
       r->has_origin = 1;
@@ -1189,7 +1412,11 @@ static int state_equal_prefix(const State *a, const State *b, size_t boundary) {
       return 0;
     }
     if (x->init_may != y->init_may || x->init_must != y->init_must ||
-        x->moved_may != y->moved_may || x->moved_must != y->moved_must) {
+        x->moved_may != y->moved_may || x->moved_must != y->moved_must ||
+        x->moved_fields_may != y->moved_fields_may ||
+        x->moved_fields_must != y->moved_fields_must ||
+        x->moved_dynamic_may != y->moved_dynamic_may ||
+        x->moved_dynamic_must != y->moved_dynamic_must) {
       return 0;
     }
   }
@@ -1344,6 +1571,9 @@ static LangType *expr_static_type(Analysis *a, const LangExpr *e) {
   if (e == NULL) {
     return NULL;
   }
+  if (e->type != NULL) {
+    return e->type;
+  }
   if (e->kind == LANG_EXPR_IDENT) {
     VarInfo *v = lookup_var(a, e->as.ident.name);
     return v != NULL ? v->type : NULL;
@@ -1386,6 +1616,39 @@ static void pattern_bindings(Analysis *a, State *st, const LangPattern *pat,
         vs->has_origin = 1;
         vs->origin_kind = ORIGIN_UNKNOWN;
       }
+    }
+    return;
+  }
+  if (pat->kind == LANG_PAT_TUPLE) {
+    LangType **elems = NULL;
+    size_t nelems = 0;
+    if (type == NULL || !lang_tuple_type_elements(type, &elems, &nelems)) {
+      return;
+    }
+    for (size_t i = 0; i < pat->n_subpatterns && i < nelems; i++) {
+      pattern_bindings(a, st, &pat->subpatterns[i], elems[i]);
+    }
+    return;
+  }
+  if (pat->kind == LANG_PAT_STRUCT) {
+    const char *tn = type_named_name(type);
+    if (tn == NULL) {
+      return;
+    }
+    for (size_t i = 0; i < a->n_types; i++) {
+      const LangItem *it = a->types[i].item;
+      if (it == NULL || a->types[i].name == NULL ||
+          strcmp(a->types[i].name, tn) != 0 ||
+          it->kind != LANG_ITEM_STRUCT) {
+        continue;
+      }
+      for (size_t f = 0; f < pat->n_subpatterns &&
+                         f < it->as.struct_decl.n_fields;
+           f++) {
+        pattern_bindings(a, st, &pat->subpatterns[f],
+                         (LangType *)it->as.struct_decl.fields[f].type);
+      }
+      return;
     }
     return;
   }
@@ -1529,6 +1792,20 @@ static ExprInfo analyze_expr(Analysis *a, State *st, const LangExpr *e);
 static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
                                    int suppress_temp);
 static ExprInfo consume_operand(Analysis *a, State *st, const LangExpr *e);
+static const LangType *own_expr_static_type(Analysis *a, const LangExpr *e);
+static int own_type_field_index(const Analysis *a, const LangType *base,
+                                const char *name, uint32_t *out_idx,
+                                const LangType **out_type);
+static int own_collect_field_path(Analysis *a, const LangExpr *raw,
+                                  VarInfo **out_v, uint32_t *out_path,
+                                  uint32_t *out_len, int *out_has_index,
+                                  const LangType **out_leaf);
+static int own_field_masks(const Analysis *a, const LangType *root_type,
+                           const uint32_t *path, uint32_t len,
+                           uint64_t *out_bit, uint64_t *out_anc,
+                           uint64_t *out_sub, const LangType **out_type);
+static int own_path_has_own_drop(const Analysis *a, const LangType *root,
+                                 uint32_t *path, uint32_t len);
 static void consume_var(Analysis *a, State *st, VarInfo *v, LangSpan span);
 static ExprInfo info_from_var(Analysis *a, State *st, VarInfo *v);
 static void analyze_stmt_into(Analysis *a, State *st, const LangStmt *stm,
@@ -1572,6 +1849,14 @@ static int check_uninit_moved_read(Analysis *a, State *st, VarInfo *v,
     diag_at(a, "E0301", span,
             vs->moved_must ? "use of moved value '%s'"
                            : "use of possibly-moved value '%s'",
+            v->name);
+    return 1;
+  }
+  if (vs->moved_fields_may || vs->moved_dynamic_may) {
+    diag_at(a, "E0301", span,
+            (vs->moved_fields_must || vs->moved_dynamic_must)
+                ? "use of partially-moved value '%s'"
+                : "use of possibly partially-moved value '%s'",
             v->name);
     return 1;
   }
@@ -1640,6 +1925,158 @@ static ExprInfo consume_operand(Analysis *a, State *st, const LangExpr *e) {
     return info;
   }
   if (e->kind == LANG_EXPR_FIELD || e->kind == LANG_EXPR_INDEX) {
+    VarInfo *rv = NULL;
+    uint32_t path[OWN_MAX_FIELD_DEPTH];
+    uint32_t plen = 0;
+    int has_index = 0;
+    const LangType *leaf = NULL;
+    int local = own_collect_field_path(a, e, &rv, path, &plen, &has_index,
+                                       &leaf);
+    if (local && rv != NULL) {
+      VState *vs = state_get(st, rv->id);
+      int root_drop = own_type_needs_drop(a, rv->type, 0u);
+      int leaf_drop = leaf != NULL && own_type_needs_drop(a, leaf, 0u);
+      if (!root_drop && local && rv != NULL) {
+        (void)analyze_expr_flags(a, st, e, 0);
+        return info;
+      }
+      if (has_index) {
+        const LangExpr *base = e->kind == LANG_EXPR_FIELD
+                                   ? e->as.field.base
+                                   : e->as.index.base;
+        if (root_drop || leaf_drop) {
+          if (rv->is_view) {
+            diag_at(a, "E0200", e->span,
+                    "moving an array element through a view is not "
+                    "supported");
+            return info;
+          }
+          if (rv->is_linear) {
+            diag_at(a, "E0200", e->span,
+                    "partial move of linear aggregate '%s' is not supported",
+                    rv->name);
+            return info;
+          }
+          if (vs == NULL) {
+            return info;
+          }
+          if (vs->moved_may) {
+            diag_at(a, "E0301", e->span,
+                    vs->moved_must ? "use of moved value '%s'"
+                                   : "use of possibly-moved value '%s'",
+                    rv->name);
+            return info;
+          }
+          if (!vs->init_must) {
+            diag_at(a, "E0306", e->span,
+                    vs->init_may
+                        ? "use of possibly-uninitialized value '%s'"
+                        : "use of uninitialized value '%s'",
+                    rv->name);
+            return info;
+          }
+          check_mutate_conflict(a, st, rv, e->span.offset, e->span,
+                                "cannot move");
+          (void)analyze_expr(a, st, base);
+          if (e->kind == LANG_EXPR_INDEX) {
+            (void)analyze_expr(a, st, e->as.index.index);
+          }
+          vs->moved_dynamic_may = 1;
+          vs->moved_dynamic_must = 1;
+          info = info_from_var(a, st, rv);
+          return info;
+        }
+        (void)analyze_expr(a, st, base);
+        if (vs != NULL) {
+          info = info_from_var(a, st, rv);
+          consume_var(a, st, rv, e->span);
+        }
+        return info;
+      }
+      if (root_drop && plen > 0) {
+        if (own_path_has_own_drop(a, rv->type, path, plen)) {
+          diag_at(a, "E0200", e->span,
+                  "partial move from drop-typed value '%s' with its own drop "
+                  "body is not supported; move the whole value",
+                  rv->name);
+          return info;
+        }
+        if (rv->is_linear) {
+          diag_at(a, "E0200", e->span,
+                  "partial move of linear aggregate '%s' is not supported",
+                  rv->name);
+          return info;
+        }
+        uint64_t bit = 0, anc = 0, sub = 0;
+        const LangType *lty = NULL;
+        int mrc = own_field_masks(a, rv->type, path, plen, &bit, &anc, &sub,
+                                  &lty);
+        if (mrc < 0) {
+          diag_at(a, "E0200", e->span,
+                  "aggregate '%s' has too many nested fields for partial "
+                  "move tracking",
+                  rv->name);
+          return info;
+        }
+        if (mrc == 0) {
+          if (leaf_drop) {
+            diag_at(a, "E0200", e->span,
+                    "unsupported partial move path on drop-typed value '%s'",
+                    rv->name);
+            return info;
+          }
+          (void)analyze_expr_flags(a, st, e, 0);
+          return info;
+        }
+        if (vs == NULL) {
+          return info;
+        }
+        if (vs->moved_may) {
+          diag_at(a, "E0301", e->span,
+                  vs->moved_must
+                      ? "use of moved value '%s'"
+                      : "use of possibly-moved value '%s'",
+                  rv->name);
+          return info;
+        }
+        if (!vs->init_must) {
+          diag_at(a, "E0306", e->span,
+                  vs->init_may
+                      ? "use of possibly-uninitialized value '%s'"
+                      : "use of uninitialized value '%s'",
+                  rv->name);
+          return info;
+        }
+        if (vs->moved_dynamic_may) {
+          diag_at(a, "E0301", e->span,
+                  "use of partially-moved array '%s'", rv->name);
+          return info;
+        }
+        if (vs->moved_fields_may & (anc | sub)) {
+          diag_at(a, "E0301", e->span,
+                  "use of moved field of '%s'", rv->name);
+          return info;
+        }
+        if (leaf != NULL && type_is_copy(a, leaf) && !type_is_linear(a, leaf)) {
+          check_read_conflict(a, st, rv, e->span.offset, e->span,
+                              "cannot read");
+          info = info_from_var(a, st, rv);
+          return info;
+        }
+        check_mutate_conflict(a, st, rv, e->span.offset, e->span,
+                              "cannot move");
+        vs->moved_fields_may |= bit;
+        vs->moved_fields_must |= bit;
+        info = info_from_var(a, st, rv);
+        return info;
+      }
+    }
+    if (leaf != NULL && own_type_needs_drop(a, leaf, 0u) && !local) {
+      diag_at(a, "E0200", e->span,
+              "cannot partially move a drop-typed field from a temporary or "
+              "non-local aggregate; bind it to a local first");
+      return info;
+    }
     const LangExpr *base = e->kind == LANG_EXPR_FIELD ? e->as.field.base
                                                       : e->as.index.base;
     if (e->kind == LANG_EXPR_INDEX) {
@@ -1681,6 +2118,18 @@ static void consume_var(Analysis *a, State *st, VarInfo *v, LangSpan span) {
   if (vs == NULL) {
     return;
   }
+  if (type_is_guard(v->type)) {
+    diag_at(a, "E0307", span,
+            "linear guard '%s' cannot be moved or discarded; consume with "
+            "mutex_guard_unlock/rwlock_guard_unlock or let scope drop it",
+            v->name);
+    return;
+  }
+  if (v->is_drop_self) {
+    diag_at(a, "E0200", span,
+            "cannot move the drop receiver 'self'");
+    return;
+  }
   if (v->is_view) {
     if (vs->moved_may) {
       diag_at(a, "E0301", span,
@@ -1700,17 +2149,21 @@ static void consume_var(Analysis *a, State *st, VarInfo *v, LangSpan span) {
     vs->moved_must = 1;
     return;
   }
-  if (vs->moved_may) {
+  if (vs->moved_may || vs->moved_fields_may || vs->moved_dynamic_may) {
+    int partial = vs->moved_fields_may || vs->moved_dynamic_may;
     if (v->is_linear) {
       diag_at(a, "E0304", span,
-              vs->moved_must
+              (vs->moved_must && !partial)
                   ? "linear value '%s' is consumed more than once"
                   : "linear value '%s' may already have been consumed",
               v->name);
     } else {
       diag_at(a, "E0301", span,
-              vs->moved_must ? "use of moved value '%s'"
-                             : "use of possibly-moved value '%s'",
+              (vs->moved_must && !partial)
+                  ? "use of moved value '%s'"
+                  : (partial
+                         ? "use of partially-moved value '%s'"
+                         : "use of possibly-moved value '%s'"),
               v->name);
     }
     return;
@@ -1855,48 +2308,114 @@ static ExprInfo check_borrow_operand(Analysis *a, State *st,
     return info;
   }
   if (op->kind == LANG_EXPR_UNARY && op->as.unary.op == LANG_UN_DEREF) {
-    ExprInfo oi = analyze_expr(a, st, op->as.unary.operand);
-    if (oi.is_view) {
-      if (oi.origin_id >= 0) {
-        if (is_mut) {
-          const VarInfo *w =
-              find_view_conflict(a, st, oi.origin_id, point, 0, -1);
-          if (w != NULL) {
-            diag_at(a, "E0302", span,
-                    "cannot create mutable borrow while borrowed by view '%s'",
-                    w->name != NULL ? w->name : "?");
-          } else {
-            const TempLoan *t = find_temp_conflict(a, oi.origin_id, point, 0);
-            if (t != NULL) {
+    const LangExpr *boxop = op->as.unary.operand;
+    const LangType *bot = own_expr_static_type(a, boxop);
+    if (bot != NULL && bot->is_view) {
+      ExprInfo oi = analyze_expr(a, st, boxop);
+      if (oi.is_view) {
+        if (oi.origin_id >= 0) {
+          if (is_mut) {
+            const VarInfo *w =
+                find_view_conflict(a, st, oi.origin_id, point, 0, -1);
+            if (w != NULL) {
               diag_at(a, "E0302", span,
-                      "cannot create mutable borrow while borrowed");
+                      "cannot create mutable borrow while borrowed by view '%s'",
+                      w->name != NULL ? w->name : "?");
+            } else {
+              const TempLoan *t = find_temp_conflict(a, oi.origin_id, point, 0);
+              if (t != NULL) {
+                diag_at(a, "E0302", span,
+                        "cannot create mutable borrow while borrowed");
+              }
+            }
+          } else {
+            const VarInfo *w =
+                find_view_conflict(a, st, oi.origin_id, point, 1, -1);
+            if (w != NULL) {
+              diag_at(a, "E0302", span,
+                      "cannot borrow while mutably borrowed by view '%s'",
+                      w->name != NULL ? w->name : "?");
+            } else {
+              const TempLoan *t = find_temp_conflict(a, oi.origin_id, point, 1);
+              if (t != NULL) {
+                diag_at(a, "E0302", span,
+                        "cannot borrow while mutably borrowed");
+              }
             }
           }
-        } else {
-          const VarInfo *w =
-              find_view_conflict(a, st, oi.origin_id, point, 1, -1);
-          if (w != NULL) {
-            diag_at(a, "E0302", span,
-                    "cannot borrow while mutably borrowed by view '%s'",
-                    w->name != NULL ? w->name : "?");
-          } else {
-            const TempLoan *t = find_temp_conflict(a, oi.origin_id, point, 1);
-            if (t != NULL) {
-              diag_at(a, "E0302", span,
-                      "cannot borrow while mutably borrowed");
-            }
+          if (!suppress_temp) {
+            add_temp_loan(a, oi.origin_id, is_mut, "?");
           }
         }
-        if (!suppress_temp) {
-          add_temp_loan(a, oi.origin_id, is_mut, "?");
+        info.is_view = 1;
+        info.view_mut = is_mut ? 1 : 0;
+        info.origin_id = oi.origin_id;
+        info.origin_kind = oi.origin_kind;
+        info.origin_depth = oi.origin_depth;
+      }
+      return info;
+    }
+    if (bot != NULL && type_is_box_named(bot)) {
+      /* Borrowing `*box` borrows the owning Box binding: moving or freeing
+       * the Box while the view is live is a borrow conflict. */
+      (void)analyze_expr(a, st, boxop);
+      const LangExpr *root = boxop;
+      while (root != NULL &&
+             (root->kind == LANG_EXPR_FIELD || root->kind == LANG_EXPR_INDEX)) {
+        root = root->kind == LANG_EXPR_FIELD ? root->as.field.base
+                                             : root->as.index.base;
+      }
+      if (root != NULL && root->kind == LANG_EXPR_IDENT) {
+        VarInfo *v = lookup_var(a, root->as.ident.name);
+        if (v != NULL) {
+          if (is_mut) {
+            const VarInfo *w =
+                find_view_conflict(a, st, v->id, point, 0, -1);
+            if (w != NULL) {
+              diag_at(a, "E0302", span,
+                      "cannot create mutable borrow of '%s' while borrowed by "
+                      "view '%s'", v->name,
+                      w->name != NULL ? w->name : "?");
+            }
+            const TempLoan *t = find_temp_conflict(a, v->id, point, 0);
+            if (t != NULL) {
+              diag_at(a, "E0302", span,
+                      "cannot create mutable borrow of '%s' while borrowed",
+                      v->name);
+            }
+          } else {
+            const VarInfo *w =
+                find_view_conflict(a, st, v->id, point, 1, -1);
+            if (w != NULL) {
+              diag_at(a, "E0302", span,
+                      "cannot borrow '%s' while mutably borrowed by view '%s'",
+                      v->name, w->name != NULL ? w->name : "?");
+            }
+            const TempLoan *t = find_temp_conflict(a, v->id, point, 1);
+            if (t != NULL) {
+              diag_at(a, "E0302", span,
+                      "cannot borrow '%s' while mutably borrowed", v->name);
+            }
+          }
+          if (!suppress_temp) {
+            add_temp_loan(a, v->id, is_mut, v->name);
+          }
+          info.is_view = 1;
+          info.view_mut = is_mut;
+          info.origin_id = v->id;
+          info.origin_kind = v->is_param ? ORIGIN_PARAM : ORIGIN_LOCAL;
+          info.origin_depth = v->scope_depth;
+          return info;
         }
       }
       info.is_view = 1;
-      info.view_mut = is_mut ? 1 : 0;
-      info.origin_id = oi.origin_id;
-      info.origin_kind = oi.origin_kind;
-      info.origin_depth = oi.origin_depth;
+      info.view_mut = is_mut;
+      info.origin_id = -1;
+      info.origin_kind = ORIGIN_LOCAL;
+      info.origin_depth = a->depth;
+      return info;
     }
+    (void)analyze_expr(a, st, boxop);
     return info;
   }
   /* Find the root place expression.
@@ -1967,7 +2486,46 @@ static ExprInfo check_borrow_operand(Analysis *a, State *st,
       info.origin_depth = vi.origin_depth;
       return info;
     }
-    if (check_uninit_moved_read(a, st, v, root->span)) {
+    VarInfo *pv = NULL;
+    uint32_t ppath[OWN_MAX_FIELD_DEPTH];
+    uint32_t plen = 0;
+    int phas_index = 0;
+    (void)own_collect_field_path(a, op, &pv, ppath, &plen, &phas_index,
+                                 NULL);
+    if (pv == v && plen > 0 && !phas_index && !v->is_view &&
+        own_type_needs_drop(a, v->type, 0u)) {
+      VState *pvs = state_get(st, v->id);
+      if (pvs != NULL) {
+        if (pvs->moved_may) {
+          diag_at(a, "E0301", span,
+                  pvs->moved_must ? "use of moved value '%s'"
+                                  : "use of possibly-moved value '%s'",
+                  v->name);
+          return info;
+        }
+        if (!pvs->init_must) {
+          diag_at(a, "E0306", span,
+                  pvs->init_may
+                      ? "use of possibly-uninitialized value '%s'"
+                      : "use of uninitialized value '%s'",
+                  v->name);
+          return info;
+        }
+        uint64_t bit = 0, anc = 0, sub = 0;
+        int mrc = own_field_masks(a, v->type, ppath, plen, &bit, &anc, &sub,
+                                  NULL);
+        if (mrc < 0) {
+          diag_at(a, "E0200", span,
+                  "aggregate '%s' has too many nested fields for partial move "
+                  "tracking", v->name);
+          return info;
+        }
+        if (mrc > 0 && (pvs->moved_fields_may & (anc | sub))) {
+          diag_at(a, "E0301", span, "use of moved field of '%s'", v->name);
+          return info;
+        }
+      }
+    } else if (check_uninit_moved_read(a, st, v, root->span)) {
       return info;
     }
     if (is_mut) {
@@ -2013,7 +2571,12 @@ static ExprInfo check_borrow_operand(Analysis *a, State *st,
     info.is_view = 1;
     info.view_mut = is_mut;
     info.origin_id = v->id;
-    info.origin_kind = v->is_param ? ORIGIN_PARAM : ORIGIN_LOCAL;
+    /* A by-value parameter's storage lives in this call frame; only a
+     * heap-indirected parameter or an explicit view parameter may outlive
+     * the return. */
+    info.origin_kind = v->is_param && type_is_box_named(v->type)
+                           ? ORIGIN_PARAM
+                           : ORIGIN_LOCAL;
     info.origin_depth = v->scope_depth;
     if (!suppress_temp) {
       add_temp_loan(a, v->id, is_mut, v->name);
@@ -2045,6 +2608,820 @@ static void analyze_mut_borrow(Analysis *a, State *st, const LangExpr *e) {
   (void)check_borrow_operand(a, st, op, e->span, e->span.offset, 1, 0);
 }
 
+/* ------------------------------------------------------------------ */
+/* Method receiver ownership rules                                    */
+/* ------------------------------------------------------------------ */
+
+static int own_type_field_index(const Analysis *a, const LangType *base,
+                                const char *name, uint32_t *out_idx,
+                                const LangType **out_type);
+
+static const LangType *own_expr_static_type(Analysis *a, const LangExpr *e) {
+  if (a == NULL || e == NULL) {
+    return NULL;
+  }
+  if (e->type != NULL) {
+    return e->type;
+  }
+  switch (e->kind) {
+    case LANG_EXPR_IDENT: {
+      VarInfo *v = lookup_var(a, e->as.ident.name);
+      return v != NULL ? v->type : NULL;
+    }
+    case LANG_EXPR_FIELD: {
+      const LangType *bt = own_expr_static_type(a, e->as.field.base);
+      const LangType *ft = NULL;
+      if (own_type_field_index(a, bt, e->as.field.field, NULL, &ft)) {
+        return ft;
+      }
+      const char *tn = type_named_name(bt);
+      if (tn == NULL || e->as.field.field == NULL) {
+        return NULL;
+      }
+      for (size_t i = 0; i < a->n_types; i++) {
+        const LangItem *it = a->types[i].item;
+        if (it == NULL || a->types[i].name == NULL ||
+            strcmp(a->types[i].name, tn) != 0 ||
+            it->kind != LANG_ITEM_STRUCT) {
+          continue;
+        }
+        for (size_t f = 0; f < it->as.struct_decl.n_fields; f++) {
+          if (it->as.struct_decl.fields[f].name != NULL &&
+              strcmp(it->as.struct_decl.fields[f].name,
+                     e->as.field.field) == 0) {
+            return it->as.struct_decl.fields[f].type;
+          }
+        }
+      }
+      return NULL;
+    }
+    case LANG_EXPR_INDEX: {
+      const LangType *bt = own_expr_static_type(a, e->as.index.base);
+      if (bt != NULL && bt->kind == LANG_TYPE_ARRAY) {
+        return bt->elem;
+      }
+      return NULL;
+    }
+    case LANG_EXPR_CAST:
+      return e->as.cast.type;
+    default:
+      return NULL;
+  }
+}
+
+typedef struct OwnFieldNode {
+  uint32_t path[OWN_MAX_FIELD_DEPTH];
+  uint32_t len;
+  uint32_t bit;
+  const LangType *type;
+} OwnFieldNode;
+
+typedef struct OwnFieldTable {
+  OwnFieldNode nodes[OWN_MAX_FIELD_NODES];
+  size_t n;
+  int overflow;
+} OwnFieldTable;
+
+/* Return the ordered fields of a struct or tuple type. For tuples the field
+ * names are the decimal element indices. */
+static int own_type_fields(const Analysis *a, const LangType *t,
+                           LangType ***out_fields, const char ***out_names,
+                           size_t *out_n) {
+  if (out_fields != NULL) {
+    *out_fields = NULL;
+  }
+  if (out_names != NULL) {
+    *out_names = NULL;
+  }
+  if (out_n != NULL) {
+    *out_n = 0;
+  }
+  if (a == NULL || t == NULL) {
+    return 0;
+  }
+  if (lang_tuple_type_arity(t) > 0) {
+    LangType **elems = NULL;
+    size_t n = 0;
+    if (lang_tuple_type_elements(t, &elems, &n)) {
+      if (out_fields != NULL) {
+        *out_fields = elems;
+      }
+      if (out_n != NULL) {
+        *out_n = n;
+      }
+      return n > 0;
+    }
+  }
+  if (t->kind != LANG_TYPE_NAMED) {
+    return 0;
+  }
+  const char *name = type_named_name(t);
+  if (name == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < a->mod->n_items; i++) {
+    LangItem *it = a->mod->items[i];
+    if (it == NULL || it->name == NULL || it->kind != LANG_ITEM_STRUCT ||
+        strcmp(it->name, name) != 0) {
+      continue;
+    }
+    size_t n = it->as.struct_decl.n_fields;
+    LangType **fields =
+        (LangType **)calloc(n == 0 ? 1u : n, sizeof(LangType *));
+    const char **names =
+        (const char **)calloc(n == 0 ? 1u : n, sizeof(const char *));
+    if (fields == NULL || names == NULL) {
+      free(fields);
+      free(names);
+      return 0;
+    }
+    for (size_t f = 0; f < n; f++) {
+      fields[f] = it->as.struct_decl.fields[f].type;
+      names[f] = it->as.struct_decl.fields[f].name;
+    }
+    if (out_fields != NULL) {
+      *out_fields = fields;
+    } else {
+      free(fields);
+    }
+    if (out_names != NULL) {
+      *out_names = names;
+    } else {
+      free(names);
+    }
+    if (out_n != NULL) {
+      *out_n = n;
+    }
+    return 1;
+  }
+  return 0;
+}
+
+static void own_type_fields_free(const LangType *t, LangType **fields,
+                                 const char **names) {
+  if (lang_tuple_type_arity(t) > 0) {
+    return;
+  }
+  free(fields);
+  free(names);
+}
+
+static int own_type_field_index(const Analysis *a, const LangType *base,
+                                const char *name, uint32_t *out_idx,
+                                const LangType **out_type) {
+  if (base == NULL || name == NULL || name[0] == '\0') {
+    return 0;
+  }
+  if (lang_tuple_type_arity(base) > 0) {
+    LangType **elems = NULL;
+    size_t n = 0;
+    if (!lang_tuple_type_elements(base, &elems, &n)) {
+      return 0;
+    }
+    char *end = NULL;
+    unsigned long idx = strtoul(name, &end, 10);
+    if (end == name || end == NULL || *end != '\0' || idx >= n) {
+      return 0;
+    }
+    if (out_idx != NULL) {
+      *out_idx = (uint32_t)idx;
+    }
+    if (out_type != NULL) {
+      *out_type = elems[idx];
+    }
+    return 1;
+  }
+  LangType **fields = NULL;
+  const char **names = NULL;
+  size_t n = 0;
+  if (!own_type_fields(a, base, &fields, &names, &n)) {
+    return 0;
+  }
+  int found = 0;
+  for (size_t i = 0; i < n; i++) {
+    if (names[i] != NULL && strcmp(names[i], name) == 0) {
+      if (out_idx != NULL) {
+        *out_idx = (uint32_t)i;
+      }
+      if (out_type != NULL) {
+        *out_type = fields[i];
+      }
+      found = 1;
+      break;
+    }
+  }
+  own_type_fields_free(base, fields, names);
+  return found;
+}
+
+static void own_field_table_walk(const Analysis *a, const LangType *t,
+                                 OwnFieldTable *tab, uint32_t *path,
+                                 uint32_t depth) {
+  if (t == NULL || tab == NULL || depth >= OWN_MAX_FIELD_DEPTH) {
+    return;
+  }
+  if (t->kind == LANG_TYPE_ARRAY) {
+    if (t->array_len < 0 || t->elem == NULL) {
+      tab->overflow = 1;
+      return;
+    }
+    if ((uint64_t)t->array_len >
+        (uint64_t)(OWN_MAX_FIELD_NODES - tab->n)) {
+      tab->overflow = 1;
+      return;
+    }
+    for (int64_t i = 0; i < t->array_len; i++) {
+      if (tab->n >= OWN_MAX_FIELD_NODES) {
+        tab->overflow = 1;
+        return;
+      }
+      path[depth] = OWN_PATH_ARRAY_FLAG | (uint32_t)i;
+      OwnFieldNode *node = &tab->nodes[tab->n];
+      memset(node, 0, sizeof(*node));
+      node->len = depth + 1u;
+      memcpy(node->path, path, node->len * sizeof(uint32_t));
+      node->bit = (uint32_t)tab->n;
+      node->type = t->elem;
+      tab->n++;
+      own_field_table_walk(a, t->elem, tab, path, depth + 1u);
+      if (tab->overflow) {
+        return;
+      }
+    }
+    return;
+  }
+  LangType **fields = NULL;
+  const char **names = NULL;
+  size_t n = 0;
+  if (!own_type_fields(a, t, &fields, &names, &n)) {
+    return;
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (tab->n >= OWN_MAX_FIELD_NODES) {
+      tab->overflow = 1;
+      break;
+    }
+    path[depth] = (uint32_t)i;
+    OwnFieldNode *node = &tab->nodes[tab->n];
+    memset(node, 0, sizeof(*node));
+    node->len = depth + 1u;
+    memcpy(node->path, path, node->len * sizeof(uint32_t));
+    node->bit = (uint32_t)tab->n;
+    node->type = fields[i];
+    tab->n++;
+    own_field_table_walk(a, fields[i], tab, path, depth + 1u);
+    if (tab->overflow) {
+      break;
+    }
+  }
+  own_type_fields_free(t, fields, names);
+}
+
+static void own_field_table_build(const Analysis *a, const LangType *t,
+                                  OwnFieldTable *tab) {
+  memset(tab, 0, sizeof(*tab));
+  uint32_t path[OWN_MAX_FIELD_DEPTH];
+  own_field_table_walk(a, t, tab, path, 0u);
+}
+
+static int own_path_has_prefix(const OwnFieldNode *node,
+                               const uint32_t *path, uint32_t len) {
+  if (node->len < len) {
+    return 0;
+  }
+  return memcmp(node->path, path, len * sizeof(uint32_t)) == 0;
+}
+
+/* Look up a field path in the root type's table. Returns masks covering the
+ * target node plus its moved ancestors/descendants. */
+static int own_field_masks(const Analysis *a, const LangType *root_type,
+                           const uint32_t *path, uint32_t len,
+                           uint64_t *out_bit, uint64_t *out_anc,
+                           uint64_t *out_sub, const LangType **out_type) {
+  if (len == 0 || len > OWN_MAX_FIELD_DEPTH) {
+    return 0;
+  }
+  OwnFieldTable tab;
+  own_field_table_build(a, root_type, &tab);
+  if (tab.overflow) {
+    return -1;
+  }
+  uint64_t anc = 0;
+  uint64_t sub = 0;
+  uint64_t bit = 0;
+  int found = 0;
+  const LangType *leaf = NULL;
+  for (size_t i = 0; i < tab.n; i++) {
+    const OwnFieldNode *node = &tab.nodes[i];
+    if (node->len == len &&
+        memcmp(node->path, path, len * sizeof(uint32_t)) == 0) {
+      bit = 1ULL << node->bit;
+      anc |= bit;
+      found = 1;
+      leaf = node->type;
+    } else if (node->len < len && own_path_has_prefix(node, path, node->len) &&
+               memcmp(node->path, path,
+                      node->len * sizeof(uint32_t)) == 0) {
+      anc |= 1ULL << node->bit;
+    }
+    if (own_path_has_prefix(node, path, len)) {
+      sub |= 1ULL << node->bit;
+    }
+  }
+  if (!found) {
+    return 0;
+  }
+  if (out_bit != NULL) {
+    *out_bit = bit;
+  }
+  if (out_anc != NULL) {
+    *out_anc = anc;
+  }
+  if (out_sub != NULL) {
+    *out_sub = sub;
+  }
+  if (out_type != NULL) {
+    *out_type = leaf;
+  }
+  return 1;
+}
+
+/* Collect the static struct/tuple field path of a place expression rooted at
+ * a local variable. Returns 0 when the expression is not rooted at a local. */
+static int own_const_array_index(Analysis *a, const LangExpr *idx,
+                                 const LangType *base, uint32_t *out) {
+  if (a == NULL || idx == NULL || base == NULL ||
+      base->kind != LANG_TYPE_ARRAY || base->array_len <= 0 ||
+      idx->kind != LANG_EXPR_INT) {
+    return 0;
+  }
+  uint64_t v = idx->as.int_lit.value;
+  if (v >= (uint64_t)base->array_len) {
+    return 0;
+  }
+  if (out != NULL) {
+    *out = OWN_PATH_ARRAY_FLAG | (uint32_t)v;
+  }
+  return 1;
+}
+
+static int own_collect_field_path(Analysis *a, const LangExpr *raw,
+                                  VarInfo **out_v, uint32_t *out_path,
+                                  uint32_t *out_len, int *out_has_index,
+                                  const LangType **out_leaf) {
+  if (out_v != NULL) {
+    *out_v = NULL;
+  }
+  if (out_has_index != NULL) {
+    *out_has_index = 0;
+  }
+  if (out_len != NULL) {
+    *out_len = 0;
+  }
+  if (out_leaf != NULL) {
+    *out_leaf = NULL;
+  }
+  const LangExpr *e = raw;
+  while (e != NULL && e->kind == LANG_EXPR_UNARY &&
+         (e->as.unary.op == LANG_UN_MOVE ||
+          e->as.unary.op == LANG_UN_MUT)) {
+    e = e->as.unary.operand;
+  }
+  if (e == NULL) {
+    return 0;
+  }
+  const LangType *leaf = own_expr_static_type(a, e);
+  if (out_leaf != NULL) {
+    *out_leaf = leaf;
+  }
+  uint32_t rev[OWN_MAX_FIELD_DEPTH];
+  uint32_t n = 0;
+  int has_index = 0;
+  const LangExpr *cur = e;
+  int unknown_path = 0;
+  while (cur != NULL && (cur->kind == LANG_EXPR_FIELD ||
+                         cur->kind == LANG_EXPR_INDEX)) {
+    if (cur->kind == LANG_EXPR_INDEX) {
+      const LangExpr *base = cur->as.index.base;
+      const LangType *bt = own_expr_static_type(a, base);
+      uint32_t seg = 0;
+      if (!unknown_path) {
+        if (own_const_array_index(a, cur->as.index.index, bt, &seg)) {
+          if (n >= OWN_MAX_FIELD_DEPTH) {
+            unknown_path = 1;
+            n = 0;
+          } else {
+            rev[n++] = seg;
+          }
+        } else {
+          has_index = 1;
+          unknown_path = 1;
+          n = 0;
+        }
+      }
+      cur = base;
+      continue;
+    }
+    const LangExpr *base = cur->as.field.base;
+    if (!unknown_path) {
+      const LangType *bt = own_expr_static_type(a, base);
+      uint32_t idx = 0;
+      if (!own_type_field_index(a, bt, cur->as.field.field, &idx, NULL)) {
+        unknown_path = 1;
+        n = 0;
+      } else if (n >= OWN_MAX_FIELD_DEPTH) {
+        unknown_path = 1;
+        n = 0;
+      } else {
+        rev[n++] = idx;
+      }
+    }
+    cur = base;
+  }
+  if (cur == NULL || cur->kind != LANG_EXPR_IDENT) {
+    return 0;
+  }
+  VarInfo *v = lookup_var(a, cur->as.ident.name);
+  if (out_v != NULL) {
+    *out_v = v;
+  }
+  if (out_has_index != NULL) {
+    *out_has_index = has_index ? 1 : 0;
+  }
+  if (v == NULL || unknown_path) {
+    return v != NULL ? 1 : 0;
+  }
+  for (uint32_t i = 0; i < n; i++) {
+    if (out_path != NULL) {
+      out_path[i] = rev[n - 1u - i];
+    }
+  }
+  if (out_len != NULL) {
+    *out_len = n;
+  }
+  return 1;
+}
+
+static int own_path_has_own_drop(const Analysis *a, const LangType *root,
+                                 uint32_t *path, uint32_t len) {
+  if (own_type_has_drop(a, root)) {
+    return 1;
+  }
+  const LangType *t = root;
+  for (uint32_t i = 0; i < len; i++) {
+    const LangType *ft = NULL;
+    if (OWN_PATH_IS_ARRAY(path[i])) {
+      if (t == NULL || t->kind != LANG_TYPE_ARRAY) {
+        return 1;
+      }
+      ft = t->elem;
+    } else {
+      LangType **fields = NULL;
+      const char **names = NULL;
+      size_t n = 0;
+      if (!own_type_fields(a, t, &fields, &names, &n) || path[i] >= n) {
+        own_type_fields_free(t, fields, names);
+        return 1;
+      }
+      ft = fields[path[i]];
+      own_type_fields_free(t, fields, names);
+    }
+    if (i + 1u < len && ft != NULL && own_type_has_drop(a, ft)) {
+      return 1;
+    }
+    t = ft;
+  }
+  return 0;
+}
+
+static const LangExpr *own_strip_move(const LangExpr *e) {
+  while (e != NULL && e->kind == LANG_EXPR_UNARY &&
+         (e->as.unary.op == LANG_UN_MOVE ||
+          e->as.unary.op == LANG_UN_MUT)) {
+    e = e->as.unary.operand;
+  }
+  return e;
+}
+
+/* Validate an assignment target field/index rooted at a local variable and
+ * update its partial-move state (reinitialization clears moved field bits). */
+static int own_assign_local_path(Analysis *a, State *st, const LangExpr *target,
+                                 uint32_t point) {
+  if (target == NULL ||
+      (target->kind != LANG_EXPR_FIELD && target->kind != LANG_EXPR_INDEX)) {
+    return 0;
+  }
+  VarInfo *rv = NULL;
+  uint32_t path[OWN_MAX_FIELD_DEPTH];
+  uint32_t plen = 0;
+  int has_index = 0;
+  int local = own_collect_field_path(a, target, &rv, path, &plen,
+                                     &has_index, NULL);
+  if (!local || rv == NULL || rv->is_view) {
+    return 0;
+  }
+  VState *vs = state_get(st, rv->id);
+  if (vs == NULL) {
+    return 1;
+  }
+  if (rv->is_pattern_binding) {
+    diag_at(a, "E0302", target->span,
+            "cannot mutate immutable pattern binding '%s'", rv->name);
+    return 1;
+  }
+  if (vs->moved_may) {
+    diag_at(a, "E0301", target->span,
+            vs->moved_must ? "use of moved value '%s'"
+                           : "use of possibly-moved value '%s'",
+            rv->name);
+    return 1;
+  }
+  if (!vs->init_must) {
+    diag_at(a, "E0306", target->span,
+            vs->init_may ? "use of possibly-uninitialized value '%s'"
+                         : "use of uninitialized value '%s'",
+            rv->name);
+    return 1;
+  }
+  check_mutate_conflict(a, st, rv, point, target->span, "cannot assign to");
+  if (has_index) {
+    /* Validate the field prefix whose element is being replaced. */
+    const LangExpr *base = target;
+    while (base != NULL && base->kind == LANG_EXPR_INDEX) {
+      base = base->as.index.base;
+    }
+    if (base != NULL && base->kind == LANG_EXPR_FIELD &&
+        own_type_needs_drop(a, rv->type, 0u)) {
+      VarInfo *bv = NULL;
+      uint32_t bpath[OWN_MAX_FIELD_DEPTH];
+      uint32_t blen = 0;
+      int bhi = 0;
+      (void)own_collect_field_path(a, base, &bv, bpath, &blen, &bhi, NULL);
+      if (bv == rv && blen > 0 && !bhi) {
+        uint64_t bit = 0, anc = 0, sub = 0;
+        int mrc = own_field_masks(a, rv->type, bpath, blen, &bit, &anc, &sub,
+                                  NULL);
+        if (mrc < 0) {
+          diag_at(a, "E0200", target->span,
+                  "aggregate '%s' has too many nested fields for partial move "
+                  "tracking", rv->name);
+          return 1;
+        }
+        if (mrc > 0 && (vs->moved_fields_may & (anc | sub))) {
+          diag_at(a, "E0301", target->span, "use of moved field of '%s'",
+                  rv->name);
+          return 1;
+        }
+      }
+    }
+    /* Index expressions may have side effects/types; check them. */
+    const LangExpr *cur = target;
+    while (cur != NULL && cur->kind == LANG_EXPR_INDEX) {
+      (void)analyze_expr(a, st, cur->as.index.index);
+      cur = cur->as.index.base;
+    }
+    return 1;
+  }
+  if (plen > 0 && own_type_needs_drop(a, rv->type, 0u)) {
+    uint64_t bit = 0, anc = 0, sub = 0;
+    int mrc = own_field_masks(a, rv->type, path, plen, &bit, &anc, &sub,
+                              NULL);
+    if (mrc < 0) {
+      diag_at(a, "E0200", target->span,
+              "aggregate '%s' has too many nested fields for partial move "
+              "tracking", rv->name);
+      return 1;
+    }
+    if (mrc > 0) {
+      uint64_t anc_only = anc & ~bit;
+      if (vs->moved_fields_may & anc_only) {
+        diag_at(a, "E0301", target->span,
+                "use of moved parent field of '%s'", rv->name);
+        return 1;
+      }
+      /* Assigning the whole field reinitializes it and its descendants. */
+      vs->moved_fields_may &= ~sub;
+      vs->moved_fields_must &= ~sub;
+    }
+  }
+  return 1;
+}
+
+static int own_expr_is_place(const LangExpr *e) {
+  e = own_strip_move(e);
+  if (e == NULL) {
+    return 0;
+  }
+  return e->kind == LANG_EXPR_IDENT || e->kind == LANG_EXPR_FIELD ||
+         e->kind == LANG_EXPR_INDEX ||
+         (e->kind == LANG_EXPR_UNARY &&
+          e->as.unary.op == LANG_UN_DEREF);
+}
+
+static int own_reject_unmoved_drop_aggregate_arg(Analysis *a,
+                                                 const LangExpr *arg,
+                                                 const LangType *type) {
+  if (a == NULL || arg == NULL || type == NULL) {
+    return 0;
+  }
+  if (!own_type_needs_drop(a, type, 0u)) {
+    return 0;
+  }
+  if (!own_expr_is_place(arg)) {
+    return 0;
+  }
+  if (arg->kind == LANG_EXPR_UNARY && arg->as.unary.op == LANG_UN_MOVE) {
+    return 0;
+  }
+  diag_at(a, "E0200", arg->span,
+          "drop-typed aggregate field or element requires an explicit "
+          "'move' for place arguments");
+  return 1;
+}
+
+static int own_receiver_type_matches(const LangType *pattern,
+                                     const LangType *actual) {
+  const char *pn = type_named_name(pattern);
+  const char *an = type_named_name(actual);
+  return pn != NULL && an != NULL && strcmp(pn, an) == 0;
+}
+
+static int own_impl_is_blanket(const LangItem *impl) {
+  if (impl == NULL || impl->n_generics == 0 ||
+      impl->as.methods.for_type == NULL) {
+    return 0;
+  }
+  const char *tn = type_named_name(impl->as.methods.for_type);
+  if (tn == NULL) {
+    return 0;
+  }
+  for (size_t i = 0; i < impl->n_generics; i++) {
+    if (impl->generics[i].name != NULL &&
+        strcmp(impl->generics[i].name, tn) == 0) {
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/* Return true when the selected impl or trait-default method for
+ * `receiver.name()` declares an exclusive-borrow receiver (`mut self`). */
+static int own_method_receiver_is_mut(Analysis *a, const LangExpr *receiver,
+                                      const char *name) {
+  if (a == NULL || a->mod == NULL || receiver == NULL || name == NULL) {
+    return 0;
+  }
+  const LangType *recv = own_expr_static_type(a, receiver);
+  if (recv == NULL) {
+    return 0;
+  }
+  int best_spec = -1;
+  int best_mut = 0;
+  for (size_t i = 0; i < a->mod->n_items; i++) {
+    const LangItem *it = a->mod->items[i];
+    if (it == NULL || it->kind != LANG_ITEM_IMPL || it->name == NULL ||
+        strcmp(it->name, "From") == 0) {
+      continue;
+    }
+    int blanket = own_impl_is_blanket(it);
+    if (!blanket &&
+        !own_receiver_type_matches(it->as.methods.for_type, recv)) {
+      continue;
+    }
+    int spec = blanket ? 0 : (it->n_generics == 0 ? 2 : 1);
+    const LangItem *method = NULL;
+    for (size_t m = 0; m < it->as.methods.n_methods; m++) {
+      const LangItem *cand = it->as.methods.methods[m];
+      if (cand != NULL && cand->kind == LANG_ITEM_FN &&
+          cand->name != NULL && strcmp(cand->name, name) == 0) {
+        method = cand;
+        break;
+      }
+    }
+    if (method == NULL) {
+      for (size_t t = 0; t < a->mod->n_items; t++) {
+        const LangItem *tr = a->mod->items[t];
+        if (tr == NULL || tr->kind != LANG_ITEM_TRAIT ||
+            tr->name == NULL || strcmp(tr->name, it->name) != 0) {
+          continue;
+        }
+        for (size_t m = 0; m < tr->as.methods.n_methods; m++) {
+          const LangItem *tm = tr->as.methods.methods[m];
+          if (tm != NULL && tm->kind == LANG_ITEM_FN &&
+              tm->name != NULL && strcmp(tm->name, name) == 0 &&
+              tm->as.fn.body != NULL) {
+            method = tm;
+            break;
+          }
+        }
+        break;
+      }
+    }
+    if (method == NULL || spec < best_spec) {
+      continue;
+    }
+    int is_mut = method->as.fn.n_params > 0 &&
+                 method->as.fn.params != NULL &&
+                 method->as.fn.params[0].name != NULL &&
+                 strcmp(method->as.fn.params[0].name, "self") == 0 &&
+                 method->as.fn.params[0].is_mut;
+    best_spec = spec;
+    best_mut = is_mut;
+  }
+  return best_mut;
+}
+
+static int own_name_is_guard_acquire(const char *n) {
+  return n != NULL &&
+         (strcmp(n, "mutex_guard_lock") == 0 ||
+          strcmp(n, "rwlock_read_guard") == 0 ||
+          strcmp(n, "rwlock_write_guard") == 0);
+}
+
+static int own_name_is_guard_access(const char *n) {
+  return n != NULL &&
+         (strcmp(n, "mutex_guard_get") == 0 ||
+          strcmp(n, "mutex_guard_set") == 0 ||
+          strcmp(n, "rwlock_guard_get") == 0 ||
+          strcmp(n, "rwlock_guard_set") == 0);
+}
+
+static int own_name_is_guard_unlock(const char *n) {
+  return n != NULL &&
+         (strcmp(n, "mutex_guard_unlock") == 0 ||
+          strcmp(n, "rwlock_guard_unlock") == 0);
+}
+
+static int own_expr_is_guard_acquire_call(const LangExpr *e) {
+  return e != NULL && e->kind == LANG_EXPR_CALL &&
+         e->as.call.callee != NULL &&
+         e->as.call.callee->kind == LANG_EXPR_IDENT &&
+         own_name_is_guard_acquire(e->as.call.callee->as.ident.name);
+}
+
+static int own_expr_is_guard_expr(Analysis *a, const LangExpr *e) {
+  if (e == NULL) {
+    return 0;
+  }
+  if (own_expr_is_guard_acquire_call(e)) {
+    return 1;
+  }
+  const LangType *t = own_expr_static_type(a, e);
+  return t != NULL && type_is_guard(t);
+}
+
+static VarInfo *own_guard_operand(Analysis *a, State *st, const LangExpr *arg,
+                                  const char *op) {
+  if (arg == NULL || arg->kind != LANG_EXPR_IDENT) {
+    if (arg != NULL) {
+      diag_at(a, "E0200", arg->span,
+              "'%s' requires a guard local variable", op);
+    }
+    return NULL;
+  }
+  VarInfo *v = lookup_var(a, arg->as.ident.name);
+  if (v == NULL || !type_is_guard(v->type)) {
+    diag_at(a, "E0200", arg->span,
+            "'%s' requires a guard local variable, found '%s'", op,
+            arg->as.ident.name != NULL ? arg->as.ident.name : "?");
+    return NULL;
+  }
+  VState *vs = state_get(st, v->id);
+  if (vs == NULL) {
+    return NULL;
+  }
+  if (vs->moved_may) {
+    diag_at(a, "E0304", arg->span,
+            vs->moved_must
+                ? "linear guard '%s' is consumed more than once"
+                : "linear guard '%s' may already have been consumed",
+            v->name);
+    return NULL;
+  }
+  if (!vs->init_must) {
+    diag_at(a, "E0306", arg->span,
+            vs->init_may ? "use of possibly-uninitialized guard '%s'"
+                         : "use of uninitialized guard '%s'",
+            v->name);
+    return NULL;
+  }
+  return v;
+}
+
+static int own_type_field_index(const Analysis *a, const LangType *base,
+                                const char *name, uint32_t *out_idx,
+                                const LangType **out_type);
+static int own_collect_field_path(Analysis *a, const LangExpr *raw,
+                                  VarInfo **out_v, uint32_t *out_path,
+                                  uint32_t *out_len, int *out_has_index,
+                                  const LangType **out_leaf);
+static int own_field_masks(const Analysis *a, const LangType *root_type,
+                           const uint32_t *path, uint32_t len,
+                           uint64_t *out_bit, uint64_t *out_anc,
+                           uint64_t *out_sub, const LangType **out_type);
+static int own_path_has_own_drop(const Analysis *a, const LangType *root,
+                                 uint32_t *path, uint32_t len);
+
 static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
                                    int suppress_temp) {
   ExprInfo info = kEmptyExprInfo;
@@ -2061,6 +3438,12 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
     case LANG_EXPR_IDENT: {
       VarInfo *v = lookup_var(a, e->as.ident.name);
       if (v != NULL) {
+        if (type_is_guard(v->type)) {
+          diag_at(a, "E0307", e->span,
+                  "linear guard '%s' cannot be copied or used as a value",
+                  v->name);
+          return info;
+        }
         return read_var_ident(a, st, v, e->span.offset, e->span);
       }
       return info;
@@ -2075,6 +3458,13 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
           analyze_mut_borrow(a, st, e);
           return info;
         case LANG_UN_MOVE:
+          if (own_expr_is_guard_expr(a, e->as.unary.operand)) {
+            diag_at(a, "E0307", e->span,
+                    "linear guard cannot be moved or discarded; use "
+                    "mutex_guard_unlock/rwlock_guard_unlock or let scope "
+                    "drop it");
+            return info;
+          }
           return consume_operand(a, st, e->as.unary.operand);
         case LANG_UN_DEREF: {
           (void)analyze_expr_flags(a, st, e->as.unary.operand, 0);
@@ -2108,6 +3498,21 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
     case LANG_EXPR_ASSIGN: {
       const LangExpr *target = e->as.assign.target;
       const LangExpr *value = e->as.assign.value;
+      if (target != NULL && target->kind == LANG_EXPR_IDENT) {
+        VarInfo *tv0 = lookup_var(a, target->as.ident.name);
+        if (tv0 != NULL && type_is_guard(tv0->type)) {
+          diag_at(a, "E0307", target->span,
+                  "linear guard '%s' cannot be reassigned; consume it with "
+                  "mutex_guard_unlock/rwlock_guard_unlock",
+                  tv0->name);
+          return info;
+        }
+      }
+      if (own_expr_is_guard_expr(a, value)) {
+        diag_at(a, "E0307", value != NULL ? value->span : e->span,
+                "linear guard cannot be copied or assigned");
+        return info;
+      }
       ExprInfo vi;
       memset(&vi, 0, sizeof(vi));
       vi.origin_id = -1;
@@ -2123,6 +3528,14 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
           } else {
             vi = analyze_expr_flags(a, st, value, 0);
           }
+        } else if (value->kind == LANG_EXPR_FIELD ||
+                   value->kind == LANG_EXPR_INDEX) {
+          const LangType *vt = own_expr_static_type(a, value);
+          if (vt != NULL && !type_is_copy(a, vt)) {
+            vi = consume_operand(a, st, value);
+          } else {
+            vi = analyze_expr_flags(a, st, value, 0);
+          }
         } else {
           vi = analyze_expr_flags(a, st, value, 0);
         }
@@ -2133,6 +3546,11 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
       if (target->kind == LANG_EXPR_IDENT) {
         VarInfo *tv = lookup_var(a, target->as.ident.name);
         if (tv == NULL) {
+          return info;
+        }
+        if (tv->is_drop_self) {
+          diag_at(a, "E0200", target->span,
+                  "cannot overwrite the drop receiver 'self'");
           return info;
         }
         if (tv->is_pattern_binding) {
@@ -2184,6 +3602,10 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
         vs->init_must = 1;
         vs->moved_may = 0;
         vs->moved_must = 0;
+        vs->moved_fields_may = 0;
+        vs->moved_fields_must = 0;
+        vs->moved_dynamic_may = 0;
+        vs->moved_dynamic_must = 0;
         return info;
       }
       if (vi.is_view && vi.origin_kind == ORIGIN_LOCAL) {
@@ -2203,12 +3625,95 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
           }
         }
       }
-      mutate_place(a, st, target, target->span.offset);
+      if (!own_assign_local_path(a, st, target, target->span.offset)) {
+        mutate_place(a, st, target, target->span.offset);
+      }
       return info;
     }
     case LANG_EXPR_CALL: {
       const LangExpr *callee = e->as.call.callee;
+      if (callee != NULL && callee->kind == LANG_EXPR_IDENT &&
+          callee->as.ident.name != NULL &&
+          find_fn_info(a, callee->as.ident.name) == NULL) {
+        const char *gn = callee->as.ident.name;
+        if (own_name_is_guard_acquire(gn)) {
+          for (size_t gi = 0; gi < e->as.call.n_args; gi++) {
+            if (e->as.call.args[gi] != NULL) {
+              (void)analyze_expr_flags(a, st, e->as.call.args[gi], 0);
+            }
+          }
+          return info;
+        }
+        if (own_name_is_guard_access(gn)) {
+          if (e->as.call.n_args == 2) {
+            VarInfo *gv =
+                own_guard_operand(a, st, e->as.call.args[0], gn);
+            if (gv != NULL && e->as.call.args[1] != NULL) {
+              (void)analyze_expr_flags(a, st, e->as.call.args[1], 0);
+            }
+          }
+          return info;
+        }
+        if (own_name_is_guard_unlock(gn)) {
+          if (e->as.call.n_args == 1) {
+            VarInfo *gv =
+                own_guard_operand(a, st, e->as.call.args[0], gn);
+            if (gv != NULL) {
+              VState *gvs = state_get(st, gv->id);
+              if (gvs != NULL) {
+                gvs->moved_may = 1;
+                gvs->moved_must = 1;
+              }
+            }
+          }
+          return info;
+        }
+      }
+      if (callee != NULL && callee->kind == LANG_EXPR_FIELD &&
+          callee->as.field.base != NULL &&
+          own_expr_is_guard_expr(a, callee->as.field.base)) {
+        diag_at(a, "E0307", callee->as.field.base->span,
+                "linear guard cannot be used as a method receiver");
+        return info;
+      }
       const FnInfo *fi = NULL;
+      size_t param_offset = 0;
+      const LangItem *ctor_struct = NULL;
+      const LangVariant *ctor_variant = NULL;
+      if (callee != NULL && callee->kind == LANG_EXPR_IDENT &&
+          callee->as.ident.name != NULL) {
+        for (size_t ci = 0; ci < a->mod->n_items; ci++) {
+          const LangItem *it = a->mod->items[ci];
+          if (it != NULL && it->kind == LANG_ITEM_STRUCT &&
+              it->name != NULL &&
+              strcmp(it->name, callee->as.ident.name) == 0) {
+            ctor_struct = it;
+            break;
+          }
+        }
+      } else if (callee != NULL && callee->kind == LANG_EXPR_PATH &&
+                 callee->as.path.path.count >= 2 &&
+                 callee->as.path.path.parts != NULL) {
+        const LangNamePath *p = &callee->as.path.path;
+        const char *en = p->parts[p->count - 2u];
+        const char *vn = p->parts[p->count - 1u];
+        for (size_t ci = 0; ci < a->mod->n_items; ci++) {
+          const LangItem *it = a->mod->items[ci];
+          if (it == NULL || it->kind != LANG_ITEM_ENUM || it->name == NULL ||
+              en == NULL || strcmp(it->name, en) != 0) {
+            continue;
+          }
+          for (size_t vi = 0; vi < it->as.enum_decl.n_variants; vi++) {
+            const LangVariant *var = &it->as.enum_decl.variants[vi];
+            if (var->name != NULL && vn != NULL &&
+                strcmp(var->name, vn) == 0) {
+              ctor_variant = var;
+              break;
+            }
+          }
+          break;
+        }
+      }
       if (callee != NULL && callee->kind == LANG_EXPR_IDENT) {
         const char *cname = callee->as.ident.name;
         if (find_fn_info(a, cname) != NULL) {
@@ -2216,6 +3721,11 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
         } else if (cname != NULL && strcmp(cname, "box") == 0 &&
                    e->as.call.n_args == 1) {
           const LangExpr *arg = e->as.call.args[0];
+          if (own_expr_is_guard_expr(a, arg)) {
+            diag_at(a, "E0307", arg->span,
+                    "linear guard cannot be stored in Box");
+            return info;
+          }
           if (arg != NULL && arg->kind == LANG_EXPR_IDENT) {
             VarInfo *av = lookup_var(a, arg->as.ident.name);
             if (av != NULL && !av->is_copy) {
@@ -2246,18 +3756,66 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
         }
         fi = find_fn_info(a, callee->as.ident.name);
       }
-      if (fi == NULL && callee != NULL) {
+      const LangExpr *method_recv = NULL;
+      if (callee != NULL && callee->kind == LANG_EXPR_FIELD) {
+        method_recv = callee->as.field.base;
+        if (own_method_receiver_is_mut(a, method_recv,
+                                       callee->as.field.field)) {
+          (void)check_borrow_operand(a, st, method_recv, method_recv->span,
+                                     method_recv->span.offset, 1, 0);
+        } else {
+          (void)analyze_expr_flags(a, st, callee, 0);
+        }
+      } else if (fi == NULL && callee != NULL) {
         (void)analyze_expr_flags(a, st, callee, 0);
+      }
+      if (callee != NULL && callee->kind == LANG_EXPR_FIELD) {
+        fi = find_fn_info(a, callee->as.field.field);
+        if (fi != NULL && fi->n_params > 0 && fi->params != NULL &&
+            fi->params[0].name != NULL &&
+            strcmp(fi->params[0].name, "self") == 0) {
+          param_offset = 1;
+        }
       }
       for (size_t i = 0; i < e->as.call.n_args; i++) {
         const LangExpr *arg = e->as.call.args[i];
         if (arg == NULL) {
           continue;
         }
+        if (own_expr_is_guard_expr(a, arg)) {
+          diag_at(a, "E0307", arg->span,
+                  "linear guard cannot escape through a function call");
+          continue;
+        }
         const LangParam *param =
-            (fi != NULL && i < fi->n_params) ? &fi->params[i] : NULL;
+            (fi != NULL && i + param_offset < fi->n_params)
+                ? &fi->params[i + param_offset]
+                : NULL;
         int param_move = param != NULL && param->is_move;
         int param_mut = param != NULL && param->is_mut;
+        const LangType *ctor_field_type = NULL;
+        if (ctor_struct != NULL &&
+            i < ctor_struct->as.struct_decl.n_fields) {
+          ctor_field_type = ctor_struct->as.struct_decl.fields[i].type;
+        } else if (ctor_variant != NULL && i < ctor_variant->n_payload) {
+          ctor_field_type = ctor_variant->payload[i];
+        }
+        if (ctor_field_type != NULL) {
+          (void)own_reject_unmoved_drop_aggregate_arg(a, arg,
+                                                      ctor_field_type);
+        }
+        int arg_is_place =
+            arg->kind == LANG_EXPR_IDENT || arg->kind == LANG_EXPR_FIELD ||
+            arg->kind == LANG_EXPR_INDEX ||
+            (arg->kind == LANG_EXPR_UNARY &&
+             arg->as.unary.op == LANG_UN_DEREF);
+        if (param != NULL && !param_move && !arg_is_place &&
+            own_type_needs_drop(a, arg->type, 0u)) {
+          diag_at(a, "E0200", arg->span,
+                  "temporary drop value cannot be passed to a borrowed "
+                  "parameter; bind it to a local or use a move parameter");
+          continue;
+        }
         if (arg->kind == LANG_EXPR_UNARY &&
             arg->as.unary.op == LANG_UN_MOVE) {
           (void)consume_operand(a, st, arg->as.unary.operand);
@@ -2297,17 +3855,158 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
       return info;
     }
     case LANG_EXPR_INDEX: {
+      VarInfo *rv = NULL;
+      uint32_t path[OWN_MAX_FIELD_DEPTH];
+      uint32_t plen = 0;
+      int has_index = 0;
+      const LangType *leaf = NULL;
+      int local = own_collect_field_path(a, e, &rv, path, &plen,
+                                         &has_index, &leaf);
+      if (local && rv != NULL && !rv->is_view &&
+          own_type_needs_drop(a, rv->type, 0u)) {
+        VState *vs = state_get(st, rv->id);
+        if (vs != NULL) {
+          if (vs->moved_may) {
+            diag_at(a, "E0301", e->span,
+                    vs->moved_must ? "use of moved value '%s'"
+                                   : "use of possibly-moved value '%s'",
+                    rv->name);
+            return info;
+          }
+          if (!vs->init_must) {
+            diag_at(a, "E0306", e->span,
+                    vs->init_may
+                        ? "use of possibly-uninitialized value '%s'"
+                        : "use of uninitialized value '%s'",
+                    rv->name);
+            return info;
+          }
+          if (vs->moved_dynamic_may) {
+            diag_at(a, "E0301", e->span,
+                    "use of partially-moved array '%s'", rv->name);
+            return info;
+          }
+          if (has_index) {
+            if (vs->moved_fields_may != 0) {
+              diag_at(a, "E0301", e->span,
+                      "use of partially-moved array '%s' with a non-constant "
+                      "index",
+                      rv->name);
+              return info;
+            }
+          } else if (plen > 0) {
+            uint64_t bit = 0, anc = 0, sub = 0;
+            int mrc = own_field_masks(a, rv->type, path, plen, &bit, &anc,
+                                      &sub, NULL);
+            if (mrc < 0) {
+              diag_at(a, "E0200", e->span,
+                      "aggregate '%s' has too many nested fields for partial "
+                      "move tracking",
+                      rv->name);
+              return info;
+            }
+            if (mrc > 0 && (vs->moved_fields_may & (anc | sub))) {
+              diag_at(a, "E0301", e->span,
+                      "use of moved field of '%s'", rv->name);
+              return info;
+            }
+          }
+          check_read_conflict(a, st, rv, e->span.offset, e->span,
+                              "cannot read");
+        }
+      }
       (void)analyze_expr_flags(a, st, e->as.index.base, 0);
       (void)analyze_expr_flags(a, st, e->as.index.index, 0);
       return info;
     }
     case LANG_EXPR_FIELD: {
+      if (own_expr_is_guard_expr(a, e->as.field.base)) {
+        diag_at(a, "E0307", e->span,
+                "linear guard value has no accessible fields");
+        return info;
+      }
+      VarInfo *fv = NULL;
+      uint32_t fpath[OWN_MAX_FIELD_DEPTH];
+      uint32_t flen = 0;
+      int fhas_index = 0;
+      const LangType *fleaf = NULL;
+      int flocal = own_collect_field_path(a, e, &fv, fpath, &flen,
+                                          &fhas_index, &fleaf);
+      if (flocal && fv != NULL && !fv->is_view && !fhas_index && flen > 0 &&
+          own_type_needs_drop(a, fv->type, 0u)) {
+        VState *vs = state_get(st, fv->id);
+        if (vs != NULL) {
+          if (vs->moved_may) {
+            diag_at(a, "E0301", e->span,
+                    vs->moved_must ? "use of moved value '%s'"
+                                   : "use of possibly-moved value '%s'",
+                    fv->name);
+            return info;
+          }
+          if (!vs->init_must) {
+            diag_at(a, "E0306", e->span,
+                    vs->init_may
+                        ? "use of possibly-uninitialized value '%s'"
+                        : "use of uninitialized value '%s'",
+                    fv->name);
+            return info;
+          }
+          if (vs->moved_dynamic_may) {
+            diag_at(a, "E0301", e->span,
+                    "use of partially-moved value '%s'", fv->name);
+            return info;
+          }
+          uint64_t bit = 0, anc = 0, sub = 0;
+          int mrc = own_field_masks(a, fv->type, fpath, flen, &bit, &anc,
+                                    &sub, NULL);
+          if (mrc < 0) {
+            diag_at(a, "E0200", e->span,
+                    "aggregate '%s' has too many nested fields for partial "
+                    "move tracking",
+                    fv->name);
+            return info;
+          }
+          if (mrc > 0 && (vs->moved_fields_may & (anc | sub))) {
+            diag_at(a, "E0301", e->span,
+                    "use of moved field of '%s'", fv->name);
+            return info;
+          }
+          check_read_conflict(a, st, fv, e->span.offset, e->span,
+                              "cannot read");
+          return info;
+        }
+      }
       (void)analyze_expr_flags(a, st, e->as.field.base, 0);
       return info;
     }
     case LANG_EXPR_ARRAY: {
       for (size_t i = 0; i < e->as.array.count; i++) {
-        (void)analyze_expr_flags(a, st, e->as.array.elems[i], 0);
+        const LangExpr *el = e->as.array.elems[i];
+        if (el != NULL && own_expr_is_place(el) &&
+            !(el->kind == LANG_EXPR_UNARY &&
+              el->as.unary.op == LANG_UN_MOVE)) {
+          const LangType *et = own_expr_static_type(a, el);
+          (void)own_reject_unmoved_drop_aggregate_arg(a, el, et);
+        }
+        (void)analyze_expr_flags(a, st, el, 0);
+      }
+      return info;
+    }
+    case LANG_EXPR_TUPLE: {
+      LangType **elems = NULL;
+      size_t nelems = 0;
+      (void)lang_tuple_type_elements(e->type, &elems, &nelems);
+      for (size_t i = 0; i < e->as.tuple.count; i++) {
+        const LangExpr *el = e->as.tuple.elems[i];
+        const LangType *et = elems != NULL && i < nelems
+                                 ? elems[i]
+                                 : own_expr_static_type(a, el);
+        if (el != NULL && own_expr_is_place(el) &&
+            !(el->kind == LANG_EXPR_UNARY &&
+              el->as.unary.op == LANG_UN_MOVE)) {
+          (void)own_reject_unmoved_drop_aggregate_arg(a, el, et);
+        }
+        (void)analyze_expr_flags(a, st, el, 0);
       }
       return info;
     }
@@ -2328,7 +4027,11 @@ static ExprInfo analyze_expr_flags(Analysis *a, State *st, const LangExpr *e,
       (void)analyze_expr_flags(a, st, e->as.coalesce.rhs, 0);
       return info;
     case LANG_EXPR_SPAWN:
+      (void)analyze_expr_flags(a, st, e->as.spawn.delay, 0);
       (void)analyze_expr_flags(a, st, e->as.spawn.call, 0);
+      return info;
+    case LANG_EXPR_TIMER:
+      (void)analyze_expr_flags(a, st, e->as.timer.call, 0);
       return info;
   }
   return info;
@@ -2357,7 +4060,8 @@ static void check_linear_exit(Analysis *a, State *st, int depth,
   (void)span;
   for (size_t i = 0; i < a->n_vars; i++) {
     VarInfo *v = a->vars[i];
-    if (v == NULL || !v->active || !v->is_linear) {
+    if (v == NULL || !v->active || !v->is_linear ||
+        type_is_guard(v->type)) {
       continue;
     }
     if (all_deeper) {
@@ -2751,7 +4455,23 @@ static int analyze_match(Analysis *a, State *st, const LangStmt *stm) {
     uint32_t saved = a->cur_stmt_end;
     a->cur_stmt_end = ms->as.match_stmt.scrutinee->span.offset +
                       ms->as.match_stmt.scrutinee->span.length;
-    (void)analyze_expr(a, st, ms->as.match_stmt.scrutinee);
+    if (scrut_type != NULL && own_type_needs_drop(a, scrut_type, 0u)) {
+      const LangExpr *se = own_strip_move(ms->as.match_stmt.scrutinee);
+      if (se != NULL &&
+          (se->kind == LANG_EXPR_FIELD || se->kind == LANG_EXPR_INDEX ||
+           (se->kind == LANG_EXPR_UNARY &&
+            se->as.unary.op == LANG_UN_DEREF))) {
+        diag_at(a, "E0200", se->span,
+                "matching a drop-typed field or element by value is not "
+                "supported; match the whole value");
+      } else if (ms->as.match_stmt.scrutinee->kind == LANG_EXPR_IDENT) {
+        (void)consume_operand(a, st, ms->as.match_stmt.scrutinee);
+      } else {
+        (void)analyze_expr(a, st, ms->as.match_stmt.scrutinee);
+      }
+    } else {
+      (void)analyze_expr(a, st, ms->as.match_stmt.scrutinee);
+    }
     a->cur_stmt_end = saved;
   }
   if (ms->as.match_stmt.n_arms == 0) {
@@ -2840,7 +4560,14 @@ static void analyze_stmt_into(Analysis *a, State *st, const LangStmt *stm,
       memset(&vi, 0, sizeof(vi));
       vi.origin_id = -1;
       const LangExpr *init = ls->as.local.init;
-      if (init != NULL) {
+      int guard_decl = type_is_guard(ty);
+      if (init != NULL && guard_decl &&
+          !own_expr_is_guard_acquire_call(init)) {
+        diag_at(a, "E0307", init->span,
+                "linear guard '%s' must be initialized directly by a guard "
+                "acquisition call",
+                ls->as.local.name != NULL ? ls->as.local.name : "?");
+      } else if (init != NULL) {
         if (init->kind == LANG_EXPR_UNARY &&
             init->as.unary.op == LANG_UN_MOVE) {
           vi = consume_operand(a, st, init->as.unary.operand);
@@ -2852,6 +4579,11 @@ static void analyze_stmt_into(Analysis *a, State *st, const LangStmt *stm,
           } else if (sv != NULL) {
             vi = read_var_ident(a, st, sv, init->span.offset, init->span);
           }
+        } else if ((init->kind == LANG_EXPR_FIELD ||
+                    init->kind == LANG_EXPR_INDEX) &&
+                   own_expr_static_type(a, init) != NULL &&
+                   !type_is_copy(a, own_expr_static_type(a, init))) {
+          vi = consume_operand(a, st, init);
         } else if (is_view && init->kind == LANG_EXPR_UNARY &&
                    (init->as.unary.op == LANG_UN_ADDR ||
                     init->as.unary.op == LANG_UN_ADDR_MUT)) {
@@ -2901,7 +4633,12 @@ static void analyze_stmt_into(Analysis *a, State *st, const LangStmt *stm,
       break;
     }
     case LANG_STMT_EXPR:
-      (void)analyze_expr(a, st, stm->as.expr_stmt.expr);
+      if (own_expr_is_guard_expr(a, stm->as.expr_stmt.expr)) {
+        diag_at(a, "E0307", stm->as.expr_stmt.expr->span,
+                "guard result must be bound to a local variable");
+      } else {
+        (void)analyze_expr(a, st, stm->as.expr_stmt.expr);
+      }
       reach = 1;
       break;
     case LANG_STMT_IF:
@@ -2921,7 +4658,11 @@ static void analyze_stmt_into(Analysis *a, State *st, const LangStmt *stm,
       ExprInfo vi;
       memset(&vi, 0, sizeof(vi));
       vi.origin_id = -1;
-      if (val != NULL) {
+      if (val != NULL && own_expr_is_guard_expr(a, val)) {
+        diag_at(a, "E0307", val->span,
+                "linear guard value cannot escape through return; consume it "
+                "before returning");
+      } else if (val != NULL) {
         if (val->kind == LANG_EXPR_UNARY &&
             val->as.unary.op == LANG_UN_MOVE) {
           vi = consume_operand(a, st, val->as.unary.operand);
@@ -2935,6 +4676,11 @@ static void analyze_stmt_into(Analysis *a, State *st, const LangStmt *stm,
               vi = read_var_ident(a, st, sv, val->span.offset, val->span);
             }
           }
+        } else if ((val->kind == LANG_EXPR_FIELD ||
+                    val->kind == LANG_EXPR_INDEX) &&
+                   own_expr_static_type(a, val) != NULL &&
+                   !type_is_copy(a, own_expr_static_type(a, val))) {
+          vi = consume_operand(a, st, val);
         } else {
           vi = analyze_expr(a, st, val);
         }
@@ -3040,12 +4786,15 @@ static void analyze_function_body(Analysis *a, const LangParam *params,
     int cp = type_is_copy(a, ty);
     int is_view = ty != NULL && ty->is_view;
     int vmut = ty != NULL && ty->view_mut;
-    int mutb = p->is_mut || p->is_move;
+    int is_drop_self = a->mark_drop_self && i == 0 && p->name != NULL &&
+                       strcmp(p->name, "self") == 0;
+    int mutb = p->is_mut || p->is_move || is_drop_self;
     VarInfo *v = add_var(a, p->name, p->span, ty, lin, cp, is_view, vmut,
                          mutb, 1, p->span.offset);
     if (v == NULL) {
       continue;
     }
+    v->is_drop_self = is_drop_self;
     push_bind(a, v->name, v);
     (void)state_ensure(&st, (size_t)v->id + 1u);
     VState *vs = state_get(&st, v->id);
@@ -3096,6 +4845,16 @@ static void analyze_item_fn(Analysis *a, LangItem *it) {
                               m->as.fn.body);
       }
     }
+  } else if (it->kind == LANG_ITEM_DROP && it->as.drop_decl.body != NULL &&
+             it->as.drop_decl.type != NULL) {
+    LangParam selfp;
+    memset(&selfp, 0, sizeof(selfp));
+    selfp.name = "self";
+    selfp.span = it->span;
+    selfp.type = it->as.drop_decl.type;
+    a->mark_drop_self = 1;
+    analyze_function_body(a, &selfp, 1, it->as.drop_decl.body);
+    a->mark_drop_self = 0;
   }
 }
 

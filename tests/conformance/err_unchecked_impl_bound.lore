@@ -1,0 +1,9 @@
+// test: unchecked generic marker impl still checks its generic bounds
+// expect-error: E0200
+struct Payload[T] { p: ptr[i32], v: T }
+unchecked "tested wrapper invariant" requires 1 == 1 impl[T: Send] Send for Payload[T] {}
+fn need_send[T: Send](x: T) -> i32 { return 0; }
+fn main() -> i32 {
+  Payload[ptr[i32]] b = Payload[ptr[i32]](ptr_null[i32](), ptr_null[i32]());
+  return need_send(b);
+}

@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -65,6 +66,82 @@ int pkg_normalize_rel(const char *in, char *out, size_t out_sz,
       return 0;
     }
     starts[n] = s;
+    lens[n] = len;
+    n++;
+  }
+  if (n == 0) {
+    if (out_sz < 2) {
+      return 0;
+    }
+    out[0] = '.';
+    out[1] = '\0';
+    return 1;
+  }
+  size_t pos = 0;
+  for (size_t i = 0; i < n; i++) {
+    size_t need = lens[i] + (i + 1 < n ? 1u : 0u);
+    if (pos + need >= out_sz) {
+      return 0;
+    }
+    memcpy(out + pos, starts[i], lens[i]);
+    pos += lens[i];
+    if (i + 1 < n) {
+      out[pos++] = '/';
+    }
+  }
+  out[pos] = '\0';
+  return 1;
+}
+
+int pkg_normalize_member_pattern(const char *in, char *out, size_t out_sz) {
+  if (in == NULL || out == NULL || out_sz == 0 || in[0] == '\0' ||
+      in[0] == '/') {
+    return 0;
+  }
+  const char *starts[512];
+  size_t lens[512];
+  size_t n = 0;
+  const char *p = in;
+  while (*p != '\0') {
+    while (*p == '/') {
+      p++;
+    }
+    if (*p == '\0') {
+      break;
+    }
+    const char *s0 = p;
+    while (*p != '\0' && *p != '/') {
+      unsigned char c = (unsigned char)*p;
+      if (c < 0x20u || c == '\\') {
+        return 0;
+      }
+      p++;
+    }
+    size_t len = (size_t)(p - s0);
+    if (len == 1 && s0[0] == '.') {
+      continue;
+    }
+    if (len == 2 && s0[0] == '.' && s0[1] == '.') {
+      if (n == 0) {
+        return 0;
+      }
+      if (lens[n - 1] == 2 && starts[n - 1][0] == '.' &&
+          starts[n - 1][1] == '.') {
+        if (n >= 512) {
+          return 0;
+        }
+        starts[n] = s0;
+        lens[n] = len;
+        n++;
+      } else {
+        n--;
+      }
+      continue;
+    }
+    if (n >= 512) {
+      return 0;
+    }
+    starts[n] = s0;
     lens[n] = len;
     n++;
   }
@@ -481,8 +558,60 @@ static int tree_add_file(PkgTree *t, const char *rel, const char *abs,
   return 1;
 }
 
-static int tree_walk(PkgTree *t, const char *root, const char *relprefix,
-                     char *err, size_t err_sz) {
+typedef struct {
+  const char *root; /* canonical package root */
+  int policy;
+  size_t depth;
+  char *ancestors[64];
+} WalkCtx;
+
+static int path_within_root(const char *root, const char *target) {
+  size_t rl = strlen(root);
+  if (strncmp(root, target, rl) != 0) {
+    return 0;
+  }
+  return target[rl] == '\0' || target[rl] == '/';
+}
+
+static int ancestor_push(WalkCtx *ctx, const char *dirpath, const char *rel,
+                         char *err, size_t err_sz) {
+  if (ctx->depth >= 64) {
+    pkg_err_set(err, err_sz, "package tree exceeds depth limit %u",
+                (unsigned)64);
+    return 0;
+  }
+  char canon[PATH_MAX];
+  if (realpath(dirpath, canon) == NULL) {
+    pkg_err_set(err, err_sz, "cannot resolve directory %s: %s", dirpath,
+                strerror(errno));
+    return 0;
+  }
+  for (size_t i = 0; i < ctx->depth; i++) {
+    if (strcmp(ctx->ancestors[i], canon) == 0) {
+      pkg_err_set(err, err_sz, "symlink cycle detected in package tree: %s",
+                  rel[0] != '\0' ? rel : ".");
+      return 0;
+    }
+  }
+  ctx->ancestors[ctx->depth] = strdup(canon);
+  if (ctx->ancestors[ctx->depth] == NULL) {
+    pkg_err_set(err, err_sz, "out of memory");
+    return 0;
+  }
+  ctx->depth++;
+  return 1;
+}
+
+static void ancestor_pop(WalkCtx *ctx) {
+  if (ctx->depth > 0) {
+    ctx->depth--;
+    free(ctx->ancestors[ctx->depth]);
+    ctx->ancestors[ctx->depth] = NULL;
+  }
+}
+
+static int tree_walk(PkgTree *t, WalkCtx *wctx, const char *root,
+                     const char *relprefix, char *err, size_t err_sz) {
   char dirpath[PKG_PATH_MAX];
   if (relprefix[0] == '\0') {
     if (strlen(root) >= sizeof(dirpath)) {
@@ -494,10 +623,14 @@ static int tree_walk(PkgTree *t, const char *root, const char *relprefix,
     pkg_err_set(err, err_sz, "path too long under %s", root);
     return 0;
   }
+  if (!ancestor_push(wctx, dirpath, relprefix, err, err_sz)) {
+    return 0;
+  }
   DIR *d = opendir(dirpath);
   if (d == NULL) {
     pkg_err_set(err, err_sz, "cannot open directory %s: %s", dirpath,
                 strerror(errno));
+    ancestor_pop(wctx);
     return 0;
   }
   char **names = NULL;
@@ -531,7 +664,6 @@ static int tree_walk(PkgTree *t, const char *root, const char *relprefix,
     pkg_err_set(err, err_sz, "out of memory");
     goto done;
   }
-  /* insertion sort names (byte order) */
   for (size_t i = 1; i < n; i++) {
     char *key = names[i];
     size_t j = i;
@@ -543,6 +675,9 @@ static int tree_walk(PkgTree *t, const char *root, const char *relprefix,
   }
   for (size_t i = 0; i < n && ok; i++) {
     const char *nm = names[i];
+    if (excluded_name(nm)) {
+      continue;
+    }
     char rel[PKG_PATH_MAX];
     if (relprefix[0] == '\0') {
       if (strlen(nm) >= sizeof(rel)) {
@@ -562,28 +697,52 @@ static int tree_walk(PkgTree *t, const char *root, const char *relprefix,
       ok = 0;
       break;
     }
-    struct stat st;
-    if (lstat(abs, &st) != 0) {
+    struct stat lst;
+    if (lstat(abs, &lst) != 0) {
       pkg_err_set(err, err_sz, "cannot stat %s: %s", abs, strerror(errno));
       ok = 0;
       break;
     }
-    if (S_ISLNK(st.st_mode)) {
-      pkg_err_set(err, err_sz, "symlinks are not supported in package trees: %s",
-                  rel);
-      ok = 0;
-      break;
+    int is_link = S_ISLNK(lst.st_mode) ? 1 : 0;
+    char target[PATH_MAX];
+    struct stat st;
+    if (is_link) {
+      if (wctx->policy != LANG_PKG_SYMLINK_FOLLOW) {
+        pkg_err_set(err, err_sz,
+                    "symlinks are not supported in package trees: %s", rel);
+        ok = 0;
+        break;
+      }
+      if (realpath(abs, target) == NULL) {
+        pkg_err_set(err, err_sz,
+                    "broken symlink or symlink loop in package tree: %s",
+                    rel);
+        ok = 0;
+        break;
+      }
+      if (!path_within_root(wctx->root, target)) {
+        pkg_err_set(err, err_sz,
+                    "symlink escapes package tree: %s -> %s", rel, target);
+        ok = 0;
+        break;
+      }
+      if (lstat(target, &st) != 0) {
+        pkg_err_set(err, err_sz, "cannot stat symlink target %s: %s", rel,
+                    strerror(errno));
+        ok = 0;
+        break;
+      }
+    } else {
+      st = lst;
     }
     if (S_ISDIR(st.st_mode)) {
-      if (excluded_name(nm)) {
-        continue;
-      }
-      if (!tree_walk(t, root, rel, err, err_sz)) {
+      if (!tree_walk(t, wctx, root, rel, err, err_sz)) {
         ok = 0;
         break;
       }
     } else if (S_ISREG(st.st_mode)) {
-      if (!tree_add_file(t, rel, abs, err, err_sz)) {
+      const char *read_from = is_link ? target : abs;
+      if (!tree_add_file(t, rel, read_from, err, err_sz)) {
         ok = 0;
         break;
       }
@@ -599,21 +758,37 @@ done:
     free(names[i]);
   }
   free(names);
+  ancestor_pop(wctx);
   return ok;
 }
 
-int pkg_tree_hash(const char *dir, PkgTree *out, char *err, size_t err_sz) {
+int pkg_tree_hash_policy(const char *dir, int symlink_policy, PkgTree *out,
+                         char *err, size_t err_sz) {
   memset(out, 0, sizeof(*out));
   if (!pkg_dir_exists(dir)) {
     pkg_err_set(err, err_sz, "not a directory: %s", dir);
     return 0;
   }
-  if (!tree_walk(out, dir, "", err, err_sz)) {
+  char canon[PATH_MAX];
+  if (realpath(dir, canon) == NULL) {
+    pkg_err_set(err, err_sz, "cannot resolve package directory %s: %s", dir,
+                strerror(errno));
+    return 0;
+  }
+  WalkCtx wctx;
+  memset(&wctx, 0, sizeof(wctx));
+  wctx.root = canon;
+  wctx.policy = symlink_policy;
+  if (!tree_walk(out, &wctx, canon, "", err, err_sz)) {
+    while (wctx.depth > 0) {
+      ancestor_pop(&wctx);
+    }
     pkg_tree_free(out);
     return 0;
   }
-  /* Files are not guaranteed globally sorted across recursive calls if a
-   * directory name compares with a file name; sort explicitly. */
+  while (wctx.depth > 0) {
+    ancestor_pop(&wctx);
+  }
   for (size_t i = 0; i < out->n_files; i++) {
     for (size_t j = i + 1; j < out->n_files; j++) {
       if (strcmp(out->files[j].rel, out->files[i].rel) < 0) {
@@ -645,17 +820,26 @@ int pkg_tree_hash(const char *dir, PkgTree *out, char *err, size_t err_sz) {
   return 1;
 }
 
-static int copy_walk(const char *src, const char *dst, char *err,
-                     size_t err_sz) {
+int pkg_tree_hash(const char *dir, PkgTree *out, char *err, size_t err_sz) {
+  return pkg_tree_hash_policy(dir, LANG_PKG_SYMLINK_REJECT, out, err, err_sz);
+}
+
+static int copy_walk(WalkCtx *wctx, const char *src, const char *dst,
+                     char *err, size_t err_sz) {
+  if (!ancestor_push(wctx, src, src, err, err_sz)) {
+    return 0;
+  }
   if (!pkg_mkdir_p(dst)) {
     pkg_err_set(err, err_sz, "cannot create directory %s: %s", dst,
                 strerror(errno));
+    ancestor_pop(wctx);
     return 0;
   }
   DIR *d = opendir(src);
   if (d == NULL) {
     pkg_err_set(err, err_sz, "cannot open directory %s: %s", src,
                 strerror(errno));
+    ancestor_pop(wctx);
     return 0;
   }
   char **names = NULL;
@@ -700,6 +884,9 @@ static int copy_walk(const char *src, const char *dst, char *err,
   }
   for (size_t i = 0; i < n && ok; i++) {
     const char *nm = names[i];
+    if (excluded_name(nm)) {
+      continue;
+    }
     char sp[PKG_PATH_MAX];
     char dp[PKG_PATH_MAX];
     if (!pkg_path_join(sp, sizeof(sp), src, nm) ||
@@ -708,28 +895,51 @@ static int copy_walk(const char *src, const char *dst, char *err,
       ok = 0;
       break;
     }
-    struct stat st;
-    if (lstat(sp, &st) != 0) {
+    struct stat lst;
+    if (lstat(sp, &lst) != 0) {
       pkg_err_set(err, err_sz, "cannot stat %s: %s", sp, strerror(errno));
       ok = 0;
       break;
     }
-    if (S_ISLNK(st.st_mode)) {
-      pkg_err_set(err, err_sz, "symlinks are not supported in package trees: %s",
-                  sp);
-      ok = 0;
-      break;
+    int is_link = S_ISLNK(lst.st_mode) ? 1 : 0;
+    char target[PATH_MAX];
+    struct stat st;
+    if (is_link) {
+      if (wctx->policy != LANG_PKG_SYMLINK_FOLLOW) {
+        pkg_err_set(err, err_sz,
+                    "symlinks are not supported in package trees: %s", sp);
+        ok = 0;
+        break;
+      }
+      if (realpath(sp, target) == NULL) {
+        pkg_err_set(err, err_sz,
+                    "broken symlink or symlink loop in package tree: %s",
+                    sp);
+        ok = 0;
+        break;
+      }
+      if (!path_within_root(wctx->root, target)) {
+        pkg_err_set(err, err_sz,
+                    "symlink escapes package tree: %s -> %s", sp, target);
+        ok = 0;
+        break;
+      }
+      if (lstat(target, &st) != 0) {
+        pkg_err_set(err, err_sz, "cannot stat symlink target %s: %s", sp,
+                    strerror(errno));
+        ok = 0;
+        break;
+      }
+    } else {
+      st = lst;
     }
     if (S_ISDIR(st.st_mode)) {
-      if (excluded_name(nm)) {
-        continue;
-      }
-      if (!copy_walk(sp, dp, err, err_sz)) {
+      if (!copy_walk(wctx, is_link ? target : sp, dp, err, err_sz)) {
         ok = 0;
         break;
       }
     } else if (S_ISREG(st.st_mode)) {
-      if (!pkg_copy_file(sp, dp)) {
+      if (!pkg_copy_file(is_link ? target : sp, dp)) {
         pkg_err_set(err, err_sz, "cannot copy %s to %s: %s", sp, dp,
                     strerror(errno));
         ok = 0;
@@ -747,17 +957,37 @@ done:
     free(names[i]);
   }
   free(names);
+  ancestor_pop(wctx);
   return ok;
 }
 
-int pkg_copy_tree(const char *src, const char *dst, char *err,
-                  size_t err_sz) {
+int pkg_copy_tree_policy(const char *src, const char *dst, int symlink_policy,
+                         char *err, size_t err_sz) {
   if (!pkg_rm_rf(dst)) {
     pkg_err_set(err, err_sz, "cannot remove old tree %s: %s", dst,
                 strerror(errno));
     return 0;
   }
-  return copy_walk(src, dst, err, err_sz);
+  char canon[PATH_MAX];
+  if (realpath(src, canon) == NULL) {
+    pkg_err_set(err, err_sz, "cannot resolve package directory %s: %s", src,
+                strerror(errno));
+    return 0;
+  }
+  WalkCtx wctx;
+  memset(&wctx, 0, sizeof(wctx));
+  wctx.root = canon;
+  wctx.policy = symlink_policy;
+  int ok = copy_walk(&wctx, canon, dst, err, err_sz);
+  while (wctx.depth > 0) {
+    ancestor_pop(&wctx);
+  }
+  return ok;
+}
+
+int pkg_copy_tree(const char *src, const char *dst, char *err,
+                  size_t err_sz) {
+  return pkg_copy_tree_policy(src, dst, LANG_PKG_SYMLINK_REJECT, err, err_sz);
 }
 
 /* ---- JSON ------------------------------------------------------------- */

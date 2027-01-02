@@ -290,6 +290,52 @@ def main():
         if "fadd" not in exttext or "fcmp" not in exttext:
             fail("f64 lowering missing hardware FP instructions")
 
+        # Runtime view traps: read-only mutation and dangling stack/Box
+        # views trap R0008/R0007 identically on fast and direct AArch64.
+        for name, text, code in (
+            ("view_ro",
+             "fn main() -> i32 {\n"
+             "  i32 x = 1;\n"
+             "  view i32 v = &x;\n"
+             "  *v = 2;\n"
+             "  return 0;\n"
+             "}\n", b"R0008"),
+            ("view_dangle",
+             "fn bad() -> view i32 {\n"
+             "  i32 x = 1;\n"
+             "  return &x;\n"
+             "}\n"
+             "fn main() -> i32 {\n"
+             "  view i32 v = bad();\n"
+             "  print_i32(*v);\n"
+             "  return 0;\n"
+             "}\n", b"R0007"),
+            ("view_box",
+             "fn main() -> i32 {\n"
+             "  Box[i32] b = box(7);\n"
+             "  view i32 v = &*b;\n"
+             "  box_free(b);\n"
+             "  print_i32(*v);\n"
+             "  return 0;\n"
+             "}\n", b"R0007"),
+        ):
+            vsrc = tmp / f"{name}.lore"
+            vsrc.write_text(text)
+            vf = tmp / f"{name}.fast"
+            vd = tmp / f"{name}.direct"
+            build(vsrc, vf, ["--backend=fast", "--target=aarch64"])
+            build(vsrc, vd, ["--backend=arm64"])
+            if QEMU:
+                fr = run([QEMU, vf])
+                dr = run([QEMU, vd])
+                if fr.returncode != 101 or dr.returncode != 101 or \
+                   code not in fr.stderr.encode() or \
+                   code not in dr.stderr.encode() or \
+                   fr.stdout != "" or dr.stdout != "":
+                    fail(f"{name}: view trap mismatch "
+                         f"fast={fr.returncode} {fr.stderr!r} "
+                         f"direct={dr.returncode} {dr.stderr!r}")
+
         # Compact layout coverage across all packed enum encodings and
         # nested fixed-size aggregates; parity with direct for decl/compact.
         more_expect = "756\n25\nleft-right\ntrue\n250\n40\ntrue\n"
@@ -337,6 +383,14 @@ def main():
                          ROOT / "tests" / "conformance" / "string_patterns.lore",
                          ROOT / "tests" / "conformance" / "string_interpolation.lore",
                          ROOT / "tests" / "conformance" / "defer_labeled.lore",
+                         ROOT / "tests" / "conformance" / "drop_semantics.lore",
+                         ROOT / "tests" / "conformance" / "drop_nested_aggregate.lore",
+                         ROOT / "tests" / "conformance" / "drop_match_payload.lore",
+                         ROOT / "tests" / "conformance" / "drop_owner_nested.lore",
+                         ROOT / "tests" / "conformance" / "drop_partial_move.lore",
+                         ROOT / "tests" / "conformance" / "drop_match_partial_errdefer.lore",
+                         ROOT / "tests" / "conformance" / "drop_array_move.lore",
+                         ROOT / "tests" / "conformance" / "drop_generic.lore",
                          ROOT / "tests" / "conformance" / "cast_checked_ok.lore",
                          ROOT / "tests" / "conformance" / "string_format_specs.lore",
                          ROOT / "tests" / "conformance" / "byte_strings.lore",

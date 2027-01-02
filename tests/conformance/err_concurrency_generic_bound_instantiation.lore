@@ -1,0 +1,7 @@
+// test: instantiating a Send-bounded generic with a raw pointer is rejected
+// expect-error: E0200
+fn need[T: Send](x: T) -> i32 { return 0; }
+fn main() -> i32 {
+  ptr[i32] p = ptr_null[i32]();
+  return need(p);
+}

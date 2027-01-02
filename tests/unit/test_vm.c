@@ -109,6 +109,39 @@ static void run_ok(const char *label, const char *src, const char *want_out) {
   run_case_ex(label, src, 0, 0, want_out, NULL);
 }
 
+static void run_file_ok(const char *label, const char *path,
+                        const char *want_out) {
+  FILE *f = fopen(path, "rb");
+  if (f == NULL) {
+    g_failures++;
+    fprintf(stderr, "FAIL %s: cannot open %s\n", label, path);
+    return;
+  }
+  if (fseek(f, 0, SEEK_END) != 0) {
+    fclose(f);
+    g_failures++;
+    return;
+  }
+  long n = ftell(f);
+  if (n < 0) {
+    fclose(f);
+    g_failures++;
+    return;
+  }
+  rewind(f);
+  char *src = (char *)malloc((size_t)n + 1u);
+  if (src == NULL) {
+    fclose(f);
+    g_failures++;
+    return;
+  }
+  size_t got = fread(src, 1, (size_t)n, f);
+  fclose(f);
+  src[got] = '\0';
+  run_case_ex(label, src, 0, 0, want_out, NULL);
+  free(src);
+}
+
 static void run_trap(const char *label, const char *src, const char *code,
                      const char *loc) {
   run_case_ex(label, src, 101, 101, "", code);
@@ -226,6 +259,37 @@ static void test_test_items(void) {
     free(out.stdout_text);
     lang_module_free(mod);
   }
+}
+
+static void test_test_item_assertion_spans(void) {
+  const char *src =
+      "fn helper_assert() {\n"
+      "  assert(false);\n"
+      "}\n"
+      "test \"caller\" {\n"
+      "  helper_assert();\n"
+      "}\n";
+  LangDiag diag;
+  lang_diag_init(&diag);
+  LangModule *mod = NULL;
+  int pr = lang_parse_source("test.lore", src, strlen(src), &mod, &diag);
+  CHECK(pr == 0 && mod != NULL);
+  if (mod == NULL) {
+    return;
+  }
+  size_t idx = find_test_item(mod, "caller");
+  CHECK(idx != SIZE_MAX);
+  if (idx != SIZE_MAX) {
+    LangVmTestOutcome out;
+    int status = lang_vm_run_test_item(mod, "test.lore", src, strlen(src), idx,
+                                       &out);
+    CHECK(status == 1);
+    CHECK(out.status == 1);
+    CHECK(out.line == 5);
+    CHECK(out.column == 3);
+    CHECK(contains(out.message, "assertion failed"));
+  }
+  lang_module_free(mod);
 }
 
 int main(void) {
@@ -746,6 +810,142 @@ int main(void) {
          "}\n",
          "d:ed:kr\n");
 
+  /* Deterministic drops: overwrite drops, move-aware suppression, parameter
+   * drops, temporary drops, and cleanup on branch/loop exits. */
+  run_ok("drop_semantics",
+         "struct S { x: i32 }\n"
+         "drop S { print_str(\"d\"); print_i32(self.x); }\n"
+         "fn make(x: i32) -> S { print_str(\"m\"); print_i32(x); return S(x); }\n"
+         "fn take(move s: S) { print_str(\"t\"); print_i32(s.x); }\n"
+         "fn borrow(s: S) { print_str(\"b\"); print_i32(s.x); }\n"
+         "fn branch(c: bool) -> i32 {\n"
+         "  S a = S(1);\n"
+         "  if c {\n"
+         "    S b = S(2);\n"
+         "    a = S(3);\n"
+         "    print_str(\"-\");\n"
+         "    return 10;\n"
+         "  }\n"
+         "  S c2 = S(4);\n"
+         "  a = move c2;\n"
+         "  print_str(\"+\");\n"
+         "  return 20;\n"
+         "}\n"
+         "fn loop_drops() -> i32 {\n"
+         "  i32 total = 0;\n"
+         "  for i in [1, 2, 3] {\n"
+         "    S t = S(i);\n"
+         "    if i == 2 { continue; }\n"
+         "    if i == 3 { break; }\n"
+         "    total = total + t.x;\n"
+         "  }\n"
+         "  return total;\n"
+         "}\n"
+         "fn main() -> i32 {\n"
+         "  S a = S(1);\n"
+         "  a = S(2);\n"
+         "  print_str(\":\");\n"
+         "  S b = a;\n"
+         "  S c = move b;\n"
+         "  print_str(\":\");\n"
+         "  take(move c);\n"
+         "  print_str(\":\");\n"
+         "  S d = make(5);\n"
+         "  borrow(d);\n"
+         "  print_str(\":\");\n"
+         "  S e = make(6);\n"
+         "  e = make(7);\n"
+         "  print_str(\":\");\n"
+         "  S(8);\n"
+         "  print_str(\":\");\n"
+         "  take(move d);\n"
+         "  print_str(\":\");\n"
+         "  print_i32(branch(true));\n"
+         "  print_str(\":\");\n"
+         "  print_i32(branch(false));\n"
+         "  print_str(\":\");\n"
+         "  print_i32(loop_drops());\n"
+         "  print_str(\":\");\n"
+         "  return 0;\n"
+         "}\n",
+         "d1::t2d2:m5b5:m6m7d6:d8:t5d5:d1-d2d310:d1+d420:d1d2d31:d7");
+  /* Nested aggregate field drops, arrays, and match-payload drop obligations. */
+  run_ok("drop_nested_match",
+         "struct S { x: i32 }\n"
+         "drop S { print_str(\"d\"); print_i32(self.x); }\n"
+         "struct Outer { a: S, b: i32, c: S }\n"
+         "enum E { One(S), Two(i32, S), None }\n"
+         "fn make() -> Outer { return Outer(S(1), 2, S(3)); }\n"
+         "fn main() -> i32 {\n"
+         "  Outer o = make();\n"
+         "  match o { Outer(a,b,c) => { print_i32(a.x+b+c.x); } }\n"
+         "  print_str(\":\");\n"
+         "  E e = E::Two(4, S(5));\n"
+         "  match e { E::One(s) => { print_i32(s.x); }, "
+         "E::Two(n, _) => { print_i32(n); }, E::None => {} }\n"
+         "  print_str(\":\");\n"
+         "  E g = E::One(S(6));\n"
+         "  match g { E::One(s) if s.x == 0 => { print_str(\"x\"); }, "
+         "E::One(s) => { print_str(\"y\"); print_i32(s.x); }, "
+         "E::Two(n, _) => { print_i32(n); }, E::None => {} }\n"
+         "  print_str(\":\");\n"
+         "  S[2] arr = [S(7), S(8)];\n"
+         "  Outer o2 = Outer(S(9), 10, S(11));\n"
+         "  o2 = Outer(S(12), 13, S(14));\n"
+         "  print_str(\":\");\n"
+         "  match E::One(S(15)) { E::One(s) => { "
+         "E r = E::One(move s); match r { E::One(t) => { print_i32(t.x); }, "
+         "E::Two(n, _) => { print_i32(n); }, E::None => {} } }, "
+         "E::Two(n, _) => { print_i32(n); }, E::None => {} }\n"
+         "  print_str(\":\");\n"
+         "  return 0;\n"
+         "}\n",
+         "6d3d1:d54:y6d6:d9d11:15d15:d12d14d7d8");
+
+  /* Owner drop bodies run before nested aggregate fields/payloads. */
+  run_ok("drop_owner_nested",
+         "struct S { x: i32 }\n"
+         "drop S { print_str(\"s\"); print_i32(self.x); }\n"
+         "struct O { s: S, n: i32 }\n"
+         "drop O { print_str(\"O\"); print_i32(self.n); }\n"
+         "enum E { V(S), Z }\n"
+         "drop E { print_str(\"E\"); }\n"
+         "fn main() -> i32 {\n"
+         "  O o = O(S(1), 2);\n"
+         "  print_str(\":\");\n"
+         "  E e = E::V(S(3));\n"
+         "  print_str(\":\");\n"
+         "  return 0;\n"
+         "}\n",
+         "::Es3O2s1");
+
+  /* Drop bodies have an exclusive mutable self receiver. */
+  run_ok("drop_self_mutation",
+         "struct S { x: i32 }\n"
+         "drop S { self.x = self.x + 10; print_i32(self.x); }\n"
+         "fn main() -> i32 { S s = S(1); return 0; }\n",
+         "11");
+
+  /* Partial moves/overwrites of nested fields, tuple elements, and arrays. */
+  run_file_ok("drop_partial_move",
+              "tests/conformance/drop_partial_move.lore",
+              ":d2:t1d1:d4d37|:t5d5::t6d6d70|d9:d8:d11d100|");
+  /* Match payload-bound partial moves, errdefer and loop cleanup paths. */
+  run_file_ok("drop_match_partial_errdefer",
+              "tests/conformance/drop_match_partial_errdefer.lore",
+              ":t1d1:d23|:t3d3:d44|:t5d5:d66|"
+              "t10d10!fed20|t10d10;fd20|t1d1d11d2d12d3d131|"
+              ":t30d30:d318|BAd40d411|Ld50d510|rk");
+  run_file_ok("drop_array_move",
+              "tests/conformance/drop_array_move.lore",
+              ":t1d1:d2::t3d3:d4|:t11d11:d10:d13d12|"
+              ":d23:t20d20:d21d22d24|:t31d31:d30d32d33"
+              "t41d41!fed40|t41d41;fd40|"
+              "t1d1Ld11Ld2d12Ld3d131|rk|");
+  run_file_ok("drop_generic",
+              "tests/conformance/drop_generic.lore",
+              "|t8d8|mmb6d6soki5d1");
+
   /* Labeled break/continue target the named enclosing loop across nesting. */
   run_ok("labeled_loops",
          "fn main() -> i32 {\n"
@@ -1079,6 +1279,29 @@ int main(void) {
     free(err);
   }
 
+  /* Bounded @derive: structural equality for derived structs/enums and
+   * fail-closed rejection for underived nominal aggregates. */
+  run_ok("derive_eq_runtime",
+         "@derive(Copy, Eq) struct P { x: i32, y: i32 }\n"
+         "@derive(Eq) enum E { A, B(P), C(str) }\n"
+         "fn main() -> i32 {\n"
+         "  P a = P(1, 2); P b = P(1, 2); P c = P(2, 1);\n"
+         "  if !(a == b) || a == c || a != b || !(a != c) { return 1; }\n"
+         "  E x = E::B(a); E y = E::B(b); E z = E::C(\"q\"); E w = E::C(\"q\");\n"
+         "  if x != y || x == z || z != w || E::A != E::A { return 2; }\n"
+         "  print_str(\"eq-ok\\n\");\n"
+         "  return 0;\n"
+         "}\n",
+         "eq-ok\n");
+  run_case_ex("derive_eq_underived_runtime",
+              "struct P { x: i32 }\n"
+              "fn main() -> i32 {\n"
+              "  P a = P(1); P b = P(1);\n"
+              "  if a == b { return 1; }\n"
+              "  return 0;\n"
+              "}\n",
+              1, 1, "", "requires @derive(Eq)");
+
   /* Generic monomorphization: explicit/inferred type args, structs/enums,
    * payload patterns and recursive generic calls. */
   run_ok("generic_monomorphization",
@@ -1274,7 +1497,38 @@ int main(void) {
          "}\n",
          "12\n42\n5\n5\n9\n");
 
+  /* Runtime view defense: read-only mutation and dangling views trap. */
+  run_trap("view_readonly_mutation_trap",
+           "fn main() -> i32 {\n"
+           "  i32 x = 1;\n"
+           "  view i32 v = &x;\n"
+           "  *v = 2;\n"
+           "  return 0;\n"
+           "}\n",
+           "R0008", "test.lore:4:3");
+  run_trap("view_dangling_local_trap",
+           "fn bad() -> view i32 {\n"
+           "  i32 x = 1;\n"
+           "  return &x;\n"
+           "}\n"
+           "fn main() -> i32 {\n"
+           "  view i32 v = bad();\n"
+           "  print_i32(*v);\n"
+           "  return 0;\n"
+           "}\n",
+           "R0007", "test.lore:7:13");
+  run_trap("view_dangling_box_trap",
+           "fn main() -> i32 {\n"
+           "  Box[i32] b = box(7);\n"
+           "  view i32 v = &*b;\n"
+           "  box_free(b);\n"
+           "  print_i32(*v);\n"
+           "  return 0;\n"
+           "}\n",
+           "R0007", "test.lore:5:13");
+
   test_test_items();
+  test_test_item_assertion_spans();
 
   if (g_failures != 0) {
     fprintf(stderr, "%d failure(s) in %d checks\n", g_failures, g_checks);

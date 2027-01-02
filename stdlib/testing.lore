@@ -1,68 +1,534 @@
 // Lang standard library: assertion helpers for tests and examples.
 //
-// Assertions delegate to the VM `assert` builtin, which reports a diagnostic
-// and exits with status 1 on failure. Structured expected/actual messages are
-// documented as planned in docs/stdlib.md; property-test helpers live in
-// `std::proptest`.
+// Every helper fails through the prelude `assert` builtin (non-zero exit,
+// `assertion failed` diagnostic). Equality helpers print one deterministic
+// expected/actual line to stderr before trapping, including a numeric delta
+// or the first differing byte for strings/bytes, so failing tests are
+// actionable on both the VM and native engines. Property-test helpers live
+// in `std::proptest`.
 
-extern "lang" fn assert(cond: bool);
+import std::format;
+import std::encoding;
+import std::hash;
+
+
+fn report_failure(line: str) {
+  eprint_str(line);
+  eprint_nl();
+  assert(false);
+}
+
+fn escape_bytes_range(s: str, start: usize, count: usize) -> str {
+  str out = "";
+  usize end = start + count;
+  usize i = start;
+  while i < end {
+    u8 b = s[i];
+    if b == 10u8 {
+      out = str_concat(out, "\\n");
+    } else if b == 13u8 {
+      out = str_concat(out, "\\r");
+    } else if b == 9u8 {
+      out = str_concat(out, "\\t");
+    } else if b == 92u8 {
+      out = str_concat(out, "\\\\");
+    } else if b == 34u8 {
+      out = str_concat(out, "\\\"");
+    } else if b < 32u8 || b == 127u8 {
+      out = str_concat(out, "\\x");
+      out = str_concat(out, format::hex_byte(b));
+    } else {
+      out = str_concat(out, encoding::byte_to_str(b));
+    }
+    i = i + 1;
+  }
+  return out;
+}
+
+fn escaped_preview(s: str, max_bytes: i32) -> str {
+  usize n = str_len(s);
+  usize cap = 0usize;
+  if max_bytes > 0 {
+    cap = max_bytes as usize;
+  }
+  if n <= cap {
+    return escape_bytes_range(s, 0, n);
+  }
+  str out = escape_bytes_range(s, 0, cap);
+  return str_concat(out, "...");
+}
+
+fn byte_repr(b: u8) -> str {
+  str out = format::u32_to_str(b as u32);
+  out = str_concat(out, "('");
+  out = str_concat(out, escape_bytes_range(encoding::byte_to_str(b), 0, 1));
+  out = str_concat(out, "')");
+  return out;
+}
+
+fn str_diff_detail(expected: str, actual: str) -> str {
+  usize en = str_len(expected);
+  usize an = str_len(actual);
+  usize i = 0usize;
+  bool same = true;
+  while i < en && i < an && same {
+    if expected[i] != actual[i] {
+      same = false;
+    } else {
+      i = i + 1;
+    }
+  }
+  if same && en == an {
+    return "first_diff=none";
+  }
+  str out = str_concat("first_diff=byte ",
+                       format::u64_to_str(i as u64));
+  if i < en && i < an {
+    out = str_concat(out, " expected_byte=");
+    out = str_concat(out, byte_repr(expected[i]));
+    out = str_concat(out, " actual_byte=");
+    out = str_concat(out, byte_repr(actual[i]));
+    return out;
+  }
+  if i >= en && i >= an {
+    return out;
+  }
+  if i >= en {
+    out = str_concat(out, " expected=end-of-string actual_byte=");
+    out = str_concat(out, byte_repr(actual[i]));
+    return out;
+  }
+  out = str_concat(out, " expected_byte=");
+  out = str_concat(out, byte_repr(expected[i]));
+  out = str_concat(out, " actual=end-of-string");
+  return out;
+}
+
+fn str_diff_message(name: str, expected: str, actual: str) -> str {
+  str out = str_concat("assertion failed: ", name);
+  out = str_concat(out, " expected=\"");
+  out = str_concat(out, escaped_preview(expected, 80));
+  out = str_concat(out, "\" actual=\"");
+  out = str_concat(out, escaped_preview(actual, 80));
+  out = str_concat(out, "\" lengths=");
+  out = str_concat(out, format::u64_to_str(str_len(expected) as u64));
+  out = str_concat(out, ",");
+  out = str_concat(out, format::u64_to_str(str_len(actual) as u64));
+  out = str_concat(out, " ");
+  out = str_concat(out, str_diff_detail(expected, actual));
+  return out;
+}
+
+fn str_ne_message(name: str, expected: str, actual: str) -> str {
+  str out = str_concat("assertion failed: ", name);
+  out = str_concat(out, " expected_not=\"");
+  out = str_concat(out, escaped_preview(expected, 80));
+  out = str_concat(out, "\" actual=\"");
+  out = str_concat(out, escaped_preview(actual, 80));
+  out = str_concat(out, "\" (values are equal)");
+  return out;
+}
+
+fn signed_diff(actual: i64, expected: i64) -> str {
+  if actual == expected {
+    return "0";
+  }
+  if actual > expected {
+    u64 mag = hash::sub_wrap_u64(actual as u64, expected as u64);
+    return str_concat("+", format::u64_to_str(mag));
+  }
+  u64 mag = hash::sub_wrap_u64(expected as u64, actual as u64);
+  return str_concat("-", format::u64_to_str(mag));
+}
+
+fn unsigned_diff(actual: u64, expected: u64) -> str {
+  if actual == expected {
+    return "0";
+  }
+  if actual > expected {
+    return str_concat("+", format::u64_to_str(actual - expected));
+  }
+  return str_concat("-", format::u64_to_str(expected - actual));
+}
+
+fn int_eq_message(name: str, expected: str, actual: str,
+                  diff: str) -> str {
+  str out = str_concat("assertion failed: ", name);
+  out = str_concat(out, " expected=");
+  out = str_concat(out, expected);
+  out = str_concat(out, " actual=");
+  out = str_concat(out, actual);
+  out = str_concat(out, " diff=");
+  out = str_concat(out, diff);
+  return out;
+}
+
+fn int_ne_message(name: str, expected: str, actual: str) -> str {
+  str out = str_concat("assertion failed: ", name);
+  out = str_concat(out, " expected_not=");
+  out = str_concat(out, expected);
+  out = str_concat(out, " actual=");
+  out = str_concat(out, actual);
+  out = str_concat(out, " (values are equal)");
+  return out;
+}
+
+fn int_cmp_message(name: str, left: str, right: str, diff: str) -> str {
+  str out = str_concat("assertion failed: ", name);
+  out = str_concat(out, " left=");
+  out = str_concat(out, left);
+  out = str_concat(out, " right=");
+  out = str_concat(out, right);
+  out = str_concat(out, " diff=");
+  out = str_concat(out, diff);
+  return out;
+}
+
+fn f64_abs(x: f64) -> f64 {
+  if x < 0.0 {
+    return 0.0 - x;
+  }
+  return x;
+}
+
+fn bool_str(b: bool) -> str {
+  return format::bool_to_str(b);
+}
+
+/// Report a contextual assertion failure when `cond` is false.
+pub fn check_msg(cond: bool, message: str) {
+  if !cond {
+    report_failure(str_concat("assertion failed: ", message));
+  }
+}
 
 /// Assert that `cond` is true.
 pub fn check(cond: bool) {
-  assert(cond);
+  if !cond {
+    report_failure("assertion failed: check expected=true actual=false");
+  }
 }
 
 /// Assert that `cond` is false.
 pub fn check_not(cond: bool) {
-  assert(!cond);
+  if cond {
+    report_failure("assertion failed: check_not expected=false actual=true");
+  }
 }
 
-/// Assert integer equality.
+/// Assert integer equality with expected/actual/diff diagnostics.
 pub fn assert_eq_i32(expected: i32, actual: i32) {
-  assert(expected == actual);
+  if expected != actual {
+    report_failure(int_eq_message(
+        "assert_eq_i32", format::i32_to_str(expected),
+        format::i32_to_str(actual),
+        signed_diff(actual as i64, expected as i64)));
+  }
 }
 
 /// Assert integer inequality.
 pub fn assert_ne_i32(expected: i32, actual: i32) {
-  assert(expected != actual);
+  if expected == actual {
+    report_failure(int_ne_message(
+        "assert_ne_i32", format::i32_to_str(expected),
+        format::i32_to_str(actual)));
+  }
 }
 
 /// Assert `a < b`.
 pub fn assert_lt_i32(a: i32, b: i32) {
-  assert(a < b);
+  if !(a < b) {
+    report_failure(int_cmp_message(
+        "assert_lt_i32", format::i32_to_str(a), format::i32_to_str(b),
+        signed_diff(b as i64, a as i64)));
+  }
 }
 
 /// Assert `a <= b`.
 pub fn assert_le_i32(a: i32, b: i32) {
-  assert(a <= b);
+  if !(a <= b) {
+    report_failure(int_cmp_message(
+        "assert_le_i32", format::i32_to_str(a), format::i32_to_str(b),
+        signed_diff(b as i64, a as i64)));
+  }
 }
 
-/// Assert `i64` equality.
+/// Assert `a > b`.
+pub fn assert_gt_i32(a: i32, b: i32) {
+  if !(a > b) {
+    report_failure(int_cmp_message(
+        "assert_gt_i32", format::i32_to_str(a), format::i32_to_str(b),
+        signed_diff(a as i64, b as i64)));
+  }
+}
+
+/// Assert `a >= b`.
+pub fn assert_ge_i32(a: i32, b: i32) {
+  if !(a >= b) {
+    report_failure(int_cmp_message(
+        "assert_ge_i32", format::i32_to_str(a), format::i32_to_str(b),
+        signed_diff(a as i64, b as i64)));
+  }
+}
+
+/// Assert `i64` equality with expected/actual/diff diagnostics.
 pub fn assert_eq_i64(expected: i64, actual: i64) {
-  assert(expected == actual);
+  if expected != actual {
+    report_failure(int_eq_message(
+        "assert_eq_i64", format::i64_to_str(expected),
+        format::i64_to_str(actual), signed_diff(actual, expected)));
+  }
 }
 
-/// Assert `u32` equality.
+/// Assert `i64` inequality.
+pub fn assert_ne_i64(expected: i64, actual: i64) {
+  if expected == actual {
+    report_failure(int_ne_message(
+        "assert_ne_i64", format::i64_to_str(expected),
+        format::i64_to_str(actual)));
+  }
+}
+
+/// Assert `u32` equality with expected/actual/diff diagnostics.
 pub fn assert_eq_u32(expected: u32, actual: u32) {
-  assert(expected == actual);
+  if expected != actual {
+    report_failure(int_eq_message(
+        "assert_eq_u32", format::u32_to_str(expected),
+        format::u32_to_str(actual),
+        unsigned_diff(actual as u64, expected as u64)));
+  }
 }
 
-/// Assert `u64` equality.
+/// Assert `u32` inequality.
+pub fn assert_ne_u32(expected: u32, actual: u32) {
+  if expected == actual {
+    report_failure(int_ne_message(
+        "assert_ne_u32", format::u32_to_str(expected),
+        format::u32_to_str(actual)));
+  }
+}
+
+/// Assert `u64` equality with expected/actual/diff diagnostics.
 pub fn assert_eq_u64(expected: u64, actual: u64) {
-  assert(expected == actual);
+  if expected != actual {
+    report_failure(int_eq_message(
+        "assert_eq_u64", format::u64_to_str(expected),
+        format::u64_to_str(actual), unsigned_diff(actual, expected)));
+  }
+}
+
+/// Assert `u64` inequality.
+pub fn assert_ne_u64(expected: u64, actual: u64) {
+  if expected == actual {
+    report_failure(int_ne_message(
+        "assert_ne_u64", format::u64_to_str(expected),
+        format::u64_to_str(actual)));
+  }
 }
 
 /// Assert `bool` equality.
 pub fn assert_eq_bool(expected: bool, actual: bool) {
-  assert(expected == actual);
+  if expected != actual {
+    str line = str_concat("assertion failed: assert_eq_bool expected=",
+                          bool_str(expected));
+    line = str_concat(line, " actual=");
+    line = str_concat(line, bool_str(actual));
+    line = str_concat(line, " diff=values differ");
+    report_failure(line);
+  }
 }
 
-/// Assert string equality.
+/// Assert `bool` inequality.
+pub fn assert_ne_bool(a: bool, b: bool) {
+  if a == b {
+    str line = str_concat("assertion failed: assert_ne_bool expected_not=",
+                          bool_str(a));
+    line = str_concat(line, " actual=");
+    line = str_concat(line, bool_str(b));
+    line = str_concat(line, " (values are equal)");
+    report_failure(line);
+  }
+}
+
+/// Assert string equality with escaped values and first differing byte.
 pub fn assert_eq_str(expected: str, actual: str) {
-  assert(expected == actual);
+  if expected != actual {
+    report_failure(str_diff_message("assert_eq_str", expected, actual));
+  }
+}
+
+/// Assert raw byte-string equality with escaped values and first differing byte.
+pub fn assert_eq_bytes(expected: str, actual: str) {
+  if expected != actual {
+    report_failure(str_diff_message("assert_eq_bytes", expected, actual));
+  }
 }
 
 /// Assert string inequality.
 pub fn assert_ne_str(expected: str, actual: str) {
-  assert(expected != actual);
+  if expected == actual {
+    report_failure(str_ne_message("assert_ne_str", expected, actual));
+  }
+}
+
+/// Assert raw byte-string inequality.
+pub fn assert_ne_bytes(expected: str, actual: str) {
+  if expected == actual {
+    report_failure(str_ne_message("assert_ne_bytes", expected, actual));
+  }
+}
+
+/// Assert `i8` equality.
+pub fn assert_eq_i8(expected: i8, actual: i8) {
+  if expected != actual {
+    report_failure(int_eq_message(
+        "assert_eq_i8", format::i64_to_str(expected as i64),
+        format::i64_to_str(actual as i64),
+        signed_diff(actual as i64, expected as i64)));
+  }
+}
+
+/// Assert `i8` inequality.
+pub fn assert_ne_i8(expected: i8, actual: i8) {
+  if expected == actual {
+    report_failure(int_ne_message(
+        "assert_ne_i8", format::i64_to_str(expected as i64),
+        format::i64_to_str(actual as i64)));
+  }
+}
+
+/// Assert `i16` equality.
+pub fn assert_eq_i16(expected: i16, actual: i16) {
+  if expected != actual {
+    report_failure(int_eq_message(
+        "assert_eq_i16", format::i64_to_str(expected as i64),
+        format::i64_to_str(actual as i64),
+        signed_diff(actual as i64, expected as i64)));
+  }
+}
+
+/// Assert `i16` inequality.
+pub fn assert_ne_i16(expected: i16, actual: i16) {
+  if expected == actual {
+    report_failure(int_ne_message(
+        "assert_ne_i16", format::i64_to_str(expected as i64),
+        format::i64_to_str(actual as i64)));
+  }
+}
+
+/// Assert `u8` equality.
+pub fn assert_eq_u8(expected: u8, actual: u8) {
+  if expected != actual {
+    report_failure(int_eq_message(
+        "assert_eq_u8", format::u32_to_str(expected as u32),
+        format::u32_to_str(actual as u32),
+        unsigned_diff(actual as u64, expected as u64)));
+  }
+}
+
+/// Assert `u8` inequality.
+pub fn assert_ne_u8(expected: u8, actual: u8) {
+  if expected == actual {
+    report_failure(int_ne_message(
+        "assert_ne_u8", format::u32_to_str(expected as u32),
+        format::u32_to_str(actual as u32)));
+  }
+}
+
+/// Assert `u16` equality.
+pub fn assert_eq_u16(expected: u16, actual: u16) {
+  if expected != actual {
+    report_failure(int_eq_message(
+        "assert_eq_u16", format::u32_to_str(expected as u32),
+        format::u32_to_str(actual as u32),
+        unsigned_diff(actual as u64, expected as u64)));
+  }
+}
+
+/// Assert `u16` inequality.
+pub fn assert_ne_u16(expected: u16, actual: u16) {
+  if expected == actual {
+    report_failure(int_ne_message(
+        "assert_ne_u16", format::u32_to_str(expected as u32),
+        format::u32_to_str(actual as u32)));
+  }
+}
+
+/// Assert `isize` equality.
+pub fn assert_eq_isize(expected: isize, actual: isize) {
+  if expected != actual {
+    report_failure(int_eq_message(
+        "assert_eq_isize", format::i64_to_str(expected as i64),
+        format::i64_to_str(actual as i64),
+        signed_diff(actual as i64, expected as i64)));
+  }
+}
+
+/// Assert `isize` inequality.
+pub fn assert_ne_isize(expected: isize, actual: isize) {
+  if expected == actual {
+    report_failure(int_ne_message(
+        "assert_ne_isize", format::i64_to_str(expected as i64),
+        format::i64_to_str(actual as i64)));
+  }
+}
+
+/// Assert `usize` equality.
+pub fn assert_eq_usize(expected: usize, actual: usize) {
+  if expected != actual {
+    report_failure(int_eq_message(
+        "assert_eq_usize", format::u64_to_str(expected as u64),
+        format::u64_to_str(actual as u64),
+        unsigned_diff(actual as u64, expected as u64)));
+  }
+}
+
+/// Assert `usize` inequality.
+pub fn assert_ne_usize(expected: usize, actual: usize) {
+  if expected == actual {
+    report_failure(int_ne_message(
+        "assert_ne_usize", format::u64_to_str(expected as u64),
+        format::u64_to_str(actual as u64)));
+  }
+}
+
+/// Assert exact `f64` equality (use only for values with an exact
+/// representation; NaN is never equal, including to itself).
+pub fn assert_eq_f64(expected: f64, actual: f64) {
+  if !(expected == actual) {
+    str line = "assertion failed: assert_eq_f64 expected=";
+    line = str_concat(line, format::f64_to_str(expected));
+    line = str_concat(line, " actual=");
+    line = str_concat(line, format::f64_to_str(actual));
+    line = str_concat(line, " diff=");
+    line = str_concat(line, format::f64_to_str(actual - expected));
+    report_failure(line);
+  }
+}
+
+/// Assert `|actual - expected| <= tolerance` (false for NaN operands).
+pub fn assert_close_f64(expected: f64, actual: f64, tolerance: f64) {
+  bool ok = true;
+  if expected != expected || actual != actual || tolerance < 0.0 ||
+     tolerance != tolerance {
+    ok = false;
+  } else {
+    f64 delta = actual - expected;
+    if f64_abs(delta) > tolerance {
+      ok = false;
+    }
+  }
+  if !ok {
+    str line = "assertion failed: assert_close_f64 expected=";
+    line = str_concat(line, format::f64_to_str(expected));
+    line = str_concat(line, " actual=");
+    line = str_concat(line, format::f64_to_str(actual));
+    line = str_concat(line, " tolerance=");
+    line = str_concat(line, format::f64_to_str(tolerance));
+    line = str_concat(line, " diff=");
+    line = str_concat(line, format::f64_to_str(actual - expected));
+    line = str_concat(line, " abs_diff=");
+    line = str_concat(line, format::f64_to_str(f64_abs(actual - expected)));
+    report_failure(line);
+  }
 }

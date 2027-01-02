@@ -13,11 +13,26 @@
  *     parses and then discards the predicate expression, so the predicate
  *     source text is recovered from the item span using the lexer and parsed
  *     by a small dedicated expression parser inside the verifier.
+ *   - `unchecked "reason" [requires cond] { ... }` blocks and
+ *     `unchecked "reason" [requires cond] impl ...` opt-ins. Unchecked
+ *     blocks record their precondition (runtime-checked when undecided);
+ *     unchecked impls have no runtime check point so undecided or missing
+ *     preconditions remain unproved until waived via --waivers.
+ *   - call-site obligations for callee `requires` clauses (arguments
+ *     substituted for callee parameters). Callee `ensures` clauses are
+ *     propagated into the caller environment for direct call bindings and
+ *     direct call returns.
+ *
+ * The solver is bounded and deterministic: interval/constant evaluation,
+ * exact linear Fourier-Motzkin refutation over a bounded integer constraint
+ * set, and bounded boolean DNF splitting. Anything outside the supported
+ * fragment remains runtime-checked/unproved (never proved), and syntactically
+ * unsupported or malformed formulas fail closed with registered E0353 and an
+ * unproved obligation.
  *
  * Statuses:
- *   proved           - the interval/abstract analysis shows the clause always
- *                      holds (requires: holds for every input; ensures: holds
- *                      on every return path; refinement: tautology over Base).
+ *   proved           - the interval/linear/boolean analysis shows the clause
+ *                      always holds under the assumptions and argument domain.
  *   runtime-checked  - well-formed, undecided; a runtime check is available
  *                      in debug/test builds and kept.
  *   unproved         - the clause could not be analysed (unsupported/malformed
@@ -30,22 +45,38 @@
  *                      file passed as waivers_path (map id -> reason string).
  *                      Waived obligations are not counted as failures.
  *
- * Exit/return codes: 0 when there are no failed/unproved obligations (all
- * proved, runtime-checked or waived), 1 when at least one obligation is
- * failed/unproved or the source has a lex/parse/sema diagnostic, 2 on
- * I/O or usage errors (unreadable file, malformed waiver file, etc.).
+ * Exit/return codes: 0 when there are no failed/unproved obligations and no
+ * E0353 formula diagnostics (all proved, runtime-checked or waived), 1 when
+ * at least one obligation is failed/unproved or the source has a lex/parse/
+ * sema/formula diagnostic, 2 on I/O or usage errors (unreadable file,
+ * malformed waiver file, etc.).
  */
 
 typedef struct LangVerifyObligation {
   char id[256];
-  char kind[24];    /* requires | ensures | refinement | invariant | decreases */
+  char kind[24];    /* requires | ensures | refinement | invariant | decreases |
+                       unchecked */
   char status[24];  /* proved | runtime-checked | unproved | failed | waived */
-  char subject[128]; /* function or type name */
+  char subject[128]; /* function, type, or callee name */
   char file[512];
   uint32_t line;
   uint32_t column;
   char message[256];
+  char formula[512];       /* normalized clause formula */
+  char solver[32];         /* interval | linear-dnf | residual | waiver | ... */
+  char receipt[160];       /* deterministic method/verdict receipt */
+  char waiver_reason[256]; /* non-empty only when status == waived */
 } LangVerifyObligation;
+
+typedef struct LangVerifyDiagnostic {
+  char code[8];
+  char file[512];
+  uint32_t line;
+  uint32_t column;
+  uint32_t end_line;
+  uint32_t end_column;
+  char message[256];
+} LangVerifyDiagnostic;
 
 typedef struct LangVerifyReport {
   LangVerifyObligation *obligations;
@@ -55,6 +86,8 @@ typedef struct LangVerifyReport {
   size_t unproved;
   size_t failed;
   size_t waived;
+  LangVerifyDiagnostic *diagnostics;
+  size_t diagnostic_count;
   int ok;
 } LangVerifyReport;
 
@@ -71,7 +104,8 @@ int lang_verify_source(const char *path, const char *src, size_t len, int json,
                        int list, const char *waivers_path);
 
 /* Collect only, without rendering. On source diagnostics returns 1 and leaves
- * a zeroed report; on I/O/waiver errors returns 2. Free with
+ * a zeroed report; on I/O/waiver errors returns 2. Formula diagnostics are
+ * included in the report and force `ok == 0`. Free with
  * lang_verify_report_free. */
 int lang_verify_collect(const char *path, const char *waivers_path,
                         LangVerifyReport *out_report);

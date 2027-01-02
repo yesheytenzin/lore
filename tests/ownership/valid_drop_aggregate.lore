@@ -1,0 +1,23 @@
+// expect: ok
+// Drop-typed aggregate fields, arrays, and match payload bindings.
+struct S { x: i32 }
+drop S { i32 y = self.x + 1; print_i32(y); }
+struct Outer { a: S, b: i32 }
+enum E { One(S), None }
+fn take(move o: Outer) { print_i32(o.b); }
+fn f() {
+  S s = S(1);
+  Outer o = Outer(move s, 2);
+  Outer o2 = Outer(S(6), 7);
+  S[2] a = [S(3), S(4)];
+  E e = E::One(S(5));
+  match e {
+    E::One(v) => { print_i32(v.x); },
+    E::None => {},
+  }
+  match o2 {
+    Outer(p, b) => { print_i32(p.x + b); },
+  }
+  take(move o);
+}
+fn main() -> i32 { f(); return 0; }

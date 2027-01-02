@@ -266,6 +266,90 @@ int main(void) {
                                    &hdr2_len) == 0);
     CHECK(hdr_len == hdr2_len && memcmp(hdr, hdr2, hdr_len) == 0);
 
+    /* Multi-range .debug_loc lists (caller-saved pinned locals) and
+     * fail-closed malformed metadata rejection. */
+    DwarfLocRange var_ranges[2];
+    memset(var_ranges, 0, sizeof(var_ranges));
+    var_ranges[0].low_pc = 0x1008u;
+    var_ranges[0].high_pc = 0x1014u;
+    var_ranges[0].loc.kind = DWARF_LOC_REG;
+    var_ranges[0].loc.reg = 10u;
+    var_ranges[1].low_pc = 0x1018u;
+    var_ranges[1].high_pc = 0x1024u;
+    var_ranges[1].loc.kind = DWARF_LOC_FBREG;
+    var_ranges[1].loc.offset = -24;
+    DwarfVarInfo listed_local;
+    memset(&listed_local, 0, sizeof(listed_local));
+    listed_local.name = "pinned";
+    listed_local.type = type_ref(t_i64);
+    listed_local.decl_line = 5u;
+    listed_local.loc = var_ranges[0].loc;
+    listed_local.loc_ranges = var_ranges;
+    listed_local.n_loc_ranges = 2u;
+    DwarfLexBlock listed_block;
+    memset(&listed_block, 0, sizeof(listed_block));
+    listed_block.low_pc = 0x1000u;
+    listed_block.high_pc = 0x1030u;
+    listed_block.vars = &listed_local;
+    listed_block.n_vars = 1u;
+    DwarfFuncInfo listed_fn = fn;
+    listed_fn.locals = &listed_local;
+    listed_fn.n_locals = 1u;
+    listed_fn.params = NULL;
+    listed_fn.n_params = 0u;
+    listed_fn.blocks = &listed_block;
+    listed_fn.n_blocks = 1u;
+    DwarfInfoModule listed_mod = mod;
+    listed_mod.funcs = &listed_fn;
+    listed_mod.n_funcs = 1u;
+    DwarfInfoImages limgs;
+    memset(&limgs, 0, sizeof(limgs));
+    CHECK(dwarf_info_build_ex(&listed_mod,
+                              DWARF_INFO_RELOCATABLE | DWARF_INFO_LOC_LISTS,
+                              &limgs) == 0);
+    CHECK(limgs.loc != NULL && limgs.loc_len > 0u);
+    CHECK(limgs.loc_relocs.n == 1u);
+    CHECK(limgs.loc_len > 4u && limgs.loc[0] == 0xffu &&
+          limgs.loc[1] == 0xffu && limgs.loc[2] == 0xffu &&
+          limgs.loc[3] == 0xffu && limgs.loc[4] == 0xffu &&
+          limgs.loc[5] == 0xffu && limgs.loc[6] == 0xffu &&
+          limgs.loc[7] == 0xffu);
+    DwarfInfoImages limgs2;
+    memset(&limgs2, 0, sizeof(limgs2));
+    CHECK(dwarf_info_build_ex(&listed_mod,
+                              DWARF_INFO_RELOCATABLE | DWARF_INFO_LOC_LISTS,
+                              &limgs2) == 0);
+    CHECK(limgs2.loc_len == limgs.loc_len &&
+          memcmp(limgs.loc, limgs2.loc, limgs.loc_len) == 0);
+    dwarf_info_images_free(&limgs2);
+    dwarf_info_images_free(&limgs);
+    DwarfLocRange bad_ranges[2];
+    memset(bad_ranges, 0, sizeof(bad_ranges));
+    bad_ranges[0].low_pc = 0x1010u;
+    bad_ranges[0].high_pc = 0x1020u;
+    bad_ranges[0].loc.kind = DWARF_LOC_REG;
+    bad_ranges[0].loc.reg = 10u;
+    bad_ranges[1].low_pc = 0x1018u;
+    bad_ranges[1].high_pc = 0x1024u;
+    bad_ranges[1].loc.kind = DWARF_LOC_REG;
+    bad_ranges[1].loc.reg = 10u;
+    listed_local.loc_ranges = bad_ranges;
+    DwarfInfoImages bad_imgs;
+    memset(&bad_imgs, 0, sizeof(bad_imgs));
+    CHECK(dwarf_info_build_ex(&listed_mod,
+                              DWARF_INFO_RELOCATABLE | DWARF_INFO_LOC_LISTS,
+                              &bad_imgs) != 0);
+    CHECK(bad_imgs.loc == NULL && bad_imgs.info == NULL);
+    DwarfFuncInfo bad_cfi_fn = fn;
+    bad_cfi_fn.body_pc = 0x2000u;
+    DwarfInfoModule bad_cfi_mod = mod;
+    bad_cfi_mod.funcs = &bad_cfi_fn;
+    uint8_t *bi = NULL, *ba = NULL, *bs = NULL, *be = NULL;
+    size_t bil = 0u, bal = 0u, bsl = 0u, bel = 0u;
+    CHECK(dwarf_info_build(&bad_cfi_mod, &bi, &bil, &ba, &bal, &bs, &bsl,
+                           &be, &bel) != 0);
+    CHECK(bi == NULL && ba == NULL && bs == NULL && be == NULL);
+
     /* Truncated record length. */
     uint8_t bad_eh[64];
     memset(bad_eh, 0, sizeof(bad_eh));

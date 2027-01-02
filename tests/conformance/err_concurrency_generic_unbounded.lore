@@ -1,0 +1,10 @@
+// test: unbounded generic parameter cannot cross a channel boundary
+// expect-error: E0200
+fn pass[T](x: T) -> chan[T] {
+  chan[T] c = chan_new[T](1);
+  chan_send(c, x);
+  return c;
+}
+fn main() -> i32 {
+  return 0;
+}

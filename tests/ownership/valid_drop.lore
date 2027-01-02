@@ -1,0 +1,16 @@
+// expect: ok
+// Valid drop declaration body and move/borrow parameter drop shapes.
+struct S { x: i32 }
+drop S {
+  i32 y = self.x + 1;
+  print_i32(y);
+}
+fn take(move s: S) { print_i32(s.x); }
+fn keep(s: S) { print_i32(s.x); }
+fn f() {
+  S a = S(1);
+  keep(a);
+  take(move a);
+  S b = S(2);
+  b = S(3);
+}

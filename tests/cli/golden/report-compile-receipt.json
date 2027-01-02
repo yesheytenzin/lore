@@ -1,0 +1,49 @@
+{
+  "diagnostics": [],
+  "kind": "compile-speed-report",
+  "ok": true,
+  "report": "compile-speed",
+  "schema_version": 1,
+  "sources": [
+    {
+      "path": "tests/cli/fixtures/reports/compile-receipt.json",
+      "role": "primary",
+      "schema_version": 1,
+      "sha256": "e7a66fd1cb5736f2b69775044f305af7503cb4903b2bd8b7aecbcf4c15ea37d3",
+      "source_kind": "compile-bench"
+    }
+  ],
+  "summary": {
+    "all_tools_available": true,
+    "all_versions_pinned": true,
+    "comparisons": {
+      "single_clean": {
+        "gcc": {
+          "rss_ratio_vs_lang": 0.7,
+          "wall_ratio_vs_lang": 0.5
+        }
+      }
+    },
+    "config": {
+      "funcs_per_module": 2,
+      "funcs_total": 4,
+      "modules": 2,
+      "runs": 2,
+      "warmups": 1
+    },
+    "fastest_wall_tool": {
+      "single_clean": "gcc",
+      "single_warm": "cargo"
+    },
+    "measurements_available": true,
+    "mode": "quick",
+    "parity_ok": true,
+    "reasons": [],
+    "receipt_ok": true,
+    "scenarios_ok": {
+      "single_clean": true,
+      "single_warm": true
+    },
+    "seed": 1
+  }
+}

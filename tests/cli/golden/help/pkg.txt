@@ -1,0 +1,16 @@
+lang pkg - package manager for path and git dependencies
+
+usage: lang pkg <tree|lock|vendor|fetch|audit|add|remove|update> [options] [dir]
+
+options:
+  --json                        print schema_version 1 JSON
+  --check                       check lockfile consistency
+  --out DIR                     vendor output directory
+  --offline                     disallow network access
+  --locked                      require lockfile agreement
+  --path REL, --git URL         dependency source for add
+  --rev REF, --tag REF, --branch REF
+  --symlink-policy reject|follow
+  --help, -h                    show this help
+
+exit codes: 0 success, 1 package error, 2 usage error

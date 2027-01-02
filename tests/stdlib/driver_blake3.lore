@@ -35,5 +35,38 @@ fn main() -> i32 {
   print_nl();
   print_bool(blake3::blake3_supported_len(big));
   print_nl();
+  str key = "whats the Elvish word for friend";
+  str ctx = "BLAKE3 2019-12-27 16:29:52 test vectors context";
+  print_str(blake3::blake3_keyed_hex(key, ""));
+  print_nl();
+  print_str(blake3::blake3_derive_hex(ctx, ""));
+  print_nl();
+  str pat = "";
+  i32 pi = 0;
+  while pi < 1025 {
+    pat = str_concat(pat, encoding::byte_to_str((pi % 251) as u8));
+    pi = pi + 1;
+  }
+  blake3::Blake3State ks = blake3::blake3_keyed_init(key);
+  ks = blake3::blake3_update(ks, text::slice(pat, 0usize, 300usize));
+  ks = blake3::blake3_update(ks, text::slice(pat, 300usize, 725usize));
+  print_str(blake3::blake3_final_hex(ks));
+  print_nl();
+  blake3::Blake3State ds = blake3::blake3_derive_init(ctx);
+  ds = blake3::blake3_update(ds, text::slice(pat, 0usize, 1024usize));
+  ds = blake3::blake3_update(ds, text::slice(pat, 1024usize, 1usize));
+  print_str(blake3::blake3_final_hex(ds));
+  print_nl();
+  print_str(blake3::blake3_keyed_hex("short", "x"));
+  print_nl();
+  print_bool(blake3::blake3_state_is_valid(blake3::blake3_keyed_init("short")));
+  print_nl();
+  assert(encoding::hex_encode(blake3::blake3_keyed_raw(key, "")) ==
+         blake3::blake3_keyed_hex(key, ""));
+  assert(encoding::hex_encode(blake3::blake3_derive_raw(ctx, "")) ==
+         blake3::blake3_derive_hex(ctx, ""));
+  assert(blake3::blake3_keyed_raw("short", "x") == "");
+  assert(encoding::hex_encode(blake3::blake3_derive_raw(ctx, "abc")) ==
+         blake3::blake3_derive_hex(ctx, "abc"));
   return 0;
 }

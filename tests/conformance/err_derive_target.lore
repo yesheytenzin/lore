@@ -1,0 +1,4 @@
+// test: @derive is only valid on struct and enum declarations
+// expect-error: E0001
+@derive(Copy)
+fn main() -> i32 { return 0; }

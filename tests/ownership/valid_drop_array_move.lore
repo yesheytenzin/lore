@@ -1,0 +1,22 @@
+// expect: ok
+// Array element moves and overwrites with move-aware drop flags.
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+struct Elem { a: S, b: S }
+fn take(move s: S) { print_i32(s.x); }
+fn main() -> i32 {
+  S[2] a = [S(1), S(2)];
+  S x = move a[0];
+  a[1] = S(3);
+  take(move x);
+  Elem[2] es = [Elem(S(4), S(5)), Elem(S(6), S(7))];
+  S y = move es[0].a;
+  es[1].b = S(8);
+  take(move y);
+  S[3] d = [S(9), S(10), S(11)];
+  i32 i = 1;
+  S z = move d[i];
+  d[0] = S(12);
+  take(move z);
+  return 0;
+}

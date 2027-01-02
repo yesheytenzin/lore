@@ -1,4 +1,5 @@
 // unchecked and extern "C" and *i32 in a comment should not count as constructs
+// reason: reviewed raw pointer signature used only to test audit failures
 fn bad(p: *i32) -> i32 {
     unchecked {
         i32 x = 1;
@@ -9,4 +10,5 @@ fn bad(p: *i32) -> i32 {
     return 0;
 }
 
+// reason: reviewed extern declaration used only to test audit failures
 extern "C" fn c_noop() -> i32;

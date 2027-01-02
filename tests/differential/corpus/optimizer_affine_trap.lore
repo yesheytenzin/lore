@@ -1,0 +1,11 @@
+fn main() -> i32 {
+  i32 i = 1;
+  i32 s = 0;
+  print_i32(1); print_nl();
+  while i < 1000 {
+    s = s + i * 3000000;
+    i = i + 1;
+  }
+  print_i32(s); print_nl();
+  return 0;
+}

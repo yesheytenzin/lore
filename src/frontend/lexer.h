@@ -160,6 +160,46 @@ int lang_lex_interp_hole(const char *src, size_t start, size_t limit,
                          size_t *out_end, LangToken **out_tokens,
                          size_t *out_count, LangDiag *diag);
 
+/* Deterministic scan-path selection for the lexer's ASCII whitespace,
+ * identifier, decimal/hex/base digit, and line-comment fast paths.
+ *
+ * AUTO selects AVX2 when the x86-64 host reports support at runtime, SSE2 on
+ * x86-64 builds, and the portable scalar path everywhere else. Explicit
+ * selection is fail-loud: requesting an ISA the build/host cannot run returns
+ * -1 and leaves the previous selection unchanged. Selection only changes how
+ * bytes are classified, never token values, diagnostics, or spans. */
+typedef enum LangLexIsa {
+  LANG_LEX_ISA_AUTO = 0,
+  LANG_LEX_ISA_SCALAR = 1,
+  LANG_LEX_ISA_SSE2 = 2,
+  LANG_LEX_ISA_AVX2 = 3
+} LangLexIsa;
+
+int lang_lex_set_isa(LangLexIsa isa);
+/* Effective ISA for the next lex call (AUTO resolved to SCALAR/SSE2/AVX2). */
+LangLexIsa lang_lex_active_isa(void);
+const char *lang_lex_isa_name(LangLexIsa isa);
+
+/* Cumulative lexer scan receipts. All counters are deterministic for a fixed
+ * input/ISA sequence and thread-safe (atomic accumulation per buffer). */
+typedef struct LangLexStats {
+  uint64_t buffers;              /* top-level lang_lex_buffer calls */
+  uint64_t input_bytes;          /* bytes supplied to those calls */
+  uint64_t tokens;               /* push_token writes (incl. EOF, error prefixes) */
+  uint64_t scan_bytes;           /* bytes consumed by accelerated scanners */
+  uint64_t simd_bytes;           /* scan_bytes classified by SIMD vectors */
+  uint64_t scalar_bytes;         /* scan_bytes classified by scalar loops */
+  uint64_t ident_scan_bytes;     /* identifier body bytes */
+  uint64_t number_scan_bytes;    /* integer/float digit-run bytes */
+  uint64_t whitespace_scan_bytes;/* horizontal space/tab run bytes */
+  uint64_t comment_scan_bytes;   /* line-comment ASCII run bytes */
+  uint64_t simd_blocks_sse2;     /* full 16-byte SSE2 vector blocks */
+  uint64_t simd_blocks_avx2;     /* full 32-byte AVX2 vector blocks */
+} LangLexStats;
+
+void lang_lex_stats(LangLexStats *out);
+void lang_lex_stats_reset(void);
+
 void lang_tokens_free(LangToken *tokens);
 const char *lang_token_kind_name(LangTokenKind kind);
 const char *lang_int_suffix_name(LangIntSuffix suffix);

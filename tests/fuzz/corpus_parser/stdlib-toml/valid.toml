@@ -1,0 +1,11 @@
+name = "lore"
+count = 7
+ratio = 1.5
+enabled = true
+nested.dotted = 0x10
+arr = [1, "two", { k = 3 }]
+[server]
+host = "localhost"
+tags = ["a", "b"]
+[[products]]
+name = "x"

@@ -1,0 +1,10 @@
+// test: moving a field out of a drop-typed array element with its own drop
+// body is rejected loudly
+// expect-error: E0200
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+fn main() -> i32 {
+  S[2] a = [S(1), S(2)];
+  i32 v = move a[0].x;
+  return v;
+}

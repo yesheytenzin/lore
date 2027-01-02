@@ -1,0 +1,9 @@
+fn boom(n: i32) -> i32 {
+  if n == 0 { return 10 / 0; }
+  return boom(n - 1);
+}
+fn main() -> i32 {
+  print_i32(7); print_nl();
+  print_i32(boom(4)); print_nl();
+  return 0;
+}

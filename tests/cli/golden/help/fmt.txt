@@ -1,0 +1,18 @@
+lang fmt - canonical formatter
+
+usage: lang fmt [options] <file>...
+
+options:
+  --check                  check formatting without writing
+  --write, -w              rewrite files in place
+  --json                   print schema_version 1 JSON
+  --config FILE            load formatter config (TOML)
+  --width N                set line width
+  --indent N               set indent width
+  --organize-imports       sort imports
+  --no-organize-imports    keep import order
+  --trailing-newline       ensure trailing newline
+  --no-trailing-newline    omit trailing newline
+  --help, -h               show this help
+
+exit codes: 0 success, 1 formatting difference or error, 2 usage error

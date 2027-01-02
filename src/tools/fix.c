@@ -11,14 +11,12 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
-typedef struct TextEdit {
-  size_t start;
-  size_t end;
-} TextEdit;
+void lang_fix_edits_free(LangFixEdit *edits) { free(edits); }
 
 /* Read a whole file. Returns 0 ok, -1 I/O error, -2 too large. */
 static int read_whole_file(const char *path, char **out_buf, size_t *out_len) {
@@ -182,70 +180,37 @@ static void emit_fix_json(int ok, int changed, const char *rule,
   fputs("}]}\n", stdout);
 }
 
-static int is_space_or_tab(char c) { return c == ' ' || c == '\t'; }
+typedef struct FixOp {
+  size_t start;
+  size_t end;
+  char *replacement;
+  size_t replacement_len;
+} FixOp;
 
-/* Compute edits removing the statements in findings.  Edits are returned in
- * ascending order and merged/de-duplicated. */
-static int build_unused_edits(const char *src, size_t len,
-                              const LangLintFinding *findings, size_t count,
-                              TextEdit **out, size_t *out_count) {
+/* Compute edits removing the statements in W0101 findings.  Edits are
+ * returned in ascending order and merged/de-duplicated. */
+int lang_fix_unused_value_edits(const char *src, size_t len,
+                                const LangLintFinding *findings, size_t count,
+                                LangFixEdit **out, size_t *out_count) {
   *out = NULL;
   *out_count = 0;
   if (count == 0) {
-    return 1;
-  }
-  TextEdit *edits = (TextEdit *)calloc(count, sizeof(*edits));
-  if (edits == NULL) {
     return 0;
+  }
+  LangFixEdit *edits = (LangFixEdit *)calloc(count, sizeof(*edits));
+  if (edits == NULL) {
+    return -1;
   }
   size_t ne = 0;
   for (size_t i = 0; i < count; i++) {
-    size_t start = findings[i].offset;
-    size_t end = findings[i].offset + findings[i].length;
-    if (start > len || end > len || start > end) {
+    if (findings[i].code == NULL ||
+        strcmp(findings[i].code, "W0101") != 0) {
       continue;
     }
-    size_t line_start = start;
-    while (line_start > 0 && src[line_start - 1u] != '\n' &&
-           src[line_start - 1u] != '\r') {
-      line_start--;
-    }
-    size_t line_end = end;
-    while (line_end < len && src[line_end] != '\n' && src[line_end] != '\r') {
-      line_end++;
-    }
-    int prefix_ws = 1;
-    for (size_t p = line_start; p < start; p++) {
-      if (!is_space_or_tab(src[p])) {
-        prefix_ws = 0;
-        break;
-      }
-    }
-    int suffix_ws = 1;
-    for (size_t p = end; p < line_end; p++) {
-      if (!is_space_or_tab(src[p])) {
-        suffix_ws = 0;
-        break;
-      }
-    }
-    if (prefix_ws && suffix_ws) {
-      start = line_start;
-      end = line_end;
-      if (end < len) {
-        if (src[end] == '\r') {
-          end++;
-          if (end < len && src[end] == '\n') {
-            end++;
-          }
-        } else if (src[end] == '\n') {
-          end++;
-        }
-      }
-    } else if (start > 0 && end < len && src[start - 1u] == ' ' &&
-               src[end] == ' ') {
-      end++;
-    }
-    if (end <= start) {
+    size_t start = 0;
+    size_t end = 0;
+    if (!lang_lint_statement_removal_range(src, len, findings[i].offset,
+                                           findings[i].length, &start, &end)) {
       continue;
     }
     if (ne > 0 && start <= edits[ne - 1u].end) {
@@ -260,33 +225,268 @@ static int build_unused_edits(const char *src, size_t len,
   }
   if (ne == 0) {
     free(edits);
-    return 1;
+    return 0;
   }
   *out = edits;
   *out_count = ne;
-  return 1;
+  return 0;
 }
 
-static char *apply_edits(const char *src, size_t len, const TextEdit *edits,
-                         size_t n_edits, size_t *out_len) {
-  size_t removed = 0;
-  for (size_t i = 0; i < n_edits; i++) {
-    removed += edits[i].end - edits[i].start;
+typedef struct FixRuleConfig {
+  int unused_value;
+  int unused_local;
+  int unreachable;
+  int unused_import;
+  int redundant_cast;
+  int deprecated;
+  int format;
+  const char *canon;
+} FixRuleConfig;
+
+static int parse_fix_rule(const char *rule, FixRuleConfig *cfg) {
+  memset(cfg, 0, sizeof(*cfg));
+  if (rule == NULL || strcmp(rule, "all") == 0) {
+    cfg->unused_value = 1;
+    cfg->unused_local = 1;
+    cfg->unreachable = 1;
+    cfg->unused_import = 1;
+    cfg->redundant_cast = 1;
+    cfg->deprecated = 1;
+    cfg->format = 1;
+    cfg->canon = "all";
+    return 0;
   }
-  size_t new_len = len - removed;
+  if (strcmp(rule, "unused-value") == 0) {
+    cfg->unused_value = 1;
+    cfg->canon = "unused-value";
+    return 0;
+  }
+  if (strcmp(rule, "unused-local") == 0) {
+    cfg->unused_local = 1;
+    cfg->canon = "unused-local";
+    return 0;
+  }
+  if (strcmp(rule, "unreachable") == 0) {
+    cfg->unreachable = 1;
+    cfg->canon = "unreachable";
+    return 0;
+  }
+  if (strcmp(rule, "unused-import") == 0) {
+    cfg->unused_import = 1;
+    cfg->canon = "unused-import";
+    return 0;
+  }
+  if (strcmp(rule, "redundant-cast") == 0) {
+    cfg->redundant_cast = 1;
+    cfg->canon = "redundant-cast";
+    return 0;
+  }
+  if (strcmp(rule, "deprecated") == 0 || strcmp(rule, "migration") == 0) {
+    cfg->deprecated = 1;
+    cfg->canon = "deprecated";
+    return 0;
+  }
+  if (strcmp(rule, "lint") == 0) {
+    cfg->unused_value = 1;
+    cfg->unused_local = 1;
+    cfg->unreachable = 1;
+    cfg->unused_import = 1;
+    cfg->redundant_cast = 1;
+    cfg->deprecated = 1;
+    cfg->canon = "lint";
+    return 0;
+  }
+  if (strcmp(rule, "whitespace") == 0 || strcmp(rule, "format") == 0) {
+    cfg->format = 1;
+    cfg->canon = strcmp(rule, "format") == 0 ? "format" : "whitespace";
+    return 0;
+  }
+  return -1;
+}
+
+static int finding_selected(const FixRuleConfig *cfg, const char *code) {
+  if (code == NULL) {
+    return 0;
+  }
+  if (strcmp(code, "W0101") == 0) {
+    return cfg->unused_value;
+  }
+  if (strcmp(code, "W0102") == 0) {
+    return cfg->unused_local;
+  }
+  if (strcmp(code, "W0104") == 0) {
+    return cfg->unreachable;
+  }
+  if (strcmp(code, "W0105") == 0) {
+    return cfg->unused_import;
+  }
+  if (strcmp(code, "W0106") == 0) {
+    return cfg->redundant_cast;
+  }
+  if (strcmp(code, "W0200") == 0) {
+    return cfg->deprecated;
+  }
+  return 0;
+}
+
+static int cmp_fix_ops(const void *a, const void *b) {
+  const FixOp *oa = (const FixOp *)a;
+  const FixOp *ob = (const FixOp *)b;
+  if (oa->start != ob->start) {
+    return oa->start < ob->start ? -1 : 1;
+  }
+  if (oa->end != ob->end) {
+    return oa->end < ob->end ? -1 : 1;
+  }
+  return 0;
+}
+
+static void free_fix_ops(FixOp *ops, size_t n) {
+  if (ops == NULL) {
+    return;
+  }
+  for (size_t i = 0; i < n; i++) {
+    free(ops[i].replacement);
+  }
+  free(ops);
+}
+
+/* Returns 0 ok, -1 allocation error, -2 conflicting edits. */
+static int collect_fix_ops(const char *src, size_t len,
+                           const LangLintFinding *findings, size_t count,
+                           const FixRuleConfig *cfg, FixOp **out,
+                           size_t *out_count) {
+  *out = NULL;
+  *out_count = 0;
+  if (count == 0) {
+    return 0;
+  }
+  FixOp *ops = (FixOp *)calloc(count, sizeof(*ops));
+  if (ops == NULL) {
+    return -1;
+  }
+  size_t n = 0;
+  for (size_t i = 0; i < count; i++) {
+    const LangLintFinding *f = &findings[i];
+    if (!finding_selected(cfg, f->code)) {
+      continue;
+    }
+    size_t start = 0;
+    size_t end = 0;
+    const char *repl = NULL;
+    size_t repl_len = 0;
+    if (f->has_fix) {
+      start = f->fix_start;
+      end = f->fix_end;
+      repl = f->fix_replacement;
+      repl_len = f->fix_replacement_len;
+    } else if (f->code != NULL && strcmp(f->code, "W0101") == 0) {
+      if (!lang_lint_statement_removal_range(src, len, f->offset, f->length,
+                                             &start, &end)) {
+        continue;
+      }
+    } else {
+      continue;
+    }
+    if (start > end || end > len) {
+      continue;
+    }
+    if (repl != NULL && repl_len > 0) {
+      char *copy = (char *)malloc(repl_len + 1u);
+      if (copy == NULL) {
+        free_fix_ops(ops, n);
+        return -1;
+      }
+      memcpy(copy, repl, repl_len);
+      copy[repl_len] = '\0';
+      ops[n].replacement = copy;
+      ops[n].replacement_len = repl_len;
+    }
+    ops[n].start = start;
+    ops[n].end = end;
+    n++;
+  }
+  if (n == 0) {
+    free(ops);
+    return 0;
+  }
+  qsort(ops, n, sizeof(*ops), cmp_fix_ops);
+  size_t merged = 0;
+  for (size_t i = 0; i < n; i++) {
+    FixOp cur = ops[i];
+    if (merged > 0) {
+      FixOp *prev = &ops[merged - 1u];
+      if (cur.start < prev->end) {
+        int both_delete = prev->replacement == NULL && cur.replacement == NULL;
+        int same_range = cur.start == prev->start && cur.end == prev->end;
+        int same_repl = same_range && prev->replacement_len == cur.replacement_len &&
+                        ((cur.replacement == NULL && prev->replacement == NULL) ||
+                         (cur.replacement != NULL && prev->replacement != NULL &&
+                          memcmp(cur.replacement, prev->replacement,
+                                 cur.replacement_len) == 0));
+        if (both_delete) {
+          if (cur.end > prev->end) {
+            prev->end = cur.end;
+          }
+          free(cur.replacement);
+          continue;
+        }
+        if (same_repl) {
+          free(cur.replacement);
+          continue;
+        }
+        free(cur.replacement);
+        free_fix_ops(ops, n);
+        return -2;
+      }
+      if (cur.start == prev->end && cur.replacement == NULL &&
+          prev->replacement == NULL) {
+        prev->end = cur.end;
+        continue;
+      }
+    }
+    ops[merged++] = cur;
+  }
+  if (merged == 0) {
+    free(ops);
+    return 0;
+  }
+  *out = ops;
+  *out_count = merged;
+  return 0;
+}
+
+static char *apply_fix_ops(const char *src, size_t len, const FixOp *ops,
+                           size_t n_ops, size_t *out_len) {
+  size_t new_len = len;
+  for (size_t i = 0; i < n_ops; i++) {
+    size_t removed = ops[i].end - ops[i].start;
+    if (removed > new_len) {
+      return NULL;
+    }
+    new_len -= removed;
+    if (ops[i].replacement_len > SIZE_MAX - new_len) {
+      return NULL;
+    }
+    new_len += ops[i].replacement_len;
+  }
   char *out = (char *)malloc(new_len + 1u);
   if (out == NULL) {
     return NULL;
   }
   size_t pos = 0;
   size_t w = 0;
-  for (size_t i = 0; i < n_edits; i++) {
-    size_t chunk = edits[i].start - pos;
+  for (size_t i = 0; i < n_ops; i++) {
+    size_t chunk = ops[i].start - pos;
     if (chunk > 0) {
       memcpy(out + w, src + pos, chunk);
       w += chunk;
     }
-    pos = edits[i].end;
+    if (ops[i].replacement_len > 0) {
+      memcpy(out + w, ops[i].replacement, ops[i].replacement_len);
+      w += ops[i].replacement_len;
+    }
+    pos = ops[i].end;
   }
   if (pos < len) {
     memcpy(out + w, src + pos, len - pos);
@@ -295,6 +495,69 @@ static char *apply_edits(const char *src, size_t len, const TextEdit *edits,
   out[w] = '\0';
   *out_len = w;
   return out;
+}
+
+static void emit_diag_error(const char *path, const char *src, size_t len,
+                            const LangDiag *diag, const char *rule, int json);
+
+static int apply_lint_fixes_loop(const FixRuleConfig *cfg, const char *path,
+                                 char **cur_io, size_t *len_io, int *owned_io,
+                                 int canon_json, int *rc_out) {
+  for (unsigned pass = 0; pass < 8; pass++) {
+    LangLintFinding *findings = NULL;
+    size_t nfind = 0;
+    LangDiag diag;
+    lang_diag_init(&diag);
+    if (lang_lint_findings(*cur_io, *len_io, path, &findings, &nfind,
+                           &diag) != 0) {
+      emit_diag_error(path, *cur_io, *len_io, &diag, cfg->canon, canon_json);
+      lang_lint_findings_free(findings, nfind);
+      return 1;
+    }
+    FixOp *ops = NULL;
+    size_t nops = 0;
+    int crc = collect_fix_ops(*cur_io, *len_io, findings, nfind, cfg, &ops,
+                              &nops);
+    if (crc == -2) {
+      fprintf(stderr, "lang: error: conflicting fixes for '%s'\n", path);
+      if (canon_json) {
+        emit_fix_json(0, 0, cfg->canon, path, 1);
+      }
+      lang_lint_findings_free(findings, nfind);
+      *rc_out = 1;
+      return 1;
+    }
+    lang_lint_findings_free(findings, nfind);
+    if (crc != 0) {
+      return 2;
+    }
+    if (nops == 0) {
+      free_fix_ops(ops, nops);
+      break;
+    }
+    size_t new_len = 0;
+    char *edited = apply_fix_ops(*cur_io, *len_io, ops, nops, &new_len);
+    free_fix_ops(ops, nops);
+    if (edited == NULL) {
+      return 2;
+    }
+    if (*owned_io) {
+      free(*cur_io);
+    }
+    *cur_io = edited;
+    *len_io = new_len;
+    *owned_io = 1;
+    if (pass == 7) {
+      fprintf(stderr, "lang: error: lint fixes for '%s' did not converge\n",
+              path);
+      if (canon_json) {
+        emit_fix_json(0, 0, cfg->canon, path, 1);
+      }
+      *rc_out = 1;
+      return 1;
+    }
+  }
+  return 0;
 }
 
 static void emit_diag_error(const char *path, const char *src, size_t len,
@@ -314,26 +577,12 @@ int lang_fix_file(const char *path, const char *rule, int check, int write,
     fprintf(stderr, "lang: error: missing input file for 'fix'\n");
     return 2;
   }
-  int do_unused = 0;
-  int do_fmt = 0;
-  const char *canon_rule = "all";
-  if (rule == NULL || strcmp(rule, "all") == 0) {
-    do_unused = 1;
-    do_fmt = 1;
-    canon_rule = "all";
-  } else if (strcmp(rule, "unused-value") == 0) {
-    do_unused = 1;
-    canon_rule = "unused-value";
-  } else if (strcmp(rule, "whitespace") == 0) {
-    do_fmt = 1;
-    canon_rule = "whitespace";
-  } else if (strcmp(rule, "format") == 0) {
-    do_fmt = 1;
-    canon_rule = "format";
-  } else {
+  FixRuleConfig cfg;
+  if (parse_fix_rule(rule, &cfg) != 0) {
     fprintf(stderr, "lang: error: unknown fix rule '%s'\n", rule);
     return 2;
   }
+  const char *canon_rule = cfg.canon;
 
   char *src = NULL;
   size_t len = 0;
@@ -363,47 +612,21 @@ int lang_fix_file(const char *path, const char *rule, int check, int write,
   size_t cur_len = len;
   int cur_owned = 0;
 
-  if (do_unused) {
-    LangLintFinding *findings = NULL;
-    size_t nfind = 0;
-    LangDiag diag;
-    lang_diag_init(&diag);
-    if (lang_lint_findings(cur, cur_len, path, &findings, &nfind, &diag) !=
-        0) {
-      emit_diag_error(path, cur, cur_len, &diag, canon_rule, json);
-      lang_lint_findings_free(findings);
+  if (cfg.unused_value || cfg.unused_local || cfg.unreachable ||
+      cfg.unused_import || cfg.redundant_cast || cfg.deprecated) {
+    int loop_rc = 0;
+    int lrc = apply_lint_fixes_loop(&cfg, path, &cur, &cur_len, &cur_owned,
+                                    json, &loop_rc);
+    if (lrc != 0) {
       if (cur_owned) {
         free(cur);
       }
       free(src);
-      return 1;
+      return lrc;
     }
-    TextEdit *edits = NULL;
-    size_t nedits = 0;
-    (void)build_unused_edits(cur, cur_len, findings, nfind, &edits, &nedits);
-    lang_lint_findings_free(findings);
-    if (nedits > 0) {
-      size_t new_len = 0;
-      char *edited = apply_edits(cur, cur_len, edits, nedits, &new_len);
-      if (edited == NULL) {
-        free(edits);
-        if (cur_owned) {
-          free(cur);
-        }
-        free(src);
-        return 2;
-      }
-      if (cur_owned) {
-        free(cur);
-      }
-      cur = edited;
-      cur_len = new_len;
-      cur_owned = 1;
-    }
-    free(edits);
   }
 
-  if (do_fmt) {
+  if (cfg.format) {
     size_t out_len = 0;
     int changed_ignored = 0;
     char *formatted =

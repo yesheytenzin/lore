@@ -1,0 +1,1 @@
+{"schema_version":1,"ok":false,"files_total":1,"files_checked":1,"files_cached":0,"diagnostics":[{"code":"E0200","message":"return type mismatch: expected 'i32', found 'str'","file":"<ROOT>/tests/conformance/err_type_mismatch.lore","line":3,"column":24,"end_line":3,"end_column":36,"severity":"error"}]}

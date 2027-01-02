@@ -590,7 +590,9 @@ static void print_size_stats(const DirectX64SizeStats *st) {
          "proof_checks_elided=%zu isel_peepholes=%zu "
          "isel_peephole_saved_bytes=%zu loops_vectorized=%zu "
          "vector_packed_elements=%zu vector_tail_elements=%zu "
-         "vector_loop_bytes=%zu\n",
+         "vector_loop_bytes=%zu vector_avx2_loops=%zu "
+         "vector_avx2_packed_elements=%zu vector_avx2_loop_bytes=%zu "
+         "vector_reduction_loops=%zu vector_reduction_elements=%zu\n",
          st->input_functions, st->output_functions, st->dead_functions,
          st->folded_functions, st->input_constants, st->output_constants,
          st->dead_constants, st->merged_constants, st->input_code_bytes,
@@ -603,7 +605,9 @@ static void print_size_stats(const DirectX64SizeStats *st) {
          st->proof_checks_elided, st->isel_peepholes,
          st->isel_peephole_saved_bytes, st->loops_vectorized,
          st->vector_packed_elements, st->vector_tail_elements,
-         st->vector_loop_bytes);
+         st->vector_loop_bytes, st->vector_avx2_loops,
+         st->vector_avx2_packed_elements, st->vector_avx2_loop_bytes,
+         st->vector_reduction_loops, st->vector_reduction_elements);
 }
 
 static int run_section_synth(const char *out_path, int as_exe, int as_min,

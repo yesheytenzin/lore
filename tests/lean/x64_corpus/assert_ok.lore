@@ -1,0 +1,7 @@
+extern "lang" fn assert(cond: bool);
+fn main() -> i32 {
+  print_i32(40); print_nl();
+  assert(41 + 1 == 42);
+  print_str("assert ok"); print_nl();
+  return 0;
+}

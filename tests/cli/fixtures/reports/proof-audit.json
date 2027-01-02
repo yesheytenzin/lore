@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "kind": "proof-audit-report",
+  "ok": true,
+  "modules": {"count": 2},
+  "forbidden_token_scan": {"violations": []},
+  "manifest": {"theorem_count": 3, "verified": 3, "violations": []},
+  "kernel_axiom_audit": {
+    "executed": true,
+    "theorems": 3,
+    "results": [{"theorem": "T.one", "axioms": []}],
+    "violations": []
+  },
+  "theorem_graph": {"node_count": 10, "edge_count": 12},
+  "coverage_matrix": {"status_counts": {"partial": 1, "proved": 2}},
+  "errors": []
+}

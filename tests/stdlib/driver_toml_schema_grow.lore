@@ -1,0 +1,143 @@
+import std::toml;
+import std::format;
+
+fn add1(sc: toml::Schema, rule: toml::SchemaRule) -> toml::Schema {
+  toml::SchemaAdd a = toml::schema_add(sc, rule);
+  assert(a.ok);
+  return a.schema;
+}
+
+fn show(label: str, r: toml::SchemaResult) {
+  print_str(label);
+  print_str(" ");
+  print_bool(r.ok);
+  print_str(" ");
+  print_i32(r.code);
+  print_str(" ");
+  print_str(r.path);
+  print_str(" ");
+  print_i32(r.offset);
+  print_str(" ");
+  print_i32(r.line);
+  print_str(":");
+  print_i32(r.column);
+  print_nl();
+}
+
+fn main() -> i32 {
+  // Recursive `**` matches any depth across tables and arrays of tables.
+  str doc = "name = \"root\"\n[server]\nname = \"api\"\n[server.tls]\nname = \"tls\"\n[[items]]\nname = \"a\"\ncode = 3\n[[items.sub]]\nname = \"b\"\ncode = 4\n";
+  toml::Schema rec = toml::schema_new();
+  rec = add1(rec, toml::schema_string_len("**.name", true, 1, 8));
+  rec = add1(rec, toml::schema_int_range("**.code", false, 1, 5));
+  toml::SchemaResult r1 = toml::validate_schema(doc, rec);
+  assert(r1.ok);
+
+  toml::SchemaResult r2 = toml::validate_schema(
+    "[a]\n[a.b]\nname = \"toolongname\"\n", rec);
+  assert(!r2.ok && r2.code == toml::SCHEMA_TOO_LONG &&
+         r2.path == "a.b.name" && r2.offset > 0);
+
+  toml::SchemaResult r3 = toml::validate_schema(
+    "name = \"ok\"\n[[items]]\nname = \"x\"\n[[items]]\nname = \"y\"\ncode = 9\n",
+    rec);
+  assert(!r3.ok && r3.code == toml::SCHEMA_OUT_OF_RANGE &&
+         r3.path == "items[1].code");
+
+  // Recursive wildcard required: at least one complete match must exist.
+  toml::SchemaResult r4 = toml::validate_schema(
+    "[a]\nother = 1\n", rec);
+  assert(!r4.ok && r4.code == toml::SCHEMA_MISSING && r4.path == "**.name");
+
+  // Recursive map fan-out: ** inside a map path checks every nested value.
+  toml::Schema mapsc = toml::schema_new();
+  mapsc = add1(mapsc, toml::schema_map_len("env", true, 1, 3));
+  mapsc = add1(mapsc, toml::schema_string_len("env.**", true, 1, 4));
+  toml::SchemaResult m1 = toml::validate_schema(
+    "[env]\nA = \"ok\"\n[env.nested]\nB = \"fine\"\n", mapsc);
+  // env itself is also a match for env.** and is a table, so a string rule
+  // must not be applied to the container; use **.leaf instead.
+  assert(!m1.ok && m1.code == toml::SCHEMA_WRONG_KIND && m1.path == "env");
+  toml::Schema leafsc = toml::schema_new();
+  leafsc = add1(leafsc, toml::schema_string_len("env.**.V", true, 1, 4));
+  toml::SchemaResult m2 = toml::validate_schema(
+    "[env]\nV = \"ok\"\n[env.nested]\nV = \"toolong\"\n", leafsc);
+  assert(!m2.ok && m2.code == toml::SCHEMA_TOO_LONG &&
+         m2.path == "env.nested.V");
+
+  // Offset-aware datetime range: UTC instant comparison, inclusive bounds,
+  // exact fractional seconds, and wrong-kind/bad-bound diagnostics.
+  toml::Schema dt = toml::schema_new();
+  dt = add1(dt, toml::schema_datetime_range(
+    "t", true, "2024-01-01T00:00:00Z", "2024-01-01T12:00:00Z"));
+  toml::SchemaResult d1 = toml::validate_schema(
+    "t = 2024-01-01T09:00:00+02:00\n", dt);
+  assert(d1.ok);
+  toml::SchemaResult d2 = toml::validate_schema(
+    "t = 2024-01-01T12:00:00Z\n", dt);
+  assert(d2.ok);
+  toml::SchemaResult d3 = toml::validate_schema(
+    "t = 2024-01-01T11:59:59.9999999Z\n", dt);
+  assert(d3.ok);
+  toml::SchemaResult d4 = toml::validate_schema(
+    "t = 2024-01-01T12:00:00.0000001Z\n", dt);
+  assert(!d4.ok && d4.code == toml::SCHEMA_OUT_OF_RANGE && d4.path == "t");
+  toml::SchemaResult d5 = toml::validate_schema(
+    "t = 2024-01-01T23:00:00-01:00\n", dt);
+  assert(!d5.ok && d5.code == toml::SCHEMA_OUT_OF_RANGE);
+  toml::SchemaResult d6 = toml::validate_schema(
+    "t = 2024-01-01T11:00:00\n", dt);
+  assert(!d6.ok && d6.code == toml::SCHEMA_WRONG_KIND);
+  toml::SchemaResult d7 = toml::validate_schema("t = 2024-01-01\n", dt);
+  assert(!d7.ok && d7.code == toml::SCHEMA_WRONG_KIND);
+  toml::SchemaResult d8 = toml::validate_schema("t = \"2024-01-01T00:00:00Z\"\n", dt);
+  assert(!d8.ok && d8.code == toml::SCHEMA_WRONG_KIND);
+  toml::Schema baddt = toml::schema_new();
+  baddt = add1(baddt, toml::schema_datetime_range(
+    "t", true, "2024-01-02T00:00:00Z", "2024-01-01T00:00:00Z"));
+  toml::SchemaResult d9 = toml::validate_schema("t = 2024-01-01T06:00:00Z\n", baddt);
+  assert(!d9.ok && d9.code == toml::SCHEMA_BAD_RULE);
+  toml::Schema baddt2 = toml::schema_new();
+  baddt2 = add1(baddt2, toml::schema_datetime_range(
+    "t", true, "2024-01-01", "2024-01-02T00:00:00Z"));
+  toml::SchemaResult d10 = toml::validate_schema("t = 2024-01-01T06:00:00Z\n", baddt2);
+  assert(!d10.ok && d10.code == toml::SCHEMA_BAD_RULE);
+
+  // Offset-aware range constraints merge conflict detection.
+  toml::Schema da = toml::schema_new();
+  da = add1(da, toml::schema_datetime_range(
+    "t", true, "2024-01-01T00:00:00Z", "2024-01-01T06:00:00Z"));
+  toml::Schema db = toml::schema_new();
+  db = add1(db, toml::schema_datetime_range(
+    "t", true, "2024-01-01T05:00:00Z", "2024-01-01T09:00:00Z"));
+  toml::SchemaMergeResult mm = toml::schema_merge(da, db, toml::SCHEMA_MERGE_COMBINE);
+  assert(mm.ok && toml::schema_count(mm.schema) == 2);
+  toml::Schema dc = toml::schema_new();
+  dc = add1(dc, toml::schema_datetime_range(
+    "t", true, "2024-01-01T07:00:00Z", "2024-01-01T09:00:00Z"));
+  toml::SchemaMergeResult mc = toml::schema_merge(da, dc, toml::SCHEMA_MERGE_COMBINE);
+  assert(!mc.ok && mc.code == toml::SCHEMA_CONFLICT);
+
+  // Recursive path rules combine with offset ranges.
+  toml::Schema combo = toml::schema_new();
+  combo = add1(combo, toml::schema_datetime_range(
+    "events[].**.when", true, "2024-01-01T00:00:00Z", "2024-01-01T12:00:00Z"));
+  toml::SchemaResult cr = toml::validate_schema(
+    "[[events]]\nwhen = 2024-01-01T10:00:00Z\n[[events]]\nwhen = 2024-01-01T13:00:00Z\n",
+    combo);
+  assert(!cr.ok && cr.code == toml::SCHEMA_OUT_OF_RANGE &&
+         cr.path == "events[1].when");
+
+  show("rec", r1);
+  show("long", r2);
+  show("item", r3);
+  show("miss", r4);
+  show("map", m2);
+  show("dtok", d1);
+  show("frac", d4);
+  show("off", d5);
+  show("kind", d6);
+  show("bad", d9);
+  show("combo", cr);
+  return 0;
+}

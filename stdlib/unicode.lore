@@ -9,8 +9,6 @@ import std::text;
 import std::encoding;
 import std::format;
 
-extern "lang" fn str_len(s: str) -> usize;
-extern "lang" fn str_concat(a: str, b: str) -> str;
 
 /// Sentinel returned by `utf8_decode_at` for malformed input (U+110000).
 pub fn invalid_codepoint() -> u32 {
@@ -272,6 +270,78 @@ pub fn utf8_valid_prefix(s: str) -> usize {
   i32 off = utf8_error_offset(s);
   if off < 0 { return str_len(s); }
   return off as usize;
+}
+
+/// Incremental UTF-8 validator state. `pending` holds at most three trailing
+/// bytes of an incomplete sequence; `processed` is the absolute byte offset
+/// where `pending` starts; `error_offset` is the first malformed or truncated
+/// byte offset (`-1` while no error has been detected).
+pub struct Utf8Stream {
+  pending: str,
+  processed: i32,
+  error_offset: i32,
+}
+
+/// Fresh incremental UTF-8 validator.
+pub fn utf8_stream_init() -> Utf8Stream {
+  return Utf8Stream("", 0, -1);
+}
+
+/// Feed a chunk into an incremental UTF-8 validator. Complete sequences are
+/// validated and discarded; a trailing incomplete sequence is buffered across
+/// chunk boundaries. The first malformed byte records its absolute offset.
+pub fn utf8_stream_update(st: Utf8Stream, chunk: str) -> Utf8Stream {
+  Utf8Stream out = st;
+  if out.error_offset >= 0 {
+    return out;
+  }
+  str buf = str_concat(out.pending, chunk);
+  usize n = str_len(buf);
+  usize i = 0usize;
+  while i < n {
+    u8 b0 = buf[i];
+    i32 need = char_len(b0);
+    if need == 0 {
+      out.error_offset = out.processed + (i as i32);
+      out.pending = "";
+      return out;
+    }
+    if i + (need as usize) > n {
+      out.pending = text::substr(buf, i, n);
+      out.processed = out.processed + (i as i32);
+      return out;
+    }
+    if need > 1 && utf8_decode_at(buf, i) == invalid_codepoint() {
+      out.error_offset = out.processed + (i as i32);
+      out.pending = "";
+      return out;
+    }
+    i = i + (need as usize);
+  }
+  out.pending = "";
+  out.processed = out.processed + (n as i32);
+  return out;
+}
+
+/// Finish an incremental UTF-8 validator: a non-empty pending partial
+/// sequence becomes a truncation error at its start offset.
+pub fn utf8_stream_finish(st: Utf8Stream) -> Utf8Stream {
+  Utf8Stream out = st;
+  if out.error_offset < 0 && out.pending != "" {
+    out.error_offset = out.processed;
+    out.pending = "";
+  }
+  return out;
+}
+
+/// True when no error was seen and no partial sequence is pending.
+pub fn utf8_stream_is_valid(st: Utf8Stream) -> bool {
+  return st.error_offset < 0 && st.pending == "";
+}
+
+/// First malformed/truncated byte offset, or `-1` when none was seen.
+pub fn utf8_stream_error_offset(st: Utf8Stream) -> i32 {
+  return st.error_offset;
 }
 
 fn simple_lower_cp(cp: u32) -> u32 {

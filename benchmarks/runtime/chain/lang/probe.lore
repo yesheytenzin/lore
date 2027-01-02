@@ -1,0 +1,51 @@
+import std::os;
+
+extern "lang" fn print_u64(x: u64);
+extern "lang" fn print_str(s: str);
+extern "lang" fn print_nl();
+extern "lang" fn lang_rt_heap_alloc_bytes() -> u64;
+
+enum Opt { None, Some(Box[Node]) }
+struct Node { v: u64, next: Opt }
+
+fn parse_u64(s: str) -> u64 {
+  u64 v = 0u64;
+  usize i = 0usize;
+  usize n = str_len(s);
+  while (i < n) {
+    u8 c = s[i];
+    v = v * 10u64 + ((c as u64) - 48u64);
+    i = i + 1usize;
+  }
+  return v;
+}
+
+fn main() -> i32 {
+  u64 a = parse_u64(os::arg(1));
+  u64 n = parse_u64(os::arg(2));
+  u64 start = lang_rt_heap_alloc_bytes();
+  Opt head = Opt::None;
+  u64 i = 0u64;
+  while (i < n) {
+    head = Opt::Some(box(Node(i + a, head)));
+    i = i + 1u64;
+  }
+  u64 acc = 0u64;
+  Opt cur = head;
+  while (true) {
+    match cur {
+      Opt::None => { break; },
+      Opt::Some(node) => {
+        acc = acc + (*node).v;
+        cur = (*node).next;
+      },
+    }
+  }
+  u64 used = lang_rt_heap_alloc_bytes() - start;
+  print_u64(acc);
+  print_nl();
+  print_str("alloc_bytes=");
+  print_u64(used);
+  print_nl();
+  return 0;
+}

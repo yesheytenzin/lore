@@ -1,0 +1,13 @@
+type Split = u8 where self < 10 || self > 200;
+fn linear_implication(x: i32, y: i32) -> i32
+  requires x >= 0 && y >= 0 && x + y <= 10
+  requires x <= 10
+  ensures result <= 10
+{ return x + y; }
+fn disjunction(x: i32) -> i32
+  requires (x > 10) || (x <= 10)
+  ensures (x > 10) || (x <= 10)
+{ return x; }
+fn split_prop(s: Split) -> u8
+  ensures result < 10 || result > 200
+{ return s; }

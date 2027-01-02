@@ -1,0 +1,71 @@
+{
+  "excluded_targets": [
+    {
+      "arch": "x86_64",
+      "id": "x86_64-apple-darwin",
+      "object_format": "macho",
+      "os": "darwin",
+      "reason": "Mach-O output, Darwin ABI/CRT, and macOS runners are not implemented or proved.",
+      "safety_claim": false,
+      "status": "excluded"
+    },
+    {
+      "arch": "aarch64",
+      "id": "aarch64-apple-darwin",
+      "object_format": "macho",
+      "os": "darwin",
+      "reason": "Mach-O output, Darwin ABI/CRT, and macOS runners are not implemented or proved.",
+      "safety_claim": false,
+      "status": "excluded"
+    },
+    {
+      "arch": "x86_64",
+      "id": "x86_64-pc-windows-msvc",
+      "object_format": "pe",
+      "os": "windows",
+      "reason": "PE/COFF output, Windows ABI/CRT, and Windows runners are not implemented or proved.",
+      "safety_claim": false,
+      "status": "excluded"
+    },
+    {
+      "arch": "x86_64",
+      "id": "x86_64-w64-mingw32",
+      "object_format": "pe",
+      "os": "windows",
+      "reason": "PE/COFF output, Windows ABI/CRT, and Windows runners are not implemented or proved.",
+      "safety_claim": false,
+      "status": "excluded"
+    },
+    {
+      "arch": "aarch64",
+      "id": "aarch64-pc-windows-msvc",
+      "object_format": "pe",
+      "os": "windows",
+      "reason": "PE/COFF output, Windows ABI/CRT, and Windows runners are not implemented or proved.",
+      "safety_claim": false,
+      "status": "excluded"
+    }
+  ],
+  "kind": "release-target-matrix",
+  "schema_version": 1,
+  "supported_targets": [
+    {
+      "abi": "gnu",
+      "arch": "x86_64",
+      "id": "x86_64-linux-gnu",
+      "object_format": "elf64",
+      "os": "linux",
+      "safety_claim": true,
+      "status": "supported"
+    },
+    {
+      "abi": "gnu",
+      "arch": "aarch64",
+      "id": "aarch64-linux-gnu",
+      "object_format": "elf64",
+      "os": "linux",
+      "safety_claim": true,
+      "status": "supported"
+    }
+  ]
+}

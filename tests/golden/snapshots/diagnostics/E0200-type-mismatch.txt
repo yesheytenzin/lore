@@ -1,0 +1,4 @@
+<ROOT>/tests/golden/fixtures/diagnostics/type_mismatch.lore:2:10: error: return type mismatch: expected 'i32', found 'str' [E0200]
+    return "not an int";
+           ^~~~~~~~~~~~
+lang: check failed: 1 error(s)

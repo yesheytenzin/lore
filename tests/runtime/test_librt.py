@@ -149,14 +149,39 @@ def main():
         "int64_t lang_rt_task_scheduler_workers(void);",
         "int64_t lang_rt_task_scheduler_stats(LangRtTaskStats *out, uint64_t size);",
         "int64_t lang_rt_timer_create(void (*callback)(void *), void *arg);",
+        "int64_t lang_rt_timer_create_owned(void (*callback)(void *), void *arg, void (*destroy_arg)(void *));",
         "int64_t lang_rt_timer_arm(int64_t timer, int64_t delay_ns);",
         "int64_t lang_rt_timer_cancel(int64_t timer);",
         "int64_t lang_rt_timer_destroy(int64_t timer);",
+        "int64_t lang_rt_timer_join(int64_t timer);",
+        "int64_t lang_rt_timer_join_timeout(int64_t timer, int64_t timeout_ns);",
+        "int64_t lang_rt_timer_close(int64_t timer);",
+    ]
+    net_decls = [
+        "int64_t lang_rt_os_net_socket(int32_t kind);",
+        "int64_t lang_rt_os_net_bind(int32_t fd, int64_t spec);",
+        "int64_t lang_rt_os_net_listen(int32_t fd, int32_t backlog);",
+        "int64_t lang_rt_os_net_accept(int32_t fd, int32_t timeout_ms);",
+        "int64_t lang_rt_os_net_connect(int32_t fd, int64_t spec);",
+        "int64_t lang_rt_os_net_send(int32_t fd, const LangStr *spec);",
+        "void *lang_rt_os_net_recv(int32_t fd, const LangStr *spec);",
+        "int64_t lang_rt_os_net_sendto(int32_t fd, const LangStr *spec);",
+        "void *lang_rt_os_net_recvfrom(int32_t fd, const LangStr *spec);",
+        "int64_t lang_rt_os_net_close(int32_t fd);",
+        "int64_t lang_rt_os_net_local_port(int32_t fd);",
+        "int64_t lang_rt_os_net_socket6(int32_t kind);",
+        "int64_t lang_rt_os_net_bind6(int32_t fd, const LangStr *spec);",
+        "int64_t lang_rt_os_net_connect6(int32_t fd, const LangStr *spec);",
+        "int64_t lang_rt_os_net_sendto6(int32_t fd, const LangStr *spec);",
+        "void *lang_rt_os_net_recvfrom6(int32_t fd, const LangStr *spec);",
     ]
     compact_header = re.sub(r"\s+", " ", header_text)
     for decl in v5_decls:
         if decl not in compact_header:
             fail(f"missing deterministic ABI v5 declaration: {decl}")
+    for decl in net_decls:
+        if decl not in compact_header:
+            fail(f"missing deterministic network ABI declaration: {decl}")
 
     header_syms = set(re.findall(r"\b(lang_rt_[A-Za-z0-9_]+)\s*\(", header_text))
 
@@ -267,6 +292,7 @@ def main():
             ("W", 0, b"rwlock-ok\n", b""),
             ("V", 0, b"sync-ok\n", b""),
             ("E", 0, b"selfdead-ok\n", b""),
+            ("Y", 0, b"lockpayload-ok\n", b""),
             ("R", 0, b"race-ok\n", b""),
             ("t", 101, b"", b"lang: runtime error [R0001]: boom\n"),
             ("f", 101, b"",

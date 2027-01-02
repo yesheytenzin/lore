@@ -1,0 +1,142 @@
+// expect: ok
+// Match payload-bound partial moves, guard fallback, early/error returns with
+// errdefer, and loop break/continue cleanup ordering.
+struct S { x: i32 }
+drop S { print_str("d"); print_i32(self.x); }
+struct Pair { a: S, b: S }
+enum E { V(Pair), W(S, S), None }
+enum T { Tup((S, S)), None }
+enum R { Ok(i32), Err(i32) }
+
+fn take(move s: S) { print_str("t"); print_i32(s.x); }
+
+fn arm(move e: E) -> i32 {
+  match e {
+    E::W(a, b) => {
+      S x = move a;
+      print_str(":");
+      take(move x);
+      print_str(":");
+      return 4;
+    },
+    E::V(p) => {
+      S x = move p.a;
+      print_str(":");
+      take(move x);
+      print_str(":");
+      return 3;
+    },
+    E::None => { return 5; },
+  }
+  return 9;
+}
+
+fn guarded(move e: E) -> i32 {
+  match e {
+    E::V(p) if p.a.x == 0 => {
+      print_str("g");
+      return 0;
+    },
+    E::V(p) => {
+      S x = move p.a;
+      print_str(":");
+      take(move x);
+      print_str(":");
+      return 6;
+    },
+    E::W(a, b) => {
+      print_i32(a.x + b.x);
+      return 7;
+    },
+    E::None => { return 5; },
+  }
+  return 9;
+}
+
+fn fail_path(c: bool) -> R {
+  errdefer { print_str("e"); }
+  defer { print_str("f"); }
+  Pair p = Pair(S(10), S(20));
+  S x = move p.a;
+  if c {
+    take(move x);
+    print_str("!");
+    return R::Err(1);
+  }
+  take(move x);
+  print_str(";");
+  return R::Ok(2);
+}
+
+fn loop_case() -> i32 {
+  i32 total = 0;
+  for i in [1, 2, 3, 4] {
+    Pair p = Pair(S(i), S(i + 10));
+    S x = move p.a;
+    if i == 2 { continue; }
+    if i == 3 { break; }
+    take(move x);
+    total = total + 1;
+  }
+  return total;
+}
+
+fn tuple_payload() -> i32 {
+  match T::Tup((S(30), S(31))) {
+    T::Tup(t) => {
+      S x = move t.0;
+      print_str(":");
+      take(move x);
+      print_str(":");
+      return 8;
+    },
+    T::None => { return 0; },
+  }
+  return 0;
+}
+
+fn nested_order() -> i32 {
+  defer { print_str("A"); }
+  Pair p = Pair(S(40), S(41));
+  if true {
+    defer { print_str("B"); }
+    S a = move p.a;
+    return 1;
+  }
+  return 0;
+}
+
+fn loop_order() -> i32 {
+  for i in [1] {
+    defer { print_str("L"); }
+    Pair p = Pair(S(50), S(51));
+    S x = move p.a;
+    if i == 1 { break; }
+    take(move x);
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  print_i32(arm(E::V(Pair(S(1), S(2)))));
+  print_str("|");
+  print_i32(arm(E::W(S(3), S(4))));
+  print_str("|");
+  print_i32(guarded(E::V(Pair(S(5), S(6)))));
+  print_str("|");
+  R a = fail_path(true);
+  print_str("|");
+  R b = fail_path(false);
+  print_str("|");
+  print_i32(loop_case());
+  print_str("|");
+  print_i32(tuple_payload());
+  print_str("|");
+  print_i32(nested_order());
+  print_str("|");
+  print_i32(loop_order());
+  print_str("|");
+  match a { R::Ok => { print_str("k"); }, R::Err => { print_str("r"); }, }
+  match b { R::Ok => { print_str("k"); }, R::Err => { print_str("r"); }, }
+  return 0;
+}

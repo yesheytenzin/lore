@@ -1,0 +1,90 @@
+// expect: ok
+// Match-payload drops: arm binding drops, unmatched wildcard/tag payloads,
+// guard failure without consuming the scrutinee, move out, and early exits.
+struct S { x: i32 }
+drop S { print_str("d"); print_i32(self.x); }
+
+enum E { One(S), Two(i32, S), None }
+enum W { Wrap(E), Empty }
+
+fn by_value(move e: E) -> i32 {
+  match e {
+    E::One(s) => { print_str("A"); print_i32(s.x); return 1; },
+    E::Two(n, _) => { print_str("B"); print_i32(n); return 2; },
+    E::None => { print_str("N"); return 0; },
+  }
+  return 9;
+}
+
+fn with_guard(move e: E) -> i32 {
+  match e {
+    E::One(s) if s.x == 1 => { print_str("g"); return 10; },
+    E::One(s) => { print_str("h"); return s.x; },
+    E::Two(n, s) => { print_str("i"); return n + s.x; },
+    E::None => { print_str("n"); return 0; },
+  }
+  return 9;
+}
+
+fn moved_out(move e: E) -> E {
+  match e {
+    E::One(s) => { return E::One(move s); },
+    E::Two(n, s) => { return E::Two(n, move s); },
+    E::None => { return E::None; },
+  }
+  return E::None;
+}
+
+fn nested(move w: W) -> i32 {
+  match w {
+    W::Wrap(E::One(s)) => { print_str("w"); print_i32(s.x); return 1; },
+    W::Wrap(E::Two(n, s)) => { print_str("x"); print_i32(n + s.x); return 2; },
+    W::Wrap(E::None) => { print_str("e"); return 3; },
+    W::Empty => { print_str("z"); return 4; },
+  }
+  return 0;
+}
+
+fn loop_matches() -> i32 {
+  i32 total = 0;
+  i32 i = 0;
+  loop {
+    i = i + 1;
+    E e = E::One(S(i));
+    match e {
+      E::One(s) => {
+        if i == 2 { continue; }
+        if i == 3 { break; }
+        total = total + s.x;
+      },
+      E::Two(n, _) => { total = total + n; },
+      E::None => {},
+    }
+  }
+  return total;
+}
+
+fn main() -> i32 {
+  print_i32(by_value(E::One(S(1))));
+  print_str(":");
+  print_i32(by_value(E::Two(2, S(3))));
+  print_str(":");
+  print_i32(with_guard(E::One(S(4))));
+  print_str(":");
+  print_i32(with_guard(E::One(S(5))));
+  print_str(":");
+  print_i32(with_guard(E::Two(6, S(7))));
+  print_str(":");
+  E r = moved_out(E::One(S(8)));
+  print_str(":");
+  print_i32(nested(W::Wrap(E::Two(9, S(10)))));
+  print_str(":");
+  print_i32(nested(W::Wrap(move r)));
+  print_str(":");
+  print_i32(loop_matches());
+  print_str(":");
+  E none = E::None;
+  print_i32(nested(W::Wrap(move none)));
+  print_str(":");
+  return 0;
+}

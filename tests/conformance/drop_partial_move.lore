@@ -1,0 +1,51 @@
+// expect: ok
+// Deterministic partial moves and overwrites of nested aggregate fields,
+// tuple elements, and array elements, dropping only remaining live values.
+struct S { x: i32 }
+drop S { print_str("d"); print_i32(self.x); }
+struct Inner { a: S, b: S }
+struct Outer { inner: Inner, c: S }
+
+fn take(move s: S) { print_str("t"); print_i32(s.x); }
+
+fn nested() -> i32 {
+  Outer o = Outer(Inner(S(1), S(2)), S(3));
+  S x = move o.inner.a;
+  print_str(":");
+  o.inner.b = S(4);
+  print_str(":");
+  take(move x);
+  print_str(":");
+  return 7;
+}
+
+fn tuple_case() -> i32 {
+  (S, S) t = (S(5), S(6));
+  S y = t.0;
+  print_str(":");
+  take(move y);
+  print_str(":");
+  (S, S) u = (move t.1, S(7));
+  print_str(":");
+  take(move u.0);
+  return 0;
+}
+
+fn array_case() -> i32 {
+  S[2] arr = [S(8), S(9)];
+  arr[1] = S(10);
+  print_str(":");
+  arr[0] = S(11);
+  print_str(":");
+  return 0;
+}
+
+fn main() -> i32 {
+  print_i32(nested());
+  print_str("|");
+  print_i32(tuple_case());
+  print_str("|");
+  print_i32(array_case());
+  print_str("|");
+  return 0;
+}

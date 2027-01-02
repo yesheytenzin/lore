@@ -1,0 +1,295 @@
+// Lore-written stage1 ELF artifact driver.
+//
+// Compiled by the Lore-written stage0 frontend/lowerer and the Lore-written
+// backend_x64 (stage0 `ir` -> backend_x64 ELF) and executed by the independent
+// Python x86-64 emulator with an offline virtual file table.  It validates
+// static ELF64 structure (ET_EXEC/EM_X86_64, two PT_LOAD RX/RW segments W^X,
+// page congruence, non-overlap, entry in RX, RW bss heap, file bounds) and
+// checks byte-identical artifact fixpoint equality.
+
+import std::encoding;
+
+global g_fail: bool = false;
+global g_errmsg: str = "";
+
+fn set_fail(msg: str) {
+  if !g_fail {
+    g_fail = true;
+    g_errmsg = msg;
+  }
+}
+
+fn fail_now(msg: str) -> i32 {
+  set_fail(msg);
+  eprint_str("stage1-elf: error: ");
+  eprint_str(g_errmsg);
+  eprint_nl();
+  return 1;
+}
+
+fn usage() {
+  eprint_str("usage: stage1_elf_driver elf <file> | fixpoint <kind> <a> <b>\n");
+}
+
+fn dec_str(x: i32) -> str {
+  if x == 0 {
+    return "0";
+  }
+  i32 v = x;
+  bool neg = false;
+  if v < 0 {
+    neg = true;
+    v = 0 - v;
+  }
+  str digits = "";
+  while v > 0 {
+    i32 d = v % 10;
+    digits = str_concat(encoding::byte_to_str((48 + d) as u8), digits);
+    v = v / 10;
+  }
+  if neg {
+    return str_concat("-", digits);
+  }
+  return digits;
+}
+
+fn load_file(path: str) -> str {
+  if !os_file_exists(path) {
+    set_fail(str_concat("file not found: ", path));
+    return "";
+  }
+  i64 sz = os_file_size(path);
+  if sz < 0i64 {
+    set_fail(str_concat("cannot size file: ", path));
+    return "";
+  }
+  if sz > 262144i64 {
+    set_fail(str_concat("file exceeds 262144-byte stage1 read limit: ", path));
+    return "";
+  }
+  str s = os_file_read(path);
+  if (str_len(s) as i64) != sz {
+    set_fail(str_concat("short read: ", path));
+    return "";
+  }
+  return s;
+}
+
+fn le_num(s: str, off: usize, count: usize) -> i64 {
+  i64 v = 0i64;
+  i64 mult = 1i64;
+  usize i = 0usize;
+  while i < count {
+    i64 b = s[off + i] as i64;
+    v = v + b * mult;
+    mult = mult * 256i64;
+    i = i + 1usize;
+  }
+  return v;
+}
+
+fn check_elf_fields(s: str) -> bool {
+  if le_num(s, 0usize, 4usize) != 1179403647i64 {
+    return false;
+  }
+  if le_num(s, 4usize, 4usize) != 65794i64 {
+    return false;
+  }
+  if le_num(s, 16usize, 2usize) != 2i64 {
+    return false;
+  }
+  if le_num(s, 18usize, 2usize) != 62i64 {
+    return false;
+  }
+  if le_num(s, 20usize, 4usize) != 1i64 {
+    return false;
+  }
+  if le_num(s, 32usize, 8usize) != 64i64 {
+    return false;
+  }
+  if le_num(s, 40usize, 8usize) != 0i64 {
+    return false;
+  }
+  if le_num(s, 52usize, 2usize) != 64i64 {
+    return false;
+  }
+  if le_num(s, 54usize, 2usize) != 56i64 {
+    return false;
+  }
+  if le_num(s, 56usize, 2usize) != 2i64 {
+    return false;
+  }
+  if le_num(s, 58usize, 2usize) != 0i64 {
+    return false;
+  }
+  if le_num(s, 60usize, 2usize) != 0i64 {
+    return false;
+  }
+  if le_num(s, 62usize, 2usize) != 0i64 {
+    return false;
+  }
+  return true;
+}
+
+fn check_elf(path: str) -> i32 {
+  str s = load_file(path);
+  if g_fail {
+    return fail_now(g_errmsg);
+  }
+  i32 len = str_len(s) as i32;
+  if len < 176 {
+    return fail_now("elf shorter than ELF64 header plus two program headers");
+  }
+  if !check_elf_fields(s) {
+    return fail_now("elf header fields are not canonical ELF64/ET_EXEC/EM_X86_64");
+  }
+  i64 entry = le_num(s, 24usize, 8usize);
+  i64 rx_type = le_num(s, 64usize, 4usize);
+  i64 rx_flags = le_num(s, 68usize, 4usize);
+  i64 rx_off = le_num(s, 72usize, 8usize);
+  i64 rx_va = le_num(s, 80usize, 8usize);
+  i64 rx_pa = le_num(s, 88usize, 8usize);
+  i64 rx_fsz = le_num(s, 96usize, 8usize);
+  i64 rx_msz = le_num(s, 104usize, 8usize);
+  i64 rx_align = le_num(s, 112usize, 8usize);
+  i64 rw_type = le_num(s, 120usize, 4usize);
+  i64 rw_flags = le_num(s, 124usize, 4usize);
+  i64 rw_off = le_num(s, 128usize, 8usize);
+  i64 rw_va = le_num(s, 136usize, 8usize);
+  i64 rw_pa = le_num(s, 144usize, 8usize);
+  i64 rw_fsz = le_num(s, 152usize, 8usize);
+  i64 rw_msz = le_num(s, 160usize, 8usize);
+  i64 rw_align = le_num(s, 168usize, 8usize);
+  if rx_type != 1i64 {
+    return fail_now("elf program headers must both be PT_LOAD");
+  }
+  if rw_type != 1i64 {
+    return fail_now("elf program headers must both be PT_LOAD");
+  }
+  if rx_flags != 5i64 {
+    return fail_now("elf segments must be RX then RW (W^X)");
+  }
+  if rw_flags != 6i64 {
+    return fail_now("elf segments must be RX then RW (W^X)");
+  }
+  if rx_align != 4096i64 {
+    return fail_now("elf p_align must be 4096");
+  }
+  if rw_align != 4096i64 {
+    return fail_now("elf p_align must be 4096");
+  }
+  if rx_pa != rx_va {
+    return fail_now("elf p_paddr differs from p_vaddr");
+  }
+  if rw_pa != rw_va {
+    return fail_now("elf p_paddr differs from p_vaddr");
+  }
+  if rx_va < 4096i64 {
+    return fail_now("elf segment vaddr is implausible");
+  }
+  if rw_va < 4096i64 {
+    return fail_now("elf segment vaddr is implausible");
+  }
+  if rx_off % 4096i64 != rx_va % 4096i64 {
+    return fail_now("elf p_offset/p_vaddr are not page-congruent");
+  }
+  if rw_off % 4096i64 != rw_va % 4096i64 {
+    return fail_now("elf p_offset/p_vaddr are not page-congruent");
+  }
+  if rx_fsz <= 0i64 {
+    return fail_now("elf segment sizes are not canonical (RW needs bss)");
+  }
+  if rx_msz != rx_fsz {
+    return fail_now("elf segment sizes are not canonical (RW needs bss)");
+  }
+  if rw_fsz <= 0i64 {
+    return fail_now("elf segment sizes are not canonical (RW needs bss)");
+  }
+  if rw_msz <= rw_fsz {
+    return fail_now("elf segment sizes are not canonical (RW needs bss)");
+  }
+  if rx_off < 0i64 {
+    return fail_now("elf segment file range outside file");
+  }
+  if rw_off < 0i64 {
+    return fail_now("elf segment file range outside file");
+  }
+  if rx_off + rx_fsz > (len as i64) {
+    return fail_now("elf segment file range outside file");
+  }
+  if rw_off + rw_fsz > (len as i64) {
+    return fail_now("elf segment file range outside file");
+  }
+  if rx_va + rx_msz > rw_va {
+    return fail_now("elf segments overlap or are out of canonical order");
+  }
+  if rx_off + rx_fsz > rw_off {
+    return fail_now("elf segments overlap or are out of canonical order");
+  }
+  if entry < rx_va {
+    return fail_now("elf entry is not inside the RX segment");
+  }
+  if entry >= rx_va + rx_fsz {
+    return fail_now("elf entry is not inside the RX segment");
+  }
+  print_str("elf-ok bytes=");
+  print_str(dec_str(len));
+  print_str(" entry=");
+  print_str(dec_str(entry as i32));
+  print_str(" rx=");
+  print_str(dec_str(rx_fsz as i32));
+  print_str(" rw=");
+  print_str(dec_str(rw_fsz as i32));
+  print_str(" rwmem=");
+  print_str(dec_str(rw_msz as i32));
+  print_nl();
+  return 0;
+}
+
+fn check_fixpoint(kind: str, a_path: str, b_path: str) -> i32 {
+  str a = load_file(a_path);
+  if g_fail {
+    return fail_now(g_errmsg);
+  }
+  str b = load_file(b_path);
+  if g_fail {
+    return fail_now(g_errmsg);
+  }
+  if str_len(a) != str_len(b) {
+    return fail_now(str_concat("fixpoint mismatch for kind ", kind));
+  }
+  if a != b {
+    return fail_now(str_concat("fixpoint mismatch for kind ", kind));
+  }
+  print_str("fixpoint-ok kind=");
+  print_str(kind);
+  print_str(" bytes=");
+  print_str(dec_str(str_len(a) as i32));
+  print_nl();
+  return 0;
+}
+
+fn main() -> i32 {
+  i32 argc = os_args_count();
+  if argc < 2 {
+    usage();
+    return 2;
+  }
+  str cmd = os_arg(1);
+  if cmd == "elf" {
+    if argc != 3 {
+      usage();
+      return 2;
+    }
+    return check_elf(os_arg(2));
+  }
+  if cmd == "fixpoint" {
+    if argc != 5 {
+      usage();
+      return 2;
+    }
+    return check_fixpoint(os_arg(2), os_arg(3), os_arg(4));
+  }
+  usage();
+  return 2;
+}

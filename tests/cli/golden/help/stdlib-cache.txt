@@ -1,0 +1,14 @@
+lang stdlib-cache - build/verify deterministic precompiled stdlib headers
+
+usage: lang stdlib-cache build [--stdlib DIR] [--out PATH] [--json]
+       lang stdlib-cache verify [--cache PATH] [--stdlib DIR] [--json]
+       lang stdlib-cache list [--cache PATH] [--json]
+
+options:
+  --json        print schema_version 1 JSON
+  --stdlib DIR  stdlib source directory (default: repo/stdlib)
+  --out PATH    artifact output path for build
+  --cache PATH  artifact input path for verify/list
+  --help, -h    show this help
+
+exit codes: 0 success, 1 validation failure, 2 usage/IO error

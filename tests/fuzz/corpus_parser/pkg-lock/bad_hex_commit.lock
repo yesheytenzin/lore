@@ -1,0 +1,6 @@
+lock_version = 1
+[package.gitdep]
+source = "git"
+git = "file:///repo"
+ref = "branch:main"
+commit = "zzzz"

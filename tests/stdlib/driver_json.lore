@@ -1,4 +1,6 @@
 import std::json;
+import std::encoding;
+import std::text;
 
 fn main() -> i32 {
   print_bool(json::validate("{\"a\": [1, -2.5e+3, true, false, null, \"x\\n\\u0041\"]}"));
@@ -17,11 +19,207 @@ fn main() -> i32 {
   print_nl();
   print_str(json::quote("a\"b\\c\n"));
   print_nl();
-  print_str(json::object2("name", json::quote("a\"b\n"),
-                          "n", json::number_i32(-7)));
+  str[2] keys = ["name", "n"];
+  str[2] values = [json::quote("a\"b\n"), json::number_i32(-7)];
+  print_str(json::object_entries(&keys, &values, 2));
   print_nl();
-  print_str(json::array3(json::boolean(true), json::null(),
-                         json::number_i64(123i64)));
+  str[3] elems = [json::boolean(true), json::null(), json::number_i64(123i64)];
+  print_str(json::array_values(&elems, 3));
+  print_nl();
+  print_str(json::pretty("{\"a\":[1,2],\"b\":{\"c\":true}}", 2));
+  print_nl();
+  print_str(json::pretty("[]", 2));
+  print_nl();
+  print_bool(json::pretty("[1,", 2) == "");
+  print_nl();
+  json::DecodedString d =
+    json::decode_string("\"a\\u00e9\\ud83d\\ude00\\n\"");
+  print_bool(d.ok);
+  print_nl();
+  print_str(encoding::hex_encode(d.text));
+  print_nl();
+  print_bool(json::decode_string("\"\\ud800\"").ok);
+  print_nl();
+  print_str(json::decode_string("\"\\\\\\\"\\/\\b\\f\\r\\t\"").text);
+  print_nl();
+
+  // AST parse, traversal, lookup and AST serialization.
+  json::JsonResult doc = json::parse(
+    "{\"a\": [1, -2.5e+3, true, null, \"x\\n\\u00e9\"], \"b\": {}}");
+  print_bool(doc.ok);
+  print_nl();
+  print_i32(doc.code);
+  print_nl();
+  print_i32(doc.offset);
+  print_nl();
+  print_i32(json::node_count(doc.value));
+  print_nl();
+  print_str(json::kind_name(json::root_kind(doc.value)));
+  print_nl();
+  i32 arr_node = json::object_get(doc.value, 0, "a");
+  print_bool(arr_node >= 0);
+  print_nl();
+  print_bool(json::object_has(doc.value, 0, "missing"));
+  print_nl();
+  print_bool(json::object_has(doc.value, 0, "b"));
+  print_nl();
+  print_i32(json::child_count(doc.value, arr_node));
+  print_nl();
+  print_str(json::number_at(doc.value, json::array_get(doc.value, arr_node, 1)));
+  print_nl();
+  print_bool(json::bool_at(doc.value, json::array_get(doc.value, arr_node, 2)));
+  print_nl();
+  print_str(json::kind_name(json::kind_at(doc.value,
+            json::array_get(doc.value, arr_node, 3))));
+  print_nl();
+  print_str(encoding::hex_encode(
+    json::string_at(doc.value, json::array_get(doc.value, arr_node, 4))));
+  print_nl();
+  print_str(json::kind_name(json::kind_at(doc.value,
+            json::child_at(doc.value, 0, 1))));
+  print_nl();
+  print_str(json::key_at(doc.value, json::child_at(doc.value, 0, 0)));
+  print_nl();
+  print_i32(json::array_get(doc.value, arr_node, 99));
+  print_nl();
+  print_str(json::kind_name(json::kind_at(doc.value, 999)));
+  print_nl();
+  print_str(json::write_compact(doc.value));
+  print_nl();
+  print_str(json::write_pretty(doc.value, 2));
+  print_nl();
+  json::JsonResult rt = json::parse(json::write_compact(doc.value));
+  print_bool(rt.ok);
+  print_nl();
+  print_str(json::write_compact(rt.value));
+  print_nl();
+  json::JsonResult uni = json::parse("\"\\ud83d\\ude00\"");
+  print_bool(uni.ok);
+  print_nl();
+  print_str(encoding::hex_encode(json::string_at(uni.value, 0)));
+  print_nl();
+  print_str(encoding::hex_encode(json::write_compact(uni.value)));
+  print_nl();
+
+  // Deterministic failures: malformed, duplicate keys, limits.
+  json::JsonResult bad = json::parse("{\"a\": [1,]}");
+  print_bool(bad.ok);
+  print_nl();
+  print_i32(bad.code);
+  print_nl();
+  print_i32(bad.offset);
+  print_nl();
+  print_str(json::error_message(bad.code));
+  print_nl();
+  print_bool(json::write_compact(bad.value) == "");
+  print_nl();
+  json::JsonResult dup = json::parse("{\"a\":1,\"\\u0061\":2}");
+  print_bool(dup.ok);
+  print_nl();
+  print_i32(dup.code);
+  print_nl();
+  print_i32(dup.offset);
+  print_nl();
+  json::JsonResult trail = json::parse("1 2");
+  print_i32(trail.code);
+  print_nl();
+  print_i32(trail.offset);
+  print_nl();
+  json::JsonResult badnum = json::parse("01");
+  print_i32(badnum.code);
+  print_nl();
+  print_i32(badnum.offset);
+  print_nl();
+  json::JsonResult badstr = json::parse("\"\\ud800\"");
+  print_i32(badstr.code);
+  print_nl();
+  print_i32(badstr.offset);
+  print_nl();
+  str deep33 = str_concat(text::repeat("[", 33), "0");
+  deep33 = str_concat(deep33, text::repeat("]", 33));
+  json::JsonResult deep = json::parse(deep33);
+  print_i32(deep.code);
+  print_nl();
+  print_i32(deep.offset);
+  print_nl();
+  str deep32 = str_concat(text::repeat("[", 32), "0");
+  deep32 = str_concat(deep32, text::repeat("]", 32));
+  json::JsonResult okdeep = json::parse(deep32);
+  print_bool(okdeep.ok);
+  print_nl();
+  print_i32(json::node_count(okdeep.value));
+  print_nl();
+
+  // AST builders and builder failures.
+  json::JsonTree arr = json::array_value();
+  json::JsonResult a1 = json::array_append(arr, json::string_value("hi"));
+  json::JsonResult a2 = json::array_append(a1.value, json::bool_value(true));
+  json::JsonResult a3 = json::array_append(a2.value, json::number_value("-7").value);
+  print_bool(a3.ok);
+  print_nl();
+  print_str(json::write_compact(a3.value));
+  print_nl();
+  print_str(json::write_pretty(a3.value, 1));
+  print_nl();
+  json::JsonTree obj = json::object_value();
+  json::JsonResult o1 = json::object_put(obj, "arr", a3.value);
+  json::JsonResult o2 = json::object_put(o1.value, "nil", json::null_value());
+  print_bool(o2.ok);
+  print_nl();
+  print_str(json::write_compact(o2.value));
+  print_nl();
+  json::JsonResult od = json::object_put(o2.value, "nil", json::bool_value(false));
+  print_bool(od.ok);
+  print_nl();
+  print_i32(od.code);
+  print_nl();
+  json::JsonResult wt = json::array_append(o2.value, json::null_value());
+  print_bool(wt.ok);
+  print_nl();
+  print_i32(wt.code);
+  print_nl();
+  json::JsonResult bn = json::number_value("1.");
+  print_bool(bn.ok);
+  print_nl();
+  print_i32(bn.code);
+  print_nl();
+  json::JsonTree cap = json::array_value();
+  i32 cap_ok = 0;
+  i32 cap_bad = 0;
+  i32 ci = 0;
+  while ci < 256 {
+    json::JsonResult cp = json::array_append(cap, json::null_value());
+    if cp.ok {
+      cap = cp.value;
+      cap_ok = cap_ok + 1;
+    } else {
+      cap_bad = cp.code;
+    }
+    ci = ci + 1;
+  }
+  print_i32(cap_ok);
+  print_nl();
+  print_i32(cap_bad);
+  print_nl();
+  print_i32(json::node_count(cap));
+  print_nl();
+
+  // Input length limit (<= JSON_MAX_INPUT bytes accepted for syntax scan).
+  str big = " ";
+  i32 di = 0;
+  while di < 16 {
+    big = str_concat(big, big);
+    di = di + 1;
+  }
+  json::JsonResult at_limit = json::parse(big);
+  print_i32(at_limit.code);
+  print_nl();
+  print_i32(at_limit.offset);
+  print_nl();
+  json::JsonResult over_limit = json::parse(str_concat(big, " "));
+  print_i32(over_limit.code);
+  print_nl();
+  print_i32(over_limit.offset);
   print_nl();
   return 0;
 }

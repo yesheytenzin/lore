@@ -1,0 +1,5 @@
+// test: @repr(c) enum tag must be i32 or u32
+// expect-error: E0200
+@repr(c, f64)
+enum Bad { A, B }
+fn main() -> i32 { return 0; }

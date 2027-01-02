@@ -1,0 +1,51 @@
+// Closed bootstrap-subset corpus fixture.
+import std::encoding;
+
+global g_seed: i32 = 7;
+
+struct Pair {
+  left: i32,
+  right: str,
+}
+
+global g_pair: Pair = Pair(1, "x");
+
+fn pick(a: i32, b: i32) -> i32 {
+  if a > b {
+    return a;
+  } else if a == b {
+    return a;
+  } else {
+    return b;
+  }
+}
+
+fn compute(n: i32) -> i32 {
+  i32 total = 0;
+  i32 i = 0;
+  while i < n {
+    i = i + 1;
+    if i == 3 {
+      continue;
+    }
+    if i > 8 {
+      break;
+    }
+    total = total + i;
+  }
+  Pair p = Pair(total, "ok");
+  p.left = p.left + g_seed;
+  str s = p.right;
+  bool ok = !false && (true || false);
+  i32 idx = 0;
+  u8 first = "abc"[idx];
+  i32 code = first as i32;
+  if ok && code == 97 {
+    return pick(p.left, -1) + (2 * 3);
+  }
+  return 0;
+}
+
+fn main() -> i32 {
+  return compute(10);
+}

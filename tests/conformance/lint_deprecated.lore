@@ -1,0 +1,6 @@
+// test: deprecated declaration reference warning
+// expect-lint: W0200
+@deprecated(new_fn)
+fn old_fn() -> i32 { return 1; }
+fn new_fn() -> i32 { return 2; }
+fn main() -> i32 { return old_fn(); }

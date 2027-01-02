@@ -5,9 +5,11 @@ registry of emitted codes (`E####`, `R####`, `W####`); this file defines
 rendering, process behavior, JSON shape, determinism, and robustness rules.
 A code MUST NOT be emitted until registered in `diagnostics.md` with at
 least one covering test directive (`spec-check` enforces this): a
-`tests/conformance/` fixture for source-triggerable codes, or a unit test
-under `tests/unit/` for internal-only (`E0000`) and package-tool (`E0345`)
-diagnostics.
+`tests/conformance/` or `tests/ownership/` fixture for source-triggerable
+codes, or a unit/CLI test under `tests/unit/` or `tests/cli/` for internal-only
+(`E0000`) and tool/package diagnostics (`E0345`, `E0346`, `E0350`–`E0353`,
+`E0372`). `spec/rule-matrix.toml` maps every code to its rule, spec section,
+trigger fixture/unit test, and Lean status where safety-relevant.
 
 ## §08.1 Diagnostic model
 
@@ -63,7 +65,18 @@ diagnostics.
     shift/div edge (`MIN / -1`), (`§04.3`).
   - `R0003` `divide_by_zero` — integer division/remainder by zero (`§04.3`).
   - `R0004` `contract_violation` — runtime contract check failed
-    (`requires`/`ensures`/`invariant`/`decreases`, `§13.2`).
+    (`requires`/`ensures`/`invariant`/`decreases`, `unchecked requires`,
+    `§13.2`).
+  - `R0005` `null_pointer` — null `ptr[T]` dereference or null pointer
+    arithmetic (`§07.3`, `docs/pointers.md`).
+  - `R0006` `concurrency_error` — negative delay for delayed spawn or timer
+    arm, shared-runtime task/timer handle allocation failure, or linear
+    guard acquisition/access/unlock failure (including write through a read
+    guard) (`§10.0`, `§10.6`, `§10.8`).
+  - `R0007` `dangling_view` — invalid view handle, dead owning frame/binding,
+    or view into a freed `Box`.
+  - `R0008` `read_only_view` — write or mutable reborrow through a read-only
+    view.
 - Traps are **defined runtime failures**, never undefined behavior. A trap
   reports code, message, and a source-located frame (module, function, line,
   column). Debug/dev builds include full frames; release builds flush stderr
@@ -82,7 +95,6 @@ diagnostics.
   - unreachable statement reached (`unreachable`);
   - invalid enum tag / corrupted value in unchecked paths;
   - concurrency boundary violations (e.g. mutex misuse detected in debug);
-  - null-like pointer dereference in an unchecked path where detectable;
   - error-result boundary (uncaught error crossing a non-result boundary).
 - Tests use directives `// expect-trap: R####`,
   `// expect-trap-location: L:C func`, and `// expect-trap-frames: N`
@@ -157,8 +169,13 @@ diagnostics.
   (ASan/UBSan/TSan for runtime) run in CI (`plan/04-compiler.md` §5,
   `plan/06-safety.md` §6).
 - Malformed store/cache entries are dropped and recomputed, never trusted;
-  malformed external artifacts (objects/IR from disk) fail verification with
-  `E0000` context or a dedicated input diagnostic, never execute.
+  store opens reject bad magic/unknown versions without modification, recover
+  torn trailing records by truncating to the last valid boundary, verify
+  digest/header metadata before accepting index entries, and do not silently
+  fall back on malformed configuration (e.g. an invalid cache budget emits a
+  loud diagnostic); malformed external artifacts (objects/IR from disk) fail
+  verification with `E0000` context or a dedicated input diagnostic, never
+  execute.
 - Diagnostics themselves are bounded: message length caps, bounded number of
   notes/fixes/spans, and `--max-errors` bound prevents output flooding on
   hostile input.
@@ -174,9 +191,12 @@ diagnostics.
   schema and stable codes. A fix that changes code must be validated by
   re-running the frontend and round-trip tests.
 - Contract/verification failures (`§13`) are compile/verify diagnostics with
-  stable obligation IDs and exit `1`; runtime contract checks in debug/test
-  builds trap with the reserved contract-violation trap code once registered.
-- Reserved compile diagnostic ranges documented in `diagnostics.md`
-  (ownership `E03xx`, modules `E0340/E0341/E0371`, linear `E0303/E0304`,
-  effects, refinement, FFI converter codes, etc.) remain reserved until
-  registered with tests; implementations MUST NOT emit unregistered codes.
+  stable obligation IDs and exit `1`; runtime contract checks trap with the
+  registered `R0004` code (exit `101`) across VM and native backends.
+- Registered compile diagnostics include ownership `E0301`–`E0307`, modules
+  `E0340`/`E0341`/`E0371`, effects `E0370`/`E0373`, pointer gating `E0207`,
+  contracts/verify `E0346`/`E0353`, tooling `E0345`/`E0350`–`E0352`/`E0372`
+  (`diagnostics.md`). Remaining reserved ranges (additional refinement/FFI/
+  layout details, etc.) remain reserved until registered with tests and
+  `spec/rule-matrix.toml` mappings; implementations MUST NOT emit unregistered
+  codes.

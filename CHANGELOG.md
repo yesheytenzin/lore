@@ -1,5 +1,59 @@
 ## Unreleased
 
+- CSV configurable reader slice (task #86): `stdlib/csv.lore` adds `CsvConfig`/`csv_config_new`/`csv_reader_configured` with delimiter, quote, escape byte, doubled-quote policy, `CSV_EOL_ANY`/`LF`/`CRLF` newline policy, optional header consumption/exposure, strict malformed-quoting detection (`CSV_ERR_UNTERMINATED_QUOTE`/`UNQUOTED_QUOTE`/`CHAR_AFTER_QUOTE`/`DANGLING_ESCAPE`/`BARE_CR`/`BARE_LF`) with exact byte and 1-based line/column offsets and sticky errors, configurable `field_count_with`/`field_at_with`, `csv_validate`, and `csv_reader_from_read[R: io::Read]`; legacy `csv_reader_new`/field/row APIs retain lenient comma/double-quote defaults, and configured strict readers round-trip default/custom writer output. Added `driver_csv_config.lore`, VM/native/Python `csv` interop (custom dialect escape/no-doubling/CRLF, default CRLF/header/multiline, malformed offsets, >64 KiB streaming and tail error) and updated docs/spec/inventory (`717` audited APIs)/regression baseline.
+- Generic `Option`/`Result` callback combinators (task #83):
+  `prelude::option_map/map_or/and_then/or_else/filter/flatten/ok_or_else` and
+  `result_map/map_err/and_then/or_else/map_or/unwrap_or_else/
+  unwrap_err_or_else` with consuming `move` receivers/fallbacks and
+  move-correct payload forwarding for Copy, `str`, aggregate, and drop-typed
+  payloads. Function-value signatures now accept owning aggregate payloads
+  and generic type parameters alongside scalar/`str`/`f64`/void, with
+  monomorphized generic callbacks and trait-bound checks; `Box`/linear,
+  view, pointer, trait-object, and nested function signatures stay E0200
+  fail-closed and RISC-V enum/aggregate combinators stay E0000 fail-closed.
+  Added VM/direct/fast/ARM64/LLVM/compact/min-size parity tests, conformance
+  positive/negative fixtures, trap/cleanup/generic-function-value coverage,
+  docs/spec/feature updates, prelude budget review (30→44), safety inventory
+  refresh and regression baseline update; also reject native tail calls that
+  pass frame-local address arguments (`src/ir/tailcall.h`).
+
+- Compact aggregate layout slice (task #63): `--layout=compact` now packs
+  `bool`/`i8`/`i16`/`u8`/`u16`/packed-enum fields and array elements into
+  aligned 1/2/4/8-byte native cells across direct/fast x86-64 and AArch64
+  (signed/unsigned narrow loads, word-rounded copies, address/extern/repr-c
+  pinning) and narrows LLVM struct/array storage with boundary trunc/sext/zext;
+  enum packing adds narrow 8/16-bit and multi-payload FIELDS, single-variant
+  64-bit payloads, and null-handle NICHE64 packing for non-null `Box`/view/fn
+  options with safe per-type fallback; direct/fast/ARM64 and LLVM DWARF now
+  describe compact sizes, offsets and narrow integer types; expanded
+  `LangIrLayoutStats`/IR-JSON layout receipts; added
+  `tests/backend/test_layout_compact.py` and unit coverage for narrow cells,
+  packed/wide/niche enums, pinning, traps, ownership/uninitialized negatives,
+  and RISC-V fail-closed behavior; docs/layout.md and spec/runtime.md updated.
+
+- Stdlib API cleanup slice (task #90): added canonical monomorphized generic
+  `core::min/max/abs/clamp/sign/copy_value/swap_pair` and
+  `math::gcd/lcm/pow`, plus slice-view `format::concat_slice`,
+  `csv::format_row`, `json::array_values`/`object_entries`, and
+  `toml::inline_table_entries`; 37 width/arity-suffixed wrappers remain
+  accepted with `@deprecated` (19 core/math wrappers with mechanical
+  `lang fix --rule migration` replacements, 18 arity wrappers with documented
+  call-shape migrations). Migrated in-tree drivers/examples/stdlib callers,
+  added deterministic `scripts/stdlib-api-inventory.py` report/table (470
+  matched APIs: 37 deprecated, 433 active justified) with `--check-doc`
+  test coverage, compatibility positive/negative/migration fixtures, updated
+  `docs/stdlib.md`/`spec/stdlib.md`, refreshed safety inventory (634 APIs)
+  and regression baseline.
+- Lint/fix semantic and overlay upgrade + compatibility corpus: loader now accepts in-memory overlays and exposes deterministic content/module hashes (`lang_program_load_source_overlays`, `lang_program_module_hash`, `lang_program_content_hash`); lint resolves imported modules through the overlays, runs the merged program's semantic pass, and adds type-aware `W0106` redundant cast with a suffix-only structured fix and `redundant-cast` fix rule; `lang fix` accepts `--apply`; LSP diagnostics/code actions pass all open documents as overlays and background diagnostic jobs snapshot open overlays so unsaved imported changes invalidate deterministically; added `tests/compat/` positive/negative/migration corpus with `test_compat.py`, `spec/stability.toml`, `docs/stability.md`, and `docs/migration.md` (schema-versioned tiers, deprecation cycle, and migration guide); new unit/CLI/LSP/conformance receipts.
+
+- Bounded `@derive(Copy)` / `@derive(Eq)`: closed non-macro derivations on non-generic struct/enum declarations with deterministic declaration-order expansion, bounded recursive eligibility checks (depth 64), `E0001` attribute/duplicate/unsupported/target diagnostics and `E0200` ineligible-field/generic/recursive/underived-equality diagnostics with spans. `@derive(Copy)` integrates with the ownership Copy marker; `@derive(Eq)` adds structural `==`/`!=` for derived structs/enums across the VM, IR, direct/fast x86-64, ARM64, LLVM, and compact layouts, including nested aggregates, enums with payloads, and tuples of derived types. Added conformance/unit/VM/backend tests, grammar/spec/feature/docs updates (`docs/derive.md`), and task receipts.
+
+- Auditable status reports and `--no-cache`: `lang report <proof-status|safety-status|compile-speed|performance> [--json] [--from PATH] [--waivers PATH]` summarizes deterministic proof/audit/benchmark artifacts as schema-version-1 JSON or text with source paths and SHA-256 digests, no timestamps, exit `1` on source failure, and registered `E0350`/`E0351` diagnostics (exit `2`) for missing/malformed artifacts. Added `--no-cache` to `check`/`build` (no persistent store reads/writes, identical diagnostics/output bytes), gate checks/report generation from existing artifacts, `tests/cli/test_reports.py` JSON/text/help snapshots and failure/side-effect/determinism coverage, and updated walkthrough/spec/task docs.
+
+- Direct x86-64 `--min-size` binary size: immutable string descriptors are emitted in RODATA in the size profile, so read-only-only programs need a single R+X PT_LOAD with no R+W page; the min-size writer also aligns the shared R+X file base to the largest code/rodata section alignment and honors data-section alignment. Freestanding `hello --min-size` shrinks from 4112 B (two PT_LOADs, 16-byte RW page) to 248 B, closing the 4096 B budget; `DirectX64SizeStats` reports `output_rodata_bytes=22`, `output_data_bytes=0`, `output_image_bytes=120`, and `tests/backend/test_min_size.py` asserts the 4 KiB budget with determinism/one-segment/run parity while `test_size_pass.c` covers RODATA alignment padding. Docs and the quick runtime-bench receipt/budget evaluation are updated (`binary_size` claim now passes; runtime/memory claims remain false).
+
+- Tuples end-to-end: `(T1, T2, ...)` structural tuple types, literals, `.0`/`.1` element access (including chained indices and element assignment), tuple patterns/destructuring, structural `==`/`!=` for comparable element types with explicit `E0200` rejection of ordering/unsupported equality, implicit `Copy` iff all elements are `Copy`, move/linearity/ownership/drop handling, generic tuple monomorphization, and IR/VM/direct/fast/ARM64/LLVM parity. Empty/single-element tuple syntax is rejected with `E0001`, wrong arity/index with `E0201`, named tuple field access with `E0100`, and tuple moves with `E0301`. Added conformance/VM/backend/differential tests, grammar/spec updates, and `docs/tuples.md`.
+
 - Native raw-backend extern-C aggregate ABI marshalling: shared `src/backend/ext_abi.h` classification plus SysV x86-64/AAPCS64 register/stack aggregate parameter and return lowering on direct x86-64, fast x86-64, direct ARM64 and fast ARM64 (1–16 byte integer/bool arrays and structs, nested aggregates, unsupported larger/float aggregates diagnosed); `lang build` accepts extra C objects/archives for executable linking on raw backends, and `test_array_returns.py` covers real C-helper interop parity across all backends. `docs/array-returns.md` and `docs/build.md` updated.
 
 - AArch64 runtime completion: per-thread exact-size allocator magazines (32 classes <=512 B, 16 cached blocks/class, cached flag/double-free safety, atomic heap stats, flush on thread/worker/timer exit) and condvar/untimed-channel wait-graph edges with speculative lock-chain cycle detection match x86-64; new `selftest_arm64.S` magazine mode `m` and `wfg_arm64.S` condvar/channel/timed modes bring `test_librt_arm64.py` to 18 modes. `docs/librt-abi.md` updated.

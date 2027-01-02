@@ -27,8 +27,8 @@ fn main() -> i32 {
   print_str(time::format_date_from_days(-1i64));
   print_nl();
   time::Date d = time::civil_from_days(time::days_from_civil(2000i64, 3, 1));
-  print_str(format::concat3(format::i64_to_str(d.year), "/",
-                            format::i32_to_str(d.month)));
+  str[3] date_parts = [format::i64_to_str(d.year), "/", format::i32_to_str(d.month)];
+  print_str(format::concat_slice(&date_parts, 3));
   print_nl();
   time::DateTime dt = time::datetime_from_epoch_seconds(86399i64);
   print_i32(dt.hour);

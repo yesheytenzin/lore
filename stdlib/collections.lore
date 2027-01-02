@@ -7,6 +7,7 @@
 // length-generic helpers are documented as planned in docs/stdlib.md.
 
 import std::hash;
+import std::prelude;
 
 // ---- i32[4] -------------------------------------------------------------
 
@@ -185,10 +186,15 @@ fn zero_i32_16() -> i32[16] {
   return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 }
 
-/// Capacity shared by `VecI32`, `MapI32` and `SetI32`.
-pub fn container_capacity() -> i32 {
-  return 16;
+/// Result of a sorted-vector binary search: when `found` is false, `index`
+/// is the insertion point that keeps the vector sorted.
+pub struct VecSearchResult {
+  found: bool,
+  index: i32,
 }
+
+/// Capacity shared by the fixed-capacity `VecI32`/`MapI32`/`SetI32` types.
+pub const CONTAINER_CAPACITY: i32 = 16;
 
 // -- VecI32 ---------------------------------------------------------------
 
@@ -290,6 +296,110 @@ pub fn vec_i32_reverse(v: VecI32) -> VecI32 {
   i32 i = 0;
   while i < v.len {
     out.data[i] = v.data[v.len - 1 - i];
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Insert `value` before live index `idx`, shifting later elements right.
+/// When full or `idx` is outside `0..=len`, the input is returned unchanged.
+pub fn vec_i32_insert(v: VecI32, idx: i32, value: i32) -> VecI32 {
+  if v.len >= 16 || idx < 0 || idx > v.len { return v; }
+  VecI32 out = v;
+  i32 i = out.len;
+  while i > idx {
+    out.data[i] = out.data[i - 1];
+    i = i - 1;
+  }
+  out.data[idx] = value;
+  out.len = out.len + 1;
+  return out;
+}
+
+/// Remove the live element at `idx`, shifting later elements left.
+/// Out-of-range indices return the input unchanged.
+pub fn vec_i32_remove(v: VecI32, idx: i32) -> VecI32 {
+  if idx < 0 || idx >= v.len { return v; }
+  VecI32 out = v;
+  i32 i = idx;
+  while i + 1 < out.len {
+    out.data[i] = out.data[i + 1];
+    i = i + 1;
+  }
+  out.len = out.len - 1;
+  return out;
+}
+
+/// Keep only the first `max_len` live elements (`max_len < 0` clears).
+pub fn vec_i32_truncate(v: VecI32, max_len: i32) -> VecI32 {
+  i32 target = max_len;
+  if target < 0 { target = 0; }
+  if target >= v.len { return v; }
+  VecI32 out = v;
+  out.len = target;
+  return out;
+}
+
+/// Set the live length to `new_len` clamped to `0..=16`, filling any new
+/// entries with `fill`.
+pub fn vec_i32_resize(v: VecI32, new_len: i32, fill: i32) -> VecI32 {
+  i32 target = new_len;
+  if target < 0 { target = 0; }
+  if target > 16 { target = 16; }
+  VecI32 out = v;
+  if target < out.len {
+    out.len = target;
+    return out;
+  }
+  while out.len < target {
+    out.data[out.len] = fill;
+    out.len = out.len + 1;
+  }
+  return out;
+}
+
+/// Copy the live elements in ascending order (stable insertion sort).
+pub fn vec_i32_sort(v: VecI32) -> VecI32 {
+  VecI32 out = v;
+  i32 i = 1;
+  while i < out.len {
+    i32 key = out.data[i];
+    i32 j = i - 1;
+    while j >= 0 && out.data[j] > key {
+      out.data[j + 1] = out.data[j];
+      j = j - 1;
+    }
+    out.data[j + 1] = key;
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Binary-search a vector sorted in ascending order. When not found, `index`
+/// is the insertion point (`0..=len`).
+pub fn vec_i32_binary_search(v: VecI32, target: i32) -> VecSearchResult {
+  i32 lo = 0;
+  i32 hi = v.len;
+  while lo < hi {
+    i32 mid = lo + (hi - lo) / 2;
+    i32 value = v.data[mid];
+    if value == target { return VecSearchResult(true, mid); }
+    if value < target {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return VecSearchResult(false, lo);
+}
+
+/// Append the live elements of `other` up to capacity, stopping when full.
+pub fn vec_i32_extend(v: VecI32, other: VecI32) -> VecI32 {
+  VecI32 out = v;
+  i32 i = 0;
+  while i < other.len && out.len < 16 {
+    out.data[out.len] = other.data[i];
+    out.len = out.len + 1;
     i = i + 1;
   }
   return out;
@@ -559,6 +669,94 @@ pub fn vec_i64_clear(v: VecI64) -> VecI64 {
   return VecI64(keep, 0);
 }
 
+/// Insert `value` before live index `idx`; out-of-range/full is a no-op.
+pub fn vec_i64_insert(v: VecI64, idx: i32, value: i64) -> VecI64 {
+  if v.len >= 16 || idx < 0 || idx > v.len { return v; }
+  VecI64 out = v;
+  i32 i = out.len;
+  while i > idx {
+    out.data[i] = out.data[i - 1];
+    i = i - 1;
+  }
+  out.data[idx] = value;
+  out.len = out.len + 1;
+  return out;
+}
+
+/// Remove the live element at `idx`; out-of-range is a no-op.
+pub fn vec_i64_remove(v: VecI64, idx: i32) -> VecI64 {
+  if idx < 0 || idx >= v.len { return v; }
+  VecI64 out = v;
+  i32 i = idx;
+  while i + 1 < out.len {
+    out.data[i] = out.data[i + 1];
+    i = i + 1;
+  }
+  out.len = out.len - 1;
+  return out;
+}
+
+/// Keep only the first `max_len` live elements (`max_len < 0` clears).
+pub fn vec_i64_truncate(v: VecI64, max_len: i32) -> VecI64 {
+  i32 target = max_len;
+  if target < 0 { target = 0; }
+  if target >= v.len { return v; }
+  VecI64 out = v;
+  out.len = target;
+  return out;
+}
+
+/// Set the live length to `new_len` clamped to `0..=16`, filling new entries.
+pub fn vec_i64_resize(v: VecI64, new_len: i32, fill: i64) -> VecI64 {
+  i32 target = new_len;
+  if target < 0 { target = 0; }
+  if target > 16 { target = 16; }
+  VecI64 out = v;
+  if target < out.len {
+    out.len = target;
+    return out;
+  }
+  while out.len < target {
+    out.data[out.len] = fill;
+    out.len = out.len + 1;
+  }
+  return out;
+}
+
+/// Copy the live elements in ascending order (stable insertion sort).
+pub fn vec_i64_sort(v: VecI64) -> VecI64 {
+  VecI64 out = v;
+  i32 i = 1;
+  while i < out.len {
+    i64 key = out.data[i];
+    i32 j = i - 1;
+    while j >= 0 && out.data[j] > key {
+      out.data[j + 1] = out.data[j];
+      j = j - 1;
+    }
+    out.data[j + 1] = key;
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Binary-search an ascending `VecI64`; returns the insertion point when absent.
+pub fn vec_i64_binary_search(v: VecI64, target: i64) -> VecSearchResult {
+  i32 lo = 0;
+  i32 hi = v.len;
+  while lo < hi {
+    i32 mid = lo + (hi - lo) / 2;
+    i64 value = v.data[mid];
+    if value == target { return VecSearchResult(true, mid); }
+    if value < target {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return VecSearchResult(false, lo);
+}
+
 // ---- fixed-capacity VecU32 ----------------------------------------------
 //
 // `u32` counterpart of `VecI32`/`VecI64` (capacity 16, functional update API).
@@ -667,6 +865,94 @@ pub fn vec_u32_reverse(v: VecU32) -> VecU32 {
     i = i + 1;
   }
   return out;
+}
+
+/// Insert `value` before live index `idx`; out-of-range/full is a no-op.
+pub fn vec_u32_insert(v: VecU32, idx: i32, value: u32) -> VecU32 {
+  if v.len >= 16 || idx < 0 || idx > v.len { return v; }
+  VecU32 out = v;
+  i32 i = out.len;
+  while i > idx {
+    out.data[i] = out.data[i - 1];
+    i = i - 1;
+  }
+  out.data[idx] = value;
+  out.len = out.len + 1;
+  return out;
+}
+
+/// Remove the live element at `idx`; out-of-range is a no-op.
+pub fn vec_u32_remove(v: VecU32, idx: i32) -> VecU32 {
+  if idx < 0 || idx >= v.len { return v; }
+  VecU32 out = v;
+  i32 i = idx;
+  while i + 1 < out.len {
+    out.data[i] = out.data[i + 1];
+    i = i + 1;
+  }
+  out.len = out.len - 1;
+  return out;
+}
+
+/// Keep only the first `max_len` live elements (`max_len < 0` clears).
+pub fn vec_u32_truncate(v: VecU32, max_len: i32) -> VecU32 {
+  i32 target = max_len;
+  if target < 0 { target = 0; }
+  if target >= v.len { return v; }
+  VecU32 out = v;
+  out.len = target;
+  return out;
+}
+
+/// Set the live length to `new_len` clamped to `0..=16`, filling new entries.
+pub fn vec_u32_resize(v: VecU32, new_len: i32, fill: u32) -> VecU32 {
+  i32 target = new_len;
+  if target < 0 { target = 0; }
+  if target > 16 { target = 16; }
+  VecU32 out = v;
+  if target < out.len {
+    out.len = target;
+    return out;
+  }
+  while out.len < target {
+    out.data[out.len] = fill;
+    out.len = out.len + 1;
+  }
+  return out;
+}
+
+/// Copy the live elements in ascending order (stable insertion sort).
+pub fn vec_u32_sort(v: VecU32) -> VecU32 {
+  VecU32 out = v;
+  i32 i = 1;
+  while i < out.len {
+    u32 key = out.data[i];
+    i32 j = i - 1;
+    while j >= 0 && out.data[j] > key {
+      out.data[j + 1] = out.data[j];
+      j = j - 1;
+    }
+    out.data[j + 1] = key;
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Binary-search an ascending `VecU32`; returns insertion point when absent.
+pub fn vec_u32_binary_search(v: VecU32, target: u32) -> VecSearchResult {
+  i32 lo = 0;
+  i32 hi = v.len;
+  while lo < hi {
+    i32 mid = lo + (hi - lo) / 2;
+    u32 value = v.data[mid];
+    if value == target { return VecSearchResult(true, mid); }
+    if value < target {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return VecSearchResult(false, lo);
 }
 
 /// Iteration helpers for vectors: first/last element or fallback.
@@ -809,3 +1095,2414 @@ pub fn map_string_slot_live(m: MapString, slot: i32) -> bool {
 
 pub fn map_string_slot_key(m: MapString, slot: i32) -> str { return m.keys[slot]; }
 pub fn map_string_slot_val(m: MapString, slot: i32) -> i32 { return m.vals[slot]; }
+
+
+
+// ---- growable heap-backed containers (Box-assisted chunks) ---------------
+//
+// `Box[T]` provides the safe heap allocation/deallocation primitives currently
+// exposed to Lore code. Each container below owns a chain of fixed-size heap
+// chunks linked through a recursive enum payload (`Box[Chunk]`), so capacity
+// grows without a fixed compile-time bound. Mutable metadata and head pointers
+// live inside an owned state `Box` so all entry points work across the VM and
+// native backends (updates go through Box derefs rather than by-value parameter
+// copies). Mutating entry points borrow the container (`view mut`), read-only
+// entry points borrow it (`view`), and `*_free` consumes it and releases every
+// allocated chunk.
+//
+// Allocation failure is not representable as a value in the current runtime:
+// it aborts through the registered out-of-memory runtime failure path
+// (`lang_rt_fatal("out of memory")`), as documented in docs/stdlib.md.
+
+extern "lang" fn assert(cond: bool);
+
+/// Elements stored in one heap vector chunk.
+pub const HEAP_CHUNK_CAPACITY: i32 = 16;
+
+/// Link between `HeapVecI32` chunks.
+pub enum HeapI32Link {
+  Nil,
+  Cons(Box[HeapVecChunkI32]),
+}
+
+/// One `HeapVecI32` chunk: `len` entries of `data` are live.
+pub struct HeapVecChunkI32 {
+  data: i32[16],
+  len: i32,
+  next: HeapI32Link,
+}
+
+fn heap_i32_link_free(l: HeapI32Link) {
+  match l {
+    HeapI32Link::Cons(c) => {
+      HeapI32Link nx = (*c).next;
+      box_free(c);
+      heap_i32_link_free(nx);
+    },
+    HeapI32Link::Nil => { },
+  }
+}
+
+fn heap_vec_i32_new_chunk() -> Box[HeapVecChunkI32] {
+  return box(HeapVecChunkI32(zero_i32_16(), 0, HeapI32Link::Nil));
+}
+
+/// Mutable heap-vector metadata stored behind the container's state Box.
+pub struct HeapVecStateI32 {
+  head: Box[HeapVecChunkI32],
+  len: i32,
+}
+
+/// Growable heap-backed `i32` vector. Logical order is oldest to newest;
+/// the head chunk holds the newest elements and older chunks are full.
+pub struct HeapVecI32 {
+  state: Box[HeapVecStateI32],
+}
+
+/// Empty heap vector (allocates one initial chunk).
+pub fn heap_vec_i32_new() -> HeapVecI32 {
+  return HeapVecI32(box(HeapVecStateI32(heap_vec_i32_new_chunk(), 0)));
+}
+
+/// Consume and free a heap vector and all of its chunks.
+pub fn heap_vec_i32_free(v: HeapVecI32) {
+  Box[HeapVecStateI32] st = v.state;
+  Box[HeapVecChunkI32] h = (*st).head;
+  box_free(st);
+  heap_i32_link_free(HeapI32Link::Cons(h));
+}
+
+fn heap_vec_i32_chunk_count_rec(c: view HeapVecChunkI32) -> i32 {
+  match c.next {
+    HeapI32Link::Cons(n) => { return 1 + heap_vec_i32_chunk_count_rec(&*n); },
+    HeapI32Link::Nil => { return 1; },
+  }
+  return 1;
+}
+
+/// Number of heap chunks currently allocated for the vector.
+pub fn heap_vec_i32_chunk_count(v: view HeapVecI32) -> i32 {
+  return heap_vec_i32_chunk_count_rec(&*(*v.state).head);
+}
+
+/// Number of live elements.
+pub fn heap_vec_i32_len(v: view HeapVecI32) -> i32 {
+  return (*v.state).len;
+}
+
+/// True when the vector has no live elements.
+pub fn heap_vec_i32_is_empty(v: view HeapVecI32) -> bool {
+  return (*v.state).len == 0;
+}
+
+fn heap_vec_i32_chunk_get_rev(c: view HeapVecChunkI32, rev: i32) -> i32 {
+  if rev < c.len {
+    return c.data[c.len - 1 - rev];
+  }
+  i32 rem = rev - c.len;
+  match c.next {
+    HeapI32Link::Cons(n) => { return heap_vec_i32_chunk_get_rev(&*n, rem); },
+    HeapI32Link::Nil => { assert(false); return 0; },
+  }
+  return 0;
+}
+
+fn heap_vec_i32_chunk_set_rev(c: view mut HeapVecChunkI32, rev: i32,
+                              value: i32) -> bool {
+  if rev < c.len {
+    view mut [i32] data = &mut c.data;
+    data[c.len - 1 - rev] = value;
+    return true;
+  }
+  i32 rem = rev - c.len;
+  match c.next {
+    HeapI32Link::Cons(n) => {
+      return heap_vec_i32_chunk_set_rev(&mut *n, rem, value);
+    },
+    HeapI32Link::Nil => { return false; },
+  }
+  return false;
+}
+
+fn heap_vec_i32_oob(idx: i32, len: i32) -> i32 {
+  if idx < 0 {
+    i32[1] guard = [0];
+    return guard[idx];
+  }
+  i32[1] guard = [0];
+  return guard[idx - len + 1];
+}
+
+/// Element at `idx`; out-of-range indices trap `R0001`.
+pub fn heap_vec_i32_get(v: view HeapVecI32, idx: i32) -> i32 {
+  if idx < 0 || idx >= (*v.state).len {
+    return heap_vec_i32_oob(idx, (*v.state).len);
+  }
+  return heap_vec_i32_chunk_get_rev(&*(*v.state).head,
+                                    (*v.state).len - 1 - idx);
+}
+
+/// Element at `idx`, or `fallback` when out of range.
+pub fn heap_vec_i32_get_or(v: view HeapVecI32, idx: i32, fallback: i32) -> i32 {
+  if idx < 0 || idx >= (*v.state).len { return fallback; }
+  return heap_vec_i32_chunk_get_rev(&*(*v.state).head,
+                                    (*v.state).len - 1 - idx);
+}
+
+/// Element at `idx` as `OptionI32`; out-of-range yields `None`.
+pub fn heap_vec_i32_try_get(v: view HeapVecI32, idx: i32) ->
+    prelude::OptionI32 {
+  if idx < 0 || idx >= (*v.state).len { return prelude::OptionI32::None; }
+  return prelude::OptionI32::Some(
+    heap_vec_i32_chunk_get_rev(&*(*v.state).head,
+                               (*v.state).len - 1 - idx));
+}
+
+/// Iteration predicate: true while `pos` is a live index (`0..len`).
+pub fn heap_vec_i32_iter_valid(v: view HeapVecI32, pos: i32) -> bool {
+  return pos >= 0 && pos < (*v.state).len;
+}
+
+/// Iteration accessor (same bounds behavior as `heap_vec_i32_get`).
+pub fn heap_vec_i32_iter_get(v: view HeapVecI32, pos: i32) -> i32 {
+  return heap_vec_i32_get(v, pos);
+}
+
+/// Append `value`, allocating and linking a new chunk when the head is full.
+pub fn heap_vec_i32_push(v: view mut HeapVecI32, value: i32) {
+  if (*(*v.state).head).len >= 16 {
+    Box[HeapVecChunkI32] old = (*v.state).head;
+    Box[HeapVecChunkI32] fresh = heap_vec_i32_new_chunk();
+    (*v.state).head = fresh;
+    (*(*v.state).head).next = HeapI32Link::Cons(old);
+  }
+  i32 pos = (*(*v.state).head).len;
+  (*(*v.state).head).data[pos] = value;
+  (*(*v.state).head).len = pos + 1;
+  (*v.state).len = (*v.state).len + 1;
+}
+
+/// Remove and return the last element, or `None` when empty.
+pub fn heap_vec_i32_pop(v: view mut HeapVecI32) -> prelude::OptionI32 {
+  if (*v.state).len == 0 { return prelude::OptionI32::None; }
+  i32 top = (*(*v.state).head).data[(*(*v.state).head).len - 1];
+  (*(*v.state).head).len = (*(*v.state).head).len - 1;
+  (*v.state).len = (*v.state).len - 1;
+  if (*v.state).len > 0 && (*(*v.state).head).len == 0 {
+    Box[HeapVecChunkI32] old = (*v.state).head;
+    HeapI32Link l = (*old).next;
+    box_free(old);
+    match l {
+      HeapI32Link::Cons(n) => { (*v.state).head = n; },
+      HeapI32Link::Nil => {
+        Box[HeapVecChunkI32] fresh = heap_vec_i32_new_chunk();
+        (*v.state).head = fresh;
+      },
+    }
+  }
+  return prelude::OptionI32::Some(top);
+}
+
+/// Set the element at `idx`; returns false when `idx` is out of range.
+pub fn heap_vec_i32_set(v: view mut HeapVecI32, idx: i32, value: i32) -> bool {
+  if idx < 0 || idx >= (*v.state).len { return false; }
+  return heap_vec_i32_chunk_set_rev(&mut *(*v.state).head,
+                                    (*v.state).len - 1 - idx, value);
+}
+
+/// Index of the first occurrence of `value`, or `-1`.
+pub fn heap_vec_i32_index_of(v: view HeapVecI32, value: i32) -> i32 {
+  i32 i = 0;
+  while i < (*v.state).len {
+    if heap_vec_i32_get(v, i) == value { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// True when `value` occurs in the vector.
+pub fn heap_vec_i32_contains(v: view HeapVecI32, value: i32) -> bool {
+  return heap_vec_i32_index_of(v, value) >= 0;
+}
+
+/// Sum of all live elements (checked `i32` addition).
+pub fn heap_vec_i32_sum(v: view HeapVecI32) -> i32 {
+  i32 total = 0;
+  i32 i = 0;
+  while i < (*v.state).len {
+    total = total + heap_vec_i32_get(v, i);
+    i = i + 1;
+  }
+  return total;
+}
+
+/// First element or `fallback` when empty.
+pub fn heap_vec_i32_first(v: view HeapVecI32, fallback: i32) -> i32 {
+  if (*v.state).len == 0 { return fallback; }
+  return heap_vec_i32_get(v, 0);
+}
+
+/// Last element or `fallback` when empty.
+pub fn heap_vec_i32_last(v: view HeapVecI32, fallback: i32) -> i32 {
+  if (*v.state).len == 0 { return fallback; }
+  return (*(*v.state).head).data[(*(*v.state).head).len - 1];
+}
+
+/// Truncate to at most `max_len` live elements (`max_len < 0` clears).
+pub fn heap_vec_i32_truncate(v: view mut HeapVecI32, max_len: i32) {
+  i32 target = max_len;
+  if target < 0 { target = 0; }
+  while (*v.state).len > target {
+    prelude::OptionI32 popped = heap_vec_i32_pop(v);
+    if !prelude::is_some(popped) { return; }
+  }
+}
+
+/// Resize to exactly `new_len` elements (`new_len < 0` clamps to 0), filling
+/// new positions with `fill` and dropping trailing elements.
+pub fn heap_vec_i32_resize(v: view mut HeapVecI32, new_len: i32, fill: i32) {
+  i32 target = new_len;
+  if target < 0 { target = 0; }
+  if target < (*v.state).len {
+    heap_vec_i32_truncate(v, target);
+    return;
+  }
+  while (*v.state).len < target {
+    heap_vec_i32_push(v, fill);
+  }
+}
+
+/// Remove all elements while retaining one fresh head chunk.
+pub fn heap_vec_i32_clear(v: view mut HeapVecI32) {
+  Box[HeapVecChunkI32] old = (*v.state).head;
+  HeapI32Link l = (*old).next;
+  box_free(old);
+  heap_i32_link_free(l);
+  Box[HeapVecChunkI32] fresh = heap_vec_i32_new_chunk();
+  (*v.state).head = fresh;
+  (*v.state).len = 0;
+}
+
+/// Remove the element at `idx`, shifting later elements left; returns false
+/// when `idx` is out of range.
+pub fn heap_vec_i32_remove_at(v: view mut HeapVecI32, idx: i32) -> bool {
+  if idx < 0 || idx >= (*v.state).len { return false; }
+  i32 i = idx;
+  while i + 1 < (*v.state).len {
+    i32 next = heap_vec_i32_get(v, i + 1);
+    if !heap_vec_i32_set(v, i, next) { return false; }
+    i = i + 1;
+  }
+  prelude::OptionI32 popped = heap_vec_i32_pop(v);
+  return prelude::is_some(popped);
+}
+
+// ---- heap-backed singly linked list (i32) --------------------------------
+
+/// Link between `HeapListI32` nodes.
+pub enum HeapListNodeLinkI32 {
+  Nil,
+  Cons(Box[HeapListNodeI32]),
+}
+
+/// One singly linked list node.
+pub struct HeapListNodeI32 {
+  value: i32,
+  next: HeapListNodeLinkI32,
+}
+
+fn heap_list_i32_link_free(l: HeapListNodeLinkI32) {
+  match l {
+    HeapListNodeLinkI32::Cons(c) => {
+      HeapListNodeLinkI32 nx = (*c).next;
+      box_free(c);
+      heap_list_i32_link_free(nx);
+    },
+    HeapListNodeLinkI32::Nil => { },
+  }
+}
+
+/// Mutable list metadata stored behind the container's state Box.
+pub struct HeapListStateI32 {
+  head: HeapListNodeLinkI32,
+  len: i32,
+}
+
+/// Growable heap-backed singly linked `i32` list. Head-to-tail order is
+/// deterministic and matches push/pop-front order.
+pub struct HeapListI32 {
+  state: Box[HeapListStateI32],
+}
+
+/// Empty list.
+pub fn heap_list_i32_new() -> HeapListI32 {
+  return HeapListI32(box(HeapListStateI32(HeapListNodeLinkI32::Nil, 0)));
+}
+
+/// Consume and free every list node.
+pub fn heap_list_i32_free(l: HeapListI32) {
+  Box[HeapListStateI32] st = l.state;
+  HeapListNodeLinkI32 h = (*st).head;
+  box_free(st);
+  heap_list_i32_link_free(h);
+}
+
+/// Number of elements.
+pub fn heap_list_i32_len(l: view HeapListI32) -> i32 {
+  return (*l.state).len;
+}
+
+/// True when the list is empty.
+pub fn heap_list_i32_is_empty(l: view HeapListI32) -> bool {
+  return (*l.state).len == 0;
+}
+
+/// Push `value` at the head of the list.
+pub fn heap_list_i32_push_front(l: view mut HeapListI32, value: i32) {
+  HeapListNodeLinkI32 old = (*l.state).head;
+  (*l.state).head = HeapListNodeLinkI32::Cons(box(HeapListNodeI32(value, old)));
+  (*l.state).len = (*l.state).len + 1;
+}
+
+/// Remove and return the head value, or `None` when empty.
+pub fn heap_list_i32_pop_front(l: view mut HeapListI32) ->
+    prelude::OptionI32 {
+  if (*l.state).len == 0 { return prelude::OptionI32::None; }
+  HeapListNodeLinkI32 old = (*l.state).head;
+  (*l.state).head = HeapListNodeLinkI32::Nil;
+  match old {
+    HeapListNodeLinkI32::Cons(c) => {
+      i32 value = (*c).value;
+      HeapListNodeLinkI32 nx = (*c).next;
+      box_free(c);
+      (*l.state).head = nx;
+      (*l.state).len = (*l.state).len - 1;
+      return prelude::OptionI32::Some(value);
+    },
+    HeapListNodeLinkI32::Nil => { return prelude::OptionI32::None; },
+  }
+  return prelude::OptionI32::None;
+}
+
+fn heap_list_i32_node_at(c: view HeapListNodeI32, idx: i32,
+                         fallback: i32) -> i32 {
+  if idx == 0 { return c.value; }
+  match c.next {
+    HeapListNodeLinkI32::Cons(n) => {
+      return heap_list_i32_node_at(&*n, idx - 1, fallback);
+    },
+    HeapListNodeLinkI32::Nil => { return fallback; },
+  }
+  return fallback;
+}
+
+/// Element at `idx`, or `fallback` when out of range.
+pub fn heap_list_i32_get_or(l: view HeapListI32, idx: i32, fallback: i32) -> i32 {
+  if idx < 0 || idx >= (*l.state).len { return fallback; }
+  match (*l.state).head {
+    HeapListNodeLinkI32::Cons(c) => {
+      return heap_list_i32_node_at(&*c, idx, fallback);
+    },
+    HeapListNodeLinkI32::Nil => { return fallback; },
+  }
+  return fallback;
+}
+
+/// Element at `idx`; out-of-range traps `R0001`.
+pub fn heap_list_i32_get(l: view HeapListI32, idx: i32) -> i32 {
+  if idx < 0 || idx >= (*l.state).len {
+    return heap_vec_i32_oob(idx, (*l.state).len);
+  }
+  return heap_list_i32_get_or(l, idx, 0);
+}
+
+/// Head value as `OptionI32` without removing it.
+pub fn heap_list_i32_peek(l: view HeapListI32) -> prelude::OptionI32 {
+  match (*l.state).head {
+    HeapListNodeLinkI32::Cons(c) => {
+      return prelude::OptionI32::Some((*c).value);
+    },
+    HeapListNodeLinkI32::Nil => { return prelude::OptionI32::None; },
+  }
+  return prelude::OptionI32::None;
+}
+
+/// Iteration predicate over `0..len`.
+pub fn heap_list_i32_iter_valid(l: view HeapListI32, pos: i32) -> bool {
+  return pos >= 0 && pos < (*l.state).len;
+}
+
+/// Iteration accessor for position `pos`.
+pub fn heap_list_i32_iter_get(l: view HeapListI32, pos: i32) -> i32 {
+  return heap_list_i32_get(l, pos);
+}
+
+/// Remove every node.
+pub fn heap_list_i32_clear(l: view mut HeapListI32) {
+  HeapListNodeLinkI32 old = (*l.state).head;
+  (*l.state).head = HeapListNodeLinkI32::Nil;
+  (*l.state).len = 0;
+  heap_list_i32_link_free(old);
+}
+
+// ---- growable heap-backed MapI32 / SetI32 --------------------------------
+
+/// Growable heap-backed `i32 -> i32` map with deterministic insertion-order
+/// iteration (removals preserve the relative order of remaining entries).
+pub struct HeapMapI32 {
+  keys: HeapVecI32,
+  vals: HeapVecI32,
+}
+
+/// Empty growable map.
+pub fn heap_map_i32_new() -> HeapMapI32 {
+  return HeapMapI32(heap_vec_i32_new(), heap_vec_i32_new());
+}
+
+/// Consume and free the map storage.
+pub fn heap_map_i32_free(m: HeapMapI32) {
+  HeapVecI32 ks = m.keys;
+  HeapVecI32 vs = m.vals;
+  heap_vec_i32_free(ks);
+  heap_vec_i32_free(vs);
+}
+
+/// Number of live key/value pairs.
+pub fn heap_map_i32_len(m: view HeapMapI32) -> i32 {
+  return heap_vec_i32_len(&m.keys);
+}
+
+/// True when the map has no pairs.
+pub fn heap_map_i32_is_empty(m: view HeapMapI32) -> bool {
+  return heap_vec_i32_len(&m.keys) == 0;
+}
+
+/// True when `key` is present.
+pub fn heap_map_i32_contains(m: view HeapMapI32, key: i32) -> bool {
+  i32 i = 0;
+  i32 n = heap_vec_i32_len(&m.keys);
+  while i < n {
+    if heap_vec_i32_get(&m.keys, i) == key { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+/// Look up `key`, yielding `Some(value)` or `None`.
+pub fn heap_map_i32_lookup(m: view HeapMapI32, key: i32) ->
+    prelude::OptionI32 {
+  i32 i = 0;
+  i32 n = heap_vec_i32_len(&m.keys);
+  while i < n {
+    if heap_vec_i32_get(&m.keys, i) == key {
+      return prelude::OptionI32::Some(heap_vec_i32_get(&m.vals, i));
+    }
+    i = i + 1;
+  }
+  return prelude::OptionI32::None;
+}
+
+/// Value for `key`, or `0` when absent (use `lookup`/`contains` to
+/// distinguish an absent key from a stored zero).
+pub fn heap_map_i32_get(m: view HeapMapI32, key: i32) -> i32 {
+  prelude::OptionI32 found = heap_map_i32_lookup(m, key);
+  if prelude::is_some(found) {
+    match found {
+      prelude::OptionI32::Some(v) => { return v; },
+      prelude::OptionI32::None => { return 0; },
+    }
+  }
+  return 0;
+}
+
+/// Value for `key`, or `fallback` when absent.
+pub fn heap_map_i32_get_or(m: view HeapMapI32, key: i32, fallback: i32) -> i32 {
+  i32 i = 0;
+  i32 n = heap_vec_i32_len(&m.keys);
+  while i < n {
+    if heap_vec_i32_get(&m.keys, i) == key {
+      return heap_vec_i32_get(&m.vals, i);
+    }
+    i = i + 1;
+  }
+  return fallback;
+}
+
+/// Insert or overwrite `key`.
+pub fn heap_map_i32_put(m: view mut HeapMapI32, key: i32, value: i32) {
+  i32 i = 0;
+  i32 n = heap_vec_i32_len(&m.keys);
+  while i < n {
+    if heap_vec_i32_get(&m.keys, i) == key {
+      bool ok = heap_vec_i32_set(&mut m.vals, i, value);
+      assert(ok);
+      return;
+    }
+    i = i + 1;
+  }
+  heap_vec_i32_push(&mut m.keys, key);
+  heap_vec_i32_push(&mut m.vals, value);
+}
+
+/// Remove `key` if present; returns true when a pair was removed.
+pub fn heap_map_i32_remove(m: view mut HeapMapI32, key: i32) -> bool {
+  i32 i = 0;
+  i32 n = heap_vec_i32_len(&m.keys);
+  while i < n {
+    if heap_vec_i32_get(&m.keys, i) == key {
+      bool rv = heap_vec_i32_remove_at(&mut m.vals, i);
+      bool rk = heap_vec_i32_remove_at(&mut m.keys, i);
+      assert(rv && rk);
+      return true;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+/// Key at deterministic iteration position `idx` (`0..len`).
+pub fn heap_map_i32_key_at(m: view HeapMapI32, idx: i32) -> i32 {
+  return heap_vec_i32_get(&m.keys, idx);
+}
+
+/// Value at deterministic iteration position `idx` (`0..len`).
+pub fn heap_map_i32_value_at(m: view HeapMapI32, idx: i32) -> i32 {
+  return heap_vec_i32_get(&m.vals, idx);
+}
+
+/// Iteration predicate over `0..len`.
+pub fn heap_map_i32_iter_valid(m: view HeapMapI32, pos: i32) -> bool {
+  return pos >= 0 && pos < heap_vec_i32_len(&m.keys);
+}
+
+/// Remove all pairs.
+pub fn heap_map_i32_clear(m: view mut HeapMapI32) {
+  heap_vec_i32_clear(&mut m.keys);
+  heap_vec_i32_clear(&mut m.vals);
+}
+
+/// Growable heap-backed set of `i32`, backed by insertion-ordered keys.
+pub struct HeapSetI32 {
+  keys: HeapVecI32,
+}
+
+/// Empty growable set.
+pub fn heap_set_i32_new() -> HeapSetI32 {
+  return HeapSetI32(heap_vec_i32_new());
+}
+
+/// Consume and free the set storage.
+pub fn heap_set_i32_free(s: HeapSetI32) {
+  HeapVecI32 ks = s.keys;
+  heap_vec_i32_free(ks);
+}
+
+/// Number of members.
+pub fn heap_set_i32_len(s: view HeapSetI32) -> i32 {
+  return heap_vec_i32_len(&s.keys);
+}
+
+/// True when the set has no members.
+pub fn heap_set_i32_is_empty(s: view HeapSetI32) -> bool {
+  return heap_vec_i32_len(&s.keys) == 0;
+}
+
+/// True when `key` is a member.
+pub fn heap_set_i32_contains(s: view HeapSetI32, key: i32) -> bool {
+  return heap_vec_i32_contains(&s.keys, key);
+}
+
+/// Insert `key`; returns true when newly inserted, false when already present.
+pub fn heap_set_i32_insert(s: view mut HeapSetI32, key: i32) -> bool {
+  if heap_vec_i32_contains(&s.keys, key) { return false; }
+  heap_vec_i32_push(&mut s.keys, key);
+  return true;
+}
+
+/// Remove `key`; returns true when removed, false when absent.
+pub fn heap_set_i32_remove(s: view mut HeapSetI32, key: i32) -> bool {
+  i32 idx = heap_vec_i32_index_of(&s.keys, key);
+  if idx < 0 { return false; }
+  return heap_vec_i32_remove_at(&mut s.keys, idx);
+}
+
+/// Deterministic iteration member at position `idx` (`0..len`).
+pub fn heap_set_i32_key_at(s: view HeapSetI32, idx: i32) -> i32 {
+  return heap_vec_i32_get(&s.keys, idx);
+}
+
+/// Iteration predicate over `0..len`.
+pub fn heap_set_i32_iter_valid(s: view HeapSetI32, pos: i32) -> bool {
+  return pos >= 0 && pos < heap_vec_i32_len(&s.keys);
+}
+
+/// Remove all members.
+pub fn heap_set_i32_clear(s: view mut HeapSetI32) {
+  heap_vec_i32_clear(&mut s.keys);
+}
+
+// ---- growable heap-backed arena (i32 slots) -------------------------------
+
+/// Slots per arena chunk.
+pub const ARENA_CHUNK_CAPACITY: i32 = 32;
+
+/// Link between arena chunks.
+pub enum ArenaLinkI32 {
+  Nil,
+  Cons(Box[ArenaChunkI32]),
+}
+
+/// One arena chunk; `used` prefix of `data` is allocated.
+pub struct ArenaChunkI32 {
+  data: i32[32],
+  used: i32,
+  next: ArenaLinkI32,
+}
+
+fn zero_i32_32() -> i32[32] {
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+fn arena_i32_new_chunk() -> Box[ArenaChunkI32] {
+  return box(ArenaChunkI32(zero_i32_32(), 0, ArenaLinkI32::Nil));
+}
+
+/// Mutable arena metadata stored behind the arena's state Box.
+pub struct ArenaStateI32 {
+  head: Box[ArenaChunkI32],
+  len: i32,
+}
+
+/// Growable bump arena of `i32` slots. Slots are addressed by stable integer
+/// handles (`0..len`) in allocation order; `reset` reclaims all chunks as one
+/// unit and `free` releases the arena.
+pub struct ArenaI32 {
+  state: Box[ArenaStateI32],
+}
+
+/// Empty arena (allocates one initial chunk).
+pub fn arena_i32_new() -> ArenaI32 {
+  return ArenaI32(box(ArenaStateI32(arena_i32_new_chunk(), 0)));
+}
+
+fn arena_i32_link_free(l: ArenaLinkI32) {
+  match l {
+    ArenaLinkI32::Cons(c) => {
+      ArenaLinkI32 nx = (*c).next;
+      box_free(c);
+      arena_i32_link_free(nx);
+    },
+    ArenaLinkI32::Nil => { },
+  }
+}
+
+/// Consume and free all arena storage.
+pub fn arena_i32_free(a: ArenaI32) {
+  Box[ArenaStateI32] st = a.state;
+  Box[ArenaChunkI32] h = (*st).head;
+  box_free(st);
+  arena_i32_link_free(ArenaLinkI32::Cons(h));
+}
+
+/// Number of allocated slots.
+pub fn arena_i32_len(a: view ArenaI32) -> i32 {
+  return (*a.state).len;
+}
+
+fn arena_i32_chunk_count_rec(c: view ArenaChunkI32) -> i32 {
+  match c.next {
+    ArenaLinkI32::Cons(n) => { return 1 + arena_i32_chunk_count_rec(&*n); },
+    ArenaLinkI32::Nil => { return 1; },
+  }
+  return 1;
+}
+
+/// Number of chunks currently held by the arena.
+pub fn arena_i32_chunk_count(a: view ArenaI32) -> i32 {
+  return arena_i32_chunk_count_rec(&*(*a.state).head);
+}
+
+fn arena_i32_chunk_get_rev(c: view ArenaChunkI32, rev: i32) -> i32 {
+  if rev < c.used {
+    return c.data[c.used - 1 - rev];
+  }
+  i32 rem = rev - c.used;
+  match c.next {
+    ArenaLinkI32::Cons(n) => { return arena_i32_chunk_get_rev(&*n, rem); },
+    ArenaLinkI32::Nil => { assert(false); return 0; },
+  }
+  return 0;
+}
+
+fn arena_i32_chunk_set_rev(c: view mut ArenaChunkI32, rev: i32,
+                           value: i32) -> bool {
+  if rev < c.used {
+    view mut [i32] data = &mut c.data;
+    data[c.used - 1 - rev] = value;
+    return true;
+  }
+  i32 rem = rev - c.used;
+  match c.next {
+    ArenaLinkI32::Cons(n) => {
+      return arena_i32_chunk_set_rev(&mut *n, rem, value);
+    },
+    ArenaLinkI32::Nil => { return false; },
+  }
+  return false;
+}
+
+/// Allocate a slot initialized to `value` and return its stable handle.
+pub fn arena_i32_alloc(a: view mut ArenaI32, value: i32) -> i32 {
+  if (*(*a.state).head).used >= 32 {
+    Box[ArenaChunkI32] old = (*a.state).head;
+    Box[ArenaChunkI32] fresh = arena_i32_new_chunk();
+    (*a.state).head = fresh;
+    (*(*a.state).head).next = ArenaLinkI32::Cons(old);
+  }
+  i32 id = (*a.state).len;
+  i32 pos = (*(*a.state).head).used;
+  (*(*a.state).head).data[pos] = value;
+  (*(*a.state).head).used = pos + 1;
+  (*a.state).len = id + 1;
+  return id;
+}
+
+/// Read slot `id`; out-of-range handles trap `R0001`.
+pub fn arena_i32_get(a: view ArenaI32, id: i32) -> i32 {
+  if id < 0 || id >= (*a.state).len {
+    return heap_vec_i32_oob(id, (*a.state).len);
+  }
+  return arena_i32_chunk_get_rev(&*(*a.state).head,
+                                 (*a.state).len - 1 - id);
+}
+
+/// Read slot `id`, or `fallback` when out of range.
+pub fn arena_i32_get_or(a: view ArenaI32, id: i32, fallback: i32) -> i32 {
+  if id < 0 || id >= (*a.state).len { return fallback; }
+  return arena_i32_chunk_get_rev(&*(*a.state).head,
+                                 (*a.state).len - 1 - id);
+}
+
+/// Overwrite slot `id`; returns false when out of range.
+pub fn arena_i32_set(a: view mut ArenaI32, id: i32, value: i32) -> bool {
+  if id < 0 || id >= (*a.state).len { return false; }
+  return arena_i32_chunk_set_rev(&mut *(*a.state).head,
+                                 (*a.state).len - 1 - id, value);
+}
+
+/// Reclaim every allocation and release all chunks, keeping the arena value
+/// ready for reuse (`len()` becomes 0).
+pub fn arena_i32_reset(a: view mut ArenaI32) {
+  Box[ArenaChunkI32] old = (*a.state).head;
+  ArenaLinkI32 l = (*old).next;
+  box_free(old);
+  arena_i32_link_free(l);
+  Box[ArenaChunkI32] fresh = arena_i32_new_chunk();
+  (*a.state).head = fresh;
+  (*a.state).len = 0;
+}
+
+// ---- generic Box-backed growable containers ------------------------------
+//
+// These containers are generic over element/key/value types and monomorphize
+// per instantiation. They use the same chunked `Box` ownership discipline as
+// the `i32` containers above: mutating/reading entry points borrow through
+// `view mut`/`view`, `*_free` consumes the container and releases every heap
+// chunk, and out-of-range indexed reads trap `R0001` through a bounds-checked
+// guard access. `HeapMap[K,V]`/`HeapSet[K]` preserve insertion order and use
+// deterministic linear equality (`==`) lookup; `Arena[T]` is a typed bump
+// arena with stable integer handles and reset/free cleanup.
+
+/// Link between generic heap-vector chunks.
+pub enum HeapLink[T] {
+  Nil,
+  Cons(Box[HeapChunk[T]]),
+}
+
+/// One generic heap-vector chunk: `len` entries of `data` are live.
+pub struct HeapChunk[T] {
+  data: T[16],
+  len: i32,
+  next: HeapLink[T],
+}
+
+/// Mutable generic heap-vector metadata stored behind the state Box.
+pub struct HeapVecState[T] {
+  head: Box[HeapChunk[T]],
+  len: i32,
+  fill: T,
+}
+
+/// Growable heap-backed vector generic over element type `T`.
+pub struct HeapVec[T] {
+  state: Box[HeapVecState[T]],
+}
+
+fn heap_chunk_new[T](fill: T) -> Box[HeapChunk[T]] {
+  return box(HeapChunk[T](
+    [fill, fill, fill, fill, fill, fill, fill, fill,
+     fill, fill, fill, fill, fill, fill, fill, fill],
+    0, HeapLink::Nil));
+}
+
+fn heap_link_free[T](l: HeapLink[T]) {
+  match l {
+    HeapLink::Cons(c) => {
+      HeapLink[T] nx = (*c).next;
+      box_free(c);
+      heap_link_free[T](nx);
+    },
+    HeapLink::Nil => { },
+  }
+}
+
+/// Empty generic heap vector (allocates one initial chunk).
+pub fn heap_vec_new[T](fill: T) -> HeapVec[T] {
+  return HeapVec[T](box(HeapVecState[T](heap_chunk_new[T](fill), 0, fill)));
+}
+
+/// Consume and free a generic heap vector and all of its chunks.
+pub fn heap_vec_free[T](v: HeapVec[T]) {
+  Box[HeapVecState[T]] st = v.state;
+  Box[HeapChunk[T]] h = (*st).head;
+  box_free(st);
+  heap_link_free[T](HeapLink::Cons(h));
+}
+
+fn heap_chunk_count_rec[T](c: view HeapChunk[T]) -> i32 {
+  match c.next {
+    HeapLink::Cons(n) => { return 1 + heap_chunk_count_rec[T](&*n); },
+    HeapLink::Nil => { return 1; },
+  }
+  return 1;
+}
+
+/// Number of heap chunks currently allocated for the vector.
+pub fn heap_vec_chunk_count[T](v: view HeapVec[T]) -> i32 {
+  return heap_chunk_count_rec[T](&*(*v.state).head);
+}
+
+/// Number of live elements.
+pub fn heap_vec_len[T](v: view HeapVec[T]) -> i32 {
+  return (*v.state).len;
+}
+
+/// True when the vector has no live elements.
+pub fn heap_vec_is_empty[T](v: view HeapVec[T]) -> bool {
+  return (*v.state).len == 0;
+}
+
+fn heap_chunk_get_rev[T](c: view HeapChunk[T], rev: i32, fill: T) -> T {
+  if rev < c.len {
+    return c.data[c.len - 1 - rev];
+  }
+  i32 rem = rev - c.len;
+  match c.next {
+    HeapLink::Cons(n) => { return heap_chunk_get_rev[T](&*n, rem, fill); },
+    HeapLink::Nil => { return fill; },
+  }
+  return fill;
+}
+
+fn heap_chunk_set_rev[T](c: view mut HeapChunk[T], rev: i32,
+                         value: T) -> bool {
+  if rev < c.len {
+    view mut [T] data = &mut c.data;
+    data[c.len - 1 - rev] = value;
+    return true;
+  }
+  i32 rem = rev - c.len;
+  match c.next {
+    HeapLink::Cons(n) => {
+      return heap_chunk_set_rev[T](&mut *n, rem, value);
+    },
+    HeapLink::Nil => { return false; },
+  }
+  return false;
+}
+
+fn heap_vec_oob[T](idx: i32, len: i32, fill: T) -> T {
+  T[1] guard = [fill];
+  if idx < 0 {
+    i32 bad = idx;
+    return guard[bad];
+  }
+  i32 past = 1;
+  return guard[past];
+}
+
+/// Element at `idx`; out-of-range indices trap `R0001`.
+pub fn heap_vec_get[T](v: view HeapVec[T], idx: i32) -> T {
+  T fill = (*v.state).fill;
+  if idx < 0 || idx >= (*v.state).len {
+    return heap_vec_oob[T](idx, (*v.state).len, fill);
+  }
+  return heap_chunk_get_rev[T](&*(*v.state).head,
+                               (*v.state).len - 1 - idx, fill);
+}
+
+/// Element at `idx`, or `fallback` when out of range.
+pub fn heap_vec_get_or[T](v: view HeapVec[T], idx: i32, fallback: T) -> T {
+  if idx < 0 || idx >= (*v.state).len { return fallback; }
+  T fill = (*v.state).fill;
+  return heap_chunk_get_rev[T](&*(*v.state).head,
+                               (*v.state).len - 1 - idx, fill);
+}
+
+/// Element at `idx` as `Option[T]`; out-of-range yields `None`.
+pub fn heap_vec_try_get[T](v: view HeapVec[T], idx: i32) ->
+    prelude::Option[T] {
+  if idx < 0 || idx >= (*v.state).len { return prelude::Option::None; }
+  T fill = (*v.state).fill;
+  T got = heap_chunk_get_rev[T](&*(*v.state).head,
+                                (*v.state).len - 1 - idx, fill);
+  return prelude::Option::Some(got);
+}
+
+/// Append `value`, allocating and linking a new chunk when the head is full.
+pub fn heap_vec_push[T](v: view mut HeapVec[T], value: T) {
+  if (*(*v.state).head).len >= 16 {
+    Box[HeapChunk[T]] old = (*v.state).head;
+    Box[HeapChunk[T]] fresh = heap_chunk_new[T](value);
+    (*v.state).head = fresh;
+    (*(*v.state).head).next = HeapLink::Cons(old);
+  }
+  i32 pos = (*(*v.state).head).len;
+  (*(*v.state).head).data[pos] = value;
+  (*(*v.state).head).len = pos + 1;
+  (*v.state).len = (*v.state).len + 1;
+}
+
+/// Remove and return the last element, or `None` when empty.
+pub fn heap_vec_pop[T](v: view mut HeapVec[T]) -> prelude::Option[T] {
+  if (*v.state).len == 0 { return prelude::Option::None; }
+  Box[HeapChunk[T]] head = (*v.state).head;
+  i32 hlen = (*head).len;
+  T top = (*head).data[hlen - 1];
+  (*head).len = hlen - 1;
+  (*v.state).len = (*v.state).len - 1;
+  if (*v.state).len > 0 && (*head).len == 0 {
+    HeapLink[T] l = (*head).next;
+    box_free(head);
+    match l {
+      HeapLink::Cons(n) => { (*v.state).head = n; },
+      HeapLink::Nil => {
+        T fill = (*v.state).fill;
+        (*v.state).head = heap_chunk_new[T](fill);
+      },
+    }
+  }
+  return prelude::Option::Some(top);
+}
+
+/// Set the element at `idx`; returns false when `idx` is out of range.
+pub fn heap_vec_set[T](v: view mut HeapVec[T], idx: i32, value: T) -> bool {
+  if idx < 0 || idx >= (*v.state).len { return false; }
+  return heap_chunk_set_rev[T](&mut *(*v.state).head,
+                               (*v.state).len - 1 - idx, value);
+}
+
+/// Index of the first occurrence of `value`, or `-1`.
+pub fn heap_vec_index_of[T](v: view HeapVec[T], value: T) -> i32 {
+  i32 i = 0;
+  while i < (*v.state).len {
+    if heap_vec_get[T](v, i) == value { return i; }
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// True when `value` occurs in the vector.
+pub fn heap_vec_contains[T](v: view HeapVec[T], value: T) -> bool {
+  return heap_vec_index_of[T](v, value) >= 0;
+}
+
+/// First element or `fallback` when empty.
+pub fn heap_vec_first[T](v: view HeapVec[T], fallback: T) -> T {
+  if (*v.state).len == 0 { return fallback; }
+  return heap_vec_get[T](v, 0);
+}
+
+/// Last element or `fallback` when empty.
+pub fn heap_vec_last[T](v: view HeapVec[T], fallback: T) -> T {
+  if (*v.state).len == 0 { return fallback; }
+  Box[HeapChunk[T]] head = (*v.state).head;
+  return (*head).data[(*head).len - 1];
+}
+
+/// Truncate to at most `max_len` live elements (`max_len < 0` clears).
+pub fn heap_vec_truncate[T](v: view mut HeapVec[T], max_len: i32) {
+  i32 target = max_len;
+  if target < 0 { target = 0; }
+  while (*v.state).len > target {
+    prelude::Option[T] popped = heap_vec_pop[T](v);
+    match popped {
+      prelude::Option::Some(_) => { },
+      prelude::Option::None => { return; },
+    }
+  }
+}
+
+/// Resize to exactly `new_len` elements (`new_len < 0` clamps to 0), filling
+/// new positions with `fill` and dropping trailing elements.
+pub fn heap_vec_resize[T](v: view mut HeapVec[T], new_len: i32, fill: T) {
+  i32 target = new_len;
+  if target < 0 { target = 0; }
+  if target < (*v.state).len {
+    heap_vec_truncate[T](v, target);
+    return;
+  }
+  while (*v.state).len < target {
+    heap_vec_push[T](v, fill);
+  }
+}
+
+/// Remove all elements while retaining one fresh head chunk.
+pub fn heap_vec_clear[T](v: view mut HeapVec[T]) {
+  Box[HeapVecState[T]] st = v.state;
+  Box[HeapChunk[T]] old = (*st).head;
+  HeapLink[T] l = (*old).next;
+  box_free(old);
+  heap_link_free[T](l);
+  T fill = (*st).fill;
+  (*st).head = heap_chunk_new[T](fill);
+  (*st).len = 0;
+}
+
+/// Remove the element at `idx`, shifting later elements left; returns false
+/// when `idx` is out of range.
+pub fn heap_vec_remove_at[T](v: view mut HeapVec[T], idx: i32) -> bool {
+  if idx < 0 || idx >= (*v.state).len { return false; }
+  i32 i = idx;
+  while i + 1 < (*v.state).len {
+    T next = heap_vec_get[T](v, i + 1);
+    if !heap_vec_set[T](v, i, next) { return false; }
+    i = i + 1;
+  }
+  prelude::Option[T] popped = heap_vec_pop[T](v);
+  match popped {
+    prelude::Option::Some(_) => { return true; },
+    prelude::Option::None => { return false; },
+  }
+  return false;
+}
+
+/// Append `count` elements from a slice view, returning the number appended.
+/// Negative counts append nothing; counts past the slice's real extent trap
+/// `R0001` at the slice access.
+pub fn heap_vec_push_slice[T](v: view mut HeapVec[T], xs: view [T],
+                              count: i32) -> i32 {
+  if count < 0 { return 0; }
+  i32 i = 0;
+  while i < count {
+    heap_vec_push[T](v, xs[i]);
+    i = i + 1;
+  }
+  return count;
+}
+
+/// Build a new generic heap vector from the first `count` elements of a slice
+/// view; the new vector's chunk fill and future resize default is `fill`.
+pub fn heap_vec_from_slice[T](xs: view [T], count: i32, fill: T) ->
+    HeapVec[T] {
+  HeapVec[T] out = heap_vec_new[T](fill);
+  if count > 0 {
+    heap_vec_push_slice[T](&mut out, xs, count);
+  }
+  return out;
+}
+
+/// Copy at most `count` live elements into a mutable slice view, returning
+/// the number copied. Negative counts copy nothing; short destination views
+/// are the caller's responsibility (`R0001` on out-of-extent writes).
+pub fn heap_vec_copy_to_slice[T](v: view HeapVec[T], dst: view mut [T],
+                                 count: i32) -> i32 {
+  if count <= 0 { return 0; }
+  i32 n = (*v.state).len;
+  if count < n { n = count; }
+  i32 i = 0;
+  while i < n {
+    dst[i] = heap_vec_get[T](v, i);
+    i = i + 1;
+  }
+  return n;
+}
+
+// ---- fixed-array/view interop for HeapVecI32 ------------------------------
+
+/// Append `count` elements from an `i32` slice view to `HeapVecI32`.
+pub fn heap_vec_i32_push_slice(v: view mut HeapVecI32, xs: view [i32],
+                               count: i32) -> i32 {
+  if count < 0 { return 0; }
+  i32 i = 0;
+  while i < count {
+    heap_vec_i32_push(v, xs[i]);
+    i = i + 1;
+  }
+  return count;
+}
+
+/// Build a `HeapVecI32` from the first `count` elements of an `i32` view.
+pub fn heap_vec_i32_from_slice(xs: view [i32], count: i32) -> HeapVecI32 {
+  HeapVecI32 out = heap_vec_i32_new();
+  if count > 0 {
+    heap_vec_i32_push_slice(&mut out, xs, count);
+  }
+  return out;
+}
+
+/// Copy at most `count` live elements of a `HeapVecI32` into a mutable view.
+pub fn heap_vec_i32_copy_to_slice(v: view HeapVecI32, dst: view mut [i32],
+                                  count: i32) -> i32 {
+  if count <= 0 { return 0; }
+  i32 n = (*v.state).len;
+  if count < n { n = count; }
+  i32 i = 0;
+  while i < n {
+    dst[i] = heap_vec_i32_get(v, i);
+    i = i + 1;
+  }
+  return n;
+}
+
+// ---- generic growable heap-backed map/set --------------------------------
+
+/// Growable heap-backed `K -> V` map with deterministic insertion-order
+/// iteration and linear equality lookup.
+pub struct HeapMap[K, V] {
+  keys: HeapVec[K],
+  vals: HeapVec[V],
+}
+
+/// Empty generic growable map; fill values seed new chunks.
+pub fn heap_map_new[K, V](fill_key: K, fill_val: V) -> HeapMap[K, V] {
+  return HeapMap[K, V](heap_vec_new[K](fill_key), heap_vec_new[V](fill_val));
+}
+
+/// Consume and free the generic map storage.
+pub fn heap_map_free[K, V](m: HeapMap[K, V]) {
+  HeapVec[K] ks = m.keys;
+  HeapVec[V] vs = m.vals;
+  heap_vec_free[K](ks);
+  heap_vec_free[V](vs);
+}
+
+/// Number of live key/value pairs.
+pub fn heap_map_len[K, V](m: view HeapMap[K, V]) -> i32 {
+  return heap_vec_len[K](&m.keys);
+}
+
+/// True when the map has no pairs.
+pub fn heap_map_is_empty[K, V](m: view HeapMap[K, V]) -> bool {
+  return heap_vec_len[K](&m.keys) == 0;
+}
+
+/// True when `key` is present.
+pub fn heap_map_contains[K, V](m: view HeapMap[K, V], key: K) -> bool {
+  i32 i = 0;
+  i32 n = heap_vec_len[K](&m.keys);
+  while i < n {
+    if heap_vec_get[K](&m.keys, i) == key { return true; }
+    i = i + 1;
+  }
+  return false;
+}
+
+/// Look up `key`, yielding `Some(value)` or `None`.
+pub fn heap_map_lookup[K, V](m: view HeapMap[K, V], key: K) ->
+    prelude::Option[V] {
+  i32 i = 0;
+  i32 n = heap_vec_len[K](&m.keys);
+  while i < n {
+    if heap_vec_get[K](&m.keys, i) == key {
+      V val = heap_vec_get[V](&m.vals, i);
+      return prelude::Option::Some(val);
+    }
+    i = i + 1;
+  }
+  return prelude::Option::None;
+}
+
+/// Value for `key`, or `fallback` when absent.
+pub fn heap_map_get_or[K, V](m: view HeapMap[K, V], key: K, fallback: V) -> V {
+  i32 i = 0;
+  i32 n = heap_vec_len[K](&m.keys);
+  while i < n {
+    if heap_vec_get[K](&m.keys, i) == key {
+      return heap_vec_get[V](&m.vals, i);
+    }
+    i = i + 1;
+  }
+  return fallback;
+}
+
+/// Insert or overwrite `key`.
+pub fn heap_map_put[K, V](m: view mut HeapMap[K, V], key: K, value: V) {
+  i32 i = 0;
+  i32 n = heap_vec_len[K](&m.keys);
+  while i < n {
+    if heap_vec_get[K](&m.keys, i) == key {
+      heap_vec_set[V](&mut m.vals, i, value);
+      return;
+    }
+    i = i + 1;
+  }
+  heap_vec_push[K](&mut m.keys, key);
+  heap_vec_push[V](&mut m.vals, value);
+}
+
+/// Remove `key` if present; returns true when a pair was removed.
+pub fn heap_map_remove[K, V](m: view mut HeapMap[K, V], key: K) -> bool {
+  i32 i = 0;
+  i32 n = heap_vec_len[K](&m.keys);
+  while i < n {
+    if heap_vec_get[K](&m.keys, i) == key {
+      bool ok_v = heap_vec_remove_at[V](&mut m.vals, i);
+      bool ok_k = heap_vec_remove_at[K](&mut m.keys, i);
+      return ok_v && ok_k;
+    }
+    i = i + 1;
+  }
+  return false;
+}
+
+/// Key at deterministic iteration position `idx` (`R0001` out of range).
+pub fn heap_map_key_at[K, V](m: view HeapMap[K, V], idx: i32) -> K {
+  return heap_vec_get[K](&m.keys, idx);
+}
+
+/// Value at deterministic iteration position `idx` (`R0001` out of range).
+pub fn heap_map_value_at[K, V](m: view HeapMap[K, V], idx: i32) -> V {
+  return heap_vec_get[V](&m.vals, idx);
+}
+
+/// Iteration predicate over `0..len`.
+pub fn heap_map_iter_valid[K, V](m: view HeapMap[K, V], pos: i32) -> bool {
+  return pos >= 0 && pos < heap_vec_len[K](&m.keys);
+}
+
+/// Remove all pairs.
+pub fn heap_map_clear[K, V](m: view mut HeapMap[K, V]) {
+  heap_vec_clear[K](&mut m.keys);
+  heap_vec_clear[V](&mut m.vals);
+}
+
+/// Growable heap-backed set generic over member type `T`, preserving
+/// deterministic insertion order.
+pub struct HeapSet[T] {
+  keys: HeapVec[T],
+}
+
+/// Empty generic growable set; `fill` seeds new chunks.
+pub fn heap_set_new[T](fill: T) -> HeapSet[T] {
+  return HeapSet[T](heap_vec_new[T](fill));
+}
+
+/// Consume and free the generic set storage.
+pub fn heap_set_free[T](s: HeapSet[T]) {
+  HeapVec[T] ks = s.keys;
+  heap_vec_free[T](ks);
+}
+
+/// Number of members.
+pub fn heap_set_len[T](s: view HeapSet[T]) -> i32 {
+  return heap_vec_len[T](&s.keys);
+}
+
+/// True when the set has no members.
+pub fn heap_set_is_empty[T](s: view HeapSet[T]) -> bool {
+  return heap_vec_len[T](&s.keys) == 0;
+}
+
+/// True when `key` is a member.
+pub fn heap_set_contains[T](s: view HeapSet[T], key: T) -> bool {
+  return heap_vec_contains[T](&s.keys, key);
+}
+
+/// Insert `key`; returns true when newly inserted, false when already present.
+pub fn heap_set_insert[T](s: view mut HeapSet[T], key: T) -> bool {
+  if heap_vec_contains[T](&s.keys, key) { return false; }
+  heap_vec_push[T](&mut s.keys, key);
+  return true;
+}
+
+/// Remove `key`; returns true when removed, false when absent.
+pub fn heap_set_remove[T](s: view mut HeapSet[T], key: T) -> bool {
+  i32 idx = heap_vec_index_of[T](&s.keys, key);
+  if idx < 0 { return false; }
+  return heap_vec_remove_at[T](&mut s.keys, idx);
+}
+
+/// Deterministic iteration member at position `idx` (`R0001` out of range).
+pub fn heap_set_key_at[T](s: view HeapSet[T], idx: i32) -> T {
+  return heap_vec_get[T](&s.keys, idx);
+}
+
+/// Iteration predicate over `0..len`.
+pub fn heap_set_iter_valid[T](s: view HeapSet[T], pos: i32) -> bool {
+  return pos >= 0 && pos < heap_vec_len[T](&s.keys);
+}
+
+/// Remove all members.
+pub fn heap_set_clear[T](s: view mut HeapSet[T]) {
+  heap_vec_clear[T](&mut s.keys);
+}
+
+// ---- generic hashed open-addressing map/set ------------------------------
+//
+// `HashMap[K,V]`/`HashSet[T]` use deterministic open addressing (linear
+// probing) over a lazy four-level 16-way radix directory of 16-slot leaves.
+// Slot index access is a fixed number of link dereferences independent of
+// table size (O(1)), and hash probing is expected O(1) with a maximum load
+// factor of 0.5. Keys must implement `HashKey`, with implementations provided
+// for `i32`, `i64`, `u32`, `u64`, and `str`; unsupported key types are
+// rejected at compile time with `E0200`. Key equality uses the language `==`
+// operator. Insertion order is recorded by an order vector of table slots, so
+// iteration is deterministic under the same sequence of operations; removals
+// preserve the relative order of remaining entries. Growth doubles capacity
+// and rehashes; removals mark tombstones and trigger same-capacity or shrinking
+// rehash once tombstones dominate or the load falls, cleaning tombstones.
+
+/// Initial slot capacity for `HashMap`/`HashSet` (power of two).
+pub const HASH_MAP_INITIAL_CAPACITY: i32 = 16;
+
+/// Maximum slot capacity supported by the lazy radix table (16^5).
+pub const HASH_MAP_MAX_CAPACITY: i32 = 1048576;
+
+/// Deterministic hash strategy for `HashMap`/`HashSet` key types.
+/// Implemented for `i32`, `i64`, `u32`, `u64`, and `str`; other key types
+/// fail type checking with `E0200`.
+pub trait HashKey {
+  fn hash_key() -> u64;
+}
+
+impl HashKey for i32 {
+  fn hash_key() -> u64 {
+    return hash::mix_u64(hash::low32_i64(self as i64));
+  }
+}
+
+impl HashKey for i64 {
+  fn hash_key() -> u64 {
+    u64 lo = hash::low32_i64(self);
+    u64 hi = hash::low32_i64(self >> 32i64);
+    return hash::mix_u64(lo ^ hash::mul_wrap_u64(hi, 1099511628211u64));
+  }
+}
+
+impl HashKey for u32 {
+  fn hash_key() -> u64 {
+    return hash::mix_u64(self as u64);
+  }
+}
+
+impl HashKey for u64 {
+  fn hash_key() -> u64 {
+    return hash::mix_u64(self);
+  }
+}
+
+impl HashKey for str {
+  fn hash_key() -> u64 {
+    return hash::fnv1a_64(self);
+  }
+}
+
+/// One hash-table leaf: `states[i]` is 0 empty, 1 occupied, 2 tombstone.
+pub struct HashLeaf[K, V] {
+  keys: K[16],
+  vals: V[16],
+  states: i32[16],
+}
+
+/// Lazy link to a hash-table leaf.
+pub enum HashLeafLink[K, V] {
+  Nil,
+  Cons(Box[HashLeaf[K, V]]),
+}
+
+/// Level-1 directory: 16 leaf links (256 slots).
+pub struct HashLevel1[K, V] {
+  kids: HashLeafLink[K, V][16],
+}
+
+/// Lazy link to a level-1 directory.
+pub enum HashLevel1Link[K, V] {
+  Nil,
+  Cons(Box[HashLevel1[K, V]]),
+}
+
+/// Level-2 directory: 16 level-1 links (4096 slots).
+pub struct HashLevel2[K, V] {
+  kids: HashLevel1Link[K, V][16],
+}
+
+/// Lazy link to a level-2 directory.
+pub enum HashLevel2Link[K, V] {
+  Nil,
+  Cons(Box[HashLevel2[K, V]]),
+}
+
+/// Level-3 directory: 16 level-2 links (65536 slots).
+pub struct HashLevel3[K, V] {
+  kids: HashLevel2Link[K, V][16],
+}
+
+/// Lazy link to a level-3 directory.
+pub enum HashLevel3Link[K, V] {
+  Nil,
+  Cons(Box[HashLevel3[K, V]]),
+}
+
+/// Root directory: 16 level-3 links (1048576 slots).
+pub struct HashLevel4[K, V] {
+  kids: HashLevel3Link[K, V][16],
+}
+
+fn hash_leaf_link_nil[K, V]() -> HashLeafLink[K, V] {
+  return HashLeafLink::Nil;
+}
+
+fn hash_level1_link_nil[K, V]() -> HashLevel1Link[K, V] {
+  return HashLevel1Link::Nil;
+}
+
+fn hash_level2_link_nil[K, V]() -> HashLevel2Link[K, V] {
+  return HashLevel2Link::Nil;
+}
+
+fn hash_level3_link_nil[K, V]() -> HashLevel3Link[K, V] {
+  return HashLevel3Link::Nil;
+}
+
+fn hash_leaf_links[K, V]() -> HashLeafLink[K, V][16] {
+  HashLeafLink[K, V] a = hash_leaf_link_nil[K, V]();
+  return [a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a];
+}
+
+fn hash_level1_links[K, V]() -> HashLevel1Link[K, V][16] {
+  HashLevel1Link[K, V] a = hash_level1_link_nil[K, V]();
+  return [a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a];
+}
+
+fn hash_level2_links[K, V]() -> HashLevel2Link[K, V][16] {
+  HashLevel2Link[K, V] a = hash_level2_link_nil[K, V]();
+  return [a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a];
+}
+
+fn hash_level3_links[K, V]() -> HashLevel3Link[K, V][16] {
+  HashLevel3Link[K, V] a = hash_level3_link_nil[K, V]();
+  return [a, a, a, a, a, a, a, a, a, a, a, a, a, a, a, a];
+}
+
+fn hash_leaf_new[K, V](fill_key: K, fill_val: V) -> Box[HashLeaf[K, V]] {
+  K[16] keys = [fill_key, fill_key, fill_key, fill_key, fill_key, fill_key, fill_key, fill_key, fill_key, fill_key, fill_key, fill_key, fill_key, fill_key, fill_key, fill_key];
+  V[16] vals = [fill_val, fill_val, fill_val, fill_val, fill_val, fill_val, fill_val, fill_val, fill_val, fill_val, fill_val, fill_val, fill_val, fill_val, fill_val, fill_val];
+  i32[16] states = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+  return box(HashLeaf[K, V](keys, vals, states));
+}
+
+fn hash_level1_new[K, V]() -> Box[HashLevel1[K, V]] {
+  return box(HashLevel1[K, V](hash_leaf_links[K, V]()));
+}
+
+fn hash_level2_new[K, V]() -> Box[HashLevel2[K, V]] {
+  return box(HashLevel2[K, V](hash_level1_links[K, V]()));
+}
+
+fn hash_level3_new[K, V]() -> Box[HashLevel3[K, V]] {
+  return box(HashLevel3[K, V](hash_level2_links[K, V]()));
+}
+
+fn hash_level4_new[K, V]() -> HashLevel4[K, V] {
+  return HashLevel4[K, V](hash_level3_links[K, V]());
+}
+
+fn hash_slot_for[K: HashKey](key: K, cap: i32) -> i32 {
+  u64 h = key.hash_key();
+  u64 mask = (cap as u64) - 1u64;
+  return (h & mask) as i32;
+}
+
+// -- read helpers ----------------------------------------------------------
+
+fn hash_level1_state[K, V](d: view HashLevel1[K, V], leaf_idx: i32,
+                           off: i32) -> i32 {
+  match d.kids[leaf_idx] {
+    HashLeafLink::Cons(l) => { return (*l).states[off]; },
+    HashLeafLink::Nil => { return 0; },
+  }
+  return 0;
+}
+
+fn hash_level1_key[K, V](d: view HashLevel1[K, V], leaf_idx: i32,
+                         off: i32, fill: K) -> K {
+  match d.kids[leaf_idx] {
+    HashLeafLink::Cons(l) => { return (*l).keys[off]; },
+    HashLeafLink::Nil => { return fill; },
+  }
+  return fill;
+}
+
+fn hash_level1_val[K, V](d: view HashLevel1[K, V], leaf_idx: i32,
+                         off: i32, fill: V) -> V {
+  match d.kids[leaf_idx] {
+    HashLeafLink::Cons(l) => { return (*l).vals[off]; },
+    HashLeafLink::Nil => { return fill; },
+  }
+  return fill;
+}
+
+fn hash_level1_matches[K, V](d: view HashLevel1[K, V], leaf_idx: i32,
+                             off: i32, key: K) -> bool {
+  match d.kids[leaf_idx] {
+    HashLeafLink::Cons(l) => {
+      return (*l).states[off] == 1 && (*l).keys[off] == key;
+    },
+    HashLeafLink::Nil => { return false; },
+  }
+  return false;
+}
+
+fn hash_level2_state[K, V](d: view HashLevel2[K, V], l2: i32,
+                           leaf_idx: i32, off: i32) -> i32 {
+  match d.kids[l2] {
+    HashLevel1Link::Cons(l1) => {
+      return hash_level1_state[K, V](&*l1, leaf_idx, off);
+    },
+    HashLevel1Link::Nil => { return 0; },
+  }
+  return 0;
+}
+
+fn hash_level2_key[K, V](d: view HashLevel2[K, V], l2: i32, leaf_idx: i32,
+                         off: i32, fill: K) -> K {
+  match d.kids[l2] {
+    HashLevel1Link::Cons(l1) => {
+      return hash_level1_key[K, V](&*l1, leaf_idx, off, fill);
+    },
+    HashLevel1Link::Nil => { return fill; },
+  }
+  return fill;
+}
+
+fn hash_level2_val[K, V](d: view HashLevel2[K, V], l2: i32, leaf_idx: i32,
+                         off: i32, fill: V) -> V {
+  match d.kids[l2] {
+    HashLevel1Link::Cons(l1) => {
+      return hash_level1_val[K, V](&*l1, leaf_idx, off, fill);
+    },
+    HashLevel1Link::Nil => { return fill; },
+  }
+  return fill;
+}
+
+fn hash_level2_matches[K, V](d: view HashLevel2[K, V], l2: i32,
+                             leaf_idx: i32, off: i32, key: K) -> bool {
+  match d.kids[l2] {
+    HashLevel1Link::Cons(l1) => {
+      return hash_level1_matches[K, V](&*l1, leaf_idx, off, key);
+    },
+    HashLevel1Link::Nil => { return false; },
+  }
+  return false;
+}
+
+fn hash_level3_state[K, V](d: view HashLevel3[K, V], l3: i32, l2: i32,
+                           leaf_idx: i32, off: i32) -> i32 {
+  match d.kids[l3] {
+    HashLevel2Link::Cons(l2_box) => {
+      return hash_level2_state[K, V](&*l2_box, l2, leaf_idx, off);
+    },
+    HashLevel2Link::Nil => { return 0; },
+  }
+  return 0;
+}
+
+fn hash_level3_key[K, V](d: view HashLevel3[K, V], l3: i32, l2: i32,
+                         leaf_idx: i32, off: i32, fill: K) -> K {
+  match d.kids[l3] {
+    HashLevel2Link::Cons(l2_box) => {
+      return hash_level2_key[K, V](&*l2_box, l2, leaf_idx, off, fill);
+    },
+    HashLevel2Link::Nil => { return fill; },
+  }
+  return fill;
+}
+
+fn hash_level3_val[K, V](d: view HashLevel3[K, V], l3: i32, l2: i32,
+                         leaf_idx: i32, off: i32, fill: V) -> V {
+  match d.kids[l3] {
+    HashLevel2Link::Cons(l2_box) => {
+      return hash_level2_val[K, V](&*l2_box, l2, leaf_idx, off, fill);
+    },
+    HashLevel2Link::Nil => { return fill; },
+  }
+  return fill;
+}
+
+fn hash_level3_matches[K, V](d: view HashLevel3[K, V], l3: i32, l2: i32,
+                             leaf_idx: i32, off: i32, key: K) -> bool {
+  match d.kids[l3] {
+    HashLevel2Link::Cons(l2_box) => {
+      return hash_level2_matches[K, V](&*l2_box, l2, leaf_idx, off, key);
+    },
+    HashLevel2Link::Nil => { return false; },
+  }
+  return false;
+}
+
+fn hash_root_state[K: HashKey, V](root: view HashLevel4[K, V],
+                                  idx: i32) -> i32 {
+  i32 d4 = (idx >> 16) & 15;
+  i32 d3 = (idx >> 12) & 15;
+  i32 d2 = (idx >> 8) & 15;
+  i32 d1 = (idx >> 4) & 15;
+  i32 off = idx & 15;
+  match root.kids[d4] {
+    HashLevel3Link::Cons(l3) => {
+      return hash_level3_state[K, V](&*l3, d3, d2, d1, off);
+    },
+    HashLevel3Link::Nil => { return 0; },
+  }
+  return 0;
+}
+
+fn hash_root_key[K: HashKey, V](root: view HashLevel4[K, V], idx: i32,
+                                fill: K) -> K {
+  i32 d4 = (idx >> 16) & 15;
+  i32 d3 = (idx >> 12) & 15;
+  i32 d2 = (idx >> 8) & 15;
+  i32 d1 = (idx >> 4) & 15;
+  i32 off = idx & 15;
+  match root.kids[d4] {
+    HashLevel3Link::Cons(l3) => {
+      return hash_level3_key[K, V](&*l3, d3, d2, d1, off, fill);
+    },
+    HashLevel3Link::Nil => { return fill; },
+  }
+  return fill;
+}
+
+fn hash_root_val[K: HashKey, V](root: view HashLevel4[K, V], idx: i32,
+                                fill: V) -> V {
+  i32 d4 = (idx >> 16) & 15;
+  i32 d3 = (idx >> 12) & 15;
+  i32 d2 = (idx >> 8) & 15;
+  i32 d1 = (idx >> 4) & 15;
+  i32 off = idx & 15;
+  match root.kids[d4] {
+    HashLevel3Link::Cons(l3) => {
+      return hash_level3_val[K, V](&*l3, d3, d2, d1, off, fill);
+    },
+    HashLevel3Link::Nil => { return fill; },
+  }
+  return fill;
+}
+
+fn hash_root_matches[K: HashKey, V](root: view HashLevel4[K, V], idx: i32,
+                                    key: K) -> bool {
+  i32 d4 = (idx >> 16) & 15;
+  i32 d3 = (idx >> 12) & 15;
+  i32 d2 = (idx >> 8) & 15;
+  i32 d1 = (idx >> 4) & 15;
+  i32 off = idx & 15;
+  match root.kids[d4] {
+    HashLevel3Link::Cons(l3) => {
+      return hash_level3_matches[K, V](&*l3, d3, d2, d1, off, key);
+    },
+    HashLevel3Link::Nil => { return false; },
+  }
+  return false;
+}
+
+// -- write helpers ---------------------------------------------------------
+
+fn hash_leaf_write[K, V](lf: view mut HashLeaf[K, V], off: i32, key: K,
+                         val: V, new_state: i32) {
+  view mut [i32] states = &mut lf.states;
+  view mut [K] keys = &mut lf.keys;
+  view mut [V] vals = &mut lf.vals;
+  states[off] = new_state;
+  keys[off] = key;
+  vals[off] = val;
+}
+
+fn hash_leaf_state_set[K, V](lf: view mut HashLeaf[K, V], off: i32,
+                             new_state: i32) {
+  view mut [i32] states = &mut lf.states;
+  states[off] = new_state;
+}
+
+fn hash_level1_write[K: HashKey, V](d: view mut HashLevel1[K, V],
+                                    leaf_idx: i32, off: i32, key: K,
+                                    val: V, new_state: i32, fill_key: K,
+                                    fill_val: V) {
+  match d.kids[leaf_idx] {
+    HashLeafLink::Cons(l) => {
+      hash_leaf_write[K, V](&mut *l, off, key, val, new_state);
+    },
+    HashLeafLink::Nil => {
+      Box[HashLeaf[K, V]] l = hash_leaf_new[K, V](fill_key, fill_val);
+      hash_leaf_write[K, V](&mut *l, off, key, val, new_state);
+      view mut [HashLeafLink[K, V]] kids = &mut d.kids;
+      kids[leaf_idx] = HashLeafLink::Cons(l);
+    },
+  }
+}
+
+fn hash_level2_write[K: HashKey, V](d: view mut HashLevel2[K, V], l2: i32,
+                                    leaf_idx: i32, off: i32, key: K, val: V,
+                                    new_state: i32, fill_key: K,
+                                    fill_val: V) {
+  match d.kids[l2] {
+    HashLevel1Link::Cons(l1) => {
+      hash_level1_write[K, V](&mut *l1, leaf_idx, off, key, val, new_state,
+                              fill_key, fill_val);
+    },
+    HashLevel1Link::Nil => {
+      Box[HashLevel1[K, V]] l1 = hash_level1_new[K, V]();
+      hash_level1_write[K, V](&mut *l1, leaf_idx, off, key, val, new_state,
+                              fill_key, fill_val);
+      view mut [HashLevel1Link[K, V]] kids = &mut d.kids;
+      kids[l2] = HashLevel1Link::Cons(l1);
+    },
+  }
+}
+
+fn hash_level3_write[K: HashKey, V](d: view mut HashLevel3[K, V], l3: i32,
+                                    l2: i32, leaf_idx: i32, off: i32, key: K,
+                                    val: V, new_state: i32, fill_key: K,
+                                    fill_val: V) {
+  match d.kids[l3] {
+    HashLevel2Link::Cons(l2_box) => {
+      hash_level2_write[K, V](&mut *l2_box, l2, leaf_idx, off, key, val,
+                              new_state, fill_key, fill_val);
+    },
+    HashLevel2Link::Nil => {
+      Box[HashLevel2[K, V]] l2_box = hash_level2_new[K, V]();
+      hash_level2_write[K, V](&mut *l2_box, l2, leaf_idx, off, key, val,
+                              new_state, fill_key, fill_val);
+      view mut [HashLevel2Link[K, V]] kids = &mut d.kids;
+      kids[l3] = HashLevel2Link::Cons(l2_box);
+    },
+  }
+}
+
+fn hash_root_write[K: HashKey, V](root: view mut HashLevel4[K, V], idx: i32,
+                                  key: K, val: V, new_state: i32,
+                                  fill_key: K, fill_val: V) {
+  i32 d4 = (idx >> 16) & 15;
+  i32 d3 = (idx >> 12) & 15;
+  i32 d2 = (idx >> 8) & 15;
+  i32 d1 = (idx >> 4) & 15;
+  i32 off = idx & 15;
+  match root.kids[d4] {
+    HashLevel3Link::Cons(l3) => {
+      hash_level3_write[K, V](&mut *l3, d3, d2, d1, off, key, val, new_state,
+                              fill_key, fill_val);
+    },
+    HashLevel3Link::Nil => {
+      Box[HashLevel3[K, V]] l3 = hash_level3_new[K, V]();
+      hash_level3_write[K, V](&mut *l3, d3, d2, d1, off, key, val, new_state,
+                              fill_key, fill_val);
+      view mut [HashLevel3Link[K, V]] kids = &mut root.kids;
+      kids[d4] = HashLevel3Link::Cons(l3);
+    },
+  }
+}
+
+fn hash_level1_state_set[K, V](d: view mut HashLevel1[K, V], leaf_idx: i32,
+                               off: i32, new_state: i32) {
+  match d.kids[leaf_idx] {
+    HashLeafLink::Cons(l) => {
+      hash_leaf_state_set[K, V](&mut *l, off, new_state);
+    },
+    HashLeafLink::Nil => { },
+  }
+}
+
+fn hash_level2_state_set[K, V](d: view mut HashLevel2[K, V], l2: i32,
+                               leaf_idx: i32, off: i32, new_state: i32) {
+  match d.kids[l2] {
+    HashLevel1Link::Cons(l1) => {
+      hash_level1_state_set[K, V](&mut *l1, leaf_idx, off, new_state);
+    },
+    HashLevel1Link::Nil => { },
+  }
+}
+
+fn hash_level3_state_set[K, V](d: view mut HashLevel3[K, V], l3: i32,
+                               l2: i32, leaf_idx: i32, off: i32,
+                               new_state: i32) {
+  match d.kids[l3] {
+    HashLevel2Link::Cons(l2_box) => {
+      hash_level2_state_set[K, V](&mut *l2_box, l2, leaf_idx, off, new_state);
+    },
+    HashLevel2Link::Nil => { },
+  }
+}
+
+fn hash_root_state_set[K: HashKey, V](root: view mut HashLevel4[K, V],
+                                      idx: i32, new_state: i32) {
+  i32 d4 = (idx >> 16) & 15;
+  i32 d3 = (idx >> 12) & 15;
+  i32 d2 = (idx >> 8) & 15;
+  i32 d1 = (idx >> 4) & 15;
+  i32 off = idx & 15;
+  match root.kids[d4] {
+    HashLevel3Link::Cons(l3) => {
+      hash_level3_state_set[K, V](&mut *l3, d3, d2, d1, off, new_state);
+    },
+    HashLevel3Link::Nil => { },
+  }
+}
+
+// -- cleanup helpers -------------------------------------------------------
+
+fn hash_level1_free[K, V](d: view mut HashLevel1[K, V]) {
+  i32 i = 0;
+  while i < 16 {
+    match d.kids[i] {
+      HashLeafLink::Cons(c) => {
+        box_free(c);
+        view mut [HashLeafLink[K, V]] kids = &mut d.kids;
+        kids[i] = HashLeafLink::Nil;
+      },
+      HashLeafLink::Nil => { },
+    }
+    i = i + 1;
+  }
+}
+
+fn hash_level2_free[K, V](d: view mut HashLevel2[K, V]) {
+  i32 i = 0;
+  while i < 16 {
+    match d.kids[i] {
+      HashLevel1Link::Cons(c) => {
+        hash_level1_free[K, V](&mut *c);
+        box_free(c);
+        view mut [HashLevel1Link[K, V]] kids = &mut d.kids;
+        kids[i] = HashLevel1Link::Nil;
+      },
+      HashLevel1Link::Nil => { },
+    }
+    i = i + 1;
+  }
+}
+
+fn hash_level3_free[K, V](d: view mut HashLevel3[K, V]) {
+  i32 i = 0;
+  while i < 16 {
+    match d.kids[i] {
+      HashLevel2Link::Cons(c) => {
+        hash_level2_free[K, V](&mut *c);
+        box_free(c);
+        view mut [HashLevel2Link[K, V]] kids = &mut d.kids;
+        kids[i] = HashLevel2Link::Nil;
+      },
+      HashLevel2Link::Nil => { },
+    }
+    i = i + 1;
+  }
+}
+
+fn hash_level4_free[K, V](d: view mut HashLevel4[K, V]) {
+  i32 i = 0;
+  while i < 16 {
+    match d.kids[i] {
+      HashLevel3Link::Cons(c) => {
+        hash_level3_free[K, V](&mut *c);
+        box_free(c);
+        view mut [HashLevel3Link[K, V]] kids = &mut d.kids;
+        kids[i] = HashLevel3Link::Nil;
+      },
+      HashLevel3Link::Nil => { },
+    }
+    i = i + 1;
+  }
+}
+
+/// Growable heap-backed `K -> V` hash map with open addressing and
+/// deterministic insertion-order iteration. Keys require `HashKey`.
+pub struct HashMapState[K: HashKey, V] {
+  root: HashLevel4[K, V],
+  fill_key: K,
+  fill_val: V,
+  cap: i32,
+  len: i32,
+  tombstones: i32,
+  order: HeapVec[i32],
+}
+
+/// Growable heap-backed `K -> V` hash map with deterministic insertion-order
+/// iteration, O(1) expected lookup, and explicit `free`/`clear` cleanup.
+pub struct HashMap[K: HashKey, V] {
+  state: Box[HashMapState[K, V]],
+}
+
+/// Empty hash map. `fill_key`/`fill_val` seed leaf slots and absent reads;
+/// keys must implement `HashKey` (`i32`/`i64`/`u32`/`u64`/`str`).
+pub fn hash_map_new[K: HashKey, V](fill_key: K, fill_val: V) -> HashMap[K, V] {
+  HashLevel4[K, V] root = hash_level4_new[K, V]();
+  Box[HashMapState[K, V]] st = box(HashMapState[K, V](
+    root, fill_key, fill_val, HASH_MAP_INITIAL_CAPACITY, 0, 0,
+    heap_vec_new[i32](0)));
+  return HashMap[K, V](st);
+}
+
+/// Consume and free a hash map and all of its allocated directory leaves.
+pub fn hash_map_free[K: HashKey, V](m: HashMap[K, V]) {
+  Box[HashMapState[K, V]] st = m.state;
+  hash_level4_free[K, V](&mut (*st).root);
+  HeapVec[i32] order = (*st).order;
+  heap_vec_free[i32](order);
+  box_free(st);
+}
+
+/// Remove all pairs, release the directory tree, and reset capacity to 16.
+pub fn hash_map_clear[K: HashKey, V](m: view mut HashMap[K, V]) {
+  Box[HashMapState[K, V]] st = m.state;
+  hash_level4_free[K, V](&mut (*st).root);
+  heap_vec_clear[i32](&mut (*st).order);
+  (*st).cap = HASH_MAP_INITIAL_CAPACITY;
+  (*st).len = 0;
+  (*st).tombstones = 0;
+}
+
+/// Number of live key/value pairs.
+pub fn hash_map_len[K: HashKey, V](m: view HashMap[K, V]) -> i32 {
+  return (*m.state).len;
+}
+
+/// True when the map has no live pairs.
+pub fn hash_map_is_empty[K: HashKey, V](m: view HashMap[K, V]) -> bool {
+  return (*m.state).len == 0;
+}
+
+/// Current slot capacity (power of two, `16..=HASH_MAP_MAX_CAPACITY`).
+pub fn hash_map_capacity[K: HashKey, V](m: view HashMap[K, V]) -> i32 {
+  return (*m.state).cap;
+}
+
+/// Current tombstone count (cleaned by rehash/clear/empty-reset).
+pub fn hash_map_tombstone_count[K: HashKey, V](m: view HashMap[K, V]) -> i32 {
+  return (*m.state).tombstones;
+}
+
+fn hash_find_slot[K: HashKey, V](st: view HashMapState[K, V],
+                                 key: K) -> i32 {
+  i32 cap = st.cap;
+  i32 start = hash_slot_for[K](key, cap);
+  i32 step = 0;
+  while step < cap {
+    i32 idx = (start + step) & (cap - 1);
+    i32 s = hash_root_state[K, V](&st.root, idx);
+    if s == 0 { return -1; }
+    if s == 1 && hash_root_matches[K, V](&st.root, idx, key) {
+      return idx;
+    }
+    step = step + 1;
+  }
+  return -1;
+}
+
+fn hash_find_insert_slot[K: HashKey, V](st: view HashMapState[K, V],
+                                        key: K) -> i32 {
+  i32 cap = st.cap;
+  i32 start = hash_slot_for[K](key, cap);
+  i32 first_tomb = -1;
+  i32 step = 0;
+  while step < cap {
+    i32 idx = (start + step) & (cap - 1);
+    i32 s = hash_root_state[K, V](&st.root, idx);
+    if s == 0 {
+      if first_tomb >= 0 { return first_tomb; }
+      return idx;
+    }
+    if s == 2 {
+      if first_tomb < 0 { first_tomb = idx; }
+    } else if hash_root_matches[K, V](&st.root, idx, key) {
+      return idx;
+    }
+    step = step + 1;
+  }
+  return first_tomb;
+}
+
+fn hash_rehash_to[K: HashKey, V](st: Box[HashMapState[K, V]],
+                                 new_cap: i32) {
+  K fk = (*st).fill_key;
+  V fv = (*st).fill_val;
+  i32 old_len = (*st).len;
+  Box[HashMapState[K, V]] fresh = box(HashMapState[K, V](
+    hash_level4_new[K, V](), fk, fv, new_cap, 0, 0, heap_vec_new[i32](0)));
+  i32 i = 0;
+  while i < old_len {
+    i32 old_slot = heap_vec_get[i32](&(*st).order, i);
+    K key = hash_root_key[K, V](&(*st).root, old_slot, fk);
+    V val = hash_root_val[K, V](&(*st).root, old_slot, fv);
+    i32 new_slot = hash_find_insert_slot[K, V](&*fresh, key);
+    assert(new_slot >= 0);
+    hash_root_write[K, V](&mut (*fresh).root, new_slot, key, val, 1, fk, fv);
+    heap_vec_push[i32](&mut (*fresh).order, new_slot);
+    (*fresh).len = (*fresh).len + 1;
+    i = i + 1;
+  }
+  hash_level4_free[K, V](&mut (*st).root);
+  HeapVec[i32] old_order = (*st).order;
+  heap_vec_free[i32](old_order);
+  (*st).root = (*fresh).root;
+  (*st).order = (*fresh).order;
+  (*st).cap = new_cap;
+  (*st).len = old_len;
+  (*st).tombstones = 0;
+  box_free(fresh);
+}
+
+/// True when `key` is present.
+pub fn hash_map_contains[K: HashKey, V](m: view HashMap[K, V], key: K) -> bool {
+  return hash_find_slot[K, V](&*m.state, key) >= 0;
+}
+
+/// Look up `key`, yielding `Some(value)` or `None`.
+pub fn hash_map_lookup[K: HashKey, V](m: view HashMap[K, V], key: K) ->
+    prelude::Option[V] {
+  i32 slot = hash_find_slot[K, V](&*m.state, key);
+  if slot < 0 { return prelude::Option::None; }
+  V val = hash_root_val[K, V](&(*m.state).root, slot, (*m.state).fill_val);
+  return prelude::Option::Some(val);
+}
+
+/// Value for `key`, or `fallback` when absent.
+pub fn hash_map_get_or[K: HashKey, V](m: view HashMap[K, V], key: K,
+                                      fallback: V) -> V {
+  i32 slot = hash_find_slot[K, V](&*m.state, key);
+  if slot < 0 { return fallback; }
+  return hash_root_val[K, V](&(*m.state).root, slot, (*m.state).fill_val);
+}
+
+/// Insert `key` or overwrite its value; returns true when newly inserted,
+/// false when an existing pair was updated. Grows/rehashes at 50% load and
+/// rejects exceeding `HASH_MAP_MAX_CAPACITY` with a loud assertion abort.
+pub fn hash_map_put[K: HashKey, V](m: view mut HashMap[K, V], key: K,
+                                   value: V) -> bool {
+  Box[HashMapState[K, V]] st = m.state;
+  i32 existing = hash_find_slot[K, V](&*st, key);
+  if existing >= 0 {
+    K fk = (*st).fill_key;
+    V fv = (*st).fill_val;
+    hash_root_write[K, V](&mut (*st).root, existing, key, value, 1, fk, fv);
+    return false;
+  }
+  i32 cap = (*st).cap;
+  i32 len = (*st).len;
+  i32 tombs = (*st).tombstones;
+  bool need_grow = (len + 1) * 2 > cap;
+  bool need_clean = tombs * 4 > cap;
+  if need_grow || need_clean {
+    i32 new_cap = cap;
+    if need_grow {
+      if cap > HASH_MAP_MAX_CAPACITY / 2 {
+        assert(false);
+      }
+      new_cap = cap * 2;
+    }
+    hash_rehash_to[K, V](st, new_cap);
+  }
+  i32 slot = hash_find_insert_slot[K, V](&*st, key);
+  assert(slot >= 0);
+  K fk = (*st).fill_key;
+  V fv = (*st).fill_val;
+  hash_root_write[K, V](&mut (*st).root, slot, key, value, 1, fk, fv);
+  heap_vec_push[i32](&mut (*st).order, slot);
+  (*st).len = (*st).len + 1;
+  return true;
+}
+
+/// Remove `key` if present; marks a tombstone and cleans/rehashes when
+/// tombstones dominate or the load drops. Returns true when removed.
+pub fn hash_map_remove[K: HashKey, V](m: view mut HashMap[K, V], key: K) -> bool {
+  Box[HashMapState[K, V]] st = m.state;
+  i32 slot = hash_find_slot[K, V](&*st, key);
+  if slot < 0 { return false; }
+  hash_root_state_set[K, V](&mut (*st).root, slot, 2);
+  i32 pos = heap_vec_index_of[i32](&(*st).order, slot);
+  assert(pos >= 0);
+  bool removed = heap_vec_remove_at[i32](&mut (*st).order, pos);
+  assert(removed);
+  (*st).len = (*st).len - 1;
+  (*st).tombstones = (*st).tombstones + 1;
+  if (*st).len == 0 {
+    hash_level4_free[K, V](&mut (*st).root);
+    heap_vec_clear[i32](&mut (*st).order);
+    (*st).cap = HASH_MAP_INITIAL_CAPACITY;
+    (*st).tombstones = 0;
+    return true;
+  }
+  i32 cap = (*st).cap;
+  i32 len = (*st).len;
+  if ((*st).tombstones * 4 > cap) ||
+     (cap > HASH_MAP_INITIAL_CAPACITY && len * 4 < cap) {
+    i32 target = cap;
+    if (cap > HASH_MAP_INITIAL_CAPACITY && len * 4 < cap) {
+      target = cap / 2;
+      while (target > HASH_MAP_INITIAL_CAPACITY && len * 4 < target) {
+        target = target / 2;
+      }
+    }
+    hash_rehash_to[K, V](st, target);
+  }
+  return true;
+}
+
+/// Key at deterministic insertion-order position `idx` (`R0001` out of range).
+pub fn hash_map_key_at[K: HashKey, V](m: view HashMap[K, V], idx: i32) -> K {
+  i32 slot = heap_vec_get[i32](&(*m.state).order, idx);
+  return hash_root_key[K, V](&(*m.state).root, slot, (*m.state).fill_key);
+}
+
+/// Value at deterministic insertion-order position `idx` (`R0001` out of range).
+pub fn hash_map_value_at[K: HashKey, V](m: view HashMap[K, V], idx: i32) -> V {
+  i32 slot = heap_vec_get[i32](&(*m.state).order, idx);
+  return hash_root_val[K, V](&(*m.state).root, slot, (*m.state).fill_val);
+}
+
+/// Iteration predicate over `0..len`.
+pub fn hash_map_iter_valid[K: HashKey, V](m: view HashMap[K, V],
+                                          pos: i32) -> bool {
+  return pos >= 0 && pos < (*m.state).len;
+}
+
+/// Growable heap-backed hash set with deterministic insertion-order iteration,
+/// open addressing, O(1) expected membership, and explicit cleanup.
+pub struct HashSet[T: HashKey] {
+  map: HashMap[T, i32],
+}
+
+/// Empty hash set; `fill` seeds leaf slots. Members require `HashKey`.
+pub fn hash_set_new[T: HashKey](fill: T) -> HashSet[T] {
+  return HashSet[T](hash_map_new[T, i32](fill, 0));
+}
+
+/// Consume and free a hash set and all of its allocated directory leaves.
+pub fn hash_set_free[T: HashKey](s: HashSet[T]) {
+  HashMap[T, i32] m = s.map;
+  hash_map_free[T, i32](m);
+}
+
+/// Remove all members, release the directory tree, and reset capacity to 16.
+pub fn hash_set_clear[T: HashKey](s: view mut HashSet[T]) {
+  hash_map_clear[T, i32](&mut s.map);
+}
+
+/// Number of members.
+pub fn hash_set_len[T: HashKey](s: view HashSet[T]) -> i32 {
+  return hash_map_len[T, i32](&s.map);
+}
+
+/// True when the set has no members.
+pub fn hash_set_is_empty[T: HashKey](s: view HashSet[T]) -> bool {
+  return hash_map_is_empty[T, i32](&s.map);
+}
+
+/// Current slot capacity.
+pub fn hash_set_capacity[T: HashKey](s: view HashSet[T]) -> i32 {
+  return hash_map_capacity[T, i32](&s.map);
+}
+
+/// Current tombstone count.
+pub fn hash_set_tombstone_count[T: HashKey](s: view HashSet[T]) -> i32 {
+  return hash_map_tombstone_count[T, i32](&s.map);
+}
+
+/// True when `key` is a member.
+pub fn hash_set_contains[T: HashKey](s: view HashSet[T], key: T) -> bool {
+  return hash_map_contains[T, i32](&s.map, key);
+}
+
+/// Insert `key`; returns true when newly inserted, false when already present.
+pub fn hash_set_insert[T: HashKey](s: view mut HashSet[T], key: T) -> bool {
+  return hash_map_put[T, i32](&mut s.map, key, 0);
+}
+
+/// Remove `key`; returns true when removed, false when absent.
+pub fn hash_set_remove[T: HashKey](s: view mut HashSet[T], key: T) -> bool {
+  return hash_map_remove[T, i32](&mut s.map, key);
+}
+
+/// Deterministic insertion-order member at position `idx` (`R0001` out of range).
+pub fn hash_set_key_at[T: HashKey](s: view HashSet[T], idx: i32) -> T {
+  return hash_map_key_at[T, i32](&s.map, idx);
+}
+
+/// Iteration predicate over `0..len`.
+pub fn hash_set_iter_valid[T: HashKey](s: view HashSet[T], pos: i32) -> bool {
+  return hash_map_iter_valid[T, i32](&s.map, pos);
+}
+
+// ---- generic typed bump arena --------------------------------------------
+
+/// Link between generic arena chunks.
+pub enum ArenaLink[T] {
+  Nil,
+  Cons(Box[ArenaChunk[T]]),
+}
+
+/// One generic arena chunk; `used` prefix of `data` is allocated.
+pub struct ArenaChunk[T] {
+  data: T[32],
+  used: i32,
+  next: ArenaLink[T],
+}
+
+/// Mutable generic arena metadata stored behind the arena's state Box.
+pub struct ArenaState[T] {
+  head: Box[ArenaChunk[T]],
+  len: i32,
+  fill: T,
+}
+
+/// Growable typed bump arena with stable `0..len` integer handles.
+pub struct Arena[T] {
+  state: Box[ArenaState[T]],
+}
+
+fn arena_chunk_new[T](fill: T) -> Box[ArenaChunk[T]] {
+  return box(ArenaChunk[T](
+    [fill, fill, fill, fill, fill, fill, fill, fill,
+     fill, fill, fill, fill, fill, fill, fill, fill,
+     fill, fill, fill, fill, fill, fill, fill, fill,
+     fill, fill, fill, fill, fill, fill, fill, fill],
+    0, ArenaLink::Nil));
+}
+
+/// Empty generic arena (allocates one initial chunk); `fill` seeds chunks and
+/// bounds-trap guard reads.
+pub fn arena_new[T](fill: T) -> Arena[T] {
+  return Arena[T](box(ArenaState[T](arena_chunk_new[T](fill), 0, fill)));
+}
+
+fn arena_link_free[T](l: ArenaLink[T]) {
+  match l {
+    ArenaLink::Cons(c) => {
+      ArenaLink[T] nx = (*c).next;
+      box_free(c);
+      arena_link_free[T](nx);
+    },
+    ArenaLink::Nil => { },
+  }
+}
+
+/// Consume and free all generic arena storage.
+pub fn arena_free[T](a: Arena[T]) {
+  Box[ArenaState[T]] st = a.state;
+  Box[ArenaChunk[T]] h = (*st).head;
+  box_free(st);
+  arena_link_free[T](ArenaLink::Cons(h));
+}
+
+/// Number of allocated slots.
+pub fn arena_len[T](a: view Arena[T]) -> i32 {
+  return (*a.state).len;
+}
+
+fn arena_chunk_count_rec[T](c: view ArenaChunk[T]) -> i32 {
+  match c.next {
+    ArenaLink::Cons(n) => { return 1 + arena_chunk_count_rec[T](&*n); },
+    ArenaLink::Nil => { return 1; },
+  }
+  return 1;
+}
+
+/// Number of chunks currently held by the generic arena.
+pub fn arena_chunk_count[T](a: view Arena[T]) -> i32 {
+  return arena_chunk_count_rec[T](&*(*a.state).head);
+}
+
+fn arena_chunk_get_rev[T](c: view ArenaChunk[T], rev: i32, fill: T) -> T {
+  if rev < c.used {
+    return c.data[c.used - 1 - rev];
+  }
+  i32 rem = rev - c.used;
+  match c.next {
+    ArenaLink::Cons(n) => {
+      return arena_chunk_get_rev[T](&*n, rem, fill);
+    },
+    ArenaLink::Nil => { return fill; },
+  }
+  return fill;
+}
+
+fn arena_chunk_set_rev[T](c: view mut ArenaChunk[T], rev: i32,
+                          value: T) -> bool {
+  if rev < c.used {
+    view mut [T] data = &mut c.data;
+    data[c.used - 1 - rev] = value;
+    return true;
+  }
+  i32 rem = rev - c.used;
+  match c.next {
+    ArenaLink::Cons(n) => {
+      return arena_chunk_set_rev[T](&mut *n, rem, value);
+    },
+    ArenaLink::Nil => { return false; },
+  }
+  return false;
+}
+
+/// Allocate a slot initialized to `value` and return its stable handle.
+pub fn arena_alloc[T](a: view mut Arena[T], value: T) -> i32 {
+  if (*(*a.state).head).used >= 32 {
+    Box[ArenaChunk[T]] old = (*a.state).head;
+    T fill = (*a.state).fill;
+    Box[ArenaChunk[T]] fresh = arena_chunk_new[T](fill);
+    (*a.state).head = fresh;
+    (*(*a.state).head).next = ArenaLink::Cons(old);
+  }
+  i32 id = (*a.state).len;
+  i32 pos = (*(*a.state).head).used;
+  (*(*a.state).head).data[pos] = value;
+  (*(*a.state).head).used = pos + 1;
+  (*a.state).len = id + 1;
+  return id;
+}
+
+/// Read slot `id`; out-of-range handles trap `R0001`.
+pub fn arena_get[T](a: view Arena[T], id: i32) -> T {
+  T fill = (*a.state).fill;
+  if id < 0 || id >= (*a.state).len {
+    return heap_vec_oob[T](id, (*a.state).len, fill);
+  }
+  return arena_chunk_get_rev[T](&*(*a.state).head,
+                                (*a.state).len - 1 - id, fill);
+}
+
+/// Read slot `id`, or `fallback` when out of range.
+pub fn arena_get_or[T](a: view Arena[T], id: i32, fallback: T) -> T {
+  if id < 0 || id >= (*a.state).len { return fallback; }
+  T fill = (*a.state).fill;
+  return arena_chunk_get_rev[T](&*(*a.state).head,
+                                (*a.state).len - 1 - id, fill);
+}
+
+/// Overwrite slot `id`; returns false when out of range.
+pub fn arena_set[T](a: view mut Arena[T], id: i32, value: T) -> bool {
+  if id < 0 || id >= (*a.state).len { return false; }
+  return arena_chunk_set_rev[T](&mut *(*a.state).head,
+                                (*a.state).len - 1 - id, value);
+}
+
+/// Reclaim every allocation and release extra chunks, keeping the arena ready
+/// for reuse (`arena_len()` becomes 0).
+pub fn arena_reset[T](a: view mut Arena[T]) {
+  Box[ArenaState[T]] st = a.state;
+  Box[ArenaChunk[T]] old = (*st).head;
+  ArenaLink[T] l = (*old).next;
+  box_free(old);
+  arena_link_free[T](l);
+  T fill = (*st).fill;
+  (*st).head = arena_chunk_new[T](fill);
+  (*st).len = 0;
+}

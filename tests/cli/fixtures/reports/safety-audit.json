@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "command": "audit",
+  "ok": true,
+  "policy": {
+    "require_justifications": true,
+    "allow_unproved_unchecked": false,
+    "waiver_budget": -1,
+    "waiver_ids": [],
+    "non_default": false
+  },
+  "sites": [],
+  "summary": {"unchecked": 2, "extern": 1, "raw_ptr": 0, "waivers": 1}
+}

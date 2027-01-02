@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "positive": [
+    "positive/current.lore",
+    "positive/stdlib_api.lore"
+  ],
+  "negative": [
+    {"path": "negative/deprecated_use.lore", "code": "W0200"},
+    {"path": "negative/deprecated_stdlib.lore", "code": "W0200"},
+    {"path": "negative/unused_import.lore", "code": "W0105"},
+    {"path": "negative/redundant_cast.lore", "code": "W0106"}
+  ],
+  "migrations": [
+    {
+      "name": "deprecated-cross-module",
+      "rule": "migration",
+      "input_dir": "migration/deprecated",
+      "expected_dir": "migration/deprecated/expected",
+      "files": ["lib.lore", "main.lore"],
+      "check_files": ["main.lore"],
+      "expected_changed": ["main.lore"],
+      "expected_unchanged": ["lib.lore"]
+    },
+    {
+      "name": "stdlib-generic",
+      "rule": "migration",
+      "input_dir": "migration/stdlib_generic",
+      "expected_dir": "migration/stdlib_generic/expected",
+      "files": ["main.lore"],
+      "check_files": ["main.lore"],
+      "expected_changed": ["main.lore"],
+      "expected_unchanged": []
+    },
+    {
+      "name": "codemod-all",
+      "rule": "all",
+      "input_dir": "migration/all",
+      "expected_dir": "migration/all/expected",
+      "files": ["main.lore"],
+      "check_files": ["main.lore"],
+      "expected_changed": ["main.lore"],
+      "expected_unchanged": []
+    }
+  ]
+}

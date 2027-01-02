@@ -52,6 +52,35 @@ typedef struct LangIrOptimizeStats {
   size_t scalar_replacements;      /* non-escaping local struct/array aggregates
                                       (including nested fields) split into fields */
   size_t scalar_locals_added;      /* scalar locals created by replacement */
+  size_t cse_expressions;          /* pure expression instances replaced by CSE */
+  size_t cse_local_reuses;         /* CSE replacements within the same block */
+  size_t cse_global_reuses;        /* CSE replacements via a dominating block */
+  size_t cse_temporaries;          /* temp locals materialized for CSE results */
+  size_t cse_commutative_reuses;   /* CSE matches via canonical operand order */
+  size_t cse_global_load_reuses;   /* CSE eliminated LOAD_GLOBAL instances */
+  size_t self_tail_calls;          /* self tail calls lowered to loop backedges */
+  size_t tail_calls_lowered;       /* direct/mutual tail calls via trampoline */
+  size_t tail_trampoline_groups;   /* connected tail-call groups wrapped */
+  size_t tail_internal_functions;  /* internal functions appended by lowering */
+  size_t affine_strength_reductions; /* iv * const replaced by recurrence */
+  size_t affine_temporaries;       /* accumulator locals for affine induction */
+  size_t affine_peeled_loops;      /* non-literal-bound affine loops peeled */
+  size_t affine_derived_reductions; /* reductions on non-header induction vars */
+  size_t affine_symbolic_reductions; /* reductions with symbolic multipliers */
+  size_t affine_multiply_derived_ivs; /* multiply-derived latch IVs canonicalized */
+  size_t affine_derived_chains; /* derived IVs whose base is also derived */
+  size_t pg_layout_functions;        /* functions re-laid out from profile */
+  size_t pg_layout_blocks_reordered; /* blocks whose physical position changed */
+  size_t pg_layout_jumps_added;      /* explicit jumps inserted for fallthrough */
+  size_t pg_layout_branches_inverted;/* conditional branches flipped for fallthrough */
+  size_t pg_layout_fallthroughs_selected; /* edges placed as physical fallthrough */
+  size_t pg_layout_hot_blocks;       /* blocks with nonzero profile weight */
+  size_t pg_layout_cold_blocks;      /* blocks with zero/unknown profile weight */
+  size_t pg_layout_branch_weights;   /* CFG edges assigned profile/propagated weights */
+  size_t pg_layout_profile_blocks;   /* profile block/entry count records consumed */
+  size_t pg_layout_profile_edges;    /* profile edge count records consumed */
+  size_t pg_layout_profile_calls;    /* profile call count records consumed */
+  size_t pg_layout_function_reorders;/* module functions moved to profile order */
 } LangIrOptimizeStats;
 
 /* Zero-initialize an optimizer stats record. Safe on NULL. */
@@ -96,6 +125,25 @@ void lang_ir_optimize_stats_init(LangIrOptimizeStats *stats);
 int lang_ir_optimize_module_stats(LangIrModule *mod, int opt_level,
                                   LangIrIssueList *issues,
                                   LangIrOptimizeStats *stats);
+
+/* Run optimization with an optional deterministic IR execution profile.
+ * The profile-guided block layout pass runs after the normal optimizer
+ * passes at opt_level >= 1; profile validation failures report E0372. */
+struct LangIrProfile;
+int lang_ir_optimize_module_profile(LangIrModule *mod, int opt_level,
+                                    const struct LangIrProfile *profile,
+                                    LangIrIssueList *issues,
+                                    LangIrOptimizeStats *stats);
+
+/* Variant of lang_ir_optimize_module_profile() that can preserve lowering
+ * label ids even without a layout profile. Runtime profile instrumentation
+ * uses this so labels in collected profiles match guided profile-layout
+ * builds (which preserve label ids to keep profile keys stable). */
+int lang_ir_optimize_module_profile_opts(LangIrModule *mod, int opt_level,
+                                         const struct LangIrProfile *profile,
+                                         LangIrIssueList *issues,
+                                         LangIrOptimizeStats *stats,
+                                         int preserve_labels);
 
 /* Backwards-compatible wrapper around lang_ir_optimize_module_stats(). */
 int lang_ir_optimize_module(LangIrModule *mod, int opt_level,

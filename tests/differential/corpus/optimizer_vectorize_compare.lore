@@ -1,0 +1,48 @@
+// Differential corpus: packed AVX2 integer/f64 comparisons, odd scalar
+// tails, bool array results and compare-operand arithmetic traps must match
+// the scalar/VM/LLVM semantics on all hosts (SSE2/scalar fallback included).
+fn main() -> i32 {
+  i32[17] a = [1,5,3,9,2,7,4,8,0,6,10,-1,12,15,14,13,11];
+  i32[17] b = [2,4,3,10,2,6,8,7,1,5,10,-2,13,14,15,12,11];
+  bool[17] c = [false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false];
+  i32 i = 0;
+  while i < 17 {
+    c[i] = a[i] < b[i];
+    i = i + 1;
+  }
+  i32 k = 0;
+  while k < 17 {
+    if c[k] { print_i32(1); } else { print_i32(0); }
+    print_nl();
+    k = k + 1;
+  }
+  f64[17] x = [1.0,-2.0,3.0,-4.0,5.0,-6.0,7.0,-8.0,9.0,-10.0,11.0,-12.0,13.0,-14.0,15.0,-16.0,17.0];
+  f64[17] y = [2.0,-2.0,2.0,-5.0,5.0,6.0,8.0,-8.0,7.0,-9.0,11.0,-11.0,14.0,-14.0,13.0,-15.0,17.0];
+  bool[17] d = [false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false];
+  i32 j = 0;
+  while j < 17 {
+    d[j] = x[j] >= y[j];
+    j = j + 1;
+  }
+  i32 m = 0;
+  while m < 17 {
+    if d[m] { print_i32(1); } else { print_i32(0); }
+    print_nl();
+    m = m + 1;
+  }
+  i32[17] p = [1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17];
+  i32[17] q = [2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2];
+  bool[17] e = [false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false,false];
+  i32 n = 0;
+  while n < 17 {
+    e[n] = (p[n] + q[n]) != 12;
+    n = n + 1;
+  }
+  i32 r = 0;
+  while r < 17 {
+    if e[r] { print_i32(1); } else { print_i32(0); }
+    print_nl();
+    r = r + 1;
+  }
+  return 0;
+}

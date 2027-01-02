@@ -51,9 +51,13 @@ Precedence is C-like, highest first:
   proved by the type); no implicit widening or narrowing (`E0200`).
 - There is no ternary operator, no `++`/`--`, no operator overloading, and no
   user-defined precedence (`plan/03-language.md` §7).
-- `.` is field access or method call; method resolution is static and does
-  not perform autoderef across user types except documented built-in view
-  slices (`§04.7`).
+- `.` is field access, tuple element access (`.0`, `.1`, ...), or method
+  call; method resolution is static and does not perform autoderef across user
+  types except documented built-in view slices (`§04.7`). Chained tuple
+  indices such as `t.1.0` are valid. Tuple indices are decimal without
+  leading zeros or suffixes; a named field on a tuple is `E0100`, and an
+  out-of-range index is `E0201`. Parentheses group an expression (`(e)` is
+  just `e`).
 - Parenthesized expressions preserve source spans of inner expressions for
   diagnostics and must not change semantics.
 
@@ -87,10 +91,15 @@ Precedence is C-like, highest first:
 - `&&` and `||` short-circuit and yield `bool`; the right operand is not
   evaluated when the result is already determined. Both operands MUST be
   `bool`.
-- `==`/`!=` are defined for primitives, `bool`, enum values, and types that
-  implement `Eq` statically (`§06.8`); structural equality is never implicit
-  for aggregate types unless derived or implemented. Pointer/view equality
-  compares origin value and length as documented in `§04.7`.
+- `==`/`!=` are defined for primitives, `bool`, and types that implement `Eq`
+  statically (`§06.8`); structural equality is never implicit for nominal
+  aggregate types unless derived (`@derive(Eq)`, `§06.17`) or implemented.
+  Tuples are structural value types: `==`/`!=` compare tuples structurally
+  left-to-right when every element is `bool`, numeric, `str`, a comparable
+  tuple, or a struct/enum with `@derive(Eq)`; non-comparable tuple equality
+  and tuple ordering are `E0200`. Equality on a struct/enum without
+  `@derive(Eq)` is `E0200`. Pointer/view equality compares origin value and
+  length as documented in `§04.7`.
 - Ordering `< <= > >=` is defined for numeric primitives and `str` byte-wise
   lexicographic order; other types require a static `Ord` implementation.
 - Bitwise `!` is logical NOT on `bool` only; `~` is bitwise NOT on integers
@@ -126,13 +135,23 @@ Precedence is C-like, highest first:
 - Struct literals use `Name { field: expr, ... }`; every field MUST be
   specified exactly once unless a `..base` functional update form is
   explicitly supported (planned, requires `Copy` or move semantics of base).
-  Field evaluation order is source order.
+  Field evaluation order is source order. Implementation status: the current
+  parser accepts positional constructors `Name(expr, ...)` in declaration
+  order (and named-brace literals remain planned).
 - Enum construction uses `Enum::Variant(expr, ...)` or a unit variant path;
   arity and payload types are checked (`E0201`, `E0200`). Enum payloads are
   destructured with payload-binding patterns (`Enum::Variant(p, ...)`,
-  recursively nested) in `match` arms (`§05.8`).
-- Tuple literals `(a, b)` are planned (§03.1); their evaluation order is
-  left-to-right and layout is deterministic.
+  recursively nested) in `match` arms (`§05.8`). Tuple values are similarly
+  destructured with tuple patterns `(p1, p2, ...)` in `match` arms; pattern
+  arity must match the scrutinee tuple (`E0201`) and a non-tuple scrutinee is
+  `E0200`.
+- Tuple literals `(a, b, ...)` require at least two elements (`()` and
+  `(a,)` are rejected with `E0001`), evaluate elements left-to-right in source
+  order, and have type `(T1, T2, ...)`. When the expected type is a tuple of
+  the same arity, each element is checked against its corresponding expected
+  type; an arity mismatch is `E0201` and an element type mismatch is `E0200`.
+  Tuple elements must be non-`void` and non-view (`E0200`). The layout is
+  deterministic and follows element declaration order.
 - Aggregate literals MUST NOT leave fields uninitialized; partial
   initialization requires explicit option/result or builder patterns.
 
@@ -175,16 +194,36 @@ Precedence is C-like, highest first:
   borrow for `x: T`, exclusive borrow for `mut x: T`, ownership transfer for
   `move x: T` (`§06.3`). Call-site `move` annotations are required at the
   call to make transfer explicit; the parser rejects ambiguity.
-- Method calls `recv.m(args)` desugar to static function call on the impl for
-  the receiver type; `mut` receiver requires the receiver place be mutable
-  and not otherwise borrowed. There is no dynamic dispatch (`§06.8`).
+- Method calls `recv.m(args)` desugar to a static function call on the impl
+  for the receiver type; `mut` receiver requires the receiver place be mutable
+  and not otherwise borrowed. Closed-world `dyn Trait` objects use tagged
+  dynamic dispatch as specified in `§06.8`; there is no open-world vtable
+  ABI.
 - Generic calls MAY elide type arguments only when they are inferable from
   the explicit argument types using local inference; otherwise the call MUST
   supply them (`name[T](...)`) and arity errors are `E0201`.
-- Calls to functions with `needs { ... }` are valid only if the caller's
-  declared needs include every callee need (`§03.4`, `§06.13`).
+- Calls to functions and trait/impl methods with `needs { ... }` are valid
+  only if the caller's declared needs plus `provide` labels include every
+  callee need (`§03.4`, `§06.13`).
+- Service operation calls `Service::op(args...)` require the service effect
+  in the caller's available set and a matching `provide { Service = Provider }`
+  binding; they are rewritten at compile time to the resolved provider
+  operation (`§06.13`). Missing effects are `E0370`; missing, duplicate, or
+  mismatched providers are `E0373`.
 - Argument evaluation order is left-to-right; a moved argument is marked
   moved after its evaluation, even if a later argument evaluation traps.
+- A function value expression may be called indirectly with `callee(args...)`
+  whenever the callee has function type: local/parameter/global/const
+  bindings, struct/tuple fields, array elements and indexes, and call results
+  (`make_fn()(x)`). Arguments are checked against the function type's
+  parameters (`E0200`/`E0201`) and the result has the declared return type.
+  Indirect calls take no type arguments (`E0201`). Calling a function-valued
+  struct field takes precedence over a same-named method. Generic function
+  values are instantiated only from a concrete target function type and check
+  their trait bounds; methods as values require receiver binding and are
+  rejected (`E0200`). Function values are called with read/scalar semantics
+  only; closures/captures and variadics are explicitly unsupported (`E0001`),
+  and function-value equality/ordering is rejected (`E0200`).
 - Calling conventions, `extern "C"` calls, and variadic calls are only in
   `unchecked` contexts (`§11`).
 - A call whose return type is `void` used as a value is `E0200`; a non-void
@@ -208,8 +247,7 @@ Precedence is C-like, highest first:
   destruction run on early return exactly as specified in `§05.10` and
   `§07.5`.
 - Using `?` inside a function that cannot return the error type, inside a
-  `defer` block, or in a test without a compatible signature is `E0200`
-  (reserved diagnostic detail to be registered with the feature).
+  `defer` block, or in a test without a compatible signature is `E0200`.
 - Unwrap helpers (`or_else`, `expect`, etc.) live in the prelude; unwrapping
   `None`/`Err` outside safe combinators traps with a reserved unwrap trap
   code (planned, add to `diagnostics.md` with tests).
@@ -224,8 +262,9 @@ Precedence is C-like, highest first:
   `??` is right-associative, lazy in its default branch, and requires the
   default to match the success payload (`E0200`). Generic `Option[T]`/
   `Result[T, E]` instantiations monomorphize to concrete enums and work with
-  `?`/`??` on VM, IR and native backends; `From` conversions remain limited
-  to declared non-generic conversions (trait checking #26).
+  `?`/`??` on VM, IR and native backends. `From` conversions include declared
+  concrete impls and generic impls such as `impl[T] From for Wrap[T]`
+  (specialized at `?` sites; see `docs/generic-traits.md`).
 
 ## §04.10 Expressions in contracts and contracts on expressions
 
@@ -240,10 +279,11 @@ Precedence is C-like, highest first:
 - Expressions inside `unchecked "reason" { requires cond; ... }` are
   checked at block entry in debug/test builds and discharged by `verify`
   where possible (`§07.10`, `§13.6`).
-- Evaluation of a contract expression in debug builds is deterministic and
-  its trap behavior is defined: a failing `requires`/`ensures`/`invariant`
-  traps with the reserved contract-violation trap code (planned) and a
-  source span; in `verify` mode it is a proof obligation (`§13.4`).
+- Evaluation of a contract expression is deterministic and its trap behavior
+  is defined: a failing `requires`/`ensures`/`invariant` traps with
+  registered code `R0004` (`contract_violation`, exit 101) and a source span
+  across VM and native backends; in `verify` mode it is a proof obligation
+  (`§13.4`).
 - Contract expressions MUST NOT mutate program-visible state; a contract
   that observes mutation through a view is rejected or diagnosed as impure.
 

@@ -1,0 +1,14 @@
+// Positive compatibility fixture: current spelling accepted and lint-clean.
+@deprecated(new_api)
+fn old_api(x: i32) -> i32 {
+    return x;
+}
+
+fn new_api(x: i32) -> i32 {
+    return x;
+}
+
+fn main() -> i32 {
+    i32 value = new_api(41);
+    return value;
+}

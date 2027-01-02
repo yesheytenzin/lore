@@ -1,18 +1,21 @@
-// Lang standard library: JSON tokenizer, validator and compact serializer
-// for the RFC 8259 subset: null, booleans, numbers, strings, arrays and
-// objects.
+// Lang standard library: JSON tokenizer, validator, string-token decoder,
+// compact/pretty serializers, value builders and a bounded typed value tree
+// (null, booleans, numbers, strings, arrays and objects) for the RFC 8259
+// subset.
 //
-// The current frontend has no generic/dynamically allocated AST (no generic
-// enum payload construction or growable `Vec[str]`), so the parser exposes
-// structural validation plus a tokenizer-style scanner, while serialization
-// is provided as composable builders over already-encoded value strings.
-// Positions are `i32` offsets; `-1` signals malformed input.
+// `parse` decodes into a fixed-capacity `JsonTree` with deterministic error
+// codes/offsets, duplicate-key rejection, and explicit node/depth/input
+// limits. `write_compact`/`write_pretty` serialize a tree; AST builders and
+// traversal/lookup helpers operate on the same tree. The original scanner,
+// validator, token-decoder and token-stream `compact`/`pretty`/builder APIs
+// remain available; positions are `i32` offsets and `-1` signals malformed
+// input in the legacy scanner APIs.
 
 import std::format;
 import std::encoding;
+import std::unicode;
+import std::text;
 
-extern "lang" fn str_len(s: str) -> usize;
-extern "lang" fn str_concat(a: str, b: str) -> str;
 
 fn is_ws(c: u8) -> bool {
   return c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8;
@@ -275,7 +278,7 @@ pub fn escape_string(s: str) -> str {
     } else if c == 12u8 {
       out = str_concat(out, "\\f");
     } else if c < 32u8 {
-      out = format::concat3(out, "\\u00", format::hex_byte(c));
+      out = str_concat(str_concat(out, "\\u00"), format::hex_byte(c));
     } else {
       out = str_concat(out, encoding::byte_to_str(c));
     }
@@ -286,7 +289,7 @@ pub fn escape_string(s: str) -> str {
 
 /// Quote and escape `s` as a JSON string value.
 pub fn quote(s: str) -> str {
-  return format::concat3("\"", escape_string(s), "\"");
+  return str_concat(str_concat("\"", escape_string(s)), "\"");
 }
 
 /// JSON string literal for `s` (alias of `quote`).
@@ -324,24 +327,42 @@ pub fn array_empty() -> str {
   return "[]";
 }
 
-/// JSON array from one already-encoded value string.
+/// JSON array from the first `count` already-encoded value strings. A
+/// non-positive `count` returns `"[]"`; `count` past the view extent traps
+/// `R0001`.
+pub fn array_values(values: view [str], count: i32) -> str {
+  str out = "[";
+  i32 i = 0;
+  while i < count {
+    if i > 0 { out = str_concat(out, ","); }
+    out = str_concat(out, values[i]);
+    i = i + 1;
+  }
+  return str_concat(out, "]");
+}
+
+/// Deprecated arity-suffixed helper: use `array_values` with a local
+/// `str[1]`.
+@deprecated
 pub fn array1(a: str) -> str {
-  return format::concat3("[", a, "]");
+  str[1] values = [a];
+  return array_values(&values, 1);
 }
 
-/// JSON array from two already-encoded value strings.
+/// Deprecated arity-suffixed helper: use `array_values` with a local
+/// `str[2]`.
+@deprecated
 pub fn array2(a: str, b: str) -> str {
-  str out = format::concat3("[", a, ",");
-  out = str_concat(out, b);
-  return str_concat(out, "]");
+  str[2] values = [a, b];
+  return array_values(&values, 2);
 }
 
-/// JSON array from three already-encoded value strings.
+/// Deprecated arity-suffixed helper: use `array_values` with a local
+/// `str[3]`.
+@deprecated
 pub fn array3(a: str, b: str, c: str) -> str {
-  str out = format::concat3("[", a, ",");
-  out = format::concat3(out, b, ",");
-  out = str_concat(out, c);
-  return str_concat(out, "]");
+  str[3] values = [a, b, c];
+  return array_values(&values, 3);
 }
 
 /// Empty JSON object literal `"{}"`.
@@ -349,20 +370,224 @@ pub fn object_empty() -> str {
   return "{}";
 }
 
-/// JSON object from one key/value pair; `value` must be encoded JSON.
-pub fn object1(key: str, value: str) -> str {
-  str out = format::concat3("{", quote(key), ":");
-  out = str_concat(out, value);
+/// JSON object from the first `count` key/value entries; values must be
+/// already-encoded JSON. A non-positive `count` returns `"{}"`; `count` past
+/// either view extent traps `R0001`.
+pub fn object_entries(keys: view [str], values: view [str], count: i32) -> str {
+  str out = "{";
+  i32 i = 0;
+  while i < count {
+    if i > 0 { out = str_concat(out, ","); }
+    out = str_concat(out, quote(keys[i]));
+    out = str_concat(out, ":");
+    out = str_concat(out, values[i]);
+    i = i + 1;
+  }
   return str_concat(out, "}");
 }
 
-/// JSON object from two key/value pairs; values must be encoded JSON.
+/// Deprecated arity-suffixed helper: use `object_entries` with local
+/// `str[1]` key/value arrays.
+@deprecated
+pub fn object1(key: str, value: str) -> str {
+  str[1] keys = [key];
+  str[1] values = [value];
+  return object_entries(&keys, &values, 1);
+}
+
+/// Deprecated arity-suffixed helper: use `object_entries` with local
+/// `str[2]` key/value arrays.
+@deprecated
 pub fn object2(k1: str, v1: str, k2: str, v2: str) -> str {
-  str out = format::concat3("{", quote(k1), ":");
-  out = str_concat(out, v1);
-  out = format::concat3(out, ",", quote(k2));
-  out = format::concat3(out, ":", v2);
-  return str_concat(out, "}");
+  str[2] keys = [k1, k2];
+  str[2] values = [v1, v2];
+  return object_entries(&keys, &values, 2);
+}
+
+/// Decoded JSON string token plus a success flag.
+pub struct DecodedString {
+  ok: bool,
+  text: str,
+}
+
+fn hex4(s: str, pos: i32) -> i32 {
+  i32 hi = encoding::hex_pair_value(s[pos as usize], s[(pos + 1) as usize]);
+  i32 lo = encoding::hex_pair_value(s[(pos + 2) as usize], s[(pos + 3) as usize]);
+  if hi < 0 || lo < 0 { return -1; }
+  return hi * 256 + lo;
+}
+
+/// Decode one complete JSON string token (including its surrounding quotes)
+/// into raw UTF-8 bytes, unescaping `\" \\ \/ \b \f \n \r \t` and `\uXXXX`
+/// (including UTF-16 surrogate pairs). Raw control bytes and lone surrogates
+/// fail closed with `ok = false` and `text = ""`.
+pub fn decode_string(token: str) -> DecodedString {
+  i32 n = str_len(token) as i32;
+  if scan_string(token, 0) != n {
+    return DecodedString(false, "");
+  }
+  str out = "";
+  i32 i = 1;
+  while i < n - 1 {
+    u8 c = token[i as usize];
+    if c != 92u8 {
+      out = str_concat(out, encoding::byte_to_str(c));
+      i = i + 1;
+      continue;
+    }
+    if i + 1 >= n - 1 {
+      return DecodedString(false, "");
+    }
+    u8 e = token[(i + 1) as usize];
+    if e == 34u8 {
+      out = str_concat(out, "\"");
+      i = i + 2;
+    } else if e == 92u8 {
+      out = str_concat(out, "\\");
+      i = i + 2;
+    } else if e == 47u8 {
+      out = str_concat(out, "/");
+      i = i + 2;
+    } else if e == 98u8 {
+      out = str_concat(out, "\x08");
+      i = i + 2;
+    } else if e == 102u8 {
+      out = str_concat(out, "\x0c");
+      i = i + 2;
+    } else if e == 110u8 {
+      out = str_concat(out, "\x0a");
+      i = i + 2;
+    } else if e == 114u8 {
+      out = str_concat(out, "\x0d");
+      i = i + 2;
+    } else if e == 116u8 {
+      out = str_concat(out, "\x09");
+      i = i + 2;
+    } else if e == 117u8 {
+      if i + 6 > n - 1 {
+        return DecodedString(false, "");
+      }
+      i32 cp = hex4(token, i + 2);
+      if cp < 0 {
+        return DecodedString(false, "");
+      }
+      i = i + 6;
+      if cp >= 55296 && cp <= 56319 {
+        if i + 6 > n - 1 {
+          return DecodedString(false, "");
+        }
+        if token[i as usize] != 92u8 || token[(i + 1) as usize] != 117u8 {
+          return DecodedString(false, "");
+        }
+        i32 lo = hex4(token, i + 2);
+        if lo < 56320 || lo > 57343 {
+          return DecodedString(false, "");
+        }
+        i = i + 6;
+        u32 scalar = 65536u32 + (((cp - 55296) as u32) << 10u32) +
+                     ((lo - 56320) as u32);
+        out = str_concat(out, unicode::utf8_encode(scalar));
+      } else if cp >= 56320 && cp <= 57343 {
+        return DecodedString(false, "");
+      } else {
+        out = str_concat(out, unicode::utf8_encode(cp as u32));
+      }
+    } else {
+      return DecodedString(false, "");
+    }
+  }
+  return DecodedString(true, out);
+}
+
+fn pretty_indent(depth: i32, width: i32) -> str {
+  str out = "";
+  i32 count = depth * width;
+  i32 i = 0;
+  while i < count {
+    out = str_concat(out, " ");
+    i = i + 1;
+  }
+  return out;
+}
+
+/// Pretty-print valid JSON with `indent` spaces per nesting level (clamped to
+/// `0..=8`; `0` still breaks containers across lines). String tokens and
+/// number spellings are preserved verbatim; empty arrays/objects stay `[]` /
+/// `{}`. Returns `""` when `s` is not valid JSON.
+pub fn pretty(s: str, indent: i32) -> str {
+  if !validate(s) {
+    return "";
+  }
+  i32 width = indent;
+  if width < 0 { width = 0; }
+  if width > 8 { width = 8; }
+  str out = "";
+  i32 n = str_len(s) as i32;
+  i32 i = 0;
+  i32 depth = 0;
+  while i < n {
+    u8 c = s[i as usize];
+    if is_ws(c) {
+      i = i + 1;
+      continue;
+    }
+    if c == 34u8 {
+      i32 end = scan_string(s, i);
+      i32 k = i;
+      while k < end {
+        out = str_concat(out, encoding::byte_to_str(s[k as usize]));
+        k = k + 1;
+      }
+      i = end;
+      continue;
+    }
+    if c == 123u8 || c == 91u8 {
+      u8 close = 125u8;
+      if c == 91u8 { close = 93u8; }
+      out = str_concat(out, encoding::byte_to_str(c));
+      i32 j = skip_ws(s, i + 1);
+      if j < n && s[j as usize] == close {
+        out = str_concat(out, encoding::byte_to_str(close));
+        i = j + 1;
+      } else {
+        depth = depth + 1;
+        out = str_concat(out, "\n");
+        out = str_concat(out, pretty_indent(depth, width));
+        i = i + 1;
+      }
+      continue;
+    }
+    if c == 44u8 {
+      out = str_concat(out, ",\n");
+      out = str_concat(out, pretty_indent(depth, width));
+      i = i + 1;
+      continue;
+    }
+    if c == 58u8 {
+      out = str_concat(out, ": ");
+      i = i + 1;
+      continue;
+    }
+    if c == 125u8 || c == 93u8 {
+      depth = depth - 1;
+      if depth < 0 { depth = 0; }
+      out = str_concat(out, "\n");
+      out = str_concat(out, pretty_indent(depth, width));
+      out = str_concat(out, encoding::byte_to_str(c));
+      i = i + 1;
+      continue;
+    }
+    while i < n {
+      u8 t = s[i as usize];
+      if is_ws(t) || t == 44u8 || t == 58u8 || t == 91u8 || t == 93u8 ||
+         t == 123u8 || t == 125u8 || t == 34u8 {
+        break;
+      }
+      out = str_concat(out, encoding::byte_to_str(t));
+      i = i + 1;
+    }
+  }
+  return out;
 }
 
 /// Remove insignificant whitespace from valid JSON. Returns `""` when the
@@ -397,4 +622,4041 @@ pub fn compact(s: str) -> str {
     i = i + 1;
   }
   return out;
+}
+
+// ---- Bounded JSON AST -----------------------------------------------------
+//
+// Pure-Lore, fixed-capacity JSON value tree. The arena stores at most
+// JSON_MAX_NODES nodes and at most JSON_MAX_DEPTH nested containers; inputs
+// larger than JSON_MAX_INPUT bytes are rejected before parsing. Scalars keep
+// decoded string bytes or the exact validated number spelling. Arrays and
+// objects store children in document order as sibling links (1-based node
+// index + 1, with 0 meaning "none"), so traversal is deterministic and
+// allocation-free beyond scalar strings.
+
+/// Maximum number of nodes in one `JsonTree`.
+pub const JSON_MAX_NODES: i32 = 256;
+/// Maximum container nesting depth in `parse` and builders.
+pub const JSON_MAX_DEPTH: i32 = 32;
+/// Maximum accepted input length in bytes for `parse`.
+pub const JSON_MAX_INPUT: usize = 65536;
+
+/// `JsonResult.code` value for success.
+pub const JSON_OK: i32 = 0;
+/// Malformed JSON syntax or an invalid builder input tree.
+pub const JSON_ERR_SYNTAX: i32 = 1;
+/// Malformed string escape or invalid UTF-16 surrogate pair.
+pub const JSON_ERR_STRING: i32 = 2;
+/// Invalid number literal.
+pub const JSON_ERR_NUMBER: i32 = 3;
+/// Extra non-whitespace content after the top-level value.
+pub const JSON_ERR_TRAILING: i32 = 4;
+/// Duplicate object member key (compared after string decoding).
+pub const JSON_ERR_DUPLICATE_KEY: i32 = 5;
+/// Container nesting exceeds `JSON_MAX_DEPTH`.
+pub const JSON_ERR_DEPTH: i32 = 6;
+/// Node count exceeds `JSON_MAX_NODES`.
+pub const JSON_ERR_CAPACITY: i32 = 7;
+/// Input length exceeds `JSON_MAX_INPUT`.
+pub const JSON_ERR_INPUT_LIMIT: i32 = 8;
+/// Builder operation on a node/tree of the wrong kind (or non-root tree).
+pub const JSON_ERR_TYPE: i32 = 9;
+/// Object member key is missing during typed extraction.
+pub const JSON_ERR_MISSING: i32 = 10;
+/// Node index, array index, or typed index is out of range.
+pub const JSON_ERR_RANGE: i32 = 11;
+/// Integer value does not fit the requested integer type.
+pub const JSON_ERR_OVERFLOW: i32 = 12;
+/// Number value has a fraction/exponent and is not an integer token.
+pub const JSON_ERR_NOT_INTEGER: i32 = 13;
+/// Streaming writer event is not allowed in the current writer state.
+pub const JSON_ERR_STATE: i32 = 14;
+/// Growable DOM string/text-byte size limit exceeded.
+pub const JSON_ERR_SIZE: i32 = 15;
+/// Growable DOM string/key contains malformed UTF-8 bytes.
+pub const JSON_ERR_UTF8: i32 = 16;
+
+/// Kind of a JSON AST node; `Invalid` is returned for out-of-range nodes.
+pub enum JsonKind {
+  Invalid,
+  Null,
+  Bool,
+  Number,
+  String,
+  Array,
+  Object,
+}
+
+const K_INVALID: i32 = 0;
+const K_NULL: i32 = 1;
+const K_BOOL: i32 = 2;
+const K_NUMBER: i32 = 3;
+const K_STRING: i32 = 4;
+const K_ARRAY: i32 = 5;
+const K_OBJECT: i32 = 6;
+
+/// Fixed-capacity JSON value tree (one root at node 0).
+pub struct JsonTree {
+  kinds: i32[256],
+  texts: str[256],
+  keys: str[256],
+  bools: i32[256],
+  first_child: i32[256],
+  last_child: i32[256],
+  next_sibling: i32[256],
+  count: i32,
+}
+
+/// Explicit parse/build result: `ok` with `value`, or a code plus byte offset
+/// and an empty tree on failure.
+pub struct JsonResult {
+  ok: bool,
+  code: i32,
+  offset: i32,
+  value: JsonTree,
+}
+
+fn zero_i32_256() -> i32[256] {
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+fn zero_str_256() -> str[256] {
+  return ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+}
+
+fn new_tree() -> JsonTree {
+  return JsonTree(zero_i32_256(), zero_str_256(), zero_str_256(),
+                  zero_i32_256(), zero_i32_256(), zero_i32_256(),
+                  zero_i32_256(), 0);
+}
+
+fn kind_from_code(code: i32) -> JsonKind {
+  if code == K_NULL { return JsonKind::Null; }
+  if code == K_BOOL { return JsonKind::Bool; }
+  if code == K_NUMBER { return JsonKind::Number; }
+  if code == K_STRING { return JsonKind::String; }
+  if code == K_ARRAY { return JsonKind::Array; }
+  if code == K_OBJECT { return JsonKind::Object; }
+  return JsonKind::Invalid;
+}
+
+fn alloc_node(t: view mut JsonTree, kind: i32, text: str, b: i32,
+              key: str) -> i32 {
+  if (*t).count >= JSON_MAX_NODES {
+    return -1;
+  }
+  i32 idx = (*t).count;
+  (*t).kinds[idx] = kind;
+  (*t).texts[idx] = text;
+  (*t).keys[idx] = key;
+  (*t).bools[idx] = b;
+  (*t).first_child[idx] = 0;
+  (*t).last_child[idx] = 0;
+  (*t).next_sibling[idx] = 0;
+  (*t).count = idx + 1;
+  return idx;
+}
+
+fn attach_child(t: view mut JsonTree, parent: i32, child: i32,
+                key: str) {
+  (*t).keys[child] = key;
+  if (*t).first_child[parent] == 0 {
+    (*t).first_child[parent] = child + 1;
+  } else {
+    i32 last = (*t).last_child[parent] - 1;
+    (*t).next_sibling[last] = child + 1;
+  }
+  (*t).last_child[parent] = child + 1;
+  (*t).next_sibling[child] = 0;
+}
+
+fn node_is_valid(t: view JsonTree, node: i32, depth: i32) -> bool {
+  if node < 0 || node >= (*t).count {
+    return false;
+  }
+  if depth > JSON_MAX_DEPTH {
+    return false;
+  }
+  i32 k = (*t).kinds[node];
+  if k < K_NULL || k > K_OBJECT {
+    return false;
+  }
+  if k == K_ARRAY || k == K_OBJECT {
+    if depth >= JSON_MAX_DEPTH {
+      return false;
+    }
+    i32 link = (*t).first_child[node];
+    i32 steps = 0;
+    while link != 0 {
+      if steps >= (*t).count {
+        return false;
+      }
+      i32 child = link - 1;
+      if !node_is_valid(t, child, depth + 1) {
+        return false;
+      }
+      link = (*t).next_sibling[child];
+      steps = steps + 1;
+    }
+    bool has_first = (*t).first_child[node] != 0;
+    bool has_last = (*t).last_child[node] != 0;
+    if has_first != has_last {
+      return false;
+    }
+    if has_first {
+      // The recorded last child must be the final link in the chain.
+      i32 final_link = 0;
+      i32 walk = (*t).first_child[node];
+      while walk != 0 {
+        final_link = walk;
+        walk = (*t).next_sibling[walk - 1];
+      }
+      if final_link != (*t).last_child[node] {
+        return false;
+      }
+    }
+  } else if (*t).first_child[node] != 0 || (*t).last_child[node] != 0 {
+    return false;
+  }
+  return true;
+}
+
+fn tree_is_valid(t: view JsonTree) -> bool {
+  if (*t).count <= 0 || (*t).count > JSON_MAX_NODES {
+    return false;
+  }
+  if (*t).next_sibling[0] != 0 {
+    return false;
+  }
+  return node_is_valid(t, 0, 0);
+}
+
+struct JsonParseState {
+  src: str,
+  n: i32,
+  code: i32,
+  offset: i32,
+}
+
+fn ast_fail(p: view mut JsonParseState, code: i32, offset: i32) -> i32 {
+  if (*p).code == JSON_OK {
+    (*p).code = code;
+    (*p).offset = offset;
+  }
+  return -1;
+}
+
+fn ast_skip_ws(s: str, start: i32) -> i32 {
+  i32 n = str_len(s) as i32;
+  i32 pos = start;
+  while pos < n && is_ws(s[pos as usize]) {
+    pos = pos + 1;
+  }
+  return pos;
+}
+
+fn object_has_key(t: view JsonTree, parent: i32, key: str) -> bool {
+  i32 link = (*t).first_child[parent];
+  while link != 0 {
+    i32 child = link - 1;
+    if (*t).keys[child] == key {
+      return true;
+    }
+    link = (*t).next_sibling[child];
+  }
+  return false;
+}
+
+fn ast_parse_array(p: view mut JsonParseState, t: view mut JsonTree,
+                   start: i32, depth: i32) -> i32 {
+  if depth >= JSON_MAX_DEPTH {
+    return ast_fail(p, JSON_ERR_DEPTH, start);
+  }
+  str s = (*p).src;
+  i32 n = (*p).n;
+  i32 parent = alloc_node(t, K_ARRAY, "", 0, "");
+  if parent < 0 {
+    return ast_fail(p, JSON_ERR_CAPACITY, start);
+  }
+  i32 pos = ast_skip_ws(s, start + 1);
+  if pos >= n {
+    return ast_fail(p, JSON_ERR_SYNTAX, pos);
+  }
+  if s[pos as usize] == 93u8 {
+    return pos + 1;
+  }
+  while true {
+    i32 child = (*t).count;
+    i32 next = ast_parse_value(p, t, pos, depth + 1);
+    if next < 0 {
+      return -1;
+    }
+    attach_child(t, parent, child, "");
+    pos = ast_skip_ws(s, next);
+    if pos >= n {
+      return ast_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    if s[pos as usize] == 44u8 {
+      pos = ast_skip_ws(s, pos + 1);
+      if pos >= n {
+        return ast_fail(p, JSON_ERR_SYNTAX, pos);
+      }
+      continue;
+    }
+    if s[pos as usize] == 93u8 {
+      return pos + 1;
+    }
+    return ast_fail(p, JSON_ERR_SYNTAX, pos);
+  }
+}
+
+fn ast_parse_object(p: view mut JsonParseState, t: view mut JsonTree,
+                    start: i32, depth: i32) -> i32 {
+  if depth >= JSON_MAX_DEPTH {
+    return ast_fail(p, JSON_ERR_DEPTH, start);
+  }
+  str s = (*p).src;
+  i32 n = (*p).n;
+  i32 parent = alloc_node(t, K_OBJECT, "", 0, "");
+  if parent < 0 {
+    return ast_fail(p, JSON_ERR_CAPACITY, start);
+  }
+  i32 pos = ast_skip_ws(s, start + 1);
+  if pos >= n {
+    return ast_fail(p, JSON_ERR_SYNTAX, pos);
+  }
+  if s[pos as usize] == 125u8 {
+    return pos + 1;
+  }
+  while true {
+    pos = ast_skip_ws(s, pos);
+    if pos >= n || s[pos as usize] != 34u8 {
+      return ast_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    i32 key_start = pos;
+    i32 key_end = scan_string(s, key_start);
+    if key_end < 0 {
+      return ast_fail(p, JSON_ERR_STRING, key_start);
+    }
+    str key_token = text::substr(s, key_start as usize, key_end as usize);
+    DecodedString key = decode_string(key_token);
+    if !key.ok {
+      return ast_fail(p, JSON_ERR_STRING, key_start);
+    }
+    pos = ast_skip_ws(s, key_end);
+    if pos >= n || s[pos as usize] != 58u8 {
+      return ast_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    i32 child = (*t).count;
+    i32 next = ast_parse_value(p, t, pos + 1, depth + 1);
+    if next < 0 {
+      return -1;
+    }
+    if object_has_key(t, parent, key.text) {
+      return ast_fail(p, JSON_ERR_DUPLICATE_KEY, key_start);
+    }
+    attach_child(t, parent, child, key.text);
+    pos = ast_skip_ws(s, next);
+    if pos >= n {
+      return ast_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    if s[pos as usize] == 44u8 {
+      pos = pos + 1;
+      continue;
+    }
+    if s[pos as usize] == 125u8 {
+      return pos + 1;
+    }
+    return ast_fail(p, JSON_ERR_SYNTAX, pos);
+  }
+}
+
+fn ast_parse_value(p: view mut JsonParseState, t: view mut JsonTree,
+                   start: i32, depth: i32) -> i32 {
+  str s = (*p).src;
+  i32 n = (*p).n;
+  i32 pos = ast_skip_ws(s, start);
+  if pos >= n {
+    return ast_fail(p, JSON_ERR_SYNTAX, pos);
+  }
+  u8 c = s[pos as usize];
+  if c == 34u8 {
+    i32 end = scan_string(s, pos);
+    if end < 0 {
+      return ast_fail(p, JSON_ERR_STRING, pos);
+    }
+    str token = text::substr(s, pos as usize, end as usize);
+    DecodedString dec = decode_string(token);
+    if !dec.ok {
+      return ast_fail(p, JSON_ERR_STRING, pos);
+    }
+    if alloc_node(t, K_STRING, dec.text, 0, "") < 0 {
+      return ast_fail(p, JSON_ERR_CAPACITY, pos);
+    }
+    return end;
+  }
+  if c == 123u8 {
+    return ast_parse_object(p, t, pos, depth);
+  }
+  if c == 91u8 {
+    return ast_parse_array(p, t, pos, depth);
+  }
+  if c == 116u8 {
+    i32 end = match_word(s, pos, "true");
+    if end < 0 {
+      return ast_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    if alloc_node(t, K_BOOL, "", 1, "") < 0 {
+      return ast_fail(p, JSON_ERR_CAPACITY, pos);
+    }
+    return end;
+  }
+  if c == 102u8 {
+    i32 end = match_word(s, pos, "false");
+    if end < 0 {
+      return ast_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    if alloc_node(t, K_BOOL, "", 0, "") < 0 {
+      return ast_fail(p, JSON_ERR_CAPACITY, pos);
+    }
+    return end;
+  }
+  if c == 110u8 {
+    i32 end = match_word(s, pos, "null");
+    if end < 0 {
+      return ast_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    if alloc_node(t, K_NULL, "", 0, "") < 0 {
+      return ast_fail(p, JSON_ERR_CAPACITY, pos);
+    }
+    return end;
+  }
+  if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+    i32 end = scan_number(s, pos);
+    if end < 0 {
+      return ast_fail(p, JSON_ERR_NUMBER, pos);
+    }
+    str raw = text::substr(s, pos as usize, end as usize);
+    if alloc_node(t, K_NUMBER, raw, 0, "") < 0 {
+      return ast_fail(p, JSON_ERR_CAPACITY, pos);
+    }
+    return end;
+  }
+  return ast_fail(p, JSON_ERR_SYNTAX, pos);
+}
+
+/// Parse one JSON document into a bounded value tree. Duplicate object keys,
+/// malformed syntax/escapes/numbers, trailing content, nesting beyond
+/// `JSON_MAX_DEPTH`, more than `JSON_MAX_NODES` nodes, and inputs larger than
+/// `JSON_MAX_INPUT` fail with a deterministic error code and byte offset.
+pub fn parse(s: str) -> JsonResult {
+  usize len = str_len(s);
+  if len > JSON_MAX_INPUT {
+    return JsonResult(false, JSON_ERR_INPUT_LIMIT, JSON_MAX_INPUT as i32,
+                       new_tree());
+  }
+  JsonTree tree = new_tree();
+  JsonParseState st = JsonParseState(s, len as i32, JSON_OK, 0);
+  view mut JsonParseState ps = &mut st;
+  view mut JsonTree tv = &mut tree;
+  i32 end = ast_parse_value(ps, tv, 0, 0);
+  if end >= 0 {
+    end = ast_skip_ws(s, end);
+    if end != (len as i32) {
+      ast_fail(ps, JSON_ERR_TRAILING, end);
+      end = -1;
+    }
+  }
+  if end < 0 {
+    return JsonResult(false, (*ps).code, (*ps).offset, new_tree());
+  }
+  return JsonResult(true, JSON_OK, end, tree);
+}
+
+// ---- AST builders ---------------------------------------------------------
+
+fn scalar_tree(kind: i32, text: str, b: i32) -> JsonTree {
+  JsonTree tree = new_tree();
+  view mut JsonTree tv = &mut tree;
+  alloc_node(tv, kind, text, b, "");
+  return tree;
+}
+
+/// Single-node JSON `null` tree.
+pub fn null_value() -> JsonTree {
+  return scalar_tree(K_NULL, "", 0);
+}
+
+/// Single-node JSON boolean tree.
+pub fn bool_value(b: bool) -> JsonTree {
+  i32 v = 0;
+  if b { v = 1; }
+  return scalar_tree(K_BOOL, "", v);
+}
+
+/// Single-node JSON string tree from decoded bytes (escaped on output).
+pub fn string_value(s: str) -> JsonTree {
+  return scalar_tree(K_STRING, s, 0);
+}
+
+/// Single-node JSON number tree from an already-validated number token.
+/// Rejects malformed/surrounding-whitespace input with `JSON_ERR_NUMBER`.
+pub fn number_value(raw: str) -> JsonResult {
+  i32 n = str_len(raw) as i32;
+  i32 end = scan_number(raw, 0);
+  if end < 0 || end != n {
+    return JsonResult(false, JSON_ERR_NUMBER, 0, new_tree());
+  }
+  return JsonResult(true, JSON_OK, n, scalar_tree(K_NUMBER, raw, 0));
+}
+
+/// Empty JSON array tree.
+pub fn array_value() -> JsonTree {
+  return scalar_tree(K_ARRAY, "", 0);
+}
+
+/// Empty JSON object tree.
+pub fn object_value() -> JsonTree {
+  return scalar_tree(K_OBJECT, "", 0);
+}
+
+fn copy_nodes(t: view mut JsonTree, value: view JsonTree, base: i32) {
+  i32 count = (*value).count;
+  i32 i = 0;
+  while i < count {
+    i32 dst = base + i;
+    (*t).kinds[dst] = (*value).kinds[i];
+    (*t).texts[dst] = (*value).texts[i];
+    (*t).keys[dst] = (*value).keys[i];
+    (*t).bools[dst] = (*value).bools[i];
+    i32 fc = (*value).first_child[i];
+    if fc > 0 { (*t).first_child[dst] = fc + base; }
+    else { (*t).first_child[dst] = 0; }
+    i32 lc = (*value).last_child[i];
+    if lc > 0 { (*t).last_child[dst] = lc + base; }
+    else { (*t).last_child[dst] = 0; }
+    i32 ns = (*value).next_sibling[i];
+    if ns > 0 { (*t).next_sibling[dst] = ns + base; }
+    else { (*t).next_sibling[dst] = 0; }
+    i = i + 1;
+  }
+  (*t).count = base + count;
+}
+
+/// Append `value` as the last element of an array tree; fails with
+/// `JSON_ERR_TYPE` for a non-array parent, `JSON_ERR_SYNTAX` for an invalid
+/// child tree, and `JSON_ERR_CAPACITY` when the bounded arena would overflow.
+/// On failure the input tree is returned unchanged.
+pub fn array_append(tree: JsonTree, value: JsonTree) -> JsonResult {
+  if tree.count <= 0 || tree.kinds[0] != K_ARRAY {
+    return JsonResult(false, JSON_ERR_TYPE, 0, tree);
+  }
+  view JsonTree vv = &value;
+  if !tree_is_valid(vv) {
+    return JsonResult(false, JSON_ERR_SYNTAX, 0, tree);
+  }
+  if tree.count + value.count > JSON_MAX_NODES {
+    return JsonResult(false, JSON_ERR_CAPACITY, 0, tree);
+  }
+  i32 base = tree.count;
+  JsonTree out = tree;
+  view mut JsonTree ot = &mut out;
+  copy_nodes(ot, vv, base);
+  attach_child(ot, 0, base, "");
+  return JsonResult(true, JSON_OK, 0, out);
+}
+
+/// Insert `value` under decoded member name `key` in an object tree. Duplicate
+/// keys fail with `JSON_ERR_DUPLICATE_KEY`; failures leave the input unchanged.
+pub fn object_put(tree: JsonTree, key: str, value: JsonTree) -> JsonResult {
+  if tree.count <= 0 || tree.kinds[0] != K_OBJECT {
+    return JsonResult(false, JSON_ERR_TYPE, 0, tree);
+  }
+  view JsonTree vv = &value;
+  if !tree_is_valid(vv) {
+    return JsonResult(false, JSON_ERR_SYNTAX, 0, tree);
+  }
+  if tree.count + value.count > JSON_MAX_NODES {
+    return JsonResult(false, JSON_ERR_CAPACITY, 0, tree);
+  }
+  i32 base = tree.count;
+  JsonTree out = tree;
+  view JsonTree ov = &out;
+  if object_has_key(ov, 0, key) {
+    return JsonResult(false, JSON_ERR_DUPLICATE_KEY, 0, out);
+  }
+  view mut JsonTree ot = &mut out;
+  copy_nodes(ot, vv, base);
+  attach_child(ot, 0, base, key);
+  return JsonResult(true, JSON_OK, 0, out);
+}
+
+// ---- AST traversal and lookup --------------------------------------------
+
+/// Number of nodes allocated in the tree.
+pub fn node_count(t: JsonTree) -> i32 {
+  return t.count;
+}
+
+/// Kind of `node`; `JsonKind::Invalid` when `node` is out of range.
+pub fn kind_at(t: JsonTree, node: i32) -> JsonKind {
+  if node < 0 || node >= t.count {
+    return JsonKind::Invalid;
+  }
+  return kind_from_code(t.kinds[node]);
+}
+
+/// Kind of the root node.
+pub fn root_kind(t: JsonTree) -> JsonKind {
+  return kind_at(t, 0);
+}
+
+/// Human-readable kind name (used by diagnostics/tests).
+pub fn kind_name(kind: JsonKind) -> str {
+  match kind {
+    JsonKind::Null => { return "null"; },
+    JsonKind::Bool => { return "bool"; },
+    JsonKind::Number => { return "number"; },
+    JsonKind::String => { return "string"; },
+    JsonKind::Array => { return "array"; },
+    JsonKind::Object => { return "object"; },
+    JsonKind::Invalid => { return "invalid"; },
+  }
+  return "invalid";
+}
+
+/// Decoded string payload, or `""` when `node` is not a string node.
+pub fn string_at(t: JsonTree, node: i32) -> str {
+  if node < 0 || node >= t.count || t.kinds[node] != K_STRING {
+    return "";
+  }
+  return t.texts[node];
+}
+
+/// Exact number token, or `""` when `node` is not a number node.
+pub fn number_at(t: JsonTree, node: i32) -> str {
+  if node < 0 || node >= t.count || t.kinds[node] != K_NUMBER {
+    return "";
+  }
+  return t.texts[node];
+}
+
+/// Boolean payload; `false` when `node` is not a boolean node.
+pub fn bool_at(t: JsonTree, node: i32) -> bool {
+  if node < 0 || node >= t.count || t.kinds[node] != K_BOOL {
+    return false;
+  }
+  return t.bools[node] != 0;
+}
+
+/// Decoded object member name attached to `node`, or `""` for non-members.
+pub fn key_at(t: JsonTree, node: i32) -> str {
+  if node < 0 || node >= t.count {
+    return "";
+  }
+  return t.keys[node];
+}
+
+/// Number of direct children of an array/object node (`0` otherwise).
+pub fn child_count(t: JsonTree, node: i32) -> i32 {
+  if node < 0 || node >= t.count {
+    return 0;
+  }
+  i32 k = t.kinds[node];
+  if k != K_ARRAY && k != K_OBJECT {
+    return 0;
+  }
+  i32 count = 0;
+  i32 link = t.first_child[node];
+  while link != 0 {
+    count = count + 1;
+    i32 child = link - 1;
+    link = t.next_sibling[child];
+  }
+  return count;
+}
+
+/// Node index of the child at `index` in document order, or `-1`.
+pub fn child_at(t: JsonTree, node: i32, index: i32) -> i32 {
+  if index < 0 || node < 0 || node >= t.count {
+    return -1;
+  }
+  i32 k = t.kinds[node];
+  if k != K_ARRAY && k != K_OBJECT {
+    return -1;
+  }
+  i32 i = 0;
+  i32 link = t.first_child[node];
+  while link != 0 {
+    i32 child = link - 1;
+    if i == index {
+      return child;
+    }
+    link = t.next_sibling[child];
+    i = i + 1;
+  }
+  return -1;
+}
+
+/// Element node at `index` of an array node, or `-1`.
+pub fn array_get(t: JsonTree, node: i32, index: i32) -> i32 {
+  if node < 0 || node >= t.count || t.kinds[node] != K_ARRAY {
+    return -1;
+  }
+  return child_at(t, node, index);
+}
+
+/// Value node for decoded member `key` of an object node, or `-1`.
+pub fn object_get(t: JsonTree, node: i32, key: str) -> i32 {
+  if node < 0 || node >= t.count || t.kinds[node] != K_OBJECT {
+    return -1;
+  }
+  i32 link = t.first_child[node];
+  while link != 0 {
+    i32 child = link - 1;
+    if t.keys[child] == key {
+      return child;
+    }
+    link = t.next_sibling[child];
+  }
+  return -1;
+}
+
+/// True when `node` is an object node containing decoded member `key`.
+pub fn object_has(t: JsonTree, node: i32, key: str) -> bool {
+  return object_get(t, node, key) >= 0;
+}
+
+// ---- AST serialization ----------------------------------------------------
+
+fn write_node(t: view JsonTree, node: i32, is_pretty: bool, width: i32,
+              depth: i32) -> str {
+  i32 k = (*t).kinds[node];
+  if k == K_NULL {
+    return "null";
+  }
+  if k == K_BOOL {
+    if (*t).bools[node] != 0 {
+      return "true";
+    }
+    return "false";
+  }
+  if k == K_NUMBER {
+    return (*t).texts[node];
+  }
+  if k == K_STRING {
+    return quote((*t).texts[node]);
+  }
+  if k == K_ARRAY {
+    i32 link = (*t).first_child[node];
+    if link == 0 {
+      return "[]";
+    }
+    str out = "[";
+    i32 idx = 0;
+    while link != 0 {
+      i32 child = link - 1;
+      if idx > 0 {
+        out = str_concat(out, ",");
+      }
+      if is_pretty {
+        out = str_concat(out, "\n");
+        out = str_concat(out, pretty_indent(depth + 1, width));
+      }
+      out = str_concat(out, write_node(t, child, is_pretty, width, depth + 1));
+      link = (*t).next_sibling[child];
+      idx = idx + 1;
+    }
+    if is_pretty {
+      out = str_concat(out, "\n");
+      out = str_concat(out, pretty_indent(depth, width));
+    }
+    return str_concat(out, "]");
+  }
+  if k == K_OBJECT {
+    i32 link = (*t).first_child[node];
+    if link == 0 {
+      return "{}";
+    }
+    str out = "{";
+    i32 idx = 0;
+    while link != 0 {
+      i32 child = link - 1;
+      if idx > 0 {
+        out = str_concat(out, ",");
+      }
+      if is_pretty {
+        out = str_concat(out, "\n");
+        out = str_concat(out, pretty_indent(depth + 1, width));
+      }
+      out = str_concat(out, quote((*t).keys[child]));
+      if is_pretty {
+        out = str_concat(out, ": ");
+      } else {
+        out = str_concat(out, ":");
+      }
+      out = str_concat(out, write_node(t, child, is_pretty, width, depth + 1));
+      link = (*t).next_sibling[child];
+      idx = idx + 1;
+    }
+    if is_pretty {
+      out = str_concat(out, "\n");
+      out = str_concat(out, pretty_indent(depth, width));
+    }
+    return str_concat(out, "}");
+  }
+  return "";
+}
+
+/// Serialize a valid AST as compact JSON. Strings are decoded payloads and are
+/// re-escaped with `quote`; number tokens keep their exact spelling. Returns
+/// `""` for an empty/invalid tree.
+pub fn write_compact(tree: JsonTree) -> str {
+  view JsonTree tv = &tree;
+  if !tree_is_valid(tv) {
+    return "";
+  }
+  return write_node(tv, 0, false, 0, 0);
+}
+
+/// Serialize a valid AST with `indent` spaces per nesting level (`0..=8`,
+/// clamped like `pretty`). Returns `""` for an empty/invalid tree.
+pub fn write_pretty(tree: JsonTree, indent: i32) -> str {
+  view JsonTree tv = &tree;
+  if !tree_is_valid(tv) {
+    return "";
+  }
+  i32 width = indent;
+  if width < 0 { width = 0; }
+  if width > 8 { width = 8; }
+  return write_node(tv, 0, true, width, 0);
+}
+
+/// Human-readable name for a `JsonResult`/error code.
+pub fn error_message(code: i32) -> str {
+  if code == JSON_OK { return "ok"; }
+  if code == JSON_ERR_SYNTAX { return "syntax error"; }
+  if code == JSON_ERR_STRING { return "malformed string"; }
+  if code == JSON_ERR_NUMBER { return "malformed number"; }
+  if code == JSON_ERR_TRAILING { return "trailing content"; }
+  if code == JSON_ERR_DUPLICATE_KEY { return "duplicate object key"; }
+  if code == JSON_ERR_DEPTH { return "nesting depth limit exceeded"; }
+  if code == JSON_ERR_CAPACITY { return "node capacity exceeded"; }
+  if code == JSON_ERR_INPUT_LIMIT { return "input size limit exceeded"; }
+  if code == JSON_ERR_TYPE { return "wrong node kind"; }
+  if code == JSON_ERR_MISSING { return "missing object key"; }
+  if code == JSON_ERR_RANGE { return "index out of range"; }
+  if code == JSON_ERR_OVERFLOW { return "integer out of range"; }
+  if code == JSON_ERR_NOT_INTEGER { return "number is not an integer"; }
+  if code == JSON_ERR_STATE { return "invalid writer state"; }
+  if code == JSON_ERR_SIZE { return "json size limit exceeded"; }
+  if code == JSON_ERR_UTF8 { return "malformed UTF-8 in string"; }
+  return "unknown json error";
+}
+
+// ---- Typed extraction ------------------------------------------------------
+//
+// Checked accessors return explicit status results instead of sentinel values:
+// out-of-range nodes report `JSON_ERR_RANGE`, wrong kinds report
+// `JSON_ERR_TYPE`, absent object members report `JSON_ERR_MISSING`, and
+// integer extraction distinguishes fractional/exponent tokens
+// (`JSON_ERR_NOT_INTEGER`) from range overflow (`JSON_ERR_OVERFLOW`).
+
+/// Status-only extraction result (null checks, etc.).
+pub struct JsonStatus {
+  ok: bool,
+  code: i32,
+}
+
+/// Checked node lookup result (object member or array element).
+pub struct JsonNodeResult {
+  ok: bool,
+  code: i32,
+  node: i32,
+}
+
+/// Checked string extraction result.
+pub struct JsonStringResult {
+  ok: bool,
+  code: i32,
+  value: str,
+}
+
+/// Checked signed 64-bit integer extraction result.
+pub struct JsonI64Result {
+  ok: bool,
+  code: i32,
+  value: i64,
+}
+
+/// Checked unsigned 64-bit integer extraction result.
+pub struct JsonU64Result {
+  ok: bool,
+  code: i32,
+  value: u64,
+}
+
+/// Checked boolean extraction result.
+pub struct JsonBoolResult {
+  ok: bool,
+  code: i32,
+  value: bool,
+}
+
+fn node_range_ok(t: JsonTree, node: i32) -> bool {
+  return node >= 0 && node < t.count;
+}
+
+/// Checked object-kind check/get for `node`.
+pub fn extract_object(t: JsonTree, node: i32) -> JsonNodeResult {
+  if !node_range_ok(t, node) {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  if t.kinds[node] != K_OBJECT {
+    return JsonNodeResult(false, JSON_ERR_TYPE, -1);
+  }
+  return JsonNodeResult(true, JSON_OK, node);
+}
+
+/// Checked array-kind check/get for `node`.
+pub fn extract_array(t: JsonTree, node: i32) -> JsonNodeResult {
+  if !node_range_ok(t, node) {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  if t.kinds[node] != K_ARRAY {
+    return JsonNodeResult(false, JSON_ERR_TYPE, -1);
+  }
+  return JsonNodeResult(true, JSON_OK, node);
+}
+
+/// Checked object member lookup; wrong parent kind is `JSON_ERR_TYPE`,
+/// absent key is `JSON_ERR_MISSING`, and out-of-range node is `JSON_ERR_RANGE`.
+pub fn object_field(t: JsonTree, node: i32, key: str) -> JsonNodeResult {
+  if !node_range_ok(t, node) {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  if t.kinds[node] != K_OBJECT {
+    return JsonNodeResult(false, JSON_ERR_TYPE, -1);
+  }
+  i32 child = object_get(t, node, key);
+  if child < 0 {
+    return JsonNodeResult(false, JSON_ERR_MISSING, -1);
+  }
+  return JsonNodeResult(true, JSON_OK, child);
+}
+
+/// Checked array element lookup; wrong parent kind is `JSON_ERR_TYPE` and a
+/// negative/out-of-range index is `JSON_ERR_RANGE`.
+pub fn array_element(t: JsonTree, node: i32, index: i32) -> JsonNodeResult {
+  if !node_range_ok(t, node) {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  if t.kinds[node] != K_ARRAY {
+    return JsonNodeResult(false, JSON_ERR_TYPE, -1);
+  }
+  if index < 0 {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  i32 child = array_get(t, node, index);
+  if child < 0 {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  return JsonNodeResult(true, JSON_OK, child);
+}
+
+/// Checked string extraction with decoded payload.
+pub fn extract_string(t: JsonTree, node: i32) -> JsonStringResult {
+  if !node_range_ok(t, node) {
+    return JsonStringResult(false, JSON_ERR_RANGE, "");
+  }
+  if t.kinds[node] != K_STRING {
+    return JsonStringResult(false, JSON_ERR_TYPE, "");
+  }
+  return JsonStringResult(true, JSON_OK, t.texts[node]);
+}
+
+/// Checked boolean extraction.
+pub fn extract_bool(t: JsonTree, node: i32) -> JsonBoolResult {
+  if !node_range_ok(t, node) {
+    return JsonBoolResult(false, JSON_ERR_RANGE, false);
+  }
+  if t.kinds[node] != K_BOOL {
+    return JsonBoolResult(false, JSON_ERR_TYPE, false);
+  }
+  return JsonBoolResult(true, JSON_OK, t.bools[node] != 0);
+}
+
+/// Checked null extraction.
+pub fn extract_null(t: JsonTree, node: i32) -> JsonStatus {
+  if !node_range_ok(t, node) {
+    return JsonStatus(false, JSON_ERR_RANGE);
+  }
+  if t.kinds[node] != K_NULL {
+    return JsonStatus(false, JSON_ERR_TYPE);
+  }
+  return JsonStatus(true, JSON_OK);
+}
+
+fn json_i64_from_token(raw: str) -> JsonI64Result {
+  usize n = str_len(raw);
+  if n == 0usize {
+    return JsonI64Result(false, JSON_ERR_NUMBER, 0i64);
+  }
+  usize i = 0usize;
+  bool neg = false;
+  if raw[0] == 45u8 {
+    neg = true;
+    i = 1usize;
+  }
+  if i >= n {
+    return JsonI64Result(false, JSON_ERR_NUMBER, 0i64);
+  }
+  u64 limit = 9223372036854775807u64;
+  if neg { limit = 9223372036854775808u64; }
+  u64 acc = 0u64;
+  while i < n {
+    u8 c = raw[i];
+    if c < 48u8 || c > 57u8 {
+      return JsonI64Result(false, JSON_ERR_NOT_INTEGER, 0i64);
+    }
+    u64 d = (c - 48u8) as u64;
+    if acc > (limit - d) / 10u64 {
+      return JsonI64Result(false, JSON_ERR_OVERFLOW, 0i64);
+    }
+    acc = acc * 10u64 + d;
+    i = i + 1usize;
+  }
+  if neg {
+    if acc == 9223372036854775808u64 {
+      return JsonI64Result(true, JSON_OK, -9223372036854775807i64 - 1i64);
+    }
+    return JsonI64Result(true, JSON_OK, 0i64 - (acc as i64));
+  }
+  return JsonI64Result(true, JSON_OK, acc as i64);
+}
+
+/// Checked signed 64-bit integer extraction from a number node. Tokens with
+/// a fraction or exponent fail with `JSON_ERR_NOT_INTEGER`; out-of-range
+/// values fail with `JSON_ERR_OVERFLOW`.
+pub fn extract_i64(t: JsonTree, node: i32) -> JsonI64Result {
+  if !node_range_ok(t, node) {
+    return JsonI64Result(false, JSON_ERR_RANGE, 0i64);
+  }
+  if t.kinds[node] != K_NUMBER {
+    return JsonI64Result(false, JSON_ERR_TYPE, 0i64);
+  }
+  return json_i64_from_token(t.texts[node]);
+}
+
+fn json_u64_from_token(raw: str) -> JsonU64Result {
+  usize n = str_len(raw);
+  if n == 0usize {
+    return JsonU64Result(false, JSON_ERR_NUMBER, 0u64);
+  }
+  usize i = 0usize;
+  if raw[0] == 45u8 {
+    return JsonU64Result(false, JSON_ERR_NOT_INTEGER, 0u64);
+  }
+  u64 limit = 18446744073709551615u64;
+  u64 acc = 0u64;
+  while i < n {
+    u8 c = raw[i];
+    if c < 48u8 || c > 57u8 {
+      return JsonU64Result(false, JSON_ERR_NOT_INTEGER, 0u64);
+    }
+    u64 d = (c - 48u8) as u64;
+    if acc > (limit - d) / 10u64 {
+      return JsonU64Result(false, JSON_ERR_OVERFLOW, 0u64);
+    }
+    acc = acc * 10u64 + d;
+    i = i + 1usize;
+  }
+  return JsonU64Result(true, JSON_OK, acc);
+}
+
+/// Checked unsigned 64-bit integer extraction; negative or fractional tokens
+/// fail with `JSON_ERR_NOT_INTEGER` and values above `u64::MAX` fail with
+/// `JSON_ERR_OVERFLOW`.
+pub fn extract_u64(t: JsonTree, node: i32) -> JsonU64Result {
+  if !node_range_ok(t, node) {
+    return JsonU64Result(false, JSON_ERR_RANGE, 0u64);
+  }
+  if t.kinds[node] != K_NUMBER {
+    return JsonU64Result(false, JSON_ERR_TYPE, 0u64);
+  }
+  return json_u64_from_token(t.texts[node]);
+}
+
+// ---- Incremental / streaming JSON parser ---------------------------------
+//
+// Chunked parser state machine over caller-supplied slices. No whole-document
+// input buffer or length cap is required: tokens and containers are processed
+// byte-by-byte across arbitrary chunk boundaries. The produced value tree is
+// still bounded by JSON_MAX_NODES (256) and JSON_MAX_DEPTH (32); decoded
+// scalar strings and number spellings are retained in memory, so very large
+// scalar values consume proportional memory. Byte offsets are `i64`.
+
+/// Checked status of a streaming parser update.
+pub struct JsonStreamStatus {
+  ok: bool,
+  code: i32,
+  offset: i64,
+  done: bool,
+}
+
+/// Final result of a streaming parse; `value` is empty on failure.
+pub struct JsonStreamResult {
+  ok: bool,
+  code: i32,
+  offset: i64,
+  value: JsonTree,
+}
+
+const ST_STATE_START: i32 = 0;
+const ST_STATE_AFTER_ROOT: i32 = 1;
+
+const ST_MODE_NORMAL: i32 = 0;
+const ST_MODE_STRING_KEY: i32 = 1;
+const ST_MODE_STRING_VALUE: i32 = 2;
+const ST_MODE_NUMBER: i32 = 3;
+const ST_MODE_WORD: i32 = 4;
+
+const ST_FRAME_ARRAY: i32 = 1;
+const ST_FRAME_OBJECT: i32 = 2;
+
+const ST_PH_ARRAY_FIRST: i32 = 0;
+const ST_PH_ARRAY_VALUE: i32 = 1;
+const ST_PH_ARRAY_AFTER: i32 = 2;
+const ST_PH_OBJECT_FIRST: i32 = 3;
+const ST_PH_OBJECT_KEY: i32 = 4;
+const ST_PH_OBJECT_COLON: i32 = 5;
+const ST_PH_OBJECT_VALUE: i32 = 6;
+const ST_PH_OBJECT_AFTER: i32 = 7;
+
+const ST_N_INT_START: i32 = 0;
+const ST_N_ZERO: i32 = 1;
+const ST_N_INT: i32 = 2;
+const ST_N_DOT: i32 = 3;
+const ST_N_FRAC: i32 = 4;
+const ST_N_EXP: i32 = 5;
+const ST_N_EXP_SIGN: i32 = 6;
+const ST_N_EXP_DIGITS: i32 = 7;
+
+/// Streaming JSON parser state. Owns the bounded output tree and a fixed
+/// 32-level container stack; feed chunks with `stream_update` and finish with
+/// `stream_finish`.
+pub struct JsonStreamParser {
+  tree: JsonTree,
+  stack_kind: i32[32],
+  stack_node: i32[32],
+  stack_phase: i32[32],
+  stack_key: str[32],
+  stack_key_start: i64[32],
+  depth: i32,
+  state: i32,
+  mode: i32,
+  tok: str,
+  tok_start: i64,
+  escaped: bool,
+  num_state: i32,
+  word_target: str,
+  word_pos: i32,
+  word_kind: i32,
+  word_b: i32,
+  word_start: i64,
+  total: i64,
+  code: i32,
+  err_offset: i64,
+  is_done: bool,
+  is_finished: bool,
+}
+
+fn zero_i32_32() -> i32[32] {
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+fn zero_i64_32() -> i64[32] {
+  return [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+          0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+          0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64,
+          0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+}
+
+fn zero_str_32() -> str[32] {
+  return ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "",
+          "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+}
+
+/// Fresh streaming parser (no bytes consumed, empty tree).
+pub fn stream_new() -> JsonStreamParser {
+  return JsonStreamParser(new_tree(), zero_i32_32(), zero_i32_32(),
+                          zero_i32_32(), zero_str_32(), zero_i64_32(),
+                          0, ST_STATE_START, ST_MODE_NORMAL, "", 0i64,
+                          false, ST_N_INT_START, "", 0, K_INVALID, 0, 0i64,
+                          0i64, JSON_OK, 0i64, false, false);
+}
+
+fn stream_fail(p: view mut JsonStreamParser, code: i32, at: i64) -> bool {
+  if (*p).code == JSON_OK {
+    (*p).code = code;
+    (*p).err_offset = at;
+  }
+  return false;
+}
+
+fn stream_alloc(p: view mut JsonStreamParser, kind: i32, text: str, b: i32,
+                key: str, at: i64) -> i32 {
+  i32 idx = alloc_node(&mut (*p).tree, kind, text, b, key);
+  if idx < 0 {
+    stream_fail(p, JSON_ERR_CAPACITY, at);
+    return -1;
+  }
+  return idx;
+}
+
+fn stream_object_has(p: view mut JsonStreamParser, parent: i32,
+                     key: str) -> bool {
+  i32 link = (*p).tree.first_child[parent];
+  while link != 0 {
+    i32 child = link - 1;
+    if (*p).tree.keys[child] == key {
+      return true;
+    }
+    link = (*p).tree.next_sibling[child];
+  }
+  return false;
+}
+
+fn stream_complete_value(p: view mut JsonStreamParser, child: i32) -> bool {
+  if (*p).depth <= 0 {
+    (*p).state = ST_STATE_AFTER_ROOT;
+    (*p).is_done = true;
+    return true;
+  }
+  i32 idx = (*p).depth - 1;
+  i32 parent = (*p).stack_node[idx];
+  if (*p).stack_kind[idx] == ST_FRAME_ARRAY {
+    attach_child(&mut (*p).tree, parent, child, "");
+    (*p).stack_phase[idx] = ST_PH_ARRAY_AFTER;
+    return true;
+  }
+  str key = (*p).stack_key[idx];
+  if stream_object_has(p, parent, key) {
+    return stream_fail(p, JSON_ERR_DUPLICATE_KEY,
+                       (*p).stack_key_start[idx]);
+  }
+  attach_child(&mut (*p).tree, parent, child, key);
+  (*p).stack_key[idx] = "";
+  (*p).stack_phase[idx] = ST_PH_OBJECT_AFTER;
+  return true;
+}
+
+fn stream_close_container(p: view mut JsonStreamParser) -> bool {
+  if (*p).depth <= 0 {
+    return stream_fail(p, JSON_ERR_SYNTAX, (*p).total);
+  }
+  i32 idx = (*p).depth - 1;
+  i32 node = (*p).stack_node[idx];
+  (*p).depth = (*p).depth - 1;
+  return stream_complete_value(p, node);
+}
+
+fn stream_open_container(p: view mut JsonStreamParser, kind: i32,
+                         at: i64) -> bool {
+  if (*p).depth >= JSON_MAX_DEPTH {
+    return stream_fail(p, JSON_ERR_DEPTH, at);
+  }
+  i32 node = stream_alloc(p, kind, "", 0, "", at);
+  if node < 0 {
+    return false;
+  }
+  i32 idx = (*p).depth;
+  if kind == K_ARRAY {
+    (*p).stack_kind[idx] = ST_FRAME_ARRAY;
+    (*p).stack_phase[idx] = ST_PH_ARRAY_FIRST;
+  } else {
+    (*p).stack_kind[idx] = ST_FRAME_OBJECT;
+    (*p).stack_phase[idx] = ST_PH_OBJECT_FIRST;
+  }
+  (*p).stack_node[idx] = node;
+  (*p).stack_key[idx] = "";
+  (*p).stack_key_start[idx] = 0i64;
+  (*p).depth = idx + 1;
+  return true;
+}
+
+fn stream_number_accepting(state: i32) -> bool {
+  return state == ST_N_ZERO || state == ST_N_INT ||
+         state == ST_N_FRAC || state == ST_N_EXP_DIGITS;
+}
+
+fn stream_number_delimiter(p: view mut JsonStreamParser) -> i32 {
+  if !stream_number_accepting((*p).num_state) {
+    stream_fail(p, JSON_ERR_NUMBER, (*p).tok_start);
+    return -1;
+  }
+  i32 node = stream_alloc(p, K_NUMBER, (*p).tok, 0, "", (*p).tok_start);
+  if node < 0 {
+    return -1;
+  }
+  (*p).mode = ST_MODE_NORMAL;
+  (*p).tok = "";
+  (*p).num_state = ST_N_INT_START;
+  if !stream_complete_value(p, node) {
+    return -1;
+  }
+  return 1;
+}
+
+// Returns 0 when `c` was consumed as part of the number, 1 when the number
+// ended before `c` (caller must reprocess `c`), or -1 on failure.
+fn stream_number_step(p: view mut JsonStreamParser, c: u8,
+                      pos: i64) -> i32 {
+  i32 st = (*p).num_state;
+  bool digit = c >= 48u8 && c <= 57u8;
+  bool consumed = false;
+  i32 next = st;
+  if st == ST_N_INT_START {
+    if c == 48u8 {
+      next = ST_N_ZERO;
+      consumed = true;
+    } else if digit {
+      next = ST_N_INT;
+      consumed = true;
+    }
+  } else if st == ST_N_ZERO {
+    if c == 46u8 {
+      next = ST_N_DOT;
+      consumed = true;
+    } else if c == 101u8 || c == 69u8 {
+      next = ST_N_EXP;
+      consumed = true;
+    } else {
+      return stream_number_delimiter(p);
+    }
+  } else if st == ST_N_INT {
+    if digit {
+      consumed = true;
+    } else if c == 46u8 {
+      next = ST_N_DOT;
+      consumed = true;
+    } else if c == 101u8 || c == 69u8 {
+      next = ST_N_EXP;
+      consumed = true;
+    } else {
+      return stream_number_delimiter(p);
+    }
+  } else if st == ST_N_DOT {
+    if digit {
+      next = ST_N_FRAC;
+      consumed = true;
+    } else {
+      stream_fail(p, JSON_ERR_NUMBER, (*p).tok_start);
+      return -1;
+    }
+  } else if st == ST_N_FRAC {
+    if digit {
+      consumed = true;
+    } else if c == 101u8 || c == 69u8 {
+      next = ST_N_EXP;
+      consumed = true;
+    } else {
+      return stream_number_delimiter(p);
+    }
+  } else if st == ST_N_EXP {
+    if c == 43u8 || c == 45u8 {
+      next = ST_N_EXP_SIGN;
+      consumed = true;
+    } else if digit {
+      next = ST_N_EXP_DIGITS;
+      consumed = true;
+    } else {
+      stream_fail(p, JSON_ERR_NUMBER, (*p).tok_start);
+      return -1;
+    }
+  } else if st == ST_N_EXP_SIGN {
+    if digit {
+      next = ST_N_EXP_DIGITS;
+      consumed = true;
+    } else {
+      stream_fail(p, JSON_ERR_NUMBER, (*p).tok_start);
+      return -1;
+    }
+  } else if st == ST_N_EXP_DIGITS {
+    if digit {
+      consumed = true;
+    } else {
+      return stream_number_delimiter(p);
+    }
+  }
+  if !consumed {
+    stream_fail(p, JSON_ERR_NUMBER, (*p).tok_start);
+    return -1;
+  }
+  (*p).tok = str_concat((*p).tok, encoding::byte_to_str(c));
+  (*p).num_state = next;
+  return 0;
+}
+
+fn stream_close_string(p: view mut JsonStreamParser) -> bool {
+  str token = (*p).tok;
+  i64 start = (*p).tok_start;
+  i32 old_mode = (*p).mode;
+  DecodedString dec = decode_string(token);
+  if !dec.ok {
+    (*p).mode = ST_MODE_NORMAL;
+    (*p).tok = "";
+    (*p).escaped = false;
+    return stream_fail(p, JSON_ERR_STRING, start);
+  }
+  (*p).mode = ST_MODE_NORMAL;
+  (*p).tok = "";
+  (*p).escaped = false;
+  if old_mode == ST_MODE_STRING_KEY {
+    if (*p).depth <= 0 {
+      return stream_fail(p, JSON_ERR_SYNTAX, start);
+    }
+    i32 idx = (*p).depth - 1;
+    if (*p).stack_kind[idx] != ST_FRAME_OBJECT {
+      return stream_fail(p, JSON_ERR_SYNTAX, start);
+    }
+    (*p).stack_key[idx] = dec.text;
+    (*p).stack_key_start[idx] = start;
+    (*p).stack_phase[idx] = ST_PH_OBJECT_COLON;
+    return true;
+  }
+  i32 node = stream_alloc(p, K_STRING, dec.text, 0, "", start);
+  if node < 0 {
+    return false;
+  }
+  return stream_complete_value(p, node);
+}
+
+fn stream_start_value(p: view mut JsonStreamParser, c: u8, pos: i64) -> bool {
+  if c == 34u8 {
+    (*p).mode = ST_MODE_STRING_VALUE;
+    (*p).tok = "\"";
+    (*p).tok_start = pos;
+    (*p).escaped = false;
+    return true;
+  }
+  if c == 123u8 {
+    return stream_open_container(p, K_OBJECT, pos);
+  }
+  if c == 91u8 {
+    return stream_open_container(p, K_ARRAY, pos);
+  }
+  if c == 116u8 {
+    (*p).mode = ST_MODE_WORD;
+    (*p).word_target = "true";
+    (*p).word_pos = 1;
+    (*p).word_kind = K_BOOL;
+    (*p).word_b = 1;
+    (*p).word_start = pos;
+    return true;
+  }
+  if c == 102u8 {
+    (*p).mode = ST_MODE_WORD;
+    (*p).word_target = "false";
+    (*p).word_pos = 1;
+    (*p).word_kind = K_BOOL;
+    (*p).word_b = 0;
+    (*p).word_start = pos;
+    return true;
+  }
+  if c == 110u8 {
+    (*p).mode = ST_MODE_WORD;
+    (*p).word_target = "null";
+    (*p).word_pos = 1;
+    (*p).word_kind = K_NULL;
+    (*p).word_b = 0;
+    (*p).word_start = pos;
+    return true;
+  }
+  if c == 45u8 {
+    (*p).mode = ST_MODE_NUMBER;
+    (*p).tok = "-";
+    (*p).tok_start = pos;
+    (*p).num_state = ST_N_INT_START;
+    return true;
+  }
+  if c >= 48u8 && c <= 57u8 {
+    (*p).mode = ST_MODE_NUMBER;
+    (*p).tok = encoding::byte_to_str(c);
+    (*p).tok_start = pos;
+    if c == 48u8 {
+      (*p).num_state = ST_N_ZERO;
+    } else {
+      (*p).num_state = ST_N_INT;
+    }
+    return true;
+  }
+  return stream_fail(p, JSON_ERR_SYNTAX, pos);
+}
+
+fn stream_status_of(p: view JsonStreamParser) -> JsonStreamStatus {
+  if (*p).code == JSON_OK {
+    return JsonStreamStatus(true, JSON_OK, (*p).total,
+                            (*p).is_done && (*p).code == JSON_OK);
+  }
+  return JsonStreamStatus(false, (*p).code, (*p).err_offset, false);
+}
+
+/// Current streaming parser status without advancing state.
+pub fn stream_status(p: view JsonStreamParser) -> JsonStreamStatus {
+  return stream_status_of(p);
+}
+
+/// Feed one chunk of JSON bytes into the parser. Returns an explicit status;
+/// once an error is recorded later chunks leave the first error unchanged.
+/// After `stream_finish`, any further non-empty chunk reports
+/// `JSON_ERR_TRAILING` at the current total offset.
+pub fn stream_update(p: view mut JsonStreamParser,
+                     chunk: str) -> JsonStreamStatus {
+  if (*p).is_finished {
+    if str_len(chunk) > 0usize && (*p).code == JSON_OK {
+      stream_fail(p, JSON_ERR_TRAILING, (*p).total);
+    }
+    return stream_status_of(p);
+  }
+  if (*p).code != JSON_OK {
+    return stream_status_of(p);
+  }
+  i64 base = (*p).total;
+  i32 n = str_len(chunk) as i32;
+  i32 i = 0;
+  bool failed = false;
+  while i < n && !failed {
+    bool root_ws = (*p).mode == ST_MODE_NORMAL && (*p).depth == 0 &&
+                   ((*p).state == ST_STATE_START ||
+                    (*p).state == ST_STATE_AFTER_ROOT);
+    if root_ws {
+      while i < n && is_ws(chunk[i as usize]) {
+        i = i + 1;
+      }
+      if i >= n {
+        break;
+      }
+    }
+    i64 pos = base + (i as i64);
+    u8 c = chunk[i as usize];
+    if (*p).mode == ST_MODE_STRING_KEY ||
+       (*p).mode == ST_MODE_STRING_VALUE {
+      (*p).tok = str_concat((*p).tok, encoding::byte_to_str(c));
+      if (*p).escaped {
+        (*p).escaped = false;
+        i = i + 1;
+      } else if c == 92u8 {
+        (*p).escaped = true;
+        i = i + 1;
+      } else if c == 34u8 {
+        i = i + 1;
+        if !stream_close_string(p) {
+          failed = true;
+        }
+      } else {
+        i = i + 1;
+      }
+      continue;
+    }
+    if (*p).mode == ST_MODE_WORD {
+      usize target_len = str_len((*p).word_target);
+      if (*p).word_pos >= (target_len as i32) ||
+         c != (*p).word_target[(*p).word_pos as usize] {
+        failed = !stream_fail(p, JSON_ERR_SYNTAX, (*p).word_start);
+        continue;
+      }
+      (*p).word_pos = (*p).word_pos + 1;
+      i = i + 1;
+      if (*p).word_pos >= (target_len as i32) {
+        i32 node = stream_alloc(p, (*p).word_kind, "", (*p).word_b, "",
+                                (*p).word_start);
+        (*p).mode = ST_MODE_NORMAL;
+        (*p).word_target = "";
+        (*p).word_pos = 0;
+        if node < 0 {
+          failed = true;
+        } else if !stream_complete_value(p, node) {
+          failed = true;
+        }
+      }
+      continue;
+    }
+    if (*p).mode == ST_MODE_NUMBER {
+      i32 nr = stream_number_step(p, c, pos);
+      if nr < 0 {
+        failed = true;
+      } else if nr == 0 {
+        i = i + 1;
+      }
+      continue;
+    }
+    if (*p).depth > 0 {
+      i32 idx = (*p).depth - 1;
+      i32 fk = (*p).stack_kind[idx];
+      i32 ph = (*p).stack_phase[idx];
+      if fk == ST_FRAME_ARRAY {
+        if ph == ST_PH_ARRAY_AFTER {
+          if is_ws(c) {
+            i = i + 1;
+            continue;
+          }
+          if c == 44u8 {
+            (*p).stack_phase[idx] = ST_PH_ARRAY_VALUE;
+            i = i + 1;
+            continue;
+          }
+          if c == 93u8 {
+            i = i + 1;
+            if !stream_close_container(p) {
+              failed = true;
+            }
+            continue;
+          }
+          failed = !stream_fail(p, JSON_ERR_SYNTAX, pos);
+          continue;
+        }
+        if is_ws(c) {
+          i = i + 1;
+          continue;
+        }
+        if ph == ST_PH_ARRAY_FIRST && c == 93u8 {
+          i = i + 1;
+          if !stream_close_container(p) {
+            failed = true;
+          }
+          continue;
+        }
+        if stream_start_value(p, c, pos) {
+          i = i + 1;
+        } else {
+          failed = true;
+        }
+        continue;
+      }
+      if ph == ST_PH_OBJECT_FIRST || ph == ST_PH_OBJECT_KEY {
+        if is_ws(c) {
+          i = i + 1;
+          continue;
+        }
+        if ph == ST_PH_OBJECT_FIRST && c == 125u8 {
+          i = i + 1;
+          if !stream_close_container(p) {
+            failed = true;
+          }
+          continue;
+        }
+        if c == 34u8 {
+          (*p).mode = ST_MODE_STRING_KEY;
+          (*p).tok = "\"";
+          (*p).tok_start = pos;
+          (*p).escaped = false;
+          i = i + 1;
+          continue;
+        }
+        failed = !stream_fail(p, JSON_ERR_SYNTAX, pos);
+        continue;
+      }
+      if ph == ST_PH_OBJECT_COLON {
+        if is_ws(c) {
+          i = i + 1;
+          continue;
+        }
+        if c == 58u8 {
+          (*p).stack_phase[idx] = ST_PH_OBJECT_VALUE;
+          i = i + 1;
+          continue;
+        }
+        failed = !stream_fail(p, JSON_ERR_SYNTAX, pos);
+        continue;
+      }
+      if ph == ST_PH_OBJECT_VALUE {
+        if is_ws(c) {
+          i = i + 1;
+          continue;
+        }
+        if stream_start_value(p, c, pos) {
+          i = i + 1;
+        } else {
+          failed = true;
+        }
+        continue;
+      }
+      if is_ws(c) {
+        i = i + 1;
+        continue;
+      }
+      if c == 44u8 {
+        (*p).stack_phase[idx] = ST_PH_OBJECT_KEY;
+        i = i + 1;
+        continue;
+      }
+      if c == 125u8 {
+        i = i + 1;
+        if !stream_close_container(p) {
+          failed = true;
+        }
+        continue;
+      }
+      failed = !stream_fail(p, JSON_ERR_SYNTAX, pos);
+      continue;
+    }
+    if (*p).state == ST_STATE_START {
+      if is_ws(c) {
+        i = i + 1;
+        continue;
+      }
+      if stream_start_value(p, c, pos) {
+        i = i + 1;
+      } else {
+        failed = true;
+      }
+      continue;
+    }
+    if is_ws(c) {
+      i = i + 1;
+      continue;
+    }
+    failed = !stream_fail(p, JSON_ERR_TRAILING, pos);
+  }
+  if (*p).code == JSON_OK {
+    (*p).total = base + (n as i64);
+  }
+  return stream_status_of(p);
+}
+
+/// Finish the streaming parse, returning the bounded tree on success or an
+/// empty tree plus the first deterministic error code/offset on failure. A
+/// second call returns the same result; updates after a successful finish
+/// reject trailing bytes.
+pub fn stream_finish(p: view mut JsonStreamParser) -> JsonStreamResult {
+  if (*p).is_finished {
+    if (*p).code != JSON_OK {
+      return JsonStreamResult(false, (*p).code, (*p).err_offset, new_tree());
+    }
+    if !tree_is_valid(&(*p).tree) {
+      return JsonStreamResult(false, JSON_ERR_SYNTAX, (*p).total, new_tree());
+    }
+    return JsonStreamResult(true, JSON_OK, (*p).total, (*p).tree);
+  }
+  if (*p).code == JSON_OK {
+    if (*p).mode == ST_MODE_STRING_KEY ||
+       (*p).mode == ST_MODE_STRING_VALUE {
+      stream_fail(p, JSON_ERR_STRING, (*p).tok_start);
+    } else if (*p).mode == ST_MODE_WORD {
+      stream_fail(p, JSON_ERR_SYNTAX, (*p).word_start);
+    } else if (*p).mode == ST_MODE_NUMBER {
+      if stream_number_accepting((*p).num_state) {
+        i32 nr = stream_number_delimiter(p);
+        if nr < 0 {
+          // Error code/offset already recorded.
+        }
+      } else {
+        stream_fail(p, JSON_ERR_NUMBER, (*p).tok_start);
+      }
+    }
+  }
+  if (*p).code == JSON_OK {
+    if (*p).depth > 0 || (*p).state != ST_STATE_AFTER_ROOT ||
+       !(*p).is_done {
+      stream_fail(p, JSON_ERR_SYNTAX, (*p).total);
+    }
+  }
+  (*p).is_finished = true;
+  if (*p).code != JSON_OK {
+    return JsonStreamResult(false, (*p).code, (*p).err_offset, new_tree());
+  }
+  if !tree_is_valid(&(*p).tree) {
+    return JsonStreamResult(false, JSON_ERR_SYNTAX, (*p).total, new_tree());
+  }
+  return JsonStreamResult(true, JSON_OK, (*p).total, (*p).tree);
+}
+
+// ---- event-based streaming JSON writer ------------------------------------
+//
+// Emits JSON incrementally as chunks through explicit events; state is fixed
+// (32-level container stack) and no full output document is buffered. Errors
+// are sticky with a deterministic code and output byte offset (`offset` is the
+// total bytes emitted before the rejected event). After `writer_finish`, a
+// second finish is idempotent and further events fail with `JSON_ERR_STATE`.
+
+/// Result of one writer event: `chunk` holds the bytes emitted by the event
+/// (`""` on error) and `offset` is the output byte offset after success (or
+/// the rejection offset on failure).
+pub struct JsonWriteStatus {
+  ok: bool,
+  code: i32,
+  offset: i64,
+  chunk: str,
+}
+
+const W_KIND_ARRAY: i32 = 1;
+const W_KIND_OBJECT: i32 = 2;
+const W_ROOT_BEFORE: i32 = 0;
+const W_ROOT_AFTER: i32 = 1;
+const W_EXPECT_KEY: i32 = 0;
+const W_EXPECT_VALUE: i32 = 1;
+
+/// Event-based streaming JSON writer state. String values/keys are escaped
+/// with `quote`, numbers are emitted from validated tokens (or formatted
+/// i64/u64), and all state is fixed-size (no output buffer).
+pub struct JsonWriter {
+  stack_kind: i32[32],
+  stack_count: i32[32],
+  stack_expect: i32[32],
+  depth: i32,
+  root_state: i32,
+  pretty: bool,
+  indent: i32,
+  total: i64,
+  code: i32,
+  err_offset: i64,
+  finished: bool,
+  capture: bool,
+  captured: str,
+}
+
+/// Fresh compact JSON writer.
+pub fn writer_new() -> JsonWriter {
+  return JsonWriter(zero_i32_32(), zero_i32_32(), zero_i32_32(), 0,
+                    W_ROOT_BEFORE, false, 0, 0i64, JSON_OK, 0i64, false,
+                    false, "");
+}
+
+/// Fresh pretty JSON writer with `indent` spaces per level (clamped 0..=8;
+/// `0` still breaks containers across lines like `write_pretty`).
+pub fn writer_new_pretty(indent: i32) -> JsonWriter {
+  i32 w = indent;
+  if w < 0 { w = 0; }
+  if w > 8 { w = 8; }
+  return JsonWriter(zero_i32_32(), zero_i32_32(), zero_i32_32(), 0,
+                    W_ROOT_BEFORE, true, w, 0i64, JSON_OK, 0i64, false,
+                    false, "");
+}
+
+/// Fresh compact writer that also appends every emitted chunk to an internal
+/// capture string (read with `writer_captured`). Default writers do not
+/// allocate a full-output capture buffer.
+pub fn writer_new_capture() -> JsonWriter {
+  JsonWriter w = writer_new();
+  w.capture = true;
+  return w;
+}
+
+/// Fresh pretty writer with optional full-output capture enabled.
+pub fn writer_new_capture_pretty(indent: i32) -> JsonWriter {
+  JsonWriter w = writer_new_pretty(indent);
+  w.capture = true;
+  return w;
+}
+
+/// Captured output bytes (empty unless a capture writer was used).
+pub fn writer_captured(w: JsonWriter) -> str {
+  return w.captured;
+}
+
+/// Total output bytes emitted so far.
+pub fn writer_total(w: JsonWriter) -> i64 {
+  return w.total;
+}
+
+/// Current container nesting depth.
+pub fn writer_depth(w: JsonWriter) -> i32 {
+  return w.depth;
+}
+
+/// Sticky writer error code (`JSON_OK` when usable).
+pub fn writer_error(w: JsonWriter) -> i32 {
+  return w.code;
+}
+
+/// True after `writer_finish` accepted a complete root value.
+pub fn writer_finished(w: JsonWriter) -> bool {
+  return w.finished;
+}
+
+fn writer_fail(p: view mut JsonWriter, code: i32) -> JsonWriteStatus {
+  if (*p).code == JSON_OK {
+    (*p).code = code;
+    (*p).err_offset = (*p).total;
+  }
+  return JsonWriteStatus(false, (*p).code, (*p).err_offset, "");
+}
+
+fn writer_ok(p: view mut JsonWriter, chunk: str) -> JsonWriteStatus {
+  (*p).total = (*p).total + (str_len(chunk) as i64);
+  if (*p).capture && str_len(chunk) > 0usize {
+    (*p).captured = str_concat((*p).captured, chunk);
+  }
+  return JsonWriteStatus(true, JSON_OK, (*p).total, chunk);
+}
+
+fn writer_can_value(w: view JsonWriter) -> bool {
+  if (*w).depth == 0 {
+    return (*w).root_state == W_ROOT_BEFORE;
+  }
+  i32 idx = (*w).depth - 1;
+  if (*w).stack_kind[idx] == W_KIND_ARRAY {
+    return true;
+  }
+  return (*w).stack_expect[idx] == W_EXPECT_VALUE;
+}
+
+fn writer_value_prefix(p: view mut JsonWriter) -> str {
+  if (*p).depth == 0 {
+    (*p).root_state = W_ROOT_AFTER;
+    return "";
+  }
+  i32 idx = (*p).depth - 1;
+  if (*p).stack_kind[idx] == W_KIND_ARRAY {
+    str out = "";
+    if (*p).stack_count[idx] > 0 {
+      out = ",";
+    }
+    (*p).stack_count[idx] = (*p).stack_count[idx] + 1;
+    if (*p).pretty {
+      out = str_concat(out, "\n");
+      out = str_concat(out, pretty_indent((*p).depth, (*p).indent));
+    }
+    return out;
+  }
+  (*p).stack_expect[idx] = W_EXPECT_KEY;
+  return "";
+}
+
+fn writer_scalar(p: view mut JsonWriter, literal: str) -> JsonWriteStatus {
+  if (*p).code != JSON_OK {
+    return JsonWriteStatus(false, (*p).code, (*p).err_offset, "");
+  }
+  if (*p).finished || !writer_can_value(p) {
+    return writer_fail(p, JSON_ERR_STATE);
+  }
+  str prefix = writer_value_prefix(p);
+  return writer_ok(p, str_concat(prefix, literal));
+}
+
+fn writer_begin_container(p: view mut JsonWriter, kind: i32) -> JsonWriteStatus {
+  if (*p).code != JSON_OK {
+    return JsonWriteStatus(false, (*p).code, (*p).err_offset, "");
+  }
+  if (*p).finished || !writer_can_value(p) {
+    return writer_fail(p, JSON_ERR_STATE);
+  }
+  if (*p).depth >= JSON_MAX_DEPTH {
+    return writer_fail(p, JSON_ERR_DEPTH);
+  }
+  str prefix = writer_value_prefix(p);
+  i32 idx = (*p).depth;
+  (*p).stack_kind[idx] = kind;
+  (*p).stack_count[idx] = 0;
+  (*p).stack_expect[idx] = W_EXPECT_KEY;
+  (*p).depth = idx + 1;
+  if kind == W_KIND_ARRAY {
+    return writer_ok(p, str_concat(prefix, "["));
+  }
+  return writer_ok(p, str_concat(prefix, "{"));
+}
+
+fn writer_end_container(p: view mut JsonWriter, kind: i32) -> JsonWriteStatus {
+  if (*p).code != JSON_OK {
+    return JsonWriteStatus(false, (*p).code, (*p).err_offset, "");
+  }
+  if (*p).finished || (*p).depth <= 0 {
+    return writer_fail(p, JSON_ERR_STATE);
+  }
+  i32 idx = (*p).depth - 1;
+  if (*p).stack_kind[idx] != kind {
+    return writer_fail(p, JSON_ERR_STATE);
+  }
+  if kind == W_KIND_OBJECT && (*p).stack_expect[idx] != W_EXPECT_KEY {
+    return writer_fail(p, JSON_ERR_STATE);
+  }
+  str out = "]";
+  if kind == W_KIND_OBJECT {
+    out = "}";
+  }
+  if (*p).pretty && (*p).stack_count[idx] > 0 {
+    out = str_concat("\n", pretty_indent((*p).depth - 1, (*p).indent));
+    if kind == W_KIND_OBJECT {
+      out = str_concat(out, "}");
+    } else {
+      out = str_concat(out, "]");
+    }
+  }
+  (*p).depth = idx;
+  return writer_ok(p, out);
+}
+
+/// Begin an array value.
+pub fn writer_begin_array(p: view mut JsonWriter) -> JsonWriteStatus {
+  return writer_begin_container(p, W_KIND_ARRAY);
+}
+
+/// End the innermost array.
+pub fn writer_end_array(p: view mut JsonWriter) -> JsonWriteStatus {
+  return writer_end_container(p, W_KIND_ARRAY);
+}
+
+/// Begin an object value.
+pub fn writer_begin_object(p: view mut JsonWriter) -> JsonWriteStatus {
+  return writer_begin_container(p, W_KIND_OBJECT);
+}
+
+/// End the innermost object.
+pub fn writer_end_object(p: view mut JsonWriter) -> JsonWriteStatus {
+  return writer_end_container(p, W_KIND_OBJECT);
+}
+
+/// Emit an object member name (`key` followed by `:` / `: `); the next event
+/// must be the member value. Keys are escaped with `quote`.
+pub fn writer_key(p: view mut JsonWriter, key: str) -> JsonWriteStatus {
+  if (*p).code != JSON_OK {
+    return JsonWriteStatus(false, (*p).code, (*p).err_offset, "");
+  }
+  if (*p).finished || (*p).depth <= 0 {
+    return writer_fail(p, JSON_ERR_STATE);
+  }
+  i32 idx = (*p).depth - 1;
+  if (*p).stack_kind[idx] != W_KIND_OBJECT ||
+     (*p).stack_expect[idx] != W_EXPECT_KEY {
+    return writer_fail(p, JSON_ERR_STATE);
+  }
+  str out = "";
+  if (*p).stack_count[idx] > 0 {
+    out = ",";
+  }
+  if (*p).pretty {
+    out = str_concat(out, "\n");
+    out = str_concat(out, pretty_indent((*p).depth, (*p).indent));
+  }
+  out = str_concat(out, quote(key));
+  if (*p).pretty {
+    out = str_concat(out, ": ");
+  } else {
+    out = str_concat(out, ":");
+  }
+  (*p).stack_count[idx] = (*p).stack_count[idx] + 1;
+  (*p).stack_expect[idx] = W_EXPECT_VALUE;
+  return writer_ok(p, out);
+}
+
+/// Emit a JSON string value (raw bytes are escaped with `quote`).
+pub fn writer_string(p: view mut JsonWriter, value: str) -> JsonWriteStatus {
+  return writer_scalar(p, quote(value));
+}
+
+/// Emit a pre-validated JSON number token (`scan_number` must consume all of
+/// `raw`); malformed/whitespace-padded tokens fail with `JSON_ERR_NUMBER`.
+pub fn writer_number(p: view mut JsonWriter, raw: str) -> JsonWriteStatus {
+  if (*p).code != JSON_OK {
+    return JsonWriteStatus(false, (*p).code, (*p).err_offset, "");
+  }
+  i32 n = str_len(raw) as i32;
+  i32 end = scan_number(raw, 0);
+  if end < 0 || end != n {
+    return writer_fail(p, JSON_ERR_NUMBER);
+  }
+  return writer_scalar(p, raw);
+}
+
+/// Emit a signed 64-bit integer value.
+pub fn writer_i64(p: view mut JsonWriter, value: i64) -> JsonWriteStatus {
+  return writer_scalar(p, number_i64(value));
+}
+
+/// Emit an unsigned 64-bit integer value.
+pub fn writer_u64(p: view mut JsonWriter, value: u64) -> JsonWriteStatus {
+  return writer_scalar(p, number_u64(value));
+}
+
+/// Emit a boolean value.
+pub fn writer_bool(p: view mut JsonWriter, value: bool) -> JsonWriteStatus {
+  return writer_scalar(p, boolean(value));
+}
+
+/// Emit `null`.
+pub fn writer_null(p: view mut JsonWriter) -> JsonWriteStatus {
+  return writer_scalar(p, "null");
+}
+
+/// Finish the document after exactly one complete root value. Idempotent on
+/// success; incomplete/unstarted documents fail with `JSON_ERR_STATE`.
+pub fn writer_finish(p: view mut JsonWriter) -> JsonWriteStatus {
+  if (*p).code != JSON_OK {
+    return JsonWriteStatus(false, (*p).code, (*p).err_offset, "");
+  }
+  if (*p).finished {
+    return JsonWriteStatus(true, JSON_OK, (*p).total, "");
+  }
+  if (*p).depth != 0 || (*p).root_state != W_ROOT_AFTER {
+    return writer_fail(p, JSON_ERR_STATE);
+  }
+  (*p).finished = true;
+  return JsonWriteStatus(true, JSON_OK, (*p).total, "");
+}
+
+// ---- Growable bounded JSON DOM -------------------------------------------
+//
+// A Box-backed chunked DOM with explicit ownership: `dom_new_*`/`dom_parse`/
+// `dom_stream_new` allocate, `dom_free`/`dom_stream_free` release every chunk
+// and scalar buffer reference, and all growth is bounded by strict node,
+// depth, per-string and total-text limits. Nodes are stable integer handles
+// (root is 0); builders and parsers only construct trees, never sharing
+// cycles, and every accessor fails closed with explicit status codes.
+
+/// Maximum number of nodes in one growable `JsonDom`.
+pub const JSON_DOM_MAX_NODES: i32 = 512;
+/// Maximum container nesting depth in one growable `JsonDom`.
+pub const JSON_DOM_MAX_DEPTH: i32 = 64;
+/// Maximum input length accepted by `dom_parse` (streaming has no input cap).
+pub const JSON_DOM_MAX_INPUT: usize = 262144;
+/// Maximum bytes in one decoded string/key/number spelling in a DOM.
+pub const JSON_DOM_MAX_STRING_BYTES: usize = 131072;
+/// Maximum total decoded string/key/number bytes across one DOM.
+pub const JSON_DOM_MAX_TEXT_BYTES: usize = 262144;
+/// Nodes stored per heap chunk in a growable DOM.
+pub const JSON_DOM_CHUNK_NODES: i32 = 64;
+
+const DOM_CHUNK_NODES: i32 = 64;
+
+pub enum JsonDomChunkSlot {
+  Empty,
+  Full(Box[JsonDomChunk]),
+}
+
+pub struct JsonDomChunk {
+  base: i32,
+  kinds: i32[64],
+  texts: str[64],
+  keys: str[64],
+  bools: i32[64],
+  depths: i32[64],
+  first_child: i32[64],
+  last_child: i32[64],
+  next_sibling: i32[64],
+}
+
+pub struct JsonDomState {
+  chunks: JsonDomChunkSlot[8],
+  node_count: i32,
+  chunk_count: i32,
+  text_bytes: usize,
+}
+
+/// Owned, bounded-but-growable JSON document object model. Borrow with
+/// `view`/`view mut` for accessors/builders and consume with `dom_free`.
+pub struct JsonDom {
+  state: Box[JsonDomState],
+}
+
+/// Explicit DOM parse/create result; `value` always owns a DOM that must be
+/// passed to `dom_free` (empty, with zero nodes, on failure).
+pub struct JsonDomResult {
+  ok: bool,
+  code: i32,
+  offset: i32,
+  value: JsonDom,
+}
+
+/// Final status of a streaming DOM parse; the parsed tree stays owned by the
+/// parser until `dom_stream_free` or `dom_stream_take`.
+pub struct JsonDomStreamResult {
+  ok: bool,
+  code: i32,
+  offset: i64,
+}
+
+fn dom_zero_i32_64() -> i32[64] {
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+fn dom_zero_str_64() -> str[64] {
+  return ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+}
+
+fn dom_zero_slots() -> JsonDomChunkSlot[8] {
+  return [JsonDomChunkSlot::Empty, JsonDomChunkSlot::Empty, JsonDomChunkSlot::Empty, JsonDomChunkSlot::Empty, JsonDomChunkSlot::Empty, JsonDomChunkSlot::Empty, JsonDomChunkSlot::Empty, JsonDomChunkSlot::Empty];
+}
+
+fn dom_chunk_new(base: i32) -> Box[JsonDomChunk] {
+  return box(JsonDomChunk(base, dom_zero_i32_64(), dom_zero_str_64(),
+                          dom_zero_str_64(), dom_zero_i32_64(),
+                          dom_zero_i32_64(), dom_zero_i32_64(),
+                          dom_zero_i32_64(), dom_zero_i32_64()));
+}
+
+fn dom_chunk_at(s: view JsonDomState, ci: i32) -> Box[JsonDomChunk] {
+  match s.chunks[ci] {
+    JsonDomChunkSlot::Full(c) => { return c; },
+    JsonDomChunkSlot::Empty => {
+      assert(false);
+      return dom_chunk_new(0);
+    },
+  }
+  assert(false);
+  return dom_chunk_new(0);
+}
+
+fn dom_find_chunk(s: view JsonDomState, idx: i32) -> Box[JsonDomChunk] {
+  return dom_chunk_at(s, idx / DOM_CHUNK_NODES);
+}
+
+fn dom_chunks_free(s: view mut JsonDomState) {
+  i32 i = 0;
+  while i < 8 {
+    JsonDomChunkSlot slot = (*s).chunks[i];
+    match slot {
+      JsonDomChunkSlot::Full(c) => { box_free(c); },
+      JsonDomChunkSlot::Empty => { },
+    }
+    (*s).chunks[i] = JsonDomChunkSlot::Empty;
+    i = i + 1;
+  }
+}
+
+fn dom_new_empty() -> JsonDom {
+  JsonDomChunkSlot[8] slots = dom_zero_slots();
+  slots[0] = JsonDomChunkSlot::Full(dom_chunk_new(0));
+  return JsonDom(box(JsonDomState(slots, 0, 1, 0usize)));
+}
+
+fn dom_clear_nodes(d: view mut JsonDom) {
+  Box[JsonDomState] s = (*d).state;
+  dom_chunks_free(&mut *s);
+  (*s).chunks[0] = JsonDomChunkSlot::Full(dom_chunk_new(0));
+  (*s).node_count = 0;
+  (*s).chunk_count = 1;
+  (*s).text_bytes = 0usize;
+}
+
+/// Consume and free a DOM and all of its heap chunks.
+pub fn dom_free(d: JsonDom) {
+  Box[JsonDomState] s = d.state;
+  dom_chunks_free(&mut *s);
+  box_free(s);
+}
+
+/// Number of live nodes in the DOM (`0` for an empty/failed result).
+pub fn dom_node_count(d: view JsonDom) -> i32 {
+  Box[JsonDomState] s = (*d).state;
+  return (*s).node_count;
+}
+
+/// Total decoded string/key/number bytes stored by the DOM.
+pub fn dom_total_text_bytes(d: view JsonDom) -> usize {
+  Box[JsonDomState] s = (*d).state;
+  return (*s).text_bytes;
+}
+
+/// Number of heap chunks currently allocated for nodes.
+pub fn dom_chunk_count(d: view JsonDom) -> i32 {
+  Box[JsonDomState] s = (*d).state;
+  return (*s).chunk_count;
+}
+
+fn dom_utf8_ok(s: str) -> bool {
+  usize n = str_len(s);
+  usize i = 0usize;
+  while i < n {
+    if s[i] >= 128u8 {
+      return unicode::utf8_is_valid(s);
+    }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+// Internal allocation returns 0-based node index, or negative error marker:
+// -1 node capacity, -2 string/text size limit, -3 malformed UTF-8.
+fn dom_alloc_node(d: view mut JsonDom, kind: i32, text: str, key: str,
+                  b: i32, depth: i32) -> i32 {
+  Box[JsonDomState] s = (*d).state;
+  i32 idx = (*s).node_count;
+  if idx >= JSON_DOM_MAX_NODES {
+    return -1;
+  }
+  usize tlen = str_len(text);
+  usize klen = str_len(key);
+  if tlen > JSON_DOM_MAX_STRING_BYTES ||
+     klen > JSON_DOM_MAX_STRING_BYTES ||
+     (*s).text_bytes + tlen + klen > JSON_DOM_MAX_TEXT_BYTES {
+    return -2;
+  }
+  if !dom_utf8_ok(text) || !dom_utf8_ok(key) {
+    return -3;
+  }
+  if idx >= (*s).chunk_count * DOM_CHUNK_NODES {
+    i32 ci = (*s).chunk_count;
+    i32 base = ci * DOM_CHUNK_NODES;
+    (*s).chunks[ci] = JsonDomChunkSlot::Full(dom_chunk_new(base));
+    (*s).chunk_count = ci + 1;
+  }
+  Box[JsonDomChunk] c = dom_find_chunk(&*s, idx);
+  i32 slot = idx - (*c).base;
+  (*c).kinds[slot] = kind;
+  (*c).texts[slot] = text;
+  (*c).keys[slot] = key;
+  (*c).bools[slot] = b;
+  (*c).depths[slot] = depth;
+  (*c).first_child[slot] = 0;
+  (*c).last_child[slot] = 0;
+  (*c).next_sibling[slot] = 0;
+  (*s).node_count = idx + 1;
+  (*s).text_bytes = (*s).text_bytes + tlen + klen;
+  return idx;
+}
+
+fn dom_alloc_err(code: i32) -> i32 {
+  if code == -2 { return JSON_ERR_SIZE; }
+  if code == -3 { return JSON_ERR_UTF8; }
+  return JSON_ERR_CAPACITY;
+}
+
+fn dom_kind_code(d: view JsonDom, node: i32) -> i32 {
+  Box[JsonDomState] s = (*d).state;
+  Box[JsonDomChunk] c = dom_find_chunk(&*s, node);
+  return (*c).kinds[node - (*c).base];
+}
+
+fn dom_node_text(d: view JsonDom, node: i32) -> str {
+  Box[JsonDomState] s = (*d).state;
+  Box[JsonDomChunk] c = dom_find_chunk(&*s, node);
+  return (*c).texts[node - (*c).base];
+}
+
+fn dom_node_key(d: view JsonDom, node: i32) -> str {
+  Box[JsonDomState] s = (*d).state;
+  Box[JsonDomChunk] c = dom_find_chunk(&*s, node);
+  return (*c).keys[node - (*c).base];
+}
+
+fn dom_node_bool(d: view JsonDom, node: i32) -> i32 {
+  Box[JsonDomState] s = (*d).state;
+  Box[JsonDomChunk] c = dom_find_chunk(&*s, node);
+  return (*c).bools[node - (*c).base];
+}
+
+fn dom_node_depth(d: view JsonDom, node: i32) -> i32 {
+  Box[JsonDomState] s = (*d).state;
+  Box[JsonDomChunk] c = dom_find_chunk(&*s, node);
+  return (*c).depths[node - (*c).base];
+}
+
+fn dom_node_first(d: view JsonDom, node: i32) -> i32 {
+  Box[JsonDomState] s = (*d).state;
+  Box[JsonDomChunk] c = dom_find_chunk(&*s, node);
+  return (*c).first_child[node - (*c).base];
+}
+
+fn dom_node_last(d: view JsonDom, node: i32) -> i32 {
+  Box[JsonDomState] s = (*d).state;
+  Box[JsonDomChunk] c = dom_find_chunk(&*s, node);
+  return (*c).last_child[node - (*c).base];
+}
+
+fn dom_node_next(d: view JsonDom, node: i32) -> i32 {
+  Box[JsonDomState] s = (*d).state;
+  Box[JsonDomChunk] c = dom_find_chunk(&*s, node);
+  return (*c).next_sibling[node - (*c).base];
+}
+
+fn dom_link_child(d: view mut JsonDom, parent: i32, child: i32) {
+  Box[JsonDomState] s = (*d).state;
+  Box[JsonDomChunk] pc = dom_find_chunk(&*s, parent);
+  i32 pslot = parent - (*pc).base;
+  Box[JsonDomChunk] cc = dom_find_chunk(&*s, child);
+  i32 cslot = child - (*cc).base;
+  (*cc).next_sibling[cslot] = 0;
+  if (*pc).first_child[pslot] == 0 {
+    (*pc).first_child[pslot] = child + 1;
+  } else {
+    i32 last = (*pc).last_child[pslot] - 1;
+    Box[JsonDomChunk] lc = dom_find_chunk(&*s, last);
+    (*lc).next_sibling[last - (*lc).base] = child + 1;
+  }
+  (*pc).last_child[pslot] = child + 1;
+}
+
+fn dom_has_key(d: view JsonDom, parent: i32, key: str) -> bool {
+  i32 link = dom_node_first(d, parent);
+  i32 steps = 0;
+  i32 count = dom_node_count(d);
+  while link != 0 && steps < count {
+    i32 child = link - 1;
+    if dom_node_key(d, child) == key {
+      return true;
+    }
+    link = dom_node_next(d, child);
+    steps = steps + 1;
+  }
+  return false;
+}
+
+/// Empty `null` root DOM.
+pub fn dom_new_null() -> JsonDom {
+  JsonDom d = dom_new_empty();
+  i32 node = dom_alloc_node(&mut d, K_NULL, "", "", 0, 0);
+  assert(node == 0);
+  return d;
+}
+
+/// Boolean root DOM.
+pub fn dom_new_bool(b: bool) -> JsonDom {
+  JsonDom d = dom_new_empty();
+  i32 v = 0;
+  if b { v = 1; }
+  i32 node = dom_alloc_node(&mut d, K_BOOL, "", "", v, 0);
+  assert(node == 0);
+  return d;
+}
+
+/// String root DOM from decoded UTF-8 bytes; fails with `JSON_ERR_UTF8` or
+/// `JSON_ERR_SIZE` and returns an empty zero-node DOM on failure.
+pub fn dom_new_string(s: str) -> JsonDomResult {
+  JsonDom d = dom_new_empty();
+  i32 node = dom_alloc_node(&mut d, K_STRING, s, "", 0, 0);
+  if node < 0 {
+    return JsonDomResult(false, dom_alloc_err(node), 0, d);
+  }
+  return JsonDomResult(true, JSON_OK, 0, d);
+}
+
+/// Number root DOM from an exact validated JSON number token; malformed tokens
+/// fail with `JSON_ERR_NUMBER` and return an empty zero-node DOM.
+pub fn dom_new_number(raw: str) -> JsonDomResult {
+  JsonDom d = dom_new_empty();
+  i32 n = str_len(raw) as i32;
+  i32 end = scan_number(raw, 0);
+  if end < 0 || end != n {
+    return JsonDomResult(false, JSON_ERR_NUMBER, 0, d);
+  }
+  i32 node = dom_alloc_node(&mut d, K_NUMBER, raw, "", 0, 0);
+  if node < 0 {
+    return JsonDomResult(false, dom_alloc_err(node), 0, d);
+  }
+  return JsonDomResult(true, JSON_OK, 0, d);
+}
+
+/// Empty array root DOM.
+pub fn dom_new_array() -> JsonDom {
+  JsonDom d = dom_new_empty();
+  i32 node = dom_alloc_node(&mut d, K_ARRAY, "", "", 0, 0);
+  assert(node == 0);
+  return d;
+}
+
+/// Empty object root DOM.
+pub fn dom_new_object() -> JsonDom {
+  JsonDom d = dom_new_empty();
+  i32 node = dom_alloc_node(&mut d, K_OBJECT, "", "", 0, 0);
+  assert(node == 0);
+  return d;
+}
+
+/// Append a node child under `parent` after validating kind/depth/size/key.
+fn dom_add_child(d: view mut JsonDom, parent: i32, expect_kind: i32,
+                 kind: i32, text: str, key: str, b: i32) -> JsonNodeResult {
+  i32 count = dom_node_count(d);
+  if parent < 0 || parent >= count {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  if dom_kind_code(d, parent) != expect_kind {
+    return JsonNodeResult(false, JSON_ERR_TYPE, -1);
+  }
+  i32 child_depth = dom_node_depth(d, parent) + 1;
+  if (kind == K_ARRAY || kind == K_OBJECT) &&
+     child_depth >= JSON_DOM_MAX_DEPTH {
+    return JsonNodeResult(false, JSON_ERR_DEPTH, -1);
+  }
+  if expect_kind == K_OBJECT && dom_has_key(d, parent, key) {
+    return JsonNodeResult(false, JSON_ERR_DUPLICATE_KEY, -1);
+  }
+  i32 child = dom_alloc_node(d, kind, text, key, b, child_depth);
+  if child < 0 {
+    return JsonNodeResult(false, dom_alloc_err(child), -1);
+  }
+  dom_link_child(d, parent, child);
+  return JsonNodeResult(true, JSON_OK, child);
+}
+
+/// Append `null` to an array node.
+pub fn dom_array_append_null(d: view mut JsonDom, parent: i32) -> JsonNodeResult {
+  return dom_add_child(d, parent, K_ARRAY, K_NULL, "", "", 0);
+}
+
+/// Append a boolean to an array node.
+pub fn dom_array_append_bool(d: view mut JsonDom, parent: i32,
+                             value: bool) -> JsonNodeResult {
+  i32 b = 0;
+  if value { b = 1; }
+  return dom_add_child(d, parent, K_ARRAY, K_BOOL, "", "", b);
+}
+
+/// Append a validated number token to an array node.
+pub fn dom_array_append_number(d: view mut JsonDom, parent: i32,
+                               raw: str) -> JsonNodeResult {
+  i32 n = str_len(raw) as i32;
+  i32 end = scan_number(raw, 0);
+  if end < 0 || end != n {
+    return JsonNodeResult(false, JSON_ERR_NUMBER, -1);
+  }
+  return dom_add_child(d, parent, K_ARRAY, K_NUMBER, raw, "", 0);
+}
+
+/// Append a decoded UTF-8 string to an array node.
+pub fn dom_array_append_string(d: view mut JsonDom, parent: i32,
+                               value: str) -> JsonNodeResult {
+  return dom_add_child(d, parent, K_ARRAY, K_STRING, value, "", 0);
+}
+
+/// Append a nested empty array to an array node.
+pub fn dom_array_append_array(d: view mut JsonDom,
+                              parent: i32) -> JsonNodeResult {
+  return dom_add_child(d, parent, K_ARRAY, K_ARRAY, "", "", 0);
+}
+
+/// Append a nested empty object to an array node.
+pub fn dom_array_append_object(d: view mut JsonDom,
+                               parent: i32) -> JsonNodeResult {
+  return dom_add_child(d, parent, K_ARRAY, K_OBJECT, "", "", 0);
+}
+
+/// Insert a `null` member under decoded UTF-8 `key` in an object node.
+pub fn dom_object_put_null(d: view mut JsonDom, parent: i32,
+                           key: str) -> JsonNodeResult {
+  return dom_add_child(d, parent, K_OBJECT, K_NULL, "", key, 0);
+}
+
+/// Insert a boolean member under `key` in an object node.
+pub fn dom_object_put_bool(d: view mut JsonDom, parent: i32, key: str,
+                           value: bool) -> JsonNodeResult {
+  i32 b = 0;
+  if value { b = 1; }
+  return dom_add_child(d, parent, K_OBJECT, K_BOOL, "", key, b);
+}
+
+/// Insert a validated number token member under `key` in an object node.
+pub fn dom_object_put_number(d: view mut JsonDom, parent: i32, key: str,
+                             raw: str) -> JsonNodeResult {
+  i32 n = str_len(raw) as i32;
+  i32 end = scan_number(raw, 0);
+  if end < 0 || end != n {
+    return JsonNodeResult(false, JSON_ERR_NUMBER, -1);
+  }
+  return dom_add_child(d, parent, K_OBJECT, K_NUMBER, raw, key, 0);
+}
+
+/// Insert a decoded UTF-8 string member under `key` in an object node.
+pub fn dom_object_put_string(d: view mut JsonDom, parent: i32, key: str,
+                             value: str) -> JsonNodeResult {
+  return dom_add_child(d, parent, K_OBJECT, K_STRING, value, key, 0);
+}
+
+/// Insert a nested empty array member under `key` in an object node.
+pub fn dom_object_put_array(d: view mut JsonDom, parent: i32,
+                            key: str) -> JsonNodeResult {
+  return dom_add_child(d, parent, K_OBJECT, K_ARRAY, "", key, 0);
+}
+
+/// Insert a nested empty object member under `key` in an object node.
+pub fn dom_object_put_object(d: view mut JsonDom, parent: i32,
+                             key: str) -> JsonNodeResult {
+  return dom_add_child(d, parent, K_OBJECT, K_OBJECT, "", key, 0);
+}
+
+// ---- DOM parsing ---------------------------------------------------------
+
+struct DomParseState {
+  src: str,
+  n: i32,
+  pos: i32,
+  code: i32,
+  offset: i32,
+}
+
+fn dom_parse_fail(p: view mut DomParseState, code: i32,
+                  offset: i32) -> i32 {
+  if (*p).code == JSON_OK {
+    (*p).code = code;
+    (*p).offset = offset;
+  }
+  return -1;
+}
+
+fn dom_parse_array(p: view mut DomParseState, d: view mut JsonDom,
+                   start: i32, depth: i32, key: str) -> i32 {
+  if depth >= JSON_DOM_MAX_DEPTH {
+    return dom_parse_fail(p, JSON_ERR_DEPTH, start);
+  }
+  str s = (*p).src;
+  i32 n = (*p).n;
+  i32 node = dom_alloc_node(d, K_ARRAY, "", key, 0, depth);
+  if node < 0 {
+    return dom_parse_fail(p, dom_alloc_err(node), start);
+  }
+  i32 pos = ast_skip_ws(s, start + 1);
+  if pos >= n {
+    return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+  }
+  if s[pos as usize] == 93u8 {
+    (*p).pos = pos + 1;
+    return node;
+  }
+  while true {
+    (*p).pos = pos;
+    i32 child = dom_parse_value(p, d, depth + 1, "");
+    if child < 0 {
+      return -1;
+    }
+    dom_link_child(d, node, child);
+    pos = ast_skip_ws(s, (*p).pos);
+    if pos >= n {
+      return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    if s[pos as usize] == 44u8 {
+      pos = ast_skip_ws(s, pos + 1);
+      if pos >= n {
+        return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+      }
+      continue;
+    }
+    if s[pos as usize] == 93u8 {
+      (*p).pos = pos + 1;
+      return node;
+    }
+    return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+  }
+  return -1;
+}
+
+fn dom_parse_object(p: view mut DomParseState, d: view mut JsonDom,
+                    start: i32, depth: i32, key: str) -> i32 {
+  if depth >= JSON_DOM_MAX_DEPTH {
+    return dom_parse_fail(p, JSON_ERR_DEPTH, start);
+  }
+  str s = (*p).src;
+  i32 n = (*p).n;
+  i32 node = dom_alloc_node(d, K_OBJECT, "", key, 0, depth);
+  if node < 0 {
+    return dom_parse_fail(p, dom_alloc_err(node), start);
+  }
+  i32 pos = ast_skip_ws(s, start + 1);
+  if pos >= n {
+    return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+  }
+  if s[pos as usize] == 125u8 {
+    (*p).pos = pos + 1;
+    return node;
+  }
+  while true {
+    pos = ast_skip_ws(s, pos);
+    if pos >= n || s[pos as usize] != 34u8 {
+      return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    i32 key_start = pos;
+    i32 key_end = scan_string(s, key_start);
+    if key_end < 0 {
+      return dom_parse_fail(p, JSON_ERR_STRING, key_start);
+    }
+    str key_token = text::substr(s, key_start as usize, key_end as usize);
+    DecodedString kd = decode_string(key_token);
+    if !kd.ok {
+      return dom_parse_fail(p, JSON_ERR_STRING, key_start);
+    }
+    if !unicode::utf8_is_valid(kd.text) {
+      return dom_parse_fail(p, JSON_ERR_UTF8, key_start);
+    }
+    if str_len(kd.text) > JSON_DOM_MAX_STRING_BYTES {
+      return dom_parse_fail(p, JSON_ERR_SIZE, key_start);
+    }
+    pos = ast_skip_ws(s, key_end);
+    if pos >= n || s[pos as usize] != 58u8 {
+      return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    (*p).pos = pos + 1;
+    i32 child = dom_parse_value(p, d, depth + 1, kd.text);
+    if child < 0 {
+      return -1;
+    }
+    if dom_has_key(d, node, kd.text) {
+      return dom_parse_fail(p, JSON_ERR_DUPLICATE_KEY, key_start);
+    }
+    dom_link_child(d, node, child);
+    pos = ast_skip_ws(s, (*p).pos);
+    if pos >= n {
+      return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    if s[pos as usize] == 44u8 {
+      pos = pos + 1;
+      continue;
+    }
+    if s[pos as usize] == 125u8 {
+      (*p).pos = pos + 1;
+      return node;
+    }
+    return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+  }
+  return -1;
+}
+
+fn dom_parse_value(p: view mut DomParseState, d: view mut JsonDom,
+                   depth: i32, key: str) -> i32 {
+  str s = (*p).src;
+  i32 n = (*p).n;
+  i32 pos = ast_skip_ws(s, (*p).pos);
+  if pos >= n {
+    return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+  }
+  u8 c = s[pos as usize];
+  if c == 34u8 {
+    i32 end = scan_string(s, pos);
+    if end < 0 {
+      return dom_parse_fail(p, JSON_ERR_STRING, pos);
+    }
+    str token = text::substr(s, pos as usize, end as usize);
+    DecodedString dec = decode_string(token);
+    if !dec.ok {
+      return dom_parse_fail(p, JSON_ERR_STRING, pos);
+    }
+    i32 node = dom_alloc_node(d, K_STRING, dec.text, key, 0, depth);
+    if node < 0 {
+      return dom_parse_fail(p, dom_alloc_err(node), pos);
+    }
+    (*p).pos = end;
+    return node;
+  }
+  if c == 123u8 {
+    return dom_parse_object(p, d, pos, depth, key);
+  }
+  if c == 91u8 {
+    return dom_parse_array(p, d, pos, depth, key);
+  }
+  if c == 116u8 {
+    i32 end = match_word(s, pos, "true");
+    if end < 0 {
+      return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    i32 node = dom_alloc_node(d, K_BOOL, "", key, 1, depth);
+    if node < 0 {
+      return dom_parse_fail(p, dom_alloc_err(node), pos);
+    }
+    (*p).pos = end;
+    return node;
+  }
+  if c == 102u8 {
+    i32 end = match_word(s, pos, "false");
+    if end < 0 {
+      return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    i32 node = dom_alloc_node(d, K_BOOL, "", key, 0, depth);
+    if node < 0 {
+      return dom_parse_fail(p, dom_alloc_err(node), pos);
+    }
+    (*p).pos = end;
+    return node;
+  }
+  if c == 110u8 {
+    i32 end = match_word(s, pos, "null");
+    if end < 0 {
+      return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+    }
+    i32 node = dom_alloc_node(d, K_NULL, "", key, 0, depth);
+    if node < 0 {
+      return dom_parse_fail(p, dom_alloc_err(node), pos);
+    }
+    (*p).pos = end;
+    return node;
+  }
+  if c == 45u8 || (c >= 48u8 && c <= 57u8) {
+    i32 end = scan_number(s, pos);
+    if end < 0 {
+      return dom_parse_fail(p, JSON_ERR_NUMBER, pos);
+    }
+    str raw = text::substr(s, pos as usize, end as usize);
+    i32 node = dom_alloc_node(d, K_NUMBER, raw, key, 0, depth);
+    if node < 0 {
+      return dom_parse_fail(p, dom_alloc_err(node), pos);
+    }
+    (*p).pos = end;
+    return node;
+  }
+  return dom_parse_fail(p, JSON_ERR_SYNTAX, pos);
+}
+
+/// Parse one JSON document into a growable DOM. Enforces
+/// `JSON_DOM_MAX_INPUT`, `JSON_DOM_MAX_NODES`, `JSON_DOM_MAX_DEPTH`,
+/// per-string and total text-byte limits, duplicate-key rejection (after
+/// string decoding), strict UTF-8 in decoded strings/keys, and exact number
+/// token validation with deterministic codes/offsets.
+pub fn dom_parse(s: str) -> JsonDomResult {
+  usize len = str_len(s);
+  JsonDom d = dom_new_empty();
+  if len > JSON_DOM_MAX_INPUT {
+    return JsonDomResult(false, JSON_ERR_INPUT_LIMIT,
+                         JSON_DOM_MAX_INPUT as i32, d);
+  }
+  DomParseState st = DomParseState(s, len as i32, 0, JSON_OK, 0);
+  view mut DomParseState ps = &mut st;
+  i32 root = dom_parse_value(ps, &mut d, 0, "");
+  if root >= 0 {
+    i32 end = ast_skip_ws(s, (*ps).pos);
+    if end != (len as i32) {
+      dom_parse_fail(ps, JSON_ERR_TRAILING, end);
+      root = -1;
+    } else {
+      (*ps).pos = end;
+    }
+  }
+  if root < 0 {
+    i32 code = (*ps).code;
+    i32 off = (*ps).offset;
+    dom_clear_nodes(&mut d);
+    return JsonDomResult(false, code, off, d);
+  }
+  return JsonDomResult(true, JSON_OK, (*ps).pos, d);
+}
+
+// ---- Growable DOM validation, accessors, serialization, equality ---------
+
+fn dom_validate_node(d: view JsonDom, node: i32, depth: i32) -> i32 {
+  i32 count = dom_node_count(d);
+  if node < 0 || node >= count || depth > JSON_DOM_MAX_DEPTH {
+    return -1;
+  }
+  i32 k = dom_kind_code(d, node);
+  if k < K_NULL || k > K_OBJECT {
+    return -1;
+  }
+  i32 first = dom_node_first(d, node);
+  i32 last = dom_node_last(d, node);
+  if k == K_ARRAY || k == K_OBJECT {
+    if depth >= JSON_DOM_MAX_DEPTH {
+      return -1;
+    }
+    if (first == 0) != (last == 0) {
+      return -1;
+    }
+    i32 link = first;
+    i32 final = 0;
+    i32 steps = 0;
+    i32 total = 1;
+    while link != 0 {
+      if steps >= count {
+        return -1;
+      }
+      i32 child = link - 1;
+      if child < 0 || child >= count {
+        return -1;
+      }
+      i32 sub = dom_validate_node(d, child, depth + 1);
+      if sub < 0 {
+        return -1;
+      }
+      total = total + sub;
+      if total > count {
+        return -1;
+      }
+      final = link;
+      link = dom_node_next(d, child);
+      steps = steps + 1;
+    }
+    if last != 0 && final != last {
+      return -1;
+    }
+    return total;
+  }
+  if first != 0 || last != 0 {
+    return -1;
+  }
+  return 1;
+}
+
+/// Structural validity check: exactly one reachable tree of `node_count`
+/// nodes rooted at 0, acyclic sibling chains, valid kinds, and depth within
+/// `JSON_DOM_MAX_DEPTH`.
+pub fn dom_is_valid(d: view JsonDom) -> bool {
+  i32 count = dom_node_count(d);
+  if count <= 0 || count > JSON_DOM_MAX_NODES {
+    return false;
+  }
+  if dom_node_next(d, 0) != 0 {
+    return false;
+  }
+  return dom_validate_node(d, 0, 0) == count;
+}
+
+/// Kind of `node`; `JsonKind::Invalid` when out of range.
+pub fn dom_kind_at(d: view JsonDom, node: i32) -> JsonKind {
+  if node < 0 || node >= dom_node_count(d) {
+    return JsonKind::Invalid;
+  }
+  return kind_from_code(dom_kind_code(d, node));
+}
+
+/// Kind of the root node (`Invalid` on an empty DOM).
+pub fn dom_root_kind(d: view JsonDom) -> JsonKind {
+  return dom_kind_at(d, 0);
+}
+
+/// Decoded object member key attached to `node` (`""` when out of range).
+pub fn dom_key_at(d: view JsonDom, node: i32) -> str {
+  if node < 0 || node >= dom_node_count(d) {
+    return "";
+  }
+  return dom_node_key(d, node);
+}
+
+/// Number of direct children (`0` for scalars/out-of-range nodes).
+pub fn dom_child_count(d: view JsonDom, node: i32) -> i32 {
+  i32 count = dom_node_count(d);
+  if node < 0 || node >= count {
+    return 0;
+  }
+  i32 k = dom_kind_code(d, node);
+  if k != K_ARRAY && k != K_OBJECT {
+    return 0;
+  }
+  i32 n = 0;
+  i32 link = dom_node_first(d, node);
+  while link != 0 && n < count {
+    n = n + 1;
+    link = dom_node_next(d, link - 1);
+  }
+  if link != 0 {
+    return 0;
+  }
+  return n;
+}
+
+/// Node index of child `index` in document order, or `-1`. Checked lookups
+/// are available through `dom_get_child`/`dom_array_element`/
+/// `dom_object_field` returning explicit `JsonNodeResult` codes.
+pub fn dom_child_at(d: view JsonDom, node: i32, index: i32) -> i32 {
+  i32 count = dom_node_count(d);
+  if index < 0 || node < 0 || node >= count {
+    return -1;
+  }
+  i32 k = dom_kind_code(d, node);
+  if k != K_ARRAY && k != K_OBJECT {
+    return -1;
+  }
+  i32 i = 0;
+  i32 link = dom_node_first(d, node);
+  i32 steps = 0;
+  while link != 0 && steps < count {
+    i32 child = link - 1;
+    if i == index {
+      return child;
+    }
+    link = dom_node_next(d, child);
+    i = i + 1;
+    steps = steps + 1;
+  }
+  return -1;
+}
+
+/// Checked document-order child lookup; out-of-range node/index is
+/// `JSON_ERR_RANGE`, scalar parent is `JSON_ERR_TYPE`.
+pub fn dom_get_child(d: view JsonDom, node: i32, index: i32) -> JsonNodeResult {
+  if node < 0 || node >= dom_node_count(d) {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  i32 k = dom_kind_code(d, node);
+  if k != K_ARRAY && k != K_OBJECT {
+    return JsonNodeResult(false, JSON_ERR_TYPE, -1);
+  }
+  if index < 0 {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  i32 child = dom_child_at(d, node, index);
+  if child < 0 {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  return JsonNodeResult(true, JSON_OK, child);
+}
+
+/// Checked object-kind check for `node`.
+pub fn dom_extract_object(d: view JsonDom, node: i32) -> JsonNodeResult {
+  if node < 0 || node >= dom_node_count(d) {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  if dom_kind_code(d, node) != K_OBJECT {
+    return JsonNodeResult(false, JSON_ERR_TYPE, -1);
+  }
+  return JsonNodeResult(true, JSON_OK, node);
+}
+
+/// Checked array-kind check for `node`.
+pub fn dom_extract_array(d: view JsonDom, node: i32) -> JsonNodeResult {
+  if node < 0 || node >= dom_node_count(d) {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  if dom_kind_code(d, node) != K_ARRAY {
+    return JsonNodeResult(false, JSON_ERR_TYPE, -1);
+  }
+  return JsonNodeResult(true, JSON_OK, node);
+}
+
+/// Checked object member lookup; absent key is `JSON_ERR_MISSING`, wrong
+/// parent kind is `JSON_ERR_TYPE`, out-of-range node is `JSON_ERR_RANGE`.
+pub fn dom_object_field(d: view JsonDom, node: i32,
+                        key: str) -> JsonNodeResult {
+  if node < 0 || node >= dom_node_count(d) {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  if dom_kind_code(d, node) != K_OBJECT {
+    return JsonNodeResult(false, JSON_ERR_TYPE, -1);
+  }
+  i32 count = dom_node_count(d);
+  i32 link = dom_node_first(d, node);
+  i32 steps = 0;
+  while link != 0 && steps < count {
+    i32 child = link - 1;
+    if dom_node_key(d, child) == key {
+      return JsonNodeResult(true, JSON_OK, child);
+    }
+    link = dom_node_next(d, child);
+    steps = steps + 1;
+  }
+  if link != 0 {
+    return JsonNodeResult(false, JSON_ERR_SYNTAX, -1);
+  }
+  return JsonNodeResult(false, JSON_ERR_MISSING, -1);
+}
+
+/// True when `node` is an object containing decoded member `key`.
+pub fn dom_object_has(d: view JsonDom, node: i32, key: str) -> bool {
+  return dom_object_field(d, node, key).ok;
+}
+
+/// Checked array element lookup; negative/out-of-range index is
+/// `JSON_ERR_RANGE`, wrong parent kind is `JSON_ERR_TYPE`.
+pub fn dom_array_element(d: view JsonDom, node: i32,
+                         index: i32) -> JsonNodeResult {
+  if node < 0 || node >= dom_node_count(d) {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  if dom_kind_code(d, node) != K_ARRAY {
+    return JsonNodeResult(false, JSON_ERR_TYPE, -1);
+  }
+  if index < 0 {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  i32 child = dom_child_at(d, node, index);
+  if child < 0 {
+    return JsonNodeResult(false, JSON_ERR_RANGE, -1);
+  }
+  return JsonNodeResult(true, JSON_OK, child);
+}
+
+/// Checked string extraction with decoded payload.
+pub fn dom_extract_string(d: view JsonDom, node: i32) -> JsonStringResult {
+  if node < 0 || node >= dom_node_count(d) {
+    return JsonStringResult(false, JSON_ERR_RANGE, "");
+  }
+  if dom_kind_code(d, node) != K_STRING {
+    return JsonStringResult(false, JSON_ERR_TYPE, "");
+  }
+  return JsonStringResult(true, JSON_OK, dom_node_text(d, node));
+}
+
+/// Checked boolean extraction.
+pub fn dom_extract_bool(d: view JsonDom, node: i32) -> JsonBoolResult {
+  if node < 0 || node >= dom_node_count(d) {
+    return JsonBoolResult(false, JSON_ERR_RANGE, false);
+  }
+  if dom_kind_code(d, node) != K_BOOL {
+    return JsonBoolResult(false, JSON_ERR_TYPE, false);
+  }
+  return JsonBoolResult(true, JSON_OK, dom_node_bool(d, node) != 0);
+}
+
+/// Checked null extraction.
+pub fn dom_extract_null(d: view JsonDom, node: i32) -> JsonStatus {
+  if node < 0 || node >= dom_node_count(d) {
+    return JsonStatus(false, JSON_ERR_RANGE);
+  }
+  if dom_kind_code(d, node) != K_NULL {
+    return JsonStatus(false, JSON_ERR_TYPE);
+  }
+  return JsonStatus(true, JSON_OK);
+}
+
+/// Checked signed 64-bit integer extraction from a DOM number node.
+pub fn dom_extract_i64(d: view JsonDom, node: i32) -> JsonI64Result {
+  if node < 0 || node >= dom_node_count(d) {
+    return JsonI64Result(false, JSON_ERR_RANGE, 0i64);
+  }
+  if dom_kind_code(d, node) != K_NUMBER {
+    return JsonI64Result(false, JSON_ERR_TYPE, 0i64);
+  }
+  return json_i64_from_token(dom_node_text(d, node));
+}
+
+/// Checked unsigned 64-bit integer extraction from a DOM number node.
+pub fn dom_extract_u64(d: view JsonDom, node: i32) -> JsonU64Result {
+  if node < 0 || node >= dom_node_count(d) {
+    return JsonU64Result(false, JSON_ERR_RANGE, 0u64);
+  }
+  if dom_kind_code(d, node) != K_NUMBER {
+    return JsonU64Result(false, JSON_ERR_TYPE, 0u64);
+  }
+  return json_u64_from_token(dom_node_text(d, node));
+}
+
+fn dom_write_node(d: view JsonDom, node: i32, is_pretty: bool, width: i32,
+                  depth: i32) -> str {
+  i32 k = dom_kind_code(d, node);
+  if k == K_NULL {
+    return "null";
+  }
+  if k == K_BOOL {
+    if dom_node_bool(d, node) != 0 {
+      return "true";
+    }
+    return "false";
+  }
+  if k == K_NUMBER {
+    return dom_node_text(d, node);
+  }
+  if k == K_STRING {
+    return quote(dom_node_text(d, node));
+  }
+  if k == K_ARRAY {
+    i32 link = dom_node_first(d, node);
+    if link == 0 {
+      return "[]";
+    }
+    str out = "[";
+    i32 idx = 0;
+    while link != 0 {
+      i32 child = link - 1;
+      if idx > 0 {
+        out = str_concat(out, ",");
+      }
+      if is_pretty {
+        out = str_concat(out, "\n");
+        out = str_concat(out, pretty_indent(depth + 1, width));
+      }
+      out = str_concat(out, dom_write_node(d, child, is_pretty, width,
+                                           depth + 1));
+      link = dom_node_next(d, child);
+      idx = idx + 1;
+    }
+    if is_pretty {
+      out = str_concat(out, "\n");
+      out = str_concat(out, pretty_indent(depth, width));
+    }
+    return str_concat(out, "]");
+  }
+  if k == K_OBJECT {
+    i32 link = dom_node_first(d, node);
+    if link == 0 {
+      return "{}";
+    }
+    str out = "{";
+    i32 idx = 0;
+    while link != 0 {
+      i32 child = link - 1;
+      if idx > 0 {
+        out = str_concat(out, ",");
+      }
+      if is_pretty {
+        out = str_concat(out, "\n");
+        out = str_concat(out, pretty_indent(depth + 1, width));
+      }
+      out = str_concat(out, quote(dom_node_key(d, child)));
+      if is_pretty {
+        out = str_concat(out, ": ");
+      } else {
+        out = str_concat(out, ":");
+      }
+      out = str_concat(out, dom_write_node(d, child, is_pretty, width,
+                                           depth + 1));
+      link = dom_node_next(d, child);
+      idx = idx + 1;
+    }
+    if is_pretty {
+      out = str_concat(out, "\n");
+      out = str_concat(out, pretty_indent(depth, width));
+    }
+    return str_concat(out, "}");
+  }
+  return "";
+}
+
+/// Serialize a valid DOM as compact JSON (decoded strings/keys re-escaped via
+/// `quote`, number tokens preserved verbatim, document order). Invalid/empty
+/// DOMs serialize to `""`.
+pub fn dom_write_compact(d: view JsonDom) -> str {
+  if !dom_is_valid(d) {
+    return "";
+  }
+  return dom_write_node(d, 0, false, 0, 0);
+}
+
+/// Serialize a valid DOM with pretty indentation (`0..=8`, clamped like
+/// `write_pretty`). Invalid/empty DOMs serialize to `""`.
+pub fn dom_write_pretty(d: view JsonDom, indent: i32) -> str {
+  if !dom_is_valid(d) {
+    return "";
+  }
+  i32 width = indent;
+  if width < 0 { width = 0; }
+  if width > 8 { width = 8; }
+  return dom_write_node(d, 0, true, width, 0);
+}
+
+fn dom_node_equal(a: view JsonDom, na: i32, b: view JsonDom, nb: i32,
+                  depth: i32) -> bool {
+  if depth > JSON_DOM_MAX_DEPTH {
+    return false;
+  }
+  if dom_kind_code(a, na) != dom_kind_code(b, nb) {
+    return false;
+  }
+  if dom_node_key(a, na) != dom_node_key(b, nb) {
+    return false;
+  }
+  i32 ka = dom_kind_code(a, na);
+  if ka == K_NULL {
+    return true;
+  }
+  if ka == K_BOOL {
+    return dom_node_bool(a, na) == dom_node_bool(b, nb);
+  }
+  if ka == K_NUMBER || ka == K_STRING {
+    return dom_node_text(a, na) == dom_node_text(b, nb);
+  }
+  if ka == K_ARRAY || ka == K_OBJECT {
+    i32 la = dom_node_first(a, na);
+    i32 lb = dom_node_first(b, nb);
+    while la != 0 || lb != 0 {
+      if la == 0 || lb == 0 {
+        return false;
+      }
+      i32 ca = la - 1;
+      i32 cb = lb - 1;
+      if !dom_node_equal(a, ca, b, cb, depth + 1) {
+        return false;
+      }
+      la = dom_node_next(a, ca);
+      lb = dom_node_next(b, cb);
+    }
+    return true;
+  }
+  return false;
+}
+
+/// Deterministic structural equality over valid DOMs: exact kinds, decoded
+/// string/key bytes, exact number-token spellings, and document-order
+/// children. Invalid/empty DOMs compare false.
+pub fn dom_equal(a: view JsonDom, b: view JsonDom) -> bool {
+  if !dom_is_valid(a) || !dom_is_valid(b) {
+    return false;
+  }
+  if dom_node_count(a) != dom_node_count(b) {
+    return false;
+  }
+  return dom_node_equal(a, 0, b, 0, 0);
+}
+
+// ---- Canonical tree/DOM emission into JsonWriter -------------------------
+
+fn tree_emit_node(p: view mut JsonWriter, t: view JsonTree,
+                  node: i32) -> bool {
+  i32 k = (*t).kinds[node];
+  if k == K_NULL {
+    return writer_null(p).ok;
+  }
+  if k == K_BOOL {
+    return writer_bool(p, (*t).bools[node] != 0).ok;
+  }
+  if k == K_NUMBER {
+    return writer_number(p, (*t).texts[node]).ok;
+  }
+  if k == K_STRING {
+    return writer_string(p, (*t).texts[node]).ok;
+  }
+  if k == K_ARRAY {
+    if !writer_begin_array(p).ok { return false; }
+    i32 link = (*t).first_child[node];
+    while link != 0 {
+      i32 child = link - 1;
+      if !tree_emit_node(p, t, child) { return false; }
+      link = (*t).next_sibling[child];
+    }
+    return writer_end_array(p).ok;
+  }
+  if k == K_OBJECT {
+    if !writer_begin_object(p).ok { return false; }
+    i32 link = (*t).first_child[node];
+    while link != 0 {
+      i32 child = link - 1;
+      if !writer_key(p, (*t).keys[child]).ok { return false; }
+      if !tree_emit_node(p, t, child) { return false; }
+      link = (*t).next_sibling[child];
+    }
+    return writer_end_object(p).ok;
+  }
+  return writer_fail(p, JSON_ERR_SYNTAX).ok;
+}
+
+/// Emit a valid bounded `JsonTree` into a streaming `JsonWriter` as canonical
+/// compact/pretty events (per the writer's mode) and finish the document.
+/// Strings/keys are escaped through `quote`, numbers keep validated token
+/// spelling, members stay in document order; an invalid/empty tree fails with
+/// `JSON_ERR_SYNTAX` and sticky writer state.
+pub fn tree_to_writer(p: view mut JsonWriter,
+                      tree: JsonTree) -> JsonWriteStatus {
+  view JsonTree tv = &tree;
+  if !tree_is_valid(tv) {
+    return writer_fail(p, JSON_ERR_SYNTAX);
+  }
+  if !tree_emit_node(p, tv, 0) {
+    return JsonWriteStatus(false, (*p).code, (*p).err_offset, "");
+  }
+  return writer_finish(p);
+}
+
+fn dom_emit_node(p: view mut JsonWriter, d: view JsonDom,
+                 node: i32) -> bool {
+  i32 k = dom_kind_code(d, node);
+  if k == K_NULL {
+    return writer_null(p).ok;
+  }
+  if k == K_BOOL {
+    return writer_bool(p, dom_node_bool(d, node) != 0).ok;
+  }
+  if k == K_NUMBER {
+    return writer_number(p, dom_node_text(d, node)).ok;
+  }
+  if k == K_STRING {
+    return writer_string(p, dom_node_text(d, node)).ok;
+  }
+  if k == K_ARRAY {
+    if !writer_begin_array(p).ok { return false; }
+    i32 link = dom_node_first(d, node);
+    while link != 0 {
+      i32 child = link - 1;
+      if !dom_emit_node(p, d, child) { return false; }
+      link = dom_node_next(d, child);
+    }
+    return writer_end_array(p).ok;
+  }
+  if k == K_OBJECT {
+    if !writer_begin_object(p).ok { return false; }
+    i32 link = dom_node_first(d, node);
+    while link != 0 {
+      i32 child = link - 1;
+      if !writer_key(p, dom_node_key(d, child)).ok { return false; }
+      if !dom_emit_node(p, d, child) { return false; }
+      link = dom_node_next(d, child);
+    }
+    return writer_end_object(p).ok;
+  }
+  return writer_fail(p, JSON_ERR_SYNTAX).ok;
+}
+
+/// Emit a valid `JsonDom` into a streaming `JsonWriter` using the same
+/// canonical event sequence as `tree_to_writer` and finish the document.
+/// DOMs nested deeper than the fixed 32-level writer stack fail closed with
+/// `JSON_ERR_DEPTH` (use `dom_write_compact`/`dom_write_pretty` for deeper
+/// DOMs). Invalid/empty DOMs fail with `JSON_ERR_SYNTAX`.
+pub fn dom_to_writer(p: view mut JsonWriter,
+                     d: view JsonDom) -> JsonWriteStatus {
+  if !dom_is_valid(d) {
+    return writer_fail(p, JSON_ERR_SYNTAX);
+  }
+  if !dom_emit_node(p, d, 0) {
+    return JsonWriteStatus(false, (*p).code, (*p).err_offset, "");
+  }
+  return writer_finish(p);
+}
+
+// ---- Growable streaming JSON parser --------------------------------------
+
+fn dom_stream_zero_i32() -> i32[64] {
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+fn dom_stream_zero_i64() -> i64[64] {
+  return [0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64];
+}
+
+fn dom_stream_zero_str() -> str[64] {
+  return ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+}
+
+/// Byte-by-byte streaming parser producing a growable `JsonDom`. Input is
+/// processed across arbitrary chunks without a whole-document buffer or input
+/// length cap; output is strictly bounded by `JSON_DOM_MAX_NODES`,
+/// `JSON_DOM_MAX_DEPTH`, per-string and total text-byte limits. The parser
+/// owns the DOM until `dom_stream_free`.
+pub struct JsonDomStreamParser {
+  dom: JsonDom,
+  stack_kind: i32[64],
+  stack_node: i32[64],
+  stack_phase: i32[64],
+  stack_key: str[64],
+  stack_key_start: i64[64],
+  depth: i32,
+  state: i32,
+  mode: i32,
+  tok: str,
+  tok_start: i64,
+  escaped: bool,
+  num_state: i32,
+  word_target: str,
+  word_pos: i32,
+  word_kind: i32,
+  word_b: i32,
+  word_start: i64,
+  total: i64,
+  code: i32,
+  err_offset: i64,
+  is_done: bool,
+  is_finished: bool,
+}
+
+/// Fresh growable streaming parser (no bytes consumed, empty DOM).
+pub fn dom_stream_new() -> JsonDomStreamParser {
+  return JsonDomStreamParser(dom_new_empty(), dom_stream_zero_i32(),
+                             dom_stream_zero_i32(), dom_stream_zero_i32(),
+                             dom_stream_zero_str(), dom_stream_zero_i64(),
+                             0, ST_STATE_START, ST_MODE_NORMAL, "", 0i64,
+                             false, ST_N_INT_START, "", 0, K_INVALID, 0,
+                             0i64, 0i64, JSON_OK, 0i64, false, false);
+}
+
+/// Consume a parser and free its DOM and all heap chunks.
+pub fn dom_stream_free(p: JsonDomStreamParser) {
+  JsonDom d = p.dom;
+  dom_free(d);
+}
+
+/// Consume a streaming parser and return its owned DOM handle. Use after a
+/// successful `dom_stream_finish`; the caller then owns the DOM and must call
+/// `dom_free` (do not call `dom_stream_free` on the consumed parser).
+pub fn dom_stream_take(p: JsonDomStreamParser) -> JsonDom {
+  JsonDom d = p.dom;
+  return d;
+}
+
+/// Canonical compact serialization of the parser's current DOM.
+pub fn dom_stream_write_compact(p: view JsonDomStreamParser) -> str {
+  return dom_write_compact(&(*p).dom);
+}
+
+/// Canonical pretty serialization of the parser's current DOM.
+pub fn dom_stream_write_pretty(p: view JsonDomStreamParser,
+                               indent: i32) -> str {
+  return dom_write_pretty(&(*p).dom, indent);
+}
+
+/// Number of nodes in the parser's current DOM (`0` before root completion).
+pub fn dom_stream_node_count(p: view JsonDomStreamParser) -> i32 {
+  return dom_node_count(&(*p).dom);
+}
+
+fn dom_stream_fail(p: view mut JsonDomStreamParser, code: i32,
+                   at: i64) -> bool {
+  if (*p).code == JSON_OK {
+    (*p).code = code;
+    (*p).err_offset = at;
+  }
+  return false;
+}
+
+fn dom_stream_alloc(p: view mut JsonDomStreamParser, kind: i32, text: str,
+                    b: i32, key: str, depth: i32, at: i64) -> i32 {
+  i32 idx = dom_alloc_node(&mut (*p).dom, kind, text, key, b, depth);
+  if idx < 0 {
+    dom_stream_fail(p, dom_alloc_err(idx), at);
+    return -1;
+  }
+  return idx;
+}
+
+fn dom_stream_set_key(d: view mut JsonDom, node: i32, key: str) -> i32 {
+  if !unicode::utf8_is_valid(key) {
+    return JSON_ERR_UTF8;
+  }
+  usize klen = str_len(key);
+  if klen > JSON_DOM_MAX_STRING_BYTES {
+    return JSON_ERR_SIZE;
+  }
+  Box[JsonDomState] s = (*d).state;
+  Box[JsonDomChunk] c = dom_find_chunk(&*s, node);
+  i32 slot = node - (*c).base;
+  usize oldlen = str_len((*c).keys[slot]);
+  usize base_bytes = (*s).text_bytes - oldlen;
+  if base_bytes + klen > JSON_DOM_MAX_TEXT_BYTES {
+    return JSON_ERR_SIZE;
+  }
+  (*c).keys[slot] = key;
+  (*s).text_bytes = base_bytes + klen;
+  return JSON_OK;
+}
+
+fn dom_stream_complete_value(p: view mut JsonDomStreamParser,
+                             child: i32) -> bool {
+  if (*p).depth <= 0 {
+    (*p).state = ST_STATE_AFTER_ROOT;
+    (*p).is_done = true;
+    return true;
+  }
+  i32 idx = (*p).depth - 1;
+  i32 parent = (*p).stack_node[idx];
+  if (*p).stack_kind[idx] == ST_FRAME_ARRAY {
+    dom_link_child(&mut (*p).dom, parent, child);
+    (*p).stack_phase[idx] = ST_PH_ARRAY_AFTER;
+    return true;
+  }
+  str key = (*p).stack_key[idx];
+  if dom_has_key(&(*p).dom, parent, key) {
+    return dom_stream_fail(p, JSON_ERR_DUPLICATE_KEY,
+                           (*p).stack_key_start[idx]);
+  }
+  i32 kr = dom_stream_set_key(&mut (*p).dom, child, key);
+  if kr != JSON_OK {
+    return dom_stream_fail(p, kr, (*p).stack_key_start[idx]);
+  }
+  dom_link_child(&mut (*p).dom, parent, child);
+  (*p).stack_key[idx] = "";
+  (*p).stack_phase[idx] = ST_PH_OBJECT_AFTER;
+  return true;
+}
+
+fn dom_stream_close_container(p: view mut JsonDomStreamParser) -> bool {
+  if (*p).depth <= 0 {
+    return dom_stream_fail(p, JSON_ERR_SYNTAX, (*p).total);
+  }
+  i32 idx = (*p).depth - 1;
+  i32 node = (*p).stack_node[idx];
+  (*p).depth = (*p).depth - 1;
+  return dom_stream_complete_value(p, node);
+}
+
+fn dom_stream_open_container(p: view mut JsonDomStreamParser, kind: i32,
+                             at: i64) -> bool {
+  if (*p).depth >= JSON_DOM_MAX_DEPTH {
+    return dom_stream_fail(p, JSON_ERR_DEPTH, at);
+  }
+  i32 node = dom_stream_alloc(p, kind, "", 0, "", (*p).depth, at);
+  if node < 0 {
+    return false;
+  }
+  i32 idx = (*p).depth;
+  if kind == K_ARRAY {
+    (*p).stack_kind[idx] = ST_FRAME_ARRAY;
+    (*p).stack_phase[idx] = ST_PH_ARRAY_FIRST;
+  } else {
+    (*p).stack_kind[idx] = ST_FRAME_OBJECT;
+    (*p).stack_phase[idx] = ST_PH_OBJECT_FIRST;
+  }
+  (*p).stack_node[idx] = node;
+  (*p).stack_key[idx] = "";
+  (*p).stack_key_start[idx] = 0i64;
+  (*p).depth = idx + 1;
+  return true;
+}
+
+fn dom_stream_number_accepting(state: i32) -> bool {
+  return state == ST_N_ZERO || state == ST_N_INT ||
+         state == ST_N_FRAC || state == ST_N_EXP_DIGITS;
+}
+
+fn dom_stream_number_delimiter(p: view mut JsonDomStreamParser) -> i32 {
+  if !dom_stream_number_accepting((*p).num_state) {
+    dom_stream_fail(p, JSON_ERR_NUMBER, (*p).tok_start);
+    return -1;
+  }
+  i32 node = dom_stream_alloc(p, K_NUMBER, (*p).tok, 0, "",
+                              (*p).depth, (*p).tok_start);
+  if node < 0 {
+    return -1;
+  }
+  (*p).mode = ST_MODE_NORMAL;
+  (*p).tok = "";
+  (*p).num_state = ST_N_INT_START;
+  if !dom_stream_complete_value(p, node) {
+    return -1;
+  }
+  return 1;
+}
+
+fn dom_stream_number_step(p: view mut JsonDomStreamParser, c: u8,
+                          pos: i64) -> i32 {
+  i32 st = (*p).num_state;
+  bool digit = c >= 48u8 && c <= 57u8;
+  bool consumed = false;
+  i32 next = st;
+  if st == ST_N_INT_START {
+    if c == 48u8 {
+      next = ST_N_ZERO;
+      consumed = true;
+    } else if digit {
+      next = ST_N_INT;
+      consumed = true;
+    }
+  } else if st == ST_N_ZERO {
+    if c == 46u8 {
+      next = ST_N_DOT;
+      consumed = true;
+    } else if c == 101u8 || c == 69u8 {
+      next = ST_N_EXP;
+      consumed = true;
+    } else {
+      return dom_stream_number_delimiter(p);
+    }
+  } else if st == ST_N_INT {
+    if digit {
+      consumed = true;
+    } else if c == 46u8 {
+      next = ST_N_DOT;
+      consumed = true;
+    } else if c == 101u8 || c == 69u8 {
+      next = ST_N_EXP;
+      consumed = true;
+    } else {
+      return dom_stream_number_delimiter(p);
+    }
+  } else if st == ST_N_DOT {
+    if digit {
+      next = ST_N_FRAC;
+      consumed = true;
+    } else {
+      dom_stream_fail(p, JSON_ERR_NUMBER, (*p).tok_start);
+      return -1;
+    }
+  } else if st == ST_N_FRAC {
+    if digit {
+      consumed = true;
+    } else if c == 101u8 || c == 69u8 {
+      next = ST_N_EXP;
+      consumed = true;
+    } else {
+      return dom_stream_number_delimiter(p);
+    }
+  } else if st == ST_N_EXP {
+    if c == 43u8 || c == 45u8 {
+      next = ST_N_EXP_SIGN;
+      consumed = true;
+    } else if digit {
+      next = ST_N_EXP_DIGITS;
+      consumed = true;
+    } else {
+      dom_stream_fail(p, JSON_ERR_NUMBER, (*p).tok_start);
+      return -1;
+    }
+  } else if st == ST_N_EXP_SIGN {
+    if digit {
+      next = ST_N_EXP_DIGITS;
+      consumed = true;
+    } else {
+      dom_stream_fail(p, JSON_ERR_NUMBER, (*p).tok_start);
+      return -1;
+    }
+  } else if st == ST_N_EXP_DIGITS {
+    if digit {
+      consumed = true;
+    } else {
+      return dom_stream_number_delimiter(p);
+    }
+  }
+  if !consumed {
+    dom_stream_fail(p, JSON_ERR_NUMBER, (*p).tok_start);
+    return -1;
+  }
+  if str_len((*p).tok) >= JSON_DOM_MAX_STRING_BYTES {
+    dom_stream_fail(p, JSON_ERR_SIZE, (*p).tok_start);
+    return -1;
+  }
+  (*p).tok = str_concat((*p).tok, encoding::byte_to_str(c));
+  (*p).num_state = next;
+  return 0;
+}
+
+fn dom_stream_close_string(p: view mut JsonDomStreamParser) -> bool {
+  str token = (*p).tok;
+  i64 start = (*p).tok_start;
+  i32 old_mode = (*p).mode;
+  DecodedString dec = decode_string(token);
+  (*p).mode = ST_MODE_NORMAL;
+  (*p).tok = "";
+  (*p).escaped = false;
+  if !dec.ok {
+    return dom_stream_fail(p, JSON_ERR_STRING, start);
+  }
+  if old_mode == ST_MODE_STRING_KEY {
+    if (*p).depth <= 0 {
+      return dom_stream_fail(p, JSON_ERR_SYNTAX, start);
+    }
+    i32 idx = (*p).depth - 1;
+    if (*p).stack_kind[idx] != ST_FRAME_OBJECT {
+      return dom_stream_fail(p, JSON_ERR_SYNTAX, start);
+    }
+    if !unicode::utf8_is_valid(dec.text) {
+      return dom_stream_fail(p, JSON_ERR_UTF8, start);
+    }
+    if str_len(dec.text) > JSON_DOM_MAX_STRING_BYTES {
+      return dom_stream_fail(p, JSON_ERR_SIZE, start);
+    }
+    (*p).stack_key[idx] = dec.text;
+    (*p).stack_key_start[idx] = start;
+    (*p).stack_phase[idx] = ST_PH_OBJECT_COLON;
+    return true;
+  }
+  i32 node = dom_stream_alloc(p, K_STRING, dec.text, 0, "",
+                              (*p).depth, start);
+  if node < 0 {
+    return false;
+  }
+  return dom_stream_complete_value(p, node);
+}
+
+fn dom_stream_start_value(p: view mut JsonDomStreamParser, c: u8,
+                          pos: i64) -> bool {
+  if c == 34u8 {
+    (*p).mode = ST_MODE_STRING_VALUE;
+    (*p).tok = "\"";
+    (*p).tok_start = pos;
+    (*p).escaped = false;
+    return true;
+  }
+  if c == 123u8 {
+    return dom_stream_open_container(p, K_OBJECT, pos);
+  }
+  if c == 91u8 {
+    return dom_stream_open_container(p, K_ARRAY, pos);
+  }
+  if c == 116u8 {
+    (*p).mode = ST_MODE_WORD;
+    (*p).word_target = "true";
+    (*p).word_pos = 1;
+    (*p).word_kind = K_BOOL;
+    (*p).word_b = 1;
+    (*p).word_start = pos;
+    return true;
+  }
+  if c == 102u8 {
+    (*p).mode = ST_MODE_WORD;
+    (*p).word_target = "false";
+    (*p).word_pos = 1;
+    (*p).word_kind = K_BOOL;
+    (*p).word_b = 0;
+    (*p).word_start = pos;
+    return true;
+  }
+  if c == 110u8 {
+    (*p).mode = ST_MODE_WORD;
+    (*p).word_target = "null";
+    (*p).word_pos = 1;
+    (*p).word_kind = K_NULL;
+    (*p).word_b = 0;
+    (*p).word_start = pos;
+    return true;
+  }
+  if c == 45u8 {
+    (*p).mode = ST_MODE_NUMBER;
+    (*p).tok = "-";
+    (*p).tok_start = pos;
+    (*p).num_state = ST_N_INT_START;
+    return true;
+  }
+  if c >= 48u8 && c <= 57u8 {
+    (*p).mode = ST_MODE_NUMBER;
+    (*p).tok = encoding::byte_to_str(c);
+    (*p).tok_start = pos;
+    if c == 48u8 {
+      (*p).num_state = ST_N_ZERO;
+    } else {
+      (*p).num_state = ST_N_INT;
+    }
+    return true;
+  }
+  return dom_stream_fail(p, JSON_ERR_SYNTAX, pos);
+}
+
+fn dom_stream_status_of(p: view JsonDomStreamParser) -> JsonStreamStatus {
+  if (*p).code == JSON_OK {
+    return JsonStreamStatus(true, JSON_OK, (*p).total,
+                            (*p).is_done && (*p).code == JSON_OK);
+  }
+  return JsonStreamStatus(false, (*p).code, (*p).err_offset, false);
+}
+
+/// Current growable streaming parser status without advancing state.
+pub fn dom_stream_status(p: view JsonDomStreamParser) -> JsonStreamStatus {
+  return dom_stream_status_of(p);
+}
+
+/// Feed one chunk into the growable streaming parser. Errors are sticky and
+/// offsets are absolute byte offsets (`i64`); after finish non-empty chunks
+/// report `JSON_ERR_TRAILING`.
+pub fn dom_stream_update(p: view mut JsonDomStreamParser,
+                         chunk: str) -> JsonStreamStatus {
+  if (*p).is_finished {
+    if str_len(chunk) > 0usize && (*p).code == JSON_OK {
+      dom_stream_fail(p, JSON_ERR_TRAILING, (*p).total);
+    }
+    return dom_stream_status_of(p);
+  }
+  if (*p).code != JSON_OK {
+    return dom_stream_status_of(p);
+  }
+  i64 base = (*p).total;
+  i32 n = str_len(chunk) as i32;
+  i32 i = 0;
+  bool failed = false;
+  while i < n && !failed {
+    bool root_ws = (*p).mode == ST_MODE_NORMAL && (*p).depth == 0 &&
+                   ((*p).state == ST_STATE_START ||
+                    (*p).state == ST_STATE_AFTER_ROOT);
+    if root_ws {
+      while i < n && is_ws(chunk[i as usize]) {
+        i = i + 1;
+      }
+      if i >= n {
+        break;
+      }
+    }
+    i64 pos = base + (i as i64);
+    u8 c = chunk[i as usize];
+    if (*p).mode == ST_MODE_STRING_KEY ||
+       (*p).mode == ST_MODE_STRING_VALUE {
+      (*p).tok = str_concat((*p).tok, encoding::byte_to_str(c));
+      if str_len((*p).tok) > JSON_DOM_MAX_STRING_BYTES * 6usize + 2usize {
+        failed = !dom_stream_fail(p, JSON_ERR_SIZE, (*p).tok_start);
+        continue;
+      }
+      if (*p).escaped {
+        (*p).escaped = false;
+        i = i + 1;
+      } else if c == 92u8 {
+        (*p).escaped = true;
+        i = i + 1;
+      } else if c == 34u8 {
+        i = i + 1;
+        if !dom_stream_close_string(p) {
+          failed = true;
+        }
+      } else {
+        i = i + 1;
+      }
+      continue;
+    }
+    if (*p).mode == ST_MODE_WORD {
+      usize target_len = str_len((*p).word_target);
+      if (*p).word_pos >= (target_len as i32) ||
+         c != (*p).word_target[(*p).word_pos as usize] {
+        failed = !dom_stream_fail(p, JSON_ERR_SYNTAX, (*p).word_start);
+        continue;
+      }
+      (*p).word_pos = (*p).word_pos + 1;
+      i = i + 1;
+      if (*p).word_pos >= (target_len as i32) {
+        i32 node = dom_stream_alloc(p, (*p).word_kind, "", (*p).word_b, "",
+                                    (*p).depth, (*p).word_start);
+        (*p).mode = ST_MODE_NORMAL;
+        (*p).word_target = "";
+        (*p).word_pos = 0;
+        if node < 0 {
+          failed = true;
+        } else if !dom_stream_complete_value(p, node) {
+          failed = true;
+        }
+      }
+      continue;
+    }
+    if (*p).mode == ST_MODE_NUMBER {
+      i32 nr = dom_stream_number_step(p, c, pos);
+      if nr < 0 {
+        failed = true;
+      } else if nr == 0 {
+        i = i + 1;
+      }
+      continue;
+    }
+    if (*p).depth > 0 {
+      i32 idx = (*p).depth - 1;
+      i32 fk = (*p).stack_kind[idx];
+      i32 ph = (*p).stack_phase[idx];
+      if fk == ST_FRAME_ARRAY {
+        if ph == ST_PH_ARRAY_AFTER {
+          if is_ws(c) {
+            i = i + 1;
+            continue;
+          }
+          if c == 44u8 {
+            (*p).stack_phase[idx] = ST_PH_ARRAY_VALUE;
+            i = i + 1;
+            continue;
+          }
+          if c == 93u8 {
+            i = i + 1;
+            if !dom_stream_close_container(p) {
+              failed = true;
+            }
+            continue;
+          }
+          failed = !dom_stream_fail(p, JSON_ERR_SYNTAX, pos);
+          continue;
+        }
+        if is_ws(c) {
+          i = i + 1;
+          continue;
+        }
+        if ph == ST_PH_ARRAY_FIRST && c == 93u8 {
+          i = i + 1;
+          if !dom_stream_close_container(p) {
+            failed = true;
+          }
+          continue;
+        }
+        if dom_stream_start_value(p, c, pos) {
+          i = i + 1;
+        } else {
+          failed = true;
+        }
+        continue;
+      }
+      if ph == ST_PH_OBJECT_FIRST || ph == ST_PH_OBJECT_KEY {
+        if is_ws(c) {
+          i = i + 1;
+          continue;
+        }
+        if ph == ST_PH_OBJECT_FIRST && c == 125u8 {
+          i = i + 1;
+          if !dom_stream_close_container(p) {
+            failed = true;
+          }
+          continue;
+        }
+        if c == 34u8 {
+          (*p).mode = ST_MODE_STRING_KEY;
+          (*p).tok = "\"";
+          (*p).tok_start = pos;
+          (*p).escaped = false;
+          i = i + 1;
+          continue;
+        }
+        failed = !dom_stream_fail(p, JSON_ERR_SYNTAX, pos);
+        continue;
+      }
+      if ph == ST_PH_OBJECT_COLON {
+        if is_ws(c) {
+          i = i + 1;
+          continue;
+        }
+        if c == 58u8 {
+          (*p).stack_phase[idx] = ST_PH_OBJECT_VALUE;
+          i = i + 1;
+          continue;
+        }
+        failed = !dom_stream_fail(p, JSON_ERR_SYNTAX, pos);
+        continue;
+      }
+      if ph == ST_PH_OBJECT_VALUE {
+        if is_ws(c) {
+          i = i + 1;
+          continue;
+        }
+        if dom_stream_start_value(p, c, pos) {
+          i = i + 1;
+        } else {
+          failed = true;
+        }
+        continue;
+      }
+      if is_ws(c) {
+        i = i + 1;
+        continue;
+      }
+      if c == 44u8 {
+        (*p).stack_phase[idx] = ST_PH_OBJECT_KEY;
+        i = i + 1;
+        continue;
+      }
+      if c == 125u8 {
+        i = i + 1;
+        if !dom_stream_close_container(p) {
+          failed = true;
+        }
+        continue;
+      }
+      failed = !dom_stream_fail(p, JSON_ERR_SYNTAX, pos);
+      continue;
+    }
+    if (*p).state == ST_STATE_START {
+      if is_ws(c) {
+        i = i + 1;
+        continue;
+      }
+      if dom_stream_start_value(p, c, pos) {
+        i = i + 1;
+      } else {
+        failed = true;
+      }
+      continue;
+    }
+    if is_ws(c) {
+      i = i + 1;
+      continue;
+    }
+    failed = !dom_stream_fail(p, JSON_ERR_TRAILING, pos);
+  }
+  if (*p).code == JSON_OK {
+    (*p).total = base + (n as i64);
+  }
+  return dom_stream_status_of(p);
+}
+
+/// Finish the growable streaming parse. On success the parsed DOM remains
+/// owned by the parser (read via `dom_stream_dom`, released with
+/// `dom_stream_free`); on failure the first deterministic code/offset is
+/// returned and the partial DOM is still freed by `dom_stream_free`.
+pub fn dom_stream_finish(p: view mut JsonDomStreamParser) -> JsonDomStreamResult {
+  if (*p).is_finished {
+    if (*p).code != JSON_OK {
+      return JsonDomStreamResult(false, (*p).code, (*p).err_offset);
+    }
+    if !dom_is_valid(&(*p).dom) {
+      return JsonDomStreamResult(false, JSON_ERR_SYNTAX, (*p).total);
+    }
+    return JsonDomStreamResult(true, JSON_OK, (*p).total);
+  }
+  if (*p).code == JSON_OK {
+    if (*p).mode == ST_MODE_STRING_KEY ||
+       (*p).mode == ST_MODE_STRING_VALUE {
+      dom_stream_fail(p, JSON_ERR_STRING, (*p).tok_start);
+    } else if (*p).mode == ST_MODE_WORD {
+      dom_stream_fail(p, JSON_ERR_SYNTAX, (*p).word_start);
+    } else if (*p).mode == ST_MODE_NUMBER {
+      if dom_stream_number_accepting((*p).num_state) {
+        i32 nr = dom_stream_number_delimiter(p);
+        if nr < 0 {
+          // Error code/offset already recorded.
+        }
+      } else {
+        dom_stream_fail(p, JSON_ERR_NUMBER, (*p).tok_start);
+      }
+    }
+  }
+  if (*p).code == JSON_OK {
+    if (*p).depth > 0 || (*p).state != ST_STATE_AFTER_ROOT ||
+       !(*p).is_done {
+      dom_stream_fail(p, JSON_ERR_SYNTAX, (*p).total);
+    }
+  }
+  (*p).is_finished = true;
+  if (*p).code != JSON_OK {
+    return JsonDomStreamResult(false, (*p).code, (*p).err_offset);
+  }
+  if !dom_is_valid(&(*p).dom) {
+    return JsonDomStreamResult(false, JSON_ERR_SYNTAX, (*p).total);
+  }
+  return JsonDomStreamResult(true, JSON_OK, (*p).total);
 }

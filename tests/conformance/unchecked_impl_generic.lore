@@ -1,0 +1,9 @@
+// test: generic unchecked marker impl with a satisfied bound
+// expect-exit: 0
+struct Payload[T] { p: ptr[i32], v: T }
+unchecked "tested wrapper invariant" requires 1 == 1 impl[T: Send] Send for Payload[T] {}
+fn need_send[T: Send](x: T) -> i32 { return 0; }
+fn main() -> i32 {
+  Payload[i32] a = Payload[i32](ptr_null[i32](), 1);
+  return need_send(a);
+}

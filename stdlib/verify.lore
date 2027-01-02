@@ -1,0 +1,565 @@
+// Lang standard library: reusable runtime checks, refinements, and
+// invariant checkers returning structured deterministic results.
+//
+// Every checker returns a `VerifyResult` value (never traps for a failed
+// invariant): `ok` plus an `VerifyError` tag, numeric code, offending index,
+// left/right operands, and a short fixed detail string. Slice-view checks
+// take an explicit `count` because slice views do not expose a length query;
+// `count` must not exceed the real view extent (indexing traps `R0001` past
+// the underlying array). Negative counts are rejected or treated as empty as
+// documented per function. Checks never mutate their inputs and use no
+// randomness, clock, or hidden state.
+
+import std::collections;
+import std::format;
+import std::testing;
+
+/// Numeric result code for a passing check.
+pub const VERIFY_OK: i32 = 0;
+/// Numeric result code for a bounds/range check failure.
+pub const VERIFY_ERR_BOUNDS: i32 = 1;
+/// Numeric result code for a monotonicity check failure.
+pub const VERIFY_ERR_MONOTONIC: i32 = 2;
+/// Numeric result code for a linear-sequence check failure.
+pub const VERIFY_ERR_LINEAR: i32 = 3;
+/// Numeric result code for a sorted-order check failure.
+pub const VERIFY_ERR_SORTED: i32 = 4;
+/// Numeric result code for a uniqueness check failure.
+pub const VERIFY_ERR_UNIQUE: i32 = 5;
+/// Numeric result code for a map-invariant failure.
+pub const VERIFY_ERR_MAP: i32 = 6;
+/// Numeric result code for a vector-invariant failure.
+pub const VERIFY_ERR_VECTOR: i32 = 7;
+/// Numeric result code for an invalid argument (e.g. negative count).
+pub const VERIFY_ERR_ARGUMENT: i32 = 8;
+/// Numeric result code for a contract/refinement failure.
+pub const VERIFY_ERR_CONTRACT: i32 = 9;
+
+/// Stable structured error tag for `VerifyResult`.
+pub enum VerifyError {
+  None,
+  Bounds,
+  Monotonic,
+  Linear,
+  Sorted,
+  Unique,
+  MapInvariant,
+  VectorInvariant,
+  InvalidArgument,
+  Contract
+}
+
+/// Structured result of a reusable verify check.
+pub struct VerifyResult {
+  ok: bool,
+  error: VerifyError,
+  error_code: i32,
+  index: i32,
+  left: i64,
+  right: i64,
+  detail: str
+}
+
+/// Stable numeric code for a `VerifyError`.
+pub fn verify_error_code(error: VerifyError) -> i32 {
+  match error {
+    VerifyError::None => { return 0; },
+    VerifyError::Bounds => { return 1; },
+    VerifyError::Monotonic => { return 2; },
+    VerifyError::Linear => { return 3; },
+    VerifyError::Sorted => { return 4; },
+    VerifyError::Unique => { return 5; },
+    VerifyError::MapInvariant => { return 6; },
+    VerifyError::VectorInvariant => { return 7; },
+    VerifyError::InvalidArgument => { return 8; },
+    VerifyError::Contract => { return 9; },
+  }
+  return 8;
+}
+
+/// Stable lowercase name for a `VerifyError` (`"ok"`, `"bounds"`, ...).
+pub fn verify_error_name(error: VerifyError) -> str {
+  match error {
+    VerifyError::None => { return "ok"; },
+    VerifyError::Bounds => { return "bounds"; },
+    VerifyError::Monotonic => { return "monotonic"; },
+    VerifyError::Linear => { return "linear"; },
+    VerifyError::Sorted => { return "sorted"; },
+    VerifyError::Unique => { return "unique"; },
+    VerifyError::MapInvariant => { return "map"; },
+    VerifyError::VectorInvariant => { return "vector"; },
+    VerifyError::InvalidArgument => { return "argument"; },
+    VerifyError::Contract => { return "contract"; },
+  }
+  return "argument";
+}
+
+fn verify_pass() -> VerifyResult {
+  return VerifyResult(true, VerifyError::None, 0, -1, 0i64, 0i64, "");
+}
+
+fn verify_fail(error: VerifyError, index: i32, left: i64, right: i64,
+               detail: str) -> VerifyResult {
+  return VerifyResult(false, error, verify_error_code(error), index, left,
+                      right, detail);
+}
+
+/// True when the check passed.
+pub fn result_ok(result: VerifyResult) -> bool {
+  return result.ok;
+}
+
+/// Structured error tag (`VerifyError::None` when passing).
+pub fn result_error(result: VerifyResult) -> VerifyError {
+  return result.error;
+}
+
+/// Numeric error code (`VERIFY_OK` = 0 when passing).
+pub fn result_code(result: VerifyResult) -> i32 {
+  return result.error_code;
+}
+
+/// Offending index for the failure, or `-1` when not index-specific.
+pub fn result_index(result: VerifyResult) -> i32 {
+  return result.index;
+}
+
+/// Left/expected/previous operand associated with the failure.
+pub fn result_left(result: VerifyResult) -> i64 {
+  return result.left;
+}
+
+/// Right/actual/current operand associated with the failure.
+pub fn result_right(result: VerifyResult) -> i64 {
+  return result.right;
+}
+
+/// Short fixed detail string (`""` on success).
+pub fn result_detail(result: VerifyResult) -> str {
+  return result.detail;
+}
+
+/// Canonical one-line result summary:
+/// `ok=<bool> error=<name> code=<code> index=<index> left=<left>
+/// right=<right> detail=<detail>`.
+pub fn result_summary(result: VerifyResult) -> str {
+  str out = str_concat("ok=", format::bool_to_str(result.ok));
+  out = str_concat(out, " error=");
+  out = str_concat(out, verify_error_name(result.error));
+  out = str_concat(out, " code=");
+  out = str_concat(out, format::i32_to_str(result.error_code));
+  out = str_concat(out, " index=");
+  out = str_concat(out, format::i32_to_str(result.index));
+  out = str_concat(out, " left=");
+  out = str_concat(out, format::i64_to_str(result.left));
+  out = str_concat(out, " right=");
+  out = str_concat(out, format::i64_to_str(result.right));
+  out = str_concat(out, " detail=");
+  return str_concat(out, result.detail);
+}
+
+/// Assert that `result` passed, reporting the deterministic summary on
+/// failure.
+pub fn assert_ok(result: VerifyResult) {
+  testing::check_msg(result.ok, str_concat("verify ", result_summary(result)));
+}
+
+// ---- reusable contract/refinement checks --------------------------------
+
+/// Pure predicate: true when `lo <= value <= hi`.
+pub fn in_range_i32(value: i32, lo: i32, hi: i32) -> bool {
+  return value >= lo && value <= hi;
+}
+
+/// Pure predicate: true when `lo <= value <= hi`.
+pub fn in_range_i64(value: i64, lo: i64, hi: i64) -> bool {
+  return value >= lo && value <= hi;
+}
+
+/// Contract check: require `condition`; report `Contract` with `detail` when
+/// false.
+pub fn check_contract(condition: bool, detail: str) -> VerifyResult {
+  if !condition {
+    return verify_fail(VerifyError::Contract, -1, 0i64, 0i64, detail);
+  }
+  return verify_pass();
+}
+
+/// Contract check: `antecedent => consequent` (`Contract` failure when
+/// `antecedent` holds and `consequent` does not).
+pub fn check_implies(antecedent: bool, consequent: bool) -> VerifyResult {
+  if antecedent && !consequent {
+    return verify_fail(VerifyError::Contract, -1, 1i64, 0i64,
+                       "implication");
+  }
+  return verify_pass();
+}
+
+/// Refinement check: abstract and concrete `i32` observations must agree.
+pub fn check_refines_i32(abstract_value: i32, concrete_value: i32) ->
+    VerifyResult {
+  if abstract_value != concrete_value {
+    return verify_fail(VerifyError::Contract, -1, abstract_value as i64,
+                       concrete_value as i64, "refinement");
+  }
+  return verify_pass();
+}
+
+/// Refinement check: abstract and concrete `i64` observations must agree.
+pub fn check_refines_i64(abstract_value: i64, concrete_value: i64) ->
+    VerifyResult {
+  if abstract_value != concrete_value {
+    return verify_fail(VerifyError::Contract, -1, abstract_value,
+                       concrete_value, "refinement");
+  }
+  return verify_pass();
+}
+
+/// Bounds check for one `i32` value in `[lo, hi]`.
+pub fn check_range_i32(value: i32, lo: i32, hi: i32) -> VerifyResult {
+  if lo > hi {
+    return verify_fail(VerifyError::InvalidArgument, -1, lo as i64,
+                       hi as i64, "empty-range");
+  }
+  if value < lo {
+    return verify_fail(VerifyError::Bounds, -1, value as i64, lo as i64,
+                       "below-lo");
+  }
+  if value > hi {
+    return verify_fail(VerifyError::Bounds, -1, value as i64, hi as i64,
+                       "above-hi");
+  }
+  return verify_pass();
+}
+
+/// Bounds check for one `i64` value in `[lo, hi]`.
+pub fn check_range_i64(value: i64, lo: i64, hi: i64) -> VerifyResult {
+  if lo > hi {
+    return verify_fail(VerifyError::InvalidArgument, -1, lo, hi,
+                       "empty-range");
+  }
+  if value < lo {
+    return verify_fail(VerifyError::Bounds, -1, value, lo, "below-lo");
+  }
+  if value > hi {
+    return verify_fail(VerifyError::Bounds, -1, value, hi, "above-hi");
+  }
+  return verify_pass();
+}
+
+// ---- slice-view invariant checks ----------------------------------------
+
+/// Bounds check over `xs[0..count]`: every element must lie in `[lo, hi]`.
+/// Fails `InvalidArgument` on negative `count` or `lo > hi`; reports the
+/// first offending index with `left=value`, `right=bound`.
+pub fn check_bounds_i32(xs: view [i32], count: i32, lo: i32,
+                        hi: i32) -> VerifyResult {
+  if count < 0 || lo > hi {
+    return verify_fail(VerifyError::InvalidArgument, -1, lo as i64,
+                       hi as i64, "arguments");
+  }
+  i32 i = 0;
+  while i < count {
+    i32 v = xs[i];
+    if v < lo {
+      return verify_fail(VerifyError::Bounds, i, v as i64, lo as i64,
+                         "below-lo");
+    }
+    if v > hi {
+      return verify_fail(VerifyError::Bounds, i, v as i64, hi as i64,
+                         "above-hi");
+    }
+    i = i + 1;
+  }
+  return verify_pass();
+}
+
+/// Bounds check over `xs[0..count]` for `i64` elements.
+pub fn check_bounds_i64(xs: view [i64], count: i32, lo: i64,
+                        hi: i64) -> VerifyResult {
+  if count < 0 || lo > hi {
+    return verify_fail(VerifyError::InvalidArgument, -1, lo, hi, "arguments");
+  }
+  i32 i = 0;
+  while i < count {
+    i64 v = xs[i];
+    if v < lo {
+      return verify_fail(VerifyError::Bounds, i, v, lo, "below-lo");
+    }
+    if v > hi {
+      return verify_fail(VerifyError::Bounds, i, v, hi, "above-hi");
+    }
+    i = i + 1;
+  }
+  return verify_pass();
+}
+
+/// Monotonicity check over `xs[0..count]`: the sequence must be either
+/// non-decreasing or non-increasing (equal runs are allowed). Reports the
+/// first direction reversal with `left=previous`, `right=current`.
+pub fn check_monotonic_i32(xs: view [i32], count: i32) -> VerifyResult {
+  if count < 0 {
+    return verify_fail(VerifyError::InvalidArgument, -1, count as i64, 0i64,
+                       "negative-count");
+  }
+  i32 dir = 0;
+  i32 i = 1;
+  while i < count {
+    i32 prev = xs[i - 1];
+    i32 cur = xs[i];
+    if cur > prev {
+      if dir < 0 {
+        return verify_fail(VerifyError::Monotonic, i, prev as i64,
+                           cur as i64, "direction");
+      }
+      dir = 1;
+    } else if cur < prev {
+      if dir > 0 {
+        return verify_fail(VerifyError::Monotonic, i, prev as i64,
+                           cur as i64, "direction");
+      }
+      dir = -1;
+    }
+    i = i + 1;
+  }
+  return verify_pass();
+}
+
+/// Monotonicity check over `xs[0..count]` for `i64` elements.
+pub fn check_monotonic_i64(xs: view [i64], count: i32) -> VerifyResult {
+  if count < 0 {
+    return verify_fail(VerifyError::InvalidArgument, -1, count as i64, 0i64,
+                       "negative-count");
+  }
+  i32 dir = 0;
+  i32 i = 1;
+  while i < count {
+    i64 prev = xs[i - 1];
+    i64 cur = xs[i];
+    if cur > prev {
+      if dir < 0 {
+        return verify_fail(VerifyError::Monotonic, i, prev, cur, "direction");
+      }
+      dir = 1;
+    } else if cur < prev {
+      if dir > 0 {
+        return verify_fail(VerifyError::Monotonic, i, prev, cur, "direction");
+      }
+      dir = -1;
+    }
+    i = i + 1;
+  }
+  return verify_pass();
+}
+
+/// Ascending sorted-order check over `xs[0..count]` (`xs[i-1] <= xs[i]`).
+/// Reports the first inversion with `left=previous`, `right=current`.
+pub fn check_sorted_i32(xs: view [i32], count: i32) -> VerifyResult {
+  if count < 0 {
+    return verify_fail(VerifyError::InvalidArgument, -1, count as i64, 0i64,
+                       "negative-count");
+  }
+  i32 i = 1;
+  while i < count {
+    i32 prev = xs[i - 1];
+    i32 cur = xs[i];
+    if cur < prev {
+      return verify_fail(VerifyError::Sorted, i, prev as i64, cur as i64,
+                         "order");
+    }
+    i = i + 1;
+  }
+  return verify_pass();
+}
+
+/// Ascending sorted-order check over `xs[0..count]` for `i64` elements.
+pub fn check_sorted_i64(xs: view [i64], count: i32) -> VerifyResult {
+  if count < 0 {
+    return verify_fail(VerifyError::InvalidArgument, -1, count as i64, 0i64,
+                       "negative-count");
+  }
+  i32 i = 1;
+  while i < count {
+    i64 prev = xs[i - 1];
+    i64 cur = xs[i];
+    if cur < prev {
+      return verify_fail(VerifyError::Sorted, i, prev, cur, "order");
+    }
+    i = i + 1;
+  }
+  return verify_pass();
+}
+
+/// Uniqueness check over `xs[0..count]`: reports the first duplicate pair
+/// `(first_index, second_index)` as `index=second`, `left=earlier value`,
+/// `right=duplicate value`.
+pub fn check_unique_i32(xs: view [i32], count: i32) -> VerifyResult {
+  if count < 0 {
+    return verify_fail(VerifyError::InvalidArgument, -1, count as i64, 0i64,
+                       "negative-count");
+  }
+  i32 i = 0;
+  while i < count {
+    i32 j = 0;
+    while j < i {
+      if xs[i] == xs[j] {
+        return verify_fail(VerifyError::Unique, i, xs[j] as i64,
+                           xs[i] as i64, "duplicate");
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  return verify_pass();
+}
+
+/// Uniqueness check over `xs[0..count]` for `i64` elements.
+pub fn check_unique_i64(xs: view [i64], count: i32) -> VerifyResult {
+  if count < 0 {
+    return verify_fail(VerifyError::InvalidArgument, -1, count as i64, 0i64,
+                       "negative-count");
+  }
+  i32 i = 0;
+  while i < count {
+    i32 j = 0;
+    while j < i {
+      if xs[i] == xs[j] {
+        return verify_fail(VerifyError::Unique, i, xs[j], xs[i], "duplicate");
+      }
+      j = j + 1;
+    }
+    i = i + 1;
+  }
+  return verify_pass();
+}
+
+/// Arithmetic-progression (linear) check over `xs[0..count]`: all consecutive
+/// differences must equal `xs[1] - xs[0]`. Reports the first mismatch with
+/// `left=expected`, `right=actual` using overflow-safe `i64` arithmetic.
+pub fn check_linear_i32(xs: view [i32], count: i32) -> VerifyResult {
+  if count < 0 {
+    return verify_fail(VerifyError::InvalidArgument, -1, count as i64, 0i64,
+                       "negative-count");
+  }
+  if count <= 2 {
+    return verify_pass();
+  }
+  i64 first = xs[0] as i64;
+  i64 delta = (xs[1] as i64) - first;
+  i32 i = 2;
+  while i < count {
+    i64 expected = first + ((i as i64) * delta);
+    i64 actual = xs[i] as i64;
+    if actual != expected {
+      return verify_fail(VerifyError::Linear, i, expected, actual, "step");
+    }
+    i = i + 1;
+  }
+  return verify_pass();
+}
+
+// ---- container invariant checks -----------------------------------------
+
+/// Validate fixed-capacity `VecI32` structural invariants: `0 <= len <= 16`.
+pub fn check_vec_i32(v: collections::VecI32) -> VerifyResult {
+  i32 n = collections::vec_i32_len(v);
+  if n < 0 || n > collections::CONTAINER_CAPACITY {
+    return verify_fail(VerifyError::VectorInvariant, -1, n as i64, 0i64,
+                       "length");
+  }
+  return verify_pass();
+}
+
+/// Validate fixed-capacity `VecI64` structural invariants: `0 <= len <= 16`.
+pub fn check_vec_i64(v: collections::VecI64) -> VerifyResult {
+  i32 n = collections::vec_i64_len(v);
+  if n < 0 || n > collections::CONTAINER_CAPACITY {
+    return verify_fail(VerifyError::VectorInvariant, -1, n as i64, 0i64,
+                       "length");
+  }
+  return verify_pass();
+}
+
+/// Validate fixed-capacity `VecU32` structural invariants: `0 <= len <= 16`.
+pub fn check_vec_u32(v: collections::VecU32) -> VerifyResult {
+  i32 n = collections::vec_u32_len(v);
+  if n < 0 || n > collections::CONTAINER_CAPACITY {
+    return verify_fail(VerifyError::VectorInvariant, -1, n as i64, 0i64,
+                       "length");
+  }
+  return verify_pass();
+}
+
+/// Validate `MapI32` structural invariants: slot states in `0..2`, live slot
+/// count equals `len`, `0 <= len <= 16`, and no duplicate live keys. Reports
+/// the first bad slot/duplicate with the slot index and key values.
+pub fn check_map_i32(m: collections::MapI32) -> VerifyResult {
+  i32 declared = collections::map_i32_len(m);
+  if declared < 0 || declared > collections::CONTAINER_CAPACITY {
+    return verify_fail(VerifyError::MapInvariant, -1, declared as i64, 0i64,
+                       "length");
+  }
+  i32 live = 0;
+  i32 slot = 0;
+  while slot < collections::CONTAINER_CAPACITY {
+    i32 state = m.states[slot];
+    if state < 0 || state > 2 {
+      return verify_fail(VerifyError::MapInvariant, slot, state as i64, 0i64,
+                         "state");
+    }
+    if state == 1 {
+      live = live + 1;
+      i32 prev = 0;
+      while prev < slot {
+        if m.states[prev] == 1 {
+          if m.keys[prev] == m.keys[slot] {
+            return verify_fail(VerifyError::MapInvariant, slot,
+                               m.keys[prev] as i64, m.keys[slot] as i64,
+                               "duplicate-key");
+          }
+        }
+        prev = prev + 1;
+      }
+    }
+    slot = slot + 1;
+  }
+  if live != declared {
+    return verify_fail(VerifyError::MapInvariant, -1, declared as i64,
+                       live as i64, "length-mismatch");
+  }
+  return verify_pass();
+}
+
+/// Validate `MapString` structural invariants: live slot count equals `len`,
+/// `0 <= len <= 16`, and no duplicate live keys.
+pub fn check_map_string(m: collections::MapString) -> VerifyResult {
+  i32 declared = collections::map_string_len(m);
+  if declared < 0 || declared > collections::CONTAINER_CAPACITY {
+    return verify_fail(VerifyError::MapInvariant, -1, declared as i64, 0i64,
+                       "length");
+  }
+  i32 live = 0;
+  i32 slot = 0;
+  while slot < collections::CONTAINER_CAPACITY {
+    if collections::map_string_slot_live(m, slot) {
+      live = live + 1;
+      i32 prev = 0;
+      while prev < slot {
+        if collections::map_string_slot_live(m, prev) {
+          if collections::map_string_slot_key(m, prev) ==
+             collections::map_string_slot_key(m, slot) {
+            return verify_fail(VerifyError::MapInvariant, slot,
+                               prev as i64, slot as i64, "duplicate-key");
+          }
+        }
+        prev = prev + 1;
+      }
+    }
+    slot = slot + 1;
+  }
+  if live != declared {
+    return verify_fail(VerifyError::MapInvariant, -1, declared as i64,
+                       live as i64, "length-mismatch");
+  }
+  return verify_pass();
+}

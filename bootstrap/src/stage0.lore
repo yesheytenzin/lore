@@ -1,0 +1,5080 @@
+// Lore bootstrap frontend (stage 0) — lexer, parser, canonical token printer.
+//
+// This file is written in the closed bootstrap subset documented in
+// docs/bootstrap.md.  It is compiled by the host compiler to produce the
+// stage0 binary, and it parses its own source to prove the subset is closed.
+// Modes:
+//   ast <file>    validate and print a canonical span-free AST JSON document
+//   canon <file>  validate and print canonical token-layout source
+//   check <file>  validate and print a deterministic diagnostics JSON document
+//
+// It only reads the named source file through os_file_read and writes to
+// stdout/stderr; it never spawns processes or writes files.
+
+import std::encoding;
+
+global TK_EOF: i32 = 0;
+global TK_IDENT: i32 = 1;
+global TK_INT: i32 = 2;
+global TK_STRING: i32 = 3;
+global TK_PUNCT: i32 = 4;
+global TK_KEYWORD: i32 = 5;
+
+struct Token {
+  kind: i32,
+  text: str,
+  line: i32,
+  col: i32,
+}
+
+global g_src: str = "";
+global g_len: usize = 0usize;
+global g_pos: usize = 0usize;
+global g_line: i32 = 1;
+global g_col: i32 = 1;
+
+global g_tok: Token = Token(0, "", 1, 1);
+global g_look: Token = Token(0, "", 1, 1);
+global g_has_look: bool = false;
+global g_failed: bool = false;
+global g_err_code: str = "";
+global g_err_message: str = "";
+global g_err_line: i32 = 0;
+global g_err_col: i32 = 0;
+global g_mode: str = "ast";
+global g_emit: str = "";
+global g_path: str = "";
+global g_canon_started: bool = false;
+global g_canon_indent: i32 = 0;
+global g_canon_first: bool = true;
+global g_canon_line_start: bool = true;
+global g_canon_prev: str = "";
+
+// --- Semantic-checking and IR-lowering tables (fixed bootstrap subset arrays) ---
+global g_struct_names: str[32] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+global g_struct_fields: str[32] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+global g_fn_names: str[256] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+global g_fn_params: str[256] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+global g_fn_ret: str[256] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+global g_global_names: str[256] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+global g_global_types: str[256] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+global g_loc_names: str[96] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+global g_loc_types: str[96] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+global g_loc_depth: i32[96] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_loc_active: i32[96] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_loop_break: i32[16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_loop_continue: i32[16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_n_structs: i32 = 0;
+global g_n_fns: i32 = 0;
+global g_n_globals: i32 = 0;
+global g_n_locals: i32 = 0;
+global g_cur_nparams: i32 = 0;
+global g_loop_depth: i32 = 0;
+global g_scope_depth: i32 = 0;
+global g_cur_ret: str = "void";
+global g_last_json: str = "";
+global g_last_block: str = "";
+global g_last_stmt: str = "";
+global g_ir_body: str = "";
+global g_ir_first: bool = true;
+global g_next_label: i32 = 0;
+global g_item_first: bool = true;
+
+// --- Ownership / borrow / cleanup state (fixed bootstrap subset arrays) ---
+global g_loc_linear: i32[96] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_loc_state: i32[96] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_loc_view: i32[96] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_loc_origin: i32[96] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_loc_line: i32[96] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_loc_col: i32[96] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_loc_last_line: i32[96] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_loc_last_col: i32[96] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_n_views: i32 = 0;
+global g_n_defers: i32 = 0;
+global g_defer_ir: str[32] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+global g_defer_depth: i32[32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_loop_scope: i32[16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_in_defer: i32 = 0;
+global g_borrow_ctx: i32 = 0;
+global g_last_was_borrow: i32 = 0;
+global g_last_borrow_origin: i32 = 0;
+global g_last_borrow_mode: i32 = 0;
+global g_last_borrow_type: str = "";
+global g_lvalue_is_view: i32 = 0;
+global g_lvalue_root_slot: i32 = 0;
+global g_lvalue_has_root: i32 = 0;
+global g_lvalue_simple: i32 = 0;
+
+// --- Bounded contract-checking state (fixed bootstrap subset arrays) ---
+global g_loc_move: i32[96] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+global g_contract_kinds: str[16] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+global g_contract_texts: str[16] = ["", "", "", "", "", "", "", "", "", "", "", "", "", "", "", ""];
+global g_contract_count: i32 = 0;
+global g_contract_mode: i32 = 0;
+global g_contract_result_slot: i32 = -1;
+global g_fn_has_ensures: i32 = 0;
+global g_ir_suppress: i32 = 0;
+global g_cur_fn_name: str = "";
+
+fn byte_str(c: u8) -> str {
+  if c <= 79u8 {
+    if c <= 55u8 {
+      if c <= 43u8 {
+        if c <= 37u8 {
+          if c <= 34u8 {
+            if c <= 33u8 {
+              if c <= 32u8 {
+                return " ";
+              } else {
+                return "!";
+              }
+            } else {
+              return "\"";
+            }
+          } else {
+            if c <= 36u8 {
+              if c <= 35u8 {
+                return "#";
+              } else {
+                return "$";
+              }
+            } else {
+              return "%";
+            }
+          }
+        } else {
+          if c <= 40u8 {
+            if c <= 39u8 {
+              if c <= 38u8 {
+                return "&";
+              } else {
+                return "'";
+              }
+            } else {
+              return "(";
+            }
+          } else {
+            if c <= 42u8 {
+              if c <= 41u8 {
+                return ")";
+              } else {
+                return "*";
+              }
+            } else {
+              return "+";
+            }
+          }
+        }
+      } else {
+        if c <= 49u8 {
+          if c <= 46u8 {
+            if c <= 45u8 {
+              if c <= 44u8 {
+                return ",";
+              } else {
+                return "-";
+              }
+            } else {
+              return ".";
+            }
+          } else {
+            if c <= 48u8 {
+              if c <= 47u8 {
+                return "/";
+              } else {
+                return "0";
+              }
+            } else {
+              return "1";
+            }
+          }
+        } else {
+          if c <= 52u8 {
+            if c <= 51u8 {
+              if c <= 50u8 {
+                return "2";
+              } else {
+                return "3";
+              }
+            } else {
+              return "4";
+            }
+          } else {
+            if c <= 54u8 {
+              if c <= 53u8 {
+                return "5";
+              } else {
+                return "6";
+              }
+            } else {
+              return "7";
+            }
+          }
+        }
+      }
+    } else {
+      if c <= 67u8 {
+        if c <= 61u8 {
+          if c <= 58u8 {
+            if c <= 57u8 {
+              if c <= 56u8 {
+                return "8";
+              } else {
+                return "9";
+              }
+            } else {
+              return ":";
+            }
+          } else {
+            if c <= 60u8 {
+              if c <= 59u8 {
+                return ";";
+              } else {
+                return "<";
+              }
+            } else {
+              return "=";
+            }
+          }
+        } else {
+          if c <= 64u8 {
+            if c <= 63u8 {
+              if c <= 62u8 {
+                return ">";
+              } else {
+                return "?";
+              }
+            } else {
+              return "@";
+            }
+          } else {
+            if c <= 66u8 {
+              if c <= 65u8 {
+                return "A";
+              } else {
+                return "B";
+              }
+            } else {
+              return "C";
+            }
+          }
+        }
+      } else {
+        if c <= 73u8 {
+          if c <= 70u8 {
+            if c <= 69u8 {
+              if c <= 68u8 {
+                return "D";
+              } else {
+                return "E";
+              }
+            } else {
+              return "F";
+            }
+          } else {
+            if c <= 72u8 {
+              if c <= 71u8 {
+                return "G";
+              } else {
+                return "H";
+              }
+            } else {
+              return "I";
+            }
+          }
+        } else {
+          if c <= 76u8 {
+            if c <= 75u8 {
+              if c <= 74u8 {
+                return "J";
+              } else {
+                return "K";
+              }
+            } else {
+              return "L";
+            }
+          } else {
+            if c <= 78u8 {
+              if c <= 77u8 {
+                return "M";
+              } else {
+                return "N";
+              }
+            } else {
+              return "O";
+            }
+          }
+        }
+      }
+    }
+  } else {
+    if c <= 103u8 {
+      if c <= 91u8 {
+        if c <= 85u8 {
+          if c <= 82u8 {
+            if c <= 81u8 {
+              if c <= 80u8 {
+                return "P";
+              } else {
+                return "Q";
+              }
+            } else {
+              return "R";
+            }
+          } else {
+            if c <= 84u8 {
+              if c <= 83u8 {
+                return "S";
+              } else {
+                return "T";
+              }
+            } else {
+              return "U";
+            }
+          }
+        } else {
+          if c <= 88u8 {
+            if c <= 87u8 {
+              if c <= 86u8 {
+                return "V";
+              } else {
+                return "W";
+              }
+            } else {
+              return "X";
+            }
+          } else {
+            if c <= 90u8 {
+              if c <= 89u8 {
+                return "Y";
+              } else {
+                return "Z";
+              }
+            } else {
+              return "[";
+            }
+          }
+        }
+      } else {
+        if c <= 97u8 {
+          if c <= 94u8 {
+            if c <= 93u8 {
+              if c <= 92u8 {
+                return "\\";
+              } else {
+                return "]";
+              }
+            } else {
+              return "^";
+            }
+          } else {
+            if c <= 96u8 {
+              if c <= 95u8 {
+                return "_";
+              } else {
+                return "`";
+              }
+            } else {
+              return "a";
+            }
+          }
+        } else {
+          if c <= 100u8 {
+            if c <= 99u8 {
+              if c <= 98u8 {
+                return "b";
+              } else {
+                return "c";
+              }
+            } else {
+              return "d";
+            }
+          } else {
+            if c <= 102u8 {
+              if c <= 101u8 {
+                return "e";
+              } else {
+                return "f";
+              }
+            } else {
+              return "g";
+            }
+          }
+        }
+      }
+    } else {
+      if c <= 115u8 {
+        if c <= 109u8 {
+          if c <= 106u8 {
+            if c <= 105u8 {
+              if c <= 104u8 {
+                return "h";
+              } else {
+                return "i";
+              }
+            } else {
+              return "j";
+            }
+          } else {
+            if c <= 108u8 {
+              if c <= 107u8 {
+                return "k";
+              } else {
+                return "l";
+              }
+            } else {
+              return "m";
+            }
+          }
+        } else {
+          if c <= 112u8 {
+            if c <= 111u8 {
+              if c <= 110u8 {
+                return "n";
+              } else {
+                return "o";
+              }
+            } else {
+              return "p";
+            }
+          } else {
+            if c <= 114u8 {
+              if c <= 113u8 {
+                return "q";
+              } else {
+                return "r";
+              }
+            } else {
+              return "s";
+            }
+          }
+        }
+      } else {
+        if c <= 121u8 {
+          if c <= 118u8 {
+            if c <= 117u8 {
+              if c <= 116u8 {
+                return "t";
+              } else {
+                return "u";
+              }
+            } else {
+              return "v";
+            }
+          } else {
+            if c <= 120u8 {
+              if c <= 119u8 {
+                return "w";
+              } else {
+                return "x";
+              }
+            } else {
+              return "y";
+            }
+          }
+        } else {
+          if c <= 124u8 {
+            if c <= 123u8 {
+              if c <= 122u8 {
+                return "z";
+              } else {
+                return "{";
+              }
+            } else {
+              return "|";
+            }
+          } else {
+            if c <= 125u8 {
+              return "}";
+            } else {
+              return "~";
+            }
+          }
+        }
+      }
+    }
+  }
+  return encoding::byte_to_str(c);
+}
+
+fn dec_str(x: i32) -> str {
+  if x == 0 {
+    return "0";
+  }
+  i32 v = x;
+  bool neg = false;
+  if v < 0 {
+    neg = true;
+    v = 0 - v;
+  }
+  str digits = "";
+  while v > 0 {
+    i32 d = v % 10;
+    digits = str_concat(byte_str((48 + d) as u8), digits);
+    v = v / 10;
+  }
+  if neg {
+    return str_concat("-", digits);
+  }
+  return digits;
+}
+
+fn hex_digit_char(n: i32) -> str {
+  if n < 10 {
+    return byte_str((48 + n) as u8);
+  }
+  return byte_str((87 + n) as u8);
+}
+
+fn json_escape(s: str) -> str {
+  str out_s = "";
+  usize i = 0usize;
+  usize n = str_len(s);
+  while i < n {
+    u8 c = s[i];
+    if c == 34u8 {
+      out_s = str_concat(out_s, "\\\"");
+    } else if c == 92u8 {
+      out_s = str_concat(out_s, "\\\\");
+    } else if c == 10u8 {
+      out_s = str_concat(out_s, "\\n");
+    } else if c == 13u8 {
+      out_s = str_concat(out_s, "\\r");
+    } else if c == 9u8 {
+      out_s = str_concat(out_s, "\\t");
+    } else if c < 32u8 {
+      i32 v = c as i32;
+      out_s = str_concat(out_s, "\\u00");
+      out_s = str_concat(out_s, hex_digit_char(v / 16));
+      out_s = str_concat(out_s, hex_digit_char(v % 16));
+    } else {
+      out_s = str_concat(out_s, byte_str(c));
+    }
+    i = i + 1usize;
+  }
+  return out_s;
+}
+
+fn d_str(s: str) -> str {
+  return str_concat("\"", str_concat(json_escape(s), "\""));
+}
+
+fn j_str(s: str) -> str {
+  if g_mode != "ast" {
+    return "";
+  }
+  return d_str(s);
+}
+
+fn jcat(a: str, b: str) -> str {
+  if g_mode != "ast" {
+    return "";
+  }
+  return str_concat(a, b);
+}
+
+fn out_lit(s: str) {
+  if g_mode == "ast" {
+    g_emit = str_concat(g_emit, s);
+  }
+}
+
+fn fmt_lit(s: str) {
+  g_emit = str_concat(g_emit, s);
+}
+
+fn fail(code: str, message: str, line: i32, col: i32) {
+  if g_failed {
+    return;
+  }
+  g_failed = true;
+  g_err_code = code;
+  g_err_message = message;
+  g_err_line = line;
+  g_err_col = col;
+}
+
+fn slice_text(start: usize, stop: usize) -> str {
+  str out_s = "";
+  usize i = start;
+  while i < stop {
+    out_s = str_concat(out_s, byte_str(g_src[i]));
+    i = i + 1usize;
+  }
+  return out_s;
+}
+
+fn is_alpha(c: u8) -> bool {
+  return (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8;
+}
+
+fn is_digit(c: u8) -> bool {
+  return c >= 48u8 && c <= 57u8;
+}
+
+fn is_alnum(c: u8) -> bool {
+  return is_alpha(c) || is_digit(c);
+}
+
+fn is_hex(c: u8) -> bool {
+  return is_digit(c) || (c >= 65u8 && c <= 70u8) || (c >= 97u8 && c <= 102u8);
+}
+
+fn is_keyword(s: str) -> bool {
+  if s == "fn" || s == "struct" || s == "enum" || s == "trait" ||
+     s == "impl" || s == "type" || s == "const" || s == "global" ||
+     s == "import" || s == "pub" || s == "extern" || s == "as" ||
+     s == "return" || s == "if" || s == "else" || s == "match" ||
+     s == "while" || s == "for" || s == "in" || s == "loop" ||
+     s == "break" || s == "continue" || s == "defer" || s == "errdefer" ||
+     s == "drop" || s == "unchecked" || s == "test" || s == "true" ||
+     s == "false" || s == "view" || s == "mut" || s == "move" ||
+     s == "linear" || s == "copy" || s == "where" {
+    return true;
+  }
+  return false;
+}
+
+fn bump_char() {
+  u8 c = g_src[g_pos];
+  if c == 10u8 {
+    g_pos = g_pos + 1usize;
+    g_line = g_line + 1;
+    g_col = 1;
+  } else if c == 13u8 {
+    g_pos = g_pos + 1usize;
+    if g_pos < g_len && g_src[g_pos] == 10u8 {
+      g_pos = g_pos + 1usize;
+    }
+    g_line = g_line + 1;
+    g_col = 1;
+  } else {
+    g_pos = g_pos + 1usize;
+    g_col = g_col + 1;
+  }
+}
+
+fn skip_block_comment() {
+  i32 start_line = g_line;
+  i32 start_col = g_col;
+  i32 depth = 0;
+  while g_pos < g_len {
+    if g_pos + 1usize < g_len && g_src[g_pos] == 47u8 &&
+       g_src[g_pos + 1usize] == 42u8 {
+      depth = depth + 1;
+      g_pos = g_pos + 2usize;
+      g_col = g_col + 2;
+    } else if g_pos + 1usize < g_len && g_src[g_pos] == 42u8 &&
+               g_src[g_pos + 1usize] == 47u8 {
+      depth = depth - 1;
+      g_pos = g_pos + 2usize;
+      g_col = g_col + 2;
+      if depth == 0 {
+        return;
+      }
+    } else {
+      bump_char();
+    }
+  }
+  fail("E0001", "unterminated block comment", start_line, start_col);
+}
+
+fn valid_digit(c: u8, base: i32) -> bool {
+  if base == 16 {
+    return is_hex(c);
+  }
+  if base == 2 {
+    return c == 48u8 || c == 49u8;
+  }
+  if base == 8 {
+    return c >= 48u8 && c <= 55u8;
+  }
+  return is_digit(c);
+}
+
+fn valid_suffix(s: str, at: usize) -> bool {
+  usize n = str_len(s);
+  str suf = "";
+  usize i = at;
+  while i < n {
+    suf = str_concat(suf, byte_str(s[i]));
+    i = i + 1usize;
+  }
+  return suf == "i8" || suf == "i16" || suf == "i32" || suf == "i64" ||
+         suf == "u8" || suf == "u16" || suf == "u32" || suf == "u64" ||
+         suf == "isize" || suf == "usize";
+}
+
+fn valid_int_literal(s: str) -> bool {
+  usize n = str_len(s);
+  if n == 0usize {
+    return false;
+  }
+  i32 base = 10;
+  usize i = 0usize;
+  if n >= 2usize && s[0] == 48u8 {
+    u8 b = s[1];
+    if b == 120u8 {
+      base = 16;
+      i = 2usize;
+    } else if b == 98u8 {
+      base = 2;
+      i = 2usize;
+    } else if b == 111u8 {
+      base = 8;
+      i = 2usize;
+    }
+  }
+  usize digits = 0usize;
+  while i < n {
+    u8 c = s[i];
+    if c == 95u8 {
+      i = i + 1usize;
+    } else if valid_digit(c, base) {
+      digits = digits + 1usize;
+      i = i + 1usize;
+    } else {
+      break;
+    }
+  }
+  if digits == 0usize {
+    return false;
+  }
+  if i == n {
+    return true;
+  }
+  return valid_suffix(s, i);
+}
+
+fn lex_string_token(start: usize, start_line: i32, start_col: i32) -> Token {
+  g_pos = g_pos + 1usize;
+  g_col = g_col + 1;
+  while g_pos < g_len {
+    u8 c = g_src[g_pos];
+    if c == 34u8 {
+      g_pos = g_pos + 1usize;
+      g_col = g_col + 1;
+      return Token(TK_STRING, slice_text(start, g_pos), start_line, start_col);
+    }
+    if c == 10u8 || c == 13u8 {
+      fail("E0001", "newline in string literal", start_line, start_col);
+      return Token(TK_EOF, "", start_line, start_col);
+    }
+    if c == 92u8 {
+      g_pos = g_pos + 1usize;
+      g_col = g_col + 1;
+      if g_pos >= g_len {
+        fail("E0001", "unterminated escape in string literal",
+             start_line, start_col);
+        return Token(TK_EOF, "", start_line, start_col);
+      }
+      u8 e = g_src[g_pos];
+      if e == 92u8 || e == 34u8 || e == 110u8 || e == 114u8 ||
+         e == 116u8 || e == 48u8 {
+        g_pos = g_pos + 1usize;
+        g_col = g_col + 1;
+      } else if e == 120u8 {
+        if g_pos + 2usize >= g_len || !is_hex(g_src[g_pos + 1usize]) ||
+           !is_hex(g_src[g_pos + 2usize]) {
+          fail("E0001", "invalid hex escape in string literal",
+               start_line, start_col);
+          return Token(TK_EOF, "", start_line, start_col);
+        }
+        g_pos = g_pos + 3usize;
+        g_col = g_col + 3;
+      } else {
+        fail("E0001", "unsupported escape in string literal",
+             start_line, start_col);
+        return Token(TK_EOF, "", start_line, start_col);
+      }
+    } else {
+      if c >= 128u8 {
+        fail("E0001", "non-ASCII byte outside comment is not in the bootstrap subset",
+             g_line, g_col);
+        return Token(TK_EOF, "", start_line, start_col);
+      }
+      g_pos = g_pos + 1usize;
+      g_col = g_col + 1;
+    }
+  }
+  fail("E0001", "unterminated string literal", start_line, start_col);
+  return Token(TK_EOF, "", start_line, start_col);
+}
+
+fn lex_next() -> Token {
+  while !g_failed {
+    if g_pos >= g_len {
+      return Token(TK_EOF, "", g_line, g_col);
+    }
+    u8 c = g_src[g_pos];
+    if c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8 {
+      bump_char();
+    } else if g_pos + 1usize < g_len && c == 47u8 &&
+              g_src[g_pos + 1usize] == 47u8 {
+      while g_pos < g_len {
+        u8 lc = g_src[g_pos];
+        if lc == 10u8 || lc == 13u8 {
+          break;
+        }
+        g_pos = g_pos + 1usize;
+        g_col = g_col + 1;
+      }
+    } else if g_pos + 1usize < g_len && c == 47u8 &&
+              g_src[g_pos + 1usize] == 42u8 {
+      skip_block_comment();
+    } else {
+      break;
+    }
+  }
+  if g_failed {
+    return Token(TK_EOF, "", g_line, g_col);
+  }
+  if g_pos >= g_len {
+    return Token(TK_EOF, "", g_line, g_col);
+  }
+  usize start = g_pos;
+  i32 start_line = g_line;
+  i32 start_col = g_col;
+  u8 c = g_src[g_pos];
+  if c >= 128u8 {
+    fail("E0001", "non-ASCII byte is not in the bootstrap subset",
+         start_line, start_col);
+    return Token(TK_EOF, "", start_line, start_col);
+  }
+  if c == 34u8 {
+    return lex_string_token(start, start_line, start_col);
+  }
+  if is_alpha(c) {
+    while g_pos < g_len && is_alnum(g_src[g_pos]) {
+      g_pos = g_pos + 1usize;
+      g_col = g_col + 1;
+    }
+    str text = slice_text(start, g_pos);
+    if is_keyword(text) {
+      return Token(TK_KEYWORD, text, start_line, start_col);
+    }
+    return Token(TK_IDENT, text, start_line, start_col);
+  }
+  if is_digit(c) {
+    while g_pos < g_len && (is_alnum(g_src[g_pos]) || g_src[g_pos] == 95u8) {
+      g_pos = g_pos + 1usize;
+      g_col = g_col + 1;
+    }
+    str text = slice_text(start, g_pos);
+    if !valid_int_literal(text) {
+      fail("E0001", "invalid integer literal", start_line, start_col);
+      return Token(TK_EOF, "", start_line, start_col);
+    }
+    return Token(TK_INT, text, start_line, start_col);
+  }
+  if c == 45u8 && g_pos + 1usize < g_len && g_src[g_pos + 1usize] == 62u8 {
+    g_pos = g_pos + 2usize;
+    g_col = g_col + 2;
+    return Token(TK_PUNCT, "->", start_line, start_col);
+  }
+  if c == 58u8 && g_pos + 1usize < g_len && g_src[g_pos + 1usize] == 58u8 {
+    g_pos = g_pos + 2usize;
+    g_col = g_col + 2;
+    return Token(TK_PUNCT, "::", start_line, start_col);
+  }
+  if (c == 61u8 || c == 33u8 || c == 60u8 || c == 62u8) &&
+     g_pos + 1usize < g_len && g_src[g_pos + 1usize] == 61u8 {
+    str text = slice_text(start, start + 2usize);
+    g_pos = g_pos + 2usize;
+    g_col = g_col + 2;
+    return Token(TK_PUNCT, text, start_line, start_col);
+  }
+  if (c == 38u8 || c == 124u8) && g_pos + 1usize < g_len &&
+     g_src[g_pos + 1usize] == c {
+    str text = slice_text(start, start + 2usize);
+    g_pos = g_pos + 2usize;
+    g_col = g_col + 2;
+    return Token(TK_PUNCT, text, start_line, start_col);
+  }
+  if c == 40u8 || c == 41u8 || c == 123u8 || c == 125u8 || c == 91u8 ||
+     c == 93u8 || c == 44u8 || c == 59u8 || c == 58u8 || c == 46u8 ||
+     c == 43u8 || c == 45u8 || c == 42u8 || c == 47u8 || c == 37u8 ||
+     c == 61u8 || c == 60u8 || c == 62u8 || c == 33u8 || c == 38u8 ||
+     c == 124u8 || c == 94u8 || c == 126u8 {
+    str text = slice_text(start, start + 1usize);
+    g_pos = g_pos + 1usize;
+    g_col = g_col + 1;
+    return Token(TK_PUNCT, text, start_line, start_col);
+  }
+  fail("E0001", "unexpected character in source", start_line, start_col);
+  return Token(TK_EOF, "", start_line, start_col);
+}
+
+fn canon_emit_current() {
+  str t = g_tok.text;
+  if t == "}" {
+    if g_canon_indent > 0 {
+      g_canon_indent = g_canon_indent - 1;
+    }
+  }
+  bool newline_before = false;
+  if !g_canon_first {
+    if t == "}" {
+      newline_before = true;
+    } else if g_canon_prev == "{" || g_canon_prev == ";" {
+      newline_before = true;
+    } else if g_canon_prev == "}" && t != "else" {
+      newline_before = true;
+    }
+  }
+  if newline_before {
+    fmt_lit("\n");
+    g_canon_line_start = true;
+  }
+  if g_canon_line_start {
+    append_indent(g_canon_indent);
+    g_canon_line_start = false;
+  } else if !g_canon_first && canon_needs_space(g_canon_prev, t) {
+    fmt_lit(" ");
+  }
+  fmt_lit(t);
+  if t == "{" {
+    g_canon_indent = g_canon_indent + 1;
+  }
+  g_canon_first = false;
+  g_canon_prev = t;
+}
+
+fn advance() {
+  if g_mode == "canon" && g_canon_started && g_tok.kind != TK_EOF {
+    canon_emit_current();
+  }
+  if g_has_look {
+    g_tok = g_look;
+    g_has_look = false;
+  } else {
+    g_tok = lex_next();
+  }
+  if g_mode == "canon" && !g_canon_started {
+    g_canon_started = true;
+  }
+}
+
+fn peek_tok() -> Token {
+  if !g_has_look {
+    g_look = lex_next();
+    g_has_look = true;
+  }
+  return g_look;
+}
+
+fn fail_here(message: str) {
+  fail("E0002", message, g_tok.line, g_tok.col);
+}
+
+fn is_punct(text: str) -> bool {
+  return g_tok.kind == TK_PUNCT && g_tok.text == text;
+}
+
+fn is_kw(text: str) -> bool {
+  return g_tok.kind == TK_KEYWORD && g_tok.text == text;
+}
+
+fn is_word(text: str) -> bool {
+  return g_tok.kind == TK_IDENT && g_tok.text == text;
+}
+
+fn tok_start_off() -> usize {
+  usize n = str_len(g_tok.text);
+  if g_pos >= n {
+    return g_pos - n;
+  }
+  return 0usize;
+}
+
+fn expect_punct(text: str) {
+  if g_failed {
+    return;
+  }
+  if !is_punct(text) {
+    fail_here(str_concat("expected '", str_concat(text, "'")));
+    return;
+  }
+  advance();
+}
+
+fn expect_kw(text: str) {
+  if g_failed {
+    return;
+  }
+  if !is_kw(text) {
+    fail_here(str_concat("expected '", str_concat(text, "'")));
+    return;
+  }
+  advance();
+}
+
+fn take_ident() -> str {
+  if g_failed {
+    return "";
+  }
+  if g_tok.kind != TK_IDENT {
+    fail_here("expected identifier");
+    return "";
+  }
+  str name = g_tok.text;
+  advance();
+  return name;
+}
+
+fn parse_path_text() -> str {
+  str p = take_ident();
+  while !g_failed && is_punct("::") {
+    advance();
+    str part = take_ident();
+    if g_failed {
+      return p;
+    }
+    p = str_concat(p, str_concat("::", part));
+  }
+  return p;
+}
+
+fn is_plain_decimal(s: str) -> bool {
+  usize n = str_len(s);
+  if n == 0usize {
+    return false;
+  }
+  usize i = 0usize;
+  while i < n {
+    u8 c = s[i];
+    if c < 48u8 || c > 57u8 {
+      return false;
+    }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn parse_type_name() -> str {
+  str prefix = "";
+  if is_kw("linear") {
+    advance();
+    prefix = "linear ";
+  }
+  if is_kw("view") {
+    advance();
+    if is_kw("mut") {
+      advance();
+      prefix = str_concat(prefix, "view mut ");
+    } else {
+      prefix = str_concat(prefix, "view ");
+    }
+  }
+  str t = take_ident();
+  while !g_failed && is_punct("[") {
+    advance();
+    if is_punct("]") {
+      fail_here("unsupported unsized array type in bootstrap subset");
+      return prefix;
+    }
+    if g_tok.kind != TK_INT || !is_plain_decimal(g_tok.text) {
+      fail_here("array length must be a decimal integer");
+      return prefix;
+    }
+    str len_text = g_tok.text;
+    advance();
+    expect_punct("]");
+    t = str_concat(t, str_concat("[", str_concat(len_text, "]")));
+  }
+  if prefix != "" {
+    return str_concat(prefix, t);
+  }
+  return t;
+}
+
+fn parse_import_item() {
+  out_lit("{\"kind\":\"import\",\"path\":");
+  advance();
+  str p = parse_path_text();
+  if !g_failed {
+    out_lit(j_str(p));
+  }
+  expect_punct(";");
+  out_lit("}");
+}
+
+fn parse_struct_item() {
+  out_lit("{\"kind\":\"struct\",\"name\":");
+  advance();
+  str name = take_ident();
+  out_lit(j_str(name));
+  out_lit(",\"fields\":[");
+  expect_punct("{");
+  bool first = true;
+  while !g_failed && !is_punct("}") && g_tok.kind != TK_EOF {
+    if !first {
+      out_lit(",");
+    }
+    first = false;
+    out_lit("{\"name\":");
+    str field_name = take_ident();
+    out_lit(j_str(field_name));
+    out_lit(",\"type\":");
+    expect_punct(":");
+    str field_type = parse_type_name();
+    out_lit(j_str(field_type));
+    out_lit("}");
+    if is_punct(",") {
+      advance();
+    } else {
+      break;
+    }
+  }
+  expect_punct("}");
+  out_lit("]}");
+}
+
+fn parse_global_item() {
+  out_lit("{\"kind\":\"global\",\"name\":");
+  advance();
+  str name = take_ident();
+  out_lit(j_str(name));
+  out_lit(",\"type\":");
+  expect_punct(":");
+  str ty = parse_type_name();
+  out_lit(j_str(ty));
+  out_lit(",\"init\":");
+  expect_punct("=");
+  str init = parse_expr();
+  out_lit(init);
+  out_lit("}");
+  expect_punct(";");
+}
+
+fn parse_fn_item() {
+  out_lit("{\"kind\":\"fn\",\"name\":");
+  advance();
+  str name = take_ident();
+  out_lit(j_str(name));
+  out_lit(",\"params\":[");
+  expect_punct("(");
+  bool first = true;
+  while !g_failed && !is_punct(")") && g_tok.kind != TK_EOF {
+    if !first {
+      out_lit(",");
+    }
+    first = false;
+    out_lit("{\"name\":");
+    str pmod = "";
+    if is_kw("move") {
+      advance();
+      pmod = ",\"move\":true";
+    } else if is_kw("mut") {
+      advance();
+      pmod = ",\"mut\":true";
+    }
+    str pname = take_ident();
+    out_lit(j_str(pname));
+    out_lit(",\"type\":");
+    expect_punct(":");
+    str ptype = parse_type_name();
+    out_lit(j_str(ptype));
+    out_lit(pmod);
+    out_lit("}");
+    if is_punct(",") {
+      advance();
+    } else {
+      break;
+    }
+  }
+  expect_punct(")");
+  out_lit("],\"returns\":");
+  if is_punct("->") {
+    advance();
+    str ret = parse_type_name();
+    out_lit(j_str(ret));
+  } else {
+    out_lit("null");
+  }
+  out_lit(",\"contracts\":[");
+  bool cfirst = true;
+  while !g_failed && (is_word("requires") || is_word("ensures") ||
+                      is_word("invariant") || is_word("decreases")) {
+    if !cfirst {
+      out_lit(",");
+    }
+    cfirst = false;
+    str ckind = g_tok.text;
+    advance();
+    out_lit("{\"kind\":");
+    out_lit(j_str(ckind));
+    out_lit(",\"expr\":");
+    str cexpr = parse_expr();
+    out_lit(cexpr);
+    out_lit("}");
+  }
+  out_lit("],\"body\":");
+  parse_block();
+  out_lit("}");
+}
+
+fn parse_if_stmt() {
+  out_lit("{\"kind\":\"if\",\"cond\":");
+  advance();
+  str cond = parse_expr();
+  out_lit(cond);
+  out_lit(",\"then\":");
+  parse_block();
+  out_lit(",\"else\":");
+  if !g_failed && is_kw("else") {
+    advance();
+    if is_kw("if") {
+      out_lit("[");
+      parse_if_stmt();
+      out_lit("]");
+    } else {
+      parse_block();
+    }
+  } else {
+    out_lit("null");
+  }
+  out_lit("}");
+}
+
+fn spec_advance() {
+  if g_has_look {
+    g_tok = g_look;
+    g_has_look = false;
+  } else {
+    g_tok = lex_next();
+  }
+}
+
+fn stmt_starts_var() -> bool {
+  usize s_pos = g_pos;
+  i32 s_line = g_line;
+  i32 s_col = g_col;
+  i32 s_tok_kind = g_tok.kind;
+  str s_tok_text = dupstr(g_tok.text);
+  i32 s_tok_line = g_tok.line;
+  i32 s_tok_col = g_tok.col;
+  i32 s_look_kind = g_look.kind;
+  str s_look_text = dupstr(g_look.text);
+  i32 s_look_line = g_look.line;
+  i32 s_look_col = g_look.col;
+  bool s_has_look = g_has_look;
+  bool s_failed = g_failed;
+  str s_code = g_err_code;
+  str s_msg = g_err_message;
+  i32 s_err_line = g_err_line;
+  i32 s_err_col = g_err_col;
+  bool ok = false;
+  if is_kw("linear") {
+    spec_advance();
+  }
+  if is_kw("view") {
+    spec_advance();
+    if is_kw("mut") {
+      spec_advance();
+    }
+  }
+  if g_tok.kind == TK_IDENT {
+    spec_advance();
+    while !g_failed && is_punct("[") {
+      spec_advance();
+      if g_tok.kind != TK_INT || !is_plain_decimal(g_tok.text) {
+        break;
+      }
+      spec_advance();
+      if !is_punct("]") {
+        break;
+      }
+      spec_advance();
+    }
+    if !g_failed && g_tok.kind == TK_IDENT {
+      spec_advance();
+      if is_punct("=") {
+        ok = true;
+      }
+    }
+  }
+  g_pos = s_pos;
+  g_line = s_line;
+  g_col = s_col;
+  g_tok = Token(s_tok_kind, s_tok_text, s_tok_line, s_tok_col);
+  g_look = Token(s_look_kind, s_look_text, s_look_line, s_look_col);
+  g_has_look = s_has_look;
+  g_failed = s_failed;
+  g_err_code = s_code;
+  g_err_message = s_msg;
+  g_err_line = s_err_line;
+  g_err_col = s_err_col;
+  return ok;
+}
+
+fn parse_stmt() {
+  if g_failed {
+    return;
+  }
+  if is_kw("defer") || is_kw("errdefer") {
+    str kind = g_tok.text;
+    advance();
+    out_lit("{\"kind\":");
+    out_lit(j_str(kind));
+    out_lit(",\"body\":");
+    parse_block();
+    out_lit("}");
+    return;
+  }
+  if is_kw("return") {
+    advance();
+    out_lit("{\"kind\":\"return\",\"value\":");
+    if is_punct(";") {
+      out_lit("null");
+    } else {
+      str value = parse_expr();
+      out_lit(value);
+    }
+    expect_punct(";");
+    out_lit("}");
+    return;
+  }
+  if is_kw("if") {
+    parse_if_stmt();
+    return;
+  }
+  if is_kw("while") {
+    out_lit("{\"kind\":\"while\",\"cond\":");
+    advance();
+    str cond = parse_expr();
+    out_lit(cond);
+    out_lit(",\"body\":");
+    parse_block();
+    out_lit("}");
+    return;
+  }
+  if is_kw("break") {
+    advance();
+    expect_punct(";");
+    out_lit("{\"kind\":\"break\"}");
+    return;
+  }
+  if is_kw("continue") {
+    advance();
+    expect_punct(";");
+    out_lit("{\"kind\":\"continue\"}");
+    return;
+  }
+  if g_tok.kind == TK_KEYWORD && !is_kw("linear") && !is_kw("view") {
+    fail_here("unsupported statement in bootstrap subset");
+    return;
+  }
+  if (g_tok.kind == TK_IDENT || is_kw("linear") || is_kw("view")) &&
+     stmt_starts_var() {
+    str ty = parse_type_name();
+    str name = take_ident();
+    expect_punct("=");
+    str init = parse_expr();
+    expect_punct(";");
+    out_lit("{\"kind\":\"var\",\"type\":");
+    out_lit(j_str(ty));
+    out_lit(",\"name\":");
+    out_lit(j_str(name));
+    out_lit(",\"init\":");
+    out_lit(init);
+    out_lit("}");
+    return;
+  }
+  str target = parse_expr();
+  if g_failed {
+    return;
+  }
+  if is_punct("=") {
+    advance();
+    str value = parse_expr();
+    expect_punct(";");
+    out_lit("{\"kind\":\"assign\",\"target\":");
+    out_lit(target);
+    out_lit(",\"value\":");
+    out_lit(value);
+    out_lit("}");
+    return;
+  }
+  expect_punct(";");
+  out_lit("{\"kind\":\"expr\",\"expr\":");
+  out_lit(target);
+  out_lit("}");
+}
+
+fn parse_block() {
+  if g_failed {
+    return;
+  }
+  if !is_punct("{") {
+    fail_here("expected '{'");
+    return;
+  }
+  advance();
+  out_lit("[");
+  bool first = true;
+  while !g_failed && !is_punct("}") && g_tok.kind != TK_EOF {
+    if !first {
+      out_lit(",");
+    }
+    first = false;
+    parse_stmt();
+  }
+  if !is_punct("}") {
+    fail_here("expected '}'");
+    return;
+  }
+  advance();
+  out_lit("]");
+}
+
+fn j_bin(op: str, left: str, right: str) -> str {
+  return jcat("{\"kind\":\"binary\",\"op\":",
+         jcat(j_str(op),
+         jcat(",\"left\":", jcat(left,
+         jcat(",\"right\":", jcat(right, "}"))))));
+}
+
+fn parse_primary() -> str {
+  if g_failed {
+    return "null";
+  }
+  if g_tok.kind == TK_INT {
+    str text = g_tok.text;
+    advance();
+    return jcat("{\"kind\":\"int\",\"text\":",
+           jcat(j_str(text), "}"));
+  }
+  if g_tok.kind == TK_STRING {
+    str text = g_tok.text;
+    advance();
+    return jcat("{\"kind\":\"str\",\"text\":",
+           jcat(j_str(text), "}"));
+  }
+  if is_kw("true") {
+    advance();
+    return "{\"kind\":\"bool\",\"value\":true}";
+  }
+  if is_kw("false") {
+    advance();
+    return "{\"kind\":\"bool\",\"value\":false}";
+  }
+  if g_tok.kind == TK_IDENT {
+    str name = parse_path_text();
+    return jcat("{\"kind\":\"ident\",\"name\":",
+           jcat(j_str(name), "}"));
+  }
+  if is_punct("[") {
+    advance();
+    str elems = "[";
+    bool first = true;
+    while !g_failed && !is_punct("]") && g_tok.kind != TK_EOF {
+      if !first {
+        elems = jcat(elems, ",");
+      }
+      first = false;
+      str el = parse_expr();
+      elems = jcat(elems, el);
+      if is_punct(",") {
+        advance();
+      } else {
+        break;
+      }
+    }
+    expect_punct("]");
+    elems = jcat(elems, "]");
+    return jcat("{\"kind\":\"array\",\"elems\":",
+           jcat(elems, "}"));
+  }
+  if is_punct("(") {
+    advance();
+    str inner = parse_expr();
+    expect_punct(")");
+    return jcat("{\"kind\":\"paren\",\"expr\":",
+           jcat(inner, "}"));
+  }
+  fail_here("expected expression");
+  return "null";
+}
+
+fn parse_postfix() -> str {
+  str base = parse_primary();
+  while !g_failed {
+    if is_punct("(") {
+      advance();
+      str args = "[";
+      bool first = true;
+      while !g_failed && !is_punct(")") && g_tok.kind != TK_EOF {
+        if !first {
+          args = jcat(args, ",");
+        }
+        first = false;
+        str arg = parse_expr();
+        args = jcat(args, arg);
+        if is_punct(",") {
+          advance();
+        } else {
+          break;
+        }
+      }
+      expect_punct(")");
+      args = jcat(args, "]");
+      base = jcat("{\"kind\":\"call\",\"callee\":",
+             jcat(base, jcat(",\"args\":", jcat(args, "}"))));
+    } else if is_punct(".") {
+      advance();
+      str field = take_ident();
+      base = jcat("{\"kind\":\"member\",\"base\":",
+             jcat(base, jcat(",\"field\":",
+             jcat(j_str(field), "}"))));
+    } else if is_punct("[") {
+      advance();
+      str index = parse_expr();
+      expect_punct("]");
+      base = jcat("{\"kind\":\"index\",\"base\":",
+             jcat(base, jcat(",\"index\":",
+             jcat(index, "}"))));
+    } else if is_kw("as") {
+      advance();
+      str ty = parse_type_name();
+      base = jcat("{\"kind\":\"cast\",\"expr\":",
+             jcat(base, jcat(",\"type\":",
+             jcat(j_str(ty), "}"))));
+    } else {
+      break;
+    }
+  }
+  return base;
+}
+
+fn parse_unary() -> str {
+  if g_failed {
+    return "null";
+  }
+  if is_kw("move") {
+    advance();
+    str operand = parse_unary();
+    return jcat("{\"kind\":\"move\",\"expr\":", jcat(operand, "}"));
+  }
+  if is_punct("*") {
+    advance();
+    str operand = parse_unary();
+    return jcat("{\"kind\":\"deref\",\"expr\":", jcat(operand, "}"));
+  }
+  if is_punct("&") {
+    advance();
+    str mode = "shared";
+    if is_kw("mut") {
+      advance();
+      mode = "mut";
+    }
+    str operand = parse_unary();
+    return jcat("{\"kind\":\"borrow\",\"mode\":",
+           jcat(j_str(mode), jcat(",\"expr\":", jcat(operand, "}"))));
+  }
+  if is_punct("!") || is_punct("-") {
+    str op = g_tok.text;
+    advance();
+    str operand = parse_unary();
+    return jcat("{\"kind\":\"unary\",\"op\":",
+           jcat(j_str(op), jcat(",\"expr\":",
+           jcat(operand, "}"))));
+  }
+  return parse_postfix();
+}
+
+fn parse_mul() -> str {
+  str left = parse_unary();
+  while !g_failed && (is_punct("*") || is_punct("/") || is_punct("%")) {
+    str op = g_tok.text;
+    advance();
+    str right = parse_unary();
+    left = j_bin(op, left, right);
+  }
+  return left;
+}
+
+fn parse_add() -> str {
+  str left = parse_mul();
+  while !g_failed && (is_punct("+") || is_punct("-")) {
+    str op = g_tok.text;
+    advance();
+    str right = parse_mul();
+    left = j_bin(op, left, right);
+  }
+  return left;
+}
+
+fn parse_cmp() -> str {
+  str left = parse_add();
+  while !g_failed && (is_punct("==") || is_punct("!=") || is_punct("<") ||
+                      is_punct("<=") || is_punct(">") || is_punct(">=")) {
+    str op = g_tok.text;
+    advance();
+    str right = parse_add();
+    left = j_bin(op, left, right);
+  }
+  return left;
+}
+
+fn parse_and() -> str {
+  str left = parse_cmp();
+  while !g_failed && is_punct("&&") {
+    advance();
+    str right = parse_cmp();
+    left = j_bin("&&", left, right);
+  }
+  return left;
+}
+
+fn parse_or() -> str {
+  str left = parse_and();
+  while !g_failed && is_punct("||") {
+    advance();
+    str right = parse_and();
+    left = j_bin("||", left, right);
+  }
+  return left;
+}
+
+fn parse_expr() -> str {
+  return parse_or();
+}
+
+fn parse_item() {
+  if g_failed {
+    return;
+  }
+  if is_kw("import") {
+    parse_import_item();
+    return;
+  }
+  if is_kw("struct") {
+    parse_struct_item();
+    return;
+  }
+  if is_kw("global") {
+    parse_global_item();
+    return;
+  }
+  if is_kw("fn") {
+    parse_fn_item();
+    return;
+  }
+  fail_here("unsupported top-level item in bootstrap subset");
+}
+
+fn parse_program() {
+  g_emit = "";
+  if g_mode == "canon" {
+    g_canon_started = false;
+    g_canon_indent = 0;
+    g_canon_first = true;
+    g_canon_line_start = true;
+    g_canon_prev = "";
+  }
+  if g_mode == "ast" {
+    out_lit("{\"schema_version\":1,\"items\":[");
+  }
+  advance();
+  bool first = true;
+  while !g_failed && g_tok.kind != TK_EOF {
+    if !first && g_mode == "ast" {
+      out_lit(",");
+    }
+    first = false;
+    parse_item();
+  }
+  if g_mode == "ast" && !g_failed {
+    out_lit("]}");
+  }
+}
+
+fn append_indent(level: i32) {
+  i32 i = 0;
+  while i < level {
+    fmt_lit("  ");
+    i = i + 1;
+  }
+}
+
+fn canon_needs_space(prev: str, cur: str) -> bool {
+  if prev == "(" || prev == "[" || prev == "." || prev == "::" {
+    return false;
+  }
+  if cur == ")" || cur == "]" || cur == "," || cur == ";" || cur == "." ||
+     cur == "::" || cur == ":" || cur == "(" {
+    return false;
+  }
+  return true;
+}
+
+fn print_diag_text() {
+  eprint_str(g_path);
+  eprint_str(":");
+  eprint_str(dec_str(g_err_line));
+  eprint_str(":");
+  eprint_str(dec_str(g_err_col));
+  eprint_str(": ");
+  eprint_str(g_err_code);
+  eprint_str(": ");
+  eprint_str(g_err_message);
+  eprint_nl();
+}
+
+fn print_check_json(ok: bool) {
+  print_str("{\"schema_version\":1,\"ok\":");
+  if ok {
+    print_str("true");
+  } else {
+    print_str("false");
+  }
+  print_str(",\"diagnostics\":");
+  if ok {
+    print_str("[]}\n");
+  } else {
+    print_str("[{\"path\":");
+    print_str(d_str(g_path));
+    print_str(",\"code\":");
+    print_str(d_str(g_err_code));
+    print_str(",\"line\":");
+    print_str(dec_str(g_err_line));
+    print_str(",\"column\":");
+    print_str(dec_str(g_err_col));
+    print_str(",\"message\":");
+    print_str(d_str(g_err_message));
+    print_str("}]}\n");
+  }
+}
+
+fn cat(a: str, b: str) -> str {
+  return str_concat(a, b);
+}
+
+fn dupstr(s: str) -> str {
+  return str_concat(s, "");
+}
+
+fn str_slice2(s: str, start: usize, stop: usize) -> str {
+  str out_s = "";
+  usize i = start;
+  while i < stop {
+    out_s = cat(out_s, byte_str(s[i]));
+    i = i + 1usize;
+  }
+  return out_s;
+}
+
+fn str_ends_with(s: str, suf: str) -> bool {
+  usize n = str_len(s);
+  usize m = str_len(suf);
+  if m > n {
+    return false;
+  }
+  usize i = 0usize;
+  while i < m {
+    if s[n - m + i] != suf[i] {
+      return false;
+    }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn str_starts_with(s: str, prefix: str) -> bool {
+  usize n = str_len(s);
+  usize m = str_len(prefix);
+  if m > n {
+    return false;
+  }
+  usize i = 0usize;
+  while i < m {
+    if s[i] != prefix[i] {
+      return false;
+    }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn type_is_view(t: str) -> bool {
+  return str_starts_with(t, "view ");
+}
+
+fn type_is_view_mut(t: str) -> bool {
+  return str_starts_with(t, "view mut ");
+}
+
+fn type_view_base(t: str) -> str {
+  if str_starts_with(t, "view mut ") {
+    return str_slice2(t, 9usize, str_len(t));
+  }
+  if str_starts_with(t, "view ") {
+    return str_slice2(t, 5usize, str_len(t));
+  }
+  return t;
+}
+
+fn type_is_linear(t: str) -> bool {
+  return str_starts_with(t, "linear ");
+}
+
+fn type_linear_base(t: str) -> str {
+  if str_starts_with(t, "linear ") {
+    return str_slice2(t, 7usize, str_len(t));
+  }
+  return t;
+}
+
+fn type_has_prefix(t: str) -> bool {
+  return type_is_linear(t) || type_is_view(t);
+}
+
+fn type_base_of(t: str) -> str {
+  str u = type_linear_base(t);
+  u = type_view_base(u);
+  usize n = str_len(u);
+  usize i = 0usize;
+  while i < n && u[i] != 91u8 {
+    i = i + 1usize;
+  }
+  return str_slice2(u, 0usize, i);
+}
+
+fn type_has_array(t: str) -> bool {
+  usize n = str_len(t);
+  usize i = 0usize;
+  while i < n {
+    if t[i] == 91u8 {
+      return true;
+    }
+    i = i + 1usize;
+  }
+  return false;
+}
+
+fn type_elem_of(t: str) -> str {
+  usize n = str_len(t);
+  usize last = n;
+  usize i = 0usize;
+  while i < n {
+    if t[i] == 91u8 {
+      last = i;
+    }
+    i = i + 1usize;
+  }
+  return str_slice2(t, 0usize, last);
+}
+
+fn is_int_type(t: str) -> bool {
+  return t == "i8" || t == "i16" || t == "i32" || t == "i64" ||
+         t == "u8" || t == "u16" || t == "u32" || t == "u64" ||
+         t == "isize" || t == "usize";
+}
+
+fn is_primitive_type(t: str) -> bool {
+  return is_int_type(t) || t == "bool" || t == "str";
+}
+
+fn array_suffix_valid(t: str) -> bool {
+  usize n = str_len(t);
+  usize i = 0usize;
+  while i < n && t[i] != 91u8 {
+    i = i + 1usize;
+  }
+  while i < n {
+    if t[i] != 91u8 {
+      return false;
+    }
+    i = i + 1usize;
+    bool any = false;
+    bool nonzero = false;
+    while i < n && t[i] != 93u8 {
+      u8 c = t[i];
+      if c < 48u8 || c > 57u8 {
+        return false;
+      }
+      any = true;
+      if c != 48u8 {
+        nonzero = true;
+      }
+      i = i + 1usize;
+    }
+    if !any || !nonzero || i >= n || t[i] != 93u8 {
+      return false;
+    }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn struct_index(name: str) -> i32 {
+  i32 i = 0;
+  while i < g_n_structs {
+    if g_struct_names[i] == name {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn fn_index(name: str) -> i32 {
+  i32 i = 0;
+  while i < g_n_fns {
+    if g_fn_names[i] == name {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn global_index(name: str) -> i32 {
+  i32 i = 0;
+  while i < g_n_globals {
+    if g_global_names[i] == name {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn local_index(name: str) -> i32 {
+  i32 i = g_n_locals - 1;
+  while i >= 0 {
+    if g_loc_active[i] == 1 && g_loc_names[i] == name {
+      return i;
+    }
+    i = i - 1;
+  }
+  return -1;
+}
+
+fn local_exists_here(name: str) -> bool {
+  i32 i = g_n_locals - 1;
+  while i >= 0 {
+    if g_loc_active[i] == 1 && g_loc_depth[i] == g_scope_depth &&
+       g_loc_names[i] == name {
+      return true;
+    }
+    i = i - 1;
+  }
+  return false;
+}
+
+fn decl_exists(name: str) -> bool {
+  return struct_index(name) >= 0 || fn_index(name) >= 0 ||
+         global_index(name) >= 0;
+}
+
+fn type_is_valid(t: str, allow_void: bool) -> bool {
+  if type_is_linear(t) && type_is_view(t) {
+    return false;
+  }
+  str base = type_base_of(t);
+  if base == "" || !array_suffix_valid(t) {
+    return false;
+  }
+  if base == "void" {
+    return allow_void && !type_has_array(t) && !type_has_prefix(t);
+  }
+  if is_primitive_type(base) {
+    return true;
+  }
+  return struct_index(base) >= 0;
+}
+
+fn param_is_move(p: str) -> bool {
+  return str_starts_with(p, "move ");
+}
+
+fn param_base_type(p: str) -> str {
+  if str_starts_with(p, "move ") {
+    return str_slice2(p, 5usize, str_len(p));
+  }
+  return p;
+}
+
+fn encode_states(n: i32) -> str {
+  str out_s = "";
+  i32 i = 0;
+  while i < n {
+    i32 st = g_loc_state[i];
+    out_s = cat(out_s, byte_str((48 + st) as u8));
+    i = i + 1;
+  }
+  return out_s;
+}
+
+fn decode_states(s: str, n: i32) {
+  i32 i = 0;
+  while i < n {
+    g_loc_state[i] = (s[i] as i32) - 48;
+    i = i + 1;
+  }
+}
+
+fn merge_states(a: i32, b: i32) -> i32 {
+  if a == b {
+    return a;
+  }
+  return 2;
+}
+
+fn find_view_conflict(origin_slot: i32, access_mode: i32,
+                      exclude_slot: i32) -> i32 {
+  if g_n_views <= 0 {
+    return -1;
+  }
+  i32 i = 0;
+  while i < g_n_locals {
+    if g_loc_active[i] == 1 && g_loc_view[i] != 0 &&
+       i != exclude_slot && g_loc_origin[i] == origin_slot {
+      if access_mode == 1 {
+        if g_loc_view[i] == 2 {
+          return i;
+        }
+      } else {
+        return i;
+      }
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn check_state_read(slot: i32, line: i32, col: i32) -> bool {
+  if g_loc_state[slot] == 1 {
+    fail("E0301", cat("use of moved value '",
+         cat(g_loc_names[slot], "'")), line, col);
+    return false;
+  }
+  if g_loc_state[slot] == 2 {
+    fail("E0301", cat("use of possibly-moved value '",
+         cat(g_loc_names[slot], "'")), line, col);
+    return false;
+  }
+  return true;
+}
+
+fn check_state_consume(slot: i32, line: i32, col: i32) -> bool {
+  i32 st = g_loc_state[slot];
+  if st != 0 {
+    if g_loc_linear[slot] == 1 {
+      if st == 1 {
+        fail("E0304", cat("linear value '",
+             cat(g_loc_names[slot], "' is consumed more than once")), line, col);
+      } else {
+        fail("E0304", cat("linear value '",
+             cat(g_loc_names[slot], "' may already have been consumed")), line, col);
+      }
+      return false;
+    }
+    if st == 1 {
+      fail("E0301", cat("use of moved value '",
+           cat(g_loc_names[slot], "'")), line, col);
+    } else {
+      fail("E0301", cat("use of possibly-moved value '",
+           cat(g_loc_names[slot], "'")), line, col);
+    }
+    return false;
+  }
+  return true;
+}
+
+fn check_origin_conflict(slot: i32, access_mode: i32, exclude_slot: i32,
+                         what: str, line: i32, col: i32) -> bool {
+  i32 vi = find_view_conflict(slot, access_mode, exclude_slot);
+  if vi < 0 {
+    return true;
+  }
+  fail("E0302", cat(what, cat(" '", cat(g_loc_names[slot],
+       cat("' while borrowed by view '", cat(g_loc_names[vi], "'"))))),
+       line, col);
+  return false;
+}
+
+fn ir_append_raw(s: str) {
+  if s == "" || g_ir_suppress > 0 {
+    return;
+  }
+  if g_ir_first {
+    g_ir_body = s;
+    g_ir_first = false;
+  } else {
+    g_ir_body = cat(g_ir_body, cat(",", s));
+  }
+}
+
+fn emit_defers_scope(depth: i32) {
+  i32 i = g_n_defers - 1;
+  while i >= 0 {
+    if g_defer_depth[i] == depth {
+      ir_append_raw(g_defer_ir[i]);
+    }
+    i = i - 1;
+  }
+}
+
+fn emit_defers_from(min_depth: i32) {
+  i32 i = g_n_defers - 1;
+  while i >= 0 {
+    if g_defer_depth[i] >= min_depth {
+      ir_append_raw(g_defer_ir[i]);
+    }
+    i = i - 1;
+  }
+}
+
+fn pop_defers_scope(depth: i32) {
+  i32 w = 0;
+  i32 i = 0;
+  while i < g_n_defers {
+    if g_defer_depth[i] < depth {
+      if w != i {
+        g_defer_ir[w] = g_defer_ir[i];
+        g_defer_depth[w] = g_defer_depth[i];
+      }
+      w = w + 1;
+    }
+    i = i + 1;
+  }
+  g_n_defers = w;
+}
+
+fn check_linear_exit(depth: i32, all_deeper: bool) -> bool {
+  i32 i = 0;
+  while i < g_n_locals {
+    if g_loc_active[i] == 1 && g_loc_linear[i] == 1 {
+      bool in_scope = false;
+      if all_deeper {
+        in_scope = g_loc_depth[i] >= depth;
+      } else {
+        in_scope = g_loc_depth[i] == depth;
+      }
+      if in_scope && g_loc_state[i] != 1 {
+        fail("E0303", cat("linear value '", cat(g_loc_names[i],
+             "' is not consumed on every exit path")),
+             g_loc_line[i], g_loc_col[i]);
+        return false;
+      }
+    }
+    i = i + 1;
+  }
+  return true;
+}
+
+fn kv_value(compact: str, key: str) -> str {
+  usize n = str_len(compact);
+  usize i = 0usize;
+  while i < n {
+    usize ks = i;
+    while i < n && compact[i] != 58u8 && compact[i] != 59u8 {
+      i = i + 1usize;
+    }
+    if i < n && compact[i] == 58u8 {
+      usize vs = i + 1usize;
+      usize j = vs;
+      while j < n && compact[j] != 59u8 {
+        j = j + 1usize;
+      }
+      str k = str_slice2(compact, ks, i);
+      if k == key {
+        return str_slice2(compact, vs, j);
+      }
+      if j < n {
+        i = j + 1usize;
+      } else {
+        i = j;
+      }
+    } else if i < n {
+      i = i + 1usize;
+    }
+  }
+  return "";
+}
+
+fn kv_count(compact: str) -> i32 {
+  i32 count = 0;
+  usize n = str_len(compact);
+  usize i = 0usize;
+  while i < n {
+    if compact[i] == 59u8 {
+      count = count + 1;
+    }
+    i = i + 1usize;
+  }
+  return count;
+}
+
+fn kv_at(compact: str, idx: i32) -> str {
+  if idx < 0 {
+    return "";
+  }
+  i32 cur = 0;
+  usize n = str_len(compact);
+  usize i = 0usize;
+  while i < n {
+    usize j = i;
+    while j < n && compact[j] != 59u8 {
+      j = j + 1usize;
+    }
+    if cur == idx {
+      usize vs = i;
+      while vs < j && compact[vs] != 58u8 {
+        vs = vs + 1usize;
+      }
+      if vs < j {
+        return str_slice2(compact, vs + 1usize, j);
+      }
+      return "";
+    }
+    cur = cur + 1;
+    if j < n {
+      i = j + 1usize;
+    } else {
+      i = j;
+    }
+  }
+  return "";
+}
+
+fn kv_key_at(compact: str, idx: i32) -> str {
+  if idx < 0 {
+    return "";
+  }
+  i32 cur = 0;
+  usize n = str_len(compact);
+  usize i = 0usize;
+  while i < n {
+    usize j = i;
+    while j < n && compact[j] != 59u8 {
+      j = j + 1usize;
+    }
+    if cur == idx {
+      usize ce = i;
+      while ce < j && compact[ce] != 58u8 {
+        ce = ce + 1usize;
+      }
+      return str_slice2(compact, i, ce);
+    }
+    cur = cur + 1;
+    if j < n {
+      i = j + 1usize;
+    } else {
+      i = j;
+    }
+  }
+  return "";
+}
+
+fn type_reaches_struct(t: str, target: str, depth: i32) -> bool {
+  str base = type_base_of(t);
+  if base == target {
+    return true;
+  }
+  if depth >= 8 {
+    return false;
+  }
+  i32 si = struct_index(base);
+  if si < 0 {
+    return false;
+  }
+  str fields = g_struct_fields[si];
+  i32 n = kv_count(fields);
+  i32 k = 0;
+  while k < n {
+    str ft = kv_at(fields, k);
+    if type_reaches_struct(ft, target, depth + 1) {
+      return true;
+    }
+    k = k + 1;
+  }
+  return false;
+}
+
+fn int_literal_type(raw: str) -> str {
+  if str_ends_with(raw, "i8") {
+    return "i8";
+  }
+  if str_ends_with(raw, "i16") {
+    return "i16";
+  }
+  if str_ends_with(raw, "i32") {
+    return "i32";
+  }
+  if str_ends_with(raw, "i64") {
+    return "i64";
+  }
+  if str_ends_with(raw, "u8") {
+    return "u8";
+  }
+  if str_ends_with(raw, "u16") {
+    return "u16";
+  }
+  if str_ends_with(raw, "u32") {
+    return "u32";
+  }
+  if str_ends_with(raw, "u64") {
+    return "u64";
+  }
+  if str_ends_with(raw, "isize") {
+    return "isize";
+  }
+  if str_ends_with(raw, "usize") {
+    return "usize";
+  }
+  return "i32";
+}
+
+fn builtin_params(name: str) -> str {
+  if name == "assert" {
+    return "cond:bool;";
+  }
+  if name == "print_str" || name == "eprint_str" {
+    return "s:str;";
+  }
+  if name == "print_nl" || name == "eprint_nl" {
+    return "";
+  }
+  if name == "str_concat" {
+    return "a:str;b:str;";
+  }
+  if name == "str_len" {
+    return "s:str;";
+  }
+  if name == "os_args_count" {
+    return "";
+  }
+  if name == "os_arg" {
+    return "index:i32;";
+  }
+  if name == "os_file_exists" {
+    return "path:str;";
+  }
+  if name == "os_file_size" {
+    return "path:str;";
+  }
+  if name == "os_file_read" {
+    return "path:str;";
+  }
+  if name == "encoding::byte_to_str" {
+    return "c:u8;";
+  }
+  return "";
+}
+
+fn builtin_ret(name: str) -> str {
+  if name == "assert" || name == "print_str" || name == "eprint_str" ||
+     name == "print_nl" || name == "eprint_nl" {
+    return "void";
+  }
+  if name == "str_concat" || name == "os_arg" || name == "os_file_read" ||
+     name == "encoding::byte_to_str" {
+    return "str";
+  }
+  if name == "str_len" {
+    return "usize";
+  }
+  if name == "os_args_count" {
+    return "i32";
+  }
+  if name == "os_file_exists" {
+    return "bool";
+  }
+  if name == "os_file_size" {
+    return "i64";
+  }
+  return "";
+}
+
+fn is_builtin(name: str) -> bool {
+  return name == "assert" || name == "print_str" || name == "eprint_str" ||
+         name == "print_nl" || name == "eprint_nl" ||
+         name == "str_concat" || name == "str_len" ||
+         name == "os_args_count" || name == "os_arg" ||
+         name == "os_file_exists" || name == "os_file_size" ||
+         name == "os_file_read" || name == "encoding::byte_to_str";
+}
+
+fn reset_lexer() {
+  g_pos = 0usize;
+  g_line = 1;
+  g_col = 1;
+  g_tok = Token(TK_EOF, "", 1, 1);
+  g_look = Token(TK_EOF, "", 1, 1);
+  g_has_look = false;
+}
+
+fn sem_reset_tables() {
+  g_n_structs = 0;
+  g_n_fns = 0;
+  g_n_globals = 0;
+  g_n_locals = 0;
+  g_cur_nparams = 0;
+  g_loop_depth = 0;
+  g_cur_ret = "void";
+  g_ir_body = "";
+  g_ir_first = true;
+  g_next_label = 0;
+  g_item_first = true;
+  g_contract_count = 0;
+  g_contract_mode = 0;
+  g_contract_result_slot = -1;
+  g_fn_has_ensures = 0;
+  g_ir_suppress = 0;
+  g_cur_fn_name = "";
+}
+
+fn contract_param_index(name: str) -> i32 {
+  i32 i = 0;
+  while i < g_cur_nparams {
+    if g_loc_active[i] == 1 && g_loc_names[i] == name {
+      return i;
+    }
+    i = i + 1;
+  }
+  return -1;
+}
+
+fn ir_contract_check(kind: str, fnname: str, index: i32) {
+  str s = ir_start("contract_check", "void");
+  s = ir_fs(s, "kind", kind);
+  s = ir_fs(s, "function", fnname);
+  s = ir_fi(s, "index", index);
+  ir_add(ir_end(s));
+}
+
+fn parse_contract_text(text: str, mode: i32) -> str {
+  str old_src = g_src;
+  usize old_len = g_len;
+  usize old_pos = g_pos;
+  i32 old_line = g_line;
+  i32 old_col = g_col;
+  Token old_tok = g_tok;
+  Token old_look = g_look;
+  bool old_has_look = g_has_look;
+  bool old_failed = g_failed;
+  str old_code = g_err_code;
+  str old_msg = g_err_message;
+  i32 old_el = g_err_line;
+  i32 old_ec = g_err_col;
+  i32 old_mode = g_contract_mode;
+  usize new_len = str_len(text);
+  g_src = text;
+  g_len = new_len;
+  reset_lexer();
+  g_failed = false;
+  g_err_code = "";
+  g_err_message = "";
+  g_err_line = 0;
+  g_err_col = 0;
+  g_contract_mode = mode;
+  advance();
+  str ty = s_expr();
+  if !g_failed && g_tok.kind != TK_EOF {
+    fail_here("unexpected token after contract expression");
+  }
+  bool nf = g_failed;
+  str nc = g_err_code;
+  str nm = g_err_message;
+  i32 nl = g_err_line;
+  i32 nc2 = g_err_col;
+  g_src = old_src;
+  g_len = old_len;
+  g_pos = old_pos;
+  g_line = old_line;
+  g_col = old_col;
+  g_tok = old_tok;
+  g_look = old_look;
+  g_has_look = old_has_look;
+  g_failed = old_failed;
+  g_err_code = old_code;
+  g_err_message = old_msg;
+  g_err_line = old_el;
+  g_err_col = old_ec;
+  g_contract_mode = old_mode;
+  if nf {
+    fail(nc, nm, nl, nc2);
+    return "void";
+  }
+  return ty;
+}
+
+fn emit_contract_ensures() {
+  if g_mode != "ir" || g_fn_has_ensures == 0 {
+    return;
+  }
+  i32 i = 0;
+  while i < g_contract_count {
+    if g_contract_kinds[i] == "ensures" {
+      str ty = parse_contract_text(g_contract_texts[i], 2);
+      if g_failed {
+        return;
+      }
+      ir_contract_check("ensures", g_cur_fn_name, i);
+    }
+    i = i + 1;
+  }
+}
+
+fn coll_struct_item() {
+  advance();
+  i32 nl = g_tok.line;
+  i32 nc = g_tok.col;
+  str name = take_ident();
+  if g_failed {
+    return;
+  }
+  if decl_exists(name) {
+    fail("E0100", cat("duplicate declaration of '", cat(name, "'")), nl, nc);
+    return;
+  }
+  expect_punct("{");
+  str fields = "";
+  while !g_failed && !is_punct("}") && g_tok.kind != TK_EOF {
+    i32 fl = g_tok.line;
+    i32 fc = g_tok.col;
+    str fname = take_ident();
+    if g_failed {
+      return;
+    }
+    if kv_value(fields, fname) != "" {
+      fail("E0100", cat("duplicate field '",
+           cat(fname, cat("' in struct '", cat(name, "'")))), fl, fc);
+      return;
+    }
+    expect_punct(":");
+    str fty = parse_type_name();
+    if g_failed {
+      return;
+    }
+    fields = cat(fields, cat(fname, cat(":", cat(fty, ";"))));
+    if is_punct(",") {
+      advance();
+    } else {
+      break;
+    }
+  }
+  expect_punct("}");
+  if g_failed {
+    return;
+  }
+  g_struct_names[g_n_structs] = name;
+  g_struct_fields[g_n_structs] = fields;
+  g_n_structs = g_n_structs + 1;
+}
+
+fn coll_global_item() {
+  advance();
+  i32 nl = g_tok.line;
+  i32 nc = g_tok.col;
+  str name = take_ident();
+  if g_failed {
+    return;
+  }
+  if decl_exists(name) {
+    fail("E0100", cat("duplicate declaration of '", cat(name, "'")), nl, nc);
+    return;
+  }
+  expect_punct(":");
+  str ty = parse_type_name();
+  if g_failed {
+    return;
+  }
+  expect_punct("=");
+  parse_expr();
+  if g_failed {
+    return;
+  }
+  expect_punct(";");
+  if g_failed {
+    return;
+  }
+  g_global_names[g_n_globals] = name;
+  g_global_types[g_n_globals] = ty;
+  g_n_globals = g_n_globals + 1;
+}
+
+fn coll_fn_item() {
+  advance();
+  i32 nl = g_tok.line;
+  i32 nc = g_tok.col;
+  str name = take_ident();
+  if g_failed {
+    return;
+  }
+  if decl_exists(name) {
+    fail("E0100", cat("duplicate declaration of '", cat(name, "'")), nl, nc);
+    return;
+  }
+  expect_punct("(");
+  str params = "";
+  while !g_failed && !is_punct(")") && g_tok.kind != TK_EOF {
+    i32 pl = g_tok.line;
+    i32 pc = g_tok.col;
+    str pprefix = "";
+    if is_kw("move") {
+      advance();
+      pprefix = "move ";
+    } else if is_kw("mut") {
+      fail("E0200", "'mut' parameters are not supported in bootstrap subset",
+           pl, pc);
+      return;
+    }
+    str pname = take_ident();
+    if g_failed {
+      return;
+    }
+    if kv_value(params, pname) != "" {
+      fail("E0100", cat("duplicate parameter '", cat(pname, "'")), pl, pc);
+      return;
+    }
+    expect_punct(":");
+    str pty = parse_type_name();
+    if g_failed {
+      return;
+    }
+    if type_has_prefix(pty) {
+      fail("E0200", "prefixed parameter types are not supported in bootstrap subset",
+           pl, pc);
+      return;
+    }
+    params = cat(params, cat(pname, cat(":", cat(pprefix, cat(pty, ";")))));
+    if is_punct(",") {
+      advance();
+    } else {
+      break;
+    }
+  }
+  expect_punct(")");
+  str ret = "void";
+  if !g_failed && is_punct("->") {
+    advance();
+    ret = parse_type_name();
+  }
+  if g_failed {
+    return;
+  }
+  while !g_failed && (is_word("requires") || is_word("ensures") ||
+                      is_word("invariant") || is_word("decreases")) {
+    advance();
+    parse_expr();
+  }
+  if g_failed {
+    return;
+  }
+  parse_block();
+  if g_failed {
+    return;
+  }
+  g_fn_names[g_n_fns] = name;
+  g_fn_params[g_n_fns] = params;
+  g_fn_ret[g_n_fns] = ret;
+  g_n_fns = g_n_fns + 1;
+}
+
+fn coll_program() {
+  sem_reset_tables();
+  reset_lexer();
+  g_failed = false;
+  advance();
+  while !g_failed && g_tok.kind != TK_EOF {
+    if is_kw("import") {
+      advance();
+      parse_path_text();
+      expect_punct(";");
+    } else if is_kw("struct") {
+      coll_struct_item();
+    } else if is_kw("global") {
+      coll_global_item();
+    } else if is_kw("fn") {
+      coll_fn_item();
+    } else {
+      fail_here("unsupported top-level item in bootstrap subset");
+      return;
+    }
+  }
+}
+
+fn typed_close(prefix: str, ty: str) -> str {
+  return cat(prefix, cat(",\"type\":", cat(d_str(ty), "}")));
+}
+
+fn ir_start(op: str, ty: str) -> str {
+  return cat("{\"op\":", cat(d_str(op), cat(",\"type\":", d_str(ty))));
+}
+
+fn ir_fs(s: str, key: str, val: str) -> str {
+  return cat(s, cat(",", cat(d_str(key), cat(":", d_str(val)))));
+}
+
+fn ir_fi(s: str, key: str, n: i32) -> str {
+  return cat(s, cat(",", cat(d_str(key), cat(":", dec_str(n)))));
+}
+
+fn ir_end(s: str) -> str {
+  return cat(s, "}");
+}
+
+fn ir_add(s: str) {
+  if g_ir_suppress > 0 {
+    return;
+  }
+  if g_ir_first {
+    g_ir_body = cat(g_ir_body, s);
+    g_ir_first = false;
+  } else {
+    g_ir_body = cat(g_ir_body, cat(",", s));
+  }
+}
+
+fn ir_simple(op: str, ty: str) {
+  ir_add(ir_end(ir_start(op, ty)));
+}
+
+fn ir_str(op: str, key: str, val: str, ty: str) {
+  ir_add(ir_end(ir_fs(ir_start(op, ty), key, val)));
+}
+
+fn ir_label(n: i32) {
+  ir_add(ir_end(ir_fi(ir_start("label", "void"), "label", n)));
+}
+
+fn ir_jmp(n: i32) {
+  ir_add(ir_end(ir_fi(ir_start("jmp", "void"), "label", n)));
+}
+
+fn ir_jz(n: i32) {
+  ir_add(ir_end(ir_fi(ir_start("jz", "void"), "label", n)));
+}
+
+fn ir_const(ty: str, lit: str) {
+  ir_str("const", "literal", lit, ty);
+}
+
+fn next_label() -> i32 {
+  i32 l = g_next_label;
+  g_next_label = g_next_label + 1;
+  return l;
+}
+
+fn binop_name(op: str) -> str {
+  if op == "+" {
+    return "add";
+  }
+  if op == "-" {
+    return "sub";
+  }
+  if op == "*" {
+    return "mul";
+  }
+  if op == "/" {
+    return "div";
+  }
+  if op == "%" {
+    return "mod";
+  }
+  if op == "==" {
+    return "eq";
+  }
+  if op == "!=" {
+    return "ne";
+  }
+  if op == "<" {
+    return "lt";
+  }
+  if op == "<=" {
+    return "le";
+  }
+  if op == ">" {
+    return "gt";
+  }
+  if op == ">=" {
+    return "ge";
+  }
+  return "nop";
+}
+
+fn s_parse_call(name: str, nl: i32, nc: i32) -> str {
+  if g_contract_mode != 0 {
+    fail("E0200", cat("contract expression cannot call '", cat(name, "'")),
+         nl, nc);
+    return "void";
+  }
+  str role = "";
+  str params = "";
+  str ret = "void";
+  i32 si = struct_index(name);
+  i32 fi = fn_index(name);
+  if si >= 0 {
+    role = "struct";
+    params = g_struct_fields[si];
+    ret = dupstr(name);
+  } else if fi >= 0 {
+    role = "fn";
+    params = g_fn_params[fi];
+    ret = g_fn_ret[fi];
+  } else if is_builtin(name) {
+    role = "builtin";
+    params = builtin_params(name);
+    ret = builtin_ret(name);
+  } else {
+    fail("E0100", cat("undefined name '", cat(name, "'")), nl, nc);
+    return "void";
+  }
+  i32 nparams = kv_count(params);
+  advance();
+  str arg_types = "";
+  str args_json = "[";
+  bool first = true;
+  i32 nargs = 0;
+  while !g_failed && !is_punct(")") && g_tok.kind != TK_EOF {
+    i32 al = g_tok.line;
+    i32 ac = g_tok.col;
+    bool arg_is_move = is_kw("move");
+    str aty = s_expr();
+    if g_failed {
+      return "void";
+    }
+    str aj = g_last_json;
+    if nargs < nparams {
+      str expected_raw = kv_at(params, nargs);
+      bool expect_move = param_is_move(expected_raw);
+      str expected = param_base_type(expected_raw);
+      if expect_move && !arg_is_move {
+        fail("E0200", cat("argument to move parameter of '",
+             cat(name, "' must be written move expr")), al, ac);
+        return "void";
+      }
+      if !expect_move && arg_is_move {
+        fail("E0200", cat("move argument passed to non-move parameter of '",
+             cat(name, "'")), al, ac);
+        return "void";
+      }
+      if aty != expected {
+        fail("E0200", cat("argument type mismatch in call to '",
+             cat(name, cat("': expected '", cat(expected, cat("', found '",
+             cat(aty, "'")))))), al, ac);
+        return "void";
+      }
+    }
+    arg_types = cat(arg_types, cat(aty, ";"));
+    if !first {
+      args_json = cat(args_json, ",");
+    }
+    first = false;
+    args_json = cat(args_json, aj);
+    nargs = nargs + 1;
+    if is_punct(",") {
+      advance();
+    } else {
+      break;
+    }
+  }
+  expect_punct(")");
+  if g_failed {
+    return "void";
+  }
+  if nargs != nparams {
+    fail("E0201", cat("wrong number of arguments to '",
+         cat(name, cat("': expected ", cat(dec_str(nparams),
+         cat(", found ", dec_str(nargs)))))), nl, nc);
+    return "void";
+  }
+  if g_mode == "ir" {
+    if role == "builtin" && name == "assert" {
+      ir_contract_check("assert", g_cur_fn_name, -1);
+    } else {
+      str opname = "call";
+      if role == "struct" {
+        opname = "struct_new";
+      } else if role == "builtin" {
+        opname = "call_builtin";
+      }
+      str s = ir_start(opname, ret);
+      s = ir_fs(s, "name", name);
+      s = ir_fi(s, "args", nargs);
+      ir_add(ir_end(s));
+    }
+  }
+  args_json = cat(args_json, "]");
+  str callee = cat("{\"kind\":\"ident\",\"name\":", cat(d_str(name),
+               cat(",\"role\":", cat(d_str(role), "}"))));
+  if g_mode == "typed" {
+    g_last_json = typed_close(cat("{\"kind\":\"call\",\"callee\":", cat(callee,
+                cat(",\"args\":", args_json))), ret);
+  }
+  return ret;
+}
+
+fn s_primary() -> str {
+  if g_failed {
+    return "void";
+  }
+  if g_tok.kind == TK_INT {
+    str raw = g_tok.text;
+    advance();
+    str ty = int_literal_type(raw);
+    if g_mode == "ir" {
+      ir_const(ty, raw);
+    }
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"int\",\"text\":", d_str(raw)), ty);
+    }
+    return ty;
+  }
+  if g_tok.kind == TK_STRING {
+    str raw = g_tok.text;
+    advance();
+    if g_mode == "ir" {
+      ir_const("str", raw);
+    }
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"str\",\"text\":", d_str(raw)), "str");
+    }
+    return "str";
+  }
+  if is_kw("true") {
+    advance();
+    if g_mode == "ir" {
+      ir_const("bool", "true");
+    }
+    if g_mode == "typed" {
+      g_last_json = typed_close("{\"kind\":\"bool\",\"value\":true", "bool");
+    }
+    return "bool";
+  }
+  if is_kw("false") {
+    advance();
+    if g_mode == "ir" {
+      ir_const("bool", "false");
+    }
+    if g_mode == "typed" {
+      g_last_json = typed_close("{\"kind\":\"bool\",\"value\":false", "bool");
+    }
+    return "bool";
+  }
+  if is_punct("[") {
+    i32 sl = g_tok.line;
+    i32 sc = g_tok.col;
+    advance();
+    if is_punct("]") {
+      fail("E0200", "empty array literal is not supported", sl, sc);
+      return "void";
+    }
+    str elem_ty = "";
+    str elems_json = "[";
+    i32 count = 0;
+    bool first = true;
+    while !g_failed && !is_punct("]") && g_tok.kind != TK_EOF {
+      i32 el = g_tok.line;
+      i32 ec = g_tok.col;
+      str et = s_expr();
+      if g_failed {
+        return "void";
+      }
+      if count == 0 {
+        elem_ty = et;
+      } else if et != elem_ty {
+        fail("E0200", cat("array literal element type mismatch: expected '",
+             cat(elem_ty, cat("', found '", cat(et, "'")))), el, ec);
+        return "void";
+      }
+      if !first {
+        elems_json = cat(elems_json, ",");
+      }
+      first = false;
+      elems_json = cat(elems_json, g_last_json);
+      count = count + 1;
+      if is_punct(",") {
+        advance();
+      } else {
+        break;
+      }
+    }
+    expect_punct("]");
+    if g_failed {
+      return "void";
+    }
+    str ty = cat(elem_ty, cat("[", cat(dec_str(count), "]")));
+    if g_mode == "ir" {
+      str s = ir_start("array_new", ty);
+      s = ir_fs(s, "elem", elem_ty);
+      s = ir_fi(s, "count", count);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"array\",\"elems\":",
+                   cat(elems_json, "]")), ty);
+    }
+    return ty;
+  }
+  if is_punct("(") {
+    advance();
+    str ty = s_expr();
+    if g_failed {
+      return "void";
+    }
+    str inner = g_last_json;
+    expect_punct(")");
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"paren\",\"expr\":", inner), ty);
+    }
+    return ty;
+  }
+  if g_tok.kind == TK_IDENT {
+    i32 nl = g_tok.line;
+    i32 nc = g_tok.col;
+    str name = parse_path_text();
+    if g_failed {
+      return "void";
+    }
+    if is_punct("(") {
+      return s_parse_call(name, nl, nc);
+    }
+    if g_contract_mode != 0 {
+      if name == "result" {
+        if g_contract_mode == 2 && g_contract_result_slot >= 0 &&
+           g_cur_ret != "void" {
+          if g_mode == "ir" {
+            str rs = ir_start("load_local", g_cur_ret);
+            rs = ir_fi(rs, "slot", g_contract_result_slot);
+            ir_add(ir_end(rs));
+          }
+          if g_mode == "typed" {
+            g_last_json = typed_close(cat("{\"kind\":\"ident\",\"name\":",
+                         cat(d_str(name), ",\"binding\":\"local\"")),
+                         g_cur_ret);
+          }
+          return g_cur_ret;
+        }
+        fail("E0100", cat("undefined name '", cat(name, "'")), nl, nc);
+        return "void";
+      }
+      i32 ci = contract_param_index(name);
+      if ci >= 0 {
+        if g_loc_move[ci] == 1 {
+          fail("E0200", cat("contract expression cannot reference move parameter '",
+               cat(name, "'")), nl, nc);
+          return "void";
+        }
+        str cty = g_loc_types[ci];
+        if g_mode == "ir" {
+          str cs = ir_start("load_local", cty);
+          cs = ir_fi(cs, "slot", ci);
+          ir_add(ir_end(cs));
+        }
+        if g_mode == "typed" {
+          g_last_json = typed_close(cat("{\"kind\":\"ident\",\"name\":",
+                       cat(d_str(name), ",\"binding\":\"local\"")), cty);
+        }
+        return cty;
+      }
+      i32 cgi = global_index(name);
+      if cgi >= 0 {
+        str cty = g_global_types[cgi];
+        if g_mode == "ir" {
+          str cs = ir_start("load_global", cty);
+          cs = ir_fs(cs, "name", name);
+          ir_add(ir_end(cs));
+        }
+        if g_mode == "typed" {
+          g_last_json = typed_close(cat("{\"kind\":\"ident\",\"name\":",
+                       cat(d_str(name), ",\"binding\":\"global\"")), cty);
+        }
+        return cty;
+      }
+      fail("E0100", cat("undefined name '", cat(name, "'")), nl, nc);
+      return "void";
+    }
+    i32 li = local_index(name);
+    if li >= 0 {
+      str ty = g_loc_types[li];
+      if !check_state_read(li, nl, nc) {
+        return "void";
+      }
+      if !type_is_view(ty) {
+        if !check_origin_conflict(li, 1, -1, "cannot read", nl, nc) {
+          return "void";
+        }
+      }
+      if g_mode == "ir" {
+        str s = ir_start("load_local", ty);
+        s = ir_fi(s, "slot", li);
+        ir_add(ir_end(s));
+      }
+      if g_mode == "typed" {
+        g_last_json = typed_close(cat("{\"kind\":\"ident\",\"name\":",
+                     cat(d_str(name), ",\"binding\":\"local\"")), ty);
+      }
+      return ty;
+    }
+    i32 gi = global_index(name);
+    if gi >= 0 {
+      str ty = g_global_types[gi];
+      if g_mode == "ir" {
+        str s = ir_start("load_global", ty);
+        s = ir_fs(s, "name", name);
+        ir_add(ir_end(s));
+      }
+      if g_mode == "typed" {
+        g_last_json = typed_close(cat("{\"kind\":\"ident\",\"name\":",
+                     cat(d_str(name), ",\"binding\":\"global\"")), ty);
+      }
+      return ty;
+    }
+    fail("E0100", cat("undefined name '", cat(name, "'")), nl, nc);
+    return "void";
+  }
+  fail_here("expected expression");
+  return "void";
+}
+
+fn s_postfix() -> str {
+  str ty = s_primary();
+  while !g_failed {
+    if is_punct(".") {
+      advance();
+      i32 fl = g_tok.line;
+      i32 fc = g_tok.col;
+      str field = take_ident();
+      if g_failed {
+        return "void";
+      }
+      str basej = g_last_json;
+      i32 si = struct_index(ty);
+      if si < 0 {
+        fail("E0200", cat("field access on non-struct type '",
+             cat(ty, "'")), fl, fc);
+        return "void";
+      }
+      str fty = kv_value(g_struct_fields[si], field);
+      if fty == "" {
+        fail("E0100", cat("struct '", cat(ty, cat("' has no field '",
+             cat(field, "'")))), fl, fc);
+        return "void";
+      }
+      if g_mode == "ir" {
+        str s = ir_start("member_get", fty);
+        s = ir_fs(s, "field", field);
+        s = ir_fs(s, "base", ty);
+        ir_add(ir_end(s));
+      }
+      if g_mode == "typed" {
+        g_last_json = typed_close(cat("{\"kind\":\"member\",\"base\":",
+                     cat(basej, cat(",\"field\":", d_str(field)))), fty);
+      }
+      ty = fty;
+    } else if is_punct("[") {
+      advance();
+      i32 il = g_tok.line;
+      i32 ic = g_tok.col;
+      str basej = g_last_json;
+      str bty = ty;
+      str ity = s_expr();
+      if g_failed {
+        return "void";
+      }
+      if !is_int_type(ity) {
+        fail("E0200", cat("index must have integer type, found '",
+             cat(ity, "'")), il, ic);
+        return "void";
+      }
+      str idxj = g_last_json;
+      expect_punct("]");
+      if g_failed {
+        return "void";
+      }
+      if bty == "str" {
+        if g_mode == "ir" {
+          ir_simple("str_get", "u8");
+        }
+        ty = "u8";
+      } else if type_has_array(bty) {
+        ty = type_elem_of(bty);
+        if g_mode == "ir" {
+          str s = ir_start("array_get", ty);
+          s = ir_fs(s, "array", bty);
+          ir_add(ir_end(s));
+        }
+      } else {
+        fail("E0200", cat("index access on non-array type '",
+             cat(bty, "'")), il, ic);
+        return "void";
+      }
+      if g_mode == "typed" {
+        g_last_json = typed_close(cat("{\"kind\":\"index\",\"base\":",
+                     cat(basej, cat(",\"index\":", idxj))), ty);
+      }
+    } else if is_kw("as") {
+      i32 cl = g_tok.line;
+      i32 cc = g_tok.col;
+      advance();
+      str basej = g_last_json;
+      str frm = ty;
+      str toty = parse_type_name();
+      if g_failed {
+        return "void";
+      }
+      if !type_is_valid(toty, false) {
+        fail("E0200", cat("unknown type '", cat(toty, "'")), cl, cc);
+        return "void";
+      }
+      if !is_int_type(frm) || !is_int_type(toty) {
+        fail("E0200", cat("invalid cast from '", cat(frm,
+             cat("' to '", cat(toty, "'")))), cl, cc);
+        return "void";
+      }
+      ty = dupstr(toty);
+      if g_mode == "ir" {
+        str s = ir_start("cast", toty);
+        s = ir_fs(s, "from", frm);
+        s = ir_fs(s, "to", toty);
+        ir_add(ir_end(s));
+      }
+      if g_mode == "typed" {
+        g_last_json = typed_close(cat("{\"kind\":\"cast\",\"expr\":",
+                     cat(basej, cat(",\"to\":", d_str(toty)))), toty);
+      }
+    } else if is_punct("(") {
+      fail_here("call target must be a function or type name");
+      return "void";
+    } else {
+      break;
+    }
+  }
+  return ty;
+}
+
+fn s_unary() -> str {
+  if g_failed {
+    return "void";
+  }
+  if is_kw("move") {
+    i32 ml = g_tok.line;
+    i32 mc = g_tok.col;
+    if g_contract_mode != 0 {
+      fail("E0200", "contract expression must be pure (no move)", ml, mc);
+      return "void";
+    }
+    advance();
+    if g_tok.kind != TK_IDENT {
+      fail("E0200", "move operand must be a local variable", ml, mc);
+      return "void";
+    }
+    i32 il = g_tok.line;
+    i32 ic = g_tok.col;
+    str name = take_ident();
+    i32 li = local_index(name);
+    if li < 0 {
+      fail("E0100", cat("undefined name '", cat(name, "'")), il, ic);
+      return "void";
+    }
+    str ty = g_loc_types[li];
+    if type_is_view(ty) {
+      fail("E0200", cat("cannot move view '", cat(name, "'")), il, ic);
+      return "void";
+    }
+    if !check_state_consume(li, il, ic) {
+      return "void";
+    }
+    if !check_origin_conflict(li, 2, -1, "cannot move", il, ic) {
+      return "void";
+    }
+    g_loc_state[li] = 1;
+    g_loc_last_line[li] = il;
+    g_loc_last_col[li] = ic;
+    if g_mode == "ir" {
+      str s = ir_start("load_local", ty);
+      s = ir_fi(s, "slot", li);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      str inner = typed_close(cat("{\"kind\":\"ident\",\"name\":",
+                   cat(d_str(name), ",\"binding\":\"local\"")), ty);
+      str mj = cat("{\"kind\":\"move\",\"expr\":", inner);
+      g_last_json = typed_close(mj, ty);
+    }
+    return ty;
+  }
+  if is_punct("*") {
+    i32 ol = g_tok.line;
+    i32 oc = g_tok.col;
+    if g_contract_mode != 0 {
+      fail("E0200", "contract expression must be pure (no dereference)",
+           ol, oc);
+      return "void";
+    }
+    advance();
+    if g_tok.kind != TK_IDENT {
+      fail("E0200", "dereference operand must be a view local", ol, oc);
+      return "void";
+    }
+    i32 il = g_tok.line;
+    i32 ic = g_tok.col;
+    str name = take_ident();
+    i32 li = local_index(name);
+    if li < 0 {
+      fail("E0100", cat("undefined name '", cat(name, "'")), il, ic);
+      return "void";
+    }
+    str vty = g_loc_types[li];
+    if !type_is_view(vty) {
+      fail("E0200", cat("cannot dereference non-view type '",
+           cat(vty, "'")), ol, oc);
+      return "void";
+    }
+    i32 origin = g_loc_origin[li];
+    if g_loc_state[li] != 0 {
+      fail("E0301", cat("use of moved view '", cat(name, "'")), il, ic);
+      return "void";
+    }
+    if g_loc_state[origin] != 0 {
+      fail("E0301", cat("use of view '", cat(name,
+           "' whose origin has moved")), il, ic);
+      return "void";
+    }
+    str base = type_view_base(vty);
+    if g_mode == "ir" {
+      str s = ir_start("load_local", vty);
+      s = ir_fi(s, "slot", li);
+      ir_add(ir_end(s));
+      ir_simple("view_get", base);
+    }
+    if g_mode == "typed" {
+      str inner = typed_close(cat("{\"kind\":\"ident\",\"name\":",
+                   cat(d_str(name), ",\"binding\":\"local\"")), vty);
+      str dj = cat("{\"kind\":\"deref\",\"expr\":", inner);
+      g_last_json = typed_close(dj, base);
+    }
+    return base;
+  }
+  if is_punct("&") {
+    i32 ol = g_tok.line;
+    i32 oc = g_tok.col;
+    if g_contract_mode != 0 {
+      fail("E0200", "contract expression must be pure (no borrow)", ol, oc);
+      return "void";
+    }
+    if g_borrow_ctx == 0 {
+      fail("E0200", "borrow expression is only supported in view declaration initializers",
+           ol, oc);
+      return "void";
+    }
+    advance();
+    i32 mode = 1;
+    if is_kw("mut") {
+      advance();
+      mode = 2;
+    }
+    if g_tok.kind != TK_IDENT {
+      fail("E0200", "borrow operand must be a local variable", ol, oc);
+      return "void";
+    }
+    i32 il = g_tok.line;
+    i32 ic = g_tok.col;
+    str name = take_ident();
+    i32 li = local_index(name);
+    if li < 0 {
+      fail("E0100", cat("undefined name '", cat(name, "'")), il, ic);
+      return "void";
+    }
+    str base = g_loc_types[li];
+    if type_is_view(base) {
+      fail("E0200", cat("cannot borrow view '", cat(name, "'")), il, ic);
+      return "void";
+    }
+    if g_loc_linear[li] == 1 {
+      fail("E0200", cat("linear value '", cat(name,
+           "' cannot be borrowed")), il, ic);
+      return "void";
+    }
+    if !check_state_read(li, il, ic) {
+      return "void";
+    }
+    if !check_origin_conflict(li, mode, -1, "cannot borrow", il, ic) {
+      return "void";
+    }
+    str vty = "view ";
+    if mode == 2 {
+      vty = "view mut ";
+    }
+    vty = cat(vty, base);
+    g_last_borrow_origin = li;
+    g_last_borrow_mode = mode;
+    g_last_borrow_type = dupstr(vty);
+    g_last_was_borrow = 1;
+    if g_mode == "ir" {
+      str s = ir_start("borrow", vty);
+      s = ir_fi(s, "origin", li);
+      if mode == 2 {
+        s = ir_fs(s, "mode", "mut");
+      } else {
+        s = ir_fs(s, "mode", "shared");
+      }
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      str inner = typed_close(cat("{\"kind\":\"ident\",\"name\":",
+                   cat(d_str(name), ",\"binding\":\"local\"")), base);
+      str mode_s = "shared";
+      if mode == 2 {
+        mode_s = "mut";
+      }
+      str bj = cat("{\"kind\":\"borrow\",\"mode\":",
+               cat(d_str(mode_s), cat(",\"origin\":",
+               cat(d_str(name), cat(",\"expr\":", inner)))));
+      g_last_json = typed_close(bj, vty);
+    }
+    return vty;
+  }
+  if is_punct("!") || is_punct("-") {
+    i32 ol = g_tok.line;
+    i32 oc = g_tok.col;
+    str op = g_tok.text;
+    advance();
+    str ety = s_unary();
+    if g_failed {
+      return "void";
+    }
+    str ej = g_last_json;
+    str ty = dupstr(ety);
+    str opname = "not";
+    if op == "!" {
+      if ety != "bool" {
+        fail("E0200", cat("operator '!' requires bool operand, found '",
+             cat(ety, "'")), ol, oc);
+        return "void";
+      }
+    } else {
+      if !is_int_type(ety) {
+        fail("E0200", cat("operator '-' requires integer operand, found '",
+             cat(ety, "'")), ol, oc);
+        return "void";
+      }
+      opname = "neg";
+    }
+    if g_mode == "ir" {
+      str s = ir_start("unary", ty);
+      s = ir_fs(s, "operator", opname);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"unary\",\"op\":",
+                   cat(d_str(op), cat(",\"expr\":", ej))), ty);
+    }
+    return ty;
+  }
+  return s_postfix();
+}
+
+fn s_mul() -> str {
+  str ty = s_unary();
+  while !g_failed && (is_punct("*") || is_punct("/") || is_punct("%")) {
+    str op = g_tok.text;
+    i32 ol = g_tok.line;
+    i32 oc = g_tok.col;
+    advance();
+    str lj = g_last_json;
+    str lt = ty;
+    str rt = s_unary();
+    if g_failed {
+      return "void";
+    }
+    str rj = g_last_json;
+    if !is_int_type(lt) || lt != rt {
+      fail("E0200", cat("operator '", cat(op, cat("' requires matching integer operands, found '",
+           cat(lt, cat("' and '", cat(rt, "'")))))), ol, oc);
+      return "void";
+    }
+    ty = dupstr(lt);
+    if g_mode == "ir" {
+      str s = ir_start("binary", ty);
+      s = ir_fs(s, "operator", binop_name(op));
+      s = ir_fs(s, "operand_type", lt);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"binary\",\"op\":",
+                   cat(d_str(op), cat(",\"left\":", cat(lj,
+                   cat(",\"right\":", rj))))), ty);
+    }
+  }
+  return ty;
+}
+
+fn s_add() -> str {
+  str ty = s_mul();
+  while !g_failed && (is_punct("+") || is_punct("-")) {
+    str op = g_tok.text;
+    i32 ol = g_tok.line;
+    i32 oc = g_tok.col;
+    advance();
+    str lj = g_last_json;
+    str lt = ty;
+    str rt = s_mul();
+    if g_failed {
+      return "void";
+    }
+    str rj = g_last_json;
+    if !is_int_type(lt) || lt != rt {
+      fail("E0200", cat("operator '", cat(op, cat("' requires matching integer operands, found '",
+           cat(lt, cat("' and '", cat(rt, "'")))))), ol, oc);
+      return "void";
+    }
+    ty = dupstr(lt);
+    if g_mode == "ir" {
+      str s = ir_start("binary", ty);
+      s = ir_fs(s, "operator", binop_name(op));
+      s = ir_fs(s, "operand_type", lt);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"binary\",\"op\":",
+                   cat(d_str(op), cat(",\"left\":", cat(lj,
+                   cat(",\"right\":", rj))))), ty);
+    }
+  }
+  return ty;
+}
+
+fn s_cmp() -> str {
+  str ty = s_add();
+  while !g_failed && (is_punct("==") || is_punct("!=") || is_punct("<") ||
+                      is_punct("<=") || is_punct(">") || is_punct(">=")) {
+    str op = g_tok.text;
+    i32 ol = g_tok.line;
+    i32 oc = g_tok.col;
+    advance();
+    str lj = g_last_json;
+    str lt = ty;
+    str rt = s_add();
+    if g_failed {
+      return "void";
+    }
+    str rj = g_last_json;
+    if op == "==" || op == "!=" {
+      if lt != rt || !is_primitive_type(lt) {
+        fail("E0200", cat("operator '", cat(op, cat("' requires matching scalar operands, found '",
+             cat(lt, cat("' and '", cat(rt, "'")))))), ol, oc);
+        return "void";
+      }
+    } else if !is_int_type(lt) || lt != rt {
+      fail("E0200", cat("operator '", cat(op, cat("' requires matching integer operands, found '",
+           cat(lt, cat("' and '", cat(rt, "'")))))), ol, oc);
+      return "void";
+    }
+    ty = "bool";
+    if g_mode == "ir" {
+      str s = ir_start("binary", ty);
+      s = ir_fs(s, "operator", binop_name(op));
+      s = ir_fs(s, "operand_type", lt);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"binary\",\"op\":",
+                   cat(d_str(op), cat(",\"left\":", cat(lj,
+                   cat(",\"right\":", rj))))), ty);
+    }
+  }
+  return ty;
+}
+
+fn s_and() -> str {
+  str ty = s_cmp();
+  while !g_failed && is_punct("&&") {
+    i32 ol = g_tok.line;
+    i32 oc = g_tok.col;
+    advance();
+    str lj = g_last_json;
+    if ty != "bool" {
+      fail("E0200", cat("operator '&&' requires bool operands, found '",
+           cat(ty, "'")), ol, oc);
+      return "void";
+    }
+    i32 fl = -1;
+    i32 el = -1;
+    if g_mode == "ir" {
+      fl = next_label();
+      el = next_label();
+      ir_jz(fl);
+    }
+    str rt = s_cmp();
+    if g_failed {
+      return "void";
+    }
+    str rj = g_last_json;
+    if rt != "bool" {
+      fail("E0200", cat("operator '&&' requires bool operands, found '",
+           cat(rt, "'")), ol, oc);
+      return "void";
+    }
+    if g_mode == "ir" {
+      ir_jmp(el);
+      ir_label(fl);
+      ir_const("bool", "false");
+      ir_label(el);
+    }
+    ty = "bool";
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"binary\",\"op\":\"&&\",\"left\":",
+                   cat(lj, cat(",\"right\":", rj))), ty);
+    }
+  }
+  return ty;
+}
+
+fn s_or() -> str {
+  str ty = s_and();
+  while !g_failed && is_punct("||") {
+    i32 ol = g_tok.line;
+    i32 oc = g_tok.col;
+    advance();
+    str lj = g_last_json;
+    if ty != "bool" {
+      fail("E0200", cat("operator '||' requires bool operands, found '",
+           cat(ty, "'")), ol, oc);
+      return "void";
+    }
+    i32 rl = -1;
+    i32 el = -1;
+    if g_mode == "ir" {
+      rl = next_label();
+      el = next_label();
+      ir_jz(rl);
+      ir_const("bool", "true");
+      ir_jmp(el);
+      ir_label(rl);
+    }
+    str rt = s_and();
+    if g_failed {
+      return "void";
+    }
+    str rj = g_last_json;
+    if rt != "bool" {
+      fail("E0200", cat("operator '||' requires bool operands, found '",
+           cat(rt, "'")), ol, oc);
+      return "void";
+    }
+    if g_mode == "ir" {
+      ir_label(el);
+    }
+    ty = "bool";
+    if g_mode == "typed" {
+      g_last_json = typed_close(cat("{\"kind\":\"binary\",\"op\":\"||\",\"left\":",
+                   cat(lj, cat(",\"right\":", rj))), ty);
+    }
+  }
+  return ty;
+}
+
+fn s_expr() -> str {
+  return s_or();
+}
+
+fn s_lvalue() -> str {
+  if g_failed {
+    return "void";
+  }
+  g_lvalue_is_view = 0;
+  g_lvalue_has_root = 0;
+  g_lvalue_root_slot = 0;
+  g_lvalue_simple = 0;
+  str ty = "";
+  str json_acc = "";
+  bool root_local = false;
+  i32 root_li = -1;
+  i32 root_line = 0;
+  i32 root_col = 0;
+  bool simple = true;
+  if is_punct("*") {
+    i32 sl = g_tok.line;
+    i32 sc = g_tok.col;
+    advance();
+    if g_tok.kind != TK_IDENT {
+      fail("E0200", "dereference target must be a view local", sl, sc);
+      return "void";
+    }
+    i32 il = g_tok.line;
+    i32 ic = g_tok.col;
+    str vname = take_ident();
+    i32 vi = local_index(vname);
+    if vi < 0 {
+      fail("E0100", cat("undefined name '", cat(vname, "'")), il, ic);
+      return "void";
+    }
+    str vty = g_loc_types[vi];
+    if !type_is_view(vty) {
+      fail("E0200", cat("cannot assign through non-view type '",
+           cat(vty, "'")), sl, sc);
+      return "void";
+    }
+    if g_loc_view[vi] != 2 {
+      fail("E0302", cat("cannot mutate through read-only view '",
+           cat(vname, "'")), il, ic);
+      return "void";
+    }
+    i32 origin = g_loc_origin[vi];
+    if g_loc_state[vi] != 0 {
+      fail("E0301", cat("use of moved view '", cat(vname, "'")), il, ic);
+      return "void";
+    }
+    if g_loc_state[origin] != 0 {
+      fail("E0301", cat("use of view '", cat(vname,
+           "' whose origin has moved")), il, ic);
+      return "void";
+    }
+    ty = type_view_base(vty);
+    if g_mode == "ir" {
+      str s = ir_start("load_local", vty);
+      s = ir_fi(s, "slot", vi);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      str inner = typed_close(cat("{\"kind\":\"ident\",\"name\":",
+                   cat(d_str(vname), ",\"binding\":\"local\"")), vty);
+      str dlj = cat("{\"kind\":\"deref\",\"expr\":", inner);
+      json_acc = typed_close(dlj, ty);
+      g_last_json = json_acc;
+    }
+    g_lvalue_is_view = 1;
+    if is_punct(".") || is_punct("[") {
+      fail_here("field or index paths through views are not supported in bootstrap subset");
+      return "void";
+    }
+    return ty;
+  }
+  if g_tok.kind != TK_IDENT {
+    fail_here("invalid assignment target");
+    return "void";
+  }
+  i32 nl = g_tok.line;
+  i32 nc = g_tok.col;
+  str name = take_ident();
+  if g_failed {
+    return "void";
+  }
+  i32 li = local_index(name);
+  if li >= 0 {
+    root_local = true;
+    root_li = li;
+    root_line = nl;
+    root_col = nc;
+    ty = dupstr(g_loc_types[li]);
+    if type_is_view(ty) {
+      fail("E0200", cat("cannot assign to view local '", cat(name, "'")),
+           nl, nc);
+      return "void";
+    }
+    if g_mode == "ir" {
+      str s = ir_start("addr_local", ty);
+      s = ir_fi(s, "slot", li);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      json_acc = typed_close(cat("{\"kind\":\"ident\",\"name\":",
+               cat(d_str(name), ",\"binding\":\"local\"")), ty);
+    }
+  } else {
+    i32 gi = global_index(name);
+    if gi < 0 {
+      fail("E0100", cat("undefined name '", cat(name, "'")), nl, nc);
+      return "void";
+    }
+    ty = dupstr(g_global_types[gi]);
+    if g_mode == "ir" {
+      str s = ir_start("addr_global", ty);
+      s = ir_fs(s, "name", name);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      json_acc = typed_close(cat("{\"kind\":\"ident\",\"name\":",
+               cat(d_str(name), ",\"binding\":\"global\"")), ty);
+    }
+  }
+  while !g_failed {
+    if is_punct(".") {
+      simple = false;
+      advance();
+      i32 fl = g_tok.line;
+      i32 fc = g_tok.col;
+      str field = take_ident();
+      if g_failed {
+        return "void";
+      }
+      i32 si = struct_index(ty);
+      if si < 0 {
+        fail("E0200", cat("field access on non-struct type '",
+             cat(ty, "'")), fl, fc);
+        return "void";
+      }
+      str fty = kv_value(g_struct_fields[si], field);
+      if fty == "" {
+        fail("E0100", cat("struct '", cat(ty, cat("' has no field '",
+             cat(field, "'")))), fl, fc);
+        return "void";
+      }
+      if g_mode == "ir" {
+        str s = ir_start("addr_field", fty);
+        s = ir_fs(s, "field", field);
+        s = ir_fs(s, "base", ty);
+        ir_add(ir_end(s));
+      }
+      if g_mode == "typed" {
+        json_acc = typed_close(cat("{\"kind\":\"member\",\"base\":",
+                 cat(json_acc, cat(",\"field\":", d_str(field)))), fty);
+      }
+      ty = dupstr(fty);
+    } else if is_punct("[") {
+      simple = false;
+      advance();
+      i32 il = g_tok.line;
+      i32 ic = g_tok.col;
+      str base_acc = dupstr(json_acc);
+      str bty = dupstr(ty);
+      str ity = s_expr();
+      if g_failed {
+        return "void";
+      }
+      if !is_int_type(ity) {
+        fail("E0200", cat("index must have integer type, found '",
+             cat(ity, "'")), il, ic);
+        return "void";
+      }
+      str idxj = g_last_json;
+      expect_punct("]");
+      if g_failed {
+        return "void";
+      }
+      if bty == "str" {
+        fail("E0200", "cannot assign through a string index", il, ic);
+        return "void";
+      }
+      if !type_has_array(bty) {
+        fail("E0200", cat("index access on non-array type '",
+             cat(bty, "'")), il, ic);
+        return "void";
+      }
+      str ety = type_elem_of(bty);
+      if g_mode == "ir" {
+        str s = ir_start("addr_index", ety);
+        s = ir_fs(s, "array", bty);
+        ir_add(ir_end(s));
+      }
+      if g_mode == "typed" {
+        json_acc = typed_close(cat("{\"kind\":\"index\",\"base\":",
+                 cat(base_acc, cat(",\"index\":", idxj))), ety);
+      }
+      ty = dupstr(ety);
+    } else {
+      break;
+    }
+  }
+  if root_local {
+    if simple {
+      if g_loc_linear[root_li] == 1 && g_loc_state[root_li] != 1 {
+        fail("E0303", cat("linear value '", cat(g_loc_names[root_li],
+             "' is overwritten before being consumed")), root_line, root_col);
+        return "void";
+      }
+      if !check_origin_conflict(root_li, 2, -1, "cannot assign to",
+                                root_line, root_col) {
+        return "void";
+      }
+      g_lvalue_simple = 1;
+    } else {
+      if !check_state_read(root_li, root_line, root_col) {
+        return "void";
+      }
+      if !check_origin_conflict(root_li, 2, -1, "cannot mutate",
+                                root_line, root_col) {
+        return "void";
+      }
+    }
+    g_lvalue_has_root = 1;
+    g_lvalue_root_slot = root_li;
+  }
+  if g_mode == "typed" {
+    g_last_json = json_acc;
+  }
+  return ty;
+}
+
+fn stmt_is_assign() -> bool {
+  usize s_pos = g_pos;
+  i32 s_line = g_line;
+  i32 s_col = g_col;
+  i32 s_tok_kind = g_tok.kind;
+  str s_tok_text = dupstr(g_tok.text);
+  i32 s_tok_line = g_tok.line;
+  i32 s_tok_col = g_tok.col;
+  i32 s_look_kind = g_look.kind;
+  str s_look_text = dupstr(g_look.text);
+  i32 s_look_line = g_look.line;
+  i32 s_look_col = g_look.col;
+  bool s_has_look = g_has_look;
+  bool s_failed = g_failed;
+  str s_code = g_err_code;
+  str s_msg = g_err_message;
+  i32 s_err_line = g_err_line;
+  i32 s_err_col = g_err_col;
+  bool found = false;
+  i32 depth = 0;
+  while !g_failed && g_tok.kind != TK_EOF {
+    if depth == 0 && g_tok.kind == TK_PUNCT && g_tok.text == "=" {
+      found = true;
+      break;
+    }
+    if depth == 0 && g_tok.kind == TK_PUNCT &&
+       (g_tok.text == ";" || g_tok.text == "}") {
+      break;
+    }
+    if is_punct("(") || is_punct("[") {
+      depth = depth + 1;
+    } else if is_punct(")") || is_punct("]") {
+      depth = depth - 1;
+    }
+    spec_advance();
+  }
+  g_pos = s_pos;
+  g_line = s_line;
+  g_col = s_col;
+  g_tok = Token(s_tok_kind, s_tok_text, s_tok_line, s_tok_col);
+  g_look = Token(s_look_kind, s_look_text, s_look_line, s_look_col);
+  g_has_look = s_has_look;
+  g_failed = s_failed;
+  g_err_code = s_code;
+  g_err_message = s_msg;
+  g_err_line = s_err_line;
+  g_err_col = s_err_col;
+  return found;
+}
+
+fn s_if_rest(il: i32, ic: i32) -> bool {
+  i32 cl = g_tok.line;
+  i32 cc = g_tok.col;
+  str cty = s_expr();
+  if g_failed {
+    return false;
+  }
+  if cty != "bool" {
+    fail("E0200", cat("if condition must have type bool, found '",
+         cat(cty, "'")), cl, cc);
+    return false;
+  }
+  str condj = g_last_json;
+  i32 else_label = -1;
+  if g_mode == "ir" {
+    else_label = next_label();
+    ir_jz(else_label);
+  }
+  i32 pre_n = g_n_locals;
+  str pre_s = encode_states(pre_n);
+  bool tr = s_block();
+  if g_failed {
+    return false;
+  }
+  str thenj = g_last_block;
+  str then_s = encode_states(pre_n);
+  bool has_else = false;
+  bool er = false;
+  str elsej = "null";
+  if is_kw("else") {
+    has_else = true;
+    decode_states(pre_s, pre_n);
+    advance();
+    if is_kw("if") {
+      i32 el = g_tok.line;
+      i32 ec = g_tok.col;
+      advance();
+      if g_mode == "ir" {
+        i32 elabel = next_label();
+        ir_jmp(elabel);
+        ir_label(else_label);
+        er = s_if_rest(el, ec);
+        if g_failed {
+          return false;
+        }
+        ir_label(elabel);
+      } else {
+        er = s_if_rest(el, ec);
+        if g_failed {
+          return false;
+        }
+      }
+      elsej = cat("[", cat(g_last_stmt, "]"));
+    } else {
+      if g_mode == "ir" {
+        i32 elabel = next_label();
+        ir_jmp(elabel);
+        ir_label(else_label);
+        er = s_block();
+        if g_failed {
+          return false;
+        }
+        ir_label(elabel);
+      } else {
+        er = s_block();
+        if g_failed {
+          return false;
+        }
+      }
+      elsej = g_last_block;
+    }
+    str else_s = encode_states(pre_n);
+    i32 si = 0;
+    if tr && !er {
+      decode_states(else_s, pre_n);
+    } else if er && !tr {
+      decode_states(then_s, pre_n);
+    } else {
+      while si < pre_n {
+        i32 a = (then_s[si] as i32) - 48;
+        i32 b = (else_s[si] as i32) - 48;
+        g_loc_state[si] = merge_states(a, b);
+        si = si + 1;
+      }
+    }
+  } else {
+    i32 si = 0;
+    while si < pre_n {
+      i32 a = (then_s[si] as i32) - 48;
+      i32 b = (pre_s[si] as i32) - 48;
+      g_loc_state[si] = merge_states(a, b);
+      si = si + 1;
+    }
+    if g_mode == "ir" {
+      ir_label(else_label);
+    }
+  }
+  if g_mode == "typed" {
+    g_last_stmt = cat("{\"kind\":\"if\",\"cond\":",
+               cat(condj, cat(",\"then\":", cat(thenj,
+               cat(",\"else\":", cat(elsej, "}"))))));
+  }
+  return tr && has_else && er;
+}
+
+fn s_stmt() -> bool {
+  if g_failed {
+    return false;
+  }
+  if is_kw("defer") || is_kw("errdefer") {
+    i32 dl = g_tok.line;
+    i32 dc = g_tok.col;
+    if is_kw("errdefer") {
+      fail("E0200", "errdefer is not supported in bootstrap subset (no error-propagation surface)",
+           dl, dc);
+      return false;
+    }
+    if g_in_defer != 0 {
+      fail("E0200", "nested defer is not supported in bootstrap subset", dl, dc);
+      return false;
+    }
+    if g_n_defers >= 32 {
+      fail("E0200", "defer count exceeds bootstrap limit", dl, dc);
+      return false;
+    }
+    advance();
+    str old_body = g_ir_body;
+    bool old_first = g_ir_first;
+    g_ir_body = "";
+    g_ir_first = true;
+    g_in_defer = g_in_defer + 1;
+    s_block();
+    g_in_defer = g_in_defer - 1;
+    if g_failed {
+      return false;
+    }
+    str bodyj = g_last_block;
+    str body_ir = g_ir_body;
+    g_ir_body = old_body;
+    g_ir_first = old_first;
+    g_defer_ir[g_n_defers] = body_ir;
+    g_defer_depth[g_n_defers] = g_scope_depth;
+    g_n_defers = g_n_defers + 1;
+    if g_mode == "typed" {
+      g_last_stmt = cat("{\"kind\":\"defer\",\"body\":", cat(bodyj, "}"));
+    }
+    return false;
+  }
+  if is_kw("return") {
+    i32 rl = g_tok.line;
+    i32 rc = g_tok.col;
+    if g_in_defer != 0 {
+      fail("E0200", "return inside defer is not supported in bootstrap subset",
+           rl, rc);
+      return false;
+    }
+    advance();
+    str valj = "null";
+    if is_punct(";") {
+      if g_cur_ret != "void" {
+        fail("E0200", cat("return without value in function returning '",
+             cat(g_cur_ret, "'")), rl, rc);
+        return false;
+      }
+    } else {
+      i32 bare_slot = -1;
+      if g_tok.kind == TK_IDENT {
+        Token nxt = peek_tok();
+        if nxt.kind == TK_PUNCT && nxt.text == ";" {
+          bare_slot = local_index(g_tok.text);
+        }
+      }
+      i32 vl = g_tok.line;
+      i32 vc = g_tok.col;
+      str vty = s_expr();
+      if g_failed {
+        return false;
+      }
+      if type_is_view(vty) {
+        fail("E0305", "view of local origin escapes function", vl, vc);
+        return false;
+      }
+      if g_cur_ret == "void" {
+        fail("E0200", "return with value in void function", rl, rc);
+        return false;
+      }
+      if vty != g_cur_ret {
+        fail("E0200", cat("return type mismatch: expected '",
+             cat(g_cur_ret, cat("', found '", cat(vty, "'")))), rl, rc);
+        return false;
+      }
+      if bare_slot >= 0 && g_loc_linear[bare_slot] == 1 {
+        g_loc_state[bare_slot] = 1;
+      }
+      valj = g_last_json;
+    }
+    expect_punct(";");
+    if g_failed {
+      return false;
+    }
+    if !check_linear_exit(1, true) {
+      return false;
+    }
+    if g_mode == "ir" {
+      emit_defers_from(1);
+      if g_fn_has_ensures == 1 {
+        if g_cur_ret != "void" {
+          str rs = ir_start("store_local", g_cur_ret);
+          rs = ir_fi(rs, "slot", g_contract_result_slot);
+          ir_add(ir_end(rs));
+        }
+        emit_contract_ensures();
+        if g_failed {
+          return false;
+        }
+        if g_cur_ret != "void" {
+          str ls = ir_start("load_local", g_cur_ret);
+          ls = ir_fi(ls, "slot", g_contract_result_slot);
+          ir_add(ir_end(ls));
+        }
+      }
+      if g_cur_ret == "void" {
+        ir_simple("ret", "void");
+      } else {
+        ir_simple("ret", g_cur_ret);
+      }
+    }
+    if g_mode == "typed" {
+      g_last_stmt = cat("{\"kind\":\"return\",\"value\":", cat(valj, "}"));
+    }
+    return true;
+  }
+  if is_kw("if") {
+    i32 il = g_tok.line;
+    i32 ic = g_tok.col;
+    if g_in_defer != 0 {
+      fail("E0200", "control flow inside defer is not supported in bootstrap subset",
+           il, ic);
+      return false;
+    }
+    advance();
+    return s_if_rest(il, ic);
+  }
+  if is_kw("while") {
+    i32 wl = g_tok.line;
+    i32 wc = g_tok.col;
+    if g_in_defer != 0 {
+      fail("E0200", "control flow inside defer is not supported in bootstrap subset",
+           wl, wc);
+      return false;
+    }
+    advance();
+    i32 cl = g_tok.line;
+    i32 cc = g_tok.col;
+    i32 start_label = -1;
+    i32 end_label = -1;
+    if g_mode == "ir" {
+      start_label = next_label();
+      end_label = next_label();
+      ir_label(start_label);
+    }
+    str cty = s_expr();
+    if g_failed {
+      return false;
+    }
+    if cty != "bool" {
+      fail("E0200", cat("while condition must have type bool, found '",
+           cat(cty, "'")), cl, cc);
+      return false;
+    }
+    str condj = g_last_json;
+    if g_mode == "ir" {
+      ir_jz(end_label);
+    }
+    if g_loop_depth >= 16 {
+      fail("E0200", "loop nesting exceeds bootstrap limit", cl, cc);
+      return false;
+    }
+    i32 base_n = g_n_locals;
+    str base_s = encode_states(base_n);
+    g_loop_break[g_loop_depth] = end_label;
+    g_loop_continue[g_loop_depth] = start_label;
+    g_loop_scope[g_loop_depth] = g_scope_depth + 1;
+    g_loop_depth = g_loop_depth + 1;
+    bool tr = s_block();
+    g_loop_depth = g_loop_depth - 1;
+    if g_failed {
+      return false;
+    }
+    i32 li = 0;
+    while li < base_n {
+      if g_loc_active[li] == 1 {
+        i32 before = (base_s[li] as i32) - 48;
+        i32 after = g_loc_state[li];
+        if before != after {
+          if g_loc_linear[li] == 1 {
+            i32 el = g_loc_last_line[li];
+            i32 ec = g_loc_last_col[li];
+            fail("E0304", cat("linear value '", cat(g_loc_names[li],
+                 "' may be consumed more than once in loop")), el, ec);
+            return false;
+          }
+          g_loc_state[li] = 2;
+        }
+      }
+      li = li + 1;
+    }
+    if g_mode == "ir" {
+      ir_jmp(start_label);
+      ir_label(end_label);
+    }
+    str bodyj = g_last_block;
+    if g_mode == "typed" {
+      g_last_stmt = cat("{\"kind\":\"while\",\"cond\":",
+                 cat(condj, cat(",\"body\":", cat(bodyj, "}"))));
+    }
+    return false;
+  }
+  if is_kw("break") || is_kw("continue") {
+    bool is_break = is_kw("break");
+    i32 bl = g_tok.line;
+    i32 bc = g_tok.col;
+    if g_in_defer != 0 {
+      fail("E0200", "control flow inside defer is not supported in bootstrap subset",
+           bl, bc);
+      return false;
+    }
+    advance();
+    expect_punct(";");
+    if g_failed {
+      return false;
+    }
+    if g_loop_depth <= 0 {
+      if is_break {
+        fail("E0200", "break outside loop", bl, bc);
+      } else {
+        fail("E0200", "continue outside loop", bl, bc);
+      }
+      return false;
+    }
+    i32 loop_base = g_loop_scope[g_loop_depth - 1];
+    if !check_linear_exit(loop_base, true) {
+      return false;
+    }
+    if g_mode == "ir" {
+      emit_defers_from(loop_base);
+      if is_break {
+        ir_jmp(g_loop_break[g_loop_depth - 1]);
+      } else {
+        ir_jmp(g_loop_continue[g_loop_depth - 1]);
+      }
+    }
+    if g_mode == "typed" {
+      if is_break {
+        g_last_stmt = "{\"kind\":\"break\"}";
+      } else {
+        g_last_stmt = "{\"kind\":\"continue\"}";
+      }
+    }
+    return false;
+  }
+  if g_tok.kind == TK_KEYWORD && !is_kw("linear") && !is_kw("view") {
+    fail_here("unsupported statement in bootstrap subset");
+    return false;
+  }
+  if (g_tok.kind == TK_IDENT || is_kw("linear") || is_kw("view")) &&
+     stmt_starts_var() {
+    i32 tl = g_tok.line;
+    i32 tc = g_tok.col;
+    str vty = parse_type_name();
+    if g_failed {
+      return false;
+    }
+    if !type_is_valid(vty, false) {
+      fail("E0200", cat("unknown type '", cat(vty, "'")), tl, tc);
+      return false;
+    }
+    bool is_linear_decl = type_is_linear(vty);
+    bool is_view_decl = type_is_view(vty);
+    if is_view_decl && type_has_array(vty) {
+      fail("E0200", "view array types are not supported in bootstrap subset",
+           tl, tc);
+      return false;
+    }
+    str base_vty = dupstr(vty);
+    if is_linear_decl {
+      base_vty = type_linear_base(vty);
+    }
+    i32 nl = g_tok.line;
+    i32 nc = g_tok.col;
+    str vname = take_ident();
+    if g_failed {
+      return false;
+    }
+    if local_exists_here(vname) {
+      fail("E0100", cat("duplicate declaration of '", cat(vname, "'")), nl, nc);
+      return false;
+    }
+    expect_punct("=");
+    i32 il = g_tok.line;
+    i32 ic = g_tok.col;
+    g_last_was_borrow = 0;
+    if is_view_decl {
+      g_borrow_ctx = 1;
+    }
+    str ity = s_expr();
+    if is_view_decl {
+      g_borrow_ctx = 0;
+    }
+    if g_failed {
+      return false;
+    }
+    if is_view_decl {
+      if g_last_was_borrow != 1 || g_last_borrow_type != vty {
+        fail("E0200", "view initializer must be a borrow expression of matching type",
+             il, ic);
+        return false;
+      }
+    } else if ity != base_vty {
+      fail("E0200", cat("type mismatch in initializer of '",
+           cat(vname, cat("': expected '", cat(base_vty, cat("', found '",
+           cat(ity, "'")))))), il, ic);
+      return false;
+    }
+    str initj = g_last_json;
+    expect_punct(";");
+    if g_failed {
+      return false;
+    }
+    i32 slot = g_n_locals;
+    str slot_ty = dupstr(base_vty);
+    if is_view_decl {
+      slot_ty = dupstr(vty);
+    }
+    g_loc_names[slot] = dupstr(vname);
+    g_loc_types[slot] = dupstr(slot_ty);
+    g_loc_depth[slot] = g_scope_depth;
+    g_loc_active[slot] = 1;
+    g_loc_linear[slot] = 0;
+    g_loc_move[slot] = 0;
+    if is_linear_decl {
+      g_loc_linear[slot] = 1;
+    }
+    g_loc_state[slot] = 0;
+    g_loc_view[slot] = 0;
+    g_loc_origin[slot] = 0;
+    if is_view_decl {
+      if type_is_view_mut(vty) {
+        g_loc_view[slot] = 2;
+      } else {
+        g_loc_view[slot] = 1;
+      }
+      g_loc_origin[slot] = g_last_borrow_origin;
+      g_n_views = g_n_views + 1;
+    }
+    g_loc_line[slot] = nl;
+    g_loc_col[slot] = nc;
+    g_loc_last_line[slot] = nl;
+    g_loc_last_col[slot] = nc;
+    g_n_locals = g_n_locals + 1;
+    if g_mode == "ir" {
+      str s = ir_start("store_local", slot_ty);
+      s = ir_fi(s, "slot", slot);
+      ir_add(ir_end(s));
+    }
+    if g_mode == "typed" {
+      g_last_stmt = cat("{\"kind\":\"var\",\"type\":", cat(d_str(vty),
+                   cat(",\"name\":", cat(d_str(vname),
+                   cat(",\"slot\":", cat(dec_str(slot),
+                   cat(",\"init\":", cat(initj, "}"))))))));
+    }
+    return false;
+  }
+  if stmt_is_assign() {
+    str target_ty = s_lvalue();
+    if g_failed {
+      return false;
+    }
+    str targetj = g_last_json;
+    i32 assign_is_view = g_lvalue_is_view;
+    i32 assign_has_root = g_lvalue_has_root;
+    i32 assign_root = g_lvalue_root_slot;
+    i32 assign_simple = g_lvalue_simple;
+    expect_punct("=");
+    i32 vl = g_tok.line;
+    i32 vc = g_tok.col;
+    str vty = s_expr();
+    if g_failed {
+      return false;
+    }
+    if vty != target_ty {
+      fail("E0200", cat("assignment type mismatch: expected '",
+           cat(target_ty, cat("', found '", cat(vty, "'")))), vl, vc);
+      return false;
+    }
+    str valj = g_last_json;
+    expect_punct(";");
+    if g_failed {
+      return false;
+    }
+    if assign_has_root == 1 && assign_simple == 1 {
+      g_loc_state[assign_root] = 0;
+    }
+    if g_mode == "ir" {
+      if assign_is_view == 1 {
+        ir_simple("view_set", target_ty);
+      } else {
+        ir_simple("store", target_ty);
+      }
+    }
+    if g_mode == "typed" {
+      g_last_stmt = cat("{\"kind\":\"assign\",\"target\":",
+                   cat(targetj, cat(",\"value\":", cat(valj, "}"))));
+    }
+    return false;
+  }
+  i32 el = g_tok.line;
+  i32 ec = g_tok.col;
+  str ety = s_expr();
+  if g_failed {
+    return false;
+  }
+  str ej = g_last_json;
+  expect_punct(";");
+  if g_failed {
+    return false;
+  }
+  if g_mode == "ir" && ety != "void" {
+    ir_simple("pop", ety);
+  }
+  if g_mode == "typed" {
+    g_last_stmt = cat("{\"kind\":\"expr\",\"expr\":", cat(ej,
+                 cat(",\"type\":", cat(d_str(ety), "}"))));
+  }
+  return false;
+}
+
+fn s_block() -> bool {
+  if !is_punct("{") {
+    fail_here("expected '{'");
+    return false;
+  }
+  advance();
+  g_scope_depth = g_scope_depth + 1;
+  str body = "[";
+  bool first = true;
+  bool term = false;
+  while !g_failed && !is_punct("}") && g_tok.kind != TK_EOF {
+    bool r = s_stmt();
+    if g_failed {
+      return false;
+    }
+    if !first {
+      body = cat(body, ",");
+    }
+    first = false;
+    body = cat(body, g_last_stmt);
+    if r {
+      term = true;
+    }
+  }
+  expect_punct("}");
+  if g_failed {
+    return false;
+  }
+  if g_mode == "ir" {
+    emit_defers_scope(g_scope_depth);
+  }
+  if !check_linear_exit(g_scope_depth, false) {
+    return false;
+  }
+  pop_defers_scope(g_scope_depth);
+  i32 i = 0;
+  while i < g_n_locals {
+    if g_loc_active[i] == 1 && g_loc_depth[i] == g_scope_depth {
+      g_loc_active[i] = 0;
+      if g_loc_view[i] != 0 && g_n_views > 0 {
+        g_n_views = g_n_views - 1;
+      }
+    }
+    i = i + 1;
+  }
+  g_scope_depth = g_scope_depth - 1;
+  body = cat(body, "]");
+  if g_mode == "typed" {
+    g_last_block = body;
+  }
+  return term;
+}
+
+fn sem_begin_emit() {
+  g_emit = "";
+  g_item_first = true;
+  if g_mode == "typed" {
+    g_emit = "{\"schema_version\":1,\"kind\":\"bootstrap-checked-ast\",\"items\":[";
+  } else if g_mode == "ir" {
+    g_emit = "{\"schema_version\":1,\"kind\":\"bootstrap-ir\",\"items\":[";
+  }
+}
+
+fn emit_item(s: str) {
+  if g_mode != "typed" && g_mode != "ir" {
+    return;
+  }
+  if !g_item_first {
+    g_emit = cat(g_emit, ",");
+  }
+  g_item_first = false;
+  g_emit = cat(g_emit, s);
+}
+
+fn sem_end_emit() {
+  if g_mode == "typed" || g_mode == "ir" {
+    g_emit = cat(g_emit, "]}");
+  }
+}
+
+fn s_import_item() {
+  advance();
+  str path = parse_path_text();
+  if g_failed {
+    return;
+  }
+  expect_punct(";");
+  if g_failed {
+    return;
+  }
+  emit_item(cat("{\"kind\":\"import\",\"path\":", cat(d_str(path), "}")));
+}
+
+fn s_struct_item() {
+  advance();
+  i32 nl = g_tok.line;
+  i32 nc = g_tok.col;
+  str name = take_ident();
+  if g_failed {
+    return;
+  }
+  expect_punct("{");
+  str fields_json = "[";
+  bool first = true;
+  while !g_failed && !is_punct("}") && g_tok.kind != TK_EOF {
+    i32 fl = g_tok.line;
+    i32 fc = g_tok.col;
+    str fname = take_ident();
+    if g_failed {
+      return;
+    }
+    expect_punct(":");
+    i32 tline = g_tok.line;
+    i32 tcol = g_tok.col;
+    str fty = parse_type_name();
+    if g_failed {
+      return;
+    }
+    if !type_is_valid(fty, false) {
+      fail("E0200", cat("unknown type '", cat(fty, "'")), tline, tcol);
+      return;
+    }
+    if type_has_prefix(fty) {
+      fail("E0200", "linear and view types are not supported on struct fields in bootstrap subset",
+           tline, tcol);
+      return;
+    }
+    if type_reaches_struct(fty, name, 0) {
+      fail("E0200", cat("recursive struct '", cat(name,
+           "' is not supported in bootstrap subset")), fl, fc);
+      return;
+    }
+    if !first {
+      fields_json = cat(fields_json, ",");
+    }
+    first = false;
+    fields_json = cat(fields_json, cat("{\"name\":", cat(d_str(fname),
+                 cat(",\"type\":", cat(d_str(fty), "}")))));
+    if is_punct(",") {
+      advance();
+    } else {
+      break;
+    }
+  }
+  expect_punct("}");
+  if g_failed {
+    return;
+  }
+  fields_json = cat(fields_json, "]");
+  emit_item(cat("{\"kind\":\"struct\",\"name\":", cat(d_str(name),
+            cat(",\"fields\":", cat(fields_json, "}")))));
+}
+
+fn s_global_item() {
+  advance();
+  i32 nl = g_tok.line;
+  i32 nc = g_tok.col;
+  str name = take_ident();
+  if g_failed {
+    return;
+  }
+  expect_punct(":");
+  i32 tl = g_tok.line;
+  i32 tc = g_tok.col;
+  str ty = parse_type_name();
+  if g_failed {
+    return;
+  }
+  if !type_is_valid(ty, false) {
+    fail("E0200", cat("unknown type '", cat(ty, "'")), tl, tc);
+    return;
+  }
+  if type_has_prefix(ty) {
+    fail("E0200", "linear and view types are not supported on globals in bootstrap subset",
+         tl, tc);
+    return;
+  }
+  expect_punct("=");
+  if g_mode == "ir" {
+    g_ir_body = "";
+    g_ir_first = true;
+  }
+  i32 il = g_tok.line;
+  i32 ic = g_tok.col;
+  str ity = s_expr();
+  if g_failed {
+    return;
+  }
+  if ity != ty {
+    fail("E0200", cat("global initializer type mismatch: expected '",
+         cat(ty, cat("', found '", cat(ity, "'")))), il, ic);
+    return;
+  }
+  str initj = g_last_json;
+  str init_ir = g_ir_body;
+  expect_punct(";");
+  if g_failed {
+    return;
+  }
+  if g_mode == "ir" {
+    emit_item(cat("{\"kind\":\"global\",\"name\":", cat(d_str(name),
+              cat(",\"type\":", cat(d_str(ty), cat(",\"init\":[",
+              cat(init_ir, "]}")))))));
+  } else {
+    emit_item(cat("{\"kind\":\"global\",\"name\":", cat(d_str(name),
+              cat(",\"type\":", cat(d_str(ty), cat(",\"init\":",
+              cat(initj, "}")))))));
+  }
+}
+
+fn s_fn_item() {
+  advance();
+  i32 nl = g_tok.line;
+  i32 nc = g_tok.col;
+  str name = take_ident();
+  if g_failed {
+    return;
+  }
+  expect_punct("(");
+  g_n_locals = 0;
+  g_cur_nparams = 0;
+  g_loop_depth = 0;
+  g_scope_depth = 0;
+  g_n_views = 0;
+  g_n_defers = 0;
+  g_in_defer = 0;
+  g_borrow_ctx = 0;
+  g_contract_count = 0;
+  g_contract_mode = 0;
+  g_contract_result_slot = -1;
+  g_fn_has_ensures = 0;
+  g_ir_suppress = 0;
+  g_cur_fn_name = dupstr(name);
+  str params_json = "[";
+  bool first = true;
+  while !g_failed && !is_punct(")") && g_tok.kind != TK_EOF {
+    i32 pl = g_tok.line;
+    i32 pc = g_tok.col;
+    bool is_move_param = false;
+    if is_kw("move") {
+      advance();
+      is_move_param = true;
+    } else if is_kw("mut") {
+      fail("E0200", "'mut' parameters are not supported in bootstrap subset",
+           pl, pc);
+      return;
+    }
+    str pname = take_ident();
+    if g_failed {
+      return;
+    }
+    expect_punct(":");
+    i32 tline = g_tok.line;
+    i32 tcol = g_tok.col;
+    str pty = parse_type_name();
+    if g_failed {
+      return;
+    }
+    if !type_is_valid(pty, false) {
+      fail("E0200", cat("unknown type '", cat(pty, "'")), tline, tcol);
+      return;
+    }
+    if type_has_prefix(pty) {
+      fail("E0200", "prefixed parameter types are not supported in bootstrap subset",
+           tline, tcol);
+      return;
+    }
+    if local_exists_here(pname) {
+      fail("E0100", cat("duplicate parameter '", cat(pname, "'")), pl, pc);
+      return;
+    }
+    i32 slot = g_n_locals;
+    g_loc_names[slot] = dupstr(pname);
+    g_loc_types[slot] = dupstr(pty);
+    g_loc_depth[slot] = 0;
+    g_loc_active[slot] = 1;
+    g_loc_linear[slot] = 0;
+    g_loc_move[slot] = 0;
+    if is_move_param {
+      g_loc_move[slot] = 1;
+    }
+    g_loc_state[slot] = 0;
+    g_loc_view[slot] = 0;
+    g_loc_origin[slot] = 0;
+    g_loc_line[slot] = pl;
+    g_loc_col[slot] = pc;
+    g_loc_last_line[slot] = pl;
+    g_loc_last_col[slot] = pc;
+    g_n_locals = g_n_locals + 1;
+    g_cur_nparams = g_cur_nparams + 1;
+    if !first {
+      params_json = cat(params_json, ",");
+    }
+    first = false;
+    str pmove = "";
+    if is_move_param {
+      pmove = ",\"move\":true";
+    }
+    params_json = cat(params_json, cat("{\"name\":", cat(d_str(pname),
+                 cat(",\"type\":", cat(d_str(pty), cat(pmove, "}"))))));
+    if is_punct(",") {
+      advance();
+    } else {
+      break;
+    }
+  }
+  expect_punct(")");
+  if g_failed {
+    return;
+  }
+  params_json = cat(params_json, "]");
+  str ret = "void";
+  if is_punct("->") {
+    advance();
+    i32 tline = g_tok.line;
+    i32 tcol = g_tok.col;
+    ret = parse_type_name();
+    if g_failed {
+      return;
+    }
+    if !type_is_valid(ret, true) {
+      fail("E0200", cat("unknown type '", cat(ret, "'")), tline, tcol);
+      return;
+    }
+    if type_has_prefix(ret) {
+      fail("E0200", "linear and view return types are not supported in bootstrap subset",
+           tline, tcol);
+      return;
+    }
+  }
+  g_cur_ret = dupstr(ret);
+  if g_mode == "ir" {
+    g_ir_body = "";
+    g_ir_first = true;
+    g_next_label = 0;
+  }
+  str contracts_json = "[";
+  bool cfirst = true;
+  while !g_failed && (is_word("requires") || is_word("ensures") ||
+                      is_word("invariant") || is_word("decreases")) {
+    i32 kwl = g_tok.line;
+    i32 kwc = g_tok.col;
+    str ckind = dupstr(g_tok.text);
+    if ckind != "requires" && ckind != "ensures" {
+      fail("E0200", cat("contract clause '",
+           cat(ckind, "' is not supported in bootstrap subset")), kwl, kwc);
+      return;
+    }
+    if g_contract_count >= 16 {
+      fail("E0200", "contract clause count exceeds bootstrap limit", kwl, kwc);
+      return;
+    }
+    advance();
+    i32 exl = g_tok.line;
+    i32 exc = g_tok.col;
+    usize e_start = tok_start_off();
+    if ckind == "ensures" {
+      g_fn_has_ensures = 1;
+      if ret != "void" && g_contract_result_slot < 0 {
+        i32 rs = g_n_locals;
+        g_loc_names[rs] = "$result";
+        g_loc_types[rs] = dupstr(ret);
+        g_loc_depth[rs] = 0;
+        g_loc_active[rs] = 1;
+        g_loc_linear[rs] = 0;
+        g_loc_move[rs] = 0;
+        g_loc_state[rs] = 0;
+        g_loc_view[rs] = 0;
+        g_loc_origin[rs] = 0;
+        g_loc_line[rs] = kwl;
+        g_loc_col[rs] = kwc;
+        g_loc_last_line[rs] = kwl;
+        g_loc_last_col[rs] = kwc;
+        g_contract_result_slot = rs;
+        g_n_locals = g_n_locals + 1;
+      }
+      g_ir_suppress = g_ir_suppress + 1;
+      g_contract_mode = 2;
+    } else {
+      g_contract_mode = 1;
+    }
+    str cty = s_expr();
+    g_contract_mode = 0;
+    if ckind == "ensures" {
+      g_ir_suppress = g_ir_suppress - 1;
+    }
+    if g_failed {
+      return;
+    }
+    usize e_end = tok_start_off();
+    if cty != "bool" {
+      fail("E0200", cat("'", cat(ckind,
+           cat("' contract clause must be 'bool', found '",
+           cat(cty, "'")))), exl, exc);
+      return;
+    }
+    str etext = slice_text(e_start, e_end);
+    g_contract_kinds[g_contract_count] = dupstr(ckind);
+    g_contract_texts[g_contract_count] = etext;
+    if ckind == "requires" && g_mode == "ir" {
+      ir_contract_check("requires", g_cur_fn_name, g_contract_count);
+    }
+    if g_mode == "typed" {
+      if !cfirst {
+        contracts_json = cat(contracts_json, ",");
+      }
+      cfirst = false;
+      contracts_json = cat(contracts_json,
+                       cat("{\"kind\":", cat(d_str(ckind),
+                       cat(",\"expr\":", cat(g_last_json, "}")))));
+    }
+    g_contract_count = g_contract_count + 1;
+  }
+  if g_mode == "typed" {
+    contracts_json = cat(contracts_json, "]");
+  } else {
+    contracts_json = "[]";
+  }
+  bool term = s_block();
+  if g_failed {
+    return;
+  }
+  str bodyj = g_last_block;
+  if ret != "void" && !term {
+    fail("E0200", cat("function '", cat(name,
+         "' may exit without returning a value")), nl, nc);
+    return;
+  }
+  if g_mode == "ir" && !term {
+    if g_fn_has_ensures == 1 {
+      emit_contract_ensures();
+      if g_failed {
+        return;
+      }
+    }
+    ir_simple("ret", "void");
+  }
+  str instrs = g_ir_body;
+  if g_mode == "ir" {
+    str locals_json = "[";
+    bool lfirst = true;
+    i32 i = g_cur_nparams;
+    while i < g_n_locals {
+      if !lfirst {
+        locals_json = cat(locals_json, ",");
+      }
+      lfirst = false;
+      str le = cat("{\"slot\":", cat(dec_str(i), ""));
+      le = cat(le, cat(",\"name\":", d_str(g_loc_names[i])));
+      le = cat(le, cat(",\"type\":", cat(d_str(g_loc_types[i]), "}")));
+      locals_json = cat(locals_json, le);
+      i = i + 1;
+    }
+    locals_json = cat(locals_json, "]");
+    str item = cat("{\"kind\":\"fn\",\"name\":", d_str(name));
+    item = cat(item, cat(",\"params\":", params_json));
+    item = cat(item, cat(",\"returns\":", d_str(ret)));
+    item = cat(item, cat(",\"locals\":", locals_json));
+    item = cat(item, cat(",\"instrs\":[", cat(instrs, "]}")));
+    emit_item(item);
+  } else {
+    str item = cat("{\"kind\":\"fn\",\"name\":", d_str(name));
+    item = cat(item, cat(",\"params\":", params_json));
+    item = cat(item, cat(",\"returns\":", d_str(ret)));
+    item = cat(item, cat(",\"contracts\":", contracts_json));
+    item = cat(item, cat(",\"body\":", cat(bodyj, "}")));
+    emit_item(item);
+  }
+}
+
+fn sem_output_program() {
+  reset_lexer();
+  g_failed = false;
+  g_cur_ret = "void";
+  g_n_locals = 0;
+  g_loop_depth = 0;
+  g_scope_depth = 0;
+  sem_begin_emit();
+  advance();
+  while !g_failed && g_tok.kind != TK_EOF {
+    if is_kw("import") {
+      s_import_item();
+    } else if is_kw("struct") {
+      s_struct_item();
+    } else if is_kw("global") {
+      s_global_item();
+    } else if is_kw("fn") {
+      s_fn_item();
+    } else {
+      fail_here("unsupported top-level item in bootstrap subset");
+      return;
+    }
+  }
+  if !g_failed {
+    sem_end_emit();
+  }
+}
+
+fn sem_run() {
+  coll_program();
+  if g_failed {
+    return;
+  }
+  sem_output_program();
+}
+
+fn usage() {
+  eprint_str("usage: stage0 <ast|canon|check|typed|ir> <file.lore>\n");
+}
+
+fn main() -> i32 {
+  i32 argc = os_args_count();
+  if argc != 3 {
+    usage();
+    return 2;
+  }
+  g_mode = os_arg(1);
+  g_path = os_arg(2);
+  if g_mode != "ast" && g_mode != "canon" && g_mode != "check" &&
+     g_mode != "typed" && g_mode != "ir" {
+    usage();
+    return 2;
+  }
+  if !os_file_exists(g_path) {
+    eprint_str("stage0: cannot read file: ");
+    eprint_str(g_path);
+    eprint_nl();
+    return 2;
+  }
+  i64 size = os_file_size(g_path);
+  if size > 262144i64 {
+    eprint_str("stage0: source exceeds 262144-byte bootstrap read limit: ");
+    eprint_str(g_path);
+    eprint_nl();
+    return 2;
+  }
+  g_src = os_file_read(g_path);
+  g_len = str_len(g_src);
+  g_pos = 0usize;
+  g_line = 1;
+  g_col = 1;
+  g_has_look = false;
+  g_failed = false;
+  g_err_code = "";
+  g_err_message = "";
+  g_err_line = 0;
+  g_err_col = 0;
+  g_emit = "";
+  parse_program();
+  if !g_failed && g_mode == "canon" && str_len(g_emit) > 0usize {
+    if g_emit[str_len(g_emit) - 1usize] != 10u8 {
+      fmt_lit("\n");
+    }
+  }
+  if g_failed {
+    if g_mode == "check" {
+      print_check_json(false);
+    } else {
+      print_diag_text();
+    }
+    return 1;
+  }
+  if g_mode == "check" || g_mode == "typed" || g_mode == "ir" {
+    sem_run();
+    if g_failed {
+      if g_mode == "check" {
+        print_check_json(false);
+      } else {
+        print_diag_text();
+      }
+      return 1;
+    }
+    if g_mode == "check" {
+      print_check_json(true);
+      return 0;
+    }
+    print_str(g_emit);
+    print_nl();
+    return 0;
+  }
+  if g_mode == "ast" {
+    print_str(g_emit);
+    print_nl();
+    return 0;
+  }
+  print_str(g_emit);
+  return 0;
+}

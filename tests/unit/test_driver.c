@@ -6,10 +6,11 @@
  *      -Wstrict-prototypes -Wmissing-prototypes -Wvla -Wformat=2 \
  *      -fno-common -Werror=implicit-function-declaration -Werror \
  *      tests/unit/test_driver.c src/driver/driver.c src/frontend/<all>.c \
- *      src/store/store.c src/store/sha256.c -o /tmp/driver_test
+ *      src/store/store.c src/store/sha256.c src/query/qe.c -o /tmp/driver_test
  */
 #include "driver/driver.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -135,7 +136,8 @@ static char *read_fd_all(int fd) {
 
 /* Run lang_check_path capturing stdout and stderr. Caller frees *out and
  * *err. */
-static int run_capture(const char *path, int json, char **out, char **err) {
+static int run_capture_jobs(const char *path, int json, unsigned jobs,
+                            char **out, char **err) {
   fflush(stdout);
   fflush(stderr);
   int saved_out = dup(STDOUT_FILENO);
@@ -152,7 +154,7 @@ static int run_capture(const char *path, int json, char **out, char **err) {
   (void)unlink(tmpl_e);
   (void)dup2(fo, STDOUT_FILENO);
   (void)dup2(fe, STDERR_FILENO);
-  int rc = lang_check_path(path, json);
+  int rc = lang_check_path_jobs(path, json, jobs);
   fflush(stdout);
   fflush(stderr);
   (void)dup2(saved_out, STDOUT_FILENO);
@@ -170,6 +172,10 @@ static int run_capture(const char *path, int json, char **out, char **err) {
     *err = strdup("");
   }
   return rc;
+}
+
+static int run_capture(const char *path, int json, char **out, char **err) {
+  return run_capture_jobs(path, json, 1u, out, err);
 }
 
 static int contains(const char *hay, const char *needle) {
@@ -526,6 +532,50 @@ static void test_incremental(void) {
   CHECK(contains(out, "b.lore"));
   CHECK(contains(out, "\"files_checked\":1"));
   CHECK(contains(out, "\"files_cached\":2"));
+  free(out);
+  free(err);
+}
+
+static void test_derive_interface_invalidation(void) {
+  char root[PATH_MAX];
+  join_path(root, sizeof(root), g_tmp, "pkg_derive_iface");
+  write_rel(root, "lang.toml",
+            "schema_version = 1\nname = \"derive_iface\"\nversion = "
+            "\"0.1.0\"\nentry = \"src/main.lore\"\n");
+  write_rel(root, "src/main.lore",
+            "import a;\nfn main() -> i32 { return 0; }\n");
+  write_rel(root, "src/a.lore", "pub struct P { x: i32 }\n");
+
+  lang_driver_reset();
+  char *out = NULL;
+  char *err = NULL;
+  int rc = run_capture(root, 1, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_checked\":2"));
+  free(out);
+  free(err);
+
+  /* Adding a derive changes the public interface even though the fields are
+   * unchanged, so the importer is invalidated and rechecked. */
+  write_rel(root, "src/a.lore", "@derive(Eq)\npub struct P { x: i32 }\n");
+  rc = run_capture(root, 1, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_checked\":2"));
+  CHECK(contains(out, "\"files_cached\":0"));
+  free(out);
+  free(err);
+
+  /* Stable derive content is cached again and adding Copy also invalidates. */
+  rc = run_capture(root, 1, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_cached\":2"));
+  free(out);
+  free(err);
+  write_rel(root, "src/a.lore", "@derive(Copy, Eq)\npub struct P { x: i32 }\n");
+  rc = run_capture(root, 1, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_checked\":2"));
+  CHECK(contains(out, "\"files_cached\":0"));
   free(out);
   free(err);
 }
@@ -1125,6 +1175,643 @@ static void test_module_privacy_and_imports(void) {
   check_file_rc(path, 1, "E0100", "re-export namespace collision");
 }
 
+
+static void test_query_engine_integration(void) {
+  char root[PATH_MAX];
+  join_path(root, sizeof(root), g_tmp, "pkg_query");
+  write_rel(root, "lang.toml",
+            "schema_version = 1\nname = \"query\"\nversion = \"0.1.0\"\n"
+            "entry = \"src/a.lore\"\n");
+  write_rel(root, "src/a.lore",
+            "pub fn helper() -> u64 { return 1; }\n");
+  write_rel(root, "src/b.lore",
+            "import a;\npub fn mid() -> u64 { return 2; }\n");
+  write_rel(root, "src/c.lore",
+            "import b;\npub fn top() -> u64 { return 3; }\n");
+  write_rel(root, "src/d.lore", "fn d() -> u64 { return 4; }\n");
+  write_rel(root, "src/e.lore", "fn e() -> u64 { return 5; }\n");
+  write_rel(root, "src/f.lore", "fn f() -> u64 { return 6; }\n");
+
+  lang_driver_reset();
+  char *out = NULL;
+  char *err = NULL;
+  int rc = run_capture_jobs(root, 1, 1u, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_total\":6"));
+  CHECK(contains(out, "\"files_checked\":6"));
+  CHECK(contains(out, "\"files_cached\":0"));
+  LangDriverStats s = lang_driver_stats();
+  CHECK_EQ_U64(s.query_recomputed, 6);
+  CHECK_EQ_U64(s.query_hits, 0);
+  CHECK_EQ_U64(s.query_early_cutoffs, 0);
+  CHECK_EQ_U64(s.query_threads, 1);
+  CHECK_EQ_U64(s.parse_threads, 1);
+  CHECK_EQ_U64(s.parse_waves, 1);
+  CHECK_EQ_U64(s.parse_modules, 6);
+  CHECK_EQ_U64(s.parse_parallel_modules, 0);
+  free(out);
+  free(err);
+
+  /* Warm no-op: query memo validates all roots with zero bodies run. */
+  rc = run_capture_jobs(root, 1, 1u, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_checked\":0"));
+  CHECK(contains(out, "\"files_cached\":6"));
+  s = lang_driver_stats();
+  CHECK_EQ_U64(s.query_recomputed, 0);
+  CHECK_EQ_U64(s.query_hits, 6);
+  CHECK_EQ_U64(s.query_early_cutoffs, 0);
+  CHECK_EQ_U64(s.parse_modules, 0);
+  CHECK_EQ_U64(s.parse_waves, 0);
+  CHECK_EQ_U64(s.parse_parallel_modules, 0);
+  free(out);
+  free(err);
+
+  /* Leaf body edit: interface unchanged -> leaf recomputes with early cutoff,
+   * dependents validate as hits. */
+  write_rel(root, "src/a.lore",
+            "pub fn helper() -> u64 { return 11; }\n");
+  rc = run_capture_jobs(root, 1, 1u, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_checked\":1"));
+  CHECK(contains(out, "\"files_cached\":5"));
+  s = lang_driver_stats();
+  CHECK_EQ_U64(s.query_recomputed, 1);
+  CHECK_EQ_U64(s.query_hits, 5);
+  CHECK_EQ_U64(s.query_early_cutoffs, 1);
+  CHECK_EQ_U64(s.parse_modules, 1);
+  CHECK_EQ_U64(s.parse_waves, 1);
+  CHECK_EQ_U64(s.parse_parallel_modules, 0);
+  free(out);
+  free(err);
+
+  /* Leaf signature edit: leaf and direct dependent recompute; the dependent's
+   * public interface is unchanged, cutting off c and unrelated modules. */
+  write_rel(root, "src/a.lore",
+            "pub fn helper(x: u64) -> u64 { return x; }\n");
+  rc = run_capture_jobs(root, 1, 1u, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_checked\":2"));
+  CHECK(contains(out, "\"files_cached\":4"));
+  s = lang_driver_stats();
+  CHECK_EQ_U64(s.query_recomputed, 2);
+  CHECK_EQ_U64(s.query_hits, 4);
+  CHECK_EQ_U64(s.query_early_cutoffs, 1);
+  free(out);
+  free(err);
+
+  /* Independent module edit invalidates only that module. */
+  write_rel(root, "src/d.lore", "fn d() -> u64 { return 40; }\n");
+  rc = run_capture_jobs(root, 1, 1u, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_checked\":1"));
+  CHECK(contains(out, "\"files_cached\":5"));
+  s = lang_driver_stats();
+  CHECK_EQ_U64(s.query_recomputed, 1);
+  CHECK_EQ_U64(s.query_hits, 5);
+  CHECK_EQ_U64(s.query_early_cutoffs, 1);
+  free(out);
+  free(err);
+
+  /* Parallel workers produce identical clean output and query counts across
+   * repeated runs and worker counts, with no cancellation. */
+  const unsigned worker_counts[5] = {1u, 2u, 3u, 4u, 8u};
+  char *ref_json = NULL;
+  LangDriverStats ref_stats;
+  memset(&ref_stats, 0, sizeof(ref_stats));
+  for (int wi = 0; wi < 5; wi++) {
+    char dir[PATH_MAX];
+    char name[64];
+    (void)snprintf(name, sizeof(name), "pkg_query_par_%u", worker_counts[wi]);
+    join_path(dir, sizeof(dir), g_tmp, name);
+    write_rel(dir, "lang.toml",
+              "schema_version = 1\nname = \"qpar\"\nversion = \"0.1.0\"\n"
+              "entry = \"src/main.lore\"\n");
+    write_rel(dir, "src/main.lore",
+              "import m0;\nfn main() -> i32 { return 0; }\n");
+    for (int m = 0; m < 6; m++) {
+      char rel[64];
+      (void)snprintf(rel, sizeof(rel), "src/m%d.lore", m);
+      char src[160];
+      (void)snprintf(src, sizeof(src),
+                     "pub fn f%d(x: u64) -> u64 { return x + %d; }\n", m, m);
+      write_rel(dir, rel, src);
+    }
+    lang_driver_reset();
+    out = NULL;
+    err = NULL;
+    rc = run_capture_jobs(dir, 1, worker_counts[wi], &out, &err);
+    CHECK(rc == 0);
+    LangDriverStats sw = lang_driver_stats();
+    if (wi == 0) {
+      ref_json = out;
+      ref_stats = sw;
+    } else {
+      CHECK(ref_json != NULL && out != NULL &&
+            strcmp(ref_json, out) == 0);
+      CHECK_EQ_U64(ref_stats.files_checked, sw.files_checked);
+      CHECK_EQ_U64(ref_stats.files_cached, sw.files_cached);
+      CHECK_EQ_U64(ref_stats.query_recomputed, sw.query_recomputed);
+      CHECK_EQ_U64(ref_stats.query_hits, sw.query_hits);
+      CHECK_EQ_U64(ref_stats.query_early_cutoffs, sw.query_early_cutoffs);
+      free(out);
+    }
+    CHECK_EQ_U64(sw.query_threads, (uint64_t)worker_counts[wi]);
+    CHECK_EQ_U64(sw.query_cancelled, 0);
+    CHECK_EQ_U64(sw.query_help_waits, 0);
+    CHECK_EQ_U64(sw.query_help_tasks, 0);
+    free(err);
+  }
+  free(ref_json);
+  out = NULL;
+  err = NULL;
+  /* Fresh-process cold runs repeat identically with work stealing enabled. */
+  for (int rep = 0; rep < 3; rep++) {
+    char repdir[PATH_MAX];
+    char repname[64];
+    (void)snprintf(repname, sizeof(repname), "pkg_query_rep%d", rep);
+    join_path(repdir, sizeof(repdir), g_tmp, repname);
+    write_rel(repdir, "lang.toml",
+              "schema_version = 1\nname = \"qrep\"\nversion = \"0.1.0\"\n"
+              "entry = \"src/main.lore\"\n");
+    write_rel(repdir, "src/main.lore",
+              "import a;\nimport b;\nfn main() -> i32 { return 0; }\n");
+    write_rel(repdir, "src/a.lore", "pub fn a() -> i32 { return 1; }\n");
+    write_rel(repdir, "src/b.lore", "pub fn b() -> i32 { return 2; }\n");
+    char *out4 = NULL;
+    char *err4 = NULL;
+    lang_driver_reset();
+    int rc4 = run_capture_jobs(repdir, 1, 4u, &out4, &err4);
+    CHECK(rc4 == 0);
+    LangDriverStats sr = lang_driver_stats();
+    CHECK_EQ_U64(sr.query_recomputed, 3);
+    CHECK_EQ_U64(sr.query_cancelled, 0);
+    CHECK_EQ_U64(sr.parse_threads, 4);
+    CHECK(contains(out4, "\"files_checked\":3"));
+    free(out4);
+    free(err4);
+  }
+  out = NULL;
+  err = NULL;
+
+  /* Parallel error diagnostics remain deterministic and sorted. */
+  char perr[PATH_MAX];
+  join_path(perr, sizeof(perr), g_tmp, "pkg_query_perr");
+  write_rel(perr, "lang.toml",
+            "schema_version = 1\nname = \"qerr\"\nversion = \"0.1.0\"\n"
+            "entry = \"src/e1.lore\"\n");
+  write_rel(perr, "src/e1.lore", "fn e1() -> i32 { return \"no\"; }\n");
+  write_rel(perr, "src/e2.lore", "fn e2() -> i32 { return true; }\n");
+  write_rel(perr, "src/e3.lore", "fn e3() -> i32 { return 1; }\n");
+  LangDriverStats se1;
+  memset(&se1, 0, sizeof(se1));
+  char *err_json = NULL;
+  lang_driver_set_no_cache(1);
+  for (int wi = 0; wi < 2; wi++) {
+    lang_driver_reset();
+    out = NULL;
+    err = NULL;
+    rc = run_capture_jobs(perr, 1, wi == 0 ? 1u : 4u, &out, &err);
+    CHECK(rc == 1);
+    CHECK(contains(out, "\"code\":\"E0200\""));
+    const char *p1 = strstr(out, "e1.lore");
+    const char *p2 = strstr(out, "e2.lore");
+    CHECK(p1 != NULL && p2 != NULL && p1 < p2);
+    CHECK(strstr(p1 != NULL ? p1 : "", "e1.lore") != NULL);
+    s = lang_driver_stats();
+    CHECK_EQ_U64(s.files_total, 3);
+    CHECK_EQ_U64(s.files_checked, 3);
+    CHECK_EQ_U64(s.query_recomputed, 3);
+    CHECK_EQ_U64(s.query_cancelled, 0);
+    if (wi == 0) {
+      err_json = out;
+      se1 = s;
+    } else {
+      CHECK(err_json != NULL && strcmp(err_json, out) == 0);
+      CHECK_EQ_U64(se1.query_recomputed, s.query_recomputed);
+      CHECK_EQ_U64(se1.query_hits, s.query_hits);
+      free(out);
+    }
+    free(err);
+  }
+  lang_driver_set_no_cache(0);
+  free(err_json);
+
+  /* Import cycles still report E0340 under parallel query scheduling. */
+  char cyc[PATH_MAX];
+  join_path(cyc, sizeof(cyc), g_tmp, "pkg_query_cycle");
+  write_rel(cyc, "lang.toml",
+            "schema_version = 1\nname = \"qcyc\"\nversion = \"0.1.0\"\n"
+            "entry = \"src/a.lore\"\n");
+  write_rel(cyc, "src/a.lore",
+            "import b;\nfn a() -> i32 { return 1; }\n");
+  write_rel(cyc, "src/b.lore",
+            "import a;\nfn b() -> i32 { return 2; }\n");
+  lang_driver_reset();
+  rc = run_capture_jobs(cyc, 1, 4u, &out, &err);
+  CHECK(rc == 1);
+  CHECK(contains(out, "\"code\":\"E0340\""));
+  CHECK(contains(out, "import cycle"));
+  free(out);
+  free(err);
+}
+
+static void test_loader_parallel_parse(void) {
+  char d1[PATH_MAX];
+  char d2[PATH_MAX];
+  join_path(d1, sizeof(d1), g_tmp, "loader_par_a");
+  join_path(d2, sizeof(d2), g_tmp, "loader_par_b");
+  const char *dirs[2] = {d1, d2};
+  for (int i = 0; i < 2; i++) {
+    write_rel(dirs[i], "leaf.lore", "pub fn leaf() -> i32 { return 3; }\n");
+    write_rel(dirs[i], "a.lore",
+              "import leaf;\npub fn a() -> i32 { return leaf::leaf() + 1; }\n");
+    write_rel(dirs[i], "b.lore",
+              "import leaf;\npub fn b() -> i32 { return leaf::leaf() + 2; }\n");
+    write_rel(dirs[i], "mid.lore",
+              "import a;\nimport b;\n"
+              "pub fn mid() -> i32 { return a::a() + b::b(); }\n");
+    write_rel(dirs[i], "main.lore",
+              "import mid;\n"
+              "fn main() -> i32 { return mid::mid(); }\n");
+  }
+  char m1[PATH_MAX];
+  char m2[PATH_MAX];
+  join_path(m1, sizeof(m1), d1, "main.lore");
+  join_path(m2, sizeof(m2), d2, "main.lore");
+  char *out1 = NULL;
+  char *out2 = NULL;
+  char *err1 = NULL;
+  char *err2 = NULL;
+  lang_driver_reset();
+  int rc1 = run_capture_jobs(m1, 1, 1u, &out1, &err1);
+  lang_driver_reset();
+  int rc2 = run_capture_jobs(m2, 1, 4u, &out2, &err2);
+  CHECK(rc1 == 0);
+  CHECK(rc2 == 0);
+  CHECK(out1 != NULL && out2 != NULL && strcmp(out1, out2) == 0);
+  CHECK(err1 != NULL && err2 != NULL && strcmp(err1, err2) == 0);
+  free(out1);
+  free(out2);
+  free(err1);
+  free(err2);
+
+  /* Wide graph (> initial pre-parse table capacity) exercises table growth
+   * while resolving root imports and a parallel parse wave. */
+  char w1[PATH_MAX];
+  char w2[PATH_MAX];
+  join_path(w1, sizeof(w1), g_tmp, "loader_par_wide_a");
+  join_path(w2, sizeof(w2), g_tmp, "loader_par_wide_b");
+  const char *wdirs[2] = {w1, w2};
+  for (int i = 0; i < 2; i++) {
+    write_rel(wdirs[i], "base.lore",
+              "pub fn base() -> i32 { return 1; }\n");
+    char main_src[4096];
+    size_t used = 0;
+    for (int m = 0; m < 24; m++) {
+      char rel[64];
+      char decl[160];
+      (void)snprintf(rel, sizeof(rel), "w%d.lore", m);
+      (void)snprintf(decl, sizeof(decl),
+                     "import base;\n"
+                     "pub fn w%d() -> i32 { return base::base() + %d; }\n",
+                     m, m);
+      write_rel(wdirs[i], rel, decl);
+      int n = snprintf(main_src + used, sizeof(main_src) - used,
+                       "import w%d;\n", m);
+      if (n > 0) {
+        used += (size_t)n;
+      }
+    }
+    int n = snprintf(main_src + used, sizeof(main_src) - used,
+                     "fn main() -> i32 { return w23::w23(); }\n");
+    if (n > 0) {
+      used += (size_t)n;
+    }
+    write_rel(wdirs[i], "main.lore", main_src);
+  }
+  char wm1[PATH_MAX];
+  char wm2[PATH_MAX];
+  join_path(wm1, sizeof(wm1), w1, "main.lore");
+  join_path(wm2, sizeof(wm2), w2, "main.lore");
+  out1 = NULL;
+  out2 = NULL;
+  err1 = NULL;
+  err2 = NULL;
+  lang_driver_reset();
+  int wrc1 = run_capture_jobs(wm1, 1, 1u, &out1, &err1);
+  lang_driver_reset();
+  int wrc2 = run_capture_jobs(wm2, 1, 4u, &out2, &err2);
+  CHECK(wrc1 == 0 && wrc2 == 0);
+  CHECK(out1 != NULL && out2 != NULL && strcmp(out1, out2) == 0);
+  free(out1);
+  free(out2);
+  free(err1);
+  free(err2);
+
+  /* Parallel loader diagnostics (missing import and cycle) match jobs=1. */
+  char errdir[PATH_MAX];
+  join_path(errdir, sizeof(errdir), g_tmp, "loader_par_err");
+  write_rel(errdir, "missing.lore",
+            "import nope;\nfn main() -> i32 { return 0; }\n");
+  char miss[PATH_MAX];
+  join_path(miss, sizeof(miss), errdir, "missing.lore");
+  out1 = NULL;
+  out2 = NULL;
+  err1 = NULL;
+  err2 = NULL;
+  lang_driver_reset();
+  int mrc1 = run_capture_jobs(miss, 1, 1u, &out1, &err1);
+  lang_driver_reset();
+  int mrc2 = run_capture_jobs(miss, 1, 4u, &out2, &err2);
+  CHECK(mrc1 == 1 && mrc2 == 1);
+  CHECK(out1 != NULL && out2 != NULL && strcmp(out1, out2) == 0);
+  CHECK(contains(out2, "E0341"));
+  free(out1);
+  free(out2);
+  free(err1);
+  free(err2);
+
+  write_rel(errdir, "cyc_a.lore", "import cyc_b;\nfn ca() -> i32 { return 1; }\n");
+  write_rel(errdir, "cyc_b.lore", "import cyc_a;\nfn cb() -> i32 { return 2; }\n");
+  char cyc[PATH_MAX];
+  join_path(cyc, sizeof(cyc), errdir, "cyc_a.lore");
+  out1 = NULL;
+  out2 = NULL;
+  err1 = NULL;
+  err2 = NULL;
+  lang_driver_reset();
+  int crc1 = run_capture_jobs(cyc, 1, 1u, &out1, &err1);
+  lang_driver_reset();
+  int crc2 = run_capture_jobs(cyc, 1, 4u, &out2, &err2);
+  CHECK(crc1 == 1 && crc2 == 1);
+  CHECK(out1 != NULL && out2 != NULL && strcmp(out1, out2) == 0);
+  CHECK(contains(out2, "E0340"));
+  free(out1);
+  free(out2);
+  free(err1);
+  free(err2);
+}
+
+static void append_bytes(const char *path, const void *data, size_t len) {
+  FILE *f = fopen(path, "ab");
+  if (f == NULL) {
+    fprintf(stderr, "cannot append %s: %s\n", path, strerror(errno));
+    exit(2);
+  }
+  if (len > 0 && fwrite(data, 1, len, f) != len) {
+    fprintf(stderr, "append failed %s\n", path);
+    exit(2);
+  }
+  fclose(f);
+}
+
+static void test_store_index_recovery_and_budget(void) {
+  char root[PATH_MAX];
+  char idxpath[PATH_MAX];
+  char *out = NULL;
+  char *err = NULL;
+  int rc;
+
+  join_path(root, sizeof(root), g_tmp, "pkg_store_harden");
+  write_rel(root, "lang.toml",
+            "name = \"storeh\"\nversion = \"0.1.0\"\n"
+            "entry = \"src/main.lore\"\n");
+  write_rel(root, "src/main.lore",
+            "import util;\nfn main() -> i32 { return 0; }\n");
+  write_rel(root, "src/util.lore", "pub fn u() -> u64 { return 9; }\n");
+  join_path(idxpath, sizeof(idxpath), root, ".lang/store/driver.idx");
+
+  unsetenv("LANG_CACHE_MAX_BYTES");
+  unsetenv("LANG_CACHE_MAX_GB");
+  lang_driver_reset();
+  rc = run_capture(root, 1, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_checked\":2"));
+  free(out);
+  free(err);
+
+  /* A torn trailing driver.idx fragment is ignored on load and trimmed
+   * before the next append, keeping 72-byte entry alignment. */
+  append_bytes(idxpath, "torn-fragment", 13u);
+  lang_driver_reset();
+  rc = run_capture(root, 1, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_cached\":2"));
+  free(out);
+  free(err);
+
+  write_rel(root, "src/util.lore", "pub fn u() -> u64 { return 10; }\n");
+  lang_driver_reset();
+  rc = run_capture(root, 1, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_checked\":1"));
+  CHECK(contains(out, "\"files_cached\":1"));
+  free(out);
+  free(err);
+  {
+    struct stat st;
+    CHECK_EQ_U64(stat(idxpath, &st), 0);
+    CHECK(st.st_size >= 8 && ((st.st_size - 8) % 72) == 0);
+  }
+
+  /* A bad driver.idx header is rejected loudly as a cache miss and rebuilt
+   * on the next append; it never yields corrupt cached diagnostics. */
+  {
+    FILE *f = fopen(idxpath, "r+b");
+    CHECK(f != NULL);
+    if (f != NULL) {
+      CHECK(fwrite("BAD!", 1, 4, f) == 4);
+      fclose(f);
+    }
+  }
+  lang_driver_reset();
+  rc = run_capture(root, 1, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_checked\":2"));
+  CHECK(contains(out, "\"files_cached\":0"));
+  free(out);
+  free(err);
+  lang_driver_reset();
+  rc = run_capture(root, 1, &out, &err);
+  CHECK(rc == 0);
+  CHECK(contains(out, "\"files_checked\":0"));
+  CHECK(contains(out, "\"files_cached\":2"));
+  free(out);
+  free(err);
+
+  /* Malformed budget configuration fails loudly with E0001. */
+  setenv("LANG_CACHE_MAX_GB", "1.2.3", 1);
+  unsetenv("LANG_CACHE_MAX_BYTES");
+  lang_driver_reset();
+  rc = run_capture(root, 1, &out, &err);
+  CHECK(rc == 1);
+  CHECK(contains(out, "E0001"));
+  CHECK(contains(out, "LANG_CACHE_MAX_GB"));
+  free(out);
+  free(err);
+  unsetenv("LANG_CACHE_MAX_GB");
+
+  /* Valid GB and byte budgets are accepted. */
+  setenv("LANG_CACHE_MAX_GB", "0.000001", 1);
+  lang_driver_reset();
+  rc = run_capture(root, 1, &out, &err);
+  CHECK(rc == 0);
+  free(out);
+  free(err);
+  unsetenv("LANG_CACHE_MAX_GB");
+  setenv("LANG_CACHE_MAX_BYTES", "1048576", 1);
+  lang_driver_reset();
+  rc = run_capture(root, 1, &out, &err);
+  CHECK(rc == 0);
+  free(out);
+  free(err);
+  unsetenv("LANG_CACHE_MAX_BYTES");
+}
+
+
+static int find_driver_graph_idx(const char *root, char *out, size_t cap) {
+  char dir[PATH_MAX];
+  join_path(dir, sizeof(dir), root, ".lang/store");
+  DIR *d = opendir(dir);
+  if (d == NULL) {
+    return 0;
+  }
+  struct dirent *e;
+  int found = 0;
+  while ((e = readdir(d)) != NULL) {
+    size_t n = strlen(e->d_name);
+    if (strncmp(e->d_name, "qe-graph-", 9u) == 0 && n > 4u &&
+        strcmp(e->d_name + n - 4u, ".idx") == 0) {
+      int k = snprintf(out, cap, "%s/%s", dir, e->d_name);
+      if (k > 0 && (size_t)k < cap) {
+        found = 1;
+        break;
+      }
+    }
+  }
+  closedir(d);
+  return found;
+}
+
+static void test_query_graph_persistence_and_corruption(void) {
+  char root[PATH_MAX];
+  join_path(root, sizeof(root), g_tmp, "pkg_query_graph");
+  write_rel(root, "lang.toml",
+            "schema_version = 1\nname = \"qgraph\"\nversion = \"0.1.0\"\n"
+            "entry = \"src/main.lore\"\n");
+  write_rel(root, "src/main.lore",
+            "import util;\nfn main() -> i32 { return 0; }\n");
+  write_rel(root, "src/util.lore", "pub fn u() -> i32 { return 9; }\n");
+
+  /* Cold run creates and persists the query node graph. */
+  lang_driver_reset();
+  char *cold = NULL;
+  char *err = NULL;
+  int rc = run_capture_jobs(root, 1, 1u, &cold, &err);
+  CHECK(rc == 0);
+  CHECK(contains(cold, "\"files_checked\":2"));
+  LangDriverStats sc = lang_driver_stats();
+  CHECK_EQ_U64(sc.query_recomputed, 2);
+  CHECK_EQ_U64(sc.query_hits, 0);
+  free(err);
+  char graph[PATH_MAX];
+  CHECK(find_driver_graph_idx(root, graph, sizeof(graph)));
+  free(cold);
+
+  /* Simulated process restart: reopen store/engine and validate persisted
+   * node metadata as hits with no recomputation; output matches warm run. */
+  lang_driver_reset();
+  char *warm1 = NULL;
+  err = NULL;
+  rc = run_capture_jobs(root, 1, 1u, &warm1, &err);
+  CHECK(rc == 0);
+  CHECK(contains(warm1, "\"files_checked\":0"));
+  CHECK(contains(warm1, "\"files_cached\":2"));
+  LangDriverStats sw = lang_driver_stats();
+  CHECK_EQ_U64(sw.query_recomputed, 0);
+  CHECK_EQ_U64(sw.query_hits, 2);
+  free(err);
+
+  lang_driver_reset();
+  char *warm2 = NULL;
+  err = NULL;
+  rc = run_capture_jobs(root, 1, 4u, &warm2, &err);
+  CHECK(rc == 0);
+  CHECK(warm1 != NULL && warm2 != NULL && strcmp(warm1, warm2) == 0);
+  sw = lang_driver_stats();
+  CHECK_EQ_U64(sw.query_recomputed, 0);
+  CHECK_EQ_U64(sw.query_hits, 2);
+  free(warm2);
+  free(err);
+
+  /* Body edit across restart: one module recomputes with early cutoff,
+   * dependent validates as a hit, and the public outcome matches a cold run. */
+  write_rel(root, "src/util.lore", "pub fn u() -> i32 { return 11; }\n");
+  lang_driver_reset();
+  rc = run_capture_jobs(root, 1, 1u, &warm2, &err);
+  CHECK(rc == 0);
+  CHECK(contains(warm2, "\"files_checked\":1"));
+  CHECK(contains(warm2, "\"files_cached\":1"));
+  sw = lang_driver_stats();
+  CHECK_EQ_U64(sw.query_recomputed, 1);
+  CHECK_EQ_U64(sw.query_hits, 1);
+  CHECK_EQ_U64(sw.query_early_cutoffs, 1);
+  free(warm2);
+  free(err);
+
+  /* Corrupt the persisted query graph index: load detects it, drops the
+   * graph, recomputes bodies, and still emits the exact same cached outcome
+   * (no stale diagnostics) then rewrites a valid graph for the next restart. */
+  CHECK(find_driver_graph_idx(root, graph, sizeof(graph)));
+  {
+    FILE *f = fopen(graph, "wb");
+    CHECK(f != NULL);
+    if (f != NULL) {
+      CHECK(fwrite("not a query graph", 1u, 17u, f) == 17u);
+      fclose(f);
+    }
+  }
+  lang_driver_reset();
+  char *recovered = NULL;
+  err = NULL;
+  rc = run_capture_jobs(root, 1, 1u, &recovered, &err);
+  CHECK(rc == 0);
+  CHECK(contains(recovered, "\"files_checked\":0"));
+  CHECK(contains(recovered, "\"files_cached\":2"));
+  sw = lang_driver_stats();
+  CHECK_EQ_U64(sw.query_recomputed, 2);
+  CHECK_EQ_U64(sw.query_hits, 0);
+  free(recovered);
+  free(err);
+
+  lang_driver_reset();
+  char *after = NULL;
+  err = NULL;
+  rc = run_capture_jobs(root, 1, 1u, &after, &err);
+  CHECK(rc == 0);
+  CHECK(contains(after, "\"files_checked\":0"));
+  CHECK(contains(after, "\"files_cached\":2"));
+  sw = lang_driver_stats();
+  CHECK_EQ_U64(sw.query_recomputed, 0);
+  CHECK_EQ_U64(sw.query_hits, 2);
+  free(after);
+  free(err);
+
+  /* Source edit after recovery must never reuse stale results. */
+  write_rel(root, "src/util.lore", "pub fn u() -> i32 { return true; }\n");
+  lang_driver_reset();
+  char *bad = NULL;
+  err = NULL;
+  rc = run_capture_jobs(root, 1, 2u, &bad, &err);
+  CHECK(rc == 1);
+  CHECK(contains(bad, "\"code\":\"E0200\""));
+  free(bad);
+  free(err);
+
+  free(warm1);
+}
+
 int main(void) {
   make_tmpdir();
   test_single_file();
@@ -1133,6 +1820,7 @@ int main(void) {
   test_missing_import();
   test_import_cycle();
   test_incremental();
+  test_derive_interface_invalidation();
   test_manifest_errors();
   test_reopen_persistence();
   test_readonly_store_fallback();
@@ -1141,6 +1829,10 @@ int main(void) {
   test_ownership_merge_and_order();
   test_dependency_package();
   test_module_privacy_and_imports();
+  test_query_engine_integration();
+  test_loader_parallel_parse();
+  test_store_index_recovery_and_budget();
+  test_query_graph_persistence_and_corruption();
   printf("test_driver: %d checks, %d failures (tmp %s)\n", g_checks, g_failures,
          g_tmp);
   return g_failures == 0 ? 0 : 1;

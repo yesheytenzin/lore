@@ -1,0 +1,6 @@
+// test: unchecked impl requires precondition must be pure
+// expect-error: E0200
+global counter: i32 = 0;
+struct Holder { p: ptr[i32] }
+unchecked "bad precondition" requires (counter = 1) == 1 impl Send for Holder {}
+fn main() -> i32 { return 0; }

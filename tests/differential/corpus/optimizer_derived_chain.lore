@@ -1,0 +1,46 @@
+fn chain_lit() -> i32 {
+  i32 i = 0;
+  i32 j = 0;
+  i32 k = 0;
+  i32 s = 0;
+  while i < 10 {
+    s = s + k * 3;
+    i = i + 1;
+    j = i * 2;
+    k = j * 4;
+  }
+  return s;
+}
+fn chain_n(n: i32) -> i32 {
+  i32 i = 0;
+  i32 j = 0;
+  i32 k = 0;
+  i32 s = 0;
+  while i < n {
+    s = s + k * 3;
+    i = i + 1;
+    j = i * 2;
+    k = j * 4;
+  }
+  return s;
+}
+fn chain_cond(n: i32) -> i32 {
+  i32 i = 0;
+  i32 j = 0;
+  i32 k = 0;
+  i32 s = 0;
+  while k < n {
+    s = s + k + j;
+    i = i + 1;
+    j = i * 2;
+    k = j * 4;
+  }
+  return s;
+}
+fn main() -> i32 {
+  print_i32(chain_lit()); print_nl();
+  print_i32(chain_n(10)); print_nl();
+  print_i32(chain_n(0)); print_nl();
+  print_i32(chain_cond(25)); print_nl();
+  return 0;
+}

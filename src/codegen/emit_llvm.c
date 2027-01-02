@@ -2,6 +2,7 @@
 
 #include "../backend/ext_abi.h"
 #include "../ir/ssa.h"
+#include "../ir/tailcall.h"
 #include "../ir/verify.h"
 
 #include <stdarg.h>
@@ -59,6 +60,7 @@ static void type_text(const LangIrModule *m, uint32_t t, char *buf,
       break;
     case LIR_T_I64:
     case LIR_T_U64:
+    case LIR_T_FN:
       snprintf(buf, cap, "i64");
       break;
     case LIR_T_F64:
@@ -76,6 +78,29 @@ static void type_text(const LangIrModule *m, uint32_t t, char *buf,
       snprintf(buf, cap, "void");
       break;
   }
+}
+
+static void compact_scalar_type_text(const LangIrModule *m, uint32_t canonical,
+                                     uint8_t width, char *buf, size_t cap) {
+  if (cap == 0u) {
+    return;
+  }
+  if (width == 0u) {
+    type_text(m, canonical, buf, cap);
+    return;
+  }
+  snprintf(buf, cap, "i%u", (unsigned)width * 8u);
+}
+
+static void struct_field_type_text(const LangIrModule *m,
+                                   const LangIrField *field, char *buf,
+                                   size_t cap) {
+  compact_scalar_type_text(m, field->type, field->compact_width, buf, cap);
+}
+
+static void array_elem_type_text(const LangIrModule *m, const LangIrType *t,
+                                 char *buf, size_t cap) {
+  compact_scalar_type_text(m, t->elem, t->compact_elem_width, buf, cap);
 }
 
 static void fn_symbol_name(const LangIrFunction *fn, size_t idx, char *buf,
@@ -453,13 +478,18 @@ static int analyze_function(const LangIrModule *m, const LangIrFunction *fn,
           rc = 1;
         }
         break;
-      case LIR_LFIELD_ADDR:
       case LIR_VIEW_NEW:
+        estate_pop(&cur, 2);
+        if (estate_push(&cur, LIR_T_I64) != 0 ||
+            info_add_slot(info, cur.depth, LIR_T_I64) != 0) {
+          rc = 1;
+        }
+        break;
+      case LIR_LFIELD_ADDR:
       case LIR_VIEW_TARGET:
       case LIR_LARRAY_ADDR:
       case LIR_VIEW_INDEX_ADDR:
         estate_pop(&cur, in->op == LIR_LFIELD_ADDR ||
-                               in->op == LIR_VIEW_NEW ||
                                in->op == LIR_VIEW_TARGET
                            ? 1
                            : 2);
@@ -563,6 +593,19 @@ static int analyze_function(const LangIrModule *m, const LangIrFunction *fn,
           if (estate_push(&cur, callee->ret_type) != 0 ||
               info_add_slot(info, cur.depth, callee->ret_type) != 0) {
             rc = 1;
+          }
+        }
+        break;
+      }
+      case LIR_CALL_INDIRECT: {
+        if (in->a < m->n_types && m->types[in->a].kind == LIR_T_FN) {
+          const LangIrType *ft = &m->types[in->a];
+          estate_pop(&cur, (size_t)in->b + 1u);
+          if (ft->fn_ret != LIR_T_VOID) {
+            if (estate_push(&cur, ft->fn_ret) != 0 ||
+                info_add_slot(info, cur.depth, ft->fn_ret) != 0) {
+              rc = 1;
+            }
           }
         }
         break;
@@ -718,8 +761,53 @@ static void emit_runtime(FILE *out) {
       "declare ptr @lang_rt_os_file_read(ptr)\n"
       "declare i64 @lang_rt_os_file_write(ptr, ptr)\n"
       "declare i64 @lang_rt_os_file_remove(ptr)\n"
+      "declare i64 @lang_rt_os_file_append(ptr, ptr)\n"
+      "declare i64 @lang_rt_os_file_size(ptr)\n"
+      "declare i64 @lang_rt_os_file_copy(ptr, ptr)\n"
+      "declare i64 @lang_rt_os_mkdir(ptr)\n"
+      "declare i64 @lang_rt_os_rmdir(ptr)\n"
+      "declare i64 @lang_rt_os_rename(ptr, ptr)\n"
+      "declare i64 @lang_rt_os_dir_exists(ptr)\n"
+      "declare i64 @lang_rt_os_spawn(ptr, ptr)\n"
+      "declare i64 @lang_rt_os_wait(i32)\n"
       "declare i64 @lang_rt_os_wall_time_secs()\n"
       "declare i64 @lang_rt_os_wall_time_ns()\n"
+      "declare i64 @lang_rt_os_fd_open(ptr, i32)\n"
+      "declare ptr @lang_rt_os_fd_read(i32, i32)\n"
+      "declare i64 @lang_rt_os_fd_write(i32, ptr)\n"
+      "declare i64 @lang_rt_os_fd_seek_set(i32, i64)\n"
+      "declare i64 @lang_rt_os_fd_seek_cur(i32, i64)\n"
+      "declare i64 @lang_rt_os_fd_seek_end(i32, i64)\n"
+      "declare i64 @lang_rt_os_fd_close(i32)\n"
+      "declare ptr @lang_rt_os_fd_stat(i32)\n"
+      "declare ptr @lang_rt_os_stat(ptr)\n"
+      "declare ptr @lang_rt_os_lstat(ptr)\n"
+      "declare i64 @lang_rt_os_fd_truncate(i32, i64)\n"
+      "declare i64 @lang_rt_os_truncate(ptr, i64)\n"
+      "declare i64 @lang_rt_os_chmod(ptr, i32)\n"
+      "declare i64 @lang_rt_os_fchmod(i32, i32)\n"
+      "declare i64 @lang_rt_os_symlink(ptr, ptr)\n"
+      "declare ptr @lang_rt_os_readlink(ptr)\n"
+      "declare i64 @lang_rt_os_pipe()\n"
+      "declare ptr @lang_rt_os_list_dir(ptr)\n"
+      "declare ptr @lang_rt_os_env_raw()\n"
+      "declare i64 @lang_rt_os_spawn_ex(ptr, ptr)\n"
+      "declare i64 @lang_rt_os_net_socket(i32)\n"
+      "declare i64 @lang_rt_os_net_bind(i32, i64)\n"
+      "declare i64 @lang_rt_os_net_listen(i32, i32)\n"
+      "declare i64 @lang_rt_os_net_accept(i32, i32)\n"
+      "declare i64 @lang_rt_os_net_connect(i32, i64)\n"
+      "declare i64 @lang_rt_os_net_send(i32, ptr)\n"
+      "declare ptr @lang_rt_os_net_recv(i32, ptr)\n"
+      "declare i64 @lang_rt_os_net_sendto(i32, ptr)\n"
+      "declare ptr @lang_rt_os_net_recvfrom(i32, ptr)\n"
+      "declare i64 @lang_rt_os_net_close(i32)\n"
+      "declare i64 @lang_rt_os_net_local_port(i32)\n"
+      "declare i64 @lang_rt_os_net_socket6(i32)\n"
+      "declare i64 @lang_rt_os_net_bind6(i32, ptr)\n"
+      "declare i64 @lang_rt_os_net_connect6(i32, ptr)\n"
+      "declare i64 @lang_rt_os_net_sendto6(i32, ptr)\n"
+      "declare ptr @lang_rt_os_net_recvfrom6(i32, ptr)\n"
       "\n",
       out);
 
@@ -741,6 +829,162 @@ static void emit_runtime(FILE *out) {
       "}\n"
       "\n",
       out);
+  {
+    static const char k_dv_msg[] = "dangling view reference";
+    static const char k_ro_msg[] = "mutation through read-only view";
+    fprintf(out,
+            "; View validation helpers: trap R0007 on dangling/mismatched view\n"
+            "; and R0008 on writes through a read-only view.\n"
+            "@.dangling_view_code = private unnamed_addr constant [6 x i8] "
+            "c\"R0007\\00\"\n"
+            "@.dangling_view_msg = private unnamed_addr constant [%zu x i8] "
+            "c\"%s\\00\"\n"
+            "@.readonly_view_code = private unnamed_addr constant [6 x i8] "
+            "c\"R0008\\00\"\n"
+            "@.readonly_view_msg = private unnamed_addr constant [%zu x i8] "
+            "c\"%s\\00\"\n"
+            "declare ptr @llvm.stacksave()\n",
+            sizeof(k_dv_msg), k_dv_msg, sizeof(k_ro_msg), k_ro_msg);
+    fputs(
+            "define private void @__lang_llvm_view_check(i64 %h, i64 %nm, "
+            "i64 %sp) {\n"
+            "entry:\n"
+            "  %h0 = icmp eq i64 %h, 0\n"
+            "  br i1 %h0, label %dangle, label %hdr\n"
+            "hdr:\n"
+            "  %hp = inttoptr i64 %h to ptr\n"
+            "  %target = load i64, ptr %hp, align 8\n"
+            "  %t0 = icmp eq i64 %target, 0\n"
+            "  br i1 %t0, label %dangle, label %flags_bb\n"
+            "flags_bb:\n"
+            "  %fp = getelementptr i64, ptr %hp, i64 2\n"
+            "  %vflags = load i64, ptr %fp, align 8\n"
+            "  %mut = and i64 %vflags, 1\n"
+            "  %want = icmp ne i64 %nm, 0\n"
+            "  %rombad = icmp eq i64 %mut, 0\n"
+            "  %rob = and i1 %rombad, %want\n"
+            "  br i1 %rob, label %ro, label %kind\n"
+            "kind:\n"
+            "  %k = lshr i64 %vflags, 1\n"
+            "  %k2 = and i64 %k, 3\n"
+            "  %isloc = icmp eq i64 %k2, 1\n"
+            "  br i1 %isloc, label %local, label %kbox\n"
+            "kbox:\n"
+            "  %isbox = icmp eq i64 %k2, 2\n"
+            "  br i1 %isbox, label %box, label %ok\n",
+            out);
+    fputs(
+            "local:\n"
+            "  %lop = getelementptr i64, ptr %hp, i64 3\n"
+            "  %lowner = load i64, ptr %lop, align 8\n"
+            "  %lo0 = icmp eq i64 %lowner, 0\n"
+            "  br i1 %lo0, label %dangle, label %local2\n"
+            "local2:\n"
+            "  %ltokp = inttoptr i64 %lowner to ptr\n"
+            "  %ltoken = load i64, ptr %ltokp, align 8\n"
+            "  %ltok0 = icmp eq i64 %ltoken, 0\n"
+            "  br i1 %ltok0, label %dangle, label %local3\n"
+            "local3:\n"
+            "  %lt = icmp ult i64 %lowner, %sp\n"
+            "  br i1 %lt, label %dangle, label %ok\n"
+            "box:\n"
+            "  %op = getelementptr i64, ptr %hp, i64 3\n"
+            "  %owner = load i64, ptr %op, align 8\n"
+            "  %o0 = icmp eq i64 %owner, 0\n"
+            "  br i1 %o0, label %dangle, label %box2\n"
+            "box2:\n"
+            "  %ownerp = inttoptr i64 %owner to ptr\n"
+            "  %magic = load i64, ptr %ownerp, align 8\n"
+            "  %mok = icmp eq i64 %magic, 5498704127461382193\n"
+            "  br i1 %mok, label %ok, label %dangle\n"
+            "dangle:\n"
+            "  call void @lang_rt_trap(ptr @.dangling_view_code, ptr "
+            "@.dangling_view_msg)\n"
+            "  unreachable\n"
+            "ro:\n"
+            "  call void @lang_rt_trap(ptr @.readonly_view_code, ptr "
+            "@.readonly_view_msg)\n"
+            "  unreachable\n"
+            "ok:\n"
+            "  ret void\n"
+            "}\n",
+            out);
+    fputs(
+            "define private i64 @__lang_llvm_view_new(i64 %target, i64 %owner, "
+            "i64 %len, i64 %mut, i64 %kind) {\n"
+            "entry:\n"
+            "  %raw = call ptr @lang_rt_alloc(i64 32)\n"
+            "  store i64 %target, ptr %raw, align 8\n"
+            "  %lp = getelementptr i64, ptr %raw, i64 1\n"
+            "  store i64 %len, ptr %lp, align 8\n"
+            "  %isinh = icmp eq i64 %kind, 3\n"
+            "  br i1 %isinh, label %inh, label %plain\n"
+            "inh:\n"
+            "  %o0 = icmp eq i64 %owner, 0\n"
+            "  br i1 %o0, label %dangle, label %inh2\n"
+            "inh2:\n"
+            "  %op = inttoptr i64 %owner to ptr\n"
+            "  %ofp = getelementptr i64, ptr %op, i64 2\n"
+            "  %oflags = load i64, ptr %ofp, align 8\n"
+            "  %masked = and i64 %oflags, -2\n"
+            "  %mutb = icmp ne i64 %mut, 0\n"
+            "  %with = or i64 %masked, 1\n"
+            "  %newflags = select i1 %mutb, i64 %with, i64 %masked\n"
+            "  %oo = getelementptr i64, ptr %op, i64 3\n"
+            "  %oow = load i64, ptr %oo, align 8\n"
+            "  br label %store\n",
+            out);
+    fputs(
+            "plain:\n"
+            "  %ks = shl i64 %kind, 1\n"
+            "  %modd = icmp ne i64 %mut, 0\n"
+            "  %mval = zext i1 %modd to i64\n"
+            "  %pflags = or i64 %ks, %mval\n"
+            "  %isbox = icmp eq i64 %kind, 2\n"
+            "  %bo0 = icmp eq i64 %owner, 0\n"
+            "  %badbox = and i1 %isbox, %bo0\n"
+            "  br i1 %badbox, label %dangle, label %plain2\n"
+            "plain2:\n"
+            "  %base = add i64 %owner, -16\n"
+            "  %isbox2 = icmp eq i64 %kind, 2\n"
+            "  %islocal = icmp eq i64 %kind, 1\n"
+            "  %tl = select i1 %islocal, i64 %owner, i64 0\n"
+            "  %bo = select i1 %isbox2, i64 %base, i64 0\n"
+            "  %boxowner = or i64 %bo, %tl\n"
+            "  br label %store\n"
+            "store:\n"
+            "  %nf = phi i64 [ %newflags, %inh2 ], [ %pflags, %plain2 ]\n"
+            "  %nowner = phi i64 [ %oow, %inh2 ], [ %boxowner, %plain2 ]\n"
+            "  %p2 = getelementptr i64, ptr %raw, i64 2\n"
+            "  store i64 %nf, ptr %p2, align 8\n"
+            "  %p3 = getelementptr i64, ptr %raw, i64 3\n"
+            "  store i64 %nowner, ptr %p3, align 8\n"
+            "  %h = ptrtoint ptr %raw to i64\n"
+            "  ret i64 %h\n"
+            "dangle:\n"
+            "  call void @lang_rt_trap(ptr @.dangling_view_code, ptr "
+            "@.dangling_view_msg)\n"
+            "  unreachable\n"
+            "}\n",
+            out);
+    fputs(
+            "define private void @__lang_llvm_box_free(i64 %h) {\n"
+            "entry:\n"
+            "  %z = icmp eq i64 %h, 0\n"
+            "  br i1 %z, label %fail, label %ok\n"
+            "ok:\n"
+            "  %p = inttoptr i64 %h to ptr\n"
+            "  %base = getelementptr i8, ptr %p, i64 -16\n"
+            "  store i64 0, ptr %base, align 8\n"
+            "  call void @lang_rt_free(ptr %base)\n"
+            "  ret void\n"
+            "fail:\n"
+            "  call void @lang_rt_trap(ptr @.dangling_view_code, ptr "
+            "@.dangling_view_msg)\n"
+            "  unreachable\n"
+            "}\n\n",
+            out);
+  }
   /* Private LLVM-only contract helper (string comparison calls the shared
    * runtime lang_rt_str_eq/cmp ABI). */
   fputs(
@@ -855,7 +1099,7 @@ static void emit_type_defs(const LangIrModule *m, FILE *out) {
     const LangIrType *t = &m->types[i];
     if (t->kind == LIR_T_ARRAY) {
       char eb[128];
-      type_text(m, t->elem, eb, sizeof(eb));
+      array_elem_type_text(m, t, eb, sizeof(eb));
       long long len = (long long)t->len;
       if (len < 0) {
         len = 0;
@@ -868,7 +1112,7 @@ static void emit_type_defs(const LangIrModule *m, FILE *out) {
       }
       for (uint32_t f = 0; f < t->n_fields; f++) {
         char fb[128];
-        type_text(m, t->fields[f].type, fb, sizeof(fb));
+        struct_field_type_text(m, &t->fields[f], fb, sizeof(fb));
         if (f > 0) {
           fputs(", ", out);
         }
@@ -977,6 +1221,7 @@ static void emit_extern_decls(const LangIrModule *m, FILE *out) {
     ExtAbiInfo rinfo;
     LlvmExtKind rk = llvm_ext_ret_plan(m, fn->ret_type, &rinfo);
     llvm_ext_ret_type_str(m, fn->ret_type, rk, &rinfo, rb, sizeof(rb));
+    lang_ext_abi_info_free(&rinfo);
     fn_symbol_name(fn, i, sym, sizeof(sym));
     fprintf(out, "declare %s @%s(", rb, sym);
     int first = 1;
@@ -1029,6 +1274,7 @@ static void emit_extern_decls(const LangIrModule *m, FILE *out) {
           fputs(pty, out);
           break;
       }
+      lang_ext_abi_info_free(&pinfo);
     }
     fputs(")\n", out);
     any = 1;
@@ -1091,10 +1337,11 @@ static int op_pops(const LangIrModule *m, const LangIrInstr *in) {
     case LIR_BOX_FREE:
     case LIR_LFIELD_ADDR:
     case LIR_PTR_LOAD:
-    case LIR_VIEW_NEW:
     case LIR_VIEW_GET:
     case LIR_VIEW_TARGET:
       return 1;
+    case LIR_VIEW_NEW:
+      return 2;
     case LIR_BOX_SET:
     case LIR_LARRAY_ADDR:
     case LIR_PTR_STORE:
@@ -1108,6 +1355,8 @@ static int op_pops(const LangIrModule *m, const LangIrInstr *in) {
       return (int)in->b;
     case LIR_CALL:
       return (int)m->funcs[in->a].n_params;
+    case LIR_CALL_INDIRECT:
+      return (int)in->b + 1;
     case LIR_CALL_BUILTIN:
       return (int)in->b;
     case LIR_RET:
@@ -1180,6 +1429,8 @@ static int op_has_result(const LangIrInstr *in) {
       return 1;
     case LIR_CALL:
       return in->type != LIR_T_VOID;
+    case LIR_CALL_INDIRECT:
+      return in->type != LIR_T_VOID;
     case LIR_CALL_BUILTIN:
       return lang_ir_builtin_ret_type(in->a) != LIR_T_VOID;
     default:
@@ -1238,6 +1489,27 @@ typedef struct EmitFn {
   int failed;
 } EmitFn;
 
+/* LLVM `musttail` requires the caller and callee to have identical lowered
+ * signatures (parameter types/count and return type) with no variadic or
+ * hidden aggregate return/argument convention. */
+static int llvm_musttail_signature_ok(const LangIrModule *m,
+                                      const LangIrFunction *fn,
+                                      const LangIrFunction *callee) {
+  if (m == NULL || fn == NULL || callee == NULL || callee->is_extern) {
+    return 0;
+  }
+  if (fn->ret_type != callee->ret_type ||
+      fn->n_params != callee->n_params) {
+    return 0;
+  }
+  for (size_t k = 0u; k < callee->n_params; k++) {
+    if (fn->param_types[k] != callee->param_types[k]) {
+      return 0;
+    }
+  }
+  return 1;
+}
+
 static void new_temp(EmitFn *E, char *buf, size_t cap) {
   snprintf(buf, cap, "%%t%d", E->next_tmp);
   E->next_tmp++;
@@ -1260,6 +1532,36 @@ static void emit_store_slot(EmitFn *E, size_t depth, uint32_t type,
   type_text(E->m, type, ty, sizeof(ty));
   slot_ref(slot, sizeof(slot), depth, type);
   fprintf(E->out, "  store %s %s, ptr %s\n", ty, val, slot);
+}
+
+static void llvm_coerce_to_storage(EmitFn *E, uint32_t canonical,
+                                   uint8_t width, const char *in, char *out,
+                                   size_t cap) {
+  if (width == 0u) {
+    snprintf(out, cap, "%s", in);
+    return;
+  }
+  char cty[128];
+  type_text(E->m, canonical, cty, sizeof(cty));
+  new_temp(E, out, cap);
+  fprintf(E->out, "  %s = trunc %s %s to i%u\n", out, cty, in,
+          (unsigned)width * 8u);
+}
+
+static void llvm_coerce_from_storage(EmitFn *E, uint32_t canonical,
+                                     uint8_t width, const char *in,
+                                     char *out, size_t cap) {
+  if (width == 0u) {
+    snprintf(out, cap, "%s", in);
+    return;
+  }
+  char cty[128];
+  type_text(E->m, canonical, cty, sizeof(cty));
+  const LangIrType *ct = &E->m->types[canonical];
+  const char *op = ct->kind == LIR_T_I32 ? "sext" : "zext";
+  new_temp(E, out, cap);
+  fprintf(E->out, "  %s = %s i%u %s to %s\n", out, op,
+          (unsigned)width * 8u, in, cty);
 }
 
 static int g_llvm_target_aarch64;
@@ -2089,6 +2391,22 @@ static uint32_t dbg_alloc_basic(DbgInfo *dbg, const char *name, unsigned size,
   return id;
 }
 
+static uint32_t dbg_narrow_basic(DbgInfo *dbg, const LangIrModule *m,
+                                 uint32_t canonical, uint8_t width) {
+  char name[16];
+  const char *enc = "DW_ATE_unsigned";
+  const LangIrType *ct = &m->types[canonical];
+  if (ct->kind == LIR_T_I32) {
+    (void)snprintf(name, sizeof(name), "i%u", (unsigned)width * 8u);
+    enc = "DW_ATE_signed";
+  } else if (ct->kind == LIR_T_U32) {
+    (void)snprintf(name, sizeof(name), "u%u", (unsigned)width * 8u);
+  } else {
+    (void)snprintf(name, sizeof(name), "bit%u", (unsigned)width * 8u);
+  }
+  return dbg_alloc_basic(dbg, name, (unsigned)width * 8u, enc);
+}
+
 static uint32_t dbg_type_id(DbgInfo *dbg, const LangIrModule *m, uint32_t t);
 
 static uint64_t dbg_align_up(uint64_t value, uint64_t align) {
@@ -2159,6 +2477,7 @@ static void dbg_type_layout(DbgInfo *dbg, const LangIrModule *m, uint32_t t,
     case LIR_T_I64:
     case LIR_T_U64:
     case LIR_T_F64:
+    case LIR_T_FN:
       size = 8u;
       align = 8u;
       break;
@@ -2168,7 +2487,12 @@ static void dbg_type_layout(DbgInfo *dbg, const LangIrModule *m, uint32_t t,
       break;
     case LIR_T_ARRAY: {
       uint64_t es = 0u;
-      dbg_type_layout(dbg, m, ty->elem, &es, &align);
+      if (ty->compact_elem_width != 0u) {
+        es = (uint64_t)ty->compact_elem_width;
+        align = es;
+      } else {
+        dbg_type_layout(dbg, m, ty->elem, &es, &align);
+      }
       size = ty->len > 0 ? es * (uint64_t)ty->len : 0u;
       break;
     }
@@ -2176,7 +2500,12 @@ static void dbg_type_layout(DbgInfo *dbg, const LangIrModule *m, uint32_t t,
       for (uint32_t f = 0; f < ty->n_fields; f++) {
         uint64_t fs = 0u;
         uint64_t fa = 1u;
-        dbg_type_layout(dbg, m, ty->fields[f].type, &fs, &fa);
+        if (ty->fields[f].compact_width != 0u) {
+          fs = (uint64_t)ty->fields[f].compact_width;
+          fa = fs;
+        } else {
+          dbg_type_layout(dbg, m, ty->fields[f].type, &fs, &fa);
+        }
         (void)dbg_layout_add(&size, &align, fs, fa);
       }
       if (ty->n_fields == 0u) {
@@ -2312,9 +2641,18 @@ static int dbg_put_struct_type(DbgInfo *dbg, const LangIrModule *m,
   for (uint32_t f = 0; f < ty->n_fields && rc == 0; f++) {
     uint64_t fs = 0u;
     uint64_t fa = 1u;
-    dbg_type_layout(dbg, m, ty->fields[f].type, &fs, &fa);
+    if (ty->fields[f].compact_width != 0u) {
+      fs = (uint64_t)ty->fields[f].compact_width;
+      fa = fs;
+    } else {
+      dbg_type_layout(dbg, m, ty->fields[f].type, &fs, &fa);
+    }
     uint64_t offset = dbg_layout_add(&size, &align, fs, fa);
-    uint32_t base = dbg_type_id(dbg, m, ty->fields[f].type);
+    uint32_t base =
+        ty->fields[f].compact_width != 0u
+            ? dbg_narrow_basic(dbg, m, ty->fields[f].type,
+                               ty->fields[f].compact_width)
+            : dbg_type_id(dbg, m, ty->fields[f].type);
     members[f] = dbg_next_id(dbg);
     if (base == 0u || members[f] == 0u) {
       rc = -1;
@@ -2535,6 +2873,8 @@ static uint32_t dbg_alloc_type_uncached(DbgInfo *dbg, const LangIrModule *m,
       return dbg_alloc_basic(dbg, "u32", 32u, "DW_ATE_unsigned");
     case LIR_T_U64:
       return dbg_alloc_basic(dbg, "u64", 64u, "DW_ATE_unsigned");
+    case LIR_T_FN:
+      return dbg_alloc_basic(dbg, "fn", 64u, "DW_ATE_unsigned");
     case LIR_T_F64:
       return dbg_alloc_basic(dbg, "f64", 64u, "DW_ATE_float");
     case LIR_T_STR: {
@@ -2560,7 +2900,10 @@ static uint32_t dbg_alloc_type_uncached(DbgInfo *dbg, const LangIrModule *m,
       if (root == 0u) {
         return 0u;
       }
-      uint32_t elem = dbg_type_id(dbg, m, ty->elem);
+      uint32_t elem =
+          ty->compact_elem_width != 0u
+              ? dbg_narrow_basic(dbg, m, ty->elem, ty->compact_elem_width)
+              : dbg_type_id(dbg, m, ty->elem);
       if (elem == 0u) {
         return 0u;
       }
@@ -3550,7 +3893,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         char arrty[128];
         char elemty[128];
         type_text(m, in->type, arrty, sizeof(arrty));
-        type_text(m, t->elem, elemty, sizeof(elemty));
+        array_elem_type_text(m, t, elemty, sizeof(elemty));
         uint32_t count = in->a;
         if (count == 0) {
           fprintf(out, "  store %s zeroinitializer, ptr %s\n", arrty,
@@ -3559,19 +3902,22 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
           char cur[32];
           for (uint32_t k = 0; k < count; k++) {
             char ev[32];
+            char sv[32];
             emit_load_slot(&E, d - (size_t)count + 1u + (size_t)k,
                            t->elem, ev, sizeof(ev));
+            llvm_coerce_to_storage(&E, t->elem, t->compact_elem_width, ev,
+                                   sv, sizeof(sv));
             char next[32];
             new_temp(&E, next, sizeof(next));
             if (k == 0) {
               fprintf(out,
                       "  %s = insertvalue %s zeroinitializer, %s %s, 0, "
                       "0\n",
-                      next, arrty, elemty, ev);
+                      next, arrty, elemty, sv);
             } else {
               fprintf(out,
                       "  %s = insertvalue %s %s, %s %s, 0, %u\n", next,
-                      arrty, cur, elemty, ev, (unsigned)k);
+                      arrty, cur, elemty, sv, (unsigned)k);
             }
             snprintf(cur, sizeof(cur), "%s", next);
           }
@@ -3584,7 +3930,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         char elemty[128];
         char arrty[128];
         char arrslot[64];
-        type_text(m, t->elem, elemty, sizeof(elemty));
+        array_elem_type_text(m, t, elemty, sizeof(elemty));
         type_text(m, in->type, arrty, sizeof(arrty));
         slot_ref(arrslot, sizeof(arrslot), d - 1u, in->type);
         char idx[32];
@@ -3601,9 +3947,12 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
                 "  %s = getelementptr %s, ptr %s, i32 0, i32 0, i64 %s\n",
                 gep, arrty, arrslot, idx);
         char val[32];
+        char canon[32];
         new_temp(&E, val, sizeof(val));
         fprintf(out, "  %s = load %s, ptr %s\n", val, elemty, gep);
-        emit_store_slot(&E, rdepth, rtype, val);
+        llvm_coerce_from_storage(&E, t->elem, t->compact_elem_width, val,
+                                 canon, sizeof(canon));
+        emit_store_slot(&E, rdepth, rtype, canon);
         break;
       }
       case LIR_ARRAY_SET: {
@@ -3621,15 +3970,18 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
                   idx, alen);
         }
         char val[32];
+        char sv[32];
         emit_load_slot(&E, d, top1, val, sizeof(val));
+        llvm_coerce_to_storage(&E, t->elem, t->compact_elem_width, val, sv,
+                               sizeof(sv));
         char gep[32];
         new_temp(&E, gep, sizeof(gep));
         fprintf(out,
                 "  %s = getelementptr %s, ptr %s, i32 0, i32 0, i64 %s\n",
                 gep, valslot_ty, arrslot, idx);
         char elemty[128];
-        type_text(m, t->elem, elemty, sizeof(elemty));
-        fprintf(out, "  store %s %s, ptr %s\n", elemty, val, gep);
+        array_elem_type_text(m, t, elemty, sizeof(elemty));
+        fprintf(out, "  store %s %s, ptr %s\n", elemty, sv, gep);
         break;
       }
       case LIR_STRUCT_NEW: {
@@ -3646,18 +3998,21 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
             uint32_t ft = t->fields[k].type;
             char fty[128];
             char fv[32];
-            type_text(m, ft, fty, sizeof(fty));
+            char sv[32];
+            struct_field_type_text(m, &t->fields[k], fty, sizeof(fty));
             emit_load_slot(&E, d - (size_t)count + 1u + (size_t)k, ft,
                            fv, sizeof(fv));
+            llvm_coerce_to_storage(&E, ft, t->fields[k].compact_width, fv,
+                                   sv, sizeof(sv));
             char next[32];
             new_temp(&E, next, sizeof(next));
             if (k == 0) {
               fprintf(out,
                       "  %s = insertvalue %s zeroinitializer, %s %s, 0\n",
-                      next, sty, fty, fv);
+                      next, sty, fty, sv);
             } else {
               fprintf(out, "  %s = insertvalue %s %s, %s %s, %u\n", next,
-                      sty, cur, fty, fv, (unsigned)k);
+                      sty, cur, fty, sv, (unsigned)k);
             }
             snprintf(cur, sizeof(cur), "%s", next);
           }
@@ -3672,15 +4027,19 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         char sty_slot[64];
         char agg[32];
         char val[32];
+        char canon[32];
         type_text(m, in->type, sty, sizeof(sty));
-        type_text(m, t->fields[in->a].type, fty, sizeof(fty));
+        struct_field_type_text(m, &t->fields[in->a], fty, sizeof(fty));
         slot_ref(sty_slot, sizeof(sty_slot), d, in->type);
         new_temp(&E, agg, sizeof(agg));
         fprintf(out, "  %s = load %s, ptr %s\n", agg, sty, sty_slot);
         new_temp(&E, val, sizeof(val));
         fprintf(out, "  %s = extractvalue %s %s, %u\n", val, sty, agg,
                 (unsigned)in->a);
-        emit_store_slot(&E, rdepth, rtype, val);
+        llvm_coerce_from_storage(&E, t->fields[in->a].type,
+                                 t->fields[in->a].compact_width, val, canon,
+                                 sizeof(canon));
+        emit_store_slot(&E, rdepth, rtype, canon);
         break;
       }
       case LIR_STRUCT_SET: {
@@ -3690,16 +4049,20 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         char sty_slot[64];
         char agg[32];
         char val[32];
+        char sv[32];
         char updated[32];
         type_text(m, in->type, sty, sizeof(sty));
-        type_text(m, t->fields[in->a].type, fty, sizeof(fty));
+        struct_field_type_text(m, &t->fields[in->a], fty, sizeof(fty));
         slot_ref(sty_slot, sizeof(sty_slot), d - 1u, in->type);
         new_temp(&E, agg, sizeof(agg));
         fprintf(out, "  %s = load %s, ptr %s\n", agg, sty, sty_slot);
         emit_load_slot(&E, d, t->fields[in->a].type, val, sizeof(val));
+        llvm_coerce_to_storage(&E, t->fields[in->a].type,
+                               t->fields[in->a].compact_width, val, sv,
+                               sizeof(sv));
         new_temp(&E, updated, sizeof(updated));
         fprintf(out, "  %s = insertvalue %s %s, %s %s, %u\n", updated,
-                sty, agg, fty, val, (unsigned)in->a);
+                sty, agg, fty, sv, (unsigned)in->a);
         fprintf(out, "  store %s %s, ptr %s\n", sty, updated, sty_slot);
         break;
       }
@@ -3712,16 +4075,25 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         new_temp(&E, szp, sizeof(szp));
         fprintf(out, "  %s = getelementptr %s, ptr null, i32 1\n", szp,
                 ty);
+        char sz0[32];
+        new_temp(&E, sz0, sizeof(sz0));
+        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", sz0, szp);
         char sz[32];
         new_temp(&E, sz, sizeof(sz));
-        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", sz, szp);
+        fprintf(out, "  %s = add i64 %s, 16\n", sz, sz0);
         char raw[32];
         new_temp(&E, raw, sizeof(raw));
         fprintf(out, "  %s = call ptr @lang_rt_alloc(i64 %s)\n", raw, sz);
+        fprintf(out, "  store i64 5498704127461382193, ptr %s, align 8\n",
+                raw);
+        char payload[32];
+        new_temp(&E, payload, sizeof(payload));
+        fprintf(out, "  %s = getelementptr i8, ptr %s, i64 16\n", payload,
+                raw);
+        fprintf(out, "  store %s %s, ptr %s\n", ty, val, payload);
         char handle[32];
         new_temp(&E, handle, sizeof(handle));
-        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", handle, raw);
-        fprintf(out, "  store %s %s, ptr %s\n", ty, val, raw);
+        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", handle, payload);
         emit_store_slot(&E, rdepth, LIR_T_I64, handle);
         break;
       }
@@ -3756,10 +4128,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
       case LIR_BOX_FREE: {
         char handle[32];
         emit_load_slot(&E, d, LIR_T_I64, handle, sizeof(handle));
-        char raw[32];
-        new_temp(&E, raw, sizeof(raw));
-        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", raw, handle);
-        fprintf(out, "  call void @lang_rt_free(ptr %s)\n", raw);
+        fprintf(out, "  call void @__lang_llvm_box_free(i64 %s)\n", handle);
         break;
       }
       case LIR_LADDR_LOCAL: {
@@ -3807,8 +4176,11 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         char pin[32];
         emit_load_slot(&E, d - 1u, LIR_T_I64, pin, sizeof(pin));
         long long alen = (long long)(t->len < 0 ? 0 : t->len);
-        fprintf(out, "  call void @lang_rt_bounds(i64 %s, i64 %lld)\n",
-                idx, alen);
+        if (pflags == NULL ||
+            (pflags[pos] & LANG_IR_PROOF_INDEX_BOUNDS) == 0u) {
+          fprintf(out, "  call void @lang_rt_bounds(i64 %s, i64 %lld)\n",
+                  idx, alen);
+        }
         char bp[32];
         new_temp(&E, bp, sizeof(bp));
         fprintf(out, "  %s = inttoptr i64 %s to ptr\n", bp, pin);
@@ -3854,26 +4226,17 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         break;
       }
       case LIR_VIEW_NEW: {
-        char pin[32];
-        emit_load_slot(&E, d, LIR_T_I64, pin, sizeof(pin));
-        char raw[32];
-        new_temp(&E, raw, sizeof(raw));
-        fprintf(out, "  %s = call ptr @lang_rt_alloc(i64 24)\n", raw);
-        for (unsigned k = 0; k < 3u; k++) {
-          char ep[32];
-          new_temp(&E, ep, sizeof(ep));
-          fprintf(out, "  %s = getelementptr i64, ptr %s, i64 %u\n",
-                  ep, raw, k);
-          if (k == 0u) {
-            fprintf(out, "  store i64 %s, ptr %s\n", pin, ep);
-          } else {
-            fprintf(out, "  store i64 %llu, ptr %s\n",
-                    (unsigned long long)(k == 1u ? in->a : in->b), ep);
-          }
-        }
+        char target[32];
+        emit_load_slot(&E, d, LIR_T_I64, target, sizeof(target));
+        char owner[32];
+        emit_load_slot(&E, d - 1u, LIR_T_I64, owner, sizeof(owner));
         char h[32];
         new_temp(&E, h, sizeof(h));
-        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", h, raw);
+        fprintf(out,
+                "  %s = call i64 @__lang_llvm_view_new(i64 %s, i64 %s, "
+                "i64 %llu, i64 %llu, i64 %llu)\n",
+                h, target, owner, (unsigned long long)in->a,
+                (unsigned long long)in->b, (unsigned long long)in->u64);
         emit_store_slot(&E, rdepth, LIR_T_I64, h);
         break;
       }
@@ -3882,6 +4245,14 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         type_text(m, in->type, vy, sizeof(vy));
         char h[32];
         emit_load_slot(&E, d, LIR_T_I64, h, sizeof(h));
+        char sp[32], spi[32];
+        new_temp(&E, sp, sizeof(sp));
+        new_temp(&E, spi, sizeof(spi));
+        fprintf(out, "  %s = call ptr @llvm.stacksave()\n", sp);
+        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", spi, sp);
+        fprintf(out,
+                "  call void @__lang_llvm_view_check(i64 %s, i64 0, i64 %s)\n",
+                h, spi);
         char hp[32];
         new_temp(&E, hp, sizeof(hp));
         fprintf(out, "  %s = inttoptr i64 %s to ptr\n", hp, h);
@@ -3904,6 +4275,14 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         emit_load_slot(&E, d, in->type, val, sizeof(val));
         char h[32];
         emit_load_slot(&E, d - 1u, LIR_T_I64, h, sizeof(h));
+        char sp[32], spi[32];
+        new_temp(&E, sp, sizeof(sp));
+        new_temp(&E, spi, sizeof(spi));
+        fprintf(out, "  %s = call ptr @llvm.stacksave()\n", sp);
+        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", spi, sp);
+        fprintf(out,
+                "  call void @__lang_llvm_view_check(i64 %s, i64 1, i64 %s)\n",
+                h, spi);
         char hp[32];
         new_temp(&E, hp, sizeof(hp));
         fprintf(out, "  %s = inttoptr i64 %s to ptr\n", hp, h);
@@ -3920,6 +4299,15 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
       case LIR_VIEW_TARGET: {
         char h[32];
         emit_load_slot(&E, d, LIR_T_I64, h, sizeof(h));
+        char sp[32], spi[32];
+        new_temp(&E, sp, sizeof(sp));
+        new_temp(&E, spi, sizeof(spi));
+        fprintf(out, "  %s = call ptr @llvm.stacksave()\n", sp);
+        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", spi, sp);
+        fprintf(out,
+                "  call void @__lang_llvm_view_check(i64 %s, i64 %llu, "
+                "i64 %s)\n",
+                h, (unsigned long long)(in->a != 0u ? 1u : 0u), spi);
         char hp[32];
         new_temp(&E, hp, sizeof(hp));
         fprintf(out, "  %s = inttoptr i64 %s to ptr\n", hp, h);
@@ -3942,6 +4330,16 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         type_text(m, in->type, ety, sizeof(ety));
         char h[32];
         emit_load_slot(&E, hslot, LIR_T_I64, h, sizeof(h));
+        char sp[32], spi[32];
+        new_temp(&E, sp, sizeof(sp));
+        new_temp(&E, spi, sizeof(spi));
+        fprintf(out, "  %s = call ptr @llvm.stacksave()\n", sp);
+        fprintf(out, "  %s = ptrtoint ptr %s to i64\n", spi, sp);
+        int need_mut = in->op == LIR_VIEW_INDEX_SET ||
+                       (in->op == LIR_VIEW_INDEX_ADDR && in->a != 0u);
+        fprintf(out,
+                "  call void @__lang_llvm_view_check(i64 %s, i64 %d, i64 %s)\n",
+                h, need_mut ? 1 : 0, spi);
         char hp[32];
         new_temp(&E, hp, sizeof(hp));
         fprintf(out, "  %s = inttoptr i64 %s to ptr\n", hp, h);
@@ -3994,6 +4392,23 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         uint32_t variant = in->a;
         uint32_t count = in->b;
         int packing = lang_ir_enum_packing(m, in->type);
+        if (packing == LANG_IR_ENUM_PACK_NICHE64) {
+          char cur[32];
+          int pv_idx = lang_ir_enum_niche_payload(m, in->type);
+          if ((int)variant == pv_idx && count >= 1u) {
+            const LangIrVariant *v = &t->variants[variant];
+            char pv[32];
+            emit_load_slot(&E, d - (size_t)count + 1u, v->payload_types[0],
+                           pv, sizeof(pv));
+            new_temp(&E, cur, sizeof(cur));
+            fprintf(out, "  %s = or i64 %s, 0\n", cur, pv);
+          } else {
+            new_temp(&E, cur, sizeof(cur));
+            fprintf(out, "  %s = or i64 0, 0\n", cur);
+          }
+          fprintf(out, "  store %s %s, ptr %s\n", ety, cur, resslot);
+          break;
+        }
         if (packing != LANG_IR_ENUM_PACK_NONE) {
           char cur[32];
           unsigned tshift = lang_ir_enum_tag_shift(m, in->type);
@@ -4009,15 +4424,32 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
               uint32_t pt = v->payload_types[k];
               unsigned pshift = lang_ir_enum_payload_shift(m, in->type,
                                                            variant, k);
+              unsigned pbits = lang_ir_enum_payload_width(m, in->type,
+                                                          variant, k);
+              if (pbits == 0u) {
+                pbits = 32u;
+              }
               char pv[32];
               emit_load_slot(&E, d - (size_t)count + 1u + (size_t)k, pt,
                              pv, sizeof(pv));
               char wide[32];
-              new_temp(&E, wide, sizeof(wide));
-              if (pt == LIR_T_BOOL) {
-                fprintf(out, "  %s = zext i1 %s to i64\n", wide, pv);
+              if (pt == LIR_T_I64 || pt == LIR_T_U64) {
+                snprintf(wide, sizeof(wide), "%s", pv);
               } else {
-                fprintf(out, "  %s = zext i32 %s to i64\n", wide, pv);
+                new_temp(&E, wide, sizeof(wide));
+                if (pt == LIR_T_BOOL) {
+                  fprintf(out, "  %s = zext i1 %s to i64\n", wide, pv);
+                } else {
+                  fprintf(out, "  %s = zext i32 %s to i64\n", wide, pv);
+                }
+              }
+              if (pbits < 64u) {
+                char masked[32];
+                uint64_t mask = (UINT64_C(1) << pbits) - 1u;
+                new_temp(&E, masked, sizeof(masked));
+                fprintf(out, "  %s = and i64 %s, %llu\n", masked, wide,
+                        (unsigned long long)mask);
+                snprintf(wide, sizeof(wide), "%s", masked);
               }
               if (pshift > 0u && pshift < 64u) {
                 char sh[32];
@@ -4070,7 +4502,22 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         new_temp(&E, agg, sizeof(agg));
         fprintf(out, "  %s = load %s, ptr %s\n", agg, ety, eslot);
         new_temp(&E, tag, sizeof(tag));
-        if (packing != LANG_IR_ENUM_PACK_NONE) {
+        if (packing == LANG_IR_ENUM_PACK_NICHE64) {
+          int nullary = lang_ir_enum_niche_nullary(m, in->type);
+          int payload = lang_ir_enum_niche_payload(m, in->type);
+          char nz[32];
+          char sel[32];
+          char t32[32];
+          new_temp(&E, nz, sizeof(nz));
+          fprintf(out, "  %s = icmp ne i64 %s, 0\n", nz, agg);
+          new_temp(&E, sel, sizeof(sel));
+          fprintf(out, "  %s = select i1 %s, i64 %d, i64 %d\n", sel, nz,
+                  payload >= 0 ? payload : 0,
+                  nullary >= 0 ? nullary : 0);
+          new_temp(&E, t32, sizeof(t32));
+          fprintf(out, "  %s = trunc i64 %s to i32\n", t32, sel);
+          snprintf(tag, sizeof(tag), "%s", t32);
+        } else if (packing != LANG_IR_ENUM_PACK_NONE) {
           unsigned shift = lang_ir_enum_tag_shift(m, in->type);
           if (shift >= 64u) {
             fprintf(out, "  %s = or i64 0, 0\n", tag);
@@ -4104,7 +4551,9 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         new_temp(&E, agg, sizeof(agg));
         fprintf(out, "  %s = load %s, ptr %s\n", agg, ety, eslot);
         new_temp(&E, val, sizeof(val));
-        if (packing != LANG_IR_ENUM_PACK_NONE) {
+        if (packing == LANG_IR_ENUM_PACK_NICHE64) {
+          fprintf(out, "  %s = or i64 %s, 0\n", val, agg);
+        } else if (packing != LANG_IR_ENUM_PACK_NONE) {
           unsigned pshift = lang_ir_enum_payload_shift(m, in->type, in->a,
                                                        in->b);
           if (pshift >= 64u) {
@@ -4115,13 +4564,34 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
             fprintf(out, "  %s = lshr i64 %s, %u\n", shifted, agg, pshift);
             snprintf(agg, sizeof(agg), "%s", shifted);
           }
+          unsigned pbits = lang_ir_enum_payload_width(m, in->type, in->a,
+                                                      in->b);
+          if (pbits == 0u) {
+            pbits = 32u;
+          }
           if (vtype == LIR_T_BOOL) {
             char masked[32];
             new_temp(&E, masked, sizeof(masked));
             fprintf(out, "  %s = and i64 %s, 1\n", masked, agg);
             fprintf(out, "  %s = trunc i64 %s to i1\n", val, masked);
-          } else {
+          } else if (pbits >= 64u) {
+            fprintf(out, "  %s = or i64 %s, 0\n", val, agg);
+          } else if (pbits == 32u) {
             fprintf(out, "  %s = trunc i64 %s to i32\n", val, agg);
+          } else {
+            char narrow[32];
+            char ext[32];
+            new_temp(&E, narrow, sizeof(narrow));
+            fprintf(out, "  %s = trunc i64 %s to i%u\n", narrow, agg,
+                    pbits);
+            new_temp(&E, ext, sizeof(ext));
+            const char *op =
+                lang_ir_enum_payload_signed(m, in->type, in->a, in->b)
+                    ? "sext"
+                    : "zext";
+            fprintf(out, "  %s = %s i%u %s to i32\n", ext, op, pbits,
+                    narrow);
+            snprintf(val, sizeof(val), "%s", ext);
           }
         } else {
           fprintf(out, "  %s = extractvalue %s %s, %u, %u\n", val, ety,
@@ -4556,6 +5026,46 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
         fn_symbol_name(callee, in->a, cname, sizeof(cname));
         size_t na = callee->n_params;
         size_t argcap = (na + 1u) * 256u + 64u;
+        if (lang_ir_tail_call_eligible(m, fn, pos,
+                                       LANG_IR_TAIL_LLVM) &&
+            llvm_musttail_signature_ok(m, fn, callee)) {
+          char *targs = (char *)calloc(argcap, 1u);
+          if (targs == NULL) {
+            E.failed = 1;
+            (void)lang_ir_issue_add(issues, "E0000", fn->name, pos,
+                                    "out of memory in LLVM emitter");
+            break;
+          }
+          for (size_t k = 0u; k < na; k++) {
+            char raw[40];
+            char pty[128];
+            emit_load_slot(&E, d - na + 1u + k, callee->param_types[k],
+                           raw, sizeof(raw));
+            type_text(m, callee->param_types[k], pty, sizeof(pty));
+            if (k > 0u) {
+              strncat(targs, ", ", argcap - strlen(targs) - 1u);
+            }
+            char piece[224];
+            snprintf(piece, sizeof(piece), "%s %s", pty, raw);
+            strncat(targs, piece, argcap - strlen(targs) - 1u);
+          }
+          fputs("  call void @lang_rt_frame_pop()\n", out);
+          char retty[128];
+          type_text(m, callee->ret_type, retty, sizeof(retty));
+          if (callee->ret_type == LIR_T_VOID) {
+            fprintf(out, "  musttail call void @%s(%s)\n", cname, targs);
+            fputs("  ret void\n", out);
+          } else {
+            char tr[32];
+            new_temp(&E, tr, sizeof(tr));
+            fprintf(out, "  %s = musttail call %s @%s(%s)\n", tr, retty,
+                    cname, targs);
+            fprintf(out, "  ret %s %s\n", retty, tr);
+          }
+          free(targs);
+          terminated = 1;
+          break;
+        }
         char *argvals = (char *)calloc(argcap, 1u);
         if (argvals == NULL) {
           E.failed = 1;
@@ -4595,6 +5105,7 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
                                                  &gi, &xi, &pinfo);
             llvm_ext_emit_arg(m, &E, callee->param_types[k], pk, &pinfo, raw,
                               piece, sizeof(piece));
+            lang_ext_abi_info_free(&pinfo);
           } else {
             char pty[128];
             type_text(m, callee->param_types[k], pty, sizeof(pty));
@@ -4639,6 +5150,55 @@ static int emit_function(const LangIrModule *m, const LangIrFunction *fn,
             emit_store_slot(&E, rdepth, rtype, r);
           }
         }
+        lang_ext_abi_info_free(&rinfo);
+        break;
+      }
+      case LIR_CALL_INDIRECT: {
+        if (in->a >= m->n_types || m->types[in->a].kind != LIR_T_FN) {
+          E.failed = 1;
+          (void)lang_ir_issue_add(issues, "E0000", fn->name, pos,
+                                  "call.indirect requires a function type");
+          break;
+        }
+        const LangIrType *ft = &m->types[in->a];
+        size_t na = (size_t)in->b;
+        char cal[32];
+        emit_load_slot(&E, d - na, in->a, cal, sizeof(cal));
+        char fp[32];
+        new_temp(&E, fp, sizeof(fp));
+        fprintf(out, "  %s = inttoptr i64 %s to ptr\n", fp, cal);
+        size_t argcap = (na + 1u) * 256u + 64u;
+        char *argvals = (char *)calloc(argcap, 1u);
+        if (argvals == NULL) {
+          E.failed = 1;
+          (void)lang_ir_issue_add(issues, "E0000", fn->name, pos,
+                                  "out of memory in LLVM emitter");
+          break;
+        }
+        for (size_t k = 0; k < na; k++) {
+          char raw[40];
+          emit_load_slot(&E, d - na + 1u + k, ft->fn_params[k], raw,
+                         sizeof(raw));
+          char pty[128];
+          type_text(m, ft->fn_params[k], pty, sizeof(pty));
+          char piece[224];
+          snprintf(piece, sizeof(piece), "%s %s", pty, raw);
+          if (k > 0u) {
+            strncat(argvals, ", ", argcap - strlen(argvals) - 1u);
+          }
+          strncat(argvals, piece, argcap - strlen(argvals) - 1u);
+        }
+        char retty[128];
+        type_text(m, ft->fn_ret, retty, sizeof(retty));
+        if (ft->fn_ret != LIR_T_VOID) {
+          char r[32];
+          new_temp(&E, r, sizeof(r));
+          fprintf(out, "  %s = call %s %s(%s)\n", r, retty, fp, argvals);
+          emit_store_slot(&E, rdepth, rtype, r);
+        } else {
+          fprintf(out, "  call void %s(%s)\n", fp, argvals);
+        }
+        free(argvals);
         break;
       }
       case LIR_CALL_BUILTIN: {
@@ -4877,7 +5437,11 @@ int lang_emit_llvm_ex(const LangIrModule *mod, FILE *out, int opt_level,
   }
   int shared = (flags & LANG_LLVM_EMIT_SHARED) != 0u;
   int library = shared || (flags & LANG_LLVM_EMIT_LIBRARY) != 0u;
-  if ((flags & LANG_LLVM_EMIT_TARGET_AARCH64) != 0u) {
+  if ((flags & LANG_LLVM_EMIT_TARGET_RISCV64) != 0u) {
+    /* RISC-V uses the AAPCS-like general-register aggregate classification
+     * available from the shared non-x86 classifier. */
+    g_llvm_target_aarch64 = 1;
+  } else if ((flags & LANG_LLVM_EMIT_TARGET_AARCH64) != 0u) {
     g_llvm_target_aarch64 = 1;
   } else if ((flags & LANG_LLVM_EMIT_TARGET_X86_64) != 0u) {
     g_llvm_target_aarch64 = 0;
@@ -4904,7 +5468,9 @@ int lang_emit_llvm_ex(const LangIrModule *mod, FILE *out, int opt_level,
   fputs("; Generated by the Lang LLVM backend. Do not edit.\n", out);
   fprintf(out, "; opt_level: %d\n", opt_level);
   fputs("source_filename = \"lang\"\n", out);
-  if ((flags & LANG_LLVM_EMIT_TARGET_AARCH64) != 0u) {
+  if ((flags & LANG_LLVM_EMIT_TARGET_RISCV64) != 0u) {
+    fputs("target triple = \"riscv64-unknown-linux-gnu\"\n", out);
+  } else if ((flags & LANG_LLVM_EMIT_TARGET_AARCH64) != 0u) {
     fputs("target triple = \"aarch64-unknown-linux-gnu\"\n", out);
   } else if ((flags & LANG_LLVM_EMIT_TARGET_X86_64) != 0u) {
     fputs("target triple = \"x86_64-pc-linux-gnu\"\n", out);

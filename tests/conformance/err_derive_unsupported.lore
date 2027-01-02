@@ -1,0 +1,5 @@
+// test: unsupported derive names are rejected at parse time
+// expect-error: E0001
+@derive(Display)
+struct S { x: i32 }
+fn main() -> i32 { return 0; }

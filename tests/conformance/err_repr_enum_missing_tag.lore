@@ -1,0 +1,5 @@
+// test: @repr(c) enum without explicit tag type is rejected
+// expect-error: E0200
+@repr(c)
+enum Color { Red, Green }
+fn main() -> i32 { return 0; }

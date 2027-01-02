@@ -1,0 +1,1 @@
+/* broken SECTIONS { .text : { *(.text*) } }

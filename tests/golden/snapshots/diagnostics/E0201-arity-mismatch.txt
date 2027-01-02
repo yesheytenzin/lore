@@ -1,0 +1,4 @@
+<ROOT>/tests/golden/fixtures/diagnostics/arity_mismatch.lore:2:24: error: function 'g' expects 1 argument(s), got 2 [E0201]
+  fn f() -> i32 { return g(1, 2); }
+                         ^~~~~~~
+lang: check failed: 1 error(s)

@@ -1,0 +1,6 @@
+// test: temporary drop values cannot be passed to borrowed parameters
+// expect-error: E0200
+struct S { x: i32 }
+drop S { print_i32(self.x); }
+fn peek(s: S) { print_i32(s.x); }
+fn main() -> i32 { peek(S(1)); return 0; }

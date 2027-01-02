@@ -1,0 +1,54 @@
+import std::time;
+
+fn main() -> i32 {
+  print_bool(time::is_valid_date(2024i64, 2, 29)); print_nl();
+  print_bool(time::is_valid_date(2023i64, 2, 29)); print_nl();
+  print_bool(time::is_valid_date(2024i64, 13, 1)); print_nl();
+  print_bool(time::is_valid_time(23, 59, 59)); print_nl();
+  print_bool(time::is_valid_time(24, 0, 0)); print_nl();
+  print_bool(time::is_valid_datetime(2024i64, 2, 29, 12, 34, 56)); print_nl();
+  print_i64(time::epoch_seconds_from_date(1970i64, 1, 1)); print_nl();
+  print_i64(time::epoch_seconds_from_date(2024i64, 2, 29)); print_nl();
+  time::Date d = time::date_from_epoch_seconds(-1i64);
+  print_i64(d.year); print_str("/"); print_i32(d.month); print_str("/"); print_i32(d.day); print_nl();
+  print_i32(time::weekday_from_civil(1970i64, 1, 1)); print_nl();
+  print_i32(time::weekday_from_civil(2024i64, 2, 29)); print_nl();
+  print_str(time::weekday_name_short(4)); print_nl();
+  print_str(time::weekday_name_short(9)); print_nl();
+  print_str(time::format_time(3, 4, 5)); print_nl();
+  print_str(time::format_offset(0)); print_nl();
+  print_str(time::format_offset(19800)); print_nl();
+  print_str(time::format_offset(-18000)); print_nl();
+  print_str(time::format_datetime_with_offset(0i64, 19800)); print_nl();
+  print_str(time::format_datetime_with_offset(-1i64, -18000)); print_nl();
+  time::ParsedDate pd = time::parse_date("2024-02-29");
+  print_bool(pd.ok); print_str("/"); print_i64(pd.year); print_str("/");
+  print_i32(pd.month); print_str("/"); print_i32(pd.day); print_nl();
+  print_bool(time::parse_date("2023-02-29").ok); print_nl();
+  print_bool(time::parse_date("2024-2-9").ok); print_nl();
+  print_bool(time::parse_date("abcd-01-01").ok); print_nl();
+  print_bool(time::parse_date("2024-13-01").ok); print_nl();
+  time::ParsedDateTime pdt = time::parse_datetime("2024-02-29T12:34:56Z");
+  print_bool(pdt.ok); print_str("/"); print_i64(pdt.year); print_str("/");
+  print_i32(pdt.month); print_str("/"); print_i32(pdt.day); print_str("/");
+  print_i32(pdt.hour); print_str("/"); print_i32(pdt.minute); print_str("/");
+  print_i32(pdt.second); print_nl();
+  print_i64(time::epoch_seconds_from_datetime(pdt.year, pdt.month, pdt.day,
+                                               pdt.hour, pdt.minute, pdt.second));
+  print_nl();
+  print_bool(time::parse_datetime("2024-02-29T24:00:00Z").ok); print_nl();
+  print_bool(time::parse_datetime("2024-02-29T12:34:56").ok); print_nl();
+  print_bool(time::parse_datetime("2023-02-29T12:34:56Z").ok); print_nl();
+  print_i64(time::days_between(2024i64, 1, 1, 2024i64, 3, 1)); print_nl();
+  print_str(time::format_date_from_days(time::add_days(0i64, 31i64))); print_nl();
+  print_i64(time::add_seconds(10i64, -3i64)); print_nl();
+  i64 t0 = time::clock_ns();
+  print_bool(time::elapsed_since_us(t0) >= 0i64); print_nl();
+  i64 secs = time::wall_time_secs();
+  i64 ns = time::wall_time_ns();
+  print_bool(secs > 1600000000i64); print_nl();
+  print_bool(ns / 1000000000i64 >= secs - 2i64); print_nl();
+  str now = time::format_utc_now();
+  print_bool(time::parse_datetime(now).ok); print_nl();
+  return 0;
+}

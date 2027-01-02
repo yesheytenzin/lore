@@ -1,0 +1,9 @@
+// test: timer callbacks must return void
+// expect-error: E0200
+fn target() -> i32 {
+  return 1;
+}
+fn main() -> i32 {
+  Timer t = timer target();
+  return 0;
+}

@@ -1,0 +1,20 @@
+// expect-error: E0373
+service Clock {
+  fn now() -> i64;
+}
+
+provider A : Clock {
+  fn now() -> i64 { return 1; }
+}
+
+provider B : Clock {
+  fn now() -> i64 { return 2; }
+}
+
+fn bad() -> i64 provide { Clock = A, Clock = B } {
+  return Clock::now();
+}
+
+fn main() -> i32 {
+  return 0;
+}

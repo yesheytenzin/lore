@@ -19,6 +19,8 @@ Corpus selection (`--corpus`, repeatable or comma-separated):
   vm                         tests/vm
   differential, corpus       tests/differential/corpus
   conformance                tests/conformance (executable fixtures; errors skipped)
+  lean-x64                   explicit supported corpus for the verified Lean x86-64 backend
+  lean-x64-fast              fast representative subset of lean-x64
   prelude                    tests/stdlib/driver_prelude.lore
   <path>                     any directory (recursive *.lore) or single file
 
@@ -30,7 +32,14 @@ Engine pairs (`--pair` / `--engines` / `--engine-pair`, default direct-llvm):
   direct-llvm   native direct x86-64 vs native LLVM (default; checklist #15)
   vm-direct     VM (`lang run`) vs native direct x86-64
   vm-llvm       VM (`lang run`) vs native LLVM
-The separator may be `-`, `,`, `:` or `/`.
+  direct-lean-x64  direct x86-64 vs verified Lean x86-64 backend
+  vm-lean-x64      VM (`lang run`) vs verified Lean x86-64 backend
+The separator may be `-`, `,`, `:` or `/`; engines are vm, direct, llvm,
+lean-x64.  The Lean x86-64 engine invokes scripts/lean-x64-backend.py, consumes
+real compiler ir-json, and requires the pinned Lean toolchain.  Valid IR using
+constructs outside the bounded Lean subset is reported as an explicit
+`unsupported` result only when `--allow-unsupported` is requested; otherwise it
+is a failure.  No backend fallback is ever used.
 
 Examples (gate-ready):
   python3 tests/differential/run_diff.py --pair direct-llvm --corpus full
@@ -56,7 +65,7 @@ from dataclasses import dataclass, field
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 DEFAULT_BIN = os.path.join(ROOT, "build", "lang")
 
-ENGINES = ("vm", "direct", "llvm")
+ENGINES = ("vm", "direct", "llvm", "lean-x64")
 DEFAULT_PAIR = "direct-llvm"
 
 # Registered compile-time diagnostic codes (E0001, E0200, E0341, ...).
@@ -66,6 +75,52 @@ DIRECTIVE_RE = re.compile(r"^\s*//\s*([a-z][a-z0-9-]*)\s*:\s*(.*?)\s*$")
 
 # Named corpus presets.  Paths are relative to the repository root.
 FULL_CORPUS = ["tests/vm", "tests/differential/corpus", "tests/conformance"]
+# Every fixture here compiles to real ir-json inside the bounded verified Lean
+# x86-64 backend subset and is compared by executable behavior against direct
+# and VM.  Unsupported fixtures remain in the full corpus for nightly runs.
+LEAN_X64_CORPUS = [
+    "tests/lean/x64_corpus",
+    "tests/vm/divzero.lore",
+    "tests/vm/exit7.lore",
+    "tests/vm/fib.lore",
+    "tests/vm/hello.lore",
+    "tests/vm/overflow.lore",
+    "tests/differential/corpus/optimizer_affine_derived_symbolic.lore",
+    "tests/differential/corpus/optimizer_affine_peeled.lore",
+    "tests/differential/corpus/optimizer_affine_peeled_trap.lore",
+    "tests/differential/corpus/optimizer_affine_trap.lore",
+    "tests/differential/corpus/optimizer_cse_global_comm.lore",
+    "tests/differential/corpus/optimizer_multiply_derived.lore",
+    "tests/differential/corpus/optimizer_mutual_tail.lore",
+    "tests/differential/corpus/optimizer_pipeline.lore",
+    "tests/differential/corpus/optimizer_profile_layout.lore",
+    "tests/differential/corpus/optimizer_tail_cse.lore",
+    "tests/differential/corpus/optimizer_tail_trap.lore",
+    "tests/differential/corpus/optimizer_unroll_trap.lore",
+    "tests/conformance/compound_assignment.lore",
+    "tests/conformance/contract_runtime_ok.lore",
+    "tests/conformance/hello.lore",
+    "tests/conformance/trap_contract_ensures.lore",
+    "tests/conformance/trap_contract_requires.lore",
+    "tests/conformance/trap_divide_by_zero.lore",
+    "tests/conformance/trap_overflow.lore",
+    "tests/conformance/trap_unchecked_requires.lore",
+    "tests/conformance/unchecked_requires_ok.lore",
+]
+LEAN_X64_FAST = [
+    "tests/lean/x64_corpus/arith.lore",
+    "tests/lean/x64_corpus/strings.lore",
+    "tests/lean/x64_corpus/assert_ok.lore",
+    "tests/vm/divzero.lore",
+    "tests/vm/exit7.lore",
+    "tests/vm/fib.lore",
+    "tests/vm/hello.lore",
+    "tests/vm/overflow.lore",
+    "tests/differential/corpus/optimizer_pipeline.lore",
+    "tests/differential/corpus/optimizer_tail_trap.lore",
+    "tests/conformance/contract_runtime_ok.lore",
+    "tests/conformance/trap_overflow.lore",
+]
 CORPUS_PRESETS: dict[str, list[str]] = {
     "full": FULL_CORPUS,
     "default": FULL_CORPUS,
@@ -75,6 +130,9 @@ CORPUS_PRESETS: dict[str, list[str]] = {
     "differential": ["tests/differential/corpus"],
     "corpus": ["tests/differential/corpus"],
     "conformance": ["tests/conformance"],
+    "lean-x64": LEAN_X64_CORPUS,
+    "lean": LEAN_X64_CORPUS,
+    "lean-x64-fast": LEAN_X64_FAST,
     "prelude": ["tests/stdlib/driver_prelude.lore"],
 }
 
@@ -88,27 +146,31 @@ def parse_pair(value: str) -> tuple[str, str]:
     text = value.strip().lower()
     if "->" in text:
         parts = text.split("->")
-    else:
-        for sep in (",", ":", "/", "-"):
-            if sep in text:
-                parts = text.split(sep)
-                break
-        else:
+        if len(parts) != 2:
             parts = []
+    else:
+        parts = []
+        for first in ENGINES:
+            for second in ENGINES:
+                if first == second:
+                    continue
+                for sep in (",", ":", "/", "-"):
+                    if text == f"{first}{sep}{second}":
+                        return first, second
     if len(parts) != 2:
         raise ValueError(
             f"invalid engine pair {value!r}: expected A-B with engines "
             f"{', '.join(ENGINES)} (for example direct-llvm)"
         )
-    first, second = (p.strip() for p in parts)
-    if first not in ENGINES or second not in ENGINES:
+    first_engine, second_engine = (p.strip() for p in parts)
+    if first_engine not in ENGINES or second_engine not in ENGINES:
         raise ValueError(
             f"invalid engine pair {value!r}: engines must be one of "
             f"{', '.join(ENGINES)}"
         )
-    if first == second:
+    if first_engine == second_engine:
         raise ValueError(f"invalid engine pair {value!r}: engines must differ")
-    return first, second
+    return first_engine, second_engine
 
 
 def resolve_corpus_paths(names: list[str]) -> list[str]:
@@ -176,7 +238,7 @@ def parse_directives(source: str) -> dict[str, list[str]]:
 class Prepared:
     """Result of preparing one engine for a source file."""
 
-    kind: str  # "built", "ran", "compile-error", "error"
+    kind: str  # "built", "ran", "compile-error", "unsupported", "error"
     detail: str = ""
     codes: list[str] = field(default_factory=list)
     exe: str | None = None
@@ -217,6 +279,36 @@ def prepare_engine(binary: str, engine: str, source: str, workdir: str,
                 codes=codes,
             )
         return Prepared(kind="ran", detail="ok", result=proc)
+
+    if engine == "lean-x64":
+        script = os.environ.get("LANG_LEAN_BACKEND_SCRIPT") or os.path.join(
+            ROOT, "scripts", "lean-x64-backend.py")
+        if not os.path.isfile(script):
+            return Prepared(kind="error",
+                            detail=f"lean-x64 backend script missing: {script}")
+        exe = os.path.join(workdir, "lean-x64.bin")
+        cmd = [sys.executable, script, "--source", source, "-o", exe,
+               "--opt", str(opt), "--lang", binary]
+        try:
+            proc = run_cmd(cmd, timeout=max(timeout, 60.0))
+        except subprocess.TimeoutExpired:
+            return Prepared(kind="error", detail="lean-x64 build timed out")
+        if proc.returncode == 0:
+            if not os.path.exists(exe):
+                return Prepared(
+                    kind="error",
+                    detail=f"lean-x64 reported success but did not create {exe}",
+                )
+            return Prepared(kind="built", detail="ok", exe=exe)
+        message = (proc.stderr or proc.stdout or "").strip()
+        if proc.returncode == 3:
+            return Prepared(kind="unsupported",
+                            detail=f"lean-x64 subset: {message}")
+        if proc.returncode == 2:
+            return Prepared(
+                kind="error",
+                detail=f"lean-x64 environment/usage error: {message}")
+        return classify_build_failure("lean-x64", proc)
 
     if engine not in ("direct", "llvm"):
         return Prepared(kind="error", detail=f"unknown engine {engine!r}")
@@ -281,10 +373,12 @@ def compare_results(first_engine: str, first: Prepared,
 
 def compare_source(binary: str, source: str, workdir: str,
                    engines: tuple[str, str] = ("direct", "llvm"),
-                   opt: int = 0, timeout: float = 20.0) -> tuple[str, str]:
+                   opt: int = 0, timeout: float = 20.0,
+                   allow_unsupported: bool = False) -> tuple[str, str]:
     """Compare two engines on one source file.
 
-    Returns (status, detail) with status in {"pass", "skip", "fail"}.
+    Returns (status, detail) with status in {"pass", "skip", "unsupported",
+    "fail"}.
     """
     first_engine, second_engine = engines
     try:
@@ -314,6 +408,15 @@ def compare_source(binary: str, source: str, workdir: str,
         )
     if first.kind == "error" or second.kind == "error":
         detail = first.detail if first.kind == "error" else second.detail
+        return "fail", detail
+    if first.kind == "unsupported" or second.kind == "unsupported":
+        rejected = first if first.kind == "unsupported" else second
+        other = second if first.kind == "unsupported" else first
+        other_engine = second_engine if first.kind == "unsupported" else first_engine
+        detail = (f"{rejected.detail} (other engine {other_engine} "
+                  f"{other.kind})")
+        if allow_unsupported and other.kind in ("built", "ran"):
+            return "unsupported", detail
         return "fail", detail
     if any_rejected:
         rejected = first if first.kind == "compile-error" else second
@@ -368,6 +471,13 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--gate", action="store_true",
                     help="gate profile: full corpus, direct vs LLVM "
                          "(same as the defaults)")
+    ap.add_argument("--allow-unsupported", action="store_true",
+                    help="report fixtures validly rejected by the bounded "
+                         "lean-x64 subset as explicit `unsupported` results "
+                         "instead of failures (never grants a pass)")
+    ap.add_argument("--min-passed", type=int, default=0, metavar="N",
+                    help="fail when fewer than N fixtures pass (guards "
+                         "full-corpus runs against an empty effective corpus)")
     ap.add_argument("paths", nargs="*", help="source files or directories")
     args = ap.parse_args(argv)
 
@@ -378,6 +488,10 @@ def main(argv: list[str]) -> int:
     except ValueError as exc:
         ap.error(str(exc))
         return 2
+    if args.allow_unsupported and "lean-x64" not in engines:
+        ap.error("--allow-unsupported is only valid for a pair including lean-x64")
+    if args.min_passed < 0:
+        ap.error("--min-passed must be non-negative")
 
     try:
         if args.corpus:
@@ -406,21 +520,27 @@ def main(argv: list[str]) -> int:
               file=sys.stderr)
         return 2
 
-    passed = failed = skipped = 0
+    passed = failed = skipped = unsupported = 0
     results: list[dict[str, str]] = []
     with tempfile.TemporaryDirectory(prefix="lang-diff-") as tmp:
         for i, path in enumerate(files):
             sub = os.path.join(tmp, str(i))
             os.makedirs(sub, exist_ok=True)
             try:
-                status, detail = compare_source(args.bin, path, sub, engines,
-                                                args.opt, args.timeout)
+                status, detail = compare_source(
+                    args.bin, path, sub, engines, args.opt, args.timeout,
+                    args.allow_unsupported)
             except Exception as exc:  # pragma: no cover - harness safety
                 status, detail = "fail", f"harness error: {exc}"
             if status == "skip":
                 skipped += 1
                 if args.verbose:
                     print(f"differential: SKIP {path}: {detail}",
+                          file=sys.stderr)
+            elif status == "unsupported":
+                unsupported += 1
+                if args.verbose:
+                    print(f"differential: UNSUPPORTED {path}: {detail}",
                           file=sys.stderr)
             elif status == "pass":
                 passed += 1
@@ -431,20 +551,31 @@ def main(argv: list[str]) -> int:
                 print(f"differential: FAIL {path}: {detail}", file=sys.stderr)
             results.append({"file": path, "status": status, "detail": detail})
 
+    if args.min_passed > 0 and passed < args.min_passed:
+        failed += 1
+        print(f"differential: FAIL --min-passed {args.min_passed} not met "
+              f"(passed={passed})", file=sys.stderr)
+
     if args.json:
         payload = {
             "schema_version": 1,
             "pair": f"{engines[0]}-{engines[1]}",
             "opt": args.opt,
+            "allow_unsupported": args.allow_unsupported,
+            "min_passed": args.min_passed,
             "passed": passed,
             "skipped": skipped,
+            "unsupported": unsupported,
             "failed": failed,
             "results": results,
         }
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
+        counts = f"passed={passed} skipped={skipped} failed={failed}"
+        if unsupported:
+            counts += f" unsupported={unsupported}"
         print(f"differential: {'OK' if failed == 0 else 'FAILED'} "
-              f"(passed={passed} skipped={skipped} failed={failed})")
+              f"({counts})")
     return 0 if failed == 0 else 1
 
 

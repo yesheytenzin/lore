@@ -1,0 +1,6 @@
+// test: tuple literal arity mismatch is rejected
+// expect-error: E0201
+fn main() -> i32 {
+  (i32, i32) t = (1, 2, 3);
+  return t.0;
+}

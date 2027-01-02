@@ -1,0 +1,6 @@
+// Negative compatibility fixture: deprecated width-suffixed stdlib helper warns W0200.
+import std::core;
+
+fn main() -> i32 {
+  return core::min_i32(2, 3);
+}

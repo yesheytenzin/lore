@@ -1,0 +1,37 @@
+// test: tuple types, literals, field access, destructuring, equality, and copy semantics
+// expect-exit: 0
+fn swap[T, U](p: (T, U)) -> (U, T) {
+  match p {
+    (a, b) => { return (b, a); },
+  }
+  return (p.1, p.0);
+}
+
+fn pick(p: (i32, str, bool)) -> str {
+  return p.1;
+}
+
+fn main() -> i32 {
+  (i32, i32) t = (3, 4);
+  if t.0 != 3 || t.1 != 4 { return 1; }
+  if !(t == (3, 4)) || t == (4, 3) { return 2; }
+  (i32, i32) t2 = t;
+  t2.0 = 9;
+  if t.0 != 3 || t2.0 != 9 { return 3; }
+  (i32, (bool, i64)) nested = (7, (true, 42i64));
+  if nested.1.0 != true || nested.1.1 != 42i64 { return 4; }
+  if !(nested == (7, (true, 42i64))) { return 5; }
+  match nested {
+    (7, (true, n)) => { if n != 42i64 { return 6; } },
+    (_, _) => { return 7; },
+  }
+  (bool, i64) s = swap[i64, bool]((9i64, false));
+  if s.0 != false || s.1 != 9i64 { return 8; }
+  if pick((1, "ok", true)) != "ok" { return 9; }
+  (str, i32) a = ("hi", 1);
+  (str, i32) b = ("hi", 1);
+  if !(a == b) { return 10; }
+  (i32, i32) from_call = swap[i32, i32]((11, 12));
+  if from_call.0 + from_call.1 != 23 { return 11; }
+  return 0;
+}

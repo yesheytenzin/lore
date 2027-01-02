@@ -1,0 +1,14 @@
+//! Runnable documentation example for nullable raw pointers under unchecked.
+/// ```lang-doc-test run
+/// fn main() -> i32 {
+///   i32 x = 41;
+///   ptr[i32] p = ptr_null[i32]();
+///   unchecked "raw pointer example" {
+///     p = &x;
+///     *p = *p + 1;
+///   }
+///   if x != 42 || p == ptr_null[i32]() { return 1; }
+///   return 0;
+/// }
+/// ```
+pub fn example_pointers() -> i32 { return 0; }

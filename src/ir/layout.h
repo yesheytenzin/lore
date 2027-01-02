@@ -57,17 +57,25 @@ typedef struct LangIrLayoutStats {
   size_t enum_bool_niche_packed;
   size_t enum_word32_packed;
   size_t enum_fields_packed;
+  size_t enum_niche64_packed;
+  size_t enum_wide_payload_packed; /* packed enum with >32-bit payload */
+  size_t enum_narrow_storage;      /* packed enum stored in <8 bytes */
   /* Inline (LLVM model) byte-offset metadata. */
   size_t struct_types_measured;
   size_t struct_compact_bytes;
   size_t struct_slot_bytes;
   size_t array_types_measured;
+  size_t compact_fields_narrowed; /* struct fields narrower than IR type */
+  size_t compact_arrays_narrowed; /* arrays narrower than IR element type */
   size_t soa_candidate_arrays;
   size_t soa_loop_sites;
   /* Native heap-cell packing (direct/fast backends). */
   size_t native_struct_bytes;    /* sum of packed struct cell sizes */
-  size_t native_fields_narrowed; /* struct fields stored in 1 or 4 bytes */
-  size_t native_arrays_narrowed; /* array types with 1 or 4 byte elements */
+  size_t native_fields_narrowed; /* struct fields stored in 1, 2 or 4 bytes */
+  size_t native_fields_byte;     /* narrow struct fields stored in 1 byte */
+  size_t native_fields_half;     /* narrow struct fields stored in 2 bytes */
+  size_t native_fields_word;     /* narrow struct fields stored in 4 bytes */
+  size_t native_arrays_narrowed; /* array types with 1, 2 or 4 byte elements */
   size_t native_slots_pinned;    /* narrow slots kept at 8 bytes (aliased) */
 } LangIrLayoutStats;
 

@@ -358,9 +358,12 @@ additionally emits deterministic DWARF v4 `.debug_info`, `.debug_abbrev`,
   offset`) while remaining non-alloc metadata; relocatable objects omit
   `.eh_frame_hdr`.
 - All sections are `SHT_PROGBITS`, non-alloc, with alignment 1 (8 for
-  `.eh_frame` and `.eh_frame_hdr`). No relocations are emitted; addresses are
-  `.text`-relative in objects and final virtual addresses in executables.
-  They are packed with the page-gap layout above.
+  `.eh_frame` and `.eh_frame_hdr`). Standalone executable images embed final
+  virtual addresses with no relocations; relocatable objects use
+  `.text`-relative addresses and emit `.rela.debug_line`/`.rela.debug_info`/
+  `.rela.eh_frame` relocations so the built-in linker merges and relocates
+  them into linked executable/PIE/shared/dynamic outputs. They are packed
+  with the page-gap layout above.
 
 Tests validate `readelf --debug-dump=info,decodedline`, `readelf
 --debug-dump=frames` (including `.eh_frame_hdr` decoding), `readelf
@@ -454,12 +457,15 @@ The Python test:
   lists. Lexical blocks follow observed live ranges, not source scopes.
 - `.eh_frame`/`.eh_frame_hdr` remain non-alloc metadata; `.ARM.exidx` is
   not emitted because it belongs to the 32-bit ARM EHABI/AArch64 uses
-  `.eh_frame`. Allocated unwind metadata and object debug `.rela.*` sections
-  remain out of scope for the freestanding emitter.
-- Object DWARF and `.eh_frame` carry no relocations: their addresses are
-  offsets into the unsplit code image, while code is emitted in `.text.*`
-  sections. They do not describe final addresses after a link that moves or
-  drops sections.
+  `.eh_frame`. Allocated unwind metadata remains out of scope.
+- Object DWARF and `.eh_frame` carry `.rela.debug_line`/`.rela.debug_info`/
+  `.rela.eh_frame` relocations against code/section symbols; the built-in
+  linker merges and relocates them, and `lang link --relocatable` preserves
+  the non-alloc debug/unwind sections with their `.rela.*` relocations;
+  executable/PIE/shared/dynamic/dynamic-PIE linked outputs synthesize
+  `.eh_frame_hdr` with final relocated addresses, while relocatable output
+  omits it. Unsupported/unresolved debug relocations fail closed with
+  structured diagnostics.
 - Objects use per-function `.text.*` and per-constant `.rodata.*`/`.data.*`
   sections. `--gc-sections` keeps `__lang_rt_init`, which the linker startup
   calls. `--icf` folds identical constants, but functions that push a shadow
@@ -474,7 +480,7 @@ The Python test:
   adapter object (`src/runtime/librt_arm64.S` and the string-concat shim
   assembled with `aarch64-linux-gnu-as`/`clang`) and links them with the
   object through the built-in AArch64 static ELF linker, so no external
-  `aarch64-linux-gnu-ld`/`ld.lld` is needed; it exposes all 160 `lang_rt_*`
+  `aarch64-linux-gnu-ld`/`ld.lld` is needed; it exposes all 166 `lang_rt_*`
   symbols and prints, alloc, assert, bounds, trap, checked-arithmetic and
   `str_len` call sites target `lang_rt_*` directly, while `__lang_rt_init`
   stays inline and string equality/ordering route through AArch64 adapter

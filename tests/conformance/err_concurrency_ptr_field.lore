@@ -1,0 +1,7 @@
+// test: raw pointers are not Send even through aggregate fields
+// expect-error: E0200
+struct Holder { p: ptr[i32] }
+fn main() -> i32 {
+  chan[Holder] c = chan_new[Holder](1);
+  return 0;
+}

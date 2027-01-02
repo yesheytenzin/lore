@@ -4,67 +4,59 @@
 // (R0003 on divide by zero). `gcd_*` returns a non-negative result.
 
 // ---- gcd / lcm ----------------------------------------------------------
+// Canonical helpers are monomorphized generic functions; width-suffixed
+// wrappers remain accepted with `@deprecated` migration markers.
 
-/// Greatest common divisor of two `i32` values (non-negative).
-pub fn gcd_i32(a: i32, b: i32) -> i32 {
-  i32 x = a;
-  i32 y = b;
+/// Greatest common divisor of two integer values (non-negative).
+pub fn gcd[T](a: T, b: T) -> T {
+  T x = a;
+  T y = b;
   if x < 0 { x = -x; }
   if y < 0 { y = -y; }
   while y != 0 {
-    i32 t = x % y;
+    T t = x % y;
     x = y;
     y = t;
   }
   return x;
 }
 
-/// Greatest common divisor of two `i64` values (non-negative).
-pub fn gcd_i64(a: i64, b: i64) -> i64 {
-  i64 x = a;
-  i64 y = b;
-  if x < 0 { x = -x; }
-  if y < 0 { y = -y; }
-  while y != 0 {
-    i64 t = x % y;
-    x = y;
-    y = t;
-  }
-  return x;
-}
-
-/// Least common multiple of two `i32` values (0 if either is 0).
-pub fn lcm_i32(a: i32, b: i32) -> i32 {
+/// Least common multiple of two integer values (0 if either is 0).
+pub fn lcm[T](a: T, b: T) -> T {
   if a == 0 { return 0; }
   if b == 0 { return 0; }
-  i32 g = gcd_i32(a, b);
-  i32 q = a / g;
+  T g = gcd(a, b);
+  T q = a / g;
   if q < 0 { q = -q; }
-  i32 y = b;
+  T y = b;
   if y < 0 { y = -y; }
   return q * y;
 }
 
-/// Least common multiple of two `i64` values (0 if either is 0).
-pub fn lcm_i64(a: i64, b: i64) -> i64 {
-  if a == 0 { return 0; }
-  if b == 0 { return 0; }
-  i64 g = gcd_i64(a, b);
-  i64 x = a / g;
-  if x < 0 { x = -x; }
-  i64 y = b;
-  if y < 0 { y = -y; }
-  return x * y;
-}
+/// Deprecated: use generic `gcd`.
+@deprecated(gcd)
+pub fn gcd_i32(a: i32, b: i32) -> i32 { return gcd(a, b); }
+
+/// Deprecated: use generic `gcd`.
+@deprecated(gcd)
+pub fn gcd_i64(a: i64, b: i64) -> i64 { return gcd(a, b); }
+
+/// Deprecated: use generic `lcm`.
+@deprecated(lcm)
+pub fn lcm_i32(a: i32, b: i32) -> i32 { return lcm(a, b); }
+
+/// Deprecated: use generic `lcm`.
+@deprecated(lcm)
+pub fn lcm_i64(a: i64, b: i64) -> i64 { return lcm(a, b); }
 
 // ---- powers -------------------------------------------------------------
 
 /// Integer power `base ** exp` for `exp >= 0` (returns 0 for `exp < 0`).
-pub fn pow_i32(base: i32, exp: i32) -> i32 {
+pub fn pow[T](base: T, exp: T) -> T {
   if exp < 0 { return 0; }
-  i32 result = 1;
-  i32 b = base;
-  i32 e = exp;
+  T result = 1;
+  T b = base;
+  T e = exp;
   while e > 0 {
     if e % 2 == 1 {
       result = result * b;
@@ -77,22 +69,13 @@ pub fn pow_i32(base: i32, exp: i32) -> i32 {
   return result;
 }
 
-/// Integer power `base ** exp` for `u64`; traps on overflow.
-pub fn pow_u64(base: u64, exp: u64) -> u64 {
-  u64 result = 1u64;
-  u64 b = base;
-  u64 e = exp;
-  while e > 0u64 {
-    if e % 2u64 == 1u64 {
-      result = result * b;
-    }
-    e = e / 2u64;
-    if e > 0u64 {
-      b = b * b;
-    }
-  }
-  return result;
-}
+/// Deprecated: use generic `pow`.
+@deprecated(pow)
+pub fn pow_i32(base: i32, exp: i32) -> i32 { return pow(base, exp); }
+
+/// Deprecated: use generic `pow`.
+@deprecated(pow)
+pub fn pow_u64(base: u64, exp: u64) -> u64 { return pow(base, exp); }
 
 /// Overflow-safe `(a * b) mod m` for `u64` (returns 0 when `m == 0`).
 pub fn mul_mod_u64(a: u64, b: u64, m: u64) -> u64 {

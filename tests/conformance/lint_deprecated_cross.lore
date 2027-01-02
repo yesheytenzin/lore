@@ -1,0 +1,7 @@
+// test: cross-module deprecated declaration reference warning
+// expect-lint: W0200
+import codes::lint_deprecated_lib as dep;
+
+fn main() -> i32 {
+  return dep::old_api();
+}

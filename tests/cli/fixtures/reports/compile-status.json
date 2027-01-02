@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "kind": "compile-bench-status",
+  "ok": true,
+  "tools": {
+    "lang": {"available": true, "version": "0.0.1-scaffold", "pinned": true},
+    "gcc": {"available": true, "version": "13.2.0", "pinned": true}
+  },
+  "missing": [],
+  "mismatched": [],
+  "errors": []
+}

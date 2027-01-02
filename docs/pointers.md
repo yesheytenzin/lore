@@ -34,9 +34,28 @@ print_bool(p != ptr_null[i32]()); // pointer equality is safe
   are compile-time errors (`E0207`).
 - Null pointer dereference traps at runtime with `R0005` in the VM and in all
   native backends (direct x86-64, fast-dev, ARM64, LLVM).
-- Raw pointers are `Copy` handles in the ownership checker. Dangling
-  non-null pointers beyond null checks require future lifetime/ownership
-  analysis (see the plan checklist).
+- Raw pointers are not implicitly `Send`/`Share`. Proof-gated opt-in for a
+  wrapper type is `unchecked "reason" [requires cond] impl Send for Holder {}`
+  (or `Share`, or a trait with a `Send`/`Share` supertrait); the reason is
+  recorded by `lang audit`, `lang verify` records an `unchecked` obligation,
+  and method bodies remain checked, so pointer dereference still needs a
+  local `unchecked` block.
+- Raw pointers are `Copy` handles in the ownership checker; dereferencing
+  them is already gated behind `unchecked`. Dangling non-null raw pointers
+  beyond null checks are not tracked by the safe-view lifetime tokens and
+  still require future lifetime/ownership analysis (tracked in the plan
+  checklist); safe borrowed views never use this unchecked path.
+
+## Formal model
+
+`proofs/lean/MemorySemantics.lean` and `MemorySafety.lean` model nullable raw
+pointers (`null`, cell address + element offset, arithmetic that may produce a
+dangling pointer) and prove explicit traps for null, dangling, freed and
+out-of-bounds dereference (`ptrLoad_null_traps`, `ptrLoad_dangling_traps`,
+`ptrLoad_freed_traps`, `ptrLoad_oob_traps`), plus
+`ptrLoad_ok_valid` for successful loads. The model's heap has no address reuse,
+no allocator failure, and no concurrency; it is an abstract trap-contract model,
+not a refinement proof of the VM/native pointer implementations.
 
 ## Backend status
 
@@ -45,7 +64,10 @@ print_bool(p != ptr_null[i32]()); // pointer equality is safe
   is an `LIR_ADD`/`LIR_SUB` marked with `a = 1`, `b = element IR type`, so
   x86-64/ARM64 scale by 8-byte slots while LLVM emits typed `getelementptr`.
 - Direct x86-64, fast-dev, ARM64, and LLVM all emit a runtime null check that
-  traps `R0005` on `LIR_PTR_LOAD`/`LIR_PTR_STORE`.
+  traps `R0005` on `LIR_PTR_LOAD`/`LIR_PTR_STORE`. Borrowed-view runtime
+  checks (`R0007`/`R0008`) are independent and documented in
+  `docs/views.md`; `Box` cells now carry a 16-byte liveness header so views
+  into freed Boxes trap `R0007`.
 - VM pointers hold a place reference plus element offset; dereference of a
   null base traps `R0005`.
 
@@ -54,6 +76,7 @@ print_bool(p != ptr_null[i32]()); // pointer equality is safe
 - `tests/conformance/ptr_pointer.lore`
 - `tests/conformance/err_ptr_deref_unchecked.lore` (`E0207`)
 - `tests/conformance/err_ptr_arith_unchecked.lore` (`E0207`)
+- `tests/conformance/err_ptr_addr_unchecked.lore` (`E0207`)
 - `tests/conformance/trap_ptr_null.lore` (`R0005`)
 - `tests/differential/corpus/ptr_indirection.lore`
 - `tests/ownership/valid_ptr.lore`

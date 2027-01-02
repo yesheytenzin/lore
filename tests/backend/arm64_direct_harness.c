@@ -5,6 +5,7 @@
  *   arm64_direct_harness emit-asm <in.lore> [opt]
  *   arm64_direct_harness emit-obj <in.lore> <out.o> [opt]
  *   arm64_direct_harness emit-exe <in.lore> <out> [opt]
+ *   arm64_direct_harness emit-exe-stats <in.lore> <out> [opt]
  *   arm64_direct_harness analyze <malformed-case>
  *   arm64_direct_harness malformed <malformed-case>
  *   arm64_direct_harness debug-edge-obj <out.o>
@@ -439,7 +440,8 @@ int main(int argc, char **argv) {
   if (argc < 2) {
     fprintf(stderr,
             "usage: arm64_direct_harness emit-ir|emit-asm <in> [opt] | "
-            "emit-obj|emit-exe <in> <out> [opt] | analyze|malformed <case> | "
+            "emit-obj|emit-exe|emit-exe-stats <in> <out> [opt] | "
+            "analyze|malformed <case> | "
             "debug-edge-obj|debug-edge-exe <out>\n");
     return 2;
   }
@@ -466,7 +468,8 @@ int main(int argc, char **argv) {
   if (argc < 3) {
     fprintf(stderr,
             "usage: arm64_direct_harness emit-ir|emit-asm <in> [opt] | "
-            "emit-obj|emit-exe <in> <out> [opt] | analyze|malformed <case> | "
+            "emit-obj|emit-exe|emit-exe-stats <in> <out> [opt] | "
+            "analyze|malformed <case> | "
             "debug-edge-obj|debug-edge-exe <out>\n");
     return 2;
   }
@@ -477,7 +480,8 @@ int main(int argc, char **argv) {
     if (argc >= 4) {
       opt = atoi(argv[3]);
     }
-  } else if (strcmp(cmd, "emit-obj") == 0 || strcmp(cmd, "emit-exe") == 0) {
+  } else if (strcmp(cmd, "emit-obj") == 0 || strcmp(cmd, "emit-exe") == 0 ||
+             strcmp(cmd, "emit-exe-stats") == 0) {
     if (argc < 4) {
       return 2;
     }
@@ -507,6 +511,23 @@ int main(int argc, char **argv) {
     erc = direct_arm64_emit_object(irm, &buf, &len, &issues);
     if (erc == 0) {
       erc = write_file(out_path, buf, len);
+    }
+    direct_arm64_free(buf);
+  } else if (strcmp(cmd, "emit-exe-stats") == 0) {
+    uint8_t *buf = NULL;
+    size_t len = 0;
+    DirectArm64Stats st;
+    erc = direct_arm64_emit_executable_stats(irm, &buf, &len, &issues, &st);
+    if (erc == 0) {
+      erc = write_file(out_path, buf, len);
+    }
+    if (erc == 0) {
+      printf("loops_vectorized=%zu\n", st.loops_vectorized);
+      printf("vector_packed_elements=%zu\n", st.vector_packed_elements);
+      printf("vector_tail_elements=%zu\n", st.vector_tail_elements);
+      printf("vector_loop_bytes=%zu\n", st.vector_loop_bytes);
+      printf("vector_reduction_loops=%zu\n", st.vector_reduction_loops);
+      printf("vector_reduction_elements=%zu\n", st.vector_reduction_elements);
     }
     direct_arm64_free(buf);
   } else {

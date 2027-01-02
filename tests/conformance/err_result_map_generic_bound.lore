@@ -1,0 +1,10 @@
+// test: generic callbacks passed to Result combinators must satisfy bounds
+// expect-error: E0200
+import std::prelude;
+trait Show { fn show() -> i32; }
+fn need_show[T: Show](x: T) -> T { return x; }
+fn main() -> i32 {
+  prelude::Result[i32, str] r = prelude::Result::Ok(1);
+  prelude::Result[i32, str] out = prelude::result_map[i32, str, i32](r, need_show);
+  return 0;
+}

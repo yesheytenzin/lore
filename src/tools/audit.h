@@ -5,14 +5,27 @@
 
 /* Static, lexical audit scan for safety-relevant constructs.
  *
- * Scanned sites:
- *   - `unchecked` blocks (keyword token), with optional reason string;
- *   - `extern "C" fn ...;` declarations;
- *   - raw pointer type syntax `*T` / `*mut T` (including `**T` chains and
- *     pointers inside function-pointer signatures and casts);
- *   - source waiver comments `// waiver: <id> <reason>`;
+ * Scanned sites (every site has a deterministic ID exposed in JSON):
+ *   - `unchecked` blocks/impl opt-ins (keyword token), with optional reason;
+ *     IDs align with `lang verify` (`fn.<fn>.unchecked.<n>`,
+ *     `impl.<Trait>.<Type>.unchecked.0`) with a path:line:col fallback;
+ *   - `extern "C" fn ...;` declarations (`extern.<path>:<line>:<col>`);
+ *   - `extern "lang" fn ...;` runtime primitive declarations
+ *     (`runtime.<path>:<line>:<col>`);
+ *   - raw pointer type syntax `*T` / `*mut T` (`raw_ptr.<path>:<line>:<col>`);
+ *   - FFI layout attributes `@repr(c...)` (`ffi.<path>:<line>:<col>`);
+ *   - inline assembly tokens `asm`/`__asm__`/`@asm` (`inline_asm....`);
+ *   - source waiver comments `// waiver: <site-id> <reason>`; the ID must
+ *     bind to exactly one site and each ID is unique;
  *   - suppression directives `@allow(...)` / `@suppress(...)` inside comments
  *     (reported as `waiver` sites and counted in summary.waivers).
+ *
+ * Every unsafe site requires a justification: an inline reason (unchecked),
+ * an adjacent/inside `// invariant:`, `// reason:`, or site-bound
+ * `// waiver: <id> <reason>`, a waiver-registry entry (`--waivers FILE`), or
+ * an inventory audit entry (`--inventory FILE`).  Waiver registries are
+ * JSON maps of ID -> documented reason; duplicate, blanket/wildcard, unknown
+ * and stale IDs fail closed with registered diagnostic E0346.
  *
  * An `unchecked` block is justified by a non-empty reason string after the
  * `unchecked` keyword, or by an adjacent/inside comment carrying a valid
@@ -45,6 +58,8 @@ typedef struct LangAuditPolicy {
   char **waiver_ids;            /* optional allowlist of `// waiver:` IDs */
   size_t waiver_id_count;
   size_t waiver_id_cap;
+  char *waivers_file;           /* optional JSON waiver registry path */
+  char *inventory_file;         /* optional JSON safety-inventory path */
 } LangAuditPolicy;
 
 void lang_audit_policy_init(LangAuditPolicy *policy);
@@ -54,10 +69,18 @@ void lang_audit_policy_free(LangAuditPolicy *policy);
  * -1 on allocation failure or empty id. */
 int lang_audit_policy_add_waiver_id(LangAuditPolicy *policy, const char *id);
 
+/* Set optional registry paths (copies path; empty/NULL clears).  Returns 0
+ * on success, -1 on allocation failure. */
+int lang_audit_policy_set_waivers_file(LangAuditPolicy *policy,
+                                       const char *path);
+int lang_audit_policy_set_inventory_file(LangAuditPolicy *policy,
+                                         const char *path);
+
 /* Parse a deterministic TOML-subset policy file.  Supports top-level keys or
  * an `[audit]` section: require_justifications, allow_unproved_unchecked,
- * waiver_budget, waiver_ids.  Returns 0 on success, -1 on I/O/allocation
- * error, -2 on syntax/unknown-key error (error text written to errbuf). */
+ * waiver_budget, waiver_ids, waivers_file, inventory_file.  Returns 0 on
+ * success, -1 on I/O/allocation error, -2 on syntax/unknown-key error (error
+ * text written to errbuf). */
 int lang_audit_policy_load_file(LangAuditPolicy *policy, const char *path,
                                 char *errbuf, size_t errcap);
 
@@ -74,9 +97,12 @@ int lang_audit_policy_load_default(LangAuditPolicy *policy, char *errbuf,
  *              "allow_unproved_unchecked":bool,
  *              "waiver_budget":N,"waiver_ids":["..."],
  *              "non_default":bool},
- *    "sites":[{"kind":"unchecked|extern|raw_ptr|waiver",
- *              "file":"...","line":N,"column":N,"detail":"..."}],
- *    "summary":{"unchecked":N,"extern":N,"raw_ptr":N,"waivers":N}}
+ *    "sites":[{"kind":"unchecked|extern|raw_ptr|inline_asm|ffi|runtime|waiver",
+ *              "id":"...","file":"...","line":N,"column":N,"detail":"..."}],
+ *    "apis":[{"id":"...","file":"...","line":N,"fn":"...",
+ *             "primitives":["..."]}],
+ *    "summary":{"unchecked":N,"extern":N,"raw_ptr":N,"inline_asm":N,
+ *               "ffi":N,"runtime":N,"waivers":N,"apis":N}}
  * plus optional "policy_violations":[{"rule":"...","message":"..."}] and
  * "diagnostics":[{...}] when present.  Human listing is written to stderr.
  * `lang_audit_file` uses the default policy loaded from `.langaudit.toml`

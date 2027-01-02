@@ -4,15 +4,25 @@
 // (Apple TN1023 subset): control byte `0..=127` introduces `ctrl+1` literal
 // bytes; control byte `129..=255` repeats the next byte `257-ctrl` times
 // (2..=128). Control byte 128 is rejected. Also provides a bounded-window
-// LZ77/LZSS token codec, RFC 1951 fixed-Huffman/stored DEFLATE, and RFC 1950
-// zlib framing with Adler-32 checksums.
+// LZ77/LZSS token codec, RFC 1951 DEFLATE (stored/fixed/dynamic-Huffman decode;
+// deterministic adaptive stored/fixed/dynamic encode with optimal
+// length-limited package-merge Huffman code lengths), RFC 1950 zlib framing
+// with Adler-32 checksums and preset dictionaries, RFC 1952 gzip framing
+// (single or concatenated members) with CRC-32/ISIZE and optional header
+// fields, online chunked zlib/gzip encoder states, explicit status codes, and
+// a bounded RFC 8878 zstd codec: decoder for raw/RLE and compressed blocks
+// (Raw/RLE/Huffman/treeless literal sections, FSE sequence tables, repeat
+// offsets, sequence execution and XXH64 content checksums) plus a real
+// compressed-block encoder (bounded-window LZ77 sequences with predefined FSE
+// tables, Raw/RLE/Huffman literals, block splitting and XXH64 checksum).
+// Nonzero dictionary ids fail with COMPRESS_ERR_DICTIONARY; concatenated
+// and skippable frames decode, and bounded raw-content dictionaries are
+// supported without formatted dictionary headers/ids.
 
 import std::encoding;
 import std::hash;
 import std::text;
 
-extern "lang" fn str_len(s: str) -> usize;
-extern "lang" fn str_concat(a: str, b: str) -> str;
 
 fn emit_literal(out: str, s: str, start: usize, count: usize) -> str {
   str t = str_concat(out, encoding::byte_to_str((count - 1usize) as u8));
@@ -301,15 +311,23 @@ pub fn lz77_savings(s: str) -> i64 {
   i64 b = str_len(lz77_encode(s)) as i64;
   return b - a;
 }
+// ---- RFC 1951 DEFLATE (stored, fixed and dynamic Huffman) ----------------
 
-// ---- RFC 1951 fixed-Huffman DEFLATE and RFC 1950 zlib --------------------
-//
-// Pure-Lang DEFLATE subset: a single final block (BFINAL=1) using fixed
-// Huffman codes (BTYPE=01), with LZ77 matches bounded to 258 bytes / 256
-// byte distance in the encoder. The decoder accepts any number of stored
-// (BTYPE=00) and fixed-Huffman blocks; dynamic Huffman blocks (BTYPE=10)
-// are rejected. zlib framing adds the 0x78 0x01 header and big-endian
-// Adler-32 trailer. Tested against Python zlib in the stdlib harness.
+pub const COMPRESS_OK: i32 = 0;
+pub const COMPRESS_ERR_MALFORMED: i32 = 1;
+pub const COMPRESS_ERR_TRUNCATED: i32 = 2;
+pub const COMPRESS_ERR_CHECKSUM: i32 = 3;
+pub const COMPRESS_ERR_DICTIONARY: i32 = 4;
+pub const COMPRESS_ERR_TRAILING: i32 = 5;
+pub const COMPRESS_ERR_UNSUPPORTED: i32 = 6;
+
+/// Decode/validation result with explicit status code (`COMPRESS_OK` or
+/// `COMPRESS_ERR_*`). `data` may hold the decoded prefix on failure.
+pub struct CompressResult {
+  data: str,
+  ok: bool,
+  error: i32,
+}
 
 struct BitWriter {
   out: str,
@@ -337,12 +355,31 @@ fn bw_put(w: BitWriter, value: u64, count: i32) -> BitWriter {
   return BitWriter(out, buf, nbits);
 }
 
+fn bw_put_msb(w: BitWriter, value: i32, count: i32) -> BitWriter {
+  BitWriter out = w;
+  i32 i = count - 1;
+  while i >= 0 {
+    out = bw_put(out, ((value >> i) & 1) as u64, 1);
+    i = i - 1;
+  }
+  return out;
+}
+
 fn bw_finish(w: BitWriter) -> str {
   str out = w.out;
   if w.nbits > 0 {
     out = str_concat(out, encoding::byte_to_str((w.buf & 255u64) as u8));
   }
   return out;
+}
+
+fn bw_align(w: BitWriter) -> BitWriter {
+  if w.nbits == 0 { return w; }
+  return bw_put(w, 0u64, 8 - w.nbits);
+}
+
+fn bw_bits(w: BitWriter) -> i64 {
+  return (str_len(w.out) as i64) * 8i64 + (w.nbits as i64);
 }
 
 fn reverse_bits(value: i32, count: i32) -> i32 {
@@ -438,55 +475,102 @@ fn deflate_dist_sym(dist: i32) -> i32 {
   return 29;
 }
 
-/// Encode `s` as a raw RFC 1951 DEFLATE stream (fixed Huffman block).
-pub fn deflate_fixed_encode(s: str) -> str {
-  BitWriter w = bw_new();
-  w = bw_put(w, 1u64, 1); // BFINAL
-  w = bw_put(w, 1u64, 2); // BTYPE=01 fixed Huffman
+fn lz_match(s: str, pos: usize) -> i32[2] {
   usize n = str_len(s);
-  usize i = 0usize;
-  while i < n {
-    usize max_len = min_usize(258usize, n - i);
-    usize best_len = 0usize;
-    usize best_dist = 0usize;
-    if i > 0usize && max_len >= 3usize {
-      usize d = 1usize;
-      while d <= 256usize && d <= i {
-        if s[i - d] == s[i] {
-          usize len = 0usize;
-          while len < max_len && s[i - d + len] == s[i + len] {
-            len = len + 1usize;
-          }
-          if len >= 3usize && len > best_len {
-            best_len = len;
-            best_dist = d;
-            if len == max_len { break; }
-          }
+  usize max_len = min_usize(258usize, n - pos);
+  usize best_len = 0usize;
+  usize best_dist = 0usize;
+  if pos > 0usize && max_len >= 3usize {
+    usize d = 1usize;
+    while d <= 256usize && d <= pos {
+      if s[pos - d] == s[pos] {
+        usize len = 0usize;
+        while len < max_len && s[pos - d + len] == s[pos + len] {
+          len = len + 1usize;
         }
-        d = d + 1usize;
+        if len >= 3usize && len > best_len {
+          best_len = len;
+          best_dist = d;
+          if len == max_len { break; }
+        }
       }
+      d = d + 1usize;
     }
-    if best_len >= 3usize {
-      i32 lc = deflate_len_sym(best_len as i32);
+  }
+  return [best_len as i32, best_dist as i32];
+}
+
+fn deflate_fixed_block(w0: BitWriter, s: str, hist: str,
+                       final_bit: u64) -> BitWriter {
+  str combined = str_concat(hist, s);
+  usize start = str_len(hist);
+  usize end = str_len(combined);
+  BitWriter w = bw_put(w0, final_bit, 1);
+  w = bw_put(w, 1u64, 2); // BTYPE=01 fixed Huffman
+  usize i = start;
+  while i < end {
+    i32[2] m = lz_match(combined, i);
+    i32 best_len = m[0];
+    i32 best_dist = m[1];
+    if best_len >= 3 {
+      i32 lc = deflate_len_sym(best_len);
       w = emit_fixed_symbol(w, lc);
       i32 lextra = deflate_len_extra(lc);
       if lextra > 0 {
-        w = bw_put(w, (best_len as i32 - deflate_len_base(lc)) as u64, lextra);
+        w = bw_put(w, (best_len - deflate_len_base(lc)) as u64, lextra);
       }
-      i32 dc = deflate_dist_sym(best_dist as i32);
+      i32 dc = deflate_dist_sym(best_dist);
       w = bw_put(w, reverse_bits(dc, 5) as u64, 5);
       i32 dextra = deflate_dist_extra(dc);
       if dextra > 0 {
-        w = bw_put(w, (best_dist as i32 - deflate_dist_base(dc)) as u64, dextra);
+        w = bw_put(w, (best_dist - deflate_dist_base(dc)) as u64, dextra);
       }
-      i = i + best_len;
+      i = i + (best_len as usize);
     } else {
-      w = emit_fixed_symbol(w, s[i] as i32);
+      w = emit_fixed_symbol(w, combined[i] as i32);
       i = i + 1usize;
     }
   }
   w = emit_fixed_symbol(w, 256);
-  return bw_finish(w);
+  return w;
+}
+
+/// Encode `s` as a raw RFC 1951 DEFLATE stream (one final fixed-Huffman block).
+pub fn deflate_fixed_encode(s: str) -> str {
+  return bw_finish(deflate_fixed_block(bw_new(), s, "", 1u64));
+}
+
+fn deflate_stored_block(w0: BitWriter, s: str, final_bit: u64) -> BitWriter {
+  BitWriter w = w0;
+  usize n = str_len(s);
+  usize offset = 0usize;
+  if n == 0usize {
+    w = bw_put(w, final_bit, 1);
+    w = bw_put(w, 0u64, 2);
+    w = bw_align(w);
+    w = bw_put(w, 0u64, 16);
+    w = bw_put(w, 65535u64, 16);
+    return w;
+  }
+  while offset < n {
+    usize chunk = min_usize(65535usize, n - offset);
+    bool last = offset + chunk >= n;
+    u64 final = 0u64;
+    if last && final_bit != 0u64 { final = 1u64; }
+    w = bw_put(w, final, 1);
+    w = bw_put(w, 0u64, 2);
+    w = bw_align(w);
+    w = bw_put(w, chunk as u64, 16);
+    u64 nlen = (chunk as u64) ^ 65535u64;
+    w = bw_put(w, nlen, 16);
+    usize k = 0usize;
+    while k < chunk {
+      w = bw_put(w, s[offset + k] as u64, 8);
+      k = k + 1usize;
+    }
+    offset = offset + chunk;
+  }
+  return w;
 }
 
 struct BitReader {
@@ -563,125 +647,423 @@ fn br_align(r: BitReader) -> BitReader {
   return br_read(r, skip);
 }
 
-struct DeflateDecode {
-  data: str,
+fn zero_i32_16() -> i32[16] {
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+fn zero_i32_288() -> i32[288] {
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+fn zero_i32_320() -> i32[320] {
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+pub struct HuffTable {
+  valid: bool,
+  max_bits: i32,
+  counts: i32[16],
+  first_code: i32[16],
+  first_sym: i32[16],
+  symbols: i32[288],
+}
+
+fn huff_invalid() -> HuffTable {
+  return HuffTable(false, 0, zero_i32_16(), zero_i32_16(), zero_i32_16(),
+                   zero_i32_288());
+}
+
+fn huff_build(lens: i32[320], start: i32, count: i32, max_allowed: i32,
+              allow_empty: bool, allow_single: bool) -> HuffTable {
+  i32[16] counts = zero_i32_16();
+  i32 nonzero = 0;
+  i32 max_seen = 0;
+  i32 i = 0;
+  while i < count {
+    i32 l = lens[start + i];
+    if l < 0 || l > max_allowed { return huff_invalid(); }
+    if l > 0 {
+      counts[l] = counts[l] + 1;
+      nonzero = nonzero + 1;
+      if l > max_seen { max_seen = l; }
+    }
+    i = i + 1;
+  }
+  if nonzero == 0 {
+    if !allow_empty { return huff_invalid(); }
+    return HuffTable(true, 0, counts, zero_i32_16(), zero_i32_16(),
+                     zero_i32_288());
+  }
+  i32 left = 1;
+  i32 len = 1;
+  while len <= max_allowed {
+    left = left * 2 - counts[len];
+    if left < 0 { return huff_invalid(); }
+    len = len + 1;
+  }
+  if left > 0 {
+    if !(allow_single && nonzero == 1 && max_seen == 1) {
+      return huff_invalid();
+    }
+  }
+  i32[16] first_code = zero_i32_16();
+  i32[16] first_sym = zero_i32_16();
+  i32 code = 0;
+  i32 index = 0;
+  len = 1;
+  while len <= max_allowed {
+    code = (code + counts[len - 1]) << 1;
+    first_code[len] = code;
+    first_sym[len] = index;
+    index = index + counts[len];
+    len = len + 1;
+  }
+  i32[16] offsets = zero_i32_16();
+  len = 1;
+  while len <= max_allowed {
+    offsets[len] = first_sym[len];
+    len = len + 1;
+  }
+  i32[288] symbols = zero_i32_288();
+  i = 0;
+  while i < count {
+    i32 l = lens[start + i];
+    if l > 0 {
+      i32 slot = offsets[l];
+      symbols[slot] = i;
+      offsets[l] = slot + 1;
+    }
+    i = i + 1;
+  }
+  return HuffTable(true, max_seen, counts, first_code, first_sym, symbols);
+}
+
+fn fixed_lit_lens() -> i32[320] {
+  i32[320] lens = zero_i32_320();
+  i32 i = 0;
+  while i <= 143 { lens[i] = 8; i = i + 1; }
+  while i <= 255 { lens[i] = 9; i = i + 1; }
+  while i <= 279 { lens[i] = 7; i = i + 1; }
+  while i <= 287 { lens[i] = 8; i = i + 1; }
+  return lens;
+}
+
+fn fixed_dist_lens() -> i32[320] {
+  i32[320] lens = zero_i32_320();
+  i32 i = 0;
+  while i < 32 { lens[i] = 5; i = i + 1; }
+  return lens;
+}
+
+struct HuffDecode {
+  r: BitReader,
+  sym: i32,
   ok: bool,
 }
 
-fn deflate_decode_core(s: str) -> DeflateDecode {
+fn huff_decode(r0: BitReader, t: HuffTable) -> HuffDecode {
+  BitReader r = r0;
+  if !t.valid || t.max_bits <= 0 {
+    return HuffDecode(r, -1, false);
+  }
+  i32 code = 0;
+  i32 len = 1;
+  while len <= t.max_bits {
+    r = br_read_msb(r, 1);
+    if r.eof { return HuffDecode(r, -1, false); }
+    code = (code << 1) | (r.last as i32);
+    i32 count = t.counts[len];
+    if count > 0 {
+      i32 offset = code - t.first_code[len];
+      if offset >= 0 && offset < count {
+        i32 sym = t.symbols[t.first_sym[len] + offset];
+        return HuffDecode(r, sym, true);
+      }
+    }
+    len = len + 1;
+  }
+  return HuffDecode(r, -1, false);
+}
+
+fn history_byte(out: str, hist: str, dist: usize) -> u8 {
+  usize olen = str_len(out);
+  if dist <= olen { return out[olen - dist]; }
+  usize back = dist - olen;
+  usize hlen = str_len(hist);
+  return hist[hlen - back];
+}
+
+fn append_match(out: str, hist: str, dist: usize, count: usize) -> str {
+  str t = out;
+  usize k = 0usize;
+  while k < count {
+    t = str_concat(t, encoding::byte_to_str(history_byte(t, hist, dist)));
+    k = k + 1usize;
+  }
+  return t;
+}
+
+struct DeflateDecode {
+  data: str,
+  end: usize,
+  ok: bool,
+  error: i32,
+}
+
+fn deflate_fail(data: str, end: usize, error: i32) -> DeflateDecode {
+  return DeflateDecode(data, end, false, error);
+}
+
+struct BlockDecode {
+  r: BitReader,
+  data: str,
+  ok: bool,
+  error: i32,
+}
+
+fn decode_fixed_block(r0: BitReader, out0: str, hist: str,
+                      lit: HuffTable, dist: HuffTable) -> BlockDecode {
+  BitReader r = r0;
+  str out = out0;
+  while true {
+    HuffDecode hd = huff_decode(r, lit);
+    r = hd.r;
+    if !hd.ok {
+      if r.eof { return BlockDecode(r, out, false, COMPRESS_ERR_TRUNCATED); }
+      return BlockDecode(r, out, false, COMPRESS_ERR_MALFORMED);
+    }
+    i32 sym = hd.sym;
+    if sym < 256 {
+      out = str_concat(out, encoding::byte_to_str(sym as u8));
+    } else if sym == 256 {
+      return BlockDecode(r, out, true, COMPRESS_OK);
+    } else if sym <= 285 {
+      i32 lextra = deflate_len_extra(sym);
+      i32 length = deflate_len_base(sym);
+      if lextra > 0 {
+        r = br_read(r, lextra);
+        if r.eof { return BlockDecode(r, out, false, COMPRESS_ERR_TRUNCATED); }
+        length = length + (r.last as i32);
+      }
+      HuffDecode dh = huff_decode(r, dist);
+      r = dh.r;
+      if !dh.ok {
+        if r.eof { return BlockDecode(r, out, false, COMPRESS_ERR_TRUNCATED); }
+        return BlockDecode(r, out, false, COMPRESS_ERR_MALFORMED);
+      }
+      i32 dc = dh.sym;
+      if dc < 0 || dc > 29 { return BlockDecode(r, out, false, COMPRESS_ERR_MALFORMED); }
+      i32 dextra = deflate_dist_extra(dc);
+      i32 distance = deflate_dist_base(dc);
+      if dextra > 0 {
+        r = br_read(r, dextra);
+        if r.eof { return BlockDecode(r, out, false, COMPRESS_ERR_TRUNCATED); }
+        distance = distance + (r.last as i32);
+      }
+      usize d = distance as usize;
+      if distance <= 0 || d > str_len(out) + str_len(hist) {
+        return BlockDecode(r, out, false, COMPRESS_ERR_MALFORMED);
+      }
+      out = append_match(out, hist, d, length as usize);
+    } else {
+      return BlockDecode(r, out, false, COMPRESS_ERR_MALFORMED);
+    }
+  }
+  return BlockDecode(r, out, false, COMPRESS_ERR_MALFORMED);
+}
+
+fn code_order() -> i32[19] {
+  return [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+}
+
+struct DynHeader {
+  r: BitReader,
+  lit: HuffTable,
+  dist: HuffTable,
+  ok: bool,
+  error: i32,
+}
+
+fn read_dynamic_header(r0: BitReader) -> DynHeader {
+  BitReader r = r0;
+  HuffTable bad = huff_invalid();
+  r = br_read(r, 5);
+  if r.eof { return DynHeader(r, bad, bad, false, COMPRESS_ERR_TRUNCATED); }
+  i32 hlit = (r.last as i32) + 257;
+  r = br_read(r, 5);
+  if r.eof { return DynHeader(r, bad, bad, false, COMPRESS_ERR_TRUNCATED); }
+  i32 hdist = (r.last as i32) + 1;
+  r = br_read(r, 4);
+  if r.eof { return DynHeader(r, bad, bad, false, COMPRESS_ERR_TRUNCATED); }
+  i32 hclen = (r.last as i32) + 4;
+  if hlit > 286 || hdist > 32 {
+    return DynHeader(r, bad, bad, false, COMPRESS_ERR_MALFORMED);
+  }
+  i32[320] cl_lens = zero_i32_320();
+  i32[19] order = code_order();
+  i32 i = 0;
+  while i < hclen {
+    r = br_read(r, 3);
+    if r.eof { return DynHeader(r, bad, bad, false, COMPRESS_ERR_TRUNCATED); }
+    cl_lens[order[i]] = r.last as i32;
+    i = i + 1;
+  }
+  HuffTable cl_table = huff_build(cl_lens, 0, 19, 7, false, false);
+  if !cl_table.valid {
+    return DynHeader(r, bad, bad, false, COMPRESS_ERR_MALFORMED);
+  }
+  i32 total = hlit + hdist;
+  i32[320] lens = zero_i32_320();
+  i32 idx = 0;
+  i32 prev = 0;
+  while idx < total {
+    HuffDecode hd = huff_decode(r, cl_table);
+    r = hd.r;
+    if !hd.ok {
+      if r.eof { return DynHeader(r, bad, bad, false, COMPRESS_ERR_TRUNCATED); }
+      return DynHeader(r, bad, bad, false, COMPRESS_ERR_MALFORMED);
+    }
+    i32 sym = hd.sym;
+    if sym < 16 {
+      lens[idx] = sym;
+      prev = sym;
+      idx = idx + 1;
+    } else if sym == 16 {
+      if idx == 0 { return DynHeader(r, bad, bad, false, COMPRESS_ERR_MALFORMED); }
+      r = br_read(r, 2);
+      if r.eof { return DynHeader(r, bad, bad, false, COMPRESS_ERR_TRUNCATED); }
+      i32 rep = 3 + (r.last as i32);
+      if idx + rep > total {
+        return DynHeader(r, bad, bad, false, COMPRESS_ERR_MALFORMED);
+      }
+      i32 j = 0;
+      while j < rep {
+        lens[idx] = prev;
+        idx = idx + 1;
+        j = j + 1;
+      }
+    } else if sym == 17 {
+      r = br_read(r, 3);
+      if r.eof { return DynHeader(r, bad, bad, false, COMPRESS_ERR_TRUNCATED); }
+      i32 rep = 3 + (r.last as i32);
+      if idx + rep > total {
+        return DynHeader(r, bad, bad, false, COMPRESS_ERR_MALFORMED);
+      }
+      prev = 0;
+      i32 j = 0;
+      while j < rep {
+        lens[idx] = 0;
+        idx = idx + 1;
+        j = j + 1;
+      }
+    } else if sym == 18 {
+      r = br_read(r, 7);
+      if r.eof { return DynHeader(r, bad, bad, false, COMPRESS_ERR_TRUNCATED); }
+      i32 rep = 11 + (r.last as i32);
+      if idx + rep > total {
+        return DynHeader(r, bad, bad, false, COMPRESS_ERR_MALFORMED);
+      }
+      prev = 0;
+      i32 j = 0;
+      while j < rep {
+        lens[idx] = 0;
+        idx = idx + 1;
+        j = j + 1;
+      }
+    } else {
+      return DynHeader(r, bad, bad, false, COMPRESS_ERR_MALFORMED);
+    }
+  }
+  if lens[256] == 0 {
+    return DynHeader(r, bad, bad, false, COMPRESS_ERR_MALFORMED);
+  }
+  HuffTable lit = huff_build(lens, 0, hlit, 15, false, true);
+  if !lit.valid {
+    return DynHeader(r, bad, bad, false, COMPRESS_ERR_MALFORMED);
+  }
+  HuffTable dist = huff_build(lens, hlit, hdist, 15, true, true);
+  if !dist.valid {
+    return DynHeader(r, bad, bad, false, COMPRESS_ERR_MALFORMED);
+  }
+  return DynHeader(r, lit, dist, true, COMPRESS_OK);
+}
+
+fn decode_dynamic_block(r0: BitReader, out0: str, hist: str) -> BlockDecode {
+  DynHeader hd = read_dynamic_header(r0);
+  if !hd.ok {
+    return BlockDecode(hd.r, out0, false, hd.error);
+  }
+  return decode_fixed_block(hd.r, out0, hist, hd.lit, hd.dist);
+}
+
+fn deflate_decode_core(s: str, dict: str) -> DeflateDecode {
+  usize dlen = str_len(dict);
+  usize keep = min_usize(dlen, 32768usize);
+  str hist = text::slice(dict, dlen - keep, keep);
   BitReader r = br_new(s);
   str out = "";
+  HuffTable flit = huff_build(fixed_lit_lens(), 0, 288, 15, false, false);
+  HuffTable fdist = huff_build(fixed_dist_lens(), 0, 32, 15, false, false);
   bool done = false;
   while !done {
     r = br_read(r, 1);
-    if r.eof { return DeflateDecode(out, false); }
+    if r.eof { return deflate_fail(out, r.pos, COMPRESS_ERR_TRUNCATED); }
     u64 bfinal = r.last;
     r = br_read(r, 2);
-    if r.eof { return DeflateDecode(out, false); }
+    if r.eof { return deflate_fail(out, r.pos, COMPRESS_ERR_TRUNCATED); }
     u64 btype = r.last;
     if btype == 0u64 {
       r = br_align(r);
       r = br_read(r, 16);
-      if r.eof { return DeflateDecode(out, false); }
+      if r.eof { return deflate_fail(out, r.pos, COMPRESS_ERR_TRUNCATED); }
       i32 blen = r.last as i32;
       r = br_read(r, 16);
-      if r.eof { return DeflateDecode(out, false); }
+      if r.eof { return deflate_fail(out, r.pos, COMPRESS_ERR_TRUNCATED); }
       i32 nlen = r.last as i32;
-      if (blen ^ nlen) != 65535 { return DeflateDecode(out, false); }
+      if (blen ^ nlen) != 65535 {
+        return deflate_fail(out, r.pos, COMPRESS_ERR_MALFORMED);
+      }
       i32 k = 0;
       while k < blen {
         r = br_read(r, 8);
-        if r.eof { return DeflateDecode(out, false); }
+        if r.eof { return deflate_fail(out, r.pos, COMPRESS_ERR_TRUNCATED); }
         out = str_concat(out, encoding::byte_to_str(r.last as u8));
         k = k + 1;
       }
     } else if btype == 1u64 {
-      bool block_done = false;
-      while !block_done {
-        r = br_read_msb(r, 7);
-        if r.eof { return DeflateDecode(out, false); }
-        i32 c7 = r.last as i32;
-        i32 sym = 0;
-        if c7 <= 23 {
-          sym = 256 + c7;
-        } else if c7 >= 100 {
-          r = br_read_msb(r, 2);
-          if r.eof { return DeflateDecode(out, false); }
-          i32 c9 = (c7 << 2) | (r.last as i32);
-          if c9 < 400 || c9 > 511 { return DeflateDecode(out, false); }
-          sym = 144 + (c9 - 400);
-        } else {
-          r = br_read_msb(r, 1);
-          if r.eof { return DeflateDecode(out, false); }
-          i32 c8 = (c7 << 1) | (r.last as i32);
-          if c8 >= 48 && c8 <= 191 {
-            sym = c8 - 48;
-          } else if c8 >= 192 && c8 <= 199 {
-            sym = 280 + (c8 - 192);
-          } else {
-            return DeflateDecode(out, false);
-          }
-        }
-        if sym < 256 {
-          out = str_concat(out, encoding::byte_to_str(sym as u8));
-        } else if sym == 256 {
-          block_done = true;
-        } else if sym <= 285 {
-          i32 lextra = deflate_len_extra(sym);
-          i32 length = deflate_len_base(sym);
-          if lextra > 0 {
-            r = br_read(r, lextra);
-            if r.eof { return DeflateDecode(out, false); }
-            length = length + (r.last as i32);
-          }
-          r = br_read_msb(r, 5);
-          if r.eof { return DeflateDecode(out, false); }
-          i32 dc = r.last as i32;
-          if dc > 29 { return DeflateDecode(out, false); }
-          i32 dextra = deflate_dist_extra(dc);
-          i32 dist = deflate_dist_base(dc);
-          if dextra > 0 {
-            r = br_read(r, dextra);
-            if r.eof { return DeflateDecode(out, false); }
-            dist = dist + (r.last as i32);
-          }
-          if dist <= 0 || dist > (str_len(out) as i32) {
-            return DeflateDecode(out, false);
-          }
-          i32 k = 0;
-          while k < length {
-            usize src = str_len(out) - (dist as usize);
-            out = str_concat(out, encoding::byte_to_str(out[src]));
-            k = k + 1;
-          }
-        } else {
-          return DeflateDecode(out, false);
-        }
-      }
+      BlockDecode bd = decode_fixed_block(r, out, hist, flit, fdist);
+      if !bd.ok { return deflate_fail(bd.data, bd.r.pos, bd.error); }
+      r = bd.r;
+      out = bd.data;
+    } else if btype == 2u64 {
+      BlockDecode bd = decode_dynamic_block(r, out, hist);
+      if !bd.ok { return deflate_fail(bd.data, bd.r.pos, bd.error); }
+      r = bd.r;
+      out = bd.data;
     } else {
-      return DeflateDecode(out, false);
+      return deflate_fail(out, r.pos, COMPRESS_ERR_MALFORMED);
     }
     if bfinal == 1u64 { done = true; }
   }
-  i64 consumed = (r.pos as i64) * 8i64 - (r.nbits as i64);
-  i64 total = (str_len(s) as i64) * 8i64;
-  i64 remaining = total - consumed;
-  bool exact = remaining >= 0i64 && remaining <= 7i64;
-  return DeflateDecode(out, exact);
+  return DeflateDecode(out, r.pos, true, COMPRESS_OK);
 }
 
-/// Decode a raw DEFLATE stream (stored and fixed-Huffman blocks; dynamic
-/// blocks unsupported). Returns the decoded prefix on malformed input.
+fn deflate_raw_error(s: str, d: DeflateDecode) -> i32 {
+  if !d.ok { return d.error; }
+  if d.end != str_len(s) { return COMPRESS_ERR_TRAILING; }
+  return COMPRESS_OK;
+}
+
+/// Decode a raw DEFLATE stream (stored, fixed-Huffman and dynamic-Huffman
+/// blocks). Returns the decoded prefix on malformed input.
 pub fn deflate_fixed_decode(s: str) -> str {
-  DeflateDecode d = deflate_decode_core(s);
+  DeflateDecode d = deflate_decode_core(s, "");
   return d.data;
 }
 
-/// True when `s` is a complete raw DEFLATE stream supported by this decoder
-/// (stored/fixed blocks only, no trailing bytes).
+/// True when `s` is a complete raw DEFLATE stream (stored, fixed or dynamic
+/// blocks, no trailing bytes).
 pub fn deflate_fixed_is_valid(s: str) -> bool {
-  DeflateDecode d = deflate_decode_core(s);
-  return d.ok;
+  DeflateDecode d = deflate_decode_core(s, "");
+  return deflate_raw_error(s, d) == COMPRESS_OK;
 }
 
 /// True when `deflate_fixed_decode(deflate_fixed_encode(s)) == s`.
@@ -689,21 +1071,476 @@ pub fn deflate_fixed_roundtrips(s: str) -> bool {
   return deflate_fixed_decode(deflate_fixed_encode(s)) == s;
 }
 
-/// Compress `s` into an RFC 1950 zlib stream (0x78 0x01 header, fixed-Huffman
-/// DEFLATE payload, big-endian Adler-32 trailer).
-pub fn zlib_compress(s: str) -> str {
-  str out = encoding::byte_to_str(120u8);
-  out = str_concat(out, encoding::byte_to_str(1u8));
-  out = str_concat(out, deflate_fixed_encode(s));
-  u32 adler = hash::adler32(s);
-  out = str_concat(out, encoding::byte_to_str(((adler >> 24u32) & 255u32) as u8));
-  out = str_concat(out, encoding::byte_to_str(((adler >> 16u32) & 255u32) as u8));
-  out = str_concat(out, encoding::byte_to_str(((adler >> 8u32) & 255u32) as u8));
-  out = str_concat(out, encoding::byte_to_str((adler & 255u32) as u8));
-  return out;
+// ---- Dynamic-Huffman DEFLATE encoding -----------------------------------
+//
+// Length-limited Huffman code lengths are computed with deterministic
+// package-merge, yielding optimal weighted path lengths under the RFC 1951
+// 15-bit (literal/distance) and 7-bit (code-length) limits. Lists contain at
+// most 2*n items for n <= 288, so a 576-slot fixed array holds every level.
+
+struct PmLevel {
+  weights: u64[576],
+  origins: i32[576],
+  count: i32,
 }
 
-fn zlib_parts_valid(s: str) -> bool {
+fn zero_u64_576() -> u64[576] {
+  return [0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64,0u64];
+}
+
+fn zero_i32_576() -> i32[576] {
+  return [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0];
+}
+
+// Build package-merge list at `target` level (1 = leaves). Package origins
+// encode the first child position in the previous list as `-(pos + 1)`;
+// nonnegative origins are leaf symbol indices.
+fn pm_build_level(leaf_w: u64[576], leaf_orig: i32[576], n: i32,
+                  target: i32) -> PmLevel {
+  PmLevel prev = PmLevel(leaf_w, leaf_orig, n);
+  i32 level = 2;
+  while level <= target {
+    i32 pcount = prev.count / 2;
+    u64[576] cw = zero_u64_576();
+    i32[576] co = zero_i32_576();
+    i32 li = 0;
+    i32 pi = 0;
+    i32 ci = 0;
+    while li < n || pi < pcount {
+      bool take_pkg = false;
+      if pi < pcount {
+        u64 pw = prev.weights[pi * 2] + prev.weights[pi * 2 + 1];
+        if li >= n {
+          take_pkg = true;
+        } else if pw < leaf_w[li] {
+          take_pkg = true;
+        }
+      }
+      if take_pkg {
+        cw[ci] = prev.weights[pi * 2] + prev.weights[pi * 2 + 1];
+        co[ci] = -(pi * 2 + 1);
+        pi = pi + 1;
+      } else {
+        cw[ci] = leaf_w[li];
+        co[ci] = leaf_orig[li];
+        li = li + 1;
+      }
+      ci = ci + 1;
+    }
+    prev = PmLevel(cw, co, ci);
+    level = level + 1;
+  }
+  return prev;
+}
+
+struct TreeLengths {
+  lens: i32[288],
+  depth: i32,
+}
+
+fn package_merge_lengths(leaf_w: u64[576], leaf_orig: i32[576],
+                         n: i32, max_bits: i32) -> i32[288] {
+  i32[288] lens = zero_i32_288();
+  i32[576] sel = zero_i32_576();
+  i32 take = 2 * n - 2;
+  i32 i = 0;
+  while i < take {
+    sel[i] = 1;
+    i = i + 1;
+  }
+  i32 level = max_bits;
+  while level >= 1 {
+    PmLevel cur = pm_build_level(leaf_w, leaf_orig, n, level);
+    i32[576] next_sel = zero_i32_576();
+    i = 0;
+    while i < cur.count {
+      if sel[i] != 0 {
+        i32 o = cur.origins[i];
+        if o >= 0 {
+          lens[o] = lens[o] + 1;
+        } else {
+          i32 first = (-o) - 1;
+          next_sel[first] = 1;
+          next_sel[first + 1] = 1;
+        }
+      }
+      i = i + 1;
+    }
+    sel = next_sel;
+    level = level - 1;
+  }
+  return lens;
+}
+
+fn huffman_tree_lengths(leaf_w: u64[576], leaf_orig: i32[576],
+                        n: i32) -> TreeLengths {
+  i32[288] lens = zero_i32_288();
+  u64[576] node_w = zero_u64_576();
+  i32[576] parent = zero_i32_576();
+  i32 i = 0;
+  while i < n {
+    node_w[i] = leaf_w[i];
+    i = i + 1;
+  }
+  i32 li = 0;
+  i32 iq = 0;
+  i32 next_id = n;
+  i32 merges = n - 1;
+  i32 m = 0;
+  while m < merges {
+    i32 icount = next_id - n;
+    i32 a = -1;
+    if li < n && iq < icount {
+      if leaf_w[li] <= node_w[n + iq] {
+        a = li;
+        li = li + 1;
+      } else {
+        a = n + iq;
+        iq = iq + 1;
+      }
+    } else if li < n {
+      a = li;
+      li = li + 1;
+    } else {
+      a = n + iq;
+      iq = iq + 1;
+    }
+    i32 b = -1;
+    icount = next_id - n;
+    if li < n && iq < icount {
+      if leaf_w[li] <= node_w[n + iq] {
+        b = li;
+        li = li + 1;
+      } else {
+        b = n + iq;
+        iq = iq + 1;
+      }
+    } else if li < n {
+      b = li;
+      li = li + 1;
+    } else {
+      b = n + iq;
+      iq = iq + 1;
+    }
+    u64 wa = node_w[a];
+    u64 wb = node_w[b];
+    node_w[next_id] = wa + wb;
+    parent[a] = next_id;
+    parent[b] = next_id;
+    next_id = next_id + 1;
+    m = m + 1;
+  }
+  i32 max_depth = 0;
+  i = 0;
+  while i < n {
+    i32 d = 0;
+    i32 p = i;
+    while p != next_id - 1 {
+      p = parent[p];
+      d = d + 1;
+    }
+    lens[leaf_orig[i]] = d;
+    if d > max_depth { max_depth = d; }
+    i = i + 1;
+  }
+  return TreeLengths(lens, max_depth);
+}
+
+fn huffman_lengths(freq: i32[288], count: i32, max_bits: i32) -> i32[288] {
+  i32[288] lens = zero_i32_288();
+  i32 n = 0;
+  i32 i = 0;
+  while i < count {
+    if freq[i] > 0 { n = n + 1; }
+    i = i + 1;
+  }
+  if n == 0 {
+    lens[0] = 1;
+    lens[1] = 1;
+    return lens;
+  }
+  if n == 1 {
+    i32 only = 0;
+    i = 0;
+    while i < count {
+      if freq[i] > 0 { only = i; }
+      i = i + 1;
+    }
+    i32 other = 0;
+    if only == 0 { other = 1; }
+    lens[only] = 1;
+    lens[other] = 1;
+    return lens;
+  }
+  u64[576] leaf_w = zero_u64_576();
+  i32[576] leaf_orig = zero_i32_576();
+  i32 filled = 0;
+  i = 0;
+  while i < count {
+    if freq[i] > 0 {
+      leaf_w[filled] = freq[i] as u64;
+      leaf_orig[filled] = i;
+      filled = filled + 1;
+    }
+    i = i + 1;
+  }
+  i = 1;
+  while i < n {
+    u64 sw = leaf_w[i];
+    i32 so = leaf_orig[i];
+    i32 j = i;
+    while j > 0 && (sw < leaf_w[j - 1] ||
+                    (sw == leaf_w[j - 1] && so < leaf_orig[j - 1])) {
+      leaf_w[j] = leaf_w[j - 1];
+      leaf_orig[j] = leaf_orig[j - 1];
+      j = j - 1;
+    }
+    leaf_w[j] = sw;
+    leaf_orig[j] = so;
+    i = i + 1;
+  }
+  TreeLengths tl = huffman_tree_lengths(leaf_w, leaf_orig, n);
+  if tl.depth <= max_bits {
+    return tl.lens;
+  }
+  return package_merge_lengths(leaf_w, leaf_orig, n, max_bits);
+}
+
+fn canonical_codes(lens: i32[288], count: i32) -> i32[288] {
+  i32[288] codes = zero_i32_288();
+  i32[16] counts = zero_i32_16();
+  i32 i = 0;
+  while i < count {
+    i32 l = lens[i];
+    if l > 0 && l <= 15 { counts[l] = counts[l] + 1; }
+    i = i + 1;
+  }
+  i32[16] next = zero_i32_16();
+  i32 code = 0;
+  i32 bits = 1;
+  while bits <= 15 {
+    code = (code + counts[bits - 1]) << 1;
+    next[bits] = code;
+    bits = bits + 1;
+  }
+  i = 0;
+  while i < count {
+    i32 l = lens[i];
+    if l > 0 {
+      codes[i] = next[l];
+      next[l] = next[l] + 1;
+    }
+    i = i + 1;
+  }
+  return codes;
+}
+
+fn emit_sym(w: BitWriter, codes: i32[288], lens: i32[288], sym: i32) -> BitWriter {
+  i32 l = lens[sym];
+  if l <= 0 { return w; }
+  return bw_put_msb(w, codes[sym], l);
+}
+
+fn deflate_dynamic_block(w0: BitWriter, s: str, hist: str,
+                         final_bit: u64) -> BitWriter {
+  str combined = str_concat(hist, s);
+  usize start = str_len(hist);
+  usize end = str_len(combined);
+  i32[288] lit_freq = zero_i32_288();
+  i32[288] dist_freq = zero_i32_288();
+  usize i = start;
+  while i < end {
+    i32[2] m = lz_match(combined, i);
+    i32 best_len = m[0];
+    i32 best_dist = m[1];
+    if best_len >= 3 {
+      i32 lc = deflate_len_sym(best_len);
+      lit_freq[lc] = lit_freq[lc] + 1;
+      i32 dc = deflate_dist_sym(best_dist);
+      dist_freq[dc] = dist_freq[dc] + 1;
+      i = i + (best_len as usize);
+    } else {
+      lit_freq[combined[i] as i32] = lit_freq[combined[i] as i32] + 1;
+      i = i + 1usize;
+    }
+  }
+  lit_freq[256] = lit_freq[256] + 1;
+  i32[288] lit_lens = huffman_lengths(lit_freq, 286, 15);
+  i32[288] dist_lens = huffman_lengths(dist_freq, 30, 15);
+  i32 hlit = 286;
+  while hlit > 257 && lit_lens[hlit - 1] == 0 { hlit = hlit - 1; }
+  i32 hdist = 30;
+  while hdist > 1 && dist_lens[hdist - 1] == 0 { hdist = hdist - 1; }
+  i32 total = hlit + hdist;
+  i32[320] seq = zero_i32_320();
+  i32 j = 0;
+  while j < hlit {
+    seq[j] = lit_lens[j];
+    j = j + 1;
+  }
+  j = 0;
+  while j < hdist {
+    seq[hlit + j] = dist_lens[j];
+    j = j + 1;
+  }
+  // Run-length compress the code-length sequence with DEFLATE symbols
+  // 16 (repeat previous 3..6), 17 (zero 3..10) and 18 (zero 11..138).
+  i32[320] toks = zero_i32_320();
+  i32[320] tax = zero_i32_320();
+  i32 tcnt = 0;
+  i32 pos = 0;
+  while pos < total {
+    i32 val = seq[pos];
+    i32 run = 1;
+    while pos + run < total && seq[pos + run] == val { run = run + 1; }
+    if val == 0 {
+      i32 z = run;
+      while z >= 11 {
+        i32 take = z;
+        if take > 138 { take = 138; }
+        toks[tcnt] = 18;
+        tax[tcnt] = take - 11;
+        tcnt = tcnt + 1;
+        z = z - take;
+      }
+      while z >= 3 {
+        i32 take = z;
+        if take > 10 { take = 10; }
+        toks[tcnt] = 17;
+        tax[tcnt] = take - 3;
+        tcnt = tcnt + 1;
+        z = z - take;
+      }
+      while z > 0 {
+        toks[tcnt] = 0;
+        tax[tcnt] = 0;
+        tcnt = tcnt + 1;
+        z = z - 1;
+      }
+    } else {
+      toks[tcnt] = val;
+      tax[tcnt] = 0;
+      tcnt = tcnt + 1;
+      i32 r = run - 1;
+      while r >= 3 {
+        i32 take = r;
+        if take > 6 { take = 6; }
+        toks[tcnt] = 16;
+        tax[tcnt] = take - 3;
+        tcnt = tcnt + 1;
+        r = r - take;
+      }
+      while r > 0 {
+        toks[tcnt] = val;
+        tax[tcnt] = 0;
+        tcnt = tcnt + 1;
+        r = r - 1;
+      }
+    }
+    pos = pos + run;
+  }
+  i32[288] cl_freq = zero_i32_288();
+  j = 0;
+  while j < tcnt {
+    cl_freq[toks[j]] = cl_freq[toks[j]] + 1;
+    j = j + 1;
+  }
+  i32[288] cl_lens = huffman_lengths(cl_freq, 19, 7);
+  i32[288] cl_codes = canonical_codes(cl_lens, 19);
+  i32[19] order = code_order();
+  i32 hclen = 19;
+  while hclen > 4 && cl_lens[order[hclen - 1]] == 0 { hclen = hclen - 1; }
+  BitWriter w = bw_put(w0, final_bit, 1);
+  w = bw_put(w, 2u64, 2); // BTYPE=10 dynamic Huffman
+  w = bw_put(w, (hlit - 257) as u64, 5);
+  w = bw_put(w, (hdist - 1) as u64, 5);
+  w = bw_put(w, (hclen - 4) as u64, 4);
+  j = 0;
+  while j < hclen {
+    w = bw_put(w, cl_lens[order[j]] as u64, 3);
+    j = j + 1;
+  }
+  j = 0;
+  while j < tcnt {
+    i32 sym = toks[j];
+    w = emit_sym(w, cl_codes, cl_lens, sym);
+    if sym == 16 {
+      w = bw_put(w, tax[j] as u64, 2);
+    } else if sym == 17 {
+      w = bw_put(w, tax[j] as u64, 3);
+    } else if sym == 18 {
+      w = bw_put(w, tax[j] as u64, 7);
+    }
+    j = j + 1;
+  }
+  i32[288] lit_codes = canonical_codes(lit_lens, 286);
+  i32[288] dist_codes = canonical_codes(dist_lens, 30);
+  i = start;
+  while i < end {
+    i32[2] m = lz_match(combined, i);
+    i32 best_len = m[0];
+    i32 best_dist = m[1];
+    if best_len >= 3 {
+      i32 lc = deflate_len_sym(best_len);
+      w = emit_sym(w, lit_codes, lit_lens, lc);
+      i32 lextra = deflate_len_extra(lc);
+      if lextra > 0 {
+        w = bw_put(w, (best_len - deflate_len_base(lc)) as u64, lextra);
+      }
+      i32 dc = deflate_dist_sym(best_dist);
+      w = emit_sym(w, dist_codes, dist_lens, dc);
+      i32 dextra = deflate_dist_extra(dc);
+      if dextra > 0 {
+        w = bw_put(w, (best_dist - deflate_dist_base(dc)) as u64, dextra);
+      }
+      i = i + (best_len as usize);
+    } else {
+      w = emit_sym(w, lit_codes, lit_lens, combined[i] as i32);
+      i = i + 1usize;
+    }
+  }
+  w = emit_sym(w, lit_codes, lit_lens, 256);
+  return w;
+}
+
+/// Encode `s` as a raw RFC 1951 DEFLATE stream with one final dynamic-Huffman
+/// block (BTYPE=10). Code lengths are optimal package-merge lengths under the
+/// RFC 1951 bit limits, with deterministic canonical codes and RLE code-length
+/// transport.
+pub fn deflate_dynamic_encode(s: str) -> str {
+  return bw_finish(deflate_dynamic_block(bw_new(), s, "", 1u64));
+}
+
+fn deflate_best_block(w0: BitWriter, s: str, hist: str,
+                      final_bit: u64) -> BitWriter {
+  BitWriter wf = deflate_fixed_block(w0, s, hist, final_bit);
+  BitWriter wd = deflate_dynamic_block(w0, s, hist, final_bit);
+  BitWriter ws = deflate_stored_block(w0, s, final_bit);
+  i64 bf = bw_bits(wf);
+  i64 bd = bw_bits(wd);
+  i64 bs = bw_bits(ws);
+  if bd <= bf && bd <= bs { return wd; }
+  if bf <= bs { return wf; }
+  return ws;
+}
+
+/// Encode `s` as a raw RFC 1951 DEFLATE stream, selecting the smallest of a
+/// stored, fixed-Huffman or dynamic-Huffman final block (ties prefer dynamic,
+/// then fixed, then stored).
+pub fn deflate_encode(s: str) -> str {
+  return bw_finish(deflate_best_block(bw_new(), s, "", 1u64));
+}
+
+// ---- RFC 1950 zlib framing ----------------------------------------------
+
+fn write_u32_be(out: str, v: u32) -> str {
+  str t = str_concat(out, encoding::byte_to_str(((v >> 24u32) & 255u32) as u8));
+  t = str_concat(t, encoding::byte_to_str(((v >> 16u32) & 255u32) as u8));
+  t = str_concat(t, encoding::byte_to_str(((v >> 8u32) & 255u32) as u8));
+  return str_concat(t, encoding::byte_to_str((v & 255u32) as u8));
+}
+
+fn zlib_header_ok(s: str) -> bool {
   usize n = str_len(s);
   if n < 6usize { return false; }
   u8 cmf = s[0];
@@ -712,41 +1549,4318 @@ fn zlib_parts_valid(s: str) -> bool {
   if (cmf >> 4) > 7u8 { return false; }
   i32 header = (cmf as i32) * 256 + (flg as i32);
   if (header % 31) != 0 { return false; }
-  if (flg & 32u8) != 0u8 { return false; } // preset dictionary unsupported
   return true;
 }
 
-/// Decompress an RFC 1950 zlib stream produced by `zlib_compress` or any
-/// stored/fixed DEFLATE producer. Returns "" for invalid input/checksum.
-pub fn zlib_decompress(s: str) -> str {
-  if !zlib_parts_valid(s) { return ""; }
+fn zlib_decode_core(s: str, dict: str, expect_dict: bool) -> DeflateDecode {
   usize n = str_len(s);
-  str payload = text::slice(s, 2usize, n - 6usize);
-  DeflateDecode d = deflate_decode_core(payload);
-  if !d.ok { return ""; }
+  if n < 6usize { return deflate_fail("", 0usize, COMPRESS_ERR_TRUNCATED); }
+  if !zlib_header_ok(s) { return deflate_fail("", 0usize, COMPRESS_ERR_MALFORMED); }
+  u8 flg = s[1];
+  bool has_dict = (flg & 32u8) != 0u8;
+  usize hdr = 2usize;
+  if has_dict {
+    if !expect_dict { return deflate_fail("", hdr, COMPRESS_ERR_DICTIONARY); }
+    if n < 10usize { return deflate_fail("", hdr, COMPRESS_ERR_TRUNCATED); }
+    u32 want = ((s[2] as u32) << 24u32) | ((s[3] as u32) << 16u32) |
+               ((s[4] as u32) << 8u32) | (s[5] as u32);
+    if hash::adler32(dict) != want {
+      return deflate_fail("", hdr, COMPRESS_ERR_DICTIONARY);
+    }
+    hdr = 6usize;
+  } else if expect_dict {
+    return deflate_fail("", hdr, COMPRESS_ERR_DICTIONARY);
+  }
+  if n < hdr + 4usize { return deflate_fail("", hdr, COMPRESS_ERR_TRUNCATED); }
+  str payload = text::slice(s, hdr, n - hdr - 4usize);
+  DeflateDecode d = deflate_decode_core(payload, dict);
+  if !d.ok { return d; }
+  if d.end != str_len(payload) {
+    return deflate_fail(d.data, d.end, COMPRESS_ERR_TRAILING);
+  }
   u32 want = ((s[n - 4usize] as u32) << 24u32) |
              ((s[n - 3usize] as u32) << 16u32) |
              ((s[n - 2usize] as u32) << 8u32) |
              (s[n - 1usize] as u32);
-  if hash::adler32(d.data) != want { return ""; }
+  if hash::adler32(d.data) != want {
+    return deflate_fail(d.data, n, COMPRESS_ERR_CHECKSUM);
+  }
+  return DeflateDecode(d.data, n, true, COMPRESS_OK);
+}
+
+/// Compress `s` into an RFC 1950 zlib stream (0x78 0x01 header, adaptive
+/// stored/fixed/dynamic DEFLATE payload, big-endian Adler-32 trailer).
+pub fn zlib_compress(s: str) -> str {
+  str out = encoding::byte_to_str(120u8);
+  out = str_concat(out, encoding::byte_to_str(1u8));
+  out = str_concat(out, deflate_encode(s));
+  return write_u32_be(out, hash::adler32(s));
+}
+
+/// Compress `s` into an RFC 1950 zlib stream using preset dictionary `dict`
+/// (header 0x78 0x20, big-endian Adler-32 dictionary id, adaptive
+/// stored/fixed/dynamic DEFLATE that may reference the last 256 bytes of
+/// `dict`, Adler-32 of `s`).
+pub fn zlib_compress_dict(s: str, dict: str) -> str {
+  str out = encoding::byte_to_str(120u8);
+  out = str_concat(out, encoding::byte_to_str(32u8));
+  out = write_u32_be(out, hash::adler32(dict));
+  usize dlen = str_len(dict);
+  usize keep = min_usize(dlen, 256usize);
+  str hist = text::slice(dict, dlen - keep, keep);
+  out = str_concat(out, bw_finish(deflate_best_block(bw_new(), s, hist, 1u64)));
+  return write_u32_be(out, hash::adler32(s));
+}
+
+/// Decompress an RFC 1950 zlib stream (stored, fixed or dynamic DEFLATE).
+/// Returns "" for invalid input, missing dictionary or checksum mismatch.
+pub fn zlib_decompress(s: str) -> str {
+  DeflateDecode d = zlib_decode_core(s, "", false);
+  if !d.ok { return ""; }
   return d.data;
 }
 
 /// True when `s` is a valid zlib stream with a matching Adler-32 checksum.
 pub fn zlib_is_valid(s: str) -> bool {
-  if !zlib_parts_valid(s) { return false; }
-  usize n = str_len(s);
-  str payload = text::slice(s, 2usize, n - 6usize);
-  DeflateDecode d = deflate_decode_core(payload);
-  if !d.ok { return false; }
-  u32 want = ((s[n - 4usize] as u32) << 24u32) |
-             ((s[n - 3usize] as u32) << 16u32) |
-             ((s[n - 2usize] as u32) << 8u32) |
-             (s[n - 1usize] as u32);
-  return hash::adler32(d.data) == want;
+  DeflateDecode d = zlib_decode_core(s, "", false);
+  return d.ok;
+}
+
+/// Decompress a zlib stream that declares preset dictionary `dict`.
+pub fn zlib_decompress_dict(s: str, dict: str) -> str {
+  DeflateDecode d = zlib_decode_core(s, dict, true);
+  if !d.ok { return ""; }
+  return d.data;
+}
+
+/// True when `s` is a valid zlib stream for preset dictionary `dict`.
+pub fn zlib_is_valid_dict(s: str, dict: str) -> bool {
+  DeflateDecode d = zlib_decode_core(s, dict, true);
+  return d.ok;
 }
 
 /// True when `zlib_decompress(zlib_compress(s)) == s`.
 pub fn zlib_roundtrips(s: str) -> bool {
   return zlib_decompress(zlib_compress(s)) == s;
+}
+
+// ---- RFC 1952 gzip framing (single or concatenated members) -------------
+
+fn u32_le_bytes(v: u32) -> str {
+  str out = encoding::byte_to_str((v & 255u32) as u8);
+  out = str_concat(out, encoding::byte_to_str(((v >> 8u32) & 255u32) as u8));
+  out = str_concat(out, encoding::byte_to_str(((v >> 16u32) & 255u32) as u8));
+  return str_concat(out, encoding::byte_to_str(((v >> 24u32) & 255u32) as u8));
+}
+
+fn read_u32_le(s: str, pos: usize) -> u32 {
+  return (s[pos] as u32) |
+         ((s[pos + 1usize] as u32) << 8u32) |
+         ((s[pos + 2usize] as u32) << 16u32) |
+         ((s[pos + 3usize] as u32) << 24u32);
+}
+
+// Parse an RFC 1952 gzip header starting at `start`; returns absolute payload
+// offset or -1 when malformed/truncated/reserved/flags or FHCRC mismatch.
+fn gzip_header_len_at(s: str, start: usize) -> i32 {
+  usize n = str_len(s);
+  if start + 10usize > n { return -1; }
+  if s[start] != 31u8 || s[start + 1usize] != 139u8 ||
+     s[start + 2usize] != 8u8 {
+    return -1;
+  }
+  u8 flg = s[start + 3usize];
+  if (flg & 224u8) != 0u8 { return -1; }
+  usize pos = start + 10usize;
+  if (flg & 4u8) != 0u8 {
+    if pos + 2usize > n { return -1; }
+    usize xlen = (s[pos] as usize) + ((s[pos + 1usize] as usize) * 256usize);
+    pos = pos + 2usize;
+    if pos + xlen > n { return -1; }
+    pos = pos + xlen;
+  }
+  if (flg & 8u8) != 0u8 {
+    bool found = false;
+    while pos < n {
+      if s[pos] == 0u8 {
+        pos = pos + 1usize;
+        found = true;
+        break;
+      }
+      pos = pos + 1usize;
+    }
+    if !found { return -1; }
+  }
+  if (flg & 16u8) != 0u8 {
+    bool found = false;
+    while pos < n {
+      if s[pos] == 0u8 {
+        pos = pos + 1usize;
+        found = true;
+        break;
+      }
+      pos = pos + 1usize;
+    }
+    if !found { return -1; }
+  }
+  if (flg & 2u8) != 0u8 {
+    if pos + 2usize > n { return -1; }
+    u32 crc = hash::crc32(text::substr(s, start, pos));
+    u32 want = (s[pos] as u32) + ((s[pos + 1usize] as u32) << 8u32);
+    if (crc & 65535u32) != want { return -1; }
+    pos = pos + 2usize;
+  }
+  return pos as i32;
+}
+
+struct GzipDecode {
+  data: str,
+  ok: bool,
+  error: i32,
+}
+
+fn gzip_decode_core(s: str) -> GzipDecode {
+  usize n = str_len(s);
+  if n < 18usize { return GzipDecode("", false, COMPRESS_ERR_TRUNCATED); }
+  usize pos = 0usize;
+  str out = "";
+  while pos < n {
+    i32 hl = gzip_header_len_at(s, pos);
+    if hl < 0 { return GzipDecode("", false, COMPRESS_ERR_MALFORMED); }
+    usize h = hl as usize;
+    if h + 8usize > n { return GzipDecode("", false, COMPRESS_ERR_TRUNCATED); }
+    str payload = text::slice(s, h, n - h);
+    DeflateDecode d = deflate_decode_core(payload, "");
+    if !d.ok { return GzipDecode("", false, d.error); }
+    usize member_end = h + d.end;
+    if member_end + 8usize > n {
+      return GzipDecode("", false, COMPRESS_ERR_TRUNCATED);
+    }
+    u32 want_crc = read_u32_le(s, member_end);
+    u32 want_size = read_u32_le(s, member_end + 4usize);
+    if hash::crc32(d.data) != want_crc {
+      return GzipDecode("", false, COMPRESS_ERR_CHECKSUM);
+    }
+    u32 size = (((str_len(d.data) as u64) & 4294967295u64)) as u32;
+    if size != want_size {
+      return GzipDecode("", false, COMPRESS_ERR_CHECKSUM);
+    }
+    out = str_concat(out, d.data);
+    pos = member_end + 8usize;
+  }
+  if pos == 0usize { return GzipDecode("", false, COMPRESS_ERR_TRUNCATED); }
+  return GzipDecode(out, true, COMPRESS_OK);
+}
+
+/// Compress `s` into a single-member RFC 1952 gzip stream: fixed 10-byte
+/// header (mtime 0, OS 255), adaptive stored/fixed/dynamic DEFLATE payload,
+/// little-endian CRC-32 and ISIZE trailer.
+pub fn gzip_compress(s: str) -> str {
+  return gzip_append_member("", deflate_encode(s), s);
+}
+
+/// Decompress a single-member or concatenated RFC 1952 gzip stream (stored,
+/// fixed or dynamic DEFLATE payload, optional header fields, matching CRC-32
+/// and ISIZE per member). Returns `""` on malformed input, trailing garbage
+/// or checksum mismatch; use `gzip_is_valid` to distinguish failures.
+pub fn gzip_decompress(s: str) -> str {
+  GzipDecode d = gzip_decode_core(s);
+  if !d.ok { return ""; }
+  return d.data;
+}
+
+/// True when `s` is a complete gzip stream (one or more concatenated members)
+/// with valid headers, DEFLATE payloads, CRC-32 and ISIZE trailers.
+pub fn gzip_is_valid(s: str) -> bool {
+  GzipDecode d = gzip_decode_core(s);
+  return d.ok;
+}
+
+/// Decompress a gzip stream and report an explicit status code
+/// (`COMPRESS_OK` or a `COMPRESS_ERR_*` constant).
+pub fn gzip_decompress_checked(s: str) -> CompressResult {
+  GzipDecode d = gzip_decode_core(s);
+  return CompressResult(d.data, d.ok, d.error);
+}
+
+/// Decompress a zlib stream and report an explicit status code
+/// (`COMPRESS_OK` or a `COMPRESS_ERR_*` constant).
+pub fn zlib_decompress_checked(s: str) -> CompressResult {
+  DeflateDecode d = zlib_decode_core(s, "", false);
+  return CompressResult(d.data, d.ok, d.error);
+}
+
+/// Decompress a zlib stream with preset dictionary and report status code.
+pub fn zlib_decompress_dict_checked(s: str, dict: str) -> CompressResult {
+  DeflateDecode d = zlib_decode_core(s, dict, true);
+  return CompressResult(d.data, d.ok, d.error);
+}
+
+/// True when `gzip_decompress(gzip_compress(s)) == s` with valid framing.
+pub fn gzip_roundtrips(s: str) -> bool {
+  GzipDecode d = gzip_decode_core(gzip_compress(s));
+  return d.ok && d.data == s;
+}
+
+/// Compute a gzip member with standard header over precomputed DEFLATE and
+/// trailer checksum fields; used by streaming states and concatenation tests.
+fn gzip_append_member(out: str, payload: str, raw: str) -> str {
+  str t = str_concat(out, encoding::byte_to_str(31u8));
+  t = str_concat(t, encoding::byte_to_str(139u8));
+  t = str_concat(t, encoding::byte_to_str(8u8));
+  t = str_concat(t, encoding::byte_to_str(0u8));
+  t = str_concat(t, u32_le_bytes(0u32));
+  t = str_concat(t, encoding::byte_to_str(0u8));
+  t = str_concat(t, encoding::byte_to_str(255u8));
+  t = str_concat(t, payload);
+  t = str_concat(t, u32_le_bytes(hash::crc32(raw)));
+  u32 isize = (((str_len(raw) as u64) & 4294967295u64)) as u32;
+  return str_concat(t, u32_le_bytes(isize));
+}
+
+/// Compress `s` as a gzip stream with dynamic-Huffman DEFLATE payload.
+pub fn gzip_compress_dynamic(s: str) -> str {
+  return gzip_append_member("", deflate_dynamic_encode(s), s);
+}
+
+/// Compress `s` as a zlib stream with dynamic-Huffman DEFLATE payload.
+pub fn zlib_compress_dynamic(s: str) -> str {
+  str out = encoding::byte_to_str(120u8);
+  out = str_concat(out, encoding::byte_to_str(1u8));
+  out = str_concat(out, deflate_dynamic_encode(s));
+  return write_u32_be(out, hash::adler32(s));
+}
+
+// ---- Incremental compression/decompression states -----------------------
+
+fn emit_empty_final_block(w0: BitWriter) -> BitWriter {
+  BitWriter w = bw_put(w0, 1u64, 1); // BFINAL
+  w = bw_put(w, 1u64, 2); // BTYPE=01 fixed Huffman
+  return emit_fixed_symbol(w, 256);
+}
+
+fn keep_history(hist: str, data: str) -> str {
+  str combined = str_concat(hist, data);
+  usize n = str_len(combined);
+  usize keep = min_usize(n, 256usize);
+  return text::slice(combined, n - keep, keep);
+}
+
+/// Incremental zlib compressor state with online block output. `update`
+/// immediately emits one non-final stored/fixed/dynamic block (the smallest
+/// for that chunk with the retained 256-byte LZ77 history) into the stream
+/// bit buffer; `output` exposes the complete bytes produced so far and `final`
+/// appends an empty final block plus the Adler-32 trailer and returns the
+/// complete zlib stream. Output is deterministic for a given chunk sequence.
+pub struct ZlibEncoder {
+  out: str,
+  buf: u64,
+  nbits: i32,
+  hist: str,
+  adler: u64,
+  has_dict: bool,
+}
+
+/// Fresh zlib compressor state without a preset dictionary.
+pub fn zlib_encoder_init() -> ZlibEncoder {
+  str out = encoding::byte_to_str(120u8);
+  out = str_concat(out, encoding::byte_to_str(1u8));
+  return ZlibEncoder(out, 0u64, 0, "", hash::adler32_init(), false);
+}
+
+/// Fresh zlib compressor state with preset dictionary `dict`.
+pub fn zlib_encoder_init_dict(dict: str) -> ZlibEncoder {
+  str out = encoding::byte_to_str(120u8);
+  out = str_concat(out, encoding::byte_to_str(32u8));
+  out = str_concat(out, write_u32_be("", hash::adler32(dict)));
+  usize dlen = str_len(dict);
+  usize keep = min_usize(dlen, 256usize);
+  str hist = text::slice(dict, dlen - keep, keep);
+  return ZlibEncoder(out, 0u64, 0, hist, hash::adler32_init(), true);
+}
+
+/// Feed one input chunk into a zlib compressor state, emitting a non-final
+/// block into the pending stream.
+pub fn zlib_encoder_update(enc: ZlibEncoder, data: str) -> ZlibEncoder {
+  if str_len(data) == 0usize { return enc; }
+  BitWriter w0 = BitWriter(enc.out, enc.buf, enc.nbits);
+  BitWriter w = deflate_best_block(w0, data, enc.hist, 0u64);
+  return ZlibEncoder(w.out, w.buf, w.nbits, keep_history(enc.hist, data),
+                     hash::adler32_update(enc.adler, data), enc.has_dict);
+}
+
+/// Complete bytes emitted so far by a zlib compressor state (a prefix of the
+/// final stream; the last partially filled bit byte is withheld until more
+/// bits arrive or finalization).
+pub fn zlib_encoder_output(enc: ZlibEncoder) -> str {
+  return enc.out;
+}
+
+/// Finalize a zlib compressor state, returning the complete zlib stream.
+pub fn zlib_encoder_final(enc: ZlibEncoder) -> str {
+  BitWriter w0 = BitWriter(enc.out, enc.buf, enc.nbits);
+  BitWriter w = emit_empty_final_block(w0);
+  return write_u32_be(bw_finish(w), hash::adler32_final(enc.adler));
+}
+
+// ---- Incremental raw DEFLATE decoder (shared by zlib/gzip states) --------
+//
+// Resumable byte/bit-level state machine. It retains the partial bit buffer,
+// active Huffman tables, stored-block remaining count, decoded output and the
+// dictionary history across update calls, so output is emitted as soon as
+// complete literals/matches are decoded even when compressed chunks split
+// anywhere (inside headers, Huffman codes, extra bits or stored blocks).
+
+const INFL_HEADER: i32 = 0;
+const INFL_STORED_HDR: i32 = 1;
+const INFL_FIXED: i32 = 2;
+const INFL_DYN_HDR: i32 = 3;
+const INFL_DYN: i32 = 4;
+const INFL_STORED_DATA: i32 = 5;
+const INFL_DONE: i32 = 6;
+const INFL_ERROR: i32 = 7;
+
+pub struct InflateState {
+  input: str,
+  pos: usize,
+  bit_buf: u64,
+  bit_nbits: i32,
+  phase: i32,
+  bfinal: u64,
+  stored_rem: usize,
+  lit: HuffTable,
+  dist: HuffTable,
+  dict_hist: str,
+  out: str,
+  error: i32,
+}
+
+fn inflate_new(input: str, start: usize, dict_hist: str) -> InflateState {
+  HuffTable bad = huff_invalid();
+  return InflateState(input, start, 0u64, 0, INFL_HEADER, 0u64, 0usize,
+                      bad, bad, dict_hist, "", COMPRESS_OK);
+}
+
+fn inflate_reader(st: view InflateState) -> BitReader {
+  return BitReader((*st).input, (*st).pos, (*st).bit_buf,
+                   (*st).bit_nbits, 0u64, false);
+}
+
+fn inflate_commit(st: view mut InflateState, r: BitReader) {
+  (*st).pos = r.pos;
+  (*st).bit_buf = r.buf;
+  (*st).bit_nbits = r.nbits;
+}
+
+fn inflate_slice_fast(s: str, start: usize, count: usize) -> str {
+  if count <= 64usize { return text::slice(s, start, count); }
+  usize half = count / 2usize;
+  str left = inflate_slice_fast(s, start, half);
+  str right = inflate_slice_fast(s, start + half, count - half);
+  return str_concat(left, right);
+}
+
+fn inflate_fail(st: view mut InflateState, code: i32) {
+  (*st).phase = INFL_ERROR;
+  (*st).error = code;
+}
+
+fn inflate_step(st: view mut InflateState) {
+  bool blocked = false;
+  while !blocked {
+    i32 phase = (*st).phase;
+    if phase == INFL_DONE || phase == INFL_ERROR { return; }
+    if phase == INFL_HEADER {
+      BitReader r = inflate_reader(st);
+      r = br_read(r, 1);
+      if r.eof { return; }
+      u64 bfinal = r.last;
+      r = br_read(r, 2);
+      if r.eof { return; }
+      u64 btype = r.last;
+      if btype == 0u64 {
+        inflate_commit(st, r);
+        (*st).bfinal = bfinal;
+        (*st).phase = INFL_STORED_HDR;
+      } else if btype == 1u64 {
+        inflate_commit(st, r);
+        (*st).bfinal = bfinal;
+        (*st).lit = huff_build(fixed_lit_lens(), 0, 288, 15, false, false);
+        (*st).dist = huff_build(fixed_dist_lens(), 0, 32, 15, false, false);
+        (*st).phase = INFL_FIXED;
+      } else if btype == 2u64 {
+        inflate_commit(st, r);
+        (*st).bfinal = bfinal;
+        (*st).phase = INFL_DYN_HDR;
+      } else {
+        inflate_fail(st, COMPRESS_ERR_MALFORMED);
+        return;
+      }
+    } else if phase == INFL_STORED_HDR {
+      BitReader r = inflate_reader(st);
+      r = br_align(r);
+      r = br_read(r, 16);
+      if r.eof { return; }
+      i32 blen = r.last as i32;
+      r = br_read(r, 16);
+      if r.eof { return; }
+      i32 nlen = r.last as i32;
+      if (blen ^ nlen) != 65535 {
+        inflate_fail(st, COMPRESS_ERR_MALFORMED);
+        return;
+      }
+      inflate_commit(st, r);
+      (*st).stored_rem = blen as usize;
+      (*st).phase = INFL_STORED_DATA;
+    } else if phase == INFL_STORED_DATA {
+      usize avail = str_len((*st).input) - (*st).pos;
+      if avail == 0usize { return; }
+      usize take = (*st).stored_rem;
+      if avail < take { take = avail; }
+      str piece = inflate_slice_fast((*st).input, (*st).pos, take);
+      (*st).out = str_concat((*st).out, piece);
+      (*st).pos = (*st).pos + take;
+      (*st).stored_rem = (*st).stored_rem - take;
+      if (*st).stored_rem == 0usize {
+        if (*st).bfinal == 1u64 {
+          (*st).phase = INFL_DONE;
+          (*st).bit_buf = 0u64;
+          (*st).bit_nbits = 0;
+        } else {
+          (*st).phase = INFL_HEADER;
+        }
+      }
+    } else if phase == INFL_DYN_HDR {
+      BitReader r = inflate_reader(st);
+      DynHeader hd = read_dynamic_header(r);
+      if !hd.ok {
+        if hd.error == COMPRESS_ERR_TRUNCATED { return; }
+        inflate_fail(st, hd.error);
+        return;
+      }
+      inflate_commit(st, hd.r);
+      (*st).lit = hd.lit;
+      (*st).dist = hd.dist;
+      (*st).phase = INFL_DYN;
+    } else if phase == INFL_FIXED || phase == INFL_DYN {
+      bool block_done = false;
+      bool need_more = false;
+      while !block_done && !need_more {
+        BitReader r = inflate_reader(st);
+        HuffDecode hd = huff_decode(r, (*st).lit);
+        if !hd.ok {
+          if hd.r.eof { need_more = true; }
+          else { inflate_fail(st, COMPRESS_ERR_MALFORMED); return; }
+        } else {
+          r = hd.r;
+          i32 sym = hd.sym;
+          if sym < 256 {
+            inflate_commit(st, r);
+            (*st).out = str_concat((*st).out,
+                                   encoding::byte_to_str(sym as u8));
+          } else if sym == 256 {
+            if (*st).bfinal == 1u64 {
+              inflate_commit(st, r);
+              (*st).phase = INFL_DONE;
+              (*st).bit_buf = 0u64;
+              (*st).bit_nbits = 0;
+            } else {
+              inflate_commit(st, r);
+              (*st).phase = INFL_HEADER;
+            }
+            block_done = true;
+          } else if sym <= 285 {
+            i32 lextra = deflate_len_extra(sym);
+            i32 length = deflate_len_base(sym);
+            if lextra > 0 {
+              r = br_read(r, lextra);
+              if r.eof { need_more = true; }
+              else { length = length + (r.last as i32); }
+            }
+            if !need_more {
+              HuffDecode dh = huff_decode(r, (*st).dist);
+              if !dh.ok {
+                if dh.r.eof { need_more = true; }
+                else { inflate_fail(st, COMPRESS_ERR_MALFORMED); return; }
+              } else {
+                r = dh.r;
+                i32 dc = dh.sym;
+                if dc < 0 || dc > 29 {
+                  inflate_fail(st, COMPRESS_ERR_MALFORMED);
+                  return;
+                }
+                i32 dextra = deflate_dist_extra(dc);
+                i32 distance = deflate_dist_base(dc);
+                if dextra > 0 {
+                  r = br_read(r, dextra);
+                  if r.eof { need_more = true; }
+                  else { distance = distance + (r.last as i32); }
+                }
+                if !need_more {
+                  usize d = distance as usize;
+                  if distance <= 0 ||
+                     d > str_len((*st).out) + str_len((*st).dict_hist) {
+                    inflate_fail(st, COMPRESS_ERR_MALFORMED);
+                    return;
+                  }
+                  inflate_commit(st, r);
+                  (*st).out = append_match((*st).out, (*st).dict_hist, d,
+                                           length as usize);
+                }
+              }
+            }
+          } else {
+            inflate_fail(st, COMPRESS_ERR_MALFORMED);
+            return;
+          }
+        }
+      }
+      if need_more { return; }
+    } else {
+      inflate_fail(st, COMPRESS_ERR_MALFORMED);
+      return;
+    }
+  }
+}
+
+fn inflate_step_copy(st0: InflateState) -> InflateState {
+  InflateState st = st0;
+  inflate_step(&mut st);
+  return st;
+}
+
+fn zlib_header_prefix_ok(s: str) -> bool {
+  if str_len(s) < 2usize { return false; }
+  u8 cmf = s[0];
+  u8 flg = s[1];
+  if (cmf & 15u8) != 8u8 { return false; }
+  if (cmf >> 4) > 7u8 { return false; }
+  i32 header = (cmf as i32) * 256 + (flg as i32);
+  return (header % 31) == 0;
+}
+
+/// Incremental zlib decompressor state. `update` consumes only the newly
+/// supplied compressed bytes, retains partial bit/Huffman/block state and the
+/// decoded history, and emits decoded output as soon as tokens are complete.
+/// `zlib_decoder_output` exposes the decoded prefix before finalization;
+/// `final`/`finish` validate the Adler-32 trailer and reject truncation,
+/// checksum mismatch, dictionaries and trailing bytes.
+pub struct ZlibDecoder {
+  input: str,
+  dict: str,
+  has_dict: bool,
+  phase: i32,
+  error: i32,
+  infl: InflateState,
+}
+
+/// Fresh zlib decompressor state without a preset dictionary.
+pub fn zlib_decoder_init() -> ZlibDecoder {
+  return ZlibDecoder("", "", false, 0, COMPRESS_OK,
+                     inflate_new("", 0usize, ""));
+}
+
+/// Fresh zlib decompressor state expecting preset dictionary `dict`.
+pub fn zlib_decoder_init_dict(dict: str) -> ZlibDecoder {
+  usize dlen = str_len(dict);
+  usize keep = min_usize(dlen, 32768usize);
+  str hist = text::slice(dict, dlen - keep, keep);
+  return ZlibDecoder("", dict, true, 0, COMPRESS_OK, inflate_new("", 0usize, hist));
+}
+
+/// Feed one compressed chunk into a zlib decompressor state and decode as
+/// much output as the available bytes allow. Output is available immediately
+/// from `zlib_decoder_output`.
+pub fn zlib_decoder_update(dec: ZlibDecoder, data: str) -> ZlibDecoder {
+  ZlibDecoder out = dec;
+  if out.phase == 3 {
+    if str_len(data) > 0usize {
+      out.phase = 4;
+      out.error = COMPRESS_ERR_TRAILING;
+    }
+    return out;
+  }
+  if out.phase == 4 { return out; }
+  if str_len(data) > 0usize {
+    out.input = str_concat(out.input, data);
+  }
+  usize n = str_len(out.input);
+  if out.phase == 0 {
+    if n < 2usize { return out; }
+    if !zlib_header_prefix_ok(out.input) {
+      out.phase = 4;
+      out.error = COMPRESS_ERR_MALFORMED;
+      return out;
+    }
+    u8 flg = out.input[1];
+    bool has_dict = (flg & 32u8) != 0u8;
+    usize hdr = 2usize;
+    if has_dict {
+      if !out.has_dict {
+        out.phase = 4;
+        out.error = COMPRESS_ERR_DICTIONARY;
+        return out;
+      }
+      if n < 6usize { return out; }
+      u32 want = ((out.input[2] as u32) << 24u32) |
+                 ((out.input[3] as u32) << 16u32) |
+                 ((out.input[4] as u32) << 8u32) |
+                 (out.input[5] as u32);
+      if hash::adler32(out.dict) != want {
+        out.phase = 4;
+        out.error = COMPRESS_ERR_DICTIONARY;
+        return out;
+      }
+      hdr = 6usize;
+    } else if out.has_dict {
+      out.phase = 4;
+      out.error = COMPRESS_ERR_DICTIONARY;
+      return out;
+    }
+    usize dlen = str_len(out.dict);
+    usize keep = min_usize(dlen, 32768usize);
+    str hist = text::slice(out.dict, dlen - keep, keep);
+    out.infl = inflate_new(out.input, hdr, hist);
+    out.phase = 1;
+  }
+  if out.phase == 1 {
+    out.infl.input = out.input;
+    out.infl = inflate_step_copy(out.infl);
+    if out.infl.phase == INFL_ERROR {
+      out.phase = 4;
+      out.error = out.infl.error;
+      return out;
+    }
+    if out.infl.phase != INFL_DONE {
+      return out;
+    }
+    out.phase = 2;
+  }
+  if out.phase == 2 {
+    usize p = out.infl.pos;
+    if n < p + 4usize { return out; }
+    u32 want = ((out.input[p] as u32) << 24u32) |
+               ((out.input[p + 1usize] as u32) << 16u32) |
+               ((out.input[p + 2usize] as u32) << 8u32) |
+               (out.input[p + 3usize] as u32);
+    if hash::adler32(out.infl.out) != want {
+      out.phase = 4;
+      out.error = COMPRESS_ERR_CHECKSUM;
+      return out;
+    }
+    out.phase = 3;
+    if n > p + 4usize {
+      out.phase = 4;
+      out.error = COMPRESS_ERR_TRAILING;
+    }
+  }
+  return out;
+}
+
+/// Decoded bytes available so far from a streaming zlib decompressor (a
+/// deterministic prefix of the final output; emitted as chunks decode).
+pub fn zlib_decoder_output(dec: ZlibDecoder) -> str {
+  return dec.infl.out;
+}
+
+/// Explicit streaming error status (`COMPRESS_OK` until a failure is seen).
+pub fn zlib_decoder_error(dec: ZlibDecoder) -> i32 {
+  if dec.phase == 4 { return dec.error; }
+  return COMPRESS_OK;
+}
+
+fn zlib_decoder_result(dec: ZlibDecoder) -> CompressResult {
+  if dec.phase == 3 {
+    return CompressResult(dec.infl.out, true, COMPRESS_OK);
+  }
+  if dec.phase == 4 {
+    return CompressResult(dec.infl.out, false, dec.error);
+  }
+  return CompressResult(dec.infl.out, false, COMPRESS_ERR_TRUNCATED);
+}
+
+/// Finalize a zlib decompressor state; returns the full decoded output or
+/// `""` on malformed/truncated input, dictionary/checksum mismatch or
+/// trailing bytes (use `zlib_decoder_output` for the partial prefix).
+pub fn zlib_decoder_final(dec: ZlibDecoder) -> str {
+  CompressResult r = zlib_decoder_result(dec);
+  if !r.ok { return ""; }
+  return r.data;
+}
+
+/// Validate a completed streaming zlib decompressor state.
+pub fn zlib_decoder_is_valid(dec: ZlibDecoder) -> bool {
+  return zlib_decoder_result(dec).ok;
+}
+
+/// Finalize a zlib decompressor state with an explicit status code.
+pub fn zlib_decoder_finish(dec: ZlibDecoder) -> CompressResult {
+  return zlib_decoder_result(dec);
+}
+
+/// Incremental gzip compressor state with online block output (fixed 10-byte
+/// header, non-final blocks per non-empty update, final empty block and
+/// CRC-32/ISIZE trailer). Output is deterministic for a given chunk sequence.
+pub struct GzipEncoder {
+  out: str,
+  buf: u64,
+  nbits: i32,
+  hist: str,
+  crc: u32,
+  total: u64,
+}
+
+/// Fresh gzip compressor state.
+pub fn gzip_encoder_init() -> GzipEncoder {
+  str out = encoding::byte_to_str(31u8);
+  out = str_concat(out, encoding::byte_to_str(139u8));
+  out = str_concat(out, encoding::byte_to_str(8u8));
+  out = str_concat(out, encoding::byte_to_str(0u8));
+  out = str_concat(out, u32_le_bytes(0u32));
+  out = str_concat(out, encoding::byte_to_str(0u8));
+  out = str_concat(out, encoding::byte_to_str(255u8));
+  return GzipEncoder(out, 0u64, 0, "", hash::crc32_init(), 0u64);
+}
+
+/// Feed one input chunk into a gzip compressor state, emitting a non-final
+/// block into the pending stream.
+pub fn gzip_encoder_update(enc: GzipEncoder, data: str) -> GzipEncoder {
+  if str_len(data) == 0usize { return enc; }
+  BitWriter w0 = BitWriter(enc.out, enc.buf, enc.nbits);
+  BitWriter w = deflate_best_block(w0, data, enc.hist, 0u64);
+  return GzipEncoder(w.out, w.buf, w.nbits, keep_history(enc.hist, data),
+                     hash::crc32_update(enc.crc, data),
+                     enc.total + (str_len(data) as u64));
+}
+
+/// Complete bytes emitted so far by a gzip compressor state (a prefix of the
+/// final stream; the last partially filled bit byte is withheld until more
+/// bits arrive or finalization).
+pub fn gzip_encoder_output(enc: GzipEncoder) -> str {
+  return enc.out;
+}
+
+/// Finalize a gzip compressor state, returning the complete gzip stream.
+pub fn gzip_encoder_final(enc: GzipEncoder) -> str {
+  BitWriter w0 = BitWriter(enc.out, enc.buf, enc.nbits);
+  BitWriter w = emit_empty_final_block(w0);
+  str out = bw_finish(w);
+  out = str_concat(out, u32_le_bytes(hash::crc32_final(enc.crc)));
+  u32 isize = ((enc.total & 4294967295u64)) as u32;
+  return str_concat(out, u32_le_bytes(isize));
+}
+
+// ---- Streaming gzip decoder (concatenated members) ----------------------
+
+struct GzipHeaderScan {
+  state: i32, // 0 incomplete, 1 complete, 2 malformed
+  end: usize,
+}
+
+fn gzip_scan_header(s: str, start: usize) -> GzipHeaderScan {
+  usize n = str_len(s);
+  if start + 10usize > n {
+    return GzipHeaderScan(0, start);
+  }
+  if s[start] != 31u8 || s[start + 1usize] != 139u8 ||
+     s[start + 2usize] != 8u8 {
+    return GzipHeaderScan(2, start);
+  }
+  u8 flg = s[start + 3usize];
+  if (flg & 224u8) != 0u8 {
+    return GzipHeaderScan(2, start);
+  }
+  usize pos = start + 10usize;
+  if (flg & 4u8) != 0u8 {
+    if pos + 2usize > n { return GzipHeaderScan(0, start); }
+    usize xlen = (s[pos] as usize) + ((s[pos + 1usize] as usize) * 256usize);
+    pos = pos + 2usize;
+    if pos + xlen > n { return GzipHeaderScan(0, start); }
+    pos = pos + xlen;
+  }
+  if (flg & 8u8) != 0u8 {
+    bool found = false;
+    while pos < n {
+      if s[pos] == 0u8 {
+        pos = pos + 1usize;
+        found = true;
+        break;
+      }
+      pos = pos + 1usize;
+    }
+    if !found { return GzipHeaderScan(0, start); }
+  }
+  if (flg & 16u8) != 0u8 {
+    bool found = false;
+    while pos < n {
+      if s[pos] == 0u8 {
+        pos = pos + 1usize;
+        found = true;
+        break;
+      }
+      pos = pos + 1usize;
+    }
+    if !found { return GzipHeaderScan(0, start); }
+  }
+  if (flg & 2u8) != 0u8 {
+    if pos + 2usize > n { return GzipHeaderScan(0, start); }
+    u32 crc = hash::crc32(text::substr(s, start, pos));
+    u32 want = (s[pos] as u32) + ((s[pos + 1usize] as u32) << 8u32);
+    if (crc & 65535u32) != want {
+      return GzipHeaderScan(2, start);
+    }
+    pos = pos + 2usize;
+  }
+  return GzipHeaderScan(1, pos);
+}
+
+/// Incremental gzip decompressor state (single or concatenated RFC 1952
+/// members). `update` parses headers/trailers and decodes DEFLATE payloads
+/// progressively, retaining partial state/history; `gzip_decoder_output`
+/// exposes decoded bytes as soon as they are available. Per-member CRC-32 and
+/// ISIZE are verified when each member's trailer completes.
+pub struct GzipDecoder {
+  input: str,
+  phase: i32, // 0 header/next member, 1 inflate, 2 trailer, 3? unused, 4 error
+  error: i32,
+  pos: usize,
+  members: i32,
+  infl: InflateState,
+  out: str,
+  crc: u32,
+  member_len: u64,
+  emitted: usize,
+}
+
+/// Fresh gzip decompressor state.
+pub fn gzip_decoder_init() -> GzipDecoder {
+  return GzipDecoder("", 0, COMPRESS_OK, 0usize, 0,
+                     inflate_new("", 0usize, ""), "", hash::crc32_init(),
+                     0u64, 0usize);
+}
+
+/// Feed one compressed chunk into a gzip decompressor state and emit all
+/// newly decoded output into the state's output prefix.
+pub fn gzip_decoder_update(dec: GzipDecoder, data: str) -> GzipDecoder {
+  GzipDecoder out = dec;
+  if out.phase == 4 { return out; }
+  if str_len(data) > 0usize {
+    out.input = str_concat(out.input, data);
+  }
+  bool running = true;
+  while running {
+    if out.phase == 4 {
+      running = false;
+    } else if out.phase == 0 {
+      usize n = str_len(out.input);
+      if out.pos == n {
+        running = false;
+      } else {
+        GzipHeaderScan hs = gzip_scan_header(out.input, out.pos);
+        if hs.state == 0 {
+          running = false;
+        } else if hs.state == 2 {
+          out.phase = 4;
+          out.error = COMPRESS_ERR_MALFORMED;
+          running = false;
+        } else {
+          out.infl = inflate_new(out.input, hs.end, "");
+          out.crc = hash::crc32_init();
+          out.member_len = 0u64;
+          out.emitted = 0usize;
+          out.phase = 1;
+        }
+      }
+    } else if out.phase == 1 {
+      out.infl.input = out.input;
+      out.infl = inflate_step_copy(out.infl);
+      usize produced = str_len(out.infl.out);
+      if produced > out.emitted {
+        str delta = inflate_slice_fast(out.infl.out, out.emitted,
+                                       produced - out.emitted);
+        out.out = str_concat(out.out, delta);
+        out.crc = hash::crc32_update(out.crc, delta);
+        out.member_len = out.member_len + (str_len(delta) as u64);
+        out.emitted = produced;
+      }
+      if out.infl.phase == INFL_ERROR {
+        out.phase = 4;
+        out.error = out.infl.error;
+        running = false;
+      } else if out.infl.phase != INFL_DONE {
+        running = false;
+      } else {
+        out.phase = 2;
+      }
+    } else if out.phase == 2 {
+      usize tp = out.infl.pos;
+      if str_len(out.input) < tp + 8usize {
+        running = false;
+      } else {
+        u32 want_crc = read_u32_le(out.input, tp);
+        u32 want_size = read_u32_le(out.input, tp + 4usize);
+        u32 size = (((out.member_len & 4294967295u64)) as u32);
+        if hash::crc32_final(out.crc) != want_crc || size != want_size {
+          out.phase = 4;
+          out.error = COMPRESS_ERR_CHECKSUM;
+          running = false;
+        } else {
+          out.pos = tp + 8usize;
+          out.members = out.members + 1;
+          out.phase = 0;
+          out.infl = inflate_new(out.input, out.pos, "");
+        }
+      }
+    } else {
+      out.phase = 4;
+      out.error = COMPRESS_ERR_MALFORMED;
+      running = false;
+    }
+  }
+  return out;
+}
+
+/// Decoded bytes available so far from a streaming gzip decoder.
+pub fn gzip_decoder_output(dec: GzipDecoder) -> str {
+  return dec.out;
+}
+
+/// Explicit streaming error status (`COMPRESS_OK` until a failure is seen).
+pub fn gzip_decoder_error(dec: GzipDecoder) -> i32 {
+  if dec.phase == 4 { return dec.error; }
+  return COMPRESS_OK;
+}
+
+fn gzip_decoder_result(dec: GzipDecoder) -> CompressResult {
+  if dec.phase == 4 {
+    return CompressResult(dec.out, false, dec.error);
+  }
+  if dec.phase == 0 && dec.members > 0 &&
+     dec.pos == str_len(dec.input) {
+    return CompressResult(dec.out, true, COMPRESS_OK);
+  }
+  return CompressResult(dec.out, false, COMPRESS_ERR_TRUNCATED);
+}
+
+/// Finalize a gzip decompressor state; returns the full decoded output or
+/// `""` on malformed/truncated input or checksum/trailer mismatch (use
+/// `gzip_decoder_output` for the partial prefix).
+pub fn gzip_decoder_final(dec: GzipDecoder) -> str {
+  CompressResult r = gzip_decoder_result(dec);
+  if !r.ok { return ""; }
+  return r.data;
+}
+
+/// Validate a completed streaming gzip decompressor state.
+pub fn gzip_decoder_is_valid(dec: GzipDecoder) -> bool {
+  return gzip_decoder_result(dec).ok;
+}
+
+/// Finalize a gzip decompressor state with an explicit status code.
+pub fn gzip_decoder_finish(dec: GzipDecoder) -> CompressResult {
+  return gzip_decoder_result(dec);
+}
+
+// ---- Bounded RFC 8878 zstd frame subset --------------------------------
+//
+// Decoder supports Raw/RLE blocks and compressed blocks (type 2) with
+// Raw/RLE/Huffman/Treeless literal sections (direct or FSE-compressed Huffman
+// weights, single or 4-stream Huffman content), FSE sequence tables
+// (predefined, RLE, FSE-compressed and repeat across blocks), sequence
+// execution with repeat offsets, and per-frame/per-block state carried across
+// blocks. Compressed blocks are bounded to ZSTD_BLOCK_MAX output bytes, 43690
+// sequences per block and frame-level window/offset/FCS checks; malformed
+// tables, weights, codes, states, lengths and trailing bits fail closed.
+// Content checksums are validated with XXH64 per frame (COMPRESS_ERR_CHECKSUM
+// on mismatch); nonzero dictionary ids return COMPRESS_ERR_DICTIONARY.
+// Concatenated frames and skippable frames decode with per-frame state reset,
+// and bounded raw-content dictionaries (no formatted dictionary header/id)
+// supply history before each frame. The encoder emits single-segment
+// checksummed frames with compressed or Raw/RLE blocks.
+
+const ZSTD_BLOCK_MAX: usize = 131072usize;
+const ZSTD_DICT_MAX: usize = 131072usize;
+
+fn zstd_byte_to_str(b: u8) -> str {
+  i32 v = b as i32;
+  if v < 128 {
+    if v < 64 {
+      if v < 32 {
+        if v < 16 {
+          if v < 8 {
+            if v < 4 {
+              if v < 2 {
+                if v < 1 {
+                  return "\x00";
+                } else {
+                  return "\x01";
+                }
+              } else {
+                if v < 3 {
+                  return "\x02";
+                } else {
+                  return "\x03";
+                }
+              }
+            } else {
+              if v < 6 {
+                if v < 5 {
+                  return "\x04";
+                } else {
+                  return "\x05";
+                }
+              } else {
+                if v < 7 {
+                  return "\x06";
+                } else {
+                  return "\x07";
+                }
+              }
+            }
+          } else {
+            if v < 12 {
+              if v < 10 {
+                if v < 9 {
+                  return "\x08";
+                } else {
+                  return "\x09";
+                }
+              } else {
+                if v < 11 {
+                  return "\x0a";
+                } else {
+                  return "\x0b";
+                }
+              }
+            } else {
+              if v < 14 {
+                if v < 13 {
+                  return "\x0c";
+                } else {
+                  return "\x0d";
+                }
+              } else {
+                if v < 15 {
+                  return "\x0e";
+                } else {
+                  return "\x0f";
+                }
+              }
+            }
+          }
+        } else {
+          if v < 24 {
+            if v < 20 {
+              if v < 18 {
+                if v < 17 {
+                  return "\x10";
+                } else {
+                  return "\x11";
+                }
+              } else {
+                if v < 19 {
+                  return "\x12";
+                } else {
+                  return "\x13";
+                }
+              }
+            } else {
+              if v < 22 {
+                if v < 21 {
+                  return "\x14";
+                } else {
+                  return "\x15";
+                }
+              } else {
+                if v < 23 {
+                  return "\x16";
+                } else {
+                  return "\x17";
+                }
+              }
+            }
+          } else {
+            if v < 28 {
+              if v < 26 {
+                if v < 25 {
+                  return "\x18";
+                } else {
+                  return "\x19";
+                }
+              } else {
+                if v < 27 {
+                  return "\x1a";
+                } else {
+                  return "\x1b";
+                }
+              }
+            } else {
+              if v < 30 {
+                if v < 29 {
+                  return "\x1c";
+                } else {
+                  return "\x1d";
+                }
+              } else {
+                if v < 31 {
+                  return "\x1e";
+                } else {
+                  return "\x1f";
+                }
+              }
+            }
+          }
+        }
+      } else {
+        if v < 48 {
+          if v < 40 {
+            if v < 36 {
+              if v < 34 {
+                if v < 33 {
+                  return "\x20";
+                } else {
+                  return "\x21";
+                }
+              } else {
+                if v < 35 {
+                  return "\x22";
+                } else {
+                  return "\x23";
+                }
+              }
+            } else {
+              if v < 38 {
+                if v < 37 {
+                  return "\x24";
+                } else {
+                  return "\x25";
+                }
+              } else {
+                if v < 39 {
+                  return "\x26";
+                } else {
+                  return "\x27";
+                }
+              }
+            }
+          } else {
+            if v < 44 {
+              if v < 42 {
+                if v < 41 {
+                  return "\x28";
+                } else {
+                  return "\x29";
+                }
+              } else {
+                if v < 43 {
+                  return "\x2a";
+                } else {
+                  return "\x2b";
+                }
+              }
+            } else {
+              if v < 46 {
+                if v < 45 {
+                  return "\x2c";
+                } else {
+                  return "\x2d";
+                }
+              } else {
+                if v < 47 {
+                  return "\x2e";
+                } else {
+                  return "\x2f";
+                }
+              }
+            }
+          }
+        } else {
+          if v < 56 {
+            if v < 52 {
+              if v < 50 {
+                if v < 49 {
+                  return "\x30";
+                } else {
+                  return "\x31";
+                }
+              } else {
+                if v < 51 {
+                  return "\x32";
+                } else {
+                  return "\x33";
+                }
+              }
+            } else {
+              if v < 54 {
+                if v < 53 {
+                  return "\x34";
+                } else {
+                  return "\x35";
+                }
+              } else {
+                if v < 55 {
+                  return "\x36";
+                } else {
+                  return "\x37";
+                }
+              }
+            }
+          } else {
+            if v < 60 {
+              if v < 58 {
+                if v < 57 {
+                  return "\x38";
+                } else {
+                  return "\x39";
+                }
+              } else {
+                if v < 59 {
+                  return "\x3a";
+                } else {
+                  return "\x3b";
+                }
+              }
+            } else {
+              if v < 62 {
+                if v < 61 {
+                  return "\x3c";
+                } else {
+                  return "\x3d";
+                }
+              } else {
+                if v < 63 {
+                  return "\x3e";
+                } else {
+                  return "\x3f";
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      if v < 96 {
+        if v < 80 {
+          if v < 72 {
+            if v < 68 {
+              if v < 66 {
+                if v < 65 {
+                  return "\x40";
+                } else {
+                  return "\x41";
+                }
+              } else {
+                if v < 67 {
+                  return "\x42";
+                } else {
+                  return "\x43";
+                }
+              }
+            } else {
+              if v < 70 {
+                if v < 69 {
+                  return "\x44";
+                } else {
+                  return "\x45";
+                }
+              } else {
+                if v < 71 {
+                  return "\x46";
+                } else {
+                  return "\x47";
+                }
+              }
+            }
+          } else {
+            if v < 76 {
+              if v < 74 {
+                if v < 73 {
+                  return "\x48";
+                } else {
+                  return "\x49";
+                }
+              } else {
+                if v < 75 {
+                  return "\x4a";
+                } else {
+                  return "\x4b";
+                }
+              }
+            } else {
+              if v < 78 {
+                if v < 77 {
+                  return "\x4c";
+                } else {
+                  return "\x4d";
+                }
+              } else {
+                if v < 79 {
+                  return "\x4e";
+                } else {
+                  return "\x4f";
+                }
+              }
+            }
+          }
+        } else {
+          if v < 88 {
+            if v < 84 {
+              if v < 82 {
+                if v < 81 {
+                  return "\x50";
+                } else {
+                  return "\x51";
+                }
+              } else {
+                if v < 83 {
+                  return "\x52";
+                } else {
+                  return "\x53";
+                }
+              }
+            } else {
+              if v < 86 {
+                if v < 85 {
+                  return "\x54";
+                } else {
+                  return "\x55";
+                }
+              } else {
+                if v < 87 {
+                  return "\x56";
+                } else {
+                  return "\x57";
+                }
+              }
+            }
+          } else {
+            if v < 92 {
+              if v < 90 {
+                if v < 89 {
+                  return "\x58";
+                } else {
+                  return "\x59";
+                }
+              } else {
+                if v < 91 {
+                  return "\x5a";
+                } else {
+                  return "\x5b";
+                }
+              }
+            } else {
+              if v < 94 {
+                if v < 93 {
+                  return "\x5c";
+                } else {
+                  return "\x5d";
+                }
+              } else {
+                if v < 95 {
+                  return "\x5e";
+                } else {
+                  return "\x5f";
+                }
+              }
+            }
+          }
+        }
+      } else {
+        if v < 112 {
+          if v < 104 {
+            if v < 100 {
+              if v < 98 {
+                if v < 97 {
+                  return "\x60";
+                } else {
+                  return "\x61";
+                }
+              } else {
+                if v < 99 {
+                  return "\x62";
+                } else {
+                  return "\x63";
+                }
+              }
+            } else {
+              if v < 102 {
+                if v < 101 {
+                  return "\x64";
+                } else {
+                  return "\x65";
+                }
+              } else {
+                if v < 103 {
+                  return "\x66";
+                } else {
+                  return "\x67";
+                }
+              }
+            }
+          } else {
+            if v < 108 {
+              if v < 106 {
+                if v < 105 {
+                  return "\x68";
+                } else {
+                  return "\x69";
+                }
+              } else {
+                if v < 107 {
+                  return "\x6a";
+                } else {
+                  return "\x6b";
+                }
+              }
+            } else {
+              if v < 110 {
+                if v < 109 {
+                  return "\x6c";
+                } else {
+                  return "\x6d";
+                }
+              } else {
+                if v < 111 {
+                  return "\x6e";
+                } else {
+                  return "\x6f";
+                }
+              }
+            }
+          }
+        } else {
+          if v < 120 {
+            if v < 116 {
+              if v < 114 {
+                if v < 113 {
+                  return "\x70";
+                } else {
+                  return "\x71";
+                }
+              } else {
+                if v < 115 {
+                  return "\x72";
+                } else {
+                  return "\x73";
+                }
+              }
+            } else {
+              if v < 118 {
+                if v < 117 {
+                  return "\x74";
+                } else {
+                  return "\x75";
+                }
+              } else {
+                if v < 119 {
+                  return "\x76";
+                } else {
+                  return "\x77";
+                }
+              }
+            }
+          } else {
+            if v < 124 {
+              if v < 122 {
+                if v < 121 {
+                  return "\x78";
+                } else {
+                  return "\x79";
+                }
+              } else {
+                if v < 123 {
+                  return "\x7a";
+                } else {
+                  return "\x7b";
+                }
+              }
+            } else {
+              if v < 126 {
+                if v < 125 {
+                  return "\x7c";
+                } else {
+                  return "\x7d";
+                }
+              } else {
+                if v < 127 {
+                  return "\x7e";
+                } else {
+                  return "\x7f";
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  } else {
+    if v < 192 {
+      if v < 160 {
+        if v < 144 {
+          if v < 136 {
+            if v < 132 {
+              if v < 130 {
+                if v < 129 {
+                  return "\x80";
+                } else {
+                  return "\x81";
+                }
+              } else {
+                if v < 131 {
+                  return "\x82";
+                } else {
+                  return "\x83";
+                }
+              }
+            } else {
+              if v < 134 {
+                if v < 133 {
+                  return "\x84";
+                } else {
+                  return "\x85";
+                }
+              } else {
+                if v < 135 {
+                  return "\x86";
+                } else {
+                  return "\x87";
+                }
+              }
+            }
+          } else {
+            if v < 140 {
+              if v < 138 {
+                if v < 137 {
+                  return "\x88";
+                } else {
+                  return "\x89";
+                }
+              } else {
+                if v < 139 {
+                  return "\x8a";
+                } else {
+                  return "\x8b";
+                }
+              }
+            } else {
+              if v < 142 {
+                if v < 141 {
+                  return "\x8c";
+                } else {
+                  return "\x8d";
+                }
+              } else {
+                if v < 143 {
+                  return "\x8e";
+                } else {
+                  return "\x8f";
+                }
+              }
+            }
+          }
+        } else {
+          if v < 152 {
+            if v < 148 {
+              if v < 146 {
+                if v < 145 {
+                  return "\x90";
+                } else {
+                  return "\x91";
+                }
+              } else {
+                if v < 147 {
+                  return "\x92";
+                } else {
+                  return "\x93";
+                }
+              }
+            } else {
+              if v < 150 {
+                if v < 149 {
+                  return "\x94";
+                } else {
+                  return "\x95";
+                }
+              } else {
+                if v < 151 {
+                  return "\x96";
+                } else {
+                  return "\x97";
+                }
+              }
+            }
+          } else {
+            if v < 156 {
+              if v < 154 {
+                if v < 153 {
+                  return "\x98";
+                } else {
+                  return "\x99";
+                }
+              } else {
+                if v < 155 {
+                  return "\x9a";
+                } else {
+                  return "\x9b";
+                }
+              }
+            } else {
+              if v < 158 {
+                if v < 157 {
+                  return "\x9c";
+                } else {
+                  return "\x9d";
+                }
+              } else {
+                if v < 159 {
+                  return "\x9e";
+                } else {
+                  return "\x9f";
+                }
+              }
+            }
+          }
+        }
+      } else {
+        if v < 176 {
+          if v < 168 {
+            if v < 164 {
+              if v < 162 {
+                if v < 161 {
+                  return "\xa0";
+                } else {
+                  return "\xa1";
+                }
+              } else {
+                if v < 163 {
+                  return "\xa2";
+                } else {
+                  return "\xa3";
+                }
+              }
+            } else {
+              if v < 166 {
+                if v < 165 {
+                  return "\xa4";
+                } else {
+                  return "\xa5";
+                }
+              } else {
+                if v < 167 {
+                  return "\xa6";
+                } else {
+                  return "\xa7";
+                }
+              }
+            }
+          } else {
+            if v < 172 {
+              if v < 170 {
+                if v < 169 {
+                  return "\xa8";
+                } else {
+                  return "\xa9";
+                }
+              } else {
+                if v < 171 {
+                  return "\xaa";
+                } else {
+                  return "\xab";
+                }
+              }
+            } else {
+              if v < 174 {
+                if v < 173 {
+                  return "\xac";
+                } else {
+                  return "\xad";
+                }
+              } else {
+                if v < 175 {
+                  return "\xae";
+                } else {
+                  return "\xaf";
+                }
+              }
+            }
+          }
+        } else {
+          if v < 184 {
+            if v < 180 {
+              if v < 178 {
+                if v < 177 {
+                  return "\xb0";
+                } else {
+                  return "\xb1";
+                }
+              } else {
+                if v < 179 {
+                  return "\xb2";
+                } else {
+                  return "\xb3";
+                }
+              }
+            } else {
+              if v < 182 {
+                if v < 181 {
+                  return "\xb4";
+                } else {
+                  return "\xb5";
+                }
+              } else {
+                if v < 183 {
+                  return "\xb6";
+                } else {
+                  return "\xb7";
+                }
+              }
+            }
+          } else {
+            if v < 188 {
+              if v < 186 {
+                if v < 185 {
+                  return "\xb8";
+                } else {
+                  return "\xb9";
+                }
+              } else {
+                if v < 187 {
+                  return "\xba";
+                } else {
+                  return "\xbb";
+                }
+              }
+            } else {
+              if v < 190 {
+                if v < 189 {
+                  return "\xbc";
+                } else {
+                  return "\xbd";
+                }
+              } else {
+                if v < 191 {
+                  return "\xbe";
+                } else {
+                  return "\xbf";
+                }
+              }
+            }
+          }
+        }
+      }
+    } else {
+      if v < 224 {
+        if v < 208 {
+          if v < 200 {
+            if v < 196 {
+              if v < 194 {
+                if v < 193 {
+                  return "\xc0";
+                } else {
+                  return "\xc1";
+                }
+              } else {
+                if v < 195 {
+                  return "\xc2";
+                } else {
+                  return "\xc3";
+                }
+              }
+            } else {
+              if v < 198 {
+                if v < 197 {
+                  return "\xc4";
+                } else {
+                  return "\xc5";
+                }
+              } else {
+                if v < 199 {
+                  return "\xc6";
+                } else {
+                  return "\xc7";
+                }
+              }
+            }
+          } else {
+            if v < 204 {
+              if v < 202 {
+                if v < 201 {
+                  return "\xc8";
+                } else {
+                  return "\xc9";
+                }
+              } else {
+                if v < 203 {
+                  return "\xca";
+                } else {
+                  return "\xcb";
+                }
+              }
+            } else {
+              if v < 206 {
+                if v < 205 {
+                  return "\xcc";
+                } else {
+                  return "\xcd";
+                }
+              } else {
+                if v < 207 {
+                  return "\xce";
+                } else {
+                  return "\xcf";
+                }
+              }
+            }
+          }
+        } else {
+          if v < 216 {
+            if v < 212 {
+              if v < 210 {
+                if v < 209 {
+                  return "\xd0";
+                } else {
+                  return "\xd1";
+                }
+              } else {
+                if v < 211 {
+                  return "\xd2";
+                } else {
+                  return "\xd3";
+                }
+              }
+            } else {
+              if v < 214 {
+                if v < 213 {
+                  return "\xd4";
+                } else {
+                  return "\xd5";
+                }
+              } else {
+                if v < 215 {
+                  return "\xd6";
+                } else {
+                  return "\xd7";
+                }
+              }
+            }
+          } else {
+            if v < 220 {
+              if v < 218 {
+                if v < 217 {
+                  return "\xd8";
+                } else {
+                  return "\xd9";
+                }
+              } else {
+                if v < 219 {
+                  return "\xda";
+                } else {
+                  return "\xdb";
+                }
+              }
+            } else {
+              if v < 222 {
+                if v < 221 {
+                  return "\xdc";
+                } else {
+                  return "\xdd";
+                }
+              } else {
+                if v < 223 {
+                  return "\xde";
+                } else {
+                  return "\xdf";
+                }
+              }
+            }
+          }
+        }
+      } else {
+        if v < 240 {
+          if v < 232 {
+            if v < 228 {
+              if v < 226 {
+                if v < 225 {
+                  return "\xe0";
+                } else {
+                  return "\xe1";
+                }
+              } else {
+                if v < 227 {
+                  return "\xe2";
+                } else {
+                  return "\xe3";
+                }
+              }
+            } else {
+              if v < 230 {
+                if v < 229 {
+                  return "\xe4";
+                } else {
+                  return "\xe5";
+                }
+              } else {
+                if v < 231 {
+                  return "\xe6";
+                } else {
+                  return "\xe7";
+                }
+              }
+            }
+          } else {
+            if v < 236 {
+              if v < 234 {
+                if v < 233 {
+                  return "\xe8";
+                } else {
+                  return "\xe9";
+                }
+              } else {
+                if v < 235 {
+                  return "\xea";
+                } else {
+                  return "\xeb";
+                }
+              }
+            } else {
+              if v < 238 {
+                if v < 237 {
+                  return "\xec";
+                } else {
+                  return "\xed";
+                }
+              } else {
+                if v < 239 {
+                  return "\xee";
+                } else {
+                  return "\xef";
+                }
+              }
+            }
+          }
+        } else {
+          if v < 248 {
+            if v < 244 {
+              if v < 242 {
+                if v < 241 {
+                  return "\xf0";
+                } else {
+                  return "\xf1";
+                }
+              } else {
+                if v < 243 {
+                  return "\xf2";
+                } else {
+                  return "\xf3";
+                }
+              }
+            } else {
+              if v < 246 {
+                if v < 245 {
+                  return "\xf4";
+                } else {
+                  return "\xf5";
+                }
+              } else {
+                if v < 247 {
+                  return "\xf6";
+                } else {
+                  return "\xf7";
+                }
+              }
+            }
+          } else {
+            if v < 252 {
+              if v < 250 {
+                if v < 249 {
+                  return "\xf8";
+                } else {
+                  return "\xf9";
+                }
+              } else {
+                if v < 251 {
+                  return "\xfa";
+                } else {
+                  return "\xfb";
+                }
+              }
+            } else {
+              if v < 254 {
+                if v < 253 {
+                  return "\xfc";
+                } else {
+                  return "\xfd";
+                }
+              } else {
+                if v < 255 {
+                  return "\xfe";
+                } else {
+                  return "\xff";
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+fn slice_fast(s: str, start: usize, count: usize) -> str {
+  usize n = str_len(s);
+  if start >= n || count == 0usize { return ""; }
+  usize c = count;
+  if start + c > n { c = n - start; }
+  if c <= 64usize {
+    str out = "";
+    usize i = start;
+    usize end = start + c;
+    while i < end {
+      out = str_concat(out, zstd_byte_to_str(s[i]));
+      i = i + 1usize;
+    }
+    return out;
+  }
+  usize half = c / 2usize;
+  str left = slice_fast(s, start, half);
+  str right = slice_fast(s, start + half, c - half);
+  return str_concat(left, right);
+}
+
+fn repeat_byte(b: u8, count: usize) -> str {
+  str piece = encoding::byte_to_str(b);
+  str out = "";
+  usize rem = count;
+  while rem > 0usize {
+    if (rem & 1usize) != 0usize { out = str_concat(out, piece); }
+    rem = rem >> 1usize;
+    if rem > 0usize { piece = str_concat(piece, piece); }
+  }
+  return out;
+}
+
+fn u64_le_bytes(v: u64) -> str {
+  str out = encoding::byte_to_str((v & 255u64) as u8);
+  out = str_concat(out, encoding::byte_to_str(((v >> 8u64) & 255u64) as u8));
+  out = str_concat(out, encoding::byte_to_str(((v >> 16u64) & 255u64) as u8));
+  out = str_concat(out, encoding::byte_to_str(((v >> 24u64) & 255u64) as u8));
+  out = str_concat(out, encoding::byte_to_str(((v >> 32u64) & 255u64) as u8));
+  out = str_concat(out, encoding::byte_to_str(((v >> 40u64) & 255u64) as u8));
+  out = str_concat(out, encoding::byte_to_str(((v >> 48u64) & 255u64) as u8));
+  return str_concat(out, encoding::byte_to_str(((v >> 56u64) & 255u64) as u8));
+}
+
+fn read_u64_le(s: str, pos: usize) -> u64 {
+  u64 v = 0u64;
+  i32 i = 0;
+  while i < 8 {
+    v = v | ((s[pos + (i as usize)] as u64) << ((i * 8) as u64));
+    i = i + 1;
+  }
+  return v;
+}
+
+fn zstd_all_same(s: str, start: usize, len: usize) -> bool {
+  if len < 2usize { return false; }
+  u8 b = s[start];
+  usize i = 1usize;
+  while i < len {
+    if s[start + i] != b { return false; }
+    i = i + 1usize;
+  }
+  return true;
+}
+
+fn zstd_block_header(block_type: u64, size: usize, last: bool) -> str {
+  u64 last_bit = 0u64;
+  if last { last_bit = 1u64; }
+  u64 h = last_bit | (block_type << 1u64) | ((size as u64) << 3u64);
+  str out = encoding::byte_to_str((h & 255u64) as u8);
+  out = str_concat(out, encoding::byte_to_str(((h >> 8u64) & 255u64) as u8));
+  return str_concat(out, encoding::byte_to_str(((h >> 16u64) & 255u64) as u8));
+}
+
+struct ZstdFseTable {
+  valid: bool,
+  log: i32,
+  cells: i32[512],
+}
+
+struct ZstdHuffTable {
+  valid: bool,
+  log: i32,
+  counts: i32[16],
+  first_code: i32[16],
+  first_sym: i32[16],
+  symbols: i32[256],
+}
+
+struct ZstdState {
+  rep1: usize,
+  rep2: usize,
+  rep3: usize,
+  has_huff: bool,
+  huff: ZstdHuffTable,
+  has_seq: bool,
+  ll: ZstdFseTable,
+  of: ZstdFseTable,
+  ml: ZstdFseTable,
+  window: usize,
+  dict_len: usize,
+}
+
+struct ZstdFwd {
+  s: str,
+  base: usize,
+  limit: usize,
+  bitpos: usize,
+  overflow: bool,
+}
+
+struct ZstdRev {
+  s: str,
+  byte_pos: i32,
+  bit_pos: i32,
+  remaining: usize,
+  valid: bool,
+  overflow: bool,
+}
+
+struct ZstdWeights {
+  data: i32[256],
+  count: i32,
+  ok: bool,
+}
+
+struct ZstdNCount {
+  norm: i32[256],
+  max_sym: i32,
+  log: i32,
+  used: usize,
+  ok: bool,
+}
+
+struct ZstdHuffTree {
+  table: ZstdHuffTable,
+  used: usize,
+  ok: bool,
+}
+
+struct ZstdDecodePart {
+  data: str,
+  used: usize,
+  ok: bool,
+  error: i32,
+}
+
+struct ZstdBlockDecode {
+  data: str,
+  ok: bool,
+  error: i32,
+}
+
+fn zstd_zero_256() -> i32[256] {
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+fn zstd_zero_512() -> i32[512] {
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+fn zstd_zero_fse() -> ZstdFseTable {
+  return ZstdFseTable(false, 0, zstd_zero_512());
+}
+
+fn zstd_zero_huff() -> ZstdHuffTable {
+  return ZstdHuffTable(false, 0, zero_i32_16(), zero_i32_16(),
+                      zero_i32_16(), zstd_zero_256());
+}
+
+fn zstd_zero_weights() -> ZstdWeights {
+  return ZstdWeights(zstd_zero_256(), 0, false);
+}
+
+fn zstd_state_new(window: usize, dict_len: usize) -> ZstdState {
+  return ZstdState(1usize, 4usize, 8usize, false, zstd_zero_huff(),
+                   false, zstd_zero_fse(), zstd_zero_fse(),
+                   zstd_zero_fse(), window, dict_len);
+}
+
+fn zstd_fail_part(error: i32) -> ZstdDecodePart {
+  return ZstdDecodePart("", 0usize, false, error);
+}
+
+fn zstd_fail_block(error: i32) -> ZstdBlockDecode {
+  return ZstdBlockDecode("", false, error);
+}
+
+fn zstd_fail_tree() -> ZstdHuffTree {
+  return ZstdHuffTree(zstd_zero_huff(), 0usize, false);
+}
+
+fn zstd_highbit32(v: i32) -> i32 {
+  i32 h = 0;
+  i32 x = v;
+  while x > 1 {
+    x = x >> 1;
+    h = h + 1;
+  }
+  return h;
+}
+
+fn zstd_fwd_new(s: str, start: usize, limit: usize) -> ZstdFwd {
+  return ZstdFwd(s, start, limit, 0usize, false);
+}
+
+fn zstd_fwd_read(r: view mut ZstdFwd, count: i32) -> u64 {
+  u64 v = 0u64;
+  i32 i = 0;
+  while i < count {
+    usize p = (*r).bitpos;
+    usize bi = (*r).base + (p >> 3usize);
+    u64 bit = 0u64;
+    if bi < (*r).limit {
+      u8 b = (*r).s[bi];
+      bit = ((b as u64) >> ((p & 7usize) as u64)) & 1u64;
+    } else {
+      (*r).overflow = true;
+    }
+    v = v | (bit << (i as u64));
+    (*r).bitpos = p + 1usize;
+    i = i + 1;
+  }
+  return v;
+}
+
+fn zstd_fwd_peek(r: view ZstdFwd, count: i32) -> u64 {
+  u64 v = 0u64;
+  i32 i = 0;
+  while i < count {
+    usize p = (*r).bitpos + (i as usize);
+    usize bi = (*r).base + (p >> 3usize);
+    u64 bit = 0u64;
+    if bi < (*r).limit {
+      u8 b = (*r).s[bi];
+      bit = ((b as u64) >> ((p & 7usize) as u64)) & 1u64;
+    }
+    v = v | (bit << (i as u64));
+    i = i + 1;
+  }
+  return v;
+}
+
+fn zstd_fwd_skip(r: view mut ZstdFwd, count: i32) {
+  (*r).bitpos = (*r).bitpos + (count as usize);
+}
+
+fn zstd_ncount_fail() -> ZstdNCount {
+  return ZstdNCount(zstd_zero_256(), -1, 0, 0usize, false);
+}
+
+fn zstd_fse_read_ncount(s: str, start: usize, limit: usize,
+                        max_symbols: i32) -> ZstdNCount {
+  if limit <= start { return zstd_ncount_fail(); }
+  if max_symbols <= 0 || max_symbols > 256 { return zstd_ncount_fail(); }
+  ZstdFwd f = zstd_fwd_new(s, start, limit);
+  i32 alog = (zstd_fwd_read(&mut f, 4) as i32) + 5;
+  if f.overflow { return zstd_ncount_fail(); }
+  if alog > 12 { return zstd_ncount_fail(); }
+  i32[256] norm = zstd_zero_256();
+  i32 remaining = (1 << alog) + 1;
+  i32 threshold = 1 << alog;
+  i32 nb = alog + 1;
+  i32 charnum = 0;
+  bool prev0 = false;
+  bool done = false;
+  while !done {
+    if prev0 {
+      bool more = true;
+      while more {
+        u64 rv = zstd_fwd_read(&mut f, 2);
+        if f.overflow { return zstd_ncount_fail(); }
+        i32 r = rv as i32;
+        charnum = charnum + r;
+        if r != 3 { more = false; }
+      }
+      if charnum >= max_symbols { return zstd_ncount_fail(); }
+    }
+    i32 maxv = (2 * threshold - 1) - remaining;
+    u64 low = zstd_fwd_peek(&f, nb - 1);
+    i32 count = 0;
+    if (low as i32) < maxv {
+      count = low as i32;
+      zstd_fwd_skip(&mut f, nb - 1);
+    } else {
+      u64 val = zstd_fwd_read(&mut f, nb);
+      if f.overflow { return zstd_ncount_fail(); }
+      count = val as i32;
+      if count >= threshold { count = count - maxv; }
+    }
+    count = count - 1;
+    if count >= 0 {
+      remaining = remaining - count;
+    } else {
+      if count != -1 { return zstd_ncount_fail(); }
+      remaining = remaining + count;
+    }
+    if charnum >= max_symbols { return zstd_ncount_fail(); }
+    norm[charnum] = count;
+    charnum = charnum + 1;
+    prev0 = count == 0;
+    if remaining < threshold {
+      if remaining <= 1 {
+        done = true;
+      } else {
+        nb = zstd_highbit32(remaining) + 1;
+        threshold = 1 << (nb - 1);
+      }
+    }
+    if !done && charnum >= max_symbols { return zstd_ncount_fail(); }
+  }
+  if remaining != 1 { return zstd_ncount_fail(); }
+  usize used = (f.bitpos + 7usize) / 8usize;
+  if used > limit - start { return zstd_ncount_fail(); }
+  return ZstdNCount(norm, charnum - 1, alog, used, true);
+}
+
+fn zstd_fse_build(norm: i32[256], max_sym: i32, alog: i32,
+                  out: view mut ZstdFseTable) -> bool {
+  if alog < 5 || alog > 9 { return false; }
+  if max_sym < 0 || max_sym > 255 { return false; }
+  i32 ts = 1 << alog;
+  i32 mask = ts - 1;
+  i32[512] symtab = zstd_zero_512();
+  i32[256] nexts = zstd_zero_256();
+  i32 high = ts - 1;
+  i32 total = 0;
+  i32 s = 0;
+  while s <= max_sym {
+    i32 n = norm[s];
+    if n == -1 {
+      if high < 0 { return false; }
+      symtab[high] = s;
+      high = high - 1;
+      nexts[s] = 1;
+      total = total + 1;
+    } else if n >= 0 {
+      if n > ts { return false; }
+      nexts[s] = n;
+      total = total + n;
+    } else {
+      return false;
+    }
+    s = s + 1;
+  }
+  if total != ts { return false; }
+  i32 step = (ts >> 1) + (ts >> 3) + 3;
+  i32 pos = 0;
+  s = 0;
+  while s <= max_sym {
+    i32 n = norm[s];
+    if n > 0 {
+      i32 k = 0;
+      while k < n {
+        if pos > high {
+          i32 guard = 0;
+          while pos > high && guard <= ts {
+            pos = (pos + step) & mask;
+            guard = guard + 1;
+          }
+          if pos > high { return false; }
+        }
+        symtab[pos] = s;
+        pos = (pos + step) & mask;
+        i32 guard2 = 0;
+        while pos > high && guard2 <= ts {
+          pos = (pos + step) & mask;
+          guard2 = guard2 + 1;
+        }
+        if pos > high && k + 1 < n { return false; }
+        k = k + 1;
+      }
+    }
+    s = s + 1;
+  }
+  if pos != 0 { return false; }
+  i32 u = 0;
+  while u < ts {
+    i32 sym = symtab[u];
+    i32 ns = nexts[sym];
+    nexts[sym] = ns + 1;
+    i32 nb = alog - zstd_highbit32(ns);
+    i32 base = (ns << nb) - ts;
+    (*out).cells[u] = sym | (nb << 8) | (base << 16);
+    u = u + 1;
+  }
+  (*out).valid = true;
+  (*out).log = alog;
+  return true;
+}
+
+fn zstd_fse_copy(src: view ZstdFseTable, dst: view mut ZstdFseTable) {
+  (*dst).valid = (*src).valid;
+  (*dst).log = (*src).log;
+  i32 i = 0;
+  while i < 512 {
+    (*dst).cells[i] = (*src).cells[i];
+    i = i + 1;
+  }
+}
+
+fn zstd_rev_new(s: str) -> ZstdRev {
+  usize n = str_len(s);
+  if n == 0usize { return ZstdRev(s, -1, 0, 0usize, false, false); }
+  u8 last = s[n - 1usize];
+  if last == 0u8 { return ZstdRev(s, -1, 0, 0usize, false, false); }
+  i32 hb = zstd_highbit32(last as i32);
+  usize useful = (n - 1usize) * 8usize + (hb as usize);
+  i32 pos = (n - 1usize) as i32;
+  i32 bit = hb - 1;
+  if bit < 0 {
+    pos = pos - 1;
+    bit = 7;
+  }
+  return ZstdRev(s, pos, bit, useful, true, false);
+}
+
+fn zstd_rev_bit(r: view mut ZstdRev) -> i32 {
+  if (*r).remaining == 0usize {
+    (*r).overflow = true;
+    return 0;
+  }
+  i32 pos = (*r).byte_pos;
+  if pos < 0 {
+    (*r).overflow = true;
+    return 0;
+  }
+  u8 b = (*r).s[pos as usize];
+  i32 v = (((b as i32) >> (*r).bit_pos) & 1);
+  (*r).bit_pos = (*r).bit_pos - 1;
+  if (*r).bit_pos < 0 {
+    (*r).byte_pos = pos - 1;
+    (*r).bit_pos = 7;
+  }
+  (*r).remaining = (*r).remaining - 1usize;
+  return v;
+}
+
+fn zstd_rev_read(r: view mut ZstdRev, count: i32) -> u64 {
+  u64 v = 0u64;
+  i32 i = 0;
+  while i < count {
+    i32 b = zstd_rev_bit(r);
+    v = (v << 1u64) | (b as u64);
+    i = i + 1;
+  }
+  return v;
+}
+
+fn zstd_decode_huff_weights_fse(stream: str,
+                                table: view ZstdFseTable) -> ZstdWeights {
+  ZstdWeights w = zstd_zero_weights();
+  if !(*table).valid || (*table).log < 5 || (*table).log > 6 {
+    return w;
+  }
+  ZstdRev r = zstd_rev_new(stream);
+  if !r.valid { return w; }
+  i32 log = (*table).log;
+  i32 ts = 1 << log;
+  u64 s1v = zstd_rev_read(&mut r, log);
+  if r.overflow { return w; }
+  u64 s2v = zstd_rev_read(&mut r, log);
+  if r.overflow { return w; }
+  i32 state1 = s1v as i32;
+  i32 state2 = s2v as i32;
+  if state1 < 0 || state1 >= ts || state2 < 0 || state2 >= ts {
+    return w;
+  }
+  bool done = false;
+  while !done {
+    if state1 < 0 || state1 >= ts || state2 < 0 || state2 >= ts {
+      return w;
+    }
+    if w.count >= 255 { return w; }
+    i32 c1 = (*table).cells[state1];
+    i32 sym1 = c1 & 255;
+    i32 nb1 = (c1 >> 8) & 15;
+    i32 base1 = c1 >> 16;
+    w.data[w.count] = sym1;
+    w.count = w.count + 1;
+    r.overflow = false;
+    u64 v1 = zstd_rev_read(&mut r, nb1);
+    state1 = base1 + (v1 as i32);
+    if r.overflow {
+      if w.count >= 255 { return w; }
+      i32 c2 = (*table).cells[state2];
+      w.data[w.count] = c2 & 255;
+      w.count = w.count + 1;
+      done = true;
+      continue;
+    }
+    if state1 < 0 || state1 >= ts { return w; }
+    if w.count >= 255 { return w; }
+    i32 c2 = (*table).cells[state2];
+    i32 sym2 = c2 & 255;
+    i32 nb2 = (c2 >> 8) & 15;
+    i32 base2 = c2 >> 16;
+    w.data[w.count] = sym2;
+    w.count = w.count + 1;
+    r.overflow = false;
+    u64 v2 = zstd_rev_read(&mut r, nb2);
+    state2 = base2 + (v2 as i32);
+    if r.overflow {
+      if w.count >= 255 { return w; }
+      i32 c1b = (*table).cells[state1];
+      w.data[w.count] = c1b & 255;
+      w.count = w.count + 1;
+      done = true;
+      continue;
+    }
+    if state2 < 0 || state2 >= ts { return w; }
+  }
+  w.ok = true;
+  return w;
+}
+
+fn zstd_huff_build(w0: ZstdWeights, out: view mut ZstdHuffTable) -> bool {
+  ZstdWeights w = w0;
+  if !w.ok || w.count < 1 || w.count > 255 { return false; }
+  i32 i = 0;
+  while i < w.count {
+    i32 wt = w.data[i];
+    if wt < 0 || wt > 12 { return false; }
+    i = i + 1;
+  }
+  i32 weight_total = 0;
+  i = 0;
+  while i < w.count {
+    i32 wt = w.data[i];
+    if wt > 0 { weight_total = weight_total + (1 << (wt - 1)); }
+    i = i + 1;
+  }
+  if weight_total <= 0 { return false; }
+  i32 table_log = zstd_highbit32(weight_total) + 1;
+  if table_log > 11 { return false; }
+  i32 total = 1 << table_log;
+  i32 rest = total - weight_total;
+  if rest <= 0 || (rest & (rest - 1)) != 0 { return false; }
+  i32 last_w = zstd_highbit32(rest) + 1;
+  w.data[w.count] = last_w;
+  i32 nsym = w.count + 1;
+  if nsym > 256 { return false; }
+  i = 0;
+  while i < nsym {
+    i32 wt = w.data[i];
+    if wt < 0 || wt > table_log { return false; }
+    i = i + 1;
+  }
+  i32[16] rank = zero_i32_16();
+  i = 0;
+  while i < nsym {
+    i32 wt = w.data[i];
+    rank[wt] = rank[wt] + 1;
+    i = i + 1;
+  }
+  if rank[1] < 2 || (rank[1] & 1) != 0 { return false; }
+  i32[16] counts = zero_i32_16();
+  i32[16] first_code = zero_i32_16();
+  i32[16] first_sym = zero_i32_16();
+  i32[256] symbols = zstd_zero_256();
+  i32 ordered = 0;
+  i32 wt = 1;
+  while wt <= table_log {
+    i32 len = table_log + 1 - wt;
+    first_sym[len] = ordered;
+    i = 0;
+    while i < nsym {
+      if w.data[i] == wt {
+        counts[len] = counts[len] + 1;
+        symbols[ordered] = i;
+        ordered = ordered + 1;
+      }
+      i = i + 1;
+    }
+    wt = wt + 1;
+  }
+  if ordered != nsym - rank[0] { return false; }
+  i32 code = 0;
+  i32 len = table_log;
+  while len >= 1 {
+    first_code[len] = code >> (table_log - len);
+    code = code + (counts[len] << (table_log - len));
+    len = len - 1;
+  }
+  if code != total { return false; }
+  (*out).valid = true;
+  (*out).log = table_log;
+  i = 0;
+  while i < 16 {
+    (*out).counts[i] = counts[i];
+    (*out).first_code[i] = first_code[i];
+    (*out).first_sym[i] = first_sym[i];
+    i = i + 1;
+  }
+  i = 0;
+  while i < 256 {
+    (*out).symbols[i] = symbols[i];
+    i = i + 1;
+  }
+  return true;
+}
+
+fn zstd_read_huff_tree(content: str) -> ZstdHuffTree {
+  usize cn = str_len(content);
+  if cn < 1usize { return zstd_fail_tree(); }
+  i32 hb = content[0] as i32;
+  ZstdWeights w = zstd_zero_weights();
+  usize used = 0usize;
+  if hb >= 128 {
+    i32 num = hb - 127;
+    i32 nbytes = (num + 1) / 2;
+    if 1usize + (nbytes as usize) > cn { return zstd_fail_tree(); }
+    i32 i = 0;
+    while i < num {
+      u8 b = content[1usize + ((i / 2) as usize)];
+      i32 wt = 0;
+      if (i & 1) == 0 {
+        wt = (b >> 4) as i32;
+      } else {
+        wt = (b & 15u8) as i32;
+      }
+      w.data[i] = wt;
+      i = i + 1;
+    }
+    w.count = num;
+    w.ok = true;
+    used = 1usize + (nbytes as usize);
+  } else {
+    i32 clen = hb;
+    if clen <= 0 { return zstd_fail_tree(); }
+    if 1usize + (clen as usize) > cn { return zstd_fail_tree(); }
+    ZstdNCount nc = zstd_fse_read_ncount(content, 1usize,
+                                         1usize + (clen as usize), 256);
+    if !nc.ok { return zstd_fail_tree(); }
+    if nc.log > 6 { return zstd_fail_tree(); }
+    ZstdFseTable ft = zstd_zero_fse();
+    if !zstd_fse_build(nc.norm, nc.max_sym, nc.log, &mut ft) {
+      return zstd_fail_tree();
+    }
+    if nc.used >= (clen as usize) { return zstd_fail_tree(); }
+    str stream = slice_fast(content, 1usize + nc.used,
+                            (clen as usize) - nc.used);
+    w = zstd_decode_huff_weights_fse(stream, &ft);
+    if !w.ok { return zstd_fail_tree(); }
+    used = 1usize + (clen as usize);
+  }
+  ZstdHuffTable tbl = zstd_zero_huff();
+  if !zstd_huff_build(w, &mut tbl) { return zstd_fail_tree(); }
+  return ZstdHuffTree(tbl, used, true);
+}
+
+fn zstd_huff_decode_stream(stream: str, out_len: usize,
+                           table: view ZstdHuffTable) -> ZstdDecodePart {
+  if !(*table).valid || (*table).log <= 0 {
+    return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+  }
+  ZstdRev r = zstd_rev_new(stream);
+  if !r.valid { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+  i32 log = (*table).log;
+  str out = "";
+  str chunk = "";
+  usize chunk_n = 0usize;
+  usize produced = 0usize;
+  while produced < out_len {
+    i32 code = 0;
+    i32 found = -1;
+    i32 len = 1;
+    while len <= log {
+      if r.remaining == 0usize {
+        return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+      }
+      i32 b = zstd_rev_bit(&mut r);
+      code = (code << 1) | b;
+      i32 c = (*table).counts[len];
+      if c > 0 {
+        i32 off = code - (*table).first_code[len];
+        if off >= 0 && off < c {
+          found = (*table).symbols[(*table).first_sym[len] + off];
+          break;
+        }
+      }
+      len = len + 1;
+    }
+    if found < 0 { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+    chunk = str_concat(chunk, zstd_byte_to_str(found as u8));
+    chunk_n = chunk_n + 1usize;
+    if chunk_n == 512usize {
+      out = str_concat(out, chunk);
+      chunk = "";
+      chunk_n = 0usize;
+    }
+    produced = produced + 1usize;
+  }
+  if r.remaining != 0usize || r.overflow {
+    return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+  }
+  if chunk_n > 0usize { out = str_concat(out, chunk); }
+  return ZstdDecodePart(out, 0usize, true, COMPRESS_OK);
+}
+
+fn zstd_decode_literals(block: str,
+                        state: view mut ZstdState) -> ZstdDecodePart {
+  usize bn = str_len(block);
+  if bn < 1usize { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+  u8 b0 = block[0];
+  i32 ltype = (b0 & 3u8) as i32;
+  i32 sfmt = ((b0 >> 2u8) & 3u8) as i32;
+  if ltype == 0 || ltype == 1 {
+    usize hdr_len = 1usize;
+    usize regen = 0usize;
+    if sfmt == 0 || sfmt == 2 {
+      hdr_len = 1usize;
+      regen = (b0 >> 3u8) as usize;
+    } else if sfmt == 1 {
+      hdr_len = 2usize;
+      if bn < 2usize { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+      regen = ((b0 >> 4u8) as usize) | ((block[1] as usize) << 4usize);
+    } else {
+      hdr_len = 3usize;
+      if bn < 3usize { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+      regen = ((b0 >> 4u8) as usize) | ((block[1] as usize) << 4usize) |
+              ((block[2] as usize) << 12usize);
+    }
+    if regen > ZSTD_BLOCK_MAX {
+      return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+    }
+    if ltype == 0 {
+      if hdr_len + regen > bn {
+        return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+      }
+      str lits = slice_fast(block, hdr_len, regen);
+      return ZstdDecodePart(lits, hdr_len + regen, true, COMPRESS_OK);
+    }
+    if hdr_len + 1usize > bn {
+      return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+    }
+    str lits = repeat_byte(block[hdr_len], regen);
+    return ZstdDecodePart(lits, hdr_len + 1usize, true, COMPRESS_OK);
+  }
+  usize hdr_len = 0usize;
+  usize lit_size = 0usize;
+  usize lit_csize = 0usize;
+  bool single = false;
+  if sfmt == 0 || sfmt == 1 {
+    if bn < 3usize { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+    u32 lhc = (block[0] as u32) | ((block[1] as u32) << 8u32) |
+              ((block[2] as u32) << 16u32);
+    hdr_len = 3usize;
+    lit_size = ((lhc >> 4u32) & 1023u32) as usize;
+    lit_csize = ((lhc >> 14u32) & 1023u32) as usize;
+    single = sfmt == 0;
+  } else if sfmt == 2 {
+    if bn < 4usize { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+    u32 lhc = (block[0] as u32) | ((block[1] as u32) << 8u32) |
+              ((block[2] as u32) << 16u32) | ((block[3] as u32) << 24u32);
+    hdr_len = 4usize;
+    lit_size = ((lhc >> 4u32) & 16383u32) as usize;
+    lit_csize = ((lhc >> 18u32) & 16383u32) as usize;
+    single = false;
+  } else {
+    if bn < 5usize { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+    u32 lhc = (block[0] as u32) | ((block[1] as u32) << 8u32) |
+              ((block[2] as u32) << 16u32) | ((block[3] as u32) << 24u32);
+    hdr_len = 5usize;
+    lit_size = ((lhc >> 4u32) & 262143u32) as usize;
+    lit_csize = ((lhc >> 22u32) as usize) +
+                ((block[4] as usize) << 10usize);
+    single = false;
+  }
+  if lit_size > ZSTD_BLOCK_MAX {
+    return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+  }
+  if !single && lit_size < 6usize {
+    return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+  }
+  if hdr_len + lit_csize > bn {
+    return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+  }
+  str content = slice_fast(block, hdr_len, lit_csize);
+  usize tree_used = 0usize;
+  if ltype == 2 {
+    ZstdHuffTree tr = zstd_read_huff_tree(content);
+    if !tr.ok { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+    (*state).huff = tr.table;
+    (*state).has_huff = true;
+    tree_used = tr.used;
+  } else {
+    if !(*state).has_huff {
+      return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+    }
+  }
+  if tree_used > lit_csize {
+    return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+  }
+  usize streams_len = lit_csize - tree_used;
+  if single {
+    if streams_len < 1usize {
+      return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+    }
+    str stream = slice_fast(content, tree_used, streams_len);
+    ZstdDecodePart d = zstd_huff_decode_stream(stream, lit_size,
+                                               &(*state).huff);
+    if !d.ok { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+    return ZstdDecodePart(d.data, hdr_len + lit_csize, true, COMPRESS_OK);
+  }
+  if streams_len < 10usize {
+    return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+  }
+  usize jp = tree_used;
+  usize l1 = (content[jp] as usize) | ((content[jp + 1usize] as usize) << 8usize);
+  usize l2 = (content[jp + 2usize] as usize) | ((content[jp + 3usize] as usize) << 8usize);
+  usize l3 = (content[jp + 4usize] as usize) | ((content[jp + 5usize] as usize) << 8usize);
+  if l1 == 0usize || l2 == 0usize || l3 == 0usize {
+    return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+  }
+  usize sum6 = 6usize + l1 + l2 + l3;
+  if sum6 >= streams_len {
+    return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+  }
+  usize l4 = streams_len - sum6;
+  if l4 == 0usize {
+    return zstd_fail_part(COMPRESS_ERR_MALFORMED);
+  }
+  usize seg = (lit_size + 3usize) / 4usize;
+  usize last_size = lit_size - 3usize * seg;
+  usize sp = tree_used + 6usize;
+  str s1 = slice_fast(content, sp, l1);
+  sp = sp + l1;
+  str s2 = slice_fast(content, sp, l2);
+  sp = sp + l2;
+  str s3 = slice_fast(content, sp, l3);
+  sp = sp + l3;
+  str s4 = slice_fast(content, sp, l4);
+  ZstdDecodePart d1 = zstd_huff_decode_stream(s1, seg, &(*state).huff);
+  if !d1.ok { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+  ZstdDecodePart d2 = zstd_huff_decode_stream(s2, seg, &(*state).huff);
+  if !d2.ok { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+  ZstdDecodePart d3 = zstd_huff_decode_stream(s3, seg, &(*state).huff);
+  if !d3.ok { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+  ZstdDecodePart d4 = zstd_huff_decode_stream(s4, last_size, &(*state).huff);
+  if !d4.ok { return zstd_fail_part(COMPRESS_ERR_MALFORMED); }
+  str left = str_concat(d1.data, d2.data);
+  str right = str_concat(d3.data, d4.data);
+  str lits = str_concat(left, right);
+  return ZstdDecodePart(lits, hdr_len + lit_csize, true, COMPRESS_OK);
+}
+
+fn zstd_default_norm(kind: i32) -> i32[256] {
+  i32[256] n = zstd_zero_256();
+  i32 i = 0;
+  if kind == 0 {
+    i32[36] v = [4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+                 2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+                 -1, -1, -1, -1];
+    while i < 36 { n[i] = v[i]; i = i + 1; }
+  } else if kind == 1 {
+    i32[53] v = [1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+                 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+                 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1,
+                 -1, -1, -1, -1, -1];
+    while i < 53 { n[i] = v[i]; i = i + 1; }
+  } else {
+    i32[29] v = [1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+                 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1];
+    while i < 29 { n[i] = v[i]; i = i + 1; }
+  }
+  return n;
+}
+
+fn zstd_read_seq_table(mode: i32, block: str, bn: usize,
+                       pos: view mut usize, max_sym: i32, max_log: i32,
+                       kind: i32, prev: view ZstdFseTable, has_prev: bool,
+                       out: view mut ZstdFseTable) -> i32 {
+  if mode == 0 {
+    i32[256] norm = zstd_default_norm(kind);
+    i32 alog = 6;
+    if kind == 2 { alog = 5; }
+    if !zstd_fse_build(norm, max_sym, alog, out) {
+      return COMPRESS_ERR_MALFORMED;
+    }
+    return COMPRESS_OK;
+  }
+  if mode == 1 {
+    if (*pos) >= bn { return COMPRESS_ERR_MALFORMED; }
+    i32 sym = block[*pos] as i32;
+    *pos = *pos + 1usize;
+    if sym < 0 || sym > max_sym { return COMPRESS_ERR_MALFORMED; }
+    (*out).valid = true;
+    (*out).log = 0;
+    (*out).cells[0] = sym;
+    return COMPRESS_OK;
+  }
+  if mode == 2 {
+    ZstdNCount nc = zstd_fse_read_ncount(block, *pos, bn, max_sym + 1);
+    if !nc.ok { return COMPRESS_ERR_MALFORMED; }
+    if nc.log > max_log { return COMPRESS_ERR_MALFORMED; }
+    if !zstd_fse_build(nc.norm, nc.max_sym, nc.log, out) {
+      return COMPRESS_ERR_MALFORMED;
+    }
+    *pos = *pos + nc.used;
+    return COMPRESS_OK;
+  }
+  if !has_prev || !(*prev).valid { return COMPRESS_ERR_MALFORMED; }
+  zstd_fse_copy(prev, out);
+  return COMPRESS_OK;
+}
+
+fn zstd_ll_base(sym: i32) -> i32 {
+  if sym <= 15 { return sym; }
+  if sym <= 19 { return 16 + (sym - 16) * 2; }
+  if sym == 20 { return 24; }
+  if sym == 21 { return 28; }
+  if sym == 22 { return 32; }
+  if sym == 23 { return 40; }
+  if sym == 24 { return 48; }
+  if sym == 25 { return 64; }
+  return 1 << (sym - 19);
+}
+
+fn zstd_ll_bits(sym: i32) -> i32 {
+  if sym <= 15 { return 0; }
+  if sym <= 19 { return 1; }
+  if sym <= 21 { return 2; }
+  if sym <= 23 { return 3; }
+  if sym == 24 { return 4; }
+  if sym == 25 { return 6; }
+  return sym - 19;
+}
+
+fn zstd_ml_base(sym: i32) -> i32 {
+  if sym <= 31 { return sym + 3; }
+  if sym == 32 { return 35; }
+  if sym == 33 { return 37; }
+  if sym == 34 { return 39; }
+  if sym == 35 { return 41; }
+  if sym == 36 { return 43; }
+  if sym == 37 { return 47; }
+  if sym == 38 { return 51; }
+  if sym == 39 { return 59; }
+  if sym == 40 { return 67; }
+  if sym == 41 { return 83; }
+  if sym == 42 { return 99; }
+  return 3 + (1 << (sym - 36));
+}
+
+fn zstd_ml_bits(sym: i32) -> i32 {
+  if sym <= 31 { return 0; }
+  if sym <= 35 { return 1; }
+  if sym <= 37 { return 2; }
+  if sym <= 39 { return 3; }
+  if sym <= 41 { return 4; }
+  if sym == 42 { return 5; }
+  return sym - 36;
+}
+
+fn zstd_of_base(sym: i32) -> u64 {
+  if sym <= 0 { return 0u64; }
+  if sym == 1 { return 1u64; }
+  return (1u64 << (sym as u64)) - 3u64;
+}
+
+fn zstd_repeat_pattern(piece: str, count: usize) -> str {
+  str out = "";
+  str block = piece;
+  usize rem = count;
+  while rem > 0usize {
+    if (rem & 1usize) != 0usize {
+      out = str_concat(out, block);
+    }
+    rem = rem >> 1usize;
+    if rem > 0usize {
+      block = str_concat(block, block);
+    }
+  }
+  return out;
+}
+
+fn zstd_append_match(out: str, offset: usize, count: usize) -> str {
+  if count == 0usize { return out; }
+  usize olen = str_len(out);
+  if offset == 0usize || offset > olen { return out; }
+  if count <= offset {
+    return str_concat(out, slice_fast(out, olen - offset, count));
+  }
+  str pattern = slice_fast(out, olen - offset, offset);
+  usize full = count / offset;
+  usize rem = count - full * offset;
+  str repeated = zstd_repeat_pattern(pattern, full);
+  str res = str_concat(out, repeated);
+  if rem > 0usize {
+    res = str_concat(res, slice_fast(pattern, 0usize, rem));
+  }
+  return res;
+}
+
+fn zstd_decode_compressed_block(block: str, out0: str,
+                                state: view mut ZstdState) -> ZstdBlockDecode {
+  ZstdDecodePart lit = zstd_decode_literals(block, state);
+  if !lit.ok { return zstd_fail_block(lit.error); }
+  str lits = lit.data;
+  usize lit_len = str_len(lits);
+  usize bn = str_len(block);
+  usize cur = lit.used;
+  if cur >= bn { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+  u8 b0 = block[cur];
+  cur = cur + 1usize;
+  i32 nseq = 0;
+  if b0 < 128u8 {
+    nseq = b0 as i32;
+  } else if b0 < 255u8 {
+    if cur >= bn { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+    nseq = (((b0 as i32) - 128) << 8) + (block[cur] as i32);
+    cur = cur + 1usize;
+  } else {
+    if cur + 2usize > bn { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+    nseq = (block[cur] as i32) + ((block[cur + 1usize] as i32) << 8) + 32512;
+    cur = cur + 2usize;
+  }
+  if nseq == 0 {
+    if cur != bn { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+    str out = str_concat(out0, lits);
+    return ZstdBlockDecode(out, true, COMPRESS_OK);
+  }
+  if nseq > 43690 { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+  if cur >= bn { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+  u8 modes = block[cur];
+  cur = cur + 1usize;
+  if (modes & 3u8) != 0u8 {
+    return zstd_fail_block(COMPRESS_ERR_MALFORMED);
+  }
+  i32 ll_mode = ((modes >> 6u8) & 3u8) as i32;
+  i32 of_mode = ((modes >> 4u8) & 3u8) as i32;
+  i32 ml_mode = ((modes >> 2u8) & 3u8) as i32;
+  ZstdFseTable ll = zstd_zero_fse();
+  ZstdFseTable of = zstd_zero_fse();
+  ZstdFseTable ml = zstd_zero_fse();
+  i32 err = zstd_read_seq_table(ll_mode, block, bn, &mut cur,
+                                35, 9, 0, &(*state).ll,
+                                (*state).has_seq, &mut ll);
+  if err != COMPRESS_OK { return zstd_fail_block(err); }
+  err = zstd_read_seq_table(of_mode, block, bn, &mut cur,
+                            31, 8, 2, &(*state).of,
+                            (*state).has_seq, &mut of);
+  if err != COMPRESS_OK { return zstd_fail_block(err); }
+  err = zstd_read_seq_table(ml_mode, block, bn, &mut cur,
+                            52, 9, 1, &(*state).ml,
+                            (*state).has_seq, &mut ml);
+  if err != COMPRESS_OK { return zstd_fail_block(err); }
+  if cur >= bn { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+  str stream = slice_fast(block, cur, bn - cur);
+  ZstdRev r = zstd_rev_new(stream);
+  if !r.valid { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+  u64 sll_v = zstd_rev_read(&mut r, ll.log);
+  if r.overflow { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+  u64 sof_v = zstd_rev_read(&mut r, of.log);
+  if r.overflow { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+  u64 sml_v = zstd_rev_read(&mut r, ml.log);
+  if r.overflow { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+  i32 sll = sll_v as i32;
+  i32 sof = sof_v as i32;
+  i32 sml = sml_v as i32;
+  i32 ll_ts = 1 << ll.log;
+  i32 of_ts = 1 << of.log;
+  i32 ml_ts = 1 << ml.log;
+  if sll < 0 || sll >= ll_ts || sof < 0 || sof >= of_ts ||
+     sml < 0 || sml >= ml_ts {
+    return zstd_fail_block(COMPRESS_ERR_MALFORMED);
+  }
+  usize rep1 = (*state).rep1;
+  usize rep2 = (*state).rep2;
+  usize rep3 = (*state).rep3;
+  usize out_start = str_len(out0);
+  str out = out0;
+  usize lit_pos = 0usize;
+  i32 si = 0;
+  while si < nseq {
+    i32 cll = ll.cells[sll];
+    i32 cof = of.cells[sof];
+    i32 cml = ml.cells[sml];
+    i32 s_ll = cll & 255;
+    i32 s_of = cof & 255;
+    i32 s_ml = cml & 255;
+    i32 nb_ll = (cll >> 8) & 15;
+    i32 base_ll = cll >> 16;
+    i32 nb_of = (cof >> 8) & 15;
+    i32 base_of = cof >> 16;
+    i32 nb_ml = (cml >> 8) & 15;
+    i32 base_ml = cml >> 16;
+    i32 ll_base = zstd_ll_base(s_ll);
+    i32 ll_extra = zstd_ll_bits(s_ll);
+    i32 ml_base = zstd_ml_base(s_ml);
+    i32 ml_extra = zstd_ml_bits(s_ml);
+    i32 of_extra = s_of;
+    u64 of_base = zstd_of_base(s_of);
+    u64 ofval = 0u64;
+    if of_extra > 0 {
+      ofval = zstd_rev_read(&mut r, of_extra);
+      if r.overflow { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+    }
+    u64 mlval = 0u64;
+    if ml_extra > 0 {
+      mlval = zstd_rev_read(&mut r, ml_extra);
+      if r.overflow { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+    }
+    u64 llval = 0u64;
+    if ll_extra > 0 {
+      llval = zstd_rev_read(&mut r, ll_extra);
+      if r.overflow { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+    }
+    i32 lit_len_i = ll_base + (llval as i32);
+    i32 match_len_i = ml_base + (mlval as i32);
+    if lit_len_i < 0 || match_len_i <= 0 {
+      return zstd_fail_block(COMPRESS_ERR_MALFORMED);
+    }
+    i32 ll0 = 0;
+    if ll_base == 0 { ll0 = 1; }
+    u64 offset = 0u64;
+    if of_extra > 1 {
+      offset = of_base + ofval;
+      rep3 = rep2;
+      rep2 = rep1;
+      rep1 = offset as usize;
+    } else if of_extra == 0 {
+      if ll0 == 0 {
+        offset = rep1 as u64;
+      } else {
+        offset = rep2 as u64;
+        rep2 = rep1;
+        rep1 = offset as usize;
+      }
+    } else {
+      u64 ov = 1u64 + (ll0 as u64) + ofval;
+      u64 temp = 0u64;
+      if ov == 3u64 {
+        if rep1 == 0usize {
+          return zstd_fail_block(COMPRESS_ERR_MALFORMED);
+        }
+        temp = (rep1 - 1usize) as u64;
+      } else if ov == 1u64 {
+        temp = rep2 as u64;
+      } else {
+        temp = rep3 as u64;
+      }
+      if temp == 0u64 {
+        return zstd_fail_block(COMPRESS_ERR_MALFORMED);
+      }
+      offset = temp;
+      if ov != 1u64 {
+        rep3 = rep2;
+      }
+      rep2 = rep1;
+      rep1 = offset as usize;
+    }
+    usize llen = lit_len_i as usize;
+    usize mlen = match_len_i as usize;
+    if llen > lit_len - lit_pos {
+      return zstd_fail_block(COMPRESS_ERR_MALFORMED);
+    }
+    usize delta = str_len(out) - out_start;
+    if delta + llen + mlen > ZSTD_BLOCK_MAX {
+      return zstd_fail_block(COMPRESS_ERR_MALFORMED);
+    }
+    if llen > 0usize {
+      out = str_concat(out, slice_fast(lits, lit_pos, llen));
+      lit_pos = lit_pos + llen;
+    }
+    if offset == 0u64 || offset > (str_len(out) as u64) {
+      return zstd_fail_block(COMPRESS_ERR_MALFORMED);
+    }
+    // Offsets into frame output obey the frame window; offsets into the
+    // supplied raw-content dictionary prefix may reach the whole dictionary.
+    if offset <= ((str_len(out) - (*state).dict_len) as u64) &&
+       offset > ((*state).window as u64) {
+      return zstd_fail_block(COMPRESS_ERR_MALFORMED);
+    }
+    out = zstd_append_match(out, offset as usize, mlen);
+    if si != nseq - 1 {
+      u64 lv = zstd_rev_read(&mut r, nb_ll);
+      if r.overflow { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+      u64 mv = zstd_rev_read(&mut r, nb_ml);
+      if r.overflow { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+      u64 ov = zstd_rev_read(&mut r, nb_of);
+      if r.overflow { return zstd_fail_block(COMPRESS_ERR_MALFORMED); }
+      sll = base_ll + (lv as i32);
+      sml = base_ml + (mv as i32);
+      sof = base_of + (ov as i32);
+      if sll < 0 || sll >= ll_ts || sof < 0 || sof >= of_ts ||
+         sml < 0 || sml >= ml_ts {
+        return zstd_fail_block(COMPRESS_ERR_MALFORMED);
+      }
+    }
+    si = si + 1;
+  }
+  if r.overflow || r.remaining != 0usize {
+    return zstd_fail_block(COMPRESS_ERR_MALFORMED);
+  }
+  if lit_pos < lit_len {
+    usize rem = lit_len - lit_pos;
+    if (str_len(out) - out_start) + rem > ZSTD_BLOCK_MAX {
+      return zstd_fail_block(COMPRESS_ERR_MALFORMED);
+    }
+    out = str_concat(out, slice_fast(lits, lit_pos, rem));
+  }
+  (*state).rep1 = rep1;
+  (*state).rep2 = rep2;
+  (*state).rep3 = rep3;
+  zstd_fse_copy(&ll, &mut (*state).ll);
+  zstd_fse_copy(&of, &mut (*state).of);
+  zstd_fse_copy(&ml, &mut (*state).ml);
+  (*state).has_seq = true;
+  return ZstdBlockDecode(out, true, COMPRESS_OK);
+}
+
+fn zstd_is_frame_magic(s: str, pos: usize) -> bool {
+  if pos + 4usize > str_len(s) { return false; }
+  return s[pos] == 40u8 && s[pos + 1usize] == 181u8 &&
+         s[pos + 2usize] == 47u8 && s[pos + 3usize] == 253u8;
+}
+
+fn zstd_is_skippable_magic(s: str, pos: usize) -> bool {
+  if pos + 4usize > str_len(s) { return false; }
+  return s[pos] >= 80u8 && s[pos] <= 95u8 &&
+         s[pos + 1usize] == 42u8 && s[pos + 2usize] == 77u8 &&
+         s[pos + 3usize] == 24u8;
+}
+
+fn zstd_is_magic_prefix(s: str, pos: usize) -> bool {
+  usize rem = str_len(s) - pos;
+  if rem == 0usize || rem >= 4usize { return false; }
+  bool frame_ok = true;
+  bool skip_ok = true;
+  usize i = 0usize;
+  while i < rem {
+    u8 b = s[pos + i];
+    if i == 0usize {
+      if b != 40u8 { frame_ok = false; }
+      if b < 80u8 || b > 95u8 { skip_ok = false; }
+    } else if i == 1usize {
+      if b != 181u8 { frame_ok = false; }
+      if b != 42u8 { skip_ok = false; }
+    } else {
+      if b != 47u8 { frame_ok = false; }
+      if b != 77u8 { skip_ok = false; }
+    }
+    i = i + 1usize;
+  }
+  return frame_ok || skip_ok;
+}
+
+fn zstd_fail_frame(out: str, dict_len: usize, end: usize,
+                   error: i32) -> DeflateDecode {
+  str data = out;
+  if dict_len > 0usize {
+    str src = data;
+    usize out_len = str_len(src);
+    data = slice_fast(src, dict_len, out_len - dict_len);
+  }
+  return DeflateDecode(data, end, false, error);
+}
+
+fn zstd_decode_one_frame(s: str, start: usize,
+                         dict: str) -> DeflateDecode {
+  usize n = str_len(s);
+  if !zstd_is_frame_magic(s, start) {
+    return deflate_fail("", start, COMPRESS_ERR_MALFORMED);
+  }
+  usize pos = start + 4usize;
+  if pos >= n { return deflate_fail("", pos, COMPRESS_ERR_TRUNCATED); }
+  u8 fhd = s[pos];
+  pos = pos + 1usize;
+  if (fhd & 8u8) != 0u8 || (fhd & 16u8) != 0u8 {
+    return deflate_fail("", pos, COMPRESS_ERR_MALFORMED);
+  }
+  i32 fcs_flag = ((fhd >> 6u8) & 3u8) as i32;
+  bool single = (fhd & 32u8) != 0u8;
+  bool has_checksum = (fhd & 4u8) != 0u8;
+  i32 dict_flag = (fhd & 3u8) as i32;
+  u64 window_size = 0u64;
+  if !single {
+    if pos >= n { return deflate_fail("", pos, COMPRESS_ERR_TRUNCATED); }
+    u8 wd = s[pos];
+    pos = pos + 1usize;
+    i32 wlog = 10 + ((wd >> 3u8) as i32);
+    u64 wbase = 1u64 << (wlog as u64);
+    window_size = wbase + ((wbase >> 3u64) * ((wd & 7u8) as u64));
+  }
+  if dict_flag != 0 {
+    i32 dsize = 1;
+    if dict_flag == 2 { dsize = 2; }
+    else if dict_flag == 3 { dsize = 4; }
+    if pos + (dsize as usize) > n {
+      return deflate_fail("", pos, COMPRESS_ERR_TRUNCATED);
+    }
+    u64 dict_id = 0u64;
+    i32 di = 0;
+    while di < dsize {
+      dict_id = dict_id | ((s[pos + (di as usize)] as u64) << ((di * 8) as u64));
+      di = di + 1;
+    }
+    pos = pos + (dsize as usize);
+    if dict_id != 0u64 {
+      return deflate_fail("", pos, COMPRESS_ERR_DICTIONARY);
+    }
+    return deflate_fail("", pos, COMPRESS_ERR_MALFORMED);
+  }
+  bool has_fcs = true;
+  i32 fcs_size = 0;
+  if fcs_flag == 0 {
+    if single { fcs_size = 1; } else { has_fcs = false; }
+  } else if fcs_flag == 1 {
+    fcs_size = 2;
+  } else if fcs_flag == 2 {
+    fcs_size = 4;
+  } else {
+    fcs_size = 8;
+  }
+  u64 fcs = 0u64;
+  if has_fcs {
+    if pos + (fcs_size as usize) > n {
+      return deflate_fail("", pos, COMPRESS_ERR_TRUNCATED);
+    }
+    i32 fi = 0;
+    while fi < fcs_size {
+      fcs = fcs | ((s[pos + (fi as usize)] as u64) << ((fi * 8) as u64));
+      fi = fi + 1;
+    }
+    if fcs_flag == 1 { fcs = fcs + 256u64; }
+    pos = pos + (fcs_size as usize);
+  }
+  if single {
+    window_size = fcs;
+  }
+  usize dlen = str_len(dict);
+  ZstdState st = zstd_state_new(window_size as usize, dlen);
+  str out = dict;
+  u64 total = 0u64;
+  bool last = false;
+  while !last {
+    if pos + 3usize > n {
+      return zstd_fail_frame(out, dlen, pos, COMPRESS_ERR_TRUNCATED);
+    }
+    u64 h = (s[pos] as u64) | ((s[pos + 1usize] as u64) << 8u64) |
+            ((s[pos + 2usize] as u64) << 16u64);
+    pos = pos + 3usize;
+    last = (h & 1u64) != 0u64;
+    i32 btype = ((h >> 1u64) & 3u64) as i32;
+    usize bsize = (h >> 3u64) as usize;
+    usize before = str_len(out);
+    if btype == 0 {
+      if bsize > ZSTD_BLOCK_MAX {
+        return zstd_fail_frame(out, dlen, pos, COMPRESS_ERR_MALFORMED);
+      }
+      if pos + bsize > n {
+        return zstd_fail_frame(out, dlen, pos, COMPRESS_ERR_TRUNCATED);
+      }
+      out = str_concat(out, slice_fast(s, pos, bsize));
+      pos = pos + bsize;
+    } else if btype == 1 {
+      if bsize > ZSTD_BLOCK_MAX {
+        return zstd_fail_frame(out, dlen, pos, COMPRESS_ERR_MALFORMED);
+      }
+      if pos >= n {
+        return zstd_fail_frame(out, dlen, pos, COMPRESS_ERR_TRUNCATED);
+      }
+      u8 rb = s[pos];
+      pos = pos + 1usize;
+      out = str_concat(out, repeat_byte(rb, bsize));
+    } else if btype == 2 {
+      if bsize > ZSTD_BLOCK_MAX {
+        return zstd_fail_frame(out, dlen, pos, COMPRESS_ERR_MALFORMED);
+      }
+      if pos + bsize > n {
+        return zstd_fail_frame(out, dlen, pos, COMPRESS_ERR_TRUNCATED);
+      }
+      ZstdBlockDecode bd = zstd_decode_compressed_block(
+        slice_fast(s, pos, bsize), out, &mut st);
+      if !bd.ok { return zstd_fail_frame(out, dlen, pos, bd.error); }
+      out = bd.data;
+      pos = pos + bsize;
+    } else {
+      return zstd_fail_frame(out, dlen, pos, COMPRESS_ERR_MALFORMED);
+    }
+    total = total + ((str_len(out) - before) as u64);
+  }
+  if has_fcs && total != fcs {
+    return zstd_fail_frame(out, dlen, pos, COMPRESS_ERR_MALFORMED);
+  }
+  str content = out;
+  if dlen > 0usize {
+    str src = content;
+    usize out_len = str_len(src);
+    content = slice_fast(src, dlen, out_len - dlen);
+  }
+  if has_checksum {
+    if pos + 4usize > n {
+      return deflate_fail(content, pos, COMPRESS_ERR_TRUNCATED);
+    }
+    u32 want = read_u32_le(s, pos);
+    pos = pos + 4usize;
+    if zstd_content_checksum(content) != want {
+      return deflate_fail(content, pos, COMPRESS_ERR_CHECKSUM);
+    }
+  }
+  return DeflateDecode(content, pos, true, COMPRESS_OK);
+}
+
+fn zstd_decode_core_dict(s: str, dict0: str) -> DeflateDecode {
+  usize n = str_len(s);
+  if n < 4usize { return deflate_fail("", 0usize, COMPRESS_ERR_TRUNCATED); }
+  if str_len(dict0) > ZSTD_DICT_MAX {
+    return deflate_fail("", 0usize, COMPRESS_ERR_UNSUPPORTED);
+  }
+  str dict = dict0;
+  usize pos = 0usize;
+  str out = "";
+  while pos < n {
+    if n - pos < 4usize {
+      if zstd_is_magic_prefix(s, pos) {
+        return deflate_fail(out, pos, COMPRESS_ERR_TRUNCATED);
+      }
+      return deflate_fail(out, pos, COMPRESS_ERR_TRAILING);
+    }
+    if zstd_is_skippable_magic(s, pos) {
+      if n - pos < 8usize {
+        return deflate_fail(out, pos, COMPRESS_ERR_TRUNCATED);
+      }
+      u32 skip_size = read_u32_le(s, pos + 4usize);
+      if (skip_size as u64) > ((n - pos - 8usize) as u64) {
+        return deflate_fail(out, pos, COMPRESS_ERR_TRUNCATED);
+      }
+      pos = pos + 8usize + (skip_size as usize);
+      continue;
+    }
+    if !zstd_is_frame_magic(s, pos) {
+      if pos == 0usize {
+        return deflate_fail(out, pos, COMPRESS_ERR_MALFORMED);
+      }
+      return deflate_fail(out, pos, COMPRESS_ERR_TRAILING);
+    }
+    DeflateDecode d = zstd_decode_one_frame(s, pos, dict);
+    if !d.ok {
+      return deflate_fail(str_concat(out, d.data), d.end, d.error);
+    }
+    out = str_concat(out, d.data);
+    pos = d.end;
+  }
+  return DeflateDecode(out, n, true, COMPRESS_OK);
+}
+
+fn zstd_decode_core(s: str) -> DeflateDecode {
+  return zstd_decode_core_dict(s, "");
+}
+
+// ---- Bounded RFC 8878 zstd encoder --------------------------------------
+//
+// Emits a single-segment frame (8-byte Frame_Content_Size) with content
+// checksum (low 32 bits of XXH64), splitting input into 8192-byte blocks.
+// Each block is encoded as the smallest of Raw block, RLE block, or a
+// Compressed block (type 2) carrying LZ77 sequences over at most 65536 bytes
+// of history and literals in Raw/RLE or
+// direct-weight Huffman (single stream for <=1023 bytes, 4 streams otherwise)
+// form. Sequence symbols use the RFC 8878 predefined FSE tables, and offsets
+// reuse the repeat-offset codes when applicable; optional raw-content
+// dictionary bytes supply bounded history before the frame without a
+// dictionary header/id (only the last ZSTD_ENC_WINDOW bytes are referenced).
+// Window beyond the frame content and content size fields use the
+// single-segment header only. Blocks are bounded to ZSTD_ENC_BLOCK_SIZE
+// regenerated bytes, ZSTD_ENC_MAX_SEQS sequences per block and a 65536-byte
+// lookback window.
+
+const ZSTD_ENC_BLOCK_SIZE: usize = 8192usize;
+const ZSTD_ENC_WINDOW: usize = 65536usize;
+const ZSTD_ENC_HASH_SIZE: i32 = 2048;
+const ZSTD_ENC_MAX_SEQS: i32 = 2048;
+
+fn zstd_zero_64() -> i32[64] {
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+fn zstd_zero_2048() -> i32[2048] {
+  return [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+}
+
+fn zstd_rotl64(x: u64, r: u64) -> u64 {
+  return (x << r) | (x >> (64u64 - r));
+}
+
+fn zstd_xxh_round(acc: u64, input: u64) -> u64 {
+  u64 p2 = 14029467366897019727u64;
+  u64 p1 = 11400714785074694791u64;
+  u64 a = hash::add_wrap_u64(acc, hash::mul_wrap_u64(input, p2));
+  a = zstd_rotl64(a, 31u64);
+  return hash::mul_wrap_u64(a, p1);
+}
+
+fn zstd_xxh_merge(acc: u64, val: u64) -> u64 {
+  u64 p1 = 11400714785074694791u64;
+  u64 p4 = 9650029242287828579u64;
+  u64 v = zstd_xxh_round(0u64, val);
+  u64 a = acc ^ v;
+  return hash::add_wrap_u64(hash::mul_wrap_u64(a, p1), p4);
+}
+
+fn zstd_xxh64(s: str) -> u64 {
+  u64 p1 = 11400714785074694791u64;
+  u64 p2 = 14029467366897019727u64;
+  u64 p3 = 1609587929392839161u64;
+  u64 p4 = 9650029242287828579u64;
+  u64 p5 = 2870177450012600261u64;
+  usize n = str_len(s);
+  usize pos = 0usize;
+  u64 h = 0u64;
+  if n >= 32usize {
+    u64 v1 = hash::add_wrap_u64(hash::add_wrap_u64(0u64, p1), p2);
+    u64 v2 = p2;
+    u64 v3 = 0u64;
+    u64 v4 = hash::sub_wrap_u64(0u64, p1);
+    while pos + 32usize <= n {
+      v1 = zstd_xxh_round(v1, read_u64_le(s, pos));
+      v2 = zstd_xxh_round(v2, read_u64_le(s, pos + 8usize));
+      v3 = zstd_xxh_round(v3, read_u64_le(s, pos + 16usize));
+      v4 = zstd_xxh_round(v4, read_u64_le(s, pos + 24usize));
+      pos = pos + 32usize;
+    }
+    h = hash::add_wrap_u64(
+          hash::add_wrap_u64(zstd_rotl64(v1, 1u64), zstd_rotl64(v2, 7u64)),
+          hash::add_wrap_u64(zstd_rotl64(v3, 12u64), zstd_rotl64(v4, 18u64)));
+    h = zstd_xxh_merge(h, v1);
+    h = zstd_xxh_merge(h, v2);
+    h = zstd_xxh_merge(h, v3);
+    h = zstd_xxh_merge(h, v4);
+  } else {
+    h = p5;
+  }
+  h = hash::add_wrap_u64(h, n as u64);
+  while pos + 8usize <= n {
+    u64 k1 = zstd_xxh_round(0u64, read_u64_le(s, pos));
+    h = h ^ k1;
+    h = hash::add_wrap_u64(hash::mul_wrap_u64(zstd_rotl64(h, 27u64), p1), p4);
+    pos = pos + 8usize;
+  }
+  if pos + 4usize <= n {
+    u64 k1 = read_u32_le(s, pos) as u64;
+    h = h ^ hash::mul_wrap_u64(k1, p1);
+    h = hash::add_wrap_u64(hash::mul_wrap_u64(zstd_rotl64(h, 23u64), p2), p3);
+    pos = pos + 4usize;
+  }
+  while pos < n {
+    u64 k1 = s[pos] as u64;
+    h = h ^ hash::mul_wrap_u64(k1, p5);
+    h = hash::mul_wrap_u64(zstd_rotl64(h, 11u64), p1);
+    pos = pos + 1usize;
+  }
+  h = h ^ (h >> 33u64);
+  h = hash::mul_wrap_u64(h, p2);
+  h = h ^ (h >> 29u64);
+  h = hash::mul_wrap_u64(h, p3);
+  h = h ^ (h >> 32u64);
+  return h;
+}
+
+fn zstd_content_checksum(s: str) -> u32 {
+  return (zstd_xxh64(s) & 4294967295u64) as u32;
+}
+
+struct ZstdEncHash {
+  slots: i32[2048],
+}
+
+fn zstd_hash_slot(s: str, pos: usize) -> i32 {
+  i32 b0 = s[pos] as i32;
+  i32 b1 = s[pos + 1usize] as i32;
+  i32 b2 = s[pos + 2usize] as i32;
+  return (b0 * 751 + b1 * 37 + b2) & (ZSTD_ENC_HASH_SIZE - 1);
+}
+
+struct ZstdLzParse {
+  lits: str,
+  nseq: i32,
+}
+
+fn zstd_lz_parse(s: str, start: usize, end: usize,
+                 hash: view mut ZstdEncHash,
+                 lit_lens: view mut [i32], match_lens: view mut [i32],
+                 offsets: view mut [i32]) -> ZstdLzParse {
+  str lits = "";
+  i32 nseq = 0;
+  usize p = start;
+  usize lit_start = start;
+  while p < end {
+    usize cand = 0usize;
+    bool has_cand = false;
+    if end - p >= 3usize {
+      i32 slot = zstd_hash_slot(s, p);
+      i32 sv = (*hash).slots[slot];
+      if sv > 0 {
+        usize c = (sv - 1) as usize;
+        if c < p && p - c <= ZSTD_ENC_WINDOW {
+          cand = c;
+          has_cand = true;
+        }
+      }
+      (*hash).slots[slot] = (p as i32) + 1;
+    }
+    usize best_len = 0usize;
+    if has_cand && end - p >= 4usize {
+      usize max_len = end - p;
+      if s[cand] == s[p] && s[cand + 1usize] == s[p + 1usize] &&
+         s[cand + 2usize] == s[p + 2usize] {
+        usize len = 3usize;
+        while len < max_len && s[cand + len] == s[p + len] {
+          len = len + 1usize;
+        }
+        if len >= 4usize { best_len = len; }
+      }
+    }
+    if best_len >= 4usize && nseq < ZSTD_ENC_MAX_SEQS {
+      if p > lit_start {
+        lits = str_concat(lits, slice_fast(s, lit_start, p - lit_start));
+      }
+      lit_lens[nseq] = (p - lit_start) as i32;
+      match_lens[nseq] = best_len as i32;
+      offsets[nseq] = (p - cand) as i32;
+      nseq = nseq + 1;
+      usize k = 1usize;
+      while k < best_len {
+        usize q = p + k;
+        if end - q >= 3usize {
+          i32 slot = zstd_hash_slot(s, q);
+          (*hash).slots[slot] = (q as i32) + 1;
+        }
+        k = k + 1usize;
+      }
+      p = p + best_len;
+      lit_start = p;
+    } else {
+      p = p + 1usize;
+    }
+  }
+  if end > lit_start {
+    lits = str_concat(lits, slice_fast(s, lit_start, end - lit_start));
+  }
+  return ZstdLzParse(lits, nseq);
+}
+
+fn zstd_lit_header(ltype: i32, regen: usize) -> str {
+  if regen <= 31usize {
+    return encoding::byte_to_str((ltype | ((regen as i32) << 3)) as u8);
+  }
+  if regen <= 4095usize {
+    i32 b0 = ltype | (1 << 2) | (((regen as i32) & 15) << 4);
+    i32 b1 = ((regen >> 4usize) & 255usize) as i32;
+    str out = encoding::byte_to_str(b0 as u8);
+    return str_concat(out, encoding::byte_to_str(b1 as u8));
+  }
+  i32 b0 = ltype | (3 << 2) | (((regen as i32) & 15) << 4);
+  i32 b1 = ((regen >> 4usize) & 255usize) as i32;
+  i32 b2 = ((regen >> 12usize) & 255usize) as i32;
+  str out = encoding::byte_to_str(b0 as u8);
+  out = str_concat(out, encoding::byte_to_str(b1 as u8));
+  return str_concat(out, encoding::byte_to_str(b2 as u8));
+}
+
+struct ZstdLitHuff {
+  ok: bool,
+  section: str,
+}
+
+fn zstd_huff_encode_slice(lits: str, start: usize, count: usize,
+                          codes: view [i32], clen: view [i32]) -> str {
+  BitWriter w = bw_new();
+  i32 i = count as i32 - 1;
+  while i >= 0 {
+    i32 b = lits[start + (i as usize)] as i32;
+    w = bw_put(w, codes[b] as u64, clen[b]);
+    i = i - 1;
+  }
+  w = bw_put(w, 1u64, 1);
+  return bw_finish(w);
+}
+
+fn zstd_encode_huff_section(lits: str) -> ZstdLitHuff {
+  usize len = str_len(lits);
+  if len < 2usize { return ZstdLitHuff(false, ""); }
+  i32[288] freq = zero_i32_288();
+  usize i = 0usize;
+  i32 distinct = 0;
+  i32 max_sym = 0;
+  while i < len {
+    i32 b = lits[i] as i32;
+    if freq[b] == 0 { distinct = distinct + 1; }
+    freq[b] = freq[b] + 1;
+    if b > max_sym { max_sym = b; }
+    i = i + 1usize;
+  }
+  if distinct < 2 || max_sym > 128 { return ZstdLitHuff(false, ""); }
+  i32[288] lens = huffman_lengths(freq, 256, 11);
+  i32 table_log = 0;
+  i32 s = 0;
+  while s <= max_sym {
+    if lens[s] > table_log { table_log = lens[s]; }
+    s = s + 1;
+  }
+  if table_log < 1 || table_log > 11 { return ZstdLitHuff(false, ""); }
+  ZstdWeights w = zstd_zero_weights();
+  s = 0;
+  while s < max_sym {
+    if lens[s] > 0 {
+      w.data[s] = table_log + 1 - lens[s];
+    } else {
+      w.data[s] = 0;
+    }
+    s = s + 1;
+  }
+  w.count = max_sym;
+  w.ok = true;
+  ZstdHuffTable tbl = zstd_zero_huff();
+  if !zstd_huff_build(w, &mut tbl) { return ZstdLitHuff(false, ""); }
+  if !tbl.valid { return ZstdLitHuff(false, ""); }
+  i32[256] codes = zstd_zero_256();
+  i32[256] clen = zstd_zero_256();
+  i32 cl = 1;
+  while cl <= tbl.log {
+    i32 cnt = tbl.counts[cl];
+    i32 first_sym = tbl.first_sym[cl];
+    i32 first_code = tbl.first_code[cl];
+    i32 k = 0;
+    while k < cnt {
+      i32 sym = tbl.symbols[first_sym + k];
+      codes[sym] = first_code + k;
+      clen[sym] = cl;
+      k = k + 1;
+    }
+    cl = cl + 1;
+  }
+  i32 hb = 127 + max_sym;
+  str tree = encoding::byte_to_str(hb as u8);
+  i32 nbytes = (max_sym + 1) / 2;
+  i32 j = 0;
+  while j < nbytes {
+    i32 i0 = 2 * j;
+    i32 i1 = i0 + 1;
+    i32 hi = 0;
+    i32 lo = 0;
+    if i0 < max_sym { hi = w.data[i0]; }
+    if i1 < max_sym { lo = w.data[i1]; }
+    tree = str_concat(tree, encoding::byte_to_str(((hi << 4) | lo) as u8));
+    j = j + 1;
+  }
+  usize tree_len = str_len(tree);
+  view [i32] cv = &codes;
+  view [i32] lv = &clen;
+  str single = zstd_huff_encode_slice(lits, 0usize, len, cv, lv);
+  usize single_total = tree_len + str_len(single);
+  if len <= 1023usize && single_total <= 1023usize {
+    u32 lhc = 2u32 | ((len as u32) << 4u32) |
+              ((single_total as u32) << 14u32);
+    str hdr = encoding::byte_to_str((lhc & 255u32) as u8);
+    hdr = str_concat(hdr, encoding::byte_to_str(((lhc >> 8u32) & 255u32) as u8));
+    hdr = str_concat(hdr, encoding::byte_to_str(((lhc >> 16u32) & 255u32) as u8));
+    return ZstdLitHuff(true, str_concat(str_concat(hdr, tree), single));
+  }
+  if len < 6usize { return ZstdLitHuff(false, ""); }
+  usize seg = (len + 3usize) / 4usize;
+  usize last_size = len - 3usize * seg;
+  if seg == 0usize || last_size == 0usize { return ZstdLitHuff(false, ""); }
+  str s1 = zstd_huff_encode_slice(lits, 0usize, seg, cv, lv);
+  str s2 = zstd_huff_encode_slice(lits, seg, seg, cv, lv);
+  str s3 = zstd_huff_encode_slice(lits, 2usize * seg, seg, cv, lv);
+  str s4 = zstd_huff_encode_slice(lits, 3usize * seg, last_size, cv, lv);
+  i32 l1 = str_len(s1) as i32;
+  i32 l2 = str_len(s2) as i32;
+  i32 l3 = str_len(s3) as i32;
+  if l1 > 65535 || l2 > 65535 || l3 > 65535 {
+    return ZstdLitHuff(false, "");
+  }
+  str content = str_concat(tree, encoding::byte_to_str((l1 & 255) as u8));
+  content = str_concat(content, encoding::byte_to_str(((l1 >> 8) & 255) as u8));
+  content = str_concat(content, encoding::byte_to_str((l2 & 255) as u8));
+  content = str_concat(content, encoding::byte_to_str(((l2 >> 8) & 255) as u8));
+  content = str_concat(content, encoding::byte_to_str((l3 & 255) as u8));
+  content = str_concat(content, encoding::byte_to_str(((l3 >> 8) & 255) as u8));
+  content = str_concat(content, s1);
+  content = str_concat(content, s2);
+  content = str_concat(content, s3);
+  content = str_concat(content, s4);
+  usize lit_csize = str_len(content);
+  if len > 262143usize || lit_csize > 262143usize {
+    return ZstdLitHuff(false, "");
+  }
+  u32 lhc = 2u32 | (3u32 << 2u32) | ((len as u32) << 4u32) |
+            (((lit_csize as u32) & 1023u32) << 22u32);
+  str hdr = encoding::byte_to_str((lhc & 255u32) as u8);
+  hdr = str_concat(hdr, encoding::byte_to_str(((lhc >> 8u32) & 255u32) as u8));
+  hdr = str_concat(hdr, encoding::byte_to_str(((lhc >> 16u32) & 255u32) as u8));
+  hdr = str_concat(hdr, encoding::byte_to_str(((lhc >> 24u32) & 255u32) as u8));
+  hdr = str_concat(hdr, encoding::byte_to_str(((lit_csize >> 10usize) & 255usize) as u8));
+  return ZstdLitHuff(true, str_concat(hdr, content));
+}
+
+fn zstd_encode_literals(lits: str) -> str {
+  usize len = str_len(lits);
+  str best = str_concat(zstd_lit_header(0, len), slice_fast(lits, 0usize, len));
+  if len >= 2usize && zstd_all_same(lits, 0usize, len) {
+    str rle = str_concat(zstd_lit_header(1, len),
+                         encoding::byte_to_str(lits[0]));
+    if str_len(rle) < str_len(best) { best = rle; }
+  }
+  if len >= 2usize {
+    ZstdLitHuff h = zstd_encode_huff_section(lits);
+    if h.ok && str_len(h.section) < str_len(best) {
+      best = h.section;
+    }
+  }
+  return best;
+}
+
+struct ZstdFseEncTable {
+  valid: bool,
+  log: i32,
+  cells: i32[512],
+  starts: i32[64],
+  counts: i32[64],
+  states: i32[512],
+}
+
+fn zstd_enc_table_zero() -> ZstdFseEncTable {
+  return ZstdFseEncTable(false, 0, zstd_zero_512(), zstd_zero_64(),
+                         zstd_zero_64(), zstd_zero_512());
+}
+
+fn zstd_enc_table_build(kind: i32, out: view mut ZstdFseEncTable) -> bool {
+  i32[256] norm = zstd_default_norm(kind);
+  i32 alog = 6;
+  i32 max_sym = 35;
+  if kind == 1 { max_sym = 52; }
+  if kind == 2 { alog = 5; max_sym = 31; }
+  ZstdFseTable t = zstd_zero_fse();
+  if !zstd_fse_build(norm, max_sym, alog, &mut t) { return false; }
+  (*out).valid = true;
+  (*out).log = alog;
+  i32 ts = 1 << alog;
+  i32 u = 0;
+  while u < ts {
+    (*out).cells[u] = t.cells[u];
+    u = u + 1;
+  }
+  i32 s = 0;
+  while s < 64 {
+    (*out).counts[s] = 0;
+    (*out).starts[s] = 0;
+    s = s + 1;
+  }
+  u = 0;
+  while u < ts {
+    i32 sym = (*out).cells[u] & 255;
+    (*out).counts[sym] = (*out).counts[sym] + 1;
+    u = u + 1;
+  }
+  i32 acc = 0;
+  s = 0;
+  while s < 64 {
+    (*out).starts[s] = acc;
+    acc = acc + (*out).counts[s];
+    s = s + 1;
+  }
+  i32[64] cursor = zstd_zero_64();
+  s = 0;
+  while s < 64 {
+    cursor[s] = (*out).starts[s];
+    s = s + 1;
+  }
+  u = 0;
+  while u < ts {
+    i32 sym = (*out).cells[u] & 255;
+    i32 pos = cursor[sym];
+    (*out).states[pos] = u;
+    cursor[sym] = pos + 1;
+    u = u + 1;
+  }
+  return true;
+}
+
+fn zstd_enc_pred(t: view ZstdFseEncTable, sym: i32, target: i32) -> i32 {
+  if sym < 0 || sym >= 64 { return -1; }
+  i32 start = (*t).starts[sym];
+  i32 cnt = (*t).counts[sym];
+  i32 j = 0;
+  while j < cnt {
+    i32 u = (*t).states[start + j];
+    i32 cell = (*t).cells[u];
+    i32 nb = (cell >> 8) & 15;
+    i32 base = cell >> 16;
+    if target >= base && target < base + (1 << nb) {
+      return u;
+    }
+    j = j + 1;
+  }
+  return -1;
+}
+
+fn zstd_ll_sym(len: i32) -> i32 {
+  i32 s = 0;
+  while s <= 35 {
+    i32 base = zstd_ll_base(s);
+    i32 span = 1 << zstd_ll_bits(s);
+    if len >= base && len < base + span { return s; }
+    s = s + 1;
+  }
+  return 35;
+}
+
+fn zstd_ml_sym(len: i32) -> i32 {
+  i32 s = 0;
+  while s <= 52 {
+    i32 base = zstd_ml_base(s);
+    i32 span = 1 << zstd_ml_bits(s);
+    if len >= base && len < base + span { return s; }
+    s = s + 1;
+  }
+  return 52;
+}
+
+fn zstd_of_sym(off: usize) -> i32 {
+  i32 s = 2;
+  while s <= 31 {
+    u64 base = zstd_of_base(s);
+    u64 span = 1u64 << (s as u64);
+    if (off as u64) >= base && (off as u64) < base + span { return s; }
+    s = s + 1;
+  }
+  return 31;
+}
+
+struct ZstdRepeatState {
+  rep1: usize,
+  rep2: usize,
+  rep3: usize,
+}
+
+struct ZstdOffsetCode {
+  sym: i32,
+  val: i32,
+  state: ZstdRepeatState,
+}
+
+fn zstd_encode_offset(offset: usize, lit_len: i32,
+                      st: ZstdRepeatState) -> ZstdOffsetCode {
+  usize r1 = st.rep1;
+  usize r2 = st.rep2;
+  usize r3 = st.rep3;
+  if lit_len > 0 {
+    if offset == r1 {
+      return ZstdOffsetCode(0, 0, ZstdRepeatState(r1, r2, r3));
+    }
+    if offset == r2 {
+      return ZstdOffsetCode(1, 0, ZstdRepeatState(r2, r1, r3));
+    }
+    if offset == r3 {
+      return ZstdOffsetCode(1, 1, ZstdRepeatState(r3, r1, r2));
+    }
+  } else {
+    if offset == r2 {
+      return ZstdOffsetCode(0, 0, ZstdRepeatState(r2, r1, r3));
+    }
+    if offset == r3 {
+      return ZstdOffsetCode(1, 0, ZstdRepeatState(r3, r1, r2));
+    }
+    if r1 > 1usize && offset == r1 - 1usize {
+      return ZstdOffsetCode(1, 1, ZstdRepeatState(offset, r1, r2));
+    }
+  }
+  i32 sym = zstd_of_sym(offset);
+  u64 base = zstd_of_base(sym);
+  i32 val = ((offset as u64) - base) as i32;
+  return ZstdOffsetCode(sym, val, ZstdRepeatState(offset, r1, r2));
+}
+
+fn zstd_encode_sequences(ll_e: view ZstdFseEncTable,
+                         of_e: view ZstdFseEncTable,
+                         ml_e: view ZstdFseEncTable,
+                         lit_lens: view [i32], match_lens: view [i32],
+                         of_syms: view [i32], of_vals: view [i32],
+                         nseq: i32) -> str {
+  BitWriter w = bw_new();
+  i32 cur_ll = 0;
+  i32 cur_of = 0;
+  i32 cur_ml = 0;
+  i32 i = nseq - 1;
+  while i >= 0 {
+    i32 ll_v = lit_lens[i];
+    i32 mm = match_lens[i];
+    i32 sym_ll = zstd_ll_sym(ll_v);
+    i32 sym_of = of_syms[i];
+    i32 sym_ml = zstd_ml_sym(mm);
+    i32 u_ll = 0;
+    i32 u_of = 0;
+    i32 u_ml = 0;
+    if i == nseq - 1 {
+      u_ll = zstd_enc_pred(ll_e, sym_ll, 0);
+      u_of = zstd_enc_pred(of_e, sym_of, 0);
+      u_ml = zstd_enc_pred(ml_e, sym_ml, 0);
+    } else {
+      u_ll = zstd_enc_pred(ll_e, sym_ll, cur_ll);
+      u_of = zstd_enc_pred(of_e, sym_of, cur_of);
+      u_ml = zstd_enc_pred(ml_e, sym_ml, cur_ml);
+      i32 cell_of = (*of_e).cells[u_of];
+      i32 nb_of = (cell_of >> 8) & 15;
+      i32 val_of = cur_of - (cell_of >> 16);
+      i32 cell_ml = (*ml_e).cells[u_ml];
+      i32 nb_ml = (cell_ml >> 8) & 15;
+      i32 val_ml = cur_ml - (cell_ml >> 16);
+      i32 cell_ll = (*ll_e).cells[u_ll];
+      i32 nb_ll = (cell_ll >> 8) & 15;
+      i32 val_ll = cur_ll - (cell_ll >> 16);
+      w = bw_put(w, val_of as u64, nb_of);
+      w = bw_put(w, val_ml as u64, nb_ml);
+      w = bw_put(w, val_ll as u64, nb_ll);
+    }
+    i32 ll_base = zstd_ll_base(sym_ll);
+    i32 ml_base = zstd_ml_base(sym_ml);
+    i32 of_bits = 0;
+    if sym_of == 1 { of_bits = 1; }
+    else if sym_of >= 2 { of_bits = sym_of; }
+    w = bw_put(w, (ll_v - ll_base) as u64, zstd_ll_bits(sym_ll));
+    w = bw_put(w, (mm - ml_base) as u64, zstd_ml_bits(sym_ml));
+    w = bw_put(w, of_vals[i] as u64, of_bits);
+    cur_ll = u_ll;
+    cur_of = u_of;
+    cur_ml = u_ml;
+    i = i - 1;
+  }
+  w = bw_put(w, cur_ml as u64, (*ml_e).log);
+  w = bw_put(w, cur_of as u64, (*of_e).log);
+  w = bw_put(w, cur_ll as u64, (*ll_e).log);
+  w = bw_put(w, 1u64, 1);
+  return bw_finish(w);
+}
+
+fn zstd_seq_count_bytes(nseq: i32) -> str {
+  if nseq < 128 {
+    return encoding::byte_to_str(nseq as u8);
+  }
+  str out = encoding::byte_to_str((128 + (nseq >> 8)) as u8);
+  return str_concat(out, encoding::byte_to_str((nseq & 255) as u8));
+}
+
+struct ZstdEncodedBlock {
+  block_type: i32,
+  block_size: usize,
+  payload: str,
+}
+
+struct ZstdEncPayload {
+  payload: str,
+  state: ZstdRepeatState,
+}
+
+fn zstd_encode_compressed_payload(lits: str, nseq: i32,
+                                  lit_lens: view [i32],
+                                  match_lens: view [i32],
+                                  offsets: view [i32],
+                                  st: ZstdRepeatState) -> ZstdEncPayload {
+  str litsec = zstd_encode_literals(lits);
+  if nseq == 0 {
+    return ZstdEncPayload(str_concat(litsec, encoding::byte_to_str(0u8)), st);
+  }
+  i32[2048] of_syms = zstd_zero_2048();
+  i32[2048] of_vals = zstd_zero_2048();
+  ZstdRepeatState cur = ZstdRepeatState(st.rep1, st.rep2, st.rep3);
+  i32 k = 0;
+  while k < nseq {
+    ZstdOffsetCode oc = zstd_encode_offset(offsets[k] as usize, lit_lens[k], cur);
+    of_syms[k] = oc.sym;
+    of_vals[k] = oc.val;
+    cur = oc.state;
+    k = k + 1;
+  }
+  view [i32] sv = &of_syms;
+  view [i32] vv = &of_vals;
+  ZstdFseEncTable ll_e = zstd_enc_table_zero();
+  ZstdFseEncTable of_e = zstd_enc_table_zero();
+  ZstdFseEncTable ml_e = zstd_enc_table_zero();
+  if !zstd_enc_table_build(0, &mut ll_e) { assert(false); return ZstdEncPayload("", st); }
+  if !zstd_enc_table_build(2, &mut of_e) { assert(false); return ZstdEncPayload("", st); }
+  if !zstd_enc_table_build(1, &mut ml_e) { assert(false); return ZstdEncPayload("", st); }
+  str stream = zstd_encode_sequences(&ll_e, &of_e, &ml_e, lit_lens,
+                                     match_lens, sv, vv, nseq);
+  str seq = str_concat(zstd_seq_count_bytes(nseq), encoding::byte_to_str(0u8));
+  return ZstdEncPayload(str_concat(str_concat(litsec, seq), stream), cur);
+}
+
+fn zstd_encode_block(hist: str, start: usize, end: usize,
+                     hash: view mut ZstdEncHash,
+                     state: view mut ZstdRepeatState) -> ZstdEncodedBlock {
+  usize blen = end - start;
+  i32 raw_type = 0;
+  usize raw_len = blen;
+  if zstd_all_same(hist, start, blen) {
+    raw_type = 1;
+    raw_len = 1usize;
+  }
+  i32[2048] lit_lens = zstd_zero_2048();
+  i32[2048] match_lens = zstd_zero_2048();
+  i32[2048] offsets = zstd_zero_2048();
+  view mut [i32] lv = &mut lit_lens;
+  view mut [i32] mv = &mut match_lens;
+  view mut [i32] ov = &mut offsets;
+  ZstdLzParse pr = zstd_lz_parse(hist, start, end, hash, lv, mv, ov);
+  view [i32] lvr = lv;
+  view [i32] mvr = mv;
+  view [i32] ovr = ov;
+  ZstdRepeatState st = ZstdRepeatState((*state).rep1, (*state).rep2,
+                                       (*state).rep3);
+  ZstdEncPayload cp = zstd_encode_compressed_payload(pr.lits, pr.nseq, lvr,
+                                                     mvr, ovr, st);
+  if str_len(cp.payload) == 0usize { assert(false); }
+  if str_len(cp.payload) < raw_len {
+    (*state).rep1 = cp.state.rep1;
+    (*state).rep2 = cp.state.rep2;
+    (*state).rep3 = cp.state.rep3;
+    return ZstdEncodedBlock(2, str_len(cp.payload), cp.payload);
+  }
+  if raw_type == 1 {
+    return ZstdEncodedBlock(1, blen, encoding::byte_to_str(hist[start]));
+  }
+  return ZstdEncodedBlock(0, blen, slice_fast(hist, start, blen));
+}
+
+fn zstd_compress_hist(s: str, dict0: str) -> str {
+  if str_len(dict0) > ZSTD_DICT_MAX { return ""; }
+  usize n = str_len(s);
+  str out = encoding::byte_to_str(40u8);
+  out = str_concat(out, encoding::byte_to_str(181u8));
+  out = str_concat(out, encoding::byte_to_str(47u8));
+  out = str_concat(out, encoding::byte_to_str(253u8));
+  // Frame_Header_Descriptor: FCS_Flag=3 (8 bytes), Single_Segment=1,
+  // Content_Checksum_Flag=1, no dictionary id (raw-content dictionaries carry
+  // no dictionary header/id).
+  out = str_concat(out, encoding::byte_to_str(228u8));
+  out = str_concat(out, u64_le_bytes(n as u64));
+  if n == 0usize {
+    out = str_concat(out, zstd_block_header(0u64, 0usize, true));
+    out = str_concat(out, u32_le_bytes(zstd_content_checksum(s)));
+    return out;
+  }
+  str dict = dict0;
+  usize dlen = str_len(dict);
+  str hist = str_concat(dict, s);
+  ZstdEncHash hash = ZstdEncHash(zstd_zero_2048());
+  if dlen > 0usize {
+    usize hp = 0usize;
+    if dlen > ZSTD_ENC_WINDOW { hp = dlen - ZSTD_ENC_WINDOW; }
+    while hp + 3usize <= dlen {
+      i32 slot = zstd_hash_slot(hist, hp);
+      hash.slots[slot] = (hp as i32) + 1;
+      hp = hp + 1usize;
+    }
+  }
+  view mut ZstdEncHash hv = &mut hash;
+  ZstdRepeatState rs = ZstdRepeatState(1usize, 4usize, 8usize);
+  view mut ZstdRepeatState rv = &mut rs;
+  usize off = 0usize;
+  while off < n {
+    usize end = off + ZSTD_ENC_BLOCK_SIZE;
+    if end > n { end = n; }
+    bool last = end >= n;
+    ZstdEncodedBlock b = zstd_encode_block(hist, dlen + off, dlen + end,
+                                           hv, rv);
+    out = str_concat(out, zstd_block_header(b.block_type as u64,
+                                           b.block_size, last));
+    out = str_concat(out, b.payload);
+    off = end;
+  }
+  out = str_concat(out, u32_le_bytes(zstd_content_checksum(s)));
+  return out;
+}
+
+/// Compress `s` into a deterministic RFC 8878 zstd frame with a single
+/// segment (8-byte Frame_Content_Size), content checksum (low 32 bits of
+/// XXH64), and blocks split at 8192 bytes. Each block is the smallest of Raw,
+/// RLE and Compressed (type 2) with bounded-window LZ77 sequences, predefined
+/// FSE sequence tables, repeat-offset codes when applicable, and Raw/RLE or
+/// direct-weight Huffman literals (single stream when <=1023 bytes, 4 streams
+/// otherwise). No dictionary is used.
+pub fn zstd_compress(s: str) -> str {
+  return zstd_compress_hist(s, "");
+}
+
+/// Compress `s` with a bounded raw-content dictionary prefix (no dictionary
+/// header/id is emitted; `dict` must be <= ZSTD_DICT_MAX bytes, otherwise ""
+/// is returned; the encoder references history within its 65536-byte
+/// lookback window).
+pub fn zstd_compress_dict(s: str, dict: str) -> str {
+  return zstd_compress_hist(s, dict);
+}
+
+
+/// Decode one or more concatenated bounded RFC 8878 zstd frames and/or
+/// skippable frames (Raw/RLE and compressed blocks with Huffman/treeless
+/// literals, FSE sequence tables, repeat offsets and per-frame XXH64 content
+/// checksums). Returns "" on failure; use `zstd_decompress_checked` for the
+/// explicit status code (`COMPRESS_ERR_CHECKSUM` for checksum mismatches,
+/// `COMPRESS_ERR_DICTIONARY` for nonzero dictionary ids, and
+/// MALFORMED/TRUNCATED/TRAILING for invalid framing or compressed data).
+pub fn zstd_decompress(s: str) -> str {
+  DeflateDecode d = zstd_decode_core(s);
+  if !d.ok { return ""; }
+  return d.data;
+}
+
+/// True when `s` is a valid bounded-subset zstd stream: concatenated frames
+/// and skippable frames with valid blocks, matching Frame_Content_Size and
+/// per-frame XXH64 content checksums and no trailing garbage.
+pub fn zstd_is_valid(s: str) -> bool {
+  DeflateDecode d = zstd_decode_core(s);
+  return d.ok;
+}
+
+/// Decode a bounded-subset zstd stream with an explicit status code
+/// (`COMPRESS_OK`, `COMPRESS_ERR_CHECKSUM` for mismatched content checksums,
+/// `COMPRESS_ERR_DICTIONARY` for nonzero dictionary ids,
+/// `COMPRESS_ERR_MALFORMED`, `COMPRESS_ERR_TRUNCATED` or
+/// `COMPRESS_ERR_TRAILING`).
+pub fn zstd_decompress_checked(s: str) -> CompressResult {
+  DeflateDecode d = zstd_decode_core(s);
+  return CompressResult(d.data, d.ok, d.error);
+}
+
+/// Decompress a bounded-subset zstd stream using raw-content dictionary bytes
+/// as history before each frame (no dictionary header/id; `dict` must be
+/// <= ZSTD_DICT_MAX bytes, otherwise `COMPRESS_ERR_UNSUPPORTED` is reported).
+/// Returns "" on failure.
+pub fn zstd_decompress_dict(s: str, dict: str) -> str {
+  DeflateDecode d = zstd_decode_core_dict(s, dict);
+  if !d.ok { return ""; }
+  return d.data;
+}
+
+/// True when `s` is a valid bounded-subset zstd stream for raw-content
+/// dictionary `dict`.
+pub fn zstd_is_valid_dict(s: str, dict: str) -> bool {
+  DeflateDecode d = zstd_decode_core_dict(s, dict);
+  return d.ok;
+}
+
+/// Decode a bounded-subset zstd stream with raw-content dictionary `dict` and
+/// an explicit status code; frames declaring a nonzero dictionary id fail
+/// with `COMPRESS_ERR_DICTIONARY`.
+pub fn zstd_decompress_dict_checked(s: str, dict: str) -> CompressResult {
+  DeflateDecode d = zstd_decode_core_dict(s, dict);
+  return CompressResult(d.data, d.ok, d.error);
+}
+
+/// True when `zstd_decompress(zstd_compress(s)) == s` for the bounded subset.
+pub fn zstd_roundtrips(s: str) -> bool {
+  return zstd_decompress(zstd_compress(s)) == s;
 }

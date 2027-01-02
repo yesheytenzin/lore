@@ -1,0 +1,19 @@
+// test: delayed spawn and timer-handle syntax checks (spawn after, Timer, timer_*)
+// expect-exit: 0
+fn delayed_target(ch: chan[i32], v: i32) -> i32 {
+  chan_send(ch, v);
+  return v;
+}
+fn timer_target(ch: chan[i32], v: i32) -> void {
+  chan_send(ch, v);
+}
+fn main() -> i32 {
+  chan[i32] c = chan_new[i32](1);
+  Task[i32] t = spawn delayed_target(c, 1) after 1000;
+  bool ok = join(t);
+  Timer tm = timer timer_target(c, 2);
+  ok = timer_arm(tm, 1000);
+  ok = timer_cancel(tm);
+  ok = timer_destroy(tm);
+  return 0;
+}

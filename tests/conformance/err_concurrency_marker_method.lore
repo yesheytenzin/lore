@@ -1,0 +1,9 @@
+// test: Send/Share marker trait impls cannot declare methods
+// expect-error: E0200
+struct Plain { x: i32 }
+impl Send for Plain {
+  fn extra() -> i32 { return self.x; }
+}
+fn main() -> i32 {
+  return 0;
+}

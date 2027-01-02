@@ -1,0 +1,10 @@
+lang run - execute a program on the VM
+
+usage: lang run [--json] [--layout=decl|compact] <file> [program args...]
+
+options:
+  --json       print schema_version 1 JSON diagnostics
+  --layout M   aggregate layout mode: decl or compact
+  --help, -h   show this help
+
+exit codes: 0 success, 1 runtime failure, 2 usage error, 101 trap

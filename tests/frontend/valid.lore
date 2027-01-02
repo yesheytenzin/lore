@@ -92,5 +92,5 @@ fn array_and_generics() -> i32 {
 
 test "basic" {
     i32 x = 1 + 2 * 3;
-    bool flag = x == 7;
+    bool _flag = x == 7;
 }

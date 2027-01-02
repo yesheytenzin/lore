@@ -1,0 +1,5 @@
+// test: @derive(Eq) rejects recursive indirection that cannot be compared
+// expect-error: E0200
+@derive(Eq)
+struct Node { next: Box[Node] }
+fn main() -> i32 { return 0; }

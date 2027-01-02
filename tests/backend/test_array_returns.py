@@ -384,27 +384,202 @@ def test_extern_c_aggregate_abi_backends() -> None:
                           f"{be} extern array output {res.stdout!r} "
                           f"rc={res.returncode}")
 
-        # Genuinely unsupported aggregate shapes (e.g. enum fields) still
-        # fail cleanly with a structured diagnostic on raw backends.
-        bad = tmp / "bad.lore"
-        bad.write_text(
-            'enum Color { Red, Blue }\n'
-            'struct Wrap { c: Color }\n'
-            'extern "C" fn bad(w: Wrap) -> i32;\n'
-            'fn main() -> i32 { Wrap x = Wrap(Color::Red);\n'
-            '  i32 s = 0; unchecked "bad" { s = bad(x); }\n'
-            '  return s; }\n')
+        # Extended extern "C" aggregate ABI shapes: packed & unpacked enum
+        # leaves, empty structs, zero-length arrays, and aggregates exceeding
+        # the old 128-leaf / 64-node static caps.
+        ext_src = tmp / "ext_abi.lore"
+        ext_c = tmp / "ext_abi.c"
+        ext_init = ", ".join(f"Leaf({i}, {i * 2})" for i in range(80))
+        ext_src.write_text(
+            'enum Color { Red, Green, Blue }\n'
+            'enum Val { None, Num(i32), Text(str) }\n'
+            'struct ColorWrap { c: Color, bias: i32 }\n'
+            'struct BigWrap { v: Val, tail: i32 }\n'
+            'struct Empty {}\n'
+            'struct WithEmpty { before: i32, e: Empty, after: i64 }\n'
+            'struct WithZero { a: i32, z: i32[0], b: i64 }\n'
+            'struct Leaf { a: i32, b: i32 }\n'
+            'struct Many { items: Leaf[80] }\n'
+            'extern "C" fn c_color(w: ColorWrap) -> ColorWrap;\n'
+            'extern "C" fn c_bigwrap(w: BigWrap) -> BigWrap;\n'
+            'extern "C" fn c_numwrap() -> BigWrap;\n'
+            'extern "C" fn c_empty(e: Empty, k: i32) -> i32;\n'
+            'extern "C" fn c_with_empty(w: WithEmpty) -> WithEmpty;\n'
+            'extern "C" fn c_with_zero(w: WithZero) -> WithZero;\n'
+            'extern "C" fn c_many(m: Many) -> Many;\n'
+            'fn main() -> i32 {\n'
+            '  ColorWrap cw = ColorWrap(Color::Green, 5);\n'
+            '  ColorWrap cwr = ColorWrap(Color::Red, 0);\n'
+            '  unchecked "cw" { cwr = c_color(cw); }\n'
+            '  i32 ctag = 0;\n'
+            '  match cwr.c {\n'
+            '    Color::Red => { ctag = 0; }\n'
+            '    Color::Green => { ctag = 1; }\n'
+            '    Color::Blue => { ctag = 2; }\n'
+            '  }\n'
+            '  print_i32(ctag); print_str(" "); print_i32(cwr.bias); print_nl();\n'
+            '  BigWrap bw = BigWrap(Val::Num(41), 3);\n'
+            '  BigWrap bwr = BigWrap(Val::None, 0);\n'
+            '  unchecked "bw" { bwr = c_bigwrap(bw); }\n'
+            '  match bwr.v {\n'
+            '    Val::None => { print_str("none"); }\n'
+            '    Val::Num(n) => { print_i32(n); }\n'
+            '    Val::Text(s) => { print_str(s); }\n'
+            '  }\n'
+            '  print_str(" "); print_i32(bwr.tail); print_nl();\n'
+            '  BigWrap nwr = BigWrap(Val::None, 0);\n'
+            '  unchecked "nwr" { nwr = c_numwrap(); }\n'
+            '  match nwr.v {\n'
+            '    Val::None => { print_str("none"); }\n'
+            '    Val::Num(n) => { print_i32(n); }\n'
+            '    Val::Text(s) => { print_str(s); }\n'
+            '  }\n'
+            '  print_str(" "); print_i32(nwr.tail); print_nl();\n'
+            '  i32 er = 0;\n'
+            '  unchecked "em" { er = c_empty(Empty(), 17); }\n'
+            '  print_i32(er); print_nl();\n'
+            '  WithEmpty we = WithEmpty(10, Empty(), 200);\n'
+            '  WithEmpty wer = WithEmpty(0, Empty(), 0);\n'
+            '  unchecked "we" { wer = c_with_empty(we); }\n'
+            '  print_i32(wer.before); print_str(" "); print_i64(wer.after); print_nl();\n'
+            '  i32[0] z0 = [];\n'
+            '  WithZero wz = WithZero(7, z0, 99);\n'
+            '  WithZero wzr = WithZero(0, z0, 0);\n'
+            '  unchecked "wz" { wzr = c_with_zero(wz); }\n'
+            '  print_i32(wzr.a); print_str(" "); print_i64(wzr.b); print_nl();\n'
+            f'  Many m = Many([{ext_init}]);\n'
+            '  Many mr = m;\n'
+            '  unchecked "many" { mr = c_many(m); }\n'
+            '  print_i32(mr.items[0].a); print_str(" ");\n'
+            '  print_i32(mr.items[0].b); print_str(" ");\n'
+            '  print_i32(mr.items[79].a); print_str(" ");\n'
+            '  print_i32(mr.items[79].b); print_nl();\n'
+            '  return 0;\n'
+            '}\n'
+        )
+        ext_c.write_text(
+            '#include <stdint.h>\n'
+            'void *memcpy(void *dst, const void *src, unsigned long n) {\n'
+            '  volatile unsigned char *d = (volatile unsigned char *)dst;\n'
+            '  const unsigned char *s = (const unsigned char *)src;\n'
+            '  for (unsigned long i = 0; i < n; i++) d[i] = s[i];\n'
+            '  return dst;\n'
+            '}\n'
+            'typedef struct { const char *data; uint64_t len; } Str;\n'
+            'typedef struct { uint64_t c; int32_t bias; } ColorWrap;\n'
+            'typedef struct {\n'
+            '  int32_t tag;\n'
+            '  struct { uint8_t pad; } v0;\n'
+            '  struct { int32_t n; } v1;\n'
+            '  struct { Str s; } v2;\n'
+            '} Val;\n'
+            'typedef struct { Val v; int32_t tail; } BigWrap;\n'
+            'typedef struct { uint8_t pad; } Empty;\n'
+            'typedef struct { int32_t before; Empty e; int64_t after; } WithEmpty;\n'
+            'typedef struct { int32_t a; int64_t b; } WithZero;\n'
+            'typedef struct { int32_t a; int32_t b; } Leaf;\n'
+            'typedef struct { Leaf items[80]; } Many;\n'
+            'ColorWrap c_color(ColorWrap w) {\n'
+            '  ColorWrap r;\n'
+            '  r.c = (w.c + 1u) % 3u;\n'
+            '  r.bias = w.bias + 10;\n'
+            '  return r;\n'
+            '}\n'
+            'BigWrap c_bigwrap(BigWrap w) {\n'
+            '  BigWrap r;\n'
+            '  r.v.tag = 2;\n'
+            '  r.v.v0.pad = 0;\n'
+            '  r.v.v1.n = 0;\n'
+            '  r.v.v2.s.data = "cat";\n'
+            '  r.v.v2.s.len = 3;\n'
+            '  r.tail = w.tail * 10 + w.v.v1.n;\n'
+            '  return r;\n'
+            '}\n'
+            'BigWrap c_numwrap(void) {\n'
+            '  BigWrap r;\n'
+            '  r.v.tag = 1;\n'
+            '  r.v.v0.pad = 0x5a;\n'
+            '  r.v.v1.n = 17;\n'
+            '  r.v.v2.s.data = (const char *)1;\n'
+            '  r.v.v2.s.len = 123;\n'
+            '  r.tail = 19;\n'
+            '  return r;\n'
+            '}\n'
+            'int32_t c_empty(Empty e, int32_t k) { (void)e; return k + 5; }\n'
+            'WithEmpty c_with_empty(WithEmpty w) {\n'
+            '  WithEmpty r;\n'
+            '  r.before = w.before + 1;\n'
+            '  r.e.pad = 0;\n'
+            '  r.after = w.after + 2;\n'
+            '  return r;\n'
+            '}\n'
+            'WithZero c_with_zero(WithZero w) {\n'
+            '  WithZero r;\n'
+            '  r.a = w.a + 3;\n'
+            '  r.b = w.b + 4;\n'
+            '  return r;\n'
+            '}\n'
+            'Many c_many(Many m) {\n'
+            '  Many r;\n'
+            '  int32_t s = 0;\n'
+            '  for (int i = 0; i < 80; i++) {\n'
+            '    r.items[i].a = m.items[79 - i].a;\n'
+            '    r.items[i].b = m.items[79 - i].b;\n'
+            '    s += r.items[i].a;\n'
+            '  }\n'
+            '  r.items[0].a = s;\n'
+            '  return r;\n'
+            '}\n'
+        )
+        ext_expected = "2 15\ncat 71\n17 19\n22\n11 202\n10 103\n3160 158 0 0\n"
+        ext_host_obj = tmp / "ext_abi.host.o"
+        proc = run([cc, "-c", "-O1", "-ffreestanding", "-fno-stack-protector",
+                    "-fno-builtin", str(ext_c), "-o", str(ext_host_obj)])
+        check(proc.returncode == 0, f"cc ext_abi failed: {proc.stderr}")
+
+        ext_llvm = tmp / "ext_abi.llvm"
+        proc = run([str(LANG), "build", "--backend=llvm", str(ext_src),
+                    str(ext_host_obj), "-o", str(ext_llvm)])
+        check(proc.returncode == 0,
+              f"llvm ext_abi build failed: {proc.stderr}")
+        res = run([str(ext_llvm)])
+        check(res.returncode == 0 and res.stdout == ext_expected,
+              f"llvm ext_abi output {res.stdout!r} rc={res.returncode}")
+
         for be, args in (("direct", ["--backend=direct"]),
-                         ("fast", ["--backend=fast"]),
-                         ("arm64", ["--backend=arm64"]),
-                         ("fast-arm64", ["--backend=fast",
-                                         "--target=aarch64"])):
-            proc = run([str(LANG), "build", *args, str(bad),
-                        "-o", str(tmp / f"bad.{be}")])
-            check(proc.returncode != 0 and "not supported" in
-                  (proc.stdout + proc.stderr),
-                  f"{be} unsupported extern aggregate not rejected: "
-                  f"rc={proc.returncode} {proc.stderr}")
+                         ("direct-O2", ["--backend=direct", "-O2"]),
+                         ("fast", ["--backend=fast"])):
+            exe = tmp / f"ext_abi.{be}"
+            proc = run([str(LANG), "build", *args, str(ext_src),
+                        str(ext_host_obj), "-o", str(exe)])
+            check(proc.returncode == 0,
+                  f"{be} ext_abi build failed: {proc.stderr}")
+            res = run([str(exe)])
+            check(res.returncode == 0 and res.stdout == ext_expected,
+                  f"{be} ext_abi output {res.stdout!r} rc={res.returncode}")
+
+        if have_arm_c:
+            ext_arm_obj = tmp / "ext_abi.a64.o"
+            proc = run([clang, "--target=aarch64-linux-gnu", "-c", "-O1",
+                        "-ffreestanding", "-fno-stack-protector",
+                        "-fno-builtin", str(ext_c), "-o", str(ext_arm_obj)])
+            if proc.returncode == 0 and ext_arm_obj.exists():
+                qemu = shutil.which("qemu-aarch64-static") or shutil.which(
+                    "qemu-aarch64")
+                for be, args in (("arm64", ["--backend=arm64"]),
+                                 ("fast-arm64", ["--backend=fast",
+                                                 "--target=aarch64"])):
+                    exe = tmp / f"ext_abi.{be}"
+                    proc = run([str(LANG), "build", *args, str(ext_src),
+                                str(ext_arm_obj), "-o", str(exe)])
+                    check(proc.returncode == 0,
+                          f"{be} ext_abi build failed: {proc.stderr}")
+                    if qemu is not None:
+                        res = run([qemu, str(exe)])
+                        check(res.returncode == 0 and
+                              res.stdout == ext_expected,
+                              f"{be} ext_abi output {res.stdout!r} "
+                              f"rc={res.returncode}")
 
 
 def main() -> int:

@@ -1,0 +1,17 @@
+// test: callers may declare a superset of a callee's needs
+// expect: ok
+service Clock {}
+service Fs {}
+
+fn only_clock() needs { Clock } {
+  return;
+}
+
+fn has_extra() needs { Clock, Fs } {
+  only_clock();
+  return;
+}
+
+fn main() -> i32 {
+  return 0;
+}
