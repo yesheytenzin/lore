@@ -11,3 +11,6 @@ __pycache__/
 .lang-cache/
 
 *.olean
+
+# Crash/core dumps
+*.core
